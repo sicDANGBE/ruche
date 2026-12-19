@@ -27,9 +27,9 @@ Ruche est un orchestrateur de conteneurs et de cycle de vie, écrit entièrement
 
 Les services auto-hébergés du propriétaire tournent sur un seul site, sur une seule VM, avec Ruche, en consommant **au moins 2 fois moins de RAM et de CPU au repos** qu'un k3s à un seul nœud faisant tourner exactement les mêmes services.
 
-**[À VALIDER] Définition précise de la mesure.** Les services eux-mêmes (n8n, PostgreSQL, l'application web) consomment la même chose sous les deux plateformes. Si l'on compare la consommation *totale* de la VM, le facteur 2 est quasiment inatteignable dès que les services pèsent plus que k3s. Exemple chiffré : k3s ≈ 550 Mo + services ≈ 450 Mo = 1 000 Mo ; Ruche devrait tenir 500 Mo au total, donc 50 Mo pour la plateforme, ce qui est à peine plus que n8n à vide.
+**Définition de la mesure (décidée le 2026-12-19 par le propriétaire).** Les services eux-mêmes (n8n, PostgreSQL, l'application web) consomment la même chose sous les deux plateformes. Si l'on compare la consommation *totale* de la VM, le facteur 2 est quasiment inatteignable dès que les services pèsent plus que k3s. Exemple chiffré : k3s ≈ 550 Mo + services ≈ 450 Mo = 1 000 Mo ; Ruche devrait tenir 500 Mo au total, donc 50 Mo pour la plateforme, ce qui est à peine plus que n8n à vide.
 
-Proposition retenue : le critère porte sur le **surcoût de la plateforme**, défini comme
+Décision : le critère porte sur le **surcoût de la plateforme**, défini comme
 `surcoût = consommation totale de la VM − consommation des cgroups des conteneurs de services`,
 mesuré au repos avec les services en marche. On exige `surcoût_ruche ≤ surcoût_k3s / 2` pour la RAM et pour le CPU. Le banc publie aussi les totaux bruts et la plateforme seule (sans service), pour que rien ne soit caché.
 
@@ -468,7 +468,7 @@ Témoin léger (nombre pair de nœuds) : openraft permet des membres « apprenan
 
 | Risque | Effet | Parade |
 |---|---|---|
-| Critère « 2× » mesuré sur le total de la VM | Objectif impossible malgré une plateforme légère | Définir le critère sur le surcoût (§1.1) |
+| Critère « 2× » mesuré sur le total de la VM | Objectif impossible malgré une plateforme légère | Résolu : critère sur le surcoût (§1.1) |
 | Pingora + rustls « expérimental » | Fonction manquante (SNI, mTLS) | Essai dès la tâche proxy, signalement immédiat |
 | libcontainer dans un processus multithread | Blocages aléatoires | Aide de lancement relancée (§7) |
 | libseccomp LGPL | Licence | seccompiler, essai dès la tâche runtime |
