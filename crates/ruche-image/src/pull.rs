@@ -1,0 +1,596 @@
+//! Client minimal de l'API de distribution OCI (lecture seule) et
+//! orchestration du tirage d'une image.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Request, Uri, header};
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Incoming;
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use ruche_config::ImageRef;
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncWriteExt;
+
+use crate::extract::extract_layer;
+use crate::store::{ImageConfig, ImageRecord, ImageStore, RootfsLayers, tempfile_in};
+use crate::{ImageError, digest_hex, registry_allowed};
+
+/// Taille maximale d'un manifeste, d'un index ou d'une configuration.
+const MAX_SMALL: u64 = 4 * 1024 * 1024;
+/// Redirections suivies au plus (les registres renvoient les blobs vers un CDN).
+const MAX_REDIRECTS: usize = 5;
+/// Délai pour recevoir les en-têtes, puis entre deux morceaux du corps.
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+const MT_OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const MT_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+const MT_DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
+const MT_DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
+
+const LAYER_TYPES: [&str; 4] = [
+    "application/vnd.oci.image.layer.v1.tar+gzip",
+    "application/vnd.oci.image.layer.v1.tar",
+    "application/vnd.docker.image.rootfs.diff.tar.gzip",
+    "application/vnd.docker.image.rootfs.diff.tar",
+];
+
+/// Client de registres OCI.
+#[derive(Debug, Clone)]
+pub struct Puller {
+    client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
+    endpoints: HashMap<String, String>,
+}
+
+impl Puller {
+    /// Client HTTPS avec les autorités de certification du système.
+    pub fn new() -> Result<Self, ImageError> {
+        // `ring` plutôt qu'`aws-lc-rs` : Rust pur (cible musl sans cmake) et
+        // licences sans ambiguïté. rustls 0.23.48 le marque obsolète faute
+        // d'échange de clés post-quantique ; acceptable pour tirer des
+        // images vérifiées par empreinte. À revoir quand rustls 0.24 sort.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_provider_and_native_roots(provider)
+            .map_err(|e| ImageError::Registry {
+                registry: "*".into(),
+                message: format!(
+                    "aucune autorité de certification système ({e}) : installez ca-certificates"
+                ),
+            })?
+            .https_or_http()
+            .enable_http1()
+            .build();
+        let client = Client::builder(TokioExecutor::new()).build(https);
+        Ok(Self {
+            client,
+            endpoints: HashMap::new(),
+        })
+    }
+
+    /// Fait joindre `registry` à l'adresse `base` (miroir). HTTP en clair
+    /// n'est accepté que vers la boucle locale.
+    pub fn with_endpoint(mut self, registry: &str, base: &str) -> Result<Self, ImageError> {
+        let uri: Uri = base.parse().map_err(|_| ImageError::Registry {
+            registry: registry.into(),
+            message: format!("adresse invalide : {base}"),
+        })?;
+        check_scheme(registry, &uri)?;
+        self.endpoints.insert(
+            registry.to_ascii_lowercase(),
+            base.trim_end_matches('/').to_string(),
+        );
+        Ok(self)
+    }
+
+    fn base(&self, registry: &str) -> String {
+        if let Some(b) = self.endpoints.get(&registry.to_ascii_lowercase()) {
+            return b.clone();
+        }
+        match registry {
+            "docker.io" | "index.docker.io" => "https://registry-1.docker.io".into(),
+            r => format!("https://{r}"),
+        }
+    }
+}
+
+fn check_scheme(registry: &str, uri: &Uri) -> Result<(), ImageError> {
+    let loopback = matches!(
+        uri.host(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    );
+    match uri.scheme_str() {
+        Some("https") => Ok(()),
+        Some("http") if loopback => Ok(()),
+        _ => Err(ImageError::Registry {
+            registry: registry.into(),
+            message: format!(
+                "{uri} : seul HTTPS est accepté (HTTP en clair uniquement vers 127.0.0.1)"
+            ),
+        }),
+    }
+}
+
+/// Session de tirage : un registre, un dépôt, un jeton éventuel.
+struct Session<'a> {
+    puller: &'a Puller,
+    registry: &'a str,
+    repository: &'a str,
+    base: String,
+    token: Option<String>,
+}
+
+impl Session<'_> {
+    fn err(&self, message: impl Into<String>) -> ImageError {
+        ImageError::Registry {
+            registry: self.registry.into(),
+            message: message.into(),
+        }
+    }
+
+    /// GET avec jeton anonyme si demandé et suivi des redirections.
+    async fn get(
+        &mut self,
+        path: &str,
+        accept: &[&str],
+    ) -> Result<hyper::Response<Incoming>, ImageError> {
+        let mut url: Uri = format!("{}/v2/{}/{}", self.base, self.repository, path)
+            .parse()
+            .map_err(|_| self.err(format!("chemin invalide : {path}")))?;
+        let origin = url.authority().cloned();
+        let mut authenticated = false;
+        let mut redirects = 0;
+        loop {
+            let mut req = Request::get(url.clone()).header(header::USER_AGENT, "ruche");
+            if !accept.is_empty() {
+                req = req.header(header::ACCEPT, accept.join(", "));
+            }
+            // Le jeton ne part jamais vers un autre hôte (CDN).
+            if let Some(t) = &self.token
+                && url.authority() == origin.as_ref()
+            {
+                req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+            }
+            let req = req
+                .body(Empty::new())
+                .map_err(|e| self.err(e.to_string()))?;
+            let resp = tokio::time::timeout(IO_TIMEOUT, self.puller.client.request(req))
+                .await
+                .map_err(|_| self.err(format!("délai dépassé pour {url}")))?
+                .map_err(|e| self.err(format!("{url} : {e}")))?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(resp);
+            }
+            if status == http::StatusCode::UNAUTHORIZED && !authenticated {
+                let challenge = resp
+                    .headers()
+                    .get(header::WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .ok_or_else(|| self.err("401 sans défi d'authentification"))?;
+                self.token = Some(self.fetch_token(&challenge).await?);
+                authenticated = true;
+                continue;
+            }
+            if status.is_redirection() {
+                redirects += 1;
+                if redirects > MAX_REDIRECTS {
+                    return Err(self.err("trop de redirections"));
+                }
+                let loc = resp
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| self.err("redirection sans Location"))?;
+                url = resolve(&url, loc)
+                    .ok_or_else(|| self.err(format!("redirection invalide : {loc}")))?;
+                check_scheme(self.registry, &url)?;
+                continue;
+            }
+            return Err(match status {
+                http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN => {
+                    self.err(format!("accès refusé ({status}) à {}", self.repository))
+                }
+                http::StatusCode::NOT_FOUND => {
+                    self.err(format!("{path} introuvable dans {}", self.repository))
+                }
+                s => self.err(format!("réponse {s} pour {path}")),
+            });
+        }
+    }
+
+    async fn fetch_token(&self, challenge: &str) -> Result<String, ImageError> {
+        let params = parse_challenge(challenge)
+            .ok_or_else(|| self.err(format!("défi non pris en charge : {challenge}")))?;
+        let realm = params
+            .get("realm")
+            .ok_or_else(|| self.err("défi sans realm"))?;
+        let mut url = realm.clone();
+        let mut sep = if url.contains('?') { '&' } else { '?' };
+        for k in ["service", "scope"] {
+            if let Some(v) = params.get(k) {
+                url.push(sep);
+                url.push_str(k);
+                url.push('=');
+                url.push_str(&encode_query(v));
+                sep = '&';
+            }
+        }
+        let uri: Uri = url
+            .parse()
+            .map_err(|_| self.err(format!("realm invalide : {realm}")))?;
+        check_scheme(self.registry, &uri)?;
+        let req = Request::get(uri)
+            .header(header::USER_AGENT, "ruche")
+            .body(Empty::new())
+            .map_err(|e| self.err(e.to_string()))?;
+        let resp = tokio::time::timeout(IO_TIMEOUT, self.puller.client.request(req))
+            .await
+            .map_err(|_| self.err("délai dépassé pour le jeton"))?
+            .map_err(|e| self.err(format!("jeton : {e}")))?;
+        if !resp.status().is_success() {
+            return Err(self.err(format!("jeton refusé ({})", resp.status())));
+        }
+        let body = read_small(resp, "jeton").await?;
+        #[derive(Deserialize)]
+        struct Tok {
+            token: Option<String>,
+            access_token: Option<String>,
+        }
+        let t: Tok = serde_json::from_slice(&body)
+            .map_err(|e| self.err(format!("jeton illisible : {e}")))?;
+        t.token
+            .or(t.access_token)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| self.err("jeton vide"))
+    }
+
+    /// Manifeste ou index, vérifié contre son empreinte.
+    async fn fetch_manifest(
+        &mut self,
+        digest: &str,
+    ) -> Result<(Vec<u8>, Option<String>), ImageError> {
+        let resp = self
+            .get(
+                &format!("manifests/{digest}"),
+                &[
+                    MT_OCI_MANIFEST,
+                    MT_OCI_INDEX,
+                    MT_DOCKER_MANIFEST,
+                    MT_DOCKER_LIST,
+                ],
+            )
+            .await?;
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = read_small(resp, "manifeste").await?;
+        verify(digest, &body, &format!("manifeste {digest}"))?;
+        Ok((body, ct))
+    }
+
+    async fn fetch_small_blob(&mut self, digest: &str, what: &str) -> Result<Vec<u8>, ImageError> {
+        let resp = self.get(&format!("blobs/{digest}"), &[]).await?;
+        let body = read_small(resp, what).await?;
+        verify(digest, &body, what)?;
+        Ok(body)
+    }
+
+    /// Télécharge un blob dans `dest` en calculant son empreinte au fil de l'eau.
+    async fn fetch_blob_to(
+        &mut self,
+        digest: &str,
+        size: u64,
+        dest: &Path,
+    ) -> Result<(), ImageError> {
+        let resp = self.get(&format!("blobs/{digest}"), &[]).await?;
+        let mut body = resp.into_body();
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .map_err(|e| ImageError::io(dest, e))?;
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        loop {
+            let frame = tokio::time::timeout(IO_TIMEOUT, body.frame())
+                .await
+                .map_err(|_| {
+                    self.err(format!(
+                        "délai dépassé pendant le téléchargement de {digest}"
+                    ))
+                })?;
+            let Some(frame) = frame else { break };
+            let frame = frame.map_err(|e| self.err(format!("{digest} : {e}")))?;
+            if let Ok(data) = frame.into_data() {
+                total += data.len() as u64;
+                if total > size {
+                    return Err(ImageError::TooLarge {
+                        what: format!("couche {digest}"),
+                        limit: size,
+                    });
+                }
+                hasher.update(&data);
+                file.write_all(&data)
+                    .await
+                    .map_err(|e| ImageError::io(dest, e))?;
+            }
+        }
+        file.sync_all().await.map_err(|e| ImageError::io(dest, e))?;
+        let actual = format!("sha256:{}", hex::encode(hasher.finalize()));
+        if actual != digest {
+            return Err(ImageError::DigestMismatch {
+                what: format!("couche de {}", self.repository),
+                expected: digest.into(),
+                actual,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn verify(expected: &str, data: &[u8], what: &str) -> Result<(), ImageError> {
+    let actual = format!("sha256:{}", hex::encode(Sha256::digest(data)));
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(ImageError::DigestMismatch {
+            what: what.into(),
+            expected: expected.into(),
+            actual,
+        })
+    }
+}
+
+async fn read_small(resp: hyper::Response<Incoming>, what: &str) -> Result<Vec<u8>, ImageError> {
+    let limited = http_body_util::Limited::new(resp.into_body(), MAX_SMALL as usize);
+    let collected = tokio::time::timeout(IO_TIMEOUT, limited.collect())
+        .await
+        .map_err(|_| ImageError::Registry {
+            registry: "*".into(),
+            message: format!("délai dépassé pour {what}"),
+        })?
+        .map_err(|_| ImageError::TooLarge {
+            what: what.into(),
+            limit: MAX_SMALL,
+        })?;
+    Ok(collected.to_bytes().to_vec())
+}
+
+fn resolve(base: &Uri, location: &str) -> Option<Uri> {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.parse().ok();
+    }
+    if location.starts_with('/') {
+        let s = format!("{}://{}{}", base.scheme_str()?, base.authority()?, location);
+        return s.parse().ok();
+    }
+    None
+}
+
+fn parse_challenge(h: &str) -> Option<HashMap<String, String>> {
+    let rest = h
+        .strip_prefix("Bearer ")
+        .or_else(|| h.strip_prefix("bearer "))?;
+    let mut out = HashMap::new();
+    let mut s = rest.trim();
+    while !s.is_empty() {
+        let (k, after) = s.split_once('=')?;
+        let after = after.trim_start();
+        let (v, tail) = if let Some(q) = after.strip_prefix('"') {
+            let end = q.find('"')?;
+            (&q[..end], &q[end + 1..])
+        } else {
+            after.split_once(',').unwrap_or((after, ""))
+        };
+        out.insert(k.trim().to_ascii_lowercase(), v.to_string());
+        s = tail.trim_start().trim_start_matches(',').trim_start();
+    }
+    Some(out)
+}
+
+fn encode_query(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~:/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Descriptor {
+    #[serde(default)]
+    media_type: String,
+    digest: String,
+    size: u64,
+    #[serde(default)]
+    platform: Option<Platform>,
+}
+
+#[derive(Deserialize)]
+struct Platform {
+    architecture: String,
+    os: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    #[serde(default)]
+    media_type: Option<String>,
+    config: Option<Descriptor>,
+    #[serde(default)]
+    layers: Vec<Descriptor>,
+    #[serde(default)]
+    manifests: Vec<Descriptor>,
+}
+
+fn current_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// Garantit que l'image est en magasin et renvoie ses couches prêtes à monter.
+///
+/// L'image doit être référencée par empreinte et venir d'un registre de
+/// `allowed` (liste effective du namespace ; vide = rien d'autorisé). Une
+/// image déjà complète en magasin ne déclenche aucune requête réseau.
+pub async fn ensure(
+    image: &ImageRef,
+    allowed: &[String],
+    store: &ImageStore,
+    puller: &Puller,
+) -> Result<RootfsLayers, ImageError> {
+    if !registry_allowed(&image.registry, allowed) {
+        let list = if allowed.is_empty() {
+            "aucun".to_string()
+        } else {
+            allowed.join(", ")
+        };
+        return Err(ImageError::RegistryNotAllowed {
+            registry: image.registry.clone(),
+            allowed: list,
+        });
+    }
+    if digest_hex(&image.digest).is_none() {
+        return Err(ImageError::InvalidReference(format!(
+            "{} : empreinte sha256 attendue",
+            image.reference
+        )));
+    }
+    if let Some(r) = store.cached(&image.digest) {
+        return Ok(r);
+    }
+    let mut s = Session {
+        puller,
+        registry: &image.registry,
+        repository: &image.repository,
+        base: puller.base(&image.registry),
+        token: None,
+    };
+
+    let (bytes, ct) = s.fetch_manifest(&image.digest).await?;
+    let mut manifest_digest = image.digest.clone();
+    let mut m: Manifest =
+        serde_json::from_slice(&bytes).map_err(|e| s.err(format!("manifeste illisible : {e}")))?;
+    let media = m.media_type.clone().or(ct).unwrap_or_default();
+    if media.starts_with(MT_OCI_INDEX)
+        || media.starts_with(MT_DOCKER_LIST)
+        || (!m.manifests.is_empty() && m.config.is_none())
+    {
+        let arch = current_arch();
+        let pick = m
+            .manifests
+            .iter()
+            .find(|d| {
+                d.platform
+                    .as_ref()
+                    .is_some_and(|p| p.os == "linux" && p.architecture == arch)
+            })
+            .ok_or_else(|| ImageError::NoPlatform {
+                digest: image.digest.clone(),
+                arch: arch.into(),
+            })?;
+        manifest_digest = pick.digest.clone();
+        if digest_hex(&manifest_digest).is_none() {
+            return Err(ImageError::Unsupported(format!(
+                "empreinte {manifest_digest}"
+            )));
+        }
+        let (inner, _) = s.fetch_manifest(&manifest_digest).await?;
+        m = serde_json::from_slice(&inner)
+            .map_err(|e| s.err(format!("manifeste illisible : {e}")))?;
+        store.write_atomic(&store.blob_path(&manifest_digest).expect("vérifié"), &inner)?;
+    }
+    store.write_atomic(&store.blob_path(&image.digest).expect("vérifié"), &bytes)?;
+    let config = m
+        .config
+        .ok_or_else(|| s.err("manifeste sans configuration"))?;
+    if digest_hex(&config.digest).is_none() {
+        return Err(ImageError::Unsupported(format!(
+            "empreinte {}",
+            config.digest
+        )));
+    }
+    for l in &m.layers {
+        if !l.media_type.is_empty() && !LAYER_TYPES.contains(&l.media_type.as_str()) {
+            return Err(ImageError::Unsupported(format!(
+                "type de couche {}",
+                l.media_type
+            )));
+        }
+        if digest_hex(&l.digest).is_none() {
+            return Err(ImageError::Unsupported(format!("empreinte {}", l.digest)));
+        }
+    }
+
+    let cfg_bytes = s.fetch_small_blob(&config.digest, "configuration").await?;
+    let cfg = ImageConfig::from_oci_json(&cfg_bytes)
+        .map_err(|e| s.err(format!("configuration illisible : {e}")))?;
+    store.write_atomic(
+        &store.blob_path(&config.digest).expect("vérifié"),
+        &cfg_bytes,
+    )?;
+
+    for l in &m.layers {
+        let final_dir = store.layer_path(&l.digest).expect("vérifié");
+        if final_dir.is_dir() {
+            continue;
+        }
+        let blob = tempfile_in(&store.tmp_dir());
+        let work = tempfile_in(&store.tmp_dir());
+        let result = async {
+            s.fetch_blob_to(&l.digest, l.size, &blob).await?;
+            std::fs::create_dir(&work).map_err(|e| ImageError::io(&work, e))?;
+            let (b, w, d) = (blob.clone(), work.clone(), l.digest.clone());
+            tokio::task::spawn_blocking(move || extract_layer(&b, &w, &d))
+                .await
+                .map_err(|e| ImageError::io(&work, std::io::Error::other(e)))??;
+            match std::fs::rename(&work, &final_dir) {
+                Ok(()) => Ok(()),
+                // Tirage concurrent de la même couche : la première gagne.
+                Err(_) if final_dir.is_dir() => Ok(()),
+                Err(e) => Err(ImageError::io(&final_dir, e)),
+            }
+        }
+        .await;
+        let _ = std::fs::remove_file(&blob);
+        if work.exists() {
+            let _ = std::fs::remove_dir_all(&work);
+        }
+        result?;
+    }
+
+    let rec = ImageRecord {
+        manifest: manifest_digest,
+        config: config.digest.clone(),
+        layers: m.layers.iter().map(|l| l.digest.clone()).collect(),
+    };
+    store.save_record(&image.digest, &rec)?;
+    let lower_dirs = rec
+        .layers
+        .iter()
+        .rev()
+        .map(|l| store.layer_path(l).expect("vérifié"))
+        .collect();
+    Ok(RootfsLayers {
+        lower_dirs,
+        config: cfg,
+    })
+}

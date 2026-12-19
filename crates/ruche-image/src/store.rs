@@ -1,0 +1,261 @@
+//! Magasin d'images adressé par empreinte.
+//!
+//! ```text
+//! <dir>/blobs/sha256/<hex>          manifestes, index, configurations
+//! <dir>/images/sha256/<hex>.json    image demandée → manifeste, config, couches
+//! <dir>/layers/sha256/<hex>/        couche décompressée (une seule fois)
+//! <dir>/tmp/                        téléchargements en cours, vidé à l'ouverture
+//! ```
+
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::extract::OPAQUE_XATTR;
+use crate::{ImageError, digest_hex};
+
+/// Configuration d'exécution tirée de l'image.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageConfig {
+    /// Variables d'environnement `CLE=valeur`.
+    pub env: Vec<String>,
+    /// Point d'entrée.
+    pub entrypoint: Vec<String>,
+    /// Commande.
+    pub cmd: Vec<String>,
+    /// Dossier de travail.
+    pub working_dir: Option<String>,
+    /// Utilisateur (`uid`, `uid:gid` ou nom).
+    pub user: Option<String>,
+    /// Signal d'arrêt.
+    pub stop_signal: Option<String>,
+}
+
+impl ImageConfig {
+    /// Lit le JSON de configuration OCI.
+    pub(crate) fn from_oci_json(bytes: &[u8]) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Root {
+            #[serde(default)]
+            config: Option<Inner>,
+        }
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "PascalCase")]
+        struct Inner {
+            env: Option<Vec<String>>,
+            entrypoint: Option<Vec<String>>,
+            cmd: Option<Vec<String>>,
+            working_dir: Option<String>,
+            user: Option<String>,
+            stop_signal: Option<String>,
+        }
+        let root: Root = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let c = root.config.unwrap_or_default();
+        let non_empty = |s: Option<String>| s.filter(|s| !s.is_empty());
+        Ok(Self {
+            env: c.env.unwrap_or_default(),
+            entrypoint: c.entrypoint.unwrap_or_default(),
+            cmd: c.cmd.unwrap_or_default(),
+            working_dir: non_empty(c.working_dir),
+            user: non_empty(c.user),
+            stop_signal: non_empty(c.stop_signal),
+        })
+    }
+}
+
+/// Couches prêtes à monter, couche du haut en premier (ordre `lowerdir`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootfsLayers {
+    /// Dossiers des couches, du haut vers le bas.
+    pub lower_dirs: Vec<PathBuf>,
+    /// Configuration de l'image.
+    pub config: ImageConfig,
+}
+
+impl RootfsLayers {
+    /// Résout un chemin comme le ferait overlayfs (marqueurs de suppression
+    /// et dossiers opaques compris). Sert aux tests et aux diagnostics.
+    pub fn lookup(&self, rel: impl AsRef<Path>) -> Option<PathBuf> {
+        let parts: Vec<_> = rel
+            .as_ref()
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(p) => Some(p.to_owned()),
+                _ => None,
+            })
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        for layer in &self.lower_dirs {
+            let mut cur = layer.clone();
+            let mut opaque = false;
+            for (i, p) in parts.iter().enumerate() {
+                cur.push(p);
+                let last = i + 1 == parts.len();
+                match fs::symlink_metadata(&cur) {
+                    Ok(m) if is_whiteout(&m) => return None,
+                    Ok(_) if last => return Some(cur),
+                    Ok(m) if !m.is_dir() => return None,
+                    Ok(_) => opaque |= is_opaque(&cur),
+                    Err(_) => break,
+                }
+            }
+            if opaque {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+fn is_whiteout(m: &fs::Metadata) -> bool {
+    m.file_type().is_char_device() && m.rdev() == 0
+}
+
+fn is_opaque(dir: &Path) -> bool {
+    let mut buf = [0u8; 4];
+    matches!(rustix::fs::lgetxattr(dir, OPAQUE_XATTR, &mut buf), Ok(1) if buf[0] == b'y')
+}
+
+/// Enregistrement d'une image tirée.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ImageRecord {
+    pub manifest: String,
+    pub config: String,
+    pub layers: Vec<String>,
+}
+
+/// Magasin d'images sur disque.
+#[derive(Debug, Clone)]
+pub struct ImageStore {
+    dir: PathBuf,
+}
+
+impl ImageStore {
+    /// Ouvre (ou crée) le magasin ; vide les téléchargements interrompus.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, ImageError> {
+        let dir = dir.as_ref().to_path_buf();
+        let tmp = dir.join("tmp");
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).map_err(|e| ImageError::io(&tmp, e))?;
+        }
+        for sub in ["blobs/sha256", "images/sha256", "layers/sha256", "tmp"] {
+            let p = dir.join(sub);
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&p)
+                .map_err(|e| ImageError::io(&p, e))?;
+        }
+        Ok(Self { dir })
+    }
+
+    pub(crate) fn tmp_dir(&self) -> PathBuf {
+        self.dir.join("tmp")
+    }
+
+    pub(crate) fn blob_path(&self, digest: &str) -> Option<PathBuf> {
+        digest_hex(digest).map(|h| self.dir.join("blobs/sha256").join(h))
+    }
+
+    pub(crate) fn layer_path(&self, digest: &str) -> Option<PathBuf> {
+        digest_hex(digest).map(|h| self.dir.join("layers/sha256").join(h))
+    }
+
+    fn record_path(&self, digest: &str) -> Option<PathBuf> {
+        digest_hex(digest).map(|h| self.dir.join("images/sha256").join(format!("{h}.json")))
+    }
+
+    /// Écrit un fichier de façon atomique (fichier temporaire puis renommage).
+    pub(crate) fn write_atomic(&self, path: &Path, data: &[u8]) -> Result<(), ImageError> {
+        let tmp = tempfile_in(&self.tmp_dir());
+        fs::write(&tmp, data).map_err(|e| ImageError::io(&tmp, e))?;
+        fs::rename(&tmp, path).map_err(|e| ImageError::io(path, e))
+    }
+
+    pub(crate) fn save_record(&self, digest: &str, rec: &ImageRecord) -> Result<(), ImageError> {
+        let path = self
+            .record_path(digest)
+            .ok_or_else(|| ImageError::InvalidReference(digest.into()))?;
+        let data = serde_json::to_vec(rec).map_err(|e| ImageError::io(&path, e.into()))?;
+        self.write_atomic(&path, &data)
+    }
+
+    fn load_record(&self, digest: &str) -> Option<ImageRecord> {
+        let bytes = fs::read(self.record_path(digest)?).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Image déjà complète en magasin : aucune requête réseau nécessaire.
+    pub(crate) fn cached(&self, digest: &str) -> Option<RootfsLayers> {
+        let rec = self.load_record(digest)?;
+        let config = fs::read(self.blob_path(&rec.config)?).ok()?;
+        let config = ImageConfig::from_oci_json(&config).ok()?;
+        let mut lower_dirs = Vec::with_capacity(rec.layers.len());
+        for l in rec.layers.iter().rev() {
+            let p = self.layer_path(l)?;
+            if !p.is_dir() {
+                return None;
+            }
+            lower_dirs.push(p);
+        }
+        Some(RootfsLayers { lower_dirs, config })
+    }
+
+    /// Supprime les couches, blobs et enregistrements qui ne servent à aucune
+    /// des images `keep` (empreintes demandées). Renvoie le nombre de couches retirées.
+    pub fn gc(&self, keep: &[String]) -> Result<usize, ImageError> {
+        let mut keep_layers = HashSet::new();
+        let mut keep_blobs = HashSet::new();
+        let mut keep_records = HashSet::new();
+        for d in keep {
+            let Some(rec) = self.load_record(d) else {
+                continue;
+            };
+            keep_records.insert(format!("{}.json", digest_hex(d).unwrap_or_default()));
+            keep_blobs.insert(digest_hex(d).unwrap_or_default().to_string());
+            keep_blobs.insert(digest_hex(&rec.manifest).unwrap_or_default().to_string());
+            keep_blobs.insert(digest_hex(&rec.config).unwrap_or_default().to_string());
+            keep_layers.extend(
+                rec.layers
+                    .iter()
+                    .filter_map(|l| digest_hex(l).map(str::to_string)),
+            );
+        }
+        self.sweep("images/sha256", &keep_records)?;
+        self.sweep("blobs/sha256", &keep_blobs)?;
+        self.sweep("layers/sha256", &keep_layers)
+    }
+
+    fn sweep(&self, sub: &str, keep: &HashSet<String>) -> Result<usize, ImageError> {
+        let dir = self.dir.join(sub);
+        let mut removed = 0;
+        for e in fs::read_dir(&dir).map_err(|e| ImageError::io(&dir, e))? {
+            let e = e.map_err(|e| ImageError::io(&dir, e))?;
+            if keep.contains(&*e.file_name().to_string_lossy()) {
+                continue;
+            }
+            let p = e.path();
+            let r = if p.is_dir() {
+                fs::remove_dir_all(&p)
+            } else {
+                fs::remove_file(&p)
+            };
+            r.map_err(|e| ImageError::io(&p, e))?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}
+
+/// Nom unique dans le dossier temporaire du magasin.
+pub(crate) fn tempfile_in(dir: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{}-{n}", std::process::id()))
+}
