@@ -18,7 +18,7 @@
 - `#![forbid(unsafe_code)]` partout sauf `ruche-runtime` et `ruche-net` (`#![deny(unsafe_code)]`, `#[allow]` local + commentaire `// SAFETY:`).
 - TOML : un fichier par objet, deux niveaux d'imbrication au maximum, champ `api = "ruche/v1"` obligatoire.
 - Erreurs : code `Rxxxx`, fichier, ligne, colonne, cause, aide.
-- Plage de ports : `30000–30299` ; API distante 30000, Raft 30001, est-ouest 30002, WireGuard 30003, services 30010–30299.
+- Plage de ports : `30000–30299` ; API distante 30000, Raft 30001, est-ouest 30002, WireGuard 30003, entrées TCP du proxy 30010–30299. Pas de NodePort : aucun port de l'hôte n'est relié directement à un conteneur.
 - Réseau conteneurs : `10.88.0.0/16`, un `/24` par projet, sortie Internet interdite par défaut.
 - Sondes obligatoires ; défauts : interval 10 s, timeout 2 s, failures 3, start_period 60 s.
 - Aucune instance dans l'état `Unknown` n'est arrêtée ni remplacée.
@@ -51,7 +51,7 @@ crates/
   ruche-runtime/   src/{lib,helper,spec,harden,cgroup,volume}.rs
   ruche-net/       src/{lib,bridge,ipam,nft,ports}.rs
   ruche-dns/       src/lib.rs
-  ruche-proxy/     src/{lib,routes,policy,tls,acme,egress}.rs
+  ruche-proxy/     src/{lib,entree,sortie,policy,tls,acme}.rs
   ruche-reconcile/ src/{lib,probe,instance,rollout,fencing}.rs
   ruche-api/       src/{lib,server,auth}.rs
   ruche-cli/       src/{lib,render,commands}.rs
@@ -101,12 +101,12 @@ scripts/it-vm.sh
 
 ### Tâche 3 : objets et validation sémantique
 
-**Fichiers :** `ruche-config/src/{objects,validate,migrate}.rs`, tests `ruche-config/tests/validate.rs`, fixtures `ruche-config/tests/fixtures/{n8n,postgres,web,route,namespace,secret,policy}.toml`.
+**Fichiers :** `ruche-config/src/{objects,validate,migrate}.rs`, tests `ruche-config/tests/validate.rs`, fixtures `ruche-config/tests/fixtures/{n8n,postgres,web,entree-https,entree-tcp,sortie,namespace,secret,policy}.toml`.
 
 **Interfaces :**
 - Consomme : `parse_document`, `Diagnostic`, types de `ruche-core`.
 - Produit :
-  - `enum Object { Namespace(NamespaceSpec), Service(ServiceSpec), Route(RouteSpec), Secret(SecretSpec), Policy(PolicySpec) }` avec `fn key(&self) -> ObjectKey { kind, namespace, name }`.
+  - `enum Object { Namespace(NamespaceSpec), Service(ServiceSpec), Entree(EntreeSpec), Sortie(SortieSpec), Secret(SecretSpec), Policy(PolicySpec) }` avec `fn key(&self) -> ObjectKey { kind, namespace, name }`.
   - `ServiceSpec { name, namespace, image: ImageRef, resources: Resources, probe: Probe, env: BTreeMap<String, EnvValue>, volumes: BTreeMap<Name, VolumeSpec>, ports: Vec<u16>, export: bool }` ; `fn is_stateful(&self) -> bool` (au moins un volume).
   - `enum EnvValue { Plain(String), Secret(Name) }`, `enum Probe { Http{path,port}, Tcp{port}, Exec{cmd} }` + `ProbeTiming` (défauts des contraintes globales).
   - `fn load(path: &Path, source: &str) -> Result<Object, Vec<Diagnostic>>`.
@@ -118,7 +118,7 @@ scripts/it-vm.sh
   - `unknown_field_suggests_closest` : `memroy` → `R0104`, aide `vouliez-vous dire \`memory\` ?`.
   - `image_must_be_pinned` : `ref = "nginx:latest"` → `R0210`, aide `@sha256:`.
   - `secret_value_not_in_service` : `PASSWORD = "x"` dans `[env]` d'une clé contenant `PASSWORD`/`TOKEN`/`SECRET` → avertissement `W0201` proposant `{ secret = "…" }`.
-  - `stateful_detection` : postgres fixture → `is_stateful() == true`, web → `false`.
+  - `entree_tcp_rejects_hote` : `type = "tcp"` avec `hote` → `R0220`. `sortie_requires_domains` : `[vers]` sans `domaines` → `R0230`. `stateful_detection` : postgres fixture → `is_stateful() == true`, web → `false`.
   - `collects_all_errors` : fichier avec 3 erreurs → 3 diagnostics, pas seulement le premier.
 - [ ] **Étapes 2–4 :** échec, implémentation (`serde` + `deny_unknown_fields` remplacé par une passe manuelle pour garder les spans ; suggestions par distance de Levenshtein ≤ 2), tests verts, clippy, deny.
 - [ ] **Étape 5 :** commit `add ruche/v1 objects and semantic validation`.
@@ -255,7 +255,7 @@ scripts/it-vm.sh
 **Fichiers :** `ruche-net/src/{bridge,ipam,nft,ports}.rs`, tests `ruche-net/tests/*.rs`.
 
 **Interfaces :**
-- Produit : `struct Ipam` (`10.88.0.0/16`, un `/24` par projet, persisté via l'état) ; `async fn ensure_project_network(ns: &NamespacePath) -> Result<ProjectNet { bridge: String, gateway: Ipv4Addr, subnet: Ipv4Net }>` ; `async fn attach(instance: &InstanceId, netns: &Path, net: &ProjectNet) -> Result<Ipv4Addr>` ; `fn apply_firewall(nets: &[ProjectNet], allowed_host_ports: &[u16]) -> Result<()>` via l'encodeur `nft` maison (table `inet ruche`, refus par défaut entre ponts et vers l'hôte sauf DNS 53 et proxy) ; `struct PortRange { start: 30000, len: 300 }` avec `allocate(service) -> u16` dans `30010..=30299`.
+- Produit : `struct Ipam` (`10.88.0.0/16`, un `/24` par projet, persisté via l'état) ; `async fn ensure_project_network(ns: &NamespacePath) -> Result<ProjectNet { bridge: String, gateway: Ipv4Addr, subnet: Ipv4Net }>` ; `async fn attach(instance: &InstanceId, netns: &Path, net: &ProjectNet) -> Result<Ipv4Addr>` ; `fn apply_firewall(nets: &[ProjectNet], allowed_host_ports: &[u16]) -> Result<()>` via l'encodeur `nft` maison (table `inet ruche`, refus par défaut entre ponts et vers l'hôte sauf DNS 53 et proxy) ; `struct PortRange { start: 30000, len: 300 }` avec `allocate(entree: &ObjectKey) -> Result<u16>` dans `30010..=30299` (réservé aux entrées `tcp`, respect du quota du namespace).
 
 - [ ] **Étape 1 : tests qui échouent** — unitaires : `ipam_unique_subnets`, `ipam_exhaustion_error`, `port_allocator_bounds`, `reserved_ports_never_allocated`, `reserved_ports_sysctl_value` (chaîne `"30000-30299"` écrite dans `net.ipv4.ip_local_reserved_ports`, en conservant les valeurs existantes), `range_closed_by_default` (règles nft : aucun port de la plage accepté sans attribution), `nft_messages_golden` (octets netlink comparés à des fichiers de référence capturés une fois avec `nft --debug=netlink`) ; `#[ignore]` : `same_project_can_ping`, `other_project_cannot_connect`, `container_cannot_reach_host_ssh`, `container_has_no_default_route_to_internet`.
 - [ ] **Étapes 2–4, Étape 5 :** commit `add project bridges, ipam and nftables firewall`.
@@ -276,9 +276,9 @@ scripts/it-vm.sh
 
 **Interfaces :**
 - Consomme : `Bus`, `can_reach`, `ProjectNet`.
-- Produit : `async fn run(state: StateView, nets: watch::Receiver<Vec<ProjectNet>>) -> Result<()>` ; écoute UDP+TCP 53 sur chaque passerelle ; `fn zone_for(ns: &NamespacePath, state: &Store) -> Zone` (noms `<svc>` et `<svc>.<projet>.<equipe>.ruche.internal`) ; transfert amont seulement si le namespace peut sortir.
+- Produit : `async fn run(state: StateView, nets: watch::Receiver<Vec<ProjectNet>>) -> Result<()>` ; écoute UDP+TCP 53 sur chaque passerelle ; `fn zone_for(ns: &NamespacePath, state: &Store) -> Zone` (noms `<svc>` et `<svc>.<projet>.<equipe>.ruche.internal`) ; transfert amont seulement pour les domaines listés dans une `sortie` du namespace.
 
-- [ ] **Étape 1 : tests qui échouent** — `zone_contains_own_services`, `zone_contains_exported_parent_service`, `zone_excludes_sibling_project`, `nxdomain_for_external_when_egress_denied`, `zone_updates_on_event` (serveur sur `127.0.0.1:0`, client hickory).
+- [ ] **Étape 1 : tests qui échouent** — `zone_contains_own_services`, `zone_contains_exported_parent_service`, `zone_excludes_sibling_project`, `nxdomain_for_external_without_sortie`, `external_resolved_when_listed_in_sortie`, `zone_updates_on_event` (serveur sur `127.0.0.1:0`, client hickory).
 - [ ] **Étapes 2–4, Étape 5 :** commit `add per-namespace internal dns`.
 
 ### Tâche 17 : réconciliateur, sondes et mises à jour
@@ -302,16 +302,16 @@ scripts/it-vm.sh
   - `hot_resize_emits_resize_not_restart`.
 - [ ] **Étapes 2–4, Étape 5 :** commit `add reconciliation loop with probes and rollouts`.
 
-### Tâche 18 : proxy Pingora + rustls, routes et socle
+### Tâche 18 : proxy Pingora + rustls, entrées, sorties et socle
 
-**Fichiers :** `ruche-proxy/src/{lib,routes,policy,tls,egress}.rs`, tests.
+**Fichiers :** `ruche-proxy/src/{lib,entree,sortie,policy,tls}.rs`, tests.
 
 **Interfaces :**
-- Consomme : `RouteSpec`, `PolicySpec`, `Endpoints`, certificats (`CertStore` de la tâche 19, ici un `trait CertSource`).
-- Produit : `fn validate_route(route: &RouteSpec, policy_chain: &[&PolicySpec], services: &Store) -> Result<(), Vec<Diagnostic>>` (codes `R0501` domaine non attribué, `R0502` service absent, `R0503` contraire au socle) ; `struct RouteTable` (immuable, échangée atomiquement via `ArcSwap`) ; `fn run(table: watch::Receiver<RouteTable>, certs: Arc<dyn CertSource>) -> Result<()>` ; proxy de sortie `CONNECT` avec liste de domaines par namespace.
+- Consomme : `EntreeSpec`, `SortieSpec`, `PolicySpec`, `Endpoints`, certificats (`CertStore` de la tâche 19, ici un `trait CertSource`).
+- Produit : `fn validate_entree(e: &EntreeSpec, policy_chain: &[&PolicySpec], services: &Store) -> Result<(), Vec<Diagnostic>>` (codes `R0501` domaine non attribué, `R0502` service absent, `R0503` contraire au socle, `R0504` quota de ports atteint) ; `fn validate_sortie(s: &SortieSpec, parent_chain: &[&SortieSpec]) -> Result<(), Vec<Diagnostic>>` (`R0510` élargit le parent) ; `struct RouteTable` (immuable, échangée atomiquement via `ArcSwap`) ; `fn run(table: watch::Receiver<RouteTable>, certs: Arc<dyn CertSource>) -> Result<()>` ; écoute TCP par entrée `tcp` sur son port attribué ; proxy de sortie `CONNECT` + relais TCP selon les objets `sortie`, compteurs par namespace et domaine.
 - **Étape 0 (essai) :** serveur Pingora minimal avec `pingora-rustls`, `Acceptor::from_server_config` et un résolveur de certificat par SNI ; si ça ne marche pas, s'arrêter et le signaler (spec §10.5).
 
-- [ ] **Étape 1 : tests qui échouent** — `route_outside_assigned_domain_refused`, `route_to_missing_service_refused`, `route_ok_inherited_policy` ; intégration en local : `https_routes_by_host` (deux hôtes, deux certificats rcgen, SNI), `tls_below_minimum_refused`, `security_headers_added`, `rate_limit_returns_429`, `route_change_without_restart` (nouvelle table → effective sans couper les connexions en cours), `egress_denied_domain_403`, `egress_allowed_domain_tunnels`.
+- [ ] **Étape 1 : tests qui échouent** — `entree_outside_assigned_domain_refused`, `entree_to_missing_service_refused`, `entree_ok_inherited_policy`, `sortie_cannot_widen_parent`, `tcp_entree_relays_and_filters_sources`, `no_sortie_means_no_egress` ; intégration en local : `https_routes_by_host` (deux hôtes, deux certificats rcgen, SNI), `tls_below_minimum_refused`, `security_headers_added`, `rate_limit_returns_429`, `entree_change_without_restart` (nouvelle table → effective sans couper les connexions en cours), `egress_denied_domain_403`, `egress_allowed_domain_tunnels`.
 - [ ] **Étapes 2–4 :** + mesure RSS du proxy au repos consignée dans le message de commit (garde-fou pour le critère).
 - [ ] **Étape 5 :** commit `add pingora reverse proxy with rustls, routes and baseline policy`.
 
@@ -332,7 +332,7 @@ scripts/it-vm.sh
 **Interfaces :**
 - Produit : `ruche server` démarre dans l'ordre : état → audit → secrets (verrouillé si pas de parts) → réseau → DNS → proxy → réconciliateur → API ; arrêt propre sur SIGTERM (instances laissées en marche) ; `PR_SET_CHILD_SUBREAPER`.
 
-- [ ] **Étape 1 : tests e2e qui échouent** (`RUCHE_IT=1`, VM) — `e2e_web_behind_tls` : `ruche init`, `unlock`, `apply` d'un namespace, d'une policy, d'un service web et d'une route → `curl --resolve` HTTPS renvoie 200 (certificat Pebble). `e2e_restart_keeps_containers` : `systemctl restart ruche` → le pid du conteneur web est inchangé. `e2e_secret_injected` : variable d'environnement visible dans le conteneur, absente de `ruche get` et du journal d'audit.
+- [ ] **Étape 1 : tests e2e qui échouent** (`RUCHE_IT=1`, VM) — `e2e_web_behind_tls` : `ruche init`, `unlock`, `apply` d'un namespace, d'une policy, d'un service web et d'une `entree` → `curl --resolve` HTTPS renvoie 200 (certificat Pebble). `e2e_restart_keeps_containers` : `systemctl restart ruche` → le pid du conteneur web est inchangé. `e2e_secret_injected` : variable d'environnement visible dans le conteneur, absente de `ruche get` et du journal d'audit.
 - [ ] **Étapes 2–4 :** verts dans la VM ; sortie collée dans le rapport.
 - [ ] **Étape 5 :** commit `wire ruche server end to end`.
 
@@ -350,9 +350,9 @@ scripts/it-vm.sh
 
 ### Tâche 22 : services du propriétaire et vérification du critère
 
-**Fichiers :** `examples/maison/{namespaces,services,routes,secrets}/*.toml`, `docs/guide-demarrage.md`.
+**Fichiers :** `examples/maison/{namespaces,services,entrees,sorties,secrets}/*.toml`, `docs/guide-demarrage.md`.
 
-- [ ] **Étape 1 :** objets TOML pour n8n, PostgreSQL (volume chiffré, service avec état), application web + routes TLS. Test : `ruche apply -f examples/maison --dry-run` sans diagnostic (test CLI).
+- [ ] **Étape 1 :** objets TOML pour n8n, PostgreSQL (volume chiffré, service avec état), application web + entrées HTTPS, et une `sortie` pour les API appelées par n8n. Test : `ruche apply -f examples/maison --dry-run` sans diagnostic (test CLI).
 - [ ] **Étape 2 :** déploiement dans la VM, `n8n` se connecte à PostgreSQL (sonde verte), redémarrage de PostgreSQL → jeton incrémenté, n8n se reconnecte.
 - [ ] **Étape 3 :** banc complet ; si le critère n'est pas atteint, rapport des postes de consommation (proxy, état, tokio) et propositions, **sans** déclarer le jalon terminé.
 - [ ] **Étape 4 :** guide de démarrage (installation, `check`, `init`, parts Shamir, premier service) relu en le suivant pas à pas dans une VM neuve.
