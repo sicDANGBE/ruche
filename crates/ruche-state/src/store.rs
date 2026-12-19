@@ -21,7 +21,7 @@ pub struct VolumeKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     /// Crée ou remplace un objet.
-    Put(Object),
+    Put(Box<Object>),
     /// Supprime un objet.
     Delete(ObjectKey),
     /// Incrémente le jeton d'isolement d'un volume.
@@ -96,6 +96,7 @@ impl Store {
     pub fn apply(&mut self, cmd: Command) -> Applied {
         match cmd {
             Command::Put(o) => {
+                let o = *o;
                 let revision = self.bump();
                 let key = o.key();
                 self.data

@@ -17,11 +17,11 @@ async fn put_then_get_increments_revision() {
     assert_eq!(s.revision(), 0);
     let o = web("a/x", "web");
     assert_eq!(
-        s.apply(Command::Put(o.clone())),
+        s.apply(Command::Put(Box::new(o.clone()))),
         Applied::Put { revision: 1 }
     );
     assert_eq!(
-        s.apply(Command::Put(web("a/x", "api"))),
+        s.apply(Command::Put(Box::new(web("a/x", "api")))),
         Applied::Put { revision: 2 }
     );
     let got = s.get(&o.key()).unwrap();
@@ -40,7 +40,7 @@ async fn delete_emits_event() {
     let mut sub = bus.subscribe(NamespaceFilter::All);
     let mut s = Store::new(bus);
     let o = web("a/x", "web");
-    s.apply(Command::Put(o.clone()));
+    s.apply(Command::Put(Box::new(o.clone())));
     assert_eq!(
         s.apply(Command::Delete(o.key())),
         Applied::Deleted { revision: 2 }
@@ -67,9 +67,9 @@ async fn filter_hides_other_namespaces() {
     let bus = Bus::new(1024);
     let mut sub = bus.subscribe(NamespaceFilter::Within("a/x".parse().unwrap()));
     let mut s = Store::new(bus);
-    s.apply(Command::Put(web("b/y", "web")));
+    s.apply(Command::Put(Box::new(web("b/y", "web"))));
     let mine = web("a/x", "web");
-    s.apply(Command::Put(mine.clone()));
+    s.apply(Command::Put(Box::new(mine.clone())));
     assert_eq!(
         sub.recv().await,
         Event::Changed {
@@ -85,7 +85,7 @@ async fn slow_subscriber_gets_resync() {
     let mut sub = bus.subscribe(NamespaceFilter::All);
     let mut s = Store::new(bus);
     for i in 0..1100 {
-        s.apply(Command::Put(web("a/x", &format!("s{i}"))));
+        s.apply(Command::Put(Box::new(web("a/x", &format!("s{i}")))));
     }
     assert_eq!(sub.recv().await, Event::Resync);
 }
@@ -113,9 +113,9 @@ async fn fence_is_monotonic() {
 #[tokio::test]
 async fn object_key_roundtrips_postcard() {
     let o = web("a/x", "web");
-    let bytes = postcard::to_stdvec(&Command::Put(o.clone())).unwrap();
+    let bytes = postcard::to_stdvec(&Command::Put(Box::new(o.clone()))).unwrap();
     let back: Command = postcard::from_bytes(&bytes).unwrap();
-    assert_eq!(back, Command::Put(o));
+    assert_eq!(back, Command::Put(Box::new(o)));
     let _ = ObjectKey {
         kind: Kind::Service,
         namespace: "a".parse().unwrap(),
