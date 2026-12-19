@@ -1106,6 +1106,11 @@ dependencies = [
 [[package]]
 name = "ruche-authz"
 version = "0.1.0"
+dependencies = [
+ "ruche-config",
+ "ruche-core",
+ "serde",
+]
 
 [[package]]
 name = "ruche-cli"

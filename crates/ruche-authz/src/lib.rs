@@ -1,2 +1,145 @@
-//! ruche-authz
+//! Namespaces à trois niveaux et autorisations. Tout est refusé par défaut.
+//!
+//! Niveaux : `plateforme` (admin plateforme), `equipe` (admin projet),
+//! `equipe/projet` (membres du projet).
 #![forbid(unsafe_code)]
+
+use ruche_config::{Kind, NamespaceSpec, ServiceSpec};
+use ruche_core::NamespacePath;
+use serde::{Deserialize, Serialize};
+
+/// Rôle d'une identité.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    /// Tout le cluster.
+    PlatformAdmin,
+    /// Un namespace de niveau 2 et ses projets.
+    ProjectAdmin,
+    /// Un projet.
+    Member,
+}
+
+/// Rôle accordé sur une portée.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleBinding {
+    /// Rôle.
+    pub role: Role,
+    /// Portée (`plateforme`, `equipe` ou `equipe/projet`).
+    pub scope: NamespacePath,
+}
+
+/// Identité humaine ou de service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    /// Nom affiché et inscrit à l'audit.
+    pub name: String,
+    /// Rôles.
+    pub roles: Vec<RoleBinding>,
+}
+
+/// Action demandée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    /// Lire (sans valeur de secret).
+    Read,
+    /// Créer ou modifier.
+    Write,
+    /// Supprimer.
+    Delete,
+    /// Lire la valeur d'un secret : jamais permis par l'API.
+    ReadSecretValue,
+    /// Rendre un service visible des projets enfants.
+    Export,
+}
+
+/// Décision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Permis.
+    Allow,
+    /// Refusé, avec la raison à afficher.
+    Deny(String),
+}
+
+fn grants(b: &RoleBinding, verb: Verb, kind: Kind, ns: &NamespacePath) -> bool {
+    match b.role {
+        Role::PlatformAdmin => match verb {
+            // Un service exporté doit vivre au niveau 2.
+            Verb::Export => ns.depth() == 1 && !ns.is_platform(),
+            _ => true,
+        },
+        Role::ProjectAdmin => {
+            if b.scope.depth() != 1 || b.scope.is_platform() || !ns.is_within(&b.scope) {
+                return false;
+            }
+            match (verb, kind) {
+                (Verb::Export, Kind::Service) => ns == &b.scope,
+                (Verb::Export, _) => false,
+                (Verb::Read, _) => true,
+                (_, Kind::Policy) => false,
+                // Créer ou supprimer un projet sous son niveau 2.
+                (_, Kind::Namespace) => ns == &b.scope,
+                _ => true,
+            }
+        }
+        Role::Member => {
+            if b.scope.depth() != 2 || ns != &b.scope {
+                return false;
+            }
+            matches!(
+                (verb, kind),
+                (Verb::Read, _)
+                    | (
+                        Verb::Write | Verb::Delete,
+                        Kind::Service | Kind::Porte | Kind::Envol | Kind::Secret
+                    )
+            )
+        }
+    }
+}
+
+/// Décide si `id` peut faire `verb` sur un objet `kind` du namespace `ns`
+/// (pour un objet `namespace`, `ns` est son parent).
+pub fn authorize(id: &Identity, verb: Verb, kind: Kind, ns: &NamespacePath) -> Decision {
+    if verb == Verb::ReadSecretValue {
+        return Decision::Deny("les valeurs de secret ne sont jamais lisibles par l'API".into());
+    }
+    if id.roles.iter().any(|b| grants(b, verb, kind, ns)) {
+        Decision::Allow
+    } else {
+        Decision::Deny(format!(
+            "{} n'a pas le droit de {} un objet `{kind}` dans `{ns}`",
+            id.name,
+            match verb {
+                Verb::Read => "lire",
+                Verb::Write => "écrire",
+                Verb::Delete => "supprimer",
+                Verb::ReadSecretValue => "lire la valeur de",
+                Verb::Export => "exporter",
+            }
+        ))
+    }
+}
+
+/// Un service est joignable depuis `from` s'il est dans le même projet, ou
+/// s'il est exporté par le parent direct de `from`.
+pub fn can_reach(from: &NamespacePath, to: &ServiceSpec) -> bool {
+    &to.namespace == from || (to.export && from.parent().as_ref() == Some(&to.namespace))
+}
+
+/// Registres autorisés, du haut (niveau 2) vers le bas : chaque niveau ne
+/// peut que restreindre. Une liste vide hérite du parent. Rien de déclaré :
+/// aucun registre.
+pub fn effective_registries(chain: &[&NamespaceSpec]) -> Vec<String> {
+    let mut current: Option<Vec<String>> = None;
+    for n in chain {
+        if n.registries.is_empty() {
+            continue;
+        }
+        current = Some(match current {
+            None => n.registries.clone(),
+            Some(c) => c.into_iter().filter(|r| n.registries.contains(r)).collect(),
+        });
+    }
+    current.unwrap_or_default()
+}
