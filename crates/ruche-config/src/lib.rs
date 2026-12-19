@@ -3,7 +3,13 @@
 #![forbid(unsafe_code)]
 
 mod diag;
+mod migrate;
+mod objects;
 mod parse;
+mod validate;
 
 pub use diag::{Diagnostic, Severity, SourceMap};
+pub use migrate::{Migration, migrations};
+pub use objects::*;
 pub use parse::{MAX_DEPTH, RawDocument, SUPPORTED_APIS, parse_document};
+pub use validate::{CodedError, ImageError, Loaded, load, parse_duration};

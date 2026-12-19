@@ -276,6 +276,7 @@ name = "ruche-config"
 version = "0.1.0"
 dependencies = [
  "ruche-core",
+ "thiserror",
  "toml_edit",
 ]
 

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 toml_edit.workspace = true
+thiserror.workspace = true
 ruche-core.workspace = true
 
 [lints]

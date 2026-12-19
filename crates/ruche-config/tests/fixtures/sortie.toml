@@ -1,0 +1,8 @@
+api = "ruche/v1"
+kind = "sortie"
+name = "api-externes"
+namespace = "maison/automatisation"
+
+[vers]
+domaines = ["api.openai.com", "*.googleapis.com"]
+ports = [443]

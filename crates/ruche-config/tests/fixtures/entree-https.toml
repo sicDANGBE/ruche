@@ -1,0 +1,13 @@
+api = "ruche/v1"
+kind = "entree"
+name = "n8n-public"
+namespace = "maison/automatisation"
+
+[ecoute]
+type = "https"
+hote = "n8n.example.org"
+chemin = "/"
+
+[vers]
+service = "n8n"
+port = 5678

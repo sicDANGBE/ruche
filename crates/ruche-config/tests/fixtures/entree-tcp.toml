@@ -1,0 +1,12 @@
+api = "ruche/v1"
+kind = "entree"
+name = "pg-externe"
+namespace = "maison/automatisation"
+
+[ecoute]
+type = "tcp"
+sources = ["203.0.113.0/24"]
+
+[vers]
+service = "postgres"
+port = 5432

@@ -109,7 +109,7 @@ scripts/it-vm.sh
   - `enum Object { Namespace(NamespaceSpec), Service(ServiceSpec), Entree(EntreeSpec), Sortie(SortieSpec), Secret(SecretSpec), Policy(PolicySpec) }` avec `fn key(&self) -> ObjectKey { kind, namespace, name }`.
   - `ServiceSpec { name, namespace, image: ImageRef, resources: Resources, probe: Probe, env: BTreeMap<String, EnvValue>, volumes: BTreeMap<Name, VolumeSpec>, ports: Vec<u16>, export: bool }` ; `fn is_stateful(&self) -> bool` (au moins un volume).
   - `enum EnvValue { Plain(String), Secret(Name) }`, `enum Probe { Http{path,port}, Tcp{port}, Exec{cmd} }` + `ProbeTiming` (défauts des contraintes globales).
-  - `fn load(path: &Path, source: &str) -> Result<Object, Vec<Diagnostic>>`.
+  - `fn load(path: &Path, source: &str) -> Result<Loaded { object: Object, warnings: Vec<Diagnostic> }, Vec<Diagnostic>>`.
   - `trait Migration { fn from(&self) -> &'static str; fn to(&self) -> &'static str; fn apply(&self, doc: &mut toml_edit::DocumentMut) -> Result<(), Diagnostic>; }` et `fn migrations() -> &'static [&'static dyn Migration]` (vide au J1).
 
 - [ ] **Étape 1 : tests qui échouent**

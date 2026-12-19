@@ -1,0 +1,7 @@
+api = "ruche/v1"
+kind = "namespace"
+name = "automatisation"
+namespace = "maison"
+registres = ["docker.io"]
+domaines = ["n8n.example.org"]
+ports_tcp = 2

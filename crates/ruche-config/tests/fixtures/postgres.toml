@@ -1,0 +1,23 @@
+api = "ruche/v1"
+kind = "service"
+name = "postgres"
+namespace = "maison/automatisation"
+ports = [5432]
+
+[image]
+ref = "docker.io/library/postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[resources]
+cpu = "1"
+memory = "256Mi"
+
+[probe]
+tcp = true
+port = 5432
+
+[env]
+POSTGRES_PASSWORD = { secret = "pg-password" }
+
+[volumes.data]
+path = "/var/lib/postgresql/data"
+size = "5Gi"
