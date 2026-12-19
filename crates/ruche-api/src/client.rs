@@ -1,0 +1,106 @@
+use std::path::{Path, PathBuf};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
+use tokio::net::UnixStream;
+
+/// Erreur de connexion à l'API locale.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    /// Socket injoignable.
+    #[error(
+        "impossible de joindre Ruche sur {path} : {source}. Le service `ruche server` tourne-t-il ?"
+    )]
+    Connect {
+        /// Socket.
+        path: PathBuf,
+        /// Cause.
+        source: std::io::Error,
+    },
+    /// Erreur HTTP.
+    #[error("échange avec Ruche interrompu : {0}")]
+    Http(#[from] hyper::Error),
+    /// Requête mal formée.
+    #[error("requête invalide : {0}")]
+    Request(#[from] hyper::http::Error),
+}
+
+/// Client de l'API locale.
+#[derive(Debug, Clone)]
+pub struct ApiClient {
+    socket: PathBuf,
+}
+
+impl ApiClient {
+    /// Client pour le socket `socket`.
+    pub fn new(socket: &Path) -> Self {
+        ApiClient {
+            socket: socket.to_owned(),
+        }
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        headers: &[(&str, &str)],
+    ) -> Result<hyper::Response<hyper::body::Incoming>, ClientError> {
+        let stream =
+            UnixStream::connect(&self.socket)
+                .await
+                .map_err(|source| ClientError::Connect {
+                    path: self.socket.clone(),
+                    source,
+                })?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(conn);
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "ruche");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let body: BoxBody<Bytes, std::convert::Infallible> = match body {
+            Some(b) => Full::new(Bytes::from(b)).boxed(),
+            None => Empty::new().boxed(),
+        };
+        Ok(sender.send_request(req.body(body)?).await?)
+    }
+
+    /// Requête complète : renvoie le code HTTP et le corps.
+    pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, Vec<u8>), ClientError> {
+        let resp = self.send(method, path, body, headers).await?;
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        Ok((status, bytes.to_vec()))
+    }
+
+    /// Flux des changements, une ligne JSON par événement.
+    pub async fn watch(&self) -> Result<Lines<BufReader<DuplexStream>>, ClientError> {
+        let resp = self.send("GET", "/v1/watch", None, &[]).await?;
+        let (reader, mut writer) = tokio::io::duplex(64 * 1024);
+        let mut body = resp.into_body();
+        tokio::spawn(async move {
+            while let Some(Ok(frame)) = body.frame().await {
+                if let Some(data) = frame.data_ref()
+                    && writer.write_all(data).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(BufReader::new(reader).lines())
+    }
+}

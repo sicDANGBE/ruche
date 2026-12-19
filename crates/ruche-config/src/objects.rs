@@ -326,6 +326,13 @@ pub enum SecretSource {
     Value(String),
     /// Valeur aléatoire générée par Ruche, de cette longueur.
     Generate(u16),
+    /// Valeur chiffrée par la clé du namespace : seule forme stockée dans l'état.
+    Sealed {
+        /// Nonce.
+        nonce: Vec<u8>,
+        /// Chiffré.
+        ciphertext: Vec<u8>,
+    },
 }
 
 /// Secret.

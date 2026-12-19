@@ -36,7 +36,7 @@ assert_cmd = "2"
 toml_edit = "0.25"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1.54", features = ["rt", "sync", "macros", "time"] }
+tokio = { version = "1.54", features = ["rt", "sync", "macros", "time", "net", "io-util", "fs"] }
 postcard = { version = "1.2", features = ["use-std"] }
 openraft = { version = "0.10.2", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
 redb = "5"
@@ -51,6 +51,10 @@ zeroize = { version = "1.9", features = ["derive"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 rand_core = "0.10"
 data-encoding = "2"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
 
 [profile.release]
 lto = true

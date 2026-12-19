@@ -1,2 +1,11 @@
-//! ruche-api
+//! API de Ruche : HTTP/1.1 + JSON sur socket Unix, chemins versionnés `/v1/…`.
+//!
+//! L'appelant est identifié par `SO_PEERCRED` (uid, gid). Toute écriture,
+//! suppression ou refus est inscrit au journal d'audit.
 #![forbid(unsafe_code)]
+
+mod client;
+mod server;
+
+pub use client::{ApiClient, ClientError};
+pub use server::{ApiContext, Locked, Resolver, Sealer, serve};
