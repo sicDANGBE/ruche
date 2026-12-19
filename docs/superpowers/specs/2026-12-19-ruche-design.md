@@ -84,7 +84,7 @@ Un workspace, des crates séparés par responsabilité, compilés en un seul bin
 | `ruche-runtime` | Création et arrêt des conteneurs (libcontainer), cgroups v2, durcissement, volumes. |
 | `ruche-net` | Ponts, veth, attribution d'adresses, pare-feu nf_tables, plage de ports. |
 | `ruche-dns` | Serveur DNS interne hickory. |
-| `ruche-proxy` | Reverse proxy Pingora : entrées, sorties, règles socles, ACME. |
+| `ruche-proxy` | Reverse proxy Pingora : portes (entrées), envols (sorties), règles socles, ACME. |
 | `ruche-reconcile` | Boucles de réconciliation, sondes, mises à jour progressives, isolement des instances avec état. |
 | `ruche-api` | Serveur d'API versionné. |
 | `ruche-cli` | Commandes en ligne et rendu des erreurs. |
@@ -137,7 +137,7 @@ path = "/home/node/.n8n"
 size = "1Gi"
 ```
 
-**[À VALIDER]** Forme exacte des objets. Liste des types d'objet au jalon 1 : `namespace`, `service`, `entree`, `sortie`, `secret`, `policy` (règles socles du proxy, admin plateforme uniquement). Un seul objet « service », pas d'empilement Pod / Deployment / ReplicaSet. Un service avec au moins un volume est un « service avec état » : une seule instance active, isolement par jeton (§6.3).
+**[À VALIDER]** Forme exacte des objets. Liste des types d'objet au jalon 1 : `namespace`, `service`, `porte`, `envol`, `secret`, `policy` (règles socles du proxy, admin plateforme uniquement). Un seul objet « service », pas d'empilement Pod / Deployment / ReplicaSet. Un service avec au moins un volume est un « service avec état » : une seule instance active, isolement par jeton (§6.3).
 
 ### 4.2 Erreurs
 
@@ -308,7 +308,7 @@ Trois niveaux avec héritage : admin plateforme, admin projet, projet. Isolation
 | Créer un namespace de niveau 2 | oui | non | non |
 | Créer un projet | oui | oui (sous son niveau 2) | non |
 | `policy` (règles socles) | oui | non | non |
-| `service`, `entree`, `sortie`, `secret` | oui | oui | oui (`entree` et `sortie` dans les limites héritées) |
+| `service`, `porte`, `envol`, `secret` | oui | oui | oui (`porte` et `envol` dans les limites héritées) |
 | Lire les secrets (valeurs) | non (jamais via l'API) | non | non |
 | Exporter un service vers les projets enfants | oui | oui | non |
 
@@ -326,28 +326,28 @@ Trois niveaux avec héritage : admin plateforme, admin projet, projet. Isolation
 - DNS interne avec hickory-dns, par namespace. Maillage WireGuard entre sites (hors jalon 1).
 - Reverse proxy maison sur Pingora (Apache 2.0), entrée publique et proxy de nœud (mTLS est-ouest, suivi du trafic), sans sidecar par conteneur.
 - Règles socles fixées par l'admin plateforme ; routes déclarées par les projets en TOML ; Ruche valide chaque route contre le socle et l'héritage, puis la pousse au proxy.
-- **Décision du 2026-12-19 : pas de NodePort.** Tout trafic qui entre dans le cluster passe par un objet `entree`, tout trafic qui en sort par un objet `sortie`, et les deux passent par le proxy. Aucun port de l'hôte n'est jamais relié directement à un conteneur.
+- **Décision du 2026-12-19 : pas de NodePort.** Tout trafic qui entre dans le cluster passe par un objet `porte`, tout trafic qui en sort par un objet `envol`, et les deux passent par le proxy. Aucun port de l'hôte n'est jamais relié directement à un conteneur.
 - ACME géré par Ruche : certificats stockés chiffrés dans l'état et distribués au proxy.
 
 ### 10.2 Plage de ports **[À VALIDER]**
 
 `30000–30299`, configurable à l'installation, jamais utilisée par autre chose :
 - `30000` API distante (mTLS), `30001` Raft, `30002` proxy est-ouest, `30003` WireGuard (plus tard), `30004–30009` réservés ;
-- `30010–30299` : ports d'écoute du proxy pour les entrées `tls` sur port dédié (broker, base de données), toujours chiffrées. Ce n'est pas un NodePort : le port est tenu par le proxy, qui termine TLS et applique le socle (sources autorisées, limites, journal) avant de relayer.
+- `30010–30299` : ports d'écoute du proxy pour les portes `tls` sur port dédié (broker, base de données), toujours chiffrées. Ce n'est pas un NodePort : le port est tenu par le proxy, qui termine TLS et applique le socle (sources autorisées, limites, journal) avant de relayer.
 - Le port 443 est pris par le proxy d'entrée en plus de la plage ; le 80 seulement si une entrée l'autorise.
 - La plage est hors de la plage éphémère de Linux (32768–60999) et Ruche l'inscrit dans `net.ipv4.ip_local_reserved_ports` ; `ruche init` refuse si un processus y écoute déjà.
 - Pare-feu : refus par défaut sur toute la plage ; un port n'est ouvert que s'il est attribué, et seulement aux sources autorisées (Raft : membres du cluster ; API : réseaux d'administration). Tout le trafic de la plage est en mTLS ; en multi-sites, seul 30003/UDP (WireGuard) est exposé, le reste passe dans le tunnel. Un projet n'expose un port que dans le quota accordé par l'admin plateforme ; chaque ouverture est auditée.
-- Au jalon 1 (une VM) : seul 443 est ouvert par défaut (80 sur demande explicite d'une entrée), l'API passe par le socket Unix, la plage reste fermée tant qu'aucune entrée `tls` n'existe.
+- Au jalon 1 (une VM) : seul 443 est ouvert par défaut (80 sur demande explicite d'une entrée), l'API passe par le socket Unix, la plage reste fermée tant qu'aucune porte `tls` n'existe.
 
 ### 10.3 Réseau des conteneurs au jalon 1 **[À VALIDER]**
 
 - Un pont Linux par projet (`rb-<hachage>`), un sous-réseau `/24` par projet pris dans `10.88.0.0/16`, un veth par instance (`rtnetlink`, MIT).
-- **Pas de routage entre ponts** et sortie Internet **interdite par défaut**. La sortie passe par le proxy, selon les objets `sortie` (§10.6), ce qui donne à la fois le contrôle « ce nœud peut sortir ou pas » et le suivi du trafic. n8n reçoit `HTTPS_PROXY`.
+- **Pas de routage entre ponts** et sortie Internet **interdite par défaut**. La sortie passe par le proxy, selon les objets `envol` (§10.6), ce qui donne à la fois le contrôle « ce nœud peut sortir ou pas » et le suivi du trafic. n8n reçoit `HTTPS_PROXY`.
 - Pare-feu : règles nf_tables par pont (refus par défaut en entrée de l'hôte depuis les conteneurs, sauf DNS et proxy). **[RISQUE] [LICENCE ?]** Les crates Rust de nf_tables reposent sur `libnftnl` (C, **GPL-2.0**) ou sont elles-mêmes sous GPL (`rustables`, GPL-3.0). Proposition : écrire un petit encodeur netlink nf_tables dans `ruche-net` (une douzaine de messages) au-dessus de `netlink-packet-core` / `netlink-sys` (MIT).
 
 ### 10.4 DNS
 
-hickory-server (0.26, MIT OR Apache-2.0) intégré, à l'écoute sur l'adresse de passerelle de chaque pont. Chaque projet ne résout que ses services et les services exportés de son parent ; le reste est transmis à un résolveur amont **seulement** pour les domaines listés dans une `sortie` du namespace. Zone reconstruite à partir du bus à chaque changement.
+hickory-server (0.26, MIT OR Apache-2.0) intégré, à l'écoute sur l'adresse de passerelle de chaque pont. Chaque projet ne résout que ses services et les services exportés de son parent ; le reste est transmis à un résolveur amont **seulement** pour les domaines listés dans une `envol` du namespace. Zone reconstruite à partir du bus à chaque changement.
 
 ### 10.5 Proxy
 
@@ -357,9 +357,9 @@ hickory-server (0.26, MIT OR Apache-2.0) intégré, à l'écoute sur l'adresse d
 - Les règles d'entrée et de sortie sont décrites au §10.6.
 - Est-ouest mTLS entre nœuds : hors jalon 1 (un seul nœud), port réservé.
 
-### 10.6 Entrées et sorties
+### 10.6 Portes et envols (entrées et sorties)
 
-Décision du 2026-12-19 : on reprend le principe ingress / egress de Kubernetes, en français, et sans NodePort.
+Décision du 2026-12-19 : on reprend le principe ingress / egress de Kubernetes, en français, et sans NodePort. Les objets s'appellent `porte` (ce qui entre) et `envol` (ce qui sort), au choix du propriétaire.
 
 **Règles d'exposition (décidées le 2026-12-19)** : on limite strictement ce qui peut entrer.
 
@@ -367,11 +367,11 @@ Décision du 2026-12-19 : on reprend le principe ingress / egress de Kubernetes,
 2. **80** : fermé par défaut. Il n'est ouvert que pour une entrée qui l'autorise explicitement (`http = "redirection"` ou `http = "clair"`). Conséquence : les certificats ACME sont obtenus par le défi **TLS-ALPN-01** sur 443, pas par HTTP-01 (§10.7).
 3. **Ports spécifiques** (broker, base de données…) : possibles, mais **toujours en TLS**. Le proxy écoute sur un port attribué dans `30010–30299`, termine TLS avec un certificat du domaine du namespace, et relaie en clair à l'intérieur du réseau du projet. Option `certificat_client = "requis"` pour exiger un certificat client (mTLS). Aucun port n'est jamais exposé en clair, et aucun n'est relié directement à un conteneur.
 
-**`entree`** (nom provisoire, voir plus bas) : comment le trafic extérieur atteint un service. **[À VALIDER]** Forme proposée :
+**`porte`** (nom choisi par le propriétaire le 2026-12-19) : comment le trafic extérieur atteint un service. **[À VALIDER]** Forme proposée :
 
 ```toml
 api = "ruche/v1"
-kind = "entree"
+kind = "porte"
 name = "n8n-public"
 namespace = "maison/automatisation"
 
@@ -400,11 +400,11 @@ certificat_client = "requis"
 - `tls` : port attribué dans `30010–30299` (affiché par `ruche get`), TLS terminé par le proxy, relais TCP. `sources` facultatif ; sans lui, seules les sources du socle sont admises. Quota de ports par namespace fixé par l'admin plateforme.
 - Refusée si l'hôte n'est pas dans les domaines attribués au namespace, si elle contredit le socle, si le service n'existe pas, ou si le quota de ports est atteint.
 
-**`sortie`** : ce qu'un namespace a le droit de joindre à l'extérieur. Rien n'est permis sans objet `sortie`.
+**`envol`** : ce qu'un namespace a le droit de joindre à l'extérieur. Rien ne sort sans objet `envol`.
 
 ```toml
 api = "ruche/v1"
-kind = "sortie"
+kind = "envol"
 name = "api-externes"
 namespace = "maison/automatisation"
 
@@ -414,7 +414,7 @@ ports = [443]
 ```
 
 - Appliquée par le proxy de sortie (HTTP CONNECT, et relais TCP pour les ports non HTTP). Un enfant ne peut jamais élargir ce que son parent autorise ; l'admin plateforme peut interdire toute sortie à un nœud.
-- Le DNS externe n'est résolu que pour les domaines listés dans une `sortie`.
+- Le DNS externe n'est résolu que pour les domaines listés dans une `envol`.
 - Chaque connexion de sortie est comptée par namespace et par domaine (suivi du trafic).
 
 ### 10.7 ACME

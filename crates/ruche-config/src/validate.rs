@@ -394,8 +394,8 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
     match kind {
         Kind::Namespace => namespace_obj(cx, &root, name?, namespace?),
         Kind::Service => service_obj(cx, &root, name, namespace),
-        Kind::Entree => entree_obj(cx, &root, name, namespace),
-        Kind::Sortie => sortie_obj(cx, &root, name, namespace),
+        Kind::Porte => porte_obj(cx, &root, name, namespace),
+        Kind::Envol => envol_obj(cx, &root, name, namespace),
         Kind::Secret => secret_obj(cx, &root, name, namespace),
         Kind::Policy => policy_obj(cx, &root, name, namespace),
     }
@@ -668,7 +668,7 @@ fn looks_secret(key: &str) -> bool {
     .any(|w| k.contains(w))
 }
 
-fn entree_obj(
+fn porte_obj(
     cx: &mut Cx<'_>,
     root: &Sec<'_>,
     name: Option<Name>,
@@ -677,52 +677,92 @@ fn entree_obj(
     cx.unknown_keys(root, &allowed(&["ecoute", "vers"]));
     let listen = match cx.section(root.t, "ecoute") {
         Some(s) => {
-            cx.unknown_keys(&s, &["type", "hote", "chemin", "sources"]);
+            cx.unknown_keys(
+                &s,
+                &[
+                    "type",
+                    "hote",
+                    "chemin",
+                    "http",
+                    "sources",
+                    "certificat_client",
+                ],
+            );
             let ty = cx.opt_str(&s, "type").unwrap_or_else(|| "https".into());
+            let host = if s.t.contains_key("hote") {
+                cx.opt_str(&s, "hote")
+            } else {
+                cx.err("R0221", format!("une porte `{ty}` doit indiquer `hote`"), s.span.clone()).help =
+                    Some("ajoutez par exemple `hote = \"app.example.org\"` (le nom doit être un domaine attribué au namespace)".into());
+                None
+            };
             match ty.as_str() {
                 "https" => {
-                    if s.t.contains_key("sources") {
-                        let span = Cx::item_span(&s, "sources");
-                        cx.err(
-                            "R0222",
-                            "`sources` ne s'applique qu'aux entrées `tcp`",
-                            span,
-                        );
+                    for k in ["sources", "certificat_client"] {
+                        if s.t.contains_key(k) {
+                            let span = Cx::item_span(&s, k);
+                            cx.err(
+                                "R0222",
+                                format!("`{k}` ne s'applique qu'aux portes `tls`"),
+                                span,
+                            );
+                        }
                     }
-                    let host = if s.t.contains_key("hote") {
-                        cx.opt_str(&s, "hote")
-                    } else {
-                        cx.err(
-                            "R0221",
-                            "une entrée `https` doit indiquer `hote`",
-                            s.span.clone(),
-                        )
-                        .help = Some("ajoutez par exemple `hote = \"app.example.org\"`".into());
-                        None
-                    };
                     let path = cx.opt_str(&s, "chemin").unwrap_or_else(|| "/".into());
-                    host.map(|host| Listen::Https { host, path })
+                    let http = match cx.opt_str(&s, "http").as_deref() {
+                        None | Some("refuse") => Some(HttpMode::Refuse),
+                        Some("redirection") => Some(HttpMode::Redirect),
+                        Some("clair") => Some(HttpMode::Clear),
+                        Some(other) => {
+                            let span = Cx::item_span(&s, "http");
+                            cx.err("R0224", format!("valeur `{other}` inconnue pour `http`"), span).help =
+                                Some("valeurs permises : \"refuse\" (défaut), \"redirection\", \"clair\"".into());
+                            None
+                        }
+                    };
+                    host.zip(http)
+                        .map(|(host, http)| Listen::Https { host, path, http })
                 }
-                "tcp" => {
-                    for k in ["hote", "chemin"] {
+                "tls" => {
+                    for k in ["chemin", "http"] {
                         if s.t.contains_key(k) {
                             let span = Cx::item_span(&s, k);
                             cx.err(
                                 "R0220",
-                                format!("`{k}` ne s'applique pas à une entrée `tcp`"),
+                                format!("`{k}` ne s'applique pas à une porte `tls`"),
                                 span,
                             )
                             .help = Some("retirez ce champ, ou utilisez `type = \"https\"`".into());
                         }
                     }
-                    Some(Listen::Tcp {
-                        sources: cx.str_list(&s, "sources").unwrap_or_default(),
+                    let client_cert = match cx.opt_str(&s, "certificat_client").as_deref() {
+                        None | Some("facultatif") => false,
+                        Some("requis") => true,
+                        Some(other) => {
+                            let span = Cx::item_span(&s, "certificat_client");
+                            cx.err(
+                                "R0225",
+                                format!("valeur `{other}` inconnue pour `certificat_client`"),
+                                span,
+                            )
+                            .help = Some(
+                                "valeurs permises : \"requis\", \"facultatif\" (défaut)".into(),
+                            );
+                            false
+                        }
+                    };
+                    let sources = cx.str_list(&s, "sources").unwrap_or_default();
+                    host.map(|host| Listen::Tls {
+                        host,
+                        sources,
+                        client_cert,
                     })
                 }
                 other => {
                     let span = Cx::item_span(&s, "type");
-                    cx.err("R0223", format!("type d'entrée inconnu `{other}`"), span)
-                        .help = Some("types connus : https, tcp".into());
+                    cx.err("R0223", format!("type de porte inconnu `{other}`"), span).help = Some(
+                        "types connus : https (port 443) et tls (port dédié). Rien n'est jamais exposé en clair : pour un broker ou une base, utilisez `tls`".into(),
+                    );
                     None
                 }
             }
@@ -733,7 +773,7 @@ fn entree_obj(
         }
     };
     let target = target(cx, root);
-    Some(Object::Entree(EntreeSpec {
+    Some(Object::Porte(PorteSpec {
         name: name?,
         namespace: namespace?,
         listen: listen?,
@@ -755,7 +795,7 @@ fn target(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Target> {
         .map(|(service, port)| Target { service, port })
 }
 
-fn sortie_obj(
+fn envol_obj(
     cx: &mut Cx<'_>,
     root: &Sec<'_>,
     name: Option<Name>,
@@ -771,13 +811,13 @@ fn sortie_obj(
     if domains.is_none() && !cx.errors.iter().any(|e| e.code == "R0107") {
         cx.err(
             "R0230",
-            "une sortie doit lister au moins un domaine",
+            "un envol doit lister au moins un domaine",
             s.span.clone(),
         )
         .help = Some("ajoutez par exemple `domaines = [\"api.example.org\"]`".into());
     }
     let ports = cx.port_list(&s, "ports").unwrap_or_else(|| vec![443]);
-    Some(Object::Sortie(SortieSpec {
+    Some(Object::Envol(EnvolSpec {
         name: name?,
         namespace: namespace?,
         domains: domains?,

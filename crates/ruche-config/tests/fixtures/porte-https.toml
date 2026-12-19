@@ -1,5 +1,5 @@
 api = "ruche/v1"
-kind = "entree"
+kind = "porte"
 name = "n8n-public"
 namespace = "maison/automatisation"
 

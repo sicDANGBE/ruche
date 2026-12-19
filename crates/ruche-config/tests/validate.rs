@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use ruche_config::{Diagnostic, EnvValue, Kind, Listen, Object, Probe, Severity, load};
+use ruche_config::{Diagnostic, EnvValue, HttpMode, Kind, Listen, Object, Probe, Severity, load};
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(
@@ -35,9 +35,9 @@ fn fixtures_load() {
         "n8n.toml",
         "postgres.toml",
         "web.toml",
-        "entree-https.toml",
-        "entree-tcp.toml",
-        "sortie.toml",
+        "porte-https.toml",
+        "porte-tls.toml",
+        "envol.toml",
         "namespace.toml",
         "secret.toml",
         "policy.toml",
@@ -138,31 +138,78 @@ fn stateful_detection() {
 }
 
 #[test]
-fn entree_tcp_rejects_hote() {
-    let src =
-        fixture("entree-tcp.toml").replace("type = \"tcp\"", "type = \"tcp\"\nhote = \"x.org\"");
+fn porte_tls_rejects_chemin() {
+    let src = fixture("porte-tls.toml").replace("type = \"tls\"", "type = \"tls\"\nchemin = \"/\"");
     assert!(codes(&load_str(&src).unwrap_err()).contains(&"R0220"));
 }
 
 #[test]
-fn entree_https_requires_hote() {
-    let src = fixture("entree-https.toml").replace("hote = \"n8n.example.org\"\n", "");
+fn porte_tls_requires_hote() {
+    let src = fixture("porte-tls.toml").replace("hote = \"pg.example.org\"\n", "");
     assert!(codes(&load_str(&src).unwrap_err()).contains(&"R0221"));
 }
 
 #[test]
-fn entree_kinds() {
-    let l = load_str(&fixture("entree-tcp.toml")).unwrap();
-    let Object::Entree(e) = &l.object else {
-        panic!()
-    };
-    assert!(matches!(&e.listen, Listen::Tcp { sources } if sources == &["203.0.113.0/24"]));
-    assert_eq!(e.target.port, 5432);
+fn porte_https_requires_hote() {
+    let src = fixture("porte-https.toml").replace("hote = \"n8n.example.org\"\n", "");
+    assert!(codes(&load_str(&src).unwrap_err()).contains(&"R0221"));
 }
 
 #[test]
-fn sortie_requires_domains() {
-    let src = fixture("sortie.toml").replace(
+fn porte_http_default_refuse() {
+    let l = load_str(&fixture("porte-https.toml")).unwrap();
+    let Object::Porte(p) = &l.object else {
+        panic!()
+    };
+    assert!(matches!(
+        &p.listen,
+        Listen::Https {
+            http: HttpMode::Refuse,
+            ..
+        }
+    ));
+    let src = fixture("porte-https.toml")
+        .replace("chemin = \"/\"", "chemin = \"/\"\nhttp = \"redirection\"");
+    let l = load_str(&src).unwrap();
+    let Object::Porte(p) = &l.object else {
+        panic!()
+    };
+    assert!(matches!(
+        &p.listen,
+        Listen::Https {
+            http: HttpMode::Redirect,
+            ..
+        }
+    ));
+    let src =
+        fixture("porte-https.toml").replace("chemin = \"/\"", "chemin = \"/\"\nhttp = \"oui\"");
+    assert!(codes(&load_str(&src).unwrap_err()).contains(&"R0224"));
+}
+
+#[test]
+fn porte_kinds() {
+    let l = load_str(&fixture("porte-tls.toml")).unwrap();
+    let Object::Porte(p) = &l.object else {
+        panic!()
+    };
+    assert!(
+        matches!(&p.listen, Listen::Tls { host, sources, client_cert: true } if host == "pg.example.org" && sources == &["203.0.113.0/24"])
+    );
+    assert_eq!(p.target.port, 5432);
+    assert_eq!(l.object.key().kind, Kind::Porte);
+}
+
+#[test]
+fn plain_tcp_is_refused() {
+    let src = fixture("porte-tls.toml").replace("type = \"tls\"", "type = \"tcp\"");
+    let d = load_str(&src).unwrap_err();
+    let t = d.iter().find(|d| d.code == "R0223").unwrap();
+    assert!(t.help.as_deref().unwrap().contains("tls"));
+}
+
+#[test]
+fn envol_requires_domains() {
+    let src = fixture("envol.toml").replace(
         "domaines = [\"api.openai.com\", \"*.googleapis.com\"]\n",
         "",
     );

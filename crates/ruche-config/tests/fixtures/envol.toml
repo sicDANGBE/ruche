@@ -1,5 +1,5 @@
 api = "ruche/v1"
-kind = "sortie"
+kind = "envol"
 name = "api-externes"
 namespace = "maison/automatisation"
 

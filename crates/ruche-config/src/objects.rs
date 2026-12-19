@@ -15,10 +15,10 @@ pub enum Kind {
     Namespace,
     /// `service`
     Service,
-    /// `entree` : trafic entrant vers un service.
-    Entree,
-    /// `sortie` : trafic sortant autorisé.
-    Sortie,
+    /// `porte` : trafic entrant vers un service.
+    Porte,
+    /// `envol` : trafic sortant autorisé.
+    Envol,
     /// `secret`
     Secret,
     /// `policy` : règles socles (admin plateforme).
@@ -30,8 +30,8 @@ impl Kind {
     pub const ALL: [Kind; 6] = [
         Kind::Namespace,
         Kind::Service,
-        Kind::Entree,
-        Kind::Sortie,
+        Kind::Porte,
+        Kind::Envol,
         Kind::Secret,
         Kind::Policy,
     ];
@@ -41,8 +41,8 @@ impl Kind {
         match self {
             Kind::Namespace => "namespace",
             Kind::Service => "service",
-            Kind::Entree => "entree",
-            Kind::Sortie => "sortie",
+            Kind::Porte => "porte",
+            Kind::Envol => "envol",
             Kind::Secret => "secret",
             Kind::Policy => "policy",
         }
@@ -86,10 +86,10 @@ pub enum Object {
     Namespace(NamespaceSpec),
     /// Service.
     Service(ServiceSpec),
-    /// Entrée.
-    Entree(EntreeSpec),
-    /// Sortie.
-    Sortie(SortieSpec),
+    /// Porte (entrée).
+    Porte(PorteSpec),
+    /// Envol (sortie).
+    Envol(EnvolSpec),
     /// Secret.
     Secret(SecretSpec),
     /// Règles socles.
@@ -102,8 +102,8 @@ impl Object {
         let (kind, namespace, name) = match self {
             Object::Namespace(o) => (Kind::Namespace, o.parent.clone(), o.name.clone()),
             Object::Service(o) => (Kind::Service, o.namespace.clone(), o.name.clone()),
-            Object::Entree(o) => (Kind::Entree, o.namespace.clone(), o.name.clone()),
-            Object::Sortie(o) => (Kind::Sortie, o.namespace.clone(), o.name.clone()),
+            Object::Porte(o) => (Kind::Porte, o.namespace.clone(), o.name.clone()),
+            Object::Envol(o) => (Kind::Envol, o.namespace.clone(), o.name.clone()),
             Object::Secret(o) => (Kind::Secret, o.namespace.clone(), o.name.clone()),
             Object::Policy(o) => (Kind::Policy, o.namespace.clone(), o.name.clone()),
         };
@@ -126,9 +126,9 @@ pub struct NamespaceSpec {
     pub path: NamespacePath,
     /// Registres d'images autorisés (vide = hérité du parent).
     pub registries: Vec<String>,
-    /// Domaines attribués pour les entrées HTTPS.
+    /// Domaines attribués pour les portes.
     pub domains: Vec<String>,
-    /// Nombre de ports d'entrée TCP permis.
+    /// Nombre de portes TLS sur port dédié permises.
     pub tcp_port_quota: u16,
 }
 
@@ -250,24 +250,41 @@ impl ServiceSpec {
     }
 }
 
-/// Façon dont une entrée écoute.
+/// Que faire du port 80 pour une porte HTTPS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HttpMode {
+    /// Port 80 fermé pour cet hôte (défaut).
+    Refuse,
+    /// Port 80 ouvert, redirection 301 vers HTTPS.
+    Redirect,
+    /// Port 80 ouvert, trafic servi en clair (à éviter).
+    Clear,
+}
+
+/// Façon dont une porte écoute. Tout est toujours chiffré côté extérieur.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Listen {
-    /// HTTPS sur 443, tri par hôte et chemin.
+    /// HTTPS sur 443, tri par hôte (SNI) et chemin.
     Https {
         /// Nom d'hôte.
         host: String,
         /// Préfixe de chemin.
         path: String,
+        /// Traitement du port 80.
+        http: HttpMode,
     },
-    /// TCP brut sur un port attribué dans 30010–30299.
-    Tcp {
+    /// TLS sur un port dédié attribué dans 30010–30299, relayé en TCP à l'intérieur.
+    Tls {
+        /// Nom présenté dans le certificat.
+        host: String,
         /// Réseaux sources autorisés (vide = sources du socle).
         sources: Vec<String>,
+        /// Certificat client exigé (mTLS).
+        client_cert: bool,
     },
 }
 
-/// Cible d'une entrée.
+/// Cible d'une porte.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     /// Service.
@@ -276,9 +293,9 @@ pub struct Target {
     pub port: u16,
 }
 
-/// Entrée : trafic extérieur vers un service, toujours via le proxy.
+/// Porte : trafic extérieur vers un service, toujours via le proxy.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct EntreeSpec {
+pub struct PorteSpec {
     /// Nom.
     pub name: Name,
     /// Namespace.
@@ -289,9 +306,9 @@ pub struct EntreeSpec {
     pub target: Target,
 }
 
-/// Sortie : destinations extérieures autorisées pour un namespace.
+/// Envol : destinations extérieures autorisées pour un namespace.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SortieSpec {
+pub struct EnvolSpec {
     /// Nom.
     pub name: Name,
     /// Namespace.
@@ -346,6 +363,6 @@ pub struct PolicySpec {
     pub hsts: bool,
     /// Requêtes par seconde et par IP.
     pub rate_limit_per_ip: u32,
-    /// Sources par défaut des entrées TCP.
+    /// Sources par défaut des portes TLS sur port dédié.
     pub tcp_sources: Vec<String>,
 }
