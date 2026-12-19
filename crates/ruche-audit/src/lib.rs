@@ -205,7 +205,9 @@ impl AuditLog {
         self.head = hash;
         Ok(AppendOutcome {
             hash,
-            checkpoint: (seq % CHECKPOINT_EVERY == 0).then_some(Checkpoint { seq, hash }),
+            checkpoint: seq
+                .is_multiple_of(CHECKPOINT_EVERY)
+                .then_some(Checkpoint { seq, hash }),
         })
     }
 }
