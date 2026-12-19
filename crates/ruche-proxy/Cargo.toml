@@ -7,6 +7,20 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+ruche-core.workspace = true
+ruche-config.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt", "macros"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+pingora-core.workspace = true
+pingora-proxy.workspace = true
+pingora-http.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

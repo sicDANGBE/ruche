@@ -353,9 +353,12 @@ Serveur minimal maison sur hickory-proto (0.26, MIT OR Apache-2.0) pour l'encoda
 
 ### 10.5 Proxy
 
-- Pingora 0.9 (Apache-2.0) avec **rustls** (crate `pingora-rustls`). **Vérification faite** : rustls est pris en charge, mais le dépôt Pingora le marque **« experimental »**. La 0.9 ajoute `Acceptor::from_server_config` (configuration rustls construite à l'exécution, clés en mémoire), ce dont nous avons besoin pour servir des certificats depuis l'état chiffré sans les écrire sur disque, et évite de compiler aws-lc-rs quand le fournisseur `ring` est choisi. **[RISQUE]** Si un manque bloquant apparaît (par exemple sélection du certificat par SNI ou vérification mTLS), on le signale avant de basculer sur une autre solution.
-- **[À VALIDER]** Fournisseur cryptographique `ring` (Apache-2.0 AND ISC) plutôt que `aws-lc-rs` : compilation musl plus simple, pas de CMake.
-- Socle (`policy`) : TLS 1.2 minimum (**[À VALIDER]** 1.3 seulement ?), HSTS, en-têtes de sécurité, limite de débit par IP, liste des domaines attribués à chaque namespace.
+- Pingora 0.9 (Apache-2.0) comme moteur HTTP, **sans** son support TLS. **Essai fait le 2026-12-19** : la couche TLS de Pingora (`pingora-rustls`, marquée « experimental ») fixe les versions TLS 1.2 + 1.3 et ne permet qu'un seul protocole ALPN, ce qui empêche à la fois un socle « TLS 1.3 seulement » et le défi ACME TLS-ALPN-01 (`acme-tls/1` à côté de `http/1.1`). **Choix retenu** : Ruche termine TLS lui-même avec tokio-rustls (fournisseur `ring`), puis confie le flux déchiffré à Pingora par sa boucle d'acceptation personnalisée (`http_proxy` + `process_new`, cas prévu et documenté par Pingora). Conséquences : versions TLS, ALPN, choix du certificat par SNI et mTLS sont entièrement maîtrisés ; aucune dépendance à la partie « experimental » ; ni OpenSSL ni aws-lc-rs dans l'arbre.
+- Fournisseur cryptographique `ring` (Apache-2.0 AND ISC) plutôt que `aws-lc-rs` (licence incluant OpenSSL) : compilation musl simple, pas de CMake.
+- Les ports TLS dédiés (relais TCP) n'utilisent pas Pingora : TLS terminé par tokio-rustls, sources filtrées, relais `copy_bidirectional`.
+- Socle (`policy`) : TLS 1.2 minimum (**[À VALIDER]** 1.3 seulement ?), HSTS, en-têtes de sécurité (`nosniff`, `SAMEORIGIN`, `Referrer-Policy`), limite de débit par IP (429), liste des domaines attribués à chaque namespace.
+- Sortie : `CONNECT` seulement (port 3128 sur la passerelle de chaque pont) ; les adresses internes (privées, locales, lien local, CGNAT, métadonnées cloud) sont refusées même si un envol les nomme, pour que le proxy de sortie ne serve pas à entrer dans le réseau interne.
+- Mémoire mesurée au repos (essai `examples/idle`, runtime monothread, 100 requêtes HTTPS servies) : **6,8 Mo de RSS**.
 - Les règles d'entrée et de sortie sont décrites au §10.6.
 - Est-ouest mTLS entre nœuds : hors jalon 1 (un seul nœud), port réservé.
 

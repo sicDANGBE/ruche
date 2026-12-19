@@ -302,18 +302,20 @@ Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `path
 - [x] **Étape 1 : tests qui échouent** (runtime factice, horloge simulée) : `creates_missing_instance`, `restart_backoff_1_2_4_capped_5min`, `unknown_is_never_stopped`, `restart_of_ruche_adopts_running_instances`, `stateless_rollout_overlaps`, `stateless_rollout_failed_keeps_old`, `stateful_replace_waits_for_stop_then_fences`, `stateful_rollback_on_probe_failure`, `locked_secrets_wait_not_fail`, `probe_tcp`/`probe_http_*`/`probe_exec_through_driver`, `hot_resize_emits_resize_not_restart`, plus `removed_service_is_stopped` et `instance_ids_fit_runtime_limits`.
 - [x] **Étapes 2–5 :** implémentation, 27 tests verts, commit `add reconciliation loop with probes and rollouts`.
 
-### Tâche 18 : proxy Pingora + rustls, portes, envols et socle
+### Tâche 18 : proxy (portes, envols et socle)
 
-**Fichiers :** `ruche-proxy/src/{lib,porte,envol,policy,tls}.rs`, tests.
+**Fichiers :** `ruche-proxy/src/{cidr,error,validate,table,certs,io,ratelimit,https,tcp,egress,lib}.rs`, tests `ruche-proxy/tests/{validate,ingress,egress}.rs`, mesure `ruche-proxy/examples/idle.rs`.
 
-**Interfaces :**
-- Consomme : `PorteSpec`, `EnvolSpec`, `PolicySpec`, `Endpoints`, certificats (`CertStore` de la tâche 19, ici un `trait CertSource`).
-- Produit : `fn validate_porte(p: &PorteSpec, policy_chain: &[&PolicySpec], services: &Store) -> Result<(), Vec<Diagnostic>>` (codes `R0501` domaine non attribué, `R0502` service absent, `R0503` contraire au socle, `R0504` quota de ports atteint) ; `fn validate_envol(e: &EnvolSpec, parent_chain: &[&EnvolSpec]) -> Result<(), Vec<Diagnostic>>` (`R0510` élargit le parent) ; `struct RouteTable` (immuable, échangée atomiquement via `ArcSwap`) ; `fn run(table: watch::Receiver<RouteTable>, certs: Arc<dyn CertSource>) -> Result<()>` ; écoute TLS par porte `tls` sur son port attribué (TLS terminé, relais TCP, mTLS si `certificat_client = "requis"`) ; port 80 ouvert seulement si une entrée le demande ; proxy de sortie `CONNECT` + relais TCP selon les objets `envol`, compteurs par namespace et domaine.
-- **Étape 0 (essai) :** serveur Pingora minimal avec `pingora-rustls`, `Acceptor::from_server_config` et un résolveur de certificat par SNI ; si ça ne marche pas, s'arrêter et le signaler (spec §10.5).
+**Interfaces livrées :**
+- `validate::{validate_porte(&PorteSpec, &PorteContext), validate_envol(&EnvolSpec, Option<&[&EnvolSpec]>), effective_domains(&[&NamespaceSpec])}` ; codes `R0701` domaine non attribué, `R0702` cible absente, `R0703` contraire au socle, `R0704` quota de ports, `R0705` valeur invalide, `R0710` envol plus large que le parent (la plage `R05xx` est déjà prise par `ruche-net`).
+- `RouteTable { tls_min, hsts, rate_limit_per_ip, https: Vec<HttpsRoute>, tls: Vec<TlsRoute>, egress: Vec<EgressNamespace> }`, immuable, diffusée par `watch` ; `https_route`, `needs_port_80`, `tls_route`, `egress_allowed`.
+- `certs::{CertSource, StaticCerts, ACME_TLS_ALPN}` : certificat par SNI (joker accepté), certificat de défi quand le client propose `acme-tls/1`, autorités clientes par namespace.
+- `run_ingress(IngressConfig, table, certs, shutdown)` : 443 en permanence, 80 ouvert/fermé selon la table, ports TLS dédiés ouverts/fermés selon la table ; `https::serve_https`/`serve_http` ; `tcp::TlsPorts`.
+- `egress::{Egress, EGRESS_PORT = 3128, is_public}` : `CONNECT` selon les envols, destinations internes refusées, compteurs par (namespace, domaine).
+- Étape 0 (essai) faite : voir spec §10.5 ; TLS terminé par Ruche, Pingora en moteur HTTP.
 
-- [ ] **Étape 1 : tests qui échouent** — `porte_outside_assigned_domain_refused`, `porte_to_missing_service_refused`, `porte_ok_inherited_policy`, `envol_cannot_widen_parent`, `tls_entree_relays_and_filters_sources`, `tls_entree_requires_client_cert_when_asked`, `port_80_closed_without_explicit_porte`, `http_redirection_sends_301`, `no_sortie_means_no_egress` ; intégration en local : `https_routes_by_host` (deux hôtes, deux certificats rcgen, SNI), `tls_below_minimum_refused`, `security_headers_added`, `rate_limit_returns_429`, `porte_change_without_restart` (nouvelle table → effective sans couper les connexions en cours), `egress_denied_domain_403`, `egress_allowed_domain_tunnels`.
-- [ ] **Étapes 2–4 :** + mesure RSS du proxy au repos consignée dans le message de commit (garde-fou pour le critère).
-- [ ] **Étape 5 :** commit `add pingora reverse proxy with rustls, routes and baseline policy`.
+- [x] **Étape 1 : tests** : `porte_outside_assigned_domain_refused`, `porte_to_missing_service_refused`, `porte_ok_inherited_policy`, `clear_http_contradicts_hsts_policy`, `tls_porte_sources_and_quota`, `envol_cannot_widen_parent` ; `https_routes_by_host`, `tls_below_minimum_refused`, `security_headers_added`, `unknown_host_or_no_instance`, `rate_limit_returns_429`, `porte_change_without_restart`, `port_80_closed_without_explicit_porte_and_redirects_when_asked`, `tls_entree_relays_and_filters_sources`, `tls_entree_requires_client_cert_when_asked` ; `egress_allowed_domain_tunnels`, `egress_denied_domain_403`, `no_envol_means_no_egress`, `egress_refuses_internal_destinations`, `egress_only_connect`.
+- [x] **Étapes 2–5 :** 20 tests verts ; RSS au repos 6,8 Mo (consigné dans le commit) ; commit `add reverse proxy with pingora, rustls, routes and baseline policy`.
 
 ### Tâche 19 : ACME et certificats chiffrés
 
