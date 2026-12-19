@@ -267,13 +267,15 @@ Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `path
 
 ### Tâche 15 : volumes chiffrés et jeton d'isolement
 
-**Fichiers :** `ruche-runtime/src/volume.rs`, `ruche-reconcile/src/fencing.rs`, tests.
+**Fichiers :** `ruche-runtime/src/volume.rs`, `ruche-reconcile/src/fencing.rs`, tests `ruche-runtime/tests/fence.rs`, `ruche-reconcile/tests/fencing.rs`, `ruche/tests/runtime.rs` (VM).
 
-**Interfaces :**
-- Produit : `fn ensure_volume(ns, name, key: &NamespaceFsKey) -> Result<PathBuf>` (dossier fscrypt v2 sous `/var/lib/ruche/volumes/<ns>/<name>`) ; `fn write_fence(vol: &Path, epoch: u64) -> Result<()>` ; `fn check_fence(vol: &Path, epoch: u64) -> Result<(), Stale>` ; `async fn acquire(state: &StateNode, vol: VolumeKey, previous_stopped: bool) -> Result<u64>` qui refuse si `previous_stopped == false`.
+**Interfaces (livrées) :**
+- `volume::add_key(fs_path, &[u8; 64]) -> [u8; 16]` (identifiant fscrypt v2), `remove_key(fs_path, &id)`, `ensure_volume(root, ns, nom, &id, UidRange) -> PathBuf` (dossier fscrypt v2 AES-256-XTS/CTS, possédé par le root du conteneur), `write_fence(vol, epoch)`, `check_fence(vol, epoch) -> Result<(), Stale>` (fichier `<vol>.fence` hors du montage).
+- `fencing::acquire(&StateNode, VolumeKey, previous_stopped) -> Result<u64, FenceError>` (`R0601` si l'instance précédente n'est pas confirmée arrêtée).
+- Option `size` des volumes : **non appliquée au jalon 1** (quota projet ext4 repoussé) ; documentée comme indicative.
 
-- [ ] **Étape 1 : tests qui échouent** — `acquire_requires_previous_stopped`, `epoch_increases`, `stale_epoch_refused` ; `#[ignore]` : `volume_unreadable_without_key` (clé retirée du trousseau → contenu chiffré), `quota_size_enforced` (option `size`, quota projet ext4 ; à défaut, avertissement documenté).
-- [ ] **Étapes 2–4, Étape 5 :** commit `add encrypted namespace volumes and fencing tokens`.
+- [x] **Tests** — `acquire_requires_previous_stopped`, `epoch_increases`, `stale_epoch_refused` ; VM : `volume_unreadable_without_key`, `container_writes_its_encrypted_volume`.
+- [x] **Commit** `add encrypted namespace volumes and fencing tokens`.
 
 ### Tâche 16 : DNS interne
 

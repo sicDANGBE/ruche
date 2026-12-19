@@ -2,7 +2,7 @@
 //! maison : namespaces, pivot_root, capacités, seccomp, Landlock), cgroups v2.
 //!
 //! Le code `unsafe` se limite à `fork` dans l'assistant de lancement (processus
-//! à un seul fil), à `mount_setattr` (absent de rustix) et à un appel
+//! à un seul fil), à `mount_setattr` (absent de rustix), aux ioctl fscrypt et à un appel
 //! `keyctl` de la sonde de test, chacun justifié.
 #![deny(unsafe_code)]
 
@@ -16,6 +16,7 @@ pub mod probe;
 pub mod rootfs;
 pub mod seccomp;
 pub mod spec;
+pub mod volume;
 
 pub use container::run_main;
 pub use error::RuntimeError;

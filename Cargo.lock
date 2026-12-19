@@ -1481,6 +1481,13 @@ version = "0.1.0"
 [[package]]
 name = "ruche-reconcile"
 version = "0.1.0"
+dependencies = [
+ "ruche-core",
+ "ruche-state",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "ruche-runtime"

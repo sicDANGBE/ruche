@@ -337,3 +337,112 @@ async fn image_layers_idmapped_and_shared() {
     );
     ruche_runtime::rootfs::unmount_rootfs(inst.path()).unwrap();
 }
+
+/// Système de fichiers ext4 jetable avec la fonction `encrypt`.
+struct Ext4 {
+    mnt: tempfile::TempDir,
+    _img: tempfile::TempDir,
+}
+
+impl Drop for Ext4 {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("umount")
+            .arg(self.mnt.path())
+            .status();
+    }
+}
+
+fn ext4() -> Ext4 {
+    let img = tempfile::tempdir().unwrap();
+    let file = img.path().join("fs.img");
+    let ok = |c: &mut std::process::Command| assert!(c.status().unwrap().success(), "{c:?}");
+    ok(std::process::Command::new("truncate")
+        .args(["-s", "64M"])
+        .arg(&file));
+    ok(std::process::Command::new("mkfs.ext4")
+        .args(["-q", "-O", "encrypt"])
+        .arg(&file));
+    let mnt = tempfile::tempdir().unwrap();
+    ok(std::process::Command::new("mount")
+        .args(["-o", "loop"])
+        .arg(&file)
+        .arg(mnt.path()));
+    std::fs::set_permissions(mnt.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    Ext4 { mnt, _img: img }
+}
+
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn volume_unreadable_without_key() {
+    use ruche_runtime::volume::{add_key, ensure_volume, remove_key};
+    assert!(it());
+    let fs = ext4();
+    let key = [7u8; 64];
+    let id = add_key(fs.mnt.path(), &key).unwrap();
+    let range = UidRange::for_slot(1);
+    let vol = ensure_volume(&fs.mnt.path().join("volumes"), "e/data", "pg", &id, range).unwrap();
+    std::fs::write(vol.join("secret.txt"), "contenu clair").unwrap();
+    assert_eq!(
+        ensure_volume(&fs.mnt.path().join("volumes"), "e/data", "pg", &id, range).unwrap(),
+        vol,
+        "idempotent"
+    );
+    remove_key(fs.mnt.path(), &id).unwrap();
+    // Sans clé : noms chiffrés, contenu inaccessible.
+    let names: Vec<String> = std::fs::read_dir(&vol)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1);
+    assert_ne!(names[0], "secret.txt", "nom chiffré");
+    assert!(
+        std::fs::read(vol.join(&names[0])).is_err(),
+        "contenu illisible"
+    );
+    // Avec la clé : de nouveau lisible.
+    assert_eq!(add_key(fs.mnt.path(), &key).unwrap(), id);
+    assert_eq!(
+        std::fs::read_to_string(vol.join("secret.txt")).unwrap(),
+        "contenu clair"
+    );
+}
+
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn container_writes_its_encrypted_volume() {
+    use ruche_runtime::spec::VolumeMount;
+    use ruche_runtime::volume::{add_key, ensure_volume};
+    assert!(it());
+    let e = env();
+    let fs = ext4();
+    let id = add_key(fs.mnt.path(), &[9u8; 64]).unwrap();
+    let vol = ensure_volume(&fs.mnt.path().join("volumes"), "e/data", "pg", &id, e.range).unwrap();
+    let image = ImageConfig {
+        entrypoint: vec![
+            "/probe".into(),
+            "__probe".into(),
+            "write".into(),
+            "/data/x".into(),
+        ],
+        ..ImageConfig::default()
+    };
+    let cfg = ContainerConfig {
+        id: "vol".into(),
+        hostname: "vol".into(),
+        image: &image,
+        env: vec![],
+        cpu: Cpu(500),
+        memory: Memory(128 * MIB),
+        volumes: vec![VolumeMount {
+            host: vol.clone(),
+            target: "/data".into(),
+        }],
+    };
+    let spec = build_spec(&cfg, e.rootfs.path(), e.range, None).unwrap();
+    assert_eq!(
+        e.run("vol", &spec).await,
+        Some(0),
+        "le root du conteneur écrit dans son volume"
+    );
+    assert!(vol.join("x").exists());
+}
