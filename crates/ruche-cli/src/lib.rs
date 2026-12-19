@@ -1,2 +1,344 @@
-//! ruche-cli
+//! Ligne de commande de Ruche : définition des commandes et commandes clientes.
 #![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use ruche_api::ApiClient;
+use ruche_config::{Severity, SourceMap};
+use serde_json::Value;
+
+/// Socket de l'API locale par défaut.
+pub const DEFAULT_SOCKET: &str = "/run/ruche/api.sock";
+
+/// Ruche : orchestrateur de conteneurs léger et sûr.
+#[derive(Debug, Parser)]
+#[command(name = "ruche", version, about)]
+pub struct Cli {
+    /// Socket de l'API locale.
+    #[arg(long, global = true, env = "RUCHE_SOCKET", default_value = DEFAULT_SOCKET)]
+    pub socket: PathBuf,
+    /// Commande.
+    #[command(subcommand)]
+    pub command: Commande,
+}
+
+/// Commandes.
+#[derive(Debug, Subcommand)]
+pub enum Commande {
+    /// Vérifie les prérequis du système (noyau, cgroups v2, user namespaces, disque chiffré).
+    Check,
+    /// Crée un cluster à un membre et sa clé maître (affiche 3 parts, 2 suffisent).
+    Init {
+        /// Dossier de données.
+        #[arg(long, default_value = "/var/lib/ruche")]
+        data: PathBuf,
+    },
+    /// Démarre le démon.
+    Server {
+        /// Dossier de données.
+        #[arg(long, default_value = "/var/lib/ruche")]
+        data: PathBuf,
+    },
+    /// Déverrouille Ruche avec 2 parts sur 3 (lues sur l'entrée standard).
+    Unlock,
+    /// Envoie des fichiers d'objets (un fichier ou un dossier de *.toml).
+    Apply {
+        /// Fichier ou dossier.
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Valide localement sans rien envoyer.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Liste ou affiche des objets.
+    Get {
+        /// Type (`service`, `porte`, `envol`, `secret`, `namespace`, `policy`).
+        kind: String,
+        /// Nom.
+        name: Option<String>,
+        /// Namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
+    },
+    /// Supprime un objet.
+    Delete {
+        /// Type.
+        kind: String,
+        /// Nom.
+        name: String,
+        /// Namespace.
+        #[arg(short = 'n', long)]
+        namespace: String,
+    },
+    /// État du cluster.
+    Status,
+    /// Journaux d'un service.
+    Logs {
+        /// Service.
+        service: String,
+    },
+    /// Journal d'audit.
+    Audit {
+        /// Action.
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+    /// Gestion des nœuds.
+    Node {
+        /// Action.
+        #[command(subcommand)]
+        action: NodeAction,
+    },
+    /// Ajoute ce nœud à un cluster existant.
+    Join {
+        /// Adresse d'un membre (port Raft 30001).
+        address: String,
+    },
+}
+
+/// Actions sur l'audit.
+#[derive(Debug, Subcommand)]
+pub enum AuditAction {
+    /// Vérifie la chaîne de hachage.
+    Verify {
+        /// Fichier du journal.
+        #[arg(long, default_value = "/var/lib/ruche/audit.log")]
+        file: PathBuf,
+    },
+}
+
+/// Actions sur les nœuds.
+#[derive(Debug, Subcommand)]
+pub enum NodeAction {
+    /// Exclut un nœud du cluster.
+    Evict {
+        /// Nœud.
+        node: String,
+    },
+}
+
+fn not_yet(what: &str) -> ExitCode {
+    eprintln!("error[R0900]: {what} n'est pas encore disponible au jalon 1");
+    eprintln!("   = aide : le jalon 1 fonctionne sur un seul nœud");
+    ExitCode::FAILURE
+}
+
+/// Exécute une commande qui ne demande pas le démon local en processus.
+/// Renvoie `None` pour `check`, `init`, `server` et `unlock`, gérées par le binaire.
+pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
+    let api = ApiClient::new(&cli.socket);
+    Some(match &cli.command {
+        Commande::Check | Commande::Init { .. } | Commande::Server { .. } | Commande::Unlock => {
+            return None;
+        }
+        Commande::Join { .. } => not_yet("`ruche join`"),
+        Commande::Node {
+            action: NodeAction::Evict { .. },
+        } => not_yet("`ruche node evict`"),
+        Commande::Logs { .. } => not_yet("`ruche logs`"),
+        Commande::Apply { file, dry_run } => apply(&api, file, *dry_run).await,
+        Commande::Get {
+            kind,
+            name,
+            namespace,
+        } => get(&api, kind, name.as_deref(), namespace.as_deref()).await,
+        Commande::Delete {
+            kind,
+            name,
+            namespace,
+        } => delete(&api, kind, name, namespace).await,
+        Commande::Status => status(&api).await,
+        Commande::Audit {
+            action: AuditAction::Verify { file },
+        } => audit_verify(file),
+    })
+}
+
+fn files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if path.is_dir() {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(path)? {
+            let p = e?.path();
+            if p.is_dir() {
+                out.extend(files(&p)?);
+            } else if p.extension().is_some_and(|x| x == "toml") {
+                out.push(p);
+            }
+        }
+        out.sort();
+        Ok(out)
+    } else {
+        Ok(vec![path.to_owned()])
+    }
+}
+
+fn print_diags(list: Option<&Value>) {
+    for d in list.and_then(Value::as_array).into_iter().flatten() {
+        if let Some(r) = d["rendu"].as_str() {
+            eprintln!("{r}");
+        }
+    }
+}
+
+fn fail(e: impl std::fmt::Display) -> ExitCode {
+    eprintln!("erreur : {e}");
+    ExitCode::FAILURE
+}
+
+async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
+    let list = match files(path) {
+        Ok(l) => l,
+        Err(e) => return fail(format!("{} : {e}", path.display())),
+    };
+    let mut ok = true;
+    for f in list {
+        let source = match std::fs::read_to_string(&f) {
+            Ok(s) => s,
+            Err(e) => {
+                ok = false;
+                eprintln!("erreur : {} : {e}", f.display());
+                continue;
+            }
+        };
+        if dry_run {
+            let map = SourceMap::new(&f, &source);
+            match ruche_config::load(&f, &source) {
+                Ok(l) => {
+                    for w in &l.warnings {
+                        eprintln!("{}", w.render(&map));
+                    }
+                    println!("✓ {} valide", l.object.key());
+                }
+                Err(diags) => {
+                    ok = false;
+                    for d in diags.iter().filter(|d| d.severity == Severity::Error) {
+                        eprintln!("{}", d.render(&map));
+                    }
+                }
+            }
+            continue;
+        }
+        let name = f.display().to_string();
+        match api
+            .request(
+                "POST",
+                "/v1/apply",
+                Some(source.into_bytes()),
+                &[("x-ruche-file", &name)],
+            )
+            .await
+        {
+            Ok((200, body)) => {
+                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                print_diags(v.get("avertissements"));
+                println!(
+                    "✓ {} (révision {})",
+                    v["key"].as_str().unwrap_or("?"),
+                    v["revision"]
+                );
+            }
+            Ok((_, body)) => {
+                ok = false;
+                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if v.get("diagnostics").is_some() {
+                    print_diags(v.get("diagnostics"));
+                } else {
+                    eprintln!(
+                        "erreur : {name} : {}",
+                        v["erreur"].as_str().unwrap_or("refusé")
+                    );
+                    if let Some(h) = v["aide"].as_str() {
+                        eprintln!("   = aide : {h}");
+                    }
+                }
+            }
+            Err(e) => return fail(e),
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+async fn get(api: &ApiClient, kind: &str, name: Option<&str>, ns: Option<&str>) -> ExitCode {
+    let path = match (name, ns) {
+        (Some(n), Some(ns)) => format!("/v1/objects/{kind}/{ns}/{n}"),
+        (Some(_), None) => return fail("précisez le namespace avec -n"),
+        (None, Some(ns)) => format!("/v1/objects/{kind}?namespace={ns}"),
+        (None, None) => format!("/v1/objects/{kind}"),
+    };
+    match api.request("GET", &path, None, &[]).await {
+        Ok((200, body)) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let items = match v {
+                Value::Array(a) => a,
+                other => vec![other],
+            };
+            println!("{:<24} {:<20} {:>8}", "NAMESPACE", "NOM", "RÉVISION");
+            for it in items {
+                let key = it["key"].as_str().unwrap_or("");
+                let mut parts: Vec<&str> = key.split('/').collect();
+                let n = parts.pop().unwrap_or("");
+                let ns = parts.get(1..).map(|p| p.join("/")).unwrap_or_default();
+                println!("{ns:<24} {n:<20} {:>8}", it["revision"]);
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((_, body)) => fail(error_text(&body)),
+        Err(e) => fail(e),
+    }
+}
+
+fn error_text(body: &[u8]) -> String {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    v["erreur"].as_str().unwrap_or("refusé").to_owned()
+}
+
+async fn delete(api: &ApiClient, kind: &str, name: &str, ns: &str) -> ExitCode {
+    match api
+        .request(
+            "DELETE",
+            &format!("/v1/objects/{kind}/{ns}/{name}"),
+            None,
+            &[],
+        )
+        .await
+    {
+        Ok((200, _)) => {
+            println!("✓ {kind}/{ns}/{name} supprimé");
+            ExitCode::SUCCESS
+        }
+        Ok((_, body)) => fail(error_text(&body)),
+        Err(e) => fail(e),
+    }
+}
+
+async fn status(api: &ApiClient) -> ExitCode {
+    match api.request("GET", "/v1/status", None, &[]).await {
+        Ok((200, body)) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            println!("Ruche : état à la révision {}", v["revision"]);
+            if v["verrouille"].as_bool() == Some(true) {
+                println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((_, body)) => fail(error_text(&body)),
+        Err(e) => fail(e),
+    }
+}
+
+fn audit_verify(file: &Path) -> ExitCode {
+    match ruche_audit::verify(file, None) {
+        Ok(r) => {
+            let s = if r.entries > 1 { "entrées" } else { "entrée" };
+            println!("✓ journal d'audit intact : {} {s}", r.entries);
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}

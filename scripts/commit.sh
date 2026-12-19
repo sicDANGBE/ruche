@@ -2,6 +2,7 @@
 # Lance les contrôles, puis commite seulement s'ils passent.
 # Usage : scripts/commit.sh "message"
 set -eu
+cargo fmt --all
 if ! scripts/gate.sh > /tmp/ruche-gate.log 2>&1; then
   grep -E "^error|^warning|FAILED|panicked" -A6 /tmp/ruche-gate.log | head -40
   echo "gate: ÉCHEC, rien n'est commité"

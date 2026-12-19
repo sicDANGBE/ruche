@@ -98,6 +98,16 @@ impl Cx<'_> {
     }
 
     fn missing(&mut self, sec: &Sec<'_>, key: &str, example: &str) {
+        // Déjà signalé comme faute de frappe (`memroy` → `memory`) : pas de second message.
+        let typo_help = format!("vouliez-vous dire `{key}` ?");
+        let label = format!("dans {}", sec.label);
+        if self.errors.iter().any(|e| {
+            e.code == "R0104"
+                && e.help.as_deref() == Some(&typo_help)
+                && e.message.ends_with(&label)
+        }) {
+            return;
+        }
         self.err(
             "R0106",
             format!("champ `{key}` manquant dans {}", sec.label),

@@ -1186,6 +1186,9 @@ dependencies = [
  "ruche-runtime",
  "ruche-secrets",
  "ruche-state",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1235,6 +1238,14 @@ dependencies = [
 [[package]]
 name = "ruche-cli"
 version = "0.1.0"
+dependencies = [
+ "clap",
+ "ruche-api",
+ "ruche-audit",
+ "ruche-config",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "ruche-config"
