@@ -1,0 +1,165 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ruche_config::{Kind, Object, load};
+use ruche_state::{Applied, Command, Options, StateNode};
+
+fn web(name: &str) -> Command {
+    let src = format!(
+        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"{name}\"\nnamespace = \"a/x\"\n[image]\nref = \"docker.io/x/y@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n",
+        "0".repeat(64)
+    );
+    let o: Object = load(Path::new("t.toml"), &src).unwrap().object;
+    Command::Put(Box::new(o))
+}
+
+fn opts(snapshot_every: u64) -> Options {
+    Options {
+        snapshot_every,
+        ..Options::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_member_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = StateNode::open(dir.path(), 1, opts(10_000)).await.unwrap();
+    let mut last = Applied::NotFound;
+    for i in 0..100 {
+        last = node.write(web(&format!("s{i}"))).await.unwrap();
+    }
+    assert_eq!(last, Applied::Put { revision: 100 });
+    assert_eq!(node.read().revision(), 100);
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_replays_log() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let node = StateNode::open(dir.path(), 1, opts(10_000)).await.unwrap();
+        for i in 0..20 {
+            node.write(web(&format!("s{i}"))).await.unwrap();
+        }
+        node.shutdown().await;
+    }
+    let node = StateNode::open(dir.path(), 1, opts(10_000)).await.unwrap();
+    node.wait_applied(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(node.read().revision(), 20);
+    assert_eq!(node.read().list(Kind::Service, None).len(), 20);
+    assert_eq!(
+        node.write(web("encore")).await.unwrap(),
+        Applied::Put { revision: 21 }
+    );
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_then_compact() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let node = StateNode::open(dir.path(), 1, opts(50)).await.unwrap();
+        for i in 0..120 {
+            node.write(web(&format!("s{i}"))).await.unwrap();
+        }
+        let mut purged = false;
+        for _ in 0..50 {
+            let stats = node.disk_stats().unwrap();
+            if stats.snapshot_present && stats.log_entries < 120 {
+                purged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            purged,
+            "aucun instantané ou journal non compacté : {:?}",
+            node.disk_stats()
+        );
+        node.shutdown().await;
+    }
+    let node = StateNode::open(dir.path(), 1, opts(50)).await.unwrap();
+    node.wait_applied(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(node.read().revision(), 120);
+    node.shutdown().await;
+}
+
+/// Aide lancée dans un processus séparé : écrit puis s'arrête brutalement.
+#[test]
+#[ignore = "aide de abrupt_stop_recovers_committed_writes"]
+fn crash_helper() {
+    let Ok(dir) = std::env::var("RUCHE_CRASH_DIR") else {
+        return;
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let node = StateNode::open(Path::new(&dir), 1, opts(10_000))
+            .await
+            .unwrap();
+        for i in 0..10 {
+            node.write(web(&format!("s{i}"))).await.unwrap();
+        }
+    });
+    std::process::abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abrupt_stop_recovers_committed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["crash_helper", "--exact", "--ignored", "--nocapture"])
+        .env("RUCHE_CRASH_DIR", dir.path())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "l'aide devait s'arrêter brutalement");
+    let node = StateNode::open(dir.path(), 1, opts(10_000)).await.unwrap();
+    node.wait_applied(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(node.read().revision(), 10);
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupted_file_is_an_error_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let node = StateNode::open(dir.path(), 1, opts(10_000)).await.unwrap();
+        node.write(web("a")).await.unwrap();
+        node.shutdown().await;
+    }
+    let f = dir.path().join("raft.redb");
+    let len = std::fs::metadata(&f).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_len(len / 3)
+        .unwrap();
+    let err = StateNode::open(dir.path(), 1, opts(10_000))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("raft.redb"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batched_fsync() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = Arc::new(StateNode::open(dir.path(), 1, opts(100_000)).await.unwrap());
+    let before = node.disk_stats().unwrap().commits;
+    let mut tasks = Vec::new();
+    for i in 0..500 {
+        let n = node.clone();
+        tasks.push(tokio::spawn(async move {
+            n.write(web(&format!("s{i}"))).await.unwrap()
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let commits = node.disk_stats().unwrap().commits - before;
+    assert!(commits < 500, "{commits} commits pour 500 écritures");
+    assert_eq!(node.read().revision(), 500);
+}

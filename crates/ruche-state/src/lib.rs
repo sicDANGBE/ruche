@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 mod bus;
+mod raft;
 mod store;
 
 pub use bus::{Bus, Event, NamespaceFilter, Subscription};
+pub use raft::{DiskStats, NoNetwork, Options, StateError, StateNode, TypeConfig};
 pub use store::{Applied, Command, Snapshot, Store, Versioned, VolumeKey};

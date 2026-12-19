@@ -13,10 +13,14 @@ serde.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 postcard.workspace = true
+openraft.workspace = true
+redb.workspace = true
+futures.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 
 tokio = { workspace = true, features = ["rt-multi-thread"] }

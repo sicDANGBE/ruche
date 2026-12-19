@@ -21,6 +21,8 @@ Ruche est un orchestrateur de conteneurs et de cycle de vie, écrit entièrement
 2. Très faible consommation au repos.
 3. Prise en main simple pour des équipes qui ne connaissent pas le cloud.
 
+**Pour qui (précisé par le propriétaire le 2026-12-19).** Les structures trop petites pour faire tourner leur propre Kubernetes, mais qui ne veulent pas non plus quitter le cloud : elles louent quelques petites VM et veulent y héberger une solution logicielle complète. Ruche doit leur apporter les avantages de Kubernetes par rapport à des VM gérées à la main (déclaratif, autoréparation, mises à jour sans coupure, isolation), et permettre de faire tenir **beaucoup plus de services sur de petites VM** qu'une installation directe sur VM ou qu'un Kubernetes. La densité par Go de RAM est donc un objectif produit, pas seulement le critère du banc.
+
 **[À VALIDER]** Ordre de priorité ci-dessus. Exemple de conflit : seccomp strict coûte un peu de CPU au démarrage des conteneurs ; la sécurité gagne.
 
 ### 1.1 Critère de réussite du jalon 1
@@ -331,11 +333,11 @@ Trois niveaux avec héritage : admin plateforme, admin projet, projet. Isolation
 
 `30000–30299`, configurable à l'installation, jamais utilisée par autre chose :
 - `30000` API distante (mTLS), `30001` Raft, `30002` proxy est-ouest, `30003` WireGuard (plus tard), `30004–30009` réservés ;
-- `30010–30299` : ports d'écoute du proxy pour les entrées non HTTP (TCP brut, par exemple un PostgreSQL accessible depuis l'extérieur), attribués par Ruche à la création d'une `entree` de type `tcp`. Ce n'est pas un NodePort : le port est tenu par le proxy, qui applique le socle (sources autorisées, limites, journal) avant de relayer.
-- Les ports publics 80 et 443 sont pris par le proxy d'entrée en plus de la plage.
+- `30010–30299` : ports d'écoute du proxy pour les entrées `tls` sur port dédié (broker, base de données), toujours chiffrées. Ce n'est pas un NodePort : le port est tenu par le proxy, qui termine TLS et applique le socle (sources autorisées, limites, journal) avant de relayer.
+- Le port 443 est pris par le proxy d'entrée en plus de la plage ; le 80 seulement si une entrée l'autorise.
 - La plage est hors de la plage éphémère de Linux (32768–60999) et Ruche l'inscrit dans `net.ipv4.ip_local_reserved_ports` ; `ruche init` refuse si un processus y écoute déjà.
 - Pare-feu : refus par défaut sur toute la plage ; un port n'est ouvert que s'il est attribué, et seulement aux sources autorisées (Raft : membres du cluster ; API : réseaux d'administration). Tout le trafic de la plage est en mTLS ; en multi-sites, seul 30003/UDP (WireGuard) est exposé, le reste passe dans le tunnel. Un projet n'expose un port que dans le quota accordé par l'admin plateforme ; chaque ouverture est auditée.
-- Au jalon 1 (une VM) : seuls 80 et 443 sont ouverts, l'API passe par le socket Unix, la plage reste fermée.
+- Au jalon 1 (une VM) : seul 443 est ouvert par défaut (80 sur demande explicite d'une entrée), l'API passe par le socket Unix, la plage reste fermée tant qu'aucune entrée `tls` n'existe.
 
 ### 10.3 Réseau des conteneurs au jalon 1 **[À VALIDER]**
 
@@ -359,7 +361,13 @@ hickory-server (0.26, MIT OR Apache-2.0) intégré, à l'écoute sur l'adresse d
 
 Décision du 2026-12-19 : on reprend le principe ingress / egress de Kubernetes, en français, et sans NodePort.
 
-**`entree`** : comment le trafic extérieur atteint un service. **[À VALIDER]** Forme proposée :
+**Règles d'exposition (décidées le 2026-12-19)** : on limite strictement ce qui peut entrer.
+
+1. **443** : tout ce qui arrive par un nom DNS passe par 443, en TLS, trié par nom d'hôte (SNI) puis par chemin. C'est le seul port ouvert par défaut.
+2. **80** : fermé par défaut. Il n'est ouvert que pour une entrée qui l'autorise explicitement (`http = "redirection"` ou `http = "clair"`). Conséquence : les certificats ACME sont obtenus par le défi **TLS-ALPN-01** sur 443, pas par HTTP-01 (§10.7).
+3. **Ports spécifiques** (broker, base de données…) : possibles, mais **toujours en TLS**. Le proxy écoute sur un port attribué dans `30010–30299`, termine TLS avec un certificat du domaine du namespace, et relaie en clair à l'intérieur du réseau du projet. Option `certificat_client = "requis"` pour exiger un certificat client (mTLS). Aucun port n'est jamais exposé en clair, et aucun n'est relié directement à un conteneur.
+
+**`entree`** (nom provisoire, voir plus bas) : comment le trafic extérieur atteint un service. **[À VALIDER]** Forme proposée :
 
 ```toml
 api = "ruche/v1"
@@ -368,17 +376,28 @@ name = "n8n-public"
 namespace = "maison/automatisation"
 
 [ecoute]
-type = "https"            # "https" (défaut) ou "tcp"
-hote = "n8n.example.org"  # https seulement
-chemin = "/"
+type = "https"            # "https" (défaut, port 443) ou "tls" (port dédié)
+hote = "n8n.example.org"
+chemin = "/"              # https seulement
+http = "refuse"           # "refuse" (défaut), "redirection" vers https, ou "clair"
 
 [vers]
 service = "n8n"
 port = 5678
 ```
 
-- `https` : le proxy écoute sur 443 (et 80 pour ACME et la redirection), trie par nom d'hôte (SNI) et chemin, termine TLS avec un certificat ACME.
-- `tcp` : le proxy écoute sur un port attribué dans `30010–30299` et relaie. Champ facultatif `sources = ["203.0.113.0/24"]` ; sans lui, seules les sources du socle sont admises. Quota de ports par namespace fixé par l'admin plateforme.
+Exemple de port dédié pour un PostgreSQL joignable de l'extérieur :
+
+```toml
+[ecoute]
+type = "tls"
+hote = "pg.example.org"   # nom du certificat présenté
+sources = ["203.0.113.0/24"]
+certificat_client = "requis"
+```
+
+- `https` : 443, tri par hôte et chemin, certificat ACME.
+- `tls` : port attribué dans `30010–30299` (affiché par `ruche get`), TLS terminé par le proxy, relais TCP. `sources` facultatif ; sans lui, seules les sources du socle sont admises. Quota de ports par namespace fixé par l'admin plateforme.
 - Refusée si l'hôte n'est pas dans les domaines attribués au namespace, si elle contredit le socle, si le service n'existe pas, ou si le quota de ports est atteint.
 
 **`sortie`** : ce qu'un namespace a le droit de joindre à l'extérieur. Rien n'est permis sans objet `sortie`.
@@ -400,7 +419,7 @@ ports = [443]
 
 ### 10.7 ACME
 
-`instant-acme` (Apache-2.0), défi HTTP-01 servi par le proxy. Clé de compte et certificats chiffrés avec la clé du namespace plateforme dans l'état. Renouvellement à 30 jours de l'expiration. **[À VALIDER]** Let's Encrypt par défaut, environnement de test (staging) pour le banc.
+`instant-acme` (Apache-2.0), défi **TLS-ALPN-01** servi par le proxy sur 443 (le port 80 restant fermé par défaut) ; certificat de défi produit par `rcgen` avec l'extension `acmeIdentifier`. **[RISQUE]** à vérifier avec Pingora : choisir le certificat selon l'ALPN `acme-tls/1` dans le résolveur rustls. Repli : HTTP-01 sur 80 ouvert le temps du défi. Clé de compte et certificats chiffrés avec la clé du namespace plateforme dans l'état. Renouvellement à 30 jours de l'expiration. **[À VALIDER]** Let's Encrypt par défaut, environnement de test (staging) pour le banc.
 
 ---
 

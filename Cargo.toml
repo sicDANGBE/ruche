@@ -38,6 +38,10 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.54", features = ["rt", "sync", "macros", "time"] }
 postcard = { version = "1.2", features = ["use-std"] }
+openraft = { version = "0.10.2", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
+redb = "5"
+futures = "0.3"
+tempfile = "3"
 
 [profile.release]
 lto = true

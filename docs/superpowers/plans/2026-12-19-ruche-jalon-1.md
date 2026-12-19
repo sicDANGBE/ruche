@@ -18,7 +18,7 @@
 - `#![forbid(unsafe_code)]` partout sauf `ruche-runtime` et `ruche-net` (`#![deny(unsafe_code)]`, `#[allow]` local + commentaire `// SAFETY:`).
 - TOML : un fichier par objet, deux niveaux d'imbrication au maximum, champ `api = "ruche/v1"` obligatoire.
 - Erreurs : code `Rxxxx`, fichier, ligne, colonne, cause, aide.
-- Plage de ports : `30000–30299` ; API distante 30000, Raft 30001, est-ouest 30002, WireGuard 30003, entrées TCP du proxy 30010–30299. Pas de NodePort : aucun port de l'hôte n'est relié directement à un conteneur.
+- Plage de ports : `30000–30299` ; API distante 30000, Raft 30001, est-ouest 30002, WireGuard 30003, entrées `tls` sur port dédié 30010–30299 (toujours chiffrées). Seul 443 est ouvert par défaut ; 80 seulement si une entrée le demande (`http = "redirection"|"clair"`). Pas de NodePort : aucun port de l'hôte n'est relié directement à un conteneur.
 - Réseau conteneurs : `10.88.0.0/16`, un `/24` par projet, sortie Internet interdite par défaut.
 - Sondes obligatoires ; défauts : interval 10 s, timeout 2 s, failures 3, start_period 60 s.
 - Aucune instance dans l'état `Unknown` n'est arrêtée ni remplacée.
@@ -101,7 +101,7 @@ scripts/it-vm.sh
 
 ### Tâche 3 : objets et validation sémantique
 
-**Fichiers :** `ruche-config/src/{objects,validate,migrate}.rs`, tests `ruche-config/tests/validate.rs`, fixtures `ruche-config/tests/fixtures/{n8n,postgres,web,entree-https,entree-tcp,sortie,namespace,secret,policy}.toml`.
+**Fichiers :** `ruche-config/src/{objects,validate,migrate}.rs`, tests `ruche-config/tests/validate.rs`, fixtures `ruche-config/tests/fixtures/{n8n,postgres,web,entree-https,entree-tls,sortie,namespace,secret,policy}.toml`.
 
 **Interfaces :**
 - Consomme : `parse_document`, `Diagnostic`, types de `ruche-core`.
@@ -118,7 +118,7 @@ scripts/it-vm.sh
   - `unknown_field_suggests_closest` : `memroy` → `R0104`, aide `vouliez-vous dire \`memory\` ?`.
   - `image_must_be_pinned` : `ref = "nginx:latest"` → `R0210`, aide `@sha256:`.
   - `secret_value_not_in_service` : `PASSWORD = "x"` dans `[env]` d'une clé contenant `PASSWORD`/`TOKEN`/`SECRET` → avertissement `W0201` proposant `{ secret = "…" }`.
-  - `entree_tcp_rejects_hote` : `type = "tcp"` avec `hote` → `R0220`. `sortie_requires_domains` : `[vers]` sans `domaines` → `R0230`. `stateful_detection` : postgres fixture → `is_stateful() == true`, web → `false`.
+  - `entree_tls_rejects_chemin` : `type = "tls"` avec `chemin` → `R0220`. `entree_tls_requires_hote` → `R0221`. `entree_http_default_refuse` : sans `http`, la valeur est `refuse`. `sortie_requires_domains` : `[vers]` sans `domaines` → `R0230`. `stateful_detection` : postgres fixture → `is_stateful() == true`, web → `false`.
   - `collects_all_errors` : fichier avec 3 erreurs → 3 diagnostics, pas seulement le premier.
 - [ ] **Étapes 2–4 :** échec, implémentation (`serde` + `deny_unknown_fields` remplacé par une passe manuelle pour garder les spans ; suggestions par distance de Levenshtein ≤ 2), tests verts, clippy, deny.
 - [ ] **Étape 5 :** commit `add ruche/v1 objects and semantic validation`.
@@ -145,14 +145,15 @@ scripts/it-vm.sh
 
 **Interfaces :**
 - Consomme : `Store`, `Command`, `Bus`.
-- Produit : `struct StateNode` ; `async fn StateNode::open(dir: &Path, node_id: u64) -> Result<Self>` (initialise un cluster à 1 membre s'il est vide) ; `async fn write(&self, cmd: Command) -> Result<u64 /*revision*/>` ; `fn read(&self) -> StoreReadGuard` ; `fn bus(&self) -> &Bus`. Encodage `postcard` avec octet de version en tête.
+- Produit : `struct StateNode` ; `async fn StateNode::open(dir: &Path, node_id: u64) -> Result<Self>` (initialise un cluster à 1 membre s'il est vide) ; `async fn write(&self, cmd: Command) -> Result<Applied, StateError>` ; `fn read(&self) -> StoreReadGuard` ; `fn bus(&self) -> &Bus`. Encodage `postcard` avec octet de version en tête.
 
 - [ ] **Étape 1 : tests qui échouent**
   - `single_member_commits` : 100 écritures → revision 100.
   - `restart_replays_log` : écrire, fermer, rouvrir → même état.
-  - `snapshot_then_compact` : 10 001 écritures → un instantané existe, le journal ne contient plus les entrées couvertes, rouvrir donne le même état.
-  - `torn_write_recovers` : tronquer le fichier redb au milieu de la dernière transaction (copie puis `set_len`) → réouverture sans panique, état = dernière transaction validée.
-  - `batched_fsync` : 1 000 écritures concurrentes → nombre de commits redb < 1 000 (compteur exposé en test).
+  - `snapshot_then_compact` : seuil d'instantané réglé à 50 (option), 120 écritures → un instantané existe, le journal ne contient plus les entrées couvertes, rouvrir donne le même état.
+  - `abrupt_stop_recovers_committed_writes` : un processus enfant écrit 10 entrées puis `abort()` → réouverture, état = 10 écritures.
+  - `corrupted_file_is_an_error_not_a_panic` : fichier redb tronqué → erreur qui nomme `raft.redb`, pas de panique.
+  - `batched_fsync` : 500 écritures concurrentes → nombre de commits redb < 500 (compteur exposé en test).
 - [ ] **Étapes 2–4 :** échec, implémentation (`openraft` avec `RaftLogStorage` + `RaftStateMachine` sur redb, réseau factice pour 1 membre), verts.
 - [ ] **Étape 5 :** commit `add single-member openraft state backed by redb`.
 
@@ -255,7 +256,7 @@ scripts/it-vm.sh
 **Fichiers :** `ruche-net/src/{bridge,ipam,nft,ports}.rs`, tests `ruche-net/tests/*.rs`.
 
 **Interfaces :**
-- Produit : `struct Ipam` (`10.88.0.0/16`, un `/24` par projet, persisté via l'état) ; `async fn ensure_project_network(ns: &NamespacePath) -> Result<ProjectNet { bridge: String, gateway: Ipv4Addr, subnet: Ipv4Net }>` ; `async fn attach(instance: &InstanceId, netns: &Path, net: &ProjectNet) -> Result<Ipv4Addr>` ; `fn apply_firewall(nets: &[ProjectNet], allowed_host_ports: &[u16]) -> Result<()>` via l'encodeur `nft` maison (table `inet ruche`, refus par défaut entre ponts et vers l'hôte sauf DNS 53 et proxy) ; `struct PortRange { start: 30000, len: 300 }` avec `allocate(entree: &ObjectKey) -> Result<u16>` dans `30010..=30299` (réservé aux entrées `tcp`, respect du quota du namespace).
+- Produit : `struct Ipam` (`10.88.0.0/16`, un `/24` par projet, persisté via l'état) ; `async fn ensure_project_network(ns: &NamespacePath) -> Result<ProjectNet { bridge: String, gateway: Ipv4Addr, subnet: Ipv4Net }>` ; `async fn attach(instance: &InstanceId, netns: &Path, net: &ProjectNet) -> Result<Ipv4Addr>` ; `fn apply_firewall(nets: &[ProjectNet], allowed_host_ports: &[u16]) -> Result<()>` via l'encodeur `nft` maison (table `inet ruche`, refus par défaut entre ponts et vers l'hôte sauf DNS 53 et proxy) ; `struct PortRange { start: 30000, len: 300 }` avec `allocate(entree: &ObjectKey) -> Result<u16>` dans `30010..=30299` (réservé aux entrées `tls`, respect du quota du namespace).
 
 - [ ] **Étape 1 : tests qui échouent** — unitaires : `ipam_unique_subnets`, `ipam_exhaustion_error`, `port_allocator_bounds`, `reserved_ports_never_allocated`, `reserved_ports_sysctl_value` (chaîne `"30000-30299"` écrite dans `net.ipv4.ip_local_reserved_ports`, en conservant les valeurs existantes), `range_closed_by_default` (règles nft : aucun port de la plage accepté sans attribution), `nft_messages_golden` (octets netlink comparés à des fichiers de référence capturés une fois avec `nft --debug=netlink`) ; `#[ignore]` : `same_project_can_ping`, `other_project_cannot_connect`, `container_cannot_reach_host_ssh`, `container_has_no_default_route_to_internet`.
 - [ ] **Étapes 2–4, Étape 5 :** commit `add project bridges, ipam and nftables firewall`.
@@ -308,10 +309,10 @@ scripts/it-vm.sh
 
 **Interfaces :**
 - Consomme : `EntreeSpec`, `SortieSpec`, `PolicySpec`, `Endpoints`, certificats (`CertStore` de la tâche 19, ici un `trait CertSource`).
-- Produit : `fn validate_entree(e: &EntreeSpec, policy_chain: &[&PolicySpec], services: &Store) -> Result<(), Vec<Diagnostic>>` (codes `R0501` domaine non attribué, `R0502` service absent, `R0503` contraire au socle, `R0504` quota de ports atteint) ; `fn validate_sortie(s: &SortieSpec, parent_chain: &[&SortieSpec]) -> Result<(), Vec<Diagnostic>>` (`R0510` élargit le parent) ; `struct RouteTable` (immuable, échangée atomiquement via `ArcSwap`) ; `fn run(table: watch::Receiver<RouteTable>, certs: Arc<dyn CertSource>) -> Result<()>` ; écoute TCP par entrée `tcp` sur son port attribué ; proxy de sortie `CONNECT` + relais TCP selon les objets `sortie`, compteurs par namespace et domaine.
+- Produit : `fn validate_entree(e: &EntreeSpec, policy_chain: &[&PolicySpec], services: &Store) -> Result<(), Vec<Diagnostic>>` (codes `R0501` domaine non attribué, `R0502` service absent, `R0503` contraire au socle, `R0504` quota de ports atteint) ; `fn validate_sortie(s: &SortieSpec, parent_chain: &[&SortieSpec]) -> Result<(), Vec<Diagnostic>>` (`R0510` élargit le parent) ; `struct RouteTable` (immuable, échangée atomiquement via `ArcSwap`) ; `fn run(table: watch::Receiver<RouteTable>, certs: Arc<dyn CertSource>) -> Result<()>` ; écoute TLS par entrée `tls` sur son port attribué (TLS terminé, relais TCP, mTLS si `certificat_client = "requis"`) ; port 80 ouvert seulement si une entrée le demande ; proxy de sortie `CONNECT` + relais TCP selon les objets `sortie`, compteurs par namespace et domaine.
 - **Étape 0 (essai) :** serveur Pingora minimal avec `pingora-rustls`, `Acceptor::from_server_config` et un résolveur de certificat par SNI ; si ça ne marche pas, s'arrêter et le signaler (spec §10.5).
 
-- [ ] **Étape 1 : tests qui échouent** — `entree_outside_assigned_domain_refused`, `entree_to_missing_service_refused`, `entree_ok_inherited_policy`, `sortie_cannot_widen_parent`, `tcp_entree_relays_and_filters_sources`, `no_sortie_means_no_egress` ; intégration en local : `https_routes_by_host` (deux hôtes, deux certificats rcgen, SNI), `tls_below_minimum_refused`, `security_headers_added`, `rate_limit_returns_429`, `entree_change_without_restart` (nouvelle table → effective sans couper les connexions en cours), `egress_denied_domain_403`, `egress_allowed_domain_tunnels`.
+- [ ] **Étape 1 : tests qui échouent** — `entree_outside_assigned_domain_refused`, `entree_to_missing_service_refused`, `entree_ok_inherited_policy`, `sortie_cannot_widen_parent`, `tls_entree_relays_and_filters_sources`, `tls_entree_requires_client_cert_when_asked`, `port_80_closed_without_explicit_entree`, `http_redirection_sends_301`, `no_sortie_means_no_egress` ; intégration en local : `https_routes_by_host` (deux hôtes, deux certificats rcgen, SNI), `tls_below_minimum_refused`, `security_headers_added`, `rate_limit_returns_429`, `entree_change_without_restart` (nouvelle table → effective sans couper les connexions en cours), `egress_denied_domain_403`, `egress_allowed_domain_tunnels`.
 - [ ] **Étapes 2–4 :** + mesure RSS du proxy au repos consignée dans le message de commit (garde-fou pour le critère).
 - [ ] **Étape 5 :** commit `add pingora reverse proxy with rustls, routes and baseline policy`.
 
@@ -320,9 +321,9 @@ scripts/it-vm.sh
 **Fichiers :** `ruche-proxy/src/acme.rs`, tests.
 
 **Interfaces :**
-- Produit : `struct CertStore` (implémente `CertSource`, lit les certificats chiffrés dans l'état, les déchiffre en mémoire) ; `async fn ensure_cert(host: &str, acme: &AcmeConfig) -> Result<()>` (HTTP-01 servi par le proxy) ; tâche de renouvellement à J-30.
+- Produit : `struct CertStore` (implémente `CertSource`, lit les certificats chiffrés dans l'état, les déchiffre en mémoire) ; `async fn ensure_cert(host: &str, acme: &AcmeConfig) -> Result<()>` (TLS-ALPN-01 servi par le proxy sur 443) ; tâche de renouvellement à J-30.
 
-- [ ] **Étape 1 : tests qui échouent** — contre **Pebble** (serveur ACME de test, binaire Go lancé dans un conteneur de CI, MPL-2.0 utilisé comme outil, jamais lié) : `issues_cert_via_http01`, `cert_stored_encrypted` (l'état ne contient pas la clé privée en clair), `renews_when_30_days_left` (horloge simulée), `account_key_reused`.
+- [ ] **Étape 1 : tests qui échouent** — contre **Pebble** (serveur ACME de test, binaire Go lancé dans un conteneur de CI, MPL-2.0 utilisé comme outil, jamais lié) : `issues_cert_via_tls_alpn01`, `cert_stored_encrypted` (l'état ne contient pas la clé privée en clair), `renews_when_30_days_left` (horloge simulée), `account_key_reused`.
 - [ ] **Étapes 2–4, Étape 5 :** commit `add acme certificate management`.
 
 ### Tâche 20 : assemblage du démon et tranche verticale de bout en bout
