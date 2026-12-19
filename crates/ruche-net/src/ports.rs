@@ -1,0 +1,96 @@
+//! Plage de ports du cluster : 30000–30299 par défaut.
+//! 30000–30009 sont réservés au cluster (API, Raft, est-ouest, WireGuard) ;
+//! 30010–30299 servent aux portes `tls` sur port dédié.
+
+use std::collections::BTreeMap;
+
+use ruche_config::ObjectKey;
+use serde::{Deserialize, Serialize};
+
+use crate::NetError;
+
+/// Ports réservés au cluster en tête de plage.
+pub const CLUSTER_PORTS: u16 = 10;
+
+/// Plage de ports et attributions aux portes `tls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortRange {
+    /// Premier port.
+    pub start: u16,
+    /// Nombre de ports.
+    pub len: u16,
+    /// porte (`kind/ns/nom`) → port.
+    assigned: BTreeMap<String, u16>,
+}
+
+impl Default for PortRange {
+    fn default() -> Self {
+        Self {
+            start: 30000,
+            len: 300,
+            assigned: BTreeMap::new(),
+        }
+    }
+}
+
+impl PortRange {
+    /// Dernier port de la plage.
+    pub fn end(&self) -> u16 {
+        self.start + self.len - 1
+    }
+
+    /// Port d'une porte `tls`, attribué au premier appel, dans la limite du
+    /// quota du namespace de la porte.
+    pub fn allocate(&mut self, porte: &ObjectKey, quota: usize) -> Result<u16, NetError> {
+        let key = porte.to_string();
+        if let Some(p) = self.assigned.get(&key) {
+            return Ok(*p);
+        }
+        let prefix = format!("{}/{}/", porte.kind.as_str(), porte.namespace);
+        let in_ns = self
+            .assigned
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .count();
+        if in_ns >= quota {
+            return Err(NetError::Quota {
+                namespace: porte.namespace.to_string(),
+                quota,
+            });
+        }
+        let used: Vec<u16> = self.assigned.values().copied().collect();
+        let port = (self.start + CLUSTER_PORTS..=self.end())
+            .find(|p| !used.contains(p))
+            .ok_or_else(|| {
+                NetError::Exhausted(format!("port dans {}–{}", self.start, self.end()))
+            })?;
+        self.assigned.insert(key, port);
+        Ok(port)
+    }
+
+    /// Libère le port d'une porte supprimée.
+    pub fn release(&mut self, porte: &ObjectKey) {
+        self.assigned.remove(&porte.to_string());
+    }
+
+    /// Ports attribués.
+    pub fn assigned_ports(&self) -> Vec<u16> {
+        self.assigned.values().copied().collect()
+    }
+}
+
+/// Nouvelle valeur de `net.ipv4.ip_local_reserved_ports` : l'existant, plus la plage.
+pub fn reserved_ports_sysctl(existing: &str, range: &PortRange) -> String {
+    let ours = format!("{}-{}", range.start, range.end());
+    let mut parts: Vec<String> = existing
+        .trim()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !parts.contains(&ours) {
+        parts.push(ours);
+    }
+    parts.join(",")
+}

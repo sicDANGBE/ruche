@@ -1,0 +1,122 @@
+use std::net::Ipv4Addr;
+
+use ruche_config::{Kind, ObjectKey};
+use ruche_core::NamespacePath;
+use ruche_net::{Ipam, NetError, PortRange, reserved_ports_sysctl};
+
+fn ns(s: &str) -> NamespacePath {
+    s.parse().unwrap()
+}
+
+fn porte(n: &str) -> ObjectKey {
+    ObjectKey {
+        kind: Kind::Porte,
+        namespace: ns("equipe/web"),
+        name: n.parse().unwrap(),
+    }
+}
+
+#[test]
+fn ipam_unique_subnets() {
+    let mut ipam = Ipam::default();
+    let a = ipam.project(&ns("equipe/web")).unwrap();
+    let b = ipam.project(&ns("equipe/data")).unwrap();
+    assert_ne!(a.subnet, b.subnet);
+    assert_eq!(a.prefix, 24);
+    assert!(a.subnet.octets()[0..2] == [10, 88]);
+    assert_eq!(a.gateway, Ipv4Addr::from(u32::from(a.subnet) + 1));
+    assert!(
+        a.bridge.starts_with("rb-") && a.bridge.len() <= 15,
+        "{}",
+        a.bridge
+    );
+    assert_eq!(ipam.project(&ns("equipe/web")).unwrap(), a, "idempotent");
+    let back: Ipam = serde_json::from_str(&serde_json::to_string(&ipam).unwrap()).unwrap();
+    assert_eq!(back, ipam, "persistable dans l'état");
+}
+
+#[test]
+fn ipam_instance_addresses() {
+    let mut ipam = Ipam::default();
+    let p = ipam.project(&ns("equipe/web")).unwrap();
+    let a = ipam.instance(&ns("equipe/web"), "web-1").unwrap();
+    let b = ipam.instance(&ns("equipe/web"), "web-2").unwrap();
+    assert_ne!(a, b);
+    assert_ne!(a, p.gateway);
+    assert_eq!(
+        ipam.instance(&ns("equipe/web"), "web-1").unwrap(),
+        a,
+        "idempotent"
+    );
+    ipam.release_instance(&ns("equipe/web"), "web-1");
+    for i in 0..253 {
+        if let Err(e) = ipam.instance(&ns("equipe/web"), &format!("x-{i}")) {
+            assert!(matches!(e, NetError::Exhausted(_)));
+            assert_eq!(i, 252, "253 adresses d'instance par /24");
+            return;
+        }
+    }
+    panic!("pas d'épuisement");
+}
+
+#[test]
+fn ipam_exhaustion_error() {
+    let mut ipam = Ipam::default();
+    let mut n = 0;
+    let err = loop {
+        match ipam.project(&ns(&format!("e/p{n}"))) {
+            Ok(_) => n += 1,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(n, 255, "10.88.1.0 à 10.88.255.0");
+    assert_eq!(err.code(), "R0501");
+    ipam.release_project(&ns("e/p3"));
+    assert!(
+        ipam.project(&ns("e/nouveau")).is_ok(),
+        "un sous-réseau libéré se réutilise"
+    );
+}
+
+#[test]
+fn port_allocator_bounds() {
+    let mut r = PortRange::default();
+    assert_eq!((r.start, r.len), (30000, 300));
+    let p = r.allocate(&porte("broker"), 10).unwrap();
+    assert!((30010..=30299).contains(&p), "{p}");
+    assert_eq!(r.allocate(&porte("broker"), 10).unwrap(), p, "idempotent");
+    let err = r.allocate(&porte("autre"), 1).unwrap_err();
+    assert_eq!(err.code(), "R0502", "quota du namespace atteint");
+    r.release(&porte("broker"));
+    assert!(r.allocate(&porte("autre"), 1).is_ok());
+}
+
+#[test]
+fn reserved_ports_never_allocated() {
+    let mut r = PortRange::default();
+    let mut seen = vec![];
+    for i in 0..290 {
+        let p = r.allocate(&porte(&format!("p{i}")), 1000).unwrap();
+        assert!(p >= 30010, "30000–30009 réservés au cluster : {p}");
+        seen.push(p);
+    }
+    assert_eq!(
+        r.allocate(&porte("trop"), 1000).unwrap_err().code(),
+        "R0501"
+    );
+}
+
+#[test]
+fn reserved_ports_sysctl_value() {
+    let r = PortRange::default();
+    assert_eq!(reserved_ports_sysctl("", &r), "30000-30299");
+    assert_eq!(
+        reserved_ports_sysctl("8080,9000-9010\n", &r),
+        "8080,9000-9010,30000-30299"
+    );
+    assert_eq!(
+        reserved_ports_sysctl("30000-30299", &r),
+        "30000-30299",
+        "déjà présent"
+    );
+}

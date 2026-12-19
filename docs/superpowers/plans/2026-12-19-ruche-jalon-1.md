@@ -254,13 +254,16 @@ Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `path
 
 ### Tâche 14 : réseau (ponts, IPAM, nf_tables, ports)
 
-**Fichiers :** `ruche-net/src/{bridge,ipam,nft,ports}.rs`, tests `ruche-net/tests/*.rs`.
+**Fichiers :** `ruche-net/src/{ipam,ports,netlink,nft,link}.rs`, tests `ruche-net/tests/{alloc,nft,link}.rs`.
 
-**Interfaces :**
-- Produit : `struct Ipam` (`10.88.0.0/16`, un `/24` par projet, persisté via l'état) ; `async fn ensure_project_network(ns: &NamespacePath) -> Result<ProjectNet { bridge: String, gateway: Ipv4Addr, subnet: Ipv4Net }>` ; `async fn attach(instance: &InstanceId, netns: &Path, net: &ProjectNet) -> Result<Ipv4Addr>` ; `fn apply_firewall(nets: &[ProjectNet], allowed_host_ports: &[u16]) -> Result<()>` via l'encodeur `nft` maison (table `inet ruche`, refus par défaut entre ponts et vers l'hôte sauf DNS 53 et proxy) ; `struct PortRange { start: 30000, len: 300 }` avec `allocate(porte: &ObjectKey) -> Result<u16>` dans `30010..=30299` (réservé aux portes `tls`, respect du quota du namespace).
+**Interfaces (livrées) :**
+- `Ipam` (sérialisable, gardé dans l'état) : `project(&ns) -> ProjectNet { bridge, subnet, prefix, gateway }` (un /24 de `10.88.0.0/16`, pont `rb-<hachage>`), `instance(&ns, id) -> Ipv4Addr`, `release_project`, `release_instance`.
+- `PortRange { start: 30000, len: 300 }` : `allocate(&porte, quota) -> u16` dans `30010..=30299` (`R0502` quota, `R0501` épuisé), `release`, `assigned_ports()` ; `reserved_ports_sysctl(existant, &range) -> String`.
+- `nft::rules(&FirewallSpec)`, `nft::apply(&FirewallSpec)` : table `inet ruche` remplacée en un lot atomique par notre encodeur netlink ; depuis les ponts seuls DNS (53) et les ports du proxy de sortie sont permis vers l'hôte ; pas de transit vers ou depuis les ponts ; plage fermée sauf ports attribués.
+- `link::{create_netns, delete_netns, ensure_bridge, attach, delete_link, host_veth}` : `eth0` dans le netns, sans route par défaut.
 
-- [ ] **Étape 1 : tests qui échouent** — unitaires : `ipam_unique_subnets`, `ipam_exhaustion_error`, `port_allocator_bounds`, `reserved_ports_never_allocated`, `reserved_ports_sysctl_value` (chaîne `"30000-30299"` écrite dans `net.ipv4.ip_local_reserved_ports`, en conservant les valeurs existantes), `range_closed_by_default` (règles nft : aucun port de la plage accepté sans attribution), `nft_messages_golden` (octets netlink comparés à des fichiers de référence capturés une fois avec `nft --debug=netlink`) ; `#[ignore]` : `same_project_can_ping`, `other_project_cannot_connect`, `container_cannot_reach_host_ssh`, `container_has_no_default_route_to_internet`.
-- [ ] **Étapes 2–4, Étape 5 :** commit `add project bridges, ipam and nftables firewall`.
+- [x] **Étape 1 : tests** — `ipam_unique_subnets`, `ipam_instance_addresses`, `ipam_exhaustion_error`, `port_allocator_bounds`, `reserved_ports_never_allocated`, `reserved_ports_sysctl_value`, `range_closed_by_default`, `assigned_port_opened_before_range_drop`, `containers_reach_only_dns_and_proxy_on_host`, `nft_messages_golden` (octets de référence, validés par `applied_ruleset_matches_nft_listing` qui relit la table avec `nft`) ; VM : `same_project_can_connect`, `other_project_cannot_connect`, `container_cannot_reach_host_ssh`, `container_has_no_default_route_to_internet`, `cluster_range_closed_unless_assigned`.
+- [x] **Étape 5 :** commit `add project bridges, ipam and nftables firewall`.
 
 ### Tâche 15 : volumes chiffrés et jeton d'isolement
 
