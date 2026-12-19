@@ -82,7 +82,7 @@ scripts/it-vm.sh
 
 **Interfaces :**
 - Produit :
-  - `ruche_core::Name` (validé `[a-z0-9-]{1,32}`), `NamespacePath` (1 à 3 segments), `Cpu(u32 /*millicœurs*/)`, `Memory(u64 /*octets*/)` avec `FromStr` (`"500m"`, `"1"`, `"512Mi"`, `"1Gi"`).
+  - `ruche_core::Name` (validé `[a-z0-9-]{1,32}`), `NamespacePath` (1 ou 2 segments ; `plateforme` est le niveau 1, `equipe` le niveau 2, `equipe/projet` le niveau 3), `Cpu(u32 /*millicœurs*/)`, `Memory(u64 /*octets*/)` avec `FromStr` (`"500m"`, `"1"`, `"512Mi"`, `"1Gi"`).
   - `ruche_config::Diagnostic { code: &'static str, message: String, file: PathBuf, line: u32, column: u32, span_len: u32, help: Option<String> }` et `fn render(&self, source: &str) -> String`.
   - `fn parse_document(path: &Path, source: &str) -> Result<RawDocument, Vec<Diagnostic>>` : vérifie la syntaxe, la profondeur (≤ 2), la présence de `api` et `kind`.
 
