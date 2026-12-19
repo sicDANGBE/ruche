@@ -290,24 +290,17 @@ Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `path
 
 ### Tâche 17 : réconciliateur, sondes et mises à jour
 
-**Fichiers :** `ruche-reconcile/src/{lib,probe,instance,rollout}.rs`, tests `ruche-reconcile/tests/*.rs`.
+**Fichiers :** `ruche-reconcile/src/{plan,probe,reconciler}.rs`, tests `ruche-reconcile/tests/{plan,probe,reconciler}.rs`.
 
-**Interfaces :**
-- Consomme : tout ce qui précède via des traits pour les tests : `trait Runtime { create, stop, status, set_resources }`, `trait Network { attach }`, `trait Secrets { resolve(ns, name) -> Result<Zeroizing<String>, Locked> }`, `trait Clock`.
-- Produit : `struct Reconciler` ; `async fn run(self)` ; `fn plan(desired: &ServiceSpec, actual: &[Instance]) -> Vec<Action>` (fonction pure) ; `enum Action { Create, Stop{id, grace}, Resize, Wait{reason}, MarkUnknown{id} }` ; `enum InstanceState { Creating, Starting, Ready, Unhealthy, Stopping, Stopped, Unknown }` ; publication `watch` des points de terminaison prêts (`Endpoints`) pour proxy et DNS.
+**Interfaces livrées :**
+- `plan::plan(&Desired, &[Instance], backoff_left, failed_config) -> Vec<Action>` (fonction pure) ; `Action { Create{config}, Stop{id, grace}, Resize{id, cpu, memory}, Forget{id}, RolloutFailed{config}, Wait{reason} }` ; `InstanceState { Creating, Starting, Ready, Unhealthy, Stopping, Stopped, Unknown }` ; `restart_delay(n)` = 2^(n−1) s plafonné à 5 min.
+- `probe::{tcp, http}` (GET HTTP/1.0, 2xx/3xx, chemin contrôlé contre l'injection d'en-têtes) ; la sonde exec passe par `Driver::probe`.
+- `Reconciler<D: Driver, S: Secrets, F: Fencer>` : `adopt()`, `tick(&specs, now)`, `status()`, `endpoints()` (`watch` des instances prêtes par `namespace/nom`). Le temps est passé à `tick`, d'où des tests sans horloge réelle.
+- Identifiants d'instance `{nom}-{hash ns 8}-{hash config 8}-{n}` (≤ 64 caractères) : l'adoption après redémarrage se fait sans base. L'empreinte de configuration exclut les ressources (changées à chaud) et inclut les valeurs résolues des secrets.
+- Retour arrière : la dernière version saine (`last_good`) redevient la cible quand la nouvelle échoue, avec ou sans état.
 
-- [ ] **Étape 1 : tests qui échouent** (runtime factice, horloge simulée)
-  - `creates_missing_instance`, `restart_backoff_1_2_4_capped_5min`.
-  - `unknown_is_never_stopped` : instance `Unknown` → seul `Action::Wait`.
-  - `restart_of_ruche_adopts_running_instances` : au démarrage, les cgroups existants sont retrouvés → `Ready` après une sonde, aucun `Create`/`Stop`.
-  - `stateless_rollout_overlaps` : la nouvelle passe `Ready` avant que l'ancienne reçoive `Stop`, et l'ancienne s'arrête après 30 s.
-  - `stateless_rollout_failed_keeps_old`.
-  - `stateful_replace_waits_for_stop_then_fences` : ordre exact `Stop(old)` → constat `Stopped` → `acquire` → `Create(new)`.
-  - `stateful_rollback_on_probe_failure`.
-  - `locked_secrets_wait_not_fail` : `Secrets` renvoie `Locked` → `Wait{reason: "ruche verrouillé"}`, les autres services démarrent.
-  - `probe_http_tcp_exec` contre des serveurs locaux.
-  - `hot_resize_emits_resize_not_restart`.
-- [ ] **Étapes 2–4, Étape 5 :** commit `add reconciliation loop with probes and rollouts`.
+- [x] **Étape 1 : tests qui échouent** (runtime factice, horloge simulée) : `creates_missing_instance`, `restart_backoff_1_2_4_capped_5min`, `unknown_is_never_stopped`, `restart_of_ruche_adopts_running_instances`, `stateless_rollout_overlaps`, `stateless_rollout_failed_keeps_old`, `stateful_replace_waits_for_stop_then_fences`, `stateful_rollback_on_probe_failure`, `locked_secrets_wait_not_fail`, `probe_tcp`/`probe_http_*`/`probe_exec_through_driver`, `hot_resize_emits_resize_not_restart`, plus `removed_service_is_stopped` et `instance_ids_fit_runtime_limits`.
+- [x] **Étapes 2–5 :** implémentation, 27 tests verts, commit `add reconciliation loop with probes and rollouts`.
 
 ### Tâche 18 : proxy Pingora + rustls, portes, envols et socle
 

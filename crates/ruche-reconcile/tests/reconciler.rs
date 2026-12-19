@@ -1,0 +1,454 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ruche_config::{EnvValue, ImageRef, Probe, ProbeTiming, Resources, ServiceSpec, VolumeSpec};
+use ruche_core::{Cpu, Memory, Name, NamespacePath};
+use ruche_reconcile::{
+    Driver, Fencer, Reconciler, RuntimeState, SecretError, Secrets, service_prefix,
+};
+
+const MIB: u64 = 1024 * 1024;
+
+#[derive(Default)]
+struct World {
+    running: BTreeMap<String, RuntimeState>,
+    unhealthy: BTreeSet<String>,
+    log: Vec<String>,
+    resized: Vec<(String, Cpu, Memory)>,
+    epoch: u64,
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<World>>);
+
+impl Fake {
+    fn w(&self) -> std::sync::MutexGuard<'_, World> {
+        self.0.lock().unwrap()
+    }
+    fn running(&self) -> Vec<String> {
+        self.w()
+            .running
+            .iter()
+            .filter(|(_, s)| **s == RuntimeState::Running)
+            .map(|(i, _)| i.clone())
+            .collect()
+    }
+    fn crash(&self, id: &str) {
+        self.w().running.insert(id.into(), RuntimeState::Exited);
+    }
+    fn log(&self) -> Vec<String> {
+        std::mem::take(&mut self.w().log)
+    }
+}
+
+impl Driver for Fake {
+    async fn list(&self) -> Result<Vec<String>, String> {
+        Ok(self.w().running.keys().cloned().collect())
+    }
+    async fn create(
+        &self,
+        id: &str,
+        _s: &ServiceSpec,
+        env: &[(String, String)],
+        epoch: Option<u64>,
+    ) -> Result<(), String> {
+        let mut w = self.w();
+        w.log
+            .push(format!("create {id} epoch={epoch:?} env={env:?}"));
+        w.running.insert(id.into(), RuntimeState::Running);
+        Ok(())
+    }
+    async fn status(&self, id: &str) -> RuntimeState {
+        self.w()
+            .running
+            .get(id)
+            .copied()
+            .unwrap_or(RuntimeState::Exited)
+    }
+    async fn stop(&self, id: &str, grace: Duration) -> Result<(), String> {
+        let mut w = self.w();
+        w.log.push(format!("stop {id} grace={}", grace.as_secs()));
+        w.running.insert(id.into(), RuntimeState::Exited);
+        Ok(())
+    }
+    async fn resize(&self, id: &str, cpu: Cpu, memory: Memory) -> Result<(), String> {
+        self.w().resized.push((id.into(), cpu, memory));
+        Ok(())
+    }
+    async fn remove(&self, id: &str) -> Result<(), String> {
+        self.w().running.remove(id);
+        Ok(())
+    }
+    async fn probe(&self, id: &str, probe: &Probe) -> bool {
+        match probe {
+            Probe::Exec { cmd } => cmd.first().is_some_and(|c| c == "true"),
+            _ => !self.w().unhealthy.iter().any(|u| id.contains(u.as_str())),
+        }
+    }
+}
+
+impl Fencer for Fake {
+    async fn acquire(&self, _s: &ServiceSpec) -> Result<u64, String> {
+        let mut w = self.w();
+        w.epoch += 1;
+        let e = w.epoch;
+        w.log.push(format!("fence {e}"));
+        Ok(e)
+    }
+}
+
+#[derive(Clone, Default)]
+struct Vault(Arc<Mutex<Option<BTreeMap<String, String>>>>);
+
+impl Secrets for Vault {
+    fn resolve(&self, _ns: &NamespacePath, name: &Name) -> Result<String, SecretError> {
+        let g = self.0.lock().unwrap();
+        let m = g.as_ref().ok_or(SecretError::Locked)?;
+        m.get(name.as_str()).cloned().ok_or(SecretError::Missing)
+    }
+}
+
+fn svc(name: &str, tag: &str) -> ServiceSpec {
+    ServiceSpec {
+        name: Name::from_str(name).unwrap(),
+        namespace: NamespacePath::from_str("equipe").unwrap(),
+        image: ImageRef {
+            reference: format!("acme/app@sha256:{tag}"),
+            registry: "docker.io".into(),
+            repository: "acme/app".into(),
+            digest: format!("sha256:{tag}"),
+        },
+        resources: Resources {
+            cpu: Cpu(500),
+            memory: Memory(256 * MIB),
+        },
+        probe: Probe::Tcp { port: 80 },
+        probe_timing: ProbeTiming {
+            interval: Duration::ZERO,
+            timeout: Duration::from_secs(1),
+            failures: 3,
+            start_period: Duration::from_secs(60),
+        },
+        env: BTreeMap::new(),
+        volumes: BTreeMap::new(),
+        ports: vec![80],
+        export: false,
+    }
+}
+
+fn stateful(name: &str, tag: &str) -> ServiceSpec {
+    let mut s = svc(name, tag);
+    s.volumes.insert(
+        Name::from_str("data").unwrap(),
+        VolumeSpec {
+            path: "/data".into(),
+            size: None,
+        },
+    );
+    s
+}
+
+fn new(f: &Fake, v: &Vault) -> Reconciler<Fake, Vault, Fake> {
+    Reconciler::new(f.clone(), v.clone(), f.clone())
+}
+
+fn s(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+#[tokio::test]
+async fn creates_missing_instance_and_publishes_ready() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let eps = r.endpoints();
+    let specs = [svc("web", "a")];
+    r.tick(&specs, s(0)).await;
+    assert_eq!(f.running().len(), 1);
+    assert!(
+        eps.borrow()["equipe/web"].is_empty(),
+        "pas prêt avant la sonde"
+    );
+    r.tick(&specs, s(1)).await;
+    assert_eq!(eps.borrow()["equipe/web"], f.running());
+    r.tick(&specs, s(2)).await;
+    assert_eq!(f.running().len(), 1, "pas de doublon");
+}
+
+#[tokio::test]
+async fn restart_backoff_1_2_4() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [svc("web", "a")];
+    r.tick(&specs, s(0)).await;
+    let first = f.running()[0].clone();
+    f.crash(&first);
+    r.tick(&specs, s(10)).await;
+    assert!(f.running().is_empty(), "1er échec : attente de 1 s");
+    assert!(
+        r.status()["equipe/web"]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("redémarrage")
+    );
+    r.tick(&specs, s(11)).await;
+    let second = f.running()[0].clone();
+    f.crash(&second);
+    r.tick(&specs, s(12)).await;
+    r.tick(&specs, s(13)).await;
+    assert!(f.running().is_empty(), "2e échec : attente de 2 s");
+    r.tick(&specs, s(14)).await;
+    assert_eq!(f.running().len(), 1);
+}
+
+#[tokio::test]
+async fn unknown_is_never_stopped() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    r.tick(&[svc("web", "a")], s(0)).await;
+    let id = f.running()[0].clone();
+    f.w().running.insert(id.clone(), RuntimeState::Unknown);
+    f.log();
+    r.tick(&[svc("web", "b")], s(1)).await;
+    r.tick(&[], s(2)).await;
+    assert!(
+        f.log().is_empty(),
+        "ni arrêt ni création tant que l'état est inconnu"
+    );
+}
+
+#[tokio::test]
+async fn restart_of_ruche_adopts_running_instances() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let specs = [svc("web", "a"), stateful("db", "p")];
+    let mut r = new(&f, &v);
+    r.tick(&specs, s(0)).await;
+    r.tick(&specs, s(1)).await;
+    let before = f.running();
+    assert_eq!(before.len(), 2);
+    drop(r);
+    f.log();
+    let mut r = new(&f, &v);
+    assert_eq!(r.adopt().await.unwrap(), 2);
+    let eps = r.endpoints();
+    r.tick(&specs, s(100)).await;
+    assert!(f.log().is_empty(), "rien de recréé ni arrêté");
+    assert_eq!(f.running(), before);
+    assert_eq!(eps.borrow()["equipe/web"].len(), 1);
+    assert_eq!(
+        f.w().resized.len(),
+        2,
+        "ressources réappliquées à l'identique"
+    );
+}
+
+#[tokio::test]
+async fn stateless_rollout_overlaps() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let eps = r.endpoints();
+    r.tick(&[svc("web", "a")], s(0)).await;
+    r.tick(&[svc("web", "a")], s(1)).await;
+    let old = f.running()[0].clone();
+    f.log();
+    let v2 = [svc("web", "b")];
+    r.tick(&v2, s(2)).await;
+    assert_eq!(
+        f.running().len(),
+        2,
+        "la nouvelle démarre à côté de l'ancienne"
+    );
+    assert_eq!(
+        eps.borrow()["equipe/web"],
+        vec![old.clone()],
+        "l'ancienne sert toujours"
+    );
+    r.tick(&v2, s(3)).await;
+    let log = f.log();
+    assert!(
+        log.iter().any(|l| *l == format!("stop {old} grace=30")),
+        "{log:?}"
+    );
+    assert_eq!(f.running().len(), 1);
+    assert_ne!(f.running()[0], old);
+}
+
+#[tokio::test]
+async fn stateless_rollout_failed_keeps_old() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    r.tick(&[svc("web", "a")], s(0)).await;
+    r.tick(&[svc("web", "a")], s(1)).await;
+    let old = f.running()[0].clone();
+    f.log();
+    let mut bad = svc("web", "b");
+    bad.probe_timing.start_period = Duration::ZERO;
+    let new_prefix = ruche_reconcile::config_hash(&bad, &[]);
+    f.w().unhealthy.insert(new_prefix);
+    let v2 = [bad];
+    for t in 2..8 {
+        r.tick(&v2, s(t)).await;
+    }
+    assert_eq!(f.running(), vec![old.clone()], "l'ancienne reste seule");
+    assert!(
+        r.status()["equipe/web"]
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("échec"),
+        "{:?}",
+        r.status()
+    );
+    let created = f.log().iter().filter(|l| l.starts_with("create")).count();
+    assert_eq!(created, 1, "pas de nouvel essai en boucle");
+}
+
+#[tokio::test]
+async fn stateful_replace_waits_for_stop_then_fences() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    r.tick(&[stateful("db", "a")], s(0)).await;
+    r.tick(&[stateful("db", "a")], s(1)).await;
+    let old = f.running()[0].clone();
+    assert!(f.log().iter().any(|l| l == "fence 1"));
+    let v2 = [stateful("db", "b")];
+    r.tick(&v2, s(2)).await;
+    let log = f.log();
+    assert_eq!(
+        log,
+        vec![format!("stop {old} grace=10")],
+        "jamais deux instances avec le même volume"
+    );
+    r.tick(&v2, s(3)).await;
+    let log = f.log();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log[0], "fence 2");
+    assert!(
+        log[1].starts_with("create") && log[1].contains("epoch=Some(2)"),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn stateful_rollback_on_probe_failure() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let good = stateful("db", "a");
+    r.tick(std::slice::from_ref(&good), s(0)).await;
+    r.tick(std::slice::from_ref(&good), s(1)).await;
+    let mut bad = stateful("db", "b");
+    bad.probe_timing.start_period = Duration::ZERO;
+    let bad_cfg = ruche_reconcile::config_hash(&bad, &[]);
+    let good_cfg = ruche_reconcile::config_hash(&good, &[]);
+    f.w().unhealthy.insert(bad_cfg.clone());
+    let v2 = [bad];
+    for t in 2..12 {
+        r.tick(&v2, s(t)).await;
+    }
+    let running = f.running();
+    assert_eq!(running.len(), 1);
+    assert!(
+        running[0].contains(&good_cfg),
+        "retour à la version saine : {running:?}"
+    );
+    assert!(r.status()["equipe/db"].ready.len() == 1);
+}
+
+#[tokio::test]
+async fn locked_secrets_wait_not_fail() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let mut app = svc("app", "a");
+    app.env.insert(
+        "DB_PASSWORD".into(),
+        EnvValue::Secret(Name::from_str("db").unwrap()),
+    );
+    let specs = [app, svc("web", "a")];
+    r.tick(&specs, s(0)).await;
+    let st = r.status();
+    assert!(
+        st["equipe/app"]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("ruche verrouillé"),
+        "{st:?}"
+    );
+    assert_eq!(f.running().len(), 1, "les autres services démarrent");
+    *v.0.lock().unwrap() = Some(BTreeMap::from([("db".to_string(), "s3cret".to_string())]));
+    r.tick(&specs, s(1)).await;
+    assert_eq!(f.running().len(), 2);
+    assert!(
+        f.log()
+            .iter()
+            .any(|l| l.contains("DB_PASSWORD") && l.contains("s3cret"))
+    );
+    // Reverrouillé : les instances en place continuent.
+    *v.0.lock().unwrap() = None;
+    r.tick(&specs, s(2)).await;
+    assert_eq!(f.running().len(), 2);
+}
+
+#[tokio::test]
+async fn probe_exec_through_driver() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let mut ok = svc("ok", "a");
+    ok.probe = Probe::Exec {
+        cmd: vec!["true".into()],
+    };
+    let mut ko = svc("ko", "a");
+    ko.probe = Probe::Exec {
+        cmd: vec!["false".into()],
+    };
+    let eps = r.endpoints();
+    r.tick(&[ok.clone(), ko.clone()], s(0)).await;
+    r.tick(&[ok, ko], s(1)).await;
+    assert_eq!(eps.borrow()["equipe/ok"].len(), 1);
+    assert!(eps.borrow()["equipe/ko"].is_empty());
+}
+
+#[tokio::test]
+async fn hot_resize_emits_resize_not_restart() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    r.tick(&[stateful("db", "a")], s(0)).await;
+    let id = f.running()[0].clone();
+    f.log();
+    let mut big = stateful("db", "a");
+    big.resources = Resources {
+        cpu: Cpu(1000),
+        memory: Memory(512 * MIB),
+    };
+    r.tick(&[big.clone()], s(1)).await;
+    r.tick(&[big], s(2)).await;
+    assert!(f.log().is_empty(), "ni arrêt ni recréation");
+    assert_eq!(
+        f.w().resized,
+        vec![(id.clone(), Cpu(1000), Memory(512 * MIB))],
+        "un seul redimensionnement"
+    );
+    assert_eq!(f.running(), vec![id]);
+}
+
+#[tokio::test]
+async fn removed_service_is_stopped() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    r.tick(&[svc("web", "a")], s(0)).await;
+    r.tick(&[], s(1)).await;
+    assert!(f.running().is_empty());
+    r.tick(&[], s(2)).await;
+    assert!(f.w().running.is_empty(), "instance nettoyée");
+    assert!(r.status().is_empty());
+}
+
+#[test]
+fn instance_ids_fit_runtime_limits() {
+    let ns = NamespacePath::from_str("equipe").unwrap();
+    let name = Name::from_str(&"a".repeat(32)).unwrap();
+    let id = format!("{}-{}-{}", service_prefix(&ns, &name), "0123abcd", u32::MAX);
+    assert!(id.len() <= 64, "{}", id.len());
+}

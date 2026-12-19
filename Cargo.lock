@@ -1734,8 +1734,11 @@ version = "0.1.0"
 name = "ruche-reconcile"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "ruche-config",
  "ruche-core",
  "ruche-state",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
