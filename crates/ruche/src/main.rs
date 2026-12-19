@@ -33,6 +33,15 @@ fn run_check(data: &std::path::Path, allow_unencrypted_disk: bool) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // Sous-commandes internes, avant clap et avant tout runtime asynchrone :
+    // `__run` doit rester un processus à un seul fil (il appelle fork).
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("__run") => return ruche_runtime::run_main(&args[2..]),
+        Some("__userns") => return ruche_runtime::rootfs::userns_main(),
+        Some("__probe") => return ruche_runtime::probe::probe_main(&args[2..]),
+        _ => {}
+    }
     let cli = Cli::parse();
     if let Commande::Check {
         data,

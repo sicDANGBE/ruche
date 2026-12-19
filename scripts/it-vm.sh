@@ -1,0 +1,89 @@
+#!/bin/sh
+# Lance les tests d'intégration (marqués #[ignore]) dans une VM Ubuntu 24.04
+# jetable : cgroup v2, userns, nftables, overlayfs, sans toucher l'hôte.
+#
+# Usage :
+#   scripts/it-vm.sh up                 démarre la VM (QEMU, KVM si présent)
+#   scripts/it-vm.sh test [cargo args]  compile les tests en musl et les lance dans la VM
+#   scripts/it-vm.sh ssh [cmd]          commande dans la VM
+#   scripts/it-vm.sh down               arrête la VM
+#
+# Variables : RUCHE_VM_DIR (défaut /root/vm), RUCHE_VM_IMAGE (image cloud noble).
+set -eu
+
+VM_DIR=${RUCHE_VM_DIR:-/root/vm}
+IMAGE=${RUCHE_VM_IMAGE:-$VM_DIR/noble.img}
+PORT=${RUCHE_VM_SSH_PORT:-2222}
+KEY=$VM_DIR/id_ed25519
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TARGET=x86_64-unknown-linux-musl
+
+ssh_vm() {
+  ssh -q -i "$KEY" -p "$PORT" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$VM_DIR/known_hosts" \
+    -o ConnectTimeout=5 root@127.0.0.1 "$@"
+}
+
+up() {
+  mkdir -p "$VM_DIR"
+  [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -f "$KEY"
+  if [ ! -f "$VM_DIR/disk.qcow2" ]; then
+    rm -f "$VM_DIR/known_hosts"
+    qemu-img create -q -f qcow2 -b "$IMAGE" -F qcow2 "$VM_DIR/disk.qcow2" 20G
+  fi
+  cat > "$VM_DIR/user-data" <<EOF
+#cloud-config
+disable_root: false
+ssh_pwauth: false
+users:
+  - name: root
+    ssh_authorized_keys: ["$(cat "$KEY.pub")"]
+runcmd:
+  - [sh, -c, "mkdir -p /ruche && mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 ruche /ruche || true"]
+EOF
+  printf 'instance-id: ruche-it\nlocal-hostname: ruche-it\n' > "$VM_DIR/meta-data"
+  genisoimage -quiet -output "$VM_DIR/seed.iso" -volid cidata -joliet -rock \
+    "$VM_DIR/user-data" "$VM_DIR/meta-data"
+  ACCEL="-accel tcg,thread=multi -cpu max"
+  [ -w /dev/kvm ] && ACCEL="-accel kvm -cpu host"
+  # shellcheck disable=SC2086
+  qemu-system-x86_64 $ACCEL -m 4096 -smp "$(nproc)" -display none -daemonize \
+    -pidfile "$VM_DIR/qemu.pid" -serial "file:$VM_DIR/console.log" \
+    -drive "file=$VM_DIR/disk.qcow2,if=virtio" \
+    -drive "file=$VM_DIR/seed.iso,media=cdrom" \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n0 \
+    -virtfs "local,path=$ROOT/target/it,mount_tag=ruche,security_model=none,id=ruche"
+  printf 'attente de la VM'
+  i=0
+  until ssh_vm true 2>/dev/null; do
+    i=$((i + 1))
+    [ $i -gt 180 ] && { echo; echo "la VM ne répond pas, voir $VM_DIR/console.log"; exit 1; }
+    printf '.'
+    sleep 5
+  done
+  echo ' prête'
+  ssh_vm 'mountpoint -q /ruche || mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 ruche /ruche'
+}
+
+tests() {
+  mkdir -p "$ROOT/target/it"
+  # Binaire ruche (assistant runtime et init) puis binaires de test, tous statiques.
+  cargo build -q --target $TARGET -p ruche
+  cp "$ROOT/target/$TARGET/debug/ruche" "$ROOT/target/it/ruche"
+  cargo test -q --no-run --target $TARGET "$@" --message-format=json 2>/dev/null \
+    | grep -E '"profile":\{[^}]*"test":true' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' > "$ROOT/target/it/list"
+  : > "$ROOT/target/it/run.sh"
+  while read -r exe; do
+    name=$(basename "$exe")
+    cp "$exe" "$ROOT/target/it/$name"
+    echo "echo \"== $name\"; RUCHE_IT=1 RUCHE_BIN=/ruche/ruche /ruche/$name --ignored --test-threads=1 || fail=1" >> "$ROOT/target/it/run.sh"
+  done < "$ROOT/target/it/list"
+  ssh_vm "cd /tmp && fail=0; . /ruche/run.sh; exit \$fail"
+}
+
+case "${1:-}" in
+  up) up ;;
+  test) shift; tests "$@" ;;
+  ssh) shift; ssh_vm "$@" ;;
+  down) [ -f "$VM_DIR/qemu.pid" ] && kill "$(cat "$VM_DIR/qemu.pid")" || true ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
+esac

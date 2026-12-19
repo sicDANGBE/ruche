@@ -59,7 +59,7 @@ Un seul binaire `ruche` qui fait tout, en version minimale mais de bout en bout,
  │        │ applique → magasin en mémoire (sert toutes les lectures)    │
  │        ▼                                                             │
  │  bus interne (canaux tokio) ── notifie les abonnés                   │
- │     ├─► réconciliateur / ordonnanceur ─► runtime (libcontainer)      │
+ │     ├─► réconciliateur / ordonnanceur ─► runtime (maison)            │
  │     ├─► proxy (Pingora + rustls) : entrée publique, ACME, est-ouest  │
  │     ├─► dns (hickory) : un domaine par namespace                     │
  │     ├─► net : ponts, veth, pare-feu nf_tables                        │
@@ -81,7 +81,7 @@ Un workspace, des crates séparés par responsabilité, compilés en un seul bin
 | `ruche-audit` | Journal d'audit chaîné par hachage. |
 | `ruche-authz` | Namespaces à trois niveaux, identités, décisions d'autorisation (refus par défaut). |
 | `ruche-image` | Tirage d'images OCI, registres autorisés, vérification des signatures, magasin de couches. |
-| `ruche-runtime` | Création et arrêt des conteneurs (libcontainer), cgroups v2, durcissement, volumes. |
+| `ruche-runtime` | Création et arrêt des conteneurs (runtime maison), cgroups v2, durcissement, volumes. |
 | `ruche-net` | Ponts, veth, attribution d'adresses, pare-feu nf_tables, plage de ports. |
 | `ruche-dns` | Serveur DNS interne hickory. |
 | `ruche-proxy` | Reverse proxy Pingora : portes (entrées), envols (sorties), règles socles, ACME. |
@@ -242,11 +242,13 @@ Changement de `cpu` ou `memory` d'un service : écriture directe de `cpu.max` et
 
 ## 7. Runtime
 
-youki / libcontainer (0.8, Apache-2.0), avec cgroups v2. GPU via CDI (NVIDIA, AMD, Intel) : hors jalon 1, seule l'interface est conçue.
+Runtime maison, avec cgroups v2. GPU via CDI (NVIDIA, AMD, Intel) : hors jalon 1, seule l'interface est conçue.
 
-- **[RISQUE]** libcontainer crée les conteneurs en clonant le processus courant. Le faire depuis un processus tokio multithread est fragile. **[À VALIDER]** Ruche se relance lui-même (`/proc/self/exe runtime-helper`) dans un petit processus monothread pour chaque création ; une fois le conteneur lancé, l'aide se termine. Ruche est déclaré « sous-faucheur » (`PR_SET_CHILD_SUBREAPER`) pour récupérer les processus init des conteneurs. Aucun processus résident par conteneur (pas de shim).
-- **[RISQUE] [LICENCE ?]** libcontainer applique seccomp via `libseccomp`, une bibliothèque C sous **LGPL-2.1**. La lier statiquement dans un binaire musl crée des obligations (permettre la reliaison). Proposition : désactiver la fonction `libseccomp` de libcontainer et appliquer nous-mêmes le filtre avec **seccompiler** (Apache-2.0 OR BSD-3-Clause, pur Rust, issu de Firecracker) dans l'aide de lancement. À confirmer par un essai dès la tâche runtime ; sinon, retour vers le propriétaire.
-- Images : formats OCI, tirage avec `oci-client` (Apache-2.0). Couches décompressées une fois dans un magasin adressé par contenu (`/var/lib/ruche/images/`), système de fichiers racine en overlay **en lecture seule**, `tmpfs` pour `/tmp` et `/run`.
+- **Décidé par le propriétaire le 2026-12-19 :** pas de youki/libcontainer. Sa version 0.8 impose `pathrs` (MPL-2.0 OR LGPL-3.0), un copyleft refusé. Ruche écrit son propre runtime : namespaces (user, mnt, pid, uts, ipc, cgroup, net), `pivot_root`, capacités, `no_new_privs`, seccomp (seccompiler) et Landlock, sans dépendance C.
+- Lancement : le démon relance `ruche __run <instance> <cgroup>`, un processus à un seul fil (donc `fork` sûr), qui place l'instance dans son cgroup, pose la plage d'uid, prépare les montages puis se termine. Le pid 1 du conteneur est l'init de Ruche : il relaie les signaux, ramasse les zombies et écrit le code de sortie dans le dossier de l'instance. Aucun processus résident côté hôte par conteneur (pas de shim).
+- Seccomp : liste de refus (EPERM) sur le trousseau du noyau, BPF, modules, montages, création de namespaces, traçage, horloge ; `clone3` répond ENOSYS pour que les drapeaux de `clone` soient filtrés.
+- Racine : overlay en lecture seule des couches de l'image, chacune montée « idmappée » (`mount_setattr`) pour que l'uid 0 de l'image soit le début de la plage de l'instance sur l'hôte, sans copie ; une couche squelette par instance fournit les points de montage. Noyau ≥ 5.19 requis pour l'overlay sur couches idmappées (à refléter dans `ruche check`).
+- Images : formats OCI, client registre maison sur hyper + rustls (ring), sans OpenSSL. Couches décompressées une fois dans un magasin adressé par contenu (`/var/lib/ruche/images/`), système de fichiers racine en overlay **en lecture seule**, `tmpfs` pour `/tmp` et `/run`.
 
 ---
 
@@ -489,7 +491,7 @@ Témoin léger (nombre pair de nœuds) : openraft permet des membres « apprenan
 |---|---|---|---|
 | pingora, pingora-rustls, pingora-proxy | 0.9.1 | Apache-2.0 | OK |
 | openraft | 0.10.2 | MIT OR Apache-2.0 | OK |
-| libcontainer | 0.8.0 | Apache-2.0 | OK, mais voir libseccomp |
+| libcontainer | 0.8.0 | Apache-2.0, mais impose pathrs (MPL-2.0 OR LGPL-3.0) | **Refusé par le propriétaire**, runtime maison |
 | hickory-server / resolver | 0.26.4 | MIT OR Apache-2.0 | OK |
 | redb | 5.0.1 | MIT OR Apache-2.0 | OK |
 | rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT | OK |
@@ -519,7 +521,7 @@ Témoin léger (nombre pair de nœuds) : openraft permet des membres « apprenan
 |---|---|---|
 | Critère « 2× » mesuré sur le total de la VM | Objectif impossible malgré une plateforme légère | Résolu : critère sur le surcoût (§1.1) |
 | Pingora + rustls « expérimental » | Fonction manquante (SNI, mTLS) | Essai dès la tâche proxy, signalement immédiat |
-| libcontainer dans un processus multithread | Blocages aléatoires | Aide de lancement relancée (§7) |
+| `fork` dans un processus multithread | Blocages aléatoires | Aide de lancement `__run` relancée, à un seul fil (§7) |
 | libseccomp LGPL | Licence | seccompiler, essai dès la tâche runtime |
 | nf_tables sans bibliothèque GPL | Charge de travail | Encodeur minimal, tests sur netns |
 | fscrypt indisponible sur le système de fichiers | Volumes non chiffrés | `ruche check` refuse ; repli dm-crypt à décider |

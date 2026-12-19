@@ -1,0 +1,181 @@
+//! Filtre seccomp des conteneurs : liste de refus (EPERM), le reste passe.
+//!
+//! Une liste de refus casse moins d'images qu'une liste d'autorisation et
+//! couvre ce qui compte vraiment ici : trousseau du noyau, BPF, modules,
+//! montages, création de namespaces, traçage, horloge, redémarrage.
+//! `clone3` répond ENOSYS pour que la libc retombe sur `clone`, dont on peut
+//! filtrer les drapeaux de namespace.
+
+use std::collections::BTreeMap;
+
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule, TargetArch,
+};
+
+/// Appels système refusés (EPERM) dans tous les conteneurs.
+pub const DENIED: &[&str] = &[
+    "keyctl",
+    "add_key",
+    "request_key",
+    "bpf",
+    "perf_event_open",
+    "userfaultfd",
+    "kexec_load",
+    "kexec_file_load",
+    "init_module",
+    "finit_module",
+    "delete_module",
+    "mount",
+    "umount2",
+    "pivot_root",
+    "move_mount",
+    "open_tree",
+    "fsopen",
+    "fsconfig",
+    "fsmount",
+    "fspick",
+    "mount_setattr",
+    "unshare",
+    "setns",
+    "ptrace",
+    "process_vm_readv",
+    "process_vm_writev",
+    "kcmp",
+    "open_by_handle_at",
+    "name_to_handle_at",
+    "swapon",
+    "swapoff",
+    "reboot",
+    "acct",
+    "settimeofday",
+    "clock_settime",
+    "clock_adjtime",
+    "adjtimex",
+    "syslog",
+    "quotactl",
+    "vhangup",
+    "fanotify_init",
+    "personality",
+];
+
+fn number(name: &str) -> Option<i64> {
+    let n = match name {
+        "keyctl" => libc::SYS_keyctl,
+        "add_key" => libc::SYS_add_key,
+        "request_key" => libc::SYS_request_key,
+        "bpf" => libc::SYS_bpf,
+        "perf_event_open" => libc::SYS_perf_event_open,
+        "userfaultfd" => libc::SYS_userfaultfd,
+        "kexec_load" => libc::SYS_kexec_load,
+        "kexec_file_load" => libc::SYS_kexec_file_load,
+        "init_module" => libc::SYS_init_module,
+        "finit_module" => libc::SYS_finit_module,
+        "delete_module" => libc::SYS_delete_module,
+        "mount" => libc::SYS_mount,
+        "umount2" => libc::SYS_umount2,
+        "pivot_root" => libc::SYS_pivot_root,
+        "move_mount" => libc::SYS_move_mount,
+        "open_tree" => libc::SYS_open_tree,
+        "fsopen" => libc::SYS_fsopen,
+        "fsconfig" => libc::SYS_fsconfig,
+        "fsmount" => libc::SYS_fsmount,
+        "fspick" => libc::SYS_fspick,
+        "mount_setattr" => libc::SYS_mount_setattr,
+        "unshare" => libc::SYS_unshare,
+        "setns" => libc::SYS_setns,
+        "ptrace" => libc::SYS_ptrace,
+        "process_vm_readv" => libc::SYS_process_vm_readv,
+        "process_vm_writev" => libc::SYS_process_vm_writev,
+        "kcmp" => libc::SYS_kcmp,
+        "open_by_handle_at" => libc::SYS_open_by_handle_at,
+        "name_to_handle_at" => libc::SYS_name_to_handle_at,
+        "swapon" => libc::SYS_swapon,
+        "swapoff" => libc::SYS_swapoff,
+        "reboot" => libc::SYS_reboot,
+        "acct" => libc::SYS_acct,
+        "settimeofday" => libc::SYS_settimeofday,
+        "clock_settime" => libc::SYS_clock_settime,
+        "clock_adjtime" => libc::SYS_clock_adjtime,
+        "adjtimex" => libc::SYS_adjtimex,
+        "syslog" => libc::SYS_syslog,
+        "quotactl" => libc::SYS_quotactl,
+        "vhangup" => libc::SYS_vhangup,
+        "fanotify_init" => libc::SYS_fanotify_init,
+        "personality" => libc::SYS_personality,
+        _ => return None,
+    };
+    Some(n)
+}
+
+fn arch() -> Result<TargetArch, String> {
+    TargetArch::try_from(std::env::consts::ARCH).map_err(|e| e.to_string())
+}
+
+/// Construit les programmes BPF, à appliquer tous juste avant `exec`
+/// (le noyau empile les filtres ; le plus strict l'emporte).
+pub fn build_filter() -> Result<Vec<BpfProgram>, String> {
+    let eperm = SeccompAction::Errno(libc::EPERM as u32);
+    let mut deny: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+    for name in DENIED {
+        let n = number(name).ok_or_else(|| format!("appel système inconnu : {name}"))?;
+        deny.insert(n, vec![]);
+    }
+    // `personality` : seule la valeur par défaut (et la lecture 0xffffffff) passe.
+    let persona = |v: u64| {
+        SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, v)
+            .map_err(|e| e.to_string())
+    };
+    deny.insert(
+        libc::SYS_personality,
+        vec![
+            SeccompRule::new(vec![
+                persona(0)?,
+                persona(0xffff_ffff)?,
+                persona(0x0800_0000)?,
+            ])
+            .map_err(|e| e.to_string())?,
+        ],
+    );
+    // `clone` avec un drapeau de namespace : refusé.
+    for f in [
+        libc::CLONE_NEWUSER,
+        libc::CLONE_NEWNS,
+        libc::CLONE_NEWPID,
+        libc::CLONE_NEWNET,
+        libc::CLONE_NEWUTS,
+        libc::CLONE_NEWIPC,
+        libc::CLONE_NEWCGROUP,
+    ] {
+        let cond = SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Qword,
+            SeccompCmpOp::MaskedEq(f as u64),
+            f as u64,
+        )
+        .map_err(|e| e.to_string())?;
+        deny.entry(libc::SYS_clone)
+            .or_default()
+            .push(SeccompRule::new(vec![cond]).map_err(|e| e.to_string())?);
+    }
+    let arch = arch()?;
+    let main =
+        SeccompFilter::new(deny, SeccompAction::Allow, eperm, arch).map_err(|e| e.to_string())?;
+    let main: BpfProgram = main
+        .try_into()
+        .map_err(|e: seccompiler::BackendError| e.to_string())?;
+    // clone3 → ENOSYS, dans un second filtre.
+    let mut enosys = BTreeMap::new();
+    enosys.insert(libc::SYS_clone3, vec![]);
+    let pre = SeccompFilter::new(
+        enosys,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        arch,
+    )
+    .map_err(|e| e.to_string())?;
+    let pre: BpfProgram = pre
+        .try_into()
+        .map_err(|e: seccompiler::BackendError| e.to_string())?;
+    Ok(vec![main, pre])
+}

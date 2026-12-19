@@ -60,6 +60,10 @@ sha2 = "0.10"
 flate2 = "1.1"
 tar = { version = "0.4.47", default-features = false }
 rustix = { version = "1.1", features = ["fs"] }
+nix = { version = "0.31", default-features = false, features = ["process", "signal", "sched"] }
+seccompiler = "0.5"
+libc = "0.2"
+landlock = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "native-tokio", "tls12"] }
 

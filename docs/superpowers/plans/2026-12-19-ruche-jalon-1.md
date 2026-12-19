@@ -6,7 +6,7 @@
 
 **Architecture :** tranche verticale. On monte d'abord une chaîne complète minimale (TOML → état Raft à 1 membre → réconciliateur → conteneur durci → réseau → DNS → proxy TLS), puis on épaissit. Un seul processus tokio, un bus interne, aucun service externe.
 
-**Pile :** Rust 1.97 stable, cible musl ; tokio, openraft 0.10, redb 5, libcontainer 0.8, seccompiler, landlock, rtnetlink, hickory-server 0.26, pingora 0.9 + pingora-rustls (fournisseur `ring`), instant-acme, rcgen, oci-client, vsss-rs, chacha20poly1305, blake3, toml_edit, hyper, clap.
+**Pile :** Rust 1.97 stable, cible musl ; tokio, openraft 0.10, redb 5, runtime maison (rustix, nix), seccompiler, landlock, rtnetlink, hickory-server 0.26, pingora 0.9 + pingora-rustls (fournisseur `ring`), instant-acme, rcgen, client registre maison (hyper + rustls), vsss-rs, chacha20poly1305, blake3, toml_edit, hyper, clap.
 
 **Spec :** `docs/superpowers/specs/2026-12-19-ruche-design.md`. Toute valeur marquée [À VALIDER] dans la spec est prise telle quelle ici ; si le propriétaire la change, la tâche concernée suit.
 
@@ -234,22 +234,23 @@ scripts/it-vm.sh
 - [ ] **Étape 1 : tests qui échouent** — `registry_not_allowed_refused` ; `digest_mismatch_refused` (registre de test qui sert une couche altérée) ; `layers_deduplicated` (deux images partageant une couche → un seul dossier) ; `whiteouts_applied` (`.wh.` supprime le fichier) ; `path_traversal_in_layer_refused` (`../../etc/passwd` dans le tar → erreur). Registre de test : petit serveur hyper en mémoire dans `tests/support`.
 - [ ] **Étapes 2–4, Étape 5 :** commit `add oci image pulling with allowlist and content store`.
 
-### Tâche 13 : runtime durci (libcontainer)
+### Tâche 13 : runtime durci (maison)
 
-**Fichiers :** `ruche-runtime/src/{helper,spec,harden,cgroup}.rs`, tests `ruche-runtime/tests/run.rs`.
+Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `pathrs` sous MPL-2.0 OR LGPL-3.0).
+
+**Fichiers :** `ruche-runtime/src/{spec,container,seccomp,landlock,cgroup,instance,rootfs,probe}.rs` ; tests `ruche-runtime/tests/{spec,status}.rs` et `ruche/tests/runtime.rs` (intégration, VM).
 
 **Interfaces :**
-- Consomme : `RootfsLayers`, `ServiceSpec`, `Resources`.
+- Consomme : `ImageConfig`, `RootfsLayers::lower_dirs`, `Cpu`, `Memory`.
 - Produit :
-  - `fn build_spec(svc: &ServiceSpec, rootfs: &Path, uid_range: UidRange, netns: Option<&Path>) -> oci_spec::runtime::Spec` : userns (`0 → uid_range.start`, 65 536), rootfs en lecture seule, `tmpfs` `/tmp` `/run`, `no_new_privs`, toutes capacités retirées sauf `CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, NET_BIND_SERVICE, KILL`, masquage `/proc/kcore` etc.
-  - `async fn create(id: &InstanceId, spec: &Spec) -> Result<Pid>` : relance `/proc/self/exe runtime-helper <bundle>` (processus monothread) qui appelle libcontainer puis applique seccomp (seccompiler) et Landlock avant `exec`.
-  - `async fn stop(id, grace: Duration) -> Result<()>` ; `fn status(id) -> InstanceStatus { Running(pid) | Exited(code) | Unknown }` (lecture du cgroup, jamais de supposition).
-  - `fn set_resources(id, Resources) -> Result<()>` : écrit `cpu.max` / `memory.max` ; refuse si `memory < memory.current` (`R0410`).
-- **Étape 0 (essai, avant tout code) :** compiler libcontainer avec `default-features = false` (sans `libseccomp` ni `systemd`) pour musl ; vérifier que seccomp peut être installé par nos soins entre la préparation et `exec`. Si impossible, s'arrêter et le signaler au propriétaire (cf. spec §7).
+  - `fn build_spec(cfg: &ContainerConfig, rootfs: &Path, uid_range: UidRange, netns: Option<&Path>) -> Result<ContainerSpec, RuntimeError>` : userns (`0 → uid_range.start`, 65 536), racine en lecture seule, `tmpfs` `/tmp` `/run` bornés, `no_new_privs`, capacités `CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, NET_BIND_SERVICE, KILL`, masquage `/proc/kcore` etc. Utilisateur résolu dans `/etc/passwd` de l'image (`R0402`), commande vide refusée (`R0403`).
+  - `Runtime::new(state_root, cgroup_root, helper)`, `prepare_cgroups()`, `async create(&ContainerSpec) -> Result<u32>` (relance `ruche __run`, erreurs d'`exec` remontées : `R0405`), `async stop(id, grace)`, `status(id) -> InstanceStatus { Running(pid) | Exited(Option<i32>) | Unknown }`, `set_resources(id, Cpu, Memory)` (`R0410` sous l'usage), `remove(id)`.
+  - `rootfs::mount_rootfs(helper, dir, lower_dirs, uid_range, mountpoints) -> Result<PathBuf>` (couches idmappées + squelette), `unmount_rootfs(dir)`.
+- **Étape 0 (essai) :** fait. libcontainer compile en musl sans libseccomp, mais impose pathrs : refusé.
 
-- [ ] **Étape 1 : tests qui échouent** — unitaires sur `build_spec` (`rootfs_readonly`, `no_new_privs_set`, `caps_minimal`, `userns_mapped_to_range`) ; `#[ignore]` : `busybox_runs_and_exits_0`, `container_root_is_unprivileged_on_host` (uid hôte du processus = `uid_range.start`), `seccomp_blocks_keyctl` (`keyctl` → `EPERM`), `landlock_blocks_host_path`, `rootfs_write_fails`, `hot_resize_memory` (augmente sans redémarrage), `resize_below_usage_refused`, `status_unknown_when_cgroup_unreadable`.
-- [ ] **Étapes 2–4 :** dans la VM de test : `RUCHE_IT=1 cargo test -p ruche-runtime -- --ignored`.
-- [ ] **Étape 5 :** commit `add hardened container runtime on libcontainer`.
+- [x] **Étape 1 : tests** — unitaires : `rootfs_readonly`, `no_new_privs_set`, `caps_minimal`, `userns_mapped_to_range`, `process_from_image_and_service`, `unknown_user_refused`, `empty_command_refused`, `seccomp_filter_denies_dangerous_syscalls`, `status_unknown_when_cgroup_unreadable` ; VM (`#[ignore]`) : `probe_runs_and_exits_0`, `bad_command_reported_at_create`, `container_root_is_unprivileged_on_host`, `seccomp_blocks_keyctl`, `landlock_blocks_write_outside_allowed`, `rootfs_write_fails`, `hot_resize_memory`, `resize_below_usage_refused`, `stop_forwards_sigterm_and_records_exit`, `image_layers_idmapped_and_shared`.
+- [x] **Étapes 2–4 :** `scripts/it-vm.sh up` puis `scripts/it-vm.sh test -p ruche --test runtime`.
+- [x] **Étape 5 :** commit `add hardened container runtime`.
 
 ### Tâche 14 : réseau (ponts, IPAM, nf_tables, ports)
 
