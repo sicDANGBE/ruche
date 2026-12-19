@@ -332,6 +332,9 @@ Trois niveaux avec héritage : admin plateforme, admin projet, projet. Isolation
 - `30000` API distante (mTLS), `30001` Raft, `30002` proxy est-ouest, `30003` WireGuard (plus tard), `30004–30009` réservés ;
 - `30010–30299` : ports exposés par les services (équivalent des NodePort), attribués par Ruche.
 - Les ports publics 80 et 443 sont pris par le proxy d'entrée en plus de la plage.
+- La plage est hors de la plage éphémère de Linux (32768–60999) et Ruche l'inscrit dans `net.ipv4.ip_local_reserved_ports` ; `ruche init` refuse si un processus y écoute déjà.
+- Pare-feu : refus par défaut sur toute la plage ; un port n'est ouvert que s'il est attribué, et seulement aux sources autorisées (Raft : membres du cluster ; API : réseaux d'administration). Tout le trafic de la plage est en mTLS ; en multi-sites, seul 30003/UDP (WireGuard) est exposé, le reste passe dans le tunnel. Un projet n'expose un port que dans le quota accordé par l'admin plateforme ; chaque ouverture est auditée.
+- Au jalon 1 (une VM) : seuls 80 et 443 sont ouverts, l'API passe par le socket Unix, la plage reste fermée.
 
 ### 10.3 Réseau des conteneurs au jalon 1 **[À VALIDER]**
 
