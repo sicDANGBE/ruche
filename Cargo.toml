@@ -35,6 +35,9 @@ clap = { version = "4.6", features = ["derive"] }
 assert_cmd = "2"
 toml_edit = "0.25"
 thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1.54", features = ["rt", "sync", "macros", "time"] }
+postcard = { version = "1.2", features = ["use-std"] }
 
 [profile.release]
 lto = true

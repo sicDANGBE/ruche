@@ -20,7 +20,10 @@ impl NameError {
 }
 
 /// Nom d'objet : `[a-z0-9-]`, 1 à 32 caractères, ni début ni fin par `-`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
 pub struct Name(String);
 
 impl Name {
@@ -61,7 +64,10 @@ impl fmt::Display for Name {
 
 /// Chemin de namespace : `plateforme` (niveau 1), `equipe` (niveau 2)
 /// ou `equipe/projet` (niveau 3).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
 pub struct NamespacePath(Vec<Name>);
 
 impl NamespacePath {
@@ -125,5 +131,31 @@ impl fmt::Display for NamespacePath {
             f.write_str(n.as_str())?;
         }
         Ok(())
+    }
+}
+
+impl TryFrom<String> for Name {
+    type Error = NameError;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl From<Name> for String {
+    fn from(n: Name) -> String {
+        n.0
+    }
+}
+
+impl TryFrom<String> for NamespacePath {
+    type Error = NameError;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl From<NamespacePath> for String {
+    fn from(p: NamespacePath) -> String {
+        p.to_string()
     }
 }

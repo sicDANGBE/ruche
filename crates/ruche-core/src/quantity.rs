@@ -18,7 +18,9 @@ impl QuantityError {
 }
 
 /// CPU en millicœurs : `"500m"` = 500, `"2"` = 2000.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Cpu(pub u32);
 
 impl FromStr for Cpu {
@@ -49,7 +51,9 @@ impl FromStr for Cpu {
 }
 
 /// Mémoire en octets : `"512Mi"`, `"1Gi"` ou un nombre d'octets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Memory(pub u64);
 
 impl FromStr for Memory {

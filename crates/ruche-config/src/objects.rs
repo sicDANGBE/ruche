@@ -7,7 +7,9 @@ use std::time::Duration;
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 
 /// Type d'objet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Kind {
     /// `namespace`
     Namespace,
@@ -59,7 +61,9 @@ impl fmt::Display for Kind {
 }
 
 /// Identité d'un objet dans l'état.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ObjectKey {
     /// Type.
     pub kind: Kind,
@@ -76,7 +80,7 @@ impl fmt::Display for ObjectKey {
 }
 
 /// Un objet validé.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Object {
     /// Namespace.
     Namespace(NamespaceSpec),
@@ -112,7 +116,7 @@ impl Object {
 }
 
 /// Namespace de niveau 2 (`equipe`) ou 3 (`equipe/projet`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NamespaceSpec {
     /// Nom court.
     pub name: Name,
@@ -129,7 +133,7 @@ pub struct NamespaceSpec {
 }
 
 /// Référence d'image épinglée par empreinte.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImageRef {
     /// Texte complet tel qu'écrit.
     pub reference: String,
@@ -142,7 +146,7 @@ pub struct ImageRef {
 }
 
 /// Limites de ressources.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Resources {
     /// CPU.
     pub cpu: Cpu,
@@ -151,7 +155,7 @@ pub struct Resources {
 }
 
 /// Sonde de vie.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Probe {
     /// Requête HTTP GET, réussie sur 2xx ou 3xx.
     Http {
@@ -173,7 +177,7 @@ pub enum Probe {
 }
 
 /// Rythme d'une sonde.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeTiming {
     /// Période (10 s par défaut).
     pub interval: Duration,
@@ -197,7 +201,7 @@ impl Default for ProbeTiming {
 }
 
 /// Valeur d'une variable d'environnement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EnvValue {
     /// Texte en clair.
     Plain(String),
@@ -206,7 +210,7 @@ pub enum EnvValue {
 }
 
 /// Volume local chiffré.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeSpec {
     /// Point de montage dans le conteneur.
     pub path: String,
@@ -215,7 +219,7 @@ pub struct VolumeSpec {
 }
 
 /// Service : l'unique objet de charge de Ruche.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServiceSpec {
     /// Nom.
     pub name: Name,
@@ -247,7 +251,7 @@ impl ServiceSpec {
 }
 
 /// Façon dont une entrée écoute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Listen {
     /// HTTPS sur 443, tri par hôte et chemin.
     Https {
@@ -264,7 +268,7 @@ pub enum Listen {
 }
 
 /// Cible d'une entrée.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     /// Service.
     pub service: Name,
@@ -273,7 +277,7 @@ pub struct Target {
 }
 
 /// Entrée : trafic extérieur vers un service, toujours via le proxy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntreeSpec {
     /// Nom.
     pub name: Name,
@@ -286,7 +290,7 @@ pub struct EntreeSpec {
 }
 
 /// Sortie : destinations extérieures autorisées pour un namespace.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SortieSpec {
     /// Nom.
     pub name: Name,
@@ -299,7 +303,7 @@ pub struct SortieSpec {
 }
 
 /// Origine de la valeur d'un secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SecretSource {
     /// Valeur écrite dans le fichier (déconseillé).
     Value(String),
@@ -308,7 +312,7 @@ pub enum SecretSource {
 }
 
 /// Secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SecretSpec {
     /// Nom.
     pub name: Name,
@@ -319,7 +323,9 @@ pub struct SecretSpec {
 }
 
 /// Version minimale de TLS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum TlsVersion {
     /// TLS 1.2
     V1_2,
@@ -328,7 +334,7 @@ pub enum TlsVersion {
 }
 
 /// Règles socles du proxy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PolicySpec {
     /// Nom.
     pub name: Name,

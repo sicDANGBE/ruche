@@ -1,0 +1,177 @@
+use std::collections::BTreeMap;
+
+use ruche_config::{Kind, Object, ObjectKey};
+use ruche_core::{Name, NamespacePath};
+use serde::{Deserialize, Serialize};
+
+use crate::bus::{Bus, Event};
+
+/// Volume d'un service avec état, pour le jeton d'isolement.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct VolumeKey {
+    /// Namespace du service.
+    pub namespace: NamespacePath,
+    /// Service.
+    pub service: Name,
+    /// Nom du volume.
+    pub volume: Name,
+}
+
+/// Écriture dans l'état (une entrée du journal Raft).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    /// Crée ou remplace un objet.
+    Put(Object),
+    /// Supprime un objet.
+    Delete(ObjectKey),
+    /// Incrémente le jeton d'isolement d'un volume.
+    BumpFence {
+        /// Volume.
+        volume: VolumeKey,
+    },
+    /// Inscrit le hachage de tête du journal d'audit.
+    AuditHead([u8; 32]),
+}
+
+/// Résultat d'une écriture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Applied {
+    /// Objet écrit à cette révision.
+    Put {
+        /// Révision.
+        revision: u64,
+    },
+    /// Objet supprimé à cette révision.
+    Deleted {
+        /// Révision.
+        revision: u64,
+    },
+    /// Rien à supprimer.
+    NotFound,
+    /// Nouvelle époque du volume.
+    Fence {
+        /// Époque.
+        epoch: u64,
+    },
+    /// Hachage d'audit inscrit.
+    AuditHead,
+}
+
+/// Valeur accompagnée de la révision qui l'a écrite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Versioned<T> {
+    /// Révision d'écriture.
+    pub revision: u64,
+    /// Valeur.
+    pub value: T,
+}
+
+/// Magasin en mémoire. Il ne fait aucune entrée/sortie : Raft lui applique les
+/// commandes validées, dans l'ordre.
+#[derive(Debug)]
+pub struct Store {
+    data: Snapshot,
+    bus: Bus,
+}
+
+/// Contenu sérialisable du magasin (pour les instantanés).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    revision: u64,
+    objects: BTreeMap<ObjectKey, Versioned<Object>>,
+    fences: BTreeMap<VolumeKey, u64>,
+    audit_head: Option<[u8; 32]>,
+}
+
+impl Store {
+    /// Magasin vide relié à `bus`.
+    pub fn new(bus: Bus) -> Self {
+        Store {
+            data: Snapshot::default(),
+            bus,
+        }
+    }
+
+    /// Applique une commande validée et prévient les abonnés.
+    pub fn apply(&mut self, cmd: Command) -> Applied {
+        match cmd {
+            Command::Put(o) => {
+                let revision = self.bump();
+                let key = o.key();
+                self.data
+                    .objects
+                    .insert(key.clone(), Versioned { revision, value: o });
+                self.bus.publish(Event::Changed { key, revision });
+                Applied::Put { revision }
+            }
+            Command::Delete(key) => {
+                if self.data.objects.remove(&key).is_none() {
+                    return Applied::NotFound;
+                }
+                let revision = self.bump();
+                self.bus.publish(Event::Deleted { key, revision });
+                Applied::Deleted { revision }
+            }
+            Command::BumpFence { volume } => {
+                let e = self.data.fences.entry(volume).or_insert(0);
+                *e += 1;
+                Applied::Fence { epoch: *e }
+            }
+            Command::AuditHead(h) => {
+                self.data.audit_head = Some(h);
+                Applied::AuditHead
+            }
+        }
+    }
+
+    fn bump(&mut self) -> u64 {
+        self.data.revision += 1;
+        self.data.revision
+    }
+
+    /// Révision courante (nombre d'écritures d'objets).
+    pub fn revision(&self) -> u64 {
+        self.data.revision
+    }
+
+    /// Lit un objet.
+    pub fn get(&self, key: &ObjectKey) -> Option<&Versioned<Object>> {
+        self.data.objects.get(key)
+    }
+
+    /// Liste les objets d'un type, éventuellement dans un namespace et ses descendants.
+    pub fn list(&self, kind: Kind, namespace: Option<&NamespacePath>) -> Vec<&Versioned<Object>> {
+        self.data
+            .objects
+            .iter()
+            .filter(|(k, _)| k.kind == kind && namespace.is_none_or(|ns| k.namespace.is_within(ns)))
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// Époque courante d'un volume (0 si jamais monté).
+    pub fn fence(&self, v: &VolumeKey) -> u64 {
+        self.data.fences.get(v).copied().unwrap_or(0)
+    }
+
+    /// Dernier hachage d'audit inscrit.
+    pub fn audit_head(&self) -> Option<[u8; 32]> {
+        self.data.audit_head
+    }
+
+    /// Copie complète pour un instantané.
+    pub fn snapshot(&self) -> Snapshot {
+        self.data.clone()
+    }
+
+    /// Remplace tout le contenu par un instantané, et demande aux abonnés de relire.
+    pub fn restore(&mut self, snap: Snapshot) {
+        self.data = snap;
+        self.bus.publish(Event::Resync);
+    }
+
+    /// Le bus des abonnés.
+    pub fn bus(&self) -> &Bus {
+        &self.bus
+    }
+}
