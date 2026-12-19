@@ -1,0 +1,391 @@
+# Ruche jalon 1 : plan d'implémentation
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Objectif :** un binaire `ruche` qui fait tourner n8n + PostgreSQL + une application web derrière TLS sur une seule VM, avec la sécurité active par défaut, et un banc qui prouve que le surcoût de la plateforme est au moins 2 fois plus faible que celui de k3s.
+
+**Architecture :** tranche verticale. On monte d'abord une chaîne complète minimale (TOML → état Raft à 1 membre → réconciliateur → conteneur durci → réseau → DNS → proxy TLS), puis on épaissit. Un seul processus tokio, un bus interne, aucun service externe.
+
+**Pile :** Rust 1.97 stable, cible musl ; tokio, openraft 0.10, redb 5, libcontainer 0.8, seccompiler, landlock, rtnetlink, hickory-server 0.26, pingora 0.9 + pingora-rustls (fournisseur `ring`), instant-acme, rcgen, oci-client, vsss-rs, chacha20poly1305, blake3, toml_edit, hyper, clap.
+
+**Spec :** `docs/superpowers/specs/2026-12-19-ruche-design.md`. Toute valeur marquée [À VALIDER] dans la spec est prise telle quelle ici ; si le propriétaire la change, la tâche concernée suit.
+
+## Contraintes globales
+
+- Un seul binaire `ruche`, statique, cibles `x86_64-unknown-linux-musl` et `aarch64-unknown-linux-musl`.
+- `cargo clippy --workspace --all-targets -- -D warnings` propre à chaque commit.
+- `cargo deny check` propre à chaque commit ; licences autorisées : MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, CC0-1.0, Unicode-3.0. Pas de GPL, LGPL, AGPL, MPL.
+- `#![forbid(unsafe_code)]` partout sauf `ruche-runtime` et `ruche-net` (`#![deny(unsafe_code)]`, `#[allow]` local + commentaire `// SAFETY:`).
+- TOML : un fichier par objet, deux niveaux d'imbrication au maximum, champ `api = "ruche/v1"` obligatoire.
+- Erreurs : code `Rxxxx`, fichier, ligne, colonne, cause, aide.
+- Plage de ports : `30000–30299` ; API distante 30000, Raft 30001, est-ouest 30002, WireGuard 30003, services 30010–30299.
+- Réseau conteneurs : `10.88.0.0/16`, un `/24` par projet, sortie Internet interdite par défaut.
+- Sondes obligatoires ; défauts : interval 10 s, timeout 2 s, failures 3, start_period 60 s.
+- Aucune instance dans l'état `Unknown` n'est arrêtée ni remplacée.
+- Un commit par tâche, message en anglais au présent (`add …`), tests lancés et sortie montrée avant de déclarer la tâche terminée.
+- Les tests qui demandent root, des cgroups ou le réseau sont marqués `#[ignore]` et lancés par `cargo test -- --ignored` sous `RUCHE_IT=1` dans une VM de test (`scripts/it-vm.sh`).
+
+## Points d'attention pour la revue
+
+1. **Redémarrage de Ruche avec des conteneurs en marche** : les instances doivent être retrouvées (cgroup + pid) et passer `Unknown → Ready`, jamais être tuées puis relancées. Test dans la tâche 17.
+2. **Fichier TOML avec BOM, CRLF ou caractères non ASCII dans une valeur** : la ligne et la colonne du diagnostic doivent rester justes. Test dans la tâche 2.
+3. **Coupure de courant pendant une écriture redb** : au redémarrage, l'état revient à la dernière entrée validée, sans panique. Test dans la tâche 5.
+4. **Ruche démarré verrouillé (clé maître absente)** : les services sans secret démarrent, ceux qui en ont attendent avec un statut clair. Test dans la tâche 17.
+5. **Baisse de mémoire sous l'usage courant** : `apply` refusé avec un message, pas d'OOM. Test dans la tâche 13.
+
+---
+
+## Structure des fichiers
+
+```
+Cargo.toml                      workspace, profils (release : lto, codegen-units=1, panic=abort, strip)
+deny.toml  clippy.toml  rust-toolchain.toml  .cargo/config.toml (cibles musl)
+crates/
+  ruche-core/      src/{lib,name,quantity,error}.rs
+  ruche-config/    src/{lib,diag,parse,objects,validate,migrate}.rs
+  ruche-state/     src/{lib,store,event,bus,raft,log_store,snapshot}.rs
+  ruche-audit/     src/lib.rs
+  ruche-secrets/   src/{lib,master,shamir,envelope}.rs
+  ruche-authz/     src/{lib,namespace,policy}.rs
+  ruche-image/     src/{lib,pull,store,allow,sign}.rs
+  ruche-runtime/   src/{lib,helper,spec,harden,cgroup,volume}.rs
+  ruche-net/       src/{lib,bridge,ipam,nft,ports}.rs
+  ruche-dns/       src/lib.rs
+  ruche-proxy/     src/{lib,routes,policy,tls,acme,egress}.rs
+  ruche-reconcile/ src/{lib,probe,instance,rollout,fencing}.rs
+  ruche-api/       src/{lib,server,auth}.rs
+  ruche-cli/       src/{lib,render,commands}.rs
+  ruche/           src/main.rs
+bench/  {README.md, cloud-init.yaml, run.sh, k3s/, ruche/, services/, measure/ (crate Rust hors workspace principal)}
+scripts/it-vm.sh
+```
+
+---
+
+### Tâche 1 : squelette du workspace et outillage qualité
+
+**Fichiers :** créer tout le squelette ci-dessus avec des `lib.rs` vides, `crates/ruche/src/main.rs`, `deny.toml`, `rust-toolchain.toml`, `.cargo/config.toml`, `.github/workflows/ci.yml`.
+
+**Interfaces :**
+- Produit : binaire `ruche` avec `ruche --version` → `ruche <version>`. Chaque crate déclaré dans `[workspace.dependencies]`.
+
+- [ ] **Étape 1 : test qui échoue** — `crates/ruche/tests/cli_version.rs` : `cli_prints_version` lance le binaire (`assert_cmd`) avec `--version`, attend le code 0 et une sortie qui commence par `ruche `.
+- [ ] **Étape 2 :** `cargo test -p ruche cli_prints_version` → échec (binaire absent).
+- [ ] **Étape 3 :** `main.rs` avec clap (`#[command(version)]`), sous-commandes vides. `deny.toml` avec la liste de licences des contraintes globales et `[bans] deny = [{ name = "openssl-sys" }, { name = "libnftnl-sys" }, { name = "libseccomp-sys" }]`.
+- [ ] **Étape 4 :** `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, `cargo build --release --target x86_64-unknown-linux-musl` → tous verts ; `file target/.../ruche` indique « statically linked ».
+- [ ] **Étape 5 :** CI GitHub : les quatre commandes ci-dessus sur x86_64, build seul sur aarch64 (cross).
+- [ ] **Étape 6 :** commit `add cargo workspace skeleton and quality gates`.
+
+### Tâche 2 : diagnostics et lecture TOML
+
+**Fichiers :** `ruche-core/src/{error,name,quantity}.rs`, `ruche-config/src/{diag,parse}.rs`, tests `ruche-config/tests/parse.rs`.
+
+**Interfaces :**
+- Produit :
+  - `ruche_core::Name` (validé `[a-z0-9-]{1,32}`), `NamespacePath` (1 à 3 segments), `Cpu(u32 /*millicœurs*/)`, `Memory(u64 /*octets*/)` avec `FromStr` (`"500m"`, `"1"`, `"512Mi"`, `"1Gi"`).
+  - `ruche_config::Diagnostic { code: &'static str, message: String, file: PathBuf, line: u32, column: u32, span_len: u32, help: Option<String> }` et `fn render(&self, source: &str) -> String`.
+  - `fn parse_document(path: &Path, source: &str) -> Result<RawDocument, Vec<Diagnostic>>` : vérifie la syntaxe, la profondeur (≤ 2), la présence de `api` et `kind`.
+
+- [ ] **Étape 1 : tests qui échouent**
+  - `rejects_depth_three` : `[a.b.c]` → un diagnostic `R0102`, ligne 1, colonne 1.
+  - `rejects_missing_api` → `R0101`, aide contenant `api = "ruche/v1"`.
+  - `rejects_unknown_api_version` (`api = "ruche/v9"`) → `R0103`, aide listant `ruche/v1`.
+  - `positions_survive_bom_and_crlf` : même fichier avec BOM et `\r\n` → même ligne et colonne que sans.
+  - `positions_count_chars_not_bytes` : une valeur `"éé"` avant l'erreur sur la même ligne → colonne en caractères.
+  - `render_matches_rustc_style` : instantané exact du rendu de l'exemple `memroy` de la spec §4.2 (sans couleur).
+  - `quantity_parsing` : `"500m"` → 500, `"2"` → 2000, `"512Mi"` → 536870912, `"1.5Gi"` → erreur `R0110`.
+- [ ] **Étape 2 :** `cargo test -p ruche-config -p ruche-core` → échecs.
+- [ ] **Étape 3 :** implémenter avec `toml_edit::Document` (spans d'octets) et conversion octet → (ligne, colonne en caractères) ; BOM retiré en ajustant les décalages.
+- [ ] **Étape 4 :** tests verts, clippy, deny.
+- [ ] **Étape 5 :** commit `add toml parsing with compiler-style diagnostics`.
+
+### Tâche 3 : objets et validation sémantique
+
+**Fichiers :** `ruche-config/src/{objects,validate,migrate}.rs`, tests `ruche-config/tests/validate.rs`, fixtures `ruche-config/tests/fixtures/{n8n,postgres,web,route,namespace,secret,policy}.toml`.
+
+**Interfaces :**
+- Consomme : `parse_document`, `Diagnostic`, types de `ruche-core`.
+- Produit :
+  - `enum Object { Namespace(NamespaceSpec), Service(ServiceSpec), Route(RouteSpec), Secret(SecretSpec), Policy(PolicySpec) }` avec `fn key(&self) -> ObjectKey { kind, namespace, name }`.
+  - `ServiceSpec { name, namespace, image: ImageRef, resources: Resources, probe: Probe, env: BTreeMap<String, EnvValue>, volumes: BTreeMap<Name, VolumeSpec>, ports: Vec<u16>, export: bool }` ; `fn is_stateful(&self) -> bool` (au moins un volume).
+  - `enum EnvValue { Plain(String), Secret(Name) }`, `enum Probe { Http{path,port}, Tcp{port}, Exec{cmd} }` + `ProbeTiming` (défauts des contraintes globales).
+  - `fn load(path: &Path, source: &str) -> Result<Object, Vec<Diagnostic>>`.
+  - `trait Migration { fn from(&self) -> &'static str; fn to(&self) -> &'static str; fn apply(&self, doc: &mut toml_edit::DocumentMut) -> Result<(), Diagnostic>; }` et `fn migrations() -> &'static [&'static dyn Migration]` (vide au J1).
+
+- [ ] **Étape 1 : tests qui échouent**
+  - `fixtures_load` : chaque fixture se charge sans diagnostic.
+  - `service_without_probe_is_rejected` → `R0201`, aide citant `[probe]`.
+  - `unknown_field_suggests_closest` : `memroy` → `R0104`, aide `vouliez-vous dire \`memory\` ?`.
+  - `image_must_be_pinned` : `ref = "nginx:latest"` → `R0210`, aide `@sha256:`.
+  - `secret_value_not_in_service` : `PASSWORD = "x"` dans `[env]` d'une clé contenant `PASSWORD`/`TOKEN`/`SECRET` → avertissement `W0201` proposant `{ secret = "…" }`.
+  - `stateful_detection` : postgres fixture → `is_stateful() == true`, web → `false`.
+  - `collects_all_errors` : fichier avec 3 erreurs → 3 diagnostics, pas seulement le premier.
+- [ ] **Étapes 2–4 :** échec, implémentation (`serde` + `deny_unknown_fields` remplacé par une passe manuelle pour garder les spans ; suggestions par distance de Levenshtein ≤ 2), tests verts, clippy, deny.
+- [ ] **Étape 5 :** commit `add ruche/v1 objects and semantic validation`.
+
+### Tâche 4 : magasin en mémoire et bus
+
+**Fichiers :** `ruche-state/src/{store,event,bus}.rs`, tests `ruche-state/tests/store.rs`.
+
+**Interfaces :**
+- Consomme : `Object`, `ObjectKey`.
+- Produit :
+  - `enum Command { Put(Object), Delete(ObjectKey), BumpFence { volume: VolumeKey } , AuditHead([u8; 32]) }`.
+  - `struct Store` : `fn apply(&mut self, cmd: Command) -> Applied` ; `fn get(&self, key: &ObjectKey) -> Option<Versioned<Object>>` ; `fn list(&self, kind, namespace: Option<&NamespacePath>) -> Vec<Versioned<Object>>` ; `fn revision(&self) -> u64` ; `fn fence(&self, v: &VolumeKey) -> u64`.
+  - `enum Event { Changed { key: ObjectKey, revision: u64 }, Deleted { key, revision }, Resync }`.
+  - `struct Bus` : `fn subscribe(&self, filter: NamespaceFilter) -> Subscription` ; `Subscription::recv().await -> Event` ; tampon 1024, au-delà l'abonné reçoit `Resync`.
+
+- [ ] **Étape 1 : tests qui échouent** — `put_then_get_increments_revision`, `delete_emits_event`, `filter_hides_other_namespaces` (un abonné de `a/x` ne voit rien de `b/y`), `slow_subscriber_gets_resync` (1100 événements sans lecture → `Resync`), `fence_is_monotonic`.
+- [ ] **Étapes 2–4 :** échec, implémentation (`BTreeMap`, `tokio::sync::broadcast`), verts.
+- [ ] **Étape 5 :** commit `add in-memory state store and event bus`.
+
+### Tâche 5 : Raft à un membre, journal et instantanés redb
+
+**Fichiers :** `ruche-state/src/{raft,log_store,snapshot}.rs`, tests `ruche-state/tests/raft.rs`.
+
+**Interfaces :**
+- Consomme : `Store`, `Command`, `Bus`.
+- Produit : `struct StateNode` ; `async fn StateNode::open(dir: &Path, node_id: u64) -> Result<Self>` (initialise un cluster à 1 membre s'il est vide) ; `async fn write(&self, cmd: Command) -> Result<u64 /*revision*/>` ; `fn read(&self) -> StoreReadGuard` ; `fn bus(&self) -> &Bus`. Encodage `postcard` avec octet de version en tête.
+
+- [ ] **Étape 1 : tests qui échouent**
+  - `single_member_commits` : 100 écritures → revision 100.
+  - `restart_replays_log` : écrire, fermer, rouvrir → même état.
+  - `snapshot_then_compact` : 10 001 écritures → un instantané existe, le journal ne contient plus les entrées couvertes, rouvrir donne le même état.
+  - `torn_write_recovers` : tronquer le fichier redb au milieu de la dernière transaction (copie puis `set_len`) → réouverture sans panique, état = dernière transaction validée.
+  - `batched_fsync` : 1 000 écritures concurrentes → nombre de commits redb < 1 000 (compteur exposé en test).
+- [ ] **Étapes 2–4 :** échec, implémentation (`openraft` avec `RaftLogStorage` + `RaftStateMachine` sur redb, réseau factice pour 1 membre), verts.
+- [ ] **Étape 5 :** commit `add single-member openraft state backed by redb`.
+
+### Tâche 6 : journal d'audit chaîné
+
+**Fichiers :** `ruche-audit/src/lib.rs`, tests `ruche-audit/tests/chain.rs`.
+
+**Interfaces :**
+- Produit : `struct AuditLog` ; `fn open(path: &Path) -> Result<Self>` ; `fn append(&mut self, e: AuditEntry) -> Result<[u8; 32]>` ; `fn verify(path: &Path) -> Result<VerifyReport, AuditError>` ; `AuditEntry { at: SystemTime, actor: String, action: String, target: String, outcome: Outcome }`. Format : une ligne JSON par entrée avec `prev` et `hash` (BLAKE3 hex). Tous les 100 ajouts, le hachage de tête est renvoyé dans `AppendOutcome::Checkpoint(hash)` pour que l'appelant l'écrive dans l'état (`Command::AuditHead`).
+
+- [ ] **Étape 1 : tests qui échouent** — `verify_ok_on_untouched_log`, `verify_detects_edited_line` (renvoie le numéro de ligne), `verify_detects_deleted_line`, `verify_detects_truncation_against_checkpoint`, `entry_never_contains_secret_value` (une `AuditEntry` construite depuis un `Secret` ne contient que le nom).
+- [ ] **Étapes 2–4, Étape 5 :** commit `add hash-chained audit log`.
+
+### Tâche 7 : secrets (clé maître Shamir, chiffrement enveloppe)
+
+**Fichiers :** `ruche-secrets/src/{master,shamir,envelope}.rs`, tests `ruche-secrets/tests/*.rs`.
+
+**Interfaces :**
+- Produit :
+  - `fn init_master() -> (MasterKey, [Share; 3])` (2 sur 3) ; `fn unlock(shares: &[Share]) -> Result<MasterKey>` ; `MasterKey` : 32 octets, `Zeroize + ZeroizeOnDrop`, pas de `Debug` ni `Serialize`.
+  - Sur disque seulement : `master.check` = MAC du mot connu, pour vérifier une reconstruction.
+  - `struct Envelope` ; `fn new_namespace_key(&MasterKey) -> WrappedKey` ; `fn seal(&MasterKey, &WrappedKey, plaintext: &[u8], aad: &ObjectKey) -> Sealed` ; `fn open(...) -> Result<Zeroizing<Vec<u8>>>`. XChaCha20-Poly1305, AAD = clé de l'objet.
+  - `Share` encodée en texte lisible (base32 avec somme de contrôle).
+
+- [ ] **Étape 1 : tests qui échouent** — `two_of_three_unlock` (toutes les paires), `one_share_fails`, `wrong_share_detected_by_check` (part altérée → erreur claire, pas une clé fausse), `seal_open_roundtrip`, `aad_mismatch_fails` (déplacer un secret dans un autre namespace → échec), `master_key_never_on_disk` (après `init`, aucun fichier du dossier ne contient les 32 octets de la clé), `share_typo_detected` (un caractère changé → erreur de somme de contrôle).
+- [ ] **Étapes 2–4, Étape 5 :** commit `add shamir master key and envelope encryption`.
+
+### Tâche 8 : namespaces et autorisation
+
+**Fichiers :** `ruche-authz/src/{namespace,policy}.rs`, tests `ruche-authz/tests/matrix.rs`.
+
+**Interfaces :**
+- Produit : `enum Level { Platform, ProjectAdmin, Project }` ; `struct Identity { name: String, roles: Vec<RoleBinding> }` ; `RoleBinding { role: Role, scope: NamespacePath }` ; `enum Role { PlatformAdmin, ProjectAdmin, Member }` ; `fn authorize(id: &Identity, verb: Verb, kind: Kind, ns: &NamespacePath) -> Decision` ; `fn can_reach(from: &NamespacePath, to_service: &ServiceSpec) -> bool` (même projet, ou service exporté par le parent direct) ; `fn effective_registries(chain: &[&NamespaceSpec]) -> Vec<String>` (intersection, jamais élargie).
+
+- [ ] **Étape 1 : tests qui échouent** — un test par ligne de la matrice du §9.2 de la spec (`matrix_row_*`) ; `default_is_deny` (identité sans rôle → refus partout) ; `secret_values_never_readable` (même `PlatformAdmin` → refus sur `Verb::ReadSecretValue`) ; `sibling_projects_cannot_reach` ; `exported_parent_service_reachable` ; `child_cannot_widen_registries`.
+- [ ] **Étapes 2–4, Étape 5 :** commit `add namespace levels and deny-by-default authorization`.
+
+### Tâche 9 : API sur socket Unix
+
+**Fichiers :** `ruche-api/src/{server,auth}.rs`, tests `ruche-api/tests/api.rs`.
+
+**Interfaces :**
+- Consomme : `StateNode`, `authorize`, `AuditLog`, `load`.
+- Produit : `async fn serve(listener: UnixListener, ctx: ApiContext) -> Result<()>`. Routes : `POST /v1/apply` (corps = TOML brut + en-tête `X-Ruche-File` pour les diagnostics ; réponse 422 + JSON `[Diagnostic]`), `GET /v1/objects/{kind}?namespace=`, `GET /v1/objects/{kind}/{ns}/{name}`, `DELETE` idem, `GET /v1/status`, `GET /v1/watch` (lignes JSON). Identité : `SO_PEERCRED` → uid → `Identity` (table dans l'état ; uid 0 et groupe `ruche-admin` = `PlatformAdmin`, chaque usage audité). Les secrets sont renvoyés sans valeur.
+
+- [ ] **Étape 1 : tests qui échouent** — `apply_valid_service_returns_revision`, `apply_invalid_returns_422_with_diagnostics`, `unauthorized_uid_gets_403_and_is_audited`, `get_secret_has_no_value`, `watch_streams_changes`, `unknown_api_version_path_is_404_with_hint`.
+- [ ] **Étapes 2–4, Étape 5 :** commit `add versioned http api over unix socket`.
+
+### Tâche 10 : CLI
+
+**Fichiers :** `ruche-cli/src/{commands,render}.rs`, `crates/ruche/src/main.rs`, tests `crates/ruche/tests/cli.rs`.
+
+**Interfaces :**
+- Consomme : API de la tâche 9, `Diagnostic::render`.
+- Produit : sous-commandes `check`, `init`, `server`, `unlock`, `apply -f`, `get`, `delete`, `status`, `logs`, `audit verify`, `node evict`, `join` (renvoie `R0900 pas encore disponible au jalon 1`). `apply -f dossier/` envoie tous les `*.toml`, affiche tous les diagnostics, code de sortie 1 s'il y en a.
+
+- [ ] **Étape 1 : tests qui échouent** (contre un serveur de test lancé en processus) — `apply_dir_reports_all_files`, `diagnostic_output_matches_snapshot`, `join_says_not_yet`, `exit_code_nonzero_on_error`.
+- [ ] **Étapes 2–4, Étape 5 :** commit `add ruche cli`.
+
+### Tâche 11 : `ruche check` (prérequis noyau)
+
+**Fichiers :** `ruche-runtime/src/lib.rs` (module `prereq`), tests `ruche-runtime/tests/prereq.rs`.
+
+**Interfaces :**
+- Produit : `fn check(host: &dyn HostProbe) -> Vec<Finding>` ; `trait HostProbe { fn kernel_release(&self) -> String; fn cgroup2_mounted(&self) -> bool; fn userns_allowed(&self) -> bool; fn landlock_abi(&self) -> Option<u8>; fn path_encrypted(&self, p: &Path) -> bool; fn fscrypt_supported(&self, p: &Path) -> bool; }` ; `RealHost` lit `/proc` et `/sys`. `Finding { code, severity: Error|Warning, message, help }`.
+
+- [ ] **Étape 1 : tests qui échouent** (avec un `FakeHost`) — `old_kernel_refused` (5.4.0 → `R0001`, message de la spec §11), `kernel_5_15_ok`, `cgroup_v1_refused` (`R0002`), `userns_disabled_refused` (`R0003`, aide `sysctl kernel.unprivileged_userns_clone=1` ou `user.max_user_namespaces`), `unencrypted_disk_refused` (`R0004`), `no_landlock_warns` (`W0005`), `no_fscrypt_refused` (`R0006`).
+- [ ] **Étapes 2–4 :** + test `#[ignore]` `real_host_runs` qui exécute `check(&RealHost)` sans panique.
+- [ ] **Étape 5 :** commit `add kernel prerequisite checks`.
+
+### Tâche 12 : images (tirage, registres autorisés, magasin)
+
+**Fichiers :** `ruche-image/src/{pull,store,allow}.rs`, tests `ruche-image/tests/*.rs`.
+
+**Interfaces :**
+- Produit : `async fn ensure(image: &ImageRef, allowed: &[String], store: &ImageStore) -> Result<RootfsLayers>` ; `ImageStore::open(dir)` adressé par empreinte, couches décompressées une fois ; `RootfsLayers { lower_dirs: Vec<PathBuf>, config: ImageConfig }` ; `fn gc(&self, keep: &[Digest])`.
+
+- [ ] **Étape 1 : tests qui échouent** — `registry_not_allowed_refused` ; `digest_mismatch_refused` (registre de test qui sert une couche altérée) ; `layers_deduplicated` (deux images partageant une couche → un seul dossier) ; `whiteouts_applied` (`.wh.` supprime le fichier) ; `path_traversal_in_layer_refused` (`../../etc/passwd` dans le tar → erreur). Registre de test : petit serveur hyper en mémoire dans `tests/support`.
+- [ ] **Étapes 2–4, Étape 5 :** commit `add oci image pulling with allowlist and content store`.
+
+### Tâche 13 : runtime durci (libcontainer)
+
+**Fichiers :** `ruche-runtime/src/{helper,spec,harden,cgroup}.rs`, tests `ruche-runtime/tests/run.rs`.
+
+**Interfaces :**
+- Consomme : `RootfsLayers`, `ServiceSpec`, `Resources`.
+- Produit :
+  - `fn build_spec(svc: &ServiceSpec, rootfs: &Path, uid_range: UidRange, netns: Option<&Path>) -> oci_spec::runtime::Spec` : userns (`0 → uid_range.start`, 65 536), rootfs en lecture seule, `tmpfs` `/tmp` `/run`, `no_new_privs`, toutes capacités retirées sauf `CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, NET_BIND_SERVICE, KILL`, masquage `/proc/kcore` etc.
+  - `async fn create(id: &InstanceId, spec: &Spec) -> Result<Pid>` : relance `/proc/self/exe runtime-helper <bundle>` (processus monothread) qui appelle libcontainer puis applique seccomp (seccompiler) et Landlock avant `exec`.
+  - `async fn stop(id, grace: Duration) -> Result<()>` ; `fn status(id) -> InstanceStatus { Running(pid) | Exited(code) | Unknown }` (lecture du cgroup, jamais de supposition).
+  - `fn set_resources(id, Resources) -> Result<()>` : écrit `cpu.max` / `memory.max` ; refuse si `memory < memory.current` (`R0410`).
+- **Étape 0 (essai, avant tout code) :** compiler libcontainer avec `default-features = false` (sans `libseccomp` ni `systemd`) pour musl ; vérifier que seccomp peut être installé par nos soins entre la préparation et `exec`. Si impossible, s'arrêter et le signaler au propriétaire (cf. spec §7).
+
+- [ ] **Étape 1 : tests qui échouent** — unitaires sur `build_spec` (`rootfs_readonly`, `no_new_privs_set`, `caps_minimal`, `userns_mapped_to_range`) ; `#[ignore]` : `busybox_runs_and_exits_0`, `container_root_is_unprivileged_on_host` (uid hôte du processus = `uid_range.start`), `seccomp_blocks_keyctl` (`keyctl` → `EPERM`), `landlock_blocks_host_path`, `rootfs_write_fails`, `hot_resize_memory` (augmente sans redémarrage), `resize_below_usage_refused`, `status_unknown_when_cgroup_unreadable`.
+- [ ] **Étapes 2–4 :** dans la VM de test : `RUCHE_IT=1 cargo test -p ruche-runtime -- --ignored`.
+- [ ] **Étape 5 :** commit `add hardened container runtime on libcontainer`.
+
+### Tâche 14 : réseau (ponts, IPAM, nf_tables, ports)
+
+**Fichiers :** `ruche-net/src/{bridge,ipam,nft,ports}.rs`, tests `ruche-net/tests/*.rs`.
+
+**Interfaces :**
+- Produit : `struct Ipam` (`10.88.0.0/16`, un `/24` par projet, persisté via l'état) ; `async fn ensure_project_network(ns: &NamespacePath) -> Result<ProjectNet { bridge: String, gateway: Ipv4Addr, subnet: Ipv4Net }>` ; `async fn attach(instance: &InstanceId, netns: &Path, net: &ProjectNet) -> Result<Ipv4Addr>` ; `fn apply_firewall(nets: &[ProjectNet], allowed_host_ports: &[u16]) -> Result<()>` via l'encodeur `nft` maison (table `inet ruche`, refus par défaut entre ponts et vers l'hôte sauf DNS 53 et proxy) ; `struct PortRange { start: 30000, len: 300 }` avec `allocate(service) -> u16` dans `30010..=30299`.
+
+- [ ] **Étape 1 : tests qui échouent** — unitaires : `ipam_unique_subnets`, `ipam_exhaustion_error`, `port_allocator_bounds`, `reserved_ports_never_allocated`, `nft_messages_golden` (octets netlink comparés à des fichiers de référence capturés une fois avec `nft --debug=netlink`) ; `#[ignore]` : `same_project_can_ping`, `other_project_cannot_connect`, `container_cannot_reach_host_ssh`, `container_has_no_default_route_to_internet`.
+- [ ] **Étapes 2–4, Étape 5 :** commit `add project bridges, ipam and nftables firewall`.
+
+### Tâche 15 : volumes chiffrés et jeton d'isolement
+
+**Fichiers :** `ruche-runtime/src/volume.rs`, `ruche-reconcile/src/fencing.rs`, tests.
+
+**Interfaces :**
+- Produit : `fn ensure_volume(ns, name, key: &NamespaceFsKey) -> Result<PathBuf>` (dossier fscrypt v2 sous `/var/lib/ruche/volumes/<ns>/<name>`) ; `fn write_fence(vol: &Path, epoch: u64) -> Result<()>` ; `fn check_fence(vol: &Path, epoch: u64) -> Result<(), Stale>` ; `async fn acquire(state: &StateNode, vol: VolumeKey, previous_stopped: bool) -> Result<u64>` qui refuse si `previous_stopped == false`.
+
+- [ ] **Étape 1 : tests qui échouent** — `acquire_requires_previous_stopped`, `epoch_increases`, `stale_epoch_refused` ; `#[ignore]` : `volume_unreadable_without_key` (clé retirée du trousseau → contenu chiffré), `quota_size_enforced` (option `size`, quota projet ext4 ; à défaut, avertissement documenté).
+- [ ] **Étapes 2–4, Étape 5 :** commit `add encrypted namespace volumes and fencing tokens`.
+
+### Tâche 16 : DNS interne
+
+**Fichiers :** `ruche-dns/src/lib.rs`, tests.
+
+**Interfaces :**
+- Consomme : `Bus`, `can_reach`, `ProjectNet`.
+- Produit : `async fn run(state: StateView, nets: watch::Receiver<Vec<ProjectNet>>) -> Result<()>` ; écoute UDP+TCP 53 sur chaque passerelle ; `fn zone_for(ns: &NamespacePath, state: &Store) -> Zone` (noms `<svc>` et `<svc>.<projet>.<equipe>.ruche.internal`) ; transfert amont seulement si le namespace peut sortir.
+
+- [ ] **Étape 1 : tests qui échouent** — `zone_contains_own_services`, `zone_contains_exported_parent_service`, `zone_excludes_sibling_project`, `nxdomain_for_external_when_egress_denied`, `zone_updates_on_event` (serveur sur `127.0.0.1:0`, client hickory).
+- [ ] **Étapes 2–4, Étape 5 :** commit `add per-namespace internal dns`.
+
+### Tâche 17 : réconciliateur, sondes et mises à jour
+
+**Fichiers :** `ruche-reconcile/src/{lib,probe,instance,rollout}.rs`, tests `ruche-reconcile/tests/*.rs`.
+
+**Interfaces :**
+- Consomme : tout ce qui précède via des traits pour les tests : `trait Runtime { create, stop, status, set_resources }`, `trait Network { attach }`, `trait Secrets { resolve(ns, name) -> Result<Zeroizing<String>, Locked> }`, `trait Clock`.
+- Produit : `struct Reconciler` ; `async fn run(self)` ; `fn plan(desired: &ServiceSpec, actual: &[Instance]) -> Vec<Action>` (fonction pure) ; `enum Action { Create, Stop{id, grace}, Resize, Wait{reason}, MarkUnknown{id} }` ; `enum InstanceState { Creating, Starting, Ready, Unhealthy, Stopping, Stopped, Unknown }` ; publication `watch` des points de terminaison prêts (`Endpoints`) pour proxy et DNS.
+
+- [ ] **Étape 1 : tests qui échouent** (runtime factice, horloge simulée)
+  - `creates_missing_instance`, `restart_backoff_1_2_4_capped_5min`.
+  - `unknown_is_never_stopped` : instance `Unknown` → seul `Action::Wait`.
+  - `restart_of_ruche_adopts_running_instances` : au démarrage, les cgroups existants sont retrouvés → `Ready` après une sonde, aucun `Create`/`Stop`.
+  - `stateless_rollout_overlaps` : la nouvelle passe `Ready` avant que l'ancienne reçoive `Stop`, et l'ancienne s'arrête après 30 s.
+  - `stateless_rollout_failed_keeps_old`.
+  - `stateful_replace_waits_for_stop_then_fences` : ordre exact `Stop(old)` → constat `Stopped` → `acquire` → `Create(new)`.
+  - `stateful_rollback_on_probe_failure`.
+  - `locked_secrets_wait_not_fail` : `Secrets` renvoie `Locked` → `Wait{reason: "ruche verrouillé"}`, les autres services démarrent.
+  - `probe_http_tcp_exec` contre des serveurs locaux.
+  - `hot_resize_emits_resize_not_restart`.
+- [ ] **Étapes 2–4, Étape 5 :** commit `add reconciliation loop with probes and rollouts`.
+
+### Tâche 18 : proxy Pingora + rustls, routes et socle
+
+**Fichiers :** `ruche-proxy/src/{lib,routes,policy,tls,egress}.rs`, tests.
+
+**Interfaces :**
+- Consomme : `RouteSpec`, `PolicySpec`, `Endpoints`, certificats (`CertStore` de la tâche 19, ici un `trait CertSource`).
+- Produit : `fn validate_route(route: &RouteSpec, policy_chain: &[&PolicySpec], services: &Store) -> Result<(), Vec<Diagnostic>>` (codes `R0501` domaine non attribué, `R0502` service absent, `R0503` contraire au socle) ; `struct RouteTable` (immuable, échangée atomiquement via `ArcSwap`) ; `fn run(table: watch::Receiver<RouteTable>, certs: Arc<dyn CertSource>) -> Result<()>` ; proxy de sortie `CONNECT` avec liste de domaines par namespace.
+- **Étape 0 (essai) :** serveur Pingora minimal avec `pingora-rustls`, `Acceptor::from_server_config` et un résolveur de certificat par SNI ; si ça ne marche pas, s'arrêter et le signaler (spec §10.5).
+
+- [ ] **Étape 1 : tests qui échouent** — `route_outside_assigned_domain_refused`, `route_to_missing_service_refused`, `route_ok_inherited_policy` ; intégration en local : `https_routes_by_host` (deux hôtes, deux certificats rcgen, SNI), `tls_below_minimum_refused`, `security_headers_added`, `rate_limit_returns_429`, `route_change_without_restart` (nouvelle table → effective sans couper les connexions en cours), `egress_denied_domain_403`, `egress_allowed_domain_tunnels`.
+- [ ] **Étapes 2–4 :** + mesure RSS du proxy au repos consignée dans le message de commit (garde-fou pour le critère).
+- [ ] **Étape 5 :** commit `add pingora reverse proxy with rustls, routes and baseline policy`.
+
+### Tâche 19 : ACME et certificats chiffrés
+
+**Fichiers :** `ruche-proxy/src/acme.rs`, tests.
+
+**Interfaces :**
+- Produit : `struct CertStore` (implémente `CertSource`, lit les certificats chiffrés dans l'état, les déchiffre en mémoire) ; `async fn ensure_cert(host: &str, acme: &AcmeConfig) -> Result<()>` (HTTP-01 servi par le proxy) ; tâche de renouvellement à J-30.
+
+- [ ] **Étape 1 : tests qui échouent** — contre **Pebble** (serveur ACME de test, binaire Go lancé dans un conteneur de CI, MPL-2.0 utilisé comme outil, jamais lié) : `issues_cert_via_http01`, `cert_stored_encrypted` (l'état ne contient pas la clé privée en clair), `renews_when_30_days_left` (horloge simulée), `account_key_reused`.
+- [ ] **Étapes 2–4, Étape 5 :** commit `add acme certificate management`.
+
+### Tâche 20 : assemblage du démon et tranche verticale de bout en bout
+
+**Fichiers :** `crates/ruche/src/main.rs` (`server`, `init`, `unlock`), `packaging/ruche.service`, `tests/e2e/` (scripts lancés dans la VM).
+
+**Interfaces :**
+- Produit : `ruche server` démarre dans l'ordre : état → audit → secrets (verrouillé si pas de parts) → réseau → DNS → proxy → réconciliateur → API ; arrêt propre sur SIGTERM (instances laissées en marche) ; `PR_SET_CHILD_SUBREAPER`.
+
+- [ ] **Étape 1 : tests e2e qui échouent** (`RUCHE_IT=1`, VM) — `e2e_web_behind_tls` : `ruche init`, `unlock`, `apply` d'un namespace, d'une policy, d'un service web et d'une route → `curl --resolve` HTTPS renvoie 200 (certificat Pebble). `e2e_restart_keeps_containers` : `systemctl restart ruche` → le pid du conteneur web est inchangé. `e2e_secret_injected` : variable d'environnement visible dans le conteneur, absente de `ruche get` et du journal d'audit.
+- [ ] **Étapes 2–4 :** verts dans la VM ; sortie collée dans le rapport.
+- [ ] **Étape 5 :** commit `wire ruche server end to end`.
+
+### Tâche 21 : banc de mesure
+
+**Fichiers :** `bench/README.md`, `bench/cloud-init.yaml`, `bench/run.sh`, `bench/k3s/{install.sh,manifests/*.yaml}`, `bench/ruche/{install.sh,objects/*.toml}`, `bench/services/images.lock` (empreintes communes), `bench/measure/` (crate Rust séparé).
+
+**Interfaces :**
+- Produit : `bench/run.sh <k3s|ruche> <platform|services|startup> --runs 5` → `bench/results/<date>/<plateforme>-<phase>.csv` ; `measure summarize results/<date>` → `summary.md` avec médianes, écarts, surcoût et verdict « critère atteint / non atteint ».
+- `measure` : `fn sample(root: &Path, service_cgroups: &[PathBuf]) -> Sample { total_mem, services_mem, total_cpu_usec, services_cpu_usec }` ; `fn overhead(samples) -> Overhead`.
+
+- [ ] **Étape 1 : tests qui échouent** (`bench/measure`) — `parses_cpu_stat`, `parses_memory_current`, `overhead_subtracts_services`, `verdict_requires_both_ram_and_cpu`, `median_of_runs`.
+- [ ] **Étapes 2–4 :** tests verts ; un passage complet des deux plateformes sur une VM neuve ; `summary.md` versionné dans `bench/results/`.
+- [ ] **Étape 5 :** commit `add reproducible k3s vs ruche benchmark`.
+
+### Tâche 22 : services du propriétaire et vérification du critère
+
+**Fichiers :** `examples/maison/{namespaces,services,routes,secrets}/*.toml`, `docs/guide-demarrage.md`.
+
+- [ ] **Étape 1 :** objets TOML pour n8n, PostgreSQL (volume chiffré, service avec état), application web + routes TLS. Test : `ruche apply -f examples/maison --dry-run` sans diagnostic (test CLI).
+- [ ] **Étape 2 :** déploiement dans la VM, `n8n` se connecte à PostgreSQL (sonde verte), redémarrage de PostgreSQL → jeton incrémenté, n8n se reconnecte.
+- [ ] **Étape 3 :** banc complet ; si le critère n'est pas atteint, rapport des postes de consommation (proxy, état, tokio) et propositions, **sans** déclarer le jalon terminé.
+- [ ] **Étape 4 :** guide de démarrage (installation, `check`, `init`, parts Shamir, premier service) relu en le suivant pas à pas dans une VM neuve.
+- [ ] **Étape 5 :** commit `add owner services and milestone 1 report`.
+
+### Tâche 23 (conditionnelle, proposition 4) : vérification des signatures d'images
+
+**Fichiers :** `ruche-image/src/sign.rs`.
+
+- [ ] Politique `signature = "required" | "warn"` par namespace (héritée, un enfant ne peut que durcir). Tests : `unsigned_refused_when_required`, `unsigned_warns_and_audits_when_warn`, `valid_cosign_signature_accepted` (clé de test), `child_cannot_relax_policy`. Mesurer l'impact sur la taille du binaire et la RAM, le noter dans le commit. Commit `add cosign image signature verification`.
+
+### Tâche 24 (conditionnelle, proposition 1) : déverrouillage par TPM
+
+**Fichiers :** `ruche-secrets/src/tpm.rs` (feature `tpm`).
+
+- [ ] Scelle la clé maître dans le TPM (PCR 7) en plus des parts Shamir. Tests avec `swtpm` dans la VM : `unseal_on_same_boot_state`, `fallback_to_shamir_when_no_tpm`. Si la liaison statique de `tpm2-tss` avec musl échoue, s'arrêter et le signaler. Commit `add tpm-sealed master key`.
+
+---
+
+## Couverture de la spec
+
+| Spec | Tâches |
+|---|---|
+| §3 workspace, binaire unique | 1, 20 |
+| §4 TOML, erreurs, versions | 2, 3, 10 |
+| §5 état Raft, bus, redb | 4, 5 |
+| §6 cycle de vie, isolement, ressources à chaud | 13, 15, 17 |
+| §7 runtime | 12, 13 |
+| §8 sécurité (secrets, audit, isolation, disque, images, TPM) | 6, 7, 11, 13, 15, 23, 24 |
+| §9 namespaces | 8, 14, 16 |
+| §10 réseau, DNS, proxy, ACME, ports | 14, 16, 18, 19 |
+| §11 commandes | 10, 11, 20 |
+| §12 banc | 21, 22 |
+| §14 contraintes | 1 (et chaque commit) |
+
+`ruche node evict` et `ruche join` : commandes présentes (tâche 10), effet réel au jalon multi-nœud.
