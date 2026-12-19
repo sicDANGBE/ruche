@@ -17,9 +17,20 @@ pingora-core.workspace = true
 pingora-proxy.workspace = true
 pingora-http.workspace = true
 async-trait.workspace = true
+instant-acme.workspace = true
+rcgen.workspace = true
+rustls-native-certs.workspace = true
+hyper-rustls.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+http.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-rcgen.workspace = true
+hickory-proto.workspace = true
+tempfile.workspace = true
+chacha20poly1305.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]

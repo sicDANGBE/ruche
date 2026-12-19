@@ -319,13 +319,17 @@ Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `path
 
 ### Tâche 19 : ACME et certificats chiffrés
 
-**Fichiers :** `ruche-proxy/src/acme.rs`, tests.
+**Fichiers :** `ruche-proxy/src/acme.rs`, tests `ruche-proxy/tests/acme.rs`, outil `scripts/get-pebble.sh`.
 
-**Interfaces :**
-- Produit : `struct CertStore` (implémente `CertSource`, lit les certificats chiffrés dans l'état, les déchiffre en mémoire) ; `async fn ensure_cert(host: &str, acme: &AcmeConfig) -> Result<()>` (TLS-ALPN-01 servi par le proxy sur 443) ; tâche de renouvellement à J-30.
+**Interfaces livrées :**
+- `CertStore::new(Arc<dyn CertStorage>, Arc<dyn Vault>)`, implémente `CertSource` ; `load(host)`, `import(host, chaîne PEM, clé DER)`, `ensure_cert(host, &AcmeConfig, now) -> Outcome { Fresh, Issued }`, `renew_due(hosts, cfg, now)` (passe à lancer toutes les 12 h), `needs_renewal` (J-30, `RENEW_BEFORE`), `not_after(der)`.
+- `trait Vault { seal(label, plain), open(label, sealed) }` et `trait CertStorage { load, store }` : branchés en T20 sur la clé du namespace plateforme et sur l'état. Seuls des octets scellés atteignent le stockage.
+- `AcmeConfig { directory_url, contact, extra_roots }`, `LETS_ENCRYPT`, `LETS_ENCRYPT_STAGING` ; client HTTP propre (hyper + rustls `ring`) pour instant-acme, sans aws-lc.
+- Codes `R0720` (autorité), `R0721` (validation refusée), `R0722` (stockage, coffre).
+- Défi TLS-ALPN-01 : certificat de défi (`acmeIdentifier`) servi par le résolveur SNI quand le client propose `acme-tls/1` ; la connexion s'arrête après la poignée de main.
 
-- [ ] **Étape 1 : tests qui échouent** — contre **Pebble** (serveur ACME de test, binaire Go lancé dans un conteneur de CI, MPL-2.0 utilisé comme outil, jamais lié) : `issues_cert_via_tls_alpn01`, `cert_stored_encrypted` (l'état ne contient pas la clé privée en clair), `renews_when_30_days_left` (horloge simulée), `account_key_reused`.
-- [ ] **Étapes 2–4, Étape 5 :** commit `add acme certificate management`.
+- [x] **Étape 1 : tests** : `not_after_reads_der`, `renews_when_30_days_left` (dont : l'ancien certificat reste servi si le renouvellement échoue), `cert_stored_encrypted`, et contre **Pebble** (MPL-2.0, outil de test jamais lié ; `RUCHE_PEBBLE=… cargo test -p ruche-proxy -- --ignored`) `issues_cert_via_tls_alpn01_and_reuses_account` : émission réelle via le proxy, chaîne vérifiée contre la racine Pebble, compte enregistré une seule fois pour deux domaines, relecture après redémarrage.
+- [x] **Étapes 2–5 :** 4 tests verts (Pebble compris) ; commit `add acme certificate management`.
 
 ### Tâche 20 : assemblage du démon et tranche verticale de bout en bout
 

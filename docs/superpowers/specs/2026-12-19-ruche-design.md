@@ -424,7 +424,7 @@ ports = [443]
 
 ### 10.7 ACME
 
-`instant-acme` (Apache-2.0), défi **TLS-ALPN-01** servi par le proxy sur 443 (le port 80 restant fermé par défaut) ; certificat de défi produit par `rcgen` avec l'extension `acmeIdentifier`. **[RISQUE]** à vérifier avec Pingora : choisir le certificat selon l'ALPN `acme-tls/1` dans le résolveur rustls. Repli : HTTP-01 sur 80 ouvert le temps du défi. Clé de compte et certificats chiffrés avec la clé du namespace plateforme dans l'état. Renouvellement à 30 jours de l'expiration. **[À VALIDER]** Let's Encrypt par défaut, environnement de test (staging) pour le banc.
+`instant-acme` (Apache-2.0), défi **TLS-ALPN-01** servi par le proxy sur 443 (le port 80 restant fermé par défaut) ; certificat de défi produit par `rcgen` avec l'extension `acmeIdentifier`. **Vérifié le 2026-12-19 contre Pebble** : comme Ruche termine TLS lui-même (§10.5), le résolveur rustls choisit le certificat de défi quand le client propose l'ALPN `acme-tls/1`, et l'émission aboutit. Le repli HTTP-01 n'est pas nécessaire. Clé de compte et certificats scellés avec la clé du namespace plateforme dans l'état ; le stockage ne voit jamais de clé en clair. Renouvellement à 30 jours de l'expiration ; en cas d'échec, l'ancien certificat reste servi. Conséquence à connaître : tant que Ruche est verrouillé (après un redémarrage, avant `ruche unlock`), les certificats ne sont pas déchiffrables et HTTPS ne répond pas (le TPM, tâche conditionnelle, lèverait cette limite). **[À VALIDER]** Let's Encrypt par défaut, environnement de test (staging) pour le banc.
 
 ---
 

@@ -19,6 +19,7 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 pub struct Pki {
     issuer: Issuer<'static, KeyPair>,
+    issuer_der: CertificateDer<'static>,
     pub roots: RootCertStore,
 }
 
@@ -32,6 +33,7 @@ impl Pki {
         roots.add(ca.der().clone()).unwrap();
         Pki {
             issuer: Issuer::new(params, key),
+            issuer_der: ca.der().clone(),
             roots,
         }
     }
@@ -46,6 +48,14 @@ impl Pki {
             vec![cert.der().clone()],
             PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
         )
+    }
+
+    pub fn sign(&self, params: &CertificateParams, key: &KeyPair) -> String {
+        params.signed_by(key, &self.issuer).unwrap().pem()
+    }
+
+    pub fn root_der(&self) -> CertificateDer<'static> {
+        self.issuer_der.clone()
     }
 
     pub fn leaf(&self, name: &str) -> Arc<CertifiedKey> {

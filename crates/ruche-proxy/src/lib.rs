@@ -4,6 +4,7 @@
 //! déchiffré est confié à Pingora via sa boucle d'acceptation personnalisée.
 #![forbid(unsafe_code)]
 
+pub mod acme;
 pub mod certs;
 pub mod cidr;
 pub mod egress;

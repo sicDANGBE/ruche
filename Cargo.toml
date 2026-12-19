@@ -73,6 +73,8 @@ pingora-proxy = { version = "0.9.1", default-features = false }
 pingora-http = "0.9.1"
 async-trait = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
+rustls-native-certs = "0.8"
 
 [profile.release]
 lto = true
