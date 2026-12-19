@@ -36,9 +36,6 @@ fn nskey_blob(ns: &NamespacePath) -> String {
     format!("nskey/{ns}")
 }
 
-// `watch`, `volume_key`, `platform`, `SecretReader` et `PlatformVault` sont
-// branchés par `node.rs` à la tâche 20b.
-#[allow(dead_code)]
 impl Keyring {
     /// Trousseau verrouillé.
     pub fn new(state: Arc<StateNode>, check: MasterCheck) -> Arc<Self> {
@@ -51,6 +48,7 @@ impl Keyring {
     }
 
     /// Passe à vrai au déverrouillage.
+    #[allow(dead_code)] // branché avec le proxy (tâche 20c)
     pub fn watch(&self) -> watch::Receiver<bool> {
         self.unlocked.subscribe()
     }
@@ -94,6 +92,7 @@ impl Keyring {
         ruche_secrets::derive_key(&master, &k, label).map_err(|_| Locked)
     }
 
+    #[allow(dead_code)] // branché avec le proxy (tâche 20c)
     fn platform(&self) -> Result<(MasterKey, WrappedKey), String> {
         let master = self.master().ok_or("Ruche est verrouillé")?;
         let ns: NamespacePath = PLATFORM.parse().map_err(|_| "namespace plateforme")?;
@@ -143,7 +142,6 @@ impl Sealer for Keyring {
 }
 
 /// Lecture des secrets par le réconciliateur.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct SecretReader(pub Arc<Keyring>);
 
@@ -171,7 +169,7 @@ impl ruche_reconcile::Secrets for SecretReader {
 }
 
 /// Coffre des certificats (clé du namespace plateforme).
-#[allow(dead_code)]
+#[allow(dead_code)] // branché avec le proxy (tâche 20c)
 #[derive(Debug, Clone)]
 pub struct PlatformVault(pub Arc<Keyring>);
 

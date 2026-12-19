@@ -3,7 +3,9 @@
 
 use std::process::ExitCode;
 
+mod alloc;
 mod daemon;
+mod driver;
 mod keyring;
 mod node;
 
@@ -73,11 +75,15 @@ fn main() -> ExitCode {
             Commande::Server {
                 data,
                 sans_conteneurs,
+                miroirs,
+                cgroup,
             } => {
                 daemon::server(daemon::ServerOptions {
                     data: data.clone(),
                     socket: cli.socket.clone(),
                     containers: !sans_conteneurs,
+                    mirrors: miroirs.clone(),
+                    cgroup: cgroup.clone(),
                 })
                 .await
             }

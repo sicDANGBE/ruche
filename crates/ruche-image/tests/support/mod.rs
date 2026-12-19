@@ -199,6 +199,8 @@ fn handle(
 /// Entrée d'une couche de test.
 pub enum E<'a> {
     File(&'a str, &'a [u8]),
+    /// Fichier exécutable (0755).
+    Exec(&'a str, &'a [u8]),
     Dir(&'a str),
     Symlink(&'a str, &'a str),
     /// Chemin écrit tel quel dans l'en-tête, sans validation du crate tar.
@@ -214,6 +216,12 @@ pub fn layer(entries: &[E]) -> Vec<u8> {
         match e {
             E::File(p, data) => {
                 h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(data.len() as u64);
+                b.append_data(&mut h, p, *data).unwrap();
+            }
+            E::Exec(p, data) => {
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_mode(0o755);
                 h.set_size(data.len() as u64);
                 b.append_data(&mut h, p, *data).unwrap();
             }

@@ -50,6 +50,12 @@ pub enum Commande {
         /// Sans conteneurs, réseau ni proxy : état, secrets et API seulement (tests).
         #[arg(long, hide = true)]
         sans_conteneurs: bool,
+        /// Miroir de registre, `registre=https://adresse` (HTTP seulement vers la boucle locale). Répétable.
+        #[arg(long = "miroir", value_name = "REGISTRE=URL")]
+        miroirs: Vec<String>,
+        /// cgroup parent des conteneurs (hors de celui du service, pour survivre à un redémarrage).
+        #[arg(long, default_value = "/sys/fs/cgroup/ruche", hide = true)]
+        cgroup: PathBuf,
     },
     /// Déverrouille Ruche avec 2 parts sur 3 (lues sur l'entrée standard).
     Unlock,

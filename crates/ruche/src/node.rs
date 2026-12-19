@@ -1,11 +1,30 @@
-//! Sous-systèmes du nœud : réseau, DNS, proxy, réconciliateur (T20b, T20c).
+//! Sous-systèmes du nœud : pare-feu, pilote de conteneurs, réconciliateur,
+//! DNS des projets. Le proxy s'y ajoute en T20c.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use ruche_state::StateNode;
+use ruche_config::{Kind, Object, ServiceSpec};
+use ruche_core::NamespacePath;
+use ruche_dns::{DnsServer, Zone};
+use ruche_net::PortRange;
+use ruche_net::nft::{self, FirewallSpec};
+use ruche_reconcile::{Fencer, Reconciler};
+use ruche_state::{StateNode, VolumeKey};
+use tokio::sync::watch;
 
-use crate::keyring::Keyring;
+use crate::daemon::ServerOptions;
+use crate::driver::{Paths, RuntimeDriver};
+use crate::keyring::{Keyring, SecretReader};
+
+/// Rythme de la boucle de réconciliation.
+const TICK: Duration = Duration::from_secs(1);
+/// Port du proxy de sortie sur la passerelle de chaque projet.
+const EGRESS_PORT: u16 = 3128;
+/// Préfixe des ponts des projets.
+const BRIDGE_PREFIX: &str = "rb-";
 
 /// Sous-systèmes en marche.
 #[derive(Debug)]
@@ -22,11 +41,197 @@ impl Node {
     }
 }
 
+/// Jetons d'isolement pris dans l'état répliqué.
+#[derive(Debug, Clone)]
+struct StateFencer(Arc<StateNode>);
+
+impl Fencer for StateFencer {
+    async fn acquire(&self, spec: &ServiceSpec) -> Result<u64, String> {
+        // Une époque par volume ; on garde la plus grande (monotone pour le service).
+        let mut epoch = 0;
+        for name in spec.volumes.keys() {
+            let vol = VolumeKey {
+                namespace: spec.namespace.clone(),
+                service: spec.name.clone(),
+                volume: name.clone(),
+            };
+            let e = ruche_reconcile::fencing::acquire(&self.0, vol, true)
+                .await
+                .map_err(|e| format!("error[{}]: {e}", e.code()))?;
+            epoch = epoch.max(e);
+        }
+        Ok(epoch)
+    }
+}
+
+/// Pare-feu de base et réservation de la plage de ports du cluster.
+fn firewall() -> Result<(), String> {
+    let range = PortRange::default();
+    nft::apply(&FirewallSpec {
+        bridge_prefix: BRIDGE_PREFIX.into(),
+        bridge_tcp_ports: vec![EGRESS_PORT],
+        range: (range.start, range.end()),
+        open_ports: vec![],
+    })
+    .map_err(|e| format!("error[{}]: pare-feu : {e}", e.code()))?;
+    let sysctl = "/proc/sys/net/ipv4/ip_local_reserved_ports";
+    let existing = std::fs::read_to_string(sysctl).unwrap_or_default();
+    if let Err(e) = std::fs::write(sysctl, ruche_net::reserved_ports_sysctl(&existing, &range)) {
+        eprintln!("ruche : avertissement : {sysctl} : {e}");
+    }
+    Ok(())
+}
+
+/// Premier serveur DNS de l'hôte (relais des domaines permis par une `envol`).
+fn upstream_dns() -> SocketAddr {
+    std::fs::read_to_string("/etc/resolv.conf")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                let mut w = l.split_whitespace();
+                (w.next() == Some("nameserver"))
+                    .then(|| w.next()?.parse::<std::net::IpAddr>().ok())
+                    .flatten()
+            })
+        })
+        .map(|ip| SocketAddr::new(ip, 53))
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 53], 53)))
+}
+
+/// DNS d'un projet en marche.
+struct ProjectDns {
+    zone: watch::Sender<Arc<Zone>>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+/// Met les zones à jour ; démarre le DNS des nouveaux projets.
+async fn sync_dns(
+    driver: &RuntimeDriver,
+    state: &StateNode,
+    endpoints: &BTreeMap<String, Vec<String>>,
+    dns: &mut BTreeMap<NamespacePath, ProjectDns>,
+    failed: &mut BTreeMap<NamespacePath, String>,
+    upstream: SocketAddr,
+) {
+    let addrs = |svc: &ServiceSpec| -> Vec<Ipv4Addr> {
+        endpoints
+            .get(&format!("{}/{}", svc.namespace, svc.name))
+            .map(|ids| ids.iter().filter_map(|id| driver.addr(id)).collect())
+            .unwrap_or_default()
+    };
+    for (ns, net) in driver.projects().await {
+        let zone = Arc::new(ruche_dns::zone_for(&ns, &state.read(), &addrs));
+        if let Some(p) = dns.get(&ns) {
+            p.zone.send_if_modified(|z| {
+                let changed = **z != *zone;
+                if changed {
+                    *z = zone.clone();
+                }
+                changed
+            });
+            continue;
+        }
+        let (tx, rx) = watch::channel(zone);
+        match DnsServer::bind(SocketAddr::from((net.gateway, 53)), rx, upstream).await {
+            Ok(server) => {
+                failed.remove(&ns);
+                dns.insert(
+                    ns,
+                    ProjectDns {
+                        zone: tx,
+                        _task: tokio::spawn(server.run()),
+                    },
+                );
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if failed.get(&ns) != Some(&msg) {
+                    eprintln!("ruche : DNS du projet {ns} : {msg}");
+                    failed.insert(ns, msg);
+                }
+            }
+        }
+    }
+}
+
+/// Journalise les changements d'état des services (journald via stderr).
+fn log_changes(
+    before: &BTreeMap<String, ruche_reconcile::ServiceStatus>,
+    now: &BTreeMap<String, ruche_reconcile::ServiceStatus>,
+) {
+    // Les comptes à rebours (« dans 12 s ») ne sont pas des changements.
+    let shape = |s: &ruche_reconcile::ServiceStatus| {
+        let m: String = s
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_ascii_digit())
+            .collect();
+        (s.ready.clone(), m)
+    };
+    for (name, s) in now {
+        if before.get(name).map(shape) != Some(shape(s)) {
+            let msg = s.message.as_deref().unwrap_or("");
+            eprintln!("ruche : {name} : {} prête(s) {msg}", s.ready.len());
+        }
+    }
+}
+
+fn services(state: &StateNode) -> Vec<ServiceSpec> {
+    state
+        .read()
+        .list(Kind::Service, None)
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Service(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Démarre les sous-systèmes du nœud.
 pub async fn start(
-    _data: &Path,
-    _state: Arc<StateNode>,
-    _keyring: Arc<Keyring>,
+    o: &ServerOptions,
+    state: Arc<StateNode>,
+    keyring: Arc<Keyring>,
 ) -> Result<Node, String> {
-    Err("error[R0900]: conteneurs pas encore branchés dans `ruche server` (tâche 20b) ; utilisez --sans-conteneurs".into())
+    firewall()?;
+    let driver = RuntimeDriver::new(
+        Paths::under(&o.data),
+        o.cgroup.clone(),
+        &o.mirrors,
+        state.clone(),
+        keyring.clone(),
+    )?;
+    let mut rec = Reconciler::new(
+        driver.clone(),
+        SecretReader(keyring),
+        StateFencer(state.clone()),
+    );
+    let adopted = rec.adopt().await?;
+    if adopted > 0 {
+        eprintln!("ruche : {adopted} instance(s) reprise(s)");
+    }
+    let endpoints = rec.endpoints();
+    let upstream = upstream_dns();
+    let task = tokio::spawn(async move {
+        let start = Instant::now();
+        let mut dns = BTreeMap::new();
+        let mut failed = BTreeMap::new();
+        let mut last = BTreeMap::new();
+        let mut interval = tokio::time::interval(TICK);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let specs = services(&state);
+            rec.tick(&specs, start.elapsed()).await;
+            let status = rec.status();
+            log_changes(&last, &status);
+            last = status;
+            let eps = endpoints.borrow().clone();
+            sync_dns(&driver, &state, &eps, &mut dns, &mut failed, upstream).await;
+        }
+    });
+    Ok(Node { tasks: vec![task] })
 }

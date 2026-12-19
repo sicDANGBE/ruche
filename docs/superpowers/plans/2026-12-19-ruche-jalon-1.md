@@ -338,6 +338,17 @@ Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `path
 **Interfaces :**
 - Produit : `ruche server` démarre dans l'ordre : état → audit → secrets (verrouillé si pas de parts) → réseau → DNS → proxy → réconciliateur → API ; arrêt propre sur SIGTERM (instances laissées en marche) ; `PR_SET_CHILD_SUBREAPER`.
 
+**Découpage à l'exécution :** T20a (fait) : `init`, `server`, `unlock`, clés de namespace, test hôte `init_unlock_apply_restart`. T20b (fait) : pilote de conteneurs et sous-systèmes du nœud, test VM `server_runs_service_end_to_end`. T20c : proxy et ACME branchés, unité systemd, `e2e_web_behind_tls`.
+
+**Livré en T20b :**
+- `crates/ruche/src/driver.rs` : `RuntimeDriver` (implémente `ruche_reconcile::Driver`) : registres effectifs → `ruche_image::ensure` → plage d'uid et adresse du projet → volumes (clé fscrypt dérivée de la clé du namespace, époque écrite) → racine overlay, netns, pont, veth → `resolv.conf`/`hosts`/`hostname` liés en lecture seule → `Runtime::create`. `net.json` dans le dossier d'instance pour la reprise. Échec de création : tout est démonté et l'adresse rendue.
+- `crates/ruche/src/alloc.rs` : sous-réseaux, adresses et tranches d'uid du nœud (tranche 0 laissée aux `subuid` usuels), gardés dans l'état (blob `node/1/alloc`).
+- `crates/ruche/src/node.rs` : pare-feu nftables de base et réservation 30000–30299 ; `Reconciler` (secrets via le trousseau, jetons d'isolement via `BumpFence`) ; boucle d'une seconde ; DNS de chaque projet sur sa passerelle, zone recalculée à chaque tour ; changements d'état des services journalisés.
+- Options de `ruche server` : `--miroir registre=url` (répétable ; HTTP seulement vers la boucle locale) et `--cgroup` (caché, défaut `/sys/fs/cgroup/ruche`, hors du cgroup du service pour que les conteneurs survivent à un redémarrage).
+- Dossier de données en 0711 (traversable par les uid des conteneurs, pas listable) ; `state/` 0700, `master.check` et `audit.log` 0600.
+- Test VM : image tirée d'un registre local, secret injecté (absent de `get` et du journal d'audit), DNS par nom complet, volume chiffré inscriptible avec époque 1, pare-feu présent, redémarrage du démon sans toucher au conteneur (verrouillé puis déverrouillé), suppression qui nettoie instance et cgroup.
+- Reste connu : sonde `exec` non branchée (les services utilisent HTTP ou TCP) ; propriétaire d'un volume neuf = root du conteneur (à aligner sur l'utilisateur de l'image pour n8n, T22).
+
 - [ ] **Étape 1 : tests e2e qui échouent** (`RUCHE_IT=1`, VM) — `e2e_web_behind_tls` : `ruche init`, `unlock`, `apply` d'un namespace, d'une policy, d'un service web et d'une `porte` → `curl --resolve` HTTPS renvoie 200 (certificat Pebble). `e2e_restart_keeps_containers` : `systemctl restart ruche` → le pid du conteneur web est inchangé. `e2e_secret_injected` : variable d'environnement visible dans le conteneur, absente de `ruche get` et du journal d'audit.
 - [ ] **Étapes 2–4 :** verts dans la VM ; sortie collée dans le rapport.
 - [ ] **Étape 5 :** commit `wire ruche server end to end`.

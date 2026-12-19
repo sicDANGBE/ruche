@@ -26,6 +26,7 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             Err(e) => code(e),
         },
         ["keyctl"] => keyctl(),
+        ["http", port] => http(port),
         ["read", path] => match std::fs::read(path) {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => code(e),
@@ -42,7 +43,7 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | keyctl | alloc MIO S"
+                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | keyctl | alloc MIO S | http PORT"
             );
             ExitCode::from(2)
         }
@@ -59,4 +60,52 @@ fn keyctl() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Petit serveur HTTP/1.0 : `/` → ok, `/env/NOM` → variable, `/resolve/NOM`
+/// → adresse IPv4 résolue, `/write/CHEMIN` → écrit `x` dans `/CHEMIN`.
+fn http(port: &str) -> ExitCode {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::ToSocketAddrs;
+    let listener = match std::net::TcpListener::bind(("0.0.0.0", port.parse().unwrap_or(8080))) {
+        Ok(l) => l,
+        Err(e) => return code(e),
+    };
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let mut line = String::new();
+        if BufReader::new(&stream).read_line(&mut line).is_err() {
+            continue;
+        }
+        let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let (status, body) = if path == "/" {
+            (200, "ok".to_string())
+        } else if let Some(k) = path.strip_prefix("/env/") {
+            match std::env::var(k) {
+                Ok(v) => (200, v),
+                Err(_) => (404, String::new()),
+            }
+        } else if let Some(n) = path.strip_prefix("/resolve/") {
+            match (n, 0).to_socket_addrs() {
+                Ok(mut a) => match a.find(|a| a.is_ipv4()) {
+                    Some(a) => (200, a.ip().to_string()),
+                    None => (502, String::new()),
+                },
+                Err(e) => (502, e.to_string()),
+            }
+        } else if let Some(p) = path.strip_prefix("/write/") {
+            match std::fs::write(format!("/{p}"), b"x") {
+                Ok(()) => (200, String::new()),
+                Err(e) => (500, e.to_string()),
+            }
+        } else {
+            (404, String::new())
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.0 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    }
+    ExitCode::SUCCESS
 }

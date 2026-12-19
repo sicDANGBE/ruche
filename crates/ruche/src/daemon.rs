@@ -26,6 +26,27 @@ fn audit(log: &mut AuditLog, actor: &str, action: &str, target: &str) {
     });
 }
 
+/// Droits du dossier de données : traversable (0711) pour que les uid des
+/// conteneurs atteignent leur racine et leurs volumes, mais rien de listable ;
+/// état, journal d'audit et empreinte de la clé réservés à root.
+fn harden(data: &Path) -> Result<(), String> {
+    let set = |p: &Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("{} : {e}", p.display()))
+    };
+    let state = data.join("state");
+    std::fs::create_dir_all(&state).map_err(|e| format!("{} : {e}", state.display()))?;
+    set(data, 0o711)?;
+    set(&state, 0o700)?;
+    for f in [CHECK_FILE, "audit.log"] {
+        let p = data.join(f);
+        if p.exists() {
+            set(&p, 0o600)?;
+        }
+    }
+    Ok(())
+}
+
 /// `ruche init` : crée l'état, la clé maître et la clé du namespace plateforme.
 pub async fn init(data: &Path) -> Result<(), String> {
     if data.join(CHECK_FILE).exists() {
@@ -34,9 +55,7 @@ pub async fn init(data: &Path) -> Result<(), String> {
             data.display()
         ));
     }
-    std::fs::create_dir_all(data).map_err(|e| format!("{} : {e}", data.display()))?;
-    std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| e.to_string())?;
+    harden(data)?;
     let state = StateNode::open(&data.join("state"), 1, Options::default())
         .await
         .map_err(|e| e.to_string())?;
@@ -47,6 +66,7 @@ pub async fn init(data: &Path) -> Result<(), String> {
     let mut log = AuditLog::open(&data.join("audit.log")).map_err(|e| e.to_string())?;
     audit(&mut log, "uid:0", "init", PLATFORM);
     state.shutdown().await;
+    harden(data)?;
     println!("✓ Ruche initialisé dans {}", data.display());
     println!();
     println!("Voici les 3 parts de la clé maître. 2 suffisent pour déverrouiller Ruche.");
@@ -70,6 +90,10 @@ pub struct ServerOptions {
     pub socket: PathBuf,
     /// Lance conteneurs, réseau, DNS et proxy.
     pub containers: bool,
+    /// Miroirs de registre `registre=url`.
+    pub mirrors: Vec<String>,
+    /// cgroup parent des conteneurs.
+    pub cgroup: PathBuf,
 }
 
 fn identity(uid: u32, _gid: u32) -> Identity {
@@ -117,6 +141,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
             o.data.display()
         )
     })?;
+    harden(&o.data)?;
     if o.containers {
         // Les conteneurs dont le processus de garde meurt restent rattachés à Ruche.
         nix::sys::prctl::set_child_subreaper(true)
@@ -138,7 +163,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
 
     let mut subsystems = None;
     if o.containers {
-        subsystems = Some(crate::node::start(&o.data, state.clone(), keyring.clone()).await?);
+        subsystems = Some(crate::node::start(&o, state.clone(), keyring.clone()).await?);
     }
 
     let listener = bind_socket(&o.socket)?;

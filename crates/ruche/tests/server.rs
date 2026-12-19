@@ -121,6 +121,14 @@ fn init_unlock_apply_restart() {
     let data = dir.path().join("data");
     let shares = init(&data);
     assert_eq!(shares.len(), 3, "trois parts affichées");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&data), 0o711, "traversable, pas listable");
+        assert_eq!(mode(&data.join("state")), 0o700);
+        assert_eq!(mode(&data.join("master.check")), 0o600);
+        assert_eq!(mode(&data.join("audit.log")), 0o600);
+    }
     let again = bin().args(["init", "--data"]).arg(&data).output().unwrap();
     assert!(!again.status.success(), "deuxième init refusé");
     assert!(String::from_utf8_lossy(&again.stderr).contains("déjà initialisé"));
