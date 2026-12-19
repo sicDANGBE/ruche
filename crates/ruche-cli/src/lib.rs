@@ -28,7 +28,14 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Commande {
     /// Vérifie les prérequis du système (noyau, cgroups v2, user namespaces, disque chiffré).
-    Check,
+    Check {
+        /// Dossier de données à vérifier.
+        #[arg(long, default_value = "/var/lib/ruche")]
+        data: PathBuf,
+        /// Accepte un disque non chiffré (avertissement au lieu d'erreur).
+        #[arg(long)]
+        allow_unencrypted_disk: bool,
+    },
     /// Crée un cluster à un membre et sa clé maître (affiche 3 parts, 2 suffisent).
     Init {
         /// Dossier de données.
@@ -130,7 +137,10 @@ fn not_yet(what: &str) -> ExitCode {
 pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     let api = ApiClient::new(&cli.socket);
     Some(match &cli.command {
-        Commande::Check | Commande::Init { .. } | Commande::Server { .. } | Commande::Unlock => {
+        Commande::Check { .. }
+        | Commande::Init { .. }
+        | Commande::Server { .. }
+        | Commande::Unlock => {
             return None;
         }
         Commande::Join { .. } => not_yet("`ruche join`"),

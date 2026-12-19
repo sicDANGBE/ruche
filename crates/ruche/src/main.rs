@@ -4,10 +4,43 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use ruche_cli::Cli;
+use ruche_cli::{Cli, Commande};
+use ruche_runtime::prereq::{CheckOptions, RealHost, Severity, check};
+
+fn run_check(data: &std::path::Path, allow_unencrypted_disk: bool) -> ExitCode {
+    let probe_path = if data.exists() {
+        data
+    } else {
+        std::path::Path::new("/")
+    };
+    let findings = check(
+        &RealHost,
+        probe_path,
+        &CheckOptions {
+            allow_unencrypted_disk,
+        },
+    );
+    for f in &findings {
+        eprint!("{}", f.render());
+    }
+    if findings.iter().any(|f| f.severity == Severity::Error) {
+        eprintln!("✗ cet hôte ne convient pas encore à Ruche");
+        ExitCode::FAILURE
+    } else {
+        println!("✓ cet hôte convient à Ruche");
+        ExitCode::SUCCESS
+    }
+}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Commande::Check {
+        data,
+        allow_unencrypted_disk,
+    } = &cli.command
+    {
+        return run_check(data, *allow_unencrypted_disk);
+    }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
