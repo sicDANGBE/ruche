@@ -162,7 +162,7 @@ scripts/it-vm.sh
 **Fichiers :** `ruche-audit/src/lib.rs`, tests `ruche-audit/tests/chain.rs`.
 
 **Interfaces :**
-- Produit : `struct AuditLog` ; `fn open(path: &Path) -> Result<Self>` ; `fn append(&mut self, e: AuditEntry) -> Result<[u8; 32]>` ; `fn verify(path: &Path) -> Result<VerifyReport, AuditError>` ; `AuditEntry { at: SystemTime, actor: String, action: String, target: String, outcome: Outcome }`. Format : une ligne JSON par entrée avec `prev` et `hash` (BLAKE3 hex). Tous les 100 ajouts, le hachage de tête est renvoyé dans `AppendOutcome::Checkpoint(hash)` pour que l'appelant l'écrive dans l'état (`Command::AuditHead`).
+- Produit : `struct AuditLog` ; `fn open(path: &Path) -> Result<Self>` ; `fn append(&mut self, e: AuditEntry) -> Result<[u8; 32]>` ; `fn verify(path: &Path) -> Result<VerifyReport, AuditError>` ; `AuditEntry { at: SystemTime, actor: String, action: String, target: String, outcome: Outcome }`. Format : une ligne JSON par entrée avec `prev` et `hash` (BLAKE3 hex). Tous les 100 ajouts, le hachage de tête est renvoyé dans `AppendOutcome::Checkpoint(hash)` pour que l'appelant l'écrive dans l'état (`Command::AuditHead { seq, hash }`).
 
 - [ ] **Étape 1 : tests qui échouent** — `verify_ok_on_untouched_log`, `verify_detects_edited_line` (renvoie le numéro de ligne), `verify_detects_deleted_line`, `verify_detects_truncation_against_checkpoint`, `entry_never_contains_secret_value` (une `AuditEntry` construite depuis un `Secret` ne contient que le nom).
 - [ ] **Étapes 2–4, Étape 5 :** commit `add hash-chained audit log`.

@@ -44,7 +44,7 @@ impl fmt::Display for Command {
                     volume.namespace, volume.service, volume.volume
                 )
             }
-            Command::AuditHead(_) => f.write_str("audit-head"),
+            Command::AuditHead { seq, .. } => write!(f, "audit-head {seq}"),
         }
     }
 }

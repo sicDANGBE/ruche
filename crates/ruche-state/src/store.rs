@@ -29,8 +29,13 @@ pub enum Command {
         /// Volume.
         volume: VolumeKey,
     },
-    /// Inscrit le hachage de tête du journal d'audit.
-    AuditHead([u8; 32]),
+    /// Inscrit un point de contrôle du journal d'audit.
+    AuditHead {
+        /// Numéro de l'entrée.
+        seq: u64,
+        /// Hachage de l'entrée.
+        hash: [u8; 32],
+    },
 }
 
 /// Résultat d'une écriture.
@@ -80,7 +85,7 @@ pub struct Snapshot {
     revision: u64,
     objects: BTreeMap<ObjectKey, Versioned<Object>>,
     fences: BTreeMap<VolumeKey, u64>,
-    audit_head: Option<[u8; 32]>,
+    audit_head: Option<(u64, [u8; 32])>,
 }
 
 impl Store {
@@ -118,8 +123,8 @@ impl Store {
                 *e += 1;
                 Applied::Fence { epoch: *e }
             }
-            Command::AuditHead(h) => {
-                self.data.audit_head = Some(h);
+            Command::AuditHead { seq, hash } => {
+                self.data.audit_head = Some((seq, hash));
                 Applied::AuditHead
             }
         }
@@ -155,8 +160,8 @@ impl Store {
         self.data.fences.get(v).copied().unwrap_or(0)
     }
 
-    /// Dernier hachage d'audit inscrit.
-    pub fn audit_head(&self) -> Option<[u8; 32]> {
+    /// Dernier point de contrôle d'audit inscrit (numéro, hachage).
+    pub fn audit_head(&self) -> Option<(u64, [u8; 32])> {
         self.data.audit_head
     }
 
