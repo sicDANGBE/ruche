@@ -47,6 +47,9 @@ pub enum Commande {
         /// Dossier de données.
         #[arg(long, default_value = "/var/lib/ruche")]
         data: PathBuf,
+        /// Sans conteneurs, réseau ni proxy : état, secrets et API seulement (tests).
+        #[arg(long, hide = true)]
+        sans_conteneurs: bool,
     },
     /// Déverrouille Ruche avec 2 parts sur 3 (lues sur l'entrée standard).
     Unlock,
@@ -137,12 +140,10 @@ fn not_yet(what: &str) -> ExitCode {
 pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     let api = ApiClient::new(&cli.socket);
     Some(match &cli.command {
-        Commande::Check { .. }
-        | Commande::Init { .. }
-        | Commande::Server { .. }
-        | Commande::Unlock => {
+        Commande::Check { .. } | Commande::Init { .. } | Commande::Server { .. } => {
             return None;
         }
+        Commande::Unlock => unlock(&api).await,
         Commande::Join { .. } => not_yet("`ruche join`"),
         Commande::Node {
             action: NodeAction::Evict { .. },
@@ -323,6 +324,48 @@ async fn delete(api: &ApiClient, kind: &str, name: &str, ns: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok((_, body)) => fail(error_text(&body)),
+        Err(e) => fail(e),
+    }
+}
+
+async fn unlock(api: &ApiClient) -> ExitCode {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("Collez 2 parts de la clé maître, une par ligne :");
+    }
+    let mut shares = Vec::new();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim().to_owned();
+        if !line.is_empty() {
+            shares.push(line);
+        }
+        if shares.len() == 2 && std::io::stdin().is_terminal() {
+            break;
+        }
+    }
+    match api
+        .request(
+            "POST",
+            "/v1/unlock",
+            Some(shares.join("\n").into_bytes()),
+            &[],
+        )
+        .await
+    {
+        Ok((200, _)) => {
+            println!("✓ Ruche est déverrouillé");
+            ExitCode::SUCCESS
+        }
+        Ok((_, body)) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            eprintln!("erreur : {}", v["erreur"].as_str().unwrap_or("refusé"));
+            if let Some(h) = v["aide"].as_str() {
+                eprintln!("   = aide : {h}");
+            }
+            ExitCode::FAILURE
+        }
         Err(e) => fail(e),
     }
 }

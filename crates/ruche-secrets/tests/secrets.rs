@@ -104,3 +104,29 @@ fn master_key_debug_is_redacted() {
     let (master, _, _) = init_master().unwrap();
     assert_eq!(format!("{master:?}"), "MasterKey(***)");
 }
+
+#[test]
+fn labeled_seal_and_derived_keys() {
+    let (master, _, _) = ruche_secrets::init_master().unwrap();
+    let ns = new_namespace_key(&master).unwrap();
+    let back = ruche_secrets::WrappedKey::from_bytes(&ns.to_bytes()).unwrap();
+    assert_eq!(back, ns);
+    let sealed = ruche_secrets::seal_labeled(&master, &ns, b"cle privee", "acme/cert/a").unwrap();
+    assert!(!sealed.windows(10).any(|w| w == b"cle privee"));
+    assert_eq!(
+        &*ruche_secrets::open_labeled(&master, &ns, &sealed, "acme/cert/a").unwrap(),
+        b"cle privee"
+    );
+    assert!(
+        ruche_secrets::open_labeled(&master, &ns, &sealed, "acme/cert/b").is_err(),
+        "étiquette liée"
+    );
+    let other = new_namespace_key(&master).unwrap();
+    assert!(ruche_secrets::open_labeled(&master, &other, &sealed, "acme/cert/a").is_err());
+    let k1 = ruche_secrets::derive_key(&master, &ns, "volume/pg/data").unwrap();
+    let k2 = ruche_secrets::derive_key(&master, &back, "volume/pg/data").unwrap();
+    let k3 = ruche_secrets::derive_key(&master, &ns, "volume/pg/wal").unwrap();
+    assert_eq!(*k1, *k2, "stable");
+    assert_ne!(*k1, *k3);
+    assert!(ruche_secrets::WrappedKey::from_bytes(&[0; 10]).is_err());
+}

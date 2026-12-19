@@ -45,6 +45,7 @@ impl fmt::Display for Command {
                 )
             }
             Command::AuditHead { seq, .. } => write!(f, "audit-head {seq}"),
+            Command::PutBlob { key, .. } => write!(f, "blob {key}"),
         }
     }
 }

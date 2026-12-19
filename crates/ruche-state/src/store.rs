@@ -29,6 +29,14 @@ pub enum Command {
         /// Volume.
         volume: VolumeKey,
     },
+    /// Écrit une donnée opaque (déjà chiffrée par l'appelant : clés de
+    /// namespace enveloppées, certificats scellés). Pas d'événement sur le bus.
+    PutBlob {
+        /// Clé (`nskey/<namespace>`, `acme/…`).
+        key: String,
+        /// Octets.
+        value: Vec<u8>,
+    },
     /// Inscrit un point de contrôle du journal d'audit.
     AuditHead {
         /// Numéro de l'entrée.
@@ -60,6 +68,8 @@ pub enum Applied {
     },
     /// Hachage d'audit inscrit.
     AuditHead,
+    /// Donnée opaque écrite.
+    Blob,
 }
 
 /// Valeur accompagnée de la révision qui l'a écrite.
@@ -86,6 +96,7 @@ pub struct Snapshot {
     objects: BTreeMap<ObjectKey, Versioned<Object>>,
     fences: BTreeMap<VolumeKey, u64>,
     audit_head: Option<(u64, [u8; 32])>,
+    blobs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Store {
@@ -127,6 +138,10 @@ impl Store {
                 self.data.audit_head = Some((seq, hash));
                 Applied::AuditHead
             }
+            Command::PutBlob { key, value } => {
+                self.data.blobs.insert(key, value);
+                Applied::Blob
+            }
         }
     }
 
@@ -163,6 +178,20 @@ impl Store {
     /// Dernier point de contrôle d'audit inscrit (numéro, hachage).
     pub fn audit_head(&self) -> Option<(u64, [u8; 32])> {
         self.data.audit_head
+    }
+
+    /// Donnée opaque.
+    pub fn blob(&self, key: &str) -> Option<&[u8]> {
+        self.data.blobs.get(key).map(Vec::as_slice)
+    }
+
+    /// Clés des données opaques commençant par `prefix`.
+    pub fn blob_keys<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.data
+            .blobs
+            .range(prefix.to_string()..)
+            .map(|(k, _)| k.as_str())
+            .take_while(move |k| k.starts_with(prefix))
     }
 
     /// Copie complète pour un instantané.

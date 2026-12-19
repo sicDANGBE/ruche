@@ -163,3 +163,41 @@ async fn batched_fsync() {
     assert!(commits < 500, "{commits} commits pour 500 écritures");
     assert_eq!(node.read().revision(), 500);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blobs_survive_restart_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let node = StateNode::open(dir.path(), 1, opts(5)).await.unwrap();
+        let r = node
+            .write(Command::PutBlob {
+                key: "nskey/plateforme".into(),
+                value: vec![1, 2, 3],
+            })
+            .await
+            .unwrap();
+        assert_eq!(r, Applied::Blob);
+        node.write(Command::PutBlob {
+            key: "acme/compte".into(),
+            value: vec![9],
+        })
+        .await
+        .unwrap();
+        for i in 0..10 {
+            node.write(web(&format!("s{i}"))).await.unwrap();
+        }
+        assert_eq!(
+            node.read().revision(),
+            10,
+            "les blobs ne changent pas la révision des objets"
+        );
+        node.shutdown().await;
+    }
+    let node = StateNode::open(dir.path(), 1, opts(5)).await.unwrap();
+    node.wait_applied(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(node.read().blob("nskey/plateforme"), Some(&[1u8, 2, 3][..]));
+    assert_eq!(node.read().blob("absent"), None);
+    let keys: Vec<String> = node.read().blob_keys("acme/").map(str::to_string).collect();
+    assert_eq!(keys, vec!["acme/compte".to_string()]);
+    node.shutdown().await;
+}

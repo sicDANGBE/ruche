@@ -27,7 +27,10 @@ ruche-reconcile.workspace = true
 ruche-api.workspace = true
 ruche-cli.workspace = true
 
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+nix = { workspace = true, features = ["process"] }
+zeroize.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true

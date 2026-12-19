@@ -219,6 +219,18 @@ pub struct WrappedKey {
 }
 
 impl WrappedKey {
+    /// Relit la forme binaire produite par [`WrappedKey::to_bytes`].
+    pub fn from_bytes(b: &[u8]) -> Result<Self, SecretError> {
+        if b.len() <= 24 {
+            return Err(SecretError::Decrypt);
+        }
+        let (n, c) = b.split_at(24);
+        Ok(WrappedKey {
+            nonce: n.try_into().map_err(|_| SecretError::Decrypt)?,
+            ciphertext: c.to_vec(),
+        })
+    }
+
     /// Forme binaire (nonce + chiffré).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = self.nonce.to_vec();
@@ -253,7 +265,10 @@ pub fn new_namespace_key(master: &MasterKey) -> Result<WrappedKey, SecretError> 
     Ok(WrappedKey { nonce, ciphertext })
 }
 
-fn unwrap_ns(master: &MasterKey, wrapped: &WrappedKey) -> Result<XChaCha20Poly1305, SecretError> {
+fn unwrap_raw(
+    master: &MasterKey,
+    wrapped: &WrappedKey,
+) -> Result<Zeroizing<[u8; 32]>, SecretError> {
     let raw = Zeroizing::new(
         master
             .cipher()
@@ -266,12 +281,80 @@ fn unwrap_ns(master: &MasterKey, wrapped: &WrappedKey) -> Result<XChaCha20Poly13
             )
             .map_err(|_| SecretError::Decrypt)?,
     );
-    let key: Zeroizing<[u8; 32]> = Zeroizing::new(
-        raw.as_slice()
-            .try_into()
-            .map_err(|_| SecretError::Decrypt)?,
-    );
+    let key: [u8; 32] = raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| SecretError::Decrypt)?;
+    Ok(Zeroizing::new(key))
+}
+
+fn unwrap_ns(master: &MasterKey, wrapped: &WrappedKey) -> Result<XChaCha20Poly1305, SecretError> {
+    let key = unwrap_raw(master, wrapped)?;
     Ok(XChaCha20Poly1305::new(&(*key).into()))
+}
+
+/// Chiffre `plaintext` sous une étiquette libre (certificats, comptes) :
+/// résultat = nonce (24 octets) + chiffré. Ne s'ouvre qu'avec la même étiquette.
+pub fn seal_labeled(
+    master: &MasterKey,
+    ns: &WrappedKey,
+    plaintext: &[u8],
+    label: &str,
+) -> Result<Vec<u8>, SecretError> {
+    let cipher = unwrap_ns(master, ns)?;
+    let nonce = random::<24>()?;
+    let ct = cipher
+        .encrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: plaintext,
+                aad: label.as_bytes(),
+            },
+        )
+        .map_err(|_| SecretError::Decrypt)?;
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Ouvre une donnée produite par [`seal_labeled`].
+pub fn open_labeled(
+    master: &MasterKey,
+    ns: &WrappedKey,
+    sealed: &[u8],
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, SecretError> {
+    if sealed.len() < 24 {
+        return Err(SecretError::Decrypt);
+    }
+    let (nonce, ct) = sealed.split_at(24);
+    let nonce: [u8; 24] = nonce.try_into().map_err(|_| SecretError::Decrypt)?;
+    unwrap_ns(master, ns)?
+        .decrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: ct,
+                aad: label.as_bytes(),
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| SecretError::Decrypt)
+}
+
+/// Clé de 64 octets dérivée de la clé du namespace pour `label` (clés de
+/// volume fscrypt) : stable, jamais stockée.
+pub fn derive_key(
+    master: &MasterKey,
+    ns: &WrappedKey,
+    label: &str,
+) -> Result<Zeroizing<[u8; 64]>, SecretError> {
+    let raw = unwrap_raw(master, ns)?;
+    let mut h = blake3::Hasher::new_derive_key("ruche 2026 cle de volume v1");
+    h.update(&*raw);
+    h.update(label.as_bytes());
+    let mut out = Zeroizing::new([0u8; 64]);
+    h.finalize_xof().fill(&mut *out);
+    Ok(out)
 }
 
 /// Chiffre `plaintext` pour l'objet `aad` : le chiffré ne s'ouvre que pour ce même objet.

@@ -2488,6 +2488,7 @@ version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "clap",
+ "nix",
  "ruche-api",
  "ruche-audit",
  "ruche-authz",
@@ -2505,6 +2506,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

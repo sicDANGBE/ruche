@@ -1,0 +1,180 @@
+//! `ruche init` et `ruche server`.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use ruche_api::{ApiContext, serve};
+use ruche_audit::{AuditEntry, AuditLog, Outcome};
+use ruche_authz::{Identity, Role, RoleBinding};
+use ruche_secrets::MasterCheck;
+use ruche_state::{Options, StateNode};
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::keyring::{Keyring, PLATFORM, init_keys};
+
+const CHECK_FILE: &str = "master.check";
+
+fn audit(log: &mut AuditLog, actor: &str, action: &str, target: &str) {
+    let _ = log.append(AuditEntry {
+        at: SystemTime::now(),
+        actor: actor.into(),
+        action: action.into(),
+        target: target.into(),
+        outcome: Outcome::Ok,
+    });
+}
+
+/// `ruche init` : crée l'état, la clé maître et la clé du namespace plateforme.
+pub async fn init(data: &Path) -> Result<(), String> {
+    if data.join(CHECK_FILE).exists() {
+        return Err(format!(
+            "{} est déjà initialisé : rien n'a été modifié",
+            data.display()
+        ));
+    }
+    std::fs::create_dir_all(data).map_err(|e| format!("{} : {e}", data.display()))?;
+    std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
+    let state = StateNode::open(&data.join("state"), 1, Options::default())
+        .await
+        .map_err(|e| e.to_string())?;
+    let (shares, check) = init_keys(&state).await?;
+    check
+        .save(&data.join(CHECK_FILE))
+        .map_err(|e| e.to_string())?;
+    let mut log = AuditLog::open(&data.join("audit.log")).map_err(|e| e.to_string())?;
+    audit(&mut log, "uid:0", "init", PLATFORM);
+    state.shutdown().await;
+    println!("✓ Ruche initialisé dans {}", data.display());
+    println!();
+    println!("Voici les 3 parts de la clé maître. 2 suffisent pour déverrouiller Ruche.");
+    println!("Recopiez-les maintenant et rangez-les à 3 endroits différents : elles ne");
+    println!("seront plus jamais affichées, et Ruche ne les écrit nulle part.");
+    println!();
+    for (i, s) in shares.iter().enumerate() {
+        println!("  part {} : {}", i + 1, s.to_text());
+    }
+    println!();
+    println!("Ensuite : `ruche server`, puis `ruche unlock` avec 2 parts.");
+    Ok(())
+}
+
+/// Options de `ruche server`.
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    /// Dossier de données.
+    pub data: PathBuf,
+    /// Socket de l'API.
+    pub socket: PathBuf,
+    /// Lance conteneurs, réseau, DNS et proxy.
+    pub containers: bool,
+}
+
+fn identity(uid: u32, _gid: u32) -> Identity {
+    if uid == 0 {
+        Identity {
+            name: "uid:0".into(),
+            roles: vec![RoleBinding {
+                role: Role::PlatformAdmin,
+                scope: PLATFORM.parse().expect("nom valide"),
+            }],
+        }
+    } else {
+        Identity {
+            name: format!("uid:{uid}"),
+            roles: vec![],
+        }
+    }
+}
+
+fn bind_socket(path: &Path) -> Result<tokio::net::UnixListener, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+    }
+    if path.exists() {
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            return Err(format!("un démon Ruche répond déjà sur {}", path.display()));
+        }
+        std::fs::remove_file(path).map_err(|e| format!("{} : {e}", path.display()))?;
+    }
+    let l =
+        tokio::net::UnixListener::bind(path).map_err(|e| format!("{} : {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    Ok(l)
+}
+
+/// `ruche server` : démarre dans l'ordre état → audit → secrets → (réseau,
+/// DNS, proxy, réconciliateur) → API. Sur SIGTERM, s'arrête proprement en
+/// laissant les conteneurs tourner.
+pub async fn server(o: ServerOptions) -> Result<(), String> {
+    let check = MasterCheck::load(&o.data.join(CHECK_FILE)).map_err(|_| {
+        format!(
+            "{} n'est pas initialisé : lancez d'abord `ruche init --data {}`",
+            o.data.display(),
+            o.data.display()
+        )
+    })?;
+    if o.containers {
+        // Les conteneurs dont le processus de garde meurt restent rattachés à Ruche.
+        nix::sys::prctl::set_child_subreaper(true)
+            .map_err(|e| format!("PR_SET_CHILD_SUBREAPER : {e}"))?;
+    }
+    let state = Arc::new(
+        StateNode::open(&o.data.join("state"), 1, Options::default())
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    state
+        .wait_applied(Duration::from_secs(30))
+        .await
+        .map_err(|e| e.to_string())?;
+    let audit_log = Arc::new(Mutex::new(
+        AuditLog::open(&o.data.join("audit.log")).map_err(|e| e.to_string())?,
+    ));
+    let keyring = Keyring::new(state.clone(), check);
+
+    let mut subsystems = None;
+    if o.containers {
+        subsystems = Some(crate::node::start(&o.data, state.clone(), keyring.clone()).await?);
+    }
+
+    let listener = bind_socket(&o.socket)?;
+    let ctx = ApiContext {
+        state: state.clone(),
+        audit: audit_log.clone(),
+        sealer: keyring.clone(),
+        resolve: Arc::new(identity),
+    };
+    let api = tokio::spawn(serve(listener, ctx));
+    eprintln!("ruche : prêt (API sur {})", o.socket.display());
+
+    let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    tokio::select! {
+        _ = term.recv() => {},
+        _ = int.recv() => {},
+        r = api => return Err(format!("l'API s'est arrêtée : {r:?}")),
+    }
+    eprintln!("ruche : arrêt (les conteneurs continuent de tourner)");
+    if let Some(s) = subsystems {
+        s.stop().await;
+    }
+    let _ = std::fs::remove_file(&o.socket);
+    drop(keyring);
+    // Laisse les tâches relâcher l'état, puis le ferme proprement.
+    let mut state = state;
+    for _ in 0..200 {
+        match Arc::try_unwrap(state) {
+            Ok(s) => {
+                s.shutdown().await;
+                return Ok(());
+            }
+            Err(s) => state = s,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}

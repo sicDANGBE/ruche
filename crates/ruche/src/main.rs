@@ -3,6 +3,10 @@
 
 use std::process::ExitCode;
 
+mod daemon;
+mod keyring;
+mod node;
+
 use clap::Parser;
 use ruche_cli::{Cli, Commande};
 use ruche_runtime::prereq::{CheckOptions, RealHost, Severity, check};
@@ -64,7 +68,27 @@ fn main() -> ExitCode {
         if let Some(code) = ruche_cli::run_client(&cli).await {
             return code;
         }
-        eprintln!("error[R0900]: cette commande arrive dans une tâche suivante du jalon 1");
-        ExitCode::FAILURE
+        let r = match &cli.command {
+            Commande::Init { data } => daemon::init(data).await,
+            Commande::Server {
+                data,
+                sans_conteneurs,
+            } => {
+                daemon::server(daemon::ServerOptions {
+                    data: data.clone(),
+                    socket: cli.socket.clone(),
+                    containers: !sans_conteneurs,
+                })
+                .await
+            }
+            _ => Err("commande inattendue".into()),
+        };
+        match r {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("erreur : {e}");
+                ExitCode::FAILURE
+            }
+        }
     })
 }
