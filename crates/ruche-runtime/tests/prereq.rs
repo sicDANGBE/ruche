@@ -72,15 +72,23 @@ fn old_kernel_refused() {
         text.starts_with("error[R0001]: noyau 5.4.0 trop ancien"),
         "{text}"
     );
-    assert!(text.contains("5.15"));
+    assert!(text.contains("5.19"));
     assert!(text.contains("Debian 12"));
 }
 
 #[test]
-fn kernel_5_15_ok() {
-    assert!(
+fn kernel_5_19_ok_but_5_15_refused() {
+    assert_eq!(
         codes(&FakeHost {
             kernel: "5.15.0",
+            ..Default::default()
+        }),
+        vec!["R0001"],
+        "overlay sur couches idmappées : 5.19 minimum"
+    );
+    assert!(
+        codes(&FakeHost {
+            kernel: "5.19.0",
             ..Default::default()
         })
         .is_empty()

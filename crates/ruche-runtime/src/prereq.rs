@@ -5,7 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Noyau minimal : cgroups v2 complets, user namespaces, Landlock, `clone3`.
-pub const MIN_KERNEL: (u32, u32) = (5, 15);
+pub const MIN_KERNEL: (u32, u32) = (5, 19);
 
 /// Gravité d'un constat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +97,7 @@ pub fn check(host: &dyn HostProbe, data_dir: &Path, opts: &CheckOptions) -> Vec<
                 "Ruche a besoin d'un noyau {}.{} ou plus récent (cgroups v2, user namespaces, Landlock)",
                 MIN_KERNEL.0, MIN_KERNEL.1
             ),
-            help: "Debian 12, Ubuntu 22.04 et RHEL 9 conviennent".into(),
+            help: "Debian 12, Ubuntu 24.04 et Ubuntu 22.04 avec noyau HWE conviennent".into(),
         });
     }
     if !host.cgroup2_mounted() {

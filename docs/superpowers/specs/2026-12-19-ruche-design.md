@@ -247,7 +247,7 @@ Runtime maison, avec cgroups v2. GPU via CDI (NVIDIA, AMD, Intel) : hors jalon 1
 - **Décidé par le propriétaire le 2026-12-19 :** pas de youki/libcontainer. Sa version 0.8 impose `pathrs` (MPL-2.0 OR LGPL-3.0), un copyleft refusé. Ruche écrit son propre runtime : namespaces (user, mnt, pid, uts, ipc, cgroup, net), `pivot_root`, capacités, `no_new_privs`, seccomp (seccompiler) et Landlock, sans dépendance C.
 - Lancement : le démon relance `ruche __run <instance> <cgroup>`, un processus à un seul fil (donc `fork` sûr), qui place l'instance dans son cgroup, pose la plage d'uid, prépare les montages puis se termine. Le pid 1 du conteneur est l'init de Ruche : il relaie les signaux, ramasse les zombies et écrit le code de sortie dans le dossier de l'instance. Aucun processus résident côté hôte par conteneur (pas de shim).
 - Seccomp : liste de refus (EPERM) sur le trousseau du noyau, BPF, modules, montages, création de namespaces, traçage, horloge ; `clone3` répond ENOSYS pour que les drapeaux de `clone` soient filtrés.
-- Racine : overlay en lecture seule des couches de l'image, chacune montée « idmappée » (`mount_setattr`) pour que l'uid 0 de l'image soit le début de la plage de l'instance sur l'hôte, sans copie ; une couche squelette par instance fournit les points de montage. Noyau ≥ 5.19 requis pour l'overlay sur couches idmappées (à refléter dans `ruche check`).
+- Racine : overlay en lecture seule des couches de l'image, chacune montée « idmappée » (`mount_setattr`) pour que l'uid 0 de l'image soit le début de la plage de l'instance sur l'hôte, sans copie ; une couche squelette par instance fournit les points de montage. Noyau ≥ 5.19 requis pour l'overlay sur couches idmappées (vérifié par `ruche check`).
 - Images : formats OCI, client registre maison sur hyper + rustls (ring), sans OpenSSL. Couches décompressées une fois dans un magasin adressé par contenu (`/var/lib/ruche/images/`), système de fichiers racine en overlay **en lecture seule**, `tmpfs` pour `/tmp` et `/run`.
 
 ---
@@ -440,11 +440,11 @@ ruche audit verify
 ruche join <adresse>        # hors jalon 1 : interface présente, renvoie « pas encore disponible »
 ```
 
-Prérequis noyau : cgroups v2 et namespaces utilisateur. **[À VALIDER]** Version minimale de noyau 5.15 (Landlock ≥ 5.13, `clone3`, cgroups v2 complet). Un noyau trop ancien est refusé dès l'installation avec un message clair :
+Prérequis noyau : cgroups v2 et namespaces utilisateur. Version minimale de noyau **5.19** (overlay sur couches idmappées, `cgroup.kill`, Landlock ≥ 5.13, cgroups v2 complet). Relevée de 5.15 à 5.19 le 2026-12-19 avec le runtime maison : Debian 12, Ubuntu 24.04 et Ubuntu 22.04 avec noyau HWE conviennent ; RHEL 9 (5.14) non. Un noyau trop ancien est refusé dès l'installation avec un message clair :
 
 ```
 error[R0001]: noyau 5.4.0 trop ancien
-  = Ruche a besoin d'un noyau 5.15 ou plus récent (cgroups v2, user namespaces, Landlock).
+  = Ruche a besoin d'un noyau 5.19 ou plus récent (cgroups v2, user namespaces, Landlock).
   = aide : Debian 12, Ubuntu 22.04 et RHEL 9 conviennent.
 ```
 
