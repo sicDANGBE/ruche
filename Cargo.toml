@@ -63,6 +63,7 @@ rustix = { version = "1.1", features = ["fs"] }
 nix = { version = "0.31", default-features = false, features = ["process", "signal", "sched"] }
 seccompiler = "0.5"
 libc = "0.2"
+hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
 landlock = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "native-tokio", "tls12"] }

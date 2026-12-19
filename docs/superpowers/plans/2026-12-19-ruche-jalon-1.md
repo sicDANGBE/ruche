@@ -6,7 +6,7 @@
 
 **Architecture :** tranche verticale. On monte d'abord une chaîne complète minimale (TOML → état Raft à 1 membre → réconciliateur → conteneur durci → réseau → DNS → proxy TLS), puis on épaissit. Un seul processus tokio, un bus interne, aucun service externe.
 
-**Pile :** Rust 1.97 stable, cible musl ; tokio, openraft 0.10, redb 5, runtime maison (rustix, nix), seccompiler, landlock, rtnetlink, hickory-server 0.26, pingora 0.9 + pingora-rustls (fournisseur `ring`), instant-acme, rcgen, client registre maison (hyper + rustls), vsss-rs, chacha20poly1305, blake3, toml_edit, hyper, clap.
+**Pile :** Rust 1.97 stable, cible musl ; tokio, openraft 0.10, redb 5, runtime maison (rustix, nix), seccompiler, landlock, rtnetlink, hickory-proto 0.26, pingora 0.9 + pingora-rustls (fournisseur `ring`), instant-acme, rcgen, client registre maison (hyper + rustls), vsss-rs, chacha20poly1305, blake3, toml_edit, hyper, clap.
 
 **Spec :** `docs/superpowers/specs/2026-12-19-ruche-design.md`. Toute valeur marquée [À VALIDER] dans la spec est prise telle quelle ici ; si le propriétaire la change, la tâche concernée suit.
 
@@ -279,14 +279,14 @@ Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `path
 
 ### Tâche 16 : DNS interne
 
-**Fichiers :** `ruche-dns/src/lib.rs`, tests.
+**Fichiers :** `ruche-dns/src/lib.rs`, tests `ruche-dns/tests/dns.rs`.
 
-**Interfaces :**
-- Consomme : `Bus`, `can_reach`, `ProjectNet`.
-- Produit : `async fn run(state: StateView, nets: watch::Receiver<Vec<ProjectNet>>) -> Result<()>` ; écoute UDP+TCP 53 sur chaque passerelle ; `fn zone_for(ns: &NamespacePath, state: &Store) -> Zone` (noms `<svc>` et `<svc>.<projet>.<equipe>.ruche.internal`) ; transfert amont seulement pour les domaines listés dans une `envol` du namespace.
+**Interfaces (livrées) :**
+- `zone_for(&ns, &Store, addrs: &dyn Fn(&ServiceSpec) -> Vec<Ipv4Addr>) -> Zone` : noms `<svc>.<projet>.<equipe>.ruche.internal.` des services atteignables (`can_reach`), domaines des `envol` du projet ; `Zone::search_domain()` pour `resolv.conf`.
+- `DnsServer::bind(addr, watch::Receiver<Arc<Zone>>, upstream) -> DnsServer`, `local_addr()`, `run()` : UDP + TCP ; amont seulement pour les domaines d'`envol` (exact, ou `*.` pour les sous-domaines), sinon NXDOMAIN.
 
-- [ ] **Étape 1 : tests qui échouent** — `zone_contains_own_services`, `zone_contains_exported_parent_service`, `zone_excludes_sibling_project`, `nxdomain_for_external_without_envol`, `external_resolved_when_listed_in_envol`, `zone_updates_on_event` (serveur sur `127.0.0.1:0`, client hickory).
-- [ ] **Étapes 2–4, Étape 5 :** commit `add per-namespace internal dns`.
+- [x] **Tests** — `zone_contains_own_services`, `zone_contains_exported_parent_service`, `zone_excludes_sibling_project`, `internal_names_answered`, `nxdomain_for_external_without_envol`, `external_resolved_when_listed_in_envol`, `zone_updates_on_event`.
+- [x] **Commit** `add per-namespace internal dns`.
 
 ### Tâche 17 : réconciliateur, sondes et mises à jour
 

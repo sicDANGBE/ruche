@@ -349,7 +349,7 @@ Trois niveaux avec héritage : admin plateforme, admin projet, projet. Isolation
 
 ### 10.4 DNS
 
-hickory-server (0.26, MIT OR Apache-2.0) intégré, à l'écoute sur l'adresse de passerelle de chaque pont. Chaque projet ne résout que ses services et les services exportés de son parent ; le reste est transmis à un résolveur amont **seulement** pour les domaines listés dans une `envol` du namespace. Zone reconstruite à partir du bus à chaque changement.
+Serveur minimal maison sur hickory-proto (0.26, MIT OR Apache-2.0) pour l'encodage des messages, sans hickory-server (moins de mémoire, une seule zone par projet), à l'écoute sur l'adresse de passerelle de chaque pont. Chaque projet ne résout que ses services et les services exportés de son parent ; le reste est transmis à un résolveur amont **seulement** pour les domaines listés dans une `envol` du namespace. Zone reconstruite à partir du bus à chaque changement.
 
 ### 10.5 Proxy
 
