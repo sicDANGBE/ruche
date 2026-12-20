@@ -4,8 +4,8 @@
 #
 # Usage : bench/qemu.sh <k3s|ruche> [--runs N] [--settle S] [--window S]
 # Variables : RUCHE_BENCH_IMAGE (image cloud qcow2 ; Debian 13 « genericcloud »
-#   recommandée, défaut /root/vm/noble.img), RUCHE_BENCH_DIR (travail, défaut
-#   /root/bench-vm), RUCHE_BENCH_CA (autorité à ajouter dans la VM, si le
+#   recommandée, défaut <travail>/noble.img), RUCHE_BENCH_DIR (travail, défaut
+#   ~/.cache/ruche-bench), RUCHE_BENCH_CA (autorité à ajouter dans la VM, si le
 #   réseau passe par un proxy qui intercepte TLS), RUCHE_BENCH_KEEP=1 (garder
 #   la dernière VM allumée).
 # Résultats : bench/results/<date>/.
@@ -22,8 +22,8 @@ while [ $# -gt 0 ]; do
     *) echo "option inconnue : $1" >&2; exit 2 ;;
   esac
 done
-IMAGE=${RUCHE_BENCH_IMAGE:-/root/vm/noble.img}
-WORK=${RUCHE_BENCH_DIR:-/root/bench-vm}
+WORK=${RUCHE_BENCH_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ruche-bench}
+IMAGE=${RUCHE_BENCH_IMAGE:-$WORK/noble.img}
 OUT=$ROOT/bench/results/$(date +%Y-%m-%d)
 PORT=2223
 TARGET=x86_64-unknown-linux-musl

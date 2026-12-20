@@ -48,8 +48,8 @@ cargo run -q -p measure -- summarize bench/results/$(date +%Y-%m-%d)
 Variables utiles :
 
 - `RUCHE_BENCH_IMAGE` : image cloud qcow2 (Debian 13 « genericcloud »
-  recommandée ; par défaut `/root/vm/noble.img`) ;
-- `RUCHE_BENCH_DIR` : dossier de travail (par défaut `/root/bench-vm`) ;
+  recommandée ; par défaut `<dossier de travail>/noble.img`) ;
+- `RUCHE_BENCH_DIR` : dossier de travail (par défaut `~/.cache/ruche-bench`) ;
 - `RUCHE_BENCH_CA` : autorité de certification à installer dans la VM quand
   le réseau passe par un proxy qui intercepte TLS.
 
