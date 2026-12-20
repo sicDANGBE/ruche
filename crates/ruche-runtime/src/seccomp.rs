@@ -59,6 +59,13 @@ pub const DENIED: &[&str] = &[
     "personality",
 ];
 
+/// `libc` n'expose pas ce numéro pour aarch64-musl ; le noyau le fixe à 294
+/// dans la table générique (include/uapi/asm-generic/unistd.h).
+#[cfg(target_arch = "aarch64")]
+const SYS_KEXEC_FILE_LOAD: i64 = 294;
+#[cfg(not(target_arch = "aarch64"))]
+const SYS_KEXEC_FILE_LOAD: i64 = libc::SYS_kexec_file_load;
+
 fn number(name: &str) -> Option<i64> {
     let n = match name {
         "keyctl" => libc::SYS_keyctl,
@@ -68,7 +75,7 @@ fn number(name: &str) -> Option<i64> {
         "perf_event_open" => libc::SYS_perf_event_open,
         "userfaultfd" => libc::SYS_userfaultfd,
         "kexec_load" => libc::SYS_kexec_load,
-        "kexec_file_load" => libc::SYS_kexec_file_load,
+        "kexec_file_load" => SYS_KEXEC_FILE_LOAD,
         "init_module" => libc::SYS_init_module,
         "finit_module" => libc::SYS_finit_module,
         "delete_module" => libc::SYS_delete_module,
