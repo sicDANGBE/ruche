@@ -1,0 +1,18 @@
+#cloud-config
+# VM neuve du banc : Debian 13 (ou Ubuntu 24.04), 2 vCPU, 4 Go, disque chiffré
+# par le fournisseur ou LUKS. Remplacez @SSH_KEY@ par votre clé publique.
+disable_root: false
+ssh_pwauth: false
+users:
+  - name: root
+    ssh_authorized_keys: ["@SSH_KEY@"]
+package_update: false
+packages: [curl, openssl, ca-certificates]
+# Ni swap ni mises à jour automatiques pendant les mesures.
+swap: { filename: /swap.img, size: 0 }
+runcmd:
+  # Résolution directe par le DNS de la VM : le relais local de systemd-resolved
+  # répond NXDOMAIN en AAAA derrière certains réseaux, et le résolveur Go de
+  # containerd (k3s) abandonne alors le nom entier. Même réglage pour les deux.
+  - [ln, -sf, /run/systemd/resolve/resolv.conf, /etc/resolv.conf]
+  - [sh, -c, "systemctl disable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true"]

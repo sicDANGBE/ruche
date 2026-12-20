@@ -470,6 +470,7 @@ fn service_obj(
             "probe",
             "env",
             "volumes",
+            "tmpfs",
             "ports",
             "export",
         ]),
@@ -557,6 +558,22 @@ fn service_obj(
         }
     }
 
+    let mut tmpfs = Vec::new();
+    for p in cx.str_list(root, "tmpfs").unwrap_or_default() {
+        let clean =
+            p.starts_with('/') && p.len() > 1 && p.split('/').all(|c| c != ".." && c != ".");
+        if clean {
+            tmpfs.push(p);
+        } else {
+            let span = Cx::item_span(root, "tmpfs");
+            cx.err("R0212", format!("chemin tmpfs `{p}` invalide"), span)
+                .help = Some(
+                "utilisez un chemin absolu dans le conteneur, sans `..`, par exemple `/var/cache/nginx`"
+                    .into(),
+            );
+        }
+    }
+
     let mut volumes = BTreeMap::new();
     if let Some(s) = cx.section(r, "volumes") {
         for (k, item) in s.t.iter() {
@@ -607,6 +624,7 @@ fn service_obj(
         probe_timing: timing,
         env,
         volumes,
+        tmpfs,
         ports,
         export,
     }))

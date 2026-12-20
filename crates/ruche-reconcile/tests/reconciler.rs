@@ -133,6 +133,7 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         },
         env: BTreeMap::new(),
         volumes: BTreeMap::new(),
+        tmpfs: vec![],
         ports: vec![80],
         export: false,
     }

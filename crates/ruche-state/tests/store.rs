@@ -122,3 +122,35 @@ async fn object_key_roundtrips_postcard() {
         name: "n".parse().unwrap(),
     };
 }
+
+/// Un objet écrit par une version qui ne connaissait pas un champ ajouté
+/// depuis (ici `tmpfs`) se relit : les objets sont stockés en JSON.
+#[test]
+fn object_written_before_new_field_still_decodes() {
+    #[derive(serde::Serialize)]
+    enum OldCommand {
+        Put(Vec<u8>),
+    }
+    let mut v = serde_json::to_value(web("a/x", "web")).unwrap();
+    v["Service"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tmpfs")
+        .unwrap();
+    let old = postcard::to_stdvec(&OldCommand::Put(serde_json::to_vec(&v).unwrap())).unwrap();
+    let cmd: Command = postcard::from_bytes(&old).unwrap();
+    assert_eq!(cmd, Command::Put(Box::new(web("a/x", "web"))));
+    // Et dans l'autre sens, un aller-retour garde l'objet.
+    let back: Command = postcard::from_bytes(&postcard::to_stdvec(&cmd).unwrap()).unwrap();
+    assert_eq!(back, cmd);
+}
+
+#[test]
+fn snapshot_roundtrips_objects() {
+    let mut s = Store::new(Bus::new(16));
+    s.apply(Command::Put(Box::new(web("a/x", "web"))));
+    let snap = s.snapshot();
+    let bytes = postcard::to_stdvec(&snap).unwrap();
+    let back: ruche_state::Snapshot = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(back, snap);
+}

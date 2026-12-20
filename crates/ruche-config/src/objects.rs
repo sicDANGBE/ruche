@@ -81,6 +81,8 @@ impl fmt::Display for ObjectKey {
 
 /// Un objet validé.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+// Objets lus rarement (application, état) : la taille du service ne pèse pas.
+#[allow(clippy::large_enum_variant)]
 pub enum Object {
     /// Namespace.
     Namespace(NamespaceSpec),
@@ -237,6 +239,10 @@ pub struct ServiceSpec {
     pub env: BTreeMap<String, EnvValue>,
     /// Volumes, par nom.
     pub volumes: BTreeMap<Name, VolumeSpec>,
+    /// Dossiers inscriptibles éphémères (tmpfs bornés, comptés dans la
+    /// mémoire) : la racine reste en lecture seule.
+    #[serde(default)]
+    pub tmpfs: Vec<String>,
     /// Ports écoutés par le conteneur.
     pub ports: Vec<u16>,
     /// Visible des projets enfants (service de niveau 2).

@@ -1,0 +1,28 @@
+03:16:51 banc : vm : stabilisation 60 s
+03:17:52 banc : vm : mesure 120 s (0 cgroups de services)
+03:19:52 banc : installation de k3s
+[INFO]  Skipping k3s download and verify
+[INFO]  Skipping installation of SELinux RPM
+[INFO]  Creating /usr/local/bin/kubectl symlink to k3s
+[INFO]  Creating /usr/local/bin/crictl symlink to k3s
+[INFO]  Creating /usr/local/bin/ctr symlink to k3s
+[INFO]  Creating killall script /usr/local/bin/k3s-killall.sh
+[INFO]  Creating uninstall script /usr/local/bin/k3s-uninstall.sh
+[INFO]  env: Creating environment file /etc/systemd/system/k3s.service.env
+[INFO]  systemd: Creating service file /etc/systemd/system/k3s.service
+[INFO]  systemd: Enabling k3s unit
+Created symlink /etc/systemd/system/multi-user.target.wants/k3s.service → /etc/systemd/system/k3s.service.
+03:32:09 banc : platform : stabilisation 60 s
+03:33:10 banc : platform : mesure 120 s (0 cgroups de services)
+03:35:10 banc : déploiement des services
+namespace/bench created
+secret/web-tls created
+secret/pg created
+service/postgres created
+statefulset.apps/postgres created
+persistentvolumeclaim/n8n-data created
+service/n8n created
+deployment.apps/n8n created
+service/web created
+deployment.apps/web created
+ingress.networking.k8s.io/web created

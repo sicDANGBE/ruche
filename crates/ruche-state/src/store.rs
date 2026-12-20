@@ -21,7 +21,7 @@ pub struct VolumeKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     /// Crée ou remplace un objet.
-    Put(Box<Object>),
+    Put(#[serde(with = "json")] Box<Object>),
     /// Supprime un objet.
     Delete(ObjectKey),
     /// Incrémente le jeton d'isolement d'un volume.
@@ -81,6 +81,60 @@ pub struct Versioned<T> {
     pub value: T,
 }
 
+/// Les objets changent de forme d'une version à l'autre (champ ajouté avec
+/// une valeur par défaut) : dans le journal et les instantanés, ils sont
+/// rangés en JSON, qui se relit malgré un champ manquant, et non en postcard,
+/// qui dépend de l'ordre exact des champs.
+mod json {
+    use serde::de::{DeserializeOwned, Error as _};
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        serde_json::to_vec(v)
+            .map_err(S::Error::custom)?
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<T, D::Error> {
+        let bytes = Vec::<u8>::deserialize(d)?;
+        serde_json::from_slice(&bytes).map_err(D::Error::custom)
+    }
+}
+
+/// Comme `json`, pour une table dont la clé n'est pas une chaîne (JSON
+/// n'accepte que des clés texte) : rangée en liste de paires.
+mod json_entries {
+    use std::collections::BTreeMap;
+
+    use serde::de::{DeserializeOwned, Error as _};
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<K: Serialize, V: Serialize, S: Serializer>(
+        m: &BTreeMap<K, V>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let pairs: Vec<(&K, &V)> = m.iter().collect();
+        serde_json::to_vec(&pairs)
+            .map_err(S::Error::custom)?
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, K, V, D>(d: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        K: DeserializeOwned + Ord,
+        V: DeserializeOwned,
+        D: Deserializer<'de>,
+    {
+        let bytes = Vec::<u8>::deserialize(d)?;
+        let pairs: Vec<(K, V)> = serde_json::from_slice(&bytes).map_err(D::Error::custom)?;
+        Ok(pairs.into_iter().collect())
+    }
+}
+
 /// Magasin en mémoire. Il ne fait aucune entrée/sortie : Raft lui applique les
 /// commandes validées, dans l'ordre.
 #[derive(Debug)]
@@ -93,6 +147,7 @@ pub struct Store {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     revision: u64,
+    #[serde(with = "json_entries")]
     objects: BTreeMap<ObjectKey, Versioned<Object>>,
     fences: BTreeMap<VolumeKey, u64>,
     audit_head: Option<(u64, [u8; 32])>,

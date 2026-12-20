@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -75,6 +76,8 @@ struct Inner {
     nets: Mutex<BTreeMap<String, NetInfo>>,
     /// Instances arrêtées par nous (cgroup retiré : `Exited` sûr).
     stopped: Mutex<BTreeSet<String>>,
+    /// Fins d'instance déjà journalisées.
+    reported: Mutex<BTreeSet<String>>,
 }
 
 /// Pilote partagé (clonable : réconciliateur, DNS, proxy).
@@ -101,7 +104,6 @@ fn allowed_registries(state: &StateNode, ns: &NamespacePath) -> Vec<String> {
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, content).map_err(|e| err("R0901", format!("{} : {e}", path.display())))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
         .map_err(|e| err("R0901", format!("{} : {e}", path.display())))
@@ -156,6 +158,7 @@ impl RuntimeDriver {
             alloc: tokio::sync::Mutex::new(alloc),
             nets: Mutex::new(nets),
             stopped: Mutex::new(BTreeSet::new()),
+            reported: Mutex::new(BTreeSet::new()),
         })))
     }
 
@@ -334,7 +337,11 @@ impl RuntimeDriver {
             self.0.helper.clone(),
             layers.lower_dirs.clone(),
             id.to_string(),
-            volumes.iter().map(|v| v.target.clone()).collect::<Vec<_>>(),
+            volumes
+                .iter()
+                .map(|v| v.target.clone())
+                .chain(spec.tmpfs.iter().cloned())
+                .collect::<Vec<_>>(),
         );
         let (d2, ns2) = (dir.clone(), netns.clone());
         let rootfs = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
@@ -358,6 +365,25 @@ impl RuntimeDriver {
             volumes,
         };
         let mut cs = build_spec(&cfg, &rootfs, range, Some(&netns)).map_err(runtime_err)?;
+        // Un volume neuf prend le propriétaire et le mode du dossier de l'image
+        // à ce chemin (postgres : 1777, l'entrée passe ensuite en uid 70),
+        // sinon l'utilisateur de l'image (n8n : uid 1000). Un volume déjà
+        // rempli garde ses propriétaires.
+        for v in &cfg.volumes {
+            let empty = std::fs::read_dir(&v.host).is_ok_and(|mut d| d.next().is_none());
+            if empty {
+                let (u, g, mode) = rootfs::image_dir_owner(&layers.lower_dirs, &v.target)
+                    .unwrap_or((cs.uid, cs.gid, 0o700));
+                let (u, g) = (range.start + u, range.start + g);
+                std::os::unix::fs::chown(&v.host, Some(u), Some(g))
+                    .map_err(|e| err("R0901", format!("{} : {e}", v.host.display())))?;
+                std::fs::set_permissions(&v.host, std::fs::Permissions::from_mode(mode))
+                    .map_err(|e| err("R0901", format!("{} : {e}", v.host.display())))?;
+            }
+        }
+        for t in &spec.tmpfs {
+            ruche_runtime::spec::add_tmpfs(&mut cs, t);
+        }
         for f in ["resolv.conf", "hosts", "hostname"] {
             cs.mounts.push(BindMount {
                 source: dir.join(f),
@@ -417,7 +443,10 @@ impl Driver for RuntimeDriver {
     async fn status(&self, id: &str) -> RuntimeState {
         match self.0.rt.status(id) {
             InstanceStatus::Running(_) => RuntimeState::Running,
-            InstanceStatus::Exited(_) => RuntimeState::Exited,
+            InstanceStatus::Exited(code) => {
+                self.report_exit(id, code);
+                RuntimeState::Exited
+            }
             InstanceStatus::Unknown
                 if self
                     .0
@@ -474,6 +503,11 @@ impl Driver for RuntimeDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        self.0
+            .reported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
         Ok(())
     }
 
@@ -496,6 +530,35 @@ impl Driver for RuntimeDriver {
 }
 
 impl RuntimeDriver {
+    /// Journalise une fin d'instance non demandée : code et dernières lignes
+    /// de sa sortie, pour que l'exploitant voie pourquoi elle redémarre.
+    fn report_exit(&self, id: &str, code: Option<i32>) {
+        if self
+            .0
+            .stopped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+            || !self
+                .0
+                .reported
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_string())
+        {
+            return;
+        }
+        let out = std::fs::read(self.0.rt.log_path(id)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&out);
+        let tail: Vec<&str> = text.lines().rev().take(5).collect();
+        let code = code.map_or("inconnu (tué)".to_string(), |c| c.to_string());
+        eprintln!("ruche : instance {id} terminée, code {code}");
+        for l in tail.iter().rev() {
+            let l: String = l.chars().take(200).collect();
+            eprintln!("ruche :   | {l}");
+        }
+    }
+
     async fn forget(&self, id: &str, ns: &NamespacePath) {
         self.0
             .nets

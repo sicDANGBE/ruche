@@ -1,0 +1,13 @@
+api = "ruche/v1"
+kind = "porte"
+name = "web"
+namespace = "bench/app"
+
+[ecoute]
+type = "https"
+hote = "web.bench.test"
+chemin = "/"
+
+[vers]
+service = "web"
+port = 8080

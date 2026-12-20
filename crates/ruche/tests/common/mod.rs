@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use image::{E, TestRegistry, layer};
 
 /// Publie l'image de test : le binaire ruche (statique) en `/probe`, qui
-/// sert HTTP sur 8080. Renvoie la référence épinglée.
-pub fn probe_image(reg: &TestRegistry) -> String {
+/// sert HTTP sur 8080 sous l'utilisateur `user`. Renvoie la référence épinglée.
+pub fn probe_image(reg: &TestRegistry, user: &str) -> String {
     let probe = std::fs::read(bin()).unwrap();
     let l = reg.put_layer(layer(&[
         E::Exec("probe", &probe),
@@ -28,7 +28,7 @@ pub fn probe_image(reg: &TestRegistry) -> String {
     ]));
     let cfg = serde_json::to_vec(&serde_json::json!({
         "architecture": image::arch(), "os": "linux",
-        "config": {"Cmd": ["/probe", "__probe", "http", "8080"], "User": "0"},
+        "config": {"Cmd": ["/probe", "__probe", "http", "8080"], "User": user},
         "rootfs": {"type": "layers", "diff_ids": []}
     }))
     .unwrap();

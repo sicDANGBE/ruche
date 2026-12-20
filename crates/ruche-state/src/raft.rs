@@ -62,7 +62,7 @@ const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const FILE: &str = "raft.redb";
 /// Version de l'encodage des données sur disque.
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 
 /// Réglages du nœud d'état.
 #[derive(Debug, Clone)]

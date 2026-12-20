@@ -60,6 +60,7 @@ fn service(namespace: &str, n: &str, port: u16) -> ServiceSpec {
         },
         env: BTreeMap::new(),
         volumes: BTreeMap::new(),
+        tmpfs: vec![],
         ports: vec![port],
         export: false,
     }

@@ -446,3 +446,32 @@ async fn container_writes_its_encrypted_volume() {
     );
     assert!(vol.join("x").exists());
 }
+
+/// nginx écrit dans `/var/log/nginx/error.log -> /dev/stderr` : rouvrir sa
+/// sortie doit marcher pour un utilisateur non root, malgré Landlock.
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn payload_can_reopen_its_output() {
+    assert!(it());
+    let e = env();
+    let image = ImageConfig {
+        entrypoint: vec!["/probe".into(), "__probe".into()],
+        cmd: vec!["write".into(), "/dev/stderr".into()],
+        user: Some("1000".into()),
+        ..ImageConfig::default()
+    };
+    let cfg = ContainerConfig {
+        id: "reopen".into(),
+        hostname: "reopen".into(),
+        image: &image,
+        env: vec![],
+        cpu: Cpu(500),
+        memory: Memory(128 * MIB),
+        volumes: vec![],
+    };
+    let spec = build_spec(&cfg, e.rootfs.path(), e.range, None).unwrap();
+    assert_eq!(spec.uid, 1000);
+    assert_eq!(e.run("reopen", &spec).await, Some(0), "EACCES ?");
+    let out = std::fs::read(e.rt.log_path("reopen")).unwrap();
+    assert!(out.ends_with(b"x"), "{:?}", String::from_utf8_lossy(&out));
+}

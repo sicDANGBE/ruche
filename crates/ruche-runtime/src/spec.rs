@@ -183,7 +183,7 @@ pub fn build_spec(
     if args.is_empty() {
         return Err(RuntimeError::EmptyCommand(cfg.id.clone()));
     }
-    let (uid, gid, groups) =
+    let (uid, gid, groups, home) =
         resolve_user(rootfs, cfg.image.user.as_deref().unwrap_or("0"), uid_range)?;
 
     let mut env: BTreeMap<String, String> = BTreeMap::new();
@@ -202,7 +202,7 @@ pub fn build_spec(
     if !env.contains_key("HOME") {
         env.insert(
             "HOME".into(),
-            if uid == 0 { "/root".into() } else { "/".into() },
+            home.unwrap_or_else(|| if uid == 0 { "/root".into() } else { "/".into() }),
         );
         order.push("HOME".into());
     }
@@ -256,12 +256,21 @@ pub fn build_spec(
     })
 }
 
+/// Ajoute un tmpfs borné inscriptible (dossier de travail éphémère d'une image).
+pub fn add_tmpfs(spec: &mut ContainerSpec, target: &str) {
+    spec.tmpfs.push(Tmpfs {
+        target: target.to_string(),
+        size: TMPFS_SIZE,
+    });
+    spec.writable_paths.push(target.to_string());
+}
+
 /// Résout `user[:group]` (noms ou nombres) avec `/etc/passwd` et `/etc/group` de l'image.
 fn resolve_user(
     rootfs: &Path,
     spec: &str,
     range: UidRange,
-) -> Result<(u32, u32, Vec<u32>), RuntimeError> {
+) -> Result<(u32, u32, Vec<u32>, Option<String>), RuntimeError> {
     let passwd = std::fs::read_to_string(rootfs.join("etc/passwd")).unwrap_or_default();
     let group = std::fs::read_to_string(rootfs.join("etc/group")).unwrap_or_default();
     let unknown =
@@ -275,23 +284,26 @@ fn resolve_user(
             .map(|l| l.split(':').map(str::to_string).collect::<Vec<_>>())
             .find(|f| f.len() >= 4 && f[0] == name)
     };
-    let (uid, name, default_gid) = match u.parse::<u32>() {
+    // Dossier personnel (6e champ), s'il est absolu.
+    let home_of = |f: &[String]| f.get(5).filter(|h| h.starts_with('/')).cloned();
+    let (uid, name, default_gid, home) = match u.parse::<u32>() {
         Ok(n) => {
             let line = passwd
                 .lines()
-                .map(|l| l.split(':').collect::<Vec<_>>())
+                .map(|l| l.split(':').map(str::to_string).collect::<Vec<_>>())
                 .find(|f| f.len() >= 4 && f[2] == u);
             (
                 n,
-                line.as_ref().map(|f| f[0].to_string()),
-                line.and_then(|f| f[3].parse().ok()),
+                line.as_ref().map(|f| f[0].clone()),
+                line.as_ref().and_then(|f| f[3].parse().ok()),
+                line.as_deref().and_then(home_of),
             )
         }
         Err(_) => {
             let f =
                 entry(&passwd, u).ok_or_else(|| unknown(&format!("{u} absent de /etc/passwd")))?;
             let uid = f[2].parse().map_err(|_| unknown("uid illisible"))?;
-            (uid, Some(u.to_string()), f[3].parse().ok())
+            (uid, Some(u.to_string()), f[3].parse().ok(), home_of(&f))
         }
     };
     let gid = match g {
@@ -321,5 +333,5 @@ fn resolve_user(
             range.len - 1
         )));
     }
-    Ok((uid, gid, groups))
+    Ok((uid, gid, groups, home))
 }

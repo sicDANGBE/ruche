@@ -372,6 +372,8 @@ Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `path
 - [ ] **Étapes 2–4 :** tests verts ; un passage complet des deux plateformes sur une VM neuve ; `summary.md` versionné dans `bench/results/`.
 - [ ] **Étape 5 :** commit `add reproducible k3s vs ruche benchmark`.
 
+**Livré (2026-12-20) :** l'interface a changé pour garder chaque passage dans une VM jetable : `bench/qemu.sh <k3s|ruche> [--runs N --settle S --window S]` sur l'hôte crée la VM, y lance `bench/run.sh <plateforme> --run N --out DIR` (les trois phases d'affilée) et rapatrie `<plateforme>-{platform,services}-<n>.csv` et `<plateforme>-startup.csv` ; `measure sample` et `measure summarize DIR` comme prévu. Les vraies images ont demandé des correctifs dans Ruche : couches en double dédupliquées (ELOOP d'overlay), volume neuf au propriétaire et au mode du dossier de l'image, `HOME` lu dans `/etc/passwd`, sortie rouvrable par la charge utile (règle Landlock sur le journal), champ de service `tmpfs`, fins d'instance journalisées avec la fin de leur sortie, objets rangés en JSON dans le journal Raft (un champ ajouté cassait la relecture postcard). Écarts au protocole : voir `bench/README.md`.
+
 ### Tâche 22 : services du propriétaire et vérification du critère
 
 **Fichiers :** `examples/maison/{namespaces,services,portes,envols,secrets}/*.toml`, `docs/guide-demarrage.md`.

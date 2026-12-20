@@ -21,7 +21,7 @@ async fn server_runs_service_end_to_end() {
     assert!(std::env::var_os("RUCHE_IT").is_some());
     // Image : le binaire ruche (statique) en /probe, servi par un registre local.
     let reg = TestRegistry::start().await;
-    let image_ref = probe_image(&reg);
+    let image_ref = probe_image(&reg, "1000");
     let registry = reg.registry();
     let mirror = format!("{registry}=http://{registry}");
 
@@ -86,7 +86,7 @@ async fn server_runs_service_end_to_end() {
             Ipv4Addr::from(u32::from(addr) & 0xffff_ff00 | 1)
         )
     );
-    // Volume chiffré, inscriptible par le root du conteneur, époque posée.
+    // Volume chiffré, donné à l'utilisateur de l'image (uid 1000), époque posée.
     assert_eq!(get(addr, "/write/data/x").unwrap().0, 200);
     let vol = data.join("volumes/maison_site_web/data");
     assert!(vol.join("x").exists(), "{}", vol.display());

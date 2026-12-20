@@ -1,0 +1,35 @@
+api = "ruche/v1"
+kind = "service"
+name = "n8n"
+namespace = "bench/app"
+ports = [5678]
+# Racine en lecture seule : n8n écrit son cache sous ~/.cache.
+tmpfs = ["/home/node/.cache"]
+
+[image]
+ref = "@N8N@"
+
+[resources]
+cpu = "1"
+memory = "512Mi"
+
+[probe]
+http = "/healthz"
+port = 5678
+# Initialisation lente (initdb, migrations n8n), surtout sans KVM : la
+# sonde ne tue pas l'instance avant 10 min (k3s n'a qu'une readinessProbe).
+start_period = "10m"
+
+[env]
+DB_TYPE = "postgresdb"
+DB_POSTGRESDB_HOST = "postgres"
+DB_POSTGRESDB_DATABASE = "postgres"
+DB_POSTGRESDB_USER = "postgres"
+DB_POSTGRESDB_PASSWORD = { secret = "pg" }
+N8N_DIAGNOSTICS_ENABLED = "false"
+N8N_VERSION_NOTIFICATIONS_ENABLED = "false"
+N8N_TEMPLATES_ENABLED = "false"
+N8N_SECURE_COOKIE = "false"
+
+[volumes.data]
+path = "/home/node/.n8n"

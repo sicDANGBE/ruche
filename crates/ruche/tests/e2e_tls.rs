@@ -68,7 +68,7 @@ async fn web_behind_tls_under_systemd() {
         .await
         .expect("RUCHE_PEBBLE doit désigner le binaire pebble");
     let reg = TestRegistry::start().await;
-    let image_ref = probe_image(&reg);
+    let image_ref = probe_image(&reg, "0");
     let registry = reg.registry();
 
     let fs = ext4();

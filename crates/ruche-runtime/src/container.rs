@@ -119,6 +119,16 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
             .open(instance.join(LOG_FILE)),
         || "journal".into(),
     )?;
+    // La charge utile rouvre parfois sa sortie par /proc/self/fd/1
+    // (nginx : error.log -> /dev/stderr) : le journal lui appartient.
+    ctx(
+        std::os::unix::fs::fchown(
+            &log,
+            Some(spec.uid_range.start + spec.uid),
+            Some(spec.uid_range.start + spec.gid),
+        ),
+        || "propriétaire du journal".into(),
+    )?;
     let exit_file = ctx(
         OpenOptions::new()
             .create(true)
@@ -322,7 +332,7 @@ fn init(
         Ok(Forked::Child) => {
             drop(exit_file);
             let _ = nix::sys::signal::sigprocmask(SigmaskHow::SIG_UNBLOCK, Some(&set), None);
-            if let Err(e) = crate::landlock::restrict(&spec.writable_paths) {
+            if let Err(e) = crate::landlock::restrict(&spec.writable_paths, &log) {
                 die(&report, &e);
             }
             let err = std::process::Command::new(&spec.args[0])

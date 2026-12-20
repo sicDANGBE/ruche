@@ -1,0 +1,18 @@
+[package]
+name = "measure"
+description = "Outil de mesure du banc Ruche / k3s (hors du binaire ruche)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "measure"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

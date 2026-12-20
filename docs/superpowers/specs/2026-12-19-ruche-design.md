@@ -194,7 +194,7 @@ Mises à jour d'API : migration riche par défaut. Les fichiers v1 sont converti
 
 **[À VALIDER]** redb (5.x, MIT OR Apache-2.0) pour le journal et les instantanés, plutôt qu'un fichier en ajout seul : transactions, somme de contrôle et reprise après coupure déjà résolues. Chemin : `/var/lib/ruche/state/`.
 
-**[À VALIDER]** Instantané toutes les 10 000 entrées ou toutes les heures. Encodage : `postcard` (MIT OR Apache-2.0), versionné.
+**[À VALIDER]** Instantané toutes les 10 000 entrées ou toutes les heures. Encodage : `postcard` (MIT OR Apache-2.0), versionné ; les objets eux-mêmes y sont rangés en JSON, pour qu'un champ ajouté avec une valeur par défaut se relise dans un journal écrit par une version antérieure (format 2, 2026-12-20).
 
 ### 5.3 Bus
 
@@ -248,7 +248,7 @@ Runtime maison, avec cgroups v2. GPU via CDI (NVIDIA, AMD, Intel) : hors jalon 1
 - Lancement : le démon relance `ruche __run <instance> <cgroup>`, un processus à un seul fil (donc `fork` sûr), qui place l'instance dans son cgroup, pose la plage d'uid, prépare les montages puis se termine. Le pid 1 du conteneur est l'init de Ruche : il relaie les signaux, ramasse les zombies et écrit le code de sortie dans le dossier de l'instance. Aucun processus résident côté hôte par conteneur (pas de shim).
 - Seccomp : liste de refus (EPERM) sur le trousseau du noyau, BPF, modules, montages, création de namespaces, traçage, horloge ; `clone3` répond ENOSYS pour que les drapeaux de `clone` soient filtrés.
 - Racine : overlay en lecture seule des couches de l'image, chacune montée « idmappée » (`mount_setattr`) pour que l'uid 0 de l'image soit le début de la plage de l'instance sur l'hôte, sans copie ; une couche squelette par instance fournit les points de montage. Noyau ≥ 5.19 requis pour l'overlay sur couches idmappées (vérifié par `ruche check`).
-- Images : formats OCI, client registre maison sur hyper + rustls (ring), sans OpenSSL. Couches décompressées une fois dans un magasin adressé par contenu (`/var/lib/ruche/images/`), système de fichiers racine en overlay **en lecture seule**, `tmpfs` pour `/tmp` et `/run`.
+- Images : formats OCI, client registre maison sur hyper + rustls (ring), sans OpenSSL. Couches décompressées une fois dans un magasin adressé par contenu (`/var/lib/ruche/images/`), système de fichiers racine en overlay **en lecture seule**, `tmpfs` pour `/tmp` et `/run`. Une image qui écrit ailleurs (cache de nginx, par exemple) déclare ses dossiers éphémères dans le service : `tmpfs = ["/var/cache/nginx"]` (64 Mio chacun, comptés dans sa mémoire ; chemin absolu sans `..`, sinon R0212). Un volume neuf reprend le propriétaire et le mode du dossier de l'image à ce chemin (comme Docker ; postgres attend 1777), sinon l'utilisateur de l'image. Le journal de sortie appartient à l'utilisateur du conteneur, pour qu'une image puisse rouvrir `/dev/stdout`. (Ajouté le 2026-12-20, banc T21.)
 
 ---
 

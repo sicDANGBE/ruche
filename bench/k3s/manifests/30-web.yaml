@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: Service
+metadata: { name: web, namespace: bench }
+spec:
+  selector: { app: web }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: web, namespace: bench }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: web } }
+  template:
+    metadata: { labels: { app: web } }
+    spec:
+      containers:
+        - name: web
+          image: "@WEB@"
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 100m, memory: 32Mi }
+            limits: { cpu: 100m, memory: 32Mi }
+          readinessProbe: { httpGet: { path: /, port: 8080 }, periodSeconds: 10 }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: web, namespace: bench }
+spec:
+  tls: [{ hosts: [web.bench.test], secretName: web-tls }]
+  rules:
+    - host: web.bench.test
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 8080 } } } }

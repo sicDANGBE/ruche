@@ -197,3 +197,90 @@ fn seccomp_filter_denies_dangerous_syscalls() {
     let prog = seccomp::build_filter().unwrap();
     assert!(!prog.is_empty());
 }
+
+#[test]
+fn duplicate_layers_keep_topmost() {
+    use ruche_runtime::rootfs::unique_layers;
+    use std::path::PathBuf;
+    let p = |s: &str| PathBuf::from(s);
+    assert_eq!(
+        unique_layers(&[
+            p("/l/c"),
+            p("/l/empty"),
+            p("/l/b"),
+            p("/l/empty"),
+            p("/l/a")
+        ]),
+        vec![p("/l/c"), p("/l/empty"), p("/l/b"), p("/l/a")]
+    );
+}
+
+#[test]
+fn add_tmpfs_is_bounded_and_writable() {
+    let r = rootfs();
+    let mut s = build_spec(&config(&image()), r.path(), range(), None).unwrap();
+    ruche_runtime::spec::add_tmpfs(&mut s, "/var/cache/nginx");
+    let t = s
+        .tmpfs
+        .iter()
+        .find(|t| t.target == "/var/cache/nginx")
+        .unwrap();
+    assert_eq!(t.size, 64 * 1024 * 1024);
+    assert!(s.writable_paths.iter().any(|p| p == "/var/cache/nginx"));
+}
+
+#[test]
+fn image_dir_owner_takes_topmost_layer_and_refuses_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let top = tempfile::tempdir().unwrap();
+    let bottom = tempfile::tempdir().unwrap();
+    let d = bottom.path().join("var/lib/postgresql/data");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let layers = vec![top.path().to_path_buf(), bottom.path().to_path_buf()];
+    let (uid, gid, mode) =
+        ruche_runtime::rootfs::image_dir_owner(&layers, "/var/lib/postgresql/data").unwrap();
+    let me = std::fs::metadata(bottom.path()).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!((uid, gid, mode), (me.uid(), me.gid(), 0o1777));
+
+    // La couche du haut gagne.
+    let t = top.path().join("var/lib/postgresql/data");
+    std::fs::create_dir_all(&t).unwrap();
+    std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o750)).unwrap();
+    assert_eq!(
+        ruche_runtime::rootfs::image_dir_owner(&layers, "/var/lib/postgresql/data")
+            .unwrap()
+            .2,
+        0o750
+    );
+
+    // Absent, ou lien symbolique dans le chemin : rien.
+    assert!(ruche_runtime::rootfs::image_dir_owner(&layers, "/nope").is_none());
+    symlink("/etc", top.path().join("lien")).unwrap();
+    assert!(ruche_runtime::rootfs::image_dir_owner(&layers, "/lien").is_none());
+    assert!(ruche_runtime::rootfs::image_dir_owner(&layers, "/lien/x").is_none());
+    assert!(ruche_runtime::rootfs::image_dir_owner(&layers, "/var/../etc").is_none());
+}
+
+/// Comme Docker : HOME vient de /etc/passwd (n8n écrit dans ~/.n8n).
+#[test]
+fn home_comes_from_passwd() {
+    let r = rootfs();
+    let s = build_spec(&config(&image()), r.path(), range(), None).unwrap();
+    assert!(
+        s.env.contains(&"HOME=/var/lib/postgresql".to_string()),
+        "{:?}",
+        s.env
+    );
+
+    let mut img = image();
+    img.user = Some("4242".into());
+    let s = build_spec(&config(&img), r.path(), range(), None).unwrap();
+    assert!(s.env.contains(&"HOME=/".to_string()), "{:?}", s.env);
+
+    let mut img = image();
+    img.env.push("HOME=/ailleurs".into());
+    let s = build_spec(&config(&img), r.path(), range(), None).unwrap();
+    assert!(s.env.contains(&"HOME=/ailleurs".to_string()), "{:?}", s.env);
+}

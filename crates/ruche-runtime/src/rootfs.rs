@@ -135,6 +135,54 @@ fn mkdir_all(p: &Path, mode: u32) -> Result<(), RuntimeError> {
         .map_err(|e| RuntimeError::io(p, e))
 }
 
+/// Couches sans doublon, la plus haute gardée. Une image peut répéter une
+/// couche (souvent la couche vide) ; overlayfs refuse alors le montage
+/// (ELOOP, couches qui se chevauchent). Garder l'occurrence la plus haute ne
+/// change pas le résultat : une couche identique plus bas n'apporte rien.
+pub fn unique_layers(lower_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    lower_dirs
+        .iter()
+        .filter(|p| seen.insert(p.as_path()))
+        .cloned()
+        .collect()
+}
+
+/// Propriétaire et mode (`uid`, `gid`, bits 0o1777) du dossier `path` dans
+/// l'image, couche la plus haute d'abord. `None` si absent, si ce n'est pas un
+/// dossier, ou si un composant est un lien symbolique ou `..` (jamais suivi :
+/// les couches viennent d'un registre).
+pub fn image_dir_owner(lower_dirs: &[PathBuf], path: &str) -> Option<(u32, u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    if parts.is_empty() || parts.iter().any(|c| *c == ".." || *c == ".") {
+        return None;
+    }
+    for layer in lower_dirs {
+        let mut p = layer.clone();
+        let mut found = true;
+        for c in &parts {
+            p.push(c);
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.is_dir() => {}
+                _ => {
+                    found = false;
+                    break;
+                }
+            }
+        }
+        if found {
+            let m = fs::symlink_metadata(&p).ok()?;
+            return Some((m.uid(), m.gid(), m.mode() & 0o1777));
+        }
+        // Absent ici : couche suivante. Un fichier ou un lien masque la suite.
+        if fs::symlink_metadata(&p).is_ok() {
+            return None;
+        }
+    }
+    None
+}
+
 /// Monte la racine de l'instance dans `dir/rootfs` et la renvoie.
 ///
 /// `lower_dirs` : couches de l'image, du haut vers le bas ; `mountpoints` :
@@ -175,7 +223,7 @@ pub fn mount_rootfs(
 
     let (holder, userns) = UsernsHolder::spawn(helper, range)?;
     let mut lowers = vec![skel.display().to_string()];
-    for (i, layer) in lower_dirs.iter().enumerate() {
+    for (i, layer) in unique_layers(lower_dirs).iter().enumerate() {
         let target = layers.join(i.to_string());
         mkdir_all(&target, 0o711)?;
         let tree = rustix::fs::CWD;

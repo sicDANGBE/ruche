@@ -1,0 +1,92 @@
+#!/bin/sh
+# Passages du banc dans des VM neuves sous QEMU, depuis la machine hôte :
+# une VM jetable par passage, créée depuis l'image cloud et cloud-init.yaml.
+#
+# Usage : bench/qemu.sh <k3s|ruche> [--runs N] [--settle S] [--window S]
+# Variables : RUCHE_BENCH_IMAGE (image cloud qcow2 ; Debian 13 « genericcloud »
+#   recommandée, défaut /root/vm/noble.img), RUCHE_BENCH_DIR (travail, défaut
+#   /root/bench-vm), RUCHE_BENCH_CA (autorité à ajouter dans la VM, si le
+#   réseau passe par un proxy qui intercepte TLS), RUCHE_BENCH_KEEP=1 (garder
+#   la dernière VM allumée).
+# Résultats : bench/results/<date>/.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+PLAT=${1:-}
+case "$PLAT" in k3s|ruche) shift ;; *) sed -n '2,11p' "$0"; exit 2 ;; esac
+RUNS=5; SETTLE=300; WINDOW=600
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --runs) RUNS=$2; shift 2 ;;
+    --settle) SETTLE=$2; shift 2 ;;
+    --window) WINDOW=$2; shift 2 ;;
+    *) echo "option inconnue : $1" >&2; exit 2 ;;
+  esac
+done
+IMAGE=${RUCHE_BENCH_IMAGE:-/root/vm/noble.img}
+WORK=${RUCHE_BENCH_DIR:-/root/bench-vm}
+OUT=$ROOT/bench/results/$(date +%Y-%m-%d)
+PORT=2223
+TARGET=x86_64-unknown-linux-musl
+KEY=$WORK/id_ed25519
+mkdir -p "$WORK" "$OUT"
+[ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -f "$KEY"
+
+ssh_vm() {
+  ssh -q -i "$KEY" -p "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=5 -o ServerAliveInterval=30 root@127.0.0.1 "$@"
+}
+
+cargo build -q --release --target $TARGET -p ruche -p measure --manifest-path "$ROOT/Cargo.toml"
+
+run=1
+while [ "$run" -le "$RUNS" ]; do
+  echo "== $PLAT, passage $run/$RUNS"
+  rm -f "$WORK/disk.qcow2"
+  qemu-img create -q -f qcow2 -b "$IMAGE" -F qcow2 "$WORK/disk.qcow2" 20G
+  sed "s|@SSH_KEY@|$(cat "$KEY.pub")|" "$ROOT/bench/cloud-init.yaml" > "$WORK/user-data"
+  printf 'instance-id: banc-%s-%s\nlocal-hostname: banc\n' "$PLAT" "$run" > "$WORK/meta-data"
+  genisoimage -quiet -output "$WORK/seed.iso" -volid cidata -joliet -rock "$WORK/user-data" "$WORK/meta-data"
+  ACCEL="-accel tcg,thread=multi -cpu max"
+  [ -w /dev/kvm ] && ACCEL="-accel kvm -cpu host"
+  # shellcheck disable=SC2086
+  qemu-system-x86_64 $ACCEL -smp 2 -m 4096 -display none -daemonize -pidfile "$WORK/qemu.pid" \
+    -serial "file:$WORK/console.log" \
+    -drive "file=$WORK/disk.qcow2,if=virtio" -drive "file=$WORK/seed.iso,media=cdrom" \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n0
+  i=0
+  until ssh_vm 'cloud-init status --wait >/dev/null 2>&1; true' 2>/dev/null; do
+    i=$((i + 1)); [ $i -gt 120 ] && { echo "VM injoignable, voir $WORK/console.log"; exit 1; }
+    sleep 5
+  done
+  if [ -n "${RUCHE_BENCH_CA:-}" ]; then
+    ssh_vm 'cat > /usr/local/share/ca-certificates/banc.crt && update-ca-certificates >/dev/null' < "$RUCHE_BENCH_CA"
+  fi
+  tar -C "$ROOT" -c bench/lib.sh bench/run.sh bench/k3s bench/ruche bench/services \
+    | ssh_vm 'mkdir -p /opt && tar -x -C /opt'
+  ssh_vm 'install -m 0644 /dev/stdin /opt/bench/ruche.service' < "$ROOT/packaging/ruche.service"
+  ssh_vm 'install -m 0755 /dev/stdin /usr/local/bin/ruche' < "$ROOT/target/$TARGET/release/ruche"
+  ssh_vm 'install -m 0755 /dev/stdin /usr/local/bin/measure' < "$ROOT/target/$TARGET/release/measure"
+  ssh_vm "sh /opt/bench/run.sh $PLAT --run $run --settle $SETTLE --window $WINDOW --out /root/results" \
+    2>&1 | tee -a "$OUT/$PLAT-run-$run.log"
+  tmp=$(mktemp -d)
+  ssh_vm 'tar -C /root/results -c .' | tar -x -C "$tmp"
+  for f in "$tmp"/*; do
+    case "$f" in
+      *-startup.csv)
+        dst="$OUT/$(basename "$f")"
+        [ -f "$dst" ] || head -n 1 "$f" > "$dst"
+        tail -n +2 "$f" >> "$dst" ;;
+      *) cp "$f" "$OUT/" ;;
+    esac
+  done
+  rm -rf "$tmp"
+  # RUCHE_BENCH_KEEP=1 : la dernière VM reste allumée pour enquêter (ssh -p 2223).
+  if [ "${RUCHE_BENCH_KEEP:-0}" = 1 ] && [ "$run" -eq "$RUNS" ]; then
+    echo "VM gardée : ssh -i $KEY -p $PORT root@127.0.0.1"
+  else
+    kill "$(cat "$WORK/qemu.pid")" 2>/dev/null || true
+  fi
+  sleep 2
+  run=$((run + 1))
+done
+echo "résultats : $OUT (puis : measure summarize $OUT)"

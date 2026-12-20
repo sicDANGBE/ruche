@@ -245,3 +245,28 @@ fn collects_all_errors() {
 fn no_migrations_yet() {
     assert!(ruche_config::migrations().is_empty());
 }
+
+fn service_top(top: &str) -> String {
+    service(PROBE).replacen("\n[image]", &format!("{top}\n\n[image]"), 1)
+}
+
+#[test]
+fn tmpfs_paths_are_parsed() {
+    let l = load_str(&service_top(
+        "tmpfs = [\"/var/cache/nginx\", \"/var/log/nginx\"]",
+    ))
+    .unwrap();
+    let Object::Service(s) = &l.object else {
+        panic!()
+    };
+    assert_eq!(s.tmpfs, vec!["/var/cache/nginx", "/var/log/nginx"]);
+    assert!(!s.is_stateful());
+}
+
+#[test]
+fn tmpfs_path_must_be_absolute_and_not_root() {
+    for bad in ["\"cache\"", "\"/\"", "\"/a/../b\""] {
+        let d = load_str(&service_top(&format!("tmpfs = [{bad}]"))).unwrap_err();
+        assert_eq!(codes(&d), vec!["R0212"], "{bad}");
+    }
+}
