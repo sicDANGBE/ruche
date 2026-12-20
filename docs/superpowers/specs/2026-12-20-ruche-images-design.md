@@ -42,7 +42,7 @@ Le standard OCI prévoit déjà de quoi accrocher des métadonnées à une image
 
 ## 3. Le profil Ruche (règles d'une image durcie)
 
-Chaque règle est vérifiée par `ruche image check <réf>` et par le démon au moment du tirage. Le code d'erreur est indicatif (famille R09xx, libre à ce jour).
+Chaque règle est vérifiée par `ruche image check <réf>` et par le démon au moment du tirage. Le code d'erreur est indicatif (famille R08xx, libre à ce jour).
 
 | # | Règle | Pourquoi | Corrigé automatiquement par `harden` ? |
 |---|---|---|---|
