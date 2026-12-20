@@ -10,6 +10,7 @@ Questions posées par le propriétaire le 2026-12-20 :
 1. Comment construit-on une image, et comment faire passer facilement du code dans une image ?
 2. Comment proposer des images « socles » (alpine, nginx, traefik, node, python, java, php…) ?
 3. Peut-on améliorer la sécurité des images Docker ? Faut-il un protocole complet propre à Ruche, avec double compatibilité, ou bien reconstruire automatiquement une image Ruche depuis un `Dockerfile` ?
+4. Comment déboguer sans aucun impact sur l'application, avec des outils téléchargés dans un bac à sable, ou un conteneur de débogage rattaché qui a les mêmes propriétés réseau ? Et comment régler les secrets et le rootless, qui posent problème avec Docker ?
 
 ---
 
@@ -20,6 +21,8 @@ Questions posées par le propriétaire le 2026-12-20 :
 - **Oui à la reconstruction automatique depuis un `Dockerfile`** : `ruche build` lit le `Dockerfile`, exécute ses étapes dans le bac à sable du runtime Ruche, puis applique le durcissement automatiquement sur l'image finale. Pour une image déjà construite ailleurs, `ruche harden` applique le même durcissement sans reconstruire.
 - **Sans `Dockerfile`** : `ruche build ./mon-code` détecte le langage (node, python, java, php, go, site statique) et assemble l'image à partir d'un socle Ruche.
 - **Java et PHP : oui**, comme toute image OCI. Détails au §6.
+- **Débogage** : `ruche debug` rattache un conteneur éphémère qui partage le réseau et la vue des processus de l'instance, mais garde sa propre racine, son propre cgroup et son bac à sable pour tout ce qu'il télécharge. L'application n'est ni modifiée ni redémarrée (§9).
+- **Secrets et rootless** : récapitulés au §10, avec une proposition nouvelle (secrets en fichiers plutôt qu'en variables).
 
 ---
 
@@ -197,20 +200,116 @@ ruche deploy ./mon-code --service web
 
 ---
 
-## 9. Découpage proposé
+## 9. Débogage sans impact sur l'application
+
+Demande du propriétaire (2026-12-20) : pouvoir ajouter des outils de débogage sans aucun impact sur l'application ; si on télécharge des outils, que ce soit dans un bac à sable ; ou bien rattacher un conteneur de débogage qui a les mêmes propriétés réseau.
+
+Avec Docker, on a deux mauvaises options : mettre les outils dans l'image (elle grossit et l'attaquant en profite aussi), ou faire `docker exec` puis `apt install` dans le conteneur en marche (on modifie l'application en production). Ruche propose un troisième chemin : **un conteneur de débogage éphémère, rattaché à côté de l'instance, jamais dedans**.
+
+### 9.1 Principe
+
+```
+ruche debug web            # ouvre un shell à côté de l'instance du service « web »
+ruche debug web --outils ruche/debug-reseau --ttl 20m
+```
+
+Le conteneur de débogage :
+
+- **partage** avec l'instance ciblée le namespace réseau (même IP, mêmes ports, mêmes règles de sortie, il voit le même trafic) et le namespace des processus (il voit les processus de l'application avec `ps`, `top`) ;
+- **ne partage pas** son système de fichiers : il a sa propre racine, construite depuis une image d'outils (§9.3), avec une couche inscriptible en tmpfs qui disparaît à la fin ;
+- voit la racine de l'application **en lecture seule** sous `/cible` (couches de l'image, plus les volumes en lecture seule), pour lire une configuration ou un journal sans pouvoir rien modifier (en mode `observer`, seuls les fichiers lisibles par tous sont lisibles, car le conteneur n'a pas les uid de l'application ; le mode `tracer` lit tout) ;
+- tourne dans **son propre cgroup**, avec ses propres plafonds CPU et mémoire (par défaut 0,25 CPU et 128 Mio, poids CPU minimal). S'il consomme trop, c'est lui qui est tué, jamais l'application : sa mémoire n'est pas comptée dans celle du service ;
+- garde toutes les protections d'exécution (seccomp, Landlock, `no_new_privs`, aucune capacité) ;
+- a une **durée de vie limitée** (30 min par défaut, `--ttl`), puis il est détruit avec tout ce qu'il contient ;
+- est **journalisé dans l'audit** : qui, quelle instance, quel mode, quelles images d'outils, début et fin.
+
+L'application n'est ni redémarrée, ni modifiée, et son image ne change pas.
+
+### 9.2 Deux modes
+
+| | `observer` (défaut) | `tracer` |
+|---|---|---|
+| User namespace | Le sien, avec une plage d'uid distincte de celle de l'application | Celui de l'application |
+| Voir les processus, leurs commandes, leur consommation | Oui | Oui |
+| Lire la mémoire d'un processus, `strace`, `gdb`, profileur | Non (le noyau le refuse : autre propriétaire) | Oui |
+| Lire l'environnement des processus (donc les secrets passés en variables) | Non | **Oui** : averti à l'ouverture |
+| Droit requis | `debug` sur le namespace | `debug-tracer`, réservé à l'admin projet par défaut |
+
+Le mode `observer` suffit pour la plupart des diagnostics (réseau, DNS, fichiers, charge). Le mode `tracer` existe parce qu'il faut parfois un `strace` en production, mais il voit forcément ce que voit l'application, secrets compris : c'est donc un droit séparé.
+
+Le noyau permet ce montage sans privilège dans le conteneur : c'est le démon (root sur l'hôte) qui fait entrer le conteneur de débogage dans les namespaces réseau et processus de l'instance, au moment de le créer.
+
+### 9.3 Les outils et leur téléchargement
+
+Les outils arrivent sous forme d'**images d'outils** OCI, tirées par le démon, vérifiées par empreinte et soumises aux mêmes règles de registre que les autres images. Rien n'est installé dans l'application.
+
+- Images proposées : `ruche/debug` (shell, `ps`, `top`, `curl`, `dig`, `nc`, `ss`), `ruche/debug-reseau`, `ruche/debug-trace` (`strace`, `gdb`, `perf`), plus les outils propres à un langage (`jcmd`/`jstack` pour Java, `py-spy` pour Python). On peut empiler plusieurs images d'outils avec `--outils`.
+- **Télécharger autre chose pendant la session** (`apk add`, `pip install`, un binaire) : les fichiers vont dans la couche tmpfs du conteneur de débogage, donc dans son bac à sable, et disparaissent à la fin. Ils ne touchent jamais la racine de l'application.
+- **Le piège du réseau partagé** : si le conteneur de débogage partage le réseau de l'application, lui ouvrir l'accès à un dépôt de paquets l'ouvrirait aussi à l'application. Ruche ne le fait donc pas. Deux solutions :
+  - les outils sont tirés par le démon (images d'outils), pas depuis le réseau de l'application ;
+  - ou bien on utilise le mode réseau **jumeau** (§9.4), qui a sa propre sortie.
+
+### 9.4 Réseau partagé ou réseau jumeau
+
+- `--net partage` (défaut) : même namespace réseau que l'instance. Utile pour voir exactement ce que voit l'application (`ss`, connexions ouvertes, résolution DNS, accès aux services voisins avec ses droits).
+- `--net jumeau` : un namespace réseau neuf, avec une autre adresse sur le même réseau du namespace Ruche, et **les mêmes règles** (mêmes `envol`, mêmes droits d'accès aux autres services). On peut y ajouter une sortie temporaire vers les dépôts de paquets, qui ne concerne que le jumeau. Utile pour tester « est-ce que mon service a le droit de joindre la base ? » sans toucher aux sockets de l'application.
+
+### 9.5 Capture du trafic sans privilège
+
+`tcpdump` dans le conteneur demanderait la capacité `CAP_NET_RAW`, refusée. À la place, `ruche debug web --capture` fait capturer le trafic par le démon, côté hôte, sur l'interface virtuelle de l'instance, et envoie un fichier pcap (lisible avec Wireshark) au poste de l'utilisateur. Aucun privilège n'est donné au conteneur, et l'application ne voit rien. Le contenu chiffré (TLS) reste chiffré.
+
+### 9.6 Ce qui n'est pas possible
+
+- Modifier l'application en marche depuis le débogage : volontairement impossible (`/cible` est en lecture seule). Pour corriger, on déploie une nouvelle version.
+- Déboguer une instance arrêtée : on lance alors `ruche debug web --copie`, qui démarre une instance de débogage à partir de la même image et de la même configuration, sans trafic entrant, et sans les secrets sauf demande explicite (droit `debug-tracer`).
+
+**[À VALIDER]** Modes, droits, limites par défaut, et images d'outils proposées.
+
+---
+
+## 10. Secrets et rootless : ce que la proposition garantit
+
+Le propriétaire cite les secrets et le rootless comme ses principales difficultés avec Docker. Récapitulatif, en distinguant ce que le jalon 1 fait déjà et ce que ce document ajoute.
+
+### 10.1 Secrets
+
+Déjà dans le jalon 1 (conception principale, §8.1) : secrets chiffrés au repos par namespace, jamais envoyés à un nœud qui ne fait pas tourner le service, déchiffrés seulement au démarrage du conteneur, valeurs jamais écrites dans l'audit.
+
+Ajouté ici :
+
+- **Jamais de secret dans une image** : la règle P10 détecte les clés, jetons et fichiers `.env` dans les couches et bloque l'admission en niveau `durci`.
+- **Secrets de construction** : `RUN --mount=type=secret,id=npm` dans un `Dockerfile` (jeton de dépôt privé, par exemple) est pris en charge par `ruche build`. Le secret est monté en tmpfs le temps de l'étape et n'apparaît dans aucune couche ni dans l'historique de l'image.
+- **[À VALIDER] Secrets en fichiers plutôt qu'en variables** : au jalon 1, un secret est passé en variable d'environnement. Une variable fuit facilement : elle est héritée par tous les processus enfants, lisible dans `/proc/<pid>/environ`, et souvent imprimée dans les journaux d'erreur. Proposition : permettre `fichier = "/run/secrets/db"` (tmpfs, lisible seulement par l'utilisateur du conteneur, mode 0400), et le recommander par défaut pour les nouvelles configurations. La variable reste possible pour les images qui ne savent lire que l'environnement (beaucoup d'images officielles acceptent déjà `*_FILE`, par exemple `POSTGRES_PASSWORD_FILE`).
+- **Débogage** : le mode `observer` ne voit pas les secrets ; le mode `tracer` les voit et demande un droit séparé (§9.2).
+
+### 10.2 Rootless
+
+Déjà dans le jalon 1 : chaque conteneur a son propre user namespace ; root dans le conteneur correspond à un uid sans droit sur l'hôte, avec une plage d'uid différente par namespace Ruche ; setuid retiré à l'extraction ; aucune capacité ; racine en lecture seule.
+
+Ajouté ici :
+
+- **Utilisateur non root aussi dans le conteneur** (règle P1) : deux barrières au lieu d'une. Même si l'application est compromise, l'attaquant n'est pas root dans le conteneur, et même s'il le devenait, il ne serait rien sur l'hôte.
+- **Construction sans root et sans démon** : `ruche build` exécute les étapes `RUN` dans un user namespace. Il n'y a pas d'équivalent du socket Docker, qui donne aujourd'hui l'équivalent de root sur l'hôte à quiconque peut l'atteindre.
+- **Débogage sans privilège** : le conteneur de débogage n'a aucune capacité, et la capture réseau est faite par le démon (§9.5).
+- Reste hors périmètre (conception principale, §8.2.5) : le démon `ruche` lui-même tourne en root, car il crée les ponts réseau, les cgroups et les montages.
+
+---
+
+## 11. Découpage proposé
 
 | Jalon | Contenu |
 |---|---|
 | Images A | `ruche image check` (profil §3), niveaux d'admission (§4), `ruche harden` sans `--minimal`, SBOM, signature Ed25519 |
 | Images B | `ruche build` avec `Dockerfile` (§7.1), registre intégré (§7.5), `ruche deploy` |
 | Images C | Socles option 1 (§5.2), `ruche build` sans `Dockerfile` (§7.2) |
+| Débogage | `ruche debug` modes `observer` et `tracer`, images d'outils, réseau partagé et jumeau, capture côté hôte, secrets en fichiers. Indépendant des jalons images : peut passer en premier |
 | Images D | Assembleur de socles maison (option 2), `--minimal`, scan intégré |
 
 Chaque jalon a son propre plan détaillé, à valider avant tout code.
 
 ---
 
-## 10. Décisions demandées au propriétaire
+## 12. Décisions demandées au propriétaire
 
 1. Pas de format maison : OCI + profil Ruche + attestations (§2).
 2. Règles du profil et niveaux d'admission, défaut `durci` (§3, §4).
@@ -218,7 +317,9 @@ Chaque jalon a son propre plan détaillé, à valider avant tout code.
 4. Publication d'un catalogue de socles malgré les obligations GPL sur leur contenu, ou seulement des recettes que chacun construit chez soi (§5.2, **[LICENCE ?]**).
 5. Construction par défaut hors des nœuds (poste ou CI) (§7.4).
 6. Registre intégré livré avec `ruche build` (§7.5).
-7. Ordre des jalons (§9).
+7. Ordre des jalons (§11).
+8. Débogage éphémère : modes, droits et limites par défaut (§9).
+9. Secrets passés en fichiers et recommandés par défaut (§10.1).
 
 ## Sources consultées (2026-12-20)
 
