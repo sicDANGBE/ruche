@@ -98,10 +98,14 @@ pub struct ServerOptions {
     pub edge: crate::edge::EdgeOptions,
 }
 
-fn identity(uid: u32, _gid: u32) -> Identity {
-    if uid == 0 {
+/// Identité d'un appelant de la socket locale. Sont administrateurs de la
+/// plateforme root et l'uid qui fait tourner le démon : la socket est en
+/// 0600 à son nom, seuls ces deux-là peuvent s'y connecter, et ils lisent
+/// déjà le dossier de données. En production le démon tourne en root.
+fn identity(uid: u32, own_uid: u32) -> Identity {
+    if uid == 0 || uid == own_uid {
         Identity {
-            name: "uid:0".into(),
+            name: format!("uid:{uid}"),
             roles: vec![RoleBinding {
                 role: Role::PlatformAdmin,
                 scope: PLATFORM.parse().expect("nom valide"),
@@ -173,7 +177,10 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         state: state.clone(),
         audit: audit_log.clone(),
         sealer: keyring.clone(),
-        resolve: Arc::new(identity),
+        resolve: {
+            let own = nix::unistd::geteuid().as_raw();
+            Arc::new(move |uid, _gid| identity(uid, own))
+        },
         validate: Arc::new(crate::routes::check),
     };
     let api = tokio::spawn(serve(listener, ctx));
@@ -205,4 +212,24 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_and_daemon_owner_are_platform_admins_others_are_not() {
+        for (uid, own, admin) in [
+            (0, 0, true),
+            (0, 1001, true),
+            (1001, 1001, true),
+            (1002, 1001, false),
+            (1001, 0, false),
+        ] {
+            let id = identity(uid, own);
+            assert_eq!(id.name, format!("uid:{uid}"));
+            assert_eq!(!id.roles.is_empty(), admin, "uid {uid}, démon {own}");
+        }
+    }
 }
