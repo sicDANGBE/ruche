@@ -29,13 +29,16 @@ rapports tiennent sur chaque passage, pas seulement en médiane.
 - Le CPU de Ruche au repos est celui de la VM nue (9 m) ; k3s ajoute ≈ 80 m en
   continu (API, contrôleurs, sondes).
 - **Point faible : le redémarrage.** Après un arrêt complet, Ruche met 55 s
-  (39 à 83 s selon le passage) contre 26 s pour k3s. Le temps de Ruche comprend
-  le déverrouillage (2 parts), puis le démarrage des trois conteneurs.
-  Hypothèse, non vérifiée : n8n démarre avant que PostgreSQL accepte les
-  connexions, s'arrête, et Ruche le relance avec un délai qui double
-  (1, 2, 4, 8, 16 s…), d'où l'écart entre passages. À confirmer avec les
-  journaux des passages, puis à corriger (dépendance de démarrage ou délai
-  remis à zéro plus tôt).
+  (35 à 79 s selon le passage) contre 26 s pour k3s. Cause trouvée dans les
+  journaux puis reproduite en VM : une instance qui reprend l'IP de la
+  précédente recevait une nouvelle adresse MAC, et le cache ARP de l'hôte et
+  des autres conteneurs visait encore l'ancienne pendant 5 à 30 s. PostgreSQL
+  acceptait les connexions en 2 s mais restait injoignable 10 à 50 s ; n8n
+  abandonnait faute de base et Ruche le relançait avec un délai qui double
+  (2, 4, 8 s), d'où l'écart entre passages. Corrigé en 85a2dc5 : la MAC est
+  tirée de l'IP (test VM `replaced_instance_is_reachable_at_once…`). Dans une
+  VM sans KVM, PostgreSQL est désormais prêt au premier contrôle de sa sonde.
+  Temps de redémarrage à remesurer avec KVM.
 - Premier passage, sans KVM (`bench/results/2026-12-20/`) : mêmes conclusions
   pour la RAM, mais CPU et temps gonflés par l'émulation ; k3s n'y revenait
   pas après un arrêt complet.
@@ -53,4 +56,6 @@ rapports tiennent sur chaque passage, pas seulement en médiane.
 
 ## Reste à faire
 
-- Expliquer et réduire le temps de redémarrage de Ruche (voir Lecture).
+- Remesurer le redémarrage avec KVM après 85a2dc5.
+- Journaliser la raison quand une instance est remplacée parce que sa sonde
+  échoue (aujourd'hui seul « 0 prête(s) » apparaît).
