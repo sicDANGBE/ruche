@@ -51,7 +51,8 @@ measure_phase platform
 
 log "déploiement des services"
 services_deploy
-wait_until 2400 services_ready
+# Premier tirage des images compris (k3s met jusqu'à 45 min sans KVM pour n8n).
+wait_until 5400 services_ready
 platform_quiesce
 measure_phase services
 

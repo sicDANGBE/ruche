@@ -39,6 +39,7 @@ ssh_vm() {
 cargo build -q --release --target $TARGET -p ruche -p measure --manifest-path "$ROOT/Cargo.toml"
 
 run=1
+failed=0
 while [ "$run" -le "$RUNS" ]; do
   echo "== $PLAT, passage $run/$RUNS"
   rm -f "$WORK/disk.qcow2"
@@ -66,8 +67,16 @@ while [ "$run" -le "$RUNS" ]; do
   ssh_vm 'install -m 0644 /dev/stdin /opt/bench/ruche.service' < "$ROOT/packaging/ruche.service"
   ssh_vm 'install -m 0755 /dev/stdin /usr/local/bin/ruche' < "$ROOT/target/$TARGET/release/ruche"
   ssh_vm 'install -m 0755 /dev/stdin /usr/local/bin/measure' < "$ROOT/target/$TARGET/release/measure"
-  ssh_vm "sh /opt/bench/run.sh $PLAT --run $run --settle $SETTLE --window $WINDOW --out /root/results" \
-    2>&1 | tee -a "$OUT/$PLAT-run-$run.log"
+  # Détaché de la session ssh : une coupure côté hôte n'interrompt pas le passage.
+  ssh_vm "mkdir -p /root/results; nohup sh -c 'sh /opt/bench/run.sh $PLAT --run $run --settle $SETTLE --window $WINDOW --out /root/results > /root/results/$PLAT-run-$run.log 2>&1; echo \$? > /root/run-status' >/dev/null 2>&1 &"
+  last=""
+  until ssh_vm 'test -f /root/run-status' 2>/dev/null; do
+    sleep 30
+    l=$(ssh_vm "grep 'banc :' /root/results/$PLAT-run-$run.log | tail -n 1" 2>/dev/null || true)
+    [ "$l" = "$last" ] || { echo "$l"; last=$l; }
+  done
+  status=$(ssh_vm 'cat /root/run-status' 2>/dev/null || echo 255)
+  [ "$status" = 0 ] || { echo "passage $run : ÉCHEC (code $status)"; failed=$((failed + 1)); }
   tmp=$(mktemp -d)
   ssh_vm 'tar -C /root/results -c .' | tar -x -C "$tmp"
   for f in "$tmp"/*; do
@@ -90,3 +99,4 @@ while [ "$run" -le "$RUNS" ]; do
   run=$((run + 1))
 done
 echo "résultats : $OUT (puis : measure summarize $OUT)"
+[ "$failed" -eq 0 ] || { echo "$failed passage(s) en échec" >&2; exit 1; }

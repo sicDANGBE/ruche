@@ -199,3 +199,32 @@ fn audit_verify_reports_entries() {
         .success();
     assert!(String::from_utf8_lossy(&out.get_output().stdout).contains("1 entrée"));
 }
+
+/// Les services du propriétaire (exemple livré) se valident sans diagnostic.
+#[test]
+fn owner_examples_validate() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/maison");
+    let out = Command::cargo_bin("ruche")
+        .unwrap()
+        .args(["apply", "--dry-run", "-f"])
+        .arg(&dir)
+        .assert()
+        .success();
+    let o = out.get_output();
+    assert!(
+        o.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    for k in [
+        "service/maison/automatisation/postgres",
+        "service/maison/automatisation/n8n",
+        "service/maison/site/web",
+        "porte/maison/automatisation/n8n",
+        "porte/maison/site/web",
+        "envol/maison/automatisation/api-externes",
+    ] {
+        assert!(stdout.contains(&format!("✓ {k} valide")), "{k} : {stdout}");
+    }
+}

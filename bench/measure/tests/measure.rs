@@ -199,3 +199,12 @@ fn bare_vm_is_reported_but_not_judged() {
     assert!(!verdicts.contains("| vm |"), "{md}");
     assert!(md.contains("Critère atteint"), "{md}");
 }
+
+/// Les remarques du passage (`notes.md`) sont reprises en tête du résumé.
+#[test]
+fn notes_are_included() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("notes.md"), "Sans KVM.\n").unwrap();
+    let md = summarize(d.path()).unwrap();
+    assert!(md.contains("## Conditions\n\nSans KVM."), "{md}");
+}

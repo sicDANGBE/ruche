@@ -276,6 +276,9 @@ pub fn summarize(dir: &Path) -> std::io::Result<String> {
         md,
         "Surcoût de la plateforme = VM entière − cgroups des services. Médiane des passages ; écart = max − min. Phase `vm` : VM nue avant installation (système seul), pour référence.\n"
     );
+    if let Ok(notes) = std::fs::read_to_string(dir.join("notes.md")) {
+        let _ = writeln!(md, "## Conditions\n\n{}\n", notes.trim());
+    }
     let _ = writeln!(md, "## RAM (Mio)\n");
     let _ = writeln!(md, "| phase | k3s | Ruche | écart k3s | écart Ruche |");
     let _ = writeln!(md, "|---|---|---|---|---|");

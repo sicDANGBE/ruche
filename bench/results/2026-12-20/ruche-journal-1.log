@@ -1,0 +1,52 @@
+Dec 20 04:50:20 banc systemd[1]: Started ruche.service - Ruche, orchestrateur de conteneurs.
+Dec 20 04:50:20 banc ruche[3581]: ruche : prêt (API sur /run/ruche/api.sock)
+Dec 20 05:05:33 banc ruche[3581]: ruche : certificat obtenu pour web.bench.test
+Dec 20 05:09:17 banc ruche[3581]: ruche : bench/app/n8n : 0 prête(s)
+Dec 20 05:09:17 banc ruche[3581]: ruche : bench/app/postgres : 0 prête(s)
+Dec 20 05:09:17 banc ruche[3581]: ruche : bench/app/web : 0 prête(s)
+Dec 20 05:09:27 banc ruche[3581]: ruche : bench/app/web : 1 prête(s)
+Dec 20 05:09:58 banc ruche[3581]: ruche : bench/app/postgres : 1 prête(s)
+Dec 20 05:10:08 banc ruche[3581]: ruche : bench/app/n8n : 1 prête(s)
+Dec 20 05:11:44 banc ruche[3581]: ruche : bench/app/n8n : 0 prête(s)
+Dec 20 05:11:54 banc ruche[3581]: ruche : arrêt de n8n-b458d6f6-b75cb8df-0 : error[R0404]: cgroup /sys/fs/cgroup/ruche/n8n-b458d6f6-b75cb8df-0 : Resource busy (os error 16)
+Dec 20 05:11:55 banc ruche[3581]: ruche : instance n8n-b458d6f6-b75cb8df-0 terminée, code inconnu (tué)
+Dec 20 05:11:55 banc ruche[3581]: ruche :   | Database connection timed out
+Dec 20 05:11:55 banc ruche[3581]: ruche :   | Received SIGTERM. Shutting down...
+Dec 20 05:11:55 banc ruche[3581]: ruche :   |
+Dec 20 05:11:55 banc ruche[3581]: ruche :   | Stopping n8n...
+Dec 20 05:11:55 banc ruche[3581]: ruche :   | Connection terminated
+Dec 20 05:13:50 banc ruche[3581]: ruche : bench/app/n8n : 1 prête(s)
+Dec 20 05:25:02 banc systemd[1]: Stopping ruche.service - Ruche, orchestrateur de conteneurs...
+Dec 20 05:25:02 banc ruche[3581]: ruche : arrêt (les conteneurs continuent de tourner)
+Dec 20 05:25:05 banc systemd[1]: ruche.service: Deactivated successfully.
+Dec 20 05:25:05 banc systemd[1]: Stopped ruche.service - Ruche, orchestrateur de conteneurs.
+Dec 20 05:25:05 banc systemd[1]: ruche.service: Consumed 4min 8.218s CPU time.
+Dec 20 05:25:07 banc systemd[1]: Started ruche.service - Ruche, orchestrateur de conteneurs.
+Dec 20 05:25:07 banc ruche[4877]: ruche : 3 instance(s) reprise(s)
+Dec 20 05:25:07 banc ruche[4877]: ruche : prêt (API sur /run/ruche/api.sock)
+Dec 20 05:25:07 banc ruche[4877]: ruche : instance n8n-b458d6f6-b75cb8df-1 terminée, code inconnu (tué)
+Dec 20 05:25:07 banc ruche[4877]: ruche :   | ENOSPC: no space left on device, write
+Dec 20 05:25:07 banc ruche[4877]: ruche :   | Version: 1.123.4
+Dec 20 05:25:07 banc ruche[4877]: ruche :   |
+Dec 20 05:25:07 banc ruche[4877]: ruche :   | Editor is now accessible via:
+Dec 20 05:25:07 banc ruche[4877]: ruche :   | http://localhost:5678
+Dec 20 05:25:08 banc ruche[4877]: ruche : instance postgres-b458d6f6-f3f9e76a-0 terminée, code inconnu (tué)
+Dec 20 05:25:08 banc ruche[4877]: ruche :   | 2026-12-20 05:09:56.813 UTC [52] LOG:  database system was shut down at 2026-12-20 05:09:55 UTC
+Dec 20 05:25:08 banc ruche[4877]: ruche :   | 2026-12-20 05:09:56.995 UTC [2] LOG:  database system is ready to accept connections
+Dec 20 05:25:08 banc ruche[4877]: ruche :   | 2026-12-20 05:11:51.314 UTC [58] LOG:  could not receive data from client: Connection reset by peer
+Dec 20 05:25:08 banc ruche[4877]: ruche :   | 2026-12-20 05:14:56.875 UTC [50] LOG:  checkpoint starting: time
+Dec 20 05:25:08 banc ruche[4877]: ruche :   | 2026-12-20 05:15:32.512 UTC [50] LOG:  checkpoint complete: wrote 349 buffers (2.1%); 0 WAL file(s) added, 0 removed, 0 recycled; write=35.071 s, sync=0.378 s, total=35.637 s; sync files=571, longest=
+Dec 20 05:25:08 banc ruche[4877]: ruche : instance web-b458d6f6-874e3cda-0 terminée, code inconnu (tué)
+Dec 20 05:25:08 banc ruche[4877]: ruche :   | 10.88.1.1 - - [20/Dec/2026:05:24:12 +0000] "GET / HTTP/1.0" 200 615 "-" "ruche-probe" "-"
+Dec 20 05:25:08 banc ruche[4877]: ruche :   | 10.88.1.1 - - [20/Dec/2026:05:24:23 +0000] "GET / HTTP/1.0" 200 0 "-" "ruche-probe" "-"
+Dec 20 05:25:08 banc ruche[4877]: ruche :   | 10.88.1.1 - - [20/Dec/2026:05:24:33 +0000] "GET / HTTP/1.0" 200 0 "-" "ruche-probe" "-"
+Dec 20 05:25:08 banc ruche[4877]: ruche :   | 10.88.1.1 - - [20/Dec/2026:05:24:43 +0000] "GET / HTTP/1.0" 200 0 "-" "ruche-probe" "-"
+Dec 20 05:25:08 banc ruche[4877]: ruche :   | 10.88.1.1 - - [20/Dec/2026:05:24:54 +0000] "GET / HTTP/1.0" 200 0 "-" "ruche-probe" "-"
+Dec 20 05:25:08 banc ruche[4877]: ruche : bench/app/n8n : 0 prête(s) en attente : ruche verrouillé (lancez `ruche unlock`)
+Dec 20 05:25:08 banc ruche[4877]: ruche : bench/app/postgres : 0 prête(s) en attente : ruche verrouillé (lancez `ruche unlock`)
+Dec 20 05:25:08 banc ruche[4877]: ruche : bench/app/web : 0 prête(s) redémarrage dans 1 s
+Dec 20 05:25:10 banc ruche[4877]: ruche : bench/app/web : 0 prête(s)
+Dec 20 05:25:16 banc ruche[4877]: ruche : bench/app/n8n : 0 prête(s)
+Dec 20 05:25:16 banc ruche[4877]: ruche : bench/app/postgres : 0 prête(s)
+Dec 20 05:25:31 banc ruche[4877]: ruche : bench/app/web : 1 prête(s)
+Dec 20 05:25:36 banc ruche[4877]: ruche : bench/app/postgres : 1 prête(s)

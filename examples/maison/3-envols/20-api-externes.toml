@@ -1,0 +1,10 @@
+# Sorties permises à n8n (tout le reste est refusé). Adaptez la liste aux API
+# que vos workflows appellent.
+api = "ruche/v1"
+kind = "envol"
+name = "api-externes"
+namespace = "maison/automatisation"
+
+[vers]
+domaines = ["api.openai.com", "*.googleapis.com"]
+ports = [443]

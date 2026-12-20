@@ -60,7 +60,8 @@ rapatrie les CSV dans `bench/results/<date>/` :
 - `<plateforme>-platform-<n>.csv`, `<plateforme>-services-<n>.csv` :
   échantillons bruts ;
 - `<plateforme>-startup.csv` : temps de démarrage, un passage par ligne ;
-- `<plateforme>-run-<n>.log` : journal du passage.
+- `<plateforme>-run-<n>.log` : journal du passage ; `<plateforme>-journal-<n>.log` : journal de la plateforme ;
+- `notes.md` (facultatif) : conditions du passage, reprises en tête de `summary.md`.
 
 `run.sh` se lance aussi seul, dans une VM préparée à la main :
 `sh bench/run.sh ruche --run 1 --out /root/results`.

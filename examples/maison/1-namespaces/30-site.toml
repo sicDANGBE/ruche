@@ -1,0 +1,5 @@
+# Projet : l'application web.
+api = "ruche/v1"
+kind = "namespace"
+name = "site"
+namespace = "maison"

@@ -1,0 +1,5 @@
+# Projet : n8n et sa base de données.
+api = "ruche/v1"
+kind = "namespace"
+name = "automatisation"
+namespace = "maison"

@@ -1,6 +1,6 @@
-03:16:51 banc : vm : stabilisation 60 s
-03:17:52 banc : vm : mesure 120 s (0 cgroups de services)
-03:19:52 banc : installation de k3s
+06:58:52 banc : vm : stabilisation 300 s
+07:03:52 banc : vm : mesure 600 s (0 cgroups de services)
+07:13:52 banc : installation de k3s
 [INFO]  Skipping k3s download and verify
 [INFO]  Skipping installation of SELinux RPM
 [INFO]  Creating /usr/local/bin/kubectl symlink to k3s
@@ -12,9 +12,9 @@
 [INFO]  systemd: Creating service file /etc/systemd/system/k3s.service
 [INFO]  systemd: Enabling k3s unit
 Created symlink /etc/systemd/system/multi-user.target.wants/k3s.service → /etc/systemd/system/k3s.service.
-03:32:09 banc : platform : stabilisation 60 s
-03:33:10 banc : platform : mesure 120 s (0 cgroups de services)
-03:35:10 banc : déploiement des services
+07:24:46 banc : platform : stabilisation 300 s
+07:29:46 banc : platform : mesure 600 s (0 cgroups de services)
+07:39:46 banc : déploiement des services
 namespace/bench created
 secret/web-tls created
 secret/pg created
@@ -26,3 +26,7 @@ deployment.apps/n8n created
 service/web created
 deployment.apps/web created
 ingress.networking.k8s.io/web created
+08:41:34 banc : services : stabilisation 300 s
+08:46:38 banc : services : mesure 600 s (3 cgroups de services)
+08:56:38 banc : démarrage : arrêt complet puis chronomètre
+09:38:17 banc : délai dépassé (2400 s) : services_ready

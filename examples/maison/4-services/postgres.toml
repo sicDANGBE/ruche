@@ -1,0 +1,27 @@
+# PostgreSQL 16 : service avec état (volume chiffré, une seule instance active).
+api = "ruche/v1"
+kind = "service"
+name = "postgres"
+namespace = "maison/automatisation"
+ports = [5432]
+
+[image]
+ref = "docker.io/library/postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
+
+[resources]
+cpu = "500m"
+memory = "256Mi"
+
+[probe]
+tcp = true
+port = 5432
+# Premier démarrage : initdb peut être long sur une petite VM.
+start_period = "5m"
+
+[env]
+POSTGRES_PASSWORD = { secret = "pg-password" }
+PGDATA = "/var/lib/postgresql/data/pgdata"
+
+[volumes.data]
+path = "/var/lib/postgresql/data"
+size = "5Gi"

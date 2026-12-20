@@ -1,0 +1,8 @@
+# Namespace du propriétaire, sous la racine `plateforme`. Remplacez
+# example.org par votre domaine : seules ces entrées DNS pourront être exposées.
+api = "ruche/v1"
+kind = "namespace"
+name = "maison"
+namespace = "plateforme"
+registres = ["docker.io"]
+domaines = ["n8n.example.org", "www.example.org"]
