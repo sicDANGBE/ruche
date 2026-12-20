@@ -34,7 +34,10 @@ mkdir -p "$WORK" "$OUT"
 [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -f "$KEY"
 
 ssh_vm() {
-  ssh -q -i "$KEY" -p "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  # -F /dev/null et IdentitiesOnly : ni la config ssh de l'utilisateur ni les
+  # clés de son agent (trop d'essais = refus de sshd avant notre clé).
+  ssh "${SSHV:--q}" -F /dev/null -i "$KEY" -p "$PORT" -o IdentitiesOnly=yes -o IdentityAgent=none \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes \
     -o ConnectTimeout=5 -o ServerAliveInterval=30 root@127.0.0.1 "$@"
 }
 
@@ -59,7 +62,13 @@ while [ "$run" -le "$LAST" ]; do
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n0
   i=0
   until ssh_vm 'cloud-init status --wait >/dev/null 2>&1; true' 2>/dev/null; do
-    i=$((i + 1)); [ $i -gt 120 ] && { echo "VM injoignable, voir $WORK/console.log"; exit 1; }
+    i=$((i + 1))
+    if [ $i -gt 120 ]; then
+      echo "VM injoignable, voir $WORK/console.log ; dernier essai ssh :"
+      SSHV=-v ssh_vm true 2>&1 | grep -vE '^debug2|^debug3' | tail -n 15 | sed 's/^/  /'
+      kill "$(cat "$WORK/qemu.pid")" 2>/dev/null || true
+      exit 1
+    fi
     sleep 5
   done
   if [ -n "${RUCHE_BENCH_CA:-}" ]; then
