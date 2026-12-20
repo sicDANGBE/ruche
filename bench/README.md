@@ -45,6 +45,20 @@ bench/qemu.sh k3s --runs 5
 cargo run -q -p measure -- summarize bench/results/$(date +%Y-%m-%d)
 ```
 
+Pour aller plus vite sur un hôte costaud, `bench/parallel.sh <vm>` lance
+chaque passage dans sa propre VM, au plus `<vm>` à la fois (2 vCPU et 4 Go
+chacune ; gardez 2 cœurs et 4 Go libres pour l'hôte), puis fusionne les
+résultats dans le même dossier :
+
+```sh
+bench/parallel.sh 5          # 5 passages ruche + 5 passages k3s, 5 VM à la fois
+cargo run -q -p measure -- summarize bench/results/$(date +%Y-%m-%d)
+```
+
+La durée d'un passage vient surtout des attentes fixes du protocole
+(stabilisation de 5 min puis fenêtre de 10 min, pour chacune des trois
+phases) : un hôte plus rapide ne les raccourcit pas, le parallélisme si.
+
 Variables utiles :
 
 - `RUCHE_BENCH_IMAGE` : image cloud qcow2 (Debian 13 « genericcloud »

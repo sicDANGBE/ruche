@@ -2,21 +2,23 @@
 # Passages du banc dans des VM neuves sous QEMU, depuis la machine hôte :
 # une VM jetable par passage, créée depuis l'image cloud et cloud-init.yaml.
 #
-# Usage : bench/qemu.sh <k3s|ruche> [--runs N] [--settle S] [--window S]
+# Usage : bench/qemu.sh <k3s|ruche> [--runs N] [--from N] [--settle S] [--window S]
 # Variables : RUCHE_BENCH_IMAGE (image cloud qcow2 ; Debian 13 « genericcloud »
 #   recommandée, défaut <travail>/noble.img), RUCHE_BENCH_DIR (travail, défaut
 #   ~/.cache/ruche-bench), RUCHE_BENCH_CA (autorité à ajouter dans la VM, si le
 #   réseau passe par un proxy qui intercepte TLS), RUCHE_BENCH_KEEP=1 (garder
-#   la dernière VM allumée), RUCHE_BENCH_OUT (dossier des résultats).
+#   la dernière VM allumée), RUCHE_BENCH_OUT (dossier des résultats),
+#   RUCHE_BENCH_PORT (port ssh local de la VM, défaut 2223).
 # Résultats : bench/results/<date>/.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLAT=${1:-}
 case "$PLAT" in k3s|ruche) shift ;; *) sed -n '2,11p' "$0"; exit 2 ;; esac
-RUNS=5; SETTLE=300; WINDOW=600
+RUNS=5; FROM=1; SETTLE=300; WINDOW=600
 while [ $# -gt 0 ]; do
   case "$1" in
     --runs) RUNS=$2; shift 2 ;;
+    --from) FROM=$2; shift 2 ;;
     --settle) SETTLE=$2; shift 2 ;;
     --window) WINDOW=$2; shift 2 ;;
     *) echo "option inconnue : $1" >&2; exit 2 ;;
@@ -25,7 +27,7 @@ done
 WORK=${RUCHE_BENCH_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ruche-bench}
 IMAGE=${RUCHE_BENCH_IMAGE:-$WORK/noble.img}
 OUT=${RUCHE_BENCH_OUT:-$ROOT/bench/results/$(date +%Y-%m-%d)}
-PORT=2223
+PORT=${RUCHE_BENCH_PORT:-2223}
 TARGET=x86_64-unknown-linux-musl
 KEY=$WORK/id_ed25519
 mkdir -p "$WORK" "$OUT"
@@ -38,10 +40,11 @@ ssh_vm() {
 
 cargo build -q --release --target $TARGET -p ruche -p measure --manifest-path "$ROOT/Cargo.toml"
 
-run=1
+run=$FROM
+LAST=$((FROM + RUNS - 1))
 failed=0
-while [ "$run" -le "$RUNS" ]; do
-  echo "== $PLAT, passage $run/$RUNS"
+while [ "$run" -le "$LAST" ]; do
+  echo "== $PLAT, passage $run/$LAST"
   rm -f "$WORK/disk.qcow2"
   qemu-img create -q -f qcow2 -b "$IMAGE" -F qcow2 "$WORK/disk.qcow2" 20G
   sed "s|@SSH_KEY@|$(cat "$KEY.pub")|" "$ROOT/bench/cloud-init.yaml" > "$WORK/user-data"
@@ -89,8 +92,8 @@ while [ "$run" -le "$RUNS" ]; do
     esac
   done
   rm -rf "$tmp"
-  # RUCHE_BENCH_KEEP=1 : la dernière VM reste allumée pour enquêter (ssh -p 2223).
-  if [ "${RUCHE_BENCH_KEEP:-0}" = 1 ] && [ "$run" -eq "$RUNS" ]; then
+  # RUCHE_BENCH_KEEP=1 : la dernière VM reste allumée pour enquêter (ssh -p $PORT).
+  if [ "${RUCHE_BENCH_KEEP:-0}" = 1 ] && [ "$run" -eq "$LAST" ]; then
     echo "VM gardée : ssh -i $KEY -p $PORT root@127.0.0.1"
   else
     kill "$(cat "$WORK/qemu.pid")" 2>/dev/null || true
