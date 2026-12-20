@@ -8,7 +8,17 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Le dépôt est en SHA-256 : actions/checkout initialise un dépôt SHA-1
+      # puis échoue à récupérer le commit (« couldn't find remote ref »).
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@1.97
         with:
           components: clippy, rustfmt
@@ -24,7 +34,17 @@ jobs:
   build-arm64:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      # Le dépôt est en SHA-256 : actions/checkout initialise un dépôt SHA-1
+      # puis échoue à récupérer le commit (« couldn't find remote ref »).
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@1.97
         with:
           targets: aarch64-unknown-linux-musl
