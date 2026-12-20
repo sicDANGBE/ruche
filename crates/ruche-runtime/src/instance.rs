@@ -131,13 +131,21 @@ impl Runtime {
         let dir = self.instance_dir(id);
         let cg = self.cgroup(id);
         if !cg.dir().exists() {
+            if let Some(pid) = read_pid(&dir) {
+                reap_adopted_init(pid);
+            }
             return match read_exit(&dir) {
                 Some(code) => InstanceStatus::Exited(Some(code)),
                 None => InstanceStatus::Unknown,
             };
         }
         match cg.procs() {
-            Ok(procs) if procs.is_empty() => InstanceStatus::Exited(read_exit(&dir)),
+            Ok(procs) if procs.is_empty() => {
+                if let Some(pid) = read_pid(&dir) {
+                    reap_adopted_init(pid);
+                }
+                InstanceStatus::Exited(read_exit(&dir))
+            }
             Ok(procs) => {
                 let pid = read_pid(&dir)
                     .filter(|p| procs.contains(p))
@@ -223,6 +231,33 @@ async fn wait_empty(cg: &Cgroup, timeout: Duration) -> bool {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Ramasse l'init d'un conteneur fini, adopté par le démon (« subreaper »).
+/// Seulement si c'est bien un zombie pid 1 d'un autre espace de pid : jamais
+/// un processus lancé par tokio (dont tokio attend lui-même la fin), même si
+/// son pid a été réutilisé.
+fn reap_adopted_init(pid: u32) {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return;
+    };
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(|v| v.split_whitespace().collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let zombie = field("State:").first() == Some(&"Z");
+    let ours = field("PPid:").first() == Some(&std::process::id().to_string().as_str());
+    let nspid = field("NSpid:");
+    let container_init = nspid.len() >= 2 && nspid.last() == Some(&"1");
+    if zombie && ours && container_init {
+        let _ = nix::sys::wait::waitpid(
+            nix::unistd::Pid::from_raw(pid as i32),
+            Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+        );
     }
 }
 

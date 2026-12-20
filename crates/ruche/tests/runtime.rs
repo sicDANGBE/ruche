@@ -475,3 +475,27 @@ async fn payload_can_reopen_its_output() {
     let out = std::fs::read(e.rt.log_path("reopen")).unwrap();
     assert!(out.ends_with(b"x"), "{:?}", String::from_utf8_lossy(&out));
 }
+
+/// `ruche server` est « subreaper » : l'init d'un conteneur fini lui revient.
+/// Le runtime doit le ramasser, sinon un zombie reste par instance terminée.
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn exited_init_is_reaped() {
+    assert!(it());
+    nix::sys::prctl::set_child_subreaper(true).unwrap();
+    let e = env();
+    let spec = e.spec("reap", &["exit", "0"]);
+    let pid = e.rt.create(&spec).await.unwrap();
+    for _ in 0..200 {
+        if matches!(e.rt.status("reap"), InstanceStatus::Exited(_)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = e.rt.status("reap");
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    assert!(
+        stat.is_empty() || !stat.contains(") Z "),
+        "init {pid} encore zombie : {stat}"
+    );
+}

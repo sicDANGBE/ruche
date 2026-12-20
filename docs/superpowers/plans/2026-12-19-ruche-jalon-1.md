@@ -384,6 +384,8 @@ Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `path
 - [ ] **Étape 4 :** guide de démarrage (installation, `check`, `init`, parts Shamir, premier service) relu en le suivant pas à pas dans une VM neuve.
 - [ ] **Étape 5 :** commit `add owner services and milestone 1 report`.
 
+**Fait (2026-12-20) :** `examples/maison` (dossiers numérotés dans l'ordre d'application, test CLI `owner_examples_validate`), guide `docs/guide-demarrage.md` suivi dans une VM neuve, redémarrage de PostgreSQL vérifié (jeton 1 → 2, n8n de nouveau prêt), rapport `docs/rapport-jalon-1.md`. Critère atteint sur un passage sans KVM, 5 passages sur VM KVM encore à faire. Corrigé en route : un zombie par instance terminée (test VM `exited_init_is_reaped`).
+
 ### Tâche 23 (conditionnelle, proposition 4) : vérification des signatures d'images
 
 **Fichiers :** `ruche-image/src/sign.rs`.
