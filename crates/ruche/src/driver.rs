@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ruche_config::{Kind, NamespaceSpec, Object, Probe, ServiceSpec};
+use ruche_config::{NamespaceSpec, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, NamespacePath};
 use ruche_image::{ImageStore, Puller};
 use ruche_net::ProjectNet;
@@ -95,16 +95,7 @@ fn net_err(e: ruche_net::NetError) -> String {
 
 /// Registres permis : la liste du namespace le plus proche qui en déclare une.
 fn allowed_registries(state: &StateNode, ns: &NamespacePath) -> Vec<String> {
-    let store = state.read();
-    let mut chain: Vec<NamespaceSpec> = store
-        .list(Kind::Namespace, None)
-        .into_iter()
-        .filter_map(|v| match &v.value {
-            Object::Namespace(n) if ns.is_within(&n.path) => Some(n.clone()),
-            _ => None,
-        })
-        .collect();
-    chain.sort_by_key(|n| n.path.segments().len());
+    let chain = crate::routes::chain(&state.read(), ns);
     let refs: Vec<&NamespaceSpec> = chain.iter().collect();
     ruche_authz::effective_registries(&refs)
 }
@@ -197,6 +188,38 @@ impl RuntimeDriver {
                 Some((ns, net))
             })
             .collect()
+    }
+
+    /// Table de routage du proxy ; attribue les ports dédiés (enregistrés).
+    pub async fn route_table(
+        &self,
+        endpoints: &BTreeMap<String, Vec<String>>,
+    ) -> (ruche_proxy::RouteTable, Vec<String>) {
+        let projects = self.projects().await;
+        let subnets: Vec<(NamespacePath, ruche_proxy::cidr::Cidr)> = projects
+            .iter()
+            .filter_map(|(ns, net)| {
+                Some((
+                    ns.clone(),
+                    format!("{}/{}", net.subnet, net.prefix).parse().ok()?,
+                ))
+            })
+            .collect();
+        let addr = |id: &str| self.addr(id);
+        let live = crate::routes::Live {
+            endpoints,
+            addr: &addr,
+            subnets: &subnets,
+        };
+        let mut alloc = self.0.alloc.lock().await;
+        let before = alloc.ports.clone();
+        let (table, mut log) = crate::routes::table(&self.0.state.read(), &live, &mut alloc.ports);
+        if alloc.ports != before
+            && let Err(e) = self.save_alloc(&alloc).await
+        {
+            log.push(e);
+        }
+        (table, log)
     }
 
     async fn save_alloc(&self, alloc: &Alloc) -> Result<(), String> {

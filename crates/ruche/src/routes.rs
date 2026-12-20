@@ -1,0 +1,385 @@
+//! Du contenu de l'état vers le proxy : contrôle des portes et envols à
+//! l'`apply`, table de routage reconstruite à chaque tour.
+
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr};
+
+use ruche_config::{
+    Diagnostic, EnvolSpec, Kind, Listen, NamespaceSpec, Object, PolicySpec, PorteSpec, ServiceSpec,
+    TlsVersion,
+};
+use ruche_core::NamespacePath;
+use ruche_net::PortRange;
+use ruche_proxy::cidr::Cidr;
+use ruche_proxy::table::{EgressNamespace, EgressRule, HttpsRoute, TlsRoute};
+use ruche_proxy::validate::{PorteContext, effective_domains, validate_envol, validate_porte};
+use ruche_proxy::{ProxyError, RouteTable};
+use ruche_state::Store;
+
+/// Namespaces de `ns` à lui-même, depuis le niveau 2.
+pub fn chain(store: &Store, ns: &NamespacePath) -> Vec<NamespaceSpec> {
+    let mut chain: Vec<NamespaceSpec> = store
+        .list(Kind::Namespace, None)
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Namespace(n) if ns.is_within(&n.path) => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+    chain.sort_by_key(|n| n.path.segments().len());
+    chain
+}
+
+/// Politique socle (`policy` du namespace plateforme), ou ses valeurs par défaut.
+pub fn policy(store: &Store) -> PolicySpec {
+    store
+        .list(Kind::Policy, None)
+        .into_iter()
+        .find_map(|v| match &v.value {
+            Object::Policy(p) => Some(p.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| PolicySpec {
+            name: "socle".parse().expect("nom valide"),
+            namespace: "plateforme".parse().expect("nom valide"),
+            tls_min: TlsVersion::V1_2,
+            hsts: true,
+            rate_limit_per_ip: 100,
+            tcp_sources: vec![],
+        })
+}
+
+fn portes(store: &Store, ns: Option<&NamespacePath>) -> Vec<PorteSpec> {
+    store
+        .list(Kind::Porte, ns)
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Porte(p) if ns.is_none_or(|n| &p.namespace == n) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn envols(store: &Store, ns: &NamespacePath) -> Vec<EnvolSpec> {
+    store
+        .list(Kind::Envol, Some(ns))
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Envol(e) if &e.namespace == ns => Some(e.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn diag(e: ProxyError) -> Diagnostic {
+    let mut d = Diagnostic::error(e.code(), e.to_string());
+    d.help = Some(e.help().to_string());
+    d
+}
+
+/// Contrôles de l'`apply` qui dépendent de l'état : domaines attribués,
+/// cible existante, socle, quota de ports ; une envol n'élargit pas celle
+/// de son parent, un namespace ne dépasse pas le quota de ports du sien.
+pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
+    let r = match obj {
+        Object::Porte(p) => {
+            let chain = chain(store, &p.namespace);
+            let refs: Vec<&NamespaceSpec> = chain.iter().collect();
+            let domains = effective_domains(&refs);
+            let quota = chain
+                .iter()
+                .find(|n| n.path == p.namespace)
+                .map_or(0, |n| n.tcp_port_quota);
+            let in_use = portes(store, Some(&p.namespace))
+                .iter()
+                .filter(|o| o.name != p.name && matches!(o.listen, Listen::Tls { .. }))
+                .count();
+            let services: Vec<ServiceSpec> = store
+                .list(Kind::Service, Some(&p.namespace))
+                .into_iter()
+                .filter_map(|v| match &v.value {
+                    Object::Service(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            let policy = policy(store);
+            validate_porte(
+                p,
+                &PorteContext {
+                    domains: &domains,
+                    tcp_quota: quota,
+                    tls_portes_in_use: in_use,
+                    policy: &policy,
+                    services: &services,
+                },
+            )
+        }
+        Object::Namespace(n) => {
+            // Un enfant ne s'accorde pas plus de ports dédiés que son parent.
+            let parent = n
+                .path
+                .parent()
+                .and_then(|p| chain(store, &p).into_iter().find(|x| x.path == p));
+            match parent {
+                Some(p) if n.tcp_port_quota > p.tcp_port_quota => {
+                    Err(vec![ProxyError::PortQuota {
+                        quota: p.tcp_port_quota,
+                    }])
+                }
+                _ => Ok(()),
+            }
+        }
+        Object::Envol(e) => {
+            let parent = e.namespace.parent().map(|p| envols(store, &p));
+            let refs: Option<Vec<&EnvolSpec>> = parent.as_ref().map(|v| v.iter().collect());
+            validate_envol(e, refs.as_deref())
+        }
+        _ => Ok(()),
+    };
+    r.err().unwrap_or_default().into_iter().map(diag).collect()
+}
+
+/// Ce qu'il faut, hors état, pour construire la table.
+pub struct Live<'a> {
+    /// Instances prêtes par `namespace/service`.
+    pub endpoints: &'a BTreeMap<String, Vec<String>>,
+    /// Adresse d'une instance.
+    pub addr: &'a (dyn Fn(&str) -> Option<Ipv4Addr> + Sync),
+    /// Sous-réseaux des projets.
+    pub subnets: &'a [(NamespacePath, Cidr)],
+}
+
+fn upstreams(live: &Live<'_>, ns: &NamespacePath, service: &str, port: u16) -> Vec<SocketAddr> {
+    live.endpoints
+        .get(&format!("{ns}/{service}"))
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| (live.addr)(id))
+                .map(|ip| SocketAddr::from((ip, port)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Table de routage. Attribue (et libère) les ports des portes `tls` dans
+/// `ports` ; renvoie aussi les messages à journaliser (attribution, refus).
+pub fn table(store: &Store, live: &Live<'_>, ports: &mut PortRange) -> (RouteTable, Vec<String>) {
+    let policy = policy(store);
+    let mut t = RouteTable {
+        tls_min: policy.tls_min,
+        hsts: policy.hsts,
+        rate_limit_per_ip: policy.rate_limit_per_ip,
+        ..RouteTable::default()
+    };
+    let mut log = Vec::new();
+    let all = portes(store, None);
+    let keys: Vec<String> = all
+        .iter()
+        .filter(|p| matches!(p.listen, Listen::Tls { .. }))
+        .map(|p| Object::Porte(p.clone()).key().to_string())
+        .collect();
+    ports.retain(|k| keys.iter().any(|x| x == k));
+    let socle: Vec<Cidr> = policy
+        .tcp_sources
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    for p in &all {
+        let up = upstreams(live, &p.namespace, p.target.service.as_str(), p.target.port);
+        match &p.listen {
+            Listen::Https { host, path, http } => t.https.push(HttpsRoute {
+                namespace: p.namespace.to_string(),
+                host: host.to_ascii_lowercase(),
+                path: path.clone(),
+                http: *http,
+                upstreams: up,
+            }),
+            Listen::Tls {
+                host,
+                sources,
+                client_cert,
+            } => {
+                let key = Object::Porte(p.clone()).key();
+                let quota = chain(store, &p.namespace)
+                    .iter()
+                    .find(|n| n.path == p.namespace)
+                    .map_or(0, |n| usize::from(n.tcp_port_quota));
+                let known = ports.assigned_ports();
+                match ports.allocate(&key, quota) {
+                    Ok(port) => {
+                        if !known.contains(&port) {
+                            log.push(format!("porte {key} : port {port}"));
+                        }
+                        let sources = if sources.is_empty() {
+                            socle.clone()
+                        } else {
+                            sources.iter().filter_map(|s| s.parse().ok()).collect()
+                        };
+                        t.tls.push(TlsRoute {
+                            namespace: p.namespace.to_string(),
+                            port,
+                            host: host.to_ascii_lowercase(),
+                            sources,
+                            client_cert: *client_cert,
+                            upstreams: up,
+                        });
+                    }
+                    Err(e) => log.push(format!("porte {key} : error[{}]: {e}", e.code())),
+                }
+            }
+        }
+    }
+    for (ns, subnet) in live.subnets {
+        t.egress.push(EgressNamespace {
+            namespace: ns.to_string(),
+            subnet: *subnet,
+            rules: envols(store, ns)
+                .into_iter()
+                .map(|e| EgressRule {
+                    domains: e.domains,
+                    ports: e.ports,
+                })
+                .collect(),
+        });
+    }
+    (t, log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruche_state::{Bus, Command};
+
+    fn store(files: &[&str]) -> Store {
+        let mut s = Store::new(Bus::new(16));
+        for f in files {
+            let o = ruche_config::load(std::path::Path::new("t.toml"), f)
+                .unwrap_or_else(|d| panic!("{f}\n{d:?}"))
+                .object;
+            s.apply(Command::Put(Box::new(o)));
+        }
+        s
+    }
+
+    fn obj(f: &str) -> Object {
+        ruche_config::load(std::path::Path::new("t.toml"), f)
+            .unwrap()
+            .object
+    }
+
+    const NS: &str = "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\ndomaines = [\"example.org\"]\nports_tcp = 1\n";
+    const SITE: &str = "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"site\"\nnamespace = \"maison\"\nports_tcp = 1\n";
+    const POLICY: &str = "api = \"ruche/v1\"\nkind = \"policy\"\nname = \"socle\"\nnamespace = \"plateforme\"\ntls_min = \"1.3\"\nhsts = true\nlimite_par_ip = 50\nsources_tcp = [\"10.0.0.0/8\"]\n";
+    const PIN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    fn web() -> String {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison/site\"\nports = [8080, 5432]\n[image]\nref = \"docker.io/x/y@sha256:{PIN}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 8080\n"
+        )
+    }
+
+    fn https(host: &str) -> String {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"porte\"\nname = \"public\"\nnamespace = \"maison/site\"\n[ecoute]\ntype = \"https\"\nhote = \"{host}\"\nchemin = \"/\"\n[vers]\nservice = \"web\"\nport = 8080\n"
+        )
+    }
+
+    fn tls(name: &str) -> String {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"porte\"\nname = \"{name}\"\nnamespace = \"maison/site\"\n[ecoute]\ntype = \"tls\"\nhote = \"pg.example.org\"\n[vers]\nservice = \"web\"\nport = 5432\n"
+        )
+    }
+
+    fn codes(d: &[Diagnostic]) -> Vec<&str> {
+        d.iter().map(|d| d.code).collect()
+    }
+
+    #[test]
+    fn porte_checked_against_domains_target_and_quota() {
+        let s = store(&[NS, SITE, POLICY, &web()]);
+        assert!(check(&s, &obj(&https("www.example.org"))).is_empty());
+        assert_eq!(codes(&check(&s, &obj(&https("www.autre.net")))), ["R0701"]);
+        let bad_target = https("www.example.org").replace("port = 8080\n", "port = 9999\n");
+        assert_eq!(codes(&check(&s, &obj(&bad_target))), ["R0702"]);
+        let d = check(&s, &obj(&https("www.autre.net")));
+        assert!(d[0].help.is_some(), "aide fournie");
+        // Quota de 1 porte `tls` dans le namespace : la seconde est refusée.
+        let s = store(&[NS, SITE, POLICY, &web(), &tls("pg")]);
+        assert!(
+            check(&s, &obj(&tls("pg"))).is_empty(),
+            "réappliquer la même"
+        );
+        assert_eq!(codes(&check(&s, &obj(&tls("pg2")))), ["R0704"]);
+    }
+
+    #[test]
+    fn child_namespace_cannot_exceed_parent_port_quota() {
+        let s = store(&[NS]);
+        assert!(check(&s, &obj(SITE)).is_empty(), "1 ≤ 1");
+        let greedy = SITE.replace("ports_tcp = 1", "ports_tcp = 5");
+        assert_eq!(codes(&check(&s, &obj(&greedy))), ["R0704"]);
+    }
+
+    #[test]
+    fn child_envol_cannot_widen_parent() {
+        let parent = "api = \"ruche/v1\"\nkind = \"envol\"\nname = \"api\"\nnamespace = \"maison\"\n[vers]\ndomaines = [\"*.example.org\"]\nports = [443]\n";
+        let s = store(&[NS, SITE, parent]);
+        let ok = parent
+            .replace("namespace = \"maison\"", "namespace = \"maison/site\"")
+            .replace("*.example.org", "api.example.org");
+        assert!(check(&s, &obj(&ok)).is_empty());
+        let wide = ok.replace("api.example.org", "evil.net");
+        assert_eq!(codes(&check(&s, &obj(&wide))), ["R0710"]);
+    }
+
+    #[test]
+    fn table_routes_ready_instances_and_assigns_tls_ports() {
+        let s = store(&[
+            NS,
+            SITE,
+            POLICY,
+            &web(),
+            &https("WWW.example.org"),
+            &tls("pg"),
+        ]);
+        let eps = BTreeMap::from([(
+            "maison/site/web".to_string(),
+            vec!["web-a".to_string(), "web-gone".to_string()],
+        )]);
+        let addr = |id: &str| (id == "web-a").then_some(Ipv4Addr::new(10, 88, 1, 2));
+        let subnets = vec![(
+            "maison/site".parse().unwrap(),
+            "10.88.1.0/24".parse().unwrap(),
+        )];
+        let live = Live {
+            endpoints: &eps,
+            addr: &addr,
+            subnets: &subnets,
+        };
+        let mut ports = PortRange::default();
+        let (t, log) = table(&s, &live, &mut ports);
+        assert_eq!(t.tls_min, TlsVersion::V1_3);
+        assert_eq!(t.rate_limit_per_ip, 50);
+        let r = t.https_route("www.example.org", "/x").expect("route https");
+        assert_eq!(r.upstreams, vec!["10.88.1.2:8080".parse().unwrap()]);
+        let tr = t.tls_route(30010).expect("premier port des portes");
+        assert_eq!(tr.upstreams, vec!["10.88.1.2:5432".parse().unwrap()]);
+        assert_eq!(
+            tr.sources,
+            vec!["10.0.0.0/8".parse().unwrap()],
+            "sources du socle"
+        );
+        assert_eq!(
+            log,
+            vec!["porte porte/maison/site/pg : port 30010".to_string()]
+        );
+        assert_eq!(t.egress.len(), 1);
+        // Stable au tour suivant, sans nouveau message ; libéré à la suppression.
+        let (_, log) = table(&s, &live, &mut ports);
+        assert!(log.is_empty(), "{log:?}");
+        let s = store(&[NS, SITE, POLICY, &web()]);
+        let (t, _) = table(&s, &live, &mut ports);
+        assert!(t.tls.is_empty());
+        assert!(ports.assigned_ports().is_empty(), "port rendu");
+    }
+}

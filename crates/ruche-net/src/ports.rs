@@ -73,6 +73,11 @@ impl PortRange {
         self.assigned.remove(&porte.to_string());
     }
 
+    /// Ne garde que les attributions dont la clé passe `keep` (portes supprimées).
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.assigned.retain(|k, _| keep(k));
+    }
+
     /// Ports attribués.
     pub fn assigned_ports(&self) -> Vec<u16> {
         self.assigned.values().copied().collect()

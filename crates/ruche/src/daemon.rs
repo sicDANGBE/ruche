@@ -94,6 +94,8 @@ pub struct ServerOptions {
     pub mirrors: Vec<String>,
     /// cgroup parent des conteneurs.
     pub cgroup: PathBuf,
+    /// Proxy et ACME.
+    pub edge: crate::edge::EdgeOptions,
 }
 
 fn identity(uid: u32, _gid: u32) -> Identity {
@@ -172,6 +174,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         audit: audit_log.clone(),
         sealer: keyring.clone(),
         resolve: Arc::new(identity),
+        validate: Arc::new(crate::routes::check),
     };
     let api = tokio::spawn(serve(listener, ctx));
     eprintln!("ruche : prêt (API sur {})", o.socket.display());

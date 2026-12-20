@@ -56,6 +56,21 @@ pub enum Commande {
         /// cgroup parent des conteneurs (hors de celui du service, pour survivre à un redémarrage).
         #[arg(long, default_value = "/sys/fs/cgroup/ruche", hide = true)]
         cgroup: PathBuf,
+        /// Adresse HTTPS du proxy d'entrée.
+        #[arg(long, default_value = "0.0.0.0:443")]
+        https: std::net::SocketAddr,
+        /// Adresse HTTP (ouverte seulement si une porte l'autorise).
+        #[arg(long, default_value = "0.0.0.0:80")]
+        http: std::net::SocketAddr,
+        /// Annuaire ACME (Let's Encrypt par défaut).
+        #[arg(long, default_value = "https://acme-v02.api.letsencrypt.org/directory")]
+        acme_annuaire: String,
+        /// Contact ACME, par exemple `mailto:ops@example.org`.
+        #[arg(long)]
+        acme_contact: Option<String>,
+        /// Autorités supplémentaires (PEM) pour joindre l'annuaire ACME (serveur de test).
+        #[arg(long)]
+        acme_racine: Option<PathBuf>,
     },
     /// Déverrouille Ruche avec 2 parts sur 3 (lues sur l'entrée standard).
     Unlock,

@@ -8,4 +8,4 @@ mod client;
 mod server;
 
 pub use client::{ApiClient, ClientError};
-pub use server::{ApiContext, Locked, Resolver, Sealer, serve};
+pub use server::{ApiContext, Locked, Resolver, Sealer, Validator, serve};

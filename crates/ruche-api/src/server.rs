@@ -47,6 +47,10 @@ pub trait Sealer: Send + Sync {
 /// Associe (uid, gid) de l'appelant à une identité Ruche.
 pub type Resolver = Arc<dyn Fn(u32, u32) -> Identity + Send + Sync>;
 
+/// Contrôles qui dépendent de l'état (portes, envols) ; vide = accepté.
+pub type Validator =
+    Arc<dyn Fn(&ruche_state::Store, &Object) -> Vec<ruche_config::Diagnostic> + Send + Sync>;
+
 /// Ce dont l'API a besoin.
 #[derive(Clone)]
 pub struct ApiContext {
@@ -58,6 +62,8 @@ pub struct ApiContext {
     pub sealer: Arc<dyn Sealer>,
     /// Identification des appelants.
     pub resolve: Resolver,
+    /// Contrôles dépendant de l'état.
+    pub validate: Validator,
 }
 
 impl std::fmt::Debug for ApiContext {
@@ -264,6 +270,22 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     if let Err(reason) = check {
         record(ctx, id, "apply", &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, reason, None);
+    }
+
+    let refused = (ctx.validate)(&ctx.state.read(), &object);
+    if !refused.is_empty() {
+        record(ctx, id, "apply", &target, Outcome::Refus).await;
+        let list: Vec<Value> = refused
+            .into_iter()
+            .map(|mut d| {
+                d.file = Path::new(&file).to_path_buf();
+                diag_json(&d, &map)
+            })
+            .collect();
+        return json_body(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "erreur": format!("{file} refusé"), "diagnostics": list }),
+        );
     }
 
     if let Object::Secret(s) = &mut object {

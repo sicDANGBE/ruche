@@ -6,8 +6,10 @@ use std::process::ExitCode;
 mod alloc;
 mod daemon;
 mod driver;
+mod edge;
 mod keyring;
 mod node;
+mod routes;
 
 use clap::Parser;
 use ruche_cli::{Cli, Commande};
@@ -77,6 +79,11 @@ fn main() -> ExitCode {
                 sans_conteneurs,
                 miroirs,
                 cgroup,
+                https,
+                http,
+                acme_annuaire,
+                acme_contact,
+                acme_racine,
             } => {
                 daemon::server(daemon::ServerOptions {
                     data: data.clone(),
@@ -84,6 +91,13 @@ fn main() -> ExitCode {
                     containers: !sans_conteneurs,
                     mirrors: miroirs.clone(),
                     cgroup: cgroup.clone(),
+                    edge: edge::EdgeOptions {
+                        https: *https,
+                        http: *http,
+                        acme_directory: acme_annuaire.clone(),
+                        acme_contact: acme_contact.clone(),
+                        acme_roots: acme_racine.clone(),
+                    },
                 })
                 .await
             }

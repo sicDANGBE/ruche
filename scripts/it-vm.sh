@@ -5,6 +5,7 @@
 # Usage :
 #   scripts/it-vm.sh up                 démarre la VM (QEMU, KVM si présent)
 #   scripts/it-vm.sh test [cargo args]  compile les tests en musl et les lance dans la VM
+#                                       (RUCHE_PEBBLE=/chemin/pebble : copié et transmis aux tests)
 #   scripts/it-vm.sh ssh [cmd]          commande dans la VM
 #   scripts/it-vm.sh down               arrête la VM
 #
@@ -71,11 +72,17 @@ tests() {
   cp "$ROOT/target/$TARGET/debug/ruche" "$ROOT/target/it/ruche"
   cargo test -q --no-run --target $TARGET "$@" --message-format=json 2>/dev/null \
     | grep -E '"profile":\{[^}]*"test":true' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' > "$ROOT/target/it/list"
+  # Pebble (serveur ACME de test), si fourni : RUCHE_PEBBLE=/chemin/pebble.
+  PEB=""
+  if [ -n "${RUCHE_PEBBLE:-}" ]; then
+    cp "$RUCHE_PEBBLE" "$ROOT/target/it/pebble"
+    PEB="RUCHE_PEBBLE=/ruche/pebble"
+  fi
   : > "$ROOT/target/it/run.sh"
   while read -r exe; do
     name=$(basename "$exe")
     cp "$exe" "$ROOT/target/it/$name"
-    echo "echo \"== $name\"; RUCHE_IT=1 RUCHE_BIN=/ruche/ruche /ruche/$name --ignored --test-threads=1 || fail=1" >> "$ROOT/target/it/run.sh"
+    echo "echo \"== $name\"; RUCHE_IT=1 $PEB RUCHE_BIN=/ruche/ruche /ruche/$name --ignored --test-threads=1 || fail=1" >> "$ROOT/target/it/run.sh"
   done < "$ROOT/target/it/list"
   ssh_vm "cd /tmp && fail=0; . /ruche/run.sh; exit \$fail"
 }
@@ -85,5 +92,5 @@ case "${1:-}" in
   test) shift; tests "$@" ;;
   ssh) shift; ssh_vm "$@" ;;
   down) [ -f "$VM_DIR/qemu.pid" ] && kill "$(cat "$VM_DIR/qemu.pid")" || true ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
 esac

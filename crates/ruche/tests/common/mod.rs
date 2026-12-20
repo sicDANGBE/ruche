@@ -1,0 +1,305 @@
+//! Outils communs des tests VM du démon : système de fichiers chiffrable,
+//! démon lancé et arrêté, image de test servie par un registre local.
+#![allow(dead_code)]
+
+#[path = "../../../ruche-image/tests/support/mod.rs"]
+pub mod image;
+#[path = "../../../ruche-proxy/tests/support/mod.rs"]
+pub mod proxy;
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use image::{E, TestRegistry, layer};
+
+/// Publie l'image de test : le binaire ruche (statique) en `/probe`, qui
+/// sert HTTP sur 8080. Renvoie la référence épinglée.
+pub fn probe_image(reg: &TestRegistry) -> String {
+    let probe = std::fs::read(bin()).unwrap();
+    let l = reg.put_layer(layer(&[
+        E::Exec("probe", &probe),
+        E::Dir("etc"),
+        E::File("etc/passwd", b"root:x:0:0:root:/root:/probe\n"),
+        E::File("etc/group", b"root:x:0:\n"),
+    ]));
+    let cfg = serde_json::to_vec(&serde_json::json!({
+        "architecture": image::arch(), "os": "linux",
+        "config": {"Cmd": ["/probe", "__probe", "http", "8080"], "User": "0"},
+        "rootfs": {"type": "layers", "diff_ids": []}
+    }))
+    .unwrap();
+    let len = cfg.len();
+    let c = (reg.put(image::CONFIG, cfg), len);
+    let manifest = reg.put_manifest(c, &[l]);
+    format!("{}/test/web@{manifest}", reg.registry())
+}
+
+/// Applique des objets TOML (nom de fichier, contenu) dans l'ordre.
+pub fn apply(socket: &Path, dir: &Path, files: &[(&str, String)]) {
+    std::fs::create_dir_all(dir).unwrap();
+    for (name, body) in files {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        let out = ruche(socket, &["apply", "-f", p.to_str().unwrap()]);
+        assert!(
+            out.status.success(),
+            "{name} : {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+pub const CGROUP: &str = "/sys/fs/cgroup/ruche-node-it";
+
+pub fn bin() -> PathBuf {
+    std::env::var_os("RUCHE_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ruche")))
+}
+
+pub fn ok(c: &mut Command) {
+    let out = c.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{c:?} : {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Système de fichiers ext4 avec `encrypt`, monté en boucle.
+pub struct Ext4 {
+    pub mnt: tempfile::TempDir,
+    _img: tempfile::TempDir,
+}
+
+impl Drop for Ext4 {
+    fn drop(&mut self) {
+        let _ = Command::new("umount")
+            .arg("-l")
+            .arg(self.mnt.path())
+            .status();
+    }
+}
+
+pub fn ext4() -> Ext4 {
+    let img = tempfile::tempdir().unwrap();
+    let file = img.path().join("fs.img");
+    ok(Command::new("truncate").args(["-s", "512M"]).arg(&file));
+    ok(Command::new("mkfs.ext4")
+        .args(["-q", "-O", "encrypt"])
+        .arg(&file));
+    let mnt = tempfile::tempdir().unwrap();
+    ok(Command::new("mount")
+        .args(["-o", "loop"])
+        .arg(&file)
+        .arg(mnt.path()));
+    std::fs::set_permissions(mnt.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    Ext4 { mnt, _img: img }
+}
+
+/// Tue les conteneurs et retire les interfaces laissés par ce test (au
+/// début, et à la fin même en cas d'échec) : une instance orpheline garderait
+/// la même adresse que la suivante.
+pub struct Purge;
+
+impl Purge {
+    pub fn now() {
+        if let Ok(dir) = std::fs::read_dir(CGROUP) {
+            for e in dir.flatten().filter(|e| e.path().is_dir()) {
+                let _ = std::fs::write(e.path().join("cgroup.kill"), "1");
+                for _ in 0..50 {
+                    if std::fs::remove_dir(e.path()).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        if let Ok(o) = Command::new("ip").args(["-o", "link"]).output() {
+            for l in String::from_utf8_lossy(&o.stdout).lines() {
+                let name = l
+                    .split(": ")
+                    .nth(1)
+                    .unwrap_or("")
+                    .split('@')
+                    .next()
+                    .unwrap_or("");
+                if name.starts_with("rv-") || name.starts_with("rb-") {
+                    let _ = Command::new("ip").args(["link", "del", name]).status();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Purge {
+    fn drop(&mut self) {
+        Purge::now();
+    }
+}
+
+pub fn ruche(socket: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(bin())
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+pub fn init(data: &Path) -> Vec<String> {
+    let out = Command::new(bin())
+        .args(["init", "--data"])
+        .arg(data)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("part ")
+                .map(|p| p.split_once(" : ").unwrap().1.to_string())
+        })
+        .collect()
+}
+
+pub fn unlock(socket: &Path, shares: &[String]) {
+    let mut c = Command::new(bin())
+        .arg("--socket")
+        .arg(socket)
+        .arg("unlock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{}\n{}\n", shares[0], shares[1]).as_bytes())
+        .unwrap();
+    let out = c.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+pub struct Daemon {
+    child: Child,
+    pub socket: PathBuf,
+}
+
+impl Daemon {
+    pub fn start(data: &Path, server_args: &[&str]) -> Daemon {
+        let socket = data.join("api.sock");
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(data.with_extension("log"))
+            .unwrap();
+        let child = Command::new(bin())
+            .arg("--socket")
+            .arg(&socket)
+            .args(["server", "--cgroup", CGROUP])
+            .args(server_args)
+            .arg("--data")
+            .arg(data)
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !socket.exists() || !ruche(&socket, &["status"]).status.success() {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "le démon n'a pas démarré : {}",
+                log_of(data)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Daemon { child, socket }
+    }
+
+    pub fn stop(mut self) {
+        Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        let start = Instant::now();
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(15), "pas d'arrêt");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn log_of(data: &Path) -> String {
+    std::fs::read_to_string(data.with_extension("log")).unwrap_or_default()
+}
+
+pub fn get(addr: Ipv4Addr, path: &str) -> Option<(u16, String)> {
+    let mut s = TcpStream::connect_timeout(&(addr, 8080).into(), Duration::from_secs(2)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(s, "GET {path} HTTP/1.0\r\n\r\n").ok()?;
+    let mut buf = String::new();
+    s.read_to_string(&mut buf).ok()?;
+    let status = buf.split_whitespace().nth(1)?.parse().ok()?;
+    let body = buf.split_once("\r\n\r\n")?.1.to_string();
+    Some((status, body))
+}
+
+/// Instances présentes : (id, adresse).
+pub fn instances(data: &Path) -> Vec<(String, Ipv4Addr)> {
+    let Ok(dir) = std::fs::read_dir(data.join("instances")) else {
+        return vec![];
+    };
+    let mut v: Vec<(String, Ipv4Addr)> = dir
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let net: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(e.path().join("net.json")).ok()?).ok()?;
+            Some((
+                e.file_name().to_string_lossy().into_owned(),
+                net["addr"].as_str()?.parse().ok()?,
+            ))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+pub fn wait_ready(data: &Path) -> (String, Ipv4Addr) {
+    let start = Instant::now();
+    loop {
+        if let [(id, addr)] = instances(data).as_slice()
+            && get(*addr, "/").is_some_and(|(s, _)| s == 200)
+        {
+            return (id.clone(), *addr);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "service jamais prêt : {:?}\n{}",
+            instances(data),
+            log_of(data)
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}

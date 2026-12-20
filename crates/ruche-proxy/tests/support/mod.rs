@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod pebble;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +22,7 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 pub struct Pki {
     issuer: Issuer<'static, KeyPair>,
     issuer_der: CertificateDer<'static>,
+    issuer_pem: String,
     pub roots: RootCertStore,
 }
 
@@ -34,6 +37,7 @@ impl Pki {
         Pki {
             issuer: Issuer::new(params, key),
             issuer_der: ca.der().clone(),
+            issuer_pem: ca.pem(),
             roots,
         }
     }
@@ -52,6 +56,10 @@ impl Pki {
 
     pub fn sign(&self, params: &CertificateParams, key: &KeyPair) -> String {
         params.signed_by(key, &self.issuer).unwrap().pem()
+    }
+
+    pub fn root_pem(&self) -> String {
+        self.issuer_pem.clone()
     }
 
     pub fn root_der(&self) -> CertificateDer<'static> {

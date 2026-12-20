@@ -58,6 +58,17 @@ async fn start(identity: Identity, locked: bool) -> Env {
         audit,
         sealer: Arc::new(FakeSealer { locked }),
         resolve: Arc::new(move |_uid, _gid| identity.clone()),
+        // Refuse tout service nommé « refuse », en lisant l'état.
+        validate: Arc::new(|store, o| match o {
+            ruche_config::Object::Service(s) if s.name.as_str() == "refuse" => {
+                let n = store.list(ruche_config::Kind::Service, None).len();
+                let mut d =
+                    ruche_config::Diagnostic::error("R0701", format!("refusé ({n} services)"));
+                d.help = Some("aide de test".into());
+                vec![d]
+            }
+            _ => vec![],
+        }),
     };
     tokio::spawn(serve(listener, ctx));
     Env {
@@ -126,6 +137,30 @@ async fn apply_invalid_returns_422_with_diagnostics() {
     let d = &body["diagnostics"][0];
     assert_eq!(d["code"], "R0104");
     assert!(d["rendu"].as_str().unwrap().contains("--> web.toml:"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_validator_refusal_is_422_and_audited() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    assert_eq!(
+        apply(&c, "web.toml", &service_toml("a/x", "web")).await.0,
+        200
+    );
+    let (status, body) = apply(&c, "refuse.toml", &service_toml("a/x", "refuse")).await;
+    assert_eq!(status, 422, "{body}");
+    let d = &body["diagnostics"][0];
+    assert_eq!(d["code"], "R0701");
+    assert_eq!(d["message"], "refusé (1 services)");
+    assert!(d["rendu"].as_str().unwrap().contains("refuse.toml"), "{d}");
+    assert!(d["rendu"].as_str().unwrap().contains("aide de test"), "{d}");
+    let (status, _) = c
+        .request("GET", "/v1/objects/service/a/x/refuse", None, &[])
+        .await
+        .unwrap();
+    assert_eq!(status, 404, "rien d'écrit");
+    let log = std::fs::read_to_string(&env.audit).unwrap();
+    assert!(log.contains("refuse") && log.contains("refus"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

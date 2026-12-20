@@ -349,9 +349,16 @@ Décision du propriétaire (2026-12-19) : pas de libcontainer (dépendance `path
 - Test VM : image tirée d'un registre local, secret injecté (absent de `get` et du journal d'audit), DNS par nom complet, volume chiffré inscriptible avec époque 1, pare-feu présent, redémarrage du démon sans toucher au conteneur (verrouillé puis déverrouillé), suppression qui nettoie instance et cgroup.
 - Reste connu : sonde `exec` non branchée (les services utilisent HTTP ou TCP) ; propriétaire d'un volume neuf = root du conteneur (à aligner sur l'utilisateur de l'image pour n8n, T22).
 
-- [ ] **Étape 1 : tests e2e qui échouent** (`RUCHE_IT=1`, VM) — `e2e_web_behind_tls` : `ruche init`, `unlock`, `apply` d'un namespace, d'une policy, d'un service web et d'une `porte` → `curl --resolve` HTTPS renvoie 200 (certificat Pebble). `e2e_restart_keeps_containers` : `systemctl restart ruche` → le pid du conteneur web est inchangé. `e2e_secret_injected` : variable d'environnement visible dans le conteneur, absente de `ruche get` et du journal d'audit.
-- [ ] **Étapes 2–4 :** verts dans la VM ; sortie collée dans le rapport.
-- [ ] **Étape 5 :** commit `wire ruche server end to end`.
+**Livré en T20c :**
+- `crates/ruche/src/routes.rs` : contrôles de l'`apply` dépendant de l'état (portes : domaines, cible, socle, quota ; envols : pas plus large que le parent ; namespace : quota de ports ≤ parent), branchés dans l'API par `ApiContext::validate` (422 avec diagnostics, refus audité) ; table de routage construite à chaque tour (instances prêtes → amonts, ports dédiés attribués et rendus, sources du socle par défaut, sorties par projet).
+- `crates/ruche/src/edge.rs` : entrée (`run_ingress` sur `--https`, 80 seulement si une porte le demande), sortie sur `passerelle:3128` de chaque projet, `CertStore` scellé par la clé du namespace plateforme et stocké dans l'état (blobs `proxy/…`, écriture par une tâche, copie mémoire en attendant), boucle ACME après déverrouillage.
+- Options : `--https`, `--http`, `--acme-annuaire` (Let's Encrypt par défaut), `--acme-contact`, `--acme-racine`.
+- `packaging/ruche.service` : `KillMode=process`, conteneurs hors du cgroup de l'unité.
+- Tests : `routes` (6 tests hôte), `state_validator_refusal_is_422_and_audited` (API), `e2e_tls.rs` (VM, systemd, Pebble avec validation TLS-ALPN-01 réelle). Le harnais Pebble est partagé (`ruche-proxy/tests/support/pebble.rs`), les outils des tests VM du démon aussi (`crates/ruche/tests/common`).
+
+- [x] **Étape 1 : tests e2e qui échouent** (`RUCHE_IT=1`, VM) — `e2e_web_behind_tls` : `ruche init`, `unlock`, `apply` d'un namespace, d'une policy, d'un service web et d'une `porte` → `curl --resolve` HTTPS renvoie 200 (certificat Pebble). `e2e_restart_keeps_containers` : `systemctl restart ruche` → le pid du conteneur web est inchangé. `e2e_secret_injected` : variable d'environnement visible dans le conteneur, absente de `ruche get` et du journal d'audit.
+- [x] **Étapes 2–4 :** verts dans la VM ; sortie collée dans le rapport.
+- [x] **Étape 5 :** commit `wire ruche server end to end`.
 
 ### Tâche 21 : banc de mesure
 

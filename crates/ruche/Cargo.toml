@@ -32,6 +32,7 @@ nix = { workspace = true, features = ["process"] }
 zeroize.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+rustls.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
@@ -46,6 +47,9 @@ sha2.workspace = true
 hex.workspace = true
 flate2.workspace = true
 tar.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
+hickory-proto.workspace = true
 
 [lints]
 workspace = true

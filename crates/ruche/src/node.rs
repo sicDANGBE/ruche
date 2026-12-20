@@ -1,5 +1,5 @@
 //! Sous-systèmes du nœud : pare-feu, pilote de conteneurs, réconciliateur,
-//! DNS des projets. Le proxy s'y ajoute en T20c.
+//! DNS des projets, proxy d'entrée et de sortie, certificats.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -17,12 +17,12 @@ use tokio::sync::watch;
 
 use crate::daemon::ServerOptions;
 use crate::driver::{Paths, RuntimeDriver};
+use crate::edge::Edge;
 use crate::keyring::{Keyring, SecretReader};
 
 /// Rythme de la boucle de réconciliation.
 const TICK: Duration = Duration::from_secs(1);
-/// Port du proxy de sortie sur la passerelle de chaque projet.
-const EGRESS_PORT: u16 = 3128;
+use ruche_proxy::egress::EGRESS_PORT;
 /// Préfixe des ponts des projets.
 const BRIDGE_PREFIX: &str = "rb-";
 
@@ -204,6 +204,7 @@ pub async fn start(
         state.clone(),
         keyring.clone(),
     )?;
+    let keyring_for_edge = keyring.clone();
     let mut rec = Reconciler::new(
         driver.clone(),
         SecretReader(keyring),
@@ -215,6 +216,7 @@ pub async fn start(
     }
     let endpoints = rec.endpoints();
     let upstream = upstream_dns();
+    let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge)?;
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
@@ -231,6 +233,25 @@ pub async fn start(
             last = status;
             let eps = endpoints.borrow().clone();
             sync_dns(&driver, &state, &eps, &mut dns, &mut failed, upstream).await;
+            let (table, log) = driver.route_table(&eps).await;
+            for l in log {
+                eprintln!("ruche : {l}");
+            }
+            let table = Arc::new(table);
+            edge.table.send_if_modified(|t| {
+                let changed = **t != *table;
+                if changed {
+                    *t = table.clone();
+                }
+                changed
+            });
+            let gws: Vec<(NamespacePath, Ipv4Addr)> = driver
+                .projects()
+                .await
+                .into_iter()
+                .map(|(ns, net)| (ns, net.gateway))
+                .collect();
+            edge.sync_egress(&gws).await;
         }
     });
     Ok(Node { tasks: vec![task] })

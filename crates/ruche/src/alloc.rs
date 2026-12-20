@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use ruche_core::NamespacePath;
-use ruche_net::Ipam;
+use ruche_net::{Ipam, PortRange};
 use ruche_runtime::spec::UidRange;
 use ruche_state::Store;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,9 @@ pub struct Alloc {
     pub ipam: Ipam,
     /// Plage d'uid par projet (numéro de tranche, à partir de 1).
     slots: BTreeMap<String, u32>,
+    /// Ports des portes `tls`.
+    #[serde(default)]
+    pub ports: PortRange,
 }
 
 impl Alloc {

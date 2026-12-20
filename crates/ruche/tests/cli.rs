@@ -66,6 +66,7 @@ fn server() -> Server {
             audit,
             sealer: Arc::new(Open),
             resolve: Arc::new(move |_, _| admin.clone()),
+            validate: Arc::new(|_, _| vec![]),
         };
         tokio::spawn(serve(listener, ctx));
     });
