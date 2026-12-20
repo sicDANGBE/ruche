@@ -7,7 +7,7 @@
 #   recommandée, défaut <travail>/noble.img), RUCHE_BENCH_DIR (travail, défaut
 #   ~/.cache/ruche-bench), RUCHE_BENCH_CA (autorité à ajouter dans la VM, si le
 #   réseau passe par un proxy qui intercepte TLS), RUCHE_BENCH_KEEP=1 (garder
-#   la dernière VM allumée).
+#   la dernière VM allumée), RUCHE_BENCH_OUT (dossier des résultats).
 # Résultats : bench/results/<date>/.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,7 +24,7 @@ while [ $# -gt 0 ]; do
 done
 WORK=${RUCHE_BENCH_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ruche-bench}
 IMAGE=${RUCHE_BENCH_IMAGE:-$WORK/noble.img}
-OUT=$ROOT/bench/results/$(date +%Y-%m-%d)
+OUT=${RUCHE_BENCH_OUT:-$ROOT/bench/results/$(date +%Y-%m-%d)}
 PORT=2223
 TARGET=x86_64-unknown-linux-musl
 KEY=$WORK/id_ed25519

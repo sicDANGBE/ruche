@@ -50,6 +50,7 @@ Variables utiles :
 - `RUCHE_BENCH_IMAGE` : image cloud qcow2 (Debian 13 « genericcloud »
   recommandée ; par défaut `<dossier de travail>/noble.img`) ;
 - `RUCHE_BENCH_DIR` : dossier de travail (par défaut `~/.cache/ruche-bench`) ;
+- `RUCHE_BENCH_OUT` : dossier des résultats (par défaut `bench/results/<date du lancement>`) ;
 - `RUCHE_BENCH_CA` : autorité de certification à installer dans la VM quand
   le réseau passe par un proxy qui intercepte TLS.
 
