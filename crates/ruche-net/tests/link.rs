@@ -174,3 +174,32 @@ fn cluster_range_closed_unless_assigned() {
     drop((open, closed));
     firewall();
 }
+
+#[test]
+#[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
+fn replaced_instance_is_reachable_at_once_by_peers_that_knew_the_old_one() {
+    let mut ipam = Ipam::default();
+    firewall();
+    let net = project(&mut ipam, "e/swap");
+    let a = instance(&mut ipam, "e/swap", &net, "swap-a");
+    let addr;
+    {
+        let b = instance(&mut ipam, "e/swap", &net, "swap-b1");
+        addr = b.addr;
+        let _l = listen_inside(&b, 5432);
+        connect_from(&a, SocketAddr::from((addr, 5432))).expect("première instance joignable");
+    }
+    // Même adresse, nouvelle instance (cas d'une reprise après arrêt) :
+    // le cache ARP de `a` ne doit pas la rendre injoignable.
+    let netns = Path::new("/run/ruche-it/netns").join("swap-b2");
+    create_netns(&netns).unwrap();
+    attach("swap-b2", &netns, &net, addr).unwrap();
+    let b2 = Inst {
+        id: "swap-b2".into(),
+        netns,
+        addr,
+    };
+    let _l = listen_inside(&b2, 5432);
+    connect_from(&a, SocketAddr::from((addr, 5432)))
+        .expect("nouvelle instance joignable tout de suite à la même adresse");
+}

@@ -14,6 +14,7 @@ use crate::{NetError, ProjectNet};
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_NEWADDR: u16 = 20;
+const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MASTER: u16 = 10;
 const IFLA_LINKINFO: u16 = 18;
@@ -197,6 +198,7 @@ pub fn attach(
     m.nest(VETH_INFO_PEER);
     m.raw(&ifinfo(0, 0, 0));
     m.attr_str(IFLA_IFNAME, CONTAINER_IF);
+    m.attr(IFLA_ADDRESS, &instance_mac(addr));
     m.attr_u32(IFLA_NET_NS_FD, ns.as_raw_fd() as u32);
     m.end();
     m.end();
@@ -219,7 +221,31 @@ pub fn attach(
     })
 }
 
+/// Adresse MAC de l'`eth0` d'une instance, tirée de son IP (préfixe local
+/// 02:52). Une instance qui reprend l'IP de la précédente garde ainsi la même
+/// MAC : les caches ARP de l'hôte et des autres conteneurs restent justes,
+/// au lieu de viser l'ancienne MAC pendant 5 à 30 s.
+pub fn instance_mac(addr: Ipv4Addr) -> [u8; 6] {
+    let o = addr.octets();
+    [0x02, 0x52, o[0], o[1], o[2], o[3]]
+}
+
 /// Chemin conventionnel du netns d'une instance.
 pub fn netns_path(root: &Path, instance: &str) -> PathBuf {
     root.join(instance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_mac_is_local_unicast_and_follows_the_ip() {
+        let a = instance_mac(Ipv4Addr::new(10, 88, 1, 3));
+        assert_eq!(a, [0x02, 0x52, 10, 88, 1, 3]);
+        assert_eq!(a[0] & 0x01, 0, "unicast");
+        assert_eq!(a[0] & 0x02, 0x02, "administrée localement");
+        assert_eq!(a, instance_mac(Ipv4Addr::new(10, 88, 1, 3)), "stable");
+        assert_ne!(a, instance_mac(Ipv4Addr::new(10, 88, 1, 4)));
+    }
 }
