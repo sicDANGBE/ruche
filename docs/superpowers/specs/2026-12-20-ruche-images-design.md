@@ -1,7 +1,7 @@
 # Ruche : construction et durcissement des images
 
 - Date : 2026-12-20
-- Statut : **décisions 1 à 9 validées par le propriétaire le 2026-12-21** ; reste le bris de glace (§9.2.1)
+- Statut : **décisions 1 à 9 validées par le propriétaire le 2026-12-21** ; reste le détail du traçage sur clé (§9.2.2)
 - Portée : jalons suivant le jalon 1. Rien ici ne modifie le jalon 1.
 - Conventions de lecture : celles du document de conception principal (`2026-12-19-ruche-design.md`) : **[À VALIDER]**, **[RISQUE]**, **[LICENCE ?]**.
 
@@ -229,7 +229,7 @@ L'application n'est ni redémarrée, ni modifiée, et son image ne change pas.
 
 **Décidé par le propriétaire le 2026-12-21.** Les secrets sont montés dans `/run/secrets`. Le processus de l'application tourne dans un environnement distinct de celui du débogage : même en débogage, on ne peut lire ni l'environnement ni les secrets du conteneur. Le conteneur de débogage peut en revanche apporter ses propres variables et ses propres secrets. Le débogage est moins complet, la sécurité nettement meilleure ; ce choix est assumé.
 
-Il n'y a donc **plus de mode `tracer` sur une instance en marche**. Un seul mode, avec ces protections, toutes exigées ensemble :
+Il n'y a donc **pas de mode `tracer` ouvert à tous sur une instance en marche** ; la seule exception est le traçage sur clé, fermé par défaut (§9.2.2). Le mode normal a ces protections, toutes exigées ensemble :
 
 | Fuite possible avec un espace de processus partagé | Parade |
 |---|---|
@@ -277,9 +277,32 @@ Ce que la garantie ne couvre pas, et qu'il faut écrire noir sur blanc :
 - **Le trafic en clair.** Une application qui parle à sa base sans TLS fait passer des données, parfois des identifiants, en clair dans le réseau partagé. La capture est limitée aux en-têtes (tableau ci-dessus), mais le vrai remède est le chiffrement est-ouest (mTLS, prévu au jalon multi-nœud).
 - **Les secrets en variables d'environnement** restent possibles pour les images qui ne savent pas lire de fichier. La garantie vis-à-vis du débogage tient quand même (environnement illisible), mais une variable fuit par d'autres chemins (processus enfants, journaux d'erreur). D'où la recommandation `/run/secrets` par défaut.
 - **L'administrateur de la plateforme** (root sur la VM) peut tout lire. La garantie protège des personnes qui déboguent, pas de celles qui administrent la machine.
-- **Bris de glace.** Il arrivera qu'un problème de production ne se diagnostique qu'en traçant l'instance réelle. Proposition : aucun moyen par défaut ; une politique de namespace peut activer un mode « bris de glace » qui exige deux personnes (même principe que le déverrouillage Shamir), envoie une alerte, et dont la session est entièrement journalisée. **[À VALIDER]** Recommandation : ne pas le livrer dans le premier jalon débogage, et attendre un vrai besoin.
+- **Traçage d'urgence de la production** : il arrivera qu'un problème ne se diagnostique qu'en traçant l'instance réelle. Réponse retenue : traçage conditionné à une clé fournie au lancement (§9.2.2).
 
-En résumé : l'option vaut le coût. La perte de `strace` en direct est la seule vraie gêne, et la copie traçable en compense l'essentiel.
+En résumé : l'option vaut le coût. La perte de `strace` en direct est la seule vraie gêne, et la copie traçable en compense l'essentiel, et le traçage sur clé (§9.2.2) couvre les cas restants.
+
+### 9.2.2 Traçage de l'instance réelle sur clé
+
+**Proposé par le propriétaire le 2026-12-21** : `strace` (et outils voisins) sur l'instance de production n'est possible que si l'on présente une clé fournie au lancement du service. C'est la seule exception à la garantie du §9.2, et elle est fermée par défaut.
+
+Mise en œuvre proposée :
+
+- **La clé est une paire de clés, pas un mot de passe.** Le service déclare au déploiement une ou plusieurs **clés publiques** Ed25519 au format SSH (`trace.cles = ["ssh-ed25519 AAAA… romeo"]`). La clé privée reste chez la personne (fichier, agent SSH, clé matérielle de type YubiKey). Ruche ne stocke jamais de clé privée ni de mot de passe : une fuite de l'état de Ruche ne permet pas de tracer.
+- **Ouverture** : `ruche debug web --tracer` reçoit du démon un défi (identifiant de l'instance, durée demandée, nonce, heure), le fait signer par la clé privée locale, et le démon vérifie la signature contre les clés publiques **avec lesquelles l'instance a démarré**. La signature ne vaut que pour cette instance et cette session.
+- **Liée au lancement** : les clés publiques font partie de la spécification de l'instance au démarrage. En ajouter une demande un redéploiement (donc un redémarrage, visible et audité). On peut en revanche **retirer** une clé ou tout couper à chaud.
+- **Session** : le conteneur de débogage entre alors dans le user namespace de l'application, avec `CAP_SYS_PTRACE` limitée à ce user namespace (sans effet sur l'hôte) et un seccomp qui autorise `ptrace`. Durée courte (15 min par défaut, 60 max), une seule session à la fois par instance.
+- **Révocation** : `ruche debug revoke web [--cle <empreinte>]` ferme immédiatement les sessions ouvertes et inscrit la clé dans une liste de refus (état Raft), sans redémarrer l'instance. Une clé perdue se révoque de la même façon.
+- **Journalisation** : entrée d'audit à l'ouverture et à la fermeture, avec l'empreinte de la clé, l'utilisateur, l'instance, la durée et les outils, plus une **alerte** envoyée aux admins du namespace. Le contenu de la trace n'est **jamais** journalisé (il contient forcément des secrets).
+- **Après une session**, Ruche marque les secrets du service comme « exposés » et propose leur rotation (`ruche secret rotate --service web`).
+- Option par politique de namespace : exiger **deux** signatures de deux clés différentes (deux personnes), pour la production.
+
+Avis critique :
+
+- **Bon choix sur le fond** : la décision de rendre une instance traçable est prise au lancement, par la personne qui déploie, et non au moment de l'incident par la personne qui débogue. Sans la clé, le droit `debug` reste sans accès aux secrets.
+- **Limite à connaître** : la clé ne protège pas contre quelqu'un qui a le droit de **déployer**. Il peut redéployer avec sa propre clé, ou plus simplement avec une image qui imprime les secrets. Le droit de déployer donne déjà, de fait, l'accès aux secrets ; c'est vrai de toutes les plateformes. La clé protège donc contre les personnes qui déboguent, pas contre celles qui déploient. Le redéploiement, lui, laisse une trace dans l'audit.
+- **Ne pas en faire un mot de passe** généré par Ruche et affiché au lancement : il finirait dans un gestionnaire de tickets ou une conversation, et Ruche devrait le stocker. La paire de clés évite les deux.
+- **Perte de la clé** : plus de traçage possible jusqu'au prochain déploiement avec une nouvelle clé. C'est acceptable, et cohérent avec « fermé par défaut ».
+- **[RISQUE]** Le module Yama du noyau (`kernel.yama.ptrace_scope`) vaut 1 sur Ubuntu et Debian : le traçage d'un processus non enfant demande alors `CAP_SYS_PTRACE` dans le user namespace de la cible, ce que la session donne. Avec la valeur 2 ou 3, le traçage est impossible ; `ruche check` le signale.
 
 Le noyau permet ce montage sans donner de privilège au conteneur : c'est le démon (root sur l'hôte) qui fait entrer le conteneur de débogage dans les namespaces réseau et processus de l'instance, au moment de le créer.
 
@@ -305,10 +328,10 @@ Les outils arrivent sous forme d'**images d'outils** OCI, tirées par le démon,
 ### 9.6 Ce qui n'est pas possible
 
 - Modifier l'application en marche depuis le débogage : volontairement impossible (`/cible` est en lecture seule). Pour corriger, on déploie une nouvelle version.
-- Lire les secrets ou l'environnement de l'application, ou tracer l'instance réelle : volontairement impossible (§9.2).
+- Lire les secrets ou l'environnement de l'application : volontairement impossible (§9.2). Tracer l'instance réelle : seulement avec une clé déclarée au lancement (§9.2.2).
 - Déboguer une instance arrêtée : `ruche debug web --copie` (copie traçable, §9.2.1), avec les secrets de débogage, jamais les vrais.
 
-Décidé le 2026-12-21 : principe, droits et limites par défaut validés par le propriétaire, puis garantie « aucun accès aux secrets » (§9.2). **[À VALIDER]** Bris de glace (§9.2.1).
+Décidé le 2026-12-21 : principe, droits et limites par défaut validés par le propriétaire, puis garantie « aucun accès aux secrets » (§9.2). **[À VALIDER]** Détails du traçage sur clé (§9.2.2).
 
 ---
 
@@ -347,7 +370,7 @@ Ajouté ici :
 | Images A | `ruche image check` (profil §3), niveaux d'admission (§4), `ruche harden` sans `--minimal`, SBOM, signature Ed25519 |
 | Images B | `ruche build` avec `Dockerfile` (§7.1), registre intégré (§7.5), `ruche deploy` |
 | Images C | Socles option 1 (§5.2), `ruche build` sans `Dockerfile` (§7.2) |
-| Débogage | `ruche debug` sans accès aux secrets, `ruche debug env`, secrets de débogage, copie traçable, images d'outils, réseau partagé et jumeau, capture côté hôte, secrets en fichiers. Indépendant des jalons images : peut passer en premier |
+| Débogage | `ruche debug` sans accès aux secrets, `ruche debug env`, secrets de débogage, copie traçable, traçage sur clé, images d'outils, réseau partagé et jumeau, capture côté hôte, secrets en fichiers. Indépendant des jalons images : peut passer en premier |
 | Images D | Assembleur de socles maison (option 2), `--minimal`, scan intégré |
 
 Chaque jalon a son propre plan détaillé, à valider avant tout code.
@@ -370,7 +393,7 @@ Validées par le propriétaire le 2026-12-21 (recommandations retenues pour 1 à
 
 Reste à valider :
 
-10. Mode « bris de glace » pour tracer une instance réelle (§9.2.1). Recommandation : pas dans le premier jalon débogage.
+10. Traçage de la production conditionné à une clé fournie au lancement (principe proposé par le propriétaire). Détails à valider : paire de clés Ed25519 au format SSH plutôt que mot de passe, liée au lancement, révocable à chaud, alerte et rotation proposée des secrets après usage, option deux personnes par namespace (§9.2.2).
 
 ## Sources consultées (2026-12-20)
 
