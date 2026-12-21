@@ -314,7 +314,7 @@ Chaque jalon a son propre plan détaillé, à valider avant tout code.
 1. Pas de format maison : OCI + profil Ruche + attestations (§2).
 2. Règles du profil et niveaux d'admission, défaut `durci` (§3, §4).
 3. Socles : reprendre des images durcies existantes d'abord, assembleur maison ensuite (§5.2).
-4. Publication d'un catalogue de socles malgré les obligations GPL sur leur contenu, ou seulement des recettes que chacun construit chez soi (§5.2, **[LICENCE ?]**).
+4. Publication d'un catalogue de socles malgré les obligations GPL sur leur contenu, ou seulement des recettes que chacun construit chez soi (§5.2, **[LICENCE ?]**). Recommandation : recettes d'abord, publication une fois la question des sources GPL réglée.
 5. Construction par défaut hors des nœuds (poste ou CI) (§7.4).
 6. Registre intégré livré avec `ruche build` (§7.5).
 7. Ordre des jalons (§11).
