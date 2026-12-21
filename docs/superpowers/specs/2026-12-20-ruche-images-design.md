@@ -1,7 +1,7 @@
 # Ruche : construction et durcissement des images
 
 - Date : 2026-12-20
-- Statut : **proposition, en attente de validation**
+- Statut : **décisions 1 à 9 validées par le propriétaire le 2026-12-21** ; reste le bris de glace (§9.2.1)
 - Portée : jalons suivant le jalon 1. Rien ici ne modifie le jalon 1.
 - Conventions de lecture : celles du document de conception principal (`2026-12-19-ruche-design.md`) : **[À VALIDER]**, **[RISQUE]**, **[LICENCE ?]**.
 
@@ -217,33 +217,77 @@ Le conteneur de débogage :
 
 - **partage** avec l'instance ciblée le namespace réseau (même IP, mêmes ports, mêmes règles de sortie, il voit le même trafic) et le namespace des processus (il voit les processus de l'application avec `ps`, `top`) ;
 - **ne partage pas** son système de fichiers : il a sa propre racine, construite depuis une image d'outils (§9.3), avec une couche inscriptible en tmpfs qui disparaît à la fin ;
-- voit la racine de l'application **en lecture seule** sous `/cible` (couches de l'image, plus les volumes en lecture seule), pour lire une configuration ou un journal sans pouvoir rien modifier (en mode `observer`, seuls les fichiers lisibles par tous sont lisibles, car le conteneur n'a pas les uid de l'application ; le mode `tracer` lit tout) ;
+- voit la racine de l'application **en lecture seule** sous `/cible` (couches de l'image, plus les volumes en lecture seule), pour lire une configuration ou un journal sans pouvoir rien modifier (seuls les fichiers lisibles par tous sont lisibles, car le conteneur n'a pas les uid de l'application ; `/run/secrets` n'y figure jamais, §9.2) ;
 - tourne dans **son propre cgroup**, avec ses propres plafonds CPU et mémoire (par défaut 0,25 CPU et 128 Mio, poids CPU minimal). S'il consomme trop, c'est lui qui est tué, jamais l'application : sa mémoire n'est pas comptée dans celle du service ;
 - garde toutes les protections d'exécution (seccomp, Landlock, `no_new_privs`, aucune capacité) ;
 - a une **durée de vie limitée** (30 min par défaut, `--ttl`), puis il est détruit avec tout ce qu'il contient ;
-- est **journalisé dans l'audit** : qui, quelle instance, quel mode, quelles images d'outils, début et fin.
+- est **journalisé dans l'audit** : qui, quelle instance, quelles images d'outils, quelles variables et secrets de débogage, début et fin.
 
 L'application n'est ni redémarrée, ni modifiée, et son image ne change pas.
 
-### 9.2 Deux modes
+### 9.2 Garantie : le débogage ne voit jamais les secrets
 
-| | `observer` (défaut) | `tracer` |
-|---|---|---|
-| User namespace | Le sien, avec une plage d'uid distincte de celle de l'application | Celui de l'application |
-| Voir les processus, leurs commandes, leur consommation | Oui | Oui |
-| Lire la mémoire d'un processus, `strace`, `gdb`, profileur | Non (le noyau le refuse : autre propriétaire) | Oui |
-| Lire l'environnement des processus (donc les secrets passés en variables) | Non | **Oui** : averti à l'ouverture |
-| Droit requis | `debug` sur le namespace | `debug-tracer`, réservé à l'admin projet par défaut |
+**Décidé par le propriétaire le 2026-12-21.** Les secrets sont montés dans `/run/secrets`. Le processus de l'application tourne dans un environnement distinct de celui du débogage : même en débogage, on ne peut lire ni l'environnement ni les secrets du conteneur. Le conteneur de débogage peut en revanche apporter ses propres variables et ses propres secrets. Le débogage est moins complet, la sécurité nettement meilleure ; ce choix est assumé.
 
-Le mode `observer` suffit pour la plupart des diagnostics (réseau, DNS, fichiers, charge). Le mode `tracer` existe parce qu'il faut parfois un `strace` en production, mais il voit forcément ce que voit l'application, secrets compris : c'est donc un droit séparé.
+Il n'y a donc **plus de mode `tracer` sur une instance en marche**. Un seul mode, avec ces protections, toutes exigées ensemble :
 
-Le noyau permet ce montage sans privilège dans le conteneur : c'est le démon (root sur l'hôte) qui fait entrer le conteneur de débogage dans les namespaces réseau et processus de l'instance, au moment de le créer.
+| Fuite possible avec un espace de processus partagé | Parade |
+|---|---|
+| `/proc/<pid>/environ` (variables de l'application) | User namespace et plage d'uid distincts de ceux de l'application : le noyau refuse la lecture (contrôle d'accès de type ptrace) |
+| `/proc/<pid>/root`, donc `/run/secrets` et toute la racine | Même contrôle noyau : refusé. `/run/secrets` n'est jamais monté dans `/cible` |
+| `/proc/<pid>/mem`, `ptrace`, `strace`, `gdb`, `py-spy` | Refusés par le noyau (autre propriétaire), pas de `CAP_SYS_PTRACE`, `ptrace` et `process_vm_readv` refusés par le seccomp du débogage |
+| `/proc/<pid>/cmdline` (lisible par tous, d'ordinaire) | `/proc` du débogage monté par le démon avec `hidepid=invisible` (noyau ≥ 5.8) ; la liste des processus est fournie par le démon (`rps`, §9.3) avec le nom du programme, l'utilisateur, CPU, mémoire, mais **sans les arguments**. En plus, la configuration refuse un secret placé dans `cmd` ou `args` (erreur dédiée) |
+| Fichiers de l'application lisibles par tous | `/cible` en lecture seule ; P3 interdit les fichiers inscriptibles par tous ; une règle P11 avertit si un fichier lisible par tous ressemble à un secret |
+| Vidages mémoire (core dumps) après un plantage | Désactivés par défaut pour les services (`RLIMIT_CORE = 0`) ; s'ils sont activés, ils sont chiffrés avec la clé du namespace et lisibles seulement avec le droit de lecture des secrets |
+| Capture réseau (§9.5) | Par défaut, en-têtes seulement (96 premiers octets de chaque paquet) ; contenu complet seulement avec le droit de lecture des secrets |
+
+**Voir quelles variables existent, sans leur valeur** : `ruche debug env web` affiche, depuis la configuration (pas depuis le processus), les noms des variables et des fichiers de secrets :
+
+```
+NODE_ENV        = production                  (valeur en clair de la configuration)
+DATABASE_URL    = •••••• secret db-url, version 3, modifié le 2026-12-18
+/run/secrets/db = •••••• secret db, version 7, modifié le 2026-12-20
+```
+
+Cela répond à la question la plus fréquente en débogage (« la bonne version du secret est-elle déployée ? ») sans rien révéler.
+
+**Apporter son propre environnement** : `ruche debug web --env CLE=valeur --secret db-lecture` donne au conteneur de débogage ses propres variables et ses propres secrets. On peut prévoir dans le namespace des **secrets de débogage** (par exemple un compte de base de données en lecture seule), marqués `usage = "debug"`, que seul le débogage peut recevoir.
+
+### 9.2.1 Analyse critique de cette garantie
+
+Le propriétaire a demandé un avis critique. Les bienfaits sont réels, mais la garantie a des limites qu'il faut connaître.
+
+Ce qu'on gagne :
+
+- **Le droit de déboguer n'est plus le droit de lire les secrets.** C'est le gain principal, surtout pour la cible (petites équipes) : on peut donner `debug` à un développeur ou à un prestataire sans lui donner les mots de passe de production.
+- Un poste de débogage compromis, ou un outil téléchargé piégé dans le bac à sable, ne peut pas voler les secrets.
+- La règle est simple à expliquer et à auditer : aucun chemin du débogage vers les secrets, sans exception.
+
+Ce qu'on perd :
+
+- **Plus de `strace`, `gdb`, profileur ni `jstack` en direct** sur l'instance de production. Les fuites mémoire, interblocages et lenteurs fines deviennent plus difficiles à diagnostiquer. Compensations proposées :
+  - **copie traçable** : `ruche debug web --copie` lance une copie de l'instance (même image, même configuration, sans trafic entrant) avec les **secrets de débogage** à la place des vrais ; là, `strace`, `gdb` et le profileur sont permis, car il n'y a rien à protéger. Limite : on ne reproduit pas toujours un problème qui dépend du trafic réel ;
+  - **signaux sur liste blanche** envoyés par le démon : `SIGQUIT` à une JVM imprime l'état des threads dans le journal, sans ptrace ;
+  - **observabilité intégrée à l'application** (métriques, traces, profileur continu exposé sur un port interne), à encourager dans les socles ;
+  - **plus tard**, un traçage d'appels système fait par le démon (eBPF, crate `aya`, MIT OR Apache-2.0) qui ne remonte que les noms d'appels, les durées et les codes de retour, jamais les contenus. **[RISQUE]** coût de développement élevé ; à étudier séparément.
+
+Ce que la garantie ne couvre pas, et qu'il faut écrire noir sur blanc :
+
+- **Le réseau partagé.** Le débogage peut appeler les ports de l'application sur `localhost`. Si l'application expose elle-même ses variables (Spring Boot `/actuator/env`, `phpinfo()`, page d'administration), le débogage peut les lire par là. Ruche n'y peut rien au niveau du runtime ; la documentation et `ruche image check` signalent les cas connus.
+- **Le trafic en clair.** Une application qui parle à sa base sans TLS fait passer des données, parfois des identifiants, en clair dans le réseau partagé. La capture est limitée aux en-têtes (tableau ci-dessus), mais le vrai remède est le chiffrement est-ouest (mTLS, prévu au jalon multi-nœud).
+- **Les secrets en variables d'environnement** restent possibles pour les images qui ne savent pas lire de fichier. La garantie vis-à-vis du débogage tient quand même (environnement illisible), mais une variable fuit par d'autres chemins (processus enfants, journaux d'erreur). D'où la recommandation `/run/secrets` par défaut.
+- **L'administrateur de la plateforme** (root sur la VM) peut tout lire. La garantie protège des personnes qui déboguent, pas de celles qui administrent la machine.
+- **Bris de glace.** Il arrivera qu'un problème de production ne se diagnostique qu'en traçant l'instance réelle. Proposition : aucun moyen par défaut ; une politique de namespace peut activer un mode « bris de glace » qui exige deux personnes (même principe que le déverrouillage Shamir), envoie une alerte, et dont la session est entièrement journalisée. **[À VALIDER]** Recommandation : ne pas le livrer dans le premier jalon débogage, et attendre un vrai besoin.
+
+En résumé : l'option vaut le coût. La perte de `strace` en direct est la seule vraie gêne, et la copie traçable en compense l'essentiel.
+
+Le noyau permet ce montage sans donner de privilège au conteneur : c'est le démon (root sur l'hôte) qui fait entrer le conteneur de débogage dans les namespaces réseau et processus de l'instance, au moment de le créer.
 
 ### 9.3 Les outils et leur téléchargement
 
 Les outils arrivent sous forme d'**images d'outils** OCI, tirées par le démon, vérifiées par empreinte et soumises aux mêmes règles de registre que les autres images. Rien n'est installé dans l'application.
 
-- Images proposées : `ruche/debug` (shell, `ps`, `top`, `curl`, `dig`, `nc`, `ss`), `ruche/debug-reseau`, `ruche/debug-trace` (`strace`, `gdb`, `perf`), plus les outils propres à un langage (`jcmd`/`jstack` pour Java, `py-spy` pour Python). On peut empiler plusieurs images d'outils avec `--outils`.
+- Images proposées : `ruche/debug` (shell, `rps` (liste des processus fournie par le démon), `top`, `curl`, `dig`, `nc`, `ss`), `ruche/debug-reseau`, et `ruche/debug-trace` (`strace`, `gdb`, `perf`, `jstack`, `py-spy`), utilisable **seulement sur une copie traçable** (§9.2.1). On peut empiler plusieurs images d'outils avec `--outils`.
 - **Télécharger autre chose pendant la session** (`apk add`, `pip install`, un binaire) : les fichiers vont dans la couche tmpfs du conteneur de débogage, donc dans son bac à sable, et disparaissent à la fin. Ils ne touchent jamais la racine de l'application.
 - **Le piège du réseau partagé** : si le conteneur de débogage partage le réseau de l'application, lui ouvrir l'accès à un dépôt de paquets l'ouvrirait aussi à l'application. Ruche ne le fait donc pas. Deux solutions :
   - les outils sont tirés par le démon (images d'outils), pas depuis le réseau de l'application ;
@@ -256,14 +300,15 @@ Les outils arrivent sous forme d'**images d'outils** OCI, tirées par le démon,
 
 ### 9.5 Capture du trafic sans privilège
 
-`tcpdump` dans le conteneur demanderait la capacité `CAP_NET_RAW`, refusée. À la place, `ruche debug web --capture` fait capturer le trafic par le démon, côté hôte, sur l'interface virtuelle de l'instance, et envoie un fichier pcap (lisible avec Wireshark) au poste de l'utilisateur. Aucun privilège n'est donné au conteneur, et l'application ne voit rien. Le contenu chiffré (TLS) reste chiffré.
+`tcpdump` dans le conteneur demanderait la capacité `CAP_NET_RAW`, refusée. À la place, `ruche debug web --capture` fait capturer le trafic par le démon, côté hôte, sur l'interface virtuelle de l'instance, et envoie un fichier pcap (lisible avec Wireshark) au poste de l'utilisateur. Aucun privilège n'est donné au conteneur, et l'application ne voit rien. Par défaut, seuls les en-têtes sont capturés (§9.2) ; le contenu chiffré (TLS) reste chiffré dans tous les cas.
 
 ### 9.6 Ce qui n'est pas possible
 
 - Modifier l'application en marche depuis le débogage : volontairement impossible (`/cible` est en lecture seule). Pour corriger, on déploie une nouvelle version.
-- Déboguer une instance arrêtée : on lance alors `ruche debug web --copie`, qui démarre une instance de débogage à partir de la même image et de la même configuration, sans trafic entrant, et sans les secrets sauf demande explicite (droit `debug-tracer`).
+- Lire les secrets ou l'environnement de l'application, ou tracer l'instance réelle : volontairement impossible (§9.2).
+- Déboguer une instance arrêtée : `ruche debug web --copie` (copie traçable, §9.2.1), avec les secrets de débogage, jamais les vrais.
 
-**[À VALIDER]** Modes, droits, limites par défaut, et images d'outils proposées.
+Décidé le 2026-12-21 : principe, droits et limites par défaut validés par le propriétaire, puis garantie « aucun accès aux secrets » (§9.2). **[À VALIDER]** Bris de glace (§9.2.1).
 
 ---
 
@@ -279,8 +324,8 @@ Ajouté ici :
 
 - **Jamais de secret dans une image** : la règle P10 détecte les clés, jetons et fichiers `.env` dans les couches et bloque l'admission en niveau `durci`.
 - **Secrets de construction** : `RUN --mount=type=secret,id=npm` dans un `Dockerfile` (jeton de dépôt privé, par exemple) est pris en charge par `ruche build`. Le secret est monté en tmpfs le temps de l'étape et n'apparaît dans aucune couche ni dans l'historique de l'image.
-- **[À VALIDER] Secrets en fichiers plutôt qu'en variables** : au jalon 1, un secret est passé en variable d'environnement. Une variable fuit facilement : elle est héritée par tous les processus enfants, lisible dans `/proc/<pid>/environ`, et souvent imprimée dans les journaux d'erreur. Proposition : permettre `fichier = "/run/secrets/db"` (tmpfs, lisible seulement par l'utilisateur du conteneur, mode 0400), et le recommander par défaut pour les nouvelles configurations. La variable reste possible pour les images qui ne savent lire que l'environnement (beaucoup d'images officielles acceptent déjà `*_FILE`, par exemple `POSTGRES_PASSWORD_FILE`).
-- **Débogage** : le mode `observer` ne voit pas les secrets ; le mode `tracer` les voit et demande un droit séparé (§9.2).
+- **Secrets en fichiers plutôt qu'en variables (décidé par le propriétaire le 2026-12-21)** : au jalon 1, un secret est passé en variable d'environnement. Une variable fuit facilement : elle est héritée par tous les processus enfants, lisible dans `/proc/<pid>/environ`, et souvent imprimée dans les journaux d'erreur. Proposition : permettre `fichier = "/run/secrets/db"` (tmpfs, lisible seulement par l'utilisateur du conteneur, mode 0400), et c'est le défaut pour les nouvelles configurations. La variable reste possible pour les images qui ne savent lire que l'environnement (beaucoup d'images officielles acceptent déjà `*_FILE`, par exemple `POSTGRES_PASSWORD_FILE`).
+- **Débogage** : ne voit jamais les secrets ni l'environnement de l'application ; il affiche les noms des variables avec leurs valeurs masquées et peut apporter ses propres secrets de débogage (§9.2).
 
 ### 10.2 Rootless
 
@@ -302,24 +347,30 @@ Ajouté ici :
 | Images A | `ruche image check` (profil §3), niveaux d'admission (§4), `ruche harden` sans `--minimal`, SBOM, signature Ed25519 |
 | Images B | `ruche build` avec `Dockerfile` (§7.1), registre intégré (§7.5), `ruche deploy` |
 | Images C | Socles option 1 (§5.2), `ruche build` sans `Dockerfile` (§7.2) |
-| Débogage | `ruche debug` modes `observer` et `tracer`, images d'outils, réseau partagé et jumeau, capture côté hôte, secrets en fichiers. Indépendant des jalons images : peut passer en premier |
+| Débogage | `ruche debug` sans accès aux secrets, `ruche debug env`, secrets de débogage, copie traçable, images d'outils, réseau partagé et jumeau, capture côté hôte, secrets en fichiers. Indépendant des jalons images : peut passer en premier |
 | Images D | Assembleur de socles maison (option 2), `--minimal`, scan intégré |
 
 Chaque jalon a son propre plan détaillé, à valider avant tout code.
 
 ---
 
-## 12. Décisions demandées au propriétaire
+## 12. Décisions
+
+Validées par le propriétaire le 2026-12-21 (recommandations retenues pour 1 à 8) :
 
 1. Pas de format maison : OCI + profil Ruche + attestations (§2).
-2. Règles du profil et niveaux d'admission, défaut `durci` (§3, §4).
+2. Règles du profil et niveaux d'admission, défaut `durci`, `compat` pour le banc (§3, §4).
 3. Socles : reprendre des images durcies existantes d'abord, assembleur maison ensuite (§5.2).
-4. Publication d'un catalogue de socles malgré les obligations GPL sur leur contenu, ou seulement des recettes que chacun construit chez soi (§5.2, **[LICENCE ?]**). Recommandation : recettes d'abord, publication une fois la question des sources GPL réglée.
-5. Construction par défaut hors des nœuds (poste ou CI) (§7.4).
+4. Pas de catalogue publié pour l'instant : des recettes que chacun construit chez soi ; publication une fois la question des sources GPL réglée (§5.2).
+5. Construction par défaut hors des nœuds (poste ou CI) ; sur un nœud seulement sur demande, plafonnée (§7.4).
 6. Registre intégré livré avec `ruche build` (§7.5).
-7. Ordre des jalons (§11).
-8. Débogage éphémère : modes, droits et limites par défaut (§9).
-9. Secrets passés en fichiers et recommandés par défaut (§10.1).
+7. Ordre des jalons : débogage et Images A d'abord (§11).
+8. Débogage éphémère : principe, droits et limites par défaut (§9).
+9. Secrets en fichiers dans `/run/secrets` par défaut, et le débogage n'a jamais accès à l'environnement ni aux secrets de l'application ; il peut apporter les siens (§9.2, §10.1).
+
+Reste à valider :
+
+10. Mode « bris de glace » pour tracer une instance réelle (§9.2.1). Recommandation : pas dans le premier jalon débogage.
 
 ## Sources consultées (2026-12-20)
 
