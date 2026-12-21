@@ -294,13 +294,22 @@ Mise en œuvre proposée :
 - **Session** : le conteneur de débogage entre dans le user namespace de l'application, avec `CAP_SYS_PTRACE` limitée à ce user namespace (sans effet sur l'hôte) et un seccomp qui autorise `ptrace`. Une seule session à la fois par instance ; elle s'arrête à l'expiration du certificat (prolongation = nouveau MFA).
 - **Coffre verrouillé** (Ruche pas encore déverrouillé par Shamir) : aucun certificat de traçage ne peut être émis.
 - **Révocation** : `ruche debug revoke web` ou le retrait du droit `debug-tracer` ferme immédiatement les sessions en cours. Comme les certificats durent 15 minutes, il n'y a pas de liste de révocation à tenir longtemps.
-- **Journalisation** : audit de la demande (réussie ou refusée, y compris les échecs MFA), de l'émission, de l'ouverture et de la fermeture, avec l'empreinte du certificat ; **alerte** aux admins du namespace à chaque ouverture. Le contenu de la trace n'est jamais journalisé.
+- **Journalisation impossible à effacer (décidé par le propriétaire le 2026-12-21)** : ce qui compte n'est pas l'alerte mais la trace de qui, quoi, comment et quand, sans possibilité de suppression. L'alerte devient facultative.
+  - **Qui** : personne (identité Ruche), méthode MFA utilisée, poste d'origine (uid local ou adresse et certificat client), personne qui lui a donné le droit `debug-tracer` et quand.
+  - **Quoi** : namespace, service, instance, empreinte de l'image de l'application, secrets du service à ce moment (noms et versions, jamais les valeurs).
+  - **Comment** : empreintes des images d'outils, empreinte du certificat de traçage, **commandes lancées** dans la session (lignes saisies, relevées sur le terminal de la session qui passe par le démon, et programmes lancés, relevés par le démon via le cgroup de la session). Jamais leur sortie, qui contient forcément des secrets.
+  - **Quand** : demande (y compris les refus et les échecs MFA), émission du certificat, ouverture, chaque commande, fermeture ou expiration, révocation.
+  - **Écrit avant d'agir** : l'ouverture de session n'a lieu qu'**après** que l'entrée d'audit est validée dans l'état Raft. Chaque commande est journalisée avant d'être lancée. Si l'audit ne peut pas écrire, la session est refusée ou coupée (on préfère ne pas tracer plutôt que tracer sans trace).
+  - **Chaînage** : chaque entrée contient le hachage de la précédente (journal d'audit déjà prévu, conception principale §8.2.6), et pour le traçage le hachage de tête est inscrit dans Raft **à chaque entrée**, pas toutes les 100.
+  - **Copie hors de la machine** : chaque entrée de traçage est aussi envoyée, avant l'ouverture de la session, vers une destination en écriture seule configurée par namespace : stockage objet avec verrouillage en mode conformité (S3 Object Lock et équivalents, qui interdisent la suppression même au propriétaire du compte pendant la durée de rétention), ou un autre nœud Ruche au jalon multi-nœud. Sans destination configurée, le traçage reste possible mais `ruche check` et chaque session le signalent comme « effaçable localement ».
 - **Après une session**, Ruche marque les secrets du service comme « exposés » et propose leur rotation (`ruche secret rotate --service web`).
 
 Avis critique :
 
 - **Mieux que la version précédente de cette section** (clés publiques déclarées par service) : plus de clé à copier ou à perdre, transfert par simple changement de droit, durée de vie courte imposée.
-- **Le point de confiance se déplace** vers le coffre et la gestion des droits : un admin de namespace peut se donner `debug-tracer`. C'est acceptable parce que l'opération est journalisée et alertée ; mais il faut que l'alerte parte vers quelqu'un d'autre que la personne qui trace.
+- **« Sans possibilité de suppression » n'est vrai qu'avec une copie hors de la VM.** Sur une seule VM, root peut toujours effacer un fichier, y compris le journal Raft. Le chaînage rend l'effacement **détectable** (`ruche audit verify`), pas impossible. Seule la copie en écriture seule hors de la machine, écrite **avant** l'ouverture de la session, rend la trace réellement indélébile, y compris si la VM est ensuite compromise. Recommandation : l'exiger pour les namespaces de production (sans destination, pas de traçage), la laisser facultative ailleurs.
+- **Le point de confiance se déplace** vers le coffre et la gestion des droits : un admin de namespace peut se donner `debug-tracer`. C'est acceptable parce que ce don de droit est lui-même dans la trace indélébile, comme tout ce que la personne fait ensuite.
+- **Relever les commandes et pas leur sortie** est un compromis : on sait ce qui a été fait, sans recopier dans le journal les secrets qu'on cherche à protéger.
 - **Le MFA est la vraie barrière.** Sans lui, un poste de développeur volé suffirait. Le TOTP est simple à livrer ; il résiste moins à l'hameçonnage qu'une clé matérielle, d'où WebAuthn plus tard.
 - **Limite inchangée** : le droit de déployer donne déjà, de fait, accès aux secrets (une image peut les imprimer). Le traçage sur clé protège contre les personnes qui déboguent, pas contre celles qui déploient.
 - **[RISQUE]** Le module Yama du noyau (`kernel.yama.ptrace_scope`) vaut 1 sur Ubuntu et Debian : tracer un processus non enfant demande alors `CAP_SYS_PTRACE` dans le user namespace de la cible, ce que la session donne. Avec la valeur 2 ou 3, le traçage est impossible ; `ruche check` le signale.
@@ -393,7 +402,7 @@ Validées par le propriétaire le 2026-12-21 (recommandations retenues pour 1 à
 
 Reste à valider :
 
-10. Traçage de la production (principe du propriétaire, 2026-12-21) : une seule clé, délivrée par le coffre Ruche après MFA, valable 15 minutes. Détails à valider : autorisation par service au déploiement, droit `debug-tracer`, TOTP d'abord puis OIDC/WebAuthn, certificat par session limité à une instance, alerte et rotation proposée des secrets (§9.2.2).
+10. Traçage de la production (principe du propriétaire, 2026-12-21) : une seule clé, délivrée par le coffre Ruche après MFA, valable 15 minutes. Détails à valider : autorisation par service au déploiement, droit `debug-tracer`, TOTP d'abord puis OIDC/WebAuthn, certificat par session limité à une instance, rotation proposée des secrets. Journalisation impossible à effacer de qui, quoi, comment, quand (décidée) ; à valider : copie en écriture seule hors de la VM obligatoire pour tracer en production (§9.2.2).
 
 ## Sources consultées (2026-12-20)
 
