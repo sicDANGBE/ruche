@@ -16,7 +16,7 @@ VM neuve avec KVM (2 vCPU, 4 Go). Médianes ci-dessous ; détail et conditions :
 | RAM, avec les 3 services | 997 Mio | 414 Mio | **2,41×** |
 | CPU, plateforme seule | 87 m | 9 m | 9,4× |
 | CPU, avec les 3 services | 87 m | 12 m | **7,4×** |
-| redémarrage complet jusqu'aux sondes vertes | 26 s (écart 4 s) | 55 s (écart 43 s) | k3s 2× plus rapide |
+| redémarrage complet jusqu'aux sondes vertes | 26 s (écart 4 s) | 55 s (écart 43 s), **16,6 s après 85a2dc5** | Ruche 1,6× plus rapide |
 
 Les écarts entre passages (max − min) restent sous 70 Mio et 20 m : les
 rapports tiennent sur chaque passage, pas seulement en médiane.
@@ -28,7 +28,7 @@ rapports tiennent sur chaque passage, pas seulement en médiane.
   ≈ 8 Mio de RSS. k3s ajoute ≈ 670 Mio.
 - Le CPU de Ruche au repos est celui de la VM nue (9 m) ; k3s ajoute ≈ 80 m en
   continu (API, contrôleurs, sondes).
-- **Point faible : le redémarrage.** Après un arrêt complet, Ruche met 55 s
+- **Redémarrage : corrigé.** Avant le correctif, après un arrêt complet, Ruche met 55 s
   (35 à 79 s selon le passage) contre 26 s pour k3s. Cause trouvée dans les
   journaux puis reproduite en VM : une instance qui reprend l'IP de la
   précédente recevait une nouvelle adresse MAC, et le cache ARP de l'hôte et
@@ -38,7 +38,9 @@ rapports tiennent sur chaque passage, pas seulement en médiane.
   (2, 4, 8 s), d'où l'écart entre passages. Corrigé en 85a2dc5 : la MAC est
   tirée de l'IP (test VM `replaced_instance_is_reachable_at_once…`). Dans une
   VM sans KVM, PostgreSQL est désormais prêt au premier contrôle de sa sonde.
-  Temps de redémarrage à remesurer avec KVM.
+  Remesuré avec KVM (3 passages, [`kvm-redemarrage`](../bench/results/kvm-redemarrage/notes.md)) :
+  16,8, 16,6 et 16,3 s, contre 53, 33 et 45 s avant le correctif sur le même
+  poste, et 26 s pour k3s.
 - Premier passage, sans KVM (`bench/results/2026-12-20/`) : mêmes conclusions
   pour la RAM, mais CPU et temps gonflés par l'émulation ; k3s n'y revenait
   pas après un arrêt complet.
@@ -56,6 +58,5 @@ rapports tiennent sur chaque passage, pas seulement en médiane.
 
 ## Reste à faire
 
-- Remesurer le redémarrage avec KVM après 85a2dc5.
 - Journaliser la raison quand une instance est remplacée parce que sa sonde
   échoue (aujourd'hui seul « 0 prête(s) » apparaît).
