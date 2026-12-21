@@ -277,34 +277,34 @@ Ce que la garantie ne couvre pas, et qu'il faut écrire noir sur blanc :
 - **Le trafic en clair.** Une application qui parle à sa base sans TLS fait passer des données, parfois des identifiants, en clair dans le réseau partagé. La capture est limitée aux en-têtes (tableau ci-dessus), mais le vrai remède est le chiffrement est-ouest (mTLS, prévu au jalon multi-nœud).
 - **Les secrets en variables d'environnement** restent possibles pour les images qui ne savent pas lire de fichier. La garantie vis-à-vis du débogage tient quand même (environnement illisible), mais une variable fuit par d'autres chemins (processus enfants, journaux d'erreur). D'où la recommandation `/run/secrets` par défaut.
 - **L'administrateur de la plateforme** (root sur la VM) peut tout lire. La garantie protège des personnes qui déboguent, pas de celles qui administrent la machine.
-- **Traçage d'urgence de la production** : il arrivera qu'un problème ne se diagnostique qu'en traçant l'instance réelle. Réponse retenue : traçage conditionné à une clé fournie au lancement (§9.2.2).
+- **Traçage d'urgence de la production** : il arrivera qu'un problème ne se diagnostique qu'en traçant l'instance réelle. Réponse retenue : traçage avec une clé de 15 minutes délivrée après MFA (§9.2.2).
 
 En résumé : l'option vaut le coût. La perte de `strace` en direct est la seule vraie gêne, et la copie traçable en compense l'essentiel, et le traçage sur clé (§9.2.2) couvre les cas restants.
 
 ### 9.2.2 Traçage de l'instance réelle sur clé
 
-**Proposé par le propriétaire le 2026-12-21** : `strace` (et outils voisins) sur l'instance de production n'est possible que si l'on présente une clé fournie au lancement du service. C'est la seule exception à la garantie du §9.2, et elle est fermée par défaut.
+**Décidé par le propriétaire le 2026-12-21** : `strace` (et outils voisins) sur l'instance de production n'est possible qu'avec une clé de traçage. Une seule clé suffit (pas de double signature, jugée trop lourde). C'est l'API Ruche qui tient le registre des clés : la personne qui débogue s'authentifie en MFA auprès du coffre de Ruche, qui lui délivre une clé valable 15 minutes. Les droits se transfèrent donc en donnant un droit à une personne, sans faire circuler de clé.
 
 Mise en œuvre proposée :
 
-- **La clé est une paire de clés, pas un mot de passe.** Le service déclare au déploiement une ou plusieurs **clés publiques** Ed25519 au format SSH (`trace.cles = ["ssh-ed25519 AAAA… romeo"]`). La clé privée reste chez la personne (fichier, agent SSH, clé matérielle de type YubiKey). Ruche ne stocke jamais de clé privée ni de mot de passe : une fuite de l'état de Ruche ne permet pas de tracer.
-- **Ouverture** : `ruche debug web --tracer` reçoit du démon un défi (identifiant de l'instance, durée demandée, nonce, heure), le fait signer par la clé privée locale, et le démon vérifie la signature contre les clés publiques **avec lesquelles l'instance a démarré**. La signature ne vaut que pour cette instance et cette session.
-- **Liée au lancement** : les clés publiques font partie de la spécification de l'instance au démarrage. En ajouter une demande un redéploiement (donc un redémarrage, visible et audité). On peut en revanche **retirer** une clé ou tout couper à chaud.
-- **Session** : le conteneur de débogage entre alors dans le user namespace de l'application, avec `CAP_SYS_PTRACE` limitée à ce user namespace (sans effet sur l'hôte) et un seccomp qui autorise `ptrace`. Durée courte (15 min par défaut, 60 max), une seule session à la fois par instance.
-- **Révocation** : `ruche debug revoke web [--cle <empreinte>]` ferme immédiatement les sessions ouvertes et inscrit la clé dans une liste de refus (état Raft), sans redémarrer l'instance. Une clé perdue se révoque de la même façon.
-- **Journalisation** : entrée d'audit à l'ouverture et à la fermeture, avec l'empreinte de la clé, l'utilisateur, l'instance, la durée et les outils, plus une **alerte** envoyée aux admins du namespace. Le contenu de la trace n'est **jamais** journalisé (il contient forcément des secrets).
+- **Autorisation au lancement** : le service déclare au déploiement s'il peut être tracé (`trace = "autorise"`, fermé par défaut). Changer ce réglage demande un redéploiement, visible dans l'audit.
+- **Droit** : `debug-tracer` sur le namespace, donné à une personne (et retiré) par un admin du namespace. Transférer la capacité de tracer = donner ce droit à quelqu'un d'autre.
+- **MFA** : `ruche debug web --tracer` demande un second facteur. Au premier jalon débogage, TOTP (application d'authentification, RFC 6238), secret TOTP rangé dans le coffre de Ruche ; plus tard, le MFA du fournisseur d'identité OIDC (Keycloak, prévu au jalon multi-nœud) ou une clé matérielle (WebAuthn).
+- **Clé délivrée** : le coffre émet un **certificat de traçage** signé par une autorité de traçage propre au namespace, au nom de la personne, valable 15 minutes, et limité à **une instance**. Ce n'est pas une clé partagée qu'on fait tourner toutes les 15 minutes, mais une clé neuve par session, qui expire d'elle-même : même effet, et rien à faire tourner. Au jalon multi-nœud, le nœud qui fait tourner l'instance vérifie le certificat seul, sans redemander à l'API.
+- **Session** : le conteneur de débogage entre dans le user namespace de l'application, avec `CAP_SYS_PTRACE` limitée à ce user namespace (sans effet sur l'hôte) et un seccomp qui autorise `ptrace`. Une seule session à la fois par instance ; elle s'arrête à l'expiration du certificat (prolongation = nouveau MFA).
+- **Coffre verrouillé** (Ruche pas encore déverrouillé par Shamir) : aucun certificat de traçage ne peut être émis.
+- **Révocation** : `ruche debug revoke web` ou le retrait du droit `debug-tracer` ferme immédiatement les sessions en cours. Comme les certificats durent 15 minutes, il n'y a pas de liste de révocation à tenir longtemps.
+- **Journalisation** : audit de la demande (réussie ou refusée, y compris les échecs MFA), de l'émission, de l'ouverture et de la fermeture, avec l'empreinte du certificat ; **alerte** aux admins du namespace à chaque ouverture. Le contenu de la trace n'est jamais journalisé.
 - **Après une session**, Ruche marque les secrets du service comme « exposés » et propose leur rotation (`ruche secret rotate --service web`).
-- Option par politique de namespace : exiger **deux** signatures de deux clés différentes (deux personnes), pour la production.
 
 Avis critique :
 
-- **Bon choix sur le fond** : la décision de rendre une instance traçable est prise au lancement, par la personne qui déploie, et non au moment de l'incident par la personne qui débogue. Sans la clé, le droit `debug` reste sans accès aux secrets.
-- **Limite à connaître** : la clé ne protège pas contre quelqu'un qui a le droit de **déployer**. Il peut redéployer avec sa propre clé, ou plus simplement avec une image qui imprime les secrets. Le droit de déployer donne déjà, de fait, l'accès aux secrets ; c'est vrai de toutes les plateformes. La clé protège donc contre les personnes qui déboguent, pas contre celles qui déploient. Le redéploiement, lui, laisse une trace dans l'audit.
-- **Ne pas en faire un mot de passe** généré par Ruche et affiché au lancement : il finirait dans un gestionnaire de tickets ou une conversation, et Ruche devrait le stocker. La paire de clés évite les deux.
-- **Perte de la clé** : plus de traçage possible jusqu'au prochain déploiement avec une nouvelle clé. C'est acceptable, et cohérent avec « fermé par défaut ».
-- **[RISQUE]** Le module Yama du noyau (`kernel.yama.ptrace_scope`) vaut 1 sur Ubuntu et Debian : le traçage d'un processus non enfant demande alors `CAP_SYS_PTRACE` dans le user namespace de la cible, ce que la session donne. Avec la valeur 2 ou 3, le traçage est impossible ; `ruche check` le signale.
-
-Le noyau permet ce montage sans donner de privilège au conteneur : c'est le démon (root sur l'hôte) qui fait entrer le conteneur de débogage dans les namespaces réseau et processus de l'instance, au moment de le créer.
+- **Mieux que la version précédente de cette section** (clés publiques déclarées par service) : plus de clé à copier ou à perdre, transfert par simple changement de droit, durée de vie courte imposée.
+- **Le point de confiance se déplace** vers le coffre et la gestion des droits : un admin de namespace peut se donner `debug-tracer`. C'est acceptable parce que l'opération est journalisée et alertée ; mais il faut que l'alerte parte vers quelqu'un d'autre que la personne qui trace.
+- **Le MFA est la vraie barrière.** Sans lui, un poste de développeur volé suffirait. Le TOTP est simple à livrer ; il résiste moins à l'hameçonnage qu'une clé matérielle, d'où WebAuthn plus tard.
+- **Limite inchangée** : le droit de déployer donne déjà, de fait, accès aux secrets (une image peut les imprimer). Le traçage sur clé protège contre les personnes qui déboguent, pas contre celles qui déploient.
+- **[RISQUE]** Le module Yama du noyau (`kernel.yama.ptrace_scope`) vaut 1 sur Ubuntu et Debian : tracer un processus non enfant demande alors `CAP_SYS_PTRACE` dans le user namespace de la cible, ce que la session donne. Avec la valeur 2 ou 3, le traçage est impossible ; `ruche check` le signale.
+- Dépendances à vérifier au moment du plan : TOTP (`totp-rs` 6.0.0, MIT, vérifié sur crates.io le 2026-12-21), certificats via `rcgen` (déjà utilisé).
 
 ### 9.3 Les outils et leur téléchargement
 
@@ -328,7 +328,7 @@ Les outils arrivent sous forme d'**images d'outils** OCI, tirées par le démon,
 ### 9.6 Ce qui n'est pas possible
 
 - Modifier l'application en marche depuis le débogage : volontairement impossible (`/cible` est en lecture seule). Pour corriger, on déploie une nouvelle version.
-- Lire les secrets ou l'environnement de l'application : volontairement impossible (§9.2). Tracer l'instance réelle : seulement avec une clé déclarée au lancement (§9.2.2).
+- Lire les secrets ou l'environnement de l'application : volontairement impossible (§9.2). Tracer l'instance réelle : seulement si le service l'autorise au déploiement, avec une clé de 15 minutes délivrée après MFA (§9.2.2).
 - Déboguer une instance arrêtée : `ruche debug web --copie` (copie traçable, §9.2.1), avec les secrets de débogage, jamais les vrais.
 
 Décidé le 2026-12-21 : principe, droits et limites par défaut validés par le propriétaire, puis garantie « aucun accès aux secrets » (§9.2). **[À VALIDER]** Détails du traçage sur clé (§9.2.2).
@@ -393,7 +393,7 @@ Validées par le propriétaire le 2026-12-21 (recommandations retenues pour 1 à
 
 Reste à valider :
 
-10. Traçage de la production conditionné à une clé fournie au lancement (principe proposé par le propriétaire). Détails à valider : paire de clés Ed25519 au format SSH plutôt que mot de passe, liée au lancement, révocable à chaud, alerte et rotation proposée des secrets après usage, option deux personnes par namespace (§9.2.2).
+10. Traçage de la production (principe du propriétaire, 2026-12-21) : une seule clé, délivrée par le coffre Ruche après MFA, valable 15 minutes. Détails à valider : autorisation par service au déploiement, droit `debug-tracer`, TOTP d'abord puis OIDC/WebAuthn, certificat par session limité à une instance, alerte et rotation proposée des secrets (§9.2.2).
 
 ## Sources consultées (2026-12-20)
 
