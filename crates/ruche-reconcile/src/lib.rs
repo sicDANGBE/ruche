@@ -1,0 +1,12 @@
+//! ruche-reconcile : boucle de réconciliation, sondes et jetons d'isolement.
+#![deny(unsafe_code)]
+
+pub mod fencing;
+pub mod plan;
+pub mod probe;
+mod reconciler;
+
+pub use reconciler::{
+    Driver, Fencer, Reconciler, RuntimeState, STOP_GRACE, SecretError, Secrets, ServiceStatus,
+    config_hash, service_prefix,
+};

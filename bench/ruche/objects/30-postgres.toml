@@ -1,0 +1,26 @@
+api = "ruche/v1"
+kind = "service"
+name = "postgres"
+namespace = "bench/app"
+ports = [5432]
+
+[image]
+ref = "@POSTGRES@"
+
+[resources]
+cpu = "500m"
+memory = "256Mi"
+
+[probe]
+tcp = true
+port = 5432
+# Initialisation lente (initdb, migrations n8n), surtout sans KVM : la
+# sonde ne tue pas l'instance avant 10 min (k3s n'a qu'une readinessProbe).
+start_period = "10m"
+
+[env]
+POSTGRES_PASSWORD = { secret = "pg" }
+PGDATA = "/var/lib/postgresql/data/pgdata"
+
+[volumes.data]
+path = "/var/lib/postgresql/data"

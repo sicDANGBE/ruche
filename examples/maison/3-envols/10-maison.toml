@@ -1,0 +1,10 @@
+# Plafond des sorties pour tous les projets de `maison` : un projet ne peut
+# ouvrir que ce que son parent permet.
+api = "ruche/v1"
+kind = "envol"
+name = "api-externes"
+namespace = "maison"
+
+[vers]
+domaines = ["api.openai.com", "*.googleapis.com"]
+ports = [443]

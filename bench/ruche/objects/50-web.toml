@@ -1,0 +1,16 @@
+api = "ruche/v1"
+kind = "service"
+name = "web"
+namespace = "bench/app"
+ports = [8080]
+
+[image]
+ref = "@WEB@"
+
+[resources]
+cpu = "100m"
+memory = "32Mi"
+
+[probe]
+http = "/"
+port = 8080

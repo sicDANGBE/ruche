@@ -1,0 +1,14 @@
+# Le site en HTTPS sur 443.
+api = "ruche/v1"
+kind = "porte"
+name = "web"
+namespace = "maison/site"
+
+[ecoute]
+type = "https"
+hote = "www.example.org"
+chemin = "/"
+
+[vers]
+service = "web"
+port = 8080

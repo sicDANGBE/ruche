@@ -1,0 +1,4 @@
+api = "ruche/v1"
+kind = "namespace"
+name = "app"
+namespace = "bench"

@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: n8n-data, namespace: bench }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: n8n, namespace: bench }
+spec:
+  selector: { app: n8n }
+  ports: [{ port: 5678 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: n8n, namespace: bench }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: n8n } }
+  template:
+    metadata: { labels: { app: n8n } }
+    spec:
+      securityContext: { fsGroup: 1000 }
+      containers:
+        - name: n8n
+          image: "@N8N@"
+          env:
+            - { name: DB_TYPE, value: postgresdb }
+            - { name: DB_POSTGRESDB_HOST, value: postgres }
+            - { name: DB_POSTGRESDB_DATABASE, value: postgres }
+            - { name: DB_POSTGRESDB_USER, value: postgres }
+            - { name: DB_POSTGRESDB_PASSWORD, valueFrom: { secretKeyRef: { name: pg, key: password } } }
+            - { name: N8N_DIAGNOSTICS_ENABLED, value: "false" }
+            - { name: N8N_VERSION_NOTIFICATIONS_ENABLED, value: "false" }
+            - { name: N8N_TEMPLATES_ENABLED, value: "false" }
+            - { name: N8N_SECURE_COOKIE, value: "false" }
+          ports: [{ containerPort: 5678 }]
+          resources:
+            requests: { cpu: "1", memory: 512Mi }
+            limits: { cpu: "1", memory: 512Mi }
+          readinessProbe: { httpGet: { path: /healthz, port: 5678 }, periodSeconds: 10 }
+          volumeMounts: [{ name: data, mountPath: /home/node/.n8n }]
+      volumes: [{ name: data, persistentVolumeClaim: { claimName: n8n-data } }]

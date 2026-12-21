@@ -1,0 +1,16 @@
+[package]
+name = "ruche-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+toml_edit.workspace = true
+thiserror.workspace = true
+ruche-core.workspace = true
+
+[lints]
+workspace = true

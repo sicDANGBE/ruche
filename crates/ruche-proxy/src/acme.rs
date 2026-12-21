@@ -1,0 +1,521 @@
+//! Certificats ACME (défi TLS-ALPN-01 servi sur 443) conservés chiffrés.
+//!
+//! Le stockage ne voit que des octets scellés par le coffre (clé du
+//! namespace plateforme) ; les clés privées n'existent en clair qu'en mémoire.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http::Request;
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use instant_acme::{
+    Account, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType,
+    HttpClient, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
+};
+use rcgen::{CertificateParams, CustomExtension, KeyPair};
+use rustls::RootCertStore;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::CertifiedKey;
+
+use crate::certs::{CertSource, provider};
+
+/// Renouvellement quand il reste moins de 30 jours.
+pub const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 3600);
+
+const ACCOUNT_KEY: &str = "acme/compte";
+
+/// Erreur ACME.
+#[derive(Debug, thiserror::Error)]
+pub enum AcmeError {
+    /// Échange avec l'autorité.
+    #[error("autorité ACME : {0}")]
+    Protocol(String),
+    /// Le défi n'a pas abouti.
+    #[error(
+        "validation de {host} refusée ({status}) : le port 443 est-il joignable depuis Internet ?"
+    )]
+    Validation {
+        /// Domaine.
+        host: String,
+        /// État rapporté par l'autorité.
+        status: String,
+    },
+    /// Coffre fermé ou stockage illisible.
+    #[error("stockage des certificats : {0}")]
+    Storage(String),
+}
+
+impl AcmeError {
+    /// Code stable.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Protocol(_) => "R0720",
+            Self::Validation { .. } => "R0721",
+            Self::Storage(_) => "R0722",
+        }
+    }
+}
+
+fn proto(e: impl fmt::Display) -> AcmeError {
+    AcmeError::Protocol(e.to_string())
+}
+
+/// Chiffre et déchiffre les données sensibles (clé du namespace plateforme).
+pub trait Vault: Send + Sync + fmt::Debug {
+    /// Scelle `plain` pour l'étiquette `label`.
+    fn seal(&self, label: &str, plain: &[u8]) -> Result<Vec<u8>, String>;
+    /// Ouvre une donnée scellée pour la même étiquette.
+    fn open(&self, label: &str, sealed: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+/// Stockage durable (l'état répliqué) des données scellées.
+pub trait CertStorage: Send + Sync + fmt::Debug {
+    /// Lit une entrée.
+    fn load(&self, key: &str) -> Option<Vec<u8>>;
+    /// Écrit une entrée.
+    fn store(&self, key: &str, value: Vec<u8>) -> Result<(), String>;
+}
+
+/// Paramètres ACME.
+#[derive(Debug, Clone, Default)]
+pub struct AcmeConfig {
+    /// Annuaire (Let's Encrypt, ou son environnement de test pour le banc).
+    pub directory_url: String,
+    /// Contacts (`mailto:…`).
+    pub contact: Vec<String>,
+    /// Autorités supplémentaires pour joindre l'annuaire (serveur de test).
+    pub extra_roots: Vec<CertificateDer<'static>>,
+}
+
+/// Let's Encrypt.
+pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
+/// Let's Encrypt, environnement de test.
+pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+
+/// Ce qu'a fait [`CertStore::ensure_cert`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Certificat présent et loin de l'expiration.
+    Fresh,
+    /// Certificat obtenu (premier ou renouvellement).
+    Issued,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredCert {
+    chain_pem: String,
+    key_der: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct Live {
+    key: Arc<CertifiedKey>,
+    not_after: SystemTime,
+}
+
+/// Certificats du proxy : chargés depuis l'état chiffré, obtenus par ACME.
+#[derive(Debug)]
+pub struct CertStore {
+    storage: Arc<dyn CertStorage>,
+    vault: Arc<dyn Vault>,
+    live: RwLock<HashMap<String, Live>>,
+    challenges: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+}
+
+fn cert_key(host: &str) -> String {
+    format!("acme/cert/{host}")
+}
+
+impl CertStore {
+    /// Magasin vide.
+    pub fn new(storage: Arc<dyn CertStorage>, vault: Arc<dyn Vault>) -> Arc<Self> {
+        Arc::new(CertStore {
+            storage,
+            vault,
+            live: RwLock::new(HashMap::new()),
+            challenges: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Charge en mémoire le certificat stocké de `host`. Faux s'il n'y en a pas.
+    pub fn load(&self, host: &str) -> Result<bool, AcmeError> {
+        let key = cert_key(host);
+        let Some(sealed) = self.storage.load(&key) else {
+            return Ok(false);
+        };
+        let plain = self.vault.open(&key, &sealed).map_err(AcmeError::Storage)?;
+        let stored: StoredCert =
+            serde_json::from_slice(&plain).map_err(|e| AcmeError::Storage(e.to_string()))?;
+        let live = to_live(&stored.chain_pem, stored.key_der)?;
+        self.live
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host.to_string(), live);
+        Ok(true)
+    }
+
+    /// Enregistre (scellé) et sert un certificat fourni à la main.
+    pub fn import(&self, host: &str, chain_pem: &str, key_der: Vec<u8>) -> Result<(), AcmeError> {
+        let live = to_live(chain_pem, key_der.clone())?;
+        self.persist(
+            host,
+            &StoredCert {
+                chain_pem: chain_pem.to_string(),
+                key_der,
+            },
+        )?;
+        self.live
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host.to_string(), live);
+        Ok(())
+    }
+
+    fn persist(&self, host: &str, stored: &StoredCert) -> Result<(), AcmeError> {
+        let label = cert_key(host);
+        let plain = serde_json::to_vec(stored).map_err(|e| AcmeError::Storage(e.to_string()))?;
+        let sealed = self
+            .vault
+            .seal(&label, &plain)
+            .map_err(AcmeError::Storage)?;
+        self.storage
+            .store(&label, sealed)
+            .map_err(AcmeError::Storage)
+    }
+
+    /// Fin de validité du certificat en mémoire.
+    pub fn not_after(&self, host: &str) -> Option<SystemTime> {
+        self.live
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host)
+            .map(|l| l.not_after)
+    }
+
+    /// Vrai si le certificat manque ou expire dans moins de 30 jours.
+    pub fn needs_renewal(&self, host: &str, now: SystemTime) -> bool {
+        self.not_after(host)
+            .is_none_or(|t| t.duration_since(now).unwrap_or_default() < RENEW_BEFORE)
+    }
+
+    /// Garantit un certificat valide pour `host` : charge l'état, sinon
+    /// (ou à J-30) le demande par TLS-ALPN-01. Le proxy doit écouter sur 443
+    /// avec ce magasin comme source de certificats.
+    pub async fn ensure_cert(
+        &self,
+        host: &str,
+        cfg: &AcmeConfig,
+        now: SystemTime,
+    ) -> Result<Outcome, AcmeError> {
+        if self.not_after(host).is_none() {
+            self.load(host)?;
+        }
+        if !self.needs_renewal(host, now) {
+            return Ok(Outcome::Fresh);
+        }
+        self.issue(host, cfg).await?;
+        Ok(Outcome::Issued)
+    }
+
+    /// Passe de renouvellement (à lancer toutes les 12 h) : chaque domaine
+    /// sans certificat ou à moins de 30 jours de l'expiration est (re)demandé.
+    pub async fn renew_due(
+        &self,
+        hosts: &[String],
+        cfg: &AcmeConfig,
+        now: SystemTime,
+    ) -> Vec<(String, Result<Outcome, AcmeError>)> {
+        let mut out = Vec::with_capacity(hosts.len());
+        for h in hosts {
+            out.push((h.clone(), self.ensure_cert(h, cfg, now).await));
+        }
+        out
+    }
+
+    async fn account(&self, cfg: &AcmeConfig) -> Result<Account, AcmeError> {
+        // instant-acme panique sur une adresse vide : on la vérifie avant.
+        let uri: http::Uri = cfg.directory_url.parse().map_err(|_| bad_directory(cfg))?;
+        if uri.scheme_str() != Some("https") || uri.host().is_none() {
+            return Err(bad_directory(cfg));
+        }
+        let http = Box::new(AcmeHttp::new(&cfg.extra_roots)?);
+        if let Some(sealed) = self.storage.load(ACCOUNT_KEY) {
+            let plain = self
+                .vault
+                .open(ACCOUNT_KEY, &sealed)
+                .map_err(AcmeError::Storage)?;
+            let creds: AccountCredentials =
+                serde_json::from_slice(&plain).map_err(|e| AcmeError::Storage(e.to_string()))?;
+            return Account::builder_with_http(http)
+                .from_credentials(creds)
+                .await
+                .map_err(proto);
+        }
+        let contact: Vec<&str> = cfg.contact.iter().map(String::as_str).collect();
+        let new = NewAccount {
+            contact: &contact,
+            terms_of_service_agreed: true,
+            only_return_existing: false,
+        };
+        let (account, creds) = Account::builder_with_http(http)
+            .create(&new, cfg.directory_url.clone(), None)
+            .await
+            .map_err(proto)?;
+        let plain = serde_json::to_vec(&creds).map_err(|e| AcmeError::Storage(e.to_string()))?;
+        let sealed = self
+            .vault
+            .seal(ACCOUNT_KEY, &plain)
+            .map_err(AcmeError::Storage)?;
+        self.storage
+            .store(ACCOUNT_KEY, sealed)
+            .map_err(AcmeError::Storage)?;
+        Ok(account)
+    }
+
+    async fn issue(&self, host: &str, cfg: &AcmeConfig) -> Result<(), AcmeError> {
+        let account = self.account(cfg).await?;
+        let ids = [Identifier::Dns(host.to_string())];
+        let mut order = account
+            .new_order(&NewOrder::new(&ids))
+            .await
+            .map_err(proto)?;
+        let result = self.validate(host, &mut order).await;
+        self.set_challenge(host, None);
+        result?;
+        let key = KeyPair::generate().map_err(proto)?;
+        let csr = CertificateParams::new(vec![host.to_string()])
+            .and_then(|p| p.serialize_request(&key))
+            .map_err(proto)?;
+        order.finalize_csr(csr.der()).await.map_err(proto)?;
+        let chain_pem = order.poll_certificate(&retry()).await.map_err(proto)?;
+        self.import(host, &chain_pem, key.serialize_der())
+    }
+
+    async fn validate(&self, host: &str, order: &mut instant_acme::Order) -> Result<(), AcmeError> {
+        let mut auths = order.authorizations();
+        while let Some(auth) = auths.next().await {
+            let mut auth = auth.map_err(proto)?;
+            match auth.status {
+                AuthorizationStatus::Valid => continue,
+                AuthorizationStatus::Pending => {}
+                other => {
+                    return Err(AcmeError::Validation {
+                        host: host.into(),
+                        status: format!("{other:?}"),
+                    });
+                }
+            }
+            let mut ch = auth.challenge(ChallengeType::TlsAlpn01).ok_or_else(|| {
+                AcmeError::Protocol("l'autorité ne propose pas TLS-ALPN-01".into())
+            })?;
+            let digest = ch.key_authorization().digest();
+            self.set_challenge(host, Some(challenge_cert(host, digest.as_ref())?));
+            ch.set_ready().await.map_err(proto)?;
+        }
+        match order.poll_ready(&retry()).await.map_err(proto)? {
+            OrderStatus::Ready => Ok(()),
+            other => Err(AcmeError::Validation {
+                host: host.into(),
+                status: format!("{other:?}"),
+            }),
+        }
+    }
+
+    fn set_challenge(&self, host: &str, key: Option<Arc<CertifiedKey>>) {
+        let mut g = self.challenges.write().unwrap_or_else(|e| e.into_inner());
+        match key {
+            Some(k) => g.insert(host.to_string(), k),
+            None => g.remove(host),
+        };
+    }
+}
+
+impl CertSource for CertStore {
+    fn server_cert(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        self.live
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host)
+            .map(|l| l.key.clone())
+    }
+
+    fn acme_challenge(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        self.challenges
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host)
+            .cloned()
+    }
+}
+
+fn bad_directory(cfg: &AcmeConfig) -> AcmeError {
+    AcmeError::Protocol(format!(
+        "adresse d'annuaire invalide « {} » (https://… attendu)",
+        cfg.directory_url
+    ))
+}
+
+fn retry() -> RetryPolicy {
+    RetryPolicy::new()
+        .initial_delay(Duration::from_millis(250))
+        .backoff(1.5)
+        .timeout(Duration::from_secs(90))
+}
+
+/// Certificat de défi TLS-ALPN-01 (RFC 8737) : auto-signé, nom du domaine,
+/// extension `acmeIdentifier` portant l'empreinte de l'autorisation.
+fn challenge_cert(host: &str, digest: &[u8]) -> Result<Arc<CertifiedKey>, AcmeError> {
+    let key = KeyPair::generate().map_err(proto)?;
+    let mut params = CertificateParams::new(vec![host.to_string()]).map_err(proto)?;
+    params.custom_extensions = vec![CustomExtension::new_acme_identifier(digest)];
+    let cert = params.self_signed(&key).map_err(proto)?;
+    certified(vec![cert.der().clone()], key.serialize_der())
+}
+
+fn certified(
+    chain: Vec<CertificateDer<'static>>,
+    key_der: Vec<u8>,
+) -> Result<Arc<CertifiedKey>, AcmeError> {
+    let der = PrivateKeyDer::try_from(key_der).map_err(|e| AcmeError::Storage(e.to_string()))?;
+    let sk = provider()
+        .key_provider
+        .load_private_key(der)
+        .map_err(proto)?;
+    Ok(Arc::new(CertifiedKey::new(chain, sk)))
+}
+
+fn to_live(chain_pem: &str, key_der: Vec<u8>) -> Result<Live, AcmeError> {
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .map_err(|e| AcmeError::Storage(e.to_string()))?;
+    let leaf = chain
+        .first()
+        .ok_or_else(|| AcmeError::Storage("chaîne vide".into()))?;
+    let not_after =
+        not_after(leaf).ok_or_else(|| AcmeError::Storage("date d'expiration illisible".into()))?;
+    Ok(Live {
+        key: certified(chain, key_der)?,
+        not_after,
+    })
+}
+
+/// Lit `notAfter` dans un certificat X.509 DER.
+pub fn not_after(cert: &[u8]) -> Option<SystemTime> {
+    let (cert_body, _) = der_tlv(cert, 0x30)?;
+    let (tbs, _) = der_tlv(cert_body, 0x30)?;
+    let mut rest = tbs;
+    if rest.first() == Some(&0xa0) {
+        rest = der_any(rest)?.1;
+    }
+    for _ in 0..3 {
+        rest = der_any(rest)?.1; // numéro de série, algorithme, émetteur
+    }
+    let (validity, _) = der_tlv(rest, 0x30)?;
+    let (_, after) = der_any(validity)?;
+    let tag = *after.first()?;
+    let (t, _) = der_any(after)?;
+    parse_time(std::str::from_utf8(t).ok()?, tag)
+}
+
+fn der_any(b: &[u8]) -> Option<(&[u8], &[u8])> {
+    let first = *b.get(1)?;
+    let (len, hdr) = if first < 0x80 {
+        (usize::from(first), 2)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let len = b
+            .get(2..2 + n)?
+            .iter()
+            .fold(0usize, |a, &x| (a << 8) | usize::from(x));
+        (len, 2 + n)
+    };
+    let end = hdr.checked_add(len)?;
+    Some((b.get(hdr..end)?, b.get(end..)?))
+}
+
+fn der_tlv(b: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+    (*b.first()? == tag).then_some(())?;
+    der_any(b)
+}
+
+fn parse_time(s: &str, tag: u8) -> Option<SystemTime> {
+    let s = s.strip_suffix('Z')?;
+    let (year, rest) = match tag {
+        0x17 => {
+            let y: i64 = s.get(0..2)?.parse().ok()?;
+            (if y < 50 { 2000 + y } else { 1900 + y }, s.get(2..)?)
+        }
+        0x18 => (s.get(0..4)?.parse().ok()?, s.get(4..)?),
+        _ => return None,
+    };
+    let n = |i: usize| -> Option<i64> { rest.get(i..i + 2)?.parse().ok() };
+    let (mo, d, h, mi, se) = (n(0)?, n(2)?, n(4)?, n(6)?, n(8)?);
+    // Jours depuis 1970 (algorithme de H. Hinnant).
+    let y = if mo <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + h * 3600 + mi * 60 + se;
+    u64::try_from(secs)
+        .ok()
+        .map(|s| UNIX_EPOCH + Duration::from_secs(s))
+}
+
+/// Client HTTPS de l'annuaire ACME (rustls + ring, autorités du système).
+struct AcmeHttp(Client<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>>);
+
+impl AcmeHttp {
+    fn new(extra: &[CertificateDer<'static>]) -> Result<Self, AcmeError> {
+        let mut roots = RootCertStore::empty();
+        for c in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(c);
+        }
+        for c in extra {
+            roots.add(c.clone()).map_err(proto)?;
+        }
+        if roots.is_empty() {
+            return Err(AcmeError::Protocol(
+                "aucune autorité de certification système : installez ca-certificates".into(),
+            ));
+        }
+        let tls = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .map_err(proto)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_only()
+            .enable_http1()
+            .build();
+        Ok(AcmeHttp(Client::builder(TokioExecutor::new()).build(https)))
+    }
+}
+
+impl HttpClient for AcmeHttp {
+    fn request(
+        &self,
+        req: Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+        let fut = self.0.request(req);
+        Box::pin(async move {
+            fut.await
+                .map(BytesResponse::from)
+                .map_err(|e| instant_acme::Error::Other(Box::new(e)))
+        })
+    }
+}

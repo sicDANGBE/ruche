@@ -1,0 +1,6 @@
+# Images des services du banc, épinglées par empreinte : k3s et Ruche lancent
+# exactement les mêmes. Résolues le 2026-12-20 sur Docker Hub (index multi-arch).
+# nom       référence
+postgres    docker.io/library/postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+n8n         docker.io/n8nio/n8n@sha256:d9162b9b151744f909d7e687f4179a1aa4e7f3a7504d6bf7e0c0e27852fe9731
+web         docker.io/nginxinc/nginx-unprivileged@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0

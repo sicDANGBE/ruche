@@ -1,0 +1,14 @@
+# n8n en HTTPS sur 443 (certificat Let's Encrypt automatique). Port 80 fermé.
+api = "ruche/v1"
+kind = "porte"
+name = "n8n"
+namespace = "maison/automatisation"
+
+[ecoute]
+type = "https"
+hote = "n8n.example.org"
+chemin = "/"
+
+[vers]
+service = "n8n"
+port = 5678

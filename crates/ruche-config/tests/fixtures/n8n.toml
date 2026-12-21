@@ -1,0 +1,25 @@
+api = "ruche/v1"
+kind = "service"
+name = "n8n"
+namespace = "maison/automatisation"
+ports = [5678]
+
+[image]
+ref = "docker.io/n8nio/n8n@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[resources]
+cpu = "500m"
+memory = "512Mi"
+
+[probe]
+http = "/healthz"
+port = 5678
+interval = "10s"
+
+[env]
+DB_POSTGRESDB_HOST = "postgres"
+DB_POSTGRESDB_PASSWORD = { secret = "pg-password" }
+
+[volumes.data]
+path = "/home/node/.n8n"
+size = "1Gi"

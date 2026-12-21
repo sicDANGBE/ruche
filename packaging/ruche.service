@@ -1,0 +1,30 @@
+# Unité systemd de Ruche.
+# Installation : binaire dans /usr/local/bin/ruche, puis
+#   install -m 0644 packaging/ruche.service /etc/systemd/system/
+#   ruche init --data /var/lib/ruche      (une seule fois, notez les 3 parts)
+#   systemctl enable --now ruche
+#   ruche unlock                           (2 parts, à chaque démarrage)
+[Unit]
+Description=Ruche, orchestrateur de conteneurs
+Documentation=https://github.com/sicDANGBE/ruche
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ruche server --data /var/lib/ruche
+# Les conteneurs vivent dans /sys/fs/cgroup/ruche, hors du cgroup de ce
+# service : arrêter ou redémarrer Ruche ne les arrête pas. Seul le démon
+# reçoit le signal d'arrêt.
+KillMode=process
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=20s
+LimitNOFILE=1048576
+TasksMax=infinity
+# Pas de bac à sable systemd : Ruche monte des systèmes de fichiers, crée
+# des namespaces, des ponts et des règles nftables pour isoler les
+# conteneurs ; il l'impose lui-même à chaque conteneur.
+
+[Install]
+WantedBy=multi-user.target

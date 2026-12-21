@@ -1,0 +1,30 @@
+[package]
+name = "ruche-secrets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ruche-config.workspace = true
+vsss-rs.workspace = true
+chacha20poly1305.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+rand_core.workspace = true
+data-encoding.workspace = true
+blake3.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ruche-secrets = { path = ".", features = ["test-util"] }
+
+[lints]
+workspace = true
+
+[features]
+# Expose la clé maître aux tests d'intégration ; jamais activé dans le binaire.
+test-util = []

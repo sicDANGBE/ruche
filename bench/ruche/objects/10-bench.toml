@@ -1,0 +1,6 @@
+api = "ruche/v1"
+kind = "namespace"
+name = "bench"
+namespace = "plateforme"
+registres = ["docker.io"]
+domaines = ["bench.test"]

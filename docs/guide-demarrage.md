@@ -1,0 +1,96 @@
+# Démarrer avec Ruche
+
+Ce guide installe Ruche sur une VM neuve et y lance n8n, PostgreSQL et un site
+web en HTTPS. Comptez un quart d'heure, téléchargement des images compris.
+
+## 1. La machine
+
+- Linux 64 bits (x86_64), noyau 5.19 ou plus récent : Debian 13 ou Ubuntu 24.04
+  conviennent.
+- cgroups v2 (le défaut de ces deux systèmes) et systemd.
+- Disque chiffré conseillé (LUKS, souvent proposé par l'hébergeur). Les volumes
+  des services sont chiffrés par Ruche dans tous les cas ; le disque chiffré
+  protège en plus le système et les images.
+- Système de fichiers racine en ext4, avec l'option `encrypt` (étape 2).
+- Ports 443 (et 80 seulement si vous l'autorisez pour un hôte) ouverts vers la
+  VM, et des noms DNS (`n8n.example.org`, `www.example.org`) qui pointent vers
+  son adresse publique.
+
+## 2. Installer
+
+Ruche est un seul binaire statique.
+
+```sh
+install -m 0755 ruche /usr/local/bin/ruche
+install -m 0644 packaging/ruche.service /etc/systemd/system/ruche.service
+systemctl daemon-reload
+
+# Volumes chiffrés : active l'option `encrypt` d'ext4 (une fois, sans risque
+# pour les données).
+tune2fs -O encrypt "$(findmnt -no SOURCE /)"
+```
+
+## 3. Vérifier la machine
+
+```sh
+ruche check
+```
+
+Chaque prérequis manquant est expliqué avec sa correction. Sur un disque non
+chiffré, `ruche check` s'arrête : relancez avec `--allow-unencrypted-disk` si
+vous l'acceptez en connaissance de cause (le défaut est le refus).
+
+## 4. Créer le cluster et garder les parts
+
+```sh
+ruche init
+```
+
+`init` crée la clé maître et l'affiche en **3 parts**, dont **2 suffisent** à
+déverrouiller Ruche. Ruche ne les garde pas : rangez-les à trois endroits
+différents (gestionnaire de mots de passe, coffre, une personne de confiance).
+Sans 2 parts, les secrets et les volumes sont perdus.
+
+## 5. Démarrer et déverrouiller
+
+```sh
+systemctl enable --now ruche
+ruche unlock          # collez 2 parts, une par ligne, puis Ctrl-D
+ruche status
+```
+
+Après chaque redémarrage de la VM, Ruche démarre verrouillé : les conteneurs
+déjà lancés continuent, mais rien de nouveau ne démarre et les volumes restent
+fermés tant que `ruche unlock` n'a pas reçu 2 parts.
+
+## 6. Premiers services
+
+Le dossier `examples/maison` décrit n8n relié à PostgreSQL (volume chiffré),
+un site web, leurs entrées HTTPS (`porte`) et les sorties permises à n8n
+(`envol`). Remplacez `example.org` par votre domaine, puis :
+
+```sh
+ruche apply -f examples/maison --dry-run   # vérification locale, rien n'est envoyé
+ruche apply -f examples/maison
+ruche get service -n maison/automatisation # services du projet
+journalctl -u ruche -f                     # ce que fait Ruche
+```
+
+La sortie de chaque conteneur est dans
+`/var/lib/ruche/instances/<instance>/output.log` (`ruche logs` arrive avec le
+jalon suivant). Quand une instance s'arrête seule, Ruche écrit son code de
+sortie et ses dernières lignes dans `journalctl -u ruche`.
+
+Le certificat de chaque `porte` est demandé à Let's Encrypt (défi TLS-ALPN sur
+le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affiche
+« certificat obtenu pour … » quand c'est fait.
+
+## 7. Ce qu'il faut savoir ensuite
+
+- Une erreur dans un fichier est signalée avec sa ligne et la correction
+  proposée ; `--dry-run` permet de tout vérifier avant d'envoyer.
+- Les secrets (`kind = "secret"`) ne sortent jamais en clair de `ruche get` ni
+  du journal d'audit (`ruche audit`).
+- La racine des conteneurs est en lecture seule : une image qui écrit hors de
+  ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`.
+- Un service qui a un volume n'a jamais deux instances actives à la fois.

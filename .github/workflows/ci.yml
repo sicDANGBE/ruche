@@ -1,0 +1,63 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # Le dépôt est en SHA-256 : actions/checkout initialise un dépôt SHA-1
+      # puis échoue à récupérer le commit (« couldn't find remote ref »).
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@1.97
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-unknown-linux-musl
+      # Un dépôt tiers de l'image du runner peut refuser la mise à jour (403),
+      # sans effet sur musl-tools qui vient des dépôts Ubuntu.
+      - run: (sudo apt-get update || true) && sudo apt-get install -y musl-tools
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Ruche tourne en root : l'extraction d'images pose des whiteouts
+      # overlay (mknod 0:0, xattr trusted.*), réservés à root. Tests en root,
+      # puis on rend target/ et le cache cargo à l'utilisateur du runner.
+      - run: |
+          sudo -E env "PATH=$PATH" cargo test --workspace
+          sudo chown -R "$(id -u):$(id -g)" target "${CARGO_HOME:-$HOME/.cargo}"
+      - uses: EmbarkStudios/cargo-deny-action@v2
+      - run: cargo build --release --target x86_64-unknown-linux-musl
+      - run: file target/x86_64-unknown-linux-musl/release/ruche | grep -q "static"
+
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      # Le dépôt est en SHA-256 : actions/checkout initialise un dépôt SHA-1
+      # puis échoue à récupérer le commit (« couldn't find remote ref »).
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@1.97
+        with:
+          targets: aarch64-unknown-linux-musl
+      # Un dépôt tiers de l'image du runner peut refuser la mise à jour (403),
+      # sans effet sur musl-tools qui vient des dépôts Ubuntu.
+      - run: (sudo apt-get update || true) && sudo apt-get install -y musl-tools
+      - run: cargo build --release --target aarch64-unknown-linux-musl
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: cc

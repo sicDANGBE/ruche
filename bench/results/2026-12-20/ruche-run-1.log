@@ -1,0 +1,18 @@
+04:35:09 banc : vm : stabilisation 300 s
+04:40:09 banc : vm : mesure 600 s (0 cgroups de services)
+04:50:09 banc : installation de ruche
+04:50:22 banc : platform : stabilisation 300 s
+04:55:22 banc : platform : mesure 600 s (0 cgroups de services)
+05:05:22 banc : déploiement des services
+Running as unit: pebble.service; invocation ID: ef7c141b16b745a795bc952e343e9f12
+✓ namespace/plateforme/bench (révision 1)
+✓ namespace/bench/app (révision 2)
+✓ secret/bench/app/pg (révision 3)
+✓ service/bench/app/postgres (révision 4)
+✓ service/bench/app/n8n (révision 5)
+✓ service/bench/app/web (révision 6)
+✓ porte/bench/app/web (révision 7)
+05:10:01 banc : services : stabilisation 300 s
+05:15:02 banc : services : mesure 600 s (3 cgroups de services)
+05:25:02 banc : démarrage : arrêt complet puis chronomètre
+05:26:16 banc : terminé : /root/results

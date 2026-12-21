@@ -1,0 +1,17 @@
+# Application web : page statique nginx non privilégié, à remplacer par la vôtre.
+api = "ruche/v1"
+kind = "service"
+name = "web"
+namespace = "maison/site"
+ports = [8080]
+
+[image]
+ref = "docker.io/nginxinc/nginx-unprivileged@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0"
+
+[resources]
+cpu = "100m"
+memory = "32Mi"
+
+[probe]
+http = "/"
+port = 8080

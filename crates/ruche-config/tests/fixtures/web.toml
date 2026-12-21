@@ -1,0 +1,16 @@
+api = "ruche/v1"
+kind = "service"
+name = "web"
+namespace = "maison/site"
+ports = [8080]
+
+[image]
+ref = "ghcr.io/exemple/site@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[resources]
+cpu = "100m"
+memory = "32Mi"
+
+[probe]
+http = "/"
+port = 8080

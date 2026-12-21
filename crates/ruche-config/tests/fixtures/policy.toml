@@ -1,0 +1,8 @@
+api = "ruche/v1"
+kind = "policy"
+name = "socle"
+namespace = "plateforme"
+tls_min = "1.2"
+hsts = true
+limite_par_ip = 50
+sources_tcp = ["10.0.0.0/8"]

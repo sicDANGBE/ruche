@@ -1,0 +1,381 @@
+//! Objets Ruche de la version d'API `ruche/v1`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use ruche_core::{Cpu, Memory, Name, NamespacePath};
+
+/// Type d'objet.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum Kind {
+    /// `namespace`
+    Namespace,
+    /// `service`
+    Service,
+    /// `porte` : trafic entrant vers un service.
+    Porte,
+    /// `envol` : trafic sortant autorisé.
+    Envol,
+    /// `secret`
+    Secret,
+    /// `policy` : règles socles (admin plateforme).
+    Policy,
+}
+
+impl Kind {
+    /// Tous les types, dans l'ordre d'affichage.
+    pub const ALL: [Kind; 6] = [
+        Kind::Namespace,
+        Kind::Service,
+        Kind::Porte,
+        Kind::Envol,
+        Kind::Secret,
+        Kind::Policy,
+    ];
+
+    /// Nom TOML du type.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Namespace => "namespace",
+            Kind::Service => "service",
+            Kind::Porte => "porte",
+            Kind::Envol => "envol",
+            Kind::Secret => "secret",
+            Kind::Policy => "policy",
+        }
+    }
+
+    /// Type correspondant à un nom TOML.
+    pub fn parse(s: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Identité d'un objet dans l'état.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct ObjectKey {
+    /// Type.
+    pub kind: Kind,
+    /// Namespace qui contient l'objet (pour un `namespace` : son parent).
+    pub namespace: NamespacePath,
+    /// Nom.
+    pub name: Name,
+}
+
+impl fmt::Display for ObjectKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}/{}", self.kind, self.namespace, self.name)
+    }
+}
+
+/// Un objet validé.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+// Objets lus rarement (application, état) : la taille du service ne pèse pas.
+#[allow(clippy::large_enum_variant)]
+pub enum Object {
+    /// Namespace.
+    Namespace(NamespaceSpec),
+    /// Service.
+    Service(ServiceSpec),
+    /// Porte (entrée).
+    Porte(PorteSpec),
+    /// Envol (sortie).
+    Envol(EnvolSpec),
+    /// Secret.
+    Secret(SecretSpec),
+    /// Règles socles.
+    Policy(PolicySpec),
+}
+
+impl Object {
+    /// Clé de l'objet.
+    pub fn key(&self) -> ObjectKey {
+        let (kind, namespace, name) = match self {
+            Object::Namespace(o) => (Kind::Namespace, o.parent.clone(), o.name.clone()),
+            Object::Service(o) => (Kind::Service, o.namespace.clone(), o.name.clone()),
+            Object::Porte(o) => (Kind::Porte, o.namespace.clone(), o.name.clone()),
+            Object::Envol(o) => (Kind::Envol, o.namespace.clone(), o.name.clone()),
+            Object::Secret(o) => (Kind::Secret, o.namespace.clone(), o.name.clone()),
+            Object::Policy(o) => (Kind::Policy, o.namespace.clone(), o.name.clone()),
+        };
+        ObjectKey {
+            kind,
+            namespace,
+            name,
+        }
+    }
+}
+
+/// Namespace de niveau 2 (`equipe`) ou 3 (`equipe/projet`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NamespaceSpec {
+    /// Nom court.
+    pub name: Name,
+    /// Parent (`plateforme` pour un niveau 2).
+    pub parent: NamespacePath,
+    /// Chemin complet.
+    pub path: NamespacePath,
+    /// Registres d'images autorisés (vide = hérité du parent).
+    pub registries: Vec<String>,
+    /// Domaines attribués pour les portes.
+    pub domains: Vec<String>,
+    /// Nombre de portes TLS sur port dédié permises.
+    pub tcp_port_quota: u16,
+}
+
+/// Référence d'image épinglée par empreinte.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImageRef {
+    /// Texte complet tel qu'écrit.
+    pub reference: String,
+    /// Registre (`docker.io` si absent).
+    pub registry: String,
+    /// Dépôt (`n8nio/n8n`).
+    pub repository: String,
+    /// Empreinte `sha256:…`.
+    pub digest: String,
+}
+
+/// Limites de ressources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Resources {
+    /// CPU.
+    pub cpu: Cpu,
+    /// Mémoire.
+    pub memory: Memory,
+}
+
+/// Sonde de vie.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Probe {
+    /// Requête HTTP GET, réussie sur 2xx ou 3xx.
+    Http {
+        /// Chemin.
+        path: String,
+        /// Port du conteneur.
+        port: u16,
+    },
+    /// Connexion TCP.
+    Tcp {
+        /// Port du conteneur.
+        port: u16,
+    },
+    /// Commande exécutée dans le conteneur, réussie sur code 0.
+    Exec {
+        /// Commande et arguments.
+        cmd: Vec<String>,
+    },
+}
+
+/// Rythme d'une sonde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProbeTiming {
+    /// Période (10 s par défaut).
+    pub interval: Duration,
+    /// Délai d'attente (2 s).
+    pub timeout: Duration,
+    /// Échecs consécutifs avant « malade » (3).
+    pub failures: u32,
+    /// Grâce au démarrage (60 s).
+    pub start_period: Duration,
+}
+
+impl Default for ProbeTiming {
+    fn default() -> Self {
+        ProbeTiming {
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(2),
+            failures: 3,
+            start_period: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Valeur d'une variable d'environnement.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EnvValue {
+    /// Texte en clair.
+    Plain(String),
+    /// Référence à un secret du même namespace.
+    Secret(Name),
+}
+
+/// Volume local chiffré.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeSpec {
+    /// Point de montage dans le conteneur.
+    pub path: String,
+    /// Taille maximale.
+    pub size: Option<Memory>,
+}
+
+/// Service : l'unique objet de charge de Ruche.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServiceSpec {
+    /// Nom.
+    pub name: Name,
+    /// Namespace.
+    pub namespace: NamespacePath,
+    /// Image.
+    pub image: ImageRef,
+    /// Ressources.
+    pub resources: Resources,
+    /// Sonde (obligatoire).
+    pub probe: Probe,
+    /// Rythme de la sonde.
+    pub probe_timing: ProbeTiming,
+    /// Environnement.
+    pub env: BTreeMap<String, EnvValue>,
+    /// Volumes, par nom.
+    pub volumes: BTreeMap<Name, VolumeSpec>,
+    /// Dossiers inscriptibles éphémères (tmpfs bornés, comptés dans la
+    /// mémoire) : la racine reste en lecture seule.
+    #[serde(default)]
+    pub tmpfs: Vec<String>,
+    /// Ports écoutés par le conteneur.
+    pub ports: Vec<u16>,
+    /// Visible des projets enfants (service de niveau 2).
+    pub export: bool,
+}
+
+impl ServiceSpec {
+    /// Un service avec au moins un volume est un service avec état.
+    pub fn is_stateful(&self) -> bool {
+        !self.volumes.is_empty()
+    }
+}
+
+/// Que faire du port 80 pour une porte HTTPS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HttpMode {
+    /// Port 80 fermé pour cet hôte (défaut).
+    Refuse,
+    /// Port 80 ouvert, redirection 301 vers HTTPS.
+    Redirect,
+    /// Port 80 ouvert, trafic servi en clair (à éviter).
+    Clear,
+}
+
+/// Façon dont une porte écoute. Tout est toujours chiffré côté extérieur.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Listen {
+    /// HTTPS sur 443, tri par hôte (SNI) et chemin.
+    Https {
+        /// Nom d'hôte.
+        host: String,
+        /// Préfixe de chemin.
+        path: String,
+        /// Traitement du port 80.
+        http: HttpMode,
+    },
+    /// TLS sur un port dédié attribué dans 30010–30299, relayé en TCP à l'intérieur.
+    Tls {
+        /// Nom présenté dans le certificat.
+        host: String,
+        /// Réseaux sources autorisés (vide = sources du socle).
+        sources: Vec<String>,
+        /// Certificat client exigé (mTLS).
+        client_cert: bool,
+    },
+}
+
+/// Cible d'une porte.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Target {
+    /// Service.
+    pub service: Name,
+    /// Port du conteneur.
+    pub port: u16,
+}
+
+/// Porte : trafic extérieur vers un service, toujours via le proxy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PorteSpec {
+    /// Nom.
+    pub name: Name,
+    /// Namespace.
+    pub namespace: NamespacePath,
+    /// Écoute.
+    pub listen: Listen,
+    /// Cible.
+    pub target: Target,
+}
+
+/// Envol : destinations extérieures autorisées pour un namespace.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EnvolSpec {
+    /// Nom.
+    pub name: Name,
+    /// Namespace.
+    pub namespace: NamespacePath,
+    /// Domaines (un `*.` initial couvre les sous-domaines).
+    pub domains: Vec<String>,
+    /// Ports.
+    pub ports: Vec<u16>,
+}
+
+/// Origine de la valeur d'un secret.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SecretSource {
+    /// Valeur écrite dans le fichier (déconseillé).
+    Value(String),
+    /// Valeur aléatoire générée par Ruche, de cette longueur.
+    Generate(u16),
+    /// Valeur chiffrée par la clé du namespace : seule forme stockée dans l'état.
+    Sealed {
+        /// Nonce.
+        nonce: Vec<u8>,
+        /// Chiffré.
+        ciphertext: Vec<u8>,
+    },
+}
+
+/// Secret.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SecretSpec {
+    /// Nom.
+    pub name: Name,
+    /// Namespace.
+    pub namespace: NamespacePath,
+    /// Origine de la valeur.
+    pub source: SecretSource,
+}
+
+/// Version minimale de TLS.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum TlsVersion {
+    /// TLS 1.2
+    V1_2,
+    /// TLS 1.3
+    V1_3,
+}
+
+/// Règles socles du proxy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PolicySpec {
+    /// Nom.
+    pub name: Name,
+    /// Namespace (en pratique `plateforme`).
+    pub namespace: NamespacePath,
+    /// TLS minimum.
+    pub tls_min: TlsVersion,
+    /// En-tête HSTS.
+    pub hsts: bool,
+    /// Requêtes par seconde et par IP.
+    pub rate_limit_per_ip: u32,
+    /// Sources par défaut des portes TLS sur port dédié.
+    pub tcp_sources: Vec<String>,
+}

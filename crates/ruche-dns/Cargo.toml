@@ -1,0 +1,22 @@
+[package]
+name = "ruche-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ruche-core.workspace = true
+ruche-config.workspace = true
+ruche-state.workspace = true
+ruche-authz.workspace = true
+hickory-proto.workspace = true
+tokio = { workspace = true, features = ["net", "time", "sync", "macros", "rt"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

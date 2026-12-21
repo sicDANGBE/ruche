@@ -1,0 +1,267 @@
+use std::collections::BTreeMap;
+
+use ruche_config::{Kind, Object, ObjectKey};
+use ruche_core::{Name, NamespacePath};
+use serde::{Deserialize, Serialize};
+
+use crate::bus::{Bus, Event};
+
+/// Volume d'un service avec état, pour le jeton d'isolement.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct VolumeKey {
+    /// Namespace du service.
+    pub namespace: NamespacePath,
+    /// Service.
+    pub service: Name,
+    /// Nom du volume.
+    pub volume: Name,
+}
+
+/// Écriture dans l'état (une entrée du journal Raft).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    /// Crée ou remplace un objet.
+    Put(#[serde(with = "json")] Box<Object>),
+    /// Supprime un objet.
+    Delete(ObjectKey),
+    /// Incrémente le jeton d'isolement d'un volume.
+    BumpFence {
+        /// Volume.
+        volume: VolumeKey,
+    },
+    /// Écrit une donnée opaque (déjà chiffrée par l'appelant : clés de
+    /// namespace enveloppées, certificats scellés). Pas d'événement sur le bus.
+    PutBlob {
+        /// Clé (`nskey/<namespace>`, `acme/…`).
+        key: String,
+        /// Octets.
+        value: Vec<u8>,
+    },
+    /// Inscrit un point de contrôle du journal d'audit.
+    AuditHead {
+        /// Numéro de l'entrée.
+        seq: u64,
+        /// Hachage de l'entrée.
+        hash: [u8; 32],
+    },
+}
+
+/// Résultat d'une écriture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Applied {
+    /// Objet écrit à cette révision.
+    Put {
+        /// Révision.
+        revision: u64,
+    },
+    /// Objet supprimé à cette révision.
+    Deleted {
+        /// Révision.
+        revision: u64,
+    },
+    /// Rien à supprimer.
+    NotFound,
+    /// Nouvelle époque du volume.
+    Fence {
+        /// Époque.
+        epoch: u64,
+    },
+    /// Hachage d'audit inscrit.
+    AuditHead,
+    /// Donnée opaque écrite.
+    Blob,
+}
+
+/// Valeur accompagnée de la révision qui l'a écrite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Versioned<T> {
+    /// Révision d'écriture.
+    pub revision: u64,
+    /// Valeur.
+    pub value: T,
+}
+
+/// Les objets changent de forme d'une version à l'autre (champ ajouté avec
+/// une valeur par défaut) : dans le journal et les instantanés, ils sont
+/// rangés en JSON, qui se relit malgré un champ manquant, et non en postcard,
+/// qui dépend de l'ordre exact des champs.
+mod json {
+    use serde::de::{DeserializeOwned, Error as _};
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        serde_json::to_vec(v)
+            .map_err(S::Error::custom)?
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<T, D::Error> {
+        let bytes = Vec::<u8>::deserialize(d)?;
+        serde_json::from_slice(&bytes).map_err(D::Error::custom)
+    }
+}
+
+/// Comme `json`, pour une table dont la clé n'est pas une chaîne (JSON
+/// n'accepte que des clés texte) : rangée en liste de paires.
+mod json_entries {
+    use std::collections::BTreeMap;
+
+    use serde::de::{DeserializeOwned, Error as _};
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<K: Serialize, V: Serialize, S: Serializer>(
+        m: &BTreeMap<K, V>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let pairs: Vec<(&K, &V)> = m.iter().collect();
+        serde_json::to_vec(&pairs)
+            .map_err(S::Error::custom)?
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, K, V, D>(d: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        K: DeserializeOwned + Ord,
+        V: DeserializeOwned,
+        D: Deserializer<'de>,
+    {
+        let bytes = Vec::<u8>::deserialize(d)?;
+        let pairs: Vec<(K, V)> = serde_json::from_slice(&bytes).map_err(D::Error::custom)?;
+        Ok(pairs.into_iter().collect())
+    }
+}
+
+/// Magasin en mémoire. Il ne fait aucune entrée/sortie : Raft lui applique les
+/// commandes validées, dans l'ordre.
+#[derive(Debug)]
+pub struct Store {
+    data: Snapshot,
+    bus: Bus,
+}
+
+/// Contenu sérialisable du magasin (pour les instantanés).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    revision: u64,
+    #[serde(with = "json_entries")]
+    objects: BTreeMap<ObjectKey, Versioned<Object>>,
+    fences: BTreeMap<VolumeKey, u64>,
+    audit_head: Option<(u64, [u8; 32])>,
+    blobs: BTreeMap<String, Vec<u8>>,
+}
+
+impl Store {
+    /// Magasin vide relié à `bus`.
+    pub fn new(bus: Bus) -> Self {
+        Store {
+            data: Snapshot::default(),
+            bus,
+        }
+    }
+
+    /// Applique une commande validée et prévient les abonnés.
+    pub fn apply(&mut self, cmd: Command) -> Applied {
+        match cmd {
+            Command::Put(o) => {
+                let o = *o;
+                let revision = self.bump();
+                let key = o.key();
+                self.data
+                    .objects
+                    .insert(key.clone(), Versioned { revision, value: o });
+                self.bus.publish(Event::Changed { key, revision });
+                Applied::Put { revision }
+            }
+            Command::Delete(key) => {
+                if self.data.objects.remove(&key).is_none() {
+                    return Applied::NotFound;
+                }
+                let revision = self.bump();
+                self.bus.publish(Event::Deleted { key, revision });
+                Applied::Deleted { revision }
+            }
+            Command::BumpFence { volume } => {
+                let e = self.data.fences.entry(volume).or_insert(0);
+                *e += 1;
+                Applied::Fence { epoch: *e }
+            }
+            Command::AuditHead { seq, hash } => {
+                self.data.audit_head = Some((seq, hash));
+                Applied::AuditHead
+            }
+            Command::PutBlob { key, value } => {
+                self.data.blobs.insert(key, value);
+                Applied::Blob
+            }
+        }
+    }
+
+    fn bump(&mut self) -> u64 {
+        self.data.revision += 1;
+        self.data.revision
+    }
+
+    /// Révision courante (nombre d'écritures d'objets).
+    pub fn revision(&self) -> u64 {
+        self.data.revision
+    }
+
+    /// Lit un objet.
+    pub fn get(&self, key: &ObjectKey) -> Option<&Versioned<Object>> {
+        self.data.objects.get(key)
+    }
+
+    /// Liste les objets d'un type, éventuellement dans un namespace et ses descendants.
+    pub fn list(&self, kind: Kind, namespace: Option<&NamespacePath>) -> Vec<&Versioned<Object>> {
+        self.data
+            .objects
+            .iter()
+            .filter(|(k, _)| k.kind == kind && namespace.is_none_or(|ns| k.namespace.is_within(ns)))
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// Époque courante d'un volume (0 si jamais monté).
+    pub fn fence(&self, v: &VolumeKey) -> u64 {
+        self.data.fences.get(v).copied().unwrap_or(0)
+    }
+
+    /// Dernier point de contrôle d'audit inscrit (numéro, hachage).
+    pub fn audit_head(&self) -> Option<(u64, [u8; 32])> {
+        self.data.audit_head
+    }
+
+    /// Donnée opaque.
+    pub fn blob(&self, key: &str) -> Option<&[u8]> {
+        self.data.blobs.get(key).map(Vec::as_slice)
+    }
+
+    /// Clés des données opaques commençant par `prefix`.
+    pub fn blob_keys<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.data
+            .blobs
+            .range(prefix.to_string()..)
+            .map(|(k, _)| k.as_str())
+            .take_while(move |k| k.starts_with(prefix))
+    }
+
+    /// Copie complète pour un instantané.
+    pub fn snapshot(&self) -> Snapshot {
+        self.data.clone()
+    }
+
+    /// Remplace tout le contenu par un instantané, et demande aux abonnés de relire.
+    pub fn restore(&mut self, snap: Snapshot) {
+        self.data = snap;
+        self.bus.publish(Event::Resync);
+    }
+
+    /// Le bus des abonnés.
+    pub fn bus(&self) -> &Bus {
+        &self.bus
+    }
+}

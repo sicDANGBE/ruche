@@ -1,0 +1,259 @@
+//! Bord du nœud : proxy d'entrée (443, 80 sur demande, ports dédiés), proxy
+//! de sortie sur la passerelle de chaque projet, certificats ACME.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use ruche_config::{Kind, Listen, Object};
+use ruche_core::NamespacePath;
+use ruche_proxy::acme::{AcmeConfig, CertStorage, CertStore, Outcome};
+use ruche_proxy::egress::{EGRESS_PORT, Egress};
+use ruche_proxy::{IngressConfig, RouteTable};
+use ruche_state::{Command, StateNode};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use tokio::sync::{mpsc, watch};
+
+use crate::keyring::{Keyring, PlatformVault};
+
+/// Préfixe des blobs du proxy dans l'état (toujours scellés par le coffre).
+const BLOB_PREFIX: &str = "proxy/";
+/// Rythme de la boucle ACME (aucune requête réseau tant que tout est frais).
+const ACME_TICK: Duration = Duration::from_secs(10);
+/// Premier délai après un échec ACME ; doublé à chaque échec, plafonné.
+const ACME_RETRY: Duration = Duration::from_secs(60);
+const ACME_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
+
+/// Options du bord.
+#[derive(Debug, Clone)]
+pub struct EdgeOptions {
+    /// Adresse HTTPS.
+    pub https: SocketAddr,
+    /// Adresse HTTP (ouverte seulement si une porte le demande).
+    pub http: SocketAddr,
+    /// Annuaire ACME.
+    pub acme_directory: String,
+    /// Contact ACME (`mailto:…`), facultatif.
+    pub acme_contact: Option<String>,
+    /// Autorités supplémentaires pour joindre l'annuaire (fichier PEM).
+    pub acme_roots: Option<PathBuf>,
+}
+
+/// Stockage des certificats dans l'état : lecture directe, écriture
+/// asynchrone par une tâche, avec une copie en mémoire en attendant.
+#[derive(Debug)]
+struct StateCerts {
+    state: Arc<StateNode>,
+    pending: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    tx: mpsc::UnboundedSender<(String, Vec<u8>)>,
+}
+
+impl StateCerts {
+    fn new(state: Arc<StateNode>) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
+        let pending: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let (st, p) = (state.clone(), pending.clone());
+        let writer = tokio::spawn(async move {
+            while let Some((key, value)) = rx.recv().await {
+                let r = st
+                    .write(Command::PutBlob {
+                        key: format!("{BLOB_PREFIX}{key}"),
+                        value: value.clone(),
+                    })
+                    .await;
+                match r {
+                    Ok(_) => {
+                        let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
+                        if p.get(&key) == Some(&value) {
+                            p.remove(&key);
+                        }
+                    }
+                    Err(e) => eprintln!("ruche : enregistrement de {key} : {e}"),
+                }
+            }
+        });
+        (Arc::new(Self { state, pending, tx }), writer)
+    }
+}
+
+impl CertStorage for StateCerts {
+    fn load(&self, key: &str) -> Option<Vec<u8>> {
+        if let Some(v) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
+            return Some(v.clone());
+        }
+        self.state
+            .read()
+            .blob(&format!("{BLOB_PREFIX}{key}"))
+            .map(<[u8]>::to_vec)
+    }
+
+    fn store(&self, key: &str, value: Vec<u8>) -> Result<(), String> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), value.clone());
+        self.tx
+            .send((key.to_string(), value))
+            .map_err(|_| "écriture de l'état arrêtée".to_string())
+    }
+}
+
+/// Noms d'hôte des portes (certificats à obtenir).
+fn hosts(state: &StateNode) -> Vec<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for v in state.read().list(Kind::Porte, None) {
+        if let Object::Porte(p) = &v.value {
+            let (Listen::Https { host, .. } | Listen::Tls { host, .. }) = &p.listen;
+            out.insert(host.to_ascii_lowercase());
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn acme_config(o: &EdgeOptions) -> Result<AcmeConfig, String> {
+    let mut extra_roots = Vec::new();
+    if let Some(path) = &o.acme_roots {
+        for c in CertificateDer::pem_file_iter(path)
+            .map_err(|e| format!("error[R0723]: {} : {e}", path.display()))?
+        {
+            extra_roots.push(c.map_err(|e| format!("error[R0723]: {} : {e}", path.display()))?);
+        }
+    }
+    Ok(AcmeConfig {
+        directory_url: o.acme_directory.clone(),
+        contact: o.acme_contact.iter().cloned().collect(),
+        extra_roots,
+    })
+}
+
+/// Obtient et renouvelle les certificats des portes, une fois Ruche déverrouillé.
+async fn acme_loop(
+    certs: Arc<CertStore>,
+    cfg: AcmeConfig,
+    state: Arc<StateNode>,
+    mut unlocked: watch::Receiver<bool>,
+) {
+    let mut retry: BTreeMap<String, (Instant, Duration)> = BTreeMap::new();
+    loop {
+        if !*unlocked.borrow_and_update() {
+            if unlocked.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        for host in hosts(&state) {
+            if retry.get(&host).is_some_and(|(at, _)| Instant::now() < *at) {
+                continue;
+            }
+            match certs.ensure_cert(&host, &cfg, SystemTime::now()).await {
+                Ok(Outcome::Fresh) => {
+                    retry.remove(&host);
+                }
+                Ok(Outcome::Issued) => {
+                    retry.remove(&host);
+                    eprintln!("ruche : certificat obtenu pour {host}");
+                }
+                Err(e) => {
+                    let wait = retry
+                        .get(&host)
+                        .map_or(ACME_RETRY, |(_, d)| (*d * 2).min(ACME_RETRY_MAX));
+                    eprintln!(
+                        "ruche : certificat pour {host} : error[{}]: {e} (nouvel essai dans {} s)",
+                        e.code(),
+                        wait.as_secs()
+                    );
+                    retry.insert(host, (Instant::now() + wait, wait));
+                }
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(ACME_TICK) => {}
+            _ = unlocked.changed() => {}
+        }
+    }
+}
+
+/// Bord en marche.
+pub struct Edge {
+    /// Table de routage publiée (mise à jour par la boucle du nœud).
+    pub table: watch::Sender<Arc<RouteTable>>,
+    egress: Arc<Egress>,
+    egress_listeners: BTreeMap<NamespacePath, tokio::task::JoinHandle<()>>,
+    egress_failed: BTreeMap<NamespacePath, String>,
+    _shutdown: watch::Sender<bool>,
+    _tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Edge {
+    /// Démarre l'entrée, la boucle ACME et le stockage des certificats.
+    pub fn start(
+        o: &EdgeOptions,
+        state: Arc<StateNode>,
+        keyring: Arc<Keyring>,
+    ) -> Result<Self, String> {
+        let cfg = acme_config(o)?;
+        let (storage, writer) = StateCerts::new(state.clone());
+        let certs = CertStore::new(storage, Arc::new(PlatformVault(keyring.clone())));
+        let (table, rx) = watch::channel(Arc::new(RouteTable::default()));
+        let (shutdown, srx) = watch::channel(false);
+        let ingress = IngressConfig {
+            https: o.https,
+            http: o.http,
+            tls_bind: IpAddr::from([0, 0, 0, 0]),
+        };
+        let (rx2, certs2) = (rx.clone(), certs.clone());
+        let ingress_task = tokio::spawn(async move {
+            if let Err(e) = ruche_proxy::run_ingress(ingress, rx2, certs2, srx).await {
+                eprintln!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
+            }
+        });
+        let acme = tokio::spawn(acme_loop(certs, cfg, state, keyring.watch()));
+        Ok(Self {
+            table,
+            egress: Egress::new(rx),
+            egress_listeners: BTreeMap::new(),
+            egress_failed: BTreeMap::new(),
+            _shutdown: shutdown,
+            _tasks: vec![ingress_task, acme, writer],
+        })
+    }
+
+    /// Ouvre le proxy de sortie sur la passerelle des nouveaux projets.
+    pub async fn sync_egress(&mut self, projects: &[(NamespacePath, std::net::Ipv4Addr)]) {
+        for (ns, gw) in projects {
+            if self.egress_listeners.contains_key(ns) {
+                continue;
+            }
+            let addr = SocketAddr::from((*gw, EGRESS_PORT));
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => {
+                    self.egress_failed.remove(ns);
+                    let e = self.egress.clone();
+                    self.egress_listeners.insert(
+                        ns.clone(),
+                        tokio::spawn(async move {
+                            if let Err(err) = e.serve(l).await {
+                                eprintln!("ruche : sortie {addr} : {err}");
+                            }
+                        }),
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if self.egress_failed.get(ns) != Some(&msg) {
+                        eprintln!("ruche : sortie du projet {ns} ({addr}) : {msg}");
+                        self.egress_failed.insert(ns.clone(), msg);
+                    }
+                }
+            }
+        }
+    }
+}

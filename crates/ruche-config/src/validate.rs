@@ -1,0 +1,940 @@
+//! Passage d'un document TOML brut à un objet validé.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+use ruche_core::{Name, NamespacePath, PLATFORM};
+use toml_edit::{Item, TableLike};
+
+use crate::diag::{Diagnostic, SourceMap};
+use crate::objects::*;
+use crate::parse::{RawDocument, parse_document};
+
+/// Un objet validé et ses avertissements.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    /// L'objet.
+    pub object: Object,
+    /// Avertissements (le fichier reste accepté).
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// Lit et valide un fichier d'objet. Renvoie toutes les erreurs trouvées.
+pub fn load(path: &Path, source: &str) -> Result<Loaded, Vec<Diagnostic>> {
+    let raw = parse_document(path, source)?;
+    let mut cx = Cx {
+        map: raw.source(),
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let object = build(&mut cx, &raw);
+    match object {
+        Some(object) if cx.errors.is_empty() => Ok(Loaded {
+            object,
+            warnings: cx.warnings,
+        }),
+        _ => Err(cx.errors),
+    }
+}
+
+struct Cx<'a> {
+    map: &'a SourceMap,
+    errors: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
+}
+
+/// Une table en cours de lecture : on note les clés lues pour signaler les autres.
+struct Sec<'t> {
+    t: &'t dyn TableLike,
+    label: String,
+    span: Range<usize>,
+}
+
+const ROOT_COMMON: &[&str] = &["api", "kind", "name", "namespace"];
+
+impl Cx<'_> {
+    fn err(
+        &mut self,
+        code: &'static str,
+        msg: impl Into<String>,
+        span: Range<usize>,
+    ) -> &mut Diagnostic {
+        self.errors
+            .push(Diagnostic::error(code, msg).at(self.map, span));
+        self.errors.last_mut().expect("poussé juste avant")
+    }
+
+    fn unknown_keys(&mut self, sec: &Sec<'_>, allowed: &[&str]) {
+        for (k, item) in sec.t.iter() {
+            if allowed.contains(&k) {
+                continue;
+            }
+            let span = sec
+                .t
+                .key(k)
+                .and_then(|k| k.span())
+                .or_else(|| item.span())
+                .unwrap_or(0..0);
+            let mut d =
+                Diagnostic::error("R0104", format!("champ inconnu `{k}` dans {}", sec.label))
+                    .at(self.map, span)
+                    .label("champ inconnu");
+            d = match closest(k, allowed) {
+                Some(s) => d.help(format!("vouliez-vous dire `{s}` ?")),
+                None => d.help(format!("champs permis : {}", allowed.join(", "))),
+            };
+            self.errors.push(d);
+        }
+    }
+
+    fn item_span(sec: &Sec<'_>, key: &str) -> Range<usize> {
+        sec.t
+            .get(key)
+            .and_then(Item::span)
+            .unwrap_or(sec.span.clone())
+    }
+
+    fn missing(&mut self, sec: &Sec<'_>, key: &str, example: &str) {
+        // Déjà signalé comme faute de frappe (`memroy` → `memory`) : pas de second message.
+        let typo_help = format!("vouliez-vous dire `{key}` ?");
+        let label = format!("dans {}", sec.label);
+        if self.errors.iter().any(|e| {
+            e.code == "R0104"
+                && e.help.as_deref() == Some(&typo_help)
+                && e.message.ends_with(&label)
+        }) {
+            return;
+        }
+        self.err(
+            "R0106",
+            format!("champ `{key}` manquant dans {}", sec.label),
+            sec.span.clone(),
+        )
+        .help = Some(format!("ajoutez par exemple `{example}`"));
+    }
+
+    fn wrong_type(&mut self, sec: &Sec<'_>, key: &str, expected: &str) {
+        let span = Self::item_span(sec, key);
+        self.err(
+            "R0107",
+            format!("`{key}` dans {} doit être {expected}", sec.label),
+            span,
+        );
+    }
+
+    fn opt_str(&mut self, sec: &Sec<'_>, key: &str) -> Option<String> {
+        let item = sec.t.get(key)?;
+        match item.as_str() {
+            Some(s) => Some(s.to_owned()),
+            None => {
+                self.wrong_type(sec, key, "une chaîne");
+                None
+            }
+        }
+    }
+
+    fn req_str(&mut self, sec: &Sec<'_>, key: &str, example: &str) -> Option<String> {
+        if sec.t.get(key).is_none() {
+            self.missing(sec, key, example);
+            return None;
+        }
+        self.opt_str(sec, key)
+    }
+
+    fn opt_int(&mut self, sec: &Sec<'_>, key: &str, max: i64) -> Option<i64> {
+        let item = sec.t.get(key)?;
+        match item.as_integer() {
+            Some(n) if (0..=max).contains(&n) => Some(n),
+            Some(_) => {
+                let span = Self::item_span(sec, key);
+                self.err("R0107", format!("`{key}` hors limites (0 à {max})"), span);
+                None
+            }
+            None => {
+                self.wrong_type(sec, key, "un entier");
+                None
+            }
+        }
+    }
+
+    fn port(&mut self, sec: &Sec<'_>, key: &str, required: bool) -> Option<u16> {
+        if required && sec.t.get(key).is_none() {
+            self.missing(sec, key, &format!("{key} = 8080"));
+            return None;
+        }
+        let n = self.opt_int(sec, key, i64::from(u16::MAX))?;
+        u16::try_from(n).ok()
+    }
+
+    fn opt_bool(&mut self, sec: &Sec<'_>, key: &str) -> Option<bool> {
+        let item = sec.t.get(key)?;
+        match item.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                self.wrong_type(sec, key, "`true` ou `false`");
+                None
+            }
+        }
+    }
+
+    fn str_list(&mut self, sec: &Sec<'_>, key: &str) -> Option<Vec<String>> {
+        let item = sec.t.get(key)?;
+        let arr = item.as_array().map(|a| {
+            a.iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        });
+        match arr {
+            Some(Some(v)) => Some(v),
+            _ => {
+                self.wrong_type(sec, key, "une liste de chaînes");
+                None
+            }
+        }
+    }
+
+    fn port_list(&mut self, sec: &Sec<'_>, key: &str) -> Option<Vec<u16>> {
+        let item = sec.t.get(key)?;
+        let arr = item.as_array().map(|a| {
+            a.iter()
+                .map(|v| v.as_integer().and_then(|n| u16::try_from(n).ok()))
+                .collect::<Option<Vec<_>>>()
+        });
+        match arr {
+            Some(Some(v)) => Some(v),
+            _ => {
+                self.wrong_type(sec, key, "une liste de ports (1 à 65535)");
+                None
+            }
+        }
+    }
+
+    fn parsed<T: FromStr>(
+        &mut self,
+        sec: &Sec<'_>,
+        key: &str,
+        example: &str,
+        required: bool,
+    ) -> Option<T>
+    where
+        T::Err: CodedError,
+    {
+        let s = if required {
+            self.req_str(sec, key, example)?
+        } else {
+            self.opt_str(sec, key)?
+        };
+        match s.parse::<T>() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let span = Self::item_span(sec, key);
+                self.err(e.code(), e.to_string(), span).help =
+                    Some(format!("par exemple `{example}`"));
+                None
+            }
+        }
+    }
+
+    fn duration(&mut self, sec: &Sec<'_>, key: &str, default: Duration) -> Duration {
+        let Some(s) = self.opt_str(sec, key) else {
+            return default;
+        };
+        match parse_duration(&s) {
+            Some(d) => d,
+            None => {
+                let span = Self::item_span(sec, key);
+                self.err("R0203", format!("durée `{s}` invalide"), span)
+                    .help =
+                    Some("utilisez un entier suivi de ms, s, m ou h, par exemple `10s`".into());
+                default
+            }
+        }
+    }
+
+    fn section<'t>(&mut self, root: &'t dyn TableLike, key: &str) -> Option<Sec<'t>> {
+        let item = root.get(key)?;
+        match item.as_table_like() {
+            Some(t) => Some(Sec {
+                t,
+                label: format!("[{key}]"),
+                span: root
+                    .key(key)
+                    .and_then(|k| k.span())
+                    .or_else(|| item.span())
+                    .unwrap_or(0..0),
+            }),
+            None => {
+                let span = item.span().unwrap_or(0..0);
+                self.err(
+                    "R0107",
+                    format!("`{key}` doit être une table `[{key}]`"),
+                    span,
+                );
+                None
+            }
+        }
+    }
+}
+
+/// Erreur qui porte un code de diagnostic.
+pub trait CodedError: std::fmt::Display {
+    /// Code stable.
+    fn code(&self) -> &'static str;
+}
+
+impl CodedError for ruche_core::QuantityError {
+    fn code(&self) -> &'static str {
+        ruche_core::QuantityError::code(self)
+    }
+}
+
+impl CodedError for ruche_core::NameError {
+    fn code(&self) -> &'static str {
+        ruche_core::NameError::code(self)
+    }
+}
+
+impl CodedError for ImageError {
+    fn code(&self) -> &'static str {
+        "R0210"
+    }
+}
+
+/// Erreur de référence d'image.
+#[derive(Debug, thiserror::Error)]
+#[error("image `{0}` non épinglée par empreinte")]
+pub struct ImageError(String);
+
+impl FromStr for ImageRef {
+    type Err = ImageError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let err = || ImageError(s.to_owned());
+        let (name, digest) = s.split_once('@').ok_or_else(err)?;
+        let hex = digest.strip_prefix("sha256:").ok_or_else(err)?;
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(err());
+        }
+        let (registry, repository) = match name.split_once('/') {
+            Some((first, rest))
+                if first.contains('.') || first.contains(':') || first == "localhost" =>
+            {
+                (first.to_owned(), rest.to_owned())
+            }
+            _ => ("docker.io".to_owned(), name.to_owned()),
+        };
+        if repository.is_empty() || repository.contains(':') {
+            return Err(err());
+        }
+        Ok(ImageRef {
+            reference: s.to_owned(),
+            registry,
+            repository,
+            digest: digest.to_owned(),
+        })
+    }
+}
+
+/// Lit `10s`, `500ms`, `2m`, `1h`.
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let (n, unit) = s
+        .find(|c: char| !c.is_ascii_digit())
+        .map(|i| s.split_at(i))?;
+    let n: u64 = n.parse().ok()?;
+    match unit {
+        "ms" => Some(Duration::from_millis(n)),
+        "s" => Some(Duration::from_secs(n)),
+        "m" => n.checked_mul(60).map(Duration::from_secs),
+        "h" => n.checked_mul(3600).map(Duration::from_secs),
+        _ => None,
+    }
+}
+
+fn closest<'a>(word: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    candidates
+        .iter()
+        .map(|c| (levenshtein(word, c), *c))
+        .filter(|(d, _)| *d <= 2)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
+    let root_table = raw.doc().as_table();
+    let root = Sec {
+        t: root_table,
+        label: "la racine".to_owned(),
+        span: 0..0,
+    };
+    let Some(kind) = Kind::parse(raw.kind()) else {
+        let span = Cx::item_span(&root, "kind");
+        let known: Vec<&str> = Kind::ALL.iter().map(|k| k.as_str()).collect();
+        cx.err(
+            "R0108",
+            format!("type d'objet inconnu `{}`", raw.kind()),
+            span,
+        )
+        .help = Some(format!("types connus : {}", known.join(", ")));
+        return None;
+    };
+    let name: Option<Name> = cx.parsed(&root, "name", "name = \"mon-service\"", true);
+    let namespace: Option<NamespacePath> =
+        cx.parsed(&root, "namespace", "namespace = \"equipe/projet\"", true);
+    match kind {
+        Kind::Namespace => namespace_obj(cx, &root, name?, namespace?),
+        Kind::Service => service_obj(cx, &root, name, namespace),
+        Kind::Porte => porte_obj(cx, &root, name, namespace),
+        Kind::Envol => envol_obj(cx, &root, name, namespace),
+        Kind::Secret => secret_obj(cx, &root, name, namespace),
+        Kind::Policy => policy_obj(cx, &root, name, namespace),
+    }
+}
+
+fn allowed(extra: &[&'static str]) -> Vec<&'static str> {
+    ROOT_COMMON.iter().chain(extra).copied().collect()
+}
+
+fn namespace_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Name,
+    parent: NamespacePath,
+) -> Option<Object> {
+    cx.unknown_keys(root, &allowed(&["registres", "domaines", "ports_tcp"]));
+    let path_str = if parent.is_platform() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    };
+    let path = match path_str.parse::<NamespacePath>() {
+        Ok(p) if !p.is_platform() => p,
+        _ => {
+            let span = Cx::item_span(root, "namespace");
+            cx.err(
+                "R0111",
+                format!("namespace `{path_str}` impossible : trois niveaux au plus"),
+                span,
+            )
+            .help = Some(format!(
+                "un namespace de niveau 2 a pour parent `{PLATFORM}`, un projet a pour parent un niveau 2"
+            ));
+            return None;
+        }
+    };
+    let registries = cx.str_list(root, "registres").unwrap_or_default();
+    let domains = cx.str_list(root, "domaines").unwrap_or_default();
+    let quota = cx.opt_int(root, "ports_tcp", 290).unwrap_or(0);
+    Some(Object::Namespace(NamespaceSpec {
+        name,
+        parent,
+        path,
+        registries,
+        domains,
+        tcp_port_quota: u16::try_from(quota).unwrap_or(0),
+    }))
+}
+
+fn service_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    let r = root.t;
+    cx.unknown_keys(
+        root,
+        &allowed(&[
+            "image",
+            "resources",
+            "probe",
+            "env",
+            "volumes",
+            "tmpfs",
+            "ports",
+            "export",
+        ]),
+    );
+    let ports = cx.port_list(root, "ports").unwrap_or_default();
+    let export = cx.opt_bool(root, "export").unwrap_or(false);
+
+    let image = match cx.section(r, "image") {
+        Some(s) => {
+            cx.unknown_keys(&s, &["ref"]);
+            cx.parsed::<ImageRef>(
+                &s,
+                "ref",
+                "docker.io/library/nginx@sha256:<empreinte>",
+                true,
+            )
+        }
+        None => {
+            cx.err("R0106", "section [image] manquante", 0..0).help =
+                Some("ajoutez `[image]` avec `ref = \"registre/image@sha256:…\"`".into());
+            None
+        }
+    };
+
+    let resources = match cx.section(r, "resources") {
+        Some(s) => {
+            cx.unknown_keys(&s, &["cpu", "memory"]);
+            let cpu = cx.parsed(&s, "cpu", "cpu = \"500m\"", true);
+            let memory = cx.parsed(&s, "memory", "memory = \"256Mi\"", true);
+            cpu.zip(memory)
+                .map(|(cpu, memory)| Resources { cpu, memory })
+        }
+        None => {
+            cx.err("R0106", "section [resources] manquante", 0..0).help =
+                Some("ajoutez `[resources]` avec `cpu = \"500m\"` et `memory = \"256Mi\"`".into());
+            None
+        }
+    };
+
+    let (probe, timing) = match cx.section(r, "probe") {
+        Some(s) => probe(cx, &s),
+        None => {
+            cx.err("R0201", "sonde de vie manquante", 0..0).help =
+                Some("chaque service doit avoir une section [probe], par exemple `[probe]` `http = \"/\"` `port = 8080`".into());
+            (None, ProbeTiming::default())
+        }
+    };
+
+    let mut env = BTreeMap::new();
+    if let Some(s) = cx.section(r, "env") {
+        for (k, item) in s.t.iter() {
+            let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
+            if let Some(v) = item.as_str() {
+                if looks_secret(k) {
+                    cx.warnings.push(
+                        Diagnostic::warning(
+                            "W0201",
+                            format!("`{k}` ressemble à un secret écrit en clair"),
+                        )
+                        .at(cx.map, span)
+                        .label("valeur en clair")
+                        .help(format!(
+                            "créez un objet `secret` et écrivez `{k} = {{ secret = \"nom\" }}`"
+                        )),
+                    );
+                }
+                env.insert(k.to_owned(), EnvValue::Plain(v.to_owned()));
+            } else if let Some(t) = item.as_table_like() {
+                let sub = Sec {
+                    t,
+                    label: format!("[env] {k}"),
+                    span: span.clone(),
+                };
+                cx.unknown_keys(&sub, &["secret"]);
+                if let Some(n) = cx.parsed::<Name>(&sub, "secret", "{ secret = \"nom\" }", true) {
+                    env.insert(k.to_owned(), EnvValue::Secret(n));
+                }
+            } else {
+                cx.err(
+                    "R0107",
+                    format!("`{k}` dans [env] doit être une chaîne ou `{{ secret = \"nom\" }}`"),
+                    span,
+                );
+            }
+        }
+    }
+
+    let mut tmpfs = Vec::new();
+    for p in cx.str_list(root, "tmpfs").unwrap_or_default() {
+        let clean =
+            p.starts_with('/') && p.len() > 1 && p.split('/').all(|c| c != ".." && c != ".");
+        if clean {
+            tmpfs.push(p);
+        } else {
+            let span = Cx::item_span(root, "tmpfs");
+            cx.err("R0212", format!("chemin tmpfs `{p}` invalide"), span)
+                .help = Some(
+                "utilisez un chemin absolu dans le conteneur, sans `..`, par exemple `/var/cache/nginx`"
+                    .into(),
+            );
+        }
+    }
+
+    let mut volumes = BTreeMap::new();
+    if let Some(s) = cx.section(r, "volumes") {
+        for (k, item) in s.t.iter() {
+            let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
+            let Some(t) = item.as_table_like() else {
+                cx.err(
+                    "R0107",
+                    format!("le volume `{k}` doit être une table `[volumes.{k}]`"),
+                    span,
+                );
+                continue;
+            };
+            let sub = Sec {
+                t,
+                label: format!("[volumes.{k}]"),
+                span: span.clone(),
+            };
+            cx.unknown_keys(&sub, &["path", "size"]);
+            let vname: Option<Name> = match k.parse() {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    cx.err("R0111", format!("{e}"), span.clone());
+                    None
+                }
+            };
+            let path = cx.req_str(&sub, "path", "path = \"/data\"");
+            if let Some(p) = &path
+                && !p.starts_with('/')
+            {
+                let span = Cx::item_span(&sub, "path");
+                cx.err("R0211", format!("chemin de volume `{p}` relatif"), span)
+                    .help =
+                    Some("utilisez un chemin absolu dans le conteneur, par exemple `/data`".into());
+            }
+            let size = cx.parsed(&sub, "size", "size = \"1Gi\"", false);
+            if let (Some(n), Some(path)) = (vname, path) {
+                volumes.insert(n, VolumeSpec { path, size });
+            }
+        }
+    }
+
+    Some(Object::Service(ServiceSpec {
+        name: name?,
+        namespace: namespace?,
+        image: image?,
+        resources: resources?,
+        probe: probe?,
+        probe_timing: timing,
+        env,
+        volumes,
+        tmpfs,
+        ports,
+        export,
+    }))
+}
+
+fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
+    cx.unknown_keys(
+        s,
+        &[
+            "http",
+            "tcp",
+            "exec",
+            "port",
+            "interval",
+            "timeout",
+            "failures",
+            "start_period",
+        ],
+    );
+    let d = ProbeTiming::default();
+    let timing = ProbeTiming {
+        interval: cx.duration(s, "interval", d.interval),
+        timeout: cx.duration(s, "timeout", d.timeout),
+        failures: cx
+            .opt_int(s, "failures", 100)
+            .map_or(d.failures, |n| u32::try_from(n).unwrap_or(d.failures)),
+        start_period: cx.duration(s, "start_period", d.start_period),
+    };
+    let present: Vec<&str> = ["http", "tcp", "exec"]
+        .into_iter()
+        .filter(|k| s.t.contains_key(k))
+        .collect();
+    if present.len() != 1 {
+        cx.err(
+            "R0202",
+            "la sonde doit avoir exactement un type parmi `http`, `tcp` et `exec`",
+            s.span.clone(),
+        )
+        .help = Some("par exemple `http = \"/healthz\"` avec `port = 8080`".into());
+        return (None, timing);
+    }
+    let probe = match present[0] {
+        "http" => {
+            let path = cx.opt_str(s, "http");
+            let port = cx.port(s, "port", true);
+            path.zip(port)
+                .map(|(path, port)| Probe::Http { path, port })
+        }
+        "tcp" => {
+            cx.opt_bool(s, "tcp");
+            cx.port(s, "port", true).map(|port| Probe::Tcp { port })
+        }
+        _ => cx.str_list(s, "exec").map(|cmd| Probe::Exec { cmd }),
+    };
+    (probe, timing)
+}
+
+fn looks_secret(key: &str) -> bool {
+    let k = key.to_ascii_uppercase();
+    [
+        "PASSWORD",
+        "PASSWD",
+        "SECRET",
+        "TOKEN",
+        "API_KEY",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|w| k.contains(w))
+}
+
+fn porte_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_keys(root, &allowed(&["ecoute", "vers"]));
+    let listen = match cx.section(root.t, "ecoute") {
+        Some(s) => {
+            cx.unknown_keys(
+                &s,
+                &[
+                    "type",
+                    "hote",
+                    "chemin",
+                    "http",
+                    "sources",
+                    "certificat_client",
+                ],
+            );
+            let ty = cx.opt_str(&s, "type").unwrap_or_else(|| "https".into());
+            let host = if s.t.contains_key("hote") {
+                cx.opt_str(&s, "hote")
+            } else {
+                cx.err("R0221", format!("une porte `{ty}` doit indiquer `hote`"), s.span.clone()).help =
+                    Some("ajoutez par exemple `hote = \"app.example.org\"` (le nom doit être un domaine attribué au namespace)".into());
+                None
+            };
+            match ty.as_str() {
+                "https" => {
+                    for k in ["sources", "certificat_client"] {
+                        if s.t.contains_key(k) {
+                            let span = Cx::item_span(&s, k);
+                            cx.err(
+                                "R0222",
+                                format!("`{k}` ne s'applique qu'aux portes `tls`"),
+                                span,
+                            );
+                        }
+                    }
+                    let path = cx.opt_str(&s, "chemin").unwrap_or_else(|| "/".into());
+                    let http = match cx.opt_str(&s, "http").as_deref() {
+                        None | Some("refuse") => Some(HttpMode::Refuse),
+                        Some("redirection") => Some(HttpMode::Redirect),
+                        Some("clair") => Some(HttpMode::Clear),
+                        Some(other) => {
+                            let span = Cx::item_span(&s, "http");
+                            cx.err("R0224", format!("valeur `{other}` inconnue pour `http`"), span).help =
+                                Some("valeurs permises : \"refuse\" (défaut), \"redirection\", \"clair\"".into());
+                            None
+                        }
+                    };
+                    host.zip(http)
+                        .map(|(host, http)| Listen::Https { host, path, http })
+                }
+                "tls" => {
+                    for k in ["chemin", "http"] {
+                        if s.t.contains_key(k) {
+                            let span = Cx::item_span(&s, k);
+                            cx.err(
+                                "R0220",
+                                format!("`{k}` ne s'applique pas à une porte `tls`"),
+                                span,
+                            )
+                            .help = Some("retirez ce champ, ou utilisez `type = \"https\"`".into());
+                        }
+                    }
+                    let client_cert = match cx.opt_str(&s, "certificat_client").as_deref() {
+                        None | Some("facultatif") => false,
+                        Some("requis") => true,
+                        Some(other) => {
+                            let span = Cx::item_span(&s, "certificat_client");
+                            cx.err(
+                                "R0225",
+                                format!("valeur `{other}` inconnue pour `certificat_client`"),
+                                span,
+                            )
+                            .help = Some(
+                                "valeurs permises : \"requis\", \"facultatif\" (défaut)".into(),
+                            );
+                            false
+                        }
+                    };
+                    let sources = cx.str_list(&s, "sources").unwrap_or_default();
+                    host.map(|host| Listen::Tls {
+                        host,
+                        sources,
+                        client_cert,
+                    })
+                }
+                other => {
+                    let span = Cx::item_span(&s, "type");
+                    cx.err("R0223", format!("type de porte inconnu `{other}`"), span).help = Some(
+                        "types connus : https (port 443) et tls (port dédié). Rien n'est jamais exposé en clair : pour un broker ou une base, utilisez `tls`".into(),
+                    );
+                    None
+                }
+            }
+        }
+        None => {
+            cx.err("R0106", "section [ecoute] manquante", 0..0);
+            None
+        }
+    };
+    let target = target(cx, root);
+    Some(Object::Porte(PorteSpec {
+        name: name?,
+        namespace: namespace?,
+        listen: listen?,
+        target: target?,
+    }))
+}
+
+fn target(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Target> {
+    let Some(s) = cx.section(root.t, "vers") else {
+        cx.err("R0106", "section [vers] manquante", 0..0).help =
+            Some("ajoutez `[vers]` avec `service = \"nom\"` et `port = 8080`".into());
+        return None;
+    };
+    cx.unknown_keys(&s, &["service", "port"]);
+    let service = cx.parsed(&s, "service", "service = \"web\"", true);
+    let port = cx.port(&s, "port", true);
+    service
+        .zip(port)
+        .map(|(service, port)| Target { service, port })
+}
+
+fn envol_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_keys(root, &allowed(&["vers"]));
+    let Some(s) = cx.section(root.t, "vers") else {
+        cx.err("R0106", "section [vers] manquante", 0..0);
+        return None;
+    };
+    cx.unknown_keys(&s, &["domaines", "ports"]);
+    let domains = cx.str_list(&s, "domaines").filter(|d| !d.is_empty());
+    if domains.is_none() && !cx.errors.iter().any(|e| e.code == "R0107") {
+        cx.err(
+            "R0230",
+            "un envol doit lister au moins un domaine",
+            s.span.clone(),
+        )
+        .help = Some("ajoutez par exemple `domaines = [\"api.example.org\"]`".into());
+    }
+    let ports = cx.port_list(&s, "ports").unwrap_or_else(|| vec![443]);
+    Some(Object::Envol(EnvolSpec {
+        name: name?,
+        namespace: namespace?,
+        domains: domains?,
+        ports,
+    }))
+}
+
+fn secret_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_keys(root, &allowed(&["valeur", "generer"]));
+    let source = match (
+        root.t.contains_key("valeur"),
+        root.t.contains_key("generer"),
+    ) {
+        (true, false) => {
+            let span = Cx::item_span(root, "valeur");
+            cx.warnings.push(
+                Diagnostic::warning("W0210", "valeur de secret écrite dans un fichier")
+                    .at(cx.map, span)
+                    .label("en clair sur le disque")
+                    .help("préférez `generer = 32`, ou `ruche secret set` qui lit la valeur sur l'entrée standard"),
+            );
+            cx.opt_str(root, "valeur").map(SecretSource::Value)
+        }
+        (false, true) => cx
+            .opt_int(root, "generer", 4096)
+            .and_then(|n| u16::try_from(n).ok())
+            .map(SecretSource::Generate),
+        _ => {
+            cx.err(
+                "R0240",
+                "un secret doit avoir exactement un champ parmi `valeur` et `generer`",
+                0..0,
+            )
+            .help =
+                Some("ajoutez `generer = 32` pour une valeur aléatoire de 32 caractères".into());
+            None
+        }
+    };
+    Some(Object::Secret(SecretSpec {
+        name: name?,
+        namespace: namespace?,
+        source: source?,
+    }))
+}
+
+fn policy_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_keys(
+        root,
+        &allowed(&["tls_min", "hsts", "limite_par_ip", "sources_tcp"]),
+    );
+    let tls_min = match cx.opt_str(root, "tls_min").as_deref() {
+        None | Some("1.2") => TlsVersion::V1_2,
+        Some("1.3") => TlsVersion::V1_3,
+        Some(other) => {
+            let span = Cx::item_span(root, "tls_min");
+            cx.err("R0250", format!("version TLS `{other}` non permise"), span)
+                .help = Some("valeurs permises : \"1.2\", \"1.3\"".into());
+            TlsVersion::V1_2
+        }
+    };
+    let hsts = cx.opt_bool(root, "hsts").unwrap_or(true);
+    let rate = cx.opt_int(root, "limite_par_ip", 1_000_000).unwrap_or(100);
+    let sources = cx.str_list(root, "sources_tcp").unwrap_or_default();
+    if let Some(ns) = &namespace
+        && !ns.is_platform()
+    {
+        let span = Cx::item_span(root, "namespace");
+        cx.err(
+            "R0251",
+            "les règles socles vivent dans le namespace `plateforme`",
+            span,
+        );
+    }
+    Some(Object::Policy(PolicySpec {
+        name: name?,
+        namespace: namespace?,
+        tls_min,
+        hsts,
+        rate_limit_per_ip: u32::try_from(rate).unwrap_or(100),
+        tcp_sources: sources,
+    }))
+}

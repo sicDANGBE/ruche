@@ -1,0 +1,91 @@
+//! ruche-proxy : entrée (portes HTTPS et TLS dédiées), sortie (envols) et socle.
+//!
+//! TLS est terminé par Ruche (tokio-rustls, fournisseur `ring`) ; le flux HTTP
+//! déchiffré est confié à Pingora via sa boucle d'acceptation personnalisée.
+#![forbid(unsafe_code)]
+
+pub mod acme;
+pub mod certs;
+pub mod cidr;
+pub mod egress;
+pub mod error;
+pub mod https;
+mod io;
+mod ratelimit;
+pub mod table;
+pub mod tcp;
+pub mod validate;
+
+pub use error::ProxyError;
+pub use table::RouteTable;
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use pingora_core::server::ShutdownWatch;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+use crate::certs::CertSource;
+
+/// Adresses d'écoute de l'entrée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IngressConfig {
+    /// HTTPS (443).
+    pub https: SocketAddr,
+    /// HTTP (80), ouvert seulement si une porte le demande.
+    pub http: SocketAddr,
+    /// Adresse des ports dédiés.
+    pub tls_bind: IpAddr,
+}
+
+/// Lance l'entrée : 443 en permanence ; 80 et les ports dédiés suivent la
+/// table. Rend la main quand `shutdown` passe à vrai.
+pub async fn run_ingress(
+    cfg: IngressConfig,
+    mut table: watch::Receiver<Arc<RouteTable>>,
+    certs: Arc<dyn CertSource>,
+    mut shutdown: ShutdownWatch,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(cfg.https).await?;
+    let https = tokio::spawn(https::serve_https(
+        listener,
+        table.clone(),
+        certs.clone(),
+        shutdown.clone(),
+    ));
+    let mut port80: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
+    let mut ports = tcp::TlsPorts::new(cfg.tls_bind, table.clone(), certs);
+    loop {
+        let want80 = table.borrow().needs_port_80();
+        match (want80, port80.as_ref()) {
+            (true, None) => match TcpListener::bind(cfg.http).await {
+                Ok(l) => {
+                    port80 = Some(tokio::spawn(https::serve_http(
+                        l,
+                        table.clone(),
+                        shutdown.clone(),
+                    )))
+                }
+                Err(e) => eprintln!("error[R0706]: port {} indisponible : {e}", cfg.http),
+            },
+            (false, Some(t)) => {
+                t.abort();
+                port80 = None;
+            }
+            _ => {}
+        }
+        for (port, e) in ports.sync().await {
+            eprintln!("error[R0706]: port {port} indisponible : {e}");
+        }
+        tokio::select! {
+            r = table.changed() => if r.is_err() { break },
+            _ = shutdown.changed() => if *shutdown.borrow() { break },
+        }
+    }
+    https.abort();
+    if let Some(t) = port80 {
+        t.abort();
+    }
+    Ok(())
+}
