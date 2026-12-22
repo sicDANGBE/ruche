@@ -90,7 +90,7 @@ le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affic
 - Une erreur dans un fichier est signalée avec sa ligne et la correction
   proposée ; `--dry-run` permet de tout vérifier avant d'envoyer.
 - Les secrets (`kind = "secret"`) ne sortent jamais en clair de `ruche get` ni
-  du journal d'audit (`ruche audit`). Leur valeur n'est jamais écrite sur le
+  du journal d'audit (`ruche audit list`, `ruche audit verify`). Leur valeur n'est jamais écrite sur le
   disque : elle passe directement du démon au conteneur.
 - Un service reçoit ses secrets en fichiers avec la section `[secrets]`
   (`pg-password = "/run/secrets/pg-password"`) : lisibles du seul utilisateur de

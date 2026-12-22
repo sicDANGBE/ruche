@@ -132,11 +132,26 @@ pub enum Commande {
 /// Actions sur l'audit.
 #[derive(Debug, Subcommand)]
 pub enum AuditAction {
-    /// Vérifie la chaîne de hachage.
+    /// Vérifie la chaîne de hachage et la fin du journal (par le démon).
     Verify {
-        /// Fichier du journal.
-        #[arg(long, default_value = "/var/lib/ruche/audit.log")]
-        file: PathBuf,
+        /// Vérifie ce fichier sans le démon : une fin effacée n'est alors pas vue.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Affiche les dernières entrées de vos namespaces.
+    List {
+        /// Namespace, projets compris.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
+        /// Service.
+        #[arg(long)]
+        service: Option<String>,
+        /// Action (`apply`, `delete`, `debug-tracer`…).
+        #[arg(long)]
+        action: Option<String>,
+        /// Durée écoulée au plus, par exemple `24h`.
+        #[arg(long)]
+        depuis: Option<String>,
     },
 }
 
@@ -183,8 +198,28 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         } => delete(&api, kind, name, namespace).await,
         Commande::Status => status(&api).await,
         Commande::Audit {
-            action: AuditAction::Verify { file },
-        } => audit_verify(file),
+            action: AuditAction::Verify { file: Some(f) },
+        } => audit_verify_file(f),
+        Commande::Audit {
+            action: AuditAction::Verify { file: None },
+        } => audit_verify(&api).await,
+        Commande::Audit {
+            action:
+                AuditAction::List {
+                    namespace,
+                    service,
+                    action,
+                    depuis,
+                },
+        } => {
+            let q = [
+                ("namespace", namespace),
+                ("service", service),
+                ("action", action),
+                ("depuis", depuis),
+            ];
+            audit_list(&api, &q).await
+        }
     })
 }
 
@@ -406,13 +441,106 @@ async fn status(api: &ApiClient) -> ExitCode {
     }
 }
 
-fn audit_verify(file: &Path) -> ExitCode {
+/// Date UTC lisible d'un instant en millisecondes depuis 1970.
+fn utc(ms: u64) -> String {
+    let (days, secs) = (ms / 86_400_000, ms / 1000 % 86_400);
+    // Jours vers date civile (algorithme de Howard Hinnant).
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + u64::from(m <= 2);
+    let (h, min, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}")
+}
+
+async fn audit_list(api: &ApiClient, filters: &[(&str, &Option<String>)]) -> ExitCode {
+    let q: Vec<String> = filters
+        .iter()
+        .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={v}")))
+        .collect();
+    let path = format!("/v1/audit?{}", q.join("&"));
+    match api.request("GET", &path, None, &[]).await {
+        Ok((200, body)) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            println!(
+                "{:<19}  {:<16} {:<16} {:<7} CIBLE",
+                "DATE (UTC)", "QUI", "ACTION", "RÉSULTAT"
+            );
+            for e in v["entrees"].as_array().into_iter().flatten() {
+                let t = |k: &str| e[k].as_str().unwrap_or("").to_owned();
+                let details = e
+                    .get("details")
+                    .map(|d| format!("  {d}"))
+                    .unwrap_or_default();
+                println!(
+                    "{}  {:<16} {:<16} {:<8} {}{details}",
+                    utc(e["at_ms"].as_u64().unwrap_or(0)),
+                    t("actor"),
+                    t("action"),
+                    t("outcome"),
+                    t("target"),
+                );
+            }
+            if v["tronque"].as_bool() == Some(true) {
+                eprintln!("(1000 dernières entrées ; réduisez avec --depuis, -n ou --service)");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((_, body)) => fail(error_text(&body)),
+        Err(e) => fail(e),
+    }
+}
+
+async fn audit_verify(api: &ApiClient) -> ExitCode {
+    match api.request("GET", "/v1/audit/verify", None, &[]).await {
+        Ok((200, body)) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let n = v["entrees"].as_u64().unwrap_or(0);
+            println!("✓ journal d'audit intact : {}", entries(n));
+            if v["ruptures"].as_u64().unwrap_or(0) > 0 {
+                println!(
+                    "⚠ un journal précédent était altéré : voir `ruche audit list --action audit-rompu`"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((_, body)) => fail(error_text(&body)),
+        Err(e) => fail(e),
+    }
+}
+
+fn entries(n: u64) -> String {
+    format!("{n} {}", if n > 1 { "entrées" } else { "entrée" })
+}
+
+fn audit_verify_file(file: &Path) -> ExitCode {
     match ruche_audit::verify(file, None) {
         Ok(r) => {
-            let s = if r.entries > 1 { "entrées" } else { "entrée" };
-            println!("✓ journal d'audit intact : {} {s}", r.entries);
+            println!("✓ chaîne intacte : {}", entries(r.entries));
+            println!(
+                "  sans le démon, la fin du journal n'est pas garantie : lancez `ruche audit verify`"
+            );
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn utc_dates() {
+        for (ms, want) in [
+            (0, "1970-01-01 00:00:00"),
+            (951_782_400_000, "2000-02-29 00:00:00"),
+            (1_766_000_000_123, "2025-12-17 19:33:20"),
+            (4_102_444_799_000, "2099-12-31 23:59:59"),
+        ] {
+            assert_eq!(super::utc(ms), want);
+        }
     }
 }

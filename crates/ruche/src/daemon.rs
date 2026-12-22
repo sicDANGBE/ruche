@@ -2,11 +2,11 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use ruche_api::{ApiContext, serve};
-use ruche_audit::{AuditEntry, AuditLog, Outcome};
+use ruche_api::{ApiContext, FileTrail, Trail, serve};
+use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Identity, Role, RoleBinding};
 use ruche_secrets::MasterCheck;
 use ruche_state::{Options, StateNode};
@@ -15,16 +15,6 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::keyring::{Keyring, PLATFORM, init_keys};
 
 const CHECK_FILE: &str = "master.check";
-
-fn audit(log: &mut AuditLog, actor: &str, action: &str, target: &str) {
-    let _ = log.append(AuditEntry {
-        at: SystemTime::now(),
-        actor: actor.into(),
-        action: action.into(),
-        target: target.into(),
-        outcome: Outcome::Ok,
-    });
-}
 
 /// Droits du dossier de données : traversable (0711) pour que les uid des
 /// conteneurs atteignent leur racine et leurs volumes, mais rien de listable ;
@@ -63,9 +53,23 @@ pub async fn init(data: &Path) -> Result<(), String> {
     check
         .save(&data.join(CHECK_FILE))
         .map_err(|e| e.to_string())?;
-    let mut log = AuditLog::open(&data.join("audit.log")).map_err(|e| e.to_string())?;
-    audit(&mut log, "uid:0", "init", PLATFORM);
-    state.shutdown().await;
+    let state = Arc::new(state);
+    let trail = FileTrail::open(&data.join("audit.log"), state.clone()).await?;
+    trail
+        .commit(AuditEntry {
+            at: SystemTime::now(),
+            actor: format!("uid:{}", nix::unistd::geteuid()),
+            action: "init".into(),
+            target: PLATFORM.into(),
+            outcome: Outcome::Ok,
+            details: None,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    drop(trail);
+    if let Ok(s) = Arc::try_unwrap(state) {
+        s.shutdown().await;
+    }
     harden(data)?;
     println!("✓ Ruche initialisé dans {}", data.display());
     println!();
@@ -162,9 +166,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         .wait_applied(Duration::from_secs(30))
         .await
         .map_err(|e| e.to_string())?;
-    let audit_log = Arc::new(Mutex::new(
-        AuditLog::open(&o.data.join("audit.log")).map_err(|e| e.to_string())?,
-    ));
+    let trail = FileTrail::open(&o.data.join("audit.log"), state.clone()).await?;
     let keyring = Keyring::new(state.clone(), check);
 
     let mut subsystems = None;
@@ -175,7 +177,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
     let listener = bind_socket(&o.socket)?;
     let ctx = ApiContext {
         state: state.clone(),
-        audit: audit_log.clone(),
+        audit: trail.clone(),
         sealer: keyring.clone(),
         resolve: {
             let own = nix::unistd::geteuid().as_raw();
@@ -198,7 +200,8 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         s.stop().await;
     }
     let _ = std::fs::remove_file(&o.socket);
-    drop(keyring);
+    trail.checkpoint().await;
+    drop((keyring, trail));
     // Laisse les tâches relâcher l'état, puis le ferme proprement.
     let mut state = state;
     for _ in 0..200 {

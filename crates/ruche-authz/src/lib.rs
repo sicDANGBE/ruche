@@ -121,6 +121,17 @@ pub fn authorize(id: &Identity, verb: Verb, kind: Kind, ns: &NamespacePath) -> D
     }
 }
 
+/// Vrai si `id` administre `ns` (admin plateforme, ou admin du niveau 2 qui le contient).
+pub fn is_admin(id: &Identity, ns: &NamespacePath) -> bool {
+    id.roles.iter().any(|b| match b.role {
+        Role::PlatformAdmin => true,
+        Role::ProjectAdmin => {
+            b.scope.depth() == 1 && !b.scope.is_platform() && ns.is_within(&b.scope)
+        }
+        Role::Member => false,
+    })
+}
+
 /// Un service est joignable depuis `from` s'il est dans le même projet, ou
 /// s'il est exporté par le parent direct de `from`.
 pub fn can_reach(from: &NamespacePath, to: &ServiceSpec) -> bool {

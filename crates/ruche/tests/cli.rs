@@ -1,11 +1,10 @@
 //! Tests de la ligne de commande contre un serveur d'API lancé dans le test.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use assert_cmd::Command;
-use ruche_api::{ApiContext, Locked, Sealer, serve};
-use ruche_audit::AuditLog;
+use ruche_api::{ApiContext, FileTrail, Locked, Sealer, serve};
 use ruche_authz::{Identity, Role, RoleBinding};
 use ruche_config::{ObjectKey, SecretSource};
 use ruche_state::{Options, StateNode};
@@ -52,7 +51,9 @@ fn server() -> Server {
                 .await
                 .unwrap(),
         );
-        let audit = Arc::new(Mutex::new(AuditLog::open(&d.join("audit.log")).unwrap()));
+        let audit = FileTrail::open(&d.join("audit.log"), state.clone())
+            .await
+            .unwrap();
         let listener = tokio::net::UnixListener::bind(&s).unwrap();
         let admin = Identity {
             name: "uid:0".into(),
@@ -197,7 +198,52 @@ fn audit_verify_reports_entries() {
         .arg(s.dir.path().join("audit.log"))
         .assert()
         .success();
-    assert!(String::from_utf8_lossy(&out.get_output().stdout).contains("1 entrée"));
+    let text = String::from_utf8_lossy(&out.get_output().stdout);
+    assert!(text.contains("1 entrée"));
+    assert!(
+        text.contains("fin du journal"),
+        "vérification partielle, dite : {text}"
+    );
+}
+
+#[test]
+fn audit_verify_and_list_go_through_the_daemon() {
+    let s = server();
+    let f = s.dir.path().join("w.toml");
+    for ns in ["a/x", "b/y"] {
+        std::fs::write(&f, service(ns, "web")).unwrap();
+        ruche(&s.socket)
+            .args(["apply", "-f"])
+            .arg(&f)
+            .assert()
+            .success();
+    }
+    let stdout = |args: &[&str]| {
+        let out = ruche(&s.socket).args(args).assert().success();
+        String::from_utf8_lossy(&out.get_output().stdout).into_owned()
+    };
+    let v = stdout(&["audit", "verify"]);
+    assert!(
+        v.contains("2 entrées") && !v.contains("fin du journal"),
+        "{v}"
+    );
+    let l = stdout(&[
+        "audit",
+        "list",
+        "-n",
+        "a/x",
+        "--service",
+        "web",
+        "--depuis",
+        "1h",
+    ]);
+    assert!(l.contains("service/a/x/web") && l.contains("uid:0"), "{l}");
+    assert!(!l.contains("b/y"), "{l}");
+    std::fs::write(s.dir.path().join("audit.log"), "").unwrap();
+    ruche(&s.socket)
+        .args(["audit", "verify"])
+        .assert()
+        .failure();
 }
 
 /// Les services du propriétaire (exemple livré) se valident sans diagnostic.

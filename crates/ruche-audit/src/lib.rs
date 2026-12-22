@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -43,6 +43,8 @@ pub struct AuditEntry {
     pub target: String,
     /// Résultat.
     pub outcome: Outcome,
+    /// Précisions (durée, commande, raison…) : jamais une valeur de secret.
+    pub details: Option<serde_json::Value>,
 }
 
 impl AuditEntry {
@@ -54,6 +56,7 @@ impl AuditEntry {
             action: action.to_owned(),
             target: key.to_string(),
             outcome,
+            details: None,
         }
     }
 }
@@ -70,6 +73,8 @@ pub struct Checkpoint {
 /// Résultat d'un ajout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendOutcome {
+    /// Numéro de l'entrée ajoutée.
+    pub seq: u64,
     /// Hachage de l'entrée ajoutée.
     pub hash: [u8; 32],
     /// Présent toutes les 100 entrées.
@@ -120,28 +125,54 @@ pub enum AuditError {
     },
 }
 
+/// Une entrée relue du journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoggedEntry {
+    /// Numéro (à partir de 1).
+    pub seq: u64,
+    /// Moment, en millisecondes depuis 1970 (UTC).
+    pub at_ms: u64,
+    /// Qui.
+    pub actor: String,
+    /// Quoi.
+    pub action: String,
+    /// Sur quoi.
+    pub target: String,
+    /// Résultat.
+    pub outcome: Outcome,
+    /// Précisions propres à l'action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Line {
-    seq: u64,
-    at_ms: u128,
-    actor: String,
-    action: String,
-    target: String,
-    outcome: Outcome,
+    #[serde(flatten)]
+    entry: LoggedEntry,
     prev: String,
     hash: String,
 }
 
-fn digest(prev: &[u8; 32], seq: u64, at_ms: u128, e: (&str, &str, &str, Outcome)) -> [u8; 32] {
+/// Les détails n'entrent dans le hachage que s'ils existent : les lignes du
+/// jalon 1 gardent le leur.
+fn digest(prev: &[u8; 32], e: &LoggedEntry) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(prev);
-    h.update(&seq.to_le_bytes());
-    h.update(&at_ms.to_le_bytes());
-    for part in [e.0, e.1, e.2] {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part.as_bytes());
+    h.update(&e.seq.to_le_bytes());
+    h.update(&u128::from(e.at_ms).to_le_bytes());
+    let mut part = |s: &str| {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    part(&e.actor);
+    part(&e.action);
+    part(&e.target);
+    h.update(&[e.outcome as u8]);
+    if let Some(d) = &e.details {
+        let d = d.to_string();
+        h.update(&(d.len() as u64).to_le_bytes());
+        h.update(d.as_bytes());
     }
-    h.update(&[e.3 as u8]);
     *h.finalize().as_bytes()
 }
 
@@ -151,114 +182,206 @@ pub struct AuditLog {
     file: File,
     seq: u64,
     head: [u8; 32],
+    len: u64,
+    /// Une écriture a échoué : revenir à `len` avant la suivante.
+    dirty: bool,
 }
 
 impl AuditLog {
     /// Ouvre (ou crée) le journal et reprend la chaîne à la dernière entrée.
     pub fn open(path: &Path) -> Result<Self, AuditError> {
+        Self::open_checked(path, None)
+    }
+
+    /// Comme [`AuditLog::open`], en exigeant la présence du point de contrôle.
+    /// Une dernière ligne inachevée (coupure pendant l'écriture) est retirée :
+    /// elle n'a jamais été confirmée.
+    pub fn open_checked(path: &Path, checkpoint: Option<Checkpoint>) -> Result<Self, AuditError> {
+        use std::os::unix::fs::OpenOptionsExt;
         let io = |source| AuditError::Io {
             path: path.to_owned(),
             source,
         };
-        let (seq, head) = if path.exists() {
-            let r = verify(path, None)?;
-            (r.entries, r.head)
-        } else {
-            (0, [0; 32])
-        };
         let file = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(path)
             .map_err(io)?;
-        Ok(AuditLog { file, seq, head })
+        let mut log = AuditLog {
+            file,
+            seq: 0,
+            head: [0; 32],
+            len: 0,
+            dirty: false,
+        };
+        if log.file.metadata().map_err(io)?.is_file() {
+            let w = walk(path, u64::MAX, checkpoint, &mut |_| {})?;
+            if w.unfinished {
+                log.file.set_len(w.len).map_err(io)?;
+            }
+            (log.seq, log.head, log.len) = (w.report.entries, w.report.head, w.len);
+        }
+        Ok(log)
     }
 
-    /// Ajoute une entrée, écrite et synchronisée sur disque avant de rendre la main.
+    /// Taille du journal, en octets, jusqu'à la dernière entrée confirmée.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Dernière entrée confirmée.
+    pub fn last(&self) -> Option<Checkpoint> {
+        (self.seq > 0).then_some(Checkpoint {
+            seq: self.seq,
+            hash: self.head,
+        })
+    }
+
+    /// Vrai si le journal n'a aucune entrée.
+    pub fn is_empty(&self) -> bool {
+        self.seq == 0
+    }
+
+    /// Ajoute une entrée, écrite et synchronisée sur disque avant de rendre la
+    /// main. En cas d'échec, rien n'est ajouté, même en partie.
     pub fn append(&mut self, e: AuditEntry) -> Result<AppendOutcome, std::io::Error> {
+        if self.dirty {
+            self.rollback()?;
+        }
         let seq = self.seq + 1;
-        let at_ms =
-            e.at.duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-        let hash = digest(
-            &self.head,
+        let entry = LoggedEntry {
             seq,
-            at_ms,
-            (&e.actor, &e.action, &e.target, e.outcome),
-        );
-        let line = Line {
-            seq,
-            at_ms,
+            at_ms: e
+                .at
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
             actor: e.actor,
             action: e.action,
             target: e.target,
             outcome: e.outcome,
+            details: e.details,
+        };
+        let hash = digest(&self.head, &entry);
+        let line = Line {
+            entry,
             prev: hex::encode(self.head),
             hash: hex::encode(hash),
         };
         let mut text = serde_json::to_string(&line).map_err(std::io::Error::other)?;
         text.push('\n');
-        self.file.write_all(text.as_bytes())?;
-        self.file.sync_data()?;
+        if let Err(e) = self
+            .file
+            .write_all(text.as_bytes())
+            .and_then(|()| self.file.sync_data())
+        {
+            self.dirty = true;
+            let _ = self.rollback();
+            return Err(e);
+        }
         self.seq = seq;
         self.head = hash;
+        self.len += text.len() as u64;
         Ok(AppendOutcome {
+            seq,
             hash,
             checkpoint: seq
                 .is_multiple_of(CHECKPOINT_EVERY)
                 .then_some(Checkpoint { seq, hash }),
         })
     }
+
+    fn rollback(&mut self) -> std::io::Result<()> {
+        self.file.set_len(self.len)?;
+        self.file.sync_data()?;
+        self.dirty = false;
+        Ok(())
+    }
 }
 
 /// Vérifie toute la chaîne, et la présence du point de contrôle s'il est fourni.
 pub fn verify(path: &Path, checkpoint: Option<Checkpoint>) -> Result<VerifyReport, AuditError> {
-    let tampered = |line, reason| AuditError::Tampered {
-        path: path.to_owned(),
-        line,
-        reason,
-    };
-    let file = File::open(path).map_err(|source| AuditError::Io {
+    visit(path, u64::MAX, checkpoint, &mut |_| {})
+}
+
+/// Comme [`verify`], en passant chaque entrée à `f`. Seuls les `limit`
+/// premiers octets sont lus : le reste est en cours d'écriture.
+pub fn visit(
+    path: &Path,
+    limit: u64,
+    checkpoint: Option<Checkpoint>,
+    f: &mut dyn FnMut(LoggedEntry),
+) -> Result<VerifyReport, AuditError> {
+    let w = walk(path, limit, checkpoint, f)?;
+    if w.unfinished {
+        return Err(AuditError::Tampered {
+            path: path.to_owned(),
+            line: w.report.entries + 1,
+            reason: "ligne inachevée",
+        });
+    }
+    Ok(w.report)
+}
+
+struct Walk {
+    report: VerifyReport,
+    /// Octets jusqu'à la fin de la dernière ligne complète.
+    len: u64,
+    unfinished: bool,
+}
+
+fn walk(
+    path: &Path,
+    limit: u64,
+    checkpoint: Option<Checkpoint>,
+    f: &mut dyn FnMut(LoggedEntry),
+) -> Result<Walk, AuditError> {
+    let io = |source| AuditError::Io {
         path: path.to_owned(),
         source,
-    })?;
+    };
+    let mut r = BufReader::new(File::open(path).map_err(io)?.take(limit));
     let mut head = [0u8; 32];
-    let mut n = 0u64;
+    let (mut n, mut len, mut unfinished) = (0u64, 0u64, false);
     let mut checkpoint_seen = false;
-    for (i, raw) in BufReader::new(file).lines().enumerate() {
-        let lineno = i as u64 + 1;
-        let raw = raw.map_err(|source| AuditError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        let l: Line =
-            serde_json::from_str(&raw).map_err(|_| tampered(lineno, "ligne illisible"))?;
-        if l.seq != lineno || l.prev != hex::encode(head) {
-            return Err(tampered(
-                lineno,
-                "chaîne rompue (ligne supprimée ou insérée)",
-            ));
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let read = r.read_until(b'\n', &mut raw).map_err(io)?;
+        if read == 0 {
+            break;
         }
-        let h = digest(
-            &head,
-            l.seq,
-            l.at_ms,
-            (&l.actor, &l.action, &l.target, l.outcome),
-        );
+        if raw.last() != Some(&b'\n') {
+            unfinished = true;
+            break;
+        }
+        let line = n + 1;
+        let tampered = |reason| AuditError::Tampered {
+            path: path.to_owned(),
+            line,
+            reason,
+        };
+        let l: Line = serde_json::from_slice(&raw).map_err(|_| tampered("ligne illisible"))?;
+        if l.entry.seq != line || l.prev != hex::encode(head) {
+            return Err(tampered("chaîne rompue (ligne supprimée ou insérée)"));
+        }
+        let h = digest(&head, &l.entry);
         if l.hash != hex::encode(h) {
-            return Err(tampered(lineno, "contenu modifié"));
+            return Err(tampered("contenu modifié"));
         }
         if let Some(c) = checkpoint
-            && c.seq == l.seq
+            && c.seq == line
         {
             if c.hash != h {
-                return Err(tampered(lineno, "ne correspond pas au point de contrôle"));
+                return Err(tampered("ne correspond pas au point de contrôle"));
             }
             checkpoint_seen = true;
         }
         head = h;
-        n = lineno;
+        n = line;
+        len += read as u64;
+        f(l.entry);
     }
     if let Some(c) = checkpoint
         && !checkpoint_seen
@@ -269,5 +392,9 @@ pub fn verify(path: &Path, checkpoint: Option<Checkpoint>) -> Result<VerifyRepor
             expected: c.seq,
         });
     }
-    Ok(VerifyReport { entries: n, head })
+    Ok(Walk {
+        report: VerifyReport { entries: n, head },
+        len,
+        unfinished,
+    })
 }

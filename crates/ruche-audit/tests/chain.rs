@@ -10,6 +10,7 @@ fn entry(i: u32) -> AuditEntry {
         action: "apply".into(),
         target: format!("service/a/x/s{i}"),
         outcome: Outcome::Ok,
+        details: None,
     }
 }
 
@@ -118,4 +119,111 @@ fn entry_never_contains_secret_value() {
     let text = std::fs::read_to_string(&p).unwrap();
     assert!(!text.contains("supersecret"));
     assert!(text.contains("secret/a/x/pg"));
+}
+
+fn detailed(i: u32) -> AuditEntry {
+    AuditEntry {
+        details: Some(serde_json::json!({ "instance": format!("web-{i}"), "duree_s": 900 })),
+        ..entry(i)
+    }
+}
+
+/// Journal écrit par le jalon 1 : les détails n'y entrent dans aucun hachage.
+#[test]
+fn old_lines_still_verify() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("audit.log");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jalon1-audit.log"),
+        &p,
+    )
+    .unwrap();
+    assert_eq!(verify(&p, None).unwrap().entries, 5);
+    AuditLog::open(&p).unwrap().append(detailed(6)).unwrap();
+    AuditLog::open(&p).unwrap().append(entry(7)).unwrap();
+    assert_eq!(verify(&p, None).unwrap().entries, 7);
+}
+
+#[test]
+fn details_are_hashed() {
+    for (from, to) in [
+        ("900", "901"),
+        (",\"details\":{\"duree_s\":900,\"instance\":\"web-1\"}", ""),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("audit.log");
+        AuditLog::open(&p).unwrap().append(detailed(1)).unwrap();
+        assert_eq!(verify(&p, None).unwrap().entries, 1);
+        let mut l = lines(&p);
+        let edited = l[0].replace(from, to);
+        assert_ne!(edited, l[0]);
+        l[0] = edited;
+        rewrite(&p, &l);
+        assert!(matches!(
+            verify(&p, None),
+            Err(AuditError::Tampered { line: 1, .. })
+        ));
+    }
+}
+
+/// Coupure de courant pendant une écriture : la ligne sans fin n'a jamais été
+/// confirmée à personne, on repart de la précédente.
+#[test]
+fn unfinished_last_line_is_dropped_at_open() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("audit.log");
+    write(&p, 3);
+    let whole = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(&p, &whole[..whole.len() - 20]).unwrap();
+    AuditLog::open(&p).unwrap().append(entry(9)).unwrap();
+    assert_eq!(verify(&p, None).unwrap().entries, 3);
+    assert!(lines(&p)[2].contains("s9"));
+}
+
+/// Aide de failed_append_leaves_no_partial_line : écrit jusqu'à l'échec.
+#[test]
+#[ignore = "lancé par failed_append_leaves_no_partial_line"]
+fn full_disk_helper() {
+    let Ok(p) = std::env::var("RUCHE_AUDIT_FULL") else {
+        return;
+    };
+    let mut log = AuditLog::open(Path::new(&p)).unwrap();
+    for i in 0..1000 {
+        if log.append(entry(i)).is_err() {
+            assert!(log.append(entry(i)).is_err(), "toujours plein");
+            return;
+        }
+    }
+    panic!("la limite de taille n'a pas joué");
+}
+
+/// Disque plein au milieu d'une ligne : le journal revient à l'ancienne taille.
+#[test]
+fn failed_append_leaves_no_partial_line() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("audit.log");
+    let st = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 4; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(["full_disk_helper", "--exact", "--ignored"])
+        .env("RUCHE_AUDIT_FULL", &p)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let n = verify(&p, None).unwrap().entries;
+    assert!(n > 3, "{n}");
+    assert!(std::fs::read_to_string(&p).unwrap().ends_with('\n'));
+    AuditLog::open(&p).unwrap().append(entry(1)).unwrap();
+    assert_eq!(verify(&p, None).unwrap().entries, n + 1);
+}
+
+#[test]
+fn log_is_private_from_creation() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("audit.log");
+    write(&p, 1);
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }

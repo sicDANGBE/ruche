@@ -4,8 +4,10 @@
 //! suppression ou refus est inscrit au journal d'audit.
 #![forbid(unsafe_code)]
 
+mod audit;
 mod client;
 mod server;
 
+pub use audit::{FileTrail, Trail, TrailError};
 pub use client::{ApiClient, ClientError};
 pub use server::{ApiContext, Locked, Resolver, Sealer, Validator, serve};

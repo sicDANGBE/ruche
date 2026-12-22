@@ -1,9 +1,9 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use ruche_api::{ApiClient, ApiContext, Locked, Sealer, serve};
-use ruche_audit::AuditLog;
+use ruche_api::{ApiClient, ApiContext, FileTrail, Locked, Sealer, Trail, TrailError, serve};
+use ruche_audit::{AuditEntry, AuditError, LoggedEntry, Outcome, VerifyReport};
 use ruche_authz::{Identity, Role, RoleBinding};
 use ruche_config::{ObjectKey, SecretSource};
 use ruche_state::{Options, StateNode};
@@ -37,22 +37,39 @@ impl Sealer for FakeSealer {
 }
 
 struct Env {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     socket: PathBuf,
     audit: PathBuf,
+    state: Arc<StateNode>,
+    trail: Arc<dyn Trail>,
 }
 
-async fn start(identity: Identity, locked: bool) -> Env {
-    let dir = tempfile::tempdir().unwrap();
-    let state = Arc::new(
-        StateNode::open(&dir.path().join("state"), 1, Options::default())
+impl Env {
+    /// Second serveur sur le même état et le même journal, rouvert.
+    async fn with_trail(&self, wrap: impl FnOnce(Arc<dyn Trail>) -> Arc<dyn Trail>) -> PathBuf {
+        let t = FileTrail::open(&self.audit, self.state.clone())
             .await
-            .unwrap(),
-    );
-    let audit_path = dir.path().join("audit.log");
-    let audit = Arc::new(Mutex::new(AuditLog::open(&audit_path).unwrap()));
-    let socket = dir.path().join("api.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            .unwrap();
+        let socket = self.dir.path().join("api2.sock");
+        listen(&socket, self.state.clone(), wrap(t), admin(), false);
+        socket
+    }
+
+    async fn as_identity(&self, id: Identity) -> PathBuf {
+        let socket = self.dir.path().join(format!("{}.sock", id.name));
+        listen(&socket, self.state.clone(), self.trail.clone(), id, false);
+        socket
+    }
+}
+
+fn listen(
+    socket: &std::path::Path,
+    state: Arc<StateNode>,
+    audit: Arc<dyn Trail>,
+    identity: Identity,
+    locked: bool,
+) {
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
     let ctx = ApiContext {
         state,
         audit,
@@ -71,10 +88,33 @@ async fn start(identity: Identity, locked: bool) -> Env {
         }),
     };
     tokio::spawn(serve(listener, ctx));
+}
+
+async fn start(identity: Identity, locked: bool) -> Env {
+    start_with(identity, locked, |t| t).await
+}
+
+async fn start_with(
+    identity: Identity,
+    locked: bool,
+    wrap: impl FnOnce(Arc<dyn Trail>) -> Arc<dyn Trail>,
+) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        StateNode::open(&dir.path().join("state"), 1, Options::default())
+            .await
+            .unwrap(),
+    );
+    let audit = dir.path().join("audit.log");
+    let trail = wrap(FileTrail::open(&audit, state.clone()).await.unwrap());
+    let socket = dir.path().join("api.sock");
+    listen(&socket, state.clone(), trail.clone(), identity, locked);
     Env {
-        _dir: dir,
+        dir,
         socket,
-        audit: audit_path,
+        audit,
+        state,
+        trail,
     }
 }
 
@@ -300,4 +340,180 @@ async fn server_dates_secrets_and_keeps_generated_length() {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
     let at = o["modified"]["secs_since_epoch"].as_u64().unwrap();
     assert!(now - at < 60, "{at}");
+}
+
+async fn get(c: &ApiClient, path: &str) -> (u16, Value) {
+    let (s, b) = c.request("GET", path, None, &[]).await.unwrap();
+    (s, serde_json::from_slice(&b).unwrap())
+}
+
+/// Audit dont l'écriture échoue toujours (disque plein).
+struct Broken(Arc<dyn Trail>);
+
+impl Trail for Broken {
+    fn record(&self, _: AuditEntry) -> futures::future::BoxFuture<'_, Result<u64, TrailError>> {
+        Box::pin(async { Err(TrailError::Write("disque plein".into())) })
+    }
+    fn commit(&self, e: AuditEntry) -> futures::future::BoxFuture<'_, Result<u64, TrailError>> {
+        self.record(e)
+    }
+    fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError> {
+        self.0.visit(f)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_fails_when_audit_fails() {
+    let env = start_with(admin(), false, |t| Arc::new(Broken(t))).await;
+    let c = ApiClient::new(&env.socket);
+    let (s, body) = apply(&c, "web.toml", &service_toml("a/x", "web")).await;
+    assert_eq!(s, 503, "{body}");
+    assert_eq!(body["code"], "R1201");
+    assert_eq!(get(&c, "/v1/objects/service/a/x/web").await.0, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_fails_when_audit_fails() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    apply(&c, "web.toml", &service_toml("a/x", "web")).await;
+    // Même état, audit en panne : la suppression est refusée.
+    let broken = env.with_trail(|t| Arc::new(Broken(t))).await;
+    let b = ApiClient::new(&broken);
+    let (s, bytes) = b
+        .request("DELETE", "/v1/objects/service/a/x/web", None, &[])
+        .await
+        .unwrap();
+    assert_eq!(s, 503, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(get(&c, "/v1/objects/service/a/x/web").await.0, 200);
+}
+
+fn commit_entry(i: u64) -> AuditEntry {
+    AuditEntry {
+        at: std::time::SystemTime::now(),
+        actor: "alice".into(),
+        action: "debug-tracer".into(),
+        target: "service/a/x/web".into(),
+        outcome: Outcome::Ok,
+        details: Some(serde_json::json!({ "n": i })),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_puts_every_head_in_raft() {
+    let env = start(admin(), false).await;
+    for i in 1..=3 {
+        assert_eq!(env.trail.commit(commit_entry(i)).await.unwrap(), i);
+        assert_eq!(env.state.read().audit_head().unwrap().0, i);
+    }
+    // `record` seul n'écrit dans l'état que toutes les 100 entrées.
+    env.trail.record(commit_entry(4)).await.unwrap();
+    assert_eq!(env.state.read().audit_head().unwrap().0, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_fails_when_file_cannot_be_written() {
+    let env = start(admin(), false).await;
+    let t = FileTrail::open(std::path::Path::new("/dev/full"), env.state.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        t.commit(commit_entry(1)).await,
+        Err(TrailError::Write(_))
+    ));
+    assert_eq!(env.state.read().audit_head(), None);
+}
+
+fn cut_last_line(p: &std::path::Path) {
+    let text = std::fs::read_to_string(p).unwrap();
+    let mut l: Vec<&str> = text.lines().collect();
+    l.pop();
+    std::fs::write(p, l.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_via_api_detects_truncation() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    for i in 0..3 {
+        env.trail.commit(commit_entry(i)).await.unwrap();
+    }
+    let (s, v) = get(&c, "/v1/audit/verify").await;
+    assert_eq!((s, &v["entrees"]), (200, &serde_json::json!(3)));
+    cut_last_line(&env.audit);
+    let (s, v) = get(&c, "/v1/audit/verify").await;
+    assert_eq!(s, 409, "{v}");
+    assert_eq!(v["code"], "R1202");
+}
+
+/// Un journal altéré n'empêche pas Ruche de démarrer, mais la rupture reste
+/// écrite pour toujours et l'ancien fichier est gardé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broken_log_is_set_aside_and_reported() {
+    let env = start(admin(), false).await;
+    for i in 0..3 {
+        env.trail.commit(commit_entry(i)).await.unwrap();
+    }
+    cut_last_line(&env.audit);
+    let socket = env.with_trail(|t| t).await;
+    let c = ApiClient::new(&socket);
+    let (s, v) = get(&c, "/v1/audit/verify").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["ruptures"], 1);
+    let (_, v) = get(&c, "/v1/audit?action=audit-rompu").await;
+    let e = &v["entrees"][0];
+    assert!(e["details"]["raison"].as_str().unwrap().contains("tronqué"));
+    let kept = e["details"]["ancien_fichier"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(kept).unwrap().lines().count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_list_hides_other_namespaces() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    for ns in ["a/x", "a/y", "b/x"] {
+        apply(&c, "web.toml", &service_toml(ns, "web")).await;
+        apply(&c, "api.toml", &service_toml(ns, "api")).await;
+    }
+    let count = |v: &Value| v["entrees"].as_array().unwrap().len();
+    let (_, v) = get(&c, "/v1/audit").await;
+    assert_eq!(count(&v), 6);
+    let (_, v) = get(
+        &c,
+        "/v1/audit?namespace=a/x&service=web&action=apply&depuis=1h",
+    )
+    .await;
+    assert_eq!(count(&v), 1, "{v}");
+    assert_eq!(v["entrees"][0]["target"], "service/a/x/web");
+    let (_, v) = get(&c, "/v1/audit?namespace=a").await;
+    assert_eq!(count(&v), 4, "un namespace couvre ses projets");
+    assert_eq!(get(&c, "/v1/audit?depuis=hier").await.0, 400);
+
+    let project = Identity {
+        name: "uid:1001".into(),
+        roles: vec![RoleBinding {
+            role: Role::ProjectAdmin,
+            scope: "a".parse().unwrap(),
+        }],
+    };
+    let c = ApiClient::new(&env.as_identity(project).await);
+    let (s, v) = get(&c, "/v1/audit").await;
+    assert_eq!((s, count(&v)), (200, 4), "{v}");
+
+    let c = ApiClient::new(&env.as_identity(member("a/x")).await);
+    assert_eq!(get(&c, "/v1/audit").await.0, 403);
+    assert_eq!(get(&c, "/v1/audit/verify").await.0, 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_stop_pins_the_end_of_the_log() {
+    let env = start(admin(), false).await;
+    let t = FileTrail::open(&env.audit, env.state.clone())
+        .await
+        .unwrap();
+    t.record(commit_entry(1)).await.unwrap();
+    t.record(commit_entry(2)).await.unwrap();
+    assert_eq!(env.state.read().audit_head(), None);
+    t.checkpoint().await;
+    assert_eq!(env.state.read().audit_head().unwrap().0, 2);
 }

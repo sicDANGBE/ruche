@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -10,7 +10,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use ruche_audit::{AuditEntry, AuditLog, Outcome};
+use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::{Kind, Object, ObjectKey, SecretSource, Severity, SourceMap, load};
 use ruche_core::{Name, NamespacePath};
@@ -18,7 +18,9 @@ use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode};
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
 
-type Body = UnsyncBoxBody<Bytes, Infallible>;
+use crate::audit::{Trail, TrailError, unavailable};
+
+pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
 
 /// Ruche est verrouillée : la clé maître n'a pas été reconstituée.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +59,7 @@ pub struct ApiContext {
     /// État.
     pub state: Arc<StateNode>,
     /// Journal d'audit.
-    pub audit: Arc<Mutex<AuditLog>>,
+    pub audit: Arc<dyn Trail>,
     /// Chiffrement des secrets.
     pub sealer: Arc<dyn Sealer>,
     /// Identification des appelants.
@@ -92,7 +94,7 @@ pub async fn serve(listener: UnixListener, ctx: ApiContext) -> std::io::Result<(
     }
 }
 
-fn json_body(status: StatusCode, v: Value) -> Response<Body> {
+pub(crate) fn json_body(status: StatusCode, v: Value) -> Response<Body> {
     let mut r = Response::new(Full::new(Bytes::from(v.to_string())).boxed_unsync());
     *r.status_mut() = status;
     r.headers_mut().insert(
@@ -102,7 +104,24 @@ fn json_body(status: StatusCode, v: Value) -> Response<Body> {
     r
 }
 
-fn error(status: StatusCode, msg: impl Into<String>, help: Option<&str>) -> Response<Body> {
+pub(crate) fn coded(
+    status: StatusCode,
+    code: &str,
+    msg: impl Into<String>,
+    help: Option<&str>,
+) -> Response<Body> {
+    let mut v = json!({ "code": code, "erreur": msg.into() });
+    if let Some(h) = help {
+        v["aide"] = json!(h);
+    }
+    json_body(status, v)
+}
+
+pub(crate) fn error(
+    status: StatusCode,
+    msg: impl Into<String>,
+    help: Option<&str>,
+) -> Response<Body> {
     let mut v = json!({ "erreur": msg.into() });
     if let Some(h) = help {
         v["aide"] = json!(h);
@@ -110,27 +129,29 @@ fn error(status: StatusCode, msg: impl Into<String>, help: Option<&str>) -> Resp
     json_body(status, v)
 }
 
-fn audit(
+async fn record(
     ctx: &ApiContext,
     id: &Identity,
     action: &str,
     target: &str,
     outcome: Outcome,
-) -> Option<(u64, [u8; 32])> {
-    let entry = AuditEntry {
-        at: std::time::SystemTime::now(),
-        actor: id.name.clone(),
-        action: action.to_owned(),
-        target: target.to_owned(),
-        outcome,
-    };
-    let mut log = ctx.audit.lock().ok()?;
-    log.append(entry).ok()?.checkpoint.map(|c| (c.seq, c.hash))
+) -> Result<u64, TrailError> {
+    ctx.audit
+        .record(AuditEntry {
+            at: std::time::SystemTime::now(),
+            actor: id.name.clone(),
+            action: action.to_owned(),
+            target: target.to_owned(),
+            outcome,
+            details: None,
+        })
+        .await
 }
 
-async fn record(ctx: &ApiContext, id: &Identity, action: &str, target: &str, outcome: Outcome) {
-    if let Some((seq, hash)) = audit(ctx, id, action, target, outcome) {
-        let _ = ctx.state.write(Command::AuditHead { seq, hash }).await;
+/// Un refus reste un refus même si l'audit est en panne : on note au mieux.
+async fn note(ctx: &ApiContext, id: &Identity, action: &str, target: &str, outcome: Outcome) {
+    if let Err(e) = record(ctx, id, action, target, outcome).await {
+        eprintln!("ruche : {e} ({action} {target}, {})", id.name);
     }
 }
 
@@ -172,6 +193,8 @@ async fn route(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         ),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
+        (Method::GET, ["audit"]) => crate::audit::list(ctx, id, &query).await,
+        (Method::GET, ["audit", "verify"]) => crate::audit::verify(ctx, id).await,
         (Method::GET, ["watch"]) => watch(ctx, id),
         (Method::GET, ["objects", kind]) => list(ctx, id, kind, &query),
         (method, ["objects", kind, more @ ..]) if more.len() >= 2 => {
@@ -196,7 +219,7 @@ async fn route(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify]",
             ),
         ),
     }
@@ -268,13 +291,13 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         check = verb_check(id, Verb::Export, &key);
     }
     if let Err(reason) = check {
-        record(ctx, id, "apply", &target, Outcome::Refus).await;
+        note(ctx, id, "apply", &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, reason, None);
     }
 
     let refused = (ctx.validate)(&ctx.state.read(), &object);
     if !refused.is_empty() {
-        record(ctx, id, "apply", &target, Outcome::Refus).await;
+        note(ctx, id, "apply", &target, Outcome::Refus).await;
         let list: Vec<Value> = refused
             .into_iter()
             .map(|mut d| {
@@ -315,21 +338,22 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         }
     }
 
+    // L'entrée d'abord : sans trace possible, pas d'action.
+    if let Err(e) = record(ctx, id, "apply", &target, Outcome::Ok).await {
+        return unavailable(&e);
+    }
     match ctx.state.write(Command::Put(Box::new(object))).await {
-        Ok(Applied::Put { revision }) => {
-            record(ctx, id, "apply", &target, Outcome::Ok).await;
-            json_body(
-                StatusCode::OK,
-                json!({ "key": target, "revision": revision, "avertissements": warnings }),
-            )
-        }
+        Ok(Applied::Put { revision }) => json_body(
+            StatusCode::OK,
+            json!({ "key": target, "revision": revision, "avertissements": warnings }),
+        ),
         Ok(other) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("réponse inattendue : {other:?}"),
             None,
         ),
         Err(e) => {
-            record(ctx, id, "apply", &target, Outcome::Erreur).await;
+            note(ctx, id, "apply", &target, Outcome::Erreur).await;
             error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None)
         }
     }
@@ -348,7 +372,7 @@ async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Resp
         }
     };
     if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform) {
-        record(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
+        note(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, r, None);
     }
     let Ok(body) = req.into_body().collect().await else {
@@ -363,11 +387,11 @@ async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Resp
         .collect();
     match ctx.sealer.unlock(&shares) {
         Ok(()) => {
-            record(ctx, id, "unlock", "plateforme", Outcome::Ok).await;
+            note(ctx, id, "unlock", "plateforme", Outcome::Ok).await;
             json_body(StatusCode::OK, json!({ "verrouille": false }))
         }
         Err(e) => {
-            record(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
+            note(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
             error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 e,
@@ -417,19 +441,26 @@ fn list(ctx: &ApiContext, id: &Identity, kind: &str, query: &str) -> Response<Bo
 async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Body> {
     let target = key.to_string();
     if let Err(r) = verb_check(id, Verb::Delete, key) {
-        record(ctx, id, "delete", &target, Outcome::Refus).await;
+        note(ctx, id, "delete", &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, r, None);
     }
+    let absent = || error(StatusCode::NOT_FOUND, format!("`{key}` n'existe pas"), None);
+    if ctx.state.read().get(key).is_none() {
+        return absent();
+    }
+    if let Err(e) = record(ctx, id, "delete", &target, Outcome::Ok).await {
+        return unavailable(&e);
+    }
     match ctx.state.write(Command::Delete(key.clone())).await {
-        Ok(Applied::Deleted { revision }) => {
-            record(ctx, id, "delete", &target, Outcome::Ok).await;
-            json_body(
-                StatusCode::OK,
-                json!({ "key": target, "revision": revision }),
-            )
+        Ok(Applied::Deleted { revision }) => json_body(
+            StatusCode::OK,
+            json!({ "key": target, "revision": revision }),
+        ),
+        Ok(_) => absent(),
+        Err(e) => {
+            note(ctx, id, "delete", &target, Outcome::Erreur).await;
+            error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None)
         }
-        Ok(_) => error(StatusCode::NOT_FOUND, format!("`{key}` n'existe pas"), None),
-        Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None),
     }
 }
 
