@@ -29,6 +29,7 @@ ruche-net = { path = "crates/ruche-net" }
 ruche-dns = { path = "crates/ruche-dns" }
 ruche-proxy = { path = "crates/ruche-proxy" }
 ruche-reconcile = { path = "crates/ruche-reconcile" }
+ruche-debug = { path = "crates/ruche-debug" }
 ruche-api = { path = "crates/ruche-api" }
 ruche-cli = { path = "crates/ruche-cli" }
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -74,6 +75,7 @@ pingora-http = "0.9.1"
 async-trait = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
 instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
+ring = { version = "0.17", default-features = false }
 rustls-native-certs = "0.8"
 
 [profile.release]

@@ -146,3 +146,18 @@ droits ; `debug` ouvre un conteneur de débogage ; `debug-tracer` permet de trac
 l'instance réelle et n'est jamais implicite, même pour root. Être dans le groupe
 sans objet `personne` ne donne aucun droit. Retirer un droit agit à la requête
 suivante, et chaque changement reste dans l'audit (`ruche audit list`).
+
+### Second facteur
+
+Tracer une instance réelle demande un code d'application d'authentification
+(TOTP, 6 chiffres), en plus du droit :
+
+```
+root$  ruche mfa inviter alice     # code à usage unique, valable 24 h
+alice$ ruche mfa enroler           # demande ce code, affiche le secret, exige un premier code
+```
+
+Un code ne sert qu'une fois, et cinq codes faux de suite bloquent quinze
+minutes, même si le démon redémarre. Téléphone perdu :
+`ruche mfa reinitialiser alice`, puis une nouvelle invitation. L'heure du nœud
+doit être juste (NTP).

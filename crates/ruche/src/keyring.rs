@@ -128,6 +128,25 @@ impl Sealer for Keyring {
         Box::pin(async move { self.ensure_ns_key(ns).await.map(|_| ()) })
     }
 
+    fn seal_label(&self, ns: &NamespacePath, label: &str, plain: &[u8]) -> Result<Vec<u8>, Locked> {
+        let master = self.master().ok_or(Locked)?;
+        let k = self.ns_key(ns).ok_or(Locked)?;
+        ruche_secrets::seal_labeled(&master, &k, plain, label).map_err(|_| Locked)
+    }
+
+    fn open_label(
+        &self,
+        ns: &NamespacePath,
+        label: &str,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, Locked> {
+        let master = self.master().ok_or(Locked)?;
+        let k = self.ns_key(ns).ok_or(Locked)?;
+        ruche_secrets::open_labeled(&master, &k, sealed, label)
+            .map(|z| z.to_vec())
+            .map_err(|_| Locked)
+    }
+
     fn unlock(&self, shares: &[String]) -> Result<(), String> {
         let parsed: Vec<Share> = shares
             .iter()

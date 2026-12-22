@@ -2496,6 +2496,7 @@ dependencies = [
  "assert_cmd",
  "bytes",
  "clap",
+ "data-encoding",
  "flate2",
  "hex",
  "hickory-proto",
@@ -2510,6 +2511,7 @@ dependencies = [
  "ruche-cli",
  "ruche-config",
  "ruche-core",
+ "ruche-debug",
  "ruche-dns",
  "ruche-image",
  "ruche-net",
@@ -2534,6 +2536,7 @@ name = "ruche-api"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "data-encoding",
  "futures",
  "getrandom 0.4.4",
  "http-body-util",
@@ -2543,12 +2546,14 @@ dependencies = [
  "ruche-authz",
  "ruche-config",
  "ruche-core",
+ "ruche-debug",
  "ruche-state",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2578,6 +2583,7 @@ name = "ruche-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "nix",
  "ruche-api",
  "ruche-audit",
  "ruche-config",
@@ -2601,6 +2607,20 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "ruche-debug"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "getrandom 0.4.4",
+ "ring",
+ "ruche-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]

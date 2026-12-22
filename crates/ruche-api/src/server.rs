@@ -40,6 +40,24 @@ pub trait Sealer: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Locked>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
+    /// Scelle une donnée sous une étiquette, avec la clé de `ns`.
+    fn seal_label(
+        &self,
+        _ns: &NamespacePath,
+        _label: &str,
+        _plain: &[u8],
+    ) -> Result<Vec<u8>, Locked> {
+        Err(Locked)
+    }
+    /// Ouvre une donnée scellée par [`Sealer::seal_label`] (même étiquette).
+    fn open_label(
+        &self,
+        _ns: &NamespacePath,
+        _label: &str,
+        _sealed: &[u8],
+    ) -> Result<Vec<u8>, Locked> {
+        Err(Locked)
+    }
     /// Déverrouille avec des parts de la clé maître (texte, une par ligne).
     fn unlock(&self, _shares: &[String]) -> Result<(), String> {
         Err("déverrouillage non pris en charge par ce serveur".into())
@@ -68,6 +86,8 @@ pub struct ApiContext {
     pub audit: Arc<dyn Trail>,
     /// Chiffrement des secrets.
     pub sealer: Arc<dyn Sealer>,
+    /// Seconds facteurs.
+    pub mfa: Arc<crate::mfa::Mfa>,
     /// Identification des appelants.
     pub resolve: Resolver,
     /// Contrôles dépendant de l'état.
@@ -138,6 +158,32 @@ pub(crate) fn error(
     json_body(status, v)
 }
 
+/// Entrée d'une action sensible : validée dans l'état avant de rendre la main.
+pub(crate) async fn commit(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    target: &str,
+    outcome: Outcome,
+    details: Option<Value>,
+) -> Result<u64, TrailError> {
+    ctx.audit
+        .commit(AuditEntry {
+            at: std::time::SystemTime::now(),
+            actor: id.name.clone(),
+            action: action.to_owned(),
+            target: target.to_owned(),
+            outcome,
+            details,
+        })
+        .await
+}
+
+/// Namespace de la plateforme.
+pub(crate) fn platform() -> NamespacePath {
+    "plateforme".parse().expect("nom valide")
+}
+
 async fn record(
     ctx: &ApiContext,
     id: &Identity,
@@ -158,7 +204,13 @@ async fn record(
 }
 
 /// Un refus reste un refus même si l'audit est en panne : on note au mieux.
-async fn note(ctx: &ApiContext, id: &Identity, action: &str, target: &str, outcome: Outcome) {
+pub(crate) async fn note(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    target: &str,
+    outcome: Outcome,
+) {
     if let Err(e) = record(ctx, id, action, target, outcome).await {
         eprintln!("ruche : {e} ({action} {target}, {})", id.name);
     }
@@ -205,6 +257,10 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
         (Method::GET, ["audit"]) => crate::audit::list(ctx, id, &query).await,
         (Method::GET, ["audit", "verify"]) => crate::audit::verify(ctx, id).await,
+        (Method::POST, ["mfa", "enrolement"]) => crate::mfa::own(ctx, id, req, false).await,
+        (Method::POST, ["mfa", "confirmation"]) => crate::mfa::own(ctx, id, req, true).await,
+        (Method::POST, ["mfa", p, "invitation"]) => crate::mfa::admin(ctx, id, p, true).await,
+        (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
         (Method::GET, ["watch"]) => watch(ctx, who),
         (Method::GET, ["objects", kind]) => list(ctx, id, kind, &query),
         (method, ["objects", kind, more @ ..]) if more.len() >= 2 => {
@@ -229,7 +285,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify]",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/mfa/…",
             ),
         ),
     }
@@ -276,6 +332,21 @@ pub(crate) async fn read_body(req: Request<Incoming>) -> Result<Bytes, Response<
     }
 }
 
+/// Corps JSON borné ; un corps vide vaut `null`.
+pub(crate) async fn read_json(req: Request<Incoming>) -> Result<Value, Response<Body>> {
+    let body = read_body(req).await?;
+    if body.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&body).map_err(|e| {
+        error(
+            StatusCode::BAD_REQUEST,
+            format!("JSON illisible : {e}"),
+            None,
+        )
+    })
+}
+
 /// Droits et personnes : trace validée dans l'état avant d'agir.
 async fn record_change(
     ctx: &ApiContext,
@@ -289,16 +360,8 @@ async fn record_change(
         Some(Object::Personne(p)) => json!({ "uid": p.uid }),
         _ => return record(ctx, id, action, &key.to_string(), Outcome::Ok).await,
     };
-    ctx.audit
-        .commit(AuditEntry {
-            at: std::time::SystemTime::now(),
-            actor: id.name.clone(),
-            action: action.to_owned(),
-            target: key.to_string(),
-            outcome: Outcome::Ok,
-            details: Some(details),
-        })
-        .await
+    let target = key.to_string();
+    commit(ctx, id, action, &target, Outcome::Ok, Some(details)).await
 }
 
 /// Refuse de toucher à un droit que l'appelant ne pourrait pas accorder.
@@ -436,17 +499,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
 
 async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
     // Réservé à l'admin plateforme : même droit qu'écrire la politique socle.
-    let platform: NamespacePath = match "plateforme".parse() {
-        Ok(p) => p,
-        Err(_) => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "namespace plateforme",
-                None,
-            );
-        }
-    };
-    if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform) {
+    if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform()) {
         note(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, r, None);
     }
@@ -545,6 +598,11 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
         let key = o.key();
         if let Err(e) = record_change(ctx, id, "delete", &key, Some(&o)).await {
             return unavailable(&e);
+        }
+        if let Object::Personne(p) = &o
+            && let Err(e) = ctx.mfa.reset(&p.name).await
+        {
+            return e.response();
         }
         last = match ctx.state.write(Command::Delete(key.clone())).await {
             Ok(Applied::Deleted { revision }) => json_body(

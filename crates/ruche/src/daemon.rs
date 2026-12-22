@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use ruche_api::{ApiContext, FileTrail, Trail, serve};
+use ruche_api::{ApiContext, FileTrail, Mfa, Trail, serve};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_secrets::MasterCheck;
 use ruche_state::{Options, StateNode};
@@ -177,6 +177,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
     let ctx = ApiContext {
         state: state.clone(),
         audit: trail.clone(),
+        mfa: Mfa::new(state.clone(), keyring.clone()),
         sealer: keyring.clone(),
         resolve: {
             let own = nix::unistd::geteuid().as_raw();

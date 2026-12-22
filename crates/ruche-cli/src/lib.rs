@@ -1,6 +1,8 @@
 //! Ligne de commande de Ruche : définition des commandes et commandes clientes.
 #![forbid(unsafe_code)]
 
+mod mfa;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -116,6 +118,12 @@ pub enum Commande {
         #[command(subcommand)]
         action: AuditAction,
     },
+    /// Second facteur (application d'authentification), exigé pour tracer.
+    Mfa {
+        /// Action.
+        #[command(subcommand)]
+        action: MfaAction,
+    },
     /// Gestion des nœuds.
     Node {
         /// Action.
@@ -152,6 +160,23 @@ pub enum AuditAction {
         /// Durée écoulée au plus, par exemple `24h`.
         #[arg(long)]
         depuis: Option<String>,
+    },
+}
+
+/// Actions sur le second facteur.
+#[derive(Debug, Subcommand)]
+pub enum MfaAction {
+    /// Crée une invitation à usage unique, valable 24 h (administrateur).
+    Inviter {
+        /// Personne.
+        personne: String,
+    },
+    /// Enregistre votre application, avec le code d'invitation reçu.
+    Enroler,
+    /// Oublie le second facteur d'une personne (administrateur).
+    Reinitialiser {
+        /// Personne.
+        personne: String,
     },
 }
 
@@ -197,6 +222,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             namespace,
         } => delete(&api, kind, name, namespace).await,
         Commande::Status => status(&api).await,
+        Commande::Mfa { action } => mfa::run(&api, action).await,
         Commande::Audit {
             action: AuditAction::Verify { file: Some(f) },
         } => audit_verify_file(f),

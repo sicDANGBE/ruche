@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use assert_cmd::Command;
-use ruche_api::{ApiContext, FileTrail, Locked, Sealer, serve};
+use ruche_api::{ApiContext, FileTrail, Locked, Mfa, Sealer, serve};
 use ruche_authz::{Identity, Role, RoleBinding};
 use ruche_config::{ObjectKey, SecretSource};
+use ruche_core::NamespacePath;
 use ruche_state::{Options, StateNode};
 
 const PIN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -27,6 +28,12 @@ impl Sealer for Open {
     }
     fn is_locked(&self) -> bool {
         false
+    }
+    fn seal_label(&self, _: &NamespacePath, _: &str, p: &[u8]) -> Result<Vec<u8>, Locked> {
+        Ok(p.to_vec())
+    }
+    fn open_label(&self, _: &NamespacePath, _: &str, p: &[u8]) -> Result<Vec<u8>, Locked> {
+        Ok(p.to_vec())
     }
 }
 
@@ -57,6 +64,7 @@ fn server() -> Server {
         let listener = tokio::net::UnixListener::bind(&s).unwrap();
         let admin = Identity {
             name: "uid:0".into(),
+            person: Some("alice".parse().unwrap()),
             roles: vec![RoleBinding {
                 role: Role::PlatformAdmin,
                 scope: "plateforme".parse().unwrap(),
@@ -64,6 +72,7 @@ fn server() -> Server {
             ..Identity::default()
         };
         let ctx = ApiContext {
+            mfa: Mfa::new(state.clone(), Arc::new(Open)),
             state,
             audit,
             sealer: Arc::new(Open),
@@ -274,4 +283,51 @@ fn owner_examples_validate() {
     ] {
         assert!(stdout.contains(&format!("✓ {k} valide")), "{k} : {stdout}");
     }
+}
+
+#[test]
+fn mfa_invitation_then_enrolment() {
+    use std::io::{BufRead, BufReader, Write};
+    let s = server();
+    let f = s.dir.path().join("alice.toml");
+    std::fs::write(
+        &f,
+        "api = \"ruche/v1\"\nkind = \"personne\"\nname = \"alice\"\nnamespace = \"plateforme\"\nuid = 1001\n",
+    )
+    .unwrap();
+    ruche(&s.socket)
+        .args(["apply", "-f"])
+        .arg(&f)
+        .assert()
+        .success();
+    let out = ruche(&s.socket)
+        .args(["mfa", "inviter", "alice"])
+        .assert()
+        .success();
+    let invitation = out.get_output().stdout.clone();
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("ruche"))
+        .arg("--socket")
+        .arg(&s.socket)
+        .args(["mfa", "enroler"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&invitation).unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let secret = lines
+        .find_map(|l| Some(l.ok()?.split_once("secret  : ")?.1.to_owned()))
+        .unwrap();
+    let key = data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    writeln!(stdin, "{:06}", ruche_debug::totp::totp(&key, now)).unwrap();
+    assert!(lines.any(|l| l.unwrap().contains("second facteur enregistré")));
+    assert!(child.wait().unwrap().success());
 }
