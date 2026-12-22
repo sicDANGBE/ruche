@@ -456,3 +456,33 @@ fn policy_debug_section() {
         assert!(e.iter().any(|d| d.code == code), "{e:#?}");
     }
 }
+
+#[test]
+fn namespace_trace_copy() {
+    let base =
+        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\n";
+    let ns = |more: &str| {
+        let l = load_str(&format!("{base}{more}"));
+        l.map(|l| match l.object {
+            Object::Namespace(n) => n,
+            _ => panic!(),
+        })
+    };
+    assert_eq!(ns("").unwrap().trace, None, "facultative");
+    let good = "[trace]\nurl = \"https://s3.exemple.net/seau/ruche\"\nregion = \"eu-west-3\"\nidentifiant = \"AKID\"\nsecret = \"s3-trace\"\n";
+    let t = ns(good).unwrap().trace.unwrap();
+    assert_eq!(t.url, "https://s3.exemple.net/seau/ruche");
+    assert_eq!((t.secret.as_str(), t.retention_days), ("s3-trace", 365));
+    for (from, to) in [
+        ("https://", "http://"),
+        ("/seau/ruche", ""),
+        ("/seau/ruche", "/seau/../autre"),
+        ("/seau/ruche", "/seau?x=1"),
+        ("s3.exemple.net", "moi@s3.exemple.net"),
+        ("eu-west-3", "eu west"),
+        ("[trace]\n", "[trace]\nretention_jours = 0\n"),
+    ] {
+        let d = ns(&good.replace(from, to)).unwrap_err();
+        assert_eq!(codes(&d), ["R0260"], "{to}");
+    }
+}

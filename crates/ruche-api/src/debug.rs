@@ -1,13 +1,13 @@
 //! Débogage : clés de traçage (`/v1/debug/<namespace>/<service>/cle`).
 
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
-use ruche_audit::Outcome;
-use ruche_authz::{Grant, Identity, Right, may_debug};
+use ruche_audit::{AuditEntry, Outcome};
+use ruche_authz::{Grant, Identity, Right, Verb, may_debug};
 use ruche_config::{Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::cle::{self, Authority, Claims, KeyError, KeyRegistry};
@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use crate::audit::unavailable;
 use crate::inspect::SignalError;
 use crate::mfa::{Clock, person_of, system_clock};
-use crate::server::{ApiContext, Body, Sealer, coded, commit, json_body, read_json};
+use crate::server::{ApiContext, Body, Sealer, coded, commit, json_body, read_json, verb_check};
 use crate::session::{Live, OpenError, SessionSpec};
 
 /// Une instance en marche, vue par le débogage.
@@ -336,13 +336,55 @@ pub(crate) async fn key(
         Ok(v) => json_body(StatusCode::OK, v),
         Err(r) => {
             let details = json!({ "raison": r.code });
-            let e = commit(ctx, id, "debug-cle", &target, Outcome::Refus, Some(details)).await;
-            if let Err(e) = e {
-                eprintln!("ruche : {e} (debug-cle {target}, {})", id.name);
-            }
+            refused(ctx, id, "debug-cle", &target, details).await;
             r.response
         }
     }
+}
+
+/// Inscrit un refus. Si la copie hors du nœud vient d'échouer, elle n'est pas
+/// tentée une seconde fois.
+pub(crate) async fn refused(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    target: &str,
+    details: Value,
+) {
+    let e = AuditEntry {
+        at: SystemTime::now(),
+        actor: id.name.clone(),
+        action: action.to_owned(),
+        target: target.to_owned(),
+        outcome: Outcome::Refus,
+        details: Some(details),
+    };
+    let done = if e.details.as_ref().is_some_and(|d| d["raison"] == "R1210") {
+        ctx.audit.record(e).await
+    } else {
+        ctx.audit.commit(e).await
+    };
+    if let Err(e) = done {
+        eprintln!("ruche : {e} ({action} {target}, {})", id.name);
+    }
+}
+
+/// Services traçables dont la trace peut être effacée, parmi ceux que
+/// l'appelant peut lire.
+pub(crate) fn erasable(ctx: &ApiContext, id: &Identity) -> Vec<String> {
+    let all: Vec<ObjectKey> = ctx
+        .state
+        .read()
+        .list(Kind::Service, None)
+        .into_iter()
+        .filter(|v| matches!(&v.value, Object::Service(s) if s.trace))
+        .map(|v| v.value.key())
+        .filter(|k| verb_check(id, Verb::Read, k).is_ok())
+        .collect();
+    all.into_iter()
+        .filter(|k| ctx.audit.kept(&k.namespace).erasable())
+        .map(|k| format!("{}/{}", k.namespace, k.name))
+        .collect()
 }
 
 async fn request_key(
@@ -386,7 +428,7 @@ async fn request_key(
     commit(ctx, id, "debug-cle", target, Outcome::Ok, Some(details))
         .await
         .map_err(|e| Refusal {
-            code: "R1201",
+            code: e.code(),
             response: unavailable(&e),
         })?;
     ctx.keys.activate(&claims);

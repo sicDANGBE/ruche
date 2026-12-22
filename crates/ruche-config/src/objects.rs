@@ -146,6 +146,24 @@ pub struct NamespaceSpec {
     pub domains: Vec<String>,
     /// Nombre de portes TLS sur port dédié permises.
     pub tcp_port_quota: u16,
+    /// Copie des traces hors du nœud, pour ce namespace et ses projets.
+    #[serde(default)]
+    pub trace: Option<TraceCopy>,
+}
+
+/// Stockage objet compatible S3 qui reçoit les entrées de traçage.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TraceCopy {
+    /// `https://hôte[:port]/seau[/préfixe]`.
+    pub url: String,
+    /// Région.
+    pub region: String,
+    /// Identifiant de la clé d'accès.
+    pub key_id: String,
+    /// Secret du même namespace qui contient la clé d'accès.
+    pub secret: Name,
+    /// Jours pendant lesquels rien ne peut être effacé.
+    pub retention_days: u16,
 }
 
 /// Référence d'image épinglée par empreinte.

@@ -13,7 +13,7 @@ mod secret;
 mod server;
 mod session;
 
-pub use audit::{FileTrail, Trail, TrailError};
+pub use audit::{FileTrail, Kept, Trail, TrailError, scope};
 pub use client::{ApiClient, ClientError, SessionStream};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use inspect::SignalError;

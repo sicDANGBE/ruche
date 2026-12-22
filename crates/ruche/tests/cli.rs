@@ -443,3 +443,38 @@ fn debug_sessions_and_revoke() {
     let out = stdout(ruche(&s.socket).args(args));
     assert!(out.contains("0 session(s) coupée(s), 0 clé(s)"), "{out}");
 }
+
+#[test]
+fn check_reports_erasable_trace() {
+    let s = server();
+    let check = || {
+        let out = ruche(&s.socket)
+            .args(["check", "--allow-unencrypted-disk", "--data"])
+            .arg(s.dir.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    let f = s.dir.path().join("web.toml");
+    let web = service("a/x", "web");
+    let apply = |body: &str| {
+        std::fs::write(&f, body).unwrap();
+        ruche(&s.socket)
+            .args(["apply", "-f"])
+            .arg(&f)
+            .assert()
+            .success();
+    };
+    apply(&web);
+    assert!(!check().contains("W0008"), "rien à tracer");
+    apply(&web.replace("[image]", "trace = \"autorise\"\n[image]"));
+    let out = check();
+    assert!(out.contains("W0008") && out.contains("a/x/web"), "{out}");
+    // Sans démon, `check` ne parle que de l'hôte.
+    let out = ruche(&s.dir.path().join("absent.sock"))
+        .args(["check", "--allow-unencrypted-disk", "--data"])
+        .arg(s.dir.path())
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("W0008"));
+}

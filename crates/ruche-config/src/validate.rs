@@ -423,7 +423,10 @@ fn namespace_obj(
     name: Name,
     parent: NamespacePath,
 ) -> Option<Object> {
-    cx.unknown_keys(root, &allowed(&["registres", "domaines", "ports_tcp"]));
+    cx.unknown_keys(
+        root,
+        &allowed(&["registres", "domaines", "ports_tcp", "trace"]),
+    );
     let path_str = if parent.is_platform() {
         name.to_string()
     } else {
@@ -447,6 +450,7 @@ fn namespace_obj(
     let registries = cx.str_list(root, "registres").unwrap_or_default();
     let domains = cx.str_list(root, "domaines").unwrap_or_default();
     let quota = cx.opt_int(root, "ports_tcp", 290).unwrap_or(0);
+    let trace = cx.section(root.t, "trace").and_then(|s| trace_copy(cx, &s));
     Some(Object::Namespace(NamespaceSpec {
         name,
         parent,
@@ -454,7 +458,74 @@ fn namespace_obj(
         registries,
         domains,
         tcp_port_quota: u16::try_from(quota).unwrap_or(0),
+        trace,
     }))
+}
+
+fn trace_copy(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<TraceCopy> {
+    cx.unknown_keys(
+        s,
+        &["url", "region", "identifiant", "secret", "retention_jours"],
+    );
+    let url = cx.req_str(
+        s,
+        "url",
+        "url = \"https://s3.eu-west-3.amazonaws.com/seau\"",
+    );
+    let bad = url.as_deref().is_some_and(|u| !object_url(u));
+    if bad {
+        let span = Cx::item_span(s, "url");
+        cx.err(
+            "R0260",
+            "adresse attendue : `https://hôte/seau` ou `https://hôte/seau/préfixe`",
+            span,
+        )
+        .help = Some("lettres, chiffres, `-`, `_` et `.` seulement, sans `?` ni `#`".into());
+    }
+    let region = cx.req_str(s, "region", "region = \"eu-west-3\"");
+    let key_id = cx.req_str(s, "identifiant", "identifiant = \"AKIA…\"");
+    for (key, v) in [("region", &region), ("identifiant", &key_id)] {
+        let word = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+        if v.as_deref()
+            .is_some_and(|v| v.is_empty() || !v.bytes().all(word))
+        {
+            let span = Cx::item_span(s, key);
+            cx.err("R0260", format!("`{key}` : valeur impossible"), span);
+        }
+    }
+    let secret = cx.parsed(s, "secret", "secret = \"s3-trace\"", true);
+    let days = cx.opt_int(s, "retention_jours", 3650).unwrap_or(365);
+    if days == 0 {
+        let span = Cx::item_span(s, "retention_jours");
+        cx.err("R0260", "`retention_jours` : au moins 1", span);
+    }
+    Some(TraceCopy {
+        url: url.filter(|_| !bad)?,
+        region: region?,
+        key_id: key_id?,
+        secret: secret?,
+        retention_days: u16::try_from(days).ok()?,
+    })
+}
+
+/// `https://hôte[:port]/seau[/préfixe]`, sans rien qui demande d'être échappé
+/// dans la signature des requêtes.
+fn object_url(u: &str) -> bool {
+    let Some((host, path)) = u.strip_prefix("https://").and_then(|r| r.split_once('/')) else {
+        return false;
+    };
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    let (name, port) = host.split_once(':').unwrap_or((host, "443"));
+    word(name)
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+        && path
+            .trim_end_matches('/')
+            .split('/')
+            .all(|p| word(p) && p != "." && p != "..")
 }
 
 fn service_obj(

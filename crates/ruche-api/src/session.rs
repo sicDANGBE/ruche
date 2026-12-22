@@ -26,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::audit::unavailable;
-use crate::debug::{Refusal, denied, grant_json, pick, refuse, service, traceable};
+use crate::debug::{Refusal, denied, grant_json, pick, refuse, refused, service, traceable};
 use crate::mfa::person_of;
 use crate::server::{ApiContext, Body, Who, coded, commit, json_body, read_json};
 
@@ -618,11 +618,7 @@ pub(crate) async fn open(
             })
         }
         Err(r) => {
-            let details = json!({ "raison": r.code });
-            let done = commit(ctx, id, action, &target, Outcome::Refus, Some(details));
-            if let Err(e) = done.await {
-                eprintln!("ruche : {e} ({action} {target}, {})", id.name);
-            }
+            refused(ctx, id, action, &target, json!({ "raison": r.code })).await;
             r.response
         }
     }
@@ -680,10 +676,7 @@ pub(crate) async fn revoke(
     let target = format!("{}/{ns}/{name}", Kind::Service.as_str());
     if !is_admin(id, ns) {
         let details = json!({ "raison": "R1024" });
-        let done = commit(ctx, id, ACTION, &target, Outcome::Refus, Some(details));
-        if let Err(e) = done.await {
-            eprintln!("ruche : {e} ({ACTION} {target}, {})", id.name);
-        }
+        refused(ctx, id, ACTION, &target, details).await;
         return coded(
             StatusCode::FORBIDDEN,
             "R1024",
@@ -950,6 +943,10 @@ async fn run(
     let (ctx, id, target) = (&scribe.ctx, &scribe.id, &scribe.target);
     let details = Some(work.details(&slot.id));
     if let Err(e) = commit(ctx, id, opened, target, Outcome::Ok, details).await {
+        // L'ouverture est peut-être déjà inscrite ici : dire qu'elle n'a pas
+        // eu lieu.
+        let details = json!({ "session": slot.id, "raison": e.code() });
+        refused(ctx, id, closed, target, details).await;
         let _ = reply.send(unavailable(&e));
         return;
     }
@@ -957,7 +954,8 @@ async fn run(
     let lines = (mode == Mode::Trace).then_some(&*scribe);
     let (outcome, raison, code) = match work.open(ctx).await {
         Ok(live) => {
-            let (raison, code) = serve(live, upgrade, reply, lines, watched).await;
+            let notice = lines.map(|_| ctx.audit.kept(&watched.namespace).to_string());
+            let (raison, code) = serve(live, upgrade, reply, lines, watched, notice).await;
             (Outcome::Ok, raison, code)
         }
         Err(OpenError(e)) => {
@@ -989,6 +987,7 @@ async fn serve(
     reply: oneshot::Sender<Response<Body>>,
     lines: Option<&Scribe>,
     watched: Watched,
+    notice: Option<String>,
 ) -> (String, i32) {
     let mut r = crate::server::json_body(StatusCode::SWITCHING_PROTOCOLS, Value::Null);
     *r.body_mut() = Body::default();
@@ -1000,7 +999,7 @@ async fn serve(
     // Poste déjà parti : la réponse n'arrive pas et la bascule échoue.
     let _ = reply.send(r);
     match upgrade.await {
-        Ok(io) => relay(TokioIo::new(io), live, lines, watched).await,
+        Ok(io) => relay(TokioIo::new(io), live, lines, watched, notice).await,
         Err(_) => gone(live, GONE).await,
     }
 }
@@ -1046,6 +1045,7 @@ async fn relay(
     mut live: Live,
     lines: Option<&Scribe>,
     watched: Watched,
+    notice: Option<String>,
 ) -> (String, i32) {
     let (mut rx, mut tx) = tokio::io::split(io);
     let input = live.input.clone();
@@ -1077,6 +1077,9 @@ async fn relay(
         }
     };
     let down = async {
+        if let Some(n) = notice {
+            let _ = tokio::time::timeout(STALLED, tx.write_all(&encode(&Trame::Avis(n)))).await;
+        }
         while let Some(t) = live.output.recv().await {
             let sent = tokio::time::timeout(STALLED, async {
                 tx.write_all(&encode(&t)).await?;

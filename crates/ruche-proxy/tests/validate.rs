@@ -25,6 +25,7 @@ fn namespace(path: &str, domains: &[&str]) -> NamespaceSpec {
         registries: vec![],
         domains: domains.iter().map(|s| s.to_string()).collect(),
         tcp_port_quota: 1,
+        trace: None,
     }
 }
 

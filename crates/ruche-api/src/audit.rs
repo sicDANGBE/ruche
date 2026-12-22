@@ -32,6 +32,58 @@ pub enum TrailError {
     /// Point de contrôle non inscrit dans l'état.
     #[error("point de contrôle d'audit non inscrit : {0}")]
     State(String),
+    /// Copie hors du nœud, demandée par le namespace, impossible.
+    #[error("trace non copiée hors du nœud : {0}")]
+    Copy(String),
+}
+
+impl TrailError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            TrailError::Copy(_) => "R1210",
+            TrailError::Write(_) | TrailError::State(_) => "R1201",
+        }
+    }
+}
+
+/// Où vivent les traces d'un namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// Seulement sur ce nœud : aucun service de trace configuré.
+    Locale,
+    /// Copiées, mais la destination ne les protège pas de l'effacement.
+    SansVerrou,
+    /// Copiées et verrouillées pendant ce nombre de jours.
+    Verrouillee {
+        /// Jours.
+        jours: u16,
+    },
+    /// Service de trace configuré, encore jamais utilisé par ce démon.
+    Configuree,
+}
+
+impl Kept {
+    /// Vrai si root sur ce nœud, ou le propriétaire du stockage, peut effacer.
+    pub fn erasable(self) -> bool {
+        matches!(self, Kept::Locale | Kept::SansVerrou)
+    }
+}
+
+impl std::fmt::Display for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Kept::Locale => {
+                f.write_str("trace effaçable localement : aucune copie hors de ce nœud")
+            }
+            Kept::SansVerrou => {
+                f.write_str("trace copiée hors du nœud, mais effaçable : verrouillage absent")
+            }
+            Kept::Verrouillee { jours } => {
+                write!(f, "trace copiée hors du nœud, verrouillée {jours} jours")
+            }
+            Kept::Configuree => f.write_str("trace copiée hors du nœud"),
+        }
+    }
 }
 
 /// Le journal d'audit vu par le démon.
@@ -42,6 +94,10 @@ pub trait Trail: Send + Sync {
     /// Action sensible : ne rend la main qu'une fois l'entrée sur le disque
     /// **et** son hachage validé dans l'état.
     fn commit(&self, e: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>>;
+    /// Où vivent les traces de `ns`.
+    fn kept(&self, _ns: &NamespacePath) -> Kept {
+        Kept::Locale
+    }
     /// Vérifie le journal jusqu'au dernier point de contrôle et au-delà, en
     /// passant chaque entrée à `f`.
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError>;
@@ -123,7 +179,11 @@ impl FileTrail {
         }
     }
 
-    async fn write(&self, e: AuditEntry, always_checkpoint: bool) -> Result<u64, TrailError> {
+    async fn write(
+        &self,
+        e: AuditEntry,
+        always_checkpoint: bool,
+    ) -> Result<(u64, String), TrailError> {
         // Verrou gardé jusqu'à l'état : les points de contrôle y arrivent dans l'ordre.
         let mut log = self.log.lock().await;
         let out = log
@@ -142,17 +202,22 @@ impl FileTrail {
                 r.map_err(|e| TrailError::State(e.to_string()))?;
             }
         }
-        Ok(out.seq)
+        Ok((out.seq, out.line))
+    }
+
+    /// Comme [`Trail::commit`], avec la ligne écrite en plus.
+    pub async fn commit_line(&self, e: AuditEntry) -> Result<(u64, String), TrailError> {
+        self.write(e, true).await
     }
 }
 
 impl Trail for FileTrail {
     fn record(&self, e: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>> {
-        Box::pin(self.write(e, false))
+        Box::pin(async { Ok(self.write(e, false).await?.0) })
     }
 
     fn commit(&self, e: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>> {
-        Box::pin(self.write(e, true))
+        Box::pin(async { Ok(self.write(e, true).await?.0) })
     }
 
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError> {
@@ -167,14 +232,19 @@ impl Trail for FileTrail {
 pub(crate) fn unavailable(e: &TrailError) -> Response<Body> {
     coded(
         StatusCode::SERVICE_UNAVAILABLE,
-        "R1201",
+        e.code(),
         format!("action refusée : {e}"),
-        Some("rien n'a été modifié ; vérifiez la place libre et l'état du disque du nœud"),
+        Some(match e {
+            TrailError::Copy(_) => {
+                "rien n'a été ouvert ; vérifiez la section `[trace]` du namespace et sa destination"
+            }
+            _ => "rien n'a été modifié ; vérifiez la place libre et l'état du disque du nœud",
+        }),
     )
 }
 
 /// Namespace d'une cible `type/namespace/nom` ; `plateforme` pour le reste.
-fn scope(target: &str) -> NamespacePath {
+pub fn scope(target: &str) -> NamespacePath {
     let parts: Vec<&str> = target.split('/').collect();
     let ns = match parts.as_slice() {
         [_, ns @ .., _] if !ns.is_empty() => ns.join("/").parse().ok(),

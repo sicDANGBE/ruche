@@ -13,24 +13,51 @@ mod keyring;
 mod node;
 mod people;
 mod routes;
+mod trail;
 
 use clap::Parser;
 use ruche_cli::{Cli, Commande};
-use ruche_runtime::prereq::{CheckOptions, RealHost, Severity, check};
+use ruche_runtime::prereq::{CheckOptions, RealHost, Severity, check, erasable_trace};
 
-fn run_check(data: &std::path::Path, allow_unencrypted_disk: bool) -> ExitCode {
+/// Services traçables sans copie protégée, si un démon répond.
+fn erasable_traces(socket: &std::path::Path) -> Vec<String> {
+    let ask = async {
+        let api = ruche_api::ApiClient::new(socket);
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            api.request("GET", "/v1/status", None, &[]),
+        );
+        match r.await {
+            Ok(Ok((200, b))) => serde_json::from_slice(&b).unwrap_or_default(),
+            _ => serde_json::Value::Null,
+        }
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let v = rt.map(|rt| rt.block_on(ask)).unwrap_or_default();
+    let all = v["traces_effacables"].as_array().into_iter().flatten();
+    all.filter_map(|s| s.as_str().map(str::to_owned)).collect()
+}
+
+fn run_check(
+    data: &std::path::Path,
+    allow_unencrypted_disk: bool,
+    socket: &std::path::Path,
+) -> ExitCode {
     let probe_path = if data.exists() {
         data
     } else {
         std::path::Path::new("/")
     };
-    let findings = check(
+    let mut findings = check(
         &RealHost,
         probe_path,
         &CheckOptions {
             allow_unencrypted_disk,
         },
     );
+    findings.extend(erasable_trace(&erasable_traces(socket)));
     for f in &findings {
         eprint!("{}", f.render());
     }
@@ -60,7 +87,7 @@ fn main() -> ExitCode {
         allow_unencrypted_disk,
     } = &cli.command
     {
-        return run_check(data, *allow_unencrypted_disk);
+        return run_check(data, *allow_unencrypted_disk, &cli.socket);
     }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

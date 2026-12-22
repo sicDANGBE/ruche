@@ -7,6 +7,8 @@
 //! troncature de la fin du fichier.
 #![forbid(unsafe_code)]
 
+pub mod copie;
+
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -71,7 +73,7 @@ pub struct Checkpoint {
 }
 
 /// Résultat d'un ajout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppendOutcome {
     /// Numéro de l'entrée ajoutée.
     pub seq: u64,
@@ -79,6 +81,8 @@ pub struct AppendOutcome {
     pub hash: [u8; 32],
     /// Présent toutes les 100 entrées.
     pub checkpoint: Option<Checkpoint>,
+    /// Ligne écrite, fin de ligne comprise.
+    pub line: String,
 }
 
 /// Rapport de vérification.
@@ -289,6 +293,7 @@ impl AuditLog {
             checkpoint: seq
                 .is_multiple_of(CHECKPOINT_EVERY)
                 .then_some(Checkpoint { seq, hash }),
+            line: text,
         })
     }
 

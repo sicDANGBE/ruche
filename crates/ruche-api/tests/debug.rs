@@ -234,7 +234,7 @@ const SESSION: &str = "/v1/debug/a/x/web/session";
 /// Audit que le test peut retenir ou mettre en panne à partir d'une action.
 struct Held {
     inner: std::sync::Arc<dyn ruche_api::Trail>,
-    /// 0 : normal ; 1 : attend ; 2 : échoue.
+    /// 0 : normal ; 1 : attend ; 2 : échoue ; 3 : copie impossible.
     state: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -256,7 +256,12 @@ impl ruche_api::Trail for Held {
             if self.state.load(SeqCst) == 2 {
                 return Err(ruche_api::TrailError::Write("disque plein".into()));
             }
-            self.inner.commit(e).await
+            let traced = e.action.starts_with("trace-");
+            let seq = self.inner.commit(e).await?;
+            if traced && self.state.load(SeqCst) == 3 {
+                return Err(ruche_api::TrailError::Copy("pas de réponse".into()));
+            }
+            Ok(seq)
         })
     }
     fn visit(
@@ -319,6 +324,10 @@ async fn next(
     let mut buf = [0u8; 1024];
     loop {
         if let Some(t) = d.suivante().unwrap() {
+            // Où va la trace : testé à part.
+            if matches!(&t, ruche_debug::trame::Trame::Avis(a) if a.starts_with("trace ")) {
+                continue;
+            }
             return Some(t);
         }
         let read = tokio::time::timeout(Duration::from_millis(300), io.read(&mut buf));
@@ -635,6 +644,27 @@ async fn deleting_person_closes_session() {
     assert!(closed(&mut io).await.is_some());
 }
 
+/// L'uid passe à quelqu'un d'autre, qui a le même droit : la session n'est
+/// pas la sienne.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reassigned_uid_closes_session() {
+    let mut t = Traced::new().await;
+    let who = std::sync::Arc::new(std::sync::Mutex::new(tracer()));
+    let mut ctx = t.s.env.context(tracer(), false);
+    let w = who.clone();
+    ctx.resolve = std::sync::Arc::new(move |_, _| w.lock().unwrap().clone());
+    let sock = t.s.env.dir.path().join("uid.sock");
+    let l = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(ruche_api::serve(l, ctx));
+    t.s.alice = ApiClient::new(&sock);
+    let mut io = t.open(&t.key().await).await.unwrap();
+    who.lock().unwrap().person = Some("carol".parse().unwrap());
+    let root = ApiClient::new(&t.s.env.socket);
+    let moved = ALICE.replace("1001", "1002");
+    assert_eq!(apply(&root, "a.toml", &moved).await.0, 200);
+    assert!(closed(&mut io).await.is_some());
+}
+
 /// Secrets signalés par `/v1/status`.
 async fn exposed(c: &ApiClient) -> Value {
     call(c, "GET", "/v1/status", Value::Null).await.1["exposes"].clone()
@@ -719,5 +749,40 @@ async fn rotate_refuses_non_generated_secret() {
         !std::fs::read_to_string(&t.s.env.audit)
             .unwrap()
             .contains("trois")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracing_works_without_destination_and_says_so() {
+    use ruche_debug::trame::{Decodeur, Trame};
+    use tokio::io::AsyncReadExt;
+    let t = Traced::new().await;
+    let mut io = t.open(&t.key().await).await.unwrap();
+    let (mut d, mut buf) = (Decodeur::default(), [0u8; 512]);
+    let n = io.read(&mut buf).await.unwrap();
+    d.push(&buf[..n]);
+    let first = d.suivante().unwrap();
+    assert!(
+        matches!(&first, Some(Trame::Avis(a)) if a.contains("effaçable localement")),
+        "{first:?}"
+    );
+    let root = ApiClient::new(&t.s.env.socket);
+    let v = call(&root, "GET", "/v1/status", Value::Null).await.1;
+    assert_eq!(v["traces_effacables"], json!(["a/x/web"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreachable_destination_refuses_session() {
+    let t = Traced::new().await;
+    let key = t.key().await;
+    t.held.store(3, SeqCst);
+    let (st, v) = t.open(&key).await.unwrap_err();
+    assert_eq!((st, v["code"].as_str()), (503, Some("R1210")), "{v}");
+    assert!(t.s.env.debugger.1.lock().unwrap().is_empty(), "rien ouvert");
+    // Le journal local ne laisse pas croire à une session ouverte.
+    let end = &t.log("trace-fin")[0];
+    assert_eq!(
+        (&end["outcome"], &end["details"]["raison"]),
+        (&json!("refus"), &json!("R1210"))
     );
 }

@@ -263,6 +263,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 "revision": ctx.state.read().revision(),
                 "verrouille": ctx.sealer.is_locked(),
                 "exposes": crate::secret::exposed(ctx, id),
+                "traces_effacables": crate::debug::erasable(ctx, id),
             }),
         ),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,

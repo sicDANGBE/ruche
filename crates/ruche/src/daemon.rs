@@ -176,7 +176,11 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
     )?;
     let ctx = ApiContext {
         state: state.clone(),
-        audit: trail.clone(),
+        audit: Arc::new(crate::trail::CopiedTrail::new(
+            trail.clone(),
+            state.clone(),
+            crate::keyring::SecretReader(keyring.clone()),
+        )),
         mfa: Mfa::new(state.clone(), keyring.clone()),
         keys: TraceKeys::new(state.clone(), keyring.clone()),
         debugger: match &subsystems {

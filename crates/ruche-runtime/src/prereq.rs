@@ -78,6 +78,17 @@ fn parse_kernel(release: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// Services traçables dont la trace peut être effacée.
+pub fn erasable_trace(services: &[String]) -> Option<Finding> {
+    (!services.is_empty()).then(|| Finding {
+        code: "W0008",
+        severity: Severity::Warning,
+        message: format!("trace effaçable : {}", services.join(", ")),
+        note: "root peut effacer le journal de cette machine ; `ruche audit verify` le verrait, sans pouvoir le rendre".into(),
+        help: "facultatif : ajoutez au namespace une section `[trace]` vers un stockage S3 à verrouillage d'objets".into(),
+    })
+}
+
 /// Liste des problèmes trouvés. Vide : l'hôte convient.
 pub fn check(host: &dyn HostProbe, data_dir: &Path, opts: &CheckOptions) -> Vec<Finding> {
     let mut out = Vec::new();

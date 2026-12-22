@@ -2563,12 +2563,24 @@ name = "ruche-audit"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytes",
+ "data-encoding",
  "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "ring",
  "ruche-config",
+ "ruche-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -2589,6 +2601,7 @@ dependencies = [
  "ruche-api",
  "ruche-audit",
  "ruche-config",
+ "ruche-core",
  "ruche-debug",
  "rustix",
  "serde_json",
