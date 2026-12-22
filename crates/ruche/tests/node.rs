@@ -6,6 +6,7 @@
 mod common;
 
 use std::net::Ipv4Addr;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -14,6 +15,39 @@ use common::image::TestRegistry;
 use common::*;
 
 const SECRET: &str = "jeton-tres-secret-42";
+
+/// La valeur résolue d'un secret n'est écrite nulle part dans le dossier de
+/// données, conteneur en marche (racines montées et volumes compris).
+fn secret_value_absent_from_data_dir(data: &Path) {
+    let grep = |motif: &str| {
+        Command::new("grep")
+            .args(["-rlaF", "-D", "skip", "-e", motif])
+            .arg(data)
+            .output()
+            .unwrap()
+    };
+    // Témoin : une valeur présente est bien trouvée.
+    assert!(!grep("search site.maison").stdout.is_empty());
+    let out = grep(SECRET);
+    assert!(
+        out.stdout.is_empty(),
+        "secret en clair dans {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// Un autre compte de la VM ne lit pas la spécification d'une instance.
+fn spec_unreadable_by_other_user(data: &Path, id: &str) {
+    let spec = data.join("instances").join(id).join("spec.json");
+    assert!(spec.exists());
+    let out = Command::new("cat")
+        .arg(&spec)
+        .uid(1500)
+        .gid(1500)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "uid 1500 lit {}", spec.display());
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
@@ -99,6 +133,8 @@ async fn server_runs_service_end_to_end() {
     // Secret absent du journal d'audit et de l'état lisible.
     let audit = std::fs::read(data.join("audit.log")).unwrap();
     assert!(!audit.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+    spec_unreadable_by_other_user(&data, &id);
+    secret_value_absent_from_data_dir(&data);
     let out = ruche(&d.socket, &["get", "service", "web", "-n", "maison/site"]);
     assert!(!String::from_utf8_lossy(&out.stdout).contains(SECRET));
     // Pare-feu en place.

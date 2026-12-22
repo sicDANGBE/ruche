@@ -204,6 +204,13 @@ pub async fn start(
         state.clone(),
         keyring.clone(),
     )?;
+    let purged = driver.purger_specs();
+    if purged > 0 {
+        eprintln!(
+            "ruche : secrets retirés de {purged} fichier(s) écrits par une version antérieure ; \
+             si d'autres comptes existent sur cette machine, changez ces secrets"
+        );
+    }
     let keyring_for_edge = keyring.clone();
     let mut rec = Reconciler::new(
         driver.clone(),
