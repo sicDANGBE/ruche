@@ -15,6 +15,7 @@ const MIB: u64 = 1024 * 1024;
 struct World {
     running: BTreeMap<String, RuntimeState>,
     unhealthy: BTreeSet<String>,
+    hang: bool,
     log: Vec<String>,
     resized: Vec<(String, Cpu, Memory)>,
     epoch: u64,
@@ -81,11 +82,15 @@ impl Driver for Fake {
         self.w().running.remove(id);
         Ok(())
     }
-    async fn probe(&self, id: &str, probe: &Probe) -> bool {
-        match probe {
+    async fn probe(&self, id: &str, probe: &Probe) -> Result<(), String> {
+        if self.w().hang {
+            std::future::pending::<()>().await;
+        }
+        let ok = match probe {
             Probe::Exec { cmd } => cmd.first().is_some_and(|c| c == "true"),
             _ => !self.w().unhealthy.iter().any(|u| id.contains(u.as_str())),
-        }
+        };
+        ok.then_some(()).ok_or_else(|| "réponse HTTP 503".into())
     }
 }
 
@@ -452,4 +457,86 @@ fn instance_ids_fit_runtime_limits() {
     let name = Name::from_str(&"a".repeat(32)).unwrap();
     let id = format!("{}-{}-{}", service_prefix(&ns, &name), "0123abcd", u32::MAX);
     assert!(id.len() <= 64, "{}", id.len());
+}
+
+#[tokio::test]
+async fn unhealthy_replacement_reports_reason_once() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let mut web = svc("web", "a");
+    web.probe = Probe::Http {
+        path: "/health?token=abc".into(),
+        port: 80,
+    };
+    let specs = [web];
+    r.tick(&specs, s(0)).await;
+    r.tick(&specs, s(1)).await;
+    let id = f.running()[0].clone();
+    f.w().unhealthy.insert(id.clone());
+    r.tick(&specs, s(2)).await;
+    r.tick(&specs, s(3)).await;
+    assert!(r.take_events().is_empty(), "sous le seuil : rien à dire");
+    for t in 4..8 {
+        r.tick(&specs, s(t)).await;
+    }
+    assert_eq!(
+        r.take_events(),
+        vec![format!(
+            "equipe/web : instance {id} malsaine, arrêtée pour être remplacée : \
+             sonde HTTP /health (port 80) en échec 3 fois de suite, dernière erreur : réponse HTTP 503"
+        )]
+    );
+    assert_eq!(f.running().len(), 1, "remplaçante lancée");
+    assert_ne!(f.running()[0], id);
+    assert!(r.take_events().is_empty(), "événements déjà lus");
+}
+
+#[tokio::test]
+async fn failed_rollout_reports_reason() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    r.tick(&[svc("web", "a")], s(0)).await;
+    r.tick(&[svc("web", "a")], s(1)).await;
+    let mut bad = svc("web", "b");
+    bad.probe_timing.start_period = Duration::ZERO;
+    f.w()
+        .unhealthy
+        .insert(ruche_reconcile::config_hash(&bad, &[]));
+    for t in 2..8 {
+        r.tick(std::slice::from_ref(&bad), s(t)).await;
+    }
+    let ev = r.take_events();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(
+        ev[0].contains("arrêtée, retour à la version précédente : sonde TCP (port 80) en échec"),
+        "{ev:?}"
+    );
+}
+
+#[tokio::test]
+async fn probe_timeout_is_reported() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let mut web = svc("web", "a");
+    web.probe_timing.timeout = Duration::from_millis(20);
+    let specs = [web];
+    r.tick(&specs, s(0)).await;
+    r.tick(&specs, s(1)).await;
+    f.w().hang = true;
+    for t in 2..5 {
+        r.tick(&specs, s(t)).await;
+    }
+    let ev = r.take_events();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(ev[0].ends_with("pas de réponse en 0.02 s"), "{ev:?}");
+}
+
+#[tokio::test]
+async fn removed_service_reports_no_replacement() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    r.tick(&[svc("web", "a")], s(0)).await;
+    r.tick(&[], s(1)).await;
+    r.tick(&[], s(2)).await;
+    assert!(r.take_events().is_empty());
 }
