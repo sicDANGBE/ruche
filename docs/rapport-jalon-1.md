@@ -5,34 +5,45 @@ application web derrière TLS sur une seule VM, le surcoût de Ruche au repos
 (VM entière moins les cgroups des services) est au moins 2 fois plus faible
 que celui de k3s, pour la RAM et pour le CPU.
 
-**État au 2026-12-20 : atteint sur un passage, à confirmer.** Le protocole
-demande 5 passages par plateforme. Un seul a été fait de chaque côté, dans une
-VM sans KVM. Détail, conditions et données brutes :
-[`bench/results/2026-12-20/`](../bench/results/2026-12-20/summary.md).
+**État au 2026-12-20 : atteint.** 5 passages par plateforme, chacun dans une
+VM neuve avec KVM (2 vCPU, 4 Go). Médianes ci-dessous ; détail et conditions :
+[`bench/results/kvm-2026-12-20/`](../bench/results/kvm-2026-12-20/summary.md).
 
-| surcoût au repos | k3s | Ruche | rapport |
+| surcoût au repos (médiane de 5) | k3s | Ruche | rapport |
 |---|---|---|---|
-| RAM, VM nue (référence) | 362 Mio | 363 Mio | — |
-| RAM, plateforme seule | 1072 Mio | 363 Mio | 2,95× |
-| RAM, avec les 3 services | 1077 Mio | 445 Mio | **2,42×** |
-| CPU, plateforme seule | 1052 m | 9 m | 119× |
-| CPU, avec les 3 services | 1160 m | 21 m | **55×** |
-| déploiement des 3 services | 62 min | ≈ 6 min | |
-| redémarrage complet jusqu'aux sondes vertes | > 40 min (pas revenu) | 69 s | |
+| RAM, VM nue (référence) | 387 Mio | 399 Mio | — |
+| RAM, plateforme seule | 1058 Mio | 402 Mio | 2,64× |
+| RAM, avec les 3 services | 997 Mio | 414 Mio | **2,41×** |
+| CPU, plateforme seule | 87 m | 9 m | 9,4× |
+| CPU, avec les 3 services | 87 m | 12 m | **7,4×** |
+| redémarrage complet jusqu'aux sondes vertes | 26 s (écart 4 s) | 55 s (écart 43 s), **16,6 s après 85a2dc5** | Ruche 1,6× plus rapide |
+
+Les écarts entre passages (max − min) restent sous 70 Mio et 20 m : les
+rapports tiennent sur chaque passage, pas seulement en médiane.
 
 ## Lecture
 
-- Le surcoût mesuré comprend le système de la VM (≈ 363 Mio). Ruche seul,
-  sans service, n'ajoute rien de mesurable : son démon occupe 8 Mio de RSS.
-- Avec services, le surcoût de Ruche monte de 82 Mio. Ce n'est pas le démon
-  (toujours ≈ 8 Mio) : c'est la mémoire du noyau laissée par le tirage et la
-  décompression des images (slab, dentries), qu'un `MemAvailable` ne compte
-  qu'en partie comme récupérable (hypothèse : à confirmer en relevant `/proc/meminfo` pendant les prochains passages). k3s paie a priori le même coût pour containerd.
-- Le CPU est gonflé des deux côtés par l'émulation sans KVM. L'écart est
-  surtout dû à k3s, qui tourne en continu (API, contrôleurs, sondes).
-- Sans KVM, k3s sature les 2 vCPU : ses sondes échouent et ses composants
-  redémarrent en boucle. Les chiffres de k3s sont donc pessimistes pour lui,
-  ce qui justifie de refaire les 5 passages sur une VM avec KVM.
+- Le surcoût mesuré comprend le système de la VM (≈ 390–400 Mio). Ruche seul,
+  sans service, n'ajoute presque rien au-dessus de la VM nue : son démon occupe
+  ≈ 8 Mio de RSS. k3s ajoute ≈ 670 Mio.
+- Le CPU de Ruche au repos est celui de la VM nue (9 m) ; k3s ajoute ≈ 80 m en
+  continu (API, contrôleurs, sondes).
+- **Redémarrage : corrigé.** Avant le correctif, après un arrêt complet, Ruche met 55 s
+  (35 à 79 s selon le passage) contre 26 s pour k3s. Cause trouvée dans les
+  journaux puis reproduite en VM : une instance qui reprend l'IP de la
+  précédente recevait une nouvelle adresse MAC, et le cache ARP de l'hôte et
+  des autres conteneurs visait encore l'ancienne pendant 5 à 30 s. PostgreSQL
+  acceptait les connexions en 2 s mais restait injoignable 10 à 50 s ; n8n
+  abandonnait faute de base et Ruche le relançait avec un délai qui double
+  (2, 4, 8 s), d'où l'écart entre passages. Corrigé en 85a2dc5 : la MAC est
+  tirée de l'IP (test VM `replaced_instance_is_reachable_at_once…`). Dans une
+  VM sans KVM, PostgreSQL est désormais prêt au premier contrôle de sa sonde.
+  Remesuré avec KVM (3 passages, [`kvm-redemarrage`](../bench/results/kvm-redemarrage/notes.md)) :
+  16,8, 16,6 et 16,3 s, contre 53, 33 et 45 s avant le correctif sur le même
+  poste, et 26 s pour k3s.
+- Premier passage, sans KVM (`bench/results/2026-12-20/`) : mêmes conclusions
+  pour la RAM, mais CPU et temps gonflés par l'émulation ; k3s n'y revenait
+  pas après un arrêt complet.
 
 ## Vérifications fonctionnelles (VM neuve, guide suivi pas à pas)
 
@@ -45,8 +56,7 @@ VM sans KVM. Détail, conditions et données brutes :
   volume neuf, `HOME`, sortie rouvrable malgré Landlock, état illisible après
   ajout d'un champ, et un zombie par instance terminée.
 
-## Reste à faire pour clore le critère
+## Reste à faire
 
-Lancer les 5 passages sur une VM avec KVM (2 vCPU, 4 Go, Debian 13) :
-`bench/qemu.sh ruche --runs 5`, `bench/qemu.sh k3s --runs 5`, puis
-`cargo run -p measure -- summarize bench/results/<date>`.
+- Journaliser la raison quand une instance est remplacée parce que sa sonde
+  échoue (aujourd'hui seul « 0 prête(s) » apparaît).

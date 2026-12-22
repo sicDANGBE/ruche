@@ -55,6 +55,11 @@ bench/parallel.sh 5          # 5 passages ruche + 5 passages k3s, 5 VM à la foi
 cargo run -q -p measure -- summarize bench/results/$(date +%Y-%m-%d)
 ```
 
+Une seule plateforme se relance sans toucher aux autres
+(`bench/parallel.sh 3 k3s`), et `--merge` refait seulement la fusion. Un
+passage k3s avec ses services occupe environ 4,2 Go de RAM sur l'hôte : prévoyez
+de la marge, 5 VM k3s ont saturé un hôte de 30 Go.
+
 La durée d'un passage vient surtout des attentes fixes du protocole
 (stabilisation de 5 min puis fenêtre de 10 min, pour chacune des trois
 phases) : un hôte plus rapide ne les raccourcit pas, le parallélisme si.
