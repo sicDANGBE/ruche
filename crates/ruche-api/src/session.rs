@@ -2,7 +2,7 @@
 //! contrôles, trace d'audit, puis relais entre le poste et le nœud.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use hyper::body::Incoming;
@@ -16,14 +16,17 @@ use ruche_config::{
     DebugPolicy, EnvValue, ImageRef, Kind, Object, ObjectKey, ServiceSpec, Usage, parse_duration,
 };
 use ruche_core::{Name, NamespacePath};
+use ruche_debug::cle::fingerprint;
+use ruche_debug::programme::Temoin;
 use ruche_debug::trame::{Decodeur, Trame, encode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::audit::unavailable;
-use crate::debug::{Debugger, Refusal, denied, pick, refuse, service};
+use crate::debug::{Debugger, Refusal, denied, grant_json, pick, refuse, service, traceable};
+use crate::mfa::person_of;
 use crate::server::{ApiContext, Body, commit, read_json};
 
 /// Protocole demandé dans `Upgrade`.
@@ -93,6 +96,9 @@ pub struct SessionSpec {
     /// Présent : la session trace une copie neuve du service, `instance`, où
     /// chaque secret du service laisse la place à un secret de débogage.
     pub copy: Option<BTreeMap<Name, Name>>,
+    /// Présent : la session trace l'instance réelle. Chaque programme est
+    /// soumis à ce témoin avant de partir.
+    pub trace: Option<Temoin>,
 }
 
 impl std::fmt::Debug for SessionSpec {
@@ -107,6 +113,7 @@ impl std::fmt::Debug for SessionSpec {
             .field("net", &self.net)
             .field("ttl", &self.ttl)
             .field("copy", &self.copy)
+            .field("trace", &self.trace.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -125,9 +132,9 @@ pub struct Live {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenError(pub String);
 
-/// Sessions en cours sur ce nœud.
+/// Sessions en cours sur ce nœud, avec l'instance réelle que chacune trace.
 #[derive(Debug, Default)]
-pub struct Sessions(Mutex<BTreeSet<String>>);
+pub struct Sessions(Mutex<BTreeMap<String, Option<String>>>);
 
 /// Place prise par une session, rendue à la destruction.
 struct Slot {
@@ -136,11 +143,11 @@ struct Slot {
 }
 
 impl Sessions {
-    fn live(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+    fn live(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Option<String>>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn reserve(self: &Arc<Self>) -> Result<Slot, Refusal> {
+    fn reserve(self: &Arc<Self>, traced: Option<&str>) -> Result<Slot, Refusal> {
         let mut bytes = [0u8; 6];
         getrandom::fill(&mut bytes).map_err(|e| {
             refuse(
@@ -161,7 +168,16 @@ impl Sessions {
                 Some("fermez-en une, ou attendez la fin de sa durée de vie"),
             ));
         }
-        live.insert(id.clone());
+        // Un processus n'a qu'un traceur : le second échouerait à moitié.
+        if traced.is_some() && live.values().any(|t| t.as_deref() == traced) {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "R1022",
+                format!("`{}` est déjà tracée", traced.unwrap_or_default()),
+                Some("attendez la fin de l'autre session"),
+            ));
+        }
+        live.insert(id.clone(), traced.map(str::to_owned));
         Ok(Slot {
             sessions: self.clone(),
             id,
@@ -187,6 +203,8 @@ struct Ask {
     net: AskNet,
     sortie_paquets: bool,
     copie: bool,
+    tracer: bool,
+    cle: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -239,6 +257,13 @@ impl Ask {
                     Some("forme attendue : `--env NOM=valeur`"),
                 ));
             }
+        }
+        let alone = !ask.copie && matches!(ask.net, AskNet::Partage) && !ask.sortie_paquets;
+        if ask.tracer && !alone {
+            return Err(malformed(
+                "le traçage se fait dans l'instance réelle, sur son réseau",
+                Some("retirez `--copie`, `--net` et `--sortie-paquets`"),
+            ));
         }
         if ask.copie && ask.instance.is_some() {
             return Err(malformed(
@@ -367,15 +392,7 @@ fn replacements(ctx: &ApiContext, svc: &ServiceSpec) -> Result<BTreeMap<Name, Na
             known.insert(real.clone(), s.name.clone());
         }
     }
-    let used: BTreeSet<&Name> = svc
-        .env
-        .values()
-        .filter_map(|v| match v {
-            EnvValue::Secret(n) => Some(n),
-            EnvValue::Plain(_) => None,
-        })
-        .chain(svc.secret_files.keys())
-        .collect();
+    let used = secrets_of(svc);
     let missing: Vec<&Name> = used
         .iter()
         .copied()
@@ -435,6 +452,8 @@ fn room(ctx: &ApiContext, svc: &ServiceSpec) -> Result<(), Refusal> {
 pub(crate) enum Mode {
     /// `…/session` : conteneur d'outils.
     Session,
+    /// `…/session` avec une clé : traçage de l'instance réelle.
+    Trace,
     /// `…/capture` : en-têtes du trafic d'une instance, en pcap.
     Capture,
 }
@@ -444,6 +463,7 @@ impl Mode {
     fn actions(self) -> (&'static str, &'static str) {
         match self {
             Mode::Session => ("debug-ouverture", "debug-fermeture"),
+            Mode::Trace => ("trace-ouverture", "trace-fin"),
             Mode::Capture => ("debug-capture", "debug-capture-fin"),
         }
     }
@@ -451,14 +471,18 @@ impl Mode {
 
 /// Ce que le nœud doit ouvrir.
 enum Work {
-    Session(Box<SessionSpec>),
-    Capture { instance: String, ttl: Duration },
+    /// Avec ce que l'audit d'un traçage retient en plus.
+    Session(Box<SessionSpec>, Value),
+    Capture {
+        instance: String,
+        ttl: Duration,
+    },
 }
 
 impl Work {
     fn details(&self, id: &str) -> Value {
         match self {
-            Work::Session(s) => opening(s),
+            Work::Session(s, more) => opening(s, more),
             Work::Capture { instance, ttl } => json!({
                 "session": id,
                 "instance": instance,
@@ -469,7 +493,7 @@ impl Work {
 
     async fn open(self, node: &dyn Debugger) -> Result<Live, OpenError> {
         match self {
-            Work::Session(s) => node.open(*s).await,
+            Work::Session(s, _) => node.open(*s).await,
             Work::Capture { instance, ttl } => node.capture(&instance, ttl),
         }
     }
@@ -477,7 +501,7 @@ impl Work {
 
 /// `POST /v1/debug/<namespace>/<service>/{session,capture}`
 pub(crate) async fn open(
-    mode: Mode,
+    mut mode: Mode,
     ctx: &ApiContext,
     id: &Identity,
     ns: &NamespacePath,
@@ -491,14 +515,23 @@ pub(crate) async fn open(
         Ok(b) => b,
         Err(r) => return r,
     };
+    if mode == Mode::Session && body["tracer"] == true {
+        mode = Mode::Trace;
+    }
     let action = mode.actions().0;
-    match prepare(mode, ctx, id, ns, name, wants, body) {
+    let scribe = Arc::new(Scribe {
+        ctx: ctx.clone(),
+        id: id.clone(),
+        target: target.clone(),
+        session: OnceLock::new(),
+        broken: Notify::new(),
+    });
+    match prepare(mode, &scribe, ns, name, wants, body) {
         Ok((slot, work)) => {
             // Hors de cette requête : même si le poste part maintenant, la
             // session est fermée et sa fin inscrite.
             let (reply, answer) = oneshot::channel();
-            let (ctx, id) = (ctx.clone(), id.clone());
-            tokio::spawn(run(mode, ctx, id, target, slot, work, upgrade, reply));
+            tokio::spawn(run(mode, scribe, slot, work, upgrade, reply));
             answer.await.unwrap_or_else(|_| {
                 crate::server::error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -518,16 +551,132 @@ pub(crate) async fn open(
     }
 }
 
-fn prepare(
-    mode: Mode,
+/// Écrit à l'audit au nom d'une session.
+struct Scribe {
+    ctx: ApiContext,
+    id: Identity,
+    target: String,
+    session: OnceLock<String>,
+    /// L'audit n'a pas pu écrire : la session doit finir.
+    broken: Notify,
+}
+
+impl Scribe {
+    /// Inscrit ce qui va se passer. `false` : rien ne doit se passer.
+    async fn write(&self, action: &str, mut details: Value) -> bool {
+        details["session"] = json!(self.session.get());
+        let (ctx, id) = (&self.ctx, &self.id);
+        let done = commit(ctx, id, action, &self.target, Outcome::Ok, Some(details));
+        match done.await {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("ruche : {e} ({action} {}, {})", self.target, id.name);
+                self.broken.notify_one();
+                false
+            }
+        }
+    }
+
+    /// Témoin des programmes de la session.
+    fn temoin(self: &Arc<Self>) -> Temoin {
+        let me = self.clone();
+        Temoin::new(move |p| {
+            let me = me.clone();
+            Box::pin(async move {
+                let mut details = json!({ "programme": p.path, "arguments": p.args });
+                if p.truncated {
+                    details["coupe"] = json!(true);
+                }
+                me.write("trace-programme", details).await
+            })
+        })
+    }
+}
+
+/// Accès à l'instance réelle : droit, accord du service, puis clé.
+/// Renvoie la place, le temps restant à la clé et ce que l'audit retient.
+fn redeem(
     ctx: &ApiContext,
     id: &Identity,
+    svc: &ServiceSpec,
+    ask: &Ask,
+) -> Result<(Slot, String, Duration, Value), Refusal> {
+    let grant = may_debug(id, Right::DebugTracer, &svc.namespace)
+        .map_err(denied)?
+        .ok_or_else(|| denied(format!("{} n'a pas le droit `debug-tracer`", id.name)))?;
+    let person = person_of(id).map_err(|response| Refusal {
+        code: "R1115",
+        response,
+    })?;
+    let running = pick(ctx, svc, ask.instance.as_deref())?;
+    traceable(svc, &running)?;
+    // Avant la clé : un refus ici ne la consomme pas.
+    let slot = ctx.sessions.reserve(Some(&running.id))?;
+    let bad = |e: String| {
+        refuse(
+            StatusCode::FORBIDDEN,
+            "R1023",
+            e,
+            Some("relancez `ruche debug --tracer` : chaque session demande une clé neuve"),
+        )
+    };
+    let key = ask.cle.as_deref().unwrap_or("");
+    let claims = ctx
+        .keys
+        .redeem(&svc.namespace, &running.id, key)
+        .map_err(|e| bad(e.to_string()))?;
+    if claims.person != *person || claims.service != svc.name {
+        return Err(bad("clé de traçage émise pour quelqu'un d'autre".into()));
+    }
+    let left = Duration::from_secs(claims.expires.saturating_sub(ctx.keys.now()));
+    let state = ctx.state.read();
+    let used: BTreeMap<&Name, u64> = secrets_of(svc)
+        .into_iter()
+        .filter_map(|n| {
+            let key = ObjectKey {
+                kind: Kind::Secret,
+                namespace: svc.namespace.clone(),
+                name: n.clone(),
+            };
+            Some((n, state.get(&key)?.revision))
+        })
+        .collect();
+    let more = json!({
+        "personne": person,
+        "uid": id.uid,
+        "mfa": "totp",
+        "droit": grant_json(grant),
+        "cle": fingerprint(key),
+        "expire": claims.expires,
+        "image": svc.image.reference,
+        "exposes": used,
+    });
+    Ok((slot, running.id, left, more))
+}
+
+/// Secrets que reçoit un service, en variables ou en fichiers.
+fn secrets_of(svc: &ServiceSpec) -> BTreeSet<&Name> {
+    let env = svc.env.values().filter_map(|v| match v {
+        EnvValue::Secret(n) => Some(n),
+        EnvValue::Plain(_) => None,
+    });
+    env.chain(svc.secret_files.keys()).collect()
+}
+
+fn prepare(
+    mode: Mode,
+    scribe: &Arc<Scribe>,
     ns: &NamespacePath,
     name: &Name,
     wants: bool,
     body: Value,
 ) -> Result<(Slot, Work), Refusal> {
-    may_debug(id, Right::Debug, ns).map_err(denied)?;
+    let (ctx, id) = (&scribe.ctx, &scribe.id);
+    let right = match mode {
+        Mode::Trace => Right::DebugTracer,
+        Mode::Session | Mode::Capture => Right::Debug,
+    };
+    may_debug(id, right, ns).map_err(denied)?;
     if !wants {
         return Err(malformed(
             format!("cette route demande `Upgrade: {PROTOCOL}`"),
@@ -539,14 +688,14 @@ fn prepare(
         let ttl = ttl(ask.ttl.as_deref(), CAPTURE_TTL)?;
         let svc = service(ctx, ns, name)?;
         let instance = pick(ctx, &svc, ask.instance.as_deref())?.id;
-        return Ok((ctx.sessions.reserve()?, Work::Capture { instance, ttl }));
+        return Ok((ctx.sessions.reserve(None)?, Work::Capture { instance, ttl }));
     }
     let ask = Ask::read(body)?;
-    let ttl = ttl(ask.ttl.as_deref(), TTL)?;
+    let mut ttl = ttl(ask.ttl.as_deref(), TTL)?;
     let svc = service(ctx, ns, name)?;
     let policy = debug_policy(ctx);
     let net = ask.net(&policy)?;
-    let tools = tools(policy, ask.copie, &ask.outils)?;
+    let tools = tools(policy, ask.copie || ask.tracer, &ask.outils)?;
     debug_secrets(ctx, ns, &ask.secrets)?;
     let copy = if ask.copie {
         let r = replacements(ctx, &svc)?;
@@ -555,26 +704,37 @@ fn prepare(
     } else {
         None
     };
-    let running = match copy {
-        Some(_) => None,
-        None => Some(pick(ctx, &svc, ask.instance.as_deref())?.id),
+    let mut more = Value::Null;
+    let (slot, instance) = if ask.tracer {
+        let (slot, instance, left, m) = redeem(ctx, id, &svc, &ask)?;
+        ttl = ttl.min(left);
+        more = m;
+        (slot, instance)
+    } else if copy.is_some() {
+        let slot = ctx.sessions.reserve(None)?;
+        let instance = format!("{}-copie", slot.id);
+        (slot, instance)
+    } else {
+        let running = pick(ctx, &svc, ask.instance.as_deref())?;
+        (ctx.sessions.reserve(None)?, running.id)
     };
-    let slot = ctx.sessions.reserve()?;
+    let _ = scribe.session.set(slot.id.clone());
     let spec = SessionSpec {
         id: slot.id.clone(),
         service: svc,
-        instance: running.unwrap_or_else(|| format!("{}-copie", slot.id)),
+        instance,
         tools,
         env: ask.env.into_iter().collect(),
         secrets: ask.secrets,
         net,
         ttl,
         copy,
+        trace: ask.tracer.then(|| scribe.temoin()),
     };
-    Ok((slot, Work::Session(Box::new(spec))))
+    Ok((slot, Work::Session(Box::new(spec), more)))
 }
 
-fn opening(s: &SessionSpec) -> Value {
+fn opening(s: &SessionSpec, more: &Value) -> Value {
     let env: Vec<&str> = s.env.iter().map(|(k, _)| k.as_str()).collect();
     let tools: Vec<&str> = s.tools.iter().map(|t| t.image.reference.as_str()).collect();
     let mut v = json!({
@@ -589,31 +749,33 @@ fn opening(s: &SessionSpec) -> Value {
     if let Some(c) = &s.copy {
         v["copie"] = json!(c);
     }
+    for (k, m) in more.as_object().into_iter().flatten() {
+        v[k] = m.clone();
+    }
     v
 }
 
 /// Vie d'une session : trace d'ouverture, ouverture, relais, trace de fin.
-#[allow(clippy::too_many_arguments)]
 async fn run(
     mode: Mode,
-    ctx: ApiContext,
-    id: Identity,
-    target: String,
+    scribe: Arc<Scribe>,
     slot: Slot,
     work: Work,
     upgrade: OnUpgrade,
     reply: oneshot::Sender<Response<Body>>,
 ) {
     let (opened, closed) = mode.actions();
+    let (ctx, id, target) = (&scribe.ctx, &scribe.id, &scribe.target);
     let details = Some(work.details(&slot.id));
-    if let Err(e) = commit(&ctx, &id, opened, &target, Outcome::Ok, details).await {
+    if let Err(e) = commit(ctx, id, opened, target, Outcome::Ok, details).await {
         let _ = reply.send(unavailable(&e));
         return;
     }
     let start = Instant::now();
+    let lines = (mode == Mode::Trace).then_some(&*scribe);
     let (outcome, raison, code) = match work.open(&*ctx.debugger).await {
         Ok(live) => {
-            let (raison, code) = serve(live, upgrade, reply).await;
+            let (raison, code) = serve(live, upgrade, reply, lines).await;
             (Outcome::Ok, raison, code)
         }
         Err(OpenError(e)) => {
@@ -633,7 +795,7 @@ async fn run(
         "code": code,
         "duree": start.elapsed().as_secs(),
     });
-    let done = commit(&ctx, &id, closed, &target, outcome, Some(details));
+    let done = commit(ctx, id, closed, target, outcome, Some(details));
     if let Err(e) = done.await {
         eprintln!("ruche : {e} ({closed} {target}, {})", id.name);
     }
@@ -643,6 +805,7 @@ async fn serve(
     live: Live,
     upgrade: OnUpgrade,
     reply: oneshot::Sender<Response<Body>>,
+    lines: Option<&Scribe>,
 ) -> (String, i32) {
     let mut r = crate::server::json_body(StatusCode::SWITCHING_PROTOCOLS, Value::Null);
     *r.body_mut() = Body::default();
@@ -654,20 +817,52 @@ async fn serve(
     // Poste déjà parti : la réponse n'arrive pas et la bascule échoue.
     let _ = reply.send(r);
     match upgrade.await {
-        Ok(io) => relay(TokioIo::new(io), live).await,
-        Err(_) => gone(live).await,
+        Ok(io) => relay(TokioIo::new(io), live, lines).await,
+        Err(_) => gone(live, GONE).await,
     }
 }
 
+const GONE: &str = "poste déconnecté";
+/// Longueur d'une ligne, au plus : au-delà, le terminal la couperait.
+const LINE_MAX: usize = 4000;
+
 /// Ferme la session et attend que le nœud ait tout nettoyé.
-async fn gone(live: Live) -> (String, i32) {
+async fn gone(live: Live, raison: &str) -> (String, i32) {
     let Live { input, mut output } = live;
     drop(input);
     while output.recv().await.is_some() {}
-    ("poste déconnecté".into(), 1)
+    (raison.to_owned(), 1)
 }
 
-async fn relay(io: impl AsyncRead + AsyncWrite, mut live: Live) -> (String, i32) {
+/// Trame à transmettre à la session. En traçage, une ligne est d'abord
+/// inscrite à l'audit, et rien d'autre ne peut être tapé.
+async fn typed(t: Trame, lines: Option<&Scribe>) -> Result<Trame, &'static str> {
+    let Some(scribe) = lines else {
+        return Ok(t);
+    };
+    match t {
+        // Une touche de contrôle changerait la ligne après son inscription.
+        Trame::Ligne(l) if l.len() > LINE_MAX || l.contains(char::is_control) => {
+            Err("ligne refusée : trop longue, ou avec des caractères de contrôle")
+        }
+        Trame::Ligne(l) => {
+            if !scribe.write("trace-ligne", json!({ "ligne": l })).await {
+                return Err(NO_TRAIL);
+            }
+            Ok(Trame::Donnees((l + "\n").into_bytes()))
+        }
+        Trame::Donnees(_) => Err("en traçage, seules des lignes entières sont acceptées"),
+        t => Ok(t),
+    }
+}
+
+const NO_TRAIL: &str = "l'audit ne peut plus écrire : session coupée";
+
+async fn relay(
+    io: impl AsyncRead + AsyncWrite,
+    mut live: Live,
+    lines: Option<&Scribe>,
+) -> (String, i32) {
     let (mut rx, mut tx) = tokio::io::split(io);
     let input = live.input.clone();
     let up = async move {
@@ -675,20 +870,24 @@ async fn relay(io: impl AsyncRead + AsyncWrite, mut live: Live) -> (String, i32)
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             let n = match rx.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
+                Ok(0) | Err(_) => return GONE,
                 Ok(n) => n,
             };
             d.push(&buf[..n]);
             loop {
                 match d.suivante() {
                     Ok(Some(t)) => {
+                        let t = match typed(t, lines).await {
+                            Ok(t) => t,
+                            Err(why) => return why,
+                        };
                         // La session finit : sa clôture arrive de l'autre côté.
                         if input.send(t).await.is_err() {
                             return std::future::pending().await;
                         }
                     }
                     Ok(None) => break,
-                    Err(_) => return,
+                    Err(_) => return GONE,
                 }
             }
         }
@@ -702,20 +901,38 @@ async fn relay(io: impl AsyncRead + AsyncWrite, mut live: Live) -> (String, i32)
             let ok = matches!(sent.await, Ok(Ok(())));
             if let Trame::Cloture { raison, code } = t {
                 let _ = tokio::time::timeout(STALLED, tx.shutdown()).await;
-                return Some((raison, code));
+                return Ok((raison, code));
             }
             if !ok {
-                return None;
+                return Err(GONE);
             }
         }
-        Some(("session interrompue".into(), 1))
+        Ok(("session interrompue".into(), 1))
+    };
+    let broken = async {
+        match lines {
+            Some(s) => s.broken.notified().await,
+            None => std::future::pending().await,
+        }
     };
     let end = tokio::select! {
-        () = up => None,
+        why = up => Err(why),
         r = down => r,
+        () = broken => Err(NO_TRAIL),
     };
     match end {
-        Some(r) => r,
-        None => gone(live).await,
+        Ok(r) => r,
+        Err(why) => {
+            let (raison, code) = gone(live, why).await;
+            if why != GONE {
+                let end = encode(&Trame::Cloture {
+                    raison: raison.clone(),
+                    code,
+                });
+                let _ = tokio::time::timeout(STALLED, tx.write_all(&end)).await;
+                let _ = tokio::time::timeout(STALLED, tx.shutdown()).await;
+            }
+            (raison, code)
+        }
     }
 }

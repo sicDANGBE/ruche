@@ -19,6 +19,7 @@ fn tracer() -> Identity {
             by: "bob".into(),
             at: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         }],
+        uid: Some(1001),
         ..alice()
     }
 }
@@ -226,4 +227,258 @@ async fn issued_key_opens_one_session_only() {
         "alice"
     );
     assert_eq!(keys.redeem(&ns, "web-1", key), Err(KeyError::Used));
+}
+
+const SESSION: &str = "/v1/debug/a/x/web/session";
+
+/// Audit que le test peut retenir ou mettre en panne à partir d'une action.
+struct Held {
+    inner: std::sync::Arc<dyn ruche_api::Trail>,
+    /// 0 : normal ; 1 : attend ; 2 : échoue.
+    state: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ruche_api::Trail for Held {
+    fn record(
+        &self,
+        e: ruche_audit::AuditEntry,
+    ) -> futures::future::BoxFuture<'_, Result<u64, ruche_api::TrailError>> {
+        self.inner.record(e)
+    }
+    fn commit(
+        &self,
+        e: ruche_audit::AuditEntry,
+    ) -> futures::future::BoxFuture<'_, Result<u64, ruche_api::TrailError>> {
+        Box::pin(async move {
+            while e.action.starts_with("trace-") && self.state.load(SeqCst) == 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if self.state.load(SeqCst) == 2 {
+                return Err(ruche_api::TrailError::Write("disque plein".into()));
+            }
+            self.inner.commit(e).await
+        })
+    }
+    fn visit(
+        &self,
+        f: &mut dyn FnMut(ruche_audit::LoggedEntry),
+    ) -> Result<ruche_audit::VerifyReport, ruche_audit::AuditError> {
+        self.inner.visit(f)
+    }
+}
+
+struct Traced {
+    s: Setup,
+    held: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Traced {
+    async fn new() -> Self {
+        let mut s = setup().await;
+        let root = ApiClient::new(&s.env.socket);
+        for (f, b) in [
+            ("p.toml", format!("api = \"ruche/v1\"\nkind = \"policy\"\nname = \"socle\"\nnamespace = \"plateforme\"\n[debug]\noutils_trace = \"ghcr.io/moi/traceurs@sha256:{PIN}\"\n")),
+            ("j.toml", "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"jeton\"\nnamespace = \"a/x\"\ngenerer = 32\n".into()),
+            ("w.toml", service_toml("a/x", "web").replace("[image]", "trace = \"autorise\"\n[image]") + "[env]\nTOKEN = { secret = \"jeton\" }\n"),
+        ] {
+            let (st, v) = apply(&root, f, &b).await;
+            assert_eq!(st, 200, "{v}");
+        }
+        let held = std::sync::Arc::<std::sync::atomic::AtomicU64>::default();
+        let trail = std::sync::Arc::new(Held {
+            inner: s.env.trail.clone(),
+            state: held.clone(),
+        });
+        s.alice = ApiClient::new(&s.env.listen("trace", trail, tracer(), false));
+        Traced { s, held }
+    }
+
+    async fn key(&self) -> String {
+        let (st, v) = self.s.ask().await;
+        assert_eq!(st, 200, "{v}");
+        v["cle"].as_str().unwrap().to_owned()
+    }
+
+    async fn open(&self, key: &str) -> Result<ruche_api::SessionStream, (u16, Value)> {
+        let body = json!({ "tracer": true, "cle": key });
+        self.s.alice.session(SESSION, &body).await.unwrap()
+    }
+
+    fn log(&self, action: &str) -> Vec<Value> {
+        let l = self.s.log().into_iter();
+        l.filter(|e| e["action"] == action).collect()
+    }
+}
+
+/// Prochaine trame, ou `None` si rien n'arrive en 300 ms.
+async fn next(
+    io: &mut ruche_api::SessionStream,
+    d: &mut ruche_debug::trame::Decodeur,
+) -> Option<ruche_debug::trame::Trame> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 1024];
+    loop {
+        if let Some(t) = d.suivante().unwrap() {
+            return Some(t);
+        }
+        let read = tokio::time::timeout(Duration::from_millis(300), io.read(&mut buf));
+        match read.await {
+            Ok(Ok(n)) if n > 0 => d.push(&buf[..n]),
+            _ => return None,
+        }
+    }
+}
+
+async fn send(io: &mut ruche_api::SessionStream, t: ruche_debug::trame::Trame) {
+    use tokio::io::AsyncWriteExt;
+    io.write_all(&ruche_debug::trame::encode(&t)).await.unwrap();
+    io.flush().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn line_committed_before_forwarded() {
+    use ruche_debug::trame::{Decodeur, Trame};
+    let t = Traced::new().await;
+    let mut io = t.open(&t.key().await).await.unwrap();
+    let mut d = Decodeur::default();
+    t.held.store(1, SeqCst);
+    send(&mut io, Trame::Ligne("strace -p 2".into())).await;
+    assert_eq!(next(&mut io, &mut d).await, None, "transmise avant l'audit");
+    t.held.store(0, SeqCst);
+    // La session de test répète ce qu'elle reçoit.
+    let got = next(&mut io, &mut d).await;
+    assert_eq!(got, Some(Trame::Donnees(b"strace -p 2\n".to_vec())));
+    let l = &t.log("trace-ligne")[0]["details"];
+    assert_eq!(l["ligne"], "strace -p 2");
+    assert_eq!(
+        l["session"],
+        t.log("trace-ouverture")[0]["details"]["session"]
+    );
+    // Seulement ce qui est tapé, jamais ce qui s'affiche.
+    assert_eq!(t.log("trace-ligne").len(), 1);
+
+    // Un programme n'a son accord qu'une fois inscrit.
+    let temoin = t.s.env.debugger.1.lock().unwrap()[0].trace.clone().unwrap();
+    let p = ruche_debug::programme::Programme {
+        path: "/usr/bin/strace".into(),
+        args: vec!["strace".into(), "-p".into(), "2".into()],
+        truncated: true,
+    };
+    assert!(temoin.voit(p.clone()).await);
+    let l = &t.log("trace-programme")[0]["details"];
+    assert_eq!(l["programme"], "/usr/bin/strace");
+    assert_eq!(l["arguments"], json!(["strace", "-p", "2"]));
+    assert_eq!(l["coupe"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_failure_closes_session() {
+    use ruche_debug::trame::{Decodeur, Trame};
+    let t = Traced::new().await;
+    for by_line in [true, false] {
+        t.held.store(0, SeqCst);
+        let mut io = t.open(&t.key().await).await.unwrap();
+        let mut d = Decodeur::default();
+        t.held.store(2, SeqCst);
+        if by_line {
+            send(&mut io, Trame::Ligne("ls".into())).await;
+        } else {
+            let temoin = t.s.env.debugger.1.lock().unwrap()[1].trace.clone().unwrap();
+            assert!(!temoin.voit(Default::default()).await, "refusé");
+        }
+        let end = next(&mut io, &mut d).await;
+        assert!(
+            matches!(&end, Some(Trame::Cloture { raison, .. }) if raison.contains("audit")),
+            "{end:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_keys_and_control_characters_close_tracing() {
+    use ruche_debug::trame::{Decodeur, Trame};
+    let t = Traced::new().await;
+    for bad in [
+        Trame::Donnees(b"ls\n".to_vec()),
+        Trame::Ligne("ls\nrm".into()),
+        Trame::Ligne("/bi\t".into()),
+        Trame::Ligne("a".repeat(4001)),
+    ] {
+        let mut io = t.open(&t.key().await).await.unwrap();
+        send(&mut io, bad).await;
+        let end = next(&mut io, &mut Decodeur::default()).await;
+        assert!(matches!(end, Some(Trame::Cloture { .. })), "{end:?}");
+    }
+    assert!(t.log("trace-ligne").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_entry_complete() {
+    let t = Traced::new().await;
+    let key = t.key().await;
+    let _io = t.open(&key).await.unwrap();
+    let e = &t.log("trace-ouverture")[0];
+    assert_eq!(e["actor"], "alice");
+    let d = &e["details"];
+    assert_eq!(d["personne"], "alice");
+    assert_eq!(d["uid"], 1001);
+    assert_eq!(d["mfa"], "totp");
+    assert_eq!(d["droit"], json!({ "par": "bob", "le": 1_700_000_000 }));
+    assert_eq!(d["instance"], "web-1");
+    assert!(d["image"].as_str().unwrap().ends_with(PIN));
+    assert!(d["outils"][0].as_str().unwrap().contains("traceurs"));
+    assert_eq!(d["cle"], t.log("debug-cle")[0]["details"]["cle"]);
+    assert!(d["exposes"]["jeton"].as_u64().unwrap() > 0);
+    assert!(!e.to_string().contains(&key));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_session_same_instance_refused() {
+    let t = Traced::new().await;
+    let io = t.open(&t.key().await).await.unwrap();
+    let second = t.key().await;
+    let (st, v) = t.open(&second).await.unwrap_err();
+    assert_eq!((st, v["code"].as_str()), (409, Some("R1022")), "{v}");
+    drop(io);
+    // Le refus n'a pas consommé la clé.
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if !t.log("trace-fin").is_empty() {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(t.open(&second).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_tracing_without_a_fresh_key() {
+    let t = Traced::new().await;
+    for key in ["", "RUCHET1.faux.faux"] {
+        let (st, v) = t.open(key).await.unwrap_err();
+        assert_eq!((st, v["code"].as_str()), (403, Some("R1023")), "{v}");
+    }
+    let key = t.key().await;
+    drop(t.open(&key).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, v) = t.open(&key).await.unwrap_err();
+    assert_eq!(v["code"], "R1023", "usage unique : {v}");
+    assert_eq!(t.log("trace-ouverture").len(), 4, "refus inscrits");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_closes_after_15_minutes() {
+    let t = Traced::new().await;
+    let key = t.key().await;
+    t.s.env.clock.fetch_add(14 * 60, SeqCst);
+    let io = t.open(&key).await.unwrap();
+    let left = t.s.env.debugger.1.lock().unwrap()[0].ttl;
+    assert_eq!(left.as_secs(), 60, "la session finit avec la clé");
+    let old = t.key().await;
+    t.s.env.clock.fetch_add(15 * 60, SeqCst);
+    drop(io);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, v) = t.open(&old).await.unwrap_err();
+    assert_eq!(v["code"], "R1023", "{v}");
+    assert!(v["erreur"].as_str().unwrap().contains("expirée"), "{v}");
 }

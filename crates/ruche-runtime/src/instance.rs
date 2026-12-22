@@ -295,7 +295,20 @@ impl Runtime {
         Some(Join {
             pid,
             cgroup: self.cgroup(id).dir().to_path_buf(),
+            watch: false,
         })
+    }
+
+    /// Envoie un signal à tous les processus d'une instance.
+    pub fn signal(&self, id: &str, signal: rustix::process::Signal) {
+        for pid in self.pids(id) {
+            let pid = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw);
+            if let Some(pid) = pid {
+                let _ = rustix::process::kill_process(pid, signal);
+            }
+        }
     }
 
     /// Code écrit par l'init à la fin de son programme.

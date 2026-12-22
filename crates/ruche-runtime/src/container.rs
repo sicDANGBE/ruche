@@ -373,7 +373,7 @@ fn init(
     if let Err(e) = prepare(spec, &secret.fichiers, &log) {
         die(&report, &e);
     }
-    let tty = match channel.map(|c| open_tty(&c)).transpose() {
+    let tty = match channel.as_ref().map(open_tty).transpose() {
         Ok(t) => t,
         Err(e) => die(&report, &e),
     };
@@ -397,7 +397,13 @@ fn init(
             let _ = nix::sys::signal::sigprocmask(SigmaskHow::SIG_UNBLOCK, Some(&set), None);
             let r = match &tty {
                 // Le noyau refuse `ptrace` à un traceur sous Landlock.
-                Some(t) if spec.join.is_some() => take_tty(t),
+                Some(t) if spec.join.is_some() => take_tty(t).and_then(|()| {
+                    let watch = spec.join.as_ref().is_some_and(|j| j.watch);
+                    match channel.filter(|_| watch) {
+                        Some(c) => submit_execs(&c),
+                        None => Ok(()),
+                    }
+                }),
                 Some(t) => {
                     take_tty(t).and_then(|()| crate::landlock::restrict(&session_writable(), &log))
                 }
@@ -428,6 +434,14 @@ fn init(
     // Seule la session tient le terminal : il se ferme avec elle.
     drop(tty);
     supervise(child, &set, exit_file)
+}
+
+/// À partir d'ici, tout `exec`, à commencer par celui de la session, attend
+/// l'accord du démon.
+fn submit_execs(channel: &OwnedFd) -> Res<()> {
+    let what = || "surveillance des programmes".to_string();
+    let listener = ctx(crate::execwatch::install(), what)?;
+    ctx(crate::debug::send_fd(channel, listener.as_fd()), what)
 }
 
 /// Ouvre un terminal dans le `devpts` du conteneur, envoie le côté maître au

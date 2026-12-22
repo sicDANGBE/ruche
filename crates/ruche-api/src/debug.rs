@@ -186,6 +186,11 @@ impl TraceKeys {
         self.registry().issued(c, (self.clock)());
     }
 
+    /// Heure qui fait foi pour les clés.
+    pub(crate) fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
     /// Vérifie et consomme une clé pour ouvrir une session sur `instance`.
     pub fn redeem(
         &self,
@@ -274,8 +279,14 @@ pub(crate) fn pick(
     })
 }
 
+/// Qui a donné un droit, et quand.
+pub(crate) fn grant_json(g: &Grant) -> Value {
+    let le = g.at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    json!({ "par": g.by, "le": le })
+}
+
 /// Accord de traçage : celui du service et celui de l'instance en marche.
-fn traceable(svc: &ServiceSpec, r: &Running) -> Result<(), Refusal> {
+pub(crate) fn traceable(svc: &ServiceSpec, r: &Running) -> Result<(), Refusal> {
     let msg = if !svc.trace {
         format!("le service `{}` n'autorise pas le traçage", svc.name)
     } else if !r.trace {
@@ -359,14 +370,10 @@ async fn request_key(
         .sign(person, &svc, &instance.id, grant)
         .await
         .map_err(failed)?;
-    let le = grant
-        .at
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
     let details = json!({
         "instance": instance.id,
         "mfa": "totp",
-        "droit": { "par": grant.by, "le": le },
+        "droit": grant_json(grant),
         "cle": cle::fingerprint(&text),
         "expire": claims.expires,
     });

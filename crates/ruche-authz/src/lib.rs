@@ -63,6 +63,8 @@ pub struct Identity {
     pub person: Option<Name>,
     /// Droits de débogage.
     pub grants: Vec<Grant>,
+    /// Compte Unix d'où vient la demande.
+    pub uid: Option<u32>,
 }
 
 /// Action demandée.

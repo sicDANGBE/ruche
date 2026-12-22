@@ -17,7 +17,8 @@ use ruche_net::ProjectNet;
 use ruche_net::link;
 use ruche_reconcile::{Driver, RuntimeState, instance_prefix, service_prefix};
 use ruche_runtime::spec::{
-    BindMount, Confidentiel, ContainerConfig, ContainerSpec, UidRange, VolumeMount, build_spec,
+    BindMount, Confidentiel, ContainerConfig, ContainerSpec, Join, UidRange, VolumeMount,
+    build_spec,
 };
 use ruche_runtime::{InstanceStatus, Runtime, rootfs, volume};
 use ruche_state::{Command, StateNode};
@@ -247,6 +248,40 @@ impl RuntimeDriver {
     /// Vrai tant que l'instance tourne.
     pub fn alive(&self, id: &str) -> bool {
         matches!(self.0.rt.status(id), InstanceStatus::Running(_))
+    }
+
+    /// Plage d'uid d'une instance.
+    pub fn range(&self, id: &str) -> Result<UidRange, String> {
+        let spec = self.0.rt.spec(id);
+        spec.map(|s| s.uid_range)
+            .ok_or_else(|| err("R1003", format!("instance `{id}` illisible")))
+    }
+
+    /// De quoi rejoindre une instance en marche.
+    pub fn join(&self, id: &str) -> Option<Join> {
+        self.0.rt.join(id)
+    }
+
+    /// Un fil au moins de l'instance est tenu par un traceur.
+    pub fn traced(&self, id: &str) -> bool {
+        let held = |pid: u32| {
+            let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+            tasks.into_iter().flatten().flatten().any(|t| {
+                let s = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+                ps::traced(&s)
+            })
+        };
+        self.0.rt.pids(id).into_iter().any(held)
+    }
+
+    /// Relance ce qu'un traçage aurait laissé arrêté.
+    pub fn resume(&self, id: &str) {
+        let stopped = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| ps::stopped(&s))
+        };
+        if self.0.rt.pids(id).into_iter().any(stopped) {
+            self.0.rt.signal(id, rustix::process::Signal::CONT);
+        }
     }
 
     /// Processus d'une instance.

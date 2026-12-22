@@ -12,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ruche_debug::programme::Temoin;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags,
@@ -19,6 +20,7 @@ use rustix::net::{
 use rustix::termios::Winsize;
 use tokio::io::unix::AsyncFd;
 
+use crate::execwatch::ExecWatch;
 use crate::garde::Garde;
 use crate::instance::{InstanceStatus, Runtime};
 use crate::spec::{
@@ -88,6 +90,14 @@ impl Console {
             ws_ypixel: 0,
         };
         Ok(rustix::termios::tcsetwinsize(&self.master, size)?)
+    }
+
+    /// Le terminal ne répète plus ce qu'on y tape.
+    pub fn echo_off(&self) -> std::io::Result<()> {
+        use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+        let mut t = tcgetattr(&self.master)?;
+        t.local_modes.remove(LocalModes::ECHO);
+        Ok(tcsetattr(&self.master, OptionalActions::Now, &t)?)
     }
 }
 
@@ -229,13 +239,17 @@ impl DebugRuntime {
     }
 
     /// Ouvre la session ; en cas d'échec, il n'en reste rien.
+    ///
+    /// Avec un témoin, chaque programme de la session, à commencer par le
+    /// sien, lui est soumis avant de partir.
     pub async fn open(
         &self,
         spec: DebugSpec,
         secret: Confidentiel,
+        temoin: Option<Temoin>,
     ) -> Result<Console, RuntimeError> {
         let id = spec.base.id.clone();
-        let r = self.open_inner(spec, secret).await;
+        let r = self.open_inner(spec, secret, temoin).await;
         if r.is_err() {
             let _ = self.close(&id).await;
         }
@@ -244,9 +258,13 @@ impl DebugRuntime {
 
     async fn open_inner(
         &self,
-        spec: DebugSpec,
+        mut spec: DebugSpec,
         secret: Confidentiel,
+        temoin: Option<Temoin>,
     ) -> Result<Console, RuntimeError> {
+        if let Some(j) = &mut spec.base.join {
+            j.watch = temoin.is_some();
+        }
         let id = &spec.base.id;
         let cgroup = self.0.cgroup(id);
         // La garde d'abord : à aucun moment une session ne tourne sans elle.
@@ -254,16 +272,39 @@ impl DebugRuntime {
         let io = |e| RuntimeError::io("canal du terminal", e);
         let (ours, peer) = std::os::unix::net::UnixStream::pair().map_err(io)?;
         ours.set_nonblocking(true).map_err(io)?;
+        let reader = ours.try_clone().map_err(io)?;
+        let reader = tokio::net::UnixStream::from_std(reader).map_err(io)?;
         let mut channel = tokio::net::UnixStream::from_std(ours).map_err(io)?;
-        let pid = self
+        let create = self
             .0
-            .create_session(&spec.base, secret, &mut channel, peer)
-            .await?;
-        let master = tokio::time::timeout(TTY_TIMEOUT, recv_fd(&channel))
-            .await
-            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
-            .map_err(io)?;
+            .create_session(&spec.base, secret, &mut channel, peer);
+        // Le premier programme est déjà soumis au témoin : il faut lui
+        // répondre pour que le lancement finisse.
+        let receive = async {
+            let master = recv_fd(&reader).await?;
+            if let Some(t) = temoin {
+                let watch = ExecWatch::new(recv_fd(&reader).await?)?;
+                tokio::spawn(watch.serve(t));
+            }
+            std::io::Result::Ok(master)
+        };
+        tokio::pin!(create, receive);
+        let (pid, master) = tokio::select! {
+            // Lancé, ou en échec : dans ce cas le canal n'apporte plus rien.
+            pid = &mut create => {
+                let pid = pid?;
+                let master = tokio::time::timeout(TTY_TIMEOUT, receive).await;
+                (pid, master.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())))
+            }
+            master = &mut receive => (create.await?, master),
+        };
+        let master = master.map_err(io)?;
         Ok(Console { master, pid, garde })
+    }
+
+    /// Envoie un signal à tous les processus d'une session.
+    pub fn signal(&self, id: &str, signal: rustix::process::Signal) {
+        self.0.signal(id, signal);
     }
 
     /// Dossier d'un conteneur, où préparer la copie d'un service.

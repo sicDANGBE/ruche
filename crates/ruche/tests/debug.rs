@@ -33,6 +33,8 @@ fn toml(kind: &str, ns: &str, name: &str, more: &str) -> String {
 
 async fn site() -> Site {
     assert!(std::env::var_os("RUCHE_IT").is_some());
+    // Le groupe qui ouvre la socket aux personnes.
+    ok(Command::new("groupadd").args(["-f", "ruche"]));
     let reg = TestRegistry::start().await;
     let image = probe_image_cmd(&reg, "1000", "web", &["http-quit", "8080"]);
     let tools = probe_image_cmd(&reg, "", "outils", &["shell"]);
@@ -552,4 +554,220 @@ async fn copy_works_when_service_is_down() {
     assert_ne!(code, Some(0));
     assert!(out.contains("la copie s'est arrêtée (code 2)"), "{out}");
     s.clean();
+}
+
+/// Compte Unix 1001, avec le droit de tracer et un second facteur.
+struct Alice {
+    secret: Vec<u8>,
+    last: std::cell::Cell<u64>,
+}
+
+fn now() -> u64 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    t.unwrap().as_secs()
+}
+
+impl Alice {
+    fn command(s: &Site, args: &[&str]) -> Command {
+        let mut c = Command::new("setpriv");
+        c.args(["--reuid", "1001", "--regid", "ruche", "--clear-groups"])
+            .arg(bin())
+            .arg("--socket")
+            .arg(&s.d.socket)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    /// Autorise le traçage de `web`, installe les outils et enrôle alice.
+    fn enrolled(s: &mut Site) -> Alice {
+        use std::io::{BufRead, Read};
+        let objs = s._fs.mnt.path().join("objs");
+        let read = |f: &str| std::fs::read_to_string(objs.join(f)).unwrap();
+        let tools = tools_image(
+            &s._reg,
+            "traceurs",
+            &["/usr/bin/strace", "/usr/bin/timeout", "/usr/bin/kill"],
+        );
+        let web = read("g.toml").replace("[image]", "trace = \"autorise\"\n[image]");
+        let droit = "personne = \"alice\"\ndroits = [\"debug-tracer\"]\n";
+        let files = [
+            (
+                "a.toml",
+                toml("personne", "plateforme", "alice", "uid = 1001\n"),
+            ),
+            ("b.toml", toml("droit", "maison/site", "alice-trace", droit)),
+            (
+                "c.toml",
+                read("c.toml") + &format!("outils_trace = \"{tools}\"\n"),
+            ),
+            ("g.toml", web),
+        ];
+        apply(&s.d.socket, &s._fs.mnt.path().join("trace"), &files);
+        // Une instance neuve remplace celle lancée sans accord.
+        let start = Instant::now();
+        s.id = loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(90),
+                "{}",
+                log_of(&s.data)
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            if let [(id, addr)] = instances(&s.data).as_slice()
+                && *id != s.id
+                && get(*addr, "/").is_some()
+            {
+                break id.clone();
+            }
+        };
+        let out = ruche(&s.d.socket, &["mfa", "inviter", "alice"]);
+        let mut c = Self::command(s, &["mfa", "enroler"]).spawn().unwrap();
+        let mut stdin = c.stdin.take().unwrap();
+        stdin.write_all(&out.stdout).unwrap();
+        let mut shown = std::io::BufReader::new(c.stdout.take().unwrap());
+        let secret = shown
+            .by_ref()
+            .lines()
+            .find_map(|l| Some(l.ok()?.split_once("secret  : ")?.1.to_owned()))
+            .expect("secret affiché");
+        let secret = data_encoding::BASE32_NOPAD
+            .decode(secret.as_bytes())
+            .unwrap();
+        let a = Alice {
+            secret,
+            last: std::cell::Cell::new(0),
+        };
+        writeln!(stdin, "{}", a.code()).unwrap();
+        assert!(c.wait().unwrap().success());
+        a
+    }
+
+    /// Un code neuf : chaque pas de 30 s ne sert qu'une fois.
+    fn code(&self) -> String {
+        while now() / 30 < self.last.get() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let step = (now() / 30).max(self.last.get() + 1);
+        self.last.set(step);
+        format!("{:06}", ruche_debug::totp::totp(&self.secret, step * 30))
+    }
+
+    fn trace(&self, s: &Site, lines: &str) -> Child {
+        let mut c = Self::command(s, &["debug", "web", "-n", "maison/site", "--tracer"])
+            .spawn()
+            .unwrap();
+        let stdin = c.stdin.as_mut().unwrap();
+        write!(stdin, "{}\n{lines}", self.code()).unwrap();
+        c
+    }
+}
+
+fn output(c: Child) -> (Option<i32>, String) {
+    let o = c.wait_with_output().unwrap();
+    let t = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+    println!("--- {:?}\n{t}", o.status);
+    (o.status.code(), t.into_owned())
+}
+
+/// État du programme de l'application et pid de son traceur.
+fn state_of(id: &str) -> (String, String) {
+    let pid = pid_of(id).lines().nth(1).unwrap().to_owned();
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let field = |k: &str| {
+        let l = s.lines().find_map(|l| l.strip_prefix(k)).unwrap();
+        l.trim().to_owned()
+    };
+    (field("State:"), field("TracerPid:"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn real_instance_traced_with_key() {
+    let mut s = site().await;
+    let alice = Alice::enrolled(&mut s);
+    let app = instances(&s.data)[0].1;
+    let before = pid_of(&s.id);
+    let strace = "exec /usr/bin/timeout --foreground -s INT 5 /usr/bin/strace -f -p 2";
+    let (code, out) = output(alice.trace(&s, &format!("uid\n{strace}\nquit 3\n")));
+    assert_eq!(code, Some(3));
+    assert!(out.contains("65534"));
+    assert!(out.contains("Process 2 attached") && out.contains("accept4("));
+    assert!(out.contains("secrets deviennent visibles"));
+    assert_eq!(out.matches(strace).count(), 0, "pas d'écho en double");
+    s.clean();
+
+    // Tout est inscrit, dans l'ordre, et jamais ce qui s'affiche.
+    let log = std::fs::read_to_string(s.data.join("audit.log")).unwrap();
+    assert!(!log.contains("accept4") && !log.contains(SECRET));
+    let all: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["action"].as_str().unwrap().starts_with("trace-"))
+        .collect();
+    let brief: Vec<String> = all
+        .iter()
+        .map(|e| {
+            assert_eq!(e["actor"], "alice");
+            let d = &e["details"];
+            let what = d["ligne"].as_str().or(d["programme"].as_str());
+            format!("{} {}", e["action"].as_str().unwrap(), what.unwrap_or(""))
+        })
+        .collect();
+    println!("{brief:#?}");
+    let at = |what: String| {
+        brief
+            .iter()
+            .position(|b| *b == what)
+            .unwrap_or_else(|| panic!("{what} absent"))
+    };
+    assert_eq!(at("trace-ouverture ".into()), 0);
+    assert!(at(format!("trace-ligne {strace}")) < at("trace-programme /usr/bin/strace".into()));
+    assert!(brief.contains(&"trace-programme /usr/bin/timeout".into()));
+    assert_eq!(at("trace-fin ".into()), brief.len() - 1);
+    assert_eq!(all[0]["details"]["uid"], 1001);
+    assert_eq!(all.last().unwrap()["details"]["code"], 3);
+
+    // Le poste disparaît en plein strace : l'application est lâchée, vivante.
+    let mut c = alice.trace(&s, "exec /usr/bin/strace -f -p 2\n");
+    let start = Instant::now();
+    while state_of(&s.id).1 == "0" {
+        assert!(start.elapsed() < Duration::from_secs(40), "jamais attaché");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    c.kill().unwrap();
+    c.wait().unwrap();
+    s.clean();
+    let (state, tracer) = state_of(&s.id);
+    assert!(tracer == "0" && !state.starts_with(['T', 't']), "{state}");
+    assert_eq!(pid_of(&s.id), before, "même instance");
+    assert_eq!(get(app, "/").unwrap().0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn long_pause_replaces_instance_and_closes_session() {
+    let mut s = site().await;
+    let alice = Alice::enrolled(&mut s);
+    // Le traceur fige l'application : sa sonde échoue, Ruche la remplace.
+    let c = alice.trace(&s, "exec /usr/bin/kill -STOP 2\nsleep 200\n");
+    let (code, out) = output(c);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("l'instance déboguée s'est arrêtée"), "{out}");
+    println!("{}", log_of(&s.data));
+    s.clean();
+    let fin = &s.audit("trace-fin")[0]["details"];
+    assert_eq!(fin["raison"], "l'instance déboguée s'est arrêtée");
+    let start = Instant::now();
+    loop {
+        if let [(id, addr)] = instances(&s.data).as_slice()
+            && *id != s.id
+            && get(*addr, "/").is_some()
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(300));
+    }
 }

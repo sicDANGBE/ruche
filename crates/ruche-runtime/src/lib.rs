@@ -10,6 +10,7 @@ mod cgroup;
 mod container;
 pub mod debug;
 mod error;
+pub mod execwatch;
 mod garde;
 mod instance;
 mod landlock;

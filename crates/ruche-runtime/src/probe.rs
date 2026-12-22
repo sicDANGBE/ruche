@@ -125,6 +125,17 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             let rest: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
             probe_main(&rest)
         }
+        #[cfg(target_arch = "x86_64")]
+        ["int80"] => {
+            let mut r: i32 = 20; // getpid, numérotation i386
+            // SAFETY: appel sans pointeur ; seul `eax` change.
+            #[allow(unsafe_code)]
+            unsafe {
+                std::arch::asm!("int 0x80", inout("eax") r);
+            }
+            println!("{r}");
+            ExitCode::SUCCESS
+        }
         ["taille"] => match rustix::termios::tcgetwinsize(std::io::stdin()) {
             Ok(w) => {
                 println!("{} {}", w.ws_row, w.ws_col);
@@ -138,7 +149,7 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | fetch HÔTE PORT CHEMIN | ip VERS | tunnel PROXY CIBLE | pids | kill PID | env NOM | caps | ptrace PID | landlock ACTION… | taille | exec CHEMIN [ARG…]"
+                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | fetch HÔTE PORT CHEMIN | ip VERS | tunnel PROXY CIBLE | pids | kill PID | env NOM | caps | ptrace PID | landlock ACTION… | int80 | taille | exec CHEMIN [ARG…]"
             );
             ExitCode::from(2)
         }

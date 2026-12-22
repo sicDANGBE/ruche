@@ -20,6 +20,7 @@ use ruche_reconcile::{SecretError, Secrets};
 use ruche_runtime::Garde;
 use ruche_runtime::debug::{Console, DebugRuntime, EndReason, Terminal};
 use ruche_runtime::spec::{ContainerConfig, SECRETS_DIR, UidRange};
+use rustix::process::Signal;
 use tokio::sync::mpsc;
 
 use crate::capture;
@@ -139,7 +140,11 @@ impl NodeDebugger {
             env.push(("TERM".into(), "xterm".into()));
         }
         let (image, layers) = self.driver.debug_tools(ns, &s.tools).await?;
-        let range = self.driver.session_range(&s.id).await?;
+        let range = match s.trace {
+            // Le traceur entre dans l'espace d'utilisateurs de l'instance.
+            Some(_) => self.driver.range(&s.instance)?,
+            None => self.driver.session_range(&s.id).await?,
+        };
         let mut copy = None;
         let mut target = match s.copy {
             Some(_) => None,
@@ -151,10 +156,6 @@ impl NodeDebugger {
                 let (t, garde) = self.copy(s, replaced, range, (&netns, &twin)).await?;
                 target = Some(t);
                 copy = Some(garde);
-                // Un traceur n'écrit que dans `/tmp`.
-                if !env.iter().any(|(k, _)| k == "HOME") {
-                    env.push(("HOME".into(), "/tmp".into()));
-                }
             }
             if let Some(t) = &mut target {
                 t.netns = netns;
@@ -173,6 +174,11 @@ impl NodeDebugger {
                     env.push((k.into(), v.clone()));
                 }
             }
+        }
+        let tracer = s.copy.is_some() || s.trace.is_some();
+        // Un traceur n'écrit que dans `/tmp`.
+        if tracer && !env.iter().any(|(k, _)| k == "HOME") {
+            env.push(("HOME".into(), "/tmp".into()));
         }
         let target = target.ok_or("une copie demande un réseau jumeau")?;
         // La garde ne sert que si le démon n'a pas fermé lui-même.
@@ -199,13 +205,17 @@ impl NodeDebugger {
         })
         .await
         .map_err(|e| e.to_string())??;
-        if copy.is_some() {
+        if s.copy.is_some() {
             let Some(join) = self.rt.join(&s.instance) else {
                 return Err(self.copy_end(&s.instance));
             };
             spec.trace(join);
         }
-        let console = match self.rt.open(spec, secret).await {
+        if s.trace.is_some() {
+            spec.trace(self.driver.join(&s.instance).ok_or(STOPPED)?);
+            whole_lines(&mut spec.base.args);
+        }
+        let console = match self.rt.open(spec, secret, s.trace.clone()).await {
             Ok(c) => c,
             Err(_) if s.copy.is_some() && !self.alive(s) => {
                 return Err(self.copy_end(&s.instance));
@@ -213,6 +223,10 @@ impl NodeDebugger {
             Err(e) => return Err(text(e)),
         };
         let term = Terminal::new(&console).map_err(|e| e.to_string())?;
+        if s.trace.is_some() {
+            // La ligne est déjà à l'écran du poste, qui l'a saisie.
+            let _ = console.echo_off();
+        }
         Ok(Opened {
             console,
             term,
@@ -238,13 +252,33 @@ impl NodeDebugger {
         end
     }
 
+    /// Laisse les outils lâcher l'instance : tués net, ils y laisseraient
+    /// leurs points d'arrêt.
+    async fn detach(&self, s: &SessionSpec) {
+        for signal in [Signal::INT, Signal::TERM] {
+            self.rt.signal(&s.id, signal);
+            for _ in 0..DETACH_TRIES {
+                if !self.driver.traced(&s.instance) {
+                    return;
+                }
+                tokio::time::sleep(DETACH / DETACH_TRIES / 2).await;
+            }
+        }
+    }
+
     async fn close(&self, s: &SessionSpec) {
+        if s.trace.is_some() {
+            self.detach(s).await;
+        }
         // La session d'abord : elle regarde la racine de la copie.
         for id in [Some(&s.id), s.copy.as_ref().map(|_| &s.instance)] {
             let Some(id) = id else { continue };
             if let Err(e) = self.rt.close(id).await {
                 eprintln!("ruche : fermeture de {id} : {}", text(e));
             }
+        }
+        if s.trace.is_some() {
+            self.driver.resume(&s.instance);
         }
         self.driver.release_session(&s.id).await;
     }
@@ -265,6 +299,15 @@ impl NodeDebugger {
         output: mpsc::Sender<Trame>,
     ) {
         let Opened { console, term, .. } = &opened;
+        if s.trace.is_some() {
+            let avis = format!(
+                "traçage de `{}` : ses secrets deviennent visibles ici. Chaque ligne et chaque \
+                 programme sont inscrits à l'audit. Une pause de plus de 30 s peut faire \
+                 remplacer l'instance.",
+                s.instance
+            );
+            let _ = output.send(Trame::Avis(avis)).await;
+        }
         let stopped = async {
             while self.alive(&s) {
                 tokio::time::sleep(WATCH).await;
@@ -332,6 +375,20 @@ struct Opened {
 }
 
 const STOPPED: &str = "l'instance déboguée s'est arrêtée";
+/// Temps laissé aux outils pour lâcher l'instance.
+const DETACH: Duration = Duration::from_secs(5);
+const DETACH_TRIES: u32 = 25;
+
+/// Une ligne part entière, déjà inscrite : l'éditeur de ligne de bash la
+/// réafficherait et la changerait.
+fn whole_lines(args: &mut Vec<String>) {
+    let bash = args
+        .first()
+        .is_some_and(|a| Path::new(a).file_name().is_some_and(|n| n == "bash"));
+    if bash {
+        args.insert(1, "--noediting".into());
+    }
+}
 
 /// `MemAvailable` de `/proc/meminfo`, en octets.
 fn available(meminfo: &str) -> Option<u64> {
@@ -451,6 +508,17 @@ impl Debugger for NodeDebugger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_reads_whole_lines() {
+        let run = |a: &[&str]| {
+            let mut v: Vec<String> = a.iter().map(|s| (*s).to_owned()).collect();
+            whole_lines(&mut v);
+            v.join(" ")
+        };
+        assert_eq!(run(&["/bin/bash", "-l"]), "/bin/bash --noediting -l");
+        assert_eq!(run(&["/bin/sh"]), "/bin/sh");
+    }
 
     #[test]
     fn reads_available_memory() {

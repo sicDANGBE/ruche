@@ -67,6 +67,16 @@ pub fn catches(status: &str, n: u32) -> bool {
         .is_some_and(|m| (1..=64).contains(&n) && m >> (n - 1) & 1 == 1)
 }
 
+/// Vrai si un traceur tient ce fil, d'après son `status`.
+pub fn traced(status: &str) -> bool {
+    field(status, "TracerPid").is_some_and(|p| p != "0")
+}
+
+/// Vrai si le processus est arrêté par un signal, d'après son `status`.
+pub fn stopped(status: &str) -> bool {
+    field(status, "State").is_some_and(|s| s.starts_with('T'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +108,14 @@ mod tests {
                 .contains("mot-de-passe")
         );
         assert_eq!(read(d.path(), 43, 0), None);
+    }
+
+    #[test]
+    fn traced_and_stopped() {
+        assert!(traced("TracerPid:\t812\n") && !traced("TracerPid:\t0\n"));
+        assert!(!traced(STATUS) && !stopped(STATUS));
+        assert!(stopped("State:\tT (stopped)\n"));
+        assert!(!stopped("State:\tt (tracing stop)\n"));
     }
 
     #[test]

@@ -238,6 +238,9 @@ pub struct Join {
     pub pid: u32,
     /// Son cgroup : preuve que ce pid est encore le sien.
     pub cgroup: PathBuf,
+    /// Suspendre chaque programme lancé jusqu'à l'accord du démon.
+    #[serde(default)]
+    pub watch: bool,
 }
 
 impl ContainerSpec {

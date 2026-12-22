@@ -27,6 +27,7 @@ pub fn identity(store: &Store, uid: u32, own_uid: u32) -> Identity {
             .as_ref()
             .map_or_else(|| format!("uid:{uid}"), ToString::to_string),
         person: person.clone(),
+        uid: Some(uid),
         ..Identity::default()
     };
     if uid == 0 || uid == own_uid {

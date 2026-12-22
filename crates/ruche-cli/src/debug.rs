@@ -8,7 +8,7 @@ use ruche_api::{ApiClient, SessionStream};
 use ruche_debug::trame::{Decodeur, Trame, encode};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::fail;
@@ -100,6 +100,11 @@ pub struct DebugArgs {
     /// place des vrais et des volumes vides : `strace` et `gdb` y sont permis.
     #[arg(long, conflicts_with_all = ["instance", "net", "capture"])]
     pub copie: bool,
+    /// Trace l'instance réelle. Demande le droit `debug-tracer`, l'accord du
+    /// service (`trace = "autorise"`) et votre second facteur. Chaque ligne
+    /// tapée et chaque programme lancé sont inscrits à l'audit.
+    #[arg(long, conflicts_with_all = ["copie", "net", "sortie_paquets", "capture"])]
+    pub tracer: bool,
     /// Capture le trafic de l'instance au lieu d'ouvrir un terminal : en-têtes
     /// seulement, au format pcap (1m par défaut).
     #[arg(long, conflicts_with_all = ["outils", "env", "secrets", "net", "sortie_paquets"])]
@@ -332,6 +337,27 @@ async fn capture(api: &ApiClient, a: &DebugArgs) -> ExitCode {
     }
 }
 
+/// Lit des lignes entières, dans un fil à part.
+fn lines() -> mpsc::Receiver<Trame> {
+    let (tx, rx) = mpsc::channel(16);
+    std::thread::spawn(move || {
+        for l in std::io::stdin().lines() {
+            let Ok(l) = l else { break };
+            if tx.blocking_send(Trame::Ligne(whole_line(&l))).is_err() {
+                return;
+            }
+        }
+        let _ = tx.blocking_send(Trame::Fin);
+    });
+    rx
+}
+
+/// Une tabulation ou une flèche changerait la ligne après son inscription.
+fn whole_line(l: &str) -> String {
+    let l = l.replace('\t', " ");
+    l.chars().filter(|c| !c.is_control()).collect()
+}
+
 async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {
     let env: Map<String, Value> = a.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
     let mut body = json!({ "outils": a.outils, "env": env, "secrets": a.secrets });
@@ -351,6 +377,22 @@ async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {
             body[k] = json!(v);
         }
     }
+    if a.tracer {
+        let code = crate::mfa::read_hidden("Code affiché par l'application : ").await;
+        let mut ask = json!({ "code": code });
+        if let Some(i) = &a.instance {
+            ask["instance"] = json!(i);
+        }
+        let path = format!("/v1/debug/{}/{}/cle", a.namespace, a.service);
+        match call(api, "POST", &path, ask).await {
+            Ok(v) => {
+                body["tracer"] = json!(true);
+                body["cle"] = v["cle"].clone();
+                body["instance"] = v["instance"].clone();
+            }
+            Err((_, code)) => return code,
+        }
+    }
     let path = format!("/v1/debug/{}/{}/session", a.namespace, a.service);
     let io = match api.session(&path, &body).await {
         Ok(Ok(io)) => io,
@@ -358,15 +400,17 @@ async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {
         Err(e) => return fail(e),
     };
     let interactive = std::io::stdin().is_terminal();
-    if interactive {
+    if interactive && !a.tracer {
         eprintln!(
             "Session ouverte à côté de `{}`. L'application est sous /cible, en lecture seule ; \
              tout le reste disparaît à la fin.",
             a.service
         );
     }
-    let raw = interactive.then(Raw::enter).flatten();
-    let end = attach(io, interactive).await;
+    // En traçage, le poste saisit des lignes entières : il garde son terminal.
+    let raw = (interactive && !a.tracer).then(Raw::enter).flatten();
+    let keys = if a.tracer { lines() } else { typed() };
+    let end = attach(io, keys, raw.is_some(), a.tracer).await;
     drop(raw);
     match end {
         Ok((raison, code)) => {
@@ -377,13 +421,28 @@ async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {
     }
 }
 
+async fn pressed(int: &mut Option<Signal>) {
+    if let Some(s) = int
+        && s.recv().await.is_some()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 /// Relaie le terminal jusqu'à la clôture.
-async fn attach(io: SessionStream, interactive: bool) -> std::io::Result<(String, i32)> {
+async fn attach(
+    io: SessionStream,
+    mut keys: mpsc::Receiver<Trame>,
+    raw: bool,
+    lines: bool,
+) -> std::io::Result<(String, i32)> {
     let mut resized = signal(SignalKind::window_change())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut hup = signal(SignalKind::hangup())?;
+    // En traçage, Ctrl-C vise le programme de la session, pas ce poste.
+    let mut int = lines.then(|| signal(SignalKind::interrupt())).transpose()?;
     let (mut rx, mut tx) = tokio::io::split(io);
-    let mut keys = typed();
     let up = async move {
         if let Some(t) = size() {
             tx.write_all(&encode(&t)).await?;
@@ -391,6 +450,7 @@ async fn attach(io: SessionStream, interactive: bool) -> std::io::Result<(String
         loop {
             let t = tokio::select! {
                 k = keys.recv() => k,
+                () = pressed(&mut int) => Some(Trame::Interruption),
                 _ = resized.recv() => match size() {
                     Some(t) => Some(t),
                     None => continue,
@@ -414,7 +474,7 @@ async fn attach(io: SessionStream, interactive: bool) -> std::io::Result<(String
                         out.write_all(&o)?;
                         out.flush()?;
                     }
-                    Trame::Avis(a) => eprint!("ruche : {a}{}", eol(interactive)),
+                    Trame::Avis(a) => eprint!("ruche : {a}{}", eol(raw)),
                     Trame::Cloture { raison, code } => return Ok((raison, code)),
                     _ => {}
                 }

@@ -180,7 +180,7 @@ impl Env {
 
     async fn open(&self, id: &str) -> Term {
         let (spec, secret) = self.session(id, Duration::from_secs(120));
-        Term::new(self.dbg.open(spec, secret).await.unwrap())
+        Term::new(self.dbg.open(spec, secret, None).await.unwrap())
     }
 }
 
@@ -376,7 +376,7 @@ async fn ttl_enforced_by_guard() {
     let e = env().await;
     let (spec, secret) = e.session("s7", Duration::from_secs(3));
     let start = Instant::now();
-    let _c = e.dbg.open(spec, secret).await.unwrap();
+    let _c = e.dbg.open(spec, secret, None).await.unwrap();
     assert!(procs(SESSIONS, "s7") > 0);
     wait_for("échéance", Duration::from_secs(8), || {
         procs(SESSIONS, "s7") == 0
@@ -396,7 +396,7 @@ async fn faux_demon() {
     }
     let e = env().await;
     let (spec, secret) = e.session("s8", Duration::from_secs(300));
-    let _c = e.dbg.open(spec, secret).await.unwrap();
+    let _c = e.dbg.open(spec, secret, None).await.unwrap();
     println!("DOSSIER={}", e.tmp.path().display());
     tokio::time::sleep(Duration::from_secs(300)).await;
 }
@@ -444,7 +444,7 @@ async fn bad_tool_command_is_reported_and_cleaned() {
     let e = env().await;
     let (mut spec, secret) = e.session("s9", Duration::from_secs(60));
     spec.base.args = vec!["/absent".into()];
-    let err = e.dbg.open(spec, secret).await.unwrap_err();
+    let err = e.dbg.open(spec, secret, None).await.unwrap_err();
     assert!(err.to_string().contains("/absent"), "{err}");
     assert!(!e.tmp.path().join("debug/s9").exists());
     assert!(!Path::new(SESSIONS).join("s9").exists());
@@ -458,7 +458,7 @@ async fn tracer_joins_app_and_nothing_more() {
     let range = e.rt.spec("app").unwrap().uid_range;
     let (mut spec, secret) = e.session_in("s10", Duration::from_secs(60), range);
     spec.trace(e.rt.join("app").unwrap());
-    let t = Term::new(e.dbg.open(spec, secret).await.unwrap());
+    let t = Term::new(e.dbg.open(spec, secret, None).await.unwrap());
 
     assert_eq!(t.run("uid").0, "65534");
     // CAP_KILL (5) et CAP_SYS_PTRACE (19), rien d'autre.
@@ -494,6 +494,78 @@ async fn tracer_refuses_a_reused_pid() {
     let mut join = e.rt.join("app").unwrap();
     join.pid = 1;
     spec.trace(join);
-    let err = e.dbg.open(spec, secret).await.unwrap_err();
+    let err = e.dbg.open(spec, secret, None).await.unwrap_err();
     assert!(err.to_string().contains("n'est plus en marche"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn every_exec_waits_for_the_witness() {
+    use ruche_debug::programme::{Programme, Temoin};
+    let e = env().await;
+    let range = e.rt.spec("app").unwrap().uid_range;
+    let (mut spec, secret) = e.session_in("s12", Duration::from_secs(120), range);
+    spec.trace(e.rt.join("app").unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Programme, Instant)>::new()));
+    let log = seen.clone();
+    let temoin = Temoin::new(move |p| {
+        let log = log.clone();
+        Box::pin(async move {
+            // « get » refusé, « pids » lent ; un témoin en panne ne répond plus.
+            let action = p.args.get(2).cloned().unwrap_or_default();
+            if action == "pids" {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            log.lock().unwrap().push((p, Instant::now()));
+            assert_ne!(action, "uid", "panne du témoin");
+            action != "get"
+        })
+    });
+    let t = Term::new(e.dbg.open(spec, secret, Some(temoin)).await.unwrap());
+    let start = Instant::now();
+    assert!(t.run("pids").0.contains('2'));
+    assert!(
+        start.elapsed() >= Duration::from_secs(2),
+        "parti avant l'accord"
+    );
+    assert_eq!(t.run("get 8080 /").1, EPERM, "refusé : jamais lancé");
+    assert_eq!(t.run("ptrace 2").1, 0);
+    // Appel d'une autre architecture : processus tué (SIGSYS).
+    if cfg!(target_arch = "x86_64") {
+        assert_eq!(t.run("int80").1, 128 + 31);
+    }
+    // Sans démon pour répondre, plus rien ne part (ENOSYS).
+    assert_eq!(t.run("uid").1, 38);
+    assert_eq!(t.run("env MIEN").1, 38);
+    let seen: Vec<Vec<String>> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, _)| p.args.clone())
+        .collect();
+    assert_eq!(seen[0], ["/probe", "__probe", "shell"], "{seen:?}");
+    assert_eq!(seen[1][2..], ["pids"]);
+    assert_eq!(seen[2][2..], ["get", "8080", "/"]);
+    assert_eq!(seen[3][2..], ["ptrace", "2"]);
+    e.dbg.close("s12").await.unwrap();
+    assert_eq!(e.rt.status("app"), InstanceStatus::Running(e.app_pid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn yama_2_works() {
+    const SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
+    let Ok(before) = std::fs::read_to_string(SCOPE) else {
+        return;
+    };
+    let e = env().await;
+    let range = e.rt.spec("app").unwrap().uid_range;
+    let (mut spec, secret) = e.session_in("s13", Duration::from_secs(60), range);
+    spec.trace(e.rt.join("app").unwrap());
+    let t = Term::new(e.dbg.open(spec, secret, None).await.unwrap());
+    std::fs::write(SCOPE, "2").unwrap();
+    let code = t.run("ptrace 2").1;
+    std::fs::write(SCOPE, before.trim()).unwrap();
+    assert_eq!(code, 0);
+    e.dbg.close("s13").await.unwrap();
 }
