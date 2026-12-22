@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hyper::body::Incoming;
 use hyper::header::{CONNECTION, HeaderValue, UPGRADE};
@@ -11,7 +11,7 @@ use hyper::upgrade::OnUpgrade;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ruche_audit::Outcome;
-use ruche_authz::{Identity, Right, may_debug};
+use ruche_authz::{Identity, Right, is_admin, may_debug};
 use ruche_config::{
     DebugPolicy, EnvValue, ImageRef, Kind, Object, ObjectKey, ServiceSpec, Usage, parse_duration,
 };
@@ -19,15 +19,16 @@ use ruche_core::{Name, NamespacePath};
 use ruche_debug::cle::fingerprint;
 use ruche_debug::programme::Temoin;
 use ruche_debug::trame::{Decodeur, Trame, encode};
+use ruche_state::{Event, NamespaceFilter, Subscription};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::audit::unavailable;
-use crate::debug::{Debugger, Refusal, denied, grant_json, pick, refuse, service, traceable};
+use crate::debug::{Refusal, denied, grant_json, pick, refuse, service, traceable};
 use crate::mfa::person_of;
-use crate::server::{ApiContext, Body, commit, read_json};
+use crate::server::{ApiContext, Body, Who, coded, commit, json_body, read_json};
 
 /// Protocole demandé dans `Upgrade`.
 pub(crate) const PROTOCOL: &str = "ruche-debug/1";
@@ -132,22 +133,47 @@ pub struct Live {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenError(pub String);
 
-/// Sessions en cours sur ce nœud, avec l'instance réelle que chacune trace.
+/// Une session en cours.
+#[derive(Debug)]
+struct Entry {
+    genre: &'static str,
+    actor: String,
+    namespace: NamespacePath,
+    service: Name,
+    instance: String,
+    since: SystemTime,
+    /// Raison de la fermer, dès qu'il y en a une.
+    cut: watch::Sender<Option<String>>,
+}
+
+/// Sessions en cours sur ce nœud.
 #[derive(Debug, Default)]
-pub struct Sessions(Mutex<BTreeMap<String, Option<String>>>);
+pub struct Sessions(Mutex<BTreeMap<String, Entry>>);
 
 /// Place prise par une session, rendue à la destruction.
 struct Slot {
     sessions: Arc<Sessions>,
     id: String,
+    instance: String,
+    cut: watch::Receiver<Option<String>>,
 }
 
+const TRACE: &str = "trace";
+
 impl Sessions {
-    fn live(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Option<String>>> {
+    fn live(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn reserve(self: &Arc<Self>, traced: Option<&str>) -> Result<Slot, Refusal> {
+    /// Sans `instance`, la session a la sienne : une copie neuve.
+    fn reserve(
+        self: &Arc<Self>,
+        genre: &'static str,
+        id: &Identity,
+        svc: &ServiceSpec,
+        instance: Option<String>,
+    ) -> Result<Slot, Refusal> {
+        let actor = id.name.clone();
         let mut bytes = [0u8; 6];
         getrandom::fill(&mut bytes).map_err(|e| {
             refuse(
@@ -159,6 +185,7 @@ impl Sessions {
         })?;
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let id = format!("dbg-{hex}");
+        let instance = instance.unwrap_or_else(|| format!("{id}-copie"));
         let mut live = self.live();
         if live.len() >= MAX_SESSIONS {
             return Err(refuse(
@@ -169,19 +196,44 @@ impl Sessions {
             ));
         }
         // Un processus n'a qu'un traceur : le second échouerait à moitié.
-        if traced.is_some() && live.values().any(|t| t.as_deref() == traced) {
+        let same = |e: &Entry| e.genre == TRACE && e.instance == instance;
+        if genre == TRACE && live.values().any(same) {
             return Err(refuse(
                 StatusCode::CONFLICT,
                 "R1022",
-                format!("`{}` est déjà tracée", traced.unwrap_or_default()),
+                format!("`{instance}` est déjà tracée"),
                 Some("attendez la fin de l'autre session"),
             ));
         }
-        live.insert(id.clone(), traced.map(str::to_owned));
+        let (tx, cut) = watch::channel(None);
+        let entry = Entry {
+            genre,
+            actor,
+            namespace: svc.namespace.clone(),
+            service: svc.name.clone(),
+            instance: instance.clone(),
+            since: SystemTime::now(),
+            cut: tx,
+        };
+        live.insert(id.clone(), entry);
         Ok(Slot {
             sessions: self.clone(),
             id,
+            instance,
+            cut,
         })
+    }
+
+    /// Demande la fin des sessions d'un service ; renvoie leur nombre.
+    fn cut(&self, ns: &NamespacePath, service: &Name, why: &str) -> usize {
+        let mut n = 0;
+        for e in self.live().values() {
+            if e.namespace == *ns && e.service == *service {
+                e.cut.send_replace(Some(why.to_owned()));
+                n += 1;
+            }
+        }
+        n
     }
 }
 
@@ -459,6 +511,14 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    /// Droit demandé, à l'ouverture et jusqu'à la fin.
+    fn right(self) -> Right {
+        match self {
+            Mode::Trace => Right::DebugTracer,
+            Mode::Session | Mode::Capture => Right::Debug,
+        }
+    }
+
     /// Actions inscrites à l'audit à l'ouverture et à la fin.
     fn actions(self) -> (&'static str, &'static str) {
         match self {
@@ -491,10 +551,16 @@ impl Work {
         }
     }
 
-    async fn open(self, node: &dyn Debugger) -> Result<Live, OpenError> {
+    async fn open(self, ctx: &ApiContext) -> Result<Live, OpenError> {
         match self {
-            Work::Session(s, _) => node.open(*s).await,
-            Work::Capture { instance, ttl } => node.capture(&instance, ttl),
+            Work::Session(s, more) => {
+                if let Some(seen) = more["exposes"].as_object() {
+                    let noted = crate::secret::expose(ctx, &s.service.namespace, seen);
+                    noted.await.map_err(OpenError)?;
+                }
+                ctx.debugger.open(*s).await
+            }
+            Work::Capture { instance, ttl } => ctx.debugger.capture(&instance, ttl),
         }
     }
 }
@@ -503,11 +569,14 @@ impl Work {
 pub(crate) async fn open(
     mut mode: Mode,
     ctx: &ApiContext,
-    id: &Identity,
+    who: Who,
     ns: &NamespacePath,
     name: &Name,
     mut req: Request<Incoming>,
 ) -> Response<Body> {
+    // Abonné avant le premier contrôle : aucun retrait ne passe entre les deux.
+    let changes = ctx.state.bus().subscribe(NamespaceFilter::All);
+    let id = &who();
     let target = format!("{}/{ns}/{name}", Kind::Service.as_str());
     let wants = req.headers().get(UPGRADE).map(HeaderValue::as_bytes) == Some(PROTOCOL.as_bytes());
     let upgrade = hyper::upgrade::on(&mut req);
@@ -531,7 +600,15 @@ pub(crate) async fn open(
             // Hors de cette requête : même si le poste part maintenant, la
             // session est fermée et sa fin inscrite.
             let (reply, answer) = oneshot::channel();
-            tokio::spawn(run(mode, scribe, slot, work, upgrade, reply));
+            let watched = Watched {
+                right: mode.right(),
+                namespace: ns.clone(),
+                person: id.person.clone(),
+                who,
+                changes,
+                cut: slot.cut.clone(),
+            };
+            tokio::spawn(run(mode, scribe, slot, work, upgrade, reply, watched));
             answer.await.unwrap_or_else(|_| {
                 crate::server::error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -549,6 +626,110 @@ pub(crate) async fn open(
             r.response
         }
     }
+}
+
+/// Ce qui peut mettre fin à une session avant l'heure.
+struct Watched {
+    right: Right,
+    namespace: NamespacePath,
+    person: Option<Name>,
+    who: Who,
+    changes: Subscription,
+    cut: watch::Receiver<Option<String>>,
+}
+
+impl Watched {
+    /// Attend une révocation, ou le retrait du droit ou de la personne.
+    async fn ended(mut self) -> String {
+        loop {
+            if let Some(why) = self.cut.borrow_and_update().clone() {
+                return why;
+            }
+            let id = (self.who)();
+            if id.person != self.person || may_debug(&id, self.right, &self.namespace).is_err() {
+                return "droit de débogage retiré : session coupée".into();
+            }
+            tokio::select! {
+                // L'émetteur vit autant que la place de la session.
+                Ok(()) = self.cut.changed() => {}
+                () = rights_changed(&mut self.changes) => {}
+            }
+        }
+    }
+}
+
+async fn rights_changed(changes: &mut Subscription) {
+    loop {
+        match changes.recv().await {
+            Event::Changed { key, .. } | Event::Deleted { key, .. }
+                if !matches!(key.kind, Kind::Droit | Kind::Personne) => {}
+            _ => return,
+        }
+    }
+}
+
+/// `POST /v1/debug/<namespace>/<service>/revocation` : coupe les sessions et
+/// annule les clés pas encore utilisées.
+pub(crate) async fn revoke(
+    ctx: &ApiContext,
+    id: &Identity,
+    ns: &NamespacePath,
+    name: &Name,
+) -> Response<Body> {
+    const ACTION: &str = "debug-revocation";
+    let target = format!("{}/{ns}/{name}", Kind::Service.as_str());
+    if !is_admin(id, ns) {
+        let details = json!({ "raison": "R1024" });
+        let done = commit(ctx, id, ACTION, &target, Outcome::Refus, Some(details));
+        if let Err(e) = done.await {
+            eprintln!("ruche : {e} ({ACTION} {target}, {})", id.name);
+        }
+        return coded(
+            StatusCode::FORBIDDEN,
+            "R1024",
+            format!("{} n'est pas administrateur de `{ns}`", id.name),
+            Some("un administrateur du namespace peut révoquer"),
+        );
+    }
+    // Couper passe avant la trace : un audit en panne ne doit pas laisser une
+    // session ouverte.
+    let keys = ctx.keys.revoke(ns, name);
+    let why = format!("session révoquée par {}", id.name);
+    let sessions = ctx.sessions.cut(ns, name, &why);
+    let done = json!({ "sessions": sessions, "cles": keys });
+    match commit(ctx, id, ACTION, &target, Outcome::Ok, Some(done.clone())).await {
+        Ok(_) => json_body(StatusCode::OK, done),
+        Err(e) => coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "R1201",
+            format!(
+                "{sessions} sessions coupées et {keys} clés annulées, mais rien d'inscrit : {e}"
+            ),
+            Some("vérifiez la place libre et l'état du disque du nœud"),
+        ),
+    }
+}
+
+/// `GET /v1/debug/sessions` : ses sessions, et celles des namespaces dont
+/// l'appelant est administrateur.
+pub(crate) fn list(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+    let live = ctx.sessions.live();
+    let seen = live
+        .iter()
+        .filter(|(_, e)| e.actor == id.name || is_admin(id, &e.namespace));
+    let all: Vec<Value> = seen
+        .map(|(session, e)| {
+            json!({
+                "session": session,
+                "genre": e.genre,
+                "personne": e.actor,
+                "service": format!("{}/{}", e.namespace, e.service),
+                "instance": e.instance,
+                "depuis": e.since.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            })
+        })
+        .collect();
+    json_body(StatusCode::OK, json!({ "sessions": all }))
 }
 
 /// Écrit à l'audit au nom d'une session.
@@ -600,7 +781,7 @@ fn redeem(
     id: &Identity,
     svc: &ServiceSpec,
     ask: &Ask,
-) -> Result<(Slot, String, Duration, Value), Refusal> {
+) -> Result<(Slot, Duration, Value), Refusal> {
     let grant = may_debug(id, Right::DebugTracer, &svc.namespace)
         .map_err(denied)?
         .ok_or_else(|| denied(format!("{} n'a pas le droit `debug-tracer`", id.name)))?;
@@ -611,7 +792,9 @@ fn redeem(
     let running = pick(ctx, svc, ask.instance.as_deref())?;
     traceable(svc, &running)?;
     // Avant la clé : un refus ici ne la consomme pas.
-    let slot = ctx.sessions.reserve(Some(&running.id))?;
+    let slot = ctx
+        .sessions
+        .reserve(TRACE, id, svc, Some(running.id.clone()))?;
     let bad = |e: String| {
         refuse(
             StatusCode::FORBIDDEN,
@@ -651,11 +834,11 @@ fn redeem(
         "image": svc.image.reference,
         "exposes": used,
     });
-    Ok((slot, running.id, left, more))
+    Ok((slot, left, more))
 }
 
 /// Secrets que reçoit un service, en variables ou en fichiers.
-fn secrets_of(svc: &ServiceSpec) -> BTreeSet<&Name> {
+pub(crate) fn secrets_of(svc: &ServiceSpec) -> BTreeSet<&Name> {
     let env = svc.env.values().filter_map(|v| match v {
         EnvValue::Secret(n) => Some(n),
         EnvValue::Plain(_) => None,
@@ -672,11 +855,7 @@ fn prepare(
     body: Value,
 ) -> Result<(Slot, Work), Refusal> {
     let (ctx, id) = (&scribe.ctx, &scribe.id);
-    let right = match mode {
-        Mode::Trace => Right::DebugTracer,
-        Mode::Session | Mode::Capture => Right::Debug,
-    };
-    may_debug(id, right, ns).map_err(denied)?;
+    may_debug(id, mode.right(), ns).map_err(denied)?;
     if !wants {
         return Err(malformed(
             format!("cette route demande `Upgrade: {PROTOCOL}`"),
@@ -688,7 +867,10 @@ fn prepare(
         let ttl = ttl(ask.ttl.as_deref(), CAPTURE_TTL)?;
         let svc = service(ctx, ns, name)?;
         let instance = pick(ctx, &svc, ask.instance.as_deref())?.id;
-        return Ok((ctx.sessions.reserve(None)?, Work::Capture { instance, ttl }));
+        let slot = ctx
+            .sessions
+            .reserve("capture", id, &svc, Some(instance.clone()))?;
+        return Ok((slot, Work::Capture { instance, ttl }));
     }
     let ask = Ask::read(body)?;
     let mut ttl = ttl(ask.ttl.as_deref(), TTL)?;
@@ -705,24 +887,23 @@ fn prepare(
         None
     };
     let mut more = Value::Null;
-    let (slot, instance) = if ask.tracer {
-        let (slot, instance, left, m) = redeem(ctx, id, &svc, &ask)?;
+    let slot = if ask.tracer {
+        let (slot, left, m) = redeem(ctx, id, &svc, &ask)?;
         ttl = ttl.min(left);
         more = m;
-        (slot, instance)
+        slot
     } else if copy.is_some() {
-        let slot = ctx.sessions.reserve(None)?;
-        let instance = format!("{}-copie", slot.id);
-        (slot, instance)
+        ctx.sessions.reserve("copie", id, &svc, None)?
     } else {
         let running = pick(ctx, &svc, ask.instance.as_deref())?;
-        (ctx.sessions.reserve(None)?, running.id)
+        ctx.sessions
+            .reserve("session", id, &svc, Some(running.id))?
     };
     let _ = scribe.session.set(slot.id.clone());
     let spec = SessionSpec {
         id: slot.id.clone(),
         service: svc,
-        instance,
+        instance: slot.instance.clone(),
         tools,
         env: ask.env.into_iter().collect(),
         secrets: ask.secrets,
@@ -763,6 +944,7 @@ async fn run(
     work: Work,
     upgrade: OnUpgrade,
     reply: oneshot::Sender<Response<Body>>,
+    watched: Watched,
 ) {
     let (opened, closed) = mode.actions();
     let (ctx, id, target) = (&scribe.ctx, &scribe.id, &scribe.target);
@@ -773,9 +955,9 @@ async fn run(
     }
     let start = Instant::now();
     let lines = (mode == Mode::Trace).then_some(&*scribe);
-    let (outcome, raison, code) = match work.open(&*ctx.debugger).await {
+    let (outcome, raison, code) = match work.open(ctx).await {
         Ok(live) => {
-            let (raison, code) = serve(live, upgrade, reply, lines).await;
+            let (raison, code) = serve(live, upgrade, reply, lines, watched).await;
             (Outcome::Ok, raison, code)
         }
         Err(OpenError(e)) => {
@@ -806,6 +988,7 @@ async fn serve(
     upgrade: OnUpgrade,
     reply: oneshot::Sender<Response<Body>>,
     lines: Option<&Scribe>,
+    watched: Watched,
 ) -> (String, i32) {
     let mut r = crate::server::json_body(StatusCode::SWITCHING_PROTOCOLS, Value::Null);
     *r.body_mut() = Body::default();
@@ -817,7 +1000,7 @@ async fn serve(
     // Poste déjà parti : la réponse n'arrive pas et la bascule échoue.
     let _ = reply.send(r);
     match upgrade.await {
-        Ok(io) => relay(TokioIo::new(io), live, lines).await,
+        Ok(io) => relay(TokioIo::new(io), live, lines, watched).await,
         Err(_) => gone(live, GONE).await,
     }
 }
@@ -862,6 +1045,7 @@ async fn relay(
     io: impl AsyncRead + AsyncWrite,
     mut live: Live,
     lines: Option<&Scribe>,
+    watched: Watched,
 ) -> (String, i32) {
     let (mut rx, mut tx) = tokio::io::split(io);
     let input = live.input.clone();
@@ -916,14 +1100,15 @@ async fn relay(
         }
     };
     let end = tokio::select! {
-        why = up => Err(why),
-        r = down => r,
-        () = broken => Err(NO_TRAIL),
+        why = up => Err(why.to_owned()),
+        r = down => r.map_err(str::to_owned),
+        () = broken => Err(NO_TRAIL.to_owned()),
+        why = watched.ended() => Err(why),
     };
     match end {
         Ok(r) => r,
         Err(why) => {
-            let (raison, code) = gone(live, why).await;
+            let (raison, code) = gone(live, &why).await;
             if why != GONE {
                 let end = encode(&Trame::Cloture {
                     raison: raison.clone(),

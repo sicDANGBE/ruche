@@ -9,6 +9,7 @@ mod client;
 mod debug;
 mod inspect;
 mod mfa;
+mod secret;
 mod server;
 mod session;
 

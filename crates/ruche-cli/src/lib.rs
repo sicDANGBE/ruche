@@ -3,6 +3,7 @@
 
 mod debug;
 mod mfa;
+mod secret;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -123,6 +124,12 @@ pub enum Commande {
     },
     /// Ouvre un terminal d'outils à côté d'une instance, sans y toucher.
     Debug(DebugCommand),
+    /// Valeur d'un secret.
+    Secret {
+        /// Action.
+        #[command(subcommand)]
+        action: SecretAction,
+    },
     /// Second facteur (application d'authentification), exigé pour tracer.
     Mfa {
         /// Action.
@@ -165,6 +172,32 @@ pub enum AuditAction {
         /// Durée écoulée au plus, par exemple `24h`.
         #[arg(long)]
         depuis: Option<String>,
+    },
+}
+
+/// Actions sur les secrets.
+#[derive(Debug, Subcommand)]
+pub enum SecretAction {
+    /// Donne une valeur à un secret, lue sur l'entrée standard.
+    Set {
+        /// Secret.
+        nom: String,
+        /// Namespace.
+        #[arg(short = 'n', long)]
+        namespace: String,
+    },
+    /// Renouvelle un secret généré par Ruche.
+    #[command(group = clap::ArgGroup::new("cible").required(true).args(["nom", "service"]))]
+    Rotate {
+        /// Secret.
+        nom: Option<String>,
+        /// Namespace.
+        #[arg(short = 'n', long)]
+        namespace: String,
+        /// Liste les secrets de ce service à changer après un traçage, sans
+        /// rien changer.
+        #[arg(long)]
+        service: Option<String>,
     },
 }
 
@@ -228,6 +261,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         } => delete(&api, kind, name, namespace).await,
         Commande::Status => status(&api).await,
         Commande::Debug(a) => debug::run(&api, a).await,
+        Commande::Secret { action } => secret::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
         Commande::Audit {
             action: AuditAction::Verify { file: Some(f) },
@@ -465,6 +499,14 @@ async fn status(api: &ApiClient) -> ExitCode {
             println!("Ruche : état à la révision {}", v["revision"]);
             if v["verrouille"].as_bool() == Some(true) {
                 println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");
+            }
+            for s in secret::exposed(&v) {
+                println!(
+                    "⚠ secret {}/{} lisible pendant un traçage, à changer : {}",
+                    s.namespace,
+                    s.name,
+                    s.command()
+                );
             }
             ExitCode::SUCCESS
         }

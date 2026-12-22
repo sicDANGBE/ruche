@@ -173,6 +173,31 @@ impl Env {
         self.listen(&name, self.trail.clone(), id, false)
     }
 
+    /// Sert l'API à alice, dont la fiche et le droit `alice-x` sont relus dans
+    /// l'état à chaque appel, comme le fait le démon.
+    pub fn listen_live(&self, name: &str, audit: Arc<dyn Trail>, id: Identity) -> ApiClient {
+        let state = self.state.clone();
+        let ctx = ApiContext {
+            audit,
+            resolve: Arc::new(move |_, _| {
+                let s = state.read();
+                let mut id = id.clone();
+                if s.list(ruche_config::Kind::Droit, None).is_empty() {
+                    id.grants.clear();
+                }
+                if s.list(ruche_config::Kind::Personne, None).is_empty() {
+                    id.person = None;
+                }
+                id
+            }),
+            ..self.context(admin(), false)
+        };
+        let socket = self.dir.path().join(format!("{name}.sock"));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(serve(listener, ctx));
+        ApiClient::new(&socket)
+    }
+
     /// Sert l'API sur un socket de plus.
     pub fn listen(&self, name: &str, audit: Arc<dyn Trail>, id: Identity, locked: bool) -> PathBuf {
         let socket = self.dir.path().join(format!("{name}.sock"));

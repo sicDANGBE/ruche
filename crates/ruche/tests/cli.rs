@@ -40,6 +40,7 @@ impl Sealer for Open {
 struct Server {
     dir: tempfile::TempDir,
     socket: PathBuf,
+    state: Arc<StateNode>,
     _rt: tokio::runtime::Runtime,
 }
 
@@ -52,7 +53,7 @@ fn server() -> Server {
         .build()
         .unwrap();
     let (s, d) = (socket.clone(), dir.path().to_owned());
-    rt.block_on(async move {
+    let state = rt.block_on(async move {
         let state = Arc::new(
             StateNode::open(&d.join("state"), 1, Options::default())
                 .await
@@ -76,17 +77,19 @@ fn server() -> Server {
             keys: TraceKeys::new(state.clone(), Arc::new(Open)),
             debugger: Arc::new(NoDebugger),
             sessions: Arc::default(),
-            state,
+            state: state.clone(),
             audit,
             sealer: Arc::new(Open),
             resolve: Arc::new(move |_, _| admin.clone()),
             validate: Arc::new(|_, _| vec![]),
         };
         tokio::spawn(serve(listener, ctx));
+        state
     });
     Server {
         dir,
         socket,
+        state,
         _rt: rt,
     }
 }
@@ -358,4 +361,85 @@ fn debug_refusal_shows_code_and_help() {
         .failure();
     let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
     assert!(stderr.contains("NOM=valeur"), "{stderr}");
+}
+
+fn stdout(c: &mut Command) -> String {
+    let out = c.assert().success();
+    String::from_utf8_lossy(&out.get_output().stdout).to_string()
+}
+
+#[test]
+fn rotate_service_lists_and_changes_nothing() {
+    use ruche_config::{Kind, Object};
+    let s = server();
+    let set = |name: &str, value: &str| {
+        let mut c = ruche(&s.socket);
+        c.args(["secret", "set", name, "-n", "a/x"])
+            .write_stdin(value);
+        stdout(&mut c)
+    };
+    assert!(set("cle-api", "valeur\n").contains("✓ secret/a/x/cle-api"));
+    let sealed = |name: &str| {
+        let st = s.state.read();
+        st.list(Kind::Secret, None)
+            .into_iter()
+            .find_map(|v| match &v.value {
+                Object::Secret(o) if o.name.as_str() == name => {
+                    Some((v.revision, o.source.clone()))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let SecretSource::Sealed { ciphertext, .. } = sealed("cle-api").1 else {
+        panic!("secret en clair dans l'état");
+    };
+    assert_eq!(ciphertext, b"valeur", "sans la fin de ligne du tube");
+
+    let f = s.dir.path().join("o.toml");
+    for body in [
+        "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"jeton\"\nnamespace = \"a/x\"\ngenerer = 32\n".to_owned(),
+        service("a/x", "web") + "[env]\nA = { secret = \"jeton\" }\nB = { secret = \"cle-api\" }\n",
+        service("a/x", "autre"),
+    ] {
+        std::fs::write(&f, body).unwrap();
+        ruche(&s.socket).args(["apply", "-f"]).arg(&f).assert().success();
+    }
+    for name in ["jeton", "cle-api"] {
+        let blob = ruche_state::Command::PutBlob {
+            key: format!("expose/a/x/{name}"),
+            value: sealed(name).0.to_string().into_bytes(),
+        };
+        s._rt.block_on(s.state.write(blob)).unwrap();
+    }
+    let before = s.state.read().revision();
+    let list = |service: &str| {
+        let args = ["secret", "rotate", "-n", "a/x", "--service", service];
+        stdout(ruche(&s.socket).args(args))
+    };
+    let out = list("web");
+    assert!(out.contains("ruche secret rotate jeton -n a/x"), "{out}");
+    assert!(out.contains("ruche secret set cle-api -n a/x"), "{out}");
+    assert!(list("autre").contains("Aucun secret"));
+    assert_eq!(s.state.read().revision(), before, "rien n'a changé");
+
+    let status = || stdout(ruche(&s.socket).arg("status"));
+    assert!(status().contains("secret a/x/jeton"));
+    let args = ["secret", "rotate", "jeton", "-n", "a/x"];
+    stdout(ruche(&s.socket).args(args));
+    assert!(!status().contains("secret a/x/jeton"));
+    // Un nom ou un service, pas les deux ni aucun.
+    ruche(&s.socket)
+        .args(["secret", "rotate", "-n", "a/x"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn debug_sessions_and_revoke() {
+    let s = server();
+    assert!(stdout(ruche(&s.socket).args(["debug", "sessions"])).contains("SESSION"));
+    let args = ["debug", "revoke", "web", "-n", "a/x"];
+    let out = stdout(ruche(&s.socket).args(args));
+    assert!(out.contains("0 session(s) coupée(s), 0 clé(s)"), "{out}");
 }

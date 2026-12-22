@@ -277,7 +277,7 @@ impl Traced {
         let mut s = setup().await;
         let root = ApiClient::new(&s.env.socket);
         for (f, b) in [
-            ("p.toml", format!("api = \"ruche/v1\"\nkind = \"policy\"\nname = \"socle\"\nnamespace = \"plateforme\"\n[debug]\noutils_trace = \"ghcr.io/moi/traceurs@sha256:{PIN}\"\n")),
+            ("p.toml", format!("api = \"ruche/v1\"\nkind = \"policy\"\nname = \"socle\"\nnamespace = \"plateforme\"\n[debug]\noutils = \"ghcr.io/moi/outils@sha256:{PIN}\"\noutils_trace = \"ghcr.io/moi/traceurs@sha256:{PIN}\"\n")),
             ("j.toml", "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"jeton\"\nnamespace = \"a/x\"\ngenerer = 32\n".into()),
             ("w.toml", service_toml("a/x", "web").replace("[image]", "trace = \"autorise\"\n[image]") + "[env]\nTOKEN = { secret = \"jeton\" }\n"),
         ] {
@@ -481,4 +481,243 @@ async fn expiry_closes_after_15_minutes() {
     let (_, v) = t.open(&old).await.unwrap_err();
     assert_eq!(v["code"], "R1023", "{v}");
     assert!(v["erreur"].as_str().unwrap().contains("expirée"), "{v}");
+}
+
+/// Raison de la clôture d'une session, si elle arrive.
+async fn closed(io: &mut ruche_api::SessionStream) -> Option<String> {
+    use ruche_debug::trame::{Decodeur, Trame};
+    match next(io, &mut Decodeur::default()).await {
+        Some(Trame::Cloture { raison, .. }) => Some(raison),
+        _ => None,
+    }
+}
+
+const REVOKE: &str = "/v1/debug/a/x/web/revocation";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_closes_live_session_and_pending_keys() {
+    let t = Traced::new().await;
+    // Les clés d'un même serveur : l'admin et alice partagent le registre.
+    let mut both = tracer();
+    both.name = "bob".into();
+    both.roles = admin().roles;
+    let ctx = t.s.env.context(both, false);
+    let sock = t.s.env.dir.path().join("bob.sock");
+    let l = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(ruche_api::serve(l, ctx));
+    let bob = ApiClient::new(&sock);
+    let key = async || {
+        let body = json!({ "code": t.s.code() });
+        let (st, v) = call(&bob, "POST", CLE, body).await;
+        assert_eq!(st, 200, "{v}");
+        json!({ "tracer": true, "cle": v["cle"] })
+    };
+    let (first, pending) = (key().await, key().await);
+    let mut traced = bob.session(SESSION, &first).await.unwrap().unwrap();
+    let mut plain = bob.session(SESSION, &json!({})).await.unwrap().unwrap();
+
+    let (_, v) = call(&bob, "GET", "/v1/debug/sessions", Value::Null).await;
+    let list = v["sessions"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{v}");
+    let l = list.iter().find(|l| l["genre"] == "trace").unwrap();
+    assert_eq!(l["personne"], "bob");
+    assert_eq!(l["service"], "a/x/web");
+    assert_eq!(l["instance"], "web-1");
+    // Alice n'administre rien : elle ne voit que ses propres sessions.
+    let (_, v) = call(&t.s.alice, "GET", "/v1/debug/sessions", Value::Null).await;
+    assert_eq!(v["sessions"], json!([]));
+    let (st, v) = call(&t.s.alice, "POST", REVOKE, Value::Null).await;
+    assert_eq!((st, v["code"].as_str()), (403, Some("R1024")), "{v}");
+    assert_eq!(closed(&mut plain).await, None, "toujours ouverte");
+
+    let (st, v) = call(&bob, "POST", REVOKE, Value::Null).await;
+    assert_eq!((st, &v), (200, &json!({ "sessions": 2, "cles": 1 })));
+    for io in [&mut traced, &mut plain] {
+        let why = closed(io).await.expect("session fermée");
+        assert!(why.contains("révoquée par bob"), "{why}");
+    }
+    // La place se libère une fois la fin inscrite.
+    for _ in 0..50 {
+        let (_, v) = call(&bob, "GET", "/v1/debug/sessions", Value::Null).await;
+        if v["sessions"] == json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, v) = bob.session(SESSION, &pending).await.unwrap().unwrap_err();
+    assert_eq!(v["code"], "R1023", "{v}");
+    let e = t.log("debug-revocation").pop().unwrap();
+    assert_eq!(
+        (&e["actor"], &e["details"]["cles"]),
+        (&json!("bob"), &json!(1))
+    );
+}
+
+/// Couper passe avant la trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_works_when_audit_fails() {
+    let t = Traced::new().await;
+    let mut io = t.open(&t.key().await).await.unwrap();
+    let broken = std::sync::Arc::new(Broken(t.s.env.trail.clone()));
+    let root = ApiClient::new(&t.s.env.listen("casse", broken, admin(), false));
+    let (st, v) = call(&root, "POST", REVOKE, Value::Null).await;
+    assert_eq!((st, v["code"].as_str()), (503, Some("R1201")), "{v}");
+    assert!(closed(&mut io).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_checked_again_at_opening() {
+    let t = Traced::new().await;
+    let key = t.key().await;
+    // L'accord de l'instance a disparu entre la clé et l'ouverture.
+    t.s.env.debugger.0.lock().unwrap()[0].trace = false;
+    assert_eq!(t.open(&key).await.unwrap_err().1["code"], "R1021");
+
+    // Une clé ne sert qu'à la personne qui l'a demandée.
+    t.s.env.debugger.0.lock().unwrap()[0].trace = true;
+    let who = std::sync::Arc::new(std::sync::Mutex::new(tracer()));
+    let mut ctx = t.s.env.context(tracer(), false);
+    let w = who.clone();
+    ctx.resolve = std::sync::Arc::new(move |_, _| w.lock().unwrap().clone());
+    let sock = t.s.env.dir.path().join("deux.sock");
+    let l = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(ruche_api::serve(l, ctx));
+    let c = ApiClient::new(&sock);
+    let v = call(&c, "POST", CLE, json!({ "code": t.s.code() })).await.1;
+    {
+        let mut w = who.lock().unwrap();
+        w.name = "carol".into();
+        w.person = Some("carol".parse().unwrap());
+    }
+    let body = json!({ "tracer": true, "cle": v["cle"] });
+    let (_, v) = c.session(SESSION, &body).await.unwrap().unwrap_err();
+    assert_eq!(v["code"], "R1023", "{v}");
+    assert!(v["erreur"].as_str().unwrap().contains("autre"), "{v}");
+}
+
+/// Une session d'alice, dont le droit et la fiche sont ceux de l'état.
+async fn live_right() -> (Traced, ruche_api::SessionStream) {
+    let mut t = Traced::new().await;
+    let root = ApiClient::new(&t.s.env.socket);
+    let (st, v) = apply(&root, "d.toml", &droit("a/x", "\"debug-tracer\"")).await;
+    assert_eq!(st, 200, "{v}");
+    t.s.alice = t.s.env.listen_live("vif", t.s.env.trail.clone(), tracer());
+    let mut io = t.open(&t.key().await).await.unwrap();
+    // Un changement sans rapport ne ferme rien.
+    apply(&root, "autre.toml", &service_toml("a/x", "autre")).await;
+    assert_eq!(closed(&mut io).await, None);
+    (t, io)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_right_closes_session() {
+    let (t, mut io) = live_right().await;
+    let root = ApiClient::new(&t.s.env.socket);
+    let (st, _) = call(
+        &root,
+        "DELETE",
+        "/v1/objects/droit/a/x/alice-x",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let why = closed(&mut io).await.expect("session fermée");
+    assert!(why.contains("droit"), "{why}");
+    assert_eq!(t.log("trace-fin").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_person_closes_session() {
+    let (t, mut io) = live_right().await;
+    let root = ApiClient::new(&t.s.env.socket);
+    let path = "/v1/objects/personne/plateforme/alice";
+    assert_eq!(call(&root, "DELETE", path, Value::Null).await.0, 200);
+    assert!(closed(&mut io).await.is_some());
+}
+
+/// Secrets signalés par `/v1/status`.
+async fn exposed(c: &ApiClient) -> Value {
+    call(c, "GET", "/v1/status", Value::Null).await.1["exposes"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_lists_exposed_secrets() {
+    let t = Traced::new().await;
+    let root = ApiClient::new(&t.s.env.socket);
+    // Une session ordinaire ou une copie n'expose rien.
+    drop(t.s.alice.session(SESSION, &json!({})).await.unwrap());
+    assert_eq!(exposed(&root).await, json!([]));
+    drop(t.open(&t.key().await).await.unwrap());
+    let one = json!([{
+        "namespace": "a/x", "nom": "jeton", "genere": true, "services": ["web"],
+    }]);
+    assert_eq!(exposed(&root).await, one);
+    // Qui ne peut pas lire ce secret n'apprend pas qu'il existe.
+    let other = ApiClient::new(&t.s.env.as_identity(member("b")).await);
+    assert_eq!(exposed(&other).await, json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_secret_revision_clears_exposure() {
+    let t = Traced::new().await;
+    let root = ApiClient::new(&t.s.env.socket);
+    drop(t.open(&t.key().await).await.unwrap());
+    let path = "/v1/objects/secret/a/x/jeton";
+    let before = call(&root, "GET", path, Value::Null).await.1;
+    let (st, v) = call(&root, "POST", "/v1/secrets/a/x/jeton/rotation", Value::Null).await;
+    assert_eq!(st, 200, "{v}");
+    let after = call(&root, "GET", path, Value::Null).await.1;
+    assert!(after["revision"].as_u64() > before["revision"].as_u64());
+    assert_eq!(after["objet"]["Secret"]["generated"], 32);
+    assert_eq!(exposed(&root).await, json!([]));
+    assert_eq!(t.log("secret-rotation").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotate_refuses_non_generated_secret() {
+    let t = Traced::new().await;
+    let root = ApiClient::new(&t.s.env.socket);
+    let rotate = "/v1/secrets/a/x/cle-api/rotation";
+    let set = "/v1/secrets/a/x/cle-api/valeur";
+    assert_eq!(call(&root, "POST", rotate, Value::Null).await.0, 404);
+    // `set` crée le secret, puis le remplace en gardant sa destination.
+    let (st, v) = call(&root, "POST", set, json!({ "valeur": "un" })).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = call(&root, "POST", rotate, Value::Null).await;
+    assert_eq!((st, v["code"].as_str()), (409, Some("R1030")), "{v}");
+    assert!(
+        v["aide"]
+            .as_str()
+            .unwrap()
+            .contains("ruche secret set cle-api")
+    );
+    let debug = "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"jeton-debug\"\nnamespace = \"a/x\"\nusage = \"debug\"\nremplace = \"jeton\"\nvaleur = \"deux\"\n";
+    assert_eq!(apply(&root, "d.toml", debug).await.0, 200);
+    let set = "/v1/secrets/a/x/jeton-debug/valeur";
+    assert_eq!(
+        call(&root, "POST", set, json!({ "valeur": "trois" }))
+            .await
+            .0,
+        200
+    );
+    let path = "/v1/objects/secret/a/x/jeton-debug";
+    let v = call(&root, "GET", path, Value::Null).await.1;
+    let s = &v["objet"]["Secret"];
+    assert_eq!(
+        (&s["usage"], &s["replaces"]),
+        (&json!("Debug"), &json!("jeton")),
+        "{v}"
+    );
+    // Ni valeur vide, ni personne sans droit d'écriture.
+    assert_eq!(
+        call(&root, "POST", set, json!({ "valeur": "" })).await.0,
+        400
+    );
+    let (st, _) = call(&t.s.alice, "POST", set, json!({ "valeur": "x" })).await;
+    assert_eq!(st, 403);
+    assert!(
+        !std::fs::read_to_string(&t.s.env.audit)
+            .unwrap()
+            .contains("trois")
+    );
 }

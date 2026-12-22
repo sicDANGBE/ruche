@@ -53,6 +53,11 @@ pub enum DebugAction {
     Env(Target),
     /// Processus d'un service, sans leurs arguments.
     Ps(Target),
+    /// Sessions en cours : les vôtres, et celles de vos namespaces.
+    Sessions,
+    /// Coupe les sessions d'un service et annule les clés de traçage pas
+    /// encore utilisées (administrateur).
+    Revoke(Target),
     /// Envoie un signal au programme d'une instance (QUIT seulement).
     Signal {
         /// Service visé.
@@ -192,6 +197,17 @@ pub(crate) async fn run(api: &ApiClient, c: &DebugCommand) -> ExitCode {
         (Some(DebugAction::Ps(t)), _) => call(api, "GET", &t.path("ps"), Value::Null)
             .await
             .map(|v| print_ps(&v)),
+        (Some(DebugAction::Sessions), _) => call(api, "GET", "/v1/debug/sessions", Value::Null)
+            .await
+            .map(|v| print_sessions(&v)),
+        (Some(DebugAction::Revoke(t)), _) => call(api, "POST", &t.path("revocation"), Value::Null)
+            .await
+            .map(|v| {
+                println!(
+                    "✓ {} session(s) coupée(s), {} clé(s) annulée(s)",
+                    v["sessions"], v["cles"]
+                )
+            }),
         (
             Some(DebugAction::Signal {
                 target,
@@ -262,6 +278,24 @@ fn print_ps(v: &Value) {
                 printable(p["name"].as_str().unwrap_or("?")),
             );
         }
+    }
+}
+
+fn print_sessions(v: &Value) {
+    println!(
+        "{:<17} {:<8} {:<12} {:<24} DEPUIS (UTC)",
+        "SESSION", "GENRE", "PERSONNE", "SERVICE"
+    );
+    for s in v["sessions"].as_array().into_iter().flatten() {
+        let t = |k: &str| s[k].as_str().unwrap_or("?").to_owned();
+        println!(
+            "{:<17} {:<8} {:<12} {:<24} {}",
+            t("session"),
+            t("genre"),
+            t("personne"),
+            t("service"),
+            crate::utc(s["depuis"].as_u64().unwrap_or(0) * 1000)
+        );
     }
 }
 
@@ -415,6 +449,12 @@ async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {
     match end {
         Ok((raison, code)) => {
             eprintln!("session finie : {raison}");
+            if a.tracer {
+                eprintln!(
+                    "secrets du service à changer : `ruche secret rotate --service {} -n {}`",
+                    a.service, a.namespace
+                );
+            }
             ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
         Err(e) => fail(e),

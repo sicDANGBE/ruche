@@ -69,7 +69,7 @@ pub trait Sealer: Send + Sync {
 pub type Resolver = Arc<dyn Fn(u32, u32) -> Identity + Send + Sync>;
 
 /// Identité de l'appelant, relue à chaque appel.
-type Who = Arc<dyn Fn() -> Identity + Send + Sync>;
+pub(crate) type Who = Arc<dyn Fn() -> Identity + Send + Sync>;
 
 /// Taille maximale du corps d'une requête.
 const BODY_MAX: usize = 1 << 20;
@@ -259,7 +259,11 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
     match (req.method().clone(), segs.as_slice()) {
         (Method::GET, ["status"]) => json_body(
             StatusCode::OK,
-            json!({ "revision": ctx.state.read().revision(), "verrouille": ctx.sealer.is_locked() }),
+            json!({
+                "revision": ctx.state.read().revision(),
+                "verrouille": ctx.sealer.is_locked(),
+                "exposes": crate::secret::exposed(ctx, id),
+            }),
         ),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
@@ -271,6 +275,15 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
         (Method::GET, ["watch"]) => watch(ctx, who),
         (Method::GET, ["objects", kind]) => list(ctx, id, kind, &query),
+        (Method::POST, ["secrets", ns @ .., name, action @ ("valeur" | "rotation")])
+            if !ns.is_empty() =>
+        {
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            crate::secret::change(ctx, id, &ns, &name, req, *action == "rotation").await
+        }
+        (Method::GET, ["debug", "sessions"]) => crate::session::list(ctx, id),
         (method, ["debug", more @ .., action]) if more.len() >= 2 => {
             let (name, ns) = more.split_last().expect("deux éléments au moins");
             let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
@@ -282,11 +295,12 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 (Method::POST, "signal") => crate::inspect::signal(ctx, id, &ns, &name, req).await,
                 (Method::POST, "cle") => crate::debug::key(ctx, id, &ns, &name, req).await,
                 (Method::POST, "session") => {
-                    crate::session::open(Mode::Session, ctx, id, &ns, &name, req).await
+                    crate::session::open(Mode::Session, ctx, who, &ns, &name, req).await
                 }
                 (Method::POST, "capture") => {
-                    crate::session::open(Mode::Capture, ctx, id, &ns, &name, req).await
+                    crate::session::open(Mode::Capture, ctx, who, &ns, &name, req).await
                 }
+                (Method::POST, "revocation") => crate::session::revoke(ctx, id, &ns, &name).await,
                 _ => error(
                     StatusCode::NOT_FOUND,
                     format!("chemin inconnu `{path}`"),
@@ -316,7 +330,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/mfa/…, /v1/debug/…",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/mfa/…, /v1/secrets/…, /v1/debug/…",
             ),
         ),
     }
@@ -330,7 +344,7 @@ fn parse_key(kind: &str, ns: &str, name: &str) -> Option<ObjectKey> {
     })
 }
 
-fn verb_check(id: &Identity, verb: Verb, key: &ObjectKey) -> Result<(), String> {
+pub(crate) fn verb_check(id: &Identity, verb: Verb, key: &ObjectKey) -> Result<(), String> {
     match authorize(id, verb, key.kind, &key.namespace) {
         Decision::Allow => Ok(()),
         Decision::Deny(r) => Err(r),
@@ -406,7 +420,7 @@ fn grant_check(id: &Identity, o: Option<&Object>) -> Result<(), String> {
     }
 }
 
-fn stored(ctx: &ApiContext, key: &ObjectKey) -> Option<Object> {
+pub(crate) fn stored(ctx: &ApiContext, key: &ObjectKey) -> Option<Object> {
     ctx.state.read().get(key).map(|v| v.value.clone())
 }
 
@@ -440,7 +454,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         }
     };
     let warnings: Vec<Value> = loaded.warnings.iter().map(|d| diag_json(d, &map)).collect();
-    let mut object = loaded.object;
+    let object = loaded.object;
     let key = object.key();
     let target = key.to_string();
 
@@ -475,6 +489,19 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         );
     }
 
+    put(ctx, id, "apply", object, warnings).await
+}
+
+/// Écrit un objet déjà contrôlé : secrets chiffrés, trace, puis état.
+pub(crate) async fn put(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    mut object: Object,
+    warnings: Vec<Value>,
+) -> Response<Body> {
+    let key = object.key();
+    let target = key.to_string();
     if let Object::Secret(s) = &mut object {
         s.generated = match s.source {
             SecretSource::Generate(n) => Some(n),
@@ -508,7 +535,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     }
 
     // L'entrée d'abord : sans trace possible, pas d'action.
-    if let Err(e) = record_change(ctx, id, "apply", &key, Some(&object)).await {
+    if let Err(e) = record_change(ctx, id, action, &key, Some(&object)).await {
         return unavailable(&e);
     }
     match ctx.state.write(Command::Put(Box::new(object))).await {
@@ -522,7 +549,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             None,
         ),
         Err(e) => {
-            note(ctx, id, "apply", &target, Outcome::Erreur).await;
+            note(ctx, id, action, &target, Outcome::Erreur).await;
             error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None)
         }
     }

@@ -186,6 +186,12 @@ impl TraceKeys {
         self.registry().issued(c, (self.clock)());
     }
 
+    /// Révoque les clés pas encore utilisées d'un service.
+    pub(crate) fn revoke(&self, ns: &NamespacePath, service: &Name) -> usize {
+        self.registry()
+            .revoke(|c| c.namespace == *ns && c.service == *service)
+    }
+
     /// Heure qui fait foi pour les clés.
     pub(crate) fn now(&self) -> u64 {
         (self.clock)()
