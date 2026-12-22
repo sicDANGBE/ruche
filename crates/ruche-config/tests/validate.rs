@@ -369,3 +369,62 @@ fn path_to_a_secret_file_is_not_a_plain_secret() {
     let l = load_str(&src("hunter2")).unwrap();
     assert_eq!(codes(&l.warnings), ["W0201"]);
 }
+
+fn doc(kind: &str, ns: &str, extra: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"{kind}\"\nname = \"alice\"\nnamespace = \"{ns}\"\n{extra}"
+    )
+}
+
+#[test]
+fn people_live_in_the_platform_and_are_not_root() {
+    let Object::Personne(p) = load_str(&doc("personne", "plateforme", "uid = 1001\n"))
+        .unwrap()
+        .object
+    else {
+        panic!()
+    };
+    assert_eq!((p.name.as_str(), p.uid), ("alice", 1001));
+    for (ns, uid) in [("a", "1001"), ("plateforme", "0")] {
+        let d = load_str(&doc("personne", ns, &format!("uid = {uid}\n"))).unwrap_err();
+        assert_eq!(codes(&d), ["R1102"], "{ns} {uid}");
+    }
+}
+
+#[test]
+fn rights_are_checked_against_their_scope() {
+    use ruche_config::RightName;
+    let droit = |ns: &str, l: &str| {
+        load_str(&doc(
+            "droit",
+            ns,
+            &format!("personne = \"alice\"\ndroits = {l}\n"),
+        ))
+    };
+    let Object::Droit(d) = droit("a/x", "[\"membre\", \"debug-tracer\"]")
+        .unwrap()
+        .object
+    else {
+        panic!()
+    };
+    assert_eq!(d.rights, [RightName::Membre, RightName::DebugTracer]);
+    assert_eq!((d.granted_by, d.granted_at), (None, None));
+    droit("plateforme", "[\"admin\", \"debug\"]").unwrap();
+    droit("a", "[\"admin\"]").unwrap();
+    for (ns, l) in [
+        ("a", "[]"),
+        ("a", "[\"root\"]"),
+        ("a/x", "[\"admin\"]"),
+        ("plateforme", "[\"membre\"]"),
+    ] {
+        assert_eq!(codes(&droit(ns, l).unwrap_err()), ["R1103"], "{ns} {l}");
+    }
+    // Le serveur seul dit qui a accordé un droit, et quand.
+    let d = load_str(&doc(
+        "droit",
+        "a",
+        "personne = \"alice\"\ndroits = [\"debug\"]\naccorde_par = \"bob\"\n",
+    ))
+    .unwrap_err();
+    assert_eq!(codes(&d), ["R0104"]);
+}

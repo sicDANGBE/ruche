@@ -105,3 +105,44 @@ le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affic
 - La racine des conteneurs est en lecture seule : une image qui écrit hors de
   ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.
+
+## 8. Donner accès à d'autres personnes
+
+Sans rien faire, seul root peut parler à Ruche. Pour que chacun ait son nom dans
+l'audit et seulement ses droits :
+
+1. un groupe `ruche`, puis un compte Unix par personne (jamais de compte
+   partagé), et un redémarrage du démon pour qu'il ouvre sa socket au groupe :
+
+   ```
+   groupadd --system ruche
+   useradd -m -G ruche alice
+   systemctl restart ruche && ruche unlock
+   ```
+
+2. la personne et ses droits, dans des fichiers d'objets :
+
+   ```toml
+   api = "ruche/v1"
+   kind = "personne"
+   name = "alice"
+   namespace = "plateforme"
+   uid = 1001              # id -u alice
+   ```
+
+   ```toml
+   api = "ruche/v1"
+   kind = "droit"
+   name = "alice-site"
+   namespace = "maison/site"
+   personne = "alice"
+   droits = ["membre", "debug"]
+   ```
+
+Alice se connecte en SSH avec son compte et utilise `ruche` directement. Les
+droits valent pour le namespace nommé et ses projets : `membre` gère services,
+portes, envols et secrets ; `admin` (niveau 2 ou `plateforme`) gère aussi les
+droits ; `debug` ouvre un conteneur de débogage ; `debug-tracer` permet de tracer
+l'instance réelle et n'est jamais implicite, même pour root. Être dans le groupe
+sans objet `personne` ne donne aucun droit. Retirer un droit agit à la requête
+suivante, et chaque changement reste dans l'audit (`ruche audit list`).

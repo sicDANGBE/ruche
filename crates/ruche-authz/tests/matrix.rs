@@ -1,9 +1,10 @@
 use std::path::Path;
 
 use ruche_authz::{
-    Decision, Identity, Role, RoleBinding, Verb, authorize, can_reach, effective_registries,
+    Decision, Grant, Identity, Right, Role, RoleBinding, Verb, authorize, can_reach,
+    effective_registries, may_debug, may_grant,
 };
-use ruche_config::{Kind, NamespaceSpec, Object, ServiceSpec, load};
+use ruche_config::{DroitSpec, Kind, NamespaceSpec, Object, RightName, ServiceSpec, load};
 use ruche_core::NamespacePath;
 
 fn ns(s: &str) -> NamespacePath {
@@ -17,6 +18,32 @@ fn id(role: Role, scope: &str) -> Identity {
             role,
             scope: ns(scope),
         }],
+        ..Identity::default()
+    }
+}
+
+fn droit(scope: &str, rights: &[RightName]) -> DroitSpec {
+    DroitSpec {
+        name: "d".parse().unwrap(),
+        namespace: ns(scope),
+        person: "alice".parse().unwrap(),
+        rights: rights.to_vec(),
+        granted_by: None,
+        granted_at: None,
+    }
+}
+
+fn debugger(right: Right, scope: &str) -> Identity {
+    Identity {
+        name: "alice".into(),
+        person: Some("alice".parse().unwrap()),
+        grants: vec![Grant {
+            right,
+            scope: ns(scope),
+            by: "bob".into(),
+            at: std::time::SystemTime::UNIX_EPOCH,
+        }],
+        ..Identity::default()
     }
 }
 
@@ -54,7 +81,7 @@ fn namespace(name: &str, parent: &str, registries: &[&str]) -> NamespaceSpec {
 fn default_is_deny() {
     let nobody = Identity {
         name: "x".into(),
-        roles: vec![],
+        ..Identity::default()
     };
     for k in Kind::ALL {
         assert!(!allowed(&nobody, Verb::Read, k, "a/x"));
@@ -238,4 +265,77 @@ fn child_cannot_widen_registries() {
         vec!["docker.io".to_string(), "ghcr.io".to_string()]
     );
     assert!(effective_registries(&[]).is_empty());
+}
+
+#[test]
+fn member_cannot_grant() {
+    let m = id(Role::Member, "a/x");
+    for r in [RightName::Membre, RightName::Debug, RightName::DebugTracer] {
+        assert_ne!(may_grant(&m, &droit("a/x", &[r])), Decision::Allow);
+    }
+    assert!(!allowed(&m, Verb::Write, Kind::Droit, "a/x"));
+    assert!(!allowed(&m, Verb::Delete, Kind::Droit, "a/x"));
+}
+
+#[test]
+fn project_admin_grants_debug_in_own_scope_only() {
+    let a = id(Role::ProjectAdmin, "a");
+    let d = [RightName::Membre, RightName::Debug, RightName::DebugTracer];
+    assert_eq!(may_grant(&a, &droit("a", &d)), Decision::Allow);
+    assert_eq!(may_grant(&a, &droit("a/x", &d)), Decision::Allow);
+    for other in ["b", "b/x", "plateforme"] {
+        assert_ne!(may_grant(&a, &droit(other, &d)), Decision::Allow, "{other}");
+    }
+}
+
+#[test]
+fn only_platform_admin_grants_admin() {
+    let d = droit("a", &[RightName::Debug, RightName::Admin]);
+    assert_ne!(may_grant(&id(Role::ProjectAdmin, "a"), &d), Decision::Allow);
+    let p = id(Role::PlatformAdmin, "plateforme");
+    assert_eq!(may_grant(&p, &d), Decision::Allow);
+}
+
+#[test]
+fn platform_admin_has_debug_but_not_tracer() {
+    let p = id(Role::PlatformAdmin, "plateforme");
+    assert_eq!(may_debug(&p, Right::Debug, &ns("a/x")), Ok(None));
+    let e = may_debug(&p, Right::DebugTracer, &ns("a/x")).unwrap_err();
+    assert!(e.contains("debug-tracer"), "{e}");
+    let a = id(Role::ProjectAdmin, "a");
+    assert!(
+        may_debug(&a, Right::Debug, &ns("a/x")).is_err(),
+        "à accorder"
+    );
+}
+
+#[test]
+fn tracer_implies_debug() {
+    let t = debugger(Right::DebugTracer, "a/x");
+    assert!(matches!(
+        may_debug(&t, Right::Debug, &ns("a/x")),
+        Ok(Some(_))
+    ));
+    let g = may_debug(&t, Right::DebugTracer, &ns("a/x"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(g.by, "bob");
+    let d = debugger(Right::Debug, "a/x");
+    assert!(may_debug(&d, Right::DebugTracer, &ns("a/x")).is_err());
+}
+
+#[test]
+fn right_applies_to_child_projects() {
+    let d = debugger(Right::Debug, "a");
+    for (n, ok) in [("a", true), ("a/x", true), ("ab", false), ("b/x", false)] {
+        assert_eq!(may_debug(&d, Right::Debug, &ns(n)).is_ok(), ok, "{n}");
+    }
+    let d = debugger(Right::Debug, "plateforme");
+    assert!(may_debug(&d, Right::Debug, &ns("b/x")).is_ok());
+    let d = debugger(Right::Debug, "a/x");
+    assert!(may_debug(&d, Right::Debug, &ns("a")).is_err());
+    let m = id(Role::Member, "a");
+    assert!(allowed(&m, Verb::Write, Kind::Service, "a/x"));
+    assert!(!allowed(&m, Verb::Write, Kind::Service, "b/x"));
+    assert!(!allowed(&m, Verb::Write, Kind::Namespace, "a"));
 }

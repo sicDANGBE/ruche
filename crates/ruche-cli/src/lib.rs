@@ -85,7 +85,7 @@ pub enum Commande {
     },
     /// Liste ou affiche des objets.
     Get {
-        /// Type (`service`, `porte`, `envol`, `secret`, `namespace`, `policy`).
+        /// Type (`service`, `porte`, `envol`, `secret`, `namespace`, `policy`, `personne`, `droit`).
         kind: String,
         /// Nom.
         name: Option<String>,

@@ -23,17 +23,23 @@ pub enum Kind {
     Secret,
     /// `policy` : règles socles (admin plateforme).
     Policy,
+    /// `personne` : un compte Unix du nœud (admin plateforme).
+    Personne,
+    /// `droit` : ce qu'une personne peut faire dans un namespace.
+    Droit,
 }
 
 impl Kind {
     /// Tous les types, dans l'ordre d'affichage.
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 8] = [
         Kind::Namespace,
         Kind::Service,
         Kind::Porte,
         Kind::Envol,
         Kind::Secret,
         Kind::Policy,
+        Kind::Personne,
+        Kind::Droit,
     ];
 
     /// Nom TOML du type.
@@ -45,6 +51,8 @@ impl Kind {
             Kind::Envol => "envol",
             Kind::Secret => "secret",
             Kind::Policy => "policy",
+            Kind::Personne => "personne",
+            Kind::Droit => "droit",
         }
     }
 
@@ -96,6 +104,10 @@ pub enum Object {
     Secret(SecretSpec),
     /// Règles socles.
     Policy(PolicySpec),
+    /// Personne.
+    Personne(PersonneSpec),
+    /// Droit.
+    Droit(DroitSpec),
 }
 
 impl Object {
@@ -108,6 +120,8 @@ impl Object {
             Object::Envol(o) => (Kind::Envol, o.namespace.clone(), o.name.clone()),
             Object::Secret(o) => (Kind::Secret, o.namespace.clone(), o.name.clone()),
             Object::Policy(o) => (Kind::Policy, o.namespace.clone(), o.name.clone()),
+            Object::Personne(o) => (Kind::Personne, o.namespace.clone(), o.name.clone()),
+            Object::Droit(o) => (Kind::Droit, o.namespace.clone(), o.name.clone()),
         };
         ObjectKey {
             kind,
@@ -416,4 +430,66 @@ pub struct PolicySpec {
     pub rate_limit_per_ip: u32,
     /// Sources par défaut des portes TLS sur port dédié.
     pub tcp_sources: Vec<String>,
+}
+
+/// Personne : un compte Unix du nœud, reconnu par son uid.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersonneSpec {
+    /// Nom, inscrit à l'audit.
+    pub name: Name,
+    /// Toujours `plateforme`.
+    pub namespace: NamespacePath,
+    /// uid du compte (jamais root).
+    pub uid: u32,
+}
+
+/// Droit accordable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RightName {
+    /// Gérer services, portes, envols et secrets.
+    Membre,
+    /// Administrer un namespace de niveau 2, ou la plateforme.
+    Admin,
+    /// Ouvrir un conteneur de débogage.
+    Debug,
+    /// Tracer l'instance réelle, avec une clé.
+    DebugTracer,
+}
+
+impl RightName {
+    /// Tous les droits.
+    pub const ALL: [RightName; 4] = [
+        RightName::Membre,
+        RightName::Admin,
+        RightName::Debug,
+        RightName::DebugTracer,
+    ];
+
+    /// Nom TOML.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RightName::Membre => "membre",
+            RightName::Admin => "admin",
+            RightName::Debug => "debug",
+            RightName::DebugTracer => "debug-tracer",
+        }
+    }
+}
+
+/// Droits d'une personne sur un namespace et ses projets.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DroitSpec {
+    /// Nom.
+    pub name: Name,
+    /// Namespace couvert, projets compris (`plateforme` : tous).
+    pub namespace: NamespacePath,
+    /// Bénéficiaire.
+    pub person: Name,
+    /// Droits accordés.
+    pub rights: Vec<RightName>,
+    /// Qui l'a accordé (rempli par le serveur).
+    pub granted_by: Option<String>,
+    /// Quand (rempli par le serveur).
+    pub granted_at: Option<SystemTime>,
 }

@@ -61,6 +61,7 @@ fn server() -> Server {
                 role: Role::PlatformAdmin,
                 scope: "plateforme".parse().unwrap(),
             }],
+            ..Identity::default()
         };
         let ctx = ApiContext {
             state,

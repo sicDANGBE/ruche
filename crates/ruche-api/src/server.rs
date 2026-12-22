@@ -11,7 +11,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ruche_audit::{AuditEntry, Outcome};
-use ruche_authz::{Decision, Identity, Verb, authorize};
+use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{Kind, Object, ObjectKey, SecretSource, Severity, SourceMap, load};
 use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode};
@@ -49,6 +49,12 @@ pub trait Sealer: Send + Sync {
 /// Associe (uid, gid) de l'appelant à une identité Ruche.
 pub type Resolver = Arc<dyn Fn(u32, u32) -> Identity + Send + Sync>;
 
+/// Identité de l'appelant, relue à chaque appel.
+type Who = Arc<dyn Fn() -> Identity + Send + Sync>;
+
+/// Taille maximale du corps d'une requête.
+const BODY_MAX: usize = 1 << 20;
+
 /// Contrôles qui dépendent de l'état (portes, envols) ; vide = accepté.
 pub type Validator =
     Arc<dyn Fn(&ruche_state::Store, &Object) -> Vec<ruche_config::Diagnostic> + Send + Sync>;
@@ -79,13 +85,16 @@ pub async fn serve(listener: UnixListener, ctx: ApiContext) -> std::io::Result<(
     loop {
         let (stream, _) = listener.accept().await?;
         let cred = stream.peer_cred()?;
-        let identity = Arc::new((ctx.resolve)(cred.uid(), cred.gid()));
         let ctx = ctx.clone();
         tokio::spawn(async move {
             let svc = service_fn(move |req| {
                 let ctx = ctx.clone();
-                let id = identity.clone();
-                async move { Ok::<_, Infallible>(route(&ctx, &id, req).await) }
+                // À chaque requête : un droit retiré l'est tout de suite.
+                let who: Who = {
+                    let resolve = ctx.resolve.clone();
+                    Arc::new(move || resolve(cred.uid(), cred.gid()))
+                };
+                async move { Ok::<_, Infallible>(route(&ctx, who, req).await) }
             });
             let _ = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), svc)
@@ -175,7 +184,8 @@ fn object_json(key: &ObjectKey, revision: u64, o: &Object) -> Value {
     json!({ "key": key.to_string(), "revision": revision, "objet": v })
 }
 
-async fn route(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
+async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<Body> {
+    let id = &who();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
     let Some(rest) = path.strip_prefix("/v1/") else {
@@ -195,7 +205,7 @@ async fn route(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
         (Method::GET, ["audit"]) => crate::audit::list(ctx, id, &query).await,
         (Method::GET, ["audit", "verify"]) => crate::audit::verify(ctx, id).await,
-        (Method::GET, ["watch"]) => watch(ctx, id),
+        (Method::GET, ["watch"]) => watch(ctx, who),
         (Method::GET, ["objects", kind]) => list(ctx, id, kind, &query),
         (method, ["objects", kind, more @ ..]) if more.len() >= 2 => {
             let (name, ns) = more
@@ -250,6 +260,62 @@ fn random_text(len: u16) -> Result<String, Locked> {
         .collect())
 }
 
+/// Corps d'une requête, borné : la socket est ouverte à des comptes non root.
+pub(crate) async fn read_body(req: Request<Incoming>) -> Result<Bytes, Response<Body>> {
+    match http_body_util::Limited::new(req.into_body(), BODY_MAX)
+        .collect()
+        .await
+    {
+        Ok(b) => Ok(b.to_bytes()),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "corps de plus de 1 Mio",
+            None,
+        )),
+        Err(_) => Err(error(StatusCode::BAD_REQUEST, "corps illisible", None)),
+    }
+}
+
+/// Droits et personnes : trace validée dans l'état avant d'agir.
+async fn record_change(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    key: &ObjectKey,
+    object: Option<&Object>,
+) -> Result<u64, TrailError> {
+    let details = match object {
+        Some(Object::Droit(d)) => json!({ "personne": d.person, "droits": d.rights }),
+        Some(Object::Personne(p)) => json!({ "uid": p.uid }),
+        _ => return record(ctx, id, action, &key.to_string(), Outcome::Ok).await,
+    };
+    ctx.audit
+        .commit(AuditEntry {
+            at: std::time::SystemTime::now(),
+            actor: id.name.clone(),
+            action: action.to_owned(),
+            target: key.to_string(),
+            outcome: Outcome::Ok,
+            details: Some(details),
+        })
+        .await
+}
+
+/// Refuse de toucher à un droit que l'appelant ne pourrait pas accorder.
+fn grant_check(id: &Identity, o: Option<&Object>) -> Result<(), String> {
+    match o {
+        Some(Object::Droit(d)) => match may_grant(id, d) {
+            Decision::Allow => Ok(()),
+            Decision::Deny(r) => Err(r),
+        },
+        _ => Ok(()),
+    }
+}
+
+fn stored(ctx: &ApiContext, key: &ObjectKey) -> Option<Object> {
+    ctx.state.read().get(key).map(|v| v.value.clone())
+}
+
 async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
     let file = req
         .headers()
@@ -257,10 +323,11 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         .and_then(|v| v.to_str().ok())
         .unwrap_or("<entrée>")
         .to_owned();
-    let Ok(body) = req.into_body().collect().await else {
-        return error(StatusCode::BAD_REQUEST, "corps illisible", None);
+    let body = match read_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
     };
-    let Ok(source) = String::from_utf8(body.to_bytes().to_vec()) else {
+    let Ok(source) = String::from_utf8(body.to_vec()) else {
         return error(
             StatusCode::BAD_REQUEST,
             "le fichier n'est pas en UTF-8",
@@ -290,6 +357,9 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     {
         check = verb_check(id, Verb::Export, &key);
     }
+    check = check
+        .and_then(|()| grant_check(id, Some(&object)))
+        .and_then(|()| grant_check(id, stored(ctx, &key).as_ref()));
     if let Err(reason) = check {
         note(ctx, id, "apply", &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, reason, None);
@@ -338,8 +408,13 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         }
     }
 
+    if let Object::Droit(d) = &mut object {
+        d.granted_by = Some(id.name.clone());
+        d.granted_at = Some(std::time::SystemTime::now());
+    }
+
     // L'entrée d'abord : sans trace possible, pas d'action.
-    if let Err(e) = record(ctx, id, "apply", &target, Outcome::Ok).await {
+    if let Err(e) = record_change(ctx, id, "apply", &key, Some(&object)).await {
         return unavailable(&e);
     }
     match ctx.state.write(Command::Put(Box::new(object))).await {
@@ -375,10 +450,11 @@ async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Resp
         note(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, r, None);
     }
-    let Ok(body) = req.into_body().collect().await else {
-        return error(StatusCode::BAD_REQUEST, "corps illisible", None);
+    let body = match read_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
     };
-    let text = String::from_utf8_lossy(&body.to_bytes()).into_owned();
+    let text = String::from_utf8_lossy(&body).into_owned();
     let shares: Vec<String> = text
         .lines()
         .map(str::trim)
@@ -440,39 +516,59 @@ fn list(ctx: &ApiContext, id: &Identity, kind: &str, query: &str) -> Response<Bo
 
 async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Body> {
     let target = key.to_string();
-    if let Err(r) = verb_check(id, Verb::Delete, key) {
+    let object = stored(ctx, key);
+    let check = verb_check(id, Verb::Delete, key).and_then(|()| grant_check(id, object.as_ref()));
+    if let Err(r) = check {
         note(ctx, id, "delete", &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, r, None);
     }
     let absent = || error(StatusCode::NOT_FOUND, format!("`{key}` n'existe pas"), None);
-    if ctx.state.read().get(key).is_none() {
+    let Some(object) = object else {
         return absent();
+    };
+    // Les droits d'une personne partent avant elle : une autre personne du
+    // même nom n'en hérite pas.
+    let mut todo = Vec::new();
+    if let Object::Personne(p) = &object {
+        todo.extend(
+            ctx.state
+                .read()
+                .list(Kind::Droit, None)
+                .into_iter()
+                .filter(|v| matches!(&v.value, Object::Droit(d) if d.person == p.name))
+                .map(|v| v.value.clone()),
+        );
     }
-    if let Err(e) = record(ctx, id, "delete", &target, Outcome::Ok).await {
-        return unavailable(&e);
-    }
-    match ctx.state.write(Command::Delete(key.clone())).await {
-        Ok(Applied::Deleted { revision }) => json_body(
-            StatusCode::OK,
-            json!({ "key": target, "revision": revision }),
-        ),
-        Ok(_) => absent(),
-        Err(e) => {
-            note(ctx, id, "delete", &target, Outcome::Erreur).await;
-            error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None)
+    todo.push(object);
+    let mut last = absent();
+    for o in todo {
+        let key = o.key();
+        if let Err(e) = record_change(ctx, id, "delete", &key, Some(&o)).await {
+            return unavailable(&e);
         }
+        last = match ctx.state.write(Command::Delete(key.clone())).await {
+            Ok(Applied::Deleted { revision }) => json_body(
+                StatusCode::OK,
+                json!({ "key": key.to_string(), "revision": revision }),
+            ),
+            Ok(_) => absent(),
+            Err(e) => {
+                note(ctx, id, "delete", &key.to_string(), Outcome::Erreur).await;
+                return error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None);
+            }
+        };
     }
+    last
 }
 
-fn watch(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+fn watch(ctx: &ApiContext, who: Who) -> Response<Body> {
     let sub = ctx.state.bus().subscribe(NamespaceFilter::All);
-    let id = id.clone();
-    let stream = futures::stream::unfold((sub, id), |(mut sub, id)| async move {
+    let stream = futures::stream::unfold((sub, who), |(mut sub, who)| async move {
         loop {
             let e = sub.recv().await;
             let line = match &e {
                 Event::Changed { key, revision } | Event::Deleted { key, revision } => {
-                    if verb_check(&id, Verb::Read, key).is_err() {
+                    if verb_check(&who(), Verb::Read, key).is_err() {
                         continue;
                     }
                     let ty = if matches!(e, Event::Changed { .. }) {
@@ -485,7 +581,7 @@ fn watch(ctx: &ApiContext, id: &Identity) -> Response<Body> {
                 Event::Resync => json!({ "type": "resync" }),
             };
             let frame = Frame::data(Bytes::from(format!("{line}\n")));
-            return Some((Ok::<_, Infallible>(frame), (sub, id)));
+            return Some((Ok::<_, Infallible>(frame), (sub, who)));
         }
     });
     let mut r = Response::new(BodyExt::boxed_unsync(StreamBody::new(stream.boxed())));

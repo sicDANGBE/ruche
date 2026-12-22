@@ -125,6 +125,7 @@ fn admin() -> Identity {
             role: Role::PlatformAdmin,
             scope: "plateforme".parse().unwrap(),
         }],
+        ..Identity::default()
     }
 }
 
@@ -135,6 +136,7 @@ fn member(scope: &str) -> Identity {
             role: Role::Member,
             scope: scope.parse().unwrap(),
         }],
+        ..Identity::default()
     }
 }
 
@@ -495,6 +497,7 @@ async fn audit_list_hides_other_namespaces() {
             role: Role::ProjectAdmin,
             scope: "a".parse().unwrap(),
         }],
+        ..Identity::default()
     };
     let c = ApiClient::new(&env.as_identity(project).await);
     let (s, v) = get(&c, "/v1/audit").await;
@@ -516,4 +519,130 @@ async fn clean_stop_pins_the_end_of_the_log() {
     assert_eq!(env.state.read().audit_head(), None);
     t.checkpoint().await;
     assert_eq!(env.state.read().audit_head().unwrap().0, 2);
+}
+
+fn droit(ns: &str, rights: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"droit\"\nname = \"alice-x\"\nnamespace = \"{ns}\"\npersonne = \"alice\"\ndroits = [{rights}]\n"
+    )
+}
+
+const ALICE: &str = "api = \"ruche/v1\"\nkind = \"personne\"\nname = \"alice\"\nnamespace = \"plateforme\"\nuid = 1001\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grant_records_giver_and_date() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let (s, b) = apply(&c, "d.toml", &droit("a/x", "\"debug\"")).await;
+    assert_eq!(s, 200, "{b}");
+    let (_, v) = get(&c, "/v1/objects/droit/a/x/alice-x").await;
+    let d = &v["objet"]["Droit"];
+    assert_eq!(d["granted_by"], "uid:0");
+    assert!(d["granted_at"]["secs_since_epoch"].as_u64().unwrap() > 1_700_000_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn droit_change_is_committed_to_audit() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    apply(&c, "web.toml", &service_toml("a/x", "web")).await;
+    assert_eq!(env.state.read().audit_head(), None);
+    apply(&c, "a.toml", ALICE).await;
+    apply(&c, "d.toml", &droit("a/x", "\"debug-tracer\"")).await;
+    assert_eq!(env.state.read().audit_head().unwrap().0, 3);
+    let (_, v) = get(&c, "/v1/audit?namespace=a/x").await;
+    let e = v["entrees"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(e["details"]["personne"], "alice");
+    assert_eq!(e["details"]["droits"][0], "debug-tracer");
+    c.request("DELETE", "/v1/objects/droit/a/x/alice-x", None, &[])
+        .await
+        .unwrap();
+    assert_eq!(env.state.read().audit_head().unwrap().0, 4);
+}
+
+/// Un admin de projet ne touche pas à un droit d'admin, même déjà écrit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_admin_cannot_replace_or_delete_an_admin_grant() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    apply(&c, "d.toml", &droit("a", "\"admin\"")).await;
+    let pa = Identity {
+        name: "bob".into(),
+        roles: vec![RoleBinding {
+            role: Role::ProjectAdmin,
+            scope: "a".parse().unwrap(),
+        }],
+        ..Identity::default()
+    };
+    let c = ApiClient::new(&env.as_identity(pa).await);
+    let new = droit("a", "\"admin\"").replace("alice-x", "autre");
+    assert_eq!(apply(&c, "d.toml", &new).await.0, 403, "nouveau droit");
+    assert_eq!(apply(&c, "d.toml", &droit("a", "\"debug\"")).await.0, 403);
+    let (s, _) = c
+        .request("DELETE", "/v1/objects/droit/a/alice-x", None, &[])
+        .await
+        .unwrap();
+    assert_eq!(s, 403);
+    assert_eq!(apply(&c, "d.toml", &droit("a/x", "\"debug\"")).await.0, 200);
+}
+
+/// Sinon une nouvelle personne du même nom hériterait des droits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_person_deletes_their_rights() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    apply(&c, "a.toml", ALICE).await;
+    apply(&c, "d.toml", &droit("a/x", "\"debug\"")).await;
+    let (s, _) = c
+        .request("DELETE", "/v1/objects/personne/plateforme/alice", None, &[])
+        .await
+        .unwrap();
+    assert_eq!(s, 200);
+    assert_eq!(get(&c, "/v1/objects/droit/a/x/alice-x").await.0, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn body_over_1_mib_refused() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    for path in ["/v1/apply", "/v1/unlock"] {
+        let (s, _) = c
+            .request("POST", path, Some(vec![b'#'; (1 << 20) + 1]), &[])
+            .await
+            .unwrap();
+        assert_eq!(s, 413, "{path}");
+    }
+}
+
+/// Un droit retiré l'est à la requête suivante, même sur une connexion ouverte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identity_is_resolved_at_each_request() {
+    use std::io::{Read, Write};
+    let env = start(admin(), false).await;
+    let who = Arc::new(std::sync::Mutex::new(admin()));
+    let socket = env.dir.path().join("dyn.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let w = who.clone();
+    let ctx = ApiContext {
+        state: env.state.clone(),
+        audit: env.trail.clone(),
+        sealer: Arc::new(FakeSealer { locked: false }),
+        resolve: Arc::new(move |_, _| w.lock().unwrap().clone()),
+        validate: Arc::new(|_, _| vec![]),
+    };
+    tokio::spawn(serve(listener, ctx));
+    tokio::task::spawn_blocking(move || {
+        let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let mut ask = || {
+            write!(s, "GET /v1/audit/verify HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
+            let mut b = [0u8; 4096];
+            let n = s.read(&mut b).unwrap();
+            String::from_utf8_lossy(&b[..n]).into_owned()
+        };
+        assert!(ask().starts_with("HTTP/1.1 200"));
+        *who.lock().unwrap() = Identity::default();
+        assert!(ask().starts_with("HTTP/1.1 403"));
+    })
+    .await
+    .unwrap();
 }

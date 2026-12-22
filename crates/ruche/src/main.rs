@@ -9,6 +9,7 @@ mod driver;
 mod edge;
 mod keyring;
 mod node;
+mod people;
 mod routes;
 
 use clap::Parser;

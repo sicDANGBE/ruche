@@ -408,6 +408,8 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
         Kind::Envol => envol_obj(cx, &root, name, namespace),
         Kind::Secret => secret_obj(cx, &root, name, namespace),
         Kind::Policy => policy_obj(cx, &root, name, namespace),
+        Kind::Personne => personne_obj(cx, &root, name, namespace),
+        Kind::Droit => droit_obj(cx, &root, name, namespace),
     }
 }
 
@@ -1035,5 +1037,90 @@ fn policy_obj(
         hsts,
         rate_limit_per_ip: u32::try_from(rate).unwrap_or(100),
         tcp_sources: sources,
+    }))
+}
+
+fn personne_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_keys(root, &allowed(&["uid"]));
+    if namespace.as_ref().is_some_and(|n| !n.is_platform()) {
+        let span = Cx::item_span(root, "namespace");
+        cx.err(
+            "R1102",
+            "les personnes vivent dans le namespace `plateforme`",
+            span,
+        )
+        .help = Some("ce qu'une personne peut faire ailleurs s'écrit dans un objet `droit`".into());
+    }
+    if !root.t.contains_key("uid") {
+        cx.missing(root, "uid", "uid = 1001");
+    }
+    let uid = cx.opt_int(root, "uid", i64::from(u32::MAX) - 1);
+    if uid == Some(0) {
+        let span = Cx::item_span(root, "uid");
+        cx.err("R1102", "root n'est pas une personne", span).help =
+            Some("donnez à chacun son propre compte Unix (`id -u alice`)".into());
+    }
+    Some(Object::Personne(PersonneSpec {
+        name: name?,
+        namespace: namespace?,
+        uid: u32::try_from(uid?).ok()?,
+    }))
+}
+
+fn droit_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_keys(root, &allowed(&["personne", "droits"]));
+    let person: Option<Name> = cx.parsed(root, "personne", "personne = \"alice\"", true);
+    if !root.t.contains_key("droits") {
+        cx.missing(root, "droits", "droits = [\"debug\"]");
+    }
+    let list = cx.str_list(root, "droits")?;
+    let span = Cx::item_span(root, "droits");
+    let known: Vec<&str> = RightName::ALL.iter().map(|r| r.as_str()).collect();
+    let known = format!("droits connus : {}", known.join(", "));
+    if list.is_empty() {
+        cx.err("R1103", "aucun droit accordé", span.clone()).help = Some(known.clone());
+    }
+    let mut rights = Vec::new();
+    for l in &list {
+        match RightName::ALL.into_iter().find(|r| r.as_str() == l) {
+            Some(r) if !rights.contains(&r) => rights.push(r),
+            Some(_) => {}
+            None => {
+                cx.err("R1103", format!("droit inconnu `{l}`"), span.clone())
+                    .help = Some(known.clone());
+            }
+        }
+    }
+    if let Some(ns) = &namespace {
+        if ns.depth() > 1 && rights.contains(&RightName::Admin) {
+            cx.err(
+                "R1103",
+                "`admin` se donne sur un namespace de niveau 2, pas sur un projet",
+                span.clone(),
+            )
+            .help = Some("pour un projet, utilisez `membre`".into());
+        }
+        if ns.is_platform() && rights.contains(&RightName::Membre) {
+            cx.err("R1103", "`membre` ne se donne pas sur `plateforme`", span)
+                .help = Some("nommez le namespace, ou utilisez `admin`".into());
+        }
+    }
+    Some(Object::Droit(DroitSpec {
+        name: name?,
+        namespace: namespace?,
+        person: person?,
+        rights,
+        granted_by: None,
+        granted_at: None,
     }))
 }

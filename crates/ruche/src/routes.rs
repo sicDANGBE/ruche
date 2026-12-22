@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use ruche_config::{
-    Diagnostic, EnvolSpec, Kind, Listen, NamespaceSpec, Object, PolicySpec, PorteSpec, SecretSpec,
-    ServiceSpec, TlsVersion, Usage,
+    Diagnostic, DroitSpec, EnvolSpec, Kind, Listen, NamespaceSpec, Object, PersonneSpec,
+    PolicySpec, PorteSpec, SecretSpec, ServiceSpec, TlsVersion, Usage,
 };
 use ruche_core::NamespacePath;
 use ruche_net::PortRange;
@@ -136,9 +136,47 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
         }
         Object::Service(s) => return debug_secrets(store, s),
         Object::Secret(s) => return used_secret(store, s),
+        Object::Personne(p) => return same_uid(store, p),
+        Object::Droit(d) => return unknown_person(store, d),
         _ => Ok(()),
     };
     r.err().unwrap_or_default().into_iter().map(diag).collect()
+}
+
+fn people(store: &Store) -> Vec<PersonneSpec> {
+    store
+        .list(Kind::Personne, None)
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Personne(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Un uid désigne une seule personne : l'audit doit dire qui.
+fn same_uid(store: &Store, p: &PersonneSpec) -> Vec<Diagnostic> {
+    people(store)
+        .into_iter()
+        .filter(|o| o.uid == p.uid && o.name != p.name)
+        .map(|o| {
+            let mut d = Diagnostic::error(
+                "R1101",
+                format!("l'uid {} est déjà celui de `{}`", p.uid, o.name),
+            );
+            d.help = Some("un compte Unix par personne ; `id -u <compte>` donne son uid".into());
+            d
+        })
+        .collect()
+}
+
+fn unknown_person(store: &Store, d: &DroitSpec) -> Vec<Diagnostic> {
+    if people(store).iter().any(|p| p.name == d.person) {
+        return vec![];
+    }
+    let mut diag = Diagnostic::error("R1104", format!("personne inconnue : `{}`", d.person));
+    diag.help = Some("créez d'abord l'objet `personne` dans le namespace `plateforme`".into());
+    vec![diag]
 }
 
 fn debug_only(message: String) -> Vec<Diagnostic> {
@@ -374,6 +412,24 @@ mod tests {
         format!(
             "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"jeton\"\nnamespace = \"maison/site\"\ngenerer = 8\nusage = \"{usage}\"\n"
         )
+    }
+
+    const ALICE: &str = "api = \"ruche/v1\"\nkind = \"personne\"\nname = \"alice\"\nnamespace = \"plateforme\"\nuid = 1001\n";
+
+    #[test]
+    fn duplicate_uid_refused() {
+        let s = store(&[ALICE]);
+        assert!(check(&s, &obj(ALICE)).is_empty(), "réappliquer la même");
+        let bob = ALICE.replace("alice", "bob");
+        assert_eq!(codes(&check(&s, &obj(&bob))), ["R1101"]);
+        assert!(check(&s, &obj(&bob.replace("1001", "1002"))).is_empty());
+    }
+
+    #[test]
+    fn right_needs_a_known_person() {
+        let d = "api = \"ruche/v1\"\nkind = \"droit\"\nname = \"d\"\nnamespace = \"maison\"\npersonne = \"alice\"\ndroits = [\"debug\"]\n";
+        assert_eq!(codes(&check(&store(&[NS]), &obj(d))), ["R1104"]);
+        assert!(check(&store(&[NS, ALICE]), &obj(d)).is_empty());
     }
 
     #[test]
