@@ -245,6 +245,14 @@ mod tests {
         assert!(sent.contains("\"hash\""), "{sent}");
         assert_eq!(e.trail.kept(&ns), Kept::Verrouillee { jours: 365 });
         assert_eq!(e.trail.kept(&"b/x".parse().unwrap()), Kept::Locale);
+        // Une destination propre au projet passe avant celle du dessus.
+        e.put(&format!(
+            "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"y\"\nnamespace = \"a\"\n[trace]\nurl = \"{}\"\nregion = \"r\"\nidentifiant = \"k\"\nsecret = \"s3-trace\"\n",
+            e.s3.url("projet")
+        ))
+        .await;
+        let own = e.say("trace-ligne", "service/a/y/web").await.unwrap_err();
+        assert!(own.to_string().contains("de `a/y` absent"), "{own}");
         // Un verrou ignoré en silence se voit dès l'ouverture suivante.
         e.s3.set(|m| m.lock = LockMode::Ignore);
         e.say("trace-ouverture", WEB).await.unwrap();

@@ -266,13 +266,22 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(data: &Path, server_args: &[&str]) -> Daemon {
+        Daemon::start_as(&bin(), data, server_args)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Avec un autre binaire : une version précédente.
+    pub fn start_as(bin: &Path, data: &Path, server_args: &[&str]) -> Daemon {
         let socket = data.join("api.sock");
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(data.with_extension("log"))
             .unwrap();
-        let child = Command::new(bin())
+        let child = Command::new(bin)
             .arg("--socket")
             .arg(&socket)
             .args(["server", "--cgroup", CGROUP])

@@ -771,3 +771,240 @@ async fn long_pause_replaces_instance_and_closes_session() {
         std::thread::sleep(Duration::from_millis(300));
     }
 }
+
+/// Recette : rien de ce que rend un parcours normal ne contient un secret de
+/// l'application, ni le disque du nœud.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn debug_never_reveals_secret() {
+    let s = site().await;
+    let app = instances(&s.data)[0].1;
+    // Le témoin est bien là où l'application le lit.
+    assert_eq!(get(app, "/env/TOKEN").unwrap().1, SECRET);
+    let mut seen = Vec::new();
+    let mut keep = |what: &str, bytes: &[u8]| seen.push((what.to_owned(), bytes.to_vec()));
+    let mut session = |what: &str, args: &[&str], lines: &str| {
+        let (code, out, err) = s.script(args, lines);
+        println!("--- {what} {code:?}\n{out}\n--- {err}");
+        keep(what, (out + &err).as_bytes());
+    };
+    session(
+        "session",
+        &["--secret", "db-lecture"],
+        "env TOKEN\ncat /proc/1/environ\ncat /proc/2/environ\ncat /cible/proc/1/environ\n\
+         cat /cible/run/secrets/db\nread /cible/run/secrets\ncat /run/secrets/db\n\
+         cat /cible/etc/passwd\nget 8080 /\nquit\n",
+    );
+    let files = [
+        ("a.toml", debug_secret("jeton", "faux-jeton")),
+        ("b.toml", debug_secret("db", "fausse-base")),
+    ];
+    apply(&s.d.socket, &s._fs.mnt.path().join("objs2"), &files);
+    session(
+        "copie",
+        &["--copie"],
+        "sleep 3\nget 8080 /env/TOKEN\ncat /proc/2/environ\nread /cible/run/secrets\nquit\n",
+    );
+    let pcap = s._fs.mnt.path().join("t.pcap");
+    let mut c = s.debug(&["--capture", "-o", pcap.to_str().unwrap()]);
+    let start = Instant::now();
+    while std::fs::metadata(&pcap).map_or(0, |m| m.len()) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(get(app, "/env/TOKEN").unwrap().1, SECRET);
+    std::thread::sleep(Duration::from_secs(1));
+    ok(Command::new("kill").args(["-INT", &c.id().to_string()]));
+    c.wait().unwrap();
+    keep("capture", &std::fs::read(&pcap).unwrap());
+    for args in [
+        &["debug", "env", "web", "-n", "maison/site"][..],
+        &["debug", "ps", "web", "-n", "maison/site"],
+        &["debug", "sessions"],
+        &["audit", "list"],
+        &["get", "secret"],
+        &["status"],
+    ] {
+        let o = ruche(&s.d.socket, args);
+        assert!(o.status.success(), "{args:?}");
+        keep(&args.join(" "), &[o.stdout, o.stderr].concat());
+    }
+    keep("journal du démon", log_of(&s.data).as_bytes());
+    s.clean();
+    for (what, bytes) in &seen {
+        assert!(!bytes.is_empty() || what == "journal du démon", "{what}");
+        let found = bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes());
+        assert!(!found, "secret visible dans : {what}");
+    }
+    let grep = Command::new("grep")
+        .args(["-rla", SECRET])
+        .arg(&s.data)
+        .output()
+        .unwrap();
+    let hits = String::from_utf8_lossy(&grep.stdout);
+    assert!(hits.is_empty(), "secret sur le disque : {hits}");
+}
+
+/// Recette : une personne sans droit, puis le traçage, sa révocation, le
+/// changement des secrets vus et la vérification du journal.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn traced_then_revoked_then_secrets_changed() {
+    let mut s = site().await;
+    let refused = Alice::command(&s, &["debug", "web", "-n", "maison/site"])
+        .spawn()
+        .unwrap();
+    let (code, out) = output(refused);
+    assert!(code != Some(0) && out.contains("R1001"));
+
+    let alice = Alice::enrolled(&mut s);
+    let run = |args: &[&str]| {
+        let o = ruche(&s.d.socket, args);
+        let t = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+        println!("--- {args:?} {}\n{t}", o.status);
+        assert!(o.status.success());
+        t.into_owned()
+    };
+    let c = alice.trace(&s, "exec /usr/bin/strace -f -p 2\n");
+    let start = Instant::now();
+    while state_of(&s.id).1 == "0" {
+        assert!(start.elapsed() < Duration::from_secs(40), "jamais attaché");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let list = run(&["debug", "sessions"]);
+    assert!(list.contains("trace") && list.contains("alice"));
+    assert!(run(&["debug", "revoke", "web", "-n", "maison/site"]).contains("1 session(s)"));
+    let (code, out) = output(c);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("effaçable localement") && out.contains("session révoquée par uid:0"));
+    s.clean();
+    let (state, tracer) = state_of(&s.id);
+    assert!(tracer == "0" && !state.starts_with(['T', 't']), "{state}");
+
+    let status = run(&["status"]);
+    assert!(status.contains("ruche secret set jeton -n maison/site"));
+    assert!(status.contains("ruche secret set db -n maison/site"));
+    let list = run(&["secret", "rotate", "--service", "web", "-n", "maison/site"]);
+    assert!(list.contains("ruche secret set jeton"));
+    let mut set = Command::new(bin())
+        .arg("--socket")
+        .arg(&s.d.socket)
+        .args(["secret", "set", "jeton", "-n", "maison/site"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    set.stdin.take().unwrap().write_all(b"neuf\n").unwrap();
+    assert!(set.wait().unwrap().success());
+    let start = Instant::now();
+    while !matches!(instances(&s.data).as_slice(),
+        [(id, a)] if *id != s.id && get(*a, "/env/TOKEN").is_some_and(|(_, v)| v == "neuf"))
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(90),
+            "{}",
+            log_of(&s.data)
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let status = run(&["status"]);
+    assert!(!status.contains("set jeton") && status.contains("set db"));
+    assert!(run(&["audit", "verify"]).contains('✓'));
+}
+
+fn rss_kib(pid: u32) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let l = s.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap();
+    l.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn twenty_sessions_leave_memory_flat() {
+    let s = site().await;
+    std::thread::sleep(Duration::from_secs(5));
+    let mut all = vec![rss_kib(s.d.pid())];
+    for _ in 0..20 {
+        assert_eq!(s.script(&[], "quit\n").0, Some(0));
+        all.push(rss_kib(s.d.pid()));
+    }
+    s.clean();
+    std::thread::sleep(Duration::from_secs(5));
+    all.push(rss_kib(s.d.pid()));
+    println!("RSS du démon (Kio) : {all:?}");
+    // La première session charge ce qui sert à toutes ; ensuite, plus rien.
+    let (warm, last) = (all[2], all[all.len() - 1]);
+    assert!(last < warm + 1024, "fuite : {warm} puis {last} Kio");
+    // Seuil du produit : 10 Mio pour le binaire publié, optimisé en taille. Celui
+    // des tests en prend le double ; `RUCHE_BIN` permet de mesurer l'autre.
+    assert!(last <= 20 * 1024, "{last} Kio au repos");
+}
+
+/// Mise à jour en place depuis le jalon 1 : mêmes processus, puis le débogage
+/// fonctionne. Sans le binaire du jalon 1 (`RUCHE_J1`), rien à vérifier.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn in_place_upgrade_keeps_processes() {
+    let Some(old) = std::env::var_os("RUCHE_J1") else {
+        println!("RUCHE_J1 absent : mise à jour non testée");
+        return;
+    };
+    let reg = TestRegistry::start().await;
+    let image = probe_image_cmd(&reg, "1000", "web", &["http", "8080"]);
+    let tools = probe_image_cmd(&reg, "", "outils", &["shell"]);
+    let registry = reg.registry();
+    let fs = ext4();
+    Purge::now();
+    let _purge = Purge;
+    let data = fs.mnt.path().join("data");
+    let mirror = format!("{registry}=http://{registry}");
+    let shares = init(&data);
+    let d = Daemon::start_as(Path::new(&old), &data, &["--miroir", &mirror]);
+    unlock(&d.socket, &shares);
+    let maison = format!("registres = [\"{registry}\"]\n");
+    let web = format!(
+        "ports = [8080]\n[image]\nref = \"{image}\"\n[resources]\ncpu = \"200m\"\nmemory = \"64Mi\"\n[probe]\nhttp = \"/\"\nport = 8080\n[env]\nTOKEN = {{ secret = \"jeton\" }}\n[volumes.data]\npath = \"/data\"\n"
+    );
+    let jeton = format!("valeur = \"{SECRET}\"\n");
+    let files = [
+        ("a.toml", toml("namespace", "plateforme", "maison", &maison)),
+        ("b.toml", toml("namespace", "maison", "site", "")),
+        ("d.toml", toml("secret", "maison/site", "jeton", &jeton)),
+        ("g.toml", toml("service", "maison/site", "web", &web)),
+    ];
+    apply(&d.socket, &fs.mnt.path().join("objs"), &files);
+    let (id, addr) = wait_ready(&data);
+    let before = pid_of(&id);
+    d.stop();
+
+    let d = Daemon::start(&data, &["--miroir", &mirror]);
+    unlock(&d.socket, &shares);
+    // Plusieurs passages du réconciliateur.
+    std::thread::sleep(Duration::from_secs(20));
+    assert_eq!(instances(&data), [(id.clone(), addr)], "{}", log_of(&data));
+    assert_eq!(pid_of(&id), before, "mêmes processus");
+    assert_eq!(get(addr, "/env/TOKEN").unwrap().1, SECRET);
+    let verify = ruche(&d.socket, &["audit", "verify"]);
+    assert!(
+        verify.status.success(),
+        "journal du jalon 1 toujours valide"
+    );
+
+    let socle = format!("[debug]\noutils = \"{tools}\"\n");
+    let files = [("c.toml", toml("policy", "plateforme", "socle", &socle))];
+    apply(&d.socket, &fs.mnt.path().join("objs2"), &files);
+    let mut c = Command::new(bin())
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["debug", "web", "-n", "maison/site"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = b"get 8080 /\nenv TOKEN\nquit 6\n";
+    c.stdin.take().unwrap().write_all(lines).unwrap();
+    let (code, out) = output(c);
+    assert_eq!(code, Some(6));
+    assert!(!out.contains(SECRET));
+    assert_eq!(pid_of(&id), before);
+}

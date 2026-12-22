@@ -161,3 +161,6 @@ Un code ne sert qu'une fois, et cinq codes faux de suite bloquent quinze
 minutes, même si le démon redémarre. Téléphone perdu :
 `ruche mfa reinitialiser alice`, puis une nouvelle invitation. L'heure du nœud
 doit être juste (NTP).
+
+Pour ouvrir une session, tracer un service ou vérifier qui l'a fait :
+[Déboguer un service](guide-debogage.md).
