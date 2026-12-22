@@ -416,6 +416,7 @@ impl RuntimeDriver {
                 source: dir.join(f),
                 target: format!("/etc/{f}"),
                 readonly: true,
+                noexec: false,
             });
         }
         self.0

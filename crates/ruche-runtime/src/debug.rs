@@ -1,0 +1,260 @@
+//! Conteneurs de débogage : à côté d'une instance, jamais dedans.
+//!
+//! Une session a sa propre plage d'uid, son espace de processus et son
+//! cgroup. Elle partage au plus le réseau de l'instance, dont elle voit la
+//! racine en lecture seule sous [`CIBLE`]. Le noyau lui refuse donc
+//! l'environnement, la mémoire et les secrets de l'application.
+
+use std::io::{IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags,
+};
+use rustix::termios::Winsize;
+
+use crate::garde::Garde;
+use crate::instance::{InstanceStatus, Runtime};
+use crate::spec::{
+    BindMount, Confidentiel, ContainerConfig, ContainerSpec, UidRange, VolumeMount, build_spec,
+};
+use crate::{RuntimeError, rootfs};
+
+/// Racine de l'application, vue depuis la session.
+pub const CIBLE: &str = "/cible";
+
+/// Attente du terminal après un lancement réussi (il est déjà envoyé).
+const TTY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Session prête à ouvrir.
+#[derive(Debug, Clone)]
+pub struct DebugSpec {
+    /// Conteneur.
+    pub base: ContainerSpec,
+    /// Durée de vie.
+    pub ttl: Duration,
+}
+
+/// Pourquoi une session est finie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndReason {
+    /// Le programme est sorti.
+    Exited(i32),
+    /// Tuée : échéance, fermeture ou perte du démon.
+    Killed,
+}
+
+/// Session ouverte. La détruire la tue.
+#[derive(Debug)]
+pub struct Console {
+    /// Terminal, côté démon.
+    pub master: OwnedFd,
+    /// Pid hôte de l'init de la session.
+    pub pid: u32,
+    /// Garde.
+    pub garde: Garde,
+}
+
+impl Console {
+    /// Change la taille du terminal.
+    pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
+        let size = Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        Ok(rustix::termios::tcsetwinsize(&self.master, size)?)
+    }
+}
+
+/// Sessions de débogage d'un nœud, hors de la vue du réconciliateur.
+#[derive(Debug, Clone)]
+pub struct DebugRuntime(Runtime);
+
+impl DebugRuntime {
+    /// Voir [`Runtime::new`] ; les deux dossiers doivent être propres au débogage.
+    pub fn new(
+        state_root: impl Into<PathBuf>,
+        cgroup_root: impl Into<PathBuf>,
+        helper: impl Into<PathBuf>,
+    ) -> Result<Self, RuntimeError> {
+        Runtime::new(state_root, cgroup_root, helper).map(DebugRuntime)
+    }
+
+    /// Prépare le cgroup parent, puis tue et efface les sessions laissées par
+    /// un démon précédent. Renvoie leurs identifiants.
+    pub async fn prepare(&self) -> Result<Vec<String>, RuntimeError> {
+        self.0.prepare_cgroups()?;
+        // Le débogage passe après les applications quand le CPU manque.
+        let weight = self.0.cgroup_root.join("cpu.weight");
+        std::fs::write(&weight, "1").map_err(|e| RuntimeError::io(&weight, e))?;
+        let mut left: Vec<String> = [&self.0.state_root, &self.0.cgroup_root]
+            .into_iter()
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        left.dedup();
+        for id in &left {
+            self.close(id).await?;
+        }
+        Ok(left)
+    }
+
+    /// Monte la racine d'une session et construit sa spécification. `cible` :
+    /// racine montée de l'application et ses volumes, montrés en lecture seule.
+    pub fn session(
+        &self,
+        cfg: &ContainerConfig<'_>,
+        lower_dirs: &[PathBuf],
+        range: UidRange,
+        netns: Option<&Path>,
+        cible: Option<(&Path, &[VolumeMount])>,
+        ttl: Duration,
+    ) -> Result<(DebugSpec, Confidentiel), RuntimeError> {
+        let dir = self.0.instance_dir(&cfg.id);
+        let r = (|| {
+            let io = |e| RuntimeError::io(&dir, e);
+            std::fs::create_dir_all(&dir).map_err(io)?;
+            // Ce qu'on télécharge ne regarde que la session : ni les autres
+            // comptes de l'hôte, ni les autres conteneurs.
+            std::os::unix::fs::chown(&dir, Some(range.start), Some(range.start)).map_err(io)?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
+            let size = cfg.memory.0;
+            let root = rootfs::mount_debug_rootfs(&self.0.helper, &dir, lower_dirs, range, size)?;
+            // root du conteneur, sans aucune capacité : il installe des outils
+            // dans sa propre racine et rien d'autre.
+            let mut image = cfg.image.clone();
+            image.user = None;
+            let cfg = ContainerConfig {
+                image: &image,
+                ..cfg.clone()
+            };
+            let (mut spec, secret) = build_spec(&cfg, &root, range, netns)?;
+            spec.tty = true;
+            spec.readonly_rootfs = false;
+            spec.capabilities.clear();
+            if let Some((app, volumes)) = cible {
+                let ro = |source: PathBuf, target: String| BindMount {
+                    source,
+                    target,
+                    readonly: true,
+                    noexec: true,
+                };
+                spec.mounts.push(ro(app.to_path_buf(), CIBLE.into()));
+                for v in volumes {
+                    spec.mounts
+                        .push(ro(v.host.clone(), format!("{CIBLE}{}", v.target)));
+                }
+            }
+            Ok((DebugSpec { base: spec, ttl }, secret))
+        })();
+        if r.is_err() {
+            let _ = rootfs::unmount_rootfs(&dir);
+            let _ = self.0.remove(&cfg.id);
+        }
+        r
+    }
+
+    /// Ouvre la session ; en cas d'échec, il n'en reste rien.
+    pub async fn open(
+        &self,
+        spec: DebugSpec,
+        secret: Confidentiel,
+    ) -> Result<Console, RuntimeError> {
+        let id = spec.base.id.clone();
+        let r = self.open_inner(spec, secret).await;
+        if r.is_err() {
+            let _ = self.close(&id).await;
+        }
+        r
+    }
+
+    async fn open_inner(
+        &self,
+        spec: DebugSpec,
+        secret: Confidentiel,
+    ) -> Result<Console, RuntimeError> {
+        let id = &spec.base.id;
+        let cgroup = self.0.cgroup(id);
+        // La garde d'abord : à aucun moment une session ne tourne sans elle.
+        let garde = Garde::arm(&self.0.helper, cgroup.dir(), spec.ttl)?;
+        let io = |e| RuntimeError::io("canal du terminal", e);
+        let (ours, peer) = std::os::unix::net::UnixStream::pair().map_err(io)?;
+        ours.set_nonblocking(true).map_err(io)?;
+        let mut channel = tokio::net::UnixStream::from_std(ours).map_err(io)?;
+        let pid = self
+            .0
+            .create_session(&spec.base, secret, &mut channel, peer)
+            .await?;
+        let master = tokio::time::timeout(TTY_TIMEOUT, recv_fd(&channel))
+            .await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+            .map_err(io)?;
+        Ok(Console { master, pid, garde })
+    }
+
+    /// Raison de la fin d'une session ; `None` si elle tourne encore.
+    pub fn ended(&self, id: &str) -> Option<EndReason> {
+        match self.0.status(id) {
+            InstanceStatus::Running(_) => None,
+            InstanceStatus::Exited(Some(code)) => Some(EndReason::Exited(code)),
+            InstanceStatus::Exited(None) | InstanceStatus::Unknown => Some(EndReason::Killed),
+        }
+    }
+
+    /// Tue la session et efface tout ce qu'elle contenait.
+    pub async fn close(&self, id: &str) -> Result<(), RuntimeError> {
+        self.0.stop(id, Duration::ZERO).await?;
+        // Ramasse son init s'il nous est revenu.
+        let _ = self.0.status(id);
+        rootfs::unmount_rootfs(&self.0.instance_dir(id))?;
+        self.0.remove(id)
+    }
+}
+
+/// Envoie un descripteur sur un canal.
+pub(crate) fn send_fd(channel: &OwnedFd, fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    let fds = [fd];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    control.push(SendAncillaryMessage::ScmRights(&fds));
+    rustix::net::sendmsg(
+        channel,
+        &[IoSlice::new(b"t")],
+        &mut control,
+        SendFlags::NOSIGNAL,
+    )?;
+    Ok(())
+}
+
+/// Reçoit un descripteur ; une fermeture sans envoi est une erreur.
+async fn recv_fd(channel: &tokio::net::UnixStream) -> std::io::Result<OwnedFd> {
+    channel
+        .async_io(tokio::io::Interest::READABLE, || {
+            let mut byte = [0u8; 1];
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            rustix::net::recvmsg(
+                channel.as_fd(),
+                &mut [IoSliceMut::new(&mut byte)],
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            )?;
+            control
+                .drain()
+                .find_map(|m| match m {
+                    RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+                    _ => None,
+                })
+                .ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into())
+        })
+        .await
+}

@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 /// Clé du blob dans l'état.
 pub const BLOB: &str = "node/1/alloc";
 
+/// Préfixe des sessions dans `slots` : `!` n'est permis dans aucun namespace.
+const SESSION: &str = "!debug/";
+
 /// Attributions du nœud.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alloc {
@@ -41,7 +44,29 @@ impl Alloc {
     /// Plage d'uid du projet, attribuée au premier appel. La tranche 0
     /// (100 000–165 535) est laissée aux `subuid` habituels des utilisateurs.
     pub fn uid_range(&mut self, ns: &NamespacePath) -> UidRange {
-        let key = ns.to_string();
+        self.slot(ns.to_string())
+    }
+
+    /// Plage propre à une session de débogage, à rendre avec
+    /// [`Alloc::release_session`].
+    #[allow(dead_code)] // branché avec `ruche debug` (tâche 8)
+    pub fn session_range(&mut self, session: &str) -> UidRange {
+        self.slot(format!("{SESSION}{session}"))
+    }
+
+    /// Rend la plage d'une session.
+    #[allow(dead_code)] // branché avec `ruche debug` (tâche 8)
+    pub fn release_session(&mut self, session: &str) {
+        self.slots.remove(&format!("{SESSION}{session}"));
+    }
+
+    /// Rend les plages des sessions d'un démon précédent.
+    #[allow(dead_code)] // branché avec `ruche debug` (tâche 8)
+    pub fn release_sessions(&mut self) {
+        self.slots.retain(|k, _| !k.starts_with(SESSION));
+    }
+
+    fn slot(&mut self, key: String) -> UidRange {
         if let Some(s) = self.slots.get(&key) {
             return UidRange::for_slot(*s);
         }
@@ -71,6 +96,20 @@ mod tests {
         assert_eq!(a.uid_range(&ns("maison/site")), x, "stable");
         let back: Alloc = serde_json::from_slice(&a.to_bytes()).unwrap();
         assert_eq!(back, a, "aller-retour");
+    }
+
+    #[test]
+    fn uid_range_differs_from_app_and_is_returned() {
+        let mut a = Alloc::default();
+        let app = a.uid_range(&ns("debug/s1"));
+        let s = a.session_range("s1");
+        assert_ne!(s, app);
+        assert_ne!(a.session_range("s2"), s, "une par session");
+        a.release_session("s1");
+        assert_eq!(a.session_range("s3"), s, "rendue puis reprise");
+        a.release_sessions();
+        assert_eq!(a.uid_range(&ns("debug/s1")), app, "application intacte");
+        assert_eq!(a.session_range("s4"), s);
     }
 
     #[test]

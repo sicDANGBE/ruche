@@ -11,6 +11,10 @@ fn code(e: std::io::Error) -> ExitCode {
 /// Point d'entrée.
 pub fn probe_main(args: &[String]) -> ExitCode {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Lancée par `shell`, qui bloque SIGINT pour lui-même.
+    let mut int = nix::sys::signal::SigSet::empty();
+    int.add(nix::sys::signal::Signal::SIGINT);
+    let _ = int.thread_unblock();
     match a.as_slice() {
         ["exit", n] => ExitCode::from(n.parse::<u8>().unwrap_or(255)),
         ["uid"] => {
@@ -46,9 +50,66 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             std::hint::black_box(&v);
             ExitCode::SUCCESS
         }
+        ["shell"] => shell(),
+        ["get", port, path] => get(port, path),
+        ["pids"] => {
+            let pids: Vec<String> = std::fs::read_dir("/proc")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                .collect();
+            println!("{}", pids.join(" "));
+            ExitCode::SUCCESS
+        }
+        ["kill", pid] => {
+            let pid = nix::unistd::Pid::from_raw(pid.parse().unwrap_or(-1));
+            match nix::sys::signal::kill(pid, None) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => ExitCode::from(e as i32 as u8),
+            }
+        }
+        ["env", name] => match std::env::var(name) {
+            Ok(v) => {
+                println!("{v}");
+                ExitCode::SUCCESS
+            }
+            Err(_) => ExitCode::from(libc::ENOENT as u8),
+        },
+        ["caps"] => {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let f = |k: &str| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix(k))
+                    .unwrap_or("?")
+                    .trim()
+                    .to_string()
+            };
+            println!("{} {} {}", f("CapEff:"), f("CapBnd:"), f("NoNewPrivs:"));
+            ExitCode::SUCCESS
+        }
+        ["ptrace", pid] => {
+            let pid = nix::unistd::Pid::from_raw(pid.parse().unwrap_or(-1));
+            match nix::sys::ptrace::attach(pid) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => ExitCode::from(e as i32 as u8),
+            }
+        }
+        ["taille"] => match rustix::termios::tcgetwinsize(std::io::stdin()) {
+            Ok(w) => {
+                println!("{} {}", w.ws_row, w.ws_col);
+                ExitCode::SUCCESS
+            }
+            Err(e) => code(e.into()),
+        },
+        ["exec", path] => {
+            use std::os::unix::process::CommandExt;
+            code(std::process::Command::new(path).exec())
+        }
         _ => {
             eprintln!(
-                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT"
+                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | shell | get PORT CHEMIN | pids | kill PID | env NOM | caps | ptrace PID | taille | exec CHEMIN"
             );
             ExitCode::from(2)
         }
@@ -76,6 +137,56 @@ fn keyctl() -> ExitCode {
         code(std::io::Error::last_os_error())
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Mini-interpréteur : chaque ligne est une action de la sonde, lancée dans un
+/// processus à part ; `quit` termine. Affiche `[fin CODE]` après chacune.
+fn shell() -> ExitCode {
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal, sigprocmask};
+    use std::os::unix::process::ExitStatusExt;
+    // Ctrl-C vise la commande en cours (la sonde lancée se débloque).
+    let mut set = SigSet::empty();
+    set.add(Signal::SIGINT);
+    let _ = sigprocmask(SigmaskHow::SIG_BLOCK, Some(&set), None);
+    for line in std::io::stdin().lines() {
+        let Ok(line) = line else { break };
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        if words == ["quit"] {
+            return ExitCode::SUCCESS;
+        }
+        let r = std::process::Command::new("/proc/self/exe")
+            .arg("__probe")
+            .args(&words)
+            .status();
+        let n = match r {
+            Ok(s) => s.code().or(s.signal().map(|s| 128 + s)).unwrap_or(255),
+            Err(e) => e.raw_os_error().unwrap_or(255),
+        };
+        println!("[fin {n}]");
+    }
+    ExitCode::SUCCESS
+}
+
+/// Requête HTTP vers `127.0.0.1:port` ; affiche le corps.
+fn get(port: &str, path: &str) -> ExitCode {
+    use std::io::{Read, Write};
+    let r =
+        std::net::TcpStream::connect(("127.0.0.1", port.parse().unwrap_or(0))).and_then(|mut s| {
+            write!(s, "GET {path} HTTP/1.0\r\n\r\n")?;
+            let mut b = String::new();
+            s.read_to_string(&mut b)?;
+            Ok(b)
+        });
+    match r {
+        Ok(b) => {
+            println!("{}", b.split_once("\r\n\r\n").map_or("", |x| x.1));
+            ExitCode::SUCCESS
+        }
+        Err(e) => code(e),
     }
 }
 

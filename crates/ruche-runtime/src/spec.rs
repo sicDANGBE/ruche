@@ -86,6 +86,9 @@ pub struct BindMount {
     pub target: String,
     /// Lecture seule.
     pub readonly: bool,
+    /// Rien ne s'y exécute.
+    #[serde(default)]
+    pub noexec: bool,
 }
 
 /// tmpfs borné.
@@ -219,6 +222,9 @@ pub struct ContainerSpec {
     pub pids_max: u64,
     /// `RLIMIT_NOFILE`.
     pub nofile: u64,
+    /// Session de débogage : terminal remis au démon.
+    #[serde(default)]
+    pub tty: bool,
 }
 
 impl ContainerSpec {
@@ -287,6 +293,7 @@ pub fn build_spec(
             source: v.host.clone(),
             target: v.target.clone(),
             readonly: false,
+            noexec: false,
         })
         .collect();
     let mut writable_paths: Vec<String> =
@@ -314,6 +321,7 @@ pub fn build_spec(
         cpu_millis: cfg.cpu.0,
         pids_max: PIDS_MAX,
         nofile: NOFILE,
+        tty: false,
     };
     let fichiers = cfg
         .files

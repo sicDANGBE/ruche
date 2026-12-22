@@ -49,6 +49,7 @@ fn main() -> ExitCode {
     match args.get(1).map(String::as_str) {
         Some("__run") => return ruche_runtime::run_main(&args[2..]),
         Some("__userns") => return ruche_runtime::rootfs::userns_main(),
+        Some("__garde") => return ruche_runtime::garde_main(&args[2..]),
         Some("__probe") => return ruche_runtime::probe::probe_main(&args[2..]),
         _ => {}
     }

@@ -9,6 +9,7 @@
 #   scripts/it-vm.sh ssh [cmd]          commande dans la VM
 #   scripts/it-vm.sh down               arrête la VM
 #
+# RUCHE_IT_FILTER=nom : ne lance que les tests dont le nom contient `nom`.
 # Variables : RUCHE_VM_DIR (défaut /root/vm), RUCHE_VM_IMAGE (image cloud noble).
 set -eu
 
@@ -67,6 +68,9 @@ EOF
 
 tests() {
   mkdir -p "$ROOT/target/it"
+  # Sans KVM, un binaire optimisé et sans symboles va dix fois plus vite.
+  export CARGO_PROFILE_DEV_OPT_LEVEL=2 CARGO_PROFILE_DEV_DEBUG=0
+  export CARGO_PROFILE_TEST_OPT_LEVEL=2 CARGO_PROFILE_TEST_DEBUG=0
   # Binaire ruche (assistant runtime et init) puis binaires de test, tous statiques.
   cargo build -q --target $TARGET -p ruche
   cp "$ROOT/target/$TARGET/debug/ruche" "$ROOT/target/it/ruche"
@@ -82,7 +86,7 @@ tests() {
   while read -r exe; do
     name=$(basename "$exe")
     cp "$exe" "$ROOT/target/it/$name"
-    echo "echo \"== $name\"; RUCHE_IT=1 $PEB RUCHE_BIN=/ruche/ruche /ruche/$name --ignored --test-threads=1 || fail=1" >> "$ROOT/target/it/run.sh"
+    echo "echo \"== $name\"; RUCHE_IT=1 $PEB RUCHE_BIN=/ruche/ruche /ruche/$name --ignored --test-threads=1 ${RUCHE_IT_FILTER:-} || fail=1" >> "$ROOT/target/it/run.sh"
   done < "$ROOT/target/it/list"
   ssh_vm "cd /tmp && fail=0; . /ruche/run.sh; exit \$fail"
 }

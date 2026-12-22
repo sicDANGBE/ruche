@@ -28,9 +28,9 @@ pub enum InstanceStatus {
 /// Runtime de conteneurs.
 #[derive(Debug, Clone)]
 pub struct Runtime {
-    state_root: PathBuf,
-    cgroup_root: PathBuf,
-    helper: PathBuf,
+    pub(crate) state_root: PathBuf,
+    pub(crate) cgroup_root: PathBuf,
+    pub(crate) helper: PathBuf,
 }
 
 fn check_id(id: &str) -> Result<(), RuntimeError> {
@@ -83,11 +83,11 @@ impl Runtime {
         })
     }
 
-    fn instance_dir(&self, id: &str) -> PathBuf {
+    pub(crate) fn instance_dir(&self, id: &str) -> PathBuf {
         self.state_root.join(id)
     }
 
-    fn cgroup(&self, id: &str) -> Cgroup {
+    pub(crate) fn cgroup(&self, id: &str) -> Cgroup {
         Cgroup::new(self.cgroup_root.join(id))
     }
 
@@ -99,36 +99,70 @@ impl Runtime {
         spec: &ContainerSpec,
         secret: Confidentiel,
     ) -> Result<u32, RuntimeError> {
+        // 0711 : traversable par les uid du conteneur, pas listable.
+        let dir = self.write_spec(spec, 0o711)?;
+        let mut child = self.helper(&spec.id, Stdio::piped())?;
+        let stdin = child.stdin.take().expect("entrée pipée");
+        self.launch(&dir, spec, secret, child, stdin).await
+    }
+
+    /// Comme [`Runtime::create`], mais l'entrée standard de l'assistant est un
+    /// canal (socket) gardé par l'appelant : il y recevra le terminal.
+    pub(crate) async fn create_session(
+        &self,
+        spec: &ContainerSpec,
+        secret: Confidentiel,
+        channel: &mut tokio::net::UnixStream,
+        peer: std::os::unix::net::UnixStream,
+    ) -> Result<u32, RuntimeError> {
+        let dir = self.write_spec(spec, 0o700)?;
+        let child = self.helper(&spec.id, Stdio::from(std::os::fd::OwnedFd::from(peer)))?;
+        self.launch(&dir, spec, secret, child, channel).await
+    }
+
+    fn write_spec(&self, spec: &ContainerSpec, mode: u32) -> Result<PathBuf, RuntimeError> {
         check_id(&spec.id)?;
         let dir = self.instance_dir(&spec.id);
         fs::DirBuilder::new()
             .recursive(true)
-            .mode(0o711)
+            .mode(mode)
             .create(&dir)
             .map_err(|e| RuntimeError::io(&dir, e))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o711))
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode))
             .map_err(|e| RuntimeError::io(&dir, e))?;
         let json = serde_json::to_vec_pretty(spec).map_err(|e| RuntimeError::io(&dir, e.into()))?;
         write_private(&dir.join(SPEC_FILE), &json)
             .map_err(|e| RuntimeError::io(dir.join(SPEC_FILE), e))?;
-        let trame = secret.trame().map_err(|e| RuntimeError::io(&dir, e))?;
-        drop(secret);
-        let mut child = tokio::process::Command::new(&self.helper)
+        Ok(dir)
+    }
+
+    fn helper(&self, id: &str, stdin: Stdio) -> Result<tokio::process::Child, RuntimeError> {
+        tokio::process::Command::new(&self.helper)
             .arg("__run")
-            .arg(&dir)
-            .arg(self.cgroup(&spec.id).dir())
+            .arg(self.instance_dir(id))
+            .arg(self.cgroup(id).dir())
             .env_clear()
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| RuntimeError::io(&self.helper, e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // Un assistant mort avant d'avoir tout lu dit pourquoi sur sa
-            // sortie d'erreur : c'est ce message qui compte.
-            let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, &trame).await;
-        }
-        drop(trame);
+            .map_err(|e| RuntimeError::io(&self.helper, e))
+    }
+
+    async fn launch(
+        &self,
+        dir: &Path,
+        spec: &ContainerSpec,
+        secret: Confidentiel,
+        child: tokio::process::Child,
+        mut stdin: impl tokio::io::AsyncWrite + Unpin,
+    ) -> Result<u32, RuntimeError> {
+        let trame = secret.trame().map_err(|e| RuntimeError::io(dir, e))?;
+        drop(secret);
+        // Un assistant mort avant d'avoir tout lu dit pourquoi sur sa
+        // sortie d'erreur : c'est ce message qui compte.
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, &trame).await;
+        drop((trame, stdin));
         let out = child
             .wait_with_output()
             .await
@@ -141,7 +175,7 @@ impl Runtime {
                 message,
             });
         }
-        read_pid(&dir).ok_or_else(|| RuntimeError::Start {
+        read_pid(dir).ok_or_else(|| RuntimeError::Start {
             id: spec.id.clone(),
             message: "pid absent".into(),
         })

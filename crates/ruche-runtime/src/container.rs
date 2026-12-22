@@ -103,6 +103,15 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
     let secret = ctx(Confidentiel::lire(std::io::stdin().lock()), || {
         "environnement non reçu".into()
     })?;
+    // Session de débogage : l'entrée standard est un canal vers le démon, qui
+    // recevra par là le terminal.
+    let channel = if spec.tty {
+        Some(ctx(std::io::stdin().as_fd().try_clone_to_owned(), || {
+            "canal du démon".into()
+        })?)
+    } else {
+        None
+    };
     let seccomp = crate::seccomp::build_filter()?;
 
     // Cgroup d'abord : tous les descendants y naissent.
@@ -162,12 +171,15 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
         Forked::Child => {
             drop((ready_r, mapped_w, pid_r, report_r));
             stage1(
-                &spec, secret, netns, ready_w, mapped_r, pid_w, report_w, log, exit_file, &seccomp,
+                &spec, secret, netns, ready_w, mapped_r, pid_w, report_w, log, exit_file, channel,
+                &seccomp,
             )
         }
         Forked::Parent(p1) => {
             drop(secret);
-            drop((ready_w, mapped_r, pid_w, report_w, log, exit_file, netns));
+            drop((
+                ready_w, mapped_r, pid_w, report_w, log, exit_file, netns, channel,
+            ));
             // P0 quitte le cgroup de l'instance : un cgroup.kill ne doit pas l'atteindre.
             if let Some(home) = &home {
                 let _ = fs::write(home.join("cgroup.procs"), std::process::id().to_string());
@@ -248,6 +260,7 @@ fn stage1(
     report: OwnedFd,
     log: File,
     exit_file: File,
+    channel: Option<OwnedFd>,
     seccomp: &[seccompiler::BpfProgram],
 ) -> ! {
     let r = (|| -> Res<()> {
@@ -282,7 +295,7 @@ fn stage1(
     match fork() {
         Ok(Forked::Child) => {
             drop(pid_w);
-            init(spec, secret, report, log, exit_file, seccomp)
+            init(spec, secret, report, log, exit_file, channel, seccomp)
         }
         Ok(Forked::Parent(p2)) => {
             let _ = rustix::io::write(&pid_w, p2.as_raw().to_string().as_bytes());
@@ -315,11 +328,16 @@ fn init(
     report: OwnedFd,
     log: File,
     exit_file: File,
+    channel: Option<OwnedFd>,
     seccomp: &[seccompiler::BpfProgram],
 ) -> ! {
     if let Err(e) = prepare(spec, &secret.fichiers, &log) {
         die(&report, &e);
     }
+    let tty = match channel.map(|c| open_tty(&c)).transpose() {
+        Ok(t) => t,
+        Err(e) => die(&report, &e),
+    };
     // Signaux bloqués avant le fork : aucun ne se perd entre les deux.
     let mut set = SigSet::empty();
     set.add(Signal::SIGCHLD);
@@ -338,7 +356,13 @@ fn init(
         Ok(Forked::Child) => {
             drop(exit_file);
             let _ = nix::sys::signal::sigprocmask(SigmaskHow::SIG_UNBLOCK, Some(&set), None);
-            if let Err(e) = crate::landlock::restrict(&spec.writable_paths, &log) {
+            let r = match &tty {
+                Some(t) => {
+                    take_tty(t).and_then(|()| crate::landlock::restrict(&session_writable(), &log))
+                }
+                None => crate::landlock::restrict(&spec.writable_paths, &log),
+            };
+            if let Err(e) = r {
                 die(&report, &e);
             }
             let err = std::process::Command::new(&spec.args[0])
@@ -360,7 +384,44 @@ fn init(
     drop(secret);
     // Plus rien à signaler : seule la charge garde le tube jusqu'à son exec.
     drop(report);
+    // Seule la session tient le terminal : il se ferme avec elle.
+    drop(tty);
     supervise(child, &set, exit_file)
+}
+
+/// Ouvre un terminal dans le `devpts` du conteneur, envoie le côté maître au
+/// démon et garde l'autre pour la session.
+fn open_tty(channel: &OwnedFd) -> Res<OwnedFd> {
+    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let master = ctx(openpt(flags), || "terminal".into())?;
+    ctx(unlockpt(&master), || "terminal".into())?;
+    let slave = ctx(ioctl_tiocgptpeer(&master, flags), || "terminal".into())?;
+    ctx(crate::debug::send_fd(channel, master.as_fd()), || {
+        "envoi du terminal au démon".into()
+    })?;
+    Ok(slave)
+}
+
+/// Prend le terminal comme terminal de contrôle et comme entrées-sorties.
+fn take_tty(slave: &OwnedFd) -> Res<()> {
+    let what = || "terminal de contrôle".to_string();
+    ctx(rustix::process::setsid(), what)?;
+    ctx(rustix::process::ioctl_tiocsctty(slave), what)?;
+    ctx(rustix::stdio::dup2_stdin(slave), what)?;
+    ctx(rustix::stdio::dup2_stdout(slave), what)?;
+    ctx(rustix::stdio::dup2_stderr(slave), what)
+}
+
+/// Une session écrit partout chez elle, jamais dans la racine de l'application.
+fn session_writable() -> Vec<String> {
+    fs::read_dir("/")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().display().to_string())
+        .filter(|p| p != crate::debug::CIBLE)
+        .collect()
 }
 
 /// Boucle de l'init : relaie les signaux, ramasse les zombies, écrit le code de sortie.
@@ -498,6 +559,9 @@ fn prepare(spec: &ContainerSpec, secrets: &[FichierSecret], log: &File) -> Res<(
         let mut flags = MountFlags::BIND | nosuid;
         if b.readonly {
             flags |= MountFlags::RDONLY;
+        }
+        if b.noexec {
+            flags |= MountFlags::NOEXEC;
         }
         remount(&target, flags)?;
     }
