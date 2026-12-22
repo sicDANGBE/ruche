@@ -1,9 +1,12 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use ruche_core::{Cpu, Memory};
 use ruche_image::ImageConfig;
-use ruche_runtime::seccomp;
-use ruche_runtime::spec::{ALLOWED_CAPS, ContainerConfig, UidRange, VolumeMount, build_spec};
+use ruche_runtime::spec::{
+    ALLOWED_CAPS, Confidentiel, ContainerConfig, UidRange, VolumeMount, build_spec,
+};
+use ruche_runtime::{Runtime, seccomp};
 
 fn image() -> ImageConfig {
     ImageConfig {
@@ -60,7 +63,7 @@ fn range() -> UidRange {
 #[test]
 fn rootfs_readonly() {
     let r = rootfs();
-    let s = build_spec(&config(&image()), r.path(), range(), None).unwrap();
+    let (s, _) = build_spec(&config(&image()), r.path(), range(), None).unwrap();
     assert!(s.readonly_rootfs);
     let tmp: Vec<_> = s.tmpfs.iter().map(|t| t.target.as_str()).collect();
     assert!(tmp.contains(&"/tmp") && tmp.contains(&"/run"), "{tmp:?}");
@@ -70,14 +73,14 @@ fn rootfs_readonly() {
 #[test]
 fn no_new_privs_set() {
     let r = rootfs();
-    let s = build_spec(&config(&image()), r.path(), range(), None).unwrap();
+    let (s, _) = build_spec(&config(&image()), r.path(), range(), None).unwrap();
     assert!(s.no_new_privs);
 }
 
 #[test]
 fn caps_minimal() {
     let r = rootfs();
-    let s = build_spec(&config(&image()), r.path(), range(), None).unwrap();
+    let (s, _) = build_spec(&config(&image()), r.path(), range(), None).unwrap();
     assert_eq!(
         ALLOWED_CAPS,
         [
@@ -102,7 +105,7 @@ fn caps_minimal() {
 #[test]
 fn userns_mapped_to_range() {
     let r = rootfs();
-    let s = build_spec(&config(&image()), r.path(), range(), None).unwrap();
+    let (s, _) = build_spec(&config(&image()), r.path(), range(), None).unwrap();
     assert_eq!(
         s.uid_range,
         UidRange {
@@ -123,7 +126,7 @@ fn userns_mapped_to_range() {
 #[test]
 fn process_from_image_and_service() {
     let r = rootfs();
-    let s = build_spec(
+    let (s, c) = build_spec(
         &config(&image()),
         r.path(),
         range(),
@@ -135,12 +138,12 @@ fn process_from_image_and_service() {
     assert_eq!((s.uid, s.gid), (999, 999));
     assert_eq!(s.groups, vec![101]);
     assert!(
-        s.env.contains(&"PGDATA=/data".to_string()),
+        c.env.contains(&"PGDATA=/data".to_string()),
         "le service écrase l'image"
     );
-    assert!(s.env.contains(&"POSTGRES_DB=n8n".to_string()));
-    assert!(s.env.contains(&"PATH=/usr/bin".to_string()));
-    assert_eq!(s.env.iter().filter(|e| e.starts_with("PGDATA=")).count(), 1);
+    assert!(c.env.contains(&"POSTGRES_DB=n8n".to_string()));
+    assert!(c.env.contains(&"PATH=/usr/bin".to_string()));
+    assert_eq!(c.env.iter().filter(|e| e.starts_with("PGDATA=")).count(), 1);
     assert_eq!(s.netns.as_deref(), Some(Path::new("/run/ruche/netns/db-1")));
     assert_eq!(s.mounts[0].target, "/data");
     assert!(!s.mounts[0].readonly);
@@ -175,7 +178,7 @@ fn empty_command_refused() {
 #[test]
 fn spec_roundtrips_as_json() {
     let r = rootfs();
-    let s = build_spec(&config(&image()), r.path(), range(), None).unwrap();
+    let (s, _) = build_spec(&config(&image()), r.path(), range(), None).unwrap();
     let back = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
     assert_eq!(s, back);
 }
@@ -218,7 +221,7 @@ fn duplicate_layers_keep_topmost() {
 #[test]
 fn add_tmpfs_is_bounded_and_writable() {
     let r = rootfs();
-    let mut s = build_spec(&config(&image()), r.path(), range(), None).unwrap();
+    let (mut s, _) = build_spec(&config(&image()), r.path(), range(), None).unwrap();
     ruche_runtime::spec::add_tmpfs(&mut s, "/var/cache/nginx");
     let t = s
         .tmpfs
@@ -267,20 +270,82 @@ fn image_dir_owner_takes_topmost_layer_and_refuses_symlinks() {
 #[test]
 fn home_comes_from_passwd() {
     let r = rootfs();
-    let s = build_spec(&config(&image()), r.path(), range(), None).unwrap();
+    let (_, c) = build_spec(&config(&image()), r.path(), range(), None).unwrap();
     assert!(
-        s.env.contains(&"HOME=/var/lib/postgresql".to_string()),
+        c.env.contains(&"HOME=/var/lib/postgresql".to_string()),
         "{:?}",
-        s.env
+        c.env
     );
 
     let mut img = image();
     img.user = Some("4242".into());
-    let s = build_spec(&config(&img), r.path(), range(), None).unwrap();
-    assert!(s.env.contains(&"HOME=/".to_string()), "{:?}", s.env);
+    let (_, c) = build_spec(&config(&img), r.path(), range(), None).unwrap();
+    assert!(c.env.contains(&"HOME=/".to_string()), "{:?}", c.env);
 
     let mut img = image();
     img.env.push("HOME=/ailleurs".into());
-    let s = build_spec(&config(&img), r.path(), range(), None).unwrap();
-    assert!(s.env.contains(&"HOME=/ailleurs".to_string()), "{:?}", s.env);
+    let (_, c) = build_spec(&config(&img), r.path(), range(), None).unwrap();
+    assert!(c.env.contains(&"HOME=/ailleurs".to_string()), "{:?}", c.env);
+}
+
+/// L'environnement porte les secrets résolus : il ne va jamais dans la
+/// spécification, que le démon écrit sur le disque.
+#[test]
+fn spec_json_has_no_env() {
+    let r = rootfs();
+    let img = image();
+    let mut cfg = config(&img);
+    cfg.env.push(("TOKEN".into(), "jeton-secret".into()));
+    let (s, c) = build_spec(&cfg, r.path(), range(), None).unwrap();
+    let json = serde_json::to_value(&s).unwrap();
+    assert!(json.get("env").is_none(), "{json}");
+    assert!(!json.to_string().contains("jeton-secret"));
+    assert!(c.env.contains(&"TOKEN=jeton-secret".to_string()));
+}
+
+#[test]
+fn secret_values_hidden_from_debug() {
+    let c = Confidentiel {
+        env: vec!["TOKEN=jeton-secret".into()],
+    };
+    let d = format!("{c:?}");
+    assert!(!d.contains("jeton-secret"), "{d}");
+}
+
+fn old_instance(state: &Path, id: &str, body: &str) -> PathBuf {
+    let dir = state.join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("spec.json");
+    std::fs::write(&f, body).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    f
+}
+
+/// Instances lancées par le jalon 1 : leur `spec.json` contient les secrets.
+#[test]
+fn purge_removes_env_from_old_spec() {
+    let d = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(d.path(), "/sys/fs/cgroup/x", "/bin/false").unwrap();
+    let f = old_instance(
+        d.path(),
+        "web-1",
+        r#"{"id":"web-1","args":["/web"],"env":["TOKEN=jeton-secret"]}"#,
+    );
+    std::fs::create_dir(d.path().join("web-2")).unwrap();
+    assert_eq!(rt.purger_specs(), 1);
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+    assert_eq!(v, serde_json::json!({"id": "web-1", "args": ["/web"]}));
+    let mode = std::fs::metadata(&f).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(rt.purger_specs(), 0, "rien à refaire");
+}
+
+/// Un fichier tronqué peut encore contenir des secrets, et rien ne le relit.
+#[test]
+fn purge_deletes_unreadable_spec() {
+    let d = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(d.path(), "/sys/fs/cgroup/x", "/bin/false").unwrap();
+    let f = old_instance(d.path(), "web-1", r#"{"env":["TOKEN=jeton-sec"#);
+    assert_eq!(rt.purger_specs(), 1);
+    assert!(!f.exists());
 }
