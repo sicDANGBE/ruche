@@ -1,14 +1,16 @@
 //! Côté démon : lancer, observer, redimensionner et arrêter des instances.
 
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use crate::RuntimeError;
 use crate::cgroup::Cgroup;
 use crate::container::{EXIT_FILE, PID_FILE, SPEC_FILE};
-use crate::spec::ContainerSpec;
+use crate::spec::{Confidentiel, ContainerSpec};
 
 /// État observé d'une instance. Jamais déduit : lu dans le cgroup et dans
 /// le fichier de sortie écrit par l'init du conteneur.
@@ -90,8 +92,13 @@ impl Runtime {
     }
 
     /// Lance le conteneur ; renvoie le pid hôte de son init. Les erreurs de
-    /// préparation et d'`exec` remontent ici.
-    pub async fn create(&self, spec: &ContainerSpec) -> Result<u32, RuntimeError> {
+    /// préparation et d'`exec` remontent ici. `secret` passe par l'entrée
+    /// standard de l'assistant, jamais par le disque ni la ligne de commande.
+    pub async fn create(
+        &self,
+        spec: &ContainerSpec,
+        secret: Confidentiel,
+    ) -> Result<u32, RuntimeError> {
         check_id(&spec.id)?;
         let dir = self.instance_dir(&spec.id);
         fs::DirBuilder::new()
@@ -102,14 +109,28 @@ impl Runtime {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o711))
             .map_err(|e| RuntimeError::io(&dir, e))?;
         let json = serde_json::to_vec_pretty(spec).map_err(|e| RuntimeError::io(&dir, e.into()))?;
-        fs::write(dir.join(SPEC_FILE), json)
+        write_private(&dir.join(SPEC_FILE), &json)
             .map_err(|e| RuntimeError::io(dir.join(SPEC_FILE), e))?;
-        let out = tokio::process::Command::new(&self.helper)
+        let trame = secret.trame().map_err(|e| RuntimeError::io(&dir, e))?;
+        drop(secret);
+        let mut child = tokio::process::Command::new(&self.helper)
             .arg("__run")
             .arg(&dir)
             .arg(self.cgroup(&spec.id).dir())
             .env_clear()
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| RuntimeError::io(&self.helper, e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // Un assistant mort avant d'avoir tout lu dit pourquoi sur sa
+            // sortie d'erreur : c'est ce message qui compte.
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, &trame).await;
+        }
+        drop(trame);
+        let out = child
+            .wait_with_output()
             .await
             .map_err(|e| RuntimeError::io(&self.helper, e))?;
         if !out.status.success() {
@@ -124,6 +145,25 @@ impl Runtime {
             id: spec.id.clone(),
             message: "pid absent".into(),
         })
+    }
+
+    /// Retire l'environnement (secrets résolus) des `spec.json` écrits par le
+    /// jalon 1 et les rend privés. Rien ne relit ces fichiers une fois le
+    /// conteneur lancé. Renvoie le nombre de fichiers corrigés.
+    pub fn purger_specs(&self) -> usize {
+        let Ok(dirs) = fs::read_dir(&self.state_root) else {
+            return 0;
+        };
+        dirs.flatten()
+            .map(|d| d.path().join(SPEC_FILE))
+            .filter(|f| match purge_spec(f) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    eprintln!("ruche : {} : purge impossible : {e}", f.display());
+                    false
+                }
+            })
+            .count()
     }
 
     /// État observé.
@@ -217,6 +257,42 @@ impl Runtime {
     pub fn log_path(&self, id: &str) -> PathBuf {
         self.instance_dir(id).join(crate::container::LOG_FILE)
     }
+}
+
+/// Écrit un fichier lisible par son seul propriétaire dès sa création, puis
+/// le met en place d'un coup.
+fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(body)?;
+    f.sync_all()?;
+    fs::rename(&tmp, path)
+}
+
+fn purge_spec(path: &Path) -> std::io::Result<bool> {
+    let raw = match fs::read(path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let Ok(serde_json::Value::Object(mut spec)) = serde_json::from_slice(&raw) else {
+        fs::remove_file(path)?;
+        return Ok(true);
+    };
+    let private = fs::metadata(path)?.permissions().mode() & 0o077 == 0;
+    if spec.remove("env").is_none() && private {
+        return Ok(false);
+    }
+    write_private(path, &serde_json::to_vec_pretty(&spec)?)?;
+    Ok(true)
 }
 
 async fn wait_empty(cg: &Cgroup, timeout: Duration) -> bool {
