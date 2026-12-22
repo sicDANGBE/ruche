@@ -284,6 +284,7 @@ async fn fifth_session_refused() {
     live.pop();
     let c = s.wait_log("debug-fermeture", 1).await;
     assert_eq!(c[0]["details"]["raison"], "poste déconnecté");
+    s.env.wait_sessions(3).await;
     s.open(json!({})).await;
 }
 

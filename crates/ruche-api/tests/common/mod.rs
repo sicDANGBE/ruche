@@ -167,6 +167,21 @@ impl Debugger for FakeDebugger {
 }
 
 impl Env {
+    /// Attend qu'il ne reste que `n` sessions. La place d'une session se libère
+    /// après l'inscription de sa fin : ni la clôture ni le journal ne suffisent.
+    pub async fn wait_sessions(&self, n: usize) {
+        let c = ApiClient::new(&self.socket);
+        for _ in 0..500 {
+            let r = c.request("GET", "/v1/debug/sessions", None, &[]).await;
+            let v: serde_json::Value = serde_json::from_slice(&r.unwrap().1).unwrap();
+            if v["sessions"].as_array().unwrap().len() == n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("sessions encore ouvertes");
+    }
+
     /// Second serveur sur le même état et le même journal, rouvert.
     pub async fn with_trail(&self, wrap: impl FnOnce(Arc<dyn Trail>) -> Arc<dyn Trail>) -> PathBuf {
         let t = FileTrail::open(&self.audit, self.state.clone())

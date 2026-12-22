@@ -400,6 +400,7 @@ async fn audit_failure_closes_session() {
             matches!(&end, Some(Trame::Cloture { raison, .. }) if raison.contains("audit")),
             "{end:?}"
         );
+        t.s.env.wait_sessions(0).await;
     }
 }
 
@@ -417,6 +418,7 @@ async fn raw_keys_and_control_characters_close_tracing() {
         send(&mut io, bad).await;
         let end = next(&mut io, &mut Decodeur::default()).await;
         assert!(matches!(end, Some(Trame::Cloture { .. })), "{end:?}");
+        t.s.env.wait_sessions(0).await;
     }
     assert!(t.log("trace-ligne").is_empty());
 }
@@ -450,13 +452,7 @@ async fn second_session_same_instance_refused() {
     assert_eq!((st, v["code"].as_str()), (409, Some("R1022")), "{v}");
     drop(io);
     // Le refus n'a pas consommé la clé.
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        if !t.log("trace-fin").is_empty() {
-            break;
-        }
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    t.s.env.wait_sessions(0).await;
     assert!(t.open(&second).await.is_ok());
 }
 
@@ -469,7 +465,7 @@ async fn no_tracing_without_a_fresh_key() {
     }
     let key = t.key().await;
     drop(t.open(&key).await.unwrap());
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    t.s.env.wait_sessions(0).await;
     let (_, v) = t.open(&key).await.unwrap_err();
     assert_eq!(v["code"], "R1023", "usage unique : {v}");
     assert_eq!(t.log("trace-ouverture").len(), 4, "refus inscrits");
@@ -491,7 +487,7 @@ async fn expiry_closes_after_15_minutes() {
     let old = t.key().await;
     t.s.env.clock.fetch_add(15 * 60, SeqCst);
     drop(io);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    t.s.env.wait_sessions(0).await;
     let (_, v) = t.open(&old).await.unwrap_err();
     assert_eq!(v["code"], "R1023", "{v}");
     assert!(v["erreur"].as_str().unwrap().contains("expirée"), "{v}");
@@ -551,13 +547,7 @@ async fn revoke_closes_live_session_and_pending_keys() {
         assert!(why.contains("révoquée par bob"), "{why}");
     }
     // La place se libère une fois la fin inscrite.
-    for _ in 0..50 {
-        let (_, v) = call(&bob, "GET", "/v1/debug/sessions", Value::Null).await;
-        if v["sessions"] == json!([]) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    t.s.env.wait_sessions(0).await;
     let (_, v) = bob.session(SESSION, &pending).await.unwrap().unwrap_err();
     assert_eq!(v["code"], "R1023", "{v}");
     let e = t.log("debug-revocation").pop().unwrap();
