@@ -52,11 +52,15 @@ impl Driver for Fake {
         id: &str,
         _s: &ServiceSpec,
         env: &[(String, String)],
+        files: &[(String, String)],
         epoch: Option<u64>,
     ) -> Result<(), String> {
         let mut w = self.w();
         w.log
             .push(format!("create {id} epoch={epoch:?} env={env:?}"));
+        if !files.is_empty() {
+            w.log.push(format!("files {files:?}"));
+        }
         w.running.insert(id.into(), RuntimeState::Running);
         Ok(())
     }
@@ -136,6 +140,8 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         tmpfs: vec![],
         ports: vec![80],
         export: false,
+        secret_files: BTreeMap::new(),
+        trace: false,
     }
 }
 
@@ -286,7 +292,7 @@ async fn stateless_rollout_failed_keeps_old() {
     f.log();
     let mut bad = svc("web", "b");
     bad.probe_timing.start_period = Duration::ZERO;
-    let new_prefix = ruche_reconcile::config_hash(&bad, &[]);
+    let new_prefix = ruche_reconcile::config_hash(&bad, &[], &[]);
     f.w().unhealthy.insert(new_prefix);
     let v2 = [bad];
     for t in 2..8 {
@@ -341,8 +347,8 @@ async fn stateful_rollback_on_probe_failure() {
     r.tick(std::slice::from_ref(&good), s(1)).await;
     let mut bad = stateful("db", "b");
     bad.probe_timing.start_period = Duration::ZERO;
-    let bad_cfg = ruche_reconcile::config_hash(&bad, &[]);
-    let good_cfg = ruche_reconcile::config_hash(&good, &[]);
+    let bad_cfg = ruche_reconcile::config_hash(&bad, &[], &[]);
+    let good_cfg = ruche_reconcile::config_hash(&good, &[], &[]);
     f.w().unhealthy.insert(bad_cfg.clone());
     let v2 = [bad];
     for t in 2..12 {
@@ -452,4 +458,56 @@ fn instance_ids_fit_runtime_limits() {
     let name = Name::from_str(&"a".repeat(32)).unwrap();
     let id = format!("{}-{}-{}", service_prefix(&ns, &name), "0123abcd", u32::MAX);
     assert!(id.len() <= 64, "{}", id.len());
+}
+
+fn pair(k: &str, v: &str) -> (String, String) {
+    (k.into(), v.into())
+}
+
+/// Valeur calculée par le jalon 1 : une mise à jour de Ruche ne remplace
+/// aucune instance en marche.
+#[test]
+fn config_hash_unchanged_for_milestone1_specs() {
+    let mut s = stateful("web", "aa");
+    s.env.insert("A".into(), EnvValue::Plain("1".into()));
+    assert_eq!(
+        ruche_reconcile::config_hash(&s, &[pair("A", "1")], &[]),
+        "90986ba7"
+    );
+}
+
+/// L'accord de traçage vaut pour l'instance en marche : le changer en crée une autre.
+#[test]
+fn trace_change_replaces_instance() {
+    let mut s = svc("web", "aa");
+    let before = ruche_reconcile::config_hash(&s, &[], &[]);
+    s.trace = true;
+    assert_ne!(ruche_reconcile::config_hash(&s, &[], &[]), before);
+}
+
+#[tokio::test]
+async fn secret_files_reach_the_driver_and_rotation_replaces() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let mut web = svc("web", "a");
+    web.secret_files
+        .insert("db-url".parse().unwrap(), "/run/secrets/db".into());
+    let specs = [web];
+    r.tick(&specs, s(0)).await;
+    assert!(f.running().is_empty(), "verrouillé : on attend");
+    let set = |x: &str| {
+        *v.0.lock().unwrap() = Some(BTreeMap::from([("db-url".to_string(), x.to_string())]));
+    };
+    set("v1");
+    r.tick(&specs, s(1)).await;
+    let log = f.log();
+    assert!(
+        log.contains(&"files [(\"/run/secrets/db\", \"v1\")]".to_string()),
+        "{log:?}"
+    );
+    r.tick(&specs, s(2)).await;
+    assert_eq!(f.running().len(), 1);
+    set("v2");
+    r.tick(&specs, s(3)).await;
+    assert_eq!(f.running().len(), 2, "nouvelle valeur, nouvelle instance");
 }

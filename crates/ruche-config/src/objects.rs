@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 
@@ -23,17 +23,23 @@ pub enum Kind {
     Secret,
     /// `policy` : règles socles (admin plateforme).
     Policy,
+    /// `personne` : un compte Unix du nœud (admin plateforme).
+    Personne,
+    /// `droit` : ce qu'une personne peut faire dans un namespace.
+    Droit,
 }
 
 impl Kind {
     /// Tous les types, dans l'ordre d'affichage.
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 8] = [
         Kind::Namespace,
         Kind::Service,
         Kind::Porte,
         Kind::Envol,
         Kind::Secret,
         Kind::Policy,
+        Kind::Personne,
+        Kind::Droit,
     ];
 
     /// Nom TOML du type.
@@ -45,6 +51,8 @@ impl Kind {
             Kind::Envol => "envol",
             Kind::Secret => "secret",
             Kind::Policy => "policy",
+            Kind::Personne => "personne",
+            Kind::Droit => "droit",
         }
     }
 
@@ -96,6 +104,10 @@ pub enum Object {
     Secret(SecretSpec),
     /// Règles socles.
     Policy(PolicySpec),
+    /// Personne.
+    Personne(PersonneSpec),
+    /// Droit.
+    Droit(DroitSpec),
 }
 
 impl Object {
@@ -108,6 +120,8 @@ impl Object {
             Object::Envol(o) => (Kind::Envol, o.namespace.clone(), o.name.clone()),
             Object::Secret(o) => (Kind::Secret, o.namespace.clone(), o.name.clone()),
             Object::Policy(o) => (Kind::Policy, o.namespace.clone(), o.name.clone()),
+            Object::Personne(o) => (Kind::Personne, o.namespace.clone(), o.name.clone()),
+            Object::Droit(o) => (Kind::Droit, o.namespace.clone(), o.name.clone()),
         };
         ObjectKey {
             kind,
@@ -132,6 +146,24 @@ pub struct NamespaceSpec {
     pub domains: Vec<String>,
     /// Nombre de portes TLS sur port dédié permises.
     pub tcp_port_quota: u16,
+    /// Copie des traces hors du nœud, pour ce namespace et ses projets.
+    #[serde(default)]
+    pub trace: Option<TraceCopy>,
+}
+
+/// Stockage objet compatible S3 qui reçoit les entrées de traçage.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TraceCopy {
+    /// `https://hôte[:port]/seau[/préfixe]`.
+    pub url: String,
+    /// Région.
+    pub region: String,
+    /// Identifiant de la clé d'accès.
+    pub key_id: String,
+    /// Secret du même namespace qui contient la clé d'accès.
+    pub secret: Name,
+    /// Jours pendant lesquels rien ne peut être effacé.
+    pub retention_days: u16,
 }
 
 /// Référence d'image épinglée par empreinte.
@@ -247,9 +279,25 @@ pub struct ServiceSpec {
     pub ports: Vec<u16>,
     /// Visible des projets enfants (service de niveau 2).
     pub export: bool,
+    /// Secrets montés en fichiers : secret du namespace → chemin sous
+    /// `/run/secrets/`.
+    #[serde(default)]
+    pub secret_files: BTreeMap<Name, String>,
+    /// Le traçage de l'instance réelle est permis, sur présentation d'une clé.
+    #[serde(default)]
+    pub trace: bool,
 }
 
 impl ServiceSpec {
+    /// Secrets utilisés, par l'environnement ou par un fichier.
+    pub fn secrets(&self) -> impl Iterator<Item = &Name> {
+        let env = self.env.values().filter_map(|v| match v {
+            EnvValue::Secret(n) => Some(n),
+            EnvValue::Plain(_) => None,
+        });
+        env.chain(self.secret_files.keys())
+    }
+
     /// Un service avec au moins un volume est un service avec état.
     pub fn is_stateful(&self) -> bool {
         !self.volumes.is_empty()
@@ -341,6 +389,16 @@ pub enum SecretSource {
     },
 }
 
+/// À qui un secret est destiné.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Usage {
+    /// Un service.
+    #[default]
+    Service,
+    /// Les sessions de débogage seulement.
+    Debug,
+}
+
 /// Secret.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SecretSpec {
@@ -350,6 +408,18 @@ pub struct SecretSpec {
     pub namespace: NamespacePath,
     /// Origine de la valeur.
     pub source: SecretSource,
+    /// Destinataire.
+    #[serde(default)]
+    pub usage: Usage,
+    /// Secret de service que ce secret de débogage remplace.
+    #[serde(default)]
+    pub replaces: Option<Name>,
+    /// Longueur demandée à la génération (rempli par le serveur).
+    #[serde(default)]
+    pub generated: Option<u16>,
+    /// Date de la dernière écriture (rempli par le serveur).
+    #[serde(default)]
+    pub modified: Option<SystemTime>,
 }
 
 /// Version minimale de TLS.
@@ -378,4 +448,81 @@ pub struct PolicySpec {
     pub rate_limit_per_ip: u32,
     /// Sources par défaut des portes TLS sur port dédié.
     pub tcp_sources: Vec<String>,
+    /// Débogage.
+    #[serde(default)]
+    pub debug: DebugPolicy,
+}
+
+/// Images et sorties réservées au débogage. Ces images sont permises dans
+/// tous les namespaces, quels que soient leurs registres.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DebugPolicy {
+    /// Image d'outils par défaut.
+    pub tools: Option<ImageRef>,
+    /// Image d'outils de traçage.
+    pub trace_tools: Option<ImageRef>,
+    /// Dépôts de paquets joignables par une session en réseau jumeau.
+    pub repositories: Vec<String>,
+}
+
+/// Personne : un compte Unix du nœud, reconnu par son uid.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersonneSpec {
+    /// Nom, inscrit à l'audit.
+    pub name: Name,
+    /// Toujours `plateforme`.
+    pub namespace: NamespacePath,
+    /// uid du compte (jamais root).
+    pub uid: u32,
+}
+
+/// Droit accordable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RightName {
+    /// Gérer services, portes, envols et secrets.
+    Membre,
+    /// Administrer un namespace de niveau 2, ou la plateforme.
+    Admin,
+    /// Ouvrir un conteneur de débogage.
+    Debug,
+    /// Tracer l'instance réelle, avec une clé.
+    DebugTracer,
+}
+
+impl RightName {
+    /// Tous les droits.
+    pub const ALL: [RightName; 4] = [
+        RightName::Membre,
+        RightName::Admin,
+        RightName::Debug,
+        RightName::DebugTracer,
+    ];
+
+    /// Nom TOML.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RightName::Membre => "membre",
+            RightName::Admin => "admin",
+            RightName::Debug => "debug",
+            RightName::DebugTracer => "debug-tracer",
+        }
+    }
+}
+
+/// Droits d'une personne sur un namespace et ses projets.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DroitSpec {
+    /// Nom.
+    pub name: Name,
+    /// Namespace couvert, projets compris (`plateforme` : tous).
+    pub namespace: NamespacePath,
+    /// Bénéficiaire.
+    pub person: Name,
+    /// Droits accordés.
+    pub rights: Vec<RightName>,
+    /// Qui l'a accordé (rempli par le serveur).
+    pub granted_by: Option<String>,
+    /// Quand (rempli par le serveur).
+    pub granted_at: Option<SystemTime>,
 }

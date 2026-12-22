@@ -16,6 +16,7 @@ use ruche_state::{StateNode, VolumeKey};
 use tokio::sync::watch;
 
 use crate::daemon::ServerOptions;
+use crate::debug::NodeDebugger;
 use crate::driver::{Paths, RuntimeDriver};
 use crate::edge::Edge;
 use crate::keyring::{Keyring, SecretReader};
@@ -29,6 +30,8 @@ const BRIDGE_PREFIX: &str = "rb-";
 /// Sous-systèmes en marche.
 #[derive(Debug)]
 pub struct Node {
+    /// Débogage des instances.
+    pub debugger: Arc<NodeDebugger>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -204,7 +207,15 @@ pub async fn start(
         state.clone(),
         keyring.clone(),
     )?;
+    let purged = driver.purger_specs();
+    if purged > 0 {
+        eprintln!(
+            "ruche : secrets retirés de {purged} fichier(s) écrits par une version antérieure ; \
+             si d'autres comptes existent sur cette machine, changez ces secrets"
+        );
+    }
     let keyring_for_edge = keyring.clone();
+    let keyring_for_debug = keyring.clone();
     let mut rec = Reconciler::new(
         driver.clone(),
         SecretReader(keyring),
@@ -217,6 +228,13 @@ pub async fn start(
     let endpoints = rec.endpoints();
     let upstream = upstream_dns();
     let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge)?;
+    let debugger = NodeDebugger::start(
+        driver.clone(),
+        SecretReader(keyring_for_debug),
+        &o.data.join("debug"),
+        &o.cgroup,
+    )
+    .await?;
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
@@ -254,5 +272,8 @@ pub async fn start(
             edge.sync_egress(&gws).await;
         }
     });
-    Ok(Node { tasks: vec![task] })
+    Ok(Node {
+        debugger,
+        tasks: vec![task],
+    })
 }

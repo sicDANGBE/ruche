@@ -5,10 +5,12 @@
 # Usage :
 #   scripts/it-vm.sh up                 démarre la VM (QEMU, KVM si présent)
 #   scripts/it-vm.sh test [cargo args]  compile les tests en musl et les lance dans la VM
-#                                       (RUCHE_PEBBLE=/chemin/pebble : copié et transmis aux tests)
+#                                       (RUCHE_PEBBLE=/chemin/pebble : copié et transmis aux tests ;
+#                                        RUCHE_J1=/chemin/ruche : binaire du jalon 1, pour la mise à jour en place)
 #   scripts/it-vm.sh ssh [cmd]          commande dans la VM
 #   scripts/it-vm.sh down               arrête la VM
 #
+# RUCHE_IT_FILTER=nom : ne lance que les tests dont le nom contient `nom`.
 # Variables : RUCHE_VM_DIR (défaut /root/vm), RUCHE_VM_IMAGE (image cloud noble).
 set -eu
 
@@ -67,6 +69,9 @@ EOF
 
 tests() {
   mkdir -p "$ROOT/target/it"
+  # Sans KVM, un binaire optimisé et sans symboles va dix fois plus vite.
+  export CARGO_PROFILE_DEV_OPT_LEVEL=2 CARGO_PROFILE_DEV_DEBUG=0
+  export CARGO_PROFILE_TEST_OPT_LEVEL=2 CARGO_PROFILE_TEST_DEBUG=0
   # Binaire ruche (assistant runtime et init) puis binaires de test, tous statiques.
   cargo build -q --target $TARGET -p ruche
   cp "$ROOT/target/$TARGET/debug/ruche" "$ROOT/target/it/ruche"
@@ -78,11 +83,15 @@ tests() {
     cp "$RUCHE_PEBBLE" "$ROOT/target/it/pebble"
     PEB="RUCHE_PEBBLE=/ruche/pebble"
   fi
+  if [ -n "${RUCHE_J1:-}" ]; then
+    cp "$RUCHE_J1" "$ROOT/target/it/ruche-j1"
+    PEB="$PEB RUCHE_J1=/ruche/ruche-j1"
+  fi
   : > "$ROOT/target/it/run.sh"
   while read -r exe; do
     name=$(basename "$exe")
     cp "$exe" "$ROOT/target/it/$name"
-    echo "echo \"== $name\"; RUCHE_IT=1 $PEB RUCHE_BIN=/ruche/ruche /ruche/$name --ignored --test-threads=1 || fail=1" >> "$ROOT/target/it/run.sh"
+    echo "echo \"== $name\"; RUCHE_IT=1 $PEB RUCHE_BIN=/ruche/ruche /ruche/$name --ignored --test-threads=1 ${RUCHE_IT_NOCAPTURE:+--nocapture} ${RUCHE_IT_FILTER:-} || fail=1" >> "$ROOT/target/it/run.sh"
   done < "$ROOT/target/it/list"
   ssh_vm "cd /tmp && fail=0; . /ruche/run.sh; exit \$fail"
 }
@@ -92,5 +101,5 @@ case "${1:-}" in
   test) shift; tests "$@" ;;
   ssh) shift; ssh_vm "$@" ;;
   down) [ -f "$VM_DIR/qemu.pid" ] && kill "$(cat "$VM_DIR/qemu.pid")" || true ;;
-  *) sed -n '2,13p' "$0"; exit 2 ;;
+  *) sed -n '2,14p' "$0"; exit 2 ;;
 esac

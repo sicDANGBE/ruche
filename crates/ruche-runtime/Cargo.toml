@@ -8,16 +8,18 @@ publish.workspace = true
 
 [dependencies]
 ruche-core.workspace = true
+ruche-debug.workspace = true
 ruche-image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process"] }
-rustix = { workspace = true, features = ["fs", "mount", "process", "thread", "system", "pipe", "stdio"] }
+tokio = { workspace = true, features = ["process", "io-util", "net", "time"] }
+rustix = { workspace = true, features = ["fs", "mount", "process", "thread", "system", "pipe", "stdio", "pty", "termios", "net", "event"] }
 nix.workspace = true
 seccompiler.workspace = true
 landlock.workspace = true
 libc.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

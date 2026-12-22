@@ -25,10 +25,13 @@ ruche-dns.workspace = true
 ruche-proxy.workspace = true
 ruche-reconcile.workspace = true
 ruche-api.workspace = true
+ruche-debug.workspace = true
 ruche-cli.workspace = true
 
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 nix = { workspace = true, features = ["process", "user"] }
+rustix = { workspace = true, features = ["process"] }
+futures.workspace = true
 zeroize.workspace = true
 serde_json.workspace = true
 serde.workspace = true
@@ -36,9 +39,11 @@ rustls.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+data-encoding.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+rustix = { workspace = true, features = ["pty", "termios"] }
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true

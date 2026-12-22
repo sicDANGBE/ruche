@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use ruche_config::{
-    Diagnostic, EnvolSpec, Kind, Listen, NamespaceSpec, Object, PolicySpec, PorteSpec, ServiceSpec,
-    TlsVersion,
+    Diagnostic, DroitSpec, EnvolSpec, Kind, Listen, NamespaceSpec, Object, PersonneSpec,
+    PolicySpec, PorteSpec, SecretSpec, ServiceSpec, TlsVersion, Usage,
 };
 use ruche_core::NamespacePath;
 use ruche_net::PortRange;
@@ -46,6 +46,7 @@ pub fn policy(store: &Store) -> PolicySpec {
             hsts: true,
             rate_limit_per_ip: 100,
             tcp_sources: vec![],
+            debug: ruche_config::DebugPolicy::default(),
         })
 }
 
@@ -134,9 +135,97 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
             let refs: Option<Vec<&EnvolSpec>> = parent.as_ref().map(|v| v.iter().collect());
             validate_envol(e, refs.as_deref())
         }
+        Object::Service(s) => return debug_secrets(store, s),
+        Object::Secret(s) => return used_secret(store, s),
+        Object::Personne(p) => return same_uid(store, p),
+        Object::Droit(d) => return unknown_person(store, d),
         _ => Ok(()),
     };
     r.err().unwrap_or_default().into_iter().map(diag).collect()
+}
+
+fn people(store: &Store) -> Vec<PersonneSpec> {
+    store
+        .list(Kind::Personne, None)
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Personne(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Un uid désigne une seule personne : l'audit doit dire qui.
+fn same_uid(store: &Store, p: &PersonneSpec) -> Vec<Diagnostic> {
+    people(store)
+        .into_iter()
+        .filter(|o| o.uid == p.uid && o.name != p.name)
+        .map(|o| {
+            let mut d = Diagnostic::error(
+                "R1101",
+                format!("l'uid {} est déjà celui de `{}`", p.uid, o.name),
+            );
+            d.help = Some("un compte Unix par personne ; `id -u <compte>` donne son uid".into());
+            d
+        })
+        .collect()
+}
+
+fn unknown_person(store: &Store, d: &DroitSpec) -> Vec<Diagnostic> {
+    if people(store).iter().any(|p| p.name == d.person) {
+        return vec![];
+    }
+    let mut diag = Diagnostic::error("R1104", format!("personne inconnue : `{}`", d.person));
+    diag.help = Some("créez d'abord l'objet `personne` dans le namespace `plateforme`".into());
+    vec![diag]
+}
+
+fn debug_only(message: String) -> Vec<Diagnostic> {
+    let mut d = Diagnostic::error("R0205", message);
+    d.help = Some(
+        "un secret `usage = \"debug\"` est remis aux sessions de débogage : créez un secret distinct pour le service".into(),
+    );
+    vec![d]
+}
+
+/// Un service ne se sert pas d'un secret de débogage.
+fn debug_secrets(store: &Store, s: &ServiceSpec) -> Vec<Diagnostic> {
+    let debug: Vec<_> = store
+        .list(Kind::Secret, Some(&s.namespace))
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Secret(x) if x.namespace == s.namespace && x.usage == Usage::Debug => {
+                Some(&x.name)
+            }
+            _ => None,
+        })
+        .collect();
+    match s.secrets().find(|n| debug.contains(n)) {
+        Some(n) => debug_only(format!("le secret `{n}` est réservé au débogage")),
+        None => vec![],
+    }
+}
+
+/// Un secret dont un service se sert ne devient pas un secret de débogage.
+fn used_secret(store: &Store, s: &SecretSpec) -> Vec<Diagnostic> {
+    if s.usage != Usage::Debug {
+        return vec![];
+    }
+    store
+        .list(Kind::Service, Some(&s.namespace))
+        .into_iter()
+        .find_map(|v| match &v.value {
+            Object::Service(x)
+                if x.namespace == s.namespace && x.secrets().any(|n| *n == s.name) =>
+            {
+                Some(debug_only(format!(
+                    "le service `{}` se sert du secret `{}`",
+                    x.name, s.name
+                )))
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Ce qu'il faut, hors état, pour construire la table.
@@ -147,6 +236,8 @@ pub struct Live<'a> {
     pub addr: &'a (dyn Fn(&str) -> Option<Ipv4Addr> + Sync),
     /// Sous-réseaux des projets.
     pub subnets: &'a [(NamespacePath, Cidr)],
+    /// Sessions jumelles qui ont la sortie vers les dépôts de paquets.
+    pub twins: &'a [(NamespacePath, Ipv4Addr)],
 }
 
 fn upstreams(live: &Live<'_>, ns: &NamespacePath, service: &str, port: u16) -> Vec<SocketAddr> {
@@ -229,17 +320,36 @@ pub fn table(store: &Store, live: &Live<'_>, ports: &mut PortRange) -> (RouteTab
             }
         }
     }
+    let rules = |ns: &NamespacePath| -> Vec<EgressRule> {
+        envols(store, ns)
+            .into_iter()
+            .map(|e| EgressRule {
+                domains: e.domains,
+                ports: e.ports,
+            })
+            .collect()
+    };
+    // Avant les projets : la première règle qui contient la source l'emporte.
+    for (ns, addr) in live.twins {
+        let Ok(subnet) = format!("{addr}/32").parse() else {
+            continue;
+        };
+        let mut rules = rules(ns);
+        rules.push(EgressRule {
+            domains: policy.debug.repositories.clone(),
+            ports: vec![80, 443],
+        });
+        t.egress.push(EgressNamespace {
+            namespace: ns.to_string(),
+            subnet,
+            rules,
+        });
+    }
     for (ns, subnet) in live.subnets {
         t.egress.push(EgressNamespace {
             namespace: ns.to_string(),
             subnet: *subnet,
-            rules: envols(store, ns)
-                .into_iter()
-                .map(|e| EgressRule {
-                    domains: e.domains,
-                    ports: e.ports,
-                })
-                .collect(),
+            rules: rules(ns),
         });
     }
     (t, log)
@@ -320,6 +430,47 @@ mod tests {
         assert_eq!(codes(&check(&s, &obj(&greedy))), ["R0704"]);
     }
 
+    fn secret(usage: &str) -> String {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"jeton\"\nnamespace = \"maison/site\"\ngenerer = 8\nusage = \"{usage}\"\n"
+        )
+    }
+
+    const ALICE: &str = "api = \"ruche/v1\"\nkind = \"personne\"\nname = \"alice\"\nnamespace = \"plateforme\"\nuid = 1001\n";
+
+    #[test]
+    fn duplicate_uid_refused() {
+        let s = store(&[ALICE]);
+        assert!(check(&s, &obj(ALICE)).is_empty(), "réappliquer la même");
+        let bob = ALICE.replace("alice", "bob");
+        assert_eq!(codes(&check(&s, &obj(&bob))), ["R1101"]);
+        assert!(check(&s, &obj(&bob.replace("1001", "1002"))).is_empty());
+    }
+
+    #[test]
+    fn right_needs_a_known_person() {
+        let d = "api = \"ruche/v1\"\nkind = \"droit\"\nname = \"d\"\nnamespace = \"maison\"\npersonne = \"alice\"\ndroits = [\"debug\"]\n";
+        assert_eq!(codes(&check(&store(&[NS]), &obj(d))), ["R1104"]);
+        assert!(check(&store(&[NS, ALICE]), &obj(d)).is_empty());
+    }
+
+    #[test]
+    fn service_cannot_use_debug_secret() {
+        let by_file = format!("{}[secrets]\njeton = \"/run/secrets/jeton\"\n", web());
+        let by_env = format!("{}[env]\nJ = {{ secret = \"jeton\" }}\n", web());
+        let s = store(&[NS, SITE, &secret("debug")]);
+        for f in [&by_file, &by_env] {
+            let d = check(&s, &obj(f));
+            assert_eq!(codes(&d), ["R0205"]);
+            assert!(d[0].message.contains("jeton"));
+            // Dans l'autre sens : un secret dont un service se sert ne passe pas en `debug`.
+            let s = store(&[NS, SITE, &secret("service"), f]);
+            assert_eq!(codes(&check(&s, &obj(&secret("debug")))), ["R0205"]);
+            assert!(check(&s, &obj(&secret("service"))).is_empty());
+        }
+        assert!(check(&store(&[NS, SITE, &secret("service")]), &obj(&by_file)).is_empty());
+    }
+
     #[test]
     fn child_envol_cannot_widen_parent() {
         let parent = "api = \"ruche/v1\"\nkind = \"envol\"\nname = \"api\"\nnamespace = \"maison\"\n[vers]\ndomaines = [\"*.example.org\"]\nports = [443]\n";
@@ -330,6 +481,30 @@ mod tests {
         assert!(check(&s, &obj(&ok)).is_empty());
         let wide = ok.replace("api.example.org", "evil.net");
         assert_eq!(codes(&check(&s, &obj(&wide))), ["R0710"]);
+    }
+
+    #[test]
+    fn twin_rule_matched_before_project_rule() {
+        let envol = "api = \"ruche/v1\"\nkind = \"envol\"\nname = \"api\"\nnamespace = \"maison/site\"\n[vers]\ndomaines = [\"api.example.org\"]\n";
+        let policy = format!("{POLICY}[debug]\ndepots = [\"depot.example.net\"]\n");
+        let s = store(&[NS, SITE, &policy, envol]);
+        let ns: NamespacePath = "maison/site".parse().unwrap();
+        let live = Live {
+            endpoints: &BTreeMap::new(),
+            addr: &|_| None,
+            subnets: &[(ns.clone(), "10.88.1.0/24".parse().unwrap())],
+            twins: &[(ns, "10.88.1.9".parse().unwrap())],
+        };
+        let (t, _) = table(&s, &live, &mut PortRange::default());
+        let ok = |ip: &str, host: &str, port: u16| {
+            t.egress_allowed(ip.parse().unwrap(), host, port).is_ok()
+        };
+        for port in [80, 443] {
+            assert!(ok("10.88.1.9", "depot.example.net", port));
+            assert!(!ok("10.88.1.2", "depot.example.net", port), "application");
+        }
+        assert!(ok("10.88.1.9", "api.example.org", 443), "mêmes envols");
+        assert!(!ok("10.88.1.9", "autre.example.net", 443));
     }
 
     #[test]
@@ -355,6 +530,7 @@ mod tests {
             endpoints: &eps,
             addr: &addr,
             subnets: &subnets,
+            twins: &[],
         };
         let mut ports = PortRange::default();
         let (t, log) = table(&s, &live, &mut ports);

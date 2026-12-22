@@ -19,8 +19,11 @@ port = 5432
 start_period = "5m"
 
 [env]
-POSTGRES_PASSWORD = { secret = "pg-password" }
+POSTGRES_PASSWORD_FILE = "/run/secrets/pg-password"
 PGDATA = "/var/lib/postgresql/data/pgdata"
+
+[secrets]
+pg-password = "/run/secrets/pg-password"
 
 [volumes.data]
 path = "/var/lib/postgresql/data"

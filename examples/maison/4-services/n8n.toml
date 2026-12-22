@@ -24,11 +24,14 @@ DB_TYPE = "postgresdb"
 DB_POSTGRESDB_HOST = "postgres"
 DB_POSTGRESDB_DATABASE = "postgres"
 DB_POSTGRESDB_USER = "postgres"
-DB_POSTGRESDB_PASSWORD = { secret = "pg-password" }
+DB_POSTGRESDB_PASSWORD_FILE = "/run/secrets/pg-password"
 N8N_HOST = "n8n.example.org"
 N8N_PROTOCOL = "https"
 WEBHOOK_URL = "https://n8n.example.org/"
 N8N_DIAGNOSTICS_ENABLED = "false"
+
+[secrets]
+pg-password = "/run/secrets/pg-password"
 
 [volumes.data]
 path = "/home/node/.n8n"

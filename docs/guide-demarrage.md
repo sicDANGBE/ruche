@@ -90,7 +90,77 @@ le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affic
 - Une erreur dans un fichier est signalée avec sa ligne et la correction
   proposée ; `--dry-run` permet de tout vérifier avant d'envoyer.
 - Les secrets (`kind = "secret"`) ne sortent jamais en clair de `ruche get` ni
-  du journal d'audit (`ruche audit`).
+  du journal d'audit (`ruche audit list`, `ruche audit verify`). Leur valeur n'est jamais écrite sur le
+  disque : elle passe directement du démon au conteneur.
+- Un service reçoit ses secrets en fichiers avec la section `[secrets]`
+  (`pg-password = "/run/secrets/pg-password"`) : lisibles du seul utilisateur de
+  l'application, en mémoire, absents de son environnement. Beaucoup d'images
+  acceptent alors `POSTGRES_PASSWORD_FILE` au lieu de `POSTGRES_PASSWORD`.
+  `NOM = { secret = "…" }` dans `[env]` marche toujours, avec un avertissement.
+- **Mise à jour depuis le jalon 1** : cette version écrivait les secrets résolus
+  dans `instances/<id>/spec.json`, lisible par les autres comptes de la machine.
+  Le démon nettoie ces fichiers à son démarrage et l'annonce dans
+  `journalctl -u ruche`. Si d'autres comptes ont pu ouvrir une session sur cette
+  machine, ou si son disque a été sauvegardé ou copié, changez ces secrets.
 - La racine des conteneurs est en lecture seule : une image qui écrit hors de
   ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.
+
+## 8. Donner accès à d'autres personnes
+
+Sans rien faire, seul root peut parler à Ruche. Pour que chacun ait son nom dans
+l'audit et seulement ses droits :
+
+1. un groupe `ruche`, puis un compte Unix par personne (jamais de compte
+   partagé), et un redémarrage du démon pour qu'il ouvre sa socket au groupe :
+
+   ```
+   groupadd --system ruche
+   useradd -m -G ruche alice
+   systemctl restart ruche && ruche unlock
+   ```
+
+2. la personne et ses droits, dans des fichiers d'objets :
+
+   ```toml
+   api = "ruche/v1"
+   kind = "personne"
+   name = "alice"
+   namespace = "plateforme"
+   uid = 1001              # id -u alice
+   ```
+
+   ```toml
+   api = "ruche/v1"
+   kind = "droit"
+   name = "alice-site"
+   namespace = "maison/site"
+   personne = "alice"
+   droits = ["membre", "debug"]
+   ```
+
+Alice se connecte en SSH avec son compte et utilise `ruche` directement. Les
+droits valent pour le namespace nommé et ses projets : `membre` gère services,
+portes, envols et secrets ; `admin` (niveau 2 ou `plateforme`) gère aussi les
+droits ; `debug` ouvre un conteneur de débogage ; `debug-tracer` permet de tracer
+l'instance réelle et n'est jamais implicite, même pour root. Être dans le groupe
+sans objet `personne` ne donne aucun droit. Retirer un droit agit à la requête
+suivante, et chaque changement reste dans l'audit (`ruche audit list`).
+
+### Second facteur
+
+Tracer une instance réelle demande un code d'application d'authentification
+(TOTP, 6 chiffres), en plus du droit :
+
+```
+root$  ruche mfa inviter alice     # code à usage unique, valable 24 h
+alice$ ruche mfa enroler           # demande ce code, affiche le secret, exige un premier code
+```
+
+Un code ne sert qu'une fois, et cinq codes faux de suite bloquent quinze
+minutes, même si le démon redémarre. Téléphone perdu :
+`ruche mfa reinitialiser alice`, puis une nouvelle invitation. L'heure du nœud
+doit être juste (NTP).
+
+Pour ouvrir une session, tracer un service ou vérifier qui l'a fait :
+[Déboguer un service](guide-debogage.md).

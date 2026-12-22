@@ -59,6 +59,18 @@ pub const DENIED: &[&str] = &[
     "personality",
 ];
 
+/// Ce qu'une session de traçage a de plus, et rien d'autre.
+const TRACING: &[&str] = &["ptrace", "process_vm_readv", "process_vm_writev"];
+
+/// À qui s'applique le filtre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// Applications et sessions de débogage.
+    Normal,
+    /// Session de traçage : elle attache et lit la mémoire.
+    Trace,
+}
+
 /// `libc` n'expose pas ce numéro pour aarch64-musl ; le noyau le fixe à 294
 /// dans la table générique (include/uapi/asm-generic/unistd.h).
 #[cfg(target_arch = "aarch64")]
@@ -121,10 +133,13 @@ fn arch() -> Result<TargetArch, String> {
 
 /// Construit les programmes BPF, à appliquer tous juste avant `exec`
 /// (le noyau empile les filtres ; le plus strict l'emporte).
-pub fn build_filter() -> Result<Vec<BpfProgram>, String> {
+pub fn build_filter(profile: Profile) -> Result<Vec<BpfProgram>, String> {
     let eperm = SeccompAction::Errno(libc::EPERM as u32);
     let mut deny: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     for name in DENIED {
+        if profile == Profile::Trace && TRACING.contains(name) {
+            continue;
+        }
         let n = number(name).ok_or_else(|| format!("appel système inconnu : {name}"))?;
         deny.insert(n, vec![]);
     }

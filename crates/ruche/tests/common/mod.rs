@@ -19,6 +19,12 @@ use image::{E, TestRegistry, layer};
 /// Publie l'image de test : le binaire ruche (statique) en `/probe`, qui
 /// sert HTTP sur 8080 sous l'utilisateur `user`. Renvoie la référence épinglée.
 pub fn probe_image(reg: &TestRegistry, user: &str) -> String {
+    probe_image_cmd(reg, user, "web", &["http", "8080"])
+}
+
+/// Même image, sous un autre nom, avec une autre action de `__probe`.
+pub fn probe_image_cmd(reg: &TestRegistry, user: &str, name: &str, action: &[&str]) -> String {
+    let cmd = [&["/probe", "__probe"], action].concat();
     let probe = std::fs::read(bin()).unwrap();
     let l = reg.put_layer(layer(&[
         E::Exec("probe", &probe),
@@ -28,14 +34,72 @@ pub fn probe_image(reg: &TestRegistry, user: &str) -> String {
     ]));
     let cfg = serde_json::to_vec(&serde_json::json!({
         "architecture": image::arch(), "os": "linux",
-        "config": {"Cmd": ["/probe", "__probe", "http", "8080"], "User": user},
+        "config": {"Cmd": cmd, "User": user},
         "rootfs": {"type": "layers", "diff_ids": []}
     }))
     .unwrap();
     let len = cfg.len();
     let c = (reg.put(image::CONFIG, cfg), len);
     let manifest = reg.put_manifest(c, &[l]);
-    format!("{}/test/web@{manifest}", reg.registry())
+    format!("{}/test/{name}@{manifest}", reg.registry())
+}
+
+/// Image d'outils : la sonde en interpréteur, et des programmes de la VM avec
+/// leurs bibliothèques, aux mêmes chemins.
+pub fn tools_image(reg: &TestRegistry, name: &str, programs: &[&str]) -> String {
+    let mut paths = std::collections::BTreeSet::new();
+    // gdb ne démarre pas sans la bibliothèque standard de Python.
+    if programs
+        .iter()
+        .any(|p| p.ends_with("/gdb") || p.ends_with("/python3"))
+    {
+        let mut dirs = vec![PathBuf::from("/usr/lib/python3.12")];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let (p, name) = (e.path(), e.file_name());
+                if p.is_dir() && name != "__pycache__" && name != "test" {
+                    dirs.push(p);
+                } else if p.is_file() {
+                    paths.insert(p.display().to_string());
+                }
+            }
+        }
+    }
+    for p in programs {
+        paths.insert((*p).to_owned());
+        let out = Command::new("ldd").arg(p).output().unwrap();
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            paths.extend(
+                l.split_whitespace()
+                    .find(|w| w.starts_with('/'))
+                    .map(str::to_owned),
+            );
+        }
+    }
+    let files: Vec<(String, Vec<u8>)> = paths
+        .into_iter()
+        .chain(["/probe".to_owned()])
+        .map(|p| {
+            let from = if p == "/probe" {
+                bin()
+            } else {
+                p.clone().into()
+            };
+            (p[1..].to_owned(), std::fs::read(from).unwrap())
+        })
+        .collect();
+    let entries: Vec<E> = files.iter().map(|(p, b)| E::Exec(p, b)).collect();
+    let l = reg.put_layer(layer(&entries));
+    let cfg = serde_json::to_vec(&serde_json::json!({
+        "architecture": image::arch(), "os": "linux",
+        "config": {"Cmd": ["/probe", "__probe", "shell"]},
+        "rootfs": {"type": "layers", "diff_ids": []}
+    }))
+    .unwrap();
+    let len = cfg.len();
+    let c = (reg.put(image::CONFIG, cfg), len);
+    let manifest = reg.put_manifest(c, &[l]);
+    format!("{}/test/{name}@{manifest}", reg.registry())
 }
 
 /// Applique des objets TOML (nom de fichier, contenu) dans l'ordre.
@@ -108,7 +172,10 @@ pub struct Purge;
 
 impl Purge {
     pub fn now() {
-        if let Ok(dir) = std::fs::read_dir(CGROUP) {
+        for root in [CGROUP.to_string(), format!("{CGROUP}-debug")] {
+            let Ok(dir) = std::fs::read_dir(root) else {
+                continue;
+            };
             for e in dir.flatten().filter(|e| e.path().is_dir()) {
                 let _ = std::fs::write(e.path().join("cgroup.kill"), "1");
                 for _ in 0..50 {
@@ -202,13 +269,22 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(data: &Path, server_args: &[&str]) -> Daemon {
+        Daemon::start_as(&bin(), data, server_args)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Avec un autre binaire : une version précédente.
+    pub fn start_as(bin: &Path, data: &Path, server_args: &[&str]) -> Daemon {
         let socket = data.join("api.sock");
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(data.with_extension("log"))
             .unwrap();
-        let child = Command::new(bin())
+        let child = Command::new(bin)
             .arg("--socket")
             .arg(&socket)
             .args(["server", "--cgroup", CGROUP])

@@ -100,6 +100,13 @@ impl Ipam {
         Ok(Ipv4Addr::new(10, 88, p.octet, o))
     }
 
+    /// Libère, dans tous les projets, les adresses dont l'identifiant convient.
+    pub fn release_where(&mut self, f: impl Fn(&str) -> bool) {
+        for p in self.projects.values_mut() {
+            p.instances.retain(|id, _| !f(id));
+        }
+    }
+
     /// Libère l'adresse d'une instance.
     pub fn release_instance(&mut self, ns: &NamespacePath, id: &str) {
         if let Some(p) = self.projects.get_mut(&ns.to_string()) {
