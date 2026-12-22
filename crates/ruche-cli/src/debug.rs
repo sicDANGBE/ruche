@@ -12,9 +12,61 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::fail;
-use crate::mfa::refused;
+use crate::mfa::{call, refused};
 
-/// Arguments de `ruche debug`.
+/// `ruche debug`.
+#[derive(Debug, clap::Args)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    arg_required_else_help = true
+)]
+pub struct DebugCommand {
+    /// Action sans session.
+    #[command(subcommand)]
+    pub action: Option<DebugAction>,
+    /// Session.
+    #[command(flatten)]
+    pub session: Option<DebugArgs>,
+}
+
+/// Service visé par une action.
+#[derive(Debug, clap::Args)]
+pub struct Target {
+    /// Service.
+    pub service: String,
+    /// Namespace.
+    #[arg(short = 'n', long)]
+    pub namespace: String,
+}
+
+impl Target {
+    fn path(&self, what: &str) -> String {
+        format!("/v1/debug/{}/{}/{what}", self.namespace, self.service)
+    }
+}
+
+/// Actions de débogage sans session.
+#[derive(Debug, clap::Subcommand)]
+pub enum DebugAction {
+    /// Variables et secrets d'un service, valeurs secrètes masquées.
+    Env(Target),
+    /// Processus d'un service, sans leurs arguments.
+    Ps(Target),
+    /// Envoie un signal au programme d'une instance (QUIT seulement).
+    Signal {
+        /// Service visé.
+        #[command(flatten)]
+        target: Target,
+        /// Signal.
+        signal: String,
+        /// Instance visée (la première en marche par défaut).
+        #[arg(long)]
+        instance: Option<String>,
+    },
+}
+
+/// Arguments d'une session.
 #[derive(Debug, clap::Args)]
 pub struct DebugArgs {
     /// Service.
@@ -96,7 +148,99 @@ fn typed() -> mpsc::Receiver<Trame> {
     rx
 }
 
-pub(crate) async fn run(api: &ApiClient, a: &DebugArgs) -> ExitCode {
+pub(crate) async fn run(api: &ApiClient, c: &DebugCommand) -> ExitCode {
+    let r = match (&c.action, &c.session) {
+        (None, Some(a)) => return session(api, a).await,
+        (None, None) => {
+            return fail("précisez un service, par exemple `ruche debug web -n projet`");
+        }
+        (Some(DebugAction::Env(t)), _) => call(api, "GET", &t.path("env"), Value::Null)
+            .await
+            .map(|v| print_env(&v)),
+        (Some(DebugAction::Ps(t)), _) => call(api, "GET", &t.path("ps"), Value::Null)
+            .await
+            .map(|v| print_ps(&v)),
+        (
+            Some(DebugAction::Signal {
+                target,
+                signal,
+                instance,
+            }),
+            _,
+        ) => {
+            let mut body = json!({ "signal": signal });
+            if let Some(i) = instance {
+                body["instance"] = json!(i);
+            }
+            call(api, "POST", &target.path("signal"), body)
+                .await
+                .map(|v| {
+                    println!(
+                        "✓ signal envoyé à {}",
+                        v["instance"].as_str().unwrap_or("?")
+                    )
+                })
+        }
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((_, code)) => code,
+    }
+}
+
+fn print_env(v: &Value) {
+    let all = v["env"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let name = |e: &Value| e["nom"].as_str().unwrap_or("?").to_owned();
+    let width = all.iter().map(|e| name(e).len()).max().unwrap_or(0);
+    for e in all {
+        let shown = match (e["secret"].as_str(), e["valeur"].as_str()) {
+            (Some(s), _) if e["absent"] == true => format!("⚠ secret {s} absent"),
+            (Some(s), _) => {
+                let when = e["modifie"].as_u64().map(|t| crate::utc(t * 1000));
+                let when = when.map(|d| format!(", modifié le {} UTC", &d[..16]));
+                format!(
+                    "•••••• secret {s}, révision {}{}",
+                    e["revision"],
+                    when.unwrap_or_default()
+                )
+            }
+            (None, Some(v)) => v.to_owned(),
+            (None, None) => "•••••• masquée : ressemble à un secret écrit en clair".to_owned(),
+        };
+        println!("{:<width$} = {}", name(e), printable(&shown));
+    }
+}
+
+fn print_ps(v: &Value) {
+    for i in v["instances"].as_array().into_iter().flatten() {
+        println!("{}", i["instance"].as_str().unwrap_or("?"));
+        println!(
+            "{:>7} {:>6} {:>10} {:>9}  PROGRAMME",
+            "PID", "UID", "CPU (s)", "MÉMOIRE"
+        );
+        for p in i["processus"].as_array().into_iter().flatten() {
+            let n = |k: &str| p[k].as_u64().unwrap_or(0);
+            println!(
+                "{:>7} {:>6} {:>8}.{:01} {:>5} Mio  {}",
+                n("pid"),
+                n("uid"),
+                n("cpu_ms") / 1000,
+                n("cpu_ms") / 100 % 10,
+                n("rss") >> 20,
+                printable(p["name"].as_str().unwrap_or("?")),
+            );
+        }
+    }
+}
+
+/// Sans séquence de contrôle : ces textes viennent de l'application.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '·' } else { c })
+        .collect()
+}
+
+async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {
     let env: Map<String, Value> = a.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
     let mut body = json!({ "outils": a.outils, "env": env, "secrets": a.secrets });
     for (k, v) in [("ttl", &a.ttl), ("instance", &a.instance)] {

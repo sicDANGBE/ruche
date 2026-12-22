@@ -287,6 +287,47 @@ impl Runtime {
         }
     }
 
+    /// Pids hôte des processus d'une instance, et rien d'autre.
+    pub fn pids(&self, id: &str) -> Vec<u32> {
+        self.cgroup(id).procs().unwrap_or_default()
+    }
+
+    /// Programme de l'instance (l'enfant direct de son init), pid hôte.
+    fn payload(&self, id: &str) -> Option<u32> {
+        let InstanceStatus::Running(init) = self.status(id) else {
+            return None;
+        };
+        // Le plus petit pid du conteneur : les autres enfants de l'init sont
+        // des orphelins adoptés.
+        let child = |pid: u32| {
+            let s = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let last = |k: &str| -> Option<u32> {
+                let l = s.lines().find_map(|l| l.strip_prefix(k))?;
+                l.split_whitespace().last()?.parse().ok()
+            };
+            (last("PPid:")? == init).then_some((last("NSpid:")?, pid))
+        };
+        let children = self.pids(id).into_iter().filter_map(child);
+        children.min().map(|(_, pid)| pid)
+    }
+
+    /// Envoie `SIGQUIT` au programme de l'instance si `accept`, qui reçoit
+    /// son `/proc/<pid>/status`, le permet. `None` : plus de programme.
+    pub fn quit(&self, id: &str, accept: impl Fn(&str) -> bool) -> Option<bool> {
+        let raw = i32::try_from(self.payload(id)?).ok()?;
+        let pid = rustix::process::Pid::from_raw(raw)?;
+        // Tenu avant les contrôles : un pid réutilisé ne reçoit rien.
+        let fd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()?;
+        if self.payload(id) != Some(raw as u32) {
+            return None;
+        }
+        if !accept(&fs::read_to_string(format!("/proc/{raw}/status")).ok()?) {
+            return Some(false);
+        }
+        rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::QUIT).ok()?;
+        Some(true)
+    }
+
     /// Spécification écrite au lancement d'une instance.
     pub fn spec(&self, id: &str) -> Option<ContainerSpec> {
         check_id(id).ok()?;

@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use ruche_api::{Debugger, Live, OpenError, Running, SessionSpec};
+use ruche_api::{Debugger, Live, OpenError, Running, SessionSpec, SignalError};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
+use ruche_debug::ps::Proc;
 use ruche_debug::trame::Trame;
 use ruche_reconcile::{SecretError, Secrets};
 use ruche_runtime::debug::{Console, DebugRuntime, EndReason, Terminal};
@@ -210,6 +211,14 @@ async fn expiry(ttl: Duration, output: &mpsc::Sender<Trame>) {
 impl Debugger for NodeDebugger {
     fn running(&self, ns: &NamespacePath, service: &Name) -> Vec<Running> {
         self.driver.running(ns, service)
+    }
+
+    fn processes(&self, instance: &str) -> Vec<Proc> {
+        self.driver.processes(instance)
+    }
+
+    fn quit(&self, instance: &str) -> Result<(), SignalError> {
+        self.driver.quit(instance)
     }
 
     fn open(&self, s: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>> {

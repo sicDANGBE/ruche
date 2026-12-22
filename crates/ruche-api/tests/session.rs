@@ -1,6 +1,7 @@
 //! Sessions de débogage à travers l'API.
 mod common;
 
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, UNIX_EPOCH};
 
 use common::*;
@@ -303,4 +304,117 @@ async fn no_session_without_a_trace() {
         .unwrap_err();
     assert_eq!((st, v["code"].as_str()), (503, Some("R1201")), "{v}");
     assert!(s.env.debugger.1.lock().unwrap().is_empty());
+}
+
+async fn get(c: &ApiClient, path: &str) -> (u16, Value) {
+    call(c, "GET", path, Value::Null).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn env_shows_names_revision_and_date_not_value() {
+    let s = setup().await;
+    for (f, body) in [
+        ("db.toml", secret("db", "service")),
+        (
+            "pg.toml",
+            secret("pg", "service").replace("generer = 32", "valeur = \"tres-secret\""),
+        ),
+        (
+            "web.toml",
+            service_toml("a/x", "web")
+                + "[env]\nNODE_ENV = \"production\"\nDB = { secret = \"db\" }\nABSENT = { secret = \"rien\" }\n[secrets]\npg = \"/run/secrets/pg\"\n",
+        ),
+    ] {
+        let (st, v) = apply(&s.root, f, &body).await;
+        assert_eq!(st, 200, "{v}");
+    }
+    let (st, v) = get(&s.alice, "/v1/debug/a/x/web/env").await;
+    assert_eq!(st, 200, "{v}");
+    let by = |n: &str| {
+        let all = v["env"].as_array().unwrap().iter();
+        all.clone()
+            .find(|e| e["nom"] == n)
+            .unwrap_or_else(|| panic!("{n} : {v}"))
+            .clone()
+    };
+    assert_eq!(
+        by("NODE_ENV"),
+        json!({ "nom": "NODE_ENV", "valeur": "production" })
+    );
+    for (nom, sec) in [("DB", "db"), ("/run/secrets/pg", "pg")] {
+        let e = by(nom);
+        assert_eq!(e["secret"], sec);
+        assert!(e["revision"].as_u64().unwrap() > 0, "{e}");
+        assert!(e["modifie"].as_u64().unwrap() > 1_700_000_000, "{e}");
+        assert!(e.get("valeur").is_none(), "{e}");
+    }
+    assert_eq!(by("ABSENT")["absent"], true);
+    assert!(!v.to_string().contains("tres-secret"));
+    let bob = ApiClient::new(&s.env.as_identity(member("a")).await);
+    assert_eq!(get(&bob, "/v1/debug/a/x/web/env").await.0, 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_value_that_looks_secret_is_masked() {
+    let s = setup().await;
+    let web = service_toml("a/x", "web")
+        + "[env]\nDB_PASSWORD = \"en-clair-1\"\nURL = \"postgres://u:en-clair-2@h/db\"\n";
+    assert_eq!(apply(&s.root, "web.toml", &web).await.0, 200);
+    let (_, v) = get(&s.alice, "/v1/debug/a/x/web/env").await;
+    assert_eq!(
+        v["env"],
+        json!([{ "nom": "DB_PASSWORD", "masque": true }, { "nom": "URL", "masque": true }])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ps_lists_running_instances() {
+    let s = setup().await;
+    let (st, v) = get(&s.alice, "/v1/debug/a/x/web/ps").await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["instances"][0]["instance"], "web-1");
+    assert_eq!(v["instances"][0]["processus"][0]["name"], "node");
+    let bob = ApiClient::new(&s.env.as_identity(member("a")).await);
+    assert_eq!(get(&bob, "/v1/debug/a/x/web/ps").await.0, 403);
+}
+
+const SIGNAL: &str = "/v1/debug/a/x/web/signal";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_quit_allowed() {
+    let s = setup().await;
+    for sig in ["USR1", "KILL", "quit", ""] {
+        let (st, v) = call(&s.alice, "POST", SIGNAL, json!({ "signal": sig })).await;
+        assert_eq!((st, v["code"].as_str()), (400, Some("R1008")), "{sig} {v}");
+    }
+    assert_eq!(s.env.debugger.2.load(SeqCst), 0, "rien d'envoyé");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_is_audited() {
+    let s = setup().await;
+    let quit = json!({ "signal": "QUIT" });
+    let (st, v) = call(&s.alice, "POST", SIGNAL, quit.clone()).await;
+    assert_eq!((st, v["instance"].as_str()), (200, Some("web-1")), "{v}");
+    let l = s.log("debug-signal");
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0]["outcome"], "ok");
+    assert_eq!(
+        l[0]["details"],
+        json!({ "instance": "web-1", "signal": "QUIT" })
+    );
+
+    // Le programme ne l'intercepte pas : il mourrait.
+    s.env.debugger.0.lock().unwrap()[0].id = "sourd".into();
+    let (st, v) = call(&s.alice, "POST", SIGNAL, quit.clone()).await;
+    assert_eq!((st, v["code"].as_str()), (409, Some("R1008")), "{v}");
+    assert_eq!(s.log("debug-signal").last().unwrap()["outcome"], "refus");
+
+    // Sans trace possible, pas de signal.
+    let sent = s.env.debugger.2.load(SeqCst);
+    let broken = std::sync::Arc::new(Broken(s.env.trail.clone()));
+    let sock = s.env.listen("casse", broken, debugger(), false);
+    let (st, v) = call(&ApiClient::new(&sock), "POST", SIGNAL, quit).await;
+    assert_eq!((st, v["code"].as_str()), (503, Some("R1201")), "{v}");
+    assert_eq!(s.env.debugger.2.load(SeqCst), sent);
 }

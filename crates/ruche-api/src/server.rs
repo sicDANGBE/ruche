@@ -270,14 +270,17 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
         (Method::GET, ["watch"]) => watch(ctx, who),
         (Method::GET, ["objects", kind]) => list(ctx, id, kind, &query),
-        (Method::POST, ["debug", more @ .., action]) if more.len() >= 2 => {
+        (method, ["debug", more @ .., action]) if more.len() >= 2 => {
             let (name, ns) = more.split_last().expect("deux éléments au moins");
             let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
                 return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
             };
-            match *action {
-                "cle" => crate::debug::key(ctx, id, &ns, &name, req).await,
-                "session" => crate::session::open(ctx, id, &ns, &name, req).await,
+            match (method, *action) {
+                (Method::GET, "env") => crate::inspect::env(ctx, id, &ns, &name).await,
+                (Method::GET, "ps") => crate::inspect::ps(ctx, id, &ns, &name).await,
+                (Method::POST, "signal") => crate::inspect::signal(ctx, id, &ns, &name, req).await,
+                (Method::POST, "cle") => crate::debug::key(ctx, id, &ns, &name, req).await,
+                (Method::POST, "session") => crate::session::open(ctx, id, &ns, &name, req).await,
                 _ => error(
                     StatusCode::NOT_FOUND,
                     format!("chemin inconnu `{path}`"),

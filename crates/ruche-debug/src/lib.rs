@@ -3,5 +3,6 @@
 
 pub mod cle;
 pub mod mfa;
+pub mod ps;
 pub mod totp;
 pub mod trame;

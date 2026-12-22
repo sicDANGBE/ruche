@@ -8,12 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use futures::future::BoxFuture;
 use ruche_api::{
     ApiClient, ApiContext, Debugger, FileTrail, Live, Locked, Mfa, OpenError, Running, Sealer,
-    SessionSpec, Sessions, TraceKeys, Trail, TrailError, serve,
+    SessionSpec, Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
 };
 use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
 use ruche_authz::{Identity, Role, RoleBinding};
 use ruche_config::{ObjectKey, SecretSource};
 use ruche_core::{Name, NamespacePath};
+use ruche_debug::ps::Proc;
 use ruche_debug::trame::Trame;
 use ruche_state::{Options, StateNode};
 use serde_json::Value;
@@ -85,16 +86,35 @@ pub struct Env {
     pub sessions: Arc<Sessions>,
 }
 
-/// Instances en marche, choisies par le test, et sessions demandées.
+/// Instances en marche, choisies par le test, sessions demandées et signaux envoyés.
 #[derive(Default)]
 pub struct FakeDebugger(
     pub std::sync::Mutex<Vec<Running>>,
     pub std::sync::Mutex<Vec<SessionSpec>>,
+    pub AtomicU64,
 );
 
 impl Debugger for FakeDebugger {
     fn running(&self, _ns: &NamespacePath, _service: &Name) -> Vec<Running> {
         self.0.lock().unwrap().clone()
+    }
+
+    fn processes(&self, _instance: &str) -> Vec<Proc> {
+        vec![Proc {
+            pid: 2,
+            name: "node".into(),
+            uid: 1000,
+            cpu_ms: 10,
+            rss: 4096,
+        }]
+    }
+
+    fn quit(&self, instance: &str) -> Result<(), SignalError> {
+        if instance == "sourd" {
+            return Err(SignalError::NotCaught);
+        }
+        self.2.fetch_add(1, SeqCst);
+        Ok(())
     }
 
     /// Répète ce qu'on lui envoie ; `exit` finit la session, code 3.

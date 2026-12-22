@@ -2622,6 +2622,7 @@ dependencies = [
  "ruche-core",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "zeroize",
 ]

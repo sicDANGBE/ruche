@@ -7,6 +7,7 @@
 mod audit;
 mod client;
 mod debug;
+mod inspect;
 mod mfa;
 mod server;
 mod session;
@@ -14,6 +15,7 @@ mod session;
 pub use audit::{FileTrail, Trail, TrailError};
 pub use client::{ApiClient, ClientError, SessionStream};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
+pub use inspect::SignalError;
 pub use mfa::{Clock, Mfa, MfaRefusal};
 pub use server::{ApiContext, Locked, Resolver, Sealer, Validator, serve};
 pub use session::{Live, OpenError, SessionSpec, Sessions, Tools};

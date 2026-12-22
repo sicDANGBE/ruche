@@ -5,6 +5,8 @@
 
 mod name;
 mod quantity;
+mod secret;
 
 pub use name::{Name, NameError, NamespacePath, PLATFORM};
 pub use quantity::{Cpu, Memory, QuantityError};
+pub use secret::looks_secret;

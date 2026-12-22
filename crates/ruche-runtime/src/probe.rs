@@ -31,6 +31,10 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         },
         ["keyctl"] => keyctl(),
         ["http", port] => http(port),
+        ["http-quit", port] => {
+            on_quit();
+            http(port)
+        }
         ["read", path] => match std::fs::read(path) {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => code(e),
@@ -114,7 +118,7 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | shell | get PORT CHEMIN | pids | kill PID | env NOM | caps | ptrace PID | taille | exec CHEMIN"
+                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | pids | kill PID | env NOM | caps | ptrace PID | taille | exec CHEMIN"
             );
             ExitCode::from(2)
         }
@@ -175,6 +179,22 @@ fn shell() -> ExitCode {
         println!("[fin {n}]");
     }
     ExitCode::SUCCESS
+}
+
+/// Écrit « quit reçu » à chaque `SIGQUIT`, comme une JVM écrit ses fils.
+#[allow(unsafe_code)]
+fn on_quit() {
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+    extern "C" fn print(_: i32) {
+        let _ = rustix::io::write(rustix::stdio::stdout(), b"quit re\xc3\xa7u\n");
+    }
+    let a = SigAction::new(
+        SigHandler::Handler(print),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+    // SAFETY: le gestionnaire ne fait qu'un `write`, permis dans un signal.
+    let _ = unsafe { sigaction(Signal::SIGQUIT, &a) };
 }
 
 /// Requête HTTP vers `127.0.0.1:port` ; affiche le corps.

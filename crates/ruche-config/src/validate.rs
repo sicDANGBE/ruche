@@ -542,7 +542,7 @@ fn service_obj(
         for (k, item) in s.t.iter() {
             let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
             if let Some(v) = item.as_str() {
-                if looks_secret(k) && !(k.ends_with("_FILE") && v.starts_with('/')) {
+                if ruche_core::looks_secret(k, v) {
                     cx.warnings.push(
                         Diagnostic::warning(
                             "W0201",
@@ -753,20 +753,6 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
         _ => cx.str_list(s, "exec").map(|cmd| Probe::Exec { cmd }),
     };
     (probe, timing)
-}
-
-fn looks_secret(key: &str) -> bool {
-    let k = key.to_ascii_uppercase();
-    [
-        "PASSWORD",
-        "PASSWD",
-        "SECRET",
-        "TOKEN",
-        "API_KEY",
-        "PRIVATE_KEY",
-    ]
-    .iter()
-    .any(|w| k.contains(w))
 }
 
 fn porte_obj(

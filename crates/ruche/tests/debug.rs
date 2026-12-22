@@ -34,7 +34,7 @@ fn toml(kind: &str, ns: &str, name: &str, more: &str) -> String {
 async fn site() -> Site {
     assert!(std::env::var_os("RUCHE_IT").is_some());
     let reg = TestRegistry::start().await;
-    let image = probe_image(&reg, "1000");
+    let image = probe_image_cmd(&reg, "1000", "web", &["http-quit", "8080"]);
     let tools = probe_image_cmd(&reg, "", "outils", &["shell"]);
     let registry = reg.registry();
     let fs = ext4();
@@ -48,7 +48,7 @@ async fn site() -> Site {
     );
     unlock(&d.socket, &shares);
     let web = format!(
-        "ports = [8080]\n[image]\nref = \"{image}\"\n[resources]\ncpu = \"200m\"\nmemory = \"64Mi\"\n[probe]\nhttp = \"/\"\nport = 8080\n[env]\nTOKEN = {{ secret = \"jeton\" }}\n[secrets]\ndb = \"/run/secrets/db\"\n[volumes.data]\npath = \"/data\"\n"
+        "ports = [8080]\n[image]\nref = \"{image}\"\n[resources]\ncpu = \"200m\"\nmemory = \"64Mi\"\n[probe]\nhttp = \"/\"\nport = 8080\n[env]\nMODE = \"test\"\nTOKEN = {{ secret = \"jeton\" }}\n[secrets]\ndb = \"/run/secrets/db\"\n[volumes.data]\npath = \"/data\"\n"
     );
     let files = [
         (
@@ -222,4 +222,50 @@ async fn client_disconnect_closes_session() {
     }
     let f = &s.audit("debug-fermeture")[0]["details"];
     assert_eq!(f["raison"], "poste déconnecté");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn env_ps_and_quit() {
+    let s = site().await;
+    let before = pid_of(&s.id);
+    let run = |args: &[&str]| {
+        let out = ruche(
+            &s.d.socket,
+            &[&["debug"], args, &["-n", "maison/site"]].concat(),
+        );
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        println!("--- {args:?} {}\n{text}", out.status);
+        assert!(!text.contains(SECRET));
+        (out.status.success(), text.into_owned())
+    };
+    let (ok, env) = run(&["env", "web"]);
+    assert!(ok && env.contains("secret jeton, révision ") && env.contains("test"));
+
+    // Seulement l'instance, avec les pid et uid du conteneur.
+    let (ok, ps) = run(&["ps", "web"]);
+    assert!(ok);
+    let procs: Vec<Vec<&str>> = ps
+        .lines()
+        .skip(2)
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(procs.len(), before.lines().count(), "{procs:?}");
+    assert_eq!(procs[0][0], "1");
+    assert_eq!(procs[1][1], "1000", "{procs:?}");
+    assert!(!ps.contains("8080"), "pas d'arguments");
+
+    let (ok, _) = run(&["signal", "web", "QUIT"]);
+    assert!(ok);
+    let log = s.data.join("instances").join(&s.id).join("output.log");
+    let start = Instant::now();
+    while !std::fs::read_to_string(&log).unwrap().contains("quit reçu") {
+        assert!(start.elapsed() < Duration::from_secs(5), "signal non reçu");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        pid_of(&s.id),
+        before,
+        "ni le programme ni l'init ne sont morts"
+    );
 }

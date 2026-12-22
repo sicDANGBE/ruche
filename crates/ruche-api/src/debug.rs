@@ -11,12 +11,14 @@ use ruche_authz::{Grant, Identity, Right, may_debug};
 use ruche_config::{Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::cle::{self, Authority, Claims, KeyError, KeyRegistry};
+use ruche_debug::ps::Proc;
 use ruche_state::{Command, StateNode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::audit::unavailable;
+use crate::inspect::SignalError;
 use crate::mfa::{Clock, person_of, system_clock};
 use crate::server::{ApiContext, Body, Sealer, coded, commit, json_body, read_json};
 use crate::session::{Live, OpenError, SessionSpec};
@@ -34,6 +36,10 @@ pub struct Running {
 pub trait Debugger: Send + Sync {
     /// Instances en marche d'un service, triées.
     fn running(&self, ns: &NamespacePath, service: &Name) -> Vec<Running>;
+    /// Processus d'une instance, sans leurs arguments.
+    fn processes(&self, instance: &str) -> Vec<Proc>;
+    /// Envoie `SIGQUIT` au programme de l'instance, s'il l'intercepte.
+    fn quit(&self, instance: &str) -> Result<(), SignalError>;
     /// Ouvre une session à côté d'une instance.
     fn open(&self, spec: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>>;
 }
@@ -45,6 +51,14 @@ pub struct NoDebugger;
 impl Debugger for NoDebugger {
     fn running(&self, _ns: &NamespacePath, _service: &Name) -> Vec<Running> {
         vec![]
+    }
+
+    fn processes(&self, _instance: &str) -> Vec<Proc> {
+        vec![]
+    }
+
+    fn quit(&self, _instance: &str) -> Result<(), SignalError> {
+        Err(SignalError::Gone)
     }
 
     fn open(&self, _spec: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>> {

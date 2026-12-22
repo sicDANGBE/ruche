@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ruche_api::{Running, Tools};
+use ruche_api::{Running, SignalError, Tools};
 use ruche_config::{NamespaceSpec, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
+use ruche_debug::ps::{self, Proc};
 use ruche_image::{ImageConfig, ImageStore, Puller};
 use ruche_net::ProjectNet;
 use ruche_net::link;
@@ -211,6 +212,29 @@ impl RuntimeDriver {
     /// Vrai tant que l'instance tourne.
     pub fn alive(&self, id: &str) -> bool {
         matches!(self.0.rt.status(id), InstanceStatus::Running(_))
+    }
+
+    /// Processus d'une instance.
+    pub fn processes(&self, id: &str) -> Vec<Proc> {
+        let Some(range) = self.0.rt.spec(id).map(|s| s.uid_range) else {
+            return vec![];
+        };
+        let pids = self.0.rt.pids(id).into_iter();
+        let mut all: Vec<Proc> = pids
+            .filter_map(|p| ps::read(Path::new("/proc"), p, range.start))
+            .collect();
+        all.sort_by_key(|p| p.pid);
+        all
+    }
+
+    /// Envoie `SIGQUIT` au programme d'une instance s'il l'intercepte.
+    pub fn quit(&self, id: &str) -> Result<(), SignalError> {
+        const SIGQUIT: u32 = 3;
+        match self.0.rt.quit(id, |status| ps::catches(status, SIGQUIT)) {
+            Some(true) => Ok(()),
+            Some(false) => Err(SignalError::NotCaught),
+            None => Err(SignalError::Gone),
+        }
     }
 
     /// Ce qu'une session de débogage voit d'une instance en marche.

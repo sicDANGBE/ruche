@@ -12,7 +12,7 @@ use ruche_api::ApiClient;
 use ruche_config::{Severity, SourceMap};
 use serde_json::Value;
 
-pub use debug::DebugArgs;
+pub use debug::{DebugAction, DebugArgs, DebugCommand};
 
 /// Socket de l'API locale par défaut.
 pub const DEFAULT_SOCKET: &str = "/run/ruche/api.sock";
@@ -122,7 +122,7 @@ pub enum Commande {
         action: AuditAction,
     },
     /// Ouvre un terminal d'outils à côté d'une instance, sans y toucher.
-    Debug(debug::DebugArgs),
+    Debug(DebugCommand),
     /// Second facteur (application d'authentification), exigé pour tracer.
     Mfa {
         /// Action.
