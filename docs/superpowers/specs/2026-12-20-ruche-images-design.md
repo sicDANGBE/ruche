@@ -1,7 +1,7 @@
 # Ruche : construction et durcissement des images
 
 - Date : 2026-12-20
-- Statut : **décisions 1 à 9 validées par le propriétaire le 2026-12-21** ; reste le détail du traçage sur clé (§9.2.2)
+- Statut : **validé par le propriétaire le 2026-12-22** (toutes les décisions du §12)
 - Portée : jalons suivant le jalon 1. Rien ici ne modifie le jalon 1.
 - Conventions de lecture : celles du document de conception principal (`2026-12-19-ruche-design.md`) : **[À VALIDER]**, **[RISQUE]**, **[LICENCE ?]**.
 
@@ -39,7 +39,7 @@ Questions posées par le propriétaire le 2026-12-20 :
 
 Le standard OCI prévoit déjà de quoi accrocher des métadonnées à une image sans la modifier (« referrers » : signatures, SBOM, attestations). On s'en sert au lieu d'un protocole maison.
 
-**[À VALIDER]** Pas de format maison ; une image Ruche = image OCI + profil Ruche + attestations.
+Validé le 2026-12-21 : Pas de format maison ; une image Ruche = image OCI + profil Ruche + attestations.
 
 ---
 
@@ -60,7 +60,7 @@ Chaque règle est vérifiée par `ruche image check <réf>` et par le démon au 
 | P9 | Dossiers inscriptibles déclarés (étiquette `io.ruche.tmpfs`, `io.ruche.volumes`) | Ruche monte la racine en lecture seule ; sans déclaration, l'application plante | Partiel : déduit des `VOLUME` du Dockerfile, à compléter à la main |
 | P10 | Pas de secret dans les couches (clés, `.env`, jetons) | Fuite | Non : détecté et bloquant (motifs connus) |
 
-**[À VALIDER]** Liste des règles. P8 n'est pas exigée pour les images construites depuis un `Dockerfile` quelconque.
+Validé le 2026-12-21 : Liste des règles. P8 n'est pas exigée pour les images construites depuis un `Dockerfile` quelconque.
 
 ---
 
@@ -72,7 +72,7 @@ Politique `images.level` par namespace, héritée comme les autres réglages :
 - `durci` : l'image doit passer P1 à P5 et P9 à P10. Sinon refus avec la liste des règles manquées et la commande qui corrige (`ruche harden …`).
 - `signé` : `durci` + P6. Défaut proposé pour les namespaces de production.
 
-**[À VALIDER]** Défaut : `durci` pour les nouveaux namespaces, `compat` pour le namespace du banc.
+Validé le 2026-12-21 : Défaut : `durci` pour les nouveaux namespaces, `compat` pour le namespace du banc.
 
 ---
 
@@ -113,7 +113,7 @@ Trois options, de la moins à la plus coûteuse :
 
 Gain de densité : quand plusieurs services partagent un même socle, ses couches ne sont stockées et mises en cache qu'une fois sur la VM (magasin adressé par contenu du jalon 1). C'est un argument direct pour l'objectif « plus de services par petite VM ».
 
-**[À VALIDER]** Liste des socles et choix option 1 puis 2.
+Validé le 2026-12-21 : Liste des socles et choix option 1 puis 2.
 
 **[LICENCE ?]** La règle « licences permissives uniquement » porte sur les dépendances du code de Ruche. Le **contenu** des images (bash, coreutils, glibc…) est souvent sous GPL/LGPL, comme dans toutes les images Docker. Ce n'est pas un problème pour Ruche tant qu'il ne fait que tirer des images. Mais si Ruche **publie** un catalogue de socles, il distribue ces binaires et doit fournir les sources correspondantes (obligation GPL). Les socles d'exécution sans shell réduisent fortement cette surface, sans l'annuler (glibc, par exemple). À trancher avant de publier un catalogue.
 
@@ -187,13 +187,13 @@ ruche deploy ./mon-code --service web
 # = build + push vers le registre intégré + mise à jour du service avec la nouvelle empreinte
 ```
 
-**[À VALIDER]** Registre intégré dans le même jalon que `ruche build`.
+Validé le 2026-12-21 : Registre intégré dans le même jalon que `ruche build`.
 
 ---
 
 ## 8. Sécurité de la chaîne
 
-- **Signature** : clé Ed25519 par namespace, gérée par le module secrets existant ; format de signature compatible cosign pour que les outils standards puissent vérifier. Dépendance `sigstore` lourde (cf. §8.2.4 de la conception principale) : on préfère écrire la vérification nous-mêmes si le sous-ensemble utile est petit. **[À VALIDER]**
+- **Signature** : clé Ed25519 par namespace, gérée par le module secrets existant ; format de signature compatible cosign pour que les outils standards puissent vérifier. Dépendance `sigstore` lourde (cf. §8.2.4 de la conception principale) : on préfère écrire la vérification nous-mêmes si le sous-ensemble utile est petit. (à trancher dans le plan du jalon concerné)
 - **SBOM** : format SPDX ou CycloneDX, généré en lisant les bases de paquets (apk, dpkg) et les fichiers de verrouillage des langages (`package-lock.json`, `poetry.lock`, `composer.lock`, `pom.xml`).
 - **Scan de failles** (P7) : comparer la SBOM à une base publique (OSV). Hors du binaire au début : on documente l'usage d'un outil externe (Trivy, Apache-2.0 ; Grype, Apache-2.0) en CI. Intégration native plus tard.
 - **Reconstruction automatique quand un socle est corrigé** : Ruche connaît le socle de chaque image qu'il a construite (provenance). Quand un socle reçoit un correctif, `ruche` signale les services concernés, et en CI on peut reconstruire automatiquement.
@@ -301,13 +301,13 @@ Mise en œuvre proposée :
   - **Quand** : demande (y compris les refus et les échecs MFA), émission du certificat, ouverture, chaque commande, fermeture ou expiration, révocation.
   - **Écrit avant d'agir** : l'ouverture de session n'a lieu qu'**après** que l'entrée d'audit est validée dans l'état Raft. Chaque commande est journalisée avant d'être lancée. Si l'audit ne peut pas écrire, la session est refusée ou coupée (on préfère ne pas tracer plutôt que tracer sans trace).
   - **Chaînage** : chaque entrée contient le hachage de la précédente (journal d'audit déjà prévu, conception principale §8.2.6), et pour le traçage le hachage de tête est inscrit dans Raft **à chaque entrée**, pas toutes les 100.
-  - **Copie hors de la machine** : chaque entrée de traçage est aussi envoyée, avant l'ouverture de la session, vers une destination en écriture seule configurée par namespace : stockage objet avec verrouillage en mode conformité (S3 Object Lock et équivalents, qui interdisent la suppression même au propriétaire du compte pendant la durée de rétention), ou un autre nœud Ruche au jalon multi-nœud. Sans destination configurée, le traçage reste possible mais `ruche check` et chaque session le signalent comme « effaçable localement ».
+  - **Copie hors de la machine (facultative, décidé par le propriétaire le 2026-12-22)** : Ruche fournit un **service de trace** qui envoie chaque entrée de traçage, avant l'ouverture de la session, vers une destination en écriture seule configurée par namespace : stockage objet avec verrouillage en mode conformité (S3 Object Lock et équivalents, qui interdisent la suppression même au propriétaire du compte pendant la durée de rétention), ou un autre nœud Ruche au jalon multi-nœud. Ce service reste **optionnel**, même en production, parce que Ruche vise les petites infrastructures. Sans destination configurée, le traçage reste possible, mais `ruche check` et chaque ouverture de session indiquent que la trace est « effaçable localement ».
 - **Après une session**, Ruche marque les secrets du service comme « exposés » et propose leur rotation (`ruche secret rotate --service web`).
 
 Avis critique :
 
 - **Mieux que la version précédente de cette section** (clés publiques déclarées par service) : plus de clé à copier ou à perdre, transfert par simple changement de droit, durée de vie courte imposée.
-- **« Sans possibilité de suppression » n'est vrai qu'avec une copie hors de la VM.** Sur une seule VM, root peut toujours effacer un fichier, y compris le journal Raft. Le chaînage rend l'effacement **détectable** (`ruche audit verify`), pas impossible. Seule la copie en écriture seule hors de la machine, écrite **avant** l'ouverture de la session, rend la trace réellement indélébile, y compris si la VM est ensuite compromise. Recommandation : l'exiger pour les namespaces de production (sans destination, pas de traçage), la laisser facultative ailleurs.
+- **« Sans possibilité de suppression » n'est vrai qu'avec une copie hors de la VM.** Sur une seule VM, root peut toujours effacer un fichier, y compris le journal Raft. Le chaînage rend l'effacement **détectable** (`ruche audit verify`), pas impossible. Seule la copie en écriture seule hors de la machine, écrite **avant** l'ouverture de la session, rend la trace réellement indélébile. Le propriétaire a choisi de la laisser facultative (petites infrastructures) : c'est assumé, et l'avertissement « effaçable localement » rend la situation visible.
 - **Le point de confiance se déplace** vers le coffre et la gestion des droits : un admin de namespace peut se donner `debug-tracer`. C'est acceptable parce que ce don de droit est lui-même dans la trace indélébile, comme tout ce que la personne fait ensuite.
 - **Relever les commandes et pas leur sortie** est un compromis : on sait ce qui a été fait, sans recopier dans le journal les secrets qu'on cherche à protéger.
 - **Le MFA est la vraie barrière.** Sans lui, un poste de développeur volé suffirait. Le TOTP est simple à livrer ; il résiste moins à l'hameçonnage qu'une clé matérielle, d'où WebAuthn plus tard.
@@ -340,7 +340,7 @@ Les outils arrivent sous forme d'**images d'outils** OCI, tirées par le démon,
 - Lire les secrets ou l'environnement de l'application : volontairement impossible (§9.2). Tracer l'instance réelle : seulement si le service l'autorise au déploiement, avec une clé de 15 minutes délivrée après MFA (§9.2.2).
 - Déboguer une instance arrêtée : `ruche debug web --copie` (copie traçable, §9.2.1), avec les secrets de débogage, jamais les vrais.
 
-Décidé le 2026-12-21 : principe, droits et limites par défaut validés par le propriétaire, puis garantie « aucun accès aux secrets » (§9.2). **[À VALIDER]** Détails du traçage sur clé (§9.2.2).
+Décidé le 2026-12-21 : principe, droits et limites par défaut validés par le propriétaire, puis garantie « aucun accès aux secrets » (§9.2). Traçage sur clé (§9.2.2) validé le 2026-12-22.
 
 ---
 
@@ -388,7 +388,7 @@ Chaque jalon a son propre plan détaillé, à valider avant tout code.
 
 ## 12. Décisions
 
-Validées par le propriétaire le 2026-12-21 (recommandations retenues pour 1 à 8) :
+Toutes validées par le propriétaire (2026-12-21 et 2026-12-22 ; recommandations retenues pour 1 à 8) :
 
 1. Pas de format maison : OCI + profil Ruche + attestations (§2).
 2. Règles du profil et niveaux d'admission, défaut `durci`, `compat` pour le banc (§3, §4).
@@ -399,10 +399,7 @@ Validées par le propriétaire le 2026-12-21 (recommandations retenues pour 1 à
 7. Ordre des jalons : débogage et Images A d'abord (§11).
 8. Débogage éphémère : principe, droits et limites par défaut (§9).
 9. Secrets en fichiers dans `/run/secrets` par défaut, et le débogage n'a jamais accès à l'environnement ni aux secrets de l'application ; il peut apporter les siens (§9.2, §10.1).
-
-Reste à valider :
-
-10. Traçage de la production (principe du propriétaire, 2026-12-21) : une seule clé, délivrée par le coffre Ruche après MFA, valable 15 minutes. Détails à valider : autorisation par service au déploiement, droit `debug-tracer`, TOTP d'abord puis OIDC/WebAuthn, certificat par session limité à une instance, rotation proposée des secrets. Journalisation impossible à effacer de qui, quoi, comment, quand (décidée) ; à valider : copie en écriture seule hors de la VM obligatoire pour tracer en production (§9.2.2).
+10. Traçage de la production (2026-12-21 et 2026-12-22) : une seule clé, délivrée par le coffre Ruche après MFA, valable 15 minutes, certificat par session limité à une instance, autorisation par service au déploiement, droit `debug-tracer`, TOTP d'abord puis OIDC/WebAuthn, rotation proposée des secrets ; journalisation impossible à effacer de qui, quoi, comment, quand ; alerte facultative ; service de trace hors VM optionnel, même en production (§9.2.2).
 
 ## Sources consultées (2026-12-20)
 
