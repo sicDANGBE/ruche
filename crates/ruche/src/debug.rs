@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -9,12 +10,14 @@ use ruche_api::{Debugger, Live, Net, OpenError, Running, SessionSpec, SignalErro
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_debug::ps::Proc;
 use ruche_debug::trame::Trame;
+use ruche_net::link;
 use ruche_proxy::egress::EGRESS_PORT;
 use ruche_reconcile::{SecretError, Secrets};
 use ruche_runtime::debug::{Console, DebugRuntime, EndReason, Terminal};
 use ruche_runtime::spec::{ContainerConfig, SECRETS_DIR};
 use tokio::sync::mpsc;
 
+use crate::capture;
 use crate::driver::RuntimeDriver;
 use crate::keyring::SecretReader;
 
@@ -238,6 +241,39 @@ impl Debugger for NodeDebugger {
 
     fn quit(&self, instance: &str) -> Result<(), SignalError> {
         self.driver.quit(instance)
+    }
+
+    fn capture(&self, instance: &str, ttl: Duration) -> Result<Live, OpenError> {
+        let sniffer = capture::open(&link::host_veth(instance))
+            .map_err(|e| OpenError(format!("lien de `{instance}` : {e}")))?;
+        let (input, mut rx) = mpsc::channel(QUEUE);
+        let (tx, output) = mpsc::channel(QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut pump = {
+            let (tx, stop) = (tx.clone(), stop.clone());
+            tokio::task::spawn_blocking(move || capture::pump(&sniffer, &tx, &stop))
+        };
+        let (me, instance) = (self.clone(), instance.to_owned());
+        tokio::spawn(async move {
+            let left = async { while !matches!(rx.recv().await, None | Some(Trame::Fin)) {} };
+            let (raison, early) = tokio::select! {
+                () = left => ("arrêtée depuis le poste", None),
+                () = tokio::time::sleep(ttl) => ("durée écoulée", None),
+                () = me.gone(&instance) => ("l'instance s'est arrêtée", None),
+                c = &mut pump => ("le lien de l'instance a disparu", Some(c)),
+            };
+            stop.store(true, Ordering::Relaxed);
+            let count = match early {
+                Some(c) => c,
+                None => pump.await,
+            };
+            let count = count.unwrap_or_default();
+            let avis = format!("{} trames, {} perdues", count.sent, count.lost);
+            let _ = tx.send(Trame::Avis(avis)).await;
+            let raison = raison.to_owned();
+            let _ = tx.send(Trame::Cloture { raison, code: 0 }).await;
+        });
+        Ok(Live { input, output })
     }
 
     fn open(&self, s: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>> {

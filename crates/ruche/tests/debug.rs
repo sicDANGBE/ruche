@@ -363,3 +363,64 @@ async fn twin_network() {
     let (_, out, _) = s.script(&[], &format!("tunnel {gw}:3128 depot.invalid:443\nquit\n"));
     assert!(out.contains("403"), "{out}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn header_only_capture() {
+    let s = site().await;
+    let app = instances(&s.data)[0].1;
+    let pcap = s._fs.mnt.path().join("x.pcap");
+    let mut c = s.debug(&["--capture", "--ttl", "5m", "-o", pcap.to_str().unwrap()]);
+    let start = Instant::now();
+    while std::fs::metadata(&pcap).map_or(0, |m| m.len()) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Le secret de l'application passe en clair sur le réseau.
+    assert_eq!(get(app, "/env/TOKEN").unwrap().1, SECRET);
+    std::thread::sleep(Duration::from_secs(1));
+    ok(Command::new("kill").args(["-INT", &c.id().to_string()]));
+    assert!(c.wait().unwrap().success());
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut c.stderr.take().unwrap(), &mut err).unwrap();
+    println!("{err}");
+    assert!(err.contains(" 0 perdues"));
+
+    let raw = std::fs::read(&pcap).unwrap();
+    for motif in [SECRET.as_bytes(), b"GET /", b"HTTP/1.0"] {
+        assert!(
+            !raw.windows(motif.len()).any(|w| w == motif),
+            "contenu capturé"
+        );
+    }
+    let out = Command::new("tcpdump")
+        .args(["-nr"])
+        .arg(&pcap)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    println!("{text}");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains(&format!("{app}.8080: Flags [S]")));
+    let fin = &s.audit("debug-capture-fin")[0]["details"];
+    assert_eq!(fin["raison"], "arrêtée depuis le poste");
+
+    // Le poste disparaît sans prévenir : la capture s'arrête.
+    let mut c = s.debug(&["--capture", "--ttl", "5m", "-o", pcap.to_str().unwrap()]);
+    let start = Instant::now();
+    while s.audit("debug-capture").len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    c.kill().unwrap();
+    c.wait().unwrap();
+    let start = Instant::now();
+    while s.audit("debug-capture-fin").len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

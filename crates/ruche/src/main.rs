@@ -4,6 +4,7 @@
 use std::process::ExitCode;
 
 mod alloc;
+mod capture;
 mod daemon;
 mod debug;
 mod driver;

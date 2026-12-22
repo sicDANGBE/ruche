@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::audit::unavailable;
-use crate::debug::{Refusal, denied, pick, refuse, service};
+use crate::debug::{Debugger, Refusal, denied, pick, refuse, service};
 use crate::server::{ApiContext, Body, commit, read_json};
 
 /// Protocole demandé dans `Upgrade`.
@@ -32,6 +32,7 @@ pub(crate) const PROTOCOL: &str = "ruche-debug/1";
 const MAX_SESSIONS: usize = 4;
 /// Durée par défaut et durée maximale.
 const TTL: Duration = Duration::from_secs(30 * 60);
+const CAPTURE_TTL: Duration = Duration::from_secs(60);
 const TTL_MAX: Duration = Duration::from_secs(4 * 3600);
 /// Un poste qui ne lit plus pendant ce temps est considéré comme parti.
 const STALLED: Duration = Duration::from_secs(30);
@@ -193,13 +194,36 @@ fn malformed(msg: impl Into<String>, help: Option<&str>) -> Refusal {
     refuse(StatusCode::BAD_REQUEST, "R1004", msg, help)
 }
 
+/// Corps d'une demande de capture.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AskCapture {
+    ttl: Option<String>,
+    instance: Option<String>,
+}
+
+fn parse<T: Default + serde::de::DeserializeOwned>(v: Value) -> Result<T, Refusal> {
+    if v.is_null() {
+        return Ok(T::default());
+    }
+    serde_json::from_value(v).map_err(|e| malformed(format!("demande illisible : {e}"), None))
+}
+
+fn ttl(asked: Option<&str>, default: Duration) -> Result<Duration, Refusal> {
+    let Some(t) = asked else { return Ok(default) };
+    parse_duration(t)
+        .filter(|d| !d.is_zero() && *d <= TTL_MAX)
+        .ok_or_else(|| {
+            malformed(
+                format!("durée `{t}` impossible"),
+                Some("4 heures au plus, par exemple `--ttl 45m`"),
+            )
+        })
+}
+
 impl Ask {
     fn read(v: Value) -> Result<Self, Refusal> {
-        if v.is_null() {
-            return Ok(Ask::default());
-        }
-        let ask: Ask = serde_json::from_value(v)
-            .map_err(|e| malformed(format!("demande illisible : {e}"), None))?;
+        let ask: Ask = parse(v)?;
         for (k, v) in &ask.env {
             let name = !k.is_empty() && !k.contains(['=', '\0']);
             if !name || v.contains('\0') {
@@ -227,18 +251,6 @@ impl Ask {
             )),
             (AskNet::Jumeau, packages) => Ok(Net::Jumeau { packages }),
         }
-    }
-
-    fn ttl(&self) -> Result<Duration, Refusal> {
-        let Some(t) = &self.ttl else { return Ok(TTL) };
-        parse_duration(t)
-            .filter(|d| !d.is_zero() && *d <= TTL_MAX)
-            .ok_or_else(|| {
-                malformed(
-                    format!("durée `{t}` impossible"),
-                    Some("4 heures au plus, par exemple `--ttl 45m`"),
-                )
-            })
     }
 }
 
@@ -312,8 +324,54 @@ fn debug_secrets(ctx: &ApiContext, ns: &NamespacePath, asked: &[Name]) -> Result
     Ok(())
 }
 
-/// `POST /v1/debug/<namespace>/<service>/session`
+/// Ce que demande une route à bascule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// `…/session` : conteneur d'outils.
+    Session,
+    /// `…/capture` : en-têtes du trafic d'une instance, en pcap.
+    Capture,
+}
+
+impl Mode {
+    /// Actions inscrites à l'audit à l'ouverture et à la fin.
+    fn actions(self) -> (&'static str, &'static str) {
+        match self {
+            Mode::Session => ("debug-ouverture", "debug-fermeture"),
+            Mode::Capture => ("debug-capture", "debug-capture-fin"),
+        }
+    }
+}
+
+/// Ce que le nœud doit ouvrir.
+enum Work {
+    Session(Box<SessionSpec>),
+    Capture { instance: String, ttl: Duration },
+}
+
+impl Work {
+    fn details(&self, id: &str) -> Value {
+        match self {
+            Work::Session(s) => opening(s),
+            Work::Capture { instance, ttl } => json!({
+                "session": id,
+                "instance": instance,
+                "ttl": ttl.as_secs(),
+            }),
+        }
+    }
+
+    async fn open(self, node: &dyn Debugger) -> Result<Live, OpenError> {
+        match self {
+            Work::Session(s) => node.open(*s).await,
+            Work::Capture { instance, ttl } => node.capture(&instance, ttl),
+        }
+    }
+}
+
+/// `POST /v1/debug/<namespace>/<service>/{session,capture}`
 pub(crate) async fn open(
+    mode: Mode,
     ctx: &ApiContext,
     id: &Identity,
     ns: &NamespacePath,
@@ -327,13 +385,14 @@ pub(crate) async fn open(
         Ok(b) => b,
         Err(r) => return r,
     };
-    match prepare(ctx, id, ns, name, wants, body) {
-        Ok((slot, spec)) => {
+    let action = mode.actions().0;
+    match prepare(mode, ctx, id, ns, name, wants, body) {
+        Ok((slot, work)) => {
             // Hors de cette requête : même si le poste part maintenant, la
             // session est fermée et sa fin inscrite.
             let (reply, answer) = oneshot::channel();
             let (ctx, id) = (ctx.clone(), id.clone());
-            tokio::spawn(run(ctx, id, target, slot, spec, upgrade, reply));
+            tokio::spawn(run(mode, ctx, id, target, slot, work, upgrade, reply));
             answer.await.unwrap_or_else(|_| {
                 crate::server::error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -344,16 +403,9 @@ pub(crate) async fn open(
         }
         Err(r) => {
             let details = json!({ "raison": r.code });
-            let done = commit(
-                ctx,
-                id,
-                "debug-ouverture",
-                &target,
-                Outcome::Refus,
-                Some(details),
-            );
+            let done = commit(ctx, id, action, &target, Outcome::Refus, Some(details));
             if let Err(e) = done.await {
-                eprintln!("ruche : {e} (debug-ouverture {target}, {})", id.name);
+                eprintln!("ruche : {e} ({action} {target}, {})", id.name);
             }
             r.response
         }
@@ -361,13 +413,14 @@ pub(crate) async fn open(
 }
 
 fn prepare(
+    mode: Mode,
     ctx: &ApiContext,
     id: &Identity,
     ns: &NamespacePath,
     name: &Name,
     wants: bool,
     body: Value,
-) -> Result<(Slot, SessionSpec), Refusal> {
+) -> Result<(Slot, Work), Refusal> {
     may_debug(id, Right::Debug, ns).map_err(denied)?;
     if !wants {
         return Err(malformed(
@@ -375,8 +428,15 @@ fn prepare(
             Some("ouvrez la session avec `ruche debug`"),
         ));
     }
+    if mode == Mode::Capture {
+        let ask: AskCapture = parse(body)?;
+        let ttl = ttl(ask.ttl.as_deref(), CAPTURE_TTL)?;
+        let svc = service(ctx, ns, name)?;
+        let instance = pick(ctx, &svc, ask.instance.as_deref())?.id;
+        return Ok((ctx.sessions.reserve()?, Work::Capture { instance, ttl }));
+    }
     let ask = Ask::read(body)?;
-    let ttl = ask.ttl()?;
+    let ttl = ttl(ask.ttl.as_deref(), TTL)?;
     let svc = service(ctx, ns, name)?;
     let policy = debug_policy(ctx);
     let net = ask.net(&policy)?;
@@ -394,7 +454,7 @@ fn prepare(
         net,
         ttl,
     };
-    Ok((slot, spec))
+    Ok((slot, Work::Session(Box::new(spec))))
 }
 
 fn opening(s: &SessionSpec) -> Value {
@@ -412,22 +472,25 @@ fn opening(s: &SessionSpec) -> Value {
 }
 
 /// Vie d'une session : trace d'ouverture, ouverture, relais, trace de fin.
+#[allow(clippy::too_many_arguments)]
 async fn run(
+    mode: Mode,
     ctx: ApiContext,
     id: Identity,
     target: String,
     slot: Slot,
-    spec: SessionSpec,
+    work: Work,
     upgrade: OnUpgrade,
     reply: oneshot::Sender<Response<Body>>,
 ) {
-    let details = Some(opening(&spec));
-    if let Err(e) = commit(&ctx, &id, "debug-ouverture", &target, Outcome::Ok, details).await {
+    let (opened, closed) = mode.actions();
+    let details = Some(work.details(&slot.id));
+    if let Err(e) = commit(&ctx, &id, opened, &target, Outcome::Ok, details).await {
         let _ = reply.send(unavailable(&e));
         return;
     }
     let start = Instant::now();
-    let (outcome, raison, code) = match ctx.debugger.open(spec).await {
+    let (outcome, raison, code) = match work.open(&*ctx.debugger).await {
         Ok(live) => {
             let (raison, code) = serve(live, upgrade, reply).await;
             (Outcome::Ok, raison, code)
@@ -449,16 +512,9 @@ async fn run(
         "code": code,
         "duree": start.elapsed().as_secs(),
     });
-    let done = commit(
-        &ctx,
-        &id,
-        "debug-fermeture",
-        &target,
-        outcome,
-        Some(details),
-    );
+    let done = commit(&ctx, &id, closed, &target, outcome, Some(details));
     if let Err(e) = done.await {
-        eprintln!("ruche : {e} (debug-fermeture {target}, {})", id.name);
+        eprintln!("ruche : {e} ({closed} {target}, {})", id.name);
     }
 }
 

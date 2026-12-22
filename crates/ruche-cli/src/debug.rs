@@ -96,6 +96,13 @@ pub struct DebugArgs {
     /// Ouvre au seul réseau jumeau la sortie vers les dépôts de paquets de la policy.
     #[arg(long)]
     pub sortie_paquets: bool,
+    /// Capture le trafic de l'instance au lieu d'ouvrir un terminal : en-têtes
+    /// seulement, au format pcap (1m par défaut).
+    #[arg(long, conflicts_with_all = ["outils", "env", "secrets", "net", "sortie_paquets"])]
+    pub capture: bool,
+    /// Fichier de la capture (sortie standard sinon).
+    #[arg(short = 'o', long, requires = "capture", value_name = "FICHIER")]
+    pub sortie: Option<std::path::PathBuf>,
 }
 
 /// Réseau d'une session.
@@ -165,6 +172,7 @@ fn typed() -> mpsc::Receiver<Trame> {
 
 pub(crate) async fn run(api: &ApiClient, c: &DebugCommand) -> ExitCode {
     let r = match (&c.action, &c.session) {
+        (None, Some(a)) if a.capture => return capture(api, a).await,
         (None, Some(a)) => return session(api, a).await,
         (None, None) => {
             return fail("précisez un service, par exemple `ruche debug web -n projet`");
@@ -253,6 +261,71 @@ fn printable(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { '·' } else { c })
         .collect()
+}
+
+/// Écrit la capture au fil de l'eau ; Ctrl-C la termine proprement.
+async fn capture(api: &ApiClient, a: &DebugArgs) -> ExitCode {
+    let mut out: Box<dyn Write> = match &a.sortie {
+        Some(p) => match std::fs::File::create(p) {
+            Ok(f) => Box::new(f),
+            Err(e) => return fail(format!("{} : {e}", p.display())),
+        },
+        None if std::io::stdout().is_terminal() => {
+            return fail(
+                "choisissez un fichier avec `-o capture.pcap`, ou envoyez la sortie à `wireshark -k -i -`",
+            );
+        }
+        None => Box::new(std::io::stdout()),
+    };
+    let mut body = json!({});
+    for (k, v) in [("ttl", &a.ttl), ("instance", &a.instance)] {
+        if let Some(v) = v {
+            body[k] = json!(v);
+        }
+    }
+    let path = format!("/v1/debug/{}/{}/capture", a.namespace, a.service);
+    let mut io = match api.session(&path, &body).await {
+        Ok(Ok(io)) => io,
+        Ok(Err((_, v))) => return refused(&v),
+        Err(e) => return fail(e),
+    };
+    eprintln!("Capture des en-têtes en cours, Ctrl-C pour finir.");
+    let mut d = Decodeur::default();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match d.suivante() {
+            Ok(Some(Trame::Donnees(o))) => {
+                // Le lecteur (Wireshark) est parti : il n'y a plus rien à faire.
+                if let Err(e) = out.write_all(&o).and_then(|()| out.flush()) {
+                    return fail(e);
+                }
+                continue;
+            }
+            Ok(Some(Trame::Cloture { raison, code })) => {
+                eprintln!("capture finie : {raison}");
+                return ExitCode::from(u8::try_from(code).unwrap_or(1));
+            }
+            Ok(Some(Trame::Avis(t))) => {
+                eprintln!("ruche : {t}");
+                continue;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => {}
+            Err(e) => return fail(e),
+        }
+        tokio::select! {
+            r = io.read(&mut buf) => match r {
+                Ok(0) => return fail("la connexion avec Ruche est coupée"),
+                Ok(n) => d.push(&buf[..n]),
+                Err(e) => return fail(e),
+            },
+            _ = tokio::signal::ctrl_c() => {
+                if let Err(e) = io.write_all(&encode(&Trame::Fin)).await {
+                    return fail(e);
+                }
+            }
+        }
+    }
 }
 
 async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {

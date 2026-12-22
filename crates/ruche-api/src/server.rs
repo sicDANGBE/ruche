@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::net::UnixListener;
 
 use crate::audit::{Trail, TrailError, unavailable};
+use crate::session::Mode;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
 
@@ -280,7 +281,12 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 (Method::GET, "ps") => crate::inspect::ps(ctx, id, &ns, &name).await,
                 (Method::POST, "signal") => crate::inspect::signal(ctx, id, &ns, &name, req).await,
                 (Method::POST, "cle") => crate::debug::key(ctx, id, &ns, &name, req).await,
-                (Method::POST, "session") => crate::session::open(ctx, id, &ns, &name, req).await,
+                (Method::POST, "session") => {
+                    crate::session::open(Mode::Session, ctx, id, &ns, &name, req).await
+                }
+                (Method::POST, "capture") => {
+                    crate::session::open(Mode::Capture, ctx, id, &ns, &name, req).await
+                }
                 _ => error(
                     StatusCode::NOT_FOUND,
                     format!("chemin inconnu `{path}`"),

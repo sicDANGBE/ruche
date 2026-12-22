@@ -1,7 +1,7 @@
 //! Débogage : clés de traçage (`/v1/debug/<namespace>/<service>/cle`).
 
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
@@ -40,6 +40,8 @@ pub trait Debugger: Send + Sync {
     fn processes(&self, instance: &str) -> Vec<Proc>;
     /// Envoie `SIGQUIT` au programme de l'instance, s'il l'intercepte.
     fn quit(&self, instance: &str) -> Result<(), SignalError>;
+    /// Capture les en-têtes du trafic d'une instance, au format pcap.
+    fn capture(&self, instance: &str, ttl: Duration) -> Result<Live, OpenError>;
     /// Ouvre une session à côté d'une instance.
     fn open(&self, spec: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>>;
 }
@@ -59,6 +61,10 @@ impl Debugger for NoDebugger {
 
     fn quit(&self, _instance: &str) -> Result<(), SignalError> {
         Err(SignalError::Gone)
+    }
+
+    fn capture(&self, _instance: &str, _ttl: Duration) -> Result<Live, OpenError> {
+        Err(OpenError("ce serveur ne lance pas de conteneurs".into()))
     }
 
     fn open(&self, _spec: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>> {

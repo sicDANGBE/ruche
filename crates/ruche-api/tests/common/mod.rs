@@ -117,6 +117,20 @@ impl Debugger for FakeDebugger {
         Ok(())
     }
 
+    /// Envoie un en-tête de fichier, puis attend le départ du poste.
+    fn capture(&self, _: &str, ttl: std::time::Duration) -> Result<Live, OpenError> {
+        assert_eq!(ttl.as_secs(), 60);
+        let (input, mut rx) = tokio::sync::mpsc::channel(8);
+        let (tx, output) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            let _ = tx.send(Trame::Donnees(b"pcap".to_vec())).await;
+            while rx.recv().await.is_some() {}
+            let raison = "fermée".to_owned();
+            let _ = tx.send(Trame::Cloture { raison, code: 0 }).await;
+        });
+        Ok(Live { input, output })
+    }
+
     /// Répète ce qu'on lui envoie ; `exit` finit la session, code 3.
     fn open(&self, s: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>> {
         self.1.lock().unwrap().push(s);

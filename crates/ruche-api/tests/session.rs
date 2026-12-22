@@ -455,3 +455,27 @@ async fn signal_is_audited() {
     assert_eq!((st, v["code"].as_str()), (503, Some("R1201")), "{v}");
     assert_eq!(s.env.debugger.2.load(SeqCst), sent);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_audited() {
+    let s = setup().await;
+    let path = "/v1/debug/a/x/web/capture";
+    let mut io = s.alice.session(path, &json!({})).await.unwrap().unwrap();
+    let t = next(&mut io, &mut Decodeur::default()).await;
+    assert_eq!(t, Trame::Donnees(b"pcap".to_vec()));
+    let o = &s.log("debug-capture")[0];
+    assert_eq!(
+        (&o["actor"], &o["outcome"]),
+        (&json!("alice"), &json!("ok"))
+    );
+    assert_eq!(o["details"]["instance"], "web-1");
+    assert_eq!(o["details"]["ttl"], 60);
+    drop(io);
+    let f = s.wait_log("debug-capture-fin", 1).await;
+    assert_eq!(f[0]["details"]["session"], o["details"]["session"]);
+
+    let bob = ApiClient::new(&s.env.as_identity(member("a")).await);
+    let (st, v) = bob.session(path, &json!({})).await.unwrap().unwrap_err();
+    assert_eq!((st, v["code"].as_str()), (403, Some("R1001")));
+    assert_eq!(s.log("debug-capture")[1]["outcome"], "refus");
+}
