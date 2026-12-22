@@ -627,6 +627,7 @@ async fn removing_right_closes_session() {
     assert_eq!(st, 200);
     let why = closed(&mut io).await.expect("session fermée");
     assert!(why.contains("droit"), "{why}");
+    t.s.env.wait_sessions(0).await;
     assert_eq!(t.log("trace-fin").len(), 1);
 }
 
