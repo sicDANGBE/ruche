@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    ApiClient, ApiContext, Debugger, FileTrail, Live, Locked, Mfa, OpenError, Running, Sealer,
-    SessionSpec, Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
+    ApiClient, ApiContext, Debugger, FileTrail, Live, Locked, Mfa, OpenError, Refusals, Running,
+    Sealer, SessionSpec, Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
 };
 use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
 use ruche_authz::{Identity, Role, RoleBinding};
@@ -137,7 +137,8 @@ impl Debugger for FakeDebugger {
         Ok(Live { input, output })
     }
 
-    /// Répète ce qu'on lui envoie ; `exit` finit la session, code 3.
+    /// Répète ce qu'on lui envoie ; `exit` finit la session, code 3 ; après
+    /// `sourd`, plus rien n'est lu, comme un terminal saturé.
     fn open(&self, s: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>> {
         self.1.lock().unwrap().push(s);
         Box::pin(async {
@@ -147,6 +148,12 @@ impl Debugger for FakeDebugger {
                 let end = loop {
                     match rx.recv().await {
                         Some(Trame::Donnees(d)) if d == b"exit" => break ("terminée", 3),
+                        Some(Trame::Donnees(d)) if d == b"sourd" => {
+                            while !rx.is_closed() {
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            }
+                            break ("fermée", 1);
+                        }
                         Some(t) => drop(tx.send(t).await),
                         None => break ("fermée", 1),
                     }
@@ -219,6 +226,7 @@ impl Env {
             keys: TraceKeys::with_clock(self.state.clone(), sealer.clone(), clock),
             debugger: self.debugger.clone(),
             sessions: self.sessions.clone(),
+            refusals: Refusals::new(20, std::time::Duration::from_secs(3)),
             state: self.state.clone(),
             audit: self.trail.clone(),
             sealer,

@@ -188,6 +188,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
             None => Arc::new(NoDebugger),
         },
         sessions: Arc::default(),
+        refusals: Arc::default(),
         sealer: keyring.clone(),
         resolve: {
             let own = nix::unistd::geteuid().as_raw();

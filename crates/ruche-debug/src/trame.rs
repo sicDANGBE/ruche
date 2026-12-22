@@ -80,6 +80,11 @@ impl Decodeur {
         self.buf.extend_from_slice(octets);
     }
 
+    /// Octets en attente.
+    pub fn attente(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Prochaine trame complète, s'il y en a une.
     pub fn suivante(&mut self) -> Result<Option<Trame>, TrameError> {
         let Some((entete, reste)) = self.buf.split_first_chunk::<ENTETE>() else {

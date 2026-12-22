@@ -15,7 +15,7 @@ use ruche_authz::{Identity, Right, is_admin, may_debug};
 use ruche_config::{
     DebugPolicy, EnvValue, ImageRef, Kind, Object, ObjectKey, ServiceSpec, Usage, parse_duration,
 };
-use ruche_core::{Name, NamespacePath};
+use ruche_core::{Name, NamespacePath, looks_secret};
 use ruche_debug::cle::fingerprint;
 use ruche_debug::programme::Temoin;
 use ruche_debug::trame::{Decodeur, Trame, encode};
@@ -94,12 +94,24 @@ pub struct SessionSpec {
     pub net: Net,
     /// Durée de vie.
     pub ttl: Duration,
+    /// Échéance de la clé, en traçage : préparer la session ne la repousse pas.
+    pub until: Option<Instant>,
     /// Présent : la session trace une copie neuve du service, `instance`, où
     /// chaque secret du service laisse la place à un secret de débogage.
     pub copy: Option<BTreeMap<Name, Name>>,
     /// Présent : la session trace l'instance réelle. Chaque programme est
     /// soumis à ce témoin avant de partir.
     pub trace: Option<Temoin>,
+}
+
+impl SessionSpec {
+    /// Durée encore permise à `now` ; `None` si la clé a expiré.
+    pub fn left(&self, now: Instant) -> Option<Duration> {
+        match self.until {
+            Some(end) => end.checked_duration_since(now).filter(|d| !d.is_zero()),
+            None => Some(self.ttl),
+        }
+    }
 }
 
 impl std::fmt::Debug for SessionSpec {
@@ -428,6 +440,7 @@ fn debug_secrets(ctx: &ApiContext, ns: &NamespacePath, asked: &[Name]) -> Result
 /// Secrets de débogage qui remplacent ceux du service dans une copie. Jamais
 /// un vrai secret : s'il en manque un seul, pas de copie.
 fn replacements(ctx: &ApiContext, svc: &ServiceSpec) -> Result<BTreeMap<Name, Name>, Refusal> {
+    plain_secrets(svc)?;
     let mut known = BTreeMap::new();
     for v in ctx
         .state
@@ -476,6 +489,40 @@ fn replacements(ctx: &ApiContext, svc: &ServiceSpec) -> Result<BTreeMap<Name, Na
         Some(&format!(
             "écrivez un fichier par secret, puis `ruche apply -f` :\n\n{}",
             objects.join("\n\n")
+        )),
+    ))
+}
+
+/// Une valeur écrite en clair n'a pas de remplaçant : la copie la montrerait
+/// à qui n'a que le droit `debug`.
+fn plain_secrets(svc: &ServiceSpec) -> Result<(), Refusal> {
+    let plain: Vec<&String> = svc
+        .env
+        .iter()
+        .filter(|(k, v)| matches!(v, EnvValue::Plain(p) if looks_secret(k, p)))
+        .map(|(k, _)| k)
+        .collect();
+    if plain.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = plain.iter().map(|k| format!("`{k}`")).collect();
+    let lines: Vec<String> = plain
+        .iter()
+        .map(|k| {
+            let name = k.to_ascii_lowercase().replace('_', "-");
+            format!("{k} = {{ secret = \"{name}\" }}")
+        })
+        .collect();
+    Err(refuse(
+        StatusCode::CONFLICT,
+        "R1010",
+        format!(
+            "{} : secret écrit en clair dans `[env]`, une copie le montrerait",
+            list.join(", ")
+        ),
+        Some(&format!(
+            "rangez chaque valeur dans un objet `secret`, puis écrivez dans le service :\n\n{}",
+            lines.join("\n")
         )),
     ))
 }
@@ -880,9 +927,11 @@ fn prepare(
         None
     };
     let mut more = Value::Null;
+    let mut until = None;
     let slot = if ask.tracer {
         let (slot, left, m) = redeem(ctx, id, &svc, &ask)?;
         ttl = ttl.min(left);
+        until = Some(Instant::now() + ttl);
         more = m;
         slot
     } else if copy.is_some() {
@@ -902,6 +951,7 @@ fn prepare(
         secrets: ask.secrets,
         net,
         ttl,
+        until,
         copy,
         trace: ask.tracer.then(|| scribe.temoin()),
     };
@@ -1038,6 +1088,43 @@ async fn typed(t: Trame, lines: Option<&Scribe>) -> Result<Trame, &'static str> 
     }
 }
 
+/// Saisie lue d'avance pendant que la session n'en prend plus.
+const AHEAD: usize = 256 * 1024;
+
+/// Remet une trame à la session. Pendant qu'elle fait attendre, on continue de
+/// lire le poste : c'est le seul moyen de voir qu'il est parti.
+async fn hand(
+    rx: &mut (impl AsyncRead + Unpin),
+    d: &mut Decodeur,
+    input: &mpsc::Sender<Trame>,
+    t: Trame,
+) -> Result<(), &'static str> {
+    let send = input.send(t);
+    tokio::pin!(send);
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let sent = tokio::select! {
+            biased;
+            r = &mut send => r,
+            n = rx.read(&mut buf), if d.attente() < AHEAD => match n {
+                Ok(0) | Err(_) => return Err(GONE),
+                Ok(n) => {
+                    d.push(&buf[..n]);
+                    continue;
+                }
+            },
+            () = tokio::time::sleep(STALLED), if d.attente() >= AHEAD => {
+                return Err("saisie trop longue : le programme ne la lit plus");
+            }
+        };
+        return match sent {
+            Ok(()) => Ok(()),
+            // La session finit : sa clôture arrive de l'autre côté.
+            Err(_) => std::future::pending().await,
+        };
+    }
+}
+
 const NO_TRAIL: &str = "l'audit ne peut plus écrire : session coupée";
 
 async fn relay(
@@ -1065,9 +1152,8 @@ async fn relay(
                             Ok(t) => t,
                             Err(why) => return why,
                         };
-                        // La session finit : sa clôture arrive de l'autre côté.
-                        if input.send(t).await.is_err() {
-                            return std::future::pending().await;
+                        if let Err(why) = hand(&mut rx, &mut d, &input, t).await {
+                            return why;
                         }
                     }
                     Ok(None) => break,
@@ -1122,5 +1208,31 @@ async fn relay(
             }
             (raison, code)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn endless_input_ends_instead_of_piling_up() {
+        let (mut post, mut node) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move { while post.write_all(&[b'x'; 4096]).await.is_ok() {} });
+        let (input, mut rx) = mpsc::channel(1);
+        input.send(Trame::Fin).await.unwrap();
+        let mut d = Decodeur::default();
+        let start = tokio::time::Instant::now();
+        let r = hand(&mut node, &mut d, &input, Trame::Fin).await;
+        assert!(r.unwrap_err().contains("saisie"));
+        assert!(start.elapsed() >= STALLED && d.attente() < AHEAD + 4096);
+        // Un programme lent, mais qui lit, garde sa session.
+        tokio::spawn(async move {
+            tokio::time::sleep(STALLED / 2).await;
+            let _ = rx.recv().await;
+            std::future::pending::<()>().await;
+            drop(rx);
+        });
+        assert!(hand(&mut node, &mut d, &input, Trame::Fin).await.is_ok());
     }
 }

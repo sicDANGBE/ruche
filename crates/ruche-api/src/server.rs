@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -9,7 +11,7 @@ use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{Kind, Object, ObjectKey, SecretSource, Severity, SourceMap, load};
@@ -78,6 +80,77 @@ const BODY_MAX: usize = 1 << 20;
 pub type Validator =
     Arc<dyn Fn(&ruche_state::Store, &Object) -> Vec<ruche_config::Diagnostic> + Send + Sync>;
 
+/// Refus inscrits à l'audit : un par un jusqu'à un plafond, puis comptés.
+#[derive(Debug)]
+pub struct Refusals {
+    max: u32,
+    window: Duration,
+    /// Par compte : début de la fenêtre, inscrits, comptés.
+    seen: Mutex<BTreeMap<String, (Instant, u32, u64)>>,
+}
+
+impl Default for Refusals {
+    fn default() -> Self {
+        Refusals {
+            max: 20,
+            window: Duration::from_secs(60),
+            seen: Mutex::default(),
+        }
+    }
+}
+
+impl Refusals {
+    /// `max` refus par compte et par `window`.
+    pub fn new(max: u32, window: Duration) -> Arc<Self> {
+        Arc::new(Refusals {
+            max,
+            window,
+            seen: Mutex::default(),
+        })
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, (Instant, u32, u64)>> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Vrai si ce refus s'inscrit seul. Sinon il est compté, et le compte
+    /// s'inscrit à la fin de la fenêtre : rien ne se perd en silence.
+    pub(crate) fn admit(ctx: &ApiContext, actor: &str) -> bool {
+        let me = &ctx.refusals;
+        let mut seen = me.seen();
+        let e = seen
+            .entry(actor.to_owned())
+            .or_insert((Instant::now(), 0, 0));
+        if e.2 == 0 && e.0.elapsed() >= me.window {
+            *e = (Instant::now(), 0, 0);
+        }
+        if e.1 < me.max {
+            e.1 += 1;
+            return true;
+        }
+        e.2 += 1;
+        if e.2 == 1 {
+            let (ctx, actor, end) = (ctx.clone(), actor.to_owned(), e.0 + me.window);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(end.into()).await;
+                let omitted = ctx.refusals.seen().remove(&actor).map_or(0, |e| e.2);
+                let entry = AuditEntry {
+                    at: std::time::SystemTime::now(),
+                    actor,
+                    action: "refus-omis".into(),
+                    target: "plateforme".into(),
+                    outcome: Outcome::Refus,
+                    details: Some(json!({ "omis": omitted })),
+                };
+                if let Err(e) = ctx.audit.record(entry).await {
+                    eprintln!("ruche : {e} (refus-omis : {omitted})");
+                }
+            });
+        }
+        false
+    }
+}
+
 /// Ce dont l'API a besoin.
 #[derive(Clone)]
 pub struct ApiContext {
@@ -95,6 +168,8 @@ pub struct ApiContext {
     pub debugger: Arc<dyn crate::debug::Debugger>,
     /// Sessions de débogage en cours.
     pub sessions: Arc<crate::session::Sessions>,
+    /// Plafond des refus inscrits.
+    pub refusals: Arc<Refusals>,
     /// Identification des appelants.
     pub resolve: Resolver,
     /// Contrôles dépendant de l'état.
@@ -107,13 +182,110 @@ impl std::fmt::Debug for ApiContext {
     }
 }
 
+/// Connexions ouvertes en même temps, au plus, par compte et en tout.
+const PER_UID: u32 = 32;
+const TOTAL: u32 = 256;
+/// Temps laissé à un poste pour envoyer sa requête.
+const HEADERS: Duration = Duration::from_secs(10);
+/// Pause quand le système refuse une connexion (plus de descripteurs).
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// Réponse à une connexion de trop, sans même la lire.
+const FULL: &str = concat!(
+    "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n",
+    "connection: close\r\n\r\n",
+    r#"{"code":"R1025","erreur":"trop de connexions ouvertes à l'API","aide":"fermez-en, ou réessayez dans quelques secondes"}"#
+);
+
+async fn full(mut stream: tokio::net::UnixStream) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut b = [0u8; 1024];
+    let _ = stream.read(&mut b).await?;
+    stream.write_all(FULL.as_bytes()).await?;
+    stream.shutdown().await?;
+    while stream.read(&mut b).await? > 0 {}
+    Ok(())
+}
+
+/// Connexions en cours, par compte.
+#[derive(Default)]
+struct Seats(Mutex<BTreeMap<u32, u32>>);
+
+struct Seat {
+    seats: Arc<Seats>,
+    uid: u32,
+}
+
+impl Seats {
+    fn open(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, u32>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Le plafond commun ne s'applique pas à root : il doit pouvoir intervenir.
+    fn take(self: &Arc<Self>, uid: u32) -> Option<Seat> {
+        let mut open = self.open();
+        let total: u32 = open.values().sum();
+        let mine = open.entry(uid).or_default();
+        if *mine >= PER_UID || (uid != 0 && total >= TOTAL) {
+            return None;
+        }
+        *mine += 1;
+        Some(Seat {
+            seats: self.clone(),
+            uid,
+        })
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut open = self.seats.open();
+        if let Some(n) = open.get_mut(&self.uid) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.uid);
+            }
+        }
+    }
+}
+
 /// Sert l'API sur `listener` jusqu'à l'arrêt du processus.
 pub async fn serve(listener: UnixListener, ctx: ApiContext) -> std::io::Result<()> {
+    let seats = Arc::new(Seats::default());
+    let polite = Arc::new(tokio::sync::Semaphore::new(PER_UID as usize));
+    let mut failing = false;
     loop {
-        let (stream, _) = listener.accept().await?;
-        let cred = stream.peer_cred()?;
+        // Le socket est ouvert à tout le groupe `ruche` : rien de ce que fait
+        // un poste ne doit arrêter le démon.
+        let stream = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                if !failing {
+                    eprintln!("ruche : connexion à l'API impossible : {e}");
+                }
+                failing = true;
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+                continue;
+            }
+        };
+        failing = false;
+        let Ok(cred) = stream.peer_cred() else {
+            continue;
+        };
+        let Some(seat) = seats.take(cred.uid()) else {
+            // Répondre avant la requête, ou fermer sans l'avoir lue, perdrait
+            // la réponse. Au-delà de
+            // quelques refus à la fois, tant pis pour la réponse.
+            if let Ok(turn) = polite.clone().try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _turn = turn;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), full(stream)).await;
+                });
+            }
+            continue;
+        };
         let ctx = ctx.clone();
         tokio::spawn(async move {
+            let _seat = seat;
             let svc = service_fn(move |req| {
                 let ctx = ctx.clone();
                 // À chaque requête : un droit retiré l'est tout de suite.
@@ -124,6 +296,8 @@ pub async fn serve(listener: UnixListener, ctx: ApiContext) -> std::io::Result<(
                 async move { Ok::<_, Infallible>(route(&ctx, who, req).await) }
             });
             let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADERS)
                 .serve_connection(TokioIo::new(stream), svc)
                 .with_upgrades()
                 .await;
@@ -219,6 +393,9 @@ pub(crate) async fn note(
     target: &str,
     outcome: Outcome,
 ) {
+    if outcome == Outcome::Refus && !Refusals::admit(ctx, &id.name) {
+        return;
+    }
     if let Err(e) = record(ctx, id, action, target, outcome).await {
         eprintln!("ruche : {e} ({action} {target}, {})", id.name);
     }

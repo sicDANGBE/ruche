@@ -467,7 +467,7 @@ async fn copy_traced_with_debug_secrets() {
     let lines = "sleep 3\nget 8080 /env/TOKEN\nget 8080 /env/MODE\ncat /proc/2/environ\n\
         read /cible/data/x\nread /cible/data\n\
         exec /usr/bin/timeout --foreground -s INT 6 /usr/bin/strace -f -p 2\n\
-        exec /usr/bin/gdb -batch -nx -p 2 -ex detach\n\
+        exec /usr/bin/gdb -batch -nx -p 2 -ex x/i$pc -ex detach\n\
         get 8080 /\nfetch web 8080 /resolve/web\nsleep 5\nquit 4\n";
     let mut c = s.debug(&["--copie"]);
     c.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
@@ -494,13 +494,14 @@ async fn copy_traced_with_debug_secrets() {
         .lines()
         .filter_map(|l| l.trim().strip_prefix("[fin "))
         .collect();
-    // Même un traceur ne lit ni l'environnement ni les fichiers d'un autre uid.
-    assert_eq!(ends[3..5], ["13]", "13]"]);
+    // Le traceur voit tout de la copie, qui n'a aucun vrai secret.
+    assert!(text.contains("TOKEN=faux-jeton"));
     assert_eq!(volume, Some(0), "volume de la copie vide");
     assert!(text.contains("Process 2 attached"), "strace");
     assert!(text.contains("accept4("), "strace");
     assert!(text.contains("(process 2) detached"), "gdb");
-    assert_eq!(ends[8], "0]", "la copie marche encore après gdb");
+    assert!(!text.contains("Cannot access memory"), "gdb");
+    assert_eq!(ends[7], "0]", "la copie marche encore après gdb");
 
     s.clean();
     assert_eq!(network(&s), net);
@@ -583,14 +584,14 @@ impl Alice {
 
     /// Autorise le traçage de `web`, installe les outils et enrôle alice.
     fn enrolled(s: &mut Site) -> Alice {
+        Self::enrolled_with(s, &["/usr/bin/strace", "/usr/bin/timeout", "/usr/bin/kill"])
+    }
+
+    fn enrolled_with(s: &mut Site, programs: &[&str]) -> Alice {
         use std::io::{BufRead, Read};
         let objs = s._fs.mnt.path().join("objs");
         let read = |f: &str| std::fs::read_to_string(objs.join(f)).unwrap();
-        let tools = tools_image(
-            &s._reg,
-            "traceurs",
-            &["/usr/bin/strace", "/usr/bin/timeout", "/usr/bin/kill"],
-        );
+        let tools = tools_image(&s._reg, "traceurs", programs);
         let web = read("g.toml").replace("[image]", "trace = \"autorise\"\n[image]");
         let droit = "personne = \"alice\"\ndroits = [\"debug-tracer\"]\n";
         let files = [
@@ -1007,4 +1008,101 @@ async fn in_place_upgrade_keeps_processes() {
     assert_eq!(code, Some(6));
     assert!(!out.contains(SECRET));
     assert_eq!(pid_of(&id), before);
+}
+
+/// Pose un point d'arrêt dans le processus 2 à l'adresse donnée et l'enlève
+/// quand on lui envoie SIGINT, comme un débogueur.
+const BREAKER: &str = r#"
+import ctypes, os, signal, sys, time
+c = ctypes.CDLL(None, use_errno=True)
+c.ptrace.restype = ctypes.c_long
+c.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+at = int(sys.argv[1], 16)
+def check(r):
+    if r < 0:
+        sys.exit(os.strerror(ctypes.get_errno()))
+check(c.ptrace(16, 2, None, None))
+os.waitpid(2, 0x40000000)
+word = c.ptrace(1, 2, at, None) & (2**64 - 1)
+def leave(*_):
+    for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(s, signal.SIG_IGN)
+    # Un vrai débogueur a parfois beaucoup de fils à lâcher.
+    time.sleep(0.5)
+    check(c.ptrace(4, 2, at, word))
+    check(c.ptrace(17, 2, None, None))
+    sys.exit(0)
+# Le démon mort, son terminal se ferme : SIGHUP, comme gdb et strace.
+signal.signal(signal.SIGINT, leave)
+signal.signal(signal.SIGHUP, leave)
+check(c.ptrace(4, 2, at, word & ~0xff | 0xcc))
+while True:
+    signal.pause()
+"#;
+
+/// Un point d'arrêt est une instruction écrite dans la mémoire de
+/// l'application : s'il y reste après le débogueur, elle meurt en passant
+/// dessus.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn breakpoints_removed_on_revoke_and_daemon_death() {
+    use std::os::unix::fs::FileExt;
+    let mut s = site().await;
+    let ctypes = "/usr/lib/python3.12/lib-dynload/_ctypes.cpython-312-x86_64-linux-gnu.so";
+    let alice = Alice::enrolled_with(&mut s, &["/usr/bin/python3", ctypes]);
+    let before = pid_of(&s.id);
+    let app = instances(&s.data)[0].1;
+    let pid = before.lines().nth(1).unwrap();
+    // L'application attend dans `accept4` : dernier champ, l'adresse où elle
+    // reprendra.
+    let syscall = std::fs::read_to_string(format!("/proc/{pid}/syscall")).unwrap();
+    let pc = syscall.split_whitespace().last().unwrap().to_owned();
+    let at = u64::from_str_radix(pc.trim_start_matches("0x"), 16).unwrap();
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem")).unwrap();
+    let byte = || {
+        let mut b = [0u8];
+        mem.read_exact_at(&mut b, at).ok()?;
+        Some(b[0])
+    };
+    let real = byte();
+    // Sans espace : le programme de test coupe ses lignes aux espaces.
+    let code = data_encoding::HEXLOWER.encode(BREAKER.as_bytes());
+    let line = format!("exec /usr/bin/python3 -c exec(bytes.fromhex('{code}')) {pc}\n");
+    let attached = || {
+        let mut c = alice.trace(&s, &line);
+        let start = Instant::now();
+        while byte() == real {
+            std::thread::sleep(Duration::from_millis(50));
+            if start.elapsed() > Duration::from_secs(60) || byte().is_none() {
+                let _ = c.kill();
+                panic!("jamais posé : {}\n{}", output(c).1, log_of(&s.data));
+            }
+        }
+        c
+    };
+    let intact = |when: &str| {
+        let start = Instant::now();
+        while state_of(&s.id).1 != "0" {
+            assert!(start.elapsed() < Duration::from_secs(20), "{when} : tenue");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(byte(), real, "{when} : point d'arrêt resté");
+        assert_eq!(get(app, "/").map(|r| r.0), Some(200), "{when}");
+        assert_eq!(pid_of(&s.id), before, "{when} : même instance");
+    };
+
+    let c = attached();
+    let r = ruche(
+        &s.d.socket,
+        &["debug", "revoke", "web", "-n", "maison/site"],
+    );
+    assert!(r.status.success());
+    output(c);
+    intact("révocation");
+    s.clean();
+
+    let c = attached();
+    ok(Command::new("kill").args(["-KILL", &s.d.pid().to_string()]));
+    intact("mort du démon");
+    output(c);
 }

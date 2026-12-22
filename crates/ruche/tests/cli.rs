@@ -77,6 +77,7 @@ fn server() -> Server {
             keys: TraceKeys::new(state.clone(), Arc::new(Open)),
             debugger: Arc::new(NoDebugger),
             sessions: Arc::default(),
+            refusals: Arc::default(),
             state: state.clone(),
             audit,
             sealer: Arc::new(Open),

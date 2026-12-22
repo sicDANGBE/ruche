@@ -13,6 +13,14 @@ const NAMES: [&str; 9] = [
     "CREDENTIAL",
 ];
 
+/// Mots entiers qui annoncent un secret, où qu'ils soient dans le nom
+/// (`DB_PASS`, `smtp-pass2`), mais pas au milieu d'un autre (`COMPASS`).
+const WORDS: [&str; 6] = ["PASS", "PWD", "PW", "CRED", "CREDS", "SALT"];
+
+/// Mots qui n'annoncent un secret qu'en fin de nom : `APP_KEY`, pas
+/// `KEY_PREFIX`.
+const LAST_WORDS: [&str; 4] = ["KEY", "KEYS", "AUTH", "DSN"];
+
 /// Débuts de jetons connus (GitHub, GitLab, AWS, Slack, Stripe, OpenAI, JWT).
 const PREFIXES: [&str; 11] = [
     "ghp_",
@@ -37,6 +45,7 @@ pub fn looks_secret(name: &str, value: &str) -> bool {
         return false;
     }
     NAMES.iter().any(|w| name.contains(w))
+        || (secret_words(&name) && !matches!(value, "" | "true" | "false"))
         || value.contains("PRIVATE KEY-----")
         || PREFIXES
             .iter()
@@ -44,6 +53,18 @@ pub fn looks_secret(name: &str, value: &str) -> bool {
         || url_with_password(value)
         || key_value_with_secret(value)
         || random_looking(value)
+}
+
+fn secret_words(name: &str) -> bool {
+    // Le dossier courant du shell.
+    if name == "PWD" || name.ends_with("PUBLIC_KEY") {
+        return false;
+    }
+    let words = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()));
+    let last = words.clone().next_back().unwrap_or_default();
+    LAST_WORDS.contains(&last) || words.into_iter().any(|w| WORDS.contains(&w))
 }
 
 /// `schema://utilisateur:motdepasse@hôte`
@@ -98,6 +119,16 @@ mod tests {
             ("X", "ghp_0123456789abcdef"),
             ("X", "-----BEGIN RSA PRIVATE KEY-----\nMII"),
             ("X", "0123456789abcdef0123456789abcdef"),
+            ("DB_PASS", "x"),
+            ("smtp-pass2", "x"),
+            ("MYSQL_PWD", "x"),
+            ("APP_KEY", "base64:x"),
+            ("N8N_ENCRYPTION_KEY", "x"),
+            ("COOKIE_KEYS", "a,b"),
+            ("BASIC_AUTH", "u:x"),
+            ("DB_CREDS", "u:x"),
+            ("HASH_SALT", "x"),
+            ("SENTRY_DSN", "https://x@h/1"),
         ] {
             assert!(looks_secret(k, v), "{k}={v}");
         }
@@ -109,6 +140,13 @@ mod tests {
             ("DB_PASSWORD_FILE", "/run/secrets/db"),
             ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"),
             ("HOTE", "base-de-donnees-du-projet-principal"),
+            ("PWD", "/app"),
+            ("COMPASS", "nord"),
+            ("KEYBOARD", "fr"),
+            ("KEY_PREFIX", "web"),
+            ("JWT_PUBLIC_KEY", "x"),
+            ("AUTH_MODE", "scram"),
+            ("DB_AUTH", "false"),
         ] {
             assert!(!looks_secret(k, v), "{k}={v}");
         }

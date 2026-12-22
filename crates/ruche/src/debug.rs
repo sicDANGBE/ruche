@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use ruche_api::{
@@ -140,6 +140,11 @@ impl NodeDebugger {
             env.push(("TERM".into(), "xterm".into()));
         }
         let (image, layers) = self.driver.debug_tools(ns, &s.tools).await?;
+        // Le premier téléchargement des outils peut durer plus que la clé.
+        let left = s.left(Instant::now()).ok_or(
+            "la clé de traçage a expiré pendant la préparation des outils ; relancez, ils sont \
+             maintenant sur le nœud",
+        )?;
         let range = match s.trace {
             // Le traceur entre dans l'espace d'utilisateurs de l'instance.
             Some(_) => self.driver.range(&s.instance)?,
@@ -182,7 +187,7 @@ impl NodeDebugger {
         }
         let target = target.ok_or("une copie demande un réseau jumeau")?;
         // La garde ne sert que si le démon n'a pas fermé lui-même.
-        let (rt, id, ttl) = (self.rt.clone(), s.id.clone(), s.ttl + GUARD);
+        let (rt, id, ttl) = (self.rt.clone(), s.id.clone(), left + GUARD);
         let hostname = format!("debug-{}", s.service.name);
         let (mut spec, secret) = tokio::task::spawn_blocking(move || {
             let cfg = ContainerConfig {
@@ -209,7 +214,7 @@ impl NodeDebugger {
             let Some(join) = self.rt.join(&s.instance) else {
                 return Err(self.copy_end(&s.instance));
             };
-            spec.trace(join);
+            spec.trace_copy(join);
         }
         if s.trace.is_some() {
             spec.trace(self.driver.join(&s.instance).ok_or(STOPPED)?);
@@ -228,7 +233,7 @@ impl NodeDebugger {
             let _ = console.echo_off();
         }
         Ok(Opened {
-            console,
+            _console: console,
             term,
             _copy: copy,
         })
@@ -298,7 +303,7 @@ impl NodeDebugger {
         input: mpsc::Receiver<Trame>,
         output: mpsc::Sender<Trame>,
     ) {
-        let Opened { console, term, .. } = &opened;
+        let term = &opened.term;
         if s.trace.is_some() {
             let avis = format!(
                 "traçage de `{}` : ses secrets deviennent visibles ici. Chaque ligne et chaque \
@@ -317,8 +322,8 @@ impl NodeDebugger {
             // Le programme est sorti : son code est connu juste après.
             () = display(term, &output) => None,
             () = self.exited(&s.id) => None,
-            () = typing(console, term, input) => Some("fermée depuis le poste"),
-            () = expiry(s.ttl, &output) => Some("durée écoulée"),
+            () = typing(term, input) => Some("fermée depuis le poste"),
+            () = expiry(s.left(Instant::now()).unwrap_or_default(), &output) => Some("durée écoulée"),
             () = stopped => Some(STOPPED),
         };
         let (raison, code) = match raison {
@@ -334,8 +339,14 @@ impl NodeDebugger {
             Some(_) if raison == STOPPED => self.copy_end(&s.instance),
             _ => raison.to_owned(),
         };
+        // La garde tue la session dès qu'on la lâche : après `close` seulement,
+        // qui laisse les outils se détacher. Un outil bloqué sur un terminal
+        // plein ne le ferait pas : on continue de le vider.
+        tokio::select! {
+            () = self.close(&s) => {}
+            () = drain(term) => {}
+        }
         drop(opened);
-        self.close(&s).await;
         let _ = output.send(Trame::Cloture { raison, code }).await;
     }
 
@@ -368,7 +379,8 @@ impl NodeDebugger {
 
 /// Session lancée.
 struct Opened {
-    console: Console,
+    /// Avec sa garde : la lâcher tue la session.
+    _console: Console,
     term: Terminal,
     /// Garde de la copie.
     _copy: Option<Garde>,
@@ -413,18 +425,41 @@ async fn display(term: &Terminal, output: &mpsc::Sender<Trame>) {
     }
 }
 
+/// Jette ce que la session affiche encore.
+async fn drain(term: &Terminal) {
+    let mut buf = vec![0u8; 4096];
+    while let Ok(1..) = term.read(&mut buf).await {}
+    std::future::pending().await
+}
+
 /// Saisie du poste vers la session ; rend la main quand le poste part.
-async fn typing(console: &Console, term: &Terminal, mut input: mpsc::Receiver<Trame>) {
+async fn typing(term: &Terminal, mut input: mpsc::Receiver<Trame>) {
     while let Some(t) = input.recv().await {
-        // Une écriture qui échoue annonce la fin de la session, vue par `display`.
-        let _ = match t {
-            Trame::Donnees(d) => term.write_all(&d).await,
-            Trame::Interruption => term.write_all(b"\x03").await,
+        let bytes = match t {
+            Trame::Donnees(d) => d,
+            Trame::Interruption => b"\x03".to_vec(),
             // Le premier Ctrl-D vide la ligne en cours, le second finit la saisie.
-            Trame::Fin => term.write_all(b"\x04\x04").await,
-            Trame::Taille { cols, rows } => console.resize(cols, rows),
-            Trame::Ligne(_) | Trame::Avis(_) | Trame::Cloture { .. } => Ok(()),
+            Trame::Fin => b"\x04\x04".to_vec(),
+            Trame::Taille { cols, rows } => {
+                let _ = term.resize(cols, rows);
+                continue;
+            }
+            Trame::Ligne(_) | Trame::Avis(_) | Trame::Cloture { .. } => continue,
         };
+        // Un terminal que personne ne lit se remplit : une révocation ou un
+        // départ du poste ne doivent pas attendre qu'il se vide.
+        let left = async {
+            while !input.is_closed() {
+                tokio::time::sleep(WATCH / 4).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            // Une écriture qui échoue annonce la fin de la session, vue par
+            // `display`.
+            _ = term.write_all(&bytes) => {}
+            () = left => return,
+        }
     }
 }
 
@@ -518,6 +553,32 @@ mod tests {
         };
         assert_eq!(run(&["/bin/bash", "-l"]), "/bin/bash --noediting -l");
         assert_eq!(run(&["/bin/sh"]), "/bin/sh");
+    }
+
+    /// Un programme qui ne lit rien sature le terminal : le départ du poste
+    /// doit se voir quand même.
+    #[tokio::test]
+    async fn full_terminal_does_not_hide_disconnect() {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, vec![]).unwrap();
+        let slave = std::fs::File::open(name.to_str().unwrap()).unwrap();
+        let mut raw = tcgetattr(&slave).unwrap();
+        raw.make_raw();
+        tcsetattr(&slave, OptionalActions::Now, &raw).unwrap();
+        let term = Terminal::new(&master).unwrap();
+        let (tx, rx) = mpsc::channel(QUEUE);
+        tx.send(Trame::Donnees(vec![b'x'; 60_000])).await.unwrap();
+        let end = typing(&term, rx);
+        tokio::pin!(end);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut end).await;
+        assert!(early.is_err(), "le terminal devait être saturé");
+        drop(tx);
+        let seen = tokio::time::timeout(Duration::from_secs(3), end).await;
+        assert!(seen.is_ok(), "départ jamais vu");
     }
 
     #[test]

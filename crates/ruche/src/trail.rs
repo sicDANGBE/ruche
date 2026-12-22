@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use ruche_api::{FileTrail, Kept, Trail, TrailError, scope};
 use ruche_audit::copie::{Destination, Lock, S3};
-use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
+use ruche_audit::{AuditEntry, AuditError, LoggedEntry, Outcome, VerifyReport};
 use ruche_config::TraceCopy;
 use ruche_core::NamespacePath;
 use ruche_reconcile::{SecretError, Secrets};
@@ -117,7 +117,10 @@ impl Trail for CopiedTrail {
     fn commit(&self, e: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>> {
         Box::pin(async move {
             let ns = scope(&e.target);
-            let to = traced(&e.action).then(|| self.declared(&ns)).flatten();
+            // Un compte sans fiche ne peut rien tracer : ses refus restent ici.
+            let stranger = e.outcome == Outcome::Refus && e.actor.starts_with("uid:");
+            let copied = traced(&e.action) && !stranger;
+            let to = copied.then(|| self.declared(&ns)).flatten();
             let Some(to) = to else {
                 return self.file.commit(e).await;
             };
@@ -156,7 +159,6 @@ mod tests {
     use super::*;
     use crate::keyring::{Keyring, init_keys};
     use ruche_api::Sealer;
-    use ruche_audit::Outcome;
     use ruche_config::{Object, SecretSource};
     use ruche_state::{Command, Options};
 
@@ -271,6 +273,25 @@ mod tests {
             e.say(a, WEB).await.unwrap();
         }
         assert_eq!(e.s3.objects().len(), 4);
+    }
+
+    /// Un compte local inconnu ne fait rien envoyer hors du nœud.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refusal_of_a_stranger_stays_here() {
+        let e = Env::new().await;
+        let say = |actor: &str| AuditEntry {
+            at: std::time::SystemTime::now(),
+            actor: actor.into(),
+            action: "debug-cle".into(),
+            target: WEB.into(),
+            outcome: Outcome::Refus,
+            details: None,
+        };
+        e.trail.commit(say("uid:1000")).await.unwrap();
+        assert!(e.s3.seen().is_empty());
+        assert!(e.log().contains("uid:1000"));
+        e.trail.commit(say("alice")).await.unwrap();
+        assert_eq!(e.s3.objects().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

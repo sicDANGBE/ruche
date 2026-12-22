@@ -43,6 +43,7 @@ data-encoding.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+rustix = { workspace = true, features = ["pty", "termios"] }
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true

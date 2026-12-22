@@ -20,7 +20,9 @@ use zeroize::Zeroizing;
 use crate::audit::unavailable;
 use crate::inspect::SignalError;
 use crate::mfa::{Clock, person_of, system_clock};
-use crate::server::{ApiContext, Body, Sealer, coded, commit, json_body, read_json, verb_check};
+use crate::server::{
+    ApiContext, Body, Refusals, Sealer, coded, commit, json_body, read_json, verb_check,
+};
 use crate::session::{Live, OpenError, SessionSpec};
 
 /// Une instance en marche, vue par le débogage.
@@ -351,6 +353,9 @@ pub(crate) async fn refused(
     target: &str,
     details: Value,
 ) {
+    if !Refusals::admit(ctx, &id.name) {
+        return;
+    }
     let e = AuditEntry {
         at: SystemTime::now(),
         actor: id.name.clone(),

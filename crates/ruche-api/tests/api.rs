@@ -476,3 +476,68 @@ async fn identity_is_resolved_at_each_request() {
     .await
     .unwrap();
 }
+
+/// Un compte sans droit ne remplit pas le journal : au-delà d'un plafond, ses
+/// refus sont comptés, et le compte est inscrit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flood_of_refusals_is_counted_not_logged() {
+    let env = start(member("a/x"), false).await;
+    let c = ApiClient::new(&env.socket);
+    for _ in 0..100 {
+        let r = get(&c, "/v1/debug/b/y/web/env").await;
+        assert_eq!(r.0, 403);
+    }
+    let read = || -> Vec<Value> {
+        std::fs::read_to_string(&env.audit)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let one_by_one = |l: &[Value]| l.iter().filter(|e| e["action"] == "debug-env").count();
+    assert_eq!(one_by_one(&read()), 20);
+    let start = std::time::Instant::now();
+    loop {
+        let log = read();
+        if let Some(e) = log.iter().find(|e| e["action"] == "refus-omis") {
+            assert_eq!(e["details"]["omis"], 80, "{e}");
+            assert_eq!(
+                (&e["actor"], &e["outcome"]),
+                (&"uid:1000".into(), &"refus".into())
+            );
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "{log:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // Fenêtre passée : les refus s'inscrivent de nouveau, sous le plafond.
+    for n in [15, 30] {
+        for _ in 0..15 {
+            get(&c, "/v1/debug/b/y/web/env").await;
+        }
+        assert_eq!(one_by_one(&read()), 20 + n);
+        tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
+    }
+}
+
+/// Un compte ne prend qu'une part des connexions, et une connexion muette
+/// n'est pas gardée.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_connections_are_capped_then_dropped() {
+    use tokio::io::AsyncReadExt;
+    let env = start(admin(), false).await;
+    let mut idle = Vec::new();
+    for _ in 0..32 {
+        idle.push(tokio::net::UnixStream::connect(&env.socket).await.unwrap());
+    }
+    let c = ApiClient::new(&env.socket);
+    let (st, v) = get(&c, "/v1/status").await;
+    assert_eq!((st, v["code"].as_str()), (503, Some("R1025")), "{v}");
+    let mut b = [0u8; 256];
+    let limit = std::time::Duration::from_secs(20);
+    for mut s in idle {
+        let r = tokio::time::timeout(limit, s.read(&mut b)).await;
+        assert!(r.is_ok(), "connexion muette gardée");
+    }
+    assert_eq!(get(&c, "/v1/status").await.0, 200);
+}

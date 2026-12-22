@@ -555,6 +555,27 @@ async fn copy_opens_without_running_instance() {
     assert_eq!((st, v["code"].as_str()), (400, Some("R1004")), "{v}");
 }
 
+/// Une copie montre son environnement à qui la débogue : un mot de passe écrit
+/// en clair dans le service ne doit pas y arriver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_refused_with_plain_password_in_env() {
+    let s = setup().await;
+    let web = service_toml("a/x", "web")
+        + "[env]\nDB_PASS = \"en-clair-1\"\nURL = \"postgres://u:en-clair-2@h/db\"\nMODE = \"prod\"\n";
+    assert_eq!(apply(&s.root, "web.toml", &web).await.0, 200);
+    let (st, v) = s.refused(json!({ "copie": true })).await;
+    assert_eq!((st, v["code"].as_str()), (409, Some("R1010")), "{v}");
+    let msg = v["erreur"].as_str().unwrap();
+    assert!(msg.contains("`DB_PASS`, `URL`"), "{v}");
+    let help = v["aide"].as_str().unwrap();
+    assert!(
+        help.contains("DB_PASS = { secret = \"db-pass\" }"),
+        "{help}"
+    );
+    assert!(!v.to_string().contains("en-clair"), "{v}");
+    assert!(s.env.debugger.1.lock().unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copy_refused_when_memory_short() {
     let s = setup().await;
@@ -565,4 +586,23 @@ async fn copy_refused_when_memory_short() {
     let _plain = s.open(json!({})).await;
     s.env.debugger.3.store(192 << 20, SeqCst);
     let _io = s.open(json!({ "copie": true })).await;
+}
+
+/// Le programme ne lit plus rien : le départ du poste doit se voir quand même.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_seen_while_input_is_full() {
+    let s = setup().await;
+    let mut io = s.open(json!({})).await;
+    let mut all = encode(&Trame::Donnees(b"sourd".to_vec()));
+    for _ in 0..100 {
+        all.extend(encode(&Trame::Donnees(b"x".to_vec())));
+    }
+    io.write_all(&all).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(s.log("debug-fermeture").is_empty(), "encore ouverte");
+    drop(io);
+    assert_eq!(
+        s.wait_log("debug-fermeture", 1).await[0]["details"]["raison"],
+        "poste déconnecté"
+    );
 }

@@ -2550,6 +2550,7 @@ dependencies = [
  "ruche-core",
  "ruche-debug",
  "ruche-state",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

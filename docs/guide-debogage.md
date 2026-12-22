@@ -43,8 +43,11 @@ ruche debug web -n maison/site
 ```
 
 - Vous êtes sur le réseau de l'instance : `curl localhost:8080` lui parle.
-- Ses fichiers sont dans `/cible`, en lecture seule, sans ses volumes ni ses
-  secrets.
+- Ses fichiers et ses volumes sont dans `/cible`, en lecture seule, sans ses
+  secrets. Vous n'y lisez que ce que l'application laisse lisible à tous les
+  comptes : un mot de passe rangé dans un fichier ouvert à tous se verrait.
+- Vous êtes aussi derrière sa porte : une page d'administration que
+  l'application ne protège que par « réservé à `localhost` » vous répondra.
 - Limites : 0,25 CPU, 128 Mio, 30 minutes (`--ttl 2h`, 4 h au plus), quatre
   sessions à la fois sur le nœud.
 - `--env NOM=valeur` apporte vos variables. `--secret nom` monte un secret créé
@@ -93,7 +96,9 @@ remplace = "pg-password"
 valeur = "…"
 ```
 
-S'il en manque un, Ruche refuse et écrit les objets à créer. Aucun visiteur
+S'il en manque un, Ruche refuse et écrit les objets à créer. Il refuse aussi si
+le service a un mot de passe écrit en clair dans `[env]` : la copie vous le
+montrerait. Rangez-le dans un objet `secret`. Aucun visiteur
 n'arrive sur la copie. Elle marche aussi quand le service est arrêté ou ne
 démarre plus ; s'il s'arrête aussitôt, la clôture donne son code et ses
 dernières lignes de journal.
@@ -120,6 +125,9 @@ une session. La session finit avec elle.
   comme exposés (voir plus bas).
 - Un programme arrêté par `gdb` ne répond plus à sa sonde : après quelques
   échecs, Ruche remplace l'instance et ferme la session.
+- `gdb` s'attache et montre les registres et les fils, mais ne lit pas la mémoire
+  et n'y pose pas de point d'arrêt : ce droit ouvrirait aussi les volumes de
+  production en écriture. Pour un vrai `gdb`, prenez une copie.
 - La saisie se fait ligne par ligne, sans complétion ni flèches. Chaque ligne, et
   chaque programme que le terminal lance, est écrit dans l'audit **avant** de
   partir. Ce qui s'affiche n'y est jamais.
@@ -168,6 +176,7 @@ ruche audit verify
 | `trace-ouverture`, `trace-fin` | traçage : personne, uid, qui a donné le droit, secrets exposés |
 | `trace-ligne`, `trace-programme` | chaque ligne tapée, chaque programme lancé |
 | `debug-revocation` | sessions coupées, clés annulées |
+| `refus-omis` | refus au-delà de 20 par minute pour un compte : leur nombre |
 
 Chaque entrée contient l'empreinte de la précédente. Une entrée modifiée ou
 effacée se voit avec `ruche audit verify`. Si l'audit ne peut plus écrire, le
@@ -214,11 +223,12 @@ retention_jours = 365
 | `R1001` | droit absent | un administrateur applique un objet `droit` |
 | `R1002` | pas d'image d'outils | section `[debug]` de la policy, ou `--outils` |
 | `R1006` | quatre sessions déjà ouvertes | `ruche debug sessions` |
-| `R1010` | secret de débogage manquant pour une copie | créer les objets affichés |
+| `R1010` | secret de débogage manquant, ou secret en clair dans `[env]`, pour une copie | créer les objets affichés |
 | `R1011` | mémoire insuffisante pour une copie | libérer de la mémoire |
 | `R1021` | traçage non autorisé par le service ou l'instance | `trace = "autorise"` puis `ruche apply` |
 | `R1022` | instance déjà tracée | attendre, ou `ruche debug revoke` |
 | `R1023` | clé expirée ou déjà utilisée | relancer `--tracer` |
+| `R1025` | trop de connexions ouvertes à l'API par ce compte | en fermer, ou réessayer |
 | `R1030` | secret non généré par Ruche | `ruche secret set` |
 | `R1113` | code du second facteur refusé | attendre le code suivant, vérifier l'heure |
 | `R1210` | copie des traces impossible | section `[trace]`, secret, réseau |

@@ -483,6 +483,11 @@ async fn expiry_closes_after_15_minutes() {
     let io = t.open(&key).await.unwrap();
     let left = t.s.env.debugger.1.lock().unwrap()[0].ttl;
     assert_eq!(left.as_secs(), 60, "la session finit avec la clé");
+    // Une échéance, pas une durée : le temps de préparation compte.
+    let spec = t.s.env.debugger.1.lock().unwrap()[0].clone();
+    let at = |s: u64| spec.left(std::time::Instant::now() + Duration::from_secs(s));
+    assert!(at(20).unwrap() <= Duration::from_secs(40));
+    assert_eq!(at(61), None, "clé expirée pendant la préparation");
     let old = t.key().await;
     t.s.env.clock.fetch_add(15 * 60, SeqCst);
     drop(io);

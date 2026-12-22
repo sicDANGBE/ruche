@@ -49,7 +49,10 @@ pub fn probe_image_cmd(reg: &TestRegistry, user: &str, name: &str, action: &[&st
 pub fn tools_image(reg: &TestRegistry, name: &str, programs: &[&str]) -> String {
     let mut paths = std::collections::BTreeSet::new();
     // gdb ne démarre pas sans la bibliothèque standard de Python.
-    if programs.iter().any(|p| p.ends_with("/gdb")) {
+    if programs
+        .iter()
+        .any(|p| p.ends_with("/gdb") || p.ends_with("/python3"))
+    {
         let mut dirs = vec![PathBuf::from("/usr/lib/python3.12")];
         while let Some(d) = dirs.pop() {
             for e in std::fs::read_dir(d).unwrap().flatten() {

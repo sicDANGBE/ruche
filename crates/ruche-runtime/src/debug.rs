@@ -58,6 +58,14 @@ impl DebugSpec {
         s.capabilities = vec!["KILL".into(), "SYS_PTRACE".into()];
         s.join = Some(target);
     }
+
+    /// Comme [`DebugSpec::trace`], pour une copie : `gdb` y lit et change la
+    /// mémoire (`/proc/<pid>/mem` est à l'uid de l'application). Sur une
+    /// instance réelle, ce droit ouvrirait aussi ses volumes en écriture.
+    pub fn trace_copy(&mut self, target: Join) {
+        self.trace(target);
+        self.base.capabilities.push("DAC_OVERRIDE".into());
+    }
 }
 
 /// Pourquoi une session est finie.
@@ -83,13 +91,7 @@ pub struct Console {
 impl Console {
     /// Change la taille du terminal.
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
-        let size = Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        Ok(rustix::termios::tcsetwinsize(&self.master, size)?)
+        resize(&self.master, cols, rows)
     }
 
     /// Le terminal ne répète plus ce qu'on y tape.
@@ -101,6 +103,22 @@ impl Console {
     }
 }
 
+impl AsFd for Console {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.master.as_fd()
+    }
+}
+
+fn resize(tty: impl AsFd, cols: u16, rows: u16) -> std::io::Result<()> {
+    let size = Winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    Ok(rustix::termios::tcsetwinsize(tty, size)?)
+}
+
 /// Terminal d'une session, sans bloquer.
 #[derive(Debug)]
 pub struct Terminal(AsyncFd<OwnedFd>);
@@ -108,14 +126,19 @@ pub struct Terminal(AsyncFd<OwnedFd>);
 impl Terminal {
     /// Prend une copie du terminal de `console`.
     #[allow(unsafe_code)]
-    pub fn new(console: &Console) -> std::io::Result<Self> {
-        let fd = console.master.try_clone()?;
+    pub fn new(console: &impl AsFd) -> std::io::Result<Self> {
+        let fd = console.as_fd().try_clone_to_owned()?;
         let flags = rustix::fs::fcntl_getfl(&fd)?;
         rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)?;
         // SAFETY: `fd` est un `OwnedFd` : ouvert, et le même, tant que
         // l'`AsyncFd` le possède ; `Terminal` ne le rend jamais.
         let fd = unsafe { AsyncFd::register(fd) }.map_err(std::io::Error::from)?;
         Ok(Terminal(fd))
+    }
+
+    /// Change la taille du terminal.
+    pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
+        resize(self.0.as_fd(), cols, rows)
     }
 
     /// Lit ce que la session affiche ; 0 quand elle est finie.
@@ -268,7 +291,7 @@ impl DebugRuntime {
         let id = &spec.base.id;
         let cgroup = self.0.cgroup(id);
         // La garde d'abord : à aucun moment une session ne tourne sans elle.
-        let garde = Garde::arm(&self.0.helper, cgroup.dir(), spec.ttl)?;
+        let garde = Garde::arm(&self.0.helper, cgroup.dir(), spec.ttl, temoin.is_some())?;
         let io = |e| RuntimeError::io("canal du terminal", e);
         let (ours, peer) = std::os::unix::net::UnixStream::pair().map_err(io)?;
         ours.set_nonblocking(true).map_err(io)?;
@@ -320,7 +343,7 @@ impl DebugRuntime {
         secret: Confidentiel,
         ttl: Duration,
     ) -> Result<Garde, RuntimeError> {
-        let garde = Garde::arm(&self.0.helper, self.0.cgroup(&spec.id).dir(), ttl)?;
+        let garde = Garde::arm(&self.0.helper, self.0.cgroup(&spec.id).dir(), ttl, false)?;
         self.0.create(spec, secret).await?;
         Ok(garde)
     }
