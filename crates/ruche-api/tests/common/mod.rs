@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    ApiClient, ApiContext, Debugger, FileTrail, Live, Locked, Mfa, OpenError, Refusals, Running,
-    Sealer, SessionSpec, Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
+    ApiClient, ApiContext, Debugger, FileTrail, Live, Locked, LogFile, Mfa, OpenError, Operator,
+    Refusals, Running, Sealer, ServiceView, SessionSpec, Sessions, SignalError, TraceKeys, Trail,
+    TrailError, serve,
 };
 use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
 use ruche_authz::{Identity, Role, RoleBinding};
@@ -84,6 +85,7 @@ pub struct Env {
     pub clock: Arc<AtomicU64>,
     pub debugger: Arc<FakeDebugger>,
     pub sessions: Arc<Sessions>,
+    pub operator: Arc<FakeOperator>,
 }
 
 /// Instances en marche, choisies par le test, sessions demandées et signaux envoyés.
@@ -95,6 +97,33 @@ pub struct FakeDebugger(
     /// Mémoire libre ; 0 : inconnue.
     pub AtomicU64,
 );
+
+/// Journaux présents et précédent, état et relances demandées.
+#[derive(Default)]
+pub struct FakeOperator {
+    pub logs: std::sync::Mutex<Vec<LogFile>>,
+    pub previous: std::sync::Mutex<Option<LogFile>>,
+    pub views: std::sync::Mutex<std::collections::BTreeMap<String, ServiceView>>,
+    pub restarted: std::sync::Mutex<Vec<String>>,
+}
+
+impl Operator for FakeOperator {
+    fn services(&self) -> Option<std::collections::BTreeMap<String, ServiceView>> {
+        Some(self.views.lock().unwrap().clone())
+    }
+
+    fn logs(&self, _: &NamespacePath, _: &Name) -> Vec<LogFile> {
+        self.logs.lock().unwrap().clone()
+    }
+
+    fn previous_log(&self, _: &NamespacePath, _: &Name) -> Option<LogFile> {
+        self.previous.lock().unwrap().clone()
+    }
+
+    fn restart(&self, ns: &NamespacePath, name: &Name) {
+        self.restarted.lock().unwrap().push(format!("{ns}/{name}"));
+    }
+}
 
 impl Debugger for FakeDebugger {
     fn running(&self, _ns: &NamespacePath, _service: &Name) -> Vec<Running> {
@@ -240,6 +269,7 @@ impl Env {
             mfa: Mfa::with_clock(self.state.clone(), sealer.clone(), clock.clone()),
             keys: TraceKeys::with_clock(self.state.clone(), sealer.clone(), clock),
             debugger: self.debugger.clone(),
+            operator: self.operator.clone(),
             sessions: self.sessions.clone(),
             refusals: Refusals::new(20, std::time::Duration::from_secs(3)),
             state: self.state.clone(),
@@ -287,6 +317,7 @@ pub async fn start_with(
         clock: Arc::new(AtomicU64::new(NOW)),
         debugger: Arc::default(),
         sessions: Arc::default(),
+        operator: Arc::default(),
     };
     env.socket = env.listen("api", env.trail.clone(), identity, locked);
     env

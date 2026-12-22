@@ -9,14 +9,15 @@ mod daemon;
 mod debug;
 mod driver;
 mod edge;
+mod journal;
 mod keyring;
 mod node;
+mod operate;
 mod people;
 mod routes;
 mod trail;
 
-use clap::Parser;
-use ruche_cli::{Cli, Commande};
+use ruche_cli::Commande;
 use ruche_runtime::prereq::{CheckOptions, RealHost, Severity, check, erasable_trace};
 
 /// Services traçables sans copie protégée, si un démon répond.
@@ -81,7 +82,8 @@ fn main() -> ExitCode {
         Some("__probe") => return ruche_runtime::probe::probe_main(&args[2..]),
         _ => {}
     }
-    let cli = Cli::parse();
+    ruche_cli::complete_from_env();
+    let cli = ruche_cli::parse();
     if let Commande::Check {
         data,
         allow_unencrypted_disk,

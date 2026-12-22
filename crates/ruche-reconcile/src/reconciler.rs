@@ -89,6 +89,8 @@ pub struct ServiceStatus {
     pub ready: Vec<String>,
     /// Dernier message (attente, erreur).
     pub message: Option<String>,
+    /// Instances présentes et leur état.
+    pub instances: BTreeMap<String, InstanceState>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +103,8 @@ struct Tracked {
     last_probe: Option<Duration>,
     probe_failures: u32,
     stop_requested: bool,
+    /// À remplacer par une instance neuve de la même configuration.
+    replace: bool,
     spec: Option<ServiceSpec>,
 }
 
@@ -223,9 +227,31 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         self.names
             .iter()
             .filter_map(|(prefix, display)| {
-                Some((display.clone(), self.services.get(prefix)?.status.clone()))
+                let svc = self.services.get(prefix)?;
+                let mut status = svc.status.clone();
+                status.instances = svc
+                    .instances
+                    .iter()
+                    .map(|(id, t)| (id.clone(), t.state))
+                    .collect();
+                Some((display.clone(), status))
             })
             .collect()
+    }
+
+    /// Demande des instances neuves pour un service, comme à une mise à jour :
+    /// sans volume, l'ancienne sert jusqu'à ce que la nouvelle soit prête.
+    /// Oublie les échecs passés, donc relance tout de suite.
+    pub fn restart(&mut self, ns: &NamespacePath, name: &Name) {
+        let Some(svc) = self.services.get_mut(&service_prefix(ns, name)) else {
+            return;
+        };
+        svc.failures = 0;
+        svc.last_failure = None;
+        svc.failed_config = None;
+        for t in svc.instances.values_mut() {
+            t.replace = true;
+        }
     }
 
     /// Reprend les instances qui tournent déjà (redémarrage de Ruche) : elles
@@ -250,6 +276,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     last_probe: None,
                     probe_failures: 0,
                     stop_requested: false,
+                    replace: false,
                     spec: None,
                 },
             );
@@ -394,6 +421,16 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         if svc.failed_config.as_ref().is_some_and(|f| *f != wanted) {
             svc.failed_config = None;
         }
+        // Relance en échec, et l'ancienne instance est partie à son tour :
+        // plus rien ne sert, on réessaie au lieu d'attendre une correction.
+        let same = matches!(&svc.last_good, Some((good, _)) if *good == wanted);
+        let old_serves = svc
+            .instances
+            .values()
+            .any(|t| t.replace && t.state != InstanceState::Stopped);
+        if same && !old_serves {
+            svc.failed_config = None;
+        }
         // Retour arrière : la dernière version saine redevient la cible.
         let (target_config, target_spec) = match (&svc.failed_config, &svc.last_good) {
             (Some(f), Some((good, good_spec))) if *f == wanted && *good != wanted => {
@@ -419,7 +456,12 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             .iter()
             .map(|(id, t)| Instance {
                 id: id.clone(),
-                config: t.config.clone(),
+                // Une instance à remplacer ne compte plus pour la version voulue.
+                config: if t.replace {
+                    String::new()
+                } else {
+                    t.config.clone()
+                },
                 state: t.state,
                 cpu: t.cpu,
                 memory: t.memory,
@@ -486,6 +528,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                 last_probe: None,
                                 probe_failures: 0,
                                 stop_requested: false,
+                                replace: false,
                                 spec: Some(spec.clone()),
                             },
                         );

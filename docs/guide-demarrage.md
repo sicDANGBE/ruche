@@ -28,7 +28,14 @@ systemctl daemon-reload
 # Volumes chiffrés : active l'option `encrypt` d'ext4 (une fois, sans risque
 # pour les données).
 tune2fs -O encrypt "$(findmnt -no SOURCE /)"
+
+# Autocomplétion (facultatif), dans un nouveau terminal ensuite.
+ruche completion bash > /etc/bash_completion.d/ruche   # paquet bash-completion
 ```
+
+Pour zsh et fish : `ruche help completion`. La touche Tab propose les commandes,
+les options, et les noms de services et de namespaces que votre compte peut lire.
+`ruche help` liste les commandes, `ruche help logs` en détaille une.
 
 ## 3. Vérifier la machine
 
@@ -72,14 +79,34 @@ un site web, leurs entrées HTTPS (`porte`) et les sorties permises à n8n
 ```sh
 ruche apply -f examples/maison --dry-run   # vérification locale, rien n'est envoyé
 ruche apply -f examples/maison
-ruche get service -n maison/automatisation # services du projet
+ruche status                               # chaque service, et ce qui bloque
 journalctl -u ruche -f                     # ce que fait Ruche
 ```
 
-La sortie de chaque conteneur est dans
-`/var/lib/ruche/instances/<instance>/output.log` (`ruche logs` arrive avec le
-jalon suivant). Quand une instance s'arrête seule, Ruche écrit son code de
-sortie et ses dernières lignes dans `journalctl -u ruche`.
+### Suivre et dépanner un service
+
+```sh
+ruche status -n maison                                 # état des services et raison d'une attente
+ruche logs n8n -n maison/automatisation                # ses 100 dernières lignes
+ruche logs n8n -n maison/automatisation -f             # en continu
+ruche logs n8n -n maison/automatisation -p             # l'instance d'avant
+ruche get service n8n -n maison/automatisation         # sa configuration (--json pour un script)
+ruche restart n8n -n maison/automatisation             # une instance neuve
+```
+
+- Un service qui redémarre en boucle : `ruche logs` montre d'office le journal de
+  l'instance qui vient de s'arrêter. Ruche garde celui de la dernière instance
+  retirée de chaque service, jusqu'à la suppression du service.
+- `restart` ne coupe pas un service sans volume : l'ancienne instance sert jusqu'à
+  ce que la nouvelle réponde. Avec un volume, elle s'arrête d'abord. Chaque
+  relance est inscrite à l'audit.
+- Lire un journal demande le droit de lire le service, relancer celui de le
+  modifier. Une application peut écrire des secrets dans son journal : le droit
+  `debug` seul n'y donne pas accès.
+- Les lignes ne sont pas datées par Ruche, et un journal n'est pas limité en
+  taille : une application très bavarde peut remplir le disque.
+- Quand une instance s'arrête seule, son code de sortie est dans
+  `journalctl -u ruche`.
 
 Le certificat de chaque `porte` est demandé à Let's Encrypt (défi TLS-ALPN sur
 le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affiche

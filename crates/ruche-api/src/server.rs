@@ -166,6 +166,8 @@ pub struct ApiContext {
     pub keys: Arc<crate::debug::TraceKeys>,
     /// Instances et sessions de débogage du nœud.
     pub debugger: Arc<dyn crate::debug::Debugger>,
+    /// Services en marche sur ce nœud.
+    pub operator: Arc<dyn crate::services::Operator>,
     /// Sessions de débogage en cours.
     pub sessions: Arc<crate::session::Sessions>,
     /// Plafond des refus inscrits.
@@ -366,7 +368,7 @@ pub(crate) fn platform() -> NamespacePath {
     "plateforme".parse().expect("nom valide")
 }
 
-async fn record(
+pub(crate) async fn record(
     ctx: &ApiContext,
     id: &Identity,
     action: &str,
@@ -438,6 +440,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::OK,
             json!({
                 "revision": ctx.state.read().revision(),
+                "services": crate::services::overview(ctx, id),
                 "verrouille": ctx.sealer.is_locked(),
                 "exposes": crate::secret::exposed(ctx, id),
                 "traces_effacables": crate::debug::erasable(ctx, id),
@@ -452,6 +455,16 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["mfa", p, "invitation"]) => crate::mfa::admin(ctx, id, p, true).await,
         (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
         (Method::GET, ["watch"]) => watch(ctx, who),
+        (method, [action @ ("logs" | "restart"), ns @ .., name]) if !ns.is_empty() => {
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            match (method, *action) {
+                (Method::GET, "logs") => crate::services::logs(ctx, who, &ns, &name, &query).await,
+                (Method::POST, "restart") => crate::services::restart(ctx, id, &ns, &name).await,
+                _ => error(StatusCode::METHOD_NOT_ALLOWED, "méthode non permise", None),
+            }
+        }
         (Method::GET, ["objects", kind]) => list(ctx, id, kind, &query),
         (Method::POST, ["secrets", ns @ .., name, action @ ("valeur" | "rotation")])
             if !ns.is_empty() =>
@@ -508,7 +521,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/mfa/…, /v1/secrets/…, /v1/debug/…",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/mfa/…, /v1/secrets/…, /v1/debug/…",
             ),
         ),
     }

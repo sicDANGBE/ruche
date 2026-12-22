@@ -20,6 +20,7 @@ use crate::debug::NodeDebugger;
 use crate::driver::{Paths, RuntimeDriver};
 use crate::edge::Edge;
 use crate::keyring::{Keyring, SecretReader};
+use crate::operate::NodeOperator;
 
 /// Rythme de la boucle de réconciliation.
 const TICK: Duration = Duration::from_secs(1);
@@ -32,6 +33,8 @@ const BRIDGE_PREFIX: &str = "rb-";
 pub struct Node {
     /// Débogage des instances.
     pub debugger: Arc<NodeDebugger>,
+    /// État, journaux et relances des services.
+    pub operator: Arc<NodeOperator>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -235,18 +238,31 @@ pub async fn start(
         &o.cgroup,
     )
     .await?;
+    let operator = Arc::new(NodeOperator::new(driver.clone()));
+    let shared = operator.clone();
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
         let mut failed = BTreeMap::new();
         let mut last = BTreeMap::new();
+        let mut names = None;
         let mut interval = tokio::time::interval(TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
             let specs = services(&state);
+            for (ns, name) in shared.take_restarts() {
+                rec.restart(&ns, &name);
+            }
             rec.tick(&specs, start.elapsed()).await;
             let status = rec.status();
+            shared.publish(status.clone());
+            // Un service supprimé puis recréé ne montre pas les anciens journaux.
+            let now: Vec<String> = status.keys().cloned().collect();
+            if names.as_ref() != Some(&now) {
+                driver.prune_logs();
+                names = Some(now);
+            }
             log_changes(&last, &status);
             last = status;
             let eps = endpoints.borrow().clone();
@@ -274,6 +290,7 @@ pub async fn start(
     });
     Ok(Node {
         debugger,
+        operator,
         tasks: vec![task],
     })
 }

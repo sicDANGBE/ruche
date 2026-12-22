@@ -1,19 +1,27 @@
 //! Ligne de commande de Ruche : définition des commandes et commandes clientes.
 #![forbid(unsafe_code)]
 
+mod aide;
+mod complete;
 mod debug;
+mod logs;
 mod mfa;
 mod secret;
+mod status;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand};
+use clap_complete::ArgValueCandidates as Noms;
 use ruche_api::ApiClient;
-use ruche_config::{Severity, SourceMap};
+use ruche_config::{Kind, Severity, SourceMap};
 pub(crate) use ruche_core::utc;
 use serde_json::Value;
 
+pub use aide::parse;
+pub use complete::{Shell, complete_from_env};
 pub use debug::{DebugAction, DebugArgs, DebugCommand};
 
 /// Socket de l'API locale par défaut.
@@ -34,7 +42,7 @@ pub struct Cli {
 /// Commandes.
 #[derive(Debug, Subcommand)]
 pub enum Commande {
-    /// Vérifie les prérequis du système (noyau, cgroups v2, user namespaces, disque chiffré).
+    /// Vérifie que cette machine convient à Ruche (noyau, cgroups v2, user namespaces, disque chiffré).
     Check {
         /// Dossier de données à vérifier.
         #[arg(long, default_value = "/var/lib/ruche")]
@@ -82,40 +90,78 @@ pub enum Commande {
     /// Déverrouille Ruche avec 2 parts sur 3 (lues sur l'entrée standard).
     Unlock,
     /// Envoie des fichiers d'objets (un fichier ou un dossier de *.toml).
+    #[command(after_help = "Exemples :
+  ruche apply -f objets/ --dry-run   vérifie tout, n'envoie rien
+  ruche apply -f objets/web.toml")]
     Apply {
         /// Fichier ou dossier.
-        #[arg(short = 'f', long = "file")]
+        #[arg(short = 'f', long = "file", value_name = "FICHIER", value_hint = clap::ValueHint::AnyPath)]
         file: PathBuf,
         /// Valide localement sans rien envoyer.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Liste ou affiche des objets.
+    /// Liste des objets, ou affiche le contenu d'un seul.
+    #[command(after_help = "Exemples :
+  ruche get service                        tous les services
+  ruche get service web -n maison/site     le contenu d'un service
+  ruche get porte -n maison/site --json    pour un script")]
     Get {
-        /// Type (`service`, `porte`, `envol`, `secret`, `namespace`, `policy`, `personne`, `droit`).
+        /// Type d'objet.
+        #[arg(value_name = "TYPE", value_parser = kinds())]
         kind: String,
-        /// Nom.
+        /// Nom : affiche cet objet en détail.
+        #[arg(value_name = "NOM", requires = "namespace", add = Noms::new(complete::objects))]
         name: Option<String>,
         /// Namespace.
-        #[arg(short = 'n', long)]
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Supprime un objet.
     Delete {
-        /// Type.
+        /// Type d'objet.
+        #[arg(value_name = "TYPE", value_parser = kinds())]
         kind: String,
         /// Nom.
+        #[arg(value_name = "NOM", add = Noms::new(complete::objects))]
         name: String,
         /// Namespace.
-        #[arg(short = 'n', long)]
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
     },
-    /// État du cluster.
-    Status,
-    /// Journaux d'un service.
-    Logs {
+    /// État de Ruche et de chaque service, avec ce qui bloque.
+    Status {
+        /// Namespace, projets compris.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Affiche ce qu'écrit un service (sortie standard et erreurs).
+    #[command(after_help = "Exemples :
+  ruche logs web -n maison/site              les 100 dernières lignes
+  ruche logs web -n maison/site -f           suit le journal (Ctrl-C pour finir)
+  ruche logs web -n maison/site -p           l'instance d'avant : pourquoi s'est-elle arrêtée ?
+  ruche logs web -n maison/site -l 5000 | grep erreur
+
+Le journal du démon lui-même : `journalctl -u ruche`.")]
+    Logs(LogsArgs),
+    /// Relance un service : une instance neuve remplace l'actuelle.
+    ///
+    /// Sans volume, l'ancienne instance sert jusqu'à ce que la nouvelle soit
+    /// prête. Avec un volume, elle s'arrête d'abord : le service est coupé le
+    /// temps du démarrage.
+    Restart {
         /// Service.
+        #[arg(add = Noms::new(complete::services))]
         service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
     },
     /// Journal d'audit.
     Audit {
@@ -137,17 +183,69 @@ pub enum Commande {
         #[command(subcommand)]
         action: MfaAction,
     },
-    /// Gestion des nœuds.
+    /// Écrit le script d'autocomplétion pour votre shell.
+    #[command(after_help = "Pour l'activer, puis ouvrir un nouveau terminal :
+  bash  ruche completion bash > /etc/bash_completion.d/ruche
+  zsh   ruche completion zsh > /usr/local/share/zsh/site-functions/_ruche
+  fish  ruche completion fish > ~/.config/fish/completions/ruche.fish
+
+Les noms de services, d'objets et de namespaces viennent du démon : ils sont
+proposés si votre compte a le droit de les lire.")]
+    Completion {
+        /// Shell.
+        shell: Shell,
+    },
+    /// Affiche l'aide d'une commande.
+    Help {
+        /// Commande, par exemple `logs` ou `audit list`.
+        #[arg(value_name = "COMMANDE")]
+        commande: Vec<String>,
+    },
+    /// Gestion des nœuds (à venir : Ruche fonctionne sur un seul nœud).
     Node {
         /// Action.
         #[command(subcommand)]
         action: NodeAction,
     },
-    /// Ajoute ce nœud à un cluster existant.
+    /// Ajoute ce nœud à un cluster existant (à venir).
     Join {
         /// Adresse d'un membre (port Raft 30001).
         address: String,
     },
+}
+
+fn kinds() -> PossibleValuesParser {
+    PossibleValuesParser::new(Kind::ALL.map(Kind::as_str))
+}
+
+/// Arguments de `ruche logs`.
+#[derive(Debug, clap::Args)]
+pub struct LogsArgs {
+    /// Service.
+    #[arg(add = Noms::new(complete::services))]
+    pub service: String,
+    /// Namespace.
+    #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+    pub namespace: String,
+    /// Continue à afficher les nouvelles lignes, même si l'instance est remplacée (ou `--follow`).
+    #[arg(short = 'f', long, alias = "follow")]
+    pub suivre: bool,
+    /// Nombre de dernières lignes (10000 au plus ; ou `--tail`).
+    #[arg(
+        short = 'l',
+        long,
+        alias = "tail",
+        value_name = "N",
+        default_value_t = 100
+    )]
+    pub lignes: u32,
+    /// Journal de la dernière instance retirée, par exemple après un arrêt
+    /// brutal. Montré d'office si aucune instance n'est présente (ou `--previous`).
+    #[arg(short = 'p', long, alias = "previous", conflicts_with = "suivre")]
+    pub precedente: bool,
+    /// Une seule instance (toutes celles présentes sinon).
+    #[arg(long, add = Noms::new(complete::instances))]
+    pub instance: Option<String>,
 }
 
 /// Actions sur l'audit.
@@ -162,10 +260,10 @@ pub enum AuditAction {
     /// Affiche les dernières entrées de vos namespaces.
     List {
         /// Namespace, projets compris.
-        #[arg(short = 'n', long)]
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
         /// Service.
-        #[arg(long)]
+        #[arg(long, add = Noms::new(complete::services))]
         service: Option<String>,
         /// Action (`apply`, `delete`, `debug-tracer`…).
         #[arg(long)]
@@ -182,22 +280,24 @@ pub enum SecretAction {
     /// Donne une valeur à un secret, lue sur l'entrée standard.
     Set {
         /// Secret.
+        #[arg(add = Noms::new(complete::secrets))]
         nom: String,
         /// Namespace.
-        #[arg(short = 'n', long)]
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
     },
     /// Renouvelle un secret généré par Ruche.
     #[command(group = clap::ArgGroup::new("cible").required(true).args(["nom", "service"]))]
     Rotate {
         /// Secret.
+        #[arg(add = Noms::new(complete::secrets))]
         nom: Option<String>,
         /// Namespace.
-        #[arg(short = 'n', long)]
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
         /// Liste les secrets de ce service à changer après un traçage, sans
         /// rien changer.
-        #[arg(long)]
+        #[arg(long, add = Noms::new(complete::services))]
         service: Option<String>,
     },
 }
@@ -208,6 +308,7 @@ pub enum MfaAction {
     /// Crée une invitation à usage unique, valable 24 h (administrateur).
     Inviter {
         /// Personne.
+        #[arg(add = Noms::new(complete::people))]
         personne: String,
     },
     /// Enregistre votre application, avec le code d'invitation reçu.
@@ -215,6 +316,7 @@ pub enum MfaAction {
     /// Oublie le second facteur d'une personne (administrateur).
     Reinitialiser {
         /// Personne.
+        #[arg(add = Noms::new(complete::people))]
         personne: String,
     },
 }
@@ -230,13 +332,13 @@ pub enum NodeAction {
 }
 
 fn not_yet(what: &str) -> ExitCode {
-    eprintln!("error[R0900]: {what} n'est pas encore disponible au jalon 1");
-    eprintln!("   = aide : le jalon 1 fonctionne sur un seul nœud");
+    eprintln!("error[R0900]: {what} n'est pas encore disponible");
+    eprintln!("   = aide : Ruche fonctionne pour l'instant sur un seul nœud");
     ExitCode::FAILURE
 }
 
 /// Exécute une commande qui ne demande pas le démon local en processus.
-/// Renvoie `None` pour `check`, `init`, `server` et `unlock`, gérées par le binaire.
+/// Renvoie `None` pour `check`, `init` et `server`, gérées par le binaire.
 pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     let api = ApiClient::new(&cli.socket);
     Some(match &cli.command {
@@ -248,19 +350,25 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         Commande::Node {
             action: NodeAction::Evict { .. },
         } => not_yet("`ruche node evict`"),
-        Commande::Logs { .. } => not_yet("`ruche logs`"),
+        Commande::Logs(a) => logs::run(&api, a).await,
+        Commande::Restart { service, namespace } => status::restart(&api, service, namespace).await,
+        Commande::Completion { shell } => complete::script(*shell),
+        Commande::Help { commande } => aide::print(commande),
         Commande::Apply { file, dry_run } => apply(&api, file, *dry_run).await,
         Commande::Get {
             kind,
             name,
             namespace,
-        } => get(&api, kind, name.as_deref(), namespace.as_deref()).await,
+            json,
+        } => status::get(&api, kind, name.as_deref(), namespace.as_deref(), *json).await,
         Commande::Delete {
             kind,
             name,
             namespace,
         } => delete(&api, kind, name, namespace).await,
-        Commande::Status => status(&api).await,
+        Commande::Status { namespace, json } => {
+            status::status(&api, namespace.as_deref(), *json).await
+        }
         Commande::Debug(a) => debug::run(&api, a).await,
         Commande::Secret { action } => secret::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
@@ -398,35 +506,6 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
     }
 }
 
-async fn get(api: &ApiClient, kind: &str, name: Option<&str>, ns: Option<&str>) -> ExitCode {
-    let path = match (name, ns) {
-        (Some(n), Some(ns)) => format!("/v1/objects/{kind}/{ns}/{n}"),
-        (Some(_), None) => return fail("précisez le namespace avec -n"),
-        (None, Some(ns)) => format!("/v1/objects/{kind}?namespace={ns}"),
-        (None, None) => format!("/v1/objects/{kind}"),
-    };
-    match api.request("GET", &path, None, &[]).await {
-        Ok((200, body)) => {
-            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let items = match v {
-                Value::Array(a) => a,
-                other => vec![other],
-            };
-            println!("{:<24} {:<20} {:>8}", "NAMESPACE", "NOM", "RÉVISION");
-            for it in items {
-                let key = it["key"].as_str().unwrap_or("");
-                let mut parts: Vec<&str> = key.split('/').collect();
-                let n = parts.pop().unwrap_or("");
-                let ns = parts.get(1..).map(|p| p.join("/")).unwrap_or_default();
-                println!("{ns:<24} {n:<20} {:>8}", it["revision"]);
-            }
-            ExitCode::SUCCESS
-        }
-        Ok((_, body)) => fail(error_text(&body)),
-        Err(e) => fail(e),
-    }
-}
-
 fn error_text(body: &[u8]) -> String {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     v["erreur"].as_str().unwrap_or("refusé").to_owned()
@@ -489,29 +568,6 @@ async fn unlock(api: &ApiClient) -> ExitCode {
             }
             ExitCode::FAILURE
         }
-        Err(e) => fail(e),
-    }
-}
-
-async fn status(api: &ApiClient) -> ExitCode {
-    match api.request("GET", "/v1/status", None, &[]).await {
-        Ok((200, body)) => {
-            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            println!("Ruche : état à la révision {}", v["revision"]);
-            if v["verrouille"].as_bool() == Some(true) {
-                println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");
-            }
-            for s in secret::exposed(&v) {
-                println!(
-                    "⚠ secret {}/{} lisible pendant un traçage, à changer : {}",
-                    s.namespace,
-                    s.name,
-                    s.command()
-                );
-            }
-            ExitCode::SUCCESS
-        }
-        Ok((_, body)) => fail(error_text(&body)),
         Err(e) => fail(e),
     }
 }

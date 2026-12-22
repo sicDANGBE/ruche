@@ -33,6 +33,9 @@ ruche-debug = { path = "crates/ruche-debug" }
 ruche-api = { path = "crates/ruche-api" }
 ruche-cli = { path = "crates/ruche-cli" }
 clap = { version = "4.6", features = ["derive", "env"] }
+# `unstable-dynamic` : propose les noms du démon ; sans garantie de stabilité,
+# donc version épinglée.
+clap_complete = { version = "=4.6.12", features = ["unstable-dynamic"] }
 assert_cmd = "2"
 toml_edit = "0.25"
 thiserror = "2"

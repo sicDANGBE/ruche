@@ -1,0 +1,171 @@
+//! `ruche status`, `ruche restart` et `ruche get`.
+
+use std::process::ExitCode;
+
+use ruche_api::ApiClient;
+use serde_json::Value;
+
+use crate::debug::printable;
+use crate::fail;
+use crate::mfa::call;
+use crate::secret;
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+fn json(v: &Value) -> ExitCode {
+    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+    ExitCode::SUCCESS
+}
+
+pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> ExitCode {
+    let mut v = match call(api, "GET", "/v1/status", Value::Null).await {
+        Ok(v) => v,
+        Err((_, code)) => return code,
+    };
+    let within = |s: &Value| {
+        let here = text(&s["namespace"]);
+        ns.is_none_or(|n| here == n || here.starts_with(&format!("{n}/")))
+    };
+    if let Some(all) = v["services"].as_array_mut() {
+        all.retain(within);
+    }
+    if as_json {
+        return json(&v);
+    }
+    println!("Ruche : état à la révision {}", v["revision"]);
+    if v["verrouille"].as_bool() == Some(true) {
+        println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");
+    }
+    for s in secret::exposed(&v) {
+        println!(
+            "⚠ secret {}/{} lisible pendant un traçage, à changer : {}",
+            s.namespace,
+            s.name,
+            s.command()
+        );
+    }
+    let all = v["services"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if all.is_empty() {
+        println!("\nAucun service déclaré.");
+        return ExitCode::SUCCESS;
+    }
+    let name = |s: &Value| format!("{}/{}", text(&s["namespace"]), text(&s["nom"]));
+    let width = all.iter().map(|s| name(s).len()).max().unwrap_or(0).max(7);
+    println!("\n{:<width$}  {:<10}  INSTANCES", "SERVICE", "ÉTAT");
+    for s in all {
+        let state = if s["pretes"].as_u64().unwrap_or(0) > 0 {
+            "prêt"
+        } else {
+            "en attente"
+        };
+        let instances: Vec<String> = s["instances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| format!("{} ({})", text(&i["id"]), text(&i["etat"])))
+            .collect();
+        let instances = match instances.is_empty() {
+            true => "aucune".to_owned(),
+            false => instances.join(", "),
+        };
+        println!("{:<width$}  {state:<10}  {instances}", name(s));
+        // Le message peut citer l'application ou un registre.
+        let why = match s["message"].as_str() {
+            Some(m) => Some(m),
+            None if s["connu"] == false => Some("pas encore pris en charge par le nœud"),
+            None => None,
+        };
+        for l in why.into_iter().flat_map(str::lines) {
+            println!("  ↳ {}", printable(l));
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+pub(crate) async fn restart(api: &ApiClient, service: &str, ns: &str) -> ExitCode {
+    let path = format!("/v1/restart/{ns}/{service}");
+    match call(api, "POST", &path, Value::Null).await {
+        Ok(_) => {
+            println!("✓ relance de service/{ns}/{service} demandée");
+            println!("  suivez-la avec `ruche status -n {ns}`");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn get(
+    api: &ApiClient,
+    kind: &str,
+    name: Option<&str>,
+    ns: Option<&str>,
+    as_json: bool,
+) -> ExitCode {
+    let path = match (name, ns) {
+        (Some(n), Some(ns)) => format!("/v1/objects/{kind}/{ns}/{n}"),
+        (Some(_), None) => return fail("précisez le namespace avec -n"),
+        (None, Some(ns)) => format!("/v1/objects/{kind}?namespace={ns}"),
+        (None, None) => format!("/v1/objects/{kind}"),
+    };
+    let v = match call(api, "GET", &path, Value::Null).await {
+        Ok(v) => v,
+        Err((_, code)) => return code,
+    };
+    if as_json {
+        return json(&v);
+    }
+    if name.is_some() {
+        println!("{} (révision {})", text(&v["key"]), v["revision"]);
+        // L'objet est rangé sous le nom de son type.
+        let inner = v["objet"].as_object().and_then(|o| o.values().next());
+        let mut out = Vec::new();
+        flatten("", inner.unwrap_or(&Value::Null), &mut out);
+        let width = out.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+        for (k, v) in out {
+            println!("  {k:<width$} = {v}");
+        }
+        return ExitCode::SUCCESS;
+    }
+    println!("{:<24} {:<20} {:>8}", "NAMESPACE", "NOM", "RÉVISION");
+    for it in v.as_array().into_iter().flatten() {
+        let key = text(&it["key"]);
+        let mut parts: Vec<&str> = key.split('/').collect();
+        let n = parts.pop().unwrap_or("");
+        let ns = parts.get(1..).map(|p| p.join("/")).unwrap_or_default();
+        println!("{ns:<24} {n:<20} {:>8}", it["revision"]);
+    }
+    ExitCode::SUCCESS
+}
+
+/// Une ligne par réglage, `a.b = valeur` ; les réglages absents ne sont pas montrés.
+fn flatten(path: &str, v: &Value, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::Null => {}
+        Value::Object(o) if o.len() == 2 && o.contains_key("secs") => {
+            out.push((path.to_owned(), format!("{} s", o["secs"])));
+        }
+        Value::Object(o) => {
+            for (k, v) in o {
+                let p = match path {
+                    // Valeur écrite telle quelle, par opposition à un secret.
+                    p if k == "Plain" => p.to_owned(),
+                    "" => k.clone(),
+                    p => format!("{p}.{k}"),
+                };
+                flatten(&p, v, out);
+            }
+        }
+        Value::Array(a) if a.is_empty() => {}
+        // Les unités des fichiers d'objets.
+        Value::Number(n) if path == "resources.cpu" => {
+            out.push((path.to_owned(), format!("\"{n}m\"")));
+        }
+        Value::Number(n) if path == "resources.memory" || path.ends_with(".size") => {
+            let mib = n.as_u64().unwrap_or(0) >> 20;
+            out.push((path.to_owned(), format!("\"{mib}Mi\"")));
+        }
+        v => out.push((path.to_owned(), printable(&v.to_string()))),
+    }
+}

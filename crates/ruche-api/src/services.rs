@@ -1,0 +1,537 @@
+//! Exploiter un service : son état (dans `/v1/status`), ses journaux
+//! (`/v1/logs/…`) et sa relance (`/v1/restart/…`).
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::StreamExt;
+use http_body_util::{BodyExt, StreamBody};
+use hyper::body::Frame;
+use hyper::{Response, StatusCode};
+use ruche_audit::Outcome;
+use ruche_authz::{Identity, Verb};
+use ruche_config::{Kind, ObjectKey};
+use ruche_core::{Name, NamespacePath};
+use serde_json::{Value, json};
+
+use crate::audit::unavailable;
+use crate::server::{ApiContext, Body, Who, coded, json_body, note, record, stored, verb_check};
+
+/// État d'un service sur ce nœud.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceView {
+    /// Instances et leur état, en un mot (`prête`, `démarrage`…).
+    pub instances: Vec<(String, String)>,
+    /// Instances prêtes.
+    pub ready: usize,
+    /// Ce qui bloque, ou ce qui est attendu.
+    pub message: Option<String>,
+}
+
+/// Journal d'une instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFile {
+    /// Instance.
+    pub instance: String,
+    /// Fichier.
+    pub path: PathBuf,
+}
+
+/// Ce que le nœud sait des services qu'il fait tourner.
+pub trait Operator: Send + Sync {
+    /// État par `namespace/nom` ; `None` si ce serveur ne lance rien.
+    fn services(&self) -> Option<BTreeMap<String, ServiceView>>;
+    /// Journaux des instances présentes d'un service.
+    fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile>;
+    /// Journal de la dernière instance retirée d'un service.
+    fn previous_log(&self, ns: &NamespacePath, service: &Name) -> Option<LogFile>;
+    /// Demande des instances neuves.
+    fn restart(&self, ns: &NamespacePath, service: &Name);
+}
+
+/// Serveur sans conteneurs.
+#[derive(Debug, Clone, Copy)]
+pub struct NoOperator;
+
+impl Operator for NoOperator {
+    fn services(&self) -> Option<BTreeMap<String, ServiceView>> {
+        None
+    }
+
+    fn logs(&self, _ns: &NamespacePath, _service: &Name) -> Vec<LogFile> {
+        vec![]
+    }
+
+    fn previous_log(&self, _ns: &NamespacePath, _service: &Name) -> Option<LogFile> {
+        None
+    }
+
+    fn restart(&self, _ns: &NamespacePath, _service: &Name) {}
+}
+
+/// Services que l'appelant peut lire, avec leur état.
+pub(crate) fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
+    let views = ctx.operator.services();
+    let state = ctx.state.read();
+    let keys = state.list(Kind::Service, None).into_iter();
+    keys.map(|v| v.value.key())
+        .filter(|k| verb_check(id, Verb::Read, k).is_ok())
+        .map(|k| {
+            let view = views
+                .as_ref()
+                .and_then(|v| v.get(&format!("{}/{}", k.namespace, k.name)));
+            let v = view.cloned().unwrap_or_default();
+            let instances: Vec<Value> = v
+                .instances
+                .iter()
+                .map(|(id, etat)| json!({ "id": id, "etat": etat }))
+                .collect();
+            json!({
+                "namespace": k.namespace,
+                "nom": k.name,
+                "connu": view.is_some(),
+                "pretes": v.ready,
+                "instances": instances,
+                "message": v.message,
+            })
+        })
+        .collect()
+}
+
+fn key(ns: &NamespacePath, name: &Name) -> ObjectKey {
+    ObjectKey {
+        kind: Kind::Service,
+        namespace: ns.clone(),
+        name: name.clone(),
+    }
+}
+
+/// Droit d'abord, puis existence : un refus ne dit pas ce qui existe.
+async fn allowed(
+    ctx: &ApiContext,
+    id: &Identity,
+    verb: Verb,
+    action: &str,
+    key: &ObjectKey,
+) -> Result<(), Response<Body>> {
+    if let Err(r) = verb_check(id, verb, key) {
+        note(ctx, id, action, &key.to_string(), Outcome::Refus).await;
+        return Err(crate::server::error(StatusCode::FORBIDDEN, r, None));
+    }
+    if stored(ctx, key).is_none() {
+        return Err(coded(
+            StatusCode::NOT_FOUND,
+            "R1301",
+            format!("`{key}` n'existe pas"),
+            Some("services déclarés : `ruche get service`"),
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /v1/restart/<namespace>/<service>`
+pub(crate) async fn restart(
+    ctx: &ApiContext,
+    id: &Identity,
+    ns: &NamespacePath,
+    name: &Name,
+) -> Response<Body> {
+    let key = key(ns, name);
+    if let Err(r) = allowed(ctx, id, Verb::Write, "restart", &key).await {
+        return r;
+    }
+    if let Err(e) = record(ctx, id, "restart", &key.to_string(), Outcome::Ok).await {
+        return unavailable(&e);
+    }
+    ctx.operator.restart(ns, name);
+    json_body(StatusCode::OK, json!({ "key": key.to_string() }))
+}
+
+/// Lignes renvoyées sans précision, et au plus.
+const LINES: usize = 100;
+const LINES_MAX: usize = 10_000;
+/// Fin de journal relue au plus.
+const TAIL_MAX: u64 = 4 << 20;
+/// Lu au plus à chaque tour, par instance.
+const CHUNK: u64 = 256 << 10;
+/// Une ligne plus longue est coupée : une instance qui n'écrit jamais de fin
+/// de ligne ne remplit pas la mémoire du démon.
+const LINE_MAX: usize = 16 << 10;
+/// Rythme du suivi : plus court que celui du réconciliateur, qui retire les
+/// instances finies.
+const POLL: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct Query {
+    lines: Option<usize>,
+    follow: bool,
+    previous: bool,
+    instance: Option<String>,
+}
+
+fn query(q: &str) -> Result<Query, String> {
+    let mut out = Query::default();
+    for kv in q.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        match k {
+            "lignes" => {
+                let n = v.parse().ok().filter(|n| *n <= LINES_MAX);
+                out.lines = Some(n.ok_or_else(|| {
+                    format!("nombre de lignes `{v}` invalide : de 0 à {LINES_MAX}")
+                })?);
+            }
+            "suivre" => out.follow = true,
+            "precedente" => out.previous = true,
+            "instance" => out.instance = Some(v.to_owned()),
+            _ => return Err(format!("paramètre inconnu `{k}`")),
+        }
+    }
+    Ok(out)
+}
+
+/// Lecture en cours d'un journal. Le fichier reste ouvert : ses dernières
+/// lignes se lisent encore quand l'instance vient d'être retirée.
+struct Tail {
+    instance: String,
+    file: File,
+    offset: u64,
+    /// Début de ligne sans sa fin.
+    rest: Vec<u8>,
+}
+
+impl Tail {
+    fn open(instance: &str, path: &Path) -> std::io::Result<Tail> {
+        Ok(Tail {
+            instance: instance.to_owned(),
+            file: File::open(path)?,
+            offset: 0,
+            rest: vec![],
+        })
+    }
+
+    fn read(&mut self, max: u64) -> std::io::Result<Vec<u8>> {
+        self.file.seek(SeekFrom::Start(self.offset))?;
+        let mut b = Vec::new();
+        (&mut self.file).take(max).read_to_end(&mut b)?;
+        self.offset += b.len() as u64;
+        Ok(b)
+    }
+
+    /// Les `n` dernières lignes. Avec `keep`, une ligne encore sans fin
+    /// attend sa suite au lieu d'être rendue.
+    fn last(&mut self, n: usize, keep: bool) -> std::io::Result<Vec<Vec<u8>>> {
+        let len = self.file.metadata()?.len();
+        self.offset = len.saturating_sub(TAIL_MAX);
+        let cut = self.offset > 0;
+        let b = self.read(len - self.offset)?;
+        let from = match b.iter().position(|c| *c == b'\n') {
+            Some(i) if cut => i + 1,
+            _ => 0,
+        };
+        let mut out = self.lines(&b[from..]);
+        if !keep && !self.rest.is_empty() {
+            out.push(std::mem::take(&mut self.rest));
+        }
+        Ok(out.split_off(out.len().saturating_sub(n)))
+    }
+
+    /// Lignes écrites depuis la dernière lecture.
+    fn next(&mut self) -> std::io::Result<Vec<Vec<u8>>> {
+        // Journal vidé par l'application ou l'exploitant : on repart du début.
+        if self.file.metadata()?.len() < self.offset {
+            self.offset = 0;
+            self.rest.clear();
+        }
+        let b = self.read(CHUNK)?;
+        Ok(self.lines(&b))
+    }
+
+    /// Tout ce qui reste d'une instance retirée.
+    fn finish(mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        // Bornée : un journal ne grandit plus, mais peut avoir pris du retard.
+        for _ in 0..TAIL_MAX / CHUNK {
+            match self.next() {
+                Ok(l) if !l.is_empty() => out.extend(l),
+                _ => break,
+            }
+        }
+        if !self.rest.is_empty() {
+            out.push(self.rest);
+        }
+        out
+    }
+
+    fn lines(&mut self, b: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for part in b.split_inclusive(|c| *c == b'\n') {
+            self.rest.extend_from_slice(part);
+            if self.rest.last() == Some(&b'\n') {
+                self.rest.pop();
+                out.push(std::mem::take(&mut self.rest));
+            } else if self.rest.len() >= LINE_MAX {
+                out.push(std::mem::take(&mut self.rest));
+            }
+        }
+        out
+    }
+}
+
+/// Une ligne JSON par ligne de journal.
+fn events(out: &mut Vec<u8>, instance: &str, previous: bool, lines: Vec<Vec<u8>>) {
+    for l in lines {
+        let mut e = json!({ "instance": instance, "ligne": String::from_utf8_lossy(&l) });
+        if previous {
+            e["precedente"] = json!(true);
+        }
+        out.extend(e.to_string().into_bytes());
+        out.push(b'\n');
+    }
+}
+
+struct Follow {
+    operator: Arc<dyn Operator>,
+    ns: NamespacePath,
+    name: Name,
+    only: Option<String>,
+    tails: Vec<Tail>,
+}
+
+impl Follow {
+    fn wants(&self, id: &str) -> bool {
+        self.only.as_ref().is_none_or(|o| o == id)
+    }
+
+    /// Un tour : nouvelles instances, nouvelles lignes, instances parties.
+    fn turn(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let present = self.operator.logs(&self.ns, &self.name);
+        for l in &present {
+            if self.wants(&l.instance)
+                && self.tails.iter().all(|t| t.instance != l.instance)
+                && let Ok(t) = Tail::open(&l.instance, &l.path)
+            {
+                self.tails.push(t);
+            }
+        }
+        for mut t in std::mem::take(&mut self.tails) {
+            if present.iter().any(|l| l.instance == t.instance) {
+                if let Ok(lines) = t.next() {
+                    events(&mut out, &t.instance, false, lines);
+                }
+                self.tails.push(t);
+            } else {
+                let id = t.instance.clone();
+                events(&mut out, &id, false, t.finish());
+                let end = json!({ "instance": id, "fin": true });
+                out.extend(format!("{end}\n").into_bytes());
+            }
+        }
+        out
+    }
+}
+
+/// Premières lignes, puis de quoi suivre. Accès au disque.
+fn start(
+    operator: Arc<dyn Operator>,
+    ns: NamespacePath,
+    name: Name,
+    q: Query,
+) -> Result<(Vec<u8>, Follow), Response<Body>> {
+    let n = q.lines.unwrap_or(LINES);
+    let present = operator.logs(&ns, &name);
+    let previous = operator.previous_log(&ns, &name);
+    let wanted = |l: &LogFile| q.instance.as_ref().is_none_or(|i| *i == l.instance);
+    let mut chosen: Vec<LogFile> = match q.previous {
+        true => vec![],
+        false => present.iter().filter(|l| wanted(l)).cloned().collect(),
+    };
+    // Entre deux redémarrages, la réponse est dans la précédente.
+    let old = chosen.is_empty();
+    if old {
+        chosen.extend(previous.clone().filter(|l| wanted(l)));
+    }
+    if chosen.is_empty() && (q.previous || q.instance.is_some() || !q.follow) {
+        let known: Vec<String> = present
+            .into_iter()
+            .chain(previous)
+            .map(|l| l.instance)
+            .collect();
+        let (msg, help) = if known.is_empty() {
+            (
+                format!("aucun journal pour `{name}` : aucune instance n'a encore été lancée"),
+                "`ruche status` dit ce qui bloque".to_owned(),
+            )
+        } else {
+            (
+                "aucun journal pour cette instance".to_owned(),
+                format!("instances connues : {}", known.join(", ")),
+            )
+        };
+        return Err(coded(StatusCode::NOT_FOUND, "R1302", msg, Some(&help)));
+    }
+    let mut out = Vec::new();
+    let mut tails = Vec::new();
+    for l in chosen {
+        let keep = q.follow && !old;
+        let read = Tail::open(&l.instance, &l.path).and_then(|mut t| Ok((t.last(n, keep)?, t)));
+        match read {
+            Ok((lines, t)) => {
+                events(&mut out, &l.instance, old, lines);
+                if keep {
+                    tails.push(t);
+                }
+            }
+            // Retirée entre-temps.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(coded(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "R1303",
+                    format!("journal de `{}` illisible : {e}", l.instance),
+                    None,
+                ));
+            }
+        }
+    }
+    let follow = Follow {
+        operator,
+        ns,
+        name,
+        only: q.instance,
+        tails,
+    };
+    Ok((out, follow))
+}
+
+/// `GET /v1/logs/<namespace>/<service>?lignes=&suivre&precedente&instance=`
+pub(crate) async fn logs(
+    ctx: &ApiContext,
+    who: Who,
+    ns: &NamespacePath,
+    name: &Name,
+    q: &str,
+) -> Response<Body> {
+    let key = key(ns, name);
+    if let Err(r) = allowed(ctx, &who(), Verb::Read, "logs", &key).await {
+        return r;
+    }
+    let q = match query(q) {
+        Ok(q) => q,
+        Err(e) => return coded(StatusCode::BAD_REQUEST, "R1304", e, None),
+    };
+    let follow = q.follow;
+    let (op, ns, name) = (ctx.operator.clone(), ns.clone(), name.clone());
+    let first = match tokio::task::spawn_blocking(move || start(op, ns, name, q)).await {
+        Ok(Ok(f)) => f,
+        Ok(Err(r)) => return r,
+        Err(e) => {
+            return coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "R1303",
+                e.to_string(),
+                None,
+            );
+        }
+    };
+    let (head, state) = first;
+    let head = futures::stream::iter((!head.is_empty()).then_some(head));
+    let more = follow.then(|| {
+        let ctx = ctx.clone();
+        futures::stream::unfold(state, move |mut f| {
+            let (ctx, who, key) = (ctx.clone(), who.clone(), key.clone());
+            async move {
+                loop {
+                    tokio::time::sleep(POLL).await;
+                    // Droit retiré ou service supprimé : le suivi s'arrête.
+                    if verb_check(&who(), Verb::Read, &key).is_err() || stored(&ctx, &key).is_none()
+                    {
+                        return None;
+                    }
+                    let (out, next) = tokio::task::spawn_blocking(move || (f.turn(), f))
+                        .await
+                        .ok()?;
+                    f = next;
+                    if !out.is_empty() {
+                        return Some((out, f));
+                    }
+                }
+            }
+        })
+    });
+    let body = head
+        .chain(futures::stream::iter(more).flatten())
+        .map(|b| Ok::<_, Infallible>(Frame::data(Bytes::from(b))));
+    let mut r = Response::new(BodyExt::boxed_unsync(StreamBody::new(body.boxed())));
+    r.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/x-ndjson"),
+    );
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn text(l: Vec<Vec<u8>>) -> Vec<String> {
+        l.into_iter()
+            .map(|l| String::from_utf8(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn tail_keeps_the_last_lines_and_follows() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        write!(f, "un\ndeux\ntrois\nqua").unwrap();
+        let mut t = Tail::open("i", f.path()).unwrap();
+        assert_eq!(text(t.last(2, false).unwrap()), ["trois", "qua"]);
+        assert_eq!(text(t.last(2, true).unwrap()), ["deux", "trois"]);
+        write!(f, "tre\ncinq").unwrap();
+        assert_eq!(text(t.next().unwrap()), ["quatre"]);
+        f.as_file().set_len(0).unwrap();
+        f.rewind().unwrap();
+        writeln!(f, "vidé").unwrap();
+        assert_eq!(text(t.next().unwrap()), ["vidé"], "journal vidé");
+        write!(f, "fin").unwrap();
+        assert_eq!(text(t.finish()), ["fin"]);
+    }
+
+    #[test]
+    fn huge_logs_are_bounded() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let line = [b'x'; 1023];
+        for _ in 0..6 << 10 {
+            f.write_all(&line).unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+        let mut t = Tail::open("i", f.path()).unwrap();
+        let all = t.last(LINES_MAX, false).unwrap();
+        assert!((4000..=4096).contains(&all.len()), "{}", all.len());
+        assert!(all.iter().all(|l| l.len() == 1023), "aucune ligne coupée");
+
+        // Une seule ligne sans fin : gardée en morceaux, jamais entière.
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(&vec![b'y'; 1 << 20]).unwrap();
+        let mut t = Tail::open("i", f.path()).unwrap();
+        t.next().unwrap();
+        assert!(t.rest.len() < LINE_MAX);
+    }
+
+    #[test]
+    fn query_is_checked() {
+        assert!(query("lignes=20000").is_err());
+        assert!(query("lignes=-1").is_err());
+        assert!(query("inconnu=1").is_err());
+        let q = query("lignes=5&suivre=1&instance=web-1").unwrap();
+        assert_eq!((q.lines, q.follow, q.previous), (Some(5), true, false));
+        assert_eq!(q.instance.as_deref(), Some("web-1"));
+    }
+}
