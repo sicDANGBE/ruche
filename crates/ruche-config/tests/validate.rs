@@ -428,3 +428,31 @@ fn rights_are_checked_against_their_scope() {
     .unwrap_err();
     assert_eq!(codes(&d), ["R0104"]);
 }
+
+#[test]
+fn policy_debug_section() {
+    let policy = |debug: &str| {
+        load_str(&format!(
+            "api = \"ruche/v1\"\nkind = \"policy\"\nname = \"socle\"\nnamespace = \"plateforme\"\n[debug]\n{debug}"
+        ))
+    };
+    let pin = format!("ghcr.io/moi/outils@sha256:{}", "0".repeat(64));
+    let l = policy(&format!(
+        "outils = \"{pin}\"\ndepots = [\"dl-cdn.alpinelinux.org\"]\n"
+    ))
+    .unwrap();
+    let Object::Policy(p) = &l.object else {
+        panic!()
+    };
+    assert_eq!(p.debug.tools.as_ref().unwrap().reference, pin);
+    assert_eq!(p.debug.trace_tools, None);
+    assert_eq!(p.debug.repositories, ["dl-cdn.alpinelinux.org"]);
+    for (bad, code) in [
+        ("outils = \"alpine:3\"\n", "R0210"),
+        ("depots = [\"https://x.org/\"]\n", "R0252"),
+        ("image = \"x\"\n", "R0104"),
+    ] {
+        let e = policy(bad).unwrap_err();
+        assert!(e.iter().any(|d| d.code == code), "{e:#?}");
+    }
+}

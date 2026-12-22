@@ -5,14 +5,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
+use futures::future::BoxFuture;
 use ruche_api::{
-    ApiClient, ApiContext, Debugger, FileTrail, Locked, Mfa, Running, Sealer, TraceKeys, Trail,
-    TrailError, serve,
+    ApiClient, ApiContext, Debugger, FileTrail, Live, Locked, Mfa, OpenError, Running, Sealer,
+    SessionSpec, Sessions, TraceKeys, Trail, TrailError, serve,
 };
 use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
 use ruche_authz::{Identity, Role, RoleBinding};
 use ruche_config::{ObjectKey, SecretSource};
 use ruche_core::{Name, NamespacePath};
+use ruche_debug::trame::Trame;
 use ruche_state::{Options, StateNode};
 use serde_json::Value;
 
@@ -80,15 +82,40 @@ pub struct Env {
     pub trail: Arc<dyn Trail>,
     pub clock: Arc<AtomicU64>,
     pub debugger: Arc<FakeDebugger>,
+    pub sessions: Arc<Sessions>,
 }
 
-/// Instances en marche, choisies par le test.
+/// Instances en marche, choisies par le test, et sessions demandées.
 #[derive(Default)]
-pub struct FakeDebugger(pub std::sync::Mutex<Vec<Running>>);
+pub struct FakeDebugger(
+    pub std::sync::Mutex<Vec<Running>>,
+    pub std::sync::Mutex<Vec<SessionSpec>>,
+);
 
 impl Debugger for FakeDebugger {
     fn running(&self, _ns: &NamespacePath, _service: &Name) -> Vec<Running> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// Répète ce qu'on lui envoie ; `exit` finit la session, code 3.
+    fn open(&self, s: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>> {
+        self.1.lock().unwrap().push(s);
+        Box::pin(async {
+            let (input, mut rx) = tokio::sync::mpsc::channel(8);
+            let (tx, output) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                let end = loop {
+                    match rx.recv().await {
+                        Some(Trame::Donnees(d)) if d == b"exit" => break ("terminée", 3),
+                        Some(t) => drop(tx.send(t).await),
+                        None => break ("fermée", 1),
+                    }
+                };
+                let (raison, code) = (end.0.to_owned(), end.1);
+                let _ = tx.send(Trame::Cloture { raison, code }).await;
+            });
+            Ok(Live { input, output })
+        })
     }
 }
 
@@ -126,6 +153,7 @@ impl Env {
             mfa: Mfa::with_clock(self.state.clone(), sealer.clone(), clock.clone()),
             keys: TraceKeys::with_clock(self.state.clone(), sealer.clone(), clock),
             debugger: self.debugger.clone(),
+            sessions: self.sessions.clone(),
             state: self.state.clone(),
             audit: self.trail.clone(),
             sealer,
@@ -170,6 +198,7 @@ pub async fn start_with(
         trail,
         clock: Arc::new(AtomicU64::new(NOW)),
         debugger: Arc::default(),
+        sessions: Arc::default(),
     };
     env.socket = env.listen("api", env.trail.clone(), identity, locked);
     env

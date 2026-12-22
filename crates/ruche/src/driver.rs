@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ruche_api::Running;
+use ruche_api::{Running, Tools};
 use ruche_config::{NamespaceSpec, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
-use ruche_image::{ImageStore, Puller};
+use ruche_image::{ImageConfig, ImageStore, Puller};
 use ruche_net::ProjectNet;
 use ruche_net::link;
 use ruche_reconcile::{Driver, RuntimeState, instance_prefix, service_prefix};
-use ruche_runtime::spec::{BindMount, ContainerConfig, VolumeMount, build_spec};
+use ruche_runtime::spec::{BindMount, ContainerConfig, UidRange, VolumeMount, build_spec};
 use ruche_runtime::{InstanceStatus, Runtime, rootfs, volume};
 use ruche_state::{Command, StateNode};
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,19 @@ pub struct NetInfo {
     /// Accord de traçage du service au lancement de cette instance.
     #[serde(default)]
     pub trace: bool,
+}
+
+/// Une instance en marche, vue par une session de débogage.
+#[derive(Debug)]
+pub struct DebugTarget {
+    /// Racine montée.
+    pub rootfs: PathBuf,
+    /// Volumes.
+    pub volumes: Vec<VolumeMount>,
+    /// Namespace réseau.
+    pub netns: PathBuf,
+    /// Résolution de noms, à partager.
+    pub etc: Vec<BindMount>,
 }
 
 #[derive(Debug)]
@@ -195,6 +208,91 @@ impl RuntimeDriver {
             .collect()
     }
 
+    /// Vrai tant que l'instance tourne.
+    pub fn alive(&self, id: &str) -> bool {
+        matches!(self.0.rt.status(id), InstanceStatus::Running(_))
+    }
+
+    /// Ce qu'une session de débogage voit d'une instance en marche.
+    pub fn debug_target(&self, id: &str) -> Result<DebugTarget, String> {
+        let spec = self
+            .0
+            .rt
+            .spec(id)
+            .ok_or_else(|| err("R1003", format!("instance `{id}` illisible")))?;
+        let dir = self.0.paths.instances.join(id);
+        let mounts = spec.mounts.into_iter();
+        Ok(DebugTarget {
+            rootfs: spec.rootfs,
+            // Les volumes, et rien d'autre : jamais `/run/secrets`.
+            volumes: mounts
+                .filter(|m| m.source.starts_with(&self.0.paths.volumes))
+                .map(|m| VolumeMount {
+                    host: m.source,
+                    target: m.target,
+                })
+                .collect(),
+            netns: link::netns_path(&self.0.paths.netns, id),
+            etc: ["resolv.conf", "hosts"]
+                .into_iter()
+                .map(|f| BindMount {
+                    source: dir.join(f),
+                    target: format!("/etc/{f}"),
+                    readonly: true,
+                    noexec: true,
+                })
+                .collect(),
+        })
+    }
+
+    /// Tire les images d'outils. Réglages de la première, couches de toutes,
+    /// la première par-dessus.
+    pub async fn debug_tools(
+        &self,
+        ns: &NamespacePath,
+        tools: &[Tools],
+    ) -> Result<(ImageConfig, Vec<PathBuf>), String> {
+        let mut config = None;
+        let mut dirs = Vec::new();
+        for t in tools {
+            let allowed = if t.anywhere {
+                vec![t.image.registry.clone()]
+            } else {
+                allowed_registries(&self.0.state, ns)
+            };
+            let l = ruche_image::ensure(&t.image, &allowed, &self.0.images, &self.0.puller)
+                .await
+                .map_err(|e| err(e.code(), e))?;
+            config.get_or_insert(l.config);
+            dirs.extend(l.lower_dirs);
+        }
+        let config = config.ok_or_else(|| err("R1002", "aucune image d'outils"))?;
+        Ok((config, dirs))
+    }
+
+    /// Plage d'uid d'une session, enregistrée avant usage.
+    pub async fn session_range(&self, session: &str) -> Result<UidRange, String> {
+        let mut alloc = self.0.alloc.lock().await;
+        let range = alloc.session_range(session);
+        self.save_alloc(&alloc).await?;
+        Ok(range)
+    }
+
+    /// Rend la plage d'une session, ou de toutes.
+    pub async fn release_session(&self, session: Option<&str>) {
+        let mut alloc = self.0.alloc.lock().await;
+        let before = alloc.clone();
+        match session {
+            Some(s) => alloc.release_session(s),
+            None => alloc.release_sessions(),
+        }
+        if *alloc != before
+            && let Err(e) = self.save_alloc(&alloc).await
+        {
+            eprintln!("ruche : {e}");
+        }
+    }
+
     /// Réseaux des projets qui ont au moins une instance.
     pub async fn projects(&self) -> Vec<(NamespacePath, ProjectNet)> {
         let namespaces: BTreeSet<String> = self
@@ -263,7 +361,7 @@ impl RuntimeDriver {
     async fn volumes(
         &self,
         spec: &ServiceSpec,
-        range: ruche_runtime::spec::UidRange,
+        range: UidRange,
         epoch: Option<u64>,
     ) -> Result<Vec<VolumeMount>, String> {
         if spec.volumes.is_empty() {

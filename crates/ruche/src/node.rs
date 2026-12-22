@@ -215,6 +215,7 @@ pub async fn start(
         );
     }
     let keyring_for_edge = keyring.clone();
+    let keyring_for_debug = keyring.clone();
     let mut rec = Reconciler::new(
         driver.clone(),
         SecretReader(keyring),
@@ -227,7 +228,13 @@ pub async fn start(
     let endpoints = rec.endpoints();
     let upstream = upstream_dns();
     let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge)?;
-    let debugger = Arc::new(NodeDebugger(driver.clone()));
+    let debugger = NodeDebugger::start(
+        driver.clone(),
+        SecretReader(keyring_for_debug),
+        &o.data.join("debug"),
+        &o.cgroup,
+    )
+    .await?;
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();

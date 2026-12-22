@@ -92,6 +92,8 @@ pub struct ApiContext {
     pub keys: Arc<crate::debug::TraceKeys>,
     /// Instances et sessions de débogage du nœud.
     pub debugger: Arc<dyn crate::debug::Debugger>,
+    /// Sessions de débogage en cours.
+    pub sessions: Arc<crate::session::Sessions>,
     /// Identification des appelants.
     pub resolve: Resolver,
     /// Contrôles dépendant de l'état.
@@ -122,6 +124,7 @@ pub async fn serve(listener: UnixListener, ctx: ApiContext) -> std::io::Result<(
             });
             let _ = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), svc)
+                .with_upgrades()
                 .await;
         });
     }
@@ -274,6 +277,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             };
             match *action {
                 "cle" => crate::debug::key(ctx, id, &ns, &name, req).await,
+                "session" => crate::session::open(ctx, id, &ns, &name, req).await,
                 _ => error(
                     StatusCode::NOT_FOUND,
                     format!("chemin inconnu `{path}`"),

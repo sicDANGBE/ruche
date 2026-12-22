@@ -430,6 +430,21 @@ pub struct PolicySpec {
     pub rate_limit_per_ip: u32,
     /// Sources par défaut des portes TLS sur port dédié.
     pub tcp_sources: Vec<String>,
+    /// Débogage.
+    #[serde(default)]
+    pub debug: DebugPolicy,
+}
+
+/// Images et sorties réservées au débogage. Ces images sont permises dans
+/// tous les namespaces, quels que soient leurs registres.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DebugPolicy {
+    /// Image d'outils par défaut.
+    pub tools: Option<ImageRef>,
+    /// Image d'outils de traçage.
+    pub trace_tools: Option<ImageRef>,
+    /// Dépôts de paquets joignables par une session en réseau jumeau.
+    pub repositories: Vec<String>,
 }
 
 /// Personne : un compte Unix du nœud, reconnu par son uid.

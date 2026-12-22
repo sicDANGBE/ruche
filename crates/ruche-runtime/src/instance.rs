@@ -287,6 +287,13 @@ impl Runtime {
         }
     }
 
+    /// Spécification écrite au lancement d'une instance.
+    pub fn spec(&self, id: &str) -> Option<ContainerSpec> {
+        check_id(id).ok()?;
+        let raw = fs::read(self.instance_dir(id).join(SPEC_FILE)).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
     /// Chemin du journal de l'instance.
     pub fn log_path(&self, id: &str) -> PathBuf {
         self.instance_dir(id).join(crate::container::LOG_FILE)

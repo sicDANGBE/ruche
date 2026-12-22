@@ -13,6 +13,8 @@ ruche-audit.workspace = true
 clap.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 nix = { workspace = true, features = ["term"] }
+rustix = { workspace = true, features = ["termios"] }
+ruche-debug.workspace = true
 serde_json.workspace = true
 
 [lints]

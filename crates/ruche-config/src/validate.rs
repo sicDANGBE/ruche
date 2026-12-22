@@ -1005,7 +1005,7 @@ fn policy_obj(
 ) -> Option<Object> {
     cx.unknown_keys(
         root,
-        &allowed(&["tls_min", "hsts", "limite_par_ip", "sources_tcp"]),
+        &allowed(&["tls_min", "hsts", "limite_par_ip", "sources_tcp", "debug"]),
     );
     let tls_min = match cx.opt_str(root, "tls_min").as_deref() {
         None | Some("1.2") => TlsVersion::V1_2,
@@ -1020,6 +1020,10 @@ fn policy_obj(
     let hsts = cx.opt_bool(root, "hsts").unwrap_or(true);
     let rate = cx.opt_int(root, "limite_par_ip", 1_000_000).unwrap_or(100);
     let sources = cx.str_list(root, "sources_tcp").unwrap_or_default();
+    let debug = cx
+        .section(root.t, "debug")
+        .map(|s| debug_policy(cx, &s))
+        .unwrap_or_default();
     if let Some(ns) = &namespace
         && !ns.is_platform()
     {
@@ -1037,7 +1041,34 @@ fn policy_obj(
         hsts,
         rate_limit_per_ip: u32::try_from(rate).unwrap_or(100),
         tcp_sources: sources,
+        debug,
     }))
+}
+
+fn debug_policy(cx: &mut Cx<'_>, s: &Sec<'_>) -> DebugPolicy {
+    cx.unknown_keys(s, &["outils", "outils_trace", "depots"]);
+    let image = "ghcr.io/moi/debug@sha256:<empreinte>";
+    let repositories = cx.str_list(s, "depots").unwrap_or_default();
+    let bad = repositories.iter().find(|d| {
+        d.is_empty()
+            || !d
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    });
+    if let Some(d) = bad {
+        let span = Cx::item_span(s, "depots");
+        cx.err(
+            "R0252",
+            format!("dépôt `{d}` : un nom de domaine est attendu"),
+            span,
+        )
+        .help = Some("par exemple `depots = [\"dl-cdn.alpinelinux.org\"]`".into());
+    }
+    DebugPolicy {
+        tools: cx.parsed(s, "outils", image, false),
+        trace_tools: cx.parsed(s, "outils_trace", image, false),
+        repositories,
+    }
 }
 
 fn personne_obj(

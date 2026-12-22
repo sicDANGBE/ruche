@@ -1,0 +1,488 @@
+//! Sessions de débogage (`/v1/debug/<namespace>/<service>/session`) :
+//! contrôles, trace d'audit, puis relais entre le poste et le nœud.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hyper::body::Incoming;
+use hyper::header::{CONNECTION, HeaderValue, UPGRADE};
+use hyper::upgrade::OnUpgrade;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use ruche_audit::Outcome;
+use ruche_authz::{Identity, Right, may_debug};
+use ruche_config::{
+    DebugPolicy, ImageRef, Kind, Object, ObjectKey, ServiceSpec, Usage, parse_duration,
+};
+use ruche_core::{Name, NamespacePath};
+use ruche_debug::trame::{Decodeur, Trame, encode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::audit::unavailable;
+use crate::debug::{Refusal, denied, pick, refuse, service};
+use crate::server::{ApiContext, Body, commit, read_json};
+
+/// Protocole demandé dans `Upgrade`.
+pub(crate) const PROTOCOL: &str = "ruche-debug/1";
+/// Sessions à la fois sur un nœud.
+const MAX_SESSIONS: usize = 4;
+/// Durée par défaut et durée maximale.
+const TTL: Duration = Duration::from_secs(30 * 60);
+const TTL_MAX: Duration = Duration::from_secs(4 * 3600);
+/// Un poste qui ne lit plus pendant ce temps est considéré comme parti.
+const STALLED: Duration = Duration::from_secs(30);
+
+/// Image d'outils d'une session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tools {
+    /// Image épinglée.
+    pub image: ImageRef,
+    /// Choisie par la policy : permise quels que soient les registres du
+    /// namespace.
+    pub anywhere: bool,
+}
+
+/// Session à ouvrir, droits et limites déjà contrôlés.
+#[derive(Clone)]
+pub struct SessionSpec {
+    /// Identifiant.
+    pub id: String,
+    /// Service visé.
+    pub service: ServiceSpec,
+    /// Instance visée.
+    pub instance: String,
+    /// Images d'outils ; la première passe devant.
+    pub tools: Vec<Tools>,
+    /// Variables apportées par la personne.
+    pub env: Vec<(String, String)>,
+    /// Secrets de débogage du namespace du service.
+    pub secrets: Vec<Name>,
+    /// Durée de vie.
+    pub ttl: Duration,
+}
+
+impl std::fmt::Debug for SessionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("SessionSpec")
+            .field("id", &self.id)
+            .field("instance", &self.instance)
+            .field("tools", &self.tools)
+            .field("env", &env)
+            .field("secrets", &self.secrets)
+            .field("ttl", &self.ttl)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Session ouverte. Fermer `input` la termine ; `output` finit toujours par
+/// une [`Trame::Cloture`], envoyée une fois tout nettoyé.
+#[derive(Debug)]
+pub struct Live {
+    /// Du poste vers la session.
+    pub input: mpsc::Sender<Trame>,
+    /// De la session vers le poste.
+    pub output: mpsc::Receiver<Trame>,
+}
+
+/// Le nœud n'a pas pu ouvrir la session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenError(pub String);
+
+/// Sessions en cours sur ce nœud.
+#[derive(Debug, Default)]
+pub struct Sessions(Mutex<BTreeSet<String>>);
+
+/// Place prise par une session, rendue à la destruction.
+struct Slot {
+    sessions: Arc<Sessions>,
+    id: String,
+}
+
+impl Sessions {
+    fn live(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reserve(self: &Arc<Self>) -> Result<Slot, Refusal> {
+        let mut bytes = [0u8; 6];
+        getrandom::fill(&mut bytes).map_err(|e| {
+            refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "R1004",
+                e.to_string(),
+                None,
+            )
+        })?;
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let id = format!("dbg-{hex}");
+        let mut live = self.live();
+        if live.len() >= MAX_SESSIONS {
+            return Err(refuse(
+                StatusCode::TOO_MANY_REQUESTS,
+                "R1006",
+                format!("{MAX_SESSIONS} sessions de débogage sont déjà ouvertes sur ce nœud"),
+                Some("fermez-en une, ou attendez la fin de sa durée de vie"),
+            ));
+        }
+        live.insert(id.clone());
+        Ok(Slot {
+            sessions: self.clone(),
+            id,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.sessions.live().remove(&self.id);
+    }
+}
+
+/// Corps de la demande.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Ask {
+    outils: Vec<String>,
+    ttl: Option<String>,
+    instance: Option<String>,
+    env: BTreeMap<String, String>,
+    secrets: Vec<Name>,
+}
+
+fn malformed(msg: impl Into<String>, help: Option<&str>) -> Refusal {
+    refuse(StatusCode::BAD_REQUEST, "R1004", msg, help)
+}
+
+impl Ask {
+    fn read(v: Value) -> Result<Self, Refusal> {
+        if v.is_null() {
+            return Ok(Ask::default());
+        }
+        let ask: Ask = serde_json::from_value(v)
+            .map_err(|e| malformed(format!("demande illisible : {e}"), None))?;
+        for (k, v) in &ask.env {
+            let name = !k.is_empty() && !k.contains(['=', '\0']);
+            if !name || v.contains('\0') {
+                return Err(malformed(
+                    format!("variable `{}` impossible", k.escape_debug()),
+                    Some("forme attendue : `--env NOM=valeur`"),
+                ));
+            }
+        }
+        Ok(ask)
+    }
+
+    fn ttl(&self) -> Result<Duration, Refusal> {
+        let Some(t) = &self.ttl else { return Ok(TTL) };
+        parse_duration(t)
+            .filter(|d| !d.is_zero() && *d <= TTL_MAX)
+            .ok_or_else(|| {
+                malformed(
+                    format!("durée `{t}` impossible"),
+                    Some("4 heures au plus, par exemple `--ttl 45m`"),
+                )
+            })
+    }
+}
+
+fn debug_policy(ctx: &ApiContext) -> DebugPolicy {
+    ctx.state
+        .read()
+        .list(Kind::Policy, None)
+        .into_iter()
+        .find_map(|v| match &v.value {
+            Object::Policy(p) => Some(p.debug.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn tools(policy: DebugPolicy, asked: &[String]) -> Result<Vec<Tools>, Refusal> {
+    if asked.is_empty() {
+        let image = policy.tools.ok_or_else(|| {
+            refuse(
+                StatusCode::CONFLICT,
+                "R1002",
+                "aucune image d'outils n'est configurée",
+                Some(
+                    "ajoutez à la policy `[debug]` puis `outils = \"registre/image@sha256:…\"`, \
+                     ou choisissez une image avec `--outils`",
+                ),
+            )
+        })?;
+        return Ok(vec![Tools {
+            image,
+            anywhere: true,
+        }]);
+    }
+    asked
+        .iter()
+        .map(|t| match t.parse::<ImageRef>() {
+            Ok(image) => Ok(Tools {
+                image,
+                anywhere: false,
+            }),
+            Err(e) => Err(malformed(
+                e.to_string(),
+                Some("par exemple `--outils docker.io/library/alpine@sha256:<empreinte>`"),
+            )),
+        })
+        .collect()
+}
+
+/// Seuls les secrets faits pour le débogage peuvent entrer dans une session.
+fn debug_secrets(ctx: &ApiContext, ns: &NamespacePath, asked: &[Name]) -> Result<(), Refusal> {
+    let state = ctx.state.read();
+    for name in asked {
+        let key = ObjectKey {
+            kind: Kind::Secret,
+            namespace: ns.clone(),
+            name: name.clone(),
+        };
+        let ok = matches!(
+            state.get(&key).map(|v| &v.value),
+            Some(Object::Secret(s)) if s.usage == Usage::Debug
+        );
+        if !ok {
+            return Err(refuse(
+                StatusCode::FORBIDDEN,
+                "R1005",
+                format!("`{name}` n'est pas un secret de débogage de `{ns}`"),
+                Some("une session ne reçoit que des secrets déclarés avec `usage = \"debug\"`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /v1/debug/<namespace>/<service>/session`
+pub(crate) async fn open(
+    ctx: &ApiContext,
+    id: &Identity,
+    ns: &NamespacePath,
+    name: &Name,
+    mut req: Request<Incoming>,
+) -> Response<Body> {
+    let target = format!("{}/{ns}/{name}", Kind::Service.as_str());
+    let wants = req.headers().get(UPGRADE).map(HeaderValue::as_bytes) == Some(PROTOCOL.as_bytes());
+    let upgrade = hyper::upgrade::on(&mut req);
+    let body = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    match prepare(ctx, id, ns, name, wants, body) {
+        Ok((slot, spec)) => {
+            // Hors de cette requête : même si le poste part maintenant, la
+            // session est fermée et sa fin inscrite.
+            let (reply, answer) = oneshot::channel();
+            let (ctx, id) = (ctx.clone(), id.clone());
+            tokio::spawn(run(ctx, id, target, slot, spec, upgrade, reply));
+            answer.await.unwrap_or_else(|_| {
+                crate::server::error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "session interrompue",
+                    None,
+                )
+            })
+        }
+        Err(r) => {
+            let details = json!({ "raison": r.code });
+            let done = commit(
+                ctx,
+                id,
+                "debug-ouverture",
+                &target,
+                Outcome::Refus,
+                Some(details),
+            );
+            if let Err(e) = done.await {
+                eprintln!("ruche : {e} (debug-ouverture {target}, {})", id.name);
+            }
+            r.response
+        }
+    }
+}
+
+fn prepare(
+    ctx: &ApiContext,
+    id: &Identity,
+    ns: &NamespacePath,
+    name: &Name,
+    wants: bool,
+    body: Value,
+) -> Result<(Slot, SessionSpec), Refusal> {
+    may_debug(id, Right::Debug, ns).map_err(denied)?;
+    if !wants {
+        return Err(malformed(
+            format!("cette route demande `Upgrade: {PROTOCOL}`"),
+            Some("ouvrez la session avec `ruche debug`"),
+        ));
+    }
+    let ask = Ask::read(body)?;
+    let ttl = ask.ttl()?;
+    let svc = service(ctx, ns, name)?;
+    let tools = tools(debug_policy(ctx), &ask.outils)?;
+    debug_secrets(ctx, ns, &ask.secrets)?;
+    let instance = pick(ctx, &svc, ask.instance.as_deref())?;
+    let slot = ctx.sessions.reserve()?;
+    let spec = SessionSpec {
+        id: slot.id.clone(),
+        service: svc,
+        instance: instance.id,
+        tools,
+        env: ask.env.into_iter().collect(),
+        secrets: ask.secrets,
+        ttl,
+    };
+    Ok((slot, spec))
+}
+
+fn opening(s: &SessionSpec) -> Value {
+    let env: Vec<&str> = s.env.iter().map(|(k, _)| k.as_str()).collect();
+    let tools: Vec<&str> = s.tools.iter().map(|t| t.image.reference.as_str()).collect();
+    json!({
+        "session": s.id,
+        "instance": s.instance,
+        "outils": tools,
+        "env": env,
+        "secrets": s.secrets,
+        "ttl": s.ttl.as_secs(),
+    })
+}
+
+/// Vie d'une session : trace d'ouverture, ouverture, relais, trace de fin.
+async fn run(
+    ctx: ApiContext,
+    id: Identity,
+    target: String,
+    slot: Slot,
+    spec: SessionSpec,
+    upgrade: OnUpgrade,
+    reply: oneshot::Sender<Response<Body>>,
+) {
+    let details = Some(opening(&spec));
+    if let Err(e) = commit(&ctx, &id, "debug-ouverture", &target, Outcome::Ok, details).await {
+        let _ = reply.send(unavailable(&e));
+        return;
+    }
+    let start = Instant::now();
+    let (outcome, raison, code) = match ctx.debugger.open(spec).await {
+        Ok(live) => {
+            let (raison, code) = serve(live, upgrade, reply).await;
+            (Outcome::Ok, raison, code)
+        }
+        Err(OpenError(e)) => {
+            let r = refuse(
+                StatusCode::BAD_GATEWAY,
+                "R1009",
+                format!("la session n'a pas pu s'ouvrir : {e}"),
+                None,
+            );
+            let _ = reply.send(r.response);
+            (Outcome::Erreur, e, 1)
+        }
+    };
+    let details = json!({
+        "session": slot.id,
+        "raison": raison,
+        "code": code,
+        "duree": start.elapsed().as_secs(),
+    });
+    let done = commit(
+        &ctx,
+        &id,
+        "debug-fermeture",
+        &target,
+        outcome,
+        Some(details),
+    );
+    if let Err(e) = done.await {
+        eprintln!("ruche : {e} (debug-fermeture {target}, {})", id.name);
+    }
+}
+
+async fn serve(
+    live: Live,
+    upgrade: OnUpgrade,
+    reply: oneshot::Sender<Response<Body>>,
+) -> (String, i32) {
+    let mut r = crate::server::json_body(StatusCode::SWITCHING_PROTOCOLS, Value::Null);
+    *r.body_mut() = Body::default();
+    r.headers_mut().clear();
+    r.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    r.headers_mut()
+        .insert(UPGRADE, HeaderValue::from_static(PROTOCOL));
+    // Poste déjà parti : la réponse n'arrive pas et la bascule échoue.
+    let _ = reply.send(r);
+    match upgrade.await {
+        Ok(io) => relay(TokioIo::new(io), live).await,
+        Err(_) => gone(live).await,
+    }
+}
+
+/// Ferme la session et attend que le nœud ait tout nettoyé.
+async fn gone(live: Live) -> (String, i32) {
+    let Live { input, mut output } = live;
+    drop(input);
+    while output.recv().await.is_some() {}
+    ("poste déconnecté".into(), 1)
+}
+
+async fn relay(io: impl AsyncRead + AsyncWrite, mut live: Live) -> (String, i32) {
+    let (mut rx, mut tx) = tokio::io::split(io);
+    let input = live.input.clone();
+    let up = async move {
+        let mut d = Decodeur::default();
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = match rx.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            d.push(&buf[..n]);
+            loop {
+                match d.suivante() {
+                    Ok(Some(t)) => {
+                        // La session finit : sa clôture arrive de l'autre côté.
+                        if input.send(t).await.is_err() {
+                            return std::future::pending().await;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+        }
+    };
+    let down = async {
+        while let Some(t) = live.output.recv().await {
+            let sent = tokio::time::timeout(STALLED, async {
+                tx.write_all(&encode(&t)).await?;
+                tx.flush().await
+            });
+            let ok = matches!(sent.await, Ok(Ok(())));
+            if let Trame::Cloture { raison, code } = t {
+                let _ = tokio::time::timeout(STALLED, tx.shutdown()).await;
+                return Some((raison, code));
+            }
+            if !ok {
+                return None;
+            }
+        }
+        Some(("session interrompue".into(), 1))
+    };
+    let end = tokio::select! {
+        () = up => None,
+        r = down => r,
+    };
+    match end {
+        Some(r) => r,
+        None => gone(live).await,
+    }
+}

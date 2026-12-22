@@ -2498,6 +2498,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "flate2",
+ "futures",
  "hex",
  "hickory-proto",
  "http-body-util",
@@ -2587,6 +2588,8 @@ dependencies = [
  "ruche-api",
  "ruche-audit",
  "ruche-config",
+ "ruche-debug",
+ "rustix",
  "serde_json",
  "tokio",
 ]

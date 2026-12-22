@@ -17,6 +17,7 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags,
 };
 use rustix::termios::Winsize;
+use tokio::io::unix::AsyncFd;
 
 use crate::garde::Garde;
 use crate::instance::{InstanceStatus, Runtime};
@@ -70,6 +71,53 @@ impl Console {
             ws_ypixel: 0,
         };
         Ok(rustix::termios::tcsetwinsize(&self.master, size)?)
+    }
+}
+
+/// Terminal d'une session, sans bloquer.
+#[derive(Debug)]
+pub struct Terminal(AsyncFd<OwnedFd>);
+
+impl Terminal {
+    /// Prend une copie du terminal de `console`.
+    #[allow(unsafe_code)]
+    pub fn new(console: &Console) -> std::io::Result<Self> {
+        let fd = console.master.try_clone()?;
+        let flags = rustix::fs::fcntl_getfl(&fd)?;
+        rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)?;
+        // SAFETY: `fd` est un `OwnedFd` : ouvert, et le même, tant que
+        // l'`AsyncFd` le possède ; `Terminal` ne le rend jamais.
+        let fd = unsafe { AsyncFd::register(fd) }.map_err(std::io::Error::from)?;
+        Ok(Terminal(fd))
+    }
+
+    /// Lit ce que la session affiche ; 0 quand elle est finie.
+    pub async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let r = self
+            .0
+            .async_io(tokio::io::Interest::READABLE, |fd| {
+                Ok(rustix::io::read(fd, &mut *buf)?)
+            })
+            .await;
+        match r {
+            // Plus aucun programme ne tient ce terminal.
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(0),
+            r => r,
+        }
+    }
+
+    /// Tape `bytes` dans la session.
+    pub async fn write_all(&self, mut bytes: &[u8]) -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            let n = self
+                .0
+                .async_io(tokio::io::Interest::WRITABLE, |fd| {
+                    Ok(rustix::io::write(fd, bytes)?)
+                })
+                .await?;
+            bytes = &bytes[n..];
+        }
+        Ok(())
     }
 }
 

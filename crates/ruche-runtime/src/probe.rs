@@ -35,6 +35,11 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => code(e),
         },
+        ["cat", path] => match std::fs::read(path) {
+            Ok(b) => std::io::Write::write_all(&mut std::io::stdout(), &b)
+                .map_or_else(code, |()| ExitCode::SUCCESS),
+            Err(e) => code(e),
+        },
         ["secret", path, value] => secret(path, value),
         ["core"] => {
             let l = rustix::process::getrlimit(rustix::process::Resource::Core);
@@ -109,7 +114,7 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | shell | get PORT CHEMIN | pids | kill PID | env NOM | caps | ptrace PID | taille | exec CHEMIN"
+                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | shell | get PORT CHEMIN | pids | kill PID | env NOM | caps | ptrace PID | taille | exec CHEMIN"
             );
             ExitCode::from(2)
         }
@@ -155,8 +160,9 @@ fn shell() -> ExitCode {
         if words.is_empty() {
             continue;
         }
-        if words == ["quit"] {
-            return ExitCode::SUCCESS;
+        if let ["quit", n @ ..] = words.as_slice() {
+            let n = n.first().and_then(|n| n.parse().ok()).unwrap_or(0);
+            return ExitCode::from(n);
         }
         let r = std::process::Command::new("/proc/self/exe")
             .arg("__probe")

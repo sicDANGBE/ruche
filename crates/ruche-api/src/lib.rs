@@ -9,9 +9,11 @@ mod client;
 mod debug;
 mod mfa;
 mod server;
+mod session;
 
 pub use audit::{FileTrail, Trail, TrailError};
-pub use client::{ApiClient, ClientError};
+pub use client::{ApiClient, ClientError, SessionStream};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use mfa::{Clock, Mfa, MfaRefusal};
 pub use server::{ApiContext, Locked, Resolver, Sealer, Validator, serve};
+pub use session::{Live, OpenError, SessionSpec, Sessions, Tools};

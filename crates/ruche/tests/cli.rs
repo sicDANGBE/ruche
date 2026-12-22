@@ -75,6 +75,7 @@ fn server() -> Server {
             mfa: Mfa::new(state.clone(), Arc::new(Open)),
             keys: TraceKeys::new(state.clone(), Arc::new(Open)),
             debugger: Arc::new(NoDebugger),
+            sessions: Arc::default(),
             state,
             audit,
             sealer: Arc::new(Open),
@@ -332,4 +333,29 @@ fn mfa_invitation_then_enrolment() {
     writeln!(stdin, "{:06}", ruche_debug::totp::totp(&key, now)).unwrap();
     assert!(lines.any(|l| l.unwrap().contains("second facteur enregistré")));
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn debug_refusal_shows_code_and_help() {
+    let s = server();
+    let f = s.dir.path().join("web.toml");
+    std::fs::write(&f, service("a/x", "web")).unwrap();
+    ruche(&s.socket)
+        .args(["apply", "-f"])
+        .arg(&f)
+        .assert()
+        .success();
+    let out = ruche(&s.socket)
+        .args(["debug", "web", "-n", "a/x"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(stderr.contains("error[R1002]"), "{stderr}");
+    assert!(stderr.contains("[debug]"), "{stderr}");
+    let out = ruche(&s.socket)
+        .args(["debug", "web", "-n", "a/x", "--env", "SANSVALEUR"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(stderr.contains("NOM=valeur"), "{stderr}");
 }

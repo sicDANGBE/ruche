@@ -1,6 +1,7 @@
 //! Ligne de commande de Ruche : définition des commandes et commandes clientes.
 #![forbid(unsafe_code)]
 
+mod debug;
 mod mfa;
 
 use std::path::{Path, PathBuf};
@@ -10,6 +11,8 @@ use clap::{Parser, Subcommand};
 use ruche_api::ApiClient;
 use ruche_config::{Severity, SourceMap};
 use serde_json::Value;
+
+pub use debug::DebugArgs;
 
 /// Socket de l'API locale par défaut.
 pub const DEFAULT_SOCKET: &str = "/run/ruche/api.sock";
@@ -118,6 +121,8 @@ pub enum Commande {
         #[command(subcommand)]
         action: AuditAction,
     },
+    /// Ouvre un terminal d'outils à côté d'une instance, sans y toucher.
+    Debug(debug::DebugArgs),
     /// Second facteur (application d'authentification), exigé pour tracer.
     Mfa {
         /// Action.
@@ -222,6 +227,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             namespace,
         } => delete(&api, kind, name, namespace).await,
         Commande::Status => status(&api).await,
+        Commande::Debug(a) => debug::run(&api, a).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
         Commande::Audit {
             action: AuditAction::Verify { file: Some(f) },

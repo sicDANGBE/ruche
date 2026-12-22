@@ -19,6 +19,12 @@ use image::{E, TestRegistry, layer};
 /// Publie l'image de test : le binaire ruche (statique) en `/probe`, qui
 /// sert HTTP sur 8080 sous l'utilisateur `user`. Renvoie la référence épinglée.
 pub fn probe_image(reg: &TestRegistry, user: &str) -> String {
+    probe_image_cmd(reg, user, "web", &["http", "8080"])
+}
+
+/// Même image, sous un autre nom, avec une autre action de `__probe`.
+pub fn probe_image_cmd(reg: &TestRegistry, user: &str, name: &str, action: &[&str]) -> String {
+    let cmd = [&["/probe", "__probe"], action].concat();
     let probe = std::fs::read(bin()).unwrap();
     let l = reg.put_layer(layer(&[
         E::Exec("probe", &probe),
@@ -28,14 +34,14 @@ pub fn probe_image(reg: &TestRegistry, user: &str) -> String {
     ]));
     let cfg = serde_json::to_vec(&serde_json::json!({
         "architecture": image::arch(), "os": "linux",
-        "config": {"Cmd": ["/probe", "__probe", "http", "8080"], "User": user},
+        "config": {"Cmd": cmd, "User": user},
         "rootfs": {"type": "layers", "diff_ids": []}
     }))
     .unwrap();
     let len = cfg.len();
     let c = (reg.put(image::CONFIG, cfg), len);
     let manifest = reg.put_manifest(c, &[l]);
-    format!("{}/test/web@{manifest}", reg.registry())
+    format!("{}/test/{name}@{manifest}", reg.registry())
 }
 
 /// Applique des objets TOML (nom de fichier, contenu) dans l'ordre.
@@ -108,7 +114,10 @@ pub struct Purge;
 
 impl Purge {
     pub fn now() {
-        if let Ok(dir) = std::fs::read_dir(CGROUP) {
+        for root in [CGROUP.to_string(), format!("{CGROUP}-debug")] {
+            let Ok(dir) = std::fs::read_dir(root) else {
+                continue;
+            };
             for e in dir.flatten().filter(|e| e.path().is_dir()) {
                 let _ = std::fs::write(e.path().join("cgroup.kill"), "1");
                 for _ in 0..50 {

@@ -46,6 +46,7 @@ pub fn policy(store: &Store) -> PolicySpec {
             hsts: true,
             rate_limit_per_ip: 100,
             tcp_sources: vec![],
+            debug: ruche_config::DebugPolicy::default(),
         })
 }
 

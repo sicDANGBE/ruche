@@ -36,6 +36,7 @@ fn policy() -> PolicySpec {
         hsts: true,
         rate_limit_per_ip: 100,
         tcp_sources: vec!["203.0.113.0/24".into()],
+        debug: ruche_config::DebugPolicy::default(),
     }
 }
 

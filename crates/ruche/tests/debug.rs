@@ -1,0 +1,225 @@
+//! `ruche debug` de bout en bout, démon et réseau réels. Lancé dans la VM par
+//! `scripts/it-vm.sh test -p ruche --test debug`.
+
+mod common;
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::image::TestRegistry;
+use common::*;
+use serde_json::Value;
+
+const SECRET: &str = "jeton-de-production-77";
+
+/// Un service `web` en marche dans `maison/site`, avec un secret et un volume.
+struct Site {
+    // Dans l'ordre de destruction : le démon, puis ses restes, puis le disque.
+    d: Daemon,
+    _purge: Purge,
+    data: std::path::PathBuf,
+    id: String,
+    _reg: TestRegistry,
+    _fs: Ext4,
+}
+
+fn toml(kind: &str, ns: &str, name: &str, more: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"{kind}\"\nname = \"{name}\"\nnamespace = \"{ns}\"\n{more}"
+    )
+}
+
+async fn site() -> Site {
+    assert!(std::env::var_os("RUCHE_IT").is_some());
+    let reg = TestRegistry::start().await;
+    let image = probe_image(&reg, "1000");
+    let tools = probe_image_cmd(&reg, "", "outils", &["shell"]);
+    let registry = reg.registry();
+    let fs = ext4();
+    Purge::now();
+    let purge = Purge;
+    let data = fs.mnt.path().join("data");
+    let shares = init(&data);
+    let d = Daemon::start(
+        &data,
+        &["--miroir", &format!("{registry}=http://{registry}")],
+    );
+    unlock(&d.socket, &shares);
+    let web = format!(
+        "ports = [8080]\n[image]\nref = \"{image}\"\n[resources]\ncpu = \"200m\"\nmemory = \"64Mi\"\n[probe]\nhttp = \"/\"\nport = 8080\n[env]\nTOKEN = {{ secret = \"jeton\" }}\n[secrets]\ndb = \"/run/secrets/db\"\n[volumes.data]\npath = \"/data\"\n"
+    );
+    let files = [
+        (
+            "a.toml",
+            toml(
+                "namespace",
+                "plateforme",
+                "maison",
+                &format!("registres = [\"{registry}\"]\n"),
+            ),
+        ),
+        ("b.toml", toml("namespace", "maison", "site", "")),
+        (
+            "c.toml",
+            toml(
+                "policy",
+                "plateforme",
+                "socle",
+                &format!("[debug]\noutils = \"{tools}\"\n"),
+            ),
+        ),
+        (
+            "d.toml",
+            toml(
+                "secret",
+                "maison/site",
+                "jeton",
+                &format!("valeur = \"{SECRET}\"\n"),
+            ),
+        ),
+        (
+            "e.toml",
+            toml(
+                "secret",
+                "maison/site",
+                "db",
+                &format!("valeur = \"{SECRET}\"\n"),
+            ),
+        ),
+        (
+            "f.toml",
+            toml(
+                "secret",
+                "maison/site",
+                "db-lecture",
+                "valeur = \"lecture-seule\"\nusage = \"debug\"\n",
+            ),
+        ),
+        ("g.toml", toml("service", "maison/site", "web", &web)),
+    ];
+    apply(&d.socket, &fs.mnt.path().join("objs"), &files);
+    let (id, _) = wait_ready(&data);
+    Site {
+        d,
+        _purge: purge,
+        data,
+        id,
+        _reg: reg,
+        _fs: fs,
+    }
+}
+
+impl Site {
+    fn debug(&self, args: &[&str]) -> Child {
+        Command::new(bin())
+            .arg("--socket")
+            .arg(&self.d.socket)
+            .args(["debug", "web", "-n", "maison/site"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Lance des commandes du programme de test, puis finit la saisie.
+    fn script(&self, args: &[&str], lines: &str) -> (Option<i32>, String, String) {
+        let mut c = self.debug(args);
+        c.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    }
+
+    fn sessions(&self) -> Vec<String> {
+        std::fs::read_dir(self.data.join("debug"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn audit(&self, action: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.data.join("audit.log"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|e| e["action"] == action)
+            .collect()
+    }
+
+    /// Plus aucune trace de session sur le nœud.
+    fn clean(&self) {
+        let start = Instant::now();
+        while !self.sessions().is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "session restante"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let cg = format!("{CGROUP}-debug");
+        let left = std::fs::read_dir(&cg)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .count();
+        assert_eq!(left, 0, "cgroup de session restant");
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
+        let root = self.data.join("debug");
+        assert!(!mounts.contains(root.to_str().unwrap()), "{mounts}");
+    }
+}
+
+fn pid_of(id: &str) -> String {
+    std::fs::read_to_string(Path::new(CGROUP).join(id).join("cgroup.procs")).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn shell_echo_end_to_end() {
+    let s = site().await;
+    let before = pid_of(&s.id);
+    let (code, out, err) = s.script(
+        &["--env", "NIVEAU=onze", "--secret", "db-lecture"],
+        "env NIVEAU\ncat /run/secrets/db-lecture\ncat /run/secrets/db\ncat /cible/run/secrets/db\nget 8080 /\nquit 7\n",
+    );
+    println!("--- {code:?}\n{out}\n--- {err}");
+    assert_eq!(code, Some(7));
+    assert!(out.contains("onze"));
+    assert!(out.contains("lecture-seule"));
+    assert!(!out.contains(SECRET), "aucun secret de l'application");
+    assert!(err.contains("session finie : terminée"));
+    s.clean();
+    assert_eq!(pid_of(&s.id), before, "application intacte");
+    let o = &s.audit("debug-ouverture")[0]["details"];
+    assert_eq!(o["instance"], s.id.as_str());
+    assert_eq!(s.audit("debug-fermeture")[0]["details"]["code"], 7);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn client_disconnect_closes_session() {
+    let s = site().await;
+    let mut c = s.debug(&[]);
+    let start = Instant::now();
+    while s.audit("debug-ouverture").is_empty() || s.sessions().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    c.kill().unwrap();
+    c.wait().unwrap();
+    s.clean();
+    let start = Instant::now();
+    while s.audit("debug-fermeture").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let f = &s.audit("debug-fermeture")[0]["details"];
+    assert_eq!(f["raison"], "poste déconnecté");
+}

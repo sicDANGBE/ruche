@@ -49,19 +49,16 @@ impl Alloc {
 
     /// Plage propre à une session de débogage, à rendre avec
     /// [`Alloc::release_session`].
-    #[allow(dead_code)] // branché avec `ruche debug` (tâche 8)
     pub fn session_range(&mut self, session: &str) -> UidRange {
         self.slot(format!("{SESSION}{session}"))
     }
 
     /// Rend la plage d'une session.
-    #[allow(dead_code)] // branché avec `ruche debug` (tâche 8)
     pub fn release_session(&mut self, session: &str) {
         self.slots.remove(&format!("{SESSION}{session}"));
     }
 
     /// Rend les plages des sessions d'un démon précédent.
-    #[allow(dead_code)] // branché avec `ruche debug` (tâche 8)
     pub fn release_sessions(&mut self) {
         self.slots.retain(|k, _| !k.starts_with(SESSION));
     }

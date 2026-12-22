@@ -183,6 +183,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
             Some(n) => n.debugger.clone(),
             None => Arc::new(NoDebugger),
         },
+        sessions: Arc::default(),
         sealer: keyring.clone(),
         resolve: {
             let own = nix::unistd::geteuid().as_raw();

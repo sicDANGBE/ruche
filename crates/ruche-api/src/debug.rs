@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
@@ -18,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::audit::unavailable;
 use crate::mfa::{Clock, person_of, system_clock};
 use crate::server::{ApiContext, Body, Sealer, coded, commit, json_body, read_json};
+use crate::session::{Live, OpenError, SessionSpec};
 
 /// Une instance en marche, vue par le débogage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub struct Running {
 pub trait Debugger: Send + Sync {
     /// Instances en marche d'un service, triées.
     fn running(&self, ns: &NamespacePath, service: &Name) -> Vec<Running>;
+    /// Ouvre une session à côté d'une instance.
+    fn open(&self, spec: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>>;
 }
 
 /// Nœud sans conteneurs : aucune instance.
@@ -41,6 +45,10 @@ pub struct NoDebugger;
 impl Debugger for NoDebugger {
     fn running(&self, _ns: &NamespacePath, _service: &Name) -> Vec<Running> {
         vec![]
+    }
+
+    fn open(&self, _spec: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>> {
+        Box::pin(async { Err(OpenError("ce serveur ne lance pas de conteneurs".into())) })
     }
 }
 
@@ -186,7 +194,11 @@ pub(crate) fn refuse(
 }
 
 /// Service déclaré ; `404` sinon.
-fn service(ctx: &ApiContext, ns: &NamespacePath, name: &Name) -> Result<ServiceSpec, Refusal> {
+pub(crate) fn service(
+    ctx: &ApiContext,
+    ns: &NamespacePath,
+    name: &Name,
+) -> Result<ServiceSpec, Refusal> {
     let key = ObjectKey {
         kind: Kind::Service,
         namespace: ns.clone(),
@@ -204,7 +216,11 @@ fn service(ctx: &ApiContext, ns: &NamespacePath, name: &Name) -> Result<ServiceS
 }
 
 /// Instance demandée, ou la première en marche.
-fn pick(ctx: &ApiContext, svc: &ServiceSpec, wanted: Option<&str>) -> Result<Running, Refusal> {
+pub(crate) fn pick(
+    ctx: &ApiContext,
+    svc: &ServiceSpec,
+    wanted: Option<&str>,
+) -> Result<Running, Refusal> {
     let all = ctx.debugger.running(&svc.namespace, &svc.name);
     let found = match wanted {
         Some(w) => all.iter().find(|r| r.id == w),
@@ -251,7 +267,7 @@ fn traceable(svc: &ServiceSpec, r: &Running) -> Result<(), Refusal> {
     ))
 }
 
-fn denied(e: String) -> Refusal {
+pub(crate) fn denied(e: String) -> Refusal {
     refuse(
         StatusCode::FORBIDDEN,
         "R1001",
