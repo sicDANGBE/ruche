@@ -92,6 +92,11 @@ le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affic
 - Les secrets (`kind = "secret"`) ne sortent jamais en clair de `ruche get` ni
   du journal d'audit (`ruche audit`). Leur valeur n'est jamais écrite sur le
   disque : elle passe directement du démon au conteneur.
+- Un service reçoit ses secrets en fichiers avec la section `[secrets]`
+  (`pg-password = "/run/secrets/pg-password"`) : lisibles du seul utilisateur de
+  l'application, en mémoire, absents de son environnement. Beaucoup d'images
+  acceptent alors `POSTGRES_PASSWORD_FILE` au lieu de `POSTGRES_PASSWORD`.
+  `NOM = { secret = "…" }` dans `[env]` marche toujours, avec un avertissement.
 - **Mise à jour depuis le jalon 1** : cette version écrivait les secrets résolus
   dans `instances/<id>/spec.json`, lisible par les autres comptes de la machine.
   Le démon nettoie ces fichiers à son démarrage et l'annonce dans

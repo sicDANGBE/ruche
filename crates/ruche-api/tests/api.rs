@@ -276,3 +276,28 @@ async fn status_reports_lock() {
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["verrouille"], true);
 }
+
+/// Pour `ruche debug env` : longueur et date, jamais la valeur.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_dates_secrets_and_keeps_generated_length() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let (s, _) = apply(
+        &c,
+        "s.toml",
+        "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"pw\"\nnamespace = \"a/x\"\ngenerer = 32\n",
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (_, bytes) = c
+        .request("GET", "/v1/objects/secret/a/x/pw", None, &[])
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    let o = &v["objet"]["Secret"];
+    assert_eq!(o["source"], "***");
+    assert_eq!(o["generated"], 32);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let at = o["modified"]["secs_since_epoch"].as_u64().unwrap();
+    assert!(now - at < 60, "{at}");
+}

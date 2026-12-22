@@ -43,7 +43,9 @@ fn fixtures_load() {
         "policy.toml",
     ] {
         let l = load(Path::new(f), &fixture(f)).unwrap_or_else(|d| panic!("{f}: {d:#?}"));
-        assert!(l.warnings.is_empty(), "{f}: {:#?}", l.warnings);
+        // Les exemples du jalon 1 passent des secrets par l'environnement.
+        let autres: Vec<_> = l.warnings.iter().filter(|w| w.code != "W0202").collect();
+        assert!(autres.is_empty(), "{f}: {autres:#?}");
     }
 }
 
@@ -269,4 +271,101 @@ fn tmpfs_path_must_be_absolute_and_not_root() {
         let d = load_str(&service_top(&format!("tmpfs = [{bad}]"))).unwrap_err();
         assert_eq!(codes(&d), vec!["R0212"], "{bad}");
     }
+}
+
+const SECRETS: &str = "\n[secrets]\ndb-url = \"/run/secrets/db\"\n";
+
+#[test]
+fn secret_files_and_trace_are_read() {
+    let l = load_str(&service(&format!("{PROBE}{SECRETS}"))).unwrap();
+    assert!(l.warnings.is_empty(), "{:?}", l.warnings);
+    let Object::Service(s) = &l.object else {
+        panic!()
+    };
+    assert_eq!(
+        s.secret_files[&"db-url".parse().unwrap()],
+        "/run/secrets/db"
+    );
+    assert!(!s.trace, "refusé par défaut");
+    for (v, want) in [("autorise", true), ("refuse", false)] {
+        let src = service(PROBE).replace("[image]", &format!("trace = \"{v}\"\n[image]"));
+        let Object::Service(s) = load_str(&src).unwrap().object else {
+            panic!()
+        };
+        assert_eq!(s.trace, want);
+    }
+    let src = service(PROBE).replace("[image]", "trace = \"oui\"\n[image]");
+    assert_eq!(codes(&load_str(&src).unwrap_err()), ["R0206"]);
+}
+
+#[test]
+fn secret_file_must_live_under_run_secrets() {
+    for p in [
+        "/etc/db",
+        "/run/secrets/../x",
+        "/run/secrets",
+        "/run/secrets/",
+        "/run/secrets/.",
+        "/run/secrets/a/b",
+        "/run/secrets//a",
+        "run/secrets/a",
+        "/run/secrets/a\\u0000b",
+    ] {
+        let src = service(&format!("{PROBE}\n[secrets]\ndb = \"{p}\"\n"));
+        let d = load_str(&src).unwrap_err();
+        assert_eq!(codes(&d), ["R0204"], "{p}");
+        assert!(d[0].help.as_deref().unwrap().contains("/run/secrets/db"));
+    }
+    let twice = service(&format!(
+        "{PROBE}\n[secrets]\na = \"/run/secrets/x\"\nb = \"/run/secrets/x\"\n"
+    ));
+    assert_eq!(codes(&load_str(&twice).unwrap_err()), ["R0204"]);
+}
+
+#[test]
+fn secret_in_env_suggests_file() {
+    let src = service(&format!(
+        "{PROBE}\n[env]\nDB_PASSWORD = {{ secret = \"pg\" }}\n"
+    ));
+    let l = load_str(&src).unwrap();
+    assert_eq!(codes(&l.warnings), ["W0202"]);
+    let help = l.warnings[0].help.as_deref().unwrap();
+    assert!(help.contains("[secrets]"), "{help}");
+    assert!(help.contains("pg = \"/run/secrets/pg\""), "{help}");
+}
+
+fn secret(extra: &str) -> String {
+    format!("api = \"ruche/v1\"\nkind = \"secret\"\nname = \"s\"\nnamespace = \"a/b\"\n{extra}")
+}
+
+#[test]
+fn debug_secret_names_what_it_replaces() {
+    let src = secret("generer = 32\nusage = \"debug\"\nremplace = \"db-url\"\n");
+    let Object::Secret(s) = load_str(&src).unwrap().object else {
+        panic!()
+    };
+    assert_eq!(s.usage, ruche_config::Usage::Debug);
+    assert_eq!(s.replaces.unwrap().as_str(), "db-url");
+
+    let d = load_str(&secret("generer = 32\nremplace = \"db-url\"\n")).unwrap_err();
+    assert_eq!(codes(&d), ["R0241"], "sans `usage = debug`");
+    let d = load_str(&secret("generer = 32\nusage = \"tout\"\n")).unwrap_err();
+    assert_eq!(codes(&d), ["R0241"]);
+}
+
+/// Sinon il suffirait de passer un secret de service en `debug` pour le
+/// recevoir dans une session de débogage.
+#[test]
+fn usage_change_needs_new_value() {
+    let d = load_str(&secret("usage = \"debug\"\n")).unwrap_err();
+    assert_eq!(codes(&d), ["R0240"]);
+}
+
+#[test]
+fn path_to_a_secret_file_is_not_a_plain_secret() {
+    let src = |v: &str| service(&format!("{PROBE}\n[env]\nDB_PASSWORD_FILE = \"{v}\"\n"));
+    let l = load_str(&src("/run/secrets/pg")).unwrap();
+    assert!(l.warnings.is_empty(), "{:?}", l.warnings);
+    let l = load_str(&src("hunter2")).unwrap();
+    assert_eq!(codes(&l.warnings), ["W0201"]);
 }

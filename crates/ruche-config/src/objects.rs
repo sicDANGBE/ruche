@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 
@@ -247,9 +247,25 @@ pub struct ServiceSpec {
     pub ports: Vec<u16>,
     /// Visible des projets enfants (service de niveau 2).
     pub export: bool,
+    /// Secrets montés en fichiers : secret du namespace → chemin sous
+    /// `/run/secrets/`.
+    #[serde(default)]
+    pub secret_files: BTreeMap<Name, String>,
+    /// Le traçage de l'instance réelle est permis, sur présentation d'une clé.
+    #[serde(default)]
+    pub trace: bool,
 }
 
 impl ServiceSpec {
+    /// Secrets utilisés, par l'environnement ou par un fichier.
+    pub fn secrets(&self) -> impl Iterator<Item = &Name> {
+        let env = self.env.values().filter_map(|v| match v {
+            EnvValue::Secret(n) => Some(n),
+            EnvValue::Plain(_) => None,
+        });
+        env.chain(self.secret_files.keys())
+    }
+
     /// Un service avec au moins un volume est un service avec état.
     pub fn is_stateful(&self) -> bool {
         !self.volumes.is_empty()
@@ -341,6 +357,16 @@ pub enum SecretSource {
     },
 }
 
+/// À qui un secret est destiné.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Usage {
+    /// Un service.
+    #[default]
+    Service,
+    /// Les sessions de débogage seulement.
+    Debug,
+}
+
 /// Secret.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SecretSpec {
@@ -350,6 +376,18 @@ pub struct SecretSpec {
     pub namespace: NamespacePath,
     /// Origine de la valeur.
     pub source: SecretSource,
+    /// Destinataire.
+    #[serde(default)]
+    pub usage: Usage,
+    /// Secret de service que ce secret de débogage remplace.
+    #[serde(default)]
+    pub replaces: Option<Name>,
+    /// Longueur demandée à la génération (rempli par le serveur).
+    #[serde(default)]
+    pub generated: Option<u16>,
+    /// Date de la dernière écriture (rempli par le serveur).
+    #[serde(default)]
+    pub modified: Option<SystemTime>,
 }
 
 /// Version minimale de TLS.

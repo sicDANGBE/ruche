@@ -39,6 +39,9 @@ pub const MASKED_DIRS: &[&str] = &["/proc/acpi", "/proc/scsi", "/sys/firmware"];
 /// Chemins remontés en lecture seule.
 pub const READONLY_PATHS: &[&str] = &["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys"];
 
+/// Dossier des secrets montés en fichiers (tmpfs en lecture seule).
+pub const SECRETS_DIR: &str = "/run/secrets";
+
 const FIRST_UID: u32 = 100_000;
 const RANGE_LEN: u32 = 65_536;
 const TMPFS_SIZE: u64 = 64 * 1024 * 1024;
@@ -105,6 +108,8 @@ pub struct ContainerConfig<'a> {
     pub image: &'a ImageConfig,
     /// Environnement du service (secrets déjà résolus), prioritaire sur l'image.
     pub env: Vec<(String, String)>,
+    /// Secrets à monter en fichiers : (chemin sous [`SECRETS_DIR`], valeur).
+    pub files: Vec<(String, String)>,
     /// CPU.
     pub cpu: Cpu,
     /// Mémoire.
@@ -119,11 +124,33 @@ pub struct ContainerConfig<'a> {
 pub struct Confidentiel {
     /// Environnement `CLE=valeur`, secrets résolus compris.
     pub env: Vec<String>,
+    /// Secrets montés en fichiers.
+    pub fichiers: Vec<FichierSecret>,
+}
+
+/// Un secret écrit dans [`SECRETS_DIR`], en mémoire seulement.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct FichierSecret {
+    /// Chemin absolu, directement dans [`SECRETS_DIR`].
+    pub chemin: String,
+    /// Contenu.
+    pub contenu: Vec<u8>,
+}
+
+impl std::fmt::Debug for FichierSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FichierSecret({})", self.chemin)
+    }
 }
 
 impl std::fmt::Debug for Confidentiel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Confidentiel({} variable(s))", self.env.len())
+        write!(
+            f,
+            "Confidentiel({} variable(s), {:?})",
+            self.env.len(),
+            self.fichiers
+        )
     }
 }
 
@@ -288,7 +315,15 @@ pub fn build_spec(
         pids_max: PIDS_MAX,
         nofile: NOFILE,
     };
-    Ok((spec, Confidentiel { env }))
+    let fichiers = cfg
+        .files
+        .iter()
+        .map(|(chemin, v)| FichierSecret {
+            chemin: chemin.clone(),
+            contenu: v.clone().into_bytes(),
+        })
+        .collect();
+    Ok((spec, Confidentiel { env, fichiers }))
 }
 
 /// Ajoute un tmpfs borné inscriptible (dossier de travail éphémère d'une image).
@@ -379,6 +414,10 @@ mod tests {
     fn confidential_frame_roundtrips_and_refuses_truncation() {
         let c = Confidentiel {
             env: vec!["A=1".into(), format!("B={}", "é\n".repeat(100_000))],
+            fichiers: vec![FichierSecret {
+                chemin: "/run/secrets/x".into(),
+                contenu: (0..=255).collect(),
+            }],
         };
         let t = c.trame().unwrap();
         assert!(Confidentiel::lire(&t[..]).unwrap() == c);

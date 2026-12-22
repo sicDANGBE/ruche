@@ -31,6 +31,11 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => code(e),
         },
+        ["secret", path, value] => secret(path, value),
+        ["core"] => {
+            let l = rustix::process::getrlimit(rustix::process::Resource::Core);
+            ExitCode::from(u8::from((l.current, l.maximum) != (Some(0), Some(0))))
+        }
         ["alloc", mib, secs] => {
             let n: usize = mib.parse().unwrap_or(1) * 1024 * 1024;
             let mut v = vec![0u8; n];
@@ -43,11 +48,23 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | keyctl | alloc MIO S | http PORT"
+                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT"
             );
             ExitCode::from(2)
         }
     }
+}
+
+/// 0 si le fichier vaut `value`, en 0400 et à l'utilisateur courant.
+fn secret(path: &str, value: &str) -> ExitCode {
+    use std::os::unix::fs::MetadataExt;
+    let (body, meta) = match (std::fs::read(path), std::fs::metadata(path)) {
+        (Ok(b), Ok(m)) => (b, m),
+        (Err(e), _) | (_, Err(e)) => return code(e),
+    };
+    let me = rustix::process::getuid().as_raw();
+    let ok = body == value.as_bytes() && meta.mode() & 0o7777 == 0o400 && meta.uid() == me;
+    ExitCode::from(if ok { 0 } else { 254 })
 }
 
 #[allow(unsafe_code)]

@@ -34,12 +34,14 @@ pub enum RuntimeState {
 pub trait Driver {
     /// Identifiants des instances présentes sur le nœud.
     fn list(&self) -> impl Future<Output = Result<Vec<String>, String>> + Send;
-    /// Crée et démarre une instance. `epoch` : jeton d'isolement des volumes.
+    /// Crée et démarre une instance. `files` : secrets à monter (chemin,
+    /// valeur) ; `epoch` : jeton d'isolement des volumes.
     fn create(
         &self,
         id: &str,
         spec: &ServiceSpec,
         env: &[(String, String)],
+        files: &[(String, String)],
         epoch: Option<u64>,
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// État d'une instance.
@@ -113,6 +115,13 @@ struct Svc {
     status: ServiceStatus,
 }
 
+/// Valeurs résolues d'un service.
+#[derive(Default)]
+struct Resolved {
+    env: Vec<(String, String)>,
+    files: Vec<(String, String)>,
+}
+
 impl Svc {
     fn fail(&mut self, now: Duration) {
         self.failures = self.failures.saturating_add(1);
@@ -134,9 +143,15 @@ pub fn service_prefix(ns: &NamespacePath, name: &Name) -> String {
 }
 
 /// Empreinte de configuration (8 hex) : tout sauf les ressources, qui se
-/// changent à chaud. Inclut les valeurs résolues des secrets.
-pub fn config_hash(spec: &ServiceSpec, env: &[(String, String)]) -> String {
-    let v = serde_json::json!({
+/// changent à chaud. Inclut les valeurs résolues des secrets. Un champ ajouté
+/// après le jalon 1 n'y entre que s'il est utilisé : mettre Ruche à jour ne
+/// remplace pas les instances en marche.
+pub fn config_hash(
+    spec: &ServiceSpec,
+    env: &[(String, String)],
+    files: &[(String, String)],
+) -> String {
+    let mut v = serde_json::json!({
         "image": spec.image,
         "probe": spec.probe,
         "probe_timing": spec.probe_timing,
@@ -144,6 +159,12 @@ pub fn config_hash(spec: &ServiceSpec, env: &[(String, String)]) -> String {
         "ports": spec.ports,
         "env": env,
     });
+    if !files.is_empty() {
+        v["files"] = serde_json::json!(files);
+    }
+    if spec.trace {
+        v["trace"] = serde_json::json!(true);
+    }
     blake3::hash(v.to_string().as_bytes()).to_hex()[..8].to_string()
 }
 
@@ -323,28 +344,36 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         }
     }
 
-    fn resolve_env(&self, spec: &ServiceSpec) -> Result<Vec<(String, String)>, String> {
-        let mut out = Vec::with_capacity(spec.env.len());
+    fn resolve_secret(&self, spec: &ServiceSpec, name: &Name) -> Result<String, String> {
+        self.secrets
+            .resolve(&spec.namespace, name)
+            .map_err(|e| match e {
+                SecretError::Locked => {
+                    "en attente : ruche verrouillé (lancez `ruche unlock`)".into()
+                }
+                SecretError::Missing => format!("en attente : secret « {name} » absent"),
+            })
+    }
+
+    fn resolve(&self, spec: &ServiceSpec) -> Result<Resolved, String> {
+        let mut env = Vec::with_capacity(spec.env.len());
         for (k, v) in &spec.env {
             let val = match v {
                 EnvValue::Plain(s) => s.clone(),
-                EnvValue::Secret(name) => match self.secrets.resolve(&spec.namespace, name) {
-                    Ok(s) => s,
-                    Err(SecretError::Locked) => {
-                        return Err("en attente : ruche verrouillé (lancez `ruche unlock`)".into());
-                    }
-                    Err(SecretError::Missing) => {
-                        return Err(format!("en attente : secret « {name} » absent"));
-                    }
-                },
+                EnvValue::Secret(name) => self.resolve_secret(spec, name)?,
             };
-            out.push((k.clone(), val));
+            env.push((k.clone(), val));
         }
-        Ok(out)
+        let files = spec
+            .secret_files
+            .iter()
+            .map(|(name, path)| Ok((path.clone(), self.resolve_secret(spec, name)?)))
+            .collect::<Result<_, String>>()?;
+        Ok(Resolved { env, files })
     }
 
     async fn reconcile(&mut self, prefix: &str, spec: &ServiceSpec, now: Duration) {
-        let env = match self.resolve_env(spec) {
+        let values = match self.resolve(spec) {
             Ok(e) => e,
             Err(msg) => {
                 // Rien n'est arrêté : les instances en place continuent de servir.
@@ -354,7 +383,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 return;
             }
         };
-        let wanted = config_hash(spec, &env);
+        let wanted = config_hash(spec, &values.env, &values.files);
         let svc = self.services.get_mut(prefix).expect("service connu");
         if svc.failed_config.as_ref().is_some_and(|f| *f != wanted) {
             svc.failed_config = None;
@@ -396,13 +425,13 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         svc.status.message = (svc.failed_config.as_deref() == Some(wanted.as_str())).then(|| {
             "mise à jour en échec (sonde) : la version précédente reste en service".to_string()
         });
-        let target_env = if target_config == wanted {
-            env
+        let target_values = if target_config == wanted {
+            values
         } else {
-            self.resolve_env(&target_spec).unwrap_or_default()
+            self.resolve(&target_spec).unwrap_or_default()
         };
         for a in actions {
-            self.execute(prefix, a, &target_spec, &target_env, now)
+            self.execute(prefix, a, &target_spec, &target_values, now)
                 .await;
         }
         let svc = self.services.get_mut(prefix).expect("service connu");
@@ -414,7 +443,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         prefix: &str,
         action: Action,
         spec: &ServiceSpec,
-        env: &[(String, String)],
+        values: &Resolved,
         now: Duration,
     ) {
         match action {
@@ -433,7 +462,11 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 let svc = self.services.get_mut(prefix).expect("service connu");
                 let id = format!("{prefix}-{config}-{}", svc.next_n);
                 svc.next_n += 1;
-                match self.driver.create(&id, spec, env, epoch).await {
+                match self
+                    .driver
+                    .create(&id, spec, &values.env, &values.files, epoch)
+                    .await
+                {
                     Ok(()) => {
                         let svc = self.services.get_mut(prefix).expect("service connu");
                         svc.instances.insert(

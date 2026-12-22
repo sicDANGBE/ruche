@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use ruche_core::{Cpu, Memory};
 use ruche_image::ImageConfig;
 use ruche_runtime::spec::{
-    ALLOWED_CAPS, Confidentiel, ContainerConfig, UidRange, VolumeMount, build_spec,
+    ALLOWED_CAPS, Confidentiel, ContainerConfig, FichierSecret, UidRange, VolumeMount, build_spec,
 };
 use ruche_runtime::{Runtime, seccomp};
 
@@ -47,6 +47,7 @@ fn config(image: &ImageConfig) -> ContainerConfig<'_> {
             ("PGDATA".into(), "/data".into()),
             ("POSTGRES_DB".into(), "n8n".into()),
         ],
+        files: vec![("/run/secrets/db".into(), "jeton-fichier".into())],
         cpu: Cpu(500),
         memory: Memory(256 * 1024 * 1024),
         volumes: vec![VolumeMount {
@@ -299,7 +300,9 @@ fn spec_json_has_no_env() {
     let (s, c) = build_spec(&cfg, r.path(), range(), None).unwrap();
     let json = serde_json::to_value(&s).unwrap();
     assert!(json.get("env").is_none(), "{json}");
-    assert!(!json.to_string().contains("jeton-secret"));
+    assert!(!json.to_string().contains("jeton-"), "{json}");
+    assert_eq!(c.fichiers[0].chemin, "/run/secrets/db");
+    assert_eq!(c.fichiers[0].contenu, b"jeton-fichier");
     assert!(c.env.contains(&"TOKEN=jeton-secret".to_string()));
 }
 
@@ -307,9 +310,15 @@ fn spec_json_has_no_env() {
 fn secret_values_hidden_from_debug() {
     let c = Confidentiel {
         env: vec!["TOKEN=jeton-secret".into()],
+        fichiers: vec![FichierSecret {
+            chemin: "/run/secrets/x".into(),
+            contenu: b"jeton-secret".to_vec(),
+        }],
     };
     let d = format!("{c:?}");
     assert!(!d.contains("jeton-secret"), "{d}");
+    let d = format!("{:?}", c.fichiers[0]);
+    assert!(d.contains("/run/secrets/x") && !d.contains("106"), "{d}");
 }
 
 fn old_instance(state: &Path, id: &str, body: &str) -> PathBuf {

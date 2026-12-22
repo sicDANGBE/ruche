@@ -63,6 +63,8 @@ fn service(namespace: &str, n: &str, port: u16) -> ServiceSpec {
         tmpfs: vec![],
         ports: vec![port],
         export: false,
+        secret_files: BTreeMap::new(),
+        trace: false,
     }
 }
 

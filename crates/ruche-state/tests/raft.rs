@@ -201,3 +201,45 @@ async fn blobs_survive_restart_and_snapshot() {
     assert_eq!(keys, vec!["acme/compte".to_string()]);
     node.shutdown().await;
 }
+
+/// État écrit par le jalon 1 (instantané puis journal) : il s'ouvre tel quel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opens_milestone1_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jalon1-raft.redb");
+    std::fs::copy(fixture, dir.path().join("raft.redb")).unwrap();
+    let node = StateNode::open(dir.path(), 1, opts(10_000)).await.unwrap();
+    node.wait_applied(Duration::from_secs(5)).await.unwrap();
+    {
+        let s = node.read();
+        assert_eq!(s.revision(), 9);
+        for (kind, n) in [
+            (Kind::Namespace, 1),
+            (Kind::Service, 3),
+            (Kind::Porte, 2),
+            (Kind::Envol, 1),
+            (Kind::Secret, 1),
+            (Kind::Policy, 1),
+        ] {
+            assert_eq!(s.list(kind, None).len(), n, "{kind}");
+        }
+        for v in s.list(Kind::Service, None) {
+            let Object::Service(svc) = &v.value else {
+                unreachable!()
+            };
+            assert!(!svc.trace, "{} : traçage refusé par défaut", svc.name);
+            assert!(svc.secret_files.is_empty());
+        }
+        let Object::Secret(sec) = &s.list(Kind::Secret, None)[0].value else {
+            unreachable!()
+        };
+        assert_eq!(sec.usage, ruche_config::Usage::Service);
+        assert_eq!((sec.generated, sec.modified), (None, None));
+        assert_eq!(s.blob("nskey/plateforme").map(<[u8]>::len), Some(40));
+    }
+    assert_eq!(
+        node.write(web("suite")).await.unwrap(),
+        Applied::Put { revision: 10 }
+    );
+    node.shutdown().await;
+}

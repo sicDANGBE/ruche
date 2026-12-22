@@ -473,10 +473,26 @@ fn service_obj(
             "tmpfs",
             "ports",
             "export",
+            "secrets",
+            "trace",
         ]),
     );
     let ports = cx.port_list(root, "ports").unwrap_or_default();
     let export = cx.opt_bool(root, "export").unwrap_or(false);
+    let trace = match cx.opt_str(root, "trace").as_deref() {
+        None | Some("refuse") => false,
+        Some("autorise") => true,
+        Some(other) => {
+            let span = Cx::item_span(root, "trace");
+            cx.err(
+                "R0206",
+                format!("valeur `{other}` inconnue pour `trace`"),
+                span,
+            )
+            .help = Some("valeurs permises : \"refuse\" (défaut), \"autorise\"".into());
+            false
+        }
+    };
 
     let image = match cx.section(r, "image") {
         Some(s) => {
@@ -524,7 +540,7 @@ fn service_obj(
         for (k, item) in s.t.iter() {
             let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
             if let Some(v) = item.as_str() {
-                if looks_secret(k) {
+                if looks_secret(k) && !(k.ends_with("_FILE") && v.starts_with('/')) {
                     cx.warnings.push(
                         Diagnostic::warning(
                             "W0201",
@@ -546,6 +562,17 @@ fn service_obj(
                 };
                 cx.unknown_keys(&sub, &["secret"]);
                 if let Some(n) = cx.parsed::<Name>(&sub, "secret", "{ secret = \"nom\" }", true) {
+                    cx.warnings.push(
+                        Diagnostic::warning(
+                            "W0202",
+                            format!("le secret `{n}` passe par une variable d'environnement"),
+                        )
+                        .at(cx.map, span)
+                        .label("visible de tout le processus et de ses enfants")
+                        .help(format!(
+                            "si l'application sait lire un fichier, ajoutez `[secrets]` avec `{n} = \"/run/secrets/{n}\"` et donnez-lui ce chemin"
+                        )),
+                    );
                     env.insert(k.to_owned(), EnvValue::Secret(n));
                 }
             } else {
@@ -557,6 +584,8 @@ fn service_obj(
             }
         }
     }
+
+    let secret_files = secret_files(cx, r);
 
     let mut tmpfs = Vec::new();
     for p in cx.str_list(root, "tmpfs").unwrap_or_default() {
@@ -627,7 +656,49 @@ fn service_obj(
         tmpfs,
         ports,
         export,
+        secret_files,
+        trace,
     }))
+}
+
+/// Section `[secrets]` : `nom = "/run/secrets/fichier"`.
+fn secret_files(cx: &mut Cx<'_>, root: &dyn TableLike) -> BTreeMap<Name, String> {
+    const DIR: &str = "/run/secrets/";
+    let mut out: BTreeMap<Name, String> = BTreeMap::new();
+    let Some(s) = cx.section(root, "secrets") else {
+        return out;
+    };
+    for (k, _) in s.t.iter() {
+        let name = match k.parse::<Name>() {
+            Ok(n) => n,
+            Err(e) => {
+                let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
+                cx.err("R0111", format!("{e}"), span);
+                continue;
+            }
+        };
+        let Some(path) = cx.opt_str(&s, k) else {
+            continue;
+        };
+        let ok = path
+            .strip_prefix(DIR)
+            .is_some_and(|f| !matches!(f, "" | "." | "..") && !f.contains(['/', '\0']));
+        let twice = out.values().any(|p| *p == path);
+        if ok && !twice {
+            out.insert(name, path);
+            continue;
+        }
+        let msg = if twice {
+            format!("deux secrets vont dans `{path}`")
+        } else {
+            format!("`{path}` n'est pas un fichier de {DIR}")
+        };
+        let span = Cx::item_span(&s, k);
+        cx.err("R0204", msg, span).help = Some(format!(
+            "un secret se monte directement dans {DIR}, par exemple `{k} = \"{DIR}{k}\"`"
+        ));
+    }
+    out
 }
 
 fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
@@ -859,7 +930,7 @@ fn secret_obj(
     name: Option<Name>,
     namespace: Option<NamespacePath>,
 ) -> Option<Object> {
-    cx.unknown_keys(root, &allowed(&["valeur", "generer"]));
+    cx.unknown_keys(root, &allowed(&["valeur", "generer", "usage", "remplace"]));
     let source = match (
         root.t.contains_key("valeur"),
         root.t.contains_key("generer"),
@@ -889,10 +960,38 @@ fn secret_obj(
             None
         }
     };
+    let usage = match cx.opt_str(root, "usage").as_deref() {
+        None | Some("service") => Usage::Service,
+        Some("debug") => Usage::Debug,
+        Some(other) => {
+            let span = Cx::item_span(root, "usage");
+            cx.err(
+                "R0241",
+                format!("valeur `{other}` inconnue pour `usage`"),
+                span,
+            )
+            .help = Some("valeurs permises : \"service\" (défaut), \"debug\"".into());
+            Usage::Debug
+        }
+    };
+    let replaces: Option<Name> = cx.parsed(root, "remplace", "remplace = \"db-url\"", false);
+    if replaces.is_some() && usage == Usage::Service {
+        let span = Cx::item_span(root, "remplace");
+        cx.err(
+            "R0241",
+            "`remplace` ne s'applique qu'à un secret de débogage",
+            span,
+        )
+        .help = Some("ajoutez `usage = \"debug\"`".into());
+    }
     Some(Object::Secret(SecretSpec {
         name: name?,
         namespace: namespace?,
         source: source?,
+        usage,
+        replaces,
+        generated: None,
+        modified: None,
     }))
 }
 

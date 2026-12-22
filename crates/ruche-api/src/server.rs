@@ -289,6 +289,11 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     }
 
     if let Object::Secret(s) = &mut object {
+        s.generated = match s.source {
+            SecretSource::Generate(n) => Some(n),
+            _ => None,
+        };
+        s.modified = Some(std::time::SystemTime::now());
         let plain = match &s.source {
             SecretSource::Value(v) => Ok(v.clone()),
             SecretSource::Generate(n) => random_text(*n),

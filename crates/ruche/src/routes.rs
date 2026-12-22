@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use ruche_config::{
-    Diagnostic, EnvolSpec, Kind, Listen, NamespaceSpec, Object, PolicySpec, PorteSpec, ServiceSpec,
-    TlsVersion,
+    Diagnostic, EnvolSpec, Kind, Listen, NamespaceSpec, Object, PolicySpec, PorteSpec, SecretSpec,
+    ServiceSpec, TlsVersion, Usage,
 };
 use ruche_core::NamespacePath;
 use ruche_net::PortRange;
@@ -134,9 +134,59 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
             let refs: Option<Vec<&EnvolSpec>> = parent.as_ref().map(|v| v.iter().collect());
             validate_envol(e, refs.as_deref())
         }
+        Object::Service(s) => return debug_secrets(store, s),
+        Object::Secret(s) => return used_secret(store, s),
         _ => Ok(()),
     };
     r.err().unwrap_or_default().into_iter().map(diag).collect()
+}
+
+fn debug_only(message: String) -> Vec<Diagnostic> {
+    let mut d = Diagnostic::error("R0205", message);
+    d.help = Some(
+        "un secret `usage = \"debug\"` est remis aux sessions de débogage : créez un secret distinct pour le service".into(),
+    );
+    vec![d]
+}
+
+/// Un service ne se sert pas d'un secret de débogage.
+fn debug_secrets(store: &Store, s: &ServiceSpec) -> Vec<Diagnostic> {
+    let debug: Vec<_> = store
+        .list(Kind::Secret, Some(&s.namespace))
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Secret(x) if x.namespace == s.namespace && x.usage == Usage::Debug => {
+                Some(&x.name)
+            }
+            _ => None,
+        })
+        .collect();
+    match s.secrets().find(|n| debug.contains(n)) {
+        Some(n) => debug_only(format!("le secret `{n}` est réservé au débogage")),
+        None => vec![],
+    }
+}
+
+/// Un secret dont un service se sert ne devient pas un secret de débogage.
+fn used_secret(store: &Store, s: &SecretSpec) -> Vec<Diagnostic> {
+    if s.usage != Usage::Debug {
+        return vec![];
+    }
+    store
+        .list(Kind::Service, Some(&s.namespace))
+        .into_iter()
+        .find_map(|v| match &v.value {
+            Object::Service(x)
+                if x.namespace == s.namespace && x.secrets().any(|n| *n == s.name) =>
+            {
+                Some(debug_only(format!(
+                    "le service `{}` se sert du secret `{}`",
+                    x.name, s.name
+                )))
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Ce qu'il faut, hors état, pour construire la table.
@@ -318,6 +368,29 @@ mod tests {
         assert!(check(&s, &obj(SITE)).is_empty(), "1 ≤ 1");
         let greedy = SITE.replace("ports_tcp = 1", "ports_tcp = 5");
         assert_eq!(codes(&check(&s, &obj(&greedy))), ["R0704"]);
+    }
+
+    fn secret(usage: &str) -> String {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"jeton\"\nnamespace = \"maison/site\"\ngenerer = 8\nusage = \"{usage}\"\n"
+        )
+    }
+
+    #[test]
+    fn service_cannot_use_debug_secret() {
+        let by_file = format!("{}[secrets]\njeton = \"/run/secrets/jeton\"\n", web());
+        let by_env = format!("{}[env]\nJ = {{ secret = \"jeton\" }}\n", web());
+        let s = store(&[NS, SITE, &secret("debug")]);
+        for f in [&by_file, &by_env] {
+            let d = check(&s, &obj(f));
+            assert_eq!(codes(&d), ["R0205"]);
+            assert!(d[0].message.contains("jeton"));
+            // Dans l'autre sens : un secret dont un service se sert ne passe pas en `debug`.
+            let s = store(&[NS, SITE, &secret("service"), f]);
+            assert_eq!(codes(&check(&s, &obj(&secret("debug")))), ["R0205"]);
+            assert!(check(&s, &obj(&secret("service"))).is_empty());
+        }
+        assert!(check(&store(&[NS, SITE, &secret("service")]), &obj(&by_file)).is_empty());
     }
 
     #[test]

@@ -31,7 +31,7 @@ use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 use rustix::thread::{CapabilitySet, CapabilitySets};
 
 use crate::cgroup::Cgroup;
-use crate::spec::{Confidentiel, ContainerSpec};
+use crate::spec::{Confidentiel, ContainerSpec, FichierSecret, SECRETS_DIR};
 
 /// Fichiers de l'instance (dossier d'état).
 pub(crate) const SPEC_FILE: &str = "spec.json";
@@ -317,7 +317,7 @@ fn init(
     exit_file: File,
     seccomp: &[seccompiler::BpfProgram],
 ) -> ! {
-    if let Err(e) = prepare(spec, &log) {
+    if let Err(e) = prepare(spec, &secret.fichiers, &log) {
         die(&report, &e);
     }
     // Signaux bloqués avant le fork : aucun ne se perd entre les deux.
@@ -391,7 +391,7 @@ fn finish(exit_file: &mut File, code: i32) -> ! {
 }
 
 /// Montages, pivot_root, nom d'hôte, sorties, limites, identité, capacités.
-fn prepare(spec: &ContainerSpec, log: &File) -> Res<()> {
+fn prepare(spec: &ContainerSpec, secrets: &[FichierSecret], log: &File) -> Res<()> {
     let root = &spec.rootfs;
     ctx(
         rustix::mount::mount_change(
@@ -501,6 +501,9 @@ fn prepare(spec: &ContainerSpec, log: &File) -> Res<()> {
         }
         remount(&target, flags)?;
     }
+    if !secrets.is_empty() {
+        mount_secrets(root, secrets, spec.uid, spec.gid)?;
+    }
     for f in crate::spec::MASKED_FILES {
         let target = at(f);
         if target.exists() {
@@ -563,6 +566,18 @@ fn prepare(spec: &ContainerSpec, log: &File) -> Res<()> {
         || "RLIMIT_NOFILE".into(),
     )?;
 
+    // Un vidage mémoire écrirait les secrets de l'application sur l'hôte.
+    ctx(
+        rustix::process::setrlimit(
+            rustix::process::Resource::Core,
+            rustix::process::Rlimit {
+                current: Some(0),
+                maximum: Some(0),
+            },
+        ),
+        || "RLIMIT_CORE".into(),
+    )?;
+
     drop_privileges(spec)?;
     if spec.no_new_privs {
         ctx(rustix::thread::set_no_new_privs(true), || {
@@ -573,6 +588,41 @@ fn prepare(spec: &ContainerSpec, log: &File) -> Res<()> {
         format!("dossier de travail {}", spec.cwd)
     })?;
     Ok(())
+}
+
+/// Écrit les secrets dans un tmpfs de l'instance, puis le passe en lecture
+/// seule. Le dossier se traverse mais ne se liste pas (0711) ; chaque fichier
+/// n'est lisible que de l'utilisateur de l'application.
+fn mount_secrets(root: &Path, secrets: &[FichierSecret], uid: u32, gid: u32) -> Res<()> {
+    let dir = root.join(SECRETS_DIR.trim_start_matches('/'));
+    mkdir(&dir)?;
+    mount_fs(
+        "tmpfs",
+        &dir,
+        "tmpfs",
+        MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        Some("mode=711,size=1m"),
+    )?;
+    for s in secrets {
+        let name = Path::new(&s.chemin)
+            .strip_prefix(SECRETS_DIR)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|n| !n.is_empty() && *n != ".." && !n.contains('/'))
+            .ok_or_else(|| format!("chemin de secret refusé : {}", s.chemin))?;
+        let what = || format!("secret {}", s.chemin);
+        let mut f = ctx(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .open(dir.join(name)),
+            what,
+        )?;
+        ctx(f.write_all(&s.contenu), what)?;
+        ctx(std::os::unix::fs::fchown(&f, Some(uid), Some(gid)), what)?;
+    }
+    remount_ro(&dir)
 }
 
 fn allowed_caps(spec: &ContainerSpec) -> Res<CapabilitySet> {

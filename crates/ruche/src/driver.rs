@@ -287,6 +287,7 @@ impl RuntimeDriver {
         id: &str,
         spec: &ServiceSpec,
         env: &[(String, String)],
+        files: &[(String, String)],
         epoch: Option<u64>,
     ) -> Result<(), String> {
         let ns = &spec.namespace;
@@ -365,6 +366,7 @@ impl RuntimeDriver {
             hostname: spec.name.to_string(),
             image: &layers.config,
             env: env.to_vec(),
+            files: files.to_vec(),
             cpu: spec.resources.cpu,
             memory: spec.resources.memory,
             volumes,
@@ -434,9 +436,10 @@ impl Driver for RuntimeDriver {
         id: &str,
         spec: &ServiceSpec,
         env: &[(String, String)],
+        files: &[(String, String)],
         epoch: Option<u64>,
     ) -> Result<(), String> {
-        let r = self.create_inner(id, spec, env, epoch).await;
+        let r = self.create_inner(id, spec, env, files, epoch).await;
         if r.is_err() {
             // Rien ne doit rester à moitié monté ; le réconciliateur réessaiera.
             let _ = self.0.rt.stop(id, Duration::from_secs(1)).await;
