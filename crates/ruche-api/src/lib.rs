@@ -6,10 +6,12 @@
 
 mod audit;
 mod client;
+mod debug;
 mod mfa;
 mod server;
 
 pub use audit::{FileTrail, Trail, TrailError};
 pub use client::{ApiClient, ClientError};
+pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use mfa::{Clock, Mfa, MfaRefusal};
 pub use server::{ApiContext, Locked, Resolver, Sealer, Validator, serve};

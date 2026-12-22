@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use assert_cmd::Command;
-use ruche_api::{ApiContext, FileTrail, Locked, Mfa, Sealer, serve};
+use ruche_api::{ApiContext, FileTrail, Locked, Mfa, NoDebugger, Sealer, TraceKeys, serve};
 use ruche_authz::{Identity, Role, RoleBinding};
 use ruche_config::{ObjectKey, SecretSource};
 use ruche_core::NamespacePath;
@@ -73,6 +73,8 @@ fn server() -> Server {
         };
         let ctx = ApiContext {
             mfa: Mfa::new(state.clone(), Arc::new(Open)),
+            keys: TraceKeys::new(state.clone(), Arc::new(Open)),
+            debugger: Arc::new(NoDebugger),
             state,
             audit,
             sealer: Arc::new(Open),

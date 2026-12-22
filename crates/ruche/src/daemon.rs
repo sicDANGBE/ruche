@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use ruche_api::{ApiContext, FileTrail, Mfa, Trail, serve};
+use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, TraceKeys, Trail, serve};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_secrets::MasterCheck;
 use ruche_state::{Options, StateNode};
@@ -178,6 +178,11 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         state: state.clone(),
         audit: trail.clone(),
         mfa: Mfa::new(state.clone(), keyring.clone()),
+        keys: TraceKeys::new(state.clone(), keyring.clone()),
+        debugger: match &subsystems {
+            Some(n) => n.debugger.clone(),
+            None => Arc::new(NoDebugger),
+        },
         sealer: keyring.clone(),
         resolve: {
             let own = nix::unistd::geteuid().as_raw();

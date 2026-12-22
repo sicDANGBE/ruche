@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 mod alloc;
 mod daemon;
+mod debug;
 mod driver;
 mod edge;
 mod keyring;

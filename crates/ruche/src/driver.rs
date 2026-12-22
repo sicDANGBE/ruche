@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ruche_api::Running;
 use ruche_config::{NamespaceSpec, Probe, ServiceSpec};
-use ruche_core::{Cpu, Memory, NamespacePath};
+use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_image::{ImageStore, Puller};
 use ruche_net::ProjectNet;
 use ruche_net::link;
-use ruche_reconcile::{Driver, RuntimeState};
+use ruche_reconcile::{Driver, RuntimeState, instance_prefix, service_prefix};
 use ruche_runtime::spec::{BindMount, ContainerConfig, VolumeMount, build_spec};
 use ruche_runtime::{InstanceStatus, Runtime, rootfs, volume};
 use ruche_state::{Command, StateNode};
@@ -61,6 +62,9 @@ pub struct NetInfo {
     pub namespace: String,
     /// Adresse.
     pub addr: Ipv4Addr,
+    /// Accord de traçage du service au lancement de cette instance.
+    #[serde(default)]
+    pub trace: bool,
 }
 
 #[derive(Debug)]
@@ -175,6 +179,20 @@ impl RuntimeDriver {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .map(|n| n.addr)
+    }
+
+    /// Instances en marche d'un service, avec leur accord de traçage.
+    pub fn running(&self, ns: &NamespacePath, service: &Name) -> Vec<Running> {
+        let prefix = service_prefix(ns, service);
+        let nets = self.0.nets.lock().unwrap_or_else(|e| e.into_inner());
+        nets.iter()
+            .filter(|(id, _)| instance_prefix(id) == Some(prefix.as_str()))
+            .filter(|(id, _)| matches!(self.0.rt.status(id), InstanceStatus::Running(_)))
+            .map(|(id, n)| Running {
+                id: id.clone(),
+                trace: n.trace,
+            })
+            .collect()
     }
 
     /// Réseaux des projets qui ont au moins une instance.
@@ -314,6 +332,7 @@ impl RuntimeDriver {
         let info = NetInfo {
             namespace: ns.to_string(),
             addr,
+            trace: spec.trace,
         };
         write_file(
             &dir.join(NET_FILE),

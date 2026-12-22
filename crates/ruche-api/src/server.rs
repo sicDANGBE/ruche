@@ -88,6 +88,10 @@ pub struct ApiContext {
     pub sealer: Arc<dyn Sealer>,
     /// Seconds facteurs.
     pub mfa: Arc<crate::mfa::Mfa>,
+    /// Clés de traçage.
+    pub keys: Arc<crate::debug::TraceKeys>,
+    /// Instances et sessions de débogage du nœud.
+    pub debugger: Arc<dyn crate::debug::Debugger>,
     /// Identification des appelants.
     pub resolve: Resolver,
     /// Contrôles dépendant de l'état.
@@ -263,6 +267,20 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
         (Method::GET, ["watch"]) => watch(ctx, who),
         (Method::GET, ["objects", kind]) => list(ctx, id, kind, &query),
+        (Method::POST, ["debug", more @ .., action]) if more.len() >= 2 => {
+            let (name, ns) = more.split_last().expect("deux éléments au moins");
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            match *action {
+                "cle" => crate::debug::key(ctx, id, &ns, &name, req).await,
+                _ => error(
+                    StatusCode::NOT_FOUND,
+                    format!("chemin inconnu `{path}`"),
+                    None,
+                ),
+            }
+        }
         (method, ["objects", kind, more @ ..]) if more.len() >= 2 => {
             let (name, ns) = more
                 .split_last()
@@ -285,7 +303,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/mfa/…",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/mfa/…, /v1/debug/…",
             ),
         ),
     }

@@ -16,6 +16,7 @@ use ruche_state::{StateNode, VolumeKey};
 use tokio::sync::watch;
 
 use crate::daemon::ServerOptions;
+use crate::debug::NodeDebugger;
 use crate::driver::{Paths, RuntimeDriver};
 use crate::edge::Edge;
 use crate::keyring::{Keyring, SecretReader};
@@ -29,6 +30,8 @@ const BRIDGE_PREFIX: &str = "rb-";
 /// Sous-systèmes en marche.
 #[derive(Debug)]
 pub struct Node {
+    /// Débogage des instances.
+    pub debugger: Arc<NodeDebugger>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -224,6 +227,7 @@ pub async fn start(
     let endpoints = rec.endpoints();
     let upstream = upstream_dns();
     let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge)?;
+    let debugger = Arc::new(NodeDebugger(driver.clone()));
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
@@ -261,5 +265,8 @@ pub async fn start(
             edge.sync_egress(&gws).await;
         }
     });
-    Ok(Node { tasks: vec![task] })
+    Ok(Node {
+        debugger,
+        tasks: vec![task],
+    })
 }

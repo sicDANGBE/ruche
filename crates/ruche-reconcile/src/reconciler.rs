@@ -169,6 +169,12 @@ pub fn config_hash(
 }
 
 /// Décompose `{préfixe}-{config}-{n}`.
+/// Préfixe de service d'un identifiant d'instance, comparable à
+/// [`service_prefix`].
+pub fn instance_prefix(id: &str) -> Option<&str> {
+    parse_id(id).map(|(prefix, _, _)| prefix)
+}
+
 fn parse_id(id: &str) -> Option<(&str, &str, u64)> {
     let (rest, n) = id.rsplit_once('-')?;
     let (prefix, config) = rest.rsplit_once('-')?;
