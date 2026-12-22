@@ -18,4 +18,4 @@ pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use inspect::SignalError;
 pub use mfa::{Clock, Mfa, MfaRefusal};
 pub use server::{ApiContext, Locked, Resolver, Sealer, Validator, serve};
-pub use session::{Live, OpenError, SessionSpec, Sessions, Tools};
+pub use session::{Live, Net, OpenError, SessionSpec, Sessions, Tools};

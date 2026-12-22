@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, UNIX_EPOCH};
 
 use common::*;
-use ruche_api::{ApiClient, Running, SessionStream};
+use ruche_api::{ApiClient, Net, Running, SessionStream};
 use ruche_authz::{Grant, Identity, Right};
 use ruche_debug::trame::{Decodeur, Trame, encode};
 use serde_json::{Value, json};
@@ -232,6 +232,43 @@ async fn malformed_request_refused() {
     // Sans `Upgrade`, pas de session.
     let (st, v) = call(&s.alice, "POST", SESSION, json!({})).await;
     assert_eq!((st, v["code"].as_str()), (400, Some("R1004")), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn package_egress_requires_twin() {
+    let s = setup().await;
+    let code = |r: (u16, Value)| (r.0, r.1["code"].as_str().unwrap_or("").to_owned());
+    let bad = |c: &str| (400, c.to_owned());
+    let ask = |net: &str| json!({ "net": net, "sortie_paquets": true });
+    assert_eq!(code(s.refused(ask("partage")).await), bad("R1007"));
+    // Aucun dépôt dans la policy : rien à ouvrir.
+    assert_eq!(code(s.refused(ask("jumeau")).await), bad("R1007"));
+    let policy = policy() + "depots = [\"depot.example.net\"]\n";
+    assert_eq!(apply(&s.root, "p.toml", &policy).await.0, 200);
+    drop(s.open(ask("jumeau")).await);
+    drop(s.open(json!({ "net": "jumeau" })).await);
+    drop(s.open(json!({})).await);
+    let nets: Vec<_> = s
+        .env
+        .debugger
+        .1
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.net)
+        .collect();
+    let twin = |packages| Net::Jumeau { packages };
+    assert_eq!(nets, [twin(true), twin(false), Net::Partage]);
+    let logged: Vec<Value> = s
+        .log("debug-ouverture")
+        .iter()
+        .filter(|e| e["outcome"] == "ok")
+        .map(|e| e["details"]["net"].clone())
+        .collect();
+    assert_eq!(
+        logged,
+        ["jumeau, sortie vers les dépôts", "jumeau", "partage"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

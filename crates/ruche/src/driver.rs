@@ -68,6 +68,19 @@ pub struct NetInfo {
     pub trace: bool,
 }
 
+/// Réseau d'une session jumelle.
+#[derive(Debug, Clone)]
+pub struct Twin {
+    /// Projet.
+    pub namespace: NamespacePath,
+    /// Adresse.
+    pub addr: Ipv4Addr,
+    /// Passerelle du projet.
+    pub gateway: Ipv4Addr,
+    /// Sortie vers les dépôts de paquets.
+    pub packages: bool,
+}
+
 /// Une instance en marche, vue par une session de débogage.
 #[derive(Debug)]
 pub struct DebugTarget {
@@ -94,6 +107,8 @@ struct Inner {
     nets: Mutex<BTreeMap<String, NetInfo>>,
     /// Instances arrêtées par nous (cgroup retiré : `Exited` sûr).
     stopped: Mutex<BTreeSet<String>>,
+    /// Sessions de débogage en réseau jumeau.
+    twins: Mutex<BTreeMap<String, Twin>>,
     /// Fins d'instance déjà journalisées.
     reported: Mutex<BTreeSet<String>>,
 }
@@ -176,6 +191,7 @@ impl RuntimeDriver {
             alloc: tokio::sync::Mutex::new(alloc),
             nets: Mutex::new(nets),
             stopped: Mutex::new(BTreeSet::new()),
+            twins: Mutex::new(BTreeMap::new()),
             reported: Mutex::new(BTreeSet::new()),
         })))
     }
@@ -302,14 +318,58 @@ impl RuntimeDriver {
         Ok(range)
     }
 
-    /// Rend la plage d'une session, ou de toutes.
-    pub async fn release_session(&self, session: Option<&str>) {
+    /// Donne à une session son propre réseau dans le projet.
+    pub async fn twin(
+        &self,
+        ns: &NamespacePath,
+        session: &str,
+        packages: bool,
+    ) -> Result<(PathBuf, Twin), String> {
+        let (net, addr) = {
+            let mut alloc = self.0.alloc.lock().await;
+            let r = alloc.session_addr(ns, session).map_err(net_err)?;
+            self.save_alloc(&alloc).await?;
+            r
+        };
+        let twin = Twin {
+            namespace: ns.clone(),
+            addr,
+            gateway: net.gateway,
+            packages,
+        };
+        let path = link::netns_path(&self.0.paths.netns, session);
+        let (p, s) = (path.clone(), session.to_owned());
+        tokio::task::spawn_blocking(move || {
+            link::create_netns(&p)?;
+            link::ensure_bridge(&net)?;
+            link::attach(&s, &p, &net, addr)
+        })
+        .await
+        .map_err(|e| err("R0901", e))?
+        .map_err(net_err)?;
+        self.twins().insert(session.to_owned(), twin.clone());
+        Ok((path, twin))
+    }
+
+    fn twins(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Twin>> {
+        self.0.twins.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Rend tout ce qu'une session finie tenait : réseau jumeau, adresse, uid.
+    pub async fn release_session(&self, session: &str) {
+        self.twins().remove(session);
+        let netns = link::netns_path(&self.0.paths.netns, session);
+        for r in [
+            link::delete_link(&link::host_veth(session)),
+            link::delete_netns(&netns),
+        ] {
+            if let Err(e) = r {
+                eprintln!("ruche : session {session} : {}", net_err(e));
+            }
+        }
         let mut alloc = self.0.alloc.lock().await;
         let before = alloc.clone();
-        match session {
-            Some(s) => alloc.release_session(s),
-            None => alloc.release_sessions(),
-        }
+        alloc.release_session(session);
         if *alloc != before
             && let Err(e) = self.save_alloc(&alloc).await
         {
@@ -317,7 +377,15 @@ impl RuntimeDriver {
         }
     }
 
-    /// Réseaux des projets qui ont au moins une instance.
+    /// Rend ce que tenaient les sessions d'un démon précédent.
+    pub async fn release_old_sessions(&self) {
+        let old = self.0.alloc.lock().await.sessions();
+        for s in old {
+            self.release_session(&s).await;
+        }
+    }
+
+    /// Réseaux des projets qui ont au moins une instance ou une session jumelle.
     pub async fn projects(&self) -> Vec<(NamespacePath, ProjectNet)> {
         let namespaces: BTreeSet<String> = self
             .0
@@ -326,6 +394,7 @@ impl RuntimeDriver {
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|n| n.namespace.clone())
+            .chain(self.twins().values().map(|t| t.namespace.to_string()))
             .collect();
         let alloc = self.0.alloc.lock().await;
         namespaces
@@ -353,11 +422,18 @@ impl RuntimeDriver {
                 ))
             })
             .collect();
+        let twins: Vec<(NamespacePath, Ipv4Addr)> = self
+            .twins()
+            .values()
+            .filter(|t| t.packages)
+            .map(|t| (t.namespace.clone(), t.addr))
+            .collect();
         let addr = |id: &str| self.addr(id);
         let live = crate::routes::Live {
             endpoints,
             addr: &addr,
             subnets: &subnets,
+            twins: &twins,
         };
         let mut alloc = self.0.alloc.lock().await;
         let before = alloc.ports.clone();

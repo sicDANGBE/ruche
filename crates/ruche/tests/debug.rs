@@ -269,3 +269,97 @@ async fn env_ps_and_quit() {
         "ni le programme ni l'init ne sont morts"
     );
 }
+
+/// Répertoire réseau de l'hôte : interfaces, namespaces et adresses attribuées.
+fn network(s: &Site) -> (Vec<String>, Vec<String>) {
+    let list = |p: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(p)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    (
+        list(Path::new("/sys/class/net")),
+        list(&s.data.join("netns")),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn twin_network() {
+    let s = site().await;
+    // Un autre projet, avec un service en marche.
+    let web = std::fs::read_to_string(s._fs.mnt.path().join("objs/g.toml")).unwrap();
+    let web = web
+        .replace("\"web\"", "\"voisin\"")
+        .replace("maison/site", "maison/autre")
+        .replace("TOKEN = { secret = \"jeton\" }\n", "")
+        .replace("[secrets]\ndb = \"/run/secrets/db\"\n", "");
+    let policy = std::fs::read_to_string(s._fs.mnt.path().join("objs/c.toml")).unwrap();
+    let files = [
+        ("a.toml", toml("namespace", "maison", "autre", "")),
+        ("b.toml", web),
+        ("c.toml", policy + "depots = [\"depot.invalid\"]\n"),
+    ];
+    apply(&s.d.socket, &s._fs.mnt.path().join("objs2"), &files);
+    let addr = |name: &str| {
+        let all = instances(&s.data);
+        all.iter()
+            .find(|(id, _)| id.contains(name))
+            .map(|(_, a)| *a)
+    };
+    let start = Instant::now();
+    let other = loop {
+        match addr("voisin") {
+            Some(a) if get(a, "/").is_some() => break a,
+            _ => assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{}",
+                log_of(&s.data)
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let app = addr("web").unwrap();
+    let gw = std::net::Ipv4Addr::from(u32::from(app) & 0xffff_ff00 | 1);
+    let before = network(&s);
+
+    let lines = format!(
+        "ip {gw}\nenv HTTPS_PROXY\nfetch web 8080 /\nget 8080 /\nfetch {other} 8080 /\nsleep 2\ntunnel {gw}:3128 depot.invalid:443\ntunnel {gw}:3128 ailleurs.invalid:443\nquit\n"
+    );
+    let (code, out, err) = s.script(&["--net", "jumeau", "--sortie-paquets"], &lines);
+    println!("--- {code:?}\n{out}\n--- {err}");
+    let ends: Vec<&str> = out
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("[fin "))
+        .collect();
+    assert_eq!(
+        ends[..3],
+        ["0]", "0]", "0]"],
+        "ip, variable, base du projet"
+    );
+    assert_ne!(ends[3], "0]", "l'application n'écoute pas sur ce localhost");
+    assert_ne!(ends[4], "0]", "autre projet injoignable");
+    let ip = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ip 10.88."))
+        .unwrap();
+    assert_ne!(format!("10.88.{ip}"), app.to_string());
+    assert!(out.contains(&format!("http://{gw}:3128")));
+    // Permis (le nom n'existe pas : 502), puis refusé.
+    let tunnels: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("tunnel HTTP"))
+        .collect();
+    assert!(tunnels[0].contains("502"), "{tunnels:?}");
+    assert!(tunnels[1].contains("403"), "{tunnels:?}");
+
+    // Rien ne reste, et l'application n'a jamais eu cette sortie.
+    s.clean();
+    assert_eq!(network(&s), before);
+    let (_, out, _) = s.script(&[], &format!("tunnel {gw}:3128 depot.invalid:443\nquit\n"));
+    assert!(out.contains("403"), "{out}");
+}

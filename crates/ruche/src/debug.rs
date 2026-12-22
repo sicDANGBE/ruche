@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use ruche_api::{Debugger, Live, OpenError, Running, SessionSpec, SignalError};
+use ruche_api::{Debugger, Live, Net, OpenError, Running, SessionSpec, SignalError};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_debug::ps::Proc;
 use ruche_debug::trame::Trame;
+use ruche_proxy::egress::EGRESS_PORT;
 use ruche_reconcile::{SecretError, Secrets};
 use ruche_runtime::debug::{Console, DebugRuntime, EndReason, Terminal};
 use ruche_runtime::spec::{ContainerConfig, SECRETS_DIR};
@@ -62,7 +63,7 @@ impl NodeDebugger {
         for s in rt.prepare().await.map_err(text)? {
             eprintln!("ruche : session de débogage {s} d'un démon précédent effacée");
         }
-        driver.release_session(None).await;
+        driver.release_old_sessions().await;
         Ok(Arc::new(NodeDebugger {
             driver,
             secrets,
@@ -85,8 +86,26 @@ impl NodeDebugger {
             env.push(("TERM".into(), "xterm".into()));
         }
         let (image, layers) = self.driver.debug_tools(ns, &s.tools).await?;
-        let target = self.driver.debug_target(&s.instance)?;
+        let mut target = self.driver.debug_target(&s.instance)?;
         let range = self.driver.session_range(&s.id).await?;
+        if let Net::Jumeau { packages } = s.net {
+            let (netns, twin) = self.driver.twin(ns, &s.id, packages).await?;
+            target.netns = netns;
+            // Le proxy ne prend que des tunnels : les adresses `http://` et
+            // les services du projet n'y passent pas.
+            let proxy = format!("http://{}:{EGRESS_PORT}", twin.gateway);
+            let direct = "localhost,127.0.0.1,.internal".to_owned();
+            for (k, v) in [
+                ("HTTPS_PROXY", &proxy),
+                ("https_proxy", &proxy),
+                ("NO_PROXY", &direct),
+                ("no_proxy", &direct),
+            ] {
+                if !env.iter().any(|(n, _)| n == k) {
+                    env.push((k.into(), v.clone()));
+                }
+            }
+        }
         // La garde ne sert que si le démon n'a pas fermé lui-même.
         let (rt, id, ttl) = (self.rt.clone(), s.id.clone(), s.ttl + GUARD);
         let hostname = format!("debug-{}", s.service.name);
@@ -120,7 +139,7 @@ impl NodeDebugger {
         if let Err(e) = self.rt.close(id).await {
             eprintln!("ruche : fermeture de {id} : {}", text(e));
         }
-        self.driver.release_session(Some(id)).await;
+        self.driver.release_session(id).await;
     }
 
     /// Relaie le terminal jusqu'à la fin, nettoie, puis annonce la clôture.

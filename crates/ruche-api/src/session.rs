@@ -46,6 +46,28 @@ pub struct Tools {
     pub anywhere: bool,
 }
 
+/// Réseau d'une session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Net {
+    /// Celui de l'instance.
+    Partage,
+    /// Un autre, dans le même projet et avec les mêmes règles.
+    Jumeau {
+        /// Avec une sortie vers les dépôts de paquets de la policy.
+        packages: bool,
+    },
+}
+
+impl std::fmt::Display for Net {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Net::Partage => "partage",
+            Net::Jumeau { packages: false } => "jumeau",
+            Net::Jumeau { packages: true } => "jumeau, sortie vers les dépôts",
+        })
+    }
+}
+
 /// Session à ouvrir, droits et limites déjà contrôlés.
 #[derive(Clone)]
 pub struct SessionSpec {
@@ -61,6 +83,8 @@ pub struct SessionSpec {
     pub env: Vec<(String, String)>,
     /// Secrets de débogage du namespace du service.
     pub secrets: Vec<Name>,
+    /// Réseau.
+    pub net: Net,
     /// Durée de vie.
     pub ttl: Duration,
 }
@@ -74,6 +98,7 @@ impl std::fmt::Debug for SessionSpec {
             .field("tools", &self.tools)
             .field("env", &env)
             .field("secrets", &self.secrets)
+            .field("net", &self.net)
             .field("ttl", &self.ttl)
             .finish_non_exhaustive()
     }
@@ -152,6 +177,16 @@ struct Ask {
     instance: Option<String>,
     env: BTreeMap<String, String>,
     secrets: Vec<Name>,
+    net: AskNet,
+    sortie_paquets: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AskNet {
+    #[default]
+    Partage,
+    Jumeau,
 }
 
 fn malformed(msg: impl Into<String>, help: Option<&str>) -> Refusal {
@@ -175,6 +210,23 @@ impl Ask {
             }
         }
         Ok(ask)
+    }
+
+    fn net(&self, policy: &DebugPolicy) -> Result<Net, Refusal> {
+        let refused =
+            |msg: &str, help: &str| refuse(StatusCode::BAD_REQUEST, "R1007", msg, Some(help));
+        match (&self.net, self.sortie_paquets) {
+            (AskNet::Partage, false) => Ok(Net::Partage),
+            (AskNet::Partage, true) => Err(refused(
+                "la sortie vers les dépôts demande un réseau jumeau",
+                "ajoutez `--net jumeau` : sur le réseau partagé, l'application en profiterait aussi",
+            )),
+            (AskNet::Jumeau, true) if policy.repositories.is_empty() => Err(refused(
+                "la policy ne permet aucun dépôt de paquets",
+                "ajoutez à sa section `[debug]` : `depots = [\"dl-cdn.alpinelinux.org\"]`",
+            )),
+            (AskNet::Jumeau, packages) => Ok(Net::Jumeau { packages }),
+        }
     }
 
     fn ttl(&self) -> Result<Duration, Refusal> {
@@ -326,7 +378,9 @@ fn prepare(
     let ask = Ask::read(body)?;
     let ttl = ask.ttl()?;
     let svc = service(ctx, ns, name)?;
-    let tools = tools(debug_policy(ctx), &ask.outils)?;
+    let policy = debug_policy(ctx);
+    let net = ask.net(&policy)?;
+    let tools = tools(policy, &ask.outils)?;
     debug_secrets(ctx, ns, &ask.secrets)?;
     let instance = pick(ctx, &svc, ask.instance.as_deref())?;
     let slot = ctx.sessions.reserve()?;
@@ -337,6 +391,7 @@ fn prepare(
         tools,
         env: ask.env.into_iter().collect(),
         secrets: ask.secrets,
+        net,
         ttl,
     };
     Ok((slot, spec))
@@ -351,6 +406,7 @@ fn opening(s: &SessionSpec) -> Value {
         "outils": tools,
         "env": env,
         "secrets": s.secrets,
+        "net": s.net.to_string(),
         "ttl": s.ttl.as_secs(),
     })
 }

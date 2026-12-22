@@ -236,6 +236,8 @@ pub struct Live<'a> {
     pub addr: &'a (dyn Fn(&str) -> Option<Ipv4Addr> + Sync),
     /// Sous-réseaux des projets.
     pub subnets: &'a [(NamespacePath, Cidr)],
+    /// Sessions jumelles qui ont la sortie vers les dépôts de paquets.
+    pub twins: &'a [(NamespacePath, Ipv4Addr)],
 }
 
 fn upstreams(live: &Live<'_>, ns: &NamespacePath, service: &str, port: u16) -> Vec<SocketAddr> {
@@ -318,17 +320,36 @@ pub fn table(store: &Store, live: &Live<'_>, ports: &mut PortRange) -> (RouteTab
             }
         }
     }
+    let rules = |ns: &NamespacePath| -> Vec<EgressRule> {
+        envols(store, ns)
+            .into_iter()
+            .map(|e| EgressRule {
+                domains: e.domains,
+                ports: e.ports,
+            })
+            .collect()
+    };
+    // Avant les projets : la première règle qui contient la source l'emporte.
+    for (ns, addr) in live.twins {
+        let Ok(subnet) = format!("{addr}/32").parse() else {
+            continue;
+        };
+        let mut rules = rules(ns);
+        rules.push(EgressRule {
+            domains: policy.debug.repositories.clone(),
+            ports: vec![80, 443],
+        });
+        t.egress.push(EgressNamespace {
+            namespace: ns.to_string(),
+            subnet,
+            rules,
+        });
+    }
     for (ns, subnet) in live.subnets {
         t.egress.push(EgressNamespace {
             namespace: ns.to_string(),
             subnet: *subnet,
-            rules: envols(store, ns)
-                .into_iter()
-                .map(|e| EgressRule {
-                    domains: e.domains,
-                    ports: e.ports,
-                })
-                .collect(),
+            rules: rules(ns),
         });
     }
     (t, log)
@@ -463,6 +484,30 @@ mod tests {
     }
 
     #[test]
+    fn twin_rule_matched_before_project_rule() {
+        let envol = "api = \"ruche/v1\"\nkind = \"envol\"\nname = \"api\"\nnamespace = \"maison/site\"\n[vers]\ndomaines = [\"api.example.org\"]\n";
+        let policy = format!("{POLICY}[debug]\ndepots = [\"depot.example.net\"]\n");
+        let s = store(&[NS, SITE, &policy, envol]);
+        let ns: NamespacePath = "maison/site".parse().unwrap();
+        let live = Live {
+            endpoints: &BTreeMap::new(),
+            addr: &|_| None,
+            subnets: &[(ns.clone(), "10.88.1.0/24".parse().unwrap())],
+            twins: &[(ns, "10.88.1.9".parse().unwrap())],
+        };
+        let (t, _) = table(&s, &live, &mut PortRange::default());
+        let ok = |ip: &str, host: &str, port: u16| {
+            t.egress_allowed(ip.parse().unwrap(), host, port).is_ok()
+        };
+        for port in [80, 443] {
+            assert!(ok("10.88.1.9", "depot.example.net", port));
+            assert!(!ok("10.88.1.2", "depot.example.net", port), "application");
+        }
+        assert!(ok("10.88.1.9", "api.example.org", 443), "mêmes envols");
+        assert!(!ok("10.88.1.9", "autre.example.net", 443));
+    }
+
+    #[test]
     fn table_routes_ready_instances_and_assigns_tls_ports() {
         let s = store(&[
             NS,
@@ -485,6 +530,7 @@ mod tests {
             endpoints: &eps,
             addr: &addr,
             subnets: &subnets,
+            twins: &[],
         };
         let mut ports = PortRange::default();
         let (t, log) = table(&s, &live, &mut ports);

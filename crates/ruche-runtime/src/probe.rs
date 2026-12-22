@@ -61,6 +61,17 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         }
         ["shell"] => shell(),
         ["get", port, path] => get(port, path),
+        ["fetch", host, port, path] => fetch(host, port, path),
+        ["ip", vers] => match std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| s.connect((*vers, 53)).and_then(|()| s.local_addr()))
+        {
+            Ok(a) => {
+                println!("ip {}", a.ip());
+                ExitCode::SUCCESS
+            }
+            Err(e) => code(e),
+        },
+        ["tunnel", proxy, cible] => tunnel(proxy, cible),
         ["pids"] => {
             let pids: Vec<String> = std::fs::read_dir("/proc")
                 .into_iter()
@@ -118,7 +129,7 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | pids | kill PID | env NOM | caps | ptrace PID | taille | exec CHEMIN"
+                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | fetch HÔTE PORT CHEMIN | ip VERS | tunnel PROXY CIBLE | pids | kill PID | env NOM | caps | ptrace PID | taille | exec CHEMIN"
             );
             ExitCode::from(2)
         }
@@ -197,16 +208,38 @@ fn on_quit() {
     let _ = unsafe { sigaction(Signal::SIGQUIT, &a) };
 }
 
+/// Demande un tunnel au proxy de sortie ; affiche sa réponse.
+fn tunnel(proxy: &str, target: &str) -> ExitCode {
+    use std::io::{BufRead, BufReader, Write};
+    let proxy = proxy.trim_start_matches("http://");
+    let r = std::net::TcpStream::connect(proxy).and_then(|mut s| {
+        write!(s, "CONNECT {target} HTTP/1.1\r\n\r\n")?;
+        let mut l = String::new();
+        BufReader::new(s).read_line(&mut l)?;
+        Ok(l)
+    });
+    match r {
+        Ok(l) => {
+            println!("tunnel {}", l.trim());
+            ExitCode::SUCCESS
+        }
+        Err(e) => code(e),
+    }
+}
+
 /// Requête HTTP vers `127.0.0.1:port` ; affiche le corps.
 fn get(port: &str, path: &str) -> ExitCode {
+    fetch("127.0.0.1", port, path)
+}
+
+fn fetch(host: &str, port: &str, path: &str) -> ExitCode {
     use std::io::{Read, Write};
-    let r =
-        std::net::TcpStream::connect(("127.0.0.1", port.parse().unwrap_or(0))).and_then(|mut s| {
-            write!(s, "GET {path} HTTP/1.0\r\n\r\n")?;
-            let mut b = String::new();
-            s.read_to_string(&mut b)?;
-            Ok(b)
-        });
+    let r = std::net::TcpStream::connect((host, port.parse().unwrap_or(0))).and_then(|mut s| {
+        write!(s, "GET {path} HTTP/1.0\r\n\r\n")?;
+        let mut b = String::new();
+        s.read_to_string(&mut b)?;
+        Ok(b)
+    });
     match r {
         Ok(b) => {
             println!("{}", b.split_once("\r\n\r\n").map_or("", |x| x.1));

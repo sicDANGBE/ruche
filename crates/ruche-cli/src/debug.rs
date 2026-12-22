@@ -90,6 +90,21 @@ pub struct DebugArgs {
     /// Secret de débogage (`usage = "debug"`), monté dans `/run/secrets`. Répétable.
     #[arg(long = "secret", value_name = "NOM")]
     pub secrets: Vec<String>,
+    /// Réseau : celui de l'instance, ou un jumeau (autre adresse, mêmes règles).
+    #[arg(long, value_enum, default_value_t = Reseau::Partage)]
+    pub net: Reseau,
+    /// Ouvre au seul réseau jumeau la sortie vers les dépôts de paquets de la policy.
+    #[arg(long)]
+    pub sortie_paquets: bool,
+}
+
+/// Réseau d'une session.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum Reseau {
+    /// Celui de l'instance.
+    Partage,
+    /// Une autre adresse du même projet.
+    Jumeau,
 }
 
 fn variable(s: &str) -> Result<(String, String), String> {
@@ -243,6 +258,10 @@ fn printable(s: &str) -> String {
 async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {
     let env: Map<String, Value> = a.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
     let mut body = json!({ "outils": a.outils, "env": env, "secrets": a.secrets });
+    if matches!(a.net, Reseau::Jumeau) {
+        body["net"] = json!("jumeau");
+    }
+    body["sortie_paquets"] = json!(a.sortie_paquets);
     for (k, v) in [("ttl", &a.ttl), ("instance", &a.instance)] {
         if let Some(v) = v {
             body[k] = json!(v);

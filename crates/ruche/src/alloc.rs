@@ -2,9 +2,10 @@
 //! projets. Gardées dans l'état (blob) pour survivre aux redémarrages.
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 
 use ruche_core::NamespacePath;
-use ruche_net::{Ipam, PortRange};
+use ruche_net::{Ipam, NetError, PortRange, ProjectNet};
 use ruche_runtime::spec::UidRange;
 use ruche_state::Store;
 use serde::{Deserialize, Serialize};
@@ -53,14 +54,29 @@ impl Alloc {
         self.slot(format!("{SESSION}{session}"))
     }
 
-    /// Rend la plage d'une session.
-    pub fn release_session(&mut self, session: &str) {
-        self.slots.remove(&format!("{SESSION}{session}"));
+    /// Adresse propre à une session en réseau jumeau, dans le projet `ns`.
+    pub fn session_addr(
+        &mut self,
+        ns: &NamespacePath,
+        session: &str,
+    ) -> Result<(ProjectNet, Ipv4Addr), NetError> {
+        let net = self.ipam.project(ns)?;
+        let addr = self.ipam.instance(ns, &format!("{SESSION}{session}"))?;
+        Ok((net, addr))
     }
 
-    /// Rend les plages des sessions d'un démon précédent.
-    pub fn release_sessions(&mut self) {
-        self.slots.retain(|k, _| !k.starts_with(SESSION));
+    /// Rend la plage et l'adresse d'une session.
+    pub fn release_session(&mut self, session: &str) {
+        let key = format!("{SESSION}{session}");
+        self.slots.remove(&key);
+        self.ipam.release_where(|id| id == key);
+    }
+
+    /// Sessions qui tiennent encore une plage.
+    pub fn sessions(&self) -> Vec<String> {
+        let keys = self.slots.keys();
+        keys.filter_map(|k| k.strip_prefix(SESSION).map(str::to_owned))
+            .collect()
     }
 
     fn slot(&mut self, key: String) -> UidRange {
@@ -104,9 +120,22 @@ mod tests {
         assert_ne!(a.session_range("s2"), s, "une par session");
         a.release_session("s1");
         assert_eq!(a.session_range("s3"), s, "rendue puis reprise");
-        a.release_sessions();
+        assert_eq!(a.sessions(), ["s2", "s3"]);
         assert_eq!(a.uid_range(&ns("debug/s1")), app, "application intacte");
-        assert_eq!(a.session_range("s4"), s);
+    }
+
+    #[test]
+    fn twin_address_is_its_own_and_returned() {
+        let mut a = Alloc::default();
+        let p = ns("maison/site");
+        let app = a.ipam.instance(&p, "web-1").unwrap();
+        let (net, twin) = a.session_addr(&p, "s1").unwrap();
+        assert_ne!(twin, app);
+        assert_eq!(net, a.ipam.project(&p).unwrap());
+        assert_eq!(a.session_addr(&p, "s1").unwrap().1, twin);
+        a.release_session("s1");
+        assert_eq!(a.session_addr(&p, "s2").unwrap().1, twin, "reprise");
+        assert_eq!(a.ipam.instance(&p, "web-1").unwrap(), app);
     }
 
     #[test]
