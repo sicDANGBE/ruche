@@ -225,6 +225,19 @@ pub struct ContainerSpec {
     /// Session de débogage : terminal remis au démon.
     #[serde(default)]
     pub tty: bool,
+    /// Session de traçage : conteneur dont elle rejoint les espaces
+    /// d'utilisateurs et de processus. Absent : espaces neufs.
+    #[serde(default)]
+    pub join: Option<Join>,
+}
+
+/// Conteneur à rejoindre.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Join {
+    /// Pid hôte de son init.
+    pub pid: u32,
+    /// Son cgroup : preuve que ce pid est encore le sien.
+    pub cgroup: PathBuf,
 }
 
 impl ContainerSpec {
@@ -322,6 +335,7 @@ pub fn build_spec(
         pids_max: PIDS_MAX,
         nofile: NOFILE,
         tty: false,
+        join: None,
     };
     let fichiers = cfg
         .files

@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::RuntimeError;
 use crate::cgroup::Cgroup;
 use crate::container::{EXIT_FILE, PID_FILE, SPEC_FILE};
-use crate::spec::{Confidentiel, ContainerSpec};
+use crate::spec::{Confidentiel, ContainerSpec, Join};
 
 /// État observé d'une instance. Jamais déduit : lu dans le cgroup et dans
 /// le fichier de sortie écrit par l'init du conteneur.
@@ -287,6 +287,22 @@ impl Runtime {
         }
     }
 
+    /// De quoi rejoindre une instance en marche.
+    pub fn join(&self, id: &str) -> Option<Join> {
+        let InstanceStatus::Running(pid) = self.status(id) else {
+            return None;
+        };
+        Some(Join {
+            pid,
+            cgroup: self.cgroup(id).dir().to_path_buf(),
+        })
+    }
+
+    /// Code écrit par l'init à la fin de son programme.
+    pub(crate) fn exit_code(&self, id: &str) -> Option<i32> {
+        read_exit(&self.instance_dir(id))
+    }
+
     /// Pids hôte des processus d'une instance, et rien d'autre.
     pub fn pids(&self, id: &str) -> Vec<u32> {
         self.cgroup(id).procs().unwrap_or_default()
@@ -393,7 +409,7 @@ async fn wait_empty(cg: &Cgroup, timeout: Duration) -> bool {
 }
 
 /// Ramasse l'init d'un conteneur fini, adopté par le démon (« subreaper »).
-/// Seulement si c'est bien un zombie pid 1 d'un autre espace de pid : jamais
+/// Seulement si c'est bien un zombie d'un autre espace de pid : jamais
 /// un processus lancé par tokio (dont tokio attend lui-même la fin), même si
 /// son pid a été réutilisé.
 fn reap_adopted_init(pid: u32) {
@@ -410,7 +426,8 @@ fn reap_adopted_init(pid: u32) {
     let zombie = field("State:").first() == Some(&"Z");
     let ours = field("PPid:").first() == Some(&std::process::id().to_string().as_str());
     let nspid = field("NSpid:");
-    let container_init = nspid.len() >= 2 && nspid.last() == Some(&"1");
+    // Une session de traçage n'est pas pid 1 : elle a rejoint un autre espace.
+    let container_init = nspid.len() >= 2;
     if zombie && ours && container_init {
         let _ = nix::sys::wait::waitpid(
             nix::unistd::Pid::from_raw(pid as i32),

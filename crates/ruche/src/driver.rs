@@ -16,7 +16,9 @@ use ruche_image::{ImageConfig, ImageStore, Puller};
 use ruche_net::ProjectNet;
 use ruche_net::link;
 use ruche_reconcile::{Driver, RuntimeState, instance_prefix, service_prefix};
-use ruche_runtime::spec::{BindMount, ContainerConfig, UidRange, VolumeMount, build_spec};
+use ruche_runtime::spec::{
+    BindMount, Confidentiel, ContainerConfig, ContainerSpec, UidRange, VolumeMount, build_spec,
+};
 use ruche_runtime::{InstanceStatus, Runtime, rootfs, volume};
 use ruche_state::{Command, StateNode};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,8 @@ use crate::keyring::Keyring;
 const NET_FILE: &str = "net.json";
 /// Délai d'une sonde.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Volumes des copies, sous celui des volumes : `_` n'ouvre aucun namespace.
+const COPIES: &str = "_copies";
 /// Étiquette de dérivation de la clé des volumes d'un namespace.
 const VOLUME_LABEL: &str = "volumes";
 
@@ -92,6 +96,21 @@ pub struct DebugTarget {
     pub netns: PathBuf,
     /// Résolution de noms, à partager.
     pub etc: Vec<BindMount>,
+}
+
+/// De quoi assembler une instance.
+struct Build<'a> {
+    id: &'a str,
+    dir: &'a Path,
+    spec: &'a ServiceSpec,
+    layers: ruche_image::RootfsLayers,
+    range: UidRange,
+    volumes: Vec<VolumeMount>,
+    netns: &'a Path,
+    addr: Ipv4Addr,
+    gateway: Ipv4Addr,
+    env: &'a [(String, String)],
+    files: &'a [(String, String)],
 }
 
 #[derive(Debug)]
@@ -261,8 +280,14 @@ impl RuntimeDriver {
             .spec(id)
             .ok_or_else(|| err("R1003", format!("instance `{id}` illisible")))?;
         let dir = self.0.paths.instances.join(id);
+        let netns = link::netns_path(&self.0.paths.netns, id);
+        Ok(self.target_of(spec, &dir, netns))
+    }
+
+    /// Ce qu'une session voit d'un conteneur : sa racine et ses volumes.
+    pub fn target_of(&self, spec: ContainerSpec, dir: &Path, netns: PathBuf) -> DebugTarget {
         let mounts = spec.mounts.into_iter();
-        Ok(DebugTarget {
+        DebugTarget {
             rootfs: spec.rootfs,
             // Les volumes, et rien d'autre : jamais `/run/secrets`.
             volumes: mounts
@@ -272,7 +297,7 @@ impl RuntimeDriver {
                     target: m.target,
                 })
                 .collect(),
-            netns: link::netns_path(&self.0.paths.netns, id),
+            netns,
             etc: ["resolv.conf", "hosts"]
                 .into_iter()
                 .map(|f| BindMount {
@@ -282,7 +307,7 @@ impl RuntimeDriver {
                     noexec: true,
                 })
                 .collect(),
-        })
+        }
     }
 
     /// Tire les images d'outils. Réglages de la première, couches de toutes,
@@ -355,8 +380,17 @@ impl RuntimeDriver {
         self.0.twins.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Rend tout ce qu'une session finie tenait : réseau jumeau, adresse, uid.
+    /// Rend tout ce qu'une session finie tenait : volumes de sa copie, réseau
+    /// jumeau, adresse, uid.
     pub async fn release_session(&self, session: &str) {
+        let copies = self.0.paths.volumes.join(COPIES).join(session);
+        let gone = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&copies) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("ruche : {} : {e}", copies.display());
+            }
+            _ => {}
+        });
+        let _ = gone.await;
         self.twins().remove(session);
         let netns = link::netns_path(&self.0.paths.netns, session);
         for r in [
@@ -461,6 +495,8 @@ impl RuntimeDriver {
     async fn volumes(
         &self,
         spec: &ServiceSpec,
+        root: PathBuf,
+        owner: String,
         range: UidRange,
         epoch: Option<u64>,
     ) -> Result<Vec<VolumeMount>, String> {
@@ -473,8 +509,6 @@ impl RuntimeDriver {
             .volume_key(&spec.namespace, VOLUME_LABEL)
             .await
             .map_err(|_| err("R0904", "Ruche est verrouillé : volumes inaccessibles"))?;
-        let root = self.0.paths.volumes.clone();
-        let owner = format!("{}/{}", spec.namespace, spec.name);
         let wanted: Vec<(String, String)> = spec
             .volumes
             .iter()
@@ -523,7 +557,9 @@ impl RuntimeDriver {
             }
             (net, addr, range)
         };
-        let volumes = self.volumes(spec, range, epoch).await?;
+        let owner = format!("{}/{}", spec.namespace, spec.name);
+        let root = self.0.paths.volumes.clone();
+        let volumes = self.volumes(spec, root, owner, range, epoch).await?;
 
         let dir = self.0.paths.instances.join(id);
         std::fs::create_dir_all(&dir).map_err(|e| err("R0901", e))?;
@@ -541,12 +577,103 @@ impl RuntimeDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_string(), info);
+        let netns = link::netns_path(&self.0.paths.netns, id);
+        let (iid, ns2) = (id.to_string(), netns.clone());
+        let gateway = net.gateway;
+        tokio::task::spawn_blocking(move || {
+            link::create_netns(&ns2)?;
+            link::ensure_bridge(&net)?;
+            link::attach(&iid, &ns2, &net, addr)
+        })
+        .await
+        .map_err(|e| err("R0901", e))?
+        .map_err(net_err)?;
+        let (cs, secret) = self
+            .assemble(Build {
+                id,
+                dir: &dir,
+                spec,
+                layers,
+                range,
+                volumes,
+                netns: &netns,
+                addr,
+                gateway,
+                env,
+                files,
+            })
+            .await?;
+        self.0
+            .stopped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.0.rt.create(&cs, secret).await.map_err(runtime_err)?;
+        Ok(())
+    }
+
+    /// Copie d'un service pour une session : même image, mêmes réglages,
+    /// volumes neufs et vides, et les valeurs données. Inconnue du
+    /// réconciliateur, du DNS et du proxy.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn copy(
+        &self,
+        session: &str,
+        id: &str,
+        dir: &Path,
+        spec: &ServiceSpec,
+        range: UidRange,
+        net: (&Path, &Twin),
+        env: &[(String, String)],
+        files: &[(String, String)],
+    ) -> Result<(ContainerSpec, Confidentiel), String> {
+        let allowed = allowed_registries(&self.0.state, &spec.namespace);
+        let layers = ruche_image::ensure(&spec.image, &allowed, &self.0.images, &self.0.puller)
+            .await
+            .map_err(|e| err(e.code(), e))?;
+        let root = self.0.paths.volumes.join(COPIES);
+        let volumes = self
+            .volumes(spec, root, session.to_owned(), range, None)
+            .await?;
+        std::fs::create_dir_all(dir).map_err(|e| err("R0901", e))?;
+        self.assemble(Build {
+            id,
+            dir,
+            spec,
+            layers,
+            range,
+            volumes,
+            netns: net.0,
+            addr: net.1.addr,
+            gateway: net.1.gateway,
+            env,
+            files,
+        })
+        .await
+    }
+
+    /// Racine, fichiers de noms, volumes et spécification d'une instance dont
+    /// le réseau est prêt.
+    async fn assemble(&self, b: Build<'_>) -> Result<(ContainerSpec, Confidentiel), String> {
+        let Build {
+            id,
+            dir,
+            spec,
+            layers,
+            range,
+            volumes,
+            netns,
+            addr,
+            gateway,
+            env,
+            files,
+        } = b;
         write_file(
             &dir.join("resolv.conf"),
             &format!(
                 "nameserver {}\nsearch {}\noptions ndots:1\n",
-                net.gateway,
-                ruche_dns::domain_of(ns)
+                gateway,
+                ruche_dns::domain_of(&spec.namespace)
             ),
         )?;
         write_file(
@@ -555,28 +682,22 @@ impl RuntimeDriver {
         )?;
         write_file(&dir.join("hostname"), &format!("{}\n", spec.name))?;
 
-        let netns = link::netns_path(&self.0.paths.netns, id);
-        let (helper, lowers, iid, mountpoints) = (
+        let (helper, lowers, mountpoints) = (
             self.0.helper.clone(),
             layers.lower_dirs.clone(),
-            id.to_string(),
             volumes
                 .iter()
                 .map(|v| v.target.clone())
                 .chain(spec.tmpfs.iter().cloned())
                 .collect::<Vec<_>>(),
         );
-        let (d2, ns2) = (dir.clone(), netns.clone());
-        let rootfs = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-            let root = rootfs::mount_rootfs(&helper, &d2, &lowers, range, &mountpoints)
-                .map_err(runtime_err)?;
-            link::create_netns(&ns2).map_err(net_err)?;
-            link::ensure_bridge(&net).map_err(net_err)?;
-            link::attach(&iid, &ns2, &net, addr).map_err(net_err)?;
-            Ok(root)
+        let d2 = dir.to_path_buf();
+        let rootfs = tokio::task::spawn_blocking(move || {
+            rootfs::mount_rootfs(&helper, &d2, &lowers, range, &mountpoints)
         })
         .await
-        .map_err(|e| err("R0901", e))??;
+        .map_err(|e| err("R0901", e))?
+        .map_err(runtime_err)?;
 
         let cfg = ContainerConfig {
             id: id.to_string(),
@@ -589,7 +710,7 @@ impl RuntimeDriver {
             volumes,
         };
         let (mut cs, secret) =
-            build_spec(&cfg, &rootfs, range, Some(&netns)).map_err(runtime_err)?;
+            build_spec(&cfg, &rootfs, range, Some(netns)).map_err(runtime_err)?;
         // Un volume neuf prend le propriétaire et le mode du dossier de l'image
         // à ce chemin (postgres : 1777, l'entrée passe ensuite en uid 70),
         // sinon l'utilisateur de l'image (n8n : uid 1000). Un volume déjà
@@ -617,13 +738,7 @@ impl RuntimeDriver {
                 noexec: false,
             });
         }
-        self.0
-            .stopped
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
-        self.0.rt.create(&cs, secret).await.map_err(runtime_err)?;
-        Ok(())
+        Ok((cs, secret))
     }
 
     fn cleanup(&self, id: &str) -> Result<(), String> {

@@ -22,5 +22,5 @@ pub mod volume;
 
 pub use container::run_main;
 pub use error::RuntimeError;
-pub use garde::garde_main;
+pub use garde::{Garde, garde_main};
 pub use instance::{InstanceStatus, Runtime};

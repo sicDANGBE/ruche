@@ -92,6 +92,8 @@ pub struct FakeDebugger(
     pub std::sync::Mutex<Vec<Running>>,
     pub std::sync::Mutex<Vec<SessionSpec>>,
     pub AtomicU64,
+    /// Mémoire libre ; 0 : inconnue.
+    pub AtomicU64,
 );
 
 impl Debugger for FakeDebugger {
@@ -115,6 +117,10 @@ impl Debugger for FakeDebugger {
         }
         self.2.fetch_add(1, SeqCst);
         Ok(())
+    }
+
+    fn memory_available(&self) -> Option<u64> {
+        Some(self.3.load(SeqCst)).filter(|m| *m > 0)
     }
 
     /// Envoie un en-tête de fichier, puis attend le départ du poste.

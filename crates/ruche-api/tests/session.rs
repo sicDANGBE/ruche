@@ -479,3 +479,90 @@ async fn capture_audited() {
     assert_eq!((st, v["code"].as_str()), (403, Some("R1001")));
     assert_eq!(s.log("debug-capture")[1]["outcome"], "refus");
 }
+
+fn copied_service() -> String {
+    service_toml("a/x", "copie")
+        + "[env]\nMODE = \"prod\"\nTOKEN = { secret = \"jeton\" }\n[secrets]\ndb = \"/run/secrets/db\"\n"
+}
+
+fn replacement(real: &str) -> String {
+    secret(&format!("{real}-essai"), "debug") + &format!("remplace = \"{real}\"\n")
+}
+
+const COPIE: &str = "/v1/debug/a/x/copie/session";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_debug_secret_lists_all() {
+    let s = setup().await;
+    apply(&s.root, "c.toml", &copied_service()).await;
+    let ask = json!({ "copie": true });
+    let (st, v) = s.alice.session(COPIE, &ask).await.unwrap().unwrap_err();
+    assert_eq!((st, v["code"].as_str()), (409, Some("R1010")), "{v}");
+    let msg = v["erreur"].as_str().unwrap();
+    assert!(msg.contains("`db`, `jeton`"), "{v}");
+    let help = v["aide"].as_str().unwrap();
+    assert!(help.contains("remplace = \"db\"") && help.contains("remplace = \"jeton\""));
+    // Un secret de service, même bien nommé, ne remplace rien.
+    apply(&s.root, "f.toml", &secret("db-essai", "service")).await;
+    let (_, v) = s.alice.session(COPIE, &ask).await.unwrap().unwrap_err();
+    assert_eq!(v["code"], "R1010");
+    assert!(s.env.debugger.1.lock().unwrap().is_empty());
+    assert_eq!(s.log("debug-ouverture")[0]["details"]["raison"], "R1010");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_opens_without_running_instance() {
+    let s = setup().await;
+    let more = format!("outils_trace = \"ghcr.io/moi/traceurs@sha256:{PIN}\"\n");
+    for (f, b) in [
+        ("c.toml", copied_service()),
+        ("j.toml", replacement("jeton")),
+        ("d.toml", replacement("db")),
+        ("p.toml", policy() + &more),
+    ] {
+        let (st, v) = apply(&s.root, f, &b).await;
+        assert_eq!(st, 200, "{v}");
+    }
+    s.env.debugger.0.lock().unwrap().clear();
+    let ask = json!({ "copie": true });
+    let io = s.alice.session(COPIE, &ask).await.unwrap().unwrap();
+    let spec = s.env.debugger.1.lock().unwrap()[0].clone();
+    let copy: Vec<String> = spec
+        .copy
+        .unwrap()
+        .iter()
+        .map(|(a, b)| format!("{a}={b}"))
+        .collect();
+    assert_eq!(copy, ["db=db-essai", "jeton=jeton-essai"]);
+    assert_eq!(spec.net, Net::Jumeau { packages: false });
+    assert_eq!(spec.instance, format!("{}-copie", spec.id));
+    assert!(spec.tools[0].image.reference.contains("traceurs"));
+    let l = &s.wait_log("debug-ouverture", 1).await[0]["details"];
+    assert_eq!(l["copie"]["jeton"], "jeton-essai");
+    drop(io);
+
+    // Une session ordinaire garde les outils ordinaires.
+    *s.env.debugger.0.lock().unwrap() = vec![Running {
+        id: "web-1".into(),
+        trace: false,
+    }];
+    let _io = s.open(json!({})).await;
+    let spec = s.env.debugger.1.lock().unwrap()[1].clone();
+    assert!(spec.copy.is_none() && spec.tools[0].image.reference.contains("outils"));
+    let (st, v) = s
+        .refused(json!({ "copie": true, "instance": "web-1" }))
+        .await;
+    assert_eq!((st, v["code"].as_str()), (400, Some("R1004")), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_refused_when_memory_short() {
+    let s = setup().await;
+    // 64 Mio pour le service, 128 pour la session.
+    s.env.debugger.3.store((192 << 20) - 1, SeqCst);
+    let (st, v) = s.refused(json!({ "copie": true })).await;
+    assert_eq!((st, v["code"].as_str()), (507, Some("R1011")), "{v}");
+    let _plain = s.open(json!({})).await;
+    s.env.debugger.3.store(192 << 20, SeqCst);
+    let _io = s.open(json!({ "copie": true })).await;
+}

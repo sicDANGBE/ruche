@@ -13,7 +13,7 @@ use hyper_util::rt::TokioIo;
 use ruche_audit::Outcome;
 use ruche_authz::{Identity, Right, may_debug};
 use ruche_config::{
-    DebugPolicy, ImageRef, Kind, Object, ObjectKey, ServiceSpec, Usage, parse_duration,
+    DebugPolicy, EnvValue, ImageRef, Kind, Object, ObjectKey, ServiceSpec, Usage, parse_duration,
 };
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::trame::{Decodeur, Trame, encode};
@@ -30,6 +30,8 @@ use crate::server::{ApiContext, Body, commit, read_json};
 pub(crate) const PROTOCOL: &str = "ruche-debug/1";
 /// Sessions à la fois sur un nœud.
 const MAX_SESSIONS: usize = 4;
+/// Mémoire d'une session, au plus.
+pub const SESSION_MEMORY: u64 = 128 * 1024 * 1024;
 /// Durée par défaut et durée maximale.
 const TTL: Duration = Duration::from_secs(30 * 60);
 const CAPTURE_TTL: Duration = Duration::from_secs(60);
@@ -88,6 +90,9 @@ pub struct SessionSpec {
     pub net: Net,
     /// Durée de vie.
     pub ttl: Duration,
+    /// Présent : la session trace une copie neuve du service, `instance`, où
+    /// chaque secret du service laisse la place à un secret de débogage.
+    pub copy: Option<BTreeMap<Name, Name>>,
 }
 
 impl std::fmt::Debug for SessionSpec {
@@ -101,6 +106,7 @@ impl std::fmt::Debug for SessionSpec {
             .field("secrets", &self.secrets)
             .field("net", &self.net)
             .field("ttl", &self.ttl)
+            .field("copy", &self.copy)
             .finish_non_exhaustive()
     }
 }
@@ -180,6 +186,7 @@ struct Ask {
     secrets: Vec<Name>,
     net: AskNet,
     sortie_paquets: bool,
+    copie: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -233,13 +240,25 @@ impl Ask {
                 ));
             }
         }
+        if ask.copie && ask.instance.is_some() {
+            return Err(malformed(
+                "une copie est toujours neuve : elle ne vise aucune instance",
+                Some("retirez `--instance`"),
+            ));
+        }
         Ok(ask)
     }
 
     fn net(&self, policy: &DebugPolicy) -> Result<Net, Refusal> {
         let refused =
             |msg: &str, help: &str| refuse(StatusCode::BAD_REQUEST, "R1007", msg, Some(help));
-        match (&self.net, self.sortie_paquets) {
+        // Une copie a toujours sa propre adresse : la session la partage.
+        let net = if self.copie {
+            &AskNet::Jumeau
+        } else {
+            &self.net
+        };
+        match (net, self.sortie_paquets) {
             (AskNet::Partage, false) => Ok(Net::Partage),
             (AskNet::Partage, true) => Err(refused(
                 "la sortie vers les dépôts demande un réseau jumeau",
@@ -266,9 +285,14 @@ fn debug_policy(ctx: &ApiContext) -> DebugPolicy {
         .unwrap_or_default()
 }
 
-fn tools(policy: DebugPolicy, asked: &[String]) -> Result<Vec<Tools>, Refusal> {
+fn tools(policy: DebugPolicy, trace: bool, asked: &[String]) -> Result<Vec<Tools>, Refusal> {
     if asked.is_empty() {
-        let image = policy.tools.ok_or_else(|| {
+        let image = if trace {
+            policy.trace_tools.or(policy.tools)
+        } else {
+            policy.tools
+        };
+        let image = image.ok_or_else(|| {
             refuse(
                 StatusCode::CONFLICT,
                 "R1002",
@@ -322,6 +346,88 @@ fn debug_secrets(ctx: &ApiContext, ns: &NamespacePath, asked: &[Name]) -> Result
         }
     }
     Ok(())
+}
+
+/// Secrets de débogage qui remplacent ceux du service dans une copie. Jamais
+/// un vrai secret : s'il en manque un seul, pas de copie.
+fn replacements(ctx: &ApiContext, svc: &ServiceSpec) -> Result<BTreeMap<Name, Name>, Refusal> {
+    let mut known = BTreeMap::new();
+    for v in ctx
+        .state
+        .read()
+        .list(Kind::Secret, Some(&svc.namespace))
+        .into_iter()
+        .rev()
+    {
+        if let Object::Secret(s) = &v.value
+            && s.namespace == svc.namespace
+            && s.usage == Usage::Debug
+            && let Some(real) = &s.replaces
+        {
+            known.insert(real.clone(), s.name.clone());
+        }
+    }
+    let used: BTreeSet<&Name> = svc
+        .env
+        .values()
+        .filter_map(|v| match v {
+            EnvValue::Secret(n) => Some(n),
+            EnvValue::Plain(_) => None,
+        })
+        .chain(svc.secret_files.keys())
+        .collect();
+    let missing: Vec<&Name> = used
+        .iter()
+        .copied()
+        .filter(|n| !known.contains_key(*n))
+        .collect();
+    if missing.is_empty() {
+        return Ok(used
+            .into_iter()
+            .map(|n| (n.clone(), known[n].clone()))
+            .collect());
+    }
+    let list: Vec<String> = missing.iter().map(|n| format!("`{n}`")).collect();
+    let objects: Vec<String> = missing
+        .iter()
+        .map(|n| {
+            format!(
+                "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"{n}-debug\"\nnamespace = \"{}\"\nusage = \"debug\"\nremplace = \"{n}\"\nvaleur = \"…\"",
+                svc.namespace
+            )
+        })
+        .collect();
+    Err(refuse(
+        StatusCode::CONFLICT,
+        "R1010",
+        format!(
+            "aucun secret de débogage ne remplace {} : une copie ne reçoit jamais les vrais secrets",
+            list.join(", ")
+        ),
+        Some(&format!(
+            "écrivez un fichier par secret, puis `ruche apply -f` :\n\n{}",
+            objects.join("\n\n")
+        )),
+    ))
+}
+
+/// Une copie ne doit pas pousser le nœud à manquer de mémoire.
+fn room(ctx: &ApiContext, svc: &ServiceSpec) -> Result<(), Refusal> {
+    const MIB: u64 = 1024 * 1024;
+    let need = svc.resources.memory.0 + SESSION_MEMORY;
+    match ctx.debugger.memory_available() {
+        Some(free) if free < need => Err(refuse(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "R1011",
+            format!(
+                "mémoire insuffisante pour une copie : {} Mio libres, il en faut {}",
+                free / MIB,
+                need / MIB
+            ),
+            Some("libérez de la mémoire sur le nœud, ou réduisez `memory` du service"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Ce que demande une route à bascule.
@@ -440,19 +546,30 @@ fn prepare(
     let svc = service(ctx, ns, name)?;
     let policy = debug_policy(ctx);
     let net = ask.net(&policy)?;
-    let tools = tools(policy, &ask.outils)?;
+    let tools = tools(policy, ask.copie, &ask.outils)?;
     debug_secrets(ctx, ns, &ask.secrets)?;
-    let instance = pick(ctx, &svc, ask.instance.as_deref())?;
+    let copy = if ask.copie {
+        let r = replacements(ctx, &svc)?;
+        room(ctx, &svc)?;
+        Some(r)
+    } else {
+        None
+    };
+    let running = match copy {
+        Some(_) => None,
+        None => Some(pick(ctx, &svc, ask.instance.as_deref())?.id),
+    };
     let slot = ctx.sessions.reserve()?;
     let spec = SessionSpec {
         id: slot.id.clone(),
         service: svc,
-        instance: instance.id,
+        instance: running.unwrap_or_else(|| format!("{}-copie", slot.id)),
         tools,
         env: ask.env.into_iter().collect(),
         secrets: ask.secrets,
         net,
         ttl,
+        copy,
     };
     Ok((slot, Work::Session(Box::new(spec))))
 }
@@ -460,7 +577,7 @@ fn prepare(
 fn opening(s: &SessionSpec) -> Value {
     let env: Vec<&str> = s.env.iter().map(|(k, _)| k.as_str()).collect();
     let tools: Vec<&str> = s.tools.iter().map(|t| t.image.reference.as_str()).collect();
-    json!({
+    let mut v = json!({
         "session": s.id,
         "instance": s.instance,
         "outils": tools,
@@ -468,7 +585,11 @@ fn opening(s: &SessionSpec) -> Value {
         "secrets": s.secrets,
         "net": s.net.to_string(),
         "ttl": s.ttl.as_secs(),
-    })
+    });
+    if let Some(c) = &s.copy {
+        v["copie"] = json!(c);
+    }
+    v
 }
 
 /// Vie d'une session : trace d'ouverture, ouverture, relais, trace de fin.

@@ -22,7 +22,8 @@ use tokio::io::unix::AsyncFd;
 use crate::garde::Garde;
 use crate::instance::{InstanceStatus, Runtime};
 use crate::spec::{
-    BindMount, Confidentiel, ContainerConfig, ContainerSpec, UidRange, VolumeMount, build_spec,
+    BindMount, Confidentiel, ContainerConfig, ContainerSpec, Join, UidRange, VolumeMount,
+    build_spec,
 };
 use crate::{RuntimeError, rootfs};
 
@@ -39,6 +40,22 @@ pub struct DebugSpec {
     pub base: ContainerSpec,
     /// Durée de vie.
     pub ttl: Duration,
+}
+
+/// uid d'un traceur dans l'espace de sa cible : ni root, ni l'application.
+const TRACER_UID: u32 = 65_534;
+
+impl DebugSpec {
+    /// Fait de la session un traceur : elle rejoint les espaces
+    /// d'utilisateurs et de processus de `target`, qui doit avoir la même
+    /// plage d'uid, avec le seul droit d'attacher et d'envoyer des signaux.
+    pub fn trace(&mut self, target: Join) {
+        let s = &mut self.base;
+        (s.uid, s.gid) = (TRACER_UID, TRACER_UID);
+        s.groups.clear();
+        s.capabilities = vec!["KILL".into(), "SYS_PTRACE".into()];
+        s.join = Some(target);
+    }
 }
 
 /// Pourquoi une session est finie.
@@ -249,8 +266,40 @@ impl DebugRuntime {
         Ok(Console { master, pid, garde })
     }
 
+    /// Dossier d'un conteneur, où préparer la copie d'un service.
+    pub fn dir(&self, id: &str) -> PathBuf {
+        self.0.instance_dir(id)
+    }
+
+    /// Lance la copie d'un service, avec les protections d'une application.
+    /// Elle vit au plus `ttl`, et pas plus longtemps que la garde renvoyée.
+    pub async fn copy(
+        &self,
+        spec: &ContainerSpec,
+        secret: Confidentiel,
+        ttl: Duration,
+    ) -> Result<Garde, RuntimeError> {
+        let garde = Garde::arm(&self.0.helper, self.0.cgroup(&spec.id).dir(), ttl)?;
+        self.0.create(spec, secret).await?;
+        Ok(garde)
+    }
+
+    /// De quoi rejoindre une copie en marche.
+    pub fn join(&self, id: &str) -> Option<Join> {
+        self.0.join(id)
+    }
+
+    /// Journal d'une copie.
+    pub fn log(&self, id: &str) -> PathBuf {
+        self.0.log_path(id)
+    }
+
     /// Raison de la fin d'une session ; `None` si elle tourne encore.
     pub fn ended(&self, id: &str) -> Option<EndReason> {
+        // Un programme sorti a pu laisser des enfants : son code suffit.
+        if let Some(code) = self.0.exit_code(id) {
+            return Some(EndReason::Exited(code));
+        }
         match self.0.status(id) {
             InstanceStatus::Running(_) => None,
             InstanceStatus::Exited(Some(code)) => Some(EndReason::Exited(code)),

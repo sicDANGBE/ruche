@@ -1,29 +1,34 @@
 //! Débogage vu du nœud : lance les sessions et relaie leur terminal.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use ruche_api::{Debugger, Live, Net, OpenError, Running, SessionSpec, SignalError};
+use ruche_api::{
+    Debugger, Live, Net, OpenError, Running, SESSION_MEMORY, SessionSpec, SignalError,
+};
+use ruche_config::EnvValue;
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_debug::ps::Proc;
 use ruche_debug::trame::Trame;
 use ruche_net::link;
 use ruche_proxy::egress::EGRESS_PORT;
 use ruche_reconcile::{SecretError, Secrets};
+use ruche_runtime::Garde;
 use ruche_runtime::debug::{Console, DebugRuntime, EndReason, Terminal};
-use ruche_runtime::spec::{ContainerConfig, SECRETS_DIR};
+use ruche_runtime::spec::{ContainerConfig, SECRETS_DIR, UidRange};
 use tokio::sync::mpsc;
 
 use crate::capture;
-use crate::driver::RuntimeDriver;
+use crate::driver::{DebugTarget, RuntimeDriver, Twin};
 use crate::keyring::SecretReader;
 
 /// Plafonds d'une session.
 const CPU: Cpu = Cpu(250);
-const MEMORY: Memory = Memory(128 * 1024 * 1024);
+const MEMORY: Memory = Memory(SESSION_MEMORY);
 /// Marge laissée au démon pour fermer avant la garde.
 const GUARD: Duration = Duration::from_secs(10);
 /// Trames en attente dans chaque sens.
@@ -74,26 +79,86 @@ impl NodeDebugger {
         }))
     }
 
-    async fn launch(&self, s: &SessionSpec) -> Result<(Console, Terminal), String> {
+    fn secret(&self, ns: &NamespacePath, name: &Name) -> Result<String, String> {
+        self.secrets.resolve(ns, name).map_err(|e| match e {
+            SecretError::Locked => "Ruche est verrouillé, lancez `ruche unlock`".into(),
+            SecretError::Missing => format!("secret `{name}` absent"),
+        })
+    }
+
+    /// Lance la copie du service, chaque secret remplacé. Un secret sans
+    /// remplaçant arrête tout : sa vraie valeur n'est jamais lue ici.
+    async fn copy(
+        &self,
+        s: &SessionSpec,
+        replaced: &BTreeMap<Name, Name>,
+        range: UidRange,
+        net: (&Path, &Twin),
+    ) -> Result<(DebugTarget, Garde), String> {
+        let svc = &s.service;
+        let value = |real: &Name| {
+            let name = replaced
+                .get(real)
+                .ok_or_else(|| format!("secret `{real}` sans remplaçant"))?;
+            self.secret(&svc.namespace, name)
+        };
+        let env = svc.env.iter().map(|(k, v)| {
+            Ok(match v {
+                EnvValue::Plain(p) => (k.clone(), p.clone()),
+                EnvValue::Secret(n) => (k.clone(), value(n)?),
+            })
+        });
+        let env = env.collect::<Result<Vec<_>, String>>()?;
+        let files = svc
+            .secret_files
+            .iter()
+            .map(|(n, path)| Ok((path.clone(), value(n)?)));
+        let files = files.collect::<Result<Vec<_>, String>>()?;
+        let dir = self.rt.dir(&s.instance);
+        let (spec, secret) = self
+            .driver
+            .copy(&s.id, &s.instance, &dir, svc, range, net, &env, &files)
+            .await?;
+        let garde = self
+            .rt
+            .copy(&spec, secret, s.ttl + GUARD)
+            .await
+            .map_err(text)?;
+        let target = self.driver.target_of(spec, &dir, net.0.to_owned());
+        Ok((target, garde))
+    }
+
+    async fn launch(&self, s: &SessionSpec) -> Result<Opened, String> {
         let ns = &s.service.namespace;
         let mut files = Vec::new();
         for name in &s.secrets {
-            let v = self.secrets.resolve(ns, name).map_err(|e| match e {
-                SecretError::Locked => "Ruche est verrouillé, lancez `ruche unlock`".into(),
-                SecretError::Missing => format!("secret `{name}` absent"),
-            })?;
-            files.push((format!("{SECRETS_DIR}/{name}"), v));
+            files.push((format!("{SECRETS_DIR}/{name}"), self.secret(ns, name)?));
         }
         let mut env = s.env.clone();
         if !env.iter().any(|(k, _)| k == "TERM") {
             env.push(("TERM".into(), "xterm".into()));
         }
         let (image, layers) = self.driver.debug_tools(ns, &s.tools).await?;
-        let mut target = self.driver.debug_target(&s.instance)?;
         let range = self.driver.session_range(&s.id).await?;
+        let mut copy = None;
+        let mut target = match s.copy {
+            Some(_) => None,
+            None => Some(self.driver.debug_target(&s.instance)?),
+        };
         if let Net::Jumeau { packages } = s.net {
             let (netns, twin) = self.driver.twin(ns, &s.id, packages).await?;
-            target.netns = netns;
+            if let Some(replaced) = &s.copy {
+                let (t, garde) = self.copy(s, replaced, range, (&netns, &twin)).await?;
+                target = Some(t);
+                copy = Some(garde);
+                // Un traceur n'écrit que dans `/tmp`.
+                if !env.iter().any(|(k, _)| k == "HOME") {
+                    env.push(("HOME".into(), "/tmp".into()));
+                }
+            }
+            if let Some(t) = &mut target {
+                t.netns = netns;
+            }
             // Le proxy ne prend que des tunnels : les adresses `http://` et
             // les services du projet n'y passent pas.
             let proxy = format!("http://{}:{EGRESS_PORT}", twin.gateway);
@@ -109,10 +174,11 @@ impl NodeDebugger {
                 }
             }
         }
+        let target = target.ok_or("une copie demande un réseau jumeau")?;
         // La garde ne sert que si le démon n'a pas fermé lui-même.
         let (rt, id, ttl) = (self.rt.clone(), s.id.clone(), s.ttl + GUARD);
         let hostname = format!("debug-{}", s.service.name);
-        let (spec, secret) = tokio::task::spawn_blocking(move || {
+        let (mut spec, secret) = tokio::task::spawn_blocking(move || {
             let cfg = ContainerConfig {
                 id,
                 hostname,
@@ -133,44 +199,100 @@ impl NodeDebugger {
         })
         .await
         .map_err(|e| e.to_string())??;
-        let console = self.rt.open(spec, secret).await.map_err(text)?;
+        if copy.is_some() {
+            let Some(join) = self.rt.join(&s.instance) else {
+                return Err(self.copy_end(&s.instance));
+            };
+            spec.trace(join);
+        }
+        let console = match self.rt.open(spec, secret).await {
+            Ok(c) => c,
+            Err(_) if s.copy.is_some() && !self.alive(s) => {
+                return Err(self.copy_end(&s.instance));
+            }
+            Err(e) => return Err(text(e)),
+        };
         let term = Terminal::new(&console).map_err(|e| e.to_string())?;
-        Ok((console, term))
+        Ok(Opened {
+            console,
+            term,
+            _copy: copy,
+        })
     }
 
-    async fn close(&self, id: &str) {
-        if let Err(e) = self.rt.close(id).await {
-            eprintln!("ruche : fermeture de {id} : {}", text(e));
+    /// Pourquoi une copie s'est arrêtée, avec ses dernières lignes.
+    fn copy_end(&self, id: &str) -> String {
+        let code = match self.rt.ended(id) {
+            Some(EndReason::Exited(c)) => format!("code {c}"),
+            _ => "tuée".into(),
+        };
+        let out = std::fs::read(self.rt.log(id)).unwrap_or_default();
+        let out = String::from_utf8_lossy(&out);
+        let mut last: Vec<&str> = out.lines().rev().take(5).collect();
+        last.reverse();
+        let mut end = format!("la copie s'est arrêtée ({code})");
+        for l in last {
+            end.push_str("\n  | ");
+            end.extend(l.chars().filter(|c| !c.is_control()).take(200));
         }
-        self.driver.release_session(id).await;
+        end
+    }
+
+    async fn close(&self, s: &SessionSpec) {
+        // La session d'abord : elle regarde la racine de la copie.
+        for id in [Some(&s.id), s.copy.as_ref().map(|_| &s.instance)] {
+            let Some(id) = id else { continue };
+            if let Err(e) = self.rt.close(id).await {
+                eprintln!("ruche : fermeture de {id} : {}", text(e));
+            }
+        }
+        self.driver.release_session(&s.id).await;
+    }
+
+    fn alive(&self, s: &SessionSpec) -> bool {
+        match s.copy {
+            Some(_) => self.rt.join(&s.instance).is_some(),
+            None => self.driver.alive(&s.instance),
+        }
     }
 
     /// Relaie le terminal jusqu'à la fin, nettoie, puis annonce la clôture.
     async fn attend(
         self,
         s: SessionSpec,
-        console: Console,
-        term: Terminal,
+        opened: Opened,
         input: mpsc::Receiver<Trame>,
         output: mpsc::Sender<Trame>,
     ) {
+        let Opened { console, term, .. } = &opened;
+        let stopped = async {
+            while self.alive(&s) {
+                tokio::time::sleep(WATCH).await;
+            }
+        };
         let raison = tokio::select! {
             // Le programme est sorti : son code est connu juste après.
-            () = display(&term, &output) => None,
-            () = typing(&console, &term, input) => Some("fermée depuis le poste"),
+            () = display(term, &output) => None,
+            () = self.exited(&s.id) => None,
+            () = typing(console, term, input) => Some("fermée depuis le poste"),
             () = expiry(s.ttl, &output) => Some("durée écoulée"),
-            () = self.gone(&s.instance) => Some("l'instance déboguée s'est arrêtée"),
+            () = stopped => Some(STOPPED),
         };
         let (raison, code) = match raison {
             Some(r) => (r, 1),
             None => match self.exit(&s.id).await {
                 Some(EndReason::Exited(c)) => ("terminée", c),
+                // La session vivait dans l'espace de processus de la copie.
+                _ if !self.alive(&s) => (STOPPED, 1),
                 _ => ("tuée : plus de 128 Mio de mémoire, sans doute", 1),
             },
         };
-        drop((console, term));
-        self.close(&s.id).await;
-        let raison = raison.to_owned();
+        let raison = match s.copy {
+            Some(_) if raison == STOPPED => self.copy_end(&s.instance),
+            _ => raison.to_owned(),
+        };
+        drop(opened);
+        self.close(&s).await;
         let _ = output.send(Trame::Cloture { raison, code }).await;
     }
 
@@ -178,6 +300,16 @@ impl NodeDebugger {
         while self.driver.alive(instance) {
             tokio::time::sleep(WATCH).await;
         }
+    }
+
+    /// Rend la main quand le programme de la session est sorti, même s'il a
+    /// laissé derrière lui de quoi tenir le terminal ouvert.
+    async fn exited(&self, id: &str) {
+        while !matches!(self.rt.ended(id), Some(EndReason::Exited(_))) {
+            tokio::time::sleep(WATCH).await;
+        }
+        // Le temps d'afficher ses derniers mots.
+        tokio::time::sleep(WATCH / 2).await;
     }
 
     async fn exit(&self, id: &str) -> Option<EndReason> {
@@ -189,6 +321,25 @@ impl NodeDebugger {
         }
         None
     }
+}
+
+/// Session lancée.
+struct Opened {
+    console: Console,
+    term: Terminal,
+    /// Garde de la copie.
+    _copy: Option<Garde>,
+}
+
+const STOPPED: &str = "l'instance déboguée s'est arrêtée";
+
+/// `MemAvailable` de `/proc/meminfo`, en octets.
+fn available(meminfo: &str) -> Option<u64> {
+    let l = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = l.trim().strip_suffix(" kB")?.trim().parse().ok()?;
+    Some(kib * 1024)
 }
 
 /// Affichage de la session vers le poste ; rend la main quand elle finit.
@@ -243,6 +394,10 @@ impl Debugger for NodeDebugger {
         self.driver.quit(instance)
     }
 
+    fn memory_available(&self) -> Option<u64> {
+        available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+
     fn capture(&self, instance: &str, ttl: Duration) -> Result<Live, OpenError> {
         let sniffer = capture::open(&link::host_veth(instance))
             .map_err(|e| OpenError(format!("lien de `{instance}` : {e}")))?;
@@ -278,17 +433,29 @@ impl Debugger for NodeDebugger {
 
     fn open(&self, s: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>> {
         Box::pin(async move {
-            let (console, term) = match self.launch(&s).await {
-                Ok(c) => c,
+            let opened = match self.launch(&s).await {
+                Ok(o) => o,
                 Err(e) => {
-                    self.close(&s.id).await;
+                    self.close(&s).await;
                     return Err(OpenError(e));
                 }
             };
             let (input, rx) = mpsc::channel(QUEUE);
             let (tx, output) = mpsc::channel(QUEUE);
-            tokio::spawn(self.clone().attend(s, console, term, rx, tx));
+            tokio::spawn(self.clone().attend(s, opened, rx, tx));
             Ok(Live { input, output })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_available_memory() {
+        let m = "MemTotal:  2048 kB\nMemFree:  10 kB\nMemAvailable:   1024 kB\n";
+        assert_eq!(available(m), Some(1024 * 1024));
+        assert_eq!(available("MemTotal: 1 kB\n"), None);
     }
 }

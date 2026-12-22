@@ -96,6 +96,10 @@ pub struct DebugArgs {
     /// Ouvre au seul réseau jumeau la sortie vers les dépôts de paquets de la policy.
     #[arg(long)]
     pub sortie_paquets: bool,
+    /// Trace une copie neuve du service, avec ses secrets de débogage à la
+    /// place des vrais et des volumes vides : `strace` et `gdb` y sont permis.
+    #[arg(long, conflicts_with_all = ["instance", "net", "capture"])]
+    pub copie: bool,
     /// Capture le trafic de l'instance au lieu d'ouvrir un terminal : en-têtes
     /// seulement, au format pcap (1m par défaut).
     #[arg(long, conflicts_with_all = ["outils", "env", "secrets", "net", "sortie_paquets"])]
@@ -335,6 +339,13 @@ async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {
         body["net"] = json!("jumeau");
     }
     body["sortie_paquets"] = json!(a.sortie_paquets);
+    if a.copie {
+        body["copie"] = json!(true);
+        eprintln!(
+            "Copie de `{}` en préparation : secrets de débogage, volumes vides.",
+            a.service
+        );
+    }
     for (k, v) in [("ttl", &a.ttl), ("instance", &a.instance)] {
         if let Some(v) = v {
             body[k] = json!(v);

@@ -40,6 +40,8 @@ pub trait Debugger: Send + Sync {
     fn processes(&self, instance: &str) -> Vec<Proc>;
     /// Envoie `SIGQUIT` au programme de l'instance, s'il l'intercepte.
     fn quit(&self, instance: &str) -> Result<(), SignalError>;
+    /// Mémoire que le nœud peut encore donner, en octets, s'il le sait.
+    fn memory_available(&self) -> Option<u64>;
     /// Capture les en-têtes du trafic d'une instance, au format pcap.
     fn capture(&self, instance: &str, ttl: Duration) -> Result<Live, OpenError>;
     /// Ouvre une session à côté d'une instance.
@@ -61,6 +63,10 @@ impl Debugger for NoDebugger {
 
     fn quit(&self, _instance: &str) -> Result<(), SignalError> {
         Err(SignalError::Gone)
+    }
+
+    fn memory_available(&self) -> Option<u64> {
+        None
     }
 
     fn capture(&self, _instance: &str, _ttl: Duration) -> Result<Live, OpenError> {

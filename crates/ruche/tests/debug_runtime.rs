@@ -142,7 +142,10 @@ async fn env() -> Env {
 
 impl Env {
     fn session(&self, id: &str, ttl: Duration) -> (DebugSpec, Confidentiel) {
-        let range = UidRange::for_slot(2);
+        self.session_in(id, ttl, UidRange::for_slot(2))
+    }
+
+    fn session_in(&self, id: &str, ttl: Duration, range: UidRange) -> (DebugSpec, Confidentiel) {
         let image = ImageConfig {
             cmd: vec!["/probe".into(), "__probe".into(), "shell".into()],
             ..ImageConfig::default()
@@ -445,4 +448,52 @@ async fn bad_tool_command_is_reported_and_cleaned() {
     assert!(err.to_string().contains("/absent"), "{err}");
     assert!(!e.tmp.path().join("debug/s9").exists());
     assert!(!Path::new(SESSIONS).join("s9").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn tracer_joins_app_and_nothing_more() {
+    let e = env().await;
+    // Même plage d'uid que l'application : c'est son espace d'utilisateurs.
+    let range = e.rt.spec("app").unwrap().uid_range;
+    let (mut spec, secret) = e.session_in("s10", Duration::from_secs(60), range);
+    spec.trace(e.rt.join("app").unwrap());
+    let t = Term::new(e.dbg.open(spec, secret).await.unwrap());
+
+    assert_eq!(t.run("uid").0, "65534");
+    // CAP_KILL (5) et CAP_SYS_PTRACE (19), rien d'autre.
+    assert_eq!(t.run("caps").0, "0000000000080020 0000000000080020 1");
+    assert!(t.run("pids").0.split_whitespace().any(|p| p == "2"));
+    assert_eq!(t.run("ptrace 2").1, 0);
+    assert_eq!(t.run("landlock ptrace 2").1, EPERM, "traceur sous Landlock");
+    assert_eq!(t.run("keyctl").1, EPERM);
+    assert_eq!(t.run("write /cible/data/public").1, EROFS);
+
+    // Un programme laissé derrière n'empêche pas la session de finir.
+    let mut f = std::fs::File::from(t.console.master.try_clone().unwrap());
+    writeln!(f, "quit 7").unwrap();
+    wait_for("fin de session", Duration::from_secs(5), || {
+        e.dbg.ended("s10") == Some(EndReason::Exited(7))
+    });
+    e.dbg.close("s10").await.unwrap();
+    assert_eq!(e.rt.status("app"), InstanceStatus::Running(e.app_pid));
+    let zombies = std::process::Command::new("ps")
+        .args(["-o", "stat=", "--ppid", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    let z = String::from_utf8_lossy(&zombies.stdout);
+    assert!(!z.contains('Z'), "{z}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn tracer_refuses_a_reused_pid() {
+    let e = env().await;
+    let range = e.rt.spec("app").unwrap().uid_range;
+    let (mut spec, secret) = e.session_in("s11", Duration::from_secs(60), range);
+    let mut join = e.rt.join("app").unwrap();
+    join.pid = 1;
+    spec.trace(join);
+    let err = e.dbg.open(spec, secret).await.unwrap_err();
+    assert!(err.to_string().contains("n'est plus en marche"), "{err}");
 }

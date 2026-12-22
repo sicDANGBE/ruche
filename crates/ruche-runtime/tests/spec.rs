@@ -198,7 +198,7 @@ fn seccomp_filter_denies_dangerous_syscalls() {
     ] {
         assert!(seccomp::DENIED.contains(&name), "{name}");
     }
-    let prog = seccomp::build_filter().unwrap();
+    let prog = seccomp::build_filter(seccomp::Profile::Normal).unwrap();
     assert!(!prog.is_empty());
 }
 

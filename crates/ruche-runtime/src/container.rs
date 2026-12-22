@@ -31,7 +31,7 @@ use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 use rustix::thread::{CapabilitySet, CapabilitySets};
 
 use crate::cgroup::Cgroup;
-use crate::spec::{Confidentiel, ContainerSpec, FichierSecret, SECRETS_DIR};
+use crate::spec::{Confidentiel, ContainerSpec, FichierSecret, Join, SECRETS_DIR};
 
 /// Fichiers de l'instance (dossier d'état).
 pub(crate) const SPEC_FILE: &str = "spec.json";
@@ -112,7 +112,11 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
     } else {
         None
     };
-    let seccomp = crate::seccomp::build_filter()?;
+    let (profile, join) = match &spec.join {
+        Some(j) => (crate::seccomp::Profile::Trace, Some(open_join(j)?)),
+        None => (crate::seccomp::Profile::Normal, None),
+    };
+    let seccomp = crate::seccomp::build_filter(profile)?;
 
     // Cgroup d'abord : tous les descendants y naissent.
     let cg = Cgroup::new(cgroup_dir.to_path_buf());
@@ -171,14 +175,14 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
         Forked::Child => {
             drop((ready_r, mapped_w, pid_r, report_r));
             stage1(
-                &spec, secret, netns, ready_w, mapped_r, pid_w, report_w, log, exit_file, channel,
-                &seccomp,
+                &spec, secret, netns, join, ready_w, mapped_r, pid_w, report_w, log, exit_file,
+                channel, &seccomp,
             )
         }
         Forked::Parent(p1) => {
             drop(secret);
             drop((
-                ready_w, mapped_r, pid_w, report_w, log, exit_file, netns, channel,
+                ready_w, mapped_r, pid_w, report_w, log, exit_file, netns, join, channel,
             ));
             // P0 quitte le cgroup de l'instance : un cgroup.kill ne doit pas l'atteindre.
             if let Some(home) = &home {
@@ -202,6 +206,26 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
     }
 }
 
+/// Tient le conteneur à rejoindre par un descripteur, puis vérifie que c'est
+/// bien lui : un pid réutilisé n'est plus dans son cgroup.
+fn open_join(j: &Join) -> Res<OwnedFd> {
+    let gone = || format!("le conteneur du processus {} n'est plus en marche", j.pid);
+    let raw = i32::try_from(j.pid).ok();
+    let pid = raw
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(gone)?;
+    let fd = ctx(
+        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()),
+        gone,
+    )?;
+    let procs = ctx(fs::read_to_string(j.cgroup.join("cgroup.procs")), gone)?;
+    if procs.lines().any(|l| l == j.pid.to_string()) {
+        Ok(fd)
+    } else {
+        Err(gone())
+    }
+}
+
 /// Cgroup courant du processus (`/proc/self/cgroup`, ligne `0::`).
 fn own_cgroup() -> Option<std::path::PathBuf> {
     let s = fs::read_to_string("/proc/self/cgroup").ok()?;
@@ -222,13 +246,16 @@ fn parent(
     if ready.read(&mut b).unwrap_or(0) != 1 {
         return Err(read_report(report).unwrap_or_else(|| "l'étape userns a échoué".into()));
     }
-    let map = format!("0 {} {}\n", spec.uid_range.start, spec.uid_range.len);
-    ctx(fs::write(format!("/proc/{p1}/uid_map"), &map), || {
-        "uid_map".into()
-    })?;
-    ctx(fs::write(format!("/proc/{p1}/gid_map"), &map), || {
-        "gid_map".into()
-    })?;
+    // Un espace rejoint a déjà ses correspondances.
+    if spec.join.is_none() {
+        let map = format!("0 {} {}\n", spec.uid_range.start, spec.uid_range.len);
+        ctx(fs::write(format!("/proc/{p1}/uid_map"), &map), || {
+            "uid_map".into()
+        })?;
+        ctx(fs::write(format!("/proc/{p1}/gid_map"), &map), || {
+            "gid_map".into()
+        })?;
+    }
     ctx(File::from(mapped).write_all(b"m"), || {
         "synchronisation".into()
     })?;
@@ -254,6 +281,7 @@ fn stage1(
     spec: &ContainerSpec,
     secret: Confidentiel,
     netns: Option<File>,
+    join: Option<OwnedFd>,
     ready: OwnedFd,
     mapped: OwnedFd,
     pid_w: OwnedFd,
@@ -270,9 +298,18 @@ fn stage1(
                 || "rejoindre le netns".into(),
             )?;
         }
-        ctx(nix::sched::unshare(CloneFlags::CLONE_NEWUSER), || {
-            "userns".into()
-        })?;
+        match &join {
+            Some(target) => ctx(
+                nix::sched::setns(
+                    target.as_fd(),
+                    CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWPID,
+                ),
+                || "rejoindre l'instance".into(),
+            )?,
+            None => ctx(nix::sched::unshare(CloneFlags::CLONE_NEWUSER), || {
+                "userns".into()
+            })?,
+        }
         ctx(rustix::io::write(&ready, b"r"), || "synchronisation".into())?;
         let mut b = [0u8; 1];
         if rustix::io::read(&mapped, &mut b).unwrap_or(0) != 1 {
@@ -280,10 +317,12 @@ fn stage1(
         }
         become_root()?;
         let mut flags = CloneFlags::CLONE_NEWNS
-            | CloneFlags::CLONE_NEWPID
             | CloneFlags::CLONE_NEWUTS
             | CloneFlags::CLONE_NEWIPC
             | CloneFlags::CLONE_NEWCGROUP;
+        if join.is_none() {
+            flags |= CloneFlags::CLONE_NEWPID;
+        }
         if spec.netns.is_none() {
             flags |= CloneFlags::CLONE_NEWNET;
         }
@@ -321,7 +360,7 @@ fn become_root() -> Res<()> {
     )
 }
 
-/// P2 : pid 1 du conteneur.
+/// P2 : pid 1 du conteneur, ou simple processus de l'espace rejoint.
 fn init(
     spec: &ContainerSpec,
     secret: Confidentiel,
@@ -357,6 +396,8 @@ fn init(
             drop(exit_file);
             let _ = nix::sys::signal::sigprocmask(SigmaskHow::SIG_UNBLOCK, Some(&set), None);
             let r = match &tty {
+                // Le noyau refuse `ptrace` à un traceur sous Landlock.
+                Some(t) if spec.join.is_some() => take_tty(t),
                 Some(t) => {
                     take_tty(t).and_then(|()| crate::landlock::restrict(&session_writable(), &log))
                 }
@@ -707,6 +748,13 @@ fn drop_privileges(spec: &ContainerSpec) -> Res<()> {
             }
         }
     }
+    let tracer = spec.join.is_some();
+    if tracer {
+        // Sans quoi quitter l'uid 0 les effacerait.
+        ctx(rustix::thread::set_keep_capabilities(true), || {
+            "capacités".into()
+        })?;
+    }
     let gid = rustix::process::Gid::from_raw(spec.gid);
     let uid = rustix::process::Uid::from_raw(spec.uid);
     let groups: Vec<_> = spec
@@ -723,7 +771,7 @@ fn drop_privileges(spec: &ContainerSpec) -> Res<()> {
     ctx(rustix::thread::set_thread_res_uid(uid, uid, uid), || {
         "uid".into()
     })?;
-    let effective = if spec.uid == 0 {
+    let effective = if spec.uid == 0 || tracer {
         keep
     } else {
         CapabilitySet::empty()
@@ -731,14 +779,27 @@ fn drop_privileges(spec: &ContainerSpec) -> Res<()> {
     let sets = CapabilitySets {
         effective,
         permitted: effective,
-        inheritable: CapabilitySet::empty(),
+        inheritable: if tracer {
+            effective
+        } else {
+            CapabilitySet::empty()
+        },
     };
     ctx(rustix::thread::set_capabilities(None, sets), || {
         "capacités".into()
     })?;
     ctx(rustix::thread::clear_ambient_capability_set(), || {
         "capacités ambiantes".into()
-    })
+    })?;
+    if tracer {
+        for cap in effective.iter() {
+            ctx(
+                rustix::thread::configure_capability_in_ambient_set(cap, true),
+                || "capacités ambiantes".into(),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn mkdir(p: &Path) -> Res<()> {

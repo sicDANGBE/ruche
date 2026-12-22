@@ -424,3 +424,132 @@ async fn header_only_capture() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+fn debug_secret(real: &str, value: &str) -> String {
+    toml(
+        "secret",
+        "maison/site",
+        &format!("{real}-debug"),
+        &format!("valeur = \"{value}\"\nusage = \"debug\"\nremplace = \"{real}\"\n"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn copy_traced_with_debug_secrets() {
+    let s = site().await;
+    let app = instances(&s.data)[0].1;
+    let (code, _, err) = s.script(&["--copie"], "");
+    assert_ne!(code, Some(0));
+    assert!(
+        err.contains("R1010") && err.contains("jeton") && err.contains("db"),
+        "{err}"
+    );
+
+    // Rien à voir avec le volume de l'application.
+    assert_eq!(get(app, "/write/data/x").unwrap().0, 200);
+    let tools = tools_image(
+        &s._reg,
+        "traceurs",
+        &["/usr/bin/strace", "/usr/bin/gdb", "/usr/bin/timeout"],
+    );
+    let policy = std::fs::read_to_string(s._fs.mnt.path().join("objs/c.toml")).unwrap();
+    let files = [
+        ("a.toml", debug_secret("jeton", "faux-jeton")),
+        ("b.toml", debug_secret("db", "fausse-base")),
+        ("c.toml", policy + &format!("outils_trace = \"{tools}\"\n")),
+    ];
+    apply(&s.d.socket, &s._fs.mnt.path().join("objs2"), &files);
+    let (before, net) = (pid_of(&s.id), network(&s));
+
+    let lines = "sleep 3\nget 8080 /env/TOKEN\nget 8080 /env/MODE\ncat /proc/2/environ\n\
+        read /cible/data/x\nread /cible/data\n\
+        exec /usr/bin/timeout --foreground -s INT 6 /usr/bin/strace -f -p 2\n\
+        exec /usr/bin/gdb -batch -nx -p 2 -ex detach\n\
+        get 8080 /\nfetch web 8080 /resolve/web\nsleep 5\nquit 4\n";
+    let mut c = s.debug(&["--copie"]);
+    c.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
+    // Pendant la session, le nom du service ne mène qu'à la vraie instance.
+    let copies = s.data.join("volumes/_copies");
+    let mut volume = None;
+    while c.try_wait().unwrap().is_none() {
+        for d in std::fs::read_dir(&copies).into_iter().flatten().flatten() {
+            if let Ok(v) = std::fs::read_dir(d.path().join("data")) {
+                volume = Some(v.count());
+            }
+        }
+        assert_eq!(get(app, "/resolve/web").unwrap().1, app.to_string());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let out = c.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    println!("--- {:?}\n{text}\n--- {err}", out.status);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(text.contains("faux-jeton"));
+    assert!(!text.contains(SECRET), "jamais un vrai secret");
+    let ends: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("[fin "))
+        .collect();
+    // Même un traceur ne lit ni l'environnement ni les fichiers d'un autre uid.
+    assert_eq!(ends[3..5], ["13]", "13]"]);
+    assert_eq!(volume, Some(0), "volume de la copie vide");
+    assert!(text.contains("Process 2 attached"), "strace");
+    assert!(text.contains("accept4("), "strace");
+    assert!(text.contains("(process 2) detached"), "gdb");
+    assert_eq!(ends[8], "0]", "la copie marche encore après gdb");
+
+    s.clean();
+    assert_eq!(network(&s), net);
+    assert_eq!(std::fs::read_dir(copies).unwrap().count(), 0);
+    assert_eq!(pid_of(&s.id), before, "application intacte");
+    let o = &s.audit("debug-ouverture")[1]["details"];
+    assert_eq!(o["copie"]["db"], "db-debug");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn copy_works_when_service_is_down() {
+    let s = site().await;
+    let g = std::fs::read_to_string(s._fs.mnt.path().join("objs/g.toml")).unwrap();
+    // Son secret n'existe pas : il attend, sans instance.
+    let down = g
+        .replace("\"web\"", "\"attente\"")
+        .replace("\"jeton\"", "\"absent\"");
+    let broken = probe_image_cmd(&s._reg, "1000", "casse", &["exec", "/absent"]);
+    let image = g.lines().find(|l| l.starts_with("ref = ")).unwrap();
+    let crash = down
+        .replace("\"attente\"", "\"casse\"")
+        .replace(image, &format!("ref = \"{broken}\""));
+    let files = [
+        ("a.toml", debug_secret("absent", "faux-absent")),
+        ("b.toml", debug_secret("db", "fausse-base")),
+        ("c.toml", down),
+        ("d.toml", crash),
+    ];
+    apply(&s.d.socket, &s._fs.mnt.path().join("objs2"), &files);
+    let run = |service: &str, lines: &str| {
+        let mut c = Command::new(bin())
+            .arg("--socket")
+            .arg(&s.d.socket)
+            .args(["debug", service, "-n", "maison/site", "--copie"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        let t = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+        println!("--- {service} {}\n{t}", o.status);
+        (o.status.code(), t.into_owned())
+    };
+    let (code, out) = run("attente", "sleep 3\nget 8080 /env/TOKEN\nquit\n");
+    assert_eq!(code, Some(0));
+    assert!(out.contains("faux-absent"));
+    let (code, out) = run("casse", "sleep 20\nquit\n");
+    assert_ne!(code, Some(0));
+    assert!(out.contains("la copie s'est arrêtée (code 2)"), "{out}");
+    s.clean();
+}

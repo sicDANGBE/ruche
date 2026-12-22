@@ -111,10 +111,19 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         }
         ["ptrace", pid] => {
             let pid = nix::unistd::Pid::from_raw(pid.parse().unwrap_or(-1));
-            match nix::sys::ptrace::attach(pid) {
+            // Sans arrêt : la cible ne reste pas figée si la sonde sort.
+            match nix::sys::ptrace::seize(pid, nix::sys::ptrace::Options::empty()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => ExitCode::from(e as i32 as u8),
             }
+        }
+        ["landlock", rest @ ..] => {
+            if let Err(e) = crate::landlock::restrict(&[], std::io::stdout()) {
+                eprintln!("{e}");
+                return ExitCode::from(255);
+            }
+            let rest: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
+            probe_main(&rest)
         }
         ["taille"] => match rustix::termios::tcgetwinsize(std::io::stdin()) {
             Ok(w) => {
@@ -123,13 +132,13 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             }
             Err(e) => code(e.into()),
         },
-        ["exec", path] => {
+        ["exec", path, args @ ..] => {
             use std::os::unix::process::CommandExt;
-            code(std::process::Command::new(path).exec())
+            code(std::process::Command::new(path).args(args).exec())
         }
         _ => {
             eprintln!(
-                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | fetch HÔTE PORT CHEMIN | ip VERS | tunnel PROXY CIBLE | pids | kill PID | env NOM | caps | ptrace PID | taille | exec CHEMIN"
+                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | fetch HÔTE PORT CHEMIN | ip VERS | tunnel PROXY CIBLE | pids | kill PID | env NOM | caps | ptrace PID | landlock ACTION… | taille | exec CHEMIN [ARG…]"
             );
             ExitCode::from(2)
         }

@@ -44,6 +44,61 @@ pub fn probe_image_cmd(reg: &TestRegistry, user: &str, name: &str, action: &[&st
     format!("{}/test/{name}@{manifest}", reg.registry())
 }
 
+/// Image d'outils : la sonde en interpréteur, et des programmes de la VM avec
+/// leurs bibliothèques, aux mêmes chemins.
+pub fn tools_image(reg: &TestRegistry, name: &str, programs: &[&str]) -> String {
+    let mut paths = std::collections::BTreeSet::new();
+    // gdb ne démarre pas sans la bibliothèque standard de Python.
+    if programs.iter().any(|p| p.ends_with("/gdb")) {
+        let mut dirs = vec![PathBuf::from("/usr/lib/python3.12")];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let (p, name) = (e.path(), e.file_name());
+                if p.is_dir() && name != "__pycache__" && name != "test" {
+                    dirs.push(p);
+                } else if p.is_file() {
+                    paths.insert(p.display().to_string());
+                }
+            }
+        }
+    }
+    for p in programs {
+        paths.insert((*p).to_owned());
+        let out = Command::new("ldd").arg(p).output().unwrap();
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            paths.extend(
+                l.split_whitespace()
+                    .find(|w| w.starts_with('/'))
+                    .map(str::to_owned),
+            );
+        }
+    }
+    let files: Vec<(String, Vec<u8>)> = paths
+        .into_iter()
+        .chain(["/probe".to_owned()])
+        .map(|p| {
+            let from = if p == "/probe" {
+                bin()
+            } else {
+                p.clone().into()
+            };
+            (p[1..].to_owned(), std::fs::read(from).unwrap())
+        })
+        .collect();
+    let entries: Vec<E> = files.iter().map(|(p, b)| E::Exec(p, b)).collect();
+    let l = reg.put_layer(layer(&entries));
+    let cfg = serde_json::to_vec(&serde_json::json!({
+        "architecture": image::arch(), "os": "linux",
+        "config": {"Cmd": ["/probe", "__probe", "shell"]},
+        "rootfs": {"type": "layers", "diff_ids": []}
+    }))
+    .unwrap();
+    let len = cfg.len();
+    let c = (reg.put(image::CONFIG, cfg), len);
+    let manifest = reg.put_manifest(c, &[l]);
+    format!("{}/test/{name}@{manifest}", reg.registry())
+}
+
 /// Applique des objets TOML (nom de fichier, contenu) dans l'ordre.
 pub fn apply(socket: &Path, dir: &Path, files: &[(&str, String)]) {
     std::fs::create_dir_all(dir).unwrap();
