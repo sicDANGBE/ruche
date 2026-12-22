@@ -58,5 +58,6 @@ rapports tiennent sur chaque passage, pas seulement en médiane.
 
 ## Reste à faire
 
-- Journaliser la raison quand une instance est remplacée parce que sa sonde
-  échoue (aujourd'hui seul « 0 prête(s) » apparaît).
+- Rien. Le dernier point, journaliser la raison quand une instance est
+  remplacée parce que sa sonde échoue, est fait : le journal donne la sonde,
+  le nombre d'échecs et la dernière erreur.

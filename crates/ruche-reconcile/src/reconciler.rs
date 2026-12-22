@@ -55,8 +55,9 @@ pub trait Driver {
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Nettoie une instance arrêtée.
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send;
-    /// Exécute une sonde ; vrai si elle réussit.
-    fn probe(&self, id: &str, probe: &Probe) -> impl Future<Output = bool> + Send;
+    /// Exécute une sonde ; en échec, renvoie la raison en clair (journalisée :
+    /// ni secret ni contenu renvoyé par le service).
+    fn probe(&self, id: &str, probe: &Probe) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 /// Erreur de résolution d'un secret.
@@ -98,6 +99,8 @@ struct Tracked {
     started: Duration,
     last_probe: Option<Duration>,
     probe_failures: u32,
+    /// Raison du dernier échec de sonde compté.
+    probe_error: Option<String>,
     stop_requested: bool,
     spec: Option<ServiceSpec>,
 }
@@ -162,6 +165,7 @@ pub struct Reconciler<D, S, F> {
     fencer: F,
     services: BTreeMap<String, Svc>,
     names: BTreeMap<String, String>,
+    events: Vec<String>,
     endpoints: watch::Sender<BTreeMap<String, Vec<String>>>,
 }
 
@@ -182,6 +186,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             fencer,
             services: BTreeMap::new(),
             names: BTreeMap::new(),
+            events: Vec::new(),
             endpoints: watch::Sender::new(BTreeMap::new()),
         }
     }
@@ -199,6 +204,11 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 Some((display.clone(), self.services.get(prefix)?.status.clone()))
             })
             .collect()
+    }
+
+    /// Événements survenus depuis le dernier appel, à journaliser.
+    pub fn take_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.events)
     }
 
     /// Reprend les instances qui tournent déjà (redémarrage de Ruche) : elles
@@ -222,6 +232,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     started: Duration::ZERO,
                     last_probe: None,
                     probe_failures: 0,
+                    probe_error: None,
                     stop_requested: false,
                     spec: None,
                 },
@@ -293,13 +304,14 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                         let due = t.last_probe.is_none_or(|p| now >= p + timing.interval);
                         if t.state != InstanceState::Unhealthy && due {
                             t.last_probe = Some(now);
-                            let ok = tokio::time::timeout(
+                            let res = tokio::time::timeout(
                                 timing.timeout,
                                 self.driver.probe(&id, &probe_spec.probe),
                             )
                             .await
-                            .unwrap_or(false);
-                            if ok {
+                            .unwrap_or_else(|_| Err(crate::probe::timed_out(timing.timeout)));
+                            let failure = res.err();
+                            if failure.is_none() {
                                 t.probe_failures = 0;
                                 if t.state != InstanceState::Ready {
                                     t.state = InstanceState::Ready;
@@ -311,6 +323,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                 || now >= t.started + timing.start_period
                             {
                                 t.probe_failures += 1;
+                                t.probe_error = failure;
                                 if t.probe_failures >= timing.failures.max(1) {
                                     t.state = InstanceState::Unhealthy;
                                 }
@@ -446,6 +459,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                 started: now,
                                 last_probe: None,
                                 probe_failures: 0,
+                                probe_error: None,
                                 stop_requested: false,
                                 spec: Some(spec.clone()),
                             },
@@ -467,6 +481,9 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                             if t.state == InstanceState::Unhealthy {
                                 svc.failures = svc.failures.saturating_add(1);
                                 svc.last_failure = Some(now);
+                                let rollback = svc.failed_config.as_ref() == Some(&t.config);
+                                let service = self.names.get(prefix).map_or(prefix, String::as_str);
+                                self.events.push(unhealthy_event(service, &id, t, rollback));
                             }
                             t.stop_requested = true;
                             t.state = InstanceState::Stopping;
@@ -551,6 +568,31 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             }
         }
     }
+}
+
+/// Phrase de journal pour une instance arrêtée parce que sa sonde échoue.
+fn unhealthy_event(service: &str, id: &str, t: &Tracked, rollback: bool) -> String {
+    let next = if rollback {
+        "arrêtée, retour à la version précédente"
+    } else {
+        "arrêtée pour être remplacée"
+    };
+    let probe = match t.spec.as_ref().map(|s| &s.probe) {
+        // Sans la partie `?…`, qui peut porter un jeton.
+        Some(Probe::Http { path, port }) => {
+            let path = path.split('?').next().unwrap_or_default();
+            format!("sonde HTTP {} (port {port})", path.escape_debug())
+        }
+        Some(Probe::Tcp { port }) => format!("sonde TCP (port {port})"),
+        Some(Probe::Exec { .. }) => "sonde « exec »".into(),
+        // Instance reprise au redémarrage de Ruche : configuration d'origine inconnue.
+        None => "sonde".into(),
+    };
+    format!(
+        "{service} : instance {id} malsaine, {next} : {probe} en échec {} fois de suite, dernière erreur : {}",
+        t.probe_failures,
+        t.probe_error.as_deref().unwrap_or("inconnue"),
+    )
 }
 
 fn ready_ids(svc: &Svc) -> Vec<String> {

@@ -511,9 +511,9 @@ impl Driver for RuntimeDriver {
         Ok(())
     }
 
-    async fn probe(&self, id: &str, probe: &Probe) -> bool {
+    async fn probe(&self, id: &str, probe: &Probe) -> Result<(), String> {
         let Some(ip) = self.addr(id) else {
-            return false;
+            return Err("instance sans adresse réseau".into());
         };
         match probe {
             Probe::Tcp { port } => {
@@ -524,7 +524,7 @@ impl Driver for RuntimeDriver {
                     .await
             }
             // Pas encore au jalon 1 : les services utilisent HTTP ou TCP.
-            Probe::Exec { .. } => false,
+            Probe::Exec { .. } => Err("sonde « exec » pas encore disponible au jalon 1".into()),
         }
     }
 }

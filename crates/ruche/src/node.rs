@@ -228,6 +228,9 @@ pub async fn start(
             interval.tick().await;
             let specs = services(&state);
             rec.tick(&specs, start.elapsed()).await;
+            for e in rec.take_events() {
+                eprintln!("ruche : {e}");
+            }
             let status = rec.status();
             log_changes(&last, &status);
             last = status;
