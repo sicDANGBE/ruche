@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -143,7 +143,7 @@ impl Refusals {
                     details: Some(json!({ "omis": omitted })),
                 };
                 if let Err(e) = ctx.audit.record(entry).await {
-                    eprintln!("ruche : {e} (refus-omis : {omitted})");
+                    ruche_journal::error!("{e} (refus-omis : {omitted})");
                 }
             });
         }
@@ -166,6 +166,10 @@ pub struct ApiContext {
     pub keys: Arc<crate::debug::TraceKeys>,
     /// Instances et sessions de débogage du nœud.
     pub debugger: Arc<dyn crate::debug::Debugger>,
+    /// Services en marche sur ce nœud.
+    pub operator: Arc<dyn crate::services::Operator>,
+    /// Dossier du journal du démon.
+    pub journal: PathBuf,
     /// Sessions de débogage en cours.
     pub sessions: Arc<crate::session::Sessions>,
     /// Plafond des refus inscrits.
@@ -260,7 +264,7 @@ pub async fn serve(listener: UnixListener, ctx: ApiContext) -> std::io::Result<(
             Ok((s, _)) => s,
             Err(e) => {
                 if !failing {
-                    eprintln!("ruche : connexion à l'API impossible : {e}");
+                    ruche_journal::error!("connexion à l'API impossible : {e}");
                 }
                 failing = true;
                 tokio::time::sleep(ACCEPT_PAUSE).await;
@@ -293,7 +297,7 @@ pub async fn serve(listener: UnixListener, ctx: ApiContext) -> std::io::Result<(
                     let resolve = ctx.resolve.clone();
                     Arc::new(move || resolve(cred.uid(), cred.gid()))
                 };
-                async move { Ok::<_, Infallible>(route(&ctx, who, req).await) }
+                async move { Ok::<_, Infallible>(logged(&ctx, who, req).await) }
             });
             let _ = http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -366,7 +370,7 @@ pub(crate) fn platform() -> NamespacePath {
     "plateforme".parse().expect("nom valide")
 }
 
-async fn record(
+pub(crate) async fn record(
     ctx: &ApiContext,
     id: &Identity,
     action: &str,
@@ -397,7 +401,7 @@ pub(crate) async fn note(
         return;
     }
     if let Err(e) = record(ctx, id, action, target, outcome).await {
-        eprintln!("ruche : {e} ({action} {target}, {})", id.name);
+        ruche_journal::error!("{e} ({action} {target}, {})", id.name);
     }
 }
 
@@ -421,6 +425,18 @@ fn object_json(key: &ObjectKey, revision: u64, o: &Object) -> Value {
     json!({ "key": key.to_string(), "revision": revision, "objet": v })
 }
 
+/// Sert une requête et en garde trace dans les détails du journal.
+async fn logged(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<Body> {
+    // Sans les paramètres. Lire le journal ne le remplit pas.
+    let call = (req.uri().path() != "/v1/journal")
+        .then(|| (format!("{} {}", req.method(), req.uri().path()), who().name));
+    let r = route(ctx, who, req).await;
+    if let Some((call, name)) = call {
+        ruche_journal::detail!("API : {call} : {} ({name})", r.status().as_u16());
+    }
+    r
+}
+
 async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<Body> {
     let id = &who();
     let path = req.uri().path().to_owned();
@@ -438,6 +454,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::OK,
             json!({
                 "revision": ctx.state.read().revision(),
+                "services": crate::services::overview(ctx, id),
                 "verrouille": ctx.sealer.is_locked(),
                 "exposes": crate::secret::exposed(ctx, id),
                 "traces_effacables": crate::debug::erasable(ctx, id),
@@ -451,7 +468,18 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["mfa", "confirmation"]) => crate::mfa::own(ctx, id, req, true).await,
         (Method::POST, ["mfa", p, "invitation"]) => crate::mfa::admin(ctx, id, p, true).await,
         (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
+        (Method::GET, ["journal"]) => crate::journal::read(ctx, who, &query).await,
         (Method::GET, ["watch"]) => watch(ctx, who),
+        (method, [action @ ("logs" | "restart"), ns @ .., name]) if !ns.is_empty() => {
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            match (method, *action) {
+                (Method::GET, "logs") => crate::services::logs(ctx, who, &ns, &name, &query).await,
+                (Method::POST, "restart") => crate::services::restart(ctx, id, &ns, &name).await,
+                _ => error(StatusCode::METHOD_NOT_ALLOWED, "méthode non permise", None),
+            }
+        }
         (Method::GET, ["objects", kind]) => list(ctx, id, kind, &query),
         (Method::POST, ["secrets", ns @ .., name, action @ ("valeur" | "rotation")])
             if !ns.is_empty() =>
@@ -508,7 +536,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/mfa/…, /v1/secrets/…, /v1/debug/…",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/mfa/…, /v1/secrets/…, /v1/debug/…",
             ),
         ),
     }
@@ -717,10 +745,13 @@ pub(crate) async fn put(
         return unavailable(&e);
     }
     match ctx.state.write(Command::Put(Box::new(object))).await {
-        Ok(Applied::Put { revision }) => json_body(
-            StatusCode::OK,
-            json!({ "key": target, "revision": revision, "avertissements": warnings }),
-        ),
+        Ok(Applied::Put { revision }) => {
+            ruche_journal::info!("{target} enregistré par {} (révision {revision})", id.name);
+            json_body(
+                StatusCode::OK,
+                json!({ "key": target, "revision": revision, "avertissements": warnings }),
+            )
+        }
         Ok(other) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("réponse inattendue : {other:?}"),
@@ -753,6 +784,7 @@ async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Resp
     match ctx.sealer.unlock(&shares) {
         Ok(()) => {
             note(ctx, id, "unlock", "plateforme", Outcome::Ok).await;
+            ruche_journal::info!("Ruche déverrouillé par {}", id.name);
             json_body(StatusCode::OK, json!({ "verrouille": false }))
         }
         Err(e) => {
@@ -841,10 +873,13 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
             return e.response();
         }
         last = match ctx.state.write(Command::Delete(key.clone())).await {
-            Ok(Applied::Deleted { revision }) => json_body(
-                StatusCode::OK,
-                json!({ "key": key.to_string(), "revision": revision }),
-            ),
+            Ok(Applied::Deleted { revision }) => {
+                ruche_journal::info!("{key} supprimé par {}", id.name);
+                json_body(
+                    StatusCode::OK,
+                    json!({ "key": key.to_string(), "revision": revision }),
+                )
+            }
             Ok(_) => absent(),
             Err(e) => {
                 note(ctx, id, "delete", &key.to_string(), Outcome::Erreur).await;

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ruche_api::{Running, SignalError, Tools};
-use ruche_config::{NamespaceSpec, Probe, ServiceSpec};
+use ruche_api::{LogFile, Running, SignalError, Tools};
+use ruche_config::{Kind, NamespaceSpec, Object, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_debug::ps::{self, Proc};
 use ruche_image::{ImageConfig, ImageStore, Puller};
@@ -25,6 +25,7 @@ use ruche_state::{Command, StateNode};
 use serde::{Deserialize, Serialize};
 
 use crate::alloc::{self, Alloc};
+use crate::journal::Archive;
 use crate::keyring::Keyring;
 
 /// Fichier décrivant le réseau d'une instance, dans son dossier.
@@ -47,6 +48,8 @@ pub struct Paths {
     pub netns: PathBuf,
     /// Volumes chiffrés.
     pub volumes: PathBuf,
+    /// Journal de la dernière instance retirée de chaque service.
+    pub journaux: PathBuf,
 }
 
 impl Paths {
@@ -57,6 +60,7 @@ impl Paths {
             instances: data.join("instances"),
             netns: data.join("netns"),
             volumes: data.join("volumes"),
+            journaux: data.join("journaux"),
         }
     }
 }
@@ -120,6 +124,7 @@ struct Inner {
     helper: PathBuf,
     images: ImageStore,
     puller: Puller,
+    archive: Archive,
     paths: Paths,
     state: Arc<StateNode>,
     keyring: Arc<Keyring>,
@@ -205,6 +210,7 @@ impl RuntimeDriver {
             helper,
             images,
             puller,
+            archive: Archive::new(paths.journaux.clone()),
             paths,
             state,
             keyring,
@@ -243,6 +249,43 @@ impl RuntimeDriver {
                 trace: n.trace,
             })
             .collect()
+    }
+
+    /// Journaux des instances présentes d'un service, en marche ou non.
+    pub fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile> {
+        let prefix = service_prefix(ns, service);
+        let nets = self.0.nets.lock().unwrap_or_else(|e| e.into_inner());
+        nets.keys()
+            .filter(|id| instance_prefix(id) == Some(prefix.as_str()))
+            .map(|id| LogFile {
+                instance: id.clone(),
+                path: self.0.rt.log_path(id),
+            })
+            .filter(|l| l.path.exists())
+            .collect()
+    }
+
+    /// Journal gardé de la dernière instance retirée d'un service.
+    pub fn previous_log(&self, ns: &NamespacePath, service: &Name) -> Option<LogFile> {
+        let (instance, path) = self.0.archive.get(&service_prefix(ns, service))?;
+        Some(LogFile { instance, path })
+    }
+
+    /// Efface les journaux gardés des services qui ne sont plus déclarés.
+    pub fn prune_logs(&self) {
+        let declared = self.declared();
+        self.0.archive.prune(|p| declared.contains(p));
+    }
+
+    /// Préfixes d'instance des services déclarés.
+    fn declared(&self) -> BTreeSet<String> {
+        let state = self.0.state.read();
+        let all = state.list(Kind::Service, None).into_iter();
+        all.filter_map(|v| match &v.value {
+            Object::Service(s) => Some(service_prefix(&s.namespace, &s.name)),
+            _ => None,
+        })
+        .collect()
     }
 
     /// Vrai tant que l'instance tourne.
@@ -421,7 +464,7 @@ impl RuntimeDriver {
         let copies = self.0.paths.volumes.join(COPIES).join(session);
         let gone = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&copies) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                eprintln!("ruche : {} : {e}", copies.display());
+                ruche_journal::warn!("{} : {e}", copies.display());
             }
             _ => {}
         });
@@ -433,7 +476,7 @@ impl RuntimeDriver {
             link::delete_netns(&netns),
         ] {
             if let Err(e) = r {
-                eprintln!("ruche : session {session} : {}", net_err(e));
+                ruche_journal::warn!("session {session} : {}", net_err(e));
             }
         }
         let mut alloc = self.0.alloc.lock().await;
@@ -442,7 +485,7 @@ impl RuntimeDriver {
         if *alloc != before
             && let Err(e) = self.save_alloc(&alloc).await
         {
-            eprintln!("ruche : {e}");
+            ruche_journal::error!("{e}");
         }
     }
 
@@ -807,8 +850,12 @@ impl Driver for RuntimeDriver {
         files: &[(String, String)],
         epoch: Option<u64>,
     ) -> Result<(), String> {
+        let start = std::time::Instant::now();
         let r = self.create_inner(id, spec, env, files, epoch).await;
-        if r.is_err() {
+        if r.is_ok() {
+            let ms = start.elapsed().as_millis();
+            ruche_journal::detail!("instance {id} créée en {ms} ms");
+        } else {
             // Rien ne doit rester à moitié monté ; le réconciliateur réessaiera.
             let _ = self.0.rt.stop(id, Duration::from_secs(1)).await;
             let _ = self.cleanup(id);
@@ -839,6 +886,7 @@ impl Driver for RuntimeDriver {
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<(), String> {
+        ruche_journal::detail!("arrêt de {id} demandé, {} s au plus", grace.as_secs());
         let this = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
@@ -850,7 +898,7 @@ impl Driver for RuntimeDriver {
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(id);
                 }
-                Err(e) => eprintln!("ruche : arrêt de {id} : {}", runtime_err(e)),
+                Err(e) => ruche_journal::error!("arrêt de {id} : {}", runtime_err(e)),
             }
         });
         Ok(())
@@ -871,7 +919,13 @@ impl Driver for RuntimeDriver {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .and_then(|n| n.namespace.parse::<NamespacePath>().ok());
+        if instance_prefix(id).is_some_and(|p| self.declared().contains(p))
+            && let Err(e) = self.0.archive.keep(id, &self.0.rt.log_path(id))
+        {
+            ruche_journal::warn!("journal de {id} non gardé : {e}");
+        }
         self.cleanup(id)?;
+        ruche_journal::detail!("instance {id} retirée");
         if let Some(ns) = ns {
             self.forget(id, &ns).await;
         }
@@ -929,10 +983,10 @@ impl RuntimeDriver {
         let text = String::from_utf8_lossy(&out);
         let tail: Vec<&str> = text.lines().rev().take(5).collect();
         let code = code.map_or("inconnu (tué)".to_string(), |c| c.to_string());
-        eprintln!("ruche : instance {id} terminée, code {code}");
+        ruche_journal::warn!("instance {id} terminée, code {code}");
         for l in tail.iter().rev() {
             let l: String = l.chars().take(200).collect();
-            eprintln!("ruche :   | {l}");
+            ruche_journal::warn!("  | {l}");
         }
     }
 
@@ -948,7 +1002,7 @@ impl RuntimeDriver {
         if *alloc != before
             && let Err(e) = self.save_alloc(&alloc).await
         {
-            eprintln!("ruche : {e}");
+            ruche_journal::error!("{e}");
         }
     }
 }

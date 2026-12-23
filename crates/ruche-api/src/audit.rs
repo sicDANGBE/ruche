@@ -140,7 +140,7 @@ impl FileTrail {
                 old.push(format!(".rompu-{now}"));
                 let old = PathBuf::from(old);
                 std::fs::rename(path, &old).map_err(|e| format!("{} : {e}", path.display()))?;
-                eprintln!("ruche : ATTENTION, {e} ; gardé dans {}", old.display());
+                ruche_journal::error!("ATTENTION, {e} ; gardé dans {}", old.display());
                 let log = AuditLog::open(path).map_err(|e| e.to_string())?;
                 (log, Some((e, old)))
             }

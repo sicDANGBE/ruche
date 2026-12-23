@@ -437,8 +437,12 @@ ruche server                # démarre le démon (unité systemd fournie)
 ruche unlock                # fournit 2 parts sur 3
 ruche apply -f <fichier|dossier>
 ruche get|delete <type> [nom] [-n namespace]
-ruche status                # état des services et des instances
-ruche logs <service>
+ruche status                # état des services et des instances, raison d'une attente
+ruche logs [-f] [-l N] [--niveau erreur|avertissement|info|detail]   # journal de Ruche
+ruche logs <service> -n <namespace> [-f] [-l N] [-p]   # -p : dernière instance retirée
+ruche restart <service> -n <namespace>
+ruche completion <bash|zsh|fish>
+ruche help [commande]
 ruche audit verify
 ruche join <adresse>        # hors jalon 1 : interface présente, renvoie « pas encore disponible »
 ```

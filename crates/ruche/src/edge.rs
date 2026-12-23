@@ -71,7 +71,7 @@ impl StateCerts {
                             p.remove(&key);
                         }
                     }
-                    Err(e) => eprintln!("ruche : enregistrement de {key} : {e}"),
+                    Err(e) => ruche_journal::error!("enregistrement de {key} : {e}"),
                 }
             }
         });
@@ -159,14 +159,14 @@ async fn acme_loop(
                 }
                 Ok(Outcome::Issued) => {
                     retry.remove(&host);
-                    eprintln!("ruche : certificat obtenu pour {host}");
+                    ruche_journal::info!("certificat obtenu pour {host}");
                 }
                 Err(e) => {
                     let wait = retry
                         .get(&host)
                         .map_or(ACME_RETRY, |(_, d)| (*d * 2).min(ACME_RETRY_MAX));
-                    eprintln!(
-                        "ruche : certificat pour {host} : error[{}]: {e} (nouvel essai dans {} s)",
+                    ruche_journal::error!(
+                        "certificat pour {host} : error[{}]: {e} (nouvel essai dans {} s)",
                         e.code(),
                         wait.as_secs()
                     );
@@ -212,7 +212,7 @@ impl Edge {
         let (rx2, certs2) = (rx.clone(), certs.clone());
         let ingress_task = tokio::spawn(async move {
             if let Err(e) = ruche_proxy::run_ingress(ingress, rx2, certs2, srx).await {
-                eprintln!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
+                ruche_journal::error!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
             }
         });
         let acme = tokio::spawn(acme_loop(certs, cfg, state, keyring.watch()));
@@ -241,7 +241,7 @@ impl Edge {
                         ns.clone(),
                         tokio::spawn(async move {
                             if let Err(err) = e.serve(l).await {
-                                eprintln!("ruche : sortie {addr} : {err}");
+                                ruche_journal::error!("sortie {addr} : {err}");
                             }
                         }),
                     );
@@ -249,7 +249,7 @@ impl Edge {
                 Err(e) => {
                     let msg = e.to_string();
                     if self.egress_failed.get(ns) != Some(&msg) {
-                        eprintln!("ruche : sortie du projet {ns} ({addr}) : {msg}");
+                        ruche_journal::error!("sortie du projet {ns} ({addr}) : {msg}");
                         self.egress_failed.insert(ns.clone(), msg);
                     }
                 }

@@ -278,6 +278,7 @@ fn http(port: &str) -> ExitCode {
         Ok(l) => l,
         Err(e) => return code(e),
     };
+    println!("écoute sur {port}");
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let mut line = String::new();
@@ -285,6 +286,9 @@ fn http(port: &str) -> ExitCode {
             continue;
         }
         let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+        if path != "/" {
+            println!("reçu {path}");
+        }
         let (status, body) = if path == "/" {
             (200, "ok".to_string())
         } else if let Some(k) = path.strip_prefix("/env/") {

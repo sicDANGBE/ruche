@@ -70,7 +70,7 @@ impl NodeDebugger {
         let helper = std::env::current_exe().map_err(|e| e.to_string())?;
         let rt = DebugRuntime::new(dir, cgroup(apps), helper).map_err(text)?;
         for s in rt.prepare().await.map_err(text)? {
-            eprintln!("ruche : session de débogage {s} d'un démon précédent effacée");
+            ruche_journal::info!("session de débogage {s} d'un démon précédent effacée");
         }
         driver.release_old_sessions().await;
         Ok(Arc::new(NodeDebugger {
@@ -279,7 +279,7 @@ impl NodeDebugger {
         for id in [Some(&s.id), s.copy.as_ref().map(|_| &s.instance)] {
             let Some(id) = id else { continue };
             if let Err(e) = self.rt.close(id).await {
-                eprintln!("ruche : fermeture de {id} : {}", text(e));
+                ruche_journal::error!("fermeture de {id} : {}", text(e));
             }
         }
         if s.trace.is_some() {

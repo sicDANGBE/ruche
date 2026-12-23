@@ -791,7 +791,7 @@ impl Scribe {
         match done.await {
             Ok(_) => true,
             Err(e) => {
-                eprintln!("ruche : {e} ({action} {}, {})", self.target, id.name);
+                ruche_journal::error!("{e} ({action} {}, {})", self.target, id.name);
                 self.broken.notify_one();
                 false
             }
@@ -1027,7 +1027,7 @@ async fn run(
     });
     let done = commit(ctx, id, closed, target, outcome, Some(details));
     if let Err(e) = done.await {
-        eprintln!("ruche : {e} ({closed} {target}, {})", id.name);
+        ruche_journal::error!("{e} ({closed} {target}, {})", id.name);
     }
 }
 

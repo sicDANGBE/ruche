@@ -67,7 +67,9 @@ pub async fn run_ingress(
                         shutdown.clone(),
                     )))
                 }
-                Err(e) => eprintln!("error[R0706]: port {} indisponible : {e}", cfg.http),
+                Err(e) => {
+                    ruche_journal::error!("error[R0706]: port {} indisponible : {e}", cfg.http)
+                }
             },
             (false, Some(t)) => {
                 t.abort();
@@ -76,7 +78,7 @@ pub async fn run_ingress(
             _ => {}
         }
         for (port, e) in ports.sync().await {
-            eprintln!("error[R0706]: port {port} indisponible : {e}");
+            ruche_journal::error!("error[R0706]: port {port} indisponible : {e}");
         }
         tokio::select! {
             r = table.changed() => if r.is_err() { break },

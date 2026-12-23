@@ -1,13 +1,17 @@
 //! Tests de la ligne de commande contre un serveur d'API lancé dans le test.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use assert_cmd::Command;
-use ruche_api::{ApiContext, FileTrail, Locked, Mfa, NoDebugger, Sealer, TraceKeys, serve};
+use ruche_api::{
+    ApiContext, FileTrail, Locked, LogFile, Mfa, NoDebugger, Operator, Sealer, ServiceView,
+    TraceKeys, serve,
+};
 use ruche_authz::{Identity, Role, RoleBinding};
 use ruche_config::{ObjectKey, SecretSource};
-use ruche_core::NamespacePath;
+use ruche_core::{Name, NamespacePath};
 use ruche_state::{Options, StateNode};
 
 const PIN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -35,6 +39,34 @@ impl Sealer for Open {
     fn open_label(&self, _: &NamespacePath, _: &str, p: &[u8]) -> Result<Vec<u8>, Locked> {
         Ok(p.to_vec())
     }
+}
+
+/// Un service `a/x/web` qui a une instance, dont le journal est `.0`.
+struct OneInstance(PathBuf);
+
+const INSTANCE: &str = "web-01234567-89abcdef-0";
+
+impl Operator for OneInstance {
+    fn services(&self) -> Option<BTreeMap<String, ServiceView>> {
+        let v = ServiceView {
+            instances: vec![(INSTANCE.into(), "démarrage".into())],
+            ready: 0,
+            message: Some("redémarrage dans 4 s".into()),
+        };
+        Some(BTreeMap::from([("a/x/web".to_owned(), v)]))
+    }
+    fn logs(&self, _: &NamespacePath, name: &Name) -> Vec<LogFile> {
+        let mine = name.as_str() == "web" && self.0.exists();
+        let l = LogFile {
+            instance: INSTANCE.into(),
+            path: self.0.clone(),
+        };
+        mine.then_some(l).into_iter().collect()
+    }
+    fn previous_log(&self, _: &NamespacePath, _: &Name) -> Option<LogFile> {
+        None
+    }
+    fn restart(&self, _: &NamespacePath, _: &Name) {}
 }
 
 struct Server {
@@ -76,6 +108,8 @@ fn server() -> Server {
             mfa: Mfa::new(state.clone(), Arc::new(Open)),
             keys: TraceKeys::new(state.clone(), Arc::new(Open)),
             debugger: Arc::new(NoDebugger),
+            operator: Arc::new(OneInstance(d.join("web.log"))),
+            journal: d.clone(),
             sessions: Arc::default(),
             refusals: Arc::default(),
             state: state.clone(),
@@ -478,4 +512,188 @@ fn check_reports_erasable_trace() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("W0008"));
+}
+
+/// Sorties standard et d'erreur d'une commande qui réussit.
+fn outputs(c: &mut Command) -> (String, String) {
+    let o = c.assert().success();
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+    (text(&o.get_output().stdout), text(&o.get_output().stderr))
+}
+
+fn with_services(names: &[(&str, &str)]) -> Server {
+    let s = server();
+    let f = s.dir.path().join("w.toml");
+    for (ns, name) in names {
+        std::fs::write(&f, service(ns, name)).unwrap();
+        outputs(ruche(&s.socket).args(["apply", "-f"]).arg(&f));
+    }
+    s
+}
+
+#[test]
+fn logs_print_only_the_journal_on_stdout() {
+    let s = with_services(&[("a/x", "web"), ("a/x", "api")]);
+    std::fs::write(s.dir.path().join("web.log"), "un\ndeux\ntrois\n").unwrap();
+    let (out, err) = outputs(ruche(&s.socket).args(["logs", "web", "-n", "a/x", "-l", "2"]));
+    assert_eq!(out, "deux\ntrois\n");
+    assert!(err.contains(INSTANCE), "{err}");
+    // Aucun journal : on dit où chercher.
+    let o = ruche(&s.socket)
+        .args(["logs", "api", "-n", "a/x"])
+        .assert()
+        .failure();
+    let err = String::from_utf8_lossy(&o.get_output().stderr).to_string();
+    assert!(
+        err.contains("R1302") && err.contains("ruche status"),
+        "{err}"
+    );
+}
+
+#[test]
+fn status_says_what_blocks() {
+    let s = with_services(&[("a/x", "web"), ("b/y", "api")]);
+    let (out, _) = outputs(ruche(&s.socket).arg("status"));
+    assert!(
+        out.contains("a/x/web") && out.contains("en attente"),
+        "{out}"
+    );
+    assert!(out.contains(&format!("{INSTANCE} (démarrage)")), "{out}");
+    assert!(out.contains("↳ redémarrage dans 4 s"), "{out}");
+    assert!(out.contains("b/y/api"), "{out}");
+    let (out, _) = outputs(ruche(&s.socket).args(["status", "-n", "a", "--json"]));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["services"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn get_shows_one_object_or_json() {
+    let s = with_services(&[("a/x", "web")]);
+    let (out, _) = outputs(ruche(&s.socket).args(["get", "service", "web", "-n", "a/x"]));
+    assert!(out.starts_with("service/a/x/web (révision 1)"), "{out}");
+    assert!(out.contains("resources.memory"), "{out}");
+    let (out, _) = outputs(ruche(&s.socket).args(["get", "service", "--json"]));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v[0]["key"], "service/a/x/web");
+}
+
+/// Propositions pour `line`, dont le dernier mot est en cours de saisie.
+fn proposed(s: &Server, line: &[&str]) -> Vec<String> {
+    let o = Command::cargo_bin("ruche")
+        .unwrap()
+        .env("RUCHE_COMPLETE", "bash")
+        .env("RUCHE_SOCKET", &s.socket)
+        .env("_CLAP_IFS", "\n")
+        .env("_CLAP_COMPLETE_INDEX", line.len().to_string())
+        .args(["--", "ruche"])
+        .args(line)
+        .assert()
+        .success();
+    let out = String::from_utf8(o.get_output().stdout.clone()).unwrap();
+    out.lines().map(|l| l.trim().to_owned()).collect()
+}
+
+#[test]
+fn completion_offers_commands_options_and_live_names() {
+    let s = with_services(&[("a/x", "web"), ("b/y", "api"), ("b/y", "web")]);
+    assert_eq!(proposed(&s, &["lo"]), ["logs"]);
+    assert_eq!(proposed(&s, &["logs", "--sui"]), ["--suivre"]);
+    assert_eq!(proposed(&s, &["get", "por"]), ["porte"]);
+    assert_eq!(proposed(&s, &["logs", ""])[..2], ["api", "web"]);
+    assert_eq!(proposed(&s, &["logs", "-n", "a/x", ""])[0], "web");
+    // Le namespace suit le service déjà nommé.
+    assert_eq!(proposed(&s, &["logs", "api", "-n", ""]), ["b/y"]);
+    assert_eq!(proposed(&s, &["logs", "web", "-n", ""]), ["a/x", "b/y"]);
+    assert_eq!(proposed(&s, &["logs", "web", "--instance", ""]), [INSTANCE]);
+    assert_eq!(proposed(&s, &["delete", "service", "a"]), ["api"]);
+}
+
+#[test]
+fn completion_stays_quiet_without_a_daemon() {
+    let o = Command::cargo_bin("ruche")
+        .unwrap()
+        .env("RUCHE_COMPLETE", "fish")
+        .env("RUCHE_SOCKET", "/nonexistent/api.sock")
+        .args(["--", "ruche", "logs", "w"])
+        .assert()
+        .success();
+    assert!(o.get_output().stdout.is_empty());
+    assert!(o.get_output().stderr.is_empty());
+}
+
+/// Le script zsh chargé depuis `fpath` doit appeler la fonction qu'il déclare :
+/// son nom vient de clap_complete et peut changer avec lui.
+#[test]
+fn zsh_script_calls_the_function_it_declares() {
+    let (out, _) = outputs(
+        Command::cargo_bin("ruche")
+            .unwrap()
+            .args(["completion", "zsh"]),
+    );
+    let f = "_clap_dynamic_completer_ruche";
+    assert!(out.contains(&format!("function {f}()")), "{out}");
+    assert!(out.contains(&format!("{f} \"$@\"")), "{out}");
+}
+
+/// `ruche logs` seul montre le journal de Ruche, démon en marche ou arrêté.
+#[test]
+fn logs_of_the_daemon_by_level() {
+    let s = server();
+    let line = |n: u64, level: &str, text: &str| {
+        format!("{{\"at_ms\":{n}000,\"niveau\":\"{level}\",\"texte\":\"{text}\"}}\n")
+    };
+    let main = line(1, "info", "prêt") + &line(2, "erreur", "port 443 pris");
+    std::fs::write(s.dir.path().join("ruche.log"), main).unwrap();
+    let detail = line(3, "detail", "API : GET /v1/status");
+    std::fs::write(s.dir.path().join("ruche-detail.log"), detail).unwrap();
+    let out = |socket: &Path, args: &[&str]| {
+        let o = ruche(socket).arg("logs").args(args).output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (o.status.success(), text(&o.stdout), text(&o.stderr))
+    };
+    let error = "1970-01-01 00:00:02  erreur         port 443 pris\n";
+    let info = format!("1970-01-01 00:00:01  info           prêt\n{error}");
+    let all = format!("{info}1970-01-01 00:00:03  detail         API : GET /v1/status\n");
+    let data = s.dir.path().to_str().unwrap();
+    let absent = s.dir.path().join("absent.sock");
+    for socket in [&s.socket, &absent] {
+        let get = |args: &[&str]| out(socket, &[args, &["--data", data]].concat()).1;
+        assert_eq!(get(&[]), info);
+        assert_eq!(get(&["--niveau", "erreur"]), error);
+        assert_eq!(get(&["--niveau", "detail"]), all);
+        assert_eq!(get(&["-l", "1"]), error);
+    }
+    let (_, _, e) = out(&absent, &["--data", data]);
+    assert!(e.contains("le démon ne répond pas"), "{e}");
+    let (ok, _, e) = out(&absent, &["--data", "/nulle/part"]);
+    assert!(!ok && e.contains("ruche server"), "{e}");
+
+    // Les niveaux ne valent que pour Ruche, et un service a un namespace.
+    let (ok, _, e) = out(&s.socket, &["web", "-n", "a/x", "--niveau", "erreur"]);
+    assert!(!ok && e.contains("ne s'emploie pas avec"), "{e}");
+    let (ok, _, e) = out(&s.socket, &["web"]);
+    assert!(!ok && e.contains("--namespace"), "{e}");
+    let (ok, _, e) = out(&s.socket, &["--niveau", "fort"]);
+    assert!(!ok && e.contains("avertissement"), "{e}");
+}
+
+/// Un démarrage manqué laisse sa raison dans le journal.
+#[test]
+fn a_failed_start_is_in_the_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let data = d.path().join("data");
+    let run = |args: &[&str]| {
+        let mut c = Command::cargo_bin("ruche").unwrap();
+        c.args(args).arg("--data").arg(&data);
+        c.arg("--socket").arg("/dev/null/api.sock");
+        c.output().unwrap()
+    };
+    assert!(run(&["init"]).status.success());
+    assert!(!run(&["server", "--sans-conteneurs"]).status.success());
+    let o = run(&["logs", "--niveau", "erreur"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        text.contains("erreur") && text.contains("/dev/null"),
+        "{text}"
+    );
 }
