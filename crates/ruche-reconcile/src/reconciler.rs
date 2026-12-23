@@ -89,8 +89,17 @@ pub struct ServiceStatus {
     pub ready: Vec<String>,
     /// Dernier message (attente, erreur).
     pub message: Option<String>,
+    /// Vrai si ce message est un échec, pas une simple attente.
+    pub problem: bool,
     /// Instances présentes et leur état.
     pub instances: BTreeMap<String, InstanceState>,
+}
+
+impl ServiceStatus {
+    fn failed(&mut self, msg: String) {
+        self.message = Some(msg);
+        self.problem = true;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -411,7 +420,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             Err(msg) => {
                 // Rien n'est arrêté : les instances en place continuent de servir.
                 let svc = self.services.get_mut(prefix).expect("service connu");
-                svc.status.message = Some(msg);
+                svc.status.failed(msg);
                 svc.status.ready = ready_ids(svc);
                 return;
             }
@@ -473,6 +482,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         svc.status.message = (svc.failed_config.as_deref() == Some(wanted.as_str())).then(|| {
             "mise à jour en échec (sonde) : la version précédente reste en service".to_string()
         });
+        svc.status.problem = svc.status.message.is_some();
         let target_values = if target_config == wanted {
             values
         } else {
@@ -500,7 +510,9 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     match self.fencer.acquire(spec).await {
                         Ok(e) => Some(e),
                         Err(e) => {
-                            self.message(prefix, format!("jeton d'isolement refusé : {e}"));
+                            if let Some(svc) = self.services.get_mut(prefix) {
+                                svc.status.failed(format!("jeton d'isolement refusé : {e}"));
+                            }
                             return;
                         }
                     }
@@ -536,7 +548,8 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     Err(e) => {
                         let svc = self.services.get_mut(prefix).expect("service connu");
                         svc.fail(now);
-                        svc.status.message = Some(format!("création de {id} en échec : {e}"));
+                        svc.status
+                            .failed(format!("création de {id} en échec : {e}"));
                     }
                 }
             }
@@ -554,7 +567,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                             t.state = InstanceState::Stopping;
                         }
                     }
-                    Err(e) => svc.status.message = Some(format!("arrêt de {id} en échec : {e}")),
+                    Err(e) => svc.status.failed(format!("arrêt de {id} en échec : {e}")),
                 }
             }
             Action::Resize { id, cpu, memory } => {
@@ -567,9 +580,9 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                             t.memory = memory;
                         }
                     }
-                    Err(e) => {
-                        svc.status.message = Some(format!("redimensionnement de {id} refusé : {e}"))
-                    }
+                    Err(e) => svc
+                        .status
+                        .failed(format!("redimensionnement de {id} refusé : {e}")),
                 }
             }
             Action::Forget { id } => {
@@ -584,7 +597,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             Action::RolloutFailed { config } => {
                 let svc = self.services.get_mut(prefix).expect("service connu");
                 svc.failed_config = Some(config);
-                svc.status.message = Some(
+                svc.status.failed(
                     "mise à jour en échec (sonde) : la version précédente reste en service".into(),
                 );
             }

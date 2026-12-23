@@ -80,7 +80,7 @@ un site web, leurs entrées HTTPS (`porte`) et les sorties permises à n8n
 ruche apply -f examples/maison --dry-run   # vérification locale, rien n'est envoyé
 ruche apply -f examples/maison
 ruche status                               # chaque service, et ce qui bloque
-journalctl -u ruche -f                     # ce que fait Ruche
+ruche logs -f                              # ce que fait Ruche, en continu
 ```
 
 ### Suivre et dépanner un service
@@ -105,11 +105,29 @@ ruche restart n8n -n maison/automatisation             # une instance neuve
   `debug` seul n'y donne pas accès.
 - Les lignes ne sont pas datées par Ruche, et un journal n'est pas limité en
   taille : une application très bavarde peut remplir le disque.
-- Quand une instance s'arrête seule, son code de sortie est dans
-  `journalctl -u ruche`.
+- Quand une instance s'arrête seule, son code de sortie est dans `ruche logs`.
+
+### Le journal de Ruche
+
+Sans nom de service, `ruche logs` montre ce que fait Ruche lui-même, daté (UTC) :
+
+```sh
+ruche logs                            # les 100 derniers messages
+ruche logs -f                         # en continu
+ruche logs --niveau erreur            # seulement les erreurs
+ruche logs --niveau avertissement     # les erreurs et les avertissements
+ruche logs --niveau detail            # tout, y compris chaque appel à l'API
+```
+
+- Si le démon est arrêté ou ne démarre pas, la même commande, lancée en root, lit
+  le journal sur le disque (`--data` si le dossier n'est pas `/var/lib/ruche`).
+- Il occupe au plus 16 Mio : les messages les plus anciens s'effacent. Les détails
+  ont leur propre fichier et ne chassent jamais une erreur.
+- Il nomme tous les services et cite les dernières lignes d'une instance arrêtée :
+  il est réservé à l'administrateur de la plateforme.
 
 Le certificat de chaque `porte` est demandé à Let's Encrypt (défi TLS-ALPN sur
-le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affiche
+le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
 « certificat obtenu pour … » quand c'est fait.
 
 ## 7. Ce qu'il faut savoir ensuite
@@ -127,7 +145,7 @@ le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affic
 - **Mise à jour depuis le jalon 1** : cette version écrivait les secrets résolus
   dans `instances/<id>/spec.json`, lisible par les autres comptes de la machine.
   Le démon nettoie ces fichiers à son démarrage et l'annonce dans
-  `journalctl -u ruche`. Si d'autres comptes ont pu ouvrir une session sur cette
+  `ruche logs`. Si d'autres comptes ont pu ouvrir une session sur cette
   machine, ou si son disque a été sauvegardé ou copié, changez ces secrets.
 - La racine des conteneurs est en lecture seule : une image qui écrit hors de
   ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`.

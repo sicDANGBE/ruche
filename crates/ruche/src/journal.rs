@@ -60,7 +60,7 @@ impl Archive {
             if !instance_prefix(&id).is_some_and(&exists)
                 && let Err(e) = std::fs::remove_file(&path)
             {
-                eprintln!("ruche : {} : {e}", path.display());
+                ruche_journal::warn!("{} : {e}", path.display());
             }
         }
     }

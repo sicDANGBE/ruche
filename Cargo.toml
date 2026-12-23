@@ -30,6 +30,7 @@ ruche-dns = { path = "crates/ruche-dns" }
 ruche-proxy = { path = "crates/ruche-proxy" }
 ruche-reconcile = { path = "crates/ruche-reconcile" }
 ruche-debug = { path = "crates/ruche-debug" }
+ruche-journal = { path = "crates/ruche-journal" }
 ruche-api = { path = "crates/ruche-api" }
 ruche-cli = { path = "crates/ruche-cli" }
 clap = { version = "4.6", features = ["derive", "env"] }

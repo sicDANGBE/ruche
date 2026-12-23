@@ -270,6 +270,7 @@ impl Env {
             keys: TraceKeys::with_clock(self.state.clone(), sealer.clone(), clock),
             debugger: self.debugger.clone(),
             operator: self.operator.clone(),
+            journal: self.dir.path().to_owned(),
             sessions: self.sessions.clone(),
             refusals: Refusals::new(20, std::time::Duration::from_secs(3)),
             state: self.state.clone(),

@@ -4,6 +4,7 @@
 mod aide;
 mod complete;
 mod debug;
+mod journal;
 mod logs;
 mod mfa;
 mod secret;
@@ -12,12 +13,13 @@ mod status;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::builder::PossibleValuesParser;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 use clap_complete::ArgValueCandidates as Noms;
 use ruche_api::ApiClient;
 use ruche_config::{Kind, Severity, SourceMap};
 pub(crate) use ruche_core::utc;
+use ruche_journal::Level;
 use serde_json::Value;
 
 pub use aide::parse;
@@ -141,14 +143,23 @@ pub enum Commande {
         #[arg(long)]
         json: bool,
     },
-    /// Affiche ce qu'écrit un service (sortie standard et erreurs).
+    /// Journal de Ruche, ou d'un service.
+    ///
+    /// Sans nom de service : ce que fait Ruche lui-même, classé par niveau et
+    /// lisible même si le démon est arrêté (en root). Avec un nom : ce qu'écrit
+    /// ce service, sur sa sortie standard et ses erreurs.
     #[command(after_help = "Exemples :
+  ruche logs                                 ce que fait Ruche
+  ruche logs -f --niveau detail              tout, en continu (Ctrl-C pour finir)
+  ruche logs --niveau erreur                 seulement les erreurs
   ruche logs web -n maison/site              les 100 dernières lignes
-  ruche logs web -n maison/site -f           suit le journal (Ctrl-C pour finir)
+  ruche logs web -n maison/site -f           suit le journal
   ruche logs web -n maison/site -p           l'instance d'avant : pourquoi s'est-elle arrêtée ?
   ruche logs web -n maison/site -l 5000 | grep erreur
 
-Le journal du démon lui-même : `journalctl -u ruche`.")]
+Niveaux : `avertissement` montre aussi les erreurs, `info` (par défaut) montre
+en plus ce que fait Ruche, `detail` chaque appel à l'API et chaque étape. Un
+service écrit dans son propre format : son journal n'a pas de niveaux.")]
     Logs(LogsArgs),
     /// Relance un service : une instance neuve remplace l'actuelle.
     ///
@@ -218,15 +229,29 @@ fn kinds() -> PossibleValuesParser {
     PossibleValuesParser::new(Kind::ALL.map(Kind::as_str))
 }
 
+fn levels() -> impl TypedValueParser<Value = Level> {
+    PossibleValuesParser::new(Level::ALL.map(Level::as_str))
+        .map(|s| Level::parse(&s).expect("valeur vérifiée"))
+}
+
 /// Arguments de `ruche logs`.
 #[derive(Debug, clap::Args)]
 pub struct LogsArgs {
-    /// Service.
-    #[arg(add = Noms::new(complete::services))]
-    pub service: String,
-    /// Namespace.
-    #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
-    pub namespace: String,
+    /// Service ; sans lui, le journal de Ruche.
+    #[arg(requires = "namespace", add = Noms::new(complete::services))]
+    pub service: Option<String>,
+    /// Namespace du service.
+    #[arg(short = 'n', long, requires = "service", add = Noms::new(complete::namespaces))]
+    pub namespace: Option<String>,
+    /// Journal de Ruche : ce niveau et les plus graves.
+    #[arg(
+        long,
+        alias = "level",
+        value_name = "NIVEAU",
+        value_parser = levels(),
+        conflicts_with = "service"
+    )]
+    pub niveau: Option<Level>,
     /// Continue à afficher les nouvelles lignes, même si l'instance est remplacée (ou `--follow`).
     #[arg(short = 'f', long, alias = "follow")]
     pub suivre: bool,
@@ -241,11 +266,20 @@ pub struct LogsArgs {
     pub lignes: u32,
     /// Journal de la dernière instance retirée, par exemple après un arrêt
     /// brutal. Montré d'office si aucune instance n'est présente (ou `--previous`).
-    #[arg(short = 'p', long, alias = "previous", conflicts_with = "suivre")]
+    #[arg(
+        short = 'p',
+        long,
+        alias = "previous",
+        conflicts_with = "suivre",
+        requires = "service"
+    )]
     pub precedente: bool,
     /// Une seule instance (toutes celles présentes sinon).
-    #[arg(long, add = Noms::new(complete::instances))]
+    #[arg(long, requires = "service", add = Noms::new(complete::instances))]
     pub instance: Option<String>,
+    /// Dossier de données de Ruche, où lire son journal si le démon est arrêté.
+    #[arg(long, default_value = "/var/lib/ruche")]
+    pub data: PathBuf,
 }
 
 /// Actions sur l'audit.

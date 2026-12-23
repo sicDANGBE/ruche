@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use ruche_config::{Kind, Object, ServiceSpec};
 use ruche_core::NamespacePath;
 use ruche_dns::{DnsServer, Zone};
+use ruche_journal::Level;
 use ruche_net::PortRange;
 use ruche_net::nft::{self, FirewallSpec};
 use ruche_reconcile::{Fencer, Reconciler};
@@ -83,7 +84,7 @@ fn firewall() -> Result<(), String> {
     let sysctl = "/proc/sys/net/ipv4/ip_local_reserved_ports";
     let existing = std::fs::read_to_string(sysctl).unwrap_or_default();
     if let Err(e) = std::fs::write(sysctl, ruche_net::reserved_ports_sysctl(&existing, &range)) {
-        eprintln!("ruche : avertissement : {sysctl} : {e}");
+        ruche_journal::warn!("{sysctl} : {e}");
     }
     Ok(())
 }
@@ -152,7 +153,7 @@ async fn sync_dns(
             Err(e) => {
                 let msg = e.to_string();
                 if failed.get(&ns) != Some(&msg) {
-                    eprintln!("ruche : DNS du projet {ns} : {msg}");
+                    ruche_journal::error!("DNS du projet {ns} : {msg}");
                     failed.insert(ns, msg);
                 }
             }
@@ -160,7 +161,7 @@ async fn sync_dns(
     }
 }
 
-/// Journalise les changements d'état des services (journald via stderr).
+/// Journalise les changements d'état des services.
 fn log_changes(
     before: &BTreeMap<String, ruche_reconcile::ServiceStatus>,
     now: &BTreeMap<String, ruche_reconcile::ServiceStatus>,
@@ -178,8 +179,13 @@ fn log_changes(
     };
     for (name, s) in now {
         if before.get(name).map(shape) != Some(shape(s)) {
+            let level = match s.problem {
+                true => Level::Error,
+                false => Level::Info,
+            };
             let msg = s.message.as_deref().unwrap_or("");
-            eprintln!("ruche : {name} : {} prête(s) {msg}", s.ready.len());
+            let text = format!("{name} : {} prête(s) {msg}", s.ready.len());
+            ruche_journal::emit(level, text.trim_end());
         }
     }
 }
@@ -212,8 +218,8 @@ pub async fn start(
     )?;
     let purged = driver.purger_specs();
     if purged > 0 {
-        eprintln!(
-            "ruche : secrets retirés de {purged} fichier(s) écrits par une version antérieure ; \
+        ruche_journal::warn!(
+            "secrets retirés de {purged} fichier(s) écrits par une version antérieure ; \
              si d'autres comptes existent sur cette machine, changez ces secrets"
         );
     }
@@ -226,7 +232,7 @@ pub async fn start(
     );
     let adopted = rec.adopt().await?;
     if adopted > 0 {
-        eprintln!("ruche : {adopted} instance(s) reprise(s)");
+        ruche_journal::info!("{adopted} instance(s) reprise(s)");
     }
     let endpoints = rec.endpoints();
     let upstream = upstream_dns();
@@ -245,6 +251,7 @@ pub async fn start(
         let mut dns = BTreeMap::new();
         let mut failed = BTreeMap::new();
         let mut last = BTreeMap::new();
+        let mut told: Vec<String> = Vec::new();
         let mut names = None;
         let mut interval = tokio::time::interval(TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -268,9 +275,15 @@ pub async fn start(
             let eps = endpoints.borrow().clone();
             sync_dns(&driver, &state, &eps, &mut dns, &mut failed, upstream).await;
             let (table, log) = driver.route_table(&eps).await;
-            for l in log {
-                eprintln!("ruche : {l}");
+            // La table est refaite à chaque tour : ne dire que le nouveau.
+            for l in log.iter().filter(|l| !told.contains(l)) {
+                let level = match l.contains("error[") {
+                    true => Level::Error,
+                    false => Level::Info,
+                };
+                ruche_journal::emit(level, l);
             }
+            told = log;
             let table = Arc::new(table);
             edge.table.send_if_modified(|t| {
                 let changed = **t != *table;

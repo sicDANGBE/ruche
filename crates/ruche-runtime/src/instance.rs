@@ -193,7 +193,7 @@ impl Runtime {
             .filter(|f| match purge_spec(f) {
                 Ok(changed) => changed,
                 Err(e) => {
-                    eprintln!("ruche : {} : purge impossible : {e}", f.display());
+                    ruche_journal::error!("{} : purge impossible : {e}", f.display());
                     false
                 }
             })

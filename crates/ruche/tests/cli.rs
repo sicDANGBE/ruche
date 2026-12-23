@@ -109,6 +109,7 @@ fn server() -> Server {
             keys: TraceKeys::new(state.clone(), Arc::new(Open)),
             debugger: Arc::new(NoDebugger),
             operator: Arc::new(OneInstance(d.join("web.log"))),
+            journal: d.clone(),
             sessions: Arc::default(),
             refusals: Arc::default(),
             state: state.clone(),
@@ -632,4 +633,67 @@ fn zsh_script_calls_the_function_it_declares() {
     let f = "_clap_dynamic_completer_ruche";
     assert!(out.contains(&format!("function {f}()")), "{out}");
     assert!(out.contains(&format!("{f} \"$@\"")), "{out}");
+}
+
+/// `ruche logs` seul montre le journal de Ruche, démon en marche ou arrêté.
+#[test]
+fn logs_of_the_daemon_by_level() {
+    let s = server();
+    let line = |n: u64, level: &str, text: &str| {
+        format!("{{\"at_ms\":{n}000,\"niveau\":\"{level}\",\"texte\":\"{text}\"}}\n")
+    };
+    let main = line(1, "info", "prêt") + &line(2, "erreur", "port 443 pris");
+    std::fs::write(s.dir.path().join("ruche.log"), main).unwrap();
+    let detail = line(3, "detail", "API : GET /v1/status");
+    std::fs::write(s.dir.path().join("ruche-detail.log"), detail).unwrap();
+    let out = |socket: &Path, args: &[&str]| {
+        let o = ruche(socket).arg("logs").args(args).output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (o.status.success(), text(&o.stdout), text(&o.stderr))
+    };
+    let error = "1970-01-01 00:00:02  erreur         port 443 pris\n";
+    let info = format!("1970-01-01 00:00:01  info           prêt\n{error}");
+    let all = format!("{info}1970-01-01 00:00:03  detail         API : GET /v1/status\n");
+    let data = s.dir.path().to_str().unwrap();
+    let absent = s.dir.path().join("absent.sock");
+    for socket in [&s.socket, &absent] {
+        let get = |args: &[&str]| out(socket, &[args, &["--data", data]].concat()).1;
+        assert_eq!(get(&[]), info);
+        assert_eq!(get(&["--niveau", "erreur"]), error);
+        assert_eq!(get(&["--niveau", "detail"]), all);
+        assert_eq!(get(&["-l", "1"]), error);
+    }
+    let (_, _, e) = out(&absent, &["--data", data]);
+    assert!(e.contains("le démon ne répond pas"), "{e}");
+    let (ok, _, e) = out(&absent, &["--data", "/nulle/part"]);
+    assert!(!ok && e.contains("ruche server"), "{e}");
+
+    // Les niveaux ne valent que pour Ruche, et un service a un namespace.
+    let (ok, _, e) = out(&s.socket, &["web", "-n", "a/x", "--niveau", "erreur"]);
+    assert!(!ok && e.contains("ne s'emploie pas avec"), "{e}");
+    let (ok, _, e) = out(&s.socket, &["web"]);
+    assert!(!ok && e.contains("--namespace"), "{e}");
+    let (ok, _, e) = out(&s.socket, &["--niveau", "fort"]);
+    assert!(!ok && e.contains("avertissement"), "{e}");
+}
+
+/// Un démarrage manqué laisse sa raison dans le journal.
+#[test]
+fn a_failed_start_is_in_the_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let data = d.path().join("data");
+    let run = |args: &[&str]| {
+        let mut c = Command::cargo_bin("ruche").unwrap();
+        c.args(args).arg("--data").arg(&data);
+        c.arg("--socket").arg("/dev/null/api.sock");
+        c.output().unwrap()
+    };
+    assert!(run(&["init"]).status.success());
+    assert!(!run(&["server", "--sans-conteneurs"]).status.success());
+    let o = run(&["logs", "--niveau", "erreur"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        text.contains("erreur") && text.contains("/dev/null"),
+        "{text}"
+    );
 }

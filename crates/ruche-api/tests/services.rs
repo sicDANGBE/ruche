@@ -148,3 +148,57 @@ async fn rights_apply_to_logs_restart_and_status() {
         "{audit}"
     );
 }
+
+/// Le journal du démon : filtré par niveau, suivi, réservé à la plateforme.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_journal_is_for_the_platform_admin() {
+    use ruche_journal::Level;
+    let env = start(admin(), false).await;
+    ruche_journal::open(env.dir.path()).unwrap();
+    let c = ApiClient::new(&env.socket);
+    ruche_journal::keep(Level::Error, "panne");
+    ruche_journal::keep(Level::Info, "routine");
+
+    let texts = |b: &[u8]| -> Vec<String> {
+        let lines = b.split(|c| *c == b'\n').filter(|l| !l.is_empty());
+        let v = lines.map(|l| serde_json::from_slice::<Value>(l).unwrap());
+        v.map(|v| v["texte"].as_str().unwrap().to_owned()).collect()
+    };
+    let get = async |p: &str| c.request("GET", p, None, &[]).await.unwrap();
+    let (s, b) = get("/v1/journal?niveau=erreur").await;
+    assert_eq!((s, texts(&b)), (200, vec!["panne".to_owned()]));
+    assert_eq!(texts(&get("/v1/journal").await.1), ["panne", "routine"]);
+
+    // Suivi, puis un appel visible seulement dans les détails.
+    let mut follow = c
+        .stream("/v1/journal?lignes=0&niveau=detail&suivre=1")
+        .await
+        .unwrap()
+        .unwrap();
+    apply(&c, "n.toml", &service_toml("a/x", "web")).await;
+    let mut seen = String::new();
+    while !seen.contains("API : POST /v1/apply : 200 (uid:0)") {
+        let l = tokio::time::timeout(std::time::Duration::from_secs(10), follow.next_line());
+        seen += &l.await.expect("suivi muet").unwrap().unwrap();
+    }
+    assert!(
+        seen.contains("service/a/x/web enregistré par uid:0"),
+        "{seen}"
+    );
+    assert!(!seen.contains("/v1/journal"), "{seen}");
+    let info = texts(&get("/v1/journal").await.1);
+    assert!(info.iter().all(|t| !t.starts_with("API")), "{info:?}");
+
+    for q in ["niveau=fort", "precedente=1", "instance=x"] {
+        assert_eq!(get(&format!("/v1/journal?{q}")).await.0, 400, "{q}");
+    }
+    assert_eq!(get("/v1/logs/a/x/web?niveau=erreur").await.0, 400);
+
+    // Il cite tous les services : un membre d'un projet ne le lit pas.
+    let m = ApiClient::new(&env.as_identity(member("a")).await);
+    let (s, b) = m.request("GET", "/v1/journal", None, &[]).await.unwrap();
+    assert_eq!(s, 403);
+    assert!(String::from_utf8_lossy(&b).contains("R1305"));
+    let trail = std::fs::read_to_string(&env.audit).unwrap();
+    assert!(trail.contains("\"journal\""), "refus non inscrit");
+}

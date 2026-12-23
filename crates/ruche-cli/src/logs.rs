@@ -11,7 +11,7 @@ use crate::{LogsArgs, fail};
 
 /// Texte sûr pour un terminal : les couleurs passent, toute autre séquence de
 /// contrôle est neutralisée. Ces lignes viennent de l'application.
-fn safe(s: &str) -> String {
+pub(crate) fn safe(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut colored = false;
     let mut rest = s;
@@ -42,7 +42,11 @@ fn safe(s: &str) -> String {
 }
 
 pub(crate) async fn run(api: &ApiClient, a: &LogsArgs) -> ExitCode {
-    let mut path = format!("/v1/logs/{}/{}?lignes={}", a.namespace, a.service, a.lignes);
+    // clap demande l'un avec l'autre.
+    let (Some(service), Some(ns)) = (&a.service, &a.namespace) else {
+        return crate::journal::run(api, a).await;
+    };
+    let mut path = format!("/v1/logs/{ns}/{service}?lignes={}", a.lignes);
     for (on, name) in [(a.suivre, "suivre"), (a.precedente, "precedente")] {
         if on {
             path += &format!("&{name}=1");

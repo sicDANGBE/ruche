@@ -137,6 +137,15 @@ fn bind_socket(
 /// DNS, proxy, réconciliateur) → API. Sur SIGTERM, s'arrête proprement en
 /// laissant les conteneurs tourner.
 pub async fn server(o: ServerOptions) -> Result<(), String> {
+    let r = run(o).await;
+    if let Err(e) = &r {
+        // Déjà rendu à l'appelant, qui l'affiche.
+        ruche_journal::keep(ruche_journal::Level::Error, e);
+    }
+    r
+}
+
+async fn run(o: ServerOptions) -> Result<(), String> {
     let check = MasterCheck::load(&o.data.join(CHECK_FILE)).map_err(|_| {
         format!(
             "{} n'est pas initialisé : lancez d'abord `ruche init --data {}`",
@@ -145,6 +154,11 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         )
     })?;
     harden(&o.data)?;
+    // Avant tout le reste : la raison d'un démarrage manqué doit y être.
+    if let Err(e) = ruche_journal::open(&o.data) {
+        ruche_journal::warn!("journal non gardé dans {} : {e}", o.data.display());
+    }
+    ruche_journal::info!("démarrage de la version {}", env!("CARGO_PKG_VERSION"));
     if o.containers {
         // Les conteneurs dont le processus de garde meurt restent rattachés à Ruche.
         nix::sys::prctl::set_child_subreaper(true)
@@ -187,6 +201,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
             Some(n) => n.debugger.clone(),
             None => Arc::new(NoDebugger),
         },
+        journal: o.data.clone(),
         operator: match &subsystems {
             Some(n) => n.operator.clone(),
             None => Arc::new(NoOperator),
@@ -202,7 +217,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         validate: Arc::new(crate::routes::check),
     };
     let api = tokio::spawn(serve(listener, ctx));
-    eprintln!("ruche : prêt (API sur {})", o.socket.display());
+    ruche_journal::info!("prêt (API sur {})", o.socket.display());
 
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
@@ -211,7 +226,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         _ = int.recv() => {},
         r = api => return Err(format!("l'API s'est arrêtée : {r:?}")),
     }
-    eprintln!("ruche : arrêt (les conteneurs continuent de tourner)");
+    ruche_journal::info!("arrêt (les conteneurs continuent de tourner)");
     if let Some(s) = subsystems {
         s.stop().await;
     }

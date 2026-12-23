@@ -8,6 +8,7 @@ mod audit;
 mod client;
 mod debug;
 mod inspect;
+mod journal;
 mod mfa;
 mod secret;
 mod server;

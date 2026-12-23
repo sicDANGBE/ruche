@@ -136,6 +136,24 @@ async fn logs_status_and_restart_on_real_instances() {
         o.contains("↳ redémarrage dans")
     });
 
+    // Le journal de Ruche dit la même chose sans journalctl, et par niveau.
+    let ours = |level: &str| {
+        let o = ruche(&d.socket, &["logs", "-l", "5000", "--niveau", level]);
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        text(&o.stdout)
+    };
+    let (warnings, info, detail) = (ours("avertissement"), ours("info"), ours("detail"));
+    assert!(warnings.contains("terminée, code"), "{warnings}");
+    assert!(warnings.contains("| base injoignable"), "{warnings}");
+    assert!(!warnings.contains("prêt (API"), "{warnings}");
+    assert!(info.contains("prêt (API"), "{info}");
+    assert!(info.contains("relance demandée par"), "{info}");
+    assert!(!info.contains("créée en"), "{info}");
+    assert!(
+        detail.contains(&format!("instance {new} créée en")),
+        "{detail}"
+    );
+
     // Un service supprimé n'en laisse pas, et son suivi se termine.
     for s in ["web", "boucle"] {
         let o = ruche(&d.socket, &["delete", "service", s, "-n", NS]);
@@ -148,5 +166,14 @@ async fn logs_status_and_restart_on_real_instances() {
         assert!(start.elapsed() < Duration::from_secs(90), "{}", kept());
         std::thread::sleep(Duration::from_millis(300));
     }
+    let socket = d.socket.clone();
     d.stop();
+    let dir = data.to_str().unwrap();
+    let o = ruche(&socket, &["logs", "-l", "1", "--data", dir]);
+    let last = text(&o.stdout);
+    assert!(
+        last.contains("arrêt (les conteneurs"),
+        "{last}{}",
+        text(&o.stderr)
+    );
 }

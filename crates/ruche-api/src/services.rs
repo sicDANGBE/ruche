@@ -13,11 +13,13 @@ use bytes::Bytes;
 use futures::StreamExt;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
+use hyper::header::HeaderValue;
 use hyper::{Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Identity, Verb};
 use ruche_config::{Kind, ObjectKey};
 use ruche_core::{Name, NamespacePath};
+use ruche_journal::Level;
 use serde_json::{Value, json};
 
 use crate::audit::unavailable;
@@ -150,11 +152,14 @@ pub(crate) async fn restart(
         return unavailable(&e);
     }
     ctx.operator.restart(ns, name);
+    ruche_journal::info!("{key} : relance demandée par {}", id.name);
     json_body(StatusCode::OK, json!({ "key": key.to_string() }))
 }
 
+/// Une valeur JSON par ligne.
+pub(crate) const NDJSON: HeaderValue = HeaderValue::from_static("application/x-ndjson");
 /// Lignes renvoyées sans précision, et au plus.
-const LINES: usize = 100;
+pub(crate) const LINES: usize = 100;
 const LINES_MAX: usize = 10_000;
 /// Fin de journal relue au plus.
 const TAIL_MAX: u64 = 4 << 20;
@@ -168,14 +173,15 @@ const LINE_MAX: usize = 16 << 10;
 const POLL: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
-struct Query {
-    lines: Option<usize>,
-    follow: bool,
-    previous: bool,
-    instance: Option<String>,
+pub(crate) struct Query {
+    pub(crate) lines: Option<usize>,
+    pub(crate) follow: bool,
+    pub(crate) previous: bool,
+    pub(crate) instance: Option<String>,
+    pub(crate) level: Option<Level>,
 }
 
-fn query(q: &str) -> Result<Query, String> {
+pub(crate) fn query(q: &str) -> Result<Query, String> {
     let mut out = Query::default();
     for kv in q.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
@@ -185,6 +191,11 @@ fn query(q: &str) -> Result<Query, String> {
                 out.lines = Some(n.ok_or_else(|| {
                     format!("nombre de lignes `{v}` invalide : de 0 à {LINES_MAX}")
                 })?);
+            }
+            "niveau" => {
+                let known = Level::ALL.map(Level::as_str).join(", ");
+                let l = Level::parse(v);
+                out.level = Some(l.ok_or_else(|| format!("niveau `{v}` inconnu : {known}"))?);
             }
             "suivre" => out.follow = true,
             "precedente" => out.previous = true,
@@ -423,6 +434,10 @@ pub(crate) async fn logs(
         return r;
     }
     let q = match query(q) {
+        Ok(q) if q.level.is_some() => {
+            let msg = "`niveau` ne vaut que pour le journal de Ruche";
+            return coded(StatusCode::BAD_REQUEST, "R1304", msg, None);
+        }
         Ok(q) => q,
         Err(e) => return coded(StatusCode::BAD_REQUEST, "R1304", e, None),
     };
@@ -469,10 +484,7 @@ pub(crate) async fn logs(
         .chain(futures::stream::iter(more).flatten())
         .map(|b| Ok::<_, Infallible>(Frame::data(Bytes::from(b))));
     let mut r = Response::new(BodyExt::boxed_unsync(StreamBody::new(body.boxed())));
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/x-ndjson"),
-    );
+    r.headers_mut().insert("content-type", NDJSON);
     r
 }
 
@@ -530,6 +542,8 @@ mod tests {
         assert!(query("lignes=20000").is_err());
         assert!(query("lignes=-1").is_err());
         assert!(query("inconnu=1").is_err());
+        assert!(query("niveau=fort").is_err());
+        assert_eq!(query("niveau=erreur").unwrap().level, Some(Level::Error));
         let q = query("lignes=5&suivre=1&instance=web-1").unwrap();
         assert_eq!((q.lines, q.follow, q.previous), (Some(5), true, false));
         assert_eq!(q.instance.as_deref(), Some("web-1"));
