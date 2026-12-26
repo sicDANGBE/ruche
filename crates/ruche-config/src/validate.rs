@@ -196,6 +196,40 @@ impl Cx<'_> {
         }
     }
 
+    /// Mots d'une commande. Ils se lisent dans `ruche get`, dans l'audit et
+    /// dans la liste des processus : un secret n'a rien à y faire.
+    fn words(&mut self, sec: &Sec<'_>, key: &str) -> Option<Vec<String>> {
+        let v = self.str_list(sec, key)?;
+        let span = Cx::item_span(sec, key);
+        if v.iter().any(|w| w.contains('\0')) {
+            self.err("R0207", format!("`{key}` contient un octet nul"), span);
+            return None;
+        }
+        if v.iter().any(|w| ruche_core::declared_secret("", w)) {
+            self.warnings.push(
+                Diagnostic::warning("W0203", format!("`{key}` contient un secret en clair"))
+                    .at(self.map, span)
+                    .label("visible dans `ruche get`, l'audit et la liste des processus")
+                    .help("donnez-le par un fichier, avec la section `[secrets]`"),
+            );
+        }
+        Some(v)
+    }
+
+    /// Commande : au moins un programme.
+    fn program(&mut self, sec: &Sec<'_>, key: &str) -> Option<Vec<String>> {
+        let v = self.words(sec, key)?;
+        if v.first().is_none_or(String::is_empty) {
+            let span = Cx::item_span(sec, key);
+            self.err("R0207", format!("`{key}` ne nomme aucun programme"), span)
+                .help = Some(format!(
+                "par exemple `{key} = [\"/bin/programme\", \"argument\"]`"
+            ));
+            return None;
+        }
+        Some(v)
+    }
+
     fn port_list(&mut self, sec: &Sec<'_>, key: &str) -> Option<Vec<u16>> {
         let item = sec.t.get(key)?;
         let arr = item.as_array().map(|a| {
@@ -602,6 +636,9 @@ fn service_obj(
             "export",
             "secrets",
             "trace",
+            "command",
+            "args",
+            "load",
         ]),
     );
     let ports = cx.port_list(root, "ports").unwrap_or_default();
@@ -620,6 +657,16 @@ fn service_obj(
             false
         }
     };
+
+    let command = cx.program(root, "command");
+    let args = cx.words(root, "args");
+    let load = cx.section(r, "load").and_then(|s| {
+        cx.unknown_keys(&s, &["command"]);
+        if !s.t.contains_key("command") {
+            cx.missing(&s, "command", "command = [\"psql\", \"-U\", \"postgres\"]");
+        }
+        cx.program(&s, "command")
+    });
 
     let mut exceptions = Vec::new();
     let image = match cx.section(r, "image") {
@@ -775,6 +822,9 @@ fn service_obj(
         secret_files,
         trace,
         image_exceptions: exceptions,
+        command,
+        args,
+        load,
     }))
 }
 
@@ -924,7 +974,7 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
             cx.opt_bool(s, "tcp");
             cx.port(s, "port", true).map(|port| Probe::Tcp { port })
         }
-        _ => cx.str_list(s, "exec").map(|cmd| Probe::Exec { cmd }),
+        _ => cx.program(s, "exec").map(|cmd| Probe::Exec { cmd }),
     };
     (probe, timing)
 }

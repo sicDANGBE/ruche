@@ -75,10 +75,11 @@ fn run_check(
 
 fn main() -> ExitCode {
     // Sous-commandes internes, avant clap et avant tout runtime asynchrone :
-    // `__run` doit rester un processus à un seul fil (il appelle fork).
+    // `__run` et `__exec` doivent rester à un seul fil (ils appellent fork).
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("__run") => return ruche_runtime::run_main(&args[2..]),
+        Some("__exec") => return ruche_runtime::exec_main(&args[2..]),
         Some("__userns") => return ruche_runtime::rootfs::userns_main(),
         Some("__garde") => return ruche_runtime::garde_main(&args[2..]),
         Some("__probe") => return ruche_runtime::probe::probe_main(&args[2..]),

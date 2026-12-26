@@ -50,19 +50,22 @@ const FORWARDED: [Signal; 7] = [
     Signal::SIGWINCH,
 ];
 
-type Res<T> = Result<T, String>;
+pub(crate) type Res<T> = Result<T, String>;
 
-fn ctx<T, E: std::fmt::Display>(r: Result<T, E>, what: impl FnOnce() -> String) -> Res<T> {
+pub(crate) fn ctx<T, E: std::fmt::Display>(
+    r: Result<T, E>,
+    what: impl FnOnce() -> String,
+) -> Res<T> {
     r.map_err(|e| format!("{} : {e}", what()))
 }
 
-enum Forked {
+pub(crate) enum Forked {
     Parent(Pid),
     Child,
 }
 
 #[allow(unsafe_code)]
-fn fork() -> Res<Forked> {
+pub(crate) fn fork() -> Res<Forked> {
     // SAFETY: l'assistant est un processus relancé par `exec`, sans runtime
     // asynchrone ni autre fil : après `fork`, l'enfant n'hérite d'aucun
     // verrou tenu par un autre fil. Aucune bibliothèque utilisée ici ne
@@ -75,7 +78,7 @@ fn fork() -> Res<Forked> {
 }
 
 /// Écrit l'erreur dans le tube de compte rendu et termine le processus.
-fn die(report: &OwnedFd, msg: &str) -> ! {
+pub(crate) fn die(report: &OwnedFd, msg: &str) -> ! {
     let _ = rustix::io::write(report, msg.as_bytes());
     std::process::exit(1)
 }
@@ -208,7 +211,7 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
 
 /// Tient le conteneur à rejoindre par un descripteur, puis vérifie que c'est
 /// bien lui : un pid réutilisé n'est plus dans son cgroup.
-fn open_join(j: &Join) -> Res<OwnedFd> {
+pub(crate) fn open_join(j: &Join) -> Res<OwnedFd> {
     let gone = || format!("le conteneur du processus {} n'est plus en marche", j.pid);
     let raw = i32::try_from(j.pid).ok();
     let pid = raw
@@ -270,7 +273,7 @@ fn parent(
         .map_err(|_| "pid de l'init non reçu".to_string())
 }
 
-fn read_report(report: OwnedFd) -> Option<String> {
+pub(crate) fn read_report(report: OwnedFd) -> Option<String> {
     let mut msg = String::new();
     let _ = File::from(report).read_to_string(&mut msg);
     (!msg.is_empty()).then_some(msg)
@@ -344,7 +347,7 @@ fn stage1(
     }
 }
 
-fn become_root() -> Res<()> {
+pub(crate) fn become_root() -> Res<()> {
     let zero_g = rustix::process::Gid::from_raw(0);
     let zero_u = rustix::process::Uid::from_raw(0);
     ctx(
@@ -404,10 +407,9 @@ fn init(
                         None => Ok(()),
                     }
                 }),
-                Some(t) => {
-                    take_tty(t).and_then(|()| crate::landlock::restrict(&session_writable(), &log))
-                }
-                None => crate::landlock::restrict(&spec.writable_paths, &log),
+                Some(t) => take_tty(t)
+                    .and_then(|()| crate::landlock::restrict(&session_writable(), Some(&log))),
+                None => crate::landlock::restrict(&spec.writable_paths, Some(&log)),
             };
             if let Err(e) = r {
                 die(&report, &e);
@@ -676,6 +678,15 @@ fn prepare(spec: &ContainerSpec, secrets: &[FichierSecret], log: &File) -> Res<(
     ctx(rustix::stdio::dup2_stdout(log), || "stdout".into())?;
     ctx(rustix::stdio::dup2_stderr(log), || "stderr".into())?;
 
+    restrict(spec)?;
+    ctx(std::env::set_current_dir(&spec.cwd), || {
+        format!("dossier de travail {}", spec.cwd)
+    })?;
+    Ok(())
+}
+
+/// Limites, identité et capacités de l'application, sans retour possible.
+pub(crate) fn restrict(spec: &ContainerSpec) -> Res<()> {
     let lim = rustix::process::Rlimit {
         current: Some(spec.nofile),
         maximum: Some(spec.nofile),
@@ -703,9 +714,6 @@ fn prepare(spec: &ContainerSpec, secrets: &[FichierSecret], log: &File) -> Res<(
             "no_new_privs".into()
         })?;
     }
-    ctx(std::env::set_current_dir(&spec.cwd), || {
-        format!("dossier de travail {}", spec.cwd)
-    })?;
     Ok(())
 }
 
@@ -752,7 +760,7 @@ fn allowed_caps(spec: &ContainerSpec) -> Res<CapabilitySet> {
     Ok(set)
 }
 
-fn drop_privileges(spec: &ContainerSpec) -> Res<()> {
+pub(crate) fn drop_privileges(spec: &ContainerSpec) -> Res<()> {
     let keep = allowed_caps(spec)?;
     for cap in CapabilitySet::all().iter() {
         if !keep.contains(cap) {

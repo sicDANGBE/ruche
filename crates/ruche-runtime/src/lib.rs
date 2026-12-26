@@ -10,6 +10,7 @@ mod cgroup;
 mod container;
 pub mod debug;
 mod error;
+mod exec;
 pub mod execwatch;
 mod garde;
 mod instance;
@@ -24,5 +25,6 @@ pub mod volume;
 
 pub use container::run_main;
 pub use error::RuntimeError;
+pub use exec::{Input, Program, exec_main};
 pub use garde::{Garde, garde_main};
 pub use instance::{InstanceStatus, Runtime};

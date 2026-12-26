@@ -162,6 +162,9 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         secret_files: BTreeMap::new(),
         trace: false,
         image_exceptions: vec![],
+        command: None,
+        args: None,
+        load: None,
     }
 }
 
@@ -730,4 +733,26 @@ async fn adopted_instance_is_published_on_the_first_pass() {
     r.adopt().await.unwrap();
     r.tick(&specs, s(1)).await;
     assert_eq!(r.endpoints().borrow()["equipe/web"].len(), 1);
+}
+
+/// Changer la commande de démarrage remplace l'instance ; déclarer un
+/// chargement, non. Une mise à jour de Ruche n'en remplace aucune.
+#[test]
+fn start_command_is_part_of_the_config_but_load_is_not() {
+    let hash = |s: &ServiceSpec| ruche_reconcile::config_hash(s, &[], &[]);
+    let base = svc("db", "a");
+    assert_eq!(hash(&base), "09376c74");
+    let mut s = base.clone();
+    s.load = Some(vec!["psql".into()]);
+    assert_eq!(hash(&s), hash(&base));
+    let mut args = base.clone();
+    args.args = Some(vec!["x".into()]);
+    let mut command = base.clone();
+    command.command = Some(vec!["x".into()]);
+    let mut none = base.clone();
+    none.args = Some(vec![]);
+    let all = [&base, &args, &command, &none].map(hash);
+    for (i, a) in all.iter().enumerate() {
+        assert!(!all[i + 1..].contains(a), "{all:?}");
+    }
 }

@@ -70,6 +70,9 @@ fn service(namespace: &str, n: &str, port: u16) -> ServiceSpec {
         secret_files: BTreeMap::new(),
         trace: false,
         image_exceptions: vec![],
+        command: None,
+        args: None,
+        load: None,
     }
 }
 

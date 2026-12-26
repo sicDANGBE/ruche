@@ -35,6 +35,14 @@ pub enum RuntimeError {
         /// Message de l'assistant.
         message: String,
     },
+    /// Un programme n'a pas pu être lancé dans l'instance, ou y a été interrompu.
+    #[error("programme dans l'instance {id} : {message}")]
+    Exec {
+        /// Instance.
+        id: String,
+        /// Message de l'assistant.
+        message: String,
+    },
     /// Instance inconnue.
     #[error("instance {0} introuvable")]
     NotFound(String),
@@ -62,6 +70,7 @@ impl RuntimeError {
             Self::Start { .. } => "R0405",
             Self::NotFound(_) => "R0406",
             Self::InvalidId(_) => "R0407",
+            Self::Exec { .. } => "R0408",
             Self::ResizeBelowUsage { .. } => "R0410",
         }
     }
