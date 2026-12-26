@@ -87,11 +87,22 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 La mise à jour en place depuis le jalon 1 (`in_place_upgrade_keeps_processes`) garde
 les services en marche, et leur namespace reste au niveau `compat`.
 
+### RAM et CPU au repos
+
+Le plan demande de rester à moins de 5 % au-dessus du jalon 1 : **c'est le cas.** Trois
+passages complets sur le poste du propriétaire, avec KVM, Ruche seul
+(`bench/results/kvm-partie2`) :
+
+| phase | RAM jalon 1 | RAM partie 2 | CPU jalon 1 | CPU partie 2 |
+|---|---|---|---|---|
+| plateforme | 402 Mio | 398 Mio | 9 m | 8 m |
+| avec services | 414 Mio | 412 Mio | 12 m | 10 m |
+
+Ces petites baisses sont dans l'écart entre passages : Ruche ne consomme pas plus, sans
+que l'on puisse parler de gain. Le redémarrage complet prend 17 s, comme avant.
+
 ## Limites
 
-- **RAM et CPU au repos non remesurés.** Le contrôle à moins de 5 % du jalon 1 demande
-  une VM KVM sur le poste du propriétaire, avec son accord. Le code ajouté ne travaille
-  qu'à l'`apply` et sur demande.
 - Une image durcie reste sur le nœud qui l'a faite, jusqu'au registre intégré.
 - Le magasin d'images n'est jamais nettoyé automatiquement (déjà vrai au jalon 1) : le
   nettoyage existe et garde les couches des images durcies, mais rien ne l'appelle.
