@@ -281,9 +281,8 @@ fn npm(text: &str, file: &str, out: &mut Sbom) -> Option<()> {
     };
     if let Some(all) = v["packages"].as_object() {
         for (path, p) in all {
-            if let Some((_, name)) = path.rsplit_once("node_modules/")
-                && p["link"] != true
-            {
+            // Un lien vers un dossier voisin n'a pas de version : ignoré.
+            if let Some((_, name)) = path.rsplit_once("node_modules/") {
                 add(p["name"].as_str().unwrap_or(name), p);
             }
         }

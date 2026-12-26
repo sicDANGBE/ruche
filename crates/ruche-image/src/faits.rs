@@ -13,6 +13,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::extract::is_file;
 
+/// Fichier d'essai d'une bibliothèque publiée : tout le monde l'a déjà, ce
+/// n'est le secret de personne.
+pub(crate) fn published(path: &str) -> bool {
+    let mut parts = path.split('/').rev().skip(1);
+    let mut tests = false;
+    parts.any(|p| {
+        tests |= ["test", "tests", "__tests__", "fixtures"].contains(&p);
+        tests && ["node_modules", "site-packages", "dist-packages"].contains(&p)
+    })
+}
+
 /// À augmenter quand la recherche change : les faits d'avant sont refaits.
 const VERSION: u32 = 1;
 /// Octets lus au plus dans chaque fichier pour y chercher un secret.
@@ -34,7 +45,7 @@ pub struct LayerFacts {
     pub setuid: Vec<String>,
     /// Fichiers portant des capacités.
     pub file_caps: Vec<String>,
-    /// Fichiers et dossiers inscriptibles par tous, hors `/tmp`.
+    /// Fichiers et dossiers inscriptibles par tous, hors `/tmp` et `/var/tmp`.
     pub world_writable: Vec<String>,
     /// Secrets reconnus.
     pub secrets: Vec<SecretHit>,
@@ -107,7 +118,8 @@ impl Collector {
         if file && e.caps {
             self.file_caps.insert(path.clone());
         }
-        if e.mode & 0o002 != 0 && !e.path.starts_with("tmp") {
+        let tmp = e.path.starts_with("tmp") || e.path == Path::new("var/tmp");
+        if e.mode & 0o002 != 0 && !tmp {
             self.world_writable.insert(path);
         }
     }

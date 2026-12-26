@@ -6,7 +6,8 @@ namespace = "maison/automatisation"
 ports = [5432]
 
 [image]
-ref = "docker.io/library/postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
+# Image officielle corrigée par `ruche harden` (commande dans le README).
+ref = "local/postgres@sha256:ddf06f533af9dd154a2f690fe1133638436ae111ae38a7ae57a704c47aaeee5c"
 
 [resources]
 cpu = "500m"

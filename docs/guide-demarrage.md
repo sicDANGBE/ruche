@@ -78,10 +78,19 @@ un site web, leurs entrées HTTPS (`porte`) et les sorties permises à n8n
 
 ```sh
 ruche apply -f examples/maison --dry-run   # vérification locale, rien n'est envoyé
+ruche apply -f examples/maison/1-namespaces
+# L'image officielle de PostgreSQL démarre en root : la corriger d'abord.
+ruche harden docker.io/library/postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 \
+  -t postgres -n maison/automatisation
 ruche apply -f examples/maison
 ruche status                               # chaque service, et ce qui bloque
 ruche logs -f                              # ce que fait Ruche, en continu
 ```
+
+La référence affichée par `ruche harden` est celle du fichier
+`4-services/postgres.toml` sur une machine x86-64 ; sur une machine ARM, recopiez
+la vôtre. Le [guide des images](guide-images.md) explique ce que Ruche refuse et
+pourquoi.
 
 ### Suivre et dépanner un service
 
@@ -147,6 +156,9 @@ le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
   Le démon nettoie ces fichiers à son démarrage et l'annonce dans
   `ruche logs`. Si d'autres comptes ont pu ouvrir une session sur cette
   machine, ou si son disque a été sauvegardé ou copié, changez ces secrets.
+- Un namespace neuf n'accepte que des images durcies, contrôlées à l'`apply`. Un
+  namespace du jalon 1 garde le niveau `compat`, sans contrôle, tant que vous
+  n'écrivez pas `niveau = "durci"` : voir le [guide des images](guide-images.md).
 - La racine des conteneurs est en lecture seule : une image qui écrit hors de
   ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.

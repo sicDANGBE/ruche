@@ -314,3 +314,43 @@ async fn rule_p11_readable_secret_warns() {
     assert_eq!(v.status, Status::Averti);
     assert_eq!(subjects(&v), ["/a/.env"]);
 }
+
+/// n8n livre 96 clés d'essai avec la bibliothèque ssh2.
+#[tokio::test]
+async fn published_test_keys_are_reported_without_blocking() {
+    let body = "MC4CAQAwBQYDK2VwBCIEIA".repeat(3);
+    let key = format!("-----BEGIN {} KEY-----\n{body}\n-----END\n", "PRIVATE");
+    let key = key.as_bytes();
+    let known = [
+        "app/node_modules/ssh2/test/fixtures/id_dsa",
+        "usr/lib/python3/site-packages/x/tests/clef.pem",
+    ];
+    let l = known.map(|p| E::File(p, key));
+    let v = verdict(Rule::P10, user("1"), &[&l]).await;
+    assert_eq!(v.status, Status::Ok, "{v:?}");
+    let v = verdict(Rule::P11, user("1"), &[&l]).await;
+    assert_eq!(subjects(&v), known.map(|p| format!("/{p}")));
+    // Hors des essais d'une bibliothèque, une clé bloque toujours.
+    for p in [
+        "app/test/fixtures/clef.pem",
+        "app/test/node_modules/x/clef.pem",
+        "app/node_modules/clef.pem",
+    ] {
+        let v = verdict(Rule::P10, user("1"), &[&[E::File(p, key)]]).await;
+        assert_eq!(subjects(&v), [format!("/{p}")]);
+    }
+}
+
+/// Toutes les images de distributions ont ce dossier.
+#[tokio::test]
+async fn var_tmp_is_like_tmp() {
+    let l = [E::DirMode("var/tmp", 0o1777)];
+    let v = verdict(Rule::P3, user("1"), &[&l]).await;
+    assert_eq!(v.status, Status::Ok, "{v:?}");
+    let l = [
+        E::DirMode("var/tmp", 0o1777),
+        E::DirMode("var/tmp/x", 0o777),
+    ];
+    let v = verdict(Rule::P3, user("1"), &[&l]).await;
+    assert_eq!(subjects(&v), ["/var/tmp/x"]);
+}

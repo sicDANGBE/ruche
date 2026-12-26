@@ -284,3 +284,64 @@ async fn gc_keeps_layers_used_by_hardened_image() {
         assert_eq!(std::fs::read_dir(Path::new(&d)).unwrap().count(), 0);
     }
 }
+
+#[tokio::test]
+async fn root_written_as_user_is_replaced() {
+    // Un utilisateur du groupe root perd aussi ce groupe.
+    let passwd = b"root:x:0:0:::\nn:x:65532:0:::\n";
+    for user in ["0", "root", "0:0", "inconnu"] {
+        let p = pull_with(json!({ "User": user }), &[&[E::File("etc/passwd", passwd)]]).await;
+        let c = plan(&p.layers, &p.facts().await, &HardenOptions::default());
+        let want = Change::User {
+            uid: 65532,
+            gid: 65532,
+        };
+        assert_eq!(c, [want], "{user}");
+    }
+}
+
+#[tokio::test]
+async fn hardening_twice_keeps_the_first_source() {
+    let p = pull_with(
+        json!({ "User": "1000", "Labels": {"io.ruche.tmpfs": "/z"} }),
+        &[&[E::DirMode("open", 0o777)]],
+    )
+    .await;
+    let o = |t: &str| HardenOptions {
+        user: None,
+        tmpfs: vec![t.into()],
+    };
+    let first = hardened(&p, &o("/b")).await;
+    let (layers, _) = open(&p, &first).await;
+    let made = std::fs::metadata(layers.lookup("open").unwrap()).unwrap();
+    assert_eq!(made.mode() & 0o777, 0o775);
+    let changes = plan(&layers, &[], &o("/a"));
+    assert_eq!(changes, [Change::Tmpfs("/a".into())]);
+    let d = harden(&p.store, &first, &changes).unwrap();
+    p.store.grant(&d, "maison").unwrap();
+    let (l, _) = open(&p, &format!("local/web@{d}").parse().unwrap()).await;
+    assert_eq!(l.config.labels[LABEL_SOURCE], p.image.reference);
+    assert_eq!(l.config.labels[LABEL_TMPFS], "/a,/b,/z");
+}
+
+#[tokio::test]
+async fn correction_archive_has_fixed_dates_and_usable_volumes() {
+    let p = pull_with(
+        json!({ "Volumes": {"/data": {}} }),
+        &[&[E::DirMode("data", 0o000)]],
+    )
+    .await;
+    let i = hardened(&p, &HardenOptions::default()).await;
+    let (l, _) = open(&p, &i).await;
+    let m = std::fs::metadata(l.lookup("data").unwrap()).unwrap();
+    assert_eq!(m.mode() & 0o777, 0o700);
+    let layer = l.lower_dirs[0].file_name().unwrap();
+    let kept = p.dir.path().join("blobs/sha256").join(layer);
+    let mut tar = tar::Archive::new(std::fs::File::open(kept).unwrap());
+    let dates = tar.entries().unwrap().map(|e| e.unwrap().header().mtime());
+    let dates: Vec<u64> = dates.map(Result::unwrap).collect();
+    assert!(
+        !dates.is_empty() && dates.iter().all(|d| *d == 0),
+        "{dates:?}"
+    );
+}

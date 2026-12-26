@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::faits::by_content;
+use crate::faits::{by_content, published};
 use crate::{ImageConfig, LayerFacts, RootfsLayers};
 
 /// Étiquette : dossiers à donner en mémoire, séparés par des virgules.
@@ -72,7 +72,7 @@ impl Rule {
         match self {
             Rule::P1 => "utilisateur non root",
             Rule::P2 => "aucun fichier setuid, aucune capacité de fichier",
-            Rule::P3 => "rien d'inscriptible par tous hors de /tmp",
+            Rule::P3 => "rien d'inscriptible par tous hors de /tmp et /var/tmp",
             Rule::P4 => "une seule couche, dates fixes",
             Rule::P5 => "liste des paquets (SBOM)",
             Rule::P6 => "signature",
@@ -348,6 +348,7 @@ fn secrets(config: &ImageConfig, facts: &[LayerFacts]) -> Vec<Detail> {
     let mut out: Vec<Detail> = facts
         .iter()
         .flat_map(|f| &f.secrets)
+        .filter(|h| !published(&h.path))
         .map(|h| detail(&h.path, Some(&h.motif)))
         .collect();
     for e in &config.env {
