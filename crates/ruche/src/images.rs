@@ -50,21 +50,42 @@ impl NodeImages {
     }
 }
 
+/// Lit des couches sans arrêter les autres requêtes.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, ImageError> + Send + 'static,
+) -> Result<T, ImageError> {
+    let r = tokio::task::spawn_blocking(f).await;
+    r.unwrap_or_else(|e| {
+        Err(ImageError::Unsupported(format!(
+            "lecture interrompue : {e}"
+        )))
+    })
+}
+
 impl NodeImages {
+    fn allowed(&self, ns: Option<&NamespacePath>, image: &ImageRef) -> Vec<String> {
+        match ns {
+            Some(ns) => allowed_registries(&self.state, ns),
+            None => vec![image.registry.clone()],
+        }
+    }
+
     /// Tire l'image au besoin et la compare au profil.
     async fn inspect(
         &self,
         ns: Option<&NamespacePath>,
         image: &ImageRef,
     ) -> Result<(ImageConfig, Vec<Verdict>), ImageError> {
-        let allowed = match ns {
-            Some(ns) => allowed_registries(&self.state, ns),
-            None => vec![image.registry.clone()],
-        };
+        let allowed = self.allowed(ns, image);
         let layers = ruche_image::ensure(image, &allowed, &self.store, &self.puller).await?;
         let facts = ruche_image::ensure_facts(image, &allowed, &self.store, &self.puller).await?;
-        let verdicts = ruche_image::check(&layers, &facts, true);
-        Ok((layers.config, verdicts))
+        let (store, digest) = (self.store.clone(), image.digest.clone());
+        blocking(move || {
+            store.ensure_sbom(&digest, &layers)?;
+            let verdicts = ruche_image::check(&layers, &facts, true);
+            Ok((layers.config, verdicts))
+        })
+        .await
     }
 
     async fn judge(&self, s: &ServiceSpec) -> Result<Admitted, Vec<Diagnostic>> {
@@ -82,6 +103,19 @@ impl Images for NodeImages {
         image: &'a ImageRef,
     ) -> BoxFuture<'a, Result<Vec<Verdict>, ImageError>> {
         Box::pin(async move { Ok(self.inspect(ns, image).await?.1) })
+    }
+
+    fn sbom<'a>(
+        &'a self,
+        ns: Option<&'a NamespacePath>,
+        image: &'a ImageRef,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>> {
+        Box::pin(async move {
+            let allowed = self.allowed(ns, image);
+            let layers = ruche_image::ensure(image, &allowed, &self.store, &self.puller).await?;
+            let (store, digest) = (self.store.clone(), image.digest.clone());
+            blocking(move || store.ensure_sbom(&digest, &layers)).await
+        })
     }
 
     fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {

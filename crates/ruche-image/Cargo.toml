@@ -25,6 +25,7 @@ flate2.workspace = true
 tar.workspace = true
 rustix.workspace = true
 thiserror.workspace = true
+toml_edit.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

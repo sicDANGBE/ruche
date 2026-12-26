@@ -15,9 +15,10 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::extract::OPAQUE_XATTR;
-use crate::{ImageError, LayerFacts, digest_hex};
+use crate::{ImageError, LayerFacts, digest_hex, sbom};
 
 /// Configuration d'exécution tirée de l'image.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +198,9 @@ pub(crate) struct ImageRecord {
     pub manifest: String,
     pub config: String,
     pub layers: Vec<String>,
+    /// Liste des paquets, et version de sa lecture.
+    #[serde(default)]
+    pub sbom: Option<(u32, String)>,
 }
 
 /// Magasin d'images sur disque.
@@ -280,6 +284,30 @@ impl ImageStore {
         serde_json::from_slice(&bytes).ok()
     }
 
+    /// Liste des paquets d'une image en magasin (CycloneDX), faite à la
+    /// première demande puis gardée avec elle.
+    pub fn ensure_sbom(&self, digest: &str, layers: &RootfsLayers) -> Result<Vec<u8>, ImageError> {
+        let absent = || ImageError::InvalidReference(format!("{digest} absente du magasin"));
+        let mut rec = self.load_record(digest).ok_or_else(absent)?;
+        if let Some((sbom::VERSION, d)) = &rec.sbom
+            && let Some(b) = self.blob_path(d).and_then(|p| fs::read(p).ok())
+        {
+            return Ok(b);
+        }
+        let doc = sbom::generate(layers).to_cyclonedx();
+        rec.sbom = Some((sbom::VERSION, self.put_blob(&doc)?));
+        self.save_record(digest, &rec)?;
+        Ok(doc)
+    }
+
+    /// Range un contenu sous son empreinte.
+    pub(crate) fn put_blob(&self, data: &[u8]) -> Result<String, ImageError> {
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(data)));
+        let path = self.blob_path(&digest).expect("empreinte bien formée");
+        self.write_atomic(&path, data)?;
+        Ok(digest)
+    }
+
     /// Image déjà complète en magasin : aucune requête réseau nécessaire.
     pub(crate) fn cached(&self, digest: &str) -> Option<RootfsLayers> {
         let rec = self.load_record(digest)?;
@@ -310,6 +338,11 @@ impl ImageStore {
             keep_blobs.insert(digest_hex(d).unwrap_or_default().to_string());
             keep_blobs.insert(digest_hex(&rec.manifest).unwrap_or_default().to_string());
             keep_blobs.insert(digest_hex(&rec.config).unwrap_or_default().to_string());
+            keep_blobs.extend(
+                rec.sbom
+                    .iter()
+                    .filter_map(|(_, d)| digest_hex(d).map(str::to_string)),
+            );
             keep_layers.extend(
                 rec.layers
                     .iter()

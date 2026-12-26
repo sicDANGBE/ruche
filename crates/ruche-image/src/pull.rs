@@ -592,6 +592,7 @@ pub async fn ensure(
         manifest: manifest_digest,
         config: config.digest.clone(),
         layers: m.layers.iter().map(|l| l.digest.clone()).collect(),
+        sbom: None,
     };
     store.save_record(&image.digest, &rec)?;
     let lower_dirs = rec

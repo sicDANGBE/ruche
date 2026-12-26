@@ -312,8 +312,14 @@ pub async fn serve(listener: UnixListener, ctx: ApiContext) -> std::io::Result<(
 }
 
 pub(crate) fn json_body(status: StatusCode, v: Value) -> Response<Body> {
-    let mut r = Response::new(Full::new(Bytes::from(v.to_string())).boxed_unsync());
+    let mut r = raw_json(v.to_string().into_bytes());
     *r.status_mut() = status;
+    r
+}
+
+/// Document JSON déjà écrit.
+pub(crate) fn raw_json(doc: Vec<u8>) -> Response<Body> {
+    let mut r = Response::new(Full::new(Bytes::from(doc)).boxed_unsync());
     r.headers_mut().insert(
         "content-type",
         hyper::header::HeaderValue::from_static("application/json"),
@@ -471,6 +477,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["mfa", p, "invitation"]) => crate::mfa::admin(ctx, id, p, true).await,
         (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
         (Method::POST, ["images", "check"]) => crate::images::check(ctx, id, req).await,
+        (Method::POST, ["images", "sbom"]) => crate::images::sbom(ctx, id, req).await,
         (Method::GET, ["journal"]) => crate::journal::read(ctx, who, &query).await,
         (Method::GET, ["watch"]) => watch(ctx, who),
         (method, [action @ ("logs" | "restart"), ns @ .., name]) if !ns.is_empty() => {
@@ -539,7 +546,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check, /v1/debug/…",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom, /v1/debug/…",
             ),
         ),
     }

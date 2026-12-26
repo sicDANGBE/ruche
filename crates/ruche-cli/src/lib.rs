@@ -364,6 +364,21 @@ pub enum ImageAction {
         #[arg(long)]
         json: bool,
     },
+    /// Écrit la liste des paquets de l'image (SBOM, au format CycloneDX).
+    ///
+    /// Un outil comme Trivy ou Grype y cherche les failles connues, sans
+    /// relire l'image. Ce que Ruche n'a pas su lire est cité dans
+    /// `metadata.properties`.
+    #[command(after_help = "Exemple :
+  ruche image sbom docker.io/library/nginx@sha256:… -n maison/site > nginx.cdx.json
+  trivy sbom nginx.cdx.json")]
+    Sbom {
+        /// Image, avec son empreinte.
+        image: String,
+        /// Namespace, comme pour `check`.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+    },
 }
 
 /// Actions sur le second facteur.

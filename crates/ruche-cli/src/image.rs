@@ -1,5 +1,6 @@
 //! `ruche image` : contrôle des images.
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use ruche_api::ApiClient;
@@ -7,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::ImageAction;
 use crate::debug::printable;
-use crate::mfa::call;
+use crate::mfa::{call, refused};
 use crate::status::{self, text};
 
 /// Détails montrés par règle ; `--json` les donne tous.
@@ -20,15 +21,36 @@ pub(crate) async fn run(api: &ApiClient, action: &ImageAction) -> ExitCode {
             namespace,
             json,
         } => check(api, image, namespace.as_deref(), *json).await,
+        ImageAction::Sbom { image, namespace } => sbom(api, image, namespace.as_deref()).await,
     }
 }
 
-async fn check(api: &ApiClient, image: &str, ns: Option<&str>, as_json: bool) -> ExitCode {
+fn target(image: &str, ns: Option<&str>) -> Value {
     let mut body = json!({ "image": image });
     if let Some(ns) = ns {
         body["namespace"] = json!(ns);
     }
-    let v = match crate::patient(call(api, "POST", "/v1/images/check", body)).await {
+    body
+}
+
+/// Rend les octets du nœud tels quels : ils ne changent pas d'un appel à l'autre.
+async fn sbom(api: &ApiClient, image: &str, ns: Option<&str>) -> ExitCode {
+    let body = target(image, ns).to_string().into_bytes();
+    let sent = api.request("POST", "/v1/images/sbom", Some(body), &[]);
+    let r = crate::patient(sent).await;
+    match r {
+        Ok((200, doc)) => match std::io::stdout().write_all(&doc) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => crate::fail(e),
+        },
+        Ok((_, b)) => refused(&serde_json::from_slice(&b).unwrap_or(Value::Null)),
+        Err(e) => crate::fail(e),
+    }
+}
+
+async fn check(api: &ApiClient, image: &str, ns: Option<&str>, as_json: bool) -> ExitCode {
+    let sent = call(api, "POST", "/v1/images/check", target(image, ns));
+    let v = match crate::patient(sent).await {
         Ok(v) => v,
         Err((_, code)) => return code,
     };

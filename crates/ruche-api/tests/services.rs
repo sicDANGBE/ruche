@@ -167,7 +167,10 @@ async fn daemon_journal_is_for_the_platform_admin() {
     let get = async |p: &str| c.request("GET", p, None, &[]).await.unwrap();
     let (s, b) = get("/v1/journal?niveau=erreur").await;
     assert_eq!((s, texts(&b)), (200, vec!["panne".to_owned()]));
-    assert_eq!(texts(&get("/v1/journal").await.1), ["panne", "routine"]);
+    // Le journal est commun au programme : les autres tests y écrivent aussi.
+    let mut all = texts(&get("/v1/journal").await.1);
+    all.retain(|t| t == "panne" || t == "routine");
+    assert_eq!(all, ["panne", "routine"]);
 
     // Suivi, puis un appel visible seulement dans les détails.
     let mut follow = c

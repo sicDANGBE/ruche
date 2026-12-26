@@ -12,7 +12,7 @@ use ruche_state::Store;
 use serde_json::{Value, json};
 
 use crate::server::{
-    ApiContext, Body, coded, error, json_body, note, platform, read_json, verb_check,
+    ApiContext, Body, coded, error, json_body, note, platform, raw_json, read_json, verb_check,
 };
 
 /// Ce que le nœud sait faire des images.
@@ -24,6 +24,13 @@ pub trait Images: Send + Sync {
         ns: Option<&'a NamespacePath>,
         image: &'a ImageRef,
     ) -> BoxFuture<'a, Result<Vec<Verdict>, ImageError>>;
+
+    /// Liste des paquets de l'image, en CycloneDX.
+    fn sbom<'a>(
+        &'a self,
+        ns: Option<&'a NamespacePath>,
+        image: &'a ImageRef,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>>;
 
     /// Un service peut-il entrer dans son namespace avec cette image ? Posée
     /// à l'`apply` seulement : un service admis redémarre toujours.
@@ -46,14 +53,25 @@ pub struct Admitted {
 #[derive(Debug, Clone, Copy)]
 pub struct NoImages;
 
+fn no_store() -> ImageError {
+    ImageError::Unsupported("ce serveur n'a pas de magasin d'images".into())
+}
+
 impl Images for NoImages {
     fn check<'a>(
         &'a self,
         _: Option<&'a NamespacePath>,
         _: &'a ImageRef,
     ) -> BoxFuture<'a, Result<Vec<Verdict>, ImageError>> {
-        let e = ImageError::Unsupported("ce serveur n'a pas de magasin d'images".into());
-        Box::pin(async { Err(e) })
+        Box::pin(async { Err(no_store()) })
+    }
+
+    fn sbom<'a>(
+        &'a self,
+        _: Option<&'a NamespacePath>,
+        _: &'a ImageRef,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>> {
+        Box::pin(async { Err(no_store()) })
     }
 
     fn admit<'a>(&'a self, _: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
@@ -215,6 +233,26 @@ pub(crate) async fn check(
                 "regles": list.iter().map(verdict_json).collect::<Vec<_>>(),
             }),
         ),
+        Err(e) => refused(&e),
+    }
+}
+
+/// `POST /v1/images/sbom` : `{ "image": …, "namespace": … }`, rend le document.
+pub(crate) async fn sbom(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    let v = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (ns, image) = match target(ctx, id, "image-sbom", &v).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match ctx.images.sbom(ns.as_ref(), &image).await {
+        Ok(doc) => raw_json(doc),
         Err(e) => refused(&e),
     }
 }

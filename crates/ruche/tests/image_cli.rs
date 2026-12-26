@@ -281,3 +281,31 @@ async fn image_volume_not_mounted_warns() {
     let t = out(&d.apply("s.toml", &format!("{s}[volumes.d]\npath = \"/data\"\n")));
     assert!(!t.contains("W0823"), "{t}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_sbom_generated_at_check() {
+    let reg = TestRegistry::start().await;
+    let image = publish(
+        &reg,
+        json!({ "User": "1" }),
+        &[
+            E::File("etc/os-release", b"ID=alpine\n"),
+            E::File("lib/apk/db/installed", b"P:musl\nV:1.2.5-r8\nA:x86_64\n"),
+        ],
+    );
+    let d = Daemon::start(&reg);
+    let o = d.run(&["image", "check", &image]);
+    assert!(out(&o).contains("✓ P5 "), "{}", out(&o));
+    let o = d.run(&["image", "sbom", &image]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}", out(&o)));
+    assert_eq!(v["components"][0]["name"], "musl");
+    // Rangée avec l'image : la deuxième demande rend les mêmes octets.
+    let blobs = |d: &Daemon| {
+        std::fs::read_dir(d._dir.path().join("data/images/blobs/sha256"))
+            .unwrap()
+            .count()
+    };
+    let n = blobs(&d);
+    assert_eq!(d.run(&["image", "sbom", &image]).stdout, o.stdout);
+    assert_eq!(blobs(&d), n);
+}

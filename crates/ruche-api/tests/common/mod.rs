@@ -90,6 +90,14 @@ pub struct FakeImages {
 }
 
 impl Images for FakeImages {
+    fn sbom<'a>(
+        &'a self,
+        _: Option<&'a NamespacePath>,
+        _: &'a ImageRef,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>> {
+        Box::pin(async { Ok(b"{\"bomFormat\":\"CycloneDX\"}".to_vec()) })
+    }
+
     fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
         Box::pin(async move {
             self.submitted.lock().unwrap().push(s.name.to_string());
