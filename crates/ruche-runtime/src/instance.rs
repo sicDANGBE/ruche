@@ -222,7 +222,9 @@ impl Runtime {
             }
             return match read_exit(&dir) {
                 Some(code) => InstanceStatus::Exited(Some(code)),
-                None if of_earlier_boot(&dir) => InstanceStatus::Exited(None),
+                None if of_earlier_boot(&dir) || init_gone(&dir, id) => {
+                    InstanceStatus::Exited(None)
+                }
                 None => InstanceStatus::Unknown,
             };
         }
@@ -491,6 +493,19 @@ fn of_earlier_boot(dir: &Path) -> bool {
     let created = fs::read_to_string(dir.join(BOOT_FILE)).unwrap_or_default();
     let created = created.trim();
     !created.is_empty() && boot_id().is_ok_and(|now| now != created)
+}
+
+/// Vrai si l'init de l'instance n'existe plus : le noyau tue alors tout ce qui
+/// restait dans son espace de pid. Sans pid noté, on ne sait pas.
+fn init_gone(dir: &Path, id: &str) -> bool {
+    let Some(pid) = read_pid(dir) else {
+        return false;
+    };
+    match fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+        // Un autre programme a pu reprendre ce pid.
+        Ok(groups) => !groups.lines().any(|l| l.ends_with(&format!("/{id}"))),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 fn read_pid(dir: &Path) -> Option<u32> {
