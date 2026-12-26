@@ -38,8 +38,12 @@ pub(crate) async fn run(api: &ApiClient, service: &str, ns: &str, file: Option<&
         }
         Ok((raison, code, sent)) => {
             eprintln!(
-                "erreur : la commande de {service} a échoué après {} : {raison}, code {code}",
-                size(sent)
+                "erreur : la commande de {service} a échoué après {} : {}",
+                size(sent),
+                match raison.as_str() {
+                    "terminé" => format!("code {code}"),
+                    r => format!("{r}, code {code}"),
+                }
             );
             partial();
             ExitCode::from(u8::try_from(code).unwrap_or(1).max(1))

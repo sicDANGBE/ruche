@@ -116,6 +116,8 @@ ruche restart n8n -n maison/automatisation             # une instance neuve
 - `restart` ne coupe pas un service sans volume : l'ancienne instance sert jusqu'à
   ce que la nouvelle réponde. Avec un volume, elle s'arrête d'abord. Chaque
   relance est inscrite à l'audit.
+- `ruche load` envoie une sauvegarde à un service qui déclare une commande `[load]` :
+  [exemple avec PostgreSQL](guide-depuis-kubernetes.md#recharger-une-base).
 - Lire un journal demande le droit de lire le service, relancer celui de le
   modifier. Une application peut écrire des secrets dans son journal : le droit
   `debug` seul n'y donne pas accès.
@@ -175,6 +177,9 @@ le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
   change rien. Pour une valeur neuve : `ruche secret rotate <nom> -n <namespace>`,
   puis changez-la aussi dans la base qui l'utilise. Exception : changer son `usage`
   en tire une neuve, pour qu'un secret de service ne passe pas au débogage.
+- Une sonde est une page (`http`), un port (`tcp`) ou une commande lancée dans
+  l'instance (`exec = ["pg_isready"]`). `command` et `args` changent la commande de
+  démarrage de l'image : voir la [référence](reference-objets.md#service).
 - Une sonde attend 2 s. Pour un service plus lent, écrivez `timeout = "10s"` dans
   `[probe]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.

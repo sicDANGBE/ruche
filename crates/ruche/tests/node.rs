@@ -215,7 +215,7 @@ async fn load_exec_probe_and_start_command() {
 
     let service = |probe: &str| {
         format!(
-            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"db\"\nnamespace = \"maison\"\nports = [8080]\ncommand = [\"/probe\", \"__probe\"]\nargs = [\"http\", \"8080\"]\n[image]\nref = \"{image_ref}\"\n[resources]\ncpu = \"500m\"\nmemory = \"64Mi\"\n[probe]\nexec = [\"/probe\", \"__probe\", {probe}]\nperiod = \"2s\"\n[env]\nMODE = \"test\"\n[volumes.data]\npath = \"/data\"\n[load]\ncommand = [\"/probe\", \"__probe\", \"recevoir\", \"/data/recu\"]\n"
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"db\"\nnamespace = \"maison\"\nports = [8080]\ncommand = [\"/probe\", \"__probe\"]\nargs = [\"http\", \"8080\"]\n[image]\nref = \"{image_ref}\"\n[resources]\ncpu = \"500m\"\nmemory = \"64Mi\"\n[probe]\nexec = [\"/probe\", \"__probe\", {probe}]\ninterval = \"2s\"\n[env]\nMODE = \"test\"\n[volumes.data]\npath = \"/data\"\n[load]\ncommand = [\"/probe\", \"__probe\", \"recevoir\", \"/data/recu\"]\n"
         )
     };
     let files = [
