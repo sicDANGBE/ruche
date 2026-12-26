@@ -5,13 +5,46 @@ use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Identity, Verb};
-use ruche_config::{Kind, Object, ObjectKey, SecretSource, SecretSpec, ServiceSpec, Usage};
+use ruche_config::{
+    Diagnostic, Kind, Object, ObjectKey, SecretSource, SecretSpec, ServiceSpec, Usage,
+};
 use ruche_core::{Name, NamespacePath};
 use ruche_state::Command;
 use serde_json::{Map, Value, json};
 
 use crate::server::{ApiContext, Body, coded, error, note, put, read_json, stored, verb_check};
 use crate::session::secrets_of;
+
+/// Une seule écriture de secret à la fois : la valeur lue est celle remplacée.
+pub(crate) static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `generer` ne tire une valeur que s'il n'y en a pas : en changer coupe
+/// l'accès à une base déjà créée, donc cela se demande (`ruche secret rotate`).
+/// Un changement de destinataire en tire une neuve, sinon `usage = "debug"`
+/// montrerait le secret d'un service.
+pub(crate) fn keep_value(new: &mut SecretSpec, old: SecretSpec) -> Option<Diagnostic> {
+    let SecretSource::Generate(n) = new.source else {
+        return None;
+    };
+    if old.usage != new.usage {
+        return None;
+    }
+    let same = old.generated == Some(n);
+    new.source = old.source;
+    new.modified = old.modified;
+    new.generated = Some(n);
+    (!same).then(|| {
+        let (ns, name) = (&new.namespace, &new.name);
+        Diagnostic::warning(
+            "W0241",
+            format!("le secret `{name}` existe déjà : sa valeur ne change pas"),
+        )
+        .help(format!(
+            "pour une valeur neuve de {n} caractères : `ruche secret rotate {name} -n {ns}` ; \
+             changez-la aussi dans la base qui l'utilise"
+        ))
+    })
+}
 
 fn key(ns: &NamespacePath, name: &Name) -> ObjectKey {
     ObjectKey {
@@ -44,6 +77,7 @@ pub(crate) async fn change(
         note(ctx, id, action, &key.to_string(), Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, e, None);
     }
+    let _guard = CHANGES.lock().await;
     let known = match stored(ctx, &key) {
         Some(Object::Secret(s)) => Some(s),
         _ => None,
@@ -101,6 +135,21 @@ pub(crate) async fn expose(
         done.map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Un secret réécrit avec la même valeur reste exposé.
+pub(crate) async fn still_exposed(
+    ctx: &ApiContext,
+    key: &ObjectKey,
+    old: u64,
+    new: u64,
+) -> Result<(), String> {
+    let blob = format!("{EXPOSED}{}/{}", key.namespace, key.name);
+    if ctx.state.read().blob(&blob) != Some(old.to_string().as_bytes()) {
+        return Ok(());
+    }
+    let seen = Map::from_iter([(key.name.to_string(), json!(new))]);
+    expose(ctx, &key.namespace, &seen).await
 }
 
 /// Secrets exposés et pas encore changés, parmi ceux que l'appelant peut lire.
