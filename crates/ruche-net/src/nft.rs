@@ -24,6 +24,7 @@ const NFT_REG_1: u32 = 1;
 const NFT_META_L4PROTO: u32 = 16;
 const NFT_META_IIFNAME: u32 = 6;
 const NFT_META_OIFNAME: u32 = 7;
+const NFT_META_SKUID: u32 = 10;
 const NFT_PAYLOAD_TRANSPORT: u32 = 2;
 const NFT_CT_STATE: u32 = 0;
 const NFT_CMP_EQ: u32 = 0;
@@ -35,6 +36,7 @@ const NF_DROP: u32 = 0;
 const NF_ACCEPT: u32 = 1;
 const NF_INET_LOCAL_IN: u32 = 1;
 const NF_INET_FORWARD: u32 = 2;
+const NF_INET_LOCAL_OUT: u32 = 3;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 
@@ -45,6 +47,8 @@ pub enum Chain {
     Input,
     /// Traversant l'hôte.
     Forward,
+    /// Émis par l'hôte.
+    Output,
 }
 
 impl Chain {
@@ -52,12 +56,14 @@ impl Chain {
         match self {
             Self::Input => "input",
             Self::Forward => "forward",
+            Self::Output => "output",
         }
     }
     fn hook(self) -> u32 {
         match self {
             Self::Input => NF_INET_LOCAL_IN,
             Self::Forward => NF_INET_FORWARD,
+            Self::Output => NF_INET_LOCAL_OUT,
         }
     }
 }
@@ -99,6 +105,8 @@ pub enum Match {
     Oif(String),
     /// Connexion établie ou liée.
     CtEstablished,
+    /// Socket ouvert par ce compte de l'hôte.
+    SkUid(u32),
     /// Port de destination.
     Dport(L4, u16),
     /// Plage de ports de destination.
@@ -136,6 +144,7 @@ impl Rule {
                 Match::Iif(n) => format!("iifname \"{n}\""),
                 Match::Oif(n) => format!("oifname \"{n}\""),
                 Match::CtEstablished => "ct state established,related".into(),
+                Match::SkUid(u) => format!("meta skuid {u}"),
                 Match::Dport(l, p) => format!("{} dport {p}", l.name()),
                 Match::DportRange(l, a, b) => format!("{} dport {a}-{b}", l.name()),
             });
@@ -159,6 +168,9 @@ pub struct FirewallSpec {
     pub bridges: Vec<String>,
     /// Ports TCP de l'hôte joignables depuis les conteneurs (proxy de sortie) ; DNS toujours permis.
     pub bridge_tcp_ports: Vec<u16>,
+    /// Seul compte de l'hôte qui peut ouvrir une connexion vers les
+    /// conteneurs : celui du démon (proxy, sondes).
+    pub daemon_uid: u32,
     /// Plage du cluster (fermée par défaut).
     pub range: (u16, u16),
     /// Ports de la plage ouverts (attribués à une porte `tls`).
@@ -226,6 +238,19 @@ pub fn rules(spec: &FirewallSpec) -> Vec<Rule> {
         vec![OifPrefix(spec.bridge_prefix.clone())],
         Verdict::Drop,
     ));
+    // Depuis l'hôte : les réponses (DNS, proxy de sortie) et le démon.
+    let to_br = || OifPrefix(spec.bridge_prefix.clone());
+    out.push(r(
+        Chain::Output,
+        vec![to_br(), CtEstablished],
+        Verdict::Accept,
+    ));
+    out.push(r(
+        Chain::Output,
+        vec![to_br(), SkUid(spec.daemon_uid)],
+        Verdict::Accept,
+    ));
+    out.push(r(Chain::Output, vec![to_br()], Verdict::Drop));
     out
 }
 
@@ -328,6 +353,10 @@ fn encode_rule(rule: &Rule) -> Msg {
                 });
                 cmp(&mut m, NFT_CMP_NEQ, &0u32.to_ne_bytes());
             }
+            Match::SkUid(u) => {
+                meta(&mut m, NFT_META_SKUID);
+                cmp(&mut m, NFT_CMP_EQ, &u.to_ne_bytes());
+            }
             Match::Dport(l4, p) => {
                 dport(&mut m, *l4);
                 cmp(&mut m, NFT_CMP_EQ, &p.to_be_bytes());
@@ -376,7 +405,7 @@ pub fn batch(spec: &FirewallSpec) -> Vec<Msg> {
     msgs.push(table(NFT_MSG_NEWTABLE, F_CREATE));
     msgs.push(table(NFT_MSG_DELTABLE, 0));
     msgs.push(table(NFT_MSG_NEWTABLE, F_CREATE));
-    for chain in [Chain::Input, Chain::Forward] {
+    for chain in [Chain::Input, Chain::Forward, Chain::Output] {
         let mut m = nft(NFT_MSG_NEWCHAIN, F_CREATE);
         m.attr_str(1, TABLE); // NFTA_CHAIN_TABLE
         m.attr_str(3, chain.name()); // NFTA_CHAIN_NAME

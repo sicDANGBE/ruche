@@ -131,7 +131,8 @@ c'est la voie à préférer. Avant de retirer Kubernetes :
 kubectl exec -n ancien deploy/postgres -- pg_dump -U postgres --no-owner mabase > mabase.sql
 ```
 
-Avec Ruche, lancez **la base seule**, puis importez depuis le serveur, en root :
+Avec Ruche, lancez **la base seule**, puis importez depuis le serveur, en root
+(`sudo` ; un autre compte, `postgres` compris, ne joint pas les conteneurs) :
 
 ```sh
 ruche apply -f mon-projet/4-services/postgres.toml
