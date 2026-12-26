@@ -6,6 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 
 use ruche_reconcile::instance_prefix;
+use ruche_runtime::journal::{LOG_KEEP, trim};
 
 /// Dossier des journaux gardés, un par service.
 #[derive(Debug, Clone)]
@@ -46,6 +47,15 @@ impl Archive {
             }
         }
         Ok(())
+    }
+
+    /// Borne les journaux gardés par une version antérieure.
+    pub fn trim(&self) {
+        for (_, path) in self.entries() {
+            if let Err(e) = trim(&path, LOG_KEEP) {
+                ruche_journal::warn!("{} : {e}", path.display());
+            }
+        }
     }
 
     /// Instance et journal gardés pour un service (préfixe de ses instances).

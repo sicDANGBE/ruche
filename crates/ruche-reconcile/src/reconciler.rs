@@ -5,16 +5,23 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use ruche_config::{EnvValue, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::plan::{Action, Desired, Instance, InstanceState, plan, restart_delay};
 
 /// Délai d'arrêt propre par défaut.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// Attente d'une sonde qui part. Une réponse normale arrive avant, et compte
+/// dans le même passage ; une plus lente est relevée aux suivants.
+const PROBE_WAIT: Duration = Duration::from_millis(100);
+/// Attente de la première sonde d'une instance reprise.
+const ADOPTED_WAIT: Duration = Duration::from_secs(2);
 
 /// État d'une instance vu par le runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +64,12 @@ pub trait Driver {
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Nettoie une instance arrêtée.
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send;
-    /// Exécute une sonde ; vrai si elle réussit.
-    fn probe(&self, id: &str, probe: &Probe) -> impl Future<Output = bool> + Send;
+    /// Exécute une sonde ; vrai si elle réussit en moins de `timeout`.
+    fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture;
 }
+
+/// Sonde en cours : elle vit à côté de la boucle, qui ne l'attend pas.
+pub type ProbeFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 /// Erreur de résolution d'un secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +112,7 @@ impl ServiceStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Tracked {
     config: String,
     state: InstanceState,
@@ -110,6 +120,8 @@ struct Tracked {
     memory: Memory,
     started: Duration,
     last_probe: Option<Duration>,
+    /// Sonde en cours, abandonnée avec l'instance.
+    probe: JoinSet<(bool, ServiceSpec)>,
     probe_failures: u32,
     stop_requested: bool,
     /// À remplacer par une instance neuve de la même configuration.
@@ -177,6 +189,9 @@ pub fn config_hash(
     }
     if spec.trace {
         v["trace"] = serde_json::json!(true);
+    }
+    if !spec.tmpfs_sizes.is_empty() {
+        v["tmpfs"] = serde_json::json!([spec.tmpfs, spec.tmpfs_sizes]);
     }
     blake3::hash(v.to_string().as_bytes()).to_hex()[..8].to_string()
 }
@@ -283,6 +298,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     // Pas de grâce de démarrage pour une instance déjà lancée.
                     started: Duration::ZERO,
                     last_probe: None,
+                    probe: JoinSet::new(),
                     probe_failures: 0,
                     stop_requested: false,
                     replace: false,
@@ -354,21 +370,28 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     if let Some(probe_spec) = t.spec.clone().or_else(|| spec.cloned()) {
                         let timing = probe_spec.probe_timing;
                         let due = t.last_probe.is_none_or(|p| now >= p + timing.interval);
-                        if t.state != InstanceState::Unhealthy && due {
+                        let mut wait = Duration::ZERO;
+                        if t.state != InstanceState::Unhealthy && due && t.probe.is_empty() {
                             t.last_probe = Some(now);
-                            let ok = tokio::time::timeout(
-                                timing.timeout,
-                                self.driver.probe(&id, &probe_spec.probe),
-                            )
-                            .await
-                            .unwrap_or(false);
-                            if ok {
+                            // Instance reprise : elle servait, et sort du proxy tant
+                            // que sa première sonde n'a pas répondu.
+                            wait = match (&t.spec, t.state) {
+                                (None, InstanceState::Starting) => ADOPTED_WAIT,
+                                _ => PROBE_WAIT,
+                            };
+                            let probe = self.driver.probe(&id, &probe_spec.probe, timing.timeout);
+                            // La version voulue peut changer avant la réponse.
+                            t.probe.spawn(async move { (probe.await, probe_spec) });
+                        }
+                        let done = tokio::time::timeout(wait, t.probe.join_next()).await;
+                        if let Ok(Some(res)) = done {
+                            if let Ok((true, probed)) = res {
                                 t.probe_failures = 0;
                                 if t.state != InstanceState::Ready {
                                     t.state = InstanceState::Ready;
                                     svc.failures = 0;
                                     svc.last_failure = None;
-                                    svc.last_good = Some((t.config.clone(), probe_spec));
+                                    svc.last_good = Some((t.config.clone(), probed));
                                 }
                             } else if t.state == InstanceState::Ready
                                 || now >= t.started + timing.start_period
@@ -538,6 +561,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                 memory: spec.resources.memory,
                                 started: now,
                                 last_probe: None,
+                                probe: JoinSet::new(),
                                 probe_failures: 0,
                                 stop_requested: false,
                                 replace: false,

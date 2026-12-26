@@ -541,3 +541,65 @@ async fn silent_connections_are_capped_then_dropped() {
     }
     assert_eq!(get(&c, "/v1/status").await.0, 200);
 }
+
+fn secret_toml(name: &str, rest: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"{name}\"\nnamespace = \"a/x\"\n{rest}\n"
+    )
+}
+
+/// Une base déjà créée garde son mot de passe : le changer coupe son accès.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reapplying_a_generated_secret_keeps_its_value() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let stored = || {
+        let key = "secret/a/x/pw";
+        let state = env.state.read();
+        let all = state.list(ruche_config::Kind::Secret, None);
+        let v = all.into_iter().find(|v| v.value.key().to_string() == key);
+        let v = v.expect("secret absent");
+        let ruche_config::Object::Secret(s) = &v.value else {
+            unreachable!()
+        };
+        (v.revision, s.clone())
+    };
+    let put = async |rest: &str| {
+        let (s, b) = apply(&c, "s.toml", &secret_toml("pw", rest)).await;
+        assert_eq!(s, 200, "{b}");
+        b
+    };
+    put("generer = 32").await;
+    let first = stored();
+    let again = put("generer = 32").await;
+    assert_eq!(stored(), first, "rien n'a changé, pas même la révision");
+    assert_eq!(again["revision"], first.0);
+    assert_eq!(again["avertissements"], serde_json::json!([]));
+
+    // Autre longueur : la valeur reste, et le prochain renouvellement la suit.
+    let b = put("generer = 16").await;
+    assert_eq!(b["avertissements"][0]["code"], "W0241", "{b}");
+    let resized = stored().1;
+    assert_eq!(resized.source, first.1.source);
+    assert_eq!(resized.modified, first.1.modified);
+    assert_eq!(resized.generated, Some(16));
+
+    // Une valeur donnée à la main n'est pas écrasée non plus.
+    let set = Some(serde_json::json!({ "valeur": "main" }).to_string());
+    let r = c.request(
+        "POST",
+        "/v1/secrets/a/x/pw/valeur",
+        set.map(Into::into),
+        &[],
+    );
+    assert_eq!(r.await.unwrap().0, 200);
+    let by_hand = stored().1;
+    assert_ne!(by_hand.source, first.1.source);
+    put("generer = 16").await;
+    assert_eq!(stored().1.source, by_hand.source);
+
+    // Un secret de service ne devient pas lisible par le débogage.
+    let b = put("generer = 16\nusage = \"debug\"").await;
+    assert_eq!(b["avertissements"][0]["code"], "W0242", "{b}");
+    assert_ne!(stored().1.source, by_hand.source);
+}

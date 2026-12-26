@@ -355,11 +355,13 @@ pub fn build_spec(
     Ok((spec, Confidentiel { env, fichiers }))
 }
 
-/// Ajoute un tmpfs borné inscriptible (dossier de travail éphémère d'une image).
-pub fn add_tmpfs(spec: &mut ContainerSpec, target: &str) {
+/// Ajoute un tmpfs borné inscriptible (dossier de travail éphémère d'une
+/// image), de 64 Mio sans précision. Remplace celui déjà prévu au même endroit.
+pub fn add_tmpfs(spec: &mut ContainerSpec, target: &str, size: Option<u64>) {
+    spec.tmpfs.retain(|t| t.target != target);
     spec.tmpfs.push(Tmpfs {
         target: target.to_string(),
-        size: TMPFS_SIZE,
+        size: size.unwrap_or(TMPFS_SIZE),
     });
     spec.writable_paths.push(target.to_string());
 }

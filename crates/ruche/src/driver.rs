@@ -15,7 +15,7 @@ use ruche_debug::ps::{self, Proc};
 use ruche_image::{ImageConfig, LABEL_TMPFS, declared};
 use ruche_net::ProjectNet;
 use ruche_net::link;
-use ruche_reconcile::{Driver, RuntimeState, instance_prefix, service_prefix};
+use ruche_reconcile::{Driver, ProbeFuture, RuntimeState, instance_prefix, service_prefix};
 use ruche_runtime::spec::{
     BindMount, Confidentiel, ContainerConfig, ContainerSpec, Join, UidRange, VolumeMount,
     build_spec,
@@ -31,8 +31,8 @@ use crate::keyring::Keyring;
 
 /// Fichier décrivant le réseau d'une instance, dans son dossier.
 const NET_FILE: &str = "net.json";
-/// Délai d'une sonde.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Fin de journal lue pour citer les dernières lignes d'une instance.
+pub(crate) const LAST_WORDS: u64 = 64 << 10;
 /// Volumes des copies, sous celui des volumes : `_` n'ouvre aucun namespace.
 const COPIES: &str = "_copies";
 /// Étiquette de dérivation de la clé des volumes d'un namespace.
@@ -207,11 +207,13 @@ impl RuntimeDriver {
                 }
             }
         }
+        let archive = Archive::new(paths.journaux.clone());
+        archive.trim();
         Ok(Self(Arc::new(Inner {
             rt,
             helper,
             images,
-            archive: Archive::new(paths.journaux.clone()),
+            archive,
             paths,
             state,
             keyring,
@@ -270,6 +272,11 @@ impl RuntimeDriver {
     pub fn previous_log(&self, ns: &NamespacePath, service: &Name) -> Option<LogFile> {
         let (instance, path) = self.0.archive.get(&service_prefix(ns, service))?;
         Some(LogFile { instance, path })
+    }
+
+    /// Borne le journal de chaque instance. Renvoie les échecs.
+    pub fn trim_logs(&self) -> Vec<String> {
+        self.0.rt.trim_logs()
     }
 
     /// Efface les journaux gardés des services qui ne sont plus déclarés.
@@ -823,7 +830,7 @@ impl RuntimeDriver {
             }
         }
         for t in &tmpfs {
-            ruche_runtime::spec::add_tmpfs(&mut cs, t);
+            ruche_runtime::spec::add_tmpfs(&mut cs, t, spec.tmpfs_sizes.get(t).map(|m| m.0));
         }
         for f in ["resolv.conf", "hosts", "hostname"] {
             cs.mounts.push(BindMount {
@@ -936,8 +943,11 @@ impl Driver for RuntimeDriver {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .and_then(|n| n.namespace.parse::<NamespacePath>().ok());
+        let log = self.0.rt.log_path(id);
+        // Écrit depuis le dernier passage ; un journal absent se voit plus bas.
+        let _ = ruche_runtime::journal::trim(&log, ruche_runtime::journal::LOG_KEEP);
         if instance_prefix(id).is_some_and(|p| self.declared().contains(p))
-            && let Err(e) = self.0.archive.keep(id, &self.0.rt.log_path(id))
+            && let Err(e) = self.0.archive.keep(id, &log)
         {
             ruche_journal::warn!("journal de {id} non gardé : {e}");
         }
@@ -959,21 +969,20 @@ impl Driver for RuntimeDriver {
         Ok(())
     }
 
-    async fn probe(&self, id: &str, probe: &Probe) -> bool {
-        let Some(ip) = self.addr(id) else {
-            return false;
-        };
-        match probe {
-            Probe::Tcp { port } => {
-                ruche_reconcile::probe::tcp(SocketAddr::from((ip, *port)), PROBE_TIMEOUT).await
+    fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture {
+        let (ip, probe) = (self.addr(id), probe.clone());
+        Box::pin(async move {
+            let Some(ip) = ip else { return false };
+            let at = |port: u16| SocketAddr::from((ip, port));
+            match probe {
+                Probe::Tcp { port } => ruche_reconcile::probe::tcp(at(port), timeout).await,
+                Probe::Http { path, port } => {
+                    ruche_reconcile::probe::http(at(port), &path, timeout).await
+                }
+                // Pas encore au jalon 1 : les services utilisent HTTP ou TCP.
+                Probe::Exec { .. } => false,
             }
-            Probe::Http { path, port } => {
-                ruche_reconcile::probe::http(SocketAddr::from((ip, *port)), path, PROBE_TIMEOUT)
-                    .await
-            }
-            // Pas encore au jalon 1 : les services utilisent HTTP ou TCP.
-            Probe::Exec { .. } => false,
-        }
+        })
     }
 }
 
@@ -996,7 +1005,7 @@ impl RuntimeDriver {
         {
             return;
         }
-        let out = std::fs::read(self.0.rt.log_path(id)).unwrap_or_default();
+        let out = ruche_runtime::journal::tail(&self.0.rt.log_path(id), LAST_WORDS);
         let text = String::from_utf8_lossy(&out);
         let tail: Vec<&str> = text.lines().rev().take(5).collect();
         let code = code.map_or("inconnu (tué)".to_string(), |c| c.to_string());

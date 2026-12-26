@@ -699,6 +699,22 @@ async fn new_secret_revision_clears_exposure() {
     assert_eq!(t.log("secret-rotation").len(), 1);
 }
 
+/// Réappliquer garde la valeur, donc le secret vu pendant un traçage reste à
+/// changer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reapplying_a_secret_keeps_its_exposure() {
+    let t = Traced::new().await;
+    let root = ApiClient::new(&t.s.env.socket);
+    drop(t.open(&t.key().await).await.unwrap());
+    for n in [32, 16] {
+        let src = format!(
+            "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"jeton\"\nnamespace = \"a/x\"\ngenerer = {n}\n"
+        );
+        assert_eq!(apply(&root, "j.toml", &src).await.0, 200);
+        assert_eq!(exposed(&root).await[0]["nom"], "jeton", "generer = {n}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotate_refuses_non_generated_secret() {
     let t = Traced::new().await;

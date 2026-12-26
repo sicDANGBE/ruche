@@ -710,6 +710,11 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         return error(StatusCode::FORBIDDEN, reason, None);
     }
 
+    // Tenu jusqu'à l'écriture : un renouvellement simultané n'est pas défait.
+    let _guard = match &object {
+        Object::Secret(_) => Some(crate::secret::CHANGES.lock().await),
+        _ => None,
+    };
     let mut refused = (ctx.validate)(&ctx.state.read(), &object);
     let mut exceptions = vec![];
     match &mut object {
@@ -733,6 +738,11 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             }
             Err(d) => refused = d,
         },
+        Object::Secret(s) => {
+            if let Some(Object::Secret(old)) = stored(ctx, &key) {
+                warnings.extend(crate::secret::keep_value(s, old));
+            }
+        }
         _ => {}
     }
     let shown = |list: Vec<ruche_config::Diagnostic>| -> Vec<Value> {
@@ -765,17 +775,18 @@ pub(crate) async fn put(
 ) -> Response<Body> {
     let key = object.key();
     let target = key.to_string();
-    if let Object::Secret(s) = &mut object {
-        s.generated = match s.source {
-            SecretSource::Generate(n) => Some(n),
-            _ => None,
+    let kept =
+        matches!(&object, Object::Secret(s) if matches!(s.source, SecretSource::Sealed { .. }));
+    if let Object::Secret(s) = &mut object
+        && !kept
+    {
+        let (generated, plain) = match &s.source {
+            SecretSource::Generate(n) => (Some(*n), random_text(*n)),
+            SecretSource::Value(v) => (None, Ok(v.clone())),
+            SecretSource::Sealed { .. } => unreachable!("valeur gardée"),
         };
+        s.generated = generated;
         s.modified = Some(std::time::SystemTime::now());
-        let plain = match &s.source {
-            SecretSource::Value(v) => Ok(v.clone()),
-            SecretSource::Generate(n) => random_text(*n),
-            SecretSource::Sealed { .. } => Ok(String::new()),
-        };
         let prepared = ctx.sealer.prepare(&key.namespace).await;
         let sealed = prepared
             .and(plain)
@@ -801,8 +812,23 @@ pub(crate) async fn put(
     if let Err(e) = record_change(ctx, id, action, &key, Some(&object), &exceptions).await {
         return unavailable(&e);
     }
+    let before = kept.then(|| ctx.state.read().get(&key).cloned()).flatten();
+    if let Some(old) = &before
+        && old.value == object
+    {
+        return json_body(
+            StatusCode::OK,
+            json!({ "key": target, "revision": old.revision, "avertissements": warnings }),
+        );
+    }
     match ctx.state.write(Command::Put(Box::new(object))).await {
         Ok(Applied::Put { revision }) => {
+            if let Some(old) = before
+                && let Err(e) =
+                    crate::secret::still_exposed(ctx, &key, old.revision, revision).await
+            {
+                ruche_journal::error!("{target} : {e}");
+            }
             ruche_journal::info!("{target} enregistré par {} (révision {revision})", id.name);
             json_body(
                 StatusCode::OK,
@@ -894,6 +920,10 @@ fn list(ctx: &ApiContext, id: &Identity, kind: &str, query: &str) -> Response<Bo
 
 async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Body> {
     let target = key.to_string();
+    let _guard = match key.kind {
+        Kind::Secret => Some(crate::secret::CHANGES.lock().await),
+        _ => None,
+    };
     let object = stored(ctx, key);
     let check = verb_check(id, Verb::Delete, key).and_then(|()| grant_check(id, object.as_ref()));
     if let Err(r) = check {
