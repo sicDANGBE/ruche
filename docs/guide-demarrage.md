@@ -6,6 +6,10 @@ web en HTTPS. Comptez un quart d'heure, téléchargement des images compris.
 Pour installer Ruche à distance, remplacer un Kubernetes ou vivre à côté, passez
 par le [playbook Ansible](../deploy/ansible/README.md).
 
+Ensuite : la [référence des objets](reference-objets.md) donne tous les champs, et
+[Passer de Kubernetes à Ruche](guide-depuis-kubernetes.md) aide à recréer des
+services existants avec leurs données.
+
 ## 1. La machine
 
 - Linux 64 bits (x86_64), noyau 5.19 ou plus récent : Debian 13 ou Ubuntu 24.04
