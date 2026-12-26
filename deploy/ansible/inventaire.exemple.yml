@@ -1,0 +1,23 @@
+# Copiez ce fichier en inventaire.yml (ignoré par git) et adaptez-le.
+ruche:
+  hosts:
+    dsm01:
+      ansible_host: 192.0.2.10 # adresse ou nom SSH du serveur
+      ansible_user: root # sinon un compte avec sudo, et l'option -K
+
+  vars:
+    # Ports de l'entrée de Ruche. Le défaut laisse 443 et 80 à Kubernetes.
+    ruche_https_port: 8443
+    ruche_http_port: 8880 # ouvert seulement si une porte l'autorise
+
+    # Fichier-disque de Ruche : c'est aussi le maximum qu'il peut occuper.
+    ruche_taille: 20G
+
+    # À mettre à true si le disque du serveur n'est pas chiffré (LUKS).
+    ruche_accepter_disque_non_chiffre: false
+
+    # Facultatif : adresse prévenue par Let's Encrypt.
+    # ruche_acme_contact: mailto:ops@example.org
+
+    # Facultatif : binaire déjà compilé. Sinon il est compilé sur ce poste.
+    # ruche_binaire: /chemin/vers/ruche

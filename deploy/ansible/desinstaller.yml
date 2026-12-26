@@ -1,0 +1,64 @@
+# Retire Ruche et arrête ses conteneurs. Le fichier-disque (volumes, secrets,
+# état) est gardé, sauf avec -e ruche_effacer_donnees=true. Voir README.md.
+- name: Retirer Ruche
+  hosts: ruche
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Arrêter Ruche
+      ansible.builtin.systemd_service:
+        name: ruche
+        state: stopped
+        enabled: false
+      register: ruche_arret
+      failed_when: ruche_arret is failed and 'Could not find' not in ruche_arret.msg
+
+    - name: Arrêter les conteneurs et retirer le réseau de Ruche
+      ansible.builtin.shell:
+        # Seulement ce qui porte le nom de Ruche : cgroups, table nft, rb-*, rv-*.
+        cmd: |
+          fait=
+          for cg in /sys/fs/cgroup/ruche /sys/fs/cgroup/ruche-debug; do
+            [ -d $cg ] || continue
+            echo 1 > $cg/cgroup.kill
+            n=0
+            while grep -q 'populated 1' $cg/cgroup.events && [ $n -lt 50 ]; do sleep 0.2; n=$((n + 1)); done
+            find $cg -depth -type d -exec rmdir {} \; && fait=1
+          done
+          for l in /sys/class/net/rb-???????? /sys/class/net/rv-????????; do
+            [ -e "$l" ] && ip link delete "${l##*/}" && fait=1
+          done
+          if nft list table inet ruche >/dev/null 2>&1; then nft delete table inet ruche && fait=1; fi
+          if mountpoint -q /var/lib/ruche; then umount -R /var/lib/ruche && fait=1; fi
+          mountpoint -q /var/lib/ruche && exit 1
+          echo "fait=$fait"
+      register: ruche_nettoyage
+      changed_when: "'fait=1' in ruche_nettoyage.stdout"
+
+    - name: Désactiver le montage
+      ansible.builtin.systemd_service:
+        name: var-lib-ruche.mount
+        state: stopped
+        enabled: false
+      register: ruche_montage
+      failed_when: ruche_montage is failed and 'Could not find' not in ruche_montage.msg
+
+    - name: Retirer les fichiers
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/ruche.service.d
+        - /etc/systemd/system/ruche.service
+        - /etc/systemd/system/var-lib-ruche.mount
+        - /usr/local/bin/ruche
+
+    - name: Recharger systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Effacer les données de Ruche
+      ansible.builtin.file:
+        path: /var/lib/ruche.img
+        state: absent
+      when: ruche_effacer_donnees | default(false) | bool

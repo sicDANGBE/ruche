@@ -3,6 +3,10 @@
 Ce guide installe Ruche sur une VM neuve et y lance n8n, PostgreSQL et un site
 web en HTTPS. Comptez un quart d'heure, téléchargement des images compris.
 
+Pour un serveur où tourne déjà un Kubernetes, passez par le
+[playbook Ansible](../deploy/ansible/README.md), qui contrôle les conflits avant
+d'installer.
+
 ## 1. La machine
 
 - Linux 64 bits (x86_64), noyau 5.19 ou plus récent : Debian 13 ou Ubuntu 24.04
