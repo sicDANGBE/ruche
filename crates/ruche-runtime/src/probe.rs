@@ -59,6 +59,18 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             std::hint::black_box(&v);
             ExitCode::SUCCESS
         }
+        // Plus que la taille gardée d'un journal, puis un dernier mot.
+        ["flood", mib] => {
+            let n: usize = mib.parse().unwrap_or(1) << 20;
+            let line = "x".repeat(1023);
+            for _ in 0..n / 1024 {
+                println!("{line}");
+            }
+            println!("dernier mot");
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            println!("suite");
+            ExitCode::SUCCESS
+        }
         ["shell"] => shell(),
         ["get", port, path] => get(port, path),
         ["fetch", host, port, path] => fetch(host, port, path),

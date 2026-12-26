@@ -272,6 +272,11 @@ impl RuntimeDriver {
         Some(LogFile { instance, path })
     }
 
+    /// Borne le journal de chaque instance. Renvoie les échecs.
+    pub fn trim_logs(&self) -> Vec<String> {
+        self.0.rt.trim_logs()
+    }
+
     /// Efface les journaux gardés des services qui ne sont plus déclarés.
     pub fn prune_logs(&self) {
         let declared = self.declared();
@@ -936,8 +941,11 @@ impl Driver for RuntimeDriver {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .and_then(|n| n.namespace.parse::<NamespacePath>().ok());
+        let log = self.0.rt.log_path(id);
+        // Écrit depuis le dernier passage ; un journal absent se voit plus bas.
+        let _ = ruche_runtime::journal::trim(&log, ruche_runtime::journal::LOG_KEEP);
         if instance_prefix(id).is_some_and(|p| self.declared().contains(p))
-            && let Err(e) = self.0.archive.keep(id, &self.0.rt.log_path(id))
+            && let Err(e) = self.0.archive.keep(id, &log)
         {
             ruche_journal::warn!("journal de {id} non gardé : {e}");
         }
@@ -995,7 +1003,7 @@ impl RuntimeDriver {
         {
             return;
         }
-        let out = std::fs::read(self.0.rt.log_path(id)).unwrap_or_default();
+        let out = ruche_runtime::journal::tail(&self.0.rt.log_path(id), LAST_WORDS);
         let text = String::from_utf8_lossy(&out);
         let tail: Vec<&str> = text.lines().rev().take(5).collect();
         let code = code.map_or("inconnu (tué)".to_string(), |c| c.to_string());

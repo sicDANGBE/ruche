@@ -13,6 +13,7 @@ mod error;
 pub mod execwatch;
 mod garde;
 mod instance;
+pub mod journal;
 mod landlock;
 pub mod prereq;
 pub mod probe;
