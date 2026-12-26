@@ -207,11 +207,13 @@ impl RuntimeDriver {
                 }
             }
         }
+        let archive = Archive::new(paths.journaux.clone());
+        archive.trim();
         Ok(Self(Arc::new(Inner {
             rt,
             helper,
             images,
-            archive: Archive::new(paths.journaux.clone()),
+            archive,
             paths,
             state,
             keyring,

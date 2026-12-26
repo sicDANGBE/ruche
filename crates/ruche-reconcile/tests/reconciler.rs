@@ -18,6 +18,8 @@ struct World {
     /// Temps de réponse des sondes, par morceau d'identifiant.
     slow: BTreeMap<String, Duration>,
     log: Vec<String>,
+    /// Instances créées et leur image.
+    created: Vec<(String, String)>,
     resized: Vec<(String, Cpu, Memory)>,
     epoch: u64,
 }
@@ -52,12 +54,13 @@ impl Driver for Fake {
     async fn create(
         &self,
         id: &str,
-        _s: &ServiceSpec,
+        spec: &ServiceSpec,
         env: &[(String, String)],
         files: &[(String, String)],
         epoch: Option<u64>,
     ) -> Result<(), String> {
         let mut w = self.w();
+        w.created.push((id.into(), spec.image.digest.clone()));
         w.log
             .push(format!("create {id} epoch={epoch:?} env={env:?}"));
         if !files.is_empty() {
@@ -673,4 +676,58 @@ async fn probe_slower_than_its_timeout_fails() {
         "deux délais de 5 s : {:?}",
         start.elapsed()
     );
+}
+
+/// Le retour arrière relance la version sondée, pas celle appliquée pendant
+/// que la sonde courait.
+#[tokio::test(start_paused = true)]
+async fn rollback_keeps_the_version_that_was_probed() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let good = {
+        let mut g = svc("web", "aa");
+        g.probe_timing.timeout = s(30);
+        g.probe_timing.failures = 1;
+        g.probe_timing.start_period = Duration::ZERO;
+        g
+    };
+    let mut bad = good.clone();
+    bad.image = svc("web", "bb").image;
+    let start = tokio::time::Instant::now();
+    new(&f, &v).tick(std::slice::from_ref(&good), s(0)).await;
+    let old = f.running().remove(0);
+    // Redémarrage de Ruche, puis nouvelle version pendant la première sonde.
+    f.w().slow.insert(old.clone(), s(20));
+    let config = ruche_reconcile::config_hash(&bad, &[], &[]);
+    f.w().unhealthy.insert(config);
+    let mut r = new(&f, &v);
+    r.adopt().await.unwrap();
+    r.tick(std::slice::from_ref(&good), start.elapsed()).await;
+    for _ in 0..40 {
+        r.tick(std::slice::from_ref(&bad), start.elapsed()).await;
+        tokio::time::sleep(s(1)).await;
+    }
+    f.crash(&old);
+    for _ in 0..40 {
+        r.tick(std::slice::from_ref(&bad), start.elapsed()).await;
+        tokio::time::sleep(s(1)).await;
+    }
+    let made = f.w().created.clone();
+    let config = old.rsplit('-').nth(1).unwrap().to_owned();
+    for (id, image) in made.iter().filter(|(id, _)| id.contains(&config)) {
+        assert!(image.ends_with("aa"), "{id} : {image}");
+    }
+    assert!(made.len() >= 3, "{made:?}");
+}
+
+/// Reprise au redémarrage de Ruche : le service ne sort pas du proxy.
+#[tokio::test(start_paused = true)]
+async fn adopted_instance_is_published_on_the_first_pass() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let specs = [svc("web", "aa")];
+    new(&f, &v).tick(&specs, s(0)).await;
+    f.w().slow.insert("web".into(), Duration::from_millis(800));
+    let mut r = new(&f, &v);
+    r.adopt().await.unwrap();
+    r.tick(&specs, s(1)).await;
+    assert_eq!(r.endpoints().borrow()["equipe/web"].len(), 1);
 }

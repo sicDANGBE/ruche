@@ -599,6 +599,7 @@ async fn reapplying_a_generated_secret_keeps_its_value() {
     assert_eq!(stored().1.source, by_hand.source);
 
     // Un secret de service ne devient pas lisible par le débogage.
-    put("generer = 16\nusage = \"debug\"").await;
+    let b = put("generer = 16\nusage = \"debug\"").await;
+    assert_eq!(b["avertissements"][0]["code"], "W0242", "{b}");
     assert_ne!(stored().1.source, by_hand.source);
 }

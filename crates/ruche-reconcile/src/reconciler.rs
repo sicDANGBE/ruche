@@ -20,6 +20,8 @@ pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// Attente d'une sonde qui part. Une réponse normale arrive avant, et compte
 /// dans le même passage ; une plus lente est relevée aux suivants.
 const PROBE_WAIT: Duration = Duration::from_millis(100);
+/// Attente de la première sonde d'une instance reprise.
+const ADOPTED_WAIT: Duration = Duration::from_secs(2);
 
 /// État d'une instance vu par le runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +121,7 @@ struct Tracked {
     started: Duration,
     last_probe: Option<Duration>,
     /// Sonde en cours, abandonnée avec l'instance.
-    probe: JoinSet<bool>,
+    probe: JoinSet<(bool, ServiceSpec)>,
     probe_failures: u32,
     stop_requested: bool,
     /// À remplacer par une instance neuve de la même configuration.
@@ -371,19 +373,25 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                         let mut wait = Duration::ZERO;
                         if t.state != InstanceState::Unhealthy && due && t.probe.is_empty() {
                             t.last_probe = Some(now);
-                            let probe = &probe_spec.probe;
-                            t.probe.spawn(self.driver.probe(&id, probe, timing.timeout));
-                            wait = PROBE_WAIT;
+                            // Instance reprise : elle servait, et sort du proxy tant
+                            // que sa première sonde n'a pas répondu.
+                            wait = match (&t.spec, t.state) {
+                                (None, InstanceState::Starting) => ADOPTED_WAIT,
+                                _ => PROBE_WAIT,
+                            };
+                            let probe = self.driver.probe(&id, &probe_spec.probe, timing.timeout);
+                            // La version voulue peut changer avant la réponse.
+                            t.probe.spawn(async move { (probe.await, probe_spec) });
                         }
                         let done = tokio::time::timeout(wait, t.probe.join_next()).await;
                         if let Ok(Some(res)) = done {
-                            if res.unwrap_or(false) {
+                            if let Ok((true, probed)) = res {
                                 t.probe_failures = 0;
                                 if t.state != InstanceState::Ready {
                                     t.state = InstanceState::Ready;
                                     svc.failures = 0;
                                     svc.last_failure = None;
-                                    svc.last_good = Some((t.config.clone(), probe_spec));
+                                    svc.last_good = Some((t.config.clone(), probed));
                                 }
                             } else if t.state == InstanceState::Ready
                                 || now >= t.started + timing.start_period

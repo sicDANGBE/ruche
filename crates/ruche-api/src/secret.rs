@@ -26,15 +26,21 @@ pub(crate) fn keep_value(new: &mut SecretSpec, old: SecretSpec) -> Option<Diagno
     let SecretSource::Generate(n) = new.source else {
         return None;
     };
+    let (ns, name) = (new.namespace.clone(), new.name.clone());
     if old.usage != new.usage {
-        return None;
+        return Some(
+            Diagnostic::warning(
+                "W0242",
+                format!("le secret `{name}` change d'usage : une valeur neuve le remplace"),
+            )
+            .help("si une base utilisait l'ancienne valeur, changez-la aussi dans cette base"),
+        );
     }
     let same = old.generated == Some(n);
     new.source = old.source;
     new.modified = old.modified;
     new.generated = Some(n);
     (!same).then(|| {
-        let (ns, name) = (&new.namespace, &new.name);
         Diagnostic::warning(
             "W0241",
             format!("le secret `{name}` existe déjà : sa valeur ne change pas"),
@@ -137,7 +143,7 @@ pub(crate) async fn expose(
     Ok(())
 }
 
-/// Un secret réécrit avec la même valeur reste exposé.
+/// Un secret réécrit en gardant sa valeur ([`keep_value`]) reste exposé.
 pub(crate) async fn still_exposed(
     ctx: &ApiContext,
     key: &ObjectKey,

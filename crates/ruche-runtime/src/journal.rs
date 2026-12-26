@@ -6,7 +6,7 @@
 //! qu'elle écrit au même moment, et la position des lignes gardées ne change
 //! pas pour qui les suit.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -23,14 +23,23 @@ const ALIGN: u64 = 64 << 10;
 /// Rend au disque le début de `path` au-delà des `keep` derniers octets.
 /// Vrai si quelque chose a été effacé.
 pub fn trim(path: &Path, keep: u64) -> std::io::Result<bool> {
+    let over = |m: &Metadata| m.blocks() * 512 > keep + SLACK;
     let meta = std::fs::metadata(path)?;
-    let end = meta.len().saturating_sub(keep) / ALIGN * ALIGN;
-    if end == 0 || meta.blocks() * 512 <= keep + SLACK {
+    if !over(&meta) {
         return Ok(false);
     }
     let f = OpenOptions::new().write(true).open(path)?;
-    let how = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
-    rustix::fs::fallocate(&f, how, 0, end)?;
+    let end = meta.len().saturating_sub(keep) / ALIGN * ALIGN;
+    if end > 0 {
+        let how = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+        rustix::fs::fallocate(&f, how, 0, end)?;
+    }
+    // Encore trop : l'application, qui tient le fichier, a réservé des blocs
+    // au-delà de sa fin. Une ligne écrite à cet instant peut être perdue.
+    let meta = f.metadata()?;
+    if over(&meta) && meta.len() - end <= keep + ALIGN {
+        f.set_len(meta.len())?;
+    }
     Ok(true)
 }
 
@@ -82,5 +91,17 @@ mod tests {
         assert!(end.ends_with(&format!("{:015}\nfin\n", n - 1)));
         assert!(end.lines().count() as u64 > keep / 16 - 2);
         assert_eq!(tail(&d.path().join("absent"), 10), b"");
+    }
+
+    #[test]
+    fn trim_frees_blocks_reserved_past_the_end() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f.as_file(), "ligne").unwrap();
+        rustix::fs::fallocate(&f, FallocateFlags::KEEP_SIZE, 0, 64 << 20).unwrap();
+        let used = || f.as_file().metadata().unwrap().blocks() * 512;
+        assert!(used() >= 64 << 20);
+        assert!(trim(f.path(), 1 << 20).unwrap());
+        assert!(used() < 1 << 20, "{}", used());
+        assert_eq!(std::fs::read(f.path()).unwrap(), b"ligne\n");
     }
 }

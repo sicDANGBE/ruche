@@ -920,6 +920,10 @@ fn list(ctx: &ApiContext, id: &Identity, kind: &str, query: &str) -> Response<Bo
 
 async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Body> {
     let target = key.to_string();
+    let _guard = match key.kind {
+        Kind::Secret => Some(crate::secret::CHANGES.lock().await),
+        _ => None,
+    };
     let object = stored(ctx, key);
     let check = verb_check(id, Verb::Delete, key).and_then(|()| grant_check(id, object.as_ref()));
     if let Err(r) = check {
