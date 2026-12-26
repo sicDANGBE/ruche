@@ -71,7 +71,7 @@ async fn server_runs_service_end_to_end() {
         (
             "a-maison.toml",
             format!(
-                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\n"
+                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\n[images]\nniveau = \"compat\"\n"
             ),
         ),
         (

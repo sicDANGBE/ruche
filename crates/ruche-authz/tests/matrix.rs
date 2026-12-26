@@ -2,9 +2,9 @@ use std::path::Path;
 
 use ruche_authz::{
     Decision, Grant, Identity, Right, Role, RoleBinding, Verb, authorize, can_reach,
-    effective_registries, may_debug, may_grant,
+    effective_level, effective_registries, may_debug, may_grant,
 };
-use ruche_config::{DroitSpec, Kind, NamespaceSpec, Object, RightName, ServiceSpec, load};
+use ruche_config::{DroitSpec, Kind, Level, NamespaceSpec, Object, RightName, ServiceSpec, load};
 use ruche_core::NamespacePath;
 
 fn ns(s: &str) -> NamespacePath {
@@ -59,6 +59,28 @@ fn service(namespace: &str, export: bool) -> ServiceSpec {
     match load(Path::new("s.toml"), &src).unwrap().object {
         Object::Service(s) => s,
         _ => unreachable!(),
+    }
+}
+
+#[test]
+fn image_level_is_the_strictest_of_the_chain() {
+    let ns = |parent: &str, l: Option<Level>| NamespaceSpec {
+        image_level: l,
+        ..namespace("a", parent, &[])
+    };
+    let (c, d) = (Some(Level::Compat), Some(Level::Durci));
+    for (top, child, expected) in [
+        // Un namespace du jalon 1 n'a pas de niveau.
+        (None, None, Level::Compat),
+        (d, None, Level::Durci),
+        (d, c, Level::Durci),
+        (c, d, Level::Durci),
+        (None, d, Level::Durci),
+        (c, None, Level::Compat),
+    ] {
+        let chain = [ns("plateforme", top), ns("b", child)];
+        let refs: Vec<_> = chain.iter().collect();
+        assert_eq!(effective_level(&refs), expected, "{top:?} {child:?}");
     }
 }
 

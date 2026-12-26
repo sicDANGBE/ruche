@@ -10,5 +10,5 @@ mod time;
 
 pub use name::{Name, NameError, NamespacePath, PLATFORM};
 pub use quantity::{Cpu, Memory, QuantityError};
-pub use secret::looks_secret;
+pub use secret::{declared_secret, looks_secret};
 pub use time::utc;

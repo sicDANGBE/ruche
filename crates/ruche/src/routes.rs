@@ -16,20 +16,6 @@ use ruche_proxy::validate::{PorteContext, effective_domains, validate_envol, val
 use ruche_proxy::{ProxyError, RouteTable};
 use ruche_state::Store;
 
-/// Namespaces de `ns` à lui-même, depuis le niveau 2.
-pub fn chain(store: &Store, ns: &NamespacePath) -> Vec<NamespaceSpec> {
-    let mut chain: Vec<NamespaceSpec> = store
-        .list(Kind::Namespace, None)
-        .into_iter()
-        .filter_map(|v| match &v.value {
-            Object::Namespace(n) if ns.is_within(&n.path) => Some(n.clone()),
-            _ => None,
-        })
-        .collect();
-    chain.sort_by_key(|n| n.path.segments().len());
-    chain
-}
-
 /// Politique socle (`policy` du namespace plateforme), ou ses valeurs par défaut.
 pub fn policy(store: &Store) -> PolicySpec {
     store
@@ -84,7 +70,7 @@ fn diag(e: ProxyError) -> Diagnostic {
 pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
     let r = match obj {
         Object::Porte(p) => {
-            let chain = chain(store, &p.namespace);
+            let chain = store.chain(&p.namespace);
             let refs: Vec<&NamespaceSpec> = chain.iter().collect();
             let domains = effective_domains(&refs);
             let quota = chain
@@ -120,7 +106,7 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
             let parent = n
                 .path
                 .parent()
-                .and_then(|p| chain(store, &p).into_iter().find(|x| x.path == p));
+                .and_then(|p| store.chain(&p).into_iter().find(|x| x.path == p));
             match parent {
                 Some(p) if n.tcp_port_quota > p.tcp_port_quota => {
                     Err(vec![ProxyError::PortQuota {
@@ -291,7 +277,8 @@ pub fn table(store: &Store, live: &Live<'_>, ports: &mut PortRange) -> (RouteTab
                 client_cert,
             } => {
                 let key = Object::Porte(p.clone()).key();
-                let quota = chain(store, &p.namespace)
+                let quota = store
+                    .chain(&p.namespace)
                     .iter()
                     .find(|n| n.path == p.namespace)
                     .map_or(0, |n| usize::from(n.tcp_port_quota));

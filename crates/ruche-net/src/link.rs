@@ -154,6 +154,10 @@ pub fn create_netns(path: &Path) -> Result<(), NetError> {
             .map_err(|e| NetError::netlink("unshare netns", e))?;
         rustix::mount::mount_bind("/proc/thread-self/ns/net", &target)
             .map_err(|e| NetError::netlink(format!("montage de {}", target.display()), e))?;
+        // Une instance non root écoute sur 80 ou 443 sans aucune capacité : ces
+        // ports ne sont que les siens, comme sous Docker.
+        let low = "/proc/sys/net/ipv4/ip_unprivileged_port_start";
+        std::fs::write(low, "0").map_err(|e| NetError::netlink(low, e))?;
         // lo actif dans le nouveau namespace.
         run("lo", &[set_up("lo", None)])
     })

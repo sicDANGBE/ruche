@@ -59,7 +59,7 @@ async fn site() -> Site {
                 "namespace",
                 "plateforme",
                 "maison",
-                &format!("registres = [\"{registry}\"]\n"),
+                &format!("registres = [\"{registry}\"]\n[images]\nniveau = \"compat\"\n"),
             ),
         ),
         ("b.toml", toml("namespace", "maison", "site", "")),

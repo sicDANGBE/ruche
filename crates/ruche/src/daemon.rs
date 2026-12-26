@@ -11,6 +11,7 @@ use ruche_secrets::MasterCheck;
 use ruche_state::{Options, StateNode};
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, init_keys};
 
 const CHECK_FILE: &str = "master.check";
@@ -176,9 +177,16 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let trail = FileTrail::open(&o.data.join("audit.log"), state.clone()).await?;
     let keyring = Keyring::new(state.clone(), check);
 
+    let images = NodeImages::open(
+        &crate::driver::Paths::under(&o.data).images,
+        &o.mirrors,
+        state.clone(),
+    )?;
+
     let mut subsystems = None;
     if o.containers {
-        subsystems = Some(crate::node::start(&o, state.clone(), keyring.clone()).await?);
+        subsystems =
+            Some(crate::node::start(&o, state.clone(), keyring.clone(), images.clone()).await?);
     }
 
     let listener = bind_socket(
@@ -201,6 +209,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             Some(n) => n.debugger.clone(),
             None => Arc::new(NoDebugger),
         },
+        images: Arc::new(images),
         journal: o.data.clone(),
         operator: match &subsystems {
             Some(n) => n.operator.clone(),

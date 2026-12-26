@@ -53,7 +53,9 @@ impl CopiedTrail {
 
     /// Section `[trace]` du namespace le plus proche qui en a une.
     fn declared(&self, ns: &NamespacePath) -> Option<Declared> {
-        crate::routes::chain(&self.state.read(), ns)
+        self.state
+            .read()
+            .chain(ns)
             .into_iter()
             .rev()
             .find_map(|n| Some((n.path, n.trace?)))

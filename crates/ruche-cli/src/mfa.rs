@@ -7,6 +7,7 @@ use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
 use ruche_api::ApiClient;
 use serde_json::{Value, json};
 
+use crate::debug::printable;
 use crate::{MfaAction, fail};
 
 /// Rétablit le terminal, même après une erreur.
@@ -58,13 +59,13 @@ pub(crate) async fn read_hidden(prompt: &str) -> String {
 
 /// Affiche une erreur de l'API avec son code et son aide.
 pub(crate) fn refused(v: &Value) -> ExitCode {
-    let msg = v["erreur"].as_str().unwrap_or("refusé");
+    let msg = printable(v["erreur"].as_str().unwrap_or("refusé"));
     match v["code"].as_str() {
         Some(c) => eprintln!("error[{c}]: {msg}"),
         None => eprintln!("erreur : {msg}"),
     }
     if let Some(h) = v["aide"].as_str() {
-        eprintln!("   = aide : {h}");
+        eprintln!("   = aide : {}", printable(h));
     }
     ExitCode::FAILURE
 }

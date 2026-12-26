@@ -7,16 +7,17 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    ApiClient, ApiContext, Debugger, FileTrail, Live, Locked, LogFile, Mfa, OpenError, Operator,
-    Refusals, Running, Sealer, ServiceView, SessionSpec, Sessions, SignalError, TraceKeys, Trail,
-    TrailError, serve,
+    Admitted, ApiClient, ApiContext, Debugger, FileTrail, Harden, Hardened, Images, Live, Locked,
+    LogFile, Mfa, OpenError, Operator, Refusals, Running, Sealer, ServiceView, SessionSpec,
+    Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
 };
 use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
 use ruche_authz::{Identity, Role, RoleBinding};
-use ruche_config::{ObjectKey, SecretSource};
+use ruche_config::{Diagnostic, ImageRef, NamespaceSpec, ObjectKey, SecretSource, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::ps::Proc;
 use ruche_debug::trame::Trame;
+use ruche_image::{ImageError, Verdict};
 use ruche_state::{Options, StateNode};
 use serde_json::Value;
 
@@ -76,6 +77,75 @@ impl Sealer for FakeSealer {
     }
 }
 
+/// Images vues par le nœud : l'avis à rendre, et ce qui a été demandé.
+#[derive(Default)]
+pub struct FakeImages {
+    pub verdicts: std::sync::Mutex<Vec<Verdict>>,
+    pub asked: std::sync::Mutex<Vec<(Option<String>, String)>>,
+    /// Réponse à l'admission ; `None` : tout passe.
+    pub refusal: std::sync::Mutex<Option<Diagnostic>>,
+    pub exceptions: std::sync::Mutex<Vec<String>>,
+    /// Services et namespaces soumis.
+    pub submitted: std::sync::Mutex<Vec<String>>,
+}
+
+impl Images for FakeImages {
+    fn sbom<'a>(
+        &'a self,
+        _: Option<&'a NamespacePath>,
+        _: &'a ImageRef,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>> {
+        Box::pin(async { Ok(b"{\"bomFormat\":\"CycloneDX\"}".to_vec()) })
+    }
+
+    fn harden<'a>(
+        &'a self,
+        _: &'a NamespacePath,
+        _: &'a ImageRef,
+        _: &'a Harden,
+    ) -> BoxFuture<'a, Result<Hardened, Box<Diagnostic>>> {
+        Box::pin(async { Err(Box::new(Diagnostic::error("R0304", "non simulé"))) })
+    }
+
+    fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
+        Box::pin(async move {
+            self.submitted.lock().unwrap().push(s.name.to_string());
+            match &*self.refusal.lock().unwrap() {
+                Some(d) => Err(vec![d.clone()]),
+                None => Ok(Admitted {
+                    exceptions: self.exceptions.lock().unwrap().clone(),
+                    warnings: vec![],
+                }),
+            }
+        })
+    }
+
+    fn review<'a>(&'a self, n: &'a NamespaceSpec) -> BoxFuture<'a, Vec<Diagnostic>> {
+        Box::pin(async move {
+            self.submitted.lock().unwrap().push(n.path.to_string());
+            vec![Diagnostic::warning("W0821", "web ne passe pas")]
+        })
+    }
+
+    fn check<'a>(
+        &'a self,
+        ns: Option<&'a NamespacePath>,
+        image: &'a ImageRef,
+    ) -> BoxFuture<'a, Result<Vec<Verdict>, ImageError>> {
+        Box::pin(async move {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push((ns.map(|n| n.to_string()), image.reference.clone()));
+            if image.registry != "docker.io" {
+                return Err(ImageError::RegistryNotAllowed {
+                    registry: image.registry.clone(),
+                    allowed: "docker.io".into(),
+                });
+            }
+            Ok(self.verdicts.lock().unwrap().clone())
+        })
+    }
+}
+
 pub struct Env {
     pub dir: tempfile::TempDir,
     pub socket: PathBuf,
@@ -86,6 +156,7 @@ pub struct Env {
     pub debugger: Arc<FakeDebugger>,
     pub sessions: Arc<Sessions>,
     pub operator: Arc<FakeOperator>,
+    pub images: Arc<FakeImages>,
 }
 
 /// Instances en marche, choisies par le test, sessions demandées et signaux envoyés.
@@ -270,6 +341,7 @@ impl Env {
             keys: TraceKeys::with_clock(self.state.clone(), sealer.clone(), clock),
             debugger: self.debugger.clone(),
             operator: self.operator.clone(),
+            images: self.images.clone(),
             journal: self.dir.path().to_owned(),
             sessions: self.sessions.clone(),
             refusals: Refusals::new(20, std::time::Duration::from_secs(3)),
@@ -319,6 +391,7 @@ pub async fn start_with(
         debugger: Arc::default(),
         sessions: Arc::default(),
         operator: Arc::default(),
+        images: Arc::default(),
     };
     env.socket = env.listen("api", env.trail.clone(), identity, locked);
     env

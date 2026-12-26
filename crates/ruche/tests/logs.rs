@@ -71,7 +71,7 @@ async fn logs_status_and_restart_on_real_instances() {
             space(
                 "maison",
                 "plateforme",
-                &format!("registres = [\"{registry}\"]\n"),
+                &format!("registres = [\"{registry}\"]\n[images]\nniveau = \"compat\"\n"),
             ),
         ),
         ("b.toml", space("site", "maison", "")),

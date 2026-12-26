@@ -10,11 +10,11 @@ use crate::fail;
 use crate::mfa::call;
 use crate::secret;
 
-fn text(v: &Value) -> &str {
+pub(crate) fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
 
-fn json(v: &Value) -> ExitCode {
+pub(crate) fn json(v: &Value) -> ExitCode {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
     ExitCode::SUCCESS
 }
