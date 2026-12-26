@@ -100,10 +100,18 @@ gardent leur contenu.
   fin de la commande. Si le ménage du disque n'a pas pu finir, le prochain
   `ruche unlock` le termine.
 - **Anciennes copies** : une sauvegarde, une image de VM ou une copie de
-  `/var/lib/ruche/state` faite avant le changement s'ouvre toujours avec les
-  anciennes parts. Détruisez ces copies, ou gardez leurs parts aussi
-  soigneusement qu'avant. Restaurer une telle copie remet aussi les anciennes
-  parts en service.
+  `/var/lib/ruche.img` ou de `/var/lib/ruche/state` faite avant le changement
+  s'ouvre toujours avec les anciennes parts, et seulement avec elles. La
+  restaurer remet donc les anciennes parts en service. Gardez-la, avec ses
+  parts, jusqu'à ce que ces trois points soient vrais :
+  1. Ruche a redémarré et `ruche unlock` a accepté les nouvelles parts ;
+  2. vos services tournent et vous avez relu leurs données ;
+  3. une nouvelle sauvegarde est faite.
+
+  Supprimez-la ensuite avec `shred -u <copie>`, sur le serveur et partout où elle
+  a été recopiée, puis détruisez les anciennes parts. Si ces parts ont été vues,
+  n'attendez pas : tant que la copie existe, elles ouvrent tout ce qu'elle
+  contient.
 - **Le disque lui-même** : Ruche réécrit son fichier d'état et efface l'ancien,
   mais un SSD ou un système de fichiers à instantanés peut en garder des
   morceaux. Seul un disque chiffré (LUKS) protège contre quelqu'un qui le
