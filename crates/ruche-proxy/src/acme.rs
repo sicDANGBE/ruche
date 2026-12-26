@@ -31,6 +31,8 @@ use crate::certs::{CertSource, provider};
 pub const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 3600);
 
 const ACCOUNT_KEY: &str = "acme/compte";
+/// Réponse de l'autorité à un compte qu'elle n'a pas (RFC 8555, 6.7).
+const UNKNOWN_ACCOUNT: &str = "urn:ietf:params:acme:error:accountDoesNotExist";
 
 /// Erreur ACME.
 #[derive(Debug, thiserror::Error)]
@@ -241,24 +243,25 @@ impl CertStore {
     }
 
     async fn account(&self, cfg: &AcmeConfig) -> Result<Account, AcmeError> {
-        // instant-acme panique sur une adresse vide : on la vérifie avant.
-        let uri: http::Uri = cfg.directory_url.parse().map_err(|_| bad_directory(cfg))?;
-        if uri.scheme_str() != Some("https") || uri.host().is_none() {
-            return Err(bad_directory(cfg));
-        }
-        let http = Box::new(AcmeHttp::new(&cfg.extra_roots)?);
-        if let Some(sealed) = self.storage.load(ACCOUNT_KEY) {
-            let plain = self
-                .vault
-                .open(ACCOUNT_KEY, &sealed)
-                .map_err(AcmeError::Storage)?;
-            let creds: AccountCredentials =
-                serde_json::from_slice(&plain).map_err(|e| AcmeError::Storage(e.to_string()))?;
-            return Account::builder_with_http(http)
-                .from_credentials(creds)
-                .await
-                .map_err(proto);
-        }
+        let Some(sealed) = self.storage.load(ACCOUNT_KEY) else {
+            return self.register(cfg).await;
+        };
+        let http = directory_client(cfg)?;
+        let plain = self
+            .vault
+            .open(ACCOUNT_KEY, &sealed)
+            .map_err(AcmeError::Storage)?;
+        let creds: AccountCredentials =
+            serde_json::from_slice(&plain).map_err(|e| AcmeError::Storage(e.to_string()))?;
+        Account::builder_with_http(http)
+            .from_credentials(creds)
+            .await
+            .map_err(proto)
+    }
+
+    /// Crée un compte et le garde, à la place du précédent s'il y en a un.
+    async fn register(&self, cfg: &AcmeConfig) -> Result<Account, AcmeError> {
+        let http = directory_client(cfg)?;
         let contact: Vec<&str> = cfg.contact.iter().map(String::as_str).collect();
         let new = NewAccount {
             contact: &contact,
@@ -283,10 +286,19 @@ impl CertStore {
     async fn issue(&self, host: &str, cfg: &AcmeConfig) -> Result<(), AcmeError> {
         let account = self.account(cfg).await?;
         let ids = [Identifier::Dns(host.to_string())];
-        let mut order = account
-            .new_order(&NewOrder::new(&ids))
-            .await
-            .map_err(proto)?;
+        let new = NewOrder::new(&ids);
+        let mut order = match account.new_order(&new).await {
+            // L'ancien compte ne reviendra pas : réessayer avec lui échouerait
+            // jusqu'à l'expiration des certificats.
+            Err(instant_acme::Error::Api(p)) if p.r#type.as_deref() == Some(UNKNOWN_ACCOUNT) => {
+                ruche_journal::warn!(
+                    "l'autorité ACME ne connaît plus notre compte : nouveau compte"
+                );
+                self.register(cfg).await?.new_order(&new).await
+            }
+            r => r,
+        }
+        .map_err(proto)?;
         let result = self.validate(host, &mut order).await;
         self.set_challenge(host, None);
         result?;
@@ -354,6 +366,15 @@ impl CertSource for CertStore {
             .get(host)
             .cloned()
     }
+}
+
+/// Client de l'annuaire, adresse vérifiée : instant-acme panique si elle est vide.
+fn directory_client(cfg: &AcmeConfig) -> Result<Box<AcmeHttp>, AcmeError> {
+    let uri: http::Uri = cfg.directory_url.parse().map_err(|_| bad_directory(cfg))?;
+    if uri.scheme_str() != Some("https") || uri.host().is_none() {
+        return Err(bad_directory(cfg));
+    }
+    Ok(Box::new(AcmeHttp::new(&cfg.extra_roots)?))
 }
 
 fn bad_directory(cfg: &AcmeConfig) -> AcmeError {
