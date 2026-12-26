@@ -98,6 +98,12 @@ async fn server_runs_service_end_to_end() {
     assert!(id.starts_with("web-"), "{id}");
     assert_eq!(get(addr, "/env/TOKEN").unwrap(), (200, SECRET.to_string()));
     assert_eq!(get(addr, "/env/MODE").unwrap(), (200, "test".to_string()));
+    // Seul chemin vers l'extérieur : le proxy, annoncé à l'application.
+    let gateway = Ipv4Addr::from(u32::from(addr) & 0xffff_ff00 | 1);
+    let proxy = format!("http://{gateway}:3128");
+    assert_eq!(get(addr, "/env/HTTPS_PROXY").unwrap(), (200, proxy));
+    let direct = get(addr, "/env/NO_PROXY").unwrap().1;
+    assert!(direct.split(',').any(|n| n == "web"), "{direct}");
     // DNS du projet (le nom complet n'est pas dans /etc/hosts).
     // Le nom n'apparaît qu'une fois l'instance déclarée prête par la sonde.
     let start = Instant::now();
@@ -117,7 +123,7 @@ async fn server_runs_service_end_to_end() {
         std::fs::read_to_string(data.join("instances").join(&id).join("resolv.conf")).unwrap(),
         format!(
             "nameserver {}\nsearch site.maison.ruche.internal\noptions ndots:1\n",
-            Ipv4Addr::from(u32::from(addr) & 0xffff_ff00 | 1)
+            gateway
         )
     );
     // Volume chiffré, donné à l'utilisateur de l'image (uid 1000), époque posée.
