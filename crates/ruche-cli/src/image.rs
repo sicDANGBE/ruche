@@ -123,8 +123,8 @@ pub(crate) async fn harden(api: &ApiClient, body: Value) -> ExitCode {
     if v["utilisateur_change"] == true {
         eprintln!(
             "\n⚠ L'application ne tourne plus sous l'utilisateur prévu par ses auteurs : essayez-la\n  \
-             avant de la mettre en service. PostgreSQL et nginx officiels démarrent en root :\n  \
-             prenez leur variante non root (`--user 999` pour postgres, l'image `nginx-unprivileged`)."
+             avant de la mettre en service. Beaucoup d'images officielles ont aussi une variante\n  \
+             non root, comme `nginxinc/nginx-unprivileged`."
         );
     }
     let mut left = v["regles"].clone();
