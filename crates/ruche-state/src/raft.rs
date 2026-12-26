@@ -46,6 +46,7 @@ impl fmt::Display for Command {
             }
             Command::AuditHead { seq, .. } => write!(f, "audit-head {seq}"),
             Command::PutBlob { key, .. } => write!(f, "blob {key}"),
+            Command::PutBlobs(all) => write!(f, "blobs {}", all.len()),
         }
     }
 }
@@ -129,19 +130,92 @@ fn dec<T: for<'de> Deserialize<'de>>(b: &[u8]) -> io::Result<T> {
     }
 }
 
+/// Fichier en cours de réécriture, à côté de `path`.
+fn rewritten(path: &Path) -> PathBuf {
+    path.with_extension("neuf")
+}
+
+fn discard(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 fn io_err(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::other(e)
 }
 
 #[derive(Debug)]
 struct Disk {
-    db: Database,
+    /// Tenir la garde jusqu'à la fin de la transaction : [`Disk::rewrite`]
+    /// change de fichier.
+    db: RwLock<Database>,
+    path: PathBuf,
     commits: AtomicU64,
 }
 
 impl Disk {
+    fn db(&self) -> RwLockReadGuard<'_, Database> {
+        self.db.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Recopie les données vivantes dans un fichier neuf, qui remplace
+    /// l'ancien. redb ne met pas à zéro les pages qu'il libère : sans cela, une
+    /// valeur remplacée resterait lisible dans le fichier et ses copies.
+    fn rewrite(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let mut db = self.db.write().unwrap_or_else(|e| e.into_inner());
+        let new_path = rewritten(&self.path);
+        discard(&new_path)?;
+        let new = Database::create(&new_path).map_err(io_err)?;
+        {
+            let from = db.begin_read().map_err(io_err)?;
+            let to = new.begin_write().map_err(io_err)?;
+            {
+                let mut t = to.open_table(LOG).map_err(io_err)?;
+                for row in from
+                    .open_table(LOG)
+                    .map_err(io_err)?
+                    .iter()
+                    .map_err(io_err)?
+                {
+                    let (k, v) = row.map_err(io_err)?;
+                    t.insert(k.value(), v.value()).map_err(io_err)?;
+                }
+                let mut t = to.open_table(META).map_err(io_err)?;
+                for row in from
+                    .open_table(META)
+                    .map_err(io_err)?
+                    .iter()
+                    .map_err(io_err)?
+                {
+                    let (k, v) = row.map_err(io_err)?;
+                    t.insert(k.value(), v.value()).map_err(io_err)?;
+                }
+            }
+            to.commit().map_err(io_err)?;
+        }
+        let mut old = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+        std::fs::rename(&new_path, &self.path)?;
+        *db = new;
+        drop(db);
+        if let Some(dir) = self.path.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        // Au mieux : un SSD peut garder l'ancien contenu ailleurs. Un fichier
+        // encore nommé (copie par lien) n'est pas à nous.
+        let m = old.metadata()?;
+        if m.nlink() == 0 {
+            io::copy(&mut io::Read::take(io::repeat(0), m.len()), &mut old)?;
+            old.sync_all()?;
+        }
+        Ok(())
+    }
+
     fn put_meta<T: Serialize>(&self, key: &str, v: &T) -> io::Result<()> {
-        let tx = self.db.begin_write().map_err(io_err)?;
+        let db = self.db();
+        let tx = db.begin_write().map_err(io_err)?;
         {
             let mut t = tx.open_table(META).map_err(io_err)?;
             t.insert(key, enc(v)?.as_slice()).map_err(io_err)?;
@@ -152,7 +226,8 @@ impl Disk {
     }
 
     fn get_meta<T: for<'de> Deserialize<'de>>(&self, key: &str) -> io::Result<Option<T>> {
-        let tx = self.db.begin_read().map_err(io_err)?;
+        let db = self.db();
+        let tx = db.begin_read().map_err(io_err)?;
         let t = tx.open_table(META).map_err(io_err)?;
         match t.get(key).map_err(io_err)? {
             Some(v) => dec(v.value()).map(Some),
@@ -174,7 +249,8 @@ impl RaftLogReader<TypeConfig> for LogStore {
         &mut self,
         range: RB,
     ) -> Result<Vec<EntryOf<TypeConfig>>, io::Error> {
-        let tx = self.disk.db.begin_read().map_err(io_err)?;
+        let db = self.disk.db();
+        let tx = db.begin_read().map_err(io_err)?;
         let t = tx.open_table(LOG).map_err(io_err)?;
         let mut out = Vec::new();
         use std::ops::Bound;
@@ -209,7 +285,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, io::Error> {
         let last_purged: Option<LogIdOf<TypeConfig>> = self.disk.get_meta("last_purged")?;
-        let tx = self.disk.db.begin_read().map_err(io_err)?;
+        let db = self.disk.db();
+        let tx = db.begin_read().map_err(io_err)?;
         let t = tx.open_table(LOG).map_err(io_err)?;
         let last = match t.last().map_err(io_err)? {
             Some((_, v)) => {
@@ -256,7 +333,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     {
         // Un seul fsync pour tout le lot que openraft nous confie.
         let res = (|| {
-            let tx = self.disk.db.begin_write().map_err(io_err)?;
+            let db = self.disk.db();
+            let tx = db.begin_write().map_err(io_err)?;
             {
                 let mut t = tx.open_table(LOG).map_err(io_err)?;
                 for e in entries {
@@ -285,7 +363,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         last_log_id: Option<LogIdOf<TypeConfig>>,
     ) -> Result<(), io::Error> {
         let start = last_log_id.map_or(0, |l| l.index + 1);
-        let tx = self.disk.db.begin_write().map_err(io_err)?;
+        let db = self.disk.db();
+        let tx = db.begin_write().map_err(io_err)?;
         {
             let mut t = tx.open_table(LOG).map_err(io_err)?;
             t.retain_in(start.., |_, _| false).map_err(io_err)?;
@@ -296,7 +375,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn purge(&mut self, log_id: LogIdOf<TypeConfig>) -> Result<(), io::Error> {
-        let tx = self.disk.db.begin_write().map_err(io_err)?;
+        let db = self.disk.db();
+        let tx = db.begin_write().map_err(io_err)?;
         {
             let mut m = tx.open_table(META).map_err(io_err)?;
             m.insert("last_purged", enc(&log_id)?.as_slice())
@@ -539,8 +619,11 @@ impl StateNode {
             tx.open_table(META).map_err(|e| storage(e.into()))?;
             tx.commit().map_err(|e| storage(e.into()))?;
         }
+        // Reste d'une réécriture coupée : l'ancien fichier fait foi.
+        discard(&rewritten(&path)).map_err(|e| storage(e.into()))?;
         let disk = Arc::new(Disk {
-            db,
+            db: RwLock::new(db),
+            path: path.clone(),
             commits: AtomicU64::new(0),
         });
 
@@ -642,17 +725,63 @@ impl StateNode {
             .map_err(|e| StateError::Raft(e.to_string()))
     }
 
+    /// Ne garde sur disque que l'état courant : les valeurs remplacées
+    /// quittent le journal, l'instantané et les pages libres du fichier.
+    pub async fn forget_past(&self) -> Result<(), StateError> {
+        let raft = |e: &dyn fmt::Display| StateError::Raft(e.to_string());
+        let target = {
+            use openraft::async_runtime::watch::WatchReceiver;
+            let m = self.raft.metrics();
+            let m = m.borrow_watched();
+            m.last_applied.as_ref().map_or(0, |l| l.index)
+        };
+        let mut tries = 0;
+        loop {
+            // Ignorée si un instantané plus ancien est en cours : on redemande.
+            let asked = self.raft.trigger().snapshot().await;
+            asked.map_err(|e| raft(&e))?;
+            let done = self
+                .raft
+                .wait(Some(Duration::from_secs(5)))
+                .metrics(
+                    |m| m.snapshot.as_ref().is_some_and(|l| l.index >= target),
+                    "instantané",
+                )
+                .await;
+            tries += 1;
+            match done {
+                Ok(_) => break,
+                Err(e) if tries == 3 => return Err(raft(&e)),
+                Err(_) => {}
+            }
+        }
+        let purge = self.raft.trigger().purge_log(target).await;
+        purge.map_err(|e| raft(&e))?;
+        self.raft
+            .wait(Some(Duration::from_secs(10)))
+            .metrics(
+                |m| m.purged.as_ref().is_some_and(|l| l.index >= target),
+                "journal purgé",
+            )
+            .await
+            .map_err(|e| raft(&e))?;
+        self.disk
+            .rewrite()
+            .map_err(|e| raft(&format!("réécriture du fichier d'état : {e}")))
+    }
+
     /// Statistiques disque.
     pub fn disk_stats(&self) -> Result<DiskStats, StateError> {
         let wrap = |e: io::Error| StateError::Raft(e.to_string());
-        let tx = self.disk.db.begin_read().map_err(|e| wrap(io_err(e)))?;
-        let t = tx.open_table(LOG).map_err(|e| wrap(io_err(e)))?;
-        let log_entries = t.len().map_err(|e| wrap(io_err(e)))?;
         let snapshot_present = self
             .disk
             .get_meta::<StoredSnapshot>("snapshot")
             .map_err(wrap)?
             .is_some();
+        let db = self.disk.db();
+        let tx = db.begin_read().map_err(|e| wrap(io_err(e)))?;
+        let t = tx.open_table(LOG).map_err(|e| wrap(io_err(e)))?;
+        let log_entries = t.len().map_err(|e| wrap(io_err(e)))?;
         Ok(DiskStats {
             log_entries,
             snapshot_present,

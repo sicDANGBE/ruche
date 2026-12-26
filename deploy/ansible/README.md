@@ -37,7 +37,7 @@ Puis **sur le serveur, en root**. Ansible ne voit jamais les parts de la clé :
 ```sh
 ruche init               # affiche 3 parts : rangez-les à 3 endroits
 systemctl start ruche
-ruche unlock             # 2 parts, une par ligne, puis Ctrl-D
+ruche unlock             # 2 parts, une par ligne ; rien ne s'affiche
 ruche status
 ```
 

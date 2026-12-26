@@ -147,7 +147,8 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
 }
 
 async fn run(o: ServerOptions) -> Result<(), String> {
-    let check = MasterCheck::load(&o.data.join(CHECK_FILE)).map_err(|_| {
+    let check = o.data.join(CHECK_FILE);
+    MasterCheck::load(&check).map_err(|_| {
         format!(
             "{} n'est pas initialisé : lancez d'abord `ruche init --data {}`",
             o.data.display(),

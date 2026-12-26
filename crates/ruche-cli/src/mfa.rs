@@ -11,10 +11,10 @@ use crate::debug::printable;
 use crate::{MfaAction, fail};
 
 /// Rétablit le terminal, même après une erreur.
-struct Echo(Option<Termios>);
+pub(crate) struct Echo(Option<Termios>);
 
 impl Echo {
-    fn off() -> Self {
+    pub(crate) fn off() -> Self {
         let stdin = std::io::stdin();
         if !stdin.is_terminal() {
             return Echo(None);

@@ -270,7 +270,7 @@ Mise en œuvre au jalon 1 :
 ### 8.2 Propositions à valider
 
 1. **[À VALIDER] Racine de confiance des secrets.** TPM (physique ou virtuel) si disponible. Sinon, déverrouillage manuel au démarrage par secret partagé (Shamir, 2 personnes sur 3). Jamais la clé maître en clair sur le disque.
-   - Jalon 1 proposé : Shamir 2 sur 3 (`vsss-rs`, Apache-2.0 OR MIT) livré en premier ; `ruche init` affiche trois parts une seule fois, `ruche unlock` en demande deux. TPM via `tss-esapi` (Apache-2.0) en tâche optionnelle, car il dépend de la bibliothèque C `tpm2-tss` (BSD-2-Clause, permissive mais difficile à lier statiquement avec musl).
+   - Jalon 1 proposé : Shamir 2 sur 3 (`vsss-rs`, Apache-2.0 OR MIT) livré en premier ; `ruche init` affiche trois parts une seule fois, `ruche unlock` en demande deux, `ruche rekey` remplace la clé et ses parts. TPM via `tss-esapi` (Apache-2.0) en tâche optionnelle, car il dépend de la bibliothèque C `tpm2-tss` (BSD-2-Clause, permissive mais difficile à lier statiquement avec musl).
    - Tant que Ruche est verrouillé, il démarre l'état, le proxy et les services sans secret, et met en attente ceux qui en ont besoin.
 2. **[À VALIDER] Identités.** OIDC (Keycloak) pour les humains. Certificats courts renouvelés automatiquement pour les nœuds et les services (identité de type SPIFFE : `spiffe://<cluster>/ns/<namespace>/svc/<service>`). Un compte de secours scellé et journalisé.
    - Jalon 1 proposé : autorité interne (`rcgen`), certificats de nœud et de service de 24 h renouvelés à mi-vie ; humains identifiés localement par uid via le socket ; compte de secours = groupe `ruche-admin`, chaque usage audité. OIDC repoussé au jalon multi-nœud.
