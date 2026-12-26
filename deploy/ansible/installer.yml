@@ -104,6 +104,17 @@
         mode: "0755"
       notify: Redémarrer Ruche
 
+    - name: Produire l'autocomplétion pour bash
+      ansible.builtin.command: /usr/local/bin/ruche completion bash
+      register: ruche_completion
+      changed_when: false
+
+    - name: Installer l'autocomplétion (demande le paquet bash-completion)
+      ansible.builtin.copy:
+        content: "{{ ruche_completion.stdout }}\n"
+        dest: /etc/bash_completion.d/ruche
+        mode: "0644"
+
     - name: Vérifier la machine avec Ruche lui-même
       # Le chiffrement du disque est déjà contrôlé plus haut : vu d'ici, un
       # fichier-disque posé sur LUKS paraît non chiffré.

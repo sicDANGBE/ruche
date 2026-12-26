@@ -119,5 +119,5 @@ distingue donc plus.
 - Ruche se réserve les ports 30000 à 30299, dans la plage des NodePort. Avec
   kube-proxy en mode iptables, un NodePort de cette plage répond toujours. En
   mode IPVS, Ruche le fermerait : le contrôle bloque alors l'installation.
-- Essayé dans une VM Ubuntu 24.04 avec k3s 1.37 (Traefik, flannel), avec et sans
+- Installé sur Debian 13 ; essayé en VM Ubuntu 24.04 avec k3s 1.37, avec et sans
   ufw. Non essayé avec Calico, Cilium, IPVS, SELinux ni sur ARM.
