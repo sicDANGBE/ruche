@@ -28,7 +28,7 @@ async fn check(api: &ApiClient, image: &str, ns: Option<&str>, as_json: bool) ->
     if let Some(ns) = ns {
         body["namespace"] = json!(ns);
     }
-    let v = match call(api, "POST", "/v1/images/check", body).await {
+    let v = match crate::patient(call(api, "POST", "/v1/images/check", body)).await {
         Ok(v) => v,
         Err((_, code)) => return code,
     };

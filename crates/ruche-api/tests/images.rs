@@ -1,10 +1,12 @@
 //! `POST /v1/images/check`.
 mod common;
 
-use common::{PIN, admin, call, member, start};
+use common::{Env, PIN, admin, apply, call, member, service_toml, start};
 use ruche_api::ApiClient;
+use ruche_config::{Diagnostic, Level, NamespaceSpec, Object};
 use ruche_image::{Detail, Rule, Status, Verdict};
-use serde_json::json;
+use ruche_state::Command;
+use serde_json::{Value, json};
 
 fn verdict(rule: Rule, status: Status) -> Verdict {
     Verdict {
@@ -88,4 +90,140 @@ async fn bad_reference_and_registry_are_explained() {
     assert!(v["aide"].as_str().unwrap().contains("@sha256:"));
     let (s, v) = ask(image("ghcr.io")).await;
     assert_eq!((s, v["code"].as_str()), (422, Some("R0300")), "{v}");
+}
+
+fn ns(parent: &str, name: &str, level: Option<&str>) -> String {
+    let more = level.map_or(String::new(), |l| format!("[images]\nniveau = \"{l}\"\n"));
+    format!(
+        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"{name}\"\nnamespace = \"{parent}\"\n{more}"
+    )
+}
+
+/// Namespace tel que le jalon 1 l'a rangé : sans niveau.
+async fn milestone1(env: &Env, name: &str) {
+    let l = ruche_config::load("n".as_ref(), &ns("plateforme", name, None)).unwrap();
+    env.state
+        .write(Command::Put(Box::new(l.object)))
+        .await
+        .unwrap();
+}
+
+fn spec(env: &Env, path: &str) -> NamespaceSpec {
+    let state = env.state.read();
+    let all = state.list(ruche_config::Kind::Namespace, None).into_iter();
+    all.filter_map(|v| match &v.value {
+        Object::Namespace(n) if n.path.to_string() == path => Some(n.clone()),
+        _ => None,
+    })
+    .next()
+    .unwrap()
+}
+
+fn codes(v: &Value) -> Vec<&str> {
+    let all = v["avertissements"].as_array().unwrap().iter();
+    all.map(|d| d["code"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn new_namespace_defaults_to_durci() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let (s, v) = apply(&c, "n", &ns("plateforme", "maison", None)).await;
+    assert_eq!((s, codes(&v)), (200, vec![]), "{v}");
+    assert_eq!(spec(&env, "maison").image_level, Some(Level::Durci));
+    // Encore le même fichier : rien ne change, rien à dire.
+    let (s, v) = apply(&c, "n", &ns("plateforme", "maison", None)).await;
+    assert_eq!((s, codes(&v)), (200, vec![]), "{v}");
+    assert_eq!(spec(&env, "maison").image_level, Some(Level::Durci));
+}
+
+#[tokio::test]
+async fn child_inherits_when_unset() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    apply(&c, "n", &ns("plateforme", "maison", Some("compat"))).await;
+    let (s, v) = apply(&c, "n", &ns("maison", "site", None)).await;
+    assert_eq!((s, codes(&v)), (200, vec![]), "{v}");
+    assert_eq!(spec(&env, "maison/site").image_level, None);
+}
+
+#[tokio::test]
+async fn reapplying_old_file_keeps_level_and_warns() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    milestone1(&env, "ancien").await;
+    let (s, v) = apply(&c, "n", &ns("plateforme", "ancien", None)).await;
+    assert_eq!((s, codes(&v)), (200, vec!["W0820"]), "{v}");
+    let help = v["avertissements"][0]["rendu"].to_string();
+    assert!(help.contains("niveau = "), "{v}");
+    assert_eq!(spec(&env, "ancien").image_level, None);
+    // Ligne effacée du fichier : elle ne relève ni n'abaisse rien en silence.
+    apply(&c, "n", &ns("plateforme", "banc", Some("compat"))).await;
+    let (_, v) = apply(&c, "n", &ns("plateforme", "banc", None)).await;
+    assert_eq!(codes(&v), ["W0820"], "{v}");
+    assert_eq!(spec(&env, "banc").image_level, Some(Level::Compat));
+    // Dit explicitement, `compat` ne prévient plus.
+    let (_, v) = apply(&c, "n", &ns("plateforme", "banc", Some("compat"))).await;
+    assert!(codes(&v).is_empty(), "{v}");
+}
+
+#[tokio::test]
+async fn child_cannot_relax() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    apply(&c, "n", &ns("plateforme", "maison", Some("durci"))).await;
+    let (s, v) = apply(&c, "n", &ns("maison", "site", Some("compat"))).await;
+    assert_eq!(s, 422, "{v}");
+    assert_eq!(v["diagnostics"][0]["code"], "R0821", "{v}");
+}
+
+#[tokio::test]
+async fn raising_level_lists_noncompliant_services() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    milestone1(&env, "maison").await;
+    let submitted = || std::mem::take(&mut *env.images.submitted.lock().unwrap());
+    apply(&c, "n", &ns("plateforme", "maison", None)).await;
+    apply(&c, "n", &ns("plateforme", "maison", Some("compat"))).await;
+    assert!(submitted().is_empty(), "rien n'est relevé");
+    let (s, v) = apply(&c, "n", &ns("plateforme", "maison", Some("durci"))).await;
+    assert_eq!((s, codes(&v)), (200, vec!["W0821"]), "{v}");
+    assert_eq!(submitted(), ["maison"]);
+    let (_, v) = apply(&c, "n", &ns("plateforme", "maison", Some("durci"))).await;
+    assert!(codes(&v).is_empty(), "déjà au niveau : {v}");
+}
+
+#[tokio::test]
+async fn refused_image_is_not_stored_and_is_audited() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    *env.images.refusal.lock().unwrap() = Some(Diagnostic::error("R0801", "root"));
+    let (s, v) = apply(&c, "web.toml", &service_toml("maison", "web")).await;
+    assert_eq!(s, 422, "{v}");
+    assert_eq!(v["diagnostics"][0]["code"], "R0801", "{v}");
+    assert!(
+        v["diagnostics"][0]["rendu"]
+            .to_string()
+            .contains("web.toml"),
+        "{v}"
+    );
+    let list = env
+        .state
+        .read()
+        .list(ruche_config::Kind::Service, None)
+        .len();
+    assert_eq!(list, 0);
+    let (_, v) = call(&c, "GET", "/v1/audit", Value::Null).await;
+    assert!(v.to_string().contains("refus"), "{v}");
+}
+
+#[tokio::test]
+async fn used_exceptions_are_audited() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    *env.images.exceptions.lock().unwrap() = vec!["P10:/a/clef.pem".into()];
+    let (s, v) = apply(&c, "web.toml", &service_toml("maison", "web")).await;
+    assert_eq!(s, 200, "{v}");
+    let (_, v) = call(&c, "GET", "/v1/audit", Value::Null).await;
+    assert!(v.to_string().contains("P10:/a/clef.pem"), "{v}");
 }

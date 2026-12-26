@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    ApiClient, ApiContext, Debugger, FileTrail, Images, Live, Locked, LogFile, Mfa, OpenError,
-    Operator, Refusals, Running, Sealer, ServiceView, SessionSpec, Sessions, SignalError,
-    TraceKeys, Trail, TrailError, serve,
+    Admitted, ApiClient, ApiContext, Debugger, FileTrail, Images, Live, Locked, LogFile, Mfa,
+    OpenError, Operator, Refusals, Running, Sealer, ServiceView, SessionSpec, Sessions,
+    SignalError, TraceKeys, Trail, TrailError, serve,
 };
 use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
 use ruche_authz::{Identity, Role, RoleBinding};
-use ruche_config::{ImageRef, ObjectKey, SecretSource};
+use ruche_config::{Diagnostic, ImageRef, NamespaceSpec, ObjectKey, SecretSource, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::ps::Proc;
 use ruche_debug::trame::Trame;
@@ -82,9 +82,34 @@ impl Sealer for FakeSealer {
 pub struct FakeImages {
     pub verdicts: std::sync::Mutex<Vec<Verdict>>,
     pub asked: std::sync::Mutex<Vec<(Option<String>, String)>>,
+    /// Réponse à l'admission ; `None` : tout passe.
+    pub refusal: std::sync::Mutex<Option<Diagnostic>>,
+    pub exceptions: std::sync::Mutex<Vec<String>>,
+    /// Services et namespaces soumis.
+    pub submitted: std::sync::Mutex<Vec<String>>,
 }
 
 impl Images for FakeImages {
+    fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
+        Box::pin(async move {
+            self.submitted.lock().unwrap().push(s.name.to_string());
+            match &*self.refusal.lock().unwrap() {
+                Some(d) => Err(vec![d.clone()]),
+                None => Ok(Admitted {
+                    exceptions: self.exceptions.lock().unwrap().clone(),
+                    warnings: vec![],
+                }),
+            }
+        })
+    }
+
+    fn review<'a>(&'a self, n: &'a NamespaceSpec) -> BoxFuture<'a, Vec<Diagnostic>> {
+        Box::pin(async move {
+            self.submitted.lock().unwrap().push(n.path.to_string());
+            vec![Diagnostic::warning("W0821", "web ne passe pas")]
+        })
+    }
+
     fn check<'a>(
         &'a self,
         ns: Option<&'a NamespacePath>,

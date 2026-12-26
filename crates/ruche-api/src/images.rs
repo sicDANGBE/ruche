@@ -4,10 +4,11 @@ use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
-use ruche_authz::{Identity, Verb};
-use ruche_config::{ImageRef, Kind, ObjectKey};
+use ruche_authz::{Identity, Verb, effective_level};
+use ruche_config::{Diagnostic, ImageRef, Kind, Level, NamespaceSpec, ObjectKey, ServiceSpec};
 use ruche_core::NamespacePath;
 use ruche_image::{ImageError, Status, Verdict};
+use ruche_state::Store;
 use serde_json::{Value, json};
 
 use crate::server::{
@@ -23,6 +24,22 @@ pub trait Images: Send + Sync {
         ns: Option<&'a NamespacePath>,
         image: &'a ImageRef,
     ) -> BoxFuture<'a, Result<Vec<Verdict>, ImageError>>;
+
+    /// Un service peut-il entrer dans son namespace avec cette image ? Posée
+    /// à l'`apply` seulement : un service admis redémarre toujours.
+    fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>>;
+
+    /// Services en place que `n`, devenu plus strict, n'admettrait plus.
+    fn review<'a>(&'a self, n: &'a NamespaceSpec) -> BoxFuture<'a, Vec<Diagnostic>>;
+}
+
+/// Image admise.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Admitted {
+    /// Exceptions qui ont servi : elles s'inscrivent à l'audit.
+    pub exceptions: Vec<String>,
+    /// À savoir.
+    pub warnings: Vec<Diagnostic>,
 }
 
 /// Serveur sans magasin d'images.
@@ -38,6 +55,80 @@ impl Images for NoImages {
         let e = ImageError::Unsupported("ce serveur n'a pas de magasin d'images".into());
         Box::pin(async { Err(e) })
     }
+
+    fn admit<'a>(&'a self, _: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
+        Box::pin(async { Ok(Admitted::default()) })
+    }
+
+    fn review<'a>(&'a self, _: &'a NamespaceSpec) -> BoxFuture<'a, Vec<Diagnostic>> {
+        Box::pin(async { vec![] })
+    }
+}
+
+/// Fixe le niveau d'un namespace avant de l'enregistrer.
+///
+/// Un namespace neuf de niveau 2 est `durci`. Un fichier qui ne dit rien garde
+/// le niveau en place : le relancer ne doit ni durcir ni assouplir en silence.
+/// Rend les avertissements, et vrai si le niveau effectif monte.
+pub(crate) fn settle_level(
+    store: &Store,
+    n: &mut NamespaceSpec,
+) -> Result<(Vec<Diagnostic>, bool), Box<Diagnostic>> {
+    let parents = match n.path.parent() {
+        Some(p) => store.chain(&p),
+        None => vec![],
+    };
+    let old = store.chain(&n.path).into_iter().find(|x| x.path == n.path);
+    let level = |own: Option<Level>| {
+        let own = NamespaceSpec {
+            image_level: own,
+            ..n.clone()
+        };
+        effective_level(&parents.iter().chain([&own]).collect::<Vec<_>>())
+    };
+    let before = old.as_ref().map(|o| level(o.image_level));
+    let mut warnings = vec![];
+    let said = n.image_level;
+    match (said, &old) {
+        (Some(Level::Compat), _) if level(None) == Level::Durci => {
+            let mut d = Diagnostic::error(
+                "R0821",
+                format!(
+                    "`{}` ne peut pas assouplir le niveau `durci` de son parent",
+                    n.path
+                ),
+            );
+            d.help = Some("retirez `niveau`, ou changez celui du parent".into());
+            return Err(Box::new(d));
+        }
+        (Some(_), _) => {}
+        (None, Some(old)) => {
+            let kept = old.image_level;
+            let own = kept.is_some() || parents.is_empty();
+            if own && level(kept) == Level::Compat {
+                let mut d = Diagnostic::warning(
+                    "W0820",
+                    format!(
+                        "`{}` reste au niveau `compat` : ses images ne sont pas contrôlées",
+                        n.path
+                    ),
+                );
+                d.help = Some(
+                    "écrivez `[images]` avec `niveau = \"durci\"`, ou `niveau = \"compat\"` pour confirmer"
+                        .into(),
+                );
+                warnings.push(d);
+            }
+            n.image_level = kept;
+            return Ok((warnings, false));
+        }
+        (None, None) if parents.is_empty() => {
+            n.image_level = Some(Level::Durci);
+            return Ok((warnings, false));
+        }
+        (None, None) => return Ok((warnings, false)),
+    }
+    Ok((warnings, before.is_some_and(|b| level(said) > b)))
 }
 
 /// Erreur d'image : le registre ou l'image est en cause, pas la requête.

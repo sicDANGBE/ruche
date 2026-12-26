@@ -489,6 +489,17 @@ fn print_diags(list: Option<&Value>) {
     }
 }
 
+/// Attend `f`, et dit pourquoi si c'est long : le nœud tire et lit l'image.
+pub(crate) async fn patient<T>(f: impl Future<Output = T>) -> T {
+    let mut f = std::pin::pin!(f);
+    tokio::select! {
+        r = &mut f => return r,
+        () = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+    }
+    eprintln!("… Ruche lit l'image, cela peut prendre quelques minutes");
+    f.await
+}
+
 fn fail(e: impl std::fmt::Display) -> ExitCode {
     eprintln!("erreur : {e}");
     ExitCode::FAILURE
@@ -528,15 +539,9 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
             continue;
         }
         let name = f.display().to_string();
-        match api
-            .request(
-                "POST",
-                "/v1/apply",
-                Some(source.into_bytes()),
-                &[("x-ruche-file", &name)],
-            )
-            .await
-        {
+        let headers = [("x-ruche-file", name.as_str())];
+        let sent = api.request("POST", "/v1/apply", Some(source.into_bytes()), &headers);
+        match patient(sent).await {
             Ok((200, body)) => {
                 let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 print_diags(v.get("avertissements"));

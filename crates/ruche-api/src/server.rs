@@ -601,17 +601,20 @@ pub(crate) async fn read_json(req: Request<Incoming>) -> Result<Value, Response<
     })
 }
 
-/// Droits et personnes : trace validée dans l'état avant d'agir.
+/// Droits, personnes et exceptions d'image : trace validée dans l'état avant d'agir.
 async fn record_change(
     ctx: &ApiContext,
     id: &Identity,
     action: &str,
     key: &ObjectKey,
     object: Option<&Object>,
+    exceptions: &[String],
 ) -> Result<u64, TrailError> {
     let details = match object {
         Some(Object::Droit(d)) => json!({ "personne": d.person, "droits": d.rights }),
         Some(Object::Personne(p)) => json!({ "uid": p.uid }),
+        // Ce que le profil d'image a laissé passer, à la demande du service.
+        Some(Object::Service(_)) if !exceptions.is_empty() => json!({ "exceptions": exceptions }),
         _ => return record(ctx, id, action, &key.to_string(), Outcome::Ok).await,
     };
     let target = key.to_string();
@@ -662,8 +665,8 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             );
         }
     };
-    let warnings: Vec<Value> = loaded.warnings.iter().map(|d| diag_json(d, &map)).collect();
-    let object = loaded.object;
+    let mut warnings = loaded.warnings;
+    let mut object = loaded.object;
     let key = object.key();
     let target = key.to_string();
 
@@ -682,23 +685,48 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         return error(StatusCode::FORBIDDEN, reason, None);
     }
 
-    let refused = (ctx.validate)(&ctx.state.read(), &object);
+    let mut refused = (ctx.validate)(&ctx.state.read(), &object);
+    let mut exceptions = vec![];
+    match &mut object {
+        _ if !refused.is_empty() => {}
+        Object::Namespace(n) => {
+            let settled = crate::images::settle_level(&ctx.state.read(), n);
+            match settled {
+                Ok((w, raised)) => {
+                    warnings.extend(w);
+                    if raised {
+                        warnings.extend(ctx.images.review(n).await);
+                    }
+                }
+                Err(d) => refused.push(*d),
+            }
+        }
+        Object::Service(s) => match ctx.images.admit(s).await {
+            Ok(a) => {
+                exceptions = a.exceptions;
+                warnings.extend(a.warnings);
+            }
+            Err(d) => refused = d,
+        },
+        _ => {}
+    }
+    let shown = |list: Vec<ruche_config::Diagnostic>| -> Vec<Value> {
+        let named = list.into_iter().map(|mut d| {
+            d.file = Path::new(&file).to_path_buf();
+            diag_json(&d, &map)
+        });
+        named.collect()
+    };
     if !refused.is_empty() {
         note(ctx, id, "apply", &target, Outcome::Refus).await;
-        let list: Vec<Value> = refused
-            .into_iter()
-            .map(|mut d| {
-                d.file = Path::new(&file).to_path_buf();
-                diag_json(&d, &map)
-            })
-            .collect();
+        let list = shown(refused);
         return json_body(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({ "erreur": format!("{file} refusé"), "diagnostics": list }),
         );
     }
 
-    put(ctx, id, "apply", object, warnings).await
+    put(ctx, id, "apply", object, exceptions, shown(warnings)).await
 }
 
 /// Écrit un objet déjà contrôlé : secrets chiffrés, trace, puis état.
@@ -707,6 +735,7 @@ pub(crate) async fn put(
     id: &Identity,
     action: &str,
     mut object: Object,
+    exceptions: Vec<String>,
     warnings: Vec<Value>,
 ) -> Response<Body> {
     let key = object.key();
@@ -744,7 +773,7 @@ pub(crate) async fn put(
     }
 
     // L'entrée d'abord : sans trace possible, pas d'action.
-    if let Err(e) = record_change(ctx, id, action, &key, Some(&object)).await {
+    if let Err(e) = record_change(ctx, id, action, &key, Some(&object), &exceptions).await {
         return unavailable(&e);
     }
     match ctx.state.write(Command::Put(Box::new(object))).await {
@@ -867,7 +896,7 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
     let mut last = absent();
     for o in todo {
         let key = o.key();
-        if let Err(e) = record_change(ctx, id, "delete", &key, Some(&o)).await {
+        if let Err(e) = record_change(ctx, id, "delete", &key, Some(&o), &[]).await {
             return unavailable(&e);
         }
         if let Object::Personne(p) = &o

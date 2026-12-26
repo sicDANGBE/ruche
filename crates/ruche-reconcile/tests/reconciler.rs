@@ -142,6 +142,7 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         export: false,
         secret_files: BTreeMap::new(),
         trace: false,
+        image_exceptions: vec![],
     }
 }
 

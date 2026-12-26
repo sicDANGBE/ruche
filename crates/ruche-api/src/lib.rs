@@ -19,7 +19,7 @@ mod session;
 pub use audit::{FileTrail, Kept, Trail, TrailError, scope};
 pub use client::{ApiClient, ClientError, SessionStream};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
-pub use images::{Images, NoImages};
+pub use images::{Admitted, Images, NoImages};
 pub use inspect::SignalError;
 pub use mfa::{Clock, Mfa, MfaRefusal};
 pub use server::{ApiContext, Locked, Refusals, Resolver, Sealer, Validator, serve};

@@ -113,3 +113,171 @@ async fn image_check_reports_each_rule_and_fails_on_a_missing_one() {
     assert_eq!(o.status.code(), Some(1), "{t}");
     assert!(t.contains("error[R0300]"), "{t}");
 }
+
+fn ns(name: &str, reg: &str, level: Option<&str>) -> String {
+    let more = level.map_or(String::new(), |l| format!("[images]\nniveau = \"{l}\"\n"));
+    format!(
+        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"{name}\"\nnamespace = \"plateforme\"\nregistres = [\"{reg}\"]\n{more}"
+    )
+}
+
+fn service(ns: &str, image: &str, exceptions: &[&str]) -> String {
+    let e: Vec<String> = exceptions.iter().map(|e| format!("\"{e}\"")).collect();
+    format!(
+        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"{ns}\"\n[image]\nref = \"{image}\"\nexceptions = [{}]\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n",
+        e.join(", ")
+    )
+}
+
+/// Image conforme sauf ce que `config` et `entries` y mettent.
+fn publish(reg: &TestRegistry, config: Value, entries: &[E]) -> String {
+    let l = reg.put_layer(layer(entries));
+    let m = reg.put_manifest(reg.raw_config(config), &[l]);
+    reg.image("app", &m).reference
+}
+
+fn private_key() -> String {
+    let body = "MC4CAQAwBQYDK2VwBCIEIA".repeat(3);
+    format!("-----BEGIN {} KEY-----\n{body}\n-----END\n", "PRIVATE")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durci_refuses_root_image_with_harden_command() {
+    let reg = TestRegistry::start().await;
+    let image = publish(&reg, json!({}), &[E::File("a", b"x")]);
+    let d = Daemon::start(&reg);
+    // Sans niveau écrit : un namespace neuf est durci.
+    assert!(
+        d.apply("n.toml", &ns("maison", &reg.registry(), None))
+            .status
+            .success()
+    );
+    let o = d.apply("s.toml", &service("maison", &image, &[]));
+    let t = out(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("error[R0801]"), "{t}");
+    assert!(
+        t.contains(&format!("ruche harden {image} -t web -n maison")),
+        "{t}"
+    );
+    assert!(
+        !d.run(&["get", "service", "web", "-n", "maison"])
+            .status
+            .success()
+    );
+    // La même image durcie d'un utilisateur passe.
+    let image = publish(&reg, json!({ "User": "1000" }), &[E::File("a", b"x")]);
+    let o = d.apply("s.toml", &service("maison", &image, &[]));
+    assert!(o.status.success(), "{}", out(&o));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compat_does_not_pull_at_apply() {
+    let reg = TestRegistry::start().await;
+    let image = publish(&reg, json!({}), &[E::File("a", b"x")]);
+    let d = Daemon::start(&reg);
+    d.apply("n.toml", &ns("maison", &reg.registry(), Some("compat")));
+    let o = d.apply("s.toml", &service("maison", &image, &[]));
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(reg.hits(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_exception_unblocks_and_is_audited() {
+    let reg = TestRegistry::start().await;
+    let key = private_key();
+    let image = publish(
+        &reg,
+        json!({ "User": "1000" }),
+        &[E::File("usr/lib/python3/test/clef.pem", key.as_bytes())],
+    );
+    let d = Daemon::start(&reg);
+    d.apply("n.toml", &ns("maison", &reg.registry(), None));
+    let o = d.apply("s.toml", &service("maison", &image, &[]));
+    let t = out(&o);
+    assert!(t.contains("error[R0810]"), "{t}");
+    let exception = "P10:/usr/lib/python3/test/clef.pem";
+    assert!(
+        t.contains(&format!("exceptions = [\"{exception}\"]")),
+        "{t}"
+    );
+
+    // Un autre chemin ne débloque rien.
+    let o = d.apply(
+        "s.toml",
+        &service(
+            "maison",
+            &image,
+            &[
+                "P10:/usr/lib/python3/test",
+                "P2:/usr/lib/python3/test/clef.pem",
+            ],
+        ),
+    );
+    assert!(out(&o).contains("error[R0810]"), "{}", out(&o));
+
+    let o = d.apply(
+        "s.toml",
+        &service("maison", &image, &[exception, "P2:/bin/su"]),
+    );
+    let t = out(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(t.contains("W0822") && t.contains("P2:/bin/su"), "{t}");
+    assert!(!t.contains(exception), "celle qui sert : {t}");
+    let t = out(&d.run(&["audit", "list"]));
+    assert!(t.contains(exception), "{t}");
+    assert!(!t.contains("P2:/bin/su"), "seule l'exception utile : {t}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registry_down_refuses_apply_clearly() {
+    let reg = TestRegistry::start().await;
+    let d = Daemon::start(&reg);
+    // Port 1 : rien n'écoute.
+    d.apply("n.toml", &ns("maison", "127.0.0.1:1", None));
+    let image = format!("127.0.0.1:1/x/y@sha256:{}", "0".repeat(64));
+    let o = d.apply("s.toml", &service("maison", &image, &[]));
+    let t = out(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("error[R0303]"), "{t}");
+    assert!(t.contains("réessayez quand le registre répond"), "{t}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raising_level_lists_noncompliant_services_and_keeps_them_running() {
+    let reg = TestRegistry::start().await;
+    let image = publish(&reg, json!({}), &[E::File("a", b"x")]);
+    let d = Daemon::start(&reg);
+    d.apply("n.toml", &ns("maison", &reg.registry(), Some("compat")));
+    d.apply("s.toml", &service("maison", &image, &[]));
+    let o = d.apply("n.toml", &ns("maison", &reg.registry(), Some("durci")));
+    let t = out(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(t.contains("W0821") && t.contains("maison/web"), "{t}");
+    let o = d.run(&["get", "service", "web", "-n", "maison"]);
+    assert!(o.status.success(), "le service reste en place");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_namespace_is_refused() {
+    let reg = TestRegistry::start().await;
+    let image = publish(&reg, json!({ "User": "1" }), &[E::File("a", b"x")]);
+    let d = Daemon::start(&reg);
+    let o = d.apply("s.toml", &service("absent", &image, &[]));
+    assert!(out(&o).contains("error[R0823]"), "{}", out(&o));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn image_volume_not_mounted_warns() {
+    let reg = TestRegistry::start().await;
+    let config =
+        json!({ "User": "1", "Volumes": {"/data": {}}, "Labels": {"io.ruche.volumes": "/data"} });
+    let image = publish(&reg, config, &[E::File("a", b"x")]);
+    let d = Daemon::start(&reg);
+    d.apply("n.toml", &ns("maison", &reg.registry(), None));
+    let s = service("maison", &image, &[]);
+    let t = out(&d.apply("s.toml", &s));
+    assert!(t.contains("W0823") && t.contains("path = \"/data\""), "{t}");
+    let t = out(&d.apply("s.toml", &format!("{s}[volumes.d]\npath = \"/data\"\n")));
+    assert!(!t.contains("W0823"), "{t}");
+}

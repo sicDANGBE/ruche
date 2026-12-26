@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use ruche_api::{LogFile, Running, SignalError, Tools};
 use ruche_config::{Kind, Object, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_debug::ps::{self, Proc};
-use ruche_image::ImageConfig;
+use ruche_image::{ImageConfig, LABEL_TMPFS, declared};
 use ruche_net::ProjectNet;
 use ruche_net::link;
 use ruche_reconcile::{Driver, RuntimeState, instance_prefix, service_prefix};
@@ -155,6 +155,28 @@ fn net_err(e: ruche_net::NetError) -> String {
 }
 
 /// Registres permis : la liste du namespace le plus proche qui en déclare une.
+/// Dossiers en mémoire : ceux du service, puis ceux que l'image déclare
+/// (`io.ruche.tmpfs`) là où le service ne monte rien.
+fn all_tmpfs(spec: &ServiceSpec, image: &ImageConfig) -> Vec<String> {
+    let mut out = spec.tmpfs.clone();
+    for p in declared(image, LABEL_TMPFS) {
+        let path = Path::new(&p);
+        let volumes = spec.volumes.values().map(|v| v.path.as_str());
+        let taken = volumes
+            .chain(out.iter().map(String::as_str))
+            .chain(["/tmp", "/run", "/proc", "/sys", "/dev"])
+            .any(|m| path.starts_with(m) || Path::new(m).starts_with(path));
+        let clean = path
+            .components()
+            .skip(1)
+            .all(|c| matches!(c, Component::Normal(_)));
+        if clean && !taken {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| err("R0901", format!("{} : {e}", path.display())))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
@@ -755,13 +777,14 @@ impl RuntimeDriver {
         )?;
         write_file(&dir.join("hostname"), &format!("{}\n", spec.name))?;
 
+        let tmpfs = all_tmpfs(spec, &layers.config);
         let (helper, lowers, mountpoints) = (
             self.0.helper.clone(),
             layers.lower_dirs.clone(),
             volumes
                 .iter()
                 .map(|v| v.target.clone())
-                .chain(spec.tmpfs.iter().cloned())
+                .chain(tmpfs.iter().cloned())
                 .collect::<Vec<_>>(),
         );
         let d2 = dir.to_path_buf();
@@ -800,7 +823,7 @@ impl RuntimeDriver {
                     .map_err(|e| err("R0901", format!("{} : {e}", v.host.display())))?;
             }
         }
-        for t in &spec.tmpfs {
+        for t in &tmpfs {
             ruche_runtime::spec::add_tmpfs(&mut cs, t);
         }
         for f in ["resolv.conf", "hosts", "hostname"] {
@@ -999,5 +1022,27 @@ impl RuntimeDriver {
         {
             ruche_journal::error!("{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_tmpfs_labels_join_those_of_the_service() {
+        let pin = "0".repeat(64);
+        let src = format!(
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\ntmpfs = [\"/var/log/x\"]\n[image]\nref = \"docker.io/x/y@sha256:{pin}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.d]\npath = \"/data\"\n"
+        );
+        let l = ruche_config::load(Path::new("s"), &src).unwrap();
+        let Object::Service(s) = l.object else {
+            unreachable!()
+        };
+        let mut image = ImageConfig::default();
+        assert_eq!(all_tmpfs(&s, &image), ["/var/log/x"]);
+        let label = "/var/cache/nginx,/data/tmp,/data,/var/log,/run/x,/proc/x,/a/../etc,/var/cache/nginx,relatif";
+        image.labels.insert(LABEL_TMPFS.into(), label.into());
+        assert_eq!(all_tmpfs(&s, &image), ["/var/log/x", "/var/cache/nginx"]);
     }
 }

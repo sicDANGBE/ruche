@@ -79,7 +79,7 @@ pub(crate) async fn change(
         generated: None,
         modified: None,
     });
-    put(ctx, id, action, object, vec![]).await
+    put(ctx, id, action, object, vec![], vec![]).await
 }
 
 const EXPOSED: &str = "expose/";

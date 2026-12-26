@@ -3,6 +3,7 @@
 
 use std::process::ExitCode;
 
+mod admission;
 mod alloc;
 mod capture;
 mod daemon;
