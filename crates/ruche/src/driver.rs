@@ -15,7 +15,7 @@ use ruche_debug::ps::{self, Proc};
 use ruche_image::{ImageConfig, LABEL_TMPFS, declared};
 use ruche_net::ProjectNet;
 use ruche_net::link;
-use ruche_reconcile::{Driver, RuntimeState, instance_prefix, service_prefix};
+use ruche_reconcile::{Driver, ProbeFuture, RuntimeState, instance_prefix, service_prefix};
 use ruche_runtime::spec::{
     BindMount, Confidentiel, ContainerConfig, ContainerSpec, Join, UidRange, VolumeMount,
     build_spec,
@@ -31,8 +31,8 @@ use crate::keyring::Keyring;
 
 /// Fichier décrivant le réseau d'une instance, dans son dossier.
 const NET_FILE: &str = "net.json";
-/// Délai d'une sonde.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Fin de journal lue pour citer les dernières lignes d'une instance.
+pub(crate) const LAST_WORDS: u64 = 64 << 10;
 /// Volumes des copies, sous celui des volumes : `_` n'ouvre aucun namespace.
 const COPIES: &str = "_copies";
 /// Étiquette de dérivation de la clé des volumes d'un namespace.
@@ -959,21 +959,20 @@ impl Driver for RuntimeDriver {
         Ok(())
     }
 
-    async fn probe(&self, id: &str, probe: &Probe) -> bool {
-        let Some(ip) = self.addr(id) else {
-            return false;
-        };
-        match probe {
-            Probe::Tcp { port } => {
-                ruche_reconcile::probe::tcp(SocketAddr::from((ip, *port)), PROBE_TIMEOUT).await
+    fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture {
+        let (ip, probe) = (self.addr(id), probe.clone());
+        Box::pin(async move {
+            let Some(ip) = ip else { return false };
+            let at = |port: u16| SocketAddr::from((ip, port));
+            match probe {
+                Probe::Tcp { port } => ruche_reconcile::probe::tcp(at(port), timeout).await,
+                Probe::Http { path, port } => {
+                    ruche_reconcile::probe::http(at(port), &path, timeout).await
+                }
+                // Pas encore au jalon 1 : les services utilisent HTTP ou TCP.
+                Probe::Exec { .. } => false,
             }
-            Probe::Http { path, port } => {
-                ruche_reconcile::probe::http(SocketAddr::from((ip, *port)), path, PROBE_TIMEOUT)
-                    .await
-            }
-            // Pas encore au jalon 1 : les services utilisent HTTP ou TCP.
-            Probe::Exec { .. } => false,
-        }
+        })
     }
 }
 

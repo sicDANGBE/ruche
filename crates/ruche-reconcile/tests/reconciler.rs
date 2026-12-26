@@ -6,7 +6,7 @@ use std::time::Duration;
 use ruche_config::{EnvValue, ImageRef, Probe, ProbeTiming, Resources, ServiceSpec, VolumeSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_reconcile::{
-    Driver, Fencer, Reconciler, RuntimeState, SecretError, Secrets, service_prefix,
+    Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, SecretError, Secrets, service_prefix,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -15,6 +15,8 @@ const MIB: u64 = 1024 * 1024;
 struct World {
     running: BTreeMap<String, RuntimeState>,
     unhealthy: BTreeSet<String>,
+    /// Temps de réponse des sondes, par morceau d'identifiant.
+    slow: BTreeMap<String, Duration>,
     log: Vec<String>,
     resized: Vec<(String, Cpu, Memory)>,
     epoch: u64,
@@ -85,11 +87,24 @@ impl Driver for Fake {
         self.w().running.remove(id);
         Ok(())
     }
-    async fn probe(&self, id: &str, probe: &Probe) -> bool {
-        match probe {
+    fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture {
+        let ok = match probe {
             Probe::Exec { cmd } => cmd.first().is_some_and(|c| c == "true"),
             _ => !self.w().unhealthy.iter().any(|u| id.contains(u.as_str())),
-        }
+        };
+        let slow = self
+            .w()
+            .slow
+            .iter()
+            .find(|(k, _)| id.contains(k.as_str()))
+            .map(|(_, d)| *d);
+        Box::pin(async move {
+            let Some(d) = slow else { return ok };
+            tokio::time::timeout(timeout, tokio::time::sleep(d))
+                .await
+                .is_ok()
+                && ok
+        })
     }
 }
 
@@ -599,4 +614,63 @@ async fn status_lists_instances() {
     assert!(st.ready.is_empty());
     let states: Vec<_> = st.instances.values().copied().collect();
     assert_eq!(states, [ruche_reconcile::InstanceState::Starting]);
+}
+
+/// `timeout = "30s"` vaut 30 s, et l'attente ne retient pas les autres services.
+#[tokio::test(start_paused = true)]
+async fn slow_probe_gets_its_full_timeout_without_holding_the_loop() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    f.w().slow.insert("lent".into(), Duration::from_secs(20));
+    let mut slow = svc("lent", "a");
+    slow.probe_timing = ProbeTiming {
+        interval: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
+        failures: 1,
+        start_period: Duration::ZERO,
+    };
+    let specs = [slow, svc("web", "b")];
+    let start = tokio::time::Instant::now();
+    let mut ready_at = BTreeMap::new();
+    for _ in 0..60 {
+        let before = tokio::time::Instant::now();
+        r.tick(&specs, start.elapsed()).await;
+        assert!(
+            before.elapsed() < Duration::from_millis(500),
+            "boucle retenue"
+        );
+        for (name, s) in r.status() {
+            assert!(s.instances.len() <= 1, "{name} remplacé à tort");
+            if !s.ready.is_empty() {
+                ready_at.entry(name).or_insert(start.elapsed());
+            }
+        }
+        tokio::time::sleep(s(1)).await;
+    }
+    assert!(ready_at["equipe/web"] < s(3), "{ready_at:?}");
+    let at = ready_at["equipe/lent"];
+    assert!(at > s(20) && at < s(24), "{at:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_slower_than_its_timeout_fails() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    f.w().slow.insert("lent".into(), Duration::from_secs(20));
+    let mut slow = svc("lent", "a");
+    slow.probe_timing.timeout = Duration::from_secs(5);
+    slow.probe_timing.failures = 2;
+    slow.probe_timing.start_period = Duration::ZERO;
+    let specs = [slow];
+    let start = tokio::time::Instant::now();
+    while !f.w().log.iter().any(|l| l.starts_with("stop")) {
+        r.tick(&specs, start.elapsed()).await;
+        tokio::time::sleep(s(1)).await;
+        assert!(start.elapsed() < s(30), "jamais arrêtée");
+    }
+    assert!(
+        start.elapsed() > s(10),
+        "deux délais de 5 s : {:?}",
+        start.elapsed()
+    );
 }
