@@ -8,16 +8,17 @@
 //! <dir>/tmp/                        téléchargements en cours, vidé à l'ouverture
 //! ```
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::extract::OPAQUE_XATTR;
+use crate::extract::{OPAQUE_XATTR, extract_layer};
 use crate::{ImageError, LayerFacts, digest_hex, sbom};
 
 /// Configuration d'exécution tirée de l'image.
@@ -201,7 +202,13 @@ pub(crate) struct ImageRecord {
     /// Liste des paquets, et version de sa lecture.
     #[serde(default)]
     pub sbom: Option<(u32, String)>,
+    /// Image faite sur ce nœud : namespaces qui peuvent s'en servir.
+    #[serde(default)]
+    pub local: Option<BTreeSet<String>>,
 }
+
+/// Un seul enregistrement est modifié à la fois : on relit avant d'écrire.
+static RECORDS: Mutex<()> = Mutex::new(());
 
 /// Magasin d'images sur disque.
 #[derive(Debug, Clone)]
@@ -288,16 +295,66 @@ impl ImageStore {
     /// première demande puis gardée avec elle.
     pub fn ensure_sbom(&self, digest: &str, layers: &RootfsLayers) -> Result<Vec<u8>, ImageError> {
         let absent = || ImageError::InvalidReference(format!("{digest} absente du magasin"));
-        let mut rec = self.load_record(digest).ok_or_else(absent)?;
+        let rec = self.load_record(digest).ok_or_else(absent)?;
         if let Some((sbom::VERSION, d)) = &rec.sbom
             && let Some(b) = self.blob_path(d).and_then(|p| fs::read(p).ok())
         {
             return Ok(b);
         }
         let doc = sbom::generate(layers).to_cyclonedx();
-        rec.sbom = Some((sbom::VERSION, self.put_blob(&doc)?));
-        self.save_record(digest, &rec)?;
+        let blob = self.put_blob(&doc)?;
+        self.update_record(digest, |now| {
+            let mut rec = now.unwrap_or(rec);
+            rec.sbom = Some((sbom::VERSION, blob));
+            rec
+        })?;
         Ok(doc)
+    }
+
+    /// Remplace l'enregistrement d'une image d'après celui en place.
+    pub(crate) fn update_record(
+        &self,
+        digest: &str,
+        change: impl FnOnce(Option<ImageRecord>) -> ImageRecord,
+    ) -> Result<(), ImageError> {
+        let _one = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_record(digest, &change(self.load_record(digest)))
+    }
+
+    /// Permet à un namespace de se servir d'une image faite sur ce nœud.
+    pub fn grant(&self, digest: &str, namespace: &str) -> Result<(), ImageError> {
+        let rec = self.load_record(digest).filter(|r| r.local.is_some());
+        let rec = rec.ok_or_else(|| ImageError::LocalMissing(digest.into()))?;
+        self.update_record(digest, |now| {
+            let mut rec = now.unwrap_or(rec);
+            let names = rec.local.get_or_insert_default();
+            names.insert(namespace.to_owned());
+            rec
+        })
+    }
+
+    /// Décompresse une couche à sa place et relève ses faits.
+    pub(crate) fn install_layer(&self, blob: &Path, digest: &str) -> Result<(), ImageError> {
+        let absent = || ImageError::InvalidReference(digest.into());
+        let final_dir = self.layer_path(digest).ok_or_else(absent)?;
+        if final_dir.is_dir() {
+            return Ok(());
+        }
+        let work = tempfile_in(&self.tmp_dir());
+        let result = fs::create_dir(&work)
+            .map_err(|e| ImageError::io(&work, e))
+            .and_then(|()| extract_layer(blob, &work, digest))
+            .and_then(|f| self.save_facts(digest, &f))
+            .and_then(|()| match fs::rename(&work, &final_dir) {
+                Ok(()) => Ok(()),
+                // Une autre demande a posé la même couche : la première gagne.
+                Err(_) if final_dir.is_dir() => Ok(()),
+                Err(e) => Err(ImageError::io(&final_dir, e)),
+            });
+        if work.exists() {
+            let _ = fs::remove_dir_all(&work);
+        }
+        result
     }
 
     /// Range un contenu sous son empreinte.
@@ -342,6 +399,12 @@ impl ImageStore {
                 rec.sbom
                     .iter()
                     .filter_map(|(_, d)| digest_hex(d).map(str::to_string)),
+            );
+            // Une couche faite ici garde aussi son archive.
+            keep_blobs.extend(
+                rec.layers
+                    .iter()
+                    .filter_map(|l| digest_hex(l).map(str::to_string)),
             );
             keep_layers.extend(
                 rec.layers

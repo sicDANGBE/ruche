@@ -6,8 +6,8 @@ use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Identity, Verb, effective_level};
 use ruche_config::{Diagnostic, ImageRef, Kind, Level, NamespaceSpec, ObjectKey, ServiceSpec};
-use ruche_core::NamespacePath;
-use ruche_image::{ImageError, Status, Verdict};
+use ruche_core::{Name, NamespacePath};
+use ruche_image::{Change, HardenOptions, ImageError, Status, Verdict};
 use ruche_state::Store;
 use serde_json::{Value, json};
 
@@ -32,6 +32,14 @@ pub trait Images: Send + Sync {
         image: &'a ImageRef,
     ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>>;
 
+    /// Corrige une image pour ce namespace.
+    fn harden<'a>(
+        &'a self,
+        ns: &'a NamespacePath,
+        image: &'a ImageRef,
+        ask: &'a Harden,
+    ) -> BoxFuture<'a, Result<Hardened, Box<Diagnostic>>>;
+
     /// Un service peut-il entrer dans son namespace avec cette image ? Posée
     /// à l'`apply` seulement : un service admis redémarre toujours.
     fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>>;
@@ -47,6 +55,28 @@ pub struct Admitted {
     pub exceptions: Vec<String>,
     /// À savoir.
     pub warnings: Vec<Diagnostic>,
+}
+
+/// Demande de durcissement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Harden {
+    /// Nom donné à l'image.
+    pub name: Name,
+    /// Utilisateur et dossiers en mémoire.
+    pub options: HardenOptions,
+    /// Secrets connus et sans danger (`P10:/chemin`).
+    pub exceptions: Vec<String>,
+}
+
+/// Image durcie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hardened {
+    /// À mettre dans `[image] ref`.
+    pub reference: String,
+    /// Ce qui a été corrigé ; vide si l'image était déjà conforme.
+    pub changes: Vec<Change>,
+    /// Avis sur l'image obtenue.
+    pub verdicts: Vec<Verdict>,
 }
 
 /// Serveur sans magasin d'images.
@@ -72,6 +102,16 @@ impl Images for NoImages {
         _: &'a ImageRef,
     ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>> {
         Box::pin(async { Err(no_store()) })
+    }
+
+    fn harden<'a>(
+        &'a self,
+        _: &'a NamespacePath,
+        _: &'a ImageRef,
+        _: &'a Harden,
+    ) -> BoxFuture<'a, Result<Hardened, Box<Diagnostic>>> {
+        let e = no_store();
+        Box::pin(async move { Err(Box::new(Diagnostic::error(e.code(), e.to_string()))) })
     }
 
     fn admit<'a>(&'a self, _: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
@@ -255,4 +295,99 @@ pub(crate) async fn sbom(
         Ok(doc) => raw_json(doc),
         Err(e) => refused(&e),
     }
+}
+
+/// Options de `POST /v1/images/harden`.
+fn harden_options(v: &Value) -> Result<Harden, Box<Diagnostic>> {
+    let list = |k: &str| -> Vec<String> {
+        let l = v[k].as_array().into_iter().flatten();
+        l.filter_map(|s| s.as_str().map(str::to_owned)).collect()
+    };
+    let name = v["name"].as_str().unwrap_or_default();
+    let name = name.parse().map_err(|e| {
+        Box::new(Diagnostic::error(
+            "R0832",
+            format!("nom d'image `{name}` : {e}"),
+        ))
+    })?;
+    let user = match &v["user"] {
+        Value::Null => None,
+        u => match u.as_u64().and_then(|u| u32::try_from(u).ok()) {
+            Some(u) if u != 0 => Some(u),
+            _ => {
+                let mut d = Diagnostic::error("R0832", format!("utilisateur `{u}` refusé"));
+                d.help = Some("donnez un numéro différent de 0, qui est root".into());
+                return Err(Box::new(d));
+            }
+        },
+    };
+    let tmpfs = list("tmpfs");
+    // La virgule sépare les dossiers dans l'étiquette de l'image.
+    let bad = |p: &&String| !ruche_config::tmpfs_path(p) || p.contains([',', ' ', '\n']);
+    if let Some(p) = tmpfs.iter().find(bad) {
+        let mut d = Diagnostic::error("R0212", format!("chemin tmpfs `{p}` invalide"));
+        d.help = Some("un chemin absolu par `--tmpfs`, sans `..` ni virgule".into());
+        return Err(Box::new(d));
+    }
+    let exceptions = list("exceptions");
+    if let Some(e) = exceptions.iter().find(|e| !e.starts_with("P10:")) {
+        let mut d = Diagnostic::error("R0822", format!("exception `{e}` refusée ici"));
+        d.help = Some("`ruche harden` corrige les autres règles : seul `P10:…` a un sens".into());
+        return Err(Box::new(d));
+    }
+    Ok(Harden {
+        name,
+        options: HardenOptions { user, tmpfs },
+        exceptions,
+    })
+}
+
+/// `POST /v1/images/harden` : `{ "image", "namespace", "name", "user", "tmpfs", "exceptions" }`
+pub(crate) async fn harden(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "image-harden";
+    let v = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (ns, image) = match target(ctx, id, ACTION, &v).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let Some(ns) = ns else {
+        return error(StatusCode::BAD_REQUEST, "namespace manquant", None);
+    };
+    let ask = match harden_options(&v) {
+        Ok(a) => a,
+        Err(d) => {
+            return coded(
+                StatusCode::BAD_REQUEST,
+                d.code,
+                d.message,
+                d.help.as_deref(),
+            );
+        }
+    };
+    let done = match ctx.images.harden(&ns, &image, &ask).await {
+        Ok(h) => h,
+        Err(d) => {
+            let status = StatusCode::UNPROCESSABLE_ENTITY;
+            return coded(status, d.code, d.message, d.help.as_deref());
+        }
+    };
+    let what = format!("{ns} {} : {}", done.reference, image.reference);
+    note(ctx, id, ACTION, &what, Outcome::Ok).await;
+    let changes = done.changes.iter();
+    json_body(
+        StatusCode::OK,
+        json!({
+            "image": done.reference,
+            "corrections": changes.map(Change::to_string).collect::<Vec<_>>(),
+            "utilisateur_change": done.changes.iter().any(|c| matches!(c, Change::User { .. })),
+            "regles": done.verdicts.iter().map(verdict_json).collect::<Vec<_>>(),
+        }),
+    )
 }

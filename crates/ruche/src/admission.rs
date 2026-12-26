@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use ruche_api::Admitted;
 use ruche_config::{Diagnostic, ServiceSpec};
-use ruche_image::{ImageConfig, ImageError, LABEL_VOLUMES, Rule, Status, Verdict, declared};
+use ruche_image::{
+    Detail, ImageConfig, ImageError, LABEL_VOLUMES, Rule, Status, Verdict, declared,
+};
 
 /// Détails cités dans un refus ; `ruche image check` les donne tous.
 const SHOWN: usize = 5;
@@ -18,38 +20,13 @@ pub fn judge(
     let mut refused = Vec::new();
     let mut used = BTreeSet::new();
     for v in verdicts.iter().filter(|v| v.status == Status::Manque) {
-        let mut left = Vec::new();
-        for d in &v.details {
-            let e = format!("{}:{}", v.rule, d.sujet);
-            if s.image_exceptions.contains(&e) {
-                used.insert(e);
-            } else {
-                left.push(d);
-            }
-        }
+        let excused = |d: &&Detail| s.image_exceptions.contains(&exception(v, d));
+        let (excused, left): (Vec<_>, Vec<_>) = v.details.iter().partition(excused);
+        used.extend(excused.into_iter().map(|d| exception(v, d)));
         if left.is_empty() {
             continue;
         }
-        let mut list: Vec<String> = left
-            .iter()
-            .take(SHOWN)
-            .map(|d| match &d.note {
-                Some(n) => format!("{} ({n})", d.sujet),
-                None => d.sujet.clone(),
-            })
-            .collect();
-        if left.len() > SHOWN {
-            list.push(format!("et {} autres", left.len() - SHOWN));
-        }
-        let mut d = Diagnostic::error(
-            v.rule.code(),
-            format!(
-                "image refusée, {} : {} ; {}",
-                v.rule,
-                v.rule.title(),
-                list.join(", ")
-            ),
-        );
+        let mut d = refusal(v, &left);
         d.help = Some(help(s, v, &left[0].sujet));
         refused.push(d);
     }
@@ -71,6 +48,63 @@ pub fn judge(
         exceptions: used.into_iter().collect(),
         warnings,
     })
+}
+
+/// Exception qui désigne exactement ce détail.
+fn exception(v: &Verdict, d: &Detail) -> String {
+    format!("{}:{}", v.rule, d.sujet)
+}
+
+fn refusal(v: &Verdict, left: &[&Detail]) -> Diagnostic {
+    let mut list: Vec<String> = left
+        .iter()
+        .take(SHOWN)
+        .map(|d| match &d.note {
+            Some(n) => format!("{} ({n})", d.sujet),
+            None => d.sujet.clone(),
+        })
+        .collect();
+    if left.len() > SHOWN {
+        list.push(format!("et {} autres", left.len() - SHOWN));
+    }
+    let text = format!(
+        "image refusée, {} : {} ; {}",
+        v.rule,
+        v.rule.title(),
+        list.join(", ")
+    );
+    Diagnostic::error(v.rule.code(), text)
+}
+
+/// Retire des avis ce que ces exceptions excusent.
+pub fn excuse(verdicts: &mut [Verdict], exceptions: &[String]) {
+    for v in verdicts.iter_mut().filter(|v| v.status == Status::Manque) {
+        let left = v
+            .details
+            .iter()
+            .filter(|d| !exceptions.contains(&exception(v, d)));
+        if left.count() == 0 {
+            v.status = Status::Ok;
+        }
+    }
+}
+
+/// Secrets de l'image, qu'aucun durcissement n'efface.
+pub fn secrets(verdicts: &[Verdict], exceptions: &[String]) -> Option<Diagnostic> {
+    let v = verdicts.iter().find(|v| v.rule == Rule::P10)?;
+    let left: Vec<&Detail> = v
+        .details
+        .iter()
+        .filter(|d| !exceptions.contains(&exception(v, d)))
+        .collect();
+    let first = left.first()?;
+    let mut d = refusal(v, &left);
+    d.help = Some(format!(
+        "{} ; si c'est sans danger : `--exception '{}'`",
+        v.fix.as_deref().unwrap_or("voir `ruche image check`"),
+        exception(v, first)
+    ));
+    Some(d)
 }
 
 fn help(s: &ServiceSpec, v: &Verdict, subject: &str) -> String {

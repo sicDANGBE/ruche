@@ -73,3 +73,13 @@ fn unknown_exception_rule_refused() {
         assert!(d[0].message.contains(why), "{e} : {}", d[0].message);
     }
 }
+
+#[test]
+fn local_images_have_their_own_registry() {
+    let pin = "0".repeat(64);
+    let i: ruche_config::ImageRef = format!("local/web@sha256:{pin}").parse().unwrap();
+    assert_eq!((&*i.registry, &*i.repository), ("local", "web"));
+    // Sans nom, ou avec le nom d'un vrai dépôt, rien ne change.
+    let i: ruche_config::ImageRef = format!("local@sha256:{pin}").parse().unwrap();
+    assert_eq!(i.registry, "docker.io");
+}

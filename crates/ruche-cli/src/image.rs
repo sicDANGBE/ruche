@@ -98,3 +98,46 @@ pub(crate) fn report(rules: &Value) -> String {
     }
     out
 }
+
+/// La référence va sur la sortie standard, le reste à côté : un script peut
+/// la reprendre telle quelle.
+pub(crate) async fn harden(api: &ApiClient, body: Value) -> ExitCode {
+    let sent = call(api, "POST", "/v1/images/harden", body);
+    let v = match crate::patient(sent).await {
+        Ok(v) => v,
+        Err((_, code)) => return code,
+    };
+    let done = v["corrections"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if done.is_empty() {
+        eprintln!("image déjà conforme, rien à corriger :");
+    }
+    for c in done.iter().take(MANY) {
+        eprintln!("✓ {}", printable(text(c)));
+    }
+    if done.len() > MANY {
+        eprintln!("✓ et {} autres corrections", done.len() - MANY);
+    }
+    if v["utilisateur_change"] == true {
+        eprintln!(
+            "\n⚠ L'application ne tourne plus sous l'utilisateur prévu par ses auteurs : essayez-la\n  \
+             avant de la mettre en service. PostgreSQL et nginx officiels démarrent en root :\n  \
+             prenez leur variante non root (`--user 999` pour postgres, l'image `nginx-unprivileged`)."
+        );
+    }
+    let mut left = v["regles"].clone();
+    if let Some(l) = left.as_array_mut() {
+        l.retain(|r| r["etat"] == "manque");
+        if !l.is_empty() {
+            eprint!("\nReste à régler :\n{}", report(&left));
+        }
+    }
+    eprintln!("\nÀ mettre dans `[image] ref` du service :");
+    println!("{}", text(&v["image"]));
+    ExitCode::SUCCESS
+}
+
+/// Corrections montrées.
+const MANY: usize = 40;

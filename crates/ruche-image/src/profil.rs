@@ -237,6 +237,27 @@ pub(crate) fn uid_of(layers: &RootfsLayers, user: &str) -> Option<u32> {
     })
 }
 
+/// uid et gid d'un `USER` ; sans groupe écrit, celui de `/etc/passwd`, sinon
+/// le même numéro que l'utilisateur.
+pub(crate) fn ids_of(layers: &RootfsLayers, user: &str) -> Option<(u32, u32)> {
+    let uid = uid_of(layers, user)?;
+    let field = |file: &str, key: usize, value: &str, want: usize| -> Option<u32> {
+        let text = layers.read(file)?;
+        let text = String::from_utf8_lossy(&text);
+        let mut lines = text.lines().map(|l| l.split(':').collect::<Vec<_>>());
+        lines
+            .find(|f| f.get(key) == Some(&value))?
+            .get(want)?
+            .parse()
+            .ok()
+    };
+    let gid = match user.split_once(':') {
+        Some((_, g)) => g.parse().ok().or_else(|| field("etc/group", 0, g, 2)),
+        None => field("etc/passwd", 2, &uid.to_string(), 3),
+    };
+    Some((uid, gid.unwrap_or(uid)))
+}
+
 fn user(layers: &RootfsLayers) -> Vec<Detail> {
     let Some(u) = layers.config.user.as_deref() else {
         return vec![detail("USER", Some("absent : le programme tourne en root"))];
@@ -249,7 +270,7 @@ fn user(layers: &RootfsLayers) -> Vec<Detail> {
 }
 
 /// Chemins relevés dans une couche et que rien ne cache au-dessus.
-fn visible<'a>(
+pub(crate) fn visible<'a>(
     layers: &RootfsLayers,
     facts: &'a [LayerFacts],
     pick: impl Fn(&'a LayerFacts) -> [&'a [String]; 2],
@@ -302,18 +323,23 @@ fn tools(layers: &RootfsLayers) -> Vec<Detail> {
     out
 }
 
+/// Vrai si `path` est dans l'un de ces dossiers, ou dans un dossier que
+/// Ruche rend toujours inscriptible.
+pub(crate) fn covered(path: &str, known: &[String]) -> bool {
+    let known = known.iter().map(String::as_str).chain(ALWAYS_WRITABLE);
+    known.into_iter().any(|k| Path::new(path).starts_with(k))
+}
+
 /// `VOLUME` que ni l'image ni Ruche ne rendent inscriptibles.
-pub(crate) fn undeclared(config: &ImageConfig) -> Vec<Detail> {
+fn undeclared(config: &ImageConfig) -> Vec<Detail> {
     let known: Vec<String> = [LABEL_TMPFS, LABEL_VOLUMES]
         .into_iter()
         .flat_map(|l| declared(config, l))
-        .chain(ALWAYS_WRITABLE.map(str::to_owned))
         .collect();
-    let covered = |v: &str| known.iter().any(|k| Path::new(v).starts_with(k));
     let volumes = config.volumes.iter();
     volumes
         .map(|v| v.trim_end_matches('/'))
-        .filter(|v| !covered(v))
+        .filter(|v| !covered(v, &known))
         .map(|v| detail(v, Some("VOLUME sans étiquette io.ruche")))
         .collect()
 }

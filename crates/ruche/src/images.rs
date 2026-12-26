@@ -4,11 +4,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use ruche_api::{Admitted, Images};
+use ruche_api::{Admitted, Harden, Hardened, Images};
 use ruche_authz::effective_level;
 use ruche_config::{Diagnostic, ImageRef, Kind, Level, NamespaceSpec, Object, ServiceSpec};
 use ruche_core::NamespacePath;
-use ruche_image::{ImageConfig, ImageError, ImageStore, Puller, Verdict};
+use ruche_image::{Change, ImageConfig, ImageError, ImageStore, LOCAL, Puller, Verdict};
 use ruche_state::StateNode;
 
 use crate::admission;
@@ -27,7 +27,17 @@ pub struct NodeImages {
 pub fn allowed_registries(state: &StateNode, ns: &NamespacePath) -> Vec<String> {
     let chain = state.read().chain(ns);
     let refs: Vec<&NamespaceSpec> = chain.iter().collect();
-    ruche_authz::effective_registries(&refs)
+    let mut list = ruche_authz::effective_registries(&refs);
+    // Écrire `local` dans `registres` n'ouvre pas les images des autres.
+    list.retain(|r| r.split('/').next() != Some(LOCAL));
+    list.push(format!("{LOCAL}/{ns}"));
+    list
+}
+
+fn unknown_namespace(ns: &NamespacePath) -> Diagnostic {
+    let mut d = Diagnostic::error("R0823", format!("le namespace `{ns}` n'existe pas"));
+    d.help = Some("appliquez d'abord l'objet `namespace`".into());
+    d
 }
 
 impl NodeImages {
@@ -88,6 +98,30 @@ impl NodeImages {
         .await
     }
 
+    /// Image corrigée et permise à `ns`, avec les corrections faites.
+    async fn fix(
+        &self,
+        ns: &NamespacePath,
+        image: &ImageRef,
+        ask: &Harden,
+    ) -> Result<(String, Vec<Change>), ImageError> {
+        let allowed = self.allowed(Some(ns), image);
+        let layers = ruche_image::ensure(image, &allowed, &self.store, &self.puller).await?;
+        let facts = ruche_image::ensure_facts(image, &allowed, &self.store, &self.puller).await?;
+        let (store, image, options) = (self.store.clone(), image.clone(), ask.options.clone());
+        let (name, ns) = (ask.name.clone(), ns.to_string());
+        blocking(move || {
+            let changes = ruche_image::plan(&layers, &facts, &options);
+            if changes.is_empty() {
+                return Ok((image.reference, changes));
+            }
+            let digest = ruche_image::harden(&store, &image, &changes)?;
+            store.grant(&digest, &ns)?;
+            Ok((format!("{LOCAL}/{name}@{digest}"), changes))
+        })
+        .await
+    }
+
     async fn judge(&self, s: &ServiceSpec) -> Result<Admitted, Vec<Diagnostic>> {
         match self.inspect(Some(&s.namespace), &s.image).await {
             Ok((config, verdicts)) => admission::judge(s, &config, &verdicts),
@@ -118,16 +152,42 @@ impl Images for NodeImages {
         })
     }
 
+    fn harden<'a>(
+        &'a self,
+        ns: &'a NamespacePath,
+        image: &'a ImageRef,
+        ask: &'a Harden,
+    ) -> BoxFuture<'a, Result<Hardened, Box<Diagnostic>>> {
+        let failed = |e: ImageError| {
+            let mut d = Diagnostic::error(e.code(), e.to_string());
+            d.help = e.help().map(str::to_owned);
+            Box::new(d)
+        };
+        Box::pin(async move {
+            if self.state.read().chain(ns).is_empty() {
+                return Err(Box::new(unknown_namespace(ns)));
+            }
+            let (_, before) = self.inspect(Some(ns), image).await.map_err(failed)?;
+            if let Some(d) = admission::secrets(&before, &ask.exceptions) {
+                return Err(Box::new(d));
+            }
+            let (reference, changes) = self.fix(ns, image, ask).await.map_err(failed)?;
+            let made: ImageRef = reference.parse().expect("référence bien formée");
+            let (_, mut verdicts) = self.inspect(Some(ns), &made).await.map_err(failed)?;
+            admission::excuse(&mut verdicts, &ask.exceptions);
+            Ok(Hardened {
+                reference,
+                changes,
+                verdicts,
+            })
+        })
+    }
+
     fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
         Box::pin(async move {
             let chain = self.state.read().chain(&s.namespace);
             if chain.is_empty() {
-                let mut d = Diagnostic::error(
-                    "R0823",
-                    format!("le namespace `{}` n'existe pas", s.namespace),
-                );
-                d.help = Some("appliquez d'abord l'objet `namespace`".into());
-                return Err(vec![d]);
+                return Err(vec![unknown_namespace(&s.namespace)]);
             }
             if effective_level(&chain.iter().collect::<Vec<_>>()) == Level::Compat {
                 return Ok(Admitted::default());

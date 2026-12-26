@@ -76,6 +76,12 @@ pub enum ImageError {
         /// Limite.
         limit: u64,
     },
+    /// Image durcie pour un autre namespace.
+    #[error("{0} : cette image locale a été faite pour un autre namespace")]
+    LocalForbidden(String),
+    /// Image locale que ce nœud n'a pas.
+    #[error("{0} : image locale absente de ce nœud")]
+    LocalMissing(String),
     /// Référence d'image invalide.
     #[error("référence d'image invalide : {0}")]
     InvalidReference(String),
@@ -95,6 +101,8 @@ impl ImageError {
             Self::Io { .. } => "R0307",
             Self::TooLarge { .. } => "R0308",
             Self::InvalidReference(_) => "R0309",
+            Self::LocalForbidden(_) => "R0830",
+            Self::LocalMissing(_) => "R0831",
         }
     }
 
@@ -113,6 +121,12 @@ impl ImageError {
             Self::Unsupported(_) => {
                 Some("reconstruisez l'image avec des couches tar+gzip (format OCI ou Docker v2)")
             }
+            Self::LocalForbidden(_) => {
+                Some("lancez `ruche harden` sur l'image d'origine avec `-n` et ce namespace")
+            }
+            Self::LocalMissing(_) => Some(
+                "relancez `ruche harden` sur l'image d'origine avec les mêmes options : l'empreinte sera la même",
+            ),
             _ => None,
         }
     }

@@ -189,6 +189,38 @@ service écrit dans son propre format : son journal n'a pas de niveaux.")]
         #[command(subcommand)]
         action: SecretAction,
     },
+    /// Corrige une image pour qu'un namespace `durci` l'accepte.
+    ///
+    /// Une couche s'ajoute au-dessus de l'image d'origine : utilisateur non
+    /// root, setuid et droits trop ouverts retirés, volumes déclarés. La même
+    /// commande sur un autre nœud redonne la même référence. L'image reste sur
+    /// ce nœud et ne sert qu'à ce namespace. La référence obtenue est seule
+    /// sur la sortie standard.
+    #[command(after_help = "Exemple :
+  ruche harden docker.io/library/nginx@sha256:… -t web -n maison/site --tmpfs /var/cache/nginx
+
+puis, dans le fichier du service :
+  [image]
+  ref = \"local/web@sha256:…\"")]
+    Harden {
+        /// Image d'origine, avec son empreinte.
+        image: String,
+        /// Nom de l'image obtenue.
+        #[arg(short = 't', long = "nom", value_name = "NOM")]
+        name: String,
+        /// Namespace qui s'en servira.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+        /// Numéro d'utilisateur ; sinon celui de l'image, ou 65532 à la place de root.
+        #[arg(long, value_name = "UID")]
+        user: Option<u32>,
+        /// Dossier que l'application écrit et qui peut disparaître (répétable).
+        #[arg(long, value_name = "CHEMIN")]
+        tmpfs: Vec<String>,
+        /// Secret connu et sans danger, comme `P10:/chemin/exact` (répétable).
+        #[arg(long, value_name = "REGLE:CHEMIN")]
+        exception: Vec<String>,
+    },
     /// Contrôle d'une image avant de s'en servir.
     Image {
         /// Action.
@@ -450,6 +482,20 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         }
         Commande::Debug(a) => debug::run(&api, a).await,
         Commande::Secret { action } => secret::run(&api, action).await,
+        Commande::Harden {
+            image,
+            name,
+            namespace,
+            user,
+            tmpfs,
+            exception,
+        } => {
+            let body = serde_json::json!({
+                "image": image, "name": name, "namespace": namespace,
+                "user": user, "tmpfs": tmpfs, "exceptions": exception,
+            });
+            image::harden(&api, body).await
+        }
         Commande::Image { action } => image::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
         Commande::Audit {

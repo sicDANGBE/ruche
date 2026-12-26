@@ -63,7 +63,7 @@ async fn check_needs_write_in_the_namespace() {
         // Sans namespace, n'importe quel registre : réservé à la plateforme.
         json!({ "image": image("docker.io") }),
     ] {
-        for path in ["/v1/images/check", "/v1/images/sbom"] {
+        for path in ["/v1/images/check", "/v1/images/sbom", "/v1/images/harden"] {
             let (s, v) = call(&c, "POST", path, body.clone()).await;
             assert_eq!(s, 403, "{v}");
         }

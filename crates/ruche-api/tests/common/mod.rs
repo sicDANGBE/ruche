@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    Admitted, ApiClient, ApiContext, Debugger, FileTrail, Images, Live, Locked, LogFile, Mfa,
-    OpenError, Operator, Refusals, Running, Sealer, ServiceView, SessionSpec, Sessions,
-    SignalError, TraceKeys, Trail, TrailError, serve,
+    Admitted, ApiClient, ApiContext, Debugger, FileTrail, Harden, Hardened, Images, Live, Locked,
+    LogFile, Mfa, OpenError, Operator, Refusals, Running, Sealer, ServiceView, SessionSpec,
+    Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
 };
 use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
 use ruche_authz::{Identity, Role, RoleBinding};
@@ -96,6 +96,15 @@ impl Images for FakeImages {
         _: &'a ImageRef,
     ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>> {
         Box::pin(async { Ok(b"{\"bomFormat\":\"CycloneDX\"}".to_vec()) })
+    }
+
+    fn harden<'a>(
+        &'a self,
+        _: &'a NamespacePath,
+        _: &'a ImageRef,
+        _: &'a Harden,
+    ) -> BoxFuture<'a, Result<Hardened, Box<Diagnostic>>> {
+        Box::pin(async { Err(Box::new(Diagnostic::error("R0304", "non simulé"))) })
     }
 
     fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {

@@ -324,7 +324,9 @@ impl FromStr for ImageRef {
         }
         let (registry, repository) = match name.split_once('/') {
             Some((first, rest))
-                if first.contains('.') || first.contains(':') || first == "localhost" =>
+                if first.contains('.')
+                    || first.contains(':')
+                    || matches!(first, "localhost" | "local") =>
             {
                 (first.to_owned(), rest.to_owned())
             }
@@ -487,6 +489,11 @@ fn image_level(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Level> {
 
 /// Règles du profil dont un manque bloque, donc qui admettent une exception.
 const EXCEPTION_RULES: [&str; 6] = ["P1", "P2", "P3", "P5", "P9", "P10"];
+
+/// Chemin acceptable pour un dossier en mémoire.
+pub fn tmpfs_path(p: &str) -> bool {
+    p.starts_with('/') && p.len() > 1 && p.split('/').all(|c| c != ".." && c != ".")
+}
 
 /// `exceptions = ["P10:/chemin/exact"]`
 fn image_exceptions(cx: &mut Cx<'_>, s: &Sec<'_>) -> Vec<String> {
@@ -711,9 +718,7 @@ fn service_obj(
 
     let mut tmpfs = Vec::new();
     for p in cx.str_list(root, "tmpfs").unwrap_or_default() {
-        let clean =
-            p.starts_with('/') && p.len() > 1 && p.split('/').all(|c| c != ".." && c != ".");
-        if clean {
+        if tmpfs_path(&p) {
             tmpfs.push(p);
         } else {
             let span = Cx::item_span(root, "tmpfs");

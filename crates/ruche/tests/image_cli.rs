@@ -309,3 +309,116 @@ async fn missing_sbom_generated_at_check() {
     assert_eq!(d.run(&["image", "sbom", &image]).stdout, o.stdout);
     assert_eq!(blobs(&d), n);
 }
+
+/// Référence écrite par `ruche harden`, seule sur la sortie.
+fn harden(d: &Daemon, image: &str, more: &[&str]) -> (Output, String) {
+    let args = ["harden", image, "-t", "web", "-n", "maison"];
+    let o = d.run(&[&args[..], more].concat());
+    let r = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+    (o, r)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hardened_image_is_admitted_in_its_namespace_only() {
+    let reg = TestRegistry::start().await;
+    let image = publish(
+        &reg,
+        json!({ "Volumes": {"/data": {}} }),
+        &[E::Mode("bin/su", 0o4755, b"x"), E::DirMode("open", 0o777)],
+    );
+    let d = Daemon::start(&reg);
+    for n in ["maison", "autre"] {
+        d.apply("n.toml", &ns(n, &reg.registry(), None));
+    }
+    let (o, r) = harden(&d, &image, &["--tmpfs", "/var/cache/x"]);
+    let t = out(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(r.starts_with("local/web@sha256:"), "{t}");
+    for w in [
+        "/bin/su",
+        "/open",
+        "/data",
+        "/var/cache/x",
+        "65532",
+        "essayez",
+        "variante",
+    ] {
+        assert!(t.contains(w), "{w} : {t}");
+    }
+    let s = service("maison", &r, &[]);
+    let o = d.apply("s.toml", &format!("{s}[volumes.d]\npath = \"/data\"\n"));
+    assert!(o.status.success(), "{}", out(&o));
+    let t = out(&d.apply("s.toml", &service("autre", &r, &[])));
+    assert!(t.contains("error[R0830]"), "{t}");
+    // Un namespace ne s'ouvre pas les images des autres en citant `local`.
+    d.apply("n.toml", &ns("autre", "local/maison", None));
+    let t = out(&d.apply("s.toml", &service("autre", &r, &[])));
+    assert!(t.contains("error[R0830]"), "{t}");
+    let o = d.run(&["image", "check", &r, "-n", "maison"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let t = out(&d.run(&["audit", "list"]));
+    assert!(t.contains("image-harden") && t.contains(&r), "{t}");
+
+    // Rejouée, elle n'a plus rien à corriger et rend la même référence.
+    let (o, again) = harden(&d, &r, &[]);
+    assert!(o.status.success() && again == r, "{}", out(&o));
+    assert!(out(&o).contains("déjà conforme"), "{}", out(&o));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_not_fixed_but_reported() {
+    let reg = TestRegistry::start().await;
+    let key = private_key();
+    let image = publish(&reg, json!({}), &[E::File("srv/clef.pem", key.as_bytes())]);
+    let d = Daemon::start(&reg);
+    d.apply("n.toml", &ns("maison", &reg.registry(), None));
+    let images = || {
+        std::fs::read_dir(d._dir.path().join("data/images/images/sha256"))
+            .unwrap()
+            .count()
+    };
+    let (o, r) = harden(&d, &image, &[]);
+    let t = out(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert_eq!(r, "", "aucune référence");
+    assert_eq!(images(), 1, "aucune image");
+    assert!(
+        t.contains("error[R0810]") && t.contains("/srv/clef.pem"),
+        "{t}"
+    );
+    assert!(!t.contains("MC4CAQAw"), "{t}");
+
+    // Clé d'exemple d'une image publique : la même exception que le service.
+    let e = "P10:/srv/clef.pem";
+    let (o, r) = harden(&d, &image, &["--exception", e]);
+    assert!(o.status.success(), "{}", out(&o));
+    let t = out(&d.apply("s.toml", &service("maison", &r, &[])));
+    assert!(
+        t.contains("error[R0810]"),
+        "l'image la porte toujours : {t}"
+    );
+    let o = d.apply("s.toml", &service("maison", &r, &[e]));
+    assert!(o.status.success(), "{}", out(&o));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harden_refuses_bad_options() {
+    let reg = TestRegistry::start().await;
+    let image = publish(&reg, json!({}), &[E::File("a", b"x")]);
+    let d = Daemon::start(&reg);
+    d.apply("n.toml", &ns("maison", &reg.registry(), None));
+    for (args, code) in [
+        (["--user", "0"], "R0832"),
+        (["--tmpfs", "/a/../b"], "R0212"),
+        (["--tmpfs", "/a,/b"], "R0212"),
+        (["--exception", "P1:USER"], "R0822"),
+    ] {
+        let (o, _) = harden(&d, &image, &args);
+        let t = out(&o);
+        assert!(!o.status.success() && t.contains(code), "{args:?} : {t}");
+    }
+    let o = d.run(&["harden", &image, "-t", "web", "-n", "absent"]);
+    assert!(out(&o).contains("error[R0823]"), "{}", out(&o));
+    let o = d.run(&["harden", &image, "-t", "Pas Un Nom", "-n", "maison"]);
+    assert!(!o.status.success(), "{}", out(&o));
+}
