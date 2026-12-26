@@ -306,3 +306,42 @@ async fn labels_and_volumes_read() {
     assert_eq!(r.config.labels["io.ruche.tmpfs"], "/run");
     assert_eq!(r.config.volumes, ["/data", "/var/lib/x"]);
 }
+
+/// Quelques kilo-octets compressés ne doivent pas occuper le nœud une minute.
+#[tokio::test]
+async fn token_scan_is_linear() {
+    let hostile: Vec<Vec<u8>> = ["glpat-", "xoxb-", "ghp_", "github_pat_-", "AKIA"]
+        .iter()
+        .map(|m| m.as_bytes().repeat(1024 * 1024 / m.len()))
+        .collect();
+    let names = ["a", "b", "c", "d", "e"];
+    let files: Vec<E> = names
+        .iter()
+        .zip(&hostile)
+        .map(|(n, b)| E::File(n, b))
+        .collect();
+    let start = std::time::Instant::now();
+    let p = pull(&[&files]).await;
+    p.facts().await;
+    assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
+}
+
+/// Un nœud ignoré à l'extraction ne remplace pas le fichier déjà posé.
+#[tokio::test]
+async fn ignored_entry_does_not_hide_a_fact() {
+    let p = pull(&[&[E::Mode("srv/open", 0o777, b"x"), E::Fifo("srv/open")]]).await;
+    assert_eq!(p.facts().await[0].world_writable, ["/srv/open"]);
+}
+
+#[tokio::test]
+async fn aws_key_length_is_exact() {
+    let files = [
+        E::File("court", b"AKIAABCDEFGHIJKLMNO "),
+        E::File("juste", b"AKIAABCDEFGHIJKLMNOP "),
+        E::File("long", b"AKIAABCDEFGHIJKLMNOPQ "),
+    ];
+    let p = pull(&[&files]).await;
+    let facts = p.facts().await;
+    let found: Vec<&str> = facts[0].secrets.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(found, ["/juste"]);
+}

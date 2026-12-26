@@ -72,10 +72,15 @@ partagées sur le disque.
   un autre). Sur un autre nœud, la même commande redonne la même référence. Si le
   magasin d'images est perdu, relancez-la (`R0831`).
 - **Essayez l'image avant la mise en service** quand son utilisateur a changé :
-  l'application n'a plus les droits de root. `--user` choisit l'utilisateur.
+  l'application n'a plus les droits de root. Sans `--user`, Ruche prend le
+  propriétaire des dossiers de données de l'image (`postgres` pour PostgreSQL), ou
+  65532 si l'image n'en a pas.
+- Repasser un namespace de `durci` à `compat` est signalé (`W0824`) et inscrit à
+  l'audit, comme les exceptions acceptées par `ruche harden`.
 - `--tmpfs` déclare un dossier que l'application écrit et qui peut disparaître.
-- Un volume déjà rempli garde son propriétaire : changer l'utilisateur d'un
-  service qui a des données demande de les sauvegarder puis de les restaurer.
+- **Un volume déjà rempli garde son propriétaire.** Si l'utilisateur affiché par la
+  commande n'est pas celui-là, l'application ne lira plus ses données : relancez avec
+  `--user` et le numéro du propriétaire.
 - Un secret n'est jamais corrigé : il resterait lisible dans la couche du dessous.
   La commande échoue et ne produit rien.
 

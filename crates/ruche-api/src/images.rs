@@ -159,7 +159,19 @@ pub(crate) fn settle_level(
             d.help = Some("retirez `niveau`, ou changez celui du parent".into());
             return Err(Box::new(d));
         }
-        (Some(_), _) => {}
+        (Some(_), _) => {
+            if before.is_some_and(|b| level(said) < b) {
+                let mut d = Diagnostic::warning(
+                    "W0824",
+                    format!(
+                        "`{}` quitte le niveau `durci` : ses images ne sont plus contrôlées",
+                        n.path
+                    ),
+                );
+                d.help = Some("ce changement est inscrit à l'audit".into());
+                warnings.push(d);
+            }
+        }
         (None, Some(old)) => {
             let kept = old.image_level;
             let own = kept.is_some() || parents.is_empty();
@@ -378,7 +390,10 @@ pub(crate) async fn harden(
             return coded(status, d.code, d.message, d.help.as_deref());
         }
     };
-    let what = format!("{ns} {} : {}", done.reference, image.reference);
+    let mut what = format!("{ns} {} : {}", done.reference, image.reference);
+    if !ask.exceptions.is_empty() {
+        what += &format!(" ; exceptions : {}", ask.exceptions.join(", "));
+    }
     note(ctx, id, ACTION, &what, Outcome::Ok).await;
     let changes = done.changes.iter();
     json_body(

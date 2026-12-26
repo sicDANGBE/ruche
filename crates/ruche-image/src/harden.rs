@@ -15,10 +15,11 @@ use ruche_config::ImageRef;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::profil::{covered, ids_of, visible};
+use crate::profil::{covered, visible};
 use crate::store::{ImageRecord, tempfile_in};
 use crate::{
-    ImageError, ImageStore, LABEL_TMPFS, LABEL_VOLUMES, LOCAL, LayerFacts, RootfsLayers, declared,
+    ImageError, ImageStore, LABEL_TMPFS, LABEL_VOLUMES, LOCAL, LayerFacts, RootfsLayers, account,
+    declared,
 };
 
 /// Étiquette : image d'origine d'une image durcie.
@@ -29,7 +30,8 @@ const UID: u32 = 65532;
 /// Choix de l'utilisateur.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HardenOptions {
-    /// Utilisateur imposé ; sinon celui de l'image, ou 65532 à la place de root.
+    /// Utilisateur imposé ; sinon celui de l'image. À la place de root : celui à
+    /// qui sont ses dossiers de données, ou 65532.
     pub user: Option<u32>,
     /// Dossiers à donner en mémoire.
     pub tmpfs: Vec<String>,
@@ -85,13 +87,14 @@ impl fmt::Display for Change {
 pub fn plan(layers: &RootfsLayers, facts: &[LayerFacts], options: &HardenOptions) -> Vec<Change> {
     let mut out = Vec::new();
     let config = &layers.config;
-    let current = config.user.as_deref().and_then(|u| ids_of(layers, u));
+    let ids = |u: &str| account(layers, u).ok().map(|a| (a.uid, a.gid));
+    let current = config.user.as_deref().and_then(ids);
     let (uid, gid) = match (options.user, current) {
         (Some(uid), Some(c)) if c.0 == uid => c,
         (None, Some(c)) if c.0 != 0 => c,
         (chosen, _) => {
-            let uid = chosen.unwrap_or(UID);
-            let (uid, gid) = ids_of(layers, &uid.to_string()).unwrap_or((uid, uid));
+            let uid = chosen.or_else(|| data_owner(layers)).unwrap_or(UID);
+            let (uid, gid) = ids(&uid.to_string()).unwrap_or((uid, uid));
             // Un utilisateur du groupe root n'en garde pas le groupe.
             let gid = if gid == 0 { uid } else { gid };
             out.push(Change::User { uid, gid });
@@ -99,7 +102,9 @@ pub fn plan(layers: &RootfsLayers, facts: &[LayerFacts], options: &HardenOptions
         }
     };
     let paths = |pick: for<'a> fn(&'a LayerFacts) -> [&'a [String]; 2]| {
-        visible(layers, facts, pick).into_iter().map(|d| d.sujet)
+        // Un nom illisible ne peut pas être corrigé : le contrôle le redira.
+        let found = visible(layers, facts, pick).into_iter().map(|d| d.sujet);
+        found.filter(|p| !p.contains('\u{FFFD}'))
     };
     out.extend(paths(|f| [&f.setuid, &f.file_caps]).map(Change::DropPrivileges));
     out.extend(paths(|f| [&f.world_writable, &[]]).map(Change::Close));
@@ -134,6 +139,20 @@ pub fn plan(layers: &RootfsLayers, facts: &[LayerFacts], options: &HardenOptions
     out.sort();
     out.dedup();
     out
+}
+
+/// Propriétaire commun des dossiers de données, si l'image en a un : c'est
+/// l'utilisateur que prend l'application après son démarrage en root, et celui
+/// des volumes déjà remplis.
+fn data_owner(layers: &RootfsLayers) -> Option<u32> {
+    let volumes = declared(&layers.config, LABEL_VOLUMES);
+    let volumes = volumes.iter().chain(&layers.config.volumes);
+    let mut owners = volumes.filter_map(|v| {
+        let real = layers.lookup(place(layers, v))?;
+        Some(fs::symlink_metadata(real).ok()?.uid())
+    });
+    let first = owners.next()?;
+    (first != 0 && owners.all(|o| o == first)).then_some(first)
 }
 
 /// Emplacement d'un chemin, liens suivis, même si sa fin n'existe pas encore.

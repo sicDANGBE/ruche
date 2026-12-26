@@ -91,6 +91,12 @@ fn absolute(p: &Path) -> String {
 
 impl Collector {
     pub(crate) fn entry(&mut self, e: &Entry) {
+        use tar::EntryType as T;
+        let file = is_file(e.kind);
+        // Le reste n'est pas posé à l'extraction, donc ne remplace rien.
+        if !file && !matches!(e.kind, T::Directory | T::Symlink | T::Link) {
+            return;
+        }
         let path = absolute(e.path);
         // Deux dates suffisent pour savoir qu'elles diffèrent.
         if self.mtimes.len() < 2 {
@@ -108,8 +114,7 @@ impl Collector {
                 set.insert(path.clone());
             }
         }
-        let file = is_file(e.kind);
-        if !file && e.kind != tar::EntryType::Directory {
+        if !file && e.kind != T::Directory {
             return;
         }
         if file && e.mode & 0o6000 != 0 {
@@ -207,9 +212,10 @@ fn by_name(path: &Path, head: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Longueur du début de `s` fait d'octets acceptés par `ok`.
-fn run(s: &[u8], ok: impl Fn(u8) -> bool) -> usize {
-    s.iter().position(|b| !ok(*b)).unwrap_or(s.len())
+/// Vrai si `s` commence par `n` octets acceptés par `ok`. On ne regarde jamais
+/// plus loin : un fichier hostile rendrait sinon la recherche interminable.
+fn starts(s: &[u8], n: usize, ok: impl Fn(u8) -> bool) -> bool {
+    s.len() >= n && s[..n].iter().all(|b| ok(*b))
 }
 
 /// Secrets reconnus à leur forme. Le préfixe seul ne suffit pas : les
@@ -226,26 +232,25 @@ pub(crate) fn by_content(data: &[u8]) -> BTreeSet<&'static str> {
                 out.insert("clé privée PEM");
             }
             b'A' if start && s.starts_with(b"AKIA") => {
-                let n = run(s, |b| b.is_ascii_uppercase() || b.is_ascii_digit());
+                let key = starts(s, 20, |b| b.is_ascii_uppercase() || b.is_ascii_digit());
                 // `…EXAMPLE` : clé de la documentation d'AWS.
-                if n == 20 && !s.get(20).is_some_and(|b| word(*b)) && !s[..20].ends_with(b"EXAMPLE")
-                {
+                if key && !s.get(20).is_some_and(|b| word(*b)) && !s[..20].ends_with(b"EXAMPLE") {
                     out.insert("clé d'accès AWS");
                 }
             }
             b'g' if start
                 && ((s.starts_with(b"ghp_")
-                    && run(&s[4..], |b| b.is_ascii_alphanumeric()) >= 36)
-                    || (s.starts_with(b"github_pat_") && run(&s[11..], word) >= 22)) =>
+                    && starts(&s[4..], 36, |b| b.is_ascii_alphanumeric()))
+                    || (s.starts_with(b"github_pat_") && starts(&s[11..], 22, word))) =>
             {
                 out.insert("jeton GitHub");
             }
-            b'g' if start && s.starts_with(b"glpat-") && run(&s[6..], token) >= 20 => {
+            b'g' if start && s.starts_with(b"glpat-") && starts(&s[6..], 20, token) => {
                 out.insert("jeton GitLab");
             }
             b'x' if start
                 && (s.starts_with(b"xoxb-") || s.starts_with(b"xoxp-"))
-                && run(&s[5..], token) >= 20 =>
+                && starts(&s[5..], 20, token) =>
             {
                 out.insert("jeton Slack");
             }

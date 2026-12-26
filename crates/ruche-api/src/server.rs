@@ -623,10 +623,27 @@ async fn record_change(
         Some(Object::Personne(p)) => json!({ "uid": p.uid }),
         // Ce que le profil d'image a laissé passer, à la demande du service.
         Some(Object::Service(_)) if !exceptions.is_empty() => json!({ "exceptions": exceptions }),
+        Some(Object::Namespace(n)) => match level_change(ctx, key, n) {
+            Some(d) => d,
+            None => return record(ctx, id, action, &key.to_string(), Outcome::Ok).await,
+        },
         _ => return record(ctx, id, action, &key.to_string(), Outcome::Ok).await,
     };
     let target = key.to_string();
     commit(ctx, id, action, &target, Outcome::Ok, Some(details)).await
+}
+
+/// Niveau d'images qui change : qui a ouvert un namespace doit rester écrit.
+fn level_change(
+    ctx: &ApiContext,
+    key: &ObjectKey,
+    n: &ruche_config::NamespaceSpec,
+) -> Option<Value> {
+    let Some(Object::Namespace(old)) = stored(ctx, key) else {
+        return None;
+    };
+    (old.image_level != n.image_level)
+        .then(|| json!({ "niveau": { "avant": old.image_level, "apres": n.image_level } }))
 }
 
 /// Refuse de toucher à un droit que l'appelant ne pourrait pas accorder.

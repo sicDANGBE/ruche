@@ -32,6 +32,8 @@ pub struct Sbom {
 
 /// À augmenter quand la lecture s'améliore : les listes d'avant sont refaites.
 pub(crate) const VERSION: u32 = 1;
+/// Fichier de verrouillage lu au plus : le JSON lu occupe bien plus en mémoire.
+const MAX_LOCK: usize = 8 * 1024 * 1024;
 
 impl Sbom {
     /// Identifiants des paquets, triés.
@@ -160,9 +162,11 @@ pub fn generate(layers: &RootfsLayers) -> Sbom {
             Some("pom.xml") => pom,
             _ => continue,
         };
-        let read = layers.read(f).and_then(|b| String::from_utf8(b).ok());
+        let read = layers.read(f).filter(|b| b.len() <= MAX_LOCK);
+        let read = read.and_then(|b| String::from_utf8(b).ok());
         if read.and_then(|t| parse(&t, f, &mut out)).is_none() {
-            out.incomplete.insert(format!("{f} : illisible"));
+            out.incomplete
+                .insert(format!("{f} : illisible ou trop gros"));
         }
     }
     unlisted(&files, &mut out);
@@ -189,6 +193,16 @@ fn unlisted(files: &BTreeSet<String>, out: &mut Sbom) {
                 .insert(format!("{f} : bibliothèques des archives Java non lues"));
         }
     }
+}
+
+/// Vrai si `at` est un dossier de cette couche, sans aucun lien en chemin : une
+/// couche du dessous peut en avoir un que l'image ne montre plus.
+fn real_dir(layer: &Path, at: &Path) -> bool {
+    let mut cur = layer.to_owned();
+    at.components().all(|c| {
+        cur.push(c);
+        std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir())
+    })
 }
 
 /// Champs `Clé: valeur` d'une base, paquet par paquet.
@@ -246,10 +260,12 @@ fn system(layers: &RootfsLayers, out: &mut Sbom) {
         dpkg(&db, "/var/lib/dpkg/status");
     }
     let dir = "var/lib/dpkg/status.d";
+    let at = layers.resolve(dir).unwrap_or_default();
     let names: BTreeSet<_> = layers
         .lower_dirs
         .iter()
-        .filter_map(|l| std::fs::read_dir(l.join(dir)).ok())
+        .filter(|l| !at.as_os_str().is_empty() && real_dir(l, &at))
+        .filter_map(|l| std::fs::read_dir(l.join(&at)).ok())
         .flat_map(|d| d.flatten().map(|e| e.file_name()))
         .collect();
     for n in names {
@@ -350,6 +366,12 @@ fn pom(text: &str, file: &str, out: &mut Sbom) -> Option<()> {
         return None;
     }
     let properties = inner(&xml, "properties").unwrap_or_default().to_owned();
+    // `<nom>valeur</nom>`, l'un après l'autre.
+    let tags = properties.split('<').filter_map(|t| t.split_once('>'));
+    let properties: BTreeMap<&str, &str> = tags
+        .filter(|(name, _)| !name.starts_with('/'))
+        .map(|(name, value)| (name, value.trim()))
+        .collect();
     for tag in ["dependencyManagement", "build", "profiles", "exclusions"] {
         xml = without(&xml, &format!("<{tag}>"), &format!("</{tag}>"));
     }
@@ -363,7 +385,7 @@ fn pom(text: &str, file: &str, out: &mut Sbom) -> Option<()> {
         };
         let version = inner(block, "version").and_then(|v| {
             match v.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
-                Some(p) => inner(&properties, p),
+                Some(p) => properties.get(p).copied(),
                 None => Some(v),
             }
         });

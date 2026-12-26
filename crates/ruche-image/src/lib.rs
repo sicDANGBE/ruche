@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod allow;
+mod compte;
 mod error;
 mod extract;
 mod faits;
@@ -16,6 +17,7 @@ mod sbom;
 mod store;
 
 pub use allow::registry_allowed;
+pub use compte::{Account, account};
 pub use error::ImageError;
 pub use faits::{LayerFacts, SecretHit};
 pub use harden::{Change, HardenOptions, LABEL_SOURCE, harden, plan};

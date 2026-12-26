@@ -545,7 +545,9 @@ fn files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
 fn print_diags(list: Option<&Value>) {
     for d in list.and_then(Value::as_array).into_iter().flatten() {
         if let Some(r) = d["rendu"].as_str() {
-            eprintln!("{r}");
+            // Peut citer un nom de fichier choisi par l'auteur d'une image.
+            let lines: Vec<String> = r.lines().map(debug::printable).collect();
+            eprintln!("{}", lines.join("\n"));
         }
     }
 }
@@ -620,10 +622,10 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
                 } else {
                     eprintln!(
                         "erreur : {name} : {}",
-                        v["erreur"].as_str().unwrap_or("refusé")
+                        debug::printable(v["erreur"].as_str().unwrap_or("refusé"))
                     );
                     if let Some(h) = v["aide"].as_str() {
-                        eprintln!("   = aide : {h}");
+                        eprintln!("   = aide : {}", debug::printable(h));
                     }
                 }
             }
@@ -639,7 +641,7 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
 
 fn error_text(body: &[u8]) -> String {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    v["erreur"].as_str().unwrap_or("refusé").to_owned()
+    debug::printable(v["erreur"].as_str().unwrap_or("refusé"))
 }
 
 async fn delete(api: &ApiClient, kind: &str, name: &str, ns: &str) -> ExitCode {

@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::faits::{by_content, published};
-use crate::{ImageConfig, LayerFacts, RootfsLayers};
+use crate::{ImageConfig, LayerFacts, RootfsLayers, account};
 
 /// Étiquette : dossiers à donner en mémoire, séparés par des virgules.
 pub const LABEL_TMPFS: &str = "io.ruche.tmpfs";
@@ -222,50 +222,14 @@ pub fn check(layers: &RootfsLayers, facts: &[LayerFacts], sbom: bool) -> Vec<Ver
         .collect()
 }
 
-/// uid d'un `USER` (`uid`, `nom`, avec ou sans `:groupe`), s'il existe.
-pub(crate) fn uid_of(layers: &RootfsLayers, user: &str) -> Option<u32> {
-    let name = user.split(':').next().unwrap_or(user);
-    if let Ok(n) = name.parse() {
-        return Some(n);
-    }
-    let passwd = layers.read("etc/passwd")?;
-    String::from_utf8_lossy(&passwd).lines().find_map(|l| {
-        let mut f = l.split(':');
-        (f.next() == Some(name))
-            .then(|| f.nth(1)?.parse().ok())
-            .flatten()
-    })
-}
-
-/// uid et gid d'un `USER` ; sans groupe écrit, celui de `/etc/passwd`, sinon
-/// le même numéro que l'utilisateur.
-pub(crate) fn ids_of(layers: &RootfsLayers, user: &str) -> Option<(u32, u32)> {
-    let uid = uid_of(layers, user)?;
-    let field = |file: &str, key: usize, value: &str, want: usize| -> Option<u32> {
-        let text = layers.read(file)?;
-        let text = String::from_utf8_lossy(&text);
-        let mut lines = text.lines().map(|l| l.split(':').collect::<Vec<_>>());
-        lines
-            .find(|f| f.get(key) == Some(&value))?
-            .get(want)?
-            .parse()
-            .ok()
-    };
-    let gid = match user.split_once(':') {
-        Some((_, g)) => g.parse().ok().or_else(|| field("etc/group", 0, g, 2)),
-        None => field("etc/passwd", 2, &uid.to_string(), 3),
-    };
-    Some((uid, gid.unwrap_or(uid)))
-}
-
 fn user(layers: &RootfsLayers) -> Vec<Detail> {
     let Some(u) = layers.config.user.as_deref() else {
         return vec![detail("USER", Some("absent : le programme tourne en root"))];
     };
-    match uid_of(layers, u) {
-        Some(0) => vec![detail(u, Some("uid 0, donc root"))],
-        Some(_) => vec![],
-        None => vec![detail(u, Some("absent de /etc/passwd"))],
+    match account(layers, u) {
+        Ok(a) if a.uid == 0 => vec![detail(u, Some("uid 0, donc root"))],
+        Ok(_) => vec![],
+        Err(why) => vec![detail(u, Some(&why))],
     }
 }
 
@@ -278,7 +242,8 @@ pub(crate) fn visible<'a>(
     let mut out = Vec::new();
     for (dir, f) in layers.lower_dirs.iter().zip(facts) {
         for p in pick(f).into_iter().flatten() {
-            if shows(layers, dir, p).is_some() {
+            // Nom illisible en UTF-8 : introuvable, donc compté dans le doute.
+            if shows(layers, dir, p).is_some() || p.contains('\u{FFFD}') {
                 out.push(detail(p, None));
             }
         }

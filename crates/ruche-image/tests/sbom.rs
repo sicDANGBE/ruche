@@ -254,3 +254,32 @@ async fn sbom_is_kept_with_its_image() {
     p.store.gc(&[]).unwrap();
     assert!(p.store.ensure_sbom(&p.image.digest, &p.layers).is_err());
 }
+
+#[tokio::test]
+async fn image_links_never_list_host_directories() {
+    let host = tempfile::tempdir().unwrap();
+    std::fs::write(host.path().join("autre"), b"").unwrap();
+    let to = host.path().to_str().unwrap();
+    // Le lien vise l'intérieur de l'image, où un autre fichier existe.
+    let other = format!("{}/absent", &to[1..]);
+    let list = purls(&[&[
+        E::Symlink("var/lib/dpkg/status.d", to),
+        E::File(&other, b"Package: x\nVersion: 1\n"),
+    ]])
+    .await;
+    assert_eq!(list, ["pkg:deb/debian/x@1"], "la liste vient de l'image");
+}
+
+#[tokio::test]
+async fn hostile_pom_stays_fast() {
+    let many = 40_000;
+    let props: String = (0..many).map(|i| format!("<p{i}>1</p{i}>")).collect();
+    let deps: String = (0..many)
+        .map(|i| format!("<dependency><groupId>g</groupId><artifactId>a{i}</artifactId><version>${{p{i}}}</version></dependency>"))
+        .collect();
+    let pom = format!("<project><properties>{props}</properties>{deps}</project>");
+    let start = std::time::Instant::now();
+    let list = purls(&[&[E::File("pom.xml", pom.as_bytes())]]).await;
+    assert_eq!(list.len(), many);
+    assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
+}

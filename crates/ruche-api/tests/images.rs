@@ -229,3 +229,21 @@ async fn used_exceptions_are_audited() {
     let (_, v) = call(&c, "GET", "/v1/audit", Value::Null).await;
     assert!(v.to_string().contains("P10:/a/clef.pem"), "{v}");
 }
+
+#[tokio::test]
+async fn lowering_the_level_warns_and_is_audited() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    apply(&c, "n", &ns("plateforme", "maison", Some("durci"))).await;
+    let (s, v) = apply(&c, "n", &ns("plateforme", "maison", Some("compat"))).await;
+    assert_eq!((s, codes(&v)), (200, vec!["W0824"]), "{v}");
+    let (_, v) = call(&c, "GET", "/v1/audit", Value::Null).await;
+    let t = v.to_string();
+    assert!(
+        t.contains("\"avant\":\"durci\"") && t.contains("compat"),
+        "{v}"
+    );
+    // Sans changement, rien de plus que l'habituel.
+    let (_, v) = apply(&c, "n", &ns("plateforme", "maison", Some("compat"))).await;
+    assert!(codes(&v).is_empty(), "{v}");
+}

@@ -345,3 +345,37 @@ async fn correction_archive_has_fixed_dates_and_usable_volumes() {
         "{dates:?}"
     );
 }
+
+/// PostgreSQL, Redis, MariaDB… : l'image dit déjà à qui sont ses données. Un
+/// volume rempli avant le durcissement reste ainsi lisible.
+#[tokio::test]
+async fn owner_of_the_volumes_becomes_the_user() {
+    let passwd = b"root:x:0:0:::\npostgres:x:70:71:::\n";
+    let owned = async |second: u32| {
+        let c = json!({ "Volumes": {"/data": {}, "/wal": {}} });
+        let l = [
+            E::File("etc/passwd", passwd),
+            E::OwnedDir("data", 70),
+            E::OwnedDir("wal", second),
+        ];
+        pull_with(c, &[&l]).await
+    };
+    let user = |c: &[Change]| match c[0] {
+        Change::User { uid, gid } => (uid, gid),
+        _ => panic!("{c:?}"),
+    };
+    let p = owned(70).await;
+    let none = HardenOptions::default();
+    let c = plan(&p.layers, &p.facts().await, &none);
+    assert_eq!(user(&c), (70, 71));
+    assert!(!c.iter().any(|c| matches!(c, Change::Own { .. })), "{c:?}");
+    // Le choix écrit l'emporte ; des propriétaires différents ne disent rien.
+    let asked = HardenOptions {
+        user: Some(5),
+        tmpfs: vec![],
+    };
+    assert_eq!(user(&plan(&p.layers, &p.facts().await, &asked)), (5, 5));
+    let p = owned(80).await;
+    let c = plan(&p.layers, &p.facts().await, &none);
+    assert_eq!(user(&c), (65532, 65532));
+}

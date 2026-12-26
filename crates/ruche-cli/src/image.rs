@@ -124,14 +124,20 @@ pub(crate) async fn harden(api: &ApiClient, body: Value) -> ExitCode {
         eprintln!(
             "\n⚠ L'application ne tourne plus sous l'utilisateur prévu par ses auteurs : essayez-la\n  \
              avant de la mettre en service. Beaucoup d'images officielles ont aussi une variante\n  \
-             non root, comme `nginxinc/nginx-unprivileged`."
+             non root, comme `nginxinc/nginx-unprivileged`.\n  \
+             Un volume déjà rempli garde son propriétaire : s'il n'est pas celui affiché plus haut,\n  \
+             l'application ne lira plus ses données. Relancez alors avec `--user` et son numéro."
         );
     }
     let mut left = v["regles"].clone();
     if let Some(l) = left.as_array_mut() {
         l.retain(|r| r["etat"] == "manque");
         if !l.is_empty() {
-            eprint!("\nReste à régler :\n{}", report(&left));
+            eprint!(
+                "\nReste à régler, l'image serait refusée :\n{}",
+                report(&left)
+            );
+            return ExitCode::FAILURE;
         }
     }
     eprintln!("\nÀ mettre dans `[image] ref` du service :");

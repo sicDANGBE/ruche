@@ -7,7 +7,7 @@ ports = [5432]
 
 [image]
 # Image officielle corrigée par `ruche harden` (commande dans le README).
-ref = "local/postgres@sha256:ddf06f533af9dd154a2f690fe1133638436ae111ae38a7ae57a704c47aaeee5c"
+ref = "local/postgres@sha256:6b724455c56000f3107285a8db86ddea45a5af5233887104703a9348111c463a"
 
 [resources]
 cpu = "500m"

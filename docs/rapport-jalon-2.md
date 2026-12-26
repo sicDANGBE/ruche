@@ -36,8 +36,9 @@ maison/site/web                 prêt        web-52f08ac6-874e3cda-0 (prête)
 ```
 
 - `postgres` et `officiel` sont les images officielles de PostgreSQL et de nginx, qui
-  démarrent en root, corrigées par `ruche harden`. Elles tournent sous l'utilisateur
-  65532 sans autre réglage que `--tmpfs /var/cache/nginx`.
+  démarrent en root, corrigées par `ruche harden`. PostgreSQL tourne sous
+  l'utilisateur 70, propriétaire de ses données dans l'image, et nginx sous 65532,
+  sans autre réglage que `--tmpfs /var/cache/nginx`.
 - `ruche harden` lancé dans la VM a redonné, pour ces deux images, les empreintes
   obtenues sur une autre machine.
 - n8n a été relancé deux fois par sa sonde pendant son premier démarrage : sans KVM,

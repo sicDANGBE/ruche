@@ -223,7 +223,7 @@ impl Images for NodeImages {
                     ),
                 );
                 d.help = Some(format!(
-                    "`ruche harden {} -t {} -n {}`, puis `ruche apply`",
+                    "`ruche harden {} -t {} -n {}`, puis `ruche apply` ; si le service a déjà des données, ajoutez `--user` avec le numéro de leur propriétaire",
                     s.image.reference, s.name, s.namespace
                 ));
                 out.push(d);

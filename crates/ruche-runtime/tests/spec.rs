@@ -358,3 +358,34 @@ fn purge_deletes_unreadable_spec() {
     assert_eq!(rt.purger_specs(), 1);
     assert!(!f.exists());
 }
+
+/// L'utilisateur contrôlé à l'admission est celui qui tourne.
+#[test]
+fn checked_user_is_the_running_user() {
+    let run = |passwd: &str, link: bool, user: &str| {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("etc")).unwrap();
+        let file = if link { "etc/passwd-" } else { "etc/passwd" };
+        std::fs::write(d.path().join(file), passwd).unwrap();
+        if link {
+            // Suivi depuis l'hôte, ce lien donnerait le compte root de l'hôte.
+            std::os::unix::fs::symlink("/etc/passwd-", d.path().join("etc/passwd")).unwrap();
+        }
+        let mut img = image();
+        img.user = Some(user.into());
+        let layers = ruche_image::RootfsLayers {
+            lower_dirs: vec![d.path().to_owned()],
+            config: img.clone(),
+        };
+        let p1 = ruche_image::check(&layers, &[], true).remove(0);
+        let ran = build_spec(&config(&img), d.path(), range(), None);
+        (p1.status, ran.ok().map(|(s, _)| s.uid))
+    };
+    use ruche_image::Status::{Manque, Ok};
+    let short = "app:x:1000\napp:x:0:0::/:/bin/sh\n";
+    assert_eq!(run(short, false, "app"), (Manque, Some(0)));
+    let renamed = "root:x:1000:1000::/:/bin/sh\n";
+    assert_eq!(run(renamed, true, "root"), (Ok, Some(1000)));
+    assert_eq!(run(renamed, false, "absent"), (Manque, None));
+    assert_eq!(run(renamed, false, "root:absent"), (Manque, None));
+}

@@ -99,12 +99,22 @@ pub fn secrets(verdicts: &[Verdict], exceptions: &[String]) -> Option<Diagnostic
         .collect();
     let first = left.first()?;
     let mut d = refusal(v, &left);
-    d.help = Some(format!(
-        "{} ; si c'est sans danger : `--exception '{}'`",
-        v.fix.as_deref().unwrap_or("voir `ruche image check`"),
-        exception(v, first)
-    ));
+    let fix = v.fix.as_deref().unwrap_or("voir `ruche image check`");
+    d.help = Some(match pasteable(&first.sujet) {
+        true => format!(
+            "{fix} ; si c'est sans danger : `--exception '{}'`",
+            exception(v, first)
+        ),
+        false => fix.to_owned(),
+    });
     Some(d)
+}
+
+/// Un nom de fichier vient de l'image : il n'entre dans une commande à recopier
+/// que s'il ne contient rien qu'un shell ou TOML interprète.
+fn pasteable(subject: &str) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || "/._-@+:=,~".contains(c);
+    subject.chars().all(plain)
 }
 
 fn help(s: &ServiceSpec, v: &Verdict, subject: &str) -> String {
@@ -113,11 +123,16 @@ fn help(s: &ServiceSpec, v: &Verdict, subject: &str) -> String {
             "`ruche harden {} -t {} -n {}` corrige l'image ; mettez la référence obtenue dans `[image] ref`",
             s.image.reference, s.name, s.namespace
         ),
-        _ => format!(
-            "{} ; si c'est sans danger : `exceptions = [\"{}:{subject}\"]` dans `[image]`",
-            v.fix.as_deref().unwrap_or("voir `ruche image check`"),
-            v.rule
-        ),
+        _ => {
+            let fix = v.fix.as_deref().unwrap_or("voir `ruche image check`");
+            match pasteable(subject) {
+                true => format!(
+                    "{fix} ; si c'est sans danger : `exceptions = [\"{}:{subject}\"]` dans `[image]`",
+                    v.rule
+                ),
+                false => fix.to_owned(),
+            }
+        }
     }
 }
 

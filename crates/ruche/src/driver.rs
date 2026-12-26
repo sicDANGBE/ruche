@@ -154,7 +154,6 @@ fn net_err(e: ruche_net::NetError) -> String {
     err(e.code(), e)
 }
 
-/// Registres permis : la liste du namespace le plus proche qui en déclare une.
 /// Dossiers en mémoire : ceux du service, puis ceux que l'image déclare
 /// (`io.ruche.tmpfs`) là où le service ne monte rien.
 fn all_tmpfs(spec: &ServiceSpec, image: &ImageConfig) -> Vec<String> {

@@ -422,3 +422,39 @@ async fn harden_refuses_bad_options() {
     let o = d.run(&["harden", &image, "-t", "Pas Un Nom", "-n", "maison"]);
     assert!(!o.status.success(), "{}", out(&o));
 }
+
+/// Un nom de fichier de l'image ne pilote ni le terminal ni une commande collée.
+#[tokio::test(flavor = "multi_thread")]
+async fn hostile_file_name_stays_text() {
+    let reg = TestRegistry::start().await;
+    let key = private_key();
+    let name = "a/\u{1b}[2J'; touch pwned; '";
+    let image = publish(&reg, json!({}), &[E::File(name, key.as_bytes())]);
+    let d = Daemon::start(&reg);
+    d.apply("n.toml", &ns("maison", &reg.registry(), None));
+    for o in [
+        harden(&d, &image, &[]).0,
+        d.apply("s.toml", &service("maison", &image, &[])),
+    ] {
+        let t = out(&o);
+        assert!(t.contains("R0810") && t.contains("touch pwned"), "{t}");
+        assert!(!t.contains('\u{1b}'), "{t:?}");
+        assert!(
+            !t.contains("--exception") && !t.contains("exceptions ="),
+            "{t}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harden_exceptions_are_audited() {
+    let reg = TestRegistry::start().await;
+    let key = private_key();
+    let image = publish(&reg, json!({}), &[E::File("srv/clef.pem", key.as_bytes())]);
+    let d = Daemon::start(&reg);
+    d.apply("n.toml", &ns("maison", &reg.registry(), None));
+    let (o, _) = harden(&d, &image, &["--exception", "P10:/srv/clef.pem"]);
+    assert!(o.status.success(), "{}", out(&o));
+    let t = out(&d.run(&["audit", "list"]));
+    assert!(t.contains("P10:/srv/clef.pem"), "{t}");
+}

@@ -354,3 +354,10 @@ async fn var_tmp_is_like_tmp() {
     let v = verdict(Rule::P3, user("1"), &[&l]).await;
     assert_eq!(subjects(&v), ["/var/tmp/x"]);
 }
+
+#[tokio::test]
+async fn open_file_with_an_unreadable_name_is_seen() {
+    let v = verdict(Rule::P3, user("1"), &[&[E::Latin(b"srv/caf\xe9")]]).await;
+    assert_eq!(v.status, Status::Manque);
+    assert_eq!(subjects(&v), ["/srv/caf\u{FFFD}"]);
+}

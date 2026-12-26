@@ -220,6 +220,12 @@ pub enum E<'a> {
     DirMode(&'a str, u32),
     /// Fichier au propriétaire donné.
     Owned(&'a str, u32, &'a [u8]),
+    /// Dossier au propriétaire donné (0700).
+    OwnedDir(&'a str, u32),
+    /// Tube nommé, ignoré à l'extraction.
+    Fifo(&'a str),
+    /// Fichier ouvert à tous, au nom qui n'est pas de l'UTF-8.
+    Latin(&'a [u8]),
     /// Fichier portant des capacités (`security.capability`).
     Caps(&'a str, &'a [u8]),
     /// Lien physique.
@@ -277,6 +283,28 @@ pub fn layer(entries: &[E]) -> Vec<u8> {
                 h.set_gid(u64::from(*uid));
                 h.set_size(data.len() as u64);
                 b.append_data(&mut h, p, *data).unwrap();
+            }
+            E::OwnedDir(p, uid) => {
+                h.set_entry_type(tar::EntryType::Directory);
+                h.set_mode(0o700);
+                h.set_uid(u64::from(*uid));
+                h.set_gid(u64::from(*uid));
+                h.set_size(0);
+                b.append_data(&mut h, p, std::io::empty()).unwrap();
+            }
+            E::Fifo(p) => {
+                h.set_entry_type(tar::EntryType::Fifo);
+                h.set_mode(0o600);
+                h.set_size(0);
+                b.append_data(&mut h, p, std::io::empty()).unwrap();
+            }
+            E::Latin(p) => {
+                use std::os::unix::ffi::OsStrExt;
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_mode(0o666);
+                h.set_size(0);
+                let name = std::ffi::OsStr::from_bytes(p);
+                b.append_data(&mut h, name, std::io::empty()).unwrap();
             }
             E::Caps(p, data) => {
                 b.append_pax_extensions([(
