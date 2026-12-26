@@ -96,8 +96,8 @@ Les services s'arrêtent à l'étape 3 et reviennent un par un à l'étape 5.
 
 4. **Installez Ruche** : étapes 1 et 2 ci-dessus.
 
-5. **Recréez les services** en partant de `examples/maison`, un namespace à la
-   fois, puis rechargez les données.
+5. **Recréez les services**, un projet à la fois, puis rechargez les données :
+   [Passer de Kubernetes à Ruche](../../docs/guide-depuis-kubernetes.md).
 
 ## À côté d'un Kubernetes
 

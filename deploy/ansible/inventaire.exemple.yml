@@ -23,3 +23,7 @@ ruche:
 
     # Facultatif : binaire déjà compilé. Sinon il est compilé sur ce poste.
     # ruche_binaire: /chemin/vers/ruche
+
+    # Facultatif : registre d'images installé sur le serveur, pour vos images
+    # privées (docs/guide-depuis-kubernetes.md).
+    # ruche_miroirs: ["images.interne=http://127.0.0.1:5000"]
