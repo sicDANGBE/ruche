@@ -49,6 +49,22 @@ fn spec_unreadable_by_other_user(data: &Path, id: &str) {
     assert!(!out.status.success(), "uid 1500 lit {}", spec.display());
 }
 
+/// Le pare-feu du démon ferme l'instance aux comptes ordinaires de la VM.
+fn instance_unreachable_by_other_user(addr: Ipv4Addr) {
+    let open = |uid: u32| {
+        Command::new("timeout")
+            .args(["3", "bash", "-c"])
+            .arg(format!("exec 3<>/dev/tcp/{addr}/8080"))
+            .uid(uid)
+            .gid(uid)
+            .status()
+            .unwrap()
+            .code()
+    };
+    assert_eq!(open(0), Some(0), "root joint {addr}");
+    assert_eq!(open(1500), Some(124), "uid 1500 : attente sans réponse");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
 async fn server_runs_service_end_to_end() {
@@ -144,6 +160,7 @@ async fn server_runs_service_end_to_end() {
     {
         assert!(o.status.success(), "table nft absente");
     }
+    instance_unreachable_by_other_user(addr);
 
     // Redémarrage du démon : le conteneur continue, il est repris tel quel.
     d.stop();

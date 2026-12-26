@@ -62,7 +62,8 @@ une `porte` ne répond pas en HTTPS.
 Relancez `ansible-playbook installer.yml`. Si le binaire ou un réglage change,
 Ruche redémarre **verrouillé** : ses conteneurs continuent, mais ses sites ne
 répondent plus en HTTPS jusqu'à `ruche unlock`. Il en va de même après un
-redémarrage du serveur. Gardez 2 parts à portée de main.
+redémarrage du serveur. Gardez 2 parts à portée de main. Un nouveau pare-feu ne
+s'applique, lui aussi, qu'au déverrouillage.
 
 `ruche_taille` ne sert qu'à la création du fichier-disque.
 
@@ -97,7 +98,8 @@ Les services s'arrêtent à l'étape 3 et reviennent un par un à l'étape 5.
 4. **Installez Ruche** : étapes 1 et 2 ci-dessus.
 
 5. **Recréez les services** en partant de `examples/maison`, un namespace à la
-   fois, puis rechargez les données.
+   fois, puis rechargez les données. Depuis le serveur, seul `root` joint un
+   conteneur : `sudo psql -h <adresse> -U <rôle> -d <base> < export.sql`.
 
 ## À côté d'un Kubernetes
 

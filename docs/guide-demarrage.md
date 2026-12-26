@@ -171,6 +171,10 @@ le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
   change rien. Pour une valeur neuve : `ruche secret rotate <nom> -n <namespace>`,
   puis changez-la aussi dans la base qui l'utilise. Exception : changer son `usage`
   en tire une neuve, pour qu'un secret de service ne passe pas au débogage.
+- Depuis la machine elle-même, seul `root` joint l'adresse d'un conteneur. Un
+  autre compte attend sans réponse, même pour charger une base : lancez
+  `sudo psql -h <adresse> -U <rôle>`, et non `psql` ou `sudo -u postgres psql`. L'adresse est
+  dans `/var/lib/ruche/instances/<id>/net.json`.
 - Une sonde attend 2 s. Pour un service plus lent, écrivez `timeout = "10s"` dans
   `[probe]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.
