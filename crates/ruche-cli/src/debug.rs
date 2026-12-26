@@ -11,6 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 
+use clap_complete::ArgValueCandidates as Noms;
+
+use crate::complete;
 use crate::fail;
 use crate::mfa::{call, refused};
 
@@ -19,7 +22,12 @@ use crate::mfa::{call, refused};
 #[command(
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true,
-    arg_required_else_help = true
+    arg_required_else_help = true,
+    after_help = "Exemples :
+  ruche debug web -n maison/site                        terminal d'outils
+  ruche debug env web -n maison/site                    variables du service
+  ruche debug web -n maison/site --capture -o web.pcap  trafic réseau
+  ruche debug web -n maison/site --copie                strace et gdb sur une copie"
 )]
 pub struct DebugCommand {
     /// Action sans session.
@@ -34,9 +42,10 @@ pub struct DebugCommand {
 #[derive(Debug, clap::Args)]
 pub struct Target {
     /// Service.
+    #[arg(add = Noms::new(complete::services))]
     pub service: String,
     /// Namespace.
-    #[arg(short = 'n', long)]
+    #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
     pub namespace: String,
 }
 
@@ -64,9 +73,10 @@ pub enum DebugAction {
         #[command(flatten)]
         target: Target,
         /// Signal.
+        #[arg(value_name = "SIGNAL", add = Noms::new(|| vec!["QUIT".into()]))]
         signal: String,
         /// Instance visée (la première en marche par défaut).
-        #[arg(long)]
+        #[arg(long, add = Noms::new(complete::instances))]
         instance: Option<String>,
     },
 }
@@ -75,28 +85,29 @@ pub enum DebugAction {
 #[derive(Debug, clap::Args)]
 pub struct DebugArgs {
     /// Service.
+    #[arg(add = Noms::new(complete::services))]
     pub service: String,
     /// Namespace.
-    #[arg(short = 'n', long)]
+    #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
     pub namespace: String,
     /// Image d'outils épinglée, à la place de celle de la policy. Répétable :
     /// la première passe par-dessus les suivantes.
     #[arg(long = "outils", value_name = "IMAGE")]
     pub outils: Vec<String>,
     /// Durée de vie (30m par défaut, 4h au plus).
-    #[arg(long)]
+    #[arg(long, value_name = "DURÉE")]
     pub ttl: Option<String>,
     /// Instance visée (la première en marche par défaut).
-    #[arg(long)]
+    #[arg(long, add = Noms::new(complete::instances))]
     pub instance: Option<String>,
     /// Variable de la session, `NOM=valeur`. Répétable.
     #[arg(long = "env", value_name = "NOM=VALEUR", value_parser = variable)]
     pub env: Vec<(String, String)>,
     /// Secret de débogage (`usage = "debug"`), monté dans `/run/secrets`. Répétable.
-    #[arg(long = "secret", value_name = "NOM")]
+    #[arg(long = "secret", value_name = "NOM", add = Noms::new(complete::secrets))]
     pub secrets: Vec<String>,
     /// Réseau : celui de l'instance, ou un jumeau (autre adresse, mêmes règles).
-    #[arg(long, value_enum, default_value_t = Reseau::Partage)]
+    #[arg(long, value_enum, value_name = "RÉSEAU", default_value_t = Reseau::Partage)]
     pub net: Reseau,
     /// Ouvre au seul réseau jumeau la sortie vers les dépôts de paquets de la policy.
     #[arg(long)]
@@ -300,7 +311,7 @@ fn print_sessions(v: &Value) {
 }
 
 /// Sans séquence de contrôle : ces textes viennent de l'application.
-fn printable(s: &str) -> String {
+pub(crate) fn printable(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { '·' } else { c })
         .collect()

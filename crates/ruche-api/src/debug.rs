@@ -370,7 +370,7 @@ pub(crate) async fn refused(
         ctx.audit.commit(e).await
     };
     if let Err(e) = done {
-        eprintln!("ruche : {e} ({action} {target}, {})", id.name);
+        ruche_journal::error!("{e} ({action} {target}, {})", id.name);
     }
 }
 

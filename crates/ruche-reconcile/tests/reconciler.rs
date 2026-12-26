@@ -511,3 +511,77 @@ async fn secret_files_reach_the_driver_and_rotation_replaces() {
     r.tick(&specs, s(3)).await;
     assert_eq!(f.running().len(), 2, "nouvelle valeur, nouvelle instance");
 }
+
+fn web() -> (NamespacePath, Name) {
+    ("equipe".parse().unwrap(), "web".parse().unwrap())
+}
+
+/// Sans volume, l'ancienne instance sert jusqu'à ce que la nouvelle soit prête.
+#[tokio::test]
+async fn restart_overlaps_stateless_and_stops_stateful_first() {
+    for (spec, overlap) in [(svc("web", "a"), true), (stateful("web", "a"), false)] {
+        let (f, v) = (Fake::default(), Vault::default());
+        let mut r = new(&f, &v);
+        let specs = [spec];
+        r.tick(&specs, s(0)).await;
+        r.tick(&specs, s(1)).await;
+        let old = f.running();
+        assert_eq!(old.len(), 1);
+        let (ns, name) = web();
+        r.restart(&ns, &name);
+        r.tick(&specs, s(2)).await;
+        assert_eq!(f.running().contains(&old[0]), overlap, "{:?}", f.running());
+        for t in 3..8 {
+            r.tick(&specs, s(t)).await;
+            assert!(f.running().len() <= if overlap { 2 } else { 1 });
+        }
+        let now = f.running();
+        assert_eq!(now.len(), 1);
+        assert_ne!(now, old, "instance neuve");
+        assert_eq!(r.status()["equipe/web"].ready, now);
+        assert_eq!(r.status()["equipe/web"].message, None);
+    }
+}
+
+/// Une relance ratée garde l'ancienne instance ; si celle-ci meurt à son tour,
+/// le service est relancé au lieu de rester à l'arrêt.
+#[tokio::test]
+async fn failed_restart_keeps_the_old_instance_then_recovers() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [svc("web", "a")];
+    r.tick(&specs, s(0)).await;
+    r.tick(&specs, s(1)).await;
+    let old = f.running();
+    let (ns, name) = web();
+    r.restart(&ns, &name);
+    r.tick(&specs, s(2)).await;
+    let new_id = f.running().into_iter().find(|i| *i != old[0]).unwrap();
+    f.w().unhealthy.insert(new_id);
+    for t in 0..20 {
+        r.tick(&specs, s(100 + t)).await;
+    }
+    assert_eq!(f.running(), old, "l'ancienne sert toujours");
+    f.w().unhealthy.clear();
+    f.crash(&old[0]);
+    for t in 0..20 {
+        r.tick(&specs, s(1000 + t)).await;
+    }
+    assert_eq!(f.running().len(), 1, "service relancé");
+    assert_eq!(r.status()["equipe/web"].ready.len(), 1);
+}
+
+/// L'état publié dit où en est chaque instance.
+#[tokio::test]
+async fn status_lists_instances() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [svc("web", "a")];
+    f.w().unhealthy.insert("web".into());
+    r.tick(&specs, s(0)).await;
+    r.tick(&specs, s(1)).await;
+    let st = &r.status()["equipe/web"];
+    assert!(st.ready.is_empty());
+    let states: Vec<_> = st.instances.values().copied().collect();
+    assert_eq!(states, [ruche_reconcile::InstanceState::Starting]);
+}

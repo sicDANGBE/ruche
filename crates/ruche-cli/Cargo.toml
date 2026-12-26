@@ -8,10 +8,12 @@ publish.workspace = true
 
 [dependencies]
 ruche-core.workspace = true
+ruche-journal.workspace = true
 ruche-config.workspace = true
 ruche-api.workspace = true
 ruche-audit.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 nix = { workspace = true, features = ["term"] }
 rustix = { workspace = true, features = ["termios"] }
