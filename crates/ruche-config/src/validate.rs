@@ -6,7 +6,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use ruche_core::{Name, NamespacePath, PLATFORM};
+use ruche_core::{Memory, Name, NamespacePath, PLATFORM};
 use toml_edit::{Item, TableLike};
 
 use crate::diag::{Diagnostic, SourceMap};
@@ -716,19 +716,7 @@ fn service_obj(
 
     let secret_files = secret_files(cx, r);
 
-    let mut tmpfs = Vec::new();
-    for p in cx.str_list(root, "tmpfs").unwrap_or_default() {
-        if tmpfs_path(&p) {
-            tmpfs.push(p);
-        } else {
-            let span = Cx::item_span(root, "tmpfs");
-            cx.err("R0212", format!("chemin tmpfs `{p}` invalide"), span)
-                .help = Some(
-                "utilisez un chemin absolu dans le conteneur, sans `..`, par exemple `/var/cache/nginx`"
-                    .into(),
-            );
-        }
-    }
+    let (tmpfs, tmpfs_sizes) = tmpfs(cx, root, resources.as_ref().map(|r| r.memory));
 
     let mut volumes = BTreeMap::new();
     if let Some(s) = cx.section(r, "volumes") {
@@ -781,6 +769,7 @@ fn service_obj(
         env,
         volumes,
         tmpfs,
+        tmpfs_sizes,
         ports,
         export,
         secret_files,
@@ -788,6 +777,65 @@ fn service_obj(
         image_exceptions: exceptions,
     }))
 }
+
+/// `tmpfs = ["/chemin", { path = "/chemin", size = "256Mi" }]`. Une taille
+/// au-delà de la mémoire du service ne servirait à rien : le noyau tuerait
+/// l'application avant qu'elle soit atteinte.
+fn tmpfs(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    memory: Option<Memory>,
+) -> (Vec<String>, BTreeMap<String, Memory>) {
+    let (mut paths, mut sizes) = (Vec::new(), BTreeMap::new());
+    let Some(item) = root.t.get("tmpfs") else {
+        return (paths, sizes);
+    };
+    let Some(list) = item.as_array() else {
+        cx.wrong_type(root, "tmpfs", TMPFS_FORM);
+        return (paths, sizes);
+    };
+    for v in list {
+        let span = v.span().unwrap_or(0..0);
+        let (path, size) = if let Some(p) = v.as_str() {
+            (Some(p.to_owned()), None)
+        } else if let Some(t) = v.as_inline_table() {
+            let sub = Sec {
+                t,
+                label: "tmpfs".into(),
+                span: span.clone(),
+            };
+            cx.unknown_keys(&sub, &["path", "size"]);
+            let path = cx.req_str(&sub, "path", "path = \"/var/cache/nginx\"");
+            let size: Option<Memory> = cx.parsed(&sub, "size", "size = \"256Mi\"", false);
+            (path, size)
+        } else {
+            cx.wrong_type(root, "tmpfs", TMPFS_FORM);
+            continue;
+        };
+        let Some(path) = path else { continue };
+        if !tmpfs_path(&path) {
+            cx.err("R0212", format!("chemin tmpfs `{path}` invalide"), span)
+                .help = Some(
+                "utilisez un chemin absolu dans le conteneur, sans `..`, par exemple `/var/cache/nginx`"
+                    .into(),
+            );
+            continue;
+        }
+        if let Some(size) = size {
+            if memory.is_some_and(|m| size > m) {
+                let msg = format!("le tmpfs `{path}` est plus grand que la mémoire du service");
+                cx.err("R0213", msg, span).help = Some(
+                    "un tmpfs compte dans `memory` : augmentez-la, ou utilisez un volume".into(),
+                );
+            }
+            sizes.insert(path.clone(), size);
+        }
+        paths.push(path);
+    }
+    (paths, sizes)
+}
+
+const TMPFS_FORM: &str = "une liste de chemins ou de `{ path = \"/chemin\", size = \"256Mi\" }`";
 
 /// Section `[secrets]` : `nom = "/run/secrets/fichier"`.
 fn secret_files(cx: &mut Cx<'_>, root: &dyn TableLike) -> BTreeMap<Name, String> {

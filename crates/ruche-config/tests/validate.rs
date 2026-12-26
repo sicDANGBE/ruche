@@ -273,6 +273,34 @@ fn tmpfs_path_must_be_absolute_and_not_root() {
     }
 }
 
+#[test]
+fn tmpfs_size_is_read_and_fits_the_service_memory() {
+    let l = load_str(&service_top(
+        "tmpfs = [\"/a\", { path = \"/b\", size = \"50Mi\" }, { path = \"/c\" }]",
+    ))
+    .unwrap();
+    let Object::Service(s) = &l.object else {
+        panic!()
+    };
+    assert_eq!(s.tmpfs, ["/a", "/b", "/c"]);
+    let sizes: Vec<_> = s
+        .tmpfs_sizes
+        .iter()
+        .map(|(p, m)| (p.as_str(), m.0))
+        .collect();
+    assert_eq!(sizes, [("/b", 50 << 20)]);
+    for (bad, code) in [
+        ("{ path = \"/b\", size = \"1Ti\" }", "R0213"),
+        ("{ path = \"b\", size = \"1Mi\" }", "R0212"),
+        ("{ size = \"1Mi\" }", "R0106"),
+        ("{ path = \"/b\", taille = \"1Mi\" }", "R0104"),
+        ("3", "R0107"),
+    ] {
+        let d = load_str(&service_top(&format!("tmpfs = [{bad}]"))).unwrap_err();
+        assert_eq!(codes(&d), [code], "{bad}");
+    }
+}
+
 const SECRETS: &str = "\n[secrets]\ndb-url = \"/run/secrets/db\"\n";
 
 #[test]

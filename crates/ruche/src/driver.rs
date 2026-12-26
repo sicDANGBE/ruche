@@ -823,7 +823,7 @@ impl RuntimeDriver {
             }
         }
         for t in &tmpfs {
-            ruche_runtime::spec::add_tmpfs(&mut cs, t);
+            ruche_runtime::spec::add_tmpfs(&mut cs, t, spec.tmpfs_sizes.get(t).map(|m| m.0));
         }
         for f in ["resolv.conf", "hosts", "hostname"] {
             cs.mounts.push(BindMount {

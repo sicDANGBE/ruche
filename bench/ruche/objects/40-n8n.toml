@@ -3,8 +3,8 @@ kind = "service"
 name = "n8n"
 namespace = "bench/app"
 ports = [5678]
-# Racine en lecture seule : n8n écrit son cache sous ~/.cache.
-tmpfs = ["/home/node/.cache"]
+# Racine en lecture seule : n8n écrit environ 75 Mo sous ~/.cache.
+tmpfs = [{ path = "/home/node/.cache", size = "128Mi" }]
 
 [image]
 ref = "@N8N@"

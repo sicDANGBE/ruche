@@ -178,6 +178,9 @@ pub fn config_hash(
     if spec.trace {
         v["trace"] = serde_json::json!(true);
     }
+    if !spec.tmpfs_sizes.is_empty() {
+        v["tmpfs"] = serde_json::json!([spec.tmpfs, spec.tmpfs_sizes]);
+    }
     blake3::hash(v.to_string().as_bytes()).to_hex()[..8].to_string()
 }
 

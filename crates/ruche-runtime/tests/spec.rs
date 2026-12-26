@@ -223,7 +223,7 @@ fn duplicate_layers_keep_topmost() {
 fn add_tmpfs_is_bounded_and_writable() {
     let r = rootfs();
     let (mut s, _) = build_spec(&config(&image()), r.path(), range(), None).unwrap();
-    ruche_runtime::spec::add_tmpfs(&mut s, "/var/cache/nginx");
+    ruche_runtime::spec::add_tmpfs(&mut s, "/var/cache/nginx", None);
     let t = s
         .tmpfs
         .iter()
@@ -231,6 +231,11 @@ fn add_tmpfs_is_bounded_and_writable() {
         .unwrap();
     assert_eq!(t.size, 64 * 1024 * 1024);
     assert!(s.writable_paths.iter().any(|p| p == "/var/cache/nginx"));
+    // Une taille choisie remplace celle par défaut, `/tmp` compris.
+    ruche_runtime::spec::add_tmpfs(&mut s, "/tmp", Some(200 << 20));
+    let tmp: Vec<_> = s.tmpfs.iter().filter(|t| t.target == "/tmp").collect();
+    assert_eq!(tmp.len(), 1);
+    assert_eq!(tmp[0].size, 200 << 20);
 }
 
 #[test]

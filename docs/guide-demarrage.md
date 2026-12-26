@@ -160,7 +160,9 @@ le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
   namespace du jalon 1 garde le niveau `compat`, sans contrôle, tant que vous
   n'écrivez pas `niveau = "durci"` : voir le [guide des images](guide-images.md).
 - La racine des conteneurs est en lecture seule : une image qui écrit hors de
-  ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`.
+  ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`. Chacun
+  tient 64 Mio ; pour plus, `tmpfs = [{ path = "/chemin", size = "256Mi" }]`, qui vaut
+  aussi pour `/tmp` et `/run`. Ce qui y est écrit compte dans `memory`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.
 
 ## 8. Donner accès à d'autres personnes

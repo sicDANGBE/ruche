@@ -138,6 +138,7 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         env: BTreeMap::new(),
         volumes: BTreeMap::new(),
         tmpfs: vec![],
+        tmpfs_sizes: BTreeMap::new(),
         ports: vec![80],
         export: false,
         secret_files: BTreeMap::new(),
@@ -484,6 +485,19 @@ fn trace_change_replaces_instance() {
     let before = ruche_reconcile::config_hash(&s, &[], &[]);
     s.trace = true;
     assert_ne!(ruche_reconcile::config_hash(&s, &[], &[]), before);
+}
+
+/// Un tmpfs trop petit fait échouer l'application : l'agrandir doit la relancer.
+#[test]
+fn tmpfs_size_change_replaces_instance() {
+    let mut s = svc("web", "aa");
+    s.tmpfs = vec!["/cache".into()];
+    let mut seen = vec![ruche_reconcile::config_hash(&s, &[], &[])];
+    for mib in [128, 256] {
+        s.tmpfs_sizes.insert("/cache".into(), Memory(mib * MIB));
+        seen.push(ruche_reconcile::config_hash(&s, &[], &[]));
+    }
+    assert!(seen[0] != seen[1] && seen[1] != seen[2], "{seen:?}");
 }
 
 #[tokio::test]
