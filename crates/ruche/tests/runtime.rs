@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use ruche_core::{Cpu, Memory};
 use ruche_image::ImageConfig;
-use ruche_runtime::spec::{Confidentiel, ContainerConfig, ContainerSpec, UidRange, build_spec};
+use ruche_runtime::spec::{
+    Confidentiel, ContainerConfig, ContainerSpec, FichierSecret, UidRange, build_spec,
+};
 use ruche_runtime::{InstanceStatus, Runtime};
 
 const MIB: u64 = 1024 * 1024;
@@ -64,6 +66,7 @@ impl Env {
             hostname: id.into(),
             image: &image,
             env: vec![],
+            files: vec![],
             cpu: Cpu(500),
             memory: Memory(128 * MIB),
             volumes: vec![],
@@ -333,6 +336,7 @@ async fn image_layers_idmapped_and_shared() {
         hostname: "idmap".into(),
         image: &image,
         env: vec![],
+        files: vec![],
         cpu: Cpu(500),
         memory: Memory(128 * MIB),
         volumes: vec![],
@@ -439,6 +443,7 @@ async fn container_writes_its_encrypted_volume() {
         hostname: "vol".into(),
         image: &image,
         env: vec![],
+        files: vec![],
         cpu: Cpu(500),
         memory: Memory(128 * MIB),
         volumes: vec![VolumeMount {
@@ -473,6 +478,7 @@ async fn payload_can_reopen_its_output() {
         hostname: "reopen".into(),
         image: &image,
         env: vec![],
+        files: vec![],
         cpu: Cpu(500),
         memory: Memory(128 * MIB),
         volumes: vec![],
@@ -506,4 +512,62 @@ async fn exited_init_is_reaped() {
         stat.is_empty() || !stat.contains(") Z "),
         "init {pid} encore zombie : {stat}"
     );
+}
+
+fn secret_file() -> Confidentiel {
+    Confidentiel {
+        fichiers: vec![FichierSecret {
+            chemin: "/run/secrets/db".into(),
+            contenu: b"jeton-42".to_vec(),
+        }],
+        env: vec![],
+    }
+}
+
+/// Lisible par le seul utilisateur de l'application, et non modifiable.
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn secret_file_mode_0400_owned_by_user() {
+    assert!(it());
+    let e = env();
+    for uid in [0, 1000] {
+        for (i, (args, want)) in [
+            (["secret", "/run/secrets/db", "jeton-42"], 0),
+            (["write", "/run/secrets/db", ""], 30),
+            (["write", "/run/secrets/autre", ""], 30),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("sec-{uid}-{i}");
+            let args: Vec<&str> = args.into_iter().filter(|a| !a.is_empty()).collect();
+            let mut spec = e.spec(&id, &args);
+            (spec.uid, spec.gid) = (uid, uid);
+            e.rt.create(&spec, secret_file()).await.unwrap();
+            assert_eq!(e.wait_exit(&id).await, Some(want), "uid {uid}, {args:?}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn secret_file_absent_from_host_view() {
+    assert!(it());
+    let e = env();
+    let spec = e.spec("sec-host", &["sleep", "5"]);
+    e.rt.create(&spec, secret_file()).await.unwrap();
+    assert!(!e.rootfs.path().join("run/secrets").exists());
+    let json =
+        std::fs::read_to_string(e.rt.log_path("sec-host").with_file_name("spec.json")).unwrap();
+    assert!(!json.contains("jeton-42"));
+    e.rt.stop("sec-host", Duration::from_secs(2)).await.unwrap();
+}
+
+/// Un vidage mémoire écrirait les secrets sur le disque de l'hôte.
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn core_dump_limit_is_zero() {
+    assert!(it());
+    let e = env();
+    assert_eq!(e.run("core", &e.spec("core", &["core"])).await, Some(0));
 }

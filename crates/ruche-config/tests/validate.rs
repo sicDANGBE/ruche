@@ -43,7 +43,9 @@ fn fixtures_load() {
         "policy.toml",
     ] {
         let l = load(Path::new(f), &fixture(f)).unwrap_or_else(|d| panic!("{f}: {d:#?}"));
-        assert!(l.warnings.is_empty(), "{f}: {:#?}", l.warnings);
+        // Les exemples du jalon 1 passent des secrets par l'environnement.
+        let autres: Vec<_> = l.warnings.iter().filter(|w| w.code != "W0202").collect();
+        assert!(autres.is_empty(), "{f}: {autres:#?}");
     }
 }
 
@@ -268,5 +270,219 @@ fn tmpfs_path_must_be_absolute_and_not_root() {
     for bad in ["\"cache\"", "\"/\"", "\"/a/../b\""] {
         let d = load_str(&service_top(&format!("tmpfs = [{bad}]"))).unwrap_err();
         assert_eq!(codes(&d), vec!["R0212"], "{bad}");
+    }
+}
+
+const SECRETS: &str = "\n[secrets]\ndb-url = \"/run/secrets/db\"\n";
+
+#[test]
+fn secret_files_and_trace_are_read() {
+    let l = load_str(&service(&format!("{PROBE}{SECRETS}"))).unwrap();
+    assert!(l.warnings.is_empty(), "{:?}", l.warnings);
+    let Object::Service(s) = &l.object else {
+        panic!()
+    };
+    assert_eq!(
+        s.secret_files[&"db-url".parse().unwrap()],
+        "/run/secrets/db"
+    );
+    assert!(!s.trace, "refusé par défaut");
+    for (v, want) in [("autorise", true), ("refuse", false)] {
+        let src = service(PROBE).replace("[image]", &format!("trace = \"{v}\"\n[image]"));
+        let Object::Service(s) = load_str(&src).unwrap().object else {
+            panic!()
+        };
+        assert_eq!(s.trace, want);
+    }
+    let src = service(PROBE).replace("[image]", "trace = \"oui\"\n[image]");
+    assert_eq!(codes(&load_str(&src).unwrap_err()), ["R0206"]);
+}
+
+#[test]
+fn secret_file_must_live_under_run_secrets() {
+    for p in [
+        "/etc/db",
+        "/run/secrets/../x",
+        "/run/secrets",
+        "/run/secrets/",
+        "/run/secrets/.",
+        "/run/secrets/a/b",
+        "/run/secrets//a",
+        "run/secrets/a",
+        "/run/secrets/a\\u0000b",
+    ] {
+        let src = service(&format!("{PROBE}\n[secrets]\ndb = \"{p}\"\n"));
+        let d = load_str(&src).unwrap_err();
+        assert_eq!(codes(&d), ["R0204"], "{p}");
+        assert!(d[0].help.as_deref().unwrap().contains("/run/secrets/db"));
+    }
+    let twice = service(&format!(
+        "{PROBE}\n[secrets]\na = \"/run/secrets/x\"\nb = \"/run/secrets/x\"\n"
+    ));
+    assert_eq!(codes(&load_str(&twice).unwrap_err()), ["R0204"]);
+}
+
+#[test]
+fn secret_in_env_suggests_file() {
+    let src = service(&format!(
+        "{PROBE}\n[env]\nDB_PASSWORD = {{ secret = \"pg\" }}\n"
+    ));
+    let l = load_str(&src).unwrap();
+    assert_eq!(codes(&l.warnings), ["W0202"]);
+    let help = l.warnings[0].help.as_deref().unwrap();
+    assert!(help.contains("[secrets]"), "{help}");
+    assert!(help.contains("pg = \"/run/secrets/pg\""), "{help}");
+}
+
+fn secret(extra: &str) -> String {
+    format!("api = \"ruche/v1\"\nkind = \"secret\"\nname = \"s\"\nnamespace = \"a/b\"\n{extra}")
+}
+
+#[test]
+fn debug_secret_names_what_it_replaces() {
+    let src = secret("generer = 32\nusage = \"debug\"\nremplace = \"db-url\"\n");
+    let Object::Secret(s) = load_str(&src).unwrap().object else {
+        panic!()
+    };
+    assert_eq!(s.usage, ruche_config::Usage::Debug);
+    assert_eq!(s.replaces.unwrap().as_str(), "db-url");
+
+    let d = load_str(&secret("generer = 32\nremplace = \"db-url\"\n")).unwrap_err();
+    assert_eq!(codes(&d), ["R0241"], "sans `usage = debug`");
+    let d = load_str(&secret("generer = 32\nusage = \"tout\"\n")).unwrap_err();
+    assert_eq!(codes(&d), ["R0241"]);
+}
+
+/// Sinon il suffirait de passer un secret de service en `debug` pour le
+/// recevoir dans une session de débogage.
+#[test]
+fn usage_change_needs_new_value() {
+    let d = load_str(&secret("usage = \"debug\"\n")).unwrap_err();
+    assert_eq!(codes(&d), ["R0240"]);
+}
+
+#[test]
+fn path_to_a_secret_file_is_not_a_plain_secret() {
+    let src = |v: &str| service(&format!("{PROBE}\n[env]\nDB_PASSWORD_FILE = \"{v}\"\n"));
+    let l = load_str(&src("/run/secrets/pg")).unwrap();
+    assert!(l.warnings.is_empty(), "{:?}", l.warnings);
+    let l = load_str(&src("hunter2")).unwrap();
+    assert_eq!(codes(&l.warnings), ["W0201"]);
+}
+
+fn doc(kind: &str, ns: &str, extra: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"{kind}\"\nname = \"alice\"\nnamespace = \"{ns}\"\n{extra}"
+    )
+}
+
+#[test]
+fn people_live_in_the_platform_and_are_not_root() {
+    let Object::Personne(p) = load_str(&doc("personne", "plateforme", "uid = 1001\n"))
+        .unwrap()
+        .object
+    else {
+        panic!()
+    };
+    assert_eq!((p.name.as_str(), p.uid), ("alice", 1001));
+    for (ns, uid) in [("a", "1001"), ("plateforme", "0")] {
+        let d = load_str(&doc("personne", ns, &format!("uid = {uid}\n"))).unwrap_err();
+        assert_eq!(codes(&d), ["R1102"], "{ns} {uid}");
+    }
+}
+
+#[test]
+fn rights_are_checked_against_their_scope() {
+    use ruche_config::RightName;
+    let droit = |ns: &str, l: &str| {
+        load_str(&doc(
+            "droit",
+            ns,
+            &format!("personne = \"alice\"\ndroits = {l}\n"),
+        ))
+    };
+    let Object::Droit(d) = droit("a/x", "[\"membre\", \"debug-tracer\"]")
+        .unwrap()
+        .object
+    else {
+        panic!()
+    };
+    assert_eq!(d.rights, [RightName::Membre, RightName::DebugTracer]);
+    assert_eq!((d.granted_by, d.granted_at), (None, None));
+    droit("plateforme", "[\"admin\", \"debug\"]").unwrap();
+    droit("a", "[\"admin\"]").unwrap();
+    for (ns, l) in [
+        ("a", "[]"),
+        ("a", "[\"root\"]"),
+        ("a/x", "[\"admin\"]"),
+        ("plateforme", "[\"membre\"]"),
+    ] {
+        assert_eq!(codes(&droit(ns, l).unwrap_err()), ["R1103"], "{ns} {l}");
+    }
+    // Le serveur seul dit qui a accordé un droit, et quand.
+    let d = load_str(&doc(
+        "droit",
+        "a",
+        "personne = \"alice\"\ndroits = [\"debug\"]\naccorde_par = \"bob\"\n",
+    ))
+    .unwrap_err();
+    assert_eq!(codes(&d), ["R0104"]);
+}
+
+#[test]
+fn policy_debug_section() {
+    let policy = |debug: &str| {
+        load_str(&format!(
+            "api = \"ruche/v1\"\nkind = \"policy\"\nname = \"socle\"\nnamespace = \"plateforme\"\n[debug]\n{debug}"
+        ))
+    };
+    let pin = format!("ghcr.io/moi/outils@sha256:{}", "0".repeat(64));
+    let l = policy(&format!(
+        "outils = \"{pin}\"\ndepots = [\"dl-cdn.alpinelinux.org\"]\n"
+    ))
+    .unwrap();
+    let Object::Policy(p) = &l.object else {
+        panic!()
+    };
+    assert_eq!(p.debug.tools.as_ref().unwrap().reference, pin);
+    assert_eq!(p.debug.trace_tools, None);
+    assert_eq!(p.debug.repositories, ["dl-cdn.alpinelinux.org"]);
+    for (bad, code) in [
+        ("outils = \"alpine:3\"\n", "R0210"),
+        ("depots = [\"https://x.org/\"]\n", "R0252"),
+        ("image = \"x\"\n", "R0104"),
+    ] {
+        let e = policy(bad).unwrap_err();
+        assert!(e.iter().any(|d| d.code == code), "{e:#?}");
+    }
+}
+
+#[test]
+fn namespace_trace_copy() {
+    let base =
+        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\n";
+    let ns = |more: &str| {
+        let l = load_str(&format!("{base}{more}"));
+        l.map(|l| match l.object {
+            Object::Namespace(n) => n,
+            _ => panic!(),
+        })
+    };
+    assert_eq!(ns("").unwrap().trace, None, "facultative");
+    let good = "[trace]\nurl = \"https://s3.exemple.net/seau/ruche\"\nregion = \"eu-west-3\"\nidentifiant = \"AKID\"\nsecret = \"s3-trace\"\n";
+    let t = ns(good).unwrap().trace.unwrap();
+    assert_eq!(t.url, "https://s3.exemple.net/seau/ruche");
+    assert_eq!((t.secret.as_str(), t.retention_days), ("s3-trace", 365));
+    for (from, to) in [
+        ("https://", "http://"),
+        ("/seau/ruche", ""),
+        ("/seau/ruche", "/seau/../autre"),
+        ("/seau/ruche", "/seau?x=1"),
+        ("s3.exemple.net", "moi@s3.exemple.net"),
+        ("eu-west-3", "eu west"),
+        ("[trace]\n", "[trace]\nretention_jours = 0\n"),
+    ] {
+        let d = ns(&good.replace(from, to)).unwrap_err();
+        assert_eq!(codes(&d), ["R0260"], "{to}");
     }
 }

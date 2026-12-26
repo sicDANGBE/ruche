@@ -2,12 +2,11 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use ruche_api::{ApiContext, serve};
-use ruche_audit::{AuditEntry, AuditLog, Outcome};
-use ruche_authz::{Identity, Role, RoleBinding};
+use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, TraceKeys, Trail, serve};
+use ruche_audit::{AuditEntry, Outcome};
 use ruche_secrets::MasterCheck;
 use ruche_state::{Options, StateNode};
 use tokio::signal::unix::{SignalKind, signal};
@@ -15,16 +14,6 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::keyring::{Keyring, PLATFORM, init_keys};
 
 const CHECK_FILE: &str = "master.check";
-
-fn audit(log: &mut AuditLog, actor: &str, action: &str, target: &str) {
-    let _ = log.append(AuditEntry {
-        at: SystemTime::now(),
-        actor: actor.into(),
-        action: action.into(),
-        target: target.into(),
-        outcome: Outcome::Ok,
-    });
-}
 
 /// Droits du dossier de données : traversable (0711) pour que les uid des
 /// conteneurs atteignent leur racine et leurs volumes, mais rien de listable ;
@@ -63,9 +52,23 @@ pub async fn init(data: &Path) -> Result<(), String> {
     check
         .save(&data.join(CHECK_FILE))
         .map_err(|e| e.to_string())?;
-    let mut log = AuditLog::open(&data.join("audit.log")).map_err(|e| e.to_string())?;
-    audit(&mut log, "uid:0", "init", PLATFORM);
-    state.shutdown().await;
+    let state = Arc::new(state);
+    let trail = FileTrail::open(&data.join("audit.log"), state.clone()).await?;
+    trail
+        .commit(AuditEntry {
+            at: SystemTime::now(),
+            actor: format!("uid:{}", nix::unistd::geteuid()),
+            action: "init".into(),
+            target: PLATFORM.into(),
+            outcome: Outcome::Ok,
+            details: None,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    drop(trail);
+    if let Ok(s) = Arc::try_unwrap(state) {
+        s.shutdown().await;
+    }
     harden(data)?;
     println!("✓ Ruche initialisé dans {}", data.display());
     println!();
@@ -98,28 +101,15 @@ pub struct ServerOptions {
     pub edge: crate::edge::EdgeOptions,
 }
 
-/// Identité d'un appelant de la socket locale. Sont administrateurs de la
-/// plateforme root et l'uid qui fait tourner le démon : la socket est en
-/// 0600 à son nom, seuls ces deux-là peuvent s'y connecter, et ils lisent
-/// déjà le dossier de données. En production le démon tourne en root.
-fn identity(uid: u32, own_uid: u32) -> Identity {
-    if uid == 0 || uid == own_uid {
-        Identity {
-            name: format!("uid:{uid}"),
-            roles: vec![RoleBinding {
-                role: Role::PlatformAdmin,
-                scope: PLATFORM.parse().expect("nom valide"),
-            }],
-        }
-    } else {
-        Identity {
-            name: format!("uid:{uid}"),
-            roles: vec![],
-        }
-    }
-}
+/// Groupe Unix dont les membres peuvent joindre l'API.
+const API_GROUP: &str = "ruche";
 
-fn bind_socket(path: &Path) -> Result<tokio::net::UnixListener, String> {
+/// Socket en 0600, ou en 0660 pour le groupe `gid` : l'API vérifie ensuite
+/// l'uid de chaque appelant.
+fn bind_socket(
+    path: &Path,
+    gid: Option<nix::unistd::Gid>,
+) -> Result<tokio::net::UnixListener, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{} : {e}", dir.display()))?;
     }
@@ -131,7 +121,14 @@ fn bind_socket(path: &Path) -> Result<tokio::net::UnixListener, String> {
     }
     let l =
         tokio::net::UnixListener::bind(path).map_err(|e| format!("{} : {e}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    let mode = match gid {
+        Some(g) => {
+            std::os::unix::fs::chown(path, None, Some(g.as_raw())).map_err(|e| e.to_string())?;
+            0o660
+        }
+        None => 0o600,
+    };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .map_err(|e| e.to_string())?;
     Ok(l)
 }
@@ -162,9 +159,7 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         .wait_applied(Duration::from_secs(30))
         .await
         .map_err(|e| e.to_string())?;
-    let audit_log = Arc::new(Mutex::new(
-        AuditLog::open(&o.data.join("audit.log")).map_err(|e| e.to_string())?,
-    ));
+    let trail = FileTrail::open(&o.data.join("audit.log"), state.clone()).await?;
     let keyring = Keyring::new(state.clone(), check);
 
     let mut subsystems = None;
@@ -172,14 +167,33 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         subsystems = Some(crate::node::start(&o, state.clone(), keyring.clone()).await?);
     }
 
-    let listener = bind_socket(&o.socket)?;
+    let listener = bind_socket(
+        &o.socket,
+        nix::unistd::Group::from_name(API_GROUP)
+            .ok()
+            .flatten()
+            .map(|g| g.gid),
+    )?;
     let ctx = ApiContext {
         state: state.clone(),
-        audit: audit_log.clone(),
+        audit: Arc::new(crate::trail::CopiedTrail::new(
+            trail.clone(),
+            state.clone(),
+            crate::keyring::SecretReader(keyring.clone()),
+        )),
+        mfa: Mfa::new(state.clone(), keyring.clone()),
+        keys: TraceKeys::new(state.clone(), keyring.clone()),
+        debugger: match &subsystems {
+            Some(n) => n.debugger.clone(),
+            None => Arc::new(NoDebugger),
+        },
+        sessions: Arc::default(),
+        refusals: Arc::default(),
         sealer: keyring.clone(),
         resolve: {
             let own = nix::unistd::geteuid().as_raw();
-            Arc::new(move |uid, _gid| identity(uid, own))
+            let state = state.clone();
+            Arc::new(move |uid, _gid| crate::people::identity(&state.read(), uid, own))
         },
         validate: Arc::new(crate::routes::check),
     };
@@ -198,7 +212,8 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
         s.stop().await;
     }
     let _ = std::fs::remove_file(&o.socket);
-    drop(keyring);
+    trail.checkpoint().await;
+    drop((keyring, trail));
     // Laisse les tâches relâcher l'état, puis le ferme proprement.
     let mut state = state;
     for _ in 0..200 {
@@ -217,19 +232,20 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
-    #[test]
-    fn root_and_daemon_owner_are_platform_admins_others_are_not() {
-        for (uid, own, admin) in [
-            (0, 0, true),
-            (0, 1001, true),
-            (1001, 1001, true),
-            (1002, 1001, false),
-            (1001, 0, false),
-        ] {
-            let id = identity(uid, own);
-            assert_eq!(id.name, format!("uid:{uid}"));
-            assert_eq!(!id.roles.is_empty(), admin, "uid {uid}, démon {own}");
+    #[tokio::test]
+    async fn socket_opens_to_the_group_only_if_it_exists() {
+        let d = tempfile::tempdir().unwrap();
+        for (gid, mode) in [(None, 0o600), (Some(nix::unistd::getegid()), 0o660)] {
+            let p = d.path().join("s.sock");
+            let l = bind_socket(&p, gid).unwrap();
+            let m = std::fs::metadata(&p).unwrap();
+            assert_eq!(m.mode() & 0o777, mode);
+            if let Some(g) = gid {
+                assert_eq!(m.gid(), g.as_raw());
+            }
+            drop(l);
         }
     }
 }

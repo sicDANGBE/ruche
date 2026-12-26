@@ -4,8 +4,10 @@
 //! `equipe/projet` (membres du projet).
 #![forbid(unsafe_code)]
 
-use ruche_config::{Kind, NamespaceSpec, ServiceSpec};
-use ruche_core::NamespacePath;
+use std::time::SystemTime;
+
+use ruche_config::{DroitSpec, Kind, NamespaceSpec, RightName, ServiceSpec};
+use ruche_core::{Name, NamespacePath};
 use serde::{Deserialize, Serialize};
 
 /// Rôle d'une identité.
@@ -15,7 +17,7 @@ pub enum Role {
     PlatformAdmin,
     /// Un namespace de niveau 2 et ses projets.
     ProjectAdmin,
-    /// Un projet.
+    /// Un projet, ou un niveau 2 et ses projets.
     Member,
 }
 
@@ -28,13 +30,41 @@ pub struct RoleBinding {
     pub scope: NamespacePath,
 }
 
-/// Identité humaine ou de service.
+/// Droit de débogage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Right {
+    /// Conteneur de débogage, sans accès aux secrets.
+    Debug,
+    /// Traçage de l'instance réelle, avec une clé.
+    DebugTracer,
+}
+
+/// Droit de débogage accordé, avec son origine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    /// Droit.
+    pub right: Right,
+    /// Namespace couvert, projets compris (`plateforme` : tous).
+    pub scope: NamespacePath,
+    /// Qui l'a accordé.
+    pub by: String,
+    /// Quand.
+    pub at: SystemTime,
+}
+
+/// Identité humaine ou de service.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     /// Nom affiché et inscrit à l'audit.
     pub name: String,
     /// Rôles.
     pub roles: Vec<RoleBinding>,
+    /// Personne déclarée, si l'appelant en est une.
+    pub person: Option<Name>,
+    /// Droits de débogage.
+    pub grants: Vec<Grant>,
+    /// Compte Unix d'où vient la demande.
+    pub uid: Option<u32>,
 }
 
 /// Action demandée.
@@ -83,7 +113,7 @@ fn grants(b: &RoleBinding, verb: Verb, kind: Kind, ns: &NamespacePath) -> bool {
             }
         }
         Role::Member => {
-            if b.scope.depth() != 2 || ns != &b.scope {
+            if b.scope.is_platform() || !ns.is_within(&b.scope) {
                 return false;
             }
             matches!(
@@ -117,6 +147,59 @@ pub fn authorize(id: &Identity, verb: Verb, kind: Kind, ns: &NamespacePath) -> D
                 Verb::ReadSecretValue => "lire la valeur de",
                 Verb::Export => "exporter",
             }
+        ))
+    }
+}
+
+/// Vrai si `id` administre `ns` (admin plateforme, ou admin du niveau 2 qui le contient).
+pub fn is_admin(id: &Identity, ns: &NamespacePath) -> bool {
+    id.roles.iter().any(|b| match b.role {
+        Role::PlatformAdmin => true,
+        Role::ProjectAdmin => {
+            b.scope.depth() == 1 && !b.scope.is_platform() && ns.is_within(&b.scope)
+        }
+        Role::Member => false,
+    })
+}
+
+/// Décide si `id` peut déboguer (`right`) dans `ns` ; renvoie le droit utilisé.
+/// L'admin plateforme peut ouvrir un conteneur de débogage, mais `debug-tracer`
+/// n'est jamais implicite, même pour root : il s'accorde à une personne.
+pub fn may_debug<'a>(
+    id: &'a Identity,
+    right: Right,
+    ns: &NamespacePath,
+) -> Result<Option<&'a Grant>, String> {
+    let grant = id.grants.iter().find(|g| {
+        (g.right == right || g.right == Right::DebugTracer)
+            && (g.scope.is_platform() || ns.is_within(&g.scope))
+    });
+    let platform_admin = id.roles.iter().any(|b| b.role == Role::PlatformAdmin);
+    if grant.is_some() || (right == Right::Debug && platform_admin) {
+        return Ok(grant);
+    }
+    let name = match right {
+        Right::Debug => "debug",
+        Right::DebugTracer => "debug-tracer",
+    };
+    Err(format!("{} n'a pas le droit `{name}` dans `{ns}`", id.name))
+}
+
+/// Décide si `id` peut accorder, modifier ou retirer le droit `d`. Le droit
+/// `admin` est réservé à l'admin plateforme, les autres à l'admin du namespace.
+pub fn may_grant(id: &Identity, d: &DroitSpec) -> Decision {
+    let platform_admin = id.roles.iter().any(|b| b.role == Role::PlatformAdmin);
+    let ok = if d.rights.contains(&RightName::Admin) {
+        platform_admin
+    } else {
+        is_admin(id, &d.namespace)
+    };
+    if ok {
+        Decision::Allow
+    } else {
+        Decision::Deny(format!(
+            "{} ne peut pas accorder ni retirer ces droits dans `{}`",
+            id.name, d.namespace
         ))
     }
 }

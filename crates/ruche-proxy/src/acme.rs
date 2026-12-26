@@ -21,7 +21,6 @@ use instant_acme::{
     HttpClient, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use rcgen::{CertificateParams, CustomExtension, KeyPair};
-use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
@@ -480,23 +479,7 @@ struct AcmeHttp(Client<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>>);
 
 impl AcmeHttp {
     fn new(extra: &[CertificateDer<'static>]) -> Result<Self, AcmeError> {
-        let mut roots = RootCertStore::empty();
-        for c in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(c);
-        }
-        for c in extra {
-            roots.add(c.clone()).map_err(proto)?;
-        }
-        if roots.is_empty() {
-            return Err(AcmeError::Protocol(
-                "aucune autorité de certification système : installez ca-certificates".into(),
-            ));
-        }
-        let tls = rustls::ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .map_err(proto)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls = crate::certs::client_tls(extra).map_err(AcmeError::Protocol)?;
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls)
             .https_only()

@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -9,16 +11,19 @@ use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use ruche_audit::{AuditEntry, AuditLog, Outcome};
-use ruche_authz::{Decision, Identity, Verb, authorize};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use ruche_audit::{AuditEntry, Outcome};
+use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{Kind, Object, ObjectKey, SecretSource, Severity, SourceMap, load};
 use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode};
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
 
-type Body = UnsyncBoxBody<Bytes, Infallible>;
+use crate::audit::{Trail, TrailError, unavailable};
+use crate::session::Mode;
+
+pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
 
 /// Ruche est verrouillée : la clé maître n'a pas été reconstituée.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +43,24 @@ pub trait Sealer: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Locked>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
+    /// Scelle une donnée sous une étiquette, avec la clé de `ns`.
+    fn seal_label(
+        &self,
+        _ns: &NamespacePath,
+        _label: &str,
+        _plain: &[u8],
+    ) -> Result<Vec<u8>, Locked> {
+        Err(Locked)
+    }
+    /// Ouvre une donnée scellée par [`Sealer::seal_label`] (même étiquette).
+    fn open_label(
+        &self,
+        _ns: &NamespacePath,
+        _label: &str,
+        _sealed: &[u8],
+    ) -> Result<Vec<u8>, Locked> {
+        Err(Locked)
+    }
     /// Déverrouille avec des parts de la clé maître (texte, une par ligne).
     fn unlock(&self, _shares: &[String]) -> Result<(), String> {
         Err("déverrouillage non pris en charge par ce serveur".into())
@@ -47,9 +70,86 @@ pub trait Sealer: Send + Sync {
 /// Associe (uid, gid) de l'appelant à une identité Ruche.
 pub type Resolver = Arc<dyn Fn(u32, u32) -> Identity + Send + Sync>;
 
+/// Identité de l'appelant, relue à chaque appel.
+pub(crate) type Who = Arc<dyn Fn() -> Identity + Send + Sync>;
+
+/// Taille maximale du corps d'une requête.
+const BODY_MAX: usize = 1 << 20;
+
 /// Contrôles qui dépendent de l'état (portes, envols) ; vide = accepté.
 pub type Validator =
     Arc<dyn Fn(&ruche_state::Store, &Object) -> Vec<ruche_config::Diagnostic> + Send + Sync>;
+
+/// Refus inscrits à l'audit : un par un jusqu'à un plafond, puis comptés.
+#[derive(Debug)]
+pub struct Refusals {
+    max: u32,
+    window: Duration,
+    /// Par compte : début de la fenêtre, inscrits, comptés.
+    seen: Mutex<BTreeMap<String, (Instant, u32, u64)>>,
+}
+
+impl Default for Refusals {
+    fn default() -> Self {
+        Refusals {
+            max: 20,
+            window: Duration::from_secs(60),
+            seen: Mutex::default(),
+        }
+    }
+}
+
+impl Refusals {
+    /// `max` refus par compte et par `window`.
+    pub fn new(max: u32, window: Duration) -> Arc<Self> {
+        Arc::new(Refusals {
+            max,
+            window,
+            seen: Mutex::default(),
+        })
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, (Instant, u32, u64)>> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Vrai si ce refus s'inscrit seul. Sinon il est compté, et le compte
+    /// s'inscrit à la fin de la fenêtre : rien ne se perd en silence.
+    pub(crate) fn admit(ctx: &ApiContext, actor: &str) -> bool {
+        let me = &ctx.refusals;
+        let mut seen = me.seen();
+        let e = seen
+            .entry(actor.to_owned())
+            .or_insert((Instant::now(), 0, 0));
+        if e.2 == 0 && e.0.elapsed() >= me.window {
+            *e = (Instant::now(), 0, 0);
+        }
+        if e.1 < me.max {
+            e.1 += 1;
+            return true;
+        }
+        e.2 += 1;
+        if e.2 == 1 {
+            let (ctx, actor, end) = (ctx.clone(), actor.to_owned(), e.0 + me.window);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(end.into()).await;
+                let omitted = ctx.refusals.seen().remove(&actor).map_or(0, |e| e.2);
+                let entry = AuditEntry {
+                    at: std::time::SystemTime::now(),
+                    actor,
+                    action: "refus-omis".into(),
+                    target: "plateforme".into(),
+                    outcome: Outcome::Refus,
+                    details: Some(json!({ "omis": omitted })),
+                };
+                if let Err(e) = ctx.audit.record(entry).await {
+                    eprintln!("ruche : {e} (refus-omis : {omitted})");
+                }
+            });
+        }
+        false
+    }
+}
 
 /// Ce dont l'API a besoin.
 #[derive(Clone)]
@@ -57,9 +157,19 @@ pub struct ApiContext {
     /// État.
     pub state: Arc<StateNode>,
     /// Journal d'audit.
-    pub audit: Arc<Mutex<AuditLog>>,
+    pub audit: Arc<dyn Trail>,
     /// Chiffrement des secrets.
     pub sealer: Arc<dyn Sealer>,
+    /// Seconds facteurs.
+    pub mfa: Arc<crate::mfa::Mfa>,
+    /// Clés de traçage.
+    pub keys: Arc<crate::debug::TraceKeys>,
+    /// Instances et sessions de débogage du nœud.
+    pub debugger: Arc<dyn crate::debug::Debugger>,
+    /// Sessions de débogage en cours.
+    pub sessions: Arc<crate::session::Sessions>,
+    /// Plafond des refus inscrits.
+    pub refusals: Arc<Refusals>,
     /// Identification des appelants.
     pub resolve: Resolver,
     /// Contrôles dépendant de l'état.
@@ -72,27 +182,130 @@ impl std::fmt::Debug for ApiContext {
     }
 }
 
+/// Connexions ouvertes en même temps, au plus, par compte et en tout.
+const PER_UID: u32 = 32;
+const TOTAL: u32 = 256;
+/// Temps laissé à un poste pour envoyer sa requête.
+const HEADERS: Duration = Duration::from_secs(10);
+/// Pause quand le système refuse une connexion (plus de descripteurs).
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// Réponse à une connexion de trop, sans même la lire.
+const FULL: &str = concat!(
+    "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n",
+    "connection: close\r\n\r\n",
+    r#"{"code":"R1025","erreur":"trop de connexions ouvertes à l'API","aide":"fermez-en, ou réessayez dans quelques secondes"}"#
+);
+
+async fn full(mut stream: tokio::net::UnixStream) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut b = [0u8; 1024];
+    let _ = stream.read(&mut b).await?;
+    stream.write_all(FULL.as_bytes()).await?;
+    stream.shutdown().await?;
+    while stream.read(&mut b).await? > 0 {}
+    Ok(())
+}
+
+/// Connexions en cours, par compte.
+#[derive(Default)]
+struct Seats(Mutex<BTreeMap<u32, u32>>);
+
+struct Seat {
+    seats: Arc<Seats>,
+    uid: u32,
+}
+
+impl Seats {
+    fn open(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, u32>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Le plafond commun ne s'applique pas à root : il doit pouvoir intervenir.
+    fn take(self: &Arc<Self>, uid: u32) -> Option<Seat> {
+        let mut open = self.open();
+        let total: u32 = open.values().sum();
+        let mine = open.entry(uid).or_default();
+        if *mine >= PER_UID || (uid != 0 && total >= TOTAL) {
+            return None;
+        }
+        *mine += 1;
+        Some(Seat {
+            seats: self.clone(),
+            uid,
+        })
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut open = self.seats.open();
+        if let Some(n) = open.get_mut(&self.uid) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.uid);
+            }
+        }
+    }
+}
+
 /// Sert l'API sur `listener` jusqu'à l'arrêt du processus.
 pub async fn serve(listener: UnixListener, ctx: ApiContext) -> std::io::Result<()> {
+    let seats = Arc::new(Seats::default());
+    let polite = Arc::new(tokio::sync::Semaphore::new(PER_UID as usize));
+    let mut failing = false;
     loop {
-        let (stream, _) = listener.accept().await?;
-        let cred = stream.peer_cred()?;
-        let identity = Arc::new((ctx.resolve)(cred.uid(), cred.gid()));
+        // Le socket est ouvert à tout le groupe `ruche` : rien de ce que fait
+        // un poste ne doit arrêter le démon.
+        let stream = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                if !failing {
+                    eprintln!("ruche : connexion à l'API impossible : {e}");
+                }
+                failing = true;
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+                continue;
+            }
+        };
+        failing = false;
+        let Ok(cred) = stream.peer_cred() else {
+            continue;
+        };
+        let Some(seat) = seats.take(cred.uid()) else {
+            // Répondre avant la requête, ou fermer sans l'avoir lue, perdrait
+            // la réponse. Au-delà de
+            // quelques refus à la fois, tant pis pour la réponse.
+            if let Ok(turn) = polite.clone().try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _turn = turn;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), full(stream)).await;
+                });
+            }
+            continue;
+        };
         let ctx = ctx.clone();
         tokio::spawn(async move {
+            let _seat = seat;
             let svc = service_fn(move |req| {
                 let ctx = ctx.clone();
-                let id = identity.clone();
-                async move { Ok::<_, Infallible>(route(&ctx, &id, req).await) }
+                // À chaque requête : un droit retiré l'est tout de suite.
+                let who: Who = {
+                    let resolve = ctx.resolve.clone();
+                    Arc::new(move || resolve(cred.uid(), cred.gid()))
+                };
+                async move { Ok::<_, Infallible>(route(&ctx, who, req).await) }
             });
             let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADERS)
                 .serve_connection(TokioIo::new(stream), svc)
+                .with_upgrades()
                 .await;
         });
     }
 }
 
-fn json_body(status: StatusCode, v: Value) -> Response<Body> {
+pub(crate) fn json_body(status: StatusCode, v: Value) -> Response<Body> {
     let mut r = Response::new(Full::new(Bytes::from(v.to_string())).boxed_unsync());
     *r.status_mut() = status;
     r.headers_mut().insert(
@@ -102,7 +315,24 @@ fn json_body(status: StatusCode, v: Value) -> Response<Body> {
     r
 }
 
-fn error(status: StatusCode, msg: impl Into<String>, help: Option<&str>) -> Response<Body> {
+pub(crate) fn coded(
+    status: StatusCode,
+    code: &str,
+    msg: impl Into<String>,
+    help: Option<&str>,
+) -> Response<Body> {
+    let mut v = json!({ "code": code, "erreur": msg.into() });
+    if let Some(h) = help {
+        v["aide"] = json!(h);
+    }
+    json_body(status, v)
+}
+
+pub(crate) fn error(
+    status: StatusCode,
+    msg: impl Into<String>,
+    help: Option<&str>,
+) -> Response<Body> {
     let mut v = json!({ "erreur": msg.into() });
     if let Some(h) = help {
         v["aide"] = json!(h);
@@ -110,27 +340,64 @@ fn error(status: StatusCode, msg: impl Into<String>, help: Option<&str>) -> Resp
     json_body(status, v)
 }
 
-fn audit(
+/// Entrée d'une action sensible : validée dans l'état avant de rendre la main.
+pub(crate) async fn commit(
     ctx: &ApiContext,
     id: &Identity,
     action: &str,
     target: &str,
     outcome: Outcome,
-) -> Option<(u64, [u8; 32])> {
-    let entry = AuditEntry {
-        at: std::time::SystemTime::now(),
-        actor: id.name.clone(),
-        action: action.to_owned(),
-        target: target.to_owned(),
-        outcome,
-    };
-    let mut log = ctx.audit.lock().ok()?;
-    log.append(entry).ok()?.checkpoint.map(|c| (c.seq, c.hash))
+    details: Option<Value>,
+) -> Result<u64, TrailError> {
+    ctx.audit
+        .commit(AuditEntry {
+            at: std::time::SystemTime::now(),
+            actor: id.name.clone(),
+            action: action.to_owned(),
+            target: target.to_owned(),
+            outcome,
+            details,
+        })
+        .await
 }
 
-async fn record(ctx: &ApiContext, id: &Identity, action: &str, target: &str, outcome: Outcome) {
-    if let Some((seq, hash)) = audit(ctx, id, action, target, outcome) {
-        let _ = ctx.state.write(Command::AuditHead { seq, hash }).await;
+/// Namespace de la plateforme.
+pub(crate) fn platform() -> NamespacePath {
+    "plateforme".parse().expect("nom valide")
+}
+
+async fn record(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    target: &str,
+    outcome: Outcome,
+) -> Result<u64, TrailError> {
+    ctx.audit
+        .record(AuditEntry {
+            at: std::time::SystemTime::now(),
+            actor: id.name.clone(),
+            action: action.to_owned(),
+            target: target.to_owned(),
+            outcome,
+            details: None,
+        })
+        .await
+}
+
+/// Un refus reste un refus même si l'audit est en panne : on note au mieux.
+pub(crate) async fn note(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    target: &str,
+    outcome: Outcome,
+) {
+    if outcome == Outcome::Refus && !Refusals::admit(ctx, &id.name) {
+        return;
+    }
+    if let Err(e) = record(ctx, id, action, target, outcome).await {
+        eprintln!("ruche : {e} ({action} {target}, {})", id.name);
     }
 }
 
@@ -154,7 +421,8 @@ fn object_json(key: &ObjectKey, revision: u64, o: &Object) -> Value {
     json!({ "key": key.to_string(), "revision": revision, "objet": v })
 }
 
-async fn route(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
+async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<Body> {
+    let id = &who();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
     let Some(rest) = path.strip_prefix("/v1/") else {
@@ -168,12 +436,56 @@ async fn route(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     match (req.method().clone(), segs.as_slice()) {
         (Method::GET, ["status"]) => json_body(
             StatusCode::OK,
-            json!({ "revision": ctx.state.read().revision(), "verrouille": ctx.sealer.is_locked() }),
+            json!({
+                "revision": ctx.state.read().revision(),
+                "verrouille": ctx.sealer.is_locked(),
+                "exposes": crate::secret::exposed(ctx, id),
+                "traces_effacables": crate::debug::erasable(ctx, id),
+            }),
         ),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
-        (Method::GET, ["watch"]) => watch(ctx, id),
+        (Method::GET, ["audit"]) => crate::audit::list(ctx, id, &query).await,
+        (Method::GET, ["audit", "verify"]) => crate::audit::verify(ctx, id).await,
+        (Method::POST, ["mfa", "enrolement"]) => crate::mfa::own(ctx, id, req, false).await,
+        (Method::POST, ["mfa", "confirmation"]) => crate::mfa::own(ctx, id, req, true).await,
+        (Method::POST, ["mfa", p, "invitation"]) => crate::mfa::admin(ctx, id, p, true).await,
+        (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
+        (Method::GET, ["watch"]) => watch(ctx, who),
         (Method::GET, ["objects", kind]) => list(ctx, id, kind, &query),
+        (Method::POST, ["secrets", ns @ .., name, action @ ("valeur" | "rotation")])
+            if !ns.is_empty() =>
+        {
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            crate::secret::change(ctx, id, &ns, &name, req, *action == "rotation").await
+        }
+        (Method::GET, ["debug", "sessions"]) => crate::session::list(ctx, id),
+        (method, ["debug", more @ .., action]) if more.len() >= 2 => {
+            let (name, ns) = more.split_last().expect("deux éléments au moins");
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            match (method, *action) {
+                (Method::GET, "env") => crate::inspect::env(ctx, id, &ns, &name).await,
+                (Method::GET, "ps") => crate::inspect::ps(ctx, id, &ns, &name).await,
+                (Method::POST, "signal") => crate::inspect::signal(ctx, id, &ns, &name, req).await,
+                (Method::POST, "cle") => crate::debug::key(ctx, id, &ns, &name, req).await,
+                (Method::POST, "session") => {
+                    crate::session::open(Mode::Session, ctx, who, &ns, &name, req).await
+                }
+                (Method::POST, "capture") => {
+                    crate::session::open(Mode::Capture, ctx, who, &ns, &name, req).await
+                }
+                (Method::POST, "revocation") => crate::session::revoke(ctx, id, &ns, &name).await,
+                _ => error(
+                    StatusCode::NOT_FOUND,
+                    format!("chemin inconnu `{path}`"),
+                    None,
+                ),
+            }
+        }
         (method, ["objects", kind, more @ ..]) if more.len() >= 2 => {
             let (name, ns) = more
                 .split_last()
@@ -196,7 +508,7 @@ async fn route(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/mfa/…, /v1/secrets/…, /v1/debug/…",
             ),
         ),
     }
@@ -210,7 +522,7 @@ fn parse_key(kind: &str, ns: &str, name: &str) -> Option<ObjectKey> {
     })
 }
 
-fn verb_check(id: &Identity, verb: Verb, key: &ObjectKey) -> Result<(), String> {
+pub(crate) fn verb_check(id: &Identity, verb: Verb, key: &ObjectKey) -> Result<(), String> {
     match authorize(id, verb, key.kind, &key.namespace) {
         Decision::Allow => Ok(()),
         Decision::Deny(r) => Err(r),
@@ -227,6 +539,69 @@ fn random_text(len: u16) -> Result<String, Locked> {
         .collect())
 }
 
+/// Corps d'une requête, borné : la socket est ouverte à des comptes non root.
+pub(crate) async fn read_body(req: Request<Incoming>) -> Result<Bytes, Response<Body>> {
+    match http_body_util::Limited::new(req.into_body(), BODY_MAX)
+        .collect()
+        .await
+    {
+        Ok(b) => Ok(b.to_bytes()),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "corps de plus de 1 Mio",
+            None,
+        )),
+        Err(_) => Err(error(StatusCode::BAD_REQUEST, "corps illisible", None)),
+    }
+}
+
+/// Corps JSON borné ; un corps vide vaut `null`.
+pub(crate) async fn read_json(req: Request<Incoming>) -> Result<Value, Response<Body>> {
+    let body = read_body(req).await?;
+    if body.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&body).map_err(|e| {
+        error(
+            StatusCode::BAD_REQUEST,
+            format!("JSON illisible : {e}"),
+            None,
+        )
+    })
+}
+
+/// Droits et personnes : trace validée dans l'état avant d'agir.
+async fn record_change(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    key: &ObjectKey,
+    object: Option<&Object>,
+) -> Result<u64, TrailError> {
+    let details = match object {
+        Some(Object::Droit(d)) => json!({ "personne": d.person, "droits": d.rights }),
+        Some(Object::Personne(p)) => json!({ "uid": p.uid }),
+        _ => return record(ctx, id, action, &key.to_string(), Outcome::Ok).await,
+    };
+    let target = key.to_string();
+    commit(ctx, id, action, &target, Outcome::Ok, Some(details)).await
+}
+
+/// Refuse de toucher à un droit que l'appelant ne pourrait pas accorder.
+fn grant_check(id: &Identity, o: Option<&Object>) -> Result<(), String> {
+    match o {
+        Some(Object::Droit(d)) => match may_grant(id, d) {
+            Decision::Allow => Ok(()),
+            Decision::Deny(r) => Err(r),
+        },
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn stored(ctx: &ApiContext, key: &ObjectKey) -> Option<Object> {
+    ctx.state.read().get(key).map(|v| v.value.clone())
+}
+
 async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
     let file = req
         .headers()
@@ -234,10 +609,11 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         .and_then(|v| v.to_str().ok())
         .unwrap_or("<entrée>")
         .to_owned();
-    let Ok(body) = req.into_body().collect().await else {
-        return error(StatusCode::BAD_REQUEST, "corps illisible", None);
+    let body = match read_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
     };
-    let Ok(source) = String::from_utf8(body.to_bytes().to_vec()) else {
+    let Ok(source) = String::from_utf8(body.to_vec()) else {
         return error(
             StatusCode::BAD_REQUEST,
             "le fichier n'est pas en UTF-8",
@@ -256,7 +632,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         }
     };
     let warnings: Vec<Value> = loaded.warnings.iter().map(|d| diag_json(d, &map)).collect();
-    let mut object = loaded.object;
+    let object = loaded.object;
     let key = object.key();
     let target = key.to_string();
 
@@ -267,14 +643,17 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     {
         check = verb_check(id, Verb::Export, &key);
     }
+    check = check
+        .and_then(|()| grant_check(id, Some(&object)))
+        .and_then(|()| grant_check(id, stored(ctx, &key).as_ref()));
     if let Err(reason) = check {
-        record(ctx, id, "apply", &target, Outcome::Refus).await;
+        note(ctx, id, "apply", &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, reason, None);
     }
 
     let refused = (ctx.validate)(&ctx.state.read(), &object);
     if !refused.is_empty() {
-        record(ctx, id, "apply", &target, Outcome::Refus).await;
+        note(ctx, id, "apply", &target, Outcome::Refus).await;
         let list: Vec<Value> = refused
             .into_iter()
             .map(|mut d| {
@@ -288,7 +667,25 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         );
     }
 
+    put(ctx, id, "apply", object, warnings).await
+}
+
+/// Écrit un objet déjà contrôlé : secrets chiffrés, trace, puis état.
+pub(crate) async fn put(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    mut object: Object,
+    warnings: Vec<Value>,
+) -> Response<Body> {
+    let key = object.key();
+    let target = key.to_string();
     if let Object::Secret(s) = &mut object {
+        s.generated = match s.source {
+            SecretSource::Generate(n) => Some(n),
+            _ => None,
+        };
+        s.modified = Some(std::time::SystemTime::now());
         let plain = match &s.source {
             SecretSource::Value(v) => Ok(v.clone()),
             SecretSource::Generate(n) => random_text(*n),
@@ -310,21 +707,27 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         }
     }
 
+    if let Object::Droit(d) = &mut object {
+        d.granted_by = Some(id.name.clone());
+        d.granted_at = Some(std::time::SystemTime::now());
+    }
+
+    // L'entrée d'abord : sans trace possible, pas d'action.
+    if let Err(e) = record_change(ctx, id, action, &key, Some(&object)).await {
+        return unavailable(&e);
+    }
     match ctx.state.write(Command::Put(Box::new(object))).await {
-        Ok(Applied::Put { revision }) => {
-            record(ctx, id, "apply", &target, Outcome::Ok).await;
-            json_body(
-                StatusCode::OK,
-                json!({ "key": target, "revision": revision, "avertissements": warnings }),
-            )
-        }
+        Ok(Applied::Put { revision }) => json_body(
+            StatusCode::OK,
+            json!({ "key": target, "revision": revision, "avertissements": warnings }),
+        ),
         Ok(other) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("réponse inattendue : {other:?}"),
             None,
         ),
         Err(e) => {
-            record(ctx, id, "apply", &target, Outcome::Erreur).await;
+            note(ctx, id, action, &target, Outcome::Erreur).await;
             error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None)
         }
     }
@@ -332,24 +735,15 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
 
 async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
     // Réservé à l'admin plateforme : même droit qu'écrire la politique socle.
-    let platform: NamespacePath = match "plateforme".parse() {
-        Ok(p) => p,
-        Err(_) => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "namespace plateforme",
-                None,
-            );
-        }
-    };
-    if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform) {
-        record(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
+    if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform()) {
+        note(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, r, None);
     }
-    let Ok(body) = req.into_body().collect().await else {
-        return error(StatusCode::BAD_REQUEST, "corps illisible", None);
+    let body = match read_body(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
     };
-    let text = String::from_utf8_lossy(&body.to_bytes()).into_owned();
+    let text = String::from_utf8_lossy(&body).into_owned();
     let shares: Vec<String> = text
         .lines()
         .map(str::trim)
@@ -358,11 +752,11 @@ async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Resp
         .collect();
     match ctx.sealer.unlock(&shares) {
         Ok(()) => {
-            record(ctx, id, "unlock", "plateforme", Outcome::Ok).await;
+            note(ctx, id, "unlock", "plateforme", Outcome::Ok).await;
             json_body(StatusCode::OK, json!({ "verrouille": false }))
         }
         Err(e) => {
-            record(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
+            note(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
             error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 e,
@@ -411,32 +805,64 @@ fn list(ctx: &ApiContext, id: &Identity, kind: &str, query: &str) -> Response<Bo
 
 async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Body> {
     let target = key.to_string();
-    if let Err(r) = verb_check(id, Verb::Delete, key) {
-        record(ctx, id, "delete", &target, Outcome::Refus).await;
+    let object = stored(ctx, key);
+    let check = verb_check(id, Verb::Delete, key).and_then(|()| grant_check(id, object.as_ref()));
+    if let Err(r) = check {
+        note(ctx, id, "delete", &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, r, None);
     }
-    match ctx.state.write(Command::Delete(key.clone())).await {
-        Ok(Applied::Deleted { revision }) => {
-            record(ctx, id, "delete", &target, Outcome::Ok).await;
-            json_body(
-                StatusCode::OK,
-                json!({ "key": target, "revision": revision }),
-            )
-        }
-        Ok(_) => error(StatusCode::NOT_FOUND, format!("`{key}` n'existe pas"), None),
-        Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None),
+    let absent = || error(StatusCode::NOT_FOUND, format!("`{key}` n'existe pas"), None);
+    let Some(object) = object else {
+        return absent();
+    };
+    // Les droits d'une personne partent avant elle : une autre personne du
+    // même nom n'en hérite pas.
+    let mut todo = Vec::new();
+    if let Object::Personne(p) = &object {
+        todo.extend(
+            ctx.state
+                .read()
+                .list(Kind::Droit, None)
+                .into_iter()
+                .filter(|v| matches!(&v.value, Object::Droit(d) if d.person == p.name))
+                .map(|v| v.value.clone()),
+        );
     }
+    todo.push(object);
+    let mut last = absent();
+    for o in todo {
+        let key = o.key();
+        if let Err(e) = record_change(ctx, id, "delete", &key, Some(&o)).await {
+            return unavailable(&e);
+        }
+        if let Object::Personne(p) = &o
+            && let Err(e) = ctx.mfa.reset(&p.name).await
+        {
+            return e.response();
+        }
+        last = match ctx.state.write(Command::Delete(key.clone())).await {
+            Ok(Applied::Deleted { revision }) => json_body(
+                StatusCode::OK,
+                json!({ "key": key.to_string(), "revision": revision }),
+            ),
+            Ok(_) => absent(),
+            Err(e) => {
+                note(ctx, id, "delete", &key.to_string(), Outcome::Erreur).await;
+                return error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None);
+            }
+        };
+    }
+    last
 }
 
-fn watch(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+fn watch(ctx: &ApiContext, who: Who) -> Response<Body> {
     let sub = ctx.state.bus().subscribe(NamespaceFilter::All);
-    let id = id.clone();
-    let stream = futures::stream::unfold((sub, id), |(mut sub, id)| async move {
+    let stream = futures::stream::unfold((sub, who), |(mut sub, who)| async move {
         loop {
             let e = sub.recv().await;
             let line = match &e {
                 Event::Changed { key, revision } | Event::Deleted { key, revision } => {
-                    if verb_check(&id, Verb::Read, key).is_err() {
+                    if verb_check(&who(), Verb::Read, key).is_err() {
                         continue;
                     }
                     let ty = if matches!(e, Event::Changed { .. }) {
@@ -449,7 +875,7 @@ fn watch(ctx: &ApiContext, id: &Identity) -> Response<Body> {
                 Event::Resync => json!({ "type": "resync" }),
             };
             let frame = Frame::data(Bytes::from(format!("{line}\n")));
-            return Some((Ok::<_, Infallible>(frame), (sub, id)));
+            return Some((Ok::<_, Infallible>(frame), (sub, who)));
         }
     });
     let mut r = Response::new(BodyExt::boxed_unsync(StreamBody::new(stream.boxed())));

@@ -28,6 +28,9 @@ pub enum ClientError {
     Request(#[from] hyper::http::Error),
 }
 
+/// Flux de trames d'une session de débogage.
+pub type SessionStream = TokioIo<hyper::upgrade::Upgraded>;
+
 /// Client de l'API locale.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -58,7 +61,7 @@ impl ApiClient {
                 })?;
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-        tokio::spawn(conn);
+        tokio::spawn(conn.with_upgrades());
         let mut req = Request::builder()
             .method(method)
             .uri(path)
@@ -85,6 +88,27 @@ impl ApiClient {
         let status = resp.status().as_u16();
         let bytes = resp.into_body().collect().await?.to_bytes();
         Ok((status, bytes.to_vec()))
+    }
+
+    /// Ouvre une session de débogage ; un refus rend le code HTTP et le corps.
+    pub async fn session(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<Result<SessionStream, (u16, serde_json::Value)>, ClientError> {
+        let headers = [
+            ("connection", "upgrade"),
+            ("upgrade", crate::session::PROTOCOL),
+        ];
+        let body = body.to_string().into_bytes();
+        let resp = self.send("POST", path, Some(body), &headers).await?;
+        let status = resp.status();
+        if status == hyper::StatusCode::SWITCHING_PROTOCOLS {
+            return Ok(Ok(TokioIo::new(hyper::upgrade::on(resp).await?)));
+        }
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        let v = serde_json::from_slice(&bytes).unwrap_or_default();
+        Ok(Err((status.as_u16(), v)))
     }
 
     /// Flux des changements, une ligne JSON par événement.

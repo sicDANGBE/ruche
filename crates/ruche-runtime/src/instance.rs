@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::RuntimeError;
 use crate::cgroup::Cgroup;
 use crate::container::{EXIT_FILE, PID_FILE, SPEC_FILE};
-use crate::spec::{Confidentiel, ContainerSpec};
+use crate::spec::{Confidentiel, ContainerSpec, Join};
 
 /// État observé d'une instance. Jamais déduit : lu dans le cgroup et dans
 /// le fichier de sortie écrit par l'init du conteneur.
@@ -28,9 +28,9 @@ pub enum InstanceStatus {
 /// Runtime de conteneurs.
 #[derive(Debug, Clone)]
 pub struct Runtime {
-    state_root: PathBuf,
-    cgroup_root: PathBuf,
-    helper: PathBuf,
+    pub(crate) state_root: PathBuf,
+    pub(crate) cgroup_root: PathBuf,
+    pub(crate) helper: PathBuf,
 }
 
 fn check_id(id: &str) -> Result<(), RuntimeError> {
@@ -83,11 +83,11 @@ impl Runtime {
         })
     }
 
-    fn instance_dir(&self, id: &str) -> PathBuf {
+    pub(crate) fn instance_dir(&self, id: &str) -> PathBuf {
         self.state_root.join(id)
     }
 
-    fn cgroup(&self, id: &str) -> Cgroup {
+    pub(crate) fn cgroup(&self, id: &str) -> Cgroup {
         Cgroup::new(self.cgroup_root.join(id))
     }
 
@@ -99,36 +99,70 @@ impl Runtime {
         spec: &ContainerSpec,
         secret: Confidentiel,
     ) -> Result<u32, RuntimeError> {
+        // 0711 : traversable par les uid du conteneur, pas listable.
+        let dir = self.write_spec(spec, 0o711)?;
+        let mut child = self.helper(&spec.id, Stdio::piped())?;
+        let stdin = child.stdin.take().expect("entrée pipée");
+        self.launch(&dir, spec, secret, child, stdin).await
+    }
+
+    /// Comme [`Runtime::create`], mais l'entrée standard de l'assistant est un
+    /// canal (socket) gardé par l'appelant : il y recevra le terminal.
+    pub(crate) async fn create_session(
+        &self,
+        spec: &ContainerSpec,
+        secret: Confidentiel,
+        channel: &mut tokio::net::UnixStream,
+        peer: std::os::unix::net::UnixStream,
+    ) -> Result<u32, RuntimeError> {
+        let dir = self.write_spec(spec, 0o700)?;
+        let child = self.helper(&spec.id, Stdio::from(std::os::fd::OwnedFd::from(peer)))?;
+        self.launch(&dir, spec, secret, child, channel).await
+    }
+
+    fn write_spec(&self, spec: &ContainerSpec, mode: u32) -> Result<PathBuf, RuntimeError> {
         check_id(&spec.id)?;
         let dir = self.instance_dir(&spec.id);
         fs::DirBuilder::new()
             .recursive(true)
-            .mode(0o711)
+            .mode(mode)
             .create(&dir)
             .map_err(|e| RuntimeError::io(&dir, e))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o711))
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode))
             .map_err(|e| RuntimeError::io(&dir, e))?;
         let json = serde_json::to_vec_pretty(spec).map_err(|e| RuntimeError::io(&dir, e.into()))?;
         write_private(&dir.join(SPEC_FILE), &json)
             .map_err(|e| RuntimeError::io(dir.join(SPEC_FILE), e))?;
-        let trame = secret.trame().map_err(|e| RuntimeError::io(&dir, e))?;
-        drop(secret);
-        let mut child = tokio::process::Command::new(&self.helper)
+        Ok(dir)
+    }
+
+    fn helper(&self, id: &str, stdin: Stdio) -> Result<tokio::process::Child, RuntimeError> {
+        tokio::process::Command::new(&self.helper)
             .arg("__run")
-            .arg(&dir)
-            .arg(self.cgroup(&spec.id).dir())
+            .arg(self.instance_dir(id))
+            .arg(self.cgroup(id).dir())
             .env_clear()
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| RuntimeError::io(&self.helper, e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // Un assistant mort avant d'avoir tout lu dit pourquoi sur sa
-            // sortie d'erreur : c'est ce message qui compte.
-            let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, &trame).await;
-        }
-        drop(trame);
+            .map_err(|e| RuntimeError::io(&self.helper, e))
+    }
+
+    async fn launch(
+        &self,
+        dir: &Path,
+        spec: &ContainerSpec,
+        secret: Confidentiel,
+        child: tokio::process::Child,
+        mut stdin: impl tokio::io::AsyncWrite + Unpin,
+    ) -> Result<u32, RuntimeError> {
+        let trame = secret.trame().map_err(|e| RuntimeError::io(dir, e))?;
+        drop(secret);
+        // Un assistant mort avant d'avoir tout lu dit pourquoi sur sa
+        // sortie d'erreur : c'est ce message qui compte.
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, &trame).await;
+        drop((trame, stdin));
         let out = child
             .wait_with_output()
             .await
@@ -141,7 +175,7 @@ impl Runtime {
                 message,
             });
         }
-        read_pid(&dir).ok_or_else(|| RuntimeError::Start {
+        read_pid(dir).ok_or_else(|| RuntimeError::Start {
             id: spec.id.clone(),
             message: "pid absent".into(),
         })
@@ -253,6 +287,83 @@ impl Runtime {
         }
     }
 
+    /// De quoi rejoindre une instance en marche.
+    pub fn join(&self, id: &str) -> Option<Join> {
+        let InstanceStatus::Running(pid) = self.status(id) else {
+            return None;
+        };
+        Some(Join {
+            pid,
+            cgroup: self.cgroup(id).dir().to_path_buf(),
+            watch: false,
+        })
+    }
+
+    /// Envoie un signal à tous les processus d'une instance.
+    pub fn signal(&self, id: &str, signal: rustix::process::Signal) {
+        for pid in self.pids(id) {
+            let pid = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw);
+            if let Some(pid) = pid {
+                let _ = rustix::process::kill_process(pid, signal);
+            }
+        }
+    }
+
+    /// Code écrit par l'init à la fin de son programme.
+    pub(crate) fn exit_code(&self, id: &str) -> Option<i32> {
+        read_exit(&self.instance_dir(id))
+    }
+
+    /// Pids hôte des processus d'une instance, et rien d'autre.
+    pub fn pids(&self, id: &str) -> Vec<u32> {
+        self.cgroup(id).procs().unwrap_or_default()
+    }
+
+    /// Programme de l'instance (l'enfant direct de son init), pid hôte.
+    fn payload(&self, id: &str) -> Option<u32> {
+        let InstanceStatus::Running(init) = self.status(id) else {
+            return None;
+        };
+        // Le plus petit pid du conteneur : les autres enfants de l'init sont
+        // des orphelins adoptés.
+        let child = |pid: u32| {
+            let s = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let last = |k: &str| -> Option<u32> {
+                let l = s.lines().find_map(|l| l.strip_prefix(k))?;
+                l.split_whitespace().last()?.parse().ok()
+            };
+            (last("PPid:")? == init).then_some((last("NSpid:")?, pid))
+        };
+        let children = self.pids(id).into_iter().filter_map(child);
+        children.min().map(|(_, pid)| pid)
+    }
+
+    /// Envoie `SIGQUIT` au programme de l'instance si `accept`, qui reçoit
+    /// son `/proc/<pid>/status`, le permet. `None` : plus de programme.
+    pub fn quit(&self, id: &str, accept: impl Fn(&str) -> bool) -> Option<bool> {
+        let raw = i32::try_from(self.payload(id)?).ok()?;
+        let pid = rustix::process::Pid::from_raw(raw)?;
+        // Tenu avant les contrôles : un pid réutilisé ne reçoit rien.
+        let fd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()?;
+        if self.payload(id) != Some(raw as u32) {
+            return None;
+        }
+        if !accept(&fs::read_to_string(format!("/proc/{raw}/status")).ok()?) {
+            return Some(false);
+        }
+        rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::QUIT).ok()?;
+        Some(true)
+    }
+
+    /// Spécification écrite au lancement d'une instance.
+    pub fn spec(&self, id: &str) -> Option<ContainerSpec> {
+        check_id(id).ok()?;
+        let raw = fs::read(self.instance_dir(id).join(SPEC_FILE)).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
     /// Chemin du journal de l'instance.
     pub fn log_path(&self, id: &str) -> PathBuf {
         self.instance_dir(id).join(crate::container::LOG_FILE)
@@ -311,7 +422,7 @@ async fn wait_empty(cg: &Cgroup, timeout: Duration) -> bool {
 }
 
 /// Ramasse l'init d'un conteneur fini, adopté par le démon (« subreaper »).
-/// Seulement si c'est bien un zombie pid 1 d'un autre espace de pid : jamais
+/// Seulement si c'est bien un zombie d'un autre espace de pid : jamais
 /// un processus lancé par tokio (dont tokio attend lui-même la fin), même si
 /// son pid a été réutilisé.
 fn reap_adopted_init(pid: u32) {
@@ -328,7 +439,8 @@ fn reap_adopted_init(pid: u32) {
     let zombie = field("State:").first() == Some(&"Z");
     let ours = field("PPid:").first() == Some(&std::process::id().to_string().as_str());
     let nspid = field("NSpid:");
-    let container_init = nspid.len() >= 2 && nspid.last() == Some(&"1");
+    // Une session de traçage n'est pas pid 1 : elle a rejoint un autre espace.
+    let container_init = nspid.len() >= 2;
     if zombie && ours && container_init {
         let _ = nix::sys::wait::waitpid(
             nix::unistd::Pid::from_raw(pid as i32),

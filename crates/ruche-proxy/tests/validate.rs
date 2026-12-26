@@ -25,6 +25,7 @@ fn namespace(path: &str, domains: &[&str]) -> NamespaceSpec {
         registries: vec![],
         domains: domains.iter().map(|s| s.to_string()).collect(),
         tcp_port_quota: 1,
+        trace: None,
     }
 }
 
@@ -36,6 +37,7 @@ fn policy() -> PolicySpec {
         hsts: true,
         rate_limit_per_ip: 100,
         tcp_sources: vec!["203.0.113.0/24".into()],
+        debug: ruche_config::DebugPolicy::default(),
     }
 }
 
@@ -63,6 +65,8 @@ fn service(namespace: &str, n: &str, port: u16) -> ServiceSpec {
         tmpfs: vec![],
         ports: vec![port],
         export: false,
+        secret_files: BTreeMap::new(),
+        trace: false,
     }
 }
 

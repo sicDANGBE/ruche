@@ -50,7 +50,7 @@ fn run(what: &str, msgs: &[Msg]) -> Result<(), NetError> {
 }
 
 /// Index d'une interface du namespace réseau courant du fil.
-fn index(name: &str) -> Option<u32> {
+pub(crate) fn index(name: &str) -> Option<u32> {
     let sock = rustix::net::socket(
         rustix::net::AddressFamily::INET,
         rustix::net::SocketType::DGRAM,

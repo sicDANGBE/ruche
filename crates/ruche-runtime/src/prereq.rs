@@ -56,6 +56,8 @@ pub trait HostProbe {
     fn userns_allowed(&self) -> bool;
     /// Landlock actif (version d'ABI si connue).
     fn landlock_abi(&self) -> Option<u8>;
+    /// `kernel.yama.ptrace_scope`, si le module Yama est actif.
+    fn yama_scope(&self) -> Option<u8>;
     /// Le chemin est sur un périphérique chiffré (dm-crypt).
     fn path_encrypted(&self, p: &Path) -> bool;
     /// Le système de fichiers du chemin permet fscrypt.
@@ -74,6 +76,17 @@ fn parse_kernel(release: &str) -> Option<(u32, u32)> {
     let major = it.next()?.parse().ok()?;
     let minor = it.next()?.parse().ok()?;
     Some((major, minor))
+}
+
+/// Services traçables dont la trace peut être effacée.
+pub fn erasable_trace(services: &[String]) -> Option<Finding> {
+    (!services.is_empty()).then(|| Finding {
+        code: "W0008",
+        severity: Severity::Warning,
+        message: format!("trace effaçable : {}", services.join(", ")),
+        note: "root peut effacer le journal de cette machine ; `ruche audit verify` le verrait, sans pouvoir le rendre".into(),
+        help: "facultatif : ajoutez au namespace une section `[trace]` vers un stockage S3 à verrouillage d'objets".into(),
+    })
 }
 
 /// Liste des problèmes trouvés. Vide : l'hôte convient.
@@ -144,6 +157,15 @@ pub fn check(host: &dyn HostProbe, data_dir: &Path, opts: &CheckOptions) -> Vec<
             message: "Landlock indisponible".into(),
             note: "les conteneurs perdent une couche de confinement du système de fichiers".into(),
             help: "ajoutez `landlock` à `lsm=` sur la ligne de commande du noyau".into(),
+        });
+    }
+    if host.yama_scope().is_some_and(|s| s >= 3) {
+        out.push(Finding {
+            code: "W0007",
+            severity: Severity::Warning,
+            message: "traçage interdit par le noyau (Yama, niveau 3)".into(),
+            note: "`ruche debug --tracer` et `--copie` ne pourront attacher ni strace ni gdb".into(),
+            help: "mettez `kernel.yama.ptrace_scope = 2` au plus dans /etc/sysctl.d/, puis redémarrez : ce niveau ne se baisse pas à chaud".into(),
         });
     }
     if !host.fscrypt_supported(data_dir) {
@@ -228,6 +250,10 @@ impl HostProbe for RealHost {
             .split(',')
             .any(|m| m == "landlock")
             .then_some(1)
+    }
+
+    fn yama_scope(&self) -> Option<u8> {
+        read("/proc/sys/kernel/yama/ptrace_scope")?.parse().ok()
     }
 
     fn path_encrypted(&self, p: &Path) -> bool {

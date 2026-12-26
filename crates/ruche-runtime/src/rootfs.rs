@@ -25,6 +25,9 @@ const BASE_DIRS: [&str; 7] = ["proc", "dev", "sys", "tmp", "run", "etc", "root"]
 /// Fichiers vides créés dans le squelette (cibles de montages liés).
 const BASE_FILES: [&str; 3] = ["etc/resolv.conf", "etc/hosts", "etc/hostname"];
 
+/// Couche haute en mémoire d'une session de débogage.
+const UPPER: &str = "up";
+
 const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
 const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
 
@@ -194,6 +197,71 @@ pub fn mount_rootfs(
     range: UidRange,
     mountpoints: &[String],
 ) -> Result<PathBuf, RuntimeError> {
+    let lowers = lower_mounts(helper, dir, lower_dirs, range, mountpoints)?;
+    overlay(dir, &format!("lowerdir={lowers}"), MountFlags::RDONLY)
+}
+
+/// Racine d'une session de débogage : mêmes couches, plus une couche haute
+/// inscriptible en mémoire (`size` octets au plus, comptés dans le cgroup de
+/// la session), qui disparaît avec elle.
+pub fn mount_debug_rootfs(
+    helper: &Path,
+    dir: &Path,
+    lower_dirs: &[PathBuf],
+    range: UidRange,
+    size: u64,
+) -> Result<PathBuf, RuntimeError> {
+    let mountpoints = [crate::debug::CIBLE.to_string()];
+    let lowers = lower_mounts(helper, dir, lower_dirs, range, &mountpoints)?;
+    let up = dir.join(UPPER);
+    mkdir_all(&up, 0o711)?;
+    let opts = CString::new(format!("mode=711,size={size}")).expect("sans octet nul");
+    rustix::mount::mount(
+        "tmpfs",
+        &up,
+        "tmpfs",
+        MountFlags::NOSUID | MountFlags::NODEV,
+        opts.as_c_str(),
+    )
+    .map_err(|e| RuntimeError::io(&up, e.into()))?;
+    let (upper, work) = (up.join("u"), up.join("w"));
+    let owner = Some(range.start);
+    for p in [&upper, &work] {
+        mkdir_all(p, 0o755)?;
+        std::os::unix::fs::chown(p, owner, owner).map_err(|e| RuntimeError::io(p, e))?;
+    }
+    let opts = format!(
+        "lowerdir={lowers},upperdir={},workdir={}",
+        upper.display(),
+        work.display()
+    );
+    overlay(dir, &opts, MountFlags::NOSUID)
+}
+
+fn overlay(dir: &Path, opts: &str, flags: MountFlags) -> Result<PathBuf, RuntimeError> {
+    let rootfs = dir.join("rootfs");
+    let opts = CString::new(opts).expect("chemins sans octet nul");
+    rustix::mount::mount(
+        "overlay",
+        &rootfs,
+        "overlay",
+        flags | MountFlags::NODEV,
+        opts.as_c_str(),
+    )
+    .map_err(|e| RuntimeError::io(&rootfs, e.into()))?;
+    Ok(rootfs)
+}
+
+/// Prépare le squelette et monte les couches ; renvoie la valeur de `lowerdir`.
+/// Une seule couche basse est refusée par overlay : le squelette en fait
+/// toujours une deuxième.
+fn lower_mounts(
+    helper: &Path,
+    dir: &Path,
+    lower_dirs: &[PathBuf],
+    range: UidRange,
+    mountpoints: &[String],
+) -> Result<String, RuntimeError> {
     let skel = dir.join("skel");
     let layers = dir.join("l");
     let rootfs = dir.join("rootfs");
@@ -245,23 +313,13 @@ pub fn mount_rootfs(
         lowers.push(target.display().to_string());
     }
     drop(holder);
-    // Une seule couche basse est refusée par overlay : le squelette en fait toujours une deuxième.
-    let opts =
-        CString::new(format!("lowerdir={}", lowers.join(":"))).expect("chemins sans octet nul");
-    rustix::mount::mount(
-        "overlay",
-        &rootfs,
-        "overlay",
-        MountFlags::RDONLY | MountFlags::NODEV,
-        opts.as_c_str(),
-    )
-    .map_err(|e| RuntimeError::io(&rootfs, e.into()))?;
-    Ok(rootfs)
+    Ok(lowers.join(":"))
 }
 
 /// Démonte la racine et les couches d'une instance (sans erreur si déjà fait).
 pub fn unmount_rootfs(dir: &Path) -> Result<(), RuntimeError> {
     let _ = rustix::mount::unmount(dir.join("rootfs"), UnmountFlags::DETACH);
+    let _ = rustix::mount::unmount(dir.join(UPPER), UnmountFlags::DETACH);
     if let Ok(entries) = fs::read_dir(dir.join("l")) {
         for e in entries.flatten() {
             let _ = rustix::mount::unmount(e.path(), UnmountFlags::DETACH);

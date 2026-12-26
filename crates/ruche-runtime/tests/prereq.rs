@@ -10,6 +10,7 @@ struct FakeHost {
     landlock: Option<u8>,
     encrypted: bool,
     fscrypt: bool,
+    yama: Option<u8>,
 }
 
 impl Default for FakeHost {
@@ -18,6 +19,7 @@ impl Default for FakeHost {
             kernel: "6.1.0-28-amd64",
             cgroup2: true,
             userns: true,
+            yama: Some(1),
             landlock: Some(4),
             encrypted: true,
             fscrypt: true,
@@ -37,6 +39,9 @@ impl HostProbe for FakeHost {
     }
     fn landlock_abi(&self) -> Option<u8> {
         self.landlock
+    }
+    fn yama_scope(&self) -> Option<u8> {
+        self.yama
     }
     fn path_encrypted(&self, _p: &Path) -> bool {
         self.encrypted
@@ -196,4 +201,17 @@ fn real_host_probes_do_not_panic() {
     let _ = h.landlock_abi();
     let _ = h.path_encrypted(Path::new("/"));
     let _ = h.fscrypt_supported(Path::new("/"));
+}
+
+#[test]
+fn check_warns_yama_3() {
+    let at = |yama| {
+        codes(&FakeHost {
+            yama,
+            ..Default::default()
+        })
+    };
+    assert_eq!(at(Some(3)), vec!["W0007"]);
+    assert!(at(Some(2)).is_empty(), "CAP_SYS_PTRACE suffit");
+    assert!(at(None).is_empty());
 }

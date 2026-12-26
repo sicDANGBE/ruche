@@ -1,0 +1,399 @@
+//! Serveur d'API de test, sur un état et un journal réels.
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+use futures::future::BoxFuture;
+use ruche_api::{
+    ApiClient, ApiContext, Debugger, FileTrail, Live, Locked, Mfa, OpenError, Refusals, Running,
+    Sealer, SessionSpec, Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
+};
+use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
+use ruche_authz::{Identity, Role, RoleBinding};
+use ruche_config::{ObjectKey, SecretSource};
+use ruche_core::{Name, NamespacePath};
+use ruche_debug::ps::Proc;
+use ruche_debug::trame::Trame;
+use ruche_state::{Options, StateNode};
+use serde_json::Value;
+
+/// Heure de départ de l'horloge des tests ([`Env::clock`]).
+pub const NOW: u64 = 1_800_000_000;
+
+pub const PIN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+pub fn service_toml(ns: &str, name: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"{name}\"\nnamespace = \"{ns}\"\n[image]\nref = \"docker.io/x/y@sha256:{PIN}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n"
+    )
+}
+
+pub struct FakeSealer {
+    pub locked: bool,
+}
+
+impl Sealer for FakeSealer {
+    fn seal(&self, _key: &ObjectKey, plaintext: &[u8]) -> Result<SecretSource, Locked> {
+        if self.locked {
+            return Err(Locked);
+        }
+        Ok(SecretSource::Sealed {
+            nonce: vec![0; 24],
+            ciphertext: plaintext.iter().map(|b| b ^ 0xAA).collect(),
+        })
+    }
+    fn is_locked(&self) -> bool {
+        self.locked
+    }
+    fn seal_label(
+        &self,
+        _ns: &NamespacePath,
+        label: &str,
+        plain: &[u8],
+    ) -> Result<Vec<u8>, Locked> {
+        if self.locked {
+            return Err(Locked);
+        }
+        let mut v = label.as_bytes().to_vec();
+        v.push(0);
+        v.extend(plain.iter().map(|b| b ^ 0xAA));
+        Ok(v)
+    }
+    fn open_label(
+        &self,
+        _ns: &NamespacePath,
+        label: &str,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, Locked> {
+        if self.locked {
+            return Err(Locked);
+        }
+        let rest = sealed.strip_prefix(label.as_bytes()).ok_or(Locked)?;
+        Ok(rest[1..].iter().map(|b| b ^ 0xAA).collect())
+    }
+}
+
+pub struct Env {
+    pub dir: tempfile::TempDir,
+    pub socket: PathBuf,
+    pub audit: PathBuf,
+    pub state: Arc<StateNode>,
+    pub trail: Arc<dyn Trail>,
+    pub clock: Arc<AtomicU64>,
+    pub debugger: Arc<FakeDebugger>,
+    pub sessions: Arc<Sessions>,
+}
+
+/// Instances en marche, choisies par le test, sessions demandées et signaux envoyés.
+#[derive(Default)]
+pub struct FakeDebugger(
+    pub std::sync::Mutex<Vec<Running>>,
+    pub std::sync::Mutex<Vec<SessionSpec>>,
+    pub AtomicU64,
+    /// Mémoire libre ; 0 : inconnue.
+    pub AtomicU64,
+);
+
+impl Debugger for FakeDebugger {
+    fn running(&self, _ns: &NamespacePath, _service: &Name) -> Vec<Running> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn processes(&self, _instance: &str) -> Vec<Proc> {
+        vec![Proc {
+            pid: 2,
+            name: "node".into(),
+            uid: 1000,
+            cpu_ms: 10,
+            rss: 4096,
+        }]
+    }
+
+    fn quit(&self, instance: &str) -> Result<(), SignalError> {
+        if instance == "sourd" {
+            return Err(SignalError::NotCaught);
+        }
+        self.2.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    fn memory_available(&self) -> Option<u64> {
+        Some(self.3.load(SeqCst)).filter(|m| *m > 0)
+    }
+
+    /// Envoie un en-tête de fichier, puis attend le départ du poste.
+    fn capture(&self, _: &str, ttl: std::time::Duration) -> Result<Live, OpenError> {
+        assert_eq!(ttl.as_secs(), 60);
+        let (input, mut rx) = tokio::sync::mpsc::channel(8);
+        let (tx, output) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            let _ = tx.send(Trame::Donnees(b"pcap".to_vec())).await;
+            while rx.recv().await.is_some() {}
+            let raison = "fermée".to_owned();
+            let _ = tx.send(Trame::Cloture { raison, code: 0 }).await;
+        });
+        Ok(Live { input, output })
+    }
+
+    /// Répète ce qu'on lui envoie ; `exit` finit la session, code 3 ; après
+    /// `sourd`, plus rien n'est lu, comme un terminal saturé.
+    fn open(&self, s: SessionSpec) -> BoxFuture<'_, Result<Live, OpenError>> {
+        self.1.lock().unwrap().push(s);
+        Box::pin(async {
+            let (input, mut rx) = tokio::sync::mpsc::channel(8);
+            let (tx, output) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                let end = loop {
+                    match rx.recv().await {
+                        Some(Trame::Donnees(d)) if d == b"exit" => break ("terminée", 3),
+                        Some(Trame::Donnees(d)) if d == b"sourd" => {
+                            while !rx.is_closed() {
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            }
+                            break ("fermée", 1);
+                        }
+                        Some(t) => drop(tx.send(t).await),
+                        None => break ("fermée", 1),
+                    }
+                };
+                let (raison, code) = (end.0.to_owned(), end.1);
+                let _ = tx.send(Trame::Cloture { raison, code }).await;
+            });
+            Ok(Live { input, output })
+        })
+    }
+}
+
+impl Env {
+    /// Attend qu'il ne reste que `n` sessions. La place d'une session se libère
+    /// après l'inscription de sa fin : ni la clôture ni le journal ne suffisent.
+    pub async fn wait_sessions(&self, n: usize) {
+        let c = ApiClient::new(&self.socket);
+        for _ in 0..500 {
+            let r = c.request("GET", "/v1/debug/sessions", None, &[]).await;
+            let v: serde_json::Value = serde_json::from_slice(&r.unwrap().1).unwrap();
+            if v["sessions"].as_array().unwrap().len() == n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("sessions encore ouvertes");
+    }
+
+    /// Second serveur sur le même état et le même journal, rouvert.
+    pub async fn with_trail(&self, wrap: impl FnOnce(Arc<dyn Trail>) -> Arc<dyn Trail>) -> PathBuf {
+        let t = FileTrail::open(&self.audit, self.state.clone())
+            .await
+            .unwrap();
+        self.listen("api2", wrap(t), admin(), false)
+    }
+
+    pub async fn as_identity(&self, id: Identity) -> PathBuf {
+        let name = id.name.clone();
+        self.listen(&name, self.trail.clone(), id, false)
+    }
+
+    /// Sert l'API à alice, dont la fiche et le droit `alice-x` sont relus dans
+    /// l'état à chaque appel, comme le fait le démon.
+    pub fn listen_live(&self, name: &str, audit: Arc<dyn Trail>, id: Identity) -> ApiClient {
+        let state = self.state.clone();
+        let ctx = ApiContext {
+            audit,
+            resolve: Arc::new(move |_, _| {
+                let s = state.read();
+                let mut id = id.clone();
+                if s.list(ruche_config::Kind::Droit, None).is_empty() {
+                    id.grants.clear();
+                }
+                if s.list(ruche_config::Kind::Personne, None).is_empty() {
+                    id.person = None;
+                }
+                id
+            }),
+            ..self.context(admin(), false)
+        };
+        let socket = self.dir.path().join(format!("{name}.sock"));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(serve(listener, ctx));
+        ApiClient::new(&socket)
+    }
+
+    /// Sert l'API sur un socket de plus.
+    pub fn listen(&self, name: &str, audit: Arc<dyn Trail>, id: Identity, locked: bool) -> PathBuf {
+        let socket = self.dir.path().join(format!("{name}.sock"));
+        let ctx = ApiContext {
+            audit,
+            ..self.context(id, locked)
+        };
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(serve(listener, ctx));
+        socket
+    }
+
+    pub fn context(&self, identity: Identity, locked: bool) -> ApiContext {
+        let sealer = Arc::new(FakeSealer { locked });
+        let clock = self.clock.clone();
+        let clock: ruche_api::Clock = Arc::new(move || clock.load(SeqCst));
+        ApiContext {
+            mfa: Mfa::with_clock(self.state.clone(), sealer.clone(), clock.clone()),
+            keys: TraceKeys::with_clock(self.state.clone(), sealer.clone(), clock),
+            debugger: self.debugger.clone(),
+            sessions: self.sessions.clone(),
+            refusals: Refusals::new(20, std::time::Duration::from_secs(3)),
+            state: self.state.clone(),
+            audit: self.trail.clone(),
+            sealer,
+            resolve: Arc::new(move |_uid, _gid| identity.clone()),
+            // Refuse tout service nommé « refuse », en lisant l'état.
+            validate: Arc::new(|store, o| match o {
+                ruche_config::Object::Service(s) if s.name.as_str() == "refuse" => {
+                    let n = store.list(ruche_config::Kind::Service, None).len();
+                    let mut d =
+                        ruche_config::Diagnostic::error("R0701", format!("refusé ({n} services)"));
+                    d.help = Some("aide de test".into());
+                    vec![d]
+                }
+                _ => vec![],
+            }),
+        }
+    }
+}
+
+pub async fn start(identity: Identity, locked: bool) -> Env {
+    start_with(identity, locked, |t| t).await
+}
+
+pub async fn start_with(
+    identity: Identity,
+    locked: bool,
+    wrap: impl FnOnce(Arc<dyn Trail>) -> Arc<dyn Trail>,
+) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        StateNode::open(&dir.path().join("state"), 1, Options::default())
+            .await
+            .unwrap(),
+    );
+    let audit = dir.path().join("audit.log");
+    let trail = wrap(FileTrail::open(&audit, state.clone()).await.unwrap());
+    let mut env = Env {
+        dir,
+        socket: PathBuf::new(),
+        audit,
+        state,
+        trail,
+        clock: Arc::new(AtomicU64::new(NOW)),
+        debugger: Arc::default(),
+        sessions: Arc::default(),
+    };
+    env.socket = env.listen("api", env.trail.clone(), identity, locked);
+    env
+}
+
+pub fn admin() -> Identity {
+    Identity {
+        name: "uid:0".into(),
+        roles: vec![RoleBinding {
+            role: Role::PlatformAdmin,
+            scope: "plateforme".parse().unwrap(),
+        }],
+        ..Identity::default()
+    }
+}
+
+pub fn member(scope: &str) -> Identity {
+    Identity {
+        name: "uid:1000".into(),
+        roles: vec![RoleBinding {
+            role: Role::Member,
+            scope: scope.parse().unwrap(),
+        }],
+        ..Identity::default()
+    }
+}
+
+pub async fn apply(c: &ApiClient, file: &str, body: &str) -> (u16, Value) {
+    let (status, bytes) = c
+        .request(
+            "POST",
+            "/v1/apply",
+            Some(body.as_bytes().to_vec()),
+            &[("x-ruche-file", file)],
+        )
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+pub fn droit(ns: &str, rights: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"droit\"\nname = \"alice-x\"\nnamespace = \"{ns}\"\npersonne = \"alice\"\ndroits = [{rights}]\n"
+    )
+}
+
+pub fn alice() -> Identity {
+    Identity {
+        name: "alice".into(),
+        person: Some("alice".parse().unwrap()),
+        ..Identity::default()
+    }
+}
+
+pub async fn call(c: &ApiClient, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let (s, b) = c
+        .request(method, path, Some(body.to_string().into_bytes()), &[])
+        .await
+        .unwrap();
+    (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+pub fn code_of(secret_b32: &str, t: u64) -> String {
+    let k = data_encoding::BASE32_NOPAD
+        .decode(secret_b32.as_bytes())
+        .unwrap();
+    format!("{:06}", ruche_debug::totp::totp(&k, t))
+}
+
+/// Invite et enrôle alice ; renvoie son secret.
+pub async fn enrol(admin: &ApiClient, alice: &ApiClient) -> String {
+    let (s, v) = call(admin, "POST", "/v1/mfa/alice/invitation", Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = call(
+        alice,
+        "POST",
+        "/v1/mfa/enrolement",
+        serde_json::json!({ "invitation": v["code"] }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let secret = v["secret"].as_str().unwrap().to_owned();
+    let code = code_of(&secret, NOW);
+    let (s, v) = call(
+        alice,
+        "POST",
+        "/v1/mfa/confirmation",
+        serde_json::json!({ "code": code }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    secret
+}
+
+pub const ALICE: &str = "api = \"ruche/v1\"\nkind = \"personne\"\nname = \"alice\"\nnamespace = \"plateforme\"\nuid = 1001\n";
+
+/// Audit dont l'écriture échoue toujours (disque plein).
+pub struct Broken(pub Arc<dyn Trail>);
+
+impl Trail for Broken {
+    fn record(&self, _: AuditEntry) -> futures::future::BoxFuture<'_, Result<u64, TrailError>> {
+        Box::pin(async { Err(TrailError::Write("disque plein".into())) })
+    }
+    fn commit(&self, e: AuditEntry) -> futures::future::BoxFuture<'_, Result<u64, TrailError>> {
+        self.record(e)
+    }
+    fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError> {
+        self.0.visit(f)
+    }
+}

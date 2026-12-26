@@ -1,13 +1,20 @@
 //! Ligne de commande de Ruche : définition des commandes et commandes clientes.
 #![forbid(unsafe_code)]
 
+mod debug;
+mod mfa;
+mod secret;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use ruche_api::ApiClient;
 use ruche_config::{Severity, SourceMap};
+pub(crate) use ruche_core::utc;
 use serde_json::Value;
+
+pub use debug::{DebugAction, DebugArgs, DebugCommand};
 
 /// Socket de l'API locale par défaut.
 pub const DEFAULT_SOCKET: &str = "/run/ruche/api.sock";
@@ -85,7 +92,7 @@ pub enum Commande {
     },
     /// Liste ou affiche des objets.
     Get {
-        /// Type (`service`, `porte`, `envol`, `secret`, `namespace`, `policy`).
+        /// Type (`service`, `porte`, `envol`, `secret`, `namespace`, `policy`, `personne`, `droit`).
         kind: String,
         /// Nom.
         name: Option<String>,
@@ -116,6 +123,20 @@ pub enum Commande {
         #[command(subcommand)]
         action: AuditAction,
     },
+    /// Ouvre un terminal d'outils à côté d'une instance, sans y toucher.
+    Debug(DebugCommand),
+    /// Valeur d'un secret.
+    Secret {
+        /// Action.
+        #[command(subcommand)]
+        action: SecretAction,
+    },
+    /// Second facteur (application d'authentification), exigé pour tracer.
+    Mfa {
+        /// Action.
+        #[command(subcommand)]
+        action: MfaAction,
+    },
     /// Gestion des nœuds.
     Node {
         /// Action.
@@ -132,11 +153,69 @@ pub enum Commande {
 /// Actions sur l'audit.
 #[derive(Debug, Subcommand)]
 pub enum AuditAction {
-    /// Vérifie la chaîne de hachage.
+    /// Vérifie la chaîne de hachage et la fin du journal (par le démon).
     Verify {
-        /// Fichier du journal.
-        #[arg(long, default_value = "/var/lib/ruche/audit.log")]
-        file: PathBuf,
+        /// Vérifie ce fichier sans le démon : une fin effacée n'est alors pas vue.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Affiche les dernières entrées de vos namespaces.
+    List {
+        /// Namespace, projets compris.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
+        /// Service.
+        #[arg(long)]
+        service: Option<String>,
+        /// Action (`apply`, `delete`, `debug-tracer`…).
+        #[arg(long)]
+        action: Option<String>,
+        /// Durée écoulée au plus, par exemple `24h`.
+        #[arg(long)]
+        depuis: Option<String>,
+    },
+}
+
+/// Actions sur les secrets.
+#[derive(Debug, Subcommand)]
+pub enum SecretAction {
+    /// Donne une valeur à un secret, lue sur l'entrée standard.
+    Set {
+        /// Secret.
+        nom: String,
+        /// Namespace.
+        #[arg(short = 'n', long)]
+        namespace: String,
+    },
+    /// Renouvelle un secret généré par Ruche.
+    #[command(group = clap::ArgGroup::new("cible").required(true).args(["nom", "service"]))]
+    Rotate {
+        /// Secret.
+        nom: Option<String>,
+        /// Namespace.
+        #[arg(short = 'n', long)]
+        namespace: String,
+        /// Liste les secrets de ce service à changer après un traçage, sans
+        /// rien changer.
+        #[arg(long)]
+        service: Option<String>,
+    },
+}
+
+/// Actions sur le second facteur.
+#[derive(Debug, Subcommand)]
+pub enum MfaAction {
+    /// Crée une invitation à usage unique, valable 24 h (administrateur).
+    Inviter {
+        /// Personne.
+        personne: String,
+    },
+    /// Enregistre votre application, avec le code d'invitation reçu.
+    Enroler,
+    /// Oublie le second facteur d'une personne (administrateur).
+    Reinitialiser {
+        /// Personne.
+        personne: String,
     },
 }
 
@@ -182,9 +261,32 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             namespace,
         } => delete(&api, kind, name, namespace).await,
         Commande::Status => status(&api).await,
+        Commande::Debug(a) => debug::run(&api, a).await,
+        Commande::Secret { action } => secret::run(&api, action).await,
+        Commande::Mfa { action } => mfa::run(&api, action).await,
         Commande::Audit {
-            action: AuditAction::Verify { file },
-        } => audit_verify(file),
+            action: AuditAction::Verify { file: Some(f) },
+        } => audit_verify_file(f),
+        Commande::Audit {
+            action: AuditAction::Verify { file: None },
+        } => audit_verify(&api).await,
+        Commande::Audit {
+            action:
+                AuditAction::List {
+                    namespace,
+                    service,
+                    action,
+                    depuis,
+                },
+        } => {
+            let q = [
+                ("namespace", namespace),
+                ("service", service),
+                ("action", action),
+                ("depuis", depuis),
+            ];
+            audit_list(&api, &q).await
+        }
     })
 }
 
@@ -399,6 +501,14 @@ async fn status(api: &ApiClient) -> ExitCode {
             if v["verrouille"].as_bool() == Some(true) {
                 println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");
             }
+            for s in secret::exposed(&v) {
+                println!(
+                    "⚠ secret {}/{} lisible pendant un traçage, à changer : {}",
+                    s.namespace,
+                    s.name,
+                    s.command()
+                );
+            }
             ExitCode::SUCCESS
         }
         Ok((_, body)) => fail(error_text(&body)),
@@ -406,11 +516,73 @@ async fn status(api: &ApiClient) -> ExitCode {
     }
 }
 
-fn audit_verify(file: &Path) -> ExitCode {
+async fn audit_list(api: &ApiClient, filters: &[(&str, &Option<String>)]) -> ExitCode {
+    let q: Vec<String> = filters
+        .iter()
+        .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={v}")))
+        .collect();
+    let path = format!("/v1/audit?{}", q.join("&"));
+    match api.request("GET", &path, None, &[]).await {
+        Ok((200, body)) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            println!(
+                "{:<19}  {:<16} {:<16} {:<7} CIBLE",
+                "DATE (UTC)", "QUI", "ACTION", "RÉSULTAT"
+            );
+            for e in v["entrees"].as_array().into_iter().flatten() {
+                let t = |k: &str| e[k].as_str().unwrap_or("").to_owned();
+                let details = e
+                    .get("details")
+                    .map(|d| format!("  {d}"))
+                    .unwrap_or_default();
+                println!(
+                    "{}  {:<16} {:<16} {:<8} {}{details}",
+                    utc(e["at_ms"].as_u64().unwrap_or(0)),
+                    t("actor"),
+                    t("action"),
+                    t("outcome"),
+                    t("target"),
+                );
+            }
+            if v["tronque"].as_bool() == Some(true) {
+                eprintln!("(1000 dernières entrées ; réduisez avec --depuis, -n ou --service)");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((_, body)) => fail(error_text(&body)),
+        Err(e) => fail(e),
+    }
+}
+
+async fn audit_verify(api: &ApiClient) -> ExitCode {
+    match api.request("GET", "/v1/audit/verify", None, &[]).await {
+        Ok((200, body)) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let n = v["entrees"].as_u64().unwrap_or(0);
+            println!("✓ journal d'audit intact : {}", entries(n));
+            if v["ruptures"].as_u64().unwrap_or(0) > 0 {
+                println!(
+                    "⚠ un journal précédent était altéré : voir `ruche audit list --action audit-rompu`"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((_, body)) => fail(error_text(&body)),
+        Err(e) => fail(e),
+    }
+}
+
+fn entries(n: u64) -> String {
+    format!("{n} {}", if n > 1 { "entrées" } else { "entrée" })
+}
+
+fn audit_verify_file(file: &Path) -> ExitCode {
     match ruche_audit::verify(file, None) {
         Ok(r) => {
-            let s = if r.entries > 1 { "entrées" } else { "entrée" };
-            println!("✓ journal d'audit intact : {} {s}", r.entries);
+            println!("✓ chaîne intacte : {}", entries(r.entries));
+            println!(
+                "  sans le démon, la fin du journal n'est pas garantie : lancez `ruche audit verify`"
+            );
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),

@@ -4,8 +4,19 @@
 //! suppression ou refus est inscrit au journal d'audit.
 #![forbid(unsafe_code)]
 
+mod audit;
 mod client;
+mod debug;
+mod inspect;
+mod mfa;
+mod secret;
 mod server;
+mod session;
 
-pub use client::{ApiClient, ClientError};
-pub use server::{ApiContext, Locked, Resolver, Sealer, Validator, serve};
+pub use audit::{FileTrail, Kept, Trail, TrailError, scope};
+pub use client::{ApiClient, ClientError, SessionStream};
+pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
+pub use inspect::SignalError;
+pub use mfa::{Clock, Mfa, MfaRefusal};
+pub use server::{ApiContext, Locked, Refusals, Resolver, Sealer, Validator, serve};
+pub use session::{Live, Net, OpenError, SESSION_MEMORY, SessionSpec, Sessions, Tools};
