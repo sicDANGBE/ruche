@@ -36,6 +36,8 @@ use crate::spec::{Confidentiel, ContainerSpec, FichierSecret, Join, SECRETS_DIR}
 /// Fichiers de l'instance (dossier d'état).
 pub(crate) const SPEC_FILE: &str = "spec.json";
 pub(crate) const PID_FILE: &str = "pid";
+/// Démarrage de la machine pendant lequel l'instance a été créée.
+pub(crate) const BOOT_FILE: &str = "boot";
 pub(crate) const EXIT_FILE: &str = "exit";
 pub(crate) const LOG_FILE: &str = "output.log";
 
