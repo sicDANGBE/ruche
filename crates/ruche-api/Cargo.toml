@@ -27,6 +27,7 @@ thiserror.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 rustix.workspace = true
+ring.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

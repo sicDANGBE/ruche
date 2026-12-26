@@ -318,6 +318,15 @@ impl RuntimeDriver {
         matches!(self.0.rt.status(id), InstanceStatus::Running(_))
     }
 
+    /// Lance une commande dans une instance, avec les droits de l'application.
+    pub fn exec(
+        &self,
+        id: &str,
+        cmd: &[String],
+    ) -> Result<(ruche_runtime::Input, ruche_runtime::Program), String> {
+        self.0.rt.exec(id, cmd, true).map_err(runtime_err)
+    }
+
     /// Plage d'uid d'une instance.
     pub fn range(&self, id: &str) -> Result<UidRange, String> {
         let spec = self.0.rt.spec(id);

@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use assert_cmd::Command;
 use ruche_api::{
-    ApiContext, FileTrail, Locked, LogFile, Mfa, NoDebugger, Operator, Sealer, ServiceView,
-    TraceKeys, serve,
+    ApiContext, FileTrail, Live, Locked, LogFile, Mfa, NoDebugger, OpenError, Operator, Sealer,
+    ServiceView, TraceKeys, serve,
 };
 use ruche_authz::{Identity, Role, RoleBinding};
 use ruche_config::{ObjectKey, SecretSource};
 use ruche_core::{Name, NamespacePath};
+use ruche_debug::trame::Trame;
 use ruche_state::{Options, StateNode};
 
 const PIN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -67,6 +68,28 @@ impl Operator for OneInstance {
         None
     }
     fn restart(&self, _: &NamespacePath, _: &Name) {}
+    fn ready(&self, _: &NamespacePath, _: &Name) -> Vec<String> {
+        vec![INSTANCE.into()]
+    }
+    /// Une commande qui compte ce qu'elle reçoit, et échoue sur « casse ».
+    fn load(&self, _: &str, _: &[String]) -> Result<Live, OpenError> {
+        let (input, mut rx) = tokio::sync::mpsc::channel(4);
+        let (tx, output) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let (mut n, mut end) = (0, ("terminé", 0));
+            while let Some(Trame::Donnees(b)) = rx.recv().await {
+                n += b.len();
+                if b.starts_with(b"casse") {
+                    end = ("terminé", 3);
+                    break;
+                }
+            }
+            let _ = tx.send(Trame::Donnees(format!("reçu {n}\n").into())).await;
+            let (raison, code) = (end.0.into(), end.1);
+            let _ = tx.send(Trame::Cloture { raison, code }).await;
+        });
+        Ok(Live { input, output })
+    }
 }
 
 struct Server {
@@ -552,6 +575,53 @@ fn logs_print_only_the_journal_on_stdout() {
 }
 
 #[test]
+fn load_sends_a_file_or_a_pipe() {
+    let s = server();
+    let f = s.dir.path().join("db.toml");
+    let load = "[load]\ncommand = [\"psql\"]\n";
+    std::fs::write(&f, service("a/x", "db") + load).unwrap();
+    outputs(ruche(&s.socket).args(["apply", "-f"]).arg(&f));
+    let dump = s.dir.path().join("sauvegarde.sql");
+    std::fs::write(&dump, vec![b'x'; 300_000]).unwrap();
+    let cmd = || {
+        let mut c = ruche(&s.socket);
+        c.args(["load", "db", "-n", "a/x"]);
+        c
+    };
+    let (out, err) = outputs(cmd().arg("-f").arg(&dump));
+    assert_eq!(out, "reçu 300000\n");
+    assert!(err.contains("292 Kio envoyés à db"), "{err}");
+    let (out, _) = outputs(cmd().write_stdin("bonjour"));
+    assert_eq!(out, "reçu 7\n");
+    // Le code de la commande est rendu, avec ce que cela implique.
+    let o = cmd().write_stdin("casse").assert().code(3);
+    let err = String::from_utf8_lossy(&o.get_output().stderr).to_string();
+    assert!(
+        err.contains("code 3") && err.contains("--single-transaction"),
+        "{err}"
+    );
+    // Un fichier illisible n'envoie rien.
+    let o = cmd().args(["-f", "/absent.sql"]).assert().failure();
+    let err = String::from_utf8_lossy(&o.get_output().stderr).to_string();
+    assert!(err.contains("/absent.sql"), "{err}");
+    // Une lecture qui échoue en route ne passe pas pour une fin.
+    let o = cmd().arg("-f").arg(s.dir.path()).assert().failure();
+    assert!(o.get_output().stdout.is_empty());
+}
+
+#[test]
+fn load_refusal_says_what_to_add() {
+    let s = with_services(&[("a/x", "web")]);
+    let o = ruche(&s.socket)
+        .args(["load", "web", "-n", "a/x"])
+        .write_stdin("x")
+        .assert()
+        .failure();
+    let err = String::from_utf8_lossy(&o.get_output().stderr).to_string();
+    assert!(err.contains("R1306") && err.contains("[load]"), "{err}");
+}
+
+#[test]
 fn status_says_what_blocks() {
     let s = with_services(&[("a/x", "web"), ("b/y", "api")]);
     let (out, _) = outputs(ruche(&s.socket).arg("status"));
@@ -597,7 +667,7 @@ fn proposed(s: &Server, line: &[&str]) -> Vec<String> {
 #[test]
 fn completion_offers_commands_options_and_live_names() {
     let s = with_services(&[("a/x", "web"), ("b/y", "api"), ("b/y", "web")]);
-    assert_eq!(proposed(&s, &["lo"]), ["logs"]);
+    assert_eq!(proposed(&s, &["log"]), ["logs"]);
     assert_eq!(proposed(&s, &["logs", "--sui"]), ["--suivre"]);
     assert_eq!(proposed(&s, &["get", "por"]), ["porte"]);
     assert_eq!(proposed(&s, &["logs", ""])[..2], ["api", "web"]);

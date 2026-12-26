@@ -20,6 +20,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{ExitCode, Stdio};
+use std::time::Duration;
 
 use nix::sched::CloneFlags;
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
@@ -27,6 +28,7 @@ use nix::sys::wait::WaitStatus;
 use nix::unistd::Pid;
 use rustix::event::{PollFd, PollFlags, poll};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::container::{
     Forked, Res, SPEC_FILE, become_root, ctx, die, fork, open_join, read_report, restrict,
@@ -40,6 +42,8 @@ const FRAME: usize = 64 * 1024;
 /// Code de l'assistant quand le programme n'a pas pu être lancé ou suivi ; la
 /// raison est sur sa sortie d'erreur, qui ne sert qu'à cela.
 const FAILED: u8 = 125;
+/// Temps laissé pour lire ce qu'un programme sorti a écrit.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// Entrée du programme. La détruire avant sa sortie le tue.
 #[derive(Debug)]
@@ -67,15 +71,28 @@ pub struct Program {
     id: String,
     child: tokio::process::Child,
     output: Option<tokio::process::ChildStdout>,
+    /// Fin de lecture, une fois le programme sorti.
+    until: Option<Instant>,
 }
 
 impl Program {
     /// Ce qu'il écrit, sorties normale et d'erreur mêlées ; 0 à la fin.
     pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match &mut self.output {
-            Some(o) => o.read(buf).await,
-            None => Ok(0),
-        }
+        let Some(o) = &mut self.output else {
+            return Ok(0);
+        };
+        let until = match self.until {
+            Some(t) => t,
+            None => tokio::select! {
+                biased;
+                n = o.read(buf) => return n,
+                _ = self.child.wait() => *self.until.insert(Instant::now() + LAST_WORDS),
+            },
+        };
+        // Un enfant qui a changé de session garde la sortie ouverte.
+        tokio::time::timeout_at(until, o.read(buf))
+            .await
+            .unwrap_or(Ok(0))
     }
 
     /// Attend sa fin et rend son code (128 + n s'il est tué par le signal n).
@@ -134,6 +151,7 @@ impl Runtime {
                 id: id.to_owned(),
                 child,
                 output,
+                until: None,
             },
         ))
     }

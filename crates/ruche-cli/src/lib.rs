@@ -6,6 +6,7 @@ mod complete;
 mod debug;
 mod image;
 mod journal;
+mod load;
 mod logs;
 mod mfa;
 mod secret;
@@ -174,6 +175,32 @@ service écrit dans son propre format : son journal n'a pas de niveaux.")]
         /// Namespace.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
+    },
+    /// Envoie des données (une sauvegarde) à un service.
+    ///
+    /// Elles arrivent sur l'entrée de la commande que le service déclare dans
+    /// `[load]`, lancée dans son instance avec les droits de l'application. Un
+    /// envoi interrompu tue la commande : il ne passe jamais pour complet.
+    #[command(after_help = "Exemples :
+  ruche load postgres -n maison/site -f sauvegarde.sql
+  zcat sauvegarde.sql.gz | ruche load postgres -n maison/site
+
+Dans le fichier du service (l'ajouter ne relance pas l'instance) :
+  [load]
+  command = [\"psql\", \"-U\", \"postgres\", \"-v\", \"ON_ERROR_STOP=1\"]
+
+Le code de sortie est celui de la commande. L'audit garde la taille et
+l'empreinte de l'envoi, jamais son contenu.")]
+    Load {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+        /// Fichier à envoyer ; sans lui, l'entrée standard.
+        #[arg(short = 'f', long = "file", value_name = "FICHIER", value_hint = clap::ValueHint::FilePath)]
+        file: Option<PathBuf>,
     },
     /// Journal d'audit.
     Audit {
@@ -463,6 +490,11 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         } => not_yet("`ruche node evict`"),
         Commande::Logs(a) => logs::run(&api, a).await,
         Commande::Restart { service, namespace } => status::restart(&api, service, namespace).await,
+        Commande::Load {
+            service,
+            namespace,
+            file,
+        } => load::run(&api, service, namespace, file.as_deref()).await,
         Commande::Completion { shell } => complete::script(*shell),
         Commande::Help { commande } => aide::print(commande),
         Commande::Apply { file, dry_run } => apply(&api, file, *dry_run).await,
