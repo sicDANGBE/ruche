@@ -173,15 +173,28 @@ def pare_feu(c, o):
         or re.search(r"hook (input|forward) [^}]*?policy drop", nft)
         or lancer("systemctl", "is-active", "firewalld")
     )
-    if ferme:
-        # Les deux sens : entrée (DNS et sorties des conteneurs) et traversée
-        # (services d'un même projet, que Kubernetes fait passer par le pare-feu).
+    if not ferme:
+        return
+
+    def accepte(chaine, motif):
+        return re.search(rf"^-A \S*{chaine}\S* .*{motif}.*-j ACCEPT", regles, re.M | re.I)
+
+    # Les deux sens : entrée (DNS et sorties des conteneurs) et traversée
+    # (services d'un même projet, que Kubernetes fait passer par le pare-feu).
+    interne = re.escape(f"-s {RESEAU} -d {RESEAU}")
+    manque = []
+    if not accepte("input", interne):
+        manque.append(f"ufw allow from {RESEAU} to {RESEAU}")
+    if not accepte("forward", interne):
+        manque.append(f"ufw route allow from {RESEAU} to {RESEAU}")
+    if not accepte("input", rf"--dport {o.https}\b"):
+        manque.append(f"ufw allow {o.https}/tcp")
+    if manque:
         c.attention(
-            f"un pare-feu est actif : autorisez {RESEAU} vers {RESEAU}, en entrée et en traversée,"
-            f" et le port TCP {o.https} s'il doit être joint de l'extérieur. Avec ufw :"
-            f" ufw allow from {RESEAU} to {RESEAU} ; ufw route allow from {RESEAU} to {RESEAU} ;"
-            f" ufw allow {o.https}/tcp"
+            f"un pare-feu est actif et ces règles n'y ont pas été trouvées (écrites ici pour ufw) : {' ; '.join(manque)}"
         )
+    else:
+        c.info("pare-feu actif, règles de Ruche en place")
 
 
 def kubernetes(c):
