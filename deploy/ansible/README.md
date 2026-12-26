@@ -62,7 +62,8 @@ une `porte` ne répond pas en HTTPS.
 Relancez `ansible-playbook installer.yml`. Si le binaire ou un réglage change,
 Ruche redémarre **verrouillé** : ses conteneurs continuent, mais ses sites ne
 répondent plus en HTTPS jusqu'à `ruche unlock`. Il en va de même après un
-redémarrage du serveur. Gardez 2 parts à portée de main.
+redémarrage du serveur. Gardez 2 parts à portée de main. Un nouveau pare-feu ne
+s'applique, lui aussi, qu'au déverrouillage.
 
 `ruche_taille` ne sert qu'à la création du fichier-disque.
 

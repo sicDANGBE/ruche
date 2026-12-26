@@ -5,6 +5,7 @@ fn spec(open: &[u16]) -> FirewallSpec {
         bridge_prefix: "rb-".into(),
         bridges: vec![],
         bridge_tcp_ports: vec![3128],
+        daemon_uid: 0,
         range: (30000, 30299),
         open_ports: open.to_vec(),
     }
@@ -94,6 +95,20 @@ fn a_bridge_reaches_itself_and_nothing_else() {
 }
 
 #[test]
+fn host_reaches_containers_only_from_the_daemon_account() {
+    let mut s = spec(&[]);
+    s.daemon_uid = 990;
+    assert_eq!(
+        text(&s, Chain::Output),
+        [
+            "oifname \"rb-*\" ct state established,related accept",
+            "oifname \"rb-*\" meta skuid 990 accept",
+            "oifname \"rb-*\" drop",
+        ]
+    );
+}
+
+#[test]
 fn nft_messages_golden() {
     let bytes = nft::batch_bytes(&spec(&[30010]), 1);
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -130,6 +145,10 @@ fn applied_ruleset_matches_nft_listing() {
     );
     assert!(
         listing.contains("type filter hook forward priority filter; policy accept;"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("type filter hook output priority filter; policy accept;"),
         "{listing}"
     );
 }

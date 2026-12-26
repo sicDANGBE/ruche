@@ -237,8 +237,8 @@ ports = [443]
 Une sortie de projet doit aussi être permise par un `envol` de son équipe : il en
 faut donc deux, comme dans `examples/maison/3-envols`.
 
-L'`envol` donne le droit de sortir, mais l'application doit aussi passer par le
-proxy de Ruche : voir [Joindre Internet](guide-depuis-kubernetes.md#joindre-internet).
+L'application sort par le proxy de Ruche, dont elle reçoit l'adresse dans
+`HTTPS_PROXY`. Si elle ignore cette variable, elle ne sort pas : voir [Joindre Internet](guide-depuis-kubernetes.md#joindre-internet).
 
 ## `secret`
 

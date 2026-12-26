@@ -79,6 +79,7 @@ fn firewall(bridges: &[String]) -> Result<(), String> {
         bridge_prefix: BRIDGE_PREFIX.into(),
         bridges: bridges.to_vec(),
         bridge_tcp_ports: vec![EGRESS_PORT],
+        daemon_uid: rustix::process::geteuid().as_raw(),
         range: (range.start, range.end()),
         open_ports: vec![],
     })

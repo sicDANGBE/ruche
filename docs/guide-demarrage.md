@@ -37,11 +37,14 @@ systemctl daemon-reload
 tune2fs -O encrypt "$(findmnt -no SOURCE /)"
 
 # Autocomplétion (facultatif), dans un nouveau terminal ensuite.
-ruche completion bash > /etc/bash_completion.d/ruche   # paquet bash-completion
+apt install bash-completion
+ruche completion bash --installer
 ```
 
 Pour zsh et fish : `ruche help completion`. La touche Tab propose les commandes,
 les options, et les noms de services et de namespaces que votre compte peut lire.
+Après `sudo ruche`, elle les demande avec sudo tant qu'il n'a pas de mot de passe à
+redemander. Si Tab propose les dossiers courants, le script n'est pas chargé.
 `ruche help` liste les commandes, `ruche help logs` en détaille une.
 
 ## 3. Vérifier la machine
@@ -180,6 +183,10 @@ le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
 - Une sonde est une page (`http`), un port (`tcp`) ou une commande lancée dans
   l'instance (`exec = ["pg_isready"]`). `command` et `args` changent la commande de
   démarrage de l'image : voir la [référence](reference-objets.md#service).
+- Depuis la machine elle-même, seul `root` joint l'adresse d'un conteneur. Un
+  autre compte attend sans réponse. Pour charger une base, préférez `ruche load` ; sinon,
+  lancez `sudo psql -h <adresse> -U <rôle>`, et non `psql` ou `sudo -u postgres psql`. L'adresse est
+  dans `/var/lib/ruche/instances/<id>/net.json`.
 - Une sonde attend 2 s. Pour un service plus lent, écrivez `timeout = "10s"` dans
   `[probe]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.

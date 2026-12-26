@@ -679,6 +679,55 @@ fn completion_offers_commands_options_and_live_names() {
     assert_eq!(proposed(&s, &["delete", "service", "a"]), ["api"]);
 }
 
+/// Ce que bash propose pour `words`, curseur sur le dernier mot, avec le script
+/// réel. `caller` est la fonction qui appelle la complétion.
+fn bash(s: &Server, caller: &str, words: &[&str]) -> Vec<String> {
+    let bin = assert_cmd::cargo::cargo_bin("ruche");
+    let script = r#"
+source <("$BIN" completion bash)
+ruche() { "$BIN" "$@"; }
+COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); cur=${!#}
+[[ $cur == = ]] && cur=
+eval "$CALLER() { _ruche ruche \"\$cur\" x; }"
+$CALLER
+((${#COMPREPLY[@]})) && printf '%s\n' "${COMPREPLY[@]}"
+complete -p ruche
+"#;
+    let o = Command::new("bash")
+        .args(["--norc", "-c", script, "bash"])
+        .args(words)
+        .env("BIN", bin)
+        .env("CALLER", caller)
+        .env("RUCHE_SOCKET", &s.socket)
+        .assert()
+        .success();
+    let out = String::from_utf8(o.get_output().stdout.clone()).unwrap();
+    let mut out: Vec<String> = out.lines().map(str::to_owned).collect();
+    let how = out.pop().unwrap();
+    assert!(
+        !how.contains("default"),
+        "pas de repli sur les fichiers : {how}"
+    );
+    out
+}
+
+#[test]
+fn bash_script_offers_names_before_options() {
+    let s = with_services(&[("a/x", "web"), ("b/y", "api")]);
+    let get = |w: &[&str]| bash(&s, "direct", w);
+    assert_eq!(get(&["ruche", "logs", ""]), ["api", "web"]);
+    assert!(get(&["ruche", "logs", "-"]).contains(&"--niveau".to_owned()));
+    // Sans nom à proposer, les options restent.
+    assert!(get(&["ruche", "status", ""]).contains(&"--json".to_owned()));
+    // bash coupe `--option=valeur` en trois mots.
+    let logs = ["ruche", "logs", "--niveau", "="];
+    assert_eq!(get(&logs).len(), 4);
+    assert_eq!(get(&[&logs[..], &["err"]].concat()), ["erreur"]);
+    let ns = ["ruche", "logs", "--namespace", "=", "a/x", ""];
+    assert_eq!(get(&ns), ["web"]);
+    assert!(get(&["ruche", "inconnue", "x"]).is_empty());
+}
+
 #[test]
 fn completion_stays_quiet_without_a_daemon() {
     let o = Command::cargo_bin("ruche")
@@ -704,6 +753,7 @@ fn zsh_script_calls_the_function_it_declares() {
     let f = "_clap_dynamic_completer_ruche";
     assert!(out.contains(&format!("function {f}()")), "{out}");
     assert!(out.contains(&format!("{f} \"$@\"")), "{out}");
+    assert!(out.contains("RUCHE_COMPLETE_SUDO="), "{out}");
 }
 
 /// `ruche logs` seul montre le journal de Ruche, démon en marche ou arrêté.
