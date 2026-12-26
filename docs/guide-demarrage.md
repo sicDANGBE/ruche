@@ -33,11 +33,14 @@ systemctl daemon-reload
 tune2fs -O encrypt "$(findmnt -no SOURCE /)"
 
 # Autocomplétion (facultatif), dans un nouveau terminal ensuite.
-ruche completion bash > /etc/bash_completion.d/ruche   # paquet bash-completion
+apt install bash-completion
+ruche completion bash --installer
 ```
 
 Pour zsh et fish : `ruche help completion`. La touche Tab propose les commandes,
 les options, et les noms de services et de namespaces que votre compte peut lire.
+Après `sudo ruche`, elle les demande avec sudo tant qu'il n'a pas de mot de passe à
+redemander. Si Tab propose les dossiers courants, le script n'est pas chargé.
 `ruche help` liste les commandes, `ruche help logs` en détaille une.
 
 ## 3. Vérifier la machine
