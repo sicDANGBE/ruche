@@ -15,6 +15,7 @@ use ruche_debug::ps::{self, Proc};
 use ruche_image::{ImageConfig, LABEL_TMPFS, declared};
 use ruche_net::ProjectNet;
 use ruche_net::link;
+use ruche_proxy::egress::EGRESS_PORT;
 use ruche_reconcile::{Driver, ProbeFuture, RuntimeState, instance_prefix, service_prefix};
 use ruche_runtime::spec::{
     BindMount, Confidentiel, ContainerConfig, ContainerSpec, Join, UidRange, VolumeMount,
@@ -174,6 +175,30 @@ fn all_tmpfs(spec: &ServiceSpec, image: &ImageConfig) -> Vec<String> {
         }
     }
     out
+}
+
+/// Variables qui mènent au proxy de sortie, seul chemin vers l'extérieur.
+/// `voisins` : noms courts à joindre sans lui. Ce que `declared` donne déjà, en
+/// majuscules ou en minuscules, n'est pas touché.
+///
+/// Pas de `HTTP_PROXY` : ce proxy ne prend que des tunnels.
+pub(crate) fn proxy_env<'a>(
+    gateway: Ipv4Addr,
+    voisins: &[String],
+    declared: impl Iterator<Item = &'a str>,
+) -> Vec<(String, String)> {
+    let declared: Vec<String> = declared.map(str::to_ascii_lowercase).collect();
+    let direct = ["localhost", "127.0.0.1", ".internal"]
+        .into_iter()
+        .chain(voisins.iter().map(String::as_str));
+    let vars = [
+        ("https_proxy", format!("http://{gateway}:{EGRESS_PORT}")),
+        ("no_proxy", direct.collect::<Vec<_>>().join(",")),
+    ];
+    vars.into_iter()
+        .filter(|(k, _)| !declared.iter().any(|d| d == k))
+        .flat_map(|(k, v)| [(k.to_ascii_uppercase(), v.clone()), (k.to_owned(), v)])
+        .collect()
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
@@ -806,11 +831,18 @@ impl RuntimeDriver {
         .map_err(|e| err("R0901", e))?
         .map_err(runtime_err)?;
 
+        let mut env = env.to_vec();
+        let of_image = layers.config.env.iter();
+        let declared = of_image
+            .filter_map(|e| Some(e.split_once('=')?.0))
+            .chain(env.iter().map(|(k, _)| k.as_str()));
+        let proxy = proxy_env(gateway, &self.service_names(&spec.namespace), declared);
+        env.extend(proxy);
         let cfg = ContainerConfig {
             id: id.to_string(),
             hostname: spec.name.to_string(),
             image: &layers.config,
-            env: env.to_vec(),
+            env,
             files: files.to_vec(),
             cpu: spec.resources.cpu,
             memory: spec.resources.memory,
@@ -846,6 +878,16 @@ impl RuntimeDriver {
             });
         }
         Ok((cs, secret))
+    }
+
+    /// Services du projet, joignables par leur nom court.
+    pub(crate) fn service_names(&self, ns: &NamespacePath) -> Vec<String> {
+        let state = self.0.state.read();
+        let services = state.list(Kind::Service, Some(ns));
+        services
+            .into_iter()
+            .map(|v| v.value.key().name.to_string())
+            .collect()
     }
 
     fn cleanup(&self, id: &str) -> Result<(), String> {
@@ -1041,6 +1083,29 @@ impl RuntimeDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_env_leaves_declared_variables_alone() {
+        let gw = Ipv4Addr::new(10, 88, 3, 1);
+        let names = |e: Vec<(String, String)>| e.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        let all = proxy_env(gw, &["postgres".into()], ["PORT"].into_iter());
+        let (url, direct) = (
+            "http://10.88.3.1:3128",
+            "localhost,127.0.0.1,.internal,postgres",
+        );
+        let want = [
+            ("HTTPS_PROXY", url),
+            ("https_proxy", url),
+            ("NO_PROXY", direct),
+            ("no_proxy", direct),
+        ];
+        assert_eq!(all, want.map(|(k, v)| (k.to_owned(), v.to_owned())));
+        // Les outils préfèrent l'une ou l'autre casse : les deux restent au service.
+        let e = proxy_env(gw, &[], ["HTTPS_PROXY"].into_iter());
+        assert_eq!(names(e), ["NO_PROXY", "no_proxy"]);
+        let e = proxy_env(gw, &[], ["https_proxy", "No_Proxy"].into_iter());
+        assert!(e.is_empty());
+    }
 
     #[test]
     fn image_tmpfs_labels_join_those_of_the_service() {
