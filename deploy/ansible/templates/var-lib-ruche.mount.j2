@@ -2,10 +2,10 @@
 Description=Disque de Ruche
 
 [Mount]
-What={{ ruche_image_disque }}
+What={{ ruche_support }}
 Where=/var/lib/ruche
 Type=ext4
-Options=loop,nodev,nosuid
+Options={{ 'loop,' if ruche_sur_fichier else '' }}nodev,nosuid
 
 [Install]
 WantedBy=multi-user.target

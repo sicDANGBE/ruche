@@ -28,6 +28,8 @@ KUBECONFIGS = [
     "/root/.kube/config",
 ]
 Gio = 1024**3
+DONNEES = "/var/lib/ruche"
+IMAGE = "/var/lib/ruche.img"  # ruche_disque par défaut
 
 
 def lire(chemin):
@@ -75,17 +77,44 @@ def systeme(c):
         c.attention("SELinux actif : Ruche n'a jamais été essayé avec")
 
 
-def chiffre(dossier):
-    """Le dossier est sur LUKS, directement ou sous LVM/RAID."""
-    source = lancer("findmnt", "-no", "SOURCE", "--target", dossier) or ""
+def chiffre(chemin):
+    """Le dossier ou le disque est sur LUKS, directement ou sous LVM/RAID."""
+    source = chemin if est_disque(chemin) else lancer("findmnt", "-no", "SOURCE", "--target", chemin) or ""
     types = lancer("lsblk", "-sno", "TYPE", source.strip().split("[")[0]) or ""
     return "crypt" in types
 
 
+def est_disque(chemin):
+    return chemin.startswith("/dev/")
+
+
+def support_monte():
+    """Fichier ou disque monté sur /var/lib/ruche, ou None."""
+    source = (lancer("findmnt", "-no", "SOURCE", "--mountpoint", DONNEES) or "").strip()
+    if source.startswith("/dev/loop"):
+        return (lancer("losetup", "-nO", "BACK-FILE", source) or "").strip()
+    return source or None
+
+
 def disque(c, o):
-    dossier = os.path.dirname(o.image)
-    while not os.path.isdir(dossier):
-        dossier = os.path.dirname(dossier)
+    monte = support_monte()
+    if monte and os.path.realpath(monte) != os.path.realpath(o.disque):
+        c.bloque(
+            f"les données de Ruche sont sur {monte}, pas sur {o.disque} : le playbook ne les déplace pas."
+            " Voir « Changer de disque » dans README.md, ou remettez ruche_disque"
+        )
+        return
+    if o.disque != IMAGE and os.path.exists(IMAGE) and not monte:
+        c.bloque(
+            f"un fichier-disque de Ruche existe déjà ({IMAGE}) : Ruche repartirait vide sur {o.disque}."
+            " Déplacez-le (« Changer de disque » dans README.md), ou renommez-le s'il ne sert plus"
+        )
+        return
+
+    dossier = o.disque if est_disque(o.disque) else os.path.dirname(o.disque)
+    if not os.path.exists(dossier):
+        c.bloque(f"{dossier} n'existe pas : créez-le ou montez son disque d'abord, ou corrigez ruche_disque")
+        return
     if chiffre(dossier):
         c.info("disque chiffré (LUKS)")
     elif o.accepter_disque_non_chiffre:
@@ -95,17 +124,42 @@ def disque(c, o):
             "disque non chiffré : les volumes et les secrets restent chiffrés par Ruche, pas le reste."
             " Pour l'accepter : ruche_accepter_disque_non_chiffre: true"
         )
-    if os.path.exists(o.image):
-        c.info(f"{o.image} existe déjà, il sera gardé")
+    if est_disque(o.disque):
+        disque_dedie(c, o.disque)
+    else:
+        fichier_disque(c, o, dossier)
+
+
+def disque_dedie(c, chemin):
+    contenu = lancer("wipefs", "--no-act", "--noheadings", "--output", "TYPE,LABEL", chemin)
+    if contenu is None:
+        c.bloque(f"{chemin} illisible : est-ce bien un disque ou un volume LVM ?")
+    elif not contenu.strip():
+        c.attention(f"{chemin} est vierge : il sera formaté pour Ruche")
+    elif contenu.split() == ["ext4", "ruche"]:
+        c.info(f"{chemin} porte déjà les données de Ruche, il sera gardé")
+    else:
+        c.bloque(f"{chemin} contient déjà quelque chose ({' '.join(contenu.split())}) : Ruche veut un disque vierge, pour lui seul")
+
+
+def fichier_disque(c, o, dossier):
+    actuel = os.path.getsize(o.disque) if os.path.exists(o.disque) else 0
+    if actuel >= o.taille:
+        c.info(f"{o.disque} existe déjà ({actuel // Gio} Gio), il sera gardé")
+        if actuel > o.taille:
+            c.attention("ruche_taille est plus petit que le fichier-disque : le playbook ne le réduit jamais")
         return
     u = shutil.disk_usage(dossier)
-    reste = u.free - o.taille
-    c.info(f"disque : {u.free // Gio} Gio libres sur {u.total // Gio}, Ruche en réserve {o.taille // Gio}")
+    ajout = o.taille - actuel
+    reste = u.free - ajout
+    verbe = f"passe de {actuel // Gio} à {o.taille // Gio}" if actuel else f"en réserve {o.taille // Gio}"
+    c.info(f"disque : {u.free // Gio} Gio libres sur {u.total // Gio}, Ruche {verbe}")
     # kubelet expulse des pods sous 15 % libres (imagefs.available, valeur par défaut).
     if reste < u.total * 0.20:
         c.bloque(
-            f"il resterait {max(reste, 0) // Gio} Gio libres sur {u.total // Gio} : sous 15 %,"
-            " Kubernetes expulse des pods. Libérez de la place ou baissez ruche_taille"
+            f"il resterait {max(reste, 0) // Gio} Gio libres sur {u.total // Gio}, il en faut 20 % :"
+            " un disque presque plein gêne le serveur, et Kubernetes expulse des pods sous 15 %."
+            " Libérez de la place, baissez ruche_taille ou changez ruche_disque"
         )
 
 
@@ -248,7 +302,7 @@ def main():
     a = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     a.add_argument("--https", type=int, default=443)
     a.add_argument("--http", type=int, default=80)
-    a.add_argument("--image", default="/var/lib/ruche.img")
+    a.add_argument("--disque", default=IMAGE)
     a.add_argument("--taille", type=taille, default="20G")
     a.add_argument("--accepter-disque-non-chiffre", action="store_true")
     a.add_argument("--texte", action="store_true", help="sortie lisible au lieu de JSON")

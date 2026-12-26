@@ -1,9 +1,11 @@
-# Retire Ruche et arrête ses conteneurs. Le fichier-disque (volumes, secrets,
+# Retire Ruche et arrête ses conteneurs. Le disque de Ruche (volumes, secrets,
 # état) est gardé, sauf avec -e ruche_effacer_donnees=true. Voir README.md.
 - name: Retirer Ruche
   hosts: ruche
   become: true
   gather_facts: false
+  vars:
+    ruche_support: "{{ ruche_disque | default('/var/lib/ruche.img') }}"
   tasks:
     - name: Arrêter Ruche
       ansible.builtin.systemd_service:
@@ -23,6 +25,14 @@
             echo 1 > $cg/cgroup.kill
             n=0
             while grep -q 'populated 1' $cg/cgroup.events && [ $n -lt 50 ]; do sleep 0.2; n=$((n + 1)); done
+            # Tout est constaté arrêté : le noter, sinon Ruche réinstallé garderait
+            # ces instances « inconnues » et ne relancerait pas leurs services.
+            if ! grep -q 'populated 1' $cg/cgroup.events; then
+              for d in $cg/*/; do
+                i=/var/lib/ruche/instances/$(basename "$d")
+                if [ -d "$i" ] && [ ! -s "$i/exit" ]; then echo 137 > "$i/exit"; fi
+              done
+            fi
             find $cg -depth -type d -exec rmdir {} \; && fait=1
           done
           for l in /sys/class/net/rb-???????? /sys/class/net/rv-????????; do
@@ -60,6 +70,24 @@
 
     - name: Effacer les données de Ruche
       ansible.builtin.file:
-        path: /var/lib/ruche.img
+        path: "{{ ruche_support }}"
         state: absent
-      when: ruche_effacer_donnees | default(false) | bool
+      when:
+        - ruche_effacer_donnees | default(false) | bool
+        - not ruche_support.startswith('/dev/')
+
+    - name: Effacer les données du disque dédié
+      ansible.builtin.shell:
+        # Seulement s'il porte bien le système de fichiers de Ruche.
+        cmd: |
+          set -e
+          [ "$(blkid -p -s LABEL -o value "$DISQUE")" = ruche ] || exit 0
+          wipefs -aq "$DISQUE"
+          echo effacé
+      environment:
+        DISQUE: "{{ ruche_support }}"
+      register: ruche_effacement
+      changed_when: "'effacé' in ruche_effacement.stdout"
+      when:
+        - ruche_effacer_donnees | default(false) | bool
+        - ruche_support.startswith('/dev/')
