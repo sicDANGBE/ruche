@@ -109,7 +109,12 @@
       register: ruche_completion
       changed_when: false
 
-    - name: Installer l'autocomplétion (demande le paquet bash-completion)
+    - name: Installer bash-completion, qui charge l'autocomplétion
+      ansible.builtin.package:
+        name: bash-completion
+        state: present
+
+    - name: Installer l'autocomplétion
       ansible.builtin.copy:
         content: "{{ ruche_completion.stdout }}\n"
         dest: /etc/bash_completion.d/ruche

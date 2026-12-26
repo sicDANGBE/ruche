@@ -14,7 +14,7 @@ ruche-api.workspace = true
 ruche-audit.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["signal", "process"] }
 nix = { workspace = true, features = ["term"] }
 rustix = { workspace = true, features = ["termios"] }
 ruche-debug.workspace = true

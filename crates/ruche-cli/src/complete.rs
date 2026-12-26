@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
 use clap_complete::CompletionCandidate;
-use clap_complete::env::{Bash, CompleteEnv, EnvCompleter, Fish, Zsh};
-use ruche_api::ApiClient;
+use clap_complete::env::{CompleteEnv, EnvCompleter, Fish, Zsh};
+use ruche_api::{ApiClient, ClientError};
 use ruche_config::Kind;
 use serde_json::Value;
 
@@ -16,8 +16,16 @@ use crate::{DEFAULT_SOCKET, fail};
 
 /// Variable posée par le script du shell quand il demande des propositions.
 const VAR: &str = "RUCHE_COMPLETE";
+/// Non vide si la ligne en cours de saisie commence par `sudo`.
+const VAR_SUDO: &str = "RUCHE_COMPLETE_SUDO";
 /// Au-delà, mieux vaut ne rien proposer que bloquer la saisie.
 const TIMEOUT: Duration = Duration::from_millis(800);
+/// sudo et son journal prennent plus de temps.
+const TIMEOUT_SUDO: Duration = Duration::from_secs(2);
+
+/// Celui de clap propose les fichiers du dossier courant quand il n'a rien à
+/// dire, et ne sait pas compléter `--option=valeur`.
+const BASH: &str = include_str!("ruche.bash");
 
 /// Chargé depuis `fpath`, le script de clap ne fait que se déclarer : sans
 /// cet appel, le premier Tab de chaque terminal resterait sans effet.
@@ -45,26 +53,77 @@ pub fn complete_from_env() {
         .complete();
 }
 
-/// Écrit le script qui relie le shell à `ruche`.
-pub(crate) fn script(shell: Shell) -> ExitCode {
-    let s: &dyn EnvCompleter = match shell {
-        Shell::Bash => &Bash,
-        Shell::Zsh => &Zsh,
-        Shell::Fish => &Fish,
+/// Script qui relie le shell à `ruche`.
+fn text(shell: Shell) -> std::io::Result<String> {
+    let clap = |s: &dyn EnvCompleter| {
+        let mut out = Vec::new();
+        s.write_registration(VAR, "ruche", "ruche", "ruche", &mut out)?;
+        String::from_utf8(out).map_err(std::io::Error::other)
     };
-    let mut out = Vec::new();
-    let r = s
-        .write_registration(VAR, "ruche", "ruche", "ruche", &mut out)
-        .map(|()| {
-            if matches!(shell, Shell::Zsh) {
-                out.extend_from_slice(ZSH_AUTOLOAD.as_bytes());
-            }
-        })
-        .and_then(|()| std::io::stdout().write_all(&out));
+    Ok(match shell {
+        Shell::Bash => BASH.to_owned(),
+        Shell::Zsh => {
+            let call = format!("{VAR}=\"zsh\"");
+            let sudo = format!("{call} {VAR_SUDO}=\"${{funcstack[(r)_sudo]}}\"");
+            clap(&Zsh)?.replace(&call, &sudo) + ZSH_AUTOLOAD
+        }
+        Shell::Fish => clap(&Fish)?,
+    })
+}
+
+/// Où le shell cherche le script, pour tous les comptes.
+fn place(shell: Shell) -> &'static Path {
+    Path::new(match shell {
+        Shell::Bash => "/etc/bash_completion.d/ruche",
+        Shell::Zsh => "/usr/local/share/zsh/site-functions/_ruche",
+        Shell::Fish => "/etc/fish/completions/ruche.fish",
+    })
+}
+
+/// `ruche completion <shell> [--installer]`
+pub(crate) fn script(shell: Shell, install: bool) -> ExitCode {
+    let r = text(shell).and_then(|t| match install {
+        true => put(place(shell), &t),
+        false => std::io::stdout().write_all(t.as_bytes()),
+    });
     match r {
+        Ok(()) if install => {
+            let to = place(shell).display();
+            println!("✓ autocomplétion installée dans {to}");
+            println!(
+                "  Ouvrez un nouveau terminal, ou dans celui-ci : {}",
+                match shell {
+                    Shell::Bash | Shell::Fish => format!("source {to}"),
+                    Shell::Zsh => "exec zsh".to_owned(),
+                }
+            );
+            if matches!(shell, Shell::Bash) && !Path::new(BASH_COMPLETION).exists() {
+                eprintln!("⚠ sans le paquet `bash-completion`, bash ne la chargera pas seul");
+                eprintln!("   = aide : `sudo apt install bash-completion`");
+            }
+            ExitCode::SUCCESS
+        }
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if install && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            fail(format!("{} : {e}", place(shell).display()));
+            eprintln!("   = aide : relancez avec `sudo`");
+            ExitCode::FAILURE
+        }
         Err(e) => fail(e),
     }
+}
+
+/// Ce qui charge `/etc/bash_completion.d` à l'ouverture d'un terminal.
+const BASH_COMPLETION: &str = "/usr/share/bash-completion/bash_completion";
+
+fn put(to: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(to, text)?;
+    // Lisible par tous, quel que soit l'umask de root.
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o644))
 }
 
 /// Mots déjà tapés : le shell les passe après `--`.
@@ -74,18 +133,25 @@ fn words() -> Vec<String> {
     a.collect()
 }
 
-/// Valeur déjà tapée d'une option.
+/// Valeur déjà tapée d'une option : `-n x`, `--namespace x` ou `--namespace=x`.
 fn option(words: &[String], names: &[&str]) -> Option<String> {
-    let i = words.iter().position(|w| names.contains(&w.as_str()))?;
-    words.get(i + 1).filter(|v| !v.is_empty()).cloned()
+    let v = words.iter().enumerate().find_map(|(i, w)| {
+        if names.contains(&w.as_str()) {
+            return Some(words.get(i + 1).cloned().unwrap_or_default());
+        }
+        let (name, v) = w.split_once('=')?;
+        names.contains(&name).then(|| v.to_owned())
+    });
+    v.filter(|v| !v.is_empty())
 }
 
 fn namespace_typed(words: &[String]) -> Option<String> {
     option(words, &["-n", "--namespace"])
 }
 
-/// Réponse du démon ; rien s'il est absent, lent, ou refuse.
-fn ask(path: &str) -> Value {
+/// Réponse du démon ; rien s'il est absent, lent, ou refuse. `command` donne la
+/// même réponse en ligne de commande.
+fn ask(path: &str, command: &[&str]) -> Value {
     let socket = option(&words(), &["--socket"])
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("RUCHE_SOCKET").map(PathBuf::from))
@@ -98,17 +164,43 @@ fn ask(path: &str) -> Value {
     };
     let r = rt.block_on(async {
         let api = ApiClient::new(&socket);
-        tokio::time::timeout(TIMEOUT, api.request("GET", path, None, &[])).await
+        let r = tokio::time::timeout(TIMEOUT, api.request("GET", path, None, &[])).await;
+        match r {
+            Ok(Ok((200, b))) => b,
+            Ok(Err(ClientError::Connect { source, .. }))
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+                    && std::env::var_os(VAR_SUDO).is_some_and(|v| !v.is_empty()) =>
+            {
+                with_sudo(&socket, command).await
+            }
+            _ => vec![],
+        }
     });
-    match r {
-        Ok(Ok((200, b))) => serde_json::from_slice(&b).unwrap_or_default(),
-        _ => Value::Null,
+    serde_json::from_slice(&r).unwrap_or_default()
+}
+
+/// Même question par `sudo`, que la personne vient de taper sur cette ligne.
+/// Seulement si sudo n'a pas de mot de passe à demander, et toujours une
+/// lecture fixe : rien de la ligne n'est lancé, sauf la socket choisie.
+async fn with_sudo(socket: &Path, command: &[&str]) -> Vec<u8> {
+    let out = tokio::process::Command::new("sudo")
+        .args(["-n", "ruche", "--socket"])
+        .arg(socket)
+        .args(command)
+        .arg("--json")
+        .env_remove(VAR)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match tokio::time::timeout(TIMEOUT_SUDO, out).await {
+        Ok(Ok(o)) if o.status.success() => o.stdout,
+        _ => vec![],
     }
 }
 
 /// `(namespace, nom)` des objets lisibles d'un type.
 fn list(kind: &str) -> Vec<(String, String)> {
-    let v = ask(&format!("/v1/objects/{kind}"));
+    let v = ask(&format!("/v1/objects/{kind}"), &["get", kind]);
     let keys = v.as_array().into_iter().flatten();
     keys.filter_map(|o| {
         let (_, rest) = o["key"].as_str()?.split_once('/')?;
@@ -176,13 +268,16 @@ pub(crate) fn namespaces() -> Vec<CompletionCandidate> {
         .map(|(ns, _)| ns)
         .collect();
     let all = if typed.is_empty() {
-        let declared = list(Kind::Namespace.as_str()).into_iter();
+        let declared = list(Kind::Namespace.as_str());
+        // Sans réponse du démon, proposer le seul `plateforme` tromperait.
+        let platform = (!declared.is_empty()).then(|| "plateforme".to_owned());
         declared
+            .into_iter()
             .map(|(parent, name)| match parent.as_str() {
                 "plateforme" => name,
                 p => format!("{p}/{name}"),
             })
-            .chain(["plateforme".to_owned()])
+            .chain(platform)
             .collect()
     } else {
         typed
@@ -193,7 +288,7 @@ pub(crate) fn namespaces() -> Vec<CompletionCandidate> {
 /// Instances des services déjà nommés sur la ligne, sinon toutes.
 pub(crate) fn instances() -> Vec<CompletionCandidate> {
     let words = words();
-    let v = ask("/v1/status");
+    let v = ask("/v1/status", &["status"]);
     let all: Vec<&Value> = v["services"].as_array().into_iter().flatten().collect();
     let named = |s: &&&Value| {
         s["nom"]
