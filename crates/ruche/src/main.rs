@@ -9,6 +9,7 @@ mod daemon;
 mod debug;
 mod driver;
 mod edge;
+mod images;
 mod journal;
 mod keyring;
 mod node;

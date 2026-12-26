@@ -168,6 +168,8 @@ pub struct ApiContext {
     pub debugger: Arc<dyn crate::debug::Debugger>,
     /// Services en marche sur ce nœud.
     pub operator: Arc<dyn crate::services::Operator>,
+    /// Magasin et contrôle des images.
+    pub images: Arc<dyn crate::images::Images>,
     /// Dossier du journal du démon.
     pub journal: PathBuf,
     /// Sessions de débogage en cours.
@@ -468,6 +470,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["mfa", "confirmation"]) => crate::mfa::own(ctx, id, req, true).await,
         (Method::POST, ["mfa", p, "invitation"]) => crate::mfa::admin(ctx, id, p, true).await,
         (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
+        (Method::POST, ["images", "check"]) => crate::images::check(ctx, id, req).await,
         (Method::GET, ["journal"]) => crate::journal::read(ctx, who, &query).await,
         (Method::GET, ["watch"]) => watch(ctx, who),
         (method, [action @ ("logs" | "restart"), ns @ .., name]) if !ns.is_empty() => {
@@ -536,7 +539,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/mfa/…, /v1/secrets/…, /v1/debug/…",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check, /v1/debug/…",
             ),
         ),
     }

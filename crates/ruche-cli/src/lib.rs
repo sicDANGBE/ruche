@@ -4,6 +4,7 @@
 mod aide;
 mod complete;
 mod debug;
+mod image;
 mod journal;
 mod logs;
 mod mfa;
@@ -188,6 +189,12 @@ service écrit dans son propre format : son journal n'a pas de niveaux.")]
         #[command(subcommand)]
         action: SecretAction,
     },
+    /// Contrôle d'une image avant de s'en servir.
+    Image {
+        /// Action.
+        #[command(subcommand)]
+        action: ImageAction,
+    },
     /// Second facteur (application d'authentification), exigé pour tracer.
     Mfa {
         /// Action.
@@ -336,6 +343,29 @@ pub enum SecretAction {
     },
 }
 
+/// Actions sur les images.
+#[derive(Debug, Subcommand)]
+pub enum ImageAction {
+    /// Compare une image au profil Ruche, règle par règle.
+    ///
+    /// Le nœud tire l'image et la lit, sans la lancer. Le code de sortie est 1
+    /// si le niveau `durci` la refuserait.
+    #[command(after_help = "Exemples :
+  ruche image check docker.io/library/nginx@sha256:… -n maison/site
+  ruche image check docker.io/library/nginx@sha256:… --json    pour un script")]
+    Check {
+        /// Image, avec son empreinte.
+        image: String,
+        /// Namespace : ses registres permis s'appliquent. Sans lui, tout
+        /// registre convient, mais il faut être administrateur de la plateforme.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Actions sur le second facteur.
 #[derive(Debug, Subcommand)]
 pub enum MfaAction {
@@ -405,6 +435,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         }
         Commande::Debug(a) => debug::run(&api, a).await,
         Commande::Secret { action } => secret::run(&api, action).await,
+        Commande::Image { action } => image::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
         Commande::Audit {
             action: AuditAction::Verify { file: Some(f) },

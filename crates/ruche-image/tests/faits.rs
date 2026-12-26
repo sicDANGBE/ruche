@@ -1,59 +1,13 @@
 //! Faits relevés pendant l'extraction : ce que le magasin ne montre plus
 //! (setuid retiré, fichier effacé par une couche du dessus).
+mod pulled;
 mod support;
 
 use std::path::Path;
 
-use ruche_config::ImageRef;
-use ruche_image::{ImageStore, LayerFacts, Puller, RootfsLayers, ensure, ensure_facts};
+use pulled::pull;
+use ruche_image::{ImageStore, LayerFacts, Puller, ensure, ensure_facts};
 use support::{E, TestRegistry, layer};
-
-struct Pulled {
-    reg: TestRegistry,
-    dir: tempfile::TempDir,
-    store: ImageStore,
-    puller: Puller,
-    image: ImageRef,
-    layers: RootfsLayers,
-}
-
-async fn pull(layers: &[&[E<'_>]]) -> Pulled {
-    let reg = TestRegistry::start().await;
-    let l: Vec<_> = layers.iter().map(|e| reg.put_layer(layer(e))).collect();
-    let m = reg.put_manifest(reg.config(&["sh"]), &l);
-    let dir = tempfile::tempdir().unwrap();
-    let store = ImageStore::open(dir.path()).unwrap();
-    let puller = Puller::new()
-        .unwrap()
-        .with_endpoint(&reg.registry(), &format!("http://{}", reg.addr))
-        .unwrap();
-    let image = reg.image("app", &m);
-    let layers = ensure(&image, &[reg.registry()], &store, &puller)
-        .await
-        .unwrap();
-    Pulled {
-        reg,
-        dir,
-        store,
-        puller,
-        image,
-        layers,
-    }
-}
-
-impl Pulled {
-    /// Faits, couche du haut d'abord, comme `lower_dirs`.
-    async fn facts(&self) -> Vec<LayerFacts> {
-        ensure_facts(
-            &self.image,
-            &[self.reg.registry()],
-            &self.store,
-            &self.puller,
-        )
-        .await
-        .unwrap()
-    }
-}
 
 fn hits(f: &LayerFacts) -> Vec<(&str, &str)> {
     f.secrets

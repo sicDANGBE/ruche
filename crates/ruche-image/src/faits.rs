@@ -202,7 +202,7 @@ fn run(s: &[u8], ok: impl Fn(u8) -> bool) -> usize {
 
 /// Secrets reconnus à leur forme. Le préfixe seul ne suffit pas : les
 /// programmes qui savent lire ces secrets le contiennent aussi.
-fn by_content(data: &[u8]) -> BTreeSet<&'static str> {
+pub(crate) fn by_content(data: &[u8]) -> BTreeSet<&'static str> {
     let mut out = BTreeSet::new();
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let token = |b: u8| word(b) || b == b'-';

@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ruche_api::{LogFile, Running, SignalError, Tools};
-use ruche_config::{Kind, NamespaceSpec, Object, Probe, ServiceSpec};
+use ruche_config::{Kind, Object, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_debug::ps::{self, Proc};
-use ruche_image::{ImageConfig, ImageStore, Puller};
+use ruche_image::ImageConfig;
 use ruche_net::ProjectNet;
 use ruche_net::link;
 use ruche_reconcile::{Driver, RuntimeState, instance_prefix, service_prefix};
@@ -25,6 +25,7 @@ use ruche_state::{Command, StateNode};
 use serde::{Deserialize, Serialize};
 
 use crate::alloc::{self, Alloc};
+use crate::images::{NodeImages, allowed_registries};
 use crate::journal::Archive;
 use crate::keyring::Keyring;
 
@@ -122,8 +123,7 @@ struct Build<'a> {
 struct Inner {
     rt: Runtime,
     helper: PathBuf,
-    images: ImageStore,
-    puller: Puller,
+    images: NodeImages,
     archive: Archive,
     paths: Paths,
     state: Arc<StateNode>,
@@ -155,12 +155,6 @@ fn net_err(e: ruche_net::NetError) -> String {
 }
 
 /// Registres permis : la liste du namespace le plus proche qui en déclare une.
-fn allowed_registries(state: &StateNode, ns: &NamespacePath) -> Vec<String> {
-    let chain = crate::routes::chain(&state.read(), ns);
-    let refs: Vec<&NamespaceSpec> = chain.iter().collect();
-    ruche_authz::effective_registries(&refs)
-}
-
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| err("R0901", format!("{} : {e}", path.display())))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
@@ -173,26 +167,13 @@ impl RuntimeDriver {
     pub fn new(
         paths: Paths,
         cgroup: PathBuf,
-        mirrors: &[String],
+        images: NodeImages,
         state: Arc<StateNode>,
         keyring: Arc<Keyring>,
     ) -> Result<Self, String> {
         let helper = std::env::current_exe().map_err(|e| err("R0901", e))?;
         let rt = Runtime::new(&paths.instances, cgroup, &helper).map_err(runtime_err)?;
         rt.prepare_cgroups().map_err(runtime_err)?;
-        let images = ImageStore::open(&paths.images).map_err(|e| err(e.code(), e))?;
-        let mut puller = Puller::new().map_err(|e| err(e.code(), e))?;
-        for m in mirrors {
-            let (registry, base) = m.split_once('=').ok_or_else(|| {
-                err(
-                    "R0902",
-                    format!("miroir « {m} » : forme attendue registre=https://adresse"),
-                )
-            })?;
-            puller = puller
-                .with_endpoint(registry, base)
-                .map_err(|e| err(e.code(), e))?;
-        }
         let alloc = Alloc::load(&state.read());
         let mut nets = BTreeMap::new();
         if let Ok(dir) = std::fs::read_dir(&paths.instances) {
@@ -209,7 +190,6 @@ impl RuntimeDriver {
             rt,
             helper,
             images,
-            puller,
             archive: Archive::new(paths.journaux.clone()),
             paths,
             state,
@@ -403,9 +383,14 @@ impl RuntimeDriver {
             } else {
                 allowed_registries(&self.0.state, ns)
             };
-            let l = ruche_image::ensure(&t.image, &allowed, &self.0.images, &self.0.puller)
-                .await
-                .map_err(|e| err(e.code(), e))?;
+            let l = ruche_image::ensure(
+                &t.image,
+                &allowed,
+                &self.0.images.store,
+                &self.0.images.puller,
+            )
+            .await
+            .map_err(|e| err(e.code(), e))?;
             config.get_or_insert(l.config);
             dirs.extend(l.lower_dirs);
         }
@@ -620,9 +605,14 @@ impl RuntimeDriver {
     ) -> Result<(), String> {
         let ns = &spec.namespace;
         let allowed = allowed_registries(&self.0.state, ns);
-        let layers = ruche_image::ensure(&spec.image, &allowed, &self.0.images, &self.0.puller)
-            .await
-            .map_err(|e| err(e.code(), e))?;
+        let layers = ruche_image::ensure(
+            &spec.image,
+            &allowed,
+            &self.0.images.store,
+            &self.0.images.puller,
+        )
+        .await
+        .map_err(|e| err(e.code(), e))?;
 
         let (net, addr, range) = {
             let mut alloc = self.0.alloc.lock().await;
@@ -706,9 +696,14 @@ impl RuntimeDriver {
         files: &[(String, String)],
     ) -> Result<(ContainerSpec, Confidentiel), String> {
         let allowed = allowed_registries(&self.0.state, &spec.namespace);
-        let layers = ruche_image::ensure(&spec.image, &allowed, &self.0.images, &self.0.puller)
-            .await
-            .map_err(|e| err(e.code(), e))?;
+        let layers = ruche_image::ensure(
+            &spec.image,
+            &allowed,
+            &self.0.images.store,
+            &self.0.images.puller,
+        )
+        .await
+        .map_err(|e| err(e.code(), e))?;
         let root = self.0.paths.volumes.join(COPIES);
         let volumes = self
             .volumes(spec, root, session.to_owned(), range, None)

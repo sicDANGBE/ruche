@@ -20,6 +20,7 @@ use crate::daemon::ServerOptions;
 use crate::debug::NodeDebugger;
 use crate::driver::{Paths, RuntimeDriver};
 use crate::edge::Edge;
+use crate::images::NodeImages;
 use crate::keyring::{Keyring, SecretReader};
 use crate::operate::NodeOperator;
 
@@ -207,12 +208,13 @@ pub async fn start(
     o: &ServerOptions,
     state: Arc<StateNode>,
     keyring: Arc<Keyring>,
+    images: NodeImages,
 ) -> Result<Node, String> {
     firewall()?;
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
         o.cgroup.clone(),
-        &o.mirrors,
+        images,
         state.clone(),
         keyring.clone(),
     )?;

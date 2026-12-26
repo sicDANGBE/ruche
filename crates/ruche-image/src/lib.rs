@@ -9,12 +9,14 @@ mod allow;
 mod error;
 mod extract;
 mod faits;
+mod profil;
 mod pull;
 mod store;
 
 pub use allow::registry_allowed;
 pub use error::ImageError;
 pub use faits::{LayerFacts, SecretHit};
+pub use profil::{Detail, LABEL_TMPFS, LABEL_VOLUMES, Rule, Status, Verdict, check, declared};
 pub use pull::{Puller, ensure, ensure_facts};
 pub use store::{ImageConfig, ImageStore, RootfsLayers};
 

@@ -9,6 +9,7 @@
 //! ```
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
@@ -120,6 +121,61 @@ impl RootfsLayers {
             }
         }
         None
+    }
+}
+
+/// Liens suivis au plus, comme le noyau.
+const MAX_LINKS: usize = 40;
+/// Taille d'un fichier de l'image lu en mémoire, au plus.
+const MAX_READ: u64 = 64 * 1024 * 1024;
+
+impl RootfsLayers {
+    /// Emplacement réel d'un chemin de l'image, liens symboliques suivis sans
+    /// jamais en sortir : un lien absolu vise la racine de l'image.
+    pub fn resolve(&self, path: impl AsRef<Path>) -> Option<PathBuf> {
+        let push = |todo: &mut Vec<OsString>, p: &Path| {
+            todo.extend(p.components().rev().filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_owned()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            }));
+        };
+        let mut todo = Vec::new();
+        push(&mut todo, path.as_ref());
+        let (mut at, mut links) = (PathBuf::new(), 0);
+        while let Some(part) = todo.pop() {
+            if part == ".." {
+                at.pop();
+                continue;
+            }
+            let next = at.join(&part);
+            let real = self.lookup(&next)?;
+            let meta = fs::symlink_metadata(&real).ok()?;
+            if !meta.file_type().is_symlink() {
+                at = next;
+                continue;
+            }
+            links += 1;
+            if links > MAX_LINKS {
+                return None;
+            }
+            let target = fs::read_link(&real).ok()?;
+            if target.is_absolute() {
+                at = PathBuf::new();
+            }
+            push(&mut todo, &target);
+        }
+        Some(at)
+    }
+
+    /// Contenu d'un fichier de l'image, liens suivis ; `None` s'il est
+    /// absent, spécial ou démesuré.
+    pub fn read(&self, path: impl AsRef<Path>) -> Option<Vec<u8>> {
+        let real = self.lookup(self.resolve(path)?)?;
+        let meta = fs::symlink_metadata(&real).ok()?;
+        (meta.is_file() && meta.len() <= MAX_READ)
+            .then(|| fs::read(&real).ok())
+            .flatten()
     }
 }
 
