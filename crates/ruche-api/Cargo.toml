@@ -8,10 +8,14 @@ publish.workspace = true
 
 [dependencies]
 ruche-core.workspace = true
+ruche-journal.workspace = true
 ruche-config.workspace = true
+ruche-image.workspace = true
 ruche-state.workspace = true
 ruche-audit.workspace = true
 ruche-authz.workspace = true
+ruche-debug.workspace = true
+zeroize.workspace = true
 tokio.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -22,10 +26,13 @@ serde_json.workspace = true
 thiserror.workspace = true
 futures.workspace = true
 getrandom.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+rustix = { workspace = true, features = ["process"] }
+data-encoding.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

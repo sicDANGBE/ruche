@@ -28,6 +28,12 @@ pub enum ClientError {
     Request(#[from] hyper::http::Error),
 }
 
+/// Flux de trames d'une session de débogage.
+pub type SessionStream = TokioIo<hyper::upgrade::Upgraded>;
+
+/// Lignes JSON reçues au fil de l'eau.
+pub type EventLines = Lines<BufReader<DuplexStream>>;
+
 /// Client de l'API locale.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -58,7 +64,7 @@ impl ApiClient {
                 })?;
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-        tokio::spawn(conn);
+        tokio::spawn(conn.with_upgrades());
         let mut req = Request::builder()
             .method(method)
             .uri(path)
@@ -87,20 +93,60 @@ impl ApiClient {
         Ok((status, bytes.to_vec()))
     }
 
-    /// Flux des changements, une ligne JSON par événement.
-    pub async fn watch(&self) -> Result<Lines<BufReader<DuplexStream>>, ClientError> {
-        let resp = self.send("GET", "/v1/watch", None, &[]).await?;
-        let (reader, mut writer) = tokio::io::duplex(64 * 1024);
-        let mut body = resp.into_body();
-        tokio::spawn(async move {
-            while let Some(Ok(frame)) = body.frame().await {
-                if let Some(data) = frame.data_ref()
-                    && writer.write_all(data).await.is_err()
-                {
-                    break;
-                }
-            }
-        });
-        Ok(BufReader::new(reader).lines())
+    /// Ouvre une session de débogage ; un refus rend le code HTTP et le corps.
+    pub async fn session(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<Result<SessionStream, (u16, serde_json::Value)>, ClientError> {
+        let headers = [
+            ("connection", "upgrade"),
+            ("upgrade", crate::session::PROTOCOL),
+        ];
+        let body = body.to_string().into_bytes();
+        let resp = self.send("POST", path, Some(body), &headers).await?;
+        let status = resp.status();
+        if status == hyper::StatusCode::SWITCHING_PROTOCOLS {
+            return Ok(Ok(TokioIo::new(hyper::upgrade::on(resp).await?)));
+        }
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        let v = serde_json::from_slice(&bytes).unwrap_or_default();
+        Ok(Err((status.as_u16(), v)))
     }
+
+    /// Flux des changements, une ligne JSON par événement.
+    pub async fn watch(&self) -> Result<EventLines, ClientError> {
+        let resp = self.send("GET", "/v1/watch", None, &[]).await?;
+        Ok(event_lines(resp))
+    }
+
+    /// Flux de lignes JSON ; un refus rend le code HTTP et le corps.
+    pub async fn stream(
+        &self,
+        path: &str,
+    ) -> Result<Result<EventLines, (u16, serde_json::Value)>, ClientError> {
+        let resp = self.send("GET", path, None, &[]).await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(Ok(event_lines(resp)));
+        }
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        let v = serde_json::from_slice(&bytes).unwrap_or_default();
+        Ok(Err((status.as_u16(), v)))
+    }
+}
+
+fn event_lines(resp: hyper::Response<hyper::body::Incoming>) -> EventLines {
+    let (reader, mut writer) = tokio::io::duplex(64 * 1024);
+    let mut body = resp.into_body();
+    tokio::spawn(async move {
+        while let Some(Ok(frame)) = body.frame().await {
+            if let Some(data) = frame.data_ref()
+                && writer.write_all(data).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    BufReader::new(reader).lines()
 }

@@ -6,15 +6,28 @@
 #![forbid(unsafe_code)]
 
 mod allow;
+mod compte;
 mod error;
 mod extract;
+mod faits;
+mod harden;
+mod profil;
 mod pull;
+mod sbom;
 mod store;
 
 pub use allow::registry_allowed;
+pub use compte::{Account, account};
 pub use error::ImageError;
-pub use pull::{Puller, ensure};
+pub use faits::{LayerFacts, SecretHit};
+pub use harden::{Change, HardenOptions, LABEL_SOURCE, harden, plan};
+pub use profil::{Detail, LABEL_TMPFS, LABEL_VOLUMES, Rule, Status, Verdict, check, declared};
+pub use pull::{Puller, ensure, ensure_facts};
+pub use sbom::{Sbom, generate};
 pub use store::{ImageConfig, ImageStore, RootfsLayers};
+
+/// Registre des images faites sur ce nœud par `ruche harden`, jamais tiré.
+pub const LOCAL: &str = "local";
 
 /// Vérifie qu'une empreinte est de la forme `sha256:<64 hex minuscules>` et
 /// renvoie la partie hexadécimale.

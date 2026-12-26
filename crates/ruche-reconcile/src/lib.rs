@@ -6,7 +6,8 @@ pub mod plan;
 pub mod probe;
 mod reconciler;
 
+pub use plan::InstanceState;
 pub use reconciler::{
-    Driver, Fencer, Reconciler, RuntimeState, STOP_GRACE, SecretError, Secrets, ServiceStatus,
-    config_hash, service_prefix,
+    Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, STOP_GRACE, SecretError, Secrets,
+    ServiceStatus, config_hash, instance_prefix, service_prefix,
 };

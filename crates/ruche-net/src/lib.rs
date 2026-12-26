@@ -2,6 +2,7 @@
 //! (encodeur netlink maison, sans libnftnl) et plage de ports du cluster.
 #![deny(unsafe_code)]
 
+pub mod capture;
 mod error;
 mod ipam;
 pub mod link;

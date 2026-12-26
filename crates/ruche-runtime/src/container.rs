@@ -31,7 +31,7 @@ use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 use rustix::thread::{CapabilitySet, CapabilitySets};
 
 use crate::cgroup::Cgroup;
-use crate::spec::ContainerSpec;
+use crate::spec::{Confidentiel, ContainerSpec, FichierSecret, Join, SECRETS_DIR};
 
 /// Fichiers de l'instance (dossier d'état).
 pub(crate) const SPEC_FILE: &str = "spec.json";
@@ -100,7 +100,23 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
         format!("{}", instance.join(SPEC_FILE).display())
     })?;
     let spec: ContainerSpec = ctx(serde_json::from_slice(&raw), || "spec illisible".into())?;
-    let seccomp = crate::seccomp::build_filter()?;
+    let secret = ctx(Confidentiel::lire(std::io::stdin().lock()), || {
+        "environnement non reçu".into()
+    })?;
+    // Session de débogage : l'entrée standard est un canal vers le démon, qui
+    // recevra par là le terminal.
+    let channel = if spec.tty {
+        Some(ctx(std::io::stdin().as_fd().try_clone_to_owned(), || {
+            "canal du démon".into()
+        })?)
+    } else {
+        None
+    };
+    let (profile, join) = match &spec.join {
+        Some(j) => (crate::seccomp::Profile::Trace, Some(open_join(j)?)),
+        None => (crate::seccomp::Profile::Normal, None),
+    };
+    let seccomp = crate::seccomp::build_filter(profile)?;
 
     // Cgroup d'abord : tous les descendants y naissent.
     let cg = Cgroup::new(cgroup_dir.to_path_buf());
@@ -159,11 +175,15 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
         Forked::Child => {
             drop((ready_r, mapped_w, pid_r, report_r));
             stage1(
-                &spec, netns, ready_w, mapped_r, pid_w, report_w, log, exit_file, &seccomp,
+                &spec, secret, netns, join, ready_w, mapped_r, pid_w, report_w, log, exit_file,
+                channel, &seccomp,
             )
         }
         Forked::Parent(p1) => {
-            drop((ready_w, mapped_r, pid_w, report_w, log, exit_file, netns));
+            drop(secret);
+            drop((
+                ready_w, mapped_r, pid_w, report_w, log, exit_file, netns, join, channel,
+            ));
             // P0 quitte le cgroup de l'instance : un cgroup.kill ne doit pas l'atteindre.
             if let Some(home) = &home {
                 let _ = fs::write(home.join("cgroup.procs"), std::process::id().to_string());
@@ -183,6 +203,26 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
                 }
             }
         }
+    }
+}
+
+/// Tient le conteneur à rejoindre par un descripteur, puis vérifie que c'est
+/// bien lui : un pid réutilisé n'est plus dans son cgroup.
+fn open_join(j: &Join) -> Res<OwnedFd> {
+    let gone = || format!("le conteneur du processus {} n'est plus en marche", j.pid);
+    let raw = i32::try_from(j.pid).ok();
+    let pid = raw
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(gone)?;
+    let fd = ctx(
+        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()),
+        gone,
+    )?;
+    let procs = ctx(fs::read_to_string(j.cgroup.join("cgroup.procs")), gone)?;
+    if procs.lines().any(|l| l == j.pid.to_string()) {
+        Ok(fd)
+    } else {
+        Err(gone())
     }
 }
 
@@ -206,13 +246,16 @@ fn parent(
     if ready.read(&mut b).unwrap_or(0) != 1 {
         return Err(read_report(report).unwrap_or_else(|| "l'étape userns a échoué".into()));
     }
-    let map = format!("0 {} {}\n", spec.uid_range.start, spec.uid_range.len);
-    ctx(fs::write(format!("/proc/{p1}/uid_map"), &map), || {
-        "uid_map".into()
-    })?;
-    ctx(fs::write(format!("/proc/{p1}/gid_map"), &map), || {
-        "gid_map".into()
-    })?;
+    // Un espace rejoint a déjà ses correspondances.
+    if spec.join.is_none() {
+        let map = format!("0 {} {}\n", spec.uid_range.start, spec.uid_range.len);
+        ctx(fs::write(format!("/proc/{p1}/uid_map"), &map), || {
+            "uid_map".into()
+        })?;
+        ctx(fs::write(format!("/proc/{p1}/gid_map"), &map), || {
+            "gid_map".into()
+        })?;
+    }
     ctx(File::from(mapped).write_all(b"m"), || {
         "synchronisation".into()
     })?;
@@ -236,13 +279,16 @@ fn read_report(report: OwnedFd) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn stage1(
     spec: &ContainerSpec,
+    secret: Confidentiel,
     netns: Option<File>,
+    join: Option<OwnedFd>,
     ready: OwnedFd,
     mapped: OwnedFd,
     pid_w: OwnedFd,
     report: OwnedFd,
     log: File,
     exit_file: File,
+    channel: Option<OwnedFd>,
     seccomp: &[seccompiler::BpfProgram],
 ) -> ! {
     let r = (|| -> Res<()> {
@@ -252,9 +298,18 @@ fn stage1(
                 || "rejoindre le netns".into(),
             )?;
         }
-        ctx(nix::sched::unshare(CloneFlags::CLONE_NEWUSER), || {
-            "userns".into()
-        })?;
+        match &join {
+            Some(target) => ctx(
+                nix::sched::setns(
+                    target.as_fd(),
+                    CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWPID,
+                ),
+                || "rejoindre l'instance".into(),
+            )?,
+            None => ctx(nix::sched::unshare(CloneFlags::CLONE_NEWUSER), || {
+                "userns".into()
+            })?,
+        }
         ctx(rustix::io::write(&ready, b"r"), || "synchronisation".into())?;
         let mut b = [0u8; 1];
         if rustix::io::read(&mapped, &mut b).unwrap_or(0) != 1 {
@@ -262,10 +317,12 @@ fn stage1(
         }
         become_root()?;
         let mut flags = CloneFlags::CLONE_NEWNS
-            | CloneFlags::CLONE_NEWPID
             | CloneFlags::CLONE_NEWUTS
             | CloneFlags::CLONE_NEWIPC
             | CloneFlags::CLONE_NEWCGROUP;
+        if join.is_none() {
+            flags |= CloneFlags::CLONE_NEWPID;
+        }
         if spec.netns.is_none() {
             flags |= CloneFlags::CLONE_NEWNET;
         }
@@ -277,7 +334,7 @@ fn stage1(
     match fork() {
         Ok(Forked::Child) => {
             drop(pid_w);
-            init(spec, report, log, exit_file, seccomp)
+            init(spec, secret, report, log, exit_file, channel, seccomp)
         }
         Ok(Forked::Parent(p2)) => {
             let _ = rustix::io::write(&pid_w, p2.as_raw().to_string().as_bytes());
@@ -303,17 +360,23 @@ fn become_root() -> Res<()> {
     )
 }
 
-/// P2 : pid 1 du conteneur.
+/// P2 : pid 1 du conteneur, ou simple processus de l'espace rejoint.
 fn init(
     spec: &ContainerSpec,
+    secret: Confidentiel,
     report: OwnedFd,
     log: File,
     exit_file: File,
+    channel: Option<OwnedFd>,
     seccomp: &[seccompiler::BpfProgram],
 ) -> ! {
-    if let Err(e) = prepare(spec, &log) {
+    if let Err(e) = prepare(spec, &secret.fichiers, &log) {
         die(&report, &e);
     }
+    let tty = match channel.as_ref().map(open_tty).transpose() {
+        Ok(t) => t,
+        Err(e) => die(&report, &e),
+    };
     // Signaux bloqués avant le fork : aucun ne se perd entre les deux.
     let mut set = SigSet::empty();
     set.add(Signal::SIGCHLD);
@@ -332,14 +395,29 @@ fn init(
         Ok(Forked::Child) => {
             drop(exit_file);
             let _ = nix::sys::signal::sigprocmask(SigmaskHow::SIG_UNBLOCK, Some(&set), None);
-            if let Err(e) = crate::landlock::restrict(&spec.writable_paths, &log) {
+            let r = match &tty {
+                // Le noyau refuse `ptrace` à un traceur sous Landlock.
+                Some(t) if spec.join.is_some() => take_tty(t).and_then(|()| {
+                    let watch = spec.join.as_ref().is_some_and(|j| j.watch);
+                    match channel.filter(|_| watch) {
+                        Some(c) => submit_execs(&c),
+                        None => Ok(()),
+                    }
+                }),
+                Some(t) => {
+                    take_tty(t).and_then(|()| crate::landlock::restrict(&session_writable(), &log))
+                }
+                None => crate::landlock::restrict(&spec.writable_paths, &log),
+            };
+            if let Err(e) = r {
                 die(&report, &e);
             }
             let err = std::process::Command::new(&spec.args[0])
                 .args(&spec.args[1..])
                 .env_clear()
                 .envs(
-                    spec.env
+                    secret
+                        .env
                         .iter()
                         .map(|e| e.split_once('=').unwrap_or((e, ""))),
                 )
@@ -349,9 +427,56 @@ fn init(
         Ok(Forked::Parent(c)) => c,
         Err(e) => die(&report, &e),
     };
+    // L'init vit aussi longtemps que la charge : il oublie les secrets.
+    drop(secret);
     // Plus rien à signaler : seule la charge garde le tube jusqu'à son exec.
     drop(report);
+    // Seule la session tient le terminal : il se ferme avec elle.
+    drop(tty);
     supervise(child, &set, exit_file)
+}
+
+/// À partir d'ici, tout `exec`, à commencer par celui de la session, attend
+/// l'accord du démon.
+fn submit_execs(channel: &OwnedFd) -> Res<()> {
+    let what = || "surveillance des programmes".to_string();
+    let listener = ctx(crate::execwatch::install(), what)?;
+    ctx(crate::debug::send_fd(channel, listener.as_fd()), what)
+}
+
+/// Ouvre un terminal dans le `devpts` du conteneur, envoie le côté maître au
+/// démon et garde l'autre pour la session.
+fn open_tty(channel: &OwnedFd) -> Res<OwnedFd> {
+    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let master = ctx(openpt(flags), || "terminal".into())?;
+    ctx(unlockpt(&master), || "terminal".into())?;
+    let slave = ctx(ioctl_tiocgptpeer(&master, flags), || "terminal".into())?;
+    ctx(crate::debug::send_fd(channel, master.as_fd()), || {
+        "envoi du terminal au démon".into()
+    })?;
+    Ok(slave)
+}
+
+/// Prend le terminal comme terminal de contrôle et comme entrées-sorties.
+fn take_tty(slave: &OwnedFd) -> Res<()> {
+    let what = || "terminal de contrôle".to_string();
+    ctx(rustix::process::setsid(), what)?;
+    ctx(rustix::process::ioctl_tiocsctty(slave), what)?;
+    ctx(rustix::stdio::dup2_stdin(slave), what)?;
+    ctx(rustix::stdio::dup2_stdout(slave), what)?;
+    ctx(rustix::stdio::dup2_stderr(slave), what)
+}
+
+/// Une session écrit partout chez elle, jamais dans la racine de l'application.
+fn session_writable() -> Vec<String> {
+    fs::read_dir("/")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().display().to_string())
+        .filter(|p| p != crate::debug::CIBLE)
+        .collect()
 }
 
 /// Boucle de l'init : relaie les signaux, ramasse les zombies, écrit le code de sortie.
@@ -382,7 +507,7 @@ fn finish(exit_file: &mut File, code: i32) -> ! {
 }
 
 /// Montages, pivot_root, nom d'hôte, sorties, limites, identité, capacités.
-fn prepare(spec: &ContainerSpec, log: &File) -> Res<()> {
+fn prepare(spec: &ContainerSpec, secrets: &[FichierSecret], log: &File) -> Res<()> {
     let root = &spec.rootfs;
     ctx(
         rustix::mount::mount_change(
@@ -490,7 +615,13 @@ fn prepare(spec: &ContainerSpec, log: &File) -> Res<()> {
         if b.readonly {
             flags |= MountFlags::RDONLY;
         }
+        if b.noexec {
+            flags |= MountFlags::NOEXEC;
+        }
         remount(&target, flags)?;
+    }
+    if !secrets.is_empty() {
+        mount_secrets(root, secrets, spec.uid, spec.gid)?;
     }
     for f in crate::spec::MASKED_FILES {
         let target = at(f);
@@ -554,6 +685,18 @@ fn prepare(spec: &ContainerSpec, log: &File) -> Res<()> {
         || "RLIMIT_NOFILE".into(),
     )?;
 
+    // Un vidage mémoire écrirait les secrets de l'application sur l'hôte.
+    ctx(
+        rustix::process::setrlimit(
+            rustix::process::Resource::Core,
+            rustix::process::Rlimit {
+                current: Some(0),
+                maximum: Some(0),
+            },
+        ),
+        || "RLIMIT_CORE".into(),
+    )?;
+
     drop_privileges(spec)?;
     if spec.no_new_privs {
         ctx(rustix::thread::set_no_new_privs(true), || {
@@ -564,6 +707,41 @@ fn prepare(spec: &ContainerSpec, log: &File) -> Res<()> {
         format!("dossier de travail {}", spec.cwd)
     })?;
     Ok(())
+}
+
+/// Écrit les secrets dans un tmpfs de l'instance, puis le passe en lecture
+/// seule. Le dossier se traverse mais ne se liste pas (0711) ; chaque fichier
+/// n'est lisible que de l'utilisateur de l'application.
+fn mount_secrets(root: &Path, secrets: &[FichierSecret], uid: u32, gid: u32) -> Res<()> {
+    let dir = root.join(SECRETS_DIR.trim_start_matches('/'));
+    mkdir(&dir)?;
+    mount_fs(
+        "tmpfs",
+        &dir,
+        "tmpfs",
+        MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        Some("mode=711,size=1m"),
+    )?;
+    for s in secrets {
+        let name = Path::new(&s.chemin)
+            .strip_prefix(SECRETS_DIR)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|n| !n.is_empty() && *n != ".." && !n.contains('/'))
+            .ok_or_else(|| format!("chemin de secret refusé : {}", s.chemin))?;
+        let what = || format!("secret {}", s.chemin);
+        let mut f = ctx(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .open(dir.join(name)),
+            what,
+        )?;
+        ctx(f.write_all(&s.contenu), what)?;
+        ctx(std::os::unix::fs::fchown(&f, Some(uid), Some(gid)), what)?;
+    }
+    remount_ro(&dir)
 }
 
 fn allowed_caps(spec: &ContainerSpec) -> Res<CapabilitySet> {
@@ -584,6 +762,13 @@ fn drop_privileges(spec: &ContainerSpec) -> Res<()> {
             }
         }
     }
+    let tracer = spec.join.is_some();
+    if tracer {
+        // Sans quoi quitter l'uid 0 les effacerait.
+        ctx(rustix::thread::set_keep_capabilities(true), || {
+            "capacités".into()
+        })?;
+    }
     let gid = rustix::process::Gid::from_raw(spec.gid);
     let uid = rustix::process::Uid::from_raw(spec.uid);
     let groups: Vec<_> = spec
@@ -600,7 +785,7 @@ fn drop_privileges(spec: &ContainerSpec) -> Res<()> {
     ctx(rustix::thread::set_thread_res_uid(uid, uid, uid), || {
         "uid".into()
     })?;
-    let effective = if spec.uid == 0 {
+    let effective = if spec.uid == 0 || tracer {
         keep
     } else {
         CapabilitySet::empty()
@@ -608,14 +793,27 @@ fn drop_privileges(spec: &ContainerSpec) -> Res<()> {
     let sets = CapabilitySets {
         effective,
         permitted: effective,
-        inheritable: CapabilitySet::empty(),
+        inheritable: if tracer {
+            effective
+        } else {
+            CapabilitySet::empty()
+        },
     };
     ctx(rustix::thread::set_capabilities(None, sets), || {
         "capacités".into()
     })?;
     ctx(rustix::thread::clear_ambient_capability_set(), || {
         "capacités ambiantes".into()
-    })
+    })?;
+    if tracer {
+        for cap in effective.iter() {
+            ctx(
+                rustix::thread::configure_capability_in_ambient_set(cap, true),
+                || "capacités ambiantes".into(),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn mkdir(p: &Path) -> Res<()> {

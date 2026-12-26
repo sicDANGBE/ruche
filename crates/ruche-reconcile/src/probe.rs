@@ -31,7 +31,7 @@ pub async fn http(addr: SocketAddr, path: &str, timeout: Duration) -> Result<(),
 }
 
 /// Raison d'une sonde sans réponse dans le délai.
-pub(crate) fn timed_out(timeout: Duration) -> String {
+fn timed_out(timeout: Duration) -> String {
     format!("pas de réponse en {} s", timeout.as_secs_f64())
 }
 

@@ -469,6 +469,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+ "clap_lex",
+ "is_executable",
+ "shlex",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1558,6 +1570,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "is_executable"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2496,7 +2517,9 @@ dependencies = [
  "assert_cmd",
  "bytes",
  "clap",
+ "data-encoding",
  "flate2",
+ "futures",
  "hex",
  "hickory-proto",
  "http-body-util",
@@ -2510,14 +2533,17 @@ dependencies = [
  "ruche-cli",
  "ruche-config",
  "ruche-core",
+ "ruche-debug",
  "ruche-dns",
  "ruche-image",
+ "ruche-journal",
  "ruche-net",
  "ruche-proxy",
  "ruche-reconcile",
  "ruche-runtime",
  "ruche-secrets",
  "ruche-state",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -2534,6 +2560,7 @@ name = "ruche-api"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "data-encoding",
  "futures",
  "getrandom 0.4.4",
  "http-body-util",
@@ -2543,12 +2570,17 @@ dependencies = [
  "ruche-authz",
  "ruche-config",
  "ruche-core",
+ "ruche-debug",
+ "ruche-image",
+ "ruche-journal",
  "ruche-state",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2556,12 +2588,24 @@ name = "ruche-audit"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytes",
+ "data-encoding",
  "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "ring",
  "ruche-config",
+ "ruche-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -2578,9 +2622,15 @@ name = "ruche-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "clap_complete",
+ "nix",
  "ruche-api",
  "ruche-audit",
  "ruche-config",
+ "ruche-core",
+ "ruche-debug",
+ "ruche-journal",
+ "rustix",
  "serde_json",
  "tokio",
 ]
@@ -2601,6 +2651,21 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "ruche-debug"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "getrandom 0.4.4",
+ "ring",
+ "ruche-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -2629,6 +2694,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "ruche-config",
+ "ruche-core",
  "rustix",
  "rustls",
  "serde",
@@ -2638,6 +2704,16 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml_edit",
+]
+
+[[package]]
+name = "ruche-journal"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2646,6 +2722,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "hex",
+ "libc",
  "nix",
  "ruche-config",
  "ruche-core",
@@ -2673,6 +2750,7 @@ dependencies = [
  "rcgen",
  "ruche-config",
  "ruche-core",
+ "ruche-journal",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -2705,7 +2783,9 @@ dependencies = [
  "libc",
  "nix",
  "ruche-core",
+ "ruche-debug",
  "ruche-image",
+ "ruche-journal",
  "rustix",
  "seccompiler",
  "serde",
@@ -2713,6 +2793,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

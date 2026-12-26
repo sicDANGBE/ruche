@@ -8,8 +8,12 @@
 
 mod cgroup;
 mod container;
+pub mod debug;
 mod error;
+pub mod execwatch;
+mod garde;
 mod instance;
+pub mod journal;
 mod landlock;
 pub mod prereq;
 pub mod probe;
@@ -20,4 +24,5 @@ pub mod volume;
 
 pub use container::run_main;
 pub use error::RuntimeError;
+pub use garde::{Garde, garde_main};
 pub use instance::{InstanceStatus, Runtime};

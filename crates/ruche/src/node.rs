@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use ruche_config::{Kind, Object, ServiceSpec};
 use ruche_core::NamespacePath;
 use ruche_dns::{DnsServer, Zone};
+use ruche_journal::Level;
 use ruche_net::PortRange;
 use ruche_net::nft::{self, FirewallSpec};
 use ruche_reconcile::{Fencer, Reconciler};
@@ -16,9 +17,12 @@ use ruche_state::{StateNode, VolumeKey};
 use tokio::sync::watch;
 
 use crate::daemon::ServerOptions;
+use crate::debug::NodeDebugger;
 use crate::driver::{Paths, RuntimeDriver};
 use crate::edge::Edge;
+use crate::images::NodeImages;
 use crate::keyring::{Keyring, SecretReader};
+use crate::operate::NodeOperator;
 
 /// Rythme de la boucle de réconciliation.
 const TICK: Duration = Duration::from_secs(1);
@@ -29,6 +33,10 @@ const BRIDGE_PREFIX: &str = "rb-";
 /// Sous-systèmes en marche.
 #[derive(Debug)]
 pub struct Node {
+    /// Débogage des instances.
+    pub debugger: Arc<NodeDebugger>,
+    /// État, journaux et relances des services.
+    pub operator: Arc<NodeOperator>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -77,7 +85,7 @@ fn firewall() -> Result<(), String> {
     let sysctl = "/proc/sys/net/ipv4/ip_local_reserved_ports";
     let existing = std::fs::read_to_string(sysctl).unwrap_or_default();
     if let Err(e) = std::fs::write(sysctl, ruche_net::reserved_ports_sysctl(&existing, &range)) {
-        eprintln!("ruche : avertissement : {sysctl} : {e}");
+        ruche_journal::warn!("{sysctl} : {e}");
     }
     Ok(())
 }
@@ -146,7 +154,7 @@ async fn sync_dns(
             Err(e) => {
                 let msg = e.to_string();
                 if failed.get(&ns) != Some(&msg) {
-                    eprintln!("ruche : DNS du projet {ns} : {msg}");
+                    ruche_journal::error!("DNS du projet {ns} : {msg}");
                     failed.insert(ns, msg);
                 }
             }
@@ -154,7 +162,7 @@ async fn sync_dns(
     }
 }
 
-/// Journalise les changements d'état des services (journald via stderr).
+/// Journalise les changements d'état des services.
 fn log_changes(
     before: &BTreeMap<String, ruche_reconcile::ServiceStatus>,
     now: &BTreeMap<String, ruche_reconcile::ServiceStatus>,
@@ -172,9 +180,33 @@ fn log_changes(
     };
     for (name, s) in now {
         if before.get(name).map(shape) != Some(shape(s)) {
+            let level = match s.problem {
+                true => Level::Error,
+                false => Level::Info,
+            };
             let msg = s.message.as_deref().unwrap_or("");
-            eprintln!("ruche : {name} : {} prête(s) {msg}", s.ready.len());
+            let text = format!("{name} : {} prête(s) {msg}", s.ready.len());
+            ruche_journal::emit(level, text.trim_end());
         }
+    }
+}
+
+/// Borne les journaux des instances, à part de la réconciliation : tirer une
+/// image peut la retenir plusieurs minutes.
+async fn trim_logs(debugger: Arc<NodeDebugger>) {
+    let mut told: Vec<String> = Vec::new();
+    let mut interval = tokio::time::interval(TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let d = debugger.clone();
+        let Ok(failed) = tokio::task::spawn_blocking(move || d.trim_logs()).await else {
+            continue;
+        };
+        for e in failed.iter().filter(|e| !told.contains(e)) {
+            ruche_journal::error!("journal d'instance non borné : {e}");
+        }
+        told = failed;
     }
 }
 
@@ -195,16 +227,25 @@ pub async fn start(
     o: &ServerOptions,
     state: Arc<StateNode>,
     keyring: Arc<Keyring>,
+    images: NodeImages,
 ) -> Result<Node, String> {
     firewall()?;
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
         o.cgroup.clone(),
-        &o.mirrors,
+        images,
         state.clone(),
         keyring.clone(),
     )?;
+    let purged = driver.purger_specs();
+    if purged > 0 {
+        ruche_journal::warn!(
+            "secrets retirés de {purged} fichier(s) écrits par une version antérieure ; \
+             si d'autres comptes existent sur cette machine, changez ces secrets"
+        );
+    }
     let keyring_for_edge = keyring.clone();
+    let keyring_for_debug = keyring.clone();
     let mut rec = Reconciler::new(
         driver.clone(),
         SecretReader(keyring),
@@ -212,34 +253,61 @@ pub async fn start(
     );
     let adopted = rec.adopt().await?;
     if adopted > 0 {
-        eprintln!("ruche : {adopted} instance(s) reprise(s)");
+        ruche_journal::info!("{adopted} instance(s) reprise(s)");
     }
     let endpoints = rec.endpoints();
     let upstream = upstream_dns();
     let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge)?;
+    let debugger = NodeDebugger::start(
+        driver.clone(),
+        SecretReader(keyring_for_debug),
+        &o.data.join("debug"),
+        &o.cgroup,
+    )
+    .await?;
+    let operator = Arc::new(NodeOperator::new(driver.clone()));
+    let shared = operator.clone();
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
         let mut failed = BTreeMap::new();
         let mut last = BTreeMap::new();
+        let mut told: Vec<String> = Vec::new();
+        let mut names = None;
         let mut interval = tokio::time::interval(TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
             let specs = services(&state);
+            for (ns, name) in shared.take_restarts() {
+                rec.restart(&ns, &name);
+            }
             rec.tick(&specs, start.elapsed()).await;
             for e in rec.take_events() {
-                eprintln!("ruche : {e}");
+                ruche_journal::warn!("{e}");
             }
             let status = rec.status();
+            shared.publish(status.clone());
+            // Un service supprimé puis recréé ne montre pas les anciens journaux.
+            let now: Vec<String> = status.keys().cloned().collect();
+            if names.as_ref() != Some(&now) {
+                driver.prune_logs();
+                names = Some(now);
+            }
             log_changes(&last, &status);
             last = status;
             let eps = endpoints.borrow().clone();
             sync_dns(&driver, &state, &eps, &mut dns, &mut failed, upstream).await;
             let (table, log) = driver.route_table(&eps).await;
-            for l in log {
-                eprintln!("ruche : {l}");
+            // La table est refaite à chaque tour : ne dire que le nouveau.
+            for l in log.iter().filter(|l| !told.contains(l)) {
+                let level = match l.contains("error[") {
+                    true => Level::Error,
+                    false => Level::Info,
+                };
+                ruche_journal::emit(level, l);
             }
+            told = log;
             let table = Arc::new(table);
             edge.table.send_if_modified(|t| {
                 let changed = **t != *table;
@@ -257,5 +325,10 @@ pub async fn start(
             edge.sync_egress(&gws).await;
         }
     });
-    Ok(Node { tasks: vec![task] })
+    let logs = tokio::spawn(trim_logs(debugger.clone()));
+    Ok(Node {
+        debugger,
+        operator,
+        tasks: vec![task, logs],
+    })
 }

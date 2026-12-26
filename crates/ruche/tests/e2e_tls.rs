@@ -106,7 +106,7 @@ async fn web_behind_tls_under_systemd() {
         (
             "a-maison.toml",
             format!(
-                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\ndomaines = [\"maison.test\"]\n"
+                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\ndomaines = [\"maison.test\"]\n[images]\nniveau = \"compat\"\n"
             ),
         ),
         (

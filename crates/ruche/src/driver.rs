@@ -4,28 +4,37 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ruche_config::{NamespaceSpec, Probe, ServiceSpec};
-use ruche_core::{Cpu, Memory, NamespacePath};
-use ruche_image::{ImageStore, Puller};
+use ruche_api::{LogFile, Running, SignalError, Tools};
+use ruche_config::{Kind, Object, Probe, ServiceSpec};
+use ruche_core::{Cpu, Memory, Name, NamespacePath};
+use ruche_debug::ps::{self, Proc};
+use ruche_image::{ImageConfig, LABEL_TMPFS, declared};
 use ruche_net::ProjectNet;
 use ruche_net::link;
-use ruche_reconcile::{Driver, RuntimeState};
-use ruche_runtime::spec::{BindMount, ContainerConfig, VolumeMount, build_spec};
+use ruche_reconcile::{Driver, ProbeFuture, RuntimeState, instance_prefix, service_prefix};
+use ruche_runtime::spec::{
+    BindMount, Confidentiel, ContainerConfig, ContainerSpec, Join, UidRange, VolumeMount,
+    build_spec,
+};
 use ruche_runtime::{InstanceStatus, Runtime, rootfs, volume};
 use ruche_state::{Command, StateNode};
 use serde::{Deserialize, Serialize};
 
 use crate::alloc::{self, Alloc};
+use crate::images::{NodeImages, allowed_registries};
+use crate::journal::Archive;
 use crate::keyring::Keyring;
 
 /// Fichier décrivant le réseau d'une instance, dans son dossier.
 const NET_FILE: &str = "net.json";
-/// Délai d'une sonde.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Fin de journal lue pour citer les dernières lignes d'une instance.
+pub(crate) const LAST_WORDS: u64 = 64 << 10;
+/// Volumes des copies, sous celui des volumes : `_` n'ouvre aucun namespace.
+const COPIES: &str = "_copies";
 /// Étiquette de dérivation de la clé des volumes d'un namespace.
 const VOLUME_LABEL: &str = "volumes";
 
@@ -40,6 +49,8 @@ pub struct Paths {
     pub netns: PathBuf,
     /// Volumes chiffrés.
     pub volumes: PathBuf,
+    /// Journal de la dernière instance retirée de chaque service.
+    pub journaux: PathBuf,
 }
 
 impl Paths {
@@ -50,6 +61,7 @@ impl Paths {
             instances: data.join("instances"),
             netns: data.join("netns"),
             volumes: data.join("volumes"),
+            journaux: data.join("journaux"),
         }
     }
 }
@@ -61,14 +73,58 @@ pub struct NetInfo {
     pub namespace: String,
     /// Adresse.
     pub addr: Ipv4Addr,
+    /// Accord de traçage du service au lancement de cette instance.
+    #[serde(default)]
+    pub trace: bool,
+}
+
+/// Réseau d'une session jumelle.
+#[derive(Debug, Clone)]
+pub struct Twin {
+    /// Projet.
+    pub namespace: NamespacePath,
+    /// Adresse.
+    pub addr: Ipv4Addr,
+    /// Passerelle du projet.
+    pub gateway: Ipv4Addr,
+    /// Sortie vers les dépôts de paquets.
+    pub packages: bool,
+}
+
+/// Une instance en marche, vue par une session de débogage.
+#[derive(Debug)]
+pub struct DebugTarget {
+    /// Racine montée.
+    pub rootfs: PathBuf,
+    /// Volumes.
+    pub volumes: Vec<VolumeMount>,
+    /// Namespace réseau.
+    pub netns: PathBuf,
+    /// Résolution de noms, à partager.
+    pub etc: Vec<BindMount>,
+}
+
+/// De quoi assembler une instance.
+struct Build<'a> {
+    id: &'a str,
+    dir: &'a Path,
+    spec: &'a ServiceSpec,
+    layers: ruche_image::RootfsLayers,
+    range: UidRange,
+    volumes: Vec<VolumeMount>,
+    netns: &'a Path,
+    addr: Ipv4Addr,
+    gateway: Ipv4Addr,
+    env: &'a [(String, String)],
+    files: &'a [(String, String)],
 }
 
 #[derive(Debug)]
 struct Inner {
     rt: Runtime,
     helper: PathBuf,
-    images: ImageStore,
-    puller: Puller,
+    images: NodeImages,
+    archive: Archive,
     paths: Paths,
     state: Arc<StateNode>,
     keyring: Arc<Keyring>,
@@ -76,6 +132,8 @@ struct Inner {
     nets: Mutex<BTreeMap<String, NetInfo>>,
     /// Instances arrêtées par nous (cgroup retiré : `Exited` sûr).
     stopped: Mutex<BTreeSet<String>>,
+    /// Sessions de débogage en réseau jumeau.
+    twins: Mutex<BTreeMap<String, Twin>>,
     /// Fins d'instance déjà journalisées.
     reported: Mutex<BTreeSet<String>>,
 }
@@ -96,11 +154,26 @@ fn net_err(e: ruche_net::NetError) -> String {
     err(e.code(), e)
 }
 
-/// Registres permis : la liste du namespace le plus proche qui en déclare une.
-fn allowed_registries(state: &StateNode, ns: &NamespacePath) -> Vec<String> {
-    let chain = crate::routes::chain(&state.read(), ns);
-    let refs: Vec<&NamespaceSpec> = chain.iter().collect();
-    ruche_authz::effective_registries(&refs)
+/// Dossiers en mémoire : ceux du service, puis ceux que l'image déclare
+/// (`io.ruche.tmpfs`) là où le service ne monte rien.
+fn all_tmpfs(spec: &ServiceSpec, image: &ImageConfig) -> Vec<String> {
+    let mut out = spec.tmpfs.clone();
+    for p in declared(image, LABEL_TMPFS) {
+        let path = Path::new(&p);
+        let volumes = spec.volumes.values().map(|v| v.path.as_str());
+        let taken = volumes
+            .chain(out.iter().map(String::as_str))
+            .chain(["/tmp", "/run", "/proc", "/sys", "/dev"])
+            .any(|m| path.starts_with(m) || Path::new(m).starts_with(path));
+        let clean = path
+            .components()
+            .skip(1)
+            .all(|c| matches!(c, Component::Normal(_)));
+        if clean && !taken {
+            out.push(p);
+        }
+    }
+    out
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
@@ -115,26 +188,13 @@ impl RuntimeDriver {
     pub fn new(
         paths: Paths,
         cgroup: PathBuf,
-        mirrors: &[String],
+        images: NodeImages,
         state: Arc<StateNode>,
         keyring: Arc<Keyring>,
     ) -> Result<Self, String> {
         let helper = std::env::current_exe().map_err(|e| err("R0901", e))?;
         let rt = Runtime::new(&paths.instances, cgroup, &helper).map_err(runtime_err)?;
         rt.prepare_cgroups().map_err(runtime_err)?;
-        let images = ImageStore::open(&paths.images).map_err(|e| err(e.code(), e))?;
-        let mut puller = Puller::new().map_err(|e| err(e.code(), e))?;
-        for m in mirrors {
-            let (registry, base) = m.split_once('=').ok_or_else(|| {
-                err(
-                    "R0902",
-                    format!("miroir « {m} » : forme attendue registre=https://adresse"),
-                )
-            })?;
-            puller = puller
-                .with_endpoint(registry, base)
-                .map_err(|e| err(e.code(), e))?;
-        }
         let alloc = Alloc::load(&state.read());
         let mut nets = BTreeMap::new();
         if let Ok(dir) = std::fs::read_dir(&paths.instances) {
@@ -147,19 +207,27 @@ impl RuntimeDriver {
                 }
             }
         }
+        let archive = Archive::new(paths.journaux.clone());
+        archive.trim();
         Ok(Self(Arc::new(Inner {
             rt,
             helper,
             images,
-            puller,
+            archive,
             paths,
             state,
             keyring,
             alloc: tokio::sync::Mutex::new(alloc),
             nets: Mutex::new(nets),
             stopped: Mutex::new(BTreeSet::new()),
+            twins: Mutex::new(BTreeMap::new()),
             reported: Mutex::new(BTreeSet::new()),
         })))
+    }
+
+    /// Retire les secrets des spécifications écrites par une version antérieure.
+    pub fn purger_specs(&self) -> usize {
+        self.0.rt.purger_specs()
     }
 
     /// Adresse d'une instance.
@@ -172,7 +240,277 @@ impl RuntimeDriver {
             .map(|n| n.addr)
     }
 
-    /// Réseaux des projets qui ont au moins une instance.
+    /// Instances en marche d'un service, avec leur accord de traçage.
+    pub fn running(&self, ns: &NamespacePath, service: &Name) -> Vec<Running> {
+        let prefix = service_prefix(ns, service);
+        let nets = self.0.nets.lock().unwrap_or_else(|e| e.into_inner());
+        nets.iter()
+            .filter(|(id, _)| instance_prefix(id) == Some(prefix.as_str()))
+            .filter(|(id, _)| matches!(self.0.rt.status(id), InstanceStatus::Running(_)))
+            .map(|(id, n)| Running {
+                id: id.clone(),
+                trace: n.trace,
+            })
+            .collect()
+    }
+
+    /// Journaux des instances présentes d'un service, en marche ou non.
+    pub fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile> {
+        let prefix = service_prefix(ns, service);
+        let nets = self.0.nets.lock().unwrap_or_else(|e| e.into_inner());
+        nets.keys()
+            .filter(|id| instance_prefix(id) == Some(prefix.as_str()))
+            .map(|id| LogFile {
+                instance: id.clone(),
+                path: self.0.rt.log_path(id),
+            })
+            .filter(|l| l.path.exists())
+            .collect()
+    }
+
+    /// Journal gardé de la dernière instance retirée d'un service.
+    pub fn previous_log(&self, ns: &NamespacePath, service: &Name) -> Option<LogFile> {
+        let (instance, path) = self.0.archive.get(&service_prefix(ns, service))?;
+        Some(LogFile { instance, path })
+    }
+
+    /// Borne le journal de chaque instance. Renvoie les échecs.
+    pub fn trim_logs(&self) -> Vec<String> {
+        self.0.rt.trim_logs()
+    }
+
+    /// Efface les journaux gardés des services qui ne sont plus déclarés.
+    pub fn prune_logs(&self) {
+        let declared = self.declared();
+        self.0.archive.prune(|p| declared.contains(p));
+    }
+
+    /// Préfixes d'instance des services déclarés.
+    fn declared(&self) -> BTreeSet<String> {
+        let state = self.0.state.read();
+        let all = state.list(Kind::Service, None).into_iter();
+        all.filter_map(|v| match &v.value {
+            Object::Service(s) => Some(service_prefix(&s.namespace, &s.name)),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// Vrai tant que l'instance tourne.
+    pub fn alive(&self, id: &str) -> bool {
+        matches!(self.0.rt.status(id), InstanceStatus::Running(_))
+    }
+
+    /// Plage d'uid d'une instance.
+    pub fn range(&self, id: &str) -> Result<UidRange, String> {
+        let spec = self.0.rt.spec(id);
+        spec.map(|s| s.uid_range)
+            .ok_or_else(|| err("R1003", format!("instance `{id}` illisible")))
+    }
+
+    /// De quoi rejoindre une instance en marche.
+    pub fn join(&self, id: &str) -> Option<Join> {
+        self.0.rt.join(id)
+    }
+
+    /// Un fil au moins de l'instance est tenu par un traceur.
+    pub fn traced(&self, id: &str) -> bool {
+        let held = |pid: u32| {
+            let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+            tasks.into_iter().flatten().flatten().any(|t| {
+                let s = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+                ps::traced(&s)
+            })
+        };
+        self.0.rt.pids(id).into_iter().any(held)
+    }
+
+    /// Relance ce qu'un traçage aurait laissé arrêté.
+    pub fn resume(&self, id: &str) {
+        let stopped = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| ps::stopped(&s))
+        };
+        if self.0.rt.pids(id).into_iter().any(stopped) {
+            self.0.rt.signal(id, rustix::process::Signal::CONT);
+        }
+    }
+
+    /// Processus d'une instance.
+    pub fn processes(&self, id: &str) -> Vec<Proc> {
+        let Some(range) = self.0.rt.spec(id).map(|s| s.uid_range) else {
+            return vec![];
+        };
+        let pids = self.0.rt.pids(id).into_iter();
+        let mut all: Vec<Proc> = pids
+            .filter_map(|p| ps::read(Path::new("/proc"), p, range.start))
+            .collect();
+        all.sort_by_key(|p| p.pid);
+        all
+    }
+
+    /// Envoie `SIGQUIT` au programme d'une instance s'il l'intercepte.
+    pub fn quit(&self, id: &str) -> Result<(), SignalError> {
+        const SIGQUIT: u32 = 3;
+        match self.0.rt.quit(id, |status| ps::catches(status, SIGQUIT)) {
+            Some(true) => Ok(()),
+            Some(false) => Err(SignalError::NotCaught),
+            None => Err(SignalError::Gone),
+        }
+    }
+
+    /// Ce qu'une session de débogage voit d'une instance en marche.
+    pub fn debug_target(&self, id: &str) -> Result<DebugTarget, String> {
+        let spec = self
+            .0
+            .rt
+            .spec(id)
+            .ok_or_else(|| err("R1003", format!("instance `{id}` illisible")))?;
+        let dir = self.0.paths.instances.join(id);
+        let netns = link::netns_path(&self.0.paths.netns, id);
+        Ok(self.target_of(spec, &dir, netns))
+    }
+
+    /// Ce qu'une session voit d'un conteneur : sa racine et ses volumes.
+    pub fn target_of(&self, spec: ContainerSpec, dir: &Path, netns: PathBuf) -> DebugTarget {
+        let mounts = spec.mounts.into_iter();
+        DebugTarget {
+            rootfs: spec.rootfs,
+            // Les volumes, et rien d'autre : jamais `/run/secrets`.
+            volumes: mounts
+                .filter(|m| m.source.starts_with(&self.0.paths.volumes))
+                .map(|m| VolumeMount {
+                    host: m.source,
+                    target: m.target,
+                })
+                .collect(),
+            netns,
+            etc: ["resolv.conf", "hosts"]
+                .into_iter()
+                .map(|f| BindMount {
+                    source: dir.join(f),
+                    target: format!("/etc/{f}"),
+                    readonly: true,
+                    noexec: true,
+                })
+                .collect(),
+        }
+    }
+
+    /// Tire les images d'outils. Réglages de la première, couches de toutes,
+    /// la première par-dessus.
+    pub async fn debug_tools(
+        &self,
+        ns: &NamespacePath,
+        tools: &[Tools],
+    ) -> Result<(ImageConfig, Vec<PathBuf>), String> {
+        let mut config = None;
+        let mut dirs = Vec::new();
+        for t in tools {
+            let allowed = if t.anywhere {
+                vec![t.image.registry.clone()]
+            } else {
+                allowed_registries(&self.0.state, ns)
+            };
+            let l = ruche_image::ensure(
+                &t.image,
+                &allowed,
+                &self.0.images.store,
+                &self.0.images.puller,
+            )
+            .await
+            .map_err(|e| err(e.code(), e))?;
+            config.get_or_insert(l.config);
+            dirs.extend(l.lower_dirs);
+        }
+        let config = config.ok_or_else(|| err("R1002", "aucune image d'outils"))?;
+        Ok((config, dirs))
+    }
+
+    /// Plage d'uid d'une session, enregistrée avant usage.
+    pub async fn session_range(&self, session: &str) -> Result<UidRange, String> {
+        let mut alloc = self.0.alloc.lock().await;
+        let range = alloc.session_range(session);
+        self.save_alloc(&alloc).await?;
+        Ok(range)
+    }
+
+    /// Donne à une session son propre réseau dans le projet.
+    pub async fn twin(
+        &self,
+        ns: &NamespacePath,
+        session: &str,
+        packages: bool,
+    ) -> Result<(PathBuf, Twin), String> {
+        let (net, addr) = {
+            let mut alloc = self.0.alloc.lock().await;
+            let r = alloc.session_addr(ns, session).map_err(net_err)?;
+            self.save_alloc(&alloc).await?;
+            r
+        };
+        let twin = Twin {
+            namespace: ns.clone(),
+            addr,
+            gateway: net.gateway,
+            packages,
+        };
+        let path = link::netns_path(&self.0.paths.netns, session);
+        let (p, s) = (path.clone(), session.to_owned());
+        tokio::task::spawn_blocking(move || {
+            link::create_netns(&p)?;
+            link::ensure_bridge(&net)?;
+            link::attach(&s, &p, &net, addr)
+        })
+        .await
+        .map_err(|e| err("R0901", e))?
+        .map_err(net_err)?;
+        self.twins().insert(session.to_owned(), twin.clone());
+        Ok((path, twin))
+    }
+
+    fn twins(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Twin>> {
+        self.0.twins.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Rend tout ce qu'une session finie tenait : volumes de sa copie, réseau
+    /// jumeau, adresse, uid.
+    pub async fn release_session(&self, session: &str) {
+        let copies = self.0.paths.volumes.join(COPIES).join(session);
+        let gone = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&copies) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                ruche_journal::warn!("{} : {e}", copies.display());
+            }
+            _ => {}
+        });
+        let _ = gone.await;
+        self.twins().remove(session);
+        let netns = link::netns_path(&self.0.paths.netns, session);
+        for r in [
+            link::delete_link(&link::host_veth(session)),
+            link::delete_netns(&netns),
+        ] {
+            if let Err(e) = r {
+                ruche_journal::warn!("session {session} : {}", net_err(e));
+            }
+        }
+        let mut alloc = self.0.alloc.lock().await;
+        let before = alloc.clone();
+        alloc.release_session(session);
+        if *alloc != before
+            && let Err(e) = self.save_alloc(&alloc).await
+        {
+            ruche_journal::error!("{e}");
+        }
+    }
+
+    /// Rend ce que tenaient les sessions d'un démon précédent.
+    pub async fn release_old_sessions(&self) {
+        let old = self.0.alloc.lock().await.sessions();
+        for s in old {
+            self.release_session(&s).await;
+        }
+    }
+
+    /// Réseaux des projets qui ont au moins une instance ou une session jumelle.
     pub async fn projects(&self) -> Vec<(NamespacePath, ProjectNet)> {
         let namespaces: BTreeSet<String> = self
             .0
@@ -181,6 +519,7 @@ impl RuntimeDriver {
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|n| n.namespace.clone())
+            .chain(self.twins().values().map(|t| t.namespace.to_string()))
             .collect();
         let alloc = self.0.alloc.lock().await;
         namespaces
@@ -208,11 +547,18 @@ impl RuntimeDriver {
                 ))
             })
             .collect();
+        let twins: Vec<(NamespacePath, Ipv4Addr)> = self
+            .twins()
+            .values()
+            .filter(|t| t.packages)
+            .map(|t| (t.namespace.clone(), t.addr))
+            .collect();
         let addr = |id: &str| self.addr(id);
         let live = crate::routes::Live {
             endpoints,
             addr: &addr,
             subnets: &subnets,
+            twins: &twins,
         };
         let mut alloc = self.0.alloc.lock().await;
         let before = alloc.ports.clone();
@@ -240,7 +586,9 @@ impl RuntimeDriver {
     async fn volumes(
         &self,
         spec: &ServiceSpec,
-        range: ruche_runtime::spec::UidRange,
+        root: PathBuf,
+        owner: String,
+        range: UidRange,
         epoch: Option<u64>,
     ) -> Result<Vec<VolumeMount>, String> {
         if spec.volumes.is_empty() {
@@ -252,8 +600,6 @@ impl RuntimeDriver {
             .volume_key(&spec.namespace, VOLUME_LABEL)
             .await
             .map_err(|_| err("R0904", "Ruche est verrouillé : volumes inaccessibles"))?;
-        let root = self.0.paths.volumes.clone();
-        let owner = format!("{}/{}", spec.namespace, spec.name);
         let wanted: Vec<(String, String)> = spec
             .volumes
             .iter()
@@ -282,13 +628,19 @@ impl RuntimeDriver {
         id: &str,
         spec: &ServiceSpec,
         env: &[(String, String)],
+        files: &[(String, String)],
         epoch: Option<u64>,
     ) -> Result<(), String> {
         let ns = &spec.namespace;
         let allowed = allowed_registries(&self.0.state, ns);
-        let layers = ruche_image::ensure(&spec.image, &allowed, &self.0.images, &self.0.puller)
-            .await
-            .map_err(|e| err(e.code(), e))?;
+        let layers = ruche_image::ensure(
+            &spec.image,
+            &allowed,
+            &self.0.images.store,
+            &self.0.images.puller,
+        )
+        .await
+        .map_err(|e| err(e.code(), e))?;
 
         let (net, addr, range) = {
             let mut alloc = self.0.alloc.lock().await;
@@ -301,13 +653,16 @@ impl RuntimeDriver {
             }
             (net, addr, range)
         };
-        let volumes = self.volumes(spec, range, epoch).await?;
+        let owner = format!("{}/{}", spec.namespace, spec.name);
+        let root = self.0.paths.volumes.clone();
+        let volumes = self.volumes(spec, root, owner, range, epoch).await?;
 
         let dir = self.0.paths.instances.join(id);
         std::fs::create_dir_all(&dir).map_err(|e| err("R0901", e))?;
         let info = NetInfo {
             namespace: ns.to_string(),
             addr,
+            trace: spec.trace,
         };
         write_file(
             &dir.join(NET_FILE),
@@ -318,12 +673,108 @@ impl RuntimeDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_string(), info);
+        let netns = link::netns_path(&self.0.paths.netns, id);
+        let (iid, ns2) = (id.to_string(), netns.clone());
+        let gateway = net.gateway;
+        tokio::task::spawn_blocking(move || {
+            link::create_netns(&ns2)?;
+            link::ensure_bridge(&net)?;
+            link::attach(&iid, &ns2, &net, addr)
+        })
+        .await
+        .map_err(|e| err("R0901", e))?
+        .map_err(net_err)?;
+        let (cs, secret) = self
+            .assemble(Build {
+                id,
+                dir: &dir,
+                spec,
+                layers,
+                range,
+                volumes,
+                netns: &netns,
+                addr,
+                gateway,
+                env,
+                files,
+            })
+            .await?;
+        self.0
+            .stopped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.0.rt.create(&cs, secret).await.map_err(runtime_err)?;
+        Ok(())
+    }
+
+    /// Copie d'un service pour une session : même image, mêmes réglages,
+    /// volumes neufs et vides, et les valeurs données. Inconnue du
+    /// réconciliateur, du DNS et du proxy.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn copy(
+        &self,
+        session: &str,
+        id: &str,
+        dir: &Path,
+        spec: &ServiceSpec,
+        range: UidRange,
+        net: (&Path, &Twin),
+        env: &[(String, String)],
+        files: &[(String, String)],
+    ) -> Result<(ContainerSpec, Confidentiel), String> {
+        let allowed = allowed_registries(&self.0.state, &spec.namespace);
+        let layers = ruche_image::ensure(
+            &spec.image,
+            &allowed,
+            &self.0.images.store,
+            &self.0.images.puller,
+        )
+        .await
+        .map_err(|e| err(e.code(), e))?;
+        let root = self.0.paths.volumes.join(COPIES);
+        let volumes = self
+            .volumes(spec, root, session.to_owned(), range, None)
+            .await?;
+        std::fs::create_dir_all(dir).map_err(|e| err("R0901", e))?;
+        self.assemble(Build {
+            id,
+            dir,
+            spec,
+            layers,
+            range,
+            volumes,
+            netns: net.0,
+            addr: net.1.addr,
+            gateway: net.1.gateway,
+            env,
+            files,
+        })
+        .await
+    }
+
+    /// Racine, fichiers de noms, volumes et spécification d'une instance dont
+    /// le réseau est prêt.
+    async fn assemble(&self, b: Build<'_>) -> Result<(ContainerSpec, Confidentiel), String> {
+        let Build {
+            id,
+            dir,
+            spec,
+            layers,
+            range,
+            volumes,
+            netns,
+            addr,
+            gateway,
+            env,
+            files,
+        } = b;
         write_file(
             &dir.join("resolv.conf"),
             &format!(
                 "nameserver {}\nsearch {}\noptions ndots:1\n",
-                net.gateway,
-                ruche_dns::domain_of(ns)
+                gateway,
+                ruche_dns::domain_of(&spec.namespace)
             ),
         )?;
         write_file(
@@ -332,39 +783,36 @@ impl RuntimeDriver {
         )?;
         write_file(&dir.join("hostname"), &format!("{}\n", spec.name))?;
 
-        let netns = link::netns_path(&self.0.paths.netns, id);
-        let (helper, lowers, iid, mountpoints) = (
+        let tmpfs = all_tmpfs(spec, &layers.config);
+        let (helper, lowers, mountpoints) = (
             self.0.helper.clone(),
             layers.lower_dirs.clone(),
-            id.to_string(),
             volumes
                 .iter()
                 .map(|v| v.target.clone())
-                .chain(spec.tmpfs.iter().cloned())
+                .chain(tmpfs.iter().cloned())
                 .collect::<Vec<_>>(),
         );
-        let (d2, ns2) = (dir.clone(), netns.clone());
-        let rootfs = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-            let root = rootfs::mount_rootfs(&helper, &d2, &lowers, range, &mountpoints)
-                .map_err(runtime_err)?;
-            link::create_netns(&ns2).map_err(net_err)?;
-            link::ensure_bridge(&net).map_err(net_err)?;
-            link::attach(&iid, &ns2, &net, addr).map_err(net_err)?;
-            Ok(root)
+        let d2 = dir.to_path_buf();
+        let rootfs = tokio::task::spawn_blocking(move || {
+            rootfs::mount_rootfs(&helper, &d2, &lowers, range, &mountpoints)
         })
         .await
-        .map_err(|e| err("R0901", e))??;
+        .map_err(|e| err("R0901", e))?
+        .map_err(runtime_err)?;
 
         let cfg = ContainerConfig {
             id: id.to_string(),
             hostname: spec.name.to_string(),
             image: &layers.config,
             env: env.to_vec(),
+            files: files.to_vec(),
             cpu: spec.resources.cpu,
             memory: spec.resources.memory,
             volumes,
         };
-        let mut cs = build_spec(&cfg, &rootfs, range, Some(&netns)).map_err(runtime_err)?;
+        let (mut cs, secret) =
+            build_spec(&cfg, &rootfs, range, Some(netns)).map_err(runtime_err)?;
         // Un volume neuf prend le propriétaire et le mode du dossier de l'image
         // à ce chemin (postgres : 1777, l'entrée passe ensuite en uid 70),
         // sinon l'utilisateur de l'image (n8n : uid 1000). Un volume déjà
@@ -381,23 +829,18 @@ impl RuntimeDriver {
                     .map_err(|e| err("R0901", format!("{} : {e}", v.host.display())))?;
             }
         }
-        for t in &spec.tmpfs {
-            ruche_runtime::spec::add_tmpfs(&mut cs, t);
+        for t in &tmpfs {
+            ruche_runtime::spec::add_tmpfs(&mut cs, t, spec.tmpfs_sizes.get(t).map(|m| m.0));
         }
         for f in ["resolv.conf", "hosts", "hostname"] {
             cs.mounts.push(BindMount {
                 source: dir.join(f),
                 target: format!("/etc/{f}"),
                 readonly: true,
+                noexec: false,
             });
         }
-        self.0
-            .stopped
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
-        self.0.rt.create(&cs).await.map_err(runtime_err)?;
-        Ok(())
+        Ok((cs, secret))
     }
 
     fn cleanup(&self, id: &str) -> Result<(), String> {
@@ -428,10 +871,15 @@ impl Driver for RuntimeDriver {
         id: &str,
         spec: &ServiceSpec,
         env: &[(String, String)],
+        files: &[(String, String)],
         epoch: Option<u64>,
     ) -> Result<(), String> {
-        let r = self.create_inner(id, spec, env, epoch).await;
-        if r.is_err() {
+        let start = std::time::Instant::now();
+        let r = self.create_inner(id, spec, env, files, epoch).await;
+        if r.is_ok() {
+            let ms = start.elapsed().as_millis();
+            ruche_journal::detail!("instance {id} créée en {ms} ms");
+        } else {
             // Rien ne doit rester à moitié monté ; le réconciliateur réessaiera.
             let _ = self.0.rt.stop(id, Duration::from_secs(1)).await;
             let _ = self.cleanup(id);
@@ -462,6 +910,7 @@ impl Driver for RuntimeDriver {
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<(), String> {
+        ruche_journal::detail!("arrêt de {id} demandé, {} s au plus", grace.as_secs());
         let this = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
@@ -473,7 +922,7 @@ impl Driver for RuntimeDriver {
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(id);
                 }
-                Err(e) => eprintln!("ruche : arrêt de {id} : {}", runtime_err(e)),
+                Err(e) => ruche_journal::error!("arrêt de {id} : {}", runtime_err(e)),
             }
         });
         Ok(())
@@ -494,7 +943,16 @@ impl Driver for RuntimeDriver {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .and_then(|n| n.namespace.parse::<NamespacePath>().ok());
+        let log = self.0.rt.log_path(id);
+        // Écrit depuis le dernier passage ; un journal absent se voit plus bas.
+        let _ = ruche_runtime::journal::trim(&log, ruche_runtime::journal::LOG_KEEP);
+        if instance_prefix(id).is_some_and(|p| self.declared().contains(p))
+            && let Err(e) = self.0.archive.keep(id, &log)
+        {
+            ruche_journal::warn!("journal de {id} non gardé : {e}");
+        }
         self.cleanup(id)?;
+        ruche_journal::detail!("instance {id} retirée");
         if let Some(ns) = ns {
             self.forget(id, &ns).await;
         }
@@ -511,21 +969,22 @@ impl Driver for RuntimeDriver {
         Ok(())
     }
 
-    async fn probe(&self, id: &str, probe: &Probe) -> Result<(), String> {
-        let Some(ip) = self.addr(id) else {
-            return Err("instance sans adresse réseau".into());
-        };
-        match probe {
-            Probe::Tcp { port } => {
-                ruche_reconcile::probe::tcp(SocketAddr::from((ip, *port)), PROBE_TIMEOUT).await
+    fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture {
+        let (ip, probe) = (self.addr(id), probe.clone());
+        Box::pin(async move {
+            let Some(ip) = ip else {
+                return Err("instance sans adresse réseau".into());
+            };
+            let at = |port: u16| SocketAddr::from((ip, port));
+            match probe {
+                Probe::Tcp { port } => ruche_reconcile::probe::tcp(at(port), timeout).await,
+                Probe::Http { path, port } => {
+                    ruche_reconcile::probe::http(at(port), &path, timeout).await
+                }
+                // Pas encore au jalon 1 : les services utilisent HTTP ou TCP.
+                Probe::Exec { .. } => Err("sonde « exec » pas encore disponible".into()),
             }
-            Probe::Http { path, port } => {
-                ruche_reconcile::probe::http(SocketAddr::from((ip, *port)), path, PROBE_TIMEOUT)
-                    .await
-            }
-            // Pas encore au jalon 1 : les services utilisent HTTP ou TCP.
-            Probe::Exec { .. } => Err("sonde « exec » pas encore disponible au jalon 1".into()),
-        }
+        })
     }
 }
 
@@ -548,14 +1007,14 @@ impl RuntimeDriver {
         {
             return;
         }
-        let out = std::fs::read(self.0.rt.log_path(id)).unwrap_or_default();
+        let out = ruche_runtime::journal::tail(&self.0.rt.log_path(id), LAST_WORDS);
         let text = String::from_utf8_lossy(&out);
         let tail: Vec<&str> = text.lines().rev().take(5).collect();
         let code = code.map_or("inconnu (tué)".to_string(), |c| c.to_string());
-        eprintln!("ruche : instance {id} terminée, code {code}");
+        ruche_journal::warn!("instance {id} terminée, code {code}");
         for l in tail.iter().rev() {
             let l: String = l.chars().take(200).collect();
-            eprintln!("ruche :   | {l}");
+            ruche_journal::warn!("  | {l}");
         }
     }
 
@@ -571,7 +1030,29 @@ impl RuntimeDriver {
         if *alloc != before
             && let Err(e) = self.save_alloc(&alloc).await
         {
-            eprintln!("ruche : {e}");
+            ruche_journal::error!("{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_tmpfs_labels_join_those_of_the_service() {
+        let pin = "0".repeat(64);
+        let src = format!(
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\ntmpfs = [\"/var/log/x\"]\n[image]\nref = \"docker.io/x/y@sha256:{pin}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.d]\npath = \"/data\"\n"
+        );
+        let l = ruche_config::load(Path::new("s"), &src).unwrap();
+        let Object::Service(s) = l.object else {
+            unreachable!()
+        };
+        let mut image = ImageConfig::default();
+        assert_eq!(all_tmpfs(&s, &image), ["/var/log/x"]);
+        let label = "/var/cache/nginx,/data/tmp,/data,/var/log,/run/x,/proc/x,/a/../etc,/var/cache/nginx,relatif";
+        image.labels.insert(LABEL_TMPFS.into(), label.into());
+        assert_eq!(all_tmpfs(&s, &image), ["/var/log/x", "/var/cache/nginx"]);
     }
 }

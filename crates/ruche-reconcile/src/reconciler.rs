@@ -5,16 +5,23 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use ruche_config::{EnvValue, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::plan::{Action, Desired, Instance, InstanceState, plan, restart_delay};
 
 /// Délai d'arrêt propre par défaut.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// Attente d'une sonde qui part. Une réponse normale arrive avant, et compte
+/// dans le même passage ; une plus lente est relevée aux suivants.
+const PROBE_WAIT: Duration = Duration::from_millis(100);
+/// Attente de la première sonde d'une instance reprise.
+const ADOPTED_WAIT: Duration = Duration::from_secs(2);
 
 /// État d'une instance vu par le runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,12 +41,14 @@ pub enum RuntimeState {
 pub trait Driver {
     /// Identifiants des instances présentes sur le nœud.
     fn list(&self) -> impl Future<Output = Result<Vec<String>, String>> + Send;
-    /// Crée et démarre une instance. `epoch` : jeton d'isolement des volumes.
+    /// Crée et démarre une instance. `files` : secrets à monter (chemin,
+    /// valeur) ; `epoch` : jeton d'isolement des volumes.
     fn create(
         &self,
         id: &str,
         spec: &ServiceSpec,
         env: &[(String, String)],
+        files: &[(String, String)],
         epoch: Option<u64>,
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// État d'une instance.
@@ -55,10 +64,13 @@ pub trait Driver {
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Nettoie une instance arrêtée.
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send;
-    /// Exécute une sonde ; en échec, renvoie la raison en clair (journalisée :
-    /// ni secret ni contenu renvoyé par le service).
-    fn probe(&self, id: &str, probe: &Probe) -> impl Future<Output = Result<(), String>> + Send;
+    /// Exécute une sonde, en échec au-delà de `timeout`. L'erreur dit pourquoi en
+    /// clair ; elle est journalisée : ni secret ni contenu renvoyé par le service.
+    fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture;
 }
+
+/// Sonde en cours : elle vit à côté de la boucle, qui ne l'attend pas.
+pub type ProbeFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// Erreur de résolution d'un secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,9 +100,20 @@ pub struct ServiceStatus {
     pub ready: Vec<String>,
     /// Dernier message (attente, erreur).
     pub message: Option<String>,
+    /// Vrai si ce message est un échec, pas une simple attente.
+    pub problem: bool,
+    /// Instances présentes et leur état.
+    pub instances: BTreeMap<String, InstanceState>,
 }
 
-#[derive(Debug, Clone)]
+impl ServiceStatus {
+    fn failed(&mut self, msg: String) {
+        self.message = Some(msg);
+        self.problem = true;
+    }
+}
+
+#[derive(Debug)]
 struct Tracked {
     config: String,
     state: InstanceState,
@@ -98,10 +121,14 @@ struct Tracked {
     memory: Memory,
     started: Duration,
     last_probe: Option<Duration>,
+    /// Sonde en cours, abandonnée avec l'instance.
+    probe: JoinSet<(Result<(), String>, ServiceSpec)>,
     probe_failures: u32,
-    /// Raison du dernier échec de sonde compté.
-    probe_error: Option<String>,
+    /// Dernier échec de sonde compté : la sonde et sa raison.
+    probe_error: Option<(Probe, String)>,
     stop_requested: bool,
+    /// À remplacer par une instance neuve de la même configuration.
+    replace: bool,
     spec: Option<ServiceSpec>,
 }
 
@@ -114,6 +141,13 @@ struct Svc {
     failed_config: Option<String>,
     last_good: Option<(String, ServiceSpec)>,
     status: ServiceStatus,
+}
+
+/// Valeurs résolues d'un service.
+#[derive(Default)]
+struct Resolved {
+    env: Vec<(String, String)>,
+    files: Vec<(String, String)>,
 }
 
 impl Svc {
@@ -137,9 +171,15 @@ pub fn service_prefix(ns: &NamespacePath, name: &Name) -> String {
 }
 
 /// Empreinte de configuration (8 hex) : tout sauf les ressources, qui se
-/// changent à chaud. Inclut les valeurs résolues des secrets.
-pub fn config_hash(spec: &ServiceSpec, env: &[(String, String)]) -> String {
-    let v = serde_json::json!({
+/// changent à chaud. Inclut les valeurs résolues des secrets. Un champ ajouté
+/// après le jalon 1 n'y entre que s'il est utilisé : mettre Ruche à jour ne
+/// remplace pas les instances en marche.
+pub fn config_hash(
+    spec: &ServiceSpec,
+    env: &[(String, String)],
+    files: &[(String, String)],
+) -> String {
+    let mut v = serde_json::json!({
         "image": spec.image,
         "probe": spec.probe,
         "probe_timing": spec.probe_timing,
@@ -147,10 +187,25 @@ pub fn config_hash(spec: &ServiceSpec, env: &[(String, String)]) -> String {
         "ports": spec.ports,
         "env": env,
     });
+    if !files.is_empty() {
+        v["files"] = serde_json::json!(files);
+    }
+    if spec.trace {
+        v["trace"] = serde_json::json!(true);
+    }
+    if !spec.tmpfs_sizes.is_empty() {
+        v["tmpfs"] = serde_json::json!([spec.tmpfs, spec.tmpfs_sizes]);
+    }
     blake3::hash(v.to_string().as_bytes()).to_hex()[..8].to_string()
 }
 
 /// Décompose `{préfixe}-{config}-{n}`.
+/// Préfixe de service d'un identifiant d'instance, comparable à
+/// [`service_prefix`].
+pub fn instance_prefix(id: &str) -> Option<&str> {
+    parse_id(id).map(|(prefix, _, _)| prefix)
+}
+
 fn parse_id(id: &str) -> Option<(&str, &str, u64)> {
     let (rest, n) = id.rsplit_once('-')?;
     let (prefix, config) = rest.rsplit_once('-')?;
@@ -201,7 +256,14 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         self.names
             .iter()
             .filter_map(|(prefix, display)| {
-                Some((display.clone(), self.services.get(prefix)?.status.clone()))
+                let svc = self.services.get(prefix)?;
+                let mut status = svc.status.clone();
+                status.instances = svc
+                    .instances
+                    .iter()
+                    .map(|(id, t)| (id.clone(), t.state))
+                    .collect();
+                Some((display.clone(), status))
             })
             .collect()
     }
@@ -209,6 +271,21 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
     /// Événements survenus depuis le dernier appel, à journaliser.
     pub fn take_events(&mut self) -> Vec<String> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Demande des instances neuves pour un service, comme à une mise à jour :
+    /// sans volume, l'ancienne sert jusqu'à ce que la nouvelle soit prête.
+    /// Oublie les échecs passés, donc relance tout de suite.
+    pub fn restart(&mut self, ns: &NamespacePath, name: &Name) {
+        let Some(svc) = self.services.get_mut(&service_prefix(ns, name)) else {
+            return;
+        };
+        svc.failures = 0;
+        svc.last_failure = None;
+        svc.failed_config = None;
+        for t in svc.instances.values_mut() {
+            t.replace = true;
+        }
     }
 
     /// Reprend les instances qui tournent déjà (redémarrage de Ruche) : elles
@@ -231,9 +308,11 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     // Pas de grâce de démarrage pour une instance déjà lancée.
                     started: Duration::ZERO,
                     last_probe: None,
+                    probe: JoinSet::new(),
                     probe_failures: 0,
                     probe_error: None,
                     stop_requested: false,
+                    replace: false,
                     spec: None,
                 },
             );
@@ -302,28 +381,37 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     if let Some(probe_spec) = t.spec.clone().or_else(|| spec.cloned()) {
                         let timing = probe_spec.probe_timing;
                         let due = t.last_probe.is_none_or(|p| now >= p + timing.interval);
-                        if t.state != InstanceState::Unhealthy && due {
+                        let mut wait = Duration::ZERO;
+                        if t.state != InstanceState::Unhealthy && due && t.probe.is_empty() {
                             t.last_probe = Some(now);
-                            let res = tokio::time::timeout(
-                                timing.timeout,
-                                self.driver.probe(&id, &probe_spec.probe),
-                            )
-                            .await
-                            .unwrap_or_else(|_| Err(crate::probe::timed_out(timing.timeout)));
-                            let failure = res.err();
-                            if failure.is_none() {
+                            // Instance reprise : elle servait, et sort du proxy tant
+                            // que sa première sonde n'a pas répondu.
+                            wait = match (&t.spec, t.state) {
+                                (None, InstanceState::Starting) => ADOPTED_WAIT,
+                                _ => PROBE_WAIT,
+                            };
+                            let probe = self.driver.probe(&id, &probe_spec.probe, timing.timeout);
+                            // La version voulue peut changer avant la réponse.
+                            t.probe.spawn(async move { (probe.await, probe_spec) });
+                        }
+                        let done = tokio::time::timeout(wait, t.probe.join_next()).await;
+                        if let Ok(Some(res)) = done {
+                            if let Ok((Ok(()), probed)) = res {
                                 t.probe_failures = 0;
                                 if t.state != InstanceState::Ready {
                                     t.state = InstanceState::Ready;
                                     svc.failures = 0;
                                     svc.last_failure = None;
-                                    svc.last_good = Some((t.config.clone(), probe_spec));
+                                    svc.last_good = Some((t.config.clone(), probed));
                                 }
                             } else if t.state == InstanceState::Ready
                                 || now >= t.started + timing.start_period
                             {
                                 t.probe_failures += 1;
-                                t.probe_error = failure;
+                                t.probe_error = match res {
+                                    Ok((Err(why), probed)) => Some((probed.probe, why)),
+                                    _ => None,
+                                };
                                 if t.probe_failures >= timing.failures.max(1) {
                                     t.state = InstanceState::Unhealthy;
                                 }
@@ -336,40 +424,58 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         }
     }
 
-    fn resolve_env(&self, spec: &ServiceSpec) -> Result<Vec<(String, String)>, String> {
-        let mut out = Vec::with_capacity(spec.env.len());
+    fn resolve_secret(&self, spec: &ServiceSpec, name: &Name) -> Result<String, String> {
+        self.secrets
+            .resolve(&spec.namespace, name)
+            .map_err(|e| match e {
+                SecretError::Locked => {
+                    "en attente : ruche verrouillé (lancez `ruche unlock`)".into()
+                }
+                SecretError::Missing => format!("en attente : secret « {name} » absent"),
+            })
+    }
+
+    fn resolve(&self, spec: &ServiceSpec) -> Result<Resolved, String> {
+        let mut env = Vec::with_capacity(spec.env.len());
         for (k, v) in &spec.env {
             let val = match v {
                 EnvValue::Plain(s) => s.clone(),
-                EnvValue::Secret(name) => match self.secrets.resolve(&spec.namespace, name) {
-                    Ok(s) => s,
-                    Err(SecretError::Locked) => {
-                        return Err("en attente : ruche verrouillé (lancez `ruche unlock`)".into());
-                    }
-                    Err(SecretError::Missing) => {
-                        return Err(format!("en attente : secret « {name} » absent"));
-                    }
-                },
+                EnvValue::Secret(name) => self.resolve_secret(spec, name)?,
             };
-            out.push((k.clone(), val));
+            env.push((k.clone(), val));
         }
-        Ok(out)
+        let files = spec
+            .secret_files
+            .iter()
+            .map(|(name, path)| Ok((path.clone(), self.resolve_secret(spec, name)?)))
+            .collect::<Result<_, String>>()?;
+        Ok(Resolved { env, files })
     }
 
     async fn reconcile(&mut self, prefix: &str, spec: &ServiceSpec, now: Duration) {
-        let env = match self.resolve_env(spec) {
+        let values = match self.resolve(spec) {
             Ok(e) => e,
             Err(msg) => {
                 // Rien n'est arrêté : les instances en place continuent de servir.
                 let svc = self.services.get_mut(prefix).expect("service connu");
-                svc.status.message = Some(msg);
+                svc.status.failed(msg);
                 svc.status.ready = ready_ids(svc);
                 return;
             }
         };
-        let wanted = config_hash(spec, &env);
+        let wanted = config_hash(spec, &values.env, &values.files);
         let svc = self.services.get_mut(prefix).expect("service connu");
         if svc.failed_config.as_ref().is_some_and(|f| *f != wanted) {
+            svc.failed_config = None;
+        }
+        // Relance en échec, et l'ancienne instance est partie à son tour :
+        // plus rien ne sert, on réessaie au lieu d'attendre une correction.
+        let same = matches!(&svc.last_good, Some((good, _)) if *good == wanted);
+        let old_serves = svc
+            .instances
+            .values()
+            .any(|t| t.replace && t.state != InstanceState::Stopped);
+        if same && !old_serves {
             svc.failed_config = None;
         }
         // Retour arrière : la dernière version saine redevient la cible.
@@ -397,7 +503,12 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             .iter()
             .map(|(id, t)| Instance {
                 id: id.clone(),
-                config: t.config.clone(),
+                // Une instance à remplacer ne compte plus pour la version voulue.
+                config: if t.replace {
+                    String::new()
+                } else {
+                    t.config.clone()
+                },
                 state: t.state,
                 cpu: t.cpu,
                 memory: t.memory,
@@ -409,13 +520,14 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         svc.status.message = (svc.failed_config.as_deref() == Some(wanted.as_str())).then(|| {
             "mise à jour en échec (sonde) : la version précédente reste en service".to_string()
         });
-        let target_env = if target_config == wanted {
-            env
+        svc.status.problem = svc.status.message.is_some();
+        let target_values = if target_config == wanted {
+            values
         } else {
-            self.resolve_env(&target_spec).unwrap_or_default()
+            self.resolve(&target_spec).unwrap_or_default()
         };
         for a in actions {
-            self.execute(prefix, a, &target_spec, &target_env, now)
+            self.execute(prefix, a, &target_spec, &target_values, now)
                 .await;
         }
         let svc = self.services.get_mut(prefix).expect("service connu");
@@ -427,7 +539,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         prefix: &str,
         action: Action,
         spec: &ServiceSpec,
-        env: &[(String, String)],
+        values: &Resolved,
         now: Duration,
     ) {
         match action {
@@ -436,7 +548,9 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     match self.fencer.acquire(spec).await {
                         Ok(e) => Some(e),
                         Err(e) => {
-                            self.message(prefix, format!("jeton d'isolement refusé : {e}"));
+                            if let Some(svc) = self.services.get_mut(prefix) {
+                                svc.status.failed(format!("jeton d'isolement refusé : {e}"));
+                            }
                             return;
                         }
                     }
@@ -446,7 +560,11 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 let svc = self.services.get_mut(prefix).expect("service connu");
                 let id = format!("{prefix}-{config}-{}", svc.next_n);
                 svc.next_n += 1;
-                match self.driver.create(&id, spec, env, epoch).await {
+                match self
+                    .driver
+                    .create(&id, spec, &values.env, &values.files, epoch)
+                    .await
+                {
                     Ok(()) => {
                         let svc = self.services.get_mut(prefix).expect("service connu");
                         svc.instances.insert(
@@ -458,9 +576,11 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                 memory: spec.resources.memory,
                                 started: now,
                                 last_probe: None,
+                                probe: JoinSet::new(),
                                 probe_failures: 0,
                                 probe_error: None,
                                 stop_requested: false,
+                                replace: false,
                                 spec: Some(spec.clone()),
                             },
                         );
@@ -468,7 +588,8 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     Err(e) => {
                         let svc = self.services.get_mut(prefix).expect("service connu");
                         svc.fail(now);
-                        svc.status.message = Some(format!("création de {id} en échec : {e}"));
+                        svc.status
+                            .failed(format!("création de {id} en échec : {e}"));
                     }
                 }
             }
@@ -477,19 +598,30 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 let svc = self.services.get_mut(prefix).expect("service connu");
                 match res {
                     Ok(()) => {
+                        // Une relance ratée garde l'instance qu'elle devait remplacer.
+                        let kept = svc
+                            .instances
+                            .iter()
+                            .any(|(i, t)| *i != id && t.replace && t.state == InstanceState::Ready);
                         if let Some(t) = svc.instances.get_mut(&id) {
                             if t.state == InstanceState::Unhealthy {
                                 svc.failures = svc.failures.saturating_add(1);
                                 svc.last_failure = Some(now);
-                                let rollback = svc.failed_config.as_ref() == Some(&t.config);
+                                let next = if svc.failed_config.as_ref() != Some(&t.config) {
+                                    "arrêtée pour être remplacée"
+                                } else if kept {
+                                    "arrêtée, l'instance précédente reste en service"
+                                } else {
+                                    "arrêtée, retour à la version précédente"
+                                };
                                 let service = self.names.get(prefix).map_or(prefix, String::as_str);
-                                self.events.push(unhealthy_event(service, &id, t, rollback));
+                                self.events.push(unhealthy_event(service, &id, t, next));
                             }
                             t.stop_requested = true;
                             t.state = InstanceState::Stopping;
                         }
                     }
-                    Err(e) => svc.status.message = Some(format!("arrêt de {id} en échec : {e}")),
+                    Err(e) => svc.status.failed(format!("arrêt de {id} en échec : {e}")),
                 }
             }
             Action::Resize { id, cpu, memory } => {
@@ -502,9 +634,9 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                             t.memory = memory;
                         }
                     }
-                    Err(e) => {
-                        svc.status.message = Some(format!("redimensionnement de {id} refusé : {e}"))
-                    }
+                    Err(e) => svc
+                        .status
+                        .failed(format!("redimensionnement de {id} refusé : {e}")),
                 }
             }
             Action::Forget { id } => {
@@ -519,7 +651,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             Action::RolloutFailed { config } => {
                 let svc = self.services.get_mut(prefix).expect("service connu");
                 svc.failed_config = Some(config);
-                svc.status.message = Some(
+                svc.status.failed(
                     "mise à jour en échec (sonde) : la version précédente reste en service".into(),
                 );
             }
@@ -571,27 +703,21 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
 }
 
 /// Phrase de journal pour une instance arrêtée parce que sa sonde échoue.
-fn unhealthy_event(service: &str, id: &str, t: &Tracked, rollback: bool) -> String {
-    let next = if rollback {
-        "arrêtée, retour à la version précédente"
-    } else {
-        "arrêtée pour être remplacée"
-    };
-    let probe = match t.spec.as_ref().map(|s| &s.probe) {
+fn unhealthy_event(service: &str, id: &str, t: &Tracked, next: &str) -> String {
+    let (probe, why) = match &t.probe_error {
         // Sans la partie `?…`, qui peut porter un jeton.
-        Some(Probe::Http { path, port }) => {
+        Some((Probe::Http { path, port }, why)) => {
             let path = path.split('?').next().unwrap_or_default();
-            format!("sonde HTTP {} (port {port})", path.escape_debug())
+            let probe = format!("sonde HTTP {} (port {port})", path.escape_debug());
+            (probe, why.as_str())
         }
-        Some(Probe::Tcp { port }) => format!("sonde TCP (port {port})"),
-        Some(Probe::Exec { .. }) => "sonde « exec »".into(),
-        // Instance reprise au redémarrage de Ruche : configuration d'origine inconnue.
-        None => "sonde".into(),
+        Some((Probe::Tcp { port }, why)) => (format!("sonde TCP (port {port})"), why.as_str()),
+        Some((Probe::Exec { .. }, why)) => ("sonde « exec »".into(), why.as_str()),
+        None => ("sonde".into(), "sonde interrompue"),
     };
     format!(
-        "{service} : instance {id} malsaine, {next} : {probe} en échec {} fois de suite, dernière erreur : {}",
+        "{service} : instance {id} malsaine, {next} : {probe} en échec {} fois de suite, dernière erreur : {why}",
         t.probe_failures,
-        t.probe_error.as_deref().unwrap_or("inconnue"),
     )
 }
 

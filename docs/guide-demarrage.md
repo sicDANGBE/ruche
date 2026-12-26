@@ -28,7 +28,14 @@ systemctl daemon-reload
 # Volumes chiffrés : active l'option `encrypt` d'ext4 (une fois, sans risque
 # pour les données).
 tune2fs -O encrypt "$(findmnt -no SOURCE /)"
+
+# Autocomplétion (facultatif), dans un nouveau terminal ensuite.
+ruche completion bash > /etc/bash_completion.d/ruche   # paquet bash-completion
 ```
+
+Pour zsh et fish : `ruche help completion`. La touche Tab propose les commandes,
+les options, et les noms de services et de namespaces que votre compte peut lire.
+`ruche help` liste les commandes, `ruche help logs` en détaille une.
 
 ## 3. Vérifier la machine
 
@@ -71,18 +78,66 @@ un site web, leurs entrées HTTPS (`porte`) et les sorties permises à n8n
 
 ```sh
 ruche apply -f examples/maison --dry-run   # vérification locale, rien n'est envoyé
+ruche apply -f examples/maison/1-namespaces
+# L'image officielle de PostgreSQL démarre en root : la corriger d'abord.
+ruche harden docker.io/library/postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 \
+  -t postgres -n maison/automatisation
 ruche apply -f examples/maison
-ruche get service -n maison/automatisation # services du projet
-journalctl -u ruche -f                     # ce que fait Ruche
+ruche status                               # chaque service, et ce qui bloque
+ruche logs -f                              # ce que fait Ruche, en continu
 ```
 
-La sortie de chaque conteneur est dans
-`/var/lib/ruche/instances/<instance>/output.log` (`ruche logs` arrive avec le
-jalon suivant). Quand une instance s'arrête seule, Ruche écrit son code de
-sortie et ses dernières lignes dans `journalctl -u ruche`.
+La référence affichée par `ruche harden` est celle du fichier
+`4-services/postgres.toml` sur une machine x86-64 ; sur une machine ARM, recopiez
+la vôtre. Le [guide des images](guide-images.md) explique ce que Ruche refuse et
+pourquoi.
+
+### Suivre et dépanner un service
+
+```sh
+ruche status -n maison                                 # état des services et raison d'une attente
+ruche logs n8n -n maison/automatisation                # ses 100 dernières lignes
+ruche logs n8n -n maison/automatisation -f             # en continu
+ruche logs n8n -n maison/automatisation -p             # l'instance d'avant
+ruche get service n8n -n maison/automatisation         # sa configuration (--json pour un script)
+ruche restart n8n -n maison/automatisation             # une instance neuve
+```
+
+- Un service qui redémarre en boucle : `ruche logs` montre d'office le journal de
+  l'instance qui vient de s'arrêter. Ruche garde celui de la dernière instance
+  retirée de chaque service, jusqu'à la suppression du service.
+- `restart` ne coupe pas un service sans volume : l'ancienne instance sert jusqu'à
+  ce que la nouvelle réponde. Avec un volume, elle s'arrête d'abord. Chaque
+  relance est inscrite à l'audit.
+- Lire un journal demande le droit de lire le service, relancer celui de le
+  modifier. Une application peut écrire des secrets dans son journal : le droit
+  `debug` seul n'y donne pas accès.
+- Les lignes ne sont pas datées par Ruche.
+- Ruche garde les 16 derniers Mio du journal de chaque instance, et rend le reste au
+  disque chaque seconde. Rien ne le fait pendant que le démon est arrêté.
+- Quand une instance s'arrête seule, son code de sortie est dans `ruche logs`.
+
+### Le journal de Ruche
+
+Sans nom de service, `ruche logs` montre ce que fait Ruche lui-même, daté (UTC) :
+
+```sh
+ruche logs                            # les 100 derniers messages
+ruche logs -f                         # en continu
+ruche logs --niveau erreur            # seulement les erreurs
+ruche logs --niveau avertissement     # les erreurs et les avertissements
+ruche logs --niveau detail            # tout, y compris chaque appel à l'API
+```
+
+- Si le démon est arrêté ou ne démarre pas, la même commande, lancée en root, lit
+  le journal sur le disque (`--data` si le dossier n'est pas `/var/lib/ruche`).
+- Il occupe au plus 16 Mio : les messages les plus anciens s'effacent. Les détails
+  ont leur propre fichier et ne chassent jamais une erreur.
+- Il nomme tous les services et cite les dernières lignes d'une instance arrêtée :
+  il est réservé à l'administrateur de la plateforme.
 
 Le certificat de chaque `porte` est demandé à Let's Encrypt (défi TLS-ALPN sur
-le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affiche
+le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
 « certificat obtenu pour … » quand c'est fait.
 
 ## 7. Ce qu'il faut savoir ensuite
@@ -90,7 +145,88 @@ le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affic
 - Une erreur dans un fichier est signalée avec sa ligne et la correction
   proposée ; `--dry-run` permet de tout vérifier avant d'envoyer.
 - Les secrets (`kind = "secret"`) ne sortent jamais en clair de `ruche get` ni
-  du journal d'audit (`ruche audit`).
+  du journal d'audit (`ruche audit list`, `ruche audit verify`). Leur valeur n'est jamais écrite sur le
+  disque : elle passe directement du démon au conteneur.
+- Un service reçoit ses secrets en fichiers avec la section `[secrets]`
+  (`pg-password = "/run/secrets/pg-password"`) : lisibles du seul utilisateur de
+  l'application, en mémoire, absents de son environnement. Beaucoup d'images
+  acceptent alors `POSTGRES_PASSWORD_FILE` au lieu de `POSTGRES_PASSWORD`.
+  `NOM = { secret = "…" }` dans `[env]` marche toujours, avec un avertissement.
+- **Mise à jour depuis le jalon 1** : cette version écrivait les secrets résolus
+  dans `instances/<id>/spec.json`, lisible par les autres comptes de la machine.
+  Le démon nettoie ces fichiers à son démarrage et l'annonce dans
+  `ruche logs`. Si d'autres comptes ont pu ouvrir une session sur cette
+  machine, ou si son disque a été sauvegardé ou copié, changez ces secrets.
+- Un namespace neuf n'accepte que des images durcies, contrôlées à l'`apply`. Un
+  namespace du jalon 1 garde le niveau `compat`, sans contrôle, tant que vous
+  n'écrivez pas `niveau = "durci"` : voir le [guide des images](guide-images.md).
 - La racine des conteneurs est en lecture seule : une image qui écrit hors de
-  ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`.
+  ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`. Chacun
+  tient 64 Mio ; pour plus, `tmpfs = [{ path = "/chemin", size = "256Mi" }]`, qui vaut
+  aussi pour `/tmp` et `/run`. Ce qui y est écrit compte dans `memory`.
+- `generer = 32` ne tire une valeur que si le secret n'existe pas : le réappliquer ne
+  change rien. Pour une valeur neuve : `ruche secret rotate <nom> -n <namespace>`,
+  puis changez-la aussi dans la base qui l'utilise. Exception : changer son `usage`
+  en tire une neuve, pour qu'un secret de service ne passe pas au débogage.
+- Une sonde attend 2 s. Pour un service plus lent, écrivez `timeout = "10s"` dans
+  `[probe]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.
+
+## 8. Donner accès à d'autres personnes
+
+Sans rien faire, seul root peut parler à Ruche. Pour que chacun ait son nom dans
+l'audit et seulement ses droits :
+
+1. un groupe `ruche`, puis un compte Unix par personne (jamais de compte
+   partagé), et un redémarrage du démon pour qu'il ouvre sa socket au groupe :
+
+   ```
+   groupadd --system ruche
+   useradd -m -G ruche alice
+   systemctl restart ruche && ruche unlock
+   ```
+
+2. la personne et ses droits, dans des fichiers d'objets :
+
+   ```toml
+   api = "ruche/v1"
+   kind = "personne"
+   name = "alice"
+   namespace = "plateforme"
+   uid = 1001              # id -u alice
+   ```
+
+   ```toml
+   api = "ruche/v1"
+   kind = "droit"
+   name = "alice-site"
+   namespace = "maison/site"
+   personne = "alice"
+   droits = ["membre", "debug"]
+   ```
+
+Alice se connecte en SSH avec son compte et utilise `ruche` directement. Les
+droits valent pour le namespace nommé et ses projets : `membre` gère services,
+portes, envols et secrets ; `admin` (niveau 2 ou `plateforme`) gère aussi les
+droits ; `debug` ouvre un conteneur de débogage ; `debug-tracer` permet de tracer
+l'instance réelle et n'est jamais implicite, même pour root. Être dans le groupe
+sans objet `personne` ne donne aucun droit. Retirer un droit agit à la requête
+suivante, et chaque changement reste dans l'audit (`ruche audit list`).
+
+### Second facteur
+
+Tracer une instance réelle demande un code d'application d'authentification
+(TOTP, 6 chiffres), en plus du droit :
+
+```
+root$  ruche mfa inviter alice     # code à usage unique, valable 24 h
+alice$ ruche mfa enroler           # demande ce code, affiche le secret, exige un premier code
+```
+
+Un code ne sert qu'une fois, et cinq codes faux de suite bloquent quinze
+minutes, même si le démon redémarre. Téléphone perdu :
+`ruche mfa reinitialiser alice`, puis une nouvelle invitation. L'heure du nœud
+doit être juste (NTP).
+
+Pour ouvrir une session, tracer un service ou vérifier qui l'a fait :
+[Déboguer un service](guide-debogage.md).
