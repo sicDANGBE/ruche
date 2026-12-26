@@ -687,8 +687,7 @@ impl RuntimeDriver {
         let root = self.0.paths.volumes.clone();
         let volumes = self.volumes(spec, root, owner, range, epoch).await?;
 
-        let dir = self.0.paths.instances.join(id);
-        std::fs::create_dir_all(&dir).map_err(|e| err("R0901", e))?;
+        let dir = self.0.rt.prepare_instance(id).map_err(runtime_err)?;
         let info = NetInfo {
             namespace: ns.to_string(),
             addr,

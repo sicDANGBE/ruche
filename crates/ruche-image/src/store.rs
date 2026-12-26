@@ -274,7 +274,9 @@ impl ImageStore {
     /// Écrit un fichier de façon atomique (fichier temporaire puis renommage).
     pub(crate) fn write_atomic(&self, path: &Path, data: &[u8]) -> Result<(), ImageError> {
         let tmp = tempfile_in(&self.tmp_dir());
-        fs::write(&tmp, data).map_err(|e| ImageError::io(&tmp, e))?;
+        fs::write(&tmp, data)
+            .and_then(|()| fs::File::open(&tmp)?.sync_all())
+            .map_err(|e| ImageError::io(&tmp, e))?;
         fs::rename(&tmp, path).map_err(|e| ImageError::io(path, e))
     }
 
@@ -345,6 +347,9 @@ impl ImageStore {
             .map_err(|e| ImageError::io(&work, e))
             .and_then(|()| extract_layer(blob, &work, digest))
             .and_then(|f| self.save_facts(digest, &f))
+            // Une couche en place n'est plus jamais relue : sans cela, une
+            // coupure de courant y laisserait des fichiers vides pour toujours.
+            .and_then(|()| flush(&work).map_err(|e| ImageError::io(&work, e)))
             .and_then(|()| match fs::rename(&work, &final_dir) {
                 Ok(()) => Ok(()),
                 // Une autre demande a posé la même couche : la première gagne.
@@ -441,6 +446,12 @@ impl ImageStore {
         }
         Ok(removed)
     }
+}
+
+/// Écrit sur le disque tout ce que contient son système de fichiers : un seul
+/// appel, là où une couche peut avoir des milliers de fichiers.
+fn flush(dir: &Path) -> std::io::Result<()> {
+    Ok(rustix::fs::syncfs(fs::File::open(dir)?)?)
 }
 
 /// Nom unique dans le dossier temporaire du magasin.
