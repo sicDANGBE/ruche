@@ -4,7 +4,7 @@ Deux parties : le débogage tracé (tâches 1 à 16), puis l'admission des image
 `ruche harden` (tâches 17 à 22). Plan :
 [`2026-12-22-ruche-jalon-2.md`](superpowers/plans/2026-12-22-ruche-jalon-2.md).
 
-**État au 2026-12-26 : codé et testé, sauf la mesure de contrôle sur une VM KVM.**
+**État au 2026-12-26 : codé, testé et mesuré sur une VM KVM.**
 
 ## Partie 1 : débogage
 
