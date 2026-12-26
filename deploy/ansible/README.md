@@ -1,8 +1,14 @@
-# Installer Ruche avec Ansible, à côté d'un Kubernetes
+# Installer Ruche avec Ansible
 
-Le playbook installe Ruche sans toucher à ce qui tourne déjà. Il ne modifie ni
-Kubernetes, ni le pare-feu, ni la partition racine, et s'arrête avant toute
-modification s'il trouve un conflit.
+Le playbook installe Ruche sur un ou plusieurs serveurs. Il ne modifie ni le
+pare-feu, ni la partition racine, ni un Kubernetes en place, et s'arrête avant
+toute modification s'il trouve un conflit.
+
+- Serveur neuf : suivez les étapes 1 à 3.
+- Ruche remplace Kubernetes : commencez par
+  [Remplacer un Kubernetes](#remplacer-un-kubernetes).
+- Ruche s'installe à côté : lisez aussi
+  [À côté d'un Kubernetes](#à-côté-dun-kubernetes).
 
 Sur votre poste : `ansible-core`, un accès SSH au serveur et, pour compiler
 Ruche, Rust avec la cible musl (`rustup target add x86_64-unknown-linux-musl`,
@@ -35,28 +41,21 @@ ruche unlock             # 2 parts, une par ligne, puis Ctrl-D
 ruche status
 ```
 
-Vérifiez que Kubernetes va bien (`kubectl get pods -A`), puis suivez le
-[guide de démarrage](../../docs/guide-demarrage.md) à partir de l'étape 6.
+Suivez ensuite le [guide de démarrage](../../docs/guide-demarrage.md) à partir de
+l'étape 6.
 
 | Sur le serveur | |
 |---|---|
 | `/usr/local/bin/ruche` | le binaire |
-| `/var/lib/ruche.img`, monté sur `/var/lib/ruche` | toutes les données, dans un fichier de taille fixe (`ruche_taille`) : Ruche ne peut pas remplir le disque de Kubernetes |
+| `/var/lib/ruche.img`, monté sur `/var/lib/ruche` | toutes les données, dans un fichier de taille fixe (`ruche_taille`) : Ruche ne peut pas remplir le disque du serveur |
 | `ruche.service`, `var-lib-ruche.mount` | les unités systemd |
 
 ## 3. Recevoir le HTTPS
 
-Kubernetes garde 443. Ruche écoute sur 8443, et l'entrée de Kubernetes lui passe
-les noms qui le concernent, sans déchiffrer. Let's Encrypt fonctionne à travers
-ce passage.
-
-- **Traefik** (k3s) : adaptez et appliquez [traefik-vers-ruche.yaml](traefik-vers-ruche.yaml).
-- **ingress-nginx** : même principe avec l'annotation `ssl-passthrough`, qui
-  demande `--enable-ssl-passthrough` au contrôleur. Non essayé.
-
-Par ce chemin, Ruche voit l'adresse de Traefik à la place de celle du visiteur.
-Une `porte` qui filtre par adresse ou limite le débit par visiteur ne le
-distingue donc plus.
+Ruche écoute sur 443 et demande lui-même ses certificats à Let's Encrypt. Le
+nom de domaine doit donc pointer vers le serveur, et le port 443 être joignable
+depuis Internet : chez vous, redirigez-le depuis votre box. Sans certificat,
+une `porte` ne répond pas en HTTPS.
 
 ## 4. Mettre à jour
 
@@ -74,10 +73,46 @@ ansible-playbook desinstaller.yml                                 # garde les do
 ansible-playbook desinstaller.yml -e ruche_effacer_donnees=true   # efface tout, sans retour
 ```
 
-Retirez aussi le passage posé dans Traefik :
-`kubectl delete -f traefik-vers-ruche.yaml`.
+## Remplacer un Kubernetes
 
-## Ce qui reste à surveiller
+Les services s'arrêtent à l'étape 3 et reviennent un par un à l'étape 5.
+
+1. **Inventaire**, sur le nœud. Il ne modifie rien, et n'écrit que le nom des
+   secrets et des variables, jamais leur valeur :
+
+   ```sh
+   sudo python3 inventaire-kubernetes.py > inventaire.md
+   ```
+
+   Les lignes « ⚠ à adapter » signalent ce que Ruche ne sait pas reprendre tel quel.
+
+2. **Copiez hors du serveur ce que vous voulez garder** : un export de chaque base
+   (`pg_dump`, `mysqldump`), les dossiers listés par l'inventaire, la valeur des
+   secrets. Désinstaller Kubernetes efface ses volumes locaux.
+
+3. **Retirez Kubernetes** : `k3s-uninstall.sh` pour k3s, `rke2-uninstall.sh` pour
+   RKE2, `kubeadm reset` pour kubeadm, `snap remove microk8s` pour MicroK8s.
+   Redémarrez ensuite le serveur, pour effacer ses règles réseau.
+
+4. **Installez Ruche** : étapes 1 et 2 ci-dessus.
+
+5. **Recréez les services** en partant de `examples/maison`, un namespace à la
+   fois, puis rechargez les données.
+
+## À côté d'un Kubernetes
+
+Kubernetes garde 443. Mettez `ruche_https_port: 8443` et `ruche_http_port: 8880`
+dans l'inventaire ; l'entrée de Kubernetes passe alors à Ruche les noms qui le
+concernent, sans déchiffrer. Let's Encrypt fonctionne à travers ce passage.
+
+- **Traefik** (k3s) : adaptez et appliquez [traefik-vers-ruche.yaml](traefik-vers-ruche.yaml),
+  et retirez-le avant de désinstaller Ruche.
+- **ingress-nginx** : même principe avec l'annotation `ssl-passthrough`, qui
+  demande `--enable-ssl-passthrough` au contrôleur. Non essayé.
+
+Par ce chemin, Ruche voit l'adresse de Traefik à la place de celle du visiteur.
+Une `porte` qui filtre par adresse ou limite le débit par visiteur ne le
+distingue donc plus.
 
 - Kubernetes ne compte pas la mémoire des conteneurs de Ruche. Si elle manque, il
   peut expulser des pods.

@@ -144,7 +144,7 @@ def ports(c, o):
         if ruche_ecoute(port):
             c.info(f"port {port} : tenu par Ruche")
         elif repond(port):
-            c.bloque(f"port {port} déjà pris : changez {nom}")
+            c.bloque(f"port {port} déjà pris : arrêtez ce qui l'occupe, ou changez {nom}")
         else:
             c.info(f"port {port} libre")
 
@@ -200,7 +200,7 @@ def kubernetes(c):
     if prefixe:
         sortie = lancer(*prefixe, *(["--kubeconfig", config] if config else []), "get", "services", "-A", "-o", "json", delai=60)
     if sortie is None:
-        c.attention("services de Kubernetes illisibles (kubectl) : vérifiez vous-même qu'aucun NodePort n'est entre 30000 et 30299")
+        c.attention("services de Kubernetes illisibles (kubectl) : sans gravité s'il est arrêté pour de bon, sinon vérifiez qu'aucun NodePort n'est entre 30000 et 30299")
         return
     pris = []
     for s in json.loads(sortie)["items"]:
@@ -233,8 +233,8 @@ class Constats:
 
 def main():
     a = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    a.add_argument("--https", type=int, default=8443)
-    a.add_argument("--http", type=int, default=8880)
+    a.add_argument("--https", type=int, default=443)
+    a.add_argument("--http", type=int, default=80)
     a.add_argument("--image", default="/var/lib/ruche.img")
     a.add_argument("--taille", type=taille, default="20G")
     a.add_argument("--accepter-disque-non-chiffre", action="store_true")

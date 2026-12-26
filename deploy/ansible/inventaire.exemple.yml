@@ -1,14 +1,16 @@
 # Copiez ce fichier en inventaire.yml (ignoré par git) et adaptez-le.
 ruche:
+  # Un ou plusieurs serveurs. Un réglage écrit sous un serveur ne vaut que pour lui.
   hosts:
-    dsm01:
+    serveur1:
       ansible_host: 192.0.2.10 # adresse ou nom SSH du serveur
       ansible_user: root # sinon un compte avec sudo, et l'option -K
 
   vars:
-    # Ports de l'entrée de Ruche. Le défaut laisse 443 et 80 à Kubernetes.
-    ruche_https_port: 8443
-    ruche_http_port: 8880 # ouvert seulement si une porte l'autorise
+    # Ports de l'entrée de Ruche. À côté d'un Kubernetes qui garde 443 et 80 :
+    # 8443 et 8880 par exemple.
+    ruche_https_port: 443
+    ruche_http_port: 80 # ouvert seulement si une porte l'autorise
 
     # Fichier-disque de Ruche : c'est aussi le maximum qu'il peut occuper.
     ruche_taille: 20G
