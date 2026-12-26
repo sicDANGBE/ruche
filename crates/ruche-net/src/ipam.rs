@@ -77,6 +77,14 @@ impl Ipam {
             .map(|p| net_of(ns, p.octet))
     }
 
+    /// Ponts de tous les projets connus.
+    pub fn bridges(&self) -> Vec<String> {
+        let names = self.projects.keys();
+        names
+            .filter_map(|k| Some(bridge_name(&k.parse().ok()?)))
+            .collect()
+    }
+
     /// Libère le sous-réseau d'un projet supprimé.
     pub fn release_project(&mut self, ns: &NamespacePath) {
         self.projects.remove(&ns.to_string());

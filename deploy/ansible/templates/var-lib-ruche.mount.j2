@@ -1,0 +1,11 @@
+[Unit]
+Description=Disque de Ruche
+
+[Mount]
+What={{ ruche_image_disque }}
+Where=/var/lib/ruche
+Type=ext4
+Options=loop,nodev,nosuid
+
+[Install]
+WantedBy=multi-user.target

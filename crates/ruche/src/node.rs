@@ -73,21 +73,26 @@ impl Fencer for StateFencer {
 }
 
 /// Pare-feu de base et réservation de la plage de ports du cluster.
-fn firewall() -> Result<(), String> {
+fn firewall(bridges: &[String]) -> Result<(), String> {
     let range = PortRange::default();
     nft::apply(&FirewallSpec {
         bridge_prefix: BRIDGE_PREFIX.into(),
+        bridges: bridges.to_vec(),
         bridge_tcp_ports: vec![EGRESS_PORT],
         range: (range.start, range.end()),
         open_ports: vec![],
     })
-    .map_err(|e| format!("error[{}]: pare-feu : {e}", e.code()))?;
+    .map_err(|e| format!("error[{}]: pare-feu : {e}", e.code()))
+}
+
+/// Retire la plage du cluster des ports que le noyau distribue.
+fn reserve_ports() {
+    let range = PortRange::default();
     let sysctl = "/proc/sys/net/ipv4/ip_local_reserved_ports";
     let existing = std::fs::read_to_string(sysctl).unwrap_or_default();
     if let Err(e) = std::fs::write(sysctl, ruche_net::reserved_ports_sysctl(&existing, &range)) {
         ruche_journal::warn!("{sysctl} : {e}");
     }
-    Ok(())
 }
 
 /// Premier serveur DNS de l'hôte (relais des domaines permis par une `envol`).
@@ -229,7 +234,6 @@ pub async fn start(
     keyring: Arc<Keyring>,
     images: NodeImages,
 ) -> Result<Node, String> {
-    firewall()?;
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
         o.cgroup.clone(),
@@ -237,6 +241,9 @@ pub async fn start(
         state.clone(),
         keyring.clone(),
     )?;
+    let mut bridges = driver.bridges().await;
+    firewall(&bridges)?;
+    reserve_ports();
     let purged = driver.purger_specs();
     if purged > 0 {
         ruche_journal::warn!(
@@ -274,6 +281,7 @@ pub async fn start(
         let mut last = BTreeMap::new();
         let mut told: Vec<String> = Vec::new();
         let mut names = None;
+        let mut firewall_told: Option<String> = None;
         let mut interval = tokio::time::interval(TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -283,6 +291,20 @@ pub async fn start(
                 rec.restart(&ns, &name);
             }
             rec.tick(&specs, start.elapsed()).await;
+            let now = driver.bridges().await;
+            if now != bridges {
+                match firewall(&now) {
+                    Ok(()) => {
+                        bridges = now;
+                        firewall_told = None;
+                    }
+                    Err(e) if firewall_told.as_ref() != Some(&e) => {
+                        ruche_journal::error!("{e}");
+                        firewall_told = Some(e);
+                    }
+                    Err(_) => {}
+                }
+            }
             let status = rec.status();
             shared.publish(status.clone());
             // Un service supprimé puis recréé ne montre pas les anciens journaux.
