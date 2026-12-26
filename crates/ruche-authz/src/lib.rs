@@ -6,7 +6,7 @@
 
 use std::time::SystemTime;
 
-use ruche_config::{DroitSpec, Kind, NamespaceSpec, RightName, ServiceSpec};
+use ruche_config::{DroitSpec, Kind, Level, NamespaceSpec, RightName, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use serde::{Deserialize, Serialize};
 
@@ -208,6 +208,13 @@ pub fn may_grant(id: &Identity, d: &DroitSpec) -> Decision {
 /// s'il est exporté par le parent direct de `from`.
 pub fn can_reach(from: &NamespacePath, to: &ServiceSpec) -> bool {
     &to.namespace == from || (to.export && from.parent().as_ref() == Some(&to.namespace))
+}
+
+/// Niveau exigé des images : le plus strict de la chaîne. Rien de déclaré :
+/// `compat`, comme au jalon 1.
+pub fn effective_level(chain: &[&NamespaceSpec]) -> Level {
+    let levels = chain.iter().filter_map(|n| n.image_level);
+    levels.max().unwrap_or(Level::Compat)
 }
 
 /// Registres autorisés, du haut (niveau 2) vers le bas : chaque niveau ne

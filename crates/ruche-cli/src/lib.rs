@@ -4,6 +4,7 @@
 mod aide;
 mod complete;
 mod debug;
+mod image;
 mod journal;
 mod logs;
 mod mfa;
@@ -188,6 +189,44 @@ service écrit dans son propre format : son journal n'a pas de niveaux.")]
         #[command(subcommand)]
         action: SecretAction,
     },
+    /// Corrige une image pour qu'un namespace `durci` l'accepte.
+    ///
+    /// Une couche s'ajoute au-dessus de l'image d'origine : utilisateur non
+    /// root, setuid et droits trop ouverts retirés, volumes déclarés. La même
+    /// commande sur un autre nœud redonne la même référence. L'image reste sur
+    /// ce nœud et ne sert qu'à ce namespace. La référence obtenue est seule
+    /// sur la sortie standard.
+    #[command(after_help = "Exemple :
+  ruche harden docker.io/library/nginx@sha256:… -t web -n maison/site --tmpfs /var/cache/nginx
+
+puis, dans le fichier du service :
+  [image]
+  ref = \"local/web@sha256:…\"")]
+    Harden {
+        /// Image d'origine, avec son empreinte.
+        image: String,
+        /// Nom de l'image obtenue.
+        #[arg(short = 't', long = "nom", value_name = "NOM")]
+        name: String,
+        /// Namespace qui s'en servira.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+        /// Numéro d'utilisateur ; sinon celui de l'image, ou 65532 à la place de root.
+        #[arg(long, value_name = "UID")]
+        user: Option<u32>,
+        /// Dossier que l'application écrit et qui peut disparaître (répétable).
+        #[arg(long, value_name = "CHEMIN")]
+        tmpfs: Vec<String>,
+        /// Secret connu et sans danger, comme `P10:/chemin/exact` (répétable).
+        #[arg(long, value_name = "REGLE:CHEMIN")]
+        exception: Vec<String>,
+    },
+    /// Contrôle d'une image avant de s'en servir.
+    Image {
+        /// Action.
+        #[command(subcommand)]
+        action: ImageAction,
+    },
     /// Second facteur (application d'authentification), exigé pour tracer.
     Mfa {
         /// Action.
@@ -336,6 +375,44 @@ pub enum SecretAction {
     },
 }
 
+/// Actions sur les images.
+#[derive(Debug, Subcommand)]
+pub enum ImageAction {
+    /// Compare une image au profil Ruche, règle par règle.
+    ///
+    /// Le nœud tire l'image et la lit, sans la lancer. Le code de sortie est 1
+    /// si le niveau `durci` la refuserait.
+    #[command(after_help = "Exemples :
+  ruche image check docker.io/library/nginx@sha256:… -n maison/site
+  ruche image check docker.io/library/nginx@sha256:… --json    pour un script")]
+    Check {
+        /// Image, avec son empreinte.
+        image: String,
+        /// Namespace : ses registres permis s'appliquent. Sans lui, tout
+        /// registre convient, mais il faut être administrateur de la plateforme.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Écrit la liste des paquets de l'image (SBOM, au format CycloneDX).
+    ///
+    /// Un outil comme Trivy ou Grype y cherche les failles connues, sans
+    /// relire l'image. Ce que Ruche n'a pas su lire est cité dans
+    /// `metadata.properties`.
+    #[command(after_help = "Exemple :
+  ruche image sbom docker.io/library/nginx@sha256:… -n maison/site > nginx.cdx.json
+  trivy sbom nginx.cdx.json")]
+    Sbom {
+        /// Image, avec son empreinte.
+        image: String,
+        /// Namespace, comme pour `check`.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+    },
+}
+
 /// Actions sur le second facteur.
 #[derive(Debug, Subcommand)]
 pub enum MfaAction {
@@ -405,6 +482,21 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         }
         Commande::Debug(a) => debug::run(&api, a).await,
         Commande::Secret { action } => secret::run(&api, action).await,
+        Commande::Harden {
+            image,
+            name,
+            namespace,
+            user,
+            tmpfs,
+            exception,
+        } => {
+            let body = serde_json::json!({
+                "image": image, "name": name, "namespace": namespace,
+                "user": user, "tmpfs": tmpfs, "exceptions": exception,
+            });
+            image::harden(&api, body).await
+        }
+        Commande::Image { action } => image::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
         Commande::Audit {
             action: AuditAction::Verify { file: Some(f) },
@@ -453,9 +545,22 @@ fn files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
 fn print_diags(list: Option<&Value>) {
     for d in list.and_then(Value::as_array).into_iter().flatten() {
         if let Some(r) = d["rendu"].as_str() {
-            eprintln!("{r}");
+            // Peut citer un nom de fichier choisi par l'auteur d'une image.
+            let lines: Vec<String> = r.lines().map(debug::printable).collect();
+            eprintln!("{}", lines.join("\n"));
         }
     }
+}
+
+/// Attend `f`, et dit pourquoi si c'est long : le nœud tire et lit l'image.
+pub(crate) async fn patient<T>(f: impl Future<Output = T>) -> T {
+    let mut f = std::pin::pin!(f);
+    tokio::select! {
+        r = &mut f => return r,
+        () = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+    }
+    eprintln!("… Ruche lit l'image, cela peut prendre quelques minutes");
+    f.await
 }
 
 fn fail(e: impl std::fmt::Display) -> ExitCode {
@@ -497,15 +602,9 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
             continue;
         }
         let name = f.display().to_string();
-        match api
-            .request(
-                "POST",
-                "/v1/apply",
-                Some(source.into_bytes()),
-                &[("x-ruche-file", &name)],
-            )
-            .await
-        {
+        let headers = [("x-ruche-file", name.as_str())];
+        let sent = api.request("POST", "/v1/apply", Some(source.into_bytes()), &headers);
+        match patient(sent).await {
             Ok((200, body)) => {
                 let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 print_diags(v.get("avertissements"));
@@ -523,10 +622,10 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
                 } else {
                     eprintln!(
                         "erreur : {name} : {}",
-                        v["erreur"].as_str().unwrap_or("refusé")
+                        debug::printable(v["erreur"].as_str().unwrap_or("refusé"))
                     );
                     if let Some(h) = v["aide"].as_str() {
-                        eprintln!("   = aide : {h}");
+                        eprintln!("   = aide : {}", debug::printable(h));
                     }
                 }
             }
@@ -542,7 +641,7 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
 
 fn error_text(body: &[u8]) -> String {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    v["erreur"].as_str().unwrap_or("refusé").to_owned()
+    debug::printable(v["erreur"].as_str().unwrap_or("refusé"))
 }
 
 async fn delete(api: &ApiClient, kind: &str, name: &str, ns: &str) -> ExitCode {

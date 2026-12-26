@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use ruche_config::{Kind, Object, ObjectKey};
+use ruche_config::{Kind, NamespaceSpec, Object, ObjectKey};
 use ruche_core::{Name, NamespacePath};
 use serde::{Deserialize, Serialize};
 
@@ -213,6 +213,20 @@ impl Store {
     /// Lit un objet.
     pub fn get(&self, key: &ObjectKey) -> Option<&Versioned<Object>> {
         self.data.objects.get(key)
+    }
+
+    /// Namespaces déclarés de `ns` à lui-même, depuis le niveau 2.
+    pub fn chain(&self, ns: &NamespacePath) -> Vec<NamespaceSpec> {
+        let mut chain: Vec<NamespaceSpec> = self
+            .list(Kind::Namespace, None)
+            .into_iter()
+            .filter_map(|v| match &v.value {
+                Object::Namespace(n) if ns.is_within(&n.path) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        chain.sort_by_key(|n| n.path.segments().len());
+        chain
     }
 
     /// Liste les objets d'un type, éventuellement dans un namespace et ses descendants.

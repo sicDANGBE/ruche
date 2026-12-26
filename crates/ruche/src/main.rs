@@ -3,12 +3,14 @@
 
 use std::process::ExitCode;
 
+mod admission;
 mod alloc;
 mod capture;
 mod daemon;
 mod debug;
 mod driver;
 mod edge;
+mod images;
 mod journal;
 mod keyring;
 mod node;

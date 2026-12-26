@@ -26,6 +26,7 @@ fn namespace(path: &str, domains: &[&str]) -> NamespaceSpec {
         domains: domains.iter().map(|s| s.to_string()).collect(),
         tcp_port_quota: 1,
         trace: None,
+        image_level: None,
     }
 }
 
@@ -67,6 +68,7 @@ fn service(namespace: &str, n: &str, port: u16) -> ServiceSpec {
         export: false,
         secret_files: BTreeMap::new(),
         trace: false,
+        image_exceptions: vec![],
     }
 }
 

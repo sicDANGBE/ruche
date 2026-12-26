@@ -18,29 +18,49 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use crate::ImageError;
+use crate::faits::{Collector, Entry};
+use crate::{ImageError, LayerFacts};
 
 const WHITEOUT_PREFIX: &str = ".wh.";
 const OPAQUE_MARKER: &str = ".wh..wh..opq";
+/// En-tête pax qui porte les capacités d'un fichier.
+const CAPS_PAX: &[u8] = b"SCHILY.xattr.security.capability";
 pub(crate) const OPAQUE_XATTR: &str = "trusted.overlay.opaque";
 
-/// Décompresse `blob` (tar, éventuellement gzip) dans `dest`, qui doit exister et être vide.
-pub(crate) fn extract_layer(blob: &Path, dest: &Path, layer: &str) -> Result<(), ImageError> {
+/// Décompresse `blob` (tar, éventuellement gzip) dans `dest`, qui doit
+/// exister et être vide, et relève les faits de la couche.
+pub(crate) fn extract_layer(
+    blob: &Path,
+    dest: &Path,
+    layer: &str,
+) -> Result<LayerFacts, ImageError> {
+    Extractor { dest, layer }.run(open_tar(blob, layer)?, true)
+}
+
+/// Relève les faits d'une couche sans rien écrire.
+pub(crate) fn scan_layer(blob: &Path, layer: &str) -> Result<LayerFacts, ImageError> {
+    let dest = Path::new("");
+    Extractor { dest, layer }.run(open_tar(blob, layer)?, false)
+}
+
+fn open_tar(blob: &Path, layer: &str) -> Result<Box<dyn Read>, ImageError> {
     let mut file = File::open(blob).map_err(|e| ImageError::io(blob, e))?;
     let mut magic = [0u8; 4];
     let n = file.read(&mut magic).map_err(|e| ImageError::io(blob, e))?;
     drop(file);
     let file = BufReader::new(File::open(blob).map_err(|e| ImageError::io(blob, e))?);
-    let reader: Box<dyn Read> = match &magic[..n] {
-        [0x1f, 0x8b, ..] => Box::new(flate2::read::MultiGzDecoder::new(file)),
-        [0x28, 0xb5, 0x2f, 0xfd] => {
-            return Err(ImageError::Unsupported(format!(
-                "couche {layer} compressée en zstd"
-            )));
-        }
-        _ => Box::new(file),
-    };
-    Extractor { dest, layer }.run(reader)
+    match &magic[..n] {
+        [0x1f, 0x8b, ..] => Ok(Box::new(flate2::read::MultiGzDecoder::new(file))),
+        [0x28, 0xb5, 0x2f, 0xfd] => Err(ImageError::Unsupported(format!(
+            "couche {layer} compressée en zstd"
+        ))),
+        _ => Ok(Box::new(file)),
+    }
+}
+
+pub(crate) fn is_file(kind: tar::EntryType) -> bool {
+    use tar::EntryType as T;
+    matches!(kind, T::Regular | T::Continuous | T::GNUSparse)
 }
 
 struct Extractor<'a> {
@@ -68,7 +88,9 @@ impl Extractor<'_> {
         move |e| ImageError::io(path, e)
     }
 
-    fn run(&self, reader: Box<dyn Read>) -> Result<(), ImageError> {
+    /// Lit toutes les entrées ; `write` : les pose aussi dans `dest`.
+    fn run(&self, reader: Box<dyn Read>, write: bool) -> Result<LayerFacts, ImageError> {
+        let mut facts = Collector::default();
         let mut archive = tar::Archive::new(reader);
         let entries = archive.entries().map_err(|e| self.invalid(e.to_string()))?;
         for entry in entries {
@@ -82,6 +104,9 @@ impl Extractor<'_> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let parent = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+            if !write && name.starts_with(WHITEOUT_PREFIX) {
+                continue;
+            }
             if name == OPAQUE_MARKER {
                 let dir = self.ensure_dir(&parent)?;
                 rustix::fs::lsetxattr(&dir, OPAQUE_XATTR, b"y", rustix::fs::XattrFlags::empty())
@@ -108,6 +133,39 @@ impl Extractor<'_> {
             let header = entry.header().clone();
             let mode = header.mode().unwrap_or(0o644);
             let kind = header.entry_type();
+            let link = if kind == tar::EntryType::Link {
+                let link = entry
+                    .link_name_bytes()
+                    .ok_or_else(|| self.invalid(format!("lien sans cible : {}", rel.display())))?
+                    .into_owned();
+                let link = self.normalize(Path::new(OsStr::from_bytes(&link)))?;
+                Some(link.ok_or_else(|| self.traversal(&rel))?)
+            } else {
+                None
+            };
+            let caps = entry
+                .pax_extensions()
+                .map_err(|e| self.invalid(e.to_string()))?
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|x| x.key_bytes() == CAPS_PAX);
+            facts.entry(&Entry {
+                path: &rel,
+                kind,
+                mode,
+                mtime: header.mtime().ok(),
+                caps,
+                link: link.as_deref(),
+            });
+            if !write {
+                if is_file(kind) {
+                    facts
+                        .copy(&rel, &mut entry, &mut std::io::sink())
+                        .map_err(|e| self.invalid(e.to_string()))?;
+                }
+                continue;
+            }
             let dir = self.ensure_dir(&parent)?;
             let target = dir.join(&name);
             match kind {
@@ -123,9 +181,7 @@ impl Extractor<'_> {
                     fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o7777))
                         .map_err(self.io(&target))?;
                 }
-                tar::EntryType::Regular
-                | tar::EntryType::Continuous
-                | tar::EntryType::GNUSparse => {
+                k if is_file(k) => {
                     self.remove_existing(&target, true)?;
                     let mut out = OpenOptions::new()
                         .write(true)
@@ -133,7 +189,9 @@ impl Extractor<'_> {
                         .mode(0o600)
                         .open(&target)
                         .map_err(self.io(&target))?;
-                    std::io::copy(&mut entry, &mut out).map_err(self.io(&target))?;
+                    facts
+                        .copy(&rel, &mut entry, &mut out)
+                        .map_err(self.io(&target))?;
                     // Retire setuid/setgid : défense en profondeur, en plus de no_new_privs.
                     fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o1777))
                         .map_err(self.io(&target))?;
@@ -150,16 +208,7 @@ impl Extractor<'_> {
                         .map_err(self.io(&target))?;
                 }
                 tar::EntryType::Link => {
-                    let link = entry
-                        .link_name_bytes()
-                        .ok_or_else(|| {
-                            self.invalid(format!("lien sans cible : {}", rel.display()))
-                        })?
-                        .into_owned();
-                    let Some(src_rel) = self.normalize(Path::new(OsStr::from_bytes(&link)))? else {
-                        return Err(self.traversal(&rel));
-                    };
-                    let src = self.check_existing(&src_rel)?;
+                    let src = self.check_existing(link.as_deref().unwrap_or(&rel))?;
                     self.remove_existing(&target, true)?;
                     fs::hard_link(&src, &target).map_err(self.io(&target))?;
                 }
@@ -189,7 +238,7 @@ impl Extractor<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(facts.finish())
     }
 
     /// Chemin relatif sans `.` ni `/` initial ; `..` refusé ; `None` pour la racine.

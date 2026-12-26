@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ruche_core::{Cpu, Memory};
-use ruche_image::ImageConfig;
+use ruche_image::{Account, ImageConfig, RootfsLayers, account};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -267,8 +267,12 @@ pub fn build_spec(
     if args.is_empty() {
         return Err(RuntimeError::EmptyCommand(cfg.id.clone()));
     }
-    let (uid, gid, groups, home) =
-        resolve_user(rootfs, cfg.image.user.as_deref().unwrap_or("0"), uid_range)?;
+    let Account {
+        uid,
+        gid,
+        groups,
+        home,
+    } = resolve_user(rootfs, cfg.image.user.as_deref().unwrap_or("0"), uid_range)?;
 
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -360,75 +364,26 @@ pub fn add_tmpfs(spec: &mut ContainerSpec, target: &str) {
     spec.writable_paths.push(target.to_string());
 }
 
-/// Résout `user[:group]` (noms ou nombres) avec `/etc/passwd` et `/etc/group` de l'image.
-fn resolve_user(
-    rootfs: &Path,
-    spec: &str,
-    range: UidRange,
-) -> Result<(u32, u32, Vec<u32>, Option<String>), RuntimeError> {
-    let passwd = std::fs::read_to_string(rootfs.join("etc/passwd")).unwrap_or_default();
-    let group = std::fs::read_to_string(rootfs.join("etc/group")).unwrap_or_default();
+/// Compte de l'image, lu comme à l'admission et borné à la plage du projet.
+fn resolve_user(rootfs: &Path, spec: &str, range: UidRange) -> Result<Account, RuntimeError> {
     let unknown =
         |what: &str| RuntimeError::UnknownUser(format!("{what} (utilisateur « {spec} »)"));
-    let (u, g) = match spec.split_once(':') {
-        Some((u, g)) => (u, Some(g)),
-        None => (spec, None),
+    let layers = RootfsLayers {
+        lower_dirs: vec![rootfs.to_owned()],
+        config: ImageConfig::default(),
     };
-    let entry = |file: &str, name: &str| -> Option<Vec<String>> {
-        file.lines()
-            .map(|l| l.split(':').map(str::to_string).collect::<Vec<_>>())
-            .find(|f| f.len() >= 4 && f[0] == name)
-    };
-    // Dossier personnel (6e champ), s'il est absolu.
-    let home_of = |f: &[String]| f.get(5).filter(|h| h.starts_with('/')).cloned();
-    let (uid, name, default_gid, home) = match u.parse::<u32>() {
-        Ok(n) => {
-            let line = passwd
-                .lines()
-                .map(|l| l.split(':').map(str::to_string).collect::<Vec<_>>())
-                .find(|f| f.len() >= 4 && f[2] == u);
-            (
-                n,
-                line.as_ref().map(|f| f[0].clone()),
-                line.as_ref().and_then(|f| f[3].parse().ok()),
-                line.as_deref().and_then(home_of),
-            )
-        }
-        Err(_) => {
-            let f =
-                entry(&passwd, u).ok_or_else(|| unknown(&format!("{u} absent de /etc/passwd")))?;
-            let uid = f[2].parse().map_err(|_| unknown("uid illisible"))?;
-            (uid, Some(u.to_string()), f[3].parse().ok(), home_of(&f))
-        }
-    };
-    let gid = match g {
-        Some(g) => match g.parse::<u32>() {
-            Ok(n) => n,
-            Err(_) => {
-                let f = entry(&group, g)
-                    .ok_or_else(|| unknown(&format!("groupe {g} absent de /etc/group")))?;
-                f[2].parse().map_err(|_| unknown("gid illisible"))?
-            }
-        },
-        None => default_gid.unwrap_or(uid),
-    };
-    let groups = match &name {
-        Some(n) => group
-            .lines()
-            .map(|l| l.split(':').collect::<Vec<_>>())
-            .filter(|f| f.len() >= 4 && f[3].split(',').any(|m| m == n))
-            .filter_map(|f| f[2].parse::<u32>().ok())
-            .filter(|g| *g != gid)
-            .collect(),
-        None => vec![],
-    };
-    if uid >= range.len || gid >= range.len || groups.iter().any(|g| *g >= range.len) {
+    let a = account(&layers, spec).map_err(|e| unknown(&e))?;
+    if a.groups
+        .iter()
+        .chain([&a.uid, &a.gid])
+        .any(|i| *i >= range.len)
+    {
         return Err(unknown(&format!(
             "identifiant hors de la plage 0–{}",
             range.len - 1
         )));
     }
-    Ok((uid, gid, groups, home))
+    Ok(a)
 }
 
 #[cfg(test)]

@@ -324,7 +324,9 @@ impl FromStr for ImageRef {
         }
         let (registry, repository) = match name.split_once('/') {
             Some((first, rest))
-                if first.contains('.') || first.contains(':') || first == "localhost" =>
+                if first.contains('.')
+                    || first.contains(':')
+                    || matches!(first, "localhost" | "local") =>
             {
                 (first.to_owned(), rest.to_owned())
             }
@@ -425,7 +427,7 @@ fn namespace_obj(
 ) -> Option<Object> {
     cx.unknown_keys(
         root,
-        &allowed(&["registres", "domaines", "ports_tcp", "trace"]),
+        &allowed(&["registres", "domaines", "ports_tcp", "trace", "images"]),
     );
     let path_str = if parent.is_platform() {
         name.to_string()
@@ -451,6 +453,9 @@ fn namespace_obj(
     let domains = cx.str_list(root, "domaines").unwrap_or_default();
     let quota = cx.opt_int(root, "ports_tcp", 290).unwrap_or(0);
     let trace = cx.section(root.t, "trace").and_then(|s| trace_copy(cx, &s));
+    let image_level = cx
+        .section(root.t, "images")
+        .and_then(|s| image_level(cx, &s));
     Some(Object::Namespace(NamespaceSpec {
         name,
         parent,
@@ -459,7 +464,56 @@ fn namespace_obj(
         domains,
         tcp_port_quota: u16::try_from(quota).unwrap_or(0),
         trace,
+        image_level,
     }))
+}
+
+fn image_level(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Level> {
+    cx.unknown_keys(s, &["niveau"]);
+    let v = cx.req_str(s, "niveau", "niveau = \"durci\"")?;
+    let msg = match v.as_str() {
+        "compat" => return Some(Level::Compat),
+        "durci" => return Some(Level::Durci),
+        "signe" | "signé" => {
+            "niveau `signe` pas encore disponible : prévu avec la signature des images".to_owned()
+        }
+        v => format!("niveau `{v}` inconnu"),
+    };
+    let span = Cx::item_span(s, "niveau");
+    cx.err("R0820", msg, span).help = Some(
+        "niveaux : \"durci\" (l'image respecte le profil Ruche), \"compat\" (toute image épinglée)"
+            .into(),
+    );
+    None
+}
+
+/// Règles du profil dont un manque bloque, donc qui admettent une exception.
+const EXCEPTION_RULES: [&str; 6] = ["P1", "P2", "P3", "P5", "P9", "P10"];
+
+/// Chemin acceptable pour un dossier en mémoire.
+pub fn tmpfs_path(p: &str) -> bool {
+    p.starts_with('/') && p.len() > 1 && p.split('/').all(|c| c != ".." && c != ".")
+}
+
+/// `exceptions = ["P10:/chemin/exact"]`
+fn image_exceptions(cx: &mut Cx<'_>, s: &Sec<'_>) -> Vec<String> {
+    let list = cx.str_list(s, "exceptions").unwrap_or_default();
+    for e in &list {
+        let (rule, what) = e.split_once(':').unwrap_or((e, ""));
+        let msg = if !EXCEPTION_RULES.contains(&rule) {
+            format!("exception `{e}` : règle inconnue, ou qui ne bloque pas")
+        } else if what.is_empty() || what.contains('*') {
+            format!("exception `{e}` : un chemin exact est attendu, sans `*`")
+        } else {
+            continue;
+        };
+        let span = Cx::item_span(s, "exceptions");
+        cx.err("R0822", msg, span).help = Some(format!(
+            "forme : `\"P10:/usr/lib/python3/test/clef.pem\"` ; règles : {}",
+            EXCEPTION_RULES.join(", ")
+        ));
+    }
+    list
 }
 
 fn trace_copy(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<TraceCopy> {
@@ -567,9 +621,11 @@ fn service_obj(
         }
     };
 
+    let mut exceptions = Vec::new();
     let image = match cx.section(r, "image") {
         Some(s) => {
-            cx.unknown_keys(&s, &["ref"]);
+            cx.unknown_keys(&s, &["ref", "exceptions"]);
+            exceptions = image_exceptions(cx, &s);
             cx.parsed::<ImageRef>(
                 &s,
                 "ref",
@@ -662,9 +718,7 @@ fn service_obj(
 
     let mut tmpfs = Vec::new();
     for p in cx.str_list(root, "tmpfs").unwrap_or_default() {
-        let clean =
-            p.starts_with('/') && p.len() > 1 && p.split('/').all(|c| c != ".." && c != ".");
-        if clean {
+        if tmpfs_path(&p) {
             tmpfs.push(p);
         } else {
             let span = Cx::item_span(root, "tmpfs");
@@ -731,6 +785,7 @@ fn service_obj(
         export,
         secret_files,
         trace,
+        image_exceptions: exceptions,
     }))
 }
 

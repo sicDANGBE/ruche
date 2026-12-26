@@ -109,6 +109,7 @@ fn server() -> Server {
             keys: TraceKeys::new(state.clone(), Arc::new(Open)),
             debugger: Arc::new(NoDebugger),
             operator: Arc::new(OneInstance(d.join("web.log"))),
+            images: Arc::new(ruche_api::NoImages),
             journal: d.clone(),
             sessions: Arc::default(),
             refusals: Arc::default(),

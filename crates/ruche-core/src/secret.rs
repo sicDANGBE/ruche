@@ -39,6 +39,13 @@ const PREFIXES: [&str; 11] = [
 /// Vrai si `value`, rangée sous `name`, ressemble à un secret écrit en clair.
 /// Se trompe plutôt dans le sens de la prudence.
 pub fn looks_secret(name: &str, value: &str) -> bool {
+    declared_secret(name, value) || random_looking(value)
+}
+
+/// Vrai si le nom ou la forme de `value` l'annonce comme un secret. Une
+/// longue suite de lettres et de chiffres ne suffit pas : c'est aussi
+/// l'aspect d'une empreinte.
+pub fn declared_secret(name: &str, value: &str) -> bool {
     let name = name.to_ascii_uppercase();
     // `X_FILE = "/run/secrets/x"` : un chemin, pas une valeur.
     if name.ends_with("_FILE") && value.starts_with('/') {
@@ -52,7 +59,6 @@ pub fn looks_secret(name: &str, value: &str) -> bool {
             .any(|p| value.starts_with(p) && value.len() >= p.len() + 12)
         || url_with_password(value)
         || key_value_with_secret(value)
-        || random_looking(value)
 }
 
 fn secret_words(name: &str) -> bool {

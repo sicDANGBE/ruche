@@ -4,3 +4,7 @@ name = "bench"
 namespace = "plateforme"
 registres = ["docker.io"]
 domaines = ["bench.test"]
+
+# Le banc mesure Ruche avec les images officielles, qui tournent en root.
+[images]
+niveau = "compat"

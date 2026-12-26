@@ -4,8 +4,6 @@ kind = "service"
 name = "n8n"
 namespace = "maison/automatisation"
 ports = [5678]
-# Racine en lecture seule : n8n écrit son cache sous ~/.cache.
-tmpfs = ["/home/node/.cache"]
 
 [image]
 ref = "docker.io/n8nio/n8n@sha256:d9162b9b151744f909d7e687f4179a1aa4e7f3a7504d6bf7e0c0e27852fe9731"
@@ -35,4 +33,9 @@ pg-password = "/run/secrets/pg-password"
 
 [volumes.data]
 path = "/home/node/.n8n"
+size = "1Gi"
+
+# Racine en lecture seule : n8n y écrit environ 75 Mo, trop pour un `tmpfs`.
+[volumes.cache]
+path = "/home/node/.cache"
 size = "1Gi"

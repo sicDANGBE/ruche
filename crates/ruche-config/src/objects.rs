@@ -149,6 +149,32 @@ pub struct NamespaceSpec {
     /// Copie des traces hors du nœud, pour ce namespace et ses projets.
     #[serde(default)]
     pub trace: Option<TraceCopy>,
+    /// Niveau exigé des images. Absent : hérité du parent, et `compat` si
+    /// aucun parent n'en a.
+    #[serde(default)]
+    pub image_level: Option<Level>,
+}
+
+/// Exigence envers les images d'un namespace, de la plus souple à la plus stricte.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    /// Toute image épinglée, d'un registre permis.
+    Compat,
+    /// L'image respecte les règles bloquantes du profil Ruche.
+    Durci,
+}
+
+impl Level {
+    /// Nom TOML.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Compat => "compat",
+            Level::Durci => "durci",
+        }
+    }
 }
 
 /// Stockage objet compatible S3 qui reçoit les entrées de traçage.
@@ -286,6 +312,9 @@ pub struct ServiceSpec {
     /// Le traçage de l'instance réelle est permis, sur présentation d'une clé.
     #[serde(default)]
     pub trace: bool,
+    /// Manques acceptés au profil d'image, `règle:chemin` exacts.
+    #[serde(default)]
+    pub image_exceptions: Vec<String>,
 }
 
 impl ServiceSpec {

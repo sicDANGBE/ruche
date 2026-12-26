@@ -168,6 +168,8 @@ pub struct ApiContext {
     pub debugger: Arc<dyn crate::debug::Debugger>,
     /// Services en marche sur ce nœud.
     pub operator: Arc<dyn crate::services::Operator>,
+    /// Magasin et contrôle des images.
+    pub images: Arc<dyn crate::images::Images>,
     /// Dossier du journal du démon.
     pub journal: PathBuf,
     /// Sessions de débogage en cours.
@@ -310,8 +312,14 @@ pub async fn serve(listener: UnixListener, ctx: ApiContext) -> std::io::Result<(
 }
 
 pub(crate) fn json_body(status: StatusCode, v: Value) -> Response<Body> {
-    let mut r = Response::new(Full::new(Bytes::from(v.to_string())).boxed_unsync());
+    let mut r = raw_json(v.to_string().into_bytes());
     *r.status_mut() = status;
+    r
+}
+
+/// Document JSON déjà écrit.
+pub(crate) fn raw_json(doc: Vec<u8>) -> Response<Body> {
+    let mut r = Response::new(Full::new(Bytes::from(doc)).boxed_unsync());
     r.headers_mut().insert(
         "content-type",
         hyper::header::HeaderValue::from_static("application/json"),
@@ -468,6 +476,9 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["mfa", "confirmation"]) => crate::mfa::own(ctx, id, req, true).await,
         (Method::POST, ["mfa", p, "invitation"]) => crate::mfa::admin(ctx, id, p, true).await,
         (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
+        (Method::POST, ["images", "check"]) => crate::images::check(ctx, id, req).await,
+        (Method::POST, ["images", "harden"]) => crate::images::harden(ctx, id, req).await,
+        (Method::POST, ["images", "sbom"]) => crate::images::sbom(ctx, id, req).await,
         (Method::GET, ["journal"]) => crate::journal::read(ctx, who, &query).await,
         (Method::GET, ["watch"]) => watch(ctx, who),
         (method, [action @ ("logs" | "restart"), ns @ .., name]) if !ns.is_empty() => {
@@ -536,7 +547,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/mfa/…, /v1/secrets/…, /v1/debug/…",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…",
             ),
         ),
     }
@@ -598,21 +609,41 @@ pub(crate) async fn read_json(req: Request<Incoming>) -> Result<Value, Response<
     })
 }
 
-/// Droits et personnes : trace validée dans l'état avant d'agir.
+/// Droits, personnes et exceptions d'image : trace validée dans l'état avant d'agir.
 async fn record_change(
     ctx: &ApiContext,
     id: &Identity,
     action: &str,
     key: &ObjectKey,
     object: Option<&Object>,
+    exceptions: &[String],
 ) -> Result<u64, TrailError> {
     let details = match object {
         Some(Object::Droit(d)) => json!({ "personne": d.person, "droits": d.rights }),
         Some(Object::Personne(p)) => json!({ "uid": p.uid }),
+        // Ce que le profil d'image a laissé passer, à la demande du service.
+        Some(Object::Service(_)) if !exceptions.is_empty() => json!({ "exceptions": exceptions }),
+        Some(Object::Namespace(n)) => match level_change(ctx, key, n) {
+            Some(d) => d,
+            None => return record(ctx, id, action, &key.to_string(), Outcome::Ok).await,
+        },
         _ => return record(ctx, id, action, &key.to_string(), Outcome::Ok).await,
     };
     let target = key.to_string();
     commit(ctx, id, action, &target, Outcome::Ok, Some(details)).await
+}
+
+/// Niveau d'images qui change : qui a ouvert un namespace doit rester écrit.
+fn level_change(
+    ctx: &ApiContext,
+    key: &ObjectKey,
+    n: &ruche_config::NamespaceSpec,
+) -> Option<Value> {
+    let Some(Object::Namespace(old)) = stored(ctx, key) else {
+        return None;
+    };
+    (old.image_level != n.image_level)
+        .then(|| json!({ "niveau": { "avant": old.image_level, "apres": n.image_level } }))
 }
 
 /// Refuse de toucher à un droit que l'appelant ne pourrait pas accorder.
@@ -659,8 +690,8 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             );
         }
     };
-    let warnings: Vec<Value> = loaded.warnings.iter().map(|d| diag_json(d, &map)).collect();
-    let object = loaded.object;
+    let mut warnings = loaded.warnings;
+    let mut object = loaded.object;
     let key = object.key();
     let target = key.to_string();
 
@@ -679,23 +710,48 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         return error(StatusCode::FORBIDDEN, reason, None);
     }
 
-    let refused = (ctx.validate)(&ctx.state.read(), &object);
+    let mut refused = (ctx.validate)(&ctx.state.read(), &object);
+    let mut exceptions = vec![];
+    match &mut object {
+        _ if !refused.is_empty() => {}
+        Object::Namespace(n) => {
+            let settled = crate::images::settle_level(&ctx.state.read(), n);
+            match settled {
+                Ok((w, raised)) => {
+                    warnings.extend(w);
+                    if raised {
+                        warnings.extend(ctx.images.review(n).await);
+                    }
+                }
+                Err(d) => refused.push(*d),
+            }
+        }
+        Object::Service(s) => match ctx.images.admit(s).await {
+            Ok(a) => {
+                exceptions = a.exceptions;
+                warnings.extend(a.warnings);
+            }
+            Err(d) => refused = d,
+        },
+        _ => {}
+    }
+    let shown = |list: Vec<ruche_config::Diagnostic>| -> Vec<Value> {
+        let named = list.into_iter().map(|mut d| {
+            d.file = Path::new(&file).to_path_buf();
+            diag_json(&d, &map)
+        });
+        named.collect()
+    };
     if !refused.is_empty() {
         note(ctx, id, "apply", &target, Outcome::Refus).await;
-        let list: Vec<Value> = refused
-            .into_iter()
-            .map(|mut d| {
-                d.file = Path::new(&file).to_path_buf();
-                diag_json(&d, &map)
-            })
-            .collect();
+        let list = shown(refused);
         return json_body(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({ "erreur": format!("{file} refusé"), "diagnostics": list }),
         );
     }
 
-    put(ctx, id, "apply", object, warnings).await
+    put(ctx, id, "apply", object, exceptions, shown(warnings)).await
 }
 
 /// Écrit un objet déjà contrôlé : secrets chiffrés, trace, puis état.
@@ -704,6 +760,7 @@ pub(crate) async fn put(
     id: &Identity,
     action: &str,
     mut object: Object,
+    exceptions: Vec<String>,
     warnings: Vec<Value>,
 ) -> Response<Body> {
     let key = object.key();
@@ -741,7 +798,7 @@ pub(crate) async fn put(
     }
 
     // L'entrée d'abord : sans trace possible, pas d'action.
-    if let Err(e) = record_change(ctx, id, action, &key, Some(&object)).await {
+    if let Err(e) = record_change(ctx, id, action, &key, Some(&object), &exceptions).await {
         return unavailable(&e);
     }
     match ctx.state.write(Command::Put(Box::new(object))).await {
@@ -864,7 +921,7 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
     let mut last = absent();
     for o in todo {
         let key = o.key();
-        if let Err(e) = record_change(ctx, id, "delete", &key, Some(&o)).await {
+        if let Err(e) = record_change(ctx, id, "delete", &key, Some(&o), &[]).await {
             return unavailable(&e);
         }
         if let Object::Personne(p) = &o
