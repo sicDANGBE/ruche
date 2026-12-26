@@ -86,24 +86,34 @@ pub struct MasterCheck {
 }
 
 impl MasterCheck {
-    fn of(key: &MasterKey) -> Self {
+    /// Témoin de `key`.
+    pub fn of(key: &MasterKey) -> Self {
         MasterCheck {
             tag: *blake3::keyed_hash(&key.0, CHECK_CONTEXT).as_bytes(),
         }
     }
 
-    /// Écrit le témoin (mode 0600).
+    /// Écrit le témoin (mode 0600), d'un bloc : une coupure laisse l'ancien ou
+    /// le nouveau, jamais un fichier tronqué.
     pub fn save(&self, path: &Path) -> Result<(), SecretError> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
+        let new = path.with_extension("neuf");
+        match std::fs::remove_file(&new) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(path)?;
+            .open(&new)?;
         f.write_all(data_encoding::HEXLOWER.encode(&self.tag).as_bytes())?;
         f.sync_all()?;
+        std::fs::rename(&new, path)?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
         Ok(())
     }
 
@@ -119,7 +129,8 @@ impl MasterCheck {
         Ok(MasterCheck { tag })
     }
 
-    fn matches(&self, key: &MasterKey) -> bool {
+    /// Vrai si le témoin est celui de `key`.
+    pub fn matches(&self, key: &MasterKey) -> bool {
         let other = MasterCheck::of(key);
         self.tag
             .iter()
@@ -193,6 +204,24 @@ pub fn init_master() -> Result<(MasterKey, [Share; 3], MasterCheck), SecretError
 
 /// Reconstitue la clé maître à partir d'au moins 2 parts, vérifiée par le témoin.
 pub fn unlock(shares: &[Share], check: &MasterCheck) -> Result<MasterKey, SecretError> {
+    let key = combine(shares)?;
+    if !check.matches(&key) {
+        return Err(SecretError::WrongShares);
+    }
+    Ok(key)
+}
+
+/// Comme [`unlock`], mais la preuve est une clé de namespace de l'état : la
+/// clé maître est la bonne si elle l'ouvre.
+pub fn unlock_wrapped(shares: &[Share], proof: &WrappedKey) -> Result<MasterKey, SecretError> {
+    let key = combine(shares)?;
+    if !opens(&key, proof) {
+        return Err(SecretError::WrongShares);
+    }
+    Ok(key)
+}
+
+fn combine(shares: &[Share]) -> Result<MasterKey, SecretError> {
     if shares.len() < 2 {
         return Err(SecretError::NotEnoughShares);
     }
@@ -204,11 +233,7 @@ pub fn unlock(shares: &[Share], check: &MasterCheck) -> Result<MasterKey, Secret
         .as_slice()
         .try_into()
         .map_err(|_| SecretError::WrongShares)?;
-    let key = MasterKey(bytes);
-    if !check.matches(&key) {
-        return Err(SecretError::WrongShares);
-    }
-    Ok(key)
+    Ok(MasterKey(bytes))
 }
 
 /// Clé de namespace chiffrée par la clé maître (stockable dans l'état).
@@ -250,7 +275,25 @@ pub struct Sealed {
 
 /// Crée une nouvelle clé de namespace, déjà enveloppée par la clé maître.
 pub fn new_namespace_key(master: &MasterKey) -> Result<WrappedKey, SecretError> {
-    let ns = Zeroizing::new(random::<32>()?);
+    wrap(master, &Zeroizing::new(random::<32>()?))
+}
+
+/// Vrai si `master` ouvre `wrapped`.
+pub fn opens(master: &MasterKey, wrapped: &WrappedKey) -> bool {
+    unwrap_raw(master, wrapped).is_ok()
+}
+
+/// La même clé de namespace, enveloppée par `new` au lieu de `old`. Ce qu'elle
+/// chiffre (secrets, certificats, volumes) reste lisible sans être réécrit.
+pub fn rewrap(
+    old: &MasterKey,
+    new: &MasterKey,
+    wrapped: &WrappedKey,
+) -> Result<WrappedKey, SecretError> {
+    wrap(new, &unwrap_raw(old, wrapped)?)
+}
+
+fn wrap(master: &MasterKey, ns: &Zeroizing<[u8; 32]>) -> Result<WrappedKey, SecretError> {
     let nonce = random::<24>()?;
     let ciphertext = master
         .cipher()

@@ -44,6 +44,11 @@ pub enum Command {
         /// Hachage de l'entrée.
         hash: [u8; 32],
     },
+    /// Écrit plusieurs données opaques en une fois : toutes ou aucune.
+    PutBlobs(
+        /// Clés et octets, comme [`Command::PutBlob`].
+        Vec<(String, Vec<u8>)>,
+    ),
 }
 
 /// Résultat d'une écriture.
@@ -195,6 +200,10 @@ impl Store {
             }
             Command::PutBlob { key, value } => {
                 self.data.blobs.insert(key, value);
+                Applied::Blob
+            }
+            Command::PutBlobs(all) => {
+                self.data.blobs.extend(all);
                 Applied::Blob
             }
         }

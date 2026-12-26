@@ -72,13 +72,59 @@ Sans 2 parts, les secrets et les volumes sont perdus.
 
 ```sh
 systemctl enable --now ruche
-ruche unlock          # collez 2 parts, une par ligne, puis Ctrl-D
+ruche unlock          # collez 2 parts, une par ligne : rien ne s'affiche
 ruche status
 ```
 
 Après chaque redémarrage de la VM, Ruche démarre verrouillé : les conteneurs
 déjà lancés continuent, mais rien de nouveau ne démarre et les volumes restent
-fermés tant que `ruche unlock` n'a pas reçu 2 parts.
+fermés tant que `ruche unlock` n'a pas reçu 2 parts. Un script peut les envoyer
+par un tube, une par ligne.
+
+### Changer la clé maître
+
+Une part a été vue, perdue ou envoyée par erreur :
+
+```sh
+ruche rekey
+```
+
+La commande demande 2 parts actuelles, montre 3 parts neuves, puis redemande 2
+des neuves pour vérifier qu'elles sont bien rangées. Tant que cette vérification
+n'a pas réussi, rien ne change. Ensuite, seules les nouvelles parts ouvrent
+Ruche. Les services continuent de tourner ; secrets, certificats et volumes
+gardent leur contenu.
+
+- **Coupure de courant pendant le changement** : l'ancien jeu de parts ou le
+  nouveau ouvre Ruche, jamais les deux, jamais aucun. Gardez les deux jusqu'à la
+  fin de la commande. Si le ménage du disque n'a pas pu finir, le prochain
+  `ruche unlock` le termine.
+- **Anciennes copies** : une sauvegarde, une image de VM ou une copie de
+  `/var/lib/ruche.img` ou de `/var/lib/ruche/state` faite avant le changement
+  s'ouvre toujours avec les anciennes parts, et seulement avec elles. La
+  restaurer remet donc les anciennes parts en service. Gardez-la, avec ses
+  parts, jusqu'à ce que ces trois points soient vrais :
+  1. Ruche a redémarré et `ruche unlock` a accepté les nouvelles parts ;
+  2. vos services tournent et vous avez relu leurs données ;
+  3. une nouvelle sauvegarde est faite.
+
+  Supprimez-la ensuite avec `shred -u <copie>`, sur le serveur et partout où elle
+  a été recopiée, puis détruisez les anciennes parts. Si ces parts ont été vues,
+  n'attendez pas : tant que la copie existe, elles ouvrent tout ce qu'elle
+  contient.
+- **Le disque lui-même** : Ruche réécrit son fichier d'état et efface l'ancien,
+  mais un SSD ou un système de fichiers à instantanés peut en garder des
+  morceaux. Seul un disque chiffré (LUKS) protège contre quelqu'un qui le
+  démonterait.
+
+Faut-il changer aussi les secrets ? Non, si personne d'autre n'a pu lire le
+disque ou une copie : des parts seules n'ouvrent rien. Oui, si une copie a pu
+sortir avec 2 parts. Changez alors chaque valeur (`ruche secret set` ou
+`ruche secret rotate`), là où elle sert aussi. `ruche rekey` garde les clés de
+namespace, qui chiffrent les volumes : celui qui les a déjà tirées d'une copie
+lirait encore les volumes et les nouveaux secrets s'il obtenait aussi le disque
+actuel. Pour s'en protéger, repartez d'un `ruche init` neuf et rechargez les
+données.
 
 ## 6. Premiers services
 

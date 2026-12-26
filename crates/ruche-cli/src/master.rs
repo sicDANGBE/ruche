@@ -1,0 +1,177 @@
+//! `ruche unlock` et `ruche rekey` : parts de la clé maître.
+
+use std::io::{BufRead, IsTerminal, Write};
+use std::process::ExitCode;
+
+use ruche_api::ApiClient;
+use serde_json::Value;
+
+use crate::fail;
+use crate::mfa::{Echo, refused};
+
+/// Parts nécessaires.
+const NEEDED: usize = 2;
+
+/// Lit une ligne, ou `None` sur Ctrl-C ou à la fin de l'entrée.
+async fn line() -> Option<String> {
+    let read = tokio::task::spawn_blocking(|| {
+        let mut s = String::new();
+        match std::io::stdin().lock().read_line(&mut s) {
+            Ok(n) if n > 0 => Some(s.trim().to_owned()),
+            _ => None,
+        }
+    });
+    tokio::select! {
+        r = read => r.unwrap_or_default(),
+        _ = tokio::signal::ctrl_c() => None,
+    }
+}
+
+/// Lit 2 parts sans les afficher. L'écho reste coupé d'un bout à l'autre :
+/// coller les 2 lignes d'un coup marche aussi. Par un tube, `all` lit jusqu'à
+/// la fin. `None` si la saisie s'arrête avant.
+async fn read_shares(what: &str, all: bool) -> Option<Vec<String>> {
+    let terminal = std::io::stdin().is_terminal();
+    let _echo = Echo::off();
+    let mut shares = Vec::new();
+    if terminal {
+        eprintln!("{what} (rien ne s'affiche pendant la saisie) :");
+    }
+    while shares.len() < NEEDED || (all && !terminal) {
+        if terminal {
+            eprint!("  part {} sur {NEEDED} : ", shares.len() + 1);
+        }
+        match line().await {
+            Some(l) if l.is_empty() => {}
+            Some(l) => shares.push(l),
+            None if all && !terminal => break,
+            None => return None,
+        }
+    }
+    Some(shares)
+}
+
+/// Code et réponse JSON.
+async fn send(api: &ApiClient, path: &str, shares: &[String]) -> Result<(u16, Value), String> {
+    let body = Some(shares.join("\n").into_bytes());
+    let (status, b) = api
+        .request("POST", path, body, &[])
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((status, serde_json::from_slice(&b).unwrap_or(Value::Null)))
+}
+
+/// Quitte sans attendre le fil qui lit encore l'entrée standard.
+fn give_up(why: &str) -> ! {
+    eprintln!("\n{why}");
+    std::process::exit(130);
+}
+
+pub(crate) async fn unlock(api: &ApiClient) -> ExitCode {
+    let what = "Collez 2 parts de la clé maître, une par ligne";
+    let Some(shares) = read_shares(what, true).await else {
+        give_up("Ruche n'a pas été déverrouillé.");
+    };
+    match send(api, "/v1/unlock", &shares).await {
+        Ok((200, _)) => {
+            println!("✓ Ruche est déverrouillé");
+            ExitCode::SUCCESS
+        }
+        Ok((_, v)) => refused(&v),
+        Err(e) => fail(e),
+    }
+}
+
+/// Second écran du terminal : son contenu ne reste ni affiché ni dans
+/// l'historique de défilement.
+struct Screen(bool);
+
+impl Screen {
+    fn open() -> Self {
+        let on = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if on {
+            print!("\x1b[?1049h\x1b[2J\x1b[H");
+        }
+        Screen(on)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        if self.0 {
+            print!("\x1b[2J\x1b[H\x1b[?1049l");
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
+const UNCHANGED: &str = "Rien n'a changé : les parts actuelles restent bonnes.";
+
+pub(crate) async fn rekey(api: &ApiClient) -> ExitCode {
+    let what = "Collez 2 parts actuelles de la clé maître, une par ligne";
+    let Some(current) = read_shares(what, false).await else {
+        give_up(UNCHANGED);
+    };
+    let new = match send(api, "/v1/rekey", &current).await {
+        Ok((200, v)) => v,
+        Ok((_, v)) => return refused(&v),
+        Err(e) => return fail(e),
+    };
+    drop(current);
+    if !show(&new).await {
+        give_up(UNCHANGED);
+    }
+    loop {
+        let what = "Pour vérifier, collez 2 des 3 nouvelles parts";
+        let Some(shares) = read_shares(what, false).await else {
+            give_up(UNCHANGED);
+        };
+        match send(api, "/v1/rekey/confirmation", &shares).await {
+            Ok((200, v)) => return done(&v),
+            // Une part mal recopiée se retape ; tout le reste arrête.
+            Ok((_, v)) if v["code"] == "R1401" && std::io::stdin().is_terminal() => {
+                refused(&v);
+            }
+            Ok((_, v)) => return refused(&v),
+            Err(e) => {
+                eprintln!("erreur : {e}");
+                eprintln!(
+                    "   = aide : gardez les anciennes et les nouvelles parts : au prochain `ruche unlock`, un seul des deux jeux ouvrira"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+}
+
+/// Montre les nouvelles parts ; faux si l'on renonce.
+async fn show(v: &Value) -> bool {
+    let screen = Screen::open();
+    println!("Voici les 3 parts de la nouvelle clé maître. 2 suffisent pour déverrouiller Ruche.");
+    println!("Rangez-les maintenant à 3 endroits différents : elles ne seront plus jamais");
+    println!("affichées. Gardez les anciennes jusqu'à la fin de la commande.");
+    println!();
+    for (i, s) in v["parts"].as_array().into_iter().flatten().enumerate() {
+        println!("  part {} : {}", i + 1, s.as_str().unwrap_or("?"));
+    }
+    println!();
+    if !screen.0 {
+        return true;
+    }
+    let _echo = Echo::off();
+    print!("Entrée quand les 3 sont rangées (elles disparaîtront), Ctrl-C pour renoncer : ");
+    let _ = std::io::stdout().flush();
+    line().await.is_some()
+}
+
+fn done(v: &Value) -> ExitCode {
+    println!("✓ clé maître changée : seules les nouvelles parts ouvrent Ruche");
+    println!("  Une copie du disque faite avant s'ouvre toujours avec les anciennes parts :");
+    println!("  détruisez les deux, ou changez aussi les secrets si une copie a pu sortir.");
+    if v["nettoye"] != true {
+        eprintln!(
+            "⚠ des traces de l'ancienne clé restent sur le disque : relancez `ruche unlock` pour les effacer (voir `ruche logs`)"
+        );
+    }
+    ExitCode::SUCCESS
+}
