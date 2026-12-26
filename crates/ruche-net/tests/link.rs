@@ -61,8 +61,13 @@ fn instance(ipam: &mut Ipam, ns: &str, net: &ProjectNet, id: &str) -> Inst {
 }
 
 fn firewall() {
+    firewall_with(&[]);
+}
+
+fn firewall_with(nets: &[&ProjectNet]) {
     nft::apply(&FirewallSpec {
         bridge_prefix: "rb-".into(),
+        bridges: nets.iter().map(|n| n.bridge.clone()).collect(),
         bridge_tcp_ports: vec![3128],
         range: (30000, 30299),
         open_ports: vec![],
@@ -96,12 +101,35 @@ fn connect_from(i: &Inst, to: SocketAddr) -> std::io::Result<()> {
 #[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
 fn same_project_can_connect() {
     let mut ipam = Ipam::default();
-    firewall();
     let net = project(&mut ipam, "e/web");
+    firewall_with(&[&net]);
     let a = instance(&mut ipam, "e/web", &net, "same-a");
     let b = instance(&mut ipam, "e/web", &net, "same-b");
     let _l = listen_inside(&b, 8080);
     connect_from(&a, SocketAddr::from((b.addr, 8080))).expect("même projet : joignable");
+}
+
+/// Comme sur un nœud Kubernetes : `br_netfilter` fait passer le trafic interne
+/// d'un pont par la chaîne `forward`.
+#[test]
+#[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
+fn same_project_can_connect_with_br_netfilter() {
+    let load = std::process::Command::new("modprobe")
+        .arg("br_netfilter")
+        .status();
+    assert!(load.unwrap().success());
+    std::fs::write("/proc/sys/net/bridge/bridge-nf-call-iptables", "1").unwrap();
+    let mut ipam = Ipam::default();
+    let net = project(&mut ipam, "e/brnf");
+    let other = project(&mut ipam, "e/brnf2");
+    firewall_with(&[&net, &other]);
+    let a = instance(&mut ipam, "e/brnf", &net, "brnf-a");
+    let b = instance(&mut ipam, "e/brnf", &net, "brnf-b");
+    let c = instance(&mut ipam, "e/brnf2", &other, "brnf-c");
+    let _b = listen_inside(&b, 8080);
+    let _c = listen_inside(&c, 8080);
+    connect_from(&a, SocketAddr::from((b.addr, 8080))).expect("même projet : joignable");
+    connect_from(&a, SocketAddr::from((c.addr, 8080))).expect_err("autre projet : fermé");
 }
 
 #[test]
@@ -161,6 +189,7 @@ fn cluster_range_closed_unless_assigned() {
     let mut ipam = Ipam::default();
     nft::apply(&FirewallSpec {
         bridge_prefix: "rz-".into(),
+        bridges: vec![],
         bridge_tcp_ports: vec![],
         range: (30000, 30299),
         open_ports: vec![30010],
@@ -179,8 +208,8 @@ fn cluster_range_closed_unless_assigned() {
 #[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
 fn replaced_instance_is_reachable_at_once_by_peers_that_knew_the_old_one() {
     let mut ipam = Ipam::default();
-    firewall();
     let net = project(&mut ipam, "e/swap");
+    firewall_with(&[&net]);
     let a = instance(&mut ipam, "e/swap", &net, "swap-a");
     let addr;
     {

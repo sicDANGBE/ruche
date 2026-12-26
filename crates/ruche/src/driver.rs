@@ -510,6 +510,11 @@ impl RuntimeDriver {
         }
     }
 
+    /// Ponts de tous les projets connus de ce nœud.
+    pub async fn bridges(&self) -> Vec<String> {
+        self.0.alloc.lock().await.ipam.bridges()
+    }
+
     /// Réseaux des projets qui ont au moins une instance ou une session jumelle.
     pub async fn projects(&self) -> Vec<(NamespacePath, ProjectNet)> {
         let namespaces: BTreeSet<String> = self

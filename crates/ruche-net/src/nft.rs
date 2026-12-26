@@ -93,6 +93,10 @@ pub enum Match {
     IifPrefix(String),
     /// Interface de sortie commençant par ce préfixe.
     OifPrefix(String),
+    /// Interface d'entrée portant exactement ce nom.
+    Iif(String),
+    /// Interface de sortie portant exactement ce nom.
+    Oif(String),
     /// Connexion établie ou liée.
     CtEstablished,
     /// Port de destination.
@@ -129,6 +133,8 @@ impl Rule {
             parts.push(match m {
                 Match::IifPrefix(p) => format!("iifname \"{p}*\""),
                 Match::OifPrefix(p) => format!("oifname \"{p}*\""),
+                Match::Iif(n) => format!("iifname \"{n}\""),
+                Match::Oif(n) => format!("oifname \"{n}\""),
                 Match::CtEstablished => "ct state established,related".into(),
                 Match::Dport(l, p) => format!("{} dport {p}", l.name()),
                 Match::DportRange(l, a, b) => format!("{} dport {a}-{b}", l.name()),
@@ -147,6 +153,10 @@ impl Rule {
 pub struct FirewallSpec {
     /// Préfixe des ponts des projets.
     pub bridge_prefix: String,
+    /// Ponts des projets. Le trafic d'un pont vers lui-même (deux instances du
+    /// même projet) passe : il ne traverse cette table que si `br_netfilter`
+    /// est chargé, ce que fait Kubernetes.
+    pub bridges: Vec<String>,
     /// Ports TCP de l'hôte joignables depuis les conteneurs (proxy de sortie) ; DNS toujours permis.
     pub bridge_tcp_ports: Vec<u16>,
     /// Plage du cluster (fermée par défaut).
@@ -203,6 +213,13 @@ pub fn rules(spec: &FirewallSpec) -> Vec<Rule> {
         vec![DportRange(L4::Udp, spec.range.0, spec.range.1)],
         Verdict::Drop,
     ));
+    for b in &spec.bridges {
+        out.push(r(
+            Chain::Forward,
+            vec![Iif(b.clone()), Oif(b.clone())],
+            Verdict::Accept,
+        ));
+    }
     out.push(r(Chain::Forward, vec![br()], Verdict::Drop));
     out.push(r(
         Chain::Forward,
@@ -284,6 +301,18 @@ fn encode_rule(rule: &Rule) -> Msg {
                 };
                 meta(&mut m, key);
                 cmp(&mut m, NFT_CMP_EQ, p.as_bytes());
+            }
+            Match::Iif(n) | Match::Oif(n) => {
+                let key = if matches!(x, Match::Iif(_)) {
+                    NFT_META_IIFNAME
+                } else {
+                    NFT_META_OIFNAME
+                };
+                // Nom complet : comparé sur IFNAMSIZ octets, zéros compris.
+                let mut name = [0u8; 16];
+                name[..n.len()].copy_from_slice(n.as_bytes());
+                meta(&mut m, key);
+                cmp(&mut m, NFT_CMP_EQ, &name);
             }
             Match::CtEstablished => {
                 expr(&mut m, "ct", |m| {
