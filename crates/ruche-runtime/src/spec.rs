@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use ruche_core::{Cpu, Memory};
 use ruche_image::ImageConfig;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::RuntimeError;
 
@@ -112,7 +113,43 @@ pub struct ContainerConfig<'a> {
     pub volumes: Vec<VolumeMount>,
 }
 
-/// Spécification exécutable d'un conteneur.
+/// Ce qui ne doit jamais toucher le disque : passé à l'assistant par son
+/// entrée standard, effacé de la mémoire à la destruction.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct Confidentiel {
+    /// Environnement `CLE=valeur`, secrets résolus compris.
+    pub env: Vec<String>,
+}
+
+impl std::fmt::Debug for Confidentiel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Confidentiel({} variable(s))", self.env.len())
+    }
+}
+
+impl Confidentiel {
+    /// Trame pour l'assistant : longueur (4 octets, gros-boutiste) puis JSON.
+    pub(crate) fn trame(&self) -> std::io::Result<Zeroizing<Vec<u8>>> {
+        let json = Zeroizing::new(serde_json::to_vec(self)?);
+        let len = u32::try_from(json.len()).map_err(std::io::Error::other)?;
+        let mut out = Zeroizing::new(Vec::with_capacity(4 + json.len()));
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&json);
+        Ok(out)
+    }
+
+    /// Lit une trame ; une trame tronquée est une erreur.
+    pub(crate) fn lire(mut r: impl std::io::Read) -> std::io::Result<Self> {
+        let mut len = [0u8; 4];
+        r.read_exact(&mut len)?;
+        let mut json = Zeroizing::new(vec![0u8; u32::from_be_bytes(len) as usize]);
+        r.read_exact(&mut json)?;
+        Ok(serde_json::from_slice(&json)?)
+    }
+}
+
+/// Spécification exécutable d'un conteneur. Écrite sur le disque : aucune
+/// valeur d'environnement ici, elles sont dans [`Confidentiel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContainerSpec {
     /// Identifiant d'instance.
@@ -123,8 +160,6 @@ pub struct ContainerSpec {
     pub readonly_rootfs: bool,
     /// Programme et arguments.
     pub args: Vec<String>,
-    /// Environnement `CLE=valeur`.
-    pub env: Vec<String>,
     /// Dossier de travail.
     pub cwd: String,
     /// uid dans le conteneur.
@@ -166,13 +201,13 @@ impl ContainerSpec {
     }
 }
 
-/// Construit la spécification durcie d'un conteneur.
+/// Construit la spécification durcie d'un conteneur, et à part ce qui est confidentiel.
 pub fn build_spec(
     cfg: &ContainerConfig<'_>,
     rootfs: &Path,
     uid_range: UidRange,
     netns: Option<&Path>,
-) -> Result<ContainerSpec, RuntimeError> {
+) -> Result<(ContainerSpec, Confidentiel), RuntimeError> {
     let args: Vec<String> = cfg
         .image
         .entrypoint
@@ -231,12 +266,11 @@ pub fn build_spec(
         vec!["/tmp".into(), "/run".into(), "/dev".into(), "/proc".into()];
     writable_paths.extend(cfg.volumes.iter().map(|v| v.target.clone()));
 
-    Ok(ContainerSpec {
+    let spec = ContainerSpec {
         id: cfg.id.clone(),
         rootfs: rootfs.to_path_buf(),
         readonly_rootfs: true,
         args,
-        env,
         cwd: cfg.image.working_dir.clone().unwrap_or_else(|| "/".into()),
         uid,
         gid,
@@ -253,7 +287,8 @@ pub fn build_spec(
         cpu_millis: cfg.cpu.0,
         pids_max: PIDS_MAX,
         nofile: NOFILE,
-    })
+    };
+    Ok((spec, Confidentiel { env }))
 }
 
 /// Ajoute un tmpfs borné inscriptible (dossier de travail éphémère d'une image).
@@ -334,4 +369,21 @@ fn resolve_user(
         )));
     }
     Ok((uid, gid, groups, home))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confidential_frame_roundtrips_and_refuses_truncation() {
+        let c = Confidentiel {
+            env: vec!["A=1".into(), format!("B={}", "é\n".repeat(100_000))],
+        };
+        let t = c.trame().unwrap();
+        assert!(Confidentiel::lire(&t[..]).unwrap() == c);
+        for n in [0, 3, 4, t.len() - 1] {
+            assert!(Confidentiel::lire(&t[..n]).is_err(), "{n} octets");
+        }
+    }
 }

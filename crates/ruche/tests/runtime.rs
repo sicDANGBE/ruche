@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ruche_core::{Cpu, Memory};
 use ruche_image::ImageConfig;
-use ruche_runtime::spec::{ContainerConfig, ContainerSpec, UidRange, build_spec};
+use ruche_runtime::spec::{Confidentiel, ContainerConfig, ContainerSpec, UidRange, build_spec};
 use ruche_runtime::{InstanceStatus, Runtime};
 
 const MIB: u64 = 1024 * 1024;
@@ -68,7 +68,9 @@ impl Env {
             memory: Memory(128 * MIB),
             volumes: vec![],
         };
-        build_spec(&cfg, self.rootfs.path(), self.range, None).unwrap()
+        build_spec(&cfg, self.rootfs.path(), self.range, None)
+            .unwrap()
+            .0
     }
 
     /// Donne `etc` au root du conteneur : seul Landlock ou la lecture seule peut alors bloquer.
@@ -90,7 +92,7 @@ impl Env {
 
     async fn run(&self, id: &str, spec: &ContainerSpec) -> Option<i32> {
         self.rt
-            .create(spec)
+            .create(spec, Confidentiel::default())
             .await
             .unwrap_or_else(|e| panic!("{id} : {e}"));
         self.wait_exit(id).await
@@ -132,7 +134,10 @@ async fn bad_command_reported_at_create() {
     let e = env();
     let mut spec = e.spec("bad-cmd", &[]);
     spec.args = vec!["/nope".into()];
-    let err = e.rt.create(&spec).await.unwrap_err();
+    let err =
+        e.rt.create(&spec, Confidentiel::default())
+            .await
+            .unwrap_err();
     assert_eq!(err.code(), "R0405");
     assert!(err.to_string().contains("/nope"), "{err}");
 }
@@ -143,7 +148,7 @@ async fn container_root_is_unprivileged_on_host() {
     assert!(it());
     let e = env();
     let spec = e.spec("unpriv", &["sleep", "5"]);
-    let pid = e.rt.create(&spec).await.unwrap();
+    let pid = e.rt.create(&spec, Confidentiel::default()).await.unwrap();
     assert_eq!(e.rt.status("unpriv"), InstanceStatus::Running(pid));
     let procs = cgroup_file("unpriv", "cgroup.procs");
     for p in procs.lines() {
@@ -203,7 +208,7 @@ async fn hot_resize_memory() {
     assert!(it());
     let e = env();
     let pid =
-        e.rt.create(&e.spec("resize", &["sleep", "10"]))
+        e.rt.create(&e.spec("resize", &["sleep", "10"]), Confidentiel::default())
             .await
             .unwrap();
     assert_eq!(cgroup_file("resize", "memory.max"), (128 * MIB).to_string());
@@ -224,9 +229,12 @@ async fn hot_resize_memory() {
 async fn resize_below_usage_refused() {
     assert!(it());
     let e = env();
-    e.rt.create(&e.spec("below", &["alloc", "40", "10"]))
-        .await
-        .unwrap();
+    e.rt.create(
+        &e.spec("below", &["alloc", "40", "10"]),
+        Confidentiel::default(),
+    )
+    .await
+    .unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
     let err =
         e.rt.set_resources("below", Cpu(500), Memory(8 * MIB))
@@ -245,7 +253,7 @@ async fn resize_below_usage_refused() {
 async fn stop_forwards_sigterm_and_records_exit() {
     assert!(it());
     let e = env();
-    e.rt.create(&e.spec("stop", &["sleep", "60"]))
+    e.rt.create(&e.spec("stop", &["sleep", "60"]), Confidentiel::default())
         .await
         .unwrap();
     e.rt.stop("stop", Duration::from_secs(5)).await.unwrap();
@@ -329,7 +337,7 @@ async fn image_layers_idmapped_and_shared() {
         memory: Memory(128 * MIB),
         volumes: vec![],
     };
-    let spec = build_spec(&cfg, &rootfs, e.range, None).unwrap();
+    let (spec, _) = build_spec(&cfg, &rootfs, e.range, None).unwrap();
     assert_eq!(
         e.run("idmap", &spec).await,
         Some(0),
@@ -438,7 +446,7 @@ async fn container_writes_its_encrypted_volume() {
             target: "/data".into(),
         }],
     };
-    let spec = build_spec(&cfg, e.rootfs.path(), e.range, None).unwrap();
+    let (spec, _) = build_spec(&cfg, e.rootfs.path(), e.range, None).unwrap();
     assert_eq!(
         e.run("vol", &spec).await,
         Some(0),
@@ -469,7 +477,7 @@ async fn payload_can_reopen_its_output() {
         memory: Memory(128 * MIB),
         volumes: vec![],
     };
-    let spec = build_spec(&cfg, e.rootfs.path(), e.range, None).unwrap();
+    let (spec, _) = build_spec(&cfg, e.rootfs.path(), e.range, None).unwrap();
     assert_eq!(spec.uid, 1000);
     assert_eq!(e.run("reopen", &spec).await, Some(0), "EACCES ?");
     let out = std::fs::read(e.rt.log_path("reopen")).unwrap();
@@ -485,7 +493,7 @@ async fn exited_init_is_reaped() {
     nix::sys::prctl::set_child_subreaper(true).unwrap();
     let e = env();
     let spec = e.spec("reap", &["exit", "0"]);
-    let pid = e.rt.create(&spec).await.unwrap();
+    let pid = e.rt.create(&spec, Confidentiel::default()).await.unwrap();
     for _ in 0..200 {
         if matches!(e.rt.status("reap"), InstanceStatus::Exited(_)) {
             break;

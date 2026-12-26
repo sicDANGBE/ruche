@@ -90,7 +90,13 @@ le port 443) dès que le nom DNS pointe vers la VM ; `journalctl -u ruche` affic
 - Une erreur dans un fichier est signalée avec sa ligne et la correction
   proposée ; `--dry-run` permet de tout vérifier avant d'envoyer.
 - Les secrets (`kind = "secret"`) ne sortent jamais en clair de `ruche get` ni
-  du journal d'audit (`ruche audit`).
+  du journal d'audit (`ruche audit`). Leur valeur n'est jamais écrite sur le
+  disque : elle passe directement du démon au conteneur.
+- **Mise à jour depuis le jalon 1** : cette version écrivait les secrets résolus
+  dans `instances/<id>/spec.json`, lisible par les autres comptes de la machine.
+  Le démon nettoie ces fichiers à son démarrage et l'annonce dans
+  `journalctl -u ruche`. Si d'autres comptes ont pu ouvrir une session sur cette
+  machine, ou si son disque a été sauvegardé ou copié, changez ces secrets.
 - La racine des conteneurs est en lecture seule : une image qui écrit hors de
   ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.

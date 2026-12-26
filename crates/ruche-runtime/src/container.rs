@@ -31,7 +31,7 @@ use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 use rustix::thread::{CapabilitySet, CapabilitySets};
 
 use crate::cgroup::Cgroup;
-use crate::spec::ContainerSpec;
+use crate::spec::{Confidentiel, ContainerSpec};
 
 /// Fichiers de l'instance (dossier d'état).
 pub(crate) const SPEC_FILE: &str = "spec.json";
@@ -100,6 +100,9 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
         format!("{}", instance.join(SPEC_FILE).display())
     })?;
     let spec: ContainerSpec = ctx(serde_json::from_slice(&raw), || "spec illisible".into())?;
+    let secret = ctx(Confidentiel::lire(std::io::stdin().lock()), || {
+        "environnement non reçu".into()
+    })?;
     let seccomp = crate::seccomp::build_filter()?;
 
     // Cgroup d'abord : tous les descendants y naissent.
@@ -159,10 +162,11 @@ fn run(instance: &Path, cgroup_dir: &Path) -> Res<()> {
         Forked::Child => {
             drop((ready_r, mapped_w, pid_r, report_r));
             stage1(
-                &spec, netns, ready_w, mapped_r, pid_w, report_w, log, exit_file, &seccomp,
+                &spec, secret, netns, ready_w, mapped_r, pid_w, report_w, log, exit_file, &seccomp,
             )
         }
         Forked::Parent(p1) => {
+            drop(secret);
             drop((ready_w, mapped_r, pid_w, report_w, log, exit_file, netns));
             // P0 quitte le cgroup de l'instance : un cgroup.kill ne doit pas l'atteindre.
             if let Some(home) = &home {
@@ -236,6 +240,7 @@ fn read_report(report: OwnedFd) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn stage1(
     spec: &ContainerSpec,
+    secret: Confidentiel,
     netns: Option<File>,
     ready: OwnedFd,
     mapped: OwnedFd,
@@ -277,7 +282,7 @@ fn stage1(
     match fork() {
         Ok(Forked::Child) => {
             drop(pid_w);
-            init(spec, report, log, exit_file, seccomp)
+            init(spec, secret, report, log, exit_file, seccomp)
         }
         Ok(Forked::Parent(p2)) => {
             let _ = rustix::io::write(&pid_w, p2.as_raw().to_string().as_bytes());
@@ -306,6 +311,7 @@ fn become_root() -> Res<()> {
 /// P2 : pid 1 du conteneur.
 fn init(
     spec: &ContainerSpec,
+    secret: Confidentiel,
     report: OwnedFd,
     log: File,
     exit_file: File,
@@ -339,7 +345,8 @@ fn init(
                 .args(&spec.args[1..])
                 .env_clear()
                 .envs(
-                    spec.env
+                    secret
+                        .env
                         .iter()
                         .map(|e| e.split_once('=').unwrap_or((e, ""))),
                 )
@@ -349,6 +356,8 @@ fn init(
         Ok(Forked::Parent(c)) => c,
         Err(e) => die(&report, &e),
     };
+    // L'init vit aussi longtemps que la charge : il oublie les secrets.
+    drop(secret);
     // Plus rien à signaler : seule la charge garde le tube jusqu'à son exec.
     drop(report);
     supervise(child, &set, exit_file)

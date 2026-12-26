@@ -162,6 +162,11 @@ impl RuntimeDriver {
         })))
     }
 
+    /// Retire les secrets des spécifications écrites par une version antérieure.
+    pub fn purger_specs(&self) -> usize {
+        self.0.rt.purger_specs()
+    }
+
     /// Adresse d'une instance.
     pub fn addr(&self, id: &str) -> Option<Ipv4Addr> {
         self.0
@@ -364,7 +369,8 @@ impl RuntimeDriver {
             memory: spec.resources.memory,
             volumes,
         };
-        let mut cs = build_spec(&cfg, &rootfs, range, Some(&netns)).map_err(runtime_err)?;
+        let (mut cs, secret) =
+            build_spec(&cfg, &rootfs, range, Some(&netns)).map_err(runtime_err)?;
         // Un volume neuf prend le propriétaire et le mode du dossier de l'image
         // à ce chemin (postgres : 1777, l'entrée passe ensuite en uid 70),
         // sinon l'utilisateur de l'image (n8n : uid 1000). Un volume déjà
@@ -396,7 +402,7 @@ impl RuntimeDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
-        self.0.rt.create(&cs).await.map_err(runtime_err)?;
+        self.0.rt.create(&cs, secret).await.map_err(runtime_err)?;
         Ok(())
     }
 
