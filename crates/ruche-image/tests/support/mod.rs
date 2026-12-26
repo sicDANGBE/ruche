@@ -112,6 +112,17 @@ impl TestRegistry {
         (self.put(CONFIG, bytes), len)
     }
 
+    /// Configuration dont la section `config` est donnée telle quelle.
+    pub fn raw_config(&self, config: serde_json::Value) -> (String, usize) {
+        let cfg = serde_json::json!({
+            "architecture": arch(), "os": "linux", "config": config,
+            "rootfs": {"type": "layers", "diff_ids": []}
+        });
+        let bytes = serde_json::to_vec(&cfg).unwrap();
+        let len = bytes.len();
+        (self.put(CONFIG, bytes), len)
+    }
+
     /// Publie une image ; renvoie l'empreinte du manifeste. `layers` : (empreinte, taille).
     pub fn put_manifest(&self, config: (String, usize), layers: &[(String, usize)]) -> String {
         self.put(MANIFEST, manifest_bytes(config, layers))
@@ -203,6 +214,18 @@ pub enum E<'a> {
     Exec(&'a str, &'a [u8]),
     Dir(&'a str),
     Symlink(&'a str, &'a str),
+    /// Fichier au mode donné.
+    Mode(&'a str, u32, &'a [u8]),
+    /// Dossier au mode donné.
+    DirMode(&'a str, u32),
+    /// Fichier au propriétaire donné.
+    Owned(&'a str, u32, &'a [u8]),
+    /// Fichier portant des capacités (`security.capability`).
+    Caps(&'a str, &'a [u8]),
+    /// Lien physique.
+    Hard(&'a str, &'a str),
+    /// Fichier daté.
+    Dated(&'a str, u64, &'a [u8]),
     /// Chemin écrit tel quel dans l'en-tête, sans validation du crate tar.
     RawFile(&'a str, &'a [u8]),
 }
@@ -235,6 +258,47 @@ pub fn layer(entries: &[E]) -> Vec<u8> {
                 h.set_entry_type(tar::EntryType::Symlink);
                 h.set_size(0);
                 b.append_link(&mut h, p, target).unwrap();
+            }
+            E::Mode(p, mode, data) => {
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_mode(*mode);
+                h.set_size(data.len() as u64);
+                b.append_data(&mut h, p, *data).unwrap();
+            }
+            E::DirMode(p, mode) => {
+                h.set_entry_type(tar::EntryType::Directory);
+                h.set_mode(*mode);
+                h.set_size(0);
+                b.append_data(&mut h, p, std::io::empty()).unwrap();
+            }
+            E::Owned(p, uid, data) => {
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_uid(u64::from(*uid));
+                h.set_gid(u64::from(*uid));
+                h.set_size(data.len() as u64);
+                b.append_data(&mut h, p, *data).unwrap();
+            }
+            E::Caps(p, data) => {
+                b.append_pax_extensions([(
+                    "SCHILY.xattr.security.capability",
+                    &b"\x01\0\0\x02"[..],
+                )])
+                .unwrap();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_mode(0o755);
+                h.set_size(data.len() as u64);
+                b.append_data(&mut h, p, *data).unwrap();
+            }
+            E::Hard(p, target) => {
+                h.set_entry_type(tar::EntryType::Link);
+                h.set_size(0);
+                b.append_link(&mut h, p, target).unwrap();
+            }
+            E::Dated(p, t, data) => {
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_mtime(*t);
+                h.set_size(data.len() as u64);
+                b.append_data(&mut h, p, *data).unwrap();
             }
             E::RawFile(p, data) => {
                 h.set_entry_type(tar::EntryType::Regular);

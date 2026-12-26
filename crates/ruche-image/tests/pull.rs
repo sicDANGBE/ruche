@@ -22,7 +22,7 @@ fn base_layer(reg: &TestRegistry) -> (String, usize) {
 
 fn layer_dirs(store_dir: &Path) -> usize {
     std::fs::read_dir(store_dir.join("layers/sha256"))
-        .map(|d| d.count())
+        .map(|d| d.filter(|e| e.as_ref().unwrap().path().is_dir()).count())
         .unwrap_or(0)
 }
 

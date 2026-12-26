@@ -18,9 +18,9 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use crate::extract::extract_layer;
+use crate::extract::{extract_layer, scan_layer};
 use crate::store::{ImageConfig, ImageRecord, ImageStore, RootfsLayers, tempfile_in};
-use crate::{ImageError, digest_hex, registry_allowed};
+use crate::{ImageError, LayerFacts, digest_hex, registry_allowed};
 
 /// Taille maximale d'un manifeste, d'un index ou d'une configuration.
 const MAX_SMALL: u64 = 4 * 1024 * 1024;
@@ -88,6 +88,16 @@ impl Puller {
             base.trim_end_matches('/').to_string(),
         );
         Ok(self)
+    }
+
+    fn session<'a>(&'a self, image: &'a ImageRef) -> Session<'a> {
+        Session {
+            puller: self,
+            registry: &image.registry,
+            repository: &image.repository,
+            base: self.base(&image.registry),
+            token: None,
+        }
     }
 
     fn base(&self, registry: &str) -> String {
@@ -446,17 +456,8 @@ fn current_arch() -> &'static str {
     }
 }
 
-/// Garantit que l'image est en magasin et renvoie ses couches prêtes à monter.
-///
-/// L'image doit être référencée par empreinte et venir d'un registre de
-/// `allowed` (liste effective du namespace ; vide = rien d'autorisé). Une
-/// image déjà complète en magasin ne déclenche aucune requête réseau.
-pub async fn ensure(
-    image: &ImageRef,
-    allowed: &[String],
-    store: &ImageStore,
-    puller: &Puller,
-) -> Result<RootfsLayers, ImageError> {
+/// Registre permis et image référencée par empreinte.
+fn check_reference(image: &ImageRef, allowed: &[String]) -> Result<(), ImageError> {
     if !registry_allowed(&image.registry, allowed) {
         let list = if allowed.is_empty() {
             "aucun".to_string()
@@ -474,16 +475,25 @@ pub async fn ensure(
             image.reference
         )));
     }
+    Ok(())
+}
+
+/// Garantit que l'image est en magasin et renvoie ses couches prêtes à monter.
+///
+/// L'image doit être référencée par empreinte et venir d'un registre de
+/// `allowed` (liste effective du namespace ; vide = rien d'autorisé). Une
+/// image déjà complète en magasin ne déclenche aucune requête réseau.
+pub async fn ensure(
+    image: &ImageRef,
+    allowed: &[String],
+    store: &ImageStore,
+    puller: &Puller,
+) -> Result<RootfsLayers, ImageError> {
+    check_reference(image, allowed)?;
     if let Some(r) = store.cached(&image.digest) {
         return Ok(r);
     }
-    let mut s = Session {
-        puller,
-        registry: &image.registry,
-        repository: &image.repository,
-        base: puller.base(&image.registry),
-        token: None,
-    };
+    let mut s = puller.session(image);
 
     let (bytes, ct) = s.fetch_manifest(&image.digest).await?;
     let mut manifest_digest = image.digest.clone();
@@ -561,7 +571,8 @@ pub async fn ensure(
             let (b, w, d) = (blob.clone(), work.clone(), l.digest.clone());
             tokio::task::spawn_blocking(move || extract_layer(&b, &w, &d))
                 .await
-                .map_err(|e| ImageError::io(&work, std::io::Error::other(e)))??;
+                .map_err(|e| ImageError::io(&work, std::io::Error::other(e)))
+                .and_then(|r| store.save_facts(&l.digest, &r?))?;
             match std::fs::rename(&work, &final_dir) {
                 Ok(()) => Ok(()),
                 // Tirage concurrent de la même couche : la première gagne.
@@ -593,4 +604,55 @@ pub async fn ensure(
         lower_dirs,
         config: cfg,
     })
+}
+
+/// Faits de chaque couche, dans l'ordre de [`RootfsLayers::lower_dirs`].
+///
+/// Une couche tirée par une version de Ruche qui ne les relevait pas est
+/// retéléchargée pour être lue, sans toucher au dossier déjà extrait : un
+/// service peut être en train de s'en servir.
+pub async fn ensure_facts(
+    image: &ImageRef,
+    allowed: &[String],
+    store: &ImageStore,
+    puller: &Puller,
+) -> Result<Vec<LayerFacts>, ImageError> {
+    ensure(image, allowed, store, puller).await?;
+    let missing =
+        |what: &str| ImageError::InvalidReference(format!("{} : {what}", image.reference));
+    let rec = store
+        .load_record(&image.digest)
+        .ok_or_else(|| missing("enregistrement absent du magasin"))?;
+    let mut s = puller.session(image);
+    let mut out = Vec::with_capacity(rec.layers.len());
+    for digest in rec.layers.iter().rev() {
+        if let Some(f) = store.load_facts(digest) {
+            out.push(f);
+            continue;
+        }
+        let path = store
+            .blob_path(&rec.manifest)
+            .ok_or_else(|| missing("manifeste"))?;
+        let bytes = std::fs::read(&path).map_err(|e| ImageError::io(&path, e))?;
+        let m: Manifest = serde_json::from_slice(&bytes)
+            .map_err(|e| s.err(format!("manifeste illisible : {e}")))?;
+        let size = m.layers.iter().find(|l| l.digest == *digest);
+        let size = size
+            .ok_or_else(|| missing("couche hors du manifeste"))?
+            .size;
+        let blob = tempfile_in(&store.tmp_dir());
+        let result = async {
+            s.fetch_blob_to(digest, size, &blob).await?;
+            let (b, d) = (blob.clone(), digest.clone());
+            tokio::task::spawn_blocking(move || scan_layer(&b, &d))
+                .await
+                .map_err(|e| ImageError::io(&blob, std::io::Error::other(e)))?
+        }
+        .await;
+        let _ = std::fs::remove_file(&blob);
+        let f = result?;
+        store.save_facts(digest, &f)?;
+        out.push(f);
+    }
+    Ok(out)
 }

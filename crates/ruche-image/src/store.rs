@@ -4,10 +4,11 @@
 //! <dir>/blobs/sha256/<hex>          manifestes, index, configurations
 //! <dir>/images/sha256/<hex>.json    image demandée → manifeste, config, couches
 //! <dir>/layers/sha256/<hex>/        couche décompressée (une seule fois)
+//! <dir>/layers/sha256/<hex>.faits.json  ce que la couche contenait avant nettoyage
 //! <dir>/tmp/                        téléchargements en cours, vidé à l'ouverture
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
@@ -15,7 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::extract::OPAQUE_XATTR;
-use crate::{ImageError, digest_hex};
+use crate::{ImageError, LayerFacts, digest_hex};
 
 /// Configuration d'exécution tirée de l'image.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +33,12 @@ pub struct ImageConfig {
     pub user: Option<String>,
     /// Signal d'arrêt.
     pub stop_signal: Option<String>,
+    /// Étiquettes.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Dossiers déclarés par `VOLUME`, triés.
+    #[serde(default)]
+    pub volumes: Vec<String>,
 }
 
 impl ImageConfig {
@@ -51,6 +58,8 @@ impl ImageConfig {
             working_dir: Option<String>,
             user: Option<String>,
             stop_signal: Option<String>,
+            labels: Option<BTreeMap<String, String>>,
+            volumes: Option<BTreeMap<String, serde_json::Value>>,
         }
         let root: Root = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let c = root.config.unwrap_or_default();
@@ -62,6 +71,8 @@ impl ImageConfig {
             working_dir: non_empty(c.working_dir),
             user: non_empty(c.user),
             stop_signal: non_empty(c.stop_signal),
+            labels: c.labels.unwrap_or_default(),
+            volumes: c.volumes.unwrap_or_default().into_keys().collect(),
         })
     }
 }
@@ -121,6 +132,9 @@ fn is_opaque(dir: &Path) -> bool {
     matches!(rustix::fs::lgetxattr(dir, OPAQUE_XATTR, &mut buf), Ok(1) if buf[0] == b'y')
 }
 
+/// Fin du nom des faits, rangés à côté du dossier de leur couche.
+const FACTS_SUFFIX: &str = ".faits.json";
+
 /// Enregistrement d'une image tirée.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ImageRecord {
@@ -166,6 +180,26 @@ impl ImageStore {
         digest_hex(digest).map(|h| self.dir.join("layers/sha256").join(h))
     }
 
+    fn facts_path(&self, digest: &str) -> Option<PathBuf> {
+        digest_hex(digest).map(|h| {
+            self.dir
+                .join("layers/sha256")
+                .join(format!("{h}{FACTS_SUFFIX}"))
+        })
+    }
+
+    pub(crate) fn save_facts(&self, digest: &str, f: &LayerFacts) -> Result<(), ImageError> {
+        let path = self
+            .facts_path(digest)
+            .ok_or_else(|| ImageError::InvalidReference(digest.into()))?;
+        let data = serde_json::to_vec(f).map_err(|e| ImageError::io(&path, e.into()))?;
+        self.write_atomic(&path, &data)
+    }
+
+    pub(crate) fn load_facts(&self, digest: &str) -> Option<LayerFacts> {
+        LayerFacts::from_json(&fs::read(self.facts_path(digest)?).ok()?)
+    }
+
     fn record_path(&self, digest: &str) -> Option<PathBuf> {
         digest_hex(digest).map(|h| self.dir.join("images/sha256").join(format!("{h}.json")))
     }
@@ -185,7 +219,7 @@ impl ImageStore {
         self.write_atomic(&path, &data)
     }
 
-    fn load_record(&self, digest: &str) -> Option<ImageRecord> {
+    pub(crate) fn load_record(&self, digest: &str) -> Option<ImageRecord> {
         let bytes = fs::read(self.record_path(digest)?).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
@@ -228,6 +262,11 @@ impl ImageStore {
         }
         self.sweep("images/sha256", &keep_records)?;
         self.sweep("blobs/sha256", &keep_blobs)?;
+        let facts: Vec<_> = keep_layers
+            .iter()
+            .map(|h| format!("{h}{FACTS_SUFFIX}"))
+            .collect();
+        keep_layers.extend(facts);
         self.sweep("layers/sha256", &keep_layers)
     }
 
@@ -246,7 +285,7 @@ impl ImageStore {
                 fs::remove_file(&p)
             };
             r.map_err(|e| ImageError::io(&p, e))?;
-            removed += 1;
+            removed += usize::from(!p.to_string_lossy().ends_with(FACTS_SUFFIX));
         }
         Ok(removed)
     }

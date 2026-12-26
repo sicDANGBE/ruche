@@ -18,7 +18,7 @@ fn image() -> ImageConfig {
         cmd: vec!["postgres".into()],
         working_dir: Some("/srv".into()),
         user: Some("postgres".into()),
-        stop_signal: None,
+        ..ImageConfig::default()
     }
 }
 
