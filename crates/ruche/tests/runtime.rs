@@ -102,6 +102,33 @@ impl Env {
     }
 }
 
+/// L'application écrit dans son journal pendant que le démon le borne.
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn log_stays_bounded_while_the_container_writes() {
+    use std::os::unix::fs::MetadataExt;
+    assert!(it());
+    let e = env();
+    let spec = e.spec("flood", &["flood", "60"]);
+    e.rt.create(&spec, Confidentiel::default()).await.unwrap();
+    let log = e.rt.log_path("flood");
+    let code = loop {
+        assert_eq!(e.rt.trim_logs(), Vec::<String>::new());
+        if let InstanceStatus::Exited(code) = e.rt.status("flood") {
+            break code;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(code, Some(0));
+    e.rt.trim_logs();
+    let meta = std::fs::metadata(&log).unwrap();
+    assert!(meta.len() > 60 * MIB, "{}", meta.len());
+    assert!(meta.blocks() * 512 <= 17 * MIB, "{}", meta.blocks() * 512);
+    let end = String::from_utf8(ruche_runtime::journal::tail(&log, 4096)).unwrap();
+    assert!(end.ends_with("x\ndernier mot\nsuite\n"), "{end}");
+    e.rt.stop("flood", Duration::from_secs(1)).await.unwrap();
+}
+
 fn host_uid(pid: u32) -> u32 {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let line = s.lines().find(|l| l.starts_with("Uid:")).unwrap();

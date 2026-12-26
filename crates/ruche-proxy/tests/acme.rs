@@ -256,3 +256,40 @@ async fn issues_cert_via_tls_alpn01_and_reuses_account() {
         Outcome::Fresh
     );
 }
+
+/// L'autorité a oublié le compte (Pebble redémarré, compte purgé) : Ruche en
+/// crée un autre au lieu de réessayer sans fin avec l'ancien.
+#[tokio::test]
+#[ignore = "serveur ACME de test : RUCHE_PEBBLE=/chemin/pebble cargo test -- --ignored"]
+async fn forgotten_account_is_created_again() {
+    let tls_port = support::free_port().await;
+    let mut p = support::pebble::pebble(tls_port)
+        .await
+        .expect("RUCHE_PEBBLE doit désigner le binaire pebble");
+    let storage = Arc::new(MemStorage::default());
+    let store = CertStore::new(storage.clone(), TestVault::new(3));
+    let (_tx, rx) = tokio::sync::watch::channel(Arc::new(ruche_proxy::RouteTable::default()));
+    let (_stx, srx) = tokio::sync::watch::channel(false);
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", tls_port))
+        .await
+        .unwrap();
+    tokio::spawn(ruche_proxy::https::serve_https(l, rx, store.clone(), srx));
+    let cfg = AcmeConfig {
+        directory_url: p.dir_url.clone(),
+        contact: vec![],
+        extra_roots: vec![p.pki.root_der()],
+    };
+    let accounts = || {
+        let w = storage.writes.lock().unwrap();
+        w.iter().filter(|k| *k == "acme/compte").count()
+    };
+    let now = SystemTime::now();
+    store.ensure_cert("a.test", &cfg, now).await.unwrap();
+    p.restart().await;
+    let r = store.ensure_cert("b.test", &cfg, now).await;
+    assert_eq!(r.unwrap(), Outcome::Issued);
+    assert_eq!(accounts(), 2);
+    // Le nouveau compte est gardé.
+    store.ensure_cert("c.test", &cfg, now).await.unwrap();
+    assert_eq!(accounts(), 2);
+}

@@ -35,7 +35,8 @@ pg-password = "/run/secrets/pg-password"
 path = "/home/node/.n8n"
 size = "1Gi"
 
-# Racine en lecture seule : n8n y écrit environ 75 Mo, trop pour un `tmpfs`.
+# Racine en lecture seule : n8n y écrit environ 75 Mo. Un `tmpfs` les
+# prendrait sur sa mémoire.
 [volumes.cache]
 path = "/home/node/.cache"
 size = "1Gi"

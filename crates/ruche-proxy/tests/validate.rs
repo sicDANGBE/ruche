@@ -64,6 +64,7 @@ fn service(namespace: &str, n: &str, port: u16) -> ServiceSpec {
         env: BTreeMap::new(),
         volumes: BTreeMap::new(),
         tmpfs: vec![],
+        tmpfs_sizes: Default::default(),
         ports: vec![port],
         export: false,
         secret_files: BTreeMap::new(),

@@ -63,6 +63,8 @@ pub async fn dns_stub() -> SocketAddr {
 }
 
 pub struct Pebble {
+    cmd: std::process::Command,
+    api: u16,
     pub child: std::process::Child,
     pub dir: tempfile::TempDir,
     pub pki: super::Pki,
@@ -76,6 +78,29 @@ impl Drop for Pebble {
         let _ = self.child.wait();
         let _ = &self.dir;
     }
+}
+
+impl Pebble {
+    /// Repart à vide, à la même adresse : Pebble garde tout en mémoire.
+    pub async fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = launch(&mut self.cmd, self.api).await;
+    }
+}
+
+async fn launch(cmd: &mut std::process::Command, api: u16) -> std::process::Child {
+    let child = cmd.spawn().unwrap();
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", api))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    child
 }
 
 pub async fn pebble(tls_port: u16) -> Option<Pebble> {
@@ -103,30 +128,22 @@ pub async fn pebble(tls_port: u16) -> Option<Pebble> {
     }});
     std::fs::write(dir.path().join("pebble.json"), cfg.to_string()).unwrap();
     let dns = dns_stub().await;
-    let child = std::process::Command::new(bin)
-        .args([
-            "-config",
-            dir.path().join("pebble.json").to_str().unwrap(),
-            "-dnsserver",
-            &dns.to_string(),
-        ])
-        .env("PEBBLE_VA_NOSLEEP", "1")
-        .env("PEBBLE_WFE_NONCEREJECT", "0")
-        .env("PEBBLE_AUTHZREUSE", "0")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    for _ in 0..100 {
-        if tokio::net::TcpStream::connect(("127.0.0.1", api))
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "-config",
+        dir.path().join("pebble.json").to_str().unwrap(),
+        "-dnsserver",
+        &dns.to_string(),
+    ])
+    .env("PEBBLE_VA_NOSLEEP", "1")
+    .env("PEBBLE_WFE_NONCEREJECT", "0")
+    .env("PEBBLE_AUTHZREUSE", "0")
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    let child = launch(&mut cmd, api).await;
     Some(Pebble {
+        cmd,
+        api,
         child,
         dir,
         pki,

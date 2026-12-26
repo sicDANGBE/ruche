@@ -168,6 +168,8 @@ const CHUNK: u64 = 256 << 10;
 /// Une ligne plus longue est coupée : une instance qui n'écrit jamais de fin
 /// de ligne ne remplit pas la mémoire du démon.
 const LINE_MAX: usize = 16 << 10;
+/// Dit à qui suit un journal que des lignes lui ont échappé.
+const SKIPPED: &str = "[ruche] lignes perdues : le service écrit plus vite que ce suivi";
 /// Rythme du suivi : plus court que celui du réconciliateur, qui retire les
 /// instances finies.
 const POLL: Duration = Duration::from_millis(500);
@@ -254,13 +256,37 @@ impl Tail {
 
     /// Lignes écrites depuis la dernière lecture.
     fn next(&mut self) -> std::io::Result<Vec<Vec<u8>>> {
+        let skipped = self.skip_freed();
         // Journal vidé par l'application ou l'exploitant : on repart du début.
         if self.file.metadata()?.len() < self.offset {
             self.offset = 0;
             self.rest.clear();
         }
         let b = self.read(CHUNK)?;
-        Ok(self.lines(&b))
+        if !skipped {
+            return Ok(self.lines(&b));
+        }
+        // La première ligne a perdu son début.
+        let from = b
+            .iter()
+            .position(|c| *c == b'\n')
+            .map_or(b.len(), |i| i + 1);
+        let mut out = vec![SKIPPED.as_bytes().to_vec()];
+        out.extend(self.lines(&b[from..]));
+        Ok(out)
+    }
+
+    /// Le démon rend au disque le début d'un journal trop long : un suivi en
+    /// retard reprend aux premières lignes gardées.
+    fn skip_freed(&mut self) -> bool {
+        match rustix::fs::seek(&self.file, rustix::fs::SeekFrom::Data(self.offset)) {
+            Ok(data) if data > self.offset => {
+                self.offset = data;
+                self.rest.clear();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Tout ce qui reste d'une instance retirée.
@@ -514,6 +540,26 @@ mod tests {
         assert_eq!(text(t.next().unwrap()), ["vidé"], "journal vidé");
         write!(f, "fin").unwrap();
         assert_eq!(text(t.finish()), ["fin"]);
+    }
+
+    #[test]
+    fn late_follow_skips_what_was_freed() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f, "début").unwrap();
+        let mut t = Tail::open("i", f.path()).unwrap();
+        assert_eq!(text(t.next().unwrap()), ["début"]);
+        while f.as_file().metadata().unwrap().len() < 1 << 20 {
+            f.write_all(&[&[b'x'; 99][..], b"\n"].concat()).unwrap();
+        }
+        writeln!(f, "fin").unwrap();
+        f.as_file().sync_all().unwrap();
+        use rustix::fs::FallocateFlags as F;
+        rustix::fs::fallocate(&f, F::PUNCH_HOLE | F::KEEP_SIZE, 0, 960 << 10).unwrap();
+        let got = text(t.finish());
+        assert_eq!(got[0], SKIPPED);
+        assert_eq!(got.last().unwrap(), "fin");
+        assert!(got[1..got.len() - 1].iter().all(|l| l.len() == 99));
+        assert!(got.len() > 600, "{}", got.len());
     }
 
     #[test]

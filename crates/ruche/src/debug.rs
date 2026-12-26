@@ -80,6 +80,13 @@ impl NodeDebugger {
         }))
     }
 
+    /// Borne les journaux des applications et de leurs copies.
+    pub fn trim_logs(&self) -> Vec<String> {
+        let mut failed = self.driver.trim_logs();
+        failed.extend(self.rt.trim_logs());
+        failed
+    }
+
     fn secret(&self, ns: &NamespacePath, name: &Name) -> Result<String, String> {
         self.secrets.resolve(ns, name).map_err(|e| match e {
             SecretError::Locked => "Ruche est verrouillé, lancez `ruche unlock`".into(),
@@ -245,7 +252,7 @@ impl NodeDebugger {
             Some(EndReason::Exited(c)) => format!("code {c}"),
             _ => "tuée".into(),
         };
-        let out = std::fs::read(self.rt.log(id)).unwrap_or_default();
+        let out = ruche_runtime::journal::tail(&self.rt.log(id), crate::driver::LAST_WORDS);
         let out = String::from_utf8_lossy(&out);
         let mut last: Vec<&str> = out.lines().rev().take(5).collect();
         last.reverse();

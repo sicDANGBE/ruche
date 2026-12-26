@@ -353,6 +353,11 @@ impl DebugRuntime {
         self.0.join(id)
     }
 
+    /// Borne le journal de chaque copie. Renvoie les échecs.
+    pub fn trim_logs(&self) -> Vec<String> {
+        self.0.trim_logs()
+    }
+
     /// Journal d'une copie.
     pub fn log(&self, id: &str) -> PathBuf {
         self.0.log_path(id)

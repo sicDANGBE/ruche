@@ -301,6 +301,9 @@ pub struct ServiceSpec {
     /// mémoire) : la racine reste en lecture seule.
     #[serde(default)]
     pub tmpfs: Vec<String>,
+    /// Taille maximale de ceux qui en précisent une (64 Mio sinon).
+    #[serde(default)]
+    pub tmpfs_sizes: BTreeMap<String, Memory>,
     /// Ports écoutés par le conteneur.
     pub ports: Vec<u16>,
     /// Visible des projets enfants (service de niveau 2).

@@ -191,6 +191,25 @@ fn log_changes(
     }
 }
 
+/// Borne les journaux des instances, à part de la réconciliation : tirer une
+/// image peut la retenir plusieurs minutes.
+async fn trim_logs(debugger: Arc<NodeDebugger>) {
+    let mut told: Vec<String> = Vec::new();
+    let mut interval = tokio::time::interval(TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let d = debugger.clone();
+        let Ok(failed) = tokio::task::spawn_blocking(move || d.trim_logs()).await else {
+            continue;
+        };
+        for e in failed.iter().filter(|e| !told.contains(e)) {
+            ruche_journal::error!("journal d'instance non borné : {e}");
+        }
+        told = failed;
+    }
+}
+
 fn services(state: &StateNode) -> Vec<ServiceSpec> {
     state
         .read()
@@ -303,9 +322,10 @@ pub async fn start(
             edge.sync_egress(&gws).await;
         }
     });
+    let logs = tokio::spawn(trim_logs(debugger.clone()));
     Ok(Node {
         debugger,
         operator,
-        tasks: vec![task],
+        tasks: vec![task, logs],
     })
 }

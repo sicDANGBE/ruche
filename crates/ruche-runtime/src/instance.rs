@@ -364,6 +364,22 @@ impl Runtime {
         serde_json::from_slice(&raw).ok()
     }
 
+    /// Borne le journal de chaque instance. Renvoie les échecs.
+    pub fn trim_logs(&self) -> Vec<String> {
+        let dirs = fs::read_dir(&self.state_root).into_iter().flatten();
+        dirs.flatten()
+            .filter_map(|d| {
+                let log = d.path().join(crate::container::LOG_FILE);
+                match crate::journal::trim(&log, crate::journal::LOG_KEEP) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        Some(format!("{} : {e}", log.display()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// Chemin du journal de l'instance.
     pub fn log_path(&self, id: &str) -> PathBuf {
         self.instance_dir(id).join(crate::container::LOG_FILE)

@@ -54,7 +54,7 @@ maison/site/web                 prêt        web-52f08ac6-874e3cda-0 (prête)
 - **Clés d'essai** : n8n contient 96 clés d'essai de la bibliothèque `ssh2`, et aurait
   demandé 96 exceptions. Les fichiers d'essai des bibliothèques publiées ne bloquent
   plus ; P11 les signale.
-- **Cache de n8n** : 75 Mo, plus que les 64 Mio d'un `tmpfs`. L'exemple lui donne un
+- **Cache de n8n** : 75 Mo, plus que les 64 Mio d'un `tmpfs` (réglables depuis). L'exemple lui donne un
   volume.
 
 ### Défauts trouvés par la relecture finale, corrigés
@@ -106,7 +106,8 @@ que l'on puisse parler de gain. Le redémarrage complet prend 17 s, comme avant.
 - Une image durcie reste sur le nœud qui l'a faite, jusqu'au registre intégré.
 - Le magasin d'images n'est jamais nettoyé automatiquement (déjà vrai au jalon 1) : le
   nettoyage existe et garde les couches des images durcies, mais rien ne l'appelle.
-- Changer `tmpfs` dans un service n'agit qu'au prochain remplacement de l'instance.
+- Ajouter un chemin à `tmpfs` sans `size` n'agit qu'au prochain remplacement de
+  l'instance (`ruche restart`). Avec une taille, l'instance est remplacée tout de suite.
 - La liste des paquets de n8n ne contient que ceux du système : ses modules Node
   n'ont pas de fichier de verrouillage. Elle est marquée incomplète.
 - P10 reconnaît des formes connues de secrets, dans le premier mébioctet de chaque

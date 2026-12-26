@@ -112,8 +112,9 @@ ruche restart n8n -n maison/automatisation             # une instance neuve
 - Lire un journal demande le droit de lire le service, relancer celui de le
   modifier. Une application peut écrire des secrets dans son journal : le droit
   `debug` seul n'y donne pas accès.
-- Les lignes ne sont pas datées par Ruche, et un journal n'est pas limité en
-  taille : une application très bavarde peut remplir le disque.
+- Les lignes ne sont pas datées par Ruche.
+- Ruche garde les 16 derniers Mio du journal de chaque instance, et rend le reste au
+  disque chaque seconde. Rien ne le fait pendant que le démon est arrêté.
 - Quand une instance s'arrête seule, son code de sortie est dans `ruche logs`.
 
 ### Le journal de Ruche
@@ -160,7 +161,15 @@ le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
   namespace du jalon 1 garde le niveau `compat`, sans contrôle, tant que vous
   n'écrivez pas `niveau = "durci"` : voir le [guide des images](guide-images.md).
 - La racine des conteneurs est en lecture seule : une image qui écrit hors de
-  ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`.
+  ses volumes déclare ses dossiers éphémères avec `tmpfs = ["/chemin"]`. Chacun
+  tient 64 Mio ; pour plus, `tmpfs = [{ path = "/chemin", size = "256Mi" }]`, qui vaut
+  aussi pour `/tmp` et `/run`. Ce qui y est écrit compte dans `memory`.
+- `generer = 32` ne tire une valeur que si le secret n'existe pas : le réappliquer ne
+  change rien. Pour une valeur neuve : `ruche secret rotate <nom> -n <namespace>`,
+  puis changez-la aussi dans la base qui l'utilise. Exception : changer son `usage`
+  en tire une neuve, pour qu'un secret de service ne passe pas au débogage.
+- Une sonde attend 2 s. Pour un service plus lent, écrivez `timeout = "10s"` dans
+  `[probe]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.
 
 ## 8. Donner accès à d'autres personnes
