@@ -246,15 +246,18 @@ puis, dans le fichier du service :
     },
     /// Écrit le script d'autocomplétion pour votre shell.
     #[command(after_help = "Pour l'activer, puis ouvrir un nouveau terminal :
-  bash  ruche completion bash > /etc/bash_completion.d/ruche
-  zsh   ruche completion zsh > /usr/local/share/zsh/site-functions/_ruche
-  fish  ruche completion fish > ~/.config/fish/completions/ruche.fish
+  sudo ruche completion bash --installer      pour tous les comptes (ou zsh, fish)
+  source <(ruche completion bash)             pour ce terminal, ou dans ~/.bashrc
 
 Les noms de services, d'objets et de namespaces viennent du démon : ils sont
-proposés si votre compte a le droit de les lire.")]
+proposés si votre compte a le droit de les lire. Après `sudo ruche`, en bash et
+zsh, ils sont demandés avec sudo, s'il n'a pas de mot de passe à redemander.")]
     Completion {
         /// Shell.
         shell: Shell,
+        /// L'installe pour tous les comptes au lieu de l'afficher (root).
+        #[arg(long)]
+        installer: bool,
     },
     /// Affiche l'aide d'une commande.
     Help {
@@ -475,7 +478,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         } => not_yet("`ruche node evict`"),
         Commande::Logs(a) => logs::run(&api, a).await,
         Commande::Restart { service, namespace } => status::restart(&api, service, namespace).await,
-        Commande::Completion { shell } => complete::script(*shell),
+        Commande::Completion { shell, installer } => complete::script(*shell, *installer),
         Commande::Help { commande } => aide::print(commande),
         Commande::Apply { file, dry_run } => apply(&api, file, *dry_run).await,
         Commande::Get {

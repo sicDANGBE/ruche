@@ -345,7 +345,7 @@ Trois niveaux avec héritage : admin plateforme, admin projet, projet. Isolation
 
 - Un pont Linux par projet (`rb-<hachage>`), un sous-réseau `/24` par projet pris dans `10.88.0.0/16`, un veth par instance (`rtnetlink`, MIT).
 - **Pas de routage entre ponts** et sortie Internet **interdite par défaut**. La sortie passe par le proxy, selon les objets `envol` (§10.6), ce qui donne à la fois le contrôle « ce nœud peut sortir ou pas » et le suivi du trafic. n8n reçoit `HTTPS_PROXY`.
-- Pare-feu : règles nf_tables par pont (refus par défaut en entrée de l'hôte depuis les conteneurs, sauf DNS et proxy). **[RISQUE] [LICENCE ?]** Les crates Rust de nf_tables reposent sur `libnftnl` (C, **GPL-2.0**) ou sont elles-mêmes sous GPL (`rustables`, GPL-3.0). Proposition : écrire un petit encodeur netlink nf_tables dans `ruche-net` (une douzaine de messages) au-dessus de `netlink-packet-core` / `netlink-sys` (MIT).
+- Pare-feu : règles nf_tables par pont (refus par défaut en entrée de l'hôte depuis les conteneurs, sauf DNS et proxy ; depuis l'hôte, seul le compte du démon ouvre une connexion vers un conteneur). **[RISQUE] [LICENCE ?]** Les crates Rust de nf_tables reposent sur `libnftnl` (C, **GPL-2.0**) ou sont elles-mêmes sous GPL (`rustables`, GPL-3.0). Proposition : écrire un petit encodeur netlink nf_tables dans `ruche-net` (une douzaine de messages) au-dessus de `netlink-packet-core` / `netlink-sys` (MIT).
 
 ### 10.4 DNS
 

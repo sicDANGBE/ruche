@@ -15,7 +15,6 @@ use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_debug::ps::Proc;
 use ruche_debug::trame::Trame;
 use ruche_net::link;
-use ruche_proxy::egress::EGRESS_PORT;
 use ruche_reconcile::{SecretError, Secrets};
 use ruche_runtime::Garde;
 use ruche_runtime::debug::{Console, DebugRuntime, EndReason, Terminal};
@@ -24,7 +23,7 @@ use rustix::process::Signal;
 use tokio::sync::mpsc;
 
 use crate::capture;
-use crate::driver::{DebugTarget, RuntimeDriver, Twin};
+use crate::driver::{DebugTarget, RuntimeDriver, Twin, proxy_env};
 use crate::keyring::SecretReader;
 
 /// Plafonds d'une session.
@@ -172,20 +171,12 @@ impl NodeDebugger {
             if let Some(t) = &mut target {
                 t.netns = netns;
             }
-            // Le proxy ne prend que des tunnels : les adresses `http://` et
-            // les services du projet n'y passent pas.
-            let proxy = format!("http://{}:{EGRESS_PORT}", twin.gateway);
-            let direct = "localhost,127.0.0.1,.internal".to_owned();
-            for (k, v) in [
-                ("HTTPS_PROXY", &proxy),
-                ("https_proxy", &proxy),
-                ("NO_PROXY", &direct),
-                ("no_proxy", &direct),
-            ] {
-                if !env.iter().any(|(n, _)| n == k) {
-                    env.push((k.into(), v.clone()));
-                }
-            }
+            // Les services du projet ne sont pas joignables par leur nom court
+            // à travers le proxy : ils sont dans `NO_PROXY`.
+            let voisins = self.driver.service_names(ns);
+            let declared = env.iter().map(|(k, _)| k.as_str());
+            let proxy = proxy_env(twin.gateway, &voisins, declared);
+            env.extend(proxy);
         }
         let tracer = s.copy.is_some() || s.trace.is_some();
         // Un traceur n'écrit que dans `/tmp`.

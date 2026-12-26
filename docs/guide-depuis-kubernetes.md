@@ -83,32 +83,22 @@ volumes : ajoutez le dossier à `tmpfs`, ou un volume s'il faut le garder.
 
 ## Joindre Internet
 
-Un conteneur n'a pas de route vers l'extérieur. Deux choses sont nécessaires :
+Un conteneur n'a pas de route vers l'extérieur : il passe par le proxy de sortie de
+Ruche, qui ne laisse passer que les noms permis. Il faut un `envol` pour le projet
+**et** un pour son équipe.
 
-1. un `envol` pour le projet **et** un pour son équipe, avec les noms voulus ;
-2. que l'application passe par le proxy de sortie de Ruche. **Ruche ne le lui dit pas
-   encore**, il faut l'écrire dans le service :
-
-   ```toml
-   [env]
-   HTTPS_PROXY = "http://10.88.N.1:3128"
-   NO_PROXY = "localhost,127.0.0.1,.internal,postgres"
-   ```
-
-`N` change d'un projet à l'autre. Une fois un premier service du projet lancé :
-
-```sh
-grep nameserver /var/lib/ruche/instances/<service>-*/resolv.conf     # 10.88.N.1
-```
-
-Mettez dans `NO_PROXY` les services du projet que l'application appelle en HTTP.
+Ruche donne l'adresse du proxy à chaque service dans `HTTPS_PROXY`. `NO_PROXY` contient
+les services du projet, qui se joignent directement. Si vous écrivez l'une de ces
+variables dans `[env]`, votre valeur est gardée.
 
 - Seul le HTTPS (ou un autre protocole passant par `CONNECT`) sort. Une adresse
-  en `http://` est refusée.
+  en `http://` ne sort pas.
 - Une application qui ignore `HTTPS_PROXY` ne sort pas. Node.js, par exemple, ne le
   suit pas de lui-même dans toutes ses versions.
 - Les adresses privées sont toujours refusées : un service ne joint ni votre
   réseau local, ni un programme installé sur le serveur.
+- Les variables sont fixées au démarrage. Après une mise à jour de Ruche, ou pour
+  joindre en HTTPS un service ajouté depuis au projet : `ruche restart <service>`.
 
 ## Reprendre un secret
 
@@ -131,7 +121,8 @@ c'est la voie à préférer. Avant de retirer Kubernetes :
 kubectl exec -n ancien deploy/postgres -- pg_dump -U postgres --no-owner mabase > mabase.sql
 ```
 
-Avec Ruche, lancez **la base seule**, puis importez depuis le serveur, en root :
+Avec Ruche, lancez **la base seule**, puis importez depuis le serveur, en root
+(`sudo` ; un autre compte, `postgres` compris, ne joint pas les conteneurs) :
 
 ```sh
 ruche apply -f mon-projet/4-services/postgres.toml

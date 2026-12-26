@@ -13,6 +13,23 @@ fn status_unknown_when_cgroup_unreadable() {
 }
 
 #[test]
+fn instance_of_an_earlier_boot_is_over() {
+    let state = tempfile::tempdir().unwrap();
+    let cg = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(state.path(), cg.path(), "/bin/false").unwrap();
+    let dir = rt.prepare_instance("web-1").unwrap();
+    // Même démarrage : sans cgroup ni code de sortie, on ne sait pas.
+    std::fs::write(dir.join("exit"), "").unwrap();
+    assert_eq!(rt.status("web-1"), InstanceStatus::Unknown);
+    // Coupure de courant : aucun processus n'a pu y survivre.
+    std::fs::write(dir.join("boot"), "un-autre-demarrage\n").unwrap();
+    assert_eq!(rt.status("web-1"), InstanceStatus::Exited(None));
+    // Fichier perdu dans la coupure, ou instance d'une version antérieure.
+    std::fs::write(dir.join("boot"), "").unwrap();
+    assert_eq!(rt.status("web-1"), InstanceStatus::Unknown);
+}
+
+#[test]
 fn status_reads_exit_code_and_pid() {
     let state = tempfile::tempdir().unwrap();
     let cg = tempfile::tempdir().unwrap();

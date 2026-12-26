@@ -49,6 +49,22 @@ fn spec_unreadable_by_other_user(data: &Path, id: &str) {
     assert!(!out.status.success(), "uid 1500 lit {}", spec.display());
 }
 
+/// Le pare-feu du démon ferme l'instance aux comptes ordinaires de la VM.
+fn instance_unreachable_by_other_user(addr: Ipv4Addr) {
+    let open = |uid: u32| {
+        Command::new("timeout")
+            .args(["3", "bash", "-c"])
+            .arg(format!("exec 3<>/dev/tcp/{addr}/8080"))
+            .uid(uid)
+            .gid(uid)
+            .status()
+            .unwrap()
+            .code()
+    };
+    assert_eq!(open(0), Some(0), "root joint {addr}");
+    assert_eq!(open(1500), Some(124), "uid 1500 : attente sans réponse");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
 async fn server_runs_service_end_to_end() {
@@ -98,6 +114,12 @@ async fn server_runs_service_end_to_end() {
     assert!(id.starts_with("web-"), "{id}");
     assert_eq!(get(addr, "/env/TOKEN").unwrap(), (200, SECRET.to_string()));
     assert_eq!(get(addr, "/env/MODE").unwrap(), (200, "test".to_string()));
+    // Seul chemin vers l'extérieur : le proxy, annoncé à l'application.
+    let gateway = Ipv4Addr::from(u32::from(addr) & 0xffff_ff00 | 1);
+    let proxy = format!("http://{gateway}:3128");
+    assert_eq!(get(addr, "/env/HTTPS_PROXY").unwrap(), (200, proxy));
+    let direct = get(addr, "/env/NO_PROXY").unwrap().1;
+    assert!(direct.split(',').any(|n| n == "web"), "{direct}");
     // DNS du projet (le nom complet n'est pas dans /etc/hosts).
     // Le nom n'apparaît qu'une fois l'instance déclarée prête par la sonde.
     let start = Instant::now();
@@ -117,7 +139,7 @@ async fn server_runs_service_end_to_end() {
         std::fs::read_to_string(data.join("instances").join(&id).join("resolv.conf")).unwrap(),
         format!(
             "nameserver {}\nsearch site.maison.ruche.internal\noptions ndots:1\n",
-            Ipv4Addr::from(u32::from(addr) & 0xffff_ff00 | 1)
+            gateway
         )
     );
     // Volume chiffré, donné à l'utilisateur de l'image (uid 1000), époque posée.
@@ -144,6 +166,7 @@ async fn server_runs_service_end_to_end() {
     {
         assert!(o.status.success(), "table nft absente");
     }
+    instance_unreachable_by_other_user(addr);
 
     // Redémarrage du démon : le conteneur continue, il est repris tel quel.
     d.stop();
