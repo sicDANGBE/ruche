@@ -57,9 +57,25 @@ maison/site/web                 prêt        web-52f08ac6-874e3cda-0 (prête)
 - **Cache de n8n** : 75 Mo, plus que les 64 Mio d'un `tmpfs`. L'exemple lui donne un
   volume.
 
+### Défauts trouvés par la relecture finale, corrigés
+
+- **Contournement de P1** : le contrôle et l'exécution lisaient `/etc/passwd` chacun à
+  leur façon ; une image pouvait passer pour non root et tourner en root. Ils partagent
+  maintenant le même code.
+- **Contrôle interminable** : un fichier fait exprès occupait le nœud une minute par
+  mébioctet. Le temps est maintenant proportionnel à la taille.
+- **Volume déjà rempli** : l'utilisateur 65532 ne pouvait pas lire les données d'un
+  PostgreSQL existant. `ruche harden` prend le propriétaire des dossiers de données de
+  l'image. Vérifié dans la VM : base créée par l'image officielle en `compat`, passage
+  en `durci` avec l'image corrigée, base rouverte sans réinitialisation.
+- **Noms de fichiers hostiles** : ils ne peuvent plus piloter le terminal ni se glisser
+  dans une commande proposée.
+- Baisser un namespace en `compat` avertit (`W0824`) et laisse l'avant et l'après dans
+  l'audit ; les exceptions de `ruche harden` y sont aussi.
+
 ### Tests
 
-- Suite complète sur l'hôte : 504 tests réussis, 0 échec.
+- Suite complète sur l'hôte : 515 tests réussis, 0 échec.
 - VM (root, cgroup v2, ext4 chiffré) : 49 tests réussis sur 49, dont la mise à jour en
   place depuis le jalon 1 et le parcours complet de l'admission :
 
