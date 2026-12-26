@@ -80,8 +80,6 @@ def manques(o, pod):
     if pod.get("hostNetwork") or pod.get("hostPID"):
         out.append("accès au réseau ou aux processus de l'hôte")
     for c in pod["containers"]:
-        if c.get("command") or c.get("args"):
-            out.append(f"commande de démarrage personnalisée ({c['name']})")
         if (c.get("securityContext") or {}).get("privileged"):
             out.append(f"conteneur privilégié ({c['name']})")
     for v in pod.get("volumes") or []:
