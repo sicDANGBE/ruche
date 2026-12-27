@@ -2,6 +2,8 @@
 
 - Date : 2026-12-27
 - Statut : **en attente de validation par romeo**. Rien n'est codé.
+- Décidé par romeo le 2026-12-27 : **maître élu par les trois machines** (et non maître fixe),
+  liaison par le **port 443**. Le document a été repris en conséquence.
 - Complète la spec du 2026-12-19 (§5, §6.3, §8, §10). Les écarts sont au §11.
 
 ## 1. Ce qu'on veut
@@ -10,7 +12,7 @@ Relier trois machines et les piloter comme un seul Ruche :
 
 | Machine | Où | Particularité |
 |---|---|---|
-| dsm01 | chez romeo, derrière la box | **maître** ; ses sites sont joignables d'Internet (443) ; disque interne à surveiller ; remplacée bientôt par un nouveau serveur |
+| dsm01 | chez romeo, derrière la box | **maître préféré** ; ses sites sont joignables d'Internet (443) ; disque interne à surveiller ; remplacée bientôt par un nouveau serveur |
 | VPS IONOS | Internet | adresse publique, loué, plus exposé |
 | PC | chez romeo | peut être éteint (**supposé**, à confirmer par romeo) |
 
@@ -20,7 +22,8 @@ Réussi si :
 2. un `ruche apply` sur dsm01 lance un service sur la machine choisie ;
 3. **éteindre le PC, couper la box ou redémarrer dsm01 n'arrête aucun service des autres machines** ;
 4. une machine déjà installée, avec ses services, rejoint sans les redémarrer ;
-5. le rôle de maître passe à une autre machine sans tout réinstaller.
+5. si dsm01 disparaît, une autre machine de confiance prend le rôle de maître **seule**, et le
+   lui rend à son retour.
 
 Hors sujet ici : copie des volumes entre machines en continu, reprise automatique d'une base
 de données sur une autre machine, répartition automatique selon la charge.
@@ -30,53 +33,52 @@ de ses volumes sont perdues comme aujourd'hui.
 ## 2. À quoi ça ressemble
 
 ```console
-romeo@dsm01$ sudo ruche node invite ionos
+romeo@dsm01$ sudo ruche node invite ionos --temoin
 Sur l'autre machine, dans les 15 minutes :
 
   sudo ruche join ruche1.8Kq…f3
 
 root@ionos$ sudo ruche join ruche1.8Kq…f3
 ✓ dsm01 joint par maison.example.org:443, identité vérifiée
-✓ cette machine s'appelle « ionos » et suit dsm01
+✓ cette machine s'appelle « ionos » et a rejoint le cluster
 
 romeo@dsm01$ ruche node
 NOM     RÔLE     ÉTAT                    SERVICES  VERSION
 dsm01   maître   présent                 9         0.2.0
-ionos   suiveur  présent (24 ms)         2         0.2.0
-pc      suiveur  absent depuis 3 h       1         0.2.0
+pc      relève   absent depuis 3 h       1         0.2.0
+ionos   témoin   présent (24 ms)         2         0.2.0
+Majorité : 2 machines sur 3 présentes, modifications possibles.
 ```
 
 ```toml
 kind = "service"
 name = "site"
 namespace = "perso/web"
-node = "ionos"        # nouveau ; sans lui : la machine maître
+node = "ionos"        # nouveau ; sans lui : la machine préférée (dsm01)
 ```
 
-`ruche status`, `logs`, `restart`, `stop` et `start` se lancent sur dsm01 et marchent pour les
-services de toutes les machines.
+`ruche apply`, `status`, `logs`, `restart`, `stop` et `start` se lancent sur dsm01 ou sur le PC,
+quel que soit le maître du moment, et marchent pour les services de toutes les machines.
 
 ## 3. Approches
 
-### 3.1 Que veut dire « maître » ? (décision 1)
+### 3.1 Que veut dire « maître » ? (décidé : B)
 
-| | A. Maître fixe (**proposé**) | B. Vote à trois (Raft complet) |
+| | A. Maître fixe | B. Maître élu à trois (**choisi**) |
 |---|---|---|
-| Qui décide | dsm01, toujours | celui que 2 machines sur 3 élisent |
-| dsm01 éteint | les services des autres continuent ; on ne peut rien modifier, sauf à promouvoir une autre machine à la main | un autre maître est élu seul |
-| PC éteint **et** box coupée | rien ne s'arrête | chaque machine est seule : plus de majorité, donc plus aucune modification possible, **même à la maison** ; pour rester sûr, les bases de données doivent s'arrêter |
-| Volumes | restent sur leur machine | restent sur leur machine : l'élection ne ramène pas la base de dsm01 |
-| Secrets | le VPS ne reçoit que les siens | le VPS doit garder tout l'état, et pouvoir être élu |
+| Qui décide | dsm01, toujours | la machine élue par 2 sur 3, dsm01 de préférence |
+| dsm01 éteint | plus de modification avant une promotion à la main | une autre machine prend le relais en une dizaine de secondes (visé) |
+| Une seule machine joignable | dsm01 seul peut encore tout modifier | rien n'est modifiable tant qu'il n'y a pas 2 machines sur 3 |
+| Volumes | restent sur leur machine | restent sur leur machine : l'élection ne ramène pas une base |
 
-Le vote convient à trois serveurs toujours allumés. Si le PC reste allumé en permanence, il
-devient défendable : dsm01 et le PC gardent la majorité quand la box coupe. Mais il ne sauve
-pas les volumes, et le VPS devrait garder tout l'état. Avec un PC parfois éteint et une box entre
-les machines, il ajoute des arrêts sans sauver les données. openraft reste dans Ruche : la
-voie B pourra s'ajouter plus tard, avec trois vrais serveurs, sans tout refaire.
+**Correction de la carte de choix** : elle disait que sans majorité les bases s'arrêtent. Ce
+serait vrai si une base pouvait redémarrer seule ailleurs. Ici un volume ne quitte jamais sa
+machine sans un ordre : une machine isolée peut donc garder ses bases en marche sans risque de
+doublon. **Sans majorité, seules les modifications sont bloquées, aucun service ne s'arrête.**
 
-### 3.2 Par où passent les échanges ? (décision 2)
+### 3.2 Par où passent les échanges ? (décidé : A)
 
-| | A. TLS mutuel sur le port 443 (**proposé**) | B. WireGuard (spec du 19 décembre, §10.1) |
+| | A. TLS mutuel sur le port 443 (**choisi**) | B. WireGuard (spec du 19 décembre, §10.1) |
 |---|---|---|
 | À ouvrir | rien de plus que pour les sites | UDP 30003 au moins sur le VPS (Ruche et panneau IONOS) |
 | Machine derrière une box | elle appelle, l'autre répond par la même voie | pareil, avec un envoi régulier pour garder le passage |
@@ -90,21 +92,44 @@ Let's Encrypt : les machines utilisent `ruche-noeud/1` à côté de `http/1.1`.
 
 ## 4. Fonctionnement
 
-### 4.1 Un maître, des suiveurs
+### 4.1 Trois votants, deux niveaux de confiance
 
-- Le **maître** détient l'état complet, la clé maître (après `unlock`) et l'API qui modifie.
-- Un **suiveur** reste un Ruche entier : il a son propre petit état local, où le maître écrit
-  **sa part seulement** (ses services, leurs namespaces, portes et envols). Réconciliateur,
-  réseau, DNS et proxy lisent cet état local comme aujourd'hui. C'est ce qui le laisse vivre
-  seul quand le maître est absent, et ce qui limite le code à écrire.
-- Sur un suiveur, `apply`, `delete`, `secret` et `rekey` sont refusés avec le nom de la machine
-  où les lancer. Root sur le VPS ne peut donc rien faire à dsm01. `status` et `logs` y
-  montrent les services locaux.
+Les trois machines votent (openraft) et gardent une copie de l'état, secrets chiffrés. Une
+modification compte dès que 2 machines sur 3 l'ont écrite. Elles n'ont pas le même rôle :
+
+| Rôle | Machines | Peut |
+|---|---|---|
+| **de confiance** | dsm01 et PC | être maître, avoir la clé maître en mémoire, recevoir des `apply` |
+| **témoin** | VPS | voter, garder la copie chiffrée, faire tourner ses services |
+
+Le témoin n'enlève rien à la disponibilité : avec 2 machines sur 3, il reste toujours une
+machine de confiance. Il évite qu'un VPS loué, donc plus exposé, puisse ouvrir tous les
+secrets ou commander les machines de la maison. `ruche node role <nom> confiance|temoin` le
+change.
+
+- **Maître préféré** : dsm01 (`ruche node prefer <nom>`). Revenu et à jour, il reprend le rôle
+  par un transfert, sans coupure.
+- **Aucun ordre forgé.** Raft suppose que ses membres sont honnêtes. Chaque modification est
+  donc signée par la machine de confiance qui l'a acceptée, avec son numéro de suite ; chaque
+  machine vérifie avant d'appliquer, instantanés compris. Un VPS compromis peut gêner les
+  élections, pas donner un ordre ni rejouer un ancien.
+- **Le témoin peut être maître un instant**, dans un seul cas : il est le seul à avoir la
+  dernière modification (écrite avec dsm01, qui tombe avant que le PC se rallume). Il la
+  transmet au PC, puis lui cède la place. Entre-temps il n'accepte aucune modification. Son
+  délai avant candidature est plus long, pour laisser passer les autres.
+- **Deux magasins par machine** : l'état du cluster, copié partout, et un petit état local
+  (adresses, plages d'uid, jetons des volumes de cette machine). Le second ne demande pas de
+  majorité : une machine isolée peut relancer ses propres services.
+- Délais d'élection portés de 0,3-0,6 s à 5-10 s entre machines : une box qui hésite ne doit
+  pas provoquer d'élection. Une machine seule garde ses réglages actuels.
+- **À deux machines**, la majorité est de 2 : la première panne bloquerait tout. La deuxième
+  copie donc sans voter ; le vote à trois commence quand la troisième arrive.
+- Trois votants au plus dans cette livraison ; une machine de plus copie sans voter.
 
 ### 4.2 Le lien
 
-- Chaque machine a une clé d'identité créée sur place, qui n'en sort jamais. Le maître tient
-  le registre `nom → clé publique`, et chaque machine n'accepte que les clés du registre
+- Chaque machine a une clé d'identité créée sur place, qui n'en sort jamais. L'état du
+  cluster tient le registre `nom → clé publique, rôle`, et chaque machine n'accepte que les clés du registre
   (TLS 1.3, certificat présenté des deux côtés). Pas de certificat qui expire : un PC éteint
   trois mois revient sans rien refaire. Exclure une machine = retirer sa clé.
 - Une seule connexion de contrôle par paire, gardée ouverte : ordres, états, présence (un
@@ -120,15 +145,15 @@ Let's Encrypt : les machines utilisent `ruche-noeud/1` à côté de `http/1.1`.
 ### 4.3 L'invitation
 
 `ruche node invite <nom> [--adresse hôte:port]` donne un jeton valable 15 minutes, une seule
-fois : adresses du maître, empreinte de sa clé, secret à usage unique. Sans `--adresse`,
+fois : adresses de la machine qui invite, empreinte de sa clé, secret à usage unique. Sans `--adresse`,
 Ruche propose les noms des portes de dsm01, déjà joignables d'Internet, et son adresse
 locale. `ruche join` sans jeton le demande au clavier, pour ne pas le laisser dans
 l'historique. Rien n'est changé sur la nouvelle machine avant que tout soit vérifié.
 
 ### 4.4 Placement
 
-- `node` absent = machine maître au moment du premier lancement, puis **retenu** : promouvoir
-  une autre machine ne déplace aucun service.
+- `node` absent = machine préférée au moment du premier lancement, puis **retenu** : une
+  élection ne déplace aucun service.
 - Machine inconnue : refusé, avec la liste des noms connus.
 - Service sans volume : changer `node` le démarre à la nouvelle place, attend sa sonde,
   bascule, puis arrête l'ancien.
@@ -142,31 +167,37 @@ l'historique. Rien n'est changé sur la nouvelle machine avant que tout soit vé
 
 | Ce qui arrive | Effet |
 |---|---|
-| PC éteint | ses services sont « absents » dans `status`, les autres continuent |
-| Box coupée | dsm01, PC et VPS gardent chacun leurs services, relances après panne comprises. Les liaisons maison ↔ VPS attendent |
-| dsm01 redémarre | les suiveurs continuent ; ils reprennent les ordres après `ruche unlock` sur dsm01 |
-| dsm01 perdu | les suiveurs continuent ; restaurer dsm01, ou promouvoir une machine de secours (§7) |
-| Un suiveur redémarre, maître présent | il redemande ses clés et repart **sans intervention** |
-| Un suiveur redémarre, maître absent ou verrouillé | ses services sans secret, volume ni certificat repartent ; les autres attendent le maître |
+| PC éteint | dsm01 et le VPS font la majorité ; tout marche, sauf les services du PC |
+| dsm01 éteint, PC allumé | le PC devient maître ; les services de dsm01 attendent son retour |
+| dsm01 éteint, **PC éteint** | le VPS garde ses services ; aucune modification possible |
+| Box coupée, PC allumé | dsm01 et PC font la majorité ; le VPS garde ses services et rattrape au retour |
+| Box coupée, **PC éteint** | dsm01 et VPS gardent chacun leurs services, relances comprises ; aucune modification |
+| dsm01 redémarre | il demande 2 parts comme aujourd'hui (§5) ; les autres ne sont pas touchés |
+| Le VPS redémarre | il reçoit ses secrets d'une machine de confiance déverrouillée, sans intervention ; sinon ses services avec secret, volume ou certificat attendent |
 
-La dernière ligne est le prix de « aucune clé sur le disque ». Voir la décision 3 au §9.
+Le PC compte donc beaucoup : **allumé, le cluster supporte une panne ; éteint, il n'en supporte
+plus aucune** pour les modifications. `ruche node` l'affiche.
 
 ## 5. Secrets et `unlock`
 
-- **Un seul `ruche unlock`, sur le maître.** Les suiveurs n'ont pas de parts à saisir.
-- Le maître déchiffre et envoie à chaque suiveur, par le lien, ce dont ses services ont
-  besoin : valeurs des secrets, clé de ses volumes, certificats de ses portes. Jamais la clé
-  maître, jamais une clé de namespace, jamais un secret d'un service placé ailleurs (§8.1 de
-  la spec).
-- Le suiveur les garde **en mémoire seulement**.
+- La clé maître n'existe qu'en mémoire, sur dsm01 et le PC. Chacun demande `ruche unlock`
+  (les 2 mêmes parts) après son propre redémarrage. Le VPS ne la demande jamais.
+- Une machine de confiance encore verrouillée reçoit quand même, d'une machine déverrouillée,
+  les secrets de ses propres services : ils repartent sans attendre.
+- **Un maître élu mais verrouillé** peut modifier ce qui ne touche pas aux secrets. Pour les
+  secrets et les certificats, lancer `ruche unlock` sur lui. `status` le dit.
+- Une machine ne reçoit en clair que ce dont ses services ont besoin (valeurs, clé de ses
+  volumes, certificats de ses portes), par le lien, et le garde en mémoire seulement.
+- Le VPS stocke la copie **chiffrée** de tous les secrets, qu'il ne peut pas ouvrir. La spec
+  (§8.1) demandait qu'ils n'y soient jamais envoyés : c'est le prix de son vote.
 - Certificats : la machine qui porte la porte fait la demande Let's Encrypt (c'est elle que le
-  nom DNS désigne), puis confie certificat et clé au maître, qui les scelle.
+  nom DNS désigne), puis confie certificat et clé à une machine déverrouillée, qui les scelle.
 - L'hébergeur d'un VPS peut techniquement lire la mémoire de la machine louée : ne placer sur
   le VPS que des services dont les secrets peuvent y vivre.
 
 ### Exclure une machine
 
-`ruche node evict <nom>` retire sa clé et affiche les secrets et certificats qu'elle a reçus,
+`ruche node evict <nom>`, qui demande la majorité, retire sa voix et sa clé, et affiche les secrets et certificats qu'elle a reçus,
 à changer si elle a été compromise. Présente, elle arrête d'abord ses services ; absente,
 Ruche prévient qu'ils tournent peut-être encore. Ses volumes restent sur son disque.
 
@@ -175,53 +206,46 @@ Ruche prévient qu'ils tournent peut-être encore. Ses volumes restent sur son d
 `ruche join` marche sur une machine vierge, sur un Ruche installé sans service, et sur un
 Ruche qui a déjà des services (il doit alors être déverrouillé).
 
-1. La machine envoie la liste de ses objets. Le maître cherche les conflits : même service
+1. La machine envoie la liste de ses objets. Le cluster cherche les conflits : même service
    dans le même namespace, même nom d'hôte dans deux portes, namespace réglé différemment,
-   porte contraire au socle du maître. **Au moindre conflit, rien n'est fait** et la liste
+   porte contraire au socle du cluster. **Au moindre conflit, rien n'est fait** et la liste
    s'affiche avec le remède.
-2. Les objets rejoignent l'état du maître avec `node = "<nom>"`. Les secrets passent par le
-   lien et sont rescellés par le maître.
-3. Les volumes ne sont pas rechiffrés : leur clé actuelle est confiée au maître, qui la scelle
-   et la rendra à chaque redémarrage. Les jetons d'isolement gardent leur valeur.
+2. Les objets rejoignent l'état du cluster avec `node = "<nom>"`. Les secrets passent par le
+   lien et sont rescellés par la machine qui invite, déverrouillée.
+3. Les volumes ne sont pas rechiffrés : leur clé actuelle est confiée au cluster, scellée,
+   et rendue à chaque redémarrage. Les jetons d'isolement gardent leur valeur.
 4. Les conteneurs ne sont pas touchés, HTTPS non plus.
 5. L'ancien état est gardé à part, chemin affiché, jusqu'à ce que romeo le supprime. Les
    anciennes parts n'ouvrent plus que lui.
 
 Ne sont pas repris, et sont listés : personnes, droits, second facteur et socle (`policy`),
-qui sont ceux du maître. Coupure en plein rattachement : la machine reste seule comme avant,
+qui sont ceux du cluster. Coupure en plein rattachement : la machine reste seule comme avant,
 ou est rattachée, jamais entre les deux.
 
 **Conséquence : romeo peut installer Ruche sur le VPS et le PC dès maintenant**, et y lancer
 des services. Le plus simple est de donner des namespaces différents à chaque machine.
 
-## 7. Changer de maître
+## 7. Remplacer ou perdre une machine
 
-**Nouveau serveur à la place de dsm01, sans rien attendre de ce projet.** Tout, identité
-comprise, est dans `/var/lib/ruche` : arrêter Ruche, copier le disque, démarrer sur le nouveau
-serveur, `unlock`, renvoyer le 443 de la box vers lui. Il reprend le nom et le rôle ; les
-suiveurs le reconnaissent. Vu les erreurs du disque de dsm01, la copie est à vérifier
-(empreintes, `fsck`, contrôle des bases). L'ancienne machine ne doit plus jamais redémarrer
-avec cette copie.
-
-**Machine de secours**, pour garder deux machines ou parer une panne :
-
-- `ruche node secours <nom>` fait suivre à une machine **tout** l'état, toujours chiffré
-  (membre « apprenant » d'openraft, qui ne vote pas). C'est à réserver à une machine de
-  confiance : le nouveau serveur ou le PC, **pas le VPS**.
-- `ruche node promote <nom>` : transfert préparé, maître et secours présents, 2 parts
-  demandées sur le nouveau. L'ancien devient suiveur ; les services ne bougent pas.
-- `ruche node promote --urgence`, lancé sur la machine de secours quand le maître est perdu :
-  affiche l'âge de sa copie, puis demande 2 parts. L'acte est signé par une clé tirée de la
-  clé maître et porte un numéro de génération. Sans les parts, une machine de secours volée
-  ne peut pas prendre le pouvoir. Les suiveurs n'obéissent qu'à la plus haute génération ;
-  l'ancien maître, s'il revient, la voit et se range en suiveur. Coupé de tous, il se croit
-  encore maître de ses propres services : comme rien ne se déplace seul, aucun volume n'est
-  en double.
-
-**Déplacer un service avec ses données** : `ruche move <service> -n <ns> --vers <nom>`. Arrêt,
-copie des fichiers par le lien, empreintes comparées, nouveau jeton d'isolement, démarrage,
-sonde. En cas d'échec, il repart à l'ancienne place. L'ancien volume est gardé jusqu'à
-suppression explicite.
+- **Nouveau serveur à la place de dsm01, sans attendre ce projet.** Tout, identité comprise,
+  est dans `/var/lib/ruche` : arrêter Ruche, copier le disque, démarrer sur le nouveau
+  serveur, `unlock`, renvoyer le 443 de la box vers lui. Il reprend le nom, la voix et la
+  préférence. Vu les erreurs du disque de dsm01, la copie est à vérifier (empreintes, `fsck`,
+  contrôle des bases). L'ancienne machine ne doit **plus jamais** démarrer avec cette copie :
+  elle voterait deux fois.
+- **Ou en passant par le cluster** : le nouveau serveur rejoint comme quatrième machine, reçoit
+  les services par `ruche move`, puis `ruche node replace dsm01 --par <nom>` échange les voix.
+- **Deux machines perdues pour de bon** : plus de majorité, donc plus de modification.
+  `ruche node sauver`, sur une machine de confiance, affiche l'âge de sa copie, demande 2
+  parts et recrée un cluster dont elle est le seul votant. L'acte est signé par une clé tirée
+  de la clé maître et porte un numéro de génération : une machine volée ne peut pas le faire
+  sans les parts, et une ancienne machine qui revient voit la génération plus haute et se
+  range. À ne lancer que si les autres sont vraiment perdues : les modifications qu'elles
+  auraient faites entre-temps seraient oubliées.
+- **Déplacer un service avec ses données** : `ruche move <service> -n <ns> --vers <nom>`. Arrêt,
+  copie des fichiers par le lien, empreintes comparées, nouveau jeton d'isolement, démarrage,
+  sonde. En cas d'échec, il repart à l'ancienne place. L'ancien volume est gardé jusqu'à
+  suppression explicite.
 
 ## 8. Trafic entre machines
 
@@ -238,13 +262,13 @@ suppression explicite.
 
 ## 9. Décisions
 
-| # | Question | Proposé |
+| # | Question | État |
 |---|---|---|
-| 1 | Maître fixe ou vote à trois | **maître fixe**, promotion à la main |
-| 2 | Liaison par 443 ou WireGuard | **443** |
-| 3 | Un suiveur peut-il garder ses secrets sur son disque pour redémarrer sans le maître ? | **non** par défaut. Une option par machine pourra suivre ; elle rendrait ces secrets lisibles à qui copie le disque |
-| 4 | Volumes quand une machine tombe | **ils attendent son retour**, rien ne se déplace seul |
-| 5 | Un suiveur peut-il modifier le cluster ? | **non**, tout se fait sur le maître |
+| 1 | Maître fixe ou élu | **élu à trois**, romeo, 2026-12-27 |
+| 2 | Liaison par 443 ou WireGuard | **443**, romeo, 2026-12-27 |
+| 3 | Rôle du VPS | proposé : **témoin**. Il vote, mais ne peut ni ouvrir les secrets ni donner d'ordres |
+| 4 | dsm01 et le PC se déverrouillent-ils l'un l'autre ? | proposé : **non**, 2 parts après chaque redémarrage. Oui serait plus confortable, mais un PC volé et rallumé recevrait la clé maître |
+| 5 | Volumes quand une machine tombe | proposé : **ils attendent son retour** |
 
 ## 10. Contraintes et contrôles
 
@@ -252,13 +276,14 @@ suppression explicite.
 - Une machine seule reste comme aujourd'hui : pas de port en plus, pas de mémoire en plus.
 - Objectif au repos : 1 Mio et 0,1 % d'un cœur au plus par machine reliée, mesurés au banc.
 - L'état actuel de dsm01 s'ouvre tel quel, et la mise à jour ne remplace aucune instance.
-- Versions : le lien accepte la version de protocole précédente ; au-delà, le suiveur garde
-  ses services et s'affiche « à mettre à jour ». Mettre à jour le maître en premier.
-- Audit : invitation, arrivée, exclusion, promotion, déplacement et envoi de secrets (noms,
+- Versions : le lien accepte la version de protocole précédente ; au-delà, la machine garde
+  ses services et s'affiche « à mettre à jour ». Mettre à jour une machine
+  à la fois, pour garder la majorité.
+- Audit : invitation, arrivée, exclusion, élection, déplacement et envoi de secrets (noms,
   jamais les valeurs) sont écrits. Chaque machine garde sa chaîne et en confie le dernier
-  hachage au maître : un VPS compromis ne peut pas réécrire son passé sans que ça se voie.
+  hachage au cluster : un VPS compromis ne peut pas réécrire son passé sans que ça se voie.
 - Codes d'erreur `R13xx`.
-- `ruche debug` sur un service d'un suiveur : pas dans cette livraison, message clair.
+- `ruche debug` sur un service d'une autre machine : pas dans cette livraison, message clair.
 
 À vérifier tôt, avant de bâtir dessus :
 
@@ -266,7 +291,9 @@ suppression explicite.
    seulement) sans gêner les visiteurs ni Let's Encrypt ;
 2. le pare-feu de Ruche ne sait pas encore filtrer par adresse de destination, nécessaire aux
    adresses locales du §8 ;
-3. le retour d'un ancien maître dans openraft après une promotion d'urgence.
+3. dans openraft : préférence et transfert de maître, témoin qui cède la place, vote à délais
+   différents, retour d'une machine après `node sauver` ;
+4. la signature des modifications et des instantanés, sans changer les journaux déjà écrits.
 
 ## 11. Écarts avec la spec du 2026-12-19
 
@@ -275,22 +302,23 @@ suppression explicite.
 | WireGuard entre sites (§10.1), ports 30001 à 30003 | 443, ALPN `ruche-noeud/1` | décision 2 |
 | Certificats de machine de 24 h (§8.2) | clés inscrites au registre | un PC éteint plus d'un jour ne pourrait pas revenir |
 | `ruche join <adresse>` | `ruche join <jeton>` | l'adresse seule ne prouve rien |
-| Raft entre toutes les machines (§5) | maître seul votant, secours apprenant, suiveurs sans Raft | décision 1 et §8.1 |
-| Bail qui arrête les services avec état (§6.3) | inutile : un volume ne change jamais de machine seul | une box coupée n'arrête pas les bases |
+| Secrets des autres namespaces jamais envoyés à un nœud (§8.1) | copie chiffrée sur le VPS, jamais ouvrable par lui | nécessaire pour qu'il vote |
+| Bail qui arrête les services avec état (§6.3) | inutile : un volume ne change jamais de machine seul | une machine isolée garde ses bases |
 
 ## 12. Plan par étapes
 
 Chaque étape est une PR utilisable seule, testée avec trois machines virtuelles : une
 « publique » et deux derrière un NAT, avec coupures de réseau et de courant. Le plan détaillé,
-tâche par tâche, sera écrit après validation des décisions 1 et 2.
+tâche par tâche, sera écrit après validation de ce document.
 
 | Étape | Livre | Preuve |
 |---|---|---|
 | **1. Relier** | identité, lien 443, `node invite`, `join` (Ruche sans service), `node`, `node evict` | relier 3 VM ; jeton expiré, réutilisé ou modifié refusé ; clé inconnue refusée ; box coupée puis rétablie |
-| **2. Placer** | `node` sur un service, envoi de la part de chacun, secrets et volumes en mémoire, certificats, `status`/`logs`/`restart`/`stop`/`start` à distance | PostgreSQL sur un suiveur ; maître éteint : il continue et se relance après une panne ; suiveur redémarré : il repart seul ; aucun secret étranger ni sur son disque ni reçu |
-| **3. Rattacher** | `join` d'un Ruche avec services | PostgreSQL et site en marche : même conteneur avant et après, données intactes, puis redémarrage ; chaque conflit refusé sans rien changer ; coupure en plein rattachement |
-| **4. Se parler** | services d'un namespace entre machines, `node` sur une porte | site sur le VPS avec base sur dsm01 dans les deux sens ; namespace étranger refusé |
-| **5. Changer de maître** | `node secours`, `promote`, `promote --urgence`, `move` | maître détruit, promotion, ancien maître rallumé ; PostgreSQL déplacé, données comparées |
-| **6. Recette** | guide « relier mes machines », mesures au repos, essai sur les vraies machines par romeo | rapport |
+| **2. Élire** | état copié et voté, modifications signées, maître préféré, témoin, `node sauver` | chaque panne du §4.5 ; ordre forgé par le témoin refusé ; témoin seul à jour qui cède la place ; aucune modification acceptée perdue |
+| **3. Placer** | `node` sur un service, état local séparé, secrets et volumes en mémoire, certificats, commandes à distance | PostgreSQL sur le VPS : isolé, il continue et se relance ; redémarré, il repart seul ; aucun secret étranger en clair sur le VPS |
+| **4. Rattacher** | `join` d'un Ruche avec services | PostgreSQL et site en marche : même conteneur avant et après, données intactes, puis redémarrage ; chaque conflit refusé sans rien changer ; coupure en plein rattachement |
+| **5. Se parler** | services d'un namespace entre machines, `node` sur une porte | site sur le VPS avec base sur dsm01 dans les deux sens ; namespace étranger refusé |
+| **6. Remplacer** | `move`, `node replace` | PostgreSQL déplacé, données comparées ; échec en cours de copie : retour à l'ancienne place |
+| **7. Recette** | guide « relier mes machines », mesures au repos, essai sur les vraies machines par romeo | rapport |
 
-Les étapes 1 à 3 donnent le cluster demandé. Le nouveau serveur n'attend pas l'étape 5 (§7).
+Les étapes 1 à 4 donnent le cluster demandé. Le nouveau serveur n'attend pas l'étape 6 (§7).
