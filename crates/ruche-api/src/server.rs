@@ -130,12 +130,15 @@ impl Refusals {
 
     /// Vrai si ce refus s'inscrit seul. Sinon il est compté, et le compte
     /// s'inscrit à la fin de la fenêtre : rien ne se perd en silence.
-    pub(crate) fn admit(ctx: &ApiContext, actor: &str) -> bool {
+    pub(crate) fn admit(ctx: &ApiContext, id: &Identity) -> bool {
         let me = &ctx.refusals;
         let mut seen = me.seen();
-        let e = seen
-            .entry(actor.to_owned())
-            .or_insert((Instant::now(), 0, 0));
+        // À part pour chaque origine : le compte dit d'où il vient.
+        let who = match &id.distance {
+            Some(d) => format!("{} {} {}", id.name, d.cle, d.adresse),
+            None => id.name.clone(),
+        };
+        let e = seen.entry(who.clone()).or_insert((Instant::now(), 0, 0));
         if e.2 == 0 && e.0.elapsed() >= me.window {
             *e = (Instant::now(), 0, 0);
         }
@@ -145,17 +148,17 @@ impl Refusals {
         }
         e.2 += 1;
         if e.2 == 1 {
-            let (ctx, actor, end) = (ctx.clone(), actor.to_owned(), e.0 + me.window);
+            let (ctx, id, end) = (ctx.clone(), id.clone(), e.0 + me.window);
             tokio::spawn(async move {
                 tokio::time::sleep_until(end.into()).await;
-                let omitted = ctx.refusals.seen().remove(&actor).map_or(0, |e| e.2);
+                let omitted = ctx.refusals.seen().remove(&who).map_or(0, |e| e.2);
                 let entry = AuditEntry {
                     at: std::time::SystemTime::now(),
-                    actor,
+                    actor: id.name.clone(),
                     action: "refus-omis".into(),
                     target: "plateforme".into(),
                     outcome: Outcome::Refus,
-                    details: Some(json!({ "omis": omitted })),
+                    details: crate::acces::origine(&id, Some(json!({ "omis": omitted }))),
                 };
                 if let Err(e) = ctx.audit.record(entry).await {
                     ruche_journal::error!("{e} (refus-omis : {omitted})");
@@ -424,7 +427,7 @@ pub(crate) async fn note(
     target: &str,
     outcome: Outcome,
 ) {
-    if outcome == Outcome::Refus && !Refusals::admit(ctx, &id.name) {
+    if outcome == Outcome::Refus && !Refusals::admit(ctx, id) {
         return;
     }
     if let Err(e) = record(ctx, id, action, target, outcome).await {
@@ -476,7 +479,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         );
     };
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-    if let Err(r) = crate::acces::garde(ctx, id, req.method(), &segs) {
+    if let Err(r) = crate::acces::garde(ctx, id, req.method(), &segs).await {
         return r;
     }
     match (req.method().clone(), segs.as_slice()) {
@@ -745,7 +748,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     let mut object = loaded.object;
     let key = object.key();
     let target = key.to_string();
-    if let Err(r) = crate::acces::garde_objet(ctx, id, key.kind) {
+    if let Err(r) = crate::acces::garde_objet(ctx, id, key.kind).await {
         return r;
     }
 
@@ -867,6 +870,10 @@ pub(crate) async fn put(
     if let Err(e) = record_change(ctx, id, action, &key, Some(&object), &exceptions).await {
         return unavailable(&e);
     }
+    let cles = match &object {
+        Object::Personne(p) => Some((p.name.clone(), p.cles.clone())),
+        _ => None,
+    };
     let before = kept.then(|| ctx.state.read().get(&key).cloned()).flatten();
     if let Some(old) = &before
         && old.value == object
@@ -878,6 +885,10 @@ pub(crate) async fn put(
     }
     match ctx.state.write(Command::Put(Box::new(object))).await {
         Ok(Applied::Put { revision }) => {
+            // Une clé retirée puis remise redemande un code.
+            if let Some((p, cles)) = &cles {
+                ctx.acces.oublier(p, cles);
+            }
             if let Some(old) = before
                 && let Err(e) =
                     crate::secret::still_exposed(ctx, &key, old.revision, revision).await
@@ -1022,11 +1033,11 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
         {
             return e.response();
         }
-        if let Object::Personne(p) = &o {
-            ctx.acces.oublier(&p.name);
-        }
         last = match ctx.state.write(Command::Delete(key.clone())).await {
             Ok(Applied::Deleted { revision }) => {
+                if let Object::Personne(p) = &o {
+                    ctx.acces.oublier(&p.name, &[]);
+                }
                 ruche_journal::info!("{key} supprimé par {}", id.name);
                 json_body(
                     StatusCode::OK,

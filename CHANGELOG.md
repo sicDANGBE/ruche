@@ -50,6 +50,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `curl … | sudo sh` restait figé après la question sur le disque avec le nouveau sudo
   d'Ubuntu (sudo-rs, par défaut depuis la 25.10).
 
+### À savoir
+
+- Une `personne` avec des `cles` mais sans `uid` n'est pas lue par la 0.2.0 : donnez-lui
+  aussi un `uid` tant que vous pourriez revenir à cette version.
+
 ## [0.2.0] - 2026-12-27
 
 ### Ajouté

@@ -357,6 +357,17 @@ fn a_withdrawn_key_is_cut_at_once() {
     let (mut a, mut b) = (suivi(&p), suivi(&secours));
     std::thread::sleep(Duration::from_secs(1));
     assert!(a.try_wait().unwrap().is_none() && b.try_wait().unwrap().is_none());
+    // Un conteneur lancé maintenant n'hérite d'aucune de ces connexions.
+    for f in std::fs::read_dir(format!("/proc/{}/fdinfo", s.child.id())).unwrap() {
+        let f = f.unwrap();
+        let n: u32 = f.file_name().to_str().unwrap().parse().unwrap();
+        let Ok(t) = std::fs::read_to_string(f.path()) else {
+            continue;
+        };
+        let flags = t.lines().find_map(|l| l.strip_prefix("flags:")).unwrap();
+        let flags = u32::from_str_radix(flags.trim(), 8).unwrap();
+        assert!(n <= 2 || flags & 0o2_000_000 != 0, "descripteur {n} : {t}");
+    }
     s.declarer(&[&secours.cle]);
     let debut = Instant::now();
     jusqua("suivi coupé", || a.try_wait().unwrap().is_some());

@@ -110,14 +110,22 @@ ruche --sur dsm01 mfa code
 - **Rien ne s'intercepte.** Votre poste connaît d'avance la clé de la machine, et elle la vôtre. Une
   autre machine à la même adresse est reconnue (`R1622`) avant que quoi que ce soit ne lui soit envoyé.
 - **Une clé de machine n'administre rien**, et une clé de personne ne rejoint pas le cluster.
-- **Tout est inscrit à l'audit** avec la personne, l'empreinte de la clé et l'adresse.
+- **Tout est inscrit à l'audit**, refus compris, avec la personne, l'empreinte de la clé et l'adresse.
 
 Ce que cela n'empêche pas : un poste infecté pendant que vous travaillez peut agir à votre place.
 
 ## 5. Réglages et pannes
 
-`ruche server --admin 30050` change de port, `--admin 192.168.1.20:30000` n'écoute que sur une
-adresse, `--admin non` ferme tout. Une adresse publique est refusée.
+Sur la machine, `systemctl cat ruche` montre les réglages. Ajoutez l'une de ces options à la fin de
+la dernière ligne `ExecStart=`, dans le fichier nommé au-dessus d'elle ; `ruche install` la gardera :
+
+- `--admin 30005` change de port (30010 à 30299 sont réservés aux portes `tls`) ;
+- `--admin 192.168.1.20:30000` n'écoute que sur cette adresse : utile si votre réseau local passe
+  par un pont que Ruche prend pour un réseau de conteneurs ;
+- `--admin non` ferme tout.
+
+Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ruche unlock`. Une
+adresse publique est refusée.
 
 | Message | Cause probable |
 |---|---|

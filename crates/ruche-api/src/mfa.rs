@@ -264,11 +264,9 @@ pub(crate) async fn admin(
             |code| json!({ "personne": person, "code": code, "valable_s": mfa::INVITATION_TTL }),
         )
     } else {
-        ctx.acces.oublier(&person);
-        ctx.mfa
-            .reset(&person)
-            .await
-            .map(|()| json!({ "personne": person }))
+        let r = ctx.mfa.reset(&person).await;
+        ctx.acces.oublier(&person, &[]);
+        r.map(|()| json!({ "personne": person }))
     };
     match r {
         Ok(v) => json_body(StatusCode::OK, v),

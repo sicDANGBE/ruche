@@ -70,11 +70,26 @@ async fn changing_remotely_needs_a_phone_code_reading_does_not() {
         let (s, v) = call(&c, m, p, Value::Null).await;
         assert_eq!((s, &v["code"]), (401, &json!("R1600")), "{m} {p}");
     }
+    // Montrer la carte, oui ; en changer les adresses, non.
+    let carte = |a: Value| call(&c, "POST", "/v1/noeuds/carte", a);
+    assert_ne!(carte(json!({ "adresses": [] })).await.0, 401);
+    assert_eq!(carte(json!({ "adresses": ["a.test"] })).await.0, 401);
+    // Le traçage demande déjà son propre code : pas un second avant.
+    let (s, v) = call(&autre, "POST", "/v1/debug/a/x/web/cle", json!({})).await;
+    assert_ne!((s, &v["code"]), (401, &json!("R1600")));
     // Après 8 heures : plus rien. Horloge en arrière : non plus.
     for t in [t + 8 * 3600, t - 1] {
         env.clock.store(t, SeqCst);
         assert_eq!(apply(&c, "s", &svc).await.0, 401, "{t}");
     }
+
+    // Un refus laisse une trace, avec la clé et ce qui était demandé.
+    let journal = std::fs::read_to_string(&env.audit).unwrap();
+    let refus = |cle: &str, quoi: &str| {
+        let mut l = journal.lines().filter(|l| l.contains("\"distance\""));
+        l.any(|l| l.contains(cle) && l.contains(quoi))
+    };
+    assert!(refus("\"k2\"", "POST /v1/apply") && refus("\"k1\"", "apply droit"));
 
     // Téléphone réinitialisé : le code donné ne vaut plus rien.
     env.clock.store(t + 60, SeqCst);
@@ -129,4 +144,23 @@ async fn a_withdrawn_key_gets_nothing_not_even_status() {
     let c = env.listen_remote("k1", nul, false);
     let (s, v) = call(&c, "GET", "/v1/status", Value::Null).await;
     assert_eq!((s, &v["code"]), (403, &json!("R1602")));
+}
+
+#[tokio::test]
+async fn a_key_withdrawn_then_restored_needs_a_new_code() {
+    let env = start(admin(), false).await;
+    let local = ApiClient::new(&env.socket);
+    assert_eq!(apply(&local, "a", ALICE).await.0, 200);
+    let cle = ruche_core::CleAdmin::depuis([7; 32]);
+    let c = env.listen_remote(&cle.empreinte(), chef(), false);
+    let secret = enrol(&local, &c).await;
+    env.clock.store(NOW + 30, SeqCst);
+    assert_eq!(donner(&c, &code_of(&secret, NOW + 30)).await.0, 200);
+    let svc = service_toml("a/x", "web");
+    let avec = format!("{ALICE}cles = [\"{cle}\"]\n");
+    assert_eq!(apply(&local, "a", &avec).await.0, 200);
+    assert_eq!(apply(&c, "s", &svc).await.0, 200);
+    assert_eq!(apply(&local, "a", ALICE).await.0, 200);
+    assert_eq!(apply(&local, "a", &avec).await.0, 200);
+    assert_eq!(apply(&c, "s", &svc).await.0, 401);
 }

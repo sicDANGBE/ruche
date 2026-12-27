@@ -59,9 +59,12 @@ def familles(*adresses):
 
 
 def brancher(ns, carte, *adresses):
-    """Relie `ns` à dsm01 par un pont de ce nom, où dsm01 a déjà ses adresses."""
-    sh(f"ip link add eth0 netns {P}{ns} type veth peer name p-{ns} netns {P}dsm01")
-    dans("dsm01", f"ip link set p-{ns} master {carte} up")
+    """Relie `ns` à cette carte de dsm01, ou à ce pont s'il existe."""
+    if carte == "conteneurs":
+        sh(f"ip link add eth0 netns {P}{ns} type veth peer name p-{ns} netns {P}dsm01")
+        dans("dsm01", f"ip link set p-{ns} master {carte} up")
+    else:
+        sh(f"ip link add eth0 netns {P}{ns} type veth peer name {carte} netns {P}dsm01")
     for a in familles(*adresses):
         dans(ns, f"ip addr add {a} dev eth0 {'nodad' if ':' in a else ''}")
     dans(ns, "ip link set eth0 up")
@@ -71,18 +74,19 @@ def reseau():
     for ns in ["dsm01", "pc", "net", "cont"]:
         sh(f"ip netns add {P}{ns}")
         dans(ns, "ip link set lo up")
-    for pont, *adresses in [
-        ("lan", "192.168.50.20/24", "fd50::20/64"),
-        ("wan", "203.0.113.10/24", "2001:db8::20/64"),
-        ("rb-essai", "10.88.3.1/24", "fd88::1/64"),
-    ]:
-        dans("dsm01", f"ip link add {pont} type bridge")
-        dans("dsm01", f"ip link set {pont} up")
-        for a in familles(*adresses):
-            dans("dsm01", f"ip addr add {a} dev {pont} {'nodad' if ':' in a else ''}")
+    # Un pont d'un autre moteur, au nom inconnu de Ruche.
+    dans("dsm01", "ip link add conteneurs type bridge")
     brancher("pc", "lan", "192.168.50.30/24", "fd50::30/64")
     brancher("net", "wan", "203.0.113.66/24", "2001:db8::66/64")
-    brancher("cont", "rb-essai", "10.88.3.5/24", "fd88::5/64")
+    brancher("cont", "conteneurs", "10.88.3.5/24", "fd88::5/64")
+    for carte, *adresses in [
+        ("lan", "192.168.50.20/24", "fd50::20/64"),
+        ("wan", "203.0.113.10/24", "2001:db8::20/64"),
+        ("conteneurs", "10.88.3.1/24", "fd88::1/64"),
+    ]:
+        dans("dsm01", f"ip link set {carte} up")
+        for a in familles(*adresses):
+            dans("dsm01", f"ip addr add {a} dev {carte} {'nodad' if ':' in a else ''}")
     # Le pire cas : une box ou un hébergeur qui mène l'inconnu à l'adresse privée.
     for ns, v4, v6 in [("net", "203.0.113.10", "2001:db8::20"), ("cont", "10.88.3.1", "fd88::1")]:
         dans(ns, f"ip route add default via {v4}")

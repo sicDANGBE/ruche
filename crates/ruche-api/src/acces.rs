@@ -12,7 +12,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ruche_audit::Outcome;
 use ruche_authz::Identity;
 use ruche_config::Kind;
-use ruche_core::Name;
+use ruche_core::{CleAdmin, Name};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -31,7 +31,14 @@ const GRAVE: u64 = 5 * 60;
 /// redémarrage de Ruche redemande un code.
 pub struct Acces {
     clock: Clock,
-    codes: Mutex<HashMap<(Name, String), u64>>,
+    codes: Mutex<Codes>,
+}
+
+#[derive(Default)]
+struct Codes {
+    acceptes: HashMap<(Name, String), u64>,
+    /// Avance à chaque oubli : un code vérifié juste avant ne compte plus.
+    oublis: u64,
 }
 
 impl std::fmt::Debug for Acces {
@@ -58,29 +65,46 @@ impl Acces {
         })
     }
 
-    fn codes(&self) -> std::sync::MutexGuard<'_, HashMap<(Name, String), u64>> {
+    fn codes(&self) -> std::sync::MutexGuard<'_, Codes> {
         self.codes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn ouvrir(&self, personne: &Name, cle: &str) {
+    /// À lire avant de vérifier un code, puis à rendre à [`Self::ouvrir`].
+    pub(crate) fn oublis(&self) -> u64 {
+        self.codes().oublis
+    }
+
+    /// Retient un code accepté ; faux si un téléphone ou une clé a été oublié
+    /// depuis la lecture de `oublis`.
+    pub(crate) fn ouvrir(&self, personne: &Name, cle: &str, oublis: u64) -> bool {
         let now = (self.clock)();
         let mut c = self.codes();
-        c.retain(|_, t| recent(*t, now, SESSION));
-        c.insert((personne.clone(), cle.to_owned()), now);
+        if c.oublis != oublis {
+            return false;
+        }
+        c.acceptes.retain(|_, t| recent(*t, now, SESSION));
+        c.acceptes.insert((personne.clone(), cle.to_owned()), now);
+        true
     }
 
     /// Vrai si le dernier code de cette clé a moins de `max` secondes.
     fn ouvert(&self, personne: &Name, cle: &str, max: u64) -> bool {
         let t = self
             .codes()
+            .acceptes
             .get(&(personne.clone(), cle.to_owned()))
             .copied();
         t.is_some_and(|t| recent(t, (self.clock)(), max))
     }
 
-    /// Oublie les codes d'une personne : téléphone réinitialisé ou parti.
-    pub(crate) fn oublier(&self, personne: &Name) {
-        self.codes().retain(|(p, _), _| p != personne);
+    /// Oublie les codes d'une personne, sauf ceux des clés `gardees`. À
+    /// appeler une fois le téléphone réinitialisé ou la clé retirée.
+    pub(crate) fn oublier(&self, personne: &Name, gardees: &[CleAdmin]) {
+        let gardees: Vec<String> = gardees.iter().map(CleAdmin::empreinte).collect();
+        let mut c = self.codes();
+        c.oublis += 1;
+        c.acceptes
+            .retain(|(p, cle), _| p != personne || gardees.contains(cle));
     }
 }
 
@@ -124,10 +148,12 @@ pub(crate) fn origine(id: &Identity, details: Option<Value>) -> Option<Value> {
 fn exige(method: &Method, segs: &[&str]) -> Option<u64> {
     match (method, segs) {
         (&Method::GET, _)
-        // Preuves à part : 2 parts, une invitation, ou le code lui-même.
+        // Preuves à part : 2 parts, une invitation, ou un code du téléphone.
         | (_, ["unlock" | "acces"] | ["mfa", "enrolement" | "confirmation"])
+        | (_, ["debug", .., "cle"])
         // Ne changent rien.
         | (_, ["images", "check" | "sbom"]) => None,
+        // Donner une adresse à la carte demande plus : voir `noeud::card`.
         (_, ["noeuds", "carte"]) => Some(SESSION),
         (_, ["rekey" | "mfa" | "noeuds" | "rejoindre", ..]) => Some(GRAVE),
         (_, ["objects", kind, ..]) if Kind::parse(kind).is_some_and(grave) => Some(GRAVE),
@@ -140,7 +166,27 @@ fn grave(kind: Kind) -> bool {
 }
 
 /// Contrôle une demande avant de la servir. Sans effet sur la machine même.
-pub(crate) fn garde(
+/// Un refus s'inscrit : une clé volée sans le téléphone laisse des traces.
+pub(crate) async fn garde(
+    ctx: &ApiContext,
+    id: &Identity,
+    method: &Method,
+    segs: &[&str],
+) -> Result<(), Response<Body>> {
+    let r = controle(ctx, id, method, segs);
+    if r.is_err() {
+        inscrire(ctx, id, &format!("{method} /v1/{}", segs.join("/"))).await;
+    }
+    r
+}
+
+async fn inscrire(ctx: &ApiContext, id: &Identity, demande: &str) {
+    let demande: String = demande.chars().take(200).collect();
+    let details = json!({ "demande": demande });
+    crate::debug::refused(ctx, id, "distance", "plateforme", details).await;
+}
+
+fn controle(
     ctx: &ApiContext,
     id: &Identity,
     method: &Method,
@@ -176,16 +222,28 @@ pub(crate) fn garde(
 }
 
 /// Contrôle de plus, une fois l'objet lu : personnes et droits.
-pub(crate) fn garde_objet(
+pub(crate) async fn garde_objet(
     ctx: &ApiContext,
     id: &Identity,
     kind: Kind,
 ) -> Result<(), Response<Body>> {
-    if grave(kind) {
-        code_recent(ctx, id, GRAVE)
-    } else {
-        Ok(())
+    if !grave(kind) {
+        return Ok(());
     }
+    garde_grave(ctx, id, &format!("apply {}", kind.as_str())).await
+}
+
+/// Exige un code tout récent, quand seule la demande lue dit qu'il en faut un.
+pub(crate) async fn garde_grave(
+    ctx: &ApiContext,
+    id: &Identity,
+    demande: &str,
+) -> Result<(), Response<Body>> {
+    let r = code_recent(ctx, id, GRAVE);
+    if r.is_err() {
+        inscrire(ctx, id, demande).await;
+    }
+    r
 }
 
 fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response<Body>> {
@@ -227,6 +285,7 @@ pub(crate) async fn ouvrir(
     };
     let t = format!("{}/{}/{person}", Kind::Personne.as_str(), platform());
     let code = body["code"].as_str().unwrap_or("");
+    let oublis = ctx.acces.oublis();
     if let Err(e) = ctx.mfa.verify(person, code).await {
         note(ctx, id, "acces", &t, Outcome::Refus).await;
         return match e {
@@ -244,6 +303,13 @@ pub(crate) async fn ouvrir(
     if let Err(e) = commit(ctx, id, "acces", &t, Outcome::Ok, None).await {
         return unavailable(&e);
     }
-    ctx.acces.ouvrir(person, &d.cle);
+    if !ctx.acces.ouvrir(person, &d.cle, oublis) {
+        return coded(
+            StatusCode::CONFLICT,
+            "R1600",
+            "un second facteur ou une clé vient de changer : ce code ne compte pas",
+            Some("recommencez avec le code suivant"),
+        );
+    }
     json_body(StatusCode::OK, json!({ "valable_s": SESSION }))
 }

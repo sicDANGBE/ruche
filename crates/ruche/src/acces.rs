@@ -79,23 +79,21 @@ struct Carte {
     conteneurs: bool,
 }
 
-fn cartes() -> Vec<Carte> {
+/// Cartes de la machine ; `None` si le système ne les donne pas.
+fn cartes() -> Option<Vec<Carte>> {
     let ip = |a: Option<nix::sys::socket::SockaddrStorage>| -> Option<IpAddr> {
         let a = a?;
         let v4 = a.as_sockaddr_in().map(|a| a.ip().into());
         v4.or_else(|| a.as_sockaddr_in6().map(|a| a.ip().into()))
     };
-    nix::ifaddrs::getifaddrs()
-        .into_iter()
-        .flatten()
-        .filter_map(|i| {
-            Some(Carte {
-                ip: ip(i.address)?,
-                masque: ip(i.netmask),
-                conteneurs: crate::cluster::carte::pont(&i.interface_name),
-            })
+    let toutes = nix::ifaddrs::getifaddrs().ok()?.filter_map(|i| {
+        Some(Carte {
+            ip: ip(i.address)?,
+            masque: ip(i.netmask),
+            conteneurs: crate::cluster::carte::pont(&i.interface_name),
         })
-        .collect()
+    });
+    Some(toutes.collect())
 }
 
 /// Adresses où écouter.
@@ -307,7 +305,9 @@ impl Port {
             return;
         };
         let _ = garder_en_vie(&tcp.tcp);
-        let Ok(double) = rustix::io::dup(&tcp.tcp).map(std::net::TcpStream::from) else {
+        let Ok(double) =
+            rustix::io::fcntl_dupfd_cloexec(&tcp.tcp, 0).map(std::net::TcpStream::from)
+        else {
             return;
         };
         let poignee = TlsAcceptor::from(self.tls.clone()).accept(tcp);
@@ -397,18 +397,28 @@ pub async fn ecouter(
     let mut port: Option<Arc<Port>> = None;
     let mut ecoutes = Ecoutes::default();
     let mut dits: HashSet<SocketAddr> = HashSet::new();
+    let mut connues: Vec<Carte> = vec![];
     loop {
         let declarees = cles(&ctx.state.read());
         if let Some(p) = &port {
             couper(&p.ouvertes, &declarees);
         }
-        let cartes = if declarees.is_empty() {
-            vec![]
-        } else {
-            cartes()
-        };
+        if !declarees.is_empty()
+            && let Some(c) = cartes()
+        {
+            connues = c;
+        }
+        let mut cartes = connues.clone();
+        // Choisir une adresse à la main, c'est se fier à son réseau.
+        if let EcouteAdmin::Fixe(a) = reglage {
+            for c in cartes.iter_mut().filter(|c| c.ip == a.ip()) {
+                c.conteneurs = false;
+            }
+        }
         let voulues = match reglage {
             _ if declarees.is_empty() => HashSet::new(),
+            // Sans la liste des cartes, impossible de reconnaître un conteneur.
+            _ if cartes.is_empty() => HashSet::new(),
             EcouteAdmin::Fixe(a) => HashSet::from([a]),
             EcouteAdmin::Privees(p) => adresses(&cartes, p),
             EcouteAdmin::Non => return,

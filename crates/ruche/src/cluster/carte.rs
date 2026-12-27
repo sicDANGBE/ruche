@@ -1,5 +1,7 @@
 //! Adresses où cette machine est sans doute joignable, pour sa carte.
 
+use std::path::Path;
+
 use ruche_state::Store;
 
 /// Adresses devinées : les noms de ses
@@ -16,10 +18,27 @@ pub fn devinees(store: &Store, locales: &[std::net::Ipv4Addr], port: u16) -> Vec
 
 /// Vrai pour une carte réseau de conteneurs ou de machines virtuelles.
 pub fn pont(carte: &str) -> bool {
-    const PONTS: [&str; 9] = [
-        "rb-", "rv-", "docker", "br-", "veth", "virbr", "cni", "flannel", "lxc",
+    const PONTS: [&str; 18] = [
+        "rb-", "rv-", "docker", "br-", "veth", "virbr", "cni", "flannel", "lxc", "lxdbr", "podman",
+        "nerdctl", "incus", "kube", "cbr", "cali", "cilium", "vnet",
     ];
+    let net = Path::new("/sys/class/net");
     PONTS.iter().any(|p| carte.starts_with(p))
+        || (net.join(carte).join("bridge").exists() && !materielle(net, carte, 4))
+}
+
+/// Vrai si la carte, ou une de celles sur lesquelles elle repose, est un vrai
+/// matériel : le pont d'un réseau local en a un, celui de conteneurs non.
+fn materielle(net: &Path, carte: &str, profondeur: u8) -> bool {
+    let d = net.join(carte);
+    if d.join("device").exists() {
+        return true;
+    }
+    let dessous = std::fs::read_dir(&d).into_iter().flatten().flatten();
+    profondeur > 0
+        && dessous
+            .filter_map(|e| Some(e.file_name().to_str()?.strip_prefix("lower_")?.to_owned()))
+            .any(|c| materielle(net, &c, profondeur - 1))
 }
 
 /// Adresses IPv4 des cartes réseau, sans celles des conteneurs.

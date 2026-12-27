@@ -25,6 +25,14 @@ pub fn privee(ip: IpAddr) -> bool {
     }
 }
 
+/// Ruche donne les ports 30010 à 30299 aux portes `tls`.
+fn libre(port: u16) -> Result<(), String> {
+    match port {
+        30_010..=30_299 => Err("les ports 30010 à 30299 sont réservés aux portes `tls`".into()),
+        _ => Ok(()),
+    }
+}
+
 impl FromStr for EcouteAdmin {
     type Err = String;
 
@@ -35,11 +43,12 @@ impl FromStr for EcouteAdmin {
         if let Ok(p) = s.parse::<u16>()
             && p != 0
         {
-            return Ok(EcouteAdmin::Privees(p));
+            return libre(p).map(|()| EcouteAdmin::Privees(p));
         }
         let a: SocketAddr = s
             .parse()
             .map_err(|_| "attendu : un port, `adresse:port` ou `non`".to_owned())?;
+        libre(a.port())?;
         if privee(a.ip()) || a.ip().is_loopback() {
             Ok(EcouteAdmin::Fixe(a))
         } else {
@@ -77,6 +86,8 @@ mod tests {
             "[::ffff:8.8.8.8]:1",
             "0",
             "70000",
+            "30050",
+            "10.0.0.1:30299",
             "",
         ] {
             assert!(p(s).is_err(), "{s}");
