@@ -3,6 +3,8 @@
 # 1. une demande de fusion change le numéro dans Cargo.toml et, dans CHANGELOG.md,
 #    remplace « Non publié » par ce numéro et la date (règle des numéros : même fichier) ;
 # 2. une fois fusionnée : git tag v0.3.0 && git push origin v0.3.0
+# 3. romeo la signe sur son poste : scripts/signer.sh 0.3.0. Avant, c'est une
+#    préversion, que ni `ruche update` ni la commande d'installation ne prennent.
 #
 # Sur une demande de fusion, compile et essaie l'installation sans rien publier.
 name: release
@@ -81,5 +83,5 @@ jobs:
             gh api "repos/$GH_REPO/contents/$f?ref=$GITHUB_REF_NAME" -H "Accept: application/vnd.github.raw" > "${f##*/}"
           done
           sh notes.sh "${GITHUB_REF_NAME#v}" > notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Ruche $GITHUB_REF_NAME" --notes-file notes.md \
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "Ruche $GITHUB_REF_NAME" --notes-file notes.md \
             ruche-x86_64 ruche-aarch64 SHA256SUMS install.sh

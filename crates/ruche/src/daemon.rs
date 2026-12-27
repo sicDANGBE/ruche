@@ -338,7 +338,9 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             let own = nix::unistd::geteuid().as_raw();
             let state = state.clone();
             Arc::new(move |uid, _gid| {
-                crate::people::identity(&state.read(), uid, own, state.sert())
+                // Avant la lecture : `sert` lit aussi l'état.
+                let sert = state.sert();
+                crate::people::identity(&state.read(), uid, own, sert)
             })
         },
         validate: Arc::new(crate::routes::check),

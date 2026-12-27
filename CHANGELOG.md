@@ -24,6 +24,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ## [Non publié]
 
+## [0.4.0] - 2026-12-27
+
 ### Ajouté
 
 - Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
@@ -34,6 +36,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
   `ruche update --verifier` dit s'il y en a une. Cette version-ci s'installe encore avec la
   commande d'installation ; les suivantes se prendront avec `ruche update`.
+  Elle refuse une version qui n'est pas signée par la clé de Ruche.
   [Guide](docs/guide-installation.md#mettre-à-jour).
 - **Ruche survit à ses plantages** : il se relance seul et revient déverrouillé, donc les
   sites aussi. `ruche unlock` ne sert plus qu'après un redémarrage de la machine ou un
@@ -106,8 +109,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Cette mise à jour demande encore 2 parts ; les suivantes, non.
-- Pour revenir à une version plus ancienne, lancez son `ruche install`. Remplacer le seul
-  binaire ne suffit pas : Ruche refuserait de démarrer.
+- **Pour revenir à la 0.3.0, lancez d'abord `sudo systemctl stop ruche`**, puis son
+  `ruche install`, puis `sudo ruche unlock`. Sans cet arrêt, systemd plante et il faut éteindre la
+  machine. Remplacer le seul binaire ne suffit pas : Ruche refuserait de démarrer.
 - **Machines déjà reliées en 0.3.0** : mettez-les à jour une par une. Celles sans service prennent
   alors les réglages du maître ; déverrouillez-les ensuite avec **ses** parts. Une machine qui a déjà
   ses services les garde, sans copie.
@@ -219,7 +223,8 @@ Première version publiée, pour x86_64 et ARM 64 bits, sur une seule machine.
 - **Débogage** : `ruche debug` ouvre des outils à côté d'un service, sans y toucher.
 - **Depuis Kubernetes** : un guide et un inventaire pour recréer ses services.
 
-[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...main
+[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.4.0...main
+[0.4.0]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sicDANGBE/ruche/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sicDANGBE/ruche/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sicDANGBE/ruche/releases/tag/v0.1.0
