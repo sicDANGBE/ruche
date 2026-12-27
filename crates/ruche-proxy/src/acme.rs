@@ -20,7 +20,7 @@ use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType,
     HttpClient, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
-use rcgen::{CertificateParams, CustomExtension, KeyPair};
+use rcgen::{CertificateParams, CustomExtension, DistinguishedName, KeyPair};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
@@ -303,10 +303,8 @@ impl CertStore {
         self.set_challenge(host, None);
         result?;
         let key = KeyPair::generate().map_err(proto)?;
-        let csr = CertificateParams::new(vec![host.to_string()])
-            .and_then(|p| p.serialize_request(&key))
-            .map_err(proto)?;
-        order.finalize_csr(csr.der()).await.map_err(proto)?;
+        let csr = csr_der(host, &key)?;
+        order.finalize_csr(&csr).await.map_err(proto)?;
         let chain_pem = order.poll_certificate(&retry()).await.map_err(proto)?;
         self.import(host, &chain_pem, key.serialize_der())
     }
@@ -389,6 +387,15 @@ fn retry() -> RetryPolicy {
         .initial_delay(Duration::from_millis(250))
         .backoff(1.5)
         .timeout(Duration::from_secs(90))
+}
+
+/// Demande de certificat (CSR, DER) pour `host`. Sujet vide : rcgen y met
+/// sinon « rcgen self signed cert », que Let's Encrypt prend pour un domaine.
+fn csr_der(host: &str, key: &KeyPair) -> Result<Vec<u8>, AcmeError> {
+    let mut params = CertificateParams::new(vec![host.to_string()]).map_err(proto)?;
+    params.distinguished_name = DistinguishedName::new();
+    let csr = params.serialize_request(key).map_err(proto)?;
+    Ok(csr.der().to_vec())
 }
 
 /// Certificat de défi TLS-ALPN-01 (RFC 8737) : auto-signé, nom du domaine,
@@ -521,5 +528,29 @@ impl HttpClient for AcmeHttp {
                 .map(BytesResponse::from)
                 .map_err(|e| instant_acme::Error::Other(Box::new(e)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Let's Encrypt compte le nom commun (CN) du sujet parmi les noms demandés
+    /// et refuse la demande s'il n'est pas dans la commande. Pebble l'ignore :
+    /// les essais contre Pebble ne voient pas cette erreur.
+    #[test]
+    fn csr_names_only_the_host() {
+        let key = KeyPair::generate().unwrap();
+        let csr = csr_der("a.test", &key).unwrap();
+        let (body, _) = der_tlv(&csr, 0x30).unwrap();
+        let (info, _) = der_tlv(body, 0x30).unwrap();
+        let (_version, rest) = der_tlv(info, 0x02).unwrap();
+        let (subject, _) = der_tlv(rest, 0x30).unwrap();
+        assert!(
+            subject.is_empty(),
+            "sujet non vide : {}",
+            String::from_utf8_lossy(subject)
+        );
+        assert!(csr.windows(6).any(|w| w == b"a.test"), "domaine absent");
     }
 }
