@@ -411,6 +411,7 @@ async fn locked_secrets_wait_not_fail() {
             .contains("ruche verrouillé"),
         "{st:?}"
     );
+    assert!(!st["equipe/app"].problem, "une attente, pas un échec");
     assert_eq!(f.running().len(), 1, "les autres services démarrent");
     *v.0.lock().unwrap() = Some(BTreeMap::from([("db".to_string(), "s3cret".to_string())]));
     r.tick(&specs, s(1)).await;

@@ -11,11 +11,13 @@ mod load;
 mod logs;
 mod master;
 mod mfa;
+mod rendu;
 mod secret;
 mod status;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
@@ -33,6 +35,7 @@ pub use debug::{DebugAction, DebugArgs, DebugCommand};
 pub use install::{InstallArgs, Taille, UninstallArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
+pub use rendu::Couleur;
 
 /// Socket de l'API locale par défaut.
 pub const DEFAULT_SOCKET: &str = "/run/ruche/api.sock";
@@ -190,6 +193,8 @@ pub enum Commande {
   ruche logs                                 ce que fait Ruche
   ruche logs -f --niveau detail              tout, en continu (Ctrl-C pour finir)
   ruche logs --niveau erreur                 seulement les erreurs
+  ruche logs --depuis 2h                     ce qui s'est passé depuis 2 heures
+  ruche logs --couleur toujours | less -R    page par page, en couleur
   ruche logs web -n maison/site              les 100 dernières lignes
   ruche logs web -n maison/site -f           suit le journal
   ruche logs web -n maison/site -p           l'instance d'avant : pourquoi s'est-elle arrêtée ?
@@ -197,7 +202,10 @@ pub enum Commande {
 
 Niveaux : `avertissement` montre aussi les erreurs, `info` (par défaut) montre
 en plus ce que fait Ruche, `detail` chaque appel à l'API et chaque étape. Un
-service écrit dans son propre format : son journal n'a pas de niveaux.")]
+service écrit dans son propre format : son journal n'a pas de niveaux.
+
+Sur un terminal, les messages identiques qui se suivent sont regroupés. Dans un
+tube ou un fichier, chaque message garde sa ligne, sans couleur.")]
     Logs(LogsArgs),
     /// Relance un service : une instance neuve remplace l'actuelle.
     ///
@@ -367,6 +375,16 @@ fn levels() -> impl TypedValueParser<Value = Level> {
         .map(|s| Level::parse(&s).expect("valeur vérifiée"))
 }
 
+/// Durée écoulée : `30s`, `15m`, `2h` ou `7j`.
+fn age(s: &str) -> Result<Duration, String> {
+    let days = s
+        .strip_suffix(['j', 'd'])
+        .and_then(|n| n.parse::<u64>().ok());
+    days.and_then(|n| n.checked_mul(86_400).map(Duration::from_secs))
+        .or_else(|| ruche_config::parse_duration(s))
+        .ok_or_else(|| "attendu `30m`, `2h` ou `7j`".into())
+}
+
 /// Arguments de `ruche logs`.
 #[derive(Debug, clap::Args)]
 pub struct LogsArgs {
@@ -388,15 +406,30 @@ pub struct LogsArgs {
     /// Continue à afficher les nouvelles lignes, même si l'instance est remplacée (ou `--follow`).
     #[arg(short = 'f', long, alias = "follow")]
     pub suivre: bool,
-    /// Nombre de dernières lignes (10000 au plus ; ou `--tail`).
+    /// Nombre de dernières lignes : 100 sans autre demande, 10000 au plus (ou `--tail`).
+    #[arg(short = 'l', long, alias = "tail", value_name = "N")]
+    pub lignes: Option<u32>,
+    /// Journal de Ruche : seulement ce qui date d'au plus cette durée, par
+    /// exemple `30m`, `2h` ou `7j` (ou `--since`).
     #[arg(
-        short = 'l',
         long,
-        alias = "tail",
-        value_name = "N",
-        default_value_t = 100
+        alias = "since",
+        value_name = "DURÉE",
+        value_parser = age,
+        conflicts_with = "service"
     )]
-    pub lignes: u32,
+    pub depuis: Option<Duration>,
+    /// Mise en forme et couleurs : `toujours` les garde dans un tube, par
+    /// exemple vers `less -R` (ou `--color`). La variable `NO_COLOR` retire les couleurs.
+    #[arg(
+        long,
+        alias = "color",
+        value_name = "QUAND",
+        value_enum,
+        default_value_t = Couleur::Auto,
+        hide_possible_values = false
+    )]
+    pub couleur: Couleur,
     /// Journal de la dernière instance retirée, par exemple après un arrêt
     /// brutal. Montré d'office si aucune instance n'est présente (ou `--previous`).
     #[arg(

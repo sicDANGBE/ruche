@@ -12,6 +12,7 @@ ruche-journal.workspace = true
 ruche-config.workspace = true
 ruche-api.workspace = true
 ruche-audit.workspace = true
+jiff.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 tokio = { workspace = true, features = ["signal", "process"] }
