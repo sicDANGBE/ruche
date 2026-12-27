@@ -879,15 +879,18 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
                 Err(d) => refused.push(*d),
             }
         }
-        Object::Service(s) => match ctx.images.admit(s).await {
-            Ok(a) => {
-                exceptions = a.exceptions;
-                warnings.extend(a.warnings);
-                warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
-                warnings.extend(crate::services::overpromised(ctx, s));
+        Object::Service(s) => {
+            let chain = ctx.state.read().chain(&s.namespace);
+            match ctx.images.admit(s, &chain).await {
+                Ok(a) => {
+                    exceptions = a.exceptions;
+                    warnings.extend(a.warnings);
+                    warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
+                    warnings.extend(crate::services::overpromised(ctx, s));
+                }
+                Err(d) => refused = d,
             }
-            Err(d) => refused = d,
-        },
+        }
         Object::Secret(s) => {
             if let Some(Object::Secret(old)) = stored(ctx, &key) {
                 warnings.extend(crate::secret::keep_value(s, old));

@@ -41,8 +41,13 @@ pub trait Images: Send + Sync {
     ) -> BoxFuture<'a, Result<Hardened, Box<Diagnostic>>>;
 
     /// Un service peut-il entrer dans son namespace avec cette image ? Posée
-    /// à l'`apply` seulement : un service admis redémarre toujours.
-    fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>>;
+    /// à l'`apply` seulement : un service admis redémarre toujours. `chain` :
+    /// ses namespaces déclarés, depuis le niveau 2.
+    fn admit<'a>(
+        &'a self,
+        s: &'a ServiceSpec,
+        chain: &'a [NamespaceSpec],
+    ) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>>;
 
     /// Services en place que `n`, devenu plus strict, n'admettrait plus.
     fn review<'a>(&'a self, n: &'a NamespaceSpec) -> BoxFuture<'a, Vec<Diagnostic>>;
@@ -114,7 +119,11 @@ impl Images for NoImages {
         Box::pin(async move { Err(Box::new(Diagnostic::error(e.code(), e.to_string()))) })
     }
 
-    fn admit<'a>(&'a self, _: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
+    fn admit<'a>(
+        &'a self,
+        _: &'a ServiceSpec,
+        _: &'a [NamespaceSpec],
+    ) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
         Box::pin(async { Ok(Admitted::default()) })
     }
 
