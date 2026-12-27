@@ -101,8 +101,9 @@ gardés dans `sante.json`, dans le dossier de données : `doctor` sait ainsi les
 ## Essayer le disque
 
 `sudo ruche test disque` écrit et relit 64 Mio, puis relit les images et le journal d'audit, en
-moins d'une minute. `--complet` relit chaque octet du disque de Ruche pour trouver les secteurs
-morts avant qu'une base n'en ait besoin ; il laisse passer les services et s'arrête par Ctrl-C.
+moins d'une minute. `--complet` relit aussi tout ce qui a été écrit sur le disque de Ruche, pour
+trouver les secteurs morts avant qu'une base n'en ait besoin ; il laisse passer les services et
+s'arrête par Ctrl-C.
 
 L'essai est refusé si `doctor` voit déjà le disque en panne, car le relire peut l'achever :
 copiez d'abord. Il ne prouve pas que le contenu de vos bases est juste : elles ont leurs outils.

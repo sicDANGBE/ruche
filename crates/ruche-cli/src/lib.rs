@@ -472,7 +472,7 @@ pub enum TestAction {
     /// Ne dit rien du contenu de vos bases : elles ont leurs propres outils.
     #[command(after_help = "Exemples :
   sudo ruche test disque             essai court
-  sudo ruche test disque --complet   relit aussi chaque octet, en laissant passer les services")]
+  sudo ruche test disque --complet   relit aussi tout le disque, en laissant passer les services")]
     Disque {
         /// Relit tout le disque de Ruche, pour trouver les secteurs morts. Peut durer des heures ; Ctrl-C l'arrête sans risque.
         #[arg(long)]

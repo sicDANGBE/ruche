@@ -374,11 +374,31 @@ def repond():
     return subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0
 
 
+def essais():
+    """Les essais réels passent sur une machine saine, et ne laissent rien."""
+    def codes(cmd):
+        debut = time.time()
+        r = subprocess.run(["ruche", "test", *cmd, "--json"], capture_output=True, text=True, check=False)
+        print(f"-- ruche test {' '.join(cmd)} : {time.time() - debut:.1f} s\n{r.stdout}{r.stderr}")
+        return {c["code"] for c in json.loads(r.stdout)["constats"]}
+
+    # Un disque de machine virtuelle partagée peut être lent.
+    assert codes(["disque"]) <= {"W1623"}
+    # essai.test n'a pas d'adresse, et Let's Encrypt est détourné ci-dessous.
+    assert codes(["reseau"]) == {"R1626", "W1624"}
+    assert not [n for n in os.listdir("/sys/class/net") if n.startswith("rt-")]
+    assert os.listdir("/run/ruche-essai") == ["verrou"]
+    # Un tour des contrôles réguliers du démon.
+    tour = json.loads(sh("ruche __sante ronde-smart /var/lib/ruche"))
+    assert not [c for c, _ in tour["constats"] if c.startswith("R")], tour
+
+
 def diagnostic(parts):
     """Chaque panne est nommée, et une machine saine n'en a aucune."""
     avant = pid()
     print("-- saine")
     doctor()
+    essais()
     print("-- démon figé")
     fige = demon()
     sh(f"kill -STOP {fige}")
