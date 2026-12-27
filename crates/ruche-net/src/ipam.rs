@@ -77,6 +77,14 @@ impl Ipam {
             .map(|p| net_of(ns, p.octet))
     }
 
+    /// Ponts de tous les projets connus.
+    pub fn bridges(&self) -> Vec<String> {
+        let names = self.projects.keys();
+        names
+            .filter_map(|k| Some(bridge_name(&k.parse().ok()?)))
+            .collect()
+    }
+
     /// Libère le sous-réseau d'un projet supprimé.
     pub fn release_project(&mut self, ns: &NamespacePath) {
         self.projects.remove(&ns.to_string());
@@ -98,6 +106,13 @@ impl Ipam {
             .ok_or_else(|| NetError::Exhausted(format!("adresse dans {}/24", net.subnet)))?;
         p.instances.insert(id.to_string(), o);
         Ok(Ipv4Addr::new(10, 88, p.octet, o))
+    }
+
+    /// Libère, dans tous les projets, les adresses dont l'identifiant convient.
+    pub fn release_where(&mut self, f: impl Fn(&str) -> bool) {
+        for p in self.projects.values_mut() {
+            p.instances.retain(|id, _| !f(id));
+        }
     }
 
     /// Libère l'adresse d'une instance.

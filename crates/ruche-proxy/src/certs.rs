@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 
 use ruche_config::TlsVersion;
 use rustls::crypto::CryptoProvider;
+use rustls::pki_types::CertificateDer;
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion};
@@ -102,6 +103,25 @@ impl ResolvesServerCert for SniResolver {
             None => self.certs.server_cert(&sni?),
         }
     }
+}
+
+/// Client TLS : autorités du système, plus `extra`.
+pub fn client_tls(extra: &[CertificateDer<'static>]) -> Result<rustls::ClientConfig, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(c);
+    }
+    for c in extra {
+        roots.add(c.clone()).map_err(|e| e.to_string())?;
+    }
+    if roots.is_empty() {
+        return Err("aucune autorité de certification système : installez ca-certificates".into());
+    }
+    Ok(rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 /// Fournisseur cryptographique `ring`.

@@ -227,3 +227,234 @@ fn init_unlock_apply_restart() {
             .success()
     );
 }
+
+/// Client lancé dans un vrai terminal.
+struct Tty {
+    child: Child,
+    master: std::fs::File,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl Tty {
+    fn run(socket: &Path, command: &str) -> Tty {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, vec![]).unwrap();
+        let side = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(name.to_str().unwrap())
+            .unwrap();
+        let child = bin()
+            .arg("--socket")
+            .arg(socket)
+            .arg(command)
+            .stdin(side.try_clone().unwrap())
+            .stdout(side.try_clone().unwrap())
+            .stderr(side)
+            .spawn()
+            .unwrap();
+        let master = std::fs::File::from(master);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut from, to) = (master.try_clone().unwrap(), seen.clone());
+        std::thread::spawn(move || {
+            let mut b = [0u8; 4096];
+            while let Ok(n) = std::io::Read::read(&mut from, &mut b) {
+                if n == 0 {
+                    break;
+                }
+                to.lock().unwrap().extend_from_slice(&b[..n]);
+            }
+        });
+        Tty {
+            child,
+            master,
+            seen,
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.seen.lock().unwrap()).into_owned()
+    }
+
+    /// Attend la `n`-ième apparition de `what`.
+    fn wait(&self, what: &str, n: usize) -> String {
+        let start = Instant::now();
+        loop {
+            let t = self.text();
+            if t.matches(what).count() >= n {
+                return t;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "« {what} » :\n{t}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn send(&mut self, lines: &[&str]) {
+        let text = format!("{}\n", lines.join("\n"));
+        self.master.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn end(mut self) -> (bool, String) {
+        let ok = self.child.wait().unwrap().success();
+        std::thread::sleep(Duration::from_millis(100));
+        (ok, self.text())
+    }
+}
+
+fn parts(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("part ")?.split_once(" : "))
+        .map(|(_, p)| p.trim().to_owned())
+        .filter(|p| p.starts_with("RUCHE1-"))
+        .collect()
+}
+
+#[test]
+fn rekey_in_a_terminal_hides_what_is_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let old = init(&data);
+    let d = Daemon::start(&data);
+
+    // Les 2 parts collées d'un coup.
+    let mut t = Tty::run(&d.socket, "unlock");
+    t.wait("part 1 sur 2", 1);
+    t.send(&[&old[0], &old[1]]);
+    let (ok, text) = t.end();
+    assert!(ok, "{text}");
+    assert!(text.contains("déverrouillé"));
+    assert!(!text.contains("RUCHE1-"), "part affichée :\n{text}");
+
+    let mut t = Tty::run(&d.socket, "rekey");
+    t.wait("part 1 sur 2", 1);
+    t.send(&[&old[1]]);
+    t.wait("part 2 sur 2", 1);
+    t.send(&[&old[2]]);
+    let shown = t.wait("Ctrl-C pour renoncer", 1);
+    let new = parts(&shown);
+    assert_eq!(new.len(), 3, "{shown}");
+    assert!(shown.contains("\x1b[?1049h"), "second écran");
+    t.send(&[""]);
+    // D'abord les anciennes, par erreur : on peut recommencer.
+    t.wait("part 1 sur 2", 2);
+    t.send(&[&old[0], &old[1]]);
+    t.wait("ne sont pas les nouvelles", 1);
+    t.wait("part 1 sur 2", 3);
+    t.send(&[&new[0], &new[2]]);
+    let (ok, text) = t.end();
+    assert!(ok, "{text}");
+    assert!(text.contains("clé maître changée"), "{text}");
+    assert!(!old.iter().any(|p| text.contains(p.as_str())), "{text}");
+    let (_, after) = text
+        .split_once("\x1b[?1049l")
+        .expect("premier écran rétabli");
+    assert!(!after.contains("RUCHE1-"), "{after}");
+
+    let out = ruche(&d.socket).args(["audit", "list"]).assert().success();
+    let audit = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    for action in ["rekey-demande", "rekey  "] {
+        assert!(audit.contains(action), "{audit}");
+    }
+    assert!(audit.contains("refus"), "{audit}");
+    assert!(d.stop().success());
+
+    let d = Daemon::start(&data);
+    assert!(!unlock(&d.socket, &[&old[0], &old[1]]).status.success());
+    assert!(unlock(&d.socket, &[&new[1], &new[2]]).status.success());
+}
+
+/// Lance `rekey` par un tube jusqu'aux nouvelles parts affichées.
+fn rekey_to_confirmation(socket: &Path, old: &[String]) -> (Child, Vec<String>) {
+    use std::io::BufRead;
+    let mut c = bin()
+        .arg("--socket")
+        .arg(socket)
+        .arg("rekey")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let text = format!("{}\n{}\n", old[0], old[1]);
+    c.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    let mut out = std::io::BufReader::new(c.stdout.as_mut().unwrap());
+    let mut new = Vec::new();
+    while new.len() < 3 {
+        let mut l = String::new();
+        assert!(out.read_line(&mut l).unwrap() > 0, "parts non affichées");
+        new.extend(parts(&l));
+    }
+    (c, new)
+}
+
+/// Démon tué à des instants différents du changement : un seul des deux jeux
+/// de parts ouvre, et le contenu reste utilisable.
+#[test]
+fn rekey_survives_a_crash_at_any_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut shares = init(&data);
+    let objs = dir.path().join("objs");
+    std::fs::create_dir(&objs).unwrap();
+    std::fs::write(objs.join("a-ns.toml"), NS).unwrap();
+    std::fs::write(objs.join("b-secret.toml"), SECRET).unwrap();
+    let d = Daemon::start(&data);
+    assert!(
+        unlock(&d.socket, &[&shares[0], &shares[1]])
+            .status
+            .success()
+    );
+    let apply = ["apply", "-f"];
+    ruche(&d.socket).args(apply).arg(&objs).assert().success();
+    drop(d);
+
+    let mut changed = 0;
+    const DELAYS_MS: [u64; 8] = [0, 2, 4, 7, 11, 16, 25, 60];
+    for ms in DELAYS_MS {
+        let mut d = Daemon::start(&data);
+        assert!(
+            unlock(&d.socket, &[&shares[0], &shares[1]])
+                .status
+                .success()
+        );
+        let (mut client, new) = rekey_to_confirmation(&d.socket, &shares);
+        let text = format!("{}\n{}\n", new[0], new[2]);
+        client
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(ms));
+        d.child.kill().unwrap();
+        d.child.wait().unwrap();
+        client.wait().unwrap();
+
+        let d = Daemon::start(&data);
+        let old_opens = unlock(&d.socket, &[&shares[1], &shares[2]])
+            .status
+            .success();
+        let new_opens = unlock(&d.socket, &[&new[0], &new[1]]).status.success();
+        assert!(old_opens != new_opens, "{ms} ms : {old_opens} {new_opens}");
+        ruche(&d.socket)
+            .args(["secret", "set", "pg", "-n", "maison"])
+            .write_stdin("autre valeur")
+            .assert()
+            .success();
+        if new_opens {
+            changed += 1;
+            shares = new;
+        }
+    }
+    eprintln!("{changed} changements aboutis sur {}", DELAYS_MS.len());
+}

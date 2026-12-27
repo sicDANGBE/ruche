@@ -270,7 +270,7 @@ Mise en œuvre au jalon 1 :
 ### 8.2 Propositions à valider
 
 1. **[À VALIDER] Racine de confiance des secrets.** TPM (physique ou virtuel) si disponible. Sinon, déverrouillage manuel au démarrage par secret partagé (Shamir, 2 personnes sur 3). Jamais la clé maître en clair sur le disque.
-   - Jalon 1 proposé : Shamir 2 sur 3 (`vsss-rs`, Apache-2.0 OR MIT) livré en premier ; `ruche init` affiche trois parts une seule fois, `ruche unlock` en demande deux. TPM via `tss-esapi` (Apache-2.0) en tâche optionnelle, car il dépend de la bibliothèque C `tpm2-tss` (BSD-2-Clause, permissive mais difficile à lier statiquement avec musl).
+   - Jalon 1 proposé : Shamir 2 sur 3 (`vsss-rs`, Apache-2.0 OR MIT) livré en premier ; `ruche init` affiche trois parts une seule fois, `ruche unlock` en demande deux, `ruche rekey` remplace la clé et ses parts. TPM via `tss-esapi` (Apache-2.0) en tâche optionnelle, car il dépend de la bibliothèque C `tpm2-tss` (BSD-2-Clause, permissive mais difficile à lier statiquement avec musl).
    - Tant que Ruche est verrouillé, il démarre l'état, le proxy et les services sans secret, et met en attente ceux qui en ont besoin.
 2. **[À VALIDER] Identités.** OIDC (Keycloak) pour les humains. Certificats courts renouvelés automatiquement pour les nœuds et les services (identité de type SPIFFE : `spiffe://<cluster>/ns/<namespace>/svc/<service>`). Un compte de secours scellé et journalisé.
    - Jalon 1 proposé : autorité interne (`rcgen`), certificats de nœud et de service de 24 h renouvelés à mi-vie ; humains identifiés localement par uid via le socket ; compte de secours = groupe `ruche-admin`, chaque usage audité. OIDC repoussé au jalon multi-nœud.
@@ -345,7 +345,7 @@ Trois niveaux avec héritage : admin plateforme, admin projet, projet. Isolation
 
 - Un pont Linux par projet (`rb-<hachage>`), un sous-réseau `/24` par projet pris dans `10.88.0.0/16`, un veth par instance (`rtnetlink`, MIT).
 - **Pas de routage entre ponts** et sortie Internet **interdite par défaut**. La sortie passe par le proxy, selon les objets `envol` (§10.6), ce qui donne à la fois le contrôle « ce nœud peut sortir ou pas » et le suivi du trafic. n8n reçoit `HTTPS_PROXY`.
-- Pare-feu : règles nf_tables par pont (refus par défaut en entrée de l'hôte depuis les conteneurs, sauf DNS et proxy). **[RISQUE] [LICENCE ?]** Les crates Rust de nf_tables reposent sur `libnftnl` (C, **GPL-2.0**) ou sont elles-mêmes sous GPL (`rustables`, GPL-3.0). Proposition : écrire un petit encodeur netlink nf_tables dans `ruche-net` (une douzaine de messages) au-dessus de `netlink-packet-core` / `netlink-sys` (MIT).
+- Pare-feu : règles nf_tables par pont (refus par défaut en entrée de l'hôte depuis les conteneurs, sauf DNS et proxy ; depuis l'hôte, seul le compte du démon ouvre une connexion vers un conteneur). **[RISQUE] [LICENCE ?]** Les crates Rust de nf_tables reposent sur `libnftnl` (C, **GPL-2.0**) ou sont elles-mêmes sous GPL (`rustables`, GPL-3.0). Proposition : écrire un petit encodeur netlink nf_tables dans `ruche-net` (une douzaine de messages) au-dessus de `netlink-packet-core` / `netlink-sys` (MIT).
 
 ### 10.4 DNS
 
@@ -424,7 +424,7 @@ ports = [443]
 
 ### 10.7 ACME
 
-`instant-acme` (Apache-2.0), défi **TLS-ALPN-01** servi par le proxy sur 443 (le port 80 restant fermé par défaut) ; certificat de défi produit par `rcgen` avec l'extension `acmeIdentifier`. **Vérifié le 2026-12-19 contre Pebble** : comme Ruche termine TLS lui-même (§10.5), le résolveur rustls choisit le certificat de défi quand le client propose l'ALPN `acme-tls/1`, et l'émission aboutit. Le repli HTTP-01 n'est pas nécessaire. Clé de compte et certificats scellés avec la clé du namespace plateforme dans l'état ; le stockage ne voit jamais de clé en clair. Renouvellement à 30 jours de l'expiration ; en cas d'échec, l'ancien certificat reste servi. **Vérifié de bout en bout le 2026-12-20** (VM, sous systemd) : une `porte` appliquée déclenche la demande, Pebble valide le défi sur le port 443 de Ruche, le service répond en HTTPS avec HSTS, le port 80 reste fermé ; après `systemctl restart` et `ruche unlock`, le certificat est relu dans l'état sans nouvelle demande et le conteneur garde son pid. Échec de demande : nouvel essai après 1 min, doublé jusqu'à 6 h. Conséquence à connaître : tant que Ruche est verrouillé (après un redémarrage, avant `ruche unlock`), les certificats ne sont pas déchiffrables et HTTPS ne répond pas (le TPM, tâche conditionnelle, lèverait cette limite). **[À VALIDER]** Let's Encrypt par défaut, environnement de test (staging) pour le banc.
+`instant-acme` (Apache-2.0), défi **TLS-ALPN-01** servi par le proxy sur 443 (le port 80 restant fermé par défaut) ; certificat de défi produit par `rcgen` avec l'extension `acmeIdentifier`. **Vérifié le 2026-12-19 contre Pebble** : comme Ruche termine TLS lui-même (§10.5), le résolveur rustls choisit le certificat de défi quand le client propose l'ALPN `acme-tls/1`, et l'émission aboutit. Le repli HTTP-01 n'est pas nécessaire. Limite de Pebble : il ignore le nom commun (CN) de la demande de certificat, alors que Let's Encrypt le compte parmi les noms demandés ; la demande part donc avec un sujet vide (corrigé le 2026-12-27, test sans Pebble). Clé de compte et certificats scellés avec la clé du namespace plateforme dans l'état ; le stockage ne voit jamais de clé en clair. Renouvellement à 30 jours de l'expiration ; en cas d'échec, l'ancien certificat reste servi. **Vérifié de bout en bout le 2026-12-20** (VM, sous systemd) : une `porte` appliquée déclenche la demande, Pebble valide le défi sur le port 443 de Ruche, le service répond en HTTPS avec HSTS, le port 80 reste fermé ; après `systemctl restart` et `ruche unlock`, le certificat est relu dans l'état sans nouvelle demande et le conteneur garde son pid. Échec de demande : nouvel essai après 1 min, doublé jusqu'à 6 h. Conséquence à connaître : tant que Ruche est verrouillé (après un redémarrage, avant `ruche unlock`), les certificats ne sont pas déchiffrables et HTTPS ne répond pas (le TPM, tâche conditionnelle, lèverait cette limite). **[À VALIDER]** Let's Encrypt par défaut, environnement de test (staging) pour le banc.
 
 ---
 
@@ -437,8 +437,12 @@ ruche server                # démarre le démon (unité systemd fournie)
 ruche unlock                # fournit 2 parts sur 3
 ruche apply -f <fichier|dossier>
 ruche get|delete <type> [nom] [-n namespace]
-ruche status                # état des services et des instances
-ruche logs <service>
+ruche status                # état des services et des instances, raison d'une attente
+ruche logs [-f] [-l N] [--niveau erreur|avertissement|info|detail] [--depuis 2h]   # journal de Ruche
+ruche logs <service> -n <namespace> [-f] [-l N] [-p]   # -p : dernière instance retirée
+ruche restart <service> -n <namespace>
+ruche completion <bash|zsh|fish>
+ruche help [commande]
 ruche audit verify
 ruche join <adresse>        # hors jalon 1 : interface présente, renvoie « pas encore disponible »
 ```

@@ -6,3 +6,7 @@ name = "maison"
 namespace = "plateforme"
 registres = ["docker.io"]
 domaines = ["n8n.example.org", "www.example.org"]
+
+# Seules les images durcies entrent (docs/guide-images.md).
+[images]
+niveau = "durci"

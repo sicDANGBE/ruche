@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ruche_core::{Cpu, Memory};
-use ruche_image::ImageConfig;
+use ruche_image::{Account, ImageConfig, RootfsLayers, account};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::RuntimeError;
 
@@ -37,6 +38,12 @@ pub const MASKED_FILES: &[&str] = &[
 pub const MASKED_DIRS: &[&str] = &["/proc/acpi", "/proc/scsi", "/sys/firmware"];
 /// Chemins remontés en lecture seule.
 pub const READONLY_PATHS: &[&str] = &["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys"];
+
+/// Dossier des secrets montés en fichiers (tmpfs en lecture seule).
+pub const SECRETS_DIR: &str = "/run/secrets";
+
+/// Pour une image qui n'en donne pas.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 const FIRST_UID: u32 = 100_000;
 const RANGE_LEN: u32 = 65_536;
@@ -82,6 +89,9 @@ pub struct BindMount {
     pub target: String,
     /// Lecture seule.
     pub readonly: bool,
+    /// Rien ne s'y exécute.
+    #[serde(default)]
+    pub noexec: bool,
 }
 
 /// tmpfs borné.
@@ -104,6 +114,8 @@ pub struct ContainerConfig<'a> {
     pub image: &'a ImageConfig,
     /// Environnement du service (secrets déjà résolus), prioritaire sur l'image.
     pub env: Vec<(String, String)>,
+    /// Secrets à monter en fichiers : (chemin sous [`SECRETS_DIR`], valeur).
+    pub files: Vec<(String, String)>,
     /// CPU.
     pub cpu: Cpu,
     /// Mémoire.
@@ -112,7 +124,65 @@ pub struct ContainerConfig<'a> {
     pub volumes: Vec<VolumeMount>,
 }
 
-/// Spécification exécutable d'un conteneur.
+/// Ce qui ne doit jamais toucher le disque : passé à l'assistant par son
+/// entrée standard, effacé de la mémoire à la destruction.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct Confidentiel {
+    /// Environnement `CLE=valeur`, secrets résolus compris.
+    pub env: Vec<String>,
+    /// Secrets montés en fichiers.
+    pub fichiers: Vec<FichierSecret>,
+}
+
+/// Un secret écrit dans [`SECRETS_DIR`], en mémoire seulement.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct FichierSecret {
+    /// Chemin absolu, directement dans [`SECRETS_DIR`].
+    pub chemin: String,
+    /// Contenu.
+    pub contenu: Vec<u8>,
+}
+
+impl std::fmt::Debug for FichierSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FichierSecret({})", self.chemin)
+    }
+}
+
+impl std::fmt::Debug for Confidentiel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Confidentiel({} variable(s), {:?})",
+            self.env.len(),
+            self.fichiers
+        )
+    }
+}
+
+impl Confidentiel {
+    /// Trame pour l'assistant : longueur (4 octets, gros-boutiste) puis JSON.
+    pub(crate) fn trame(&self) -> std::io::Result<Zeroizing<Vec<u8>>> {
+        let json = Zeroizing::new(serde_json::to_vec(self)?);
+        let len = u32::try_from(json.len()).map_err(std::io::Error::other)?;
+        let mut out = Zeroizing::new(Vec::with_capacity(4 + json.len()));
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&json);
+        Ok(out)
+    }
+
+    /// Lit une trame ; une trame tronquée est une erreur.
+    pub(crate) fn lire(mut r: impl std::io::Read) -> std::io::Result<Self> {
+        let mut len = [0u8; 4];
+        r.read_exact(&mut len)?;
+        let mut json = Zeroizing::new(vec![0u8; u32::from_be_bytes(len) as usize]);
+        r.read_exact(&mut json)?;
+        Ok(serde_json::from_slice(&json)?)
+    }
+}
+
+/// Spécification exécutable d'un conteneur. Écrite sur le disque : aucun
+/// secret résolu ici, ils sont dans [`Confidentiel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContainerSpec {
     /// Identifiant d'instance.
@@ -123,8 +193,6 @@ pub struct ContainerSpec {
     pub readonly_rootfs: bool,
     /// Programme et arguments.
     pub args: Vec<String>,
-    /// Environnement `CLE=valeur`.
-    pub env: Vec<String>,
     /// Dossier de travail.
     pub cwd: String,
     /// uid dans le conteneur.
@@ -157,6 +225,29 @@ pub struct ContainerSpec {
     pub pids_max: u64,
     /// `RLIMIT_NOFILE`.
     pub nofile: u64,
+    /// Session de débogage : terminal remis au démon.
+    #[serde(default)]
+    pub tty: bool,
+    /// Session de traçage : conteneur dont elle rejoint les espaces
+    /// d'utilisateurs et de processus. Absent : espaces neufs.
+    #[serde(default)]
+    pub join: Option<Join>,
+    /// Environnement des programmes lancés après coup ([`crate::Runtime::exec`]) :
+    /// celui de l'image, et ce que le service écrit en clair. Jamais un secret.
+    #[serde(default)]
+    pub exec_env: Vec<String>,
+}
+
+/// Conteneur à rejoindre.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Join {
+    /// Pid hôte de son init.
+    pub pid: u32,
+    /// Son cgroup : preuve que ce pid est encore le sien.
+    pub cgroup: PathBuf,
+    /// Suspendre chaque programme lancé jusqu'à l'accord du démon.
+    #[serde(default)]
+    pub watch: bool,
 }
 
 impl ContainerSpec {
@@ -166,13 +257,13 @@ impl ContainerSpec {
     }
 }
 
-/// Construit la spécification durcie d'un conteneur.
+/// Construit la spécification durcie d'un conteneur, et à part ce qui est confidentiel.
 pub fn build_spec(
     cfg: &ContainerConfig<'_>,
     rootfs: &Path,
     uid_range: UidRange,
     netns: Option<&Path>,
-) -> Result<ContainerSpec, RuntimeError> {
+) -> Result<(ContainerSpec, Confidentiel), RuntimeError> {
     let args: Vec<String> = cfg
         .image
         .entrypoint
@@ -183,8 +274,12 @@ pub fn build_spec(
     if args.is_empty() {
         return Err(RuntimeError::EmptyCommand(cfg.id.clone()));
     }
-    let (uid, gid, groups, home) =
-        resolve_user(rootfs, cfg.image.user.as_deref().unwrap_or("0"), uid_range)?;
+    let Account {
+        uid,
+        gid,
+        groups,
+        home,
+    } = resolve_user(rootfs, cfg.image.user.as_deref().unwrap_or("0"), uid_range)?;
 
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -199,13 +294,16 @@ pub fn build_spec(
             order.push(k.clone());
         }
     }
+    let home = home.unwrap_or_else(|| if uid == 0 { "/root".into() } else { "/".into() });
     if !env.contains_key("HOME") {
-        env.insert(
-            "HOME".into(),
-            home.unwrap_or_else(|| if uid == 0 { "/root".into() } else { "/".into() }),
-        );
+        env.insert("HOME".into(), home.clone());
         order.push("HOME".into());
     }
+    // Un doublon ne gêne pas : la dernière valeur l'emporte.
+    let exec_env = [format!("PATH={DEFAULT_PATH}"), format!("HOME={home}")]
+        .into_iter()
+        .chain(cfg.image.env.iter().cloned())
+        .collect();
     let env = order.iter().map(|k| format!("{k}={}", env[k])).collect();
 
     let tmpfs = vec![
@@ -225,18 +323,18 @@ pub fn build_spec(
             source: v.host.clone(),
             target: v.target.clone(),
             readonly: false,
+            noexec: false,
         })
         .collect();
     let mut writable_paths: Vec<String> =
         vec!["/tmp".into(), "/run".into(), "/dev".into(), "/proc".into()];
     writable_paths.extend(cfg.volumes.iter().map(|v| v.target.clone()));
 
-    Ok(ContainerSpec {
+    let spec = ContainerSpec {
         id: cfg.id.clone(),
         rootfs: rootfs.to_path_buf(),
         readonly_rootfs: true,
         args,
-        env,
         cwd: cfg.image.working_dir.clone().unwrap_or_else(|| "/".into()),
         uid,
         gid,
@@ -253,85 +351,71 @@ pub fn build_spec(
         cpu_millis: cfg.cpu.0,
         pids_max: PIDS_MAX,
         nofile: NOFILE,
-    })
+        tty: false,
+        join: None,
+        exec_env,
+    };
+    let fichiers = cfg
+        .files
+        .iter()
+        .map(|(chemin, v)| FichierSecret {
+            chemin: chemin.clone(),
+            contenu: v.clone().into_bytes(),
+        })
+        .collect();
+    Ok((spec, Confidentiel { env, fichiers }))
 }
 
-/// Ajoute un tmpfs borné inscriptible (dossier de travail éphémère d'une image).
-pub fn add_tmpfs(spec: &mut ContainerSpec, target: &str) {
+/// Ajoute un tmpfs borné inscriptible (dossier de travail éphémère d'une
+/// image), de 64 Mio sans précision. Remplace celui déjà prévu au même endroit.
+pub fn add_tmpfs(spec: &mut ContainerSpec, target: &str, size: Option<u64>) {
+    spec.tmpfs.retain(|t| t.target != target);
     spec.tmpfs.push(Tmpfs {
         target: target.to_string(),
-        size: TMPFS_SIZE,
+        size: size.unwrap_or(TMPFS_SIZE),
     });
     spec.writable_paths.push(target.to_string());
 }
 
-/// Résout `user[:group]` (noms ou nombres) avec `/etc/passwd` et `/etc/group` de l'image.
-fn resolve_user(
-    rootfs: &Path,
-    spec: &str,
-    range: UidRange,
-) -> Result<(u32, u32, Vec<u32>, Option<String>), RuntimeError> {
-    let passwd = std::fs::read_to_string(rootfs.join("etc/passwd")).unwrap_or_default();
-    let group = std::fs::read_to_string(rootfs.join("etc/group")).unwrap_or_default();
+/// Compte de l'image, lu comme à l'admission et borné à la plage du projet.
+fn resolve_user(rootfs: &Path, spec: &str, range: UidRange) -> Result<Account, RuntimeError> {
     let unknown =
         |what: &str| RuntimeError::UnknownUser(format!("{what} (utilisateur « {spec} »)"));
-    let (u, g) = match spec.split_once(':') {
-        Some((u, g)) => (u, Some(g)),
-        None => (spec, None),
+    let layers = RootfsLayers {
+        lower_dirs: vec![rootfs.to_owned()],
+        config: ImageConfig::default(),
     };
-    let entry = |file: &str, name: &str| -> Option<Vec<String>> {
-        file.lines()
-            .map(|l| l.split(':').map(str::to_string).collect::<Vec<_>>())
-            .find(|f| f.len() >= 4 && f[0] == name)
-    };
-    // Dossier personnel (6e champ), s'il est absolu.
-    let home_of = |f: &[String]| f.get(5).filter(|h| h.starts_with('/')).cloned();
-    let (uid, name, default_gid, home) = match u.parse::<u32>() {
-        Ok(n) => {
-            let line = passwd
-                .lines()
-                .map(|l| l.split(':').map(str::to_string).collect::<Vec<_>>())
-                .find(|f| f.len() >= 4 && f[2] == u);
-            (
-                n,
-                line.as_ref().map(|f| f[0].clone()),
-                line.as_ref().and_then(|f| f[3].parse().ok()),
-                line.as_deref().and_then(home_of),
-            )
-        }
-        Err(_) => {
-            let f =
-                entry(&passwd, u).ok_or_else(|| unknown(&format!("{u} absent de /etc/passwd")))?;
-            let uid = f[2].parse().map_err(|_| unknown("uid illisible"))?;
-            (uid, Some(u.to_string()), f[3].parse().ok(), home_of(&f))
-        }
-    };
-    let gid = match g {
-        Some(g) => match g.parse::<u32>() {
-            Ok(n) => n,
-            Err(_) => {
-                let f = entry(&group, g)
-                    .ok_or_else(|| unknown(&format!("groupe {g} absent de /etc/group")))?;
-                f[2].parse().map_err(|_| unknown("gid illisible"))?
-            }
-        },
-        None => default_gid.unwrap_or(uid),
-    };
-    let groups = match &name {
-        Some(n) => group
-            .lines()
-            .map(|l| l.split(':').collect::<Vec<_>>())
-            .filter(|f| f.len() >= 4 && f[3].split(',').any(|m| m == n))
-            .filter_map(|f| f[2].parse::<u32>().ok())
-            .filter(|g| *g != gid)
-            .collect(),
-        None => vec![],
-    };
-    if uid >= range.len || gid >= range.len || groups.iter().any(|g| *g >= range.len) {
+    let a = account(&layers, spec).map_err(|e| unknown(&e))?;
+    if a.groups
+        .iter()
+        .chain([&a.uid, &a.gid])
+        .any(|i| *i >= range.len)
+    {
         return Err(unknown(&format!(
             "identifiant hors de la plage 0–{}",
             range.len - 1
         )));
     }
-    Ok((uid, gid, groups, home))
+    Ok(a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confidential_frame_roundtrips_and_refuses_truncation() {
+        let c = Confidentiel {
+            env: vec!["A=1".into(), format!("B={}", "é\n".repeat(100_000))],
+            fichiers: vec![FichierSecret {
+                chemin: "/run/secrets/x".into(),
+                contenu: (0..=255).collect(),
+            }],
+        };
+        let t = c.trame().unwrap();
+        assert!(Confidentiel::lire(&t[..]).unwrap() == c);
+        for n in [0, 3, 4, t.len() - 1] {
+            assert!(Confidentiel::lire(&t[..n]).is_err(), "{n} octets");
+        }
+    }
 }

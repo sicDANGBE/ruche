@@ -20,8 +20,7 @@ use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType,
     HttpClient, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
-use rcgen::{CertificateParams, CustomExtension, KeyPair};
-use rustls::RootCertStore;
+use rcgen::{CertificateParams, CustomExtension, DistinguishedName, KeyPair};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
@@ -32,6 +31,8 @@ use crate::certs::{CertSource, provider};
 pub const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 3600);
 
 const ACCOUNT_KEY: &str = "acme/compte";
+/// Réponse de l'autorité à un compte qu'elle n'a pas (RFC 8555, 6.7).
+const UNKNOWN_ACCOUNT: &str = "urn:ietf:params:acme:error:accountDoesNotExist";
 
 /// Erreur ACME.
 #[derive(Debug, thiserror::Error)]
@@ -242,24 +243,25 @@ impl CertStore {
     }
 
     async fn account(&self, cfg: &AcmeConfig) -> Result<Account, AcmeError> {
-        // instant-acme panique sur une adresse vide : on la vérifie avant.
-        let uri: http::Uri = cfg.directory_url.parse().map_err(|_| bad_directory(cfg))?;
-        if uri.scheme_str() != Some("https") || uri.host().is_none() {
-            return Err(bad_directory(cfg));
-        }
-        let http = Box::new(AcmeHttp::new(&cfg.extra_roots)?);
-        if let Some(sealed) = self.storage.load(ACCOUNT_KEY) {
-            let plain = self
-                .vault
-                .open(ACCOUNT_KEY, &sealed)
-                .map_err(AcmeError::Storage)?;
-            let creds: AccountCredentials =
-                serde_json::from_slice(&plain).map_err(|e| AcmeError::Storage(e.to_string()))?;
-            return Account::builder_with_http(http)
-                .from_credentials(creds)
-                .await
-                .map_err(proto);
-        }
+        let Some(sealed) = self.storage.load(ACCOUNT_KEY) else {
+            return self.register(cfg).await;
+        };
+        let http = directory_client(cfg)?;
+        let plain = self
+            .vault
+            .open(ACCOUNT_KEY, &sealed)
+            .map_err(AcmeError::Storage)?;
+        let creds: AccountCredentials =
+            serde_json::from_slice(&plain).map_err(|e| AcmeError::Storage(e.to_string()))?;
+        Account::builder_with_http(http)
+            .from_credentials(creds)
+            .await
+            .map_err(proto)
+    }
+
+    /// Crée un compte et le garde, à la place du précédent s'il y en a un.
+    async fn register(&self, cfg: &AcmeConfig) -> Result<Account, AcmeError> {
+        let http = directory_client(cfg)?;
         let contact: Vec<&str> = cfg.contact.iter().map(String::as_str).collect();
         let new = NewAccount {
             contact: &contact,
@@ -284,18 +286,25 @@ impl CertStore {
     async fn issue(&self, host: &str, cfg: &AcmeConfig) -> Result<(), AcmeError> {
         let account = self.account(cfg).await?;
         let ids = [Identifier::Dns(host.to_string())];
-        let mut order = account
-            .new_order(&NewOrder::new(&ids))
-            .await
-            .map_err(proto)?;
+        let new = NewOrder::new(&ids);
+        let mut order = match account.new_order(&new).await {
+            // L'ancien compte ne reviendra pas : réessayer avec lui échouerait
+            // jusqu'à l'expiration des certificats.
+            Err(instant_acme::Error::Api(p)) if p.r#type.as_deref() == Some(UNKNOWN_ACCOUNT) => {
+                ruche_journal::warn!(
+                    "l'autorité ACME ne connaît plus notre compte : nouveau compte"
+                );
+                self.register(cfg).await?.new_order(&new).await
+            }
+            r => r,
+        }
+        .map_err(proto)?;
         let result = self.validate(host, &mut order).await;
         self.set_challenge(host, None);
         result?;
         let key = KeyPair::generate().map_err(proto)?;
-        let csr = CertificateParams::new(vec![host.to_string()])
-            .and_then(|p| p.serialize_request(&key))
-            .map_err(proto)?;
-        order.finalize_csr(csr.der()).await.map_err(proto)?;
+        let csr = csr_der(host, &key)?;
+        order.finalize_csr(&csr).await.map_err(proto)?;
         let chain_pem = order.poll_certificate(&retry()).await.map_err(proto)?;
         self.import(host, &chain_pem, key.serialize_der())
     }
@@ -357,6 +366,15 @@ impl CertSource for CertStore {
     }
 }
 
+/// Client de l'annuaire, adresse vérifiée : instant-acme panique si elle est vide.
+fn directory_client(cfg: &AcmeConfig) -> Result<Box<AcmeHttp>, AcmeError> {
+    let uri: http::Uri = cfg.directory_url.parse().map_err(|_| bad_directory(cfg))?;
+    if uri.scheme_str() != Some("https") || uri.host().is_none() {
+        return Err(bad_directory(cfg));
+    }
+    Ok(Box::new(AcmeHttp::new(&cfg.extra_roots)?))
+}
+
 fn bad_directory(cfg: &AcmeConfig) -> AcmeError {
     AcmeError::Protocol(format!(
         "adresse d'annuaire invalide « {} » (https://… attendu)",
@@ -369,6 +387,15 @@ fn retry() -> RetryPolicy {
         .initial_delay(Duration::from_millis(250))
         .backoff(1.5)
         .timeout(Duration::from_secs(90))
+}
+
+/// Demande de certificat (CSR, DER) pour `host`. Sujet vide : rcgen y met
+/// sinon « rcgen self signed cert », que Let's Encrypt prend pour un domaine.
+fn csr_der(host: &str, key: &KeyPair) -> Result<Vec<u8>, AcmeError> {
+    let mut params = CertificateParams::new(vec![host.to_string()]).map_err(proto)?;
+    params.distinguished_name = DistinguishedName::new();
+    let csr = params.serialize_request(key).map_err(proto)?;
+    Ok(csr.der().to_vec())
 }
 
 /// Certificat de défi TLS-ALPN-01 (RFC 8737) : auto-signé, nom du domaine,
@@ -480,23 +507,7 @@ struct AcmeHttp(Client<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>>);
 
 impl AcmeHttp {
     fn new(extra: &[CertificateDer<'static>]) -> Result<Self, AcmeError> {
-        let mut roots = RootCertStore::empty();
-        for c in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(c);
-        }
-        for c in extra {
-            roots.add(c.clone()).map_err(proto)?;
-        }
-        if roots.is_empty() {
-            return Err(AcmeError::Protocol(
-                "aucune autorité de certification système : installez ca-certificates".into(),
-            ));
-        }
-        let tls = rustls::ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .map_err(proto)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls = crate::certs::client_tls(extra).map_err(AcmeError::Protocol)?;
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls)
             .https_only()
@@ -517,5 +528,29 @@ impl HttpClient for AcmeHttp {
                 .map(BytesResponse::from)
                 .map_err(|e| instant_acme::Error::Other(Box::new(e)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Let's Encrypt compte le nom commun (CN) du sujet parmi les noms demandés
+    /// et refuse la demande s'il n'est pas dans la commande. Pebble l'ignore :
+    /// les essais contre Pebble ne voient pas cette erreur.
+    #[test]
+    fn csr_names_only_the_host() {
+        let key = KeyPair::generate().unwrap();
+        let csr = csr_der("a.test", &key).unwrap();
+        let (body, _) = der_tlv(&csr, 0x30).unwrap();
+        let (info, _) = der_tlv(body, 0x30).unwrap();
+        let (_version, rest) = der_tlv(info, 0x02).unwrap();
+        let (subject, _) = der_tlv(rest, 0x30).unwrap();
+        assert!(
+            subject.is_empty(),
+            "sujet non vide : {}",
+            String::from_utf8_lossy(subject)
+        );
+        assert!(csr.windows(6).any(|w| w == b"a.test"), "domaine absent");
     }
 }

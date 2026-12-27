@@ -6,7 +6,7 @@ use std::time::Duration;
 use ruche_config::{EnvValue, ImageRef, Probe, ProbeTiming, Resources, ServiceSpec, VolumeSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_reconcile::{
-    Driver, Fencer, Reconciler, RuntimeState, SecretError, Secrets, service_prefix,
+    Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, SecretError, Secrets, service_prefix,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -15,9 +15,15 @@ const MIB: u64 = 1024 * 1024;
 struct World {
     running: BTreeMap<String, RuntimeState>,
     unhealthy: BTreeSet<String>,
+    /// Temps de réponse des sondes, par morceau d'identifiant.
+    slow: BTreeMap<String, Duration>,
     log: Vec<String>,
+    /// Instances créées et leur image.
+    created: Vec<(String, String)>,
     resized: Vec<(String, Cpu, Memory)>,
     epoch: u64,
+    /// Panne à l'arrêt.
+    stuck: bool,
 }
 
 #[derive(Clone, Default)]
@@ -50,13 +56,18 @@ impl Driver for Fake {
     async fn create(
         &self,
         id: &str,
-        _s: &ServiceSpec,
+        spec: &ServiceSpec,
         env: &[(String, String)],
+        files: &[(String, String)],
         epoch: Option<u64>,
     ) -> Result<(), String> {
         let mut w = self.w();
+        w.created.push((id.into(), spec.image.digest.clone()));
         w.log
             .push(format!("create {id} epoch={epoch:?} env={env:?}"));
+        if !files.is_empty() {
+            w.log.push(format!("files {files:?}"));
+        }
         w.running.insert(id.into(), RuntimeState::Running);
         Ok(())
     }
@@ -69,6 +80,9 @@ impl Driver for Fake {
     }
     async fn stop(&self, id: &str, grace: Duration) -> Result<(), String> {
         let mut w = self.w();
+        if w.stuck {
+            return Err("panne".into());
+        }
         w.log.push(format!("stop {id} grace={}", grace.as_secs()));
         w.running.insert(id.into(), RuntimeState::Exited);
         Ok(())
@@ -81,11 +95,24 @@ impl Driver for Fake {
         self.w().running.remove(id);
         Ok(())
     }
-    async fn probe(&self, id: &str, probe: &Probe) -> bool {
-        match probe {
+    fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture {
+        let ok = match probe {
             Probe::Exec { cmd } => cmd.first().is_some_and(|c| c == "true"),
             _ => !self.w().unhealthy.iter().any(|u| id.contains(u.as_str())),
-        }
+        };
+        let slow = self
+            .w()
+            .slow
+            .iter()
+            .find(|(k, _)| id.contains(k.as_str()))
+            .map(|(_, d)| *d);
+        Box::pin(async move {
+            let Some(d) = slow else { return ok };
+            tokio::time::timeout(timeout, tokio::time::sleep(d))
+                .await
+                .is_ok()
+                && ok
+        })
     }
 }
 
@@ -134,8 +161,15 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         env: BTreeMap::new(),
         volumes: BTreeMap::new(),
         tmpfs: vec![],
+        tmpfs_sizes: BTreeMap::new(),
         ports: vec![80],
         export: false,
+        secret_files: BTreeMap::new(),
+        trace: false,
+        image_exceptions: vec![],
+        command: None,
+        args: None,
+        load: None,
     }
 }
 
@@ -286,7 +320,7 @@ async fn stateless_rollout_failed_keeps_old() {
     f.log();
     let mut bad = svc("web", "b");
     bad.probe_timing.start_period = Duration::ZERO;
-    let new_prefix = ruche_reconcile::config_hash(&bad, &[]);
+    let new_prefix = ruche_reconcile::config_hash(&bad, &[], &[]);
     f.w().unhealthy.insert(new_prefix);
     let v2 = [bad];
     for t in 2..8 {
@@ -341,8 +375,8 @@ async fn stateful_rollback_on_probe_failure() {
     r.tick(std::slice::from_ref(&good), s(1)).await;
     let mut bad = stateful("db", "b");
     bad.probe_timing.start_period = Duration::ZERO;
-    let bad_cfg = ruche_reconcile::config_hash(&bad, &[]);
-    let good_cfg = ruche_reconcile::config_hash(&good, &[]);
+    let bad_cfg = ruche_reconcile::config_hash(&bad, &[], &[]);
+    let good_cfg = ruche_reconcile::config_hash(&good, &[], &[]);
     f.w().unhealthy.insert(bad_cfg.clone());
     let v2 = [bad];
     for t in 2..12 {
@@ -377,6 +411,7 @@ async fn locked_secrets_wait_not_fail() {
             .contains("ruche verrouillé"),
         "{st:?}"
     );
+    assert!(!st["equipe/app"].problem, "une attente, pas un échec");
     assert_eq!(f.running().len(), 1, "les autres services démarrent");
     *v.0.lock().unwrap() = Some(BTreeMap::from([("db".to_string(), "s3cret".to_string())]));
     r.tick(&specs, s(1)).await;
@@ -452,4 +487,373 @@ fn instance_ids_fit_runtime_limits() {
     let name = Name::from_str(&"a".repeat(32)).unwrap();
     let id = format!("{}-{}-{}", service_prefix(&ns, &name), "0123abcd", u32::MAX);
     assert!(id.len() <= 64, "{}", id.len());
+}
+
+fn pair(k: &str, v: &str) -> (String, String) {
+    (k.into(), v.into())
+}
+
+/// Valeur calculée par le jalon 1 : une mise à jour de Ruche ne remplace
+/// aucune instance en marche.
+#[test]
+fn config_hash_unchanged_for_milestone1_specs() {
+    let mut s = stateful("web", "aa");
+    s.env.insert("A".into(), EnvValue::Plain("1".into()));
+    assert_eq!(
+        ruche_reconcile::config_hash(&s, &[pair("A", "1")], &[]),
+        "90986ba7"
+    );
+}
+
+/// L'accord de traçage vaut pour l'instance en marche : le changer en crée une autre.
+#[test]
+fn trace_change_replaces_instance() {
+    let mut s = svc("web", "aa");
+    let before = ruche_reconcile::config_hash(&s, &[], &[]);
+    s.trace = true;
+    assert_ne!(ruche_reconcile::config_hash(&s, &[], &[]), before);
+}
+
+/// Un tmpfs trop petit fait échouer l'application : l'agrandir doit la relancer.
+#[test]
+fn tmpfs_size_change_replaces_instance() {
+    let mut s = svc("web", "aa");
+    s.tmpfs = vec!["/cache".into()];
+    let mut seen = vec![ruche_reconcile::config_hash(&s, &[], &[])];
+    for mib in [128, 256] {
+        s.tmpfs_sizes.insert("/cache".into(), Memory(mib * MIB));
+        seen.push(ruche_reconcile::config_hash(&s, &[], &[]));
+    }
+    assert!(seen[0] != seen[1] && seen[1] != seen[2], "{seen:?}");
+}
+
+#[tokio::test]
+async fn secret_files_reach_the_driver_and_rotation_replaces() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let mut web = svc("web", "a");
+    web.secret_files
+        .insert("db-url".parse().unwrap(), "/run/secrets/db".into());
+    let specs = [web];
+    r.tick(&specs, s(0)).await;
+    assert!(f.running().is_empty(), "verrouillé : on attend");
+    let set = |x: &str| {
+        *v.0.lock().unwrap() = Some(BTreeMap::from([("db-url".to_string(), x.to_string())]));
+    };
+    set("v1");
+    r.tick(&specs, s(1)).await;
+    let log = f.log();
+    assert!(
+        log.contains(&"files [(\"/run/secrets/db\", \"v1\")]".to_string()),
+        "{log:?}"
+    );
+    r.tick(&specs, s(2)).await;
+    assert_eq!(f.running().len(), 1);
+    set("v2");
+    r.tick(&specs, s(3)).await;
+    assert_eq!(f.running().len(), 2, "nouvelle valeur, nouvelle instance");
+}
+
+fn web() -> (NamespacePath, Name) {
+    ("equipe".parse().unwrap(), "web".parse().unwrap())
+}
+
+/// Sans volume, l'ancienne instance sert jusqu'à ce que la nouvelle soit prête.
+#[tokio::test]
+async fn restart_overlaps_stateless_and_stops_stateful_first() {
+    for (spec, overlap) in [(svc("web", "a"), true), (stateful("web", "a"), false)] {
+        let (f, v) = (Fake::default(), Vault::default());
+        let mut r = new(&f, &v);
+        let specs = [spec];
+        r.tick(&specs, s(0)).await;
+        r.tick(&specs, s(1)).await;
+        let old = f.running();
+        assert_eq!(old.len(), 1);
+        let (ns, name) = web();
+        r.restart(&ns, &name);
+        r.tick(&specs, s(2)).await;
+        assert_eq!(f.running().contains(&old[0]), overlap, "{:?}", f.running());
+        for t in 3..8 {
+            r.tick(&specs, s(t)).await;
+            assert!(f.running().len() <= if overlap { 2 } else { 1 });
+        }
+        let now = f.running();
+        assert_eq!(now.len(), 1);
+        assert_ne!(now, old, "instance neuve");
+        assert_eq!(r.status()["equipe/web"].ready, now);
+        assert_eq!(r.status()["equipe/web"].message, None);
+    }
+}
+
+/// Une relance ratée garde l'ancienne instance ; si celle-ci meurt à son tour,
+/// le service est relancé au lieu de rester à l'arrêt.
+#[tokio::test]
+async fn failed_restart_keeps_the_old_instance_then_recovers() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [svc("web", "a")];
+    r.tick(&specs, s(0)).await;
+    r.tick(&specs, s(1)).await;
+    let old = f.running();
+    let (ns, name) = web();
+    r.restart(&ns, &name);
+    r.tick(&specs, s(2)).await;
+    let new_id = f.running().into_iter().find(|i| *i != old[0]).unwrap();
+    f.w().unhealthy.insert(new_id);
+    for t in 0..20 {
+        r.tick(&specs, s(100 + t)).await;
+    }
+    assert_eq!(f.running(), old, "l'ancienne sert toujours");
+    f.w().unhealthy.clear();
+    f.crash(&old[0]);
+    for t in 0..20 {
+        r.tick(&specs, s(1000 + t)).await;
+    }
+    assert_eq!(f.running().len(), 1, "service relancé");
+    assert_eq!(r.status()["equipe/web"].ready.len(), 1);
+}
+
+/// L'état publié dit où en est chaque instance.
+#[tokio::test]
+async fn status_lists_instances() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [svc("web", "a")];
+    f.w().unhealthy.insert("web".into());
+    r.tick(&specs, s(0)).await;
+    r.tick(&specs, s(1)).await;
+    let st = &r.status()["equipe/web"];
+    assert!(st.ready.is_empty());
+    let states: Vec<_> = st.instances.values().copied().collect();
+    assert_eq!(states, [ruche_reconcile::InstanceState::Starting]);
+}
+
+/// `timeout = "30s"` vaut 30 s, et l'attente ne retient pas les autres services.
+#[tokio::test(start_paused = true)]
+async fn slow_probe_gets_its_full_timeout_without_holding_the_loop() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    f.w().slow.insert("lent".into(), Duration::from_secs(20));
+    let mut slow = svc("lent", "a");
+    slow.probe_timing = ProbeTiming {
+        interval: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
+        failures: 1,
+        start_period: Duration::ZERO,
+    };
+    let specs = [slow, svc("web", "b")];
+    let start = tokio::time::Instant::now();
+    let mut ready_at = BTreeMap::new();
+    for _ in 0..60 {
+        let before = tokio::time::Instant::now();
+        r.tick(&specs, start.elapsed()).await;
+        assert!(
+            before.elapsed() < Duration::from_millis(500),
+            "boucle retenue"
+        );
+        for (name, s) in r.status() {
+            assert!(s.instances.len() <= 1, "{name} remplacé à tort");
+            if !s.ready.is_empty() {
+                ready_at.entry(name).or_insert(start.elapsed());
+            }
+        }
+        tokio::time::sleep(s(1)).await;
+    }
+    assert!(ready_at["equipe/web"] < s(3), "{ready_at:?}");
+    let at = ready_at["equipe/lent"];
+    assert!(at > s(20) && at < s(24), "{at:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_slower_than_its_timeout_fails() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    f.w().slow.insert("lent".into(), Duration::from_secs(20));
+    let mut slow = svc("lent", "a");
+    slow.probe_timing.timeout = Duration::from_secs(5);
+    slow.probe_timing.failures = 2;
+    slow.probe_timing.start_period = Duration::ZERO;
+    let specs = [slow];
+    let start = tokio::time::Instant::now();
+    while !f.w().log.iter().any(|l| l.starts_with("stop")) {
+        r.tick(&specs, start.elapsed()).await;
+        tokio::time::sleep(s(1)).await;
+        assert!(start.elapsed() < s(30), "jamais arrêtée");
+    }
+    assert!(
+        start.elapsed() > s(10),
+        "deux délais de 5 s : {:?}",
+        start.elapsed()
+    );
+}
+
+/// Le retour arrière relance la version sondée, pas celle appliquée pendant
+/// que la sonde courait.
+#[tokio::test(start_paused = true)]
+async fn rollback_keeps_the_version_that_was_probed() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let good = {
+        let mut g = svc("web", "aa");
+        g.probe_timing.timeout = s(30);
+        g.probe_timing.failures = 1;
+        g.probe_timing.start_period = Duration::ZERO;
+        g
+    };
+    let mut bad = good.clone();
+    bad.image = svc("web", "bb").image;
+    let start = tokio::time::Instant::now();
+    new(&f, &v).tick(std::slice::from_ref(&good), s(0)).await;
+    let old = f.running().remove(0);
+    // Redémarrage de Ruche, puis nouvelle version pendant la première sonde.
+    f.w().slow.insert(old.clone(), s(20));
+    let config = ruche_reconcile::config_hash(&bad, &[], &[]);
+    f.w().unhealthy.insert(config);
+    let mut r = new(&f, &v);
+    r.adopt().await.unwrap();
+    r.tick(std::slice::from_ref(&good), start.elapsed()).await;
+    for _ in 0..40 {
+        r.tick(std::slice::from_ref(&bad), start.elapsed()).await;
+        tokio::time::sleep(s(1)).await;
+    }
+    f.crash(&old);
+    for _ in 0..40 {
+        r.tick(std::slice::from_ref(&bad), start.elapsed()).await;
+        tokio::time::sleep(s(1)).await;
+    }
+    let made = f.w().created.clone();
+    let config = old.rsplit('-').nth(1).unwrap().to_owned();
+    for (id, image) in made.iter().filter(|(id, _)| id.contains(&config)) {
+        assert!(image.ends_with("aa"), "{id} : {image}");
+    }
+    assert!(made.len() >= 3, "{made:?}");
+}
+
+/// Reprise au redémarrage de Ruche : le service ne sort pas du proxy.
+#[tokio::test(start_paused = true)]
+async fn adopted_instance_is_published_on_the_first_pass() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let specs = [svc("web", "aa")];
+    new(&f, &v).tick(&specs, s(0)).await;
+    f.w().slow.insert("web".into(), Duration::from_millis(800));
+    let mut r = new(&f, &v);
+    r.adopt().await.unwrap();
+    r.tick(&specs, s(1)).await;
+    assert_eq!(r.endpoints().borrow()["equipe/web"].len(), 1);
+}
+
+/// Changer la commande de démarrage remplace l'instance ; déclarer un
+/// chargement, non. Une mise à jour de Ruche n'en remplace aucune.
+#[test]
+fn start_command_is_part_of_the_config_but_load_is_not() {
+    let hash = |s: &ServiceSpec| ruche_reconcile::config_hash(s, &[], &[]);
+    let base = svc("db", "a");
+    assert_eq!(hash(&base), "09376c74");
+    let mut s = base.clone();
+    s.load = Some(vec!["psql".into()]);
+    assert_eq!(hash(&s), hash(&base));
+    let mut args = base.clone();
+    args.args = Some(vec!["x".into()]);
+    let mut command = base.clone();
+    command.command = Some(vec!["x".into()]);
+    let mut none = base.clone();
+    none.args = Some(vec![]);
+    let all = [&base, &args, &command, &none].map(hash);
+    for (i, a) in all.iter().enumerate() {
+        assert!(!all[i + 1..].contains(a), "{all:?}");
+    }
+}
+
+/// Un service arrêté le reste, sort du proxy et reste connu ; relancé, il
+/// repart de zéro, une seule instance à la fois s'il a un volume.
+#[tokio::test]
+async fn stopped_service_stays_down_until_started() {
+    for spec in [svc("web", "a"), stateful("web", "a")] {
+        let (f, v) = (Fake::default(), Vault::default());
+        let mut r = new(&f, &v);
+        let eps = r.endpoints();
+        let specs = [spec];
+        r.tick(&specs, s(0)).await;
+        r.tick(&specs, s(1)).await;
+        let old = f.running();
+        assert_eq!(old.len(), 1);
+
+        r.set_stopped(&BTreeSet::from([web()]));
+        r.tick(&specs, s(2)).await;
+        assert!(f.log().contains(&format!("stop {} grace=10", old[0])));
+        assert!(eps.borrow()["equipe/web"].is_empty());
+        for t in 3..6 {
+            r.tick(&specs, s(t)).await;
+        }
+        let st = r.status()["equipe/web"].clone();
+        assert!(st.instances.is_empty() && st.message.is_none(), "{st:?}");
+        assert!(f.w().running.is_empty() && f.log().is_empty());
+
+        r.set_stopped(&BTreeSet::new());
+        r.tick(&specs, s(6)).await;
+        r.tick(&specs, s(7)).await;
+        assert_eq!(f.running().len(), 1);
+        assert_ne!(f.running(), old);
+        assert_eq!(eps.borrow()["equipe/web"], f.running());
+    }
+}
+
+/// Arrêter n'a besoin d'aucun secret, et vaut aussi pour les instances
+/// reprises au redémarrage de Ruche.
+#[tokio::test]
+async fn stop_works_locked_and_on_adopted_instances() {
+    let (f, v) = (Fake::default(), Vault::default());
+    *v.0.lock().unwrap() = Some(BTreeMap::from([("mdp".into(), "x".into())]));
+    let mut spec = svc("web", "a");
+    let secret = EnvValue::Secret("mdp".parse().unwrap());
+    spec.env.insert("MDP".into(), secret);
+    let specs = [spec];
+    new(&f, &v).tick(&specs, s(0)).await;
+    assert_eq!(f.running().len(), 1);
+    *v.0.lock().unwrap() = None;
+
+    let mut r = new(&f, &v);
+    r.adopt().await.unwrap();
+    r.set_stopped(&BTreeSet::from([web()]));
+    for t in 0..3 {
+        r.tick(&specs, s(t)).await;
+    }
+    assert!(f.w().running.is_empty());
+    assert_eq!(r.status()["equipe/web"].message, None);
+}
+
+/// Un service arrêté alors qu'il échouait en boucle repart sans attendre.
+#[tokio::test]
+async fn start_forgets_past_failures() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [svc("web", "a")];
+    for t in 0..40 {
+        r.tick(&specs, s(t)).await;
+        for id in f.running() {
+            f.crash(&id);
+        }
+    }
+    r.set_stopped(&BTreeSet::from([web()]));
+    r.tick(&specs, s(40)).await;
+    r.set_stopped(&BTreeSet::new());
+    r.tick(&specs, s(41)).await;
+    assert_eq!(f.running().len(), 1);
+}
+
+/// Un arrêt qui échoue se voit, et il est retenté.
+#[tokio::test]
+async fn failed_stop_is_reported_and_retried() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [svc("web", "a")];
+    r.tick(&specs, s(0)).await;
+    f.w().stuck = true;
+    r.set_stopped(&BTreeSet::from([web()]));
+    r.tick(&specs, s(1)).await;
+    let st = r.status()["equipe/web"].clone();
+    assert!(st.problem && st.message.unwrap().contains("panne"));
+    f.w().stuck = false;
+    r.tick(&specs, s(2)).await;
+    assert!(f.running().is_empty());
+    assert_eq!(r.status()["equipe/web"].message, None);
 }

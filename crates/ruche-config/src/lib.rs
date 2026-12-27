@@ -12,4 +12,4 @@ pub use diag::{Diagnostic, Severity, SourceMap};
 pub use migrate::{Migration, migrations};
 pub use objects::*;
 pub use parse::{MAX_DEPTH, RawDocument, SUPPORTED_APIS, parse_document};
-pub use validate::{CodedError, ImageError, Loaded, load, parse_duration};
+pub use validate::{CodedError, ImageError, Loaded, load, parse_duration, tmpfs_path};

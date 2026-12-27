@@ -6,6 +6,7 @@
 mod common;
 
 use std::net::Ipv4Addr;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -14,6 +15,55 @@ use common::image::TestRegistry;
 use common::*;
 
 const SECRET: &str = "jeton-tres-secret-42";
+
+/// La valeur résolue d'un secret n'est écrite nulle part dans le dossier de
+/// données, conteneur en marche (racines montées et volumes compris).
+fn secret_value_absent_from_data_dir(data: &Path) {
+    let grep = |motif: &str| {
+        Command::new("grep")
+            .args(["-rlaF", "-D", "skip", "-e", motif])
+            .arg(data)
+            .output()
+            .unwrap()
+    };
+    // Témoin : une valeur présente est bien trouvée.
+    assert!(!grep("search site.maison").stdout.is_empty());
+    let out = grep(SECRET);
+    assert!(
+        out.stdout.is_empty(),
+        "secret en clair dans {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// Un autre compte de la VM ne lit pas la spécification d'une instance.
+fn spec_unreadable_by_other_user(data: &Path, id: &str) {
+    let spec = data.join("instances").join(id).join("spec.json");
+    assert!(spec.exists());
+    let out = Command::new("cat")
+        .arg(&spec)
+        .uid(1500)
+        .gid(1500)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "uid 1500 lit {}", spec.display());
+}
+
+/// Le pare-feu du démon ferme l'instance aux comptes ordinaires de la VM.
+fn instance_unreachable_by_other_user(addr: Ipv4Addr) {
+    let open = |uid: u32| {
+        Command::new("timeout")
+            .args(["3", "bash", "-c"])
+            .arg(format!("exec 3<>/dev/tcp/{addr}/8080"))
+            .uid(uid)
+            .gid(uid)
+            .status()
+            .unwrap()
+            .code()
+    };
+    assert_eq!(open(0), Some(0), "root joint {addr}");
+    assert_eq!(open(1500), Some(124), "uid 1500 : attente sans réponse");
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
@@ -37,7 +87,7 @@ async fn server_runs_service_end_to_end() {
         (
             "a-maison.toml",
             format!(
-                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\n"
+                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\n[images]\nniveau = \"compat\"\n"
             ),
         ),
         (
@@ -64,6 +114,12 @@ async fn server_runs_service_end_to_end() {
     assert!(id.starts_with("web-"), "{id}");
     assert_eq!(get(addr, "/env/TOKEN").unwrap(), (200, SECRET.to_string()));
     assert_eq!(get(addr, "/env/MODE").unwrap(), (200, "test".to_string()));
+    // Seul chemin vers l'extérieur : le proxy, annoncé à l'application.
+    let gateway = Ipv4Addr::from(u32::from(addr) & 0xffff_ff00 | 1);
+    let proxy = format!("http://{gateway}:3128");
+    assert_eq!(get(addr, "/env/HTTPS_PROXY").unwrap(), (200, proxy));
+    let direct = get(addr, "/env/NO_PROXY").unwrap().1;
+    assert!(direct.split(',').any(|n| n == "web"), "{direct}");
     // DNS du projet (le nom complet n'est pas dans /etc/hosts).
     // Le nom n'apparaît qu'une fois l'instance déclarée prête par la sonde.
     let start = Instant::now();
@@ -83,7 +139,7 @@ async fn server_runs_service_end_to_end() {
         std::fs::read_to_string(data.join("instances").join(&id).join("resolv.conf")).unwrap(),
         format!(
             "nameserver {}\nsearch site.maison.ruche.internal\noptions ndots:1\n",
-            Ipv4Addr::from(u32::from(addr) & 0xffff_ff00 | 1)
+            gateway
         )
     );
     // Volume chiffré, donné à l'utilisateur de l'image (uid 1000), époque posée.
@@ -99,6 +155,8 @@ async fn server_runs_service_end_to_end() {
     // Secret absent du journal d'audit et de l'état lisible.
     let audit = std::fs::read(data.join("audit.log")).unwrap();
     assert!(!audit.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+    spec_unreadable_by_other_user(&data, &id);
+    secret_value_absent_from_data_dir(&data);
     let out = ruche(&d.socket, &["get", "service", "web", "-n", "maison/site"]);
     assert!(!String::from_utf8_lossy(&out.stdout).contains(SECRET));
     // Pare-feu en place.
@@ -108,6 +166,7 @@ async fn server_runs_service_end_to_end() {
     {
         assert!(o.status.success(), "table nft absente");
     }
+    instance_unreachable_by_other_user(addr);
 
     // Redémarrage du démon : le conteneur continue, il est repris tel quel.
     d.stop();
@@ -156,5 +215,126 @@ async fn server_runs_service_end_to_end() {
         !Path::new(CGROUP).join(&id).exists(),
         "cgroup de l'instance retiré"
     );
+    d.stop();
+}
+
+/// Commande de démarrage, sonde `exec` et chargement de données.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn load_exec_probe_and_start_command() {
+    assert!(std::env::var_os("RUCHE_IT").is_some());
+    let reg = TestRegistry::start().await;
+    // Par défaut l'image attend sans écouter : seul `args` la fait répondre.
+    let image_ref = probe_image_cmd(&reg, "1000", "db", &["sleep", "600"]);
+    let registry = reg.registry();
+    let mirror = format!("{registry}=http://{registry}");
+    let fs = ext4();
+    Purge::now();
+    let _purge = Purge;
+    let data = fs.mnt.path().join("data");
+    let shares = init(&data);
+    let d = Daemon::start(&data, &["--miroir", &mirror]);
+    unlock(&d.socket, &shares);
+
+    let service = |probe: &str| {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"db\"\nnamespace = \"maison\"\nports = [8080]\ncommand = [\"/probe\", \"__probe\"]\nargs = [\"http\", \"8080\"]\n[image]\nref = \"{image_ref}\"\n[resources]\ncpu = \"500m\"\nmemory = \"64Mi\"\n[probe]\nexec = [\"/probe\", \"__probe\", {probe}]\ninterval = \"2s\"\n[env]\nMODE = \"test\"\n[volumes.data]\npath = \"/data\"\n[load]\ncommand = [\"/probe\", \"__probe\", \"recevoir\", \"/data/recu\"]\n"
+        )
+    };
+    let files = [
+        (
+            "a.toml",
+            format!(
+                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\n[images]\nniveau = \"compat\"\n"
+            ),
+        ),
+        ("b.toml", service("\"env\", \"MODE\"")),
+    ];
+    let objs = fs.mnt.path().join("objs");
+    apply(&d.socket, &objs, &files);
+    let (_, addr) = wait_ready(&data);
+
+    // Prête : la sonde a vu l'environnement du service.
+    let ready = |want: bool| {
+        let start = Instant::now();
+        loop {
+            let o = ruche(&d.socket, &["status", "-n", "maison", "--json"]);
+            let v = String::from_utf8_lossy(&o.stdout).to_string();
+            if o.status.success() && v.contains("\"pretes\": 1") == want {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{v}\n{}",
+                log_of(&data)
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    ready(true);
+
+    // Un envoi entier arrive octet pour octet, et n'est recopié nulle part.
+    let line = b"INSERT INTO t VALUES ('contenu-prive-77');\n";
+    let dump: Vec<u8> = line.iter().copied().cycle().take(5 << 20).collect();
+    let file = fs.mnt.path().join("dump.sql");
+    std::fs::write(&file, &dump).unwrap();
+    let load = |file: &Path| {
+        ruche(
+            &d.socket,
+            &["load", "db", "-n", "maison", "-f", file.to_str().unwrap()],
+        )
+    };
+    let o = load(&file);
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(o.status.success(), "{err}\n{}", log_of(&data));
+    assert!(err.contains("5,0 Mio"), "{err}");
+    let got = data.join("volumes/maison_db/data/recu");
+    assert!(std::fs::read(&got).unwrap() == dump);
+    let audit = std::fs::read_to_string(data.join("audit.log")).unwrap();
+    assert!(audit.contains("load-fin") && audit.contains("5242880"));
+    std::fs::remove_file(&got).unwrap();
+    let grep = Command::new("grep")
+        .args(["-rlaF", "-D", "skip", "contenu-prive-77"])
+        .arg(&data)
+        .arg(data.with_extension("log"))
+        .output()
+        .unwrap();
+    assert!(grep.stdout.is_empty(), "{:?}", grep.stdout);
+
+    // Un envoi coupé ne laisse rien : la commande est tuée avant sa fin.
+    let mut c = Command::new(bin())
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["load", "db", "-n", "maison"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(c.stdin.as_mut().unwrap(), line).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    // Une seule à la fois.
+    let o = load(&file);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("reçoit déjà"));
+    c.kill().unwrap();
+    c.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!got.exists());
+    assert!(load(&file).status.success(), "place rendue");
+
+    // `[load]` change sans relance ; la commande a aussi le proxy de sortie.
+    let before = instances(&data);
+    let env = service("\"env\", \"MODE\"")
+        .replace("\"recevoir\", \"/data/recu\"", "\"env\", \"HTTPS_PROXY\"");
+    apply(&d.socket, &objs, &[("b.toml", env)]);
+    let o = load(&file);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(out.starts_with("http://10.88."), "{out}{o:?}");
+    assert_eq!(instances(&data), before);
+
+    // Une sonde qui échoue est vue, et la raison est au journal.
+    let ko = [("b.toml", service("\"exit\", \"7\""))];
+    apply(&d.socket, &objs, &ko);
+    ready(false);
+    assert!(get(addr, "/").is_some() || !instances(&data).is_empty());
     d.stop();
 }

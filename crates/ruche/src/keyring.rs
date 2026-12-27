@@ -2,9 +2,11 @@
 //! enveloppées dans l'état. Sert l'API (scellement), le réconciliateur
 //! (lecture des secrets), le proxy (certificats) et les volumes.
 
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-use ruche_api::{Locked, Sealer};
+use ruche_api::{Locked, RekeyError, Sealer};
 use ruche_config::{Kind, Object, ObjectKey, SecretSource};
 use ruche_core::{Name, NamespacePath};
 use ruche_reconcile::SecretError;
@@ -16,10 +18,30 @@ use zeroize::Zeroizing;
 /// Namespace de la plateforme (certificats, compte ACME).
 pub const PLATFORM: &str = "plateforme";
 
-/// Le trousseau.
-pub struct Keyring {
+/// Temps laissé pour ranger les nouvelles parts avant de les confirmer.
+const REKEY_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Clé maître proposée, pas encore en service.
+struct Pending {
+    key: MasterKey,
     check: MasterCheck,
-    master: RwLock<Option<MasterKey>>,
+    since: Instant,
+}
+
+/// Le trousseau.
+///
+/// L'état fait foi : la clé maître est celle qui ouvre la clé du namespace
+/// plateforme. Le témoin sur disque dit seulement pour quelle clé les traces
+/// de la précédente ont été effacées.
+pub struct Keyring {
+    check: PathBuf,
+    /// Vide si verrouillé. Deux clés le temps d'un changement : l'ancienne et
+    /// la nouvelle. Un lecteur garde ce verrou pendant qu'il lit l'état, pour
+    /// ne jamais tomber entre les deux.
+    masters: RwLock<Vec<MasterKey>>,
+    pending: Mutex<Option<Pending>>,
+    /// Pris par ce qui écrit des clés de namespace.
+    writing: tokio::sync::Mutex<()>,
     state: Arc<StateNode>,
     unlocked: watch::Sender<bool>,
 }
@@ -32,16 +54,38 @@ impl std::fmt::Debug for Keyring {
     }
 }
 
+/// Préfixe des clés de namespace enveloppées.
+const NSKEY: &str = "nskey/";
+
 fn nskey_blob(ns: &NamespacePath) -> String {
-    format!("nskey/{ns}")
+    format!("{NSKEY}{ns}")
+}
+
+fn platform_ns() -> NamespacePath {
+    PLATFORM.parse().expect("nom valide")
+}
+
+fn parse(shares: &[String]) -> Result<Vec<Share>, String> {
+    let one =
+        |(i, s): (usize, &String)| Share::from_text(s).map_err(|e| format!("part {} : {e}", i + 1));
+    shares.iter().enumerate().map(one).collect()
+}
+
+/// Efface du disque ce que l'ancienne clé maître ouvrait, puis note que c'est
+/// fait en écrivant le témoin de `key`.
+async fn forget_old_master(state: &StateNode, key: &MasterKey, check: &Path) -> Result<(), String> {
+    state.forget_past().await.map_err(|e| e.to_string())?;
+    MasterCheck::of(key).save(check).map_err(|e| e.to_string())
 }
 
 impl Keyring {
-    /// Trousseau verrouillé.
-    pub fn new(state: Arc<StateNode>, check: MasterCheck) -> Arc<Self> {
+    /// Trousseau verrouillé ; `check` est le chemin du témoin.
+    pub fn new(state: Arc<StateNode>, check: PathBuf) -> Arc<Self> {
         Arc::new(Keyring {
             check,
-            master: RwLock::new(None),
+            masters: RwLock::default(),
+            pending: Mutex::default(),
+            writing: tokio::sync::Mutex::default(),
             state,
             unlocked: watch::Sender::new(false),
         })
@@ -53,11 +97,29 @@ impl Keyring {
         self.unlocked.subscribe()
     }
 
+    fn masters(&self) -> std::sync::RwLockReadGuard<'_, Vec<MasterKey>> {
+        self.masters.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_masters(&self, keys: Vec<MasterKey>) {
+        *self.masters.write().unwrap_or_else(|e| e.into_inner()) = keys;
+    }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Clé enveloppée du namespace, et la clé maître qui l'ouvre.
+    fn keys(&self, ns: &NamespacePath) -> Option<(MasterKey, WrappedKey)> {
+        let masters = self.masters();
+        let wrapped = self.ns_key(ns)?;
+        let master = masters.iter().find(|m| ruche_secrets::opens(m, &wrapped))?;
+        Some((master.clone(), wrapped))
+    }
+
+    /// La clé maître en service.
     fn master(&self) -> Option<MasterKey> {
-        self.master
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.keys(&platform_ns()).map(|(m, _)| m)
     }
 
     fn ns_key(&self, ns: &NamespacePath) -> Option<WrappedKey> {
@@ -66,6 +128,12 @@ impl Keyring {
 
     /// Clé du namespace, créée et enregistrée au besoin (déverrouillé seulement).
     pub async fn ensure_ns_key(&self, ns: &NamespacePath) -> Result<WrappedKey, Locked> {
+        if let Some(k) = self.ns_key(ns) {
+            return Ok(k);
+        }
+        // Une clé enveloppée par l'ancienne clé maître pendant qu'on en change
+        // serait perdue.
+        let _writing = self.writing.lock().await;
         if let Some(k) = self.ns_key(ns) {
             return Ok(k);
         }
@@ -87,26 +155,55 @@ impl Keyring {
         ns: &NamespacePath,
         label: &str,
     ) -> Result<Zeroizing<[u8; 64]>, Locked> {
-        let k = self.ensure_ns_key(ns).await?;
-        let master = self.master().ok_or(Locked)?;
+        self.ensure_ns_key(ns).await?;
+        let (master, k) = self.keys(ns).ok_or(Locked)?;
         ruche_secrets::derive_key(&master, &k, label).map_err(|_| Locked)
     }
 
     #[allow(dead_code)] // branché avec le proxy (tâche 20c)
     fn platform(&self) -> Result<(MasterKey, WrappedKey), String> {
-        let master = self.master().ok_or("Ruche est verrouillé")?;
-        let ns: NamespacePath = PLATFORM.parse().map_err(|_| "namespace plateforme")?;
-        let k = self
-            .ns_key(&ns)
+        self.keys(&platform_ns())
+            .ok_or_else(|| "Ruche est verrouillé".into())
+    }
+
+    /// Reconstitue la clé maître de l'état.
+    fn combine(&self, shares: &[String]) -> Result<MasterKey, String> {
+        let proof = self
+            .ns_key(&platform_ns())
             .ok_or("clé du namespace plateforme absente : état incomplet")?;
-        Ok((master, k))
+        ruche_secrets::unlock_wrapped(&parse(shares)?, &proof).map_err(|e| e.to_string())
+    }
+
+    /// Met en service la clé maître proposée : toutes les clés de namespace
+    /// changent d'enveloppe en une seule écriture, donc une coupure laisse
+    /// tout sous l'ancienne clé ou tout sous la nouvelle.
+    async fn swap(&self, new: &MasterKey) -> Result<(), RekeyError> {
+        let _writing = self.writing.lock().await;
+        let old = self.master().ok_or(RekeyError::Locked)?;
+        let wrapped = {
+            let state = self.state.read();
+            let all = state.blob_keys(NSKEY).map(|k| {
+                let w = WrappedKey::from_bytes(state.blob(k).unwrap_or_default())?;
+                let w = ruche_secrets::rewrap(&old, new, &w)?;
+                Ok((k.to_owned(), w.to_bytes()))
+            });
+            all.collect::<Result<Vec<_>, ruche_secrets::SecretError>>()
+        };
+        // Rien n'est encore écrit : l'ancienne clé reste seule en service.
+        let wrapped = wrapped.map_err(|e| RekeyError::Unchanged(e.to_string()))?;
+        self.set_masters(vec![old, new.clone()]);
+        // En cas d'erreur on ne sait pas si l'écriture a eu lieu : on garde
+        // les deux clés en mémoire, et l'état dira laquelle sert.
+        let done = self.state.write(Command::PutBlobs(wrapped)).await;
+        done.map_err(|e| RekeyError::Unknown(e.to_string()))?;
+        self.set_masters(vec![new.clone()]);
+        Ok(())
     }
 }
 
 impl Sealer for Keyring {
     fn seal(&self, key: &ObjectKey, plaintext: &[u8]) -> Result<SecretSource, Locked> {
-        let master = self.master().ok_or(Locked)?;
-        let ns = self.ns_key(&key.namespace).ok_or(Locked)?;
+        let (master, ns) = self.keys(&key.namespace).ok_or(Locked)?;
         let s = ruche_secrets::seal(&master, &ns, plaintext, key).map_err(|_| Locked)?;
         Ok(SecretSource::Sealed {
             nonce: s.nonce.to_vec(),
@@ -115,10 +212,7 @@ impl Sealer for Keyring {
     }
 
     fn is_locked(&self) -> bool {
-        self.master
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
+        self.masters().is_empty()
     }
 
     fn prepare<'a>(
@@ -128,16 +222,99 @@ impl Sealer for Keyring {
         Box::pin(async move { self.ensure_ns_key(ns).await.map(|_| ()) })
     }
 
+    fn seal_label(&self, ns: &NamespacePath, label: &str, plain: &[u8]) -> Result<Vec<u8>, Locked> {
+        let (master, k) = self.keys(ns).ok_or(Locked)?;
+        ruche_secrets::seal_labeled(&master, &k, plain, label).map_err(|_| Locked)
+    }
+
+    fn open_label(
+        &self,
+        ns: &NamespacePath,
+        label: &str,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, Locked> {
+        let (master, k) = self.keys(ns).ok_or(Locked)?;
+        ruche_secrets::open_labeled(&master, &k, sealed, label)
+            .map(|z| z.to_vec())
+            .map_err(|_| Locked)
+    }
+
     fn unlock(&self, shares: &[String]) -> Result<(), String> {
-        let parsed: Vec<Share> = shares
-            .iter()
-            .map(|s| Share::from_text(s))
-            .collect::<Result<_, _>>()
-            .map_err(|e| e.to_string())?;
-        let master = ruche_secrets::unlock(&parsed, &self.check).map_err(|e| e.to_string())?;
-        *self.master.write().unwrap_or_else(|e| e.into_inner()) = Some(master);
+        let master = self.combine(shares)?;
+        // Changement de clé coupé après l'écriture, ou état restauré : les
+        // traces d'une autre clé sont peut-être encore là.
+        if !MasterCheck::load(&self.check).is_ok_and(|c| c.matches(&master)) {
+            let (state, key, check) = (self.state.clone(), master.clone(), self.check.clone());
+            tokio::spawn(async move {
+                match forget_old_master(&state, &key, &check).await {
+                    Ok(()) => ruche_journal::info!("traces de l'ancienne clé maître effacées"),
+                    Err(e) => ruche_journal::error!(
+                        "traces de l'ancienne clé maître encore sur le disque, nouvel essai au prochain `ruche unlock` : {e}"
+                    ),
+                }
+            });
+        }
+        // Un second `unlock` pendant un changement ne retire aucune clé.
+        let mut masters = self.masters.write().unwrap_or_else(|e| e.into_inner());
+        if masters.is_empty() {
+            masters.push(master);
+        }
+        drop(masters);
         self.unlocked.send_replace(true);
         Ok(())
+    }
+
+    fn rekey_begin(&self, shares: &[String]) -> Result<Vec<String>, RekeyError> {
+        if self.is_locked() {
+            return Err(RekeyError::Locked);
+        }
+        self.combine(shares).map_err(RekeyError::Shares)?;
+        let (key, shares, check) =
+            ruche_secrets::init_master().map_err(|e| RekeyError::Unchanged(e.to_string()))?;
+        *self.pending() = Some(Pending {
+            key,
+            check,
+            since: Instant::now(),
+        });
+        Ok(shares.iter().map(Share::to_text).collect())
+    }
+
+    fn rekey_confirm<'a>(
+        &'a self,
+        shares: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, RekeyError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let new = {
+                let mut pending = self.pending();
+                if pending
+                    .as_ref()
+                    .is_some_and(|p| p.since.elapsed() > REKEY_TTL)
+                {
+                    *pending = None;
+                }
+                let p = pending.as_ref().ok_or(RekeyError::NotPending)?;
+                let parsed = parse(shares).map_err(RekeyError::Shares)?;
+                ruche_secrets::unlock(&parsed, &p.check).map_err(|e| {
+                    RekeyError::Shares(match e {
+                        ruche_secrets::SecretError::WrongShares => {
+                            "ces parts ne sont pas les nouvelles".into()
+                        }
+                        e => e.to_string(),
+                    })
+                })?;
+                // Prise ici : deux confirmations ne font qu'un changement.
+                pending.take().ok_or(RekeyError::NotPending)?.key
+            };
+            self.swap(&new).await?;
+            match forget_old_master(&self.state, &new, &self.check).await {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    ruche_journal::error!("traces de l'ancienne clé maître non effacées : {e}");
+                    Ok(false)
+                }
+            }
+        })
     }
 }
 
@@ -159,8 +336,7 @@ impl ruche_reconcile::Secrets for SecretReader {
         let SecretSource::Sealed { nonce, ciphertext } = source else {
             return Err(SecretError::Missing);
         };
-        let master = self.0.master().ok_or(SecretError::Locked)?;
-        let nsk = self.0.ns_key(ns).ok_or(SecretError::Locked)?;
+        let (master, nsk) = self.0.keys(ns).ok_or(SecretError::Locked)?;
         let nonce: [u8; 24] = nonce.try_into().map_err(|_| SecretError::Missing)?;
         let plain = ruche_secrets::open(&master, &nsk, &Sealed { nonce, ciphertext }, &key)
             .map_err(|_| SecretError::Missing)?;
@@ -190,14 +366,190 @@ impl ruche_proxy::acme::Vault for PlatformVault {
 /// Initialise la clé maître et la clé du namespace plateforme ; renvoie les parts.
 pub async fn init_keys(state: &StateNode) -> Result<([Share; 3], MasterCheck), String> {
     let (master, shares, check) = ruche_secrets::init_master().map_err(|e| e.to_string())?;
-    let ns: NamespacePath = PLATFORM.parse().map_err(|_| "namespace plateforme")?;
     let k = ruche_secrets::new_namespace_key(&master).map_err(|e| e.to_string())?;
     state
         .write(Command::PutBlob {
-            key: nskey_blob(&ns),
+            key: nskey_blob(&platform_ns()),
             value: k.to_bytes(),
         })
         .await
         .map_err(|e| e.to_string())?;
     Ok((shares, check))
+}
+
+#[cfg(test)]
+mod tests {
+    use ruche_state::Options;
+
+    use super::*;
+
+    struct Env {
+        dir: tempfile::TempDir,
+        state: Arc<StateNode>,
+        ring: Arc<Keyring>,
+        shares: Vec<String>,
+    }
+
+    fn ns(s: &str) -> NamespacePath {
+        s.parse().unwrap()
+    }
+
+    impl Env {
+        async fn new() -> Env {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state");
+            let state = StateNode::open(&path, 1, Options::default());
+            let state = Arc::new(state.await.unwrap());
+            let (shares, check) = init_keys(&state).await.unwrap();
+            let path = dir.path().join("master.check");
+            check.save(&path).unwrap();
+            let shares: Vec<String> = shares.iter().map(Share::to_text).collect();
+            let ring = Keyring::new(state.clone(), path);
+            ring.unlock(&shares[..2]).unwrap();
+            Env {
+                dir,
+                state,
+                ring,
+                shares,
+            }
+        }
+
+        /// Un trousseau neuf, comme après un redémarrage.
+        fn restarted(&self) -> Arc<Keyring> {
+            Keyring::new(self.state.clone(), self.dir.path().join("master.check"))
+        }
+
+        fn on_disk(&self, needle: &[u8]) -> bool {
+            let b = std::fs::read(self.dir.path().join("state/raft.redb")).unwrap();
+            b.windows(needle.len()).any(|w| w == needle)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rekey_keeps_the_content_and_drops_the_old_shares() {
+        let e = Env::new().await;
+        let a = ns("a");
+        let volume = e.ring.volume_key(&a, "volume/pg").await.unwrap();
+        let sealed = e.ring.seal_label(&a, "x", b"valeur").unwrap();
+        let old: Vec<Vec<u8>> = ["nskey/a", "nskey/plateforme"]
+            .map(|k| e.state.read().blob(k).unwrap().to_vec())
+            .into();
+        assert!(old.iter().all(|w| e.on_disk(w)));
+
+        let new = e.ring.rekey_begin(&e.shares[1..]).unwrap();
+        assert_eq!(new.len(), 3);
+        // Tant que rien n'est confirmé, seules les anciennes parts servent.
+        e.restarted().unlock(&e.shares[..2]).unwrap();
+        e.restarted().unlock(&new[..2]).unwrap_err();
+        for wrong in [
+            &e.shares[..2],
+            &new[..1],
+            &[new[0].clone(), "RUCHE1-x".into()],
+        ] {
+            let r = e.ring.rekey_confirm(wrong).await;
+            assert!(matches!(r, Err(RekeyError::Shares(_))), "{r:?}");
+        }
+
+        assert_eq!(e.ring.rekey_confirm(&new[1..]).await, Ok(true));
+        let again = e.ring.rekey_confirm(&new[1..]).await;
+        assert_eq!(again, Err(RekeyError::NotPending));
+        for ring in [e.ring.clone(), e.restarted()] {
+            ring.unlock(&e.shares[..2]).unwrap_err();
+            ring.unlock(&[e.shares[0].clone(), new[1].clone()])
+                .unwrap_err();
+            ring.unlock(&[new[0].clone(), new[2].clone()]).unwrap();
+            assert_eq!(ring.open_label(&a, "x", &sealed).unwrap(), b"valeur");
+            assert_eq!(*ring.volume_key(&a, "volume/pg").await.unwrap(), *volume);
+        }
+        assert!(
+            !old.iter().any(|w| e.on_disk(w)),
+            "ancienne enveloppe lisible"
+        );
+        assert_eq!(e.ring.masters().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rekey_needs_the_current_shares_and_an_open_vault() {
+        let e = Env::new().await;
+        let r = e.ring.rekey_begin(&e.shares[..1]);
+        assert!(matches!(r, Err(RekeyError::Shares(_))));
+        let r = e.restarted().rekey_begin(&e.shares);
+        assert_eq!(r, Err(RekeyError::Locked));
+        // Trop tard : la clé préparée est oubliée.
+        let new = e.ring.rekey_begin(&e.shares[..2]).unwrap();
+        e.ring.pending().as_mut().unwrap().since -= REKEY_TTL + Duration::from_secs(1);
+        let r = e.ring.rekey_confirm(&new).await;
+        assert_eq!(r, Err(RekeyError::NotPending));
+        assert!(e.ring.pending().is_none());
+        e.restarted().unlock(&e.shares[..2]).unwrap();
+    }
+
+    /// Coupure après l'écriture, avant le nettoyage : `unlock` le termine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unlock_finishes_an_interrupted_cleanup() {
+        let e = Env::new().await;
+        let old = e.state.read().blob("nskey/plateforme").unwrap().to_vec();
+        let new = e.ring.rekey_begin(&e.shares[..2]).unwrap();
+        let key = e.ring.pending().take().unwrap().key;
+        e.ring.swap(&key).await.unwrap();
+        assert!(e.on_disk(&old), "pas encore nettoyé");
+
+        let ring = e.restarted();
+        ring.unlock(&e.shares[..2]).unwrap_err();
+        ring.unlock(&new[..2]).unwrap();
+        let clean = || MasterCheck::load(&ring.check).unwrap().matches(&key);
+        for _ in 0..100 {
+            if clean() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(clean());
+        assert!(!e.on_disk(&old));
+    }
+
+    /// Lire, sceller et créer des namespaces pendant des changements de clé :
+    /// aucune erreur, aucune clé perdue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_fails_while_the_key_changes() {
+        let e = Env::new().await;
+        let a = ns("a");
+        e.ring.ensure_ns_key(&a).await.unwrap();
+        let sealed = e.ring.seal_label(&a, "x", b"v").unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (ring, a, stop) = (e.ring.clone(), a.clone(), stop.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    ring.open_label(&a, "x", &sealed).unwrap();
+                    n += 1;
+                }
+                n
+            })
+        };
+        let writer = {
+            let (ring, stop) = (e.ring.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    ring.ensure_ns_key(&ns(&format!("n{n}"))).await.unwrap();
+                    n += 1;
+                }
+                n
+            })
+        };
+        let mut shares = e.shares.clone();
+        for _ in 0..10 {
+            shares = e.ring.rekey_begin(&shares[..2]).unwrap();
+            assert_eq!(e.ring.rekey_confirm(&shares[..2]).await, Ok(true));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (read, made) = (reader.await.unwrap(), writer.await.unwrap());
+        assert!(read > 0 && made > 0, "{read} lectures, {made} namespaces");
+        for n in 0..made {
+            let name = ns(&format!("n{n}"));
+            assert!(e.ring.keys(&name).is_some(), "clé de {name} perdue");
+        }
+    }
 }

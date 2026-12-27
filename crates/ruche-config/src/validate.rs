@@ -6,7 +6,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use ruche_core::{Name, NamespacePath, PLATFORM};
+use ruche_core::{Memory, Name, NamespacePath, PLATFORM};
 use toml_edit::{Item, TableLike};
 
 use crate::diag::{Diagnostic, SourceMap};
@@ -196,6 +196,40 @@ impl Cx<'_> {
         }
     }
 
+    /// Mots d'une commande. Ils se lisent dans `ruche get`, dans l'audit et
+    /// dans la liste des processus : un secret n'a rien à y faire.
+    fn words(&mut self, sec: &Sec<'_>, key: &str) -> Option<Vec<String>> {
+        let v = self.str_list(sec, key)?;
+        let span = Cx::item_span(sec, key);
+        if v.iter().any(|w| w.contains('\0')) {
+            self.err("R0207", format!("`{key}` contient un octet nul"), span);
+            return None;
+        }
+        if v.iter().any(|w| ruche_core::declared_secret("", w)) {
+            self.warnings.push(
+                Diagnostic::warning("W0203", format!("`{key}` contient un secret en clair"))
+                    .at(self.map, span)
+                    .label("visible dans `ruche get`, l'audit et la liste des processus")
+                    .help("donnez-le par un fichier, avec la section `[secrets]`"),
+            );
+        }
+        Some(v)
+    }
+
+    /// Commande : au moins un programme.
+    fn program(&mut self, sec: &Sec<'_>, key: &str) -> Option<Vec<String>> {
+        let v = self.words(sec, key)?;
+        if v.first().is_none_or(String::is_empty) {
+            let span = Cx::item_span(sec, key);
+            self.err("R0207", format!("`{key}` ne nomme aucun programme"), span)
+                .help = Some(format!(
+                "par exemple `{key} = [\"/bin/programme\", \"argument\"]`"
+            ));
+            return None;
+        }
+        Some(v)
+    }
+
     fn port_list(&mut self, sec: &Sec<'_>, key: &str) -> Option<Vec<u16>> {
         let item = sec.t.get(key)?;
         let arr = item.as_array().map(|a| {
@@ -324,7 +358,9 @@ impl FromStr for ImageRef {
         }
         let (registry, repository) = match name.split_once('/') {
             Some((first, rest))
-                if first.contains('.') || first.contains(':') || first == "localhost" =>
+                if first.contains('.')
+                    || first.contains(':')
+                    || matches!(first, "localhost" | "local") =>
             {
                 (first.to_owned(), rest.to_owned())
             }
@@ -408,6 +444,8 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
         Kind::Envol => envol_obj(cx, &root, name, namespace),
         Kind::Secret => secret_obj(cx, &root, name, namespace),
         Kind::Policy => policy_obj(cx, &root, name, namespace),
+        Kind::Personne => personne_obj(cx, &root, name, namespace),
+        Kind::Droit => droit_obj(cx, &root, name, namespace),
     }
 }
 
@@ -421,7 +459,10 @@ fn namespace_obj(
     name: Name,
     parent: NamespacePath,
 ) -> Option<Object> {
-    cx.unknown_keys(root, &allowed(&["registres", "domaines", "ports_tcp"]));
+    cx.unknown_keys(
+        root,
+        &allowed(&["registres", "domaines", "ports_tcp", "trace", "images"]),
+    );
     let path_str = if parent.is_platform() {
         name.to_string()
     } else {
@@ -445,6 +486,10 @@ fn namespace_obj(
     let registries = cx.str_list(root, "registres").unwrap_or_default();
     let domains = cx.str_list(root, "domaines").unwrap_or_default();
     let quota = cx.opt_int(root, "ports_tcp", 290).unwrap_or(0);
+    let trace = cx.section(root.t, "trace").and_then(|s| trace_copy(cx, &s));
+    let image_level = cx
+        .section(root.t, "images")
+        .and_then(|s| image_level(cx, &s));
     Some(Object::Namespace(NamespaceSpec {
         name,
         parent,
@@ -452,7 +497,123 @@ fn namespace_obj(
         registries,
         domains,
         tcp_port_quota: u16::try_from(quota).unwrap_or(0),
+        trace,
+        image_level,
     }))
+}
+
+fn image_level(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Level> {
+    cx.unknown_keys(s, &["niveau"]);
+    let v = cx.req_str(s, "niveau", "niveau = \"durci\"")?;
+    let msg = match v.as_str() {
+        "compat" => return Some(Level::Compat),
+        "durci" => return Some(Level::Durci),
+        "signe" | "signé" => {
+            "niveau `signe` pas encore disponible : prévu avec la signature des images".to_owned()
+        }
+        v => format!("niveau `{v}` inconnu"),
+    };
+    let span = Cx::item_span(s, "niveau");
+    cx.err("R0820", msg, span).help = Some(
+        "niveaux : \"durci\" (l'image respecte le profil Ruche), \"compat\" (toute image épinglée)"
+            .into(),
+    );
+    None
+}
+
+/// Règles du profil dont un manque bloque, donc qui admettent une exception.
+const EXCEPTION_RULES: [&str; 6] = ["P1", "P2", "P3", "P5", "P9", "P10"];
+
+/// Chemin acceptable pour un dossier en mémoire.
+pub fn tmpfs_path(p: &str) -> bool {
+    p.starts_with('/') && p.len() > 1 && p.split('/').all(|c| c != ".." && c != ".")
+}
+
+/// `exceptions = ["P10:/chemin/exact"]`
+fn image_exceptions(cx: &mut Cx<'_>, s: &Sec<'_>) -> Vec<String> {
+    let list = cx.str_list(s, "exceptions").unwrap_or_default();
+    for e in &list {
+        let (rule, what) = e.split_once(':').unwrap_or((e, ""));
+        let msg = if !EXCEPTION_RULES.contains(&rule) {
+            format!("exception `{e}` : règle inconnue, ou qui ne bloque pas")
+        } else if what.is_empty() || what.contains('*') {
+            format!("exception `{e}` : un chemin exact est attendu, sans `*`")
+        } else {
+            continue;
+        };
+        let span = Cx::item_span(s, "exceptions");
+        cx.err("R0822", msg, span).help = Some(format!(
+            "forme : `\"P10:/usr/lib/python3/test/clef.pem\"` ; règles : {}",
+            EXCEPTION_RULES.join(", ")
+        ));
+    }
+    list
+}
+
+fn trace_copy(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<TraceCopy> {
+    cx.unknown_keys(
+        s,
+        &["url", "region", "identifiant", "secret", "retention_jours"],
+    );
+    let url = cx.req_str(
+        s,
+        "url",
+        "url = \"https://s3.eu-west-3.amazonaws.com/seau\"",
+    );
+    let bad = url.as_deref().is_some_and(|u| !object_url(u));
+    if bad {
+        let span = Cx::item_span(s, "url");
+        cx.err(
+            "R0260",
+            "adresse attendue : `https://hôte/seau` ou `https://hôte/seau/préfixe`",
+            span,
+        )
+        .help = Some("lettres, chiffres, `-`, `_` et `.` seulement, sans `?` ni `#`".into());
+    }
+    let region = cx.req_str(s, "region", "region = \"eu-west-3\"");
+    let key_id = cx.req_str(s, "identifiant", "identifiant = \"AKIA…\"");
+    for (key, v) in [("region", &region), ("identifiant", &key_id)] {
+        let word = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+        if v.as_deref()
+            .is_some_and(|v| v.is_empty() || !v.bytes().all(word))
+        {
+            let span = Cx::item_span(s, key);
+            cx.err("R0260", format!("`{key}` : valeur impossible"), span);
+        }
+    }
+    let secret = cx.parsed(s, "secret", "secret = \"s3-trace\"", true);
+    let days = cx.opt_int(s, "retention_jours", 3650).unwrap_or(365);
+    if days == 0 {
+        let span = Cx::item_span(s, "retention_jours");
+        cx.err("R0260", "`retention_jours` : au moins 1", span);
+    }
+    Some(TraceCopy {
+        url: url.filter(|_| !bad)?,
+        region: region?,
+        key_id: key_id?,
+        secret: secret?,
+        retention_days: u16::try_from(days).ok()?,
+    })
+}
+
+/// `https://hôte[:port]/seau[/préfixe]`, sans rien qui demande d'être échappé
+/// dans la signature des requêtes.
+fn object_url(u: &str) -> bool {
+    let Some((host, path)) = u.strip_prefix("https://").and_then(|r| r.split_once('/')) else {
+        return false;
+    };
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    let (name, port) = host.split_once(':').unwrap_or((host, "443"));
+    word(name)
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+        && path
+            .trim_end_matches('/')
+            .split('/')
+            .all(|p| word(p) && p != "." && p != "..")
 }
 
 fn service_obj(
@@ -473,14 +634,45 @@ fn service_obj(
             "tmpfs",
             "ports",
             "export",
+            "secrets",
+            "trace",
+            "command",
+            "args",
+            "load",
         ]),
     );
     let ports = cx.port_list(root, "ports").unwrap_or_default();
     let export = cx.opt_bool(root, "export").unwrap_or(false);
+    let trace = match cx.opt_str(root, "trace").as_deref() {
+        None | Some("refuse") => false,
+        Some("autorise") => true,
+        Some(other) => {
+            let span = Cx::item_span(root, "trace");
+            cx.err(
+                "R0206",
+                format!("valeur `{other}` inconnue pour `trace`"),
+                span,
+            )
+            .help = Some("valeurs permises : \"refuse\" (défaut), \"autorise\"".into());
+            false
+        }
+    };
 
+    let command = cx.program(root, "command");
+    let args = cx.words(root, "args");
+    let load = cx.section(r, "load").and_then(|s| {
+        cx.unknown_keys(&s, &["command"]);
+        if !s.t.contains_key("command") {
+            cx.missing(&s, "command", "command = [\"psql\", \"-U\", \"postgres\"]");
+        }
+        cx.program(&s, "command")
+    });
+
+    let mut exceptions = Vec::new();
     let image = match cx.section(r, "image") {
         Some(s) => {
-            cx.unknown_keys(&s, &["ref"]);
+            cx.unknown_keys(&s, &["ref", "exceptions"]);
+            exceptions = image_exceptions(cx, &s);
             cx.parsed::<ImageRef>(
                 &s,
                 "ref",
@@ -524,7 +716,7 @@ fn service_obj(
         for (k, item) in s.t.iter() {
             let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
             if let Some(v) = item.as_str() {
-                if looks_secret(k) {
+                if ruche_core::looks_secret(k, v) {
                     cx.warnings.push(
                         Diagnostic::warning(
                             "W0201",
@@ -546,6 +738,17 @@ fn service_obj(
                 };
                 cx.unknown_keys(&sub, &["secret"]);
                 if let Some(n) = cx.parsed::<Name>(&sub, "secret", "{ secret = \"nom\" }", true) {
+                    cx.warnings.push(
+                        Diagnostic::warning(
+                            "W0202",
+                            format!("le secret `{n}` passe par une variable d'environnement"),
+                        )
+                        .at(cx.map, span)
+                        .label("visible de tout le processus et de ses enfants")
+                        .help(format!(
+                            "si l'application sait lire un fichier, ajoutez `[secrets]` avec `{n} = \"/run/secrets/{n}\"` et donnez-lui ce chemin"
+                        )),
+                    );
                     env.insert(k.to_owned(), EnvValue::Secret(n));
                 }
             } else {
@@ -558,21 +761,9 @@ fn service_obj(
         }
     }
 
-    let mut tmpfs = Vec::new();
-    for p in cx.str_list(root, "tmpfs").unwrap_or_default() {
-        let clean =
-            p.starts_with('/') && p.len() > 1 && p.split('/').all(|c| c != ".." && c != ".");
-        if clean {
-            tmpfs.push(p);
-        } else {
-            let span = Cx::item_span(root, "tmpfs");
-            cx.err("R0212", format!("chemin tmpfs `{p}` invalide"), span)
-                .help = Some(
-                "utilisez un chemin absolu dans le conteneur, sans `..`, par exemple `/var/cache/nginx`"
-                    .into(),
-            );
-        }
-    }
+    let secret_files = secret_files(cx, r);
+
+    let (tmpfs, tmpfs_sizes) = tmpfs(cx, root, resources.as_ref().map(|r| r.memory));
 
     let mut volumes = BTreeMap::new();
     if let Some(s) = cx.section(r, "volumes") {
@@ -608,7 +799,14 @@ fn service_obj(
                     .help =
                     Some("utilisez un chemin absolu dans le conteneur, par exemple `/data`".into());
             }
-            let size = cx.parsed(&sub, "size", "size = \"1Gi\"", false);
+            let size: Option<Memory> = cx.parsed(&sub, "size", "size = \"1Gi\"", false);
+            if let Some(s) = size
+                && s.0 < 1 << 20
+            {
+                let span = Cx::item_span(&sub, "size");
+                cx.err("R0214", format!("volume `{k}` de {} octets", s.0), span)
+                    .help = Some("ajoutez l'unité, par exemple `size = \"5Gi\"`".into());
+            }
             if let (Some(n), Some(path)) = (vname, path) {
                 volumes.insert(n, VolumeSpec { path, size });
             }
@@ -625,9 +823,115 @@ fn service_obj(
         env,
         volumes,
         tmpfs,
+        tmpfs_sizes,
         ports,
         export,
+        secret_files,
+        trace,
+        image_exceptions: exceptions,
+        command,
+        args,
+        load,
     }))
+}
+
+/// `tmpfs = ["/chemin", { path = "/chemin", size = "256Mi" }]`. Une taille
+/// au-delà de la mémoire du service ne servirait à rien : le noyau tuerait
+/// l'application avant qu'elle soit atteinte.
+fn tmpfs(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    memory: Option<Memory>,
+) -> (Vec<String>, BTreeMap<String, Memory>) {
+    let (mut paths, mut sizes) = (Vec::new(), BTreeMap::new());
+    let Some(item) = root.t.get("tmpfs") else {
+        return (paths, sizes);
+    };
+    let Some(list) = item.as_array() else {
+        cx.wrong_type(root, "tmpfs", TMPFS_FORM);
+        return (paths, sizes);
+    };
+    for v in list {
+        let span = v.span().unwrap_or(0..0);
+        let (path, size) = if let Some(p) = v.as_str() {
+            (Some(p.to_owned()), None)
+        } else if let Some(t) = v.as_inline_table() {
+            let sub = Sec {
+                t,
+                label: "tmpfs".into(),
+                span: span.clone(),
+            };
+            cx.unknown_keys(&sub, &["path", "size"]);
+            let path = cx.req_str(&sub, "path", "path = \"/var/cache/nginx\"");
+            let size: Option<Memory> = cx.parsed(&sub, "size", "size = \"256Mi\"", false);
+            (path, size)
+        } else {
+            cx.wrong_type(root, "tmpfs", TMPFS_FORM);
+            continue;
+        };
+        let Some(path) = path else { continue };
+        if !tmpfs_path(&path) {
+            cx.err("R0212", format!("chemin tmpfs `{path}` invalide"), span)
+                .help = Some(
+                "utilisez un chemin absolu dans le conteneur, sans `..`, par exemple `/var/cache/nginx`"
+                    .into(),
+            );
+            continue;
+        }
+        if let Some(size) = size {
+            if memory.is_some_and(|m| size > m) {
+                let msg = format!("le tmpfs `{path}` est plus grand que la mémoire du service");
+                cx.err("R0213", msg, span).help = Some(
+                    "un tmpfs compte dans `memory` : augmentez-la, ou utilisez un volume".into(),
+                );
+            }
+            sizes.insert(path.clone(), size);
+        }
+        paths.push(path);
+    }
+    (paths, sizes)
+}
+
+const TMPFS_FORM: &str = "une liste de chemins ou de `{ path = \"/chemin\", size = \"256Mi\" }`";
+
+/// Section `[secrets]` : `nom = "/run/secrets/fichier"`.
+fn secret_files(cx: &mut Cx<'_>, root: &dyn TableLike) -> BTreeMap<Name, String> {
+    const DIR: &str = "/run/secrets/";
+    let mut out: BTreeMap<Name, String> = BTreeMap::new();
+    let Some(s) = cx.section(root, "secrets") else {
+        return out;
+    };
+    for (k, _) in s.t.iter() {
+        let name = match k.parse::<Name>() {
+            Ok(n) => n,
+            Err(e) => {
+                let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
+                cx.err("R0111", format!("{e}"), span);
+                continue;
+            }
+        };
+        let Some(path) = cx.opt_str(&s, k) else {
+            continue;
+        };
+        let ok = path
+            .strip_prefix(DIR)
+            .is_some_and(|f| !matches!(f, "" | "." | "..") && !f.contains(['/', '\0']));
+        let twice = out.values().any(|p| *p == path);
+        if ok && !twice {
+            out.insert(name, path);
+            continue;
+        }
+        let msg = if twice {
+            format!("deux secrets vont dans `{path}`")
+        } else {
+            format!("`{path}` n'est pas un fichier de {DIR}")
+        };
+        let span = Cx::item_span(&s, k);
+        cx.err("R0204", msg, span).help = Some(format!(
+            "un secret se monte directement dans {DIR}, par exemple `{k} = \"{DIR}{k}\"`"
+        ));
+    }
+    out
 }
 
 fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
@@ -677,23 +981,9 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
             cx.opt_bool(s, "tcp");
             cx.port(s, "port", true).map(|port| Probe::Tcp { port })
         }
-        _ => cx.str_list(s, "exec").map(|cmd| Probe::Exec { cmd }),
+        _ => cx.program(s, "exec").map(|cmd| Probe::Exec { cmd }),
     };
     (probe, timing)
-}
-
-fn looks_secret(key: &str) -> bool {
-    let k = key.to_ascii_uppercase();
-    [
-        "PASSWORD",
-        "PASSWD",
-        "SECRET",
-        "TOKEN",
-        "API_KEY",
-        "PRIVATE_KEY",
-    ]
-    .iter()
-    .any(|w| k.contains(w))
 }
 
 fn porte_obj(
@@ -859,7 +1149,7 @@ fn secret_obj(
     name: Option<Name>,
     namespace: Option<NamespacePath>,
 ) -> Option<Object> {
-    cx.unknown_keys(root, &allowed(&["valeur", "generer"]));
+    cx.unknown_keys(root, &allowed(&["valeur", "generer", "usage", "remplace"]));
     let source = match (
         root.t.contains_key("valeur"),
         root.t.contains_key("generer"),
@@ -889,10 +1179,38 @@ fn secret_obj(
             None
         }
     };
+    let usage = match cx.opt_str(root, "usage").as_deref() {
+        None | Some("service") => Usage::Service,
+        Some("debug") => Usage::Debug,
+        Some(other) => {
+            let span = Cx::item_span(root, "usage");
+            cx.err(
+                "R0241",
+                format!("valeur `{other}` inconnue pour `usage`"),
+                span,
+            )
+            .help = Some("valeurs permises : \"service\" (défaut), \"debug\"".into());
+            Usage::Debug
+        }
+    };
+    let replaces: Option<Name> = cx.parsed(root, "remplace", "remplace = \"db-url\"", false);
+    if replaces.is_some() && usage == Usage::Service {
+        let span = Cx::item_span(root, "remplace");
+        cx.err(
+            "R0241",
+            "`remplace` ne s'applique qu'à un secret de débogage",
+            span,
+        )
+        .help = Some("ajoutez `usage = \"debug\"`".into());
+    }
     Some(Object::Secret(SecretSpec {
         name: name?,
         namespace: namespace?,
         source: source?,
+        usage,
+        replaces,
+        generated: None,
+        modified: None,
     }))
 }
 
@@ -904,7 +1222,7 @@ fn policy_obj(
 ) -> Option<Object> {
     cx.unknown_keys(
         root,
-        &allowed(&["tls_min", "hsts", "limite_par_ip", "sources_tcp"]),
+        &allowed(&["tls_min", "hsts", "limite_par_ip", "sources_tcp", "debug"]),
     );
     let tls_min = match cx.opt_str(root, "tls_min").as_deref() {
         None | Some("1.2") => TlsVersion::V1_2,
@@ -919,6 +1237,10 @@ fn policy_obj(
     let hsts = cx.opt_bool(root, "hsts").unwrap_or(true);
     let rate = cx.opt_int(root, "limite_par_ip", 1_000_000).unwrap_or(100);
     let sources = cx.str_list(root, "sources_tcp").unwrap_or_default();
+    let debug = cx
+        .section(root.t, "debug")
+        .map(|s| debug_policy(cx, &s))
+        .unwrap_or_default();
     if let Some(ns) = &namespace
         && !ns.is_platform()
     {
@@ -936,5 +1258,117 @@ fn policy_obj(
         hsts,
         rate_limit_per_ip: u32::try_from(rate).unwrap_or(100),
         tcp_sources: sources,
+        debug,
+    }))
+}
+
+fn debug_policy(cx: &mut Cx<'_>, s: &Sec<'_>) -> DebugPolicy {
+    cx.unknown_keys(s, &["outils", "outils_trace", "depots"]);
+    let image = "ghcr.io/moi/debug@sha256:<empreinte>";
+    let repositories = cx.str_list(s, "depots").unwrap_or_default();
+    let bad = repositories.iter().find(|d| {
+        d.is_empty()
+            || !d
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    });
+    if let Some(d) = bad {
+        let span = Cx::item_span(s, "depots");
+        cx.err(
+            "R0252",
+            format!("dépôt `{d}` : un nom de domaine est attendu"),
+            span,
+        )
+        .help = Some("par exemple `depots = [\"dl-cdn.alpinelinux.org\"]`".into());
+    }
+    DebugPolicy {
+        tools: cx.parsed(s, "outils", image, false),
+        trace_tools: cx.parsed(s, "outils_trace", image, false),
+        repositories,
+    }
+}
+
+fn personne_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_keys(root, &allowed(&["uid"]));
+    if namespace.as_ref().is_some_and(|n| !n.is_platform()) {
+        let span = Cx::item_span(root, "namespace");
+        cx.err(
+            "R1102",
+            "les personnes vivent dans le namespace `plateforme`",
+            span,
+        )
+        .help = Some("ce qu'une personne peut faire ailleurs s'écrit dans un objet `droit`".into());
+    }
+    if !root.t.contains_key("uid") {
+        cx.missing(root, "uid", "uid = 1001");
+    }
+    let uid = cx.opt_int(root, "uid", i64::from(u32::MAX) - 1);
+    if uid == Some(0) {
+        let span = Cx::item_span(root, "uid");
+        cx.err("R1102", "root n'est pas une personne", span).help =
+            Some("donnez à chacun son propre compte Unix (`id -u alice`)".into());
+    }
+    Some(Object::Personne(PersonneSpec {
+        name: name?,
+        namespace: namespace?,
+        uid: u32::try_from(uid?).ok()?,
+    }))
+}
+
+fn droit_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_keys(root, &allowed(&["personne", "droits"]));
+    let person: Option<Name> = cx.parsed(root, "personne", "personne = \"alice\"", true);
+    if !root.t.contains_key("droits") {
+        cx.missing(root, "droits", "droits = [\"debug\"]");
+    }
+    let list = cx.str_list(root, "droits")?;
+    let span = Cx::item_span(root, "droits");
+    let known: Vec<&str> = RightName::ALL.iter().map(|r| r.as_str()).collect();
+    let known = format!("droits connus : {}", known.join(", "));
+    if list.is_empty() {
+        cx.err("R1103", "aucun droit accordé", span.clone()).help = Some(known.clone());
+    }
+    let mut rights = Vec::new();
+    for l in &list {
+        match RightName::ALL.into_iter().find(|r| r.as_str() == l) {
+            Some(r) if !rights.contains(&r) => rights.push(r),
+            Some(_) => {}
+            None => {
+                cx.err("R1103", format!("droit inconnu `{l}`"), span.clone())
+                    .help = Some(known.clone());
+            }
+        }
+    }
+    if let Some(ns) = &namespace {
+        if ns.depth() > 1 && rights.contains(&RightName::Admin) {
+            cx.err(
+                "R1103",
+                "`admin` se donne sur un namespace de niveau 2, pas sur un projet",
+                span.clone(),
+            )
+            .help = Some("pour un projet, utilisez `membre`".into());
+        }
+        if ns.is_platform() && rights.contains(&RightName::Membre) {
+            cx.err("R1103", "`membre` ne se donne pas sur `plateforme`", span)
+                .help = Some("nommez le namespace, ou utilisez `admin`".into());
+        }
+    }
+    Some(Object::Droit(DroitSpec {
+        name: name?,
+        namespace: namespace?,
+        person: person?,
+        rights,
+        granted_by: None,
+        granted_at: None,
     }))
 }
