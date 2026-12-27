@@ -289,7 +289,7 @@ pub fn services(statut: &Value, b: &mut Bilan) {
         b.constats.push(
             Constat::new("W1608", Theme::Disque, "la taille des volumes n'est pas imposée")
                 .detail(format!("Un volume peut remplir tout l'espace de Ruche : {}.", sans_quota.join(", ")))
-                .detail("Le disque de Ruche a été préparé sans quotas.")
+                .detail("Le disque de Ruche a été préparé sans quotas, ou ce noyau n'a pas le module quota_v2 (sur Ubuntu : paquet linux-generic, puis redémarrage).")
                 .remede("arrête les services un moment ; voir « Limiter la taille des volumes » dans docs/guide-installation.md"),
         );
     }

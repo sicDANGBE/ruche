@@ -1,6 +1,6 @@
 # Ruche, santé : plan d'implémentation (étape 1, `ruche doctor`)
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Objectif :** `ruche doctor` dit ce qui ne va pas sur une machine, la cause d'abord, et quoi faire, même si Ruche est arrêté, verrouillé ou figé.
 
@@ -71,8 +71,8 @@ Les constats de `ruche install` gardent leur code (`W0014` pour ufw, `R0013` pou
 - `fn borne(cmd: Command, delai: Duration) -> Result<Sortie, String>` : tue puis abandonne le fils, sans l'attendre.
 - `ruche __sante dossier|fichier <chemin>` : place, lecture d'essai, dernières erreurs du journal de Ruche, en JSON.
 
-- [ ] Tests : `a_stuck_command_is_abandoned` (`sleep 30`, 300 ms : rend la main en moins de 2 s, dit « ne répond pas »), `big_output_does_not_block` (1 Mio), `exit_code_is_kept`.
-- [ ] Coder, tests verts, commit.
+- [x] Tests : `a_stuck_command_is_abandoned` (`sleep 30`, 300 ms : rend la main en moins de 2 s, dit « ne répond pas »), `big_output_does_not_block` (1 Mio), `exit_code_is_kept`.
+- [x] Coder, tests verts, commit.
 
 ### Tâche 2 : le disque, jusqu'au matériel
 
@@ -80,8 +80,8 @@ Les constats de `ruche install` gardent leur code (`W0014` pour ufw, `R0013` pou
 
 **Produit :** `fn examiner(m: &Machine, data: &Path, noyau: &Noyau, b: &mut Bilan)` ; `struct Noyau(Vec<Ligne>)` rempli par `journalctl -k -o short-unix --since=-7days` ; `fn chaine(m, data) -> Result<Chaine, String>` (montage, fichier-disque, disques physiques par `slaves` et partitions).
 
-- [ ] Tests, avec un faux `/sys` et de vraies lignes du noyau : `usb_disk_with_io_errors_is_the_cause`, `loop_errors_with_full_host_blame_the_space`, `old_crc_count_is_not_an_alarm`, `recent_crc_errors_name_the_cable`, `lvm_and_crypt_reach_the_disk`, `smart_failure_and_wear`, `usb_without_smart_is_not_examined`, `read_only_remount`, `errors_of_another_disk_are_ignored`.
-- [ ] Coder, tests verts, commit.
+- [x] Tests, avec un faux `/sys` et de vraies lignes du noyau : `usb_disk_with_io_errors_is_the_cause`, `loop_errors_with_full_host_blame_the_space`, `old_crc_count_is_not_an_alarm`, `recent_crc_errors_name_the_cable`, `lvm_and_crypt_reach_the_disk`, `smart_failure_and_wear`, `usb_without_smart_is_not_examined`, `read_only_remount`, `errors_of_another_disk_are_ignored`.
+- [x] Coder, tests verts, commit.
 
 ### Tâche 3 : démon, services, certificats, machines
 
@@ -89,15 +89,15 @@ Les constats de `ruche install` gardent leur code (`W0014` pour ufw, `R0013` pou
 
 **Produit :** `GET /v1/sante` (administrateur de la plateforme) → `{ version, certificats: [{ hote, expire, erreur, prochain_essai }] }` ; `Operator::certificats(&self) -> Vec<Certificat>`, vide par défaut.
 
-- [ ] Tests : `locked_ruche_explains_waiting_services` (un seul constat, services en `suites`), `services_blocked_by_the_disk_hang_under_it`, `stopped_services_are_fine`, `refused_certificate_gives_reason_and_next_try`, `absent_machine_and_version_gap`, `frozen_daemon`, `replaced_binary` ; API : refus à un compte ordinaire.
-- [ ] Coder, tests verts, commit.
+- [x] Tests : `locked_ruche_explains_waiting_services` (un seul constat, services en `suites`), `services_blocked_by_the_disk_hang_under_it`, `stopped_services_are_fine`, `refused_certificate_gives_reason_and_next_try`, `absent_machine_and_version_gap`, `frozen_daemon`, `replaced_binary` ; API : refus à un compte ordinaire.
+- [x] Coder, tests verts, commit.
 
 ### Tâche 4 : réseau et système
 
 **Fichiers :** créer `sante/{reseau,systeme}.rs` ; modifier `ruche-net/src/nft.rs` (`present()`), `install/host.rs` (`pare_feu`, `overlap` visibles).
 
-- [ ] Tests : `docker_with_br_netfilter_drops`, `docker_rule_already_there`, `docker_without_br_netfilter_is_fine`, `memory_and_clock`.
-- [ ] Coder, tests verts, commit.
+- [x] Tests : `docker_with_br_netfilter_drops`, `docker_rule_already_there`, `docker_without_br_netfilter_is_fine`, `memory_and_clock`.
+- [x] Coder, tests verts, commit.
 
 ### Tâche 5 : la commande
 
@@ -107,10 +107,10 @@ Les constats de `ruche install` gardent leur code (`W0014` pour ufw, `R0013` pou
 
 La ligne de `status` ne vient que de ce que `/v1/status` sait déjà (verrou, services en panne) : lancer `doctor` à chaque `status` serait lent. Les autres contrôles y entreront avec les contrôles réguliers de l'étape 2.
 
-- [ ] Tests : `cause_comes_first`, `control_characters_are_removed`, `ordinary_account_sees_what_was_not_examined`, `report_has_no_domain_nor_address`, `exit_codes`, `every_code_is_in_the_guide`.
-- [ ] Coder, guide, journal des versions, tests verts, commit.
+- [x] Tests : `cause_comes_first`, `control_characters_are_removed`, `ordinary_account_sees_what_was_not_examined`, `report_has_no_domain_nor_address`, `exit_codes`, `every_code_is_in_the_guide`.
+- [x] Coder, guide, journal des versions, tests verts, commit.
 
 ### Tâche 6 : vraies pannes
 
-- [ ] Sur une machine jetable, en root : disque en erreur (`dmsetup error`), disque hôte plein sous un fichier à trous, démon figé (`kill -STOP`), table nft effacée. `doctor` nomme la bonne cause à chaque fois.
-- [ ] Série complète, CI verte, PR prête.
+- [x] Sur une machine jetable, en root : disque en erreur (`dmsetup error`), disque hôte plein sous un fichier à trous, démon figé (`kill -STOP`), table nft effacée. `doctor` nomme la bonne cause à chaque fois.
+- [x] Série complète, CI verte, PR prête.

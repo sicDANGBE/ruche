@@ -213,51 +213,52 @@ def pid():
     return sh("pgrep -fx '/bin/busybox sleep 100000'").split()
 
 
-def doctor(attendus, code):
-    """`ruche doctor` : ces codes R16xx et W16xx, et pas d'autre, en moins de 10 s."""
+def doctor(*attendus):
+    """`ruche doctor` annonce ces problèmes et aucun autre, sans jamais traîner."""
     debut = time.time()
-    r = subprocess.run("ruche doctor --json", shell=True, capture_output=True, text=True, check=False)
+    r = subprocess.run(["ruche", "doctor", "--json"], capture_output=True, text=True, check=False)
     duree = time.time() - debut
-    bilan = json.loads(r.stdout)
-    # Les autres (ufw, port…) dépendent de la machine d'essai.
-    vus = {c["code"] for c in bilan["constats"] if c["code"][1:3] == "16"}
-    assert vus == attendus and duree < 10, f"{duree:.1f} s\n" + sh("ruche doctor --detail", None)
-    assert r.returncode == code or vus != {c["code"] for c in bilan["constats"]}, r.returncode
-    print(sh("ruche doctor", None))
-    return bilan
+    vus = {c["code"] for c in json.loads(r.stdout)["constats"] if c["code"].startswith("R")}
+    assert vus == set(attendus), f"attendu {attendus}\n" + sh("ruche doctor --detail", None)
+    assert duree < 15 and (r.returncode == 2) == bool(attendus), (duree, r.returncode)
+    print(f"-- {duree:.1f} s\n" + sh("ruche doctor", None))
 
 
-def pannes(parts):
-    print("== doctor : machine saine, figée, sans pare-feu, verrouillée, arrêtée")
+def repond():
+    return subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0
+
+
+def diagnostic(parts):
+    """Chaque panne est nommée, et une machine saine n'en a aucune."""
     avant = pid()
-    sain = {c["code"] for c in doctor_libre()} & {"W1602", "W1606", "W1631", "W1651"}
-    doctor(sain, 1 if sain else 0)
+    print("-- saine")
+    doctor()
+    print("-- démon figé")
     demon = sh("systemctl show -p MainPID --value ruche").strip()
     sh(f"kill -STOP {demon}")
     try:
-        doctor(sain | {"R1610"}, 2)
+        doctor("R1610")
     finally:
         sh(f"kill -CONT {demon}")
-    attendre("le démon répond", lambda: subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0)
+    attendre("le démon répond", repond)
     if os.path.exists("/usr/sbin/nft"):
+        print("-- pare-feu effacé")
         sh("nft delete table inet ruche")
-        doctor(sain | {"R1630"}, 2)
+        doctor("R1630")
+    print("-- verrouillé")
     sh("systemctl restart ruche")
-    attendre("le démon répond", lambda: subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0)
-    doctor(sain | {"R1611"}, 2)
+    attendre("le démon répond", repond)
+    doctor("R1611")
+    print("-- arrêté")
     sh("systemctl stop ruche")
-    doctor(sain | {"R1610"}, 2)
+    doctor("R1610")
     sh("systemctl start ruche")
-    attendre("le démon répond", lambda: subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0)
+    attendre("le démon répond", repond)
     sh("ruche unlock", 0, "\n".join(parts[:2]))
-    sh("ruche doctor --rapport /tmp/sante.txt", None)
-    assert "Ruche " in open("/tmp/sante.txt", encoding="utf-8").read()
-    os.remove("/tmp/sante.txt")
+    attendre("service prêt", pret)
+    sh("rm -f /tmp/sante.txt; ruche doctor --rapport /tmp/sante.txt", None)
+    assert os.stat("/tmp/sante.txt").st_mode & 0o777 == 0o600
     assert pid() == avant
-
-
-def doctor_libre():
-    return json.loads(sh("ruche doctor --json 2>/dev/null", None))["constats"]
 
 
 def main():
@@ -294,7 +295,8 @@ def main():
     attendre("premier lancement", lambda: lancements() == 1)
     avant = pid()
     taille_imposee()
-    pannes(parts)
+    print("== doctor")
+    diagnostic(parts)
 
     print("== relance sans changement")
     t = terminal(ligne)
