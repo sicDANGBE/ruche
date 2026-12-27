@@ -1,7 +1,7 @@
 # Ruche : plusieurs machines (conception)
 
 - Date : 2026-12-27
-- Statut : **en attente de validation par romeo**. Rien n'est codé.
+- Statut : **validé par romeo le 2026-12-27**, VPS témoin. Plan : `docs/superpowers/plans/2026-12-27-ruche-cluster.md`.
 - Décidé par romeo le 2026-12-27 : **maître élu par les trois machines** (et non maître fixe),
   liaison par le **port 443** s'il est efficace, sinon port réservé au cluster.
 - Précisé par romeo le même jour : le maître est **choisi** par lui ; les autres ne s'accordent
@@ -150,7 +150,8 @@ change.
   par personne avant de tomber n'avait pas été acceptée : elle est abandonnée.
 - **Aucun ordre forgé.** Raft suppose que ses membres sont honnêtes. Chaque modification est
   donc signée par la machine de confiance qui l'a acceptée, avec son numéro de suite ; chaque
-  machine vérifie avant d'appliquer, instantanés compris. Un VPS compromis peut gêner les
+  machine vérifie avant d'appliquer, et n'accepte ni instantané ni changement de membres venant
+  du témoin. Un VPS compromis peut gêner les
   élections, pas donner un ordre ni rejouer un ancien.
 - **Le témoin peut être maître un instant**, dans un seul cas : il est le seul à avoir la
   dernière modification (écrite avec dsm01, qui tombe avant que le PC se rallume). Il la
@@ -277,6 +278,9 @@ Ruche qui a déjà des services (il doit alors être déverrouillé).
 5. L'ancien état est gardé à part, chemin affiché, jusqu'à ce que romeo le supprime. Les
    anciennes parts n'ouvrent plus que lui.
 
+Une `personne` désigne un compte Unix : elle ne vaut que sur la machine où elle a été déclarée,
+sinon le compte 1000 du PC aurait les droits de celui de dsm01.
+
 Ne sont pas repris, et sont listés : personnes, droits, second facteur et socle (`policy`),
 qui sont ceux du cluster. Coupure en plein rattachement : la machine reste seule comme avant,
 ou est rattachée, jamais entre les deux.
@@ -346,15 +350,14 @@ des services. Le plus simple est de donner des namespaces différents à chaque 
 - Codes d'erreur `R13xx`.
 - `ruche debug` sur un service d'une autre machine : pas dans cette livraison, message clair.
 
-À vérifier tôt, avant de bâtir dessus :
+Essayé le 2026-12-27 avec openraft 0.10.2, trois membres dans un même programme, délais divisés
+par 5 : reprise par le second, retour de dsm01 sans perte, transfert en 10 ms, redémarrage
+court sans changement de maître, maître isolé dont l'écriture en attente est bien abandonnée,
+témoin seul à jour qui cède la place, et aucune élection tant que le témoin joint encore
+dsm01.
 
-1. choisir la configuration TLS d'après l'ALPN annoncé (certificat client exigé des machines
-   seulement) sans gêner les visiteurs ni Let's Encrypt ;
-2. le pare-feu de Ruche ne sait pas encore filtrer par adresse de destination, nécessaire aux
-   adresses locales du §8 ;
-3. dans openraft : ordre de reprise, transfert de maître, redémarrage du maître sans élection, témoin qui cède la place, vote à délais
-   différents, retour d'une machine après `node sauver` ;
-4. la signature des modifications et des instantanés, sans changer les journaux déjà écrits.
+Reste à vérifier tôt : le choix de la configuration TLS d'après l'ALPN (tâche 2 du plan), et le
+filtrage par adresse de destination dans le pare-feu de Ruche (étape 5).
 
 ## 11. Écarts avec la spec du 2026-12-19
 
