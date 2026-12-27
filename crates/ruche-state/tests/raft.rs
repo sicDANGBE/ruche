@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ruche_config::{Kind, Object, load};
-use ruche_state::{Applied, Command, Options, StateNode};
+use ruche_state::{Applied, Command, Options, StateError, StateNode};
 
 fn web(name: &str) -> Command {
     let src = format!(
@@ -294,4 +294,23 @@ async fn forgotten_values_leave_the_file() {
     assert_eq!(node.read().blob("k2"), Some(&new[..]));
     assert!(!dir.path().join("raft.neuf").exists());
     node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_state_takes_no_change() {
+    let d = tempfile::tempdir().unwrap();
+    let n = StateNode::open(d.path(), 1, Options::default()).await.unwrap();
+    let c = || Command::PutBlob {
+        key: "a".into(),
+        value: vec![1],
+    };
+    n.geler(true).await;
+    assert!(matches!(n.write(c()).await, Err(StateError::Gelee)));
+    let audit = Command::AuditHead {
+        seq: 1,
+        hash: [0; 32],
+    };
+    n.write(audit).await.unwrap();
+    n.geler(false).await;
+    n.write(c()).await.unwrap();
 }

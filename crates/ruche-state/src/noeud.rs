@@ -127,6 +127,9 @@ pub enum StateError {
     /// Ordre refusé par le cluster : rien n'a changé.
     #[error("{0}")]
     Refusee(Refus),
+    /// Voir [`StateNode::geler`].
+    #[error("les services de cette machine passent au cluster : rien n'a changé")]
+    Gelee,
 }
 
 /// L'état, en lecture. À lâcher avant tout appel qui pourrait le relire.
@@ -240,6 +243,8 @@ pub struct StateNode {
     /// Dernier numéro d'ordre donné. Tenu jusqu'à la réponse : un ordre arrivé
     /// après le suivant serait refusé.
     suite: tokio::sync::Mutex<u64>,
+    /// Voir [`StateNode::geler`].
+    gele: AtomicBool,
     /// Dernière inscription d'audit demandée par chaque autre machine.
     inscriptions: Mutex<BTreeMap<u64, std::time::Instant>>,
 }
@@ -455,6 +460,7 @@ impl StateNode {
             perimee: watch::Sender::new(false),
             incompris: AtomicBool::new(false),
             partielle: AtomicBool::new(false),
+            gele: AtomicBool::new(false),
             identite: RwLock::default(),
             suite: tokio::sync::Mutex::default(),
             inscriptions: Mutex::default(),
@@ -725,6 +731,15 @@ impl StateNode {
         self.incompris.load(Ordering::Relaxed)
     }
 
+    /// Refuse, ou admet à nouveau, tout changement de l'état. Celui d'une
+    /// machine qui rattache ses services ne doit plus différer de ce qu'elle a
+    /// envoyé au cluster.
+    pub async fn geler(&self, oui: bool) {
+        // Une écriture commencée finit d'abord.
+        let _seul = self.bascule.write().await;
+        self.gele.store(oui, Ordering::SeqCst);
+    }
+
     /// Voir [`Store::arrets_ici`].
     pub fn arrets_ici(&self, arrets: BTreeMap<String, String>) {
         let s = self.store.write();
@@ -976,6 +991,11 @@ impl StateNode {
     /// niveau en service ; sinon, rien n'est écrit.
     pub async fn write(&self, cmd: Command) -> Result<Applied, StateError> {
         let _en_place = self.bascule.read().await;
+        if self.gele.load(Ordering::SeqCst)
+            && !matches!(cmd, Command::AuditHead { .. } | Command::BumpFence { .. })
+        {
+            return Err(StateError::Gelee);
+        }
         let moi = self.moteur()?.place.id;
         let monter = niveau::preparer(&self.read(), moi, &cmd)?;
         if let Some(m) = monter {
