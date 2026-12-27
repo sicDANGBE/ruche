@@ -25,7 +25,7 @@ use tokio_rustls::server::TlsStream;
 use crate::EntreeNoeuds;
 use crate::accueil::{Attentes, EnCours, accepter, arret};
 use crate::certs::{ACME_TLS_ALPN, CertSource, https_config};
-use crate::instances::{DELAI, Instances};
+use crate::instances::{Instances, delai};
 use crate::io::{Accepted, Ecoutee};
 use crate::patience;
 use crate::ratelimit::RateLimiter;
@@ -139,7 +139,7 @@ impl ProxyHttp for Gateway {
             .front()
             .ok_or_else(|| Error::new(ErrorType::InternalError))?;
         let mut peer = HttpPeer::new(*addr, false, String::new());
-        peer.options.connection_timeout = Some(DELAI);
+        peer.options.connection_timeout = Some(delai(ctx.essais.len()));
         if session.req_header().headers.contains_key("upgrade") {
             patience::pour(&mut peer);
         }

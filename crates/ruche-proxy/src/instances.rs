@@ -8,10 +8,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Attente d'une connexion : une instance est sur la même machine.
-pub(crate) const DELAI: Duration = Duration::from_secs(2);
+/// Attente d'une connexion quand une autre instance peut répondre.
+const COURT: Duration = Duration::from_secs(2);
+/// Pour la dernière : sur une machine chargée, mieux vaut tard que « 502 ».
+const LONG: Duration = Duration::from_secs(10);
 /// Durée pendant laquelle une instance muette passe après les autres.
 const ECART: Duration = Duration::from_secs(10);
+
+/// Attente de la première de `restantes` instances.
+pub(crate) fn delai(restantes: usize) -> Duration {
+    if restantes > 1 { COURT } else { LONG }
+}
 
 /// Mémoire d'une écoute.
 #[derive(Debug, Default)]

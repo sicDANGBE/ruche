@@ -14,7 +14,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::accueil::accepter;
 use crate::certs::{CertSource, tls_port_config};
-use crate::instances::{DELAI, Instances};
+use crate::instances::{Instances, delai};
 use crate::table::RouteTable;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -133,8 +133,10 @@ async fn relay(
         .await
         .map_err(|_| "poignée de main trop longue")?
         .map_err(|e| e.to_string())?;
-    for addr in instances.ordre(&route.upstreams) {
-        if let Ok(Ok(mut up)) = tokio::time::timeout(DELAI, TcpStream::connect(addr)).await {
+    let essais = instances.ordre(&route.upstreams);
+    for (i, &addr) in essais.iter().enumerate() {
+        let attente = delai(essais.len() - i);
+        if let Ok(Ok(mut up)) = tokio::time::timeout(attente, TcpStream::connect(addr)).await {
             let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
             return Ok(());
         }
