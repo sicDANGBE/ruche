@@ -106,6 +106,38 @@ struct Retenu {
     /// Valeur dans l'état du cluster à ce moment-là : si elle a changé depuis,
     /// un ordre plus récent est passé.
     avant: String,
+    /// Marque écrite avec l'ordre : sa réponse perdue, elle dit s'il est passé.
+    #[serde(default)]
+    marque: u128,
+}
+
+/// Que faire d'un ordre donné en sauvegarde, au retour du maître.
+#[derive(Debug, PartialEq, Eq)]
+enum Rendre {
+    Ecrire,
+    /// Déjà passé : ce qui a changé depuis est plus récent.
+    Fait,
+    /// Un autre ordre est passé depuis.
+    Oublier,
+}
+
+impl Retenu {
+    /// `ecrit` : l'ordre dans l'état ; `rendu` : la dernière marque de cette
+    /// machine.
+    fn rendre(&self, ecrit: &str, rendu: &str) -> Rendre {
+        if rendu == self.marque.to_string() {
+            Rendre::Fait
+        } else if ecrit == self.avant || ecrit == self.par {
+            Rendre::Ecrire
+        } else {
+            Rendre::Oublier
+        }
+    }
+}
+
+/// Dernier ordre de sauvegarde que chaque machine a rendu au cluster.
+fn cle_rendu(id: u64) -> String {
+    format!("cluster/rendu/{id}")
 }
 
 fn valeurs(retenus: &BTreeMap<String, Retenu>) -> BTreeMap<String, String> {
@@ -1500,7 +1532,9 @@ impl Cluster {
         let mut retenus = verrou(&self.retenus);
         let mut neufs = retenus.clone();
         let avant = neufs.get(key).map_or(ecrit, |r| r.avant.clone());
-        neufs.insert(key.clone(), Retenu { par, avant });
+        let marque = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let marque = marque.map_or(0, |d| d.as_nanos());
+        neufs.insert(key.clone(), Retenu { par, avant, marque });
         self.garder_arrets(&neufs)?;
         *retenus = neufs;
         Ok(())
@@ -1528,20 +1562,24 @@ impl Cluster {
             return Ok(());
         }
         for (key, retenu) in retenus {
-            let ecrit = self.ecrit(&key);
-            if ecrit != retenu.avant && ecrit != retenu.par {
-                let service = key.split_once('/').map_or(&*key, |(_, s)| s);
-                ruche_journal::warn!(
-                    "{service} : l'ordre donné ici en sauvegarde est oublié, un autre est passé depuis"
-                );
-            } else {
-                let ordre = Command::PutBlob {
-                    key: key.clone(),
-                    value: retenu.par.clone().into(),
-                };
-                if let Err(e) = self.state.write(ordre).await {
-                    ruche_journal::detail!("arrêt décidé en sauvegarde, à renvoyer : {e}");
-                    return Ok(());
+            let rendu = cle_rendu(v.id);
+            match retenu.rendre(&self.ecrit(&key), &self.ecrit(&rendu)) {
+                Rendre::Fait => {}
+                Rendre::Oublier => {
+                    let service = key.split_once('/').map_or(&*key, |(_, s)| s);
+                    ruche_journal::warn!(
+                        "{service} : l'ordre donné ici en sauvegarde est oublié, un autre est passé depuis"
+                    );
+                }
+                Rendre::Ecrire => {
+                    let ordre = Command::PutBlobs(vec![
+                        (key.clone(), retenu.par.clone().into()),
+                        (rendu, retenu.marque.to_string().into()),
+                    ]);
+                    if let Err(e) = self.state.write(ordre).await {
+                        ruche_journal::detail!("arrêt décidé en sauvegarde, à renvoyer : {e}");
+                        return Ok(());
+                    }
                 }
             }
             let mut retenus = verrou(&self.retenus);
@@ -2132,5 +2170,21 @@ mod tests {
         assert_eq!(nom("DSM01.maison.lan").as_deref(), Some("dsm01"));
         assert_eq!(nom("mon_pc").as_deref(), Some("mon-pc"));
         assert_eq!(nom("---"), None);
+    }
+
+    /// Un arrêt décidé en sauvegarde passe, sa réponse se perd, et quelqu'un
+    /// relance le service : l'arrêt ne doit pas revenir.
+    #[test]
+    fn a_stop_already_given_back_is_never_replayed() {
+        let r = Retenu {
+            par: "alice".into(),
+            avant: String::new(),
+            marque: 7,
+        };
+        assert_eq!(r.rendre("", ""), Rendre::Ecrire);
+        assert_eq!(r.rendre("", "6"), Rendre::Ecrire);
+        assert_eq!(r.rendre("alice", "7"), Rendre::Fait);
+        assert_eq!(r.rendre("", "7"), Rendre::Fait, "relancé depuis");
+        assert_eq!(r.rendre("bruno", ""), Rendre::Oublier);
     }
 }
