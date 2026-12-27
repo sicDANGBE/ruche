@@ -11,6 +11,7 @@ pub mod cidr;
 pub mod egress;
 pub mod error;
 pub mod https;
+mod instances;
 mod io;
 mod patience;
 mod ratelimit;

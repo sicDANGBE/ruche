@@ -1,9 +1,9 @@
 //! Entrée HTTP(S) : TLS terminé par Ruche, routage par hôte et chemin dans
 //! Pingora, socle appliqué (limite de débit, en-têtes de sécurité, HSTS).
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,6 +25,7 @@ use tokio_rustls::server::TlsStream;
 use crate::EntreeNoeuds;
 use crate::accueil::{Attentes, EnCours, accepter, arret};
 use crate::certs::{ACME_TLS_ALPN, CertSource, https_config};
+use crate::instances::{DELAI, Instances};
 use crate::io::{Accepted, Ecoutee};
 use crate::patience;
 use crate::ratelimit::RateLimiter;
@@ -46,13 +47,14 @@ pub struct Gateway {
     table: watch::Receiver<Arc<RouteTable>>,
     tls: bool,
     limiter: RateLimiter,
-    next: AtomicUsize,
+    instances: Instances,
 }
 
 /// État d'une requête.
 #[derive(Debug, Default)]
 pub struct Ctx {
-    upstream: Option<SocketAddr>,
+    /// Instance essayée, puis celles qui restent.
+    essais: VecDeque<SocketAddr>,
     hsts: bool,
 }
 
@@ -126,21 +128,37 @@ impl ProxyHttp for Gateway {
         if route.upstreams.is_empty() {
             return respond(session, 503, None).await;
         }
-        let i = self.next.fetch_add(1, Ordering::Relaxed) % route.upstreams.len();
-        ctx.upstream = Some(route.upstreams[i]);
+        ctx.essais = self.instances.ordre(&route.upstreams).into();
         ctx.hsts = self.tls && table.hsts;
         Ok(false)
     }
 
     async fn upstream_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
         let addr = ctx
-            .upstream
+            .essais
+            .front()
             .ok_or_else(|| Error::new(ErrorType::InternalError))?;
-        let mut peer = HttpPeer::new(addr, false, String::new());
+        let mut peer = HttpPeer::new(*addr, false, String::new());
+        peer.options.connection_timeout = Some(DELAI);
         if session.req_header().headers.contains_key("upgrade") {
             patience::pour(&mut peer);
         }
         Ok(Box::new(peer))
+    }
+
+    /// Rien n'est encore envoyé : l'instance suivante peut servir la demande.
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Ctx,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        if let Some(a) = ctx.essais.pop_front() {
+            self.instances.muette(a);
+        }
+        e.set_retry(!ctx.essais.is_empty());
+        e
     }
 
     async fn upstream_request_filter(
@@ -183,7 +201,7 @@ pub fn gateway(table: watch::Receiver<Arc<RouteTable>>, tls: bool) -> Arc<HttpPr
             table,
             tls,
             limiter: RateLimiter::default(),
-            next: AtomicUsize::new(0),
+            instances: Instances::default(),
         },
     ))
 }

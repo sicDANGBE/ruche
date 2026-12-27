@@ -427,6 +427,7 @@ def survie(parts):
     assert visiter(port, relancer) == []
     attendre("Ruche déverrouillé", ouvert, 30)
     entree(parts)
+    assert "ruche-entree : en marche" in sh("ruche status")
     gardes = sh("systemd-analyze fdstore ruche-entree")
     assert "tcp-127.0.0.1_443" in gardes and f"tcp-0.0.0.0_{port}" in gardes and "udp-" in gardes, gardes
 

@@ -40,6 +40,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
   arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
   [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
+- Si une instance d'un service ne répond pas, la visite va aussitôt à la suivante du même service.
+- `ruche status` montre les deux services, `ruche` et `ruche-entree`.
 - **Mettre à jour Ruche ne refuse plus de visites** : ses ports restent ouverts, et les visiteurs
   qui arrivent pendant la relance attendent un instant. Les réponses en cours ont une seconde pour
   finir ; un téléchargement plus long est coupé. Cela vaut à partir de la mise à jour suivante.

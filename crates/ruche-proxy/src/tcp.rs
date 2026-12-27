@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ruche_reprise::Reserve;
@@ -15,10 +14,10 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::accueil::accepter;
 use crate::certs::{CertSource, tls_port_config};
+use crate::instances::{DELAI, Instances};
 use crate::table::RouteTable;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Écoutes des portes TLS dédiées, alignées sur la table.
 #[derive(Debug)]
@@ -97,12 +96,12 @@ async fn serve_port(
     table: watch::Receiver<Arc<RouteTable>>,
     certs: Arc<dyn CertSource>,
 ) {
-    let next = Arc::new(AtomicUsize::new(0));
+    let instances = Arc::new(Instances::default());
     loop {
         let (tcp, peer) = accepter(&l).await;
-        let (table, certs, next) = (table.borrow().clone(), certs.clone(), next.clone());
+        let (table, certs, instances) = (table.borrow().clone(), certs.clone(), instances.clone());
         tokio::spawn(async move {
-            let _ = relay(tcp, peer, port, &table, certs, &next).await;
+            let _ = relay(tcp, peer, port, &table, certs, &instances).await;
         });
     }
 }
@@ -113,7 +112,7 @@ async fn relay(
     port: u16,
     table: &RouteTable,
     certs: Arc<dyn CertSource>,
-    next: &AtomicUsize,
+    instances: &Instances,
 ) -> Result<(), String> {
     let route = table.tls_route(port).ok_or("porte retirée")?;
     if !route.sources.iter().any(|c| c.contains(peer.ip())) {
@@ -134,16 +133,12 @@ async fn relay(
         .await
         .map_err(|_| "poignée de main trop longue")?
         .map_err(|e| e.to_string())?;
-    let n = route.upstreams.len();
-    let start = next.fetch_add(1, Ordering::Relaxed);
-    for i in 0..n {
-        let addr = route.upstreams[(start + i) % n];
-        if let Ok(Ok(mut up)) =
-            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
-        {
+    for addr in instances.ordre(&route.upstreams) {
+        if let Ok(Ok(mut up)) = tokio::time::timeout(DELAI, TcpStream::connect(addr)).await {
             let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
             return Ok(());
         }
+        instances.muette(addr);
     }
     Err("aucune instance joignable".into())
 }

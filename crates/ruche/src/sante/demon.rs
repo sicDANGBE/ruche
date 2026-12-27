@@ -109,6 +109,9 @@ pub fn examiner(m: &Machine, r: &Reponses, erreurs: &[Entry], b: &mut Bilan) -> 
                 .remede("`sudo ruche unlock`, avec 2 parts de la clé maître"),
         );
     }
+    if statut["entree"] == true {
+        b.bien(Demon, "`ruche-entree` relié, il reçoit les visiteurs");
+    }
     if statut["entree"] == false {
         b.constats.push(
             Constat::new("R1614", Demon, "l'entrée des visiteurs ne répond pas")
@@ -210,7 +213,12 @@ fn muet<'a>(
                 ));
             }
             dernieres(m, c, erreurs)
-                .detail("Les conteneurs déjà lancés continuent, sans surveillance.")
+                .detail(match m.lancer("systemctl", &["is-active", "ruche-entree.service"]) {
+                    Ok(r) if r.texte.trim() == "active" => {
+                        "Les conteneurs déjà lancés continuent, sans surveillance, et `ruche-entree` sert toujours leurs sites."
+                    }
+                    _ => "Les conteneurs déjà lancés continuent, sans surveillance.",
+                })
                 .remede("`sudo systemctl start ruche`, puis `sudo ruche unlock`")
         }
     }
