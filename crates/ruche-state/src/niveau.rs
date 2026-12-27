@@ -24,6 +24,11 @@ const ENTREES: Nouveaute = Nouveaute {
     niveau: 2,
 };
 
+const LOT: Nouveaute = Nouveaute {
+    champ: "apply --ensemble",
+    niveau: 2,
+};
+
 /// Blob du niveau en service.
 pub(crate) const BLOB: &str = "cluster/niveau";
 /// Ce que chaque machine a annoncé savoir lire.
@@ -102,6 +107,12 @@ pub struct TropTot {
 pub(crate) fn preparer(s: &Store, moi: u64, cmd: &Command) -> Result<Option<Command>, TropTot> {
     let blobs = match cmd {
         Command::Put(o) => return monter(s, moi, ruche_config::niveau::requis(o), true),
+        Command::Lot { objets, .. } => {
+            let objets = objets.iter().filter_map(ruche_config::niveau::requis);
+            let haut = objets.max_by_key(|n| n.niveau);
+            let n = haut.filter(|n| n.niveau > LOT.niveau).unwrap_or(LOT);
+            return monter(s, moi, Some(n), true);
+        }
         Command::PutBlob { key, value } => vec![(key, value)],
         Command::PutBlobs(b) => b.iter().map(|(k, v)| (k, v)).collect(),
         _ => return Ok(None),
@@ -195,14 +206,28 @@ mod tests {
             objet("kind = \"personne\"\nnamespace = \"plateforme\"\nnode = \"b\"\nuid = 1001\n"),
             r.fondation(),
         ];
+        let porte = ruche_config::ObjectKey {
+            kind: ruche_config::Kind::Porte,
+            namespace: ns.clone(),
+            name: web.clone(),
+        };
         let Command::Put(o) = objet(envol) else {
             unreachable!()
+        };
+        // Le premier est périmé : il ne change rien.
+        let lot = |attendu| Command::Lot {
+            attendu,
+            objets: vec![*o.clone()],
+            retires: vec![porte.clone()],
+            blobs: vec![crate::ensemble::donner(&o.key(), &web)],
         };
         let signees = [
             Command::start(&ns, &web),
             Command::Delete(o.key()),
             Command::Delete(o.key()),
             annonce(1).ecriture(2),
+            lot(4),
+            lot(5),
             Command::Controle { numero: 1 },
         ];
         let mut s = Store::new(Bus::new(16));
@@ -277,6 +302,30 @@ mod tests {
         };
         s.apply(bas);
         assert_eq!(s.niveau(), 2);
+    }
+
+    /// Même sans objet neuf, une version plus ancienne ne lirait pas un lot.
+    #[test]
+    fn a_batch_needs_everyone_to_know() {
+        let mut s = Store::new(Bus::new(16));
+        let k = |b| ClePublique::depuis([b; 32]);
+        let mut r = Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
+        let pc = r.ajouter("pc".parse().unwrap(), k(2), Role::Confiance, vec![]);
+        s.apply(r.ecriture());
+        s.apply(annonce(1).ecriture(pc));
+        let lot = Command::Lot {
+            attendu: 0,
+            objets: vec![],
+            retires: vec![],
+            blobs: vec![],
+        };
+        let e = preparer(&s, 1, &lot).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "`apply --ensemble` demande un Ruche plus récent sur pc (0.1.0)"
+        );
+        s.apply(annonce(2).ecriture(pc));
+        assert!(preparer(&s, 1, &lot).unwrap().is_some());
     }
 
     /// Une machine plus ancienne réécrirait le registre sans les entrées
