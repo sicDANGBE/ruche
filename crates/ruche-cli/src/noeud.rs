@@ -240,6 +240,17 @@ pub(crate) async fn evict(api: &ApiClient, nom: &str) -> ExitCode {
             } else {
                 println!("✓ {nom} est retiré du cluster : sa clé n'ouvre plus rien ici");
                 dire_arretes(&v);
+                let recus = noms(&v["recus"]);
+                if v["confiance"] == true {
+                    println!(
+                        "  Machine de confiance : si elle a été volée ou piratée, changez la clé maître (`ruche rekey`), puis tous les secrets"
+                    );
+                } else if !recus.is_empty() {
+                    println!("  Elle connaissait, à changer si elle a été volée ou piratée :");
+                    for n in recus {
+                        println!("    {n}");
+                    }
+                }
                 if !prevenue {
                     println!(
                         "  Il était absent : ses services tournent peut-être encore. Pour qu'il oublie le cluster : `ruche node evict {nom}` sur lui"

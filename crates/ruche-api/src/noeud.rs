@@ -126,6 +126,10 @@ pub struct Exclusion {
     pub arretes: Vec<String>,
     /// Services qui ne tournent plus nulle part : leur machine n'est plus là.
     pub absents: Vec<String>,
+    /// Secrets et certificats qu'elle a reçus pour ses services.
+    pub recus: Vec<String>,
+    /// Elle pouvait ouvrir tous les secrets.
+    pub confiance: bool,
 }
 
 /// Ce qu'une machine fait tourner, dit aux autres.

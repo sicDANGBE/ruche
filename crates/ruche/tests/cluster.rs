@@ -1181,12 +1181,7 @@ fn a_lost_cluster_starts_again_from_one_machine() {
         let _ = c.stdin.take().unwrap().write_all(entree.as_bytes());
         c.wait_with_output().unwrap()
     };
-    let dites = std::fs::read_to_string(a.data.with_extension("parts")).unwrap();
-    let parts: Vec<&str> = dites
-        .split_whitespace()
-        .filter(|m| m.starts_with("RUCHE1-"))
-        .collect();
-    assert_eq!(parts.len(), 3, "{dites}");
+    let parts = parts(&a);
     let bonne = format!("b\n{}\n{}\n", parts[0], parts[2]);
     refuse(&sauver(&b, &bonne), "R1525");
     let (mut a, mut c) = (a, c);
@@ -1418,4 +1413,182 @@ fn a_machine_alone_has_no_other_place() {
     appliquer_refuse(&a, &service("web", Some("a"), ""), "R1526");
     a.appliquer(SERVICE);
     assert_eq!(etat(&a)["services"][0]["machine"], Value::Null);
+}
+
+/// Parts de la clé maître, affichées à la création de la machine.
+fn parts(m: &Machine) -> Vec<String> {
+    let dites = std::fs::read_to_string(m.data.with_extension("parts")).unwrap();
+    let mots = dites.split_whitespace();
+    let parts: Vec<String> = mots
+        .filter(|m| m.starts_with("RUCHE1-"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(parts.len(), 3, "{dites}");
+    parts
+}
+
+fn deverrouiller(m: &Machine, parts: &[String]) -> Output {
+    let mut c = m.commande();
+    c.arg("unlock").stdin(Stdio::piped());
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut c = c.spawn().unwrap();
+    let texte = format!("{}\n{}\n", parts[0], parts[2]);
+    let _ = c.stdin.take().unwrap().write_all(texte.as_bytes());
+    c.wait_with_output().unwrap()
+}
+
+fn secret(nom: &str, valeur: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"{nom}\"\nnamespace = \"maison\"\nvaleur = \"{valeur}\"\n"
+    )
+}
+
+fn porte(nom: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"porte\"\nname = \"{nom}\"\nnamespace = \"maison\"\n[ecoute]\ntype = \"https\"\nhote = \"{nom}.example.org\"\nchemin = \"/\"\n[vers]\nservice = \"{nom}\"\nport = 80\n"
+    )
+}
+
+/// Un site par machine, chacun avec son secret : `web` sur a, `api` sur c, qui
+/// est témoin. Seule a est déverrouillée.
+fn avec_secrets(d: &Path) -> (Machine, Machine, Machine, Vec<String>) {
+    let (a, b, c) = trio_votant(d);
+    let parts = parts(&a);
+    assert!(deverrouiller(&a, &parts).status.success());
+    a.ok(&["node", "role", "c", "temoin"]);
+    a.appliquer(&MAISON.replace("registres", "domaines = [\"example.org\"]\nregistres"));
+    for (nom, node) in [("web", None), ("api", Some("c"))] {
+        a.appliquer(&secret(
+            &format!("jeton-{nom}"),
+            &format!("valeur-de-{nom}"),
+        ));
+        let env = format!("[env]\nJETON = {{ secret = \"jeton-{nom}\" }}\n");
+        let s = service(nom, node, &format!("{env}{VOLUME}"));
+        a.appliquer(&s.replace("[image]", "ports = [80]\n[image]"));
+        a.appliquer(&porte(nom));
+    }
+    (a, b, c, parts)
+}
+
+fn attend(m: &Machine) -> usize {
+    etat(m)["manque"].as_array().unwrap().len()
+}
+
+fn remises(m: &Machine) -> Vec<Value> {
+    let t = std::fs::read_to_string(m.data.join("audit.log")).unwrap();
+    let lignes = t.lines().filter_map(|l| serde_json::from_str(l).ok());
+    lignes
+        .filter(|v: &Value| v.to_string().contains("secret-remis"))
+        .collect()
+}
+
+/// Tous les fichiers de la machine, son journal compris.
+fn sur_disque(m: &Machine, aiguille: &str) -> bool {
+    let o = Command::new("grep")
+        .args(["-rlaF", "-D", "skip", "-e", aiguille])
+        .arg(&m.data)
+        .arg(m.data.with_extension("log"))
+        .output()
+        .unwrap();
+    !o.stdout.is_empty()
+}
+
+#[test]
+fn a_witness_gets_its_secrets_without_shares() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c, parts) = avec_secrets(d.path());
+    jusqua("copie", || est_sur(&c, "api", "c"));
+    jusqua("remise", || attend(&c) == 0);
+    let vues = remises(&a);
+    assert_eq!(vues.len(), 1, "{vues:?}");
+    let dit = vues[0].to_string();
+    assert!(dit.contains("secret/maison/jeton-api") && dit.contains("volumes/maison"));
+    assert!(
+        !dit.contains("jeton-web") && !dit.contains("valeur-de"),
+        "{dit}"
+    );
+    // On ne lui demande jamais de parts.
+    let v = etat(&c);
+    assert_eq!(v["verrouille"], false, "{v}");
+    assert!(!deverrouiller(&c, &parts).status.success());
+
+    // Relancé, il les reçoit encore, sans personne.
+    let c = c.redemarrer();
+    jusqua("remise après redémarrage", || attend(&c) == 0);
+    // Un secret changé lui arrive.
+    a.appliquer(&secret("jeton-api", "valeur-neuve-de-api"));
+    jusqua("nouvelle valeur", || remises(&a).len() == 3);
+    jusqua("remise", || attend(&c) == 0);
+
+    // Plus aucune machine déverrouillée : il attend, et le dit.
+    let (a, c) = (a.redemarrer(), c.redemarrer());
+    jusqua("reliées", || c.presentes() == 3);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(attend(&c), 2);
+    assert!(c.ok(&["status"]).contains("attendus d'une autre machine"));
+    // La seconde suffit, avec les mêmes parts ; la première reçoit alors aussi
+    // les siens, sans être déverrouillée.
+    assert!(deverrouiller(&b, &parts).status.success());
+    jusqua("servis par b", || attend(&c) == 0 && attend(&a) == 0);
+    assert_eq!(etat(&a)["verrouille"], true);
+
+    for m in [&a, &b, &c] {
+        for valeur in ["valeur-de-web", "valeur-de-api", "valeur-neuve-de-api"] {
+            assert!(!sur_disque(m, valeur), "{valeur} dans {}", m.data.display());
+        }
+    }
+    assert!(sur_disque(&c, "plateforme"), "témoin de la recherche");
+    // Exclu, on sait quoi changer.
+    let dit = a.ok(&["node", "evict", "c"]);
+    assert!(dit.contains("secret/maison/jeton-api"), "{dit}");
+    assert!(!dit.contains("jeton-web"), "{dit}");
+}
+
+/// Un témoin piraté, avec sa vraie clé.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stolen_witness_gets_nothing_more() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c, _) = tokio::task::block_in_place(|| {
+        let t = avec_secrets(d.path());
+        jusqua("remise", || attend(&t.2) == 0);
+        t
+    });
+    let (l, r, _tx) = pirater(c, Arc::new(Muet)).await;
+    let ida = r.fondateur;
+    let mut p = l.presences();
+    let reliee = p.wait_for(|p| p.get(&ida).is_some_and(|p| p.reliee));
+    let ok = tokio::time::timeout(Duration::from_secs(20), reliee).await;
+    ok.expect("pirate relié").unwrap();
+    let demander = |genre: u8, corps: Vec<u8>| {
+        let l = l.clone();
+        async move { l.appeler(ida, genre, corps, Duration::from_secs(5)).await }
+    };
+    // Quoi qu'il demande, il n'a que les siens.
+    let lot = demander(6, b"secret/maison/jeton-web".to_vec())
+        .await
+        .unwrap();
+    let lot: Value = serde_json::from_slice(&lot).unwrap();
+    let noms: Vec<&String> = lot["valeurs"].as_object().unwrap().keys().collect();
+    assert_eq!(noms, ["secret/maison/jeton-api"]);
+    // Ce que font les autres, le certificat d'un autre site, leur compte.
+    assert!(demander(5, vec![]).await.is_err());
+    let depot = |label: &str| {
+        let d = serde_json::json!({ "label": label, "clair": [1, 2, 3] });
+        demander(7, serde_json::to_vec(&d).unwrap())
+    };
+    for a_autrui in [
+        "acme/cert/web.example.org",
+        "acme/cert/inconnu.example.org",
+        "acme/compte",
+        "nskey/plateforme",
+    ] {
+        assert!(depot(a_autrui).await.is_err(), "{a_autrui}");
+    }
+    // Le sien, il peut le confier, et le retrouve.
+    depot("acme/cert/api.example.org").await.unwrap();
+    depot("acme/compte/c").await.unwrap();
+    let lot = demander(6, vec![]).await.unwrap();
+    let lot: Value = serde_json::from_slice(&lot).unwrap();
+    assert_eq!(lot["valeurs"].as_object().unwrap().len(), 3);
+    drop((a, b));
 }

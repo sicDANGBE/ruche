@@ -38,6 +38,13 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
     if v["verrouille"].as_bool() == Some(true) {
         println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");
     }
+    let manque = v["manque"].as_array().map_or(0, Vec::len);
+    if manque > 0 {
+        println!("⚠ {manque} secret(s), volume(s) ou certificat(s) attendus d'une autre machine");
+        println!(
+            "  l'une des machines de confiance doit être reliée et déverrouillée : `ruche node`"
+        );
+    }
     if let Some(l) = crate::noeud::sauvegarde(&v["sauvegarde"]) {
         println!("⚠ {l}");
         println!("  les services continuent ; rien d'autre ne peut changer avant leur retour");

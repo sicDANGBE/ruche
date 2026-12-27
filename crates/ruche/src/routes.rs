@@ -245,16 +245,17 @@ fn upstreams(live: &Live<'_>, ns: &NamespacePath, service: &str, port: u16) -> V
         .unwrap_or_default()
 }
 
-/// Vrai si cette machine répond pour cette porte : elle suit son service.
-pub fn porte_ici(store: &Store, place: &Placement, p: &PorteSpec) -> bool {
+/// Porte dont cette machine fait tourner le service : vrai si c'est elle qui
+/// répond, faux si une autre sert encore. `None` : la porte est ailleurs.
+pub fn porte_ici(store: &Store, place: &Placement, p: &PorteSpec) -> Option<bool> {
     let cle = ObjectKey {
         kind: Kind::Service,
         namespace: p.namespace.clone(),
         name: p.target.service.clone(),
     };
     match store.get(&cle).map(|v| &v.value) {
-        Some(Object::Service(s)) => place.repond(store, s),
-        _ => place.ici(None),
+        Some(Object::Service(s)) => place.lance(store, s).then(|| place.repond(store, s)),
+        _ => place.ici(None).then_some(true),
     }
 }
 
@@ -286,7 +287,10 @@ pub fn table(
         .iter()
         .filter_map(|s| s.parse().ok())
         .collect();
-    for p in all.iter().filter(|p| porte_ici(store, place, p)) {
+    for p in all
+        .iter()
+        .filter(|p| porte_ici(store, place, p) == Some(true))
+    {
         let up = upstreams(live, &p.namespace, p.target.service.as_str(), p.target.port);
         match &p.listen {
             Listen::Https { host, path, http } => t.https.push(HttpsRoute {

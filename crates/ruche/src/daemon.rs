@@ -260,7 +260,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         Some(n) => n.operator.clone(),
         None => Arc::new(NoOperator),
     };
-    cluster.exploiter(operator.clone());
+    cluster.exploiter(operator.clone(), keyring.clone());
 
     let listener = bind_socket(
         &o.socket,

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use ruche_api::Sealer;
 use ruche_config::{Kind, Listen, Object};
 use ruche_core::NamespacePath;
 use ruche_proxy::acme::{AcmeConfig, CertStorage, CertStore, Outcome};
@@ -18,9 +19,8 @@ use rustls::pki_types::pem::PemObject;
 use tokio::sync::{mpsc, watch};
 
 use crate::keyring::{Keyring, PlatformVault};
+use crate::remise::{self, PROXY};
 
-/// Préfixe des blobs du proxy dans l'état (toujours scellés par le coffre).
-const BLOB_PREFIX: &str = "proxy/";
 /// Rythme de la boucle ACME (aucune requête réseau tant que tout est frais).
 const ACME_TICK: Duration = Duration::from_secs(10);
 /// Premier délai après un échec ACME ; doublé à chaque échec, plafonné.
@@ -47,12 +47,16 @@ pub struct EdgeOptions {
 #[derive(Debug)]
 struct StateCerts {
     state: Arc<StateNode>,
+    keyring: Arc<Keyring>,
     pending: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     tx: mpsc::UnboundedSender<(String, Vec<u8>)>,
 }
 
 impl StateCerts {
-    fn new(state: Arc<StateNode>) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
+    fn new(
+        state: Arc<StateNode>,
+        keyring: Arc<Keyring>,
+    ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
         let (tx, mut rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
         let pending: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
         let (st, p) = (state.clone(), pending.clone());
@@ -60,7 +64,7 @@ impl StateCerts {
             while let Some((key, value)) = rx.recv().await {
                 let r = st
                     .write(Command::PutBlob {
-                        key: format!("{BLOB_PREFIX}{key}"),
+                        key: format!("{PROXY}{key}"),
                         value: value.clone(),
                     })
                     .await;
@@ -75,7 +79,15 @@ impl StateCerts {
                 }
             }
         });
-        (Arc::new(Self { state, pending, tx }), writer)
+        (
+            Arc::new(Self {
+                state,
+                keyring,
+                pending,
+                tx,
+            }),
+            writer,
+        )
     }
 }
 
@@ -89,13 +101,26 @@ impl CertStorage for StateCerts {
         {
             return Some(v.clone());
         }
+        // Le coffre l'a en mémoire.
+        if self.keyring.confie(key) {
+            return Some(Vec::new());
+        }
         self.state
             .read()
-            .blob(&format!("{BLOB_PREFIX}{key}"))
+            .blob(&format!("{PROXY}{key}"))
             .map(<[u8]>::to_vec)
     }
 
+    fn account(&self) -> String {
+        let etat = self.state.read();
+        remise::compte(&self.state.placement(&etat))
+    }
+
     fn store(&self, key: &str, value: Vec<u8>) -> Result<(), String> {
+        // Gardé par le coffre, qui n'a pas pu le sceller.
+        if value.is_empty() {
+            return Ok(());
+        }
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -107,15 +132,16 @@ impl CertStorage for StateCerts {
 }
 
 /// Noms d'hôte des portes (certificats à obtenir) ; faux si tous les services
-/// derrière ce nom sont arrêtés.
+/// derrière ce nom sont arrêtés, ou servis pour l'instant par la machine
+/// qu'ils quittent.
 pub(crate) fn hosts(state: &Store, place: &Placement) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
     for v in state.list(Kind::Porte, None) {
         if let Object::Porte(p) = &v.value
-            && crate::routes::porte_ici(state, place, p)
+            && let Some(repond) = crate::routes::porte_ici(state, place, p)
         {
             let (Listen::Https { host, .. } | Listen::Tls { host, .. }) = &p.listen;
-            let runs = state.stopped(&p.namespace, &p.target.service).is_none();
+            let runs = repond && state.stopped(&p.namespace, &p.target.service).is_none();
             *out.entry(host.to_ascii_lowercase()).or_default() |= runs;
         }
     }
@@ -143,21 +169,36 @@ async fn acme_loop(
     certs: Arc<CertStore>,
     cfg: AcmeConfig,
     state: Arc<StateNode>,
-    mut unlocked: watch::Receiver<bool>,
+    keyring: Arc<Keyring>,
 ) {
     let mut retry: BTreeMap<String, (Instant, Duration)> = BTreeMap::new();
+    let mut unlocked = keyring.watch();
     loop {
-        if !*unlocked.borrow_and_update() {
+        unlocked.borrow_and_update();
+        let (verrouille, temoin) = (keyring.is_locked(), keyring.temoin());
+        if verrouille && !state.en_cluster() {
             if unlocked.changed().await.is_err() {
                 return;
             }
             continue;
         }
+        // Sans la clé maître : ce que les autres machines ont remis.
+        let manque = keyring.manque();
+        let attendu = |label: String| manque.contains(&format!("{PROXY}{label}"));
         let hosts = {
             let etat = state.read();
             hosts(&etat, &state.placement(&etat))
         };
+        let compte = attendu(certs.account_key());
         for (host, runs) in hosts {
+            if attendu(ruche_proxy::acme::cert_key(&host)) {
+                continue;
+            }
+            if verrouille && (!temoin || compte) {
+                // Elle ne peut rien demander à l'autorité : elle sert ce qu'elle a.
+                let _ = certs.load(&host);
+                continue;
+            }
             // Service arrêté : son certificat reste servi et renouvelé, mais un
             // premier attend la relance, où il est demandé tout de suite.
             if !runs && certs.not_after(&host).is_none() && matches!(certs.load(&host), Ok(false)) {
@@ -215,7 +256,7 @@ impl Edge {
         noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
     ) -> Result<Self, String> {
         let cfg = acme_config(o)?;
-        let (storage, writer) = StateCerts::new(state.clone());
+        let (storage, writer) = StateCerts::new(state.clone(), keyring.clone());
         let certs = CertStore::new(storage, Arc::new(PlatformVault(keyring.clone())));
         let (table, rx) = watch::channel(Arc::new(RouteTable::default()));
         let (shutdown, srx) = watch::channel(false);
@@ -230,7 +271,7 @@ impl Edge {
                 ruche_journal::error!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
             }
         });
-        let acme = tokio::spawn(acme_loop(certs, cfg, state, keyring.watch()));
+        let acme = tokio::spawn(acme_loop(certs, cfg, state, keyring));
         Ok(Self {
             table,
             egress: Egress::new(rx),

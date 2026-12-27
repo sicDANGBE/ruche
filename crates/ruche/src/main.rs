@@ -18,6 +18,7 @@ mod keyring;
 mod node;
 mod operate;
 mod people;
+mod remise;
 mod routes;
 mod trail;
 

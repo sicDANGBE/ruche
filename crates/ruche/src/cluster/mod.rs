@@ -3,6 +3,7 @@
 mod carte;
 mod etats;
 mod pairs;
+mod remise;
 mod veille;
 mod versions;
 
@@ -29,6 +30,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::keyring::Keyring;
 use carte::{Carte, cartes, completer, devinees};
 use pairs::{ParLien, RAFT};
 use veille::{Delais, Geste, Regard};
@@ -45,6 +47,10 @@ const DEPART: u8 = 2;
 const PLACE: u8 = 4;
 /// Appel : que fais-tu tourner ?
 const ETATS: u8 = 5;
+/// Appel : donne-moi les secrets de mes services.
+const REMISE: u8 = 6;
+/// Appel d'un témoin : range ce certificat dans l'état.
+const DEPOT: u8 = 7;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -154,6 +160,10 @@ pub struct Cluster {
     reprise: Mutex<Option<Instant>>,
     /// Ce que cette machine fait tourner ; donné une fois le nœud démarré.
     operateur: OnceLock<Arc<dyn Operator>>,
+    /// Clés de cette machine ; donné avec l'opérateur.
+    coffre: OnceLock<Arc<Keyring>>,
+    /// Dernière remise de secrets inscrite à l'audit, par machine.
+    remises: Mutex<BTreeMap<u64, String>>,
     /// Dernier état connu de chaque autre machine.
     releves: Mutex<BTreeMap<u64, etats::Releve>>,
     /// Dernière entrée du maître quand il a donné sa place à cette copie.
@@ -234,6 +244,8 @@ impl Cluster {
             retenus: Mutex::new(retenus),
             reprise: Mutex::default(),
             operateur: OnceLock::new(),
+            coffre: OnceLock::new(),
+            remises: Mutex::default(),
             releves: Mutex::default(),
             a_copier: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
@@ -256,12 +268,14 @@ impl Cluster {
         }
         tokio::spawn(veiller(c.moi.clone()));
         tokio::spawn(etats::suivre(c.moi.clone()));
+        tokio::spawn(remise::tenir(c.moi.clone()));
         tokio::spawn(ecouter_reserve(ecoute.ip(), c.port(), c.entree()));
         Ok(c)
     }
 
     /// Donne de quoi savoir ce que cette machine fait tourner.
-    pub fn exploiter(&self, o: Arc<dyn Operator>) {
+    pub fn exploiter(&self, o: Arc<dyn Operator>, coffre: Arc<Keyring>) {
+        let _ = self.coffre.set(coffre);
         let _ = self.operateur.set(o);
     }
 
@@ -539,11 +553,15 @@ impl Cluster {
             return Ok(Exclusion {
                 ici,
                 prevenue,
+                recus: Vec::new(),
+                confiance: false,
                 arretes: Vec::new(),
                 absents: Vec::new(),
             });
         }
         self.menee_ici(&r)?;
+        // Ce qu'elle a eu en mémoire, avant que ses services ne la perdent.
+        let recus = crate::remise::besoins_de(&self.state.read(), &r, m.id).noms();
         let (arrets, arretes) = self.relever(&mut r, &m)?;
         r.retirer(m.id);
         let absents = self.absents(&r);
@@ -560,6 +578,8 @@ impl Cluster {
             prevenue,
             arretes,
             absents,
+            recus,
+            confiance: m.role == Role::Confiance,
         })
     }
 
@@ -2122,6 +2142,8 @@ impl Service for Portier {
                 DEPART => c.depart(&de).await,
                 PLACE => c.prendre_place(&de, &corps).await,
                 ETATS => c.dire_etat(&de),
+                REMISE => c.remettre(&de, &corps).await,
+                DEPOT => c.ranger(&de, &corps).await,
                 RAFT => c.state.recevoir(&de, &corps).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
             }

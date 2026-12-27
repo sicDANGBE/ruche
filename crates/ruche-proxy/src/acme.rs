@@ -30,7 +30,8 @@ use crate::certs::{CertSource, provider};
 /// Renouvellement quand il reste moins de 30 jours.
 pub const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 3600);
 
-const ACCOUNT_KEY: &str = "acme/compte";
+/// Clé du compte dans le stockage.
+pub const ACCOUNT_KEY: &str = "acme/compte";
 /// Réponse de l'autorité à un compte qu'elle n'a pas (RFC 8555, 6.7).
 const UNKNOWN_ACCOUNT: &str = "urn:ietf:params:acme:error:accountDoesNotExist";
 
@@ -84,6 +85,10 @@ pub trait CertStorage: Send + Sync + fmt::Debug {
     fn load(&self, key: &str) -> Option<Vec<u8>>;
     /// Écrit une entrée.
     fn store(&self, key: &str, value: Vec<u8>) -> Result<(), String>;
+    /// Clé du compte auprès de l'autorité.
+    fn account(&self) -> String {
+        ACCOUNT_KEY.into()
+    }
 }
 
 /// Paramètres ACME.
@@ -132,7 +137,8 @@ pub struct CertStore {
     challenges: RwLock<HashMap<String, Arc<CertifiedKey>>>,
 }
 
-fn cert_key(host: &str) -> String {
+/// Clé d'un certificat dans le stockage.
+pub fn cert_key(host: &str) -> String {
     format!("acme/cert/{host}")
 }
 
@@ -145,6 +151,11 @@ impl CertStore {
             live: RwLock::new(HashMap::new()),
             challenges: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Clé du compte dans le stockage.
+    pub fn account_key(&self) -> String {
+        self.storage.account()
     }
 
     /// Charge en mémoire le certificat stocké de `host`. Faux s'il n'y en a pas.
@@ -243,14 +254,12 @@ impl CertStore {
     }
 
     async fn account(&self, cfg: &AcmeConfig) -> Result<Account, AcmeError> {
-        let Some(sealed) = self.storage.load(ACCOUNT_KEY) else {
+        let cle = self.storage.account();
+        let Some(sealed) = self.storage.load(&cle) else {
             return self.register(cfg).await;
         };
         let http = directory_client(cfg)?;
-        let plain = self
-            .vault
-            .open(ACCOUNT_KEY, &sealed)
-            .map_err(AcmeError::Storage)?;
+        let plain = self.vault.open(&cle, &sealed).map_err(AcmeError::Storage)?;
         let creds: AccountCredentials =
             serde_json::from_slice(&plain).map_err(|e| AcmeError::Storage(e.to_string()))?;
         Account::builder_with_http(http)
@@ -272,13 +281,11 @@ impl CertStore {
             .create(&new, cfg.directory_url.clone(), None)
             .await
             .map_err(proto)?;
+        let cle = self.storage.account();
         let plain = serde_json::to_vec(&creds).map_err(|e| AcmeError::Storage(e.to_string()))?;
-        let sealed = self
-            .vault
-            .seal(ACCOUNT_KEY, &plain)
-            .map_err(AcmeError::Storage)?;
+        let sealed = self.vault.seal(&cle, &plain).map_err(AcmeError::Storage)?;
         self.storage
-            .store(ACCOUNT_KEY, sealed)
+            .store(&cle, sealed)
             .map_err(AcmeError::Storage)?;
         Ok(account)
     }

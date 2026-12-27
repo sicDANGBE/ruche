@@ -73,6 +73,7 @@ impl CopiedTrail {
         let secret = self.secrets.resolve(ns, &t.secret).map_err(|e| {
             let why = match e {
                 SecretError::Missing => "absent",
+                SecretError::Awaited => "réservé aux machines de confiance",
                 SecretError::Locked => "illisible tant que Ruche est verrouillé",
             };
             format!("secret `{}` de `{ns}` {why}", t.secret)

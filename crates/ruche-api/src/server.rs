@@ -38,6 +38,15 @@ pub trait Sealer: Send + Sync {
     fn seal(&self, key: &ObjectKey, plaintext: &[u8]) -> Result<SecretSource, Locked>;
     /// Vrai tant que la clé maître est absente.
     fn is_locked(&self) -> bool;
+    /// Vrai si cette machine n'aura jamais la clé maître.
+    fn temoin(&self) -> bool {
+        false
+    }
+    /// Secrets, volumes et certificats que ses services attendent d'une autre
+    /// machine : des noms.
+    fn manque(&self) -> Vec<String> {
+        vec![]
+    }
     /// Prépare (et enregistre dans l'état) la clé du namespace avant un
     /// premier `seal`. Par défaut : rien à faire.
     fn prepare<'a>(
@@ -484,7 +493,8 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 json!({
                     "revision": ctx.state.read().revision(),
                     "services": services,
-                    "verrouille": ctx.sealer.is_locked(),
+                    "verrouille": ctx.sealer.is_locked() && !ctx.sealer.temoin(),
+                    "manque": ctx.sealer.manque(),
                     "sauvegarde": ctx.noeuds.sauvegarde(),
                     "exposes": crate::secret::exposed(ctx, id),
                     "traces_effacables": crate::debug::erasable(ctx, id),
