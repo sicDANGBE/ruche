@@ -141,7 +141,12 @@ est déjà monté : une mise à jour n'arrête rien. Pour un disque installé av
 version, passez une fois par `desinstaller.yml`, `installer.yml` puis `ruche unlock`.
 Détails et limites : [guide d'installation](../../docs/guide-installation.md#limiter-la-taille-des-volumes).
 
-## 6. Retirer
+## 6. Relier les serveurs en cluster
+
+`ansible-playbook relier.yml`, avec `ruche_maitre` dans l'inventaire :
+[Relier plusieurs machines](../../docs/guide-cluster.md).
+
+## 7. Retirer
 
 ```sh
 ansible-playbook desinstaller.yml                                 # garde les données

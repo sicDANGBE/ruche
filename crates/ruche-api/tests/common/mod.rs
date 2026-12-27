@@ -407,6 +407,7 @@ impl Env {
             keys: TraceKeys::with_clock(self.state.clone(), sealer.clone(), clock),
             debugger: self.debugger.clone(),
             operator: self.operator.clone(),
+            noeuds: Arc::new(ruche_api::SansNoeuds),
             images: self.images.clone(),
             journal: self.dir.path().to_owned(),
             sessions: self.sessions.clone(),

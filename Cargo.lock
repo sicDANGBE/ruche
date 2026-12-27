@@ -2560,6 +2560,7 @@ name = "ruche"
 version = "0.2.0"
 dependencies = [
  "assert_cmd",
+ "blake3",
  "bytes",
  "clap",
  "data-encoding",
@@ -2571,6 +2572,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nix",
+ "postcard",
  "rcgen",
  "ruche-api",
  "ruche-audit",
@@ -2582,6 +2584,7 @@ dependencies = [
  "ruche-dns",
  "ruche-image",
  "ruche-journal",
+ "ruche-lien",
  "ruche-net",
  "ruche-proxy",
  "ruche-reconcile",
@@ -2680,6 +2683,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "tokio",
+ "toml_edit",
 ]
 
 [[package]]
@@ -2764,6 +2768,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruche-lien"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "data-encoding",
+ "futures",
+ "nix",
+ "postcard",
+ "rcgen",
+ "ring",
+ "ruche-core",
+ "ruche-journal",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "ruche-net"
 version = "0.2.0"
 dependencies = [
@@ -2798,6 +2824,8 @@ dependencies = [
  "ruche-config",
  "ruche-core",
  "ruche-journal",
+ "ruche-lien",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -2871,6 +2899,7 @@ dependencies = [
  "redb",
  "ruche-config",
  "ruche-core",
+ "ruche-lien",
  "serde",
  "serde_json",
  "tempfile",
