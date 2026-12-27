@@ -122,6 +122,7 @@ fn main() -> ExitCode {
         }
         let r = match &cli.command {
             Commande::Install(a) => install::install(a, &cli.socket).await,
+            Commande::Update(a) => install::update::update(a).await,
             Commande::Uninstall(a) => install::remove::uninstall(a),
             Commande::Init { data } => daemon::init(data).await,
             Commande::Server {

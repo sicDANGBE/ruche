@@ -91,6 +91,70 @@ impl Puller {
         Ok(self)
     }
 
+    /// Une requête, redirections non suivies.
+    async fn plain(&self, url: &Uri) -> Result<hyper::Response<Incoming>, String> {
+        check_scheme("", url)
+            .map_err(|_| format!("{url} : seul HTTPS est accepté (HTTP vers 127.0.0.1)"))?;
+        let req = Request::get(url.clone())
+            .header(header::USER_AGENT, "ruche")
+            .body(Empty::new())
+            .map_err(|e| e.to_string())?;
+        tokio::time::timeout(IO_TIMEOUT, self.client.request(req))
+            .await
+            .map_err(|_| format!("{url} : délai dépassé"))?
+            .map_err(|e| format!("{url} : {e}"))
+    }
+
+    /// Où `url` renvoie, sans y aller.
+    pub async fn location(&self, url: &str) -> Result<String, String> {
+        let uri = url
+            .parse()
+            .map_err(|_| format!("adresse invalide : {url}"))?;
+        let r = self.plain(&uri).await?;
+        let to = r.headers().get(header::LOCATION);
+        match to.and_then(|v| v.to_str().ok()) {
+            Some(to) if r.status().is_redirection() => Ok(to.to_owned()),
+            _ => Err(format!("{url} : redirection attendue, reçu {}", r.status())),
+        }
+    }
+
+    /// Le fichier à cette adresse, d'au plus `max` octets.
+    pub async fn file(&self, url: &str, max: usize) -> Result<Vec<u8>, String> {
+        let mut uri: Uri = url
+            .parse()
+            .map_err(|_| format!("adresse invalide : {url}"))?;
+        for _ in 0..=MAX_REDIRECTS {
+            let r = self.plain(&uri).await?;
+            if r.status().is_redirection() {
+                let to = r.headers().get(header::LOCATION);
+                uri = to
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|to| resolve(&uri, to))
+                    .ok_or_else(|| format!("{url} : redirection invalide"))?;
+                continue;
+            }
+            if !r.status().is_success() {
+                return Err(format!("{url} : réponse {}", r.status()));
+            }
+            let mut body = r.into_body();
+            let mut out = Vec::new();
+            while let Some(frame) = tokio::time::timeout(IO_TIMEOUT, body.frame())
+                .await
+                .map_err(|_| format!("{url} : délai dépassé"))?
+            {
+                let frame = frame.map_err(|e| format!("{url} : {e}"))?;
+                if let Ok(data) = frame.into_data() {
+                    if out.len() + data.len() > max {
+                        return Err(format!("{url} : fichier trop gros"));
+                    }
+                    out.extend_from_slice(&data);
+                }
+            }
+            return Ok(out);
+        }
+        Err(format!("{url} : trop de redirections"))
+    }
+
     fn session<'a>(&'a self, image: &'a ImageRef) -> Session<'a> {
         Session {
             puller: self,
