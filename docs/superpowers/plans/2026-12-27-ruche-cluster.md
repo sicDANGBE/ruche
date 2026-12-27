@@ -85,6 +85,7 @@ docs/guide-cluster.md                                                (nouveau)
 - Produit : `struct EntreeNoeuds { tls: Arc<ServerConfig>, tx: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)> }` ; `run_ingress(cfg, table, certs, noeuds: watch::Receiver<Option<EntreeNoeuds>>, shutdown)`.
 
 - [ ] **Étape 1 : tests qui échouent** — `node_alpn_goes_to_the_link` ; `browser_is_never_asked_for_a_certificate` ; `acme_challenge_still_works` ; `node_alpn_refused_when_alone` (canal à `None` : même réponse qu'aujourd'hui) ; `node_stream_skips_rate_limit` (limite à 1/s, 20 connexions de machine).
+- [ ] **Défaut trouvé le 2026-12-27, à corriger ici** : `websocket_survives_an_instant_answer`. Si le service accepte un WebSocket en quelques microsecondes, avant que Pingora 0.9.1 ait traité le corps vide de la demande, la liaison est coupée (`proxy_h1.rs`, `proxy_handle_upstream` : `request_done && was_upgraded()`). Mesuré : 8 coupures sur 60 sans attente, 0 sur 60 avec 1 ms ou plus.
 - [ ] **Étapes 2 et 3 :** remplacer `TlsAcceptor` par `tokio_rustls::LazyConfigAcceptor` : lire l'annonce du client, prendre la configuration des machines si l'ALPN **contient** `ruche-noeud/1`, sinon celle des sites. Le délai de 10 s couvre lecture et poignée de main.
 - [ ] **Étape 4 :** tests verts, y compris `acme.rs` et `ingress.rs` entiers. Commit `route node connections on 443 by ALPN`.
 
@@ -225,6 +226,18 @@ Règle d'application, la même partout : sans blob `cluster/registre`, une comma
 - [ ] **Étape 1 : tests qui échouent** — `each_machine_asks_only_for_its_hosts` ; `witness_certificate_survives_its_restart` ; `deposit_for_foreign_host_refused` ; `certificate_kept_in_memory_until_someone_is_unlocked` ; `acme_account_not_sent_to_witness` (compte propre à chaque machine).
 - [ ] **Étapes 2 à 4 :** Tests verts. Commit `obtain certificates where the door is`.
 
+### Tâche 14 bis : entrer par n'importe quelle machine
+
+Ajoutée le 2026-12-27 à la demande de romeo (spec §8.1).
+
+**Fichiers :** `ruche-proxy/src/{https,tcp,table,egress}.rs`, `ruche/src/{edge,routes}.rs` ; tests `ruche-proxy/tests/{trafic,egress}.rs`, `ruche/tests/cluster.rs`, `it-cluster.py`.
+
+**Interfaces, produit :** `RouteTable.ailleurs: BTreeMap<String, u64>` (nom d'hôte → machine) ; `trait Relais { fn ouvrir(&self, machine: u64, tete: Tete) -> BoxFuture<io::Result<Flux>>; }`, `Tete { visiteur: SocketAddr, port: u16 }` ; `serve_https` prend aussi les connexions qui arrivent par le lien, avec leur adresse de visiteur.
+
+- [ ] **Étape 1 : tests qui échouent**, chacun entrant par une autre machine que celle du service — `websocket_crosses`, `large_upload_crosses`, `tls12_crosses` ; `visitor_address_crosses` et `visitor_address_cannot_be_forged` ; `rate_limit_counts_the_visitor_not_the_relay` ; `relay_holds_no_certificate` ; `certificate_is_obtained_through_the_relay` (Pebble) ; `relayed_once_only` ; `dead_machine_closes_quickly_and_spares_other_sites` ; `redirect_is_answered_at_the_entrance` ; `restricted_sources_refused_through_witness` ; `container_reaches_a_site_of_another_machine` et le même sans `envol` : refusé ; `one_host_on_two_machines_is_refused` (`R1324`) ; 3M : **chaque site demandé par chacune des trois entrées**, avant et pendant une coupure de la box.
+- [ ] **Étapes 2 et 3 :** lire le nom avec `LazyConfigAcceptor` en gardant les octets lus, pour les rejouer au relais. Aucun déchiffrement à l'entrée.
+- [ ] **Étape 4 :** Tests verts. Guide : enregistrement CAA. Commit `route a request from any machine`.
+
 ### Tâche 15 : piloter à distance
 
 **Fichiers :** `ruche/src/{operate,cluster/mod}.rs`, `ruche-api/src/{services,server,load}.rs`, `ruche-cli/src/{status,logs}.rs` ; tests `ruche/tests/cluster.rs`, `ruche-cli`.
@@ -281,7 +294,8 @@ Règle d'application, la même partout : sans blob `cluster/registre`, une comma
 | §5 secrets, exclusion | 5, 13, 14 |
 | §6 rattacher | 16, 17 |
 | §7 `node sauver` | 11 |
-| §7 `move`, `node replace` ; §8 trafic entre machines | plan suivant |
+| §8.1 entrée par n'importe quelle machine | 14 bis |
+| §7 `move`, `node replace` ; §8 entre services, `node` sur une porte | plan suivant |
 | §10 contraintes, audit, versions | 3 (version annoncée), 5, 11, 18 |
 
 ## Écarts par rapport à la spec

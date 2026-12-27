@@ -319,9 +319,45 @@ des services. Le plus simple est de donner des namespaces différents à chaque 
   changement dans les services. Aucun autre port, aucun routage entre machines.
 - Chaque requête subit l'aller-retour entre les machines : garder une application bavarde et
   sa base ensemble.
-- **Entrée par une autre machine** : `node = "ionos"` sur une `porte` fait entrer le trafic par
-  le VPS vers un service de dsm01, sans exposer l'adresse de la maison. Le VPS déchiffre alors
-  ce trafic. Sans `node`, la porte suit son service.
+- **Entrée** : §8.1. `node = "ionos"` sur une `porte` fait en plus déchiffrer par le VPS, qui
+  peut alors répondre une page d'erreur propre quand le service est injoignable.
+
+### 8.1 Une requête arrive au bon service, par n'importe quelle machine
+
+Demandé par romeo le 2026-12-27 : « d'où que vienne une requête », le proxy de Ruche la route.
+
+- Chaque machine connaît toutes les portes (l'état est copié partout). Celle qui reçoit une
+  connexion lit le **nom demandé** dans l'annonce TLS. S'il est à elle, elle répond. Sinon, elle
+  passe la connexion, **toujours chiffrée**, à la machine du service, par le lien.
+- Cette dernière tient le certificat et déchiffre. Le VPS n'a donc **ni certificat, ni clé, ni
+  contenu** pour les sites de la maison. WebSocket, gros envois et TLS 1.2 passent tels quels.
+- **Let's Encrypt** passe de la même façon : le certificat s'obtient même si le nom DNS désigne
+  une autre machine que celle du service.
+- L'adresse du visiteur voyage dans l'ouverture du flux, à côté des octets chiffrés. Elle sert à
+  `X-Forwarded-For`, à la limite de débit et aux journaux. Venant du témoin, elle n'ouvre rien :
+  une porte `tls` à `sources` restreintes est refusée à travers lui.
+- Une connexion n'est relayée qu'une fois : pas de boucle si deux machines sont en désaccord.
+- Port 80 : la redirection est répondue par la machine d'entrée ; une porte en clair est relayée.
+  Ports dédiés (`tls`, 30010 à 30299) : ouverts sur toutes les machines, relayés pareil.
+- **Depuis un conteneur** : une sortie permise par un `envol` vers le nom d'une porte du cluster
+  va droit au service, sans dépendre de la box.
+- **Conséquence** : la box n'envoie le 443 qu'à une machine, mais dsm01 et le PC peuvent tous
+  deux avoir des sites publics.
+
+Limites :
+
+- Machine du service injoignable : la connexion est coupée, sans page d'erreur, car la machine
+  d'entrée n'a pas le certificat. Les autres sites continuent.
+- Machine du service pas encore déverrouillée : ses sites attendent `unlock`, comme aujourd'hui.
+- Un même nom partagé par chemins entre services de deux machines : refusé à l'`apply` (`R1324`)
+  jusqu'à l'étape 5.
+- Une machine vers laquelle pointe un nom DNS peut toujours demander un certificat pour ce nom.
+  Un VPS **compromis** pourrait donc le faire pour les sites qui entrent par lui. Un
+  enregistrement DNS CAA limité au compte Let's Encrypt de dsm01 l'empêche (guide).
+
+Essayé le 2026-12-27 avec le vrai proxy de Ruche derrière un relais jetable sans certificat, sur
+une seule machine : WebSocket, envoi de 200 Mio, TLS 1.2, nom inconnu, machine injoignable, et
+certificat obtenu de Pebble (serveur de test de Let's Encrypt) à travers le relais.
 
 ## 9. Décisions
 
@@ -379,7 +415,7 @@ tâche par tâche, sera écrit après validation de ce document.
 |---|---|---|
 | **1. Relier** | identité, lien 443 (et port réservé), `node invite`, `join` (Ruche sans service), `node`, `node evict` | relier 3 VM ; jeton expiré, réutilisé ou modifié refusé ; clé inconnue refusée ; box coupée puis rétablie ; mesure du §3.2 refaite dans Ruche |
 | **2. Élire** | état copié et voté, modifications signées, maître choisi et ordre de reprise, mode sauvegarde, témoin, `node sauver` | chaque panne du §4.6 ; ordre forgé par le témoin refusé ; témoin seul à jour qui cède la place ; aucune modification acceptée perdue |
-| **3. Placer** | `node` sur un service, état local séparé, secrets et volumes en mémoire, certificats, commandes à distance | PostgreSQL sur le VPS : isolé, il continue et se relance ; redémarré, il repart seul ; aucun secret étranger en clair sur le VPS |
+| **3. Placer** | `node` sur un service, état local séparé, secrets et volumes en mémoire, certificats, entrée par n'importe quelle machine (§8.1), commandes à distance | PostgreSQL sur le VPS : isolé, il continue et se relance ; redémarré, il repart seul ; aucun secret étranger en clair sur le VPS |
 | **4. Rattacher** | `join` d'un Ruche avec services | PostgreSQL et site en marche : même conteneur avant et après, données intactes, puis redémarrage ; chaque conflit refusé sans rien changer ; coupure en plein rattachement |
 | **5. Se parler** | services d'un namespace entre machines, `node` sur une porte | site sur le VPS avec base sur dsm01 dans les deux sens ; namespace étranger refusé |
 | **6. Remplacer** | `move`, `node replace` | PostgreSQL déplacé, données comparées ; échec en cours de copie : retour à l'ancienne place |
