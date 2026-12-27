@@ -12,6 +12,7 @@ use ruche_runtime::{Input, Program};
 use tokio::sync::{mpsc, watch};
 
 use crate::driver::RuntimeDriver;
+use crate::edge::Certificats;
 
 /// Partagé entre l'API et la boucle de réconciliation.
 #[derive(Debug)]
@@ -23,6 +24,7 @@ pub struct NodeOperator {
     /// Avertissements sur les volumes, par service.
     volumes: Mutex<BTreeMap<String, Vec<String>>>,
     loads: Loads,
+    certificats: Certificats,
 }
 
 /// Instances qui reçoivent des données.
@@ -49,7 +51,11 @@ impl Drop for Busy {
 impl NodeOperator {
     /// Sans état connu : la boucle le publie à son premier tour.
     /// `entree` : contact avec l'entrée à part, s'il y en a une.
-    pub fn new(driver: RuntimeDriver, entree: Option<watch::Receiver<bool>>) -> Self {
+    pub fn new(
+        driver: RuntimeDriver,
+        certificats: Certificats,
+        entree: Option<watch::Receiver<bool>>,
+    ) -> Self {
         NodeOperator {
             driver,
             entree,
@@ -57,6 +63,7 @@ impl NodeOperator {
             restarts: Mutex::default(),
             volumes: Mutex::default(),
             loads: Loads::default(),
+            certificats,
         }
     }
 
@@ -133,6 +140,10 @@ impl Operator for NodeOperator {
                 .map(|(k, s)| (k.clone(), view(k, s)))
                 .collect(),
         )
+    }
+
+    fn certificats(&self) -> Vec<ruche_api::Certificat> {
+        self.certificats.lister()
     }
 
     fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile> {

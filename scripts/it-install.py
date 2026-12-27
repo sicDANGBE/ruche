@@ -255,7 +255,14 @@ def publier(abime=False):
     script = f'#!/bin/sh\n[ "$1" = --version ] && echo "ruche {DERNIERE[1:]}" && exit\nexec {vrai} "$@"\n'
     with open(f"{SUIVANTE}/{nom}", "w", encoding="utf-8") as f:
         f.write(script)
-    sh(f"cd {SUIVANTE} && sha256sum {nom} > SHA256SUMS")
+    cle = f"{SUIVANTE}/cle"
+    if not os.path.exists(cle):
+        sh(f"ssh-keygen -q -t ed25519 -N '' -f {cle}")
+    ici = sh("ruche --version").split()[1].rsplit(".", 1)[0]
+    sh(
+        f"cd {SUIVANTE} && rm -f FICHE.sig && printf 'version {DERNIERE[1:]}\\ndepuis {ici}\\n' > FICHE"
+        f" && sha256sum {nom} >> FICHE && ssh-keygen -q -Y sign -f cle -n ruche-version FICHE"
+    )
     if abime:
         sh(f"echo >> {SUIVANTE}/{nom}")
 
@@ -478,6 +485,60 @@ def survie(parts):
     assert "a planté" not in sh("ruche status")
 
 
+def doctor(*attendus):
+    """`ruche doctor` annonce ces problèmes et aucun autre, sans jamais traîner."""
+    debut = time.time()
+    r = subprocess.run(["ruche", "doctor", "--json"], capture_output=True, text=True, check=False)
+    duree = time.time() - debut
+    vus = {c["code"] for c in json.loads(r.stdout)["constats"] if c["code"].startswith("R")}
+    # essai.test n'existe pas : Let's Encrypt finit par refuser son certificat.
+    assert vus - {"R1640"} == set(attendus), f"attendu {attendus}\n" + sh("ruche doctor --detail", None)
+    assert duree < 15 and (r.returncode == 2) == bool(vus), (duree, r.returncode)
+    print(f"-- {duree:.1f} s\n" + sh("ruche doctor", None))
+
+
+def repond():
+    return subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0
+
+
+def diagnostic(parts):
+    """Chaque panne est nommée, et une machine saine n'en a aucune."""
+    avant = pid()
+    print("-- saine")
+    doctor()
+    print("-- démon figé")
+    fige = demon()
+    sh(f"kill -STOP {fige}")
+    try:
+        doctor("R1610")
+    finally:
+        sh(f"kill -CONT {fige}")
+    attendre("le démon répond", repond)
+    if os.path.exists("/usr/sbin/nft"):
+        print("-- pare-feu effacé : remis tout seul")
+        sh("nft delete table inet ruche")
+        attendre("pare-feu remis", lambda: "table inet ruche" in sh("nft list tables"), 30)
+        doctor()
+    print("-- verrouillé")
+    arret_voulu()
+    doctor("R1611")
+    print("-- arrêté")
+    sh("systemctl stop ruche")
+    doctor("R1610")
+    print("-- entrée arrêtée")
+    sh("systemctl stop ruche-entree; systemctl start ruche")
+    attendre("le démon répond", repond)
+    doctor("R1611", "R1614")
+    sh("systemctl stop ruche; systemctl start ruche-entree")
+    sh("systemctl start ruche")
+    attendre("le démon répond", repond)
+    sh("ruche unlock", 0, "\n".join(parts[:2]))
+    attendre("service prêt", pret)
+    sh("rm -f /tmp/sante.txt; ruche doctor --rapport /tmp/sante.txt", None)
+    assert os.stat("/tmp/sante.txt").st_mode & 0o777 == 0o600
+    assert pid() == avant
+
+
 def main():
     assert not os.path.exists(BIN) and not os.path.exists(IMG), "Ruche est déjà là : machine jetable seulement"
     dossier = os.path.abspath(sys.argv[1])
@@ -514,6 +575,8 @@ def main():
     attendre("premier lancement", lambda: lancements() == 1)
     avant = pid()
     taille_imposee()
+    print("== doctor")
+    diagnostic(parts)
 
     print("== relance sans changement")
     t = terminal(ligne)
@@ -548,6 +611,8 @@ def main():
     empreinte = sh(f"sha256sum {BIN}")
     publier(abime=True)
     assert "Rien n'a été modifié" in sh(f"{url} ruche update --verifier")
+    assert "signature" in sh(f"{url} ruche update", 1), "une autre clé que celles de Ruche"
+    url = f"{url} RUCHE_CLES={SUIVANTE}/cle.pub"
     assert "empreinte" in sh(f"{url} ruche update", 1)
     assert "ne revient pas en arrière" in sh(f"{url} ruche update 0.0.1", 1)
     assert sh(f"sha256sum {BIN}") == empreinte and pid() == avant

@@ -59,7 +59,7 @@ sudo ruche update
 | `ruche update --verifier` | dit s'il y en a une plus récente, sans rien modifier |
 | `sudo ruche update 0.4.1` | passe à cette version |
 
-1. Elle télécharge le programme et compare son empreinte SHA-256.
+1. Elle télécharge le programme et vérifie qu'il est signé par une clé que Ruche connaît déjà.
 2. Elle remplace le binaire et la complétion, et redémarre Ruche, qui revient déverrouillé.
 
 Si Ruche était verrouillé, ou plus ancien que cette possibilité, elle demande 2 parts de la clé
@@ -84,8 +84,9 @@ peut être coupée. `ruche update` ne revient jamais à une version plus ancienn
 - Une installation faite par le playbook Ansible ou à la main se met à jour de la même façon.
 - Le téléchargement ne passe pas par un proxy HTTP.
 
-L'empreinte protège d'un téléchargement abîmé, pas d'un compte GitHub piraté : les
-versions ne sont pas encore signées.
+`ruche update` refuse donc un programme déposé par un compte GitHub piraté. **La première
+installation**, par `curl`, compare seulement une empreinte prise au même endroit : elle
+protège d'un téléchargement abîmé, pas d'un compte piraté.
 
 ## Deux services sur la machine
 
