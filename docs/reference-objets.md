@@ -297,12 +297,14 @@ limite_par_ip = 100
 
 ## `personne` et `droit`
 
-Donnent accès à Ruche à un compte de la machine. Exemples et suite :
-[Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes).
+Donnent accès à Ruche à un compte de la machine, ou à distance avec une clé. Exemples et suite :
+[Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes) et
+[Administrer sans SSH](guide-acces-distant.md).
 
 | Objet | Champ | Rôle |
 |---|---|---|
-| `personne` | `uid` | numéro du compte Linux, unique, différent de 0. Dans `plateforme` seulement. |
+| `personne` | `uid` | numéro du compte Linux, unique, différent de 0. Dans `plateforme` seulement. Facultatif si `cles` est donné. |
+| | `cles` | clés publiques affichées par `ruche cle` sur ses postes, 8 au plus ; une clé n'appartient qu'à une personne. |
 | `droit` | `personne` | nom de la `personne` |
 | | `droits` | liste parmi `membre`, `admin`, `debug`, `debug-tracer` |
 

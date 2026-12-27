@@ -2,7 +2,7 @@
 
 - Date : 2026-12-27
 - Statut : **retenu par romeo le 2026-12-27**, avec `unlock` à distance et un port d'administration
-  invisible d'Internet (§8, repris après sa réponse). Le code attend l'étape 1 du cluster.
+  invisible d'Internet (§8, repris après sa réponse). Étape 1 codée (PR 26).
 - Demande : « peut-on se passer de la connexion SSH obligatoire ? Nous avions parlé d'un port d'administration. »
 - Remplace la ligne « Distant » de la spec du 2026-12-19 (§4.4) ; garde le port 30000 prévu au §10.2.
 - S'appuie sur le lien entre machines de la PR 24.
@@ -69,7 +69,7 @@ rejoint pas le cluster. Le VPS témoin, même piraté, n'a donc aucun moyen de c
 |---|---|
 | lire (`status`, `logs`, `get`) | clé |
 | modifier (`apply`, `delete`, `secret`, `restart`…) | clé + code, valable 8 h pour cette clé |
-| personnes, droits, second facteur, `rekey`, mise à jour de Ruche | clé + code neuf à chaque fois |
+| personnes, droits, second facteur, machines du cluster, `rekey`, mise à jour de Ruche | clé + code de **moins de 5 minutes** (précisé en codant : un code ne sert qu'une fois et change toutes les 30 s, un dossier de cinq droits en aurait demandé cinq) |
 | `unlock` | clé + 2 parts. **Pas de code** : son secret est scellé, Ruche verrouillé ne peut pas le vérifier |
 
 Tant que Ruche est verrouillé, seuls `status` et `unlock` répondent à distance (et `init` sur une machine neuve).
@@ -137,7 +137,7 @@ comme s'il n'existait pas. En plus, toute demande dont
 l'adresse d'origine n'est pas privée est coupée sans réponse : utile chez les hébergeurs qui placent une
 adresse publique devant une adresse privée, ou si la box transmet le port par erreur. Les réseaux de conteneurs en sont exclus, et une demande venant d'un
 conteneur est refusée. Un pare-feu actif, comme `ufw` sur dsm01, demande une règle pour le réseau
-local ; l'installation l'affiche.
+local, donnée par le [guide](../../guide-acces-distant.md).
 
 | Qui sonde | Ce qu'il voit |
 |---|---|
@@ -169,7 +169,7 @@ répond avant `unlock`. Il ne survit pas à une panne de Ruche, qui reste un seu
 | # | Question | Réponse |
 |---|---|---|
 | 1 | Port | **30000, réseau local seulement**, romeo ; 443 en réglage |
-| 2 | Second facteur | code du téléphone pour modifier (8 h), code neuf pour les actions graves ; retenu avec la conception |
+| 2 | Second facteur | code du téléphone pour modifier (8 h), code de moins de 5 minutes pour les actions graves ; retenu avec la conception |
 | 3 | `unlock` à distance | **oui, avec les 2 parts**, romeo |
 | 4 | Première installation | `--rejoindre` pour un cluster, `--admin` pour une machine seule |
 | 5 | Clé perdue | deux clés par personne ; dernier recours, root sur place |

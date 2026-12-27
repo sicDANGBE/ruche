@@ -27,6 +27,6 @@ jour (étape 3) auront leur propre plan ; l'étape 2 attend l'étape 2 du cluste
 4. **Port** (`ruche/src/acces.rs`). Écoute sur les adresses privées des cartes réseau, relues toutes les
    10 s, dès qu'une clé est déclarée ; origine privée et hors conteneurs exigée ; tri du protocole avant
    toute réponse ; clé retirée : connexions coupées, sessions comprises. `ruche server --admin`.
-5. **PC** (`ruche-cli/src/{cle,cible}.rs`). `ruche cle creer|fermer`, `ruche cible add|retirer`, `--sur`,
+5. **PC** (`ruche-cli/src/{cle,cible}.rs`). `ruche cle creer|ouvrir|fermer`, `ruche cible add|retirer`, `--sur`,
    `--cle`. Clé chiffrée par une phrase de passe (Argon2id), ouverte 8 h dans `$XDG_RUNTIME_DIR`.
-6. **Essais d'intrusion**, guide, règle `ufw` donnée par `ruche install`, relecture.
+6. **Essais d'intrusion**, guide avec la règle `ufw`, relecture.
