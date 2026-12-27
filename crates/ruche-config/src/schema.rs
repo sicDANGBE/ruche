@@ -1,0 +1,1204 @@
+//! Description de chaque type d'objet et de chaque champ.
+//!
+//! Source unique : la validation y prend les champs permis, `ruche explain`
+//! et docs/reference-objets.md en sont tirés. Un champ ajouté ici sans être
+//! lu, ou lu sans être ici, fait échouer un test.
+//!
+//! Les textes sont en Markdown simple : `code`, **gras** et [liens](…).
+
+use crate::Kind;
+
+/// Un type d'objet.
+#[derive(Debug)]
+pub struct Resource {
+    /// Type.
+    pub kind: Kind,
+    /// Rôle, en une ligne.
+    pub summary: &'static str,
+    /// Namespace où il s'écrit.
+    pub place: &'static str,
+    /// Noms des objets de Kubernetes qui jouent ce rôle.
+    pub kube: &'static [&'static str],
+    /// Ce qu'il faut savoir avant de l'écrire.
+    pub notes: &'static [&'static str],
+    /// Fichier complet et valide.
+    pub example: &'static str,
+    /// Champs propres à ce type, après [`COMMON`].
+    pub fields: &'static [Field],
+}
+
+/// Un champ, ou une section qui en contient d'autres.
+#[derive(Debug)]
+pub struct Field {
+    /// Nom TOML ; entre `<` et `>` si c'est l'auteur du fichier qui le choisit.
+    pub name: &'static str,
+    /// Forme de la valeur.
+    pub ty: Type,
+    /// Obligatoire, ou ce qui vaut sans lui.
+    pub need: Need,
+    /// Valeur d'exemple, en TOML. Vide pour une section.
+    pub example: &'static str,
+    /// Rôle, en un paragraphe.
+    pub help: &'static str,
+    /// Valeurs permises et leur sens, s'il n'y en a que quelques-unes.
+    pub values: &'static [(&'static str, &'static str)],
+    /// Précisions, un paragraphe chacune.
+    pub notes: &'static [&'static str],
+    /// Champs d'une section.
+    pub fields: &'static [Field],
+}
+
+/// Un champ est-il à écrire ?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// Toujours.
+    Required,
+    /// Non : cette valeur s'applique, en TOML.
+    Default(&'static str),
+    /// Non, et rien ne le remplace.
+    Optional,
+    /// Selon les autres champs.
+    Depends(&'static str),
+}
+
+/// Forme d'une valeur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum Type {
+    Text,
+    Int,
+    Bool,
+    Name,
+    Namespace,
+    Cpu,
+    Size,
+    Duration,
+    Port,
+    Image,
+    Choice,
+    ChoiceList,
+    TextList,
+    PortList,
+    Command,
+    EnvValue,
+    TmpfsList,
+    Table,
+}
+
+impl Type {
+    /// Types dont l'écriture demande une explication.
+    pub const EXPLAINED: [Type; 9] = [
+        Type::Name,
+        Type::Namespace,
+        Type::Cpu,
+        Type::Size,
+        Type::Duration,
+        Type::Port,
+        Type::Image,
+        Type::Command,
+        Type::EnvValue,
+    ];
+
+    /// Nom court.
+    pub fn label(self) -> &'static str {
+        match self {
+            Type::Text => "texte",
+            Type::Int => "entier",
+            Type::Bool => "`true` ou `false`",
+            Type::Name => "nom",
+            Type::Namespace => "namespace",
+            Type::Cpu => "CPU",
+            Type::Size => "taille",
+            Type::Duration => "durée",
+            Type::Port => "port",
+            Type::Image => "image",
+            Type::Choice => "choix",
+            Type::ChoiceList => "liste de choix",
+            Type::TextList => "liste de textes",
+            Type::PortList => "liste de ports",
+            Type::Command => "commande",
+            Type::EnvValue => "texte ou secret",
+            Type::TmpfsList => "liste de dossiers",
+            Type::Table => "section",
+        }
+    }
+
+    /// Comment l'écrire ; vide si le nom suffit.
+    pub fn syntax(self) -> &'static str {
+        match self {
+            Type::Name => {
+                "1 à 32 caractères parmi `a-z`, `0-9` et `-`, sans tiret au début ni à la fin"
+            }
+            Type::Namespace => {
+                "`plateforme` (la racine), `equipe` ou `equipe/projet` ; pas de niveau en plus"
+            }
+            Type::Cpu => "`\"2\"` cœurs ou `\"500m\"` (millièmes) ; pas de virgule",
+            Type::Size => {
+                "entre guillemets, un entier suivi de `Ki`, `Mi`, `Gi` ou `Ti` ; sans unité, des octets"
+            }
+            Type::Duration => "entre guillemets, un entier suivi de `ms`, `s`, `m` ou `h`",
+            Type::Port => "entier de 1 à 65535, sans guillemets",
+            Type::Image => {
+                "`registre/dépôt@sha256:…`. Une étiquette (`:latest`) est refusée. Écrivez `docker.io/library/nginx`, pas `nginx` : Ruche n'ajoute pas `library/`."
+            }
+            Type::Command => {
+                "liste de textes, le programme en premier, sans shell : ni `$VAR`, ni `|`. N'y mettez pas de secret : elle se lit dans la configuration et dans la liste des processus."
+            }
+            Type::EnvValue => {
+                "`\"texte\"`, avec les guillemets même pour un nombre, ou `{ secret = \"nom\" }`"
+            }
+            _ => "",
+        }
+    }
+}
+
+const fn field(
+    name: &'static str,
+    ty: Type,
+    need: Need,
+    example: &'static str,
+    help: &'static str,
+) -> Field {
+    Field {
+        name,
+        ty,
+        need,
+        example,
+        help,
+        values: &[],
+        notes: &[],
+        fields: &[],
+    }
+}
+
+const fn section(
+    name: &'static str,
+    need: Need,
+    help: &'static str,
+    fields: &'static [Field],
+) -> Field {
+    Field {
+        fields,
+        ..field(name, Type::Table, need, "", help)
+    }
+}
+
+impl Field {
+    const fn values(self, values: &'static [(&'static str, &'static str)]) -> Field {
+        Field { values, ..self }
+    }
+
+    const fn notes(self, notes: &'static [&'static str]) -> Field {
+        Field { notes, ..self }
+    }
+
+    const fn fields(self, fields: &'static [Field]) -> Field {
+        Field { fields, ..self }
+    }
+
+    /// Le nom est-il choisi par l'auteur du fichier (`[volumes.<nom>]`) ?
+    pub fn is_free(&self) -> bool {
+        self.name.starts_with('<')
+    }
+}
+
+use Need::{Default as Or, Depends, Optional, Required};
+
+/// Champs de tous les objets.
+pub const COMMON: &[Field] = &[
+    field(
+        "api",
+        Type::Text,
+        Required,
+        "\"ruche/v1\"",
+        "version du format de fichier",
+    ),
+    field(
+        "kind",
+        Type::Text,
+        Required,
+        "\"service\"",
+        "type d'objet, parmi ceux que liste `ruche explain`",
+    ),
+    field(
+        "name",
+        Type::Name,
+        Required,
+        "\"web\"",
+        "nom, unique pour ce type dans son namespace",
+    ),
+    field(
+        "namespace",
+        Type::Namespace,
+        Required,
+        "\"maison/site\"",
+        "où vit l'objet. Il doit déjà exister.",
+    ),
+];
+
+pub(crate) const NAMESPACE: &[Field] = &[
+    field(
+        "registres",
+        Type::TextList,
+        Optional,
+        "[\"docker.io\", \"ghcr.io\"]",
+        "registres d'où les images peuvent venir. **Sans cette liste, aucune image n'entre.**",
+    ),
+    field(
+        "domaines",
+        Type::TextList,
+        Optional,
+        "[\"example.org\"]",
+        "noms que les `porte` peuvent exposer. `example.org` couvre aussi ses sous-domaines ; `*.example.org` ne couvre qu'eux.",
+    ),
+    field(
+        "ports_tcp",
+        Type::Int,
+        Or("0"),
+        "2",
+        "nombre de ports dédiés permis aux `porte` de type `tls`, 290 au plus",
+    ),
+    section(
+        "images",
+        Optional,
+        "Exigence envers les images. Sans cette section, une équipe neuve est au niveau `durci`, et un projet suit son équipe.",
+        NAMESPACE_IMAGES,
+    ),
+    section(
+        "trace",
+        Optional,
+        "Copie des traces de débogage vers un stockage S3, pour ce namespace et ses projets : [guide de débogage](guide-debogage.md).",
+        NAMESPACE_TRACE,
+    ),
+];
+
+pub(crate) const NAMESPACE_IMAGES: &[Field] = &[field(
+    "niveau",
+    Type::Choice,
+    Required,
+    "\"durci\"",
+    "contrôle fait sur chaque image : [guide des images](guide-images.md)",
+)
+.values(&[
+    (
+        "\"durci\"",
+        "refuse les images non conformes au profil Ruche",
+    ),
+    (
+        "\"compat\"",
+        "accepte toute image épinglée d'un registre permis",
+    ),
+])];
+
+pub(crate) const NAMESPACE_TRACE: &[Field] = &[
+    field(
+        "url",
+        Type::Text,
+        Required,
+        "\"https://s3.eu-west-3.amazonaws.com/mon-seau/ruche\"",
+        "adresse du seau, `https://hôte/seau`, avec un préfixe si besoin",
+    ),
+    field(
+        "region",
+        Type::Text,
+        Required,
+        "\"eu-west-3\"",
+        "région du stockage",
+    ),
+    field(
+        "identifiant",
+        Type::Text,
+        Required,
+        "\"AKIAEXEMPLE\"",
+        "identifiant de la clé d'accès",
+    ),
+    field(
+        "secret",
+        Type::Name,
+        Required,
+        "\"s3-trace\"",
+        "`secret` du même namespace qui contient la clé d'accès",
+    ),
+    field(
+        "retention_jours",
+        Type::Int,
+        Or("365"),
+        "90",
+        "jours pendant lesquels rien ne peut être effacé, de 1 à 3650",
+    ),
+];
+
+pub(crate) const SERVICE: &[Field] = &[
+    field(
+        "ports",
+        Type::PortList,
+        Optional,
+        "[8080]",
+        "ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste.",
+    ),
+    field(
+        "command",
+        Type::Command,
+        Optional,
+        "[\"/bin/app\", \"--port\", \"8080\"]",
+        "programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. Sans lui, l'image décide. Le changer relance l'instance.",
+    ),
+    field(
+        "args",
+        Type::Command,
+        Optional,
+        "[\"postgres\", \"-c\", \"shared_buffers=256MB\"]",
+        "remplace le `CMD` de l'image. Sans lui, l'image décide. Le changer relance l'instance.",
+    ),
+    field(
+        "export",
+        Type::Bool,
+        Or("false"),
+        "true",
+        "service placé dans une équipe : le rend joignable depuis ses projets, sous le nom `<service>.<equipe>.ruche.internal`",
+    ),
+    field(
+        "trace",
+        Type::Choice,
+        Or("\"refuse\""),
+        "\"autorise\"",
+        "traçage de l'instance réelle : [guide de débogage](guide-debogage.md)",
+    )
+    .values(&[
+        ("\"refuse\"", "personne ne peut tracer ce service"),
+        ("\"autorise\"", "permet `ruche debug --tracer`, avec le droit `debug-tracer`"),
+    ]),
+    field(
+        "tmpfs",
+        Type::TmpfsList,
+        Optional,
+        "[\"/var/cache/app\", { path = \"/tmp\", size = \"128Mi\" }]",
+        "dossiers en mémoire où l'application peut écrire. Ce qui y est écrit compte dans `memory` et disparaît avec l'instance.",
+    )
+    .fields(SERVICE_TMPFS),
+    section(
+        "image",
+        Required,
+        "L'image à lancer. Une image corrigée par `ruche harden` s'appelle `local/<nom>@sha256:…`.",
+        SERVICE_IMAGE,
+    ),
+    section(
+        "resources",
+        Required,
+        "Ce que l'application peut consommer. Ce sont des plafonds, pas des réservations.",
+        SERVICE_RESOURCES,
+    ),
+    section(
+        "probe",
+        Required,
+        "Comment savoir si l'application répond. Tant que la sonde échoue, la `porte` n'envoie personne vers le service.",
+        SERVICE_PROBE,
+    )
+    .notes(&[
+        "Écrivez `http`, `tcp` ou `exec`, un seul des trois.",
+        "Une commande `exec` a les droits, les limites et les fichiers de l'application, secrets compris, et les textes de `[env]`. Elle ne reçoit pas les secrets placés dans `[env]`. Au bout de `timeout`, elle est tuée et compte comme un échec. Si elle ne peut pas être lancée, `ruche logs` dit pourquoi.",
+    ]),
+    section(
+        "env",
+        Optional,
+        "Variables d'environnement de l'application.",
+        SERVICE_ENV,
+    ),
+    section(
+        "secrets",
+        Optional,
+        "Secrets remis à l'application sous forme de fichiers. C'est la voie conseillée, avec les variables en `_FILE` que beaucoup d'images acceptent.",
+        SERVICE_SECRETS,
+    ),
+    section(
+        "volumes",
+        Optional,
+        "Dossiers dont le contenu est gardé.",
+        &[section("<nom>", Optional, "Un volume, sous le nom de votre choix.", SERVICE_VOLUME)],
+    )
+    .notes(&[
+        "Un volume appartient à son service, il ne se partage pas. Il est chiffré et reste sur le disque quand le service est supprimé.",
+        "Au-delà de `size`, l'écriture échoue dans l'application (« Disk quota exceeded »), et les autres services gardent leur place. Donnez de la marge à une base de données : PostgreSQL s'arrête quand il ne peut plus écrire. `ruche status` prévient dès 90 %.",
+        "Changer `size` relance l'instance. `size` compte les octets, pas le nombre de fichiers.",
+        "Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la place puis lancez `ruche restart`.",
+        "Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » : [les activer](guide-installation.md#limiter-la-taille-des-volumes).",
+    ]),
+    section(
+        "load",
+        Optional,
+        "La commande qui reçoit, sur son entrée standard, ce qu'envoie `ruche load <service>`.",
+        SERVICE_LOAD,
+    )
+    .notes(&[
+        "Elle est lancée dans l'instance prête, comme une sonde `exec`. Elle est écrite ici, et non choisie à l'envoi : personne ne peut lancer autre chose dans le service. Ajouter ou changer `[load]` ne relance pas l'instance. Exemple complet : [recharger une base](guide-depuis-kubernetes.md#recharger-une-base).",
+        "`ruche load` demande le droit de modifier le service. L'audit garde qui, quand, la commande, la taille et l'empreinte SHA-256 de l'envoi, jamais son contenu. Ruche n'en garde aucune copie. Une interruption tue la commande.",
+    ]),
+];
+
+pub(crate) const SERVICE_TMPFS: &[Field] = &[
+    field(
+        "path",
+        Type::Text,
+        Required,
+        "\"/var/cache/app\"",
+        "chemin absolu dans le conteneur. Écrit seul, sans `size`, il n'a pas besoin des accolades.",
+    ),
+    field(
+        "size",
+        Type::Size,
+        Or("\"64Mi\""),
+        "\"128Mi\"",
+        "taille maximale, au plus la mémoire du service",
+    ),
+];
+
+pub(crate) const SERVICE_IMAGE: &[Field] = &[
+    field(
+        "ref",
+        Type::Image,
+        Required,
+        "\"docker.io/library/nginx@sha256:0000000000000000000000000000000000000000000000000000000000000000\"",
+        "image et son empreinte, d'un des `registres` du namespace",
+    ),
+    field(
+        "exceptions",
+        Type::TextList,
+        Optional,
+        "[\"P10:/chemin/exact\"]",
+        "défauts d'image acceptés, un par un. Règles et codes : [guide des images](guide-images.md)",
+    ),
+];
+
+pub(crate) const SERVICE_RESOURCES: &[Field] = &[
+    field(
+        "cpu",
+        Type::Cpu,
+        Required,
+        "\"500m\"",
+        "temps de processeur au plus",
+    ),
+    field(
+        "memory",
+        Type::Size,
+        Required,
+        "\"256Mi\"",
+        "mémoire au plus. Une application qui la dépasse est arrêtée puis relancée.",
+    ),
+];
+
+pub(crate) const SERVICE_PROBE: &[Field] = &[
+    field(
+        "http",
+        Type::Text,
+        Depends("un seul parmi `http`, `tcp` et `exec`"),
+        "\"/healthz\"",
+        "page qui doit répondre un code 200 à 399. Ruche l'appelle en HTTP/1.0 avec `Host: <adresse>:<port>` : une application qui filtre les noms d'hôte doit l'accepter.",
+    ),
+    field(
+        "tcp",
+        Type::Bool,
+        Depends("un seul parmi `http`, `tcp` et `exec`"),
+        "true",
+        "la connexion au port doit s'ouvrir",
+    ),
+    field(
+        "exec",
+        Type::Command,
+        Depends("un seul parmi `http`, `tcp` et `exec`"),
+        "[\"pg_isready\", \"-U\", \"postgres\"]",
+        "commande lancée dans l'instance, qui doit sortir avec le code 0",
+    ),
+    field(
+        "port",
+        Type::Port,
+        Depends("obligatoire avec `http` et `tcp`"),
+        "8080",
+        "port interrogé",
+    ),
+    field(
+        "interval",
+        Type::Duration,
+        Or("\"10s\""),
+        "\"30s\"",
+        "entre deux essais",
+    ),
+    field(
+        "timeout",
+        Type::Duration,
+        Or("\"2s\""),
+        "\"5s\"",
+        "attente d'une réponse",
+    ),
+    field(
+        "failures",
+        Type::Int,
+        Or("3"),
+        "5",
+        "échecs de suite avant de remplacer l'instance, 100 au plus",
+    ),
+    field(
+        "start_period",
+        Type::Duration,
+        Or("\"60s\""),
+        "\"5m\"",
+        "temps laissé au démarrage. Allongez-le pour une base qui s'initialise.",
+    ),
+];
+
+pub(crate) const SERVICE_ENV: &[Field] = &[field(
+    "<NOM>",
+    Type::EnvValue,
+    Optional,
+    "\"8080\"",
+    "valeur de la variable `NOM`. `NOM = { secret = \"db-password\" }` y place un secret, avec un avertissement, car l'environnement d'un processus se lit plus facilement qu'un fichier.",
+)
+.fields(SERVICE_ENV_SECRET)];
+
+pub(crate) const SERVICE_ENV_SECRET: &[Field] = &[field(
+    "secret",
+    Type::Name,
+    Required,
+    "\"db-password\"",
+    "`secret` du même namespace dont la valeur est placée dans la variable",
+)];
+
+pub(crate) const SERVICE_SECRETS: &[Field] = &[field(
+    "<nom>",
+    Type::Text,
+    Optional,
+    "\"/run/secrets/db\"",
+    "fichier où l'application lit ce `secret` du même namespace, directement dans `/run/secrets/`",
+)];
+
+pub(crate) const SERVICE_VOLUME: &[Field] = &[
+    field(
+        "path",
+        Type::Text,
+        Required,
+        "\"/var/lib/app\"",
+        "dossier dans le conteneur, en chemin absolu",
+    ),
+    field(
+        "size",
+        Type::Size,
+        Optional,
+        "\"5Gi\"",
+        "taille maximale, au moins `1Mi`. Sans elle, le volume peut remplir tout l'espace de Ruche.",
+    ),
+];
+
+pub(crate) const SERVICE_LOAD: &[Field] = &[field(
+    "command",
+    Type::Command,
+    Required,
+    "[\"psql\", \"-U\", \"postgres\", \"-q\", \"-o\", \"/dev/null\", \"-v\", \"ON_ERROR_STOP=1\"]",
+    "programme et arguments",
+)];
+
+pub(crate) const PORTE: &[Field] = &[
+    section(
+        "ecoute",
+        Required,
+        "Ce que voit l'extérieur : le nom, et le protocole.",
+        PORTE_ECOUTE,
+    )
+    .notes(&[
+        "Le certificat vient de Let's Encrypt : le nom doit pointer vers le serveur et le port 443 être joignable d'Internet. Sans certificat, la `porte` ne répond pas.",
+        "Une `porte` `tls` reçoit un port entre 30010 et 30299, pris sur `ports_tcp`. **Défaut connu** : le pare-feu de Ruche garde ces ports fermés ; ce type n'est donc pas utilisable de l'extérieur aujourd'hui.",
+    ]),
+    section(
+        "vers",
+        Required,
+        "Le service qui répond, **du même projet** et déjà envoyé.",
+        PORTE_VERS,
+    ),
+];
+
+pub(crate) const PORTE_ECOUTE: &[Field] = &[
+    field(
+        "type",
+        Type::Choice,
+        Or("\"https\""),
+        "\"https\"",
+        "protocole exposé",
+    )
+    .values(&[
+        ("\"https\"", "site web, sur le port 443"),
+        ("\"tls\"", "autre protocole, sur un port dédié"),
+    ]),
+    field(
+        "hote",
+        Type::Text,
+        Required,
+        "\"app.example.org\"",
+        "nom exact, couvert par les `domaines` du namespace",
+    ),
+    field(
+        "chemin",
+        Type::Text,
+        Or("\"/\""),
+        "\"/api\"",
+        "avec `https` : début du chemin servi par cette `porte`",
+    ),
+    field(
+        "http",
+        Type::Choice,
+        Or("\"refuse\""),
+        "\"redirection\"",
+        "avec `https` : que faire des visiteurs du port 80",
+    )
+    .values(&[
+        ("\"refuse\"", "le port 80 reste fermé"),
+        ("\"redirection\"", "renvoie vers HTTPS"),
+        (
+            "\"clair\"",
+            "sert sans chiffrer, refusé tant que `hsts` est actif",
+        ),
+    ]),
+    field(
+        "sources",
+        Type::TextList,
+        Optional,
+        "[\"203.0.113.0/24\"]",
+        "avec `tls` : adresses admises. Obligatoire sauf si la `policy` en fixe.",
+    ),
+    field(
+        "certificat_client",
+        Type::Choice,
+        Or("\"facultatif\""),
+        "\"requis\"",
+        "avec `tls` : certificat demandé au client",
+    )
+    .values(&[
+        ("\"facultatif\"", "le client n'a pas à en présenter"),
+        ("\"requis\"", "refuse un client sans certificat"),
+    ]),
+];
+
+pub(crate) const PORTE_VERS: &[Field] = &[
+    field("service", Type::Name, Required, "\"app\"", "nom du service"),
+    field(
+        "port",
+        Type::Port,
+        Required,
+        "8080",
+        "un des `ports` de ce service",
+    ),
+];
+
+pub(crate) const ENVOL: &[Field] = &[section(
+    "vers",
+    Required,
+    "Les destinations permises.",
+    ENVOL_VERS,
+)];
+
+pub(crate) const ENVOL_VERS: &[Field] = &[
+    field(
+        "domaines",
+        Type::TextList,
+        Required,
+        "[\"api.example.com\", \"*.example.net\"]",
+        "noms permis. `api.example.com` ne couvre que ce nom ; `*.example.net` ses sous-domaines.",
+    ),
+    field(
+        "ports",
+        Type::PortList,
+        Or("[443]"),
+        "[443, 8443]",
+        "ports permis",
+    ),
+];
+
+pub(crate) const SECRET: &[Field] = &[
+    field(
+        "generer",
+        Type::Int,
+        Depends("`generer` ou `valeur`, pas les deux"),
+        "32",
+        "longueur d'une valeur tirée au hasard, 4096 au plus. Réappliquer le fichier ne la change pas.",
+    ),
+    field(
+        "valeur",
+        Type::Text,
+        Depends("`generer` ou `valeur`, pas les deux"),
+        "\"à remplacer\"",
+        "valeur en clair. Déconseillé : elle reste dans votre fichier.",
+    ),
+    field(
+        "usage",
+        Type::Choice,
+        Or("\"service\""),
+        "\"debug\"",
+        "à qui le secret est destiné",
+    )
+    .values(&[
+        ("\"service\"", "aux services du namespace"),
+        ("\"debug\"", "aux sessions de débogage seulement"),
+    ]),
+    field(
+        "remplace",
+        Type::Name,
+        Optional,
+        "\"db-password\"",
+        "avec `usage = \"debug\"` : le secret du service que celui-ci remplace",
+    ),
+];
+
+pub(crate) const POLICY: &[Field] = &[
+    field(
+        "tls_min",
+        Type::Choice,
+        Or("\"1.2\""),
+        "\"1.3\"",
+        "version de TLS la plus ancienne acceptée",
+    )
+    .values(&[
+        ("\"1.2\"", "convient à presque tous les clients"),
+        ("\"1.3\"", "refuse les clients anciens"),
+    ]),
+    field(
+        "hsts",
+        Type::Bool,
+        Or("true"),
+        "true",
+        "dit aux navigateurs de n'utiliser que HTTPS",
+    ),
+    field(
+        "limite_par_ip",
+        Type::Int,
+        Or("100"),
+        "200",
+        "requêtes par seconde et par adresse ; `0` retire la limite",
+    ),
+    field(
+        "sources_tcp",
+        Type::TextList,
+        Optional,
+        "[\"203.0.113.0/24\"]",
+        "adresses admises par les `porte` `tls` qui n'ont pas de `sources`",
+    ),
+    section(
+        "debug",
+        Optional,
+        "Images et dépôts réservés au débogage, permis dans tous les namespaces : [guide de débogage](guide-debogage.md).",
+        POLICY_DEBUG,
+    ),
+];
+
+pub(crate) const POLICY_DEBUG: &[Field] = &[
+    field(
+        "outils",
+        Type::Image,
+        Optional,
+        "\"ghcr.io/moi/outils@sha256:0000000000000000000000000000000000000000000000000000000000000000\"",
+        "image d'outils de `ruche debug`",
+    ),
+    field(
+        "outils_trace",
+        Type::Image,
+        Optional,
+        "\"ghcr.io/moi/trace@sha256:0000000000000000000000000000000000000000000000000000000000000000\"",
+        "image d'outils du traçage",
+    ),
+    field(
+        "depots",
+        Type::TextList,
+        Optional,
+        "[\"dl-cdn.alpinelinux.org\"]",
+        "noms des dépôts de paquets qu'une session peut joindre",
+    ),
+];
+
+pub(crate) const PERSONNE: &[Field] = &[
+    field(
+        "uid",
+        Type::Int,
+        Depends("obligatoire sans `cles`"),
+        "1001",
+        "numéro du compte Linux (`id -u alice`), unique, différent de 0",
+    ),
+    field(
+        "cles",
+        Type::TextList,
+        Depends("obligatoire sans `uid`"),
+        "[\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]",
+        "clés publiques données par `ruche cle` sur ses postes, 8 au plus, pour administrer à distance ; une clé n'appartient qu'à une personne",
+    ),
+];
+
+pub(crate) const DROIT: &[Field] = &[
+    field(
+        "personne",
+        Type::Name,
+        Required,
+        "\"alice\"",
+        "nom de la `personne`",
+    ),
+    field(
+        "droits",
+        Type::ChoiceList,
+        Required,
+        "[\"membre\", \"debug\"]",
+        "ce que cette personne peut faire dans ce namespace et ses projets",
+    )
+    .values(&[
+        (
+            "\"membre\"",
+            "gérer services, portes, envols et secrets ; jamais sur `plateforme`",
+        ),
+        (
+            "\"admin\"",
+            "gérer aussi les droits ; seulement sur une équipe ou `plateforme`",
+        ),
+        ("\"debug\"", "ouvrir un conteneur de débogage"),
+        (
+            "\"debug-tracer\"",
+            "tracer l'instance réelle, avec un second facteur",
+        ),
+    ]),
+];
+
+/// Tous les types, dans l'ordre de [`Kind::ALL`].
+pub static RESOURCES: [Resource; Kind::ALL.len()] = [
+    Resource {
+        kind: Kind::Namespace,
+        summary: "une équipe ou un projet, et ce qui y est permis",
+        place: "`plateforme` pour une équipe, l'équipe pour un projet",
+        kube: &["Namespace"],
+        notes: &[
+            "Une équipe se crée dans `plateforme`, un projet dans son équipe. Un service va dans un projet ; dans l'équipe s'il doit servir à plusieurs projets (`export`).",
+            "Un projet hérite de son équipe. S'il écrit ses propres valeurs, il ne peut que restreindre : ni registre, ni domaine, ni port en plus, ni niveau moins strict.",
+        ],
+        example: r#"api = "ruche/v1"
+kind = "namespace"
+name = "maison"
+namespace = "plateforme"
+registres = ["docker.io", "ghcr.io"]
+domaines = ["example.org"]
+ports_tcp = 0
+
+[images]
+niveau = "durci"
+"#,
+        fields: NAMESPACE,
+    },
+    Resource {
+        kind: Kind::Service,
+        summary: "une application : une image, une seule instance",
+        place: "un projet, ou une équipe pour servir à tous ses projets",
+        kube: &["Deployment", "StatefulSet", "Service"],
+        notes: &[
+            "Les services d'un même projet se joignent par leur nom. Pour être visible de l'extérieur, il faut une `porte` ; pour joindre Internet, un `envol`.",
+            "La racine du conteneur est en **lecture seule**. L'application n'écrit que dans ses volumes, ses `tmpfs`, `/tmp` et `/run`.",
+        ],
+        example: r#"api = "ruche/v1"
+kind = "service"
+name = "app"
+namespace = "maison/site"
+ports = [8080]
+tmpfs = ["/var/cache/app", { path = "/tmp", size = "128Mi" }]
+
+[image]
+ref = "docker.io/organisation/app@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[resources]
+cpu = "500m"
+memory = "256Mi"
+
+[probe]
+http = "/healthz"
+port = 8080
+
+[env]
+DB_HOST = "postgres"
+DB_PASSWORD_FILE = "/run/secrets/db"
+
+[secrets]
+db-password = "/run/secrets/db"
+
+[volumes.data]
+path = "/var/lib/app"
+size = "5Gi"
+"#,
+        fields: SERVICE,
+    },
+    Resource {
+        kind: Kind::Porte,
+        summary: "l'entrée depuis l'extérieur : un nom, vers un service",
+        place: "le projet du service",
+        kube: &["Ingress", "IngressRoute"],
+        notes: &[],
+        example: r#"api = "ruche/v1"
+kind = "porte"
+name = "app"
+namespace = "maison/site"
+
+[ecoute]
+hote = "app.example.org"
+
+[vers]
+service = "app"
+port = 8080
+"#,
+        fields: PORTE,
+    },
+    Resource {
+        kind: Kind::Envol,
+        summary: "la sortie vers Internet : les noms qu'un namespace peut joindre",
+        place: "une équipe, et le projet qui sort",
+        kube: &["NetworkPolicy"],
+        notes: &[
+            "Sans `envol`, un service ne joint aucun nom extérieur. Une sortie de projet doit aussi être permise par un `envol` de son équipe : il en faut donc deux, comme dans `examples/maison/3-envols`.",
+            "L'application sort par le proxy de Ruche, dont elle reçoit l'adresse dans `HTTPS_PROXY`. Si elle ignore cette variable, elle ne sort pas : voir [Joindre Internet](guide-depuis-kubernetes.md#joindre-internet).",
+        ],
+        example: r#"api = "ruche/v1"
+kind = "envol"
+name = "api"
+namespace = "maison"
+
+[vers]
+domaines = ["api.example.com", "*.example.net"]
+ports = [443]
+"#,
+        fields: ENVOL,
+    },
+    Resource {
+        kind: Kind::Secret,
+        summary: "un mot de passe ou une clé, gardé chiffré",
+        place: "le namespace des services qui l'utilisent",
+        kube: &["Secret"],
+        notes: &[
+            "Pour imposer une valeur existante sans l'écrire dans un fichier : `ruche secret set`, voir [Reprendre un secret](guide-depuis-kubernetes.md#reprendre-un-secret).",
+        ],
+        example: r#"api = "ruche/v1"
+kind = "secret"
+name = "db-password"
+namespace = "maison/site"
+generer = 32
+"#,
+        fields: SECRET,
+    },
+    Resource {
+        kind: Kind::Policy,
+        summary: "les règles du serveur, valables pour tous",
+        place: "`plateforme` seulement",
+        kube: &[],
+        notes: &[],
+        example: r#"api = "ruche/v1"
+kind = "policy"
+name = "serveur"
+namespace = "plateforme"
+tls_min = "1.2"
+hsts = true
+limite_par_ip = 100
+"#,
+        fields: POLICY,
+    },
+    Resource {
+        kind: Kind::Personne,
+        summary: "un compte de la machine, ou quelqu'un qui administre à distance avec sa clé",
+        place: "`plateforme` seulement",
+        kube: &["User"],
+        notes: &[
+            "Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes), [Administrer sans SSH](guide-acces-distant.md).",
+        ],
+        example: r#"api = "ruche/v1"
+kind = "personne"
+name = "alice"
+namespace = "plateforme"
+uid = 1001
+"#,
+        fields: PERSONNE,
+    },
+    Resource {
+        kind: Kind::Droit,
+        summary: "ce qu'une personne peut faire dans un namespace",
+        place: "le namespace concerné ; vaut aussi pour ses projets",
+        kube: &["Role", "RoleBinding"],
+        notes: &[],
+        example: r#"api = "ruche/v1"
+kind = "droit"
+name = "alice-site"
+namespace = "maison/site"
+personne = "alice"
+droits = ["membre", "debug"]
+"#,
+        fields: DROIT,
+    },
+];
+
+/// Ce que Ruche crée lui-même : cela se consulte, mais ne s'écrit pas.
+#[derive(Debug)]
+pub struct Notion {
+    /// Nom.
+    pub name: &'static str,
+    /// Rôle, en une ligne.
+    pub summary: &'static str,
+    /// Objets de Kubernetes comparables.
+    pub kube: &'static [&'static str],
+    /// Explication, un paragraphe chacune.
+    pub notes: &'static [&'static str],
+    /// Commande qui le montre.
+    pub show: &'static str,
+}
+
+/// Toutes ces notions.
+pub static NOTIONS: [Notion; 3] = [
+    Notion {
+        name: "instance",
+        summary: "le conteneur en marche d'un service",
+        kube: &["Pod"],
+        notes: &[
+            "Ruche la crée à partir de l'objet `service`, et la remplace quand le service change ou que sa sonde échoue. `ruche logs` et `ruche debug` s'adressent au service, pas à elle.",
+            "Un service sans volume garde son ancienne instance jusqu'à ce que la nouvelle soit prête. Avec un volume, l'ancienne s'arrête d'abord.",
+        ],
+        show: "ruche status",
+    },
+    Notion {
+        name: "volume",
+        summary: "un dossier chiffré qui garde les données d'un service",
+        kube: &["PersistentVolumeClaim", "PersistentVolume"],
+        notes: &[
+            "Il naît de la section `[volumes.<nom>]` d'un service : `ruche explain service.volumes`. Il reste sur le disque quand le service est supprimé.",
+        ],
+        show: "ruche status",
+    },
+    Notion {
+        name: "noeud",
+        summary: "une machine où tourne Ruche, seule ou reliée à d'autres",
+        kube: &["Node"],
+        notes: &[
+            "Un seul programme y fait tout : il garde l'état, lance les conteneurs, sert les `porte` et contrôle les sorties. Il n'y a pas de rôles séparés à installer.",
+            "Des machines reliées se reconnaissent et se surveillent. L'une est le maître, les autres sont second ou témoin ; un témoin, par exemple un serveur loué, ne peut ni ouvrir les secrets des autres ni leur donner d'ordres. Dans cette version, chacune garde ses propres services et réglages : [relier plusieurs machines](guide-cluster.md).",
+        ],
+        show: "ruche node",
+    },
+];
+
+/// Autres mots de Kubernetes, et où en lire l'équivalent.
+const FROM_KUBE: [(&str, &str); 9] = [
+    ("ConfigMap", "service.env"),
+    ("emptyDir", "service.tmpfs"),
+    ("livenessProbe", "service.probe"),
+    ("readinessProbe", "service.probe"),
+    ("startupProbe", "service.probe.start_period"),
+    ("limits", "service.resources"),
+    ("container", "instance"),
+    ("PVC", "volume"),
+    ("PV", "volume"),
+];
+
+/// Équivalent d'un objet de Kubernetes, à donner à [`find`].
+pub fn from_kube(word: &str) -> Option<&'static str> {
+    let word = word.to_lowercase();
+    // `pods` comme `pod`.
+    let same = |k: &str| {
+        let k = k.to_lowercase();
+        word == k || word.strip_suffix('s') == Some(&k)
+    };
+    let kinds = RESOURCES.iter().map(|r| (r.kube, r.kind.as_str()));
+    let notions = NOTIONS.iter().map(|n| (n.kube, n.name));
+    kinds
+        .chain(notions)
+        .find(|(kube, _)| kube.iter().any(|k| same(k)))
+        .map(|(_, name)| name)
+        .or_else(|| {
+            let found = FROM_KUBE.iter().find(|(k, _)| same(k));
+            found.map(|(_, path)| *path)
+        })
+}
+
+/// Ce que désigne un chemin comme `service.probe.interval`.
+#[derive(Debug, Clone)]
+pub enum Found {
+    /// Un type d'objet.
+    Resource(&'static Resource),
+    /// Un de ses champs : les sections traversées, puis lui.
+    Field(&'static Resource, Vec<&'static Field>),
+    /// Une notion.
+    Notion(&'static Notion),
+}
+
+/// Chemin sans réponse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotFound {
+    /// Partie inconnue.
+    pub word: String,
+    /// Où elle a été cherchée ; vide pour un type d'objet.
+    pub within: String,
+    /// Ce qui existe à cet endroit.
+    pub known: Vec<&'static str>,
+}
+
+impl NotFound {
+    /// Le chemin que la personne voulait sans doute écrire.
+    pub fn closest(&self) -> Option<String> {
+        let c = crate::validate::closest(&self.word, &self.known)?;
+        Some(match self.within.as_str() {
+            "" => c.to_owned(),
+            w => format!("{w}.{c}"),
+        })
+    }
+}
+
+impl Resource {
+    /// Description d'un type.
+    pub fn of(kind: Kind) -> &'static Resource {
+        &RESOURCES[kind as usize]
+    }
+
+    /// Champs communs, puis ceux de ce type.
+    pub fn all_fields(&self) -> impl Iterator<Item = &'static Field> + use<> {
+        COMMON.iter().chain(self.fields)
+    }
+}
+
+/// Cherche un type, un de ses champs ou une notion.
+///
+/// Un nom choisi par l'auteur peut être sauté : `service.volumes.size`,
+/// `service.volumes.data.size` et `service.volumes.<nom>.size` se valent.
+pub fn find(path: &str) -> Result<Found, NotFound> {
+    let mut parts = path.split('.');
+    let first = parts.next().unwrap_or_default();
+    let Some(kind) = Kind::parse(first) else {
+        if let Some(n) = NOTIONS.iter().find(|n| n.name == path) {
+            return Ok(Found::Notion(n));
+        }
+        let kinds = Kind::ALL.iter().map(|k| k.as_str());
+        return Err(NotFound {
+            word: first.to_owned(),
+            within: String::new(),
+            known: kinds.chain(NOTIONS.iter().map(|n| n.name)).collect(),
+        });
+    };
+    let r = Resource::of(kind);
+    let mut within = first.to_owned();
+    let mut chain: Vec<&'static Field> = Vec::new();
+    let mut level: Vec<&'static Field> = r.all_fields().collect();
+    for word in parts {
+        let named = |l: &[&'static Field]| l.iter().copied().find(|f| f.name == word);
+        match level[..] {
+            [free] if free.is_free() => {
+                chain.push(free);
+                chain.extend(named(&free.fields.iter().collect::<Vec<_>>()));
+            }
+            _ => match named(&level) {
+                Some(f) => chain.push(f),
+                None => {
+                    return Err(NotFound {
+                        word: word.to_owned(),
+                        within,
+                        known: level.iter().map(|f| f.name).collect(),
+                    });
+                }
+            },
+        }
+        within = format!("{within}.{word}");
+        level = chain.last().into_iter().flat_map(|f| f.fields).collect();
+    }
+    Ok(match chain.is_empty() {
+        true => Found::Resource(r),
+        false => Found::Field(r, chain),
+    })
+}

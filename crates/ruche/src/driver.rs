@@ -1129,16 +1129,15 @@ impl Driver for RuntimeDriver {
         let (this, id, probe) = (self.clone(), id.to_owned(), probe.clone());
         let ip = self.addr(&id);
         Box::pin(async move {
-            let at = |port: u16| ip.map(|ip| SocketAddr::from((ip, port)));
+            let at = |port: u16| match ip {
+                Some(ip) => Ok(SocketAddr::from((ip, port))),
+                None => Err("instance sans adresse réseau".to_string()),
+            };
             match probe {
-                Probe::Tcp { port } => match at(port) {
-                    Some(a) => ruche_reconcile::probe::tcp(a, timeout).await,
-                    None => false,
-                },
-                Probe::Http { path, port } => match at(port) {
-                    Some(a) => ruche_reconcile::probe::http(a, &path, timeout).await,
-                    None => false,
-                },
+                Probe::Tcp { port } => ruche_reconcile::probe::tcp(at(port)?, timeout).await,
+                Probe::Http { path, port } => {
+                    ruche_reconcile::probe::http(at(port)?, &path, timeout).await
+                }
                 Probe::Exec { cmd } => this.probe_exec(&id, &cmd, timeout).await,
             }
         })
@@ -1146,9 +1145,9 @@ impl Driver for RuntimeDriver {
 }
 
 impl RuntimeDriver {
-    /// Vrai si `cmd`, lancée dans l'instance, sort avec le code 0 dans le délai ;
-    /// au-delà, elle est tuée. Ce qu'elle écrit n'est gardé nulle part.
-    async fn probe_exec(&self, id: &str, cmd: &[String], timeout: Duration) -> bool {
+    /// Réussit si `cmd`, lancée dans l'instance, sort avec le code 0 dans le délai ;
+    /// au-delà, elle est tuée. L'erreur dit pourquoi. Ce qu'elle écrit n'est gardé nulle part.
+    async fn probe_exec(&self, id: &str, cmd: &[String], timeout: Duration) -> Result<(), String> {
         let run = async {
             let (mut input, program) = self.0.rt.exec(id, cmd, false)?;
             // L'assistant a pu partir déjà : son message dira pourquoi.
@@ -1158,7 +1157,7 @@ impl RuntimeDriver {
         let (broken, why) = match tokio::time::timeout(timeout, run).await {
             Ok(Ok(0)) => {
                 self.probes().remove(id);
-                return true;
+                return Ok(());
             }
             Ok(Ok(code)) => (false, format!("code {code}")),
             Ok(Err(e)) => (true, runtime_err(e)),
@@ -1176,7 +1175,7 @@ impl RuntimeDriver {
                 ruche_journal::detail!("sonde de {id} en échec : {why}");
             }
         }
-        false
+        Err(why)
     }
 
     fn probes(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {

@@ -21,6 +21,7 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 | `livenessProbe`, `readinessProbe`, `startupProbe` | une seule `[probe]`, `http`, `tcp` ou `exec`, avec `start_period` pour le démarrage |
 | `securityContext`, `runAsUser` | l'image : `ruche harden --user <uid>` |
 | Role, RoleBinding | `personne` et `droit` |
+| `kubectl api-resources`, `kubectl explain` | `ruche explain`, qui comprend aussi les noms de Kubernetes : `ruche explain pod` |
 | `kubectl logs`, `rollout restart`, `exec` | `ruche logs`, `ruche restart`, `ruche debug` |
 | `kubectl scale --replicas=0`, puis `1` | `ruche stop`, puis `ruche start` |
 | `kubectl exec -i … < sauvegarde` | `ruche load`, voir [Recharger une base](#recharger-une-base) |
@@ -42,7 +43,7 @@ entre eux : mettez une application et sa base dans le même.
 | volume partagé par plusieurs services | non |
 | dossier de l'hôte, GPU, USB, conteneur privilégié, réseau de l'hôte | non |
 | UDP | non |
-| port exposé autre que 443 et 80 | pas aujourd'hui : [défaut connu](reference-objets.md#porte--lentrée-depuis-lextérieur) des `porte` `tls` |
+| port exposé autre que 443 et 80 | pas aujourd'hui : [défaut connu](reference-objets.md#porte) des `porte` `tls` |
 | Helm, opérateurs, CRD | recréer à la main les services qu'ils produisaient |
 | joindre une machine du réseau local, envoyer des mails en SMTP | non : [Joindre Internet](#joindre-internet) |
 

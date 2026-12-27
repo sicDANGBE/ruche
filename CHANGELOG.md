@@ -26,10 +26,17 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
+  personne a sa clé (`ruche cle`, champ `cles` de `personne`), modifier demande un code du
+  téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
+  le réseau local, et seulement si une clé est déclarée :
+  [guide](docs/guide-acces-distant.md).
 - `ruche logs` est plus lisible dans un terminal : niveaux en couleur, date en titre de
   journée, messages identiques regroupés. `--couleur auto|toujours|jamais` règle la
   couleur.
 - `ruche logs --depuis 2h` (`30m`, `7j`…) limite le journal de Ruche à une période.
+- Quand Ruche remplace une instance dont la sonde échoue, son journal dit pourquoi : la
+  sonde, le nombre d'échecs et la dernière erreur.
 
 ### Changé
 

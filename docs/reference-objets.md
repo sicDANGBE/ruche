@@ -1,7 +1,10 @@
 # Référence des objets `ruche/v1`
 
-Tous les champs acceptés, leur valeur par défaut et leurs limites. Pour une
-première installation, lisez plutôt le [guide de démarrage](guide-demarrage.md) ;
+Tous les champs acceptés, leur valeur par défaut et leurs limites. La même aide est
+dans le binaire, sans Internet et pour la version installée : `ruche explain` liste
+les types, `ruche explain service.probe` détaille une section,
+`ruche explain service --exemple` donne un fichier de départ. Pour une première
+installation, lisez plutôt le [guide de démarrage](guide-demarrage.md) ;
 pour reprendre des manifestes, [Passer de Kubernetes à Ruche](guide-depuis-kubernetes.md).
 
 ## Règles communes
@@ -22,18 +25,30 @@ namespace = "maison/site"             # où il vit
   sous-dossiers compris. Un objet ne peut citer que ce qui existe déjà :
   numérotez vos dossiers comme dans `examples/maison`.
 
+<!-- début : écritures (tiré de crates/ruche-config/src/schema.rs, ne pas modifier ici) -->
+
 | Valeur | Écriture |
 |---|---|
 | nom | 1 à 32 caractères parmi `a-z`, `0-9` et `-`, sans tiret au début ni à la fin |
 | namespace | `plateforme` (la racine), `equipe` ou `equipe/projet` ; pas de niveau en plus |
 | CPU | `"2"` cœurs ou `"500m"` (millièmes) ; pas de virgule |
-| taille | entier suivi de `Ki`, `Mi`, `Gi` ou `Ti`, ou en octets |
-| durée | entier suivi de `ms`, `s`, `m` ou `h` |
+| taille | entre guillemets, un entier suivi de `Ki`, `Mi`, `Gi` ou `Ti` ; sans unité, des octets |
+| durée | entre guillemets, un entier suivi de `ms`, `s`, `m` ou `h` |
+| port | entier de 1 à 65535, sans guillemets |
+| image | `registre/dépôt@sha256:…`. Une étiquette (`:latest`) est refusée. Écrivez `docker.io/library/nginx`, pas `nginx` : Ruche n'ajoute pas `library/`. |
+| commande | liste de textes, le programme en premier, sans shell : ni `$VAR`, ni `\|`. N'y mettez pas de secret : elle se lit dans la configuration et dans la liste des processus. |
+| texte ou secret | `"texte"`, avec les guillemets même pour un nombre, ou `{ secret = "nom" }` |
+
+<!-- fin : écritures -->
+
+<!-- début : objets (tiré de crates/ruche-config/src/schema.rs, ne pas modifier ici) -->
 
 ## `namespace`
 
-Une équipe se crée dans `plateforme`, un projet dans son équipe. Un service va
-dans un projet ; dans l'équipe s'il doit servir à plusieurs projets (`export`).
+Une équipe ou un projet, et ce qui y est permis.
+
+- Vit dans : `plateforme` pour une équipe, l'équipe pour un projet
+- Dans Kubernetes : Namespace
 
 ```toml
 api = "ruche/v1"
@@ -48,20 +63,42 @@ ports_tcp = 0
 niveau = "durci"
 ```
 
-| Champ | Défaut | Rôle |
-|---|---|---|
-| `registres` | aucun | registres d'où les images peuvent venir. **Sans cette liste, aucune image n'entre.** |
-| `domaines` | aucun | noms que les `porte` peuvent exposer. `example.org` couvre aussi ses sous-domaines ; `*.example.org` ne couvre qu'eux. |
-| `ports_tcp` | `0` | nombre de ports dédiés permis aux `porte` de type `tls`, 290 au plus |
-| `[images] niveau` | `durci` | `durci` refuse les images non conformes, `compat` les accepte : [guide des images](guide-images.md) |
-| `[trace]` | aucun | copie des traces de débogage vers un stockage S3 : `url` (`https://hôte/seau`), `region`, `identifiant`, `secret`, `retention_jours` (365) : [guide de débogage](guide-debogage.md) |
+Une équipe se crée dans `plateforme`, un projet dans son équipe. Un service va dans un projet ; dans l'équipe s'il doit servir à plusieurs projets (`export`).
 
-Un projet hérite de son équipe. S'il écrit ses propres valeurs, il ne peut que
-restreindre : ni registre, ni domaine, ni port en plus, ni niveau moins strict.
+Un projet hérite de son équipe. S'il écrit ses propres valeurs, il ne peut que restreindre : ni registre, ni domaine, ni port en plus, ni niveau moins strict.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `registres` | liste de textes | aucun | registres d'où les images peuvent venir. **Sans cette liste, aucune image n'entre.** |
+| `domaines` | liste de textes | aucun | noms que les `porte` peuvent exposer. `example.org` couvre aussi ses sous-domaines ; `*.example.org` ne couvre qu'eux. |
+| `ports_tcp` | entier | `0` | nombre de ports dédiés permis aux `porte` de type `tls`, 290 au plus |
+
+### `[images]`
+
+Exigence envers les images. Sans cette section, une équipe neuve est au niveau `durci`, et un projet suit son équipe.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `niveau` | choix | obligatoire | contrôle fait sur chaque image : [guide des images](guide-images.md). `"durci"` : refuse les images non conformes au profil Ruche. `"compat"` : accepte toute image épinglée d'un registre permis |
+
+### `[trace]`
+
+Copie des traces de débogage vers un stockage S3, pour ce namespace et ses projets : [guide de débogage](guide-debogage.md).
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `url` | texte | obligatoire | adresse du seau, `https://hôte/seau`, avec un préfixe si besoin |
+| `region` | texte | obligatoire | région du stockage |
+| `identifiant` | texte | obligatoire | identifiant de la clé d'accès |
+| `secret` | nom | obligatoire | `secret` du même namespace qui contient la clé d'accès |
+| `retention_jours` | entier | `365` | jours pendant lesquels rien ne peut être effacé, de 1 à 3650 |
 
 ## `service`
 
-Une application : une image, **une seule instance**.
+Une application : une image, une seule instance.
+
+- Vit dans : un projet, ou une équipe pour servir à tous ses projets
+- Dans Kubernetes : Deployment, StatefulSet, Service
 
 ```toml
 api = "ruche/v1"
@@ -91,108 +128,114 @@ db-password = "/run/secrets/db"
 
 [volumes.data]
 path = "/var/lib/app"
+size = "5Gi"
 ```
 
-| Champ | Défaut | Rôle |
-|---|---|---|
-| `ports` | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste. |
-| `command` | celle de l'image | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. |
-| `args` | ceux de l'image | remplace le `CMD` de l'image : `args = ["postgres", "-c", "shared_buffers=256MB"]` |
-| `export` | `false` | service placé dans une équipe : le rend joignable depuis ses projets, sous le nom `<service>.<equipe>.ruche.internal` |
-| `trace` | `"refuse"` | `"autorise"` permet `ruche debug --trace` sur ce service |
-| `tmpfs` | aucun | dossiers en mémoire où l'application peut écrire, 64 Mio chacun ou `size`. Ce qui y est écrit compte dans `memory`. |
+Les services d'un même projet se joignent par leur nom. Pour être visible de l'extérieur, il faut une `porte` ; pour joindre Internet, un `envol`.
 
-La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
-ses volumes, ses `tmpfs`, `/tmp` et `/run`.
+La racine du conteneur est en **lecture seule**. L'application n'écrit que dans ses volumes, ses `tmpfs`, `/tmp` et `/run`.
 
-`command` et `args` sont des listes, sans shell : ni `$VAR`, ni `|`. N'y mettez
-pas de secret : ils se lisent dans la configuration et dans la liste des processus.
-Les changer relance l'instance.
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste. |
+| `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. Sans lui, l'image décide. Le changer relance l'instance. |
+| `args` | commande | aucun | remplace le `CMD` de l'image. Sans lui, l'image décide. Le changer relance l'instance. |
+| `export` | `true` ou `false` | `false` | service placé dans une équipe : le rend joignable depuis ses projets, sous le nom `<service>.<equipe>.ruche.internal` |
+| `trace` | choix | `"refuse"` | traçage de l'instance réelle : [guide de débogage](guide-debogage.md). `"refuse"` : personne ne peut tracer ce service. `"autorise"` : permet `ruche debug --tracer`, avec le droit `debug-tracer` |
+| `tmpfs` | liste de dossiers | aucun | dossiers en mémoire où l'application peut écrire. Ce qui y est écrit compte dans `memory` et disparaît avec l'instance. |
+| `tmpfs.path` | texte | obligatoire | chemin absolu dans le conteneur. Écrit seul, sans `size`, il n'a pas besoin des accolades. |
+| `tmpfs.size` | taille | `"64Mi"` | taille maximale, au plus la mémoire du service |
 
 ### `[image]`
 
-| Champ | Rôle |
-|---|---|
-| `ref` | obligatoire, `registre/dépôt@sha256:…`. Une étiquette (`:latest`) est refusée. Écrivez `docker.io/library/nginx`, pas `nginx` : Ruche n'ajoute pas `library/`. |
-| `exceptions` | défauts d'image acceptés, un par un : `["P10:/chemin/exact"]`. Règles et codes : [guide des images](guide-images.md) |
+L'image à lancer. Une image corrigée par `ruche harden` s'appelle `local/<nom>@sha256:…`. Obligatoire.
 
-Une image corrigée par `ruche harden` s'appelle `local/<nom>@sha256:…`.
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `ref` | image | obligatoire | image et son empreinte, d'un des `registres` du namespace |
+| `exceptions` | liste de textes | aucun | défauts d'image acceptés, un par un. Règles et codes : [guide des images](guide-images.md) |
 
 ### `[resources]`
 
-`cpu` et `memory`, tous deux obligatoires. Ce sont des plafonds. Une application
-qui dépasse `memory` est arrêtée puis relancée.
+Ce que l'application peut consommer. Ce sont des plafonds, pas des réservations. Obligatoire.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `cpu` | CPU | obligatoire | temps de processeur au plus |
+| `memory` | taille | obligatoire | mémoire au plus. Une application qui la dépasse est arrêtée puis relancée. |
 
 ### `[probe]`
 
-Obligatoire. Tant que la sonde échoue, la `porte` n'envoie personne vers le service.
+Comment savoir si l'application répond. Tant que la sonde échoue, la `porte` n'envoie personne vers le service. Obligatoire.
 
-| Champ | Défaut | Rôle |
-|---|---|---|
-| `http` + `port` | | la page doit répondre un code 200 à 399. Ruche l'appelle en HTTP/1.0 avec `Host: <adresse>:<port>` : une application qui filtre les noms d'hôte doit l'accepter. |
-| `tcp = true` + `port` | | la connexion doit s'ouvrir |
-| `exec` | | la commande, lancée dans l'instance, doit sortir avec le code 0 : `exec = ["pg_isready", "-U", "postgres"]` |
-| `interval` | `"10s"` | entre deux essais |
-| `timeout` | `"2s"` | attente d'une réponse |
-| `failures` | `3` | échecs de suite avant de remplacer l'instance |
-| `start_period` | `"60s"` | temps laissé au démarrage. Allongez-le pour une base qui s'initialise. |
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `http` | texte | un seul parmi `http`, `tcp` et `exec` | page qui doit répondre un code 200 à 399. Ruche l'appelle en HTTP/1.0 avec `Host: <adresse>:<port>` : une application qui filtre les noms d'hôte doit l'accepter. |
+| `tcp` | `true` ou `false` | un seul parmi `http`, `tcp` et `exec` | la connexion au port doit s'ouvrir |
+| `exec` | commande | un seul parmi `http`, `tcp` et `exec` | commande lancée dans l'instance, qui doit sortir avec le code 0 |
+| `port` | port | obligatoire avec `http` et `tcp` | port interrogé |
+| `interval` | durée | `"10s"` | entre deux essais |
+| `timeout` | durée | `"2s"` | attente d'une réponse |
+| `failures` | entier | `3` | échecs de suite avant de remplacer l'instance, 100 au plus |
+| `start_period` | durée | `"60s"` | temps laissé au démarrage. Allongez-le pour une base qui s'initialise. |
 
-Écrivez `http`, `tcp` ou `exec`, un seul des trois. Une commande `exec` a les droits,
-les limites et les fichiers de l'application, secrets compris, et les textes de
-`[env]`. Elle ne reçoit pas les secrets placés dans `[env]`. Au bout de `timeout`,
-elle est tuée et compte comme un échec. Si elle ne peut pas être lancée,
-`ruche logs` dit pourquoi.
+Écrivez `http`, `tcp` ou `exec`, un seul des trois.
 
-### `[env]` et `[secrets]`
+Une commande `exec` a les droits, les limites et les fichiers de l'application, secrets compris, et les textes de `[env]`. Elle ne reçoit pas les secrets placés dans `[env]`. Au bout de `timeout`, elle est tuée et compte comme un échec. Si elle ne peut pas être lancée, `ruche logs` dit pourquoi.
 
-`[env]` contient des textes : `PORT = "8080"`, avec les guillemets même pour un
-nombre. `NOM = { secret = "db-password" }` y place la valeur d'un secret, avec un
-avertissement, car l'environnement d'un processus se lit plus facilement qu'un fichier.
+### `[env]`
 
-`[secrets]` remet un secret sous forme de fichier : `nom = "/run/secrets/fichier"`,
-directement dans `/run/secrets/`. C'est la voie conseillée, avec les variables en
-`_FILE` que beaucoup d'images acceptent.
+Variables d'environnement de l'application.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<NOM>` | texte ou secret | aucun | valeur de la variable `NOM`. `NOM = { secret = "db-password" }` y place un secret, avec un avertissement, car l'environnement d'un processus se lit plus facilement qu'un fichier. |
+
+### `[secrets]`
+
+Secrets remis à l'application sous forme de fichiers. C'est la voie conseillée, avec les variables en `_FILE` que beaucoup d'images acceptent.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | fichier où l'application lit ce `secret` du même namespace, directement dans `/run/secrets/` |
 
 ### `[volumes.<nom>]`
 
-| Champ | Défaut | Rôle |
-|---|---|---|
-| `path` | obligatoire | dossier dans le conteneur |
-| `size` | aucun | taille maximale, au moins `1Mi` : `size = "5Gi"`. Sans elle, le volume peut remplir tout l'espace de Ruche. |
+Dossiers dont le contenu est gardé.
 
-Un volume appartient à son service, il ne se partage pas. Il est chiffré et reste
-sur le disque quand le service est supprimé.
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `path` | texte | obligatoire | dossier dans le conteneur, en chemin absolu |
+| `size` | taille | aucun | taille maximale, au moins `1Mi`. Sans elle, le volume peut remplir tout l'espace de Ruche. |
 
-Au-delà de `size`, l'écriture échoue dans l'application (« Disk quota exceeded »), et
-les autres services gardent leur place. Donnez de la marge à une base de données :
-PostgreSQL s'arrête quand il ne peut plus écrire. `ruche status` prévient dès 90 %.
+Un volume appartient à son service, il ne se partage pas. Il est chiffré et reste sur le disque quand le service est supprimé.
 
-- Changer `size` relance l'instance.
-- Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas
-  bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la
-  place puis lancez `ruche restart`.
-- `size` compte les octets, pas le nombre de fichiers.
-- Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » :
-  [les activer](guide-installation.md#limiter-la-taille-des-volumes).
+Au-delà de `size`, l'écriture échoue dans l'application (« Disk quota exceeded »), et les autres services gardent leur place. Donnez de la marge à une base de données : PostgreSQL s'arrête quand il ne peut plus écrire. `ruche status` prévient dès 90 %.
+
+Changer `size` relance l'instance. `size` compte les octets, pas le nombre de fichiers.
+
+Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la place puis lancez `ruche restart`.
+
+Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » : [les activer](guide-installation.md#limiter-la-taille-des-volumes).
 
 ### `[load]`
 
-```toml
-[load]
-command = ["psql", "-U", "postgres", "-q", "-o", "/dev/null", "-v", "ON_ERROR_STOP=1"]
-```
-
 La commande qui reçoit, sur son entrée standard, ce qu'envoie `ruche load <service>`.
-Elle est lancée dans l'instance prête, comme une sonde `exec`. Elle est écrite ici, et
-non choisie à l'envoi : personne ne peut lancer autre chose dans le service. Ajouter
-ou changer `[load]` ne relance pas l'instance. Exemple complet :
-[Recharger une base](guide-depuis-kubernetes.md#recharger-une-base).
 
-`ruche load` demande le droit de modifier le service. L'audit garde qui, quand, la
-commande, la taille et l'empreinte SHA-256 de l'envoi, jamais son contenu. Ruche
-n'en garde aucune copie. Une interruption tue la commande.
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `command` | commande | obligatoire | programme et arguments |
 
-## `porte` : l'entrée depuis l'extérieur
+Elle est lancée dans l'instance prête, comme une sonde `exec`. Elle est écrite ici, et non choisie à l'envoi : personne ne peut lancer autre chose dans le service. Ajouter ou changer `[load]` ne relance pas l'instance. Exemple complet : [recharger une base](guide-depuis-kubernetes.md#recharger-une-base).
+
+`ruche load` demande le droit de modifier le service. L'audit garde qui, quand, la commande, la taille et l'empreinte SHA-256 de l'envoi, jamais son contenu. Ruche n'en garde aucune copie. Une interruption tue la commande.
+
+## `porte`
+
+L'entrée depuis l'extérieur : un nom, vers un service.
+
+- Vit dans : le projet du service
+- Dans Kubernetes : Ingress, IngressRoute
 
 ```toml
 api = "ruche/v1"
@@ -208,27 +251,38 @@ service = "app"
 port = 8080
 ```
 
-`[vers]` désigne un service **du même projet**, déjà envoyé, et un de ses `ports`.
+### `[ecoute]`
 
-| Champ de `[ecoute]` | Défaut | Rôle |
-|---|---|---|
-| `type` | `"https"` | `"https"` : site web sur 443. `"tls"` : autre protocole, sur un port dédié. |
-| `hote` | obligatoire | nom exact, couvert par les `domaines` du namespace |
-| `chemin` | `"/"` | `https` : début du chemin servi par cette `porte` |
-| `http` | `"refuse"` | `https` : le port 80 reste fermé ; `"redirection"` renvoie vers HTTPS ; `"clair"` sert sans chiffrer, refusé tant que `hsts` est actif |
-| `sources` | aucune | `tls` : adresses admises, `["203.0.113.0/24"]`. Obligatoire sauf si la `policy` en fixe. |
-| `certificat_client` | `"facultatif"` | `tls` : `"requis"` exige un certificat du client |
+Ce que voit l'extérieur : le nom, et le protocole. Obligatoire.
 
-Le certificat vient de Let's Encrypt : le nom doit pointer vers le serveur et le
-port 443 être joignable d'Internet. Sans certificat, la `porte` ne répond pas.
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `type` | choix | `"https"` | protocole exposé. `"https"` : site web, sur le port 443. `"tls"` : autre protocole, sur un port dédié |
+| `hote` | texte | obligatoire | nom exact, couvert par les `domaines` du namespace |
+| `chemin` | texte | `"/"` | avec `https` : début du chemin servi par cette `porte` |
+| `http` | choix | `"refuse"` | avec `https` : que faire des visiteurs du port 80. `"refuse"` : le port 80 reste fermé. `"redirection"` : renvoie vers HTTPS. `"clair"` : sert sans chiffrer, refusé tant que `hsts` est actif |
+| `sources` | liste de textes | aucun | avec `tls` : adresses admises. Obligatoire sauf si la `policy` en fixe. |
+| `certificat_client` | choix | `"facultatif"` | avec `tls` : certificat demandé au client. `"facultatif"` : le client n'a pas à en présenter. `"requis"` : refuse un client sans certificat |
 
-Une `porte` `tls` reçoit un port entre 30010 et 30299, pris sur `ports_tcp`.
-**Défaut connu** : le pare-feu de Ruche garde ces ports fermés ; ce type n'est
-donc pas utilisable de l'extérieur aujourd'hui.
+Le certificat vient de Let's Encrypt : le nom doit pointer vers le serveur et le port 443 être joignable d'Internet. Sans certificat, la `porte` ne répond pas.
 
-## `envol` : la sortie vers Internet
+Une `porte` `tls` reçoit un port entre 30010 et 30299, pris sur `ports_tcp`. **Défaut connu** : le pare-feu de Ruche garde ces ports fermés ; ce type n'est donc pas utilisable de l'extérieur aujourd'hui.
 
-Sans `envol`, un service ne joint aucun nom extérieur.
+### `[vers]`
+
+Le service qui répond, **du même projet** et déjà envoyé. Obligatoire.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `service` | nom | obligatoire | nom du service |
+| `port` | port | obligatoire | un des `ports` de ce service |
+
+## `envol`
+
+La sortie vers Internet : les noms qu'un namespace peut joindre.
+
+- Vit dans : une équipe, et le projet qui sort
+- Dans Kubernetes : NetworkPolicy
 
 ```toml
 api = "ruche/v1"
@@ -241,18 +295,25 @@ domaines = ["api.example.com", "*.example.net"]
 ports = [443]
 ```
 
-| Champ de `[vers]` | Défaut | Rôle |
-|---|---|---|
-| `domaines` | obligatoire | `api.example.com` ne couvre que ce nom ; `*.example.net` ses sous-domaines |
-| `ports` | `[443]` | ports permis |
+Sans `envol`, un service ne joint aucun nom extérieur. Une sortie de projet doit aussi être permise par un `envol` de son équipe : il en faut donc deux, comme dans `examples/maison/3-envols`.
 
-Une sortie de projet doit aussi être permise par un `envol` de son équipe : il en
-faut donc deux, comme dans `examples/maison/3-envols`.
+L'application sort par le proxy de Ruche, dont elle reçoit l'adresse dans `HTTPS_PROXY`. Si elle ignore cette variable, elle ne sort pas : voir [Joindre Internet](guide-depuis-kubernetes.md#joindre-internet).
 
-L'application sort par le proxy de Ruche, dont elle reçoit l'adresse dans
-`HTTPS_PROXY`. Si elle ignore cette variable, elle ne sort pas : voir [Joindre Internet](guide-depuis-kubernetes.md#joindre-internet).
+### `[vers]`
+
+Les destinations permises. Obligatoire.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `domaines` | liste de textes | obligatoire | noms permis. `api.example.com` ne couvre que ce nom ; `*.example.net` ses sous-domaines. |
+| `ports` | liste de ports | `[443]` | ports permis |
 
 ## `secret`
+
+Un mot de passe ou une clé, gardé chiffré.
+
+- Vit dans : le namespace des services qui l'utilisent
+- Dans Kubernetes : Secret
 
 ```toml
 api = "ruche/v1"
@@ -262,20 +323,20 @@ namespace = "maison/site"
 generer = 32
 ```
 
-| Champ | Défaut | Rôle |
-|---|---|---|
-| `generer` | | longueur d'une valeur tirée au hasard, 4096 au plus. Réappliquer le fichier ne la change pas. |
-| `valeur` | | valeur en clair. Déconseillé : elle reste dans votre fichier. |
-| `usage` | `"service"` | `"debug"` : réservé aux sessions de débogage |
-| `remplace` | | avec `usage = "debug"` : le secret du service que celui-ci remplace |
+Pour imposer une valeur existante sans l'écrire dans un fichier : `ruche secret set`, voir [Reprendre un secret](guide-depuis-kubernetes.md#reprendre-un-secret).
 
-Écrivez `generer` ou `valeur`, pas les deux. Pour imposer une valeur existante
-sans l'écrire dans un fichier, voir
-[Reprendre un secret](guide-depuis-kubernetes.md#reprendre-un-secret).
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `generer` | entier | `generer` ou `valeur`, pas les deux | longueur d'une valeur tirée au hasard, 4096 au plus. Réappliquer le fichier ne la change pas. |
+| `valeur` | texte | `generer` ou `valeur`, pas les deux | valeur en clair. Déconseillé : elle reste dans votre fichier. |
+| `usage` | choix | `"service"` | à qui le secret est destiné. `"service"` : aux services du namespace. `"debug"` : aux sessions de débogage seulement |
+| `remplace` | nom | aucun | avec `usage = "debug"` : le secret du service que celui-ci remplace |
 
-## `policy` : les règles du serveur
+## `policy`
 
-Dans `plateforme` seulement.
+Les règles du serveur, valables pour tous.
+
+- Vit dans : `plateforme` seulement
 
 ```toml
 api = "ruche/v1"
@@ -287,25 +348,64 @@ hsts = true
 limite_par_ip = 100
 ```
 
-| Champ | Défaut | Rôle |
-|---|---|---|
-| `tls_min` | `"1.2"` | ou `"1.3"` |
-| `hsts` | `true` | dit aux navigateurs de n'utiliser que HTTPS |
-| `limite_par_ip` | `100` | requêtes par seconde et par adresse ; `0` retire la limite |
-| `sources_tcp` | aucune | adresses admises par les `porte` `tls` qui n'ont pas de `sources` |
-| `[debug]` | | `outils`, `outils_trace`, `depots` : [guide de débogage](guide-debogage.md) |
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `tls_min` | choix | `"1.2"` | version de TLS la plus ancienne acceptée. `"1.2"` : convient à presque tous les clients. `"1.3"` : refuse les clients anciens |
+| `hsts` | `true` ou `false` | `true` | dit aux navigateurs de n'utiliser que HTTPS |
+| `limite_par_ip` | entier | `100` | requêtes par seconde et par adresse ; `0` retire la limite |
+| `sources_tcp` | liste de textes | aucun | adresses admises par les `porte` `tls` qui n'ont pas de `sources` |
 
-## `personne` et `droit`
+### `[debug]`
 
-Donnent accès à Ruche à un compte de la machine, ou à distance avec une clé. Exemples et suite :
-[Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes) et
-[Administrer sans SSH](guide-acces-distant.md).
+Images et dépôts réservés au débogage, permis dans tous les namespaces : [guide de débogage](guide-debogage.md).
 
-| Objet | Champ | Rôle |
-|---|---|---|
-| `personne` | `uid` | numéro du compte Linux, unique, différent de 0. Dans `plateforme` seulement. Facultatif si `cles` est donné. |
-| | `cles` | clés publiques affichées par `ruche cle` sur ses postes, 8 au plus ; une clé n'appartient qu'à une personne. |
-| `droit` | `personne` | nom de la `personne` |
-| | `droits` | liste parmi `membre`, `admin`, `debug`, `debug-tracer` |
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `outils` | image | aucun | image d'outils de `ruche debug` |
+| `outils_trace` | image | aucun | image d'outils du traçage |
+| `depots` | liste de textes | aucun | noms des dépôts de paquets qu'une session peut joindre |
 
-`admin` ne se donne que sur une équipe ou `plateforme`, et `membre` jamais sur `plateforme`.
+## `personne`
+
+Un compte de la machine, ou quelqu'un qui administre à distance avec sa clé.
+
+- Vit dans : `plateforme` seulement
+- Dans Kubernetes : User
+
+```toml
+api = "ruche/v1"
+kind = "personne"
+name = "alice"
+namespace = "plateforme"
+uid = 1001
+```
+
+Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes), [Administrer sans SSH](guide-acces-distant.md).
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `uid` | entier | obligatoire sans `cles` | numéro du compte Linux (`id -u alice`), unique, différent de 0 |
+| `cles` | liste de textes | obligatoire sans `uid` | clés publiques données par `ruche cle` sur ses postes, 8 au plus, pour administrer à distance ; une clé n'appartient qu'à une personne |
+
+## `droit`
+
+Ce qu'une personne peut faire dans un namespace.
+
+- Vit dans : le namespace concerné ; vaut aussi pour ses projets
+- Dans Kubernetes : Role, RoleBinding
+
+```toml
+api = "ruche/v1"
+kind = "droit"
+name = "alice-site"
+namespace = "maison/site"
+personne = "alice"
+droits = ["membre", "debug"]
+```
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `personne` | nom | obligatoire | nom de la `personne` |
+| `droits` | liste de choix | obligatoire | ce que cette personne peut faire dans ce namespace et ses projets. `"membre"` : gérer services, portes, envols et secrets ; jamais sur `plateforme`. `"admin"` : gérer aussi les droits ; seulement sur une équipe ou `plateforme`. `"debug"` : ouvrir un conteneur de débogage. `"debug-tracer"` : tracer l'instance réelle, avec un second facteur |
+
+<!-- fin : objets -->
