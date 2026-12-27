@@ -89,6 +89,9 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
         for l in why.into_iter().flat_map(str::lines) {
             println!("  ↳ {}", printable(l));
         }
+        for w in s["avertissements"].as_array().into_iter().flatten() {
+            println!("  ⚠ {}", printable(text(w)));
+        }
     }
     ExitCode::SUCCESS
 }

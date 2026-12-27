@@ -26,6 +26,8 @@ use crate::operate::NodeOperator;
 
 /// Rythme de la boucle de réconciliation.
 const TICK: Duration = Duration::from_secs(1);
+/// Rythme du regard sur la place des volumes.
+const VOLUMES_TICK: Duration = Duration::from_secs(5);
 use ruche_proxy::egress::EGRESS_PORT;
 /// Préfixe des ponts des projets.
 const BRIDGE_PREFIX: &str = "rb-";
@@ -216,6 +218,20 @@ async fn trim_logs(debugger: Arc<NodeDebugger>) {
     }
 }
 
+/// Surveille la place des volumes, à part de la réconciliation.
+async fn watch_volumes(operator: Arc<NodeOperator>, state: Arc<StateNode>) {
+    let mut interval = tokio::time::interval(VOLUMES_TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let (o, specs) = (operator.clone(), services(&state));
+        let new = tokio::task::spawn_blocking(move || o.check_volumes(&specs)).await;
+        for w in new.unwrap_or_default() {
+            ruche_journal::warn!("{w}");
+        }
+    }
+}
+
 fn services(state: &StateNode) -> Vec<ServiceSpec> {
     state
         .read()
@@ -284,6 +300,7 @@ pub async fn start(
     .await?;
     let operator = Arc::new(NodeOperator::new(driver.clone()));
     let shared = operator.clone();
+    let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
@@ -359,6 +376,6 @@ pub async fn start(
     Ok(Node {
         debugger,
         operator,
-        tasks: vec![task, logs],
+        tasks: vec![task, logs, volumes],
     })
 }

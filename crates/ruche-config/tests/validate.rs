@@ -301,6 +301,18 @@ fn tmpfs_size_is_read_and_fits_the_service_memory() {
     }
 }
 
+#[test]
+fn volume_size_without_unit_is_refused() {
+    let with = |size: &str| {
+        load_str(&format!(
+            "{}\n[volumes.data]\npath = \"/data\"\nsize = \"{size}\"\n",
+            service_top("")
+        ))
+    };
+    assert_eq!(codes(&with("5").unwrap_err()), ["R0214"]);
+    assert!(with("1Mi").is_ok());
+}
+
 const SECRETS: &str = "\n[secrets]\ndb-url = \"/run/secrets/db\"\n";
 
 #[test]

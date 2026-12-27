@@ -118,6 +118,7 @@ async fn rights_apply_to_logs_restart_and_status() {
             instances: vec![("web-1".into(), "démarrage".into())],
             ready: 0,
             message: Some("redémarrage dans 4 s".into()),
+            warnings: vec![],
         },
     );
     let post = |c: ApiClient| async move {

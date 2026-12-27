@@ -37,6 +37,8 @@ pub struct ServiceView {
     pub ready: usize,
     /// Ce qui bloque, ou ce qui est attendu.
     pub message: Option<String>,
+    /// À corriger, sans que cela empêche le service de marcher.
+    pub warnings: Vec<String>,
 }
 
 /// Journal d'une instance.
@@ -118,6 +120,7 @@ pub(crate) fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
                 "instances": instances,
                 "message": v.message,
                 "arrete": state.stopped(&k.namespace, &k.name),
+                "avertissements": v.warnings,
             })
         })
         .collect()
