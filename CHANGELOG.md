@@ -26,11 +26,19 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
+  `ruche update --verifier` dit s'il y en a une. Cette version-ci s'installe encore avec la
+  commande d'installation ; les suivantes se prendront avec `ruche update`.
+  [Guide](docs/guide-installation.md#mettre-à-jour).
 - **Ruche survit à ses plantages** : il se relance seul et revient déverrouillé, donc les
   sites aussi. `ruche unlock` ne sert plus qu'après un redémarrage de la machine ou un
   `systemctl stop ruche`. La clé maître reste en mémoire, jamais sur le disque. Il faut
   Linux 6.5 ou plus récent ; sinon rien ne change, et `ruche status` le dit.
 - `ruche install` met à jour sans demander de parts, si Ruche est déverrouillé.
+- **Mettre à jour Ruche ne refuse plus de visites** : ses ports restent ouverts, et les visiteurs
+  qui arrivent pendant la relance attendent un instant. Les réponses en cours ont une seconde pour
+  finir ; un téléchargement plus long est coupé. Après un plantage, seules les visites en cours
+  sont perdues. Cela vaut à partir de la mise à jour suivante.
 - `ruche status` dit si Ruche a planté, et l'audit garde chaque reprise.
 - **Un vrai cluster** : chaque machine reliée tient une copie des réglages. Si le maître est perdu,
   la suivante prend la suite, puis le maître choisi reprend son rôle à son retour. Il faut trois
@@ -57,8 +65,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Changé
 
-- `ruche install` met aussi à jour l'autocomplétion de zsh et de fish si elle est installée,
-  et `ruche uninstall` la retire. Avant, seul bash était traité.
+- `ruche update` et `ruche install` mettent aussi à jour l'autocomplétion de zsh et de fish si
+  elle est installée, et `ruche uninstall` la retire. Avant, seul bash était traité.
+- Le playbook Ansible n'est plus proposé pour installer ni mettre à jour Ruche. `relier.yml`
+  reste, pour relier des machines.
 - `ruche install --rester-verrouille` arrête Ruche avant de le relancer, pour qu'il
   oublie la clé.
 - L'hibernation (mise en veille sur le disque) est refusée par Linux tant que Ruche est

@@ -13,6 +13,7 @@ import functools
 import glob
 import gzip
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -34,6 +35,8 @@ BASH = "/etc/bash_completion.d/ruche"
 ZSH = "/usr/local/share/zsh/site-functions/_ruche"
 CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
 PORT, REGISTRE = 8099, 8098
+# La version que `ruche update` trouve, et ses fichiers.
+DERNIERE, SUIVANTE = "v99.0.0", "/root/ruche-suivante"
 # Des runners de GitHub tiennent déjà 127.0.0.2:443 : écouter partout y est impossible.
 HTTPS = "--https 127.0.0.1:443"
 UNE_LIGNE = (
@@ -92,10 +95,19 @@ def attendre(quoi, f, delai=120):
 
 def servir(dossier):
     class Depot(http.server.SimpleHTTPRequestHandler):
-        """`latest/download/<fichier>`, comme GitHub."""
+        """`latest/download/<fichier>` et `download/<version>/<fichier>`, comme GitHub."""
+
+        def do_GET(self):
+            if self.path != "/latest":
+                return super().do_GET()
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{PORT}/tag/{DERNIERE}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def translate_path(self, path):
-            return os.path.join(dossier, os.path.basename(path))
+            d = SUIVANTE if path.startswith(f"/download/{DERNIERE}/") else dossier
+            return os.path.join(d, os.path.basename(path))
 
         def log_message(self, *a):
             pass
@@ -170,11 +182,12 @@ def objets(image):
     os.makedirs("/tmp/objets", exist_ok=True)
     tete = 'api = "ruche/v1"\n'
     for nom, texte in {
-        "1.toml": 'kind = "namespace"\nname = "a"\nnamespace = "plateforme"\nregistres = ["essai.local"]\n[images]\nniveau = "compat"\n',
+        "1.toml": 'kind = "namespace"\nname = "a"\nnamespace = "plateforme"\nregistres = ["essai.local"]\ndomaines = ["essai.test"]\n[images]\nniveau = "compat"\n',
         "2.toml": 'kind = "namespace"\nname = "b"\nnamespace = "a"\n',
         "3.toml": f'''kind = "service"
 name = "temoin"
 namespace = "a/b"
+ports = [8000]
 args = ["sh", "-c", "echo lancement >> /data/f; while read l; do echo $l; done < /data/f; exec /bin/busybox sleep 100000"]
 [image]
 ref = "{image}"
@@ -188,6 +201,8 @@ interval = "1s"
 path = "/data"
 size = "64Mi"
 ''',
+        # Sans certificat dans cet essai, seule la redirection répond, si la route est connue.
+        "4.toml": 'kind = "porte"\nname = "site"\nnamespace = "a/b"\n[ecoute]\ntype = "https"\nhote = "essai.test"\nchemin = "/"\nhttp = "redirection"\n[vers]\nservice = "temoin"\nport = 8000\n',
     }.items():
         with open(f"/tmp/objets/{nom}", "w", encoding="utf-8") as f:
             f.write(tete + texte)
@@ -215,6 +230,21 @@ def pid():
     return sh("pgrep -fx '/bin/busybox sleep 100000'").split()
 
 
+def publier(abime=False):
+    """Une version suivante : ce programme, un octet en plus, qui se dit en 99.0.0."""
+    os.makedirs(SUIVANTE, exist_ok=True)
+    vrai, nom = f"{SUIVANTE}/vrai", f"ruche-{platform.machine()}"
+    with open(BIN, "rb") as f, open(vrai, "wb") as g:
+        g.write(f.read() + b"\0")
+    os.chmod(vrai, 0o755)
+    script = f'#!/bin/sh\n[ "$1" = --version ] && echo "ruche {DERNIERE[1:]}" && exit\nexec {vrai} "$@"\n'
+    with open(f"{SUIVANTE}/{nom}", "w", encoding="utf-8") as f:
+        f.write(script)
+    sh(f"cd {SUIVANTE} && sha256sum {nom} > SHA256SUMS")
+    if abime:
+        sh(f"echo >> {SUIVANTE}/{nom}")
+
+
 def ouvert(voulu=True):
     """Ruche répond, et il est déverrouillé (ou verrouillé)."""
     r = subprocess.run("ruche status --json", shell=True, capture_output=True, text=True, check=False)
@@ -237,12 +267,59 @@ def arret_voulu():
     attendre("Ruche verrouillé", lambda: ouvert(False), 30)
 
 
+def visiter(port, geste):
+    """Ouvre le site 20 fois par seconde pendant `geste` ; renvoie les visites ratées."""
+    vus = []
+
+    def visite():
+        debut = time.time()
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            c.request("GET", "/f", headers={"Host": "essai.test"})
+            r = c.getresponse()
+            quoi = "" if r.status == 301 else f"code {r.status}"
+        except (OSError, http.client.HTTPException) as e:
+            quoi = repr(e)
+        vus.append((debut, time.time() - debut, quoi))
+
+    def repond():
+        visite()
+        return vus.pop()[2] == ""
+
+    attendre("site ouvert", repond, 30)
+    visites, fini, moment = [], None, None
+    while fini is None or time.time() < fini + 1.5:
+        visites.append(threading.Thread(target=visite))
+        visites[-1].start()
+        if len(visites) == 10:
+            moment = time.time()
+            geste()
+            fini = time.time()
+        time.sleep(0.05)
+    for v in visites:
+        v.join()
+    rates = [(d - moment, q) for d, _, q in vus if q]
+    print(f"-- {len(vus)} visites, {len(rates)} ratée(s) {rates}, attente la plus longue {max(a for _, a, _ in vus):.1f} s")
+    return rates
+
+
 def survie(parts):
-    print("== plantages : déverrouillé sans aide, conteneur intact")
-    avant = pid()
-    planter()
+    print("== mise à jour pendant des visites : aucune n'est refusée")
+    port = int(re.search(r"--http 0\.0\.0\.0:(\d+)", open(CONF, encoding="utf-8").read())[1])
+    relancer = lambda: subprocess.Popen(["systemctl", "restart", "ruche"])
+    assert visiter(port, relancer) == []
+    attendre("Ruche déverrouillé", ouvert, 30)
+    gardes = sh("systemd-analyze fdstore ruche")
+    assert "tcp-127.0.0.1_443" in gardes and f"tcp-0.0.0.0_{port}" in gardes and "udp-" in gardes, gardes
+
+    print("== plantage pendant des visites : au plus celles en cours sont perdues")
+    tuer = lambda: sh(f"kill -KILL {demon()}")
+    assert all(-0.5 < quand < 0.1 for quand, _ in visiter(port, tuer))
     attendre("Ruche déverrouillé", ouvert, 30)
     assert "a planté une fois" in sh("ruche status")
+
+    print("== plantages : déverrouillé sans aide, conteneur intact")
+    avant = pid()
     for _ in range(12):
         planter()
         attendre("Ruche déverrouillé", ouvert, 30)
@@ -288,6 +365,8 @@ def main():
     dossier = os.path.abspath(sys.argv[1])
     servir(dossier)
     image = registre()
+    # Aucune demande de certificat ne doit sortir de cet essai.
+    sh("echo 127.0.0.1 acme-v02.api.letsencrypt.org >> /etc/hosts")
     ligne = UNE_LIGNE.format(dossier)
 
     print("== refus : rien n'est modifié")
@@ -345,6 +424,20 @@ def main():
     conf = open(CONF, encoding="utf-8").read()
     assert "8880" in conf and "--miroir essai.local" in conf, conf
     assert not verrouille() and pid() == avant
+
+    print("== ruche update")
+    url = f"RUCHE_URL=http://127.0.0.1:{PORT}"
+    empreinte = sh(f"sha256sum {BIN}")
+    publier(abime=True)
+    assert "Rien n'a été modifié" in sh(f"{url} ruche update --verifier")
+    assert "empreinte" in sh(f"{url} ruche update", 1)
+    assert "ne revient pas en arrière" in sh(f"{url} ruche update 0.0.1", 1)
+    assert sh(f"sha256sum {BIN}") == empreinte and pid() == avant
+    publier()
+    assert "déverrouillé" in sh(f"{url} ruche update", 0, "")
+    assert sh(f"sha256sum {BIN}") != empreinte and not verrouille() and pid() == avant
+    assert not os.path.exists("/usr/local/bin/.ruche-update")
+    assert open(CONF, encoding="utf-8").read() == conf
 
     print("== agrandir sans redémarrer")
     depuis = sh("systemctl show -p ActiveEnterTimestamp ruche")

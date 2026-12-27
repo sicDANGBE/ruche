@@ -40,7 +40,14 @@ async fn entree(pki: &Pki) -> (SocketAddr, SocketAddr, impl Sized) {
         http,
         tls_bind: https.ip(),
     };
-    tokio::spawn(run_ingress(cfg, rx, Arc::new(certs), aucune_machine(), srx));
+    tokio::spawn(run_ingress(
+        cfg,
+        rx,
+        Arc::new(certs),
+        aucune_machine(),
+        srx,
+        Arc::default(),
+    ));
     for a in [https, http] {
         while TcpStream::connect(a).await.is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;

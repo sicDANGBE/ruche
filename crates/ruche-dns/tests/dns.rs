@@ -9,6 +9,7 @@ use hickory_proto::rr::{Name, RData, RecordType};
 use ruche_config::{Object, ServiceSpec, load};
 use ruche_core::NamespacePath;
 use ruche_dns::{DnsServer, Zone, zone_for};
+use ruche_reprise::Reserve;
 use ruche_state::{Bus, Command, Store};
 use tokio::net::UdpSocket;
 
@@ -140,9 +141,14 @@ fn a_records(m: &Message) -> Vec<Ipv4Addr> {
 
 async fn serve(zone: Zone, up: &Upstream) -> (SocketAddr, tokio::sync::watch::Sender<Arc<Zone>>) {
     let (tx, rx) = tokio::sync::watch::channel(Arc::new(zone));
-    let server = DnsServer::bind("127.0.0.1:0".parse().unwrap(), rx, up.addr)
-        .await
-        .unwrap();
+    let server = DnsServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        rx,
+        up.addr,
+        &Reserve::aucune(),
+    )
+    .await
+    .unwrap();
     let addr = server.local_addr();
     tokio::spawn(server.run());
     (addr, tx)
