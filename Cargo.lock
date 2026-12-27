@@ -2575,6 +2575,7 @@ dependencies = [
  "postcard",
  "rcgen",
  "redb",
+ "ring",
  "ruche-api",
  "ruche-audit",
  "ruche-authz",

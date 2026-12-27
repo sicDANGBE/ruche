@@ -4,6 +4,7 @@
 mod disk;
 pub mod host;
 pub mod remove;
+mod signature;
 mod unit;
 pub mod update;
 
