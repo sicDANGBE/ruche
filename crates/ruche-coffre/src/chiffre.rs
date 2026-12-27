@@ -237,6 +237,15 @@ impl Cles {
         nom: &str,
         mot_de_passe: &str,
     ) -> Result<Self, CoffreError> {
+        let cles = Self::deballer_ici(fichier, nom, mot_de_passe);
+        effacer_pile();
+        cles
+    }
+
+    /// Décoder déplace les clés lues d'un appel à l'autre, et chaque
+    /// déplacement en laisse une copie sur la pile.
+    #[inline(never)]
+    fn deballer_ici(fichier: &[u8], nom: &str, mot_de_passe: &str) -> Result<Self, CoffreError> {
         let altere = || CoffreError::Altere(nom.to_owned());
         // Le nom d'un fichier de clé est l'empreinte de son contenu.
         if !nom.ends_with(&Empreinte::de(fichier).to_string()) {
@@ -464,5 +473,38 @@ mod tests {
     #[test]
     fn keys_are_never_printed() {
         assert_eq!(format!("{:?}", Cles::neuves().unwrap()), "Cles(***)");
+    }
+
+    /// Cherche les clés dans la pile que les appels viennent de rendre.
+    #[test]
+    fn opening_leaves_no_key_on_the_stack() {
+        use std::os::unix::fs::FileExt;
+        const PROFONDEUR: usize = 256 << 10;
+        // Un fil à part : sa pile est à lui seul, et déjà toute réservée.
+        let fil = std::thread::Builder::new().stack_size(4 << 20);
+        let trouves = fil.spawn(|| {
+            let cles = Cles::neuves().unwrap();
+            let fichier = cles.emballer("secret", "essai", "").unwrap();
+            let nom = Empreinte::de(&fichier).to_string();
+            let mut pile = vec![0; PROFONDEUR];
+            let memoire = std::fs::File::open("/proc/self/mem").unwrap();
+            let ici = 0u8;
+            let ici = std::ptr::from_ref(std::hint::black_box(&ici)) as usize;
+            let lues = Cles::deballer(&fichier, &nom, "secret").unwrap();
+            memoire
+                .read_exact_at(&mut pile, (ici - PROFONDEUR) as u64)
+                .unwrap();
+            assert!(**lues.0 == **cles.0);
+            // Par moitiés de clé : un reste incomplet compte aussi.
+            let morceaux = cles.0.chunks(16);
+            morceaux
+                .map(|c| pile.windows(16).filter(|p| p == &c).count())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(fil_fini(trouves), [0; 4]);
+    }
+
+    fn fil_fini<T>(fil: std::io::Result<std::thread::JoinHandle<T>>) -> T {
+        fil.unwrap().join().unwrap()
     }
 }

@@ -124,7 +124,7 @@ impl Dossier {
             .map_err(|_| io::Error::other("aléa du noyau indisponible"))?;
         let neuf = attente.join(data_encoding::HEXLOWER.encode(&hasard));
         let fait = ecrire_ici(&neuf, octets).and_then(|()| poser(&neuf, &cible));
-        // Déjà parti s'il a été renommé. Sinon, rendre la place prise.
+        // Déjà parti s'il a été renommé, ou jamais fini. Sinon, rendre la place.
         let _ = fs::remove_file(&neuf);
         fait?;
         synchroniser(dossier)
@@ -165,29 +165,28 @@ fn synchroniser(dossier: &Path) -> io::Result<()> {
     File::open(dossier)?.sync_all()
 }
 
-/// Crée `chemin`, qui ne doit pas exister, et rend son contenu durable.
+/// Crée `chemin`, qui ne doit pas exister, et rend son contenu durable. En cas
+/// d'échec, n'efface que ce qu'elle a créé elle-même.
 fn ecrire_ici(chemin: &Path, octets: &[u8]) -> io::Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(chemin)?;
-    f.write_all(octets)?;
-    f.sync_all()
+    f.write_all(octets)
+        .and_then(|()| f.sync_all())
+        .inspect_err(|_| {
+            let _ = fs::remove_file(chemin);
+        })
 }
 
 /// Donne à `neuf` le nom `cible`, sans jamais remplacer.
 fn lier(neuf: &Path, cible: &Path, octets: &[u8]) -> io::Result<()> {
-    use io::ErrorKind::{AlreadyExists, PermissionDenied, Unsupported};
+    use io::ErrorKind::{PermissionDenied, Unsupported};
     match fs::hard_link(neuf, cible) {
         // Pas de liens durs sur ce disque (FAT, exFAT) : écrire à la place
         // définitive. Une coupure laisserait un fichier incomplet.
-        Err(e) if matches!(e.kind(), PermissionDenied | Unsupported) => ecrire_ici(cible, octets)
-            .inspect_err(|e| {
-                if e.kind() != AlreadyExists {
-                    let _ = fs::remove_file(cible);
-                }
-            }),
+        Err(e) if matches!(e.kind(), PermissionDenied | Unsupported) => ecrire_ici(cible, octets),
         fait => fait,
     }
 }
@@ -393,6 +392,32 @@ mod tests {
         let e = lier(&racine, &cible, b"second").unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&cible).unwrap(), b"premier");
+        fs::remove_dir_all(&racine).unwrap();
+    }
+
+    /// Plus de descripteurs libres : l'ouverture échoue alors que le fichier
+    /// d'un autre est déjà là. Dans un processus à part, bridé par `ulimit`.
+    #[test]
+    fn failed_open_never_erases_the_file_of_another() {
+        if let Ok(racine) = std::env::var("COFFRE_BRIDE") {
+            let racine = Path::new(&racine);
+            let _ouverts: Vec<File> = (0..).map_while(|_| File::open("/dev/null").ok()).collect();
+            assert!(ecrire_ici(&racine.join("config"), b"second").is_err());
+            return;
+        }
+        let racine =
+            std::env::temp_dir().join(format!("ruche-coffre-bride-{}", std::process::id()));
+        fs::create_dir_all(&racine).unwrap();
+        fs::write(racine.join("config"), b"premier").unwrap();
+        let fait = std::process::Command::new("sh")
+            .args(["-c", "ulimit -n 32; exec \"$0\" --exact \"$1\""])
+            .arg(std::env::current_exe().unwrap())
+            .arg("support::tests::failed_open_never_erases_the_file_of_another")
+            .env("COFFRE_BRIDE", &racine)
+            .status()
+            .unwrap();
+        assert!(fait.success());
+        assert_eq!(fs::read(racine.join("config")).unwrap(), b"premier");
         fs::remove_dir_all(&racine).unwrap();
     }
 }
