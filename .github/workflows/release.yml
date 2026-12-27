@@ -1,6 +1,6 @@
 # Publie les binaires et le script d'installation d'une version :
 #
-#   git tag v0.1.0 && git push origin v0.1.0
+#   git tag v0.2.0 && git push origin v0.2.0
 #
 # Sur une demande de fusion, compile et essaie l'installation sans rien publier.
 name: release

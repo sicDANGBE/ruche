@@ -70,6 +70,23 @@ redémarrage. Si rien n'a changé, rien ne redémarre.
 L'empreinte protège d'un téléchargement abîmé, pas d'un compte GitHub piraté : les
 versions ne sont pas encore signées.
 
+## Sur un PC ou chez un hébergeur
+
+- **PC chez vous** : une box n'envoie le port 443 qu'à une seule machine. Si un autre
+  serveur le reçoit déjà, les sites du PC n'auront pas de certificat Let's Encrypt.
+- **PC éteint ou redémarré** : lancez `sudo ruche unlock` avec 2 parts à chaque démarrage.
+- **Docker à côté** : les deux cohabitent. Mais si le module `br_netfilter` est chargé
+  (`lsmod | grep br_netfilter`), Docker coupe les liaisons entre les services d'un même
+  projet. Rétablissez-les par cette règle, à remettre après un redémarrage de la machine :
+
+  ```sh
+  sudo iptables -I DOCKER-USER -s 10.88.0.0/16 -d 10.88.0.0/16 -j ACCEPT
+  ```
+
+- **Podman** : son réseau par défaut est celui de Ruche, 10.88.0.0/16. `ruche install`
+  refuse tant qu'il est en service.
+- **VPS** : ouvrez aussi le port 443 dans le pare-feu de l'hébergeur, que Ruche ne voit pas.
+
 ## Donner plus de place
 
 Pendant que Ruche tourne, sans arrêt ni `ruche unlock`. L'espace ne se réduit pas.
