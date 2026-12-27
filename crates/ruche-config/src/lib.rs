@@ -6,6 +6,7 @@ mod diag;
 mod migrate;
 mod objects;
 mod parse;
+pub mod schema;
 mod validate;
 
 pub use diag::{Diagnostic, Severity, SourceMap};
