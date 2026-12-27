@@ -1,5 +1,11 @@
 # Installer Ruche avec Ansible
 
+**Facultatif.** `ruche install` fait la même chose sans Ansible, en une commande
+sur le serveur : [guide d'installation](../../docs/guide-installation.md). Ce
+playbook sert à gérer plusieurs serveurs depuis un poste. On peut passer de l'un à
+l'autre : `ruche install` reprend les données et les réglages du playbook ; le
+playbook reprend les données, et remet les réglages de l'inventaire.
+
 Le playbook installe Ruche sur un ou plusieurs serveurs. Il ne modifie ni le
 pare-feu, ni la partition racine, ni un Kubernetes en place, et s'arrête avant
 toute modification s'il trouve un conflit.
@@ -42,7 +48,7 @@ ruche status
 ```
 
 Suivez ensuite le [guide de démarrage](../../docs/guide-demarrage.md) à partir de
-l'étape 6.
+l'étape 4.
 
 | Sur le serveur | |
 |---|---|
@@ -59,11 +65,27 @@ une `porte` ne répond pas en HTTPS.
 
 ## 4. Mettre à jour
 
-Relancez `ansible-playbook installer.yml`. Si le binaire ou un réglage change,
-Ruche redémarre **verrouillé** : ses conteneurs continuent, mais ses sites ne
-répondent plus en HTTPS jusqu'à `ruche unlock`. Il en va de même après un
-redémarrage du serveur. Gardez 2 parts à portée de main. Un nouveau pare-feu ne
-s'applique, lui aussi, qu'au déverrouillage.
+Relancez `ansible-playbook installer.yml`. Vos services **continuent de
+tourner** : conteneurs, volumes et secrets ne changent pas, `ruche restart` est
+inutile. Si le binaire ou un réglage change, Ruche redémarre **verrouillé** :
+
+| | Coupé |
+|---|---|
+| Services, liaisons entre eux, base de données | rien |
+| Sites en HTTPS | du redémarrage jusqu'à `ruche unlock` |
+| Sorties vers Internet (`envol`) | quelques secondes |
+| Service qui tombe pendant ce temps | relancé après `ruche unlock` s'il a un volume ou un secret |
+
+Gardez donc 2 parts à portée de main. Il en va de même après un redémarrage du
+serveur. Un nouveau pare-feu ne s'applique, lui aussi, qu'au déverrouillage.
+
+Un service déjà lancé ne reçoit `HTTPS_PROXY` (ajouté après la première version)
+qu'à son prochain `ruche restart` : à faire seulement s'il a un `envol` et
+n'arrive pas à sortir.
+
+Avant de toucher au serveur, le playbook s'arrête si le disque de Ruche n'est
+plus celui de l'installation, a disparu ou ne se lit plus. Il ne repart jamais
+d'un disque vide à la place du vôtre.
 
 ## 5. Donner plus de place à Ruche
 

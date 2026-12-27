@@ -11,6 +11,7 @@ mod debug;
 mod driver;
 mod edge;
 mod images;
+mod install;
 mod journal;
 mod keyring;
 mod node;
@@ -109,6 +110,8 @@ fn main() -> ExitCode {
             return code;
         }
         let r = match &cli.command {
+            Commande::Install(a) => install::install(a, &cli.socket).await,
+            Commande::Uninstall(a) => install::remove::uninstall(a),
             Commande::Init { data } => daemon::init(data).await,
             Commande::Server {
                 data,

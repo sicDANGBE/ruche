@@ -3,8 +3,8 @@
 Ce guide installe Ruche sur une VM neuve et y lance n8n, PostgreSQL et un site
 web en HTTPS. Comptez un quart d'heure, téléchargement des images compris.
 
-Pour installer Ruche à distance, remplacer un Kubernetes ou vivre à côté, passez
-par le [playbook Ansible](../deploy/ansible/README.md).
+Mettre à jour, déplacer les données, retirer Ruche : [guide d'installation](guide-installation.md).
+Remplacer un Kubernetes ou vivre à côté : [ce guide](../deploy/ansible/README.md#remplacer-un-kubernetes).
 
 Ensuite : la [référence des objets](reference-objets.md) donne tous les champs, et
 [Passer de Kubernetes à Ruche](guide-depuis-kubernetes.md) aide à recréer des
@@ -12,74 +12,49 @@ services existants avec leurs données.
 
 ## 1. La machine
 
-- Linux 64 bits (x86_64), noyau 5.19 ou plus récent : Debian 13 ou Ubuntu 24.04
+- Linux 64 bits (x86_64 ou ARM), noyau 5.19 ou plus récent : Debian 13 ou Ubuntu 24.04
   conviennent.
 - cgroups v2 (le défaut de ces deux systèmes) et systemd.
 - Disque chiffré conseillé (LUKS, souvent proposé par l'hébergeur). Les volumes
   des services sont chiffrés par Ruche dans tous les cas ; le disque chiffré
   protège en plus le système et les images.
-- Système de fichiers racine en ext4, avec l'option `encrypt` (étape 2).
 - Ports 443 (et 80 seulement si vous l'autorisez pour un hôte) ouverts vers la
   VM, et des noms DNS (`n8n.example.org`, `www.example.org`) qui pointent vers
   son adresse publique.
 
 ## 2. Installer
 
-Ruche est un seul binaire statique.
-
 ```sh
-install -m 0755 ruche /usr/local/bin/ruche
-install -m 0644 packaging/ruche.service /etc/systemd/system/ruche.service
-systemctl daemon-reload
-
-# Volumes chiffrés : active l'option `encrypt` d'ext4 (une fois, sans risque
-# pour les données).
-tune2fs -O encrypt "$(findmnt -no SOURCE /)"
-
-# Autocomplétion (facultatif), dans un nouveau terminal ensuite.
-apt install bash-completion
-ruche completion bash --installer
+curl -fsSL https://github.com/sicDANGBE/ruche/releases/latest/download/install.sh | sudo sh
 ```
 
-Pour zsh et fish : `ruche help completion`. La touche Tab propose les commandes,
-les options, et les noms de services et de namespaces que votre compte peut lire.
-Après `sudo ruche`, elle les demande avec sudo tant qu'il n'a pas de mot de passe à
-redemander. Si Tab propose les dossiers courants, le script n'est pas chargé.
-`ruche help` liste les commandes, `ruche help logs` en détaille une.
+La commande contrôle la machine, installe Ruche et le démarre. Elle ne modifie rien
+si un contrôle échoue, et dit quoi corriger. Elle pose au plus deux questions :
 
-## 3. Vérifier la machine
-
-```sh
-ruche check
-```
-
-Chaque prérequis manquant est expliqué avec sa correction. Sur un disque non
-chiffré, `ruche check` s'arrête : relancez avec `--allow-unencrypted-disk` si
-vous l'acceptez en connaissance de cause (le défaut est le refus).
-
-## 4. Créer le cluster et garder les parts
+- **Disque non chiffré** : si le système n'est pas sur LUKS, faut-il continuer ?
+- **Les 3 parts de la clé maître** : elles s'affichent une seule fois. **2 suffisent**
+  à déverrouiller Ruche, qui ne les garde pas. Rangez-les à trois endroits différents
+  (gestionnaire de mots de passe, coffre, une personne de confiance). Sans 2 parts,
+  les secrets et les volumes sont perdus.
 
 ```sh
-ruche init
-```
-
-`init` crée la clé maître et l'affiche en **3 parts**, dont **2 suffisent** à
-déverrouiller Ruche. Ruche ne les garde pas : rangez-les à trois endroits
-différents (gestionnaire de mots de passe, coffre, une personne de confiance).
-Sans 2 parts, les secrets et les volumes sont perdus.
-
-## 5. Démarrer et déverrouiller
-
-```sh
-systemctl enable --now ruche
-ruche unlock          # collez 2 parts, une par ligne : rien ne s'affiche
 ruche status
 ```
 
-Après chaque redémarrage de la VM, Ruche démarre verrouillé : les conteneurs
-déjà lancés continuent, mais rien de nouveau ne démarre et les volumes restent
-fermés tant que `ruche unlock` n'a pas reçu 2 parts. Un script peut les envoyer
-par un tube, une par ligne.
+`ruche help` liste les commandes, `ruche help logs` en détaille une. La touche Tab
+propose les commandes, les options, et les noms de services et de namespaces que
+votre compte peut lire. En bash, il faut le paquet `bash-completion` ; pour zsh et
+fish : `ruche help completion`.
+
+## 3. Après un redémarrage de la machine
+
+```sh
+sudo ruche unlock          # collez 2 parts, une par ligne : rien ne s'affiche
+```
+
+Après chaque redémarrage de la VM, Ruche démarre verrouillé : rien ne démarre et les
+sites ne répondent pas en HTTPS tant que `ruche unlock` n'a pas reçu 2 parts. Un
+script peut les envoyer par un tube, une par ligne.
 
 ### Changer la clé maître
 
@@ -126,7 +101,7 @@ lirait encore les volumes et les nouveaux secrets s'il obtenait aussi le disque
 actuel. Pour s'en protéger, repartez d'un `ruche init` neuf et rechargez les
 données.
 
-## 6. Premiers services
+## 4. Premiers services
 
 Le dossier `examples/maison` décrit n8n relié à PostgreSQL (volume chiffré),
 un site web, leurs entrées HTTPS (`porte`) et les sorties permises à n8n
@@ -207,7 +182,7 @@ Le certificat de chaque `porte` est demandé à Let's Encrypt (défi TLS-ALPN su
 le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
 « certificat obtenu pour … » quand c'est fait.
 
-## 7. Ce qu'il faut savoir ensuite
+## 5. Ce qu'il faut savoir ensuite
 
 - Une erreur dans un fichier est signalée avec sa ligne et la correction
   proposée ; `--dry-run` permet de tout vérifier avant d'envoyer.
@@ -246,7 +221,7 @@ le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
   `[probe]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.
 
-## 8. Donner accès à d'autres personnes
+## 6. Donner accès à d'autres personnes
 
 Sans rien faire, seul root peut parler à Ruche. Pour que chacun ait son nom dans
 l'audit et seulement ses droits :

@@ -1,0 +1,78 @@
+# Publie les binaires et le script d'installation d'une version :
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# Sur une demande de fusion, compile et essaie l'installation sans rien publier.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      # Le dépôt est en SHA-256 : voir ci.yml.
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - name: l'étiquette et Cargo.toml donnent la même version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: dtolnay/rust-toolchain@1.97
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - run: (sudo apt-get update || true) && sudo apt-get install -y musl-tools python3-pexpect busybox
+      - run: cargo build --release --locked -p ruche --target "$TARGET"
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: cc
+      - name: rassembler
+        run: |
+          mkdir livraison
+          cp "target/$TARGET/release/ruche" "livraison/ruche-${{ matrix.arch }}"
+          cp scripts/install.sh livraison/
+          cd livraison && sha256sum "ruche-${{ matrix.arch }}" > SHA256SUMS
+      # Le runner est une VM jetable avec systemd : l'installation y est vraie.
+      - name: essai de l'installation en une commande
+        run: sudo python3 scripts/it-install.py livraison
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruche-${{ matrix.arch }}
+          path: livraison/ruche-${{ matrix.arch }}
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum ruche-* > SHA256SUMS
+          gh api "repos/$GH_REPO/contents/scripts/install.sh?ref=$GITHUB_REF_NAME" -H "Accept: application/vnd.github.raw" > install.sh
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Ruche $GITHUB_REF_NAME" --generate-notes \
+            ruche-x86_64 ruche-aarch64 SHA256SUMS install.sh

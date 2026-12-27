@@ -286,7 +286,7 @@ limite_par_ip = 100
 ## `personne` et `droit`
 
 Donnent accès à Ruche à un compte de la machine. Exemples et suite :
-[Donner accès à d'autres personnes](guide-demarrage.md#8-donner-accès-à-dautres-personnes).
+[Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes).
 
 | Objet | Champ | Rôle |
 |---|---|---|
