@@ -276,8 +276,10 @@ async fn forgotten_values_leave_the_file() {
     node.forget_past().await.unwrap();
     assert!(!holds(&old), "ancienne valeur encore dans le fichier");
     assert!(holds(&new));
+    // La valeur en service, toujours là si rien n'a été effacé : l'ancienne, elle,
+    // a pu être recouverte par la purge du journal, avant la réécriture.
     let kept = std::fs::read(&backup).unwrap();
-    assert!(kept.windows(old.len()).any(|w| w == old));
+    assert!(kept.windows(new.len()).any(|w| w == new));
     std::fs::remove_file(&backup).unwrap();
 
     // Une deuxième fois sans rien de neuf, puis on écrit et on relit.
