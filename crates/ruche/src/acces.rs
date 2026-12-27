@@ -3,28 +3,32 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use ruche_api::{ApiContext, serve_remote};
 use ruche_cli::{EcouteAdmin, privee};
 use ruche_config::{Kind, Object};
 use ruche_core::CleAdmin;
-use ruche_lien::{Identite, tls};
+use ruche_lien::{Flux, Identite, tls};
 use ruche_proxy::accueil::{Attentes, Place, accepter};
 use ruche_state::{Event, NamespaceFilter, StateNode, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::server::Acceptor;
+
+use crate::cluster::{Cluster, Guichet};
 
 /// Relecture des adresses de la machine.
 const RELECTURE: Duration = Duration::from_secs(10);
@@ -133,7 +137,7 @@ struct Ouvertes {
     suivant: u64,
     /// Double du descripteur : le fermer des deux côtés réveille tout ce qui
     /// attend sur la connexion, session de débogage comprise.
-    toutes: HashMap<u64, (CleAdmin, std::net::TcpStream)>,
+    toutes: HashMap<u64, (CleAdmin, OwnedFd)>,
 }
 
 type Registre = Arc<Mutex<Ouvertes>>;
@@ -147,7 +151,7 @@ impl Drop for Siege {
     }
 }
 
-fn asseoir(r: &Registre, cle: CleAdmin, double: std::net::TcpStream) -> Option<Siege> {
+fn asseoir(r: &Registre, cle: CleAdmin, double: OwnedFd) -> Option<Siege> {
     let mut o = verrou(r);
     let siennes = o.toutes.values().filter(|(c, _)| *c == cle).count();
     if o.toutes.len() >= EN_TOUT || siennes >= PAR_CLE {
@@ -165,18 +169,18 @@ fn couper(r: &Registre, gardees: &HashSet<CleAdmin>) {
         .values()
         .filter(|(c, _)| !gardees.contains(c))
     {
-        let _ = s.shutdown(std::net::Shutdown::Both);
+        let _ = rustix::net::shutdown(s, rustix::net::Shutdown::Both);
     }
 }
 
 /// Connexion dont le début a déjà été lu, et rejoué ensuite.
-struct Relue {
-    tcp: TcpStream,
+struct Relue<S> {
+    tcp: S,
     debut: Vec<u8>,
     lu: usize,
 }
 
-impl AsyncRead for Relue {
+impl<S: AsyncRead + Unpin> AsyncRead for Relue<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -194,7 +198,7 @@ impl AsyncRead for Relue {
     }
 }
 
-impl AsyncWrite for Relue {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Relue<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -245,7 +249,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Assise<S> {
 
 /// Lit l'annonce TLS ; `None` si ce n'est pas le protocole d'administration.
 /// Rien n'a encore été répondu.
-async fn trier(mut tcp: TcpStream) -> Option<Relue> {
+async fn trier<S: AsyncRead + Unpin>(mut tcp: S) -> Option<Relue<S>> {
     let mut debut = Vec::with_capacity(2048);
     let mut a = Acceptor::default();
     loop {
@@ -291,29 +295,30 @@ struct Port {
 }
 
 impl Port {
-    fn refuser(&self, ip: IpAddr, pourquoi: &str) {
+    fn refuser(&self, de: &str, pourquoi: &str) {
         let mut dit = verrou(&self.dit);
         if dit.is_none_or(|t| t.elapsed() >= RAPPEL) {
             *dit = Some(Instant::now());
-            ruche_journal::warn!("administration à distance refusée à {ip} : {pourquoi}");
+            ruche_journal::warn!("administration à distance refusée à {de} : {pourquoi}");
         }
     }
 
-    async fn recevoir(self: Arc<Self>, tcp: TcpStream, ip: IpAddr, place: Place) {
+    /// `de` : d'où vient la connexion, tel qu'inscrit à l'audit.
+    async fn recevoir<S>(self: Arc<Self>, tcp: S, de: String, place: Place)
+    where
+        S: AsyncRead + AsyncWrite + AsFd + Unpin + Send + 'static,
+    {
         let debut = Instant::now() + POIGNEE;
         let Ok(Some(tcp)) = tokio::time::timeout_at(debut, trier(tcp)).await else {
             return;
         };
-        let _ = garder_en_vie(&tcp.tcp);
-        let Ok(double) =
-            rustix::io::fcntl_dupfd_cloexec(&tcp.tcp, 0).map(std::net::TcpStream::from)
-        else {
+        let Ok(double) = rustix::io::fcntl_dupfd_cloexec(&tcp.tcp, 0) else {
             return;
         };
         let poignee = TlsAcceptor::from(self.tls.clone()).accept(tcp);
         let mut flux = match tokio::time::timeout_at(debut, poignee).await {
             Ok(Ok(f)) => f,
-            Ok(Err(_)) => return self.refuser(ip, "clé inconnue, ou poignée de main ratée"),
+            Ok(Err(_)) => return self.refuser(&de, "clé inconnue, ou poignée de main ratée"),
             Err(_) => return,
         };
         let Some(cle) = tls::cle_du_pair(flux.get_ref().1.peer_certificates()) else {
@@ -321,7 +326,7 @@ impl Port {
         };
         let cle = CleAdmin::depuis(*cle.octets());
         let Some(siege) = asseoir(&self.ouvertes, cle, double) else {
-            return self.refuser(ip, "trop de connexions ouvertes");
+            return self.refuser(&de, "trop de connexions ouvertes");
         };
         // Retirée entre la poignée de main et l'inscription ci-dessus.
         if !cles(&self.ctx.state.read()).contains(&cle) {
@@ -336,7 +341,7 @@ impl Port {
         }
         drop(place);
         let state = self.ctx.state.clone();
-        let who = Arc::new(move || crate::people::remote_identity(&state.read(), &cle, ip));
+        let who = Arc::new(move || crate::people::remote_identity(&state.read(), &cle, &de));
         let flux = Assise {
             flux,
             _siege: siege,
@@ -352,9 +357,42 @@ impl Port {
                 continue;
             }
             if let Some(place) = self.attentes.entrer(ip) {
-                tokio::spawn(self.clone().recevoir(tcp, ip, place));
+                let _ = garder_en_vie(&tcp);
+                tokio::spawn(self.clone().recevoir(tcp, ip.to_string(), place));
             }
         }
+    }
+}
+
+impl Guichet for Port {
+    fn servir(self: Arc<Self>, par: String, flux: Flux) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            // Tous les passages comptent pour une seule adresse.
+            let Some(place) = self.attentes.entrer(Ipv6Addr::UNSPECIFIED.into()) else {
+                return;
+            };
+            // Une clé retirée se coupe par un descripteur : le lien n'en montre pas.
+            let Ok((ici, la_bas)) = UnixStream::pair() else {
+                return;
+            };
+            tokio::spawn(self.recevoir(la_bas, format!("par {par}"), place));
+            let (mut du_lien, mut au_lien) = tokio::io::split(flux);
+            let (mut d_ici, mut vers_ici) = ici.into_split();
+            let entrant = async {
+                let _ = tokio::io::copy(&mut du_lien, &mut vers_ici).await;
+                let _ = vers_ici.shutdown().await;
+                std::future::pending::<()>().await;
+            };
+            let sortant = async {
+                let _ = tokio::io::copy(&mut d_ici, &mut au_lien).await;
+                let _ = au_lien.shutdown().await;
+            };
+            // Fini ou coupé ici : le lien n'est pas gardé pour un poste muet.
+            tokio::select! {
+                () = entrant => {}
+                () = sortant => {}
+            }
+        })
     }
 }
 
@@ -388,6 +426,7 @@ pub async fn ecouter(
     reglage: EcouteAdmin,
     data: PathBuf,
     ctx: ApiContext,
+    cluster: Weak<Cluster>,
     ouvert: watch::Sender<Option<u16>>,
 ) {
     if reglage == EcouteAdmin::Non {
@@ -425,9 +464,16 @@ pub async fn ecouter(
             EcouteAdmin::Privees(p) => adresses(&cartes, p),
             EcouteAdmin::Non => return,
         };
-        if port.is_none() && !voulues.is_empty() {
+        // Sans adresse privée non plus : on y vient aussi par le cluster.
+        if port.is_none() && !declarees.is_empty() {
             match preparer(&data, &ctx) {
-                Ok(p) => port = Some(p),
+                Ok(p) => {
+                    if let Some(c) = cluster.upgrade() {
+                        let g: Arc<dyn Guichet> = p.clone();
+                        c.confier(Arc::downgrade(&g));
+                    }
+                    port = Some(p);
+                }
                 Err(e) => ruche_journal::error!("administration à distance impossible : {e}"),
             }
         }

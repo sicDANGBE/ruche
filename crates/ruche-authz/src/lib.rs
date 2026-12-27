@@ -74,8 +74,8 @@ pub struct Identity {
 pub struct Distance {
     /// Empreinte de la clé utilisée.
     pub cle: String,
-    /// Adresse d'où elle vient.
-    pub adresse: std::net::IpAddr,
+    /// D'où elle vient : adresse, ou machine du cluster qui l'a portée.
+    pub adresse: String,
 }
 
 /// Action demandée.

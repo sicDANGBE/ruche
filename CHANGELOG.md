@@ -31,6 +31,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
   le réseau local, et seulement si une clé est déclarée :
   [guide](docs/guide-acces-distant.md).
+- Administrer un serveur loué à travers une machine de la maison, sans rien y ouvrir :
+  `ruche cible add ionos --par dsm01`, puis `ruche --sur ionos status`. La machine du milieu ne
+  peut ni lire ni changer ce qui passe.
+  [Guide](docs/guide-acces-distant.md#un-serveur-loué-à-travers-une-machine-de-la-maison).
 
 ### À faire en mettant à jour
 

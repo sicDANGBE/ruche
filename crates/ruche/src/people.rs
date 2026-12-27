@@ -1,6 +1,5 @@
 //! Qui appelle l'API : uid Unix, personne déclarée, droits accordés.
 
-use std::net::IpAddr;
 use std::time::SystemTime;
 
 use ruche_authz::{Distance, Grant, Identity, Right, Role, RoleBinding};
@@ -49,7 +48,7 @@ pub fn identity(store: &Store, uid: u32, own_uid: u32, connus: bool) -> Identity
 /// Identité d'un appelant à distance, lue dans l'état à chaque requête : la
 /// `personne` qui a déclaré cette clé, avec ses droits et rien de plus. Clé
 /// retirée : plus aucun droit.
-pub fn remote_identity(store: &Store, cle: &CleAdmin, adresse: IpAddr) -> Identity {
+pub fn remote_identity(store: &Store, cle: &CleAdmin, adresse: &str) -> Identity {
     let person = person(store, |p| p.cles.contains(cle));
     let id = Identity {
         name: person
@@ -58,7 +57,7 @@ pub fn remote_identity(store: &Store, cle: &CleAdmin, adresse: IpAddr) -> Identi
         person,
         distance: Some(Distance {
             cle: cle.empreinte(),
-            adresse,
+            adresse: adresse.to_owned(),
         }),
         ..Identity::default()
     };
@@ -196,7 +195,7 @@ mod tests {
     fn a_key_gives_its_owners_rights_and_never_root() {
         let mut s = Store::new(Bus::new(4));
         let (cle, autre) = (CleAdmin::depuis([1; 32]), CleAdmin::depuis([2; 32]));
-        let ip: IpAddr = "192.168.1.9".parse().unwrap();
+        let ip = "192.168.1.9";
         put(&mut s, &format!("{ALICE}cles = [\"{cle}\"]\n"));
         put(&mut s, &droit("a", "\"debug\""));
         let id = remote_identity(&s, &cle, ip);

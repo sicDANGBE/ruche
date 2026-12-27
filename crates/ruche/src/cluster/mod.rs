@@ -2,6 +2,7 @@
 
 pub mod carte;
 mod pairs;
+mod passage;
 mod veille;
 mod versions;
 
@@ -14,7 +15,7 @@ use std::time::{Duration, SystemTime};
 use futures::future::BoxFuture;
 use ruche_api::{
     Arrivee, Bilan, CarteVue, Exclusion, Inscriptions, NoeudError, NoeudVu, Noeuds, Sauvegarde,
-    Sauvetage, Trail,
+    Sauvetage, Trail, Tuyau,
 };
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_config::Kind;
@@ -31,6 +32,7 @@ use tokio::time::Instant;
 
 use carte::{cartes, devinees};
 use pairs::{ParLien, RAFT};
+pub use passage::Guichet;
 use veille::{Delais, Geste, Regard};
 use versions::{Offre, Prise, Verdict, juger, separees};
 
@@ -43,6 +45,8 @@ const PERIME: &[u8] = b"perime";
 const DEPART: u8 = 2;
 /// Appel du maître : prends ta place de copie de l'état.
 const PLACE: u8 = 4;
+/// Flux : connexion d'administration, portée jusqu'ici par l'autre machine.
+const ADMIN: u8 = 12;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -184,6 +188,8 @@ pub struct Cluster {
     reprise: Mutex<Option<Instant>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
+    /// Qui sert les passages d'administration menés ici.
+    guichet: Mutex<Option<Weak<dyn Guichet>>>,
     /// Moment du démarrage, en nanosecondes : le distingue des précédents.
     demarrage: u64,
     moi: Weak<Cluster>,
@@ -258,6 +264,7 @@ impl Cluster {
             retenus: Mutex::new(retenus),
             reprise: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
+            guichet: Mutex::default(),
             demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
                 .map_or(0, |d| d.as_nanos() as u64),
             moi: moi.clone(),
@@ -1314,6 +1321,7 @@ impl Cluster {
                     souci: soucis.get(&n.id).cloned(),
                     ici,
                     empreinte: n.cle.empreinte(),
+                    carte: passage::carte(n),
                     presente: ici || p.is_some_and(|p| p.reliee),
                     vue_il_y_a: p.and_then(|p| p.vu).map(|v| v.elapsed().as_secs()),
                     aller_retour_ms: p
@@ -2109,6 +2117,8 @@ impl Service for Portier {
             if ouverture == [RAFT] {
                 let repondre = async |corps: Vec<u8>| c.state.recevoir(&de, &corps).await;
                 pairs::servir(&de, flux, repondre).await;
+            } else if ouverture == [ADMIN] {
+                c.passage_ici(&de, flux).await;
             }
         })
     }
@@ -2158,6 +2168,21 @@ impl Noeuds for Cluster {
     }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(self.sauver())
+    }
+    fn passage<'a>(
+        &'a self,
+        machine: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn Tuyau>, NoeudError>> {
+        Box::pin(self.passage_vers(machine))
+    }
+    fn signer(&self, message: &[u8]) -> Result<(String, Vec<u8>), NoeudError> {
+        self.signer(message)
+    }
+    fn signe(&self, par: &str, message: &[u8], signature: &[u8]) -> bool {
+        self.signe(par, message, signature)
+    }
+    fn nom(&self) -> Option<String> {
+        self.nom()
     }
 }
 

@@ -349,6 +349,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         o.admin,
         o.data.clone(),
         ctx.clone(),
+        Arc::downgrade(&cluster),
         port_admin,
     ));
     let mut api = tokio::spawn(serve(listener, ctx));

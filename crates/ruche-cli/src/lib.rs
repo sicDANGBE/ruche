@@ -824,6 +824,11 @@ pub enum NodeAction {
 pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     let api = match &cli.sur {
         Some(nom) if !cli.command.seule() => {
+            if matches!(cli.command, Commande::Unlock | Commande::Rekey)
+                && let Err(e) = cible::garder_les_parts(nom, cli.cle.as_deref()).await
+            {
+                return Some(e.dire());
+            }
             match cible::client(nom, cli.cle.as_deref(), false).await {
                 Ok(api) => api,
                 Err(e) => return Some(e.dire()),
@@ -840,7 +845,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Init { .. }
         | Commande::Server { .. } => return None,
         Commande::Cle { action } => cle::run(cli.cle.as_deref(), action.as_ref()).await,
-        Commande::Cible { action } => cible::run(action.as_ref()),
+        Commande::Cible { action } => cible::run(cli.cle.as_deref(), action.as_ref()).await,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
         Commande::Join { annuler: true, .. } => noeud::cancel(&api).await,

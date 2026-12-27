@@ -100,8 +100,29 @@ La clé et le téléphone déclarés sur une machine valent sur toutes celles du
 seulement à votre poste (`ruche cible add pc ruche1.…`) et ouvrez le port dans son pare-feu. Une clé
 retirée ou un téléphone réinitialisé l'est aussi partout, dès que l'autre machine est joignable.
 
-Une machine témoin, ou en mode sauvegarde, ne peut pas vérifier un nouveau code : à distance, on ne
-fait alors qu'y lire. `ruche node sauver` se lance sur la machine même.
+Une machine en mode sauvegarde ne peut pas vérifier un nouveau code : à distance, on ne fait alors
+qu'y lire. `ruche node sauver` se lance sur la machine même.
+
+### Un serveur loué, à travers une machine de la maison
+
+Le port 30000 n'existe pas sur Internet : on va donc à ionos **en passant par dsm01**, par le lien du
+cluster. Rien à ouvrir, ni à déclarer sur ionos :
+
+```sh
+ruche cible add ionos --par dsm01     # `ionos` est son nom dans le cluster
+ruche --sur ionos status
+```
+
+- dsm01 porte les octets, sans pouvoir les lire ni les changer : votre poste et ionos se vérifient
+  l'un l'autre, comme en direct.
+- La première commande retient la clé d'ionos que connaît dsm01, et l'affiche. Pour ne pas s'y fier,
+  donnez la carte vous-même : `ruche cible add ionos ruche1.… --par dsm01`.
+- Le code du téléphone ne va qu'à dsm01, qui l'atteste à ionos. Piraté, ionos ne peut pas se le faire
+  donner ; Ruche refuse aussi de lui envoyer les parts de la clé maître. Dans un script, donnez le
+  code avant : `ruche --sur dsm01 mfa code`.
+- Ne joignez pas un témoin en direct si vous pouvez passer par une machine de confiance : en direct,
+  rien ne vous protège s'il est piraté et se fait passer pour elle.
+- La machine du milieu doit être de confiance. Un témoin piraté ne mène à aucune autre machine.
 
 Mettez d'abord toutes les machines à jour : Ruche refuse la première clé (`R1523`) tant qu'une
 machine reliée ne saurait pas la lire. Ensuite, aucune ne revient à une version plus ancienne.
@@ -145,8 +166,10 @@ Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ru
 | `R1821` ne répond pas | pas sur le même réseau, pare-feu de la machine, ou aucune clé déclarée |
 | `R1822` ce n'est pas la bonne machine | adresse reprise par une autre, ou Ruche réinstallé : comparez les empreintes |
 | `R1823` refuse cette clé | clé absente de `cles` ; `ruche cle` affiche la vôtre |
+| `R1804` un témoin ne vérifie pas le code | passez par une machine de confiance : `--par` |
+| `R1806` pas joignable d'ici | la machine du milieu n'est pas reliée à l'autre : `ruche --sur dsm01 node` |
 | `R1800` code demandé | second facteur pas encore enregistré, ou commande sans terminal |
 | l'adresse de la machine a changé | `ruche cible add dsm01 <carte> --adresse <nouvelle> --remplacer` ; une adresse fixe dans la box l'évite |
 
-Pas encore possible : administrer le VPS à travers le cluster, installer une machine sans SSH, mettre
+Pas encore possible : installer une machine sans SSH, mettre
 Ruche à jour à distance, et administrer depuis l'extérieur du réseau local.

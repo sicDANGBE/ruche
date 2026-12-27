@@ -179,7 +179,7 @@ async fn run(
     }
 }
 
-fn switch() -> Response<Body> {
+pub(crate) fn switch() -> Response<Body> {
     let mut r = Response::new(Body::default());
     *r.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let h = r.headers_mut();

@@ -121,6 +121,19 @@ impl std::fmt::Debug for Mfa {
 #[derive(PartialEq, Eq)]
 pub struct Telephone(Vec<u8>);
 
+impl Telephone {
+    #[cfg(test)]
+    pub(crate) fn essai(n: u8) -> Self {
+        Telephone(vec![n])
+    }
+
+    /// Le désigne sans rien dire de son secret, même scellé.
+    pub(crate) fn empreinte(&self) -> String {
+        let d = ring::digest::digest(&ring::digest::SHA256, &self.0);
+        d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 impl std::fmt::Debug for Telephone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Telephone")
