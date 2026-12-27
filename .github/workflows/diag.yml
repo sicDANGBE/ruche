@@ -1,0 +1,34 @@
+name: diag
+on:
+  push:
+    branches: [claude/project-thread-yq4m1x]
+jobs:
+  p:
+    strategy:
+      fail-fast: false
+      matrix: { n: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16] }
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - run: |
+          cat > /tmp/d.py <<'P'
+          import socket,time,subprocess
+          u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);u.connect(("1.1.1.1",53));me=u.getsockname()[0]
+          n=dict(bind=0,lo=0,own=0);t=time.time();i=0;shown=False
+          while time.time()-t<70:
+              i+=1;bad=[]
+              s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+              try: s.bind(("0.0.0.0",443));s.listen()
+              except OSError as e: bad.append("bind")
+              s.close()
+              for k,a in(("lo","127.0.0.1"),("own",me)):
+                  c=socket.socket();c.settimeout(1)
+                  try: c.connect((a,443));bad.append(k)
+                  except OSError: pass
+                  c.close()
+              for b in bad:n[b]+=1
+              if bad and not shown:
+                  shown=True;print("BAD",bad,time.time()-t,me,flush=True);print(subprocess.run("ss -tanp; iptables -t nat -S; nft list ruleset; systemctl list-units --type=service --state=running --no-legend",shell=True,capture_output=True,text=True).stdout)
+              time.sleep(.05)
+          print("RESULT",i,n)
+          P
+          sudo python3 /tmp/d.py
