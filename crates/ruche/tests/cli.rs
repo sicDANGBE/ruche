@@ -53,6 +53,7 @@ impl Operator for OneInstance {
             instances: vec![(INSTANCE.into(), "démarrage".into())],
             ready: 0,
             message: Some("redémarrage dans 4 s".into()),
+            warnings: vec!["volume `data` presque plein : 9 Gio sur 10 Gio".into()],
         };
         Some(BTreeMap::from([("a/x/web".to_owned(), v)]))
     }
@@ -631,6 +632,7 @@ fn status_says_what_blocks() {
     );
     assert!(out.contains(&format!("{INSTANCE} (démarrage)")), "{out}");
     assert!(out.contains("↳ redémarrage dans 4 s"), "{out}");
+    assert!(out.contains("⚠ volume `data` presque plein"), "{out}");
     assert!(out.contains("b/y/api"), "{out}");
     let (out, _) = outputs(ruche(&s.socket).args(["status", "-n", "a", "--json"]));
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();

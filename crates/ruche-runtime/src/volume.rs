@@ -110,6 +110,11 @@ pub fn remove_key(fs_path: &Path, identifier: &[u8; 16]) -> Result<(), RuntimeEr
     ioctl(&f, FS_IOC_REMOVE_ENCRYPTION_KEY, &mut arg).map_err(|e| RuntimeError::io(fs_path, e))
 }
 
+/// Emplacement du volume `root/<namespace>/<nom>`.
+pub fn volume_dir(root: &Path, namespace: &str, name: &str) -> PathBuf {
+    root.join(namespace.replace('/', "_")).join(name)
+}
+
 /// Dossier chiffré du volume `root/<namespace>/<nom>`, créé au besoin, possédé
 /// par le root du conteneur. La clé du namespace doit déjà être ajoutée
 /// (`add_key`) ; `identifier` est son identifiant.
@@ -120,13 +125,13 @@ pub fn ensure_volume(
     identifier: &[u8; 16],
     range: UidRange,
 ) -> Result<PathBuf, RuntimeError> {
-    let ns_dir = root.join(namespace.replace('/', "_"));
+    let dir = volume_dir(root, namespace, name);
+    let ns_dir = dir.parent().unwrap_or(root);
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o711)
-        .create(&ns_dir)
-        .map_err(|e| RuntimeError::io(&ns_dir, e))?;
-    let dir = ns_dir.join(name);
+        .create(ns_dir)
+        .map_err(|e| RuntimeError::io(ns_dir, e))?;
     let fresh = !dir.exists();
     if fresh {
         fs::create_dir(&dir).map_err(|e| RuntimeError::io(&dir, e))?;

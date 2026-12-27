@@ -134,6 +134,13 @@ un `ruche unlock`.
 4. Mettez le nouveau chemin dans `ruche_disque`, puis `ansible-playbook installer.yml`
    et `ruche unlock`. L'espace en plus est pris au passage.
 
+### Limiter la taille des volumes
+
+Le playbook prépare le disque pour que Ruche impose le `size` des volumes, sauf s'il
+est déjà monté : une mise à jour n'arrête rien. Pour un disque installé avant cette
+version, passez une fois par `desinstaller.yml`, `installer.yml` puis `ruche unlock`.
+Détails et limites : [guide d'installation](../../docs/guide-installation.md#limiter-la-taille-des-volumes).
+
 ## 6. Retirer
 
 ```sh

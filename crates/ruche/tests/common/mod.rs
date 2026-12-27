@@ -137,7 +137,30 @@ pub fn ok(c: &mut Command) {
 /// Système de fichiers ext4 avec `encrypt`, monté en boucle.
 pub struct Ext4 {
     pub mnt: tempfile::TempDir,
-    _img: tempfile::TempDir,
+    img: tempfile::TempDir,
+}
+
+impl Ext4 {
+    fn mount(&self) {
+        ok(Command::new("mount")
+            .args(["-o", "loop"])
+            .arg(self.img.path().join("fs.img"))
+            .arg(self.mnt.path()));
+    }
+
+    /// Ajoute les quotas de projet comme le fait l'installateur : démonté,
+    /// contenu gardé.
+    pub fn add_quotas(&self) {
+        ok(Command::new("umount").arg("-R").arg(self.mnt.path()));
+        let file = self.img.path().join("fs.img");
+        ok(Command::new("modprobe").arg("quota_v2"));
+        ok(Command::new("e2fsck").arg("-fp").arg(&file));
+        ok(Command::new("tune2fs")
+            .args(["-O", "quota,project", "-Q"])
+            .arg("^usrquota,^grpquota,prjquota")
+            .arg(&file));
+        self.mount();
+    }
 }
 
 impl Drop for Ext4 {
@@ -157,12 +180,10 @@ pub fn ext4() -> Ext4 {
         .args(["-q", "-O", "encrypt"])
         .arg(&file));
     let mnt = tempfile::tempdir().unwrap();
-    ok(Command::new("mount")
-        .args(["-o", "loop"])
-        .arg(&file)
-        .arg(mnt.path()));
-    std::fs::set_permissions(mnt.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
-    Ext4 { mnt, _img: img }
+    let fs = Ext4 { mnt, img };
+    fs.mount();
+    std::fs::set_permissions(fs.mnt.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    fs
 }
 
 /// Tue les conteneurs et retire les interfaces laissés par ce test (au

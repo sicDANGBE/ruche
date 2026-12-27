@@ -112,6 +112,36 @@
         mode: "0644"
       notify: Redémarrer Ruche
 
+    - name: Permettre de limiter la taille des volumes
+      ansible.builtin.shell:
+        # Les quotas d'ext4 ne s'ajoutent que démonté : un disque en service
+        # attend un passage par desinstaller.yml. Sans le module quota_v2, un
+        # disque qui les a ne se monte plus : on ne les ajoute alors pas.
+        cmd: |
+          mountpoint -q /var/lib/ruche && exit 0
+          options=$(dumpe2fs -h "$DISQUE" 2>/dev/null | sed -n 's/^Filesystem features: *//p')
+          case " $options " in *" quota "*) exit 0 ;; esac
+          if ! modprobe -q quota_v2; then
+            echo "ce noyau n'a pas le module quota_v2 (sur Ubuntu : paquet linux-generic, puis redémarrage)"
+            exit 0
+          fi
+          # 0 : sain, 1 : réparé. Au-delà, ne rien ajouter à un disque abîmé.
+          e2fsck -fp "$DISQUE" >&2
+          if [ $? -gt 1 ]; then echo "e2fsck a trouvé des erreurs sur $DISQUE"; exit 0; fi
+          tune2fs -O quota,project -Q ^usrquota,^grpquota,prjquota "$DISQUE" >&2 || exit 1
+          echo ajoutés
+        executable: /bin/bash
+      environment:
+        DISQUE: "{{ ruche_support }}"
+        LC_ALL: C.UTF-8
+      register: ruche_quotas
+      changed_when: "'ajoutés' in ruche_quotas.stdout"
+
+    - name: Dire pourquoi la taille des volumes ne sera pas imposée
+      ansible.builtin.debug:
+        msg: "La taille des volumes ne sera pas imposée : {{ ruche_quotas.stdout }}. Le reste fonctionne."
+      when: ruche_quotas.stdout | default('') | length > 0 and ruche_quotas is not changed
+
     - name: Monter le disque de Ruche
       ansible.builtin.systemd_service:
         name: var-lib-ruche.mount

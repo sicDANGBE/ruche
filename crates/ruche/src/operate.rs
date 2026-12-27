@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use ruche_api::{Live, LogFile, OpenError, Operator, ServiceView};
+use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::trame::Trame;
 use ruche_reconcile::{InstanceState, ServiceStatus};
@@ -18,6 +19,8 @@ pub struct NodeOperator {
     driver: RuntimeDriver,
     status: Mutex<BTreeMap<String, ServiceStatus>>,
     restarts: Mutex<BTreeSet<(NamespacePath, Name)>>,
+    /// Avertissements sur les volumes, par service.
+    volumes: Mutex<BTreeMap<String, Vec<String>>>,
     loads: Loads,
 }
 
@@ -49,6 +52,7 @@ impl NodeOperator {
             driver,
             status: Mutex::default(),
             restarts: Mutex::default(),
+            volumes: Mutex::default(),
             loads: Loads::default(),
         }
     }
@@ -56,6 +60,32 @@ impl NodeOperator {
     /// Publie l'état des services.
     pub fn publish(&self, status: BTreeMap<String, ServiceStatus>) {
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    }
+
+    /// Regarde la place des volumes ; renvoie les avertissements nouveaux.
+    pub fn check_volumes(&self, specs: &[ServiceSpec]) -> Vec<String> {
+        let now: BTreeMap<String, Vec<String>> = specs
+            .iter()
+            .map(|s| {
+                let key = format!("{}/{}", s.namespace, s.name);
+                (key, self.driver.volume_warnings(s))
+            })
+            .collect();
+        let mut old = self.volumes.lock().unwrap_or_else(|e| e.into_inner());
+        // « 9 Gio » puis « 9,1 Gio » : le même avertissement.
+        let shape = |w: &String| w.replace(|c: char| c.is_ascii_digit() || c == ',', "");
+        let known = |k: &String, w: &String| {
+            let before = old.get(k).into_iter().flatten();
+            before.map(shape).any(|b| b == shape(w))
+        };
+        let new = now
+            .iter()
+            .flat_map(|(k, ws)| ws.iter().map(move |w| (k, w)))
+            .filter(|(k, w)| !known(k, w))
+            .map(|(k, w)| format!("{k} : {w}"))
+            .collect();
+        *old = now;
+        new
     }
 
     /// Relances demandées depuis le dernier tour.
@@ -79,7 +109,8 @@ fn word(s: InstanceState) -> &'static str {
 impl Operator for NodeOperator {
     fn services(&self) -> Option<BTreeMap<String, ServiceView>> {
         let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        let view = |s: &ServiceStatus| ServiceView {
+        let volumes = self.volumes.lock().unwrap_or_else(|e| e.into_inner());
+        let view = |k: &String, s: &ServiceStatus| ServiceView {
             instances: s
                 .instances
                 .iter()
@@ -87,8 +118,14 @@ impl Operator for NodeOperator {
                 .collect(),
             ready: s.ready.len(),
             message: s.message.clone(),
+            warnings: volumes.get(k).cloned().unwrap_or_default(),
         };
-        Some(status.iter().map(|(k, s)| (k.clone(), view(s))).collect())
+        Some(
+            status
+                .iter()
+                .map(|(k, s)| (k.clone(), view(k, s)))
+                .collect(),
+        )
     }
 
     fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile> {
