@@ -3,7 +3,9 @@
 
 use std::fmt;
 use std::io::ErrorKind;
-use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,7 @@ use crate::{CoffreError, Empreinte, Support};
 const DOSSIER: &str = "locks";
 /// Passé cet âge, un verrou ne compte plus, pour restic comme pour nous.
 const PERIME: Duration = Duration::from_secs(30 * 60);
-/// Nous renouvelons le nôtre à cet âge, comme restic.
+/// Nous renouvelons le nôtre à cet âge.
 const RENOUVELER: Duration = Duration::from_secs(5 * 60);
 /// Deux programmes peuvent poser leur verrou ensemble : attendre, puis relire.
 const ATTENTE: Duration = Duration::from_millis(200);
@@ -52,16 +54,82 @@ pub(crate) fn date_lue(texte: &str) -> Option<SystemTime> {
     texte.parse::<jiff::Timestamp>().ok().map(SystemTime::from)
 }
 
-/// Verrou posé. Le détruire l'enlève du dépôt.
-pub(crate) struct Verrou {
+/// Délais d'un verrou.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rythme {
+    /// Entre deux regards du fil. Après un échec, c'est aussi l'attente avant
+    /// de réessayer.
+    pub(crate) tic: Duration,
+    pub(crate) renouveler: Duration,
+    pub(crate) perime: Duration,
+}
+
+impl Default for Rythme {
+    fn default() -> Self {
+        Rythme {
+            tic: Duration::from_secs(60),
+            renouveler: RENOUVELER,
+            perime: PERIME,
+        }
+    }
+}
+
+/// Temps depuis le démarrage de la machine. Il compte aussi la veille, et
+/// changer l'heure n'y fait rien.
+fn horloge() -> Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::try_from(t).unwrap_or_default()
+}
+
+/// Ce que partagent le dépôt et le fil qui rafraîchit son verrou.
+struct Tenue {
     support: Arc<dyn Support>,
-    nom: Empreinte,
-    pose: SystemTime,
+    cles: Arc<Cles>,
+    rythme: Rythme,
+    /// Nom du verrou, et quand il a été posé.
+    pose: Mutex<(Empreinte, Duration)>,
+}
+
+impl Tenue {
+    fn lire(&self) -> (Empreinte, Duration) {
+        *self.pose.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn verifier(&self) -> Result<(), CoffreError> {
+        if horloge().saturating_sub(self.lire().1) > self.rythme.perime {
+            return Err(CoffreError::VerrouPerdu);
+        }
+        Ok(())
+    }
+
+    /// Renouvelle le verrou s'il vieillit. Périmé, il ne protégeait plus rien :
+    /// ne pas faire comme si.
+    fn rafraichir(&self) -> Result<(), CoffreError> {
+        self.verifier()?;
+        let (ancien, pose) = self.lire();
+        let maintenant = horloge();
+        if maintenant.saturating_sub(pose) < self.rythme.renouveler {
+            return Ok(());
+        }
+        let nom = ecrire(&*self.support, &self.cles, SystemTime::now())?;
+        *self.pose.lock().unwrap_or_else(PoisonError::into_inner) = (nom, maintenant);
+        // Au pire l'ancien se périme tout seul.
+        let _ = self.support.effacer(&format!("{DOSSIER}/{ancien}"));
+        Ok(())
+    }
+}
+
+/// Verrou posé, tenu par un fil à part. Le détruire l'enlève du dépôt.
+pub(crate) struct Verrou {
+    tenue: Arc<Tenue>,
+    /// Le fermer arrête le fil.
+    arret: Option<Sender<()>>,
+    fil: Option<JoinHandle<()>>,
 }
 
 impl fmt::Debug for Verrou {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Verrou({})", self.nom)
+        write!(f, "Verrou({})", self.tenue.lire().0)
     }
 }
 
@@ -70,52 +138,59 @@ impl Verrou {
     /// lui seul.
     pub(crate) fn poser(
         support: Arc<dyn Support>,
-        cles: &Cles,
-        maintenant: SystemTime,
+        cles: Arc<Cles>,
+        rythme: Rythme,
     ) -> Result<Self, CoffreError> {
-        refuser_exclusif(&*support, cles, maintenant)?;
-        let nom = ecrire(&*support, cles, maintenant)?;
-        let verrou = Verrou {
+        refuser_exclusif(&*support, &cles, SystemTime::now())?;
+        let debut = horloge();
+        let nom = ecrire(&*support, &cles, SystemTime::now())?;
+        let tenue = Arc::new(Tenue {
             support,
-            nom,
-            pose: maintenant,
+            cles,
+            rythme,
+            pose: Mutex::new((nom, debut)),
+        });
+        // Dès maintenant : une erreur plus bas doit enlever le fichier.
+        let mut verrou = Verrou {
+            tenue: tenue.clone(),
+            arret: None,
+            fil: None,
         };
         std::thread::sleep(ATTENTE);
-        refuser_exclusif(&*verrou.support, cles, maintenant)?;
+        refuser_exclusif(&*tenue.support, &tenue.cles, SystemTime::now())?;
+        let (arret, fin) = mpsc::channel();
+        let fil = std::thread::Builder::new()
+            .name("verrou".into())
+            .spawn(move || {
+                while fin.recv_timeout(rythme.tic) == Err(RecvTimeoutError::Timeout) {
+                    // Un échec se retente au tic suivant. S'il dure, `verifier`
+                    // arrête la copie avant que le verrou ne protège plus.
+                    let _ = tenue.rafraichir();
+                }
+            });
+        (verrou.arret, verrou.fil) = (
+            Some(arret),
+            Some(fil.map_err(|_| CoffreError::Interne("fil du verrou impossible à lancer"))?),
+        );
         Ok(verrou)
     }
 
-    /// Renouvelle le verrou s'il vieillit. S'il est périmé, il ne protégeait
-    /// plus rien : c'est une erreur.
-    pub(crate) fn prolonger(
-        &mut self,
-        cles: &Cles,
-        maintenant: SystemTime,
-    ) -> Result<(), CoffreError> {
-        match maintenant.duration_since(self.pose) {
-            Ok(age) if age > PERIME => return Err(CoffreError::VerrouPerdu),
-            Ok(age) if age < RENOUVELER => return Ok(()),
-            // Assez vieux, ou horloge reculée : réécrire la date.
-            _ => {}
-        }
-        let ancien = std::mem::replace(&mut self.nom, ecrire(&*self.support, cles, maintenant)?);
-        self.pose = maintenant;
-        // Au pire l'ancien se périme tout seul.
-        let _ = self.support.effacer(&format!("{DOSSIER}/{ancien}"));
-        Ok(())
-    }
-
-    /// Fait comme si le verrou avait été posé plus tôt.
-    #[cfg(test)]
-    pub(crate) fn vieillir(&mut self, age: Duration) {
-        self.pose -= age;
+    /// Erreur si le verrou n'a pas pu être rafraîchi à temps.
+    pub(crate) fn verifier(&self) -> Result<(), CoffreError> {
+        self.tenue.verifier()
     }
 }
 
 impl Drop for Verrou {
     fn drop(&mut self) {
+        self.arret = None;
+        if let Some(fil) = self.fil.take() {
+            // Attendu, sinon il pourrait écrire un verrou après l'effacement.
+            let _ = fil.join();
+        }
         // Un verrou qui reste se périme en 30 minutes.
-        let _ = self.support.effacer(&format!("{DOSSIER}/{}", self.nom));
+        let nom = self.tenue.lire().0;
+        let _ = self.tenue.support.effacer(&format!("{DOSSIER}/{nom}"));
     }
 }
 
@@ -198,7 +273,7 @@ mod tests {
                 r#"{{"time":"{date}","exclusive":{exclusif},"hostname":"pc","username":"root","pid":42}}"#
             );
             ranger(&*support, &cles, DOSSIER, json.as_bytes()).unwrap();
-            match Verrou::poser(support.clone(), &cles, maintenant) {
+            match refuser_exclusif(&*support, &cles, maintenant) {
                 Err(CoffreError::Verrouille { par, .. }) => {
                     assert!(refus && par == "pc, processus 42", "{date}");
                 }
@@ -213,23 +288,36 @@ mod tests {
         let support = Arc::new(Memoire::default());
         let nom = format!("{DOSSIER}/{}", Empreinte::de(b""));
         support.ecrire(&nom, b"").unwrap();
-        let r = Verrou::poser(support, &Cles::neuves().unwrap(), SystemTime::now());
+        let r = Verrou::poser(
+            support,
+            Arc::new(Cles::neuves().unwrap()),
+            Rythme::default(),
+        );
         assert!(matches!(r, Err(CoffreError::Altere(_))));
     }
 
     #[test]
     fn lock_is_renewed_then_lost() {
         let (support, cles) = (Arc::new(Memoire::default()), Cles::neuves().unwrap());
-        let t0 = SystemTime::now();
-        let mut v = Verrou::poser(support.clone(), &cles, t0).unwrap();
+        let rythme = Rythme {
+            tic: Duration::from_millis(20),
+            renouveler: Duration::from_millis(100),
+            perime: Duration::from_millis(500),
+        };
+        let v = Verrou::poser(support.clone(), Arc::new(cles), rythme).unwrap();
         let premier = verrous(&support);
-        v.prolonger(&cles, t0 + Duration::from_secs(60)).unwrap();
-        assert_eq!(verrous(&support), premier);
-        v.prolonger(&cles, t0 + Duration::from_secs(360)).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        v.verifier().unwrap();
         let second = verrous(&support);
-        assert!(second.len() == 1 && second != premier);
-        let r = v.prolonger(&cles, t0 + Duration::from_secs(360 + 1801));
-        assert!(matches!(r, Err(CoffreError::VerrouPerdu)));
+        assert!(second != premier);
+        // Plus aucune écriture ne passe : le verrou finit par ne plus valoir.
+        *support.reste.lock().unwrap() = Some(0);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(matches!(v.verifier(), Err(CoffreError::VerrouPerdu)));
+        // Et le rafraîchir trop tard ne le ranime pas.
+        *support.reste.lock().unwrap() = None;
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(matches!(v.verifier(), Err(CoffreError::VerrouPerdu)));
         drop(v);
         assert!(verrous(&support).is_empty());
     }

@@ -12,12 +12,12 @@ use crate::chiffre::{Cles, SURPOIDS, hasard};
 use crate::fichier::{MAX_PETIT, NIVEAU, lu, noms, ranger, relire, sur};
 use crate::index::{Index, Place};
 use crate::paquet::{Paquet, TAILLE, chemin};
-use crate::verrou::{Verrou, date_ecrite, machine};
+use crate::verrou::{Rythme, Verrou, date_ecrite, machine};
 use crate::{CoffreError, Empreinte, Sorte, Support, polynome};
 
 const CONFIG: &str = "config";
 const CLES: &str = "keys";
-pub(crate) const INSTANTANES: &str = "snapshots";
+const INSTANTANES: &str = "snapshots";
 /// Plus gros instantané lu. Les nôtres ont une liste de fichiers changés, dont
 /// la taille est bornée.
 const MAX_INSTANTANE: usize = 4 << 20;
@@ -37,7 +37,7 @@ struct Config {
 /// puis instantanés. Une coupure laisse au pire des paquets inutiles.
 pub struct Depot {
     support: Arc<dyn Support>,
-    cles: Cles,
+    cles: Arc<Cles>,
     id: String,
     polynome: u64,
     index: Index,
@@ -47,6 +47,8 @@ pub struct Depot {
     taille_paquet: usize,
     zstd: zstd::bulk::Compressor<'static>,
     verrou: Option<Verrou>,
+    /// Délais du verrou. Réduits dans les tests.
+    rythme: Rythme,
     /// Octets chiffrés ajoutés par `deposer` depuis l'ouverture.
     ajoutes: u64,
     /// Une écriture a échoué : l'index en mémoire ne dit plus la vérité.
@@ -156,7 +158,7 @@ impl Depot {
             .map_err(|_| CoffreError::Interne("compression impossible"))?;
         Ok(Depot {
             support,
-            cles,
+            cles: Arc::new(cles),
             id: config.id,
             polynome,
             index,
@@ -164,6 +166,7 @@ impl Depot {
             taille_paquet: TAILLE,
             zstd,
             verrou: None,
+            rythme: Rythme::default(),
             ajoutes: 0,
             casse: false,
         })
@@ -179,20 +182,18 @@ impl Depot {
         self.polynome
     }
 
-    /// Pose le verrou du dépôt, ou le prolonge. Les écritures le font
-    /// d'elles-mêmes ; à appeler aussi pendant un long travail sans dépôt, car
-    /// un verrou oublié 30 minutes ne protège plus.
+    /// Pose le verrou du dépôt, ou vérifie qu'il tient encore. Les écritures le
+    /// font d'elles-mêmes. Un fil à part le rafraîchit jusqu'à la clôture.
     pub fn verrouiller(&mut self) -> Result<(), CoffreError> {
         if self.casse {
             return Err(CoffreError::Interrompu);
         }
-        let maintenant = SystemTime::now();
-        if let Some(verrou) = &mut self.verrou {
-            let r = verrou.prolonger(&self.cles, maintenant);
-            self.casse = matches!(r, Err(CoffreError::VerrouPerdu));
+        if let Some(verrou) = &self.verrou {
+            let r = verrou.verifier();
+            self.casse = r.is_err();
             return r;
         }
-        let verrou = Verrou::poser(self.support.clone(), &self.cles, maintenant)?;
+        let verrou = Verrou::poser(self.support.clone(), self.cles.clone(), self.rythme)?;
         // Avant le verrou, un autre programme a pu effacer des morceaux que
         // nous croirions encore là.
         if !self.index.a_jour(&*self.support)? {
@@ -220,6 +221,34 @@ impl Depot {
         Ok(id)
     }
 
+    /// Oublie les paquets disparus ou coupés, et rend leur nombre.
+    pub(crate) fn controler_paquets(&mut self) -> Result<usize, CoffreError> {
+        self.verrouiller()?;
+        self.ecrire(|d| d.index.controler(&*d.support, &d.cles))
+    }
+
+    /// Note un arbre illisible, pour que `deposer_arbre` l'écrive de nouveau.
+    pub(crate) fn noter_abime(&mut self, id: Empreinte) {
+        self.index.noter_abime(id);
+    }
+
+    /// Range un arbre, comme `deposer`. S'il est connu mais ne se relit pas, il
+    /// est écrit de nouveau, et la réponse est vraie. `sain` vient d'être lu.
+    pub(crate) fn deposer_arbre(
+        &mut self,
+        json: &[u8],
+        sain: Option<Empreinte>,
+    ) -> Result<(Empreinte, bool), CoffreError> {
+        let id = Empreinte::de(json);
+        let abime = Some(id) != sain
+            && self.index.contient(&id, Sorte::Arbre)
+            && self.prendre(&id).is_err();
+        if abime {
+            self.noter_abime(id);
+        }
+        Ok((self.deposer(Sorte::Arbre, json)?, abime))
+    }
+
     /// Vrai si ce contenu de fichier est déjà dans le dépôt.
     pub(crate) fn a_donnees(&self, id: &Empreinte) -> bool {
         self.index.contient(id, Sorte::Donnees)
@@ -233,7 +262,7 @@ impl Depot {
     /// Noms des instantanés, et le contenu de chacun, en JSON.
     pub(crate) fn instantanes_json(
         &self,
-    ) -> Result<impl Iterator<Item = Result<(Empreinte, Vec<u8>), CoffreError>>, CoffreError> {
+    ) -> Result<impl Iterator<Item = (Empreinte, Result<Vec<u8>, CoffreError>)>, CoffreError> {
         let noms = noms(&*self.support, INSTANTANES)?;
         Ok(noms.into_iter().filter_map(|nom| {
             let max = MAX_INSTANTANE;
@@ -242,7 +271,7 @@ impl Depot {
                 Err(CoffreError::Support { cause, .. }) if cause.kind() == ErrorKind::NotFound => {
                     None
                 }
-                lu => Some(lu.map(|json| (nom, json))),
+                lu => Some((nom, lu)),
             }
         }))
     }
@@ -272,8 +301,8 @@ impl Depot {
     /// Relit un morceau. Son sceau est vérifié, puis son empreinte.
     ///
     /// Ne pose pas de verrou : avant une longue lecture, appeler
-    /// `verrouiller`, puis de temps en temps, sinon `restic prune` peut
-    /// effacer des paquets entre deux morceaux.
+    /// `verrouiller`, sinon `restic prune` peut effacer des paquets entre deux
+    /// morceaux.
     pub fn prendre(&self, id: &Empreinte) -> Result<Vec<u8>, CoffreError> {
         // Après une erreur, l'index en mémoire est incomplet : ne pas en
         // conclure que le morceau manque.
@@ -532,12 +561,10 @@ mod tests {
     #[test]
     fn expired_lock_stops_the_writes() {
         let (support, mut depot) = neuf();
+        // Personne ne le rafraîchit à temps.
+        depot.rythme.perime = Duration::from_millis(500);
         depot.deposer(Sorte::Donnees, b"un").unwrap();
-        depot
-            .verrou
-            .as_mut()
-            .unwrap()
-            .vieillir(Duration::from_secs(31 * 60));
+        std::thread::sleep(Duration::from_millis(600));
         let r = depot.deposer(Sorte::Donnees, b"deux");
         assert!(matches!(r, Err(CoffreError::VerrouPerdu)));
         assert!(matches!(depot.cloturer(), Err(CoffreError::Interrompu)));
@@ -596,5 +623,31 @@ mod tests {
         reprise.cloturer().unwrap();
         // Les 22 morceaux sans index sont renvoyés, dans un seul paquet.
         assert_eq!(compter(&support, "data"), 151);
+    }
+
+    #[test]
+    fn silent_work_keeps_its_lock() {
+        let (support, mut depot) = neuf();
+        depot.rythme = Rythme {
+            tic: Duration::from_millis(20),
+            renouveler: Duration::from_millis(100),
+            perime: Duration::from_millis(600),
+        };
+        depot.deposer(Sorte::Donnees, b"un").unwrap();
+        let verrou = |s: &Memoire| s.lister("locks").unwrap().remove(0).0;
+        let premier = verrou(&support);
+        // Un export muet plus longtemps que la vie d'un verrou.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(compter(&support, "locks"), 1);
+        assert_ne!(verrou(&support), premier);
+        depot.deposer(Sorte::Donnees, b"deux").unwrap();
+        depot.cloturer().unwrap();
+        // Le fil s'arrête avec le verrou : rien ne revient.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(compter(&support, "locks"), 0);
+        depot.deposer(Sorte::Donnees, b"trois").unwrap();
+        drop(depot);
+        assert_eq!(compter(&support, "locks"), 0);
+        assert_eq!(Arc::strong_count(&support), 1);
     }
 }

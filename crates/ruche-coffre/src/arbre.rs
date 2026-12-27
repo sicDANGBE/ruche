@@ -75,6 +75,12 @@ pub(crate) struct Noeud {
     pub(crate) content: Option<Vec<Empreinte>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) subtree: Option<Empreinte>,
+    /// Propriétaires remplacés par « personne » dans ce nœud.
+    #[serde(skip)]
+    pub(crate) remplaces: u64,
+    /// Des attributs manquent : il y en avait trop.
+    #[serde(skip)]
+    pub(crate) coupe: bool,
 }
 
 fn est_nul(n: &u64) -> bool {

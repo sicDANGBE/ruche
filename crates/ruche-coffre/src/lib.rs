@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 pub use depot::Depot;
 pub use ecrire::{Choix, Copie, Origine};
-pub use instantane::Instantane;
+pub use instantane::{Copies, Instantane, NonCopie};
 pub use support::{Dossier, Support};
 
 /// Plus gros morceau de fichier : 8 Mio, comme la découpe de restic.
@@ -87,7 +87,7 @@ pub enum CoffreError {
     /// Morceau trop gros : sa taille, puis la limite de sa sorte.
     #[error("morceau de {0} octets : {1} au plus")]
     TropGros(usize, usize),
-    /// Fichier à copier que le noyau refuse de lire, ou flux qui s'arrête.
+    /// Dossier demandé que le noyau refuse de lire, ou flux qui s'arrête.
     #[error("{fichier} : lecture impossible, copie abandonnée : {cause}")]
     Lecture {
         /// Volume et chemin, ou nom du flux.
@@ -109,14 +109,6 @@ pub enum CoffreError {
         /// Ce qui ne va pas.
         raison: &'static str,
     },
-    /// La description d'un dossier dépasse `MAX_ARBRE`.
-    #[error(
-        "{0} : trop de fichiers dans un même dossier (environ 180 000 au plus) : les répartir ou l'exclure"
-    )]
-    DossierTropGros(String),
-    /// Trop de dossiers l'un dans l'autre.
-    #[error("{0} : trop de dossiers l'un dans l'autre : l'exclure")]
-    TropProfond(String),
     /// Une copie sans rien dedans ferait croire que tout va bien.
     #[error("rien à copier : aucun fichier ni flux, vérifier les volumes et la liste des dossiers")]
     Vide,

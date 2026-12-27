@@ -1,17 +1,18 @@
 //! Copier les dossiers d'un service et des flux dans un dépôt.
 //!
 //! Le service tourne peut-être pendant la copie : un fichier peut grandir,
-//! disparaître ou devenir un lien à tout moment. Ce qui change est signalé ; ce
-//! qui ne se lit pas arrête la copie. L'instantané s'écrit en dernier : sans
-//! lui, il n'y a pas de copie.
+//! disparaître ou devenir un lien à tout moment. Ce qui change est signalé, et
+//! ce qui ne se lit pas aussi : la copie continue, mais elle est dite
+//! incomplète. L'instantané s'écrit en dernier : sans lui, il n'y a pas de
+//! copie.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 use rustix::fs::{FileType, Stat};
@@ -19,9 +20,12 @@ use rustix::io::Errno;
 
 use crate::arbre::{Ecriture, Genre, Lecture, Noeud, citer, date};
 use crate::decoupe::Decoupe;
-use crate::instantane::Interne;
-use crate::source::{attributs, dates, deplace, infos, lister, noeud, ouvrir, type_de};
-use crate::{CoffreError, Depot, Empreinte, Instantane, MAX_ARBRE, Sorte};
+use crate::instantane::{Interne, Precedent};
+use crate::source::{
+    MAX_ATTRIBUTS, attributs, dates, depend_de_la_plage, deplace, infos, lister, noeud, ouvrir,
+    poser_pages, type_de,
+};
+use crate::{CoffreError, Depot, Empreinte, Instantane, MAX_ARBRE, MAX_MORCEAU, NonCopie, Sorte};
 
 /// Dossiers l'un dans l'autre, au plus : chacun garde un fichier ouvert et de
 /// la pile : moins de 4 Kio par niveau. D'où les nœuds rangés à part (`Box`) et
@@ -32,8 +36,18 @@ const ESSAIS: usize = 5;
 /// Un ancien arbre plus gros que cela n'est pas gardé pendant qu'on descend
 /// dans les sous-dossiers : il est relu ensuite.
 const LOURD: usize = 1 << 20;
-/// Place des noms de fichiers changés dans l'instantané.
-const MAX_CHANGES: usize = 256 << 10;
+/// Place, dans l'instantané, des noms de fichiers changés, et autant pour ceux
+/// des fichiers non copiés.
+const PLACE_NOMS: usize = 256 << 10;
+/// Place d'un morceau dans l'arbre : 64 chiffres, deux guillemets, une virgule.
+const PAR_MORCEAU: u64 = 67;
+/// Première attente quand un programme retient un fichier ; elle double.
+const ATTENTE: Duration = Duration::from_millis(50);
+/// Attente de toute la copie : mille fichiers retenus ne la figent pas.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// Les dates du noyau avancent par pas de quelques millisecondes : un dossier
+/// changé depuis moins que cela peut encore changer sans que sa date bouge.
+const PAS_DU_NOYAU: Duration = Duration::from_millis(20);
 
 /// D'où vient une copie.
 #[derive(Debug, Clone)]
@@ -70,22 +84,31 @@ pub struct Copie<'d> {
     origine: Origine,
     decoupe: Decoupe,
     tampon: Vec<u8>,
-    /// Copie précédente : nom, arbre, et heure en secondes.
-    parent: Option<(Empreinte, Empreinte, i64)>,
+    parent: Option<Precedent>,
+    /// Un fichier dont `ctime` précède cette heure, en secondes, peut être
+    /// comparé à l'ancien arbre. Rien : tout relire.
+    comparable: Option<i64>,
+    /// Un volume est en mémoire, voir `Interne`.
+    memoire: bool,
     /// Volumes et flux déjà copiés.
     racine: BTreeMap<String, Box<Noeud>>,
     chemins: Vec<String>,
     exclus: Vec<String>,
     base_uid: u32,
-    /// Compteurs de l'instantané, et `ajoutes` du dépôt au départ.
-    fichiers: u64,
+    /// Dates des dossiers copiés du volume courant, par inode, prises avant de
+    /// les lister.
+    dossiers: HashMap<u64, Dates>,
+    compte: Compte,
     flux: u64,
-    octets: u64,
+    /// `ajoutes` du dépôt au départ.
     ajoutes: u64,
-    sautes: u64,
-    changes: u64,
-    changes_pendant: Vec<String>,
-    place_changes: usize,
+    changes: Noms<String>,
+    non_copies: Noms<NonCopie>,
+    patience: Duration,
+    /// Pour les alertes : paquets perdus, arbres refaits, instantanés abîmés.
+    paquets: usize,
+    arbres: u64,
+    abimes: Vec<Empreinte>,
     /// Octets gardés par les dossiers ouverts, du volume au dossier courant.
     retenus: usize,
     max_arbre: usize,
@@ -102,6 +125,51 @@ impl fmt::Debug for Copie<'_> {
     }
 }
 
+type Dates = [(i64, i32); 2];
+
+/// Compteurs qui reviennent en arrière quand un dossier est abandonné ou relu.
+#[derive(Debug, Clone, Copy, Default)]
+struct Compte {
+    fichiers: u64,
+    octets: u64,
+    sautes: u64,
+    remplaces: u64,
+}
+
+/// Liste bornée, et son vrai nombre.
+struct Noms<T> {
+    total: u64,
+    place: usize,
+    noms: Vec<T>,
+}
+
+impl<T> Noms<T> {
+    fn new() -> Self {
+        Noms {
+            total: 0,
+            place: PLACE_NOMS,
+            noms: Vec::new(),
+        }
+    }
+
+    fn ajouter(&mut self, nom: T, taille: usize) {
+        self.total += 1;
+        if let Some(reste) = self.place.checked_sub(taille) {
+            self.place = reste;
+            self.noms.push(nom);
+        }
+    }
+
+    fn marque(&self) -> (u64, usize, usize) {
+        (self.total, self.place, self.noms.len())
+    }
+
+    fn revenir(&mut self, (total, place, taille): (u64, usize, usize)) {
+        (self.total, self.place) = (total, place);
+        self.noms.truncate(taille);
+    }
+}
+
 /// Dossiers demandés dans un volume : copiés en entier, ou seulement traversés.
 #[derive(Default)]
 struct Choisi {
@@ -110,14 +178,12 @@ struct Choisi {
 }
 
 impl<'d> Copie<'d> {
-    /// Commence une copie : pose le verrou du dépôt et retrouve la copie
-    /// précédente du service.
+    /// Commence une copie : pose le verrou du dépôt, vérifie que ses paquets
+    /// sont là, et retrouve la copie précédente du service.
     pub fn commencer(depot: &'d mut Depot, origine: Origine) -> Result<Copie<'d>, CoffreError> {
         // D'abord le verrou : ce qu'on lit ensuite ne sera pas effacé.
-        depot.verrouiller()?;
-        let parent = depot
-            .precedent(&origine.machine, &origine.service)?
-            .map(|(i, arbre)| (i.id, arbre, secondes(i.date)));
+        let paquets = depot.controler_paquets()?;
+        let (parent, abimes) = depot.precedent(&origine.machine, &origine.service)?;
         Ok(Copie {
             decoupe: Decoupe::new(depot.polynome()),
             ajoutes: depot.ajoutes(),
@@ -125,25 +191,30 @@ impl<'d> Copie<'d> {
             origine,
             tampon: Vec::new(),
             parent,
+            comparable: None,
+            memoire: false,
             racine: BTreeMap::new(),
             chemins: Vec::new(),
             exclus: Vec::new(),
             base_uid: 0,
-            fichiers: 0,
+            dossiers: HashMap::new(),
+            compte: Compte::default(),
             flux: 0,
-            octets: 0,
-            sautes: 0,
-            changes: 0,
-            changes_pendant: Vec::new(),
-            place_changes: MAX_CHANGES,
+            changes: Noms::new(),
+            non_copies: Noms::new(),
+            patience: PATIENCE,
+            paquets,
+            arbres: 0,
+            abimes,
             retenus: 0,
             max_arbre: MAX_ARBRE,
             ratee: false,
         })
     }
 
-    /// Copie un volume, ouvert à `racine`, sous le nom `nom`. Après une erreur,
-    /// la copie entière est perdue.
+    /// Copie un volume, ouvert à `racine`, sous le nom `nom`. Ce qui ne se lit
+    /// pas dedans est noté dans `non_copies`. Après une erreur, la copie
+    /// entière est perdue.
     pub fn dossier(
         &mut self,
         racine: OwnedFd,
@@ -156,8 +227,9 @@ impl<'d> Copie<'d> {
     /// Copie un flux, la sortie d'un export par exemple, comme un fichier `nom`
     /// à la racine. Rend l'empreinte de tout son contenu.
     ///
-    /// Le verrou du dépôt n'est prolongé qu'entre deux morceaux : un flux muet
-    /// pendant 30 minutes fait échouer la copie.
+    /// Il peut rester muet aussi longtemps qu'il veut. Au-delà de 500 Go à
+    /// 8 To selon son contenu, sa description est trop grosse : c'est une
+    /// erreur.
     pub fn flux(&mut self, nom: &str, mut source: impl Read) -> Result<Empreinte, CoffreError> {
         self.etape(|c| {
             c.nom_libre(nom)?;
@@ -167,7 +239,7 @@ impl<'d> Copie<'d> {
                 .map(|t| date(t.as_second(), t.subsec_nanosecond()))
                 .map_err(|_| CoffreError::Interne("horloge de la machine hors limites"))?;
             c.flux += 1;
-            c.octets += size;
+            c.compte.octets += size;
             c.chemins.push(format!("/{nom}"));
             let noeud = Noeud {
                 name: citer(nom.as_bytes()),
@@ -191,31 +263,38 @@ impl<'d> Copie<'d> {
     /// fichier ni flux.
     pub fn finir(mut self) -> Result<Instantane, CoffreError> {
         self.etape(|c| {
-            if c.fichiers == 0 && c.flux == 0 {
+            if c.compte.fichiers == 0 && c.flux == 0 {
                 return Err(CoffreError::Vide);
             }
             let mut arbre = Ecriture::new();
             for noeud in std::mem::take(&mut c.racine).into_values() {
                 arbre.ajouter(&noeud.json()?);
             }
-            let arbre = c.poser_arbre(arbre, "/")?;
+            let arbre = c.poser_arbre(arbre, "/", None)?;
+            let alertes = c.alertes();
             let instantane = Instantane {
                 id: arbre,
                 machine: std::mem::take(&mut c.origine.machine),
                 service: std::mem::take(&mut c.origine.service),
                 date: c.origine.date,
                 chemins: std::mem::take(&mut c.chemins),
-                octets: c.octets,
+                octets: c.compte.octets,
                 nouveaux: c.depot.ajoutes() - c.ajoutes,
-                sautes: c.sautes,
-                changes: c.changes,
-                changes_pendant: std::mem::take(&mut c.changes_pendant),
+                sautes: c.compte.sautes,
+                changes: c.changes.total,
+                changes_pendant: std::mem::take(&mut c.changes.noms),
+                complet: c.non_copies.total == 0,
+                non_copies_total: c.non_copies.total,
+                non_copies: std::mem::take(&mut c.non_copies.noms),
+                remplaces: c.compte.remplaces,
+                alertes,
             };
             let interne = Interne {
-                parent: c.parent.map(|(id, ..)| id),
+                parent: c.parent.as_ref().map(|p| p.id),
                 arbre,
                 exclus: std::mem::take(&mut c.exclus),
-                fichiers: c.fichiers + c.flux,
+                fichiers: c.compte.fichiers + c.flux,
+                memoire: c.memoire,
             };
             let instantane = instantane.poser(c.depot, interne)?;
             // La copie est faite : au pire, le verrou se périme tout seul.
@@ -227,6 +306,31 @@ impl<'d> Copie<'d> {
     /// Renonce à la copie et rend le verrou.
     pub fn abandonner(self) {
         drop(self);
+    }
+
+    /// Ce qui n'allait pas dans le dépôt, en clair.
+    fn alertes(&self) -> Vec<String> {
+        let mut alertes = Vec::new();
+        if self.paquets > 0 {
+            alertes.push(format!(
+                "{} paquets perdus ou coupés sur le disque de sauvegarde : ce qui est encore dans \
+                 le service a été renvoyé, d'anciennes copies peuvent rester abîmées",
+                self.paquets
+            ));
+        }
+        if self.arbres > 0 {
+            alertes.push(format!(
+                "{} arbres abîmés ou absents du dépôt : tout a été relu dessous, puis réécrit",
+                self.arbres
+            ));
+        }
+        if let Some(premier) = self.abimes.first() {
+            alertes.push(format!(
+                "{} instantanés illisibles et ignorés, dont {premier}",
+                self.abimes.len()
+            ));
+        }
+        alertes
     }
 
     fn etape<T>(
@@ -275,47 +379,152 @@ impl<'d> Copie<'d> {
         }
         let mut vus = BTreeSet::new();
         dossiers.retain(|d| vus.insert(d.clone()));
-        let exclus_avant = self.exclus.len();
-        self.exclus.extend(exclus);
-        let mut choisi = Choisi::default();
         for demande in &dossiers {
-            if self.exclus[exclus_avant..].iter().any(|e| dans(demande, e)) {
+            if exclus.iter().any(|e| dans(demande, e)) {
                 return Err(refus(demande, "ce dossier est à la fois demandé et exclu"));
             }
-            let etapes: Vec<&str> = demande.split('/').skip(1).collect();
-            let sous = if etapes.is_empty() {
-                ".".to_owned()
-            } else {
-                etapes.join("/")
-            };
-            let fd = ouvrir(racine, &*sous, Genre::Dossier).map_err(|e| {
-                if deplace(e) {
-                    CoffreError::DossierAbsent(demande.clone())
-                } else {
-                    illisible(demande.as_bytes())(e.into())
-                }
-            })?;
-            // Demandé aussi par un dossier qui le contient : copié avec lui.
-            if dossiers.iter().any(|d| d != demande && dans(demande, d)) {
-                continue;
-            }
-            let ancien = self.ancien_arbre(demande)?;
-            let dernier = demande.rsplit('/').next().unwrap_or(nom);
-            let mut chemin = demande.clone().into_bytes();
-            let noeud = self.noeud_dossier(&fd, dernier.as_bytes(), &mut chemin, ancien, 1)?;
-            choisi.poser(&etapes, noeud);
         }
-        let noeud = self.assembler(racine, nom, nom, choisi)?;
-        self.racine.insert(nom.to_owned(), noeud);
-        self.chemins
-            .extend(dossiers.iter().map(|d| format!("/{d}")));
+        self.exclus.extend(exclus);
+
+        // Après l'heure de la copie, avant toute lecture : une écriture d'ici
+        // la fin aura une date plus récente que la copie.
+        let sur = poser_pages(racine);
+        self.memoire |= !sur;
+        let parent = self.parent.as_ref();
+        self.comparable = parent
+            .filter(|p| sur && !p.memoire)
+            .map(|p| secondes(p.date));
+        let arbre = parent.map(|p| p.arbre);
+        let ancien = self.sous_arbre(arbre, &[nom])?;
+
+        let depart = (self.compte, self.changes.marque(), self.non_copies.marque());
+        let mut lu = self.passage(racine, nom, &dossiers, ancien)?;
+        let mut bouge = false;
+        self.dossiers_bouges(racine, &dossiers, &mut |_, _| bouge = true);
+        if bouge {
+            // Un fichier a pu passer d'un dossier pas encore lu à un dossier
+            // déjà fini. Second passage, comparé au premier : seul ce qui a
+            // changé depuis le début est relu.
+            self.compte = depart.0;
+            self.changes.revenir(depart.1);
+            self.non_copies.revenir(depart.2);
+            self.comparable = Some(secondes(self.origine.date));
+            let ancien = lu.0.and_then(|n| n.subtree);
+            lu = self.passage(racine, nom, &dossiers, ancien)?;
+            self.dossiers_bouges(racine, &dossiers, &mut |changes, chemin| {
+                changes.ajouter(texte(chemin), chemin.len());
+            });
+        }
+        self.dossiers = HashMap::new();
+        if let (Some(noeud), chemins) = lu {
+            self.racine.insert(nom.to_owned(), noeud);
+            self.chemins.extend(chemins.iter().map(|d| format!("/{d}")));
+        }
         Ok(())
     }
 
-    /// Arbre du dossier `chemin` dans la copie précédente, s'il y était.
-    fn ancien_arbre(&mut self, chemin: &str) -> Result<Option<Empreinte>, CoffreError> {
-        let mut arbre = self.parent.map(|(_, arbre, _)| arbre);
-        for nom in chemin.split('/') {
+    /// Copie une fois les dossiers demandés. Rend le nœud du volume, et ceux
+    /// qui ont été copiés.
+    fn passage(
+        &mut self,
+        racine: &OwnedFd,
+        nom: &str,
+        dossiers: &[String],
+        ancien: Option<Empreinte>,
+    ) -> Result<(Option<Box<Noeud>>, Vec<String>), CoffreError> {
+        self.dossiers.clear();
+        let mut choisi = Choisi::default();
+        let mut refuses: Vec<&String> = Vec::new();
+        for demande in dossiers {
+            let etapes: Vec<&str> = demande.split('/').skip(1).collect();
+            let fd = ouvrir_demande(racine, demande)?;
+            if contenu_ailleurs(demande, dossiers) {
+                continue;
+            }
+            let ancien = self.sous_arbre(ancien, &etapes)?;
+            let dernier = demande.rsplit('/').next().unwrap_or(nom);
+            let mut chemin = demande.clone().into_bytes();
+            let (compte, retenus) = (self.compte, self.retenus);
+            match self.noeud_dossier(&fd, dernier.as_bytes(), &mut chemin, ancien, 1) {
+                Ok(noeud) => {
+                    self.compter(&noeud, &chemin);
+                    choisi.poser(&etapes, noeud);
+                }
+                // Refusé par nous, trop gros : la suite de la copie vaut
+                // encore. Refusé par le noyau : une erreur.
+                Err(CoffreError::Lecture { cause, .. }) if cause.raw_os_error().is_none() => {
+                    (self.compte, self.retenus) = (compte, retenus);
+                    self.non_copier(demande.as_bytes(), &cause);
+                    refuses.push(demande);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let gardes = dossiers
+            .iter()
+            .filter(|d| !refuses.iter().any(|r| dans(d, r)));
+        let gardes: Vec<String> = gardes.cloned().collect();
+        if gardes.is_empty() {
+            return Ok((None, gardes));
+        }
+        Ok((Some(self.assembler(racine, nom, nom, choisi)?), gardes))
+    }
+
+    /// Passe à `noter` chaque dossier copié dont la liste a bougé depuis.
+    fn dossiers_bouges(
+        &mut self,
+        racine: &OwnedFd,
+        dossiers: &[String],
+        noter: &mut dyn FnMut(&mut Noms<String>, &[u8]),
+    ) {
+        for demande in dossiers {
+            if contenu_ailleurs(demande, dossiers) {
+                continue;
+            }
+            match ouvrir_demande(racine, demande) {
+                Ok(fd) => self.comparer_dossier(&fd, &mut demande.clone().into_bytes(), noter),
+                Err(_) => noter(&mut self.changes, demande.as_bytes()),
+            }
+        }
+    }
+
+    /// Un dossier absent de `dossiers` n'a pas été copié : s'il est neuf ou
+    /// parti, c'est son parent qui a bougé.
+    fn comparer_dossier(
+        &mut self,
+        fd: &OwnedFd,
+        chemin: &mut Vec<u8>,
+        noter: &mut dyn FnMut(&mut Noms<String>, &[u8]),
+    ) {
+        let Ok(stat) = rustix::fs::fstat(fd) else {
+            return;
+        };
+        match self.dossiers.remove(&inode(&stat)) {
+            None => return,
+            Some(avant) if avant != dates(&stat) => noter(&mut self.changes, chemin),
+            Some(_) => {}
+        }
+        let mut noms = lister(fd).unwrap_or_default();
+        noms.retain(|(nom, dossier)| *dossier && !self.exclu(chemin, nom));
+        noms.shrink_to_fit();
+        for (nom, _) in noms {
+            if let Ok(fd) = ouvrir(fd, &*nom, Genre::Dossier) {
+                let avant = chemin.len();
+                chemin.push(b'/');
+                chemin.extend_from_slice(nom.to_bytes());
+                self.comparer_dossier(&fd, chemin, noter);
+                chemin.truncate(avant);
+            }
+        }
+    }
+
+    /// Arbre du dossier `etapes` sous `arbre`, s'il y était.
+    fn sous_arbre(
+        &mut self,
+        mut arbre: Option<Empreinte>,
+        etapes: &[&str],
+    ) -> Result<Option<Empreinte>, CoffreError> {
+        for nom in etapes {
             let lu = self.lecture(arbre)?;
             let noeud = lu.and_then(|mut l| l.chercher(nom.as_bytes()));
             arbre = noeud.and_then(|n| n.subtree);
@@ -323,15 +532,19 @@ impl<'d> Copie<'d> {
         Ok(arbre)
     }
 
-    /// Ouvre un ancien arbre. S'il n'est plus dans le dépôt, on relit tout :
-    /// cela le répare. Abîmé, c'est une erreur : le même arbre, redéposé, ne
-    /// serait pas réécrit.
+    /// Ouvre un ancien arbre. Absent ou abîmé, c'est noté : tout est relu
+    /// dessous, et ce qui y manque est réécrit.
     #[inline(never)]
-    fn lecture(&self, arbre: Option<Empreinte>) -> Result<Option<Lecture>, CoffreError> {
+    fn lecture(&mut self, arbre: Option<Empreinte>) -> Result<Option<Lecture>, CoffreError> {
         let Some(id) = arbre else { return Ok(None) };
         match self.depot.prendre(&id) {
-            Err(CoffreError::Inconnu(_)) => Ok(None),
-            lu => Ok(Some(Lecture::new(lu?))),
+            Ok(json) => Ok(Some(Lecture::new(json))),
+            Err(CoffreError::Interrompu) => Err(CoffreError::Interrompu),
+            Err(_) => {
+                self.depot.noter_abime(id);
+                self.arbres += 1;
+                Ok(None)
+            }
         }
     }
 
@@ -359,7 +572,8 @@ impl<'d> Copie<'d> {
             let enfant = self.assembler(&fd, &format!("{chemin}/{nom}"), &nom, choisi)?;
             arbre.ajouter(&enfant.json()?);
         }
-        noeud.subtree = Some(self.poser_arbre(arbre, chemin)?);
+        noeud.subtree = Some(self.poser_arbre(arbre, chemin, None)?);
+        self.compter(&noeud, chemin.as_bytes());
         Ok(noeud)
     }
 
@@ -374,7 +588,7 @@ impl<'d> Copie<'d> {
     ) -> Result<(Box<Noeud>, Stat), CoffreError> {
         let stat = rustix::fs::fstat(fd).map_err(&illisible)?;
         let mut noeud = noeud(nom, genre, &stat, self.base_uid);
-        noeud.extended_attributes = attributs(fd, self.base_uid).map_err(illisible)?;
+        attributs(fd, self.base_uid, &mut noeud).map_err(illisible)?;
         Ok((noeud, stat))
     }
 
@@ -387,7 +601,8 @@ impl<'d> Copie<'d> {
         niveau: usize,
     ) -> Result<Box<Noeud>, CoffreError> {
         let illisible = |e: Errno| illisible(chemin)(e.into());
-        let mut noeud = self.description(fd, nom, Genre::Dossier, illisible)?.0;
+        let (mut noeud, stat) = self.description(fd, nom, Genre::Dossier, illisible)?;
+        self.dossiers.insert(inode(&stat), dates_sures(&stat));
         noeud.subtree = Some(self.arbre(fd, chemin, ancien, niveau)?);
         Ok(noeud)
     }
@@ -404,13 +619,16 @@ impl<'d> Copie<'d> {
         niveau: usize,
     ) -> Result<Empreinte, CoffreError> {
         if niveau > PROFONDEUR {
-            return Err(CoffreError::TropProfond(texte(chemin)));
+            let raison = "plus de 256 dossiers l'un dans l'autre";
+            return Err(trop(chemin, raison));
         }
         let retenus = self.retenus;
         let mut noms = lister(dossier).map_err(|e| illisible(chemin)(e.into()))?;
         noms.retain(|(nom, _)| !self.exclu(chemin, nom));
         self.retenir(noms.iter().map(|n| 48 + n.0.count_bytes()).sum(), chemin)?;
         let mut avant = self.lecture(ancien)?;
+        // Lu à l'instant : inutile de le relire s'il ressort identique.
+        let sain = ancien.filter(|_| avant.is_some());
 
         let mut sous_dossiers = Vec::new();
         for (i, (nom, _)) in noms.iter().enumerate().filter(|(_, n)| n.1) {
@@ -441,31 +659,48 @@ impl<'d> Copie<'d> {
         let mut arbre = Ecriture::new();
         let mut faits = faits.into_iter().peekable();
         for (i, (nom, _)) in noms.iter().enumerate() {
-            let json = match faits.next_if(|f| f.0 == i) {
-                Some((_, json)) => json,
+            let (json, compte) = match faits.next_if(|f| f.0 == i) {
+                Some((_, json)) => (json, None),
                 None => {
                     let noeud = avant.as_mut().and_then(|a| a.chercher(nom.to_bytes()));
-                    self.entree(dossier, nom, chemin, noeud, niveau)?
+                    let compte = self.compte;
+                    let json = self.entree(dossier, nom, chemin, noeud, niveau)?;
+                    (json, Some(compte))
                 }
             };
-            if let Some(json) = json {
-                arbre.ajouter(&json);
+            let Some(json) = json else { continue };
+            if arbre.taille() + json.len() >= self.max_arbre {
+                // Un fichier énorme ne condamne pas ses voisins.
+                let Some(compte) = compte.filter(|_| json.len() > self.max_arbre / 4) else {
+                    return Err(trop(chemin, DOSSIER_TROP_GROS));
+                };
+                self.compte = compte;
+                let mut enfant = chemin.clone();
+                enfant.push(b'/');
+                enfant.extend_from_slice(nom.to_bytes());
+                self.non_copier(&enfant, &io::Error::other(FICHIER_TROP_GROS));
+                continue;
             }
-            if arbre.taille() > self.max_arbre {
-                return Err(CoffreError::DossierTropGros(texte(chemin)));
-            }
+            arbre.ajouter(&json);
         }
         drop((avant, noms));
         self.retenus = retenus;
-        self.poser_arbre(arbre, &texte(chemin))
+        self.poser_arbre(arbre, &texte(chemin), sain)
     }
 
     #[inline(never)]
-    fn poser_arbre(&mut self, arbre: Ecriture, chemin: &str) -> Result<Empreinte, CoffreError> {
+    fn poser_arbre(
+        &mut self,
+        arbre: Ecriture,
+        chemin: &str,
+        sain: Option<Empreinte>,
+    ) -> Result<Empreinte, CoffreError> {
         if arbre.taille() > self.max_arbre {
-            return Err(CoffreError::DossierTropGros(chemin.to_owned()));
+            return Err(trop(chemin.as_bytes(), DOSSIER_TROP_GROS));
         }
-        self.depot.deposer(Sorte::Arbre, &arbre.finir())
+        let (id, refait) = self.depot.deposer_arbre(&arbre.finir(), sain)?;
+        self.arbres += u64::from(refait);
+        Ok(id)
     }
 
     /// Compte ce que les dossiers ouverts gardent en mémoire. Ensemble, ils
@@ -473,7 +708,7 @@ impl<'d> Copie<'d> {
     fn retenir(&mut self, octets: usize, chemin: &[u8]) -> Result<(), CoffreError> {
         self.retenus += octets;
         if self.retenus > self.max_arbre {
-            return Err(CoffreError::DossierTropGros(texte(chemin)));
+            return Err(trop(chemin, DOSSIER_TROP_GROS));
         }
         Ok(())
     }
@@ -495,37 +730,72 @@ impl<'d> Copie<'d> {
         ancien: Option<Box<Noeud>>,
         niveau: usize,
     ) -> Result<Option<Vec<u8>>, CoffreError> {
-        // Des heures sans rien de neuf à déposer ne doivent pas périmer le
-        // verrou.
+        // Un verrou perdu arrête la copie, même s'il n'y a rien à déposer.
         self.depot.verrouiller()?;
         let avant = chemin.len();
         chemin.push(b'/');
         chemin.extend_from_slice(nom.to_bytes());
-        let mut noeud = Ok(None);
-        for _ in 0..ESSAIS {
-            match self.regarder(dossier, nom, chemin, ancien.as_deref(), niveau) {
-                Ok(Regard::Deplace) => noeud = Ok(None),
-                Ok(Regard::Saute) => {
-                    self.sautes += 1;
-                    chemin.truncate(avant);
-                    return Ok(None);
-                }
-                Ok(Regard::Copie(n)) => {
-                    chemin.truncate(avant);
-                    return n.json().map(Some);
-                }
-                Err(e) => {
-                    noeud = Err(e);
-                    break;
-                }
-            }
-        }
-        if noeud.is_ok() {
-            // Effacé, ou remplacé sans arrêt.
-            self.changer(chemin);
+        let noeud = self.insister(dossier, nom, chemin, ancien.as_deref(), niveau);
+        if let Ok(Some(noeud)) = &noeud {
+            self.compter(noeud, chemin);
         }
         chemin.truncate(avant);
-        noeud
+        noeud?.map(|n| n.json()).transpose()
+    }
+
+    /// Regarde une entrée jusqu'à ce qu'elle tienne en place.
+    fn insister(
+        &mut self,
+        dossier: &OwnedFd,
+        nom: &CStr,
+        chemin: &mut Vec<u8>,
+        ancien: Option<&Noeud>,
+        niveau: usize,
+    ) -> Result<Option<Box<Noeud>>, CoffreError> {
+        let (compte, retenus) = (self.compte, self.retenus);
+        let mut attente = ATTENTE;
+        let mut dernier = Errno::NOENT;
+        for _ in 0..ESSAIS {
+            match self.regarder(dossier, nom, chemin, ancien, niveau) {
+                Ok(Regard::Copie(noeud)) => return Ok(Some(noeud)),
+                Ok(Regard::Saute) => {
+                    self.compte.sautes += 1;
+                    return Ok(None);
+                }
+                Ok(Regard::Efface) => {
+                    self.changer(chemin);
+                    return Ok(None);
+                }
+                Ok(Regard::Deplace(e)) => {
+                    dernier = e;
+                    if e == Errno::AGAIN {
+                        // Retenu par un bail : son programme est prévenu.
+                        attente = attente.min(self.patience);
+                        self.patience -= attente;
+                        std::thread::sleep(attente);
+                        attente *= 2;
+                    }
+                }
+                Err(CoffreError::Lecture { cause, .. }) => {
+                    (self.compte, self.retenus) = (compte, retenus);
+                    self.non_copier(chemin, &cause);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if dernier == Errno::NOENT {
+            // Effacé et recréé sans arrêt : il n'y était pas à cet instant.
+            self.changer(chemin);
+            return Ok(None);
+        }
+        let cause = if dernier == Errno::AGAIN {
+            dernier.into()
+        } else {
+            io::Error::other("remplacé sans arrêt pendant la copie")
+        };
+        self.non_copier(chemin, &cause);
+        Ok(None)
     }
 
     fn regarder(
@@ -541,32 +811,44 @@ impl<'d> Copie<'d> {
             ($r:expr) => {
                 match $r {
                     Ok(v) => v,
-                    Err(e) if deplace(e) => return Ok(Regard::Deplace),
+                    Err(e) if deplace(e) => return Ok(Regard::Deplace(e)),
+                    Err(Errno::XDEV) => return Err(trop(chemin, AUTRE_DISQUE)),
                     Err(e) => return Err(illisible(chemin)(e.into())),
                 }
             };
         }
-        let stat = suivre!(infos(dossier, nom));
+        let stat = match infos(dossier, nom) {
+            Err(Errno::NOENT) => return Ok(Regard::Efface),
+            autre => suivre!(autre),
+        };
         let octets = nom.to_bytes();
         let genre = match type_de(&stat) {
             FileType::RegularFile => {
-                if let Some(noeud) = self.inchange(octets, &stat, ancien) {
-                    self.fichiers += 1;
-                    self.octets += noeud.size;
+                if let Some(noeud) = self.inchange(dossier, nom, &stat, ancien) {
+                    self.compte.fichiers += 1;
+                    self.compte.octets += noeud.size;
                     return Ok(Regard::Copie(noeud));
                 }
                 let fd = suivre!(ouvrir(dossier, nom, Genre::Fichier));
                 // Regardé une seconde fois, une fois ouvert.
                 if type_de(&suivre!(rustix::fs::fstat(&fd))) != FileType::RegularFile {
-                    return Ok(Regard::Deplace);
+                    return Ok(Regard::Deplace(Errno::NXIO));
                 }
                 return self.fichier(fd, octets, chemin).map(Regard::Copie);
             }
             FileType::Directory => {
                 let fd = suivre!(ouvrir(dossier, nom, Genre::Dossier));
                 let ancien = ancien.and_then(|n| n.subtree);
-                let noeud = self.noeud_dossier(&fd, octets, chemin, ancien, niveau + 1)?;
-                return Ok(Regard::Copie(noeud));
+                return match self.noeud_dossier(&fd, octets, chemin, ancien, niveau + 1) {
+                    // Effacé une fois ouvert : sa liste n'existe plus. Dessous,
+                    // `insister` a déjà tout réglé.
+                    Err(CoffreError::Lecture { cause, .. })
+                        if cause.kind() == io::ErrorKind::NotFound =>
+                    {
+                        Ok(Regard::Deplace(Errno::NOENT))
+                    }
+                    autre => autre.map(Regard::Copie),
+                };
             }
             FileType::Symlink => Genre::Lien,
             FileType::BlockDevice => Genre::Bloc,
@@ -577,7 +859,7 @@ impl<'d> Copie<'d> {
         if genre == Genre::Lien {
             let cible = match rustix::fs::readlinkat(dossier, nom, Vec::new()) {
                 // Ce n'est plus un lien.
-                Err(Errno::INVAL) => return Ok(Regard::Deplace),
+                Err(Errno::INVAL) => return Ok(Regard::Deplace(Errno::INVAL)),
                 autre => suivre!(autre),
             };
             noeud.viser(cible.to_bytes());
@@ -587,11 +869,18 @@ impl<'d> Copie<'d> {
 
     /// Nœud d'un fichier que la copie précédente a déjà, à l'identique : même
     /// taille, mêmes dates, même inode. `ctime` change aussi avec les droits,
-    /// le propriétaire et les attributs : ces derniers se reprennent donc.
+    /// le propriétaire et les attributs : ces derniers se reprennent donc, sauf
+    /// ceux qui dépendent de la plage de l'instance.
     #[inline(never)]
-    fn inchange(&self, nom: &[u8], stat: &Stat, ancien: Option<&Noeud>) -> Option<Box<Noeud>> {
-        let (ancien, (.., copie)) = (ancien?, self.parent?);
-        let mut noeud = noeud(nom, Genre::Fichier, stat, self.base_uid);
+    fn inchange(
+        &self,
+        dossier: &OwnedFd,
+        nom: &CStr,
+        stat: &Stat,
+        ancien: Option<&Noeud>,
+    ) -> Option<Box<Noeud>> {
+        let (ancien, copie) = (ancien?, self.comparable?);
+        let mut noeud = noeud(nom.to_bytes(), Genre::Fichier, stat, self.base_uid);
         let pareil = ancien.genre == Genre::Fichier
             && ancien.size == noeud.size
             && ancien.mtime == noeud.mtime
@@ -607,10 +896,20 @@ impl<'d> Copie<'d> {
         if !contenu.iter().all(|id| self.depot.a_donnees(id)) {
             return None;
         }
+        let liste = &ancien.extended_attributes;
+        // En base64. Une liste si longue a pu être coupée : à redire.
+        let place: usize = liste.iter().map(|a| a.value.len()).sum();
+        if place > MAX_ATTRIBUTS || liste.iter().any(depend_de_la_plage) {
+            let fd = ouvrir(dossier, nom, Genre::Fichier).ok()?;
+            let ouvert = rustix::fs::fstat(&fd).ok()?;
+            if inode(&ouvert) != inode(stat) || dates(&ouvert) != dates(stat) {
+                return None;
+            }
+            attributs(&fd, self.base_uid, &mut noeud).ok()?;
+        } else {
+            noeud.extended_attributes.clone_from(liste);
+        }
         noeud.content = Some(contenu.clone());
-        noeud
-            .extended_attributes
-            .clone_from(&ancien.extended_attributes);
         Some(noeud)
     }
 
@@ -623,6 +922,11 @@ impl<'d> Copie<'d> {
     ) -> Result<Box<Noeud>, CoffreError> {
         let faux = |e: Errno| illisible(chemin)(e.into());
         let (mut noeud, stat) = self.description(&fd, nom, Genre::Fichier, faux)?;
+        // Même en morceaux de la plus grande taille, il en aurait trop : le
+        // savoir avant de lire des téraoctets de vide.
+        if noeud.size / MAX_MORCEAU as u64 * PAR_MORCEAU > self.max_arbre as u64 {
+            return Err(trop(chemin, FICHIER_TROP_GROS));
+        }
         // Pas plus que sa taille au départ : un journal qui grandit plus vite
         // que nous ne lisons n'aurait pas de fin.
         let mut source = File::from(fd).take(noeud.size);
@@ -633,8 +937,8 @@ impl<'d> Copie<'d> {
         }
         noeud.size = lus;
         noeud.content = Some(contenu);
-        self.fichiers += 1;
-        self.octets += lus;
+        self.compte.fichiers += 1;
+        self.compte.octets += lus;
         Ok(noeud)
     }
 
@@ -647,11 +951,15 @@ impl<'d> Copie<'d> {
     ) -> Result<(Vec<Empreinte>, u64), CoffreError> {
         let (mut morceaux, mut taille) = (Vec::new(), 0);
         let depot = &mut *self.depot;
+        let max = self.max_arbre as u64 / PAR_MORCEAU;
         self.decoupe.decouper(
             &mut self.tampon,
             source,
             illisible(nom.as_bytes()),
             |morceau| {
+                if morceaux.len() as u64 >= max {
+                    return Err(trop(nom.as_bytes(), FICHIER_TROP_GROS));
+                }
                 suivre(morceau);
                 taille += morceau.len() as u64;
                 morceaux.push(depot.deposer(Sorte::Donnees, morceau)?);
@@ -663,10 +971,26 @@ impl<'d> Copie<'d> {
 
     /// Note un fichier changé ou effacé pendant la copie.
     fn changer(&mut self, chemin: &[u8]) {
-        self.changes += 1;
-        if let Some(reste) = self.place_changes.checked_sub(chemin.len()) {
-            self.place_changes = reste;
-            self.changes_pendant.push(texte(chemin));
+        self.changes.ajouter(texte(chemin), chemin.len());
+    }
+
+    /// Note un fichier ou un dossier qui ne sera pas dans la copie.
+    fn non_copier(&mut self, chemin: &[u8], cause: &io::Error) {
+        let raison = match cause.raw_os_error() {
+            Some(_) => format!("lecture impossible : {cause}"),
+            None => cause.to_string(),
+        };
+        let taille = chemin.len() + raison.len();
+        let chemin = texte(chemin);
+        self.non_copies.ajouter(NonCopie { chemin, raison }, taille);
+    }
+
+    /// Compte ce qu'un nœud copié a perdu en route.
+    fn compter(&mut self, noeud: &Noeud, chemin: &[u8]) {
+        self.compte.remplaces += noeud.remplaces;
+        if noeud.coupe {
+            let raison = "plus de 1 Mio d'attributs étendus : seuls les premiers sont copiés";
+            self.non_copier(chemin, &io::Error::other(raison));
         }
     }
 }
@@ -684,8 +1008,10 @@ enum Regard {
     Copie(Box<Noeud>),
     /// Tube ou prise.
     Saute,
-    /// Effacée ou remplacée pendant qu'on la regardait.
-    Deplace,
+    /// Effacée.
+    Efface,
+    /// Remplacée pendant qu'on la regardait, ou retenue par un programme.
+    Deplace(Errno),
 }
 
 impl Choisi {
@@ -697,6 +1023,54 @@ impl Choisi {
         }
         ici.entier = Some(noeud);
     }
+}
+
+const DOSSIER_TROP_GROS: &str =
+    "trop de fichiers dans un même dossier (environ 180 000 au plus) : les répartir ou l'exclure";
+const FICHIER_TROP_GROS: &str = "fichier trop gros pour une copie (500 Go à 8 To, selon son contenu) : le découper ou l'exclure";
+const AUTRE_DISQUE: &str = "un autre disque est monté ici : il n'est pas copié avec le volume";
+
+/// Refus qui vient de nous et non du noyau : il n'a pas de numéro d'erreur.
+fn trop(chemin: &[u8], raison: &'static str) -> CoffreError {
+    illisible(chemin)(io::Error::other(raison))
+}
+
+/// Ouvre un dossier demandé.
+fn ouvrir_demande(racine: &OwnedFd, demande: &str) -> Result<OwnedFd, CoffreError> {
+    let sous = demande.split_once('/').map_or(".", |(_, sous)| sous);
+    ouvrir(racine, sous, Genre::Dossier).map_err(|e| {
+        if deplace(e) {
+            CoffreError::DossierAbsent(demande.to_owned())
+        } else if e == Errno::XDEV {
+            trop(demande.as_bytes(), AUTRE_DISQUE)
+        } else {
+            illisible(demande.as_bytes())(e.into())
+        }
+    })
+}
+
+/// Vrai si un autre dossier demandé contient celui-ci : il est copié avec lui.
+fn contenu_ailleurs(demande: &str, dossiers: &[String]) -> bool {
+    dossiers.iter().any(|d| d != demande && dans(demande, d))
+}
+
+#[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+fn inode(stat: &Stat) -> u64 {
+    stat.st_ino as u64
+}
+
+/// Dates d'un dossier, ou des dates impossibles s'il vient de changer : une
+/// autre modification dans le même pas de l'horloge ne se verrait pas.
+fn dates_sures(stat: &Stat) -> Dates {
+    let lues = dates(stat);
+    let (s, n) = lues[1];
+    let change = Timestamp::new(s, n).map(SystemTime::from);
+    let recent = change.is_ok_and(|c| {
+        SystemTime::now()
+            .duration_since(c)
+            .map_or(true, |age| age < PAS_DU_NOYAU)
+    });
+    if recent { [(0, -1); 2] } else { lues }
 }
 
 fn vrai_nom(nom: &str) -> bool {
@@ -741,32 +1115,68 @@ mod tests {
     use super::*;
     use crate::support::Memoire;
 
+    fn origine() -> Origine {
+        Origine {
+            machine: "m".into(),
+            service: "s".into(),
+            date: SystemTime::now(),
+        }
+    }
+
+    /// Effacé une fois ouvert : c'est « effacé », ni vide ni illisible.
     #[test]
-    fn too_many_files_name_the_folder() {
+    fn folder_erased_once_open_is_not_unreadable() {
+        let v = std::env::temp_dir().join(format!("ruche-coffre-efface-{}", std::process::id()));
+        fs::create_dir_all(&v).unwrap();
+        let fd = File::open(&v).unwrap().into();
+        fs::remove_dir(&v).unwrap();
+        let mut depot = Depot::creer(Arc::new(Memoire::default()), "secret").unwrap();
+        let mut copie = Copie::commencer(&mut depot, origine()).unwrap();
+        let r = copie.noeud_dossier(&fd, b"d", &mut b"data/d".to_vec(), None, 1);
+        assert!(
+            matches!(&r, Err(CoffreError::Lecture { cause, .. })
+                if cause.kind() == io::ErrorKind::NotFound),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn too_big_folder_or_file_is_left_out_alone() {
         let v = std::env::temp_dir().join(format!("ruche-coffre-gros-{}", std::process::id()));
         fs::create_dir_all(v.join("spool/file")).unwrap();
+        fs::write(v.join("a cote"), "ok").unwrap();
         for n in 0..100 {
             fs::write(v.join(format!("spool/file/{n}")), "x").unwrap();
         }
+        // Du vide : un morceau tous les 512 Kio.
+        let creux = File::create(v.join("creux")).unwrap();
+        creux.set_len(300 << 20).unwrap();
+        let geant = File::create(v.join("geant")).unwrap();
+        geant.set_len(8 << 40).unwrap();
         let mut depot = Depot::creer(Arc::new(Memoire::default()), "secret").unwrap();
-        // Assez pour tout, puis trop peu pour l'arbre, puis pour les noms.
-        for (max, reussit) in [(100_000, true), (20_000, false), (1000, false)] {
-            let origine = Origine {
-                machine: "m".into(),
-                service: "s".into(),
-                date: SystemTime::now(),
-            };
-            let mut copie = Copie::commencer(&mut depot, origine).unwrap();
+        // Assez pour tout sauf `geant`, puis trop peu pour les listes de
+        // morceaux et l'arbre, puis pour les noms.
+        for (max, oublies) in [
+            (200_000, &["data/geant"][..]),
+            (20_000, &["data/spool/file", "data/creux", "data/geant"]),
+            (3000, &["data/spool/file", "data/creux", "data/geant"]),
+        ] {
+            let mut copie = Copie::commencer(&mut depot, origine()).unwrap();
             copie.max_arbre = max;
             let racine = File::open(&v).unwrap().into();
-            match copie.dossier(racine, "data", &Choix::default()) {
-                Ok(()) => assert!(reussit, "{max}"),
-                Err(CoffreError::DossierTropGros(d)) => {
-                    assert!(!reussit && d == "data/spool/file", "{max} : {d}");
-                }
-                autre => panic!("{max} : {autre:?}"),
-            }
+            copie.dossier(racine, "data", &Choix::default()).unwrap();
+            let i = copie.finir().unwrap();
+            let noms: Vec<_> = i.non_copies.iter().map(|n| n.chemin.as_str()).collect();
+            assert_eq!(noms, oublies, "{max}");
+            let octets = if max == 200_000 { (300 << 20) + 102 } else { 2 };
+            assert_eq!(i.octets, octets, "{max}");
         }
+        // Le volume lui-même trop gros : il ne reste rien, c'est une erreur.
+        let mut copie = Copie::commencer(&mut depot, origine()).unwrap();
+        copie.max_arbre = 600;
+        let racine = File::open(v.join("spool/file")).unwrap().into();
+        copie.dossier(racine, "data", &Choix::default()).unwrap();
+        assert!(matches!(copie.finir(), Err(CoffreError::Vide)));
         fs::remove_dir_all(&v).unwrap();
     }
 }

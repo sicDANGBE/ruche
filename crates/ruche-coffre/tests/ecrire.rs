@@ -2,6 +2,7 @@
 //! Ces tests demandent root : propriétaires, périphériques, petit disque.
 
 mod commun;
+mod incidents;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -464,7 +465,7 @@ fn asked_folders_keep_their_order() {
         let r = copier(&mut depot, &v, &choix(&[d], x));
         assert!(matches!(r, Err(CoffreError::Chemin { .. })), "{d} : {r:?}");
     }
-    assert_eq!(depot.instantanes().unwrap().len(), 2);
+    assert_eq!(depot.instantanes().unwrap().instantanes.len(), 2);
 }
 
 #[test]
@@ -480,7 +481,7 @@ fn empty_copy_is_an_error() {
     }
     let copie = Copie::commencer(&mut depot, origine()).unwrap();
     assert!(matches!(copie.finir(), Err(CoffreError::Vide)));
-    assert!(depot.instantanes().unwrap().is_empty());
+    assert!(depot.instantanes().unwrap().instantanes.is_empty());
     // Rien n'est resté verrouillé.
     assert!(essai.fichiers("locks").is_empty());
 }
@@ -591,25 +592,23 @@ fn file_growing_while_read_is_reported() {
     let v = volume(&essai);
     let journal = v.join("journal");
     fs::write(&journal, hasard(40_000_000, 8)).unwrap();
-    fs::write(v.join("z part"), "effacé pendant la copie").unwrap();
     fs::write(v.join("calme"), "calme").unwrap();
     drop(essai.creer());
     // Le premier paquet part quand `journal` est à moitié lu.
-    let (j, z) = (journal.clone(), v.join("z part"));
+    let j = journal.clone();
     let espion = Espion(essai.support(), move |nom: &str| {
         if nom.starts_with("data/") {
             let mut f = File::options().append(true).open(&j)?;
             f.write_all(b"une ligne de plus")?;
-            let _ = fs::remove_file(&z);
         }
         Ok(())
     });
     let mut depot = Depot::ouvrir(Arc::new(espion), MOT_DE_PASSE).unwrap();
     let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
-    assert_eq!(i.changes_pendant, ["data/journal", "data/z part"]);
-    assert_eq!(i.changes, 2);
+    assert_eq!(i.changes_pendant, ["data/journal"]);
+    assert_eq!(i.changes, 1);
     assert_eq!(i.octets, 40_000_005);
-    let relus = depot.instantanes().unwrap();
+    let relus = depot.instantanes().unwrap().instantanes;
     assert_eq!(relus, [i]);
     verifier(&essai);
     // La copie suivante relit le fichier et voit tout.
@@ -650,7 +649,7 @@ fn full_disk_keeps_the_previous_copy() {
     drop(depot);
     assert!(essai.fichiers("tmp").is_empty());
     let depot = essai.ouvrir().unwrap();
-    assert_eq!(depot.instantanes().unwrap(), [premier]);
+    assert_eq!(depot.instantanes().unwrap().instantanes, [premier]);
     verifier(&essai);
     let attendu = fs::read(v.join("a")).unwrap();
     assert!(essai.restic_ok(&["dump", "latest", "/data/a"]) == attendu);
@@ -667,8 +666,9 @@ fn cut_at_every_write_leaves_a_valid_repository() {
     drop(depot);
     let mut n = 0;
     loop {
-        // Du neuf à chaque tour : deux paquets de données et un d'arbres.
-        fs::write(v.join("d/b"), hasard(20_000_000, 100 + n as u64)).unwrap();
+        // Du neuf à chaque tour : deux paquets de données et un d'arbres. 30 Mo, car
+        // la découpe change à chaque dépôt et un paquet va de 16 à 24 Mio.
+        fs::write(v.join("d/b"), hasard(30_000_000, 100 + n as u64)).unwrap();
         let faites = AtomicUsize::new(0);
         let espion = Espion(essai.support(), move |_: &str| {
             if faites.fetch_add(1, Ordering::Relaxed) >= n {
@@ -679,7 +679,7 @@ fn cut_at_every_write_leaves_a_valid_repository() {
         let mut depot = Depot::ouvrir(Arc::new(espion), MOT_DE_PASSE).unwrap();
         let r = copier(&mut depot, &v, &choix(&[], &[]));
         drop(depot);
-        let relus = essai.ouvrir().unwrap().instantanes().unwrap();
+        let relus = essai.ouvrir().unwrap().instantanes().unwrap().instantanes;
         verifier(&essai);
         if let Ok(second) = r {
             assert_eq!(relus, [premier, second]);
@@ -705,7 +705,7 @@ fn abandoned_copy_is_never_listed() {
     let mut copie = Copie::commencer(&mut depot, origine()).unwrap();
     copie.dossier(ouvrir(&v), "data", &choix(&[], &[])).unwrap();
     copie.abandonner();
-    assert!(depot.instantanes().unwrap().is_empty());
+    assert!(depot.instantanes().unwrap().instantanes.is_empty());
     assert!(essai.fichiers("snapshots").is_empty());
     assert!(essai.fichiers("locks").is_empty());
     verifier(&essai);
@@ -760,7 +760,7 @@ fn streams_and_several_volumes_share_a_copy() {
         let r = copie.flux(deux, &b"ok"[..]);
         assert!(matches!(r, Err(CoffreError::Chemin { .. })), "{deux}");
     }
-    assert_eq!(depot.instantanes().unwrap(), [i]);
+    assert_eq!(depot.instantanes().unwrap().instantanes, [i]);
 }
 
 struct Goutte<'a>(&'a [u8]);
@@ -789,7 +789,7 @@ fn pipes_are_skipped_and_devices_kept() {
     let mut depot = essai.creer();
     let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
     assert_eq!(i.sautes, 2);
-    assert_eq!(depot.instantanes().unwrap(), [i]);
+    assert_eq!(depot.instantanes().unwrap().instantanes, [i]);
     assert_eq!(
         liste(&essai),
         ["/data", "/data/bloc", "/data/nul", "/data/x"]
@@ -892,8 +892,11 @@ fn very_deep_folders_give_an_error_not_a_crash() {
         let chemin = format!("/data/{}fond", "d/".repeat(255));
         assert_eq!(essai.restic_ok(&["dump", "latest", &chemin]), b"au fond");
         fs::create_dir(profond(256)).unwrap();
-        let r = copier(&mut depot, &v, &choix(&[], &[]));
-        assert!(matches!(r, Err(CoffreError::TropProfond(_))), "{r:?}");
+        // Un de trop : lui seul manque.
+        let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
+        assert!(!i.complet && i.octets == 7, "{i:?}");
+        assert!(i.non_copies[0].raison.contains("l'un dans l'autre"));
+        assert_eq!(i.non_copies[0].chemin.len(), "data".len() + 2 * 256);
     });
     fil.unwrap().join().unwrap();
 }
@@ -940,7 +943,7 @@ fn snapshots_of_others_are_listed_but_never_compared() {
     let mut c = Copie::commencer(&mut depot, o).unwrap();
     c.dossier(ouvrir(&v), "data", &choix(&[], &[])).unwrap();
     let autre = c.finir().unwrap();
-    let relus = depot.instantanes().unwrap();
+    let relus = depot.instantanes().unwrap().instantanes;
     assert_eq!(relus.len(), 3);
     assert!(relus.contains(&premier) && relus.contains(&autre));
     // Celui de restic, sans service ni taille.
