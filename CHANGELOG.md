@@ -24,6 +24,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ## [Non publié]
 
+## [0.4.0] - 2026-12-27
+
 ### Ajouté
 
 - **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
@@ -214,7 +216,8 @@ Première version publiée, pour x86_64 et ARM 64 bits, sur une seule machine.
 - **Débogage** : `ruche debug` ouvre des outils à côté d'un service, sans y toucher.
 - **Depuis Kubernetes** : un guide et un inventaire pour recréer ses services.
 
-[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...main
+[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.4.0...main
+[0.4.0]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sicDANGBE/ruche/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sicDANGBE/ruche/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sicDANGBE/ruche/releases/tag/v0.1.0
