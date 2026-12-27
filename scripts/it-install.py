@@ -30,6 +30,8 @@ BIN = "/usr/local/bin/ruche"
 IMG = "/var/lib/ruche.img"
 CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
 PORT, REGISTRE = 8099, 8098
+# Des runners de GitHub tiennent déjà 127.0.0.2:443 : écouter partout y est impossible.
+HTTPS = "--https 127.0.0.1:443"
 UNE_LIGNE = f"cat {{}}/install.sh | RUCHE_URL=http://127.0.0.1:{PORT} sh -s --"
 
 
@@ -187,15 +189,14 @@ def main():
     ligne = UNE_LIGNE.format(dossier)
 
     print("== refus : rien n'est modifié")
-    r = sh(ligne, 1)
-    assert "R0012" not in r, r + sh("ss -tanp; iptables -t nat -S; nft list ruleset", None)
+    r = sh(f"{ligne} {HTTPS}", 1)
     assert "R0004" in r and not os.path.exists(BIN) and not os.path.exists(IMG), r
-    r = sh(f"{ligne} --verifier --allow-unencrypted-disk")
+    r = sh(f"{ligne} {HTTPS} --verifier --allow-unencrypted-disk")
     assert "Rien n'a été modifié" in r and not os.path.exists(BIN), r
 
     print("== installation en une commande")
     debut = time.time()
-    t = terminal(f"{ligne} --taille 2G --miroir essai.local=http://127.0.0.1:{REGISTRE}")
+    t = terminal(f"{ligne} {HTTPS} --taille 2G --miroir essai.local=http://127.0.0.1:{REGISTRE}")
     t.expect("Continuer sur ce disque")
     t.sendline("o")
     parts = []
@@ -262,7 +263,7 @@ def main():
         assert "table inet ruche" not in sh("nft list tables")
 
     print("== réinstallation : mêmes données, mêmes parts")
-    t = terminal(f"{ligne} --allow-unencrypted-disk --miroir essai.local=http://127.0.0.1:{REGISTRE}")
+    t = terminal(f"{ligne} {HTTPS} --allow-unencrypted-disk --miroir essai.local=http://127.0.0.1:{REGISTRE}")
     assert "ruche unlock" in fin(t)
     sh("ruche unlock", 0, "\n".join(parts[1:]))
     attendre("service relancé sur son volume", lambda: pret() and lancements() == 2)
