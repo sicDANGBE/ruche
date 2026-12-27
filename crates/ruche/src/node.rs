@@ -327,6 +327,9 @@ pub async fn start(
             }
             rec.set_stopped(&stopped(&state, &specs));
             rec.tick(&specs, start.elapsed()).await;
+            for e in rec.take_events() {
+                ruche_journal::warn!("{e}");
+            }
             let now = driver.bridges().await;
             let voulu = *port.borrow();
             if now != bridges || voulu != reserve {
