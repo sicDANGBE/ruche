@@ -15,13 +15,13 @@ rencontrées sur dsm01 et le PC. *(proposé)* marque un choix que romeo n'a pas 
 | `ruche doctor` | qu'est-ce qui ne va pas, et que taper pour le réparer ? | 10 s au plus | lit seulement |
 | `ruche monitor` | que se passe-t-il en ce moment ? | en continu | lit seulement |
 | `ruche test reseau` | le trafic passe-t-il vraiment, de bout en bout ? | 30 s environ | envoie du trafic d'essai |
-| `ruche test disque` | le disque rend-il bien ce qu'on lui a confié ? | minutes à heures | lit tout, écrit un fichier d'essai |
+| `ruche test disque` | le disque rend-il bien ce qu'on lui a confié ? | 1 min ; bien plus avec `--complet` | écrit et relit un fichier d'essai |
 
 `ruche status` gagne une ligne quand quelque chose ne va pas : « 2 problèmes : `ruche doctor` ».
 `ruche check` reste le contrôle d'une machine **avant** l'installation.
 
 `doctor` constate, `test` provoque. `doctor` peut donc se lancer n'importe quand, y compris sur un
-disque mourant ; un test complet du disque, non.
+disque mourant ; `ruche test disque`, non.
 
 ## 2. `ruche doctor`
 
@@ -34,7 +34,7 @@ Ruche 0.4.0 sur dsm01, examinée en 3 s
     14 erreurs de lecture du noyau depuis 10:52, la dernière il y a 2 min.
     Conséquences : perso/postgres ne démarre pas (R0602), perso/peertube l'attend.
     À faire, dans cet ordre :
-      1. n'écrivez plus dessus : sudo systemctl stop ruche
+      1. arrêtez tout, services compris (données gardées) : sudo ruche uninstall
       2. copiez les données ailleurs : docs/guide-sante.md#disque-en-panne
 
 ⚠ DISQUE : le câble de sda perd des données en route                      W1602
@@ -55,7 +55,8 @@ Règles :
 - **La cause d'abord.** Un disque en panne fait échouer dix choses. Elles sont listées sous lui,
   pas comme dix problèmes.
 - **Chaque problème finit par quoi faire** : une commande à copier, ou un geste. Un remède qui
-  arrête des services ou risque des données le dit.
+  arrête des services ou risque des données le dit. `systemctl stop ruche` ne
+  suffit pas ici : les conteneurs continueraient d'écrire.
 - **Ce qui n'a pas été vu est dit** (`?`). Jamais « tout va bien » sur un contrôle qui n'a pas pu
   tourner : sans root, disque muet, Ruche arrêté.
 - **Rien n'est réparé d'office** *(proposé)*. Pas de `--reparer` : couper Docker, un pare-feu ou un
