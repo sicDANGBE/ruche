@@ -33,5 +33,7 @@ pub use noeud::{
 pub use placer::{machine, nom_partage};
 pub use rekey::RekeyError;
 pub use server::{ApiContext, EtatReprise, Locked, Refusals, Resolver, Sealer, Validator, serve};
-pub use services::{Journal, Lignes, LogFile, NoOperator, Operator, ServiceView, journal};
+pub use services::{
+    Certificat, Journal, Lignes, LogFile, NoOperator, Operator, ServiceView, journal,
+};
 pub use session::{Live, Net, OpenError, SESSION_MEMORY, SessionSpec, Sessions, Tools};

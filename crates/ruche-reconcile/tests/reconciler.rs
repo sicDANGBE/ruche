@@ -886,6 +886,23 @@ async fn adopted_instance_is_published_on_the_first_pass() {
     r.adopt().await.unwrap();
     r.tick(&specs, s(1)).await;
     assert_eq!(r.endpoints().borrow()["equipe/web"].len(), 1);
+
+    // Retrouvée sans attendre le lancement des autres services.
+    f.log();
+    let mut r = new(&f, &v);
+    r.adopt().await.unwrap();
+    let specs = [svc("neuf", "aa"), svc("web", "aa")];
+    r.retrouver(&specs, s(1)).await;
+    assert_eq!(r.endpoints().borrow()["equipe/web"].len(), 1);
+    assert!(f.log().is_empty(), "rien n'est lancé");
+    r.tick(&specs, s(1)).await;
+    assert_eq!(r.endpoints().borrow()["equipe/web"].len(), 1);
+
+    let mut r = new(&f, &v);
+    r.adopt().await.unwrap();
+    r.set_stopped(&BTreeSet::from([web()]));
+    r.retrouver(&specs, s(1)).await;
+    assert!(r.endpoints().borrow()["equipe/web"].is_empty(), "arrêté");
 }
 
 /// Changer la commande de démarrage remplace l'instance ; déclarer un

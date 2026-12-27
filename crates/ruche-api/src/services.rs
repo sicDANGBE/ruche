@@ -17,7 +17,7 @@ use hyper::body::Frame;
 use hyper::header::HeaderValue;
 use hyper::{Response, StatusCode};
 use ruche_audit::Outcome;
-use ruche_authz::{Identity, Verb};
+use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath, human};
 use ruche_journal::Level;
@@ -27,7 +27,8 @@ use serde_json::{Value, json};
 use crate::audit::unavailable;
 use crate::noeud::EtatRecu;
 use crate::server::{
-    ApiContext, Body, Who, coded, json_body, note, raw_json, record, stored, verb_check,
+    ApiContext, Body, Who, coded, error, json_body, note, platform, raw_json, record, stored,
+    verb_check,
 };
 use crate::session::{Live, OpenError};
 
@@ -70,10 +71,27 @@ impl std::fmt::Debug for Journal {
     }
 }
 
+/// Certificat du nom d'une porte.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Certificat {
+    /// Nom.
+    pub hote: String,
+    /// Fin de validité, en secondes depuis 1970 ; absente sans certificat.
+    pub expire: Option<u64>,
+    /// Pourquoi la dernière demande a échoué.
+    pub erreur: Option<String>,
+    /// Prochaine demande, en secondes depuis 1970.
+    pub prochain_essai: Option<u64>,
+}
+
 /// Ce que le nœud sait des services qu'il fait tourner.
 pub trait Operator: Send + Sync {
     /// État par `namespace/nom` ; `None` si ce serveur ne lance rien.
     fn services(&self) -> Option<BTreeMap<String, ServiceView>>;
+    /// Certificats des portes.
+    fn certificats(&self) -> Vec<Certificat> {
+        vec![]
+    }
     /// Journaux des instances présentes d'un service.
     fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile>;
     /// Journal de la dernière instance retirée d'un service.
@@ -220,6 +238,21 @@ fn machines(p: &Placement, etat: &Store, o: &Object) -> (Option<String>, Option<
     let machine = place.and_then(|p| nom(p.machine?));
     let voulue = || s.node.as_ref().map(ToString::to_string);
     (machine.or_else(voulue), place.and_then(|p| nom(p.quitte?)))
+}
+
+/// `GET /v1/sante` : ce que `ruche doctor` ne peut pas voir de l'extérieur.
+pub(crate) fn health(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+    // Nomme les sites de tous : comme le journal.
+    if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform()) {
+        return error(StatusCode::FORBIDDEN, r, None);
+    }
+    json_body(
+        StatusCode::OK,
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "certificats": ctx.operator.certificats(),
+        }),
+    )
 }
 
 pub(crate) fn key(ns: &NamespacePath, name: &Name) -> ObjectKey {

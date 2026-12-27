@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use pingora_core::apps::HttpServerApp;
 use pingora_core::server::ShutdownWatch;
 use pingora_proxy::HttpProxy;
 use ruche_config::TlsVersion;
@@ -102,7 +103,7 @@ pub struct Porche {
     /// Moteurs HTTP, par `[chiffré][relayé]`.
     moteurs: [[Moteur; 2]; 2],
     pub(crate) tour: AtomicUsize,
-    shutdown: ShutdownWatch,
+    pub(crate) shutdown: ShutdownWatch,
 }
 
 impl fmt::Debug for Porche {
@@ -138,6 +139,13 @@ impl Porche {
             tour: AtomicUsize::new(0),
             shutdown,
         }))
+    }
+
+    /// Ferme les connexions qui n'attendent aucune réponse.
+    pub(crate) async fn au_repos(&self) {
+        for m in self.moteurs.iter().flatten() {
+            m.http_cleanup().await;
+        }
     }
 
     /// Ce que cette machine accepte de l'extérieur ; seule, tout.

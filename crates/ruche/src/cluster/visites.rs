@@ -15,6 +15,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Cluster, VISITE, verrou};
 use crate::alloc::Alloc;
+use crate::edge::ROUTES_WAIT;
 
 /// Visiteurs transmis en même temps. En dessous de ce que le lien accepte
 /// d'une machine : il reste de la place pour les échanges du cluster.
@@ -96,9 +97,10 @@ impl Cluster {
         }
     }
 
-    /// Donne l'entrée où servir les visiteurs que les autres transmettent.
+    /// Donne l'entrée où servir les visiteurs que les autres transmettent, une
+    /// fois les routes connues.
     pub fn accueillir(&self, porche: Arc<Porche>) {
-        let _ = self.porche.set(porche);
+        self.porche.send_replace(Some(porche));
     }
 
     async fn transmettre(&self, machine: u64, tete: Tete) -> Result<Box<dyn Octets>> {
@@ -122,8 +124,13 @@ impl Cluster {
 
     /// Sert un visiteur arrivé par la machine `de`.
     pub(super) async fn visiteur(&self, de: &Machine, tete: &[u8], flux: Flux) {
-        let (Some(porche), Ok(tete)) = (self.porche.get(), serde_json::from_slice::<Tete>(tete))
-        else {
+        let Ok(tete) = serde_json::from_slice::<Tete>(tete) else {
+            return;
+        };
+        // Au démarrage, il patiente comme ceux qui entrent par ici.
+        let mut porche = self.porche.subscribe();
+        let porche = tokio::time::timeout(ROUTES_WAIT, porche.wait_for(Option::is_some)).await;
+        let Some(porche) = porche.ok().and_then(|p| p.ok()?.clone()) else {
             return;
         };
         let visite = Visite {

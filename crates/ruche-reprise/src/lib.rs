@@ -12,6 +12,7 @@
 pub mod essai;
 
 use std::io::{Error, IoSlice, Result};
+use std::net::{SocketAddr as Adresse, TcpListener, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
@@ -27,6 +28,14 @@ use zeroize::Zeroizing;
 
 /// Début du nom des clés dans la réserve.
 pub const CLE: &str = "cle-";
+
+/// Début du nom des ports dans la réserve.
+const TCP: &str = "tcp-";
+const UDP: &str = "udp-";
+
+/// Connexions qui peuvent attendre d'être acceptées ; le noyau plafonne au même
+/// nombre par défaut.
+const FILE: i32 = 4096;
 
 const PAGE: usize = 4096;
 /// Disposition de la page : version, arrêt propre, plantages, dernier, clé.
@@ -282,6 +291,110 @@ impl Reserve {
         }
         out
     }
+
+    /// Ouvre `a` en TCP, ou reprend le port gardé : les visiteurs arrivés
+    /// entre-temps y attendent. Non bloquant.
+    pub fn tcp(&self, a: Adresse) -> Result<TcpListener> {
+        if let Some(l) = self.reprendre(TCP, a, |l: &TcpListener| l.local_addr()) {
+            l.set_nonblocking(true)?;
+            return Ok(l);
+        }
+        let l = TcpListener::bind(a)?;
+        // Les visiteurs d'une relance entière y attendent ; 128 par défaut.
+        rustix::net::listen(&l, FILE)?;
+        l.set_nonblocking(true)?;
+        self.garder(TCP, l.local_addr()?, l.as_fd());
+        Ok(l)
+    }
+
+    /// Comme [`Reserve::tcp`], en UDP.
+    pub fn udp(&self, a: Adresse) -> Result<UdpSocket> {
+        if let Some(s) = self.reprendre(UDP, a, |s: &UdpSocket| s.local_addr()) {
+            s.set_nonblocking(true)?;
+            return Ok(s);
+        }
+        let s = UdpSocket::bind(a)?;
+        s.set_nonblocking(true)?;
+        self.garder(UDP, s.local_addr()?, s.as_fd());
+        Ok(s)
+    }
+
+    /// Rend un port TCP qui ne sert plus. Sans cela systemd le garderait ouvert,
+    /// et les visiteurs attendraient une réponse qui ne viendra pas.
+    pub fn fermer_tcp(&self, a: Adresse) {
+        self.oublier(&nom(TCP, a));
+    }
+
+    /// Comme [`Reserve::fermer_tcp`], en UDP.
+    pub fn fermer_udp(&self, a: Adresse) {
+        self.oublier(&nom(UDP, a));
+    }
+
+    /// Rend les ports reçus au démarrage que personne n'a repris.
+    pub fn fermer_le_reste(&self) {
+        for (nom, _) in self.extraire(|nom| nom.starts_with(TCP) || nom.starts_with(UDP)) {
+            self.oublier(&nom);
+        }
+    }
+
+    fn extraire(&self, voulu: impl Fn(&str) -> bool) -> Vec<(String, OwnedFd)> {
+        let mut recus = self.recus.lock().unwrap_or_else(PoisonError::into_inner);
+        recus.extract_if(.., |(nom, _)| voulu(nom)).collect()
+    }
+
+    fn reprendre<S: From<OwnedFd>>(
+        &self,
+        genre: &str,
+        a: Adresse,
+        adresse: impl Fn(&S) -> Result<Adresse>,
+    ) -> Option<S> {
+        let voulu = nom(genre, a);
+        let mut pris = None;
+        for (_, fd) in self.extraire(|n| n == voulu) {
+            pris = Some(S::from(fd)).filter(|s| adresse(s).is_ok_and(|l| l == a));
+        }
+        if pris.is_none() {
+            // Même port sur une adresse qui recouvre celle-ci : l'ancien
+            // réglage empêcherait d'ouvrir le nouveau.
+            let recouvre = |n: &str| {
+                let Some(reste) = n.strip_prefix(genre) else {
+                    return false;
+                };
+                let Some((ip, port)) = reste.rsplit_once('_') else {
+                    return false;
+                };
+                let partout = |ip: &str| ip == "0.0.0.0" || ip == "[__]";
+                port == a.port().to_string() && (partout(ip) || a.ip().is_unspecified())
+            };
+            let genants = self.extraire(|n| n == voulu || recouvre(n));
+            for (n, fd) in genants {
+                drop(fd);
+                self.oublier(&n);
+                // Le port n'est libre qu'une fois la copie de systemd fermée.
+                let _ = self.attendre();
+            }
+        }
+        pris
+    }
+
+    /// Un port non gardé marche quand même : il se fermera avec Ruche.
+    fn garder(&self, genre: &str, a: Adresse, fd: BorrowedFd<'_>) {
+        if self.possible() {
+            let texte = format!("FDSTORE=1\nFDNAME={}\nFDPOLL=0", nom(genre, a));
+            let _ = self.dire(&texte, Some(fd));
+        }
+    }
+
+    fn oublier(&self, nom: &str) {
+        if self.possible() {
+            let _ = self.dire(&format!("FDSTOREREMOVE=1\nFDNAME={nom}"), None);
+        }
+    }
+}
+
+/// systemd refuse `:` dans un nom.
+fn nom(genre: &str, a: Adresse) -> String {
+    format!("{genre}{}", a.to_string().replace(':', "_"))
 }
 
 #[cfg(test)]
@@ -354,6 +467,91 @@ mod tests {
         let r = Reserve::aucune();
         assert!(!r.possible());
         r.deposer("cle-a", &contenu(1)).unwrap_err();
+    }
+
+    #[test]
+    fn a_port_stays_open_between_two_runs() {
+        use std::io::{Read, Write};
+        let s = Systemd::new();
+        let r = s.reserve();
+        let l = r.tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let a = l.local_addr().unwrap();
+        let u = r.udp(a).unwrap();
+        r.attendre().unwrap();
+        // Ruche meurt ; un visiteur arrive avant le suivant.
+        drop((l, u, r));
+        let mut visiteur = std::net::TcpStream::connect(a).unwrap();
+        visiteur.write_all(b"?").unwrap();
+        let q = UdpSocket::bind("127.0.0.1:0").unwrap();
+        q.send_to(b"!", a).unwrap();
+        let r = s.reserve();
+        let l = r.tcp(a).unwrap();
+        l.set_nonblocking(false).unwrap();
+        let mut b = [0; 1];
+        l.accept().unwrap().0.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"?");
+        assert_eq!(r.udp(a).unwrap().recv(&mut b).unwrap(), 1);
+        r.fermer_le_reste();
+        r.attendre().unwrap();
+        assert_eq!(s.noms().len(), 2, "repris, pas redéposés");
+        r.fermer_tcp(a);
+        r.fermer_udp(a);
+        r.attendre().unwrap();
+        drop(l);
+        assert!(s.noms().is_empty());
+        std::net::TcpStream::connect(a).unwrap_err();
+    }
+
+    #[test]
+    fn a_port_nobody_wants_is_closed() {
+        let s = Systemd::new();
+        let r = s.reserve();
+        let l = r.tcp("0.0.0.0:0".parse().unwrap()).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let k = r.tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let autre = k.local_addr().unwrap();
+        r.deposer("cle-a", &contenu(1)).unwrap();
+        drop((l, k, r));
+        let r = s.reserve();
+        // L'adresse a changé : l'ancienne ne bloque pas la nouvelle.
+        let a = Adresse::from(([127, 0, 0, 1], port));
+        let l = r.tcp(a).unwrap();
+        assert_eq!(l.local_addr().unwrap(), a);
+        std::net::TcpStream::connect(autre).unwrap();
+        r.fermer_le_reste();
+        r.attendre().unwrap();
+        std::net::TcpStream::connect(autre).unwrap_err();
+        assert_eq!(s.noms(), ["cle-a".to_owned(), nom(TCP, a)]);
+    }
+
+    /// Plus que la file par défaut (128), arrivés pendant la relance.
+    #[test]
+    fn a_crowd_waits_for_the_next_run() {
+        let s = Systemd::new();
+        let r = s.reserve();
+        let a = r.tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let a = a.local_addr().unwrap();
+        r.attendre().unwrap();
+        drop(r);
+        let delai = Duration::from_millis(500);
+        let foule: Vec<_> = (0..400)
+            .map(|_| std::net::TcpStream::connect_timeout(&a, delai).unwrap())
+            .collect();
+        let l = s.reserve().tcp(a).unwrap();
+        l.set_nonblocking(false).unwrap();
+        for _ in &foule {
+            l.accept().unwrap();
+        }
+    }
+
+    #[test]
+    fn ports_open_without_systemd() {
+        let r = Reserve::aucune();
+        let a = "127.0.0.1:0".parse().unwrap();
+        let l = r.tcp(a).unwrap();
+        r.tcp(l.local_addr().unwrap()).unwrap_err();
+        r.udp(a).unwrap();
+        r.fermer_le_reste();
     }
 
     #[test]

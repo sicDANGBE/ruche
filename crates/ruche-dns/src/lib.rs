@@ -21,6 +21,7 @@ use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::{RData, Record, RecordType};
 use ruche_config::{Kind, Object, ServiceSpec};
 use ruche_core::NamespacePath;
+use ruche_reprise::Reserve;
 use ruche_state::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -199,11 +200,13 @@ impl DnsServer {
         addr: SocketAddr,
         zone: watch::Receiver<Arc<Zone>>,
         upstream: SocketAddr,
+        reserve: &Reserve,
     ) -> Result<Self, DnsError> {
         let err = |source| DnsError { addr, source };
-        let udp = UdpSocket::bind(addr).await.map_err(err)?;
+        let udp = UdpSocket::from_std(reserve.udp(addr).map_err(err)?).map_err(err)?;
         let local = udp.local_addr().map_err(err)?;
-        let tcp = TcpListener::bind(local).await.map_err(|source| DnsError {
+        let tcp = reserve.tcp(local).and_then(TcpListener::from_std);
+        let tcp = tcp.map_err(|source| DnsError {
             addr: local,
             source,
         })?;
@@ -229,7 +232,7 @@ impl DnsServer {
             upstream,
         } = self;
         let tcp_zone = zone.clone();
-        tokio::spawn(async move {
+        let par_tcp = async move {
             loop {
                 let Ok((mut stream, _)) = tcp.accept().await else {
                     continue;
@@ -256,28 +259,32 @@ impl DnsServer {
                     }
                 });
             }
-        });
-        let mut buf = vec![0u8; 4096];
-        loop {
-            let Ok((n, from)) = udp.recv_from(&mut buf).await else {
-                continue;
-            };
-            let q = buf[..n].to_vec();
-            let z = zone.borrow().clone();
-            match answer(&z, &q) {
-                Reply::Local(r) => {
-                    let _ = udp.send_to(&r, from).await;
+        };
+        let par_udp = async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, from)) = udp.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let q = buf[..n].to_vec();
+                let z = zone.borrow().clone();
+                match answer(&z, &q) {
+                    Reply::Local(r) => {
+                        let _ = udp.send_to(&r, from).await;
+                    }
+                    Reply::Forward => {
+                        let udp = udp.clone();
+                        tokio::spawn(async move {
+                            if let Some(r) = forward(upstream, &q).await {
+                                let _ = udp.send_to(&r, from).await;
+                            }
+                        });
+                    }
+                    Reply::Drop => {}
                 }
-                Reply::Forward => {
-                    let udp = udp.clone();
-                    tokio::spawn(async move {
-                        if let Some(r) = forward(upstream, &q).await {
-                            let _ = udp.send_to(&r, from).await;
-                        }
-                    });
-                }
-                Reply::Drop => {}
             }
-        }
+        };
+        // Une seule tâche : l'abandonner ferme les deux.
+        tokio::join!(par_tcp, par_udp);
     }
 }

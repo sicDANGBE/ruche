@@ -90,7 +90,7 @@ pub struct Keyring {
     /// Certificats et compte obtenus sans clé maître : une machine
     /// déverrouillée doit encore les ranger dans l'état.
     confies: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>>,
-    reserve: Reserve,
+    reserve: Arc<Reserve>,
     /// Vide si la clé en service ne survivrait pas à un plantage.
     depot: Mutex<Option<Depot>>,
 }
@@ -129,7 +129,7 @@ async fn forget_old_master(state: &StateNode, key: &MasterKey, check: &Path) -> 
 
 impl Keyring {
     /// Trousseau verrouillé ; `check` est le chemin du témoin.
-    pub fn new(state: Arc<StateNode>, check: PathBuf, reserve: Reserve) -> Arc<Self> {
+    pub fn new(state: Arc<StateNode>, check: PathBuf, reserve: Arc<Reserve>) -> Arc<Self> {
         Arc::new(Keyring {
             check,
             masters: RwLock::default(),
@@ -774,7 +774,7 @@ mod tests {
             check.save(&path).unwrap();
             let shares: Vec<String> = shares.iter().map(Share::to_text).collect();
             let systemd = Systemd::new();
-            let ring = Keyring::new(state.clone(), path, systemd.reserve());
+            let ring = Keyring::new(state.clone(), path, systemd.reserve().into());
             ring.unlock(&shares[..2]).unwrap();
             Env {
                 dir,
@@ -791,7 +791,11 @@ mod tests {
         }
 
         fn with(&self, r: Reserve) -> Arc<Keyring> {
-            Keyring::new(self.state.clone(), self.dir.path().join("master.check"), r)
+            Keyring::new(
+                self.state.clone(),
+                self.dir.path().join("master.check"),
+                r.into(),
+            )
         }
 
         /// Ruche relancé par systemd.

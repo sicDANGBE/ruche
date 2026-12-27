@@ -14,6 +14,7 @@ use ruche_dns::caa::{Verdict, ligne, verifier};
 use ruche_proxy::acme::{AcmeConfig, CertStorage, CertStore, Outcome};
 use ruche_proxy::egress::{EGRESS_PORT, Egress};
 use ruche_proxy::{IngressConfig, Porche, RouteTable};
+use ruche_reprise::Reserve;
 use ruche_state::{Command, Placement, StateNode, Store};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -23,6 +24,8 @@ use crate::cluster::Cluster;
 use crate::keyring::{Keyring, PlatformVault};
 use crate::remise::{self, PROXY};
 
+/// Attente des routes au démarrage, au plus.
+pub(crate) const ROUTES_WAIT: Duration = Duration::from_secs(10);
 /// Rythme de la boucle ACME (aucune requête réseau tant que tout est frais).
 const ACME_TICK: Duration = Duration::from_secs(10);
 /// Temps laissé aux autres machines pour connaître une nouvelle porte.
@@ -59,14 +62,12 @@ struct StateCerts {
 }
 
 impl StateCerts {
-    fn new(
-        state: Arc<StateNode>,
-        keyring: Arc<Keyring>,
-    ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
+    fn new(state: Arc<StateNode>, keyring: Arc<Keyring>) -> Arc<Self> {
         let (tx, mut rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
         let pending: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
         let (st, p) = (state.clone(), pending.clone());
-        let writer = tokio::spawn(async move {
+        // Finit de lui-même, une fois le dernier certificat enregistré.
+        tokio::spawn(async move {
             while let Some((key, value)) = rx.recv().await {
                 let r = st
                     .write(Command::PutBlob {
@@ -85,15 +86,12 @@ impl StateCerts {
                 }
             }
         });
-        (
-            Arc::new(Self {
-                state,
-                keyring,
-                pending,
-                tx,
-            }),
-            writer,
-        )
+        Arc::new(Self {
+            state,
+            keyring,
+            pending,
+            tx,
+        })
     }
 }
 
@@ -169,9 +167,48 @@ fn acme_config(o: &EdgeOptions) -> Result<AcmeConfig, String> {
     })
 }
 
+/// Demandes refusées, par nom : pourquoi, et quand la prochaine part.
+type Refus = Arc<Mutex<BTreeMap<String, (String, SystemTime)>>>;
+
+/// Ce que l'on sait du certificat de chaque porte.
+#[derive(Debug, Clone)]
+pub struct Certificats {
+    certs: Arc<CertStore>,
+    refus: Refus,
+    state: Arc<StateNode>,
+}
+
+impl Certificats {
+    /// Ceux des services en marche.
+    pub fn lister(&self) -> Vec<ruche_api::Certificat> {
+        let secondes = |t: SystemTime| {
+            let d = t.duration_since(SystemTime::UNIX_EPOCH);
+            d.map_or(0, |d| d.as_secs())
+        };
+        let noms = {
+            let etat = self.state.read();
+            hosts(&etat, &self.state.placement(&etat))
+        };
+        let refus = self.refus.lock().unwrap_or_else(|e| e.into_inner());
+        let actifs = noms.into_iter().filter(|(_, marche)| *marche);
+        actifs
+            .map(|(hote, _)| {
+                let r = refus.get(&hote);
+                ruche_api::Certificat {
+                    expire: self.certs.not_after(&hote).map(secondes),
+                    erreur: r.map(|(e, _)| e.clone()),
+                    prochain_essai: r.map(|(_, t)| secondes(*t)),
+                    hote,
+                }
+            })
+            .collect()
+    }
+}
+
 /// Obtient et renouvelle les certificats des portes, une fois Ruche déverrouillé.
 async fn acme_loop(
     certs: Arc<CertStore>,
+    refus: Refus,
     cfg: AcmeConfig,
     state: Arc<StateNode>,
     keyring: Arc<Keyring>,
@@ -225,7 +262,14 @@ async fn acme_loop(
             if retry.get(&host).is_some_and(|(at, _)| Instant::now() < *at) {
                 continue;
             }
-            match certs.ensure_cert(&host, &cfg, SystemTime::now()).await {
+            let r = certs.ensure_cert(&host, &cfg, SystemTime::now()).await;
+            if r.is_ok() {
+                refus
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&host);
+            }
+            match r {
                 Ok(Outcome::Fresh) => {
                     retry.remove(&host);
                 }
@@ -241,6 +285,13 @@ async fn acme_loop(
                         "certificat pour {host} : error[{}]: {e} (nouvel essai dans {} s)",
                         e.code(),
                         wait.as_secs()
+                    );
+                    refus.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        host.clone(),
+                        (
+                            format!("error[{}]: {e}", e.code()),
+                            SystemTime::now() + wait,
+                        ),
                     );
                     retry.insert(host, (Instant::now() + wait, wait));
                 }
@@ -326,11 +377,42 @@ async fn caa_loop(
 pub struct Edge {
     /// Table de routage publiée (mise à jour par la boucle du nœud).
     pub table: watch::Sender<Arc<RouteTable>>,
+    /// Certificats des portes.
+    pub certificats: Certificats,
     egress: Arc<Egress>,
-    egress_listeners: BTreeMap<NamespacePath, tokio::task::JoinHandle<()>>,
+    egress_listeners: BTreeMap<NamespacePath, (SocketAddr, tokio::task::JoinHandle<()>)>,
     egress_failed: BTreeMap<NamespacePath, String>,
-    _shutdown: watch::Sender<bool>,
-    _tasks: Vec<tokio::task::JoinHandle<()>>,
+    reserve: Arc<Reserve>,
+    ouverte: watch::Sender<bool>,
+    entree: Option<Entree>,
+    boucles: [tokio::task::JoinHandle<()>; 2],
+}
+
+/// De quoi arrêter l'entrée sans couper une réponse en cours.
+#[derive(Debug)]
+pub struct Entree {
+    shutdown: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Entree {
+    /// N'accepte plus de visiteurs et laisse finir les réponses, une seconde au
+    /// plus. Les suivants patientent dans le port, que systemd garde.
+    pub async fn arreter(self) {
+        self.shutdown.send_replace(true);
+        let _ = self.task.await;
+    }
+}
+
+impl Drop for Edge {
+    fn drop(&mut self) {
+        for t in &self.boucles {
+            t.abort();
+        }
+        for (_, t) in self.egress_listeners.values() {
+            t.abort();
+        }
+    }
 }
 
 impl Edge {
@@ -340,9 +422,10 @@ impl Edge {
         state: Arc<StateNode>,
         keyring: Arc<Keyring>,
         cluster: &Cluster,
+        reserve: Arc<Reserve>,
     ) -> Result<Self, String> {
         let cfg = acme_config(o)?;
-        let (storage, writer) = StateCerts::new(state.clone(), keyring.clone());
+        let storage = StateCerts::new(state.clone(), keyring.clone());
         let certs = CertStore::new(storage, Arc::new(PlatformVault(keyring.clone())));
         let (table, rx) = watch::channel(Arc::new(RouteTable::default()));
         let (shutdown, srx) = watch::channel(false);
@@ -353,48 +436,90 @@ impl Edge {
         };
         let porche = Porche::new(rx, certs.clone(), Some(cluster.relais()), srx.clone())
             .map_err(|e| format!("error[R0706]: entrée : {e}"))?;
-        cluster.accueillir(porche.clone());
-        let (entree, noeuds) = (porche.clone(), cluster.entree());
+        let (entree, noeuds, ports) = (porche.clone(), cluster.entree(), reserve.clone());
+        let (ouverte, mut ouvrir) = watch::channel(false);
+        let voisines = cluster.faible();
         let ingress_task = tokio::spawn(async move {
-            if let Err(e) = ruche_proxy::ouvrir(ingress, entree, noeuds, srx).await {
+            // Accueillis avant que les routes soient connues, les visiteurs
+            // recevraient une erreur : ils patientent dans le port.
+            let _ = tokio::time::timeout(ROUTES_WAIT, ouvrir.wait_for(|o| *o)).await;
+            if let Some(c) = voisines.upgrade() {
+                c.accueillir(entree.clone());
+            }
+            if let Err(e) = ruche_proxy::ouvrir(ingress, entree, noeuds, srx, ports).await {
                 ruche_journal::error!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
             }
         });
+        let certificats = Certificats {
+            certs: certs.clone(),
+            refus: Refus::default(),
+            state: state.clone(),
+        };
+        let refus = certificats.refus.clone();
         let caa = tokio::spawn(caa_loop(
             certs.clone(),
             cfg.directory_url.clone(),
             state.clone(),
             cluster.faible(),
         ));
-        let acme = tokio::spawn(acme_loop(certs, cfg, state, keyring));
+        let acme = tokio::spawn(acme_loop(certs, refus, cfg, state, keyring));
         Ok(Self {
             table,
+            certificats,
             egress: Egress::par(porche),
             egress_listeners: BTreeMap::new(),
             egress_failed: BTreeMap::new(),
-            _shutdown: shutdown,
-            _tasks: vec![ingress_task, acme, caa, writer],
+            reserve,
+            ouverte,
+            entree: Some(Entree {
+                shutdown,
+                task: ingress_task,
+            }),
+            boucles: [acme, caa],
         })
     }
 
-    /// Ouvre le proxy de sortie sur la passerelle des nouveaux projets.
+    /// Les routes sont connues : les visiteurs peuvent entrer.
+    pub fn ouvrir(&self) {
+        self.ouverte.send_replace(true);
+    }
+
+    /// L'entrée, à arrêter avant le reste.
+    pub fn entree(&mut self) -> Option<Entree> {
+        self.entree.take()
+    }
+
+    /// Ouvre le proxy de sortie sur la passerelle des nouveaux projets, et le
+    /// ferme pour ceux qui n'existent plus.
     pub async fn sync_egress(&mut self, projects: &[(NamespacePath, std::net::Ipv4Addr)]) {
+        self.egress_listeners.retain(|ns, (addr, task)| {
+            let garde = projects.iter().any(|(n, gw)| n == ns && *gw == addr.ip());
+            if !garde {
+                task.abort();
+                self.reserve.fermer_tcp(*addr);
+            }
+            garde
+        });
         for (ns, gw) in projects {
             if self.egress_listeners.contains_key(ns) {
                 continue;
             }
             let addr = SocketAddr::from((*gw, EGRESS_PORT));
-            match tokio::net::TcpListener::bind(addr).await {
+            let l = self.reserve.tcp(addr);
+            match l.and_then(tokio::net::TcpListener::from_std) {
                 Ok(l) => {
                     self.egress_failed.remove(ns);
                     let e = self.egress.clone();
                     self.egress_listeners.insert(
                         ns.clone(),
-                        tokio::spawn(async move {
-                            if let Err(err) = e.serve(l).await {
-                                ruche_journal::error!("sortie {addr} : {err}");
-                            }
-                        }),
+                        (
+                            addr,
+                            tokio::spawn(async move {
+                                if let Err(err) = e.serve(l).await {
+                                    ruche_journal::error!("sortie {addr} : {err}");
+                                }
+                            }),
+                        ),
                     );
                 }
                 Err(e) => {

@@ -257,9 +257,9 @@ Mettre à jour vers la 0.4.1, une machine à la fois :
 
   1. ionos  témoin  aucun effet sur les services
   2. pc     second  ses services continuent
-            sites coupés environ 3 s, puis `ruche unlock`
+            les visiteurs attendent quelques secondes
   3. dsm01  maître  pc devient maître, puis dsm01 le redevient seul
-            sites coupés environ 3 s, puis `ruche unlock`
+            les visiteurs attendent quelques secondes
 ```
 
 Ruche ne lance rien sur les autres machines : lancez

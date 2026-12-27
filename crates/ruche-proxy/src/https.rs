@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::EntreeNoeuds;
-use crate::accueil::accepter;
+use crate::accueil::{EnCours, accepter, arret};
 use crate::certs::CertSource;
 use crate::patience;
 use crate::porche::{Annonce, HANDSHAKE_TIMEOUT, HTTP, Origine, Porche, Relais, Tete, Visite};
@@ -223,7 +223,8 @@ pub(crate) async fn serve_stream(
 
 /// Écoute HTTPS d'une machine seule. La configuration TLS est reconstruite
 /// quand le socle change ; les connexions en cours ne sont jamais coupées par
-/// un changement de table.
+/// un changement de table. À l'arrêt, n'accepte plus personne et laisse finir
+/// les réponses en cours.
 pub async fn serve_https(
     listener: TcpListener,
     table: watch::Receiver<Arc<RouteTable>>,
@@ -241,11 +242,18 @@ pub(crate) async fn ecouter_https(
     porche: Arc<Porche>,
     noeuds: watch::Receiver<Option<EntreeNoeuds>>,
 ) {
+    let en_cours = EnCours::new();
+    let mut fin = porche.shutdown.clone();
     loop {
-        let (mut tcp, de) = accepter(&listener).await;
+        let (mut tcp, de) = tokio::select! {
+            c = accepter(&listener) => c,
+            () = arret(&mut fin) => break,
+        };
         let porche = porche.clone();
         let noeuds = noeuds.borrow().clone();
+        let vivante = en_cours.une();
         tokio::spawn(async move {
+            let _vivante = vivante;
             let _ = tcp.set_nodelay(true);
             let Some(visite) = directe(&porche, &mut tcp, de).await else {
                 return;
@@ -263,6 +271,8 @@ pub(crate) async fn ecouter_https(
             }
         });
     }
+    drop(listener);
+    en_cours.finir(porche.au_repos()).await;
 }
 
 /// La visite d'une connexion venue de `de` ; `None` : un répartiteur n'a pas
@@ -310,13 +320,21 @@ async fn accueillir(
 
 /// Écoute HTTP en clair (port 80) : redirection ou clair selon la porte.
 pub(crate) async fn ecouter_http(listener: TcpListener, porche: Arc<Porche>) {
+    let en_cours = EnCours::new();
+    let mut fin = porche.shutdown.clone();
     loop {
-        let (mut tcp, de) = accepter(&listener).await;
-        let porche = porche.clone();
+        let (mut tcp, de) = tokio::select! {
+            c = accepter(&listener) => c,
+            () = arret(&mut fin) => break,
+        };
+        let (porche, vivante) = (porche.clone(), en_cours.une());
         tokio::spawn(async move {
+            let _vivante = vivante;
             if let Some(visite) = directe(&porche, &mut tcp, de).await {
                 porche.recevoir(HTTP, tcp, visite).await;
             }
         });
     }
+    drop(listener);
+    en_cours.finir(porche.au_repos()).await;
 }

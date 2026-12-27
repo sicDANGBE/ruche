@@ -188,7 +188,7 @@ pub struct Cluster {
     /// Ce que chaque témoin peut encore déposer.
     depots: Mutex<BTreeMap<u64, remise::Credit>>,
     /// Entrée des visiteurs que les autres machines transmettent.
-    porche: OnceLock<Arc<Porche>>,
+    porche: watch::Sender<Option<Arc<Porche>>>,
     /// Places des visiteurs transmis aux autres.
     visiteurs: Arc<tokio::sync::Semaphore>,
     /// Dernier état connu de chaque autre machine.
@@ -279,7 +279,7 @@ impl Cluster {
             depots: Mutex::default(),
             releves: Mutex::default(),
             caa: Mutex::default(),
-            porche: OnceLock::new(),
+            porche: watch::Sender::new(None),
             visiteurs: Arc::new(tokio::sync::Semaphore::new(visites::VISITEURS)),
             a_copier: Mutex::default(),
             tour: tokio::sync::Mutex::default(),

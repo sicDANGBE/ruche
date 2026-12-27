@@ -123,7 +123,7 @@ pub struct ServerOptions {
     /// Proxy et ACME.
     pub edge: crate::edge::EdgeOptions,
     /// Ce que systemd a gardé du Ruche précédent.
-    pub reserve: ruche_reprise::Reserve,
+    pub reserve: Arc<ruche_reprise::Reserve>,
 }
 
 /// Groupe Unix dont les membres peuvent joindre l'API.
@@ -211,7 +211,7 @@ async fn reprendre(keyring: &Keyring, trail: &FileTrail) {
     }
 }
 
-async fn run(mut o: ServerOptions) -> Result<(), String> {
+async fn run(o: ServerOptions) -> Result<(), String> {
     // Un vidage mémoire écrirait la clé maître sur le disque.
     if let Err(e) = set_dumpable_behavior(DumpableBehavior::NotDumpable) {
         ruche_journal::warn!("vidages mémoire non interdits : {e}");
@@ -254,13 +254,13 @@ async fn run(mut o: ServerOptions) -> Result<(), String> {
     let local = Arc::new(Local::ouvrir(&o.data, &state.read()).map_err(|e| e.to_string())?);
     let trail = FileTrail::open(&o.data.join("audit.log"), state.clone(), local.clone()).await?;
     let rattrapage = trail.clone();
-    tokio::spawn(async move {
+    let rattrapage = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             rattrapage.rattraper().await;
         }
     });
-    let keyring = Keyring::new(state.clone(), check, std::mem::take(&mut o.reserve));
+    let keyring = Keyring::new(state.clone(), check, o.reserve.clone());
     reprendre(&keyring, &trail).await;
 
     let images = NodeImages::open(
@@ -297,7 +297,14 @@ async fn run(mut o: ServerOptions) -> Result<(), String> {
             .await?,
         );
     } else if let Ok(amonts) = std::env::var(crate::node::AMONTS) {
-        let essai = crate::node::entree_seule(&o.edge, &amonts, &state, &keyring, &cluster)?;
+        let essai = crate::node::entree_seule(
+            &o.edge,
+            &amonts,
+            &state,
+            &keyring,
+            &cluster,
+            o.reserve.clone(),
+        )?;
         machines = Some(tokio::spawn(essai));
     } else {
         machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
@@ -348,7 +355,7 @@ async fn run(mut o: ServerOptions) -> Result<(), String> {
         },
         validate: Arc::new(crate::routes::check),
     };
-    let api = tokio::spawn(serve(listener, ctx));
+    let mut api = tokio::spawn(serve(listener, ctx));
     ruche_journal::info!("prêt (API sur {})", o.socket.display());
     if ruche_api::Sealer::is_locked(&*keyring) {
         ruche_journal::warn!(
@@ -361,24 +368,29 @@ async fn run(mut o: ServerOptions) -> Result<(), String> {
     tokio::select! {
         _ = term.recv() => {},
         _ = int.recv() => {},
-        r = api => return Err(format!("l'API s'est arrêtée : {r:?}")),
+        r = &mut api => return Err(format!("l'API s'est arrêtée : {r:?}")),
     }
     ruche_journal::info!("arrêt (les conteneurs continuent de tourner)");
     keyring.cloturer();
     cluster.passer_la_main().await;
-    cluster.arreter();
     if let Some(m) = machines {
         m.abort();
     }
     if let Some(s) = subsystems {
         s.stop().await;
     }
+    // Après l'entrée : des visiteurs y passent d'une machine à l'autre.
+    cluster.arreter();
+    api.abort();
+    rattrapage.abort();
     let _ = std::fs::remove_file(&o.socket);
-    trail.checkpoint().await;
+    // Dans un cluster qui ne répond plus, la copie locale suffit.
+    let _ = tokio::time::timeout(Duration::from_secs(1), trail.checkpoint()).await;
     drop((keyring, trail, cluster));
-    // Laisse les tâches relâcher l'état, puis le ferme proprement.
+    // Laisse les tâches relâcher l'état, puis le ferme proprement. Une commande
+    // encore ouverte peut le retenir : les visiteurs, eux, attendent déjà.
     let mut state = state;
-    for _ in 0..200 {
+    for _ in 0..30 {
         match Arc::try_unwrap(state) {
             Ok(s) => {
                 s.shutdown().await;

@@ -72,6 +72,10 @@
 
 - [x] `kill -9` et douze plantages de suite : déverrouillé, même conteneur, audit et `status` à jour ; mise à jour sans parts ; `stop` puis `start` : verrouillé ; vidage activé : aucun fichier ; aucun descripteur étranger dans un conteneur lancé après une reprise ; binaire sans `__reprise` : ne démarre pas.
 
-## Étape 2 : les ports (PR suivante)
+## Étape 2 : les ports
 
-Reprise de 443, 80, ports dédiés, DNS et sortie des projets par `Reserve` ; accueil des visiteurs après la première table de routes ; arrêt sans délai fixe de 2 s (`daemon.rs`, fermeture de l'état). Tâches détaillées au début de cette étape, sur le code de la première.
+- [x] `ruche-reprise` : `Reserve::{tcp,udp,fermer_tcp,fermer_udp,fermer_le_reste}`. Un port repris est vérifié par son adresse ; une adresse qui recouvre l'ancienne la remplace. Essais : visiteur arrivé entre deux Ruche, port que plus personne ne veut, sans systemd.
+- [x] Entrée, ports dédiés, DNS et sortie des projets ouverts par la réserve ; rendus quand la porte ou le projet disparaît (sinon systemd les garde ouverts dans le vide).
+- [x] `Reconciler::retrouver` : au premier passage, publie ce qui tourne déjà sans rien lancer ni tirer d'image. L'entrée n'accueille qu'ensuite, ou après 10 s.
+- [x] Arrêt : l'entrée n'accepte plus, laisse 0,3 s aux visiteurs qui viennent d'arriver et 1 s aux réponses. Les 2 s fixes venaient de tâches jamais arrêtées (API, certificats), qui retenaient l'état.
+- [x] `scripts/it-install.py` : visites continues pendant une relance (aucune ratée) puis un plantage (au plus celles en cours).

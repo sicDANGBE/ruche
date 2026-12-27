@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use ruche_reprise::Reserve;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
@@ -26,15 +27,17 @@ pub struct TlsPorts {
     bind: IpAddr,
     porche: Arc<Porche>,
     tasks: BTreeMap<u16, JoinHandle<()>>,
+    reserve: Arc<Reserve>,
 }
 
 impl TlsPorts {
     /// Gestionnaire vide ; `bind` : adresse d'écoute (celle de la VM).
-    pub fn new(bind: IpAddr, porche: Arc<Porche>) -> Self {
+    pub fn new(bind: IpAddr, porche: Arc<Porche>, reserve: Arc<Reserve>) -> Self {
         TlsPorts {
             bind,
             porche,
             tasks: BTreeMap::new(),
+            reserve,
         }
     }
 
@@ -53,6 +56,7 @@ impl TlsPorts {
             let keep = wanted.contains(port) && !task.is_finished();
             if !keep {
                 task.abort();
+                self.reserve.fermer_tcp((self.bind, *port).into());
             }
             keep
         });
@@ -61,7 +65,8 @@ impl TlsPorts {
             if self.tasks.contains_key(&port) {
                 continue;
             }
-            match TcpListener::bind((self.bind, port)).await {
+            let l = self.reserve.tcp((self.bind, port).into());
+            match l.and_then(TcpListener::from_std) {
                 Ok(l) => {
                     let task = tokio::spawn(serve_port(l, port, self.porche.clone()));
                     self.tasks.insert(port, task);

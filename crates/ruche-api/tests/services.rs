@@ -265,6 +265,18 @@ async fn stop_lasts_until_start() {
     }
 }
 
+/// `ruche doctor` y lit les noms des sites : réservé à la plateforme.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_is_for_the_platform_admin() {
+    let env = start(admin(), false).await;
+    let (s, b) = get(&ApiClient::new(&env.socket), "/v1/sante").await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!((s, &v["certificats"]), (200, &serde_json::json!([])));
+    assert!(v["version"].is_string());
+    let m = ApiClient::new(&env.as_identity(member("a")).await);
+    assert_eq!(get(&m, "/v1/sante").await.0, 403);
+}
+
 /// Chaque service tient dans sa limite, mais pas tous ensemble dans la machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn more_memory_promised_than_the_machine_has_is_said() {
