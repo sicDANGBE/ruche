@@ -10,6 +10,7 @@ use clap_complete::CompletionCandidate;
 use clap_complete::env::{CompleteEnv, EnvCompleter, Fish, Zsh};
 use ruche_api::{ApiClient, ClientError};
 use ruche_config::Kind;
+use ruche_config::schema::{Field, Found, NOTIONS, RESOURCES, find};
 use serde_json::Value;
 
 use crate::{DEFAULT_SOCKET, fail};
@@ -262,6 +263,36 @@ fn target(words: &[String]) -> Kind {
 
 pub(crate) fn objects() -> Vec<CompletionCandidate> {
     names_of(target(&words()))
+}
+
+/// Types et notions, puis les champs de ce qui est tapé avant le dernier point.
+pub(crate) fn explained() -> Vec<CompletionCandidate> {
+    let words = words();
+    let typed = words.last().map(String::as_str).unwrap_or_default();
+    let offer =
+        |name: String, help: &'static str| CompletionCandidate::new(name).help(Some(help.into()));
+    let Some((path, _)) = typed.rsplit_once('.') else {
+        let kinds = RESOURCES.iter().map(|r| (r.kind.as_str(), r.summary));
+        let notions = NOTIONS.iter().map(|n| (n.name, n.summary));
+        let all = kinds.chain(notions);
+        return all.map(|(n, s)| offer(n.to_owned(), s)).collect();
+    };
+    let fields: Vec<&Field> = match find(path) {
+        Ok(Found::Resource(r)) => r.all_fields().collect(),
+        Ok(Found::Field(_, chain)) => {
+            let inner = chain.last().map_or(&[][..], |f| f.fields);
+            match inner {
+                // Un nom au choix peut être sauté.
+                [free] if free.is_free() => free.fields.iter().collect(),
+                _ => inner.iter().collect(),
+            }
+        }
+        _ => vec![],
+    };
+    fields
+        .iter()
+        .map(|f| offer(format!("{path}.{}", f.name), f.ty.label()))
+        .collect()
 }
 
 /// Namespaces de l'objet déjà nommé, sinon tous.
