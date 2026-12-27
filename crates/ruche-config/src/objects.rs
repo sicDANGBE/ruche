@@ -394,6 +394,14 @@ pub enum Listen {
     },
 }
 
+impl Listen {
+    /// Nom d'hôte.
+    pub fn host(&self) -> &str {
+        let (Listen::Https { host, .. } | Listen::Tls { host, .. }) = self;
+        host
+    }
+}
+
 /// Cible d'une porte.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

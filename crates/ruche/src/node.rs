@@ -16,6 +16,7 @@ use ruche_reconcile::{Fencer, Reconciler};
 use ruche_state::{Local, StateNode, VolumeKey};
 use tokio::sync::watch;
 
+use crate::cluster::Cluster;
 use crate::daemon::ServerOptions;
 use crate::debug::NodeDebugger;
 use crate::driver::{Paths, RuntimeDriver};
@@ -335,6 +336,46 @@ fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath,
         .collect()
 }
 
+/// Dans les essais, sans conteneurs : où répond chaque service, sous la forme
+/// `namespace/service=adresse`, séparés par des virgules. Le port est celui de
+/// la porte.
+pub const AMONTS: &str = "RUCHE_TEST_AMONTS";
+
+/// L'entrée et les certificats, vers des services lancés à la main.
+pub fn entree_seule(
+    o: &crate::edge::EdgeOptions,
+    amonts: &str,
+    state: &Arc<StateNode>,
+    keyring: &Arc<Keyring>,
+    cluster: &Cluster,
+) -> Result<impl Future<Output = ()> + Send + use<>, String> {
+    let edge = Arc::new(Edge::start(o, state.clone(), keyring.clone(), cluster)?);
+    let ici: BTreeMap<String, Vec<String>> = amonts
+        .split(',')
+        .filter_map(|a| a.split_once('='))
+        .map(|(nom, a)| (nom.to_owned(), vec![a.to_owned()]))
+        .collect();
+    let state = state.clone();
+    Ok(async move {
+        let mut ports = ruche_net::PortRange::default();
+        let live = crate::routes::Live {
+            endpoints: &ici,
+            addr: &|a| a.parse().ok(),
+            subnets: &[],
+            twins: &[],
+        };
+        loop {
+            let table = {
+                let etat = state.read();
+                let place = state.placement(&etat);
+                Arc::new(crate::routes::table(&etat, &place, &live, &mut ports).0)
+            };
+            edge.table.send_replace(table);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+}
+
 /// Démarre les sous-systèmes du nœud.
 pub async fn start(
     o: &ServerOptions,
@@ -342,9 +383,9 @@ pub async fn start(
     local: Arc<Local>,
     keyring: Arc<Keyring>,
     images: NodeImages,
-    noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
-    port: watch::Receiver<Option<u16>>,
+    cluster: &Cluster,
 ) -> Result<Node, String> {
+    let port = cluster.port();
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
         o.cgroup.clone(),
@@ -373,7 +414,7 @@ pub async fn start(
     }
     let endpoints = rec.endpoints();
     let upstream = upstream_dns();
-    let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge, noeuds)?;
+    let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge, cluster)?;
     let debugger = NodeDebugger::start(
         driver.clone(),
         SecretReader(keyring_for_debug),

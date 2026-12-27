@@ -31,6 +31,7 @@ async fn entree(pki: &Pki) -> (SocketAddr, SocketAddr, impl Sized) {
             path: "/".into(),
             http: HttpMode::Clear,
             upstreams: vec![backend("A", Duration::ZERO).await],
+            machines: vec![],
         }],
         ..RouteTable::default()
     }));

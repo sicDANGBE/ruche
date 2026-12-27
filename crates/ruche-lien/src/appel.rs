@@ -4,7 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::{Error, ErrorKind};
 use std::net::IpAddr;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -40,7 +40,7 @@ pub trait Service: Send + Sync + fmt::Debug {
 /// Flux de données avec une autre machine, coupé dès qu'elle quitte le registre.
 pub struct Flux {
     tls: TlsMachine,
-    exclue: Attente<'static, ()>,
+    exclue: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
 }
 
 impl fmt::Debug for Flux {
@@ -57,6 +57,11 @@ impl Flux {
                 let _ = admise.wait_for(|a| !a).await;
             }),
         }
+    }
+
+    /// Descripteur de la connexion, ouvert tant que le flux vit.
+    pub fn descripteur(&self) -> RawFd {
+        self.tls.get_ref().0.as_raw_fd()
     }
 
     fn admise(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {

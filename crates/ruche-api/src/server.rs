@@ -889,6 +889,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             Err(d) => return coded(StatusCode::CONFLICT, d.code, d.message, d.help.as_deref()),
         };
         warnings.extend(crate::placer::sans_machine(&ctx.state.read(), s));
+        warnings.extend(crate::placer::nom_coupe(&ctx.state.read(), s));
         // Sans effet tant que la déclaration n'est pas écrite.
         if let Some(c) = avant
             && let Err(e) = ctx.state.write(c).await

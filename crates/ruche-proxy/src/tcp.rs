@@ -2,43 +2,38 @@
 //! sources filtrées, puis relais TCP vers le service.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use crate::accueil::accepter;
-use crate::certs::{CertSource, tls_port_config};
-use crate::table::RouteTable;
+use crate::certs::tls_port_config;
+use crate::cidr::Cidr;
+use crate::https::directe;
+use crate::porche::{HANDSHAKE_TIMEOUT, Octets, Origine, Porche, Visite};
+use crate::table::TlsRoute;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Écoutes des portes TLS dédiées, alignées sur la table.
 #[derive(Debug)]
 pub struct TlsPorts {
     bind: IpAddr,
-    table: watch::Receiver<Arc<RouteTable>>,
-    certs: Arc<dyn CertSource>,
+    porche: Arc<Porche>,
     tasks: BTreeMap<u16, JoinHandle<()>>,
 }
 
 impl TlsPorts {
     /// Gestionnaire vide ; `bind` : adresse d'écoute (celle de la VM).
-    pub fn new(
-        bind: IpAddr,
-        table: watch::Receiver<Arc<RouteTable>>,
-        certs: Arc<dyn CertSource>,
-    ) -> Self {
+    pub fn new(bind: IpAddr, porche: Arc<Porche>) -> Self {
         TlsPorts {
             bind,
-            table,
-            certs,
+            porche,
             tasks: BTreeMap::new(),
         }
     }
@@ -46,7 +41,14 @@ impl TlsPorts {
     /// Ouvre les ports nouveaux et ferme les ports retirés. Les connexions
     /// déjà relayées continuent. Renvoie les ports qui n'ont pas pu s'ouvrir.
     pub async fn sync(&mut self) -> Vec<(u16, std::io::Error)> {
-        let wanted: Vec<u16> = self.table.borrow().tls.iter().map(|r| r.port).collect();
+        let wanted: Vec<u16> = self
+            .porche
+            .table
+            .borrow()
+            .tls
+            .iter()
+            .map(|r| r.port)
+            .collect();
         self.tasks.retain(|port, task| {
             let keep = wanted.contains(port) && !task.is_finished();
             if !keep {
@@ -61,8 +63,7 @@ impl TlsPorts {
             }
             match TcpListener::bind((self.bind, port)).await {
                 Ok(l) => {
-                    let task =
-                        tokio::spawn(serve_port(l, port, self.table.clone(), self.certs.clone()));
+                    let task = tokio::spawn(serve_port(l, port, self.porche.clone()));
                     self.tasks.insert(port, task);
                 }
                 Err(e) => errors.push((port, e)),
@@ -85,59 +86,70 @@ impl Drop for TlsPorts {
     }
 }
 
-async fn serve_port(
-    l: TcpListener,
-    port: u16,
-    table: watch::Receiver<Arc<RouteTable>>,
-    certs: Arc<dyn CertSource>,
-) {
-    let next = Arc::new(AtomicUsize::new(0));
+async fn serve_port(l: TcpListener, port: u16, porche: Arc<Porche>) {
     loop {
-        let (tcp, peer) = accepter(&l).await;
-        let (table, certs, next) = (table.borrow().clone(), certs.clone(), next.clone());
+        let (tcp, visiteur) = accepter(&l).await;
+        let porche = porche.clone();
         tokio::spawn(async move {
-            let _ = relay(tcp, peer, port, &table, certs, &next).await;
+            let _ = tcp.set_nodelay(true);
+            let visite = directe(&tcp, visiteur);
+            porche.recevoir(port, tcp, visite).await;
         });
     }
 }
 
-async fn relay(
-    tcp: TcpStream,
-    peer: SocketAddr,
-    port: u16,
-    table: &RouteTable,
-    certs: Arc<dyn CertSource>,
-    next: &AtomicUsize,
-) -> Result<(), String> {
-    let route = table.tls_route(port).ok_or("porte retirée")?;
-    if !route.sources.iter().any(|c| c.contains(peer.ip())) {
-        return Err(format!("source {} refusée", peer.ip()));
-    }
-    let roots = match route.client_cert {
-        // Sans autorité cliente connue, on refuse plutôt que d'ouvrir.
-        true => Some(
-            certs
-                .client_roots(&route.namespace)
-                .ok_or("aucune autorité cliente pour ce namespace")?,
-        ),
-        false => None,
-    };
-    let cfg =
-        tls_port_config(certs, table.tls_min, &route.host, roots).map_err(|e| e.to_string())?;
-    let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, TlsAcceptor::from(cfg).accept(tcp))
-        .await
-        .map_err(|_| "poignée de main trop longue")?
-        .map_err(|e| e.to_string())?;
-    let n = route.upstreams.len();
-    let start = next.fetch_add(1, Ordering::Relaxed);
-    for i in 0..n {
-        let addr = route.upstreams[(start + i) % n];
-        if let Ok(Ok(mut up)) =
-            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
-        {
-            let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
-            return Ok(());
+/// Vrai si `route` admet ce visiteur. L'adresse donnée par un témoin n'ouvre
+/// rien : il faut que toutes soient admises.
+fn admis(route: &TlsRoute, v: &Visite) -> bool {
+    let crue = v.origine != Origine::Relayee { sure: false };
+    let admet = |c: &Cidr| c.contains(v.visiteur.ip()) && (crue || c.tout());
+    route.sources.iter().any(admet)
+}
+
+impl Porche {
+    /// Porte TLS sur port dédié : passée à sa machine, ou déchiffrée ici.
+    pub(crate) async fn port_dedie(
+        &self,
+        port: u16,
+        flux: impl Octets + 'static,
+        v: Visite,
+    ) -> Result<(), String> {
+        let table = self.table.borrow().clone();
+        let route = table.tls_route(port).ok_or("porte retirée")?;
+        if !admis(route, &v) {
+            return Err(format!("source {} refusée", v.visiteur.ip()));
         }
+        if !route.machines.is_empty() {
+            let passe = self.passer(&route.machines, port, flux, &[], v, ());
+            return passe.await.map_err(|e| e.to_string());
+        }
+        let certs = self.certs.clone();
+        let roots = match route.client_cert {
+            // Sans autorité cliente connue, on refuse plutôt que d'ouvrir.
+            true => Some(
+                certs
+                    .client_roots(&route.namespace)
+                    .ok_or("aucune autorité cliente pour ce namespace")?,
+            ),
+            false => None,
+        };
+        let cfg =
+            tls_port_config(certs, table.tls_min, &route.host, roots).map_err(|e| e.to_string())?;
+        let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, TlsAcceptor::from(cfg).accept(flux))
+            .await
+            .map_err(|_| "poignée de main trop longue")?
+            .map_err(|e| e.to_string())?;
+        let n = route.upstreams.len();
+        let start = self.tour.fetch_add(1, Ordering::Relaxed);
+        for i in 0..n {
+            let addr = route.upstreams[(start + i) % n];
+            if let Ok(Ok(mut up)) =
+                tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+            {
+                let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
+                return Ok(());
+            }
+        }
+        Err("aucune instance joignable".into())
     }
-    Err("aucune instance joignable".into())
 }

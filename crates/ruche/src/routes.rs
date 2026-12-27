@@ -127,7 +127,30 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
         Object::Droit(d) => return unknown_person(store, d),
         _ => Ok(()),
     };
-    r.err().unwrap_or_default().into_iter().map(diag).collect()
+    let mut d: Vec<Diagnostic> = r.err().unwrap_or_default().into_iter().map(diag).collect();
+    if let Object::Porte(p) = obj {
+        d.extend(ailleurs(store, p));
+    }
+    d
+}
+
+/// Un nom ne se partage pas entre deux machines : celle qui reçoit le visiteur
+/// lit le nom, pas le chemin.
+fn ailleurs(store: &Store, p: &PorteSpec) -> Option<Diagnostic> {
+    let r = Registre::lire(store)?;
+    let ici = r.place(cible(store, p)?.node.as_ref());
+    let moi = |o: &PorteSpec| o.namespace == p.namespace && o.name == p.name;
+    let hote = p.listen.host();
+    let (autre, la) = ruche_api::nom_partage(store, &r, moi, hote, ici)?;
+    let msg = format!(
+        "« {hote} » est déjà servi par `{}`, sur « {la} » : une seule machine peut répondre à un nom",
+        autre.target.service
+    );
+    let mut d = Diagnostic::error("R1528", msg);
+    d.help = Some(format!(
+        "mettez les deux services sur « {la} » (`node`), ou prenez un autre nom"
+    ));
+    Some(d)
 }
 
 fn people(store: &Store) -> Vec<PersonneSpec> {
@@ -245,18 +268,67 @@ fn upstreams(live: &Live<'_>, ns: &NamespacePath, service: &str, port: u16) -> V
         .unwrap_or_default()
 }
 
-/// Porte dont cette machine fait tourner le service : vrai si c'est elle qui
-/// répond, faux si une autre sert encore. `None` : la porte est ailleurs.
-pub fn porte_ici(store: &Store, place: &Placement, p: &PorteSpec) -> Option<bool> {
+fn cible<'a>(store: &'a Store, p: &PorteSpec) -> Option<&'a ServiceSpec> {
     let cle = ObjectKey {
         kind: Kind::Service,
         namespace: p.namespace.clone(),
         name: p.target.service.clone(),
     };
     match store.get(&cle).map(|v| &v.value) {
-        Some(Object::Service(s)) => place.lance(store, s).then(|| place.repond(store, s)),
-        _ => place.ici(None).then_some(true),
+        Some(Object::Service(s)) => Some(s),
+        _ => None,
     }
+}
+
+/// Porte dont cette machine fait tourner le service : vrai si c'est elle qui
+/// répond, faux si une autre sert encore. `None` : la porte est ailleurs.
+pub fn porte_ici(store: &Store, place: &Placement, p: &PorteSpec) -> Option<bool> {
+    match cible(store, p) {
+        Some(s) => place.lance(store, s).then(|| place.repond(store, s)),
+        None => place.ici(None).then_some(true),
+    }
+}
+
+/// Machines qui répondent derrière cette porte ; vide : celle-ci. `None` :
+/// personne, ou on ne le sait pas encore.
+fn machines(store: &Store, place: &Placement, p: &PorteSpec) -> Option<Vec<u64>> {
+    if porte_ici(store, place, p) == Some(true) {
+        return Some(vec![]);
+    }
+    Some(vec![place.sert(store, cible(store, p))?])
+}
+
+/// Ports des portes `tls` d'un cluster, les mêmes sur toutes les machines.
+pub const PORTS: &str = "ports";
+
+/// Ports communs, une fois écrits par le maître.
+pub fn ports_communs(store: &Store) -> Option<PortRange> {
+    serde_json::from_slice(store.blob(PORTS)?).ok()
+}
+
+fn quota(store: &Store, ns: &NamespacePath) -> usize {
+    let chaine = store.chain(ns);
+    let ici = chaine.iter().find(|n| n.path == *ns);
+    ici.map_or(0, |n| usize::from(n.tcp_port_quota))
+}
+
+fn portes_tls(store: &Store) -> impl Iterator<Item = PorteSpec> {
+    let toutes = portes(store, None).into_iter();
+    toutes.filter(|p| matches!(p.listen, Listen::Tls { .. }))
+}
+
+/// Donne un port aux portes `tls` qui n'en ont pas, et rend ceux des portes
+/// disparues. `None` : rien à changer.
+pub fn attribuer(store: &Store, connus: PortRange) -> Option<PortRange> {
+    let mut ports = connus.clone();
+    let cles: Vec<ObjectKey> = portes_tls(store).map(|p| Object::Porte(p).key()).collect();
+    ports.retain(|k| cles.iter().any(|c| c.to_string() == k));
+    for c in &cles {
+        // Refus de quota : dit par la table de la machine qui sert.
+        let _ = ports.allocate(c, quota(store, &c.namespace));
+    }
+    let ecrits = ports_communs(store).is_some() || ports.assigned_ports().is_empty();
+    (ports != connus || !ecrits).then_some(ports)
 }
 
 /// Table de routage. Attribue (et libère) les ports des portes `tls` dans
@@ -275,23 +347,30 @@ pub fn table(
         ..RouteTable::default()
     };
     let mut log = Vec::new();
-    let all = portes(store, None);
-    let keys: Vec<String> = all
-        .iter()
-        .filter(|p| matches!(p.listen, Listen::Tls { .. }))
-        .map(|p| Object::Porte(p.clone()).key().to_string())
-        .collect();
-    ports.retain(|k| keys.iter().any(|x| x == k));
+    let known = ports.assigned_ports();
+    match place {
+        Placement::Seule => {
+            let cles: Vec<String> = portes_tls(store)
+                .map(|p| Object::Porte(p).key().to_string())
+                .collect();
+            ports.retain(|k| cles.iter().any(|x| x == k));
+        }
+        // Gardés ici aussi, pour le jour où elle quitte le cluster.
+        _ => *ports = ports_communs(store).unwrap_or_else(|| ports.clone()),
+    }
     let socle: Vec<Cidr> = policy
         .tcp_sources
         .iter()
         .filter_map(|s| s.parse().ok())
         .collect();
-    for p in all
-        .iter()
-        .filter(|p| porte_ici(store, place, p) == Some(true))
-    {
-        let up = upstreams(live, &p.namespace, p.target.service.as_str(), p.target.port);
+    for p in portes(store, None) {
+        let Some(machines) = machines(store, place, &p) else {
+            continue;
+        };
+        let up = match machines.is_empty() {
+            true => upstreams(live, &p.namespace, p.target.service.as_str(), p.target.port),
+            false => vec![],
+        };
         match &p.listen {
             Listen::Https { host, path, http } => t.https.push(HttpsRoute {
                 namespace: p.namespace.to_string(),
@@ -299,6 +378,7 @@ pub fn table(
                 path: path.clone(),
                 http: *http,
                 upstreams: up,
+                machines,
             }),
             Listen::Tls {
                 host,
@@ -306,13 +386,17 @@ pub fn table(
                 client_cert,
             } => {
                 let key = Object::Porte(p.clone()).key();
-                let quota = store
-                    .chain(&p.namespace)
-                    .iter()
-                    .find(|n| n.path == p.namespace)
-                    .map_or(0, |n| usize::from(n.tcp_port_quota));
-                let known = ports.assigned_ports();
-                match ports.allocate(&key, quota) {
+                let quota = quota(store, &p.namespace);
+                let port = match place {
+                    Placement::Seule => ports.allocate(&key, quota),
+                    _ => match (ports.port(&key), ports.clone().allocate(&key, quota)) {
+                        (Some(p), _) => Ok(p),
+                        (None, Err(e)) => Err(e),
+                        // Le maître ne l'a pas encore donné.
+                        (None, Ok(_)) => continue,
+                    },
+                };
+                match port {
                     Ok(port) => {
                         if !known.contains(&port) {
                             log.push(format!("porte {key} : port {port}"));
@@ -329,6 +413,7 @@ pub fn table(
                             sources,
                             client_cert: *client_cert,
                             upstreams: up,
+                            machines,
                         });
                     }
                     Err(e) => log.push(format!("porte {key} : error[{}]: {e}", e.code())),
@@ -597,7 +682,7 @@ mod tests {
         };
         let a_la_porte = |s: &Store, moi| {
             let (t, _) = table(s, &sur(moi), &live, &mut PortRange::default());
-            t.https_route("www.example.org", "/").is_some()
+            t.ailleurs("www.example.org").is_empty()
         };
         let la_bas = web().replace("ports =", "node = \"pc\"\nports =");
         let mut s = store(&[NS, SITE, POLICY, &web(), &https("www.example.org")]);
@@ -609,5 +694,93 @@ mod tests {
         assert!(a_la_porte(&s, 1) && !a_la_porte(&s, 2));
         s.apply(Command::arrive(&ns, &nom));
         assert!(!a_la_porte(&s, 1) && a_la_porte(&s, 2));
+    }
+
+    fn deux_machines(s: &mut Store) -> impl Fn(u64) -> Placement + use<> {
+        let k = |b| ruche_lien::ClePublique::depuis([b; 32]);
+        let mut r = ruche_state::Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
+        let role = ruche_lien::Role::Confiance;
+        r.ajouter("pc".parse().unwrap(), k(2), role, vec![]);
+        s.apply(r.ecriture());
+        move |moi| Placement::Cluster {
+            moi,
+            registre: r.clone(),
+        }
+    }
+
+    /// Le port d'une porte `tls` est donné par le maître, et le même partout ;
+    /// celui d'avant le cluster est gardé.
+    #[test]
+    fn dedicated_ports_are_the_same_on_all_machines() {
+        let ns = SITE.replace("ports_tcp = 1", "ports_tcp = 2");
+        let plus = NS.replace("ports_tcp = 1", "ports_tcp = 2");
+        let mut s = store(&[&plus, &ns, POLICY, &web(), &tls("pg")]);
+        let live = Live {
+            endpoints: &BTreeMap::new(),
+            addr: &|_| None,
+            subnets: &[],
+            twins: &[],
+        };
+        let mut avant = PortRange::default();
+        let cle = |n: &str| obj(&tls(n)).key();
+        avant.allocate(&cle("vieux"), 9).unwrap();
+        assert_eq!(avant.allocate(&cle("pg"), 9).unwrap(), 30011);
+        let sur = deux_machines(&mut s);
+        let vus = |s: &Store, moi, ports: &mut PortRange| -> Vec<(u16, bool)> {
+            let (t, log) = table(s, &sur(moi), &live, ports);
+            assert!(!log.iter().any(|l| l.contains("error")), "{log:?}");
+            let v = t.tls.iter().map(|r| (r.port, r.machines.is_empty()));
+            v.collect()
+        };
+        // Le maître n'a rien écrit : celle qui sert garde le sien, l'autre attend.
+        assert_eq!(vus(&s, 1, &mut avant), [(30011, true)]);
+        assert!(vus(&s, 2, &mut PortRange::default()).is_empty());
+        let donner = |s: &mut Store, connus| {
+            let value = serde_json::to_vec(&attribuer(s, connus)?).unwrap();
+            let key = PORTS.to_owned();
+            s.apply(Command::PutBlob { key, value });
+            Some(())
+        };
+        assert!(donner(&mut s, avant.clone()).is_some());
+        assert!(
+            attribuer(&s, ports_communs(&s).unwrap()).is_none(),
+            "stable"
+        );
+        s.apply(Command::Put(Box::new(obj(&tls("autre")))));
+        let communs = ports_communs(&s).unwrap();
+        assert!(donner(&mut s, communs).is_some());
+        for moi in [1, 2] {
+            let mut ici = PortRange::default();
+            let mut v = vus(&s, moi, &mut ici);
+            v.sort_unstable();
+            assert_eq!(v, [(30010, moi == 1), (30011, moi == 1)]);
+            assert_eq!(ici.port(&cle("pg")), Some(30011), "gardé pour plus tard");
+        }
+    }
+
+    #[test]
+    fn one_host_on_two_machines_is_refused() {
+        let api = web()
+            .replace("\"web\"", "\"api\"")
+            .replace("ports =", "node = \"pc\"\nports =");
+        let vers_api = |hote: &str| {
+            https(hote)
+                .replace("\"public\"", "\"api\"")
+                .replace("\"/\"", "\"/api\"")
+                .replace("\"web\"", "\"api\"")
+        };
+        let mut s = store(&[NS, SITE, POLICY, &web(), &api, &https("www.example.org")]);
+        // Hors d'un cluster, `node` ne veut rien dire.
+        assert!(check(&s, &obj(&vers_api("www.example.org"))).is_empty());
+        let _ = deux_machines(&mut s);
+        let d = check(&s, &obj(&vers_api("WWW.example.org")));
+        assert!(codes(&d).contains(&"R1528"), "{d:?}");
+        assert!(check(&s, &obj(&vers_api("api.example.org"))).is_empty());
+        assert!(check(&s, &obj(&https("www.example.org"))).is_empty());
+        // Le certificat d'une porte `tls` s'obtient par le même 443.
+        let pg = tls("pg").replace("pg.example.org", "www.example.org");
+        assert!(check(&s, &obj(&pg)).is_empty());
+        let pg = pg.replace("\"web\"", "\"api\"");
+        assert!(codes(&check(&s, &obj(&pg))).contains(&"R1528"));
     }
 }

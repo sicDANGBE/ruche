@@ -89,6 +89,18 @@ impl Placement {
         })
     }
 
+    /// Machine qui répond pour ce service, ou pour un service inconnu (`None`) ;
+    /// rien hors d'un cluster, ou si elle n'y est plus.
+    pub fn sert(&self, etat: &Store, s: Option<&ServiceSpec>) -> Option<u64> {
+        let Placement::Cluster { registre, .. } = self else {
+            return None;
+        };
+        match s {
+            Some(s) => self.de(etat, s)?.sert(),
+            None => registre.place(None),
+        }
+    }
+
     /// Vrai si cette machine fait tourner ce service.
     pub fn lance(&self, etat: &Store, s: &ServiceSpec) -> bool {
         self.est_ici(etat, s, |p, moi| {

@@ -1,6 +1,6 @@
 //! Machine d'un service, choisie quand il est déclaré.
 
-use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
+use ruche_config::{Diagnostic, Kind, Object, ObjectKey, PorteSpec, ServiceSpec};
 use ruche_core::Name;
 use ruche_state::{Command, Placement, Registre, Store};
 
@@ -96,6 +96,59 @@ pub(crate) fn sans_machine(etat: &Store, s: &ServiceSpec) -> Option<Diagnostic> 
     let msg = format!("« {n} » n'est plus dans le cluster : le service ne tourne nulle part");
     let aide = "choisissez une autre machine avec `node` ; ses données, s'il en a, sont restées sur l'ancienne";
     Some(Diagnostic::warning("W0245", msg).help(aide))
+}
+
+/// Une autre porte au même nom, dont le service est sur une autre machine que
+/// `machine`. Le nom se lit avant le déchiffrement, pas le chemin : une seule
+/// machine peut y répondre.
+pub fn nom_partage(
+    etat: &Store,
+    r: &Registre,
+    sauf: impl Fn(&PorteSpec) -> bool,
+    hote: &str,
+    machine: Option<u64>,
+) -> Option<(PorteSpec, String)> {
+    let portes = etat.list(Kind::Porte, None).into_iter();
+    let portes = portes.filter_map(|v| match &v.value {
+        Object::Porte(p) if !sauf(p) && p.listen.host().eq_ignore_ascii_case(hote) => Some(p),
+        _ => None,
+    });
+    let mut ailleurs = portes.filter_map(|p| {
+        let cle = ObjectKey {
+            kind: Kind::Service,
+            namespace: p.namespace.clone(),
+            name: p.target.service.clone(),
+        };
+        let Some(Object::Service(s)) = etat.get(&cle).map(|v| &v.value) else {
+            return None;
+        };
+        let la = r.numero(r.place(s.node.as_ref())?)?;
+        (Some(la.id) != machine).then(|| (p.clone(), la.nom.to_string()))
+    });
+    ailleurs.next()
+}
+
+/// Avertit qu'un nom d'hôte de ce service est aussi servi ailleurs. Pas un
+/// refus : deux services au même nom changent de machine l'un après l'autre.
+pub(crate) fn nom_coupe(etat: &Store, s: &ServiceSpec) -> Option<Diagnostic> {
+    let r = Registre::lire(etat)?;
+    let mien = |p: &PorteSpec| p.namespace == s.namespace && p.target.service == s.name;
+    let ici = r.place(s.node.as_ref());
+    let portes = etat.list(Kind::Porte, Some(&s.namespace)).into_iter();
+    let mut partages = portes.filter_map(|v| match &v.value {
+        Object::Porte(p) if mien(p) => {
+            let hote = p.listen.host();
+            nom_partage(etat, &r, mien, hote, ici).map(|(q, la)| (hote, q, la))
+        }
+        _ => None,
+    });
+    let (hote, autre, la) = partages.next()?;
+    let msg = format!(
+        "« {hote} » est aussi servi par `{}`, sur « {la} » : une partie du site ne répondra pas",
+        autre.target.service
+    );
+    let aide = "mettez sur une même machine les services qui partagent un nom";
+    Some(Diagnostic::warning("W0246", msg).help(aide))
 }
 
 #[cfg(test)]

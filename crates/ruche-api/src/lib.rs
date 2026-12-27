@@ -30,7 +30,7 @@ pub use noeud::{
     Arrivee, Bilan, CarteVue, EtatMachine, EtatRecu, Exclusion, Inscription, Inscriptions,
     NoeudError, NoeudVu, Noeuds, SansNoeuds, Sauvegarde, Sauvetage,
 };
-pub use placer::machine;
+pub use placer::{machine, nom_partage};
 pub use rekey::RekeyError;
 pub use server::{ApiContext, Locked, Refusals, Resolver, Sealer, Validator, serve};
 pub use services::{LogFile, NoOperator, Operator, ServiceView};

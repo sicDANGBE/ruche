@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::image::TestRegistry;
-use common::proxy::{Client, pebble};
+use common::proxy::pebble;
 use common::*;
 
 const UNIT: &str = "/run/systemd/system/ruche.service";
@@ -158,23 +158,7 @@ async fn web_behind_tls_under_systemd() {
     );
 
     // Le client ne fait confiance qu'à l'autorité de Pebble.
-    let root_pem = Client::new(&p.pki)
-        .get(p.mgmt, "localhost", "/roots/0")
-        .await
-        .unwrap()
-        .body;
-    let mut roots = rustls::RootCertStore::empty();
-    {
-        use rustls::pki_types::pem::PemObject;
-        roots
-            .add(rustls::pki_types::CertificateDer::from_pem_slice(root_pem.as_bytes()).unwrap())
-            .unwrap();
-    }
-    let client = Client {
-        roots,
-        tls12_only: false,
-        client_cert: None,
-    };
+    let client = p.visiteur().await;
     let https: SocketAddr = "127.0.0.1:443".parse().unwrap();
     let start = Instant::now();
     let r = loop {

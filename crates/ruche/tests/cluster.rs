@@ -1,193 +1,19 @@
 //! `ruche node` et `ruche join` entre vrais démons, sans conteneurs.
 
+#[path = "common/noeuds.rs"]
+mod noeuds;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use assert_cmd::cargo::CommandCargoExt;
+use noeuds::*;
 use ruche_lien::{Attente, ClePublique, Flux, Identite, Lien, Machine as Autre, Role};
 use ruche_state::{Options, Registre, StateNode};
 use serde_json::Value;
-
-fn bin() -> Command {
-    Command::cargo_bin("ruche").unwrap()
-}
-
-/// Celui de `ancien`, ou celui de ce dépôt.
-fn bin_de(ancien: Option<&Path>) -> Command {
-    ancien.map_or_else(bin, Command::new)
-}
-
-fn port_libre() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
-struct Machine {
-    child: Child,
-    data: PathBuf,
-    port: u16,
-    ancien: Option<PathBuf>,
-}
-
-impl Machine {
-    fn neuve(dossier: &Path, nom: &str) -> Machine {
-        Machine::neuve_de(dossier, nom, None)
-    }
-
-    fn neuve_de(dossier: &Path, nom: &str, ancien: Option<&Path>) -> Machine {
-        let data = dossier.join(nom);
-        let o = bin_de(ancien)
-            .args(["init", "--data"])
-            .arg(&data)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", err(&o));
-        std::fs::write(data.with_extension("parts"), &o.stdout).unwrap();
-        Machine::demarrer_de(data, port_libre(), ancien)
-    }
-
-    fn demarrer(data: PathBuf, port: u16) -> Machine {
-        Machine::demarrer_de(data, port, None)
-    }
-
-    fn demarrer_de(data: PathBuf, port: u16, ancien: Option<&Path>) -> Machine {
-        let _ = std::fs::remove_file(data.join("api.sock"));
-        let child = bin_de(ancien)
-            .arg("--socket")
-            .arg(data.join("api.sock"))
-            .args(["server", "--sans-conteneurs", "--https"])
-            .arg(format!("127.0.0.1:{port}"))
-            .arg("--data")
-            .arg(&data)
-            // Dix fois plus vite : élection 1,5 s, retour du maître 30 s.
-            .env("RUCHE_TEST_ELECTION", "1500")
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(data.with_extension("log")).unwrap())
-            .spawn()
-            .unwrap();
-        let ancien = ancien.map(Path::to_owned);
-        let m = Machine {
-            child,
-            data,
-            port,
-            ancien,
-        };
-        jusqua("démarrage", || m.ruche(&["status"]).status.success());
-        m
-    }
-
-    /// Coupe net, puis redémarre avec les mêmes données.
-    fn redemarrer(mut self) -> Machine {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        Machine::demarrer(self.data.clone(), self.port)
-    }
-
-    fn commande(&self) -> Command {
-        let mut c = bin_de(self.ancien.as_deref());
-        c.arg("--socket").arg(self.data.join("api.sock"));
-        c
-    }
-
-    fn ruche(&self, args: &[&str]) -> Output {
-        self.commande().args(args).output().unwrap()
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let o = self.ruche(args);
-        assert!(o.status.success(), "{args:?} : {}", err(&o));
-        String::from_utf8(o.stdout).unwrap()
-    }
-
-    fn carte(&self, adresses: &[&str]) -> String {
-        let mut args = vec!["node", "carte"];
-        args.extend(adresses.iter().flat_map(|a| ["--adresse", a]));
-        self.ok(&args).trim().to_owned()
-    }
-
-    fn cle(&self) -> ClePublique {
-        Identite::ouvrir(&self.data).unwrap().cle()
-    }
-
-    fn adresse(&self) -> String {
-        format!("127.0.0.1:{}", self.port)
-    }
-
-    fn noeuds(&self) -> Vec<Value> {
-        let o = self.ruche(&["node", "--json"]);
-        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-        v["noeuds"].as_array().unwrap().clone()
-    }
-
-    fn presentes(&self) -> usize {
-        let n = self.noeuds();
-        n.iter().filter(|n| n["presente"] == true).count()
-    }
-
-    fn appliquer(&self, toml: &str) {
-        let f = self.data.with_extension("toml");
-        std::fs::write(&f, toml).unwrap();
-        let o = self.commande().args(["apply", "-f"]).arg(&f).output();
-        let o = o.unwrap();
-        assert!(o.status.success(), "{}", err(&o));
-    }
-
-    /// Tout ce que la machine a écrit, journal compris.
-    fn ecrits(&self) -> Vec<u8> {
-        let mut out = std::fs::read(self.data.with_extension("log")).unwrap();
-        out.extend(std::fs::read(self.data.join("audit.log")).unwrap());
-        out
-    }
-}
-
-impl Drop for Machine {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if std::thread::panicking() {
-            let journal = std::fs::read_to_string(self.data.with_extension("log"));
-            eprintln!("{} :\n{}", self.data.display(), journal.unwrap_or_default());
-        }
-    }
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
-fn jusqua(quoi: &str, mut f: impl FnMut() -> bool) {
-    let debut = Instant::now();
-    while !f() {
-        assert!(debut.elapsed() < Duration::from_secs(20), "jamais : {quoi}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn contient(foin: &[u8], aiguille: &str) -> bool {
-    foin.windows(aiguille.len())
-        .any(|w| w == aiguille.as_bytes())
-}
-
-fn refuse(o: &Output, code: &str) {
-    assert!(!o.status.success());
-    assert!(err(o).contains(&format!("error[{code}]")), "{}", err(o));
-}
-
-/// Relie les machines à la première, qui les inscrit sous ces noms.
-fn relier(m: &[&Machine], noms: &[&str]) {
-    let carte = m[0].carte(&[]);
-    for (x, nom) in m[1..].iter().zip(noms) {
-        m[0].ok(&["node", "add", nom, &x.carte(&[])]);
-        x.ok(&["join", &carte]);
-    }
-    for x in m {
-        jusqua("cluster relié", || x.presentes() == m.len());
-    }
-}
 
 fn duo(d: &Path) -> (Machine, Machine) {
     (Machine::neuve(d, "a"), Machine::neuve(d, "b"))
@@ -850,9 +676,6 @@ async fn man_in_the_middle_is_refused() {
     assert_eq!(a.presentes(), 1);
 }
 
-const SERVICE: &str = "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\n[image]\nref = \"docker.io/x/y@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n";
-const MAISON: &str = "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"docker.io\"]\n[images]\nniveau = \"compat\"\n";
-
 fn espace(nom: &str) -> String {
     MAISON.replace("maison", nom)
 }
@@ -860,16 +683,6 @@ fn espace(nom: &str) -> String {
 fn connait(m: &Machine, nom: &str) -> bool {
     let o = m.ruche(&["get", "namespace", "--json"]);
     contient(&o.stdout, &format!("\"{nom}\""))
-}
-
-/// Maître vu par cette machine.
-fn maitre(m: &Machine) -> Option<String> {
-    let n = m.noeuds().into_iter().find(|n| n["maitre"] == true)?;
-    Some(n["nom"].as_str()?.to_owned())
-}
-
-fn votantes(m: &Machine) -> usize {
-    m.noeuds().iter().filter(|n| n["copie"] == "vote").count()
 }
 
 /// Trois machines qui votent toutes.
@@ -1118,10 +931,6 @@ fn tuer(m: &mut Machine) {
     m.child.wait().unwrap();
 }
 
-fn etat(m: &Machine) -> Value {
-    serde_json::from_str(&m.ok(&["status", "--json"])).unwrap()
-}
-
 #[test]
 fn an_isolated_machine_keeps_its_services_and_sends_stops_later() {
     let d = tempfile::tempdir().unwrap();
@@ -1302,33 +1111,7 @@ fn a_stop_kept_in_backup_mode_yields_to_a_newer_order() {
     );
 }
 
-/// Service `nom` de `maison`, avec ces lignes en plus.
-fn service(nom: &str, node: Option<&str>, fin: &str) -> String {
-    let node = node.map_or(String::new(), |n| format!("node = \"{n}\"\n"));
-    let s = SERVICE.replace("\"web\"", &format!("\"{nom}\""));
-    s.replace("[image]", &format!("{node}[image]")) + fin
-}
-
 const VOLUME: &str = "[volumes.data]\npath = \"/data\"\n";
-
-/// Machine d'un service, et celle qu'il quitte, vues de `m`.
-fn place(m: &Machine, nom: &str) -> Option<(String, Option<String>)> {
-    let v = etat(m);
-    let s = v["services"].as_array()?.iter().find(|s| s["nom"] == nom)?;
-    let texte = |c: &str| s[c].as_str().map(str::to_owned);
-    Some((texte("machine")?, texte("quitte")))
-}
-
-fn est_sur(m: &Machine, nom: &str, machine: &str) -> bool {
-    place(m, nom) == Some((machine.into(), None))
-}
-
-fn appliquer_refuse(m: &Machine, toml: &str, code: &str) {
-    let f = m.data.with_extension("toml");
-    std::fs::write(&f, toml).unwrap();
-    let o = m.commande().args(["apply", "-f"]).arg(&f).output();
-    refuse(&o.unwrap(), code);
-}
 
 #[test]
 fn services_are_placed_on_a_chosen_machine() {
@@ -1415,40 +1198,6 @@ fn a_machine_alone_has_no_other_place() {
     assert_eq!(etat(&a)["services"][0]["machine"], Value::Null);
 }
 
-/// Parts de la clé maître, affichées à la création de la machine.
-fn parts(m: &Machine) -> Vec<String> {
-    let dites = std::fs::read_to_string(m.data.with_extension("parts")).unwrap();
-    let mots = dites.split_whitespace();
-    let parts: Vec<String> = mots
-        .filter(|m| m.starts_with("RUCHE1-"))
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(parts.len(), 3, "{dites}");
-    parts
-}
-
-fn deverrouiller(m: &Machine, parts: &[String]) -> Output {
-    let mut c = m.commande();
-    c.arg("unlock").stdin(Stdio::piped());
-    c.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut c = c.spawn().unwrap();
-    let texte = format!("{}\n{}\n", parts[0], parts[2]);
-    let _ = c.stdin.take().unwrap().write_all(texte.as_bytes());
-    c.wait_with_output().unwrap()
-}
-
-fn secret(nom: &str, valeur: &str) -> String {
-    format!(
-        "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"{nom}\"\nnamespace = \"maison\"\nvaleur = \"{valeur}\"\n"
-    )
-}
-
-fn porte(nom: &str) -> String {
-    format!(
-        "api = \"ruche/v1\"\nkind = \"porte\"\nname = \"{nom}\"\nnamespace = \"maison\"\n[ecoute]\ntype = \"https\"\nhote = \"{nom}.example.org\"\nchemin = \"/\"\n[vers]\nservice = \"{nom}\"\nport = 80\n"
-    )
-}
-
 /// Un site par machine, chacun avec son secret : `web` sur a, `api` sur c, qui
 /// est témoin. Seule a est déverrouillée.
 fn avec_secrets(d: &Path) -> (Machine, Machine, Machine, Vec<String>) {
@@ -1456,7 +1205,7 @@ fn avec_secrets(d: &Path) -> (Machine, Machine, Machine, Vec<String>) {
     let parts = parts(&a);
     assert!(deverrouiller(&a, &parts).status.success());
     a.ok(&["node", "role", "c", "temoin"]);
-    a.appliquer(&MAISON.replace("registres", "domaines = [\"example.org\"]\nregistres"));
+    a.appliquer(&domaine());
     for (nom, node) in [("web", None), ("api", Some("c"))] {
         a.appliquer(&secret(
             &format!("jeton-{nom}"),
@@ -1470,27 +1219,12 @@ fn avec_secrets(d: &Path) -> (Machine, Machine, Machine, Vec<String>) {
     (a, b, c, parts)
 }
 
-fn attend(m: &Machine) -> usize {
-    etat(m)["manque"].as_array().unwrap().len()
-}
-
 fn remises(m: &Machine) -> Vec<Value> {
     let t = std::fs::read_to_string(m.data.join("audit.log")).unwrap();
     let lignes = t.lines().filter_map(|l| serde_json::from_str(l).ok());
     lignes
         .filter(|v: &Value| v.to_string().contains("secret-remis"))
         .collect()
-}
-
-/// Tous les fichiers de la machine, son journal compris.
-fn sur_disque(m: &Machine, aiguille: &str) -> bool {
-    let o = Command::new("grep")
-        .args(["-rlaF", "-D", "skip", "-e", aiguille])
-        .arg(&m.data)
-        .arg(m.data.with_extension("log"))
-        .output()
-        .unwrap();
-    !o.stdout.is_empty()
 }
 
 #[test]

@@ -152,7 +152,7 @@ impl Cluster {
     }
 
     /// Vrai si cette machine est le maître du moment, et peut donner des ordres.
-    fn mene(&self) -> bool {
+    pub(super) fn mene(&self) -> bool {
         let Ok(v) = self.state.vue() else {
             return false;
         };
@@ -170,9 +170,16 @@ pub(super) async fn suivre(cluster: Weak<Cluster>) {
     loop {
         horloge.tick().await;
         let Some(c) = cluster.upgrade() else { return };
-        let r = c.finir_trajets().await.err();
+        let r = match c.finir_trajets().await {
+            Ok(()) => c
+                .attribuer_ports()
+                .await
+                .map_err(|e| format!("ports : {e}")),
+            Err(e) => Err(format!("changement de machine : {e}")),
+        };
+        let r = r.err();
         if let Some(e) = r.as_ref().filter(|e| dite.as_ref() != Some(*e)) {
-            ruche_journal::error!("changement de machine : {e}");
+            ruche_journal::error!("{e}");
         }
         dite = r;
         if releve.is_none_or(|t| t.elapsed() >= RELEVE) {

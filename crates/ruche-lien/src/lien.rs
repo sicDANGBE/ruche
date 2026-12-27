@@ -41,7 +41,8 @@ const OCTETS: u32 = 4 * MAX_CORPS as u32;
 /// Rappels en cours vers une même machine.
 const RAPPELS: usize = 32;
 /// Flux ouverts en même temps par une même machine ; les suivants sont coupés.
-const FLUX: usize = 1024;
+/// Chaque visiteur transmis en est un.
+const FLUX: usize = 8192;
 
 /// Délai avant le nouvel essai qui suit `echecs` échecs : 1, 2, 4… 60 s.
 fn delai_rappel(echecs: u32) -> Duration {

@@ -244,11 +244,13 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 local.clone(),
                 keyring.clone(),
                 images.clone(),
-                cluster.entree(),
-                cluster.port(),
+                &cluster,
             )
             .await?,
         );
+    } else if let Ok(amonts) = std::env::var(crate::node::AMONTS) {
+        let essai = crate::node::entree_seule(&o.edge, &amonts, &state, &keyring, &cluster)?;
+        machines = Some(tokio::spawn(essai));
     } else {
         machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
             o.edge.https,

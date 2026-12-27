@@ -8,21 +8,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use ruche_api::Sealer;
-use ruche_config::{Kind, Listen, Object};
+use ruche_config::{Kind, Object};
 use ruche_core::NamespacePath;
 use ruche_proxy::acme::{AcmeConfig, CertStorage, CertStore, Outcome};
 use ruche_proxy::egress::{EGRESS_PORT, Egress};
-use ruche_proxy::{IngressConfig, RouteTable};
+use ruche_proxy::{IngressConfig, Porche, RouteTable};
 use ruche_state::{Command, Placement, StateNode, Store};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tokio::sync::{mpsc, watch};
 
+use crate::cluster::Cluster;
 use crate::keyring::{Keyring, PlatformVault};
 use crate::remise::{self, PROXY};
 
 /// Rythme de la boucle ACME (aucune requête réseau tant que tout est frais).
 const ACME_TICK: Duration = Duration::from_secs(10);
+/// Temps laissé aux autres machines pour connaître une nouvelle porte.
+const CONNUE: Duration = Duration::from_secs(3);
 /// Premier délai après un échec ACME ; doublé à chaque échec, plafonné.
 const ACME_RETRY: Duration = Duration::from_secs(60);
 const ACME_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
@@ -140,9 +143,8 @@ pub(crate) fn hosts(state: &Store, place: &Placement) -> BTreeMap<String, bool> 
         if let Object::Porte(p) = &v.value
             && let Some(repond) = crate::routes::porte_ici(state, place, p)
         {
-            let (Listen::Https { host, .. } | Listen::Tls { host, .. }) = &p.listen;
             let runs = repond && state.stopped(&p.namespace, &p.target.service).is_none();
-            *out.entry(host.to_ascii_lowercase()).or_default() |= runs;
+            *out.entry(p.listen.host().to_ascii_lowercase()).or_default() |= runs;
         }
     }
     out
@@ -172,13 +174,16 @@ async fn acme_loop(
     keyring: Arc<Keyring>,
 ) {
     let mut retry: BTreeMap<String, (Instant, Duration)> = BTreeMap::new();
+    let mut vus: BTreeMap<String, Instant> = BTreeMap::new();
     let mut unlocked = keyring.watch();
     loop {
         unlocked.borrow_and_update();
         let (verrouille, temoin) = (keyring.is_locked(), keyring.temoin());
         if verrouille && !state.en_cluster() {
-            if unlocked.changed().await.is_err() {
-                return;
+            // Elle peut aussi entrer dans un cluster, sans être déverrouillée.
+            tokio::select! {
+                _ = tokio::time::sleep(ACME_TICK) => {}
+                r = unlocked.changed() => if r.is_err() { return },
             }
             continue;
         }
@@ -190,7 +195,16 @@ async fn acme_loop(
             hosts(&etat, &state.placement(&etat))
         };
         let compte = attendu(certs.account_key());
+        vus.retain(|h, _| hosts.contains_key(h));
+        let mut rythme = ACME_TICK;
         for (host, runs) in hosts {
+            // Le visiteur de l'autorité peut entrer par une autre machine, qui
+            // doit déjà connaître la porte.
+            let vu = vus.entry(host.clone()).or_insert_with(Instant::now);
+            if state.en_cluster() && vu.elapsed() < CONNUE {
+                rythme = CONNUE;
+                continue;
+            }
             if attendu(ruche_proxy::acme::cert_key(&host)) {
                 continue;
             }
@@ -230,7 +244,7 @@ async fn acme_loop(
             }
         }
         tokio::select! {
-            _ = tokio::time::sleep(ACME_TICK) => {}
+            _ = tokio::time::sleep(rythme) => {}
             _ = unlocked.changed() => {}
         }
     }
@@ -253,7 +267,7 @@ impl Edge {
         o: &EdgeOptions,
         state: Arc<StateNode>,
         keyring: Arc<Keyring>,
-        noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
+        cluster: &Cluster,
     ) -> Result<Self, String> {
         let cfg = acme_config(o)?;
         let (storage, writer) = StateCerts::new(state.clone(), keyring.clone());
@@ -265,16 +279,19 @@ impl Edge {
             http: o.http,
             tls_bind: IpAddr::from([0, 0, 0, 0]),
         };
-        let (rx2, certs2) = (rx.clone(), certs.clone());
+        let porche = Porche::new(rx, certs.clone(), Some(cluster.relais()), srx.clone())
+            .map_err(|e| format!("error[R0706]: entrée : {e}"))?;
+        cluster.accueillir(porche.clone());
+        let (entree, noeuds) = (porche.clone(), cluster.entree());
         let ingress_task = tokio::spawn(async move {
-            if let Err(e) = ruche_proxy::run_ingress(ingress, rx2, certs2, noeuds, srx).await {
+            if let Err(e) = ruche_proxy::ouvrir(ingress, entree, noeuds, srx).await {
                 ruche_journal::error!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
             }
         });
         let acme = tokio::spawn(acme_loop(certs, cfg, state, keyring));
         Ok(Self {
             table,
-            egress: Egress::new(rx),
+            egress: Egress::par(porche),
             egress_listeners: BTreeMap::new(),
             egress_failed: BTreeMap::new(),
             _shutdown: shutdown,

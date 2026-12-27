@@ -20,6 +20,7 @@ fn route(host: &str, path: &str, http: HttpMode, up: SocketAddr) -> HttpsRoute {
         path: path.into(),
         http,
         upstreams: vec![up],
+        machines: vec![],
     }
 }
 
@@ -149,6 +150,7 @@ async fn unknown_host_or_no_instance() {
             path: "/".into(),
             http: HttpMode::Refuse,
             upstreams: vec![],
+            machines: vec![],
         }],
         ..RouteTable::default()
     };
@@ -317,6 +319,7 @@ async fn tls_port(
             sources: sources.iter().map(|s| s.parse().unwrap()).collect(),
             client_cert,
             upstreams: vec![up],
+            machines: vec![],
         }],
         ..RouteTable::default()
     };

@@ -1,0 +1,142 @@
+//! Visiteurs arrivés par une machine, et servis par une autre : leurs octets,
+//! toujours chiffrés, passent par le lien.
+
+use std::io::{Error, Result};
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use ruche_lien::{Flux, Machine, Role};
+use ruche_proxy::{Octets, Origine, Ouverture, Porche, Relais, Tete, Visite};
+use ruche_state::Command;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::OwnedSemaphorePermit;
+
+use super::{Cluster, VISITE, verrou};
+use crate::alloc::Alloc;
+
+/// Visiteurs transmis en même temps. En dessous de ce que le lien accepte
+/// d'une machine : il reste de la place pour les échanges du cluster.
+pub(super) const VISITEURS: usize = 7000;
+/// Ouverture d'un flux, rappel d'une machine cachée compris.
+const OUVERTURE: Duration = Duration::from_secs(10);
+
+/// Flux qui tient sa place parmi les visiteurs.
+#[derive(Debug)]
+struct Transmis {
+    flux: Flux,
+    _place: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for Transmis {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<Result<()>> {
+        Pin::new(&mut self.flux).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Transmis {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize>> {
+        Pin::new(&mut self.flux).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.flux).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.flux).poll_shutdown(cx)
+    }
+}
+
+/// Passe les visiteurs aux autres machines.
+#[derive(Debug)]
+struct Passeur(Weak<Cluster>);
+
+impl Relais for Passeur {
+    fn ouvrir(&self, machine: u64, tete: Tete) -> Ouverture<'_> {
+        Box::pin(async move {
+            let c = self.0.upgrade();
+            let c = c.ok_or_else(|| Error::other("arrêt en cours"))?;
+            c.transmettre(machine, tete).await
+        })
+    }
+}
+
+impl Cluster {
+    /// De quoi passer des visiteurs aux autres machines.
+    pub fn relais(&self) -> Arc<dyn Relais> {
+        Arc::new(Passeur(self.moi.clone()))
+    }
+
+    /// Donne l'entrée où servir les visiteurs que les autres transmettent.
+    pub fn accueillir(&self, porche: Arc<Porche>) {
+        let _ = self.porche.set(porche);
+    }
+
+    async fn transmettre(&self, machine: u64, tete: Tete) -> Result<Box<dyn Octets>> {
+        // Le visiteur n'attend pas une machine que l'on sait absente.
+        if !self.reliees().contains(&machine) {
+            return Err(Error::other(format!("machine {machine} injoignable")));
+        }
+        let place = self.visiteurs.clone().try_acquire_owned();
+        let place = place.map_err(|_| Error::other("trop de visiteurs transmis"))?;
+        let marche = verrou(&self.marche).clone();
+        let marche = marche.ok_or_else(|| Error::other("lien arrêté"))?;
+        let mut corps = vec![VISITE];
+        corps.extend(serde_json::to_vec(&tete)?);
+        let flux = tokio::time::timeout(OUVERTURE, marche.lien.flux(machine, corps));
+        let flux = flux.await?.map_err(Error::other)?;
+        Ok(Box::new(Transmis {
+            flux,
+            _place: place,
+        }))
+    }
+
+    /// Sert un visiteur arrivé par la machine `de`.
+    pub(super) async fn visiteur(&self, de: &Machine, tete: &[u8], flux: Flux) {
+        let (Some(porche), Ok(tete)) = (self.porche.get(), serde_json::from_slice::<Tete>(tete))
+        else {
+            return;
+        };
+        let visite = Visite {
+            visiteur: tete.visiteur,
+            fd: flux.descripteur(),
+            origine: Origine::Relayee {
+                sure: de.role == Role::Confiance,
+            },
+        };
+        porche.recevoir(tete.port, flux, visite).await;
+    }
+
+    /// Chez le maître : donne aux portes `tls` leur port, le même sur toutes
+    /// les machines. Celles d'avant le cluster gardent le leur.
+    pub(super) async fn attribuer_ports(&self) -> std::result::Result<(), String> {
+        if !self.mene() {
+            return Ok(());
+        }
+        let nouveaux = {
+            let etat = self.state.read();
+            let connus = match crate::routes::ports_communs(&etat) {
+                Some(p) => p,
+                None => Alloc::load(&self.local).map_err(|e| e.to_string())?.ports,
+            };
+            crate::routes::attribuer(&etat, connus)
+        };
+        let Some(ports) = nouveaux else {
+            return Ok(());
+        };
+        let ecrit = Command::PutBlob {
+            key: crate::routes::PORTS.into(),
+            value: serde_json::to_vec(&ports).map_err(|e| e.to_string())?,
+        };
+        let r = self.state.write(ecrit).await;
+        r.map(drop).map_err(|e| e.to_string())
+    }
+}

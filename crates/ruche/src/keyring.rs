@@ -628,6 +628,23 @@ mod tests {
         assert_eq!(e.ring.masters().len(), 1);
     }
 
+    /// Clé changée depuis une autre machine : les anciennes parts, gardées en
+    /// mémoire ici, ne servent plus à rien.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rekey_locks_the_other_machines_until_the_new_shares() {
+        let e = Env::new().await;
+        let autre = e.restarted();
+        autre.unlock(&e.shares[..2]).unwrap();
+        let new = e.ring.rekey_begin(&e.shares[..2]).unwrap();
+        assert!(!autre.is_locked());
+        assert_eq!(e.ring.rekey_confirm(&new[..2]).await, Ok(true));
+        assert!(!e.ring.is_locked() && autre.is_locked());
+        assert!(autre.volume_key(&ns("a"), "volume/pg").await.is_err());
+        autre.unlock(&e.shares[..2]).unwrap_err();
+        autre.unlock(&new[1..]).unwrap();
+        assert!(!autre.is_locked());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rekey_needs_the_current_shares_and_an_open_vault() {
         let e = Env::new().await;

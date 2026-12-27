@@ -6,6 +6,7 @@ mod pairs;
 mod remise;
 mod veille;
 mod versions;
+mod visites;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -24,7 +25,7 @@ use ruche_core::Name;
 use ruche_lien::{
     Annuaire, Attente, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service, tls,
 };
-use ruche_proxy::EntreeNoeuds;
+use ruche_proxy::{EntreeNoeuds, Porche};
 use ruche_state::{Annonce, Command, Forme, Local, Options, Registre, StateNode, Vue};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
@@ -51,6 +52,8 @@ const ETATS: u8 = 5;
 const REMISE: u8 = 6;
 /// Appel d'un témoin : range ce certificat dans l'état.
 const DEPOT: u8 = 7;
+/// Flux : visiteur arrivé par une machine, servi par une autre.
+const VISITE: u8 = 8;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -164,6 +167,10 @@ pub struct Cluster {
     coffre: OnceLock<Arc<Keyring>>,
     /// Dernière remise de secrets inscrite à l'audit, par machine.
     remises: Mutex<BTreeMap<u64, String>>,
+    /// Entrée des visiteurs que les autres machines transmettent.
+    porche: OnceLock<Arc<Porche>>,
+    /// Places des visiteurs transmis aux autres.
+    visiteurs: Arc<tokio::sync::Semaphore>,
     /// Dernier état connu de chaque autre machine.
     releves: Mutex<BTreeMap<u64, etats::Releve>>,
     /// Dernière entrée du maître quand il a donné sa place à cette copie.
@@ -247,6 +254,8 @@ impl Cluster {
             coffre: OnceLock::new(),
             remises: Mutex::default(),
             releves: Mutex::default(),
+            porche: OnceLock::new(),
+            visiteurs: Arc::new(tokio::sync::Semaphore::new(visites::VISITEURS)),
             a_copier: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
             demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
@@ -423,20 +432,24 @@ impl Cluster {
         Ok(())
     }
 
-    fn adresses(&self) -> Vec<String> {
+    fn adresses(&self, cle: &ClePublique) -> Vec<String> {
         let ip = self.ecoute.ip();
         let locales = match ip {
             IpAddr::V4(a) if !a.is_unspecified() => vec![a],
             _ => cartes(),
         };
+        let connue = self.registre.par_cle(cle).map(|m| m.adresses);
         let etat = self.state.read();
-        let ici = self.state.placement(&etat);
-        devinees(&etat, &ici, &locales, self.ecoute.port())
+        devinees(&etat, connue.as_deref(), &locales, self.ecoute.port())
     }
 
     /// Où joindre cette machine : adresses données, et alors retenues, sinon
     /// celles retenues, sinon devinées.
-    async fn joignable(&self, donnees: &[String]) -> Result<Vec<String>, NoeudError> {
+    async fn joignable(
+        &self,
+        cle: &ClePublique,
+        donnees: &[String],
+    ) -> Result<Vec<String>, NoeudError> {
         let mut out = Vec::new();
         for a in donnees {
             out.push(completer(a).map_err(|e| {
@@ -450,15 +463,14 @@ impl Cluster {
         }
         let retenues = self.local.lire(ADRESSES).map_err(interne)?;
         let retenues: Option<Vec<String>> = retenues.and_then(|b| serde_json::from_slice(&b).ok());
-        Ok(retenues.unwrap_or_else(|| self.adresses()))
+        Ok(retenues.unwrap_or_else(|| self.adresses(cle)))
     }
 
     /// Carte de cette machine.
     async fn ma_carte(&self, donnees: &[String]) -> Result<CarteVue, NoeudError> {
-        let c = Carte {
-            cle: Identite::ouvrir(&self.data).map_err(interne)?.cle(),
-            adresses: self.joignable(donnees).await?,
-        };
+        let cle = Identite::ouvrir(&self.data).map_err(interne)?.cle();
+        let adresses = self.joignable(&cle, donnees).await?;
+        let c = Carte { cle, adresses };
         if !donnees.is_empty() {
             self.corriger(&c).await?;
         }
@@ -683,10 +695,10 @@ impl Cluster {
             let carte = Carte::lire(&i.carte).ok_or_else(|| abimee(&format!("de « {nom} »")))?;
             voulues.push((nom, carte, i));
         }
-        let adresses = self.joignable(&d.adresses).await?;
+        let ici = Identite::ouvrir(&self.data).map_err(interne)?.cle();
+        let adresses = self.joignable(&ici, &d.adresses).await?;
         let tour = self.tour.lock().await;
         self.aligner_maitre().await?;
-        let ici = Identite::ouvrir(&self.data).map_err(interne)?.cle();
         let avant = self.registre.lire();
         if let Some(r) = avant.as_ref().filter(|r| r.attend()) {
             return Err(self.en_attente(r));
@@ -2094,6 +2106,10 @@ async fn diffuser(
                     let lien = m.lien.clone();
                     envois.spawn(async move {
                         let r = lien.appeler(id, REGISTRE, corps, APPEL).await;
+                        if r.is_err() {
+                            // Un refus est immédiat : le prochain essai, non.
+                            tokio::time::sleep(REPONSE).await;
+                        }
                         (id, edition, r)
                     });
                 }
@@ -2156,6 +2172,8 @@ impl Service for Portier {
             if ouverture == [RAFT] {
                 let repondre = async |corps: Vec<u8>| c.state.recevoir(&de, &corps).await;
                 pairs::servir(&de, flux, repondre).await;
+            } else if let Some((&VISITE, tete)) = ouverture.split_first() {
+                c.visiteur(&de, tete, flux).await;
             }
         })
     }

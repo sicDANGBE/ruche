@@ -61,6 +61,7 @@ fn main() {
                 path: "/".into(),
                 http: HttpMode::Refuse,
                 upstreams: vec![up_addr],
+                machines: vec![],
             }],
             ..RouteTable::default()
         };

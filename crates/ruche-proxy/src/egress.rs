@@ -10,11 +10,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+use crate::https::directe;
+use crate::porche::{Porche, Reprise};
 use crate::table::{EgressDenied, RouteTable};
 
 /// Port du proxy de sortie sur la passerelle de chaque pont.
 pub const EGRESS_PORT: u16 = 3128;
 const MAX_HEAD: usize = 8192;
+const ETABLIE: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Vrai pour une adresse joignable sur Internet (ni privée, ni locale,
@@ -62,6 +65,7 @@ pub struct Egress {
     table: watch::Receiver<Arc<RouteTable>>,
     counters: Mutex<BTreeMap<(String, String), u64>>,
     allow_internal: bool,
+    porche: Option<Arc<Porche>>,
 }
 
 impl Egress {
@@ -71,6 +75,7 @@ impl Egress {
             table,
             counters: Mutex::new(BTreeMap::new()),
             allow_internal: false,
+            porche: None,
         })
     }
 
@@ -81,7 +86,23 @@ impl Egress {
             table,
             counters: Mutex::new(BTreeMap::new()),
             allow_internal: true,
+            porche: None,
         })
+    }
+
+    /// Un nom que le cluster sert lui-même va droit au `porche`, sans sortir.
+    pub fn par(porche: Arc<Porche>) -> Arc<Self> {
+        Arc::new(Egress {
+            table: porche.table.clone(),
+            counters: Mutex::new(BTreeMap::new()),
+            allow_internal: false,
+            porche: Some(porche),
+        })
+    }
+
+    fn compter(&self, ns: String, host: String) {
+        let mut c = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        *c.entry((ns, host)).or_default() += 1;
     }
 
     /// Connexions établies, par (namespace, domaine).
@@ -142,6 +163,17 @@ impl Egress {
                 return reply(&mut tcp, "403 Forbidden").await;
             }
         };
+        // Octets déjà lus après l'en-tête (client pressé).
+        let fin = head.windows(4).position(|w| w == b"\r\n\r\n");
+        let lus = head.split_off(fin.map_or(head.len(), |p| p + 4));
+        let porche = self.porche.as_ref();
+        if let Some(p) = porche.filter(|_| table.repond(&host, port)) {
+            self.compter(ns, host);
+            tcp.write_all(ETABLIE).await?;
+            let visite = directe(&tcp, peer);
+            p.recevoir(port, Reprise { lus, io: tcp }, visite).await;
+            return Ok(());
+        }
         let addrs: Vec<SocketAddr> =
             match tokio::time::timeout(TIMEOUT, tokio::net::lookup_host((host.as_str(), port)))
                 .await
@@ -164,22 +196,9 @@ impl Egress {
         let Some(mut up) = up else {
             return reply(&mut tcp, "502 Bad Gateway").await;
         };
-        *self
-            .counters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry((ns, host))
-            .or_default() += 1;
-        tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        // Octets déjà lus après l'en-tête (client pressé).
-        let end = head
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map_or(head.len(), |p| p + 4);
-        if end < head.len() {
-            up.write_all(&head[end..]).await?;
-        }
+        self.compter(ns, host);
+        tcp.write_all(ETABLIE).await?;
+        up.write_all(&lus).await?;
         tokio::io::copy_bidirectional(&mut tcp, &mut up)
             .await
             .map(|_| ())
