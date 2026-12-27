@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use ruche_lien::{ClePublique, Identite, Machine, Role};
-use ruche_state::{Applied, Command, Forme, Options, Pairs, Registre, StateNode, Vue};
+use ruche_state::{Applied, Command, Forme, Options, Pairs, Registre, StateError, StateNode, Vue};
 use tempfile::TempDir;
 
 const ELECTION: Duration = Duration::from_millis(1500);
@@ -540,10 +540,9 @@ async fn signed_writes_all_pass_even_at_once() {
 async fn witness_leader_gives_no_order() {
     let b = Banc::temoin_maitre().await;
     let e = b.n(3).write(blob("ordre", "x")).await;
-    assert_eq!(
-        e.unwrap_err().to_string(),
-        "ordre d'une machine qui n'a pas à en donner"
-    );
+    assert!(matches!(e, Err(StateError::Temoin)), "{e:?}");
+    // Les autres machines écrivent quand même à travers lui.
+    b.ecrire(2, "ordre", "x").await;
     let n = b.n(3);
     let change = tokio::time::timeout(
         ELECTION,
@@ -560,4 +559,70 @@ async fn snapshot_from_witness_refused() {
     b.n(2).copie_neuve(2, false).await.unwrap();
     tokio::time::sleep(ELECTION * 2).await;
     assert_eq!(b.lit(2, "avant"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn write_from_second_is_readable_there() {
+    let b = Banc::signees().await;
+    for i in 0..10 {
+        let k = format!("k{i}");
+        b.n(2).write(blob(&k, "v")).await.unwrap();
+        assert!(b.lit(2, &k).is_some(), "lue aussitôt sur la même machine");
+    }
+    b.copie("k9", &[1, 3]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn isolated_write_is_refused_and_leaves_nothing() {
+    let b = Banc::signees().await;
+    b.reseau.isoler(1);
+    b.jusqu_a("2 maître", |b| b.vue(2).chef == Some(2)).await;
+    let debut = Instant::now();
+    let e = b.n(1).write(blob("perdue", "v")).await;
+    assert!(matches!(e, Err(StateError::SansMajorite)), "{e:?}");
+    assert!(debut.elapsed() < Duration::from_secs(5));
+    b.reseau.retablir();
+    b.n(1).write(blob("apres", "v")).await.unwrap();
+    b.copie("apres", &[1, 2, 3]).await;
+    assert_eq!(b.lit(2, "perdue"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn write_during_a_handover_succeeds_once() {
+    let b = Banc::signees().await;
+    let n = b.n(2);
+    let ecritures = tokio::spawn(async move {
+        for i in 0..40u32 {
+            n.write(blob("compteur", i.to_string())).await.unwrap();
+        }
+    });
+    b.n(1).ceder(2).await.unwrap();
+    ecritures.await.unwrap();
+    assert_eq!(b.vue(2).chef, Some(2));
+    assert_eq!(b.lit(2, "compteur").as_deref(), Some("39"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cut_after_sending_says_unknown() {
+    let b = Banc::signees().await;
+    // Le maître reçoit l'ordre, mais ne peut plus répondre ni copier.
+    #[derive(Debug)]
+    struct Muet(Arc<StateNode>);
+    impl Pairs for Muet {
+        fn appeler(
+            &self,
+            _: u64,
+            corps: Vec<u8>,
+            _: Duration,
+        ) -> BoxFuture<'_, Result<Vec<u8>, String>> {
+            Box::pin(async move {
+                let _ = self.0.recevoir(&machine(2, Role::Confiance), &corps).await;
+                Err("coupé".into())
+            })
+        }
+    }
+    b.n(2).relier(Some(Arc::new(Muet(b.n(1)))));
+    let e = b.n(2).write(blob("k", "v")).await;
+    assert!(matches!(e, Err(StateError::ResultatInconnu)), "{e:?}");
+    assert_eq!(b.lit(1, "k").as_deref(), Some("v"));
 }

@@ -95,6 +95,15 @@ pub enum StateError {
     /// Erreur Raft.
     #[error("consensus : {0}")]
     Raft(String),
+    /// Pas de maître joignable, ou trop peu de machines pour écrire.
+    #[error("les autres machines ne répondent pas : rien n'a changé")]
+    SansMajorite,
+    /// Envoyée, mais la réponse n'est pas arrivée.
+    #[error("envoyé, mais sans réponse : on ne sait pas si le changement a eu lieu")]
+    ResultatInconnu,
+    /// Cette machine ne donne pas d'ordre.
+    #[error("cette machine est témoin : elle ne peut rien changer")]
+    Temoin,
     /// Ordre refusé par le cluster : rien n'a changé.
     #[error("{0}")]
     Refusee(Refus),
@@ -561,7 +570,12 @@ impl StateNode {
             return Err("cette machine n'a pas encore de copie de l'état".into());
         }
         let appel: Appel = dec(corps).map_err(|e| e.to_string())?;
+        if let Appel::Ecrire(c) = appel {
+            let r = self.ecrire_pour(&m, de, c).await?;
+            return enc(&r).map_err(|e| e.to_string());
+        }
         let vote = match &appel {
+            Appel::Ecrire(_) => return Err("ordre".into()),
             Appel::Ajout(a) => &a.vote,
             Appel::Vote(v) | Appel::PreVote(v) => &v.vote,
             Appel::Transfert(t) => t.from_leader(),
@@ -573,6 +587,7 @@ impl StateNode {
         self.confronter(&m, de, &appel).await?;
         let raft = &m.raft;
         let r = match appel {
+            Appel::Ecrire(_) => return Err("ordre".into()),
             Appel::Ajout(a) => Reponse::Ajout(
                 raft.append_entries(a)
                     .await
@@ -742,6 +757,9 @@ impl StateNode {
                 r => return Ok(r),
             }
         }
+        if self.temoin()? {
+            return Err(StateError::Temoin);
+        }
         let mut suite = self.suite.lock().await;
         loop {
             let signee = {
@@ -756,13 +774,77 @@ impl StateNode {
                 *suite = signe::derniere_suite(&store, id).max(*suite) + 1;
                 signe::signer(&store, &identite, id, *suite, &cmd).map_err(raft_err)?
             };
-            match self.proposer(signee).await? {
+            match self.transmettre(signee).await? {
                 // Numéro pris par un ordre d'avant un redémarrage.
                 Applied::Refusee(Refus::Suite) => {}
                 Applied::Refusee(r) => return Err(StateError::Refusee(r)),
                 r => return Ok(r),
             }
         }
+    }
+
+    fn temoin(&self) -> Result<bool, StateError> {
+        Ok(self.moteur()?.place.forme == Forme::Cluster { temoin: true })
+    }
+
+    /// Fait écrire un ordre signé par le maître, quel qu'il soit, puis attend
+    /// de le voir appliqué ici. Le renvoyer ne l'applique pas deux fois.
+    async fn transmettre(&self, ordre: Command) -> Result<Applied, StateError> {
+        let limite = tokio::time::Instant::now() + self.opts.election / 3;
+        let mut envoye = false;
+        loop {
+            let v = self.vue()?;
+            let essai = async {
+                match v.chef {
+                    Some(c) if c == v.id => {
+                        envoye |= v.accord.is_some_and(|a| a < self.opts.election / 5);
+                        if !envoye {
+                            return None;
+                        }
+                        let r = self.moteur().ok()?.raft.client_write(ordre.clone()).await;
+                        r.ok().map(|r| (r.log_id.index, r.data))
+                    }
+                    Some(c) => {
+                        envoye = true;
+                        let a = Appel::Ecrire(ordre.clone());
+                        match self.reseau.appeler(c, &a, self.reseau.delai).await {
+                            Ok(Reponse::Ecrite(i, r)) => Some((i, r)),
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                }
+            };
+            match tokio::time::timeout_at(limite, essai).await {
+                Ok(Some((entree, r))) => {
+                    // Écrit : ne pas le lire encore ici n'est pas un échec.
+                    let raft = self.moteur()?.raft;
+                    let _ = raft
+                        .wait(Some(self.opts.election / 3))
+                        .applied_index_at_least(Some(entree), "écriture lue ici")
+                        .await;
+                    return Ok(r);
+                }
+                Ok(None) if tokio::time::Instant::now() < limite => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                _ if envoye => return Err(StateError::ResultatInconnu),
+                _ => return Err(StateError::SansMajorite),
+            }
+        }
+    }
+
+    /// Écrit, si cette machine est le maître, l'ordre signé d'une autre.
+    async fn ecrire_pour(&self, m: &Moteur, de: &Machine, c: Command) -> Result<Reponse, String> {
+        match &c {
+            Command::Signee { par, .. } if *par == de.id && de.role == Role::Confiance => {}
+            _ => return Err("ordre qui ne vient pas de son auteur".into()),
+        }
+        let r = tokio::time::timeout(self.reseau.delai, m.raft.client_write(c))
+            .await
+            .map_err(|_| "pas d'accord de la majorité")?
+            .map_err(|e| e.to_string())?;
+        Ok(Reponse::Ecrite(r.log_id.index, r.data))
     }
 
     async fn proposer(&self, cmd: Command) -> Result<Applied, StateError> {

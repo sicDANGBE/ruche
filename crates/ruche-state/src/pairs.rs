@@ -18,6 +18,7 @@ use openraft::{AnyError, BasicNode, OptionalSend, RaftNetworkFactory, RaftNetwor
 use serde::{Deserialize, Serialize};
 
 use crate::raft::{TypeConfig, dec, enc};
+use crate::store::{Applied, Command};
 
 /// Temps laissé à une copie complète.
 const COPIE: Duration = Duration::from_secs(600);
@@ -48,6 +49,8 @@ pub(crate) enum Appel {
         meta: SnapshotMetaOf<TypeConfig>,
         donnees: Vec<u8>,
     },
+    /// Ordre signé, à faire écrire par le maître.
+    Ecrire(Command),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -56,6 +59,8 @@ pub(crate) enum Reponse {
     Vote(VoteResponse<TypeConfig>),
     Transfert(TransferLeaderResponse<TypeConfig>),
     Instantane(SnapshotResponse<TypeConfig>),
+    /// Numéro de l'entrée, et résultat.
+    Ecrite(u64, Applied),
 }
 
 /// Réseau du nœud d'état. Sans [`Pairs`], tout appel échoue : la machine est
