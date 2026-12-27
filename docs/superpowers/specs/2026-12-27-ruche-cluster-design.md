@@ -349,15 +349,96 @@ Limites :
 - Machine du service injoignable : la connexion est coupée, sans page d'erreur, car la machine
   d'entrée n'a pas le certificat. Les autres sites continuent.
 - Machine du service pas encore déverrouillée : ses sites attendent `unlock`, comme aujourd'hui.
-- Un même nom partagé par chemins entre services de deux machines : refusé à l'`apply` (`R1324`)
+- Un même nom partagé par chemins entre services de deux machines : refusé à l'`apply` (`R1524`)
   jusqu'à l'étape 5.
 - Une machine vers laquelle pointe un nom DNS peut toujours demander un certificat pour ce nom.
   Un VPS **compromis** pourrait donc le faire pour les sites qui entrent par lui. Un
-  enregistrement DNS CAA limité au compte Let's Encrypt de dsm01 l'empêche (guide).
+  enregistrement DNS CAA limité au compte Let's Encrypt de dsm01 l'empêche (§8.2).
 
 Essayé le 2026-12-27 avec le vrai proxy de Ruche derrière un relais jetable sans certificat, sur
 une seule machine : WebSocket, envoi de 200 Mio, TLS 1.2, nom inconnu, machine injoignable, et
 certificat obtenu de Pebble (serveur de test de Let's Encrypt) à travers le relais.
+
+### 8.2 Machines exposées, machines cachées, et homme du milieu
+
+Précisé par romeo le 2026-12-27 : seules certaines machines sont exposées sur Internet ; le DNS
+vise un point d'entrée qui peut en couvrir plusieurs ; la liaison entre machines doit résister à
+un homme du milieu.
+
+**Qui est exposé.** `entrée` est un réglage à part du rôle (confiance ou témoin) :
+`ruche node entree ionos oui`. Une machine qui n'est pas une entrée ne répond, sur le 443, qu'aux
+machines du cluster et aux adresses privées ; derrière une box, aucun port n'est à ouvrir : c'est
+elle qui appelle **chaque** entrée et garde le lien ouvert. Conseil : exposer des témoins, garder
+les machines de confiance cachées.
+
+**Où déchiffrer le trafic d'un visiteur ?**
+
+| | A. Transmis chiffré jusqu'à la machine du service (**proposé, par défaut**) | B. Déchiffré à l'entrée, puis rechiffré vers le service |
+|---|---|---|
+| Certificat public et sa clé | sur la machine du service seulement | sur chaque entrée |
+| Entrée piratée, sans demander de nouveau certificat | voit le nom demandé, l'adresse et le volume ; peut couper | lit et modifie tout : mots de passe, cookies, pages |
+| Plusieurs entrées | rien à partager | clé copiée sur toutes, à changer si une seule est piratée |
+| Service injoignable | connexion coupée | page d'erreur propre |
+| Limite de débit par adresse, WebSocket | oui, sur la machine du service | oui, à l'entrée |
+
+B reste possible porte par porte (`node = "ionos"`, étape 5). Dans les deux cas, le trajet entre
+machines passe par le lien, donc sous une deuxième couche chiffrée.
+
+**Deux sortes d'identité, sans rapport entre elles**
+
+| | Pour qui | Preuve | Durée |
+|---|---|---|---|
+| Certificat public (Let's Encrypt) | les visiteurs | autorité publique | 90 jours au plus, renouvelé par Ruche |
+| Clé de machine | les autres machines | inscrite au registre du cluster | jusqu'à son changement ou à l'exclusion |
+
+Le lien est déjà en **mTLS** : TLS 1.3, chaque côté prouve sa clé. Il n'y a pas d'autorité interne
+qui signerait des certificats : la voler permettrait de créer de fausses machines. Chacune compare
+la clé présentée à celle du registre, exactement.
+
+**Homme du milieu, cas par cas**
+
+| Où il se place | Ce qui l'arrête |
+|---|---|
+| Entre deux machines | sa clé n'est pas au registre : la poignée de main échoue des deux côtés. Un proxy d'entreprise qui « inspecte » le TLS coupe le lien, il ne le lit pas |
+| Au premier contact (`join`) | le jeton contient la clé de la machine qui invite, et un secret qui prouve l'invité. Il ne faut pas passer le jeton par un canal lu par d'autres : qui le vole peut entrer à la place de l'invité, une fois, dans les 15 minutes. Cela se voit : le vrai `join` échoue (`R1501`), et l'arrivée est auditée. Remède : `node evict` |
+| À l'entrée, piratée | elle ne lit pas les sites (choix A) et n'a pas de quoi signer un ordre (§4.1) |
+| À l'entrée, piratée, qui **demande un certificat** | **le vrai risque restant** : le DNS la désigne, Let's Encrypt lui en donnerait un, et elle lirait alors les sites. Remède : un enregistrement DNS CAA qui n'accepte que le compte Let's Encrypt des machines de service (`accounturi`) et la méthode de Ruche (`validationmethods=tls-alpn-01`). Ruche affiche la ligne à copier et prévient si elle manque |
+| Dans le DNS | CAA et `accounturi` ne valent que si la zone est sûre : second facteur chez le registraire, DNSSEC si possible |
+
+**Point d'entrée commun devant plusieurs entrées** (répartiteur ou adresse virtuelle)
+
+- Il doit transmettre le **TCP sans le déchiffrer**. Un répartiteur qui termine le TLS verrait
+  tout, et empêcherait Let's Encrypt et le lien entre machines sur la même adresse.
+- Sans répartiteur, plusieurs adresses DNS pour le même nom marchent aussi ; le navigateur essaie
+  la suivante si une entrée ne répond pas.
+- L'adresse du visiteur est alors celle du répartiteur. Ruche lit le protocole PROXY v2, mais
+  **seulement** depuis les adresses déclarées (`ruche node entree ionos oui --repartiteur 203.0.113.4`) :
+  sinon n'importe qui inventerait la sienne.
+- Let's Encrypt peut arriver par n'importe quelle entrée : la demande est transmise à la machine du
+  service. Rien à synchroniser entre entrées.
+- Le lien entre machines utilise l'adresse propre de chaque entrée, jamais l'adresse commune.
+- Ruche ne fournit pas l'adresse virtuelle elle-même (keepalived, ou l'offre de l'hébergeur).
+
+**Machines cachées entre elles**
+
+- Une machine cachée peut inviter une machine exposée : c'est la nouvelle qui donne le jeton
+  (`ruche join --attendre` sur le VPS), et la machine cachée qui l'appelle
+  (`ruche node invite ionos --jeton …`). Même protection : le jeton porte la clé du VPS.
+- Deux machines cachées sur deux sites différents ne peuvent pas s'appeler. Une entrée relaie alors
+  leur lien, avec une poignée de main mTLS **de bout en bout** entre elles : l'entrée transporte des
+  octets qu'elle ne peut pas lire. dsm01 et le PC, sur le même réseau, n'en ont pas besoin.
+
+**Changer et retirer une clé**
+
+- `ruche node cle <nom>` : la machine crée une nouvelle clé et la fait inscrire au registre ;
+  l'ancienne ne vaut plus dès que la majorité a écrit la nouvelle. Pas de changement automatique :
+  une machine éteinte longtemps doit pouvoir revenir.
+- `ruche node evict <nom>` coupe le lien aussitôt et retire la clé partout. Une machine absente du
+  cluster à ce moment l'apprend à son retour, avant tout autre échange.
+
+**Effet sur le code** : le protocole du lien ne change pas. L'invitation dans l'autre sens s'ajoute à
+l'étape 1, l'entrée et le protocole PROXY à l'étape 3, le relais entre machines cachées et le
+changement de clé à l'étape 5.
 
 ## 9. Décisions
 
@@ -370,6 +451,8 @@ certificat obtenu de Pebble (serveur de test de Let's Encrypt) à travers le rel
 | 5 | Volumes quand une machine tombe | proposé : **ils attendent son retour** |
 | 6 | Mode sauvegarde | proposé : **les services continuent**, les modifications sont refusées |
 | 7 | Retour du maître choisi | proposé : il **reprend le rôle seul** après 5 minutes |
+| 8 | Où déchiffrer le trafic des visiteurs (§8.2) | proposé : **sur la machine du service**, l'entrée transmet chiffré |
+| 9 | Machines exposées | certaines seulement, romeo, 2026-12-27 ; réglage `entrée` par machine |
 
 ## 10. Contraintes et contrôles
 
@@ -383,7 +466,7 @@ certificat obtenu de Pebble (serveur de test de Let's Encrypt) à travers le rel
 - Audit : invitation, arrivée, exclusion, élection, déplacement et envoi de secrets (noms,
   jamais les valeurs) sont écrits. Chaque machine garde sa chaîne et en confie le dernier
   hachage au cluster : un VPS compromis ne peut pas réécrire son passé sans que ça se voie.
-- Codes d'erreur `R13xx`.
+- Codes d'erreur `R15xx`.
 - `ruche debug` sur un service d'une autre machine : pas dans cette livraison, message clair.
 
 Essayé le 2026-12-27 avec openraft 0.10.2, trois membres dans un même programme, délais divisés
@@ -417,7 +500,7 @@ tâche par tâche, sera écrit après validation de ce document.
 | **2. Élire** | état copié et voté, modifications signées, maître choisi et ordre de reprise, mode sauvegarde, témoin, `node sauver` | chaque panne du §4.6 ; ordre forgé par le témoin refusé ; témoin seul à jour qui cède la place ; aucune modification acceptée perdue |
 | **3. Placer** | `node` sur un service, état local séparé, secrets et volumes en mémoire, certificats, entrée par n'importe quelle machine (§8.1), commandes à distance | PostgreSQL sur le VPS : isolé, il continue et se relance ; redémarré, il repart seul ; aucun secret étranger en clair sur le VPS |
 | **4. Rattacher** | `join` d'un Ruche avec services | PostgreSQL et site en marche : même conteneur avant et après, données intactes, puis redémarrage ; chaque conflit refusé sans rien changer ; coupure en plein rattachement |
-| **5. Se parler** | services d'un namespace entre machines, `node` sur une porte | site sur le VPS avec base sur dsm01 dans les deux sens ; namespace étranger refusé |
+| **5. Se parler** | services d'un namespace entre machines, `node` sur une porte, relais entre machines cachées, changement de clé | site sur le VPS avec base sur dsm01 dans les deux sens ; namespace étranger refusé |
 | **6. Remplacer** | `move`, `node replace` | PostgreSQL déplacé, données comparées ; échec en cours de copie : retour à l'ancienne place |
 | **7. Recette** | guide « relier mes machines », mesures au repos, essai sur les vraies machines par romeo | rapport |
 

@@ -17,7 +17,7 @@
 - Contraintes des jalons 1 et 2 : un binaire statique musl x86_64 et aarch64, `clippy -D warnings`, `cargo deny`, licences permissives, `#![forbid(unsafe_code)]` hors `ruche-runtime` et `ruche-net`, erreurs avec code et aide, un commit par tâche, sortie des tests montrée.
 - **Une machine seule se comporte comme avant** : même démarrage immédiat, aucun port en plus, aucune instance remplacée à la mise à jour. L'état de dsm01 s'ouvre tel quel.
 - Nouvelles variantes de `Command` et `Applied` **à la fin** ; nouveaux champs d'objets en `#[serde(default)]` ; `Snapshot` inchangé, le reste va dans les blobs `cluster/…`.
-- Codes d'erreur `R13xx`. Jamais de clé maître, de valeur de secret ni de jeton dans un journal ou l'audit.
+- Codes d'erreur `R15xx`. Jamais de clé maître, de valeur de secret ni de jeton dans un journal ou l'audit.
 - Protocole `ruche-noeud/1`, TLS 1.3 seulement, certificat présenté des deux côtés, clé publique comparée au registre.
 - Délais : invitation 15 min ; battement 1 s ; délai openraft `15 000 à 16 000 ms`, soit 30 s environ avant reprise (l'essai montre 1,5 à 2 fois le délai) ; témoin 60 s ; retour du maître choisi après 5 min ; absent après 45 s ; rappel 1, 2, 4… 60 s ; écriture sans majorité refusée après 5 s.
 - Au repos : 1 Mio et 0,1 % d'un cœur au plus par machine reliée.
@@ -99,7 +99,7 @@ docs/guide-cluster.md                                                (nouveau)
 - `trait Service { fn appel(&self, de: Machine, genre: u8, corps: Vec<u8>) -> BoxFuture<Result<Vec<u8>, String>>; fn flux(&self, de: Machine, ouverture: Vec<u8>, f: Flux) -> BoxFuture<()>; }`.
 - `Lien::presences(&self) -> watch::Receiver<BTreeMap<u64, Presence>>`, `Presence { vu: Option<Instant>, aller_retour: Option<Duration>, version: String }`.
 
-- [x] **Étape 1 : tests qui échouent** — `calls_cross_in_both_directions_on_one_connection` ; `slow_call_does_not_block_others` ; `stream_opens_toward_a_peer_that_cannot_be_dialed` (A n'a pas d'adresse pour B : B rappelle) ; `local_address_is_tried_first` ; `redials_after_cut` (délais 1, 2, 4 s avec horloge tokio en pause) ; `removed_machine_is_cut_at_once` ; `same_identity_twice_is_refused` (la première connexion vivante reste, `R1304` journalisé) ; `frame_over_8_mib_is_refused`.
+- [x] **Étape 1 : tests qui échouent** — `calls_cross_in_both_directions_on_one_connection` ; `slow_call_does_not_block_others` ; `stream_opens_toward_a_peer_that_cannot_be_dialed` (A n'a pas d'adresse pour B : B rappelle) ; `local_address_is_tried_first` ; `redials_after_cut` (délais 1, 2, 4 s avec horloge tokio en pause) ; `removed_machine_is_cut_at_once` ; `same_identity_twice_is_refused` (la première connexion vivante reste, `R1504` journalisé) ; `frame_over_8_mib_is_refused`.
 - [x] **Étapes 2 et 3 :** trame = longueur sur 4 octets, numéro d'appel, genre, corps postcard ; 8 Mio au plus. Si les deux se sont appelées en même temps, garder la connexion ouverte par le plus petit `id`. Rappel d'un flux : jeton de 32 octets, valable 10 s, une fois.
 - [x] **Étape 4 :** `SO_PRIORITY` 6 sur la connexion de contrôle. Tests verts. Commit `add the node link with calls, streams and dial-back`.
 
@@ -113,9 +113,21 @@ docs/guide-cluster.md                                                (nouveau)
 - Jeton `ruche1.` + base64url(postcard { adresses, clé publique, secret de 32 octets }) ; seul le hachage BLAKE3 du secret est gardé, en mémoire.
 - CLI : `ruche node invite <nom> [--temoin] [--adresse hôte:port]…`, `ruche join [jeton]`.
 
-- [ ] **Étape 1 : tests qui échouent** — `invite_then_join_registers_both` ; `token_works_once` (`R1301`) ; `token_expires_after_15_minutes` (`R1301`, mesuré par la machine qui invite) ; `clock_skew_does_not_matter` (horloge de l'invité décalée de 2 ans) ; `altered_token_is_refused` ; `join_refused_when_services_exist` (`R1303`, « à venir » jusqu'à la tâche 17) ; `failed_join_changes_nothing` (dossier de données identique octet pour octet) ; `taken_name_is_refused` ; `join_prompt_hides_the_token` ; `invite_default_addresses` (noms des portes, puis adresses locales, avec `:443`).
-- [ ] **Étapes 2 et 3 :** pendant l'invitation, un client dont la clé est inconnue n'est admis que pour un seul appel, `Rejoindre { secret, cle, version }`, sur une configuration TLS à part. Les anciens dossiers `state/` et `master.check` de l'invité passent dans `avant-cluster-<date>/`.
-- [ ] **Étape 4 :** audit `node-invite` et `node-join` sans jeton. Tests verts. Commit `add node invite and join`.
+- [x] **Étape 1 : tests qui échouent** — `invite_then_join_registers_both` ; `token_works_once` (`R1501`) ; `token_expires_after_15_minutes` (`R1501`, mesuré par la machine qui invite) ; `clock_skew_does_not_matter` (horloge de l'invité décalée de 2 ans) ; `altered_token_is_refused` ; `join_refused_when_services_exist` (`R1503`, « à venir » jusqu'à la tâche 17) ; `failed_join_changes_nothing` (dossier de données identique octet pour octet) ; `taken_name_is_refused` ; `join_prompt_hides_the_token` ; `invite_default_addresses` (noms des portes, puis adresses locales, avec `:443`).
+- [x] **Étapes 2 et 3 :** pendant l'invitation, un client dont la clé est inconnue n'est admis que pour un seul appel, `Rejoindre { secret, cle, version }`, sur une configuration TLS à part. Les anciens dossiers `state/` et `master.check` de l'invité passent dans `avant-cluster-<date>/`.
+- [x] **Étape 4 :** audit `node-invite` et `node-join` sans jeton. Tests verts. Commit `add node invite and join`.
+
+### Tâche 4 bis : inviter une machine exposée depuis une machine cachée
+
+Ajoutée le 2026-12-27 (spec §8.2) : dsm01 peut n'avoir aucun port ouvert.
+
+**Fichiers :** `ruche/src/cluster/{mod,rejoindre}.rs`, `ruche-api/src/noeud.rs`, `ruche-cli/src/{lib,noeud}.rs` ; tests `ruche/tests/cluster.rs`.
+
+**Interfaces, produit :** `POST /v1/rejoindre/attente { adresses } -> { jeton, adresses }` ; `Invitation.jeton: Option<String>` ; jeton `ruche2.` de même forme que `ruche1.` ; CLI `ruche join --attendre [--adresse hôte:port]…` et `ruche node invite <nom> [--temoin] --jeton <jeton>` (jeton demandé, caché, si la valeur est `-`).
+
+- [ ] **Étape 1 : tests qui échouent** — `hidden_machine_invites_an_exposed_one` (la machine qui invite n'a aucune adresse joignable) ; `waiting_token_works_once` ; `waiting_token_is_not_a_join_token` et l'inverse (`R1502`) ; `waiting_refused_when_services_exist` (`R1503`) ; `failed_call_does_not_register_the_machine` ; `waiting_machine_refuses_a_registry_without_its_key`.
+- [ ] **Étapes 2 et 3 :** la machine qui attend n'admet qu'un appel `Rejoindre { secret, registre }`. Celle qui invite n'inscrit la nouvelle qu'après son accord ; une réponse perdue se redemande avec le même jeton.
+- [ ] **Étape 4 :** audit des deux côtés, sans jeton. Tests verts. Commit `let a hidden machine invite an exposed one`.
 
 ### Tâche 5 : voir, exclure, changer de port, et le banc à trois machines
 
@@ -125,7 +137,7 @@ docs/guide-cluster.md                                                (nouveau)
 - `GET /v1/noeuds`, `DELETE /v1/noeuds/<nom>`, `PUT /v1/noeuds/<nom>/port` ; CLI `ruche node`, `node evict`, `node port`.
 - `it-cluster.py` : trois démons dans trois espaces réseau d'une même machine, `maison` (dsm01 et pc) derrière un NAT nftables, `vps` avec une adresse publique ; fonctions `couper(a, b)`, `retablir()`, `tuer(m)`, `demarrer(m)`, `ruche(m, *args)`.
 
-- [ ] **Étape 1 : tests qui échouent** — rendu exact du tableau de la spec §2 ; `evict_cuts_the_link_and_lists_received_secrets` ; `cannot_evict_yourself` (`R1305`) ; 3M : `three_machines_join_with_two_commands_each`, `box_cut_then_back`, `reserved_port_replaces_443`.
+- [ ] **Étape 1 : tests qui échouent** — rendu exact du tableau de la spec §2 ; `evict_cuts_the_link_and_lists_received_secrets` ; `cannot_evict_yourself` (`R1505`) ; 3M : `three_machines_join_with_two_commands_each`, `box_cut_then_back`, `reserved_port_replaces_443`.
 - [ ] **Étapes 2 et 3 :** avec un port réservé, une écoute de plus et sa règle nftables dans `open_ports`. `ruche install` cite la règle à ajouter si un pare-feu est actif, et le 443 du panneau de l'hébergeur sur une adresse publique.
 - [ ] **Étape 4 :** refaire la mesure du §3.2 dans `it-cluster.py --mesure` et reporter les chiffres dans la spec. **Si rouvrir le lien dépasse 5 s au pire sous 800 visiteurs/s, prévenir romeo : sa règle demande alors un port réservé.**
 - [ ] **Étape 5 :** `docs/guide-cluster.md`, partie « relier ». Commit `add node list, evict and port`. **Pull request de l'étape 1.**
@@ -173,7 +185,7 @@ Règle d'application, la même partout : sans blob `cluster/registre`, une comma
 
 **Interfaces, produit :** `fn decider(v: &Vue) -> Option<Geste>`, pure, avec `Vue { moi, chef, chef_depuis, ordre, presents_depuis, a_jour, sans_chef_depuis, role }` et `enum Geste { Ceder(u64), Relayer }` ; `PUT /v1/noeuds/ordre` ; CLI `ruche node ordre <nom>…` et `ruche node role <nom> confiance|temoin`.
 
-- [ ] **Étape 1 : tests qui échouent** — table de `decider` : dsm01 revenu depuis 4 min 59 → rien, 5 min et à jour → `Ceder(dsm01)`, 5 min mais en retard → rien ; témoin chef avec une machine de confiance à jour → `Ceder` aussitôt ; témoin sans chef depuis 60 s et une autre machine joignable → `Relayer`, aucune joignable → rien. Puis `new_order_moves_master_at_once` ; `witness_first_in_order_refused` (`R1306`) ; `last_trusted_machine_cannot_become_witness` ; 3M : `master_killed_second_leads_within_45_s`, `master_returns_after_5_minutes` (délai réduit par `RUCHE_TEST_RETOUR`), `witness_alone_up_to_date_hands_over`.
+- [ ] **Étape 1 : tests qui échouent** — table de `decider` : dsm01 revenu depuis 4 min 59 → rien, 5 min et à jour → `Ceder(dsm01)`, 5 min mais en retard → rien ; témoin chef avec une machine de confiance à jour → `Ceder` aussitôt ; témoin sans chef depuis 60 s et une autre machine joignable → `Relayer`, aucune joignable → rien. Puis `new_order_moves_master_at_once` ; `witness_first_in_order_refused` (`R1506`) ; `last_trusted_machine_cannot_become_witness` ; 3M : `master_killed_second_leads_within_45_s`, `master_returns_after_5_minutes` (délai réduit par `RUCHE_TEST_RETOUR`), `witness_alone_up_to_date_hands_over`.
 - [ ] **Étapes 2 à 4 :** une boucle d'1 s lit les métriques et applique le geste. Tests verts. Commit `follow the chosen master order`.
 
 ### Tâche 10 : écrire de partout, et le mode sauvegarde
@@ -182,7 +194,7 @@ Règle d'application, la même partout : sans blob `cluster/registre`, une comma
 
 **Interfaces, produit :** `StateNode::write` transmet au chef par le lien, attend que la réponse soit appliquée ici, réessaie 2 s après une élection ; `StateError::{SansMajorite, ResultatInconnu, Temoin}` ; `enum Etat { Normal, Sauvegarde { depuis: Duration, absents: Vec<Name> } }` publié en `watch`.
 
-- [ ] **Étape 1 : tests qui échouent** — `write_from_second_is_readable_there` ; `write_during_election_succeeds` ; `isolated_write_refused_within_5_s` (`R1310`, 503) ; `cut_after_send_says_unknown` (`R1311`, puis la même commande relancée ne crée rien en double) ; `witness_refuses_apply` (`R1312`, cite dsm01) ; `backup_mode_allows_logs_status_unlock_restart` ; `local_stop_is_sent_on_return` ; rendu « en sauvegarde depuis 12 min : ne joint ni pc ni ionos » ; 3M : chaque ligne du tableau §4.6 de la spec, avec un service qui répond sans interruption sur les machines restées allumées.
+- [ ] **Étape 1 : tests qui échouent** — `write_from_second_is_readable_there` ; `write_during_election_succeeds` ; `isolated_write_refused_within_5_s` (`R1510`, 503) ; `cut_after_send_says_unknown` (`R1511`, puis la même commande relancée ne crée rien en double) ; `witness_refuses_apply` (`R1512`, cite dsm01) ; `backup_mode_allows_logs_status_unlock_restart` ; `local_stop_is_sent_on_return` ; rendu « en sauvegarde depuis 12 min : ne joint ni pc ni ionos » ; 3M : chaque ligne du tableau §4.6 de la spec, avec un service qui répond sans interruption sur les machines restées allumées.
 - [ ] **Étapes 2 à 4 :** un chef est en sauvegarde quand `last_quorum_acked` date de plus de 30 s ; une autre machine, quand elle ne joint personne depuis 45 s. `stop` et `start` isolés vont dans `Local`. Tests verts. Commit `add forwarded writes and backup mode`.
 
 ### Tâche 11 : audit de chaque machine, et repartir seul
@@ -191,7 +203,7 @@ Règle d'application, la même partout : sans blob `cluster/registre`, une comma
 
 **Interfaces, produit :** blob `cluster/audit/<id>` = (numéro, hachage) ; `ruche audit verify [--node <nom>]` ; `ruche node sauver`.
 
-- [ ] **Étape 1 : tests qui échouent** — `each_machine_keeps_its_chain` ; `rewritten_witness_audit_is_detected` ; `tracing_refused_without_majority` ; `old_audit_still_verifies` ; `rescue_needs_two_shares` ; `rescue_shows_age_and_asks_to_type_the_name` ; `rescue_keeps_all_objects` ; `returning_machine_sees_higher_generation_and_steps_aside` ; `rescue_refused_while_majority_exists` (`R1313`).
+- [ ] **Étape 1 : tests qui échouent** — `each_machine_keeps_its_chain` ; `rewritten_witness_audit_is_detected` ; `tracing_refused_without_majority` ; `old_audit_still_verifies` ; `rescue_needs_two_shares` ; `rescue_shows_age_and_asks_to_type_the_name` ; `rescue_keeps_all_objects` ; `returning_machine_sees_higher_generation_and_steps_aside` ; `rescue_refused_while_majority_exists` (`R1513`).
 - [ ] **Étapes 2 et 3 :** `node sauver` écrit un `raft.redb` neuf à partir du contenu courant, avec un seul votant et `generation + 1` ; l'acte est signé par une clé Ed25519 dérivée de la clé maître (`ruche_secrets::derive_key`, étiquette `cluster/sauver`), dont la clé publique est au registre. Il n'est pas demandé à openraft de forcer une majorité.
 - [ ] **Étape 4 :** guide, partie « maître et pannes ». Commit `audit per machine and rescue a lost cluster`. **Pull request de l'étape 2.**
 
@@ -205,7 +217,7 @@ Règle d'application, la même partout : sans blob `cluster/registre`, une comma
 
 **Interfaces, produit :** `ServiceSpec.node: Option<Name>` et `PersonneSpec.node: Option<Name>`, `#[serde(default)]` ; `fn place(&ServiceSpec, &Registre) -> u64` (absent = fondateur). À l'`apply` dans un cluster, un `node` absent est rempli : celui de l'objet déjà en place, sinon le premier de l'ordre.
 
-- [ ] **Étape 1 : tests qui échouent** — `unknown_node_lists_known_names` (`R1320`) ; `node_refused_when_alone` ; `node_not_in_config_hash` (valeur figée de `main`) ; `election_moves_nothing` ; `stateful_service_cannot_change_node` (`R1321`) ; `stateless_service_starts_there_before_stopping_here` ; `same_uid_on_two_machines_is_two_people` ; `each_machine_runs_only_its_services` ; `porte_follows_its_service` ; `evict_keeps_objects_and_marks_them_absent`.
+- [ ] **Étape 1 : tests qui échouent** — `unknown_node_lists_known_names` (`R1520`) ; `node_refused_when_alone` ; `node_not_in_config_hash` (valeur figée de `main`) ; `election_moves_nothing` ; `stateful_service_cannot_change_node` (`R1521`) ; `stateless_service_starts_there_before_stopping_here` ; `same_uid_on_two_machines_is_two_people` ; `each_machine_runs_only_its_services` ; `porte_follows_its_service` ; `evict_keeps_objects_and_marks_them_absent`.
 - [ ] **Étapes 2 à 4 :** `node::services` et la table des routes filtrent sur la machine courante. Le basculement sans volume : l'ancienne place attend de voir « prête » dans l'état publié par la nouvelle. Tests verts. Commit `place services on a chosen machine`.
 
 ### Tâche 13 : secrets et volumes, en mémoire
@@ -214,7 +226,7 @@ Règle d'application, la même partout : sans blob `cluster/registre`, une comma
 
 **Interfaces, produit :** appel `Remise { namespaces, versions } -> Lot { valeurs, volumes, certificats }` (`Zeroize`, `Debug` masqué) ; `trait Coffre { fn valeur(&self, ns, nom) -> …; async fn cle_volume(&self, ns) -> …; }`, tenu par `Keyring` s'il est déverrouillé, sinon par le dernier `Lot`.
 
-- [ ] **Étape 1 : tests qui échouent** — `witness_gets_only_its_secrets` (demande d'un autre secret refusée et auditée) ; `nothing_readable_on_witness_disk` (`grep` des valeurs et des clés dans tout son dossier) ; `restarted_witness_starts_without_shares` ; `restarted_witness_waits_when_no_unlocked_machine` (raison dans `status`) ; `locked_second_runs_its_services` ; `changed_secret_reaches_the_witness` ; `unlock_works_alone_in_backup_mode` ; `rekey_locks_the_other_trusted_machine` (`R1322`, demande les nouvelles parts, puis efface ses traces de l'ancienne clé) ; `witness_never_asks_shares` ; 3M : PostgreSQL sur `vps`, coupé puis tué : relancé, données intactes.
+- [ ] **Étape 1 : tests qui échouent** — `witness_gets_only_its_secrets` (demande d'un autre secret refusée et auditée) ; `nothing_readable_on_witness_disk` (`grep` des valeurs et des clés dans tout son dossier) ; `restarted_witness_starts_without_shares` ; `restarted_witness_waits_when_no_unlocked_machine` (raison dans `status`) ; `locked_second_runs_its_services` ; `changed_secret_reaches_the_witness` ; `unlock_works_alone_in_backup_mode` ; `rekey_locks_the_other_trusted_machine` (`R1522`, demande les nouvelles parts, puis efface ses traces de l'ancienne clé) ; `witness_never_asks_shares` ; 3M : PostgreSQL sur `vps`, coupé puis tué : relancé, données intactes.
 - [ ] **Étapes 2 à 4 :** l'autorisation se lit dans l'état : un secret est remis si un service placé sur le demandeur le référence. Un maître élu mais verrouillé l'affiche dans `status`. Tests verts. Commit `hand out secrets in memory only`.
 
 ### Tâche 14 : certificats
@@ -234,9 +246,21 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.1).
 
 **Interfaces, produit :** `RouteTable.ailleurs: BTreeMap<String, u64>` (nom d'hôte → machine) ; `trait Relais { fn ouvrir(&self, machine: u64, tete: Tete) -> BoxFuture<io::Result<Flux>>; }`, `Tete { visiteur: SocketAddr, port: u16 }` ; `serve_https` prend aussi les connexions qui arrivent par le lien, avec leur adresse de visiteur.
 
-- [ ] **Étape 1 : tests qui échouent**, chacun entrant par une autre machine que celle du service — `websocket_crosses`, `large_upload_crosses`, `tls12_crosses` ; `visitor_address_crosses` et `visitor_address_cannot_be_forged` ; `rate_limit_counts_the_visitor_not_the_relay` ; `relay_holds_no_certificate` ; `certificate_is_obtained_through_the_relay` (Pebble) ; `relayed_once_only` ; `dead_machine_closes_quickly_and_spares_other_sites` ; `redirect_is_answered_at_the_entrance` ; `restricted_sources_refused_through_witness` ; `container_reaches_a_site_of_another_machine` et le même sans `envol` : refusé ; `one_host_on_two_machines_is_refused` (`R1324`) ; 3M : **chaque site demandé par chacune des trois entrées**, avant et pendant une coupure de la box.
+- [ ] **Étape 1 : tests qui échouent**, chacun entrant par une autre machine que celle du service — `websocket_crosses`, `large_upload_crosses`, `tls12_crosses` ; `visitor_address_crosses` et `visitor_address_cannot_be_forged` ; `rate_limit_counts_the_visitor_not_the_relay` ; `relay_holds_no_certificate` ; `certificate_is_obtained_through_the_relay` (Pebble) ; `relayed_once_only` ; `dead_machine_closes_quickly_and_spares_other_sites` ; `redirect_is_answered_at_the_entrance` ; `restricted_sources_refused_through_witness` ; `container_reaches_a_site_of_another_machine` et le même sans `envol` : refusé ; `one_host_on_two_machines_is_refused` (`R1524`) ; 3M : **chaque site demandé par chacune des trois entrées**, avant et pendant une coupure de la box.
 - [ ] **Étapes 2 et 3 :** lire le nom avec `LazyConfigAcceptor` en gardant les octets lus, pour les rejouer au relais. Aucun déchiffrement à l'entrée.
 - [ ] **Étape 4 :** Tests verts. Guide : enregistrement CAA. Commit `route a request from any machine`.
+
+### Tâche 14 ter : machines d'entrée
+
+Ajoutée le 2026-12-27 à la demande de romeo (spec §8.2).
+
+**Fichiers :** créer `ruche-proxy/src/visiteur.rs` ; `ruche-proxy/src/https.rs`, `ruche-state/src/registre.rs`, `ruche/src/{edge,cluster/mod}.rs`, `ruche-api/src/noeud.rs`, `ruche-cli/src/noeud.rs` ; tests `ruche-proxy/tests/entree.rs`, `ruche/tests/cluster.rs`, `it-cluster.py`.
+
+**Interfaces, produit :** `Machine.entree: Option<Entree { repartiteurs: Vec<IpAddr> }>` ; `PUT /v1/noeuds/<nom>/entree` ; CLI `ruche node entree <nom> oui|non [--repartiteur ip]…` ; `ruche node` montre la colonne `ENTRÉE` et la ligne CAA de chaque nom.
+
+- [ ] **Étape 1 : tests qui échouent** — `hidden_machine_ignores_internet_visitors` et `hidden_machine_serves_private_addresses` ; `proxy_header_read_from_declared_balancer_only` ; `forged_proxy_header_is_refused` ; `truncated_proxy_header_does_not_block` ; `two_entrances_reach_the_same_hidden_service` ; `certificate_is_obtained_through_either_entrance` (Pebble) ; `missing_caa_is_reported` ; `single_machine_is_an_entrance` (rien ne change pour une machine seule).
+- [ ] **Étapes 2 et 3 :** protocole PROXY v2 lu avant la poignée de main TLS, 1 s et 536 octets au plus. Une mise à jour d'un cluster existant garde toutes ses machines en entrée jusqu'au premier `node entree`.
+- [ ] **Étape 4 :** guide : exposer une machine, répartiteur en TCP, CAA. Tests verts. Commit `choose which machines face the internet`.
 
 ### Tâche 15 : piloter à distance
 
@@ -244,7 +268,7 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.1).
 
 **Interfaces, produit :** appels `Etats`, `Relancer`, flux `Journal { service, suivre, lignes }` ; `status` gagne la colonne `MACHINE` seulement en cluster.
 
-- [ ] **Étape 1 : tests qui échouent** — `status_shows_all_machines` ; `absent_machine_shows_last_known_state_with_age` ; `logs_follow_crosses_the_link` ; `restart_stop_start_reach_the_right_machine` ; `witness_status_is_local_only` ; `witness_cannot_order_others` (appel `Relancer` venant du témoin refusé et audité) ; `debug_and_load_on_another_machine_say_where_to_run` (`R1323`) ; `status_unchanged_when_alone`.
+- [ ] **Étape 1 : tests qui échouent** — `status_shows_all_machines` ; `absent_machine_shows_last_known_state_with_age` ; `logs_follow_crosses_the_link` ; `restart_stop_start_reach_the_right_machine` ; `witness_status_is_local_only` ; `witness_cannot_order_others` (appel `Relancer` venant du témoin refusé et audité) ; `debug_and_load_on_another_machine_say_where_to_run` (`R1523`) ; `status_unchanged_when_alone`.
 - [ ] **Étapes 2 à 4 :** Tests verts, `ruche completion` propose les machines. Guide, partie « placer ». Commit `operate services on any machine`. **Pull request de l'étape 3.**
 
 ---
@@ -266,7 +290,7 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.1).
 
 **Interfaces, produit :** blobs `cluster/volume/<id>/<namespace>` = clé de volume d'origine, scellée ; `Coffre::cle_volume` la rend avant toute clé dérivée. Fichier `rattachement.json` sur l'invité : `prepare` puis `valide`.
 
-- [ ] **Étape 1 : tests qui échouent** — `join_needs_unlock_when_services_exist` (`R1302`, sur les deux machines) ; VM : `containers_keep_running` (mêmes identifiants et heures de démarrage), `postgres_data_readable_after_reboot`, `new_volume_in_old_namespace_works` ; `stopped_service_stays_stopped` ; `power_cut_at_each_step` (arrêt net après chaque écriture : la machine est seule ou rattachée, jamais entre les deux) ; `old_state_kept_and_path_shown` ; `conflict_changes_nothing_on_either_side`.
+- [ ] **Étape 1 : tests qui échouent** — `join_needs_unlock_when_services_exist` (`R1502`, sur les deux machines) ; VM : `containers_keep_running` (mêmes identifiants et heures de démarrage), `postgres_data_readable_after_reboot`, `new_volume_in_old_namespace_works` ; `stopped_service_stays_stopped` ; `power_cut_at_each_step` (arrêt net après chaque écriture : la machine est seule ou rattachée, jamais entre les deux) ; `old_state_kept_and_path_shown` ; `conflict_changes_nothing_on_either_side`.
 - [ ] **Étapes 2 et 3 :** ordre : l'invité écrit `prepare` ; le cluster écrit objets, secrets rescellés, clés de volume et registre en **une seule** commande ; l'invité écrit `valide`, puis change de dossier d'état. Au redémarrage avec `prepare` seul, il demande au cluster s'il est au registre, et ne décide rien tant qu'il n'a pas la réponse.
 - [ ] **Étape 4 :** Tests verts. Commit `adopt a machine with running services`.
 
@@ -295,6 +319,8 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.1).
 | §6 rattacher | 16, 17 |
 | §7 `node sauver` | 11 |
 | §8.1 entrée par n'importe quelle machine | 14 bis |
+| §8.2 machine cachée qui invite ; entrées, répartiteur, CAA | 4 bis ; 14 ter |
+| §8.2 relais entre machines cachées, changement de clé | plan suivant |
 | §7 `move`, `node replace` ; §8 entre services, `node` sur une porte | plan suivant |
 | §10 contraintes, audit, versions | 3 (version annoncée), 5, 11, 18 |
 
@@ -303,4 +329,4 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.1).
 | Spec | Plan | Raison |
 |---|---|---|
 | Trois VM pour les essais (§12) | trois espaces réseau sur une machine, puis les vraies machines | sans KVM ici, trois VM rendraient chaque essai trop lent pour être lancé à chaque commit |
-| `R1303` : `join` refusé s'il y a des services | seulement jusqu'à l'étape 4 | livraison par étapes |
+| `R1503` : `join` refusé s'il y a des services | seulement jusqu'à l'étape 4 | livraison par étapes |
