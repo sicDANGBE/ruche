@@ -13,7 +13,13 @@ ruche:
     ruche_http_port: 80 # ouvert seulement si une porte l'autorise
 
     # Fichier-disque de Ruche : c'est aussi le maximum qu'il peut occuper.
+    # Augmentez-le et relancez le playbook : il grandit sans arrêter Ruche.
     ruche_taille: 20G
+
+    # Facultatif : où sont les données (défaut : /var/lib/ruche.img). Un fichier
+    # sur un autre disque, ou, conseillé en production, un volume LVM ou un
+    # disque entier, vierge, réservé à Ruche. ruche_taille est alors ignoré.
+    # ruche_disque: /dev/vg0/ruche
 
     # À mettre à true si le disque du serveur n'est pas chiffré (LUKS).
     ruche_accepter_disque_non_chiffre: false

@@ -37,7 +37,7 @@ Puis **sur le serveur, en root**. Ansible ne voit jamais les parts de la clé :
 ```sh
 ruche init               # affiche 3 parts : rangez-les à 3 endroits
 systemctl start ruche
-ruche unlock             # 2 parts, une par ligne, puis Ctrl-D
+ruche unlock             # 2 parts, une par ligne ; rien ne s'affiche
 ruche status
 ```
 
@@ -47,7 +47,7 @@ l'étape 6.
 | Sur le serveur | |
 |---|---|
 | `/usr/local/bin/ruche` | le binaire |
-| `/var/lib/ruche.img`, monté sur `/var/lib/ruche` | toutes les données, dans un fichier de taille fixe (`ruche_taille`) : Ruche ne peut pas remplir le disque du serveur |
+| `/var/lib/ruche.img`, monté sur `/var/lib/ruche` | toutes les données, dans un fichier de taille fixe (`ruche_taille`) : Ruche ne peut pas remplir le disque du serveur. `ruche_disque` le place ailleurs |
 | `ruche.service`, `var-lib-ruche.mount` | les unités systemd |
 
 ## 3. Recevoir le HTTPS
@@ -65,9 +65,54 @@ répondent plus en HTTPS jusqu'à `ruche unlock`. Il en va de même après un
 redémarrage du serveur. Gardez 2 parts à portée de main. Un nouveau pare-feu ne
 s'applique, lui aussi, qu'au déverrouillage.
 
-`ruche_taille` ne sert qu'à la création du fichier-disque.
+## 5. Donner plus de place à Ruche
 
-## 5. Retirer
+Les données de Ruche sont à part pour qu'il ne puisse jamais remplir le disque
+du système. Cet espace grandit **pendant que Ruche tourne**, sans arrêt ni
+`ruche unlock`. Il ne se réduit pas.
+
+| `ruche_disque` | Pour l'agrandir |
+|---|---|
+| un fichier (défaut, `/var/lib/ruche.img`) | augmentez `ruche_taille`, relancez le playbook |
+| un volume LVM, **conseillé en production** | `lvextend -r -L +100G /dev/vg0/ruche` sur le serveur |
+| un disque entier, agrandi chez l'hébergeur | relancez le playbook |
+
+Avec LVM, un disque ajouté au serveur (ici `/dev/sdc`, vierge) rejoint l'espace de Ruche ainsi :
+
+```sh
+pvcreate /dev/sdc
+vgextend vg0 /dev/sdc
+lvextend -r -l +100%FREE /dev/vg0/ruche
+```
+
+Le volume repose alors sur les deux disques : si l'un meurt, les données sont
+perdues. Il faut du RAID dessous, ou des sauvegardes ailleurs.
+
+Pour un disque entier, donnez son nom stable (`/dev/disk/by-id/…`) : `/dev/sdb`
+peut changer au redémarrage. Le playbook formate un disque vierge, et refuse
+celui qui contient déjà autre chose.
+
+### Changer de disque
+
+Passer du fichier à un autre emplacement demande, lui, un arrêt des services et
+un `ruche unlock`.
+
+1. `ansible-playbook desinstaller.yml` : arrête tout, garde les données.
+2. Sur le serveur, en root, selon la destination :
+
+   ```sh
+   # un fichier sur un autre disque
+   cp --sparse=never /var/lib/ruche.img /srv/ssd/ruche.img
+   # ou un volume LVM ou un disque vierge, au moins aussi grand que le fichier
+   dd if=/var/lib/ruche.img of=/dev/vg0/ruche bs=4M conv=fsync status=progress
+   ```
+
+3. `mv /var/lib/ruche.img /var/lib/ruche.img.ancien`, à effacer une fois les
+   services vérifiés.
+4. Mettez le nouveau chemin dans `ruche_disque`, puis `ansible-playbook installer.yml`
+   et `ruche unlock`. L'espace en plus est pris au passage.
+
+## 6. Retirer
 
 ```sh
 ansible-playbook desinstaller.yml                                 # garde les données

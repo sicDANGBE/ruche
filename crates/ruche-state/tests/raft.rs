@@ -243,3 +243,53 @@ async fn opens_milestone1_state() {
     );
     node.shutdown().await;
 }
+
+/// Une valeur remplacée ne doit plus se trouver nulle part dans le fichier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forgotten_values_leave_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("raft.redb");
+    let holds = |needle: &[u8]| {
+        let b = std::fs::read(&file).unwrap();
+        b.windows(needle.len()).any(|w| w == needle)
+    };
+    let (old, new) = (
+        b"ancienne-valeur-0123".to_vec(),
+        b"nouvelle-valeur-4567".to_vec(),
+    );
+    let node = StateNode::open(dir.path(), 1, opts(10)).await.unwrap();
+    for i in 0..30 {
+        node.write(web(&format!("s{i}"))).await.unwrap();
+        let (key, value) = (format!("k{}", i % 3), old.clone());
+        node.write(Command::PutBlob { key, value }).await.unwrap();
+    }
+    let all = (0..3).map(|i| (format!("k{i}"), new.clone())).collect();
+    assert_eq!(
+        node.write(Command::PutBlobs(all)).await.unwrap(),
+        Applied::Blob
+    );
+    assert!(holds(&old), "le test ne prouve rien sans reste");
+    // Une sauvegarde par lien dur ne doit pas être effacée.
+    let backup = dir.path().join("copie");
+    std::fs::hard_link(&file, &backup).unwrap();
+
+    node.forget_past().await.unwrap();
+    assert!(!holds(&old), "ancienne valeur encore dans le fichier");
+    assert!(holds(&new));
+    let kept = std::fs::read(&backup).unwrap();
+    assert!(kept.windows(old.len()).any(|w| w == old));
+    std::fs::remove_file(&backup).unwrap();
+
+    // Une deuxième fois sans rien de neuf, puis on écrit et on relit.
+    node.forget_past().await.unwrap();
+    node.write(web("apres")).await.unwrap();
+    node.shutdown().await;
+    // Reste d'une réécriture coupée.
+    std::fs::write(dir.path().join("raft.neuf"), "moitié").unwrap();
+    let node = StateNode::open(dir.path(), 1, opts(10_000)).await.unwrap();
+    node.wait_applied(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(node.read().revision(), 31);
+    assert_eq!(node.read().blob("k2"), Some(&new[..]));
+    assert!(!dir.path().join("raft.neuf").exists());
+    node.shutdown().await;
+}

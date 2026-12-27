@@ -8,6 +8,7 @@ mod image;
 mod journal;
 mod load;
 mod logs;
+mod master;
 mod mfa;
 mod secret;
 mod status;
@@ -91,8 +92,18 @@ pub enum Commande {
         #[arg(long)]
         acme_racine: Option<PathBuf>,
     },
-    /// Déverrouille Ruche avec 2 parts sur 3 (lues sur l'entrée standard).
+    /// Déverrouille Ruche avec 2 parts sur 3 (saisie masquée, ou tube).
     Unlock,
+    /// Change la clé maître : 3 parts neuves, les anciennes n'ouvrent plus rien.
+    ///
+    /// Demande 2 parts actuelles, affiche les 3 nouvelles, puis en redemande 2
+    /// pour vérifier qu'elles sont bien rangées. Avant cette vérification, rien
+    /// ne change. Les services continuent de tourner, les secrets et les
+    /// volumes gardent leur contenu.
+    ///
+    /// Une copie du disque faite avant le changement s'ouvre toujours avec les
+    /// anciennes parts : voir docs/guide-demarrage.md.
+    Rekey,
     /// Envoie des fichiers d'objets (un fichier ou un dossier de *.toml).
     #[command(after_help = "Exemples :
   ruche apply -f objets/ --dry-run   vérifie tout, n'envoie rien
@@ -486,7 +497,8 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         Commande::Check { .. } | Commande::Init { .. } | Commande::Server { .. } => {
             return None;
         }
-        Commande::Unlock => unlock(&api).await,
+        Commande::Unlock => master::unlock(&api).await,
+        Commande::Rekey => master::rekey(&api).await,
         Commande::Join { .. } => not_yet("`ruche join`"),
         Commande::Node {
             action: NodeAction::Evict { .. },
@@ -694,48 +706,6 @@ async fn delete(api: &ApiClient, kind: &str, name: &str, ns: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok((_, body)) => fail(error_text(&body)),
-        Err(e) => fail(e),
-    }
-}
-
-async fn unlock(api: &ApiClient) -> ExitCode {
-    use std::io::{BufRead, IsTerminal};
-    let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        eprintln!("Collez 2 parts de la clé maître, une par ligne :");
-    }
-    let mut shares = Vec::new();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        let line = line.trim().to_owned();
-        if !line.is_empty() {
-            shares.push(line);
-        }
-        if shares.len() == 2 && std::io::stdin().is_terminal() {
-            break;
-        }
-    }
-    match api
-        .request(
-            "POST",
-            "/v1/unlock",
-            Some(shares.join("\n").into_bytes()),
-            &[],
-        )
-        .await
-    {
-        Ok((200, _)) => {
-            println!("✓ Ruche est déverrouillé");
-            ExitCode::SUCCESS
-        }
-        Ok((_, body)) => {
-            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            eprintln!("erreur : {}", v["erreur"].as_str().unwrap_or("refusé"));
-            if let Some(h) = v["aide"].as_str() {
-                eprintln!("   = aide : {h}");
-            }
-            ExitCode::FAILURE
-        }
         Err(e) => fail(e),
     }
 }

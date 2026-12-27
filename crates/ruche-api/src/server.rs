@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::net::UnixListener;
 
 use crate::audit::{Trail, TrailError, unavailable};
+use crate::rekey::RekeyError;
 use crate::session::Mode;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -64,6 +65,20 @@ pub trait Sealer: Send + Sync {
     /// Déverrouille avec des parts de la clé maître (texte, une par ligne).
     fn unlock(&self, _shares: &[String]) -> Result<(), String> {
         Err("déverrouillage non pris en charge par ce serveur".into())
+    }
+    /// Prépare une clé maître neuve, prouvée par des parts de l'actuelle, et
+    /// rend ses parts. Rien ne change avant [`Sealer::rekey_confirm`].
+    fn rekey_begin(&self, _shares: &[String]) -> Result<Vec<String>, RekeyError> {
+        Err(RekeyError::Locked)
+    }
+    /// Met en service la clé préparée, prouvée par ses parts. Faux si des
+    /// traces de l'ancienne restent à effacer du disque.
+    fn rekey_confirm<'a>(
+        &'a self,
+        _shares: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, RekeyError>> + Send + 'a>>
+    {
+        Box::pin(async { Err(RekeyError::NotPending) })
     }
 }
 
@@ -470,6 +485,8 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         ),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
+        (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
+        (Method::POST, ["rekey", "confirmation"]) => crate::rekey::confirm(ctx, id, req).await,
         (Method::GET, ["audit"]) => crate::audit::list(ctx, id, &query).await,
         (Method::GET, ["audit", "verify"]) => crate::audit::verify(ctx, id).await,
         (Method::POST, ["mfa", "enrolement"]) => crate::mfa::own(ctx, id, req, false).await,
@@ -853,23 +870,29 @@ pub(crate) async fn put(
     }
 }
 
-async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
-    // Réservé à l'admin plateforme : même droit qu'écrire la politique socle.
+/// Parts de la clé maître envoyées pour `action`, une par ligne. Réservé à
+/// l'admin plateforme : même droit qu'écrire la politique socle.
+pub(crate) async fn shares(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    req: Request<Incoming>,
+) -> Result<Vec<String>, Response<Body>> {
     if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform()) {
-        note(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
-        return error(StatusCode::FORBIDDEN, r, None);
+        note(ctx, id, action, "plateforme", Outcome::Refus).await;
+        return Err(error(StatusCode::FORBIDDEN, r, None));
     }
-    let body = match read_body(req).await {
-        Ok(b) => b,
+    let body = read_body(req).await?;
+    let text = String::from_utf8_lossy(&body);
+    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    Ok(lines.map(str::to_owned).collect())
+}
+
+async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
+    let shares = match shares(ctx, id, "unlock", req).await {
+        Ok(s) => s,
         Err(r) => return r,
     };
-    let text = String::from_utf8_lossy(&body).into_owned();
-    let shares: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect();
     match ctx.sealer.unlock(&shares) {
         Ok(()) => {
             note(ctx, id, "unlock", "plateforme", Outcome::Ok).await;
@@ -881,7 +904,9 @@ async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Resp
             error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 e,
-                Some("donnez 2 des 3 parts affichées par `ruche init`, une par ligne"),
+                Some(
+                    "donnez 2 des 3 parts affichées par `ruche init`, ou par le dernier `ruche rekey`",
+                ),
             )
         }
     }

@@ -10,14 +10,15 @@
   gather_facts: false
   tags: verifier
   vars: &reglages
-    ruche_image_disque: /var/lib/ruche.img
+    ruche_support: "{{ ruche_disque | default('/var/lib/ruche.img') }}"
+    ruche_sur_fichier: "{{ not ruche_support.startswith('/dev/') }}"
   tasks:
     - name: Lancer le contrôle (lecture seule)
       ansible.builtin.script:
         cmd: >-
           verifier.py
           --https {{ ruche_https_port }} --http {{ ruche_http_port }}
-          --image {{ ruche_image_disque }} --taille {{ ruche_taille }}
+          --disque {{ ruche_support }} --taille {{ ruche_taille | default('20G') }}
           {{ '--accepter-disque-non-chiffre' if ruche_accepter_disque_non_chiffre | bool else '' }}
         executable: python3
       register: ruche_controle
@@ -61,10 +62,25 @@
           chmod 0600 "$IMG.tmp"
           mkfs.ext4 -q -F -m 0 -L ruche -O encrypt "$IMG.tmp"
           mv "$IMG.tmp" "$IMG"
-        creates: "{{ ruche_image_disque }}"
+        creates: "{{ ruche_support }}"
       environment:
-        IMG: "{{ ruche_image_disque }}"
-        TAILLE: "{{ ruche_taille }}"
+        IMG: "{{ ruche_support }}"
+        TAILLE: "{{ ruche_taille | default('20G') }}"
+      when: ruche_sur_fichier
+
+    - name: Formater le disque dédié à Ruche, s'il est vierge
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          contenu=$(wipefs -n "$DISQUE")
+          [ -z "$contenu" ] || exit 0
+          mkfs.ext4 -q -m 0 -L ruche -O encrypt "$DISQUE"
+          echo formaté
+      environment:
+        DISQUE: "{{ ruche_support }}"
+      register: ruche_formatage
+      changed_when: "'formaté' in ruche_formatage.stdout"
+      when: not ruche_sur_fichier
 
     - name: Copier les unités systemd
       ansible.builtin.template:
@@ -96,6 +112,28 @@
         daemon_reload: true
         enabled: true
         state: started
+
+    - name: Agrandir le disque de Ruche, sans l'arrêter
+      ansible.builtin.shell:
+        # Chaque étape est sans effet si elle est déjà faite : après une coupure,
+        # une relance termine le travail. Rien ici ne réduit.
+        cmd: |
+          set -e
+          peripherique=$(findmnt -no SOURCE /var/lib/ruche)
+          if [ -f "$SUPPORT" ]; then
+            avant=$(stat -Lc %s "$SUPPORT")
+            if [ "$(numfmt --from=iec "$TAILLE")" -gt "$avant" ]; then
+              fallocate -l "$TAILLE" "$SUPPORT" || { truncate -s "$avant" "$SUPPORT"; exit 1; }
+            fi
+            losetup -c "$peripherique"
+          fi
+          resize2fs "$peripherique" 2>&1
+      environment:
+        SUPPORT: "{{ ruche_support }}"
+        TAILLE: "{{ ruche_taille | default('20G') }}"
+        LC_ALL: C
+      register: ruche_agrandissement
+      changed_when: "'is now' in ruche_agrandissement.stdout"
 
     - name: Copier le binaire
       ansible.builtin.copy:
