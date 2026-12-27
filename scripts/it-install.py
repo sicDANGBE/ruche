@@ -618,10 +618,17 @@ def main():
     assert "ne revient pas en arrière" in sh(f"{url} ruche update 0.0.1", 1)
     assert sh(f"sha256sum {BIN}") == empreinte and pid() == avant
     publier()
+    portier = demon("ruche-entree")
     assert "déverrouillé" in sh(f"{url} ruche update", 0, "")
+    assert demon("ruche-entree") == portier, "entrée relancée alors qu'elle n'a pas changé"
     assert sh(f"sha256sum {BIN}") != empreinte and not verrouille() and pid() == avant
     assert not os.path.exists("/usr/local/bin/.ruche-update")
     assert open(CONF, encoding="utf-8").read() == conf
+
+    print("== une unité modifiée relance l'entrée")
+    sh("echo '# autre' >> /etc/systemd/system/ruche-entree.service")
+    assert "déverrouillé" in sh("ruche install", 0, "")
+    assert demon("ruche-entree") not in (0, portier)
 
     print("== agrandir sans redémarrer")
     depuis = sh("systemctl show -p ActiveEnterTimestamp ruche")
