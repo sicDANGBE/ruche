@@ -307,6 +307,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         r = api => return Err(format!("l'API s'est arrêtée : {r:?}")),
     }
     ruche_journal::info!("arrêt (les conteneurs continuent de tourner)");
+    cluster.passer_la_main().await;
     cluster.arreter();
     if let Some(m) = machines {
         m.abort();

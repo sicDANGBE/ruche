@@ -13,6 +13,7 @@ mod logs;
 mod master;
 mod mfa;
 mod noeud;
+mod plan;
 mod rendu;
 mod secret;
 mod status;
@@ -659,6 +660,14 @@ pub enum NodeAction {
         #[arg(required = true, add = Noms::new(complete::nodes))]
         noms: Vec<String>,
     },
+    /// Montre dans quel ordre mettre à jour les machines, sans rien lancer.
+    ///
+    /// Avec le binaire de la nouvelle version, avant de l'installer :
+    /// `./ruche-x86_64 node plan`.
+    Plan {
+        /// Version voulue ; sinon, celle de ce programme.
+        version: Option<String>,
+    },
     /// Change ce qu'une machine a le droit de faire.
     Role {
         /// Machine.
@@ -705,6 +714,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(NodeAction::Ordre { noms }),
             ..
         } => noeud::order(&api, noms).await,
+        Commande::Node {
+            action: Some(NodeAction::Plan { version }),
+            ..
+        } => plan::afficher(&api, version.as_deref()).await,
         Commande::Node {
             action: Some(NodeAction::Role { nom, role }),
             ..

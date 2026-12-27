@@ -214,7 +214,7 @@ pub(crate) async fn stop_or_start(
         };
         if let Err(e) = ctx.state.write(command).await {
             note(ctx, id, action, &target, Outcome::Erreur).await;
-            return crate::server::error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None);
+            return crate::noeud::ecriture_refusee(&e);
         }
         ruche_journal::info!("{key} : {done} par {}", id.name);
     }

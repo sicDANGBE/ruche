@@ -16,6 +16,10 @@ pub(super) struct Delais {
     pub relais: Duration,
     /// Silence de la majorité avant qu'un maître se dise en sauvegarde.
     pub isolement: Duration,
+    /// Entre deux confirmations d'une place déjà prise.
+    pub confirmer: Duration,
+    /// Entre deux comparaisons des copies.
+    pub controle: Duration,
 }
 
 impl Delais {
@@ -25,6 +29,8 @@ impl Delais {
             retour: election * 20,
             relais: election * 4,
             isolement: election * 2,
+            confirmer: election * 2,
+            controle: election * 40,
         }
     }
 }

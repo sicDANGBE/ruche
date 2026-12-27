@@ -944,3 +944,77 @@ fn leaving_gives_the_old_state_back() {
     jusqua("a seule", || a.noeuds().len() == 1);
     b.appliquer(&espace("apres"));
 }
+
+#[test]
+fn a_stopping_master_names_its_successor() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut a, b, c) = trio_votant(d.path());
+    let pid = nix::unistd::Pid::from_raw(a.child.id().cast_signed());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    a.child.wait().unwrap();
+    // Bien avant une élection.
+    let debut = Instant::now();
+    jusqua("b est maître", || maitre(&b).as_deref() == Some("b"));
+    assert!(
+        debut.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        debut.elapsed()
+    );
+    c.appliquer(&espace("pendant"));
+}
+
+/// Abîme, dans le journal d'une machine arrêtée, le dernier ordre qui contient
+/// `texte`.
+fn abimer(data: &Path, texte: &str) {
+    use redb::{ReadableDatabase, ReadableTable};
+    const LOG: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("log");
+    let fichiers = std::fs::read_dir(data.join("state")).unwrap();
+    let base = fichiers.map(|f| f.unwrap().path());
+    let base = base
+        .filter(|p| p.is_file())
+        .max_by_key(|p| p.metadata().unwrap().len());
+    let db = redb::Database::open(base.unwrap()).unwrap();
+    let lu = db.begin_read().unwrap().open_table(LOG).unwrap();
+    let entrees = lu.iter().unwrap().rev().map(|e| {
+        let (k, v) = e.unwrap();
+        (k.value(), v.value().to_vec())
+    });
+    let (cle, mut v) = entrees
+        .into_iter()
+        .find(|(_, v)| contient(v, texte))
+        .unwrap();
+    let i = (0..v.len())
+        .find(|i| v[*i..].starts_with(texte.as_bytes()))
+        .unwrap();
+    v[i] ^= 1;
+    drop(lu);
+    let tx = db.begin_write().unwrap();
+    tx.open_table(LOG).unwrap().insert(cle, &v[..]).unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn a_damaged_copy_is_found_and_made_again() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, mut b, c) = trio_votant(d.path());
+    a.appliquer(&espace("cave"));
+    jusqua("copie", || connait(&b, "cave") && connait(&c, "cave"));
+    b.child.kill().unwrap();
+    b.child.wait().unwrap();
+    abimer(&b.data, "cave");
+    let b = Machine::demarrer(b.data.clone(), b.port);
+    assert!(!connait(&b, "cave"), "l'essai n'a rien abîmé");
+    let debut = Instant::now();
+    while !connait(&b, "cave") {
+        assert!(
+            debut.elapsed() < Duration::from_secs(90),
+            "copie pas refaite : {:?}",
+            a.noeuds()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    jusqua("b vote à nouveau", || votantes(&a) == 3);
+    let journal = a.ok(&["audit", "list"]);
+    assert!(journal.contains("node-copie-refaite"), "{journal}");
+    assert!(b.noeuds().iter().all(|n| n["souci"].is_null()));
+}

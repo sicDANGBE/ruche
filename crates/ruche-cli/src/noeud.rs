@@ -340,11 +340,15 @@ fn tableau(noeuds: &Value) -> String {
         .map(|[n, r, e, k, v]| format!("{n:<a$}  {r:<b$}  {e:<c$}  {k:<d$}  {v}\n"))
         .collect();
     for n in noeuds {
-        if let Some(raison) = n["sans_copie"].as_str() {
+        if let Some(raison) = n["souci"].as_str() {
             let (nom, raison) = (texte(&n["nom"]), printable(raison));
-            t += &format!("{nom} n'a pas de copie de l'état : {raison}\n");
+            t += &match n["copie"].as_str() {
+                Some("vote" | "copie") => format!("{nom} : {raison}\n"),
+                _ => format!("{nom} n'a pas de copie de l'état : {raison}\n"),
+            };
         }
     }
+    t += &crate::plan::avancement(&json!(noeuds)).unwrap_or_default();
     if noeuds.iter().all(|n| n["maitre"] != true) {
         t += "Aucun maître en ce moment : les services continuent, rien ne peut changer.\n";
     }
@@ -393,7 +397,7 @@ mod tests {
             { "nom": "dsm01", "role": "maitre", "maitre": true, "copie": "vote", "ici": true, "presente": true, "version": "0.2.0" },
             { "nom": "pc", "role": "second", "copie": "vote", "presente": false, "vue_il_y_a": 10_900, "version": "0.2.0" },
             { "nom": "ionos", "role": "temoin", "copie": "copie", "presente": true, "aller_retour_ms": 24, "version": "0.2.0" },
-            { "nom": "neuf", "role": "second", "copie": "attente", "sans_copie": "elle a des services", "presente": false },
+            { "nom": "neuf", "role": "second", "copie": "attente", "souci": "elle a des services", "presente": false },
         ]);
         let attendu = "\
 NOM    RÔLE    ÉTAT               COPIE       VERSION

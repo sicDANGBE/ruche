@@ -8,6 +8,7 @@ use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::Kind;
+use ruche_state::StateError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -127,8 +128,8 @@ pub struct NoeudVu {
     pub maitre: bool,
     /// Copie de l'état : `vote`, `copie` (sans voix) ou `attente`.
     pub copie: &'static str,
-    /// Pourquoi elle n'a pas encore de copie.
-    pub sans_copie: Option<String>,
+    /// Pourquoi sa copie manque, ou ne va pas.
+    pub souci: Option<String>,
     /// Celle qui répond.
     pub ici: bool,
     /// Forme courte de sa clé.
@@ -219,6 +220,35 @@ fn absent() -> NoeudError {
 
 fn refus(e: &NoeudError) -> Response<Body> {
     coded(StatusCode::CONFLICT, e.code, &*e.message, Some(&e.aide))
+}
+
+/// L'état n'a pas pris une écriture.
+pub(crate) fn ecriture_refusee(e: &StateError) -> Response<Body> {
+    use StatusCode as S;
+    let (status, code, aide) = match e {
+        StateError::SansMajorite => (
+            S::SERVICE_UNAVAILABLE,
+            "R1520",
+            "les services continuent ; réessayez quand une autre machine est revenue : `ruche node`",
+        ),
+        StateError::ResultatInconnu => (
+            S::SERVICE_UNAVAILABLE,
+            "R1521",
+            "regardez si le changement est là avant de le refaire : `ruche get`",
+        ),
+        StateError::Temoin => (
+            S::CONFLICT,
+            "R1522",
+            "lancez cette commande sur une autre machine : `ruche node`",
+        ),
+        StateError::TropTot(_) => (
+            S::CONFLICT,
+            "R1523",
+            "rien n'a été changé ; mettez ces machines à jour (`ruche node plan`), ou retirez-les : `ruche node evict <nom>`",
+        ),
+        _ => return error(S::SERVICE_UNAVAILABLE, e.to_string(), None),
+    };
+    coded(status, code, e.to_string(), Some(aide))
 }
 
 /// Seuls les administrateurs de la plateforme touchent au cluster.

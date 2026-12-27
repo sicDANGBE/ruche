@@ -18,7 +18,7 @@ pub use bus::{Bus, Event, NamespaceFilter, Subscription};
 pub use local::Local;
 pub use niveau::{Annonce, NIVEAU, PLANCHER, TropTot};
 pub use noeud::{DiskStats, Forme, Options, StateError, StateNode, Vue};
-pub use pairs::Pairs;
+pub use pairs::{MESSAGES, Pairs};
 pub use raft::TypeConfig;
 pub use registre::Registre;
 pub use signe::Refus;

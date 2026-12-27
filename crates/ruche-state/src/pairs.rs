@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use crate::raft::{TypeConfig, dec, enc};
 use crate::store::{Applied, Command};
 
+/// Forme de ces messages. En changer oblige à parler encore l'ancienne aux
+/// machines qui n'ont que celle-là (`compatibilite.toml`).
+pub const MESSAGES: u32 = 1;
+
 /// Temps laissé à une copie complète.
 const COPIE: Duration = Duration::from_secs(600);
 

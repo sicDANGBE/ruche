@@ -887,7 +887,7 @@ pub(crate) async fn put(
         ),
         Err(e) => {
             note(ctx, id, action, &target, Outcome::Erreur).await;
-            error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None)
+            crate::noeud::ecriture_refusee(&e)
         }
     }
 }
@@ -1023,7 +1023,7 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
             Ok(_) => absent(),
             Err(e) => {
                 note(ctx, id, "delete", &key.to_string(), Outcome::Erreur).await;
-                return error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None);
+                return crate::noeud::ecriture_refusee(&e);
             }
         };
     }
