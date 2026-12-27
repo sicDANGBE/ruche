@@ -53,6 +53,17 @@ async fn firewall_updates_and_images_look_after_themselves() {
         &[("a.toml", maison), ("b.toml", web("un"))],
     );
     let (old, old_addr) = wait_ready(&data);
+    // Elle répond peut-être avant que sa sonde l'ait constaté ; or une instance
+    // jamais annoncée est remplacée sans attente.
+    let start = Instant::now();
+    while !log_of(&data).contains("1 instance prête") {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "{}",
+            log_of(&data)
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 
     // `nftables.service` relancé, par exemple, efface toutes les tables.
     std::thread::sleep(Duration::from_secs(3));
