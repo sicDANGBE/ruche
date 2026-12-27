@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
-use ruche_api::{Arrivee, Invitation, Invite, NoeudError, NoeudVu, Noeuds, Trail};
+use ruche_api::{Arrivee, Exclusion, Invitation, Invite, NoeudError, NoeudVu, Noeuds, Trail};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_config::Kind;
 use ruche_core::Name;
@@ -30,6 +30,8 @@ use rejoindre::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Appel : le fondateur envoie le registre à jour.
 const REGISTRE: u8 = 1;
+/// Appel : celle qui appelle quitte le cluster.
+const DEPART: u8 = 2;
 /// Même réponse dans tous les cas : ne dit pas ce qui manque.
 const REFUS: &str = "jeton inconnu, déjà utilisé, ou de plus de 15 minutes";
 /// Attente d'un appel ordinaire.
@@ -85,6 +87,8 @@ pub struct Cluster {
     /// Jeton donné par cette machine, qui attend qu'on l'appelle.
     attente: Mutex<Option<Secret>>,
     entree: watch::Sender<Option<EntreeNoeuds>>,
+    /// Port réservé aux machines, en plus du 443.
+    port: watch::Sender<Option<u16>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
     moi: Weak<Cluster>,
@@ -118,6 +122,12 @@ fn injoignable(e: LienError, j: &Jeton, source: &str) -> NoeudError {
             format!(
                 "le jeton date-t-il de plus de 15 minutes ? Le port est-il ouvert ? Sinon, donnez une autre adresse avec `--adresse` : {source}"
             ),
+        ),
+        // Elle répond, puis coupe : plus aucun jeton n'est en attente chez elle.
+        LienError::SansReponse => NoeudError::new(
+            "R1501",
+            REFUS,
+            format!("demandez un nouveau jeton : {source}"),
         ),
         LienError::Refus(r) => {
             NoeudError::new("R1501", r, format!("demandez un nouveau jeton : {source}"))
@@ -160,19 +170,37 @@ impl Cluster {
             invitations: Mutex::default(),
             attente: Mutex::default(),
             entree: watch::Sender::new(None),
+            port: watch::Sender::new(None),
             tour: tokio::sync::Mutex::default(),
             moi: moi.clone(),
         });
         if registre.is_some() {
             c.registre.poser(registre);
             c.demarrer().map_err(|e| e.to_string())?;
+            c.noter_port();
         }
+        tokio::spawn(ecouter_reserve(ecoute.ip(), c.port(), c.entree()));
         Ok(c)
     }
 
     /// Entrée des autres machines sur le 443 ; `None` tant qu'on est seul.
     pub fn entree(&self) -> watch::Receiver<Option<EntreeNoeuds>> {
         self.entree.subscribe()
+    }
+
+    /// Port réservé aux machines, s'il y en a un.
+    pub fn port(&self) -> watch::Receiver<Option<u16>> {
+        self.port.subscribe()
+    }
+
+    fn noter_port(&self) {
+        let marche = verrou(&self.marche);
+        let port = self.registre.lire().and_then(|r| {
+            let moi = r.par_cle(&marche.as_ref()?.cle)?;
+            r.ports.get(&moi.id).copied()
+        });
+        self.port
+            .send_if_modified(|p| std::mem::replace(p, port) != port);
     }
 
     /// Arrête le lien. Les autres machines voient celle-ci partir aussitôt.
@@ -233,6 +261,7 @@ impl Cluster {
         if let Some(m) = &*verrou(&self.marche) {
             m.lien.revoir();
         }
+        self.noter_port();
         Ok(())
     }
 
@@ -278,6 +307,106 @@ impl Cluster {
             secret,
         };
         Ok((j.texte(sorte).map_err(interne)?, Secret::nouveau(&secret)))
+    }
+
+    /// Rend cette machine seule. Ses services et ses données restent.
+    async fn oublier(&self) -> Result<(), String> {
+        self.state
+            .write(Registre::oubli())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.registre.poser(None);
+        self.noter_port();
+        *verrou(&self.attente) = None;
+        verrou(&self.invitations).clear();
+        self.entree.send_replace(None);
+        let moi = self.moi.clone();
+        tokio::spawn(async move {
+            // Laisse partir la réponse à celle qui a demandé ce départ.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(c) = moi.upgrade()
+                && c.registre.lire().is_none()
+                && verrou(&c.attente).is_none()
+            {
+                c.arreter();
+            }
+        });
+        Ok(())
+    }
+
+    /// Retire une machine du cluster. Nommer celle-ci la fait partir.
+    async fn evincer(&self, nom: &str) -> Result<Exclusion, NoeudError> {
+        let _tour = self.tour.lock().await;
+        let (mut r, m) = self.trouver(nom)?;
+        let marche = self.demarrer().map_err(interne)?;
+        let ici = m.cle == marche.cle;
+        if ici {
+            if r.fondateur == m.id && r.machines.len() > 1 {
+                return Err(NoeudError::new(
+                    "R1511",
+                    "cette machine a créé le cluster : elle ne peut pas en sortir la première",
+                    "retirez d'abord les autres : `ruche node evict <nom>`",
+                ));
+            }
+            let prevenue = r.fondateur == m.id
+                || marche
+                    .lien
+                    .appeler(r.fondateur, DEPART, Vec::new(), APPEL)
+                    .await
+                    .is_ok();
+            self.oublier().await.map_err(interne)?;
+            return Ok(Exclusion { ici, prevenue });
+        }
+        self.fondateur(&r, &marche.cle)?;
+        r.retirer(m.id);
+        // Son nouveau registre, sans elle : elle redevient seule.
+        let corps = serde_json::to_vec(&r).map_err(interne)?;
+        let prevenue = marche
+            .lien
+            .appeler(m.id, REGISTRE, corps, APPEL)
+            .await
+            .is_ok();
+        self.adopter(r).await.map_err(interne)?;
+        Ok(Exclusion { ici, prevenue })
+    }
+
+    /// Le registre, et la machine de ce nom.
+    fn trouver(&self, nom: &str) -> Result<(Registre, Machine), NoeudError> {
+        let r = self.registre.lire().ok_or_else(|| {
+            NoeudError::new(
+                "R1512",
+                "cette machine est seule",
+                "pour en ajouter une : `ruche node invite <nom>`",
+            )
+        })?;
+        let Some(m) = r.nommee(nom).cloned() else {
+            let noms: Vec<&str> = r.machines.iter().map(|m| m.nom.as_str()).collect();
+            return Err(NoeudError::new(
+                "R1512",
+                format!("aucune machine ne s'appelle « {nom} »"),
+                format!("machines : {}", noms.join(", ")),
+            ));
+        };
+        Ok((r, m))
+    }
+
+    /// Fait passer les liens d'une machine par un port réservé ; 443 : partagé
+    /// avec les sites, comme au départ.
+    async fn changer_port(&self, nom: &str, port: u16) -> Result<(), NoeudError> {
+        // 30010 à 30299 : ports dédiés des portes `tls`.
+        if port == 80 || port == 0 || (30_010..=30_299).contains(&port) {
+            return Err(NoeudError::new(
+                "R1513",
+                format!("port {port} déjà réservé à un autre usage"),
+                "prenez 30001, ou 443 pour revenir au port des sites",
+            ));
+        }
+        let _tour = self.tour.lock().await;
+        let (mut r, m) = self.trouver(nom)?;
+        let marche = self.demarrer().map_err(interne)?;
+        self.fondateur(&r, &marche.cle)?;
+        r.reserver(m.id, (port != 443).then_some(port));
+        self.adopter(r).await.map_err(interne)
     }
 
     /// Laisse entrer les machines inconnues le temps d'un jeton.
@@ -631,8 +760,50 @@ impl Cluster {
             return Err("le registre ne vient que de la machine qui a créé le cluster".into());
         }
         if neuf.revision > ancien.revision && neuf.generation == ancien.generation {
-            self.adopter(neuf).await?;
+            let ici = Identite::ouvrir(&self.data).map_err(|e| e.to_string())?;
+            if neuf.par_cle(&ici.cle()).is_some() {
+                self.adopter(neuf).await?;
+            } else {
+                ruche_journal::warn!("{} a retiré cette machine du cluster", de.nom);
+                self.oublier().await?;
+            }
         }
+        Ok(Vec::new())
+    }
+
+    /// Une machine annonce qu'elle quitte le cluster.
+    async fn depart(&self, de: &Machine) -> Result<Vec<u8>, String> {
+        let _tour = self.tour.lock().await;
+        let mut r = self.registre.lire().ok_or("pas de cluster ici")?;
+        let ici = Identite::ouvrir(&self.data).map_err(|e| e.to_string())?;
+        self.fondateur(&r, &ici.cle()).map_err(|e| e.message)?;
+        self.audit
+            .commit(AuditEntry {
+                at: SystemTime::now(),
+                actor: format!("noeud:{}", de.nom),
+                action: "node-leave".into(),
+                target: format!("noeud/{}", de.nom),
+                outcome: Outcome::Ok,
+                details: None,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        r.retirer(de.id);
+        // Après la réponse : la retirer coupe le lien.
+        let moi = self.moi.clone();
+        self.state
+            .write(r.ecriture())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.registre.poser(Some(r));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(c) = moi.upgrade()
+                && let Some(m) = &*verrou(&c.marche)
+            {
+                m.lien.revoir();
+            }
+        });
         Ok(Vec::new())
     }
 
@@ -674,18 +845,49 @@ impl Cluster {
 /// Sans conteneurs, donc sans proxy : ouvre le 443 aux seules machines, dès
 /// qu'il y a un cluster.
 pub async fn ecouter_seul(ecoute: SocketAddr, mut noeuds: watch::Receiver<Option<EntreeNoeuds>>) {
-    if noeuds.wait_for(Option::is_some).await.is_err() {
-        return;
+    if noeuds.wait_for(Option::is_some).await.is_ok() {
+        servir_machines(ecoute, noeuds).await;
     }
-    let servir = async {
-        let l = tokio::net::TcpListener::bind(ecoute).await?;
-        let (_table, table) = watch::channel(Arc::default());
-        let (_arret, arret) = watch::channel(false);
-        let certs = Arc::new(ruche_proxy::certs::StaticCerts::default());
-        ruche_proxy::https::serve_https(l, table, certs, noeuds, arret).await
-    };
-    if let Err(e) = servir.await {
-        ruche_journal::error!("error[R0706]: entrée {ecoute} indisponible : {e}");
+}
+
+/// Écoute le port réservé tant que le registre en donne un à cette machine.
+async fn ecouter_reserve(
+    ip: IpAddr,
+    mut port: watch::Receiver<Option<u16>>,
+    noeuds: watch::Receiver<Option<EntreeNoeuds>>,
+) {
+    loop {
+        let p = *port.borrow_and_update();
+        let ecouter = async {
+            match p {
+                Some(p) => servir_machines(SocketAddr::new(ip, p), noeuds.clone()).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = ecouter => {}
+            r = port.changed() => if r.is_err() { return },
+        }
+    }
+}
+
+/// Entrée réservée aux machines : aucun site n'y répond. Port pris : réessaie.
+async fn servir_machines(ecoute: SocketAddr, noeuds: watch::Receiver<Option<EntreeNoeuds>>) {
+    let mut dit = false;
+    loop {
+        let servir = async {
+            let l = tokio::net::TcpListener::bind(ecoute).await?;
+            let (_table, table) = watch::channel(Arc::default());
+            let (_arret, arret) = watch::channel(false);
+            let certs = Arc::new(ruche_proxy::certs::StaticCerts::default());
+            ruche_proxy::https::serve_https(l, table, certs, noeuds.clone(), arret).await
+        };
+        if let Err(e) = servir.await
+            && !std::mem::replace(&mut dit, true)
+        {
+            ruche_journal::error!("error[R0706]: entrée {ecoute} indisponible : {e}");
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
@@ -749,6 +951,7 @@ impl Service for Portier {
             let c = self.0.upgrade().ok_or("arrêt en cours")?;
             match genre {
                 REGISTRE => c.recevoir_registre(&de, &corps).await,
+                DEPART => c.depart(&de).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
             }
         })
@@ -775,6 +978,12 @@ impl Noeuds for Cluster {
     }
     fn attendre(&self, adresses: Vec<String>) -> BoxFuture<'_, Result<Invite, NoeudError>> {
         Box::pin(self.attendre(adresses))
+    }
+    fn evincer(&self, nom: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>> {
+        Box::pin(async move { self.evincer(&nom).await })
+    }
+    fn port(&self, nom: String, port: u16) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async move { self.changer_port(&nom, port).await })
     }
     fn lister(&self) -> Vec<NoeudVu> {
         self.vues()

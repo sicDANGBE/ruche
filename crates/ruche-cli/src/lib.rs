@@ -559,17 +559,23 @@ pub enum NodeAction {
         #[arg(long, value_name = "JETON", allow_hyphen_values = true)]
         jeton: Option<String>,
     },
-    /// Exclut un nœud du cluster (à venir).
+    /// Retire une machine du cluster. Ses services et ses données restent
+    /// sur elle. Nommer la machine où l'on est l'en fait sortir.
     Evict {
-        /// Nœud.
-        node: String,
+        /// Machine.
+        #[arg(add = Noms::new(complete::nodes))]
+        nom: String,
     },
-}
-
-fn not_yet(what: &str) -> ExitCode {
-    eprintln!("error[R0900]: {what} n'est pas encore disponible");
-    eprintln!("   = aide : Ruche fonctionne pour l'instant sur un seul nœud");
-    ExitCode::FAILURE
+    /// Fait passer les liens entre machines par un port réservé.
+    ///
+    /// Le 443, partagé avec les sites, reste en secours.
+    Port {
+        /// Machine qui reçoit les autres sur ce port.
+        #[arg(add = Noms::new(complete::nodes))]
+        nom: String,
+        /// Port, par exemple 30001 ; 443 pour n'avoir plus de port réservé.
+        port: u16,
+    },
 }
 
 /// Exécute une commande qui ne demande pas le démon local en processus.
@@ -591,9 +597,13 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         } => noeud::wait(&api, adresse).await,
         Commande::Join { jeton, .. } => noeud::join(&api, jeton.as_deref()).await,
         Commande::Node {
-            action: Some(NodeAction::Evict { .. }),
+            action: Some(NodeAction::Evict { nom }),
             ..
-        } => not_yet("`ruche node evict`"),
+        } => noeud::evict(&api, nom).await,
+        Commande::Node {
+            action: Some(NodeAction::Port { nom, port }),
+            ..
+        } => noeud::port(&api, nom, *port).await,
         Commande::Node {
             action:
                 Some(NodeAction::Invite {

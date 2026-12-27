@@ -186,9 +186,11 @@ fn token_works_once() {
     let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
     let c = Machine::neuve(d.path(), "c");
     let jeton = a.inviter(&["pc"]);
-    // Une autre invitation laisse l'entrée ouverte aux machines inconnues.
-    a.inviter(&["autre"]);
     assert!(b.ruche(&["join", &jeton]).status.success());
+    // Plus d'invitation en attente : l'entrée est fermée aux inconnues.
+    refuse(&c.ruche(&["join", &jeton]), "R1501");
+    // Une autre invitation la rouvre, pas pour ce jeton.
+    a.inviter(&["autre"]);
     refuse(&c.ruche(&["join", &jeton]), "R1501");
     assert_eq!(a.noeuds().len(), 2);
     assert!(c.noeuds().is_empty());
@@ -397,4 +399,175 @@ async fn waiting_machine_refuses_a_registry_without_its_key() {
     // Le même registre, complet et avec le bon secret, est accepté.
     presenter(secret, &r).await.unwrap();
     assert_eq!(vps.noeuds().len(), 2);
+}
+
+/// Relie `n` machines : la première invite les autres, nommées b, c…
+fn cluster(d: &Path, n: usize) -> Vec<Machine> {
+    let noms = ["a", "b", "c"];
+    let m: Vec<Machine> = noms[..n].iter().map(|n| Machine::neuve(d, n)).collect();
+    for i in 1..n {
+        let o = m[i].ruche(&["join", &m[0].inviter(&[noms[i]])]);
+        assert!(o.status.success(), "{}", err(&o));
+    }
+    for x in &m {
+        jusqua("cluster relié", || x.presentes() == n);
+    }
+    m
+}
+
+fn mon_nom(m: &Machine) -> String {
+    let ici = m.noeuds().into_iter().find(|n| n["ici"] == true).unwrap();
+    ici["nom"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn evict_cuts_the_link_everywhere() {
+    let d = tempfile::tempdir().unwrap();
+    let m = cluster(d.path(), 3);
+    // Seule la machine qui a créé le cluster retire les autres.
+    refuse(&m[1].ruche(&["node", "evict", "c"]), "R1507");
+    refuse(&m[0].ruche(&["node", "evict", "absente"]), "R1512");
+    let o = m[0].ruche(&["node", "evict", "b"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("absent"));
+    jusqua("b seule", || m[1].noeuds().is_empty());
+    for x in [&m[0], &m[2]] {
+        jusqua("b oubliée", || x.noeuds().len() == 2 && x.presentes() == 2);
+    }
+    // Absente au moment de l'exclusion : sa clé ne lui ouvre plus rien.
+    let mut m = m.into_iter();
+    let (a, b, mut c) = (m.next().unwrap(), m.next().unwrap(), m.next().unwrap());
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    jusqua("c absente", || a.presentes() == 1);
+    let o = a.ruche(&["node", "evict", "c"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Il était absent"));
+    let c = Machine::demarrer(c.data.clone(), c.port);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((c.presentes(), a.noeuds().len()), (1, 1));
+    // Elle oublie le cluster, puis chacune peut revenir avec un jeton neuf.
+    let o = c.ruche(&["node", "evict", "c"]);
+    assert!(o.status.success(), "{}", err(&o));
+    for x in [&b, &c] {
+        assert!(x.noeuds().is_empty());
+        let nom = if x.port == b.port { "b" } else { "c" };
+        let o = x.ruche(&["join", &a.inviter(&[nom])]);
+        assert!(o.status.success(), "{}", err(&o));
+    }
+    jusqua("toutes revenues", || a.presentes() == 3);
+}
+
+#[test]
+fn founder_leaves_last_and_others_can_leave() {
+    let d = tempfile::tempdir().unwrap();
+    let m = cluster(d.path(), 2);
+    let fondateur = mon_nom(&m[0]);
+    refuse(&m[0].ruche(&["node", "evict", &fondateur]), "R1511");
+    let o = m[1].ruche(&["node", "evict", "b"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("ne l'ont pas su"));
+    assert!(m[1].noeuds().is_empty());
+    assert_eq!(m[0].noeuds().len(), 1);
+    assert!(contient(&m[0].ecrits(), "node-leave"));
+    assert!(m[0].ruche(&["node", "evict", &fondateur]).status.success());
+    assert!(m[0].noeuds().is_empty());
+    refuse(&m[0].ruche(&["node", "evict", &fondateur]), "R1512");
+}
+
+#[test]
+fn reserved_port_is_used_then_given_back() {
+    let d = tempfile::tempdir().unwrap();
+    let m = cluster(d.path(), 2);
+    let (nom, port) = (mon_nom(&m[0]), port_libre());
+    refuse(&m[0].ruche(&["node", "port", &nom, "30010"]), "R1513");
+    let ouvert = |p: u16| std::net::TcpStream::connect(("127.0.0.1", p)).is_ok();
+    let changer = |p: u16| {
+        let o = m[0].ruche(&["node", "port", &nom, &p.to_string()]);
+        assert!(o.status.success(), "{}", err(&o));
+    };
+    changer(port);
+    jusqua("port réservé ouvert", || ouvert(port));
+    let premiere = || m[1].noeuds()[0]["adresses"][0].as_str().unwrap().to_owned();
+    jusqua("adresse apprise", || {
+        premiere() == format!("127.0.0.1:{port}")
+    });
+    assert_eq!((m[0].presentes(), m[1].presentes()), (2, 2));
+    changer(443);
+    jusqua("port réservé fermé", || !ouvert(port));
+    jusqua("retour au 443", || {
+        premiere() == format!("127.0.0.1:{}", m[0].port)
+    });
+}
+
+/// Quelqu'un qui connaît l'adresse, le port, le protocole et même la clé
+/// publique de la machine, mais n'a ni clé inscrite ni jeton.
+#[tokio::test(flavor = "multi_thread")]
+async fn stranger_who_knows_the_address_gets_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let m = tokio::task::block_in_place(|| cluster(d.path(), 2));
+    let dossier = d.path().join("inconnu");
+    std::fs::create_dir(&dossier).unwrap();
+    let inconnu = ruche_lien::Identite::ouvrir(&dossier).unwrap();
+    let cle = ruche_lien::Identite::ouvrir(&m[0].data).unwrap().cle();
+    let adresse = vec![format!("127.0.0.1:{}", m[0].port)];
+    let forger = || {
+        let d = (0u8, [7u8; 32], "0.2.0", Vec::<String>::new());
+        postcard::to_stdvec(&d).unwrap()
+    };
+    // Aucune invitation ouverte : la poignée de main elle-même échoue.
+    let r = ruche_lien::rejoindre(&inconnu, cle, &adresse, forger()).await;
+    // TLS 1.3 : l'inconnu l'apprend au premier octet attendu.
+    let coupe = matches!(r, Err(ruche_lien::LienError::SansReponse));
+    assert!(coupe, "{r:?}");
+    // Invitation ouverte pour une autre : un secret au hasard ne vaut rien.
+    m[0].inviter(&["prevue"]);
+    let r = ruche_lien::rejoindre(&inconnu, cle, &adresse, forger()).await;
+    assert!(matches!(r, Err(ruche_lien::LienError::Refus(_))), "{r:?}");
+    // Le vrai programme, avec un registre inventé où il se dit membre.
+    let mut r = ruche_state::Registre::nouveau("a".parse().unwrap(), cle, adresse);
+    let role = ruche_lien::Role::Confiance;
+    r.ajouter("faux".parse().unwrap(), inconnu.cle(), role, vec![]);
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let lien = ruche_lien::Lien::demarrer(
+        inconnu,
+        std::sync::Arc::new(r),
+        rx,
+        std::sync::Arc::new(Muet),
+        "0.2.0",
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(lien.presences().borrow().values().all(|p| !p.reliee));
+    let e = lien.appeler(1, 1, vec![], Duration::from_secs(1)).await;
+    assert!(e.is_err());
+    assert_eq!(m[0].noeuds().len(), 2, "rien d'inscrit");
+    assert_eq!(m[0].presentes(), 2, "le vrai lien tient");
+}
+
+#[derive(Debug)]
+struct Muet;
+
+impl ruche_lien::Service for Muet {
+    fn appel(
+        &self,
+        _: ruche_lien::Machine,
+        _: u8,
+        _: Vec<u8>,
+    ) -> ruche_lien::Attente<'_, Result<Vec<u8>, String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn flux(
+        &self,
+        _: ruche_lien::Machine,
+        _: Vec<u8>,
+        _: ruche_lien::Flux,
+    ) -> ruche_lien::Attente<'_, ()> {
+        Box::pin(async {})
+    }
+    fn rejoindre(
+        &self,
+        _: ruche_lien::ClePublique,
+        _: Vec<u8>,
+    ) -> ruche_lien::Attente<'_, Result<Vec<u8>, String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
 }

@@ -221,6 +221,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 keyring.clone(),
                 images.clone(),
                 cluster.entree(),
+                cluster.port(),
             )
             .await?,
         );

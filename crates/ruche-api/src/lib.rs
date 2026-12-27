@@ -25,7 +25,7 @@ pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use images::{Admitted, Harden, Hardened, Images, NoImages};
 pub use inspect::SignalError;
 pub use mfa::{Clock, Mfa, MfaRefusal};
-pub use noeud::{Arrivee, Invitation, Invite, NoeudError, NoeudVu, Noeuds, SansNoeuds};
+pub use noeud::{Arrivee, Exclusion, Invitation, Invite, NoeudError, NoeudVu, Noeuds, SansNoeuds};
 pub use rekey::RekeyError;
 pub use server::{ApiContext, Locked, Refusals, Resolver, Sealer, Validator, serve};
 pub use services::{LogFile, NoOperator, Operator, ServiceView};

@@ -92,6 +92,15 @@ pub struct Arrivee {
     pub adresse: String,
 }
 
+/// Machine retirée du cluster.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Exclusion {
+    /// C'est celle qui répond : elle est seule à nouveau.
+    pub ici: bool,
+    /// L'autre bout l'a su aussitôt.
+    pub prevenue: bool,
+}
+
 /// Une machine, vue d'ici.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoeudVu {
@@ -124,6 +133,10 @@ pub trait Noeuds: Send + Sync {
     fn rejoindre(&self, jeton: String) -> BoxFuture<'_, Result<Arrivee, NoeudError>>;
     /// Prépare cette machine à être appelée par celle qui invite.
     fn attendre(&self, adresses: Vec<String>) -> BoxFuture<'_, Result<Invite, NoeudError>>;
+    /// Retire une machine.
+    fn evincer(&self, nom: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>>;
+    /// Change le port où une machine reçoit les autres.
+    fn port(&self, nom: String, port: u16) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Machines, dans l'ordre de reprise ; vide si celle-ci est seule.
     fn lister(&self) -> Vec<NoeudVu>;
 }
@@ -140,6 +153,12 @@ impl Noeuds for SansNoeuds {
         Box::pin(async { Err(absent()) })
     }
     fn attendre(&self, _: Vec<String>) -> BoxFuture<'_, Result<Invite, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn evincer(&self, _: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn port(&self, _: String, _: u16) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
     fn lister(&self) -> Vec<NoeudVu> {
@@ -267,6 +286,48 @@ pub(crate) async fn join(
     });
     fait.await
         .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))
+}
+
+/// `DELETE /v1/noeuds/<nom>`
+pub(crate) async fn evict(ctx: &ApiContext, id: &Identity, nom: &str) -> Response<Body> {
+    const ACTION: &str = "node-evict";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let cible = format!("noeud/{nom}");
+    let (issue, reponse) = match ctx.noeuds.evincer(nom.to_owned()).await {
+        Ok(e) => (Outcome::Ok, json_body(StatusCode::OK, json!(e))),
+        Err(e) => (Outcome::Refus, refus(&e)),
+    };
+    note(ctx, id, ACTION, &cible, issue).await;
+    reponse
+}
+
+/// `PUT /v1/noeuds/<nom>/port`
+pub(crate) async fn port(
+    ctx: &ApiContext,
+    id: &Identity,
+    nom: &str,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-port";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let v: Value = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(port) = v["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+        return error(StatusCode::BAD_REQUEST, "port illisible", None);
+    };
+    let cible = format!("noeud/{nom}");
+    let (issue, reponse) = match ctx.noeuds.port(nom.to_owned(), port).await {
+        Ok(()) => (Outcome::Ok, json_body(StatusCode::OK, json!({}))),
+        Err(e) => (Outcome::Refus, refus(&e)),
+    };
+    note(ctx, id, ACTION, &cible, issue).await;
+    reponse
 }
 
 /// `GET /v1/noeuds`

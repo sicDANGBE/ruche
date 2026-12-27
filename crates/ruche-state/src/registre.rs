@@ -1,5 +1,7 @@
 //! Registre du cluster : machines admises, rôles, ordre de reprise.
 
+use std::collections::BTreeMap;
+
 use ruche_core::Name;
 use ruche_lien::{Annuaire, ClePublique, Machine, Role};
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,9 @@ pub struct Registre {
     pub ordre: Vec<u64>,
     /// Machines admises.
     pub machines: Vec<Machine>,
+    /// Machines qui reçoivent les autres sur un port réservé, en plus du 443.
+    #[serde(default)]
+    pub ports: BTreeMap<u64, u16>,
 }
 
 impl Registre {
@@ -43,6 +48,7 @@ impl Registre {
                 role: Role::Confiance,
                 adresses,
             }],
+            ports: BTreeMap::new(),
         }
     }
 
@@ -114,6 +120,37 @@ impl Registre {
         self.revision += 1;
         self.ordre.retain(|i| *i != id);
         self.machines.retain(|m| m.id != id);
+        self.ports.remove(&id);
+    }
+
+    /// Donne à une machine un port réservé aux autres machines, ou le retire.
+    /// Ses adresses gardent le 443 en secours, essayé après.
+    pub fn reserver(&mut self, id: u64, port: Option<u16>) {
+        let ancien = match port {
+            Some(p) => self.ports.insert(id, p),
+            None => self.ports.remove(&id),
+        };
+        let Some(m) = self.machines.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        self.revision += 1;
+        let hote = |a: &str| a.rsplit_once(':').map(|(h, _)| h.to_string());
+        if let Some(a) = ancien {
+            let fin = format!(":{a}");
+            m.adresses.retain(|x| !x.ends_with(&fin));
+        }
+        if let Some(p) = port {
+            let mut hotes: Vec<String> = Vec::new();
+            for h in m.adresses.iter().filter_map(|a| hote(a)) {
+                if !hotes.contains(&h) {
+                    hotes.push(h);
+                }
+            }
+            let mut neuves: Vec<String> = hotes.iter().map(|h| format!("{h}:{p}")).collect();
+            m.adresses.retain(|a| !neuves.contains(a));
+            neuves.append(&mut m.adresses);
+            m.adresses = neuves;
+        }
     }
 }
 
@@ -149,6 +186,29 @@ mod tests {
         assert!(r.par_cle(&k(3)).is_none());
         assert_eq!(r.ajouter(n("pc"), k(4), Role::Confiance, vec![]), 4);
         assert_eq!(r.revision, 5);
+    }
+
+    #[test]
+    fn reserved_port_comes_first_and_443_stays() {
+        let mut r = Registre::nouveau(
+            n("a"),
+            k(1),
+            vec!["x.test:443".into(), "10.0.0.1:443".into()],
+        );
+        r.reserver(1, Some(30001));
+        let deux = [
+            "x.test:30001",
+            "10.0.0.1:30001",
+            "x.test:443",
+            "10.0.0.1:443",
+        ];
+        assert_eq!(r.machines[0].adresses, deux);
+        r.reserver(1, Some(30002));
+        assert_eq!(r.machines[0].adresses[0], "x.test:30002");
+        assert_eq!(r.machines[0].adresses.len(), 4);
+        r.reserver(1, None);
+        assert_eq!(r.machines[0].adresses, deux[2..]);
+        assert!(r.ports.is_empty());
     }
 
     #[test]

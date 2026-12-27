@@ -102,6 +102,47 @@ pub(crate) async fn list(api: &ApiClient, en_json: bool) -> ExitCode {
     }
 }
 
+pub(crate) async fn evict(api: &ApiClient, nom: &str) -> ExitCode {
+    match call(api, "DELETE", &format!("/v1/noeuds/{nom}"), Value::Null).await {
+        Ok(v) => {
+            let prevenue = v["prevenue"] == true;
+            if v["ici"] == true {
+                println!("✓ cette machine a quitté le cluster ; elle garde ses services");
+                if !prevenue {
+                    println!(
+                        "  Les autres ne l'ont pas su : lancez `ruche node evict {nom}` sur la machine qui a créé le cluster"
+                    );
+                }
+            } else {
+                println!("✓ {nom} est retiré du cluster : sa clé n'ouvre plus rien ici");
+                if !prevenue {
+                    println!(
+                        "  Il était absent : ses services tournent peut-être encore. Pour qu'il oublie le cluster : `ruche node evict {nom}` sur lui"
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn port(api: &ApiClient, nom: &str, port: u16) -> ExitCode {
+    let path = format!("/v1/noeuds/{nom}/port");
+    match call(api, "PUT", &path, json!({ "port": port })).await {
+        Ok(_) if port == 443 => {
+            println!("✓ les machines joignent {nom} par le 443");
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            println!("✓ les machines joignent {nom} par le port {port}, sinon par le 443");
+            println!("  Ouvrez {port}/tcp dans son pare-feu, et chez son hébergeur");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
 fn duree(s: u64) -> String {
     match s {
         0..60 => format!("{s} s"),
