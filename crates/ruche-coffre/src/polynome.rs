@@ -7,7 +7,7 @@
 use crate::CoffreError;
 use crate::chiffre::hasard;
 
-const DEGRE: u32 = 53;
+pub(crate) const DEGRE: u32 = 53;
 
 /// Reste de `a × b` par `f`. `a` et `b` sont de degré inférieur à celui de `f`.
 fn produit(mut a: u64, mut b: u64, f: u64) -> u64 {
@@ -23,6 +23,14 @@ fn produit(mut a: u64, mut b: u64, f: u64) -> u64 {
         }
     }
     somme
+}
+
+/// Reste de `a` par `f`, quel que soit le degré de `a`.
+pub(crate) fn reste(a: u64, f: u64) -> u64 {
+    (DEGRE..u64::BITS).rev().fold(a, |a, i| match a >> i & 1 {
+        1 => a ^ f << (i - DEGRE),
+        _ => a,
+    })
 }
 
 fn pgcd(mut a: u64, mut b: u64) -> u64 {

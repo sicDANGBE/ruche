@@ -48,7 +48,7 @@ pub(crate) fn date_ecrite(date: SystemTime) -> Result<String, CoffreError> {
 }
 
 /// Lit une date avec son décalage horaire, comme restic l'écrit.
-fn date_lue(texte: &str) -> Option<SystemTime> {
+pub(crate) fn date_lue(texte: &str) -> Option<SystemTime> {
     texte.parse::<jiff::Timestamp>().ok().map(SystemTime::from)
 }
 

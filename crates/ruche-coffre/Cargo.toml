@@ -13,6 +13,7 @@ data-encoding.workspace = true
 jiff.workspace = true
 poly1305.workspace = true
 ring.workspace = true
+rustix.workspace = true
 scrypt.workspace = true
 serde.workspace = true
 serde_json.workspace = true

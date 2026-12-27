@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use zstd::zstd_safe::compress_bound;
 
 use crate::chiffre::{Cles, SURPOIDS, hasard};
-use crate::fichier::{MAX_PETIT, NIVEAU, lu, noms, ranger, sur};
+use crate::fichier::{MAX_PETIT, NIVEAU, lu, noms, ranger, relire, sur};
 use crate::index::{Index, Place};
 use crate::paquet::{Paquet, TAILLE, chemin};
 use crate::verrou::{Verrou, date_ecrite, machine};
@@ -17,6 +17,10 @@ use crate::{CoffreError, Empreinte, Sorte, Support, polynome};
 
 const CONFIG: &str = "config";
 const CLES: &str = "keys";
+pub(crate) const INSTANTANES: &str = "snapshots";
+/// Plus gros instantané lu. Les nôtres ont une liste de fichiers changés, dont
+/// la taille est bornée.
+const MAX_INSTANTANE: usize = 4 << 20;
 const VERSION: u32 = 2;
 /// Fichiers de clé essayés à l'ouverture, au plus : chacun coûte un scrypt.
 const MAX_CLES: usize = 32;
@@ -43,6 +47,8 @@ pub struct Depot {
     taille_paquet: usize,
     zstd: zstd::bulk::Compressor<'static>,
     verrou: Option<Verrou>,
+    /// Octets chiffrés ajoutés par `deposer` depuis l'ouverture.
+    ajoutes: u64,
     /// Une écriture a échoué : l'index en mémoire ne dit plus la vérité.
     casse: bool,
 }
@@ -66,7 +72,7 @@ impl Depot {
         }
         // Sans `config` mais avec des données, c'est un dépôt abîmé : y poser
         // de nouvelles clés le rendrait illisible pour de bon.
-        for dossier in ["snapshots", "index", "data"] {
+        for dossier in [INSTANTANES, "index", "data"] {
             if !support.lister(dossier).map_err(sur(dossier))?.is_empty() {
                 return Err(CoffreError::DejaLa);
             }
@@ -158,6 +164,7 @@ impl Depot {
             taille_paquet: TAILLE,
             zstd,
             verrou: None,
+            ajoutes: 0,
             casse: false,
         })
     }
@@ -213,13 +220,40 @@ impl Depot {
         Ok(id)
     }
 
+    /// Vrai si ce contenu de fichier est déjà dans le dépôt.
+    pub(crate) fn a_donnees(&self, id: &Empreinte) -> bool {
+        self.index.contient(id, Sorte::Donnees)
+    }
+
+    /// Octets chiffrés ajoutés depuis l'ouverture, sans les index.
+    pub(crate) fn ajoutes(&self) -> u64 {
+        self.ajoutes
+    }
+
+    /// Noms des instantanés, et le contenu de chacun, en JSON.
+    pub(crate) fn instantanes_json(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<(Empreinte, Vec<u8>), CoffreError>>, CoffreError> {
+        let noms = noms(&*self.support, INSTANTANES)?;
+        Ok(noms.into_iter().filter_map(|nom| {
+            let max = MAX_INSTANTANE;
+            match relire(&*self.support, &self.cles, INSTANTANES, &nom, max) {
+                // Effacé depuis la liste, par `restic forget` par exemple.
+                Err(CoffreError::Support { cause, .. }) if cause.kind() == ErrorKind::NotFound => {
+                    None
+                }
+                lu => Some(lu.map(|json| (nom, json))),
+            }
+        }))
+    }
+
     /// Écrit un instantané, en JSON. Tout ce qui a été déposé est d'abord
     /// rendu durable : un instantané ne désigne jamais un morceau absent.
     pub fn poser_instantane(&mut self, json: &[u8]) -> Result<Empreinte, CoffreError> {
         self.verrouiller()?;
         self.ecrire(|d| {
             d.vider()?;
-            ranger(&*d.support, &d.cles, "snapshots", json)
+            ranger(&*d.support, &d.cles, INSTANTANES, json)
         })
     }
 
@@ -317,6 +351,7 @@ impl Depot {
         let place = paquet.ajouter(&self.cles, &mut self.zstd, id, clair)?;
         let plein = paquet.plein(self.taille_paquet);
         self.index.noter(id, sorte, place);
+        self.ajoutes += u64::from(place.taille);
         if plein {
             self.fermer(case)?;
         }
