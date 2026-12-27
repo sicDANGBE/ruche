@@ -177,9 +177,13 @@ fn muet<'a>(
             .detail(e.clone())
             .remede("`sudo ruche logs`");
     }
+    let installe = m.chemin("/etc/systemd/system/ruche.service").exists();
     match (champ("LoadState"), champ("ActiveState")) {
-        ("not-found", _) => c("Ruche n'est pas installé sur cette machine")
-            .remede("https://github.com/sicDANGBE/ruche/blob/main/docs/guide-installation.md"),
+        // Sans systemd qui réponde, son unité le dit.
+        (e, _) if e == "not-found" || (e.is_empty() && !installe) => {
+            c("Ruche n'est pas installé sur cette machine")
+                .remede("https://github.com/sicDANGBE/ruche/blob/main/docs/guide-installation.md")
+        }
         (_, "active" | "activating") if relances > 0 => {
             let c = c("Ruche s'arrête dès qu'il démarre").detail(format!(
                 "{} par systemd.",

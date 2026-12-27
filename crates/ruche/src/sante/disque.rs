@@ -481,6 +481,7 @@ fn place(
         });
     }
     let s = match &lu.dossier {
+        Ok(s) if s.absent => return,
         Ok(s) => s,
         Err(e) if cause => return b.non_vu(Disque, format!("place des données : {e}")),
         Err(e) => {

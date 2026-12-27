@@ -213,6 +213,53 @@ def pid():
     return sh("pgrep -fx '/bin/busybox sleep 100000'").split()
 
 
+def doctor(attendus, code):
+    """`ruche doctor` : ces codes R16xx et W16xx, et pas d'autre, en moins de 10 s."""
+    debut = time.time()
+    r = subprocess.run("ruche doctor --json", shell=True, capture_output=True, text=True, check=False)
+    duree = time.time() - debut
+    bilan = json.loads(r.stdout)
+    # Les autres (ufw, port…) dépendent de la machine d'essai.
+    vus = {c["code"] for c in bilan["constats"] if c["code"][1:3] == "16"}
+    assert vus == attendus and duree < 10, f"{duree:.1f} s\n" + sh("ruche doctor --detail", None)
+    assert r.returncode == code or vus != {c["code"] for c in bilan["constats"]}, r.returncode
+    print(sh("ruche doctor", None))
+    return bilan
+
+
+def pannes(parts):
+    print("== doctor : machine saine, figée, sans pare-feu, verrouillée, arrêtée")
+    avant = pid()
+    sain = {c["code"] for c in doctor_libre()} & {"W1602", "W1606", "W1631", "W1651"}
+    doctor(sain, 1 if sain else 0)
+    demon = sh("systemctl show -p MainPID --value ruche").strip()
+    sh(f"kill -STOP {demon}")
+    try:
+        doctor(sain | {"R1610"}, 2)
+    finally:
+        sh(f"kill -CONT {demon}")
+    attendre("le démon répond", lambda: subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0)
+    if os.path.exists("/usr/sbin/nft"):
+        sh("nft delete table inet ruche")
+        doctor(sain | {"R1630"}, 2)
+    sh("systemctl restart ruche")
+    attendre("le démon répond", lambda: subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0)
+    doctor(sain | {"R1611"}, 2)
+    sh("systemctl stop ruche")
+    doctor(sain | {"R1610"}, 2)
+    sh("systemctl start ruche")
+    attendre("le démon répond", lambda: subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0)
+    sh("ruche unlock", 0, "\n".join(parts[:2]))
+    sh("ruche doctor --rapport /tmp/sante.txt", None)
+    assert "Ruche " in open("/tmp/sante.txt", encoding="utf-8").read()
+    os.remove("/tmp/sante.txt")
+    assert pid() == avant
+
+
+def doctor_libre():
+    return json.loads(sh("ruche doctor --json 2>/dev/null", None))["constats"]
+
+
 def main():
     assert not os.path.exists(BIN) and not os.path.exists(IMG), "Ruche est déjà là : machine jetable seulement"
     dossier = os.path.abspath(sys.argv[1])
@@ -247,6 +294,7 @@ def main():
     attendre("premier lancement", lambda: lancements() == 1)
     avant = pid()
     taille_imposee()
+    pannes(parts)
 
     print("== relance sans changement")
     t = terminal(ligne)

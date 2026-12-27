@@ -180,6 +180,8 @@ impl Quoi {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sonde {
+    /// Rien à cet endroit.
+    pub absent: bool,
     /// Place libre et totale du système de fichiers, en octets.
     pub libre: u64,
     pub total: u64,
@@ -203,9 +205,12 @@ pub fn sonde_main(args: &[String]) -> std::process::ExitCode {
             s.libre = v.f_bavail * v.f_frsize;
             s.total = v.f_blocks * v.f_frsize;
         }
+        Err(rustix::io::Errno::NOENT) => s.absent = true,
         Err(e) => s.illisible = Some(e.to_string()),
     }
-    if quoi == "dossier" {
+    if s.absent {
+        // Ruche n'est pas installé : le démon le dira.
+    } else if quoi == "dossier" {
         if let Err(e) = crate::install::readable(p) {
             s.illisible = Some(e);
         }
