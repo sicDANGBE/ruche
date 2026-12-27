@@ -65,6 +65,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient
   avec ses anciens réglages. `{ depuis = "nginx.conf" }` prend un fichier à côté du TOML.
   [Guide](docs/guide-depuis-kubernetes.md#les-réglages), `ruche explain config`.
+- `ruche doctor` cherche ce qui ne va pas sur une machine (disque et câble, Ruche, services,
+  réseau, certificats, autres machines) et dit quoi faire. Il marche aussi quand Ruche est
+  arrêté, verrouillé ou figé. `--rapport` écrit un fichier à joindre à une demande d'aide.
+- `ruche status` signale les services en panne et renvoie vers `ruche doctor`.
 
 ### Changé
 
@@ -110,7 +114,6 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Une fois les réglages copiés, on ne revient pas à la 0.3.0. Une machine seule le peut, tant
   qu'elle n'a pas reçu de nouveau projet depuis la mise à jour : la 0.3.0 lui donnerait des adresses
   et des identifiants déjà pris.
-
 - Dès la première `config`, l'état ne se relit plus avec une version plus ancienne. Dans un cluster,
   Ruche refuse la première tant qu'une machine n'est pas en 0.4.0.
 

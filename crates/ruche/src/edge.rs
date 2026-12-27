@@ -140,9 +140,45 @@ fn acme_config(o: &EdgeOptions) -> Result<AcmeConfig, String> {
     })
 }
 
+/// Demandes refusées, par nom : pourquoi, et quand la prochaine part.
+type Refus = Arc<Mutex<BTreeMap<String, (String, SystemTime)>>>;
+
+/// Ce que l'on sait du certificat de chaque porte.
+#[derive(Debug, Clone)]
+pub struct Certificats {
+    certs: Arc<CertStore>,
+    refus: Refus,
+    state: Arc<StateNode>,
+}
+
+impl Certificats {
+    /// Ceux des services en marche.
+    pub fn lister(&self) -> Vec<ruche_api::Certificat> {
+        let secondes = |t: SystemTime| {
+            let d = t.duration_since(SystemTime::UNIX_EPOCH);
+            d.map_or(0, |d| d.as_secs())
+        };
+        let noms = hosts(&self.state.read());
+        let refus = self.refus.lock().unwrap_or_else(|e| e.into_inner());
+        let actifs = noms.into_iter().filter(|(_, marche)| *marche);
+        actifs
+            .map(|(hote, _)| {
+                let r = refus.get(&hote);
+                ruche_api::Certificat {
+                    expire: self.certs.not_after(&hote).map(secondes),
+                    erreur: r.map(|(e, _)| e.clone()),
+                    prochain_essai: r.map(|(_, t)| secondes(*t)),
+                    hote,
+                }
+            })
+            .collect()
+    }
+}
+
 /// Obtient et renouvelle les certificats des portes, une fois Ruche déverrouillé.
 async fn acme_loop(
     certs: Arc<CertStore>,
+    refus: Refus,
     cfg: AcmeConfig,
     state: Arc<StateNode>,
     mut unlocked: watch::Receiver<bool>,
@@ -169,7 +205,14 @@ async fn acme_loop(
             if retry.get(&host).is_some_and(|(at, _)| Instant::now() < *at) {
                 continue;
             }
-            match certs.ensure_cert(&host, &cfg, SystemTime::now()).await {
+            let r = certs.ensure_cert(&host, &cfg, SystemTime::now()).await;
+            if r.is_ok() {
+                refus
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&host);
+            }
+            match r {
                 Ok(Outcome::Fresh) => {
                     retry.remove(&host);
                 }
@@ -186,6 +229,13 @@ async fn acme_loop(
                         e.code(),
                         wait.as_secs()
                     );
+                    refus.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        host.clone(),
+                        (
+                            format!("error[{}]: {e}", e.code()),
+                            SystemTime::now() + wait,
+                        ),
+                    );
                     retry.insert(host, (Instant::now() + wait, wait));
                 }
             }
@@ -201,6 +251,8 @@ async fn acme_loop(
 pub struct Edge {
     /// Table de routage publiée (mise à jour par la boucle du nœud).
     pub table: watch::Sender<Arc<RouteTable>>,
+    /// Certificats des portes.
+    pub certificats: Certificats,
     egress: Arc<Egress>,
     egress_listeners: BTreeMap<NamespacePath, (SocketAddr, tokio::task::JoinHandle<()>)>,
     egress_failed: BTreeMap<NamespacePath, String>,
@@ -265,9 +317,16 @@ impl Edge {
                 ruche_journal::error!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
             }
         });
-        let acme = tokio::spawn(acme_loop(certs, cfg, state, keyring.watch()));
+        let certificats = Certificats {
+            certs: certs.clone(),
+            refus: Refus::default(),
+            state: state.clone(),
+        };
+        let refus = certificats.refus.clone();
+        let acme = tokio::spawn(acme_loop(certs, refus, cfg, state, keyring.watch()));
         Ok(Self {
             table,
+            certificats,
             egress: Egress::new(rx),
             egress_listeners: BTreeMap::new(),
             egress_failed: BTreeMap::new(),
