@@ -34,6 +34,11 @@ Rien pour l'instant.
   Ansible : `ruche node carte`, `ruche node add`, `ruche join`, puis `ruche node` pour les
   voir. Une seule des deux machines doit être joignable depuis l'autre.
   [Guide](https://github.com/sicDANGBE/ruche/blob/v0.3.0/docs/guide-cluster.md).
+- `ruche explain` décrit chaque type d'objet et chaque champ : rôle, valeur par défaut,
+  valeurs permises, exemple. Il décrit la version installée, sans Internet.
+  `ruche explain porte --exemple` donne un fichier de départ, et `ruche explain pod`
+  l'équivalent d'un mot de Kubernetes. Un champ inconnu dans un fichier renvoie vers la
+  bonne page.
 - `ruche logs` est plus lisible dans un terminal : niveaux en couleur, date en titre de
   journée, messages identiques regroupés. `--couleur auto|toujours|jamais` règle la
   couleur.
