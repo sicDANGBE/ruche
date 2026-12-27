@@ -229,7 +229,7 @@ fn join_refused_when_services_exist() {
     let d = tempfile::tempdir().unwrap();
     let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
     b.appliquer(
-        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"docker.io\"]\n",
+        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"docker.io\"]\n[images]\nniveau = \"compat\"\n",
     );
     b.appliquer("api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\n[image]\nref = \"docker.io/x/y@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n");
     refuse(&b.ruche(&["join", &a.inviter(&["pc"])]), "R1503");
