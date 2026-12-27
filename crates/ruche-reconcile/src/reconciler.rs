@@ -64,12 +64,13 @@ pub trait Driver {
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Nettoie une instance arrêtée.
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send;
-    /// Exécute une sonde ; vrai si elle réussit en moins de `timeout`.
+    /// Exécute une sonde, en échec au-delà de `timeout`. L'erreur dit pourquoi en
+    /// clair ; elle est journalisée : ni secret ni contenu renvoyé par le service.
     fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture;
 }
 
 /// Sonde en cours : elle vit à côté de la boucle, qui ne l'attend pas.
-pub type ProbeFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+pub type ProbeFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// Erreur de résolution d'un secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,8 +129,10 @@ struct Tracked {
     started: Duration,
     last_probe: Option<Duration>,
     /// Sonde en cours, abandonnée avec l'instance.
-    probe: JoinSet<(bool, ServiceSpec)>,
+    probe: JoinSet<(Result<(), String>, ServiceSpec)>,
     probe_failures: u32,
+    /// Dernier échec de sonde compté : la sonde et sa raison.
+    probe_error: Option<(Probe, String)>,
     stop_requested: bool,
     /// À remplacer par une instance neuve de la même configuration.
     replace: bool,
@@ -227,6 +230,7 @@ pub struct Reconciler<D, S, F> {
     fencer: F,
     services: BTreeMap<String, Svc>,
     names: BTreeMap<String, String>,
+    events: Vec<String>,
     /// Services à garder arrêtés.
     stopped: BTreeSet<String>,
     endpoints: watch::Sender<BTreeMap<String, Vec<String>>>,
@@ -249,6 +253,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             fencer,
             services: BTreeMap::new(),
             names: BTreeMap::new(),
+            events: Vec::new(),
             stopped: BTreeSet::new(),
             endpoints: watch::Sender::new(BTreeMap::new()),
         }
@@ -274,6 +279,11 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 Some((display.clone(), status))
             })
             .collect()
+    }
+
+    /// Événements survenus depuis le dernier appel, à journaliser.
+    pub fn take_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.events)
     }
 
     /// Demande des instances neuves pour un service, comme à une mise à jour :
@@ -321,6 +331,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     last_probe: None,
                     probe: JoinSet::new(),
                     probe_failures: 0,
+                    probe_error: None,
                     stop_requested: false,
                     replace: false,
                     spec: None,
@@ -409,7 +420,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                         }
                         let done = tokio::time::timeout(wait, t.probe.join_next()).await;
                         if let Ok(Some(res)) = done {
-                            if let Ok((true, probed)) = res {
+                            if let Ok((Ok(()), probed)) = res {
                                 t.probe_failures = 0;
                                 if t.state != InstanceState::Ready {
                                     t.state = InstanceState::Ready;
@@ -421,6 +432,10 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                 || now >= t.started + timing.start_period
                             {
                                 t.probe_failures += 1;
+                                t.probe_error = match res {
+                                    Ok((Err(why), probed)) => Some((probed.probe, why)),
+                                    _ => None,
+                                };
                                 if t.probe_failures >= timing.failures.max(1) {
                                     t.state = InstanceState::Unhealthy;
                                 }
@@ -592,6 +607,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                 last_probe: None,
                                 probe: JoinSet::new(),
                                 probe_failures: 0,
+                                probe_error: None,
                                 stop_requested: false,
                                 replace: false,
                                 spec: Some(spec.clone()),
@@ -614,10 +630,24 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 let svc = self.services.get_mut(prefix).expect("service connu");
                 match res {
                     Ok(()) => {
+                        // Une relance ratée garde l'instance qu'elle devait remplacer.
+                        let kept = svc
+                            .instances
+                            .iter()
+                            .any(|(i, t)| *i != id && t.replace && t.state == InstanceState::Ready);
                         if let Some(t) = svc.instances.get_mut(&id) {
                             if t.state == InstanceState::Unhealthy {
                                 svc.failures = svc.failures.saturating_add(1);
                                 svc.last_failure = Some(now);
+                                let next = if svc.failed_config.as_ref() != Some(&t.config) {
+                                    "arrêtée pour être remplacée"
+                                } else if kept {
+                                    "arrêtée, l'instance précédente reste en service"
+                                } else {
+                                    "arrêtée, retour à la version précédente"
+                                };
+                                let service = self.names.get(prefix).map_or(prefix, String::as_str);
+                                self.events.push(unhealthy_event(service, &id, t, next));
                             }
                             t.stop_requested = true;
                             t.state = InstanceState::Stopping;
@@ -719,6 +749,25 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         }
         failed
     }
+}
+
+/// Phrase de journal pour une instance arrêtée parce que sa sonde échoue.
+fn unhealthy_event(service: &str, id: &str, t: &Tracked, next: &str) -> String {
+    let (probe, why) = match &t.probe_error {
+        // Sans la partie `?…`, qui peut porter un jeton.
+        Some((Probe::Http { path, port }, why)) => {
+            let path = path.split('?').next().unwrap_or_default();
+            let probe = format!("sonde HTTP {} (port {port})", path.escape_debug());
+            (probe, why.as_str())
+        }
+        Some((Probe::Tcp { port }, why)) => (format!("sonde TCP (port {port})"), why.as_str()),
+        Some((Probe::Exec { .. }, why)) => ("sonde « exec »".into(), why.as_str()),
+        None => ("sonde".into(), "sonde interrompue"),
+    };
+    format!(
+        "{service} : instance {id} malsaine, {next} : {probe} en échec {} fois de suite, dernière erreur : {why}",
+        t.probe_failures,
+    )
 }
 
 fn ready_ids(svc: &Svc) -> Vec<String> {

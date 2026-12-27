@@ -1,0 +1,130 @@
+# Journal des versions
+
+Ce qui change pour vous à chaque version de Ruche. Pour mettre à jour :
+[guide d'installation](docs/guide-installation.md#mettre-à-jour).
+
+## Règle des numéros
+
+Ruche suit [SemVer](https://semver.org/lang/fr/) : `MAJEUR.MINEUR.CORRECTIF`. Ce que le
+numéro garantit : les commandes et leurs options, les fichiers que vous déclarez, l'API
+locale, les données sur le disque, et le dialogue entre machines.
+
+Tant que Ruche est en `0.x` :
+
+| Passage | Contenu |
+|---|---|
+| 0.2.0 → 0.2.1 | des corrections seulement, rien à changer chez vous |
+| 0.2.1 → 0.3.0 | des ajouts, et parfois un changement incompatible, alors décrit sous **À faire en mettant à jour** |
+
+La `1.0.0` sortira quand tout cela sera stable. Ensuite, un ajout augmentera le deuxième
+nombre, et un changement incompatible le premier.
+
+Un seul ajout suffit pour qu'une version ne soit plus un simple correctif. Une version
+publiée ne change plus : une erreur se corrige dans la suivante.
+
+## [Non publié]
+
+Rien pour l'instant.
+
+## [0.3.0] - 2026-12-27
+
+### Ajouté
+
+- **Relier plusieurs machines** par un lien chiffré sur le port 443, à la main ou avec
+  Ansible : `ruche node carte`, `ruche node add`, `ruche join`, puis `ruche node` pour les
+  voir. Une seule des deux machines doit être joignable depuis l'autre.
+  [Guide](https://github.com/sicDANGBE/ruche/blob/v0.3.0/docs/guide-cluster.md).
+- `ruche explain` décrit chaque type d'objet et chaque champ : rôle, valeur par défaut,
+  valeurs permises, exemple. Il décrit la version installée, sans Internet.
+  `ruche explain porte --exemple` donne un fichier de départ, et `ruche explain pod`
+  l'équivalent d'un mot de Kubernetes. Un champ inconnu dans un fichier renvoie vers la
+  bonne page.
+- `ruche logs` est plus lisible dans un terminal : niveaux en couleur, date en titre de
+  journée, messages identiques regroupés. `--couleur auto|toujours|jamais` règle la
+  couleur.
+- `ruche logs --depuis 2h` (`30m`, `7j`…) limite le journal de Ruche à une période.
+- Quand Ruche remplace une instance dont la sonde échoue, son journal dit pourquoi : la
+  sonde, le nombre d'échecs et la dernière erreur.
+
+### Changé
+
+- `ruche logs` donne l'heure de la machine, et non plus l'heure UTC, y compris dans un
+  tube ou un fichier.
+- Un Ruche verrouillé écrit un seul avertissement au démarrage, au lieu d'une erreur par
+  service.
+- Une même adresse ne peut plus avoir que 256 connexions HTTPS en cours d'ouverture ;
+  celles déjà ouvertes ne comptent pas. Seul un répartiteur de charge placé devant Ruche
+  peut s'en approcher.
+
+### Corrigé
+
+- `curl … | sudo sh` restait figé après la question sur le disque avec le nouveau sudo
+  d'Ubuntu (sudo-rs, par défaut depuis la 25.10).
+- Quand trop de fichiers étaient ouverts, le port 443 se fermait jusqu'au redémarrage de
+  Ruche. Il reste ouvert, et Ruche prend la limite la plus haute permise.
+- Un WebSocket était parfois coupé quand le service répondait très vite.
+
+### À faire en mettant à jour
+
+- Rien pour une machine seule.
+- Pour en relier plusieurs, mettez-les toutes en 0.3.0 au moins : la 0.2.0 ne sait pas se
+  relier.
+
+### À savoir
+
+- Les machines reliées se reconnaissent et se surveillent, mais chacune garde ses propres
+  services. Reprendre ceux d'une machine en panne viendra dans une version suivante.
+- Les liens entre machines ont été essayés sur des machines simulées, pas encore sur de
+  vrais serveurs.
+
+## [0.2.0] - 2026-12-27
+
+### Ajouté
+
+- `ruche stop` et `ruche start` arrêtent et relancent un service en gardant sa
+  déclaration, ses volumes et ses secrets. L'arrêt tient après un redémarrage.
+- Le `size` d'un volume est imposé : un service ne peut plus remplir le disque des
+  autres. `ruche status` prévient dès 90 %.
+- `ruche install` nomme le programme qui occupe déjà le port 443 ou 80.
+
+### Changé
+
+- Un `size` inférieur à 1 Mio est refusé : `size = "5"`, sans unité, voulait dire
+  5 octets.
+
+### À faire en mettant à jour
+
+- Rien d'obligatoire. Sur un disque installé avant cette version, `size` n'est pas encore
+  imposé et `ruche status` le dit. Pour l'activer :
+  [Limiter la taille des volumes](https://github.com/sicDANGBE/ruche/blob/v0.2.0/docs/guide-installation.md#limiter-la-taille-des-volumes).
+
+### À savoir
+
+- Revenir à la 0.1.0 relancerait les services arrêtés avec `ruche stop`.
+
+## [0.1.0] - 2026-12-27
+
+Première version publiée, pour x86_64 et ARM 64 bits, sur une seule machine.
+
+### Ajouté
+
+- **Installation** : une commande installe Ruche ou le met à jour, sans Ansible.
+  `ruche uninstall` le retire. Les données tiennent dans un fichier de taille fixe ou sur
+  un disque dédié, agrandi sans arrêt.
+- **Services** : conteneurs isolés décrits en fichiers TOML, sondes HTTP, TCP ou par
+  commande, volumes chiffrés, relance après une panne ou une coupure de courant.
+- **Sites** : HTTPS sur le port 443, avec des certificats Let's Encrypt automatiques. Le
+  port 80 reste fermé, sauf autorisation. Les sorties vers Internet se déclarent.
+- **Secrets** : chiffrés par une clé maître en 3 parts, dont 2 suffisent.
+  `ruche rekey` la change.
+- **Images** : seules celles des registres autorisés entrent ; `ruche harden` corrige une
+  image pour un projet durci.
+- **Au quotidien** : `ruche status`, `logs`, `restart`, `load`, aide en français,
+  autocomplétion et journal d'audit.
+- **Débogage** : `ruche debug` ouvre des outils à côté d'un service, sans y toucher.
+- **Depuis Kubernetes** : un guide et un inventaire pour recréer ses services.
+
+[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...main
+[0.3.0]: https://github.com/sicDANGBE/ruche/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/sicDANGBE/ruche/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/sicDANGBE/ruche/releases/tag/v0.1.0

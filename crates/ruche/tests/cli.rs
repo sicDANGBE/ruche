@@ -722,6 +722,69 @@ fn bash_script_offers_names_before_options() {
     assert!(get(&["ruche", "inconnue", "x"]).is_empty());
 }
 
+/// Sans démon : tout vient du binaire.
+fn explain(args: &[&str]) -> std::process::Output {
+    let mut c = ruche(Path::new("/nonexistent.sock"));
+    c.arg("explain").args(args).output().unwrap()
+}
+
+#[test]
+fn explain_lists_and_details_without_a_daemon() {
+    let text = |args: &[&str]| {
+        let o = explain(args);
+        assert!(o.status.success(), "{args:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let list = text(&[]);
+    assert!(list.contains(env!("CARGO_PKG_VERSION")), "{list}");
+    for kind in ["namespace", "service", "porte", "envol", "instance"] {
+        assert!(list.contains(&format!("\n  {kind} ")), "{list}");
+    }
+    assert!(!text(&["service"]).contains("start_period"));
+    assert!(text(&["service", "--tout"]).contains("start_period"));
+    let one = text(&["service.probe.interval"]);
+    assert!(
+        one.contains("\"10s\" par défaut") && one.contains("[probe]"),
+        "{one}"
+    );
+    assert!(text(&["Ingress"]).starts_with("porte\n"));
+}
+
+#[test]
+fn explain_example_is_accepted_by_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    for kind in ruche_config::Kind::ALL {
+        let o = explain(&[kind.as_str(), "--exemple"]);
+        std::fs::write(dir.path().join(format!("{kind}.toml")), o.stdout).unwrap();
+    }
+    let o = ruche(Path::new("/nonexistent.sock"))
+        .args(["apply", "--dry-run", "-f"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+}
+
+#[test]
+fn explain_says_what_is_unknown() {
+    let o = explain(&["service.prob"]);
+    let e = String::from_utf8(o.stderr).unwrap();
+    assert!(!o.status.success() && o.stdout.is_empty());
+    assert!(e.contains("vouliez-vous dire `service.probe` ?"), "{e}");
+    assert!(!explain(&["instance", "--exemple"]).status.success());
+}
+
+#[test]
+fn completion_offers_objects_then_their_fields() {
+    let s = with_services(&[]);
+    let kinds = proposed(&s, &["explain", "s"]);
+    assert_eq!(kinds, ["service", "secret"]);
+    let fields = proposed(&s, &["explain", "service.probe.i"]);
+    assert_eq!(fields, ["service.probe.interval"]);
+    let sizes = proposed(&s, &["explain", "service.volumes.s"]);
+    assert_eq!(sizes, ["service.volumes.size"]);
+}
+
 #[test]
 fn completion_stays_quiet_without_a_daemon() {
     let o = Command::cargo_bin("ruche")

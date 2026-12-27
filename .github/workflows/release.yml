@@ -1,6 +1,8 @@
-# Publie les binaires et le script d'installation d'une version :
+# Publie les binaires et le script d'installation d'une version, avec ses notes :
 #
-#   git tag v0.2.0 && git push origin v0.2.0
+# 1. une demande de fusion change le numéro dans Cargo.toml et, dans CHANGELOG.md,
+#    remplace « Non publié » par ce numéro et la date (règle des numéros : même fichier) ;
+# 2. une fois fusionnée : git tag v0.3.0 && git push origin v0.3.0
 #
 # Sur une demande de fusion, compile et essaie l'installation sans rien publier.
 name: release
@@ -36,6 +38,8 @@ jobs:
       - name: l'étiquette et Cargo.toml donnent la même version
         if: github.ref_type == 'tag'
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: la version de Cargo.toml a ses notes dans CHANGELOG.md
+        run: scripts/notes.sh "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
       - uses: dtolnay/rust-toolchain@1.97
         with:
           targets: ${{ matrix.arch }}-unknown-linux-musl
@@ -73,6 +77,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           sha256sum ruche-* > SHA256SUMS
-          gh api "repos/$GH_REPO/contents/scripts/install.sh?ref=$GITHUB_REF_NAME" -H "Accept: application/vnd.github.raw" > install.sh
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Ruche $GITHUB_REF_NAME" --generate-notes \
+          for f in scripts/install.sh scripts/notes.sh CHANGELOG.md; do
+            gh api "repos/$GH_REPO/contents/$f?ref=$GITHUB_REF_NAME" -H "Accept: application/vnd.github.raw" > "${f##*/}"
+          done
+          sh notes.sh "${GITHUB_REF_NAME#v}" > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Ruche $GITHUB_REF_NAME" --notes-file notes.md \
             ruche-x86_64 ruche-aarch64 SHA256SUMS install.sh
