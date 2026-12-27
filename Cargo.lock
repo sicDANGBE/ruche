@@ -1813,7 +1813,7 @@ checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
 
 [[package]]
 name = "measure"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tempfile",
 ]
@@ -2609,7 +2609,7 @@ dependencies = [
 
 [[package]]
 name = "ruche"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "assert_cmd",
  "blake3",
@@ -2657,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -2686,7 +2686,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-audit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -2711,7 +2711,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-authz"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ruche-config",
  "ruche-core",
@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -2750,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ruche-core",
  "serde",
@@ -2760,7 +2760,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -2770,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-debug"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.4",
@@ -2785,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-dns"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hickory-proto",
  "ruche-authz",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-image"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -2824,7 +2824,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-journal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2833,7 +2833,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-lien"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "hex",
@@ -2871,7 +2871,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-proxy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2902,7 +2902,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-reconcile"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "ruche-config",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "landlock",
  "libc",
@@ -2937,7 +2937,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-secrets"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "ruche-state"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures",
  "openraft",

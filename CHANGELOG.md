@@ -31,6 +31,25 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
   le réseau local, et seulement si une clé est déclarée :
   [guide](docs/guide-acces-distant.md).
+
+### À savoir
+
+- Une `personne` avec des `cles` mais sans `uid` n'est pas lue par la 0.3.0 : donnez-lui
+  aussi un `uid` tant que vous pourriez revenir à cette version.
+
+## [0.3.0] - 2026-12-27
+
+### Ajouté
+
+- **Relier plusieurs machines** par un lien chiffré sur le port 443, à la main ou avec
+  Ansible : `ruche node carte`, `ruche node add`, `ruche join`, puis `ruche node` pour les
+  voir. Une seule des deux machines doit être joignable depuis l'autre.
+  [Guide](https://github.com/sicDANGBE/ruche/blob/v0.3.0/docs/guide-cluster.md).
+- `ruche explain` décrit chaque type d'objet et chaque champ : rôle, valeur par défaut,
+  valeurs permises, exemple. Il décrit la version installée, sans Internet.
+  `ruche explain porte --exemple` donne un fichier de départ, et `ruche explain pod`
+  l'équivalent d'un mot de Kubernetes. Un champ inconnu dans un fichier renvoie vers la
+  bonne page.
 - `ruche logs` est plus lisible dans un terminal : niveaux en couleur, date en titre de
   journée, messages identiques regroupés. `--couleur auto|toujours|jamais` règle la
   couleur.
@@ -44,16 +63,30 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   tube ou un fichier.
 - Un Ruche verrouillé écrit un seul avertissement au démarrage, au lieu d'une erreur par
   service.
+- Une même adresse ne peut plus avoir que 256 connexions HTTPS en cours d'ouverture ;
+  celles déjà ouvertes ne comptent pas. Seul un répartiteur de charge placé devant Ruche
+  peut s'en approcher.
 
 ### Corrigé
 
 - `curl … | sudo sh` restait figé après la question sur le disque avec le nouveau sudo
   d'Ubuntu (sudo-rs, par défaut depuis la 25.10).
+- Quand trop de fichiers étaient ouverts, le port 443 se fermait jusqu'au redémarrage de
+  Ruche. Il reste ouvert, et Ruche prend la limite la plus haute permise.
+- Un WebSocket était parfois coupé quand le service répondait très vite.
+
+### À faire en mettant à jour
+
+- Rien pour une machine seule.
+- Pour en relier plusieurs, mettez-les toutes en 0.3.0 au moins : la 0.2.0 ne sait pas se
+  relier.
 
 ### À savoir
 
-- Une `personne` avec des `cles` mais sans `uid` n'est pas lue par la 0.2.0 : donnez-lui
-  aussi un `uid` tant que vous pourriez revenir à cette version.
+- Les machines reliées se reconnaissent et se surveillent, mais chacune garde ses propres
+  services. Reprendre ceux d'une machine en panne viendra dans une version suivante.
+- Les liens entre machines ont été essayés sur des machines simulées, pas encore sur de
+  vrais serveurs.
 
 ## [0.2.0] - 2026-12-27
 
@@ -102,6 +135,7 @@ Première version publiée, pour x86_64 et ARM 64 bits, sur une seule machine.
 - **Débogage** : `ruche debug` ouvre des outils à côté d'un service, sans y toucher.
 - **Depuis Kubernetes** : un guide et un inventaire pour recréer ses services.
 
-[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.2.0...main
+[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...main
+[0.3.0]: https://github.com/sicDANGBE/ruche/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sicDANGBE/ruche/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sicDANGBE/ruche/releases/tag/v0.1.0
