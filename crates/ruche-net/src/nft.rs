@@ -3,6 +3,8 @@
 //! Toute la table `inet ruche` est remplacée en un seul lot atomique :
 //! création (si absente), suppression, recréation, chaînes, règles.
 
+use std::io::ErrorKind;
+
 use crate::NetError;
 use crate::netlink::{
     F_ACK, F_APPEND, F_CREATE, F_DUMP, F_REQUEST, Msg, NETLINK_NETFILTER, Socket,
@@ -499,9 +501,18 @@ impl Installed {
                 0,
             );
             m.attr_str(1, TABLE); // suivi pour les règles, ignoré sinon
+            // N'importe quel programme qui change ses propres règles interrompt
+            // la lecture : la reprendre, sans boucler sans fin.
+            let mut left = 20;
+            let all = loop {
+                match sock.dump(&m) {
+                    Err(e) if e.kind() == ErrorKind::Interrupted && left > 0 => left -= 1,
+                    r => break r.map_err(fail)?,
+                }
+            };
             // L'en-tête nfgenmsg porte un numéro qui change avec n'importe
             // quelle table de la machine.
-            let all = sock.dump(&m).map_err(fail)?.into_iter();
+            let all = all.into_iter();
             let bodies = all.filter_map(|b| b.get(4..).map(<[u8]>::to_vec));
             Ok(bodies.filter(|b| of_ruche(b)).collect::<Vec<_>>())
         };

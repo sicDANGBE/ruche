@@ -38,6 +38,7 @@ const IMAGES_TICK: Duration = Duration::from_secs(3600);
 const IMAGES_FIRST: Duration = Duration::from_secs(600);
 /// Rythme du regard sur la place des volumes.
 const VOLUMES_TICK: Duration = Duration::from_secs(5);
+use ruche_proxy::RouteTable;
 use ruche_proxy::egress::EGRESS_PORT;
 /// Préfixe des ponts des projets.
 const BRIDGE_PREFIX: &str = "rb-";
@@ -83,9 +84,11 @@ impl Fencer for LocalFencer {
     }
 }
 
-/// Règles voulues : ponts des projets, et ports réservés au cluster et à
-/// l'administration.
-fn firewall(bridges: Vec<String>, reserve: [Option<u16>; 2]) -> FirewallSpec {
+/// Règles voulues : ponts des projets, ports réservés au cluster et à
+/// l'administration, et ports des portes `tls`, dont le proxy filtre les
+/// sources.
+fn firewall(bridges: Vec<String>, reserve: [Option<u16>; 2], table: &RouteTable) -> FirewallSpec {
+    let portes = table.tls.iter().map(|r| r.port);
     let range = PortRange::default();
     FirewallSpec {
         bridge_prefix: BRIDGE_PREFIX.into(),
@@ -93,7 +96,7 @@ fn firewall(bridges: Vec<String>, reserve: [Option<u16>; 2]) -> FirewallSpec {
         bridge_tcp_ports: vec![EGRESS_PORT],
         daemon_uid: rustix::process::geteuid().as_raw(),
         range: (range.start, range.end()),
-        open_ports: reserve.into_iter().flatten().collect(),
+        open_ports: reserve.into_iter().flatten().chain(portes).collect(),
     }
 }
 
@@ -107,6 +110,7 @@ async fn hold_firewall(
     mut guard: Guard,
     driver: RuntimeDriver,
     ports: [watch::Receiver<Option<u16>>; 2],
+    table: watch::Receiver<Arc<RouteTable>>,
 ) {
     let mut failed: Option<String> = None;
     let mut told: Option<Instant> = None;
@@ -116,7 +120,8 @@ async fn hold_firewall(
         interval.tick().await;
         let bridges = driver.bridges().await;
         let voulu = ports.each_ref().map(|p| *p.borrow());
-        match guard.ensure(&firewall(bridges, voulu)) {
+        let rules = firewall(bridges, voulu, &table.borrow());
+        match guard.ensure(&rules) {
             Ok(done) => {
                 failed = None;
                 // Un programme qui insiste ne doit pas remplir le journal.
@@ -363,6 +368,7 @@ pub async fn start(
     let rules = firewall(
         driver.bridges().await,
         ports.each_ref().map(|p| *p.borrow()),
+        &RouteTable::default(),
     );
     guard.ensure(&rules).map_err(firewall_err)?;
     reserve_ports();
@@ -394,7 +400,12 @@ pub async fn start(
     let shared = operator.clone();
     let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
     let images = tokio::spawn(clean_images(driver.clone()));
-    let firewall = tokio::spawn(hold_firewall(guard, driver.clone(), ports));
+    let firewall = tokio::spawn(hold_firewall(
+        guard,
+        driver.clone(),
+        ports,
+        edge.table.subscribe(),
+    ));
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
