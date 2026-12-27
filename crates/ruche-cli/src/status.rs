@@ -38,6 +38,10 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
     if v["verrouille"].as_bool() == Some(true) {
         println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");
     }
+    if let Some(l) = crate::noeud::sauvegarde(&v["sauvegarde"]) {
+        println!("⚠ {l}");
+        println!("  les services continuent ; rien d'autre ne peut changer avant leur retour");
+    }
     for s in secret::exposed(&v) {
         println!(
             "⚠ secret {}/{} lisible pendant un traçage, à changer : {}",
@@ -108,6 +112,12 @@ pub(crate) async fn restart(api: &ApiClient, service: &str, ns: &str) -> ExitCod
     }
 }
 
+fn retenu(v: &Value) {
+    if v["ici"] == true {
+        println!("  en sauvegarde : les autres machines l'apprendront à leur retour");
+    }
+}
+
 pub(crate) async fn stop(api: &ApiClient, service: &str, ns: &str) -> ExitCode {
     let path = format!("/v1/stop/{ns}/{service}");
     match call(api, "POST", &path, Value::Null).await {
@@ -117,6 +127,7 @@ pub(crate) async fn stop(api: &ApiClient, service: &str, ns: &str) -> ExitCode {
                 _ => println!("✓ arrêt de service/{ns}/{service} demandé"),
             }
             println!("  sa déclaration, ses volumes et ses secrets sont gardés");
+            retenu(&v);
             println!("  relancez-le avec `ruche start {service} -n {ns}`");
             ExitCode::SUCCESS
         }
@@ -132,6 +143,7 @@ pub(crate) async fn start(api: &ApiClient, service: &str, ns: &str) -> ExitCode 
                 Some(false) => println!("service/{ns}/{service} n'était pas arrêté"),
                 _ => println!("✓ service/{ns}/{service} relancé"),
             }
+            retenu(&v);
             println!("  suivez-le avec `ruche status -n {ns}`");
             ExitCode::SUCCESS
         }

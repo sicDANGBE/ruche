@@ -21,7 +21,7 @@ use ruche_authz::{Identity, Verb};
 use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath, human};
 use ruche_journal::Level;
-use ruche_state::Command;
+use ruche_state::{Command, StateError};
 use serde_json::{Value, json};
 
 use crate::audit::unavailable;
@@ -210,19 +210,29 @@ pub(crate) async fn stop_or_start(
         return unavailable(&e);
     }
     let change = ctx.state.read().stopped(ns, name).is_some() != stop;
+    let mut ici = false;
     if change {
         let by = id.person.as_ref().map_or(id.name.as_str(), Name::as_str);
         let command = match stop {
             true => Command::stop(ns, name, by),
             false => Command::start(ns, name),
         };
-        if let Err(e) = ctx.state.write(command).await {
+        // Sans maître, un service d'ici s'arrête quand même.
+        ici = ctx.state.sert() && ctx.noeuds.sauvegarde().is_some();
+        let fait = match ici {
+            true => ctx.noeuds.retenir(&command).map_err(StateError::Raft),
+            false => ctx.state.write(command).await.map(drop),
+        };
+        if let Err(e) = fait {
             note(ctx, id, action, &target, Outcome::Erreur).await;
-            return crate::server::error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None);
+            return crate::noeud::ecriture_refusee(&e);
         }
         ruche_journal::info!("{key} : {done} par {}", id.name);
     }
-    json_body(StatusCode::OK, json!({ "key": target, "change": change }))
+    json_body(
+        StatusCode::OK,
+        json!({ "key": target, "change": change, "ici": ici }),
+    )
 }
 
 /// Rappel à qui redéclare un service arrêté.

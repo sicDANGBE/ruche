@@ -112,7 +112,7 @@ impl Keyring {
     /// Clé enveloppée du namespace, et la clé maître qui l'ouvre.
     fn keys(&self, ns: &NamespacePath) -> Option<(MasterKey, WrappedKey)> {
         let masters = self.masters();
-        let wrapped = self.ns_key(ns)?;
+        let wrapped = self.ns_key(ns).filter(|_| !self.state.est_temoin())?;
         let master = masters.iter().find(|m| ruche_secrets::opens(m, &wrapped))?;
         Some((master.clone(), wrapped))
     }
@@ -120,6 +120,10 @@ impl Keyring {
     /// La clé maître en service.
     fn master(&self) -> Option<MasterKey> {
         self.keys(&platform_ns()).map(|(m, _)| m)
+    }
+
+    fn opens(&self, k: &WrappedKey) -> bool {
+        self.masters().iter().any(|m| ruche_secrets::opens(m, k))
     }
 
     fn ns_key(&self, ns: &NamespacePath) -> Option<WrappedKey> {
@@ -211,8 +215,12 @@ impl Sealer for Keyring {
         })
     }
 
+    /// Une clé d'avant l'arrivée dans un cluster, ou changée depuis une autre
+    /// machine, n'ouvre plus rien.
     fn is_locked(&self) -> bool {
-        self.masters().is_empty()
+        self.state.est_temoin()
+            || self.masters().is_empty()
+            || (self.ns_key(&platform_ns())).is_some_and(|k| !self.opens(&k))
     }
 
     fn prepare<'a>(
@@ -240,6 +248,9 @@ impl Sealer for Keyring {
     }
 
     fn unlock(&self, shares: &[String]) -> Result<(), String> {
+        if self.state.est_temoin() {
+            return Err("cette machine est témoin : elle n'ouvre pas les secrets".into());
+        }
         let master = self.combine(shares)?;
         // Changement de clé coupé après l'écriture, ou état restauré : les
         // traces d'une autre clé sont peut-être encore là.
@@ -255,8 +266,10 @@ impl Sealer for Keyring {
             });
         }
         // Un second `unlock` pendant un changement ne retire aucune clé.
+        let perdue = self.is_locked();
         let mut masters = self.masters.write().unwrap_or_else(|e| e.into_inner());
-        if masters.is_empty() {
+        if perdue {
+            masters.clear();
             masters.push(master);
         }
         drop(masters);

@@ -13,7 +13,7 @@ use ruche_journal::Level;
 use ruche_net::PortRange;
 use ruche_net::nft::{Check, FirewallSpec, Guard};
 use ruche_reconcile::{Fencer, Reconciler};
-use ruche_state::{StateNode, VolumeKey};
+use ruche_state::{Local, StateNode, VolumeKey};
 use tokio::sync::watch;
 
 use crate::daemon::ServerOptions;
@@ -61,11 +61,11 @@ impl Node {
     }
 }
 
-/// Jetons d'isolement pris dans l'état répliqué.
+/// Jetons d'isolement pris dans l'état local.
 #[derive(Debug, Clone)]
-struct StateFencer(Arc<StateNode>);
+struct LocalFencer(Arc<Local>);
 
-impl Fencer for StateFencer {
+impl Fencer for LocalFencer {
     async fn acquire(&self, spec: &ServiceSpec) -> Result<u64, String> {
         // Une époque par volume ; on garde la plus grande (monotone pour le service).
         let mut epoch = 0;
@@ -75,8 +75,7 @@ impl Fencer for StateFencer {
                 service: spec.name.clone(),
                 volume: name.clone(),
             };
-            let e = ruche_reconcile::fencing::acquire(&self.0, vol, true)
-                .await
+            let e = ruche_reconcile::fencing::acquire(&self.0, &vol, true)
                 .map_err(|e| format!("error[{}]: {e}", e.code()))?;
             epoch = epoch.max(e);
         }
@@ -318,6 +317,9 @@ async fn clean_images(driver: RuntimeDriver) {
 }
 
 fn services(state: &StateNode) -> Vec<ServiceSpec> {
+    if !state.sert() {
+        return Vec::new();
+    }
     state
         .read()
         .list(Kind::Service, None)
@@ -342,6 +344,7 @@ fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath,
 pub async fn start(
     o: &ServerOptions,
     state: Arc<StateNode>,
+    local: Arc<Local>,
     keyring: Arc<Keyring>,
     images: NodeImages,
     noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
@@ -352,6 +355,7 @@ pub async fn start(
         o.cgroup.clone(),
         images,
         state.clone(),
+        local.clone(),
         keyring.clone(),
     )?;
     let mut guard = Guard::default();
@@ -367,11 +371,7 @@ pub async fn start(
     }
     let keyring_for_edge = keyring.clone();
     let keyring_for_debug = keyring.clone();
-    let mut rec = Reconciler::new(
-        driver.clone(),
-        SecretReader(keyring),
-        StateFencer(state.clone()),
-    );
+    let mut rec = Reconciler::new(driver.clone(), SecretReader(keyring), LocalFencer(local));
     let adopted = rec.adopt().await?;
     if adopted > 0 {
         ruche_journal::info!("{adopted} instance(s) reprise(s)");

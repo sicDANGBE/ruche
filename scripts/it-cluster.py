@@ -25,6 +25,8 @@ DOSSIER = tempfile.mkdtemp(prefix="it-cluster-")
 P = "rcit-"  # préfixe de nos espaces réseau
 ADRESSES = {"dsm01": "192.168.50.20", "pc": "192.168.50.30", "ionos": "203.0.113.10"}
 demons = {}
+# Élection en 3 s au lieu de 15, retour du maître en 1 min au lieu de 5.
+os.environ["RUCHE_TEST_ELECTION"] = "3000"
 
 
 def sh(cmd, code=0, entree=None):
@@ -114,6 +116,16 @@ def voit(m, *noms, delai=30):
     return attendre(f"{m} voit {noms}", lambda: presentes(m) == sorted(noms), delai)
 
 
+def maitre(m):
+    noeuds = json.loads(ruche(m, "node", "--json"))["noeuds"]
+    return next((n["nom"] for n in noeuds if n["maitre"]), None)
+
+
+def mene(nom, delai=30):
+    """Attend que toutes les machines allumées aient ce maître."""
+    return max(attendre(f"{m} suit {nom}", lambda m=m: maitre(m) == nom, delai) for m in demons)
+
+
 def connexions(m, port):
     """Connexions établies de `m` vers ce port d'une autre machine."""
     lignes = dans(m, f"ss -Htn state established dport = :{port}")
@@ -133,6 +145,10 @@ def relier():
     for m in ADRESSES:
         voit(m, *ADRESSES)
     assert dans("ionos", "ss -Htn state established sport = :443").count("203.0.113.2:") == 2
+    votes = '"copie": "vote"'
+    for m in ADRESSES:
+        attendre(f"{m} vote", lambda m=m: ruche(m, "node", "--json").count(votes) == 3)
+    mene("dsm01")
     dire("trois machines reliées, sans aucun port ouvert sur la box")
     print(ruche("dsm01", "node"))
 
@@ -156,15 +172,21 @@ def coupure():
     time.sleep(5)
     dans("box", "ip link set wan up")
     t = max(voit(m, *ADRESSES, delai=70) for m in ADRESSES)
+    mene("dsm01")
     dire(f"box coupée puis rétablie : la maison reste reliée, ionos revient en {t:.0f} s")
 
 
 def arret_brutal():
     tuer("dsm01")
     voit("pc", "ionos", "pc")
+    t = mene("pc")
+    dire(f"dsm01 perdu : pc est maître en {t:.0f} s")
     demarrer("dsm01")
     t = max(voit(m, *ADRESSES, delai=70) for m in ADRESSES)
-    dire(f"dsm01 tué puis relancé : tout revient en {t:.0f} s")
+    dire(f"dsm01 relancé : tout est relié en {t:.0f} s")
+    mene("pc")
+    mene("dsm01", delai=90)
+    dire("dsm01, de nouveau stable, reprend son rôle de maître")
 
 
 def port_reserve():

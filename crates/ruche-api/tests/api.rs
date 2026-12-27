@@ -257,9 +257,13 @@ async fn commit_puts_every_head_in_raft() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_fails_when_file_cannot_be_written() {
     let env = start(admin(), false).await;
-    let t = FileTrail::open(std::path::Path::new("/dev/full"), env.state.clone())
-        .await
-        .unwrap();
+    let t = FileTrail::open(
+        std::path::Path::new("/dev/full"),
+        env.state.clone(),
+        env.local.clone(),
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         t.commit(commit_entry(1)).await,
         Err(TrailError::Write(_))
@@ -352,7 +356,7 @@ async fn audit_list_hides_other_namespaces() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_stop_pins_the_end_of_the_log() {
     let env = start(admin(), false).await;
-    let t = FileTrail::open(&env.audit, env.state.clone())
+    let t = FileTrail::open(&env.audit, env.state.clone(), env.local.clone())
         .await
         .unwrap();
     t.record(commit_entry(1)).await.unwrap();

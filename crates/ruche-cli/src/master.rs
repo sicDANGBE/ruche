@@ -13,7 +13,7 @@ use crate::mfa::{Echo, refused};
 const NEEDED: usize = 2;
 
 /// Lit une ligne, ou `None` sur Ctrl-C ou à la fin de l'entrée.
-async fn line() -> Option<String> {
+pub(crate) async fn line() -> Option<String> {
     let read = tokio::task::spawn_blocking(|| {
         let mut s = String::new();
         match std::io::stdin().lock().read_line(&mut s) {
@@ -62,7 +62,7 @@ pub async fn send(api: &ApiClient, path: &str, shares: &[String]) -> Result<(u16
 }
 
 /// Quitte sans attendre le fil qui lit encore l'entrée standard.
-fn give_up(why: &str) -> ! {
+pub(crate) fn give_up(why: &str) -> ! {
     eprintln!("\n{why}");
     std::process::exit(130);
 }
