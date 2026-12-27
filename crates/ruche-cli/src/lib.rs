@@ -487,6 +487,19 @@ pub enum TestAction {
         #[arg(long, default_value = "/var/lib/ruche", hide = true)]
         data: PathBuf,
     },
+    /// Services, sites et sorties se joignent-ils ?
+    ///
+    /// Relie deux conteneurs d'essai, ouvre chaque site par son nom comme un
+    /// visiteur, et joint les registres et Let's Encrypt, sans demander de
+    /// certificat. Une dizaine de secondes, sans toucher à vos services.
+    #[command(after_help = "Exemples :
+  sudo ruche test reseau
+  sudo ruche test reseau --json | jq .constats")]
+    Reseau {
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Arguments de `ruche doctor`.

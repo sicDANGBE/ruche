@@ -34,6 +34,8 @@ pub struct Reponses {
     /// `None` : non demandé, ou réservé à l'administrateur.
     pub sante: Option<Value>,
     pub noeuds: Option<Value>,
+    /// Les namespaces, pour leurs registres.
+    pub namespaces: Option<Value>,
 }
 
 /// Interroge le démon, en 5 s au plus.
@@ -55,13 +57,18 @@ pub async fn interroger(socket: &Path) -> Reponses {
     };
     let debut = Instant::now();
     let statut = async { (demande("/v1/status").await, debut.elapsed()) };
-    let ((statut, delai), sante, noeuds) =
-        futures::join!(statut, demande("/v1/sante"), demande("/v1/noeuds"));
+    let ((statut, delai), sante, noeuds, namespaces) = futures::join!(
+        statut,
+        demande("/v1/sante"),
+        demande("/v1/noeuds"),
+        demande("/v1/objects/namespace")
+    );
     Reponses {
         statut,
         delai,
         sante: sante.ok(),
         noeuds: noeuds.ok(),
+        namespaces: namespaces.ok(),
     }
 }
 
@@ -450,6 +457,7 @@ mod tests {
             delai: Duration::from_millis(4),
             sante: None,
             noeuds: None,
+            namespaces: None,
         }
     }
 

@@ -121,7 +121,7 @@ pub fn host_veth(instance: &str) -> String {
 }
 
 /// Exécute `f` dans un fil placé dans le namespace réseau `netns`.
-fn in_netns<T: Send + 'static>(
+pub fn in_netns<T: Send + 'static>(
     netns: &Path,
     f: impl FnOnce() -> Result<T, NetError> + Send + 'static,
 ) -> Result<T, NetError> {

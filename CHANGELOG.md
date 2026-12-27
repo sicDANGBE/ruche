@@ -64,6 +64,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   réseau, certificats, autres machines) et dit quoi faire. Il marche aussi quand Ruche est
   arrêté, verrouillé ou figé. `--rapport` écrit un fichier à joindre à une demande d'aide.
 - `ruche status` signale les services en panne et renvoie vers `ruche doctor`.
+- `sudo ruche test disque` écrit et relit pour vérifier que le disque rend bien ce qu'on lui
+  confie, puis relit les images et le journal d'audit. `--complet` relit tout le disque.
+- `sudo ruche test reseau` ouvre de vraies connexions : entre deux conteneurs d'essai, vers
+  chaque site par son nom, vers les registres et Let's Encrypt.
+  [Guide](docs/guide-sante.md#essayer-le-réseau).
 
 ### Changé
 

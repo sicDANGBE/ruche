@@ -7,6 +7,7 @@ mod affichage;
 mod demon;
 mod disque;
 mod essai_disque;
+mod essai_reseau;
 pub mod machine;
 mod reseau;
 mod systeme;
@@ -200,28 +201,34 @@ fn theme(mot: &str) -> Option<Theme> {
     })
 }
 
-/// `ruche doctor`
-pub fn doctor(a: &DoctorArgs, socket: &Path) -> ExitCode {
+/// Ce que le démon répond, ou pourquoi rien.
+fn demander(socket: &Path) -> Result<demon::Reponses, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
-    let rt = match rt {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("erreur : {e}");
-            return ExitCode::from(3);
-        }
-    };
+    let rt = rt.map_err(|e| e.to_string())?;
+    Ok(rt.block_on(demon::interroger(socket)))
+}
+
+/// `ruche doctor`
+pub fn doctor(a: &DoctorArgs, socket: &Path) -> ExitCode {
     let m = Machine::ici();
     let (r, noyau) = std::thread::scope(|s| {
         let noyau = s.spawn(|| Noyau::lire(&m));
-        let r = rt.block_on(demon::interroger(socket));
+        let r = demander(socket);
         let noyau = noyau.join();
         (
             r,
             noyau.unwrap_or_else(|_| Err("lecture interrompue".into())),
         )
     });
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            return ExitCode::from(3);
+        }
+    };
     let mut b = examiner(&m, &a.data, &r, &noyau);
     b.ranger(a.theme.as_deref().and_then(theme));
 
@@ -285,18 +292,21 @@ fn titre() -> String {
 }
 
 /// `ruche test …`
-pub fn essayer(a: &TestAction) -> ExitCode {
+pub fn essayer(a: &TestAction, socket: &Path) -> ExitCode {
     let m = Machine::ici();
     if !m.root {
         eprintln!("erreur : cet essai demande root : `sudo ruche test …`");
         return ExitCode::from(3);
     }
-    let TestAction::Disque {
-        complet,
-        quand_meme,
-        json,
-        data,
-    } = a;
+    let (complet, quand_meme, json, data) = match a {
+        TestAction::Reseau { json } => return essayer_reseau(&m, socket, *json),
+        TestAction::Disque {
+            complet,
+            quand_meme,
+            json,
+            data,
+        } => (complet, quand_meme, json, data),
+    };
     let anime = !json && std::io::stderr().is_terminal();
     match essai_disque::examiner(&m, data, *complet, *quand_meme, anime) {
         Err(e) => {
@@ -315,6 +325,21 @@ pub fn essayer(a: &TestAction) -> ExitCode {
             ExitCode::from(b.sortie(m.root))
         }
     }
+}
+
+fn essayer_reseau(m: &Machine, socket: &Path, json: bool) -> ExitCode {
+    let r = match demander(socket) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let mut b = Bilan::default();
+    essai_reseau::examiner(m, &r, &mut b);
+    b.ranger(None);
+    montrer(&b, &format!("Réseau de {}", titre()), json, true, m.root);
+    ExitCode::from(b.sortie(m.root))
 }
 
 #[cfg(test)]
@@ -349,6 +374,7 @@ mod tests {
             include_str!("disque.rs"),
             include_str!("demon.rs"),
             include_str!("essai_disque.rs"),
+            include_str!("essai_reseau.rs"),
             include_str!("reseau.rs"),
             include_str!("systeme.rs"),
         ];

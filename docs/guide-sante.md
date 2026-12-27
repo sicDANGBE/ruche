@@ -105,6 +105,28 @@ Code `R1624`. Des fichiers d'images ne se lisent plus, ou plus comme à l'arriv�
 cause (disque, câble). Ruche ne remplace pas seul une image déjà là : changez l'image du service
 pour une autre version, puis revenez-y quand Ruche a effacé l'ancienne.
 
+## Essayer le réseau
+
+`sudo ruche test reseau` ouvre de vraies connexions, en une dizaine de secondes, sans toucher à vos
+services :
+
+1. entre deux conteneurs vides, créés pour l'essai puis retirés, comme deux services d'un projet ;
+2. vers chaque site par son nom, comme un visiteur. Ruche compare le certificat reçu au sien, et
+   sait ainsi si c'est bien lui qui répond ;
+3. vers les registres d'images de vos namespaces et vers Let's Encrypt, sans rien leur demander.
+
+Aucun autre service d'Internet n'est interrogé. Il ne peut donc pas dire si un site est joignable de
+partout : seulement ce que cette machine voit.
+
+- `R1622` : deux conteneurs d'un même projet ne se joignent pas. Un pare-feu les coupe, et l'essai
+  dit lequel quand il le reconnaît.
+- `R1621` : le nom d'un site mène à une autre machine. Changez son adresse chez votre fournisseur
+  de nom de domaine. `R1626` : il ne mène nulle part.
+- `R1627` : l'adresse est la bonne, mais la réponse n'est pas celle de Ruche.
+- `W1622` : le site ne répond pas depuis cette machine. Beaucoup de box refusent qu'une machine passe
+  par sa propre adresse publique : essayez depuis un téléphone en 4G avant de chercher plus loin.
+- `W1624` : un registre ou Let's Encrypt ne répond pas. `R1628` : la machine ne traduit plus aucun nom.
+
 ## Ruche lui-même
 
 - `R1610` : arrêté, planté, figé ou absent. Les conteneurs déjà lancés continuent.
@@ -127,8 +149,8 @@ pour une autre version, puis revenez-y quand Ruche a effacé l'ancienne.
 - `W0014` : il manque des règles à ufw. `R0012` : un autre programme tient le port 443.
   `R0013` : le réseau des conteneurs, 10.88.0.0/16, sert déjà.
 
-`doctor` lit les règles sans essayer de connexion : un pare-feu chez l'hébergeur ou sur la box lui
-échappe.
+`doctor` lit les règles sans essayer de connexion. Pour essayer vraiment :
+[`sudo ruche test reseau`](#essayer-le-réseau).
 
 ## Certificats
 
