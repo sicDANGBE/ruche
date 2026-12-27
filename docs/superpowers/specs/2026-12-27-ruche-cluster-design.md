@@ -12,7 +12,7 @@ Relier trois machines et les piloter comme un seul Ruche :
 |---|---|---|
 | dsm01 | chez romeo, derrière la box | **maître** ; ses sites sont joignables d'Internet (443) ; disque interne à surveiller ; remplacée bientôt par un nouveau serveur |
 | VPS IONOS | Internet | adresse publique, loué, plus exposé |
-| PC | chez romeo | souvent éteint |
+| PC | chez romeo | peut être éteint (**supposé**, à confirmer par romeo) |
 
 Réussi si :
 
@@ -68,7 +68,9 @@ services de toutes les machines.
 | Volumes | restent sur leur machine | restent sur leur machine : l'élection ne ramène pas la base de dsm01 |
 | Secrets | le VPS ne reçoit que les siens | le VPS doit garder tout l'état, et pouvoir être élu |
 
-Le vote convient à trois serveurs toujours allumés. Avec un PC souvent éteint et une box entre
+Le vote convient à trois serveurs toujours allumés. Si le PC reste allumé en permanence, il
+devient défendable : dsm01 et le PC gardent la majorité quand la box coupe. Mais il ne sauve
+pas les volumes, et le VPS devrait garder tout l'état. Avec un PC parfois éteint et une box entre
 les machines, il ajoute des arrêts sans sauver les données. openraft reste dans Ruche : la
 voie B pourra s'ajouter plus tard, avec trois vrais serveurs, sans tout refaire.
 
