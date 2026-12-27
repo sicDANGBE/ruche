@@ -1,7 +1,7 @@
 # Ruche : survivre à un plantage et se mettre à jour sans couper les sites (conception)
 
 - Date : 2026-12-27
-- Statut : **à valider par romeo**. Rien n'est codé ; un essai jetable a prouvé le mécanisme (§3).
+- Statut : **validé par romeo le 2026-12-27**. Plan : `docs/superpowers/plans/2026-12-27-ruche-reprise.md`. Un essai
 - Origine : point 2 de l'étude des leçons de Kubernetes, choisi par romeo le 2026-12-27.
 - Complète la spec du 2026-12-19 (§8.2, points 1 et 9) et change le §5 de celle du cluster
   (« après chaque redémarrage » devient « après chaque redémarrage **de la machine** »).
