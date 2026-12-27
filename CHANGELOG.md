@@ -42,9 +42,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
 - Si une instance d'un service ne répond pas, la visite va aussitôt à la suivante du même service.
 - `ruche status` montre les deux services, `ruche` et `ruche-entree`.
-- **Mettre à jour Ruche ne refuse plus de visites** : ses ports restent ouverts, et les visiteurs
-  qui arrivent pendant la relance attendent un instant. Les réponses en cours ont une seconde pour
-  finir ; un téléchargement plus long est coupé. Cela vaut à partir de la mise à jour suivante.
+- **Mettre à jour Ruche ne refuse plus de visites.** Si `ruche-entree` n'a pas changé d'une version
+  à l'autre, il n'est pas relancé : ni attente, ni téléchargement coupé. Sinon, les visiteurs
+  attendent un instant et les réponses en cours ont une seconde pour finir. Cela vaut à partir de
+  la mise à jour suivante.
 - `ruche status` dit si Ruche a planté, et l'audit garde chaque reprise.
 - **Un vrai cluster** : chaque machine reliée tient une copie des réglages. Si le maître est perdu,
   la suivante prend la suite, puis le maître choisi reprend son rôle à son retour. Il faut trois

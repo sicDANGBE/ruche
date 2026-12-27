@@ -389,6 +389,17 @@ def entree(parts):
     print(f"-- mémoire propre : {etat['RssAnon'].strip()}")
 
 
+def telecharger(port):
+    """Commence une réponse de `ABSENCE` + 8 secondes."""
+    c = ["curl", "-sS", "-H", "Host: essai.test", "-o", "/dev/null", "-w", "%{http_code} %{size_download}"]
+    return subprocess.Popen([*c, f"http://127.0.0.1:{port}/cgi-bin/long"], stdout=subprocess.PIPE, text=True)
+
+
+def entier(long):
+    recu = long.communicate(timeout=ABSENCE + 60)[0]
+    assert recu == f"200 {(ABSENCE + 8) * 65536}", recu
+
+
 def sans_ruche(port):
     print("== `ruche` arrêté : les sites, les noms et un long téléchargement continuent")
     vu = glob.glob("/proc/[0-9]*/root/tmp/vu")[0]
@@ -397,9 +408,7 @@ def sans_ruche(port):
         with open(vu, encoding="utf-8") as f:
             return f.read().split()
 
-    long = subprocess.Popen(
-        ["curl", "-sS", "-H", "Host: essai.test", "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
-         f"http://127.0.0.1:{port}/cgi-bin/long"], stdout=subprocess.PIPE, text=True)  # fmt: skip
+    long = telecharger(port)
 
     def arret():
         sh("systemctl stop ruche")
@@ -410,7 +419,7 @@ def sans_ruche(port):
         assert len(noms) > ABSENCE / 3 and set(noms) == {"ok"}, noms
 
     assert visiter(port, arret) == []
-    assert long.communicate(timeout=60)[0] == f"200 {(ABSENCE + 8) * 65536}"
+    entier(long)
 
     print("== l'entrée plante aussi, `ruche` toujours arrêté : elle retrouve ses réglages")
     planter_entree()
@@ -618,9 +627,11 @@ def main():
     assert "ne revient pas en arrière" in sh(f"{url} ruche update 0.0.1", 1)
     assert sh(f"sha256sum {BIN}") == empreinte and pid() == avant
     publier()
-    portier = demon("ruche-entree")
-    assert "déverrouillé" in sh(f"{url} ruche update", 0, "")
+    portier, long = demon("ruche-entree"), telecharger(8880)
+    maj = lambda: sh(f"{url} ruche update", 0, "")
+    assert visiter(8880, maj) == []
     assert demon("ruche-entree") == portier, "entrée relancée alors qu'elle n'a pas changé"
+    entier(long)
     assert sh(f"sha256sum {BIN}") != empreinte and not verrouille() and pid() == avant
     assert not os.path.exists("/usr/local/bin/.ruche-update")
     assert open(CONF, encoding="utf-8").read() == conf
