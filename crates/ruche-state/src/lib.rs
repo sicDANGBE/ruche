@@ -6,8 +6,10 @@
 
 mod bus;
 mod raft;
+mod registre;
 mod store;
 
 pub use bus::{Bus, Event, NamespaceFilter, Subscription};
 pub use raft::{DiskStats, NoNetwork, Options, StateError, StateNode, TypeConfig};
+pub use registre::Registre;
 pub use store::{Applied, Command, Snapshot, Store, Versioned, VolumeKey};

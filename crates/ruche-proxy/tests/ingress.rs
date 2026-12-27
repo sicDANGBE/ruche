@@ -39,7 +39,13 @@ async fn start(pki: &Pki, hosts: &[&str], table: RouteTable) -> Https {
     let (stx, srx) = watch::channel(false);
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
-    tokio::spawn(https::serve_https(l, rx, certs, srx));
+    tokio::spawn(https::serve_https(
+        l,
+        rx,
+        certs,
+        ruche_proxy::aucune_machine(),
+        srx,
+    ));
     Https {
         addr,
         table: tx,
@@ -245,7 +251,13 @@ async fn port_80_closed_without_explicit_porte_and_redirects_when_asked() {
         ..RouteTable::default()
     }));
     let (_stx, srx) = watch::channel(false);
-    tokio::spawn(run_ingress(cfg, rx, certs, srx));
+    tokio::spawn(run_ingress(
+        cfg,
+        rx,
+        certs,
+        ruche_proxy::aucune_machine(),
+        srx,
+    ));
     wait_port(cfg.https, true).await;
     assert!(
         tokio::net::TcpStream::connect(cfg.http).await.is_err(),
@@ -315,7 +327,13 @@ async fn tls_port(
     };
     let (tx, rx) = watch::channel(Arc::new(table));
     let (stx, srx) = watch::channel(false);
-    tokio::spawn(run_ingress(cfg, rx, certs.clone(), srx));
+    tokio::spawn(run_ingress(
+        cfg,
+        rx,
+        certs.clone(),
+        ruche_proxy::aucune_machine(),
+        srx,
+    ));
     wait_port(format!("127.0.0.1:{port}").parse().unwrap(), true).await;
     (port, tx, stx, certs)
 }

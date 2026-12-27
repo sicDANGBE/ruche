@@ -50,11 +50,21 @@ main() {
     || fail "l'empreinte du binaire ne correspond pas : rien n'a été installé"
   chmod 0755 "$dir/ruche-$arch"
 
+  # `exec` : le sudo d'Ubuntu 25.10 et suivants (sudo-rs) ne réveille que le processus
+  # qu'il a lancé. Plus bas dans l'arbre, `ruche install` resterait figé à sa première
+  # question. Le dossier est donc effacé par un témoin, une fois ce processus terminé.
+  (
+    trap '' HUP INT TERM TTIN TTOU
+    while kill -0 $$ 2>/dev/null; do sleep 1; done
+    rm -rf "$dir"
+  ) </dev/null >/dev/null 2>&1 &
+  trap - EXIT INT TERM
+
   # L'entrée standard est ce script : les questions passent par le terminal.
   if [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
-    "$dir/ruche-$arch" install "$@" </dev/tty
+    exec "$dir/ruche-$arch" install "$@" </dev/tty
   else
-    "$dir/ruche-$arch" install "$@"
+    exec "$dir/ruche-$arch" install "$@"
   fi
 }
 

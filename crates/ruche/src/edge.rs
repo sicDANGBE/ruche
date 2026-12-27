@@ -108,7 +108,7 @@ impl CertStorage for StateCerts {
 
 /// Noms d'hôte des portes (certificats à obtenir) ; faux si tous les services
 /// derrière ce nom sont arrêtés.
-fn hosts(state: &Store) -> BTreeMap<String, bool> {
+pub(crate) fn hosts(state: &Store) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
     for v in state.list(Kind::Porte, None) {
         if let Object::Porte(p) = &v.value {
@@ -207,6 +207,7 @@ impl Edge {
         o: &EdgeOptions,
         state: Arc<StateNode>,
         keyring: Arc<Keyring>,
+        noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
     ) -> Result<Self, String> {
         let cfg = acme_config(o)?;
         let (storage, writer) = StateCerts::new(state.clone());
@@ -220,7 +221,7 @@ impl Edge {
         };
         let (rx2, certs2) = (rx.clone(), certs.clone());
         let ingress_task = tokio::spawn(async move {
-            if let Err(e) = ruche_proxy::run_ingress(ingress, rx2, certs2, srx).await {
+            if let Err(e) = ruche_proxy::run_ingress(ingress, rx2, certs2, noeuds, srx).await {
                 ruche_journal::error!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
             }
         });

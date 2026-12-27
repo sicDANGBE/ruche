@@ -154,14 +154,15 @@ ruche start n8n -n maison/automatisation               # le relance
 - Lire un journal demande le droit de lire le service, relancer ou arrêter celui de le
   modifier. Une application peut écrire des secrets dans son journal : le droit
   `debug` seul n'y donne pas accès.
-- Les lignes ne sont pas datées par Ruche.
+- Les lignes ne sont pas datées par Ruche. Sur un terminal, le niveau qu'une ligne
+  annonce (`ERROR`, `warn:`…) est mis en couleur ; son texte ne change pas.
 - Ruche garde les 16 derniers Mio du journal de chaque instance, et rend le reste au
   disque chaque seconde. Rien ne le fait pendant que le démon est arrêté.
 - Quand une instance s'arrête seule, son code de sortie est dans `ruche logs`.
 
 ### Le journal de Ruche
 
-Sans nom de service, `ruche logs` montre ce que fait Ruche lui-même, daté (UTC) :
+Sans nom de service, `ruche logs` montre ce que fait Ruche lui-même, à l'heure de la machine :
 
 ```sh
 ruche logs                            # les 100 derniers messages
@@ -169,8 +170,16 @@ ruche logs -f                         # en continu
 ruche logs --niveau erreur            # seulement les erreurs
 ruche logs --niveau avertissement     # les erreurs et les avertissements
 ruche logs --niveau detail            # tout, y compris chaque appel à l'API
+ruche logs --depuis 2h                # ce qui date de moins de 2 heures (30m, 7j…)
 ```
 
+- Sur un terminal, `ERREUR` est en rouge et `AVERT.` en jaune, le sujet du message en
+  gras et les commandes à taper soulignées. Les messages identiques qui se suivent sont
+  regroupés : « ↻ 8 fois de suite depuis 23:38:04 ».
+- Dans un tube ou un fichier, chaque message garde sa ligne datée, sans couleur.
+  `--couleur toujours` garde la mise en forme (`ruche logs --couleur toujours | less -R`) ;
+  `--couleur jamais` ou la variable `NO_COLOR` retire les couleurs.
+- `TZ=UTC ruche logs` affiche les heures en UTC.
 - Si le démon est arrêté ou ne démarre pas, la même commande, lancée en root, lit
   le journal sur le disque (`--data` si le dossier n'est pas `/var/lib/ruche`).
 - Il occupe au plus 16 Mio : les messages les plus anciens s'effacent. Les détails

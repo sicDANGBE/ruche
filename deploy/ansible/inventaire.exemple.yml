@@ -33,3 +33,8 @@ ruche:
     # Facultatif : registre d'images installé sur le serveur, pour vos images
     # privées (docs/guide-depuis-kubernetes.md).
     # ruche_miroirs: ["images.interne=http://127.0.0.1:5000"]
+
+    # Facultatif : relier les serveurs en cluster (relier.yml, docs/guide-cluster.md).
+    # Le nom du serveur maître ; sous un serveur loué : ruche_temoin: true ; sous
+    # un serveur dont Ruche ne devine pas l'adresse : ruche_adresses: ["maison.example.org"].
+    # ruche_maitre: serveur1

@@ -4,6 +4,7 @@
 //! déchiffré est confié à Pingora via sa boucle d'acceptation personnalisée.
 #![forbid(unsafe_code)]
 
+mod accueil;
 pub mod acme;
 pub mod certs;
 pub mod cidr;
@@ -11,6 +12,7 @@ pub mod egress;
 pub mod error;
 pub mod https;
 mod io;
+mod patience;
 mod ratelimit;
 pub mod table;
 pub mod tcp;
@@ -23,8 +25,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use pingora_core::server::ShutdownWatch;
-use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio_rustls::server::TlsStream;
 
 use crate::certs::CertSource;
 
@@ -39,19 +42,35 @@ pub struct IngressConfig {
     pub tls_bind: IpAddr,
 }
 
+/// Où vont les connexions des autres machines du cluster arrivées sur le 443.
+#[derive(Debug, Clone)]
+pub struct EntreeNoeuds {
+    /// Configuration TLS des machines ; son ALPN les distingue des visiteurs.
+    pub tls: Arc<rustls::ServerConfig>,
+    /// Connexions admises, avec leur adresse. File pleine : refusées.
+    pub tx: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
+}
+
+/// Pour une machine seule : aucune autre n'est attendue.
+pub fn aucune_machine() -> watch::Receiver<Option<EntreeNoeuds>> {
+    watch::channel(None).1
+}
+
 /// Lance l'entrée : 443 en permanence ; 80 et les ports dédiés suivent la
 /// table. Rend la main quand `shutdown` passe à vrai.
 pub async fn run_ingress(
     cfg: IngressConfig,
     mut table: watch::Receiver<Arc<RouteTable>>,
     certs: Arc<dyn CertSource>,
+    noeuds: watch::Receiver<Option<EntreeNoeuds>>,
     mut shutdown: ShutdownWatch,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(cfg.https).await?;
-    let https = tokio::spawn(https::serve_https(
+    let mut https = tokio::spawn(https::serve_https(
         listener,
         table.clone(),
         certs.clone(),
+        noeuds,
         shutdown.clone(),
     ));
     let mut port80: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
@@ -83,6 +102,7 @@ pub async fn run_ingress(
         tokio::select! {
             r = table.changed() => if r.is_err() { break },
             _ = shutdown.changed() => if *shutdown.borrow() { break },
+            r = &mut https => return r.unwrap_or_else(|e| Err(std::io::Error::other(e))),
         }
     }
     https.abort();

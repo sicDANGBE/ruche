@@ -10,6 +10,7 @@ Demande python3-pexpect, busybox et systemd.
 """
 
 import functools
+import glob
 import gzip
 import hashlib
 import http.server
@@ -18,6 +19,7 @@ import json
 import os
 import platform
 import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -32,7 +34,29 @@ CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
 PORT, REGISTRE = 8099, 8098
 # Des runners de GitHub tiennent déjà 127.0.0.2:443 : écouter partout y est impossible.
 HTTPS = "--https 127.0.0.1:443"
-UNE_LIGNE = f"cat {{}}/install.sh | RUCHE_URL=http://127.0.0.1:{PORT} sh -s --"
+UNE_LIGNE = (
+    f"cat {{}}/install.sh | RUCHE_URL=http://127.0.0.1:{PORT} "
+    f"{sys.executable} {os.path.abspath(__file__)} --comme-sudo-rs sh -s --"
+)
+
+
+def comme_sudo_rs(cmd):
+    """Lance `cmd` comme le sudo d'Ubuntu 25.10 et suivants quand son entrée est un tube.
+
+    La commande part en arrière-plan du terminal. Quand elle veut le lire, le noyau arrête
+    tout son groupe, et sudo-rs ne réveille que le processus qu'il a lancé."""
+    pid = os.fork()
+    if pid == 0:
+        os.setpgid(0, 0)
+        os.execvp(cmd[0], cmd)
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    while True:
+        _, etat = os.waitpid(pid, os.WUNTRACED)
+        if not os.WIFSTOPPED(etat):
+            sys.exit(os.waitstatus_to_exitcode(etat))
+        with open("/dev/tty", "rb") as tty:
+            os.tcsetpgrp(tty.fileno(), pid)
+        os.kill(pid, signal.SIGCONT)
 
 
 def sh(cmd, code=0, stdin=None):
@@ -227,6 +251,7 @@ def main():
     print("== relance sans changement")
     t = terminal(ligne)
     assert "à jour" in fin(t)
+    attendre("téléchargement effacé", lambda: not glob.glob("/usr/local/bin/.ruche-install.*"))
     assert not verrouille() and pid() == avant
 
     print("== mise à jour : parts fausses puis bonnes, conteneurs intacts")
@@ -289,4 +314,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--comme-sudo-rs":
+        comme_sudo_rs(sys.argv[2:])
     main()

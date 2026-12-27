@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
+use crate::accueil::accepter;
 use crate::certs::{CertSource, tls_port_config};
 use crate::table::RouteTable;
 
@@ -91,7 +92,8 @@ async fn serve_port(
     certs: Arc<dyn CertSource>,
 ) {
     let next = Arc::new(AtomicUsize::new(0));
-    while let Ok((tcp, peer)) = l.accept().await {
+    loop {
+        let (tcp, peer) = accepter(&l).await;
         let (table, certs, next) = (table.borrow().clone(), certs.clone(), next.clone());
         tokio::spawn(async move {
             let _ = relay(tcp, peer, port, &table, certs, &next).await;

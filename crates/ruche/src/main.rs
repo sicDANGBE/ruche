@@ -6,6 +6,7 @@ use std::process::ExitCode;
 mod admission;
 mod alloc;
 mod capture;
+mod cluster;
 mod daemon;
 mod debug;
 mod driver;

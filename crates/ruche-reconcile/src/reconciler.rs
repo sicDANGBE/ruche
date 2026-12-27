@@ -105,6 +105,13 @@ pub struct ServiceStatus {
     pub instances: BTreeMap<String, InstanceState>,
 }
 
+/// Pourquoi un service attend un secret.
+struct Unresolved {
+    message: String,
+    /// Faux si Ruche est verrouillé : il l'est à chaque démarrage.
+    problem: bool,
+}
+
 impl ServiceStatus {
     fn failed(&mut self, msg: String) {
         self.message = Some(msg);
@@ -426,18 +433,22 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         }
     }
 
-    fn resolve_secret(&self, spec: &ServiceSpec, name: &Name) -> Result<String, String> {
+    fn resolve_secret(&self, spec: &ServiceSpec, name: &Name) -> Result<String, Unresolved> {
         self.secrets
             .resolve(&spec.namespace, name)
             .map_err(|e| match e {
-                SecretError::Locked => {
-                    "en attente : ruche verrouillé (lancez `ruche unlock`)".into()
-                }
-                SecretError::Missing => format!("en attente : secret « {name} » absent"),
+                SecretError::Locked => Unresolved {
+                    message: "en attente : ruche verrouillé (lancez `ruche unlock`)".into(),
+                    problem: false,
+                },
+                SecretError::Missing => Unresolved {
+                    message: format!("en attente : secret « {name} » absent"),
+                    problem: true,
+                },
             })
     }
 
-    fn resolve(&self, spec: &ServiceSpec) -> Result<Resolved, String> {
+    fn resolve(&self, spec: &ServiceSpec) -> Result<Resolved, Unresolved> {
         let mut env = Vec::with_capacity(spec.env.len());
         for (k, v) in &spec.env {
             let val = match v {
@@ -450,17 +461,18 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             .secret_files
             .iter()
             .map(|(name, path)| Ok((path.clone(), self.resolve_secret(spec, name)?)))
-            .collect::<Result<_, String>>()?;
+            .collect::<Result<_, Unresolved>>()?;
         Ok(Resolved { env, files })
     }
 
     async fn reconcile(&mut self, prefix: &str, spec: &ServiceSpec, now: Duration) {
         let values = match self.resolve(spec) {
             Ok(e) => e,
-            Err(msg) => {
+            Err(why) => {
                 // Rien n'est arrêté : les instances en place continuent de servir.
                 let svc = self.services.get_mut(prefix).expect("service connu");
-                svc.status.failed(msg);
+                svc.status.message = Some(why.message);
+                svc.status.problem = why.problem;
                 svc.status.ready = ready_ids(svc);
                 return;
             }
@@ -589,8 +601,11 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     Err(e) => {
                         let svc = self.services.get_mut(prefix).expect("service connu");
                         svc.fail(now);
-                        svc.status
-                            .failed(format!("création de {id} en échec : {e}"));
+                        // L'erreur nomme souvent déjà l'instance.
+                        svc.status.failed(match e.contains(id.as_str()) {
+                            true => format!("création en échec : {e}"),
+                            false => format!("création de {id} en échec : {e}"),
+                        });
                     }
                 }
             }
