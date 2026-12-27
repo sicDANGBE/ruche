@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use hyper::header::HeaderValue;
@@ -26,7 +26,9 @@ use serde_json::{Value, json};
 
 use crate::audit::unavailable;
 use crate::noeud::EtatRecu;
-use crate::server::{ApiContext, Body, Who, coded, json_body, note, record, stored, verb_check};
+use crate::server::{
+    ApiContext, Body, Who, coded, json_body, note, raw_json, record, stored, verb_check,
+};
 use crate::session::{Live, OpenError};
 
 /// État d'un service sur ce nœud.
@@ -49,6 +51,23 @@ pub struct LogFile {
     pub instance: String,
     /// Fichier.
     pub path: PathBuf,
+}
+
+/// Morceaux d'un journal, une valeur JSON par ligne.
+pub type Lignes = futures::stream::BoxStream<'static, Vec<u8>>;
+
+/// Réponse d'une machine à qui l'on demande un journal.
+pub struct Journal {
+    /// Code HTTP ; autre que 200, `suite` dit pourquoi.
+    pub statut: u16,
+    /// Lignes.
+    pub suite: Lignes,
+}
+
+impl std::fmt::Debug for Journal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Journal({})", self.statut)
+    }
 }
 
 /// Ce que le nœud sait des services qu'il fait tourner.
@@ -253,12 +272,28 @@ pub(crate) async fn restart(
             Some(&format!("`ruche start {name} -n {ns}` le relance")),
         );
     }
+    let la_bas = match sur(ctx, &key) {
+        Ok(m) => m,
+        Err(r) => return *r,
+    };
     if let Err(e) = record(ctx, id, "restart", &key.to_string(), Outcome::Ok).await {
         return unavailable(&e);
     }
-    ctx.operator.restart(ns, name);
+    match &la_bas {
+        None => ctx.operator.restart(ns, name),
+        Some(machine) => {
+            let par = id.person.as_ref().map_or(id.name.as_str(), Name::as_str);
+            if let Err(e) = ctx.noeuds.relancer(machine, ns, name, par).await {
+                note(ctx, id, "restart", &key.to_string(), Outcome::Erreur).await;
+                return crate::noeud::refus(&e);
+            }
+        }
+    }
     ruche_journal::info!("{key} : relance demandée par {}", id.name);
-    json_body(StatusCode::OK, json!({ "key": key.to_string() }))
+    json_body(
+        StatusCode::OK,
+        json!({ "key": key.to_string(), "machine": la_bas }),
+    )
 }
 
 /// `POST /v1/stop/<namespace>/<service>` et `POST /v1/start/…`. L'arrêt est
@@ -306,6 +341,54 @@ pub(crate) async fn stop_or_start(
         StatusCode::OK,
         json!({ "key": target, "change": change, "ici": ici }),
     )
+}
+
+/// Machine à qui parler de ce service ; `None` : celle-ci.
+fn sur(ctx: &ApiContext, key: &ObjectKey) -> Result<Option<String>, Box<Response<Body>>> {
+    let etat = ctx.state.read();
+    let Placement::Cluster { moi, registre } = ctx.state.placement(&etat) else {
+        return Ok(None);
+    };
+    let Some(Object::Service(s)) = etat.get(key).map(|v| &v.value) else {
+        return Ok(None);
+    };
+    let Some(m) = registre.place(s.node.as_ref()) else {
+        let msg = format!("la machine de `{key}` n'est plus dans le cluster");
+        let aide = "choisissez-lui une machine avec `node`, puis `ruche apply`";
+        return Err(Box::new(coded(
+            StatusCode::CONFLICT,
+            "R1526",
+            msg,
+            Some(aide),
+        )));
+    };
+    let nom = registre.numero(m).map(|m| m.nom.to_string());
+    Ok(nom.filter(|_| m != moi))
+}
+
+/// Refus de ce qui ne se fait que sur la machine du service ; `commande` est à
+/// y lancer.
+pub(crate) fn ailleurs(
+    ctx: &ApiContext,
+    key: &ObjectKey,
+    commande: &str,
+) -> Option<Response<Body>> {
+    if lance_ici(ctx, key) {
+        return None;
+    }
+    let machine = match sur(ctx, key) {
+        Ok(m) => m?,
+        Err(r) => return Some(*r),
+    };
+    Some(coded(
+        StatusCode::CONFLICT,
+        "R1529",
+        format!("`{key}` tourne sur {machine}"),
+        Some(&format!(
+            "lancez cette commande sur {machine} : `{commande} {} -n {}`",
+            key.name, key.namespace
+        )),
+    ))
 }
 
 /// Vrai si cette machine fait tourner ce service.
@@ -682,13 +765,13 @@ pub(crate) async fn logs(
     who: Who,
     ns: &NamespacePath,
     name: &Name,
-    q: &str,
+    brute: &str,
 ) -> Response<Body> {
     let key = key(ns, name);
     if let Err(r) = allowed(ctx, &who(), Verb::Read, "logs", &key).await {
         return r;
     }
-    let q = match query(q) {
+    let q = match query(brute) {
         Ok(q) if q.level.is_some() => {
             let msg = "`niveau` ne vaut que pour le journal de Ruche";
             return coded(StatusCode::BAD_REQUEST, "R1304", msg, None);
@@ -696,51 +779,121 @@ pub(crate) async fn logs(
         Ok(q) => q,
         Err(e) => return coded(StatusCode::BAD_REQUEST, "R1304", e, None),
     };
-    let follow = q.follow;
-    let (op, ns, name) = (ctx.operator.clone(), ns.clone(), name.clone());
-    let first = match tokio::task::spawn_blocking(move || start(op, ns, name, q)).await {
-        Ok(Ok(f)) => f,
-        Ok(Err(r)) => return r,
-        Err(e) => {
-            return coded(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "R1303",
-                e.to_string(),
-                None,
-            );
-        }
+    let la_bas = match sur(ctx, &key) {
+        Ok(m) => m,
+        Err(r) => return *r,
     };
-    let (head, state) = first;
+    let lu = match la_bas {
+        None => lire(ctx.operator.clone(), ns.clone(), name.clone(), q).await,
+        Some(machine) => match ctx.noeuds.journal(&machine, ns, name, brute).await {
+            Ok(j) if j.statut == StatusCode::OK.as_u16() => Ok(j.suite),
+            Ok(j) => Err(la_bas_non(j).await),
+            Err(e) => Err(crate::noeud::refus(&e)),
+        },
+    };
+    let lignes = match lu {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    // Droit retiré ou service supprimé : le suivi s'arrête.
+    let ctx = ctx.clone();
+    let permis =
+        move || verb_check(&who(), Verb::Read, &key).is_ok() && stored(&ctx, &key).is_some();
+    let body = tant_que(lignes, permis).map(|b| Ok::<_, Infallible>(Frame::data(Bytes::from(b))));
+    let mut r = Response::new(BodyExt::boxed_unsync(StreamBody::new(body.boxed())));
+    r.headers_mut().insert("content-type", NDJSON);
+    r
+}
+
+/// Refus d'une autre machine, rendu tel quel.
+async fn la_bas_non(j: Journal) -> Response<Body> {
+    let corps: Vec<Vec<u8>> = j.suite.collect().await;
+    let mut r = raw_json(corps.concat());
+    *r.status_mut() = StatusCode::from_u16(j.statut).unwrap_or(StatusCode::BAD_GATEWAY);
+    r
+}
+
+/// Rend `lignes` tant que `permis` le dit, revu à chaque tour.
+fn tant_que(
+    lignes: Lignes,
+    permis: impl Fn() -> bool + Send + 'static,
+) -> impl Stream<Item = Vec<u8>> + Send {
+    let etat = (lignes, tokio::time::interval(POLL), permis);
+    futures::stream::unfold(etat, |(mut lignes, mut horloge, permis)| async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = horloge.tick() => if !permis() { return None },
+                l = lignes.next() => return Some((l?, (lignes, horloge, permis))),
+            }
+        }
+    })
+}
+
+/// Journal d'un service de cette machine, pour une autre qui l'a demandé avec
+/// la même requête.
+pub async fn journal(
+    operator: Arc<dyn Operator>,
+    ns: NamespacePath,
+    name: Name,
+    requete: &str,
+) -> Journal {
+    let q = query(requete).map_err(|e| coded(StatusCode::BAD_REQUEST, "R1304", e, None));
+    let lu = match q {
+        Ok(q) => lire(operator, ns, name, q).await,
+        Err(r) => Err(r),
+    };
+    match lu {
+        Ok(suite) => Journal {
+            statut: StatusCode::OK.as_u16(),
+            suite,
+        },
+        Err(r) => {
+            let statut = r.status().as_u16();
+            let corps = r.into_body().collect().await;
+            let corps = corps.map(|c| c.to_bytes().to_vec()).unwrap_or_default();
+            Journal {
+                statut,
+                suite: futures::stream::iter([corps]).boxed(),
+            }
+        }
+    }
+}
+
+/// Journal d'un service de cette machine : ce qui est écrit, puis la suite si
+/// elle est demandée.
+async fn lire(
+    op: Arc<dyn Operator>,
+    ns: NamespacePath,
+    name: Name,
+    q: Query,
+) -> Result<Lignes, Response<Body>> {
+    let follow = q.follow;
+    let first = tokio::task::spawn_blocking(move || start(op, ns, name, q)).await;
+    let (head, state) = first.unwrap_or_else(|e| {
+        Err(coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "R1303",
+            e.to_string(),
+            None,
+        ))
+    })?;
     let head = futures::stream::iter((!head.is_empty()).then_some(head));
     let more = follow.then(|| {
-        let ctx = ctx.clone();
-        futures::stream::unfold(state, move |mut f| {
-            let (ctx, who, key) = (ctx.clone(), who.clone(), key.clone());
-            async move {
-                loop {
-                    tokio::time::sleep(POLL).await;
-                    // Droit retiré ou service supprimé : le suivi s'arrête.
-                    if verb_check(&who(), Verb::Read, &key).is_err() || stored(&ctx, &key).is_none()
-                    {
-                        return None;
-                    }
-                    let (out, next) = tokio::task::spawn_blocking(move || (f.turn(), f))
-                        .await
-                        .ok()?;
-                    f = next;
-                    if !out.is_empty() {
-                        return Some((out, f));
-                    }
+        futures::stream::unfold(state, |mut f| async move {
+            loop {
+                tokio::time::sleep(POLL).await;
+                let (out, next) = tokio::task::spawn_blocking(move || (f.turn(), f))
+                    .await
+                    .ok()?;
+                f = next;
+                if !out.is_empty() {
+                    return Some((out, f));
                 }
             }
         })
     });
-    let body = head
-        .chain(futures::stream::iter(more).flatten())
-        .map(|b| Ok::<_, Infallible>(Frame::data(Bytes::from(b))));
-    let mut r = Response::new(BodyExt::boxed_unsync(StreamBody::new(body.boxed())));
-    r.headers_mut().insert("content-type", NDJSON);
-    r
+    Ok(head.chain(futures::stream::iter(more).flatten()).boxed())
 }
 
 #[cfg(test)]

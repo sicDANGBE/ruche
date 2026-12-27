@@ -260,6 +260,9 @@ async fn run(o: ServerOptions) -> Result<(), String> {
 
     let operator: Arc<dyn ruche_api::Operator> = match &subsystems {
         Some(n) => n.operator.clone(),
+        None if std::env::var_os(crate::node::AMONTS).is_some() => {
+            Arc::new(crate::node::OperateurEssai(o.data.clone()))
+        }
         None => Arc::new(NoOperator),
     };
     cluster.exploiter(operator.clone(), keyring.clone());

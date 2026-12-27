@@ -10,12 +10,13 @@ use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::Kind;
+use ruche_core::{Name, NamespacePath};
 use ruche_state::{Command, StateError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json, shares};
-use crate::services::ServiceView;
+use crate::services::{Journal, ServiceView};
 
 /// Refus d'une opération sur le cluster.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -282,6 +283,22 @@ pub trait Noeuds: Send + Sync {
     fn role(&self, nom: String, temoin: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Machines, dans l'ordre de reprise ; vide si celle-ci est seule.
     fn lister(&self) -> Vec<NoeudVu>;
+    /// Demande à une autre machine des instances neuves d'un de ses services.
+    fn relancer<'a>(
+        &'a self,
+        machine: &'a str,
+        ns: &'a NamespacePath,
+        name: &'a Name,
+        par: &'a str,
+    ) -> BoxFuture<'a, Result<(), NoeudError>>;
+    /// Demande à une autre machine le journal d'un de ses services.
+    fn journal<'a>(
+        &'a self,
+        machine: &'a str,
+        ns: &'a NamespacePath,
+        name: &'a Name,
+        requete: &'a str,
+    ) -> BoxFuture<'a, Result<Journal, NoeudError>>;
     /// Sites mal protégés par le DNS, sur les machines dont l'état est connu.
     fn caa(&self) -> BTreeMap<String, CaaVu>;
     /// Mode sauvegarde ; `None` : tout va bien, ou cette machine est seule.
@@ -340,6 +357,24 @@ impl Noeuds for SansNoeuds {
     fn lister(&self) -> Vec<NoeudVu> {
         Vec::new()
     }
+    fn relancer<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a NamespacePath,
+        _: &'a Name,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn journal<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a NamespacePath,
+        _: &'a Name,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Journal, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
     fn caa(&self) -> BTreeMap<String, CaaVu> {
         BTreeMap::new()
     }
@@ -358,7 +393,7 @@ fn absent() -> NoeudError {
     NoeudError::new("R1500", "ce serveur ne gère pas de cluster", "")
 }
 
-fn refus(e: &NoeudError) -> Response<Body> {
+pub(crate) fn refus(e: &NoeudError) -> Response<Body> {
     coded(StatusCode::CONFLICT, e.code, &*e.message, Some(&e.aide))
 }
 

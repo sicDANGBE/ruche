@@ -568,6 +568,12 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
                 return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
             };
+            let key = crate::services::key(&ns, &name);
+            if verb_check(id, Verb::Read, &key).is_ok()
+                && let Some(r) = crate::services::ailleurs(ctx, &key, "ruche debug")
+            {
+                return r;
+            }
             match (method, *action) {
                 (Method::GET, "env") => crate::inspect::env(ctx, id, &ns, &name).await,
                 (Method::GET, "ps") => crate::inspect::ps(ctx, id, &ns, &name).await,

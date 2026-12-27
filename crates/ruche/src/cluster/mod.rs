@@ -2,6 +2,7 @@
 
 mod carte;
 mod etats;
+mod exploiter;
 mod pairs;
 mod remise;
 mod veille;
@@ -16,12 +17,12 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    Arrivee, Bilan, CaaVu, CarteVue, EtatRecu, Exclusion, Exposition, Inscriptions, NoeudError,
-    NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Trail,
+    Arrivee, Bilan, CaaVu, CarteVue, EtatRecu, Exclusion, Exposition, Inscriptions, Journal,
+    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Trail,
 };
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_config::{Kind, Object, ServiceSpec};
-use ruche_core::Name;
+use ruche_core::{Name, NamespacePath};
 use ruche_lien::{
     Annuaire, Attente, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service, tls,
 };
@@ -54,6 +55,10 @@ const REMISE: u8 = 6;
 const DEPOT: u8 = 7;
 /// Flux : visiteur arrivé par une machine, servi par une autre.
 const VISITE: u8 = 8;
+/// Relance d'un service de l'autre machine.
+const RELANCE: u8 = 9;
+/// Flux : journal d'un service de l'autre machine.
+const JOURNAL: u8 = 10;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -161,6 +166,8 @@ pub struct Cluster {
     retenus: Mutex<BTreeMap<String, Retenu>>,
     /// Dernière reprise de main sur des machines plus à jour.
     reprise: Mutex<Option<Instant>>,
+    /// Dernier ordre d'un témoin inscrit à l'audit comme refusé.
+    refus: Mutex<Option<std::time::Instant>>,
     /// Ce que cette machine fait tourner ; donné une fois le nœud démarré.
     operateur: OnceLock<Arc<dyn Operator>>,
     /// Clés de cette machine ; donné avec l'opérateur.
@@ -252,6 +259,7 @@ impl Cluster {
             sans_maitre: Mutex::default(),
             retenus: Mutex::new(retenus),
             reprise: Mutex::default(),
+            refus: Mutex::default(),
             operateur: OnceLock::new(),
             coffre: OnceLock::new(),
             remises: Mutex::default(),
@@ -2196,6 +2204,7 @@ impl Service for Portier {
                 REMISE => c.remettre(&de, &corps).await,
                 DEPOT => c.ranger(&de, &corps).await,
                 RAFT => c.state.recevoir(&de, &corps).await,
+                RELANCE => c.relancer_ici(&de, &corps).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
             }
         })
@@ -2209,6 +2218,8 @@ impl Service for Portier {
                 pairs::servir(&de, flux, repondre).await;
             } else if let Some((&VISITE, tete)) = ouverture.split_first() {
                 c.visiteur(&de, tete, flux).await;
+            } else if let Some((&JOURNAL, demande)) = ouverture.split_first() {
+                c.journal_ici(&de, demande, flux).await;
             }
         })
     }
@@ -2252,6 +2263,24 @@ impl Noeuds for Cluster {
     }
     fn lister(&self) -> Vec<NoeudVu> {
         self.vues()
+    }
+    fn relancer<'a>(
+        &'a self,
+        machine: &'a str,
+        ns: &'a NamespacePath,
+        name: &'a Name,
+        par: &'a str,
+    ) -> BoxFuture<'a, Result<(), NoeudError>> {
+        Box::pin(self.relancer_la_bas(machine, ns, name, par))
+    }
+    fn journal<'a>(
+        &'a self,
+        machine: &'a str,
+        ns: &'a NamespacePath,
+        name: &'a Name,
+        requete: &'a str,
+    ) -> BoxFuture<'a, Result<Journal, NoeudError>> {
+        Box::pin(self.journal_la_bas(machine, ns, name, requete))
     }
     fn caa(&self) -> BTreeMap<String, CaaVu> {
         self.caa_connus()

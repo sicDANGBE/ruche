@@ -341,6 +341,42 @@ fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath,
 /// la porte.
 pub const AMONTS: &str = "RUCHE_TEST_AMONTS";
 
+/// Dans les essais, sans conteneurs : le journal d'un service est le fichier
+/// `<données>/essai/<service>.log`, et une relance s'y écrit.
+#[derive(Debug)]
+pub struct OperateurEssai(pub std::path::PathBuf);
+
+impl OperateurEssai {
+    fn fichier(&self, service: &Name) -> std::path::PathBuf {
+        self.0.join("essai").join(format!("{service}.log"))
+    }
+}
+
+impl ruche_api::Operator for OperateurEssai {
+    fn services(&self) -> Option<BTreeMap<String, ruche_api::ServiceView>> {
+        None
+    }
+    fn logs(&self, _: &NamespacePath, service: &Name) -> Vec<ruche_api::LogFile> {
+        let path = self.fichier(service);
+        let l = ruche_api::LogFile {
+            instance: format!("{service}-essai"),
+            path,
+        };
+        l.path.exists().then_some(l).into_iter().collect()
+    }
+    fn previous_log(&self, _: &NamespacePath, _: &Name) -> Option<ruche_api::LogFile> {
+        None
+    }
+    fn restart(&self, _: &NamespacePath, service: &Name) {
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.fichier(service));
+        if let Ok(mut f) = f {
+            let _ = std::io::Write::write_all(&mut f, b"relance\n");
+        }
+    }
+}
+
 /// L'entrée et les certificats, vers des services lancés à la main.
 pub fn entree_seule(
     o: &crate::edge::EdgeOptions,
