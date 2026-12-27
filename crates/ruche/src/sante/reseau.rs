@@ -81,15 +81,20 @@ pub fn examiner(m: &Machine, demon: bool, regles: Option<bool>, b: &mut Bilan) {
     }
 }
 
-/// Un autre programme que Ruche écoute sur ce port.
+/// Un autre programme écoute sur ce port, et Ruche non. Si Ruche y écoute aussi,
+/// l'autre tient une autre adresse, par exemple 127.0.0.2 : rien à dire.
 fn autre(m: &Machine, port: &str) -> Option<String> {
     let s = m.lancer("ss", &["-Htlnp", &format!("sport = :{port}")]);
     let texte = s.ok()?.texte;
-    let mut noms = texte.lines().filter_map(|l| {
+    let noms = texte.lines().filter_map(|l| {
         let (_, r) = l.split_once("users:((\"")?;
         Some(r.split_once('"')?.0.to_owned())
     });
-    noms.find(|n| n != "ruche")
+    let noms: Vec<String> = noms.collect();
+    match noms.iter().any(|n| n == "ruche") {
+        true => None,
+        false => noms.into_iter().next(),
+    }
 }
 
 /// Docker règle le passage de tout l'hôte à « refuser ». Avec `br_netfilter`,
@@ -159,6 +164,9 @@ mod tests {
         assert_eq!(bilan("0", "", RUCHE, Some(false)), ["R1630"]);
         let nginx = RUCHE.replace("ruche", "nginx");
         assert_eq!(bilan("0", "", &nginx, Some(true)), ["R0012"]);
+        // Chacun son adresse.
+        let deux = format!("{}\n{RUCHE}", nginx.replace("0.0.0.0:443", "127.0.0.2:443"));
+        assert!(bilan("0", "", &deux, Some(true)).is_empty());
     }
 
     #[test]
