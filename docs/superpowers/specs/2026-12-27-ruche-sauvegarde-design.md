@@ -1,377 +1,274 @@
-# Ruche : sauvegarder et restaurer (conception)
+# Ruche : stockage, sauvegarde et reprise (conception)
 
-- Date : 2026-12-27
-- Statut : **non retenu, mis de côté par romeo le 2026-12-27**, rien n'est codé
-- Décidé par romeo le même jour : les sauvegardes passeront plus tard par un **service de données**
-  répliqué sur plusieurs machines, avec une part locale et une part confiée à un service de disque
-  en vrai RAID. En attendant, la donnée reste sur la machine du service, avec l'option d'un RAID
-  entre machines, réglée dans le fichier du service. Ce document reste une base de travail.
-- Demande : point 3 de l'étude « Ruche face aux leçons de Kubernetes » : une sauvegarde chiffrée,
-  envoyée hors de la machine, avec une restauration réellement vérifiée
+- Date : 2026-12-27, réécrite le soir même
+- Statut : **à valider par romeo**, rien n'est codé
+- Demandé par romeo (2026-12-27, 22:09) : la sauvegarde est **portée par Ruche** ; services stateless et
+  stateful ; un service de sauvegarde qui gère **seul** les copies, avec un disque de travail, un disque
+  de sauvegarde et la liste des dossiers à garder pour une reprise rapide ; trois types de stockage (VM,
+  NFS, S3), avec leur latence affichée
 
-Les sorties ci-dessous sont des maquettes, leurs chiffres sont inventés. *(proposé)* marque un
-choix que romeo n'a pas encore vu. Les essais déjà faits sont au §10.
+Les sorties sont des maquettes, leurs chiffres sont inventés. *(proposé)* marque un choix que romeo n'a
+pas encore vu. Les essais faits sont au §9.
 
-## 1. Ce qu'on veut
+## 1. En bref
 
-Si dsm01 brûle cette nuit, un serveur neuf, le programme `ruche` et 2 des 3 parts suffisent pour tout
-retrouver : services, secrets, certificats, bases et fichiers.
+1. On déclare ses **disques** une fois : sur une machine, NFS ou S3. Ruche mesure leur latence.
+2. Un service **stateless** n'a rien à garder. Un service **stateful** a un disque de travail, à côté de
+   lui, et un ou plusieurs disques de sauvegarde.
+3. **Le service de sauvegarde** copie, chiffre, vérifie et restaure. Lui seul touche aux disques de
+   sauvegarde ; l'application ne les voit jamais.
+4. Une copie n'est ✓ qu'après une **vraie restauration à part**.
+5. Avec un disque de sauvegarde et 2 parts sur 3, un serveur neuf retrouve tout.
 
-Réussi si :
+## 2. Ce qu'on écrit
 
-1. chaque nuit, une copie chiffrée part vers au moins une autre machine, sans rien lancer à la main ;
-2. la machine qui la reçoit **ne peut pas la lire**, et dsm01 piraté **ne peut pas l'effacer** ;
-3. Ruche **restaure lui-même la copie à part**, régulièrement, et dit si elle est bonne ;
-4. `ruche status` montre une sauvegarde en retard ou ratée, au lieu de se taire ;
-5. les données restent récupérables **sans Ruche**, avec un outil courant.
-
-Hors sujet : revenir à une minute précise (archivage continu de PostgreSQL), copier les volumes en
-continu, reprendre automatiquement un service sur une autre machine.
-
-**Ce qu'on peut perdre** : ce qui a été écrit depuis la dernière copie, donc un jour au plus par
-défaut. `chaque = "6h"` réduit cet écart.
-
-## 2. À quoi ça ressemble
-
-Une fois par serveur, où et quand :
+Les disques, une fois :
 
 ```toml
-kind = "sauvegarde"                 # nouveau type d'objet
-name = "maison"
+kind = "disque"                     # nouveau type d'objet
+name = "coffre"
 namespace = "plateforme"
-heure = "03:00"
-fuseau = "Europe/Paris"             # obligatoire
-garder = { jours = 7, semaines = 4, mois = 6 }
-
-[vers.pc]
-machine = "pc"                      # par le lien du cluster
-
-[vers.ionos]
-machine = "ionos"
-sans = ["perso/videotheque/peertube"]   # trop gros pour le VPS
+type = "vm"                         # "vm", "nfs" ou "s3"
+machine = "dsm01"
+dossier = "/mnt/disque2"
+usage = "sauvegarde"                # ou "travail"
 ```
 
-Dans une base, comment l'exporter, à côté de `[load]` qui dit déjà comment la recharger :
+```toml
+kind = "disque"
+name = "pc"
+namespace = "plateforme"
+type = "vm"
+machine = "pc"                      # une autre machine, par le lien du cluster
+dossier = "/srv/coffre"
+usage = "sauvegarde"
+```
+
+Un service stateful, ici PostgreSQL :
 
 ```toml
+kind = "service"
+name = "postgres"
+type = "stateful"
+
+[volumes.data]
+path = "/var/lib/postgresql"
+size = "20Gi"                       # disque de travail : celui de la machine, sauf `disque = "…"`
+
 [sauvegarde]
-command = ["bash", "-o", "pipefail", "-c",
+vers = ["coffre", "pc"]             # une copie locale, une ailleurs
+chaque = "24h"
+export = ["bash", "-o", "pipefail", "-c",
   "pg_dumpall -U postgres --restrict-key=ruche | grep -vE '^(CREATE|ALTER) ROLE postgres( |;)'"]
 ```
 
+Un service à fichiers, ici PeerTube :
+
+```toml
+[sauvegarde]
+vers = ["pc"]
+dossiers = ["data/config", "data/storage"]   # copiés et rendus dans cet ordre
+exclure = ["data/storage/tmp"]
+```
+
+## 3. Stateless et stateful
+
+| | Stateless | Stateful |
+|---|---|---|
+| Données à garder | aucune | oui |
+| Disque | espace de travail au plus près : `[volumes.cache] ephemere = true`, vidé s'il change de machine | disque de travail, gardé |
+| Sauvegarde | aucune | oui |
+| Changer de machine | librement, par le placement automatique | seulement sur ordre, avec ses données |
+| Plusieurs copies | possible | une seule |
+| Machine trop chargée | déplacé en premier | servi en premier |
+
+- Les trois dernières lignes sont décidées avec le fil du cluster ; ici, on fixe seulement ce qui
+  distingue les deux types.
+- **Les fichiers actuels restent valables** *(proposé)* : sans `type`, un service avec un volume est
+  stateful, les autres sont stateless. Écrire `stateless` avec un volume à garder est refusé.
+- Un stateful **sans** `[sauvegarde]` prend le disque marqué `defaut = true`. S'il n'y en a pas, `ruche apply`
+  et `ruche status` avertissent : « aucune sauvegarde ».
+
+## 4. Les trois types de disque
+
+| | VM | NFS | S3 |
+|---|---|---|---|
+| **Disque de sauvegarde** | oui | oui | oui |
+| **Disque de travail** | oui, par défaut | fichiers seulement, sur demande | pas comme un dossier (voir plus bas) |
+| Chiffré par Ruche au travail | oui | **non** | non |
+| Chiffré par Ruche en sauvegarde | oui | oui | oui |
+| Survit à la perte de la machine | non, sauf sur une autre | oui | oui |
+
+**NFS au travail.** Le chiffrement des volumes de Ruche [n'existe pas sur NFS](https://docs.kernel.org/6.15/filesystems/fscrypt.html) :
+le serveur NFS lirait les données. Il faut donc l'écrire, `chiffre = false`, pour l'accepter *(proposé)*. Et si
+le serveur NFS ne répond plus, l'application se fige. PostgreSQL
+[l'admet](https://www.postgresql.org/docs/17/creating-cluster.html), avec des réglages précis des deux
+côtés ; je déconseille de commencer par là.
+
+**S3 au travail.** S3 n'est pas un dossier : même l'outil d'Amazon qui le présente ainsi
+[ne sait ni modifier un fichier, ni poser un verrou](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mountpoint.html).
+Une base y serait impossible. En revanche, des applications savent parler à S3 elles-mêmes, dont
+[PeerTube pour ses vidéos](https://docs.joinpeertube.org/admin-remote-storage). Ruche leur donne donc
+l'accès : adresse, clé dans un fichier secret, sortie réseau ouverte vers ce seul stockage. **C'est une
+bonne voie pour les vidéos** : le disque de dsm01 ne les porterait plus.
+
+### La latence, à chaque consultation
+
+```console
+dsm01$ ruche disque
+NOM      TYPE  MACHINE  ÉCRITURE        LECTURE  LIBRE        USAGE        ÉTAT
+interne  vm    dsm01    4 ms (pire 38)  0,3 ms   34 Go        travail      ⚠ lent par moments pour une base
+coffre   vm    dsm01    6 ms (pire 9)   0,4 ms   410 Go       sauvegarde   ✓  même machine que les données
+pc       vm    pc       11 ms (pire 25) 2 ms     640 Go       sauvegarde   ✓
+nas      nfs   -        -               -        -            sauvegarde   ✗ ne répond plus depuis 12 min
+archive  s3    -        85 ms (pire 240) 41 ms   sans limite  sauvegarde   ✓
+```
+
+- « Écriture » est le temps d'une petite écriture **confirmée** par le disque, ce qui compte pour une base.
+  Valeur médiane et pire des dernières 24 heures.
+- Mesure toutes les 5 minutes, et toutes les heures sur S3, où chaque requête peut être facturée. `ruche disque
+  mesurer coffre` mesure tout de suite.
+- Au-delà de 10 ms, un disque de travail est signalé comme lent pour une base.
+- La mesure tourne à part et s'abandonne après 5 s : un NFS muet ne bloque jamais Ruche.
+
+## 5. Le service de sauvegarde
+
+Un processus de Ruche **séparé** de celui qui reçoit les ordres et de celui qui sert les visiteurs. Il démarre
+pour une copie et s'arrête ensuite : aucune mémoire au repos, et s'il tombe, les sites continuent.
+
+| Lui | L'application | Les autres parties de Ruche |
+|---|---|---|
+| lit les volumes, en lecture seule | ne voit ni les copies, ni leurs disques | n'ouvrent pas les disques de sauvegarde |
+| écrit sur les disques de sauvegarde | déclare ce qu'il faut garder | lui donnent l'ordre et la clé |
+
+### 5.1 Trois façons de copier
+
+| Réglage | Ce qui se passe | Pour |
+|---|---|---|
+| `export = […]` | la commande tourne dans l'instance, sa sortie part directement dans la copie | PostgreSQL, MariaDB |
+| rien de plus | les dossiers sont copiés pendant que le service tourne | vidéos, images |
+| `arret = true` | arrêt, copie, relance | SQLite, application inconnue |
+
+- Copier les fichiers d'une base en marche donne une copie
+  [inutilisable](https://www.postgresql.org/docs/17/backup-file.html). Si Ruche reconnaît une base sans `export`
+  ni `arret`, il avertit.
+- Un export qui échoue n'est jamais rangé comme une copie. D'où `pipefail` : sans lui, `grep` cacherait l'échec
+  de `pg_dumpall`.
+- Dans un projet, les bases passent avant les fichiers : une vidéo ajoutée entre les deux est en trop, pas
+  perdue.
+- Seuls les morceaux nouveaux sont envoyés. Une copie manquée (PC éteint, Ruche verrouillé) est rattrapée
+  une fois, jamais deux à la fois.
+- On garde 7 jours, 4 semaines et 6 mois *(proposé)*.
+- L'état de Ruche est copié aussi : objets, secrets, certificats, et les images faites par `ruche harden`, qui
+  n'existent nulle part ailleurs.
+
+### 5.2 Le format
+
+Celui de **restic**, écrit par Ruche. Le jour où il faut restaurer, Ruche est peut-être ce qui ne marche plus :
+l'outil `restic`, très répandu, sait lire ces copies avec un mot de passe que `ruche sauvegarde cle` donne contre 2
+parts.
+
+| Autre voie | Pourquoi pas |
+|---|---|
+| Format à nous | illisible sans Ruche, et personne pour le contrôler |
+| Bibliothèque `rustic_core` | dépend de `option-ext`, en MPL-2.0 |
+| Programme `restic` livré à côté | un second programme à installer et à suivre ; reste le repli si l'écriture prend du retard |
+| Copier tout le disque de Ruche | bases incohérentes, pas de restauration service par service |
+
+Prix : Ruche assemble lui-même le chiffrement prévu par restic, à partir de bibliothèques existantes. Cette partie
+sera relue à part, et `restic` contrôle chaque copie dans nos tests.
+
+### 5.3 Sécurité
+
+- Tout est chiffré **avant** d'arriver sur le disque de sauvegarde. Le PC, le NAS ou le VPS ne voient que des
+  tailles et des dates.
+- Chaque machine a sa propre clé de copie : le VPS n'ouvre que ses copies.
+- Cette clé s'ouvre avec **2 parts sur 3**, rien de plus à garder. `ruche rekey` la remet sous les nouvelles parts.
+  Perdre 2 parts, c'est aussi perdre les copies.
+- **dsm01 piraté n'efface pas ses anciennes copies.** Un effacement demandé n'a lieu qu'après 30 jours *(proposé)*,
+  délai tenu par la machine qui reçoit, ou par le versionnage du stockage S3. Sur NFS et sur un disque de la même
+  machine, **cette protection n'existe pas** : il faut donc au moins un disque `vm` d'une autre machine, ou S3.
+- Une copie deux fois plus petite que la veille est signalée, et le ménage s'arrête.
+- Régler, essayer et restaurer sont réservés aux administrateurs, et inscrits dans l'audit.
+
+## 6. Vérifier
+
 ```console
 dsm01$ ruche sauvegarde
-SERVICE               DERNIÈRE COPIE         TAILLE   ESSAI DE RESTAURATION
-perso/postgres        cette nuit, 03:00      16 Mo    ✓ dimanche : relancée, contenu identique
-perso/peertube        cette nuit, 03:01      212 Go   ✓ dimanche : 7 Go relus sur 212
-perso/redis           non sauvegardé (choix du fichier)
-état de Ruche         cette nuit, 03:00      2 Mo     ✓ dimanche
-
-VERS                  À JOUR AU              PLACE
-pc                    cette nuit, 03:09      231 Go, reste 640 Go
-ionos                 cette nuit, 03:02      24 Mo, reste 71 Go   sans perso/peertube
-
-dsm01$ sudo ruche restaurer postgres -n perso --de hier
-Copie du 26/12 à 03:00, vérifiée le 27/12.
-1. Recharge dans un volume neuf, à part : le service actuel continue. ✓ contenu identique
-2. Remplacement de la base actuelle ? Elle sera arrêtée quelques secondes,
-   et son volume gardé 7 jours. [oui/N]
+SERVICE         COPIE LOCALE       COPIE AILLEURS     ESSAI                     REPRISE ESTIMÉE
+perso/postgres  coffre, 03:00      pc, 03:00          ✓ hier, contenu identique 40 s
+perso/peertube  -                  pc, 03:09          ✓ hier, 7 Go sur 212      config 5 s, vidéos 35 min
+perso/redis     ⚠ aucune sauvegarde
 ```
 
-| Commande | Effet |
-|---|---|
-| `ruche sauvegarde` | montre l'état ; code de sortie 1 si une copie est en retard ou ratée |
-| `ruche sauvegarde lancer [service]` | copie maintenant |
-| `ruche sauvegarde essai [service]` | restaure à part, vérifie, efface |
-| `ruche sauvegarde versions [service]` | liste les copies disponibles |
-| `ruche restaurer <service> -n <ns> [--de …]` | remet un service |
-| `ruche restaurer --machine --depuis …` | reconstruit un serveur entier |
-| `ruche sauvegarde cle` | avec 2 parts, donne le mot de passe pour lire le dépôt avec `restic` |
-
-## 3. Approches
-
-### 3.1 Avec quel moteur ?
-
-| | A. Format à nous | B. Format **restic**, écrit par Ruche (**proposé**) | C. Bibliothèque `rustic_core` | D. Programme `restic` à côté |
-|---|---|---|---|---|
-| Récupérer ses données sans Ruche | impossible | **oui**, avec `restic`, très répandu | oui | oui |
-| Un seul programme | oui | oui | oui | non |
-| Licences | oui | oui | **non** : `option-ext` est en MPL-2.0 | oui (BSD) |
-| Bibliothèques en plus | aucune | 7 petites, pour le chiffrement | environ 75 | aucune |
-| À écrire et à relire | le plus | beaucoup | peu | peu |
-| Contrôle indépendant | aucun | **`restic check` dans nos tests** | oui | oui |
-
-B, pour une raison surtout : le jour où il faut restaurer, Ruche est peut-être justement ce qui ne
-marche plus. Le format de restic est [documenté](https://restic.readthedocs.io/en/latest/design.html),
-et un outil que nous n'avons pas écrit relit chaque dépôt pendant nos tests.
-
-Prix de B : Ruche assemble lui-même le chiffrement prévu par restic (AES-256 et Poly1305), à partir de
-bibliothèques existantes. `restic` refuserait un dépôt mal formé, mais ne verrait pas tout, par exemple un
-nombre aléatoire réutilisé : cette partie est à relire à part. D reste un repli valable si B prenait du retard. C redeviendrait possible si `rustic_core` retirait sa
-dépendance MPL ; son API est de toute façon annoncée comme instable.
-
-### 3.2 Copier quoi ?
-
-| | A. Le disque entier (`ruche.img`) | B. Chaque service à sa façon (**proposé**) |
+| Quand | Ce que fait Ruche | Ce que cela prouve |
 |---|---|---|
-| Base en marche | copie incohérente, sauf arrêt de tout | export cohérent, sans arrêt |
-| Restaurer un seul service | non | oui |
-| Changer de version de PostgreSQL | non | oui |
-| Taille envoyée chaque nuit | tout ce qui a bougé, images comprises | seulement le nouveau |
+| chaque nuit | le disque de sauvegarde relit 1/30 de ses morceaux | il n'abîme rien |
+| chaque semaine | **base** : relancée à part, sans réseau, rechargée par `[load]`, exportée à nouveau, comparée | elle redémarre, à l'identique |
+| chaque semaine | **fichiers** : une part est récupérée et comparée | on sait les relire |
+| à la demande | projet entier relancé à part | l'application marche avec ces données |
 
-PostgreSQL est clair : pour copier ses fichiers, le serveur
-[doit être arrêté](https://www.postgresql.org/docs/17/backup-file.html), ou le disque figé d'un bloc,
-ce qu'ext4 ne sait pas faire seul.
+Faute de mémoire pour l'essai, il est reporté et affiché comme tel. La durée mesurée donne la « reprise estimée ».
 
-### 3.3 Vers où ?
+## 7. Reprendre vite
 
-| | PC | VPS IONOS | Stockage S3 |
-|---|---|---|---|
-| Survit à un disque ou un serveur perdu | oui | oui | oui |
-| Survit à un incendie ou un vol à la maison | **non** | oui | oui |
-| Vitesse | réseau local | envoi de la box | envoi de la box |
-| Grosses vidéos | selon son disque | selon l'offre louée | oui, payant au Go |
-| Toujours allumé | pas sûr | oui | oui |
+- `ruche restaurer postgres -n perso` recharge dans un volume neuf, contrôle, **puis** demande l'accord pour
+  remplacer. L'ancien volume est gardé 7 jours, `--annuler` y revient.
+- Ruche prend la copie la plus rapide : locale d'abord, l'autre si elle manque ou est abîmée. C'est l'intérêt d'en
+  avoir deux.
+- **Les dossiers reviennent dans l'ordre écrit.** `demarrer_apres = "data/config"` relance l'application sans
+  attendre la suite *(proposé, au choix de chaque service)* : PeerTube répondrait en quelques secondes, et ses
+  vidéos reviendraient ensuite.
+- **Serveur neuf** : `ruche install`, puis `ruche restaurer --machine --depuis <disque>` et 2 parts. Bases d'abord,
+  puis applications, puis gros fichiers. L'ancien serveur ne doit plus jamais redémarrer ; s'il répond encore,
+  Ruche refuse.
+- Dans un cluster, l'état vient des autres machines, plus à jour que la copie.
+- Plus tard : garder sur une autre machine une copie **déjà prête**, issue du dernier essai, pour repartir sans
+  attendre la recharge. Le RAID entre machines reste aussi pour plus tard. Il ne remplace pas ces copies : il
+  recopie aussitôt une erreur ou un effacement.
 
-**Proposé : tout vers le PC, et l'essentiel (bases, état, petits volumes) vers le VPS.** Les vidéos
-n'auraient alors qu'une copie, dans la même maison : c'est la limite de ce choix. À titre d'ordre de
-grandeur, 200 Go prennent 30 minutes environ vers le PC à 1 Gbit/s, et 9 heures vers le VPS si la box
-envoie à 50 Mbit/s. Seule la première copie est aussi longue.
+## 8. Étapes
 
-## 4. Ce qui est copié
-
-| Quoi | Comment |
-|---|---|
-| état de Ruche : objets, secrets, certificats, comptes | lu d'un bloc, à une révision précise |
-| identité de la machine et journal d'audit | fichiers |
-| images `local/…` faites par `ruche harden` | elles n'existent nulle part ailleurs : sans elles, PostgreSQL ne redémarrerait pas |
-| autres images | non : elles sont reprises du registre par leur empreinte |
-| volumes | selon le service, ci-dessous |
-
-### 4.1 Quatre façons, une par service
-
-| `[sauvegarde]` | Ce que fait Ruche | Pour |
-|---|---|---|
-| `command = […]` | lance la commande dans l'instance et copie ce qu'elle écrit, **sans fichier intermédiaire** ; ses volumes ne sont pas copiés | PostgreSQL, MariaDB |
-| `mode = "en-marche"` | copie les fichiers pendant que le service tourne | vidéos, images, pièces jointes |
-| `mode = "arret"` | arrête le service, copie, relance | SQLite, application inconnue |
-| `mode = "aucune"` | rien, et `ruche sauvegarde` l'affiche | caches, Redis sans donnée durable |
-
-- **Un volume oublié est pire qu'un volume copié pour rien.** Un service à volume **sans** section
-  `[sauvegarde]` est donc copié en marche, avec la mention « sans garantie » *(proposé)*. Si Ruche y
-  reconnaît une base (`PG_VERSION`, `ibdata1`, un fichier SQLite), il avertit : une telle copie peut
-  être inutilisable.
-- `exclure = ["data/tmp"]` retire des dossiers.
-- Une commande qui échoue, ou dont l'instance s'arrête, donne une copie **ratée** : elle n'est jamais
-  rangée parmi les versions. D'où `pipefail` dans l'exemple : sans lui, `grep` cacherait l'échec de
-  `pg_dumpall`.
-- Comme `[load]`, la commande vient du fichier du service, jamais de la requête, et la changer ne
-  relance pas l'instance.
-- Un fichier modifié pendant sa lecture est relu, trois fois au plus, puis signalé.
-
-### 4.2 PeerTube, PostgreSQL et Redis
-
-- **D'abord la base, ensuite les fichiers** : dans un projet, les exports passent toujours en premier.
-  Une vidéo ajoutée entre les deux donne un fichier en trop, sans gravité. Une vidéo **supprimée**
-  entre les deux donnerait une fiche sans fichier : rare, et limité à ces quelques minutes.
-- PeerTube demande à la fois [la base et le dossier `storage`](https://docs.joinpeertube.org/maintain/migration).
-- Sa documentation de déplacement ne parle pas de Redis. Il peut contenir des tâches en attente :
-  `mode = "aucune"` les perdrait. Un Redis en RDB [se copie en marche](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
-  sans risque ; avec le journal AOF, non, sauf à suspendre sa réécriture.
-
-### 4.3 Seul le nouveau est envoyé
-
-Les fichiers sont découpés en morceaux de 512 Kio à 8 Mio, reconnus par leur empreinte. Un morceau déjà
-envoyé ne repart pas. Un fichier dont la taille et les dates n'ont pas bougé n'est pas relu ; une fois
-par mois, tout est relu quand même.
-
-## 5. Sécurité
-
-### 5.1 Les clés
-
-- Chaque machine a **son dépôt**, avec sa propre clé, tirée au hasard. Les dépôts ne sont jamais partagés :
-  celui du VPS n'ouvre rien d'autre que les données du VPS.
-- Cette clé est rangée dans le dépôt, sous un mot de passe **calculé à partir de la clé maître**. Avec 2
-  parts et le dépôt, on ouvre tout. Rien de plus à noter ni à perdre.
-- `ruche rekey` ajoute l'entrée des nouvelles parts et retire l'ancienne, sans rien renvoyer d'autre. Si
-  le PC est éteint à ce moment, `ruche sauvegarde` rappelle que son dépôt attend encore **les
-  anciennes parts**.
-- Les clés des projets sont rangées dans la copie sous la clé du dépôt, et non sous la clé maître du
-  jour. Sinon une copie d'avant un `rekey` serait illisible avec les nouvelles parts.
-- Limite : quelqu'un qui a gardé une copie de l'ancien dépôt **et** les anciennes parts l'ouvre toujours.
-  Si des parts ont fuité, `ruche sauvegarde nouveau-depot` repart d'une clé neuve.
-- **Perdre 2 des 3 parts, c'est perdre aussi les sauvegardes.** `ruche sauvegarde essai` propose de les
-  saisir pour s'assurer qu'elles ouvrent bien le dépôt, une fois par an.
-
-### 5.2 Qui peut quoi
-
-| Attaquant | Ce qu'il obtient | Ce qui le limite |
-|---|---|---|
-| VPS ou PC piraté, ou volé | taille, nombre et dates des morceaux ; il peut détruire sa copie | tout est chiffré avant de partir ; l'autre destination a la sienne |
-| dsm01 piraté | lit ses données, comme aujourd'hui ; peut envoyer de fausses copies | **il ne peut ni modifier ni effacer** les anciennes avant 30 jours |
-| Service piraté | ne voit ni les autres volumes ni les clés | la lecture se fait dans un processus enfermé (§6) |
-
-**Effacement différé.** dsm01 doit pouvoir faire le ménage, donc demander des effacements. La machine de
-destination ne les exécute pas : elle met les morceaux de côté et ne les supprime qu'après 30 jours, à
-**sa** propre horloge *(proposé : 30 jours)*. Elle refuse aussi d'écraser un fichier. Un rançongiciel
-sur dsm01 laisse donc 30 jours pour réagir. Le délai se règle sur la destination, jamais depuis dsm01.
-
-Sur S3, l'équivalent est le versionnage du stockage et une clé d'accès sans droit de supprimer les
-anciennes versions. Ruche vérifie ces deux points et avertit s'ils manquent.
-
-**Chute suspecte.** Si une copie perd plus de la moitié de sa taille d'un jour à l'autre, elle est gardée,
-le ménage s'arrête et `ruche status` le dit.
-
-### 5.3 Droits et traces
-
-Régler, essayer et restaurer sont réservés aux administrateurs. L'audit garde qui, quand, quelle version et
-l'empreinte de l'export, jamais le contenu.
-
-## 6. Fonctionnement
-
-- **Un processus à part**, lancé pour la copie et qui disparaît ensuite : rien en mémoire le reste du temps,
-  et une erreur ne fait pas tomber Ruche, donc pas les sites. Il ne voit que le volume à copier, en
-  lecture seule, sans réseau. Un lien piégé placé par une application ne peut donc pas lui faire lire un
-  fichier du serveur. Il remet des morceaux déjà chiffrés à Ruche, qui les envoie.
-- **Priorité basse** pour le disque, le processeur et le réseau ; `debit = "20Mbit"` plafonne l'envoi.
-  Mémoire plafonnée à 256 Mio, objectif 100 Mio.
-- **Horaire**, avec les règles proposées par l'étude pour les futures tâches planifiées : fuseau
-  obligatoire, jamais deux copies à la fois, un seul rattrapage après un arrêt.
-- **Destination absente** (PC éteint) : les autres sont servies, et la copie rattrape à son retour. Après
-  2 jours sans copie vers une destination, `ruche status` avertit.
-- **Ruche verrouillé** : pas de copie, car les volumes sont illisibles. `ruche status` le dit et la copie
-  part après `unlock`.
-- **Coupure pendant un envoi** : les morceaux arrivés servent à la suivante. Une version n'existe qu'une fois
-  tous ses morceaux confirmés sur le disque de la destination.
-- **Ménage** : on garde 7 jours, 4 semaines et 6 mois *(proposé)*. La dernière copie bonne n'est jamais retirée.
-
-### 6.1 Recevoir : le dépôt sur une autre machine
-
-`ruche depot autoriser dsm01 --place 700Gi`, tapé **sur le PC**, ouvre la réception. Sans cet accord, une
-machine reliée ne peut rien y écrire. Les morceaux passent par le lien chiffré de la PR 24, donc sans
-port ni compte en plus, et l'envoi vers le VPS ne gêne pas les battements du cluster.
-
-Le nom de chaque morceau est l'empreinte de son contenu. **La destination peut donc vérifier son propre
-disque sans pouvoir le lire** : elle relit un trentième du dépôt chaque nuit et redemande à dsm01 ce qui
-est abîmé, si dsm01 l'a encore.
-
-Autres destinations : `dossier = "/mnt/usb"` (disque branché) et S3, avec les champs déjà utilisés par
-`[trace]`.
-
-## 7. Vérifier vraiment
-
-Une sauvegarde est affichée ✓ seulement après une restauration. L'essai suit le même code que la vraie
-restauration ; seul le dernier pas, le remplacement, n'est pas fait.
-
-| Niveau | Quand | Ce que Ruche fait | Ce que cela prouve |
-|---|---|---|---|
-| 1. Arrivée | chaque nuit | la destination confirme chaque morceau par son empreinte | rien n'a été perdu en route |
-| 2. Relecture | chaque nuit, 1/30 | relit et compare les empreintes | le disque de la destination tient |
-| 3. **Base relancée** | chaque semaine | neuve et isolée du réseau, elle recharge l'export par `[load]`, attend la sonde, puis **exporte à nouveau et compare** | la base redémarre, et son contenu est identique |
-| 4. Fichiers | chaque semaine | récupère une part, la déchiffre et compare ; tout avec `--complet` | on sait relire les fichiers |
-| 5. Projet entier | à la demande | relance base, cache et application ensemble, isolés, et attend leurs sondes | l'application marche avec ces données |
-
-- La comparaison du niveau 3 ne demande aucun réglage. Essayée avec PostgreSQL (§10). Une base qui
-  n'exporte pas deux fois la même chose donne « relancée, contenu non comparable », pas ✓.
-- L'instance d'essai utilise la mémoire de son service. S'il n'y en a pas assez de libre, ou pas assez de
-  disque, l'essai est **reporté et affiché comme tel**. dsm01 n'avait que 2,6 Gio disponibles : le
-  niveau 5 sera sans doute pour le nouveau serveur.
-- L'essai lit la copie **depuis la destination**, pas depuis le disque local.
-
-## 8. Restaurer
-
-### 8.1 Un service
-
-1. Volume neuf à côté de l'actuel ; l'export y est rechargé par une instance isolée, ou les fichiers copiés.
-2. Contrôles du §7. En cas d'échec, tout s'arrête là et rien n'a changé.
-3. Accord demandé, arrêt du service, échange des volumes, relance, attente de la sonde.
-4. L'ancien volume est gardé 7 jours ; `ruche restaurer … --annuler` y revient.
-
-Si un secret du service a changé depuis la copie, Ruche le dit avant l'étape 3 : une base restaurée attend
-son **ancien** mot de passe. `--avec-secrets` remet aussi celui de l'époque.
-
-`--vers <dossier>` extrait seulement les fichiers, pour en reprendre un seul.
-
-### 8.2 Un serveur entier : le nouveau dsm01
-
-```console
-neuf$ curl … | sudo sh                                       # Ruche, sans service
-neuf$ sudo ruche restaurer --machine --depuis dossier:/mnt/usb   # ou machine:pc, ou s3:…
-2 parts sur 3 : …
-Dépôt de dsm01, dernière copie cette nuit à 03:09.
-L'ancien dsm01 ne doit plus jamais redémarrer. Est-il éteint pour de bon ? [oui/N]
-```
-
-- Depuis le PC, il faut d'abord y inscrire le nouveau serveur (`ruche node add`), puis l'autoriser à lire :
-  `ruche depot confier dsm01 --a neuf`. L'identité de l'ancien est dans le dépôt, donc pas encore connue.
-- Les services repartent l'un après l'autre, bases d'abord. Un gros volume ne retarde pas les autres.
-- **Si l'ancienne machine répond encore, Ruche refuse** : deux machines auraient la même identité.
-- **Dans un cluster** (étape 2 et suivantes), l'état vient des autres machines, jamais de la copie, plus
-  ancienne : seuls les volumes et l'état local sont repris. L'état de la copie ne sert que si toutes les
-  machines de confiance sont perdues.
-
-Pour un déménagement prévu, où l'ancien serveur marche encore, faire une dernière copie services arrêtés :
-`ruche sauvegarde lancer --dernier` arrête tout, copie et laisse arrêté. Rien n'est perdu entre les deux.
-
-## 9. Étapes
-
-Chaque étape est une PR utilisable seule. Le plan détaillé vient après validation.
+Une PR par étape, utilisable seule. Plan détaillé après validation.
 
 | Étape | Livre | Preuve |
 |---|---|---|
-| **1. Copier et restaurer** | dépôt au format restic, état, exports, fichiers, destination `dossier`, restauration d'un service et d'une machine, `cle` | en VM : PostgreSQL et fichiers copiés, VM **détruite**, tout revient sur une VM neuve avec 2 parts ; `restic check --read-data` sans erreur ; coupure nette à chaque phase ; lien piégé ignoré |
-| **2. Hors de la machine, chaque nuit** | dépôt sur une autre machine par le lien, effacement différé, horaire, ménage, alertes dans `status` | trois VM : source piratée qui n'efface rien ; destination qui ne trouve aucun nom ni contenu en clair ; destination absente puis de retour |
-| **3. Essais de restauration** | niveaux 2 à 4 du §7, chaque semaine, puis niveau 5 | export tronqué, morceau altéré, mauvaise image : chacun détecté |
-| **4. S3** | envoi vers un stockage S3, contrôle du versionnage | serveur S3 local et un vrai fournisseur |
+| **1. Sauver et restaurer** | types stateless et stateful, disque `vm` de la machine, latence, service de sauvegarde, restauration d'un service et d'un serveur | en VM : PostgreSQL et fichiers copiés, VM **détruite**, tout revient sur une neuve ; `restic check` sans erreur ; coupure à chaque phase |
+| **2. Ailleurs** | disque d'une autre machine, NFS et S3 en sauvegarde, horaire, effacement différé, alertes | source piratée qui n'efface rien ; destination absente puis de retour ; rien de lisible à l'arrivée |
+| **3. Essais automatiques** | essais chaque semaine, reprise estimée | export tronqué, morceau altéré, mauvaise image : tous détectés |
+| **4. Travailler ailleurs** | accès S3 pour les applications, NFS au travail, copie déjà prête | PeerTube avec ses vidéos sur S3 ; NFS coupé puis rétabli |
 
-**Le nouveau serveur arrive dans 7 à 10 jours** : l'étape 1 suffit pour le déménagement, avec un disque USB
-ou un dossier du PC monté sur dsm01. **D'ici là, rien ne protège dsm01.** Le plus simple est une copie à la
-main : `sudo ruche uninstall` (arrête tout, garde les données), copier `/var/lib/ruche.img` sur le PC, puis
-`sudo ruche install` et `sudo ruche unlock`. Elle est chiffrée pour les volumes et les secrets, et s'ouvre
-avec les parts du moment.
+L'étape 1 suffit pour le **déménagement de dsm01**, avec un disque USB. D'ici là, rien ne protège dsm01 : copie à la main,
+`sudo ruche uninstall` (arrête tout, garde les données), copier `/var/lib/ruche.img` ailleurs, `sudo ruche install`,
+`sudo ruche unlock`.
 
-### Contraintes
+**Dépend des autres fils** : le découpage de Ruche en plusieurs processus (étape 1), le placement (« déplacé en
+premier », « copies »), et le pod à plusieurs conteneurs, où `[sauvegarde]` et `[volumes]` devront dire de quel
+conteneur ils parlent. Nouveaux champs : un niveau de plus dans la matrice de compatibilité. Codes `R17xx`.
 
-- Aucune mémoire en plus au repos, à mesurer au banc.
-- Licences permissives seulement ; `aes`, `ctr`, `poly1305` et `scrypt` sont en MIT ou Apache-2.0. La
-  lecture de dossiers sera écrite dans Ruche si `walkdir` (Unlicense ou MIT) n'apporte rien.
-- `kind = "sauvegarde"` et `[sauvegarde]` sont des ajouts : version mineure, rien à changer dans les fichiers
-  actuels. Dans un cluster aux versions mélangées, la règle du point 1 de l'étude s'applique.
-- Codes d'erreur `R17xx`. `ruche doctor` (PR 29) reprendra les mêmes contrôles.
-- « Mode sauvegarde » désigne déjà, dans la conception du cluster, une machine isolée. Pour éviter la
-  confusion, proposé : l'y renommer **mode isolé**, avant que l'étape 2 du cluster ne l'affiche.
+## 9. Essais
 
-## 10. Essais déjà faits
-
-Le 2026-12-27, avec un programme jetable d'une centaine de lignes, hors de Ruche :
+Le 2026-12-27, avec un programme jetable :
 
 | Essai | Résultat |
 |---|---|
-| Dépôt restic écrit en Rust, relu par `restic` 0.16.4 | `check --read-data` : aucune erreur, 2,2 Go ; fichiers restaurés identiques, nom accentué et fichier vide compris |
-| Vitesse et mémoire | environ 115 Mo/s sur un seul cœur ; 50 Mo de mémoire au plus |
-| Deuxième entrée de clé ajoutée par `restic` à ce dépôt | acceptée : `rekey` n'a donc pas à renvoyer les données |
-| Octet changé dans un morceau | vu **sans la clé**, par le nom du fichier |
-| PostgreSQL 16, 172 Mo d'export, avec rôle, extension, vue et lignes modifiées puis supprimées | export, recharge dans une base neuve, nouvel export : **identiques à l'octet**. Recharge en 1,8 s |
-| `rustic_core` 0.15.0 | dépend de `option-ext` (MPL-2.0) par `dirs`, sans option pour l'éviter |
+| Copie au format restic écrite en Rust, 2,2 Go, relue par `restic` 0.16.4 | aucune erreur, fichiers identiques |
+| Vitesse et mémoire | 115 Mo/s sur un cœur, 50 Mo au plus |
+| Morceau abîmé | vu sans avoir la clé |
+| PostgreSQL 16, export de 172 Mo, rechargé puis exporté à nouveau | **identique à l'octet** |
 
-**Pas encore vérifié**, à lever tôt dans l'étape 1 : la même comparaison avec PostgreSQL 18 et la vraie base de
-PeerTube ; la mémoire de l'index au-delà de 500 Go ; la lecture d'un volume chiffré depuis le processus
-enfermé  ; la présence de `bash` dans l'image de romeo ; une base déjà créée au premier
-démarrage par `POSTGRES_DB`, que l'export voudrait créer à nouveau. `--restrict-key` n'existe que dans les versions récentes de
-PostgreSQL : sans lui, une ligne au hasard change à chaque export et la comparaison échoue.
+**Pas encore essayé** : PostgreSQL 18 et la vraie base de PeerTube ; une base déjà créée par `POSTGRES_DB`, que
+l'export voudrait recréer ; NFS et S3 ; la mémoire au-delà de 500 Go ; la lecture d'un volume chiffré depuis le
+processus séparé.
 
-## 11. Décisions
+## 10. Décisions
 
 | # | Question | Proposé |
 |---|---|---|
-| 1 | Où vont les copies | tout vers le PC, l'essentiel vers le VPS |
-| 2 | Format | celui de restic, écrit par Ruche |
-| 3 | Service sans section `[sauvegarde]` | copié quand même, « sans garantie » |
-| 4 | Délai avant effacement réel | 30 jours, réglé sur la destination |
-| 5 | Combien garder | 7 jours, 4 semaines, 6 mois |
-| 6 | Essai de restauration | chaque semaine, reporté et affiché si la mémoire manque |
-| 7 | Clé du dépôt | ouverte par les 2 parts, rien de plus à garder |
-| 8 | « Mode sauvegarde » du cluster | renommé « mode isolé » |
-
-Une information manque, qui peut changer la décision 1 : la taille des vidéos et la place libre sur le PC et
-le VPS.
+| 1 | Déclarer le type | `type = "stateful"`, déduit si absent |
+| 2 | Copies d'un stateful | une locale pour reprendre vite, une ailleurs pour survivre |
+| 3 | S3 au travail | l'application s'y connecte elle-même, jamais comme un dossier |
+| 4 | NFS au travail | fichiers seulement, non chiffré donc à accepter par écrit, étape 4 |
+| 5 | Format des copies | restic, écrit par Ruche |
+| 6 | Délai avant effacement réel | 30 jours |
+| 7 | Combien garder | 7 jours, 4 semaines, 6 mois |
