@@ -660,6 +660,12 @@ pub enum NodeAction {
         #[arg(required = true, add = Noms::new(complete::nodes))]
         noms: Vec<String>,
     },
+    /// Refait le cluster à partir de cette seule machine, si les autres sont
+    /// perdues pour de bon.
+    ///
+    /// Montre d'abord ce qui sera perdu, puis demande le nom de la machine et 2
+    /// parts de la clé maître.
+    Sauver,
     /// Montre dans quel ordre mettre à jour les machines, sans rien lancer.
     ///
     /// Avec le binaire de la nouvelle version, avant de l'installer :
@@ -714,6 +720,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(NodeAction::Ordre { noms }),
             ..
         } => noeud::order(&api, noms).await,
+        Commande::Node {
+            action: Some(NodeAction::Sauver),
+            ..
+        } => noeud::rescue(&api).await,
         Commande::Node {
             action: Some(NodeAction::Plan { version }),
             ..
@@ -916,10 +926,12 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
                 if v.get("diagnostics").is_some() {
                     print_diags(v.get("diagnostics"));
                 } else {
-                    eprintln!(
-                        "erreur : {name} : {}",
-                        debug::printable(v["erreur"].as_str().unwrap_or("refusé"))
-                    );
+                    let quoi = match v["code"].as_str() {
+                        Some(c) => format!("error[{c}]"),
+                        None => "erreur ".into(),
+                    };
+                    let dit = debug::printable(v["erreur"].as_str().unwrap_or("refusé"));
+                    eprintln!("{quoi}: {name} : {dit}");
                     if let Some(h) = v["aide"].as_str() {
                         eprintln!("   = aide : {}", debug::printable(h));
                     }
@@ -954,7 +966,7 @@ async fn delete(api: &ApiClient, kind: &str, name: &str, ns: &str) -> ExitCode {
             println!("✓ {kind}/{ns}/{name} supprimé");
             ExitCode::SUCCESS
         }
-        Ok((_, body)) => fail(error_text(&body)),
+        Ok((_, body)) => mfa::refused(&serde_json::from_slice(&body).unwrap_or(Value::Null)),
         Err(e) => fail(e),
     }
 }

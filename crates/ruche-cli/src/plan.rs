@@ -209,8 +209,22 @@ mod tests {
         ])
     }
 
+    fn matrice() -> Matrice {
+        Matrice::lire(
+            r#"
+[versions."0.2"]
+[versions."0.3"]
+depuis = ["0.2"]
+[versions."0.4"]
+avec = ["0.3"]
+depuis = ["0.3"]
+"#,
+        )
+        .unwrap()
+    }
+
     fn faire(v: &Value, cible: &str) -> String {
-        plan(v, version(cible).unwrap(), Matrice::ici()).unwrap()
+        plan(v, version(cible).unwrap(), &matrice()).unwrap()
     }
 
     #[test]
@@ -246,10 +260,10 @@ Avant de passer à la suivante, `ruche node` doit montrer la précédente prése
         let e = plan(
             &trois("0.4.0", "0.4.0", true, "0.4.0"),
             (0, 99, 0),
-            Matrice::ici(),
+            &matrice(),
         );
         assert!(e.unwrap_err().contains("ne connaît pas la 0.99.0"));
-        assert!(plan(&json!([]), (0, 4, 0), Matrice::ici()).is_err());
+        assert!(plan(&json!([]), (0, 4, 0), &matrice()).is_err());
     }
 
     #[test]

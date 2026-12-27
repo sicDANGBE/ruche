@@ -139,7 +139,7 @@ mod tests {
         assert_eq!(separees("0.4.0", "0.99.0"), None);
         assert_eq!(separees("essai", "0.4.0"), None);
         let dit = separees("0.4.0", "0.2.0").unwrap();
-        assert!(dit.contains("passez d'abord par la 0.3"), "{dit}");
+        assert!(dit.contains("mettez à jour la plus ancienne"), "{dit}");
     }
 
     /// La dernière ligne de la matrice est celle de ce code.

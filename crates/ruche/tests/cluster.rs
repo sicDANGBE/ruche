@@ -16,6 +16,11 @@ fn bin() -> Command {
     Command::cargo_bin("ruche").unwrap()
 }
 
+/// Celui de `ancien`, ou celui de ce dépôt.
+fn bin_de(ancien: Option<&Path>) -> Command {
+    ancien.map_or_else(bin, Command::new)
+}
+
 fn port_libre() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()
@@ -25,19 +30,33 @@ struct Machine {
     child: Child,
     data: PathBuf,
     port: u16,
+    ancien: Option<PathBuf>,
 }
 
 impl Machine {
     fn neuve(dossier: &Path, nom: &str) -> Machine {
+        Machine::neuve_de(dossier, nom, None)
+    }
+
+    fn neuve_de(dossier: &Path, nom: &str, ancien: Option<&Path>) -> Machine {
         let data = dossier.join(nom);
-        let o = bin().args(["init", "--data"]).arg(&data).output().unwrap();
+        let o = bin_de(ancien)
+            .args(["init", "--data"])
+            .arg(&data)
+            .output()
+            .unwrap();
         assert!(o.status.success(), "{}", err(&o));
-        Machine::demarrer(data, port_libre())
+        std::fs::write(data.with_extension("parts"), &o.stdout).unwrap();
+        Machine::demarrer_de(data, port_libre(), ancien)
     }
 
     fn demarrer(data: PathBuf, port: u16) -> Machine {
+        Machine::demarrer_de(data, port, None)
+    }
+
+    fn demarrer_de(data: PathBuf, port: u16, ancien: Option<&Path>) -> Machine {
         let _ = std::fs::remove_file(data.join("api.sock"));
-        let child = bin()
+        let child = bin_de(ancien)
             .arg("--socket")
             .arg(data.join("api.sock"))
             .args(["server", "--sans-conteneurs", "--https"])
@@ -50,7 +69,13 @@ impl Machine {
             .stderr(std::fs::File::create(data.with_extension("log")).unwrap())
             .spawn()
             .unwrap();
-        let m = Machine { child, data, port };
+        let ancien = ancien.map(Path::to_owned);
+        let m = Machine {
+            child,
+            data,
+            port,
+            ancien,
+        };
         jusqua("démarrage", || m.ruche(&["status"]).status.success());
         m
     }
@@ -63,7 +88,7 @@ impl Machine {
     }
 
     fn commande(&self) -> Command {
-        let mut c = bin();
+        let mut c = bin_de(self.ancien.as_deref());
         c.arg("--socket").arg(self.data.join("api.sock"));
         c
     }
@@ -1017,4 +1042,157 @@ fn a_damaged_copy_is_found_and_made_again() {
     let journal = a.ok(&["audit", "list"]);
     assert!(journal.contains("node-copie-refaite"), "{journal}");
     assert!(b.noeuds().iter().all(|n| n["souci"].is_null()));
+}
+
+/// Met une machine à jour, comme `ruche install` : arrêt propre, autre binaire.
+fn mettre_a_jour(mut m: Machine) -> Machine {
+    let pid = nix::unistd::Pid::from_raw(m.child.id().cast_signed());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    m.child.wait().unwrap();
+    Machine::demarrer(m.data.clone(), m.port)
+}
+
+/// Un cluster de la version publiée d'avant passe à celle-ci, une machine à la
+/// fois, dans les deux ordres. `RUCHE_ANCIEN` : son binaire.
+#[test]
+#[ignore = "demande le binaire publié : RUCHE_ANCIEN=… cargo test -- --ignored"]
+fn released_version_is_updated_one_machine_at_a_time() {
+    let ancien = PathBuf::from(std::env::var("RUCHE_ANCIEN").unwrap());
+    std::thread::scope(|t| {
+        for ordre in [[2, 1, 0], [0, 1, 2]] {
+            let ancien = &ancien;
+            t.spawn(move || passer(ancien, ordre));
+        }
+    });
+}
+
+fn passer(ancien: &Path, ordre: [usize; 3]) {
+    let d = tempfile::tempdir().unwrap();
+    let mut m = ["a", "b", "c"].map(|n| Some(Machine::neuve_de(d.path(), n, Some(ancien))));
+    let toutes = |m: &[Option<Machine>; 3], f: &dyn Fn(&Machine) -> bool| m.iter().flatten().all(f);
+    {
+        let [a, b, c] = m.each_ref().map(|m| m.as_ref().unwrap());
+        a.appliquer(MAISON);
+        relier(&[a, b, c], &["b", "c"]);
+    }
+    for (fait, i) in ordre.into_iter().enumerate() {
+        m[i] = m[i].take().map(mettre_a_jour);
+        jusqua("reliées à nouveau", || {
+            toutes(&m, &|x| x.presentes() == 3)
+        });
+        // Pendant ce temps, la première répond toujours.
+        m[0].as_ref()
+            .unwrap()
+            .appliquer(&espace(&format!("e{fait}")));
+    }
+    jusqua("trois voix", || toutes(&m, &|x| votantes(x) == 3));
+    for nom in ["maison", "e0", "e1", "e2"] {
+        jusqua("état complet", || toutes(&m, &|x| connait(x, nom)));
+    }
+}
+
+fn tuer(m: &mut Machine) {
+    m.child.kill().unwrap();
+    m.child.wait().unwrap();
+}
+
+fn etat(m: &Machine) -> Value {
+    serde_json::from_str(&m.ok(&["status", "--json"])).unwrap()
+}
+
+#[test]
+fn an_isolated_machine_keeps_its_services_and_sends_stops_later() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    let c = Machine::neuve(d.path(), "c");
+    a.appliquer(MAISON);
+    a.appliquer(SERVICE);
+    relier(&[&a, &b, &c], &["b", "c"]);
+    jusqua("trois voix", || votantes(&a) == 3);
+    assert!(etat(&a)["sauvegarde"].is_null());
+    let (mut b, mut c) = (b, c);
+    tuer(&mut b);
+    tuer(&mut c);
+    jusqua("sauvegarde", || !etat(&a)["sauvegarde"].is_null());
+    let vu = a.ok(&["status"]);
+    assert!(
+        vu.contains("en sauvegarde depuis") && vu.contains("ne joint ni b ni c"),
+        "{vu}"
+    );
+    refuse(
+        &a.ruche(&["delete", "namespace", "maison", "-n", "plateforme"]),
+        "R1520",
+    );
+    let dit = a.ok(&["stop", "web", "-n", "maison"]);
+    assert!(dit.contains("à leur retour"), "{dit}");
+    let a = a.redemarrer();
+    let arrete = |m: &Machine| !etat(m)["services"][0]["arrete"].is_null();
+    assert!(arrete(&a), "oublié au redémarrage");
+    let b = Machine::demarrer(b.data.clone(), b.port);
+    jusqua("b l'apprend", || arrete(&b));
+    jusqua("fin de la sauvegarde", || etat(&a)["sauvegarde"].is_null());
+    a.ok(&["start", "web", "-n", "maison"]);
+    jusqua("relance", || !arrete(&b) && !arrete(&a));
+}
+
+#[test]
+fn a_lost_cluster_starts_again_from_one_machine() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    let c = Machine::neuve(d.path(), "c");
+    a.appliquer(MAISON);
+    a.appliquer(SERVICE);
+    let base = SERVICE.replace("\"web\"", "\"base\"");
+    a.appliquer(&format!("{base}[volumes]\ndonnees = {{ path = \"/d\" }}\n"));
+    relier(&[&a, &b, &c], &["b", "c"]);
+    jusqua("trois voix", || votantes(&b) == 3);
+    let sauver = |m: &Machine, entree: &str| {
+        let mut c = m.commande();
+        c.args(["node", "sauver"]).stdin(Stdio::piped());
+        let mut c = c
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Refusée avant d'avoir tout lu, elle ferme le tube.
+        let _ = c.stdin.take().unwrap().write_all(entree.as_bytes());
+        c.wait_with_output().unwrap()
+    };
+    let dites = std::fs::read_to_string(a.data.with_extension("parts")).unwrap();
+    let parts: Vec<&str> = dites
+        .split_whitespace()
+        .filter(|m| m.starts_with("RUCHE1-"))
+        .collect();
+    assert_eq!(parts.len(), 3, "{dites}");
+    let bonne = format!("b\n{}\n{}\n", parts[0], parts[2]);
+    refuse(&sauver(&b, &bonne), "R1525");
+    let (mut a, mut c) = (a, c);
+    tuer(&mut a);
+    tuer(&mut c);
+    jusqua("sauvegarde", || !etat(&b)["sauvegarde"].is_null());
+    let non = sauver(&b, &bonne.replacen('b', "x", 1));
+    assert!(!non.status.success() && err(&non).contains("Rien n'a changé"));
+    refuse(&sauver(&b, "b\nfausse\npart\n"), "R1401");
+    assert_eq!(b.noeuds().len(), 3);
+
+    let fait = sauver(&b, &bonne);
+    assert!(fait.status.success(), "{}", err(&fait));
+    let dit = String::from_utf8_lossy(&fait.stdout).into_owned();
+    assert!(
+        dit.contains("maison/base") && !dit.contains("maison/web"),
+        "{dit}"
+    );
+    b.appliquer(&espace("apres"));
+    let b = b.redemarrer();
+    assert!(connait(&b, "maison") && connait(&b, "apres"));
+    assert!(etat(&b)["sauvegarde"].is_null());
+    assert_eq!(maitre(&b).as_deref(), Some("b"));
+
+    // Une ancienne ne lui rend rien ; oubliée puis inscrite, elle le rejoint.
+    let c = Machine::demarrer(c.data.clone(), c.port);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!((b.noeuds().len(), c.presentes()), (1, 1));
+    c.ok(&["node", "evict", "c"]);
+    relier(&[&b, &c], &["c"]);
+    jusqua("c copie b", || connait(&c, "apres"));
 }

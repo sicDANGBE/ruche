@@ -1,6 +1,6 @@
 //! Journal, instantanés et machine d'état d'openraft, dans redb.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
@@ -390,6 +390,61 @@ impl StateMachine {
             .read()
             .map_err(|_| io::Error::other("verrou empoisonné"))?;
         Ok(m.membership.membership().voter_ids().collect())
+    }
+
+    /// Fait de l'état sur disque celui d'un cluster dont `id` est le seul votant,
+    /// après `cmds`. Tout le journal reçu compte, même ce que la majorité n'a
+    /// pas eu le temps de confirmer ici : elle l'a peut-être accepté.
+    ///
+    /// Une seule transaction : une coupure laisse l'ancien état ou le neuf.
+    pub(crate) fn repartir(&self, id: u64, cmds: Vec<Command>) -> io::Result<()> {
+        let empoisonne = || io::Error::other("verrou empoisonné");
+        let vide = || io::Error::other("cette copie est vide");
+        let avant = self.meta.read().map_err(|_| empoisonne())?.last_applied;
+        let mut contenu = Store::new(crate::bus::Bus::new(1));
+        contenu.restore(self.store.read().map_err(|_| empoisonne())?.snapshot());
+        let mut dernier = avant;
+        let db = self.disk.db();
+        let tx = db.begin_write().map_err(io_err)?;
+        {
+            let mut log = tx.open_table(LOG).map_err(io_err)?;
+            let suite = avant.map_or(0, |l| l.index + 1);
+            for row in log.range(suite..).map_err(io_err)? {
+                let (_, v) = row.map_err(io_err)?;
+                let e: EntryOf<TypeConfig> = dec(v.value())?;
+                dernier = Some(e.log_id);
+                if let EntryPayload::Normal(c) = e.payload {
+                    contenu.apply(c);
+                }
+            }
+            for c in cmds {
+                contenu.appliquer(c);
+            }
+            let moi = BTreeMap::from([(id, BasicNode::default())]);
+            let seul = openraft::Membership::new(vec![BTreeSet::from([id])], moi);
+            let seul = seul.map_err(io_err)?;
+            let meta = SnapshotMetaOf::<TypeConfig> {
+                last_log_id: dernier,
+                last_membership: StoredMembershipOf::<TypeConfig>::new(dernier, seul),
+            };
+            let instantane = StoredSnapshot {
+                meta,
+                data: enc(&contenu.snapshot())?,
+            };
+            log.retain(|_, _| false).map_err(io_err)?;
+            let mut t = tx.open_table(META).map_err(io_err)?;
+            for (cle, v) in [
+                ("snapshot", enc(&instantane)?),
+                ("last_purged", enc(&dernier.ok_or_else(vide)?)?),
+                ("committed", enc(&dernier)?),
+                (META_NIVEAU, enc(&contenu.niveau())?),
+            ] {
+                t.insert(cle, v.as_slice()).map_err(io_err)?;
+            }
+        }
+        tx.commit().map_err(io_err)?;
+        self.disk.commits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn data_bytes(&self) -> io::Result<(SnapshotMetaOf<TypeConfig>, Vec<u8>)> {

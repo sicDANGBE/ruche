@@ -19,4 +19,4 @@ depuis = ["0.2"]
 niveaux = "1..1"
 messages = "1..1"
 avec = ["0.3"]
-depuis = ["0.3"]
+depuis = ["0.2", "0.3"]

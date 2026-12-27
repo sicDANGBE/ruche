@@ -198,6 +198,9 @@ pub struct Store {
     data: Snapshot,
     /// Derniers contrôles, du plus ancien au plus récent.
     empreintes: VecDeque<(u64, [u8; 32])>,
+    /// Arrêts et relances décidés ici, que les autres machines ignorent encore :
+    /// voir [`Store::arrets_ici`].
+    ici: BTreeMap<String, String>,
     bus: Bus,
 }
 
@@ -255,6 +258,7 @@ impl Store {
         Store {
             data: Snapshot::default(),
             empreintes: VecDeque::new(),
+            ici: BTreeMap::new(),
             bus,
         }
     }
@@ -286,7 +290,7 @@ impl Store {
         r
     }
 
-    fn appliquer(&mut self, cmd: Command) -> Applied {
+    pub(crate) fn appliquer(&mut self, cmd: Command) -> Applied {
         match cmd {
             Command::Signee { .. } => Applied::Refusee(Refus::Signature),
             Command::Put(o) => {
@@ -421,8 +425,19 @@ impl Store {
 
     /// Qui a arrêté ce service ; `None` s'il doit tourner.
     pub fn stopped(&self, ns: &NamespacePath, service: &Name) -> Option<&str> {
-        let by = self.blob(&stopped_blob(ns, service))?;
+        let cle = stopped_blob(ns, service);
+        if let Some(by) = self.ici.get(&cle) {
+            return (!by.is_empty()).then_some(by);
+        }
+        let by = self.blob(&cle)?;
         (!by.is_empty()).then(|| std::str::from_utf8(by).unwrap_or("?"))
+    }
+
+    /// Remplace les arrêts et relances propres à cette machine : la clé et la
+    /// valeur de [`Command::stop`] ou [`Command::start`]. Ils passent devant
+    /// ceux du cluster, sans entrer dans l'état copié.
+    pub fn arrets_ici(&mut self, arrets: BTreeMap<String, String>) {
+        self.ici = arrets;
     }
 
     /// Clés des données opaques commençant par `prefix`.

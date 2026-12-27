@@ -8,11 +8,11 @@ use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::Kind;
-use ruche_state::StateError;
+use ruche_state::{Command, StateError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json};
+use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json, shares};
 
 /// Refus d'une opération sur le cluster.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -117,6 +117,24 @@ pub struct Exclusion {
     pub prevenue: bool,
 }
 
+/// Cette machine n'a pas de maître : ses services continuent, le reste attend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Sauvegarde {
+    /// Depuis combien de secondes.
+    pub depuis: u64,
+    /// Machines qu'elle ne joint pas.
+    pub absentes: Vec<String>,
+}
+
+/// Cluster refait à partir d'une seule machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Sauvetage {
+    /// Machines qui n'en font plus partie.
+    pub retirees: Vec<String>,
+    /// Services laissés à l'arrêt : leurs données sont restées ailleurs.
+    pub arretes: Vec<String>,
+}
+
 /// Une machine, vue d'ici.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoeudVu {
@@ -175,6 +193,13 @@ pub trait Noeuds: Send + Sync {
     fn role(&self, nom: String, temoin: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Machines, dans l'ordre de reprise ; vide si celle-ci est seule.
     fn lister(&self) -> Vec<NoeudVu>;
+    /// Mode sauvegarde ; `None` : tout va bien, ou cette machine est seule.
+    fn sauvegarde(&self) -> Option<Sauvegarde>;
+    /// En sauvegarde : retient ici un ordre de [`Command::stop`] ou
+    /// [`Command::start`], à donner aux autres à leur retour.
+    fn retenir(&self, ordre: &Command) -> Result<(), String>;
+    /// Refait le cluster à partir de cette seule machine.
+    fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>>;
 }
 
 /// Serveur sans cluster (tests).
@@ -211,6 +236,15 @@ impl Noeuds for SansNoeuds {
     }
     fn lister(&self) -> Vec<NoeudVu> {
         Vec::new()
+    }
+    fn sauvegarde(&self) -> Option<Sauvegarde> {
+        None
+    }
+    fn retenir(&self, _: &Command) -> Result<(), String> {
+        Err(absent().to_string())
+    }
+    fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
+        Box::pin(async { Err(absent()) })
     }
 }
 
@@ -399,6 +433,33 @@ pub(crate) async fn cancel(ctx: &ApiContext, id: &Identity) -> Response<Body> {
     }
     mener(ctx, id, ACTION, "plateforme".into(), |n| async move {
         n.annuler().await
+    })
+    .await
+}
+
+/// `POST /v1/noeuds/sauver` : 2 parts de la clé maître, une par ligne. Une
+/// machine volée ne peut donc pas le faire seule.
+pub(crate) async fn rescue(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-sauver";
+    let parts = match shares(ctx, id, ACTION, req).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(e) = ctx.sealer.unlock(&parts) {
+        note(ctx, id, ACTION, "plateforme", Outcome::Refus).await;
+        return coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "R1401",
+            e,
+            Some("rien n'a changé ; donnez 2 parts différentes, une par ligne"),
+        );
+    }
+    mener(ctx, id, ACTION, "plateforme".into(), |n| async move {
+        n.sauver().await
     })
     .await
 }

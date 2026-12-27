@@ -63,7 +63,8 @@ impl Matrice {
         ICI.get_or_init(|| Matrice::lire(SOURCE).expect("compatibilite.toml"))
     }
 
-    fn lire(source: &str) -> Result<Self, String> {
+    /// Lit un `compatibilite.toml`.
+    pub fn lire(source: &str) -> Result<Self, String> {
         let doc: DocumentMut = source.parse().map_err(|e| format!("{e}"))?;
         let versions = doc.get("versions").and_then(|v| v.as_table_like());
         let mut out = BTreeMap::new();

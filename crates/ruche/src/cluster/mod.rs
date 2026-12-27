@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    Arrivee, Bilan, CarteVue, Exclusion, Inscriptions, NoeudError, NoeudVu, Noeuds, Trail,
+    Arrivee, Bilan, CarteVue, Exclusion, Inscriptions, NoeudError, NoeudVu, Noeuds, Sauvegarde,
+    Sauvetage, Trail,
 };
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_config::Kind;
@@ -45,6 +46,8 @@ const PLACE: u8 = 4;
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
 const RETARD: u64 = 64;
+/// Arrêts et relances décidés en sauvegarde, en JSON dans l'état local.
+const ARRETS: &str = "arrets";
 /// Attente d'un appel ordinaire.
 const APPEL: Duration = Duration::from_secs(10);
 /// Adresses données à la main pour cette machine, en JSON dans l'état local.
@@ -124,6 +127,10 @@ pub struct Cluster {
     maitre_vu: Mutex<Option<u64>>,
     /// Chez le maître : machines dont la copie manque ou ne va pas, et pourquoi.
     soucis: Mutex<BTreeMap<u64, String>>,
+    /// Depuis quand cette machine n'a plus de maître.
+    sans_maitre: Mutex<Option<Instant>>,
+    /// Arrêts et relances décidés en sauvegarde, sous leur forme dans l'état.
+    retenus: Mutex<BTreeMap<String, String>>,
     /// Dernière reprise de main sur des machines plus à jour.
     reprise: Mutex<Option<Instant>>,
     /// Une modification du registre à la fois.
@@ -180,6 +187,10 @@ impl Cluster {
         audit: Arc<dyn Trail>,
     ) -> Result<Arc<Self>, String> {
         let registre = au_demarrage(&state, &local).map_err(|e| e.to_string())?;
+        let retenus = local.lire(ARRETS).map_err(|e| e.to_string())?;
+        let retenus = retenus.and_then(|b| serde_json::from_slice(&b).ok());
+        let retenus: BTreeMap<String, String> = retenus.unwrap_or_default();
+        state.arrets_ici(retenus.clone());
         let c = Arc::new_cyclic(|moi| Cluster {
             data,
             ecoute,
@@ -194,6 +205,8 @@ impl Cluster {
             soucis: Mutex::default(),
             voix: Arc::default(),
             maitre_vu: Mutex::default(),
+            sans_maitre: Mutex::default(),
+            retenus: Mutex::new(retenus),
             reprise: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
             demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
@@ -1297,7 +1310,9 @@ impl Cluster {
         *verrou(&self.maitre_vu) = chef;
         if chef.is_some() {
             m.sans_chef = maintenant;
+            self.rendre_arrets().await?;
         }
+        *verrou(&self.sans_maitre) = chef.is_none().then_some(m.sans_chef);
         if m.chef != chef {
             if let Some(nom) = chef.and_then(|c| r.numero(c)).map(|n| &n.nom) {
                 ruche_journal::info!("maître du cluster : {nom}");
@@ -1337,6 +1352,145 @@ impl Cluster {
             None => Ok(()),
         }
         .map_err(|e| e.to_string())
+    }
+
+    /// Sans maître depuis assez longtemps pour que ce ne soit pas une élection.
+    fn sauvegarde(&self) -> Option<Sauvegarde> {
+        let depuis = verrou(&self.sans_maitre).as_ref()?.elapsed();
+        let r = self.registre.lire().filter(|_| self.copie())?;
+        if depuis < self.delais.isolement {
+            return None;
+        }
+        let (moi, reliees) = (self.numero(&r), self.reliees());
+        let absentes = r
+            .ordre
+            .iter()
+            .filter(|i| Some(**i) != moi && !reliees.contains(i));
+        Some(Sauvegarde {
+            depuis: depuis.as_secs(),
+            absentes: absentes
+                .filter_map(|i| Some(r.numero(*i)?.nom.to_string()))
+                .collect(),
+        })
+    }
+
+    fn garder_arrets(&self, m: &BTreeMap<String, String>) -> Result<(), String> {
+        let texte = serde_json::to_vec(m).map_err(|e| e.to_string())?;
+        self.local
+            .ecrire(ARRETS, &texte)
+            .map_err(|e| e.to_string())?;
+        self.state.arrets_ici(m.clone());
+        Ok(())
+    }
+
+    fn retenir(&self, ordre: &Command) -> Result<(), String> {
+        let Command::PutBlob { key, value } = ordre else {
+            return Err("seuls un arrêt ou une relance se retiennent".into());
+        };
+        let par = String::from_utf8(value.clone()).map_err(|e| e.to_string())?;
+        let mut retenus = verrou(&self.retenus);
+        let mut neufs = retenus.clone();
+        neufs.insert(key.clone(), par);
+        self.garder_arrets(&neufs)?;
+        *retenus = neufs;
+        Ok(())
+    }
+
+    /// Le maître est revenu : lui donne les arrêts décidés sans lui.
+    async fn rendre_arrets(&self) -> Result<(), String> {
+        let retenus = verrou(&self.retenus).clone();
+        for (key, par) in retenus {
+            let ordre = Command::PutBlob {
+                key: key.clone(),
+                value: par.clone().into(),
+            };
+            if let Err(e) = self.state.write(ordre).await {
+                ruche_journal::detail!("arrêt décidé en sauvegarde, à renvoyer : {e}");
+                return Ok(());
+            }
+            let mut retenus = verrou(&self.retenus);
+            // Changé entre-temps : le tour suivant donnera le dernier.
+            if retenus.get(&key) == Some(&par) {
+                let mut reste = retenus.clone();
+                reste.remove(&key);
+                self.garder_arrets(&reste)?;
+                *retenus = reste;
+            }
+        }
+        Ok(())
+    }
+
+    /// Repart de cette seule machine. Les autres sortent du registre : leur
+    /// clé n'ouvre plus rien ici, donc leur journal ne peut pas revenir.
+    async fn sauver(&self) -> Result<Sauvetage, NoeudError> {
+        let _tour = self.tour.lock().await;
+        let _voix = self.voix.lock().await;
+        let Some(mut r) = self.registre.lire().filter(|_| self.sauvegarde().is_some()) else {
+            return Err(NoeudError::new(
+                "R1525",
+                "rien à sauver : cette machine est seule, ou le cluster a un maître",
+                "`ruche node` montre les machines",
+            ));
+        };
+        let moi = self.numero(&r).and_then(|id| r.numero(id)).cloned();
+        let moi = moi.filter(|m| m.role == Role::Confiance).ok_or_else(|| {
+            NoeudError::new(
+                "R1522",
+                "cette machine est témoin : elle ne peut pas refaire le cluster",
+                "lancez la commande sur une machine de confiance",
+            )
+        })?;
+        let sorties: Vec<Machine> = r
+            .machines
+            .iter()
+            .filter(|m| m.id != moi.id)
+            .cloned()
+            .collect();
+        for m in &sorties {
+            self.tracer("node-evict", m).await.map_err(interne)?;
+            r.retirer(m.id);
+        }
+        let ailleurs = r.fondateur != moi.id;
+        r.fondateur = moi.id;
+        r.avancer();
+        let mut cmds = Vec::new();
+        let mut arretes = Vec::new();
+        for (key, par) in verrou(&self.retenus).clone() {
+            cmds.push(Command::PutBlob {
+                key,
+                value: par.into(),
+            });
+        }
+        if ailleurs {
+            // Sans leurs données, une base repartirait vide.
+            let etat = self.state.read();
+            for v in etat.list(Kind::Service, None) {
+                if let ruche_config::Object::Service(s) = &v.value
+                    && !s.volumes.is_empty()
+                {
+                    cmds.push(Command::stop(&s.namespace, &s.name, "node sauver"));
+                    arretes.push(format!("{}/{}", s.namespace, s.name));
+                }
+            }
+        }
+        // Avant tout : une machine qui revient à cet instant ne rend plus son
+        // journal.
+        self.registre.poser(Some(r.clone()));
+        self.arreter();
+        let fait = self.state.repartir(&r, cmds).await.map_err(interne);
+        if fait.is_ok() {
+            verrou(&self.retenus).clear();
+            self.garder_arrets(&BTreeMap::new()).map_err(interne)?;
+            self.installer(r).map_err(interne)?;
+        } else {
+            self.registre.poser(Registre::lire(&self.state.read()));
+        }
+        self.demarrer().map_err(interne)?;
+        fait?;
+        Ok(Sauvetage {
+            retirees: sorties.iter().map(|m| m.nom.to_string()).collect(),
+            arretes,
+        })
     }
 
     fn reliees(&self) -> BTreeSet<u64> {
@@ -1770,6 +1924,15 @@ impl Noeuds for Cluster {
     }
     fn lister(&self) -> Vec<NoeudVu> {
         self.vues()
+    }
+    fn sauvegarde(&self) -> Option<Sauvegarde> {
+        self.sauvegarde()
+    }
+    fn retenir(&self, ordre: &Command) -> Result<(), String> {
+        self.retenir(ordre)
+    }
+    fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
+        Box::pin(self.sauver())
     }
 }
 

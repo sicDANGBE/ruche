@@ -667,3 +667,57 @@ async fn fingerprints_are_taken_at_the_same_point() {
     assert_ne!(vues(1)[0].1, vues(1)[1].1);
     assert_eq!((vues(2), vues(3)), (vues(1), vues(1)));
 }
+
+/// Deux machines perdues pour de bon : la troisième repart de sa copie, avec
+/// tout ce qu'elle a reçu, et reste seule votante après un redémarrage.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_machine_starts_again_from_its_copy() {
+    let b = Banc::signees().await;
+    b.ecrire(1, "derniere", "v").await;
+    b.copie("derniere", &[2]).await;
+    b.eteindre(1).await;
+    b.eteindre(3).await;
+    let e = b.n(2).write(blob("perdue", "v")).await;
+    assert!(e.is_err());
+    let mut r = Registre::lire(&b.n(2).read()).unwrap();
+    r.retirer(1);
+    r.retirer(3);
+    r.fondateur = 2;
+    r.avancer();
+    b.n(2).repartir(&r, vec![blob("avec", "v")]).await.unwrap();
+    b.ecrire(2, "neuve", "v").await;
+    b.eteindre(2).await;
+    b.allumer(2).await;
+    b.n(2).signer_avec(b.identite(2));
+    b.ecrire(2, "encore", "v").await;
+    for k in ["avant", "signee", "derniere", "avec", "neuve", "encore"] {
+        assert_eq!(b.lit(2, k).as_deref().map(str::len), Some(1), "{k}");
+    }
+    let v = b.vue(2);
+    assert_eq!((v.chef, v.votants), (Some(2), ids([2])));
+    assert_eq!(Registre::lire(&b.n(2).read()), Some(r));
+    // Une machine neuve peut le rejoindre.
+    b.arriver(4).await;
+    b.n(2).membres(&ids([2]), &ids([4])).await.unwrap();
+    b.copie("encore", &[4]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_stop_stays_out_of_the_copied_state() {
+    let b = Banc::trois(ids([])).await;
+    let (ns, web) = ("a/x".parse().unwrap(), "web".parse().unwrap());
+    let arret = |c| match c {
+        Command::PutBlob { key, value } => (key, String::from_utf8(value).unwrap()),
+        _ => unreachable!(),
+    };
+    let empreinte = b.n(2).read().empreinte();
+    b.n(2)
+        .arrets_ici(BTreeMap::from([arret(Command::stop(&ns, &web, "alice"))]));
+    assert_eq!(b.n(2).read().stopped(&ns, &web), Some("alice"));
+    assert_eq!(b.n(2).read().empreinte(), empreinte);
+    b.n(1).write(Command::stop(&ns, &web, "bob")).await.unwrap();
+    b.n(2)
+        .arrets_ici(BTreeMap::from([arret(Command::start(&ns, &web))]));
+    assert_eq!(b.n(2).read().stopped(&ns, &web), None);
+    assert_eq!(b.n(1).read().stopped(&ns, &web), Some("bob"));
+}

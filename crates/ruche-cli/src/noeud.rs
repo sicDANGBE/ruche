@@ -1,5 +1,6 @@
 //! `ruche node` et `ruche join` : machines du cluster.
 
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -7,7 +8,9 @@ use ruche_api::ApiClient;
 use serde_json::{Value, json};
 
 use crate::debug::printable;
-use crate::mfa::call;
+use crate::fail;
+use crate::master::{give_up, line, read_shares, send};
+use crate::mfa::{call, refused};
 
 fn texte(v: &Value) -> String {
     printable(v.as_str().unwrap_or("?")).to_string()
@@ -266,6 +269,83 @@ pub(crate) async fn role(api: &ApiClient, nom: &str, temoin: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
+    }
+}
+
+/// « en sauvegarde depuis 12 min : ne joint ni pc ni ionos ».
+pub(crate) fn sauvegarde(v: &Value) -> Option<String> {
+    let depuis = duree(v["depuis"].as_u64()?);
+    let absentes = noms(&v["absentes"]);
+    let qui = match &absentes[..] {
+        [] => "aucun maître".to_owned(),
+        [une] => format!("ne joint pas {une}"),
+        toutes => format!("ne joint ni {}", toutes.join(" ni ")),
+    };
+    Some(format!("en sauvegarde depuis {depuis} : {qui}"))
+}
+
+/// Refait le cluster à partir de cette machine, après avoir dit ce que cela
+/// coûte.
+pub(crate) async fn rescue(api: &ApiClient) -> ExitCode {
+    let vues = match call(api, "GET", "/v1/noeuds", Value::Null).await {
+        Ok(v) => v,
+        Err((_, code)) => return code,
+    };
+    let etat = match call(api, "GET", "/v1/status", Value::Null).await {
+        Ok(v) => v,
+        Err((_, code)) => return code,
+    };
+    let machines = vues["noeuds"].as_array().cloned().unwrap_or_default();
+    let ici = machines.iter().find(|n| n["ici"] == true);
+    let (Some(ici), Some(quoi)) = (ici, sauvegarde(&etat["sauvegarde"])) else {
+        eprintln!(
+            "error[R1525]: rien à sauver : cette machine est seule, ou le cluster a un maître"
+        );
+        eprintln!("   = aide : `ruche node` montre les machines");
+        return ExitCode::FAILURE;
+    };
+    let nom = texte(&ici["nom"]);
+    let autres = machines.iter().filter(|n| n["ici"] != true);
+    let autres: Vec<String> = autres.map(|n| texte(&n["nom"])).collect();
+    eprintln!("Cette machine est {quoi}.\n");
+    eprintln!("{nom} va refaire le cluster toute seule, à partir de sa copie :");
+    eprintln!("  - ce que les autres auraient changé depuis est perdu ;");
+    eprintln!(
+        "  - {} n'en font plus partie. À n'utiliser que si elles sont perdues",
+        autres.join(", ")
+    );
+    eprintln!("    pour de bon : rallumées ensemble, elles continueraient l'ancien cluster.\n");
+    if std::io::stdin().is_terminal() {
+        eprint!("Pour continuer, tapez le nom de cette machine ({nom}) : ");
+    }
+    if line().await.as_deref() != Some(nom.as_str()) {
+        eprintln!("Rien n'a changé.");
+        return ExitCode::FAILURE;
+    }
+    let what = "Collez 2 parts de la clé maître, une par ligne";
+    let Some(parts) = read_shares(what, true).await else {
+        give_up("Rien n'a changé.");
+    };
+    match send(api, "/v1/noeuds/sauver", &parts).await {
+        Ok((200, v)) => {
+            println!("✓ {nom} est maître d'un cluster neuf, avec tous vos réglages");
+            let arretes = noms(&v["arretes"]);
+            if !arretes.is_empty() {
+                println!("  Laissés à l'arrêt, car leurs données étaient sur une autre machine :");
+                for s in arretes {
+                    println!("    {s}");
+                }
+                println!(
+                    "  Rétablissez leurs données, puis `ruche start <service> -n <namespace>`"
+                );
+            }
+            println!(
+                "  Pour chaque machine retrouvée : `ruche node evict <son nom>` sur elle, puis `ruche node add` ici"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok((_, v)) => refused(&v),
+        Err(e) => fail(e),
     }
 }
 

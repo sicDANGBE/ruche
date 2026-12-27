@@ -582,6 +582,27 @@ impl StateNode {
         self.rouvrir(1, fait).await.map(|()| true)
     }
 
+    /// Repart de cette copie avec cette machine pour seul votant, quand la
+    /// majorité est perdue pour de bon. `r`, le registre du nouveau cluster, et
+    /// `cmds` y sont écrits d'un même geste.
+    ///
+    /// Les anciennes machines ne doivent plus pouvoir joindre celle-ci : elles
+    /// lui rendraient leur journal.
+    pub async fn repartir(&self, r: &Registre, cmds: Vec<Command>) -> Result<(), StateError> {
+        let _seul = self.bascule.write().await;
+        let place = self.moteur()?.place;
+        drop(self.arreter().await?);
+        let fait = {
+            let disk = ouvrir_disque(&self.dossier)?;
+            // À part : l'état en mémoire reste visible pendant ce temps.
+            let sm = charger(disk, Arc::new(RwLock::new(Store::new(Bus::new(1)))))?;
+            let cmds = std::iter::once(r.ecriture()).chain(cmds).collect();
+            sm.repartir(place.id, cmds)
+                .map_err(|e| storage(&self.dossier, e))
+        };
+        self.rouvrir(place.id, fait).await
+    }
+
     /// Redémarre sur le dossier en place, même si le remplacer a échoué.
     async fn rouvrir(&self, id: u64, fait: Result<(), StateError>) -> Result<(), StateError> {
         if fait.is_err() {
@@ -601,6 +622,12 @@ impl StateNode {
     /// copie n'avance plus.
     pub fn incompris(&self) -> bool {
         self.incompris.load(Ordering::Relaxed)
+    }
+
+    /// Voir [`Store::arrets_ici`].
+    pub fn arrets_ici(&self, arrets: BTreeMap<String, String>) {
+        let s = self.store.write();
+        s.unwrap_or_else(PoisonError::into_inner).arrets_ici(arrets);
     }
 
     /// Répond au message d'une autre machine, transporté par [`Pairs`].
