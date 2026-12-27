@@ -101,6 +101,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Corrigé
 
+- Sur une Debian 13 neuve, Ruche ne démarrait pas tant que personne n'avait ouvert de session
+  (`délégation des contrôleurs`).
 - Si les vidages mémoire étaient activés, un plantage de Ruche écrivait la clé maître sur
   le disque.
 - Les `porte` de type `tls` (30010 à 30299) sont joignables de l'extérieur : le pare-feu de

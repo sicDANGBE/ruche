@@ -71,16 +71,24 @@ impl Runtime {
 
     /// Crée le cgroup parent et y délègue cpu, memory et pids.
     pub fn prepare_cgroups(&self) -> Result<(), RuntimeError> {
-        let cg = Cgroup::new(self.cgroup_root.clone());
-        cg.create()?;
-        fs::write(
-            self.cgroup_root.join("cgroup.subtree_control"),
-            "+cpu +memory +pids",
-        )
-        .map_err(|e| RuntimeError::Cgroup {
-            path: self.cgroup_root.clone(),
-            message: format!("délégation des contrôleurs : {e}"),
-        })
+        let root = &self.cgroup_root;
+        Cgroup::new(root.clone()).create()?;
+        let deleguer = |dir: &Path| {
+            let file = dir.join("cgroup.subtree_control");
+            fs::write(file, "+cpu +memory +pids").map_err(|e| RuntimeError::Cgroup {
+                path: dir.to_owned(),
+                message: format!("délégation des contrôleurs : {e}"),
+            })
+        };
+        // Sur Debian 13, systemd n'active `cpu` qu'à la première session ouverte.
+        let actifs = fs::read_to_string(root.join("cgroup.controllers")).unwrap_or_default();
+        let manque = ["cpu", "memory", "pids"]
+            .iter()
+            .any(|c| !actifs.split_whitespace().any(|a| a == *c));
+        if let (true, Some(parent)) = (manque, root.parent()) {
+            deleguer(parent)?;
+        }
+        deleguer(root)
     }
 
     pub(crate) fn instance_dir(&self, id: &str) -> PathBuf {
@@ -522,4 +530,31 @@ fn read_exit(dir: &Path) -> Option<i32> {
         .trim()
         .parse()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Debian 13 au démarrage : `cpu` n'est pas encore actif à la racine.
+    #[test]
+    fn a_missing_controller_is_enabled_in_the_parent_first() {
+        let d = tempfile::tempdir().unwrap();
+        let racine = d.path().join("cgroup");
+        let ruche = racine.join("ruche");
+        fs::create_dir_all(&ruche).unwrap();
+        let rt = Runtime::new(d.path().join("etat"), &ruche, "/bin/true").unwrap();
+        let parent = racine.join("cgroup.subtree_control");
+
+        fs::write(ruche.join("cgroup.controllers"), "cpu memory pids").unwrap();
+        rt.prepare_cgroups().unwrap();
+        assert!(
+            !parent.exists(),
+            "rien à activer : le parent reste tel quel"
+        );
+
+        fs::write(ruche.join("cgroup.controllers"), "memory pids").unwrap();
+        rt.prepare_cgroups().unwrap();
+        assert_eq!(fs::read_to_string(parent).unwrap(), "+cpu +memory +pids");
+    }
 }
