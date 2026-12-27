@@ -1,6 +1,7 @@
 //! `ruche mfa` : second facteur.
 
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Write};
+use std::os::fd::{AsFd, OwnedFd};
 use std::process::ExitCode;
 
 use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
@@ -11,7 +12,7 @@ use crate::debug::printable;
 use crate::{MfaAction, fail};
 
 /// Rétablit le terminal, même après une erreur.
-pub(crate) struct Echo(Option<Termios>);
+pub(crate) struct Echo(Option<(OwnedFd, Termios)>);
 
 impl Echo {
     pub(crate) fn off() -> Self {
@@ -19,21 +20,28 @@ impl Echo {
         if !stdin.is_terminal() {
             return Echo(None);
         }
-        let Ok(before) = tcgetattr(&stdin) else {
+        match stdin.as_fd().try_clone_to_owned() {
+            Ok(fd) => Echo::sur(fd),
+            Err(_) => Echo(None),
+        }
+    }
+
+    fn sur(tty: OwnedFd) -> Self {
+        let Ok(before) = tcgetattr(&tty) else {
             return Echo(None);
         };
         let mut t = before.clone();
         t.local_flags.remove(LocalFlags::ECHO);
         t.local_flags.insert(LocalFlags::ECHONL);
-        let _ = tcsetattr(&stdin, SetArg::TCSAFLUSH, &t);
-        Echo(Some(before))
+        let _ = tcsetattr(&tty, SetArg::TCSAFLUSH, &t);
+        Echo(Some((tty, before)))
     }
 }
 
 impl Drop for Echo {
     fn drop(&mut self) {
-        if let Some(t) = &self.0 {
-            let _ = tcsetattr(std::io::stdin(), SetArg::TCSAFLUSH, t);
+        if let Some((tty, t)) = &self.0 {
+            let _ = tcsetattr(tty, SetArg::TCSAFLUSH, t);
         }
     }
 }
@@ -50,6 +58,32 @@ pub(crate) async fn read_hidden(prompt: &str) -> String {
     });
     tokio::select! {
         r = read => r.unwrap_or_default().trim().to_owned(),
+        _ = tokio::signal::ctrl_c() => {
+            drop(echo);
+            eprintln!();
+            std::process::exit(130);
+        }
+    }
+}
+
+/// Pose une question en cours de commande. L'entrée standard peut porter des
+/// données (`ruche load`) : si ce n'est pas un terminal, la question va au
+/// terminal de la session ; `None` s'il n'y en a pas.
+pub(crate) async fn saisir(prompt: &str) -> Option<String> {
+    if std::io::stdin().is_terminal() {
+        return Some(read_hidden(prompt).await);
+    }
+    let mut o = std::fs::OpenOptions::new();
+    let tty = o.read(true).write(true).open("/dev/tty").ok()?;
+    let echo = Echo::sur(tty.try_clone().ok()?.into());
+    (&tty).write_all(prompt.as_bytes()).ok()?;
+    let read = tokio::task::spawn_blocking(move || {
+        let mut s = String::new();
+        let n = std::io::BufReader::new(tty).read_line(&mut s);
+        n.is_ok_and(|n| n > 0).then(|| s.trim().to_owned())
+    });
+    tokio::select! {
+        r = read => r.ok().flatten(),
         _ = tokio::signal::ctrl_c() => {
             drop(echo);
             eprintln!();
@@ -114,6 +148,12 @@ pub(crate) async fn run(api: &ApiClient, action: &MfaAction) -> ExitCode {
                 .map(|_| println!("✓ second facteur de {personne} oublié"))
         }
         MfaAction::Enroler => enrol(api).await,
+        MfaAction::Code => {
+            let code = read_hidden("Code affiché par l'application : ").await;
+            call(api, "POST", "/v1/acces", json!({ "code": code }))
+                .await
+                .map(|_| println!("✓ code accepté : modifications permises pendant 8 heures"))
+        }
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

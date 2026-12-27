@@ -1,0 +1,550 @@
+//! Administrer à distance : vrai démon, vraie commande `ruche --sur`.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use assert_cmd::cargo::cargo_bin;
+use ruche_lien::{Identite, tls};
+use tokio::io::AsyncReadExt;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+const PHRASE: &str = "quatre mots sans rapport";
+
+/// Sans terminal de session : une question imprévue échoue au lieu d'attendre.
+fn bin() -> Command {
+    let mut c = Command::new("setsid");
+    c.arg("--wait").arg(cargo_bin("ruche"));
+    c
+}
+
+fn port_libre() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn sortie(o: Output) -> String {
+    assert!(o.status.success(), "{}", err(&o));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+fn refuse(o: &Output, code: &str) {
+    assert!(!o.status.success());
+    assert!(err(o).contains(&format!("error[{code}]")), "{}", err(o));
+}
+
+fn jusqua(quoi: &str, mut f: impl FnMut() -> bool) {
+    let debut = Instant::now();
+    while !f() {
+        assert!(debut.elapsed() < Duration::from_secs(20), "jamais : {quoi}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn contient(foin: &[u8], aiguille: &str) -> bool {
+    foin.windows(aiguille.len())
+        .any(|w| w == aiguille.as_bytes())
+}
+
+/// Lance avec cette entrée standard.
+fn avec(mut c: Command, entree: &str) -> Output {
+    c.stdin(Stdio::piped());
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut e = c.spawn().unwrap();
+    e.stdin
+        .take()
+        .unwrap()
+        .write_all(entree.as_bytes())
+        .unwrap();
+    e.wait_with_output().unwrap()
+}
+
+struct Serveur {
+    child: Child,
+    data: PathBuf,
+    admin: u16,
+    parts: Vec<String>,
+}
+
+impl Serveur {
+    fn neuf(d: &Path) -> Serveur {
+        let data = d.join("dsm01");
+        let o = bin().args(["init", "--data"]).arg(&data).output().unwrap();
+        let parts = sortie(o);
+        let parts = parts.lines().filter_map(|l| l.trim().strip_prefix("part "));
+        let parts = parts.map(|l| l[4..].to_owned()).collect();
+        let (child, admin) = Self::lancer(&data);
+        let s = Serveur {
+            child,
+            data,
+            admin,
+            parts,
+        };
+        s.pret();
+        sortie(avec(s.ici(&["unlock"]), &s.deux_parts()));
+        s
+    }
+
+    fn lancer(data: &Path) -> (Child, u16) {
+        let _ = std::fs::remove_file(data.join("api.sock"));
+        let admin = port_libre();
+        let journal = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(data.with_extension("log"));
+        let child = Command::new(cargo_bin("ruche"))
+            .arg("--socket")
+            .arg(data.join("api.sock"))
+            .args(["server", "--sans-conteneurs", "--https"])
+            .arg(format!("127.0.0.1:{}", port_libre()))
+            .arg("--admin")
+            .arg(format!("127.0.0.1:{admin}"))
+            .arg("--data")
+            .arg(data)
+            .stdout(Stdio::null())
+            .stderr(journal.unwrap())
+            .spawn()
+            .unwrap();
+        (child, admin)
+    }
+
+    fn pret(&self) {
+        jusqua("démarrage", || {
+            self.ici(&["status"]).output().unwrap().status.success()
+        });
+    }
+
+    fn redemarrer(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        (self.child, self.admin) = Self::lancer(&self.data);
+        self.pret();
+    }
+
+    fn deux_parts(&self) -> String {
+        format!("{}\n{}\n", self.parts[0], self.parts[2])
+    }
+
+    fn ici(&self, args: &[&str]) -> Command {
+        let mut c = bin();
+        c.arg("--socket").arg(self.data.join("api.sock")).args(args);
+        c
+    }
+
+    fn appliquer(&self, toml: &str) {
+        let f = self.data.with_extension("toml");
+        std::fs::write(&f, toml).unwrap();
+        let o = self.ici(&["apply", "-f"]).arg(&f).output().unwrap();
+        sortie(o);
+    }
+
+    /// Déclare romeo, administrateur, avec ces clés.
+    fn declarer(&self, cles: &[&str]) {
+        let cles: Vec<String> = cles.iter().map(|c| format!("\"{c}\"")).collect();
+        self.appliquer(&format!(
+            "api = \"ruche/v1\"\nkind = \"personne\"\nname = \"romeo\"\nnamespace = \"plateforme\"\nuid = 4242\ncles = [{}]\n",
+            cles.join(", ")
+        ));
+        self.appliquer("api = \"ruche/v1\"\nkind = \"droit\"\nname = \"romeo\"\nnamespace = \"plateforme\"\npersonne = \"romeo\"\ndroits = [\"admin\"]\n");
+    }
+
+    fn ecoute(&self) -> bool {
+        TcpStream::connect(("127.0.0.1", self.admin)).is_ok()
+    }
+
+    fn carte(&self) -> String {
+        let a = format!("127.0.0.1:{}", self.admin);
+        let o = self.ici(&["node", "carte", "--adresse", &a]);
+        sortie({ o }.output().unwrap()).trim().to_owned()
+    }
+
+    /// Tout ce que la machine a écrit, journal et audit compris.
+    fn ecrits(&self) -> Vec<u8> {
+        let mut out = std::fs::read(self.data.with_extension("log")).unwrap();
+        out.extend(std::fs::read(self.data.join("audit.log")).unwrap());
+        out
+    }
+}
+
+impl Drop for Serveur {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Le poste de romeo.
+struct Poste {
+    maison: PathBuf,
+    cle: String,
+}
+
+impl Poste {
+    fn neuf(d: &Path, nom: &str) -> Poste {
+        use std::os::unix::fs::DirBuilderExt;
+        let maison = d.join(nom);
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true)
+            .mode(0o700)
+            .create(maison.join("run"))
+            .unwrap();
+        let mut p = Poste {
+            maison,
+            cle: String::new(),
+        };
+        p.cle = sortie(avec(p.ruche(&["cle", "creer"]), PHRASE))
+            .trim()
+            .to_owned();
+        sortie(avec(p.ruche(&["cle", "ouvrir"]), PHRASE));
+        p
+    }
+
+    fn ruche(&self, args: &[&str]) -> Command {
+        let mut c = bin();
+        c.env("HOME", &self.maison)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("XDG_RUNTIME_DIR", self.maison.join("run"))
+            .args(args);
+        c
+    }
+
+    fn viser(&self, s: &Serveur, port: u16) {
+        let a = format!("127.0.0.1:{port}");
+        let carte = s.carte();
+        let args = [
+            "cible",
+            "add",
+            "dsm01",
+            &carte,
+            "--adresse",
+            &a,
+            "--remplacer",
+        ];
+        sortie(self.ruche(&args).output().unwrap());
+    }
+
+    fn sur(&self, args: &[&str]) -> Command {
+        let mut c = self.ruche(&["--sur", "dsm01"]);
+        c.args(args);
+        c
+    }
+
+    fn essai(&self, args: &[&str]) -> Output {
+        self.sur(args).output().unwrap()
+    }
+}
+
+/// Machine et poste déjà reliés.
+fn duo(d: &Path) -> (Serveur, Poste) {
+    let (s, p) = (Serveur::neuf(d), Poste::neuf(d, "pc"));
+    s.declarer(&[&p.cle]);
+    jusqua("port ouvert", || s.ecoute());
+    p.viser(&s, s.admin);
+    (s, p)
+}
+
+fn code(secret: &str, decalage: u64) -> String {
+    let k = data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .unwrap();
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    format!("{:06}\n", ruche_debug::totp::totp(&k, t + decalage))
+}
+
+#[test]
+fn a_whole_life_without_ssh() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Serveur::neuf(d.path());
+    let p = Poste::neuf(d.path(), "pc");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!s.ecoute(), "aucune clé déclarée : aucun port");
+    p.viser(&s, s.admin);
+    refuse(&p.essai(&["status"]), "R1621");
+    s.declarer(&[&p.cle]);
+    jusqua("port ouvert", || s.ecoute());
+
+    // Lire : la clé suffit. Modifier : non.
+    sortie(p.essai(&["status"]));
+    let ns = d.path().join("ns.toml");
+    std::fs::write(
+        &ns,
+        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\n",
+    )
+    .unwrap();
+    let ns = ns.to_str().unwrap();
+    refuse(&p.essai(&["mfa", "inviter", "romeo"]), "R1600");
+    let o = p.essai(&["apply", "-f", ns]);
+    assert!(
+        !o.status.success() && err(&o).contains("code du téléphone"),
+        "{}",
+        err(&o)
+    );
+
+    // Téléphone : invitation donnée sur place, enregistrement à distance.
+    let o = s.ici(&["mfa", "inviter", "romeo"]).output().unwrap();
+    let invitation = sortie(o);
+    let mut e = p.sur(&["mfa", "enroler"]);
+    let mut e = e
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut entree = e.stdin.take().unwrap();
+    writeln!(entree, "{}", invitation.trim()).unwrap();
+    let mut lignes = BufReader::new(e.stdout.take().unwrap()).lines();
+    let secret = lignes
+        .by_ref()
+        .find_map(|l| Some(l.unwrap().split_once("secret  : ")?.1.to_owned()))
+        .unwrap();
+    entree.write_all(code(&secret, 0).as_bytes()).unwrap();
+    drop(entree);
+    assert!(e.wait().unwrap().success());
+    let suivant = code(&secret, 30);
+    sortie(avec(p.sur(&["mfa", "code"]), &suivant));
+    sortie(p.essai(&["apply", "-f", ns]));
+    refuse(&avec(p.sur(&["mfa", "code"]), &suivant), "R1113");
+
+    // La machine redémarre : verrouillée, puis rouverte d'ici.
+    s.redemarrer();
+    jusqua("port ouvert", || s.ecoute());
+    p.viser(&s, s.admin);
+    sortie(p.essai(&["status"]));
+    refuse(&p.essai(&["get", "namespace"]), "R1601");
+    let mauvaises = format!("{}\n{}\n", s.parts[0], s.parts[0]);
+    assert!(!avec(p.sur(&["unlock"]), &mauvaises).status.success());
+    sortie(avec(p.sur(&["unlock"]), &s.deux_parts()));
+    assert!(sortie(p.essai(&["get", "namespace"])).contains("maison"));
+    // Le code d'avant le redémarrage ne vaut plus.
+    let o = p.essai(&["apply", "-f", ns]);
+    assert!(!o.status.success(), "{}", err(&o));
+
+    // L'audit dit qui, avec quelle clé et d'où ; aucun secret nulle part.
+    let ecrits = s.ecrits();
+    let cle: ruche_core::CleAdmin = p.cle.parse().unwrap();
+    for x in [&cle.empreinte(), "\"adresse\":\"127.0.0.1\"", "romeo"] {
+        assert!(contient(&ecrits, x), "{x}");
+    }
+    for x in [&s.parts[0], &s.parts[2], &secret, PHRASE, invitation.trim()] {
+        assert!(!contient(&ecrits, x), "{x}");
+    }
+}
+
+#[test]
+fn a_withdrawn_key_is_cut_at_once() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, p) = duo(d.path());
+    let secours = Poste::neuf(d.path(), "secours");
+    secours.viser(&s, s.admin);
+    refuse(&secours.essai(&["status"]), "R1623");
+    s.declarer(&[&p.cle, &secours.cle]);
+    let suivi = |p: &Poste| {
+        let mut c = p.sur(&["logs", "-f"]);
+        c.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let (mut a, mut b) = (suivi(&p), suivi(&secours));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(a.try_wait().unwrap().is_none() && b.try_wait().unwrap().is_none());
+    s.declarer(&[&secours.cle]);
+    let debut = Instant::now();
+    jusqua("suivi coupé", || a.try_wait().unwrap().is_some());
+    assert!(debut.elapsed() < Duration::from_secs(2));
+    refuse(&p.essai(&["status"]), "R1623");
+    sortie(secours.essai(&["status"]));
+    assert!(b.try_wait().unwrap().is_none(), "l'autre clé continue");
+    // Plus aucune clé : plus de port, plus de suivi.
+    s.declarer(&[]);
+    jusqua("port fermé", || !s.ecoute());
+    jusqua("suivi coupé", || b.try_wait().unwrap().is_some());
+}
+
+/// Réponse à des octets qui ne sont pas le protocole de Ruche.
+fn sonder(port: u16, octets: &[u8]) -> Vec<u8> {
+    let mut t = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    t.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+    let _ = t.write_all(octets);
+    let _ = t.shutdown(std::net::Shutdown::Write);
+    let mut b = vec![];
+    let _ = t.read_to_end(&mut b);
+    b
+}
+
+/// Poignée de main, puis premier octet reçu.
+async fn entrer(port: u16, cfg: Arc<rustls::ClientConfig>) -> std::io::Result<u8> {
+    let t = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let mut s = TlsConnector::from(cfg).connect(tls::nom(), t).await?;
+    s.read_u8().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_and_machines_get_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, p) = tokio::task::block_in_place(|| duo(d.path()));
+    for x in [
+        &b"GET /v1/status HTTP/1.1\r\nhost: x\r\n\r\n"[..],
+        b"SSH-2.0-OpenSSH_9.6\r\n",
+        b"\x16\x03\x01\x00\x05hello",
+        b"\x16\x03\x01\xff\xff",
+        b"\0",
+        b"",
+    ] {
+        let r = tokio::task::block_in_place(|| sonder(s.admin, x));
+        assert!(r.is_empty(), "{x:?} : {r:?}");
+    }
+    // Sa propre clé de machine, une clé inconnue : rien, par aucun protocole.
+    let machine = Identite::ouvrir(&s.data).unwrap();
+    let inconnu = Identite::neuve().unwrap();
+    let elle = machine.cle();
+    for moi in [&machine, &inconnu] {
+        for cfg in [tls::client_admin(moi, elle), tls::client(moi, elle)] {
+            assert!(entrer(s.admin, cfg.unwrap()).await.is_err());
+        }
+    }
+    let ecrits = String::from_utf8_lossy(&s.ecrits()).into_owned();
+    let dits = ecrits.matches("administration à distance refusée").count();
+    assert_eq!(dits, 1, "un avertissement par minute au plus\n{ecrits}");
+    tokio::task::block_in_place(|| sortie(p.essai(&["status"])));
+}
+
+/// Relaie vers `port` en gardant une copie de tout.
+fn ecouter_aux_portes(port: u16) -> (u16, Arc<Mutex<Vec<u8>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ici = l.local_addr().unwrap().port();
+    let vu = Arc::new(Mutex::new(vec![]));
+    let garde = vu.clone();
+    std::thread::spawn(move || {
+        for a in l.incoming().flatten() {
+            let b = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for (mut de, mut vers) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
+                let garde = garde.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n @ 1..) = de.read(&mut buf) {
+                        garde.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if vers.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = vers.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+    (ici, vu)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_man_in_the_middle_reads_and_gets_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, p) = tokio::task::block_in_place(|| duo(d.path()));
+    // Passif : il voit passer des octets illisibles.
+    let (port, vu) = ecouter_aux_portes(s.admin);
+    tokio::task::block_in_place(|| {
+        p.viser(&s, port);
+        assert!(sortie(p.essai(&["get", "personne", "--json"])).contains("romeo"));
+    });
+    let vu = vu.lock().unwrap().clone();
+    assert!(vu.len() > 500);
+    for x in ["romeo", "HTTP/1.1", "/v1/", "personne"] {
+        assert!(!contient(&vu, x), "{x}");
+    }
+    // Actif : il se fait passer pour la machine, et accepte n'importe qui.
+    #[derive(Debug)]
+    struct Tous;
+    impl tls::Personnes for Tous {
+        fn admise(&self, _: &ruche_core::CleAdmin) -> bool {
+            true
+        }
+    }
+    let faux = Identite::neuve().unwrap();
+    let tls = TlsAcceptor::from(tls::serveur_admin(&faux, Arc::new(Tous)).unwrap());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let faux = tokio::spawn(async move {
+        let (t, _) = l.accept().await.unwrap();
+        tls.accept(t).await.is_ok()
+    });
+    let o = tokio::task::block_in_place(|| {
+        p.viser(&s, port);
+        p.essai(&["status"])
+    });
+    refuse(&o, "R1622");
+    assert!(!faux.await.unwrap(), "la personne ne s'est pas présentée");
+}
+
+#[test]
+fn the_key_stays_closed_without_its_passphrase() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, p) = duo(d.path());
+    let o = avec(p.ruche(&["cle", "creer"]), PHRASE);
+    refuse(&o, "R1611");
+    assert_eq!(sortie(p.ruche(&["cle"]).output().unwrap()).trim(), p.cle);
+    sortie(p.ruche(&["cle", "fermer"]).output().unwrap());
+    refuse(&p.essai(&["status"]), "R1612");
+    refuse(
+        &avec(p.ruche(&["cle", "ouvrir"]), "autre phrase longue"),
+        "R1612",
+    );
+    refuse(&p.essai(&["status"]), "R1612");
+    sortie(avec(p.ruche(&["cle", "ouvrir"]), PHRASE));
+    sortie(p.essai(&["status"]));
+    // Dossier de session ouvert à d'autres : la clé n'y est pas lue.
+    let run = p.maison.join("run/ruche");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o750)).unwrap();
+    refuse(&p.essai(&["status"]), "R1612");
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Ce qui n'agit que sur place le dit, au lieu d'agir ici.
+    let data = d.path().join("rien");
+    let data = data.to_str().unwrap();
+    for c in [
+        &["init", "--data", data][..],
+        &["check"],
+        &["uninstall"],
+        &["cle"],
+    ] {
+        refuse(&p.essai(c), "R1624");
+    }
+    assert!(!Path::new(data).exists());
+    let o = p.ruche(&["--sur", "inconnue", "status"]).output().unwrap();
+    refuse(&o, "R1620");
+    // Une autre carte sous le même nom : jamais en silence.
+    let autre = ruche_lien::Carte {
+        cle: Identite::neuve().unwrap().cle(),
+        adresses: vec!["192.168.1.4:443".into()],
+    };
+    let autre = autre.texte().unwrap();
+    refuse(
+        &p.ruche(&["cible", "add", "dsm01", &autre])
+            .output()
+            .unwrap(),
+        "R1620",
+    );
+    sortie(
+        p.ruche(&["cible", "add", "autre", &autre])
+            .output()
+            .unwrap(),
+    );
+    let l = sortie(p.ruche(&["cible"]).output().unwrap());
+    assert!(
+        l.contains("192.168.1.4:30000") && l.contains("dsm01"),
+        "{l}"
+    );
+    sortie(p.ruche(&["cible", "retirer", "autre"]).output().unwrap());
+    // Démon arrêté : pas de repli sur le journal de cette machine-ci.
+    drop(s);
+    refuse(&p.essai(&["logs"]), "R1621");
+}

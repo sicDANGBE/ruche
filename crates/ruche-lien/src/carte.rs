@@ -62,14 +62,20 @@ impl Carte {
 
 /// Adresse complète : le port est le 443 s'il manque.
 pub fn completer(adresse: &str) -> Result<String, String> {
+    completer_port(adresse, 443)
+}
+
+/// Adresse complète : le port est `defaut` s'il manque.
+pub fn completer_port(adresse: &str, defaut: u16) -> Result<String, String> {
+    let defaut = defaut.to_string();
     let a = adresse.trim();
     let nue = a.is_empty() || a.contains(['/', ' ', '@']);
     let (hote, port) = match a.rsplit_once(':') {
         // Une IPv6 nue a aussi des deux-points.
         Some((h, p)) if !h.contains(':') || h.ends_with(']') => (h.to_string(), p),
-        Some(_) if a.ends_with(']') => (a.to_string(), "443"),
-        Some(_) => (format!("[{a}]"), "443"),
-        None => (a.to_string(), "443"),
+        Some(_) if a.ends_with(']') => (a.to_string(), defaut.as_str()),
+        Some(_) => (format!("[{a}]"), defaut.as_str()),
+        None => (a.to_string(), defaut.as_str()),
     };
     match port.parse::<u16>() {
         Ok(p) if p > 0 && !nue && !hote.is_empty() => Ok(format!("{hote}:{p}")),
