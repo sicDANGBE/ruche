@@ -441,6 +441,8 @@ impl Store {
 
     /// Remplace tout le contenu par un instantané, et demande aux abonnés de relire.
     pub fn restore(&mut self, snap: Snapshot) {
+        // Elles décrivaient l'état remplacé.
+        self.empreintes.clear();
         self.data = snap;
         self.bus.publish(Event::Resync);
     }

@@ -1007,7 +1007,7 @@ fn a_damaged_copy_is_found_and_made_again() {
     let debut = Instant::now();
     while !connait(&b, "cave") {
         assert!(
-            debut.elapsed() < Duration::from_secs(90),
+            debut.elapsed() < Duration::from_secs(30),
             "copie pas refaite : {:?}",
             a.noeuds()
         );

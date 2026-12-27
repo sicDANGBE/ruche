@@ -128,6 +128,8 @@ pub struct Cluster {
     reprise: Mutex<Option<Instant>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
+    /// Moment du démarrage, en nanosecondes : le distingue des précédents.
+    demarrage: u64,
     moi: Weak<Cluster>,
 }
 
@@ -194,6 +196,8 @@ impl Cluster {
             maitre_vu: Mutex::default(),
             reprise: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
+            demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
+                .map_or(0, |d| d.as_nanos() as u64),
             moi: moi.clone(),
         });
         if registre.is_some() {
@@ -1062,6 +1066,7 @@ impl Cluster {
             }
         }
         let prise = Prise {
+            demarrage: self.demarrage,
             annonce,
             empreintes: self.state.read().empreintes().collect(),
             incompris: self.state.incompris(),
@@ -1232,6 +1237,7 @@ struct Controles {
     dernier: Option<(Instant, u64)>,
     ecriture: Option<tokio::task::JoinHandle<()>>,
     empreintes: BTreeMap<u64, Vec<versions::Empreinte>>,
+    demarrages: BTreeMap<u64, u64>,
     /// Copies à refaire, une fois sorties des membres.
     a_refaire: BTreeSet<u64>,
     refaites: BTreeMap<u64, Instant>,
@@ -1498,8 +1504,9 @@ impl Cluster {
                         m.controles.a_refaire.remove(&id);
                     }
                     m.controles.empreintes.insert(id, p.empreintes);
-                    let revenue = m.placees.insert(id, Instant::now()).is_none();
-                    if refaite || revenue {
+                    m.placees.insert(id, Instant::now());
+                    let avant = m.controles.demarrages.insert(id, p.demarrage);
+                    if refaite || avant != Some(p.demarrage) {
                         // Compare aussitôt sa copie.
                         m.controles.dernier = None;
                     }

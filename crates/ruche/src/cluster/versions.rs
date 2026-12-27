@@ -25,6 +25,8 @@ pub(super) struct Offre {
 /// Réponse de la copie.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Prise {
+    /// Change à chaque démarrage : sa copie est alors à comparer aussitôt.
+    pub demarrage: u64,
     /// Ce qu'elle sait lire.
     pub annonce: Annonce,
     /// Ses derniers contrôles.
