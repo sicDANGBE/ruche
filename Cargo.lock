@@ -2718,6 +2718,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruche-lien"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "data-encoding",
+ "rcgen",
+ "ring",
+ "ruche-core",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "ruche-net"
 version = "0.1.0"
 dependencies = [
