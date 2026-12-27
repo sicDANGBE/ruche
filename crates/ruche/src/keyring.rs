@@ -167,9 +167,20 @@ impl Keyring {
         }
     }
 
+    fn remplacer_depot(&self, neuf: Option<Depot>) {
+        let nom = neuf.as_ref().map(|d| d.nom.clone());
+        let vieux = std::mem::replace(&mut *self.depot(), neuf);
+        if let Some(d) = vieux.filter(|d| Some(&d.nom) != nom.as_ref()) {
+            self.oublier(&d.nom);
+        }
+    }
+
     /// Cherche en réserve la clé qui ouvre cet état, et jette les autres.
     pub fn trouver(&self) -> Trouve {
-        let preuve = self.ns_key(&platform_ns());
+        // Devenue témoin, cette machine ne doit plus rien ouvrir.
+        let preuve = self
+            .ns_key(&platform_ns())
+            .filter(|_| !self.state.est_temoin());
         let mut trouve = Trouve::Rien;
         for (nom, coffre) in self.reserve.coffres() {
             let bon = coffre.lire().filter(|c| {
@@ -237,8 +248,10 @@ impl Keyring {
             });
         }
         // Un second `unlock` pendant un changement ne retire aucune clé.
+        let perdue = self.is_locked();
         let mut masters = self.masters.write().unwrap_or_else(|e| e.into_inner());
-        if masters.is_empty() {
+        if perdue {
+            masters.clear();
             masters.push(master);
         }
         drop(masters);
@@ -266,7 +279,7 @@ impl Keyring {
     /// Clé enveloppée du namespace, et la clé maître qui l'ouvre.
     fn keys(&self, ns: &NamespacePath) -> Option<(MasterKey, WrappedKey)> {
         let masters = self.masters();
-        let wrapped = self.ns_key(ns)?;
+        let wrapped = self.ns_key(ns).filter(|_| !self.state.est_temoin())?;
         let master = masters.iter().find(|m| ruche_secrets::opens(m, &wrapped))?;
         Some((master.clone(), wrapped))
     }
@@ -274,6 +287,10 @@ impl Keyring {
     /// La clé maître en service.
     fn master(&self) -> Option<MasterKey> {
         self.keys(&platform_ns()).map(|(m, _)| m)
+    }
+
+    fn opens(&self, k: &WrappedKey) -> bool {
+        self.masters().iter().any(|m| ruche_secrets::opens(m, k))
     }
 
     fn ns_key(&self, ns: &NamespacePath) -> Option<WrappedKey> {
@@ -354,10 +371,7 @@ impl Keyring {
         let done = self.state.write(Command::PutBlobs(wrapped)).await;
         done.map_err(|e| RekeyError::Unknown(e.to_string()))?;
         self.set_masters(vec![new.clone()]);
-        let vieux = std::mem::replace(&mut *self.depot(), neuf);
-        if let Some(d) = vieux {
-            self.oublier(&d.nom);
-        }
+        self.remplacer_depot(neuf);
         Ok(())
     }
 }
@@ -372,8 +386,12 @@ impl Sealer for Keyring {
         })
     }
 
+    /// Une clé d'avant l'arrivée dans un cluster, ou changée depuis une autre
+    /// machine, n'ouvre plus rien.
     fn is_locked(&self) -> bool {
-        self.masters().is_empty()
+        self.state.est_temoin()
+            || self.masters().is_empty()
+            || (self.ns_key(&platform_ns())).is_some_and(|k| !self.opens(&k))
     }
 
     fn prepare<'a>(
@@ -401,10 +419,15 @@ impl Sealer for Keyring {
     }
 
     fn unlock(&self, shares: &[String]) -> Result<(), String> {
+        if self.state.est_temoin() {
+            return Err("cette machine est témoin : elle n'ouvre pas les secrets".into());
+        }
         let master = self.combine(shares)?;
-        if self.depot().is_none() {
+        // Clé d'avant l'arrivée dans un cluster, ou changée depuis une autre
+        // machine : celle en réserve ne sert plus.
+        if self.is_locked() || self.depot().is_none() {
             let neuf = self.confier(&master);
-            *self.depot() = neuf;
+            self.remplacer_depot(neuf);
         }
         self.ouvrir(master);
         Ok(())
@@ -778,6 +801,22 @@ mod tests {
         assert!(!ring.is_locked());
         ring.unlock(&new[..2]).unwrap();
         ring.unlock(&e.shares[..2]).unwrap_err();
+    }
+
+    /// Clé changée depuis une autre machine du cluster : la réserve suit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_changed_elsewhere_replaces_the_kept_one() {
+        let e = Env::new().await;
+        let vieux = e.systemd.noms();
+        let ailleurs = e.restarted();
+        ailleurs.unlock(&e.shares[..2]).unwrap();
+        let new = ailleurs.rekey_begin(&e.shares[..2]).unwrap();
+        ailleurs.rekey_confirm(&new[..2]).await.unwrap();
+        assert!(e.ring.is_locked());
+        e.ring.unlock(&new[..2]).unwrap();
+        let neuf = e.systemd.noms();
+        assert!(!e.ring.is_locked() && neuf.len() == 1 && neuf != vieux);
+        assert!(!e.relance().is_locked());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

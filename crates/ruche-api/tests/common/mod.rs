@@ -153,6 +153,7 @@ pub struct Env {
     pub dir: tempfile::TempDir,
     pub socket: PathBuf,
     pub audit: PathBuf,
+    pub local: Arc<ruche_state::Local>,
     pub state: Arc<StateNode>,
     pub trail: Arc<dyn Trail>,
     pub clock: Arc<AtomicU64>,
@@ -359,7 +360,7 @@ impl Env {
 
     /// Second serveur sur le même état et le même journal, rouvert.
     pub async fn with_trail(&self, wrap: impl FnOnce(Arc<dyn Trail>) -> Arc<dyn Trail>) -> PathBuf {
-        let t = FileTrail::open(&self.audit, self.state.clone())
+        let t = FileTrail::open(&self.audit, self.state.clone(), self.local.clone())
             .await
             .unwrap();
         self.listen("api2", wrap(t), admin(), false)
@@ -456,11 +457,17 @@ pub async fn start_with(
             .unwrap(),
     );
     let audit = dir.path().join("audit.log");
-    let trail = wrap(FileTrail::open(&audit, state.clone()).await.unwrap());
+    let local = Arc::new(ruche_state::Local::ouvrir(dir.path(), &state.read()).unwrap());
+    let trail = wrap(
+        FileTrail::open(&audit, state.clone(), local.clone())
+            .await
+            .unwrap(),
+    );
     let mut env = Env {
         dir,
         socket: PathBuf::new(),
         audit,
+        local,
         state,
         trail,
         clock: Arc::new(AtomicU64::new(NOW)),

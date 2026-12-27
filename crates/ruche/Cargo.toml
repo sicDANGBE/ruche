@@ -61,6 +61,7 @@ flate2.workspace = true
 tar.workspace = true
 rcgen.workspace = true
 hickory-proto.workspace = true
+redb.workspace = true
 
 [lints]
 workspace = true

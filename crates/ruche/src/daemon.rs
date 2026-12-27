@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, NoOperator, TraceKeys, Trail, serve};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_secrets::MasterCheck;
-use ruche_state::{Options, StateNode};
+use ruche_state::{Local, Options, StateNode};
 use rustix::process::{DumpableBehavior, Resource, getrlimit, set_dumpable_behavior, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -69,7 +69,8 @@ pub async fn create(data: &Path) -> Result<Vec<String>, String> {
         .save(&data.join(CHECK_FILE))
         .map_err(|e| e.to_string())?;
     let state = Arc::new(state);
-    let trail = FileTrail::open(&data.join("audit.log"), state.clone()).await?;
+    let local = Local::ouvrir(data, &state.read()).map_err(|e| e.to_string())?;
+    let trail = FileTrail::open(&data.join("audit.log"), state.clone(), Arc::new(local)).await?;
     trail
         .commit(AuditEntry {
             at: SystemTime::now(),
@@ -242,7 +243,7 @@ async fn run(mut o: ServerOptions) -> Result<(), String> {
             .map_err(|e| format!("PR_SET_CHILD_SUBREAPER : {e}"))?;
     }
     let state = Arc::new(
-        StateNode::open(&o.data.join("state"), 1, Options::default())
+        StateNode::open(&o.data.join("state"), 1, crate::cluster::options())
             .await
             .map_err(|e| e.to_string())?,
     );
@@ -250,7 +251,15 @@ async fn run(mut o: ServerOptions) -> Result<(), String> {
         .wait_applied(Duration::from_secs(30))
         .await
         .map_err(|e| e.to_string())?;
-    let trail = FileTrail::open(&o.data.join("audit.log"), state.clone()).await?;
+    let local = Arc::new(Local::ouvrir(&o.data, &state.read()).map_err(|e| e.to_string())?);
+    let trail = FileTrail::open(&o.data.join("audit.log"), state.clone(), local.clone()).await?;
+    let rattrapage = trail.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            rattrapage.rattraper().await;
+        }
+    });
     let keyring = Keyring::new(state.clone(), check, std::mem::take(&mut o.reserve));
     reprendre(&keyring, &trail).await;
 
@@ -265,7 +274,13 @@ async fn run(mut o: ServerOptions) -> Result<(), String> {
         state.clone(),
         crate::keyring::SecretReader(keyring.clone()),
     ));
-    let cluster = Cluster::ouvrir(o.data.clone(), o.edge.https, state.clone(), audit.clone())?;
+    let cluster = Cluster::ouvrir(
+        o.data.clone(),
+        o.edge.https,
+        state.clone(),
+        local.clone(),
+        audit.clone(),
+    )?;
 
     let mut subsystems = None;
     let mut machines = None;
@@ -274,6 +289,7 @@ async fn run(mut o: ServerOptions) -> Result<(), String> {
             crate::node::start(
                 &o,
                 state.clone(),
+                local.clone(),
                 keyring.clone(),
                 images.clone(),
                 cluster.entree(),
@@ -317,7 +333,9 @@ async fn run(mut o: ServerOptions) -> Result<(), String> {
         resolve: {
             let own = nix::unistd::geteuid().as_raw();
             let state = state.clone();
-            Arc::new(move |uid, _gid| crate::people::identity(&state.read(), uid, own))
+            Arc::new(move |uid, _gid| {
+                crate::people::identity(&state.read(), uid, own, state.sert())
+            })
         },
         validate: Arc::new(crate::routes::check),
     };
@@ -338,6 +356,7 @@ async fn run(mut o: ServerOptions) -> Result<(), String> {
     }
     ruche_journal::info!("arrêt (les conteneurs continuent de tourner)");
     keyring.cloturer();
+    cluster.passer_la_main().await;
     cluster.arreter();
     if let Some(m) = machines {
         m.abort();

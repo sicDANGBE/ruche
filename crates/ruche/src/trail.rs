@@ -185,7 +185,8 @@ mod tests {
             ring.unlock(&[shares[0].to_text(), shares[1].to_text()])
                 .unwrap();
             let s3 = FakeS3::start().await;
-            let file = FileTrail::open(&log, state.clone());
+            let local = ruche_state::Local::ouvrir(dir.path(), &state.read()).unwrap();
+            let file = FileTrail::open(&log, state.clone(), Arc::new(local));
             let file = file.await.unwrap();
             let mut trail = CopiedTrail::new(file, state.clone(), SecretReader(ring.clone()));
             trail.allowed = |_| true;

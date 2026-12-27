@@ -499,6 +499,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 "services": crate::services::overview(ctx, id),
                 "verrouille": ctx.sealer.is_locked(),
                 "reprise": ctx.sealer.reprise(),
+                "sauvegarde": ctx.noeuds.sauvegarde(),
                 "exposes": crate::secret::exposed(ctx, id),
                 "traces_effacables": crate::debug::erasable(ctx, id),
             }),
@@ -509,8 +510,11 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["rekey", "confirmation"]) => crate::rekey::confirm(ctx, id, req).await,
         (Method::GET, ["noeuds"]) => crate::noeud::list(ctx, id).await,
         (Method::POST, ["noeuds"]) => crate::noeud::add(ctx, id, req).await,
+        (Method::POST, ["noeuds", "sauver"]) => crate::noeud::rescue(ctx, id, req).await,
         (Method::POST, ["noeuds", "carte"]) => crate::noeud::card(ctx, id, req).await,
         (Method::DELETE, ["noeuds", n]) => crate::noeud::evict(ctx, id, n).await,
+        (Method::PUT, ["noeuds", "ordre"]) => crate::noeud::order(ctx, id, req).await,
+        (Method::PUT, ["noeuds", n, "role"]) => crate::noeud::role(ctx, id, n, req).await,
         (Method::PUT, ["noeuds", n, "port"]) => crate::noeud::port(ctx, id, n, req).await,
         (Method::DELETE, ["rejoindre"]) => crate::noeud::cancel(ctx, id).await,
         (Method::POST, ["rejoindre"]) => crate::noeud::join(ctx, id, req).await,
@@ -607,7 +611,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/<nom>[/port]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
             ),
         ),
     }
@@ -958,7 +962,7 @@ pub(crate) async fn put(
         ),
         Err(e) => {
             note(ctx, id, action, &target, Outcome::Erreur).await;
-            error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None)
+            crate::noeud::ecriture_refusee(&e)
         }
     }
 }
@@ -1104,7 +1108,7 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
             Ok(_) => absent(),
             Err(e) => {
                 note(ctx, id, "delete", &key.to_string(), Outcome::Erreur).await;
-                return error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None);
+                return crate::noeud::ecriture_refusee(&e);
             }
         };
     }

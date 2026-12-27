@@ -5,11 +5,21 @@
 #![forbid(unsafe_code)]
 
 mod bus;
+mod local;
+mod niveau;
+mod noeud;
+mod pairs;
 mod raft;
 mod registre;
+mod signe;
 mod store;
 
 pub use bus::{Bus, Event, NamespaceFilter, Subscription};
-pub use raft::{DiskStats, NoNetwork, Options, StateError, StateNode, TypeConfig};
+pub use local::Local;
+pub use niveau::{Annonce, NIVEAU, PLANCHER, TropTot};
+pub use noeud::{DiskStats, Forme, Options, StateError, StateNode, Vue};
+pub use pairs::{MESSAGES, Pairs};
+pub use raft::TypeConfig;
 pub use registre::Registre;
+pub use signe::Refus;
 pub use store::{Applied, Command, Snapshot, Store, Versioned, VolumeKey};
