@@ -42,7 +42,13 @@ async fn porte(pki: &Pki, service: SocketAddr) -> Porte {
     let (shutdown, srx) = watch::channel(false);
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
-    tokio::spawn(https::serve_https(l, rx, Arc::new(certs), srx));
+    tokio::spawn(https::serve_https(
+        l,
+        rx,
+        Arc::new(certs),
+        ruche_proxy::aucune_machine(),
+        srx,
+    ));
     Porte {
         addr,
         _table: table,
@@ -70,9 +76,6 @@ async fn service() -> SocketAddr {
                 let mut s = BufReader::new(s);
                 let h = entete(&mut s).await;
                 if h.contains("upgrade: websocket") {
-                    // Pingora 0.9.1 coupe parfois un WebSocket accepté en quelques
-                    // microsecondes, plus vite qu'un vrai service (plan cluster, tâche 2).
-                    tokio::time::sleep(Duration::from_millis(2)).await;
                     s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
                         .await
                         .unwrap();
@@ -111,6 +114,10 @@ async fn service() -> SocketAddr {
 }
 
 async fn websocket(pki: &Pki, addr: SocketAddr) {
+    websocket_ouvert(pki, addr, 3).await;
+}
+
+async fn websocket_ouvert(pki: &Pki, addr: SocketAddr, tours: u8) {
     let mut s = Client::new(pki).connect(addr, HOST).await.unwrap();
     s.write_all(format!("GET /ws HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").as_bytes())
         .await
@@ -121,13 +128,15 @@ async fn websocket(pki: &Pki, addr: SocketAddr) {
         assert_ne!(s.read_line(&mut h).await.unwrap(), 0);
     }
     assert!(h.starts_with("HTTP/1.1 101"), "{h}");
-    for i in 0..3u8 {
+    for i in 0..tours {
         s.write_all(&[i; 100]).await.unwrap();
         s.flush().await.unwrap();
         let mut b = [0u8; 100];
         s.read_exact(&mut b).await.unwrap();
         assert_eq!(b, [i; 100]);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if i + 1 < tours {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 
@@ -156,6 +165,17 @@ async fn websocket_stays_open_both_ways() {
     let pki = Pki::new();
     let p = porte(&pki, service().await).await;
     websocket(&pki, p.addr).await;
+}
+
+/// Un service qui accepte plus vite que Pingora ne traite le corps vide de la
+/// demande ne perd pas sa liaison.
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_survives_an_instant_answer() {
+    let pki = Pki::new();
+    let p = porte(&pki, service().await).await;
+    for _ in 0..100 {
+        websocket_ouvert(&pki, p.addr, 1).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

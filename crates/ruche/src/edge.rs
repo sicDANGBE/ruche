@@ -220,7 +220,10 @@ impl Edge {
         };
         let (rx2, certs2) = (rx.clone(), certs.clone());
         let ingress_task = tokio::spawn(async move {
-            if let Err(e) = ruche_proxy::run_ingress(ingress, rx2, certs2, srx).await {
+            if let Err(e) =
+                ruche_proxy::run_ingress(ingress, rx2, certs2, ruche_proxy::aucune_machine(), srx)
+                    .await
+            {
                 ruche_journal::error!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
             }
         });

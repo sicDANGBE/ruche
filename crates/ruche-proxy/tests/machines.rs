@@ -1,0 +1,147 @@
+//! Le 443 reçoit aussi les autres machines du cluster, triées par ALPN.
+
+mod support;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ruche_config::HttpMode;
+use ruche_lien::{Annuaire, ClePublique, Identite, Machine, Role, tls};
+use ruche_proxy::certs::StaticCerts;
+use ruche_proxy::table::HttpsRoute;
+use ruche_proxy::{EntreeNoeuds, RouteTable, https};
+use support::{Client, Pki, backend};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio_rustls::TlsConnector;
+
+#[derive(Debug)]
+struct Liste(Vec<Machine>);
+
+impl Annuaire for Liste {
+    fn par_cle(&self, cle: &ClePublique) -> Option<Machine> {
+        self.0.iter().find(|m| m.cle == *cle).cloned()
+    }
+    fn toutes(&self) -> Vec<Machine> {
+        self.0.clone()
+    }
+}
+
+struct Banc {
+    addr: SocketAddr,
+    pki: Pki,
+    ici: Identite,
+    autre: Identite,
+    noeuds: watch::Sender<Option<EntreeNoeuds>>,
+    recues: mpsc::Receiver<(tokio_rustls::server::TlsStream<TcpStream>, SocketAddr)>,
+    entree: EntreeNoeuds,
+    _garde: (watch::Sender<Arc<RouteTable>>, watch::Sender<bool>),
+}
+
+/// 443 d'une machine en cluster, limité à une requête par seconde et par IP.
+async fn banc() -> Banc {
+    let pki = Pki::new();
+    let id = || Identite::ouvrir(tempfile::tempdir().unwrap().path()).unwrap();
+    let (ici, autre) = (id(), id());
+    let liste = Liste(vec![Machine {
+        id: 2,
+        nom: "pc".parse().unwrap(),
+        cle: autre.cle(),
+        role: Role::Confiance,
+        adresses: vec![],
+    }]);
+    let (tx, recues) = mpsc::channel(32);
+    let entree = EntreeNoeuds {
+        tls: tls::serveur(&ici, Arc::new(liste)).unwrap(),
+        tx,
+    };
+    let certs = StaticCerts::default();
+    certs.insert("a.test", pki.leaf("a.test"));
+    let (table, rx) = watch::channel(Arc::new(RouteTable {
+        rate_limit_per_ip: 1,
+        https: vec![HttpsRoute {
+            namespace: "m".into(),
+            host: "a.test".into(),
+            path: "/".into(),
+            http: HttpMode::Refuse,
+            upstreams: vec![backend("A", Duration::ZERO).await],
+        }],
+        ..RouteTable::default()
+    }));
+    let (stop, srx) = watch::channel(false);
+    let (noeuds, nrx) = watch::channel(Some(entree.clone()));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(https::serve_https(l, rx, Arc::new(certs), nrx, srx));
+    Banc {
+        addr,
+        pki,
+        ici,
+        autre,
+        noeuds,
+        recues,
+        entree,
+        _garde: (table, stop),
+    }
+}
+
+impl Banc {
+    async fn machine(&self) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let cfg = tls::client(&self.autre, self.ici.cle()).unwrap();
+        let tcp = TcpStream::connect(self.addr).await?;
+        TlsConnector::from(cfg).connect(tls::nom(), tcp).await
+    }
+}
+
+#[tokio::test]
+async fn node_alpn_goes_to_the_link() {
+    let mut b = banc().await;
+    let mut m = b.machine().await.unwrap();
+    m.write_all(b"salut").await.unwrap();
+    let (mut s, visiteur) = b.recues.recv().await.unwrap();
+    let mut recu = [0u8; 5];
+    s.read_exact(&mut recu).await.unwrap();
+    assert_eq!(&recu, b"salut");
+    assert_eq!(visiteur, m.get_ref().0.local_addr().unwrap());
+    let cle = tls::cle_du_pair(s.get_ref().1.peer_certificates());
+    assert_eq!(cle, Some(b.autre.cle()));
+}
+
+/// Le client de test n'a pas de certificat et refuserait d'en donner un.
+#[tokio::test]
+async fn browser_is_never_asked_for_a_certificate() {
+    let b = banc().await;
+    let r = Client::new(&b.pki).get(b.addr, "a.test", "/").await;
+    assert_eq!(r.unwrap().body, "A");
+}
+
+#[tokio::test]
+async fn node_alpn_refused_when_alone() {
+    let mut b = banc().await;
+    b.noeuds.send_replace(None);
+    assert!(b.machine().await.is_err());
+    assert!(b.recues.try_recv().is_err());
+    b.noeuds.send_replace(Some(b.entree.clone()));
+    assert!(b.machine().await.is_ok(), "pris en compte sans redémarrage");
+}
+
+#[tokio::test]
+async fn node_stream_skips_rate_limit() {
+    let mut b = banc().await;
+    for _ in 0..20 {
+        b.machine().await.unwrap();
+        b.recues.recv().await.unwrap();
+    }
+    let c = Client::new(&b.pki);
+    assert_eq!(c.get(b.addr, "a.test", "/").await.unwrap().status, 200);
+}
+
+/// Un visiteur muet n'empêche pas les autres d'entrer.
+#[tokio::test]
+async fn silent_client_blocks_nobody() {
+    let b = banc().await;
+    let _muet = TcpStream::connect(b.addr).await.unwrap();
+    assert!(b.machine().await.is_ok());
+}

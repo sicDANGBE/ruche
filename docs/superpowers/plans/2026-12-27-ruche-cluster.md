@@ -71,10 +71,10 @@ docs/guide-cluster.md                                                (nouveau)
 - `trait Annuaire: Send + Sync { fn par_cle(&self, &ClePublique) -> Option<Machine>; fn toutes(&self) -> Vec<Machine>; }`.
 - `tls::serveur(&Identite, Arc<dyn Annuaire>) -> Arc<ServerConfig>`, `tls::client(&Identite, attendue: ClePublique) -> Arc<ClientConfig>`, `const ALPN: &[u8] = b"ruche-noeud/1"`.
 
-- [ ] **Étape 1 : tests qui échouent** — `identity_is_stable_and_0600` ; `known_peers_connect` ; `unknown_client_key_is_refused` et `wrong_server_key_is_refused` (échec avant tout octet applicatif) ; `removed_key_is_refused_next_time` ; `tls12_is_refused` ; `expired_dates_do_not_matter` (certificat auto-signé aux dates passées, clé connue : accepté).
-- [ ] **Étape 2 :** `cargo test -p ruche-lien` → échec de compilation.
-- [ ] **Étape 3 :** certificat auto-signé par `rcgen` à chaque démarrage ; vérificateurs maison qui comparent la clé du certificat au registre et **vérifient la signature de la poignée de main** (`verify_tls13_signature` du fournisseur `ring`, jamais une réussite d'office).
-- [ ] **Étape 4 :** tests verts, `scripts/gate.sh`. Commit `add node identity pinned by public key`.
+- [x] **Étape 1 : tests qui échouent** — `identity_is_stable_and_0600` ; `known_peers_connect` ; `unknown_client_key_is_refused` et `wrong_server_key_is_refused` (échec avant tout octet applicatif) ; `removed_key_is_refused_next_time` ; `tls12_is_refused` ; `expired_dates_do_not_matter` (certificat auto-signé aux dates passées, clé connue : accepté).
+- [x] **Étape 2 :** `cargo test -p ruche-lien` → échec de compilation.
+- [x] **Étape 3 :** certificat auto-signé par `rcgen` à chaque démarrage ; vérificateurs maison qui comparent la clé du certificat au registre et **vérifient la signature de la poignée de main** (`verify_tls13_signature` du fournisseur `ring`, jamais une réussite d'office).
+- [x] **Étape 4 :** tests verts, `scripts/gate.sh`. Commit `add node identity pinned by public key`.
 
 ### Tâche 2 : le port 443 reçoit aussi les machines
 
@@ -84,10 +84,10 @@ docs/guide-cluster.md                                                (nouveau)
 - Consomme : `tls::serveur`, `ALPN`.
 - Produit : `struct EntreeNoeuds { tls: Arc<ServerConfig>, tx: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)> }` ; `run_ingress(cfg, table, certs, noeuds: watch::Receiver<Option<EntreeNoeuds>>, shutdown)`.
 
-- [ ] **Étape 1 : tests qui échouent** — `node_alpn_goes_to_the_link` ; `browser_is_never_asked_for_a_certificate` ; `acme_challenge_still_works` ; `node_alpn_refused_when_alone` (canal à `None` : même réponse qu'aujourd'hui) ; `node_stream_skips_rate_limit` (limite à 1/s, 20 connexions de machine).
-- [ ] **Défaut trouvé le 2026-12-27, à corriger ici** : `websocket_survives_an_instant_answer`. Si le service accepte un WebSocket en quelques microsecondes, avant que Pingora 0.9.1 ait traité le corps vide de la demande, la liaison est coupée (`proxy_h1.rs`, `proxy_handle_upstream` : `request_done && was_upgraded()`). Mesuré : 8 coupures sur 60 sans attente, 0 sur 60 avec 1 ms ou plus.
-- [ ] **Étapes 2 et 3 :** remplacer `TlsAcceptor` par `tokio_rustls::LazyConfigAcceptor` : lire l'annonce du client, prendre la configuration des machines si l'ALPN **contient** `ruche-noeud/1`, sinon celle des sites. Le délai de 10 s couvre lecture et poignée de main.
-- [ ] **Étape 4 :** tests verts, y compris `acme.rs` et `ingress.rs` entiers. Commit `route node connections on 443 by ALPN`.
+- [x] **Étape 1 : tests qui échouent** — `node_alpn_goes_to_the_link` ; `browser_is_never_asked_for_a_certificate` ; `acme_challenge_still_works` ; `node_alpn_refused_when_alone` (canal à `None` : même réponse qu'aujourd'hui) ; `node_stream_skips_rate_limit` (limite à 1/s, 20 connexions de machine).
+- [x] **Défaut trouvé et contourné le 2026-12-27** (`ruche-proxy/src/patience.rs`) : `websocket_survives_an_instant_answer`. Si le service accepte un WebSocket en quelques microsecondes, avant que Pingora 0.9.1 ait traité le corps vide de la demande, la liaison est coupée (`proxy_h1.rs`, `proxy_handle_upstream` : `request_done && was_upgraded()`). Mesuré : 8 coupures sur 60 sans attente, 0 sur 60 avec 1 ms ou plus.
+- [x] **Étapes 2 et 3 :** remplacer `TlsAcceptor` par `tokio_rustls::LazyConfigAcceptor` : lire l'annonce du client, prendre la configuration des machines si l'ALPN **contient** `ruche-noeud/1`, sinon celle des sites. Le délai de 10 s couvre lecture et poignée de main.
+- [x] **Étape 4 :** tests verts, y compris `acme.rs` et `ingress.rs` entiers. Commit `route node connections on 443 by ALPN`.
 
 ### Tâche 3 : le lien
 
