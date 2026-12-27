@@ -6,18 +6,20 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use zstd::zstd_safe::compress_bound;
 
 use crate::chiffre::{Cles, SURPOIDS, hasard};
-use crate::fichier::{NIVEAU, noms, ranger, sur};
+use crate::fichier::{MAX_PETIT, NIVEAU, lu, noms, ranger, sur};
 use crate::index::{Index, Place};
-use crate::paquet::{Paquet, chemin};
-use crate::texte::date_ecrite;
-use crate::verrou::{Verrou, machine};
-use crate::{CoffreError, Empreinte, MAX_MORCEAU, Sorte, Support, polynome};
+use crate::paquet::{Paquet, TAILLE, chemin};
+use crate::verrou::{Verrou, date_ecrite, machine};
+use crate::{CoffreError, Empreinte, Sorte, Support, polynome};
 
 const CONFIG: &str = "config";
 const CLES: &str = "keys";
 const VERSION: u32 = 2;
+/// Fichiers de clé essayés à l'ouverture, au plus : chacun coûte un scrypt.
+const MAX_CLES: usize = 32;
 
 /// Fichier `config` : du JSON chiffré, jamais compressé.
 #[derive(Serialize, Deserialize)]
@@ -37,6 +39,8 @@ pub struct Depot {
     index: Index,
     /// Paquets ouverts : un pour les données, un pour les arbres.
     ouverts: [Option<Paquet>; 2],
+    /// Taille à laquelle un paquet s'écrit. Réduite dans les tests.
+    taille_paquet: usize,
     zstd: zstd::bulk::Compressor<'static>,
     verrou: Option<Verrou>,
     /// Une écriture a échoué : l'index en mémoire ne dit plus la vérité.
@@ -54,23 +58,25 @@ impl fmt::Debug for Depot {
 impl Depot {
     /// Crée un dépôt neuf et l'ouvre. Refuse un support qui en contient un.
     pub fn creer(support: Arc<dyn Support>, mot_de_passe: &str) -> Result<Depot, CoffreError> {
-        // Sans `config` mais avec des données, c'est un dépôt abîmé : y poser
-        // de nouvelles clés le rendrait illisible pour de bon.
+        if mot_de_passe.is_empty() {
+            return Err(CoffreError::MotDePasseVide);
+        }
         if config_lue(&*support)?.is_some() {
             return Err(CoffreError::DejaLa);
         }
+        // Sans `config` mais avec des données, c'est un dépôt abîmé : y poser
+        // de nouvelles clés le rendrait illisible pour de bon.
         for dossier in ["snapshots", "index", "data"] {
             if !support.lister(dossier).map_err(sur(dossier))?.is_empty() {
                 return Err(CoffreError::DejaLa);
             }
         }
-        // Création coupée avant `config` : sa clé ne protège rien.
-        for nom in noms(&*support, CLES)? {
-            let reste = format!("{CLES}/{nom}");
-            support.effacer(&reste).map_err(sur(&reste))?;
-        }
+        // Clés d'une création coupée, ou perdue contre une autre : lues avant
+        // `config`, elles ne peuvent pas servir au nôtre.
+        let restes = noms(&*support, CLES)?;
         let cles = Cles::neuves()?;
-        let cle = cles.emballer(mot_de_passe, &machine(), &date_ecrite(SystemTime::now()))?;
+        let date = date_ecrite(SystemTime::now())?;
+        let cle = cles.emballer(mot_de_passe, &machine(), &date)?;
         let nom = format!("{CLES}/{}", Empreinte::de(&cle));
         support.ecrire(&nom, &cle).map_err(sur(&nom))?;
         let config = Config {
@@ -82,32 +88,56 @@ impl Depot {
             .map_err(|_| CoffreError::Interne("config impossible à écrire"))?;
         let mut bloc = Vec::new();
         cles.chiffrer(&json, &mut bloc)?;
-        support.ecrire(CONFIG, &bloc).map_err(sur(CONFIG))?;
-        Self::avec(support, cles, &bloc)
+        // `config` décide : de deux créations simultanées, une seule le pose.
+        if let Err(e) = support.ecrire_neuf(CONFIG, &bloc) {
+            if e.kind() != ErrorKind::AlreadyExists {
+                return Err(sur(CONFIG)(e));
+            }
+            let _ = support.effacer(&nom);
+            return Err(CoffreError::DejaLa);
+        }
+        for reste in restes {
+            let _ = support.effacer(&format!("{CLES}/{reste}"));
+        }
+        // Rouvrir prouve que ce qui est écrit suffit.
+        Self::ouvrir(support, mot_de_passe)
     }
 
     /// Ouvre un dépôt et lit son index.
     pub fn ouvrir(support: Arc<dyn Support>, mot_de_passe: &str) -> Result<Depot, CoffreError> {
         let config = config_lue(&*support)?.ok_or(CoffreError::Absent)?;
         // Un dépôt peut avoir plusieurs mots de passe, un fichier chacun. Une
-        // clé abîmée n'empêche pas d'en essayer une autre.
-        let mut echec = CoffreError::MotDePasse;
-        for nom in noms(&*support, CLES)? {
+        // clé abîmée ou étrangère n'empêche pas d'essayer les autres.
+        let mut cles = noms(&*support, CLES)?;
+        cles.sort_unstable();
+        let (mut ouverte, mut refusee) = (false, false);
+        let mut echec = CoffreError::Altere(CLES.into());
+        for nom in cles.iter().take(MAX_CLES) {
             let nom = format!("{CLES}/{nom}");
-            let fichier = support.lire(&nom, 0, None).map_err(sur(&nom))?;
-            match Cles::deballer(&fichier, &nom, mot_de_passe) {
-                Ok(cles) => return Self::avec(support, cles, &config),
-                Err(CoffreError::MotDePasse) => {}
+            let essai = support
+                .lire_tout(&nom, MAX_PETIT)
+                .map_err(lu(&nom))
+                .and_then(|fichier| Cles::deballer(&fichier, &nom, mot_de_passe));
+            match essai {
+                Ok(cles) => match cles.dechiffrer(config.clone()) {
+                    Some(json) => return Self::avec(support, cles, &json),
+                    None => ouverte = true,
+                },
+                Err(CoffreError::MotDePasse) => refusee = true,
                 Err(e) => echec = e,
             }
         }
-        Err(echec)
+        Err(match (ouverte, refusee) {
+            // Le mot de passe est bon : c'est `config` qui ne va pas.
+            (true, _) => CoffreError::Altere(CONFIG.into()),
+            (_, true) => CoffreError::MotDePasse,
+            _ => echec,
+        })
     }
 
-    fn avec(support: Arc<dyn Support>, cles: Cles, config: &[u8]) -> Result<Depot, CoffreError> {
+    fn avec(support: Arc<dyn Support>, cles: Cles, json: &[u8]) -> Result<Depot, CoffreError> {
         let altere = || CoffreError::Altere(CONFIG.into());
-        let json = cles.dechiffrer(config).ok_or_else(altere)?;
-        let config: Config = serde_json::from_slice(&json).map_err(|_| altere())?;
+        let config: Config = serde_json::from_slice(json).map_err(|_| altere())?;
         if config.version != VERSION {
             return Err(CoffreError::Version(config.version));
         }
@@ -125,6 +155,7 @@ impl Depot {
             polynome,
             index,
             ouverts: [None, None],
+            taille_paquet: TAILLE,
             zstd,
             verrou: None,
             casse: false,
@@ -163,14 +194,16 @@ impl Depot {
             self.index = self.ecrire(|d| Index::charger(&*d.support, &d.cles))?;
         }
         self.verrou = Some(verrou);
+        // De la place perdue ne vaut pas de refuser une copie.
+        let _ = self.support.nettoyer();
         Ok(())
     }
 
     /// Range un morceau et rend son nom. S'il est déjà dans le dépôt, rien
     /// n'est écrit. Il n'est durable qu'après `cloturer`.
     pub fn deposer(&mut self, sorte: Sorte, clair: &[u8]) -> Result<Empreinte, CoffreError> {
-        if clair.len() > MAX_MORCEAU {
-            return Err(CoffreError::TropGros(clair.len()));
+        if clair.len() > sorte.max() {
+            return Err(CoffreError::TropGros(clair.len(), sorte.max()));
         }
         self.verrouiller()?;
         let id = Empreinte::de(clair);
@@ -203,11 +236,21 @@ impl Depot {
     }
 
     /// Relit un morceau. Son sceau est vérifié, puis son empreinte.
+    ///
+    /// Ne pose pas de verrou : avant une longue lecture, appeler
+    /// `verrouiller`, puis de temps en temps, sinon `restic prune` peut
+    /// effacer des paquets entre deux morceaux.
     pub fn prendre(&self, id: &Empreinte) -> Result<Vec<u8>, CoffreError> {
-        let mut echec = CoffreError::Inconnu(*id);
+        // Après une erreur, l'index en mémoire est incomplet : ne pas en
+        // conclure que le morceau manque.
+        let mut echec = if self.casse {
+            CoffreError::Interrompu
+        } else {
+            CoffreError::Inconnu(*id)
+        };
         // Rangé deux fois, il se lit encore si un des paquets est abîmé.
-        for (_, place) in self.index.places(id) {
-            match self.lire(id, &place) {
+        for (sorte, place) in self.index.places(id) {
+            match self.lire(id, sorte, &place) {
                 Err(e) => echec = e,
                 lu => return lu,
             }
@@ -215,34 +258,34 @@ impl Depot {
         Err(echec)
     }
 
-    fn lire(&self, id: &Empreinte, place: &Place) -> Result<Vec<u8>, CoffreError> {
+    fn lire(&self, id: &Empreinte, sorte: Sorte, place: &Place) -> Result<Vec<u8>, CoffreError> {
         let Some(paquet) = self.index.paquet(place.paquet) else {
-            // Encore en mémoire.
-            let bloc = self.ouverts.iter().flatten().find_map(|p| {
-                (p.numero() == place.paquet)
-                    .then(|| p.bloc(place))
-                    .flatten()
-            });
-            return bloc
-                .and_then(|b| self.ouvrir_bloc(id, b, place))
-                .ok_or(CoffreError::Inconnu(*id));
+            // Encore en mémoire, sauf si son écriture a échoué.
+            let mut ouverts = self.ouverts.iter().flatten();
+            let bloc = ouverts
+                .find(|p| p.numero() == place.paquet)
+                .and_then(|p| p.bloc(place))
+                .ok_or(CoffreError::Interrompu)?;
+            return self
+                .ouvrir_bloc(id, bloc.to_vec(), place)
+                .ok_or(CoffreError::Interne("morceau en attente illisible"));
         };
         let nom = chemin(paquet);
-        let taille = place.taille as usize;
-        let clair = place.clair as usize;
-        // Bornes d'un morceau : un index absurde ne fait pas réserver 4 Gio.
-        if !(SURPOIDS..=2 * MAX_MORCEAU).contains(&taille) || clair > 2 * MAX_MORCEAU {
+        let (taille, clair) = (place.taille as usize, place.clair as usize);
+        // Un index absurde ne fait pas réserver 4 Gio.
+        let max = compress_bound(sorte.max()) + SURPOIDS;
+        if !(SURPOIDS..=max).contains(&taille) || clair > sorte.max() {
             return Err(CoffreError::Altere(nom));
         }
         let bloc = self
             .support
-            .lire(&nom, place.debut.into(), Some(taille))
-            .map_err(sur(&nom))?;
-        self.ouvrir_bloc(id, &bloc, place)
+            .lire(&nom, place.debut.into(), taille)
+            .map_err(lu(&nom))?;
+        self.ouvrir_bloc(id, bloc, place)
             .ok_or(CoffreError::Altere(nom))
     }
 
-    fn ouvrir_bloc(&self, id: &Empreinte, bloc: &[u8], place: &Place) -> Option<Vec<u8>> {
+    fn ouvrir_bloc(&self, id: &Empreinte, bloc: Vec<u8>, place: &Place) -> Option<Vec<u8>> {
         let mut clair = self.cles.dechiffrer(bloc)?;
         if place.clair != 0 {
             clair = zstd::bulk::decompress(&clair, place.clair as usize).ok()?;
@@ -250,8 +293,8 @@ impl Depot {
         (Empreinte::de(&clair) == *id).then_some(clair)
     }
 
-    /// Fait une étape d'écriture. Si elle échoue, plus aucune autre n'est acceptée :
-    /// l'index désignerait des morceaux jamais écrits.
+    /// Fait une étape d'écriture. Si elle échoue, plus aucune autre n'est
+    /// acceptée : l'index désignerait des morceaux jamais écrits.
     fn ecrire<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, CoffreError>,
@@ -263,19 +306,16 @@ impl Depot {
 
     fn ajouter(&mut self, id: Empreinte, sorte: Sorte, clair: &[u8]) -> Result<(), CoffreError> {
         let case = sorte as usize;
+        if self.ouverts[case]
+            .as_ref()
+            .is_some_and(|p| p.deborde(clair.len()))
+        {
+            self.fermer(case)?;
+        }
         let paquet =
             self.ouverts[case].get_or_insert_with(|| Paquet::new(self.index.numero(), sorte));
-        // Le format note 0 pour « pas compressé » : un morceau vide reste brut.
-        let place = if clair.is_empty() {
-            paquet.ajouter(&self.cles, id, clair, 0)?
-        } else {
-            let compresse = self
-                .zstd
-                .compress(clair)
-                .map_err(|_| CoffreError::Interne("compression impossible"))?;
-            paquet.ajouter(&self.cles, id, &compresse, clair.len() as u32)?
-        };
-        let plein = paquet.plein();
+        let place = paquet.ajouter(&self.cles, &mut self.zstd, id, clair)?;
+        let plein = paquet.plein(self.taille_paquet);
         self.index.noter(id, sorte, place);
         if plein {
             self.fermer(case)?;
@@ -306,9 +346,9 @@ impl Depot {
 }
 
 fn config_lue(support: &dyn Support) -> Result<Option<Vec<u8>>, CoffreError> {
-    match support.lire(CONFIG, 0, None) {
+    match support.lire_tout(CONFIG, MAX_PETIT) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        autre => autre.map(Some).map_err(sur(CONFIG)),
+        autre => autre.map(Some).map_err(lu(CONFIG)),
     }
 }
 
@@ -344,7 +384,7 @@ mod tests {
             .map(|id| {
                 let (_, place) = depot.index.places(id).next().unwrap();
                 let paquet = chemin(depot.index.paquet(place.paquet).unwrap());
-                support.lire(&paquet, place.debut.into(), Some(16)).unwrap()
+                support.lire(&paquet, place.debut.into(), 16).unwrap()
             })
             .collect();
         assert_eq!(nonces.len(), MORCEAUX as usize);
@@ -381,10 +421,13 @@ mod tests {
         // Index qui échange deux morceaux : les sceaux sont bons, pas les noms.
         let (_, place) = depot.index.places(&b).next().unwrap();
         assert!(matches!(
-            depot.lire(&a, &place),
+            depot.lire(&a, Sorte::Donnees, &place),
             Err(CoffreError::Altere(_))
         ));
-        assert_eq!(depot.lire(&b, &place).unwrap(), b"contenu b");
+        assert_eq!(
+            depot.lire(&b, Sorte::Donnees, &place).unwrap(),
+            b"contenu b"
+        );
     }
 
     #[test]
@@ -436,6 +479,22 @@ mod tests {
     }
 
     #[test]
+    fn failed_reload_says_interrupted_not_absent() {
+        let (support, mut depot) = neuf();
+        let id = depot.deposer(Sorte::Donnees, b"present").unwrap();
+        depot.cloturer().unwrap();
+        let mut autre = Depot::ouvrir(support.clone(), "secret").unwrap();
+        let faux = format!("index/{}", Empreinte::de(b"faux"));
+        support.ecrire(&faux, b"abime").unwrap();
+        let r = autre.deposer(Sorte::Donnees, b"neuf");
+        assert!(matches!(r, Err(CoffreError::Altere(_))), "{r:?}");
+        let r = autre.prendre(&id);
+        assert!(matches!(r, Err(CoffreError::Interrompu)), "{r:?}");
+        assert!(matches!(autre.cloturer(), Err(CoffreError::Interrompu)));
+        assert_eq!(compter(&support, "locks"), 0);
+    }
+
+    #[test]
     fn expired_lock_stops_the_writes() {
         let (support, mut depot) = neuf();
         depot.deposer(Sorte::Donnees, b"un").unwrap();
@@ -468,9 +527,39 @@ mod tests {
     }
 
     #[test]
-    fn oversized_blob_is_refused() {
+    fn blob_size_limits_are_exact() {
         let (_, mut depot) = neuf();
-        let r = depot.deposer(Sorte::Donnees, &vec![0; MAX_MORCEAU + 1]);
-        assert!(matches!(r, Err(CoffreError::TropGros(_))));
+        for sorte in [Sorte::Donnees, Sorte::Arbre] {
+            let r = depot.deposer(sorte, &vec![0; sorte.max() + 1]);
+            assert!(matches!(r, Err(CoffreError::TropGros(_, _))), "{sorte:?}");
+            // La limite elle-même passe, à l'aller et au retour.
+            let clair = vec![7; sorte.max()];
+            let id = depot.deposer(sorte, &clair).unwrap();
+            depot.cloturer().unwrap();
+            assert!(depot.prendre(&id).unwrap() == clair);
+        }
+    }
+
+    #[test]
+    fn cut_first_copy_starts_again_from_the_last_index() {
+        let (support, mut depot) = neuf();
+        // Un morceau par paquet.
+        depot.taille_paquet = 1;
+        let ids: Vec<_> = (0..150u32)
+            .map(|n| depot.deposer(Sorte::Donnees, &n.to_le_bytes()).unwrap())
+            .collect();
+        // Coupure : ni clôture, ni dernier index.
+        drop(depot);
+        assert_eq!(compter(&support, "data"), 150);
+        assert_eq!(compter(&support, "index"), 2);
+        let mut reprise = Depot::ouvrir(support.clone(), "secret").unwrap();
+        let connus = ids.iter().filter(|id| reprise.prendre(id).is_ok());
+        assert_eq!(connus.count(), 128);
+        for n in 0..150u32 {
+            reprise.deposer(Sorte::Donnees, &n.to_le_bytes()).unwrap();
+        }
+        reprise.cloturer().unwrap();
+        // Les 22 morceaux sans index sont renvoyés, dans un seul paquet.
+        assert_eq!(compter(&support, "data"), 151);
     }
 }

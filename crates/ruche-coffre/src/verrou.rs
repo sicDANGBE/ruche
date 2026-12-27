@@ -9,8 +9,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::chiffre::Cles;
-use crate::fichier::{noms, ranger, relire};
-use crate::texte::{date_ecrite, date_lue};
+use crate::fichier::{MAX_PETIT, noms, ranger, relire};
 use crate::{CoffreError, Empreinte, Support};
 
 const DOSSIER: &str = "locks";
@@ -39,6 +38,18 @@ pub(crate) fn machine() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|n| n.trim().to_owned())
         .unwrap_or_default()
+}
+
+/// Date en UTC, comme `2026-12-27T21:22:38.123456789Z`.
+pub(crate) fn date_ecrite(date: SystemTime) -> Result<String, CoffreError> {
+    jiff::Timestamp::try_from(date)
+        .map(|t| t.to_string())
+        .map_err(|_| CoffreError::Interne("horloge de la machine hors limites"))
+}
+
+/// Lit une date avec son décalage horaire, comme restic l'écrit.
+fn date_lue(texte: &str) -> Option<SystemTime> {
+    texte.parse::<jiff::Timestamp>().ok().map(SystemTime::from)
 }
 
 /// Verrou posé. Le détruire l'enlève du dépôt.
@@ -114,7 +125,7 @@ fn ecrire(
     maintenant: SystemTime,
 ) -> Result<Empreinte, CoffreError> {
     let verrou = FichierVerrou {
-        time: date_ecrite(maintenant),
+        time: date_ecrite(maintenant)?,
         exclusive: false,
         // restic croit mort un verrou de sa propre machine dont il ne trouve
         // pas le processus. Le nôtre peut avoir un numéro qui n'a de sens que
@@ -137,7 +148,7 @@ fn refuser_exclusif(
     maintenant: SystemTime,
 ) -> Result<(), CoffreError> {
     for nom in noms(support, DOSSIER)? {
-        let json = match relire(support, cles, DOSSIER, &nom) {
+        let json = match relire(support, cles, DOSSIER, &nom, MAX_PETIT) {
             // Enlevé entre la liste et la lecture.
             Err(CoffreError::Support { cause, .. }) if cause.kind() == ErrorKind::NotFound => {
                 continue;

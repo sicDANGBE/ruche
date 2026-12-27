@@ -4,7 +4,25 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use ring::rand::{SecureRandom, SystemRandom};
+
+/// Ouvrir un lien est une erreur, ouvrir un tube n'attend pas. Ces nombres
+/// viennent du noyau et changent avec le processeur.
+#[cfg(target_arch = "x86_64")]
+const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(target_arch = "aarch64")]
+const O_NOFOLLOW: i32 = 0o100_000;
+const O_NONBLOCK: i32 = 0o4000;
+/// Erreur du noyau quand `O_NOFOLLOW` rencontre un lien.
+const ELOOP: i32 = 40;
+
+/// Où un fichier s'écrit avant d'avoir son nom. Prévu par le format : restic
+/// n'y lit rien.
+const ATTENTE: &str = "tmp";
+/// Âge auquel un fichier de `tmp` n'est plus à personne.
+const OUBLIE: Duration = Duration::from_secs(24 * 3600);
 
 /// Rangement d'un dépôt : un dossier, et plus tard une autre machine ou S3.
 /// Les noms sont relatifs au dépôt, comme `data/ab/abcd…`.
@@ -12,14 +30,25 @@ pub trait Support: Send + Sync {
     /// Écrit un fichier d'un bloc. Au retour il est durable ; après une
     /// coupure il est entier ou absent.
     fn ecrire(&self, nom: &str, octets: &[u8]) -> io::Result<()>;
-    /// Lit `taille` octets à partir de `debut`, ou tout le reste. Un fichier
-    /// trop court est une erreur.
-    fn lire(&self, nom: &str, debut: u64, taille: Option<usize>) -> io::Result<Vec<u8>>;
+    /// Comme `ecrire`, mais refuse avec `AlreadyExists` si le fichier existe.
+    /// De deux écritures simultanées, une seule réussit.
+    fn ecrire_neuf(&self, nom: &str, octets: &[u8]) -> io::Result<()>;
+    /// Lit exactement `taille` octets à partir de `debut`. `UnexpectedEof` si
+    /// le fichier est plus court, `InvalidData` si ce n'en est pas un vrai.
+    fn lire(&self, nom: &str, debut: u64, taille: usize) -> io::Result<Vec<u8>>;
+    /// Lit tout le fichier s'il fait `max` octets au plus, sinon rend
+    /// `FileTooLarge` sans le lire.
+    fn lire_tout(&self, nom: &str, max: usize) -> io::Result<Vec<u8>>;
     /// Fichiers sous `dossier`, sous-dossiers compris : nom relatif à
     /// `dossier`, et taille. Un dossier absent est vide.
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>>;
     /// Efface un fichier.
     fn effacer(&self, nom: &str) -> io::Result<()>;
+    /// Efface ce que des écritures coupées ont laissé depuis plus de 24 h.
+    /// Rien à faire pour un support qui n'en laisse pas.
+    fn nettoyer(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Dépôt rangé dans un dossier de cette machine.
@@ -39,18 +68,30 @@ impl Dossier {
         })
     }
 
-    /// Chemin de `nom`, qui ne peut pas sortir du dépôt.
+    /// Chemin de `nom`, qui ne peut pas sortir du dépôt : ni par son nom, ni
+    /// par un dossier remplacé par un lien.
     fn chemin(&self, nom: &str) -> io::Result<PathBuf> {
         let simple = |c| matches!(c, Component::Normal(_));
         if nom.is_empty() || !Path::new(nom).components().all(simple) {
             return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut dossier = self.racine.clone();
+        for c in Path::new(nom)
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+        {
+            dossier.push(c);
+            if !vrai_dossier(&dossier)? {
+                break;
+            }
         }
         Ok(self.racine.join(nom))
     }
 
     /// Crée les dossiers manquants jusqu'à `dossier`, chacun durable.
     fn creer_dossier(&self, dossier: &Path) -> io::Result<()> {
-        if dossier == self.racine || dossier.is_dir() {
+        if dossier == self.racine || vrai_dossier(dossier)? {
             return Ok(());
         }
         let parent = dossier.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -59,7 +100,95 @@ impl Dossier {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
-        File::open(parent)?.sync_all()
+        synchroniser(parent)
+    }
+
+    /// Écrit `octets` à l'écart, puis `poser(écart, cible)` leur donne leur
+    /// nom. Rien ne reste à l'écart, même si une étape échoue.
+    fn passer_par_tmp(
+        &self,
+        nom: &str,
+        octets: &[u8],
+        poser: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let cible = self.chemin(nom)?;
+        let dossier = cible.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let attente = self.racine.join(ATTENTE);
+        self.creer_dossier(&attente)?;
+        self.creer_dossier(dossier)?;
+        // Au hasard : un numéro de processus se répète d'une machine ou d'un
+        // espace de processus à l'autre.
+        let mut hasard = [0; 16];
+        SystemRandom::new()
+            .fill(&mut hasard)
+            .map_err(|_| io::Error::other("aléa du noyau indisponible"))?;
+        let neuf = attente.join(data_encoding::HEXLOWER.encode(&hasard));
+        let fait = ecrire_ici(&neuf, octets).and_then(|()| poser(&neuf, &cible));
+        // Déjà parti s'il a été renommé. Sinon, rendre la place prise.
+        let _ = fs::remove_file(&neuf);
+        fait?;
+        synchroniser(dossier)
+    }
+
+    /// Ouvre un fichier ordinaire et rend sa taille. Le disque peut être
+    /// hostile : ni lien, ni tube, ni périphérique.
+    fn ouvrir_fichier(&self, nom: &str) -> io::Result<(File, u64)> {
+        let faux = || io::Error::new(io::ErrorKind::InvalidData, "pas un fichier ordinaire");
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(self.chemin(nom)?)
+            .map_err(|e| match e.raw_os_error() {
+                Some(ELOOP) => faux(),
+                _ => e,
+            })?;
+        let meta = f.metadata()?;
+        if !meta.is_file() {
+            return Err(faux());
+        }
+        Ok((f, meta.len()))
+    }
+}
+
+/// Vrai si c'est un dossier, faux s'il n'y a rien. Tout le reste, liens
+/// compris, est une erreur.
+fn vrai_dossier(chemin: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(chemin) {
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(io::ErrorKind::NotADirectory.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn synchroniser(dossier: &Path) -> io::Result<()> {
+    File::open(dossier)?.sync_all()
+}
+
+/// Crée `chemin`, qui ne doit pas exister, et rend son contenu durable.
+fn ecrire_ici(chemin: &Path, octets: &[u8]) -> io::Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(chemin)?;
+    f.write_all(octets)?;
+    f.sync_all()
+}
+
+/// Donne à `neuf` le nom `cible`, sans jamais remplacer.
+fn lier(neuf: &Path, cible: &Path, octets: &[u8]) -> io::Result<()> {
+    use io::ErrorKind::{AlreadyExists, PermissionDenied, Unsupported};
+    match fs::hard_link(neuf, cible) {
+        // Pas de liens durs sur ce disque (FAT, exFAT) : écrire à la place
+        // définitive. Une coupure laisserait un fichier incomplet.
+        Err(e) if matches!(e.kind(), PermissionDenied | Unsupported) => ecrire_ici(cible, octets)
+            .inspect_err(|e| {
+                if e.kind() != AlreadyExists {
+                    let _ = fs::remove_file(cible);
+                }
+            }),
+        fait => fait,
     }
 }
 
@@ -90,71 +219,71 @@ fn parcourir(dossier: &Path, avant: &str, liste: &mut Vec<(String, u64)>) -> io:
 
 impl Support for Dossier {
     fn ecrire(&self, nom: &str, octets: &[u8]) -> io::Result<()> {
-        static SUIVANT: AtomicU64 = AtomicU64::new(0);
-        let cible = self.chemin(nom)?;
-        let dossier = cible.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        // `tmp` fait partie du format : restic n'y lit rien.
-        let attente = self.racine.join("tmp");
-        self.creer_dossier(&attente)?;
-        self.creer_dossier(dossier)?;
-        let neuf = attente.join(format!(
-            "{}-{}",
-            std::process::id(),
-            SUIVANT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let pose = || {
-            // Reste d'un processus mort qui portait le même numéro.
-            match fs::remove_file(&neuf) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&neuf)?;
-            f.write_all(octets)?;
-            f.sync_all()?;
-            fs::rename(&neuf, &cible)
-        };
-        if let Err(e) = pose() {
-            // Disque plein : rendre la place prise.
-            let _ = fs::remove_file(&neuf);
-            return Err(e);
-        }
-        File::open(dossier)?.sync_all()
+        self.passer_par_tmp(nom, octets, |neuf, cible| fs::rename(neuf, cible))
     }
 
-    fn lire(&self, nom: &str, debut: u64, taille: Option<usize>) -> io::Result<Vec<u8>> {
-        let mut f = File::open(self.chemin(nom)?)?;
+    fn ecrire_neuf(&self, nom: &str, octets: &[u8]) -> io::Result<()> {
+        self.passer_par_tmp(nom, octets, |neuf, cible| lier(neuf, cible, octets))
+    }
+
+    fn lire(&self, nom: &str, debut: u64, taille: usize) -> io::Result<Vec<u8>> {
+        let (mut f, total) = self.ouvrir_fichier(nom)?;
+        if debut
+            .checked_add(taille as u64)
+            .is_none_or(|fin| fin > total)
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         f.seek(SeekFrom::Start(debut))?;
-        let mut octets = Vec::new();
-        match taille {
-            Some(n) => {
-                octets.reserve_exact(n);
-                f.take(n as u64).read_to_end(&mut octets)?;
-                if octets.len() != n {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-            }
-            None => {
-                f.read_to_end(&mut octets)?;
-            }
+        let mut octets = vec![0; taille];
+        f.read_exact(&mut octets)?;
+        Ok(octets)
+    }
+
+    fn lire_tout(&self, nom: &str, max: usize) -> io::Result<Vec<u8>> {
+        let (f, total) = self.ouvrir_fichier(nom)?;
+        if total > max as u64 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let mut octets = Vec::with_capacity(total as usize);
+        // Il a pu grandir depuis.
+        f.take(max as u64 + 1).read_to_end(&mut octets)?;
+        if octets.len() > max {
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
         Ok(octets)
     }
 
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
+        let chemin = self.chemin(dossier)?;
         let mut liste = Vec::new();
-        parcourir(&self.chemin(dossier)?, "", &mut liste)?;
+        if vrai_dossier(&chemin)? {
+            parcourir(&chemin, "", &mut liste)?;
+        }
         Ok(liste)
     }
 
     fn effacer(&self, nom: &str) -> io::Result<()> {
         let chemin = self.chemin(nom)?;
         fs::remove_file(&chemin)?;
-        let dossier = chemin.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        File::open(dossier)?.sync_all()
+        synchroniser(chemin.parent().ok_or(io::ErrorKind::InvalidInput)?)
+    }
+
+    fn nettoyer(&self) -> io::Result<()> {
+        let maintenant = SystemTime::now();
+        for (nom, _) in self.lister(ATTENTE)? {
+            // Seulement nos noms : 16 octets en hexadécimal.
+            let a_nous = nom.len() == 32 && data_encoding::HEXLOWER.decode(nom.as_bytes()).is_ok();
+            let chemin = self.racine.join(ATTENTE).join(&nom);
+            let vieux = |m: fs::Metadata| {
+                let age = maintenant.duration_since(m.modified().ok()?).ok()?;
+                Some(m.is_file() && age > OUBLIE)
+            };
+            if a_nous && fs::symlink_metadata(&chemin).ok().and_then(vieux) == Some(true) {
+                fs::remove_file(&chemin)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -178,15 +307,28 @@ impl Support for Memoire {
         Ok(())
     }
 
-    fn lire(&self, nom: &str, debut: u64, taille: Option<usize>) -> io::Result<Vec<u8>> {
+    fn ecrire_neuf(&self, nom: &str, octets: &[u8]) -> io::Result<()> {
+        if self.fichiers.lock().unwrap().contains_key(nom) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.ecrire(nom, octets)
+    }
+
+    fn lire(&self, nom: &str, debut: u64, taille: usize) -> io::Result<Vec<u8>> {
+        let debut = debut as usize;
         let f = self.fichiers.lock().unwrap();
         let octets = f.get(nom).ok_or(io::ErrorKind::NotFound)?;
-        let debut = debut as usize;
-        let fin = taille.map_or(octets.len(), |n| debut + n);
-        Ok(octets
-            .get(debut..fin)
-            .ok_or(io::ErrorKind::UnexpectedEof)?
-            .to_vec())
+        let voulu = octets.get(debut..debut + taille);
+        Ok(voulu.ok_or(io::ErrorKind::UnexpectedEof)?.to_vec())
+    }
+
+    fn lire_tout(&self, nom: &str, max: usize) -> io::Result<Vec<u8>> {
+        let f = self.fichiers.lock().unwrap();
+        let octets = f.get(nom).ok_or(io::ErrorKind::NotFound)?;
+        if octets.len() > max {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(octets.clone())
     }
 
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
@@ -221,10 +363,17 @@ mod tests {
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{nom}");
         }
         d.ecrire("data/ab/abcd", b"0123456789").unwrap();
-        assert_eq!(d.lire("data/ab/abcd", 2, Some(3)).unwrap(), b"234");
-        assert_eq!(d.lire("data/ab/abcd", 7, None).unwrap(), b"789");
-        let court = d.lire("data/ab/abcd", 8, Some(3)).unwrap_err();
-        assert_eq!(court.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(d.lire("data/ab/abcd", 2, 3).unwrap(), b"234");
+        for (debut, taille) in [(8, 3), (11, 0), (u64::MAX, 1), (0, usize::MAX)] {
+            let e = d.lire("data/ab/abcd", debut, taille).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+        }
+        assert_eq!(d.lire_tout("data/ab/abcd", 10).unwrap(), b"0123456789");
+        let e = d.lire_tout("data/ab/abcd", 9).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
+        let e = d.ecrire_neuf("data/ab/abcd", b"x").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(d.lire_tout("data/ab/abcd", 10).unwrap(), b"0123456789");
         assert_eq!(d.lister("data").unwrap(), [("ab/abcd".to_owned(), 10)]);
         assert_eq!(d.lister("tmp").unwrap(), []);
         assert_eq!(d.lister("absent").unwrap(), []);
@@ -232,5 +381,18 @@ mod tests {
         assert_eq!(d.lister("data").unwrap(), []);
         fs::remove_dir_all(&racine).unwrap();
         assert!(Dossier::ouvrir(&racine).is_err());
+    }
+
+    #[test]
+    fn disk_without_hard_links_still_refuses_to_replace() {
+        let racine = std::env::temp_dir().join(format!("ruche-coffre-fat-{}", std::process::id()));
+        fs::create_dir_all(&racine).unwrap();
+        // Lier un dossier rend la même erreur (EPERM) qu'un disque FAT.
+        let cible = racine.join("config");
+        lier(&racine, &cible, b"premier").unwrap();
+        let e = lier(&racine, &cible, b"second").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&cible).unwrap(), b"premier");
+        fs::remove_dir_all(&racine).unwrap();
     }
 }

@@ -8,13 +8,13 @@
 use std::fmt;
 
 use aes::cipher::{BlockCipherEncrypt, KeyInit, KeyIvInit, StreamCipher};
-use aes::{Aes128, Aes256};
+use aes::{Aes128Enc, Aes256Enc};
+use data_encoding::BASE64;
 use poly1305::Poly1305;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::texte::{base64_ecrit, base64_lu};
 use crate::{CoffreError, Empreinte};
 
 /// Ce que le chiffrement ajoute à chaque bloc.
@@ -27,24 +27,46 @@ const LOG_N: u8 = 15;
 const R: u32 = 8;
 const P: u32 = 1;
 /// Le fichier de clé n'est pas protégé avant d'être ouvert : bornes à ce qu'il
-/// peut faire dépenser (128 Mio de mémoire, et du temps).
+/// peut faire dépenser, en mémoire (128 Mio) et en temps (32 fois le réglage
+/// ci-dessus), et à la faiblesse qu'il peut imposer. restic prend N = 2^15,
+/// r = 8 et p de 1 à 8 selon la machine.
+const MIN_N: u64 = 1 << 14;
+const MAX_R: u32 = 32;
+const MAX_P: u32 = 32;
 const MAX_MEMOIRE: u64 = 128 << 20;
-const MAX_P: u32 = 64;
+const MAX_TRAVAIL: u64 = 1 << 23;
+/// Taille du sel.
+const SEL: usize = 64;
 
-/// Octets tirés du noyau.
+/// Remplit `octets` avec l'aléa du noyau.
+fn tirer(octets: &mut [u8]) -> Result<(), CoffreError> {
+    SystemRandom::new()
+        .fill(octets)
+        .map_err(|_| CoffreError::Alea)
+}
+
+/// Octets tirés du noyau. Pas pour un secret : le retour en laisse une copie.
 pub(crate) fn hasard<const N: usize>() -> Result<[u8; N], CoffreError> {
     let mut octets = [0; N];
-    SystemRandom::new()
-        .fill(&mut octets)
-        .map_err(|_| CoffreError::Alea)?;
+    tirer(&mut octets)?;
     Ok(octets)
+}
+
+/// Efface la pile que l'appel précédent vient de rendre : la bibliothèque AES
+/// y laisse des morceaux de son calendrier, d'où la clé se retrouve.
+#[inline(never)]
+fn effacer_pile() {
+    let mut pile = [0u64; 512];
+    pile.zeroize();
+    std::hint::black_box(&pile);
 }
 
 /// Poly1305-AES : la clé à usage unique est `r`, puis `s = AES-128(k, nonce)`.
 /// `Poly1305` masque lui-même les bits interdits de `r`.
+#[inline(never)]
 fn sceau(k: &[u8; 16], r: &[u8; 16], nonce: &[u8; NONCE], message: &[u8]) -> [u8; SCEAU] {
     let mut s = (*nonce).into();
-    Aes128::new(k.into()).encrypt_block(&mut s);
+    Aes128Enc::new(k.into()).encrypt_block(&mut s);
     let mut unique = Zeroizing::new([0; 32]);
     unique[..16].copy_from_slice(r);
     unique[16..].copy_from_slice(&s);
@@ -59,14 +81,10 @@ fn pareils(a: &[u8; SCEAU], b: &[u8; SCEAU]) -> bool {
     std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (a, b)| acc | (a ^ b))) == 0
 }
 
-/// Jeu de clés : une pour chiffrer, deux pour sceller. Effacé à la
-/// destruction, jamais affiché.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub(crate) struct Cles {
-    chiffre: [u8; 32],
-    k: [u8; 16],
-    r: [u8; 16],
-}
+/// Jeu de clés : 32 octets pour chiffrer avec AES-256, puis `k` et `r`, 16
+/// chacun, pour sceller. Effacé à la destruction, jamais affiché. Sur le tas :
+/// le déplacer ne laisse pas de copie.
+pub(crate) struct Cles(Box<Zeroizing<[u8; 64]>>);
 
 impl fmt::Debug for Cles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -75,64 +93,106 @@ impl fmt::Debug for Cles {
 }
 
 impl Cles {
-    /// Clés neuves, pour un nouveau dépôt.
-    pub(crate) fn neuves() -> Result<Self, CoffreError> {
-        Ok(Self::de(&Zeroizing::new(hasard()?)))
+    fn vides() -> Self {
+        Cles(Box::new(Zeroizing::new([0; 64])))
     }
 
-    /// 32 octets pour AES-256, puis `k` et `r`.
-    fn de(octets: &[u8; 64]) -> Self {
-        let mut cles = Cles {
-            chiffre: [0; 32],
-            k: [0; 16],
-            r: [0; 16],
-        };
-        cles.chiffre.copy_from_slice(&octets[..32]);
-        cles.k.copy_from_slice(&octets[32..48]);
-        cles.r.copy_from_slice(&octets[48..]);
-        cles
+    /// Clés neuves, pour un nouveau dépôt.
+    pub(crate) fn neuves() -> Result<Self, CoffreError> {
+        let mut cles = Self::vides();
+        tirer(&mut **cles.0)?;
+        Ok(cles)
+    }
+
+    /// Clé de chiffrement, `k` et `r`.
+    fn parts(&self) -> (&[u8; 32], &[u8; 16], &[u8; 16]) {
+        let (chiffre, reste) = self.0.split_first_chunk().expect("64 octets");
+        let (k, reste) = reste.split_first_chunk().expect("32 octets");
+        (chiffre, k, reste.first_chunk().expect("16 octets"))
     }
 
     /// Clés tirées d'un mot de passe par scrypt.
     fn du_mot_de_passe(mot_de_passe: &str, sel: &[u8], (n, r, p): (u64, u32, u32)) -> Option<Self> {
         let memoire = n.checked_mul(128)?.checked_mul(r.into())?;
-        if !n.is_power_of_two() || memoire > MAX_MEMOIRE || p > MAX_P {
+        let travail = n.checked_mul(r.into())?.checked_mul(p.into())?;
+        if !n.is_power_of_two()
+            || n < MIN_N
+            || !(1..=MAX_R).contains(&r)
+            || !(1..=MAX_P).contains(&p)
+            || memoire > MAX_MEMOIRE
+            || travail > MAX_TRAVAIL
+            || sel.len() != SEL
+        {
             return None;
         }
         let reglage = scrypt::Params::new(n.ilog2() as u8, r, p).ok()?;
-        let mut octets = Zeroizing::new([0; 64]);
-        scrypt::scrypt(mot_de_passe.as_bytes(), sel, &reglage, &mut *octets).ok()?;
-        Some(Self::de(&octets))
+        let mut cles = Self::vides();
+        scrypt::scrypt(mot_de_passe.as_bytes(), sel, &reglage, &mut **cles.0).ok()?;
+        Some(cles)
     }
 
-    fn flux(&self, nonce: &[u8; NONCE]) -> ctr::Ctr128BE<Aes256> {
-        ctr::Ctr128BE::new((&self.chiffre).into(), nonce.into())
+    /// AES-256-CTR sur place : chiffrer et déchiffrer sont la même opération.
+    /// Le calendrier d'AES naît et s'efface ici, sans passer par un appelant.
+    fn melanger(&self, nonce: &[u8; NONCE], octets: &mut [u8]) {
+        self.melanger_ici(nonce, octets);
+        effacer_pile();
+    }
+
+    #[inline(never)]
+    fn melanger_ici(&self, nonce: &[u8; NONCE], octets: &mut [u8]) {
+        ctr::Ctr128BE::<Aes256Enc>::new(self.parts().0.into(), nonce.into())
+            .apply_keystream(octets);
+    }
+
+    fn sceau(&self, nonce: &[u8; NONCE], message: &[u8]) -> [u8; SCEAU] {
+        let (_, k, r) = self.parts();
+        let sceau = sceau(k, r, nonce, message);
+        effacer_pile();
+        sceau
     }
 
     /// Ajoute à `sortie` le bloc chiffré de `clair`, sous un nonce neuf.
     pub(crate) fn chiffrer(&self, clair: &[u8], sortie: &mut Vec<u8>) -> Result<(), CoffreError> {
-        let nonce = hasard()?;
         sortie.reserve(clair.len() + SURPOIDS);
+        self.chiffrer_avec(sortie, |s| {
+            s.extend_from_slice(clair);
+            Ok(())
+        })
+    }
+
+    /// Comme `chiffrer`, mais `ajouter` pose lui-même le clair au bout de
+    /// `sortie` : il y est chiffré sur place, sans seconde copie.
+    pub(crate) fn chiffrer_avec(
+        &self,
+        sortie: &mut Vec<u8>,
+        ajouter: impl FnOnce(&mut Vec<u8>) -> Result<(), CoffreError>,
+    ) -> Result<(), CoffreError> {
+        let nonce = hasard()?;
+        let avant = sortie.len();
         sortie.extend_from_slice(&nonce);
         let debut = sortie.len();
-        sortie.extend_from_slice(clair);
-        self.flux(&nonce).apply_keystream(&mut sortie[debut..]);
-        let sceau = sceau(&self.k, &self.r, &nonce, &sortie[debut..]);
+        if let Err(e) = ajouter(sortie) {
+            sortie.truncate(avant);
+            return Err(e);
+        }
+        self.melanger(&nonce, &mut sortie[debut..]);
+        let sceau = self.sceau(&nonce, &sortie[debut..]);
         sortie.extend_from_slice(&sceau);
         Ok(())
     }
 
-    /// Vérifie le sceau de `bloc`, puis le déchiffre. Rien si le bloc a été
-    /// modifié ou vient d'une autre clé.
-    pub(crate) fn dechiffrer(&self, bloc: &[u8]) -> Option<Vec<u8>> {
-        let (nonce, reste) = bloc.split_first_chunk::<NONCE>()?;
-        let (chiffre, attendu) = reste.split_last_chunk::<SCEAU>()?;
-        if !pareils(&sceau(&self.k, &self.r, nonce, chiffre), attendu) {
+    /// Vérifie le sceau de `bloc`, puis le déchiffre sur place. Rien si le
+    /// bloc a été modifié ou vient d'une autre clé.
+    pub(crate) fn dechiffrer(&self, mut bloc: Vec<u8>) -> Option<Vec<u8>> {
+        let (nonce, reste) = bloc.split_first_chunk_mut::<NONCE>()?;
+        let (chiffre, attendu) = reste.split_last_chunk_mut::<SCEAU>()?;
+        if !pareils(&self.sceau(nonce, chiffre), attendu) {
             return None;
         }
-        let mut clair = chiffre.to_vec();
-        self.flux(nonce).apply_keystream(&mut clair);
-        Some(clair)
+        self.melanger(nonce, chiffre);
+        bloc.truncate(bloc.len() - SCEAU);
+        bloc.drain(..NONCE);
+        Some(bloc)
     }
 
     /// Fichier de `keys/` : ces clés, chiffrées par le mot de passe.
@@ -142,23 +202,21 @@ impl Cles {
         machine: &str,
         date: &str,
     ) -> Result<Vec<u8>, CoffreError> {
-        let sel = hasard::<64>()?;
+        let sel = hasard::<SEL>()?;
+        let (cle, k, r) = self.parts();
         let enveloppe = Cles::du_mot_de_passe(mot_de_passe, &sel, (1 << LOG_N, R, P))
             .ok_or(CoffreError::Interne("réglage de scrypt refusé"))?;
         // Réservé d'avance : agrandir laisserait une copie en mémoire.
         let mut clair = Zeroizing::new(String::with_capacity(256));
         clair.push_str("{\"mac\":{\"k\":\"");
-        base64_ecrit(&self.k, &mut clair);
+        BASE64.encode_append(k, &mut clair);
         clair.push_str("\",\"r\":\"");
-        base64_ecrit(&self.r, &mut clair);
+        BASE64.encode_append(r, &mut clair);
         clair.push_str("\"},\"encrypt\":\"");
-        base64_ecrit(&self.chiffre, &mut clair);
+        BASE64.encode_append(cle, &mut clair);
         clair.push_str("\"}");
         let mut chiffre = Vec::new();
         enveloppe.chiffrer(clair.as_bytes(), &mut chiffre)?;
-        let (mut salt, mut data) = (String::new(), String::new());
-        base64_ecrit(&sel, &mut salt);
-        base64_ecrit(&chiffre, &mut data);
         let fichier = serde_json::json!({
             "created": date,
             "username": "ruche-coffre",
@@ -167,8 +225,8 @@ impl Cles {
             "N": 1u64 << LOG_N,
             "r": R,
             "p": P,
-            "salt": salt,
-            "data": data,
+            "salt": BASE64.encode(&sel),
+            "data": BASE64.encode(&chiffre),
         });
         Ok(fichier.to_string().into_bytes())
     }
@@ -188,20 +246,17 @@ impl Cles {
         if lu.kdf != "scrypt" {
             return Err(CoffreError::Interne("clé de dépôt protégée sans scrypt"));
         }
-        let (mut sel, mut bloc) = (vec![0; lu.salt.len()], vec![0; lu.data.len()]);
-        let n = base64_lu(&lu.salt, &mut sel).ok_or_else(altere)?;
-        sel.truncate(n);
-        let n = base64_lu(&lu.data, &mut bloc).ok_or_else(altere)?;
-        bloc.truncate(n);
+        let octets = |t: &str| BASE64.decode(t.as_bytes()).map_err(|_| altere());
+        let (sel, bloc) = (octets(&lu.salt)?, octets(&lu.data)?);
         let enveloppe = Cles::du_mot_de_passe(mot_de_passe, &sel, (lu.n, lu.r, lu.p))
             .ok_or(CoffreError::Interne("réglage de scrypt refusé"))?;
-        let clair = Zeroizing::new(enveloppe.dechiffrer(&bloc).ok_or(CoffreError::MotDePasse)?);
-        let cles: ClesEcrites = serde_json::from_slice(&clair).map_err(|_| altere())?;
-        Ok(Cles {
-            chiffre: *cles.encrypt.0,
-            k: *cles.mac.k.0,
-            r: *cles.mac.r.0,
-        })
+        let clair = Zeroizing::new(enveloppe.dechiffrer(bloc).ok_or(CoffreError::MotDePasse)?);
+        let lues: ClesEcrites = serde_json::from_slice(&clair).map_err(|_| altere())?;
+        let mut cles = Self::vides();
+        cles.0[..32].copy_from_slice(lues.encrypt.octets());
+        cles.0[32..48].copy_from_slice(lues.mac.k.octets());
+        cles.0[48..].copy_from_slice(lues.mac.r.octets());
+        Ok(cles)
     }
 }
 
@@ -230,8 +285,15 @@ struct ClesSceau {
     r: Secret<16>,
 }
 
-/// Secret lu du base64 sans passer par une chaîne qu'il faudrait effacer.
-struct Secret<const N: usize>(Zeroizing<[u8; N]>);
+/// Secret de `N` octets lu du base64, sans passer par une chaîne qu'il
+/// faudrait effacer. Le décodeur veut un peu plus de place que `N`.
+struct Secret<const N: usize>(Zeroizing<[u8; 48]>);
+
+impl<const N: usize> Secret<N> {
+    fn octets(&self) -> &[u8] {
+        &self.0[..N]
+    }
+}
 
 impl<'de, const N: usize> Deserialize<'de> for Secret<N> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -243,10 +305,13 @@ impl<'de, const N: usize> Deserialize<'de> for Secret<N> {
             }
             // Le message d'erreur ne reprend pas le texte lu.
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Secret<N>, E> {
-                let mut octets = Zeroizing::new([0; N]);
-                match base64_lu(v, &mut *octets) {
-                    Some(n) if n == N => Ok(Secret(octets)),
-                    _ => Err(E::custom("clé illisible")),
+                let faux = || E::custom("clé illisible");
+                let mut octets = Zeroizing::new([0; 48]);
+                let place = BASE64.decode_len(v.len()).map_err(|_| faux())?;
+                let place = octets.get_mut(..place).ok_or_else(faux)?;
+                match BASE64.decode_mut(v.as_bytes(), place) {
+                    Ok(n) if n == N => Ok(Secret(octets)),
+                    _ => Err(faux()),
                 }
             }
         }
@@ -257,7 +322,11 @@ impl<'de, const N: usize> Deserialize<'de> for Secret<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::texte::hex_lu;
+
+    fn hex_lu<const N: usize>(texte: &str) -> Option<[u8; N]> {
+        let octets = data_encoding::HEXLOWER.decode(texte.as_bytes()).ok()?;
+        octets.try_into().ok()
+    }
 
     /// Vecteurs de l'annexe B de « The Poly1305-AES message-authentication
     /// code » (D. J. Bernstein), avec r, k, nonce et sceau.
@@ -324,22 +393,25 @@ mod tests {
     /// Bloc publié dans les essais de restic (`crypto_int_test.go`).
     #[test]
     fn restic_sample_block_decrypts() {
-        let cles = Cles {
-            chiffre: hex_lu("303e8687b1d7db18421bdc6bb8588ccadac4d59ee87b8ff70c44e635790cafef")
-                .unwrap(),
-            k: hex_lu("ef4d8824cb80b2bcc5fbff8a9b12a42c").unwrap(),
-            r: hex_lu("cc8d4b948ee0ebfe1d415de921d10353").unwrap(),
-        };
+        let mut cles = Cles::vides();
+        **cles.0 = hex_lu(
+            "303e8687b1d7db18421bdc6bb8588ccadac4d59ee87b8ff70c44e635790cafef\
+             ef4d8824cb80b2bcc5fbff8a9b12a42ccc8d4b948ee0ebfe1d415de921d10353",
+        )
+        .unwrap();
         let bloc: [u8; 50] = hex_lu(
             "69fb41c62d12def4593bd71757138606338f621aeaeb39da0fe4f99233f8037a54ea63338a813bcf3f75d8c3cc75dddf8750",
         )
         .unwrap();
-        assert_eq!(cles.dechiffrer(&bloc).unwrap(), b"Dies ist ein Test!");
+        assert_eq!(
+            cles.dechiffrer(bloc.to_vec()).unwrap(),
+            b"Dies ist ein Test!"
+        );
         for i in 0..bloc.len() {
             let mut abime = bloc;
             abime[i] ^= 0x10;
-            assert_eq!(cles.dechiffrer(&abime), None, "octet {i}");
-            assert_eq!(cles.dechiffrer(&bloc[..i]), None, "coupé à {i}");
+            assert_eq!(cles.dechiffrer(abime.to_vec()), None, "octet {i}");
+            assert_eq!(cles.dechiffrer(bloc[..i].to_vec()), None, "coupé à {i}");
         }
     }
 
@@ -351,8 +423,8 @@ mod tests {
             let mut bloc = b"avant".to_vec();
             cles.chiffrer(&clair, &mut bloc).unwrap();
             assert_eq!(bloc.len(), 5 + taille + SURPOIDS);
-            assert_eq!(cles.dechiffrer(&bloc[5..]).unwrap(), clair);
-            assert_eq!(Cles::neuves().unwrap().dechiffrer(&bloc[5..]), None);
+            assert_eq!(cles.dechiffrer(bloc[5..].to_vec()).unwrap(), clair);
+            assert_eq!(Cles::neuves().unwrap().dechiffrer(bloc[5..].to_vec()), None);
         }
     }
 
@@ -366,11 +438,26 @@ mod tests {
             (1000, 8, 1),
             (0, 8, 1),
             (1 << 15, 0, 1),
+            (1 << 15, 8, 0),
+            // Peu de mémoire, mais un temps sans fin.
+            (1, 1 << 20, 64),
+            (2, 1 << 19, 64),
+            (1 << 17, 8, 32),
+            // Trop faible : deviner le mot de passe ne coûterait rien.
+            (1, 8, 1),
+            (2, 1, 1),
+            (1 << 13, 8, 1),
         ] {
-            assert!(
-                Cles::du_mot_de_passe("x", b"sel", reglage).is_none(),
-                "{reglage:?}"
-            );
+            let cles = Cles::du_mot_de_passe("x", &[7; 64], reglage);
+            assert!(cles.is_none(), "{reglage:?}");
+        }
+        // Ce que restic choisit selon la machine.
+        for p in [1, 7, 8] {
+            assert!(Cles::du_mot_de_passe("x", &[7; 64], (1 << 15, 8, p)).is_some());
+        }
+        for sel in [0, 3, 63, 65] {
+            let cles = Cles::du_mot_de_passe("x", &vec![7; sel], (1 << 15, 8, 1));
+            assert!(cles.is_none(), "sel de {sel} octets");
         }
     }
 

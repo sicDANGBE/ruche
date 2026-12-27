@@ -92,6 +92,29 @@ poly1305 = { version = "0.9", features = ["zeroize"] }
 scrypt = { version = "0.12", default-features = false }
 zstd = { version = "0.14", default-features = false }
 
+# Chiffrer, compresser et dériver une clé sans optimisation prend 10 à 50 fois
+# plus de temps : les tests de ruche-coffre en dépendent.
+[profile.dev.package.ruche-coffre]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.ctr]
+opt-level = 3
+[profile.dev.package.cipher]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.ring]
+opt-level = 3
+[profile.dev.package.zstd-sys]
+opt-level = 3
+
 [profile.release]
 lto = true
 codegen-units = 1

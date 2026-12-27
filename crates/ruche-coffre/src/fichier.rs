@@ -1,7 +1,7 @@
 //! Fichiers hors paquets : index, verrous et instantanés. Leur contenu est
 //! compressé, chiffré d'un bloc, et rangé sous son empreinte.
 
-use std::io::Read;
+use std::io::{self, Read};
 
 use crate::chiffre::Cles;
 use crate::{CoffreError, Empreinte, Support};
@@ -10,14 +10,24 @@ use crate::{CoffreError, Empreinte, Support};
 pub(crate) const NIVEAU: i32 = 3;
 /// Premier octet d'un contenu compressé ; un JSON brut commence par `{` ou `[`.
 const COMPRESSE: u8 = 2;
-/// Un index de 50 000 morceaux fait 9 Mio.
-const MAX_CLAIR: u64 = 256 << 20;
+/// Plus gros fichier `config`, clé ou verrou : ils font moins d'un Kio.
+pub(crate) const MAX_PETIT: usize = 64 << 10;
 
 /// Range une erreur du support avec le nom du fichier.
-pub(crate) fn sur(fichier: &str) -> impl FnOnce(std::io::Error) -> CoffreError {
+pub(crate) fn sur(fichier: &str) -> impl FnOnce(io::Error) -> CoffreError {
     move |cause| CoffreError::Support {
         fichier: fichier.to_owned(),
         cause,
+    }
+}
+
+/// Comme `sur`, pour une lecture : un fichier trop court, trop gros ou qui
+/// n'est pas un vrai fichier a été abîmé.
+pub(crate) fn lu(fichier: &str) -> impl FnOnce(io::Error) -> CoffreError {
+    use io::ErrorKind::{FileTooLarge, InvalidData, UnexpectedEof};
+    move |cause| match cause.kind() {
+        FileTooLarge | InvalidData | UnexpectedEof => CoffreError::Altere(fichier.to_owned()),
+        _ => sur(fichier)(cause),
     }
 }
 
@@ -40,32 +50,31 @@ pub(crate) fn ranger(
 }
 
 /// Relit un fichier de `dossier`, après l'avoir comparé à son nom puis à son
-/// sceau.
+/// sceau. Il ne peut dépasser `max` octets, ni chiffré ni en clair.
 pub(crate) fn relire(
     support: &dyn Support,
     cles: &Cles,
     dossier: &str,
     nom: &Empreinte,
+    max: usize,
 ) -> Result<Vec<u8>, CoffreError> {
     let chemin = format!("{dossier}/{nom}");
-    let bloc = support.lire(&chemin, 0, None).map_err(sur(&chemin))?;
-    let clair = (Empreinte::de(&bloc) == *nom)
-        .then(|| cles.dechiffrer(&bloc))
-        .flatten();
-    drop(bloc);
-    clair
-        .and_then(decompresser)
+    let bloc = support.lire_tout(&chemin, max).map_err(lu(&chemin))?;
+    (Empreinte::de(&bloc) == *nom)
+        .then(|| cles.dechiffrer(bloc))
+        .flatten()
+        .and_then(|clair| decompresser(clair, max))
         .ok_or(CoffreError::Altere(chemin))
 }
 
-fn decompresser(clair: Vec<u8>) -> Option<Vec<u8>> {
+fn decompresser(clair: Vec<u8>, max: usize) -> Option<Vec<u8>> {
     match clair.first()? {
         b'{' | b'[' => Some(clair),
         &COMPRESSE => {
             let mut json = Vec::new();
             let lecteur = zstd::stream::read::Decoder::new(&clair[1..]).ok()?;
-            lecteur.take(MAX_CLAIR + 1).read_to_end(&mut json).ok()?;
-            (json.len() as u64 <= MAX_CLAIR).then_some(json)
+            lecteur.take(max as u64 + 1).read_to_end(&mut json).ok()?;
+            (json.len() <= max).then_some(json)
         }
         _ => None,
     }

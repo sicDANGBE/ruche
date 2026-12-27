@@ -1,12 +1,15 @@
 //! Paquets : des morceaux chiffrés l'un après l'autre, puis leur liste,
 //! chiffrée aussi, puis la taille de cette liste.
 
+use zstd::bulk::Compressor;
+use zstd::zstd_safe::compress_bound;
+
 use crate::chiffre::{Cles, SURPOIDS};
 use crate::index::{Contenu, PAR_FICHIER, Place};
-use crate::{CoffreError, Empreinte, Sorte};
+use crate::{CoffreError, Empreinte, MAX_MORCEAU, Sorte};
 
 /// Un paquet se ferme dès qu'il atteint 16 Mio.
-const TAILLE: usize = 16 << 20;
+pub(crate) const TAILLE: usize = 16 << 20;
 
 /// Paquet en cours de remplissage, en mémoire.
 #[derive(Debug)]
@@ -31,32 +34,50 @@ impl Paquet {
         self.numero
     }
 
-    /// Chiffre et ajoute un morceau. `clair` est la taille d'avant
-    /// compression, ou 0 si `octets` n'est pas compressé.
+    /// Vrai s'il vaut mieux l'écrire avant d'y poser `octets` de plus : un gros
+    /// arbre a son paquet, pour ne pas garder les deux en mémoire.
+    pub(crate) fn deborde(&self, octets: usize) -> bool {
+        !self.contenu.is_empty() && self.octets.len() + octets > TAILLE + MAX_MORCEAU
+    }
+
+    /// Compresse, chiffre et ajoute un morceau.
     pub(crate) fn ajouter(
         &mut self,
         cles: &Cles,
+        zstd: &mut Compressor<'static>,
         id: Empreinte,
-        octets: &[u8],
-        clair: u32,
+        clair: &[u8],
     ) -> Result<Place, CoffreError> {
         let debut = self.octets.len();
-        cles.chiffrer(octets, &mut self.octets)?;
-        // Sans perte : un paquet reste sous 16 + 128 Mio et des poussières.
+        cles.chiffrer_avec(&mut self.octets, |sortie| {
+            // Le format note 0 pour « pas compressé » : un morceau vide reste
+            // brut.
+            if clair.is_empty() {
+                return Ok(());
+            }
+            let ici = sortie.len();
+            sortie.resize(ici + compress_bound(clair.len()), 0);
+            let n = zstd
+                .compress_to_buffer(clair, &mut sortie[ici..])
+                .map_err(|_| CoffreError::Interne("compression impossible"))?;
+            sortie.truncate(ici + n);
+            Ok(())
+        })?;
+        // Sans perte : un paquet reste sous 24 + 64 Mio et des poussières.
         let place = Place {
             paquet: self.numero,
             debut: debut as u32,
             taille: (self.octets.len() - debut) as u32,
-            clair,
+            clair: clair.len() as u32,
         };
         self.contenu.push((id, place));
         Ok(place)
     }
 
-    /// Vrai s'il faut l'écrire : assez gros, ou assez de morceaux pour remplir
+    /// Vrai s'il faut l'écrire : `taille` atteinte, ou assez de morceaux pour remplir
     /// à lui seul un fichier d'index.
-    pub(crate) fn plein(&self) -> bool {
-        self.octets.len() >= TAILLE || self.contenu.len() >= PAR_FICHIER
+    pub(crate) fn plein(&self, taille: usize) -> bool {
+        self.octets.len() >= taille || self.contenu.len() >= PAR_FICHIER
     }
 
     /// Morceau chiffré, tant que le paquet n'est pas écrit.
@@ -105,19 +126,22 @@ mod tests {
         let cles = Cles::neuves().unwrap();
         let mut p = Paquet::new(0, Sorte::Arbre);
         let (a, b) = (Empreinte::de(b"a"), Empreinte::de(b"b"));
-        p.ajouter(&cles, a, b"brut", 0).unwrap();
-        let place = p.ajouter(&cles, b, b"compresse", 300).unwrap();
-        assert_eq!((place.debut, place.taille), (36, 41));
+        let mut zstd = Compressor::new(3).unwrap();
+        p.ajouter(&cles, &mut zstd, a, b"").unwrap();
+        let place = p.ajouter(&cles, &mut zstd, b, &[b'b'; 300]).unwrap();
+        assert_eq!((place.debut, place.clair), (32, 300));
+        let taille = u8::try_from(place.taille).unwrap();
+        let fin = 32 + place.taille as usize;
         let (nom, octets, _) = p.fermer(&cles).unwrap();
         assert_eq!(nom, Empreinte::de(&octets));
         let (corps, n) = octets.split_last_chunk::<4>().unwrap();
         let n = u32::from_le_bytes(*n) as usize;
-        assert_eq!(corps.len(), 77 + n);
-        let liste = cles.dechiffrer(&corps[77..]).unwrap();
+        assert_eq!(corps.len(), fin + n);
+        let liste = cles.dechiffrer(corps[fin..].to_vec()).unwrap();
         let attendu = [
-            &[1, 36, 0, 0, 0][..],
+            &[1, 32, 0, 0, 0][..],
             a.octets(),
-            &[3, 41, 0, 0, 0, 44, 1, 0, 0],
+            &[3, taille, 0, 0, 0, 44, 1, 0, 0],
             b.octets(),
         ];
         assert_eq!(liste, attendu.concat());

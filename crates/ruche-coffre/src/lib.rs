@@ -13,7 +13,6 @@ mod index;
 mod paquet;
 mod polynome;
 mod support;
-mod texte;
 mod verrou;
 
 use std::fmt;
@@ -24,8 +23,11 @@ use serde::{Deserialize, Serialize};
 pub use depot::Depot;
 pub use support::{Dossier, Support};
 
-/// Taille du plus gros morceau accepté : 128 Mio.
-pub const MAX_MORCEAU: usize = 128 << 20;
+/// Plus gros morceau de fichier : 8 Mio, comme la découpe de restic.
+pub const MAX_MORCEAU: usize = 8 << 20;
+/// Plus gros arbre : 64 Mio. Un dossier n'est pas découpé, son arbre grandit
+/// donc avec le nombre de ses fichiers.
+pub const MAX_ARBRE: usize = 64 << 20;
 
 /// Erreur d'un dépôt de sauvegarde.
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +44,9 @@ pub enum CoffreError {
     /// Contenu qui ne correspond pas à son sceau ou à son nom.
     #[error("{0} : contenu abîmé ou modifié, rien n'en a été tiré")]
     Altere(String),
+    /// Un dépôt sans mot de passe serait lisible par tous.
+    #[error("mot de passe vide : en donner un pour créer le dépôt")]
+    MotDePasseVide,
     /// Aucune clé du dépôt ne s'ouvre avec ce mot de passe.
     #[error("mot de passe refusé par ce dépôt")]
     MotDePasse,
@@ -72,9 +77,9 @@ pub enum CoffreError {
     /// Morceau absent de l'index.
     #[error("morceau {0} absent du dépôt")]
     Inconnu(Empreinte),
-    /// Morceau trop gros.
-    #[error("morceau de {0} octets : 128 Mio au plus")]
-    TropGros(usize),
+    /// Morceau trop gros : sa taille, puis la limite de sa sorte.
+    #[error("morceau de {0} octets : {1} au plus")]
+    TropGros(usize, usize),
     /// Aléa du noyau indisponible.
     #[error("aléa du noyau indisponible")]
     Alea,
@@ -99,7 +104,12 @@ impl Empreinte {
 
     /// Lit 64 chiffres hexadécimaux en minuscules, comme les écrit restic.
     pub fn lire(texte: &str) -> Option<Self> {
-        texte::hex_lu(texte).map(Empreinte)
+        let mut octets = [0; 32];
+        (texte.len() == 64).then_some(())?;
+        data_encoding::HEXLOWER
+            .decode_mut(texte.as_bytes(), &mut octets)
+            .ok()?;
+        Some(Empreinte(octets))
     }
 
     /// Octets bruts.
@@ -110,7 +120,7 @@ impl Empreinte {
 
 impl fmt::Display for Empreinte {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|o| write!(f, "{o:02x}"))
+        data_encoding::HEXLOWER.encode_display(&self.0).fmt(f)
     }
 }
 
@@ -151,4 +161,14 @@ pub enum Sorte {
     /// Description d'un dossier.
     #[serde(rename = "tree")]
     Arbre,
+}
+
+impl Sorte {
+    /// Plus grande taille en clair.
+    pub(crate) fn max(self) -> usize {
+        match self {
+            Sorte::Donnees => MAX_MORCEAU,
+            Sorte::Arbre => MAX_ARBRE,
+        }
+    }
 }

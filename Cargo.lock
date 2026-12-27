@@ -2747,6 +2747,8 @@ version = "0.3.0"
 dependencies = [
  "aes",
  "ctr",
+ "data-encoding",
+ "jiff",
  "poly1305",
  "ring",
  "scrypt",

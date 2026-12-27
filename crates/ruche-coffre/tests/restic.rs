@@ -1,91 +1,13 @@
 //! Le vrai programme `restic` relit ce que nous écrivons, et l'inverse. Son
 //! absence fait échouer ces tests.
 
+mod commun;
+mod hostile;
+
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
-use ruche_coffre::{CoffreError, Depot, Dossier, Empreinte, Sorte};
-
-const MOT_DE_PASSE: &str = "un mot de passe d'essai";
-
-/// Dossier d'essai, effacé à la fin.
-struct Essai(PathBuf);
-
-impl Essai {
-    fn new() -> Self {
-        static SUIVANT: AtomicU32 = AtomicU32::new(0);
-        let n = SUIVANT.fetch_add(1, Ordering::Relaxed);
-        let dossier = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("coffre-{}-{n}", std::process::id()));
-        fs::create_dir_all(dossier.join("depot")).unwrap();
-        Essai(dossier)
-    }
-
-    fn depot(&self) -> PathBuf {
-        self.0.join("depot")
-    }
-
-    fn support(&self) -> Arc<Dossier> {
-        Arc::new(Dossier::ouvrir(&self.depot()).unwrap())
-    }
-
-    fn creer(&self) -> Depot {
-        Depot::creer(self.support(), MOT_DE_PASSE).unwrap()
-    }
-
-    fn ouvrir(&self) -> Result<Depot, CoffreError> {
-        Depot::ouvrir(self.support(), MOT_DE_PASSE)
-    }
-
-    fn restic(&self, args: &[&str]) -> Output {
-        Command::new("restic")
-            .arg("--no-cache")
-            .arg("-r")
-            .arg(self.depot())
-            .args(args)
-            .env("RESTIC_PASSWORD", MOT_DE_PASSE)
-            .output()
-            .expect("le programme `restic` doit être installé (apt install restic)")
-    }
-
-    /// Lance restic, qui doit réussir, et rend sa sortie.
-    fn restic_ok(&self, args: &[&str]) -> Vec<u8> {
-        let s = self.restic(args);
-        assert!(
-            s.status.success(),
-            "restic {args:?} : {}{}",
-            String::from_utf8_lossy(&s.stdout),
-            String::from_utf8_lossy(&s.stderr)
-        );
-        s.stdout
-    }
-
-    /// Fichiers d'un dossier du dépôt, sous-dossiers compris.
-    fn fichiers(&self, dossier: &str) -> Vec<PathBuf> {
-        fn suivre(d: &Path, liste: &mut Vec<PathBuf>) {
-            for e in fs::read_dir(d).into_iter().flatten() {
-                let p = e.unwrap().path();
-                if p.is_dir() {
-                    suivre(&p, liste);
-                } else {
-                    liste.push(p);
-                }
-            }
-        }
-        let mut liste = Vec::new();
-        suivre(&self.depot().join(dossier), &mut liste);
-        liste
-    }
-}
-
-impl Drop for Essai {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use commun::Essai;
+use ruche_coffre::{CoffreError, Depot, Empreinte, Sorte};
 
 /// Octets sans motif, toujours les mêmes pour une graine.
 fn hasard(taille: usize, graine: u64) -> Vec<u8> {
@@ -138,18 +60,25 @@ fn remplir(essai: &Essai, taille: usize) -> (Vec<u8>, Vec<Empreinte>) {
     (contenu, ids)
 }
 
+/// restic relit un dépôt de `taille` octets, fait d'au moins `paquets`.
+fn relu_par_restic(taille: usize, paquets: usize) {
+    let essai = Essai::new();
+    let (contenu, _) = remplir(&essai, taille);
+    let sortie = essai.restic_ok(&["check", "--read-data"]);
+    let sortie = String::from_utf8_lossy(&sortie);
+    assert!(sortie.contains("no errors were found"), "{sortie}");
+    assert!(essai.restic_ok(&["dump", "latest", "/fichier"]) == contenu);
+    assert!(essai.fichiers("data").len() >= paquets);
+}
+
 #[test]
 fn restic_reads_what_we_write() {
-    // 10 Mo tiennent dans un paquet, 60 Mo en demandent plusieurs.
-    for (taille, paquets) in [(10_000_000, 2), (60_000_000, 3)] {
-        let essai = Essai::new();
-        let (contenu, _) = remplir(&essai, taille);
-        let sortie = essai.restic_ok(&["check", "--read-data"]);
-        let sortie = String::from_utf8_lossy(&sortie);
-        assert!(sortie.contains("no errors were found"), "{sortie}");
-        assert!(essai.restic_ok(&["dump", "latest", "/fichier"]) == contenu);
-        assert!(essai.fichiers("data").len() >= paquets);
-    }
+    relu_par_restic(10_000_000, 2);
+}
+
+#[test]
+fn restic_reads_several_packs() {
+    relu_par_restic(60_000_000, 3);
 }
 
 #[test]
@@ -281,6 +210,9 @@ fn wrong_password_is_refused() {
     assert!(matches!(e, CoffreError::MotDePasse), "{e}");
     let e = Depot::creer(essai.support(), "un autre").unwrap_err();
     assert!(matches!(e, CoffreError::DejaLa), "{e}");
+    let e = Depot::creer(Essai::new().support(), "").unwrap_err();
+    assert!(matches!(e, CoffreError::MotDePasseVide), "{e}");
+    essai.restic_ok(&["check", "--read-data"]);
     let vide = Essai::new();
     let e = vide.ouvrir().unwrap_err();
     assert!(matches!(e, CoffreError::Absent), "{e}");
@@ -304,7 +236,7 @@ fn restic_respects_our_lock() {
     );
     depot.cloturer().unwrap();
     assert!(essai.fichiers("locks").is_empty());
-    essai.restic_ok(&["check"]);
+    essai.restic_ok(&["check", "--read-data"]);
     // Abandon sans clôture : le verrou part aussi.
     depot.deposer(Sorte::Donnees, b"abandon").unwrap();
     drop(depot);

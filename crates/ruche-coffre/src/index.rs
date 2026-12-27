@@ -14,6 +14,11 @@ use crate::{CoffreError, Empreinte, Sorte, Support};
 
 /// Morceaux par fichier d'index, au plus.
 pub(crate) const PAR_FICHIER: usize = 50_000;
+/// Paquets par fichier d'index, au plus : 1 Gio. Une copie coupée reprend au
+/// dernier index écrit.
+const PAQUETS_PAR_FICHIER: usize = 64;
+/// Plus gros fichier d'index lu. Celui de 50 000 morceaux fait 9 Mio en clair.
+const MAX_FICHIER: usize = 64 << 20;
 const DOSSIER: &str = "index";
 
 /// Place d'un morceau dans un paquet.
@@ -96,7 +101,7 @@ impl Index {
         let mut index = Index::default();
         let mut numeros = HashMap::new();
         for nom in noms(support, DOSSIER)? {
-            let json = relire(support, cles, DOSSIER, &nom)?;
+            let json = relire(support, cles, DOSSIER, &nom, MAX_FICHIER)?;
             index
                 .ajouter(&json, &mut numeros)
                 .ok_or_else(|| CoffreError::Altere(format!("{DOSSIER}/{nom}")))?;
@@ -193,6 +198,9 @@ impl Index {
         }
         self.en_attente += contenu.len();
         self.a_ecrire.push((numero, sorte, contenu));
+        if self.a_ecrire.len() >= PAQUETS_PAR_FICHIER {
+            self.ecrire(support, cles)?;
+        }
         Ok(())
     }
 
@@ -201,7 +209,7 @@ impl Index {
         if self.a_ecrire.is_empty() {
             return Ok(());
         }
-        let packs = self.a_ecrire.iter().filter_map(|(numero, sorte, contenu)| {
+        let packs = self.a_ecrire.iter().map(|(numero, sorte, contenu)| {
             let blobs = contenu.iter().map(|(id, place)| MorceauEcrit {
                 id: *id,
                 sorte: *sorte,
@@ -209,13 +217,15 @@ impl Index {
                 length: place.taille,
                 uncompressed_length: place.clair,
             });
-            Some(PaquetEcrit {
-                id: *self.paquet(*numero)?,
+            Ok(PaquetEcrit {
+                id: *self
+                    .paquet(*numero)
+                    .ok_or(CoffreError::Interne("paquet sans nom dans l'index"))?,
                 blobs: blobs.collect(),
             })
         });
         let fichier = FichierIndex {
-            packs: Some(packs.collect()),
+            packs: Some(packs.collect::<Result<_, CoffreError>>()?),
         };
         let json = serde_json::to_vec(&fichier)
             .map_err(|_| CoffreError::Interne("index impossible à écrire"))?;
@@ -258,7 +268,9 @@ impl Index {
 
 #[derive(Serialize, Deserialize)]
 struct FichierIndex {
-    /// `null` dans un index vide écrit par restic.
+    /// `null` dans un index vide écrit par restic, mais jamais absent : serde
+    /// ne l'exige que si la lecture est nommée.
+    #[serde(deserialize_with = "Option::deserialize")]
     packs: Option<Vec<PaquetEcrit>>,
 }
 
@@ -345,10 +357,12 @@ mod tests {
         }
         let index = Index::charger(&support, &cles).unwrap();
         assert_eq!(index.places(&morceau).count(), 1);
-        ranger(&support, &cles, DOSSIER, b"{\"packs\":[{}]}").unwrap();
-        assert!(matches!(
-            Index::charger(&support, &cles),
-            Err(CoffreError::Altere(_))
-        ));
+        // Sans `packs`, ce n'est pas un index vide : c'est autre chose.
+        for faux in [r#"{"packs":[{}]}"#, "{}", r#"{"paquets":[]}"#] {
+            let nom = ranger(&support, &cles, DOSSIER, faux.as_bytes()).unwrap();
+            let r = Index::charger(&support, &cles);
+            assert!(matches!(r, Err(CoffreError::Altere(_))), "{faux}");
+            support.effacer(&format!("{DOSSIER}/{nom}")).unwrap();
+        }
     }
 }
