@@ -26,6 +26,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Réglages** : un objet `config` garde des fichiers et des valeurs, comme un ConfigMap de
+  Kubernetes. Un service les reçoit par `[configs]` (des fichiers dans un dossier) ou `env_de`
+  (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient
+  avec ses anciens réglages. `{ depuis = "nginx.conf" }` prend un fichier à côté du TOML.
+  [Guide](docs/guide-depuis-kubernetes.md#les-réglages), `ruche explain config`.
 - **Un vrai cluster** : chaque machine reliée tient une copie des réglages. Si le maître est perdu,
   la suivante prend la suite, puis le maître choisi reprend son rôle à son retour. Il faut trois
   machines pour cela. `ruche node ordre` choisit le maître, `ruche node role` change le rôle d'une
@@ -77,8 +82,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   qu'elle n'a pas reçu de nouveau projet depuis la mise à jour : la 0.3.0 lui donnerait des adresses
   et des identifiants déjà pris.
 
+- Dès la première `config`, l'état ne se relit plus avec une version plus ancienne. Dans un cluster,
+  Ruche refuse la première tant qu'une machine n'est pas en 0.4.0.
+
 ### Limites
 
+- Une `config` n'est pas chiffrée : un mot de passe reste un `secret`.
 - Les services tournent tous sur la machine qui a créé le cluster. Leur choix machine par machine
   arrive dans la version suivante.
 
