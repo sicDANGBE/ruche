@@ -6,7 +6,7 @@
 
 use data_encoding::BASE64URL_NOPAD;
 use ruche_lien::ClePublique;
-use ruche_state::Store;
+use ruche_state::{Placement, Store};
 use serde::{Deserialize, Serialize};
 
 const PREFIXE: &str = "ruche1.";
@@ -79,8 +79,13 @@ pub fn completer(adresse: &str) -> Result<String, String> {
 
 /// Adresses où cette machine est sans doute joignable : les noms de ses
 /// portes, publics, puis les adresses de ses cartes réseau.
-pub fn devinees(store: &Store, locales: &[std::net::Ipv4Addr], port: u16) -> Vec<String> {
-    let mut noms: Vec<String> = crate::edge::hosts(store).into_keys().collect();
+pub fn devinees(
+    store: &Store,
+    ici: &Placement,
+    locales: &[std::net::Ipv4Addr],
+    port: u16,
+) -> Vec<String> {
+    let mut noms: Vec<String> = crate::edge::hosts(store, ici).into_keys().collect();
     noms.retain(|n| !n.starts_with("*."));
     noms.truncate(4);
     noms.into_iter()
@@ -158,7 +163,7 @@ mod tests {
         }
         let locales = ["192.168.1.4".parse().unwrap()];
         assert_eq!(
-            devinees(&s, &locales, 443),
+            devinees(&s, &Placement::Seule, &locales, 443),
             ["blog.test:443", "site.test:443", "192.168.1.4:443"]
         );
     }

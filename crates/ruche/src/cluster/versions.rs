@@ -22,6 +22,9 @@ pub(super) struct Offre {
     pub refaire: bool,
     /// Registre que suit le maître.
     pub registre: Registre,
+    /// Dernière entrée du journal du maître : la copie est entière une fois
+    /// qu'elle l'a.
+    pub derniere: u64,
 }
 
 /// Réponse de la copie.

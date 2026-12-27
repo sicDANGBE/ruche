@@ -1306,3 +1306,116 @@ fn a_stop_kept_in_backup_mode_yields_to_a_newer_order() {
         "l'ancien ordre est repassé devant"
     );
 }
+
+/// Service `nom` de `maison`, avec ces lignes en plus.
+fn service(nom: &str, node: Option<&str>, fin: &str) -> String {
+    let node = node.map_or(String::new(), |n| format!("node = \"{n}\"\n"));
+    let s = SERVICE.replace("\"web\"", &format!("\"{nom}\""));
+    s.replace("[image]", &format!("{node}[image]")) + fin
+}
+
+const VOLUME: &str = "[volumes.data]\npath = \"/data\"\n";
+
+/// Machine d'un service, et celle qu'il quitte, vues de `m`.
+fn place(m: &Machine, nom: &str) -> Option<(String, Option<String>)> {
+    let v = etat(m);
+    let s = v["services"].as_array()?.iter().find(|s| s["nom"] == nom)?;
+    let texte = |c: &str| s[c].as_str().map(str::to_owned);
+    Some((texte("machine")?, texte("quitte")))
+}
+
+fn est_sur(m: &Machine, nom: &str, machine: &str) -> bool {
+    place(m, nom) == Some((machine.into(), None))
+}
+
+fn appliquer_refuse(m: &Machine, toml: &str, code: &str) {
+    let f = m.data.with_extension("toml");
+    std::fs::write(&f, toml).unwrap();
+    let o = m.commande().args(["apply", "-f"]).arg(&f).output();
+    refuse(&o.unwrap(), code);
+}
+
+#[test]
+fn services_are_placed_on_a_chosen_machine() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c) = trio(d.path());
+    let nom = mon_nom(&a);
+    jusqua("copies", || {
+        [&a, &b, &c]
+            .iter()
+            .all(|m| m.noeuds().iter().all(|n| n["copie"] != "attente"))
+    });
+    a.appliquer(MAISON);
+    a.appliquer(&service("web", None, ""));
+    a.appliquer(&service("base", Some("b"), VOLUME));
+    // Une machine reliée donne les ordres comme le maître.
+    jusqua("maison", || connait(&b, "maison"));
+    b.appliquer(&service("api", Some("c"), ""));
+    appliquer_refuse(&b, &service("x", Some("pcc"), ""), "R1526");
+    appliquer_refuse(&a, &service("base", Some("c"), VOLUME), "R1527");
+    for m in [&a, &b, &c] {
+        jusqua("placés", || {
+            est_sur(m, "web", &nom) && est_sur(m, "base", "b") && est_sur(m, "api", "c")
+        });
+    }
+    // Un autre maître ne déplace rien, mais reçoit les nouveaux services.
+    a.ok(&["node", "ordre", "b", &nom, "c"]);
+    jusqua("b maître", || maitre(&a).as_deref() == Some("b"));
+    b.appliquer(&service("neuf", None, ""));
+    b.appliquer(&service("web", None, ""));
+    jusqua("neuf", || est_sur(&a, "neuf", "b"));
+    assert!(est_sur(&a, "web", &nom) && est_sur(&b, "web", &nom));
+    // Sans volume, il change de machine une fois l'autre prête.
+    b.appliquer(&service("web", Some("c"), ""));
+    for m in [&a, &b, &c] {
+        jusqua("web sur c", || est_sur(m, "web", "c"));
+    }
+    let t = a.ok(&["status"]);
+    assert!(t.contains("MACHINE") && !t.contains("ne répond pas"), "{t}");
+    // Un témoin ne voit pas ce que font les autres.
+    b.ok(&["node", "role", "c", "temoin"]);
+    jusqua("témoin", || c.ok(&["status"]).contains("n'a rien dit"));
+    // Absente : son dernier état, avec son âge.
+    drop(c);
+    jusqua("absente", || {
+        a.ok(&["status"])
+            .contains("c ne répond pas : c'est son état")
+    });
+}
+
+#[test]
+fn an_evicted_machine_leaves_its_services_waiting() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c) = trio_votant(d.path());
+    a.appliquer(MAISON);
+    a.appliquer(&service("web", Some("c"), ""));
+    a.appliquer(&service("base", Some("c"), VOLUME));
+    jusqua("copie", || est_sur(&b, "base", "c"));
+    drop(c);
+    let t = a.ok(&["node", "evict", "c"]);
+    assert!(t.contains("nulle part") && t.contains("maison/web"), "{t}");
+    assert!(t.contains("à l'arrêt"), "{t}");
+    let base = |m: &Machine| {
+        let v = etat(m);
+        let s = v["services"].as_array().unwrap().iter();
+        s.clone().find(|s| s["nom"] == "base").unwrap()["arrete"].clone()
+    };
+    assert_eq!(base(&a), "node evict");
+    // Le choix est à refaire, puis `ruche start` pour ceux qui ont des données.
+    a.appliquer(&service("web", Some("b"), ""));
+    a.appliquer(&service("base", Some("b"), VOLUME));
+    jusqua("sur b", || {
+        est_sur(&b, "web", "b") && est_sur(&b, "base", "b")
+    });
+    assert_eq!(base(&b), "node evict");
+}
+
+#[test]
+fn a_machine_alone_has_no_other_place() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Machine::neuve(d.path(), "a");
+    a.appliquer(MAISON);
+    appliquer_refuse(&a, &service("web", Some("a"), ""), "R1526");
+    a.appliquer(SERVICE);
+    assert_eq!(etat(&a)["services"][0]["machine"], Value::Null);
+}

@@ -12,7 +12,7 @@ use ruche_core::NamespacePath;
 use ruche_proxy::acme::{AcmeConfig, CertStorage, CertStore, Outcome};
 use ruche_proxy::egress::{EGRESS_PORT, Egress};
 use ruche_proxy::{IngressConfig, RouteTable};
-use ruche_state::{Command, StateNode, Store};
+use ruche_state::{Command, Placement, StateNode, Store};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tokio::sync::{mpsc, watch};
@@ -108,10 +108,12 @@ impl CertStorage for StateCerts {
 
 /// Noms d'hôte des portes (certificats à obtenir) ; faux si tous les services
 /// derrière ce nom sont arrêtés.
-pub(crate) fn hosts(state: &Store) -> BTreeMap<String, bool> {
+pub(crate) fn hosts(state: &Store, place: &Placement) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
     for v in state.list(Kind::Porte, None) {
-        if let Object::Porte(p) = &v.value {
+        if let Object::Porte(p) = &v.value
+            && crate::routes::porte_ici(state, place, p)
+        {
             let (Listen::Https { host, .. } | Listen::Tls { host, .. }) = &p.listen;
             let runs = state.stopped(&p.namespace, &p.target.service).is_none();
             *out.entry(host.to_ascii_lowercase()).or_default() |= runs;
@@ -151,9 +153,9 @@ async fn acme_loop(
             }
             continue;
         }
-        let hosts = match state.sert() {
-            true => hosts(&state.read()),
-            false => BTreeMap::new(),
+        let hosts = {
+            let etat = state.read();
+            hosts(&etat, &state.placement(&etat))
         };
         for (host, runs) in hosts {
             // Service arrêté : son certificat reste servi et renouvelé, mais un
@@ -297,7 +299,7 @@ mod tests {
             );
         }
         let ns = "a/x".parse().unwrap();
-        let shown = |s: &Store| hosts(s).into_iter().collect::<Vec<_>>();
+        let shown = |s: &Store| hosts(s, &Placement::Seule).into_iter().collect::<Vec<_>>();
         let (un, deux) = ("un.test".to_owned(), "deux.test".to_owned());
         s.apply(Command::stop(&ns, &"web".parse().unwrap(), "alice"));
         assert_eq!(shown(&s), [(deux.clone(), false), (un.clone(), true)]);

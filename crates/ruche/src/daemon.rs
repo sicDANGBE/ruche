@@ -256,6 +256,12 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         )));
     }
 
+    let operator: Arc<dyn ruche_api::Operator> = match &subsystems {
+        Some(n) => n.operator.clone(),
+        None => Arc::new(NoOperator),
+    };
+    cluster.exploiter(operator.clone());
+
     let listener = bind_socket(
         &o.socket,
         nix::unistd::Group::from_name(API_GROUP)
@@ -275,10 +281,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         },
         images: Arc::new(images),
         journal: o.data.clone(),
-        operator: match &subsystems {
-            Some(n) => n.operator.clone(),
-            None => Arc::new(NoOperator),
-        },
+        operator,
         sessions: Arc::default(),
         refusals: Arc::default(),
         sealer: keyring.clone(),
@@ -286,7 +289,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             let own = nix::unistd::geteuid().as_raw();
             let state = state.clone();
             Arc::new(move |uid, _gid| {
-                crate::people::identity(&state.read(), uid, own, state.sert())
+                let etat = state.read();
+                crate::people::identity(&etat, uid, own, &state.placement(&etat))
             })
         },
         validate: Arc::new(crate::routes::check),

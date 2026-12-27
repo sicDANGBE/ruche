@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use ruche_config::{
-    Diagnostic, DroitSpec, EnvolSpec, Kind, Listen, NamespaceSpec, Object, PersonneSpec,
+    Diagnostic, DroitSpec, EnvolSpec, Kind, Listen, NamespaceSpec, Object, ObjectKey, PersonneSpec,
     PolicySpec, PorteSpec, SecretSpec, ServiceSpec, TlsVersion, Usage,
 };
 use ruche_core::NamespacePath;
@@ -14,7 +14,7 @@ use ruche_proxy::cidr::Cidr;
 use ruche_proxy::table::{EgressNamespace, EgressRule, HttpsRoute, TlsRoute};
 use ruche_proxy::validate::{PorteContext, effective_domains, validate_envol, validate_porte};
 use ruche_proxy::{ProxyError, RouteTable};
-use ruche_state::Store;
+use ruche_state::{Placement, Registre, Store};
 
 /// Politique socle (`policy` du namespace plateforme), ou ses valeurs par défaut.
 pub fn policy(store: &Store) -> PolicySpec {
@@ -141,11 +141,18 @@ fn people(store: &Store) -> Vec<PersonneSpec> {
         .collect()
 }
 
-/// Un uid désigne une seule personne : l'audit doit dire qui.
+/// Un uid désigne une seule personne sur chaque machine : l'audit doit dire
+/// qui.
 fn same_uid(store: &Store, p: &PersonneSpec) -> Vec<Diagnostic> {
+    let r = Registre::lire(store);
+    let place = match ruche_api::machine(r.as_ref(), p.node.as_ref()) {
+        Ok(place) => place,
+        Err(d) => return vec![*d],
+    };
+    let la = |o: &PersonneSpec| r.as_ref().and_then(|r| r.place(o.node.as_ref())) == place;
     people(store)
         .into_iter()
-        .filter(|o| o.uid == p.uid && o.name != p.name)
+        .filter(|o| o.uid == p.uid && o.name != p.name && la(o))
         .map(|o| {
             let mut d = Diagnostic::error(
                 "R1101",
@@ -238,9 +245,27 @@ fn upstreams(live: &Live<'_>, ns: &NamespacePath, service: &str, port: u16) -> V
         .unwrap_or_default()
 }
 
+/// Vrai si cette machine répond pour cette porte : elle suit son service.
+pub fn porte_ici(store: &Store, place: &Placement, p: &PorteSpec) -> bool {
+    let cle = ObjectKey {
+        kind: Kind::Service,
+        namespace: p.namespace.clone(),
+        name: p.target.service.clone(),
+    };
+    match store.get(&cle).map(|v| &v.value) {
+        Some(Object::Service(s)) => place.repond(store, s),
+        _ => place.ici(None),
+    }
+}
+
 /// Table de routage. Attribue (et libère) les ports des portes `tls` dans
 /// `ports` ; renvoie aussi les messages à journaliser (attribution, refus).
-pub fn table(store: &Store, live: &Live<'_>, ports: &mut PortRange) -> (RouteTable, Vec<String>) {
+pub fn table(
+    store: &Store,
+    place: &Placement,
+    live: &Live<'_>,
+    ports: &mut PortRange,
+) -> (RouteTable, Vec<String>) {
     let policy = policy(store);
     let mut t = RouteTable {
         tls_min: policy.tls_min,
@@ -261,7 +286,7 @@ pub fn table(store: &Store, live: &Live<'_>, ports: &mut PortRange) -> (RouteTab
         .iter()
         .filter_map(|s| s.parse().ok())
         .collect();
-    for p in &all {
+    for p in all.iter().filter(|p| porte_ici(store, place, p)) {
         let up = upstreams(live, &p.namespace, p.target.service.as_str(), p.target.port);
         match &p.listen {
             Listen::Https { host, path, http } => t.https.push(HttpsRoute {
@@ -482,7 +507,7 @@ mod tests {
             subnets: &[(ns.clone(), "10.88.1.0/24".parse().unwrap())],
             twins: &[(ns, "10.88.1.9".parse().unwrap())],
         };
-        let (t, _) = table(&s, &live, &mut PortRange::default());
+        let (t, _) = table(&s, &Placement::Seule, &live, &mut PortRange::default());
         let ok = |ip: &str, host: &str, port: u16| {
             t.egress_allowed(ip.parse().unwrap(), host, port).is_ok()
         };
@@ -520,7 +545,7 @@ mod tests {
             twins: &[],
         };
         let mut ports = PortRange::default();
-        let (t, log) = table(&s, &live, &mut ports);
+        let (t, log) = table(&s, &Placement::Seule, &live, &mut ports);
         assert_eq!(t.tls_min, TlsVersion::V1_3);
         assert_eq!(t.rate_limit_per_ip, 50);
         let r = t.https_route("www.example.org", "/x").expect("route https");
@@ -538,11 +563,47 @@ mod tests {
         );
         assert_eq!(t.egress.len(), 1);
         // Stable au tour suivant, sans nouveau message ; libéré à la suppression.
-        let (_, log) = table(&s, &live, &mut ports);
+        let (_, log) = table(&s, &Placement::Seule, &live, &mut ports);
         assert!(log.is_empty(), "{log:?}");
         let s = store(&[NS, SITE, POLICY, &web()]);
-        let (t, _) = table(&s, &live, &mut ports);
+        let (t, _) = table(&s, &Placement::Seule, &live, &mut ports);
         assert!(t.tls.is_empty());
         assert!(ports.assigned_ports().is_empty(), "port rendu");
+    }
+
+    #[test]
+    fn porte_follows_its_service() {
+        let k = |b| ruche_lien::ClePublique::depuis([b; 32]);
+        let mut registre = ruche_state::Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
+        registre.ajouter(
+            "pc".parse().unwrap(),
+            k(2),
+            ruche_lien::Role::Confiance,
+            vec![],
+        );
+        let sur = |moi| Placement::Cluster {
+            moi,
+            registre: registre.clone(),
+        };
+        let live = Live {
+            endpoints: &BTreeMap::new(),
+            addr: &|_| None,
+            subnets: &[],
+            twins: &[],
+        };
+        let a_la_porte = |s: &Store, moi| {
+            let (t, _) = table(s, &sur(moi), &live, &mut PortRange::default());
+            t.https_route("www.example.org", "/").is_some()
+        };
+        let la_bas = web().replace("ports =", "node = \"pc\"\nports =");
+        let mut s = store(&[NS, SITE, POLICY, &web(), &https("www.example.org")]);
+        assert!(a_la_porte(&s, 1) && !a_la_porte(&s, 2));
+        // La porte reste sur l'ancienne machine tant que la nouvelle démarre.
+        let (ns, nom) = ("maison/site".parse().unwrap(), "web".parse().unwrap());
+        s.apply(Command::quitter(&ns, &nom, 1, 2));
+        s.apply(Command::Put(Box::new(obj(&la_bas))));
+        assert!(a_la_porte(&s, 1) && !a_la_porte(&s, 2));
+        s.apply(Command::arrive(&ns, &nom));
+        assert!(!a_la_porte(&s, 1) && a_la_porte(&s, 2));
     }
 }

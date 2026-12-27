@@ -83,7 +83,9 @@ impl Placement {
         let quitte = trajet.filter(|t| Some(t.vers) == machine && t.de != t.vers);
         Some(Place {
             machine,
-            quitte: quitte.map(|t| t.de).filter(|i| registre.numero(*i).is_some()),
+            quitte: quitte
+                .map(|t| t.de)
+                .filter(|i| registre.numero(*i).is_some()),
         })
     }
 

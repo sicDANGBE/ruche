@@ -21,15 +21,16 @@ use ruche_authz::{Identity, Verb};
 use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath, human};
 use ruche_journal::Level;
-use ruche_state::{Command, StateError};
+use ruche_state::{Command, Placement, StateError, Store};
 use serde_json::{Value, json};
 
 use crate::audit::unavailable;
+use crate::noeud::EtatRecu;
 use crate::server::{ApiContext, Body, Who, coded, json_body, note, record, stored, verb_check};
 use crate::session::{Live, OpenError};
 
 /// État d'un service sur ce nœud.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServiceView {
     /// Instances et leur état, en un mot (`prête`, `démarrage`…).
     pub instances: Vec<(String, String)>,
@@ -100,34 +101,106 @@ impl Operator for NoOperator {
 }
 
 /// Services que l'appelant peut lire, avec leur état.
-pub(crate) fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
+pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
     let views = ctx.operator.services();
+    let ailleurs = ctx.noeuds.etats().await;
     let state = ctx.state.read();
+    let placement = ctx.state.placement(&state);
     let keys = state.list(Kind::Service, None).into_iter();
-    keys.map(|v| v.value.key())
-        .filter(|k| verb_check(id, Verb::Read, k).is_ok())
-        .map(|k| {
-            let view = views
-                .as_ref()
-                .and_then(|v| v.get(&format!("{}/{}", k.namespace, k.name)));
-            let v = view.cloned().unwrap_or_default();
-            let instances: Vec<Value> = v
-                .instances
-                .iter()
-                .map(|(id, etat)| json!({ "id": id, "etat": etat }))
-                .collect();
+    keys.map(|v| (v.value.key(), &v.value))
+        .filter(|(k, _)| verb_check(id, Verb::Read, k).is_ok())
+        .map(|(k, o)| {
+            let (machine, quitte) = machines(&placement, &state, o);
+            let nom = format!("{}/{}", k.namespace, k.name);
+            let vues = Vues::de(&nom, views.as_ref(), &ailleurs, [&machine, &quitte]);
             json!({
                 "namespace": k.namespace,
                 "nom": k.name,
-                "connu": view.is_some(),
-                "pretes": v.ready,
-                "instances": instances,
-                "message": v.message,
+                "connu": vues.connu,
+                "pretes": vues.pretes,
+                "instances": vues.instances,
+                "message": vues.message,
                 "arrete": state.stopped(&k.namespace, &k.name),
-                "avertissements": v.warnings,
+                "avertissements": vues.avertissements,
+                "machine": machine,
+                "quitte": quitte,
+                "vu_il_y_a": vues.il_y_a,
+                "invisible": vues.invisible,
             })
         })
         .collect()
+}
+
+/// Un service, tel que le disent les machines qui le font tourner.
+#[derive(Default)]
+struct Vues {
+    connu: bool,
+    pretes: usize,
+    instances: Vec<Value>,
+    message: Option<String>,
+    avertissements: Vec<String>,
+    /// Secondes depuis que sa machine ne répond plus.
+    il_y_a: Option<u64>,
+    /// Sa machine n'a rien dit : elle n'a pas répondu, ou n'a pas à le faire.
+    invisible: bool,
+}
+
+impl Vues {
+    fn de(
+        nom: &str,
+        ici: Option<&BTreeMap<String, ServiceView>>,
+        ailleurs: &BTreeMap<String, EtatRecu>,
+        machines: [&Option<String>; 2],
+    ) -> Vues {
+        let mut v = Vues::default();
+        let machines: Vec<&String> = machines.into_iter().flatten().collect();
+        if machines.is_empty() || ailleurs.is_empty() {
+            v.ajouter(ici.and_then(|s| s.get(nom)), None);
+            return v;
+        }
+        v.invisible = !ailleurs.contains_key(machines[0]);
+        for (i, m) in machines.into_iter().enumerate() {
+            let Some(recu) = ailleurs.get(m) else {
+                continue;
+            };
+            let services = recu.etat.services.as_ref();
+            v.ajouter(services.and_then(|s| s.get(nom)), Some(m));
+            if i == 0 {
+                v.il_y_a = recu.il_y_a;
+            }
+        }
+        v
+    }
+
+    fn ajouter(&mut self, vue: Option<&ServiceView>, machine: Option<&String>) {
+        let Some(vue) = vue else { return };
+        self.connu = true;
+        self.pretes += vue.ready;
+        for (id, etat) in &vue.instances {
+            let mut i = json!({ "id": id, "etat": etat });
+            if let Some(m) = machine {
+                i["machine"] = json!(m);
+            }
+            self.instances.push(i);
+        }
+        if self.message.is_none() {
+            self.message.clone_from(&vue.message);
+        }
+        self.avertissements.extend(vue.warnings.iter().cloned());
+    }
+}
+
+/// Machine d'un service, et celle qu'il quitte s'il est en train d'en changer.
+/// Rien hors d'un cluster.
+fn machines(p: &Placement, etat: &Store, o: &Object) -> (Option<String>, Option<String>) {
+    let (Placement::Cluster { registre, .. }, Object::Service(s)) = (p, o) else {
+        return (None, None);
+    };
+    let nom = |id| registre.numero(id).map(|m| m.nom.to_string());
+    let place = p.de(etat, s);
+    let machine = place.and_then(|p| nom(p.machine?));
+    let voulue = || s.node.as_ref().map(ToString::to_string);
+    (machine.or_else(voulue), place.and_then(|p| nom(p.quitte?)))
 }
 
 pub(crate) fn key(ns: &NamespacePath, name: &Name) -> ObjectKey {
@@ -218,7 +291,7 @@ pub(crate) async fn stop_or_start(
             false => Command::start(ns, name),
         };
         // Sans maître, un service d'ici s'arrête quand même.
-        ici = ctx.state.sert() && ctx.noeuds.sauvegarde().is_some();
+        ici = lance_ici(ctx, &key) && ctx.noeuds.sauvegarde().is_some();
         let fait = match ici {
             true => ctx.noeuds.retenir(&command).map_err(StateError::Raft),
             false => ctx.state.write(command).await.map(drop),
@@ -233,6 +306,15 @@ pub(crate) async fn stop_or_start(
         StatusCode::OK,
         json!({ "key": target, "change": change, "ici": ici }),
     )
+}
+
+/// Vrai si cette machine fait tourner ce service.
+fn lance_ici(ctx: &ApiContext, key: &ObjectKey) -> bool {
+    let etat = ctx.state.read();
+    match etat.get(key).map(|v| &v.value) {
+        Some(Object::Service(s)) => ctx.state.placement(&etat).lance(&etat, s),
+        _ => false,
+    }
 }
 
 /// Rappel à qui redéclare un service arrêté.
@@ -259,11 +341,18 @@ fn system_share(total: u64) -> u64 {
 /// Dit seulement quand cette déclaration en promet davantage. Un avertissement
 /// et non un refus : une limite n'est pas toujours atteinte.
 pub(crate) fn overpromised(ctx: &ApiContext, new: &ServiceSpec) -> Option<Diagnostic> {
-    let total = ctx.operator.memory()?;
     let state = ctx.state.read();
+    let places = ctx.state.placement(&state);
     if state.stopped(&new.namespace, &new.name).is_some() {
         return None;
     }
+    let sur = places.de(&state, new).and_then(|p| p.machine);
+    let total = match &places {
+        Placement::Cluster { moi, registre } if sur != Some(*moi) => {
+            ctx.noeuds.memoire(registre.numero(sur?)?.nom.as_str())?
+        }
+        _ => ctx.operator.memory()?,
+    };
     let (mut others, mut before) = (0u64, 0u64);
     for v in state.list(Kind::Service, None) {
         let Object::Service(s) = &v.value else {
@@ -271,7 +360,9 @@ pub(crate) fn overpromised(ctx: &ApiContext, new: &ServiceSpec) -> Option<Diagno
         };
         if s.namespace == new.namespace && s.name == new.name {
             before = s.resources.memory.0;
-        } else if state.stopped(&s.namespace, &s.name).is_none() {
+        } else if places.de(&state, s).and_then(|p| p.machine) == sur
+            && state.stopped(&s.namespace, &s.name).is_none()
+        {
             others = others.saturating_add(s.resources.memory.0);
         }
     }
@@ -678,6 +769,42 @@ mod tests {
         assert_eq!(text(t.next().unwrap()), ["vidé"], "journal vidé");
         write!(f, "fin").unwrap();
         assert_eq!(text(t.finish()), ["fin"]);
+    }
+
+    #[test]
+    fn status_merges_what_machines_say() {
+        let vue = |id: &str, etat: &str, ready| ServiceView {
+            instances: vec![(id.into(), etat.into())],
+            ready,
+            ..ServiceView::default()
+        };
+        let sur = |v: ServiceView, il_y_a| EtatRecu {
+            etat: crate::noeud::EtatMachine {
+                services: Some([("a/web".to_owned(), v)].into()),
+                memoire: None,
+            },
+            il_y_a,
+        };
+        let ici = BTreeMap::from([("a/web".to_owned(), vue("web-1", "prête", 1))]);
+        let nom = |m: &str| Some(m.to_owned());
+        // Seule : rien ne nomme de machine.
+        let v = Vues::de("a/web", Some(&ici), &BTreeMap::new(), [&None, &None]);
+        assert_eq!((v.connu, v.pretes, v.invisible), (true, 1, false));
+        assert_eq!(
+            v.instances,
+            [json!({ "id": "web-1", "etat": "prête" })],
+            "comme avant"
+        );
+        // En déménagement : les deux machines comptent.
+        let tous = BTreeMap::from([
+            ("dsm01".to_owned(), sur(vue("web-1", "prête", 1), None)),
+            ("pc".to_owned(), sur(vue("web-2", "démarrage", 0), Some(40))),
+        ]);
+        let v = Vues::de("a/web", None, &tous, [&nom("pc"), &nom("dsm01")]);
+        assert_eq!((v.pretes, v.instances.len(), v.il_y_a), (1, 2, Some(40)));
+        // Rien de reçu : on ne dit pas qu'il est à l'arrêt.
+        let v = Vues::de("a/web", None, &tous, [&nom("ionos"), &None]);
+        assert!(v.invisible && !v.connu);
     }
 
     #[test]

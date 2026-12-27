@@ -1009,7 +1009,10 @@ impl StateNode {
         let etat = self.read();
         let ici = (self.en_cluster()).then(|| lire_tete(&etat, id)).flatten();
         // Celle d'avant le cluster appartient à la machine qui l'a créé.
-        ici.or_else(|| etat.audit_head().filter(|_| self.placement(&etat).ici(None)))
+        ici.or_else(|| {
+            etat.audit_head()
+                .filter(|_| self.placement(&etat).ici(None))
+        })
     }
 
     /// Inscrit la dernière entrée du journal d'audit de cette machine. Un

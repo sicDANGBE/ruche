@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ruche_config::{Kind, Object, ServiceSpec};
+use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath, human};
 use ruche_dns::{DnsServer, Zone};
 use ruche_journal::Level;
@@ -278,7 +278,10 @@ async fn watch_volumes(operator: Arc<NodeOperator>, state: Arc<StateNode>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let (o, specs) = (operator.clone(), services(&state));
+        let Some(specs) = services(&state) else {
+            continue;
+        };
+        let o = operator.clone();
         let new = tokio::task::spawn_blocking(move || o.check_volumes(&specs)).await;
         for w in new.unwrap_or_default() {
             ruche_journal::warn!("{w}");
@@ -316,19 +319,11 @@ async fn clean_images(driver: RuntimeDriver) {
     }
 }
 
-fn services(state: &StateNode) -> Vec<ServiceSpec> {
-    if !state.sert() {
-        return Vec::new();
-    }
-    state
-        .read()
-        .list(Kind::Service, None)
-        .into_iter()
-        .filter_map(|v| match &v.value {
-            Object::Service(s) => Some(s.clone()),
-            _ => None,
-        })
-        .collect()
+/// Services de cette machine ; `None` : son état ne le dit pas encore, et ceux
+/// qui tournent continuent.
+fn services(state: &StateNode) -> Option<Vec<ServiceSpec>> {
+    let etat = state.read();
+    state.placement(&etat).services(&etat)
 }
 
 /// Ceux que quelqu'un a arrêtés.
@@ -402,7 +397,9 @@ pub async fn start(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            let specs = services(&state);
+            let Some(specs) = services(&state) else {
+                continue;
+            };
             for (ns, name) in shared.take_restarts() {
                 rec.restart(&ns, &name);
             }

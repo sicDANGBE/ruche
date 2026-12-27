@@ -172,9 +172,7 @@ mod tests {
                 hash: [7; 32],
             },
             objet(envol),
-            objet(
-                "kind = \"personne\"\nnamespace = \"plateforme\"\nnode = \"b\"\nuid = 1001\n",
-            ),
+            objet("kind = \"personne\"\nnamespace = \"plateforme\"\nnode = \"b\"\nuid = 1001\n"),
             r.fondation(),
         ];
         let Command::Put(o) = objet(envol) else {

@@ -22,10 +22,7 @@ pub struct Nouveaute {
 
 /// Chemin dans l'objet (`Service.probe.Http.port`, `Service.trace=Autorise`
 /// pour une valeur) et nouveauté qu'il emploie.
-const NOUVEAUTES: &[(&str, Nouveaute)] = &[
-    ("Service.node", NODE),
-    ("Personne.node", NODE),
-];
+const NOUVEAUTES: &[(&str, Nouveaute)] = &[("Service.node", NODE), ("Personne.node", NODE)];
 const NODE: Nouveaute = Nouveaute {
     champ: "node",
     niveau: 2,

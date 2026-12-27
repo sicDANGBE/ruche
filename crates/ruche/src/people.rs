@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use ruche_authz::{Grant, Identity, Right, Role, RoleBinding};
 use ruche_config::{Kind, Object, RightName};
 use ruche_core::NamespacePath;
-use ruche_state::Store;
+use ruche_state::{Placement, Store};
 
 use crate::keyring::PLATFORM;
 
@@ -14,16 +14,17 @@ use crate::keyring::PLATFORM;
 /// fait tourner le démon : ils lisent déjà le dossier de données. Les autres
 /// comptes n'ont que les droits de la `personne` qui porte leur uid.
 ///
-/// `connus` : les fiches parlent des comptes de cette machine. Ailleurs dans
-/// le cluster, le même uid est quelqu'un d'autre.
-pub fn identity(store: &Store, uid: u32, own_uid: u32, connus: bool) -> Identity {
+/// Une fiche parle d'un compte d'une seule machine : ailleurs dans le cluster,
+/// le même uid est quelqu'un d'autre.
+pub fn identity(store: &Store, uid: u32, own_uid: u32, place: &Placement) -> Identity {
     let platform: NamespacePath = PLATFORM.parse().expect("nom valide");
     let person = store
         .list(Kind::Personne, None)
         .into_iter()
-        .filter(|_| connus)
         .find_map(|v| match &v.value {
-            Object::Personne(p) if p.uid == uid => Some(p.name.clone()),
+            Object::Personne(p) if p.uid == uid && place.ici(p.node.as_ref()) => {
+                Some(p.name.clone())
+            }
             _ => None,
         });
     let mut id = Identity {
@@ -106,7 +107,7 @@ mod tests {
             (1002, 1001, false),
             (1001, 0, false),
         ] {
-            let id = identity(&s, uid, own, true);
+            let id = identity(&s, uid, own, &Placement::Seule);
             assert_eq!(id.name, format!("uid:{uid}"));
             assert_eq!(!id.roles.is_empty(), admin, "uid {uid}, démon {own}");
         }
@@ -117,7 +118,7 @@ mod tests {
         let mut s = Store::new(Bus::new(4));
         put(&mut s, ALICE);
         put(&mut s, &droit("a", "\"admin\", \"debug\""));
-        let id = identity(&s, 1002, 0, true);
+        let id = identity(&s, 1002, 0, &Placement::Seule);
         assert_eq!(id.person, None);
         assert!(id.roles.is_empty() && id.grants.is_empty());
     }
@@ -131,9 +132,32 @@ mod tests {
             &ALICE.replace("alice", "bob").replace("1001", "1002"),
         );
         put(&mut s, &droit("a", "\"admin\", \"debug\""));
-        let id = identity(&s, 1002, 0, true);
+        let id = identity(&s, 1002, 0, &Placement::Seule);
         assert_eq!(id.name, "bob");
         assert!(id.roles.is_empty() && id.grants.is_empty());
+    }
+
+    #[test]
+    fn same_uid_on_two_machines_is_two_people() {
+        let mut s = Store::new(Bus::new(4));
+        put(&mut s, ALICE);
+        put(
+            &mut s,
+            &ALICE
+                .replace("alice", "bob")
+                .replace("uid", "node = \"pc\"\nuid"),
+        );
+        let cle = |b| ruche_lien::ClePublique::depuis([b; 32]);
+        let mut registre = ruche_state::Registre::nouveau("dsm01".parse().unwrap(), cle(1), vec![]);
+        let confiance = ruche_lien::Role::Confiance;
+        registre.ajouter("pc".parse().unwrap(), cle(2), confiance, vec![]);
+        registre.ajouter("vps".parse().unwrap(), cle(3), confiance, vec![]);
+        let nom = |moi| {
+            let registre = registre.clone();
+            identity(&s, 1001, 0, &Placement::Cluster { moi, registre }).name
+        };
+        assert_eq!([nom(1), nom(2), nom(3)], ["alice", "bob", "uid:1001"]);
+        assert_eq!(identity(&s, 1001, 0, &Placement::Inconnu).person, None);
     }
 
     #[test]
@@ -141,7 +165,7 @@ mod tests {
         let mut s = Store::new(Bus::new(4));
         put(&mut s, ALICE);
         put(&mut s, &droit("a/x", "\"membre\", \"debug-tracer\""));
-        let id = identity(&s, 1001, 0, true);
+        let id = identity(&s, 1001, 0, &Placement::Seule);
         assert_eq!(id.name, "alice");
         assert_eq!(id.roles.len(), 1);
         assert_eq!(id.roles[0].role, Role::Member);
@@ -153,13 +177,13 @@ mod tests {
         let mut s = Store::new(Bus::new(4));
         put(&mut s, ALICE);
         put(&mut s, &droit("a", "\"debug\""));
-        assert_eq!(identity(&s, 1001, 0, true).grants.len(), 1);
+        assert_eq!(identity(&s, 1001, 0, &Placement::Seule).grants.len(), 1);
         s.apply(Command::Delete(ObjectKey {
             kind: Kind::Personne,
             namespace: "plateforme".parse().unwrap(),
             name: "alice".parse().unwrap(),
         }));
-        let id = identity(&s, 1001, 0, true);
+        let id = identity(&s, 1001, 0, &Placement::Seule);
         assert!(id.grants.is_empty() && id.person.is_none());
     }
 }

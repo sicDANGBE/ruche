@@ -48,6 +48,14 @@ fn noms(v: &Value) -> Vec<String> {
 
 /// Services arrêtés parce que la machine qui avait leurs données est partie.
 fn dire_arretes(v: &Value) {
+    let absents = noms(&v["absents"]);
+    if !absents.is_empty() {
+        println!("  Ne tournent plus nulle part, leur machine n'étant plus là :");
+        for s in absents {
+            println!("    {s}");
+        }
+        println!("  Choisissez-leur une machine avec `node`, puis `ruche apply`");
+    }
     let arretes = noms(&v["arretes"]);
     if arretes.is_empty() {
         return;
@@ -355,7 +363,7 @@ pub(crate) async fn rescue(api: &ApiClient) -> ExitCode {
     }
 }
 
-fn duree(s: u64) -> String {
+pub(crate) fn duree(s: u64) -> String {
     match s {
         0..60 => format!("{s} s"),
         60..3600 => format!("{} min", s / 60),

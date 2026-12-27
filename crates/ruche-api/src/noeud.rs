@@ -1,5 +1,6 @@
 //! Machines du cluster : carte, inscrire, rejoindre, lister, exclure.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json, shares};
+use crate::services::ServiceView;
 
 /// Refus d'une opération sur le cluster.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -96,6 +98,8 @@ pub struct Bilan {
     /// Services laissés à l'arrêt : leurs données sont restées sur la machine
     /// retirée ou remplacée.
     pub arretes: Vec<String>,
+    /// Services qui ne tournent plus nulle part : leur machine n'est plus là.
+    pub absents: Vec<String>,
 }
 
 /// Demande d'arrivée acceptée ici.
@@ -120,6 +124,26 @@ pub struct Exclusion {
     pub prevenue: bool,
     /// Services laissés à l'arrêt : leurs données sont restées sur elle.
     pub arretes: Vec<String>,
+    /// Services qui ne tournent plus nulle part : leur machine n'est plus là.
+    pub absents: Vec<String>,
+}
+
+/// Ce qu'une machine fait tourner, dit aux autres.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EtatMachine {
+    /// État par `namespace/nom` ; `None` : elle ne lance aucun conteneur.
+    pub services: Option<BTreeMap<String, ServiceView>>,
+    /// Sa mémoire, en octets.
+    pub memoire: Option<u64>,
+}
+
+/// État d'une machine, tel qu'il a été reçu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EtatRecu {
+    /// Ce qu'elle fait tourner.
+    pub etat: EtatMachine,
+    /// Secondes depuis la réponse, si elle n'en donne plus.
+    pub il_y_a: Option<u64>,
 }
 
 /// Cette machine n'a pas de maître : ses services continuent, le reste attend.
@@ -138,6 +162,8 @@ pub struct Sauvetage {
     pub retirees: Vec<String>,
     /// Services laissés à l'arrêt : leurs données sont restées ailleurs.
     pub arretes: Vec<String>,
+    /// Services qui ne tournent plus nulle part : leur machine n'est plus là.
+    pub absents: Vec<String>,
 }
 
 /// Une machine, vue d'ici.
@@ -205,6 +231,15 @@ pub trait Noeuds: Send + Sync {
     fn retenir(&self, ordre: &Command) -> Result<(), String>;
     /// Refait le cluster à partir de cette seule machine.
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>>;
+    /// Ce que fait tourner chaque machine connue, par nom. Un témoin n'y voit
+    /// que lui ; vide hors d'un cluster.
+    fn etats(&self) -> BoxFuture<'_, BTreeMap<String, EtatRecu>> {
+        Box::pin(async { BTreeMap::new() })
+    }
+    /// Mémoire d'une machine, si elle l'a déjà dite.
+    fn memoire(&self, _nom: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// Serveur sans cluster (tests).

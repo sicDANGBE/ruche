@@ -1,6 +1,7 @@
 //! Cette machine dans le cluster : registre, inscriptions, lien.
 
 mod carte;
+mod etats;
 mod pairs;
 mod veille;
 mod versions;
@@ -8,16 +9,16 @@ mod versions;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    Arrivee, Bilan, CarteVue, Exclusion, Inscriptions, NoeudError, NoeudVu, Noeuds, Sauvegarde,
-    Sauvetage, Trail,
+    Arrivee, Bilan, CarteVue, EtatRecu, Exclusion, Inscriptions, NoeudError, NoeudVu, Noeuds,
+    Operator, Sauvegarde, Sauvetage, Trail,
 };
 use ruche_audit::{AuditEntry, Outcome};
-use ruche_config::Kind;
+use ruche_config::{Kind, Object, ServiceSpec};
 use ruche_core::Name;
 use ruche_lien::{
     Annuaire, Attente, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service, tls,
@@ -42,6 +43,8 @@ const PERIME: &[u8] = b"perime";
 const DEPART: u8 = 2;
 /// Appel du maître : prends ta place de copie de l'état.
 const PLACE: u8 = 4;
+/// Appel : que fais-tu tourner ?
+const ETATS: u8 = 5;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -149,6 +152,12 @@ pub struct Cluster {
     retenus: Mutex<BTreeMap<String, Retenu>>,
     /// Dernière reprise de main sur des machines plus à jour.
     reprise: Mutex<Option<Instant>>,
+    /// Ce que cette machine fait tourner ; donné une fois le nœud démarré.
+    operateur: OnceLock<Arc<dyn Operator>>,
+    /// Dernier état connu de chaque autre machine.
+    releves: Mutex<BTreeMap<u64, etats::Releve>>,
+    /// Dernière entrée du maître quand il a donné sa place à cette copie.
+    a_copier: Mutex<Option<u64>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
     /// Moment du démarrage, en nanosecondes : le distingue des précédents.
@@ -224,6 +233,9 @@ impl Cluster {
             sans_maitre: Mutex::default(),
             retenus: Mutex::new(retenus),
             reprise: Mutex::default(),
+            operateur: OnceLock::new(),
+            releves: Mutex::default(),
+            a_copier: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
             demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
                 .map_or(0, |d| d.as_nanos() as u64),
@@ -243,8 +255,14 @@ impl Cluster {
             c.noter_port();
         }
         tokio::spawn(veiller(c.moi.clone()));
+        tokio::spawn(etats::suivre(c.moi.clone()));
         tokio::spawn(ecouter_reserve(ecoute.ip(), c.port(), c.entree()));
         Ok(c)
+    }
+
+    /// Donne de quoi savoir ce que cette machine fait tourner.
+    pub fn exploiter(&self, o: Arc<dyn Operator>) {
+        let _ = self.operateur.set(o);
     }
 
     /// Entrée des autres machines sur le 443 ; `None` tant qu'on est seul.
@@ -397,7 +415,9 @@ impl Cluster {
             IpAddr::V4(a) if !a.is_unspecified() => vec![a],
             _ => cartes(),
         };
-        devinees(&self.state.read(), &locales, self.ecoute.port())
+        let etat = self.state.read();
+        let ici = self.state.placement(&etat);
+        devinees(&etat, &ici, &locales, self.ecoute.port())
     }
 
     /// Où joindre cette machine : adresses données, et alors retenues, sinon
@@ -520,11 +540,13 @@ impl Cluster {
                 ici,
                 prevenue,
                 arretes: Vec::new(),
+                absents: Vec::new(),
             });
         }
         self.menee_ici(&r)?;
         let (arrets, arretes) = self.relever(&mut r, &m)?;
         r.retirer(m.id);
+        let absents = self.absents(&r);
         self.tracer("node-evict", &m).await.map_err(interne)?;
         let _voix = self.voix.lock().await;
         self.retirer_voix(&r, m.id).await.map_err(interne)?;
@@ -537,6 +559,7 @@ impl Cluster {
             ici,
             prevenue,
             arretes,
+            absents,
         })
     }
 
@@ -743,6 +766,9 @@ impl Cluster {
                     r.ajouter(nom, carte.cle, role, carte.adresses);
                 }
             }
+        }
+        if !sorties.is_empty() {
+            b.absents = self.absents(&r);
         }
         let mut adieux = Vec::new();
         if avant.as_ref() != Some(&r) {
@@ -1183,6 +1209,7 @@ impl Cluster {
                 }
             }
         }
+        *verrou(&self.a_copier) = Some(offre.derniere);
         let prise = Prise {
             demarrage: self.demarrage,
             annonce,
@@ -1556,15 +1583,21 @@ impl Cluster {
         Ok(())
     }
 
-    /// Arrête les services qui ont un volume : leurs données sont restées sur
-    /// la machine qui les faisait tourner, et une base repartirait vide.
-    fn sans_donnees(&self, par: &str) -> (Vec<Command>, Vec<String>) {
+    /// Arrête les services qui ont un volume, parmi ceux que `perdu` retient :
+    /// leurs données sont restées sur la machine qui les faisait tourner, et
+    /// une base repartirait vide.
+    fn sans_donnees(
+        &self,
+        par: &str,
+        perdu: impl Fn(&ServiceSpec) -> bool,
+    ) -> (Vec<Command>, Vec<String>) {
         let etat = self.state.read();
         let services = etat.list(Kind::Service, None);
         let mut out = (Vec::new(), Vec::new());
         for v in services {
-            if let ruche_config::Object::Service(s) = &v.value
-                && !s.volumes.is_empty()
+            if let Object::Service(s) = &v.value
+                && s.is_stateful()
+                && perdu(s)
             {
                 out.0.push(Command::stop(&s.namespace, &s.name, par));
                 out.1.push(format!("{}/{}", s.namespace, s.name));
@@ -1573,15 +1606,33 @@ impl Cluster {
         out
     }
 
-    /// Celle qui fait tourner les services sort du registre : cette machine les
-    /// reprend. Refusé tant que l'autre est là, elle les ferait tourner aussi.
+    /// Services dont la machine n'est pas dans ce registre.
+    fn absents(&self, r: &Registre) -> Vec<String> {
+        let etat = self.state.read();
+        let services = etat.list(Kind::Service, None).into_iter();
+        services
+            .filter_map(|v| match &v.value {
+                Object::Service(s) if r.place(s.node.as_ref()).is_none() => {
+                    Some(format!("{}/{}", s.namespace, s.name))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Une machine sort du registre. Ses services qui ont un volume s'arrêtent.
+    /// Celle qui a créé le cluster laisse à celle-ci ceux qui ne nomment pas de
+    /// machine : refusé tant qu'elle est là, elle les ferait tourner aussi.
     fn relever(
         &self,
         r: &mut Registre,
         sortie: &Machine,
     ) -> Result<(Vec<Command>, Vec<String>), NoeudError> {
+        let perdus = self.sans_donnees("node evict", |s| {
+            r.place(s.node.as_ref()) == Some(sortie.id)
+        });
         if sortie.id != r.fondateur {
-            return Ok(<_>::default());
+            return Ok(perdus);
         }
         let (Some(moi), false) = (self.numero(r), self.reliees().contains(&sortie.id)) else {
             return Err(NoeudError::new(
@@ -1594,7 +1645,7 @@ impl Cluster {
             ));
         };
         r.fondateur = moi;
-        Ok(self.sans_donnees("node evict"))
+        Ok(perdus)
     }
 
     /// Repart de cette seule machine. Les autres sortent du registre : leur
@@ -1617,6 +1668,14 @@ impl Cluster {
                 "lancez la commande sur une machine de confiance",
             )
         })?;
+        // Des services et des secrets y manqueraient.
+        if self.state.partielle() {
+            return Err(NoeudError::new(
+                "R1525",
+                "la copie de cette machine n'est pas finie : il y manquerait des objets",
+                "lancez la commande sur une autre machine, ou attendez que l'une d'elles revienne",
+            ));
+        }
         let sorties: Vec<Machine> = r
             .machines
             .iter()
@@ -1625,24 +1684,23 @@ impl Cluster {
             .collect();
         for m in &sorties {
             self.tracer("node-evict", m).await.map_err(interne)?;
+        }
+        let (arrets, arretes) =
+            self.sans_donnees("node sauver", |s| r.place(s.node.as_ref()) != Some(moi.id));
+        r.fondateur = moi.id;
+        for m in &sorties {
             r.retirer(m.id);
         }
-        let ailleurs = r.fondateur != moi.id;
-        r.fondateur = moi.id;
         r.avancer();
         let mut cmds = Vec::new();
-        let mut arretes = Vec::new();
         for (key, retenu) in verrou(&self.retenus).clone() {
             cmds.push(Command::PutBlob {
                 key,
                 value: retenu.par.into(),
             });
         }
-        if ailleurs {
-            let (arrets, noms) = self.sans_donnees("node sauver");
-            cmds.extend(arrets);
-            arretes = noms;
-        }
+        cmds.extend(arrets);
+        let absents = self.absents(&r);
         // Avant tout : une machine qui revient à cet instant ne rend plus son
         // journal.
         self.registre.poser(Some(r.clone()));
@@ -1660,6 +1718,7 @@ impl Cluster {
         Ok(Sauvetage {
             retirees: sorties.iter().map(|m| m.nom.to_string()).collect(),
             arretes,
+            absents,
         })
     }
 
@@ -1696,6 +1755,9 @@ impl Cluster {
                 "le maître a été rétabli d'une sauvegarde : cette machine refait sa copie"
             );
             return self.state.copie_neuve(v.id, temoin).await.map_err(texte);
+        }
+        if let Some(derniere) = *verrou(&self.a_copier) {
+            self.state.completer(derniere).map_err(texte)?;
         }
         let ecrit = Registre::lire(&self.state.read());
         let suivi = self.registre.lire();
@@ -1894,6 +1956,7 @@ impl Cluster {
                 niveau,
                 refaire,
                 registre: r.clone(),
+                derniere: v.derniere,
             };
             let corps = serde_json::to_vec(&offre).unwrap_or_default();
             m.offres.spawn(async move {
@@ -2058,6 +2121,7 @@ impl Service for Portier {
                 REGISTRE => c.recevoir_registre(&de, &corps).await,
                 DEPART => c.depart(&de).await,
                 PLACE => c.prendre_place(&de, &corps).await,
+                ETATS => c.dire_etat(&de),
                 RAFT => c.state.recevoir(&de, &corps).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
             }
@@ -2119,6 +2183,12 @@ impl Noeuds for Cluster {
     }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(self.sauver())
+    }
+    fn etats(&self) -> BoxFuture<'_, BTreeMap<String, EtatRecu>> {
+        Box::pin(self.etats_connus())
+    }
+    fn memoire(&self, nom: &str) -> Option<u64> {
+        self.memoire_de(nom)
     }
 }
 

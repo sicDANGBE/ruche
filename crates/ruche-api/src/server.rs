@@ -477,17 +477,20 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
     };
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     match (req.method().clone(), segs.as_slice()) {
-        (Method::GET, ["status"]) => json_body(
-            StatusCode::OK,
-            json!({
-                "revision": ctx.state.read().revision(),
-                "services": crate::services::overview(ctx, id),
-                "verrouille": ctx.sealer.is_locked(),
-                "sauvegarde": ctx.noeuds.sauvegarde(),
-                "exposes": crate::secret::exposed(ctx, id),
-                "traces_effacables": crate::debug::erasable(ctx, id),
-            }),
-        ),
+        (Method::GET, ["status"]) => {
+            let services = crate::services::overview(ctx, id).await;
+            json_body(
+                StatusCode::OK,
+                json!({
+                    "revision": ctx.state.read().revision(),
+                    "services": services,
+                    "verrouille": ctx.sealer.is_locked(),
+                    "sauvegarde": ctx.noeuds.sauvegarde(),
+                    "exposes": crate::secret::exposed(ctx, id),
+                    "traces_effacables": crate::debug::erasable(ctx, id),
+                }),
+            )
+        }
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
         (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
@@ -808,6 +811,10 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     let levels = |ctx: &ApiContext| ctx.state.read().chain(&key.namespace).len();
     let declared = levels(ctx);
     let mut refused = (ctx.validate)(&ctx.state.read(), &object);
+    if let Object::Service(s) = &object {
+        // Avant l'image : inutile de la tirer pour une machine inconnue.
+        refused.extend(placement(ctx, &mut s.clone()).err().map(|d| *d));
+    }
     let mut exceptions = vec![];
     match &mut object {
         _ if !refused.is_empty() => {}
@@ -865,7 +872,29 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             None,
         );
     }
+    if let Object::Service(s) = &mut object {
+        let avant = match placement(ctx, s) {
+            Ok(c) => c,
+            // Le cluster a changé depuis le premier contrôle.
+            Err(d) => return coded(StatusCode::CONFLICT, d.code, d.message, d.help.as_deref()),
+        };
+        warnings.extend(crate::placer::sans_machine(&ctx.state.read(), s));
+        // Sans effet tant que la déclaration n'est pas écrite.
+        if let Some(c) = avant
+            && let Err(e) = ctx.state.write(c).await
+        {
+            return crate::noeud::ecriture_refusee(&e);
+        }
+    }
     put(ctx, id, "apply", object, exceptions, shown(warnings)).await
+}
+
+fn placement(
+    ctx: &ApiContext,
+    s: &mut ruche_config::ServiceSpec,
+) -> Result<Option<Command>, Box<ruche_config::Diagnostic>> {
+    let etat = ctx.state.read();
+    crate::placer::placer(&etat, &ctx.state.placement(&etat), s)
 }
 
 /// Écrit un objet déjà contrôlé : secrets chiffrés, trace, puis état.

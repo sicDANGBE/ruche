@@ -2623,6 +2623,7 @@ dependencies = [
  "ruche-debug",
  "ruche-image",
  "ruche-journal",
+ "ruche-lien",
  "ruche-state",
  "rustix",
  "serde",

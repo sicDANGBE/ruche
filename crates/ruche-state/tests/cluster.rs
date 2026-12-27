@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use ruche_lien::{ClePublique, Identite, Machine, Role};
-use ruche_state::{Applied, Command, Forme, Options, Pairs, Placement, Registre, StateError, StateNode, Vue};
+use ruche_state::{
+    Applied, Command, Forme, Options, Pairs, Placement, Registre, StateError, StateNode, Vue,
+};
 use tempfile::TempDir;
 
 const ELECTION: Duration = Duration::from_millis(1500);

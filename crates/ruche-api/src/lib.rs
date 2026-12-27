@@ -13,6 +13,7 @@ mod journal;
 mod load;
 mod mfa;
 mod noeud;
+mod placer;
 mod rekey;
 mod secret;
 mod server;
@@ -26,9 +27,10 @@ pub use images::{Admitted, Harden, Hardened, Images, NoImages};
 pub use inspect::SignalError;
 pub use mfa::{Clock, Mfa, MfaRefusal};
 pub use noeud::{
-    Arrivee, Bilan, CarteVue, Exclusion, Inscription, Inscriptions, NoeudError, NoeudVu, Noeuds,
-    SansNoeuds, Sauvegarde, Sauvetage,
+    Arrivee, Bilan, CarteVue, EtatMachine, EtatRecu, Exclusion, Inscription, Inscriptions,
+    NoeudError, NoeudVu, Noeuds, SansNoeuds, Sauvegarde, Sauvetage,
 };
+pub use placer::machine;
 pub use rekey::RekeyError;
 pub use server::{ApiContext, Locked, Refusals, Resolver, Sealer, Validator, serve};
 pub use services::{LogFile, NoOperator, Operator, ServiceView};
