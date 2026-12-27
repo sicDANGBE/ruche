@@ -375,3 +375,141 @@ async fn frame_over_8_mib_is_refused() {
     s.write_all(&t).await.unwrap();
     attendre(&la, 2, |p| !p.reliee).await;
 }
+
+/// Câble lent : chaque lot d'octets arrive `retard` plus tard.
+async fn cable_lent(vers: SocketAddr, retard: Duration) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((a, _)) = l.accept().await {
+            let b = TcpStream::connect(vers).await.unwrap();
+            let ((ar, aw), (br, bw)) = (a.into_split(), b.into_split());
+            for (mut r, mut w) in [(ar, bw), (br, aw)] {
+                tokio::spawn(async move {
+                    let mut t = [0u8; 16384];
+                    while let Ok(n @ 1..) = r.read(&mut t).await {
+                        tokio::time::sleep(retard).await;
+                        if w.write_all(&t[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    addr
+}
+
+/// Des appels croisés à distance ne laissent pas un refus périmé.
+#[tokio::test(flavor = "multi_thread")]
+async fn crossed_calls_leave_no_stale_refusal() {
+    let essais = (0..12u64).map(|n| async move {
+        let (mut a, mut b) = (machine().await, machine().await);
+        let retard = Duration::from_millis(20);
+        let (ca, cb) = (
+            cable_lent(a.addr, retard).await,
+            cable_lent(b.addr, retard).await,
+        );
+        let r = registre(&[(&a, Some(ca)), (&b, Some(cb))]);
+        let la = a.lien(&r);
+        tokio::time::sleep(Duration::from_millis(15 * n)).await;
+        let lb = b.lien(&r);
+        reliees(&la, &lb, 1, 2).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for l in [&la, &lb] {
+            for p in l.presences().borrow().values() {
+                assert!(p.reliee && p.refus.is_none(), "essai {n} : {p:?}");
+            }
+        }
+    });
+    futures::future::join_all(essais).await;
+}
+
+/// Connexion de contrôle tenue à la main par la machine `b`.
+async fn a_la_main(a: &Banc, b: &Banc) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let cfg = tls::client(&b.identite(), a.cle).unwrap();
+    let tcp = TcpStream::connect(a.addr).await.unwrap();
+    let mut s = TlsConnector::from(cfg)
+        .connect(tls::nom(), tcp)
+        .await
+        .unwrap();
+    s.write_all(&[0, 0, 0, 4, 0, 1, 1, b'x']).await.unwrap();
+    s
+}
+
+fn trame(numero: u64, genre: u8, appel: u8, corps: &[u8]) -> Vec<u8> {
+    let mut t = u32::try_from(corps.len()).unwrap().to_be_bytes().to_vec();
+    t.extend(numero.to_be_bytes());
+    t.extend([genre, appel]);
+    t.extend(corps);
+    t
+}
+
+/// Une machine piratée qui appelle sans fin, sans lire les réponses, ne
+/// remplit pas la mémoire de l'autre.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_calls_stays_bounded() {
+    let (mut a, b) = (machine().await, machine().await);
+    let r = registre(&[(&a, Some(a.addr)), (&b, None)]);
+    let la = a.lien(&r);
+    let mut s = a_la_main(&a, &b).await;
+    attendre(&la, 2, |p| p.reliee).await;
+    // Des appels lents (2 s chacun).
+    let lot: Vec<u8> = (0..1000).flat_map(|n| trame(n, 0, 1, &[])).collect();
+    let flot = tokio::spawn(async move { while s.write_all(&lot).await.is_ok() {} });
+    let mut pire = 0;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        pire = pire.max(
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks(),
+        );
+    }
+    flot.abort();
+    assert!(pire < 400, "{pire} tâches");
+}
+
+/// Des demandes de rappel sans fin n'épuisent pas les descripteurs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_stream_requests_stays_bounded() {
+    let (mut a, b) = (machine().await, machine().await);
+    // Accepte tout, ne répond à rien.
+    let puits = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r = registre(&[(&a, None), (&b, Some(puits.local_addr().unwrap()))]);
+    let recues = Arc::new(AtomicUsize::new(0));
+    let n = recues.clone();
+    tokio::spawn(async move {
+        let mut gardees = Vec::new();
+        while let Ok((s, _)) = puits.accept().await {
+            n.fetch_add(1, SeqCst);
+            gardees.push(s);
+        }
+    });
+    let la = a.lien(&r);
+    let mut s = a_la_main(&a, &b).await;
+    attendre(&la, 2, |p| p.reliee).await;
+    let lot: Vec<u8> = (0..400).flat_map(|n| trame(n, 5, 0, &[7; 40])).collect();
+    s.write_all(&lot).await.unwrap();
+    s.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let n = recues.load(SeqCst);
+    assert!((1..=34).contains(&n), "{n} connexions");
+}
+
+/// Un numéro repris par une autre clé ne garde pas l'ancienne reliée.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reused_number_cuts_the_old_key() {
+    let (mut a, mut b, c) = (machine().await, machine().await, machine().await);
+    let r = registre(&[(&a, Some(a.addr)), (&b, None)]);
+    let ancien = registre(&[(&a, Some(a.addr)), (&b, None)]);
+    let (la, lb) = (a.lien(&r), b.lien(&ancien));
+    reliees(&la, &lb, 1, 2).await;
+    let mut f = lb.flux(1, vec![]).await.unwrap();
+    f.read_exact(&mut [0u8; 2]).await.unwrap();
+    r.0.lock().unwrap()[1].cle = c.cle;
+    la.revoir();
+    attendre(&lb, 1, |p| !p.reliee).await;
+    let fini = tokio::time::timeout(DELAI, f.read(&mut [0u8; 1])).await;
+    assert!(matches!(fini, Ok(Ok(0) | Err(_))), "flux : {fini:?}");
+}

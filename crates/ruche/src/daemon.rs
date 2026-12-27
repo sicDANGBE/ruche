@@ -9,6 +9,7 @@ use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, NoOperator, TraceKeys, T
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_secrets::MasterCheck;
 use ruche_state::{Options, StateNode};
+use rustix::process::{Resource, getrlimit, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cluster::Cluster;
@@ -179,6 +180,13 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     // Avant tout le reste : la raison d'un démarrage manqué doit y être.
     if let Err(e) = ruche_journal::open(&o.data) {
         ruche_journal::warn!("journal non gardé dans {} : {e}", o.data.display());
+    }
+    // La limite douce de systemd (1024) serait vite atteinte par des
+    // connexions muettes sur le 443. Les conteneurs reçoivent la leur.
+    let mut fichiers = getrlimit(Resource::Nofile);
+    fichiers.current = fichiers.maximum;
+    if let Err(e) = setrlimit(Resource::Nofile, fichiers) {
+        ruche_journal::warn!("limite de fichiers ouverts inchangée : {e}");
     }
     ruche_journal::info!("démarrage de la version {}", env!("CARGO_PKG_VERSION"));
     if o.containers {

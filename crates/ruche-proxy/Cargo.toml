@@ -32,6 +32,7 @@ serde_json.workspace = true
 ruche-lien.workspace = true
 hickory-proto.workspace = true
 tempfile.workspace = true
+rustix = { workspace = true, features = ["process"] }
 chacha20poly1305.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

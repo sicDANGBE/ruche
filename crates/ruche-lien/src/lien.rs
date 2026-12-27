@@ -4,7 +4,7 @@
 //! Une seule machine de chaque paire a besoin d'être joignable : l'autre
 //! appelle, et rappelle quand on lui demande un flux.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,13 +13,13 @@ use std::time::Duration;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsStream;
 
 use crate::appel::{Flux, Service, TlsMachine, joindre, prioriser};
 use crate::trame::{self, Accueil, Genre, MAX_CORPS, MAX_OUVERTURE, Ouverture, PROTOCOLE, Trame};
-use crate::{Annuaire, Identite, LienError, Machine, tls};
+use crate::{Annuaire, ClePublique, Identite, LienError, Machine, tls};
 
 /// Rythme des battements.
 const BATTEMENT: Duration = Duration::from_secs(1);
@@ -33,8 +33,15 @@ const PREUVE: Duration = Duration::from_secs(3);
 const RAPPEL: Duration = Duration::from_secs(10);
 /// Au-delà, une connexion est tenue pour stable : les délais repartent de 1 s.
 const STABLE: Duration = Duration::from_secs(30);
-/// Appels d'une même machine servis en même temps.
+/// Appels d'une même machine servis en même temps. Au-delà, ses messages
+/// attendent : une machine piratée ne remplit pas la mémoire de l'autre.
 const APPELS: usize = 256;
+/// Octets de ces appels gardés en mémoire.
+const OCTETS: u32 = 4 * MAX_CORPS as u32;
+/// Rappels en cours vers une même machine.
+const RAPPELS: usize = 32;
+/// Flux ouverts en même temps par une même machine ; les suivants sont coupés.
+const FLUX: usize = 1024;
 
 /// Délai avant le nouvel essai qui suit `echecs` échecs : 1, 2, 4… 60 s.
 fn delai_rappel(echecs: u32) -> Duration {
@@ -62,6 +69,8 @@ type Rendezvous = (u64, oneshot::Sender<Flux>);
 /// Connexion de contrôle ouverte.
 #[derive(Debug)]
 struct Connexion {
+    /// À qui elle mène : un numéro peut changer de clé.
+    cle: ClePublique,
     /// Qui l'a appelée.
     par: u64,
     envoi: mpsc::Sender<Trame>,
@@ -84,6 +93,30 @@ impl Connexion {
         self.fin.send_replace(true);
     }
 
+    async fn appeler(&self, genre: u8, corps: Vec<u8>, delai: Duration) -> Reponse {
+        let numero = self.numero.fetch_add(1, Relaxed);
+        let (tx, rx) = oneshot::channel();
+        verrou(&self.attentes).insert(numero, tx);
+        // Coupée entre-temps : personne ne répondrait.
+        if *self.fin.borrow() {
+            verrou(&self.attentes).remove(&numero);
+            return Err(LienError::Absente);
+        }
+        let t = Trame {
+            numero,
+            genre: Genre::Appel,
+            appel: genre,
+            corps,
+        };
+        let echange = async {
+            self.envoi.send(t).await.map_err(|_| LienError::Absente)?;
+            rx.await.map_err(|_| LienError::SansReponse)?
+        };
+        let r = timeout(delai, echange).await;
+        verrou(&self.attentes).remove(&numero);
+        r.unwrap_or(Err(LienError::SansReponse))
+    }
+
     /// Vrai si l'autre bout répond encore.
     async fn vivante(&self) -> bool {
         let depart = self.maintenant();
@@ -103,6 +136,42 @@ impl Connexion {
     }
 }
 
+/// Connexion gardée le temps d'un dernier appel, coupée ensuite si la machine
+/// a bien quitté le registre.
+struct Adieu(Arc<Interieur>, Arc<Connexion>);
+
+impl Drop for Adieu {
+    fn drop(&mut self) {
+        verrou(&self.0.adieux).remove(&self.1.cle);
+        self.0.trier();
+    }
+}
+
+/// Ce qu'une connexion peut occuper ici.
+struct Places {
+    appels: Arc<Semaphore>,
+    octets: Arc<Semaphore>,
+    rappels: Arc<Semaphore>,
+}
+
+impl Default for Places {
+    fn default() -> Self {
+        Places {
+            appels: Arc::new(Semaphore::new(APPELS)),
+            octets: Arc::new(Semaphore::new(OCTETS as usize)),
+            rappels: Arc::new(Semaphore::new(RAPPELS)),
+        }
+    }
+}
+
+/// Machine du registre qui a, ou a eu, des flux.
+#[derive(Debug)]
+struct Admise {
+    /// Faux dès qu'elle quitte le registre : coupe tous ses flux.
+    encore: watch::Sender<bool>,
+    places: Arc<Semaphore>,
+}
+
 #[derive(Debug)]
 struct Interieur {
     moi: Identite,
@@ -110,8 +179,9 @@ struct Interieur {
     service: Arc<dyn Service>,
     version: String,
     actives: Mutex<BTreeMap<u64, Arc<Connexion>>>,
-    /// Faux dès qu'une machine quitte le registre : coupe tous ses flux.
-    admises: Mutex<HashMap<u64, watch::Sender<bool>>>,
+    admises: Mutex<HashMap<ClePublique, Admise>>,
+    /// Machines retirées à qui on parle une dernière fois.
+    adieux: Mutex<HashSet<ClePublique>>,
     rappels: Mutex<HashMap<[u8; 32], Rendezvous>>,
     presences: watch::Sender<BTreeMap<u64, Presence>>,
     /// Le registre ou les connexions ont changé.
@@ -129,17 +199,22 @@ pub struct Lien(Arc<Interieur>);
 
 impl Drop for Lien {
     fn drop(&mut self) {
+        self.arreter();
+    }
+}
+
+impl Lien {
+    /// Coupe tout et n'accepte plus rien.
+    pub fn arreter(&self) {
         self.0.arret.send_replace(true);
         for c in verrou(&self.0.actives).values() {
             c.fermer();
         }
         for a in verrou(&self.0.admises).values() {
-            a.send_replace(false);
+            a.encore.send_replace(false);
         }
     }
-}
 
-impl Lien {
     /// Démarre le lien. `entrees` : connexions de machines reçues sur le 443.
     pub fn demarrer(
         moi: Identite,
@@ -155,6 +230,7 @@ impl Lien {
             version: version.to_string(),
             actives: Mutex::default(),
             admises: Mutex::default(),
+            adieux: Mutex::default(),
             rappels: Mutex::default(),
             presences: watch::Sender::default(),
             reveil: Notify::new(),
@@ -199,27 +275,28 @@ impl Lien {
             return Err(LienError::TropGros(corps.len()));
         }
         let c = self.0.active(id).ok_or(LienError::Absente)?;
-        let numero = c.numero.fetch_add(1, Relaxed);
-        let (tx, rx) = oneshot::channel();
-        verrou(&c.attentes).insert(numero, tx);
-        // Coupée entre-temps : personne ne répondrait.
-        if *c.fin.borrow() {
-            verrou(&c.attentes).remove(&numero);
-            return Err(LienError::Absente);
+        c.appeler(genre, corps, delai).await
+    }
+
+    /// Dernier appel à une machine qu'on retire. À demander avant de la
+    /// retirer du registre, à attendre après : sa clé n'ouvre déjà plus rien,
+    /// seule sa connexion vit encore, `delai` au plus. Vrai si elle a répondu.
+    pub fn congedier(
+        &self,
+        id: u64,
+        genre: u8,
+        corps: Vec<u8>,
+        delai: Duration,
+    ) -> impl Future<Output = bool> + Send + use<> {
+        let adieu = self.0.active(id).map(|c| {
+            verrou(&self.0.adieux).insert(c.cle);
+            Adieu(self.0.clone(), c)
+        });
+        async move {
+            let Some(a) = adieu else { return false };
+            let r = a.1.appeler(genre, corps, delai).await;
+            r.is_ok()
         }
-        let t = Trame {
-            numero,
-            genre: Genre::Appel,
-            appel: genre,
-            corps,
-        };
-        let echange = async {
-            c.envoi.send(t).await.map_err(|_| LienError::Absente)?;
-            rx.await.map_err(|_| LienError::SansReponse)?
-        };
-        let r = timeout(delai, echange).await;
-        verrou(&c.attentes).remove(&numero);
-        r.unwrap_or(Err(LienError::SansReponse))
     }
 
     /// Ouvre un flux vers la machine `id`, en l'appelant ou, si elle n'est pas
@@ -237,7 +314,7 @@ impl Lien {
                 corps: ouverture.clone(),
             };
             if trame::envoyer(&mut s, &o).await.is_ok() {
-                return Ok(Flux::nouveau(s, i.admise(id)));
+                return Ok(Flux::nouveau(s, i.encore(m.cle)));
             }
         }
         let c = i.active(id).ok_or(LienError::Absente)?;
@@ -270,15 +347,30 @@ impl Interieur {
         self.annuaire.toutes().into_iter().find(|m| m.id == id)
     }
 
+    /// La machine `id`, si c'est encore elle au bout de cette connexion.
+    fn admise_par(&self, id: u64, c: &Connexion) -> Option<Machine> {
+        self.machine(id).filter(|m| m.cle == c.cle)
+    }
+
     fn active(&self, id: u64) -> Option<Arc<Connexion>> {
         verrou(&self.actives).get(&id).cloned()
     }
 
-    fn admise(&self, id: u64) -> watch::Receiver<bool> {
-        verrou(&self.admises)
-            .entry(id)
-            .or_insert_with(|| watch::Sender::new(true))
-            .subscribe()
+    fn admise<T>(&self, cle: ClePublique, f: impl FnOnce(&Admise) -> T) -> T {
+        f(verrou(&self.admises).entry(cle).or_insert_with(|| Admise {
+            encore: watch::Sender::new(true),
+            places: Arc::new(Semaphore::new(FLUX)),
+        }))
+    }
+
+    /// Suit la présence de cette clé dans le registre.
+    fn encore(&self, cle: ClePublique) -> watch::Receiver<bool> {
+        self.admise(cle, |a| a.encore.subscribe())
+    }
+
+    /// Place pour un flux ouvert par cette machine, s'il en reste.
+    fn place(&self, cle: ClePublique) -> Option<OwnedSemaphorePermit> {
+        self.admise(cle, |a| a.places.clone().try_acquire_owned().ok())
     }
 
     fn noter(&self, id: u64, f: impl FnOnce(&mut Presence)) {
@@ -289,14 +381,17 @@ impl Interieur {
     fn trier(&self) {
         let connues = self.annuaire.toutes();
         let connue = |id: &u64| connues.iter().any(|m| m.id == *id);
-        verrou(&self.admises).retain(|id, a| {
-            connue(id) || {
-                a.send_replace(false);
+        let admise = |cle: &ClePublique| connues.iter().any(|m| m.cle == *cle);
+        verrou(&self.admises).retain(|cle, a| {
+            admise(cle) || {
+                a.encore.send_replace(false);
                 false
             }
         });
+        let adieux = verrou(&self.adieux).clone();
         for (id, c) in verrou(&self.actives).iter() {
-            if !connue(id) {
+            let encore = connues.iter().any(|m| m.id == *id && m.cle == c.cle);
+            if !encore && !adieux.contains(&c.cle) {
                 c.fermer();
             }
         }
@@ -379,12 +474,15 @@ impl Interieur {
         };
         match timeout(ACCUEIL, accueil).await {
             Ok(Ok(Accueil::Bienvenue { version, .. })) => {
-                self.installer(m.id, moi, version, s);
+                self.installer(m, moi, version, s);
                 Ok(())
             }
             Ok(Ok(Accueil::Refus { raison })) => {
-                ruche_journal::warn!("{} refuse le lien : {raison}", m.nom);
-                self.noter(m.id, |p| p.refus = Some(raison.clone()));
+                // Appels croisés : l'autre connexion est déjà là, ce refus est normal.
+                if self.active(m.id).is_none() {
+                    ruche_journal::warn!("{} refuse le lien : {raison}", m.nom);
+                    self.noter(m.id, |p| p.refus = Some(raison.clone()));
+                }
                 Err(LienError::Refus(raison))
             }
             _ => Err(LienError::SansReponse),
@@ -405,7 +503,10 @@ impl Interieur {
                 self.accueillir(m, protocole, version, s).await;
             }
             (Ouverture::Flux { corps }, Some(m)) => {
-                let f = Flux::nouveau(s, self.admise(m.id));
+                let Some(_place) = self.place(m.cle) else {
+                    return;
+                };
+                let f = Flux::nouveau(s, self.encore(m.cle));
                 self.service.flux(m, corps, f).await;
             }
             (Ouverture::Rappel { jeton }, Some(m)) => {
@@ -413,7 +514,7 @@ impl Interieur {
                 if r.get(&jeton).is_some_and(|(id, _)| *id == m.id)
                     && let Some((_, tx)) = r.remove(&jeton)
                 {
-                    let _ = tx.send(Flux::nouveau(s, self.admise(m.id)));
+                    let _ = tx.send(Flux::nouveau(s, self.encore(m.cle)));
                 }
             }
             // Retirée depuis la poignée de main : rien à répondre.
@@ -465,13 +566,15 @@ impl Interieur {
             let _ = timeout(PREUVE, s.shutdown()).await;
             return;
         }
-        self.installer(m.id, m.id, version, s);
+        self.installer(&m, m.id, version, s);
     }
 
-    /// Fait de `s` la connexion de contrôle avec `id`, appelée par `par`.
-    fn installer(self: Arc<Self>, id: u64, par: u64, version: String, s: TlsMachine) {
+    /// Fait de `s` la connexion de contrôle avec `m`, appelée par `par`.
+    fn installer(self: Arc<Self>, m: &Machine, par: u64, version: String, s: TlsMachine) {
+        let id = m.id;
         let (envoi, file) = mpsc::channel(256);
         let c = Arc::new(Connexion {
+            cle: m.cle,
             par,
             envoi,
             attentes: Mutex::default(),
@@ -484,7 +587,7 @@ impl Interieur {
         {
             let mut actives = verrou(&self.actives);
             // Retirée ou arrêté pendant la poignée de main.
-            if *self.arret.borrow() || self.machine(id).is_none() {
+            if *self.arret.borrow() || self.machine(id).map(|m| m.cle) != Some(c.cle) {
                 return;
             }
             match actives.get(&id) {
@@ -528,7 +631,7 @@ impl Interieur {
             std::io::Result::Ok(())
         };
         let lire = async {
-            let places = Arc::new(Semaphore::new(APPELS));
+            let places = Places::default();
             loop {
                 let t = Trame::lire(&mut r, || c.vu.store(c.maintenant(), Relaxed)).await?;
                 self.traiter(id, &c, &places, t).await?;
@@ -577,7 +680,7 @@ impl Interieur {
         self: &Arc<Self>,
         id: u64,
         c: &Arc<Connexion>,
-        places: &Arc<Semaphore>,
+        places: &Places,
         t: Trame,
     ) -> std::io::Result<()> {
         let ferme = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
@@ -605,14 +708,18 @@ impl Interieur {
                 }
             }
             Genre::Appel => {
-                let m = self.machine(id).ok_or_else(ferme)?;
-                let place = places.clone().try_acquire_owned();
+                let m = self.admise_par(id, c).ok_or_else(ferme)?;
+                // Rien d'autre n'est lu tant qu'il n'y a pas de place ; si cela
+                // dure, la connexion passe pour muette et tombe.
+                let taille = u32::try_from(t.corps.len()).unwrap_or(OCTETS);
+                let place = (
+                    places.appels.clone().acquire_owned().await,
+                    places.octets.clone().acquire_many_owned(taille).await,
+                );
                 let (moi, c) = (self.clone(), c.clone());
                 tokio::spawn(async move {
-                    let r = match &place {
-                        Ok(_) => moi.service.appel(m, t.appel, t.corps).await,
-                        Err(_) => Err("machine occupée : réessayez".to_string()),
-                    };
+                    let _place = place;
+                    let r = moi.service.appel(m, t.appel, t.corps).await;
                     let (genre, corps) = match r {
                         Ok(b) if b.len() <= MAX_CORPS => (Genre::Reponse, b),
                         Ok(b) => (
@@ -633,12 +740,17 @@ impl Interieur {
                 });
             }
             Genre::DemandeFlux => {
-                let m = self.machine(id).ok_or_else(ferme)?;
+                let m = self.admise_par(id, c).ok_or_else(ferme)?;
                 let Some((jeton, ouverture)) = t.corps.split_first_chunk::<32>() else {
                     return Err(ferme());
                 };
                 let (moi, jeton, ouverture) = (self.clone(), *jeton, ouverture.to_vec());
+                let rappel = places.rappels.clone().acquire_owned().await;
+                let Some(place) = self.place(m.cle) else {
+                    return Ok(());
+                };
                 tokio::spawn(async move {
+                    let _place = place;
                     let Ok(mut s) = joindre(&moi.moi, m.cle, &m.adresses, false).await else {
                         return;
                     };
@@ -646,7 +758,8 @@ impl Interieur {
                         .await
                         .is_ok()
                     {
-                        let f = Flux::nouveau(s, moi.admise(id));
+                        drop(rappel);
+                        let f = Flux::nouveau(s, moi.encore(m.cle));
                         moi.service.flux(m, ouverture, f).await;
                     }
                 });

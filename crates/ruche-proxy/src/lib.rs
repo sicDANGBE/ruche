@@ -4,6 +4,7 @@
 //! déchiffré est confié à Pingora via sa boucle d'acceptation personnalisée.
 #![forbid(unsafe_code)]
 
+mod accueil;
 pub mod acme;
 pub mod certs;
 pub mod cidr;
@@ -65,7 +66,7 @@ pub async fn run_ingress(
     mut shutdown: ShutdownWatch,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(cfg.https).await?;
-    let https = tokio::spawn(https::serve_https(
+    let mut https = tokio::spawn(https::serve_https(
         listener,
         table.clone(),
         certs.clone(),
@@ -101,6 +102,7 @@ pub async fn run_ingress(
         tokio::select! {
             r = table.changed() => if r.is_err() { break },
             _ = shutdown.changed() => if *shutdown.borrow() { break },
+            r = &mut https => return r.unwrap_or_else(|e| Err(std::io::Error::other(e))),
         }
     }
     https.abort();

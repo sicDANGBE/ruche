@@ -2,7 +2,7 @@
 
 mod carte;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
@@ -29,12 +29,18 @@ use carte::{Carte, cartes, completer, devinees};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Appel : le fondateur envoie le registre à jour.
 const REGISTRE: u8 = 1;
+/// Réponse à un registre plus ancien que celui de la machine qui le reçoit.
+const PERIME: &[u8] = b"perime";
 /// Appel : celle qui appelle quitte le cluster.
 const DEPART: u8 = 2;
 /// Attente d'un appel ordinaire.
 const APPEL: Duration = Duration::from_secs(10);
 /// Adresses données à la main pour cette machine, en JSON dans l'état.
 const ADRESSES: &str = "cluster/adresses";
+/// Attente de la réponse d'une machine qu'on vient de retirer.
+const ADIEU: Duration = Duration::from_secs(2);
+/// Au plus une reprise de main par minute : voir [`Cluster::reprendre`].
+const REPRISE: Duration = Duration::from_secs(60);
 /// Temps laissé à une réponse pour partir avant de couper son lien.
 const REPONSE: Duration = Duration::from_millis(200);
 /// Attente de la marraine par `ruche join`, avant de rendre la main.
@@ -87,6 +93,8 @@ pub struct Cluster {
     entree: watch::Sender<Option<EntreeNoeuds>>,
     /// Port réservé aux machines, en plus du 443.
     port: watch::Sender<Option<u16>>,
+    /// Dernière reprise de main sur des machines plus à jour.
+    reprise: Mutex<Option<Instant>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
     moi: Weak<Cluster>,
@@ -147,12 +155,21 @@ impl Cluster {
             marche: Mutex::default(),
             entree: watch::Sender::new(None),
             port: watch::Sender::new(None),
+            reprise: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
             moi: moi.clone(),
         });
         if registre.is_some() {
             c.registre.poser(registre);
-            c.demarrer().map_err(|e| e.to_string())?;
+            // Les services de cette machine ne dépendent pas de son lien.
+            match c.demarrer() {
+                Err(e) => ruche_journal::error!("lien entre machines arrêté : {e}"),
+                Ok(m) if c.registre.par_cle(&m.cle).is_none() => ruche_journal::error!(
+                    "la clé de cette machine a changé (noeud.cle perdu ?) : le cluster la refuse. \
+                     Inscrivez-la à nouveau : `ruche node add <nom> <carte> --remplacer`"
+                ),
+                Ok(_) => {}
+            }
             c.noter_port();
         }
         tokio::spawn(ecouter_reserve(ecoute.ip(), c.port(), c.entree()));
@@ -182,7 +199,9 @@ impl Cluster {
     /// Arrête le lien. Les autres machines voient celle-ci partir aussitôt.
     pub fn arreter(&self) {
         self.entree.send_replace(None);
-        verrou(&self.marche).take();
+        if let Some(m) = verrou(&self.marche).take() {
+            m.lien.arreter();
+        }
     }
 
     fn demarrer(&self) -> Result<Marche, LienError> {
@@ -272,11 +291,29 @@ impl Cluster {
             cle: Identite::ouvrir(&self.data).map_err(interne)?.cle(),
             adresses: self.joignable(donnees).await?,
         };
+        if !donnees.is_empty() {
+            self.corriger(&c).await?;
+        }
         Ok(CarteVue {
             carte: c.texte().map_err(interne)?,
             empreinte: c.cle.empreinte(),
             adresses: c.adresses,
         })
+    }
+
+    /// Une adresse donnée après coup vaut aussi pour les machines déjà
+    /// reliées, si celle-ci tient le registre.
+    async fn corriger(&self, c: &Carte) -> Result<(), NoeudError> {
+        let _tour = self.tour.lock().await;
+        let Some(mut r) = self.registre.lire().filter(|r| !r.attend()) else {
+            return Ok(());
+        };
+        match r.par_cle(&c.cle) {
+            Some(m) if m.id == r.fondateur && r.adresser(m.id, &c.adresses) => {
+                self.adopter(r).await.map_err(interne)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Rend cette machine seule. Ses services et ses données restent.
@@ -291,9 +328,9 @@ impl Cluster {
         let moi = self.moi.clone();
         tokio::spawn(async move {
             tokio::time::sleep(REPONSE).await;
-            if let Some(c) = moi.upgrade()
-                && c.registre.lire().is_none()
-            {
+            let Some(c) = moi.upgrade() else { return };
+            let _tour = c.tour.lock().await;
+            if c.registre.lire().is_none() {
                 c.arreter();
             }
         });
@@ -302,7 +339,7 @@ impl Cluster {
 
     /// Retire une machine du cluster. Nommer celle-ci la fait partir.
     async fn evincer(&self, nom: &str) -> Result<Exclusion, NoeudError> {
-        let _tour = self.tour.lock().await;
+        let tour = self.tour.lock().await;
         let (mut r, m) = self.trouver(nom)?;
         if r.attend() {
             return Err(self.en_attente(&r));
@@ -328,9 +365,12 @@ impl Cluster {
         }
         self.fondateur(&r, &marche.cle)?;
         r.retirer(m.id);
-        // Son nouveau registre, sans elle : elle redevient seule.
-        let prevenue = self.prevenir(&r, &m).await;
+        self.tracer("node-evict", &m).await.map_err(interne)?;
+        // Sa clé d'abord n'ouvre plus rien ; elle l'apprend ensuite.
+        let adieu = self.congedier(&r, &m);
         self.adopter(r).await.map_err(interne)?;
+        drop(tour);
+        let prevenue = adieu.await;
         Ok(Exclusion { ici, prevenue })
     }
 
@@ -401,7 +441,7 @@ impl Cluster {
             voulues.push((nom, carte, i));
         }
         let adresses = self.joignable(&d.adresses).await?;
-        let _tour = self.tour.lock().await;
+        let tour = self.tour.lock().await;
         let ici = Identite::ouvrir(&self.data).map_err(interne)?.cle();
         let avant = self.registre.lire();
         if let Some(r) = avant.as_ref().filter(|r| r.attend()) {
@@ -420,12 +460,10 @@ impl Cluster {
             }
         };
         self.fondateur(&r, &ici)?;
-        if let Some(moi) = r.machines.iter_mut().find(|m| m.cle == ici)
+        if let Some(moi) = r.par_cle(&ici)
             && moi.adresses.is_empty() | !d.adresses.is_empty()
-            && moi.adresses != adresses
         {
-            moi.adresses = adresses;
-            r.revision += 1;
+            r.adresser(moi.id, &adresses);
         }
         let mut b = Bilan::default();
         let mut sorties: Vec<Machine> = Vec::new();
@@ -465,7 +503,7 @@ impl Cluster {
                             "pour en changer : `ruche node evict`, puis inscrivez-la à nouveau",
                         ));
                     }
-                    if m.cle != ici && r.adresser(m.id, &carte.adresses) {
+                    if r.adresser(m.id, &carte.adresses) {
                         b.changees.push(nom.to_string());
                     } else {
                         b.inchangees.push(nom.to_string());
@@ -479,7 +517,7 @@ impl Cluster {
                             m.cle.empreinte(),
                             carte.cle.empreinte()
                         ),
-                        "machine réinstallée ? Vérifiez sa carte, puis relancez avec `--retirer` pour remplacer l'ancienne",
+                        "machine réinstallée ? Vérifiez sa carte, puis relancez avec `--remplacer` (`node apply` : `--retirer`)",
                     ));
                 }
                 ancienne => {
@@ -494,9 +532,7 @@ impl Cluster {
                 }
             }
         }
-        for m in &sorties {
-            self.prevenir(&r, m).await;
-        }
+        let mut adieux = Vec::new();
         if avant.as_ref() != Some(&r) {
             for nom in b.ajoutees.iter().chain(&b.remplacees) {
                 if let Some(m) = r.nommee(nom) {
@@ -506,21 +542,54 @@ impl Cluster {
             for m in &sorties {
                 self.tracer("node-evict", m).await.map_err(interne)?;
             }
+            if avant.is_none() {
+                // Un lien d'avant peut finir de s'arrêter.
+                self.arreter();
+            }
+            adieux.extend(sorties.iter().map(|m| self.congedier(&r, m)));
             self.adopter(r).await.map_err(interne)?;
         }
         self.demarrer().map_err(interne)?;
+        drop(tour);
+        futures::future::join_all(adieux).await;
         Ok(b)
     }
 
     /// Envoie à une machine retirée le registre sans elle ; elle redevient
-    /// seule. Faux si elle est absente.
-    async fn prevenir(&self, r: &Registre, m: &Machine) -> bool {
+    /// seule. À demander avant [`Cluster::adopter`], à attendre après. Faux si
+    /// elle est absente.
+    fn congedier(&self, r: &Registre, m: &Machine) -> impl Future<Output = bool> + use<> {
         let marche = verrou(&self.marche).clone();
-        let (Some(marche), Ok(corps)) = (marche, serde_json::to_vec(r)) else {
-            return false;
+        let corps = serde_json::to_vec(r).unwrap_or_default();
+        let envoi = marche.map(|x| x.lien.congedier(m.id, REGISTRE, corps, ADIEU));
+        async move {
+            match envoi {
+                Some(e) => e.await,
+                None => false,
+            }
+        }
+    }
+
+    /// Une machine a un registre plus récent que celui-ci, ou autre : cette
+    /// machine a été rétablie depuis une sauvegarde. Son registre passe
+    /// devant, puisqu'elle seule le change.
+    async fn reprendre(&self) -> Result<(), String> {
+        let _tour = self.tour.lock().await;
+        let Some(mut r) = self.registre.lire() else {
+            return Ok(());
         };
-        let envoi = marche.lien.appeler(m.id, REGISTRE, corps, APPEL);
-        envoi.await.is_ok()
+        // Une machine piratée peut le prétendre sans fin.
+        let avant = verrou(&self.reprise).replace(Instant::now());
+        if let Some(t) = avant.filter(|t| t.elapsed() < REPRISE) {
+            verrou(&self.reprise).replace(t);
+            return Ok(());
+        }
+        r.avancer();
+        ruche_journal::warn!(
+            "une machine a un registre plus récent (sauvegarde rétablie ici ?) : celui-ci l'emporte ; \
+             vérifiez `ruche node`"
+        );
+        self.adopter(r).await
     }
 
     fn nom_d_hote(&self) -> Result<Name, NoeudError> {
@@ -678,7 +747,14 @@ impl Cluster {
         if neuf.numero(neuf.fondateur).map(|m| m.cle) != Some(de.cle) || neuf.attend() {
             return Err("registre qui ne vient pas de sa propre machine".into());
         }
-        if (neuf.generation, neuf.revision) > (ancien.generation, ancien.revision) {
+        let (n, a) = (
+            (neuf.generation, neuf.revision),
+            (ancien.generation, ancien.revision),
+        );
+        if n < a || (n == a && neuf != ancien) {
+            return Ok(PERIME.to_vec());
+        }
+        if n > a {
             let Some(moi) = neuve else {
                 ruche_journal::warn!("{} a retiré cette machine du cluster", de.nom);
                 self.oublier().await?;
@@ -834,7 +910,10 @@ async fn diffuser(
     cluster: Weak<Cluster>,
     mut presences: watch::Receiver<BTreeMap<u64, ruche_lien::Presence>>,
 ) {
-    let mut envoyes: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut envoyes: BTreeMap<u64, Edition> = BTreeMap::new();
+    // Chacune à son rythme : une machine muette ne retarde pas les autres.
+    let mut envois = tokio::task::JoinSet::new();
+    let mut en_cours = BTreeSet::new();
     loop {
         {
             let Some(c) = cluster.upgrade() else { return };
@@ -848,26 +927,44 @@ async fn diffuser(
                     .filter_map(|(id, p)| p.reliee.then_some(*id))
                     .collect();
                 envoyes.retain(|id, _| reliees.contains(id));
+                let edition = (r.generation, r.revision);
                 for id in reliees {
-                    if envoyes.get(&id) == Some(&r.revision) {
+                    if envoyes.get(&id) == Some(&edition) || !en_cours.insert(id) {
                         continue;
                     }
                     let corps = serde_json::to_vec(&r).unwrap_or_default();
-                    match m.lien.appeler(id, REGISTRE, corps, APPEL).await {
-                        Ok(_) => {
-                            envoyes.insert(id, r.revision);
-                        }
-                        Err(e) => ruche_journal::detail!("registre vers la machine {id} : {e}"),
-                    }
+                    let lien = m.lien.clone();
+                    envois.spawn(async move {
+                        let r = lien.appeler(id, REGISTRE, corps, APPEL).await;
+                        (id, edition, r)
+                    });
                 }
             }
         }
         // La présence change chaque seconde : un envoi manqué est repris là.
-        if presences.changed().await.is_err() {
-            return;
+        tokio::select! {
+            r = presences.changed() => if r.is_err() { return },
+            Some(Ok((id, edition, r))) = envois.join_next() => {
+                en_cours.remove(&id);
+                match r {
+                    Ok(r) if r == PERIME => {
+                        let Some(c) = cluster.upgrade() else { return };
+                        if let Err(e) = c.reprendre().await {
+                            ruche_journal::error!("registre du cluster : {e}");
+                        }
+                    }
+                    Ok(_) => {
+                        envoyes.insert(id, edition);
+                    }
+                    Err(e) => ruche_journal::detail!("registre vers la machine {id} : {e}"),
+                }
+            }
         }
     }
 }
+
+/// Génération et révision d'un registre.
+type Edition = (u64, u64);
 
 /// Ce que cette machine répond aux autres.
 #[derive(Debug)]

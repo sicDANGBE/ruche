@@ -1,5 +1,7 @@
 //! Machines du cluster : carte, inscrire, rejoindre, lister, exclure.
 
+use std::sync::Arc;
+
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
@@ -232,6 +234,28 @@ async fn lire<T: serde::de::DeserializeOwned>(req: Request<Incoming>) -> Result<
         .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string(), None))
 }
 
+/// Fait `f` dans sa propre tâche, puis trace l'issue et répond : un client qui
+/// coupe n'arrête pas un changement commencé.
+async fn mener<T, F>(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &'static str,
+    cible: String,
+    f: impl FnOnce(Arc<dyn Noeuds>) -> F + Send + 'static,
+) -> Response<Body>
+where
+    T: Serialize + Send,
+    F: Future<Output = Result<T, NoeudError>> + Send,
+{
+    let (ctx, id) = (ctx.clone(), id.clone());
+    let fait = tokio::spawn(async move {
+        let r = f(ctx.noeuds.clone()).await;
+        rendre(&ctx, &id, action, &cible, r).await
+    });
+    fait.await
+        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))
+}
+
 /// Trace l'issue, puis répond.
 async fn rendre<T: Serialize>(
     ctx: &ApiContext,
@@ -258,13 +282,21 @@ pub(crate) async fn card(
     id: &Identity,
     req: Request<Incoming>,
 ) -> Response<Body> {
-    if let Err(r) = admin(ctx, id, "node-card").await {
+    const ACTION: &str = "node-card";
+    if let Err(r) = admin(ctx, id, ACTION).await {
         return r;
     }
     let a: Adresses = match lire(req).await {
         Ok(a) => a,
         Err(r) => return r,
     };
+    // Donner une adresse la retient, et corrige le registre : cela se trace.
+    if !a.adresses.is_empty() {
+        return mener(ctx, id, ACTION, "plateforme".into(), |n| async move {
+            n.carte(a.adresses).await
+        })
+        .await;
+    }
     match ctx.noeuds.carte(a.adresses).await {
         Ok(c) => json_body(StatusCode::OK, json!(c)),
         Err(e) => refus(&e),
@@ -283,15 +315,14 @@ pub(crate) async fn add(ctx: &ApiContext, id: &Identity, req: Request<Incoming>)
     };
     let noms: Vec<&str> = d.machines.iter().map(|m| m.nom.as_str()).collect();
     let cible = format!("noeud/{}", noms.join(","));
-    // Dans sa propre tâche : un client qui coupe n'arrête pas un changement
-    // commencé.
-    let (ctx, id) = (ctx.clone(), id.clone());
-    let fait = tokio::spawn(async move {
-        let r = ctx.noeuds.inscrire(d).await;
-        rendre(&ctx, &id, ACTION, &cible, r).await
-    });
-    fait.await
-        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))
+    mener(
+        ctx,
+        id,
+        ACTION,
+        cible,
+        |n| async move { n.inscrire(d).await },
+    )
+    .await
 }
 
 /// `POST /v1/rejoindre`
@@ -308,8 +339,10 @@ pub(crate) async fn join(
         Ok(d) => d,
         Err(r) => return r,
     };
-    let r = ctx.noeuds.rejoindre(d.carte, d.adresses).await;
-    rendre(ctx, id, ACTION, "plateforme", r).await
+    mener(ctx, id, ACTION, "plateforme".into(), |n| async move {
+        n.rejoindre(d.carte, d.adresses).await
+    })
+    .await
 }
 
 /// `DELETE /v1/rejoindre`
@@ -318,8 +351,10 @@ pub(crate) async fn cancel(ctx: &ApiContext, id: &Identity) -> Response<Body> {
     if let Err(r) = admin(ctx, id, ACTION).await {
         return r;
     }
-    let r = ctx.noeuds.annuler().await;
-    rendre(ctx, id, ACTION, "plateforme", r).await
+    mener(ctx, id, ACTION, "plateforme".into(), |n| async move {
+        n.annuler().await
+    })
+    .await
 }
 
 /// `DELETE /v1/noeuds/<nom>`
@@ -328,8 +363,15 @@ pub(crate) async fn evict(ctx: &ApiContext, id: &Identity, nom: &str) -> Respons
     if let Err(r) = admin(ctx, id, ACTION).await {
         return r;
     }
-    let r = ctx.noeuds.evincer(nom.to_owned()).await;
-    rendre(ctx, id, ACTION, &format!("noeud/{nom}"), r).await
+    let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
+    mener(
+        ctx,
+        id,
+        ACTION,
+        cible,
+        |n| async move { n.evincer(nom).await },
+    )
+    .await
 }
 
 /// `PUT /v1/noeuds/<nom>/port`
@@ -350,8 +392,11 @@ pub(crate) async fn port(
     let Some(port) = v["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
         return error(StatusCode::BAD_REQUEST, "port illisible", None);
     };
-    let r = ctx.noeuds.port(nom.to_owned(), port).await;
-    rendre(ctx, id, ACTION, &format!("noeud/{nom}"), r).await
+    let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
+    mener(ctx, id, ACTION, cible, move |n| async move {
+        n.port(nom, port).await
+    })
+    .await
 }
 
 /// `GET /v1/noeuds`

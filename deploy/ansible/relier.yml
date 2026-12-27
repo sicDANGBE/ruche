@@ -32,7 +32,7 @@
         cmd: "{{ ruche }} node apply -f /dev/stdin {{ '--retirer' if ruche_retirer | default(false) | bool else '' }}"
         stdin: |
           {% for m in groups['ruche'] %}
-          [machines.{{ m }}]
+          [machines."{{ hostvars[m].ruche_nom | default(m.split('.')[0] | lower | replace('_', '-')) }}"]
           carte = "{{ hostvars[m].ruche_carte.stdout }}"
           temoin = {{ 'true' if hostvars[m].ruche_temoin | default(false) | bool else 'false' }}
           {% endfor %}

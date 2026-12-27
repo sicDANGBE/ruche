@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use assert_cmd::cargo::CommandCargoExt;
 use ruche_lien::{Attente, ClePublique, Flux, Identite, Lien, Machine as Autre, Role};
-use ruche_state::Registre;
+use ruche_state::{Options, Registre, StateNode};
 use serde_json::Value;
 
 fn bin() -> Command {
@@ -414,6 +414,199 @@ fn reserved_port_is_used_then_given_back() {
     a.ok(&["node", "port", &nom, "443"]);
     jusqua("port réservé fermé", || !ouvert());
     jusqua("retour au 443", || premiere() == a.adresse());
+}
+
+/// L'adresse du maître se corrige après coup, et la bonne reste.
+#[test]
+fn the_founder_address_can_be_corrected() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    let c = Machine::neuve(d.path(), "c");
+    let nulle = nulle_part();
+    for m in [&b, &c] {
+        m.carte(&[&nulle]);
+    }
+    a.carte(&[&nulle]);
+    a.ok(&["node", "add", "b", &b.carte(&[])]);
+    // Corrigée par sa carte.
+    let carte = a.carte(&[&a.adresse()]);
+    assert_eq!(a.noeuds()[0]["adresses"][0], a.adresse());
+    b.ok(&["join", &carte]);
+    jusqua("b reliée", || b.presentes() == 2);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(b.presentes(), 2, "l'ancienne adresse est revenue");
+    // Corrigée par le fichier déclaré.
+    let voulue = format!("localhost:{}", a.port);
+    let f = d.path().join("m.toml");
+    let nom = mon_nom(&a);
+    let id = Identite::ouvrir(&a.data).unwrap();
+    let autre = carte_de(id.cle(), &voulue);
+    std::fs::write(&f, format!("[machines.{nom}]\ncarte = \"{autre}\"\n")).unwrap();
+    a.ok(&["node", "apply", "-f", f.to_str().unwrap()]);
+    assert_eq!(a.noeuds()[0]["adresses"][0], voulue.as_str());
+    jusqua("b l'apprend", || {
+        b.noeuds()[0]["adresses"][0] == voulue.as_str()
+    });
+}
+
+/// Une machine piratée qui ne répond plus ne retarde pas son exclusion, et
+/// Ctrl-C ne l'annule pas.
+#[tokio::test(flavor = "multi_thread")]
+async fn evict_does_not_wait_for_the_evicted() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = tokio::task::block_in_place(|| {
+        let (a, b) = duo(d.path());
+        relier(&[&a, &b], &["b"]);
+        (a, b)
+    });
+    let (l, _, _tx) = pirater(b, Arc::new(Sourd)).await;
+    tokio::task::block_in_place(|| {
+        jusqua("pirate relié", || a.presentes() == 2);
+        // Le temps que le registre lui soit envoyé, sans réponse.
+        std::thread::sleep(Duration::from_millis(500));
+        let mut c = a.commande();
+        let debut = Instant::now();
+        let mut c = c.args(["node", "evict", "b"]).spawn().unwrap();
+        jusqua("b exclue", || a.noeuds().len() == 1);
+        assert!(
+            debut.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            debut.elapsed()
+        );
+        c.kill().unwrap();
+        c.wait().unwrap();
+        jusqua("exclusion notée", || contient(&a.ecrits(), "node-evict"));
+    });
+    let mut p = l.presences();
+    let coupee = p.wait_for(|p| p.values().all(|p| !p.reliee));
+    let r = tokio::time::timeout(Duration::from_secs(4), coupee).await;
+    assert!(r.is_ok(), "toujours reliée");
+}
+
+/// Un membre ne change pas le registre, seul le fondateur le fait ; et un
+/// ancien registre ne revient pas.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_cannot_push_a_registry() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c) = tokio::task::block_in_place(|| trio(d.path()));
+    let (l, mut r, _tx) = pirater(b, Arc::new(Muet)).await;
+    let (ida, idb, idc) = (
+        r.fondateur,
+        r.nommee("b").unwrap().id,
+        r.nommee("c").unwrap().id,
+    );
+    let mut p = l.presences();
+    let reliees = p.wait_for(|p| {
+        [ida, idc]
+            .iter()
+            .all(|i| p.get(i).is_some_and(|p| p.reliee))
+    });
+    let ok = tokio::time::timeout(Duration::from_secs(20), reliees).await;
+    ok.expect("pirate relié").unwrap();
+    // Il se fait maître, ou retire c ; avec le bon fondateur, puis le sien.
+    r.revision += 100;
+    r.retirer(idc);
+    let mut faux = r.clone();
+    faux.fondateur = idb;
+    for r in [&r, &faux] {
+        for vers in [ida, idc] {
+            let corps = serde_json::to_vec(r).unwrap();
+            let rep = l.appeler(vers, 1, corps, Duration::from_secs(5)).await;
+            assert!(
+                matches!(&rep, Err(ruche_lien::LienError::Refus(_))),
+                "{rep:?}"
+            );
+        }
+    }
+    assert_eq!((a.noeuds().len(), c.noeuds().len()), (3, 3));
+}
+
+/// Renoncer puis inscrire aussitôt laisse l'entrée ouverte.
+#[test]
+fn cancel_then_add_right_away() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    a.carte(&[&nulle_part()]);
+    let (ca, cb) = (a.carte(&[]), b.carte(&[]));
+    b.ok(&["join", &ca]);
+    b.ok(&["join", "--annuler"]);
+    b.ok(&["node", "add", "a", &ca]);
+    a.ok(&["join", &cb]);
+    for m in [&a, &b] {
+        jusqua("reliées", || m.presentes() == 2);
+    }
+}
+
+fn copier(de: &Path, vers: &Path) {
+    let o = Command::new("cp").arg("-a").args([de, vers]).output();
+    assert!(o.unwrap().status.success());
+}
+
+/// Le fondateur, rétabli depuis une sauvegarde, reprend la main sur les
+/// machines qui ont un registre plus récent que le sien.
+#[test]
+fn a_restored_founder_is_obeyed() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut a, b, c) = trio(d.path());
+    a.child.kill().unwrap();
+    a.child.wait().unwrap();
+    let sauvegarde = d.path().join("sauvegarde");
+    copier(&a.data, &sauvegarde);
+    let a = Machine::demarrer(a.data.clone(), a.port);
+    let nom = mon_nom(&a);
+    let (p1, p2) = (port_libre(), port_libre());
+    a.ok(&["node", "port", &nom, &p1.to_string()]);
+    a.ok(&["node", "port", &nom, &p2.to_string()]);
+    let neuve = format!("127.0.0.1:{p2}");
+    for m in [&b, &c] {
+        jusqua("à jour", || m.noeuds()[0]["adresses"][0] == neuve.as_str());
+    }
+    let (data, port) = (a.data.clone(), a.port);
+    drop(a);
+    std::fs::remove_dir_all(&data).unwrap();
+    copier(&sauvegarde, &data);
+    let a = Machine::demarrer(data, port);
+    a.ok(&["node", "evict", "b"]);
+    jusqua("c oublie b", || c.noeuds().len() == 2 && c.presentes() == 2);
+}
+
+/// Coupe la machine et prend sa place, avec sa clé et un autre programme.
+async fn pirater(
+    mut b: Machine,
+    service: Arc<dyn ruche_lien::Service>,
+) -> (Arc<Lien>, Registre, impl Sized) {
+    b.child.kill().unwrap();
+    b.child.wait().unwrap();
+    let dossier = b.data.join("state");
+    let etat = StateNode::open(&dossier, 1, Options::default());
+    let etat = etat.await.unwrap();
+    etat.wait_applied(Duration::from_secs(10)).await.unwrap();
+    let r = Registre::lire(&etat.read()).unwrap();
+    let id = Identite::ouvrir(&b.data).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let l = Lien::demarrer(id, Arc::new(r.clone()), rx, service, "0.2.0");
+    (l, r, tx)
+}
+
+/// Carte écrite sans passer par la machine.
+fn carte_de(cle: ClePublique, adresse: &str) -> String {
+    let mut b = postcard::to_stdvec(&(cle.octets(), vec![adresse])).unwrap();
+    let c = blake3::hash(&b);
+    b.extend_from_slice(&c.as_bytes()[..4]);
+    format!("ruche1.{}", data_encoding::BASE64URL_NOPAD.encode(&b))
+}
+
+/// Relié, mais ne répond jamais.
+#[derive(Debug)]
+struct Sourd;
+
+impl ruche_lien::Service for Sourd {
+    fn appel(&self, _: Autre, _: u8, _: Vec<u8>) -> Attente<'_, Result<Vec<u8>, String>> {
+        Box::pin(std::future::pending())
+    }
+    fn flux(&self, _: Autre, _: Vec<u8>, _: Flux) -> Attente<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 #[derive(Debug)]

@@ -255,14 +255,14 @@ fn etat(n: &Value) -> String {
     if n["ici"] == true {
         return "présent (ici)".into();
     }
-    if let Some(r) = n["refus"].as_str() {
-        return format!("refusé : {}", printable(r));
-    }
     if n["presente"] == true {
         return match n["aller_retour_ms"].as_u64() {
             Some(ms) => format!("présent ({ms} ms)"),
             None => "présent".into(),
         };
+    }
+    if let Some(r) = n["refus"].as_str() {
+        return format!("refusé : {}", printable(r));
     }
     match n["vue_il_y_a"].as_u64() {
         Some(s) => format!("absent depuis {}", duree(s)),

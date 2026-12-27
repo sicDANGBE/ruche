@@ -63,6 +63,9 @@ ansible-playbook installer.yml     # si Ruche n'est pas encore installé
 ansible-playbook relier.yml
 ```
 
+Chaque machine prend le début de son nom d'inventaire (`pc.example.org` devient `pc`) ; pour un
+inventaire en adresses IP, ou pour choisir, ajoutez `ruche_nom: pc` sous elle.
+
 Les cartes sont lues par SSH, qui vérifie déjà chaque serveur.
 
 **Avec un fichier dans un dépôt**, `machines.toml` :
@@ -95,6 +98,9 @@ réseau. Pour les choisir, une fois pour toutes :
 ```sh
 sudo ruche node carte --adresse maison.example.org --adresse 192.168.50.20
 ```
+
+Sur la machine maître, cela corrige aussi l'adresse que les autres ont apprise. Sur une autre,
+redonnez ensuite sa nouvelle carte au maître : `ruche node add <nom> <carte>`.
 
 ## Retirer une machine
 
@@ -130,6 +136,12 @@ sudo ruche node port ionos 30001     # 443 pour revenir
 ```
 
 Ouvrez alors 30001/tcp dans le pare-feu de la machine et chez l'hébergeur. Le 443 reste en secours.
+
+## Rétablir le maître depuis une sauvegarde
+
+Rien de plus à faire : son registre l'emporte sur celui des autres machines, même plus récent. Les
+machines inscrites **depuis** la sauvegarde sont à inscrire à nouveau, et celles **exclues** depuis
+à exclure à nouveau : vérifiez `ruche node`.
 
 ## En cas de problème
 

@@ -23,6 +23,7 @@ use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::TlsStream;
 
 use crate::EntreeNoeuds;
+use crate::accueil::{Attentes, accepter};
 use crate::certs::{ACME_TLS_ALPN, CertSource, https_config};
 use crate::io::Accepted;
 use crate::patience;
@@ -206,13 +207,19 @@ pub async fn serve_https(
     let app = gateway(table.clone(), true);
     let mut min = table.borrow().tls_min;
     let mut sites = https_config(certs.clone(), min).map_err(std::io::Error::other)?;
+    let attentes = Arc::new(Attentes::default());
     loop {
-        let (tcp, visiteur) = listener.accept().await?;
+        let (tcp, visiteur) = accepter(&listener).await;
         let now_min = table.borrow().tls_min;
         if now_min != min {
-            min = now_min;
-            sites = https_config(certs.clone(), min).map_err(std::io::Error::other)?;
+            match https_config(certs.clone(), now_min) {
+                Ok(c) => (sites, min) = (c, now_min),
+                Err(e) => ruche_journal::error!("error[R0706]: version de TLS inchangée : {e}"),
+            }
         }
+        let Some(place) = attentes.entrer(visiteur.ip()) else {
+            continue;
+        };
         let (sites, app, shutdown) = (sites.clone(), app.clone(), shutdown.clone());
         let noeuds = noeuds.borrow().clone();
         tokio::spawn(async move {
@@ -223,6 +230,7 @@ pub async fn serve_https(
             else {
                 return;
             };
+            drop(place);
             if let Some(m) = machine {
                 let _ = m.tx.try_send((tls, visiteur));
                 return;
@@ -263,7 +271,7 @@ pub async fn serve_http(
 ) -> std::io::Result<()> {
     let app = gateway(table, false);
     loop {
-        let (tcp, _): (TcpStream, _) = listener.accept().await?;
+        let (tcp, _) = accepter(&listener).await;
         let (app, shutdown) = (app.clone(), shutdown.clone());
         tokio::spawn(async move {
             let raw = Accepted::<()>::fd_of(&tcp);

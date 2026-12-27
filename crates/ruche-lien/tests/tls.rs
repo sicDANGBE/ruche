@@ -142,6 +142,22 @@ async fn removed_key_is_refused_next_time() {
     assert!(echange(srv, cli).await.is_err());
 }
 
+/// Même un client qui garde ses sessions repasse par le registre.
+#[tokio::test]
+async fn a_kept_session_does_not_bring_back_a_removed_key() {
+    let (a, b) = (id(), id());
+    let liste = Liste::avec(&[&a, &b]);
+    let srv = tls::serveur(&a, liste.clone()).unwrap();
+    let mut cli = (*tls::client(&b, a.cle()).unwrap()).clone();
+    cli.resumption = rustls::client::Resumption::default();
+    let cli = Arc::new(cli);
+    for _ in 0..2 {
+        assert!(echange(srv.clone(), cli.clone()).await.is_ok());
+    }
+    liste.0.lock().unwrap().retain(|m| m.cle != b.cle());
+    assert!(echange(srv, cli).await.is_err());
+}
+
 /// Certificat de l'an 2000 pour la clé `pkcs8`.
 fn certificat_de(pkcs8: &[u8]) -> CertificateDer<'static> {
     let k = rcgen::KeyPair::try_from(pkcs8).unwrap();

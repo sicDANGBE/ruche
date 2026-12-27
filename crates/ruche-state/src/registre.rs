@@ -71,6 +71,12 @@ impl Registre {
         self.generation == 0
     }
 
+    /// Passe devant tous les registres déjà donnés par cette machine.
+    pub fn avancer(&mut self) {
+        self.generation = maintenant().max(self.generation + 1);
+        self.revision += 1;
+    }
+
     /// Registre rangé dans l'état ; `None` si la machine est seule.
     pub fn lire(store: &Store) -> Option<Self> {
         serde_json::from_slice(store.blob(BLOB)?).ok()
