@@ -192,9 +192,14 @@ fn log_changes(
                 true => Level::Error,
                 false => Level::Info,
             };
-            let msg = s.message.as_deref().unwrap_or("");
-            let text = format!("{name} : {} prête(s) {msg}", s.ready.len());
-            ruche_journal::emit(level, text.trim_end());
+            let ready = match s.ready.len() {
+                0 => "aucune instance prête".to_owned(),
+                1 => "1 instance prête".to_owned(),
+                n => format!("{n} instances prêtes"),
+            };
+            let why = s.message.iter().map(|m| format!(", {m}"));
+            let text = format!("{name} : {ready}{}", why.collect::<String>());
+            ruche_journal::emit(level, &text);
         }
     }
 }

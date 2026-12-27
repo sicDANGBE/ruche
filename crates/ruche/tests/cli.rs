@@ -761,7 +761,12 @@ fn logs_of_the_daemon_by_level() {
     let detail = line(3, "detail", "API : GET /v1/status");
     std::fs::write(s.dir.path().join("ruche-detail.log"), detail).unwrap();
     let out = |socket: &Path, args: &[&str]| {
-        let o = ruche(socket).arg("logs").args(args).output().unwrap();
+        let o = ruche(socket)
+            .arg("logs")
+            .args(args)
+            .env("TZ", "UTC")
+            .output();
+        let o = o.unwrap();
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         (o.status.success(), text(&o.stdout), text(&o.stderr))
     };
@@ -776,9 +781,30 @@ fn logs_of_the_daemon_by_level() {
         assert_eq!(get(&["--niveau", "erreur"]), error);
         assert_eq!(get(&["--niveau", "detail"]), all);
         assert_eq!(get(&["-l", "1"]), error);
+        assert_eq!(get(&["--depuis", "7j"]), "");
+        let pretty = get(&["--couleur", "toujours", "--niveau", "erreur"]);
+        assert!(pretty.contains("── jeudi 1er janvier 1970"), "{pretty}");
+        assert!(pretty.contains("\x1b[1;31mERREUR\x1b[0m"), "{pretty}");
     }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let recent = line(now.unwrap().as_secs(), "erreur", "disque plein");
+    let main = std::fs::read_to_string(s.dir.path().join("ruche.log")).unwrap();
+    std::fs::write(s.dir.path().join("ruche.log"), main + &recent).unwrap();
+    for socket in [&s.socket, &absent] {
+        let (_, o, _) = out(socket, &["--depuis", "2h", "--data", data]);
+        assert!(o.contains("disque plein") && o.lines().count() == 1, "{o}");
+    }
+    let (ok, _, e) = out(&s.socket, &["--depuis", "hier"]);
+    assert!(!ok && e.contains("`2h`"), "{e}");
     let (_, _, e) = out(&absent, &["--data", data]);
     assert!(e.contains("le démon ne répond pas"), "{e}");
+    // À l'heure de la machine.
+    if Path::new("/usr/share/zoneinfo/Europe/Paris").exists() {
+        let mut c = ruche(&absent);
+        c.args(["logs", "--niveau", "erreur", "--data", data]);
+        let (o, _) = outputs(c.env("TZ", "Europe/Paris"));
+        assert!(o.contains("1970-01-01 01:00:02"), "{o}");
+    }
     let (ok, _, e) = out(&absent, &["--data", "/nulle/part"]);
     assert!(!ok && e.contains("ruche server"), "{e}");
 

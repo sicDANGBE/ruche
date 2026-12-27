@@ -275,6 +275,11 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     };
     let api = tokio::spawn(serve(listener, ctx));
     ruche_journal::info!("prêt (API sur {})", o.socket.display());
+    if ruche_api::Sealer::is_locked(&*keyring) {
+        ruche_journal::warn!(
+            "Ruche est verrouillé : les services en marche continuent, les autres attendent `ruche unlock`"
+        );
+    }
 
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
