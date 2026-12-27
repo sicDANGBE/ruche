@@ -360,6 +360,55 @@ def survie(parts):
     assert "a planté" not in sh("ruche status")
 
 
+def doctor(*attendus):
+    """`ruche doctor` annonce ces problèmes et aucun autre, sans jamais traîner."""
+    debut = time.time()
+    r = subprocess.run(["ruche", "doctor", "--json"], capture_output=True, text=True, check=False)
+    duree = time.time() - debut
+    vus = {c["code"] for c in json.loads(r.stdout)["constats"] if c["code"].startswith("R")}
+    # essai.test n'existe pas : Let's Encrypt finit par refuser son certificat.
+    assert vus - {"R1640"} == set(attendus), f"attendu {attendus}\n" + sh("ruche doctor --detail", None)
+    assert duree < 15 and (r.returncode == 2) == bool(vus), (duree, r.returncode)
+    print(f"-- {duree:.1f} s\n" + sh("ruche doctor", None))
+
+
+def repond():
+    return subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0
+
+
+def diagnostic(parts):
+    """Chaque panne est nommée, et une machine saine n'en a aucune."""
+    avant = pid()
+    print("-- saine")
+    doctor()
+    print("-- démon figé")
+    fige = demon()
+    sh(f"kill -STOP {fige}")
+    try:
+        doctor("R1610")
+    finally:
+        sh(f"kill -CONT {fige}")
+    attendre("le démon répond", repond)
+    if os.path.exists("/usr/sbin/nft"):
+        print("-- pare-feu effacé : remis tout seul")
+        sh("nft delete table inet ruche")
+        attendre("pare-feu remis", lambda: "table inet ruche" in sh("nft list tables"), 30)
+        doctor()
+    print("-- verrouillé")
+    arret_voulu()
+    doctor("R1611")
+    print("-- arrêté")
+    sh("systemctl stop ruche")
+    doctor("R1610")
+    sh("systemctl start ruche")
+    attendre("le démon répond", repond)
+    sh("ruche unlock", 0, "\n".join(parts[:2]))
+    attendre("service prêt", pret)
+    sh("rm -f /tmp/sante.txt; ruche doctor --rapport /tmp/sante.txt", None)
+    assert os.stat("/tmp/sante.txt").st_mode & 0o777 == 0o600
+    assert pid() == avant
+
+
 def main():
     assert not os.path.exists(BIN) and not os.path.exists(IMG), "Ruche est déjà là : machine jetable seulement"
     dossier = os.path.abspath(sys.argv[1])
@@ -396,6 +445,8 @@ def main():
     attendre("premier lancement", lambda: lancements() == 1)
     avant = pid()
     taille_imposee()
+    print("== doctor")
+    diagnostic(parts)
 
     print("== relance sans changement")
     t = terminal(ligne)

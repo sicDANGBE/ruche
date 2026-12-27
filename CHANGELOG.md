@@ -62,6 +62,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   que la machine n'en a. L'envoi passe quand même.
 - `sudo ruche completion --mettre-a-jour` remet à jour l'autocomplétion seule, et
   `ruche help completion` explique comment elle suit la version installée.
+- `ruche doctor` cherche ce qui ne va pas sur une machine (disque et câble, Ruche, services,
+  réseau, certificats, autres machines) et dit quoi faire. Il marche aussi quand Ruche est
+  arrêté, verrouillé ou figé. `--rapport` écrit un fichier à joindre à une demande d'aide.
+- `ruche status` signale les services en panne et renvoie vers `ruche doctor`.
 
 ### Changé
 

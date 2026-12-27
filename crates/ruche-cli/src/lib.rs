@@ -34,7 +34,7 @@ use serde_json::Value;
 pub use aide::parse;
 pub use complete::{Shell, complete_from_env};
 pub use complete::{files as completion_files, refresh as refresh_completion};
-pub use debug::{DebugAction, DebugArgs, DebugCommand};
+pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
@@ -200,6 +200,18 @@ pub enum Commande {
         #[arg(long)]
         json: bool,
     },
+    /// Cherche ce qui ne va pas sur cette machine, et dit quoi faire.
+    ///
+    /// Examine le disque jusqu'au matériel, Ruche, les services, le réseau, les
+    /// certificats et les autres machines. Ne modifie rien, et marche aussi
+    /// quand Ruche est arrêté, verrouillé ou ne répond plus. Code de sortie :
+    /// 0 rien à signaler, 1 avertissement, 2 problème, 3 rien n'a pu être vu.
+    #[command(after_help = "Exemples :
+  sudo ruche doctor                      tout examiner
+  sudo ruche doctor disque               un seul thème
+  sudo ruche doctor --detail             avec chaque contrôle réussi
+  sudo ruche doctor --rapport sante.txt  à joindre à une demande d'aide")]
+    Doctor(DoctorArgs),
     /// Journal de Ruche, ou d'un service.
     ///
     /// Sans nom de service : ce que fait Ruche lui-même, classé par niveau et
@@ -452,6 +464,28 @@ fn age(s: &str) -> Result<Duration, String> {
     days.and_then(|n| n.checked_mul(86_400).map(Duration::from_secs))
         .or_else(|| ruche_config::parse_duration(s))
         .ok_or_else(|| "attendu `30m`, `2h` ou `7j`".into())
+}
+
+/// Arguments de `ruche doctor`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct DoctorArgs {
+    /// Un seul thème.
+    #[arg(value_name = "THÈME", value_parser = [
+        "disque", "demon", "systeme", "reseau", "services", "certificats", "machines",
+    ])]
+    pub theme: Option<String>,
+    /// Montre aussi chaque contrôle réussi.
+    #[arg(long)]
+    pub detail: bool,
+    /// Sortie JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Écrit le résultat dans un fichier neuf, sans nom de domaine ni adresse IP.
+    #[arg(long, value_name = "FICHIER", conflicts_with = "json", value_hint = clap::ValueHint::FilePath)]
+    pub rapport: Option<PathBuf>,
+    /// Dossier de données de Ruche.
+    #[arg(long, default_value = "/var/lib/ruche", hide = true)]
+    pub data: PathBuf,
 }
 
 /// Arguments de `ruche logs`.
@@ -729,6 +763,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Update(_)
         | Commande::Uninstall(_)
         | Commande::Check { .. }
+        | Commande::Doctor(_)
         | Commande::Init { .. }
         | Commande::Server { .. } => return None,
         Commande::Unlock => master::unlock(&api).await,

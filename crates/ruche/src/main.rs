@@ -19,6 +19,7 @@ mod node;
 mod operate;
 mod people;
 mod routes;
+mod sante;
 mod trail;
 
 use ruche_cli::Commande;
@@ -89,6 +90,7 @@ fn main() -> ExitCode {
         Some("__exec") => return ruche_runtime::exec_main(&args[2..]),
         Some("__userns") => return ruche_runtime::rootfs::userns_main(),
         Some("__garde") => return ruche_runtime::garde_main(&args[2..]),
+        Some("__sante") => return sante::machine::sonde_main(&args[2..]),
         Some("__probe") => return ruche_runtime::probe::probe_main(&args[2..]),
         // Lancée par l'unité avant `server` : un binaire qui ne la connaît pas ne
         // sait pas non plus protéger la clé que systemd lui rendrait.
@@ -104,6 +106,9 @@ fn main() -> ExitCode {
     } = &cli.command
     {
         return run_check(data, *allow_unencrypted_disk, &cli.socket);
+    }
+    if let Commande::Doctor(a) = &cli.command {
+        return sante::doctor(a, &cli.socket);
     }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
