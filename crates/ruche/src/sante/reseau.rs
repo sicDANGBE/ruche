@@ -86,15 +86,15 @@ pub fn examiner(m: &Machine, demon: bool, regles: Option<bool>, b: &mut Bilan) {
 fn autre(m: &Machine, port: &str) -> Option<String> {
     let s = m.lancer("ss", &["-Htlnp", &format!("sport = :{port}")]);
     let texte = s.ok()?.texte;
-    let noms = texte.lines().filter_map(|l| {
+    // `users:(("ruche",pid=7,fd=9),("systemd",pid=1,fd=40))` : systemd garde
+    // une copie des ports de Ruche.
+    if texte.contains("(\"ruche\",") {
+        return None;
+    }
+    texte.lines().find_map(|l| {
         let (_, r) = l.split_once("users:((\"")?;
         Some(r.split_once('"')?.0.to_owned())
-    });
-    let noms: Vec<String> = noms.collect();
-    match noms.iter().any(|n| n == "ruche") {
-        true => None,
-        false => noms.into_iter().next(),
-    }
+    })
 }
 
 /// Docker règle le passage de tout l'hôte à « refuser ». Avec `br_netfilter`,
@@ -164,6 +164,8 @@ mod tests {
         assert_eq!(bilan("0", "", RUCHE, Some(false)), ["R1630"]);
         let nginx = RUCHE.replace("ruche", "nginx");
         assert_eq!(bilan("0", "", &nginx, Some(true)), ["R0012"]);
+        let garde = RUCHE.replace("((", r#"(("systemd",pid=1,fd=40),("#);
+        assert!(bilan("0", "", &garde, Some(true)).is_empty());
         // Chacun son adresse.
         let deux = format!("{}\n{RUCHE}", nginx.replace("0.0.0.0:443", "127.0.0.2:443"));
         assert!(bilan("0", "", &deux, Some(true)).is_empty());

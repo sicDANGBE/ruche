@@ -364,8 +364,9 @@ def doctor(*attendus):
     r = subprocess.run(["ruche", "doctor", "--json"], capture_output=True, text=True, check=False)
     duree = time.time() - debut
     vus = {c["code"] for c in json.loads(r.stdout)["constats"] if c["code"].startswith("R")}
-    assert vus == set(attendus), f"attendu {attendus}\n" + sh("ruche doctor --detail", None)
-    assert duree < 15 and (r.returncode == 2) == bool(attendus), (duree, r.returncode)
+    # essai.test n'existe pas : Let's Encrypt finit par refuser son certificat.
+    assert vus - {"R1640"} == set(attendus), f"attendu {attendus}\n" + sh("ruche doctor --detail", None)
+    assert duree < 15 and (r.returncode == 2) == bool(vus), (duree, r.returncode)
     print(f"-- {duree:.1f} s\n" + sh("ruche doctor", None))
 
 
