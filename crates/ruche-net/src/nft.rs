@@ -3,6 +3,8 @@
 //! Toute la table `inet ruche` est remplacée en un seul lot atomique :
 //! création (si absente), suppression, recréation, chaînes, règles.
 
+use std::io::ErrorKind;
+
 use crate::NetError;
 use crate::netlink::{
     F_ACK, F_APPEND, F_CREATE, F_DUMP, F_REQUEST, Msg, NETLINK_NETFILTER, Socket,
@@ -444,6 +446,18 @@ pub fn apply(spec: &FirewallSpec) -> Result<(), NetError> {
     send(&batch(spec), "application du pare-feu")
 }
 
+/// Vrai si la table `inet ruche` est en place. Un `nft flush ruleset` l'enlève
+/// sans que Ruche en soit prévenu.
+pub fn present() -> Result<bool, NetError> {
+    let what = "lecture du pare-feu";
+    let sock = Socket::open(NETLINK_NETFILTER).map_err(|e| NetError::netlink(what, e))?;
+    match sock.transact(&[(1, &table(NFT_MSG_GETTABLE, 0))]) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(NetError::netlink(what, e)),
+    }
+}
+
 /// Retire la table `inet ruche`. Sans effet si elle n'existe pas.
 pub fn remove() -> Result<(), NetError> {
     // La créer d'abord évite une erreur si elle manque ; le lot est atomique.
@@ -499,9 +513,18 @@ impl Installed {
                 0,
             );
             m.attr_str(1, TABLE); // suivi pour les règles, ignoré sinon
+            // N'importe quel programme qui change ses propres règles interrompt
+            // la lecture : la reprendre, sans boucler sans fin.
+            let mut left = 20;
+            let all = loop {
+                match sock.dump(&m) {
+                    Err(e) if e.kind() == ErrorKind::Interrupted && left > 0 => left -= 1,
+                    r => break r.map_err(fail)?,
+                }
+            };
             // L'en-tête nfgenmsg porte un numéro qui change avec n'importe
             // quelle table de la machine.
-            let all = sock.dump(&m).map_err(fail)?.into_iter();
+            let all = all.into_iter();
             let bodies = all.filter_map(|b| b.get(4..).map(<[u8]>::to_vec));
             Ok(bodies.filter(|b| of_ruche(b)).collect::<Vec<_>>())
         };

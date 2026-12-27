@@ -20,6 +20,7 @@ mod node;
 mod operate;
 mod people;
 mod routes;
+mod sante;
 mod trail;
 
 use ruche_cli::{Commande, SauvegardeAction};
@@ -80,14 +81,24 @@ fn main() -> ExitCode {
     // Sous-commandes internes, avant clap et avant tout runtime asynchrone :
     // `__run` et `__exec` doivent rester à un seul fil (ils appellent fork).
     let args: Vec<String> = std::env::args().collect();
+    // Rien de ce que ce processus a reçu ne doit passer à un conteneur.
+    if let Err(e) = ruche_runtime::descripteurs_prives() {
+        eprintln!("erreur : descripteurs reçus : {e}");
+        return ExitCode::FAILURE;
+    }
     match args.get(1).map(String::as_str) {
         Some("__run") => return ruche_runtime::run_main(&args[2..]),
         Some("__exec") => return ruche_runtime::exec_main(&args[2..]),
         Some("__userns") => return ruche_runtime::rootfs::userns_main(),
         Some("__garde") => return ruche_runtime::garde_main(&args[2..]),
+        Some("__sante") => return sante::machine::sonde_main(&args[2..]),
         Some("__probe") => return ruche_runtime::probe::probe_main(&args[2..]),
+        // Lancée par l'unité avant `server` : un binaire qui ne la connaît pas ne
+        // sait pas non plus protéger la clé que systemd lui rendrait.
+        Some("__reprise") => return ExitCode::SUCCESS,
         _ => {}
     }
+    let reserve = std::sync::Arc::new(ruche_reprise::Reserve::recevoir());
     ruche_cli::complete_from_env();
     let cli = ruche_cli::parse();
     if let Commande::Check {
@@ -96,6 +107,9 @@ fn main() -> ExitCode {
     } = &cli.command
     {
         return run_check(data, *allow_unencrypted_disk, &cli.socket);
+    }
+    if let Commande::Doctor(a) = &cli.command {
+        return sante::doctor(a, &cli.socket);
     }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -113,6 +127,7 @@ fn main() -> ExitCode {
         }
         let r = match &cli.command {
             Commande::Install(a) => install::install(a, &cli.socket).await,
+            Commande::Update(a) => install::update::update(a).await,
             Commande::Uninstall(a) => install::remove::uninstall(a),
             Commande::Init { data } => daemon::init(data).await,
             Commande::Server {
@@ -139,6 +154,7 @@ fn main() -> ExitCode {
                         acme_contact: acme_contact.clone(),
                         acme_roots: acme_racine.clone(),
                     },
+                    reserve,
                 })
                 .await
             }

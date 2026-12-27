@@ -2629,6 +2629,7 @@ dependencies = [
  "postcard",
  "rcgen",
  "redb",
+ "ring",
  "ruche-api",
  "ruche-audit",
  "ruche-authz",
@@ -2644,6 +2645,7 @@ dependencies = [
  "ruche-net",
  "ruche-proxy",
  "ruche-reconcile",
+ "ruche-reprise",
  "ruche-runtime",
  "ruche-secrets",
  "ruche-state",
@@ -2802,6 +2804,7 @@ dependencies = [
  "ruche-authz",
  "ruche-config",
  "ruche-core",
+ "ruche-reprise",
  "ruche-state",
  "thiserror",
  "tokio",
@@ -2900,6 +2903,7 @@ dependencies = [
  "ruche-core",
  "ruche-journal",
  "ruche-lien",
+ "ruche-reprise",
  "rustix",
  "rustls",
  "rustls-native-certs",
@@ -2923,6 +2927,16 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "ruche-reprise"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "ruche-reprise",
+ "rustix",
+ "zeroize",
 ]
 
 [[package]]

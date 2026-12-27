@@ -32,6 +32,8 @@ pub use noeud::{
 };
 pub use rekey::RekeyError;
 pub use sauvegarde::CleCopieError;
-pub use server::{ApiContext, CopyPassword, Locked, Refusals, Resolver, Sealer, Validator, serve};
-pub use services::{LogFile, NoOperator, Operator, ServiceView};
+pub use server::{
+    ApiContext, CopyPassword, EtatReprise, Locked, Refusals, Resolver, Sealer, Validator, serve,
+};
+pub use services::{Certificat, LogFile, NoOperator, Operator, ServiceView};
 pub use session::{Live, Net, OpenError, SESSION_MEMORY, SessionSpec, Sessions, Tools};

@@ -4,6 +4,7 @@ Ce guide installe Ruche sur une VM neuve et y lance n8n, PostgreSQL et un site
 web en HTTPS. Comptez un quart d'heure, téléchargement des images compris.
 
 Mettre à jour, déplacer les données, retirer Ruche : [guide d'installation](guide-installation.md).
+Un problème : `sudo ruche doctor`, et [ce guide](guide-sante.md).
 Remplacer un Kubernetes ou vivre à côté : [ce guide](../deploy/ansible/README.md#remplacer-un-kubernetes).
 
 Ensuite : la [référence des objets](reference-objets.md) donne tous les champs, et
@@ -57,6 +58,10 @@ sudo ruche unlock          # collez 2 parts, une par ligne : rien ne s'affiche
 Après chaque redémarrage de la VM, Ruche démarre verrouillé : rien ne démarre et les
 sites ne répondent pas en HTTPS tant que `ruche unlock` n'a pas reçu 2 parts. Un
 script peut les envoyer par un tube, une par ligne.
+
+Si c'est Ruche seul qui plante ou redémarre, il revient déverrouillé : systemd garde la
+clé en mémoire et la lui rend. `systemctl stop ruche` la fait oublier. `ruche status`
+prévient si votre système ne permet pas de la garder (il faut Linux 6.5 ou plus récent).
 
 ### Changer la clé maître
 

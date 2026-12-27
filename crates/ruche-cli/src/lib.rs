@@ -35,8 +35,8 @@ use serde_json::Value;
 pub use aide::parse;
 pub use complete::install_bash;
 pub use complete::{Shell, complete_from_env};
-pub use debug::{DebugAction, DebugArgs, DebugCommand};
-pub use install::{InstallArgs, Taille, UninstallArgs};
+pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
+pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
 pub use rendu::Couleur;
@@ -75,6 +75,19 @@ pub enum Commande {
   sudo ruche install --taille 40G          agrandit l'espace de Ruche, sans l'arrêter
   sudo ruche install --disque /dev/vg0/ruche   données sur un volume LVM ou un disque vierge")]
     Install(InstallArgs),
+    /// Met Ruche à jour sur cette machine, depuis la dernière version publiée.
+    ///
+    /// Télécharge le programme, compare son empreinte, puis fait comme `ruche
+    /// install` : les données, les réglages et les conteneurs restent. Les
+    /// sites sont coupés quelques secondes.
+    ///
+    /// Les autres machines d'un cluster ne sont pas touchées : `ruche node
+    /// plan` dit dans quel ordre les mettre à jour.
+    #[command(after_help = "Exemples :
+  sudo ruche update                        passe à la dernière version
+  ruche update --verifier                  dit s'il y en a une plus récente
+  sudo ruche update 0.4.1                  passe à cette version")]
+    Update(UpdateArgs),
     /// Arrête Ruche et ses conteneurs, et le retire de cette machine.
     ///
     /// Les données (volumes, secrets, état) restent : `ruche install` les
@@ -195,6 +208,18 @@ pub enum Commande {
         #[arg(long)]
         json: bool,
     },
+    /// Cherche ce qui ne va pas sur cette machine, et dit quoi faire.
+    ///
+    /// Examine le disque jusqu'au matériel, Ruche, les services, le réseau, les
+    /// certificats et les autres machines. Ne modifie rien, et marche aussi
+    /// quand Ruche est arrêté, verrouillé ou ne répond plus. Code de sortie :
+    /// 0 rien à signaler, 1 avertissement, 2 problème, 3 rien n'a pu être vu.
+    #[command(after_help = "Exemples :
+  sudo ruche doctor                      tout examiner
+  sudo ruche doctor disque               un seul thème
+  sudo ruche doctor --detail             avec chaque contrôle réussi
+  sudo ruche doctor --rapport sante.txt  à joindre à une demande d'aide")]
+    Doctor(DoctorArgs),
     /// Journal de Ruche, ou d'un service.
     ///
     /// Sans nom de service : ce que fait Ruche lui-même, classé par niveau et
@@ -436,6 +461,28 @@ fn age(s: &str) -> Result<Duration, String> {
     days.and_then(|n| n.checked_mul(86_400).map(Duration::from_secs))
         .or_else(|| ruche_config::parse_duration(s))
         .ok_or_else(|| "attendu `30m`, `2h` ou `7j`".into())
+}
+
+/// Arguments de `ruche doctor`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct DoctorArgs {
+    /// Un seul thème.
+    #[arg(value_name = "THÈME", value_parser = [
+        "disque", "demon", "systeme", "reseau", "services", "certificats", "machines",
+    ])]
+    pub theme: Option<String>,
+    /// Montre aussi chaque contrôle réussi.
+    #[arg(long)]
+    pub detail: bool,
+    /// Sortie JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Écrit le résultat dans un fichier neuf, sans nom de domaine ni adresse IP.
+    #[arg(long, value_name = "FICHIER", conflicts_with = "json", value_hint = clap::ValueHint::FilePath)]
+    pub rapport: Option<PathBuf>,
+    /// Dossier de données de Ruche.
+    #[arg(long, default_value = "/var/lib/ruche", hide = true)]
+    pub data: PathBuf,
 }
 
 /// Arguments de `ruche logs`.
@@ -731,8 +778,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     let api = ApiClient::new(&cli.socket);
     Some(match &cli.command {
         Commande::Install(_)
+        | Commande::Update(_)
         | Commande::Uninstall(_)
         | Commande::Check { .. }
+        | Commande::Doctor(_)
         | Commande::Init { .. }
         | Commande::Server { .. }
         | Commande::Sauvegarde {

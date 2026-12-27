@@ -311,7 +311,7 @@ fn print_sessions(v: &Value) {
 }
 
 /// Sans séquence de contrôle : ces textes viennent de l'application.
-pub(crate) fn printable(s: &str) -> String {
+pub fn printable(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { '·' } else { c })
         .collect()

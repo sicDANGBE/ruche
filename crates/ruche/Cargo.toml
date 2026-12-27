@@ -25,6 +25,7 @@ ruche-net.workspace = true
 ruche-dns.workspace = true
 ruche-proxy.workspace = true
 ruche-lien.workspace = true
+ruche-reprise.workspace = true
 ruche-reconcile.workspace = true
 ruche-api.workspace = true
 ruche-debug.workspace = true
@@ -33,7 +34,7 @@ ruche-coffre.workspace = true
 
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 nix = { workspace = true, features = ["process", "user", "hostname", "net"] }
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["process", "termios"] }
 futures.workspace = true
 zeroize.workspace = true
 serde_json.workspace = true
@@ -41,12 +42,15 @@ serde.workspace = true
 postcard.workspace = true
 blake3.workspace = true
 data-encoding.workspace = true
+ring.workspace = true
+sha2.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
 
 [dev-dependencies]
 nix = { workspace = true, features = ["term"] }
 assert_cmd.workspace = true
+ruche-reprise = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 rustix = { workspace = true, features = ["pty", "termios"] }
@@ -54,7 +58,6 @@ hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
-sha2.workspace = true
 hex.workspace = true
 flate2.workspace = true
 tar.workspace = true

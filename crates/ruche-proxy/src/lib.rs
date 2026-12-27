@@ -25,6 +25,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use pingora_core::server::ShutdownWatch;
+use ruche_reprise::Reserve;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::server::TlsStream;
@@ -57,15 +58,17 @@ pub fn aucune_machine() -> watch::Receiver<Option<EntreeNoeuds>> {
 }
 
 /// Lance l'entrée : 443 en permanence ; 80 et les ports dédiés suivent la
-/// table. Rend la main quand `shutdown` passe à vrai.
+/// table. Les ports viennent de `reserve`. Rend la main quand `shutdown` est
+/// passé à vrai et que les réponses en cours sont finies, ou trop longues.
 pub async fn run_ingress(
     cfg: IngressConfig,
     mut table: watch::Receiver<Arc<RouteTable>>,
     certs: Arc<dyn CertSource>,
     noeuds: watch::Receiver<Option<EntreeNoeuds>>,
     mut shutdown: ShutdownWatch,
+    reserve: Arc<Reserve>,
 ) -> std::io::Result<()> {
-    let listener = TcpListener::bind(cfg.https).await?;
+    let listener = TcpListener::from_std(reserve.tcp(cfg.https)?)?;
     let mut https = tokio::spawn(https::serve_https(
         listener,
         table.clone(),
@@ -74,11 +77,11 @@ pub async fn run_ingress(
         shutdown.clone(),
     ));
     let mut port80: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
-    let mut ports = tcp::TlsPorts::new(cfg.tls_bind, table.clone(), certs);
+    let mut ports = tcp::TlsPorts::new(cfg.tls_bind, table.clone(), certs, reserve.clone());
     loop {
         let want80 = table.borrow().needs_port_80();
         match (want80, port80.as_ref()) {
-            (true, None) => match TcpListener::bind(cfg.http).await {
+            (true, None) => match reserve.tcp(cfg.http).and_then(TcpListener::from_std) {
                 Ok(l) => {
                     port80 = Some(tokio::spawn(https::serve_http(
                         l,
@@ -92,6 +95,7 @@ pub async fn run_ingress(
             },
             (false, Some(t)) => {
                 t.abort();
+                reserve.fermer_tcp(cfg.http);
                 port80 = None;
             }
             _ => {}
@@ -101,7 +105,11 @@ pub async fn run_ingress(
         }
         tokio::select! {
             r = table.changed() => if r.is_err() { break },
-            _ = shutdown.changed() => if *shutdown.borrow() { break },
+            () = accueil::arret(&mut shutdown) => {
+                let clair = async { if let Some(t) = &mut port80 { let _ = t.await; } };
+                let _ = tokio::join!(&mut https, clair);
+                return Ok(());
+            },
             r = &mut https => return r.unwrap_or_else(|e| Err(std::io::Error::other(e))),
         }
     }

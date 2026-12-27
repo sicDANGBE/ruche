@@ -35,6 +35,7 @@ ruche-api = { path = "crates/ruche-api" }
 ruche-cli = { path = "crates/ruche-cli" }
 ruche-lien = { path = "crates/ruche-lien" }
 ruche-coffre = { path = "crates/ruche-coffre" }
+ruche-reprise = { path = "crates/ruche-reprise" }
 clap = { version = "4.6", features = ["derive", "env"] }
 # `unstable-dynamic` : propose les noms du démon ; sans garantie de stabilité,
 # donc version épinglée.

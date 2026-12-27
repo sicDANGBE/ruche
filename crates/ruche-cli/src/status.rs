@@ -19,6 +19,40 @@ pub(crate) fn json(v: &Value) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Services qui devraient marcher et ne marchent pas. Un Ruche verrouillé a déjà
+/// sa ligne, et c'est lui la cause.
+fn problems(v: &Value) -> usize {
+    let all = v["services"].as_array().map(Vec::as_slice);
+    let down = |s: &&Value| {
+        s["arrete"].is_null() && s["message"].is_string() && s["pretes"].as_u64().unwrap_or(0) == 0
+    };
+    match v["verrouille"] == true {
+        true => 0,
+        false => all.unwrap_or_default().iter().filter(down).count(),
+    }
+}
+
+/// Plantages passés, et ce qu'il faudra faire au prochain.
+fn reprise(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let r = &v["reprise"];
+    let (n, dernier) = (r["plantages"].as_u64(), r["dernier"].as_u64());
+    if let (Some(n @ 1..), Some(s)) = (n, dernier) {
+        let fois = match n {
+            1 => "une fois".to_owned(),
+            n => format!("{n} fois, la dernière"),
+        };
+        out.push(format!(
+            "⚠ Ruche a planté {fois} le {} et s'est relancé seul : voir `ruche logs`",
+            crate::rendu::date(s * 1000)
+        ));
+    }
+    if v["verrouille"] == false && r["reserve"] == false {
+        out.push("  si Ruche plante, il faudra relancer `ruche unlock`".to_owned());
+    }
+    out
+}
+
 pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> ExitCode {
     let mut v = match call(api, "GET", "/v1/status", Value::Null).await {
         Ok(v) => v,
@@ -37,6 +71,14 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
     println!("Ruche : état à la révision {}", v["revision"]);
     if v["verrouille"].as_bool() == Some(true) {
         println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");
+    }
+    let bad = problems(&v);
+    if bad > 0 {
+        let s = if bad > 1 { "s" } else { "" };
+        println!("⚠ {bad} problème{s} : `sudo ruche doctor` dit quoi faire");
+    }
+    for l in reprise(&v) {
+        println!("{l}");
     }
     if let Some(l) = crate::noeud::sauvegarde(&v["sauvegarde"]) {
         println!("⚠ {l}");
@@ -222,5 +264,25 @@ fn flatten(path: &str, v: &Value, out: &mut Vec<(String, String)>) {
             out.push((path.to_owned(), format!("\"{mib}Mi\"")));
         }
         v => out.push((path.to_owned(), printable(&v.to_string()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_broken_services_count() {
+        let v = |locked: bool| {
+            json!({ "verrouille": locked, "services": [
+                { "pretes": 0, "message": "échec", "arrete": null },
+                { "pretes": 0, "message": "échec", "arrete": "uid:0" },
+                { "pretes": 1, "message": "échec", "arrete": null },
+                { "pretes": 0, "message": null, "arrete": null },
+            ] })
+        };
+        assert_eq!((problems(&v(false)), problems(&v(true))), (1, 0));
     }
 }

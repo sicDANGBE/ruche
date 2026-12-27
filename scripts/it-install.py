@@ -13,6 +13,7 @@ import functools
 import glob
 import gzip
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -32,6 +33,8 @@ BIN = "/usr/local/bin/ruche"
 IMG = "/var/lib/ruche.img"
 CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
 PORT, REGISTRE = 8099, 8098
+# La version que `ruche update` trouve, et ses fichiers.
+DERNIERE, SUIVANTE = "v99.0.0", "/root/ruche-suivante"
 # Des runners de GitHub tiennent déjà 127.0.0.2:443 : écouter partout y est impossible.
 HTTPS = "--https 127.0.0.1:443"
 UNE_LIGNE = (
@@ -90,10 +93,19 @@ def attendre(quoi, f, delai=120):
 
 def servir(dossier):
     class Depot(http.server.SimpleHTTPRequestHandler):
-        """`latest/download/<fichier>`, comme GitHub."""
+        """`latest/download/<fichier>` et `download/<version>/<fichier>`, comme GitHub."""
+
+        def do_GET(self):
+            if self.path != "/latest":
+                return super().do_GET()
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{PORT}/tag/{DERNIERE}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def translate_path(self, path):
-            return os.path.join(dossier, os.path.basename(path))
+            d = SUIVANTE if path.startswith(f"/download/{DERNIERE}/") else dossier
+            return os.path.join(d, os.path.basename(path))
 
         def log_message(self, *a):
             pass
@@ -168,11 +180,12 @@ def objets(image):
     os.makedirs("/tmp/objets", exist_ok=True)
     tete = 'api = "ruche/v1"\n'
     for nom, texte in {
-        "1.toml": 'kind = "namespace"\nname = "a"\nnamespace = "plateforme"\nregistres = ["essai.local"]\n[images]\nniveau = "compat"\n',
+        "1.toml": 'kind = "namespace"\nname = "a"\nnamespace = "plateforme"\nregistres = ["essai.local"]\ndomaines = ["essai.test"]\n[images]\nniveau = "compat"\n',
         "2.toml": 'kind = "namespace"\nname = "b"\nnamespace = "a"\n',
         "3.toml": f'''kind = "service"
 name = "temoin"
 namespace = "a/b"
+ports = [8000]
 args = ["sh", "-c", "echo lancement >> /data/f; while read l; do echo $l; done < /data/f; exec /bin/busybox sleep 100000"]
 [image]
 ref = "{image}"
@@ -186,6 +199,8 @@ interval = "1s"
 path = "/data"
 size = "64Mi"
 ''',
+        # Sans certificat dans cet essai, seule la redirection répond, si la route est connue.
+        "4.toml": 'kind = "porte"\nname = "site"\nnamespace = "a/b"\n[ecoute]\ntype = "https"\nhote = "essai.test"\nchemin = "/"\nhttp = "redirection"\n[vers]\nservice = "temoin"\nport = 8000\n',
     }.items():
         with open(f"/tmp/objets/{nom}", "w", encoding="utf-8") as f:
             f.write(tete + texte)
@@ -213,11 +228,199 @@ def pid():
     return sh("pgrep -fx '/bin/busybox sleep 100000'").split()
 
 
+def publier(abime=False):
+    """Une version suivante : ce programme, un octet en plus, qui se dit en 99.0.0."""
+    os.makedirs(SUIVANTE, exist_ok=True)
+    vrai, nom = f"{SUIVANTE}/vrai", f"ruche-{platform.machine()}"
+    with open(BIN, "rb") as f, open(vrai, "wb") as g:
+        g.write(f.read() + b"\0")
+    os.chmod(vrai, 0o755)
+    script = f'#!/bin/sh\n[ "$1" = --version ] && echo "ruche {DERNIERE[1:]}" && exit\nexec {vrai} "$@"\n'
+    with open(f"{SUIVANTE}/{nom}", "w", encoding="utf-8") as f:
+        f.write(script)
+    cle = f"{SUIVANTE}/cle"
+    if not os.path.exists(cle):
+        sh(f"ssh-keygen -q -t ed25519 -N '' -f {cle}")
+    ici = sh("ruche --version").split()[1].rsplit(".", 1)[0]
+    sh(
+        f"cd {SUIVANTE} && rm -f FICHE.sig && printf 'version {DERNIERE[1:]}\\ndepuis {ici}\\n' > FICHE"
+        f" && sha256sum {nom} >> FICHE && ssh-keygen -q -Y sign -f cle -n ruche-version FICHE"
+    )
+    if abime:
+        sh(f"echo >> {SUIVANTE}/{nom}")
+
+
+def ouvert(voulu=True):
+    """Ruche répond, et il est déverrouillé (ou verrouillé)."""
+    r = subprocess.run("ruche status --json", shell=True, capture_output=True, text=True, check=False)
+    return r.returncode == 0 and json.loads(r.stdout)["verrouille"] != voulu
+
+
+def demon():
+    return int(sh("systemctl show -p MainPID --value ruche"))
+
+
+def planter(signal="KILL"):
+    """Tue Ruche, puis attend que systemd en ait lancé un autre."""
+    avant = demon()
+    sh(f"kill -{signal} {avant}")
+    attendre("Ruche relancé", lambda: demon() not in (0, avant), 30)
+
+
+def arret_voulu():
+    sh("systemctl stop ruche; systemctl start ruche")
+    attendre("Ruche verrouillé", lambda: ouvert(False), 30)
+
+
+def visiter(port, geste):
+    """Ouvre le site 20 fois par seconde pendant `geste` ; renvoie les visites ratées."""
+    vus = []
+
+    def visite():
+        debut = time.time()
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            c.request("GET", "/f", headers={"Host": "essai.test"})
+            r = c.getresponse()
+            quoi = "" if r.status == 301 else f"code {r.status}"
+        except (OSError, http.client.HTTPException) as e:
+            quoi = repr(e)
+        vus.append((debut, time.time() - debut, quoi))
+
+    def repond():
+        visite()
+        return vus.pop()[2] == ""
+
+    attendre("site ouvert", repond, 30)
+    visites, fini, moment = [], None, None
+    while fini is None or time.time() < fini + 1.5:
+        visites.append(threading.Thread(target=visite))
+        visites[-1].start()
+        if len(visites) == 10:
+            moment = time.time()
+            geste()
+            fini = time.time()
+        time.sleep(0.05)
+    for v in visites:
+        v.join()
+    rates = [(d - moment, q) for d, _, q in vus if q]
+    print(f"-- {len(vus)} visites, {len(rates)} ratée(s) {rates}, attente la plus longue {max(a for _, a, _ in vus):.1f} s")
+    return rates
+
+
+def survie(parts):
+    print("== mise à jour pendant des visites : aucune n'est refusée")
+    port = int(re.search(r"--http 0\.0\.0\.0:(\d+)", open(CONF, encoding="utf-8").read())[1])
+    relancer = lambda: subprocess.Popen(["systemctl", "restart", "ruche"])
+    assert visiter(port, relancer) == []
+    attendre("Ruche déverrouillé", ouvert, 30)
+    gardes = sh("systemd-analyze fdstore ruche")
+    assert "tcp-127.0.0.1_443" in gardes and f"tcp-0.0.0.0_{port}" in gardes and "udp-" in gardes, gardes
+
+    print("== plantage pendant des visites : au plus celles en cours sont perdues")
+    tuer = lambda: sh(f"kill -KILL {demon()}")
+    assert all(-0.5 < quand < 0.1 for quand, _ in visiter(port, tuer))
+    attendre("Ruche déverrouillé", ouvert, 30)
+    assert "a planté une fois" in sh("ruche status")
+
+    print("== plantages : déverrouillé sans aide, conteneur intact")
+    avant = pid()
+    for _ in range(12):
+        planter()
+        attendre("Ruche déverrouillé", ouvert, 30)
+    assert "a planté 13 fois" in sh("ruche status"), sh("ruche status")
+    assert pid() == avant
+    assert sh("cat /var/lib/ruche/audit.log").count("plantage") == 13
+
+    print("== aucun vidage mémoire, alors que cette machine en écrit")
+    ancien = sh("cat /proc/sys/kernel/core_pattern")
+    os.makedirs("/tmp/vidages")
+    try:
+        sh("echo /tmp/vidages/v.%p > /proc/sys/kernel/core_pattern")
+        sh("ulimit -c unlimited; sh -c 'kill -ABRT $$'", None)
+        assert len(os.listdir("/tmp/vidages")) == 1, "essai sans valeur : aucun vidage possible ici"
+        sh(f"prlimit --core=unlimited:unlimited -p {demon()}")
+        planter("ABRT")
+        assert len(os.listdir("/tmp/vidages")) == 1, "la mémoire de Ruche est sur le disque"
+    finally:
+        with open("/proc/sys/kernel/core_pattern", "w", encoding="utf-8") as f:
+            f.write(ancien)
+    attendre("Ruche déverrouillé", ouvert, 30)
+
+    print("== un conteneur lancé après une reprise ne reçoit rien")
+    sh("ruche restart temoin -n a/b")
+    attendre("nouveau conteneur", lambda: len(p := sh("pgrep -fx '/bin/busybox sleep 100000'", None).split()) == 1 and p != avant)
+    fds = sh(f"ls -l /proc/{pid()[0]}/fd")
+    assert "secretmem" not in fds and "socket" not in fds, fds
+
+    print("== un binaire qui ne connaît pas la réserve ne démarre pas")
+    sh(f"mv {BIN} {BIN}.vrai; printf '#!/bin/sh\\n[ \"$1\" = server ] && exec sleep 1000\\nexit 2\\n' > {BIN}; chmod 755 {BIN}")
+    sh("systemctl restart ruche", 1)
+    assert not sh("pgrep -fx 'sleep 1000'", None)
+    sh(f"systemctl stop ruche; mv {BIN}.vrai {BIN}")
+
+    print("== un arrêt voulu fait oublier la clé")
+    arret_voulu()
+    sh("ruche unlock", 0, "\n".join(parts[:2]))
+    assert "a planté" not in sh("ruche status")
+
+
+def doctor(*attendus):
+    """`ruche doctor` annonce ces problèmes et aucun autre, sans jamais traîner."""
+    debut = time.time()
+    r = subprocess.run(["ruche", "doctor", "--json"], capture_output=True, text=True, check=False)
+    duree = time.time() - debut
+    vus = {c["code"] for c in json.loads(r.stdout)["constats"] if c["code"].startswith("R")}
+    # essai.test n'existe pas : Let's Encrypt finit par refuser son certificat.
+    assert vus - {"R1640"} == set(attendus), f"attendu {attendus}\n" + sh("ruche doctor --detail", None)
+    assert duree < 15 and (r.returncode == 2) == bool(vus), (duree, r.returncode)
+    print(f"-- {duree:.1f} s\n" + sh("ruche doctor", None))
+
+
+def repond():
+    return subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0
+
+
+def diagnostic(parts):
+    """Chaque panne est nommée, et une machine saine n'en a aucune."""
+    avant = pid()
+    print("-- saine")
+    doctor()
+    print("-- démon figé")
+    fige = demon()
+    sh(f"kill -STOP {fige}")
+    try:
+        doctor("R1610")
+    finally:
+        sh(f"kill -CONT {fige}")
+    attendre("le démon répond", repond)
+    if os.path.exists("/usr/sbin/nft"):
+        print("-- pare-feu effacé : remis tout seul")
+        sh("nft delete table inet ruche")
+        attendre("pare-feu remis", lambda: "table inet ruche" in sh("nft list tables"), 30)
+        doctor()
+    print("-- verrouillé")
+    arret_voulu()
+    doctor("R1611")
+    print("-- arrêté")
+    sh("systemctl stop ruche")
+    doctor("R1610")
+    sh("systemctl start ruche")
+    attendre("le démon répond", repond)
+    sh("ruche unlock", 0, "\n".join(parts[:2]))
+    attendre("service prêt", pret)
+    sh("rm -f /tmp/sante.txt; ruche doctor --rapport /tmp/sante.txt", None)
+    assert os.stat("/tmp/sante.txt").st_mode & 0o777 == 0o600
+    assert pid() == avant
+
+
 def main():
     assert not os.path.exists(BIN) and not os.path.exists(IMG), "Ruche est déjà là : machine jetable seulement"
     dossier = os.path.abspath(sys.argv[1])
     servir(dossier)
     image = registre()
+    # Aucune demande de certificat ne doit sortir de cet essai.
+    sh("echo 127.0.0.1 acme-v02.api.letsencrypt.org >> /etc/hosts")
     ligne = UNE_LIGNE.format(dossier)
 
     print("== refus : rien n'est modifié")
@@ -247,6 +450,8 @@ def main():
     attendre("premier lancement", lambda: lancements() == 1)
     avant = pid()
     taille_imposee()
+    print("== doctor")
+    diagnostic(parts)
 
     print("== relance sans changement")
     t = terminal(ligne)
@@ -254,7 +459,14 @@ def main():
     attendre("téléchargement effacé", lambda: not glob.glob("/usr/local/bin/.ruche-install.*"))
     assert not verrouille() and pid() == avant
 
-    print("== mise à jour : parts fausses puis bonnes, conteneurs intacts")
+    print("== mise à jour sans parts ni terminal, conteneurs intacts")
+    assert "déverrouillé" in sh("ruche install --http 0.0.0.0:8881", 0, "")
+    assert "8881" in open(CONF, encoding="utf-8").read()
+    assert not verrouille() and pid() == avant
+    assert "a planté" not in sh("ruche status")
+
+    print("== mise à jour d'un Ruche verrouillé : parts fausses puis bonnes")
+    arret_voulu()
     t = terminal(f"{ligne} --http 0.0.0.0:8880")
     t.expect("part 1 sur 2")
     t.sendline(parts[0])
@@ -269,6 +481,22 @@ def main():
     assert "8880" in conf and "--miroir essai.local" in conf, conf
     assert not verrouille() and pid() == avant
 
+    print("== ruche update")
+    url = f"RUCHE_URL=http://127.0.0.1:{PORT}"
+    empreinte = sh(f"sha256sum {BIN}")
+    publier(abime=True)
+    assert "Rien n'a été modifié" in sh(f"{url} ruche update --verifier")
+    assert "signature" in sh(f"{url} ruche update", 1), "une autre clé que celles de Ruche"
+    url = f"{url} RUCHE_CLES={SUIVANTE}/cle.pub"
+    assert "empreinte" in sh(f"{url} ruche update", 1)
+    assert "ne revient pas en arrière" in sh(f"{url} ruche update 0.0.1", 1)
+    assert sh(f"sha256sum {BIN}") == empreinte and pid() == avant
+    publier()
+    assert "déverrouillé" in sh(f"{url} ruche update", 0, "")
+    assert sh(f"sha256sum {BIN}") != empreinte and not verrouille() and pid() == avant
+    assert not os.path.exists("/usr/local/bin/.ruche-update")
+    assert open(CONF, encoding="utf-8").read() == conf
+
     print("== agrandir sans redémarrer")
     depuis = sh("systemctl show -p ActiveEnterTimestamp ruche")
     assert "agrandi" in sh("ruche install --taille 3G")
@@ -277,11 +505,13 @@ def main():
     assert sh("systemctl show -p ActiveEnterTimestamp ruche") == depuis
 
     print("== sans terminal")
-    assert "rien n'a été modifié" in sh("ruche install --http 0.0.0.0:80", 1, "")
     assert "verrouillé" in sh("ruche install --http 0.0.0.0:80 --rester-verrouille")
     assert verrouille()
+    assert "rien n'a été modifié" in sh("ruche install --http 0.0.0.0:81", 1, "")
     sh("ruche unlock", 0, "\n".join(parts[:2]))
     assert "déverrouillé" in sh("ruche install --http 0.0.0.0:81", 0, "\n".join(parts[:2]))
+
+    survie(parts)
 
     print("== disque disparu : refus, rien n'est créé à la place")
     sh(f"systemctl stop ruche; echo 1 > /sys/fs/cgroup/ruche/cgroup.kill; sleep 2; umount -R /var/lib/ruche; mv {IMG} {IMG}.loin")
@@ -301,7 +531,7 @@ def main():
     t = terminal(f"{ligne} {HTTPS} --allow-unencrypted-disk --miroir essai.local=http://127.0.0.1:{REGISTRE}")
     assert "ruche unlock" in fin(t)
     sh("ruche unlock", 0, "\n".join(parts[1:]))
-    attendre("service relancé sur son volume", lambda: pret() and lancements() == 2)
+    attendre("service relancé sur son volume", lambda: pret() and lancements() == 3)
     taille_imposee()
 
     print("== retrait complet")

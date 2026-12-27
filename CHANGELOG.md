@@ -26,6 +26,21 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
+  `ruche update --verifier` dit s'il y en a une. Cette version-ci s'installe encore avec la
+  commande d'installation ; les suivantes se prendront avec `ruche update`.
+  Elle refuse une version qui n'est pas signée par la clé de Ruche.
+  [Guide](docs/guide-installation.md#mettre-à-jour).
+- **Ruche survit à ses plantages** : il se relance seul et revient déverrouillé, donc les
+  sites aussi. `ruche unlock` ne sert plus qu'après un redémarrage de la machine ou un
+  `systemctl stop ruche`. La clé maître reste en mémoire, jamais sur le disque. Il faut
+  Linux 6.5 ou plus récent ; sinon rien ne change, et `ruche status` le dit.
+- `ruche install` met à jour sans demander de parts, si Ruche est déverrouillé.
+- **Mettre à jour Ruche ne refuse plus de visites** : ses ports restent ouverts, et les visiteurs
+  qui arrivent pendant la relance attendent un instant. Les réponses en cours ont une seconde pour
+  finir ; un téléchargement plus long est coupé. Après un plantage, seules les visites en cours
+  sont perdues. Cela vaut à partir de la mise à jour suivante.
+- `ruche status` dit si Ruche a planté, et l'audit garde chaque reprise.
 - **Un vrai cluster** : chaque machine reliée tient une copie des réglages. Si le maître est perdu,
   la suivante prend la suite, puis le maître choisi reprend son rôle à son retour. Il faut trois
   machines pour cela. `ruche node ordre` choisit le maître, `ruche node role` change le rôle d'une
@@ -52,9 +67,19 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   copies avec le programme `restic`, même sans serveur. [Guide](docs/guide-sauvegarde.md).
 - `ruche apply` prévient (`W0244`) quand les services se voient promettre plus de mémoire
   que la machine n'en a. L'envoi passe quand même.
+- `ruche doctor` cherche ce qui ne va pas sur une machine (disque et câble, Ruche, services,
+  réseau, certificats, autres machines) et dit quoi faire. Il marche aussi quand Ruche est
+  arrêté, verrouillé ou figé. `--rapport` écrit un fichier à joindre à une demande d'aide.
+- `ruche status` signale les services en panne et renvoie vers `ruche doctor`.
 
 ### Changé
 
+- Le playbook Ansible n'est plus proposé pour installer ni mettre à jour Ruche. `relier.yml`
+  reste, pour relier des machines.
+- `ruche install --rester-verrouille` arrête Ruche avant de le relancer, pour qu'il
+  oublie la clé.
+- L'hibernation (mise en veille sur le disque) est refusée par Linux tant que Ruche est
+  déverrouillé. La veille simple marche toujours.
 - Un champ inconnu est aussi refusé quand il arrive par l'API ou d'une autre machine.
 - `ruche node` montre l'état de chaque copie, et pourquoi il en manque une.
 - Un namespace qui contient encore des services, des volumes ou d'autres objets ne se
@@ -67,6 +92,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Corrigé
 
+- Si les vidages mémoire étaient activés, un plantage de Ruche écrivait la clé maître sur
+  le disque.
+- Les `porte` de type `tls` (30010 à 30299) sont joignables de l'extérieur : le pare-feu de
+  Ruche gardait leurs ports fermés. **Celles déjà déclarées s'ouvrent à la mise à jour**,
+  et Ruche y coupe les adresses hors de `sources` (ou de `sources_tcp`). Ouvrez aussi le
+  port dans le pare-feu de la machine, de la box ou de l'hébergeur.
 - Si un autre programme efface ou modifie les règles de pare-feu de Ruche, elles sont
   remises en une seconde environ et le journal le signale. Avant, elles restaient absentes
   jusqu'au redémarrage de Ruche ou au changement suivant.
@@ -76,6 +107,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### À faire en mettant à jour
 
+- Cette mise à jour demande encore 2 parts ; les suivantes, non.
+- Pour revenir à une version plus ancienne, lancez son `ruche install`. Remplacer le seul
+  binaire ne suffit pas : Ruche refuserait de démarrer.
 - **Machines déjà reliées en 0.3.0** : mettez-les à jour une par une. Celles sans service prennent
   alors les réglages du maître ; déverrouillez-les ensuite avec **ses** parts. Une machine qui a déjà
   ses services les garde, sans copie.

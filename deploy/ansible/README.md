@@ -1,10 +1,12 @@
 # Installer Ruche avec Ansible
 
-**Facultatif.** `ruche install` fait la même chose sans Ansible, en une commande
-sur le serveur : [guide d'installation](../../docs/guide-installation.md). Ce
-playbook sert à gérer plusieurs serveurs depuis un poste. On peut passer de l'un à
-l'autre : `ruche install` reprend les données et les réglages du playbook ; le
-playbook reprend les données, et remet les réglages de l'inventaire.
+**Ce playbook ne sert plus à installer ni à mettre à jour Ruche.** Utilisez `ruche install`
+puis `sudo ruche update`, sur le serveur : [guide d'installation](../../docs/guide-installation.md).
+Les deux reprennent les données et les réglages d'une installation faite par le playbook.
+
+Restent utiles ici : `relier.yml`, pour [relier des machines](../../docs/guide-cluster.md), et
+[Remplacer un Kubernetes](#remplacer-un-kubernetes). La suite est gardée pour les
+installations existantes.
 
 Le playbook installe Ruche sur un ou plusieurs serveurs. Il ne modifie ni le
 pare-feu, ni la partition racine, ni un Kubernetes en place, et s'arrête avant
@@ -67,17 +69,18 @@ une `porte` ne répond pas en HTTPS.
 
 Relancez `ansible-playbook installer.yml`. Vos services **continuent de
 tourner** : conteneurs, volumes et secrets ne changent pas, `ruche restart` est
-inutile. Si le binaire ou un réglage change, Ruche redémarre **verrouillé** :
+inutile. Si le binaire ou un réglage change, Ruche redémarre et revient déverrouillé :
 
 | | Coupé |
 |---|---|
 | Services, liaisons entre eux, base de données | rien |
-| Sites en HTTPS | du redémarrage jusqu'à `ruche unlock` |
+| Sites en HTTPS | quelques secondes |
 | Sorties vers Internet (`envol`) | quelques secondes |
-| Service qui tombe pendant ce temps | relancé après `ruche unlock` s'il a un volume ou un secret |
+| Service qui tombe pendant ce temps | relancé dès que Ruche revient |
 
-Gardez donc 2 parts à portée de main. Il en va de même après un redémarrage du
-serveur. Un nouveau pare-feu ne s'applique, lui aussi, qu'au déverrouillage.
+La première fois, depuis une version qui ne gardait pas la clé, il revient
+**verrouillé** : lancez `ruche unlock` avec 2 parts. Il en va de même après chaque
+redémarrage du serveur. Un nouveau pare-feu ne s'applique, lui aussi, qu'au déverrouillage.
 
 Un service déjà lancé ne reçoit `HTTPS_PROXY` (ajouté après la première version)
 qu'à son prochain `ruche restart` : à faire seulement s'il a un `envol` et

@@ -13,13 +13,14 @@ use ruche_journal::Level;
 use ruche_net::PortRange;
 use ruche_net::nft::{Check, FirewallSpec, Guard};
 use ruche_reconcile::{Fencer, Reconciler};
+use ruche_reprise::Reserve;
 use ruche_state::{Local, StateNode, VolumeKey};
 use tokio::sync::watch;
 
 use crate::daemon::ServerOptions;
 use crate::debug::NodeDebugger;
 use crate::driver::{Paths, RuntimeDriver};
-use crate::edge::Edge;
+use crate::edge::{Edge, Entree};
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, SecretReader};
 use crate::operate::NodeOperator;
@@ -38,7 +39,11 @@ const IMAGES_TICK: Duration = Duration::from_secs(3600);
 const IMAGES_FIRST: Duration = Duration::from_secs(600);
 /// Rythme du regard sur la place des volumes.
 const VOLUMES_TICK: Duration = Duration::from_secs(5);
+use ruche_proxy::RouteTable;
 use ruche_proxy::egress::EGRESS_PORT;
+/// Au tour qui suit, l'entrée a repris ses ports, même après [`Edge::ouvrir`]
+/// ou son attente maximale.
+const PORTS_REPRIS: u64 = 15;
 /// Préfixe des ponts des projets.
 const BRIDGE_PREFIX: &str = "rb-";
 
@@ -49,14 +54,22 @@ pub struct Node {
     pub debugger: Arc<NodeDebugger>,
     /// État, journaux et relances des services.
     pub operator: Arc<NodeOperator>,
+    entree: Option<Entree>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Node {
-    /// Arrête les boucles (les conteneurs restent en marche).
+    /// Arrête l'entrée, puis les boucles (les conteneurs restent en marche).
     pub async fn stop(self) {
-        for t in self.tasks {
+        if let Some(e) = self.entree {
+            e.arreter().await;
+        }
+        for t in &self.tasks {
             t.abort();
+        }
+        // Une tâche abandonnée ne rend l'état qu'à son prochain arrêt.
+        for t in self.tasks {
+            let _ = t.await;
         }
     }
 }
@@ -83,8 +96,10 @@ impl Fencer for LocalFencer {
     }
 }
 
-/// Règles voulues : ponts des projets, et port réservé au cluster.
-fn firewall(bridges: Vec<String>, reserve: Option<u16>) -> FirewallSpec {
+/// Règles voulues : ponts des projets, port réservé au cluster, et ports des
+/// portes `tls`, dont le proxy filtre les sources.
+fn firewall(bridges: Vec<String>, reserve: Option<u16>, table: &RouteTable) -> FirewallSpec {
+    let portes = table.tls.iter().map(|r| r.port);
     let range = PortRange::default();
     FirewallSpec {
         bridge_prefix: BRIDGE_PREFIX.into(),
@@ -92,7 +107,7 @@ fn firewall(bridges: Vec<String>, reserve: Option<u16>) -> FirewallSpec {
         bridge_tcp_ports: vec![EGRESS_PORT],
         daemon_uid: rustix::process::geteuid().as_raw(),
         range: (range.start, range.end()),
-        open_ports: reserve.into_iter().collect(),
+        open_ports: reserve.into_iter().chain(portes).collect(),
     }
 }
 
@@ -106,6 +121,7 @@ async fn hold_firewall(
     mut guard: Guard,
     driver: RuntimeDriver,
     port: watch::Receiver<Option<u16>>,
+    table: watch::Receiver<Arc<RouteTable>>,
 ) {
     let mut failed: Option<String> = None;
     let mut told: Option<Instant> = None;
@@ -115,7 +131,8 @@ async fn hold_firewall(
         interval.tick().await;
         let bridges = driver.bridges().await;
         let voulu = *port.borrow();
-        match guard.ensure(&firewall(bridges, voulu)) {
+        let rules = firewall(bridges, voulu, &table.borrow());
+        match guard.ensure(&rules) {
             Ok(done) => {
                 failed = None;
                 // Un programme qui insiste ne doit pas remplir le journal.
@@ -165,11 +182,19 @@ fn upstream_dns() -> SocketAddr {
 
 /// DNS d'un projet en marche.
 struct ProjectDns {
+    addr: SocketAddr,
     zone: watch::Sender<Arc<Zone>>,
-    _task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
-/// Met les zones à jour ; démarre le DNS des nouveaux projets.
+impl Drop for ProjectDns {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Met les zones à jour ; démarre le DNS des nouveaux projets et arrête celui
+/// des projets qui n'existent plus.
 async fn sync_dns(
     driver: &RuntimeDriver,
     state: &StateNode,
@@ -177,6 +202,7 @@ async fn sync_dns(
     dns: &mut BTreeMap<NamespacePath, ProjectDns>,
     failed: &mut BTreeMap<NamespacePath, String>,
     upstream: SocketAddr,
+    reserve: &Reserve,
 ) {
     let addrs = |svc: &ServiceSpec| -> Vec<Ipv4Addr> {
         endpoints
@@ -184,7 +210,18 @@ async fn sync_dns(
             .map(|ids| ids.iter().filter_map(|id| driver.addr(id)).collect())
             .unwrap_or_default()
     };
-    for (ns, net) in driver.projects().await {
+    let projects = driver.projects().await;
+    dns.retain(|ns, d| {
+        let garde = projects
+            .iter()
+            .any(|(n, net)| n == ns && net.gateway == d.addr.ip());
+        if !garde {
+            reserve.fermer_udp(d.addr);
+            reserve.fermer_tcp(d.addr);
+        }
+        garde
+    });
+    for (ns, net) in projects {
         let zone = Arc::new(ruche_dns::zone_for(&ns, &state.read(), &addrs));
         if let Some(p) = dns.get(&ns) {
             p.zone.send_if_modified(|z| {
@@ -197,14 +234,16 @@ async fn sync_dns(
             continue;
         }
         let (tx, rx) = watch::channel(zone);
-        match DnsServer::bind(SocketAddr::from((net.gateway, 53)), rx, upstream).await {
+        let addr = SocketAddr::from((net.gateway, 53));
+        match DnsServer::bind(addr, rx, upstream, reserve).await {
             Ok(server) => {
                 failed.remove(&ns);
                 dns.insert(
                     ns,
                     ProjectDns {
+                        addr,
                         zone: tx,
-                        _task: tokio::spawn(server.run()),
+                        task: tokio::spawn(server.run()),
                     },
                 );
             }
@@ -359,7 +398,11 @@ pub async fn start(
         keyring.clone(),
     )?;
     let mut guard = Guard::default();
-    let rules = firewall(driver.bridges().await, *port.borrow());
+    let rules = firewall(
+        driver.bridges().await,
+        *port.borrow(),
+        &RouteTable::default(),
+    );
     guard.ensure(&rules).map_err(firewall_err)?;
     reserve_ports();
     let purged = driver.purger_specs();
@@ -378,7 +421,15 @@ pub async fn start(
     }
     let endpoints = rec.endpoints();
     let upstream = upstream_dns();
-    let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge, noeuds)?;
+    let reserve = o.reserve.clone();
+    let mut edge = Edge::start(
+        &o.edge,
+        state.clone(),
+        keyring_for_edge,
+        noeuds,
+        reserve.clone(),
+    )?;
+    let entree = edge.entree();
     let debugger = NodeDebugger::start(
         driver.clone(),
         SecretReader(keyring_for_debug),
@@ -386,11 +437,16 @@ pub async fn start(
         &o.cgroup,
     )
     .await?;
-    let operator = Arc::new(NodeOperator::new(driver.clone()));
+    let operator = Arc::new(NodeOperator::new(driver.clone(), edge.certificats.clone()));
     let shared = operator.clone();
     let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
     let images = tokio::spawn(clean_images(driver.clone()));
-    let firewall = tokio::spawn(hold_firewall(guard, driver.clone(), port));
+    let firewall = tokio::spawn(hold_firewall(
+        guard,
+        driver.clone(),
+        port,
+        edge.table.subscribe(),
+    ));
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
@@ -400,29 +456,43 @@ pub async fn start(
         let mut names = None;
         let mut interval = tokio::time::interval(TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
+        for tour in 0u64.. {
             interval.tick().await;
             let specs = services(&state);
             for (ns, name) in shared.take_restarts() {
                 rec.restart(&ns, &name);
             }
             rec.set_stopped(&stopped(&state, &specs));
-            rec.tick(&specs, start.elapsed()).await;
-            for e in rec.take_events() {
-                ruche_journal::warn!("{e}");
+            if tour == 0 {
+                // Les visiteurs attendent : d'abord ce qui marche déjà.
+                rec.retrouver(&specs, start.elapsed()).await;
+            } else {
+                rec.tick(&specs, start.elapsed()).await;
+                for e in rec.take_events() {
+                    ruche_journal::warn!("{e}");
+                }
+                let status = rec.status();
+                shared.publish(status.clone());
+                // Un service supprimé puis recréé ne montre pas les anciens journaux.
+                let now: Vec<String> = status.keys().cloned().collect();
+                if names.as_ref() != Some(&now) {
+                    driver.prune_logs();
+                    names = Some(now);
+                }
+                log_changes(&last, &status);
+                last = status;
             }
-            let status = rec.status();
-            shared.publish(status.clone());
-            // Un service supprimé puis recréé ne montre pas les anciens journaux.
-            let now: Vec<String> = status.keys().cloned().collect();
-            if names.as_ref() != Some(&now) {
-                driver.prune_logs();
-                names = Some(now);
-            }
-            log_changes(&last, &status);
-            last = status;
             let eps = endpoints.borrow().clone();
-            sync_dns(&driver, &state, &eps, &mut dns, &mut failed, upstream).await;
+            sync_dns(
+                &driver,
+                &state,
+                &eps,
+                &mut dns,
+                &mut failed,
+                upstream,
+                &reserve,
+            )
+            .await;
             let (table, log) = driver.route_table(&eps).await;
             // La table est refaite à chaque tour : ne dire que le nouveau.
             for l in log.iter().filter(|l| !told.contains(l)) {
@@ -448,12 +518,22 @@ pub async fn start(
                 .map(|(ns, net)| (ns, net.gateway))
                 .collect();
             edge.sync_egress(&gws).await;
+            match tour {
+                0 => {
+                    edge.ouvrir();
+                    interval.reset_immediately();
+                }
+                // Chacun a repris ses ports : les autres ne servent plus.
+                PORTS_REPRIS => reserve.fermer_le_reste(),
+                _ => {}
+            }
         }
     });
     let logs = tokio::spawn(trim_logs(debugger.clone()));
     Ok(Node {
         debugger,
         operator,
+        entree,
         tasks: vec![task, logs, volumes, firewall, images],
     })
 }

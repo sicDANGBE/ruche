@@ -360,8 +360,8 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         Ok(count)
     }
 
-    /// Un passage de la boucle.
-    pub async fn tick(&mut self, specs: &[ServiceSpec], now: Duration) {
+    /// Nomme les services voulus et leur fait une place.
+    fn connaitre<'a>(&mut self, specs: &'a [ServiceSpec]) -> BTreeMap<String, &'a ServiceSpec> {
         let by_prefix: BTreeMap<String, &ServiceSpec> = specs
             .iter()
             .map(|s| (service_prefix(&s.namespace, &s.name), s))
@@ -371,6 +371,38 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 .insert(prefix.clone(), format!("{}/{}", spec.namespace, spec.name));
             self.services.entry(prefix.clone()).or_default();
         }
+        by_prefix
+    }
+
+    /// Après [`Reconciler::adopt`] : publie les instances qui servent déjà,
+    /// sans rien lancer. Un passage complet peut tirer une image, et les sites
+    /// en marche l'attendraient.
+    pub async fn retrouver(&mut self, specs: &[ServiceSpec], now: Duration) {
+        for (prefix, spec) in self.connaitre(specs) {
+            self.observe(&prefix, Some(spec), now).await;
+            if !self.stopped.contains(&prefix)
+                && let Some(svc) = self.services.get_mut(&prefix)
+            {
+                svc.status.ready = serving(svc);
+            }
+        }
+        self.publier();
+    }
+
+    fn publier(&self) {
+        let eps = self
+            .names
+            .iter()
+            .filter_map(|(p, display)| {
+                Some((display.clone(), self.services.get(p)?.status.ready.clone()))
+            })
+            .collect();
+        self.endpoints.send_replace(eps);
+    }
+
+    /// Un passage de la boucle.
+    pub async fn tick(&mut self, specs: &[ServiceSpec], now: Duration) {
+        let by_prefix = self.connaitre(specs);
         let prefixes: Vec<String> = self.services.keys().cloned().collect();
         for prefix in prefixes {
             self.observe(&prefix, by_prefix.get(&prefix).copied(), now)
@@ -386,14 +418,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         self.services
             .retain(|p, s| by_prefix.contains_key(p) || !s.instances.is_empty());
         self.names.retain(|p, _| by_prefix.contains_key(p));
-        let eps = self
-            .names
-            .iter()
-            .filter_map(|(p, display)| {
-                Some((display.clone(), self.services.get(p)?.status.ready.clone()))
-            })
-            .collect();
-        self.endpoints.send_replace(eps);
+        self.publier();
     }
 
     async fn observe(&mut self, prefix: &str, spec: Option<&ServiceSpec>, now: Duration) {
