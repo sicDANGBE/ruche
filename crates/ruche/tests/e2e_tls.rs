@@ -87,7 +87,7 @@ async fn web_behind_tls_under_systemd() {
     std::fs::write(
         format!("{DROPIN}/test.conf"),
         format!(
-            "[Service]\nExecStart=\nExecStart={bin} --socket {sock} server --cgroup {CGROUP} --miroir {registry}=http://{registry} --acme-annuaire {dir} --acme-racine {roots} --data {data}\nStandardError=append:{log}\n",
+            "[Service]\nExecStartPre=\nExecStartPre={bin} __reprise\nExecStart=\nExecStart={bin} --socket {sock} server --cgroup {CGROUP} --miroir {registry}=http://{registry} --acme-annuaire {dir} --acme-racine {roots} --data {data}\nStandardError=append:{log}\n",
             bin = bin().display(),
             sock = socket.display(),
             dir = p.dir_url,

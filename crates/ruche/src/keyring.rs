@@ -4,12 +4,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use ruche_api::{Locked, RekeyError, Sealer};
+use ruche_api::{EtatReprise, Locked, RekeyError, Sealer};
 use ruche_config::{Kind, Object, ObjectKey, SecretSource};
 use ruche_core::{Name, NamespacePath};
 use ruche_reconcile::SecretError;
+use ruche_reprise::{CLE, Coffre, Contenu, Reserve};
 use ruche_secrets::{MasterCheck, MasterKey, Sealed, Share, WrappedKey};
 use ruche_state::{Command, StateNode};
 use tokio::sync::watch;
@@ -28,6 +29,39 @@ struct Pending {
     since: Instant,
 }
 
+/// La clé en service, confiée à systemd.
+#[derive(Debug)]
+struct Depot {
+    nom: String,
+    coffre: Coffre,
+}
+
+/// Clé retrouvée en réserve, pas encore en service.
+#[derive(Debug)]
+pub struct Reprise {
+    depot: Depot,
+    contenu: Contenu,
+}
+
+impl Reprise {
+    /// Plantages depuis `ruche unlock` si Ruche revient d'un plantage, `None`
+    /// s'il s'était arrêté de lui-même (mise à jour).
+    pub fn plantage(&self) -> Option<u32> {
+        (!self.contenu.propre).then_some(self.contenu.plantages)
+    }
+}
+
+/// Ce que la réserve contient au démarrage.
+#[derive(Debug)]
+pub enum Trouve {
+    /// Aucune clé : premier démarrage, machine redémarrée ou arrêt voulu.
+    Rien,
+    /// Une clé, mais qui n'ouvre pas cet état : jetée.
+    Refusee,
+    /// La clé de cet état.
+    Cle(Reprise),
+}
+
 /// Le trousseau.
 ///
 /// L'état fait foi : la clé maître est celle qui ouvre la clé du namespace
@@ -44,6 +78,9 @@ pub struct Keyring {
     writing: tokio::sync::Mutex<()>,
     state: Arc<StateNode>,
     unlocked: watch::Sender<bool>,
+    reserve: Reserve,
+    /// Vide si la clé en service ne survivrait pas à un plantage.
+    depot: Mutex<Option<Depot>>,
 }
 
 impl std::fmt::Debug for Keyring {
@@ -80,7 +117,7 @@ async fn forget_old_master(state: &StateNode, key: &MasterKey, check: &Path) -> 
 
 impl Keyring {
     /// Trousseau verrouillé ; `check` est le chemin du témoin.
-    pub fn new(state: Arc<StateNode>, check: PathBuf) -> Arc<Self> {
+    pub fn new(state: Arc<StateNode>, check: PathBuf, reserve: Reserve) -> Arc<Self> {
         Arc::new(Keyring {
             check,
             masters: RwLock::default(),
@@ -88,7 +125,124 @@ impl Keyring {
             writing: tokio::sync::Mutex::default(),
             state,
             unlocked: watch::Sender::new(false),
+            reserve,
+            depot: Mutex::default(),
         })
+    }
+
+    fn depot(&self) -> std::sync::MutexGuard<'_, Option<Depot>> {
+        self.depot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Confie `key` à systemd. Sans réserve possible, Ruche marche quand même :
+    /// il faudra `ruche unlock` après un plantage.
+    fn confier(&self, key: &MasterKey) -> Option<Depot> {
+        if !self.reserve.possible() {
+            return None;
+        }
+        let avant = self.depot().as_ref().and_then(|d| d.coffre.lire());
+        let contenu = Contenu {
+            cle: Zeroizing::new(*key.octets()),
+            propre: false,
+            plantages: avant.as_ref().map_or(0, |c| c.plantages),
+            dernier: avant.as_ref().map_or(0, |c| c.dernier),
+        };
+        let nom = format!("{CLE}{}", key.empreinte());
+        match self.reserve.deposer(&nom, &contenu) {
+            Ok(coffre) => Some(Depot { nom, coffre }),
+            Err(e) => {
+                ruche_journal::warn!(
+                    "clé maître non gardée en réserve, `ruche unlock` sera nécessaire si Ruche plante : {e}"
+                );
+                // Peut-être gardée quand même : ne pas laisser de clé oubliée.
+                let _ = self.reserve.retirer(&nom);
+                None
+            }
+        }
+    }
+
+    fn oublier(&self, nom: &str) {
+        if let Err(e) = self.reserve.retirer(nom) {
+            ruche_journal::warn!("ancienne clé maître encore en réserve : {e}");
+        }
+    }
+
+    /// Cherche en réserve la clé qui ouvre cet état, et jette les autres.
+    pub fn trouver(&self) -> Trouve {
+        let preuve = self.ns_key(&platform_ns());
+        let mut trouve = Trouve::Rien;
+        for (nom, coffre) in self.reserve.coffres() {
+            let bon = coffre.lire().filter(|c| {
+                let key = MasterKey::depuis(&c.cle);
+                preuve
+                    .as_ref()
+                    .is_some_and(|p| ruche_secrets::opens(&key, p))
+            });
+            match (bon, &trouve) {
+                (Some(mut contenu), Trouve::Rien | Trouve::Refusee) => {
+                    if !contenu.propre {
+                        contenu.plantages = contenu.plantages.saturating_add(1);
+                        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+                        contenu.dernier = now.map_or(0, |d| d.as_secs());
+                    }
+                    let depot = Depot { nom, coffre };
+                    trouve = Trouve::Cle(Reprise { depot, contenu });
+                }
+                // Déposée deux fois : retirer ce nom retirerait la bonne aussi.
+                (Some(_), Trouve::Cle(_)) => {}
+                (None, _) => {
+                    self.oublier(&nom);
+                    if matches!(trouve, Trouve::Rien) {
+                        trouve = Trouve::Refusee;
+                    }
+                }
+            }
+        }
+        trouve
+    }
+
+    /// Déverrouille avec une clé trouvée en réserve.
+    pub fn reprendre(&self, r: Reprise) {
+        let Reprise { depot, mut contenu } = r;
+        contenu.propre = false;
+        depot.coffre.ecrire(&contenu);
+        let master = MasterKey::depuis(&contenu.cle);
+        *self.depot() = Some(depot);
+        self.ouvrir(master);
+    }
+
+    /// Ruche s'arrête de lui-même : la prochaine reprise ne suit pas un plantage.
+    pub fn cloturer(&self) {
+        if let Some(d) = self.depot().as_ref()
+            && let Some(mut c) = d.coffre.lire()
+        {
+            c.propre = true;
+            d.coffre.ecrire(&c);
+        }
+    }
+
+    /// Met `master`, déjà vérifiée, en service.
+    fn ouvrir(&self, master: MasterKey) {
+        // Changement de clé coupé après l'écriture, ou état restauré : les
+        // traces d'une autre clé sont peut-être encore là.
+        if !MasterCheck::load(&self.check).is_ok_and(|c| c.matches(&master)) {
+            let (state, key, check) = (self.state.clone(), master.clone(), self.check.clone());
+            tokio::spawn(async move {
+                match forget_old_master(&state, &key, &check).await {
+                    Ok(()) => ruche_journal::info!("traces de l'ancienne clé maître effacées"),
+                    Err(e) => ruche_journal::error!(
+                        "traces de l'ancienne clé maître encore sur le disque, nouvel essai au prochain `ruche unlock` : {e}"
+                    ),
+                }
+            });
+        }
+        // Un second `unlock` pendant un changement ne retire aucune clé.
+        let mut masters = self.masters.write().unwrap_or_else(|e| e.into_inner());
+        if masters.is_empty() {
+            masters.push(master);
+        }
+        drop(masters);
+        self.unlocked.send_replace(true);
     }
 
     /// Passe à vrai au déverrouillage.
@@ -191,12 +345,19 @@ impl Keyring {
         };
         // Rien n'est encore écrit : l'ancienne clé reste seule en service.
         let wrapped = wrapped.map_err(|e| RekeyError::Unchanged(e.to_string()))?;
+        // Les deux en réserve pendant l'écriture : après un plantage, l'état dit
+        // laquelle sert.
+        let neuf = self.confier(new);
         self.set_masters(vec![old, new.clone()]);
         // En cas d'erreur on ne sait pas si l'écriture a eu lieu : on garde
         // les deux clés en mémoire, et l'état dira laquelle sert.
         let done = self.state.write(Command::PutBlobs(wrapped)).await;
         done.map_err(|e| RekeyError::Unknown(e.to_string()))?;
         self.set_masters(vec![new.clone()]);
+        let vieux = std::mem::replace(&mut *self.depot(), neuf);
+        if let Some(d) = vieux {
+            self.oublier(&d.nom);
+        }
         Ok(())
     }
 }
@@ -241,27 +402,22 @@ impl Sealer for Keyring {
 
     fn unlock(&self, shares: &[String]) -> Result<(), String> {
         let master = self.combine(shares)?;
-        // Changement de clé coupé après l'écriture, ou état restauré : les
-        // traces d'une autre clé sont peut-être encore là.
-        if !MasterCheck::load(&self.check).is_ok_and(|c| c.matches(&master)) {
-            let (state, key, check) = (self.state.clone(), master.clone(), self.check.clone());
-            tokio::spawn(async move {
-                match forget_old_master(&state, &key, &check).await {
-                    Ok(()) => ruche_journal::info!("traces de l'ancienne clé maître effacées"),
-                    Err(e) => ruche_journal::error!(
-                        "traces de l'ancienne clé maître encore sur le disque, nouvel essai au prochain `ruche unlock` : {e}"
-                    ),
-                }
-            });
+        if self.depot().is_none() {
+            let neuf = self.confier(&master);
+            *self.depot() = neuf;
         }
-        // Un second `unlock` pendant un changement ne retire aucune clé.
-        let mut masters = self.masters.write().unwrap_or_else(|e| e.into_inner());
-        if masters.is_empty() {
-            masters.push(master);
-        }
-        drop(masters);
-        self.unlocked.send_replace(true);
+        self.ouvrir(master);
         Ok(())
+    }
+
+    fn reprise(&self) -> Option<EtatReprise> {
+        let depot = self.depot();
+        let c = depot.as_ref().and_then(|d| d.coffre.lire());
+        Some(EtatReprise {
+            reserve: depot.is_some(),
+            plantages: c.as_ref().map_or(0, |c| c.plantages),
+            dernier: c.as_ref().map_or(0, |c| c.dernier),
+        })
     }
 
     fn rekey_begin(&self, shares: &[String]) -> Result<Vec<String>, RekeyError> {
@@ -379,6 +535,7 @@ pub async fn init_keys(state: &StateNode) -> Result<([Share; 3], MasterCheck), S
 
 #[cfg(test)]
 mod tests {
+    use ruche_reprise::essai::Systemd;
     use ruche_state::Options;
 
     use super::*;
@@ -388,6 +545,7 @@ mod tests {
         state: Arc<StateNode>,
         ring: Arc<Keyring>,
         shares: Vec<String>,
+        systemd: Systemd,
     }
 
     fn ns(s: &str) -> NamespacePath {
@@ -404,19 +562,34 @@ mod tests {
             let path = dir.path().join("master.check");
             check.save(&path).unwrap();
             let shares: Vec<String> = shares.iter().map(Share::to_text).collect();
-            let ring = Keyring::new(state.clone(), path);
+            let systemd = Systemd::new();
+            let ring = Keyring::new(state.clone(), path, systemd.reserve());
             ring.unlock(&shares[..2]).unwrap();
             Env {
                 dir,
                 state,
                 ring,
                 shares,
+                systemd,
             }
         }
 
-        /// Un trousseau neuf, comme après un redémarrage.
+        /// Un trousseau neuf, comme après un redémarrage de la machine.
         fn restarted(&self) -> Arc<Keyring> {
-            Keyring::new(self.state.clone(), self.dir.path().join("master.check"))
+            self.with(Reserve::aucune())
+        }
+
+        fn with(&self, r: Reserve) -> Arc<Keyring> {
+            Keyring::new(self.state.clone(), self.dir.path().join("master.check"), r)
+        }
+
+        /// Ruche relancé par systemd.
+        fn relance(&self) -> Arc<Keyring> {
+            let ring = self.with(self.systemd.reserve());
+            if let Trouve::Cle(r) = ring.trouver() {
+                ring.reprendre(r);
+            }
+            ring
         }
 
         fn on_disk(&self, needle: &[u8]) -> bool {
@@ -551,5 +724,77 @@ mod tests {
             let name = ns(&format!("n{n}"));
             assert!(e.ring.keys(&name).is_some(), "clé de {name} perdue");
         }
+    }
+
+    fn plantages(ring: &Keyring) -> (bool, u32) {
+        let r = ring.reprise().unwrap();
+        (r.reserve, r.plantages)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_crash_does_not_lock_the_vault() {
+        let e = Env::new().await;
+        let sealed = e.ring.seal_label(&platform_ns(), "x", b"v").unwrap();
+        assert_eq!(plantages(&e.ring), (true, 0));
+        for n in 1..=2 {
+            let ring = e.relance();
+            assert!(!ring.is_locked() && *ring.watch().borrow());
+            assert_eq!(ring.open_label(&platform_ns(), "x", &sealed).unwrap(), b"v");
+            assert_eq!(plantages(&ring), (true, n));
+        }
+        // Mise à jour : une reprise, pas un plantage de plus.
+        let ring = e.relance();
+        ring.cloturer();
+        let suivant = e.with(e.systemd.reserve());
+        let Trouve::Cle(r) = suivant.trouver() else {
+            panic!("clé perdue");
+        };
+        assert_eq!(r.plantage(), None);
+        suivant.reprendre(r);
+        assert_eq!(plantages(&suivant), (true, 3));
+        assert_eq!(e.systemd.noms().len(), 1);
+    }
+
+    /// Un plantage en plein changement de clé, avant puis après l'écriture.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_crash_during_rekey_finds_the_right_key() {
+        let e = Env::new().await;
+        let vieux = e.systemd.noms();
+        let new = e.ring.rekey_begin(&e.shares[..2]).unwrap();
+        let key = e.ring.pending().take().unwrap().key;
+        // Déposée, rien d'écrit : l'ancienne sert, l'autre est jetée.
+        e.ring.confier(&key).unwrap();
+        assert_eq!(e.systemd.noms().len(), 2);
+        let ring = e.relance();
+        ring.unlock(&e.shares[..2]).unwrap();
+        assert_eq!(e.systemd.noms(), vieux);
+
+        // Écrit, ancienne clé encore là.
+        ring.swap(&key).await.unwrap();
+        let neuf = e.systemd.noms();
+        assert!(neuf.len() == 1 && neuf != vieux);
+        assert_eq!(plantages(&ring), (true, 1), "compte gardé");
+        let ring = e.relance();
+        assert!(!ring.is_locked());
+        ring.unlock(&new[..2]).unwrap();
+        ring.unlock(&e.shares[..2]).unwrap_err();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_from_another_state_is_thrown_away() {
+        let (e, autre) = (Env::new().await, Env::new().await);
+        let ring = e.with(autre.systemd.reserve());
+        assert!(matches!(ring.trouver(), Trouve::Refusee));
+        assert!(ring.is_locked() && autre.systemd.noms().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_a_reserve_nothing_changes() {
+        let e = Env::new().await;
+        let ring = e.restarted();
+        assert!(matches!(ring.trouver(), Trouve::Rien) && ring.is_locked());
+        ring.unlock(&e.shares[..2]).unwrap();
+        assert_eq!(plantages(&ring), (false, 0));
+        ring.cloturer();
     }
 }

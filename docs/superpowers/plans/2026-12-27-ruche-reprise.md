@@ -38,8 +38,8 @@
 - `Reserve::{aucune() , recevoir()}`, `possible(&self) -> bool`, `deposer(&self, nom: &str, &Contenu) -> io::Result<Coffre>`, `retirer(&self, nom: &str) -> io::Result<()>`, `coffres(&self) -> Vec<(String, Coffre)>`
 - `essai::Systemd` (fonction `test-util`) : faux systemd ; `reserve()` rend une `Reserve` avec ce qui a été déposé.
 
-- [ ] Tests : dépôt puis reprise rend le même contenu ; `retirer` retire ce nom seul ; version inconnue et page trop courte donnent `None` ; `read` sur la page échoue.
-- [ ] Code, tests verts, commit.
+- [x] Tests : dépôt puis reprise rend le même contenu ; `retirer` retire ce nom seul ; version inconnue et page trop courte donnent `None` ; `read` sur la page échoue.
+- [x] Code, tests verts, commit.
 
 ### Tâche 2 : le trousseau
 
@@ -47,8 +47,8 @@
 
 **Produit :** `Keyring::new(state, check, Reserve)`, `trouver(&self) -> Trouve { Rien, Refusee, Cle(Reprise) }`, `reprendre(&self, Reprise)`, `cloturer(&self)`.
 
-- [ ] Tests : `kill` puis reprise sans parts, secrets lisibles, plantages comptés ; arrêt propre non compté ; coupure avant et après l'écriture d'un `rekey` ; clé d'un autre état refusée ; sans réserve, comme avant.
-- [ ] Code, tests verts, commit.
+- [x] Tests : `kill` puis reprise sans parts, secrets lisibles, plantages comptés ; arrêt propre non compté ; coupure avant et après l'écriture d'un `rekey` ; clé d'un autre état refusée ; sans réserve, comme avant.
+- [x] Code, tests verts, commit.
 
 ### Tâche 3 : démon, audit, `status`
 
@@ -56,21 +56,21 @@
 
 **Produit :** `Sealer::reprise(&self) -> Option<EtatReprise { reserve: bool, plantages: u32, dernier: u64 }>`, champ `reprise` de `/v1/status` ; audit `reprise` par `ruche`.
 
-- [ ] Vidages interdits (`PR_SET_DUMPABLE`) avant toute lecture de clé. Vérifié par la tâche 5.
-- [ ] Code, tests verts, commit.
+- [x] Vidages interdits (`PR_SET_DUMPABLE`) avant toute lecture de clé. Vérifié par la tâche 5.
+- [x] Code, tests verts, commit.
 
 ### Tâche 4 : unité et mise à jour
 
 **Fichiers :** `packaging/ruche.service`, `crates/ruche/src/install/mod.rs`, `crates/ruche/tests/e2e_tls.rs`, guides, `CHANGELOG.md`.
 
-- [ ] `__reprise` ne fait rien et rend 0. `ruche install` ne demande pas de parts si `reprise.reserve` est vrai ; `--rester-verrouille` arrête puis démarre.
-- [ ] Commit.
+- [x] `__reprise` ne fait rien et rend 0. `ruche install` ne demande pas de parts si `reprise.reserve` est vrai ; `--rester-verrouille` arrête puis démarre.
+- [x] Commit.
 
 ### Tâche 5 : preuves sur une vraie machine
 
 **Fichiers :** `scripts/it-install.py`, lancé par `release.yml`.
 
-- [ ] `kill -9` et douze plantages de suite : déverrouillé, même conteneur, audit et `status` à jour ; mise à jour sans parts ; `stop` puis `start` : verrouillé ; vidage activé : aucun fichier ; aucun descripteur étranger dans un conteneur lancé après une reprise ; binaire sans `__reprise` : ne démarre pas.
+- [x] `kill -9` et douze plantages de suite : déverrouillé, même conteneur, audit et `status` à jour ; mise à jour sans parts ; `stop` puis `start` : verrouillé ; vidage activé : aucun fichier ; aucun descripteur étranger dans un conteneur lancé après une reprise ; binaire sans `__reprise` : ne démarre pas.
 
 ## Étape 2 : les ports (PR suivante)
 

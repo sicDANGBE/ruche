@@ -24,7 +24,32 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ## [Non publié]
 
-Rien pour l'instant.
+### Ajouté
+
+- **Ruche survit à ses plantages** : il se relance seul et revient déverrouillé, donc les
+  sites aussi. `ruche unlock` ne sert plus qu'après un redémarrage de la machine ou un
+  `systemctl stop ruche`. La clé maître reste en mémoire, jamais sur le disque. Il faut
+  Linux 6.5 ou plus récent ; sinon rien ne change, et `ruche status` le dit.
+- `ruche install` met à jour sans demander de parts, si Ruche est déverrouillé.
+- `ruche status` dit si Ruche a planté, et l'audit garde chaque reprise.
+
+### Changé
+
+- `ruche install --rester-verrouille` arrête Ruche avant de le relancer, pour qu'il
+  oublie la clé.
+- L'hibernation (mise en veille sur le disque) est refusée par Linux tant que Ruche est
+  déverrouillé. La veille simple marche toujours.
+
+### Corrigé
+
+- Si les vidages mémoire étaient activés, un plantage de Ruche écrivait la clé maître sur
+  le disque.
+
+### À faire en mettant à jour
+
+- Cette mise à jour demande encore 2 parts ; les suivantes, non.
+- Pour revenir à une version plus ancienne, lancez son `ruche install`. Remplacer le seul
+  binaire ne suffit pas : Ruche refuserait de démarrer.
 
 ## [0.3.0] - 2026-12-27
 

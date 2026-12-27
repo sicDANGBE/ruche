@@ -5,16 +5,27 @@ Description=Ruche, orchestrateur de conteneurs
 Documentation=https://github.com/sicDANGBE/ruche
 After=network-online.target
 Wants=network-online.target
+# Relancé sans fin : au bout de 5 plantages, systemd abandonnerait, et tous les
+# sites avec lui.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+# Réserve de systemd : la clé maître, en mémoire seulement, y survit à un plantage
+# ou à un redémarrage de Ruche. `systemctl stop ruche` la vide, et `ruche unlock`
+# redevient nécessaire. N'ajoutez pas FileDescriptorStorePreserve.
+NotifyAccess=main
+FileDescriptorStoreMax=512
+# Un ancien binaire ne connaît pas cette commande et ne démarre donc pas : il
+# laisserait passer la clé dans les conteneurs.
+ExecStartPre=/usr/local/bin/ruche __reprise
 ExecStart=/usr/local/bin/ruche server --data /var/lib/ruche
 # Les conteneurs vivent dans /sys/fs/cgroup/ruche, hors du cgroup de ce
 # service : arrêter ou redémarrer Ruche ne les arrête pas. Seul le démon
 # reçoit le signal d'arrêt.
 KillMode=process
 Restart=on-failure
-RestartSec=2s
+RestartSec=500ms
 TimeoutStopSec=20s
 LimitNOFILE=1048576
 TasksMax=infinity
