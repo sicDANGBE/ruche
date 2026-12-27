@@ -20,8 +20,7 @@ use std::time::{Duration, SystemTime};
 use futures::future::BoxFuture;
 use ruche_api::{
     Arrivee, Bilan, CaaVu, CarteVue, EtatRecu, Exclusion, Exposition, Inscriptions, Journal,
-    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Sealer, Trail,
-    Verifie,
+    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Sealer, Trail, Verifie,
 };
 use ruche_audit::{AuditEntry, AuditError, Outcome};
 use ruche_config::{Kind, Object, ServiceSpec};
