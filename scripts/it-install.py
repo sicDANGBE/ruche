@@ -239,6 +239,74 @@ def publier(abime=False):
         sh(f"echo >> {SUIVANTE}/{nom}")
 
 
+def ouvert(voulu=True):
+    """Ruche répond, et il est déverrouillé (ou verrouillé)."""
+    r = subprocess.run("ruche status --json", shell=True, capture_output=True, text=True, check=False)
+    return r.returncode == 0 and json.loads(r.stdout)["verrouille"] != voulu
+
+
+def demon():
+    return int(sh("systemctl show -p MainPID --value ruche"))
+
+
+def planter(signal="KILL"):
+    """Tue Ruche, puis attend que systemd en ait lancé un autre."""
+    avant = demon()
+    sh(f"kill -{signal} {avant}")
+    attendre("Ruche relancé", lambda: demon() not in (0, avant), 30)
+
+
+def arret_voulu():
+    sh("systemctl stop ruche; systemctl start ruche")
+    attendre("Ruche verrouillé", lambda: ouvert(False), 30)
+
+
+def survie(parts):
+    print("== plantages : déverrouillé sans aide, conteneur intact")
+    avant = pid()
+    planter()
+    attendre("Ruche déverrouillé", ouvert, 30)
+    assert "a planté une fois" in sh("ruche status")
+    for _ in range(12):
+        planter()
+        attendre("Ruche déverrouillé", ouvert, 30)
+    assert "a planté 13 fois" in sh("ruche status"), sh("ruche status")
+    assert pid() == avant
+    assert sh("cat /var/lib/ruche/audit.log").count("plantage") == 13
+
+    print("== aucun vidage mémoire, alors que cette machine en écrit")
+    ancien = sh("cat /proc/sys/kernel/core_pattern")
+    os.makedirs("/tmp/vidages")
+    try:
+        sh("echo /tmp/vidages/v.%p > /proc/sys/kernel/core_pattern")
+        sh("ulimit -c unlimited; sh -c 'kill -ABRT $$'", None)
+        assert len(os.listdir("/tmp/vidages")) == 1, "essai sans valeur : aucun vidage possible ici"
+        sh(f"prlimit --core=unlimited:unlimited -p {demon()}")
+        planter("ABRT")
+        assert len(os.listdir("/tmp/vidages")) == 1, "la mémoire de Ruche est sur le disque"
+    finally:
+        with open("/proc/sys/kernel/core_pattern", "w", encoding="utf-8") as f:
+            f.write(ancien)
+    attendre("Ruche déverrouillé", ouvert, 30)
+
+    print("== un conteneur lancé après une reprise ne reçoit rien")
+    sh("ruche restart temoin -n a/b")
+    attendre("nouveau conteneur", lambda: len(p := sh("pgrep -fx '/bin/busybox sleep 100000'", None).split()) == 1 and p != avant)
+    fds = sh(f"ls -l /proc/{pid()[0]}/fd")
+    assert "secretmem" not in fds and "socket" not in fds, fds
+
+    print("== un binaire qui ne connaît pas la réserve ne démarre pas")
+    sh(f"mv {BIN} {BIN}.vrai; printf '#!/bin/sh\\n[ \"$1\" = server ] && exec sleep 1000\\nexit 2\\n' > {BIN}; chmod 755 {BIN}")
+    sh("systemctl restart ruche", 1)
+    assert not sh("pgrep -fx 'sleep 1000'", None)
+    sh(f"systemctl stop ruche; mv {BIN}.vrai {BIN}")
+
+    print("== un arrêt voulu fait oublier la clé")
+    arret_voulu()
+    sh("ruche unlock", 0, "\n".join(parts[:2]))
+    assert "a planté" not in sh("ruche status")
+
+
 def main():
     assert not os.path.exists(BIN) and not os.path.exists(IMG), "Ruche est déjà là : machine jetable seulement"
     dossier = os.path.abspath(sys.argv[1])
@@ -280,7 +348,14 @@ def main():
     attendre("téléchargement effacé", lambda: not glob.glob("/usr/local/bin/.ruche-install.*"))
     assert not verrouille() and pid() == avant
 
-    print("== mise à jour : parts fausses puis bonnes, conteneurs intacts")
+    print("== mise à jour sans parts ni terminal, conteneurs intacts")
+    assert "déverrouillé" in sh("ruche install --http 0.0.0.0:8881", 0, "")
+    assert "8881" in open(CONF, encoding="utf-8").read()
+    assert not verrouille() and pid() == avant
+    assert "a planté" not in sh("ruche status")
+
+    print("== mise à jour d'un Ruche verrouillé : parts fausses puis bonnes")
+    arret_voulu()
     t = terminal(f"{ligne} --http 0.0.0.0:8880")
     t.expect("part 1 sur 2")
     t.sendline(parts[0])
@@ -304,11 +379,7 @@ def main():
     assert "ne revient pas en arrière" in sh(f"{url} ruche update 0.0.1", 1)
     assert sh(f"sha256sum {BIN}") == empreinte and pid() == avant
     publier()
-    t = terminal(f"{url} ruche update")
-    t.expect("part 1 sur 2")
-    t.sendline(parts[1])
-    t.sendline(parts[2])
-    assert "déverrouillé" in fin(t)
+    assert "déverrouillé" in sh(f"{url} ruche update", 0, "")
     assert sh(f"sha256sum {BIN}") != empreinte and not verrouille() and pid() == avant
     assert not os.path.exists("/usr/local/bin/.ruche-update")
     assert open(CONF, encoding="utf-8").read() == conf
@@ -321,11 +392,13 @@ def main():
     assert sh("systemctl show -p ActiveEnterTimestamp ruche") == depuis
 
     print("== sans terminal")
-    assert "rien n'a été modifié" in sh("ruche install --http 0.0.0.0:80", 1, "")
     assert "verrouillé" in sh("ruche install --http 0.0.0.0:80 --rester-verrouille")
     assert verrouille()
+    assert "rien n'a été modifié" in sh("ruche install --http 0.0.0.0:81", 1, "")
     sh("ruche unlock", 0, "\n".join(parts[:2]))
     assert "déverrouillé" in sh("ruche install --http 0.0.0.0:81", 0, "\n".join(parts[:2]))
+
+    survie(parts)
 
     print("== disque disparu : refus, rien n'est créé à la place")
     sh(f"systemctl stop ruche; echo 1 > /sys/fs/cgroup/ruche/cgroup.kill; sleep 2; umount -R /var/lib/ruche; mv {IMG} {IMG}.loin")
@@ -345,7 +418,7 @@ def main():
     t = terminal(f"{ligne} {HTTPS} --allow-unencrypted-disk --miroir essai.local=http://127.0.0.1:{REGISTRE}")
     assert "ruche unlock" in fin(t)
     sh("ruche unlock", 0, "\n".join(parts[1:]))
-    attendre("service relancé sur son volume", lambda: pret() and lancements() == 2)
+    attendre("service relancé sur son volume", lambda: pret() and lancements() == 3)
     taille_imposee()
 
     print("== retrait complet")

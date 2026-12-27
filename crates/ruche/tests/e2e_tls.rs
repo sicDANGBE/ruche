@@ -87,7 +87,7 @@ async fn web_behind_tls_under_systemd() {
     std::fs::write(
         format!("{DROPIN}/test.conf"),
         format!(
-            "[Service]\nExecStart=\nExecStart={bin} --socket {sock} server --cgroup {CGROUP} --miroir {registry}=http://{registry} --acme-annuaire {dir} --acme-racine {roots} --data {data}\nStandardError=append:{log}\n",
+            "[Service]\nExecStartPre=\nExecStartPre={bin} __reprise\nExecStart=\nExecStart={bin} --socket {sock} server --cgroup {CGROUP} --miroir {registry}=http://{registry} --acme-annuaire {dir} --acme-racine {roots} --data {data}\nStandardError=append:{log}\n",
             bin = bin().display(),
             sock = socket.display(),
             dir = p.dir_url,
@@ -106,12 +106,12 @@ async fn web_behind_tls_under_systemd() {
         (
             "a-maison.toml",
             format!(
-                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\ndomaines = [\"maison.test\"]\n[images]\nniveau = \"compat\"\n"
+                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\ndomaines = [\"maison.test\"]\nports_tcp = 1\n[images]\nniveau = \"compat\"\n"
             ),
         ),
         (
             "b-site.toml",
-            "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"site\"\nnamespace = \"maison\"\n"
+            "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"site\"\nnamespace = \"maison\"\nports_tcp = 1\n"
                 .to_string(),
         ),
         (
@@ -237,6 +237,39 @@ async fn web_behind_tls_under_systemd() {
         "{}",
         log_of(&data)
     );
+
+    // Porte `tls` : son port, et lui seul, s'ouvre dans le pare-feu, puis se
+    // referme avec elle. Fermé, il ne répond pas ; sans pare-feu, il refuserait.
+    let silent = |port: u16| {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    };
+    assert!(silent(30010), "fermé tant qu'aucune porte ne l'a");
+    let direct = "api = \"ruche/v1\"\nkind = \"porte\"\nname = \"direct\"\nnamespace = \"maison/site\"\n[ecoute]\ntype = \"tls\"\nhote = \"web.maison.test\"\nsources = [\"127.0.0.0/8\"]\n[vers]\nservice = \"web\"\nport = 8080\n";
+    apply(&socket, &objs, &[("f-direct.toml", direct.to_string())]);
+    let start = Instant::now();
+    let addr = SocketAddr::from(([127, 0, 0, 1], 30010));
+    loop {
+        let get = client.get(addr, "web.maison.test", "/");
+        match tokio::time::timeout(Duration::from_secs(2), get).await {
+            Ok(Ok(r)) if r.status == 200 => break,
+            other => assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "porte `tls` injoignable : {:?}\n{}",
+                other.map(|r| r.map(|r| r.status)),
+                log_of(&data)
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(silent(30011), "les autres ports restent fermés");
+    run(&["delete", "porte", "direct", "-n", "maison/site"]);
+    let start = Instant::now();
+    while !silent(30010) {
+        assert!(start.elapsed() < Duration::from_secs(20), "resté ouvert");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     // Arrêté : plus de conteneur, et une réponse claire en HTTPS, encore
     // après un redémarrage de Ruche et une nouvelle déclaration.
