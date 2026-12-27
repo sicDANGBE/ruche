@@ -277,7 +277,9 @@ async fn forgotten_values_leave_the_file() {
     assert!(!holds(&old), "ancienne valeur encore dans le fichier");
     assert!(holds(&new));
     let kept = std::fs::read(&backup).unwrap();
-    assert!(kept.windows(old.len()).any(|w| w == old));
+    // Pas l'ancienne valeur : l'instantané pris juste avant la réécriture peut
+    // réutiliser ses pages libres. L'état courant, lui, y est toujours.
+    assert!(kept.windows(new.len()).any(|w| w == new));
     std::fs::remove_file(&backup).unwrap();
 
     // Une deuxième fois sans rien de neuf, puis on écrit et on relit.
