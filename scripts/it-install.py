@@ -238,7 +238,14 @@ def publier(abime=False):
     script = f'#!/bin/sh\n[ "$1" = --version ] && echo "ruche {DERNIERE[1:]}" && exit\nexec {vrai} "$@"\n'
     with open(f"{SUIVANTE}/{nom}", "w", encoding="utf-8") as f:
         f.write(script)
-    sh(f"cd {SUIVANTE} && sha256sum {nom} > SHA256SUMS")
+    cle = f"{SUIVANTE}/cle"
+    if not os.path.exists(cle):
+        sh(f"ssh-keygen -q -t ed25519 -N '' -f {cle}")
+    ici = sh("ruche --version").split()[1].rsplit(".", 1)[0]
+    sh(
+        f"cd {SUIVANTE} && rm -f FICHE.sig && printf 'version {DERNIERE[1:]}\\ndepuis {ici}\\n' > FICHE"
+        f" && sha256sum {nom} >> FICHE && ssh-keygen -q -Y sign -f cle -n ruche-version FICHE"
+    )
     if abime:
         sh(f"echo >> {SUIVANTE}/{nom}")
 
@@ -479,6 +486,8 @@ def main():
     empreinte = sh(f"sha256sum {BIN}")
     publier(abime=True)
     assert "Rien n'a été modifié" in sh(f"{url} ruche update --verifier")
+    assert "signature" in sh(f"{url} ruche update", 1), "une autre clé que celles de Ruche"
+    url = f"{url} RUCHE_CLES={SUIVANTE}/cle.pub"
     assert "empreinte" in sh(f"{url} ruche update", 1)
     assert "ne revient pas en arrière" in sh(f"{url} ruche update 0.0.1", 1)
     assert sh(f"sha256sum {BIN}") == empreinte and pid() == avant

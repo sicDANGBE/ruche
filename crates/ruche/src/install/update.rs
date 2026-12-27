@@ -12,6 +12,7 @@ use ruche_config::matrice::version;
 use ruche_image::Puller;
 use sha2::{Digest, Sha256};
 
+use super::signature::{CLES, Fiche};
 use super::unit::{self, Settings};
 use super::{need_root, put};
 
@@ -48,14 +49,6 @@ impl Drop for Provisoire {
 fn derniere(location: &str) -> Option<&str> {
     let v = location.rsplit_once("/tag/v")?.1;
     version(v).map(|_| v)
-}
-
-/// Empreinte de `nom` dans un fichier `SHA256SUMS`.
-fn empreinte<'a>(sommes: &'a str, nom: &str) -> Option<&'a str> {
-    sommes.lines().find_map(|l| {
-        let (h, n) = l.split_once("  ")?;
-        (n == nom && h.len() == 64).then_some(h)
-    })
 }
 
 /// `ruche update`
@@ -102,10 +95,19 @@ pub async fn update(a: &UpdateArgs) -> Result<(), String> {
 
     let nom = format!("ruche-{}", std::env::consts::ARCH);
     let depuis = format!("{source}/download/v{voulue}");
-    let sommes = web.file(&format!("{depuis}/SHA256SUMS"), 1 << 16).await?;
-    let sommes = String::from_utf8_lossy(&sommes);
-    let attendue = empreinte(&sommes, &nom)
-        .ok_or_else(|| format!("la version {voulue} n'a pas d'empreinte pour {nom}"))?;
+    // Comme `RUCHE_URL`, pour les essais : sudo ne la laisse pas passer, et root
+    // n'a pas besoin d'elle pour installer ce qu'il veut.
+    let cles = match std::env::var_os("RUCHE_CLES") {
+        Some(f) => std::fs::read_to_string(f).map_err(|e| format!("RUCHE_CLES : {e}"))?,
+        None => CLES.to_owned(),
+    };
+    let pas_signee = |e| format!("{e}\nla version {voulue} n'est pas (encore) signée");
+    let fiche = web.file(&format!("{depuis}/FICHE"), 1 << 16).await;
+    let fiche = fiche.map_err(pas_signee)?;
+    let sig = web.file(&format!("{depuis}/FICHE.sig"), 1 << 16).await;
+    let sig = sig.map_err(pas_signee)?;
+    let fiche = Fiche::verifier(&fiche, &String::from_utf8_lossy(&sig), &cles)?;
+    let attendue = fiche.empreinte(&nom, actuelle.unwrap_or_default(), cible)?;
     let binaire = web.file(&format!("{depuis}/{nom}"), MAX).await?;
     if data_encoding::HEXLOWER.encode(&Sha256::digest(&binaire)) != attendue {
         return Err(
@@ -128,7 +130,7 @@ pub async fn update(a: &UpdateArgs) -> Result<(), String> {
             dit.trim()
         ));
     }
-    println!("✓ téléchargé, empreinte vérifiée");
+    println!("✓ téléchargé, signature vérifiée");
 
     let mut install = Command::new(&neuf);
     install.arg("install");
@@ -162,14 +164,5 @@ mod tests {
         ] {
             assert_eq!(derniere(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn digest_of_the_right_file() {
-        let (a, b) = ("a".repeat(64), "b".repeat(64));
-        let s = format!("{a}  ruche-aarch64\n{b}  ruche-x86_64\n");
-        assert_eq!(empreinte(&s, "ruche-x86_64"), Some(b.as_str()));
-        assert_eq!(empreinte(&s, "ruche"), None);
-        assert_eq!(empreinte("abc  ruche-x86_64", "ruche-x86_64"), None);
     }
 }
