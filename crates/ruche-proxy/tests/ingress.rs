@@ -257,6 +257,7 @@ async fn port_80_closed_without_explicit_porte_and_redirects_when_asked() {
         certs,
         ruche_proxy::aucune_machine(),
         srx,
+        Arc::default(),
     ));
     wait_port(cfg.https, true).await;
     assert!(
@@ -333,6 +334,7 @@ async fn tls_port(
         certs.clone(),
         ruche_proxy::aucune_machine(),
         srx,
+        Arc::default(),
     ));
     wait_port(format!("127.0.0.1:{port}").parse().unwrap(), true).await;
     (port, tx, stx, certs)
@@ -385,4 +387,78 @@ async fn tls_entree_requires_client_cert_when_asked() {
     );
     c.client_cert = Some(client_ca.issue("client.maison"));
     assert_eq!(ping(&c, port).await.unwrap(), "ping");
+}
+
+/// Mise à jour de Ruche sous des visites continues : aucune n'est refusée.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_visit_is_refused_when_ruche_is_replaced() {
+    let pki = Pki::new();
+    let vif = backend("A", Duration::ZERO).await;
+    let lent = backend("B", Duration::from_millis(600)).await;
+    let certs = Arc::new(StaticCerts::default());
+    certs.insert("a.test", pki.leaf("a.test"));
+    let cfg = IngressConfig {
+        https: format!("127.0.0.1:{}", free_port().await).parse().unwrap(),
+        http: format!("127.0.0.1:{}", free_port().await).parse().unwrap(),
+        tls_bind: "127.0.0.1".parse().unwrap(),
+    };
+    let table = |http| {
+        Arc::new(RouteTable {
+            https: vec![
+                route("a.test", "/", http, vif),
+                route("a.test", "/lent", http, lent),
+            ],
+            ..RouteTable::default()
+        })
+    };
+    let systemd = ruche_reprise::essai::Systemd::new();
+    let lancer = |http| {
+        let (tx, rx) = watch::channel(table(http));
+        let (stx, srx) = watch::channel(false);
+        let (certs, reserve) = (certs.clone(), Arc::new(systemd.reserve()));
+        let noeuds = ruche_proxy::aucune_machine();
+        let t = tokio::spawn(run_ingress(cfg, rx, certs, noeuds, srx, reserve));
+        (tx, stx, t)
+    };
+    let mut ruche = lancer(HttpMode::Clear);
+    wait_port(cfg.https, true).await;
+    wait_port(cfg.http, true).await;
+
+    let fin = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let c = Arc::new(Client::new(&pki));
+    let visiteurs: Vec<_> = ["/", "/", "/lent"]
+        .into_iter()
+        .map(|chemin| {
+            let (c, fin) = (c.clone(), fin.clone());
+            tokio::spawn(async move {
+                let mut n = 0;
+                while !fin.load(std::sync::atomic::Ordering::Relaxed) {
+                    let r = c.get(cfg.https, "a.test", chemin).await;
+                    assert_eq!(r.expect("visite refusée").status, 200);
+                    n += 1;
+                }
+                n
+            })
+        })
+        .collect();
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Un visiteur qui garde sa connexion sans rien demander ne retient rien.
+        let _muet = c.connect(cfg.https, "a.test").await.unwrap();
+        let debut = std::time::Instant::now();
+        ruche.1.send_replace(true);
+        ruche.2.await.unwrap().unwrap();
+        assert!(debut.elapsed() < Duration::from_millis(1500));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ruche = lancer(HttpMode::Clear);
+    }
+    fin.store(true, std::sync::atomic::Ordering::Relaxed);
+    for v in visiteurs {
+        assert!(v.await.unwrap() > 2);
+    }
+
+    // Le 80 ne sert plus : systemd ne le garde pas ouvert dans le vide.
+    ruche.0.send_replace(table(HttpMode::Refuse));
+    wait_port(cfg.http, false).await;
+    assert_eq!(systemd.noms().len(), 1, "{:?}", systemd.noms());
 }

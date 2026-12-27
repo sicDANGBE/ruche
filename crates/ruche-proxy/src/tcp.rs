@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ruche_reprise::Reserve;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -26,6 +27,7 @@ pub struct TlsPorts {
     table: watch::Receiver<Arc<RouteTable>>,
     certs: Arc<dyn CertSource>,
     tasks: BTreeMap<u16, JoinHandle<()>>,
+    reserve: Arc<Reserve>,
 }
 
 impl TlsPorts {
@@ -34,12 +36,14 @@ impl TlsPorts {
         bind: IpAddr,
         table: watch::Receiver<Arc<RouteTable>>,
         certs: Arc<dyn CertSource>,
+        reserve: Arc<Reserve>,
     ) -> Self {
         TlsPorts {
             bind,
             table,
             certs,
             tasks: BTreeMap::new(),
+            reserve,
         }
     }
 
@@ -51,6 +55,7 @@ impl TlsPorts {
             let keep = wanted.contains(port) && !task.is_finished();
             if !keep {
                 task.abort();
+                self.reserve.fermer_tcp((self.bind, *port).into());
             }
             keep
         });
@@ -59,7 +64,8 @@ impl TlsPorts {
             if self.tasks.contains_key(&port) {
                 continue;
             }
-            match TcpListener::bind((self.bind, port)).await {
+            let l = self.reserve.tcp((self.bind, port).into());
+            match l.and_then(TcpListener::from_std) {
                 Ok(l) => {
                     let task =
                         tokio::spawn(serve_port(l, port, self.table.clone(), self.certs.clone()));
