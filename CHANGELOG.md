@@ -104,8 +104,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Cette mise à jour demande encore 2 parts ; les suivantes, non.
-- Pour revenir à une version plus ancienne, lancez son `ruche install`. Remplacer le seul
-  binaire ne suffit pas : Ruche refuserait de démarrer.
+- **Pour revenir à la 0.3.0, lancez d'abord `sudo systemctl stop ruche`**, puis son
+  `ruche install`, puis `sudo ruche unlock`. Sans cet arrêt, systemd plante et il faut éteindre la
+  machine. Remplacer le seul binaire ne suffit pas : Ruche refuserait de démarrer.
 - **Machines déjà reliées en 0.3.0** : mettez-les à jour une par une. Celles sans service prennent
   alors les réglages du maître ; déverrouillez-les ensuite avec **ses** parts. Une machine qui a déjà
   ses services les garde, sans copie.
