@@ -107,6 +107,9 @@ pub struct ServiceStatus {
     pub problem: bool,
     /// Instances présentes et leur état.
     pub instances: BTreeMap<String, InstanceState>,
+    /// Échecs depuis le démarrage de Ruche : arrêts imprévus, sondes muettes,
+    /// créations ratées. Ne redescend pas.
+    pub echecs: u64,
 }
 
 /// Pourquoi un service attend un secret.
@@ -158,6 +161,8 @@ struct Svc {
     instances: BTreeMap<String, Tracked>,
     next_n: u64,
     failures: u32,
+    /// Tous les échecs, jamais remis à zéro.
+    echecs: u64,
     last_failure: Option<Duration>,
     failed_config: Option<String>,
     last_good: Option<(String, ServiceSpec)>,
@@ -174,6 +179,7 @@ struct Resolved {
 impl Svc {
     fn fail(&mut self, now: Duration) {
         self.failures = self.failures.saturating_add(1);
+        self.echecs += 1;
         self.last_failure = Some(now);
     }
 
@@ -285,6 +291,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             .filter_map(|(prefix, display)| {
                 let svc = self.services.get(prefix)?;
                 let mut status = svc.status.clone();
+                status.echecs = svc.echecs;
                 status.instances = svc
                     .instances
                     .iter()
@@ -477,6 +484,9 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                     _ => None,
                                 };
                                 if t.probe_failures >= timing.failures.max(1) {
+                                    if t.state != InstanceState::Unhealthy {
+                                        svc.echecs += 1;
+                                    }
                                     t.state = InstanceState::Unhealthy;
                                 }
                             }

@@ -504,6 +504,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 "traces_effacables": crate::debug::erasable(ctx, id),
             }),
         ),
+        (Method::GET, ["mesures"]) => crate::mesures::read(ctx, id, &query).await,
         (Method::GET, ["sante"]) => crate::services::health(ctx, id),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,

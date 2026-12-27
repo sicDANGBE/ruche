@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -60,10 +61,23 @@ fn famille(code: &str) -> &str {
     code.get(1..).unwrap_or(code)
 }
 
+/// Problèmes en cours, pour `ruche monitor`.
+static SOUCIS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Code et titre de chaque problème que les contrôles réguliers voient encore.
+pub fn soucis() -> Vec<(String, String)> {
+    SOUCIS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 #[derive(Debug, Default)]
 struct Ronde(BTreeMap<(String, String), Suivi>);
 
 impl Ronde {
+    fn en_cours(&self) -> Vec<(String, String)> {
+        let l = self.0.iter().filter(|(_, s)| s.present);
+        l.map(|(k, _)| k.clone()).collect()
+    }
+
     fn comparer(&mut self, r: Releve, maintenant: u64) -> Vec<Changement> {
         let mut out = Vec::new();
         for (cle, s) in &mut self.0 {
@@ -152,6 +166,7 @@ pub fn lancer(data: &Path) {
                 Ok(r) => {
                     let maintenant = UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
                     ronde.comparer(r, maintenant).iter().for_each(dire);
+                    *SOUCIS.lock().unwrap_or_else(|e| e.into_inner()) = ronde.en_cours();
                 }
                 Err(e) => ruche_journal::detail!("santé : contrôle manqué : {e}"),
             }
