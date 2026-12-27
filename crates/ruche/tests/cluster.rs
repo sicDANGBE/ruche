@@ -380,7 +380,9 @@ fn machines_file_declares_the_cluster() {
     std::fs::write(f, format!("{ta}{tc}")).unwrap();
     let o = a.ruche(&["node", "apply", "-f", f]);
     assert!(err(&o).contains("gardées : ionos"), "{}", err(&o));
-    assert_eq!(a.presentes(), 3);
+    assert_eq!(a.noeuds().len(), 3, "gardée");
+    // Deux appels qui se croisent peuvent couper le lien un instant.
+    jusqua("toujours reliée", || a.presentes() == 3);
     let t = a.ok(&["node", "apply", "-f", f, "--retirer"]);
     assert!(t.contains("ionos : retirée"), "{t}");
     jusqua("ionos seule", || b.noeuds().is_empty());
