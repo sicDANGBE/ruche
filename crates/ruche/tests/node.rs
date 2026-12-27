@@ -217,3 +217,124 @@ async fn server_runs_service_end_to_end() {
     );
     d.stop();
 }
+
+/// Commande de démarrage, sonde `exec` et chargement de données.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn load_exec_probe_and_start_command() {
+    assert!(std::env::var_os("RUCHE_IT").is_some());
+    let reg = TestRegistry::start().await;
+    // Par défaut l'image attend sans écouter : seul `args` la fait répondre.
+    let image_ref = probe_image_cmd(&reg, "1000", "db", &["sleep", "600"]);
+    let registry = reg.registry();
+    let mirror = format!("{registry}=http://{registry}");
+    let fs = ext4();
+    Purge::now();
+    let _purge = Purge;
+    let data = fs.mnt.path().join("data");
+    let shares = init(&data);
+    let d = Daemon::start(&data, &["--miroir", &mirror]);
+    unlock(&d.socket, &shares);
+
+    let service = |probe: &str| {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"db\"\nnamespace = \"maison\"\nports = [8080]\ncommand = [\"/probe\", \"__probe\"]\nargs = [\"http\", \"8080\"]\n[image]\nref = \"{image_ref}\"\n[resources]\ncpu = \"500m\"\nmemory = \"64Mi\"\n[probe]\nexec = [\"/probe\", \"__probe\", {probe}]\ninterval = \"2s\"\n[env]\nMODE = \"test\"\n[volumes.data]\npath = \"/data\"\n[load]\ncommand = [\"/probe\", \"__probe\", \"recevoir\", \"/data/recu\"]\n"
+        )
+    };
+    let files = [
+        (
+            "a.toml",
+            format!(
+                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\n[images]\nniveau = \"compat\"\n"
+            ),
+        ),
+        ("b.toml", service("\"env\", \"MODE\"")),
+    ];
+    let objs = fs.mnt.path().join("objs");
+    apply(&d.socket, &objs, &files);
+    let (_, addr) = wait_ready(&data);
+
+    // Prête : la sonde a vu l'environnement du service.
+    let ready = |want: bool| {
+        let start = Instant::now();
+        loop {
+            let o = ruche(&d.socket, &["status", "-n", "maison", "--json"]);
+            let v = String::from_utf8_lossy(&o.stdout).to_string();
+            if o.status.success() && v.contains("\"pretes\": 1") == want {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{v}\n{}",
+                log_of(&data)
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    ready(true);
+
+    // Un envoi entier arrive octet pour octet, et n'est recopié nulle part.
+    let line = b"INSERT INTO t VALUES ('contenu-prive-77');\n";
+    let dump: Vec<u8> = line.iter().copied().cycle().take(5 << 20).collect();
+    let file = fs.mnt.path().join("dump.sql");
+    std::fs::write(&file, &dump).unwrap();
+    let load = |file: &Path| {
+        ruche(
+            &d.socket,
+            &["load", "db", "-n", "maison", "-f", file.to_str().unwrap()],
+        )
+    };
+    let o = load(&file);
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(o.status.success(), "{err}\n{}", log_of(&data));
+    assert!(err.contains("5,0 Mio"), "{err}");
+    let got = data.join("volumes/maison_db/data/recu");
+    assert!(std::fs::read(&got).unwrap() == dump);
+    let audit = std::fs::read_to_string(data.join("audit.log")).unwrap();
+    assert!(audit.contains("load-fin") && audit.contains("5242880"));
+    std::fs::remove_file(&got).unwrap();
+    let grep = Command::new("grep")
+        .args(["-rlaF", "-D", "skip", "contenu-prive-77"])
+        .arg(&data)
+        .arg(data.with_extension("log"))
+        .output()
+        .unwrap();
+    assert!(grep.stdout.is_empty(), "{:?}", grep.stdout);
+
+    // Un envoi coupé ne laisse rien : la commande est tuée avant sa fin.
+    let mut c = Command::new(bin())
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["load", "db", "-n", "maison"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(c.stdin.as_mut().unwrap(), line).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    // Une seule à la fois.
+    let o = load(&file);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("reçoit déjà"));
+    c.kill().unwrap();
+    c.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!got.exists());
+    assert!(load(&file).status.success(), "place rendue");
+
+    // `[load]` change sans relance ; la commande a aussi le proxy de sortie.
+    let before = instances(&data);
+    let env = service("\"env\", \"MODE\"")
+        .replace("\"recevoir\", \"/data/recu\"", "\"env\", \"HTTPS_PROXY\"");
+    apply(&d.socket, &objs, &[("b.toml", env)]);
+    let o = load(&file);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(out.starts_with("http://10.88."), "{out}{o:?}");
+    assert_eq!(instances(&data), before);
+
+    // Une sonde qui échoue est vue, et la raison est au journal.
+    let ko = [("b.toml", service("\"exit\", \"7\""))];
+    apply(&d.socket, &objs, &ko);
+    ready(false);
+    assert!(get(addr, "/").is_some() || !instances(&data).is_empty());
+    d.stop();
+}

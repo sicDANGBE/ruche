@@ -2566,6 +2566,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ring",
  "ruche-audit",
  "ruche-authz",
  "ruche-config",

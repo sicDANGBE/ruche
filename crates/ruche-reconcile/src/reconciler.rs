@@ -193,6 +193,9 @@ pub fn config_hash(
     if !spec.tmpfs_sizes.is_empty() {
         v["tmpfs"] = serde_json::json!([spec.tmpfs, spec.tmpfs_sizes]);
     }
+    if spec.command.is_some() || spec.args.is_some() {
+        v["start"] = serde_json::json!([spec.command, spec.args]);
+    }
     blake3::hash(v.to_string().as_bytes()).to_hex()[..8].to_string()
 }
 

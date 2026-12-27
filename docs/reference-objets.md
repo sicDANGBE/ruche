@@ -96,12 +96,18 @@ path = "/var/lib/app"
 | Champ | Défaut | Rôle |
 |---|---|---|
 | `ports` | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste. |
+| `command` | celle de l'image | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. |
+| `args` | ceux de l'image | remplace le `CMD` de l'image : `args = ["postgres", "-c", "shared_buffers=256MB"]` |
 | `export` | `false` | service placé dans une équipe : le rend joignable depuis ses projets, sous le nom `<service>.<equipe>.ruche.internal` |
 | `trace` | `"refuse"` | `"autorise"` permet `ruche debug --trace` sur ce service |
 | `tmpfs` | aucun | dossiers en mémoire où l'application peut écrire, 64 Mio chacun ou `size`. Ce qui y est écrit compte dans `memory`. |
 
 La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 ses volumes, ses `tmpfs`, `/tmp` et `/run`.
+
+`command` et `args` sont des listes, sans shell : ni `$VAR`, ni `|`. N'y mettez
+pas de secret : ils se lisent dans la configuration et dans la liste des processus.
+Les changer relance l'instance.
 
 ### `[image]`
 
@@ -125,13 +131,17 @@ Obligatoire. Tant que la sonde échoue, la `porte` n'envoie personne vers le ser
 |---|---|---|
 | `http` + `port` | | la page doit répondre un code 200 à 399. Ruche l'appelle en HTTP/1.0 avec `Host: <adresse>:<port>` : une application qui filtre les noms d'hôte doit l'accepter. |
 | `tcp = true` + `port` | | la connexion doit s'ouvrir |
+| `exec` | | la commande, lancée dans l'instance, doit sortir avec le code 0 : `exec = ["pg_isready", "-U", "postgres"]` |
 | `interval` | `"10s"` | entre deux essais |
 | `timeout` | `"2s"` | attente d'une réponse |
 | `failures` | `3` | échecs de suite avant de remplacer l'instance |
 | `start_period` | `"60s"` | temps laissé au démarrage. Allongez-le pour une base qui s'initialise. |
 
-Écrivez `http` ou `tcp`, pas les deux. `exec = [...]` est lu mais **pas encore
-réalisé** : une telle sonde échoue toujours.
+Écrivez `http`, `tcp` ou `exec`, un seul des trois. Une commande `exec` a les droits,
+les limites et les fichiers de l'application, secrets compris, et les textes de
+`[env]`. Elle ne reçoit pas les secrets placés dans `[env]`. Au bout de `timeout`,
+elle est tuée et compte comme un échec. Si elle ne peut pas être lancée,
+`ruche logs` dit pourquoi.
 
 ### `[env]` et `[secrets]`
 
@@ -152,6 +162,23 @@ directement dans `/run/secrets/`. C'est la voie conseillée, avec les variables 
 
 Un volume appartient à son service, il ne se partage pas. Il est chiffré et reste
 sur le disque quand le service est supprimé.
+
+### `[load]`
+
+```toml
+[load]
+command = ["psql", "-U", "postgres", "-q", "-o", "/dev/null", "-v", "ON_ERROR_STOP=1"]
+```
+
+La commande qui reçoit, sur son entrée standard, ce qu'envoie `ruche load <service>`.
+Elle est lancée dans l'instance prête, comme une sonde `exec`. Elle est écrite ici, et
+non choisie à l'envoi : personne ne peut lancer autre chose dans le service. Ajouter
+ou changer `[load]` ne relance pas l'instance. Exemple complet :
+[Recharger une base](guide-depuis-kubernetes.md#recharger-une-base).
+
+`ruche load` demande le droit de modifier le service. L'audit garde qui, quand, la
+commande, la taille et l'empreinte SHA-256 de l'envoi, jamais son contenu. Ruche
+n'en garde aucune copie. Une interruption tue la commande.
 
 ## `porte` : l'entrée depuis l'extérieur
 

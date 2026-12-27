@@ -13,7 +13,10 @@ use crate::{Cli, fail};
 
 /// Commandes par thème, dans l'ordre de l'aide.
 const GROUPS: [(&str, &[&str]); 6] = [
-    ("Déployer", &["apply", "get", "delete", "restart", "secret"]),
+    (
+        "Déployer",
+        &["apply", "get", "delete", "restart", "load", "secret"],
+    ),
     ("Observer et dépanner", &["status", "logs", "debug"]),
     (
         "Installer et démarrer",

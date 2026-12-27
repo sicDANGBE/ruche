@@ -10,6 +10,7 @@ mod debug;
 mod images;
 mod inspect;
 mod journal;
+mod load;
 mod mfa;
 mod rekey;
 mod secret;

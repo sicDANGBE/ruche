@@ -16,11 +16,13 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 | ConfigMap en variables | `[env]` |
 | PersistentVolumeClaim | `[volumes.<nom>]` du service |
 | `emptyDir` | `tmpfs`, en mémoire ; pour un gros cache, un volume |
+| `command`, `args` | `command`, `args`, avec le même sens |
 | `resources.limits` | `[resources]`. Pas de `requests`. |
-| `livenessProbe`, `readinessProbe`, `startupProbe` | une seule `[probe]`, avec `start_period` pour le démarrage |
+| `livenessProbe`, `readinessProbe`, `startupProbe` | une seule `[probe]`, `http`, `tcp` ou `exec`, avec `start_period` pour le démarrage |
 | `securityContext`, `runAsUser` | l'image : `ruche harden --user <uid>` |
 | Role, RoleBinding | `personne` et `droit` |
 | `kubectl logs`, `rollout restart`, `exec` | `ruche logs`, `ruche restart`, `ruche debug` |
+| `kubectl exec -i … < sauvegarde` | `ruche load`, voir [Recharger une base](#recharger-une-base) |
 
 Noms : entre services d'un même projet, `postgres` suffit, comme avant. Remplacez
 `postgres.base.svc.cluster.local` par `postgres`. Les projets ne se voient pas
@@ -30,7 +32,6 @@ entre eux : mettez une application et sa base dans le même.
 
 | Besoin | Que faire |
 |---|---|
-| `command` ou `args` changés | [image modifiée](#image-privée-ou-modifiée) |
 | fichier de ConfigMap monté | image modifiée, ou variables si l'application les accepte |
 | registre privé (`imagePullSecrets`) | [copie dans un registre local](#image-privée-ou-modifiée) |
 | CronJob, Job | un minuteur systemd sur le serveur, ou le planificateur de l'application |
@@ -41,7 +42,6 @@ entre eux : mettez une application et sa base dans le même.
 | dossier de l'hôte, GPU, USB, conteneur privilégié, réseau de l'hôte | non |
 | UDP | non |
 | port exposé autre que 443 et 80 | pas aujourd'hui : [défaut connu](reference-objets.md#porte--lentrée-depuis-lextérieur) des `porte` `tls` |
-| sonde `exec` | une sonde `http` ou `tcp` |
 | Helm, opérateurs, CRD | recréer à la main les services qu'ils produisaient |
 | joindre une machine du réseau local, envoyer des mails en SMTP | non : [Joindre Internet](#joindre-internet) |
 
@@ -121,18 +121,75 @@ c'est la voie à préférer. Avant de retirer Kubernetes :
 kubectl exec -n ancien deploy/postgres -- pg_dump -U postgres --no-owner mabase > mabase.sql
 ```
 
-Avec Ruche, lancez **la base seule**, puis importez depuis le serveur, en root
-(`sudo` ; un autre compte, `postgres` compris, ne joint pas les conteneurs) :
+Corrigez l'image, qui démarre en root et contient une clé d'exemple de Debian, sans
+danger :
+
+```sh
+ruche harden docker.io/library/postgres@sha256:… -t postgres -n maison/site \
+  --user 999 --exception 'P10:/etc/ssl/private/ssl-cert-snakeoil.key'
+```
+
+Écrivez le service. Cet exemple a été essayé avec `postgres:18-bookworm` :
+
+```toml
+api = "ruche/v1"
+kind = "service"
+name = "postgres"
+namespace = "maison/site"
+ports = [5432]
+args = ["postgres", "-c", "shared_buffers=192MB",
+        "-c", "log_min_error_statement=panic", "-c", "log_error_verbosity=terse"]
+
+[image]
+ref = "local/postgres@sha256:…"               # affichée par ruche harden
+exceptions = ["P10:/etc/ssl/private/ssl-cert-snakeoil.key"]
+
+[resources]
+cpu = "2"
+memory = "512Mi"
+
+[probe]
+exec = ["pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+timeout = "10s"
+start_period = "5m"
+
+[env]
+POSTGRES_PASSWORD_FILE = "/run/secrets/pg-password"
+
+[secrets]
+pg-password = "/run/secrets/pg-password"
+
+[volumes.data]
+path = "/var/lib/postgresql"                  # 17 et avant : /var/lib/postgresql/data
+
+[load]
+command = ["psql", "-U", "postgres", "-q", "-o", "/dev/null", "-v", "ON_ERROR_STOP=1"]
+```
+
+- `-h 127.0.0.1` dans la sonde : pendant sa première initialisation, PostgreSQL
+  répond sur son fichier socket, mais n'est pas prêt.
+- Les deux réglages `log_…` : sans eux, **PostgreSQL recopie dans son journal
+  l'instruction en erreur**, donc parfois un mot de passe ou une ligne de vos données.
+  Avec eux, il n'en reste que le message, qui peut citer la valeur refusée.
+
+Lancez **la base seule**, puis envoyez la sauvegarde :
 
 ```sh
 ruche apply -f mon-projet/4-services/postgres.toml
 ruche status                                       # attendre qu'elle soit prête
-grep -o '10\.88\.[0-9.]*' /var/lib/ruche/instances/postgres-*/hosts    # son adresse
-psql -h 10.88.N.X -U postgres -d postgres -v ON_ERROR_STOP=1 -f mabase.sql
+(echo 'CREATE DATABASE mabase;'; echo '\c mabase'; cat mabase.sql) | ruche load postgres -n maison/site
 ```
 
-Lancez l'application ensuite. L'adresse change quand l'instance est remplacée : elle
-ne sert qu'à cette opération.
+Un export complet (`pg_dumpall`) crée lui-même les bases et les rôles. Retirez-en le
+rôle `postgres` : il existe déjà, et l'export lui rendrait son ancien mot de passe.
+
+```sh
+grep -vE '^(CREATE|ALTER) ROLE postgres( |;)' postgres-all.sql | ruche load postgres -n maison/site
+```
+
+En cas d'erreur, `psql` s'arrête, `ruche load` affiche la raison et rend un code
+d'échec, mais ce qui précède est déjà dans la base. Le plus simple est alors de repartir
+d'un volume vide. Lancez l'application une fois l'envoi réussi.
 
 ## Recharger des fichiers
 
@@ -177,7 +234,7 @@ volume, nommé `pvc-…_<namespace>_<nom>`. Ils y restent tant que
 ## Image privée ou modifiée
 
 Ruche ne s'identifie auprès d'aucun registre. Pour une image privée, ou pour
-changer une commande ou ajouter un fichier de configuration, installez un petit
+ajouter un fichier de configuration, installez un petit
 registre qui n'écoute que sur le serveur. Il n'a pas de mot de passe : tout
 compte du serveur peut y lire et y écrire.
 
@@ -206,12 +263,11 @@ skopeo copy --dest-tls-verify=false docker://ghcr.io/moi/app:1.2 docker://localh
 skopeo inspect --tls-verify=false --format '{{.Digest}}' docker://localhost:5000/app
 ```
 
-**Commande ou fichier en plus** : un `Containerfile` de quelques lignes.
+**Fichier en plus** : un `Containerfile` de quelques lignes.
 
 ```dockerfile
 FROM docker.io/nginxinc/nginx-unprivileged@sha256:…
 COPY site.conf /etc/nginx/conf.d/default.conf
-CMD ["nginx", "-g", "daemon off;"]
 ```
 
 ```sh

@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::audit::unavailable;
 use crate::server::{ApiContext, Body, Who, coded, json_body, note, record, stored, verb_check};
+use crate::session::{Live, OpenError};
 
 /// État d'un service sur ce nœud.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,6 +56,19 @@ pub trait Operator: Send + Sync {
     fn previous_log(&self, ns: &NamespacePath, service: &Name) -> Option<LogFile>;
     /// Demande des instances neuves.
     fn restart(&self, ns: &NamespacePath, service: &Name);
+    /// Instances prêtes d'un service.
+    fn ready(&self, _ns: &NamespacePath, _service: &Name) -> Vec<String> {
+        vec![]
+    }
+    /// Lance `command` dans une instance. [`Trame::Donnees`] puis
+    /// [`Trame::Fin`] forment son entrée ; détruire le résultat avant sa
+    /// clôture la tue, sans qu'elle voie de fin de fichier.
+    ///
+    /// [`Trame::Donnees`]: ruche_debug::trame::Trame::Donnees
+    /// [`Trame::Fin`]: ruche_debug::trame::Trame::Fin
+    fn load(&self, _instance: &str, _command: &[String]) -> Result<Live, OpenError> {
+        Err(OpenError("ce serveur ne lance aucun conteneur".into()))
+    }
 }
 
 /// Serveur sans conteneurs.
@@ -106,7 +120,7 @@ pub(crate) fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
         .collect()
 }
 
-fn key(ns: &NamespacePath, name: &Name) -> ObjectKey {
+pub(crate) fn key(ns: &NamespacePath, name: &Name) -> ObjectKey {
     ObjectKey {
         kind: Kind::Service,
         namespace: ns.clone(),
@@ -115,7 +129,7 @@ fn key(ns: &NamespacePath, name: &Name) -> ObjectKey {
 }
 
 /// Droit d'abord, puis existence : un refus ne dit pas ce qui existe.
-async fn allowed(
+pub(crate) async fn allowed(
     ctx: &ApiContext,
     id: &Identity,
     verb: Verb,
