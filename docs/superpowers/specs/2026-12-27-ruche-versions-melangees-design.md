@@ -1,6 +1,8 @@
 # Faire cohabiter deux versions de Ruche
 
 Date : 2026-12-27. Statut : **à valider par romeo**, rien n'est codé.
+Révisée le même jour avec ses deux demandes : une matrice de compatibilité (4.6) et un plan de mise
+à jour progressive pour les correctifs de sécurité (4.7).
 Complète la [conception du cluster](2026-12-27-ruche-cluster-design.md), avant la version qui
 copiera l'état d'une machine à l'autre.
 
@@ -28,7 +30,8 @@ règle de sécurité.
   mettre à jour.
 - Pouvoir revenir à la version d'avant tant qu'aucune nouveauté n'a servi.
 - Découvrir tout seul que deux copies diffèrent, quelle qu'en soit la cause.
-- Rien à régler ni à lancer.
+- Installer un correctif de sécurité vite, une machine à la fois, en suivant un plan.
+- Rien à régler.
 
 Hors sujet : mettre à jour les machines automatiquement, et faire durer une vieille version sans
 limite.
@@ -109,12 +112,69 @@ Les messages de copie ont leur propre numéro, séparé du niveau. S'ils changen
 exemple avec une nouvelle version d'openraft, le nouveau Ruche parle encore l'ancienne forme aux
 machines qui n'ont que celle-là.
 
-### 4.6 Jusqu'à quel écart
+### 4.6 La matrice de compatibilité (décidé par romeo)
 
-Un Ruche sait lire et parler à ceux des **deux versions mineures précédentes** : une 0.7 travaille
-avec une 0.6 et une 0.5. Au-delà, la machine reste reliée mais n'a plus de copie, avec le message
-« mettez-la d'abord en 0.6 ». La v0.3.0 relie des machines sans copier l'état : une machine restée
-en 0.3.0 garde ce fonctionnement jusqu'à sa mise à jour.
+Aucune règle fixe du genre « deux versions d'écart » : c'est un fichier du dépôt,
+`compatibilite.toml`, qui dit quelles versions vont ensemble. Il est inclus dans chaque Ruche et
+repris dans les notes de version.
+
+```toml
+[versions."0.6"]
+niveaux = "1..3"              # ce qu'elle sait lire de l'état
+messages = "1..2"             # formes de messages qu'elle parle
+depuis = ["0.4", "0.5"]       # mises à jour directes essayées
+```
+
+| avec → | 0.4 | 0.5 | 0.6 |
+|---|---|---|---|
+| **0.4** | oui | oui | oui, sans les nouveautés |
+| **0.5** | oui | oui | oui |
+| **0.6** | oui, sans les nouveautés | oui | oui |
+
+(Exemple : ces versions n'existent pas encore.)
+
+- **La plus récente des deux décide** : elle seule peut connaître l'autre. Un « non » laisse la
+  machine reliée mais sans copie, avec l'étape à suivre : « passez d'abord par la 0.5 ».
+- **Chaque « oui » a été essayé** par la CI avec les vrais binaires publiés. Une case sans essai
+  bloque la publication.
+- **Un correctif (0.5.0 → 0.5.1) ne change jamais la matrice** : ni niveau, ni forme de message.
+  Il se mélange donc toujours avec les autres versions de sa ligne.
+- La v0.3.0 relie des machines sans copier l'état : une machine restée en 0.3.0 garde ce
+  fonctionnement jusqu'à sa mise à jour.
+
+### 4.7 Le correctif de sécurité : mise à jour progressive, avec un plan (décidé par romeo)
+
+Un correctif de sécurité sort en version corrective, pour chaque ligne encore suivie. On l'installe
+donc sans changer de version mineure, une machine à la fois, sans arrêter le cluster. Ruche prépare
+le plan à partir de la matrice et de l'état des machines, et ne lance rien :
+
+```
+$ ruche node plan 0.5.1
+Correctif de sécurité 0.5.1. Compatible avec toutes vos machines (0.5.0).
+
+  1. ionos   témoin            aucun effet sur les services
+  2. pc      2e de l'ordre     services gardés, sites coupés ~3 s puis `ruche unlock`
+  3. dsm01   maître            pc devient maître, puis dsm01 reprend son rôle après 5 min
+
+Entre deux machines, Ruche attend que la précédente soit reliée, à jour et de même empreinte.
+Non faisable maintenant : pc est éteinte. Son tour viendra à son retour.
+```
+
+- **Ordre** : témoin, copies, puis maître en dernier. Le maître passe la main avant de s'arrêter.
+- **Garde-fous** : jamais deux machines à la fois, ni une étape qui ferait perdre la majorité. Si
+  une machine ne revient pas saine, le plan s'arrête là.
+- **Suivi** : `ruche node` affiche l'avancement, par exemple « 0.5.1 : 2 machines sur 3, reste
+  dsm01 ».
+- **Fin** : si la faille touche les échanges entre machines, la matrice marque les anciennes
+  versions « à refuser ». Ce refus commence quand toutes les machines sont passées. Une machine
+  éteinte pendant ce temps est refusée à son retour jusqu'à sa mise à jour. romeo peut avancer ce
+  refus sans l'attendre.
+- **Faille qu'un correctif compatible ne peut pas fermer** : la version le dit, et le plan montre
+  la coupure nécessaire au lieu de la cacher.
+
+Le plan s'exécute d'abord **à la main**, une commande par machine. L'exécution par le maître vient
+avec le pilotage à distance (étape 3) : elle demande des binaires signés, sinon un maître piraté
+pourrait installer n'importe quoi partout.
 
 ## 5. Ce qui empêche de se tromper en codant
 
@@ -132,17 +192,24 @@ en 0.3.0 garde ce fonctionnement jusqu'à sa mise à jour.
 
 **Dans la version qui apporte la copie de l'état (étape 2)**, car on ne pourra plus l'ajouter après
 coup aux machines installées : le niveau et son contrôle au démarrage, l'annonce des versions, le
-refus de l'inconnu, l'ordre de contrôle et l'empreinte, les journaux de référence.
+refus de l'inconnu, l'ordre de contrôle et l'empreinte, les journaux de référence, la matrice, et
+`ruche node plan`.
 
 **Avec la première nouveauté de niveau 2** : le message de refus de 4.2 essayé en vrai et l'essai
 avec le binaire publié, qui a besoin d'une première version à comparer.
 
+**Avec l'étape 3** : le plan exécuté par le maître, et la signature des binaires.
+
 Coût estimé : quelques octets par machine dans l'état, et une empreinte toutes les dix minutes
 au plus. La durée du calcul sera mesurée avant la fusion.
 
-## 7. À décider
+## 7. Décisions
 
-1. **L'approche B** : niveau commun, refus clair plutôt que perte.
-2. **La montée au premier usage**, qui laisse le retour en arrière possible, plutôt qu'à la mise à
-   jour.
-3. **L'écart accepté** : deux versions mineures.
+Prises par romeo le 2026-12-27 : la compatibilité dépend d'une **matrice** ; les correctifs de
+sécurité passent par une **mise à jour progressive avec un plan**.
+
+À valider : le reste de cette conception, en particulier
+
+1. le niveau commun, qui refuse une nouveauté au lieu de la perdre (approche B) ;
+2. sa montée au premier usage, qui laisse le retour en arrière possible ;
+3. le plan lancé à la main d'abord, puis par le maître à l'étape 3.
