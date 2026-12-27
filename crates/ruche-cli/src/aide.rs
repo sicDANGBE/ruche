@@ -15,7 +15,9 @@ use crate::{Cli, fail};
 const GROUPS: [(&str, &[&str]); 6] = [
     (
         "Déployer",
-        &["apply", "get", "delete", "restart", "load", "secret"],
+        &[
+            "apply", "get", "delete", "stop", "start", "restart", "load", "secret",
+        ],
     ),
     ("Observer et dépanner", &["status", "logs", "debug"]),
     (

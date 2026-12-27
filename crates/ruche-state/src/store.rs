@@ -51,6 +51,33 @@ pub enum Command {
     ),
 }
 
+/// Préfixe des arrêts demandés : `arret/<namespace>/<service>`, valeur vide
+/// une fois le service relancé.
+const STOPPED: &str = "arret/";
+
+fn stopped_blob(ns: &NamespacePath, service: &Name) -> String {
+    format!("{STOPPED}{ns}/{service}")
+}
+
+impl Command {
+    /// Arrête un service jusqu'à [`Command::start`], à la demande de `by`.
+    /// Rangé à part de sa déclaration : `apply` ne le relance pas.
+    pub fn stop(ns: &NamespacePath, service: &Name, by: &str) -> Command {
+        Command::PutBlob {
+            key: stopped_blob(ns, service),
+            value: by.into(),
+        }
+    }
+
+    /// Lève l'arrêt d'un service.
+    pub fn start(ns: &NamespacePath, service: &Name) -> Command {
+        Command::PutBlob {
+            key: stopped_blob(ns, service),
+            value: vec![],
+        }
+    }
+}
+
 /// Résultat d'une écriture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Applied {
@@ -175,9 +202,15 @@ impl Store {
                 let o = *o;
                 let revision = self.bump();
                 let key = o.key();
-                self.data
+                let old = self
+                    .data
                     .objects
                     .insert(key.clone(), Versioned { revision, value: o });
+                // Un service recréé démarre, même si l'ancien était arrêté.
+                if old.is_none() && key.kind == Kind::Service {
+                    let blob = stopped_blob(&key.namespace, &key.name);
+                    self.data.blobs.remove(&blob);
+                }
                 self.bus.publish(Event::Changed { key, revision });
                 Applied::Put { revision }
             }
@@ -261,6 +294,12 @@ impl Store {
     /// Donnée opaque.
     pub fn blob(&self, key: &str) -> Option<&[u8]> {
         self.data.blobs.get(key).map(Vec::as_slice)
+    }
+
+    /// Qui a arrêté ce service ; `None` s'il doit tourner.
+    pub fn stopped(&self, ns: &NamespacePath, service: &Name) -> Option<&str> {
+        let by = self.blob(&stopped_blob(ns, service))?;
+        (!by.is_empty()).then(|| std::str::from_utf8(by).unwrap_or("?"))
     }
 
     /// Clés des données opaques commençant par `prefix`.

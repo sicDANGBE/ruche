@@ -1,5 +1,6 @@
 //! Exploiter un service : son état (dans `/v1/status`), ses journaux
-//! (`/v1/logs/…`) et sa relance (`/v1/restart/…`).
+//! (`/v1/logs/…`), sa relance (`/v1/restart/…`) et son arrêt (`/v1/stop/…`,
+//! `/v1/start/…`).
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -17,9 +18,10 @@ use hyper::header::HeaderValue;
 use hyper::{Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Identity, Verb};
-use ruche_config::{Kind, ObjectKey};
+use ruche_config::{Diagnostic, Kind, ObjectKey};
 use ruche_core::{Name, NamespacePath};
 use ruche_journal::Level;
+use ruche_state::Command;
 use serde_json::{Value, json};
 
 use crate::audit::unavailable;
@@ -117,6 +119,7 @@ pub(crate) fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
                 "pretes": v.ready,
                 "instances": instances,
                 "message": v.message,
+                "arrete": state.stopped(&k.namespace, &k.name),
                 "avertissements": v.warnings,
             })
         })
@@ -165,12 +168,72 @@ pub(crate) async fn restart(
     if let Err(r) = allowed(ctx, id, Verb::Write, "restart", &key).await {
         return r;
     }
+    if ctx.state.read().stopped(ns, name).is_some() {
+        return coded(
+            StatusCode::CONFLICT,
+            "R1310",
+            format!("`{key}` est arrêté"),
+            Some(&format!("`ruche start {name} -n {ns}` le relance")),
+        );
+    }
     if let Err(e) = record(ctx, id, "restart", &key.to_string(), Outcome::Ok).await {
         return unavailable(&e);
     }
     ctx.operator.restart(ns, name);
     ruche_journal::info!("{key} : relance demandée par {}", id.name);
     json_body(StatusCode::OK, json!({ "key": key.to_string() }))
+}
+
+/// `POST /v1/stop/<namespace>/<service>` et `POST /v1/start/…`. L'arrêt est
+/// gardé dans l'état : il survit à un redémarrage de Ruche et à `apply`.
+pub(crate) async fn stop_or_start(
+    ctx: &ApiContext,
+    id: &Identity,
+    stop: bool,
+    ns: &NamespacePath,
+    name: &Name,
+) -> Response<Body> {
+    let key = key(ns, name);
+    let (action, done) = match stop {
+        true => ("stop", "arrêté"),
+        false => ("start", "relancé"),
+    };
+    if let Err(r) = allowed(ctx, id, Verb::Write, action, &key).await {
+        return r;
+    }
+    let target = key.to_string();
+    if let Err(e) = record(ctx, id, action, &target, Outcome::Ok).await {
+        return unavailable(&e);
+    }
+    let change = ctx.state.read().stopped(ns, name).is_some() != stop;
+    if change {
+        let by = id.person.as_ref().map_or(id.name.as_str(), Name::as_str);
+        let command = match stop {
+            true => Command::stop(ns, name, by),
+            false => Command::start(ns, name),
+        };
+        if let Err(e) = ctx.state.write(command).await {
+            note(ctx, id, action, &target, Outcome::Erreur).await;
+            return crate::server::error(StatusCode::SERVICE_UNAVAILABLE, e.to_string(), None);
+        }
+        ruche_journal::info!("{key} : {done} par {}", id.name);
+    }
+    json_body(StatusCode::OK, json!({ "key": target, "change": change }))
+}
+
+/// Rappel à qui redéclare un service arrêté.
+pub(crate) fn still_stopped(
+    ctx: &ApiContext,
+    ns: &NamespacePath,
+    name: &Name,
+) -> Option<Diagnostic> {
+    ctx.state.read().stopped(ns, name)?;
+    let msg =
+        format!("le service `{name}` est arrêté : cette déclaration est gardée sans le lancer");
+    Some(
+        Diagnostic::warning("W0243", msg)
+            .help(format!("pour le lancer : `ruche start {name} -n {ns}`")),
+    )
 }
 
 /// Une valeur JSON par ligne.

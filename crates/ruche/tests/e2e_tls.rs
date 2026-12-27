@@ -126,7 +126,19 @@ async fn web_behind_tls_under_systemd() {
                 .to_string(),
         ),
     ];
-    apply(&socket, &fs.mnt.path().join("objs"), &files);
+    let objs = fs.mnt.path().join("objs");
+    let run = |args: &[&str]| {
+        let o = ruche(&socket, args);
+        assert!(o.status.success(), "{args:?} : {o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    // Service arrêté : aucun premier certificat n'est demandé pour lui.
+    apply(&socket, &objs, &files[..3]);
+    run(&["stop", "web", "-n", "maison/site"]);
+    apply(&socket, &objs, &files[3..]);
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert!(!log_of(&data).contains("certificat"), "{}", log_of(&data));
+    run(&["start", "web", "-n", "maison/site"]);
     // Une porte hors des domaines du namespace est refusée à l'apply.
     let bad = fs.mnt.path().join("objs/e-bad.toml");
     std::fs::write(
@@ -225,4 +237,44 @@ async fn web_behind_tls_under_systemd() {
         "{}",
         log_of(&data)
     );
+
+    // Arrêté : plus de conteneur, et une réponse claire en HTTPS, encore
+    // après un redémarrage de Ruche et une nouvelle déclaration.
+    let status = async |wanted: u16| {
+        let start = Instant::now();
+        loop {
+            let r = client.get(https, "web.maison.test", "/").await;
+            if r.as_ref().is_ok_and(|r| r.status == wanted) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(90),
+                "{wanted} attendu : {:?}\n{}",
+                r.map(|r| r.status),
+                log_of(&data)
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    run(&["stop", "web", "-n", "maison/site"]);
+    status(503).await;
+    let start = Instant::now();
+    while !instances(&data).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    systemctl(&["restart", "ruche"]);
+    wait_api(&socket, &data);
+    unlock(&socket, &shares);
+    status(503).await;
+    let web = objs.join("c-web.toml");
+    let o = ruche(&socket, &["apply", "-f", web.to_str().unwrap()]);
+    let said = String::from_utf8(o.stderr).unwrap();
+    assert!(said.contains("W0243"), "{said}");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(instances(&data).is_empty(), "{}", log_of(&data));
+    assert!(run(&["status"]).contains("arrêté par"));
+    run(&["start", "web", "-n", "maison/site"]);
+    status(200).await;
+    assert_ne!(container_pid(&data).1, pid, "instance neuve");
 }

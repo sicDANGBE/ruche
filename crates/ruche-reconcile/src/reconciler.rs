@@ -3,7 +3,7 @@
 //! Le temps est passé explicitement à [`Reconciler::tick`] (durée depuis le
 //! démarrage du démon), ce qui rend la boucle testable sans horloge réelle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -220,6 +220,8 @@ pub struct Reconciler<D, S, F> {
     fencer: F,
     services: BTreeMap<String, Svc>,
     names: BTreeMap<String, String>,
+    /// Services à garder arrêtés.
+    stopped: BTreeSet<String>,
     endpoints: watch::Sender<BTreeMap<String, Vec<String>>>,
 }
 
@@ -240,6 +242,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             fencer,
             services: BTreeMap::new(),
             names: BTreeMap::new(),
+            stopped: BTreeSet::new(),
             endpoints: watch::Sender::new(BTreeMap::new()),
         }
     }
@@ -279,6 +282,14 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         for t in svc.instances.values_mut() {
             t.replace = true;
         }
+    }
+
+    /// Services déclarés mais arrêtés, à la place des précédents.
+    pub fn set_stopped(&mut self, services: &BTreeSet<(NamespacePath, Name)>) {
+        self.stopped = services
+            .iter()
+            .map(|(ns, name)| service_prefix(ns, name))
+            .collect();
     }
 
     /// Reprend les instances qui tournent déjà (redémarrage de Ruche) : elles
@@ -329,8 +340,11 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             self.observe(&prefix, by_prefix.get(&prefix).copied(), now)
                 .await;
             match by_prefix.get(&prefix) {
+                Some(_) if self.stopped.contains(&prefix) => self.halt(&prefix).await,
                 Some(spec) => self.reconcile(&prefix, spec, now).await,
-                None => self.retire(&prefix).await,
+                None => {
+                    self.retire(&prefix).await;
+                }
             }
         }
         self.services
@@ -640,10 +654,24 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         }
     }
 
-    async fn retire(&mut self, prefix: &str) {
-        let Some(svc) = self.services.get(prefix) else {
-            return;
-        };
+    /// Arrête un service encore déclaré. Relancé, il ne paiera pas ses
+    /// échecs passés.
+    async fn halt(&mut self, prefix: &str) {
+        let failed = self.retire(prefix).await;
+        let svc = self.services.get_mut(prefix).expect("service connu");
+        svc.failures = 0;
+        svc.last_failure = None;
+        svc.failed_config = None;
+        svc.status = ServiceStatus::default();
+        if let Some(e) = failed {
+            svc.status.failed(e);
+        }
+    }
+
+    /// Arrête puis nettoie toutes les instances. Renvoie le dernier échec.
+    async fn retire(&mut self, prefix: &str) -> Option<String> {
+        let svc = self.services.get(prefix)?;
+        let mut failed = None;
         let todo: Vec<(String, InstanceState)> = svc
             .instances
             .iter()
@@ -659,19 +687,22 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     }
                 }
                 InstanceState::Stopping | InstanceState::Unknown => {}
-                _ => {
-                    if self.driver.stop(&id, STOP_GRACE).await.is_ok()
-                        && let Some(t) = self
+                _ => match self.driver.stop(&id, STOP_GRACE).await {
+                    Ok(()) => {
+                        if let Some(t) = self
                             .services
                             .get_mut(prefix)
                             .and_then(|s| s.instances.get_mut(&id))
-                    {
-                        t.stop_requested = true;
-                        t.state = InstanceState::Stopping;
+                        {
+                            t.stop_requested = true;
+                            t.state = InstanceState::Stopping;
+                        }
                     }
-                }
+                    Err(e) => failed = Some(format!("arrêt de {id} en échec : {e}")),
+                },
             }
         }
+        failed
     }
 }
 

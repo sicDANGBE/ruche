@@ -212,6 +212,34 @@ service écrit dans son propre format : son journal n'a pas de niveaux.")]
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
     },
+    /// Arrête un service, sans rien effacer.
+    ///
+    /// Sa déclaration, ses volumes et ses secrets restent en place. Il reste
+    /// arrêté jusqu'à `ruche start`, même après un `ruche apply`, un
+    /// redémarrage de Ruche ou du serveur. Pendant ce temps, sa `porte`
+    /// répond « 503 » aux visiteurs.
+    #[command(after_help = "Exemples :
+  ruche stop peertube -n perso/videotheque
+  ruche start peertube -n perso/videotheque")]
+    Stop {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+    },
+    /// Relance un service arrêté par `ruche stop`.
+    ///
+    /// Il repart avec sa dernière déclaration, même modifiée pendant l'arrêt.
+    Start {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+    },
     /// Envoie des données (une sauvegarde) à un service.
     ///
     /// Elles arrivent sur l'entrée de la commande que le service déclare dans
@@ -532,6 +560,8 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         } => not_yet("`ruche node evict`"),
         Commande::Logs(a) => logs::run(&api, a).await,
         Commande::Restart { service, namespace } => status::restart(&api, service, namespace).await,
+        Commande::Stop { service, namespace } => status::stop(&api, service, namespace).await,
+        Commande::Start { service, namespace } => status::start(&api, service, namespace).await,
         Commande::Load {
             service,
             namespace,
