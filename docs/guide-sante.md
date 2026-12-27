@@ -85,6 +85,26 @@ suivez [Disque en panne](#disque-en-panne) à partir de l'étape 1.
   [Limiter la taille des volumes](guide-installation.md#limiter-la-taille-des-volumes).
 - `R1614` : le disque de Ruche n'est pas monté. N'initialisez surtout pas un nouveau Ruche à sa place.
 
+## Essayer le disque
+
+`sudo ruche test disque` écrit et relit 64 Mio, puis relit les images et le journal d'audit, en
+moins d'une minute. `--complet` relit chaque octet du disque de Ruche pour trouver les secteurs
+morts avant qu'une base n'en ait besoin ; il laisse passer les services et s'arrête par Ctrl-C.
+
+L'essai est refusé si `doctor` voit déjà le disque en panne, car le relire peut l'achever :
+copiez d'abord. Il ne prouve pas que le contenu de vos bases est juste : elles ont leurs outils.
+
+- `R1623` : le disque rend autre chose que ce qui a été écrit, ou refuse d'écrire. Mémoire, câble ou
+  disque : ne faites plus confiance à cette machine avant d'avoir trouvé lequel.
+- `W1623` : confirmer une écriture prend plus de 10 ms. Les bases de données seront lentes.
+- `R1625` : la chaîne du journal d'audit est rompue, par le disque ou par quelqu'un.
+
+## Images abîmées
+
+Code `R1624`. Des fichiers d'images ne se lisent plus, ou plus comme à l'arrivée. Réglez d'abord la
+cause (disque, câble). Ruche ne remplace pas seul une image déjà là : changez l'image du service
+pour une autre version, puis revenez-y quand Ruche a effacé l'ancienne.
+
 ## Ruche lui-même
 
 - `R1610` : arrêté, planté, figé ou absent. Les conteneurs déjà lancés continuent.

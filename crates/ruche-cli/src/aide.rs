@@ -21,7 +21,7 @@ const GROUPS: [(&str, &[&str]); 6] = [
     ),
     (
         "Observer et dépanner",
-        &["status", "doctor", "logs", "debug"],
+        &["status", "doctor", "test", "logs", "debug"],
     ),
     (
         "Installer et démarrer",

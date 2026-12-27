@@ -7,12 +7,11 @@ use serde_json::Value;
 
 use super::Theme::Disque;
 use super::machine::{Machine, Quoi, Sonde, Sortie};
-use super::{Bilan, Constat, duree, nombre, taille};
+use super::{Bilan, Constat, GUIDE, duree, nombre, taille};
 
 const JOUR: u64 = 86_400;
 /// En dessous, une écriture de Ruche peut échouer d'un instant à l'autre.
 const VIDE: u64 = 64 << 20;
-const GUIDE: &str = "docs/guide-sante.md";
 
 /// Une ligne du journal du noyau.
 #[derive(Debug, Clone)]
@@ -295,6 +294,17 @@ fn chaine(m: &Machine, infos: &str, data: &Path) -> Result<Chaine, String> {
     }
     c.dev = descendre(&mt, &mut c);
     Ok(c)
+}
+
+/// Ce qui tient les données de Ruche, à relire d'un bout à l'autre : un fichier,
+/// ou un disque.
+pub fn support(m: &Machine, data: &Path) -> Option<PathBuf> {
+    let c = chaine(m, &m.lire("/proc/self/mountinfo")?, data).ok()?;
+    match c.fichier {
+        Some((f, _)) => Some(f),
+        None if c.dev.is_empty() => None,
+        None => Some(Path::new("/dev").join(c.dev)),
+    }
 }
 
 /// Ce que les disques ont répondu, demandé à tous à la fois : l'un d'eux peut
