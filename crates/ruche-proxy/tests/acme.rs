@@ -182,7 +182,13 @@ async fn issues_cert_via_tls_alpn01_and_reuses_account() {
     let l = tokio::net::TcpListener::bind(("127.0.0.1", tls_port))
         .await
         .unwrap();
-    tokio::spawn(ruche_proxy::https::serve_https(l, rx, store.clone(), srx));
+    tokio::spawn(ruche_proxy::https::serve_https(
+        l,
+        rx,
+        store.clone(),
+        ruche_proxy::aucune_machine(),
+        srx,
+    ));
 
     let cfg = AcmeConfig {
         directory_url: p.dir_url.clone(),
@@ -273,7 +279,13 @@ async fn forgotten_account_is_created_again() {
     let l = tokio::net::TcpListener::bind(("127.0.0.1", tls_port))
         .await
         .unwrap();
-    tokio::spawn(ruche_proxy::https::serve_https(l, rx, store.clone(), srx));
+    tokio::spawn(ruche_proxy::https::serve_https(
+        l,
+        rx,
+        store.clone(),
+        ruche_proxy::aucune_machine(),
+        srx,
+    ));
     let cfg = AcmeConfig {
         directory_url: p.dir_url.clone(),
         contact: vec![],

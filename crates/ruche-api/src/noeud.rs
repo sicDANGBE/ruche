@@ -1,0 +1,411 @@
+//! Machines du cluster : carte, inscrire, rejoindre, lister, exclure.
+
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use hyper::body::Incoming;
+use hyper::{Request, Response, StatusCode};
+use ruche_audit::Outcome;
+use ruche_authz::{Decision, Identity, Verb, authorize};
+use ruche_config::Kind;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json};
+
+/// Refus d'une opération sur le cluster.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("error[{code}]: {message}")]
+pub struct NoeudError {
+    /// Code `R15xx`.
+    pub code: &'static str,
+    /// Ce qui s'est passé.
+    pub message: String,
+    /// Quoi faire.
+    pub aide: String,
+}
+
+impl NoeudError {
+    /// Refus, avec le remède.
+    pub fn new(code: &'static str, message: impl Into<String>, aide: impl Into<String>) -> Self {
+        NoeudError {
+            code,
+            message: message.into(),
+            aide: aide.into(),
+        }
+    }
+}
+
+/// Carte d'une machine : publique, sans secret.
+#[derive(Debug, Clone, Serialize)]
+pub struct CarteVue {
+    /// Texte à recopier.
+    pub carte: String,
+    /// Forme courte de la clé, à comparer à l'œil.
+    pub empreinte: String,
+    /// Où la machine se dit joignable.
+    pub adresses: Vec<String>,
+}
+
+/// Une machine à inscrire.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inscription {
+    /// Son nom dans le cluster.
+    pub nom: String,
+    /// Sa carte, donnée par `ruche node carte`.
+    pub carte: String,
+    /// Ne pourra ni ouvrir les secrets ni donner d'ordres.
+    #[serde(default)]
+    pub temoin: bool,
+}
+
+/// Machines à inscrire, toutes ou aucune.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inscriptions {
+    /// Machines.
+    pub machines: Vec<Inscription>,
+    /// La liste dit tout : une machine inscrite qui n'y est pas est en trop.
+    #[serde(default)]
+    pub complete: bool,
+    /// Retire celles en trop, et remplace celles dont la clé a changé.
+    #[serde(default)]
+    pub retirer: bool,
+    /// Où joindre cette machine-ci ; vide : inchangé ou deviné.
+    #[serde(default)]
+    pub adresses: Vec<String>,
+}
+
+/// Ce qu'une inscription a changé : des noms de machines.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Bilan {
+    /// Nouvelles.
+    pub ajoutees: Vec<String>,
+    /// Même nom, nouvelle clé.
+    pub remplacees: Vec<String>,
+    /// Nouvelles adresses.
+    pub changees: Vec<String>,
+    /// Déjà comme demandé.
+    pub inchangees: Vec<String>,
+    /// Retirées.
+    pub retirees: Vec<String>,
+    /// Absentes de la liste, mais gardées.
+    pub en_trop: Vec<String>,
+}
+
+/// Demande d'arrivée acceptée ici.
+#[derive(Debug, Clone, Serialize)]
+pub struct Arrivee {
+    /// Nom de cette machine ; absent tant que l'autre ne l'a pas inscrite.
+    pub nom: Option<String>,
+    /// Nom de l'autre.
+    pub par: Option<String>,
+    /// Empreinte de l'autre, seule acceptée.
+    pub empreinte: String,
+    /// Carte de cette machine, à inscrire sur l'autre.
+    pub carte: String,
+}
+
+/// Machine retirée du cluster.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Exclusion {
+    /// C'est celle qui répond : elle est seule à nouveau.
+    pub ici: bool,
+    /// L'autre bout l'a su aussitôt.
+    pub prevenue: bool,
+}
+
+/// Une machine, vue d'ici.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NoeudVu {
+    /// Nom.
+    pub nom: String,
+    /// `maitre`, `second` ou `temoin`.
+    pub role: &'static str,
+    /// Celle qui répond.
+    pub ici: bool,
+    /// Forme courte de sa clé.
+    pub empreinte: String,
+    /// Reliée en ce moment.
+    pub presente: bool,
+    /// Secondes depuis le dernier signe de vie ; absent : jamais vue depuis
+    /// le démarrage.
+    pub vue_il_y_a: Option<u64>,
+    /// Aller-retour, en millisecondes.
+    pub aller_retour_ms: Option<u64>,
+    /// Version de Ruche.
+    pub version: Option<String>,
+    /// Pourquoi elle refuse le lien.
+    pub refus: Option<String>,
+    /// Adresses connues.
+    pub adresses: Vec<String>,
+}
+
+/// Le cluster, vu par l'API.
+pub trait Noeuds: Send + Sync {
+    /// Carte de cette machine ; des adresses données sont retenues.
+    fn carte(&self, adresses: Vec<String>) -> BoxFuture<'_, Result<CarteVue, NoeudError>>;
+    /// Inscrit des machines.
+    fn inscrire(&self, d: Inscriptions) -> BoxFuture<'_, Result<Bilan, NoeudError>>;
+    /// Attend d'être inscrite par la machine de cette carte.
+    fn rejoindre(
+        &self,
+        carte: String,
+        adresses: Vec<String>,
+    ) -> BoxFuture<'_, Result<Arrivee, NoeudError>>;
+    /// Renonce à une arrivée en attente.
+    fn annuler(&self) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Empreinte de la machine attendue, s'il y a une arrivée en attente.
+    fn attendue(&self) -> Option<String>;
+    /// Retire une machine.
+    fn evincer(&self, nom: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>>;
+    /// Change le port où une machine reçoit les autres.
+    fn port(&self, nom: String, port: u16) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Machines, dans l'ordre de reprise ; vide si celle-ci est seule.
+    fn lister(&self) -> Vec<NoeudVu>;
+}
+
+/// Serveur sans cluster (tests).
+#[derive(Debug, Clone, Copy)]
+pub struct SansNoeuds;
+
+impl Noeuds for SansNoeuds {
+    fn carte(&self, _: Vec<String>) -> BoxFuture<'_, Result<CarteVue, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn inscrire(&self, _: Inscriptions) -> BoxFuture<'_, Result<Bilan, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn rejoindre(&self, _: String, _: Vec<String>) -> BoxFuture<'_, Result<Arrivee, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn annuler(&self) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn attendue(&self) -> Option<String> {
+        None
+    }
+    fn evincer(&self, _: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn port(&self, _: String, _: u16) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn lister(&self) -> Vec<NoeudVu> {
+        Vec::new()
+    }
+}
+
+fn absent() -> NoeudError {
+    NoeudError::new("R1500", "ce serveur ne gère pas de cluster", "")
+}
+
+fn refus(e: &NoeudError) -> Response<Body> {
+    coded(StatusCode::CONFLICT, e.code, &*e.message, Some(&e.aide))
+}
+
+/// Seuls les administrateurs de la plateforme touchent au cluster.
+async fn admin(ctx: &ApiContext, id: &Identity, action: &str) -> Result<(), Response<Body>> {
+    match authorize(id, Verb::Write, Kind::Policy, &platform()) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(r) => {
+            note(ctx, id, action, "plateforme", Outcome::Refus).await;
+            Err(error(StatusCode::FORBIDDEN, r, None))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Adresses {
+    #[serde(default)]
+    adresses: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Rejoindre {
+    carte: String,
+    #[serde(default)]
+    adresses: Vec<String>,
+}
+
+async fn lire<T: serde::de::DeserializeOwned>(req: Request<Incoming>) -> Result<T, Response<Body>> {
+    serde_json::from_value(read_json(req).await?)
+        .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string(), None))
+}
+
+/// Fait `f` dans sa propre tâche, puis trace l'issue et répond : un client qui
+/// coupe n'arrête pas un changement commencé.
+async fn mener<T, F>(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &'static str,
+    cible: String,
+    f: impl FnOnce(Arc<dyn Noeuds>) -> F + Send + 'static,
+) -> Response<Body>
+where
+    T: Serialize + Send,
+    F: Future<Output = Result<T, NoeudError>> + Send,
+{
+    let (ctx, id) = (ctx.clone(), id.clone());
+    let fait = tokio::spawn(async move {
+        let r = f(ctx.noeuds.clone()).await;
+        rendre(&ctx, &id, action, &cible, r).await
+    });
+    fait.await
+        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))
+}
+
+/// Trace l'issue, puis répond.
+async fn rendre<T: Serialize>(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    cible: &str,
+    r: Result<T, NoeudError>,
+) -> Response<Body> {
+    let issue = if r.is_ok() {
+        Outcome::Ok
+    } else {
+        Outcome::Refus
+    };
+    note(ctx, id, action, cible, issue).await;
+    match r {
+        Ok(v) => json_body(StatusCode::OK, json!(v)),
+        Err(e) => refus(&e),
+    }
+}
+
+/// `POST /v1/noeuds/carte`
+pub(crate) async fn card(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-card";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let a: Adresses = match lire(req).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    // Donner une adresse la retient, et corrige le registre : cela se trace.
+    if !a.adresses.is_empty() {
+        return mener(ctx, id, ACTION, "plateforme".into(), |n| async move {
+            n.carte(a.adresses).await
+        })
+        .await;
+    }
+    match ctx.noeuds.carte(a.adresses).await {
+        Ok(c) => json_body(StatusCode::OK, json!(c)),
+        Err(e) => refus(&e),
+    }
+}
+
+/// `POST /v1/noeuds`
+pub(crate) async fn add(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
+    const ACTION: &str = "node-declare";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: Inscriptions = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let noms: Vec<&str> = d.machines.iter().map(|m| m.nom.as_str()).collect();
+    let cible = format!("noeud/{}", noms.join(","));
+    mener(
+        ctx,
+        id,
+        ACTION,
+        cible,
+        |n| async move { n.inscrire(d).await },
+    )
+    .await
+}
+
+/// `POST /v1/rejoindre`
+pub(crate) async fn join(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-wait";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: Rejoindre = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    mener(ctx, id, ACTION, "plateforme".into(), |n| async move {
+        n.rejoindre(d.carte, d.adresses).await
+    })
+    .await
+}
+
+/// `DELETE /v1/rejoindre`
+pub(crate) async fn cancel(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+    const ACTION: &str = "node-cancel";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    mener(ctx, id, ACTION, "plateforme".into(), |n| async move {
+        n.annuler().await
+    })
+    .await
+}
+
+/// `DELETE /v1/noeuds/<nom>`
+pub(crate) async fn evict(ctx: &ApiContext, id: &Identity, nom: &str) -> Response<Body> {
+    const ACTION: &str = "node-evict";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
+    mener(
+        ctx,
+        id,
+        ACTION,
+        cible,
+        |n| async move { n.evincer(nom).await },
+    )
+    .await
+}
+
+/// `PUT /v1/noeuds/<nom>/port`
+pub(crate) async fn port(
+    ctx: &ApiContext,
+    id: &Identity,
+    nom: &str,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-port";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let v: Value = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(port) = v["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+        return error(StatusCode::BAD_REQUEST, "port illisible", None);
+    };
+    let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
+    mener(ctx, id, ACTION, cible, move |n| async move {
+        n.port(nom, port).await
+    })
+    .await
+}
+
+/// `GET /v1/noeuds`
+pub(crate) async fn list(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+    if let Decision::Deny(r) = authorize(id, Verb::Read, Kind::Policy, &platform()) {
+        return error(StatusCode::FORBIDDEN, r, None);
+    }
+    json_body(
+        StatusCode::OK,
+        json!({ "noeuds": ctx.noeuds.lister(), "attend": ctx.noeuds.attendue() }),
+    )
+}
