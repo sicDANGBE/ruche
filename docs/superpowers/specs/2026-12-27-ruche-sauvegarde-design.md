@@ -1,7 +1,11 @@
 # Ruche : sauvegarder et restaurer (conception)
 
 - Date : 2026-12-27
-- Statut : **à valider par romeo**, rien n'est codé
+- Statut : **non retenu, mis de côté par romeo le 2026-12-27**, rien n'est codé
+- Décidé par romeo le même jour : les sauvegardes passeront plus tard par un **service de données**
+  répliqué sur plusieurs machines, avec une part locale et une part confiée à un service de disque
+  en vrai RAID. En attendant, la donnée reste sur la machine du service, avec l'option d'un RAID
+  entre machines, réglée dans le fichier du service. Ce document reste une base de travail.
 - Demande : point 3 de l'étude « Ruche face aux leçons de Kubernetes » : une sauvegarde chiffrée,
   envoyée hors de la machine, avec une restauration réellement vérifiée
 
