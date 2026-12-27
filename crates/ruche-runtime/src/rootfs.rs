@@ -316,6 +316,20 @@ fn lower_mounts(
     Ok(lowers.join(":"))
 }
 
+/// Couches montées d'après `/proc/self/mountinfo` : nom de leur dossier dans le
+/// magasin (hexadécimal de l'empreinte), et où elles sont montées.
+pub fn mounted_layers(mountinfo: &str) -> Vec<(String, PathBuf)> {
+    let line = |l: &str| {
+        let mut f = l.split(' ').skip(3);
+        let (root, at) = (f.next()?, f.next()?);
+        // Le reste du chemin dépend du disque qui porte les données.
+        let hex = root.rsplit_once("/layers/sha256/")?.1.get(..64)?;
+        let ok = hex.bytes().all(|b| b.is_ascii_hexdigit());
+        ok.then(|| (hex.to_owned(), PathBuf::from(at)))
+    };
+    mountinfo.lines().filter_map(line).collect()
+}
+
 /// Démonte la racine et les couches d'une instance (sans erreur si déjà fait).
 pub fn unmount_rootfs(dir: &Path) -> Result<(), RuntimeError> {
     let _ = rustix::mount::unmount(dir.join("rootfs"), UnmountFlags::DETACH);

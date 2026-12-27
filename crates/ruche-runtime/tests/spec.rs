@@ -195,11 +195,56 @@ fn seccomp_filter_denies_dangerous_syscalls() {
         "mount",
         "unshare",
         "ptrace",
+        "io_uring_setup",
+        "io_uring_enter",
+        "io_uring_register",
     ] {
         assert!(seccomp::DENIED.contains(&name), "{name}");
     }
     let prog = seccomp::build_filter(seccomp::Profile::Normal).unwrap();
     assert!(!prog.is_empty());
+}
+
+/// Le noyau applique bien le refus, avec le filtre des applications comme avec
+/// celui du traçage.
+#[test]
+#[allow(unsafe_code)]
+fn io_uring_is_refused_by_the_kernel() {
+    let setup = || {
+        // SAFETY: un pointeur nul rend une erreur (EFAULT), sans rien écrire.
+        let r = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, std::ptr::null::<u8>()) };
+        assert_eq!(r, -1);
+        std::io::Error::last_os_error().raw_os_error()
+    };
+    for profile in [seccomp::Profile::Normal, seccomp::Profile::Trace] {
+        // Le filtre ne vaut que pour ce fil, qui finit avec lui.
+        let refused = std::thread::spawn(move || {
+            rustix::thread::set_no_new_privs(true).unwrap();
+            for f in seccomp::build_filter(profile).unwrap() {
+                seccompiler::apply_filter(&f).unwrap();
+            }
+            setup()
+        });
+        assert_eq!(refused.join().unwrap(), Some(libc::EPERM), "{profile:?}");
+    }
+}
+
+#[test]
+fn mounted_layers_are_read_from_mountinfo() {
+    use ruche_runtime::rootfs::mounted_layers;
+    let hex = "ab".repeat(32);
+    let text = format!(
+        "36 35 98:0 / / rw shared:1 - ext4 /dev/sda rw\n\
+         90 36 7:0 /images/layers/sha256/{hex} /d/instances/web/l/0 ro,idmapped - ext4 /dev/loop0 rw\n\
+         91 36 7:0 /images/layers/sha256/{hex}//deleted /d/debug/s1/l/0 ro - ext4 /dev/loop0 rw\n\
+         92 36 7:0 /images/layers/sha256/court /x ro - ext4 /dev/loop0 rw\n\
+         93 36 0:50 / /d/instances/web/rootfs ro - overlay overlay ro,lowerdir=/d/x\n"
+    );
+    let want = ["/d/instances/web/l/0", "/d/debug/s1/l/0"];
+    assert_eq!(
+        mounted_layers(&text),
+        want.map(|at| (hex.clone(), at.into()))
+    );
 }
 
 #[test]

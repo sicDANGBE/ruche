@@ -5,7 +5,7 @@ mod support;
 use pulled::pull;
 use ruche_image::{Sbom, generate};
 use serde_json::Value;
-use support::E;
+use support::{E, sweep};
 
 async fn sbom(layers: &[&[E<'_>]]) -> Sbom {
     generate(&pull(layers).await.layers)
@@ -246,12 +246,12 @@ async fn unlisted_libraries_are_said() {
 async fn sbom_is_kept_with_its_image() {
     let p = pull(&[&[E::File("lib/apk/db/installed", APK)]]).await;
     let doc = p.store.ensure_sbom(&p.image.digest, &p.layers).unwrap();
-    p.store.gc(std::slice::from_ref(&p.image.digest)).unwrap();
+    sweep(&p.store, &[&p.image.digest]);
     // Couche altérée : une liste refaite serait différente.
     let db = p.layers.lookup("lib/apk/db/installed").unwrap();
     std::fs::write(db, b"").unwrap();
     assert!(p.store.ensure_sbom(&p.image.digest, &p.layers).unwrap() == doc);
-    p.store.gc(&[]).unwrap();
+    sweep(&p.store, &[]);
     assert!(p.store.ensure_sbom(&p.image.digest, &p.layers).is_err());
 }
 

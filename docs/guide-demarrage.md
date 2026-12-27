@@ -232,6 +232,15 @@ le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
   autre compte attend sans réponse. Pour charger une base, préférez `ruche load` ; sinon,
   lancez `sudo psql -h <adresse> -U <rôle>`, et non `psql` ou `sudo -u postgres psql`. L'adresse est
   dans `/var/lib/ruche/instances/<id>/net.json`.
+- La somme des `memory` peut dépasser la mémoire de la machine : `ruche apply` prévient
+  alors (`W0244`) sans refuser. Ruche compte un dixième de la machine, entre 256 Mio et
+  1 Gio, pour le système.
+- Un namespace qui contient encore quelque chose ne se supprime pas (`R0824`) : Ruche liste
+  ce qu'il reste.
+- Mettre à jour un service sans volume ne coupe personne : l'ancienne instance quitte le
+  proxy et le DNS dès que la nouvelle est prête, puis s'arrête 6 s plus tard au moins.
+- Les conteneurs n'ont pas droit à `io_uring`, comme sous Docker. PostgreSQL 18 marche avec
+  son réglage d'origine, pas avec `io_method = io_uring`.
 - Une sonde attend 2 s. Pour un service plus lent, écrivez `timeout = "10s"` dans
   `[probe]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.

@@ -22,11 +22,15 @@ pub const F_EXCL: u16 = 0x200;
 pub const F_CREATE: u16 = 0x400;
 /// `NLM_F_APPEND`.
 pub const F_APPEND: u16 = 0x800;
+/// `NLM_F_DUMP` : lister au lieu de lire un seul objet.
+pub const F_DUMP: u16 = 0x300;
 /// `NLM_F_REPLACE`.
 pub const F_REPLACE: u16 = 0x100;
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
+/// `NLM_F_DUMP_INTR` : l'objet listé a changé pendant la lecture.
+const F_DUMP_INTR: u16 = 0x10;
 const NLA_F_NESTED: u16 = 0x8000;
 const HEADER: usize = 16;
 
@@ -185,5 +189,45 @@ impl Socket {
             }
         }
         Ok(())
+    }
+
+    /// Demande une liste (`NLM_F_DUMP`) et renvoie le corps de chaque réponse,
+    /// sans l'en-tête netlink. `Interrupted` si la liste a changé entre-temps.
+    pub fn dump(&self, msg: &Msg) -> io::Result<Vec<Vec<u8>>> {
+        rustix::net::sendto(
+            &self.fd,
+            &msg.finish(1),
+            SendFlags::empty(),
+            &SocketAddrNetlink::new(0, 0),
+        )?;
+        let truncated = || io::Error::new(io::ErrorKind::InvalidData, "réponse netlink tronquée");
+        let mut out = Vec::new();
+        let mut interrupted = false;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = rustix::net::recv(&self.fd, &mut buf, RecvFlags::empty())?.0;
+            let mut rest = &buf[..n];
+            while rest.len() >= HEADER {
+                let len = u32::from_ne_bytes(rest[..4].try_into().expect("4 octets")) as usize;
+                let ty = u16::from_ne_bytes(rest[4..6].try_into().expect("2 octets"));
+                let flags = u16::from_ne_bytes(rest[6..8].try_into().expect("2 octets"));
+                let body = rest.get(HEADER..len).ok_or_else(truncated)?;
+                interrupted |= flags & F_DUMP_INTR != 0;
+                match ty {
+                    // Les deux commencent par un code d'erreur, nul si tout va bien.
+                    NLMSG_ERROR | NLMSG_DONE => {
+                        let code = body.get(..4).ok_or_else(truncated)?;
+                        let code = i32::from_ne_bytes(code.try_into().expect("4 octets"));
+                        return match code {
+                            0 if interrupted => Err(io::ErrorKind::Interrupted.into()),
+                            0 => Ok(out),
+                            c => Err(io::Error::from_raw_os_error(-c)),
+                        };
+                    }
+                    _ => out.push(body.to_vec()),
+                }
+                rest = rest.get(align(len)..).unwrap_or_default();
+            }
+        }
     }
 }

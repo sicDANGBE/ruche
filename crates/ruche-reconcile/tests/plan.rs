@@ -95,7 +95,7 @@ fn stateless_rollout_overlaps() {
         None,
     );
     assert!(p.is_empty(), "{p:?}");
-    // Nouvelle prête : arrêt de l'ancienne avec 30 s de vidange.
+    // Nouvelle prête : retrait de l'ancienne, puis arrêt avec 30 s de vidange.
     let p = plan(
         &d,
         &[
@@ -107,7 +107,7 @@ fn stateless_rollout_overlaps() {
     );
     assert_eq!(
         p,
-        vec![Action::Stop {
+        vec![Action::Retire {
             id: "old".into(),
             grace: ROLLOUT_DRAIN
         }]
