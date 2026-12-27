@@ -240,7 +240,6 @@ impl Cluster {
             c.noter_port();
         }
         tokio::spawn(veiller(c.moi.clone()));
-        tokio::spawn(ecouter_reserve(ecoute.ip(), c.port(), c.entree()));
         Ok(c)
     }
 
@@ -1919,11 +1918,16 @@ impl Cluster {
     }
 }
 
-/// Sans conteneurs, donc sans proxy : ouvre le 443 aux seules machines, dès
-/// qu'il y a un cluster.
-pub async fn ecouter_seul(ecoute: SocketAddr, mut noeuds: watch::Receiver<Option<EntreeNoeuds>>) {
+/// Sans conteneurs, donc sans entrée : ouvre le 443 et le port réservé aux
+/// seules machines, dès qu'il y a un cluster.
+pub async fn ecouter_seul(
+    ecoute: SocketAddr,
+    mut noeuds: watch::Receiver<Option<EntreeNoeuds>>,
+    port: watch::Receiver<Option<u16>>,
+) {
     if noeuds.wait_for(Option::is_some).await.is_ok() {
-        servir_machines(ecoute, noeuds).await;
+        let reserve = ecouter_reserve(ecoute.ip(), port, noeuds.clone());
+        tokio::join!(servir_machines(ecoute, noeuds), reserve);
     }
 }
 

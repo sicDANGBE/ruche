@@ -292,8 +292,10 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 local.clone(),
                 keyring.clone(),
                 images.clone(),
-                cluster.entree(),
-                cluster.port(),
+                crate::edge::Machines {
+                    noeuds: cluster.entree(),
+                    port: cluster.port(),
+                },
             )
             .await?,
         );
@@ -301,6 +303,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
             o.edge.https,
             cluster.entree(),
+            cluster.port(),
         )));
     }
 

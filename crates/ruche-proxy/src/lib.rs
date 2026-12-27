@@ -21,13 +21,16 @@ pub mod validate;
 pub use error::ProxyError;
 pub use table::RouteTable;
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use pingora_core::server::ShutdownWatch;
 use ruche_reprise::Reserve;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 use crate::certs::CertSource;
 
@@ -60,9 +63,13 @@ pub fn aucune_machine() -> watch::Receiver<Option<EntreeNoeuds>> {
     watch::channel(None).1
 }
 
+/// Rythme des nouveaux essais d'un port occupé.
+const ESSAI: Duration = Duration::from_millis(500);
+
 /// Lance l'entrée : 443 en permanence ; 80 et les ports dédiés suivent la
-/// table. Les ports viennent de `reserve`. Rend la main quand `shutdown` est
-/// passé à vrai et que les réponses en cours sont finies, ou trop longues.
+/// table. Les ports viennent de `reserve` ; un port occupé est réessayé. Rend la
+/// main quand `shutdown` est passé à vrai et que les réponses en cours sont
+/// finies, ou trop longues.
 pub async fn run_ingress(
     cfg: IngressConfig,
     mut table: watch::Receiver<Arc<RouteTable>>,
@@ -70,21 +77,32 @@ pub async fn run_ingress(
     noeuds: watch::Receiver<Option<EntreeNoeuds>>,
     mut shutdown: ShutdownWatch,
     reserve: Arc<Reserve>,
-) -> std::io::Result<()> {
-    let listener = TcpListener::from_std(reserve.tcp(cfg.https)?)?;
-    let mut https = tokio::spawn(https::serve_https(
-        listener,
-        table.clone(),
-        certs.clone(),
-        noeuds,
-        shutdown.clone(),
-    ));
-    let mut port80: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
-    let mut ports = tcp::TlsPorts::new(cfg.tls_bind, table.clone(), certs, reserve.clone());
+) {
+    let mut port443: Option<JoinHandle<std::io::Result<()>>> = None;
+    let mut port80: Option<JoinHandle<std::io::Result<()>>> = None;
+    let mut ports = tcp::TlsPorts::new(cfg.tls_bind, table.clone(), certs.clone(), reserve.clone());
+    let mut occupes: BTreeMap<u16, String> = BTreeMap::new();
+    let ouvrir = |a| reserve.tcp(a).and_then(TcpListener::from_std);
     loop {
+        let mut manquent = BTreeMap::new();
+        port443 = port443.filter(|t| !t.is_finished());
+        if port443.is_none() {
+            match ouvrir(cfg.https) {
+                Ok(l) => {
+                    port443 = Some(tokio::spawn(https::serve_https(
+                        l,
+                        table.clone(),
+                        certs.clone(),
+                        noeuds.clone(),
+                        shutdown.clone(),
+                    )))
+                }
+                Err(e) => drop(manquent.insert(cfg.https.port(), e.to_string())),
+            }
+        }
         let want80 = table.borrow().needs_port_80();
         match (want80, port80.as_ref()) {
-            (true, None) => match reserve.tcp(cfg.http).and_then(TcpListener::from_std) {
+            (true, None) => match ouvrir(cfg.http) {
                 Ok(l) => {
                     port80 = Some(tokio::spawn(https::serve_http(
                         l,
@@ -92,9 +110,7 @@ pub async fn run_ingress(
                         shutdown.clone(),
                     )))
                 }
-                Err(e) => {
-                    ruche_journal::error!("error[R0706]: port {} indisponible : {e}", cfg.http)
-                }
+                Err(e) => drop(manquent.insert(cfg.http.port(), e.to_string())),
             },
             (false, Some(t)) => {
                 t.abort();
@@ -103,22 +119,28 @@ pub async fn run_ingress(
             }
             _ => {}
         }
-        for (port, e) in ports.sync().await {
-            ruche_journal::error!("error[R0706]: port {port} indisponible : {e}");
+        let dedies = ports.sync().await;
+        manquent.extend(dedies.into_iter().map(|(p, e)| (p, e.to_string())));
+        for (port, e) in &manquent {
+            if occupes.get(port) != Some(e) {
+                ruche_journal::error!("error[R0706]: port {port} indisponible : {e}");
+            }
         }
+        for port in occupes.keys().filter(|p| !manquent.contains_key(p)) {
+            ruche_journal::info!("port {port} ouvert");
+        }
+        occupes = manquent;
         tokio::select! {
             r = table.changed() => if r.is_err() { break },
             () = accueil::arret(&mut shutdown) => {
-                let clair = async { if let Some(t) = &mut port80 { let _ = t.await; } };
-                let _ = tokio::join!(&mut https, clair);
-                return Ok(());
+                let finir = |t: Option<JoinHandle<_>>| async { if let Some(t) = t { let _ = t.await; } };
+                tokio::join!(finir(port443), finir(port80));
+                return;
             },
-            r = &mut https => return r.unwrap_or_else(|e| Err(std::io::Error::other(e))),
+            () = tokio::time::sleep(ESSAI), if !occupes.is_empty() => {},
         }
     }
-    https.abort();
-    if let Some(t) = port80 {
+    for t in [port443, port80].into_iter().flatten() {
         t.abort();
     }
-    Ok(())
 }

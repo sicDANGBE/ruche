@@ -39,7 +39,7 @@ pub fn domain_of(ns: &NamespacePath) -> String {
 }
 
 /// Vue DNS d'un projet.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Zone {
     names: BTreeMap<String, Vec<Ipv4Addr>>,
     forward: Vec<String>,

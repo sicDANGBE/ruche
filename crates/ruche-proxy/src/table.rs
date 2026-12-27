@@ -3,12 +3,13 @@
 use std::net::{IpAddr, SocketAddr};
 
 use ruche_config::{HttpMode, TlsVersion};
+use serde::{Deserialize, Serialize};
 
 use crate::cidr::Cidr;
 use crate::validate::domain_covers;
 
 /// Route HTTPS (443), triée par hôte puis par préfixe de chemin.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpsRoute {
     /// Namespace de la porte.
     pub namespace: String,
@@ -23,7 +24,7 @@ pub struct HttpsRoute {
 }
 
 /// Porte TLS sur port dédié.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TlsRoute {
     /// Namespace de la porte.
     pub namespace: String,
@@ -40,7 +41,7 @@ pub struct TlsRoute {
 }
 
 /// Une règle de sortie.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressRule {
     /// Domaines (`*.` pour les sous-domaines).
     pub domains: Vec<String>,
@@ -49,7 +50,7 @@ pub struct EgressRule {
 }
 
 /// Sorties autorisées d'un namespace, reconnu par son sous-réseau.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressNamespace {
     /// Namespace.
     pub namespace: String,
@@ -72,7 +73,7 @@ pub enum EgressDenied {
 }
 
 /// Table complète.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteTable {
     /// TLS minimum.
     pub tls_min: TlsVersion,

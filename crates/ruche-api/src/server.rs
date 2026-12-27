@@ -499,6 +499,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 "services": crate::services::overview(ctx, id),
                 "verrouille": ctx.sealer.is_locked(),
                 "reprise": ctx.sealer.reprise(),
+                "entree": ctx.operator.entree(),
                 "sauvegarde": ctx.noeuds.sauvegarde(),
                 "exposes": crate::secret::exposed(ctx, id),
                 "traces_effacables": crate::debug::erasable(ctx, id),

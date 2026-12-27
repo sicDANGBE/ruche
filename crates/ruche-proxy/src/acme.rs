@@ -3,11 +3,11 @@
 //! Le stockage ne voit que des octets scellés par le coffre (clé du
 //! namespace plateforme) ; les clés privées n'existent en clair qu'en mémoire.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -21,16 +21,20 @@ use instant_acme::{
     HttpClient, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use rcgen::{CertificateParams, CustomExtension, DistinguishedName, KeyPair};
+use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 
-use crate::certs::{CertSource, provider};
+use tokio::sync::watch;
+
+use crate::certs::{CertSource, Certificat};
 
 /// Renouvellement quand il reste moins de 30 jours.
 pub const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 3600);
 
 const ACCOUNT_KEY: &str = "acme/compte";
+/// Temps laissé à l'entrée pour servir un défi.
+const POSE: Duration = Duration::from_secs(10);
 /// Réponse de l'autorité à un compte qu'elle n'a pas (RFC 8555, 6.7).
 const UNKNOWN_ACCOUNT: &str = "urn:ietf:params:acme:error:accountDoesNotExist";
 
@@ -120,6 +124,7 @@ struct StoredCert {
 #[derive(Debug, Clone)]
 struct Live {
     key: Arc<CertifiedKey>,
+    source: Certificat,
     not_after: SystemTime,
 }
 
@@ -129,7 +134,22 @@ pub struct CertStore {
     storage: Arc<dyn CertStorage>,
     vault: Arc<dyn Vault>,
     live: RwLock<HashMap<String, Live>>,
-    challenges: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+    challenges: RwLock<HashMap<String, (Arc<CertifiedKey>, Certificat)>>,
+    /// Avance à chaque changement de ce qui est servi.
+    version: watch::Sender<u64>,
+    /// Version que voient les visiteurs, si une entrée à part les sert.
+    servie: OnceLock<watch::Receiver<u64>>,
+}
+
+/// Certificats et défis en cours, par nom.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Copie {
+    /// Version, pour [`CertStore::servi_par`].
+    pub version: u64,
+    /// Certificats.
+    pub certs: BTreeMap<String, Certificat>,
+    /// Défis ACME.
+    pub defis: BTreeMap<String, Certificat>,
 }
 
 fn cert_key(host: &str) -> String {
@@ -144,7 +164,54 @@ impl CertStore {
             vault,
             live: RwLock::new(HashMap::new()),
             challenges: RwLock::new(HashMap::new()),
+            version: watch::Sender::new(0),
+            servie: OnceLock::new(),
         })
+    }
+
+    /// Avertit à chaque changement.
+    pub fn suivre(&self) -> watch::Receiver<u64> {
+        self.version.subscribe()
+    }
+
+    /// Les visiteurs sont servis d'après une [`Copie`] : `servie` dit laquelle.
+    /// Un défi n'est annoncé prêt qu'une fois visible.
+    pub fn servi_par(&self, servie: watch::Receiver<u64>) {
+        let _ = self.servie.set(servie);
+    }
+
+    /// Ce qu'il faut pour servir à la place de ce magasin.
+    pub fn copie(&self) -> Copie {
+        // Lue d'abord : un changement en cours se verra à la suivante.
+        let version = *self.version.borrow();
+        let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+        let defis = self.challenges.read().unwrap_or_else(|e| e.into_inner());
+        Copie {
+            version,
+            certs: (live.iter().map(|(h, l)| (h.clone(), l.source.clone()))).collect(),
+            defis: (defis.iter().map(|(h, (_, c))| (h.clone(), c.clone()))).collect(),
+        }
+    }
+
+    fn poser(&self, host: &str, live: Live) {
+        let mut l = self.live.write().unwrap_or_else(|e| e.into_inner());
+        l.insert(host.to_string(), live);
+        drop(l);
+        self.version.send_modify(|v| *v += 1);
+    }
+
+    async fn attendre_les_visiteurs(&self) -> Result<(), AcmeError> {
+        let Some(servie) = self.servie.get() else {
+            return Ok(());
+        };
+        let voulue = *self.version.borrow();
+        let mut servie = servie.clone();
+        match tokio::time::timeout(POSE, servie.wait_for(|v| *v >= voulue)).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(AcmeError::Protocol(
+                "le défi n'est pas servi : `ruche-entree` ne répond pas".into(),
+            )),
+        }
     }
 
     /// Charge en mémoire le certificat stocké de `host`. Faux s'il n'y en a pas.
@@ -156,11 +223,7 @@ impl CertStore {
         let plain = self.vault.open(&key, &sealed).map_err(AcmeError::Storage)?;
         let stored: StoredCert =
             serde_json::from_slice(&plain).map_err(|e| AcmeError::Storage(e.to_string()))?;
-        let live = to_live(&stored.chain_pem, stored.key_der)?;
-        self.live
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(host.to_string(), live);
+        self.poser(host, to_live(&stored.chain_pem, stored.key_der)?);
         Ok(true)
     }
 
@@ -174,10 +237,7 @@ impl CertStore {
                 key_der,
             },
         )?;
-        self.live
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(host.to_string(), live);
+        self.poser(host, live);
         Ok(())
     }
 
@@ -328,6 +388,7 @@ impl CertStore {
             })?;
             let digest = ch.key_authorization().digest();
             self.set_challenge(host, Some(challenge_cert(host, digest.as_ref())?));
+            self.attendre_les_visiteurs().await?;
             ch.set_ready().await.map_err(proto)?;
         }
         match order.poll_ready(&retry()).await.map_err(proto)? {
@@ -339,12 +400,14 @@ impl CertStore {
         }
     }
 
-    fn set_challenge(&self, host: &str, key: Option<Arc<CertifiedKey>>) {
+    fn set_challenge(&self, host: &str, key: Option<(Arc<CertifiedKey>, Certificat)>) {
         let mut g = self.challenges.write().unwrap_or_else(|e| e.into_inner());
         match key {
             Some(k) => g.insert(host.to_string(), k),
             None => g.remove(host),
         };
+        drop(g);
+        self.version.send_modify(|v| *v += 1);
     }
 }
 
@@ -362,7 +425,7 @@ impl CertSource for CertStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(host)
-            .cloned()
+            .map(|(k, _)| k.clone())
     }
 }
 
@@ -400,7 +463,7 @@ fn csr_der(host: &str, key: &KeyPair) -> Result<Vec<u8>, AcmeError> {
 
 /// Certificat de défi TLS-ALPN-01 (RFC 8737) : auto-signé, nom du domaine,
 /// extension `acmeIdentifier` portant l'empreinte de l'autorisation.
-fn challenge_cert(host: &str, digest: &[u8]) -> Result<Arc<CertifiedKey>, AcmeError> {
+fn challenge_cert(host: &str, digest: &[u8]) -> Result<(Arc<CertifiedKey>, Certificat), AcmeError> {
     let key = KeyPair::generate().map_err(proto)?;
     let mut params = CertificateParams::new(vec![host.to_string()]).map_err(proto)?;
     params.custom_extensions = vec![CustomExtension::new_acme_identifier(digest)];
@@ -411,13 +474,12 @@ fn challenge_cert(host: &str, digest: &[u8]) -> Result<Arc<CertifiedKey>, AcmeEr
 fn certified(
     chain: Vec<CertificateDer<'static>>,
     key_der: Vec<u8>,
-) -> Result<Arc<CertifiedKey>, AcmeError> {
-    let der = PrivateKeyDer::try_from(key_der).map_err(|e| AcmeError::Storage(e.to_string()))?;
-    let sk = provider()
-        .key_provider
-        .load_private_key(der)
-        .map_err(proto)?;
-    Ok(Arc::new(CertifiedKey::new(chain, sk)))
+) -> Result<(Arc<CertifiedKey>, Certificat), AcmeError> {
+    let source = Certificat {
+        chaine: chain.iter().map(|c| c.to_vec()).collect(),
+        cle: key_der,
+    };
+    Ok((source.ouvrir().map_err(AcmeError::Storage)?, source))
 }
 
 fn to_live(chain_pem: &str, key_der: Vec<u8>) -> Result<Live, AcmeError> {
@@ -429,8 +491,10 @@ fn to_live(chain_pem: &str, key_der: Vec<u8>) -> Result<Live, AcmeError> {
         .ok_or_else(|| AcmeError::Storage("chaîne vide".into()))?;
     let not_after =
         not_after(leaf).ok_or_else(|| AcmeError::Storage("date d'expiration illisible".into()))?;
+    let (key, source) = certified(chain, key_der)?;
     Ok(Live {
-        key: certified(chain, key_der)?,
+        key,
+        source,
         not_after,
     })
 }

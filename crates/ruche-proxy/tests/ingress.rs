@@ -447,7 +447,7 @@ async fn no_visit_is_refused_when_ruche_is_replaced() {
         let _muet = c.connect(cfg.https, "a.test").await.unwrap();
         let debut = std::time::Instant::now();
         ruche.1.send_replace(true);
-        ruche.2.await.unwrap().unwrap();
+        ruche.2.await.unwrap();
         assert!(debut.elapsed() < Duration::from_millis(1500));
         tokio::time::sleep(Duration::from_millis(100)).await;
         ruche = lancer(HttpMode::Clear);

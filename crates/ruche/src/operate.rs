@@ -9,13 +9,14 @@ use ruche_core::{Name, NamespacePath};
 use ruche_debug::trame::Trame;
 use ruche_reconcile::{InstanceState, ServiceStatus};
 use ruche_runtime::{Input, Program};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::driver::RuntimeDriver;
 
 /// Partagé entre l'API et la boucle de réconciliation.
 #[derive(Debug)]
 pub struct NodeOperator {
+    entree: Option<watch::Receiver<bool>>,
     driver: RuntimeDriver,
     status: Mutex<BTreeMap<String, ServiceStatus>>,
     restarts: Mutex<BTreeSet<(NamespacePath, Name)>>,
@@ -47,9 +48,11 @@ impl Drop for Busy {
 
 impl NodeOperator {
     /// Sans état connu : la boucle le publie à son premier tour.
-    pub fn new(driver: RuntimeDriver) -> Self {
+    /// `entree` : contact avec l'entrée à part, s'il y en a une.
+    pub fn new(driver: RuntimeDriver, entree: Option<watch::Receiver<bool>>) -> Self {
         NodeOperator {
             driver,
+            entree,
             status: Mutex::default(),
             restarts: Mutex::default(),
             volumes: Mutex::default(),
@@ -107,6 +110,10 @@ fn word(s: InstanceState) -> &'static str {
 }
 
 impl Operator for NodeOperator {
+    fn entree(&self) -> Option<bool> {
+        self.entree.as_ref().map(|r| *r.borrow())
+    }
+
     fn services(&self) -> Option<BTreeMap<String, ServiceView>> {
         let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         let volumes = self.volumes.lock().unwrap_or_else(|e| e.into_inner());
