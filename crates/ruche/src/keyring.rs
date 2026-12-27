@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use ruche_api::{Locked, RekeyError, Sealer};
+use ruche_api::{CleCopieError, CopyPassword, Locked, RekeyError, Sealer};
 use ruche_config::{Kind, Object, ObjectKey, SecretSource};
 use ruche_core::{Name, NamespacePath};
 use ruche_reconcile::SecretError;
@@ -14,6 +14,8 @@ use ruche_secrets::{MasterCheck, MasterKey, Sealed, Share, WrappedKey};
 use ruche_state::{Command, StateNode};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
+
+use crate::coffre::cle;
 
 /// Namespace de la plateforme (certificats, compte ACME).
 pub const PLATFORM: &str = "plateforme";
@@ -40,7 +42,7 @@ pub struct Keyring {
     /// ne jamais tomber entre les deux.
     masters: RwLock<Vec<MasterKey>>,
     pending: Mutex<Option<Pending>>,
-    /// Pris par ce qui écrit des clés de namespace.
+    /// Pris par ce qui écrit des clés enveloppées.
     writing: tokio::sync::Mutex<()>,
     state: Arc<StateNode>,
     unlocked: watch::Sender<bool>,
@@ -65,7 +67,22 @@ fn platform_ns() -> NamespacePath {
     PLATFORM.parse().expect("nom valide")
 }
 
-fn parse(shares: &[String]) -> Result<Vec<Share>, String> {
+/// Préfixe des clés de copie enveloppées, une par machine : le numéro de la
+/// machine suit.
+const COPIE: &str = "coffre/cle/";
+
+fn copie_blob(machine: u64) -> String {
+    format!("{COPIE}{machine}")
+}
+
+/// Clé de copie enveloppée d'une machine, lue dans l'état ; `None` si elle n'a
+/// jamais été créée.
+pub fn copie_enveloppee(state: &StateNode, machine: u64) -> Option<WrappedKey> {
+    WrappedKey::from_bytes(state.read().blob(&copie_blob(machine))?).ok()
+}
+
+/// Lit des parts recopiées ; l'erreur dit laquelle est illisible.
+pub fn parse(shares: &[String]) -> Result<Vec<Share>, String> {
     let one =
         |(i, s): (usize, &String)| Share::from_text(s).map_err(|e| format!("part {} : {e}", i + 1));
     shares.iter().enumerate().map(one).collect()
@@ -111,8 +128,13 @@ impl Keyring {
 
     /// Clé enveloppée du namespace, et la clé maître qui l'ouvre.
     fn keys(&self, ns: &NamespacePath) -> Option<(MasterKey, WrappedKey)> {
+        self.keys_at(&nskey_blob(ns))
+    }
+
+    /// Comme [`Keyring::keys`], pour la clé rangée dans `blob`.
+    fn keys_at(&self, blob: &str) -> Option<(MasterKey, WrappedKey)> {
         let masters = self.masters();
-        let wrapped = self.ns_key(ns).filter(|_| !self.state.est_temoin())?;
+        let wrapped = self.wrapped(blob).filter(|_| !self.state.est_temoin())?;
         let master = masters.iter().find(|m| ruche_secrets::opens(m, &wrapped))?;
         Some((master.clone(), wrapped))
     }
@@ -127,30 +149,46 @@ impl Keyring {
     }
 
     fn ns_key(&self, ns: &NamespacePath) -> Option<WrappedKey> {
-        WrappedKey::from_bytes(self.state.read().blob(&nskey_blob(ns))?).ok()
+        self.wrapped(&nskey_blob(ns))
+    }
+
+    fn wrapped(&self, blob: &str) -> Option<WrappedKey> {
+        WrappedKey::from_bytes(self.state.read().blob(blob)?).ok()
     }
 
     /// Clé du namespace, créée et enregistrée au besoin (déverrouillé seulement).
     pub async fn ensure_ns_key(&self, ns: &NamespacePath) -> Result<WrappedKey, Locked> {
-        if let Some(k) = self.ns_key(ns) {
+        self.ensure(nskey_blob(ns)).await
+    }
+
+    async fn ensure(&self, blob: String) -> Result<WrappedKey, Locked> {
+        if let Some(k) = self.wrapped(&blob) {
             return Ok(k);
         }
         // Une clé enveloppée par l'ancienne clé maître pendant qu'on en change
         // serait perdue.
         let _writing = self.writing.lock().await;
-        if let Some(k) = self.ns_key(ns) {
+        if let Some(k) = self.wrapped(&blob) {
             return Ok(k);
         }
         let master = self.master().ok_or(Locked)?;
         let k = ruche_secrets::new_namespace_key(&master).map_err(|_| Locked)?;
         self.state
             .write(Command::PutBlob {
-                key: nskey_blob(ns),
+                key: blob,
                 value: k.to_bytes(),
             })
             .await
             .map_err(|_| Locked)?;
         Ok(k)
+    }
+
+    /// Clé de copie d'une machine, créée et enregistrée au besoin, et la clé
+    /// maître qui l'ouvre. Un témoin n'a jamais ni l'une ni l'autre.
+    pub async fn copie(&self, machine: u64) -> Result<(MasterKey, WrappedKey), Locked> {
+        let blob = copie_blob(machine);
+        self.ensure(blob.clone()).await?;
+        self.keys_at(&blob).ok_or(Locked)
     }
 
     /// Clé de volume (fscrypt, 64 octets) dérivée de la clé du namespace.
@@ -179,14 +217,15 @@ impl Keyring {
     }
 
     /// Met en service la clé maître proposée : toutes les clés de namespace
-    /// changent d'enveloppe en une seule écriture, donc une coupure laisse
-    /// tout sous l'ancienne clé ou tout sous la nouvelle.
+    /// et de copie changent d'enveloppe en une seule écriture, donc une coupure
+    /// laisse tout sous l'ancienne clé ou tout sous la nouvelle.
     async fn swap(&self, new: &MasterKey) -> Result<(), RekeyError> {
         let _writing = self.writing.lock().await;
         let old = self.master().ok_or(RekeyError::Locked)?;
         let wrapped = {
             let state = self.state.read();
-            let all = state.blob_keys(NSKEY).map(|k| {
+            let keys = state.blob_keys(NSKEY).chain(state.blob_keys(COPIE));
+            let all = keys.map(|k| {
                 let w = WrappedKey::from_bytes(state.blob(k).unwrap_or_default())?;
                 let w = ruche_secrets::rewrap(&old, new, &w)?;
                 Ok((k.to_owned(), w.to_bytes()))
@@ -275,6 +314,32 @@ impl Sealer for Keyring {
         drop(masters);
         self.unlocked.send_replace(true);
         Ok(())
+    }
+
+    fn copy_password<'a>(&'a self, shares: &'a [String]) -> CopyPassword<'a> {
+        Box::pin(async move {
+            if self.state.est_temoin() {
+                return Err(CleCopieError::Temoin);
+            }
+            let master = self.combine(shares).map_err(CleCopieError::Parts)?;
+            let echec = |e: String| CleCopieError::Echec(e);
+            let machine = self.state.vue().map_err(|e| echec(e.to_string()))?.id;
+            if copie_enveloppee(&self.state, machine).is_none() {
+                // Sans disque déclaré, rien n'entre dans l'état.
+                if self.state.read().list(Kind::Disque, None).is_empty() {
+                    return Err(CleCopieError::SansDisque);
+                }
+                if self.is_locked() {
+                    return Err(CleCopieError::Verrouille);
+                }
+                let faite = self.copie(machine).await;
+                faite.map_err(|_| echec("elle n'a pas pu être enregistrée".into()))?;
+            }
+            let cle = copie_enveloppee(&self.state, machine)
+                .ok_or_else(|| echec("elle vient de disparaître".into()))?;
+            let mot = cle::deriver(&master, &cle).map_err(|e| echec(e.to_string()))?;
+            Ok((machine, mot))
+        })
     }
 
     fn rekey_begin(&self, shares: &[String]) -> Result<Vec<String>, RekeyError> {
@@ -391,16 +456,17 @@ pub async fn init_keys(state: &StateNode) -> Result<([Share; 3], MasterCheck), S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ruche_state::Options;
 
     use super::*;
 
-    struct Env {
-        dir: tempfile::TempDir,
-        state: Arc<StateNode>,
-        ring: Arc<Keyring>,
-        shares: Vec<String>,
+    /// Trousseau ouvert, sur un état réel.
+    pub(crate) struct Env {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) state: Arc<StateNode>,
+        pub(crate) ring: Arc<Keyring>,
+        pub(crate) shares: Vec<String>,
     }
 
     fn ns(s: &str) -> NamespacePath {
@@ -408,7 +474,7 @@ mod tests {
     }
 
     impl Env {
-        async fn new() -> Env {
+        pub(crate) async fn new() -> Env {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("state");
             let state = StateNode::open(&path, 1, Options::default());
@@ -428,14 +494,103 @@ mod tests {
         }
 
         /// Un trousseau neuf, comme après un redémarrage.
-        fn restarted(&self) -> Arc<Keyring> {
+        pub(crate) fn restarted(&self) -> Arc<Keyring> {
             Keyring::new(self.state.clone(), self.dir.path().join("master.check"))
         }
 
-        fn on_disk(&self, needle: &[u8]) -> bool {
+        pub(crate) fn on_disk(&self, needle: &[u8]) -> bool {
             let b = std::fs::read(self.dir.path().join("state/raft.redb")).unwrap();
             b.windows(needle.len()).any(|w| w == needle)
         }
+    }
+
+    const DISQUE: &str = "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"coffre\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"dsm01\"\ndossier = \"/mnt/coffre\"\nusage = \"sauvegarde\"\n";
+
+    /// Coupure avant l'écriture, puis après : la clé de copie suit les clés de
+    /// namespace, et le mot de passe ne change jamais.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_key_moves_in_the_same_write_as_the_project_keys() {
+        let e = Env::new().await;
+        e.ring.ensure_ns_key(&ns("a")).await.unwrap();
+        let mot = cle::mot_de_passe(&e.ring, 1).await.unwrap();
+        cle::mot_de_passe(&e.ring, 3).await.unwrap();
+        let blobs = || {
+            [
+                "nskey/a",
+                "nskey/plateforme",
+                "coffre/cle/1",
+                "coffre/cle/3",
+            ]
+            .map(|k| e.state.read().blob(k).unwrap().to_vec())
+        };
+        let avant = blobs();
+        // Ce compteur suit l'état avec un peu de retard.
+        let appliquees = async || {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            e.state.vue().unwrap().appliquee
+        };
+
+        // Avant : rien n'est écrit, les anciennes parts donnent le mot de passe.
+        let new = e.ring.rekey_begin(&e.shares[..2]).unwrap();
+        assert_eq!(blobs(), avant);
+        let ring = e.restarted();
+        ring.unlock(&e.shares[..2]).unwrap();
+        assert_eq!(cle::mot_de_passe(&ring, 1).await.unwrap(), mot);
+
+        // Après l'écriture, sans le nettoyage : seules les nouvelles.
+        let key = e.ring.pending().take().unwrap().key;
+        let ecrites = appliquees().await;
+        e.ring.swap(&key).await.unwrap();
+        assert_eq!(appliquees().await, ecrites + 1, "une seule écriture");
+        for (a, b) in avant.iter().zip(blobs()) {
+            assert_ne!(*a, b);
+            let b = WrappedKey::from_bytes(&b).unwrap();
+            assert!(ruche_secrets::opens(&key, &b));
+        }
+        let ring = e.restarted();
+        ring.unlock(&e.shares[..2]).unwrap_err();
+        ring.unlock(&new[..2]).unwrap();
+        assert_eq!(cle::mot_de_passe(&ring, 1).await.unwrap(), mot);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_password_needs_a_disk_and_two_right_shares() {
+        let e = Env::new().await;
+        // Sans disque déclaré, rien n'entre dans l'état.
+        let r = e.ring.copy_password(&e.shares[..2]).await;
+        assert_eq!(r, Err(CleCopieError::SansDisque));
+        assert!(copie_enveloppee(&e.state, 1).is_none());
+
+        let o = ruche_config::load(Path::new("d.toml"), DISQUE).unwrap();
+        let put = Command::Put(Box::new(o.object));
+        e.state.write(put).await.unwrap();
+        // Des parts fausses ne créent rien non plus.
+        let r = e.ring.copy_password(&e.shares[..1]).await;
+        assert!(matches!(r, Err(CleCopieError::Parts(_))), "{r:?}");
+        let r = e.restarted().copy_password(&e.shares[..2]).await;
+        assert_eq!(r, Err(CleCopieError::Verrouille), "clé à créer");
+        assert!(copie_enveloppee(&e.state, 1).is_none());
+
+        let mot = e.ring.copy_password(&e.shares[..2]).await.unwrap();
+        assert_eq!(mot.0, 1);
+        assert_eq!(mot.1, cle::mot_de_passe(&e.ring, 1).await.unwrap());
+        // La clé existe : les parts suffisent, même verrouillé.
+        let r = e.restarted().copy_password(&e.shares[1..]).await;
+        assert_eq!(r, Ok(mot));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn witness_neither_makes_nor_opens_the_copy_key() {
+        let e = Env::new().await;
+        cle::mot_de_passe(&e.ring, 1).await.unwrap();
+        let forme = ruche_state::Forme::Cluster { temoin: true };
+        e.state.changer_forme(forme).await.unwrap();
+        for machine in [1, 2] {
+            assert_eq!(cle::mot_de_passe(&e.ring, machine).await, Err(Locked));
+        }
+        let r = e.ring.copy_password(&e.shares[..2]).await;
+        assert_eq!(r, Err(CleCopieError::Temoin));
+        assert!(copie_enveloppee(&e.state, 2).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

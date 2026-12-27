@@ -29,6 +29,7 @@ ruche-reconcile.workspace = true
 ruche-api.workspace = true
 ruche-debug.workspace = true
 ruche-cli.workspace = true
+ruche-coffre.workspace = true
 
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 nix = { workspace = true, features = ["process", "user", "hostname", "net"] }

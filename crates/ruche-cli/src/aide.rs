@@ -24,7 +24,10 @@ const GROUPS: [(&str, &[&str]); 6] = [
         "Installer et démarrer",
         &["install", "check", "init", "server", "unlock", "uninstall"],
     ),
-    ("Sécurité", &["image", "harden", "audit", "mfa", "rekey"]),
+    (
+        "Sécurité",
+        &["image", "harden", "audit", "mfa", "rekey", "sauvegarde"],
+    ),
     ("Plusieurs machines", &["node", "join"]),
     ("Aide", &["explain", "help", "completion"]),
 ];

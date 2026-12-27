@@ -48,6 +48,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   dans `[sauvegarde]`, s'il a des données à garder avec `type`, et quels volumes peuvent se
   perdre avec `ephemere = true`. Seul un administrateur de la plateforme change `[sauvegarde]`.
   Vos fichiers actuels restent valables. **Aucune copie n'est encore faite.** [Référence](docs/reference-objets.md#disque).
+- `ruche sauvegarde cle` donne, contre 2 parts de la clé maître, le mot de passe qui ouvrira les
+  copies avec le programme `restic`, même sans serveur. [Guide](docs/guide-sauvegarde.md).
 - `ruche apply` prévient (`W0244`) quand les services se voient promettre plus de mémoire
   que la machine n'en a. L'envoi passe quand même.
 

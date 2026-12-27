@@ -15,6 +15,7 @@ mod mfa;
 mod noeud;
 mod plan;
 mod rendu;
+mod sauvegarde;
 mod secret;
 mod status;
 
@@ -39,6 +40,7 @@ pub use install::{InstallArgs, Taille, UninstallArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
 pub use rendu::Couleur;
+pub use sauvegarde::montrer as montrer_cle_copies;
 
 /// Socket de l'API locale par défaut.
 pub const DEFAULT_SOCKET: &str = "/run/ruche/api.sock";
@@ -135,6 +137,12 @@ pub enum Commande {
     /// Une copie du disque faite avant le changement s'ouvre toujours avec les
     /// anciennes parts : voir docs/guide-demarrage.md.
     Rekey,
+    /// Donne accès aux copies de cette machine.
+    Sauvegarde {
+        /// Action.
+        #[command(subcommand)]
+        action: SauvegardeAction,
+    },
     /// Envoie des fichiers d'objets (un fichier ou un dossier de *.toml).
     #[command(after_help = "Exemples :
   ruche apply -f objets/ --dry-run   vérifie tout, n'envoie rien
@@ -585,6 +593,27 @@ pub enum ImageAction {
     },
 }
 
+/// Actions sur les sauvegardes.
+#[derive(Debug, Subcommand)]
+pub enum SauvegardeAction {
+    /// Affiche le mot de passe des copies, contre 2 parts de la clé maître.
+    ///
+    /// Le programme `restic` ouvre alors les copies sans Ruche. Ce mot de passe
+    /// ouvre à lui seul toutes les copies de cette machine : ne le gardez pas,
+    /// 2 parts le redonnent. `ruche rekey` ne le change pas.
+    #[command(after_help = "Exemples :
+  sudo ruche sauvegarde cle                          les copies de cette machine
+  sudo ruche sauvegarde cle --depuis /mnt/usb/ruche  tout a brûlé sauf ce disque
+
+Le mot de passe est seul sur la sortie standard. Voir docs/guide-sauvegarde.md.")]
+    Cle {
+        /// Dossier d'un dépôt : lit sa clé dans son fichier `ruche.cle`, sans
+        /// démon ni installation.
+        #[arg(long, value_name = "DOSSIER", value_hint = clap::ValueHint::DirPath)]
+        depuis: Option<PathBuf>,
+    },
+}
+
 /// Actions sur le second facteur.
 #[derive(Debug, Subcommand)]
 pub enum MfaAction {
@@ -705,7 +734,13 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Uninstall(_)
         | Commande::Check { .. }
         | Commande::Init { .. }
-        | Commande::Server { .. } => return None,
+        | Commande::Server { .. }
+        | Commande::Sauvegarde {
+            action: SauvegardeAction::Cle { depuis: Some(_) },
+        } => return None,
+        Commande::Sauvegarde {
+            action: SauvegardeAction::Cle { depuis: None },
+        } => sauvegarde::cle(&api).await,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
         Commande::Join { annuler: true, .. } => noeud::cancel(&api).await,

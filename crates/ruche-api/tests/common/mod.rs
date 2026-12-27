@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    Admitted, ApiClient, ApiContext, Debugger, FileTrail, Harden, Hardened, Images, Live, Locked,
-    LogFile, Mfa, OpenError, Operator, Refusals, Running, Sealer, ServiceView, SessionSpec,
-    Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
+    Admitted, ApiClient, ApiContext, CleCopieError, CopyPassword, Debugger, FileTrail, Harden,
+    Hardened, Images, Live, Locked, LogFile, Mfa, OpenError, Operator, Refusals, Running, Sealer,
+    ServiceView, SessionSpec, Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
 };
 use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
 use ruche_authz::{Identity, Role, RoleBinding};
@@ -32,6 +32,9 @@ pub fn service_toml(ns: &str, name: &str) -> String {
     )
 }
 
+/// Mot de passe des copies donné par [`FakeSealer`].
+pub const COPIES: &str = "mot-de-passe-des-copies";
+
 pub struct FakeSealer {
     pub locked: bool,
 }
@@ -48,6 +51,16 @@ impl Sealer for FakeSealer {
     }
     fn is_locked(&self) -> bool {
         self.locked
+    }
+    /// Accepte les parts `a` et `b`.
+    fn copy_password<'a>(&'a self, shares: &'a [String]) -> CopyPassword<'a> {
+        Box::pin(async move {
+            match shares {
+                _ if self.locked => Err(CleCopieError::Verrouille),
+                [a, b] if a == "a" && b == "b" => Ok((3, COPIES.to_owned().into())),
+                _ => Err(CleCopieError::Parts("parts fausses".into())),
+            }
+        })
     }
     fn seal_label(
         &self,

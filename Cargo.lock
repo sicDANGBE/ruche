@@ -2633,6 +2633,7 @@ dependencies = [
  "ruche-audit",
  "ruche-authz",
  "ruche-cli",
+ "ruche-coffre",
  "ruche-config",
  "ruche-core",
  "ruche-debug",

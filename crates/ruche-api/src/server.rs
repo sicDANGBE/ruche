@@ -21,9 +21,11 @@ use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode};
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
+use zeroize::Zeroizing;
 
 use crate::audit::{Trail, TrailError, unavailable};
 use crate::rekey::RekeyError;
+use crate::sauvegarde::CleCopieError;
 use crate::session::Mode;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -82,7 +84,21 @@ pub trait Sealer: Send + Sync {
     {
         Box::pin(async { Err(RekeyError::NotPending) })
     }
+    /// Numéro de cette machine et mot de passe de ses copies, contre des parts
+    /// de la clé maître.
+    fn copy_password<'a>(&'a self, _shares: &'a [String]) -> CopyPassword<'a> {
+        Box::pin(async { Err(CleCopieError::Verrouille) })
+    }
 }
+
+/// Réponse de [`Sealer::copy_password`].
+pub type CopyPassword<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<(u64, Zeroizing<String>), CleCopieError>>
+            + Send
+            + 'a,
+    >,
+>;
 
 /// Associe (uid, gid) de l'appelant à une identité Ruche.
 pub type Resolver = Arc<dyn Fn(u32, u32) -> Identity + Send + Sync>;
@@ -492,6 +508,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
         (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
         (Method::POST, ["rekey", "confirmation"]) => crate::rekey::confirm(ctx, id, req).await,
+        (Method::POST, ["sauvegarde", "cle"]) => crate::sauvegarde::key(ctx, id, req).await,
         (Method::GET, ["noeuds"]) => crate::noeud::list(ctx, id).await,
         (Method::POST, ["noeuds"]) => crate::noeud::add(ctx, id, req).await,
         (Method::POST, ["noeuds", "sauver"]) => crate::noeud::rescue(ctx, id, req).await,
@@ -595,7 +612,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde/cle, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
             ),
         ),
     }

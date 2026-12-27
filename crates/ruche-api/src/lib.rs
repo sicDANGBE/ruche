@@ -14,6 +14,7 @@ mod load;
 mod mfa;
 mod noeud;
 mod rekey;
+mod sauvegarde;
 mod secret;
 mod server;
 mod services;
@@ -30,6 +31,7 @@ pub use noeud::{
     SansNoeuds, Sauvegarde, Sauvetage,
 };
 pub use rekey::RekeyError;
-pub use server::{ApiContext, Locked, Refusals, Resolver, Sealer, Validator, serve};
+pub use sauvegarde::CleCopieError;
+pub use server::{ApiContext, CopyPassword, Locked, Refusals, Resolver, Sealer, Validator, serve};
 pub use services::{LogFile, NoOperator, Operator, ServiceView};
 pub use session::{Live, Net, OpenError, SESSION_MEMORY, SessionSpec, Sessions, Tools};
