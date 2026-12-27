@@ -70,6 +70,7 @@ struct Serveur {
     child: Child,
     data: PathBuf,
     admin: u16,
+    https: u16,
     parts: Vec<String>,
 }
 
@@ -80,11 +81,13 @@ impl Serveur {
         let parts = sortie(o);
         let parts = parts.lines().filter_map(|l| l.trim().strip_prefix("part "));
         let parts = parts.map(|l| l[4..].to_owned()).collect();
-        let (child, admin) = Self::lancer(&data);
+        let https = port_libre();
+        let (child, admin) = Self::lancer(&data, https);
         let s = Serveur {
             child,
             data,
             admin,
+            https,
             parts,
         };
         s.pret();
@@ -92,7 +95,7 @@ impl Serveur {
         s
     }
 
-    fn lancer(data: &Path) -> (Child, u16) {
+    fn lancer(data: &Path, https: u16) -> (Child, u16) {
         let _ = std::fs::remove_file(data.join("api.sock"));
         let admin = port_libre();
         let journal = std::fs::File::options()
@@ -103,7 +106,7 @@ impl Serveur {
             .arg("--socket")
             .arg(data.join("api.sock"))
             .args(["server", "--sans-conteneurs", "--https"])
-            .arg(format!("127.0.0.1:{}", port_libre()))
+            .arg(format!("127.0.0.1:{https}"))
             .arg("--admin")
             .arg(format!("127.0.0.1:{admin}"))
             .arg("--data")
@@ -124,7 +127,7 @@ impl Serveur {
     fn redemarrer(&mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        (self.child, self.admin) = Self::lancer(&self.data);
+        (self.child, self.admin) = Self::lancer(&self.data, self.https);
         self.pret();
     }
 
@@ -160,7 +163,11 @@ impl Serveur {
     }
 
     fn carte(&self) -> String {
-        let a = format!("127.0.0.1:{}", self.admin);
+        self.carte_vers(self.admin)
+    }
+
+    fn carte_vers(&self, port: u16) -> String {
+        let a = format!("127.0.0.1:{port}");
         let o = self.ici(&["node", "carte", "--adresse", &a]);
         sortie({ o }.output().unwrap()).trim().to_owned()
     }
@@ -261,6 +268,81 @@ fn code(secret: &str, decalage: u64) -> String {
     format!("{:06}\n", ruche_debug::totp::totp(&k, t + decalage))
 }
 
+/// Inscrit le téléphone de romeo : invitation donnée sur place, enregistrement
+/// à distance. Rend l'invitation et le secret.
+fn enroler(s: &Serveur, p: &Poste) -> (String, String) {
+    let o = s.ici(&["mfa", "inviter", "romeo"]).output().unwrap();
+    let invitation = sortie(o);
+    let mut e = p.sur(&["mfa", "enroler"]);
+    let mut e = e
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut entree = e.stdin.take().unwrap();
+    writeln!(entree, "{}", invitation.trim()).unwrap();
+    let mut lignes = BufReader::new(e.stdout.take().unwrap()).lines();
+    let secret = lignes
+        .by_ref()
+        .find_map(|l| Some(l.unwrap().split_once("secret  : ")?.1.to_owned()))
+        .unwrap();
+    entree.write_all(code(&secret, 0).as_bytes()).unwrap();
+    drop(entree);
+    assert!(e.wait().unwrap().success());
+    (invitation, secret)
+}
+
+#[test]
+fn one_key_and_one_phone_for_the_whole_cluster() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, p) = duo(d.path());
+    let b = d.path().join("b");
+    std::fs::create_dir(&b).unwrap();
+    let b = Serveur::neuf(&b);
+    let ok = |s: &Serveur, args: &[&str]| sortie(s.ici(args).output().unwrap());
+    ok(&a, &["node", "add", "b", &b.carte_vers(b.https)]);
+    ok(&b, &["join", &a.carte_vers(a.https)]);
+
+    // La clé déclarée sur la première ouvre le port de la seconde.
+    jusqua("port de b ouvert", || b.ecoute());
+    p.viser(&b, b.admin);
+    let etat = sortie(p.essai(&["status"]));
+    if etat.contains("verrouillé") {
+        sortie(avec(p.sur(&["unlock"]), &a.deux_parts()));
+    }
+    p.viser(&a, a.admin);
+    let (_, secret) = enroler(&a, &p);
+
+    // Son code du téléphone y vaut aussi, une seule fois pour les deux.
+    let code = code(&secret, 30);
+    p.viser(&b, b.admin);
+    refuse(&p.essai(&["mfa", "inviter", "romeo"]), "R1600");
+    sortie(avec(p.sur(&["mfa", "code"]), &code));
+    let ns = d.path().join("ns.toml");
+    std::fs::write(
+        &ns,
+        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\n",
+    )
+    .unwrap();
+    let ns = ns.to_str().unwrap();
+    sortie(p.essai(&["apply", "-f", ns]));
+    jusqua("copié sur a", || {
+        ok(&a, &["get", "namespace"]).contains("maison")
+    });
+    p.viser(&a, a.admin);
+    refuse(&avec(p.sur(&["mfa", "code"]), &code), "R1113");
+
+    // Téléphone réinitialisé sur l'une : l'autre redemande un code.
+    p.viser(&b, b.admin);
+    ok(&a, &["mfa", "reinitialiser", "romeo"]);
+    jusqua("code oublié par b", || {
+        !p.essai(&["apply", "-f", ns]).status.success()
+    });
+    // Clé retirée de l'une : l'autre ferme son port.
+    a.declarer(&[]);
+    jusqua("port de b fermé", || !b.ecoute());
+}
+
 #[test]
 fn a_whole_life_without_ssh() {
     let d = tempfile::tempdir().unwrap();
@@ -291,24 +373,7 @@ fn a_whole_life_without_ssh() {
     );
 
     // Téléphone : invitation donnée sur place, enregistrement à distance.
-    let o = s.ici(&["mfa", "inviter", "romeo"]).output().unwrap();
-    let invitation = sortie(o);
-    let mut e = p.sur(&["mfa", "enroler"]);
-    let mut e = e
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut entree = e.stdin.take().unwrap();
-    writeln!(entree, "{}", invitation.trim()).unwrap();
-    let mut lignes = BufReader::new(e.stdout.take().unwrap()).lines();
-    let secret = lignes
-        .by_ref()
-        .find_map(|l| Some(l.unwrap().split_once("secret  : ")?.1.to_owned()))
-        .unwrap();
-    entree.write_all(code(&secret, 0).as_bytes()).unwrap();
-    drop(entree);
-    assert!(e.wait().unwrap().success());
+    let (invitation, secret) = enroler(&s, &p);
     let suivant = code(&secret, 30);
     sortie(avec(p.sur(&["mfa", "code"]), &suivant));
     sortie(p.essai(&["apply", "-f", ns]));

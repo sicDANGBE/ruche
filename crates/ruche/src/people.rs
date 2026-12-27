@@ -24,8 +24,11 @@ fn person(store: &Store, matches: impl Fn(&PersonneSpec) -> bool) -> Option<Name
 /// requête. Sont toujours administrateurs de la plateforme root et l'uid qui
 /// fait tourner le démon : ils lisent déjà le dossier de données. Les autres
 /// comptes n'ont que les droits de la `personne` qui porte leur uid.
-pub fn identity(store: &Store, uid: u32, own_uid: u32) -> Identity {
-    let person = person(store, |p| p.uid == Some(uid));
+///
+/// `connus` : les fiches parlent des comptes de cette machine. Ailleurs dans
+/// le cluster, le même uid est quelqu'un d'autre.
+pub fn identity(store: &Store, uid: u32, own_uid: u32, connus: bool) -> Identity {
+    let person = person(store, |p| connus && p.uid == Some(uid));
     let mut id = Identity {
         name: person
             .as_ref()
@@ -132,7 +135,7 @@ mod tests {
             (1002, 1001, false),
             (1001, 0, false),
         ] {
-            let id = identity(&s, uid, own);
+            let id = identity(&s, uid, own, true);
             assert_eq!(id.name, format!("uid:{uid}"));
             assert_eq!(!id.roles.is_empty(), admin, "uid {uid}, démon {own}");
         }
@@ -143,7 +146,7 @@ mod tests {
         let mut s = Store::new(Bus::new(4));
         put(&mut s, ALICE);
         put(&mut s, &droit("a", "\"admin\", \"debug\""));
-        let id = identity(&s, 1002, 0);
+        let id = identity(&s, 1002, 0, true);
         assert_eq!(id.person, None);
         assert!(id.roles.is_empty() && id.grants.is_empty());
     }
@@ -157,7 +160,7 @@ mod tests {
             &ALICE.replace("alice", "bob").replace("1001", "1002"),
         );
         put(&mut s, &droit("a", "\"admin\", \"debug\""));
-        let id = identity(&s, 1002, 0);
+        let id = identity(&s, 1002, 0, true);
         assert_eq!(id.name, "bob");
         assert!(id.roles.is_empty() && id.grants.is_empty());
     }
@@ -167,7 +170,7 @@ mod tests {
         let mut s = Store::new(Bus::new(4));
         put(&mut s, ALICE);
         put(&mut s, &droit("a/x", "\"membre\", \"debug-tracer\""));
-        let id = identity(&s, 1001, 0);
+        let id = identity(&s, 1001, 0, true);
         assert_eq!(id.name, "alice");
         assert_eq!(id.roles.len(), 1);
         assert_eq!(id.roles[0].role, Role::Member);
@@ -179,13 +182,13 @@ mod tests {
         let mut s = Store::new(Bus::new(4));
         put(&mut s, ALICE);
         put(&mut s, &droit("a", "\"debug\""));
-        assert_eq!(identity(&s, 1001, 0).grants.len(), 1);
+        assert_eq!(identity(&s, 1001, 0, true).grants.len(), 1);
         s.apply(Command::Delete(ObjectKey {
             kind: Kind::Personne,
             namespace: "plateforme".parse().unwrap(),
             name: "alice".parse().unwrap(),
         }));
-        let id = identity(&s, 1001, 0);
+        let id = identity(&s, 1001, 0, true);
         assert!(id.grants.is_empty() && id.person.is_none());
     }
 

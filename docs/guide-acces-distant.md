@@ -93,6 +93,16 @@ ruche cle ouvrir < phrase
 ruche --sur dsm01 mfa code
 ```
 
+### Plusieurs machines reliées
+
+La clé et le téléphone déclarés sur une machine valent sur toutes celles du
+[cluster](guide-cluster.md) : le port 30000 s'ouvre sur chacune, sur son réseau local. Ajoutez-la
+seulement à votre poste (`ruche cible add pc ruche1.…`) et ouvrez le port dans son pare-feu. Une clé
+retirée ou un téléphone réinitialisé l'est aussi partout, dès que l'autre machine est joignable.
+
+Une machine témoin, ou en mode sauvegarde, ne peut pas vérifier un nouveau code : à distance, on ne
+fait alors qu'y lire. `ruche node sauver` se lance sur la machine même.
+
 ## 3. Clé perdue ou volée
 
 | Cas | Que faire |

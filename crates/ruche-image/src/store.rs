@@ -5,6 +5,7 @@
 //! <dir>/images/sha256/<hex>.json    image demandée → manifeste, config, couches
 //! <dir>/layers/sha256/<hex>/        couche décompressée (une seule fois)
 //! <dir>/layers/sha256/<hex>.faits.json  ce que la couche contenait avant nettoyage
+//! <dir>/services.json               images des deux dernières versions de chaque service
 //! <dir>/tmp/                        téléchargements en cours, vidé à l'ouverture
 //! ```
 
@@ -13,7 +14,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -210,10 +212,53 @@ pub(crate) struct ImageRecord {
 /// Un seul enregistrement est modifié à la fois : on relit avant d'écrire.
 static RECORDS: Mutex<()> = Mutex::new(());
 
+/// Images des services, dans le dossier du magasin.
+const SERVICES: &str = "services.json";
+/// Versions gardées par service : celle en place et la précédente.
+const VERSIONS: usize = 2;
+
+/// Ce que le nettoyage doit laisser, en plus des images faites sur ce nœud
+/// (aucun registre ne les rendrait).
+#[derive(Debug, Clone, Default)]
+pub struct Keep {
+    /// Images demandées par les services déclarés, par service.
+    pub services: BTreeMap<String, String>,
+    /// Couches montées en ce moment (hexadécimal de leur empreinte).
+    pub layers: BTreeSet<String>,
+    /// Une image servie depuis moins longtemps reste.
+    pub recent: Duration,
+}
+
+/// Ce que le nettoyage a retiré.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Images.
+    pub images: usize,
+    /// Couches.
+    pub layers: usize,
+    /// Place rendue, en octets.
+    pub bytes: u64,
+}
+
+/// Tirage ou construction en cours : rien n'est nettoyé tant qu'il dure.
+pub(crate) struct Busy(Arc<Mutex<usize>>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        *lock(&self.0) -= 1;
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Magasin d'images sur disque.
 #[derive(Debug, Clone)]
 pub struct ImageStore {
     dir: PathBuf,
+    /// Opérations en cours, voir [`Busy`].
+    busy: Arc<Mutex<usize>>,
 }
 
 impl ImageStore {
@@ -232,7 +277,26 @@ impl ImageStore {
                 .create(&p)
                 .map_err(|e| ImageError::io(&p, e))?;
         }
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            busy: Arc::default(),
+        })
+    }
+
+    pub(crate) fn busy(&self) -> Busy {
+        *lock(&self.busy) += 1;
+        Busy(self.busy.clone())
+    }
+
+    /// Note qu'une image vient de servir.
+    pub(crate) fn touch(&self, digest: &str) {
+        // Une image faite ici ou absente n'en a pas besoin ; en échec, elle
+        // sera au pire retéléchargée.
+        if let Some(p) = self.record_path(digest)
+            && let Ok(f) = fs::File::open(p)
+        {
+            let _ = f.set_modified(SystemTime::now());
+        }
     }
 
     pub(crate) fn tmp_dir(&self) -> PathBuf {
@@ -296,6 +360,7 @@ impl ImageStore {
     /// Liste des paquets d'une image en magasin (CycloneDX), faite à la
     /// première demande puis gardée avec elle.
     pub fn ensure_sbom(&self, digest: &str, layers: &RootfsLayers) -> Result<Vec<u8>, ImageError> {
+        let _busy = self.busy();
         let absent = || ImageError::InvalidReference(format!("{digest} absente du magasin"));
         let rec = self.load_record(digest).ok_or_else(absent)?;
         if let Some((sbom::VERSION, d)) = &rec.sbom
@@ -386,66 +451,193 @@ impl ImageStore {
         Some(RootfsLayers { lower_dirs, config })
     }
 
-    /// Supprime les couches, blobs et enregistrements qui ne servent à aucune
-    /// des images `keep` (empreintes demandées). Renvoie le nombre de couches retirées.
-    pub fn gc(&self, keep: &[String]) -> Result<usize, ImageError> {
-        let mut keep_layers = HashSet::new();
-        let mut keep_blobs = HashSet::new();
-        let mut keep_records = HashSet::new();
-        for d in keep {
-            let Some(rec) = self.load_record(d) else {
-                continue;
-            };
-            keep_records.insert(format!("{}.json", digest_hex(d).unwrap_or_default()));
-            keep_blobs.insert(digest_hex(d).unwrap_or_default().to_string());
-            keep_blobs.insert(digest_hex(&rec.manifest).unwrap_or_default().to_string());
-            keep_blobs.insert(digest_hex(&rec.config).unwrap_or_default().to_string());
-            keep_blobs.extend(
-                rec.sbom
-                    .iter()
-                    .filter_map(|(_, d)| digest_hex(d).map(str::to_string)),
-            );
-            // Une couche faite ici garde aussi son archive.
-            keep_blobs.extend(
-                rec.layers
-                    .iter()
-                    .filter_map(|l| digest_hex(l).map(str::to_string)),
-            );
-            keep_layers.extend(
-                rec.layers
-                    .iter()
-                    .filter_map(|l| digest_hex(l).map(str::to_string)),
-            );
+    /// Images des dernières versions de chaque service ; `None` si rien n'a
+    /// jamais été noté.
+    fn versions(&self) -> Result<Option<BTreeMap<String, Vec<String>>>, ImageError> {
+        let path = self.dir.join(SERVICES);
+        match fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map(Some)
+                .map_err(|e| ImageError::io(&path, e.into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ImageError::io(&path, e)),
         }
-        self.sweep("images/sha256", &keep_records)?;
-        self.sweep("blobs/sha256", &keep_blobs)?;
-        let facts: Vec<_> = keep_layers
-            .iter()
-            .map(|h| format!("{h}{FACTS_SUFFIX}"))
-            .collect();
-        keep_layers.extend(facts);
-        self.sweep("layers/sha256", &keep_layers)
     }
 
-    fn sweep(&self, sub: &str, keep: &HashSet<String>) -> Result<usize, ImageError> {
-        let dir = self.dir.join(sub);
-        let mut removed = 0;
-        for e in fs::read_dir(&dir).map_err(|e| ImageError::io(&dir, e))? {
-            let e = e.map_err(|e| ImageError::io(&dir, e))?;
-            if keep.contains(&*e.file_name().to_string_lossy()) {
-                continue;
+    fn save_versions(&self, v: &BTreeMap<String, Vec<String>>) -> Result<(), ImageError> {
+        let path = self.dir.join(SERVICES);
+        let data = serde_json::to_vec(v).map_err(|e| ImageError::io(&path, e.into()))?;
+        self.write_atomic(&path, &data)
+    }
+
+    /// Note l'image avec laquelle un service vient de démarrer : la précédente
+    /// reste en magasin pour un retour en arrière, même sans registre.
+    pub fn started(&self, service: &str, digest: &str) -> Result<(), ImageError> {
+        let _one = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        // Le premier nettoyage crée le fichier, et part de là.
+        let Some(mut all) = self.versions()? else {
+            return Ok(());
+        };
+        let known = all.entry(service.to_owned()).or_default();
+        if known.first().is_some_and(|d| d == digest) {
+            return Ok(());
+        }
+        known.retain(|d| d != digest);
+        known.insert(0, digest.to_owned());
+        known.truncate(VERSIONS);
+        self.save_versions(&all)
+    }
+
+    /// Efface les images qui ne servent plus. `None` si un tirage est en
+    /// cours : à refaire plus tard. Le premier appel n'efface rien, il ne fait
+    /// que noter ce qui sert : le délai de `keep` part de là.
+    ///
+    /// Au moindre doute (enregistrement illisible), rien n'est effacé.
+    pub fn gc(&self, keep: &Keep) -> Result<Option<Swept>, ImageError> {
+        let busy = lock(&self.busy);
+        if *busy > 0 {
+            return Ok(None);
+        }
+        let _one = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        let records = self.records()?;
+        let known = self.versions()?;
+        let first = known.is_none();
+        let mut versions = known.unwrap_or_default();
+        let before = versions.clone();
+        versions.retain(|s, _| keep.services.contains_key(s));
+        for (service, digest) in &keep.services {
+            let v = versions.entry(service.clone()).or_default();
+            if v.is_empty() {
+                v.push(digest.clone());
             }
-            let p = e.path();
-            let r = if p.is_dir() {
-                fs::remove_dir_all(&p)
+        }
+        if first || versions != before {
+            self.save_versions(&versions)?;
+        }
+
+        let used: HashSet<&String> = versions.values().flatten().collect();
+        let used = |d: &String| used.contains(d) || keep.services.values().any(|k| k == d);
+        let mut kept = HashSet::new();
+        let mut dropped = HashSet::new();
+        let mut gone = Vec::new();
+        for (digest, rec) in &records {
+            if first || used(digest) {
+                // Le délai part du jour où l'image cesse de servir.
+                self.touch(digest);
+            }
+            let path = self.record_path(digest).expect("lu d'un nom bien formé");
+            let recent = || age(&path, false).is_none_or(|a| a < keep.recent);
+            if first || used(digest) || rec.local.is_some() || recent() {
+                kept.extend(rec.names(digest));
             } else {
-                fs::remove_file(&p)
+                dropped.extend(rec.names(digest));
+                gone.push(path);
+            }
+        }
+        if first {
+            return Ok(Some(Swept::default()));
+        }
+        kept.extend(keep.layers.iter().cloned());
+
+        let mut out = Swept {
+            images: gone.len(),
+            ..Swept::default()
+        };
+        for p in &gone {
+            fs::remove_file(p).map_err(|e| ImageError::io(p, e))?;
+        }
+        // Écartés d'un renommage : une couche à moitié effacée passerait sinon
+        // pour complète, et l'image suivante aurait des trous.
+        let mut trash = Vec::new();
+        for sub in ["blobs/sha256", "layers/sha256"] {
+            for (name, path) in self.entries(sub)? {
+                let hex = name.strip_suffix(FACTS_SUFFIX).unwrap_or(&name);
+                // Sans image : reste d'un tirage interrompu, peut-être repris.
+                let orphan = || age(&path, true).is_some_and(|a| a >= keep.recent);
+                if kept.contains(hex) || !(dropped.contains(hex) || orphan()) {
+                    continue;
+                }
+                let to = tempfile_in(&self.tmp_dir());
+                fs::rename(&path, &to).map_err(|e| ImageError::io(&path, e))?;
+                out.layers += usize::from(to.is_dir());
+                trash.push(to);
+            }
+        }
+        drop(busy);
+        for p in trash {
+            out.bytes += size(&p);
+            let r = match p.is_dir() {
+                true => fs::remove_dir_all(&p),
+                false => fs::remove_file(&p),
             };
             r.map_err(|e| ImageError::io(&p, e))?;
-            removed += usize::from(!p.to_string_lossy().ends_with(FACTS_SUFFIX));
         }
-        Ok(removed)
+        Ok(Some(out))
     }
+
+    /// Enregistrements par empreinte demandée.
+    fn records(&self) -> Result<Vec<(String, ImageRecord)>, ImageError> {
+        let mut out = Vec::new();
+        for (name, path) in self.entries("images/sha256")? {
+            let digest = format!("sha256:{}", name.trim_end_matches(".json"));
+            let unreadable = |e: std::io::Error| ImageError::io(&path, e);
+            let bytes = fs::read(&path).map_err(unreadable)?;
+            let rec = serde_json::from_slice(&bytes).map_err(|e| unreadable(e.into()))?;
+            if digest_hex(&digest).is_none() {
+                return Err(unreadable(std::io::ErrorKind::InvalidFilename.into()));
+            }
+            out.push((digest, rec));
+        }
+        Ok(out)
+    }
+
+    fn entries(&self, sub: &str) -> Result<Vec<(String, PathBuf)>, ImageError> {
+        let dir = self.dir.join(sub);
+        let fail = |e| ImageError::io(&dir, e);
+        let list = fs::read_dir(&dir).map_err(fail)?;
+        list.map(|e| {
+            let e = e.map_err(fail)?;
+            Ok((e.file_name().to_string_lossy().into_owned(), e.path()))
+        })
+        .collect()
+    }
+}
+
+impl ImageRecord {
+    /// Blobs et couches de l'image, en hexadécimal. Une couche faite ici garde
+    /// aussi son archive, sous le même nom.
+    fn names(&self, digest: &str) -> Vec<String> {
+        let sbom = self.sbom.iter().map(|(_, d)| d.as_str());
+        [digest, &self.manifest, &self.config]
+            .into_iter()
+            .chain(self.layers.iter().map(String::as_str))
+            .chain(sbom)
+            .filter_map(|d| digest_hex(d).map(str::to_owned))
+            .collect()
+    }
+}
+
+/// Temps écoulé depuis la dernière écriture, ou depuis que le fichier est à sa
+/// place (`placed`). `None` s'il est inconnu ou dans le futur.
+fn age(path: &Path, placed: bool) -> Option<Duration> {
+    let m = fs::symlink_metadata(path).ok()?;
+    let at = match placed {
+        true => SystemTime::UNIX_EPOCH + Duration::from_secs(m.ctime().try_into().ok()?),
+        false => m.modified().ok()?,
+    };
+    at.elapsed().ok()
+}
+
+/// Place occupée sur le disque.
+fn size(path: &Path) -> u64 {
+    let Ok(m) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    let inside = match m.is_dir() {
+        true => fs::read_dir(path).into_iter().flatten().flatten(),
+        false => return m.blocks() * 512,
+    };
+    m.blocks() * 512 + inside.map(|e| size(&e.path())).sum::<u64>()
 }
 
 /// Écrit sur le disque tout ce que contient son système de fichiers : un seul

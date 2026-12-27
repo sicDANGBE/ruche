@@ -515,6 +515,7 @@ pub async fn ensure(
     store: &ImageStore,
     puller: &Puller,
 ) -> Result<RootfsLayers, ImageError> {
+    let _busy = store.busy();
     if image.registry == LOCAL {
         return local(image, allowed, store);
     }
@@ -524,6 +525,7 @@ pub async fn ensure(
         return Err(ImageError::LocalForbidden(image.reference.clone()));
     }
     if let Some(r) = store.cached(&image.digest) {
+        store.touch(&image.digest);
         return Ok(r);
     }
     let mut s = puller.session(image);
@@ -640,6 +642,7 @@ pub async fn ensure_facts(
     store: &ImageStore,
     puller: &Puller,
 ) -> Result<Vec<LayerFacts>, ImageError> {
+    let _busy = store.busy();
     let layers = ensure(image, allowed, store, puller).await?;
     let missing =
         |what: &str| ImageError::InvalidReference(format!("{} : {what}", image.reference));

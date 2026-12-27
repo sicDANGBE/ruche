@@ -1,7 +1,9 @@
 //! La description des champs, la validation et la référence disent la même chose.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
+use ruche_config::niveau::{chemins, connue};
 use ruche_config::schema::{
     COMMON, Field, Found, NOTIONS, Need, RESOURCES, Resource, Type, find, from_kube,
 };
@@ -459,4 +461,57 @@ fn row(prefix: &str, f: &Field) -> String {
     }
     let name = format!("`{prefix}{}`", f.name);
     format!("| {name} | {} | {need} | {} |\n", f.ty.label(), cell(&help))
+}
+
+/// Objets du premier niveau : par ligne, le fichier TOML et ce que l'état en
+/// garde, en JSON.
+fn level_1() -> Vec<(String, String)> {
+    let lines = include_str!("niveaux/1.jsonl").lines();
+    lines.map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+/// S'il ne passe plus, un Ruche plus ancien ne lirait plus ce que celui-ci
+/// écrit : donner au champ neuf `#[serde(default, skip_serializing_if = "…")]`.
+/// Ne pas refaire le fichier.
+#[test]
+fn level_1_objects_are_written_the_same() {
+    assert!(level_1().len() >= Kind::ALL.len());
+    for (toml, json) in level_1() {
+        let o: Object = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json} : {e}"));
+        assert_eq!(serde_json::to_string(&o).unwrap(), json);
+        let lu = load(Path::new("t.toml"), &toml).unwrap().object;
+        assert_eq!(serde_json::to_string(&lu).unwrap(), json, "{toml}");
+    }
+}
+
+/// Un champ ou une valeur que le premier niveau n'a pas doit dire son niveau,
+/// dans `NOUVEAUTES` (`niveau.rs`). Un simple texte changé dans [`complete`]
+/// arrive ici aussi : reprendre celui du fichier.
+#[test]
+fn every_later_field_states_its_level() {
+    let lire = |(_, json): (String, String)| chemins(&serde_json::from_str(&json).unwrap());
+    let anciens: BTreeSet<String> = level_1().into_iter().flat_map(lire).collect();
+    for kind in Kind::ALL {
+        for d in complete(kind) {
+            for c in chemins(&read(&d).unwrap()) {
+                assert!(anciens.contains(&c) || connue(&c), "{c} n'a pas de niveau");
+            }
+        }
+    }
+}
+
+/// A écrit `niveaux/1.jsonl` ; sert de modèle pour le prochain niveau.
+#[test]
+#[ignore = "écrit les objets de référence d'un niveau"]
+fn write_the_reference_objects() {
+    let mut texte = String::new();
+    for kind in Kind::ALL {
+        for d in complete(kind) {
+            let json = serde_json::to_string(&read(&d).unwrap()).unwrap();
+            texte += &serde_json::to_string(&(d.to_string(), json)).unwrap();
+            texte.push('\n');
+        }
+    }
+    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/1.jsonl");
+    std::fs::write(f, texte).unwrap();
 }

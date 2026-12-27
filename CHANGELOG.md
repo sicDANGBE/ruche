@@ -31,11 +31,62 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
   le réseau local, et seulement si une clé est déclarée :
   [guide](docs/guide-acces-distant.md).
+- **Un vrai cluster** : chaque machine reliée tient une copie des réglages. Si le maître est perdu,
+  la suivante prend la suite, puis le maître choisi reprend son rôle à son retour. Il faut trois
+  machines pour cela. `ruche node ordre` choisit le maître, `ruche node role` change le rôle d'une
+  machine. [Guide](docs/guide-cluster.md#le-maître-et-ce-qui-se-passe-en-cas-de-panne).
+- `apply`, `delete` et les autres commandes se lancent sur n'importe quelle machine de confiance.
+- **Mode sauvegarde** : une machine qui ne joint plus les autres garde ses services en marche et
+  refuse les changements ; `ruche status` le dit.
+- Si la machine qui fait tourner les services est perdue, `ruche node evict <son nom>` sur le maître
+  du moment les reprend. Ceux qui ont un volume restent à l'arrêt : leurs données sont sur l'autre.
+- `ruche node sauver` refait le cluster à partir d'une seule machine, avec 2 parts de la clé maître.
+- `ruche node plan` montre dans quel ordre mettre à jour les machines. `compatibilite.toml` dit
+  quelles versions vont ensemble, et une nouveauté qu'une machine plus ancienne ne lit pas est
+  refusée au lieu de se perdre.
+- Les copies sont comparées entre elles ; une copie abîmée est refaite toute seule.
+- Ruche efface tout seul les images que plus aucun service n'utilise depuis 7 jours, et
+  l'écrit dans son journal. Rien n'est effacé dans les 7 jours qui suivent la mise à jour.
+  L'image de chaque service déclaré, celle de sa version précédente et les images faites
+  par `ruche harden` restent toujours.
+- `ruche apply` prévient (`W0244`) quand les services se voient promettre plus de mémoire
+  que la machine n'en a. L'envoi passe quand même.
 
-### À savoir
+### Changé
 
-- Une `personne` avec des `cles` mais sans `uid` n'est pas lue par la 0.3.0 : donnez-lui
-  aussi un `uid` tant que vous pourriez revenir à cette version.
+- Un champ inconnu est aussi refusé quand il arrive par l'API ou d'une autre machine.
+- `ruche node` montre l'état de chaque copie, et pourquoi il en manque une.
+- Un namespace qui contient encore des services, des volumes ou d'autres objets ne se
+  supprime plus : Ruche refuse (`R0824`) et liste ce qu'il reste. Avant, ses services
+  continuaient de tourner sans namespace.
+- Les conteneurs n'ont plus droit à `io_uring`, une partie du noyau souvent visée par des
+  attaques, que Docker refuse aussi. Cela vaut pour chaque service à son prochain
+  redémarrage. PostgreSQL 18 n'est touché que si vous avez réglé `io_method = io_uring` :
+  revenez alors à `worker`, sa valeur d'origine.
+
+### Corrigé
+
+- Si un autre programme efface ou modifie les règles de pare-feu de Ruche, elles sont
+  remises en une seconde environ et le journal le signale. Avant, elles restaient absentes
+  jusqu'au redémarrage de Ruche ou au changement suivant.
+- Mettre à jour un service sans volume ne coupe plus de requêtes : l'ancienne instance
+  cesse d'abord de recevoir du trafic, puis s'arrête au moins 6 s plus tard. Avant, elle
+  recevait l'ordre de s'arrêter alors que des requêtes lui arrivaient encore.
+
+### À faire en mettant à jour
+
+- **Machines déjà reliées en 0.3.0** : mettez-les à jour une par une. Celles sans service prennent
+  alors les réglages du maître ; déverrouillez-les ensuite avec **ses** parts. Une machine qui a déjà
+  ses services les garde, sans copie.
+- Une fois les réglages copiés, on ne revient pas à la 0.3.0. Une machine seule le peut, tant
+  qu'elle n'a pas reçu de nouveau projet depuis la mise à jour : la 0.3.0 lui donnerait des adresses
+  et des identifiants déjà pris. Elle ne lit pas non plus une `personne` qui a des `cles` mais pas
+  d'`uid`.
+
+### Limites
+
+- Les services tournent tous sur la machine qui a créé le cluster. Leur choix machine par machine
+  arrive dans la version suivante.
 
 ## [0.3.0] - 2026-12-27
 

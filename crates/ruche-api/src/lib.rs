@@ -29,7 +29,7 @@ pub use inspect::SignalError;
 pub use mfa::{Clock, Mfa, MfaRefusal};
 pub use noeud::{
     Arrivee, Bilan, CarteVue, Exclusion, Inscription, Inscriptions, NoeudError, NoeudVu, Noeuds,
-    SansNoeuds,
+    SansNoeuds, Sauvegarde, Sauvetage,
 };
 pub use rekey::RekeyError;
 pub use server::{ApiContext, Locked, Refusals, Resolver, Sealer, Validator, serve};

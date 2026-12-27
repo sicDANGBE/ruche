@@ -18,6 +18,7 @@ serde_json.workspace = true
 openraft.workspace = true
 redb.workspace = true
 futures.workspace = true
+blake3.workspace = true
 
 [lints]
 workspace = true

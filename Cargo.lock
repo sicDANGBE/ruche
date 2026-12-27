@@ -2626,6 +2626,7 @@ dependencies = [
  "nix",
  "postcard",
  "rcgen",
+ "redb",
  "ruche-api",
  "ruche-audit",
  "ruche-authz",
@@ -2754,6 +2755,7 @@ version = "0.3.0"
 dependencies = [
  "ruche-core",
  "serde",
+ "serde_json",
  "thiserror",
  "toml_edit",
 ]
@@ -2957,6 +2959,7 @@ dependencies = [
 name = "ruche-state"
 version = "0.3.0"
 dependencies = [
+ "blake3",
  "futures",
  "openraft",
  "postcard",

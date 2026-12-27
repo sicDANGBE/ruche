@@ -152,8 +152,8 @@ Remplace l'invitation de la tâche 4, à la demande de romeo le 2026-12-27 (spec
 
 **Interfaces, produit :** `Local::ouvrir(dossier: &Path, depuis: &Store) -> Result<Local, StateError>` (`local.redb`) ; `lire(&self, cle: &str) -> Option<Vec<u8>>` ; `ecrire(&self, cle: &str, valeur: &[u8]) -> io::Result<()>` ; `epoque_suivante(&self, v: &VolumeKey) -> io::Result<u64>`.
 
-- [ ] **Étape 1 : tests qui échouent** — `first_open_copies_alloc_and_fences` (depuis `node/1/alloc` et `Store::fence`) ; `second_open_does_not_copy_again` ; `epoch_never_goes_back` ; `write_survives_power_cut` (réouverture sans fermeture) ; VM : `upgrade_keeps_running_instances` avec `RUCHE_J1` = v0.2.0 (mêmes identifiants, mêmes adresses).
-- [ ] **Étapes 2 à 4 :** `Alloc`, `StateFencer` et les ports des portes `tls` passent par `Local`. Tests verts. Commit `keep node allocations and fences in a local store`.
+- [x] **Étape 1 : tests qui échouent** — `first_open_copies_alloc_and_fences` (depuis `node/1/alloc` et `Store::fence`) ; `second_open_does_not_copy_again` ; `epoch_never_goes_back` ; `write_survives_power_cut` (réouverture sans fermeture) ; VM : `upgrade_keeps_running_instances` avec `RUCHE_J1` = v0.2.0 (mêmes identifiants, mêmes adresses).
+- [x] **Étapes 2 à 4 :** `Alloc`, `StateFencer` et les ports des portes `tls` passent par `Local`. Tests verts. Commit `keep node allocations and fences in a local store`.
 
 ### Tâche 7 : copier et voter
 
@@ -163,9 +163,9 @@ Remplace l'invitation de la tâche 4, à la demande de romeo le 2026-12-27 (spec
 - Produit : `trait Pairs: Clone + Send + Sync { fn appeler(&self, id: u64, r: RaftAppel) -> BoxFuture<Result<RaftReponse, PairError>>; }` ; `enum RaftAppel { Ajout, Vote, PreVote, Transfert, Instantane }` avec leurs contenus ; `StateNode::open(dir, id, Options, pairs)` ; `StateNode::recevoir(&self, de: &Machine, RaftAppel) -> RaftReponse` ; `StateNode::membres(&self, votants: BTreeSet<u64>, copies: BTreeSet<u64>)`.
 - `Options` gagne `forme: Forme`, `enum Forme { Seule, Cluster { temoin: bool } }`. `Seule` garde 250/300/600 ms ; `Cluster` met 1 000/15 000/16 000 ms, `enable_pre_vote = Some(true)`, et `enable_elect` et `enable_leader_restore` à faux pour un témoin.
 
-- [ ] **Étape 1 : tests qui échouent**, réseau en mémoire, délais divisés par 5 — les cinq cas de l'essai : `second_takes_over`, `returning_master_catches_up`, `isolated_master_loses_its_pending_write`, `no_election_while_witness_sees_master`, `quick_restart_keeps_master` ; plus `two_machines_do_not_vote` (la seconde éteinte, la première écrit encore), `third_machine_makes_three_voters`, `large_state_goes_by_snapshot` (20 Mio, par `Lien::flux`), `single_machine_starts_as_before` (chef en moins d'1 s).
-- [ ] **Étapes 2 et 3 :** retirer `NoNetwork`. `open` n'attend d'être chef que pour `Seule`. L'instantané passe par un flux, pas par un appel.
-- [ ] **Étape 4 :** passer de `Seule` à `Cluster` sans perdre le journal : rouvrir le même fichier avec d'autres réglages. Tests verts. Commit `replicate state between machines`.
+- [x] **Étape 1 : tests qui échouent**, réseau en mémoire, délais divisés par 5 — les cinq cas de l'essai : `second_takes_over`, `returning_master_catches_up`, `isolated_master_loses_its_pending_write`, `no_election_while_witness_sees_master`, `quick_restart_keeps_master` ; plus `two_machines_do_not_vote` (la seconde éteinte, la première écrit encore), `third_machine_makes_three_voters`, `large_state_goes_by_snapshot` (20 Mio, par `Lien::flux`), `single_machine_starts_as_before` (chef en moins d'1 s).
+- [x] **Étapes 2 et 3 :** retirer `NoNetwork`. `open` n'attend d'être chef que pour `Seule`. L'instantané passe par un flux, pas par un appel.
+- [x] **Étape 4 :** passer de `Seule` à `Cluster` sans perdre le journal : rouvrir le même fichier avec d'autres réglages. Tests verts. Commit `replicate state between machines`.
 
 ### Tâche 8 : n'appliquer que des ordres signés
 
@@ -175,9 +175,9 @@ Remplace l'invitation de la tâche 4, à la demande de romeo le 2026-12-27 (spec
 
 Règle d'application, la même partout : sans blob `cluster/registre`, une commande nue s'applique ; avec, seule une `Signee` d'une machine de confiance du registre, avec `suite` plus grande que la dernière de cette machine (blob `cluster/suite/<id>`), s'applique.
 
-- [ ] **Étape 1 : tests qui échouent** — `unsigned_refused_once_clustered` ; `witness_signature_refused` ; `replay_refused` ; `altered_body_refused` ; `other_cluster_refused` ; `evicted_machine_refused` ; `every_machine_refuses_the_same` (même révision et même contenu sur trois copies) ; `witness_leader_cannot_change_members` et `snapshot_from_witness_refused` (dans `recevoir`) ; `old_log_still_opens`.
-- [ ] **Étapes 2 et 3 :** `recevoir` écarte d'un chef témoin tout lot qui contient une entrée de membres ou une commande nue, et tout instantané. Le témoin garde 10 000 entrées de journal (`max_in_snapshot_log_to_keep`) pour pouvoir transmettre sans instantané.
-- [ ] **Étape 4 :** tests verts. Commit `apply only commands signed by a trusted machine`.
+- [x] **Étape 1 : tests qui échouent** — `unsigned_refused_once_clustered` ; `witness_signature_refused` ; `replay_refused` ; `altered_body_refused` ; `other_cluster_refused` ; `evicted_machine_refused` ; `every_machine_refuses_the_same` (même révision et même contenu sur trois copies) ; `witness_leader_cannot_change_members` et `snapshot_from_witness_refused` (dans `recevoir`) ; `old_log_still_opens`.
+- [x] **Étapes 2 et 3 :** `recevoir` écarte d'un chef témoin tout lot qui contient une entrée de membres ou une commande nue, et tout instantané. Le témoin garde 10 000 entrées de journal (`max_in_snapshot_log_to_keep`) pour pouvoir transmettre sans instantané.
+- [x] **Étape 4 :** tests verts. Commit `apply only commands signed by a trusted machine`.
 
 ### Tâche 9 : maître choisi, reprise, retour
 
@@ -185,8 +185,8 @@ Règle d'application, la même partout : sans blob `cluster/registre`, une comma
 
 **Interfaces, produit :** `fn decider(v: &Vue) -> Option<Geste>`, pure, avec `Vue { moi, chef, chef_depuis, ordre, presents_depuis, a_jour, sans_chef_depuis, role }` et `enum Geste { Ceder(u64), Relayer }` ; `PUT /v1/noeuds/ordre` ; CLI `ruche node ordre <nom>…` et `ruche node role <nom> confiance|temoin`.
 
-- [ ] **Étape 1 : tests qui échouent** — table de `decider` : dsm01 revenu depuis 4 min 59 → rien, 5 min et à jour → `Ceder(dsm01)`, 5 min mais en retard → rien ; témoin chef avec une machine de confiance à jour → `Ceder` aussitôt ; témoin sans chef depuis 60 s et une autre machine joignable → `Relayer`, aucune joignable → rien. Puis `new_order_moves_master_at_once` ; `witness_first_in_order_refused` (`R1506`) ; `last_trusted_machine_cannot_become_witness` ; 3M : `master_killed_second_leads_within_45_s`, `master_returns_after_5_minutes` (délai réduit par `RUCHE_TEST_RETOUR`), `witness_alone_up_to_date_hands_over`.
-- [ ] **Étapes 2 à 4 :** une boucle d'1 s lit les métriques et applique le geste. Tests verts. Commit `follow the chosen master order`.
+- [x] **Étape 1 : tests qui échouent** — table de `decider` : dsm01 revenu depuis 4 min 59 → rien, 5 min et à jour → `Ceder(dsm01)`, 5 min mais en retard → rien ; témoin chef avec une machine de confiance à jour → `Ceder` aussitôt ; témoin sans chef depuis 60 s et une autre machine joignable → `Relayer`, aucune joignable → rien. Puis `new_order_moves_master_at_once` ; `witness_first_in_order_refused` (`R1506`) ; `last_trusted_machine_cannot_become_witness` ; 3M : `master_killed_second_leads_within_45_s`, `master_returns_after_5_minutes` (délai réduit par `RUCHE_TEST_RETOUR`), `witness_alone_up_to_date_hands_over`.
+- [x] **Étapes 2 à 4 :** une boucle d'1 s lit les métriques et applique le geste. Tests verts. Commit `follow the chosen master order`.
 
 ### Tâche 10 : écrire de partout, et le mode sauvegarde
 
@@ -194,8 +194,8 @@ Règle d'application, la même partout : sans blob `cluster/registre`, une comma
 
 **Interfaces, produit :** `StateNode::write` transmet au chef par le lien, attend que la réponse soit appliquée ici, réessaie 2 s après une élection ; `StateError::{SansMajorite, ResultatInconnu, Temoin}` ; `enum Etat { Normal, Sauvegarde { depuis: Duration, absents: Vec<Name> } }` publié en `watch`.
 
-- [ ] **Étape 1 : tests qui échouent** — `write_from_second_is_readable_there` ; `write_during_election_succeeds` ; `isolated_write_refused_within_5_s` (`R1510`, 503) ; `cut_after_send_says_unknown` (`R1511`, puis la même commande relancée ne crée rien en double) ; `witness_refuses_apply` (`R1512`, cite dsm01) ; `backup_mode_allows_logs_status_unlock_restart` ; `local_stop_is_sent_on_return` ; rendu « en sauvegarde depuis 12 min : ne joint ni pc ni ionos » ; 3M : chaque ligne du tableau §4.6 de la spec, avec un service qui répond sans interruption sur les machines restées allumées.
-- [ ] **Étapes 2 à 4 :** un chef est en sauvegarde quand `last_quorum_acked` date de plus de 30 s ; une autre machine, quand elle ne joint personne depuis 45 s. `stop` et `start` isolés vont dans `Local`. Tests verts. Commit `add forwarded writes and backup mode`.
+- [x] **Étape 1 : tests qui échouent** — `write_from_second_is_readable_there` ; `write_during_election_succeeds` ; `isolated_write_refused_within_5_s` (`R1510`, 503) ; `cut_after_send_says_unknown` (`R1511`, puis la même commande relancée ne crée rien en double) ; `witness_refuses_apply` (`R1512`, cite dsm01) ; `backup_mode_allows_logs_status_unlock_restart` ; `local_stop_is_sent_on_return` ; rendu « en sauvegarde depuis 12 min : ne joint ni pc ni ionos » ; 3M : chaque ligne du tableau §4.6 de la spec, avec un service qui répond sans interruption sur les machines restées allumées.
+- [x] **Étapes 2 à 4 :** un chef est en sauvegarde quand `last_quorum_acked` date de plus de 30 s ; une autre machine, quand elle ne joint personne depuis 45 s. `stop` et `start` isolés vont dans `Local`. Tests verts. Commit `add forwarded writes and backup mode`.
 
 ### Tâche 11 : audit de chaque machine, et repartir seul
 
@@ -203,9 +203,15 @@ Règle d'application, la même partout : sans blob `cluster/registre`, une comma
 
 **Interfaces, produit :** blob `cluster/audit/<id>` = (numéro, hachage) ; `ruche audit verify [--node <nom>]` ; `ruche node sauver`.
 
-- [ ] **Étape 1 : tests qui échouent** — `each_machine_keeps_its_chain` ; `rewritten_witness_audit_is_detected` ; `tracing_refused_without_majority` ; `old_audit_still_verifies` ; `rescue_needs_two_shares` ; `rescue_shows_age_and_asks_to_type_the_name` ; `rescue_keeps_all_objects` ; `returning_machine_sees_higher_generation_and_steps_aside` ; `rescue_refused_while_majority_exists` (`R1513`).
-- [ ] **Étapes 2 et 3 :** `node sauver` écrit un `raft.redb` neuf à partir du contenu courant, avec un seul votant et `generation + 1` ; l'acte est signé par une clé Ed25519 dérivée de la clé maître (`ruche_secrets::derive_key`, étiquette `cluster/sauver`), dont la clé publique est au registre. Il n'est pas demandé à openraft de forcer une majorité.
-- [ ] **Étape 4 :** guide, partie « maître et pannes ». Commit `audit per machine and rescue a lost cluster`. **Pull request de l'étape 2.**
+- [x] **Étape 1 : tests qui échouent** — `each_machine_keeps_its_chain` ; `rewritten_witness_audit_is_detected` ; `tracing_refused_without_majority` ; `old_audit_still_verifies` ; `rescue_needs_two_shares` ; `rescue_shows_age_and_asks_to_type_the_name` ; `rescue_keeps_all_objects` ; `returning_machine_sees_higher_generation_and_steps_aside` ; `rescue_refused_while_majority_exists` (`R1513`).
+- [x] **Étapes 2 et 3 :** `node sauver` écrit un `raft.redb` neuf à partir du contenu courant, avec un seul votant et `generation + 1` ; l'acte est signé par une clé Ed25519 dérivée de la clé maître (`ruche_secrets::derive_key`, étiquette `cluster/sauver`), dont la clé publique est au registre. Il n'est pas demandé à openraft de forcer une majorité.
+- [x] **Étape 4 :** guide, partie « maître et pannes ». Commit `audit per machine and rescue a lost cluster`. **Pull request de l'étape 2.**
+
+**Écarts de l'étape 2, à la livraison.** `ruche audit verify --node <nom>` passe à la tâche 15 : il
+faut lire le journal de l'autre machine. `node sauver` retire les autres machines du registre au
+lieu de leur faire suivre un acte signé : leur clé n'ouvre plus rien, donc rien de leur part ne peut
+défaire le sauvetage ; en échange, une machine retrouvée est à inscrire à nouveau. Les codes sont
+R1520 à R1525. Essai avec des services qui tournent pendant les pannes : tâche 18.
 
 ---
 

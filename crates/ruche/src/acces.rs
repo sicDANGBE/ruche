@@ -400,6 +400,8 @@ pub async fn ecouter(
     let mut connues: Vec<Carte> = vec![];
     loop {
         let declarees = cles(&ctx.state.read());
+        // Clé retirée, peut-être depuis une autre machine du cluster.
+        ctx.acces.garder(&declarees);
         if let Some(p) = &port {
             couper(&p.ouvertes, &declarees);
         }

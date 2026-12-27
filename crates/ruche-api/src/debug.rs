@@ -410,8 +410,8 @@ async fn request_key(
     let svc = service(ctx, ns, name)?;
     let instance = pick(ctx, &svc, body["instance"].as_str())?;
     traceable(&svc, &instance)?;
-    let oublis = ctx.acces.oublis();
-    ctx.mfa
+    let telephone = ctx
+        .mfa
         .verify(person, body["code"].as_str().unwrap_or(""))
         .await
         .map_err(|e| Refusal {
@@ -420,7 +420,7 @@ async fn request_key(
         })?;
     // À distance, ouvrir la session demanderait sinon un second code.
     if let Some(d) = &id.distance {
-        ctx.acces.ouvrir(person, &d.cle, oublis);
+        ctx.acces.ouvrir(person, &d.cle, telephone);
     }
     let failed = |e: String| refuse(StatusCode::SERVICE_UNAVAILABLE, "R1020", e, None);
     let (text, claims) = ctx

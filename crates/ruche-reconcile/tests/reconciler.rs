@@ -6,7 +6,8 @@ use std::time::Duration;
 use ruche_config::{EnvValue, ImageRef, Probe, ProbeTiming, Resources, ServiceSpec, VolumeSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_reconcile::{
-    Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, SecretError, Secrets, service_prefix,
+    DRAIN_PAUSE, Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, SecretError, Secrets,
+    service_prefix,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -303,14 +304,66 @@ async fn stateless_rollout_overlaps() {
         vec![old.clone()],
         "l'ancienne sert toujours"
     );
+    // La nouvelle est prête : l'ancienne quitte le proxy et le DNS, mais finit
+    // de répondre à ceux qui ont encore son adresse.
+    f.log();
     r.tick(&v2, s(3)).await;
-    let log = f.log();
-    assert!(
-        log.iter().any(|l| *l == format!("stop {old} grace=30")),
-        "{log:?}"
-    );
-    assert_eq!(f.running().len(), 1);
-    assert_ne!(f.running()[0], old);
+    let ready = eps.borrow()["equipe/web"].clone();
+    assert_eq!(ready.len(), 1);
+    assert_ne!(ready[0], old, "seule la nouvelle est annoncée");
+    assert_eq!(f.log(), Vec::<String>::new(), "l'ancienne tourne encore");
+    // Le retrait n'est visible qu'après ce passage : l'attente part du suivant.
+    r.tick(&v2, s(60)).await;
+    assert_eq!(f.log(), Vec::<String>::new());
+    r.tick(&v2, s(60) + DRAIN_PAUSE - Duration::from_millis(1))
+        .await;
+    assert_eq!(f.log(), Vec::<String>::new());
+    r.tick(&v2, s(60) + DRAIN_PAUSE).await;
+    assert_eq!(f.log(), [format!("stop {old} grace=30")]);
+    assert_eq!(f.running(), ready);
+}
+
+/// La nouvelle instance meurt pendant que l'ancienne attend son arrêt :
+/// l'ancienne reprend le service au lieu de le laisser vide.
+#[tokio::test]
+async fn retiring_instance_serves_again_if_the_new_one_dies() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let eps = r.endpoints();
+    r.tick(&[svc("web", "a")], s(0)).await;
+    r.tick(&[svc("web", "a")], s(1)).await;
+    let old = f.running();
+    let v2 = [svc("web", "b")];
+    r.tick(&v2, s(2)).await;
+    r.tick(&v2, s(3)).await;
+    let new_id = eps.borrow()["equipe/web"][0].clone();
+    assert_ne!(new_id, old[0]);
+    f.crash(&new_id);
+    r.tick(&v2, s(4)).await;
+    assert_eq!(eps.borrow()["equipe/web"], old);
+    // Une autre nouvelle arrive : l'attente repart de zéro.
+    let mut t = 5;
+    while f.running() == old {
+        r.tick(&v2, s(t)).await;
+        t += 1;
+    }
+    r.tick(&v2, s(t + 100)).await;
+    assert!(f.running().contains(&old[0]), "retirée, pas encore arrêtée");
+    assert_ne!(eps.borrow()["equipe/web"], old);
+}
+
+/// Un service supprimé ou arrêté n'a plus rien à servir : pas d'attente.
+#[tokio::test]
+async fn removed_service_does_not_wait_for_retirement() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    r.tick(&[svc("web", "a")], s(0)).await;
+    r.tick(&[svc("web", "a")], s(1)).await;
+    r.tick(&[svc("web", "b")], s(2)).await;
+    r.tick(&[svc("web", "b")], s(3)).await;
+    assert_eq!(f.running().len(), 2);
+    r.tick(&[], s(4)).await;
+    assert_eq!(f.running(), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -660,7 +713,7 @@ async fn restart_overlaps_stateless_and_stops_stateful_first() {
         r.restart(&ns, &name);
         r.tick(&specs, s(2)).await;
         assert_eq!(f.running().contains(&old[0]), overlap, "{:?}", f.running());
-        for t in 3..8 {
+        for t in 3..12 {
             r.tick(&specs, s(t)).await;
             assert!(f.running().len() <= if overlap { 2 } else { 1 });
         }

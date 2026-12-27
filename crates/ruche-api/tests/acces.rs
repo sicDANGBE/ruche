@@ -163,4 +163,22 @@ async fn a_key_withdrawn_then_restored_needs_a_new_code() {
     assert_eq!(apply(&local, "a", ALICE).await.0, 200);
     assert_eq!(apply(&local, "a", &avec).await.0, 200);
     assert_eq!(apply(&c, "s", &svc).await.0, 401);
+
+    // Clé retirée, puis téléphone réinitialisé, depuis une autre machine :
+    // rien ne passe par cette API, seul l'état change.
+    env.clock.store(NOW + 60, SeqCst);
+    assert_eq!(donner(&c, &code_of(&secret, NOW + 60)).await.0, 200);
+    env.acces.garder(&[cle].into());
+    assert_eq!(apply(&c, "s", &svc).await.0, 200);
+    env.acces.garder(&[].into());
+    assert_eq!(apply(&c, "s", &svc).await.0, 401);
+    env.clock.store(NOW + 90, SeqCst);
+    assert_eq!(donner(&c, &code_of(&secret, NOW + 90)).await.0, 200);
+    assert_eq!(apply(&c, "s", &svc).await.0, 200);
+    let vide = ruche_state::Command::PutBlob {
+        key: "mfa/alice".into(),
+        value: serde_json::to_vec(&ruche_debug::mfa::MfaState::default()).unwrap(),
+    };
+    env.state.write(vide).await.unwrap();
+    assert_eq!(apply(&c, "s", &svc).await.0, 401);
 }

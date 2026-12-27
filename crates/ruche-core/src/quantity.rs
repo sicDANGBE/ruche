@@ -85,3 +85,29 @@ impl FromStr for Memory {
         Ok(Memory(bytes))
     }
 }
+
+/// Une taille pour l'affichage : `1,5 Gio`, à une décimale.
+pub fn human(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 3] = [("Gio", 1 << 30), ("Mio", 1 << 20), ("Kio", 1 << 10)];
+    let (unit, n) = UNITS
+        .into_iter()
+        .find(|(_, n)| bytes >= *n)
+        .unwrap_or(("Kio", 1 << 10));
+    let tenths = bytes / (n / 10).max(1);
+    match tenths % 10 {
+        0 => format!("{} {unit}", tenths / 10),
+        d => format!("{},{d} {unit}", tenths / 10),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_are_shown_with_one_decimal() {
+        assert_eq!(human(1536), "1,5 Kio");
+        assert_eq!(human(0), "0 Kio");
+        assert_eq!(human(4 << 30), "4 Gio");
+    }
+}

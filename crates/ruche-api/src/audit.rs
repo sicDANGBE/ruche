@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use hyper::{Response, StatusCode};
@@ -12,7 +12,7 @@ use ruche_audit::{
 };
 use ruche_authz::{Identity, is_admin};
 use ruche_core::NamespacePath;
-use ruche_state::{Command, StateNode};
+use ruche_state::{Local, StateNode};
 use serde_json::json;
 use tokio::sync::Mutex;
 
@@ -20,6 +20,10 @@ use crate::server::{ApiContext, Body, coded, error, json_body};
 
 /// Entrée écrite au démarrage quand le journal précédent est altéré.
 const BROKEN: &str = "audit-rompu";
+/// Dernier point de contrôle, dans l'état local.
+const TETE: &str = "audit";
+/// Attente du cluster pour une action qui peut se passer de lui.
+const CLUSTER: Duration = Duration::from_secs(1);
 /// Entrées renvoyées au plus par une consultation.
 const LIST_MAX: usize = 1000;
 
@@ -92,7 +96,9 @@ pub trait Trail: Send + Sync {
     /// l'état toutes les 100 entrées. Renvoie le numéro de l'entrée.
     fn record(&self, e: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>>;
     /// Action sensible : ne rend la main qu'une fois l'entrée sur le disque
-    /// **et** son hachage validé dans l'état.
+    /// **et** son hachage validé dans l'état. Dans un cluster injoignable, seul
+    /// un traçage est refusé : le reste est inscrit ici, puis dans l'état au
+    /// retour des autres machines.
     fn commit(&self, e: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>>;
     /// Où vivent les traces de `ns`.
     fn kept(&self, _ns: &NamespacePath) -> Kept {
@@ -107,6 +113,9 @@ pub trait Trail: Send + Sync {
 pub struct FileTrail {
     path: PathBuf,
     state: Arc<StateNode>,
+    local: Arc<Local>,
+    /// Dernier numéro inscrit dans l'état du cluster ; `None` après un échec.
+    inscrit: std::sync::Mutex<Option<u64>>,
     log: Mutex<AuditLog>,
     /// Taille et dernière entrée confirmées, lisibles sans attendre une écriture.
     end: std::sync::Mutex<(u64, Option<Checkpoint>)>,
@@ -118,17 +127,35 @@ impl std::fmt::Debug for FileTrail {
     }
 }
 
-fn head(state: &StateNode) -> Option<Checkpoint> {
-    let (seq, hash) = state.read().audit_head()?;
-    Some(Checkpoint { seq, hash })
+/// Le point de contrôle le plus avancé ; à égalité, celui de l'état, que cette
+/// machine ne peut pas réécrire seule.
+fn head(state: &StateNode, local: &Local) -> Result<Option<Checkpoint>, String> {
+    let ici = local.lire(TETE).map_err(|e| e.to_string())?;
+    let ici = ici.and_then(|b| {
+        let (seq, hash) = b.split_first_chunk::<8>()?;
+        Some((u64::from_be_bytes(*seq), hash.try_into().ok()?))
+    });
+    let etat = state.tete_audit();
+    let tete = [ici, etat].into_iter().flatten().max_by_key(|t| t.0);
+    Ok(tete.map(|(seq, hash)| Checkpoint { seq, hash }))
+}
+
+/// Un traçage lit les données d'un service : jamais sans que le cluster en
+/// garde la preuve.
+fn sensible(action: &str) -> bool {
+    action.starts_with("trace-") || action == "debug-cle"
 }
 
 impl FileTrail {
     /// Ouvre le journal. S'il est altéré ou tronqué, il est mis de côté et un
     /// nouveau commence par une entrée qui le dit : Ruche démarre, mais la
     /// rupture ne s'efface plus.
-    pub async fn open(path: &Path, state: Arc<StateNode>) -> Result<Arc<Self>, String> {
-        let (log, broken) = match AuditLog::open_checked(path, head(&state)) {
+    pub async fn open(
+        path: &Path,
+        state: Arc<StateNode>,
+        local: Arc<Local>,
+    ) -> Result<Arc<Self>, String> {
+        let (log, broken) = match AuditLog::open_checked(path, head(&state, &local)?) {
             Ok(l) => (l, None),
             Err(e @ AuditError::Io { .. }) => return Err(e.to_string()),
             // Un périphérique (tests) n'a rien à mettre de côté.
@@ -148,6 +175,8 @@ impl FileTrail {
         let trail = Arc::new(FileTrail {
             path: path.to_owned(),
             state,
+            local,
+            inscrit: std::sync::Mutex::new(Some(0)),
             end: std::sync::Mutex::new((log.len(), log.last())),
             log: Mutex::new(log),
         });
@@ -174,9 +203,47 @@ impl FileTrail {
     /// qu'une fin de journal effacée entre-temps se voie au démarrage.
     pub async fn checkpoint(&self) {
         let log = self.log.lock().await;
-        if let Some(Checkpoint { seq, hash }) = log.last() {
-            let _ = self.state.write(Command::AuditHead { seq, hash }).await;
+        if let Some(c) = log.last() {
+            let _ = self.inscrire(c, true).await;
         }
+    }
+
+    /// Dans un cluster, inscrit ce qui ne l'est pas encore.
+    pub async fn rattraper(&self) {
+        let log = self.log.lock().await;
+        let Some(c) = log.last() else { return };
+        if self.state.en_cluster() && self.inscrit() != Some(c.seq) {
+            let _ = self.inscrire(c, true).await;
+        }
+    }
+
+    fn inscrit(&self) -> Option<u64> {
+        *self.inscrit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `ferme` : attendre l'accord du cluster, quitte à échouer.
+    async fn inscrire(&self, c: Checkpoint, ferme: bool) -> Result<(), TrailError> {
+        let ici = [&c.seq.to_be_bytes()[..], &c.hash].concat();
+        self.local
+            .ecrire(TETE, &ici)
+            .map_err(|e| TrailError::Write(e.to_string()))?;
+        let etat = self.state.inscrire_audit(c.seq, c.hash);
+        let r = if ferme || !self.state.en_cluster() {
+            etat.await.map_err(|e| TrailError::State(e.to_string()))
+        } else if self.inscrit().is_none() {
+            // Le cluster n'a pas répondu la dernière fois : `rattraper` s'en charge.
+            return Ok(());
+        } else {
+            match tokio::time::timeout(CLUSTER, etat).await {
+                Ok(Ok(())) => Ok(()),
+                _ => {
+                    *self.inscrit.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return Ok(());
+                }
+            }
+        };
+        *self.inscrit.lock().unwrap_or_else(|e| e.into_inner()) = r.is_ok().then_some(c.seq);
+        r
     }
 
     async fn write(
@@ -186,20 +253,19 @@ impl FileTrail {
     ) -> Result<(u64, String), TrailError> {
         // Verrou gardé jusqu'à l'état : les points de contrôle y arrivent dans l'ordre.
         let mut log = self.log.lock().await;
+        let ferme = sensible(&e.action);
         let out = log
             .append(e)
             .map_err(|e| TrailError::Write(e.to_string()))?;
         *self.end.lock().unwrap_or_else(|e| e.into_inner()) = (log.len(), log.last());
         if always_checkpoint || out.checkpoint.is_some() {
-            let r = self
-                .state
-                .write(Command::AuditHead {
-                    seq: out.seq,
-                    hash: out.hash,
-                })
-                .await;
+            let c = Checkpoint {
+                seq: out.seq,
+                hash: out.hash,
+            };
+            let r = self.inscrire(c, ferme && always_checkpoint).await;
             if always_checkpoint {
-                r.map_err(|e| TrailError::State(e.to_string()))?;
+                r?;
             }
         }
         Ok((out.seq, out.line))
