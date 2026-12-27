@@ -28,7 +28,8 @@ trace = "autorise"
 tmpfs = [{{ path = "/c", size = "1Mi" }}]
 image = {{ ref = "{IMAGE}", exceptions = ["P1:/d"] }}
 resources = {{ cpu = "1", memory = "2Gi" }}
-probe = {{ {p}, interval = "1s", timeout = "1s", failures = 1, start_period = "1s" }}
+probe = {{ {p}, interval = "1s", timeout = "1s", failures = 1, start_period = "1s", relance_apres = "1s" }}
+demarrage = {{ {p}, timeout = "1s", max = "1s" }}
 secrets = {{ x = "/run/secrets/x" }}
 load = {{ command = ["/e"] }}
 env_de = ["y"]
@@ -322,6 +323,7 @@ fn kubernetes_words_lead_somewhere() {
     assert_eq!(from_kube("ingress"), Some("porte"));
     assert_eq!(from_kube("ConfigMap"), Some("config"));
     assert_eq!(from_kube("livenessProbe"), Some("service.probe"));
+    assert_eq!(from_kube("startupProbe"), Some("service.demarrage"));
     assert_eq!(from_kube("autre"), None);
 }
 

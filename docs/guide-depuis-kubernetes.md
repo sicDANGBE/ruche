@@ -18,7 +18,7 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 | `emptyDir` | `tmpfs`, en mémoire ; pour un gros cache, un volume |
 | `command`, `args` | `command`, `args`, avec le même sens |
 | `resources.limits` | `[resources]`. Pas de `requests`. |
-| `livenessProbe`, `readinessProbe`, `startupProbe` | une seule `[probe]`, `http`, `tcp` ou `exec`, avec `start_period` pour le démarrage |
+| `livenessProbe`, `readinessProbe`, `startupProbe` | `[probe]`, `http`, `tcp` ou `exec`, et `[demarrage]` si démarrer se vérifie autrement ; voir [Les sondes](#les-sondes) |
 | `securityContext`, `runAsUser` | l'image : `ruche harden --user <uid>` |
 | Role, RoleBinding | `personne` et `droit` |
 | `kubectl api-resources`, `kubectl explain` | `ruche explain`, qui comprend aussi les noms de Kubernetes : `ruche explain pod` |
@@ -29,6 +29,25 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 Noms : entre services d'un même projet, `postgres` suffit, comme avant. Remplacez
 `postgres.base.svc.cluster.local` par `postgres`. Les projets ne se voient pas
 entre eux : mettez une application et sa base dans le même.
+
+## Les sondes
+
+`[probe]` tient lieu de `readinessProbe` et de `livenessProbe` à la fois :
+
+- Après `failures` échecs, l'instance ne reçoit plus de visiteurs, mais n'est pas relancée.
+  Dès qu'elle répond, ils reviennent.
+- Toujours en échec après `relance_apres`, 5 minutes si rien n'est écrit, elle est relancée.
+
+Dans Kubernetes, une `livenessProbe` qui interroge aussi la base relance toutes les
+applications dès que la base s'arrête. Ici, une base coupée deux minutes ne relance rien.
+
+`[demarrage]` est la `startupProbe`, essayée chaque seconde pendant `max` au plus :
+
+```toml
+[demarrage]
+exec = ["/app/migrations-faites"]
+max = "10m"
+```
 
 ## Ce que Ruche ne sait pas reprendre
 
