@@ -24,8 +24,8 @@ jobs:
           components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl
       # Un dépôt tiers de l'image du runner peut refuser la mise à jour (403),
-      # sans effet sur musl-tools qui vient des dépôts Ubuntu.
-      - run: (sudo apt-get update || true) && sudo apt-get install -y musl-tools
+      # sans effet sur musl-tools et restic, qui viennent des dépôts Ubuntu.
+      - run: (sudo apt-get update || true) && sudo apt-get install -y musl-tools restic
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Ruche tourne en root : l'extraction d'images pose des whiteouts

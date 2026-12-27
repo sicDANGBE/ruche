@@ -34,6 +34,7 @@ ruche-journal = { path = "crates/ruche-journal" }
 ruche-api = { path = "crates/ruche-api" }
 ruche-cli = { path = "crates/ruche-cli" }
 ruche-lien = { path = "crates/ruche-lien" }
+ruche-coffre = { path = "crates/ruche-coffre" }
 clap = { version = "4.6", features = ["derive", "env"] }
 # `unstable-dynamic` : propose les noms du démon ; sans garantie de stabilité,
 # donc version épinglée.
@@ -84,6 +85,12 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem",
 instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
 ring = { version = "0.17", default-features = false }
 rustls-native-certs = "0.8"
+# Chiffrement des dépôts de sauvegarde, fixé par le format restic.
+aes = { version = "0.9", features = ["zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
+poly1305 = { version = "0.9", features = ["zeroize"] }
+scrypt = { version = "0.12", default-features = false }
+zstd = { version = "0.14", default-features = false }
 
 [profile.release]
 lto = true

@@ -1,0 +1,154 @@
+//! ruche-coffre : écrit et relit des dépôts de sauvegarde au format restic,
+//! version 2. Le programme `restic` lit ce que ce crate écrit, et l'inverse.
+//!
+//! Tout est chiffré avant d'atteindre le support, qui ne voit que des tailles
+//! et des dates. Le format est décrit par restic dans son document « Design ».
+//! Ce crate ne sait rien de Ruche.
+#![forbid(unsafe_code)]
+
+mod chiffre;
+mod depot;
+mod fichier;
+mod index;
+mod paquet;
+mod polynome;
+mod support;
+mod texte;
+mod verrou;
+
+use std::fmt;
+use std::io;
+
+use serde::{Deserialize, Serialize};
+
+pub use depot::Depot;
+pub use support::{Dossier, Support};
+
+/// Taille du plus gros morceau accepté : 128 Mio.
+pub const MAX_MORCEAU: usize = 128 << 20;
+
+/// Erreur d'un dépôt de sauvegarde.
+#[derive(Debug, thiserror::Error)]
+pub enum CoffreError {
+    /// Le support a refusé de lire ou d'écrire.
+    #[error("{fichier} : {cause}")]
+    Support {
+        /// Fichier ou dossier du dépôt.
+        fichier: String,
+        /// Cause.
+        #[source]
+        cause: io::Error,
+    },
+    /// Contenu qui ne correspond pas à son sceau ou à son nom.
+    #[error("{0} : contenu abîmé ou modifié, rien n'en a été tiré")]
+    Altere(String),
+    /// Aucune clé du dépôt ne s'ouvre avec ce mot de passe.
+    #[error("mot de passe refusé par ce dépôt")]
+    MotDePasse,
+    /// Rien à ouvrir ici.
+    #[error("aucun dépôt ici : le fichier `config` manque")]
+    Absent,
+    /// On ne crée pas un dépôt par-dessus un autre.
+    #[error("il y a déjà un dépôt ici : l'ouvrir, ou choisir un dossier vide")]
+    DejaLa,
+    /// Version du format que ce crate ne sait pas lire.
+    #[error("dépôt au format restic {0} : seul le format 2 est accepté")]
+    Version(u32),
+    /// Un autre programme s'est réservé le dépôt.
+    #[error("dépôt réservé par {par} depuis {depuis} : attendre sa fin et recommencer")]
+    Verrouille {
+        /// Machine et processus qui tiennent le verrou.
+        par: String,
+        /// Date du verrou, telle qu'écrite.
+        depuis: String,
+    },
+    /// Notre verrou n'a pas été prolongé à temps : un autre programme a pu
+    /// effacer des morceaux entre-temps.
+    #[error("verrou du dépôt expiré pendant le travail : rouvrir le dépôt et recommencer")]
+    VerrouPerdu,
+    /// Une écriture a échoué plus tôt : ce dépôt ouvert n'écrit plus.
+    #[error("écriture arrêtée après une erreur : rouvrir le dépôt et recommencer")]
+    Interrompu,
+    /// Morceau absent de l'index.
+    #[error("morceau {0} absent du dépôt")]
+    Inconnu(Empreinte),
+    /// Morceau trop gros.
+    #[error("morceau de {0} octets : 128 Mio au plus")]
+    TropGros(usize),
+    /// Aléa du noyau indisponible.
+    #[error("aléa du noyau indisponible")]
+    Alea,
+    /// Échec d'une bibliothèque, sans rapport avec les données.
+    #[error("{0}")]
+    Interne(&'static str),
+}
+
+/// SHA-256 d'un contenu en clair (morceau) ou d'un fichier du dépôt : c'est
+/// aussi son nom.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Empreinte([u8; 32]);
+
+impl Empreinte {
+    /// Empreinte de `contenu`.
+    pub fn de(contenu: &[u8]) -> Self {
+        let h = ring::digest::digest(&ring::digest::SHA256, contenu);
+        let mut octets = [0; 32];
+        octets.copy_from_slice(h.as_ref());
+        Empreinte(octets)
+    }
+
+    /// Lit 64 chiffres hexadécimaux en minuscules, comme les écrit restic.
+    pub fn lire(texte: &str) -> Option<Self> {
+        texte::hex_lu(texte).map(Empreinte)
+    }
+
+    /// Octets bruts.
+    pub fn octets(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for Empreinte {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|o| write!(f, "{o:02x}"))
+    }
+}
+
+impl fmt::Debug for Empreinte {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Empreinte({self})")
+    }
+}
+
+impl Serialize for Empreinte {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Empreinte {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Lecteur;
+        impl serde::de::Visitor<'_> for Lecteur {
+            type Value = Empreinte;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("64 chiffres hexadécimaux")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Empreinte, E> {
+                Empreinte::lire(v).ok_or_else(|| E::custom("empreinte illisible"))
+            }
+        }
+        d.deserialize_str(Lecteur)
+    }
+}
+
+/// Ce que contient un morceau. Un paquet n'en range qu'une sorte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Sorte {
+    /// Contenu d'un fichier.
+    #[serde(rename = "data")]
+    Donnees,
+    /// Description d'un dossier.
+    #[serde(rename = "tree")]
+    Arbre,
+}
