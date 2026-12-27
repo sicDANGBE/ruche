@@ -134,8 +134,8 @@ la dernière ligne `ExecStart=`, dans le fichier nommé au-dessus d'elle ; `ruch
   par un pont que Ruche prend pour un réseau de conteneurs ;
 - `--admin non` ferme tout.
 
-Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ruche unlock`. Une
-adresse publique est refusée.
+Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ruche unlock` si
+`ruche status` le demande. Une adresse publique est refusée.
 
 | Message | Cause probable |
 |---|---|
