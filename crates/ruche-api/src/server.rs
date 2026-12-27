@@ -14,7 +14,9 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
-use ruche_config::{Kind, Object, ObjectKey, SecretSource, Severity, SourceMap, load};
+use ruche_config::{
+    Kind, NamespaceSpec, Object, ObjectKey, SecretSource, Severity, SourceMap, load,
+};
 use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode};
 use serde_json::{Value, json};
@@ -703,6 +705,48 @@ pub(crate) fn stored(ctx: &ApiContext, key: &ObjectKey) -> Option<Object> {
     ctx.state.read().get(key).map(|v| v.value.clone())
 }
 
+/// Tenu pour supprimer un namespace, et pour y écrire : il ne disparaît pas
+/// sous un objet accepté juste avant.
+static NAMESPACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Ce qui empêche de supprimer un namespace : tout ce qu'il contient, ses
+/// projets compris. Seuls les noms que l'appelant peut lire sont donnés.
+fn content(ctx: &ApiContext, id: &Identity, n: &NamespaceSpec) -> Option<Response<Body>> {
+    let state = ctx.state.read();
+    let inside: Vec<ObjectKey> = Kind::ALL
+        .into_iter()
+        .flat_map(|k| state.list(k, Some(&n.path)))
+        .map(|v| v.value.key())
+        .collect();
+    let readable = |k: &&ObjectKey| verb_check(id, Verb::Read, k).is_ok();
+    let shown: Vec<&ObjectKey> = inside.iter().filter(readable).collect();
+    let mut names: Vec<String> = shown.iter().map(|k| k.to_string()).collect();
+    let hidden = inside.len() - names.len();
+    if hidden > 0 {
+        names.push(format!("{hidden} que vous ne pouvez pas lire"));
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let help = match shown.last() {
+        Some(k) => format!(
+            "supprimez d'abord ce contenu, par exemple `ruche delete {} {} -n {}` ; les volumes restent sur le disque",
+            k.kind, k.name, k.namespace
+        ),
+        None => "demandez à un administrateur de supprimer d'abord ce contenu".into(),
+    };
+    Some(coded(
+        StatusCode::CONFLICT,
+        "R0824",
+        format!(
+            "le namespace `{}` n'est pas vide : {}",
+            n.path,
+            names.join(", ")
+        ),
+        Some(&help),
+    ))
+}
+
 async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
     let file = req
         .headers()
@@ -757,6 +801,8 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         Object::Secret(_) => Some(crate::secret::CHANGES.lock().await),
         _ => None,
     };
+    let levels = |ctx: &ApiContext| ctx.state.read().chain(&key.namespace).len();
+    let declared = levels(ctx);
     let mut refused = (ctx.validate)(&ctx.state.read(), &object);
     let mut exceptions = vec![];
     match &mut object {
@@ -778,6 +824,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
                 exceptions = a.exceptions;
                 warnings.extend(a.warnings);
                 warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
+                warnings.extend(crate::services::overpromised(ctx, s));
             }
             Err(d) => refused = d,
         },
@@ -804,6 +851,16 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         );
     }
 
+    let _namespaces = NAMESPACES.lock().await;
+    if levels(ctx) < declared {
+        note(ctx, id, "apply", &target, Outcome::Refus).await;
+        return coded(
+            StatusCode::CONFLICT,
+            "R0823",
+            format!("le namespace `{}` vient d'être supprimé", key.namespace),
+            None,
+        );
+    }
     put(ctx, id, "apply", object, exceptions, shown(warnings)).await
 }
 
@@ -985,6 +1042,16 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
     let Some(object) = object else {
         return absent();
     };
+    let _namespaces = match &object {
+        Object::Namespace(_) => Some(NAMESPACES.lock().await),
+        _ => None,
+    };
+    if let Object::Namespace(n) = &object
+        && let Some(refused) = content(ctx, id, n)
+    {
+        note(ctx, id, "delete", &target, Outcome::Refus).await;
+        return refused;
+    }
     // Les droits d'une personne partent avant elle : une autre personne du
     // même nom n'en hérite pas.
     let mut todo = Vec::new();

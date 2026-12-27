@@ -17,6 +17,9 @@ use crate::plan::{Action, Desired, Instance, InstanceState, plan, restart_delay}
 
 /// Délai d'arrêt propre par défaut.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// Entre le retrait d'une instance du proxy et du DNS et son arrêt : plus que la
+/// durée de vie d'une réponse DNS, pour que personne ne garde son adresse.
+pub const DRAIN_PAUSE: Duration = Duration::from_secs(6);
 /// Attente d'une sonde qui part. Une réponse normale arrive avant, et compte
 /// dans le même passage ; une plus lente est relevée aux suivants.
 const PROBE_WAIT: Duration = Duration::from_millis(100);
@@ -120,6 +123,15 @@ impl ServiceStatus {
     }
 }
 
+/// Retrait d'une instance remplacée, avant son arrêt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drain {
+    /// Décidé à ce passage : le proxy et le DNS l'apprennent à sa fin.
+    Asked,
+    /// Connu d'eux depuis ce moment.
+    Since(Duration),
+}
+
 #[derive(Debug)]
 struct Tracked {
     config: String,
@@ -136,6 +148,8 @@ struct Tracked {
     stop_requested: bool,
     /// À remplacer par une instance neuve de la même configuration.
     replace: bool,
+    /// Prête, mais retirée du service.
+    drain: Option<Drain>,
     spec: Option<ServiceSpec>,
 }
 
@@ -334,6 +348,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     probe_error: None,
                     stop_requested: false,
                     replace: false,
+                    drain: None,
                     spec: None,
                 },
             );
@@ -488,7 +503,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 let svc = self.services.get_mut(prefix).expect("service connu");
                 svc.status.message = Some(why.message);
                 svc.status.problem = why.problem;
-                svc.status.ready = ready_ids(svc);
+                svc.status.ready = serving(svc);
                 return;
             }
         };
@@ -560,7 +575,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 .await;
         }
         let svc = self.services.get_mut(prefix).expect("service connu");
-        svc.status.ready = ready_ids(svc);
+        svc.status.ready = serving(svc);
     }
 
     async fn execute(
@@ -610,6 +625,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                 probe_error: None,
                                 stop_requested: false,
                                 replace: false,
+                                drain: None,
                                 spec: Some(spec.clone()),
                             },
                         );
@@ -625,37 +641,19 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     }
                 }
             }
-            Action::Stop { id, grace } => {
-                let res = self.driver.stop(&id, grace).await;
+            Action::Retire { id, grace } => {
                 let svc = self.services.get_mut(prefix).expect("service connu");
-                match res {
-                    Ok(()) => {
-                        // Une relance ratée garde l'instance qu'elle devait remplacer.
-                        let kept = svc
-                            .instances
-                            .iter()
-                            .any(|(i, t)| *i != id && t.replace && t.state == InstanceState::Ready);
-                        if let Some(t) = svc.instances.get_mut(&id) {
-                            if t.state == InstanceState::Unhealthy {
-                                svc.failures = svc.failures.saturating_add(1);
-                                svc.last_failure = Some(now);
-                                let next = if svc.failed_config.as_ref() != Some(&t.config) {
-                                    "arrêtée pour être remplacée"
-                                } else if kept {
-                                    "arrêtée, l'instance précédente reste en service"
-                                } else {
-                                    "arrêtée, retour à la version précédente"
-                                };
-                                let service = self.names.get(prefix).map_or(prefix, String::as_str);
-                                self.events.push(unhealthy_event(service, &id, t, next));
-                            }
-                            t.stop_requested = true;
-                            t.state = InstanceState::Stopping;
-                        }
-                    }
-                    Err(e) => svc.status.failed(format!("arrêt de {id} en échec : {e}")),
+                let Some(t) = svc.instances.get_mut(&id) else {
+                    return;
+                };
+                match t.drain {
+                    None => t.drain = Some(Drain::Asked),
+                    Some(Drain::Asked) => t.drain = Some(Drain::Since(now)),
+                    Some(Drain::Since(d)) if now < d + DRAIN_PAUSE => {}
+                    Some(Drain::Since(_)) => self.stop(prefix, id, grace, now).await,
                 }
             }
+            Action::Stop { id, grace } => self.stop(prefix, id, grace, now).await,
             Action::Resize { id, cpu, memory } => {
                 let res = self.driver.resize(&id, cpu, memory).await;
                 let svc = self.services.get_mut(prefix).expect("service connu");
@@ -688,6 +686,38 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 );
             }
             Action::Wait { reason } => self.message(prefix, reason),
+        }
+    }
+
+    async fn stop(&mut self, prefix: &str, id: String, grace: Duration, now: Duration) {
+        let res = self.driver.stop(&id, grace).await;
+        let svc = self.services.get_mut(prefix).expect("service connu");
+        match res {
+            Ok(()) => {
+                // Une relance ratée garde l'instance qu'elle devait remplacer.
+                let kept = svc
+                    .instances
+                    .iter()
+                    .any(|(i, t)| *i != id && t.replace && t.state == InstanceState::Ready);
+                if let Some(t) = svc.instances.get_mut(&id) {
+                    if t.state == InstanceState::Unhealthy {
+                        svc.failures = svc.failures.saturating_add(1);
+                        svc.last_failure = Some(now);
+                        let next = if svc.failed_config.as_ref() != Some(&t.config) {
+                            "arrêtée pour être remplacée"
+                        } else if kept {
+                            "arrêtée, l'instance précédente reste en service"
+                        } else {
+                            "arrêtée, retour à la version précédente"
+                        };
+                        let service = self.names.get(prefix).map_or(prefix, String::as_str);
+                        self.events.push(unhealthy_event(service, &id, t, next));
+                    }
+                    t.stop_requested = true;
+                    t.state = InstanceState::Stopping;
+                }
+            }
+            Err(e) => svc.status.failed(format!("arrêt de {id} en échec : {e}")),
         }
     }
 
@@ -770,10 +800,22 @@ fn unhealthy_event(service: &str, id: &str, t: &Tracked, next: &str) -> String {
     )
 }
 
-fn ready_ids(svc: &Svc) -> Vec<String> {
+/// Instances à annoncer. Une instance en retrait y revient si aucune autre
+/// n'est prête : celle qui la remplaçait est tombée.
+fn serving(svc: &mut Svc) -> Vec<String> {
+    let ready = |t: &Tracked| t.state == InstanceState::Ready;
+    if !svc
+        .instances
+        .values()
+        .any(|t| ready(t) && t.drain.is_none())
+    {
+        for t in svc.instances.values_mut() {
+            t.drain = None;
+        }
+    }
     svc.instances
         .iter()
-        .filter(|(_, t)| t.state == InstanceState::Ready)
+        .filter(|(_, t)| ready(t) && t.drain.is_none())
         .map(|(id, _)| id.clone())
         .collect()
 }

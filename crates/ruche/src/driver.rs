@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use ruche_api::{LogFile, Running, SignalError, Tools};
 use ruche_config::{EnvValue, Kind, Object, Probe, ServiceSpec};
-use ruche_core::{Cpu, Memory, Name, NamespacePath};
+use ruche_core::{Cpu, Memory, Name, NamespacePath, human};
 use ruche_debug::ps::{self, Proc};
-use ruche_image::{ImageConfig, LABEL_TMPFS, declared};
+use ruche_image::{ImageConfig, Keep, LABEL_TMPFS, Swept, declared};
 use ruche_net::ProjectNet;
 use ruche_net::link;
 use ruche_proxy::egress::EGRESS_PORT;
@@ -157,20 +157,6 @@ fn runtime_err(e: ruche_runtime::RuntimeError) -> String {
 
 fn net_err(e: ruche_net::NetError) -> String {
     err(e.code(), e)
-}
-
-/// `1,5 Gio`, à une décimale.
-fn human(bytes: u64) -> String {
-    const UNITS: [(&str, u64); 3] = [("Gio", 1 << 30), ("Mio", 1 << 20), ("Kio", 1 << 10)];
-    let (unit, n) = UNITS
-        .into_iter()
-        .find(|(_, n)| bytes >= *n)
-        .unwrap_or(("Kio", 1 << 10));
-    let tenths = bytes / (n / 10).max(1);
-    match tenths % 10 {
-        0 => format!("{} {unit}", tenths / 10),
-        d => format!("{},{d} {unit}", tenths / 10),
-    }
 }
 
 /// Volume sans plafond alors qu'il devrait en avoir un, ou presque plein.
@@ -368,6 +354,46 @@ impl RuntimeDriver {
     pub fn prune_logs(&self) {
         let declared = self.declared();
         self.0.archive.prune(|p| declared.contains(p));
+    }
+
+    /// Efface les images dont plus rien ne se sert. `None` : à refaire plus
+    /// tard, un tirage ou un démarrage est en cours.
+    pub async fn clean_images(&self, recent: Duration) -> Result<Option<Swept>, String> {
+        let services: BTreeMap<String, String> = {
+            let state = self.0.state.read();
+            let all = state.list(Kind::Service, None).into_iter();
+            all.filter_map(|v| match &v.value {
+                Object::Service(s) => Some((
+                    service_prefix(&s.namespace, &s.name),
+                    s.image.digest.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+        };
+        let mountinfo = "/proc/self/mountinfo";
+        let text = std::fs::read_to_string(mountinfo)
+            .map_err(|e| err("R0901", format!("{mountinfo} : {e}")))?;
+        let mounted = rootfs::mounted_layers(&text);
+        for id in self.list().await? {
+            let dir = self.0.paths.instances.join(&id);
+            let seen = mounted.iter().any(|(_, at)| at.starts_with(&dir));
+            // Une instance dont on ne voit pas les couches : on ne sait pas
+            // tout ce qui sert.
+            if !seen && !matches!(self.0.rt.status(&id), InstanceStatus::Exited(_)) {
+                return Ok(None);
+            }
+        }
+        let keep = Keep {
+            services,
+            layers: mounted.into_iter().map(|(hex, _)| hex).collect(),
+            recent,
+        };
+        let store = self.0.images.store.clone();
+        tokio::task::spawn_blocking(move || store.gc(&keep))
+            .await
+            .map_err(|e| err("R0901", e))?
+            .map_err(|e| err(e.code(), e))
     }
 
     /// Préfixes d'instance des services déclarés.
@@ -1034,6 +1060,10 @@ impl Driver for RuntimeDriver {
         if r.is_ok() {
             let ms = start.elapsed().as_millis();
             ruche_journal::detail!("instance {id} créée en {ms} ms");
+            let service = service_prefix(&spec.namespace, &spec.name);
+            if let Err(e) = self.0.images.store.started(&service, &spec.image.digest) {
+                ruche_journal::warn!("version de {id} non notée : {e}");
+            }
         } else {
             // Rien ne doit rester à moitié monté ; le réconciliateur réessaiera.
             let _ = self.0.rt.stop(id, Duration::from_secs(1)).await;
@@ -1245,8 +1275,6 @@ mod tests {
         assert!(w(4 * G, None).unwrap().contains("ruche restart"));
         let new = size_warning("data", 5 * G, None);
         assert!(new.unwrap().contains("ruche restart"));
-        assert_eq!(human(1536), "1,5 Kio");
-        assert_eq!(human(0), "0 Kio");
     }
 
     #[test]

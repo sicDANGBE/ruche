@@ -3,7 +3,6 @@ mod pulled;
 mod support;
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
 
 use pulled::{Pulled, pull_with};
 use ruche_config::ImageRef;
@@ -12,7 +11,7 @@ use ruche_image::{
     Status, Verdict, check, declared, ensure, ensure_facts, harden, plan,
 };
 use serde_json::json;
-use support::E;
+use support::{E, sweep};
 
 const PASSWD: &[u8] = b"root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/srv:/bin/sh\n";
 
@@ -268,7 +267,7 @@ async fn local_ref_from_other_namespace_refused() {
 async fn gc_keeps_layers_used_by_hardened_image() {
     let p = dirty().await;
     let i = hardened(&p, &HardenOptions::default()).await;
-    p.store.gc(std::slice::from_ref(&i.digest)).unwrap();
+    sweep(&p.store, &[]);
     // Faits d'une version précédente : l'origine sert à les refaire.
     for e in std::fs::read_dir(p.dir.path().join("layers/sha256")).unwrap() {
         let f = e.unwrap().path();
@@ -278,11 +277,8 @@ async fn gc_keeps_layers_used_by_hardened_image() {
     }
     let (_, v) = open(&p, &i).await;
     assert_eq!(missed(&v), Vec::<String>::new());
-    p.store.gc(&[]).unwrap();
-    for d in ["layers", "blobs", "images"] {
-        let d = p.dir.path().join(d).join("sha256");
-        assert_eq!(std::fs::read_dir(Path::new(&d)).unwrap().count(), 0);
-    }
+    // Aucun registre ne la rendrait : elle reste même sans service.
+    assert_eq!(sweep(&p.store, &[]), ruche_image::Swept::default());
 }
 
 #[tokio::test]

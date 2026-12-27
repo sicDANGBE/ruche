@@ -1,4 +1,4 @@
-use ruche_net::nft::{self, Chain, FirewallSpec, Match, Verdict, rules};
+use ruche_net::nft::{self, Chain, Check, FirewallSpec, Guard, Match, Verdict, rules};
 
 fn spec(open: &[u16]) -> FirewallSpec {
     FirewallSpec {
@@ -151,4 +151,67 @@ fn applied_ruleset_matches_nft_listing() {
         listing.contains("type filter hook output priority filter; policy accept;"),
         "{listing}"
     );
+}
+
+fn nft_cli(args: &[&str]) -> String {
+    let out = std::process::Command::new("nft").args(args).output();
+    let out = out.unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "nft {args:?} : {err}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Un autre programme (nftables.service, ufw, un script) touche au pare-feu :
+/// l'isolement des projets doit revenir sans attendre un changement de réseau.
+#[test]
+#[ignore = "root + nf_tables : lancé dans la VM (RUCHE_IT=1)"]
+fn rules_touched_by_another_program_come_back() {
+    let mut s = spec(&[]);
+    s.bridges = vec!["rb-aaaaaaaa".into()];
+    let mut guard = Guard::default();
+    assert_eq!(guard.ensure(&s).unwrap(), Check::Applied);
+    let good = nft_cli(&["list", "table", "inet", "ruche"]);
+    assert_eq!(guard.ensure(&s).unwrap(), Check::Kept);
+
+    for damage in [
+        &["flush", "ruleset"][..],
+        &["delete", "table", "inet", "ruche"],
+        &["flush", "table", "inet", "ruche"],
+        &["flush", "chain", "inet", "ruche", "forward"],
+        &["insert", "rule", "inet", "ruche", "input", "accept"],
+        &["add", "table", "inet", "ruche", "{ flags dormant; }"],
+        &["add", "chain", "inet", "ruche", "input", "{ policy drop; }"],
+    ] {
+        nft_cli(damage);
+        assert_ne!(nft_cli(&["list", "ruleset"]), good, "{damage:?} sans effet");
+        assert_eq!(guard.ensure(&s).unwrap(), Check::Restored, "{damage:?}");
+        assert_eq!(nft_cli(&["list", "table", "inet", "ruche"]), good);
+        assert_eq!(guard.ensure(&s).unwrap(), Check::Kept, "{damage:?}");
+    }
+
+    // Les règles des autres ne regardent pas Ruche, et restent.
+    nft_cli(&["add", "table", "inet", "autre"]);
+    nft_cli(&["add", "chain", "inet", "autre", "input"]);
+    nft_cli(&["add", "rule", "inet", "autre", "input", "accept"]);
+    assert_eq!(guard.ensure(&s).unwrap(), Check::Kept);
+    s.bridges.push("rb-bbbbbbbb".into());
+    assert_eq!(guard.ensure(&s).unwrap(), Check::Applied);
+    assert!(nft_cli(&["list", "ruleset"]).contains("table inet autre"));
+}
+
+/// Relire à chaque passage ne doit rien coûter au repos.
+#[test]
+#[ignore = "root + nf_tables : lancé dans la VM (RUCHE_IT=1)"]
+fn checking_the_rules_is_cheap() {
+    let mut s = spec(&[]);
+    s.bridges = (0..50).map(|i| format!("rb-{i:08}")).collect();
+    let mut guard = Guard::default();
+    guard.ensure(&s).unwrap();
+    let start = std::time::Instant::now();
+    for _ in 0..100 {
+        assert_eq!(guard.ensure(&s).unwrap(), Check::Kept);
+    }
+    let each = start.elapsed() / 100;
+    println!("relecture de 50 projets : {each:?}");
+    assert!(each.as_millis() < 50, "{each:?}");
 }

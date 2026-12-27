@@ -340,3 +340,19 @@ pub fn layer(entries: &[E]) -> Vec<u8> {
     }
     b.into_inner().unwrap().finish().unwrap()
 }
+
+/// Nettoie sans délai, après le premier passage qui ne fait que noter.
+pub fn sweep(store: &ruche_image::ImageStore, keep: &[&str]) -> ruche_image::Swept {
+    let k = ruche_image::Keep {
+        services: keep
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (format!("s{i}"), (*d).to_owned()))
+            .collect(),
+        ..Default::default()
+    };
+    match store.gc(&k).unwrap().unwrap() {
+        s if s == Default::default() => store.gc(&k).unwrap().unwrap(),
+        s => s,
+    }
+}
