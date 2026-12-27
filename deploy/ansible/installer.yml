@@ -1,0 +1,245 @@
+# Installe ou met à jour Ruche, à côté de ce qui tourne déjà.
+#
+#   ansible-playbook installer.yml --tags verifier   contrôle seul, ne modifie rien
+#   ansible-playbook installer.yml                   contrôle, puis installation
+#
+# Voir README.md.
+- name: Contrôler le serveur
+  hosts: ruche
+  become: true
+  gather_facts: false
+  tags: verifier
+  vars: &reglages
+    ruche_support: "{{ ruche_disque | default('/var/lib/ruche.img') }}"
+    ruche_sur_fichier: "{{ not ruche_support.startswith('/dev/') }}"
+  tasks:
+    - name: Lancer le contrôle (lecture seule)
+      ansible.builtin.script:
+        cmd: >-
+          verifier.py
+          --https {{ ruche_https_port }} --http {{ ruche_http_port }}
+          --disque {{ ruche_support }} --taille {{ ruche_taille | default('20G') }}
+          {{ '--accepter-disque-non-chiffre' if ruche_accepter_disque_non_chiffre | bool else '' }}
+        executable: python3
+      register: ruche_controle
+      changed_when: false
+      check_mode: false
+
+    - name: Afficher le résultat
+      ansible.builtin.debug:
+        msg: "{{ ruche_controle.stdout | from_json }}"
+
+    - name: S'arrêter si quelque chose bloque
+      ansible.builtin.assert:
+        that: (ruche_controle.stdout | from_json).bloque | length == 0
+        fail_msg: "Rien n'a été modifié. À régler : {{ (ruche_controle.stdout | from_json).bloque | join(' ; ') }}"
+        success_msg: Le serveur convient.
+
+- name: Installer Ruche
+  hosts: ruche
+  become: true
+  gather_facts: true
+  gather_subset: [min]
+  vars: *reglages
+  tasks:
+    - name: Compiler le binaire sur ce poste
+      ansible.builtin.command:
+        cmd: cargo build --release --locked -p ruche --target {{ ansible_facts.architecture }}-unknown-linux-musl
+        chdir: "{{ playbook_dir }}/../.."
+      delegate_to: localhost
+      become: false
+      when: ruche_binaire is not defined
+      register: ruche_compilation
+      changed_when: "'Compiling' in ruche_compilation.stderr"
+
+    - name: Créer le fichier-disque de Ruche
+      ansible.builtin.shell:
+        # Fichier provisoire puis renommage : une coupure ne laisse pas un disque à moitié fait.
+        cmd: |
+          set -e
+          trap 'rm -f "$IMG.tmp"' EXIT
+          fallocate -l "$TAILLE" "$IMG.tmp"
+          chmod 0600 "$IMG.tmp"
+          mkfs.ext4 -q -F -m 0 -L ruche -O encrypt "$IMG.tmp"
+          mv "$IMG.tmp" "$IMG"
+        creates: "{{ ruche_support }}"
+      environment:
+        IMG: "{{ ruche_support }}"
+        TAILLE: "{{ ruche_taille | default('20G') }}"
+      when: ruche_sur_fichier
+
+    - name: Formater le disque dédié à Ruche, s'il est vierge
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          contenu=$(wipefs -n "$DISQUE")
+          [ -z "$contenu" ] || exit 0
+          mkfs.ext4 -q -m 0 -L ruche -O encrypt "$DISQUE"
+          echo formaté
+      environment:
+        DISQUE: "{{ ruche_support }}"
+      register: ruche_formatage
+      changed_when: "'formaté' in ruche_formatage.stdout"
+      when: not ruche_sur_fichier
+
+    - name: Copier les unités systemd
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: /etc/systemd/system/{{ item.dest }}
+        mode: "0644"
+      loop:
+        - { src: var-lib-ruche.mount.j2, dest: var-lib-ruche.mount }
+        - { src: ../../../packaging/ruche.service, dest: ruche.service }
+      register: ruche_unites
+      notify: Redémarrer Ruche
+
+    - name: Créer le dossier des réglages de l'unité
+      ansible.builtin.file:
+        path: /etc/systemd/system/ruche.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Retirer les réglages de `ruche install`, remplacés par ceux de l'inventaire
+      ansible.builtin.file:
+        path: /etc/systemd/system/ruche.service.d/reglages.conf
+        state: absent
+      notify: Redémarrer Ruche
+
+    - name: Régler les ports et le montage
+      ansible.builtin.template:
+        src: ansible.conf.j2
+        dest: /etc/systemd/system/ruche.service.d/ansible.conf
+        mode: "0644"
+      notify: Redémarrer Ruche
+
+    - name: Permettre de limiter la taille des volumes
+      ansible.builtin.shell:
+        # Les quotas d'ext4 ne s'ajoutent que démonté : un disque en service
+        # attend un passage par desinstaller.yml. Sans le module quota_v2, un
+        # disque qui les a ne se monte plus : on ne les ajoute alors pas.
+        cmd: |
+          mountpoint -q /var/lib/ruche && exit 0
+          options=$(dumpe2fs -h "$DISQUE" 2>/dev/null | sed -n 's/^Filesystem features: *//p')
+          case " $options " in *" quota "*) exit 0 ;; esac
+          if ! modprobe -q quota_v2; then
+            echo "ce noyau n'a pas le module quota_v2 (sur Ubuntu : paquet linux-generic, puis redémarrage)"
+            exit 0
+          fi
+          # 0 : sain, 1 : réparé. Au-delà, ne rien ajouter à un disque abîmé.
+          e2fsck -fp "$DISQUE" >&2
+          if [ $? -gt 1 ]; then echo "e2fsck a trouvé des erreurs sur $DISQUE"; exit 0; fi
+          tune2fs -O quota,project -Q ^usrquota,^grpquota,prjquota "$DISQUE" >&2 || exit 1
+          echo ajoutés
+        executable: /bin/bash
+      environment:
+        DISQUE: "{{ ruche_support }}"
+        LC_ALL: C.UTF-8
+      register: ruche_quotas
+      changed_when: "'ajoutés' in ruche_quotas.stdout"
+
+    - name: Dire pourquoi la taille des volumes ne sera pas imposée
+      ansible.builtin.debug:
+        msg: "La taille des volumes ne sera pas imposée : {{ ruche_quotas.stdout }}. Le reste fonctionne."
+      when: ruche_quotas.stdout | default('') | length > 0 and ruche_quotas is not changed
+
+    - name: Monter le disque de Ruche
+      ansible.builtin.systemd_service:
+        name: var-lib-ruche.mount
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Agrandir le disque de Ruche, sans l'arrêter
+      ansible.builtin.shell:
+        # Chaque étape est sans effet si elle est déjà faite : après une coupure,
+        # une relance termine le travail. Rien ici ne réduit.
+        cmd: |
+          set -e
+          peripherique=$(findmnt -no SOURCE /var/lib/ruche)
+          if [ -f "$SUPPORT" ]; then
+            avant=$(stat -Lc %s "$SUPPORT")
+            if [ "$(numfmt --from=iec "$TAILLE")" -gt "$avant" ]; then
+              fallocate -l "$TAILLE" "$SUPPORT" || { truncate -s "$avant" "$SUPPORT"; exit 1; }
+            fi
+            losetup -c "$peripherique"
+          fi
+          resize2fs "$peripherique" 2>&1
+      environment:
+        SUPPORT: "{{ ruche_support }}"
+        TAILLE: "{{ ruche_taille | default('20G') }}"
+        LC_ALL: C
+      register: ruche_agrandissement
+      changed_when: "'is now' in ruche_agrandissement.stdout"
+
+    - name: Copier le binaire
+      ansible.builtin.copy:
+        src: "{{ ruche_binaire | default(playbook_dir ~ '/../../target/' ~ ansible_facts.architecture ~ '-unknown-linux-musl/release/ruche') }}"
+        dest: /usr/local/bin/ruche
+        mode: "0755"
+      notify: Redémarrer Ruche
+
+    - name: Produire l'autocomplétion pour bash
+      ansible.builtin.command: /usr/local/bin/ruche completion bash
+      register: ruche_completion
+      changed_when: false
+
+    - name: Installer bash-completion, qui charge l'autocomplétion
+      ansible.builtin.package:
+        name: bash-completion
+        state: present
+
+    - name: Installer l'autocomplétion
+      ansible.builtin.copy:
+        content: "{{ ruche_completion.stdout }}\n"
+        dest: /etc/bash_completion.d/ruche
+        mode: "0644"
+
+    - name: Vérifier la machine avec Ruche lui-même
+      # Le chiffrement du disque est déjà contrôlé plus haut : vu d'ici, un
+      # fichier-disque posé sur LUKS paraît non chiffré.
+      ansible.builtin.command: /usr/local/bin/ruche check --allow-unencrypted-disk
+      changed_when: false
+
+    - name: Lire si le cluster est initialisé
+      ansible.builtin.stat:
+        path: /var/lib/ruche/master.check
+      register: ruche_init
+
+    - name: Activer Ruche au démarrage
+      ansible.builtin.systemd_service:
+        name: ruche
+        enabled: true
+
+    - name: Démarrer Ruche
+      ansible.builtin.systemd_service:
+        name: ruche
+        state: started
+      when: ruche_init.stat.exists
+
+  handlers:
+    - name: Redémarrer Ruche
+      ansible.builtin.systemd_service:
+        name: ruche
+        state: restarted
+      when: ruche_init.stat.exists
+
+  post_tasks:
+    - name: Attendre l'API de Ruche
+      ansible.builtin.command: /usr/local/bin/ruche status --json
+      register: ruche_etat
+      until: ruche_etat.rc == 0
+      retries: 15
+      delay: 2
+      changed_when: false
+      when: ruche_init.stat.exists
+
+    - name: Dire la suite
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'Ruche est installé mais pas initialisé. Sur le serveur, en root :
+          `ruche init` (notez les 3 parts), `systemctl start ruche`, puis `ruche unlock`.'
+          if not ruche_init.stat.exists else
+          'Ruche est verrouillé : ses sites ne répondent plus en HTTPS. Sur le serveur, en root :
+          `ruche unlock` avec 2 parts. Les conteneurs déjà lancés continuent.'
+          if (ruche_etat.stdout | from_json).verrouille else
+          'Ruche tourne et il est déverrouillé.' }}

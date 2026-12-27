@@ -9,8 +9,10 @@ use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, NoOperator, TraceKeys, T
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_secrets::MasterCheck;
 use ruche_state::{Options, StateNode};
+use rustix::process::{Resource, getrlimit, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::cluster::Cluster;
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, init_keys};
 
@@ -37,9 +39,22 @@ fn harden(data: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `ruche init` : crée l'état, la clé maître et la clé du namespace plateforme.
-pub async fn init(data: &Path) -> Result<(), String> {
-    if data.join(CHECK_FILE).exists() {
+/// Vrai si `data` porte un cluster.
+pub fn initialised(data: &Path) -> bool {
+    data.join(CHECK_FILE).exists()
+}
+
+/// Oublie un cluster neuf dont personne n'a gardé les parts.
+pub fn forget_new(data: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(data.join(CHECK_FILE))?;
+    std::fs::remove_file(data.join("audit.log"))?;
+    std::fs::remove_dir_all(data.join("state"))
+}
+
+/// Crée l'état, la clé maître et la clé du namespace plateforme ; rend les
+/// 3 parts.
+pub async fn create(data: &Path) -> Result<Vec<String>, String> {
+    if initialised(data) {
         return Err(format!(
             "{} est déjà initialisé : rien n'a été modifié",
             data.display()
@@ -71,6 +86,12 @@ pub async fn init(data: &Path) -> Result<(), String> {
         s.shutdown().await;
     }
     harden(data)?;
+    Ok(shares.iter().map(|s| s.to_text()).collect())
+}
+
+/// `ruche init`
+pub async fn init(data: &Path) -> Result<(), String> {
+    let shares = create(data).await?;
     println!("✓ Ruche initialisé dans {}", data.display());
     println!();
     println!("Voici les 3 parts de la clé maître. 2 suffisent pour déverrouiller Ruche.");
@@ -78,7 +99,7 @@ pub async fn init(data: &Path) -> Result<(), String> {
     println!("seront plus jamais affichées, et Ruche ne les écrit nulle part.");
     println!();
     for (i, s) in shares.iter().enumerate() {
-        println!("  part {} : {}", i + 1, s.to_text());
+        println!("  part {} : {}", i + 1, s);
     }
     println!();
     println!("Ensuite : `ruche server`, puis `ruche unlock` avec 2 parts.");
@@ -147,7 +168,8 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
 }
 
 async fn run(o: ServerOptions) -> Result<(), String> {
-    let check = MasterCheck::load(&o.data.join(CHECK_FILE)).map_err(|_| {
+    let check = o.data.join(CHECK_FILE);
+    MasterCheck::load(&check).map_err(|_| {
         format!(
             "{} n'est pas initialisé : lancez d'abord `ruche init --data {}`",
             o.data.display(),
@@ -158,6 +180,13 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     // Avant tout le reste : la raison d'un démarrage manqué doit y être.
     if let Err(e) = ruche_journal::open(&o.data) {
         ruche_journal::warn!("journal non gardé dans {} : {e}", o.data.display());
+    }
+    // La limite douce de systemd (1024) serait vite atteinte par des
+    // connexions muettes sur le 443. Les conteneurs reçoivent la leur.
+    let mut fichiers = getrlimit(Resource::Nofile);
+    fichiers.current = fichiers.maximum;
+    if let Err(e) = setrlimit(Resource::Nofile, fichiers) {
+        ruche_journal::warn!("limite de fichiers ouverts inchangée : {e}");
     }
     ruche_journal::info!("démarrage de la version {}", env!("CARGO_PKG_VERSION"));
     if o.containers {
@@ -183,10 +212,32 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         state.clone(),
     )?;
 
+    let audit: Arc<dyn Trail> = Arc::new(crate::trail::CopiedTrail::new(
+        trail.clone(),
+        state.clone(),
+        crate::keyring::SecretReader(keyring.clone()),
+    ));
+    let cluster = Cluster::ouvrir(o.data.clone(), o.edge.https, state.clone(), audit.clone())?;
+
     let mut subsystems = None;
+    let mut machines = None;
     if o.containers {
-        subsystems =
-            Some(crate::node::start(&o, state.clone(), keyring.clone(), images.clone()).await?);
+        subsystems = Some(
+            crate::node::start(
+                &o,
+                state.clone(),
+                keyring.clone(),
+                images.clone(),
+                cluster.entree(),
+                cluster.port(),
+            )
+            .await?,
+        );
+    } else {
+        machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
+            o.edge.https,
+            cluster.entree(),
+        )));
     }
 
     let listener = bind_socket(
@@ -198,11 +249,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     )?;
     let ctx = ApiContext {
         state: state.clone(),
-        audit: Arc::new(crate::trail::CopiedTrail::new(
-            trail.clone(),
-            state.clone(),
-            crate::keyring::SecretReader(keyring.clone()),
-        )),
+        audit,
+        noeuds: cluster.clone(),
         mfa: Mfa::new(state.clone(), keyring.clone()),
         keys: TraceKeys::new(state.clone(), keyring.clone()),
         debugger: match &subsystems {
@@ -227,6 +275,11 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     };
     let api = tokio::spawn(serve(listener, ctx));
     ruche_journal::info!("prêt (API sur {})", o.socket.display());
+    if ruche_api::Sealer::is_locked(&*keyring) {
+        ruche_journal::warn!(
+            "Ruche est verrouillé : les services en marche continuent, les autres attendent `ruche unlock`"
+        );
+    }
 
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
@@ -236,12 +289,16 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         r = api => return Err(format!("l'API s'est arrêtée : {r:?}")),
     }
     ruche_journal::info!("arrêt (les conteneurs continuent de tourner)");
+    cluster.arreter();
+    if let Some(m) = machines {
+        m.abort();
+    }
     if let Some(s) = subsystems {
         s.stop().await;
     }
     let _ = std::fs::remove_file(&o.socket);
     trail.checkpoint().await;
-    drop((keyring, trail));
+    drop((keyring, trail, cluster));
     // Laisse les tâches relâcher l'état, puis le ferme proprement.
     let mut state = state;
     for _ in 0..200 {

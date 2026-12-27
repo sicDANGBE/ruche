@@ -130,3 +130,40 @@ fn labeled_seal_and_derived_keys() {
     assert_ne!(*k1, *k3);
     assert!(ruche_secrets::WrappedKey::from_bytes(&[0; 10]).is_err());
 }
+
+#[test]
+fn rewrap_changes_the_master_but_not_what_it_protects() {
+    let (old, old_shares, _) = init_master().unwrap();
+    let (new, new_shares, _) = init_master().unwrap();
+    let before = new_namespace_key(&old).unwrap();
+    let sealed = seal(&old, &before, b"x", &key("a/x")).unwrap();
+    let volume = ruche_secrets::derive_key(&old, &before, "volume/pg").unwrap();
+
+    let after = ruche_secrets::rewrap(&old, &new, &before).unwrap();
+    assert_eq!(&open(&new, &after, &sealed, &key("a/x")).unwrap()[..], b"x");
+    let same = ruche_secrets::derive_key(&new, &after, "volume/pg").unwrap();
+    assert_eq!(*volume, *same, "les volumes gardent leur clé");
+    assert!(!ruche_secrets::opens(&old, &after));
+    assert!(ruche_secrets::rewrap(&new, &old, &before).is_err());
+
+    use ruche_secrets::unlock_wrapped;
+    assert!(unlock_wrapped(&new_shares[..2], &after).is_ok());
+    assert!(unlock_wrapped(&old_shares[..2], &after).is_err());
+    assert!(unlock_wrapped(&old_shares, &after).is_err());
+    let mixed = [old_shares[0].clone(), new_shares[1].clone()];
+    assert!(unlock_wrapped(&mixed, &after).is_err());
+}
+
+#[test]
+fn check_is_replaced_in_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("master.check");
+    let (_, _, a) = init_master().unwrap();
+    let (_, _, b) = init_master().unwrap();
+    a.save(&path).unwrap();
+    // Reste d'une écriture coupée.
+    std::fs::write(path.with_extension("neuf"), "x").unwrap();
+    b.save(&path).unwrap();
+    assert_eq!(ruche_secrets::MasterCheck::load(&path).unwrap(), b);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

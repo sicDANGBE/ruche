@@ -318,6 +318,15 @@ pub struct ServiceSpec {
     /// Manques acceptés au profil d'image, `règle:chemin` exacts.
     #[serde(default)]
     pub image_exceptions: Vec<String>,
+    /// Remplace l'`ENTRYPOINT` de l'image ; son `CMD` est alors ignoré.
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    /// Remplace le `CMD` de l'image.
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    /// Commande qui reçoit les données de `ruche load` sur son entrée.
+    #[serde(default)]
+    pub load: Option<Vec<String>>,
 }
 
 impl ServiceSpec {

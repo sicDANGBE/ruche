@@ -11,10 +11,10 @@ use crate::debug::printable;
 use crate::{MfaAction, fail};
 
 /// Rétablit le terminal, même après une erreur.
-struct Echo(Option<Termios>);
+pub(crate) struct Echo(Option<Termios>);
 
 impl Echo {
-    fn off() -> Self {
+    pub(crate) fn off() -> Self {
         let stdin = std::io::stdin();
         if !stdin.is_terminal() {
             return Echo(None);
@@ -40,8 +40,9 @@ impl Drop for Echo {
 
 /// Lit une ligne sans l'afficher. Ctrl-C rétablit le terminal puis quitte.
 pub(crate) async fn read_hidden(prompt: &str) -> String {
-    eprint!("{prompt}");
+    // L'écho est coupé avant l'invite : ce qui est tapé aussitôt reste caché.
     let echo = Echo::off();
+    eprint!("{prompt}");
     let read = tokio::task::spawn_blocking(|| {
         let mut s = String::new();
         let _ = std::io::stdin().lock().read_line(&mut s);
@@ -58,7 +59,7 @@ pub(crate) async fn read_hidden(prompt: &str) -> String {
 }
 
 /// Affiche une erreur de l'API avec son code et son aide.
-pub(crate) fn refused(v: &Value) -> ExitCode {
+pub fn refused(v: &Value) -> ExitCode {
     let msg = printable(v["erreur"].as_str().unwrap_or("refusé"));
     match v["code"].as_str() {
         Some(c) => eprintln!("error[{c}]: {msg}"),

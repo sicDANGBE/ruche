@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::RuntimeError;
 use crate::cgroup::Cgroup;
-use crate::container::{EXIT_FILE, PID_FILE, SPEC_FILE};
+use crate::container::{BOOT_FILE, EXIT_FILE, PID_FILE, SPEC_FILE};
 use crate::spec::{Confidentiel, ContainerSpec, Join};
 
 /// État observé d'une instance. Jamais déduit : lu dans le cgroup et dans
@@ -120,14 +120,26 @@ impl Runtime {
         self.launch(&dir, spec, secret, child, channel).await
     }
 
-    fn write_spec(&self, spec: &ContainerSpec, mode: u32) -> Result<PathBuf, RuntimeError> {
-        check_id(&spec.id)?;
-        let dir = self.instance_dir(&spec.id);
+    /// Crée le dossier d'une instance et y note le démarrage en cours de la
+    /// machine : après une coupure de courant, `status` sait ainsi que plus
+    /// rien n'en reste.
+    pub fn prepare_instance(&self, id: &str) -> Result<PathBuf, RuntimeError> {
+        check_id(id)?;
+        let dir = self.instance_dir(id);
+        // 0711 : traversable par les uid du conteneur, pas listable.
         fs::DirBuilder::new()
             .recursive(true)
-            .mode(mode)
+            .mode(0o711)
             .create(&dir)
             .map_err(|e| RuntimeError::io(&dir, e))?;
+        let boot = boot_id().map_err(|e| RuntimeError::io(BOOT_ID, e))?;
+        write_private(&dir.join(BOOT_FILE), boot.as_bytes())
+            .map_err(|e| RuntimeError::io(dir.join(BOOT_FILE), e))?;
+        Ok(dir)
+    }
+
+    fn write_spec(&self, spec: &ContainerSpec, mode: u32) -> Result<PathBuf, RuntimeError> {
+        let dir = self.prepare_instance(&spec.id)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(mode))
             .map_err(|e| RuntimeError::io(&dir, e))?;
         let json = serde_json::to_vec_pretty(spec).map_err(|e| RuntimeError::io(&dir, e.into()))?;
@@ -210,6 +222,9 @@ impl Runtime {
             }
             return match read_exit(&dir) {
                 Some(code) => InstanceStatus::Exited(Some(code)),
+                None if of_earlier_boot(&dir) || init_gone(&dir, id) => {
+                    InstanceStatus::Exited(None)
+                }
                 None => InstanceStatus::Unknown,
             };
         }
@@ -462,6 +477,34 @@ fn reap_adopted_init(pid: u32) {
             nix::unistd::Pid::from_raw(pid as i32),
             Some(nix::sys::wait::WaitPidFlag::WNOHANG),
         );
+    }
+}
+
+/// Identifiant du démarrage en cours, tiré par le noyau.
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
+fn boot_id() -> std::io::Result<String> {
+    Ok(fs::read_to_string(BOOT_ID)?.trim().to_owned())
+}
+
+/// Vrai si la machine a redémarré depuis la création de l'instance. Dans le
+/// doute (fichier absent ou vide), faux.
+fn of_earlier_boot(dir: &Path) -> bool {
+    let created = fs::read_to_string(dir.join(BOOT_FILE)).unwrap_or_default();
+    let created = created.trim();
+    !created.is_empty() && boot_id().is_ok_and(|now| now != created)
+}
+
+/// Vrai si l'init de l'instance n'existe plus : le noyau tue alors tout ce qui
+/// restait dans son espace de pid. Sans pid noté, on ne sait pas.
+fn init_gone(dir: &Path, id: &str) -> bool {
+    let Some(pid) = read_pid(dir) else {
+        return false;
+    };
+    match fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+        // Un autre programme a pu reprendre ce pid.
+        Ok(groups) => !groups.lines().any(|l| l.ends_with(&format!("/{id}"))),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 

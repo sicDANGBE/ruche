@@ -1,0 +1,162 @@
+# Installer, mettre à jour, retirer Ruche
+
+Ruche est un seul binaire. Il s'installe lui-même : ni Ansible, ni paquet, ni
+fichier de configuration à écrire.
+
+## Installer
+
+```sh
+curl -fsSL https://github.com/sicDANGBE/ruche/releases/latest/download/install.sh | sudo sh
+```
+
+Le script télécharge le binaire, compare son empreinte SHA-256, puis lance
+`ruche install`. Sans passer par lui :
+
+```sh
+curl -fLO https://github.com/sicDANGBE/ruche/releases/latest/download/ruche-x86_64   # ou ruche-aarch64
+chmod +x ruche-x86_64 && sudo ./ruche-x86_64 install
+```
+
+`ruche install` contrôle la machine, puis fait tout ceci :
+
+| | |
+|---|---|
+| `/usr/local/bin/ruche` | le binaire |
+| `/var/lib/ruche.img`, monté sur `/var/lib/ruche` | toutes les données, dans un fichier de taille fixe : Ruche ne peut pas remplir le disque du système |
+| `ruche.service`, `var-lib-ruche.mount` | les unités systemd, actives au démarrage |
+| la clé maître | créée, ses 3 parts affichées une fois, Ruche déverrouillé |
+
+Il ne touche ni au pare-feu, ni aux partitions existantes, ni à un Kubernetes en
+place. Si un pare-feu est actif, il écrit les règles à ajouter.
+
+### Options
+
+Avec le script, elles se placent après `-s --` : `… | sudo sh -s -- --taille 40G`.
+
+| Option | Rôle |
+|---|---|
+| `--verifier` | contrôle la machine et s'arrête là |
+| `--taille 40G` | espace réservé ; sinon 20 Gio, ou moins sur un petit disque (5 Gio au moins, en laissant 20 % libres) |
+| `--disque CHEMIN` | données dans un autre fichier, ou sur un disque ou un volume LVM **vierge**, conseillé en production |
+| `--allow-unencrypted-disk` | accepte un disque sans LUKS, sans poser la question |
+| `--https`, `--http` | adresses d'écoute, `0.0.0.0:443` et `0.0.0.0:80` sinon |
+| `--acme-contact mailto:…` | adresse prévenue par Let's Encrypt |
+| `--miroir registre=url` | miroir de registre, répétable |
+
+Sans terminal (cloud-init, script), tout est installé sauf la clé maître : ses parts
+finiraient dans un journal, sur le disque qu'elles protègent. Terminez par
+`sudo ruche install` dans un terminal.
+
+## Mettre à jour
+
+La même commande qu'à l'installation. Elle garde les données et les réglages, et ne
+change que les options données.
+
+1. Elle demande 2 parts **avant** de toucher à quoi que ce soit, et les vérifie.
+2. Elle remplace le binaire, redémarre Ruche et le déverrouille.
+
+Les conteneurs continuent de tourner. Les sites ne répondent pas en HTTPS le temps du
+redémarrage. Si rien n'a changé, rien ne redémarre.
+
+- Si le disque de Ruche a disparu ou ne se lit plus, la commande s'arrête : elle ne
+  repart jamais d'un disque vide à la place du vôtre.
+- Une version précise : `… | sudo RUCHE_VERSION=v0.1.0 sh`.
+- Depuis un script : envoyez 2 parts sur l'entrée de `ruche install`, une par ligne,
+  ou ajoutez `--rester-verrouille` et lancez `ruche unlock` plus tard. Les sites sont
+  alors coupés jusque-là.
+- Une installation faite par le [playbook Ansible](../deploy/ansible/README.md) ou à la
+  main se met à jour de la même façon.
+
+L'empreinte protège d'un téléchargement abîmé, pas d'un compte GitHub piraté : les
+versions ne sont pas encore signées.
+
+## Sur un PC ou chez un hébergeur
+
+- **PC chez vous** : une box n'envoie le port 443 qu'à une seule machine. Si un autre
+  serveur le reçoit déjà, les sites du PC n'auront pas de certificat Let's Encrypt.
+- **PC éteint ou redémarré** : lancez `sudo ruche unlock` avec 2 parts à chaque démarrage.
+- **Docker à côté** : les deux cohabitent. Mais si le module `br_netfilter` est chargé
+  (`lsmod | grep br_netfilter`), Docker coupe les liaisons entre les services d'un même
+  projet. Rétablissez-les par cette règle, à remettre après un redémarrage de la machine :
+
+  ```sh
+  sudo iptables -I DOCKER-USER -s 10.88.0.0/16 -d 10.88.0.0/16 -j ACCEPT
+  ```
+
+- **Podman** : son réseau par défaut est celui de Ruche, 10.88.0.0/16. `ruche install`
+  refuse tant qu'il est en service.
+- **VPS** : ouvrez aussi le port 443 dans le pare-feu de l'hébergeur, que Ruche ne voit pas.
+
+## Donner plus de place
+
+Pendant que Ruche tourne, sans arrêt ni `ruche unlock`. L'espace ne se réduit pas.
+
+| Données sur | Commande |
+|---|---|
+| un fichier (défaut) | `sudo ruche install --taille 40G` |
+| un volume LVM | `sudo lvextend -r -L +20G /dev/vg0/ruche` |
+| un disque agrandi chez l'hébergeur | `sudo ruche install --taille 1G` (il prend tout le disque) |
+
+## Changer de disque
+
+Demande un arrêt des services.
+
+1. `sudo ruche uninstall` : arrête tout, garde les données.
+2. Copiez-les, en root :
+
+   ```sh
+   # vers un fichier sur un autre disque
+   cp --sparse=never /var/lib/ruche.img /srv/ssd/ruche.img
+   # ou vers un volume LVM ou un disque vierge, au moins aussi grand
+   dd if=/var/lib/ruche.img of=/dev/vg0/ruche bs=4M conv=fsync status=progress
+   ```
+
+3. `mv /var/lib/ruche.img /var/lib/ruche.img.ancien`, à effacer une fois les services
+   vérifiés.
+4. Relancez la commande d'installation avec `--disque` et le nouveau chemin, puis
+   `ruche unlock`. Sur un disque plus grand, `ruche install --taille 1G` prend
+   ensuite toute la place.
+
+## Limiter la taille des volumes
+
+Un service ne dépasse pas le `size` de ses volumes : le noyau l'impose, avec les quotas
+d'ext4. `ruche install` les active en préparant le disque : une nouvelle installation
+n'a rien à faire.
+
+Un disque installé avant cette version continue sans plafond, et `ruche status`
+l'indique par « taille non imposée ». Mettre à jour n'arrête aucun service et n'y change
+rien, car les quotas ne s'ajoutent que disque démonté. Pour les activer, les services
+s'arrêtent un moment :
+
+1. sauvegardez vos données ;
+2. `sudo ruche uninstall` : arrête tout, garde les données ;
+3. relancez la commande d'installation, avec vos options, puis `sudo ruche unlock`.
+
+Un volume qui dépasse déjà son `size` n'est ni vidé ni bloqué : il reste sans plafond et
+`ruche status` le signale.
+
+Le noyau doit avoir le module `quota_v2`. Debian l'a. Ubuntu l'a avec le paquet
+`linux-generic`, mais pas avec le noyau allégé des images cloud : `ruche install` le dit
+et n'active rien. **Une fois les quotas activés, gardez un noyau qui a ce module**, sinon
+le disque ne se monte plus. Pour revenir en arrière, disque démonté :
+`sudo tune2fs -O ^quota,^project /var/lib/ruche.img`.
+
+## Retirer
+
+```sh
+sudo ruche uninstall                      # garde les données, `ruche install` les reprend
+sudo ruche uninstall --effacer-donnees    # efface tout, sans retour
+```
+
+## Et avec Kubernetes ?
+
+| | Ruche | k3s | kubeadm |
+|---|---|---|---|
+| Installer un nœud | une commande | une commande | un moteur de conteneurs et trois paquets, puis `kubeadm init`, puis une extension réseau |
+| Mettre à jour | la même commande, réglages gardés | la même commande, en redonnant ses options, sinon elles sont perdues | `kubeadm upgrade`, puis kubelet, sur chaque nœud |
+| Après un redémarrage | `ruche unlock` avec 2 parts | rien à faire | rien à faire |
+| Plusieurs nœuds | pas encore | oui | oui |
+
+Le déverrouillage est le prix d'un choix : la clé qui protège secrets et volumes n'est
+jamais écrite sur la machine. Par défaut, Kubernetes garde ses secrets en clair dans
+sa base.

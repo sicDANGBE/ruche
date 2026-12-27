@@ -9,18 +9,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ruche_api::{LogFile, Running, SignalError, Tools};
-use ruche_config::{Kind, Object, Probe, ServiceSpec};
+use ruche_config::{EnvValue, Kind, Object, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_debug::ps::{self, Proc};
 use ruche_image::{ImageConfig, LABEL_TMPFS, declared};
 use ruche_net::ProjectNet;
 use ruche_net::link;
+use ruche_proxy::egress::EGRESS_PORT;
 use ruche_reconcile::{Driver, ProbeFuture, RuntimeState, instance_prefix, service_prefix};
 use ruche_runtime::spec::{
     BindMount, Confidentiel, ContainerConfig, ContainerSpec, Join, UidRange, VolumeMount,
     build_spec,
 };
-use ruche_runtime::{InstanceStatus, Runtime, rootfs, volume};
+use ruche_runtime::{InstanceStatus, Runtime, quota, rootfs, volume};
 use ruche_state::{Command, StateNode};
 use serde::{Deserialize, Serialize};
 
@@ -136,6 +137,10 @@ struct Inner {
     twins: Mutex<BTreeMap<String, Twin>>,
     /// Fins d'instance déjà journalisées.
     reported: Mutex<BTreeSet<String>>,
+    /// Dernier échec journalisé de la sonde `exec` de chaque instance.
+    probes: Mutex<BTreeMap<String, String>>,
+    /// Le disque sait plafonner les volumes.
+    quotas: bool,
 }
 
 /// Pilote partagé (clonable : réconciliateur, DNS, proxy).
@@ -152,6 +157,39 @@ fn runtime_err(e: ruche_runtime::RuntimeError) -> String {
 
 fn net_err(e: ruche_net::NetError) -> String {
     err(e.code(), e)
+}
+
+/// `1,5 Gio`, à une décimale.
+fn human(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 3] = [("Gio", 1 << 30), ("Mio", 1 << 20), ("Kio", 1 << 10)];
+    let (unit, n) = UNITS
+        .into_iter()
+        .find(|(_, n)| bytes >= *n)
+        .unwrap_or(("Kio", 1 << 10));
+    let tenths = bytes / (n / 10).max(1);
+    match tenths % 10 {
+        0 => format!("{} {unit}", tenths / 10),
+        d => format!("{},{d} {unit}", tenths / 10),
+    }
+}
+
+/// Volume sans plafond alors qu'il devrait en avoir un, ou presque plein.
+fn size_warning(name: &str, size: u64, usage: Option<quota::Usage>) -> Option<String> {
+    let max = human(size);
+    match usage {
+        Some(u) if u.limit.is_some_and(|l| u.used / 9 >= l / 10) => Some(format!(
+            "volume `{name}` presque plein : {} sur {max}",
+            human(u.used)
+        )),
+        Some(u) if u.limit.is_some() => None,
+        Some(u) if u.used > size => Some(format!(
+            "volume `{name}` : {} occupés pour une taille de {max}, laissé sans plafond ; augmentez `size`, ou libérez de la place puis `ruche restart`",
+            human(u.used)
+        )),
+        _ => Some(format!(
+            "volume `{name}` : taille de {max} imposée au prochain `ruche restart`"
+        )),
+    }
 }
 
 /// Dossiers en mémoire : ceux du service, puis ceux que l'image déclare
@@ -174,6 +212,44 @@ fn all_tmpfs(spec: &ServiceSpec, image: &ImageConfig) -> Vec<String> {
         }
     }
     out
+}
+
+/// Réglages de l'image, avec la commande de démarrage du service. Comme sous
+/// Kubernetes, `command` remplace `ENTRYPOINT` et `CMD`, `args` le seul `CMD`.
+fn started(spec: &ServiceSpec, image: &ImageConfig) -> ImageConfig {
+    let mut image = image.clone();
+    if let Some(c) = &spec.command {
+        image.entrypoint = c.clone();
+        image.cmd.clear();
+    }
+    if let Some(a) = &spec.args {
+        image.cmd = a.clone();
+    }
+    image
+}
+
+/// Variables qui mènent au proxy de sortie, seul chemin vers l'extérieur.
+/// `voisins` : noms courts à joindre sans lui. Ce que `declared` donne déjà, en
+/// majuscules ou en minuscules, n'est pas touché.
+///
+/// Pas de `HTTP_PROXY` : ce proxy ne prend que des tunnels.
+pub(crate) fn proxy_env<'a>(
+    gateway: Ipv4Addr,
+    voisins: &[String],
+    declared: impl Iterator<Item = &'a str>,
+) -> Vec<(String, String)> {
+    let declared: Vec<String> = declared.map(str::to_ascii_lowercase).collect();
+    let direct = ["localhost", "127.0.0.1", ".internal"]
+        .into_iter()
+        .chain(voisins.iter().map(String::as_str));
+    let vars = [
+        ("https_proxy", format!("http://{gateway}:{EGRESS_PORT}")),
+        ("no_proxy", direct.collect::<Vec<_>>().join(",")),
+    ];
+    vars.into_iter()
+        .filter(|(k, _)| !declared.iter().any(|d| d == k))
+        .flat_map(|(k, v)| [(k.to_ascii_uppercase(), v.clone()), (k.to_owned(), v)])
+        .collect()
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
@@ -207,6 +283,13 @@ impl RuntimeDriver {
                 }
             }
         }
+        std::fs::create_dir_all(&paths.volumes).map_err(|e| err("R0901", e))?;
+        let quotas = quota::enable(&paths.volumes);
+        if let Err(e) = &quotas {
+            ruche_journal::warn!(
+                "la taille des volumes ne sera pas imposée, ce disque n'a pas de quotas : {e}"
+            );
+        }
         let archive = Archive::new(paths.journaux.clone());
         archive.trim();
         Ok(Self(Arc::new(Inner {
@@ -222,6 +305,8 @@ impl RuntimeDriver {
             stopped: Mutex::new(BTreeSet::new()),
             twins: Mutex::new(BTreeMap::new()),
             reported: Mutex::new(BTreeSet::new()),
+            probes: Mutex::new(BTreeMap::new()),
+            quotas: quotas.is_ok(),
         })))
     }
 
@@ -299,6 +384,15 @@ impl RuntimeDriver {
     /// Vrai tant que l'instance tourne.
     pub fn alive(&self, id: &str) -> bool {
         matches!(self.0.rt.status(id), InstanceStatus::Running(_))
+    }
+
+    /// Lance une commande dans une instance, avec les droits de l'application.
+    pub fn exec(
+        &self,
+        id: &str,
+        cmd: &[String],
+    ) -> Result<(ruche_runtime::Input, ruche_runtime::Program), String> {
+        self.0.rt.exec(id, cmd, true).map_err(runtime_err)
     }
 
     /// Plage d'uid d'une instance.
@@ -510,6 +604,11 @@ impl RuntimeDriver {
         }
     }
 
+    /// Ponts de tous les projets connus de ce nœud.
+    pub async fn bridges(&self) -> Vec<String> {
+        self.0.alloc.lock().await.ipam.bridges()
+    }
+
     /// Réseaux des projets qui ont au moins une instance ou une session jumelle.
     pub async fn projects(&self) -> Vec<(NamespacePath, ProjectNet)> {
         let namespaces: BTreeSet<String> = self
@@ -600,20 +699,27 @@ impl RuntimeDriver {
             .volume_key(&spec.namespace, VOLUME_LABEL)
             .await
             .map_err(|_| err("R0904", "Ruche est verrouillé : volumes inaccessibles"))?;
-        let wanted: Vec<(String, String)> = spec
+        let quotas = self.0.quotas;
+        let wanted: Vec<_> = spec
             .volumes
             .iter()
-            .map(|(n, v)| (n.to_string(), v.path.clone()))
+            .map(|(n, v)| (n.to_string(), v.path.clone(), v.size))
             .collect();
         tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&root).map_err(|e| err("R0901", e))?;
             let id = volume::add_key(&root, &key).map_err(runtime_err)?;
             let mut out = Vec::new();
-            for (name, target) in wanted {
+            for (name, target, size) in wanted {
                 let host =
                     volume::ensure_volume(&root, &owner, &name, &id, range).map_err(runtime_err)?;
                 if let Some(e) = epoch {
                     volume::write_fence(&host, e).map_err(runtime_err)?;
+                }
+                if quotas {
+                    // Sans plafond, le service marche : le dire vaut mieux que l'arrêter.
+                    if let Err(e) = quota::prepare(&host, size.map(|s| s.0)) {
+                        ruche_journal::error!("taille du volume {owner}/{name} non imposée : {e}");
+                    }
                 }
                 out.push(VolumeMount { host, target });
             }
@@ -621,6 +727,31 @@ impl RuntimeDriver {
         })
         .await
         .map_err(|e| err("R0901", e))?
+    }
+
+    /// Ce qu'il faut savoir de la place des volumes d'un service.
+    pub fn volume_warnings(&self, spec: &ServiceSpec) -> Vec<String> {
+        let owner = format!("{}/{}", spec.namespace, spec.name);
+        let sized = spec
+            .volumes
+            .iter()
+            .filter_map(|(n, v)| Some((n, v.size?.0)));
+        sized
+            .filter_map(|(name, size)| {
+                if !self.0.quotas {
+                    return Some(format!(
+                        "volume `{name}` : taille non imposée, le disque de Ruche n'a pas de quotas"
+                    ));
+                }
+                let dir = volume::volume_dir(&self.0.paths.volumes, &owner, name.as_str());
+                // Illisible : la création du volume l'a déjà dit au journal.
+                let usage = quota::usage(&dir).ok()?;
+                if usage.is_none() && !dir.exists() {
+                    return None;
+                }
+                size_warning(name.as_str(), size, usage)
+            })
+            .collect()
     }
 
     async fn create_inner(
@@ -657,8 +788,7 @@ impl RuntimeDriver {
         let root = self.0.paths.volumes.clone();
         let volumes = self.volumes(spec, root, owner, range, epoch).await?;
 
-        let dir = self.0.paths.instances.join(id);
-        std::fs::create_dir_all(&dir).map_err(|e| err("R0901", e))?;
+        let dir = self.0.rt.prepare_instance(id).map_err(runtime_err)?;
         let info = NetInfo {
             namespace: ns.to_string(),
             addr,
@@ -801,11 +931,19 @@ impl RuntimeDriver {
         .map_err(|e| err("R0901", e))?
         .map_err(runtime_err)?;
 
+        let image = started(spec, &layers.config);
+        let mut env = env.to_vec();
+        let of_image = layers.config.env.iter();
+        let declared = of_image
+            .filter_map(|e| Some(e.split_once('=')?.0))
+            .chain(env.iter().map(|(k, _)| k.as_str()));
+        let proxy = proxy_env(gateway, &self.service_names(&spec.namespace), declared);
+        env.extend(proxy.iter().cloned());
         let cfg = ContainerConfig {
             id: id.to_string(),
             hostname: spec.name.to_string(),
-            image: &layers.config,
-            env: env.to_vec(),
+            image: &image,
+            env,
             files: files.to_vec(),
             cpu: spec.resources.cpu,
             memory: spec.resources.memory,
@@ -813,6 +951,13 @@ impl RuntimeDriver {
         };
         let (mut cs, secret) =
             build_spec(&cfg, &rootfs, range, Some(netns)).map_err(runtime_err)?;
+        cs.exec_env
+            .extend(spec.env.iter().filter_map(|(k, v)| match v {
+                EnvValue::Plain(v) => Some(format!("{k}={v}")),
+                EnvValue::Secret(_) => None,
+            }));
+        cs.exec_env
+            .extend(proxy.iter().map(|(k, v)| format!("{k}={v}")));
         // Un volume neuf prend le propriétaire et le mode du dossier de l'image
         // à ce chemin (postgres : 1777, l'entrée passe ensuite en uid 70),
         // sinon l'utilisateur de l'image (n8n : uid 1000). Un volume déjà
@@ -841,6 +986,16 @@ impl RuntimeDriver {
             });
         }
         Ok((cs, secret))
+    }
+
+    /// Services du projet, joignables par leur nom court.
+    pub(crate) fn service_names(&self, ns: &NamespacePath) -> Vec<String> {
+        let state = self.0.state.read();
+        let services = state.list(Kind::Service, Some(ns));
+        services
+            .into_iter()
+            .map(|v| v.value.key().name.to_string())
+            .collect()
     }
 
     fn cleanup(&self, id: &str) -> Result<(), String> {
@@ -966,29 +1121,67 @@ impl Driver for RuntimeDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        self.probes().remove(id);
         Ok(())
     }
 
     fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture {
-        let (ip, probe) = (self.addr(id), probe.clone());
+        let (this, id, probe) = (self.clone(), id.to_owned(), probe.clone());
+        let ip = self.addr(&id);
         Box::pin(async move {
-            let Some(ip) = ip else {
-                return Err("instance sans adresse réseau".into());
+            let at = |port: u16| match ip {
+                Some(ip) => Ok(SocketAddr::from((ip, port))),
+                None => Err("instance sans adresse réseau".to_string()),
             };
-            let at = |port: u16| SocketAddr::from((ip, port));
             match probe {
-                Probe::Tcp { port } => ruche_reconcile::probe::tcp(at(port), timeout).await,
+                Probe::Tcp { port } => ruche_reconcile::probe::tcp(at(port)?, timeout).await,
                 Probe::Http { path, port } => {
-                    ruche_reconcile::probe::http(at(port), &path, timeout).await
+                    ruche_reconcile::probe::http(at(port)?, &path, timeout).await
                 }
-                // Pas encore au jalon 1 : les services utilisent HTTP ou TCP.
-                Probe::Exec { .. } => Err("sonde « exec » pas encore disponible".into()),
+                Probe::Exec { cmd } => this.probe_exec(&id, &cmd, timeout).await,
             }
         })
     }
 }
 
 impl RuntimeDriver {
+    /// Réussit si `cmd`, lancée dans l'instance, sort avec le code 0 dans le délai ;
+    /// au-delà, elle est tuée. L'erreur dit pourquoi. Ce qu'elle écrit n'est gardé nulle part.
+    async fn probe_exec(&self, id: &str, cmd: &[String], timeout: Duration) -> Result<(), String> {
+        let run = async {
+            let (mut input, program) = self.0.rt.exec(id, cmd, false)?;
+            // L'assistant a pu partir déjà : son message dira pourquoi.
+            let _ = input.close().await;
+            program.wait().await
+        };
+        let (broken, why) = match tokio::time::timeout(timeout, run).await {
+            Ok(Ok(0)) => {
+                self.probes().remove(id);
+                return Ok(());
+            }
+            Ok(Ok(code)) => (false, format!("code {code}")),
+            Ok(Err(e)) => (true, runtime_err(e)),
+            Err(_) => (
+                false,
+                format!("sans réponse en {} s", timeout.as_secs_f32()),
+            ),
+        };
+        // La même sonde échoue à chaque passage : une ligne suffit.
+        let known = self.probes().insert(id.to_owned(), why.clone());
+        if known.as_ref() != Some(&why) {
+            if broken && self.alive(id) {
+                ruche_journal::warn!("sonde de {id} : {why}");
+            } else {
+                ruche_journal::detail!("sonde de {id} en échec : {why}");
+            }
+        }
+        Err(why)
+    }
+
+    fn probes(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
+        self.0.probes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Journalise une fin d'instance non demandée : code et dernières lignes
     /// de sa sortie, pour que l'exploitant voie pourquoi elle redémarre.
     fn report_exit(&self, id: &str, code: Option<i32>) {
@@ -1040,15 +1233,86 @@ mod tests {
     use super::*;
 
     #[test]
-    fn image_tmpfs_labels_join_those_of_the_service() {
+    fn size_warnings_name_the_remedy() {
+        const G: u64 = 1 << 30;
+        let w = |used, limit| size_warning("data", 5 * G, Some(quota::Usage { used, limit }));
+        assert_eq!(w(4 * G, Some(5 * G)), None);
+        let full = w(5 * G - G / 4, Some(5 * G)).unwrap();
+        assert!(full.contains("presque plein : 4,7 Gio sur 5 Gio"), "{full}");
+        let over = w(6 * G, None).unwrap();
+        assert!(over.contains("sans plafond") && over.contains("`size`"));
+        // De la place a été libérée, ou volume pas encore pris en compte.
+        assert!(w(4 * G, None).unwrap().contains("ruche restart"));
+        let new = size_warning("data", 5 * G, None);
+        assert!(new.unwrap().contains("ruche restart"));
+        assert_eq!(human(1536), "1,5 Kio");
+        assert_eq!(human(0), "0 Kio");
+    }
+
+    #[test]
+    fn proxy_env_leaves_declared_variables_alone() {
+        let gw = Ipv4Addr::new(10, 88, 3, 1);
+        let names = |e: Vec<(String, String)>| e.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        let all = proxy_env(gw, &["postgres".into()], ["PORT"].into_iter());
+        let (url, direct) = (
+            "http://10.88.3.1:3128",
+            "localhost,127.0.0.1,.internal,postgres",
+        );
+        let want = [
+            ("HTTPS_PROXY", url),
+            ("https_proxy", url),
+            ("NO_PROXY", direct),
+            ("no_proxy", direct),
+        ];
+        assert_eq!(all, want.map(|(k, v)| (k.to_owned(), v.to_owned())));
+        // Les outils préfèrent l'une ou l'autre casse : les deux restent au service.
+        let e = proxy_env(gw, &[], ["HTTPS_PROXY"].into_iter());
+        assert_eq!(names(e), ["NO_PROXY", "no_proxy"]);
+        let e = proxy_env(gw, &[], ["https_proxy", "No_Proxy"].into_iter());
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn service_command_replaces_that_of_the_image() {
+        let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let image = ImageConfig {
+            entrypoint: words(&["entree.sh"]),
+            cmd: words(&["postgres"]),
+            ..ImageConfig::default()
+        };
+        let mut s = service("");
+        for (command, args, want) in [
+            (None, None, &["entree.sh", "postgres"][..]),
+            (
+                None,
+                Some(&["postgres", "-c", "x=1"][..]),
+                &["entree.sh", "postgres", "-c", "x=1"],
+            ),
+            (None, Some(&[][..]), &["entree.sh"]),
+            (Some(&["autre"][..]), None, &["autre"]),
+            (Some(&["autre"][..]), Some(&["a"][..]), &["autre", "a"]),
+        ] {
+            (s.command, s.args) = (command.map(words), args.map(words));
+            let i = started(&s, &image);
+            assert_eq!([i.entrypoint, i.cmd].concat(), want);
+        }
+    }
+
+    fn service(top: &str) -> ServiceSpec {
         let pin = "0".repeat(64);
         let src = format!(
-            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\ntmpfs = [\"/var/log/x\"]\n[image]\nref = \"docker.io/x/y@sha256:{pin}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.d]\npath = \"/data\"\n"
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\n{top}\n[image]\nref = \"docker.io/x/y@sha256:{pin}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.d]\npath = \"/data\"\n"
         );
         let l = ruche_config::load(Path::new("s"), &src).unwrap();
-        let Object::Service(s) = l.object else {
-            unreachable!()
-        };
+        match l.object {
+            Object::Service(s) => s,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn image_tmpfs_labels_join_those_of_the_service() {
+        let s = service("tmpfs = [\"/var/log/x\"]");
         let mut image = ImageConfig::default();
         assert_eq!(all_tmpfs(&s, &image), ["/var/log/x"]);
         let label = "/var/cache/nginx,/data/tmp,/data,/var/log,/run/x,/proc/x,/a/../etc,/var/cache/nginx,relatif";

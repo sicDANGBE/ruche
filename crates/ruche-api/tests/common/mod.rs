@@ -176,6 +176,19 @@ pub struct FakeOperator {
     pub previous: std::sync::Mutex<Option<LogFile>>,
     pub views: std::sync::Mutex<std::collections::BTreeMap<String, ServiceView>>,
     pub restarted: std::sync::Mutex<Vec<String>>,
+    /// Instances prêtes.
+    pub ready: std::sync::Mutex<Vec<String>>,
+    /// Chargements : instance, commande, données reçues, fin annoncée.
+    pub loads: Arc<std::sync::Mutex<Vec<Load>>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Load {
+    pub instance: String,
+    pub command: Vec<String>,
+    pub data: Vec<u8>,
+    pub whole: bool,
+    pub over: bool,
 }
 
 impl Operator for FakeOperator {
@@ -193,6 +206,59 @@ impl Operator for FakeOperator {
 
     fn restart(&self, ns: &NamespacePath, name: &Name) {
         self.restarted.lock().unwrap().push(format!("{ns}/{name}"));
+    }
+
+    fn ready(&self, _: &NamespacePath, _: &Name) -> Vec<String> {
+        self.ready.lock().unwrap().clone()
+    }
+
+    /// Reçoit jusqu'à la fin, puis sort avec le code 0. `STOP` dans les
+    /// données : sort tout de suite avec le code 3.
+    fn load(&self, instance: &str, command: &[String]) -> Result<Live, OpenError> {
+        if instance == "cassee" {
+            return Err(OpenError("instance partie".into()));
+        }
+        let (input, mut rx) = tokio::sync::mpsc::channel(4);
+        let (tx, output) = tokio::sync::mpsc::channel(4);
+        let all = self.loads.clone();
+        let me = {
+            let mut l = all.lock().unwrap();
+            l.push(Load {
+                instance: instance.into(),
+                command: command.to_vec(),
+                ..Load::default()
+            });
+            l.len() - 1
+        };
+        tokio::spawn(async move {
+            let code = loop {
+                let t = rx.recv().await;
+                let mut l = all.lock().unwrap();
+                match t {
+                    Some(Trame::Donnees(d)) => {
+                        l[me].data.extend(&d);
+                        if d.windows(4).any(|w| w == b"STOP") {
+                            break 3;
+                        }
+                    }
+                    Some(Trame::Fin) => {
+                        l[me].whole = true;
+                        break 0;
+                    }
+                    Some(t) => panic!("{t:?}"),
+                    None => {
+                        l[me].over = true;
+                        return;
+                    }
+                }
+            };
+            let _ = tx
+                .send(Trame::Donnees(b"sortie-confidentielle\n".to_vec()))
+                .await;
+            let raison = "terminé".to_owned();
+            let _ = tx.send(Trame::Cloture { raison, code }).await;
+        });
+        Ok(Live { input, output })
     }
 }
 
@@ -341,6 +407,7 @@ impl Env {
             keys: TraceKeys::with_clock(self.state.clone(), sealer.clone(), clock),
             debugger: self.debugger.clone(),
             operator: self.operator.clone(),
+            noeuds: Arc::new(ruche_api::SansNoeuds),
             images: self.images.clone(),
             journal: self.dir.path().to_owned(),
             sessions: self.sessions.clone(),

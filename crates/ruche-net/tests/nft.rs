@@ -3,7 +3,9 @@ use ruche_net::nft::{self, Chain, FirewallSpec, Match, Verdict, rules};
 fn spec(open: &[u16]) -> FirewallSpec {
     FirewallSpec {
         bridge_prefix: "rb-".into(),
+        bridges: vec![],
         bridge_tcp_ports: vec![3128],
+        daemon_uid: 0,
         range: (30000, 30299),
         open_ports: open.to_vec(),
     }
@@ -78,6 +80,35 @@ fn containers_reach_only_dns_and_proxy_on_host() {
 }
 
 #[test]
+fn a_bridge_reaches_itself_and_nothing_else() {
+    let mut s = spec(&[]);
+    s.bridges = vec!["rb-aaaaaaaa".into(), "rb-bbbbbbbb".into()];
+    assert_eq!(
+        text(&s, Chain::Forward),
+        [
+            "iifname \"rb-aaaaaaaa\" oifname \"rb-aaaaaaaa\" accept",
+            "iifname \"rb-bbbbbbbb\" oifname \"rb-bbbbbbbb\" accept",
+            "iifname \"rb-*\" drop",
+            "oifname \"rb-*\" drop"
+        ]
+    );
+}
+
+#[test]
+fn host_reaches_containers_only_from_the_daemon_account() {
+    let mut s = spec(&[]);
+    s.daemon_uid = 990;
+    assert_eq!(
+        text(&s, Chain::Output),
+        [
+            "oifname \"rb-*\" ct state established,related accept",
+            "oifname \"rb-*\" meta skuid 990 accept",
+            "oifname \"rb-*\" drop",
+        ]
+    );
+}
+
+#[test]
 fn nft_messages_golden() {
     let bytes = nft::batch_bytes(&spec(&[30010]), 1);
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -92,7 +123,8 @@ fn nft_messages_golden() {
 #[test]
 #[ignore = "root + nf_tables : lancé dans la VM (RUCHE_IT=1)"]
 fn applied_ruleset_matches_nft_listing() {
-    let s = spec(&[30010]);
+    let mut s = spec(&[30010]);
+    s.bridges = vec!["rb-aaaaaaaa".into()];
     nft::apply(&s).unwrap();
     nft::apply(&s).unwrap(); // idempotent : la table est remplacée
     let out = std::process::Command::new("nft")
@@ -113,6 +145,10 @@ fn applied_ruleset_matches_nft_listing() {
     );
     assert!(
         listing.contains("type filter hook forward priority filter; policy accept;"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("type filter hook output priority filter; policy accept;"),
         "{listing}"
     );
 }

@@ -24,6 +24,7 @@ const NFT_REG_1: u32 = 1;
 const NFT_META_L4PROTO: u32 = 16;
 const NFT_META_IIFNAME: u32 = 6;
 const NFT_META_OIFNAME: u32 = 7;
+const NFT_META_SKUID: u32 = 10;
 const NFT_PAYLOAD_TRANSPORT: u32 = 2;
 const NFT_CT_STATE: u32 = 0;
 const NFT_CMP_EQ: u32 = 0;
@@ -35,6 +36,7 @@ const NF_DROP: u32 = 0;
 const NF_ACCEPT: u32 = 1;
 const NF_INET_LOCAL_IN: u32 = 1;
 const NF_INET_FORWARD: u32 = 2;
+const NF_INET_LOCAL_OUT: u32 = 3;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 
@@ -45,6 +47,8 @@ pub enum Chain {
     Input,
     /// Traversant l'hôte.
     Forward,
+    /// Émis par l'hôte.
+    Output,
 }
 
 impl Chain {
@@ -52,12 +56,14 @@ impl Chain {
         match self {
             Self::Input => "input",
             Self::Forward => "forward",
+            Self::Output => "output",
         }
     }
     fn hook(self) -> u32 {
         match self {
             Self::Input => NF_INET_LOCAL_IN,
             Self::Forward => NF_INET_FORWARD,
+            Self::Output => NF_INET_LOCAL_OUT,
         }
     }
 }
@@ -93,8 +99,14 @@ pub enum Match {
     IifPrefix(String),
     /// Interface de sortie commençant par ce préfixe.
     OifPrefix(String),
+    /// Interface d'entrée portant exactement ce nom.
+    Iif(String),
+    /// Interface de sortie portant exactement ce nom.
+    Oif(String),
     /// Connexion établie ou liée.
     CtEstablished,
+    /// Socket ouvert par ce compte de l'hôte.
+    SkUid(u32),
     /// Port de destination.
     Dport(L4, u16),
     /// Plage de ports de destination.
@@ -129,7 +141,10 @@ impl Rule {
             parts.push(match m {
                 Match::IifPrefix(p) => format!("iifname \"{p}*\""),
                 Match::OifPrefix(p) => format!("oifname \"{p}*\""),
+                Match::Iif(n) => format!("iifname \"{n}\""),
+                Match::Oif(n) => format!("oifname \"{n}\""),
                 Match::CtEstablished => "ct state established,related".into(),
+                Match::SkUid(u) => format!("meta skuid {u}"),
                 Match::Dport(l, p) => format!("{} dport {p}", l.name()),
                 Match::DportRange(l, a, b) => format!("{} dport {a}-{b}", l.name()),
             });
@@ -147,8 +162,15 @@ impl Rule {
 pub struct FirewallSpec {
     /// Préfixe des ponts des projets.
     pub bridge_prefix: String,
+    /// Ponts des projets. Le trafic d'un pont vers lui-même (deux instances du
+    /// même projet) passe : il ne traverse cette table que si `br_netfilter`
+    /// est chargé, ce que fait Kubernetes.
+    pub bridges: Vec<String>,
     /// Ports TCP de l'hôte joignables depuis les conteneurs (proxy de sortie) ; DNS toujours permis.
     pub bridge_tcp_ports: Vec<u16>,
+    /// Seul compte de l'hôte qui peut ouvrir une connexion vers les
+    /// conteneurs : celui du démon (proxy, sondes).
+    pub daemon_uid: u32,
     /// Plage du cluster (fermée par défaut).
     pub range: (u16, u16),
     /// Ports de la plage ouverts (attribués à une porte `tls`).
@@ -203,12 +225,32 @@ pub fn rules(spec: &FirewallSpec) -> Vec<Rule> {
         vec![DportRange(L4::Udp, spec.range.0, spec.range.1)],
         Verdict::Drop,
     ));
+    for b in &spec.bridges {
+        out.push(r(
+            Chain::Forward,
+            vec![Iif(b.clone()), Oif(b.clone())],
+            Verdict::Accept,
+        ));
+    }
     out.push(r(Chain::Forward, vec![br()], Verdict::Drop));
     out.push(r(
         Chain::Forward,
         vec![OifPrefix(spec.bridge_prefix.clone())],
         Verdict::Drop,
     ));
+    // Depuis l'hôte : les réponses (DNS, proxy de sortie) et le démon.
+    let to_br = || OifPrefix(spec.bridge_prefix.clone());
+    out.push(r(
+        Chain::Output,
+        vec![to_br(), CtEstablished],
+        Verdict::Accept,
+    ));
+    out.push(r(
+        Chain::Output,
+        vec![to_br(), SkUid(spec.daemon_uid)],
+        Verdict::Accept,
+    ));
+    out.push(r(Chain::Output, vec![to_br()], Verdict::Drop));
     out
 }
 
@@ -285,6 +327,18 @@ fn encode_rule(rule: &Rule) -> Msg {
                 meta(&mut m, key);
                 cmp(&mut m, NFT_CMP_EQ, p.as_bytes());
             }
+            Match::Iif(n) | Match::Oif(n) => {
+                let key = if matches!(x, Match::Iif(_)) {
+                    NFT_META_IIFNAME
+                } else {
+                    NFT_META_OIFNAME
+                };
+                // Nom complet : comparé sur IFNAMSIZ octets, zéros compris.
+                let mut name = [0u8; 16];
+                name[..n.len()].copy_from_slice(n.as_bytes());
+                meta(&mut m, key);
+                cmp(&mut m, NFT_CMP_EQ, &name);
+            }
             Match::CtEstablished => {
                 expr(&mut m, "ct", |m| {
                     m.attr_be32(2, NFT_CT_STATE); // NFTA_CT_KEY
@@ -298,6 +352,10 @@ fn encode_rule(rule: &Rule) -> Msg {
                     data(m, 5, &0u32.to_ne_bytes());
                 });
                 cmp(&mut m, NFT_CMP_NEQ, &0u32.to_ne_bytes());
+            }
+            Match::SkUid(u) => {
+                meta(&mut m, NFT_META_SKUID);
+                cmp(&mut m, NFT_CMP_EQ, &u.to_ne_bytes());
             }
             Match::Dport(l4, p) => {
                 dport(&mut m, *l4);
@@ -330,24 +388,25 @@ fn encode_rule(rule: &Rule) -> Msg {
     m
 }
 
+fn table(ty: u16, flags: u16) -> Msg {
+    let mut m = nft(ty, flags);
+    m.attr_str(1, TABLE);
+    m
+}
+
+fn edge(ty: u16) -> Msg {
+    nfgen(ty, F_REQUEST, NFPROTO_UNSPEC, NFNL_SUBSYS_NFTABLES)
+}
+
 /// Lot complet de messages (début de lot, table, chaînes, règles, fin de lot).
 pub fn batch(spec: &FirewallSpec) -> Vec<Msg> {
-    let mut msgs = Vec::new();
-    msgs.push(nfgen(
-        NFNL_MSG_BATCH_BEGIN,
-        F_REQUEST,
-        NFPROTO_UNSPEC,
-        NFNL_SUBSYS_NFTABLES,
-    ));
-    let table = |ty, flags| {
-        let mut m = nft(ty, flags);
-        m.attr_str(1, TABLE);
-        m
-    };
-    msgs.push(table(NFT_MSG_NEWTABLE, F_CREATE));
-    msgs.push(table(NFT_MSG_DELTABLE, 0));
-    msgs.push(table(NFT_MSG_NEWTABLE, F_CREATE));
-    for chain in [Chain::Input, Chain::Forward] {
+    let mut msgs = vec![
+        edge(NFNL_MSG_BATCH_BEGIN),
+        table(NFT_MSG_NEWTABLE, F_CREATE),
+        table(NFT_MSG_DELTABLE, 0),
+        table(NFT_MSG_NEWTABLE, F_CREATE),
+    ];
+    for chain in [Chain::Input, Chain::Forward, Chain::Output] {
         let mut m = nft(NFT_MSG_NEWCHAIN, F_CREATE);
         m.attr_str(1, TABLE); // NFTA_CHAIN_TABLE
         m.attr_str(3, chain.name()); // NFTA_CHAIN_NAME
@@ -362,12 +421,7 @@ pub fn batch(spec: &FirewallSpec) -> Vec<Msg> {
     for r in rules(spec) {
         msgs.push(encode_rule(&r));
     }
-    msgs.push(nfgen(
-        NFNL_MSG_BATCH_END,
-        F_REQUEST,
-        NFPROTO_UNSPEC,
-        NFNL_SUBSYS_NFTABLES,
-    ));
+    msgs.push(edge(NFNL_MSG_BATCH_END));
     msgs
 }
 
@@ -382,14 +436,29 @@ pub fn batch_bytes(spec: &FirewallSpec, seq: u32) -> Vec<u8> {
 
 /// Remplace atomiquement la table `inet ruche`.
 pub fn apply(spec: &FirewallSpec) -> Result<(), NetError> {
+    send(&batch(spec), "application du pare-feu")
+}
+
+/// Retire la table `inet ruche`. Sans effet si elle n'existe pas.
+pub fn remove() -> Result<(), NetError> {
+    // La créer d'abord évite une erreur si elle manque ; le lot est atomique.
+    let msgs = [
+        edge(NFNL_MSG_BATCH_BEGIN),
+        table(NFT_MSG_NEWTABLE, F_CREATE),
+        table(NFT_MSG_DELTABLE, 0),
+        edge(NFNL_MSG_BATCH_END),
+    ];
+    send(&msgs, "retrait du pare-feu")
+}
+
+fn send(msgs: &[Msg], what: &str) -> Result<(), NetError> {
     let sock =
         Socket::open(NETLINK_NETFILTER).map_err(|e| NetError::netlink("socket nf_tables", e))?;
-    let msgs = batch(spec);
     let numbered: Vec<(u32, &Msg)> = msgs
         .iter()
         .enumerate()
         .map(|(i, m)| (i as u32 + 1, m))
         .collect();
     sock.transact(&numbered)
-        .map_err(|e| NetError::netlink("application du pare-feu", e))
+        .map_err(|e| NetError::netlink(what, e))
 }

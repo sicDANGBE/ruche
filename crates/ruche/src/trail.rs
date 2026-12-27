@@ -179,7 +179,9 @@ mod tests {
             let state = StateNode::open(&raft, 1, Options::default());
             let state = Arc::new(state.await.unwrap());
             let (shares, check) = init_keys(&state).await.unwrap();
-            let ring = Keyring::new(state.clone(), check);
+            let path = dir.path().join("master.check");
+            check.save(&path).unwrap();
+            let ring = Keyring::new(state.clone(), path);
             ring.unlock(&[shares[0].to_text(), shares[1].to_text()])
                 .unwrap();
             let s3 = FakeS3::start().await;

@@ -301,6 +301,18 @@ fn tmpfs_size_is_read_and_fits_the_service_memory() {
     }
 }
 
+#[test]
+fn volume_size_without_unit_is_refused() {
+    let with = |size: &str| {
+        load_str(&format!(
+            "{}\n[volumes.data]\npath = \"/data\"\nsize = \"{size}\"\n",
+            service_top("")
+        ))
+    };
+    assert_eq!(codes(&with("5").unwrap_err()), ["R0214"]);
+    assert!(with("1Mi").is_ok());
+}
+
 const SECRETS: &str = "\n[secrets]\ndb-url = \"/run/secrets/db\"\n";
 
 #[test]
@@ -513,4 +525,77 @@ fn namespace_trace_copy() {
         let d = ns(&good.replace(from, to)).unwrap_err();
         assert_eq!(codes(&d), ["R0260"], "{to}");
     }
+}
+
+fn spec(src: &str) -> ruche_config::ServiceSpec {
+    let Object::Service(s) = load_str(src).unwrap_or_else(|d| panic!("{d:#?}")).object else {
+        panic!()
+    };
+    s
+}
+
+fn words(v: &Option<Vec<String>>) -> Option<Vec<&str>> {
+    v.as_ref().map(|v| v.iter().map(String::as_str).collect())
+}
+
+#[test]
+fn start_and_load_commands_are_read() {
+    let s = spec(&service(PROBE));
+    assert_eq!((&s.command, &s.args, &s.load), (&None, &None, &None));
+    let src = service(&format!(
+        "{PROBE}\n[load]\ncommand = [\"psql\", \"-U\", \"postgres\"]\n"
+    ))
+    .replace(
+        "[image]",
+        "command = [\"docker-entrypoint.sh\"]\nargs = [\"postgres\", \"-c\", \"shared_buffers=256MB\"]\n[image]",
+    );
+    let s = spec(&src);
+    assert_eq!(words(&s.command).unwrap(), ["docker-entrypoint.sh"]);
+    assert_eq!(
+        words(&s.args).unwrap(),
+        ["postgres", "-c", "shared_buffers=256MB"]
+    );
+    assert_eq!(words(&s.load).unwrap(), ["psql", "-U", "postgres"]);
+    // `args = []` retire le CMD de l'image.
+    assert_eq!(spec(&service_top("args = []")).args, Some(vec![]));
+}
+
+#[test]
+fn commands_without_a_program_are_refused() {
+    for bad in [
+        "command = []",
+        "command = [\"\"]",
+        "command = [\"a\\u0000\"]",
+    ] {
+        let d = load_str(&service_top(bad)).unwrap_err();
+        assert_eq!(codes(&d), ["R0207"], "{bad}");
+    }
+    let d = load_str(&service_top("args = [\"a\\u0000b\"]")).unwrap_err();
+    assert_eq!(codes(&d), ["R0207"]);
+    let d = load_str(&service("\n[probe]\nexec = []\n")).unwrap_err();
+    assert_eq!(codes(&d), ["R0207"]);
+    let d = load_str(&service(&format!("{PROBE}\n[load]\n"))).unwrap_err();
+    assert_eq!(codes(&d), ["R0106"]);
+    let d = load_str(&service_top("command = \"postgres -c x=1\"")).unwrap_err();
+    assert_eq!(codes(&d), ["R0107"], "une chaîne n'est pas découpée");
+}
+
+/// Une commande se lit dans `ruche get`, dans l'audit et dans `ps`.
+#[test]
+fn secrets_written_in_a_command_are_reported() {
+    let url = "postgres://u:motdepasse@db/x";
+    for src in [
+        service_top(&format!("args = [\"{url}\"]")),
+        service(&format!("\n[probe]\nexec = [\"psql\", \"{url}\"]\n")),
+        service(&format!(
+            "{PROBE}\n[load]\ncommand = [\"psql\", \"{url}\"]\n"
+        )),
+    ] {
+        let l = load_str(&src).unwrap();
+        let c = codes(&l.warnings);
+        assert_eq!(c, ["W0203"], "{src}");
+        assert!(!l.warnings[0].message.contains("motdepasse"));
+    }
+    let l = load_str(&service_top("args = [\"-c\", \"shared_buffers=256MB\"]")).unwrap();
+    assert!(l.warnings.is_empty(), "{:?}", l.warnings);
 }

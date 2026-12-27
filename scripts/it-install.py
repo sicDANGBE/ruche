@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Essaie `ruche install` et `ruche uninstall` pour de vrai, sur une machine JETABLE.
+
+Installe par la ligne de commande publique (servie en local), met à jour, retire,
+réinstalle puis efface, avec un service qui tourne et un volume chiffré.
+
+    sudo python3 it-install.py DOSSIER        DOSSIER : install.sh, ruche-<arch>, SHA256SUMS
+
+Demande python3-pexpect, busybox et systemd.
+"""
+
+import functools
+import glob
+import gzip
+import hashlib
+import http.server
+import io
+import json
+import os
+import platform
+import re
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+
+import pexpect
+
+BIN = "/usr/local/bin/ruche"
+IMG = "/var/lib/ruche.img"
+CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
+PORT, REGISTRE = 8099, 8098
+# Des runners de GitHub tiennent déjà 127.0.0.2:443 : écouter partout y est impossible.
+HTTPS = "--https 127.0.0.1:443"
+UNE_LIGNE = (
+    f"cat {{}}/install.sh | RUCHE_URL=http://127.0.0.1:{PORT} "
+    f"{sys.executable} {os.path.abspath(__file__)} --comme-sudo-rs sh -s --"
+)
+
+
+def comme_sudo_rs(cmd):
+    """Lance `cmd` comme le sudo d'Ubuntu 25.10 et suivants quand son entrée est un tube.
+
+    La commande part en arrière-plan du terminal. Quand elle veut le lire, le noyau arrête
+    tout son groupe, et sudo-rs ne réveille que le processus qu'il a lancé."""
+    pid = os.fork()
+    if pid == 0:
+        os.setpgid(0, 0)
+        os.execvp(cmd[0], cmd)
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    while True:
+        _, etat = os.waitpid(pid, os.WUNTRACED)
+        if not os.WIFSTOPPED(etat):
+            sys.exit(os.waitstatus_to_exitcode(etat))
+        with open("/dev/tty", "rb") as tty:
+            os.tcsetpgrp(tty.fileno(), pid)
+        os.kill(pid, signal.SIGCONT)
+
+
+def sh(cmd, code=0, stdin=None):
+    r = subprocess.run(cmd, shell=True, input=stdin, capture_output=True, text=True, check=False)
+    assert code is None or r.returncode == code, f"{cmd} : code {r.returncode}\n{r.stdout}{r.stderr}"
+    return r.stdout + r.stderr
+
+
+def terminal(cmd):
+    print(f"$ {cmd}", flush=True)
+    t = pexpect.spawn("/bin/sh", ["-c", cmd], encoding="utf-8", timeout=180)
+    t.logfile_read = sys.stdout
+    return t
+
+
+def fin(t, code=0):
+    t.expect(pexpect.EOF)
+    t.close()
+    assert t.exitstatus == code, f"code {t.exitstatus}, attendu {code}"
+    return t.before
+
+
+def attendre(quoi, f, delai=120):
+    fin_a = time.time() + delai
+    while time.time() < fin_a:
+        if f():
+            return
+        time.sleep(1)
+    raise AssertionError(f"toujours pas : {quoi}\n" + sh("ruche status; ruche logs -l 30", None))
+
+
+def servir(dossier):
+    class Depot(http.server.SimpleHTTPRequestHandler):
+        """`latest/download/<fichier>`, comme GitHub."""
+
+        def translate_path(self, path):
+            return os.path.join(dossier, os.path.basename(path))
+
+        def log_message(self, *a):
+            pass
+
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Depot)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+
+
+def registre():
+    """Registre d'une seule image : busybox et ses bibliothèques."""
+    busybox = next(p for p in ("/usr/lib/initramfs-tools/bin/busybox", "/bin/busybox") if os.path.exists(p))
+    fichiers = {"bin/busybox": busybox}
+    ldd = subprocess.run(["ldd", busybox], capture_output=True, text=True, check=False).stdout
+    for lib in re.findall(r"(/\S+) \(0x", ldd):
+        fichiers[lib.lstrip("/")] = os.path.realpath(lib)
+    brut = io.BytesIO()
+    with tarfile.open(fileobj=brut, mode="w") as t:
+        for nom, src in fichiers.items():
+            i = tarfile.TarInfo(nom)
+            i.size, i.mode = os.path.getsize(src), 0o755
+            with open(src, "rb") as f:
+                t.addfile(i, f)
+    blobs = {}
+
+    def blob(b, media):
+        d = "sha256:" + hashlib.sha256(b).hexdigest()
+        blobs[d] = b
+        return {"mediaType": media, "digest": d, "size": len(b)}
+
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+    config = {
+        "architecture": arch,
+        "os": "linux",
+        "config": {"User": "1000:1000", "Entrypoint": ["/bin/busybox"]},
+        "rootfs": {"type": "layers", "diff_ids": ["sha256:" + hashlib.sha256(brut.getvalue()).hexdigest()]},
+    }
+    oci = "application/vnd.oci.image."
+    manifeste = {
+        "schemaVersion": 2,
+        "mediaType": oci + "manifest.v1+json",
+        "config": blob(json.dumps(config).encode(), oci + "config.v1+json"),
+        "layers": [blob(gzip.compress(brut.getvalue()), oci + "layer.v1.tar+gzip")],
+    }
+    empreinte = blob(json.dumps(manifeste).encode(), oci + "manifest.v1+json")["digest"]
+
+    class R(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            b = blobs.get(self.path.rsplit("/", 1)[-1])
+            self.send_response(200 if b else 404)
+            if "/manifests/" in self.path:
+                self.send_header("Content-Type", oci + "manifest.v1+json")
+            self.send_header("Content-Length", str(len(b or b"")))
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(b or b"")
+
+        do_HEAD = do_GET
+
+        def log_message(self, *a):
+            pass
+
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", REGISTRE), R)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return f"essai.local/boite@{empreinte}"
+
+
+def verrouille():
+    return json.loads(sh("ruche status --json"))["verrouille"]
+
+
+def objets(image):
+    os.makedirs("/tmp/objets", exist_ok=True)
+    tete = 'api = "ruche/v1"\n'
+    for nom, texte in {
+        "1.toml": 'kind = "namespace"\nname = "a"\nnamespace = "plateforme"\nregistres = ["essai.local"]\n[images]\nniveau = "compat"\n',
+        "2.toml": 'kind = "namespace"\nname = "b"\nnamespace = "a"\n',
+        "3.toml": f'''kind = "service"
+name = "temoin"
+namespace = "a/b"
+args = ["sh", "-c", "echo lancement >> /data/f; while read l; do echo $l; done < /data/f; exec /bin/busybox sleep 100000"]
+[image]
+ref = "{image}"
+[resources]
+cpu = "100m"
+memory = "32Mi"
+[probe]
+exec = ["/bin/busybox", "true"]
+interval = "1s"
+[volumes.data]
+path = "/data"
+size = "64Mi"
+''',
+    }.items():
+        with open(f"/tmp/objets/{nom}", "w", encoding="utf-8") as f:
+            f.write(tete + texte)
+    print(sh("ruche apply -f /tmp/objets"))
+
+
+def lancements():
+    return sh("ruche logs temoin -n a/b", None).count("lancement")
+
+
+def pret():
+    s = json.loads(sh("ruche status --json"))["services"]
+    return any(i["etat"] == "prête" for x in s for i in x["instances"])
+
+
+def taille_imposee():
+    """Le plafond du volume est en vigueur, si le noyau de cette machine le permet."""
+    possible = subprocess.run(["modprobe", "-q", "quota_v2"], check=False).returncode == 0
+    attendre("avertissement à jour", lambda: ("taille non imposée" in sh("ruche status")) != possible)
+    print(f"-- taille imposée : {'oui' if possible else 'non, noyau sans quota_v2'}")
+
+
+def pid():
+    """Le processus du service : le même tant que le conteneur n'est pas relancé."""
+    return sh("pgrep -fx '/bin/busybox sleep 100000'").split()
+
+
+def main():
+    assert not os.path.exists(BIN) and not os.path.exists(IMG), "Ruche est déjà là : machine jetable seulement"
+    dossier = os.path.abspath(sys.argv[1])
+    servir(dossier)
+    image = registre()
+    ligne = UNE_LIGNE.format(dossier)
+
+    print("== refus : rien n'est modifié")
+    r = sh(f"{ligne} {HTTPS}", 1)
+    assert "R0004" in r and not os.path.exists(BIN) and not os.path.exists(IMG), r
+    r = sh(f"{ligne} {HTTPS} --verifier --allow-unencrypted-disk")
+    assert "Rien n'a été modifié" in r and not os.path.exists(BIN), r
+
+    print("== installation en une commande")
+    debut = time.time()
+    t = terminal(f"{ligne} {HTTPS} --taille 2G --miroir essai.local=http://127.0.0.1:{REGISTRE}")
+    t.expect("Continuer sur ce disque")
+    t.sendline("o")
+    parts = []
+    for i in (1, 2, 3):
+        t.expect(rf"part {i} : (\S+)")
+        parts.append(t.match[1])
+    t.expect("rangées")
+    t.sendline("")
+    assert "déverrouillé" in fin(t)
+    print(f"-- {time.time() - debut:.0f} s")
+    assert not verrouille()
+    assert not any(p in sh("cat /var/lib/ruche/audit.log; journalctl -u ruche") for p in parts)
+
+    objets(image)
+    attendre("service prêt", pret)
+    attendre("premier lancement", lambda: lancements() == 1)
+    avant = pid()
+    taille_imposee()
+
+    print("== relance sans changement")
+    t = terminal(ligne)
+    assert "à jour" in fin(t)
+    attendre("téléchargement effacé", lambda: not glob.glob("/usr/local/bin/.ruche-install.*"))
+    assert not verrouille() and pid() == avant
+
+    print("== mise à jour : parts fausses puis bonnes, conteneurs intacts")
+    t = terminal(f"{ligne} --http 0.0.0.0:8880")
+    t.expect("part 1 sur 2")
+    t.sendline(parts[0])
+    t.sendline(parts[0])
+    t.expect("(?s)error|erreur")
+    assert "8880" not in open(CONF, encoding="utf-8").read()
+    t.expect("part 1 sur 2")
+    t.sendline(parts[0])
+    t.sendline(parts[2])
+    assert "déverrouillé" in fin(t)
+    conf = open(CONF, encoding="utf-8").read()
+    assert "8880" in conf and "--miroir essai.local" in conf, conf
+    assert not verrouille() and pid() == avant
+
+    print("== agrandir sans redémarrer")
+    depuis = sh("systemctl show -p ActiveEnterTimestamp ruche")
+    assert "agrandi" in sh("ruche install --taille 3G")
+    assert os.path.getsize(IMG) == 3 << 30
+    assert "ne se réduit pas" in sh("ruche install --taille 1G", 1)
+    assert sh("systemctl show -p ActiveEnterTimestamp ruche") == depuis
+
+    print("== sans terminal")
+    assert "rien n'a été modifié" in sh("ruche install --http 0.0.0.0:80", 1, "")
+    assert "verrouillé" in sh("ruche install --http 0.0.0.0:80 --rester-verrouille")
+    assert verrouille()
+    sh("ruche unlock", 0, "\n".join(parts[:2]))
+    assert "déverrouillé" in sh("ruche install --http 0.0.0.0:81", 0, "\n".join(parts[:2]))
+
+    print("== disque disparu : refus, rien n'est créé à la place")
+    sh(f"systemctl stop ruche; echo 1 > /sys/fs/cgroup/ruche/cgroup.kill; sleep 2; umount -R /var/lib/ruche; mv {IMG} {IMG}.loin")
+    assert "R0019" in sh("ruche install", 1) and not os.path.exists(IMG)
+    sh(f"mv {IMG}.loin {IMG}; systemctl start var-lib-ruche.mount ruche")
+
+    print("== retrait, données gardées")
+    assert "--oui" in sh("ruche uninstall", 1)
+    print(sh("ruche uninstall --oui"))
+    reste = sh("ls -d /sys/fs/cgroup/ruche /sys/class/net/r[bv]-* /etc/systemd/system/*ruche* /usr/local/bin/*ruche* 2>/dev/null; grep /var/lib/ruche /proc/mounts", None)
+    assert reste == "" and os.path.exists(IMG), reste
+    if os.path.exists("/usr/sbin/nft"):
+        assert "table inet ruche" not in sh("nft list tables")
+
+    print("== réinstallation : mêmes données, mêmes parts, quotas ajoutés à un ancien disque")
+    sh(f"tune2fs -O ^quota,^project {IMG}")
+    t = terminal(f"{ligne} {HTTPS} --allow-unencrypted-disk --miroir essai.local=http://127.0.0.1:{REGISTRE}")
+    assert "ruche unlock" in fin(t)
+    sh("ruche unlock", 0, "\n".join(parts[1:]))
+    attendre("service relancé sur son volume", lambda: pret() and lancements() == 2)
+    taille_imposee()
+
+    print("== retrait complet")
+    t = terminal("ruche uninstall --effacer-donnees")
+    t.expect("Tapez")
+    t.sendline("effacer")
+    fin(t)
+    assert not os.path.exists(IMG) and not os.path.exists(BIN)
+    print("\n✓ tout est passé")
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--comme-sudo-rs":
+        comme_sudo_rs(sys.argv[2:])
+    main()

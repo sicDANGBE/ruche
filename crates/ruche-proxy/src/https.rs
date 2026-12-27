@@ -15,12 +15,18 @@ use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::{Error, ErrorType, Result};
 use pingora_proxy::{HttpProxy, ProxyHttp, Session, http_proxy};
 use ruche_config::HttpMode;
+use rustls::ServerConfig;
+use rustls::server::Acceptor;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
+use tokio_rustls::server::TlsStream;
 
+use crate::EntreeNoeuds;
+use crate::accueil::{Attentes, accepter};
 use crate::certs::{ACME_TLS_ALPN, CertSource, https_config};
 use crate::io::Accepted;
+use crate::patience;
 use crate::ratelimit::RateLimiter;
 use crate::table::RouteTable;
 
@@ -126,11 +132,15 @@ impl ProxyHttp for Gateway {
         Ok(false)
     }
 
-    async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
+    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
         let addr = ctx
             .upstream
             .ok_or_else(|| Error::new(ErrorType::InternalError))?;
-        Ok(Box::new(HttpPeer::new(addr, false, String::new())))
+        let mut peer = HttpPeer::new(addr, false, String::new());
+        if session.req_header().headers.contains_key("upgrade") {
+            patience::pour(&mut peer);
+        }
+        Ok(Box::new(peer))
     }
 
     async fn upstream_request_filter(
@@ -191,28 +201,40 @@ pub async fn serve_https(
     listener: TcpListener,
     table: watch::Receiver<Arc<RouteTable>>,
     certs: Arc<dyn CertSource>,
+    noeuds: watch::Receiver<Option<EntreeNoeuds>>,
     shutdown: ShutdownWatch,
 ) -> std::io::Result<()> {
     let app = gateway(table.clone(), true);
     let mut min = table.borrow().tls_min;
-    let mut acceptor =
-        TlsAcceptor::from(https_config(certs.clone(), min).map_err(std::io::Error::other)?);
+    let mut sites = https_config(certs.clone(), min).map_err(std::io::Error::other)?;
+    let attentes = Arc::new(Attentes::default());
     loop {
-        let (tcp, _) = listener.accept().await?;
+        let (tcp, visiteur) = accepter(&listener).await;
         let now_min = table.borrow().tls_min;
         if now_min != min {
-            min = now_min;
-            acceptor =
-                TlsAcceptor::from(https_config(certs.clone(), min).map_err(std::io::Error::other)?);
+            match https_config(certs.clone(), now_min) {
+                Ok(c) => (sites, min) = (c, now_min),
+                Err(e) => ruche_journal::error!("error[R0706]: version de TLS inchangée : {e}"),
+            }
         }
-        let (acceptor, app, shutdown) = (acceptor.clone(), app.clone(), shutdown.clone());
+        let Some(place) = attentes.entrer(visiteur.ip()) else {
+            continue;
+        };
+        let (sites, app, shutdown) = (sites.clone(), app.clone(), shutdown.clone());
+        let noeuds = noeuds.borrow().clone();
         tokio::spawn(async move {
             let _ = tcp.set_nodelay(true);
             let raw = Accepted::<()>::fd_of(&tcp);
-            let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
+            let accueil = accueillir(tcp, sites, noeuds);
+            let Ok(Ok((tls, machine))) = tokio::time::timeout(HANDSHAKE_TIMEOUT, accueil).await
             else {
                 return;
             };
+            drop(place);
+            if let Some(m) = machine {
+                let _ = m.tx.try_send((tls, visiteur));
+                return;
+            }
             // Le défi ACME s'arrête à la poignée de main.
             if tls.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN) {
                 return;
@@ -220,6 +242,25 @@ pub async fn serve_https(
             serve_stream(app, Box::new(Accepted::with_fd(tls, raw)), shutdown).await;
         });
     }
+}
+
+/// Poignée de main. L'annonce du client dit si c'est une machine du cluster,
+/// à qui un certificat est demandé, ou un visiteur, à qui rien ne l'est.
+async fn accueillir(
+    tcp: TcpStream,
+    sites: Arc<ServerConfig>,
+    noeuds: Option<EntreeNoeuds>,
+) -> std::io::Result<(TlsStream<TcpStream>, Option<EntreeNoeuds>)> {
+    let annonce = LazyConfigAcceptor::new(Acceptor::default(), tcp).await?;
+    let machine = noeuds.filter(|n| {
+        let connu = |p: &[u8]| n.tls.alpn_protocols.iter().any(|a| a == p);
+        annonce
+            .client_hello()
+            .alpn()
+            .is_some_and(|mut protos| protos.any(connu))
+    });
+    let cfg = machine.as_ref().map_or(sites, |n| n.tls.clone());
+    Ok((annonce.into_stream(cfg).await?, machine))
 }
 
 /// Écoute HTTP en clair (port 80) : redirection ou clair selon la porte.
@@ -230,7 +271,7 @@ pub async fn serve_http(
 ) -> std::io::Result<()> {
     let app = gateway(table, false);
     loop {
-        let (tcp, _): (TcpStream, _) = listener.accept().await?;
+        let (tcp, _) = accepter(&listener).await;
         let (app, shutdown) = (app.clone(), shutdown.clone());
         tokio::spawn(async move {
             let raw = Accepted::<()>::fd_of(&tcp);

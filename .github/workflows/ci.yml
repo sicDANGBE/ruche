@@ -37,27 +37,9 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
       - run: cargo build --release --target x86_64-unknown-linux-musl
       - run: file target/x86_64-unknown-linux-musl/release/ruche | grep -q "static"
+      # Trois machines derrière une box, reliées à la main puis par Ansible.
+      - run: |
+          command -v ansible-playbook || pipx install --include-deps ansible-core
+          sudo env "PATH=$PATH" python3 scripts/it-cluster.py target/x86_64-unknown-linux-musl/release/ruche
 
-  build-arm64:
-    runs-on: ubuntu-24.04-arm
-    steps:
-      # Le dépôt est en SHA-256 : actions/checkout initialise un dépôt SHA-1
-      # puis échoue à récupérer le commit (« couldn't find remote ref »).
-      - name: checkout
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          git init --object-format=sha256 .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
-          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
-          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
-          git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@1.97
-        with:
-          targets: aarch64-unknown-linux-musl
-      # Un dépôt tiers de l'image du runner peut refuser la mise à jour (403),
-      # sans effet sur musl-tools qui vient des dépôts Ubuntu.
-      - run: (sudo apt-get update || true) && sudo apt-get install -y musl-tools
-      - run: cargo build --release --target aarch64-unknown-linux-musl
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: cc
+  # La compilation ARM et l'essai d'installation sont dans release.yml.

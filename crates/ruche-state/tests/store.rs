@@ -154,3 +154,30 @@ fn snapshot_roundtrips_objects() {
     let back: ruche_state::Snapshot = postcard::from_bytes(&bytes).unwrap();
     assert_eq!(back, snap);
 }
+
+/// L'arrêt demandé survit à une nouvelle déclaration et aux instantanés, pas
+/// à la suppression : un service recréé sous le même nom démarre.
+#[tokio::test]
+async fn stop_outlives_apply_but_not_delete() {
+    let mut s = Store::new(Bus::new(1024));
+    let o = web("a/x", "web");
+    let (ns, name) = ("a/x".parse().unwrap(), "web".parse().unwrap());
+    let put = || Command::Put(Box::new(o.clone()));
+    s.apply(put());
+    assert_eq!(s.stopped(&ns, &name), None);
+    s.apply(Command::stop(&ns, &name, "alice"));
+    assert_eq!(s.stopped(&ns, &name), Some("alice"));
+    s.apply(put());
+    assert_eq!(s.stopped(&ns, &name), Some("alice"));
+    let mut copy = Store::new(Bus::new(1024));
+    copy.restore(s.snapshot());
+    assert_eq!(copy.stopped(&ns, &name), Some("alice"));
+    copy.apply(Command::start(&ns, &name));
+    assert_eq!(copy.stopped(&ns, &name), None);
+
+    s.apply(Command::Delete(o.key()));
+    // Arrêt arrivé en même temps que la suppression.
+    s.apply(Command::stop(&ns, &name, "alice"));
+    s.apply(put());
+    assert_eq!(s.stopped(&ns, &name), None);
+}

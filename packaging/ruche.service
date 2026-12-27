@@ -1,9 +1,5 @@
 # Unité systemd de Ruche.
-# Installation : binaire dans /usr/local/bin/ruche, puis
-#   install -m 0644 packaging/ruche.service /etc/systemd/system/
-#   ruche init --data /var/lib/ruche      (une seule fois, notez les 3 parts)
-#   systemctl enable --now ruche
-#   ruche unlock                           (2 parts, à chaque démarrage)
+# Écrite par `ruche install`, avec les réglages dans ruche.service.d/reglages.conf.
 [Unit]
 Description=Ruche, orchestrateur de conteneurs
 Documentation=https://github.com/sicDANGBE/ruche

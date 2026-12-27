@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::net::UnixListener;
 
 use crate::audit::{Trail, TrailError, unavailable};
+use crate::rekey::RekeyError;
 use crate::session::Mode;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -64,6 +65,20 @@ pub trait Sealer: Send + Sync {
     /// Déverrouille avec des parts de la clé maître (texte, une par ligne).
     fn unlock(&self, _shares: &[String]) -> Result<(), String> {
         Err("déverrouillage non pris en charge par ce serveur".into())
+    }
+    /// Prépare une clé maître neuve, prouvée par des parts de l'actuelle, et
+    /// rend ses parts. Rien ne change avant [`Sealer::rekey_confirm`].
+    fn rekey_begin(&self, _shares: &[String]) -> Result<Vec<String>, RekeyError> {
+        Err(RekeyError::Locked)
+    }
+    /// Met en service la clé préparée, prouvée par ses parts. Faux si des
+    /// traces de l'ancienne restent à effacer du disque.
+    fn rekey_confirm<'a>(
+        &'a self,
+        _shares: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, RekeyError>> + Send + 'a>>
+    {
+        Box::pin(async { Err(RekeyError::NotPending) })
     }
 }
 
@@ -168,6 +183,8 @@ pub struct ApiContext {
     pub debugger: Arc<dyn crate::debug::Debugger>,
     /// Services en marche sur ce nœud.
     pub operator: Arc<dyn crate::services::Operator>,
+    /// Machines du cluster.
+    pub noeuds: Arc<dyn crate::noeud::Noeuds>,
     /// Magasin et contrôle des images.
     pub images: Arc<dyn crate::images::Images>,
     /// Dossier du journal du démon.
@@ -470,6 +487,15 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         ),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
+        (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
+        (Method::POST, ["rekey", "confirmation"]) => crate::rekey::confirm(ctx, id, req).await,
+        (Method::GET, ["noeuds"]) => crate::noeud::list(ctx, id).await,
+        (Method::POST, ["noeuds"]) => crate::noeud::add(ctx, id, req).await,
+        (Method::POST, ["noeuds", "carte"]) => crate::noeud::card(ctx, id, req).await,
+        (Method::DELETE, ["noeuds", n]) => crate::noeud::evict(ctx, id, n).await,
+        (Method::PUT, ["noeuds", n, "port"]) => crate::noeud::port(ctx, id, n, req).await,
+        (Method::DELETE, ["rejoindre"]) => crate::noeud::cancel(ctx, id).await,
+        (Method::POST, ["rejoindre"]) => crate::noeud::join(ctx, id, req).await,
         (Method::GET, ["audit"]) => crate::audit::list(ctx, id, &query).await,
         (Method::GET, ["audit", "verify"]) => crate::audit::verify(ctx, id).await,
         (Method::POST, ["mfa", "enrolement"]) => crate::mfa::own(ctx, id, req, false).await,
@@ -481,13 +507,29 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["images", "sbom"]) => crate::images::sbom(ctx, id, req).await,
         (Method::GET, ["journal"]) => crate::journal::read(ctx, who, &query).await,
         (Method::GET, ["watch"]) => watch(ctx, who),
-        (method, [action @ ("logs" | "restart"), ns @ .., name]) if !ns.is_empty() => {
+        (Method::POST, ["load", ns @ .., name]) if !ns.is_empty() => {
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            crate::load::open(ctx, who, &ns, &name, req).await
+        }
+        (
+            method,
+            [
+                action @ ("logs" | "restart" | "stop" | "start"),
+                ns @ ..,
+                name,
+            ],
+        ) if !ns.is_empty() => {
             let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
                 return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
             };
             match (method, *action) {
                 (Method::GET, "logs") => crate::services::logs(ctx, who, &ns, &name, &query).await,
                 (Method::POST, "restart") => crate::services::restart(ctx, id, &ns, &name).await,
+                (Method::POST, a @ ("stop" | "start")) => {
+                    crate::services::stop_or_start(ctx, id, a == "stop", &ns, &name).await
+                }
                 _ => error(StatusCode::METHOD_NOT_ALLOWED, "méthode non permise", None),
             }
         }
@@ -547,7 +589,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/<nom>[/port]], /v1/rejoindre",
             ),
         ),
     }
@@ -735,6 +777,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             Ok(a) => {
                 exceptions = a.exceptions;
                 warnings.extend(a.warnings);
+                warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
             }
             Err(d) => refused = d,
         },
@@ -847,23 +890,29 @@ pub(crate) async fn put(
     }
 }
 
-async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
-    // Réservé à l'admin plateforme : même droit qu'écrire la politique socle.
+/// Parts de la clé maître envoyées pour `action`, une par ligne. Réservé à
+/// l'admin plateforme : même droit qu'écrire la politique socle.
+pub(crate) async fn shares(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    req: Request<Incoming>,
+) -> Result<Vec<String>, Response<Body>> {
     if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform()) {
-        note(ctx, id, "unlock", "plateforme", Outcome::Refus).await;
-        return error(StatusCode::FORBIDDEN, r, None);
+        note(ctx, id, action, "plateforme", Outcome::Refus).await;
+        return Err(error(StatusCode::FORBIDDEN, r, None));
     }
-    let body = match read_body(req).await {
-        Ok(b) => b,
+    let body = read_body(req).await?;
+    let text = String::from_utf8_lossy(&body);
+    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    Ok(lines.map(str::to_owned).collect())
+}
+
+async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
+    let shares = match shares(ctx, id, "unlock", req).await {
+        Ok(s) => s,
         Err(r) => return r,
     };
-    let text = String::from_utf8_lossy(&body).into_owned();
-    let shares: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect();
     match ctx.sealer.unlock(&shares) {
         Ok(()) => {
             note(ctx, id, "unlock", "plateforme", Outcome::Ok).await;
@@ -875,7 +924,9 @@ async fn unlock(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Resp
             error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 e,
-                Some("donnez 2 des 3 parts affichées par `ruche init`, une par ligne"),
+                Some(
+                    "donnez 2 des 3 parts affichées par `ruche init`, ou par le dernier `ruche rekey`",
+                ),
             )
         }
     }

@@ -1,13 +1,13 @@
 //! Sous-systèmes du nœud : pare-feu, pilote de conteneurs, réconciliateur,
 //! DNS des projets, proxy d'entrée et de sortie, certificats.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ruche_config::{Kind, Object, ServiceSpec};
-use ruche_core::NamespacePath;
+use ruche_core::{Name, NamespacePath};
 use ruche_dns::{DnsServer, Zone};
 use ruche_journal::Level;
 use ruche_net::PortRange;
@@ -26,6 +26,8 @@ use crate::operate::NodeOperator;
 
 /// Rythme de la boucle de réconciliation.
 const TICK: Duration = Duration::from_secs(1);
+/// Rythme du regard sur la place des volumes.
+const VOLUMES_TICK: Duration = Duration::from_secs(5);
 use ruche_proxy::egress::EGRESS_PORT;
 /// Préfixe des ponts des projets.
 const BRIDGE_PREFIX: &str = "rb-";
@@ -73,21 +75,27 @@ impl Fencer for StateFencer {
 }
 
 /// Pare-feu de base et réservation de la plage de ports du cluster.
-fn firewall() -> Result<(), String> {
+fn firewall(bridges: &[String], reserve: Option<u16>) -> Result<(), String> {
     let range = PortRange::default();
     nft::apply(&FirewallSpec {
         bridge_prefix: BRIDGE_PREFIX.into(),
+        bridges: bridges.to_vec(),
         bridge_tcp_ports: vec![EGRESS_PORT],
+        daemon_uid: rustix::process::geteuid().as_raw(),
         range: (range.start, range.end()),
-        open_ports: vec![],
+        open_ports: reserve.into_iter().collect(),
     })
-    .map_err(|e| format!("error[{}]: pare-feu : {e}", e.code()))?;
+    .map_err(|e| format!("error[{}]: pare-feu : {e}", e.code()))
+}
+
+/// Retire la plage du cluster des ports que le noyau distribue.
+fn reserve_ports() {
+    let range = PortRange::default();
     let sysctl = "/proc/sys/net/ipv4/ip_local_reserved_ports";
     let existing = std::fs::read_to_string(sysctl).unwrap_or_default();
     if let Err(e) = std::fs::write(sysctl, ruche_net::reserved_ports_sysctl(&existing, &range)) {
         ruche_journal::warn!("{sysctl} : {e}");
     }
-    Ok(())
 }
 
 /// Premier serveur DNS de l'hôte (relais des domaines permis par une `envol`).
@@ -184,9 +192,14 @@ fn log_changes(
                 true => Level::Error,
                 false => Level::Info,
             };
-            let msg = s.message.as_deref().unwrap_or("");
-            let text = format!("{name} : {} prête(s) {msg}", s.ready.len());
-            ruche_journal::emit(level, text.trim_end());
+            let ready = match s.ready.len() {
+                0 => "aucune instance prête".to_owned(),
+                1 => "1 instance prête".to_owned(),
+                n => format!("{n} instances prêtes"),
+            };
+            let why = s.message.iter().map(|m| format!(", {m}"));
+            let text = format!("{name} : {ready}{}", why.collect::<String>());
+            ruche_journal::emit(level, &text);
         }
     }
 }
@@ -210,6 +223,20 @@ async fn trim_logs(debugger: Arc<NodeDebugger>) {
     }
 }
 
+/// Surveille la place des volumes, à part de la réconciliation.
+async fn watch_volumes(operator: Arc<NodeOperator>, state: Arc<StateNode>) {
+    let mut interval = tokio::time::interval(VOLUMES_TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let (o, specs) = (operator.clone(), services(&state));
+        let new = tokio::task::spawn_blocking(move || o.check_volumes(&specs)).await;
+        for w in new.unwrap_or_default() {
+            ruche_journal::warn!("{w}");
+        }
+    }
+}
+
 fn services(state: &StateNode) -> Vec<ServiceSpec> {
     state
         .read()
@@ -222,14 +249,24 @@ fn services(state: &StateNode) -> Vec<ServiceSpec> {
         .collect()
 }
 
+/// Ceux que quelqu'un a arrêtés.
+fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath, Name)> {
+    let state = state.read();
+    let all = specs.iter();
+    all.filter(|s| state.stopped(&s.namespace, &s.name).is_some())
+        .map(|s| (s.namespace.clone(), s.name.clone()))
+        .collect()
+}
+
 /// Démarre les sous-systèmes du nœud.
 pub async fn start(
     o: &ServerOptions,
     state: Arc<StateNode>,
     keyring: Arc<Keyring>,
     images: NodeImages,
+    noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
+    port: watch::Receiver<Option<u16>>,
 ) -> Result<Node, String> {
-    firewall()?;
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
         o.cgroup.clone(),
@@ -237,6 +274,10 @@ pub async fn start(
         state.clone(),
         keyring.clone(),
     )?;
+    let mut bridges = driver.bridges().await;
+    let mut reserve = *port.borrow();
+    firewall(&bridges, reserve)?;
+    reserve_ports();
     let purged = driver.purger_specs();
     if purged > 0 {
         ruche_journal::warn!(
@@ -257,7 +298,7 @@ pub async fn start(
     }
     let endpoints = rec.endpoints();
     let upstream = upstream_dns();
-    let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge)?;
+    let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge, noeuds)?;
     let debugger = NodeDebugger::start(
         driver.clone(),
         SecretReader(keyring_for_debug),
@@ -267,6 +308,7 @@ pub async fn start(
     .await?;
     let operator = Arc::new(NodeOperator::new(driver.clone()));
     let shared = operator.clone();
+    let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
@@ -274,6 +316,7 @@ pub async fn start(
         let mut last = BTreeMap::new();
         let mut told: Vec<String> = Vec::new();
         let mut names = None;
+        let mut firewall_told: Option<String> = None;
         let mut interval = tokio::time::interval(TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -282,9 +325,26 @@ pub async fn start(
             for (ns, name) in shared.take_restarts() {
                 rec.restart(&ns, &name);
             }
+            rec.set_stopped(&stopped(&state, &specs));
             rec.tick(&specs, start.elapsed()).await;
             for e in rec.take_events() {
                 ruche_journal::warn!("{e}");
+            }
+            let now = driver.bridges().await;
+            let voulu = *port.borrow();
+            if now != bridges || voulu != reserve {
+                match firewall(&now, voulu) {
+                    Ok(()) => {
+                        bridges = now;
+                        reserve = voulu;
+                        firewall_told = None;
+                    }
+                    Err(e) if firewall_told.as_ref() != Some(&e) => {
+                        ruche_journal::error!("{e}");
+                        firewall_told = Some(e);
+                    }
+                    Err(_) => {}
+                }
             }
             let status = rec.status();
             shared.publish(status.clone());
@@ -329,6 +389,6 @@ pub async fn start(
     Ok(Node {
         debugger,
         operator,
-        tasks: vec![task, logs],
+        tasks: vec![task, logs, volumes],
     })
 }

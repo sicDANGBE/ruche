@@ -1,17 +1,23 @@
 //! `ruche logs` : ce qu'écrit un service.
 
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::process::ExitCode;
 
 use ruche_api::ApiClient;
 use serde_json::Value;
 
 use crate::mfa::refused;
+use crate::rendu::{Screen, service_line};
 use crate::{LogsArgs, fail};
 
 /// Texte sûr pour un terminal : les couleurs passent, toute autre séquence de
 /// contrôle est neutralisée. Ces lignes viennent de l'application.
 pub(crate) fn safe(s: &str) -> String {
+    clean(s, true)
+}
+
+/// Comme [`safe`] ; les couleurs ne passent que si `colors`.
+pub(crate) fn clean(s: &str, colors: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut colored = false;
     let mut rest = s;
@@ -20,9 +26,11 @@ pub(crate) fn safe(s: &str) -> String {
             let end = seq.find(|c: char| !c.is_ascii_digit() && c != ';');
             if let Some(end) = end.filter(|e| seq[*e..].starts_with('m')) {
                 let len = "\x1b[".len() + end + 1;
-                out.push_str(&rest[..len]);
+                if colors {
+                    out.push_str(&rest[..len]);
+                    colored = true;
+                }
                 rest = &rest[len..];
-                colored = true;
                 continue;
             }
         }
@@ -46,7 +54,8 @@ pub(crate) async fn run(api: &ApiClient, a: &LogsArgs) -> ExitCode {
     let (Some(service), Some(ns)) = (&a.service, &a.namespace) else {
         return crate::journal::run(api, a).await;
     };
-    let mut path = format!("/v1/logs/{ns}/{service}?lignes={}", a.lignes);
+    let lines = a.lignes.unwrap_or(100);
+    let mut path = format!("/v1/logs/{ns}/{service}?lignes={lines}");
     for (on, name) in [(a.suivre, "suivre"), (a.precedente, "precedente")] {
         if on {
             path += &format!("&{name}=1");
@@ -61,7 +70,7 @@ pub(crate) async fn run(api: &ApiClient, a: &LogsArgs) -> ExitCode {
         Err(e) => return fail(e),
     };
     let mut stdout = std::io::stdout().lock();
-    let terminal = stdout.is_terminal();
+    let screen = Screen::new(a.couleur);
     // Les titres vont sur la sortie d'erreur : un tube ne reçoit que le journal.
     let mut shown = String::new();
     let mut any = false;
@@ -69,7 +78,7 @@ pub(crate) async fn run(api: &ApiClient, a: &LogsArgs) -> ExitCode {
         let v: Value = serde_json::from_str(&l).unwrap_or(Value::Null);
         let id = v["instance"].as_str().unwrap_or("?");
         if v["fin"] == true {
-            eprintln!("── {id} retirée");
+            screen.title(&format!("── {id} retirée"));
             shown.clear();
             continue;
         }
@@ -78,24 +87,20 @@ pub(crate) async fn run(api: &ApiClient, a: &LogsArgs) -> ExitCode {
                 true => " (instance précédente, retirée)",
                 false => "",
             };
-            eprintln!("── {id}{old}");
+            screen.title(&format!("── {id}{old}"));
             shown = id.to_owned();
         }
         any = true;
         let text = v["ligne"].as_str().unwrap_or("");
-        let r = if terminal {
-            writeln!(stdout, "{}", safe(text))
-        } else {
-            writeln!(stdout, "{text}")
-        };
+        let r = writeln!(stdout, "{}", service_line(screen, text));
         // Lecteur parti (`| head`).
         if r.and_then(|()| stdout.flush()).is_err() {
             return ExitCode::SUCCESS;
         }
     }
     if a.suivre {
-        eprintln!("── suivi terminé : service supprimé, droit retiré ou démon arrêté");
-    } else if !any && a.lignes > 0 {
+        screen.title("── suivi terminé : service supprimé, droit retiré ou démon arrêté");
+    } else if !any && lines > 0 {
         eprintln!("(journal vide : le service n'a rien écrit)");
     }
     ExitCode::SUCCESS

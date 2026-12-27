@@ -598,3 +598,146 @@ async fn core_dump_limit_is_zero() {
     let e = env();
     assert_eq!(e.run("core", &e.spec("core", &["core"])).await, Some(0));
 }
+
+/// Lance un programme dans l'instance `id` ; renvoie son code et sa sortie.
+async fn exec(rt: &Runtime, id: &str, args: &[&str]) -> (i32, String) {
+    let args: Vec<String> = ["/probe", "__probe"]
+        .iter()
+        .chain(args)
+        .map(|s| (*s).to_owned())
+        .collect();
+    let (mut input, mut run) = rt.exec(id, &args, true).unwrap();
+    input.close().await.unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n @ 1..) = run.read(&mut buf).await {
+        out.extend_from_slice(&buf[..n]);
+    }
+    let code = run
+        .wait()
+        .await
+        .unwrap_or_else(|e| panic!("{args:?} : {e}"));
+    (code, String::from_utf8(out).unwrap().trim().to_owned())
+}
+
+/// Un programme lancé dans une instance a ses droits, ses limites et sa vue,
+/// et rien de plus.
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn exec_is_confined_like_the_application() {
+    assert!(it());
+    let e = env();
+    e.etc_owned_by_container_root();
+    for uid in [0, 1000] {
+        let id = format!("exec-{uid}");
+        let mut spec = e.spec(&id, &["sleep", "600"]);
+        (spec.uid, spec.gid) = (uid, uid);
+        spec.readonly_rootfs = false;
+        spec.exec_env = vec!["MODE=test".into()];
+        e.rt.create(&spec, secret_file()).await.unwrap();
+
+        // Comparé à ce que voit l'application elle-même.
+        let mut same = e.spec(&format!("temoin-{uid}"), &["caps"]);
+        (same.uid, same.gid) = (uid, uid);
+        assert_eq!(e.run(&same.id, &same).await, Some(0));
+        let log = std::fs::read_to_string(e.rt.log_path(&same.id)).unwrap();
+        assert_eq!(exec(&e.rt, &id, &["caps"]).await, (0, log.trim().into()));
+
+        assert_eq!(exec(&e.rt, &id, &["uid"]).await, (0, uid.to_string()));
+        assert_eq!(exec(&e.rt, &id, &["exit", "3"]).await.0, 3);
+        assert_eq!(exec(&e.rt, &id, &["env", "MODE"]).await.1, "test");
+        assert_eq!(
+            exec(&e.rt, &id, &["cat", "/run/secrets/db"]).await.1,
+            "jeton-42"
+        );
+        assert_eq!(exec(&e.rt, &id, &["keyctl"]).await.0, 1, "seccomp");
+        assert_eq!(
+            exec(&e.rt, &id, &["core"]).await.0,
+            0,
+            "pas de vidage mémoire"
+        );
+        assert_eq!(
+            exec(&e.rt, &id, &["write", "/etc/x"]).await.0,
+            13,
+            "Landlock"
+        );
+        assert_eq!(exec(&e.rt, &id, &["write", "/tmp/x"]).await.0, 0);
+        assert_eq!(
+            exec(&e.rt, &id, &["read", "/tmp/x"]).await.0,
+            0,
+            "mêmes montages"
+        );
+        // Mêmes processus : l'init, l'application, et lui-même.
+        let pids = exec(&e.rt, &id, &["pids"]).await.1;
+        assert_eq!(pids.split(' ').count(), 3, "{pids}");
+        // Même cgroup, et aucun reste.
+        assert_eq!(cgroup_file(&id, "cgroup.procs").lines().count(), 2);
+        assert!(matches!(e.rt.status(&id), InstanceStatus::Running(_)));
+        e.rt.stop(&id, Duration::from_secs(1)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn exec_counts_in_the_limits_of_the_instance() {
+    assert!(it());
+    let e = env();
+    let spec = e.spec("exec-mem", &["sleep", "600"]);
+    e.rt.create(&spec, Confidentiel::default()).await.unwrap();
+    let (code, _) = exec(&e.rt, "exec-mem", &["alloc", "300", "1"]).await;
+    assert_eq!(code, 137, "tué par la limite de 128 Mio");
+    e.rt.stop("exec-mem", Duration::from_secs(1)).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn exec_says_what_is_missing() {
+    assert!(it());
+    let e = env();
+    let run = |id: &str, cmd: &str| e.rt.exec(id, &[cmd.to_owned()], false);
+    let spec = e.spec("exec-ko", &["sleep", "600"]);
+    e.rt.create(&spec, Confidentiel::default()).await.unwrap();
+    let (_input, r) = run("exec-ko", "/absent").unwrap();
+    let err = r.wait().await.unwrap_err();
+    assert_eq!(err.code(), "R0408");
+    assert!(err.to_string().contains("/absent"), "{err}");
+    e.rt.stop("exec-ko", Duration::from_secs(1)).await.unwrap();
+    assert_eq!(run("exec-ko", "/probe").unwrap_err().code(), "R0406");
+}
+
+/// Des données coupées en route ne passent jamais pour complètes : le
+/// programme est tué, il ne voit pas de fin de fichier.
+#[tokio::test]
+#[ignore = "root + cgroup v2 : lancé dans la VM (RUCHE_IT=1)"]
+async fn exec_input_is_whole_or_the_program_is_killed() {
+    assert!(it());
+    let e = env();
+    let spec = e.spec("exec-in", &["sleep", "600"]);
+    e.rt.create(&spec, Confidentiel::default()).await.unwrap();
+    let args = |p: &str| ["/probe", "__probe", "recevoir", p].map(str::to_owned);
+    let block = vec![7u8; 1 << 20];
+
+    let (mut input, r) = e.rt.exec("exec-in", &args("/tmp/entier"), false).unwrap();
+    for _ in 0..8 {
+        input.write(&block).await.unwrap();
+    }
+    input.close().await.unwrap();
+    assert_eq!(r.wait().await.unwrap(), 0);
+    let size = async |p: &str| exec(&e.rt, "exec-in", &["octets", p]).await;
+    assert_eq!(size("/tmp/entier").await, (0, (8 << 20).to_string()));
+
+    let (mut input, r) = e.rt.exec("exec-in", &args("/tmp/coupe"), false).unwrap();
+    input.write(&block).await.unwrap();
+    drop(input);
+    let err = r.wait().await.unwrap_err();
+    assert!(err.to_string().contains("interrompu"), "{err}");
+    assert_eq!(size("/tmp/coupe").await.0, 2, "ENOENT");
+    assert_eq!(cgroup_file("exec-in", "cgroup.procs").lines().count(), 2);
+
+    // Un programme qui ne lit pas tout finit quand même.
+    let sortie = ["/probe", "__probe", "exit", "4"].map(str::to_owned);
+    let (mut input, r) = e.rt.exec("exec-in", &sortie, false).unwrap();
+    while input.write(&block).await.is_ok() {}
+    assert_eq!(r.wait().await.unwrap(), 4);
+    e.rt.stop("exec-in", Duration::from_secs(1)).await.unwrap();
+}

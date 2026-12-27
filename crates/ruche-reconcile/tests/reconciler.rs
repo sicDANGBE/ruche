@@ -22,6 +22,8 @@ struct World {
     created: Vec<(String, String)>,
     resized: Vec<(String, Cpu, Memory)>,
     epoch: u64,
+    /// Panne à l'arrêt.
+    stuck: bool,
 }
 
 #[derive(Clone, Default)]
@@ -78,6 +80,9 @@ impl Driver for Fake {
     }
     async fn stop(&self, id: &str, grace: Duration) -> Result<(), String> {
         let mut w = self.w();
+        if w.stuck {
+            return Err("panne".into());
+        }
         w.log.push(format!("stop {id} grace={}", grace.as_secs()));
         w.running.insert(id.into(), RuntimeState::Exited);
         Ok(())
@@ -165,6 +170,9 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         secret_files: BTreeMap::new(),
         trace: false,
         image_exceptions: vec![],
+        command: None,
+        args: None,
+        load: None,
     }
 }
 
@@ -406,6 +414,7 @@ async fn locked_secrets_wait_not_fail() {
             .contains("ruche verrouillé"),
         "{st:?}"
     );
+    assert!(!st["equipe/app"].problem, "une attente, pas un échec");
     assert_eq!(f.running().len(), 1, "les autres services démarrent");
     *v.0.lock().unwrap() = Some(BTreeMap::from([("db".to_string(), "s3cret".to_string())]));
     r.tick(&specs, s(1)).await;
@@ -823,4 +832,121 @@ async fn adopted_instance_is_published_on_the_first_pass() {
     r.adopt().await.unwrap();
     r.tick(&specs, s(1)).await;
     assert_eq!(r.endpoints().borrow()["equipe/web"].len(), 1);
+}
+
+/// Changer la commande de démarrage remplace l'instance ; déclarer un
+/// chargement, non. Une mise à jour de Ruche n'en remplace aucune.
+#[test]
+fn start_command_is_part_of_the_config_but_load_is_not() {
+    let hash = |s: &ServiceSpec| ruche_reconcile::config_hash(s, &[], &[]);
+    let base = svc("db", "a");
+    assert_eq!(hash(&base), "09376c74");
+    let mut s = base.clone();
+    s.load = Some(vec!["psql".into()]);
+    assert_eq!(hash(&s), hash(&base));
+    let mut args = base.clone();
+    args.args = Some(vec!["x".into()]);
+    let mut command = base.clone();
+    command.command = Some(vec!["x".into()]);
+    let mut none = base.clone();
+    none.args = Some(vec![]);
+    let all = [&base, &args, &command, &none].map(hash);
+    for (i, a) in all.iter().enumerate() {
+        assert!(!all[i + 1..].contains(a), "{all:?}");
+    }
+}
+
+/// Un service arrêté le reste, sort du proxy et reste connu ; relancé, il
+/// repart de zéro, une seule instance à la fois s'il a un volume.
+#[tokio::test]
+async fn stopped_service_stays_down_until_started() {
+    for spec in [svc("web", "a"), stateful("web", "a")] {
+        let (f, v) = (Fake::default(), Vault::default());
+        let mut r = new(&f, &v);
+        let eps = r.endpoints();
+        let specs = [spec];
+        r.tick(&specs, s(0)).await;
+        r.tick(&specs, s(1)).await;
+        let old = f.running();
+        assert_eq!(old.len(), 1);
+
+        r.set_stopped(&BTreeSet::from([web()]));
+        r.tick(&specs, s(2)).await;
+        assert!(f.log().contains(&format!("stop {} grace=10", old[0])));
+        assert!(eps.borrow()["equipe/web"].is_empty());
+        for t in 3..6 {
+            r.tick(&specs, s(t)).await;
+        }
+        let st = r.status()["equipe/web"].clone();
+        assert!(st.instances.is_empty() && st.message.is_none(), "{st:?}");
+        assert!(f.w().running.is_empty() && f.log().is_empty());
+
+        r.set_stopped(&BTreeSet::new());
+        r.tick(&specs, s(6)).await;
+        r.tick(&specs, s(7)).await;
+        assert_eq!(f.running().len(), 1);
+        assert_ne!(f.running(), old);
+        assert_eq!(eps.borrow()["equipe/web"], f.running());
+    }
+}
+
+/// Arrêter n'a besoin d'aucun secret, et vaut aussi pour les instances
+/// reprises au redémarrage de Ruche.
+#[tokio::test]
+async fn stop_works_locked_and_on_adopted_instances() {
+    let (f, v) = (Fake::default(), Vault::default());
+    *v.0.lock().unwrap() = Some(BTreeMap::from([("mdp".into(), "x".into())]));
+    let mut spec = svc("web", "a");
+    let secret = EnvValue::Secret("mdp".parse().unwrap());
+    spec.env.insert("MDP".into(), secret);
+    let specs = [spec];
+    new(&f, &v).tick(&specs, s(0)).await;
+    assert_eq!(f.running().len(), 1);
+    *v.0.lock().unwrap() = None;
+
+    let mut r = new(&f, &v);
+    r.adopt().await.unwrap();
+    r.set_stopped(&BTreeSet::from([web()]));
+    for t in 0..3 {
+        r.tick(&specs, s(t)).await;
+    }
+    assert!(f.w().running.is_empty());
+    assert_eq!(r.status()["equipe/web"].message, None);
+}
+
+/// Un service arrêté alors qu'il échouait en boucle repart sans attendre.
+#[tokio::test]
+async fn start_forgets_past_failures() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [svc("web", "a")];
+    for t in 0..40 {
+        r.tick(&specs, s(t)).await;
+        for id in f.running() {
+            f.crash(&id);
+        }
+    }
+    r.set_stopped(&BTreeSet::from([web()]));
+    r.tick(&specs, s(40)).await;
+    r.set_stopped(&BTreeSet::new());
+    r.tick(&specs, s(41)).await;
+    assert_eq!(f.running().len(), 1);
+}
+
+/// Un arrêt qui échoue se voit, et il est retenté.
+#[tokio::test]
+async fn failed_stop_is_reported_and_retried() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [svc("web", "a")];
+    r.tick(&specs, s(0)).await;
+    f.w().stuck = true;
+    r.set_stopped(&BTreeSet::from([web()]));
+    r.tick(&specs, s(1)).await;
+    let st = r.status()["equipe/web"].clone();
+    assert!(st.problem && st.message.unwrap().contains("panne"));
+    f.w().stuck = false;
+    r.tick(&specs, s(2)).await;
+    assert!(f.running().is_empty());
+    assert_eq!(r.status()["equipe/web"].message, None);
 }

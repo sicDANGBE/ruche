@@ -1,0 +1,9 @@
+# Écrit par deploy/ansible/installer.yml.
+[Unit]
+RequiresMountsFor=/var/lib/ruche
+# Pas de démarrage en boucle avant `ruche init`.
+ConditionPathExists=/var/lib/ruche/master.check
+
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/ruche server --data /var/lib/ruche --https 0.0.0.0:{{ ruche_https_port }} --http 0.0.0.0:{{ ruche_http_port }}{{ ' --acme-contact ' ~ ruche_acme_contact if ruche_acme_contact is defined else '' }}{% for m in ruche_miroirs | default([]) %} --miroir {{ m }}{% endfor %}

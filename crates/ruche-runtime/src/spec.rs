@@ -42,6 +42,9 @@ pub const READONLY_PATHS: &[&str] = &["/proc/bus", "/proc/fs", "/proc/irq", "/pr
 /// Dossier des secrets montés en fichiers (tmpfs en lecture seule).
 pub const SECRETS_DIR: &str = "/run/secrets";
 
+/// Pour une image qui n'en donne pas.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 const FIRST_UID: u32 = 100_000;
 const RANGE_LEN: u32 = 65_536;
 const TMPFS_SIZE: u64 = 64 * 1024 * 1024;
@@ -178,8 +181,8 @@ impl Confidentiel {
     }
 }
 
-/// Spécification exécutable d'un conteneur. Écrite sur le disque : aucune
-/// valeur d'environnement ici, elles sont dans [`Confidentiel`].
+/// Spécification exécutable d'un conteneur. Écrite sur le disque : aucun
+/// secret résolu ici, ils sont dans [`Confidentiel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContainerSpec {
     /// Identifiant d'instance.
@@ -229,6 +232,10 @@ pub struct ContainerSpec {
     /// d'utilisateurs et de processus. Absent : espaces neufs.
     #[serde(default)]
     pub join: Option<Join>,
+    /// Environnement des programmes lancés après coup ([`crate::Runtime::exec`]) :
+    /// celui de l'image, et ce que le service écrit en clair. Jamais un secret.
+    #[serde(default)]
+    pub exec_env: Vec<String>,
 }
 
 /// Conteneur à rejoindre.
@@ -287,13 +294,16 @@ pub fn build_spec(
             order.push(k.clone());
         }
     }
+    let home = home.unwrap_or_else(|| if uid == 0 { "/root".into() } else { "/".into() });
     if !env.contains_key("HOME") {
-        env.insert(
-            "HOME".into(),
-            home.unwrap_or_else(|| if uid == 0 { "/root".into() } else { "/".into() }),
-        );
+        env.insert("HOME".into(), home.clone());
         order.push("HOME".into());
     }
+    // Un doublon ne gêne pas : la dernière valeur l'emporte.
+    let exec_env = [format!("PATH={DEFAULT_PATH}"), format!("HOME={home}")]
+        .into_iter()
+        .chain(cfg.image.env.iter().cloned())
+        .collect();
     let env = order.iter().map(|k| format!("{k}={}", env[k])).collect();
 
     let tmpfs = vec![
@@ -343,6 +353,7 @@ pub fn build_spec(
         nofile: NOFILE,
         tty: false,
         join: None,
+        exec_env,
     };
     let fichiers = cfg
         .files

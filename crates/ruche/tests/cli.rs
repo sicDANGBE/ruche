@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use assert_cmd::Command;
 use ruche_api::{
-    ApiContext, FileTrail, Locked, LogFile, Mfa, NoDebugger, Operator, Sealer, ServiceView,
-    TraceKeys, serve,
+    ApiContext, FileTrail, Live, Locked, LogFile, Mfa, NoDebugger, OpenError, Operator, Sealer,
+    ServiceView, TraceKeys, serve,
 };
 use ruche_authz::{Identity, Role, RoleBinding};
 use ruche_config::{ObjectKey, SecretSource};
 use ruche_core::{Name, NamespacePath};
+use ruche_debug::trame::Trame;
 use ruche_state::{Options, StateNode};
 
 const PIN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -52,6 +53,7 @@ impl Operator for OneInstance {
             instances: vec![(INSTANCE.into(), "démarrage".into())],
             ready: 0,
             message: Some("redémarrage dans 4 s".into()),
+            warnings: vec!["volume `data` presque plein : 9 Gio sur 10 Gio".into()],
         };
         Some(BTreeMap::from([("a/x/web".to_owned(), v)]))
     }
@@ -67,6 +69,28 @@ impl Operator for OneInstance {
         None
     }
     fn restart(&self, _: &NamespacePath, _: &Name) {}
+    fn ready(&self, _: &NamespacePath, _: &Name) -> Vec<String> {
+        vec![INSTANCE.into()]
+    }
+    /// Une commande qui compte ce qu'elle reçoit, et échoue sur « casse ».
+    fn load(&self, _: &str, _: &[String]) -> Result<Live, OpenError> {
+        let (input, mut rx) = tokio::sync::mpsc::channel(4);
+        let (tx, output) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let (mut n, mut end) = (0, ("terminé", 0));
+            while let Some(Trame::Donnees(b)) = rx.recv().await {
+                n += b.len();
+                if b.starts_with(b"casse") {
+                    end = ("terminé", 3);
+                    break;
+                }
+            }
+            let _ = tx.send(Trame::Donnees(format!("reçu {n}\n").into())).await;
+            let (raison, code) = (end.0.into(), end.1);
+            let _ = tx.send(Trame::Cloture { raison, code }).await;
+        });
+        Ok(Live { input, output })
+    }
 }
 
 struct Server {
@@ -110,6 +134,7 @@ fn server() -> Server {
             debugger: Arc::new(NoDebugger),
             operator: Arc::new(OneInstance(d.join("web.log"))),
             images: Arc::new(ruche_api::NoImages),
+            noeuds: Arc::new(ruche_api::SansNoeuds),
             journal: d.clone(),
             sessions: Arc::default(),
             refusals: Arc::default(),
@@ -212,16 +237,6 @@ fn delete_and_status() {
         .failure();
     let out = ruche(&s.socket).arg("status").assert().success();
     assert!(String::from_utf8_lossy(&out.get_output().stdout).contains("révision 2"));
-}
-
-#[test]
-fn join_says_not_yet() {
-    let out = Command::cargo_bin("ruche")
-        .unwrap()
-        .args(["join", "10.0.0.2:30001"])
-        .assert()
-        .failure();
-    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("R0900"));
 }
 
 #[test]
@@ -552,6 +567,53 @@ fn logs_print_only_the_journal_on_stdout() {
 }
 
 #[test]
+fn load_sends_a_file_or_a_pipe() {
+    let s = server();
+    let f = s.dir.path().join("db.toml");
+    let load = "[load]\ncommand = [\"psql\"]\n";
+    std::fs::write(&f, service("a/x", "db") + load).unwrap();
+    outputs(ruche(&s.socket).args(["apply", "-f"]).arg(&f));
+    let dump = s.dir.path().join("sauvegarde.sql");
+    std::fs::write(&dump, vec![b'x'; 300_000]).unwrap();
+    let cmd = || {
+        let mut c = ruche(&s.socket);
+        c.args(["load", "db", "-n", "a/x"]);
+        c
+    };
+    let (out, err) = outputs(cmd().arg("-f").arg(&dump));
+    assert_eq!(out, "reçu 300000\n");
+    assert!(err.contains("292 Kio envoyés à db"), "{err}");
+    let (out, _) = outputs(cmd().write_stdin("bonjour"));
+    assert_eq!(out, "reçu 7\n");
+    // Le code de la commande est rendu, avec ce que cela implique.
+    let o = cmd().write_stdin("casse").assert().code(3);
+    let err = String::from_utf8_lossy(&o.get_output().stderr).to_string();
+    assert!(
+        err.contains("code 3") && err.contains("--single-transaction"),
+        "{err}"
+    );
+    // Un fichier illisible n'envoie rien.
+    let o = cmd().args(["-f", "/absent.sql"]).assert().failure();
+    let err = String::from_utf8_lossy(&o.get_output().stderr).to_string();
+    assert!(err.contains("/absent.sql"), "{err}");
+    // Une lecture qui échoue en route ne passe pas pour une fin.
+    let o = cmd().arg("-f").arg(s.dir.path()).assert().failure();
+    assert!(o.get_output().stdout.is_empty());
+}
+
+#[test]
+fn load_refusal_says_what_to_add() {
+    let s = with_services(&[("a/x", "web")]);
+    let o = ruche(&s.socket)
+        .args(["load", "web", "-n", "a/x"])
+        .write_stdin("x")
+        .assert()
+        .failure();
+    let err = String::from_utf8_lossy(&o.get_output().stderr).to_string();
+    assert!(err.contains("R1306") && err.contains("[load]"), "{err}");
+}
+
+#[test]
 fn status_says_what_blocks() {
     let s = with_services(&[("a/x", "web"), ("b/y", "api")]);
     let (out, _) = outputs(ruche(&s.socket).arg("status"));
@@ -561,6 +623,7 @@ fn status_says_what_blocks() {
     );
     assert!(out.contains(&format!("{INSTANCE} (démarrage)")), "{out}");
     assert!(out.contains("↳ redémarrage dans 4 s"), "{out}");
+    assert!(out.contains("⚠ volume `data` presque plein"), "{out}");
     assert!(out.contains("b/y/api"), "{out}");
     let (out, _) = outputs(ruche(&s.socket).args(["status", "-n", "a", "--json"]));
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -597,7 +660,7 @@ fn proposed(s: &Server, line: &[&str]) -> Vec<String> {
 #[test]
 fn completion_offers_commands_options_and_live_names() {
     let s = with_services(&[("a/x", "web"), ("b/y", "api"), ("b/y", "web")]);
-    assert_eq!(proposed(&s, &["lo"]), ["logs"]);
+    assert_eq!(proposed(&s, &["log"]), ["logs"]);
     assert_eq!(proposed(&s, &["logs", "--sui"]), ["--suivre"]);
     assert_eq!(proposed(&s, &["get", "por"]), ["porte"]);
     assert_eq!(proposed(&s, &["logs", ""])[..2], ["api", "web"]);
@@ -607,6 +670,55 @@ fn completion_offers_commands_options_and_live_names() {
     assert_eq!(proposed(&s, &["logs", "web", "-n", ""]), ["a/x", "b/y"]);
     assert_eq!(proposed(&s, &["logs", "web", "--instance", ""]), [INSTANCE]);
     assert_eq!(proposed(&s, &["delete", "service", "a"]), ["api"]);
+}
+
+/// Ce que bash propose pour `words`, curseur sur le dernier mot, avec le script
+/// réel. `caller` est la fonction qui appelle la complétion.
+fn bash(s: &Server, caller: &str, words: &[&str]) -> Vec<String> {
+    let bin = assert_cmd::cargo::cargo_bin("ruche");
+    let script = r#"
+source <("$BIN" completion bash)
+ruche() { "$BIN" "$@"; }
+COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); cur=${!#}
+[[ $cur == = ]] && cur=
+eval "$CALLER() { _ruche ruche \"\$cur\" x; }"
+$CALLER
+((${#COMPREPLY[@]})) && printf '%s\n' "${COMPREPLY[@]}"
+complete -p ruche
+"#;
+    let o = Command::new("bash")
+        .args(["--norc", "-c", script, "bash"])
+        .args(words)
+        .env("BIN", bin)
+        .env("CALLER", caller)
+        .env("RUCHE_SOCKET", &s.socket)
+        .assert()
+        .success();
+    let out = String::from_utf8(o.get_output().stdout.clone()).unwrap();
+    let mut out: Vec<String> = out.lines().map(str::to_owned).collect();
+    let how = out.pop().unwrap();
+    assert!(
+        !how.contains("default"),
+        "pas de repli sur les fichiers : {how}"
+    );
+    out
+}
+
+#[test]
+fn bash_script_offers_names_before_options() {
+    let s = with_services(&[("a/x", "web"), ("b/y", "api")]);
+    let get = |w: &[&str]| bash(&s, "direct", w);
+    assert_eq!(get(&["ruche", "logs", ""]), ["api", "web"]);
+    assert!(get(&["ruche", "logs", "-"]).contains(&"--niveau".to_owned()));
+    // Sans nom à proposer, les options restent.
+    assert!(get(&["ruche", "status", ""]).contains(&"--json".to_owned()));
+    // bash coupe `--option=valeur` en trois mots.
+    let logs = ["ruche", "logs", "--niveau", "="];
+    assert_eq!(get(&logs).len(), 4);
+    assert_eq!(get(&[&logs[..], &["err"]].concat()), ["erreur"]);
+    let ns = ["ruche", "logs", "--namespace", "=", "a/x", ""];
+    assert_eq!(get(&ns), ["web"]);
+    assert!(get(&["ruche", "inconnue", "x"]).is_empty());
 }
 
 #[test]
@@ -634,6 +746,7 @@ fn zsh_script_calls_the_function_it_declares() {
     let f = "_clap_dynamic_completer_ruche";
     assert!(out.contains(&format!("function {f}()")), "{out}");
     assert!(out.contains(&format!("{f} \"$@\"")), "{out}");
+    assert!(out.contains("RUCHE_COMPLETE_SUDO="), "{out}");
 }
 
 /// `ruche logs` seul montre le journal de Ruche, démon en marche ou arrêté.
@@ -648,7 +761,12 @@ fn logs_of_the_daemon_by_level() {
     let detail = line(3, "detail", "API : GET /v1/status");
     std::fs::write(s.dir.path().join("ruche-detail.log"), detail).unwrap();
     let out = |socket: &Path, args: &[&str]| {
-        let o = ruche(socket).arg("logs").args(args).output().unwrap();
+        let o = ruche(socket)
+            .arg("logs")
+            .args(args)
+            .env("TZ", "UTC")
+            .output();
+        let o = o.unwrap();
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         (o.status.success(), text(&o.stdout), text(&o.stderr))
     };
@@ -663,9 +781,30 @@ fn logs_of_the_daemon_by_level() {
         assert_eq!(get(&["--niveau", "erreur"]), error);
         assert_eq!(get(&["--niveau", "detail"]), all);
         assert_eq!(get(&["-l", "1"]), error);
+        assert_eq!(get(&["--depuis", "7j"]), "");
+        let pretty = get(&["--couleur", "toujours", "--niveau", "erreur"]);
+        assert!(pretty.contains("── jeudi 1er janvier 1970"), "{pretty}");
+        assert!(pretty.contains("\x1b[1;31mERREUR\x1b[0m"), "{pretty}");
     }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let recent = line(now.unwrap().as_secs(), "erreur", "disque plein");
+    let main = std::fs::read_to_string(s.dir.path().join("ruche.log")).unwrap();
+    std::fs::write(s.dir.path().join("ruche.log"), main + &recent).unwrap();
+    for socket in [&s.socket, &absent] {
+        let (_, o, _) = out(socket, &["--depuis", "2h", "--data", data]);
+        assert!(o.contains("disque plein") && o.lines().count() == 1, "{o}");
+    }
+    let (ok, _, e) = out(&s.socket, &["--depuis", "hier"]);
+    assert!(!ok && e.contains("`2h`"), "{e}");
     let (_, _, e) = out(&absent, &["--data", data]);
     assert!(e.contains("le démon ne répond pas"), "{e}");
+    // À l'heure de la machine.
+    if Path::new("/usr/share/zoneinfo/Europe/Paris").exists() {
+        let mut c = ruche(&absent);
+        c.args(["logs", "--niveau", "erreur", "--data", data]);
+        let (o, _) = outputs(c.env("TZ", "Europe/Paris"));
+        assert!(o.contains("1970-01-01 01:00:02"), "{o}");
+    }
     let (ok, _, e) = out(&absent, &["--data", "/nulle/part"]);
     assert!(!ok && e.contains("ruche server"), "{e}");
 
@@ -697,4 +836,29 @@ fn a_failed_start_is_in_the_journal() {
         text.contains("erreur") && text.contains("/dev/null"),
         "{text}"
     );
+}
+
+#[test]
+fn stop_then_start_a_service() {
+    let s = with_services(&[("a/x", "web"), ("a/x", "api")]);
+    let run = |args: &[&str]| outputs(ruche(&s.socket).args(args)).0;
+    let api = |args: &[&str]| run(&[args, &["api", "-n", "a/x"]].concat());
+    let out = api(&["stop"]);
+    assert!(out.contains("arrêt de service/a/x/api demandé"), "{out}");
+    assert!(out.contains("ruche start api -n a/x"), "{out}");
+    assert!(api(&["stop"]).contains("déjà arrêté"));
+    let line = |out: &str, name: &str| {
+        let l = out.lines().find(|l| l.starts_with(name));
+        l.unwrap_or_else(|| panic!("{out}")).to_owned()
+    };
+    let out = run(&["status"]);
+    assert!(line(&out, "a/x/api").contains("arrêté"), "{out}");
+    assert!(out.contains("↳ arrêté par alice"), "{out}");
+    assert!(line(&out, "a/x/web").contains("en attente"), "{out}");
+    // Son instance est encore là : l'arrêt n'est pas fini.
+    run(&["stop", "web", "-n", "a/x"]);
+    let out = run(&["status"]);
+    assert!(line(&out, "a/x/web").contains("arrêt en cours"), "{out}");
+    assert!(api(&["start"]).contains("service/a/x/api relancé"));
+    assert!(api(&["start"]).contains("n'était pas arrêté"));
 }

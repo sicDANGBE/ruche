@@ -61,9 +61,15 @@ fn instance(ipam: &mut Ipam, ns: &str, net: &ProjectNet, id: &str) -> Inst {
 }
 
 fn firewall() {
+    firewall_with(&[]);
+}
+
+fn firewall_with(nets: &[&ProjectNet]) {
     nft::apply(&FirewallSpec {
         bridge_prefix: "rb-".into(),
+        bridges: nets.iter().map(|n| n.bridge.clone()).collect(),
         bridge_tcp_ports: vec![3128],
+        daemon_uid: 0,
         range: (30000, 30299),
         open_ports: vec![],
     })
@@ -96,12 +102,35 @@ fn connect_from(i: &Inst, to: SocketAddr) -> std::io::Result<()> {
 #[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
 fn same_project_can_connect() {
     let mut ipam = Ipam::default();
-    firewall();
     let net = project(&mut ipam, "e/web");
+    firewall_with(&[&net]);
     let a = instance(&mut ipam, "e/web", &net, "same-a");
     let b = instance(&mut ipam, "e/web", &net, "same-b");
     let _l = listen_inside(&b, 8080);
     connect_from(&a, SocketAddr::from((b.addr, 8080))).expect("même projet : joignable");
+}
+
+/// Comme sur un nœud Kubernetes : `br_netfilter` fait passer le trafic interne
+/// d'un pont par la chaîne `forward`.
+#[test]
+#[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
+fn same_project_can_connect_with_br_netfilter() {
+    let load = std::process::Command::new("modprobe")
+        .arg("br_netfilter")
+        .status();
+    assert!(load.unwrap().success());
+    std::fs::write("/proc/sys/net/bridge/bridge-nf-call-iptables", "1").unwrap();
+    let mut ipam = Ipam::default();
+    let net = project(&mut ipam, "e/brnf");
+    let other = project(&mut ipam, "e/brnf2");
+    firewall_with(&[&net, &other]);
+    let a = instance(&mut ipam, "e/brnf", &net, "brnf-a");
+    let b = instance(&mut ipam, "e/brnf", &net, "brnf-b");
+    let c = instance(&mut ipam, "e/brnf2", &other, "brnf-c");
+    let _b = listen_inside(&b, 8080);
+    let _c = listen_inside(&c, 8080);
+    connect_from(&a, SocketAddr::from((b.addr, 8080))).expect("même projet : joignable");
+    connect_from(&a, SocketAddr::from((c.addr, 8080))).expect_err("autre projet : fermé");
 }
 
 #[test]
@@ -141,6 +170,77 @@ fn container_cannot_reach_host_ssh() {
     drop((ssh, dns, proxy));
 }
 
+/// Exécute `f` sur l'hôte sous un compte ordinaire (ce fil seulement).
+fn as_user<T: Send + 'static>(uid: u32, f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::spawn(move || {
+        let uid = rustix::fs::Uid::from_raw(uid);
+        rustix::thread::set_thread_res_uid(uid, uid, uid).unwrap();
+        f()
+    })
+    .join()
+    .unwrap()
+}
+
+#[test]
+#[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
+fn only_the_daemon_account_reaches_containers_from_the_host() {
+    let mut ipam = Ipam::default();
+    firewall();
+    let net = project(&mut ipam, "e/local");
+    let a = instance(&mut ipam, "e/local", &net, "local-a");
+    let redis = listen_inside(&a, 6379);
+    let to = SocketAddr::from((a.addr, 6379));
+    let connect = move || TcpStream::connect_timeout(&to, Duration::from_secs(1)).map(|_| ());
+
+    connect().expect("démon (root) : proxy et sondes");
+    let err = as_user(1000, connect).expect_err("compte ordinaire : TCP fermé");
+    assert_eq!(err.kind(), ErrorKind::TimedOut, "{err:?}");
+    drop(redis);
+
+    let addr = a.addr;
+    let udp = inside(&a, move || std::net::UdpSocket::bind((addr, 5353)).unwrap());
+    udp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let send = move || {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        s.send_to(b"x", (addr, 5353)).map(|_| ())
+    };
+    send().unwrap();
+    let mut buf = [0u8; 8];
+    udp.recv_from(&mut buf).expect("démon (root) : UDP");
+    let _ = as_user(1000, send);
+    udp.recv_from(&mut buf)
+        .expect_err("compte ordinaire : UDP fermé");
+}
+
+/// Un service de l'hôte qui répond à un conteneur n'a pas à être root : la
+/// connexion est venue du conteneur, par un port que `input` a permis.
+#[test]
+#[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
+fn replies_to_containers_do_not_depend_on_the_account() {
+    let mut ipam = Ipam::default();
+    firewall();
+    let net = project(&mut ipam, "e/reply");
+    let a = instance(&mut ipam, "e/reply", &net, "reply-a");
+    let to = SocketAddr::from((net.gateway, 3128));
+    let l = as_user(1000, move || TcpListener::bind(to).unwrap());
+    let server = std::thread::spawn(move || {
+        as_user(1000, move || {
+            use std::io::Write;
+            l.accept().unwrap().0.write_all(b"ok").unwrap();
+        })
+    });
+    let got = inside(&a, move || {
+        use std::io::Read;
+        let mut s = TcpStream::connect_timeout(&to, Duration::from_secs(1)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    });
+    assert_eq!(got, "ok");
+    server.join().unwrap();
+}
+
 #[test]
 #[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
 fn container_has_no_default_route_to_internet() {
@@ -161,7 +261,9 @@ fn cluster_range_closed_unless_assigned() {
     let mut ipam = Ipam::default();
     nft::apply(&FirewallSpec {
         bridge_prefix: "rz-".into(),
+        bridges: vec![],
         bridge_tcp_ports: vec![],
+        daemon_uid: 0,
         range: (30000, 30299),
         open_ports: vec![30010],
     })
@@ -179,8 +281,8 @@ fn cluster_range_closed_unless_assigned() {
 #[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
 fn replaced_instance_is_reachable_at_once_by_peers_that_knew_the_old_one() {
     let mut ipam = Ipam::default();
-    firewall();
     let net = project(&mut ipam, "e/swap");
+    firewall_with(&[&net]);
     let a = instance(&mut ipam, "e/swap", &net, "swap-a");
     let addr;
     {

@@ -10,7 +10,10 @@ mod debug;
 mod images;
 mod inspect;
 mod journal;
+mod load;
 mod mfa;
+mod noeud;
+mod rekey;
 mod secret;
 mod server;
 mod services;
@@ -22,6 +25,11 @@ pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use images::{Admitted, Harden, Hardened, Images, NoImages};
 pub use inspect::SignalError;
 pub use mfa::{Clock, Mfa, MfaRefusal};
+pub use noeud::{
+    Arrivee, Bilan, CarteVue, Exclusion, Inscription, Inscriptions, NoeudError, NoeudVu, Noeuds,
+    SansNoeuds,
+};
+pub use rekey::RekeyError;
 pub use server::{ApiContext, Locked, Refusals, Resolver, Sealer, Validator, serve};
 pub use services::{LogFile, NoOperator, Operator, ServiceView};
 pub use session::{Live, Net, OpenError, SESSION_MEMORY, SessionSpec, Sessions, Tools};

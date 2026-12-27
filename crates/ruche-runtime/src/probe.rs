@@ -44,6 +44,22 @@ pub fn probe_main(args: &[String]) -> ExitCode {
                 .map_or_else(code, |()| ExitCode::SUCCESS),
             Err(e) => code(e),
         },
+        // Écrit seulement après la fin de l'entrée : un envoi coupé ne laisse rien.
+        ["recevoir", path] => {
+            let mut b = Vec::new();
+            let r = std::io::Read::read_to_end(&mut std::io::stdin(), &mut b);
+            match r.and_then(|_| std::fs::write(path, &b)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => code(e),
+            }
+        }
+        ["octets", path] => match std::fs::metadata(path) {
+            Ok(m) => {
+                println!("{}", m.len());
+                ExitCode::SUCCESS
+            }
+            Err(e) => code(e),
+        },
         ["secret", path, value] => secret(path, value),
         ["core"] => {
             let l = rustix::process::getrlimit(rustix::process::Resource::Core);
@@ -130,7 +146,7 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             }
         }
         ["landlock", rest @ ..] => {
-            if let Err(e) = crate::landlock::restrict(&[], std::io::stdout()) {
+            if let Err(e) = crate::landlock::restrict(&[], Some(std::io::stdout())) {
                 eprintln!("{e}");
                 return ExitCode::from(255);
             }
@@ -161,7 +177,7 @@ pub fn probe_main(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | fetch HÔTE PORT CHEMIN | ip VERS | tunnel PROXY CIBLE | pids | kill PID | env NOM | caps | ptrace PID | landlock ACTION… | int80 | taille | exec CHEMIN [ARG…]"
+                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | recevoir CHEMIN | octets CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | fetch HÔTE PORT CHEMIN | ip VERS | tunnel PROXY CIBLE | pids | kill PID | env NOM | caps | ptrace PID | landlock ACTION… | int80 | taille | exec CHEMIN [ARG…]"
             );
             ExitCode::from(2)
         }
