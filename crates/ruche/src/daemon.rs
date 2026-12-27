@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, NoOperator, TraceKeys, Trail, serve};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_secrets::MasterCheck;
-use ruche_state::{Options, StateNode};
+use ruche_state::{Local, Options, StateNode};
 use rustix::process::{Resource, getrlimit, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -203,6 +203,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         .wait_applied(Duration::from_secs(30))
         .await
         .map_err(|e| e.to_string())?;
+    let local = Arc::new(Local::ouvrir(&o.data, &state.read()).map_err(|e| e.to_string())?);
     let trail = FileTrail::open(&o.data.join("audit.log"), state.clone()).await?;
     let keyring = Keyring::new(state.clone(), check);
 
@@ -217,7 +218,13 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         state.clone(),
         crate::keyring::SecretReader(keyring.clone()),
     ));
-    let cluster = Cluster::ouvrir(o.data.clone(), o.edge.https, state.clone(), audit.clone())?;
+    let cluster = Cluster::ouvrir(
+        o.data.clone(),
+        o.edge.https,
+        state.clone(),
+        local.clone(),
+        audit.clone(),
+    )?;
 
     let mut subsystems = None;
     let mut machines = None;
@@ -226,6 +233,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             crate::node::start(
                 &o,
                 state.clone(),
+                local.clone(),
                 keyring.clone(),
                 images.clone(),
                 cluster.entree(),

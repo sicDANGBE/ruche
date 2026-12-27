@@ -286,6 +286,11 @@ impl Store {
         self.data.fences.get(v).copied().unwrap_or(0)
     }
 
+    /// Époques de tous les volumes.
+    pub(crate) fn fences(&self) -> impl Iterator<Item = (&VolumeKey, u64)> {
+        self.data.fences.iter().map(|(v, n)| (v, *n))
+    }
+
     /// Dernier point de contrôle d'audit inscrit (numéro, hachage).
     pub fn audit_head(&self) -> Option<(u64, [u8; 32])> {
         self.data.audit_head

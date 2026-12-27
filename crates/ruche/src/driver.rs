@@ -22,10 +22,10 @@ use ruche_runtime::spec::{
     build_spec,
 };
 use ruche_runtime::{InstanceStatus, Runtime, quota, rootfs, volume};
-use ruche_state::{Command, StateNode};
+use ruche_state::{Local, StateNode};
 use serde::{Deserialize, Serialize};
 
-use crate::alloc::{self, Alloc};
+use crate::alloc::Alloc;
 use crate::images::{NodeImages, allowed_registries};
 use crate::journal::Archive;
 use crate::keyring::Keyring;
@@ -128,6 +128,7 @@ struct Inner {
     archive: Archive,
     paths: Paths,
     state: Arc<StateNode>,
+    local: Arc<Local>,
     keyring: Arc<Keyring>,
     alloc: tokio::sync::Mutex<Alloc>,
     nets: Mutex<BTreeMap<String, NetInfo>>,
@@ -266,12 +267,14 @@ impl RuntimeDriver {
         cgroup: PathBuf,
         images: NodeImages,
         state: Arc<StateNode>,
+        local: Arc<Local>,
         keyring: Arc<Keyring>,
     ) -> Result<Self, String> {
         let helper = std::env::current_exe().map_err(|e| err("R0901", e))?;
         let rt = Runtime::new(&paths.instances, cgroup, &helper).map_err(runtime_err)?;
         rt.prepare_cgroups().map_err(runtime_err)?;
-        let alloc = Alloc::load(&state.read());
+        let alloc = Alloc::load(&local)
+            .map_err(|e| err("R0903", format!("attributions du nœud illisibles : {e}")))?;
         let mut nets = BTreeMap::new();
         if let Ok(dir) = std::fs::read_dir(&paths.instances) {
             for e in dir.flatten() {
@@ -299,6 +302,7 @@ impl RuntimeDriver {
             archive,
             paths,
             state,
+            local,
             keyring,
             alloc: tokio::sync::Mutex::new(alloc),
             nets: Mutex::new(nets),
@@ -524,7 +528,7 @@ impl RuntimeDriver {
     pub async fn session_range(&self, session: &str) -> Result<UidRange, String> {
         let mut alloc = self.0.alloc.lock().await;
         let range = alloc.session_range(session);
-        self.save_alloc(&alloc).await?;
+        self.save_alloc(&alloc)?;
         Ok(range)
     }
 
@@ -538,7 +542,7 @@ impl RuntimeDriver {
         let (net, addr) = {
             let mut alloc = self.0.alloc.lock().await;
             let r = alloc.session_addr(ns, session).map_err(net_err)?;
-            self.save_alloc(&alloc).await?;
+            self.save_alloc(&alloc)?;
             r
         };
         let twin = Twin {
@@ -590,7 +594,7 @@ impl RuntimeDriver {
         let before = alloc.clone();
         alloc.release_session(session);
         if *alloc != before
-            && let Err(e) = self.save_alloc(&alloc).await
+            && let Err(e) = self.save_alloc(&alloc)
         {
             ruche_journal::error!("{e}");
         }
@@ -663,22 +667,16 @@ impl RuntimeDriver {
         let before = alloc.ports.clone();
         let (table, mut log) = crate::routes::table(&self.0.state.read(), &live, &mut alloc.ports);
         if alloc.ports != before
-            && let Err(e) = self.save_alloc(&alloc).await
+            && let Err(e) = self.save_alloc(&alloc)
         {
             log.push(e);
         }
         (table, log)
     }
 
-    async fn save_alloc(&self, alloc: &Alloc) -> Result<(), String> {
-        self.0
-            .state
-            .write(Command::PutBlob {
-                key: alloc::BLOB.into(),
-                value: alloc.to_bytes(),
-            })
-            .await
-            .map(|_| ())
+    fn save_alloc(&self, alloc: &Alloc) -> Result<(), String> {
+        alloc
+            .save(&self.0.local)
             .map_err(|e| err("R0903", format!("attributions du nœud : {e}")))
     }
 
@@ -780,7 +778,7 @@ impl RuntimeDriver {
             let addr = alloc.ipam.instance(ns, id).map_err(net_err)?;
             let range = alloc.uid_range(ns);
             if *alloc != before {
-                self.save_alloc(&alloc).await?;
+                self.save_alloc(&alloc)?;
             }
             (net, addr, range)
         };
@@ -1222,7 +1220,7 @@ impl RuntimeDriver {
         let before = alloc.clone();
         alloc.ipam.release_instance(ns, id);
         if *alloc != before
-            && let Err(e) = self.save_alloc(&alloc).await
+            && let Err(e) = self.save_alloc(&alloc)
         {
             ruche_journal::error!("{e}");
         }

@@ -19,7 +19,7 @@ use ruche_lien::{
     Annuaire, Attente, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service, tls,
 };
 use ruche_proxy::EntreeNoeuds;
-use ruche_state::{Command, Registre, StateNode};
+use ruche_state::{Local, Registre, StateNode};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -35,8 +35,8 @@ const PERIME: &[u8] = b"perime";
 const DEPART: u8 = 2;
 /// Attente d'un appel ordinaire.
 const APPEL: Duration = Duration::from_secs(10);
-/// Adresses données à la main pour cette machine, en JSON dans l'état.
-const ADRESSES: &str = "cluster/adresses";
+/// Adresses données à la main pour cette machine, en JSON dans l'état local.
+const ADRESSES: &str = "adresses";
 /// Attente de la réponse d'une machine qu'on vient de retirer.
 const ADIEU: Duration = Duration::from_secs(2);
 /// Au plus une reprise de main par minute : voir [`Cluster::reprendre`].
@@ -87,6 +87,7 @@ pub struct Cluster {
     data: PathBuf,
     ecoute: SocketAddr,
     state: Arc<StateNode>,
+    local: Arc<Local>,
     audit: Arc<dyn Trail>,
     registre: Arc<Vivant>,
     marche: Mutex<Option<Marche>>,
@@ -143,6 +144,7 @@ impl Cluster {
         data: PathBuf,
         ecoute: SocketAddr,
         state: Arc<StateNode>,
+        local: Arc<Local>,
         audit: Arc<dyn Trail>,
     ) -> Result<Arc<Self>, String> {
         let registre = Registre::lire(&state.read());
@@ -150,6 +152,7 @@ impl Cluster {
             data,
             ecoute,
             state,
+            local,
             audit,
             registre: Arc::new(Vivant::default()),
             marche: Mutex::default(),
@@ -270,18 +273,12 @@ impl Cluster {
             })?);
         }
         if !out.is_empty() {
-            let retenir = Command::PutBlob {
-                key: ADRESSES.into(),
-                value: serde_json::to_vec(&out).map_err(interne)?,
-            };
-            self.state.write(retenir).await.map_err(interne)?;
+            let texte = serde_json::to_vec(&out).map_err(interne)?;
+            self.local.ecrire(ADRESSES, &texte).map_err(interne)?;
             return Ok(out);
         }
-        let retenues: Option<Vec<String>> = self
-            .state
-            .read()
-            .blob(ADRESSES)
-            .and_then(|b| serde_json::from_slice(b).ok());
+        let retenues = self.local.lire(ADRESSES).map_err(interne)?;
+        let retenues: Option<Vec<String>> = retenues.and_then(|b| serde_json::from_slice(&b).ok());
         Ok(retenues.unwrap_or_else(|| self.adresses()))
     }
 
