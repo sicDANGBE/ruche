@@ -1,7 +1,8 @@
 # Ruche : stockage, sauvegarde et reprise (conception)
 
 - Date : 2026-12-27, réécrite le soir même
-- Statut : **à valider par romeo**, rien n'est codé
+- Statut : **validé par romeo le 2026-12-27**, rien n'est codé. Plan :
+  `docs/superpowers/plans/2026-12-27-ruche-sauvegarde.md`
 - Demandé par romeo (2026-12-27, 22:09) : la sauvegarde est **portée par Ruche** ; services stateless et
   stateful ; un service de sauvegarde qui gère **seul** les copies, avec un disque de travail, un disque
   de sauvegarde et la liste des dossiers à garder pour une reprise rapide ; trois types de stockage (VM,
@@ -60,7 +61,7 @@ vers = ["coffre", "pc"]             # une copie locale, une ailleurs
 heure = "03:00"                     # ou toutes_les = "6h"
 fuseau = "Europe/Paris"
 export = ["bash", "-o", "pipefail", "-c",
-  "pg_dumpall -U postgres --restrict-key=ruche | grep -vE '^(CREATE|ALTER) ROLE postgres( |;)'"]
+  "pg_dumpall -U postgres --clean --if-exists --restrict-key=ruche | grep -vE '^(CREATE|ALTER|DROP) ROLE (IF EXISTS )?postgres( |;)'"]
 ```
 
 Un service à fichiers, ici PeerTube :
@@ -234,7 +235,7 @@ Faute de mémoire pour l'essai, il est reporté et affiché comme tel. La durée
 
 ## 8. Étapes
 
-Une PR par étape, utilisable seule. Plan détaillé après validation.
+Une PR par étape, utilisable seule. Plan détaillé écrit.
 
 | Étape | Livre | Preuve |
 |---|---|---|
@@ -260,9 +261,9 @@ Le 2026-12-27, avec un programme jetable :
 | Vitesse et mémoire | 115 Mo/s sur un cœur, 50 Mo au plus |
 | Morceau abîmé | vu sans avoir la clé |
 | PostgreSQL 16, export de 172 Mo, rechargé puis exporté à nouveau | **identique à l'octet** |
+| La même chose, avec une base déjà créée par `POSTGRES_DB` | échec, sauf avec `--clean --if-exists` : alors identique (commande du §2 corrigée) |
 
-**Pas encore essayé** : PostgreSQL 18 et la vraie base de PeerTube ; une base déjà créée par `POSTGRES_DB`, que
-l'export voudrait recréer ; NFS et S3 ; la mémoire au-delà de 500 Go ; la lecture d'un volume chiffré depuis le
+**Pas encore essayé** : PostgreSQL 18 et la vraie base de PeerTube ; NFS et S3 ; la mémoire au-delà de 500 Go ; la lecture d'un volume chiffré depuis le
 processus séparé.
 
 ## 10. Décisions
