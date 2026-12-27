@@ -341,7 +341,9 @@ fn reglages(opts: &Options, forme: Forme) -> openraft::Config {
         election_timeout_max: delai + delai / 15,
         enable_pre_vote: Some(true),
         enable_elect: !temoin,
-        enable_leader_restore: Some(!temoin),
+        // Rétablie d'une sauvegarde, elle redonnerait à d'autres entrées des
+        // numéros que les autres ont déjà : une élection la départage.
+        enable_leader_restore: Some(false),
         // Une machine rétablie d'une sauvegarde a un journal plus court que ce
         // qu'elle avait confirmé : la recopier vaut mieux qu'arrêter le maître.
         allow_log_reversion: Some(true),

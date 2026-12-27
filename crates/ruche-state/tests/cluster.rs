@@ -288,13 +288,66 @@ async fn witness_takes_over_when_asked_then_hands_over() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn quick_restart_keeps_master() {
+async fn quick_restart_loses_nothing() {
     let b = Banc::trois(ids([3])).await;
     b.eteindre(1).await;
     b.allumer(1).await;
-    b.jusqu_a("1 maître", |b| b.vue(2).chef == Some(1)).await;
-    b.ecrire(1, "k", "v").await;
-    assert_eq!(b.vue(3).chef, Some(1));
+    // Il attend une élection comme les autres, et peut la perdre.
+    let accord = |b: &Banc| {
+        let v = b.vue(2);
+        v.accord.is_some() || v.silence.is_some_and(|s| s < ELECTION / 5)
+    };
+    tokio::time::sleep(ELECTION).await;
+    b.jusqu_a("un maître", accord).await;
+    b.ecrire(b.vue(2).chef.unwrap(), "k", "v").await;
+    b.copie("k", &[1, 2, 3]).await;
+}
+
+/// Son journal s'arrête avant ce que les autres ont accepté de lui, du même
+/// mandat : il ne doit pas réécrire la suite autrement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_master_restored_from_a_backup_loses_nothing() {
+    let b = Banc::trois(ids([3])).await;
+    b.eteindre(1).await;
+    let sauvegarde = tempfile::tempdir().unwrap();
+    let copier = |de: &std::path::Path, vers: &std::path::Path| {
+        let mut c = std::process::Command::new("cp");
+        assert!(c.arg("-aT").args([de, vers]).status().unwrap().success());
+    };
+    copier(b.dossiers[&1].path(), sauvegarde.path());
+    b.allumer(1).await;
+    // Depuis, il a repris la main sous un mandat que la sauvegarde ignore.
+    let chef = |id| move |b: &Banc| b.vue(2).chef == Some(id) && b.vue(1).chef == Some(id);
+    b.jusqu_a("un maître", |b| {
+        b.vue(2).chef.is_some_and(|_| b.vue(1).chef.is_some())
+    })
+    .await;
+    for (de, vers) in [(1, 2), (2, 1)] {
+        if b.vue(2).chef == Some(de) {
+            b.ecrire(de, "tenu", "v").await;
+            b.n(de).ceder(vers).await.unwrap();
+        }
+        b.jusqu_a("la relève", chef(vers)).await;
+    }
+    b.ecrire(1, "acceptee", "v").await;
+    b.copie("acceptee", &[1, 2, 3]).await;
+    b.eteindre(1).await;
+    let etat = b.dossiers[&1].path().join("state");
+    std::fs::remove_dir_all(&etat).unwrap();
+    copier(sauvegarde.path(), b.dossiers[&1].path());
+    b.allumer(1).await;
+    let ecrire = async {
+        while b.n(1).write(blob("autre", "v")).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let _ = tokio::time::timeout(ELECTION * 4, ecrire).await;
+    b.copie("acceptee", &[1, 2, 3]).await;
+    let a_refaire = |i| *b.n(i).perimee().borrow();
+    assert!(
+        !a_refaire(2) && !a_refaire(3),
+        "leurs copies seraient effacées"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

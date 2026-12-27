@@ -439,6 +439,7 @@ impl Cluster {
     /// reliées, si celle-ci tient le registre.
     async fn corriger(&self, c: &Carte) -> Result<(), NoeudError> {
         let _tour = self.tour.lock().await;
+        self.aligner_maitre().await?;
         let Some(mut r) = self.registre.lire().filter(|r| !r.attend()) else {
             return Ok(());
         };
@@ -492,6 +493,7 @@ impl Cluster {
     /// Retire une machine du cluster. Nommer celle-ci la fait partir.
     async fn evincer(&self, nom: &str) -> Result<Exclusion, NoeudError> {
         let tour = self.tour.lock().await;
+        self.aligner_maitre().await?;
         let (mut r, m) = self.trouver(nom)?;
         if r.attend() {
             return Err(self.en_attente(&r));
@@ -570,10 +572,45 @@ impl Cluster {
             ));
         }
         let _tour = self.tour.lock().await;
+        self.aligner_maitre().await?;
         let (mut r, m) = self.trouver(nom)?;
         self.menee_ici(&r)?;
         r.reserver(m.id, (port != 443).then_some(port));
         self.adopter(r).await.map_err(interne)
+    }
+
+    /// À appeler en tenant `tour`, avant de changer le registre : celui de
+    /// l'état peut être plus récent que celui que cette machine suit, juste
+    /// après une copie ou une élection.
+    async fn aligner_maitre(&self) -> Result<(), NoeudError> {
+        if (self.registre.lire()).is_none_or(|r| self.menee_ici(&r).is_err()) {
+            return Ok(());
+        }
+        let sans_maitre = || {
+            NoeudError::new(
+                "R1507",
+                "cette machine rattrape encore le cluster",
+                "réessayez dans une minute ; état des machines : `ruche node`",
+            )
+        };
+        let v = self.state.vue().map_err(interne)?;
+        if v.forme == Forme::Seule {
+            return Ok(());
+        }
+        let limite = Instant::now() + APPEL / 2;
+        while self.state.vue().map_err(interne)?.appliquee < v.derniere {
+            if Instant::now() > limite {
+                return Err(sans_maitre());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let edition = |r: &Registre| (r.generation, r.revision);
+        let ecrit = Registre::lire(&self.state.read()).filter(|e| self.numero(e).is_some());
+        let suivi = self.registre.lire();
+        match ecrit.filter(|e| suivi.as_ref().is_none_or(|s| edition(s) < edition(e))) {
+            Some(e) => self.installer(e).map_err(interne),
+            None => Ok(()),
+        }
     }
 
     fn en_attente(&self, r: &Registre) -> NoeudError {
@@ -605,6 +642,7 @@ impl Cluster {
         }
         let adresses = self.joignable(&d.adresses).await?;
         let tour = self.tour.lock().await;
+        self.aligner_maitre().await?;
         let ici = Identite::ouvrir(&self.data).map_err(interne)?.cle();
         let avant = self.registre.lire();
         if let Some(r) = avant.as_ref().filter(|r| r.attend()) {
@@ -744,11 +782,26 @@ impl Cluster {
         }
     }
 
+    /// Comme [`Cluster::reprendre`], si le registre est toujours `vu` : sinon
+    /// l'autre machine a seulement appris le suivant avant de répondre.
+    fn passer_devant(&self, vu: Registre) {
+        let moi = self.moi.clone();
+        tokio::spawn(async move {
+            let Some(c) = moi.upgrade() else { return };
+            if c.registre.lire().as_ref() == Some(&vu)
+                && let Err(e) = c.reprendre().await
+            {
+                ruche_journal::error!("registre du cluster : {e}");
+            }
+        });
+    }
+
     /// Une machine a un registre plus récent que celui-ci, ou autre : le maître
     /// a été rétabli depuis une sauvegarde. Son registre passe devant, puisque
     /// lui seul le change.
     async fn reprendre(&self) -> Result<(), String> {
         let _tour = self.tour.lock().await;
+        self.aligner_maitre().await.map_err(|e| e.message)?;
         let Some(mut r) = self.registre.lire() else {
             return Ok(());
         };
@@ -1010,6 +1063,7 @@ impl Cluster {
     /// Une machine annonce qu'elle quitte le cluster.
     async fn depart(&self, de: &Machine) -> Result<Vec<u8>, String> {
         let _tour = self.tour.lock().await;
+        self.aligner_maitre().await.map_err(|e| e.message)?;
         let mut r = self.registre.lire().ok_or("pas de cluster ici")?;
         self.menee_ici(&r).map_err(|e| e.message)?;
         self.tracer("node-leave", de).await?;
@@ -1092,6 +1146,10 @@ impl Cluster {
         if let Some(raison) = separees(VERSION, &offre.version) {
             return Err(raison);
         }
+        // Celui du maître a reculé : le sien ne passerait plus jamais devant.
+        let edition = |r: &Registre| (r.generation, r.revision);
+        let (sien, suivi) = (edition(&offre.registre), edition(&r));
+        let devance = suivi > sien || suivi == sien && r != offre.registre;
         let annonce = Annonce::ici();
         if !annonce.lit(offre.niveau) {
             return Err(format!(
@@ -1130,6 +1188,7 @@ impl Cluster {
             annonce,
             empreintes: self.state.read().empreintes().collect(),
             incompris: self.state.incompris(),
+            devance,
         };
         serde_json::to_vec(&prise).map_err(|e| e.to_string())
     }
@@ -1142,6 +1201,7 @@ impl Cluster {
 
     async fn changer_ordre(&self, noms: &[String]) -> Result<(), NoeudError> {
         let _tour = self.tour.lock().await;
+        self.aligner_maitre().await?;
         let premier = noms.first().map_or("", String::as_str);
         let (mut r, _) = self.trouver(premier)?;
         self.menee_ici(&r)?;
@@ -1161,6 +1221,7 @@ impl Cluster {
 
     async fn changer_role(&self, nom: &str, temoin: bool) -> Result<(), NoeudError> {
         let _tour = self.tour.lock().await;
+        self.aligner_maitre().await?;
         let (mut r, m) = self.trouver(nom)?;
         self.menee_ici(&r)?;
         let id = m.id;
@@ -1284,7 +1345,7 @@ struct Memoire {
     chef: Option<u64>,
     ordre: Vec<u64>,
     placees: BTreeMap<u64, Instant>,
-    offres: tokio::task::JoinSet<(u64, bool, Result<Prise, String>)>,
+    offres: tokio::task::JoinSet<(Offre, Result<Prise, String>)>,
     en_cours: BTreeSet<u64>,
     controles: Controles,
     membres: Option<tokio::task::JoinHandle<()>>,
@@ -1759,9 +1820,12 @@ impl Cluster {
     /// puis une voix à celles qui l'ont entière.
     fn placer(&self, m: &mut Memoire, r: &Registre, v: &Vue, a_jour: &dyn Fn(u64) -> bool) {
         while let Some(fait) = m.offres.try_join_next() {
-            let Ok((id, refaite, r)) = fait else { continue };
+            let Ok((offre, prise)) = fait else {
+                continue;
+            };
+            let (id, refaite) = (offre.id, offre.refaire);
             m.en_cours.remove(&id);
-            match r {
+            match prise {
                 // Partie avant qu'on sache la copie fausse.
                 Ok(_) if !refaite && m.controles.a_refaire.contains(&id) => {}
                 Ok(p) if p.empreintes.len() > EMPREINTES => {
@@ -1777,6 +1841,9 @@ impl Cluster {
                     }
                     m.controles.empreintes.insert(id, p.empreintes);
                     m.placees.insert(id, Instant::now());
+                    if p.devance {
+                        self.passer_devant(offre.registre);
+                    }
                     let avant = m.controles.demarrages.insert(id, p.demarrage);
                     if refaite || avant != Some(p.demarrage) {
                         // Compare aussitôt sa copie.
@@ -1826,12 +1893,13 @@ impl Cluster {
                 version: VERSION.into(),
                 niveau,
                 refaire,
+                registre: r.clone(),
             };
             let corps = serde_json::to_vec(&offre).unwrap_or_default();
             m.offres.spawn(async move {
                 let r = lien.appeler(id, PLACE, corps, APPEL * 3).await;
                 let lue = |b: Vec<u8>| serde_json::from_slice(&b).map_err(|e| e.to_string());
-                (id, refaire, r.map_err(|e| e.to_string()).and_then(lue))
+                (offre, r.map_err(|e| e.to_string()).and_then(lue))
             });
         }
         // Une copie à refaire sort d'abord des membres : sa voix vaudrait pour

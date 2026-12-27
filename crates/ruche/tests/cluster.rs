@@ -578,7 +578,17 @@ fn copier(de: &Path, vers: &Path) {
 #[test]
 fn a_restored_founder_is_obeyed() {
     let d = tempfile::tempdir().unwrap();
-    let (mut a, b, c) = trio(d.path());
+    retablir(&d, trio(d.path()));
+}
+
+/// De même quand les autres votaient déjà : il attend alors leur accord.
+#[test]
+fn a_restored_founder_is_obeyed_once_all_vote() {
+    let d = tempfile::tempdir().unwrap();
+    retablir(&d, trio_votant(d.path()));
+}
+
+fn retablir(d: &tempfile::TempDir, (mut a, b, c): (Machine, Machine, Machine)) {
     a.child.kill().unwrap();
     a.child.wait().unwrap();
     let sauvegarde = d.path().join("sauvegarde");
@@ -586,8 +596,20 @@ fn a_restored_founder_is_obeyed() {
     let a = Machine::demarrer(a.data.clone(), a.port);
     let nom = mon_nom(&a);
     let (p1, p2) = (port_libre(), port_libre());
-    a.ok(&["node", "port", &nom, &p1.to_string()]);
-    a.ok(&["node", "port", &nom, &p2.to_string()]);
+    // S'il n'est pas seul votant, il n'est maître qu'après une élection.
+    let des_que_maitre = |a: &Machine, args: &[&str]| {
+        jusqua("maître à nouveau", || {
+            let o = a.ruche(args);
+            assert!(
+                o.status.success() || err(&o).contains("R1507"),
+                "{}",
+                err(&o)
+            );
+            o.status.success()
+        });
+    };
+    des_que_maitre(&a, &["node", "port", &nom, &p1.to_string()]);
+    des_que_maitre(&a, &["node", "port", &nom, &p2.to_string()]);
     let neuve = format!("127.0.0.1:{p2}");
     for m in [&b, &c] {
         jusqua("à jour", || m.noeuds()[0]["adresses"][0] == neuve.as_str());
@@ -597,7 +619,7 @@ fn a_restored_founder_is_obeyed() {
     std::fs::remove_dir_all(&data).unwrap();
     copier(&sauvegarde, &data);
     let a = Machine::demarrer(data, port);
-    a.ok(&["node", "evict", "b"]);
+    des_que_maitre(&a, &["node", "evict", "b"]);
     jusqua("c oublie b", || c.noeuds().len() == 2 && c.presentes() == 2);
 }
 
@@ -1145,7 +1167,7 @@ fn a_lost_cluster_starts_again_from_one_machine() {
     let base = SERVICE.replace("\"web\"", "\"base\"");
     a.appliquer(&format!("{base}[volumes]\ndonnees = {{ path = \"/d\" }}\n"));
     relier(&[&a, &b, &c], &["b", "c"]);
-    jusqua("trois voix", || votantes(&b) == 3);
+    toutes_votent(&a, [&b, &c]);
     let sauver = |m: &Machine, entree: &str| {
         let mut c = m.commande();
         c.args(["node", "sauver"]).stdin(Stdio::piped());
@@ -1214,7 +1236,7 @@ fn the_interim_master_replaces_a_lost_founder() {
     let base = SERVICE.replace("\"web\"", "\"base\"");
     a.appliquer(&format!("{base}[volumes]\ndonnees = {{ path = \"/d\" }}\n"));
     relier(&[&a, &b, &c], &["b", "c"]);
-    jusqua("trois voix", || votantes(&b) == 3);
+    toutes_votent(&a, [&b, &c]);
     let nom = mon_nom(&a);
     a.ok(&["node", "ordre", "b", &nom, "c"]);
     jusqua("b est maître", || maitre(&b).as_deref() == Some("b"));
@@ -1239,6 +1261,18 @@ fn the_interim_master_replaces_a_lost_founder() {
     b.appliquer(&espace("apres"));
 }
 
+/// Attend trois voix, et que `autres` le sachent : coupées avant, elles
+/// chercheraient encore l'accord de `a`.
+fn toutes_votent(a: &Machine, autres: [&Machine; 2]) {
+    jusqua("trois voix", || votantes(a) == 3);
+    a.appliquer(&espace("temoin"));
+    jusqua("sues partout", || {
+        autres
+            .iter()
+            .all(|m| votantes(m) == 3 && connait(m, "temoin"))
+    });
+}
+
 #[test]
 fn a_stop_kept_in_backup_mode_yields_to_a_newer_order() {
     let d = tempfile::tempdir().unwrap();
@@ -1247,7 +1281,7 @@ fn a_stop_kept_in_backup_mode_yields_to_a_newer_order() {
     a.appliquer(MAISON);
     a.appliquer(SERVICE);
     relier(&[&a, &b, &c], &["b", "c"]);
-    jusqua("trois voix", || votantes(&a) == 3);
+    toutes_votent(&a, [&b, &c]);
     let arrete = |m: &Machine| !etat(m)["services"][0]["arrete"].is_null();
     let (mut b, mut c) = (b, c);
     tuer(&mut b);

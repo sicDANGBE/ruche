@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use ruche_config::matrice::{Accord, Matrice, version};
 use ruche_lien::Role;
-use ruche_state::Annonce;
+use ruche_state::{Annonce, Registre};
 use serde::{Deserialize, Serialize};
 
 /// Le maître propose sa place à une copie.
@@ -20,6 +20,8 @@ pub(super) struct Offre {
     /// Sa copie est fausse : l'effacer et la refaire.
     #[serde(default)]
     pub refaire: bool,
+    /// Registre que suit le maître.
+    pub registre: Registre,
 }
 
 /// Réponse de la copie.
@@ -33,6 +35,8 @@ pub(super) struct Prise {
     pub empreintes: Vec<Empreinte>,
     /// Elle ne comprend pas ce que le maître écrit.
     pub incompris: bool,
+    /// Elle suit un registre plus récent que celui du maître, ou autre.
+    pub devance: bool,
 }
 
 /// Numéro d'un contrôle, et empreinte de l'état à ce moment.
