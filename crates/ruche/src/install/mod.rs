@@ -317,6 +317,8 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     };
 
     place.prepare()?;
+    // Un disque qui vient d'être monté peut être en panne : avant de changer le reste.
+    disk::readable(Path::new(DATA)).map_err(|e| format!("les données ne se lisent pas : {e}"))?;
     println!("✓ {}", place.describe());
     if let (Some(t), None) = (a.taille, place.fresh())
         && let Some(done) = place.grow(t)?

@@ -58,6 +58,8 @@ change que les options données.
 Les conteneurs continuent de tourner. Les sites ne répondent pas en HTTPS le temps du
 redémarrage. Si rien n'a changé, rien ne redémarre.
 
+- Si le disque de Ruche a disparu ou ne se lit plus, la commande s'arrête : elle ne
+  repart jamais d'un disque vide à la place du vôtre.
 - Une version précise : `… | sudo RUCHE_VERSION=v0.1.0 sh`.
 - Depuis un script : envoyez 2 parts sur l'entrée de `ruche install`, une par ligne,
   ou ajoutez `--rester-verrouille` et lancez `ruche unlock` plus tard. Les sites sont

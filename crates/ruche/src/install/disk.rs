@@ -82,7 +82,7 @@ pub fn find(want: Option<&Path>, size: Option<Taille>) -> Result<Place, Finding>
                 "`ruche install` ne déplace pas les données",
                 "relancez sans `--disque`, ou suivez « Changer de disque » dans docs/guide-installation.md",
             )),
-            _ => Ok(now),
+            _ => sound(now),
         };
     }
     let image = Path::new(IMAGE);
@@ -125,6 +125,48 @@ pub fn find(want: Option<&Path>, size: Option<Taille>) -> Result<Place, Finding>
         )
     })?;
     size_for(size.map(|t| t.0), free, total).map(|n| Place::NewFile(path.into(), n))
+}
+
+/// Refuse un espace disparu ou en panne : le remplacer par un vide ferait
+/// repartir Ruche sans ses données.
+fn sound(place: Place) -> Result<Place, Finding> {
+    let help = "rebranchez ou réparez ce disque, et sauvegardez-le, avant toute mise à jour";
+    match &place {
+        Place::Unit(p) if !p.exists() => Err(error(
+            "R0019",
+            format!("{}, le disque de Ruche, a disparu", p.display()),
+            "Ruche repartirait sans ses données",
+            help,
+        )),
+        Place::Mounted(_) | Place::Direct => match readable(Path::new(DATA)) {
+            Ok(()) => Ok(place),
+            Err(e) => Err(error(
+                "R0019",
+                "les données de Ruche ne se lisent plus",
+                e,
+                help,
+            )),
+        },
+        _ => Ok(place),
+    }
+}
+
+/// Lit assez du dossier de données pour voir un disque en panne ou débranché.
+pub fn readable(data: &Path) -> Result<(), String> {
+    let list = |p: &Path| -> Result<Vec<PathBuf>, String> {
+        let all = std::fs::read_dir(p).and_then(|d| d.map(|e| Ok(e?.path())).collect());
+        all.map_err(|e: std::io::Error| format!("{} : {e}", p.display()))
+    };
+    for p in list(data)? {
+        if p.is_dir() {
+            list(&p)?;
+        }
+    }
+    let check = data.join("master.check");
+    if data.join("state").exists() {
+        std::fs::read(&check).map_err(|e| format!("{} : {e}", check.display()))?;
+    }
+    Ok(())
 }
 
 /// Un fichier ou un disque présent : le nôtre, vierge, ou à quelqu'un d'autre.
@@ -322,6 +364,20 @@ impl Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_disk_or_master_check_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let gone = Place::Unit(d.path().join("ruche.img"));
+        assert_eq!(sound(gone).unwrap_err().code, "R0019");
+        assert!(readable(&d.path().join("absent")).is_err());
+        assert_eq!(readable(d.path()), Ok(()));
+        // Un état sans témoin : surtout pas un nouveau `init` par-dessus.
+        std::fs::create_dir(d.path().join("state")).unwrap();
+        assert!(readable(d.path()).unwrap_err().contains("master.check"));
+        std::fs::write(d.path().join("master.check"), "x").unwrap();
+        assert_eq!(readable(d.path()), Ok(()));
+    }
 
     #[test]
     fn default_size_fits_the_machine() {

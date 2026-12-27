@@ -247,6 +247,11 @@ def main():
     sh("ruche unlock", 0, "\n".join(parts[:2]))
     assert "déverrouillé" in sh("ruche install --http 0.0.0.0:81", 0, "\n".join(parts[:2]))
 
+    print("== disque disparu : refus, rien n'est créé à la place")
+    sh(f"systemctl stop ruche; echo 1 > /sys/fs/cgroup/ruche/cgroup.kill; sleep 2; umount -R /var/lib/ruche; mv {IMG} {IMG}.loin")
+    assert "R0019" in sh("ruche install", 1) and not os.path.exists(IMG)
+    sh(f"mv {IMG}.loin {IMG}; systemctl start var-lib-ruche.mount ruche")
+
     print("== retrait, données gardées")
     assert "--oui" in sh("ruche uninstall", 1)
     print(sh("ruche uninstall --oui"))
