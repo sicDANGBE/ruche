@@ -1,5 +1,5 @@
 use ruche_reconcile::fencing::{FenceError, acquire};
-use ruche_state::{Options, StateNode, VolumeKey};
+use ruche_state::{Bus, Local, Store, VolumeKey};
 
 fn vol(name: &str) -> VolumeKey {
     VolumeKey {
@@ -9,29 +9,27 @@ fn vol(name: &str) -> VolumeKey {
     }
 }
 
-#[tokio::test]
-async fn acquire_requires_previous_stopped() {
+#[test]
+fn acquire_requires_previous_stopped() {
     let dir = tempfile::tempdir().unwrap();
-    let state = StateNode::open(dir.path(), 1, Options::default())
-        .await
-        .unwrap();
-    let err = acquire(&state, vol("data"), false).await.unwrap_err();
+    let local = Local::ouvrir(dir.path(), &Store::new(Bus::new(1))).unwrap();
+    let err = acquire(&local, &vol("data"), false).unwrap_err();
     assert!(matches!(err, FenceError::PreviousRunning(_)), "{err}");
     assert_eq!(err.code(), "R0601");
-    assert_eq!(state.read().fence(&vol("data")), 0, "rien n'est incrémenté");
-    state.shutdown().await;
+    assert_eq!(
+        local.epoque(&vol("data")).unwrap(),
+        0,
+        "rien n'est incrémenté"
+    );
 }
 
-#[tokio::test]
-async fn epoch_increases() {
+#[test]
+fn epoch_increases() {
     let dir = tempfile::tempdir().unwrap();
-    let state = StateNode::open(dir.path(), 1, Options::default())
-        .await
-        .unwrap();
-    let a = acquire(&state, vol("data"), true).await.unwrap();
-    let b = acquire(&state, vol("data"), true).await.unwrap();
-    let other = acquire(&state, vol("wal"), true).await.unwrap();
+    let local = Local::ouvrir(dir.path(), &Store::new(Bus::new(1))).unwrap();
+    let a = acquire(&local, &vol("data"), true).unwrap();
+    let b = acquire(&local, &vol("data"), true).unwrap();
+    let other = acquire(&local, &vol("wal"), true).unwrap();
     assert!(b > a, "{a} puis {b}");
     assert_eq!(other, 1, "un compteur par volume");
-    state.shutdown().await;
 }

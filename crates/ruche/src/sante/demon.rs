@@ -353,7 +353,27 @@ pub fn certificats(sante: &Value, maintenant: u64, b: &mut Bilan) {
     }
 }
 
-pub fn machines(v: &Value, b: &mut Bilan) {
+/// `sauvegarde` : ce que `/v1/status` en dit, nul si tout va bien.
+pub fn machines(v: &Value, sauvegarde: &Value, b: &mut Bilan) {
+    if let Some(s) = sauvegarde["depuis"].as_u64() {
+        let absentes = sauvegarde["absentes"].as_array();
+        let absentes: Vec<_> = absentes.into_iter().flatten().map(texte).collect();
+        let mut c = Constat::new(
+            "R1661",
+            Machines,
+            format!("cette machine est en sauvegarde depuis {}", duree(s)),
+        )
+        .detail("Elle ne trouve pas de maître. Ses services continuent, mais rien d'autre ne peut changer.");
+        if !absentes.is_empty() {
+            c = c.detail(format!("Elle ne joint pas : {}.", absentes.join(", ")));
+        }
+        b.constats.push(
+            c.remede(
+                "rallumez les autres machines, ou rétablissez leur réseau : elle reprend seule",
+            )
+            .remede("si elles sont perdues pour de bon : `sudo ruche node sauver`"),
+        );
+    }
     let toutes = v["noeuds"]
         .as_array()
         .map(Vec::as_slice)
@@ -361,6 +381,19 @@ pub fn machines(v: &Value, b: &mut Bilan) {
     let ici = toutes.iter().find(|n| n["ici"] == true);
     let version = ici.map_or("", |n| texte(&n["version"]));
     let mut presentes = 0;
+    for n in toutes {
+        if let Some(souci) = n["souci"].as_str() {
+            b.constats.push(
+                Constat::new(
+                    "W1661",
+                    Machines,
+                    format!("la copie des réglages de {} ne va pas", texte(&n["nom"])),
+                )
+                .detail(souci)
+                .remede("`ruche node` montre l'état de chaque copie"),
+            );
+        }
+    }
     for n in toutes.iter().filter(|n| n["ici"] != true) {
         let nom = texte(&n["nom"]);
         if let Some(r) = n["refus"].as_str() {
@@ -390,7 +423,7 @@ pub fn machines(v: &Value, b: &mut Bilan) {
                         format!("{nom} a une autre version de Ruche"),
                     )
                     .detail(format!("{sienne} là-bas, {version} ici."))
-                    .remede("mettez-les à jour, une à la fois : docs/guide-installation.md"),
+                    .remede("`ruche node plan` donne l'ordre des mises à jour"),
                 );
             }
         }
@@ -587,10 +620,27 @@ mod tests {
             { "nom": "x", "presente": false, "refus": "versions trop éloignées" },
         ] });
         let mut b = Bilan::default();
-        machines(&v, &mut b);
+        machines(&v, &Value::Null, &mut b);
         assert_eq!(codes(&b), ["W1660", "W1660", "R1660"]);
         assert_eq!(b.constats[0].titre, "pc est absent depuis 3 h");
-        machines(&json!({ "noeuds": [] }), &mut b);
+        machines(&json!({ "noeuds": [] }), &Value::Null, &mut b);
         assert_eq!(b.constats.len(), 3);
+    }
+
+    #[test]
+    fn backup_mode_and_bad_copy() {
+        let v = json!({ "noeuds": [
+            { "nom": "ici", "ici": true, "presente": true, "souci": "à refaire" },
+            { "nom": "pc", "presente": true },
+        ] });
+        let mut b = Bilan::default();
+        machines(
+            &v,
+            &json!({ "depuis": 720, "absentes": ["vps", "pc"] }),
+            &mut b,
+        );
+        assert_eq!(codes(&b), ["R1661", "W1661"]);
+        assert_eq!(b.constats[0].details[1], "Elle ne joint pas : vps, pc.");
+        assert!(b.constats[1].titre.contains("ici"), "{b:?}");
     }
 }

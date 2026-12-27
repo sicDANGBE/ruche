@@ -87,6 +87,8 @@ pub struct FakeImages {
     pub exceptions: std::sync::Mutex<Vec<String>>,
     /// Services et namespaces soumis.
     pub submitted: std::sync::Mutex<Vec<String>>,
+    /// Tenu par le test : l'admission d'un service attend.
+    pub gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Images for FakeImages {
@@ -110,6 +112,7 @@ impl Images for FakeImages {
     fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
         Box::pin(async move {
             self.submitted.lock().unwrap().push(s.name.to_string());
+            drop(self.gate.lock().await);
             match &*self.refusal.lock().unwrap() {
                 Some(d) => Err(vec![d.clone()]),
                 None => Ok(Admitted {
@@ -150,6 +153,7 @@ pub struct Env {
     pub dir: tempfile::TempDir,
     pub socket: PathBuf,
     pub audit: PathBuf,
+    pub local: Arc<ruche_state::Local>,
     pub state: Arc<StateNode>,
     pub trail: Arc<dyn Trail>,
     pub clock: Arc<AtomicU64>,
@@ -180,6 +184,8 @@ pub struct FakeOperator {
     pub ready: std::sync::Mutex<Vec<String>>,
     /// Chargements : instance, commande, données reçues, fin annoncée.
     pub loads: Arc<std::sync::Mutex<Vec<Load>>>,
+    /// Mémoire de la machine ; 0 : inconnue.
+    pub memory: AtomicU64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -206,6 +212,10 @@ impl Operator for FakeOperator {
 
     fn restart(&self, ns: &NamespacePath, name: &Name) {
         self.restarted.lock().unwrap().push(format!("{ns}/{name}"));
+    }
+
+    fn memory(&self) -> Option<u64> {
+        Some(self.memory.load(SeqCst)).filter(|m| *m > 0)
     }
 
     fn ready(&self, _: &NamespacePath, _: &Name) -> Vec<String> {
@@ -350,7 +360,7 @@ impl Env {
 
     /// Second serveur sur le même état et le même journal, rouvert.
     pub async fn with_trail(&self, wrap: impl FnOnce(Arc<dyn Trail>) -> Arc<dyn Trail>) -> PathBuf {
-        let t = FileTrail::open(&self.audit, self.state.clone())
+        let t = FileTrail::open(&self.audit, self.state.clone(), self.local.clone())
             .await
             .unwrap();
         self.listen("api2", wrap(t), admin(), false)
@@ -447,11 +457,17 @@ pub async fn start_with(
             .unwrap(),
     );
     let audit = dir.path().join("audit.log");
-    let trail = wrap(FileTrail::open(&audit, state.clone()).await.unwrap());
+    let local = Arc::new(ruche_state::Local::ouvrir(dir.path(), &state.read()).unwrap());
+    let trail = wrap(
+        FileTrail::open(&audit, state.clone(), local.clone())
+            .await
+            .unwrap(),
+    );
     let mut env = Env {
         dir,
         socket: PathBuf::new(),
         audit,
+        local,
         state,
         trail,
         clock: Arc::new(AtomicU64::new(NOW)),

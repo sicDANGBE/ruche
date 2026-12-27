@@ -1,8 +1,8 @@
 //! Jetons d'isolement (fencing) des volumes : avant de lancer une instance
-//! avec état, on incrémente l'époque du volume dans l'état répliqué. Une
+//! avec état, on incrémente l'époque du volume dans l'état local. Une
 //! instance porteuse d'une époque plus ancienne n'a plus le droit d'écrire.
 
-use ruche_state::{Applied, Command, StateError, StateNode, VolumeKey};
+use ruche_state::{Local, VolumeKey};
 
 /// Erreur d'acquisition.
 #[derive(Debug, thiserror::Error)]
@@ -12,12 +12,9 @@ pub enum FenceError {
         "le volume {0} est peut-être encore utilisé : l'instance précédente n'est pas confirmée arrêtée"
     )]
     PreviousRunning(String),
-    /// Erreur de l'état.
-    #[error(transparent)]
-    State(#[from] StateError),
-    /// Réponse inattendue de l'état.
-    #[error("réponse inattendue de l'état pour {0}")]
-    Unexpected(String),
+    /// Erreur de l'état local.
+    #[error("état local : {0}")]
+    State(#[from] std::io::Error),
 }
 
 impl FenceError {
@@ -26,7 +23,6 @@ impl FenceError {
         match self {
             Self::PreviousRunning(_) => "R0601",
             Self::State(_) => "R0602",
-            Self::Unexpected(_) => "R0603",
         }
     }
 }
@@ -37,17 +33,9 @@ fn label(v: &VolumeKey) -> String {
 
 /// Nouvelle époque pour `vol`. Refuse tant que l'instance précédente n'est
 /// pas confirmée arrêtée (`InstanceStatus::Exited`, jamais `Unknown`).
-pub async fn acquire(
-    state: &StateNode,
-    vol: VolumeKey,
-    previous_stopped: bool,
-) -> Result<u64, FenceError> {
+pub fn acquire(local: &Local, vol: &VolumeKey, previous_stopped: bool) -> Result<u64, FenceError> {
     if !previous_stopped {
-        return Err(FenceError::PreviousRunning(label(&vol)));
+        return Err(FenceError::PreviousRunning(label(vol)));
     }
-    let name = label(&vol);
-    match state.write(Command::BumpFence { volume: vol }).await? {
-        Applied::Fence { epoch } => Ok(epoch),
-        _ => Err(FenceError::Unexpected(name)),
-    }
+    Ok(local.epoque_suivante(vol)?)
 }

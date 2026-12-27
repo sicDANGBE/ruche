@@ -257,9 +257,13 @@ async fn commit_puts_every_head_in_raft() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_fails_when_file_cannot_be_written() {
     let env = start(admin(), false).await;
-    let t = FileTrail::open(std::path::Path::new("/dev/full"), env.state.clone())
-        .await
-        .unwrap();
+    let t = FileTrail::open(
+        std::path::Path::new("/dev/full"),
+        env.state.clone(),
+        env.local.clone(),
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         t.commit(commit_entry(1)).await,
         Err(TrailError::Write(_))
@@ -352,7 +356,7 @@ async fn audit_list_hides_other_namespaces() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_stop_pins_the_end_of_the_log() {
     let env = start(admin(), false).await;
-    let t = FileTrail::open(&env.audit, env.state.clone())
+    let t = FileTrail::open(&env.audit, env.state.clone(), env.local.clone())
         .await
         .unwrap();
     t.record(commit_entry(1)).await.unwrap();
@@ -432,6 +436,80 @@ async fn deleting_a_person_deletes_their_rights() {
         .unwrap();
     assert_eq!(s, 200);
     assert_eq!(get(&c, "/v1/objects/droit/a/x/alice-x").await.0, 404);
+}
+
+fn namespace_toml(parent: &str, name: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"{name}\"\nnamespace = \"{parent}\"\n"
+    )
+}
+
+/// Ses services tourneraient encore, sans domaines, ni registres, ni niveau.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn namespace_is_not_deleted_with_its_content() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let secret =
+        "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"pg\"\nnamespace = \"a/x\"\ngenerer = 16\n";
+    for src in [
+        namespace_toml("plateforme", "a"),
+        namespace_toml("a", "x"),
+        // Même début de nom : ce n'est pas son contenu.
+        namespace_toml("plateforme", "ab"),
+        service_toml("a/x", "web"),
+        secret.into(),
+    ] {
+        let (s, b) = apply(&c, "o.toml", &src).await;
+        assert_eq!(s, 200, "{b}");
+    }
+    let delete = async |path: &str| {
+        let path = format!("/v1/objects/{path}");
+        let r = c.request("DELETE", &path, None, &[]).await;
+        let (s, b) = r.unwrap();
+        (s, String::from_utf8(b.to_vec()).unwrap())
+    };
+    let (s, b) = delete("namespace/a/x").await;
+    assert_eq!(s, 409, "{b}");
+    for part in ["R0824", "service/a/x/web", "secret/a/x/pg", "ruche delete"] {
+        assert!(b.contains(part), "{part} absent : {b}");
+    }
+    let (s, b) = delete("namespace/plateforme/a").await;
+    assert_eq!(s, 409, "{b}");
+    assert!(b.contains("namespace/a/x"), "{b}");
+    assert_eq!(get(&c, "/v1/objects/namespace/a/x").await.0, 200);
+
+    assert_eq!(delete("namespace/plateforme/ab").await.0, 200);
+    for path in [
+        "service/a/x/web",
+        "secret/a/x/pg",
+        "namespace/a/x",
+        "namespace/plateforme/a",
+    ] {
+        let (s, b) = delete(path).await;
+        assert_eq!(s, 200, "{path} : {b}");
+    }
+}
+
+/// Lire une image peut durer : le namespace peut partir pendant ce temps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_is_refused_if_its_namespace_left_meanwhile() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    apply(&c, "n.toml", &namespace_toml("plateforme", "a")).await;
+    let gate = env.images.gate.clone().lock_owned().await;
+    let toml = service_toml("a", "web");
+    let late = async { apply(&c, "web.toml", &toml).await };
+    let gone = async {
+        while env.images.submitted.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let r = c.request("DELETE", "/v1/objects/namespace/plateforme/a", None, &[]);
+        assert_eq!(r.await.unwrap().0, 200);
+        drop(gate);
+    };
+    let ((s, b), ()) = tokio::join!(late, gone);
+    assert_eq!(s, 409, "{b}");
+    assert_eq!(get(&c, "/v1/objects/service/a/web").await.0, 404);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

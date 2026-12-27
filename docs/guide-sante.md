@@ -99,7 +99,8 @@ suivez [Disque en panne](#disque-en-panne) à partir de l'étape 1.
 
 ## Réseau
 
-- `R1630` : les règles de pare-feu de Ruche ont été effacées par un autre programme.
+- `R1630` : les règles de pare-feu de Ruche ont été effacées par un autre programme, et Ruche n'arrive
+  pas à les remettre. D'habitude il le fait seul, en une seconde environ.
 - `W1631` : Docker coupe les liaisons entre services d'un même projet. La règle proposée vaut pour
   Docker avec iptables, son réglage habituel.
 - `W0014` : il manque des règles à ufw. `R0012` : un autre programme tient le port 443.
@@ -124,5 +125,7 @@ suivez [Disque en panne](#disque-en-panne) à partir de l'étape 1.
 ## Machines du cluster
 
 - `R1660` : une machine refuse le lien. `W1660` : elle est absente, ou a une autre version.
+- `R1661` : cette machine est en sauvegarde, faute de maître. Ses services continuent. `W1661` : la
+  copie des réglages d'une machine manque ou diffère.
 
 Voir aussi [Relier plusieurs machines](guide-cluster.md#en-cas-de-problème).

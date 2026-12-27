@@ -8,6 +8,6 @@ mod reconciler;
 
 pub use plan::InstanceState;
 pub use reconciler::{
-    Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, STOP_GRACE, SecretError, Secrets,
-    ServiceStatus, config_hash, instance_prefix, service_prefix,
+    DRAIN_PAUSE, Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, STOP_GRACE, SecretError,
+    Secrets, ServiceStatus, config_hash, instance_prefix, service_prefix,
 };

@@ -187,7 +187,10 @@ async fn acme_loop(
             }
             continue;
         }
-        let hosts = hosts(&state.read());
+        let hosts = match state.sert() {
+            true => hosts(&state.read()),
+            false => BTreeMap::new(),
+        };
         for (host, runs) in hosts {
             // Service arrêté : son certificat reste servi et renouvelé, mais un
             // premier attend la relance, où il est demandé tout de suite.

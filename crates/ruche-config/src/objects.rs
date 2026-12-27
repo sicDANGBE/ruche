@@ -89,6 +89,7 @@ impl fmt::Display for ObjectKey {
 
 /// Un objet validé.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 // Objets lus rarement (application, état) : la taille du service ne pèse pas.
 #[allow(clippy::large_enum_variant)]
 pub enum Object {
@@ -133,6 +134,7 @@ impl Object {
 
 /// Namespace de niveau 2 (`equipe`) ou 3 (`equipe/projet`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NamespaceSpec {
     /// Nom court.
     pub name: Name,
@@ -179,6 +181,7 @@ impl Level {
 
 /// Stockage objet compatible S3 qui reçoit les entrées de traçage.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraceCopy {
     /// `https://hôte[:port]/seau[/préfixe]`.
     pub url: String,
@@ -194,6 +197,7 @@ pub struct TraceCopy {
 
 /// Référence d'image épinglée par empreinte.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImageRef {
     /// Texte complet tel qu'écrit.
     pub reference: String,
@@ -207,6 +211,7 @@ pub struct ImageRef {
 
 /// Limites de ressources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Resources {
     /// CPU.
     pub cpu: Cpu,
@@ -216,6 +221,7 @@ pub struct Resources {
 
 /// Sonde de vie.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Probe {
     /// Requête HTTP GET, réussie sur 2xx ou 3xx.
     Http {
@@ -238,6 +244,7 @@ pub enum Probe {
 
 /// Rythme d'une sonde.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProbeTiming {
     /// Période (10 s par défaut).
     pub interval: Duration,
@@ -262,6 +269,7 @@ impl Default for ProbeTiming {
 
 /// Valeur d'une variable d'environnement.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum EnvValue {
     /// Texte en clair.
     Plain(String),
@@ -271,6 +279,7 @@ pub enum EnvValue {
 
 /// Volume local chiffré.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VolumeSpec {
     /// Point de montage dans le conteneur.
     pub path: String,
@@ -280,6 +289,7 @@ pub struct VolumeSpec {
 
 /// Service : l'unique objet de charge de Ruche.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceSpec {
     /// Nom.
     pub name: Name,
@@ -347,6 +357,7 @@ impl ServiceSpec {
 
 /// Que faire du port 80 pour une porte HTTPS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum HttpMode {
     /// Port 80 fermé pour cet hôte (défaut).
     Refuse,
@@ -358,6 +369,7 @@ pub enum HttpMode {
 
 /// Façon dont une porte écoute. Tout est toujours chiffré côté extérieur.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Listen {
     /// HTTPS sur 443, tri par hôte (SNI) et chemin.
     Https {
@@ -381,6 +393,7 @@ pub enum Listen {
 
 /// Cible d'une porte.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Target {
     /// Service.
     pub service: Name,
@@ -390,6 +403,7 @@ pub struct Target {
 
 /// Porte : trafic extérieur vers un service, toujours via le proxy.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PorteSpec {
     /// Nom.
     pub name: Name,
@@ -403,6 +417,7 @@ pub struct PorteSpec {
 
 /// Envol : destinations extérieures autorisées pour un namespace.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvolSpec {
     /// Nom.
     pub name: Name,
@@ -416,6 +431,7 @@ pub struct EnvolSpec {
 
 /// Origine de la valeur d'un secret.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SecretSource {
     /// Valeur écrite dans le fichier (déconseillé).
     Value(String),
@@ -432,6 +448,7 @@ pub enum SecretSource {
 
 /// À qui un secret est destiné.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Usage {
     /// Un service.
     #[default]
@@ -442,6 +459,7 @@ pub enum Usage {
 
 /// Secret.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecretSpec {
     /// Nom.
     pub name: Name,
@@ -476,6 +494,7 @@ pub enum TlsVersion {
 
 /// Règles socles du proxy.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicySpec {
     /// Nom.
     pub name: Name,
@@ -497,6 +516,7 @@ pub struct PolicySpec {
 /// Images et sorties réservées au débogage. Ces images sont permises dans
 /// tous les namespaces, quels que soient leurs registres.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DebugPolicy {
     /// Image d'outils par défaut.
     pub tools: Option<ImageRef>,
@@ -508,6 +528,7 @@ pub struct DebugPolicy {
 
 /// Personne : un compte Unix du nœud, reconnu par son uid.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PersonneSpec {
     /// Nom, inscrit à l'audit.
     pub name: Name,
@@ -519,6 +540,7 @@ pub struct PersonneSpec {
 
 /// Droit accordable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(rename_all = "kebab-case")]
 pub enum RightName {
     /// Gérer services, portes, envols et secrets.
@@ -553,6 +575,7 @@ impl RightName {
 
 /// Droits d'une personne sur un namespace et ses projets.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DroitSpec {
     /// Nom.
     pub name: Name,

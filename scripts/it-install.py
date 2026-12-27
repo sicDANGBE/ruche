@@ -242,9 +242,10 @@ def diagnostic(parts):
         sh(f"kill -CONT {demon}")
     attendre("le démon répond", repond)
     if os.path.exists("/usr/sbin/nft"):
-        print("-- pare-feu effacé")
+        print("-- pare-feu effacé : remis tout seul")
         sh("nft delete table inet ruche")
-        doctor("R1630")
+        attendre("pare-feu remis", lambda: "table inet ruche" in sh("nft list tables"), 30)
+        doctor()
     print("-- verrouillé")
     sh("systemctl restart ruche")
     attendre("le démon répond", repond)

@@ -1,0 +1,22 @@
+# Quelles versions de Ruche vont ensemble. Ce fichier est inclus dans chaque
+# binaire ; entre deux machines, c'est la plus récente des deux qui décide.
+#
+# Une ligne par version mineure. Un correctif (0.4.0 → 0.4.1) ne la change
+# jamais. N'écrire que ce qui a été essayé avec les binaires publiés.
+#
+#   niveaux   niveaux de l'état qu'elle sait lire ; absent : elle relie les
+#             machines sans copier l'état
+#   messages  formes de messages de copie qu'elle parle
+#   avec      versions plus anciennes admises dans le même cluster
+#   depuis    versions d'où l'on passe directement à celle-ci
+
+[versions."0.2"]
+
+[versions."0.3"]
+depuis = ["0.2"]
+
+[versions."0.4"]
+niveaux = "1..1"
+messages = "1..1"
+avec = ["0.3"]
+depuis = ["0.2", "0.3"]

@@ -400,11 +400,11 @@ fn whole_lines(args: &mut Vec<String>) {
     }
 }
 
-/// `MemAvailable` de `/proc/meminfo`, en octets.
-fn available(meminfo: &str) -> Option<u64> {
-    let l = meminfo
+/// Une ligne de `/proc/meminfo`, en octets.
+pub(crate) fn meminfo(text: &str, name: &str) -> Option<u64> {
+    let l = text
         .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?;
     let kib: u64 = l.trim().strip_suffix(" kB")?.trim().parse().ok()?;
     Some(kib * 1024)
 }
@@ -485,7 +485,10 @@ impl Debugger for NodeDebugger {
     }
 
     fn memory_available(&self) -> Option<u64> {
-        available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+        meminfo(
+            &std::fs::read_to_string("/proc/meminfo").ok()?,
+            "MemAvailable",
+        )
     }
 
     fn capture(&self, instance: &str, ttl: Duration) -> Result<Live, OpenError> {
@@ -580,9 +583,10 @@ mod tests {
     }
 
     #[test]
-    fn reads_available_memory() {
+    fn reads_meminfo() {
         let m = "MemTotal:  2048 kB\nMemFree:  10 kB\nMemAvailable:   1024 kB\n";
-        assert_eq!(available(m), Some(1024 * 1024));
-        assert_eq!(available("MemTotal: 1 kB\n"), None);
+        assert_eq!(meminfo(m, "MemAvailable"), Some(1024 * 1024));
+        assert_eq!(meminfo(m, "MemTotal"), Some(2048 * 1024));
+        assert_eq!(meminfo("MemTotal: 1 kB\n", "MemAvailable"), None);
     }
 }

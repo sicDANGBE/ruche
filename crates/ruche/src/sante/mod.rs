@@ -172,7 +172,12 @@ fn examiner(m: &Machine, data: &Path, r: &demon::Reponses, noyau: &Result<Noyau,
             None => b.non_vu(Theme::Certificats, "réservés à l'administrateur de Ruche"),
         }
         if let Some(n) = &r.noeuds {
-            demon::machines(n, &mut b);
+            let statut = r.statut.as_ref();
+            demon::machines(
+                n,
+                statut.map_or(&serde_json::Value::Null, |s| &s["sauvegarde"]),
+                &mut b,
+            );
         }
     }
     b

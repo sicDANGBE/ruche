@@ -3,6 +3,7 @@
 mod common;
 
 use std::io::Write;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use common::*;
@@ -274,4 +275,45 @@ async fn health_is_for_the_platform_admin() {
     assert!(v["version"].is_string());
     let m = ApiClient::new(&env.as_identity(member("a")).await);
     assert_eq!(get(&m, "/v1/sante").await.0, 403);
+}
+
+/// Chaque service tient dans sa limite, mais pas tous ensemble dans la machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_memory_promised_than_the_machine_has_is_said() {
+    const GIB: u64 = 1 << 30;
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let toml = |name: &str, memory: &str| {
+        service_toml("a/x", name).replace("memory = \"64Mi\"", &format!("memory = \"{memory}\""))
+    };
+    let warned = async |src: String| {
+        let (s, b) = apply(&c, "s.toml", &src).await;
+        assert_eq!(s, 200, "refuser casserait des machines qui tournent : {b}");
+        let w = b["avertissements"].as_array().unwrap().clone();
+        let w = w.iter().find(|w| w["code"] == "W0244");
+        w.map(|w| w["message"].as_str().unwrap().to_owned())
+    };
+    // Taille de la machine inconnue : rien à en dire.
+    assert_eq!(warned(toml("db", "2Gi")).await, None);
+    env.operator.memory.store(4 * GIB, SeqCst);
+    assert_eq!(warned(toml("web", "1Gi")).await, None);
+    // 4 Gio en tout, mais le système en garde un dixième.
+    let m = warned(toml("cache", "1Gi")).await.expect("averti");
+    assert!(m.contains("4 Gio promis"), "{m}");
+    assert!(m.contains("3,6 Gio"), "{m}");
+    // Déjà dit, et rien de plus n'est promis.
+    assert_eq!(warned(toml("cache", "1Gi")).await, None);
+    assert_eq!(warned(toml("cache", "900Mi")).await, None);
+    // Un service arrêté ne prend rien.
+    let (s, _) = c
+        .request("POST", "/v1/stop/a/x/db", None, &[])
+        .await
+        .unwrap();
+    assert_eq!(s, 200);
+    assert_eq!(warned(toml("cache", "1Gi")).await, None);
+    // Lui-même arrêté : sa déclaration ne lance rien.
+    assert_eq!(warned(toml("db", "64Gi")).await, None);
+    // À elle seule, plus que la machine.
+    let m = warned(toml("gros", "8Gi")).await.expect("averti");
+    assert!(m.contains("10 Gio promis"), "{m}");
 }
