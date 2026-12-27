@@ -24,7 +24,37 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ## [Non publié]
 
-Rien pour l'instant.
+### Ajouté
+
+- **Un vrai cluster** : chaque machine reliée tient une copie des réglages. Si le maître est perdu,
+  la suivante prend la suite, puis le maître choisi reprend son rôle à son retour. Il faut trois
+  machines pour cela. `ruche node ordre` choisit le maître, `ruche node role` change le rôle d'une
+  machine. [Guide](docs/guide-cluster.md#le-maître-et-ce-qui-se-passe-en-cas-de-panne).
+- `apply`, `delete` et les autres commandes se lancent sur n'importe quelle machine de confiance.
+- **Mode sauvegarde** : une machine qui ne joint plus les autres garde ses services en marche et
+  refuse les changements ; `ruche status` le dit.
+- `ruche node sauver` refait le cluster à partir d'une seule machine, avec 2 parts de la clé maître.
+- `ruche node plan` montre dans quel ordre mettre à jour les machines. `compatibilite.toml` dit
+  quelles versions vont ensemble, et une nouveauté qu'une machine plus ancienne ne lit pas est
+  refusée au lieu de se perdre.
+- Les copies sont comparées entre elles ; une copie abîmée est refaite toute seule.
+
+### Changé
+
+- Un champ inconnu est aussi refusé quand il arrive par l'API ou d'une autre machine.
+- `ruche node` montre l'état de chaque copie, et pourquoi il en manque une.
+
+### À faire en mettant à jour
+
+- **Machines déjà reliées en 0.3.0** : mettez-les à jour une par une. Celles sans service prennent
+  alors les réglages du maître ; déverrouillez-les ensuite avec **ses** parts. Une machine qui a déjà
+  ses services les garde, sans copie.
+- Une fois les réglages copiés, on ne revient pas à la 0.3.0. Une machine seule peut y revenir.
+
+### Limites
+
+- Les services tournent tous sur la machine qui a créé le cluster. Leur choix machine par machine
+  arrive dans la version suivante.
 
 ## [0.3.0] - 2026-12-27
 

@@ -1,6 +1,6 @@
 # Faire cohabiter deux versions de Ruche
 
-Date : 2026-12-27. Statut : **à valider par romeo**, rien n'est codé.
+Date : 2026-12-27. Statut : **validée par romeo le 2026-12-27**, codée à l'étape 2 du cluster.
 Révisée le même jour avec ses deux demandes : une matrice de compatibilité (4.6) et un plan de mise
 à jour progressive pour les correctifs de sécurité (4.7).
 Complète la [conception du cluster](2026-12-27-ruche-cluster-design.md), avant la version qui
@@ -198,10 +198,13 @@ refus de l'inconnu, l'ordre de contrôle et l'empreinte, les journaux de référ
 **Avec la première nouveauté de niveau 2** : le message de refus de 4.2 essayé en vrai et l'essai
 avec le binaire publié, qui a besoin d'une première version à comparer.
 
+**Avec le premier correctif de sécurité qui en a besoin** : les anciennes versions « à refuser »
+(4.7).
+
 **Avec l'étape 3** : le plan exécuté par le maître, et la signature des binaires.
 
 Coût estimé : quelques octets par machine dans l'état, et une empreinte toutes les dix minutes
-au plus. La durée du calcul sera mesurée avant la fusion.
+au plus : 1 ms pour 200 portes et 1 Mio de données (mesuré le 2026-12-27).
 
 ## 7. Décisions
 
