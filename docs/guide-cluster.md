@@ -36,9 +36,9 @@ De même pour pc, sans `--temoin`. Le lien se fait ensuite seul, en une minute a
 ```console
 dsm01$ ruche node
 NOM    RÔLE    ÉTAT             VERSION
-dsm01  maître  présent (ici)    0.2.0
-pc     second  présent (2 ms)   0.2.0
-ionos  témoin  présent (24 ms)  0.2.0
+dsm01  maître  présent (ici)    0.3.0
+pc     second  présent (2 ms)   0.3.0
+ionos  témoin  présent (24 ms)  0.3.0
 ```
 
 `--temoin` est à mettre pour un serveur loué : il votera et gardera ses services, mais ne pourra
