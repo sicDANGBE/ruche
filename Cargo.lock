@@ -2683,6 +2683,7 @@ dependencies = [
  "ruche-journal",
  "rustix",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml_edit",
 ]

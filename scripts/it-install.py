@@ -30,6 +30,8 @@ import pexpect
 
 BIN = "/usr/local/bin/ruche"
 IMG = "/var/lib/ruche.img"
+BASH = "/etc/bash_completion.d/ruche"
+ZSH = "/usr/local/share/zsh/site-functions/_ruche"
 CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
 PORT, REGISTRE = 8099, 8098
 # Des runners de GitHub tiennent déjà 127.0.0.2:443 : écouter partout y est impossible.
@@ -288,10 +290,17 @@ def main():
     assert "R0019" in sh("ruche install", 1) and not os.path.exists(IMG)
     sh(f"mv {IMG}.loin {IMG}; systemctl start var-lib-ruche.mount ruche")
 
+    print("== autocomplétion : `ruche install` remet à jour les scripts installés")
+    sh("ruche completion zsh --installer")
+    sh(f"echo ancien | tee {BASH} {ZSH}")
+    sh("ruche install")
+    assert sh(f"cat {BASH}") == sh("ruche completion bash")
+    assert sh(f"cat {ZSH}") == sh("ruche completion zsh")
+
     print("== retrait, données gardées")
     assert "--oui" in sh("ruche uninstall", 1)
     print(sh("ruche uninstall --oui"))
-    reste = sh("ls -d /sys/fs/cgroup/ruche /sys/class/net/r[bv]-* /etc/systemd/system/*ruche* /usr/local/bin/*ruche* 2>/dev/null; grep /var/lib/ruche /proc/mounts", None)
+    reste = sh(f"ls -d /sys/fs/cgroup/ruche /sys/class/net/r[bv]-* /etc/systemd/system/*ruche* /usr/local/bin/*ruche* {BASH} {ZSH} 2>/dev/null; grep /var/lib/ruche /proc/mounts", None)
     assert reste == "" and os.path.exists(IMG), reste
     if os.path.exists("/usr/sbin/nft"):
         assert "table inet ruche" not in sh("nft list tables")

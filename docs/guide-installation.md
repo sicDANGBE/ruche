@@ -58,6 +58,10 @@ change que les options données.
 Les conteneurs continuent de tourner. Les sites ne répondent pas en HTTPS le temps du
 redémarrage. Si rien n'a changé, rien ne redémarre.
 
+L'autocomplétion est mise à jour en même temps, pour bash, et pour zsh ou fish si vous
+l'y avez installée. Seule : `sudo ruche completion --mettre-a-jour`, puis un nouveau
+terminal.
+
 - Si le disque de Ruche a disparu ou ne se lit plus, la commande s'arrête : elle ne
   repart jamais d'un disque vide à la place du vôtre.
 - Une version précise : `… | sudo RUCHE_VERSION=v0.1.0 sh`.

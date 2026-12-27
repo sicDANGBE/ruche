@@ -46,9 +46,13 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   par `ruche harden` restent toujours.
 - `ruche apply` prévient (`W0244`) quand les services se voient promettre plus de mémoire
   que la machine n'en a. L'envoi passe quand même.
+- `sudo ruche completion --mettre-a-jour` remet à jour l'autocomplétion seule, et
+  `ruche help completion` explique comment elle suit la version installée.
 
 ### Changé
 
+- `ruche install` met aussi à jour l'autocomplétion de zsh et de fish si elle est installée,
+  et `ruche uninstall` la retire. Avant, seul bash était traité.
 - Un champ inconnu est aussi refusé quand il arrive par l'API ou d'une autre machine.
 - `ruche node` montre l'état de chaque copie, et pourquoi il en manque une.
 - Un namespace qui contient encore des services, des volumes ou d'autres objets ne se

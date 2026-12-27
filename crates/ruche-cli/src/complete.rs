@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
+use clap::ValueEnum;
 use clap_complete::CompletionCandidate;
 use clap_complete::env::{CompleteEnv, EnvCompleter, Fish, Zsh};
 use ruche_api::{ApiClient, ClientError};
@@ -37,7 +38,7 @@ fi
 "#;
 
 /// Shells pris en charge.
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Shell {
     /// Bash.
     Bash,
@@ -81,6 +82,11 @@ fn place(shell: Shell) -> &'static Path {
     })
 }
 
+/// Tous les fichiers que Ruche peut avoir installés pour l'autocomplétion.
+pub fn files() -> impl Iterator<Item = PathBuf> {
+    Shell::value_variants().iter().map(|s| place(*s).into())
+}
+
 /// `ruche completion <shell> [--installer]`
 pub(crate) fn script(shell: Shell, install: bool) -> ExitCode {
     let r = text(shell).and_then(|t| match install {
@@ -98,9 +104,8 @@ pub(crate) fn script(shell: Shell, install: bool) -> ExitCode {
                     Shell::Zsh => "exec zsh".to_owned(),
                 }
             );
-            if matches!(shell, Shell::Bash) && !Path::new(BASH_COMPLETION).exists() {
-                eprintln!("⚠ sans le paquet `bash-completion`, bash ne la chargera pas seul");
-                eprintln!("   = aide : `sudo apt install bash-completion`");
+            if shell == Shell::Bash {
+                warn_without_loader();
             }
             ExitCode::SUCCESS
         }
@@ -114,9 +119,55 @@ pub(crate) fn script(shell: Shell, install: bool) -> ExitCode {
     }
 }
 
-/// Installe l'autocomplétion de bash pour tous les comptes.
-pub fn install_bash() -> std::io::Result<()> {
-    put(place(Shell::Bash), BASH)
+/// `ruche completion --mettre-a-jour`
+pub(crate) fn update() -> ExitCode {
+    match refresh() {
+        Ok(done) => {
+            for to in done {
+                println!("✓ autocomplétion à jour dans {}", to.display());
+            }
+            println!("  Ouvrez un nouveau terminal pour l'utiliser.");
+            warn_without_loader();
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            fail(&e);
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!("   = aide : relancez avec `sudo`");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Écrit les scripts de cette version pour tous les comptes : celui de bash
+/// toujours, ceux de zsh et de fish s'ils sont déjà installés. Rend les
+/// fichiers écrits.
+pub fn refresh() -> std::io::Result<Vec<PathBuf>> {
+    refresh_in(Path::new("/"))
+}
+
+fn refresh_in(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut done = Vec::new();
+    for shell in Shell::value_variants() {
+        let to = place(*shell);
+        let to = root.join(to.strip_prefix("/").unwrap_or(to));
+        if *shell != Shell::Bash && !to.exists() {
+            continue;
+        }
+        text(*shell)
+            .and_then(|t| put(&to, &t))
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{} : {e}", to.display())))?;
+        done.push(to);
+    }
+    Ok(done)
+}
+
+fn warn_without_loader() {
+    if !Path::new(BASH_COMPLETION).exists() {
+        eprintln!("⚠ sans le paquet `bash-completion`, bash ne la chargera pas seul");
+        eprintln!("   = aide : `sudo apt install bash-completion`");
+    }
 }
 
 /// Ce qui charge `/etc/bash_completion.d` à l'ouverture d'un terminal.
@@ -348,4 +399,22 @@ pub(crate) fn instances() -> Vec<CompletionCandidate> {
             Some(CompletionCandidate::new(i["id"].as_str()?).help(Some(etat.into())))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_rewrites_bash_and_what_is_already_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |s| root.path().join(place(s).strip_prefix("/").unwrap());
+        put(&at(Shell::Zsh), "ancien").unwrap();
+        let done = refresh_in(root.path()).unwrap();
+        assert_eq!(done, [at(Shell::Bash), at(Shell::Zsh)]);
+        for s in [Shell::Bash, Shell::Zsh] {
+            assert_eq!(std::fs::read_to_string(at(s)).unwrap(), text(s).unwrap());
+        }
+        assert!(!at(Shell::Fish).exists());
+    }
 }
