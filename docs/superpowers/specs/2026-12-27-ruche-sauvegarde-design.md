@@ -57,7 +57,8 @@ size = "20Gi"                       # disque de travail : celui de la machine, s
 
 [sauvegarde]
 vers = ["coffre", "pc"]             # une copie locale, une ailleurs
-chaque = "24h"
+heure = "03:00"                     # ou toutes_les = "6h"
+fuseau = "Europe/Paris"
 export = ["bash", "-o", "pipefail", "-c",
   "pg_dumpall -U postgres --restrict-key=ruche | grep -vE '^(CREATE|ALTER) ROLE postgres( |;)'"]
 ```
@@ -70,6 +71,10 @@ vers = ["pc"]
 dossiers = ["data/config", "data/storage"]   # copiés et rendus dans cet ordre
 exclure = ["data/storage/tmp"]
 ```
+
+L'horaire s'écrit comme celui des futures tâches planifiées, conçu avec elles : `heure`, `jours`, `fuseau`, ou
+`toutes_les`. Dans un pod à plusieurs conteneurs, les volumes et `[sauvegarde]` appartiennent au pod ; `export` vise
+le conteneur principal, sauf s'il en nomme un autre.
 
 ## 3. Stateless et stateful
 
@@ -243,8 +248,7 @@ L'étape 1 suffit pour le **déménagement de dsm01**, avec un disque USB. D'ici
 `sudo ruche unlock`.
 
 **Dépend des autres fils** : le découpage de Ruche en plusieurs processus (étape 1), le placement (« déplacé en
-premier », « copies »), et le pod à plusieurs conteneurs, où `[sauvegarde]` et `[volumes]` devront dire de quel
-conteneur ils parlent. Nouveaux champs : un niveau de plus dans la matrice de compatibilité. Codes `R17xx`.
+premier », « copies »), le pod à plusieurs conteneurs et l'horaire des tâches planifiées. Nouveaux champs : un niveau de plus dans la matrice de compatibilité. Codes `R17xx`.
 
 ## 9. Essais
 
