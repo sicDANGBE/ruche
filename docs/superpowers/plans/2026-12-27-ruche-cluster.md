@@ -125,9 +125,9 @@ Ajoutée le 2026-12-27 (spec §8.2) : dsm01 peut n'avoir aucun port ouvert.
 
 **Interfaces, produit :** `POST /v1/rejoindre/attente { adresses } -> { jeton, adresses }` ; `Invitation.jeton: Option<String>` ; jeton `ruche2.` de même forme que `ruche1.` ; CLI `ruche join --attendre [--adresse hôte:port]…` et `ruche node invite <nom> [--temoin] --jeton <jeton>` (jeton demandé, caché, si la valeur est `-`).
 
-- [ ] **Étape 1 : tests qui échouent** — `hidden_machine_invites_an_exposed_one` (la machine qui invite n'a aucune adresse joignable) ; `waiting_token_works_once` ; `waiting_token_is_not_a_join_token` et l'inverse (`R1502`) ; `waiting_refused_when_services_exist` (`R1503`) ; `failed_call_does_not_register_the_machine` ; `waiting_machine_refuses_a_registry_without_its_key`.
-- [ ] **Étapes 2 et 3 :** la machine qui attend n'admet qu'un appel `Rejoindre { secret, registre }`. Celle qui invite n'inscrit la nouvelle qu'après son accord ; une réponse perdue se redemande avec le même jeton.
-- [ ] **Étape 4 :** audit des deux côtés, sans jeton. Tests verts. Commit `let a hidden machine invite an exposed one`.
+- [x] **Étape 1 : tests qui échouent** — `hidden_machine_invites_an_exposed_one` (la machine qui invite n'a aucune adresse joignable) ; `waiting_token_works_once` ; `waiting_token_is_not_a_join_token` et l'inverse (`R1502`) ; `waiting_refused_when_services_exist` (`R1503`) ; `failed_call_does_not_register_the_machine` ; `waiting_machine_refuses_a_registry_without_its_key`.
+- [x] **Étapes 2 et 3 :** la machine qui attend n'admet qu'un appel `Rejoindre { secret, registre }`. Celle qui invite n'inscrit la nouvelle qu'après son accord ; une réponse perdue se redemande avec le même jeton.
+- [x] **Étape 4 :** audit des deux côtés, sans jeton. Tests verts. Commit `let a hidden machine invite an exposed one`.
 
 ### Tâche 5 : voir, exclure, changer de port, et le banc à trois machines
 

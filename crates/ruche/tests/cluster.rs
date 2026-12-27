@@ -233,6 +233,7 @@ fn join_refused_when_services_exist() {
     );
     b.appliquer("api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\n[image]\nref = \"docker.io/x/y@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n");
     refuse(&b.ruche(&["join", &a.inviter(&["pc"])]), "R1503");
+    refuse(&b.ruche(&["join", "--attendre"]), "R1503");
     assert_eq!(a.noeuds().len(), 1);
 }
 
@@ -285,4 +286,115 @@ fn join_prompt_hides_the_token() {
     assert!(enfant.wait().unwrap().success(), "{vu}");
     assert!(vu.contains("a rejoint le cluster"), "{vu}");
     assert!(!vu.contains("ruche1."), "{vu}");
+}
+
+/// Jeton de `ruche join --attendre`.
+fn attendre(m: &Machine) -> String {
+    let o = m.ruche(&["join", "--attendre"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let t = String::from_utf8(o.stdout).unwrap();
+    let (avant, jeton) = t.trim().rsplit_once(' ').unwrap();
+    assert_eq!(avant, "sudo ruche node invite <nom> --jeton");
+    jeton.to_owned()
+}
+
+#[test]
+fn hidden_machine_invites_an_exposed_one() {
+    let d = tempfile::tempdir().unwrap();
+    let (cachee, vps) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
+    let jeton = attendre(&vps);
+    // Seule adresse connue de la machine cachée : personne n'y répond.
+    let nulle = format!("127.0.0.1:{}", port_libre());
+    let o = cachee.ruche(&[
+        "node",
+        "invite",
+        "ionos",
+        "--temoin",
+        "--adresse",
+        &nulle,
+        "--jeton",
+        &jeton,
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    for m in [&cachee, &vps] {
+        jusqua("deux machines reliées", || m.presentes() == 2);
+        assert_eq!(m.noeuds()[1]["role"], "temoin");
+        assert!(contient(&m.ecrits(), "node-join"));
+        assert!(!contient(&m.ecrits(), &jeton[67..]), "jeton écrit");
+    }
+    let (cachee, vps) = (cachee.redemarrer(), vps.redemarrer());
+    for m in [&cachee, &vps] {
+        jusqua("reliées après redémarrage", || m.presentes() == 2);
+    }
+}
+
+#[test]
+fn waiting_token_works_once() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
+    let vps = Machine::neuve(d.path(), "c");
+    let jeton = attendre(&vps);
+    assert!(
+        a.ruche(&["node", "invite", "vps", "--jeton", &jeton])
+            .status
+            .success()
+    );
+    let o = b.ruche(&["node", "invite", "vps", "--jeton", &jeton]);
+    assert!(!o.status.success());
+    // La machine n'est pas inscrite chez celle dont l'appel a échoué.
+    assert!(b.noeuds().is_empty());
+    refuse(&vps.ruche(&["join", "--attendre"]), "R1504");
+    refuse(
+        &a.ruche(&["node", "invite", "x", "--jeton", &jeton]),
+        "R1504",
+    );
+}
+
+#[test]
+fn tokens_are_not_interchangeable() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
+    let attente = attendre(&b);
+    refuse(&a.ruche(&["join", &attente]), "R1502");
+    let invitation = a.inviter(&["pc"]);
+    refuse(
+        &b.ruche(&["node", "invite", "x", "--jeton", &invitation]),
+        "R1502",
+    );
+    let retouche = invitation.replace("ruche1.", "ruche2.");
+    refuse(
+        &b.ruche(&["node", "invite", "x", "--jeton", &retouche]),
+        "R1501",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_machine_refuses_a_registry_without_its_key() {
+    let d = tempfile::tempdir().unwrap();
+    let vps = Machine::neuve(d.path(), "a");
+    let jeton = attendre(&vps);
+    let b = data_encoding::BASE64URL_NOPAD
+        .decode(jeton.strip_prefix("ruche2.").unwrap().as_bytes())
+        .unwrap();
+    let (adresses, cle, secret): (Vec<String>, ruche_lien::ClePublique, [u8; 32]) =
+        postcard::from_bytes(&b[..b.len() - 4]).unwrap();
+    let autre = d.path().join("autre");
+    std::fs::create_dir(&autre).unwrap();
+    let moi = ruche_lien::Identite::ouvrir(&autre).unwrap();
+    let mut r = ruche_state::Registre::nouveau("pirate".parse().unwrap(), moi.cle(), vec![]);
+    let presenter = async |secret: [u8; 32], r: &ruche_state::Registre| {
+        // Même forme que `Presentation::Accueil`.
+        let corps = postcard::to_stdvec(&(1u8, secret, serde_json::to_vec(r).unwrap())).unwrap();
+        ruche_lien::rejoindre(&moi, cle, &adresses, corps).await
+    };
+    let e = presenter(secret, &r).await.unwrap_err().to_string();
+    assert!(e.contains("ne contient pas les deux machines"), "{e}");
+    let role = ruche_lien::Role::Confiance;
+    r.ajouter("vps".parse().unwrap(), cle, role, vec![]);
+    let e = presenter([0; 32], &r).await.unwrap_err().to_string();
+    assert!(e.contains("jeton inconnu"), "{e}");
+    assert!(vps.noeuds().is_empty());
+    // Le même registre, complet et avec le bon secret, est accepté.
+    presenter(secret, &r).await.unwrap();
+    assert_eq!(vps.noeuds().len(), 2);
 }

@@ -22,11 +22,16 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use rejoindre::{Attendue, Demande, Jeton, VALIDITE, cartes, completer, devinees};
+use rejoindre::{
+    ATTEND, Attendue, Demande, INVITE, Jeton, Presentation, Secret, VALIDITE, cartes, completer,
+    devinees,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Appel : le fondateur envoie le registre à jour.
 const REGISTRE: u8 = 1;
+/// Même réponse dans tous les cas : ne dit pas ce qui manque.
+const REFUS: &str = "jeton inconnu, déjà utilisé, ou de plus de 15 minutes";
 /// Attente d'un appel ordinaire.
 const APPEL: Duration = Duration::from_secs(10);
 /// Invitations en attente au plus.
@@ -77,6 +82,8 @@ pub struct Cluster {
     registre: Arc<Vivant>,
     marche: Mutex<Option<Marche>>,
     invitations: Mutex<Vec<Attendue>>,
+    /// Jeton donné par cette machine, qui attend qu'on l'appelle.
+    attente: Mutex<Option<Secret>>,
     entree: watch::Sender<Option<EntreeNoeuds>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
@@ -99,6 +106,28 @@ fn interne(e: impl std::fmt::Display) -> NoeudError {
         e.to_string(),
         "rien n'a changé ; détails : `ruche logs`",
     )
+}
+
+/// Pourquoi l'appel d'un jeton a échoué ; `source` en donne un autre.
+fn injoignable(e: LienError, j: &Jeton, source: &str) -> NoeudError {
+    let adresses = j.adresses.join(", ");
+    match e {
+        LienError::Absente => NoeudError::new(
+            "R1509",
+            format!("l'autre machine ne répond pas : {adresses}"),
+            format!(
+                "le jeton date-t-il de plus de 15 minutes ? Le port est-il ouvert ? Sinon, donnez une autre adresse avec `--adresse` : {source}"
+            ),
+        ),
+        LienError::Refus(r) => {
+            NoeudError::new("R1501", r, format!("demandez un nouveau jeton : {source}"))
+        }
+        e => NoeudError::new(
+            "R1509",
+            format!("{adresses} : {e}"),
+            "relancez la même commande",
+        ),
+    }
 }
 
 /// Nom de cette machine dans le cluster, tiré de son nom d'hôte.
@@ -129,6 +158,7 @@ impl Cluster {
             registre: Arc::new(Vivant::default()),
             marche: Mutex::default(),
             invitations: Mutex::default(),
+            attente: Mutex::default(),
             entree: watch::Sender::new(None),
             tour: tokio::sync::Mutex::default(),
             moi: moi.clone(),
@@ -181,10 +211,8 @@ impl Cluster {
             return Ok(());
         };
         let identite = Identite::ouvrir(&self.data)?;
-        let maintenant = Instant::now();
-        let invite = verrou(&self.invitations)
-            .iter()
-            .any(|i| i.prise.is_none() && maintenant < i.fin);
+        let invite = verrou(&self.invitations).iter().any(|i| i.secret.libre())
+            || verrou(&self.attente).as_ref().is_some_and(Secret::libre);
         let tls = if invite {
             tls::serveur_invitation(&identite)?
         } else {
@@ -217,6 +245,57 @@ impl Cluster {
         devinees(&self.state.read(), &locales, self.ecoute.port())
     }
 
+    /// Adresses données, ou devinées si aucune ne l'est.
+    fn joignable(&self, donnees: &[String]) -> Result<Vec<String>, NoeudError> {
+        let mut out = Vec::new();
+        for a in donnees {
+            out.push(completer(a).map_err(|e| {
+                NoeudError::new("R1508", e, "exemple : --adresse maison.example.org:443")
+            })?);
+        }
+        if out.is_empty() {
+            out = self.adresses();
+        }
+        Ok(out)
+    }
+
+    /// Jeton neuf ; son secret n'est gardé que haché.
+    fn jeton(&self, sorte: &str, adresses: &[String]) -> Result<(String, Secret), NoeudError> {
+        if adresses.is_empty() {
+            return Err(NoeudError::new(
+                "R1508",
+                "aucune adresse où joindre cette machine",
+                "donnez-en une : --adresse maison.example.org:443",
+            ));
+        }
+        let mut secret = [0u8; 32];
+        rng()
+            .fill(&mut secret)
+            .map_err(|_| interne("tirage au sort impossible"))?;
+        let j = Jeton {
+            adresses: adresses.to_vec(),
+            cle: Identite::ouvrir(&self.data).map_err(interne)?.cle(),
+            secret,
+        };
+        Ok((j.texte(sorte).map_err(interne)?, Secret::nouveau(&secret)))
+    }
+
+    /// Laisse entrer les machines inconnues le temps d'un jeton.
+    fn ouvrir_quinze_minutes(&self) -> Result<(), NoeudError> {
+        self.demarrer().map_err(interne)?;
+        self.publier().map_err(interne)?;
+        let moi = self.moi.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(VALIDITE + Duration::from_secs(1)).await;
+            if let Some(c) = moi.upgrade()
+                && let Err(e) = c.publier()
+            {
+                ruche_journal::error!("fin d'invitation : {e}");
+            }
+        });
+        Ok(())
+    }
+
     async fn inviter(&self, d: Invitation) -> Result<Invite, NoeudError> {
         let nom: Name = d.nom.parse().map_err(|e| {
             NoeudError::new(
@@ -225,43 +304,66 @@ impl Cluster {
                 "exemple : `ruche node invite pc`",
             )
         })?;
-        let mut adresses = Vec::new();
-        for a in &d.adresses {
-            adresses.push(completer(a).map_err(|e| {
-                NoeudError::new("R1508", e, "exemple : --adresse maison.example.org:443")
-            })?);
-        }
-        let donnees = !adresses.is_empty();
-        if !donnees {
-            adresses = self.adresses();
-        }
-        if adresses.is_empty() {
-            return Err(NoeudError::new(
-                "R1508",
-                "aucune adresse où joindre cette machine",
-                "donnez-en une : --adresse maison.example.org:443",
-            ));
-        }
+        let role = if d.temoin {
+            Role::Temoin
+        } else {
+            Role::Confiance
+        };
+        let adresses = self.joignable(&d.adresses)?;
         let _tour = self.tour.lock().await;
+        let r = self.registre_pour(&nom, &adresses, !d.adresses.is_empty())?;
+        if let Some(j) = d.jeton {
+            return self.appeler_nouvelle(r, nom, role, &j).await;
+        }
+        let (jeton, secret) = self.jeton(INVITE, &adresses)?;
+        {
+            let mut inv = verrou(&self.invitations);
+            // Une nouvelle invitation au même nom remplace l'ancienne.
+            inv.retain(|i| Instant::now() < i.secret.fin && i.nom != nom);
+            if inv.len() >= INVITATIONS {
+                return Err(NoeudError::new(
+                    "R1506",
+                    "trop d'invitations en attente",
+                    "attendez 15 minutes",
+                ));
+            }
+        }
+        if self.registre.lire().as_ref() != Some(&r) {
+            self.adopter(r).await.map_err(interne)?;
+        }
+        verrou(&self.invitations).push(Attendue { nom, role, secret });
+        self.ouvrir_quinze_minutes()?;
+        Ok(Invite {
+            jeton: Some(jeton),
+            adresses,
+            jointe: None,
+        })
+    }
+
+    /// Registre prêt à recevoir `nom` ; créé si cette machine est seule.
+    fn registre_pour(
+        &self,
+        nom: &Name,
+        adresses: &[String],
+        donnees: bool,
+    ) -> Result<Registre, NoeudError> {
         let cle = Identite::ouvrir(&self.data).map_err(interne)?.cle();
         let mut r = match self.registre.lire() {
             Some(r) => r,
             None => {
                 let hote = nix::unistd::gethostname().unwrap_or_default();
-                let moi = mon_nom(&hote.to_string_lossy()).ok_or_else(|| {
+                let hote = hote.to_string_lossy();
+                let moi = mon_nom(&hote).ok_or_else(|| {
                     NoeudError::new(
                         "R1505",
-                        format!("nom d'hôte inutilisable : {}", hote.to_string_lossy()),
+                        format!("nom d'hôte inutilisable : {hote}"),
                         "changez-le : `sudo hostnamectl set-hostname <nom>`",
                     )
                 })?;
-                Registre::nouveau(moi, cle, adresses.clone())
+                Registre::nouveau(moi, cle, adresses.to_vec())
             }
         };
         self.fondateur(&r, &cle)?;
-        let attendue = verrou(&self.invitations)
-            .iter()
-            .any(|i| i.nom == nom && i.prise.is_none() && Instant::now() < i.fin);
         if r.nommee(nom.as_str()).is_some() {
             return Err(NoeudError::new(
                 "R1505",
@@ -274,62 +376,92 @@ impl Cluster {
             && (donnees || moi.adresses.is_empty())
             && moi.adresses != adresses
         {
-            moi.adresses.clone_from(&adresses);
+            moi.adresses = adresses.to_vec();
             r.revision += 1;
         }
-        if self.registre.lire().as_ref() != Some(&r) {
-            self.adopter(r).await.map_err(interne)?;
+        Ok(r)
+    }
+
+    /// Appelle une machine qui attend. Elle n'est inscrite ici qu'après avoir
+    /// accepté ; si sa réponse se perd, la même commande la redemande.
+    async fn appeler_nouvelle(
+        &self,
+        mut r: Registre,
+        nom: Name,
+        role: Role,
+        jeton: &str,
+    ) -> Result<Invite, NoeudError> {
+        let j = Jeton::lire(ATTEND, jeton).ok_or_else(|| {
+            NoeudError::new(
+                "R1502",
+                "jeton abîmé ou incomplet",
+                "recopiez-le en entier ; `ruche join --attendre` le donne, il commence par `ruche2.`",
+            )
+        })?;
+        if r.par_cle(&j.cle).is_some() {
+            return Err(NoeudError::new(
+                "R1504",
+                "cette machine est déjà dans le cluster",
+                "voyez sous quel nom : `ruche node`",
+            ));
         }
-        let mut secret = [0u8; 32];
-        rustls::crypto::SecureRandom::fill(rng(), &mut secret)
-            .map_err(|_| interne("tirage au sort impossible"))?;
-        let jeton = Jeton {
-            adresses: adresses.clone(),
-            cle,
-            secret,
-        };
-        let texte = jeton.texte().map_err(interne)?;
-        {
-            let mut inv = verrou(&self.invitations);
-            inv.retain(|i| Instant::now() < i.fin);
-            if attendue {
-                // Une nouvelle invitation au même nom remplace l'ancienne.
-                inv.retain(|i| i.nom != nom || i.prise.is_some());
-            }
-            if inv.len() >= INVITATIONS {
-                return Err(NoeudError::new(
-                    "R1506",
-                    "trop d'invitations en attente",
-                    "attendez 15 minutes",
-                ));
-            }
-            inv.push(Attendue {
-                nom,
-                role: if d.temoin {
-                    Role::Temoin
-                } else {
-                    Role::Confiance
-                },
-                hachage: blake3::hash(&secret),
-                fin: Instant::now() + VALIDITE,
-                prise: None,
-            });
-        }
-        self.demarrer().map_err(interne)?;
-        self.publier().map_err(interne)?;
-        let moi = self.moi.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(VALIDITE + Duration::from_secs(1)).await;
-            if let Some(c) = moi.upgrade()
-                && let Err(e) = c.publier()
-            {
-                ruche_journal::error!("fin d'invitation : {e}");
-            }
-        });
-        Ok(Invite {
-            jeton: texte,
-            adresses,
+        r.ajouter(nom, j.cle, role, j.adresses.clone());
+        let registre = serde_json::to_vec(&r).map_err(interne)?;
+        let corps = postcard::to_stdvec(&Presentation::Accueil {
+            secret: j.secret,
+            registre,
         })
+        .map_err(interne)?;
+        let identite = Identite::ouvrir(&self.data).map_err(interne)?;
+        let (adresse, _) = ruche_lien::rejoindre(&identite, j.cle, &j.adresses, corps)
+            .await
+            .map_err(|e| injoignable(e, &j, "`ruche join --attendre` sur l'autre machine"))?;
+        if let Some(nouvelle) = r.par_cle(&j.cle) {
+            self.arrivee(&nouvelle).await.map_err(interne)?;
+        }
+        self.adopter(r).await.map_err(interne)?;
+        self.demarrer().map_err(interne)?;
+        Ok(Invite {
+            jeton: None,
+            adresses: j.adresses,
+            jointe: Some(adresse),
+        })
+    }
+
+    /// Donne un jeton à la machine qui invite, puis attend son appel.
+    async fn attendre(&self, adresses: Vec<String>) -> Result<Invite, NoeudError> {
+        let adresses = self.joignable(&adresses)?;
+        let _tour = self.tour.lock().await;
+        self.libre_de_rejoindre()?;
+        let (jeton, secret) = self.jeton(ATTEND, &adresses)?;
+        *verrou(&self.attente) = Some(secret);
+        self.ouvrir_quinze_minutes()?;
+        Ok(Invite {
+            jeton: Some(jeton),
+            adresses,
+            jointe: None,
+        })
+    }
+
+    /// Refuse une machine déjà en cluster, ou qui a des services.
+    fn libre_de_rejoindre(&self) -> Result<(), NoeudError> {
+        if self.registre.lire().is_some_and(|r| r.machines.len() > 1) {
+            return Err(NoeudError::new(
+                "R1504",
+                "cette machine est déjà dans un cluster",
+                "voyez lequel : `ruche node`",
+            ));
+        }
+        let objets = [Kind::Service, Kind::Secret, Kind::Porte, Kind::Envol];
+        let etat = self.state.read();
+        if objets.iter().any(|k| !etat.list(*k, None).is_empty()) {
+            return Err(NoeudError::new(
+                "R1503",
+                "cette machine a déjà des services : la rattacher n'est pas encore possible",
+                "rien n'a changé ; une prochaine version de Ruche saura les garder",
+            ));
+        }
+        Ok(())
     }
 
     /// Les changements du registre se font sur la machine qui l'a créé.
@@ -346,25 +478,8 @@ impl Cluster {
 
     async fn rejoindre(&self, jeton: String) -> Result<Arrivee, NoeudError> {
         let _tour = self.tour.lock().await;
-        if self.registre.lire().is_some_and(|r| r.machines.len() > 1) {
-            return Err(NoeudError::new(
-                "R1504",
-                "cette machine est déjà dans un cluster",
-                "voyez lequel : `ruche node`",
-            ));
-        }
-        let objets = [Kind::Service, Kind::Secret, Kind::Porte, Kind::Envol];
-        if objets
-            .iter()
-            .any(|k| !self.state.read().list(*k, None).is_empty())
-        {
-            return Err(NoeudError::new(
-                "R1503",
-                "cette machine a déjà des services : la rattacher n'est pas encore possible",
-                "rien n'a changé ; une prochaine version de Ruche saura les garder",
-            ));
-        }
-        let j = Jeton::lire(&jeton).ok_or_else(|| {
+        self.libre_de_rejoindre()?;
+        let j = Jeton::lire(INVITE, &jeton).ok_or_else(|| {
             NoeudError::new(
                 "R1502",
                 "jeton abîmé ou incomplet",
@@ -385,27 +500,10 @@ impl Cluster {
             version: VERSION.into(),
             adresses: self.adresses(),
         };
-        let corps = postcard::to_stdvec(&demande).map_err(interne)?;
+        let corps = postcard::to_stdvec(&Presentation::Arrivee(demande)).map_err(interne)?;
         let (adresse, b) = ruche_lien::rejoindre(&identite, j.cle, &j.adresses, corps)
             .await
-            .map_err(|e| match e {
-                LienError::Absente => NoeudError::new(
-                    "R1509",
-                    format!(
-                        "la machine qui invite ne répond pas : {}",
-                        j.adresses.join(", ")
-                    ),
-                    "l'invitation date-t-elle de plus de 15 minutes ? Le port est-il ouvert ? Sinon, donnez une autre adresse avec `ruche node invite --adresse`",
-                ),
-                LienError::Refus(r) => {
-                    NoeudError::new("R1501", r, "demandez un nouveau jeton : `ruche node invite`")
-                }
-                e => NoeudError::new(
-                    "R1509",
-                    format!("{adresse} : {e}", adresse = j.adresses.join(", ")),
-                    "relancez la même commande",
-                ),
-            })?;
+            .map_err(|e| injoignable(e, &j, "`ruche node invite` sur l'autre machine"))?;
         let r: Registre = serde_json::from_slice(&b).map_err(interne)?;
         let (Some(moi), Some(par)) = (r.par_cle(&cle), r.par_cle(&j.cle)) else {
             return Err(interne("réponse inattendue de la machine qui invite"));
@@ -422,9 +520,72 @@ impl Cluster {
     }
 
     /// Demande d'une machine inconnue, arrivée par le lien.
-    async fn admettre(&self, cle: ClePublique, corps: Vec<u8>) -> Result<Vec<u8>, String> {
-        const REFUS: &str = "invitation inconnue, déjà utilisée, ou de plus de 15 minutes";
-        let d: Demande = postcard::from_bytes(&corps).map_err(|_| REFUS.to_string())?;
+    async fn presenter(&self, cle: ClePublique, corps: &[u8]) -> Result<Vec<u8>, String> {
+        match postcard::from_bytes(corps) {
+            Ok(Presentation::Arrivee(d)) => self.admettre(cle, d).await,
+            Ok(Presentation::Accueil { secret, registre }) => {
+                self.accueillie(cle, &secret, &registre).await
+            }
+            Err(_) => Err(REFUS.into()),
+        }
+    }
+
+    /// Une machine appelle celle-ci, qui attend, avec le registre du cluster.
+    async fn accueillie(
+        &self,
+        par: ClePublique,
+        secret: &[u8; 32],
+        registre: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let _tour = self.tour.lock().await;
+        let deja = {
+            let attente = verrou(&self.attente);
+            let a = attente
+                .as_ref()
+                .filter(|a| a.ouvre(secret, &par, Instant::now()))
+                .ok_or(REFUS)?;
+            a.prise.is_some()
+        };
+        if !deja {
+            self.libre_de_rejoindre().map_err(|e| e.message)?;
+        }
+        let r: Registre = serde_json::from_slice(registre).map_err(|e| e.to_string())?;
+        let ici = Identite::ouvrir(&self.data).map_err(|e| e.to_string())?;
+        let (Some(moi), Some(elle)) = (r.par_cle(&ici.cle()), r.par_cle(&par)) else {
+            return Err("ce registre ne contient pas les deux machines".into());
+        };
+        if elle.id != r.fondateur || elle.role != Role::Confiance {
+            return Err("seule la machine qui a créé le cluster peut inviter".into());
+        }
+        self.arrivee(&moi).await?;
+        let par_nom = elle.nom;
+        self.adopter(r).await?;
+        if let Some(a) = verrou(&self.attente).as_mut() {
+            a.prise = Some(par);
+        }
+        self.publier().map_err(|e| e.to_string())?;
+        ruche_journal::info!("cluster de {par_nom} rejoint sous le nom {}", moi.nom);
+        Ok(Vec::new())
+    }
+
+    /// Trace une arrivée ; sans trace, pas d'arrivée.
+    async fn arrivee(&self, m: &Machine) -> Result<(), String> {
+        self.audit
+            .commit(AuditEntry {
+                at: SystemTime::now(),
+                actor: format!("noeud:{}", m.nom),
+                action: "node-join".into(),
+                target: format!("noeud/{}", m.nom),
+                outcome: Outcome::Ok,
+                details: Some(json!({ "cle": m.cle.empreinte() })),
+            })
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Une nouvelle machine présente une invitation donnée ici.
+    async fn admettre(&self, cle: ClePublique, d: Demande) -> Result<Vec<u8>, String> {
         let _tour = self.tour.lock().await;
         let mut r = self.registre.lire().ok_or(REFUS)?;
         let json = |r: &Registre| serde_json::to_vec(r).map_err(|e| e.to_string());
@@ -432,9 +593,9 @@ impl Cluster {
             let inv = verrou(&self.invitations);
             let i = inv
                 .iter()
-                .find(|i| i.ouvre(&d.secret, &cle, Instant::now()))
+                .find(|i| i.secret.ouvre(&d.secret, &cle, Instant::now()))
                 .ok_or(REFUS)?;
-            if i.prise.is_some() {
+            if i.secret.prise.is_some() {
                 return json(&r);
             }
             (i.nom.clone(), i.role)
@@ -447,21 +608,12 @@ impl Cluster {
             adresses.extend(completer(a).ok().filter(|a| a.len() < 300));
         }
         r.ajouter(nom.clone(), cle, role, adresses);
-        self.audit
-            .commit(AuditEntry {
-                at: SystemTime::now(),
-                actor: format!("noeud:{nom}"),
-                action: "node-join".into(),
-                target: format!("noeud/{nom}"),
-                outcome: Outcome::Ok,
-                details: Some(json!({ "cle": cle.empreinte() })),
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+        let nouvelle = r.par_cle(&cle).ok_or("machine non inscrite")?;
+        self.arrivee(&nouvelle).await?;
         self.adopter(r.clone()).await?;
         for i in verrou(&self.invitations).iter_mut() {
-            if i.ouvre(&d.secret, &cle, Instant::now()) {
-                i.prise = Some(cle);
+            if i.secret.ouvre(&d.secret, &cle, Instant::now()) {
+                i.secret.prise = Some(cle);
             }
         }
         // Plus d'invitation en attente : la porte se referme aussitôt.
@@ -609,7 +761,7 @@ impl Service for Portier {
     fn rejoindre(&self, cle: ClePublique, corps: Vec<u8>) -> Attente<'_, Result<Vec<u8>, String>> {
         Box::pin(async move {
             let c = self.0.upgrade().ok_or("arrêt en cours")?;
-            c.admettre(cle, corps).await
+            c.presenter(cle, &corps).await
         })
     }
 }
@@ -620,6 +772,9 @@ impl Noeuds for Cluster {
     }
     fn rejoindre(&self, jeton: String) -> BoxFuture<'_, Result<Arrivee, NoeudError>> {
         Box::pin(self.rejoindre(jeton))
+    }
+    fn attendre(&self, adresses: Vec<String>) -> BoxFuture<'_, Result<Invite, NoeudError>> {
+        Box::pin(self.attendre(adresses))
     }
     fn lister(&self) -> Vec<NoeudVu> {
         self.vues()

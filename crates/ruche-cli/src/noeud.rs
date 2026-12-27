@@ -12,24 +12,54 @@ fn texte(v: &Value) -> String {
     printable(v.as_str().unwrap_or("?")).to_string()
 }
 
+/// Jeton prêt à recopier, avec la commande qui l'attend.
+fn donner(v: &Value, commande: &str) {
+    eprintln!("Sur l'autre machine, dans les 15 minutes :\n");
+    println!("  sudo ruche {commande}{}", texte(&v["jeton"]));
+    let vers: Vec<String> = v["adresses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(texte)
+        .collect();
+    eprintln!("\nElle joindra cette machine par : {}", vers.join(", "));
+}
+
 pub(crate) async fn invite(
     api: &ApiClient,
     nom: &str,
     temoin: bool,
     adresses: &[String],
+    jeton: Option<&str>,
 ) -> ExitCode {
-    let body = json!({ "nom": nom, "temoin": temoin, "adresses": adresses });
+    let jeton = match jeton {
+        Some("-") => Some(read_hidden("Jeton : ").await),
+        j => j.map(str::to_owned),
+    };
+    let body = json!({ "nom": nom, "temoin": temoin, "adresses": adresses, "jeton": jeton });
     match call(api, "POST", "/v1/noeuds/invitations", body).await {
+        Ok(v) if v["jointe"].is_string() => {
+            println!(
+                "✓ {nom} joint par {}, identité vérifiée : il est dans le cluster",
+                texte(&v["jointe"])
+            );
+            ExitCode::SUCCESS
+        }
         Ok(v) => {
-            eprintln!("Sur l'autre machine, dans les 15 minutes :\n");
-            println!("  sudo ruche join {}", texte(&v["jeton"]));
-            let vers: Vec<String> = v["adresses"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(texte)
-                .collect();
-            eprintln!("\nElle joindra cette machine par : {}", vers.join(", "));
+            donner(&v, "join ");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// `ruche join --attendre`
+pub(crate) async fn wait(api: &ApiClient, adresses: &[String]) -> ExitCode {
+    let body = json!({ "adresses": adresses });
+    match call(api, "POST", "/v1/rejoindre/attente", body).await {
+        Ok(v) => {
+            donner(&v, "node invite <nom> --jeton ");
+            eprintln!("Ajoutez `--temoin` si cette machine est louée. Résultat : `ruche node`");
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,

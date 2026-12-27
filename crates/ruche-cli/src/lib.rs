@@ -359,6 +359,13 @@ zsh, ils sont demandés avec sudo, s'il n'a pas de mot de passe à redemander.")
     Join {
         /// Jeton ; sans lui, il est demandé sans être affiché.
         jeton: Option<String>,
+        /// Donne un jeton et attend : pour une machine exposée, invitée par
+        /// une autre qui n'est pas joignable.
+        #[arg(long, conflicts_with = "jeton")]
+        attendre: bool,
+        /// Avec `--attendre` : où joindre cette machine-ci ; répétable.
+        #[arg(long, value_name = "HÔTE:PORT", requires = "attendre")]
+        adresse: Vec<String>,
     },
 }
 
@@ -547,6 +554,10 @@ pub enum NodeAction {
         /// répétable. Sans elle : noms des portes et adresses de la machine.
         #[arg(long, value_name = "HÔTE:PORT")]
         adresse: Vec<String>,
+        /// Jeton de `ruche join --attendre`, quand c'est cette machine-ci qui
+        /// doit appeler l'autre ; `-` : demandé sans être affiché.
+        #[arg(long, value_name = "JETON", allow_hyphen_values = true)]
+        jeton: Option<String>,
     },
     /// Exclut un nœud du cluster (à venir).
     Evict {
@@ -573,7 +584,12 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Server { .. } => return None,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
-        Commande::Join { jeton } => noeud::join(&api, jeton.as_deref()).await,
+        Commande::Join {
+            attendre: true,
+            adresse,
+            ..
+        } => noeud::wait(&api, adresse).await,
+        Commande::Join { jeton, .. } => noeud::join(&api, jeton.as_deref()).await,
         Commande::Node {
             action: Some(NodeAction::Evict { .. }),
             ..
@@ -584,9 +600,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
                     nom,
                     temoin,
                     adresse,
+                    jeton,
                 }),
             ..
-        } => noeud::invite(&api, nom, *temoin, adresse).await,
+        } => noeud::invite(&api, nom, *temoin, adresse, jeton.as_deref()).await,
         Commande::Node { action: None, json } => noeud::list(&api, *json).await,
         Commande::Logs(a) => logs::run(&api, a).await,
         Commande::Restart { service, namespace } => status::restart(&api, service, namespace).await,

@@ -11,7 +11,10 @@ use tokio::time::Instant;
 
 /// Validité d'une invitation.
 pub const VALIDITE: Duration = Duration::from_secs(15 * 60);
-const PREFIXE: &str = "ruche1.";
+/// Jeton donné par la machine qui invite, pour `ruche join`.
+pub const INVITE: &str = "ruche1.";
+/// Jeton donné par la machine qui attend, pour `ruche node invite --jeton`.
+pub const ATTEND: &str = "ruche2.";
 /// Octets de contrôle à la fin du jeton : dit « mal recopié » plutôt que
 /// « injoignable ».
 const CONTROLE: usize = 4;
@@ -21,7 +24,7 @@ const CONTROLE: usize = 4;
 pub struct Jeton {
     /// Où joindre la machine qui invite.
     pub adresses: Vec<String>,
-    /// Sa clé : la nouvelle machine ne parle qu'à elle.
+    /// Sa clé : celle qui l'appelle ne parle qu'à elle.
     pub cle: ClePublique,
     /// Preuve d'invitation, à usage unique.
     pub secret: [u8; 32],
@@ -29,24 +32,38 @@ pub struct Jeton {
 
 impl Jeton {
     /// Texte à recopier.
-    pub fn texte(&self) -> Result<String, String> {
+    pub fn texte(&self, prefixe: &str) -> Result<String, String> {
         let mut b = postcard::to_stdvec(self).map_err(|e| e.to_string())?;
         let c = blake3::hash(&b);
         b.extend_from_slice(&c.as_bytes()[..CONTROLE]);
-        Ok(format!("{PREFIXE}{}", BASE64URL_NOPAD.encode(&b)))
+        Ok(format!("{prefixe}{}", BASE64URL_NOPAD.encode(&b)))
     }
 
-    /// Relit un jeton ; `None` s'il est abîmé.
-    pub fn lire(texte: &str) -> Option<Self> {
+    /// Relit un jeton ; `None` s'il est abîmé, ou de l'autre sorte.
+    pub fn lire(prefixe: &str, texte: &str) -> Option<Self> {
         // Un terminal coupe les longues lignes : les blancs ne comptent pas.
         let t: String = texte.split_whitespace().collect();
         let b = BASE64URL_NOPAD
-            .decode(t.strip_prefix(PREFIXE)?.as_bytes())
+            .decode(t.strip_prefix(prefixe)?.as_bytes())
             .ok()?;
         let (corps, controle) = b.split_at_checked(b.len().checked_sub(CONTROLE)?)?;
         (blake3::hash(corps).as_bytes()[..CONTROLE] == *controle)
             .then(|| postcard::from_bytes(corps).ok())?
     }
+}
+
+/// Premier échange entre deux machines qui ne se connaissent pas.
+#[derive(Serialize, Deserialize)]
+pub enum Presentation {
+    /// Une nouvelle machine se présente à celle qui l'invite.
+    Arrivee(Demande),
+    /// Celle qui invite appelle une machine qui attend.
+    Accueil {
+        /// Secret du jeton de la machine qui attend.
+        secret: [u8; 32],
+        /// Registre où elle est déjà inscrite, en JSON.
+        registre: Vec<u8>,
+    },
 }
 
 /// Ce que la nouvelle machine envoie.
@@ -58,11 +75,17 @@ pub struct Demande {
     pub adresses: Vec<String>,
 }
 
-/// Invitation en attente, gardée en mémoire seulement.
+/// Invitation en attente.
 #[derive(Debug)]
 pub struct Attendue {
     pub nom: Name,
     pub role: Role,
+    pub secret: Secret,
+}
+
+/// Secret d'un jeton, gardé en mémoire seulement.
+#[derive(Debug)]
+pub struct Secret {
     /// Le secret lui-même n'est pas gardé.
     pub hachage: blake3::Hash,
     pub fin: Instant,
@@ -70,9 +93,23 @@ pub struct Attendue {
     pub prise: Option<ClePublique>,
 }
 
-impl Attendue {
-    /// Vrai si `secret`, présenté par `cle`, ouvre cette invitation. Seule
-    /// l'horloge de la machine qui invite compte.
+impl Secret {
+    /// Vaut 15 minutes à partir de maintenant.
+    pub fn nouveau(secret: &[u8; 32]) -> Self {
+        Secret {
+            hachage: blake3::hash(secret),
+            fin: Instant::now() + VALIDITE,
+            prise: None,
+        }
+    }
+
+    /// Vrai si une machine inconnue peut encore se présenter.
+    pub fn libre(&self) -> bool {
+        self.prise.is_none() && Instant::now() < self.fin
+    }
+
+    /// Vrai si `secret`, présenté par `cle`, ouvre ce jeton. Seule
+    /// l'horloge de la machine qui l'a donné compte.
     pub fn ouvre(&self, secret: &[u8; 32], cle: &ClePublique, maintenant: Instant) -> bool {
         self.hachage == blake3::hash(secret)
             && maintenant < self.fin
@@ -140,25 +177,24 @@ mod tests {
 
     #[test]
     fn token_survives_line_wrapping_but_not_alteration() {
-        let t = jeton().texte().unwrap();
+        let t = jeton().texte(INVITE).unwrap();
         assert!(t.starts_with("ruche1."));
         let coupe = format!("  {}\n{} \n", &t[..40], &t[40..]);
-        assert_eq!(Jeton::lire(&coupe).unwrap().secret, [9; 32]);
+        assert_eq!(Jeton::lire(INVITE, &coupe).unwrap().secret, [9; 32]);
         for i in 0..t.len() {
             let mut b = t.clone().into_bytes();
             b[i] = if b[i] == b'A' { b'B' } else { b'A' };
             let abime = String::from_utf8(b).unwrap();
-            assert!(Jeton::lire(&abime).is_none(), "octet {i}");
+            assert!(Jeton::lire(INVITE, &abime).is_none(), "octet {i}");
         }
-        assert!(Jeton::lire("").is_none() && Jeton::lire("ruche1.").is_none());
+        assert!(Jeton::lire(ATTEND, &t).is_none(), "autre sorte");
+        assert!(Jeton::lire(INVITE, "").is_none() && Jeton::lire(INVITE, "ruche1.").is_none());
     }
 
     #[test]
     fn invitation_opens_once_for_fifteen_minutes() {
         let debut = Instant::now();
-        let mut a = Attendue {
-            nom: "pc".parse().unwrap(),
-            role: Role::Confiance,
+        let mut a = Secret {
             hachage: blake3::hash(&[9; 32]),
             fin: debut + VALIDITE,
             prise: None,

@@ -36,7 +36,7 @@ impl NoeudError {
 }
 
 /// Demande d'invitation.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Invitation {
     /// Nom de la future machine.
@@ -47,15 +47,30 @@ pub struct Invitation {
     /// Où joindre cette machine-ci ; vide : adresses devinées.
     #[serde(default)]
     pub adresses: Vec<String>,
+    /// Jeton de la future machine, si c'est elle qui attend.
+    #[serde(default)]
+    pub jeton: Option<String>,
+}
+
+impl std::fmt::Debug for Invitation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invitation")
+            .field("nom", &self.nom)
+            .field("temoin", &self.temoin)
+            .field("adresses", &self.adresses)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Invitation prête.
 #[derive(Clone, Serialize)]
 pub struct Invite {
-    /// À donner à `ruche join`.
-    pub jeton: String,
-    /// Adresses que la nouvelle machine essaiera.
+    /// À donner à l'autre machine ; absent si elle est déjà jointe.
+    pub jeton: Option<String>,
+    /// Adresses que celle qui a le jeton essaie.
     pub adresses: Vec<String>,
+    /// Adresse qui a répondu, si la machine est déjà jointe.
+    pub jointe: Option<String>,
 }
 
 impl std::fmt::Debug for Invite {
@@ -107,6 +122,8 @@ pub trait Noeuds: Send + Sync {
     fn inviter(&self, d: Invitation) -> BoxFuture<'_, Result<Invite, NoeudError>>;
     /// Rejoint le cluster qui a donné ce jeton.
     fn rejoindre(&self, jeton: String) -> BoxFuture<'_, Result<Arrivee, NoeudError>>;
+    /// Prépare cette machine à être appelée par celle qui invite.
+    fn attendre(&self, adresses: Vec<String>) -> BoxFuture<'_, Result<Invite, NoeudError>>;
     /// Machines, dans l'ordre de reprise ; vide si celle-ci est seule.
     fn lister(&self) -> Vec<NoeudVu>;
 }
@@ -120,6 +137,9 @@ impl Noeuds for SansNoeuds {
         Box::pin(async { Err(absent()) })
     }
     fn rejoindre(&self, _: String) -> BoxFuture<'_, Result<Arrivee, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn attendre(&self, _: Vec<String>) -> BoxFuture<'_, Result<Invite, NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
     fn lister(&self) -> Vec<NoeudVu> {
@@ -177,6 +197,37 @@ pub(crate) async fn invite(
         }
         Err(e) => {
             note(ctx, id, ACTION, &cible, Outcome::Refus).await;
+            refus(&e)
+        }
+    }
+}
+
+/// `POST /v1/rejoindre/attente`
+pub(crate) async fn wait(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-wait";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let v: Value = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Ok(adresses) = serde_json::from_value(v["adresses"].clone()) else {
+        return error(StatusCode::BAD_REQUEST, "adresses illisibles", None);
+    };
+    match ctx.noeuds.attendre(adresses).await {
+        Ok(i) => {
+            if let Err(e) = commit(ctx, id, ACTION, "plateforme", Outcome::Ok, None).await {
+                return unavailable(&e);
+            }
+            json_body(StatusCode::OK, json!(i))
+        }
+        Err(e) => {
+            note(ctx, id, ACTION, "plateforme", Outcome::Refus).await;
             refus(&e)
         }
     }
