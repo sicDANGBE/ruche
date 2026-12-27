@@ -7,6 +7,7 @@ use futures::future::BoxFuture;
 use ruche_lien::{Flux, Lien, Machine, Role};
 use ruche_state::Pairs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 /// Genre d'appel, et premier octet de l'ouverture d'un flux.
 pub(super) const RAFT: u8 = 3;
@@ -16,6 +17,8 @@ const GROS: usize = 1 << 20;
 const MAX: usize = 1 << 30;
 /// D'un témoin, seules des entrées de journal sont attendues.
 const MAX_TEMOIN: usize = 64 << 20;
+/// Gros messages de témoins lus en même temps ; les autres attendent.
+static TEMOINS: Semaphore = Semaphore::const_new(2);
 /// Silence qui fait abandonner un flux.
 const SILENCE: Duration = Duration::from_secs(30);
 
@@ -88,6 +91,10 @@ pub(super) async fn servir(
     let max = match de.role {
         Role::Confiance => MAX,
         Role::Temoin => MAX_TEMOIN,
+    };
+    let _tour = match de.role {
+        Role::Confiance => None,
+        Role::Temoin => TEMOINS.acquire().await.ok(),
     };
     let echange = async {
         let corps = recevoir(&mut f, max, SILENCE).await?;

@@ -1195,4 +1195,79 @@ fn a_lost_cluster_starts_again_from_one_machine() {
     c.ok(&["node", "evict", "c"]);
     relier(&[&b, &c], &["c"]);
     jusqua("c copie b", || connait(&c, "apres"));
+
+    // La dernière machine garde l'état du cluster, pas celui d'avant.
+    b.ok(&["node", "evict", "c"]);
+    b.ok(&["node", "evict", "b"]);
+    assert!(b.noeuds().is_empty());
+    let b = b.redemarrer();
+    assert!(connait(&b, "maison") && connait(&b, "apres"));
+}
+
+#[test]
+fn the_interim_master_replaces_a_lost_founder() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    let c = Machine::neuve(d.path(), "c");
+    a.appliquer(MAISON);
+    a.appliquer(SERVICE);
+    let base = SERVICE.replace("\"web\"", "\"base\"");
+    a.appliquer(&format!("{base}[volumes]\ndonnees = {{ path = \"/d\" }}\n"));
+    relier(&[&a, &b, &c], &["b", "c"]);
+    jusqua("trois voix", || votantes(&b) == 3);
+    let nom = mon_nom(&a);
+    a.ok(&["node", "ordre", "b", &nom, "c"]);
+    jusqua("b est maître", || maitre(&b).as_deref() == Some("b"));
+    refuse(&b.ruche(&["node", "evict", &nom]), "R1511");
+    let mut a = a;
+    tuer(&mut a);
+    jusqua("a absente", || b.presentes() == 2);
+    let dit = b.ok(&["node", "evict", &nom]);
+    assert!(
+        dit.contains("maison/base") && !dit.contains("maison/web"),
+        "{dit}"
+    );
+    let arrete = |n: &str| {
+        let vu = etat(&c)["services"].as_array().unwrap().clone();
+        let s = vu.iter().find(|s| s["nom"] == n);
+        !s.unwrap()["arrete"].is_null()
+    };
+    jusqua("c l'apprend", || arrete("base"));
+    assert!(!arrete("web"));
+    // Le cluster sert encore, et b peut rester la dernière.
+    b.ok(&["node", "evict", "c"]);
+    b.appliquer(&espace("apres"));
+}
+
+#[test]
+fn a_stop_kept_in_backup_mode_yields_to_a_newer_order() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    let c = Machine::neuve(d.path(), "c");
+    a.appliquer(MAISON);
+    a.appliquer(SERVICE);
+    relier(&[&a, &b, &c], &["b", "c"]);
+    jusqua("trois voix", || votantes(&a) == 3);
+    let arrete = |m: &Machine| !etat(m)["services"][0]["arrete"].is_null();
+    let (mut b, mut c) = (b, c);
+    tuer(&mut b);
+    tuer(&mut c);
+    jusqua("sauvegarde", || !etat(&a)["sauvegarde"].is_null());
+    a.ok(&["stop", "web", "-n", "maison"]);
+    a.ok(&["start", "web", "-n", "maison"]);
+    let mut a = a;
+    tuer(&mut a);
+    let b = Machine::demarrer(b.data.clone(), b.port);
+    let c = Machine::demarrer(c.data.clone(), c.port);
+    jusqua("nouveau maître", || maitre(&c).is_some_and(|m| m != "a"));
+    jusqua("arrêté par b", || {
+        b.ruche(&["stop", "web", "-n", "maison"]).status.success()
+    });
+    let a = Machine::demarrer(a.data.clone(), a.port);
+    jusqua("a l'apprend", || arrete(&a));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        arrete(&a) && arrete(&b),
+        "l'ancien ordre est repassé devant"
+    );
 }

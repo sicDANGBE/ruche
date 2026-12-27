@@ -33,6 +33,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `apply`, `delete` et les autres commandes se lancent sur n'importe quelle machine de confiance.
 - **Mode sauvegarde** : une machine qui ne joint plus les autres garde ses services en marche et
   refuse les changements ; `ruche status` le dit.
+- Si la machine qui fait tourner les services est perdue, `ruche node evict <son nom>` sur le maître
+  du moment les reprend. Ceux qui ont un volume restent à l'arrêt : leurs données sont sur l'autre.
 - `ruche node sauver` refait le cluster à partir d'une seule machine, avec 2 parts de la clé maître.
 - `ruche node plan` montre dans quel ordre mettre à jour les machines. `compatibilite.toml` dit
   quelles versions vont ensemble, et une nouveauté qu'une machine plus ancienne ne lit pas est
@@ -49,7 +51,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - **Machines déjà reliées en 0.3.0** : mettez-les à jour une par une. Celles sans service prennent
   alors les réglages du maître ; déverrouillez-les ensuite avec **ses** parts. Une machine qui a déjà
   ses services les garde, sans copie.
-- Une fois les réglages copiés, on ne revient pas à la 0.3.0. Une machine seule peut y revenir.
+- Une fois les réglages copiés, on ne revient pas à la 0.3.0. Une machine seule le peut, tant
+  qu'elle n'a pas reçu de nouveau projet depuis la mise à jour : la 0.3.0 lui donnerait des adresses
+  et des identifiants déjà pris.
 
 ### Limites
 

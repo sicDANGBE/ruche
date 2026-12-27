@@ -11,14 +11,16 @@ use openraft::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::RPCOption;
 use openraft::raft::{
-    AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendError, StreamAppendResult,
     TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::{AnyError, BasicNode, OptionalSend, RaftNetworkFactory, RaftNetworkV2};
 use serde::{Deserialize, Serialize};
 
+use crate::noeud::mandat_tenable;
 use crate::raft::{TypeConfig, dec, enc};
-use crate::store::{Applied, Command};
+use crate::registre::Registre;
+use crate::store::{Applied, Command, Store};
 
 /// Forme de ces messages. En changer oblige à parler encore l'ancienne aux
 /// machines qui n'ont que celle-là (`compatibilite.toml`).
@@ -72,6 +74,8 @@ pub(crate) enum Reponse {
 #[derive(Debug, Clone)]
 pub(crate) struct Reseau {
     pub(crate) pairs: Arc<RwLock<Option<Arc<dyn Pairs>>>>,
+    /// Pour connaître le rôle de celle qui répond.
+    pub(crate) store: Arc<RwLock<Store>>,
     /// Attente d'un message ordinaire.
     pub(crate) delai: Duration,
 }
@@ -129,6 +133,29 @@ impl Vers {
         let r = self.reseau.appeler(self.id, &a, self.reseau.delai).await;
         r.map_err(|e| injoignable(&e).into())
     }
+
+    /// Refuse d'un témoin un mandat qu'aucune élection n'a pu donner.
+    fn croire(
+        &self,
+        rendu: &VoteOf<TypeConfig>,
+        envoye: &VoteOf<TypeConfig>,
+    ) -> Result<(), Unreachable<TypeConfig>> {
+        let r = Registre::lire(
+            &self
+                .reseau
+                .store
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let temoin = r.is_some_and(|r| {
+            r.numero(self.id)
+                .is_none_or(|m| m.role == ruche_lien::Role::Temoin)
+        });
+        if temoin && !mandat_tenable(rendu.leader_id.term, envoye.leader_id.term) {
+            return Err(injoignable("réponse impossible"));
+        }
+        Ok(())
+    }
 }
 
 impl RaftNetworkV2<TypeConfig> for Vers {
@@ -139,8 +166,23 @@ impl RaftNetworkV2<TypeConfig> for Vers {
         rpc: AppendEntriesRequest<TypeConfig>,
         _: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        let (vote, avant) = (rpc.vote, rpc.prev_log_id);
+        let envoyee = rpc.entries.last().map(|e| e.log_id).or(avant);
         match self.demander(Appel::Ajout(rpc)).await? {
-            Reponse::Ajout(r) => Ok(r.map_err(Into::into)),
+            Reponse::Ajout(r) => {
+                let possible = match &r {
+                    Ok(recue) => *recue <= envoyee,
+                    Err(StreamAppendError::Conflict(l)) => Some(*l) == avant,
+                    Err(StreamAppendError::HigherVote(v)) => {
+                        self.croire(v, &vote)?;
+                        true
+                    }
+                };
+                if !possible {
+                    return Err(injoignable("réponse impossible").into());
+                }
+                Ok(r.map_err(Into::into))
+            }
             r => Err(inattendue(&r).into()),
         }
     }
@@ -150,8 +192,12 @@ impl RaftNetworkV2<TypeConfig> for Vers {
         rpc: VoteRequest<TypeConfig>,
         _: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let vote = rpc.vote;
         match self.demander(Appel::Vote(rpc)).await? {
-            Reponse::Vote(r) => Ok(r),
+            Reponse::Vote(r) => {
+                self.croire(&r.vote, &vote)?;
+                Ok(r)
+            }
             r => Err(inattendue(&r).into()),
         }
     }
@@ -161,8 +207,12 @@ impl RaftNetworkV2<TypeConfig> for Vers {
         rpc: VoteRequest<TypeConfig>,
         _: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let vote = rpc.vote;
         match self.demander(Appel::PreVote(rpc)).await? {
-            Reponse::Vote(r) => Ok(r),
+            Reponse::Vote(r) => {
+                self.croire(&r.vote, &vote)?;
+                Ok(r)
+            }
             r => Err(inattendue(&r).into()),
         }
     }
@@ -193,7 +243,10 @@ impl RaftNetworkV2<TypeConfig> for Vers {
         tokio::select! {
             c = cancel => Err(StreamingError::Closed(c)),
             r = self.reseau.appeler(self.id, &a, COPIE) => match r {
-                Ok(Reponse::Instantane(r)) => Ok(r),
+                Ok(Reponse::Instantane(r)) => match self.croire(&r.vote, &vote) {
+                    Ok(()) => Ok(r),
+                    Err(e) => Err(StreamingError::Unreachable(e)),
+                },
                 Ok(r) => Err(StreamingError::Unreachable(inattendue(&r))),
                 Err(e) => Err(StreamingError::Unreachable(injoignable(&e))),
             },

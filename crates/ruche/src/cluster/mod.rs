@@ -66,6 +66,8 @@ const ENCORE: &str =
 /// Raison donnée quand deux copies s'accordent contre le maître.
 const MAITRE_SEUL: &str = "sa copie et une autre s'accordent contre celle du maître : \
      vérifiez le disque du maître, ou choisissez-en un autre avec `ruche node ordre`";
+/// Plus qu'aucune version n'envoie d'empreintes à la fois.
+const EMPREINTES: usize = 64;
 /// Attente du remplaçant, à l'arrêt du maître.
 const RELEVE: Duration = Duration::from_secs(3);
 const SERVICES: &str = "elle a déjà ses propres services";
@@ -95,6 +97,20 @@ impl Annuaire for Vivant {
     fn toutes(&self) -> Vec<Machine> {
         self.lire().map(|r| r.machines).unwrap_or_default()
     }
+}
+
+/// Arrêt ou relance décidé en sauvegarde. Vide : le service est relancé.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Retenu {
+    par: String,
+    /// Valeur dans l'état du cluster à ce moment-là : si elle a changé depuis,
+    /// un ordre plus récent est passé.
+    avant: String,
+}
+
+fn valeurs(retenus: &BTreeMap<String, Retenu>) -> BTreeMap<String, String> {
+    let paire = |(k, r): (&String, &Retenu)| (k.clone(), r.par.clone());
+    retenus.iter().map(paire).collect()
 }
 
 /// Lien en marche.
@@ -130,7 +146,7 @@ pub struct Cluster {
     /// Depuis quand cette machine n'a plus de maître.
     sans_maitre: Mutex<Option<Instant>>,
     /// Arrêts et relances décidés en sauvegarde, sous leur forme dans l'état.
-    retenus: Mutex<BTreeMap<String, String>>,
+    retenus: Mutex<BTreeMap<String, Retenu>>,
     /// Dernière reprise de main sur des machines plus à jour.
     reprise: Mutex<Option<Instant>>,
     /// Une modification du registre à la fois.
@@ -154,7 +170,7 @@ fn interne(e: impl std::fmt::Display) -> NoeudError {
     NoeudError::new(
         "R1510",
         e.to_string(),
-        "rien n'a changé ; détails : `ruche logs`",
+        "vérifiez avec `ruche node` avant de recommencer ; détails : `ruche logs`",
     )
 }
 
@@ -189,8 +205,8 @@ impl Cluster {
         let registre = au_demarrage(&state, &local).map_err(|e| e.to_string())?;
         let retenus = local.lire(ARRETS).map_err(|e| e.to_string())?;
         let retenus = retenus.and_then(|b| serde_json::from_slice(&b).ok());
-        let retenus: BTreeMap<String, String> = retenus.unwrap_or_default();
-        state.arrets_ici(retenus.clone());
+        let retenus: BTreeMap<String, Retenu> = retenus.unwrap_or_default();
+        state.arrets_ici(valeurs(&retenus));
         let c = Arc::new_cyclic(|moi| Cluster {
             data,
             ecoute,
@@ -332,12 +348,25 @@ impl Cluster {
     /// Écrit le registre dans l'état du cluster si cette machine le tient, puis
     /// l'applique ici.
     async fn adopter(&self, r: Registre) -> Result<(), String> {
+        self.adopter_avec(r, Vec::new()).await
+    }
+
+    /// Comme [`Cluster::adopter`], avec des arrêts écrits du même geste.
+    async fn adopter_avec(&self, r: Registre, arrets: Vec<Command>) -> Result<(), String> {
         let tenu = self.copie() || self.numero(&r) == Some(r.fondateur) && !r.attend();
         if tenu && Registre::lire(&self.state.read()).as_ref() != Some(&r) {
-            self.state
-                .write(r.ecriture())
-                .await
-                .map_err(|e| e.to_string())?;
+            let ordre = match arrets.is_empty() {
+                true => r.ecriture(),
+                false => {
+                    let tous = std::iter::once(r.ecriture()).chain(arrets);
+                    let blobs = tous.filter_map(|c| match c {
+                        Command::PutBlob { key, value } => Some((key, value)),
+                        _ => None,
+                    });
+                    Command::PutBlobs(blobs.collect())
+                }
+            };
+            self.state.write(ordre).await.map_err(|e| e.to_string())?;
         }
         self.installer(r)
     }
@@ -446,7 +475,9 @@ impl Cluster {
     /// Reprend l'état d'avant le cluster.
     async fn rendre_copie(&self) -> Result<(), String> {
         let texte = |e: &dyn std::fmt::Display| e.to_string();
-        let revenue = self.copie() && self.state.revenir_seule().await.map_err(|e| texte(&e))?;
+        let derniere = (self.registre.lire()).is_some_and(|r| r.machines.len() == 1);
+        let revenue =
+            self.copie() && !derniere && self.state.revenir_seule().await.map_err(|e| texte(&e))?;
         if Registre::lire(&self.state.read()).is_some() {
             let r = self.state.write(Registre::oubli()).await;
             r.map_err(|e| texte(&e))?;
@@ -483,19 +514,28 @@ impl Cluster {
                     .await
                     .is_ok();
             self.oublier().await.map_err(interne)?;
-            return Ok(Exclusion { ici, prevenue });
+            return Ok(Exclusion {
+                ici,
+                prevenue,
+                arretes: Vec::new(),
+            });
         }
         self.menee_ici(&r)?;
+        let (arrets, arretes) = self.relever(&mut r, &m)?;
         r.retirer(m.id);
         self.tracer("node-evict", &m).await.map_err(interne)?;
         let _voix = self.voix.lock().await;
         self.retirer_voix(&r, m.id).await.map_err(interne)?;
         // Sa clé d'abord n'ouvre plus rien ; elle l'apprend ensuite.
         let adieu = self.congedier(&r, &m);
-        self.adopter(r).await.map_err(interne)?;
+        self.adopter_avec(r, arrets).await.map_err(interne)?;
         drop(tour);
         let prevenue = adieu.await;
-        Ok(Exclusion { ici, prevenue })
+        Ok(Exclusion {
+            ici,
+            prevenue,
+            arretes,
+        })
     }
 
     /// Le registre, et la machine de ce nom.
@@ -592,10 +632,14 @@ impl Cluster {
         }
         let mut b = Bilan::default();
         let mut sorties: Vec<Machine> = Vec::new();
+        let mut arrets = Vec::new();
         for m in r.machines.clone() {
             let citee = voulues.iter().any(|(n, _, _)| *n == m.nom);
             if d.complete && !citee && m.cle != ici {
                 if d.retirer {
+                    let (ordres, noms) = self.relever(&mut r, &m)?;
+                    arrets.extend(ordres);
+                    b.arretes.extend(noms);
                     b.retirees.push(m.nom.to_string());
                     r.retirer(m.id);
                     sorties.push(m);
@@ -649,6 +693,9 @@ impl Cluster {
                 }
                 ancienne => {
                     if let Some(m) = ancienne {
+                        let (ordres, noms) = self.relever(&mut r, &m)?;
+                        arrets.extend(ordres);
+                        b.arretes.extend(noms);
                         r.retirer(m.id);
                         b.remplacees.push(nom.to_string());
                         sorties.push(m);
@@ -674,7 +721,7 @@ impl Cluster {
                 self.arreter();
             }
             adieux.extend(sorties.iter().map(|m| self.congedier(&r, m)));
-            self.adopter(r).await.map_err(interne)?;
+            self.adopter_avec(r, arrets).await.map_err(interne)?;
         }
         self.demarrer().map_err(interne)?;
         drop(tour);
@@ -1374,12 +1421,12 @@ impl Cluster {
         })
     }
 
-    fn garder_arrets(&self, m: &BTreeMap<String, String>) -> Result<(), String> {
+    fn garder_arrets(&self, m: &BTreeMap<String, Retenu>) -> Result<(), String> {
         let texte = serde_json::to_vec(m).map_err(|e| e.to_string())?;
         self.local
             .ecrire(ARRETS, &texte)
             .map_err(|e| e.to_string())?;
-        self.state.arrets_ici(m.clone());
+        self.state.arrets_ici(valeurs(m));
         Ok(())
     }
 
@@ -1388,29 +1435,57 @@ impl Cluster {
             return Err("seuls un arrêt ou une relance se retiennent".into());
         };
         let par = String::from_utf8(value.clone()).map_err(|e| e.to_string())?;
+        let ecrit = self.ecrit(key);
         let mut retenus = verrou(&self.retenus);
         let mut neufs = retenus.clone();
-        neufs.insert(key.clone(), par);
+        let avant = neufs.get(key).map_or(ecrit, |r| r.avant.clone());
+        neufs.insert(key.clone(), Retenu { par, avant });
         self.garder_arrets(&neufs)?;
         *retenus = neufs;
         Ok(())
     }
 
-    /// Le maître est revenu : lui donne les arrêts décidés sans lui.
+    /// Arrêt inscrit dans l'état du cluster ; vide s'il n'y en a pas.
+    fn ecrit(&self, key: &str) -> String {
+        let etat = self.state.read();
+        let b = etat.blob(key).unwrap_or_default();
+        String::from_utf8_lossy(b).into_owned()
+    }
+
+    /// Le maître est revenu : lui donne les arrêts décidés sans lui, sauf là où
+    /// un ordre plus récent est passé.
     async fn rendre_arrets(&self) -> Result<(), String> {
         let retenus = verrou(&self.retenus).clone();
-        for (key, par) in retenus {
-            let ordre = Command::PutBlob {
-                key: key.clone(),
-                value: par.clone().into(),
-            };
-            if let Err(e) = self.state.write(ordre).await {
-                ruche_journal::detail!("arrêt décidé en sauvegarde, à renvoyer : {e}");
-                return Ok(());
+        if retenus.is_empty() {
+            return Ok(());
+        }
+        // Une écriture lue ici : tout ce qui la précède l'est aussi.
+        let v = self.state.vue().map_err(|e| e.to_string())?;
+        let rattrape = self.state.write(Annonce::ici().ecriture(v.id)).await;
+        let v = self.state.vue().map_err(|e| e.to_string())?;
+        if rattrape.is_err() || v.appliquee < v.derniere {
+            return Ok(());
+        }
+        for (key, retenu) in retenus {
+            let ecrit = self.ecrit(&key);
+            if ecrit != retenu.avant && ecrit != retenu.par {
+                let service = key.split_once('/').map_or(&*key, |(_, s)| s);
+                ruche_journal::warn!(
+                    "{service} : l'ordre donné ici en sauvegarde est oublié, un autre est passé depuis"
+                );
+            } else {
+                let ordre = Command::PutBlob {
+                    key: key.clone(),
+                    value: retenu.par.clone().into(),
+                };
+                if let Err(e) = self.state.write(ordre).await {
+                    ruche_journal::detail!("arrêt décidé en sauvegarde, à renvoyer : {e}");
+                    return Ok(());
+                }
             }
             let mut retenus = verrou(&self.retenus);
             // Changé entre-temps : le tour suivant donnera le dernier.
-            if retenus.get(&key) == Some(&par) {
+            if retenus.get(&key) == Some(&retenu) {
                 let mut reste = retenus.clone();
                 reste.remove(&key);
                 self.garder_arrets(&reste)?;
@@ -1418,6 +1493,47 @@ impl Cluster {
             }
         }
         Ok(())
+    }
+
+    /// Arrête les services qui ont un volume : leurs données sont restées sur
+    /// la machine qui les faisait tourner, et une base repartirait vide.
+    fn sans_donnees(&self, par: &str) -> (Vec<Command>, Vec<String>) {
+        let etat = self.state.read();
+        let services = etat.list(Kind::Service, None);
+        let mut out = (Vec::new(), Vec::new());
+        for v in services {
+            if let ruche_config::Object::Service(s) = &v.value
+                && !s.volumes.is_empty()
+            {
+                out.0.push(Command::stop(&s.namespace, &s.name, par));
+                out.1.push(format!("{}/{}", s.namespace, s.name));
+            }
+        }
+        out
+    }
+
+    /// Celle qui fait tourner les services sort du registre : cette machine les
+    /// reprend. Refusé tant que l'autre est là, elle les ferait tourner aussi.
+    fn relever(
+        &self,
+        r: &mut Registre,
+        sortie: &Machine,
+    ) -> Result<(Vec<Command>, Vec<String>), NoeudError> {
+        if sortie.id != r.fondateur {
+            return Ok(<_>::default());
+        }
+        let (Some(moi), false) = (self.numero(r), self.reliees().contains(&sortie.id)) else {
+            return Err(NoeudError::new(
+                "R1511",
+                format!(
+                    "« {} » fait tourner les services, et elle est là",
+                    sortie.nom
+                ),
+                "elle ne sort du cluster qu'éteinte et perdue, ou la dernière",
+            ));
+        };
+        r.fondateur = moi;
+        Ok(self.sans_donnees("node evict"))
     }
 
     /// Repart de cette seule machine. Les autres sortent du registre : leur
@@ -1455,23 +1571,16 @@ impl Cluster {
         r.avancer();
         let mut cmds = Vec::new();
         let mut arretes = Vec::new();
-        for (key, par) in verrou(&self.retenus).clone() {
+        for (key, retenu) in verrou(&self.retenus).clone() {
             cmds.push(Command::PutBlob {
                 key,
-                value: par.into(),
+                value: retenu.par.into(),
             });
         }
         if ailleurs {
-            // Sans leurs données, une base repartirait vide.
-            let etat = self.state.read();
-            for v in etat.list(Kind::Service, None) {
-                if let ruche_config::Object::Service(s) = &v.value
-                    && !s.volumes.is_empty()
-                {
-                    cmds.push(Command::stop(&s.namespace, &s.name, "node sauver"));
-                    arretes.push(format!("{}/{}", s.namespace, s.name));
-                }
-            }
+            let (arrets, noms) = self.sans_donnees("node sauver");
+            cmds.extend(arrets);
+            arretes = noms;
         }
         // Avant tout : une machine qui revient à cet instant ne rend plus son
         // journal.
@@ -1573,6 +1682,10 @@ impl Cluster {
     /// Retient dans l'état ce que cette machine sait lire, pour quand elle sera
     /// absente.
     fn noter_annonce(&self, id: u64, a: Annonce) {
+        // Copiée partout : pas un moyen de remplir les disques.
+        if a.version.len() > 64 {
+            return;
+        }
         let connue = Annonce::toutes(&self.state.read()).remove(&id);
         if connue.is_none_or(|c| c.as_ref() == Some(&a)) {
             return;
@@ -1651,6 +1764,11 @@ impl Cluster {
             match r {
                 // Partie avant qu'on sache la copie fausse.
                 Ok(_) if !refaite && m.controles.a_refaire.contains(&id) => {}
+                Ok(p) if p.empreintes.len() > EMPREINTES => {
+                    let nombre = p.empreintes.len();
+                    let souci = format!("réponse impossible : {nombre} empreintes");
+                    self.noter_souci(id, Some(souci), &[]);
+                }
                 Ok(p) => {
                     let souci = p.incompris.then(|| INCOMPRIS.to_owned());
                     self.noter_souci(id, souci, &[ENCORE, MAITRE_SEUL]);

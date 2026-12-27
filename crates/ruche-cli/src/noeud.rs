@@ -46,6 +46,19 @@ fn noms(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().map(texte).collect()
 }
 
+/// Services arrêtés parce que la machine qui avait leurs données est partie.
+fn dire_arretes(v: &Value) {
+    let arretes = noms(&v["arretes"]);
+    if arretes.is_empty() {
+        return;
+    }
+    println!("  Laissés à l'arrêt, car leurs données étaient sur une autre machine :");
+    for s in arretes {
+        println!("    {s}");
+    }
+    println!("  Rétablissez leurs données, puis `ruche start <service> -n <namespace>`");
+}
+
 /// Dit ce qu'une inscription a changé, puis quoi faire sur les nouvelles.
 async fn bilan(api: &ApiClient, v: &Value) -> ExitCode {
     for (cle, quoi) in [
@@ -59,6 +72,7 @@ async fn bilan(api: &ApiClient, v: &Value) -> ExitCode {
             println!("✓ {n} : {quoi}");
         }
     }
+    dire_arretes(v);
     let trop = noms(&v["en_trop"]);
     if !trop.is_empty() {
         eprintln!(
@@ -217,6 +231,7 @@ pub(crate) async fn evict(api: &ApiClient, nom: &str) -> ExitCode {
                 }
             } else {
                 println!("✓ {nom} est retiré du cluster : sa clé n'ouvre plus rien ici");
+                dire_arretes(&v);
                 if !prevenue {
                     println!(
                         "  Il était absent : ses services tournent peut-être encore. Pour qu'il oublie le cluster : `ruche node evict {nom}` sur lui"
@@ -329,16 +344,7 @@ pub(crate) async fn rescue(api: &ApiClient) -> ExitCode {
     match send(api, "/v1/noeuds/sauver", &parts).await {
         Ok((200, v)) => {
             println!("✓ {nom} est maître d'un cluster neuf, avec tous vos réglages");
-            let arretes = noms(&v["arretes"]);
-            if !arretes.is_empty() {
-                println!("  Laissés à l'arrêt, car leurs données étaient sur une autre machine :");
-                for s in arretes {
-                    println!("    {s}");
-                }
-                println!(
-                    "  Rétablissez leurs données, puis `ruche start <service> -n <namespace>`"
-                );
-            }
+            dire_arretes(&v);
             println!(
                 "  Pour chaque machine retrouvée : `ruche node evict <son nom>` sur elle, puis `ruche node add` ici"
             );

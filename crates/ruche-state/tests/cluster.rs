@@ -271,7 +271,7 @@ async fn witness_never_leads_by_itself() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn witness_takes_over_when_asked_then_hands_over() {
-    let b = Banc::trois(ids([3])).await;
+    let b = Banc::signees().await;
     // Seul le témoin a la dernière écriture.
     b.reseau.isoler(2);
     b.ecrire(1, "derniere", "v").await;
@@ -342,7 +342,10 @@ async fn removed_machine_no_longer_counts() {
     let b = Banc::trois(ids([])).await;
     b.eteindre(3).await;
     b.n(1).membres(&ids([1]), &ids([2])).await.unwrap();
-    assert_eq!((b.vue(1).votants, b.vue(1).copies), (ids([1]), ids([2])));
+    b.jusqu_a("3 sortie", |b| {
+        (b.vue(1).votants, b.vue(1).copies) == (ids([1]), ids([2]))
+    })
+    .await;
     b.eteindre(2).await;
     b.ecrire(1, "k", "v").await;
 }

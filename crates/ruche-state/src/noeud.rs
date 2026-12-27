@@ -7,11 +7,12 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use openraft::alias::{EntryOf, LogIdOf, SnapshotOf, VoteOf};
 use openraft::async_runtime::watch::WatchReceiver;
+use openraft::raft::AppendEntriesRequest;
 use openraft::{
     BasicNode, ChangeMembers, EntryPayload, Instant, Raft, RaftLogReader, ServerState,
     SnapshotPolicy,
@@ -40,6 +41,12 @@ const GARDEES: u64 = 10_000;
 
 /// Temps laissé à un maître pour s'installer, ou à une élection pour finir.
 const INSTALLATION: Duration = Duration::from_secs(2);
+
+/// Écart accepté d'un témoin entre son mandat et l'heure, en secondes.
+const ECART_MANDAT: u64 = 100_000;
+
+/// Temps entre deux inscriptions d'audit d'une même machine.
+const RYTHME_AUDIT: Duration = Duration::from_millis(200);
 
 /// Façon de tenir l'état.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +207,8 @@ pub struct StateNode {
     /// Dernier numéro d'ordre donné. Tenu jusqu'à la réponse : un ordre arrivé
     /// après le suivant serait refusé.
     suite: tokio::sync::Mutex<u64>,
+    /// Dernière inscription d'audit demandée par chaque autre machine.
+    inscriptions: Mutex<BTreeMap<u64, std::time::Instant>>,
 }
 
 fn raft_err(e: impl fmt::Display) -> StateError {
@@ -340,6 +349,18 @@ fn reglages(opts: &Options, forme: Forme) -> openraft::Config {
     }
 }
 
+fn maintenant() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Faux si un témoin annonce un mandat qu'aucune élection n'a pu donner : le
+/// suivre jusqu'au dernier numéro possible empêcherait toute autre élection.
+pub(crate) fn mandat_tenable(annonce: u64, connu: u64) -> bool {
+    annonce <= connu.max(maintenant()).saturating_add(ECART_MANDAT)
+}
+
 /// Seul votant : fait repartir le numéro de mandat de l'heure actuelle. Rétabli
 /// d'une sauvegarde, il rendrait sinon à de nouvelles entrées des numéros déjà
 /// donnés à d'autres, que les copies croiraient avoir.
@@ -348,12 +369,21 @@ fn rajeunir(sm: &StateMachine, id: u64) -> io::Result<()> {
         return Ok(());
     }
     let ancien = sm.disk.get_meta::<VoteOf<TypeConfig>>("vote")?;
-    let heure = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let mandat = ancien.map_or(0, |v| v.leader_id.term).max(heure);
+    let mandat = ancien.map_or(0, |v| v.leader_id.term).max(maintenant());
     sm.disk
         .put_meta("vote", &VoteOf::<TypeConfig>::new(mandat, id))
+}
+
+/// Vrai si les entrées se suivent sans trou, d'un mandat qui a pu exister.
+fn suivies(a: &AppendEntriesRequest<TypeConfig>) -> bool {
+    let mut attendue = a.prev_log_id.map_or(0, |l| l.index.saturating_add(1));
+    let mandat = |l: &LogIdOf<TypeConfig>| l.leader_id.term <= a.vote.leader_id.term;
+    a.prev_log_id.as_ref().is_none_or(mandat)
+        && a.entries.iter().all(|e| {
+            let suivante = e.log_id.index == attendue && mandat(&e.log_id);
+            attendue = attendue.saturating_add(1);
+            suivante
+        })
 }
 
 /// Attend que les tâches Raft aient lâché le fichier d'état.
@@ -380,6 +410,7 @@ impl StateNode {
             dossier: dir.to_path_buf(),
             reseau: Reseau {
                 pairs: Arc::default(),
+                store: store.clone(),
                 delai: opts.election / 3,
             },
             opts,
@@ -390,6 +421,7 @@ impl StateNode {
             incompris: AtomicBool::new(false),
             identite: RwLock::default(),
             suite: tokio::sync::Mutex::default(),
+            inscriptions: Mutex::default(),
         };
         noeud.ouvrir(node_id).await?;
         Ok(noeud)
@@ -470,7 +502,9 @@ impl StateNode {
 
     fn seul_votant(&self) -> Result<bool, StateError> {
         let m = self.moteur()?;
-        Ok(m.raft.voter_ids().eq([m.place.id]))
+        // Pas dans Raft, qui ne le sait pas encore juste après son démarrage.
+        let votants = m.sm.votants().map_err(raft_err)?;
+        Ok(votants.iter().eq([&m.place.id]))
     }
 
     /// Donne de quoi joindre les autres machines.
@@ -593,13 +627,20 @@ impl StateNode {
         let place = self.moteur()?.place;
         drop(self.arreter().await?);
         let fait = {
-            let disk = ouvrir_disque(&self.dossier)?;
             // À part : l'état en mémoire reste visible pendant ce temps.
-            let sm = charger(disk, Arc::new(RwLock::new(Store::new(Bus::new(1)))))?;
+            let vide = Arc::new(RwLock::new(Store::new(Bus::new(1))));
             let cmds = std::iter::once(r.ecriture()).chain(cmds).collect();
-            sm.repartir(place.id, cmds)
-                .map_err(|e| storage(&self.dossier, e))
+            ouvrir_disque(&self.dossier)
+                .and_then(|disk| charger(disk, vide))
+                .and_then(|sm| {
+                    let ecrire = sm.repartir(place.id, cmds);
+                    ecrire.map_err(|e| storage(&self.dossier, e))
+                })
         };
+        if fait.is_ok() {
+            // Celui d'avant le cluster ne doit plus pouvoir remplacer celui-ci.
+            let _ = supprimer(&avant(&self.dossier));
+        }
         self.rouvrir(place.id, fait).await
     }
 
@@ -672,7 +713,30 @@ impl StateNode {
         if vote.leader_id.node_id != de.id {
             return Err("message au nom d'une autre machine".into());
         }
-        self.confronter(&m, de, &appel).await?;
+        let ancien = LogStore {
+            disk: m.sm.disk.clone(),
+        }
+        .read_vote()
+        .await
+        .map_err(|e| e.to_string())?;
+        if de.role == Role::Temoin {
+            if !signe::actif(&self.read()) {
+                return Err("un témoin ne remplit pas une copie vide".into());
+            }
+            let connu = ancien.map_or(0, |v| v.leader_id.term);
+            if !mandat_tenable(vote.leader_id.term, connu) {
+                return Err("message impossible".into());
+            }
+        }
+        if let Appel::Ajout(a) = &appel
+            && !suivies(a)
+        {
+            return Err("message impossible".into());
+        }
+        // Un maître dépassé contredit forcément la suite : Raft le lui dit.
+        if ancien.is_none_or(|a| *vote >= a) {
+            self.confronter(&m, de, &appel).await?;
+        }
         let raft = &m.raft;
         let r = match appel {
             Appel::Ecrire(_) => return Err("ordre".into()),
@@ -997,6 +1061,15 @@ impl StateNode {
     async fn ecrire_pour(&self, m: &Moteur, de: &Machine, c: Command) -> Result<Reponse, String> {
         match &c {
             Command::AuditHead { seq, hash } => {
+                {
+                    let faites = self.inscriptions.lock();
+                    let mut faites = faites.unwrap_or_else(PoisonError::into_inner);
+                    let avant = faites.get(&de.id);
+                    if avant.is_some_and(|t| t.elapsed() < RYTHME_AUDIT) {
+                        return Err("trop d'inscriptions à la fois".into());
+                    }
+                    faites.insert(de.id, std::time::Instant::now());
+                }
                 let connue = lire_tete(&self.read(), de.id);
                 if connue.is_some_and(|(s, h)| s > *seq || s == *seq && h != *hash) {
                     return Err("journal d'audit plus court ou autre qu'avant".into());
@@ -1133,5 +1206,269 @@ impl StateNode {
     /// Arrêt propre : attend que les tâches Raft aient relâché le fichier d'état.
     pub async fn shutdown(self) {
         let _ = self.arreter().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openraft::entry::RaftEntry;
+    use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
+    use openraft::raft::{AppendEntriesRequest, StreamAppendError};
+    use ruche_lien::ClePublique;
+
+    use super::*;
+
+    fn machine(id: u64, role: Role) -> Machine {
+        Machine {
+            id,
+            nom: format!("m{id}").parse().unwrap(),
+            cle: ClePublique::depuis([id as u8; 32]),
+            role,
+            adresses: vec![],
+        }
+    }
+
+    async fn noeud(d: &tempfile::TempDir) -> StateNode {
+        let o = Options {
+            election: Duration::from_secs(15),
+            ..Options::default()
+        };
+        StateNode::open(&d.path().join("state"), 1, o)
+            .await
+            .unwrap()
+    }
+
+    fn entree(mandat: u64, de: u64, i: u64, c: Option<&str>) -> EntryOf<TypeConfig> {
+        let v = VoteOf::<TypeConfig>::new_committed(mandat, de);
+        let mut e = EntryOf::<TypeConfig>::new_blank(openraft::LogId::new(v.leader_id, i));
+        if let Some(cle) = c {
+            e.payload = EntryPayload::Normal(Command::PutBlob {
+                key: cle.into(),
+                value: vec![1],
+            });
+        }
+        e
+    }
+
+    /// Message d'un maître : tout ce qu'il envoie est confirmé.
+    fn ajout(
+        mandat: u64,
+        de: u64,
+        avant: Option<EntryOf<TypeConfig>>,
+        entrees: Vec<EntryOf<TypeConfig>>,
+    ) -> Vec<u8> {
+        let avant = avant.map(|e| e.log_id);
+        let r = AppendEntriesRequest {
+            vote: VoteOf::<TypeConfig>::new_committed(mandat, de),
+            prev_log_id: avant,
+            leader_commit: entrees.last().map(|e| e.log_id).or(avant),
+            entries: entrees,
+        };
+        enc(&Appel::Ajout(r)).unwrap()
+    }
+
+    async fn applique(n: &StateNode, i: u64) {
+        let raft = n.moteur().unwrap().raft;
+        raft.wait(Some(Duration::from_secs(5)))
+            .applied_index_at_least(Some(i), "essai")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_message_of_the_old_master_erases_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let n = noeud(&d).await;
+        n.copie_neuve(2, false).await.unwrap();
+        let (m1, m3) = (machine(1, Role::Confiance), machine(3, Role::Confiance));
+        let debut = vec![entree(5, 1, 0, None), entree(5, 1, 1, Some("debut"))];
+        n.recevoir(&m1, &ajout(5, 1, None, debut)).await.unwrap();
+        let avant = || Some(entree(5, 1, 1, None));
+        let gardee = vec![entree(6, 3, 2, Some("gardee"))];
+        n.recevoir(&m3, &ajout(6, 3, avant(), gardee))
+            .await
+            .unwrap();
+        applique(&n, 2).await;
+        let perdue = vec![entree(5, 1, 2, Some("perdue"))];
+        let r = n.recevoir(&m1, &ajout(5, 1, avant(), perdue)).await;
+        assert!(!*n.perimee().borrow(), "copie à refaire");
+        let r: Reponse = dec(&r.unwrap()).unwrap();
+        assert!(matches!(
+            r,
+            Reponse::Ajout(Err(StreamAppendError::HigherVote(_)))
+        ));
+        assert!(n.read().blob("gardee").is_some());
+        // Un maître d'aujourd'hui qui contredit la copie a, lui, été rétabli.
+        let autre = vec![entree(7, 1, 2, Some("autre"))];
+        let r = n.recevoir(&m1, &ajout(7, 1, avant(), autre)).await;
+        assert!(r.is_err() && *n.perimee().borrow());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_witness_never_fills_an_empty_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let n = noeud(&d).await;
+        n.copie_neuve(2, false).await.unwrap();
+        let mut r = Registre::nouveau(
+            "pirate".parse().unwrap(),
+            ClePublique::depuis([9; 32]),
+            vec![],
+        );
+        r.ajouter(
+            "m2".parse().unwrap(),
+            ClePublique::depuis([2; 32]),
+            Role::Confiance,
+            vec![],
+        );
+        let mut fausse = entree(1, 3, 1, None);
+        fausse.payload = EntryPayload::Normal(r.fondation());
+        for e in [
+            vec![entree(1, 3, 0, None), fausse],
+            vec![entree(1, 3, 0, None)],
+        ] {
+            let r = n
+                .recevoir(&machine(3, Role::Temoin), &ajout(1, 3, None, e))
+                .await;
+            assert_eq!(r.unwrap_err(), "un témoin ne remplit pas une copie vide");
+        }
+        assert_eq!(n.vue().unwrap().derniere, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn absurd_messages_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let n = noeud(&d).await;
+        let r = Registre::nouveau("m1".parse().unwrap(), ClePublique::depuis([1; 32]), vec![]);
+        n.write(r.fondation()).await.unwrap();
+        n.changer_forme(Forme::Cluster { temoin: false })
+            .await
+            .unwrap();
+        let v = n.vue().unwrap();
+        let heure = maintenant();
+        let t = heure + 10;
+        let fin = Some(entree(t, 3, v.derniere, None));
+        let suite = v.derniere + 1;
+        let temoin = machine(3, Role::Temoin);
+        for (quoi, m) in [
+            ("mandat", ajout(u64::MAX, 3, None, vec![])),
+            (
+                "trou",
+                ajout(t, 3, None, vec![entree(t, 3, 1_000_000, None)]),
+            ),
+            (
+                "trou",
+                ajout(t, 3, fin.clone(), vec![entree(t, 3, suite + 1, None)]),
+            ),
+            (
+                "mandat d'une entrée",
+                ajout(t, 3, fin, vec![entree(u64::MAX, 3, suite, None)]),
+            ),
+        ] {
+            let r = n.recevoir(&temoin, &m).await;
+            assert_eq!(r.unwrap_err(), "message impossible", "{quoi}");
+        }
+        assert_eq!(
+            n.vue().unwrap(),
+            Vue {
+                accord: Some(Duration::ZERO),
+                ..v
+            }
+        );
+    }
+
+    #[derive(Debug)]
+    struct Repond(Vec<u8>);
+    impl Pairs for Repond {
+        fn appeler(
+            &self,
+            _: u64,
+            _: Vec<u8>,
+            _: Duration,
+        ) -> futures::future::BoxFuture<'_, Result<Vec<u8>, String>> {
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn absurd_answers_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let n = noeud(&d).await;
+        let mut r = Registre::nouveau("m1".parse().unwrap(), ClePublique::depuis([1; 32]), vec![]);
+        r.ajouter(
+            "m2".parse().unwrap(),
+            ClePublique::depuis([2; 32]),
+            Role::Temoin,
+            vec![],
+        );
+        n.write(r.fondation()).await.unwrap();
+        let envoi = AppendEntriesRequest {
+            vote: VoteOf::<TypeConfig>::new_committed(5, 1),
+            prev_log_id: Some(entree(5, 1, 3, None).log_id),
+            entries: vec![entree(5, 1, 4, None)],
+            leader_commit: None,
+        };
+        let rendu = async |r| {
+            n.relier(Some(Arc::new(Repond(enc(&Reponse::Ajout(r)).unwrap()))));
+            let mut vers = n.reseau.clone().new_client(2, &BasicNode::default()).await;
+            let o = RPCOption::new(Duration::from_secs(1));
+            vers.append_entries(envoi.clone(), o).await
+        };
+        let id = |i| entree(5, 1, i, None).log_id;
+        let vote = |t| StreamAppendError::HigherVote(VoteOf::<TypeConfig>::new(t, 2));
+        assert!(rendu(Ok(Some(id(4)))).await.is_ok());
+        assert!(rendu(Err(vote(6))).await.is_ok());
+        assert!(rendu(Err(StreamAppendError::Conflict(id(3)))).await.is_ok());
+        assert!(rendu(Ok(Some(id(5)))).await.is_err());
+        assert!(rendu(Err(vote(u64::MAX))).await.is_err());
+        assert!(
+            rendu(Err(StreamAppendError::Conflict(id(9))))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rescued_state_is_the_only_one_left() {
+        let d = tempfile::tempdir().unwrap();
+        let n = noeud(&d).await;
+        n.copie_neuve(2, false).await.unwrap();
+        let m1 = machine(1, Role::Confiance);
+        let debut = vec![entree(5, 1, 0, None), entree(5, 1, 1, Some("cluster"))];
+        n.recevoir(&m1, &ajout(5, 1, None, debut)).await.unwrap();
+        applique(&n, 1).await;
+        let r = Registre::nouveau("m2".parse().unwrap(), ClePublique::depuis([2; 32]), vec![]);
+        n.repartir(&r, vec![]).await.unwrap();
+        assert!(!n.revenir_seule().await.unwrap());
+        assert!(n.read().blob("cluster").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lone_voter_waits_for_its_journal() {
+        let d = tempfile::tempdir().unwrap();
+        let n = noeud(&d).await;
+        n.write(Command::Controle { numero: 1 }).await.unwrap();
+        n.changer_forme(Forme::Cluster { temoin: false })
+            .await
+            .unwrap();
+        n.shutdown().await;
+        let n = noeud(&d).await;
+        assert_eq!(n.vue().unwrap().chef, Some(1));
+        assert!(n.seul_votant().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_witness_cannot_flood_the_audit_heads() {
+        let d = tempfile::tempdir().unwrap();
+        let n = noeud(&d).await;
+        n.changer_forme(Forme::Cluster { temoin: false })
+            .await
+            .unwrap();
+        let temoin = machine(3, Role::Temoin);
+        let tete = |seq| enc(&Appel::Ecrire(Command::AuditHead { seq, hash: [0; 32] })).unwrap();
+        n.recevoir(&temoin, &tete(1)).await.unwrap();
+        let e = n.recevoir(&temoin, &tete(2)).await.unwrap_err();
+        assert_eq!(e, "trop d'inscriptions à la fois");
+        tokio::time::sleep(RYTHME_AUDIT).await;
+        n.recevoir(&temoin, &tete(2)).await.unwrap();
     }
 }

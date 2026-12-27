@@ -93,6 +93,9 @@ pub struct Bilan {
     pub retirees: Vec<String>,
     /// Absentes de la liste, mais gardées.
     pub en_trop: Vec<String>,
+    /// Services laissés à l'arrêt : leurs données sont restées sur la machine
+    /// retirée ou remplacée.
+    pub arretes: Vec<String>,
 }
 
 /// Demande d'arrivée acceptée ici.
@@ -109,12 +112,14 @@ pub struct Arrivee {
 }
 
 /// Machine retirée du cluster.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Exclusion {
     /// C'est celle qui répond : elle est seule à nouveau.
     pub ici: bool,
     /// L'autre bout l'a su aussitôt.
     pub prevenue: bool,
+    /// Services laissés à l'arrêt : leurs données sont restées sur elle.
+    pub arretes: Vec<String>,
 }
 
 /// Cette machine n'a pas de maître : ses services continuent, le reste attend.

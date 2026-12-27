@@ -109,7 +109,7 @@ redonnez ensuite sa nouvelle carte au maître : `ruche node add <nom> <carte>`.
 ## Retirer une machine
 
 ```sh
-sudo ruche node evict pc     # sur dsm01
+sudo ruche node evict pc     # sur le maître du moment
 ```
 
 Sa clé n'ouvre plus rien, aussitôt. Ses services et ses données restent sur elle. Si elle était
@@ -151,6 +151,20 @@ dsm01$ ruche status
 ```
 
 « Sauvegarde » ne veut pas dire copie de vos données : un volume n'est que sur sa machine.
+
+### dsm01 est perdue pour de bon
+
+pc est alors le maître. Sur pc :
+
+```sh
+sudo ruche node evict dsm01
+```
+
+pc reprend les services, sauf ceux qui ont un volume : ils restent **à l'arrêt**, car leurs données
+sont sur dsm01. Rétablissez-les, puis `ruche start`. Si dsm01 a été réinstallée, inscrivez-la avec
+`ruche node add dsm01 <carte> --remplacer` : l'effet est le même. Ruche refuse les deux (`R1511`)
+tant que dsm01 répond. Ne le faites pas pour une simple coupure de réseau : dsm01 fait encore tourner
+ses services de son côté.
 
 ### Les autres machines sont perdues pour de bon
 

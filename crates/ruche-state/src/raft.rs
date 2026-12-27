@@ -431,6 +431,7 @@ impl StateMachine {
                 meta,
                 data: enc(&contenu.snapshot())?,
             };
+            let mandat = dernier.map_or(0, |l| l.leader_id.term);
             log.retain(|_, _| false).map_err(io_err)?;
             let mut t = tx.open_table(META).map_err(io_err)?;
             for (cle, v) in [
@@ -438,6 +439,8 @@ impl StateMachine {
                 ("last_purged", enc(&dernier.ok_or_else(vide)?)?),
                 ("committed", enc(&dernier)?),
                 (META_NIVEAU, enc(&contenu.niveau())?),
+                // Celui du cluster perdu a pu être poussé au plus haut.
+                ("vote", enc(&VoteOf::<TypeConfig>::new(mandat, id))?),
             ] {
                 t.insert(cle, v.as_slice()).map_err(io_err)?;
             }
