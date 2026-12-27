@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use ruche_cli::UninstallArgs;
 
+use crate::entree::COMPTE;
+
 use super::disk::{self, Place};
-use super::{DATA, ask, need_root, run, unit};
+use super::{DATA, ENTREE, ask, need_root, run, unit};
 
 const CGROUPS: [&str; 2] = ["/sys/fs/cgroup/ruche", "/sys/fs/cgroup/ruche-debug"];
 
@@ -110,6 +112,9 @@ pub fn uninstall(a: &UninstallArgs) -> Result<(), String> {
     if units.join("ruche.service").exists() {
         run("systemctl", &["disable", "--now", "ruche.service"])?;
     }
+    if units.join(ENTREE).exists() {
+        run("systemctl", &["disable", "--now", ENTREE])?;
+    }
     for cg in CGROUPS {
         stop_containers(Path::new(cg))?;
     }
@@ -140,6 +145,7 @@ pub fn uninstall(a: &UninstallArgs) -> Result<(), String> {
     gone(std::fs::remove_dir_all(&extra), &extra)?;
     for f in [
         units.join("ruche.service"),
+        units.join(ENTREE),
         units.join(unit::MOUNT),
         "/etc/bash_completion.d/ruche".into(),
         unit::BIN.into(),
@@ -147,6 +153,9 @@ pub fn uninstall(a: &UninstallArgs) -> Result<(), String> {
         gone(std::fs::remove_file(&f), &f)?;
     }
     run("systemctl", &["daemon-reload"])?;
+    if nix::unistd::User::from_name(COMPTE).is_ok_and(|u| u.is_some()) {
+        run("userdel", &[COMPTE])?;
+    }
     println!("✓ binaire et unités systemd retirés");
 
     let at = match place {

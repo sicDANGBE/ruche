@@ -35,10 +35,13 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   `systemctl stop ruche`. La clé maître reste en mémoire, jamais sur le disque. Il faut
   Linux 6.5 ou plus récent ; sinon rien ne change, et `ruche status` le dit.
 - `ruche install` met à jour sans demander de parts, si Ruche est déverrouillé.
+- **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
+  visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
+  arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
+  [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
 - **Mettre à jour Ruche ne refuse plus de visites** : ses ports restent ouverts, et les visiteurs
   qui arrivent pendant la relance attendent un instant. Les réponses en cours ont une seconde pour
-  finir ; un téléchargement plus long est coupé. Après un plantage, seules les visites en cours
-  sont perdues. Cela vaut à partir de la mise à jour suivante.
+  finir ; un téléchargement plus long est coupé. Cela vaut à partir de la mise à jour suivante.
 - `ruche status` dit si Ruche a planté, et l'audit garde chaque reprise.
 - **Un vrai cluster** : chaque machine reliée tient une copie des réglages. Si le maître est perdu,
   la suivante prend la suite, puis le maître choisi reprend son rôle à son retour. Il faut trois
@@ -63,6 +66,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Changé
 
+- `systemctl stop ruche` ne coupe plus les sites. Pour les couper aussi :
+  `systemctl stop ruche ruche-entree`.
 - Le playbook Ansible n'est plus proposé pour installer ni mettre à jour Ruche. `relier.yml`
   reste, pour relier des machines.
 - `ruche install --rester-verrouille` arrête Ruche avant de le relancer, pour qu'il

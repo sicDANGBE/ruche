@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use ruche_reprise::Reserve;
 use rustix::process::{DumpableBehavior, Resource, getrlimit, set_dumpable_behavior, setrlimit};
@@ -51,6 +51,9 @@ pub fn ouvrir_socket(chemin: &Path, uid: u32) -> Result<UnixListener, String> {
     ouvrir().map_err(|e: std::io::Error| format!("{} : {e}", chemin.display()))
 }
 
+/// Attente avant de confier de nouveau une vue que systemd n'a pas prise.
+const REPRISE: Duration = Duration::from_secs(5);
+
 /// Dernière vue gardée par systemd, et les noms à oublier ensuite.
 fn retrouver(reserve: &Reserve) -> (Option<Vue>, Vec<String>) {
     let mut gardees = reserve.confies(VUE);
@@ -68,8 +71,18 @@ async fn garder(
     if !reserve.possible() {
         return;
     }
-    let mut dit = false;
-    while vues.changed().await.is_ok() {
+    let mut echecs = 0;
+    loop {
+        // Après un échec, la même vue est confiée de nouveau : sans changement,
+        // systemd garderait sinon une vue périmée.
+        let suite = vues.changed();
+        let suite = match echecs {
+            0 => Ok(suite.await),
+            _ => tokio::time::timeout(REPRISE, suite).await,
+        };
+        if matches!(suite, Ok(Err(_))) {
+            return;
+        }
         let Some(v) = vues.borrow_and_update().clone() else {
             continue;
         };
@@ -80,10 +93,15 @@ async fn garder(
             vieilles.iter().try_for_each(|a| r.retirer(a))
         };
         match tokio::task::spawn_blocking(confier).await {
-            Ok(Ok(())) => anciennes = vec![nom],
+            Ok(Ok(())) => {
+                anciennes = vec![nom];
+                echecs = 0;
+            }
             Ok(Err(e)) => {
                 anciennes.push(nom);
-                if !std::mem::replace(&mut dit, true) {
+                echecs += 1;
+                // Un seul échec : systemd était occupé.
+                if echecs == 3 {
                     ruche_journal::warn!(
                         "réglages non gardés par systemd : si l'entrée plante pendant que `ruche` \
                          est arrêté, les sites attendront son retour ({e})"

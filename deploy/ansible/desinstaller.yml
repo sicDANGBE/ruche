@@ -9,9 +9,10 @@
   tasks:
     - name: Arrêter Ruche
       ansible.builtin.systemd_service:
-        name: ruche
+        name: "{{ item }}"
         state: stopped
         enabled: false
+      loop: [ruche, ruche-entree]
       register: ruche_arret
       failed_when: ruche_arret is failed and 'Could not find' not in ruche_arret.msg
 
@@ -60,9 +61,15 @@
       loop:
         - /etc/systemd/system/ruche.service.d
         - /etc/systemd/system/ruche.service
+        - /etc/systemd/system/ruche-entree.service
         - /etc/systemd/system/var-lib-ruche.mount
         - /usr/local/bin/ruche
         - /etc/bash_completion.d/ruche
+
+    - name: Retirer le compte de l'entrée
+      ansible.builtin.user:
+        name: ruche-entree
+        state: absent
 
     - name: Recharger systemd
       ansible.builtin.systemd_service:

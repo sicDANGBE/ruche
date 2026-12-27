@@ -102,6 +102,7 @@ fn host_reaches_containers_only_from_the_daemon_account() {
         text(&s, Chain::Output),
         [
             "oifname \"rb-*\" ct state established,related accept",
+            "oifname \"rb-*\" meta skuid 0 accept",
             "oifname \"rb-*\" meta skuid 990 accept",
             "oifname \"rb-*\" drop",
         ]
