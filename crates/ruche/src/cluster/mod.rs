@@ -1,6 +1,6 @@
 //! Cette machine dans le cluster : registre, inscriptions, lien.
 
-mod carte;
+pub mod carte;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};

@@ -16,7 +16,7 @@ const EN_TOUT: usize = 4096;
 
 /// Attend la prochaine connexion. Une erreur (plus de descripteur libre, par
 /// exemple) passe : l'entrée attend un peu et reprend.
-pub(crate) async fn accepter(l: &TcpListener) -> (TcpStream, SocketAddr) {
+pub async fn accepter(l: &TcpListener) -> (TcpStream, SocketAddr) {
     let mut dit = false;
     loop {
         match l.accept().await {
@@ -33,11 +33,11 @@ pub(crate) async fn accepter(l: &TcpListener) -> (TcpStream, SocketAddr) {
 
 /// Compte des poignées de main en cours.
 #[derive(Debug, Default)]
-pub(crate) struct Attentes(Mutex<HashMap<IpAddr, usize>>);
+pub struct Attentes(Mutex<HashMap<IpAddr, usize>>);
 
 /// Une poignée de main en cours ; rend sa place en partant.
 #[derive(Debug)]
-pub(crate) struct Place(Arc<Attentes>, IpAddr);
+pub struct Place(Arc<Attentes>, IpAddr);
 
 /// Un visiteur IPv6 dispose d'un /64 entier : il compte pour une adresse.
 fn groupe(ip: IpAddr) -> IpAddr {
@@ -49,7 +49,7 @@ fn groupe(ip: IpAddr) -> IpAddr {
 
 impl Attentes {
     /// Place pour `ip`, ou `None` s'il y en a déjà trop.
-    pub(crate) fn entrer(self: &Arc<Self>, ip: IpAddr) -> Option<Place> {
+    pub fn entrer(self: &Arc<Self>, ip: IpAddr) -> Option<Place> {
         let ip = groupe(ip);
         let mut m = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if m.values().sum::<usize>() >= EN_TOUT {

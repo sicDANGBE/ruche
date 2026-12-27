@@ -4,6 +4,7 @@
 mod aide;
 mod complete;
 mod debug;
+mod ecoute;
 mod image;
 mod install;
 mod journal;
@@ -16,6 +17,7 @@ mod rendu;
 mod secret;
 mod status;
 
+pub use ecoute::{EcouteAdmin, PORT_ADMIN, privee};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -120,6 +122,11 @@ pub enum Commande {
         /// Autorités supplémentaires (PEM) pour joindre l'annuaire ACME (serveur de test).
         #[arg(long)]
         acme_racine: Option<PathBuf>,
+        /// Administration à distance : port, ouvert sur les adresses privées
+        /// de la machine dès qu'une personne a une clé ; `adresse:port` pour
+        /// une seule adresse ; `non` pour ne jamais l'ouvrir.
+        #[arg(long, value_name = "PORT", default_value = "30000")]
+        admin: EcouteAdmin,
     },
     /// Déverrouille Ruche avec 2 parts sur 3 (saisie masquée, ou tube).
     Unlock,

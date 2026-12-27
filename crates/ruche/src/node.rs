@@ -75,7 +75,7 @@ impl Fencer for StateFencer {
 }
 
 /// Pare-feu de base et réservation de la plage de ports du cluster.
-fn firewall(bridges: &[String], reserve: Option<u16>) -> Result<(), String> {
+fn firewall(bridges: &[String], reserve: [Option<u16>; 2]) -> Result<(), String> {
     let range = PortRange::default();
     nft::apply(&FirewallSpec {
         bridge_prefix: BRIDGE_PREFIX.into(),
@@ -83,7 +83,7 @@ fn firewall(bridges: &[String], reserve: Option<u16>) -> Result<(), String> {
         bridge_tcp_ports: vec![EGRESS_PORT],
         daemon_uid: rustix::process::geteuid().as_raw(),
         range: (range.start, range.end()),
-        open_ports: reserve.into_iter().collect(),
+        open_ports: reserve.into_iter().flatten().collect(),
     })
     .map_err(|e| format!("error[{}]: pare-feu : {e}", e.code()))
 }
@@ -265,7 +265,7 @@ pub async fn start(
     keyring: Arc<Keyring>,
     images: NodeImages,
     noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
-    port: watch::Receiver<Option<u16>>,
+    ports: [watch::Receiver<Option<u16>>; 2],
 ) -> Result<Node, String> {
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
@@ -275,7 +275,8 @@ pub async fn start(
         keyring.clone(),
     )?;
     let mut bridges = driver.bridges().await;
-    let mut reserve = *port.borrow();
+    let ouverts = move || ports.each_ref().map(|p| *p.borrow());
+    let mut reserve = ouverts();
     firewall(&bridges, reserve)?;
     reserve_ports();
     let purged = driver.purger_specs();
@@ -328,7 +329,7 @@ pub async fn start(
             rec.set_stopped(&stopped(&state, &specs));
             rec.tick(&specs, start.elapsed()).await;
             let now = driver.bridges().await;
-            let voulu = *port.borrow();
+            let voulu = ouverts();
             if now != bridges || voulu != reserve {
                 match firewall(&now, voulu) {
                     Ok(()) => {

@@ -14,15 +14,20 @@ pub fn devinees(store: &Store, locales: &[std::net::Ipv4Addr], port: u16) -> Vec
         .collect()
 }
 
-/// Adresses IPv4 des cartes réseau, sans celles des conteneurs.
-pub fn cartes() -> Vec<std::net::Ipv4Addr> {
+/// Vrai pour une carte réseau de conteneurs ou de machines virtuelles.
+pub fn pont(carte: &str) -> bool {
     const PONTS: [&str; 9] = [
         "rb-", "rv-", "docker", "br-", "veth", "virbr", "cni", "flannel", "lxc",
     ];
+    PONTS.iter().any(|p| carte.starts_with(p))
+}
+
+/// Adresses IPv4 des cartes réseau, sans celles des conteneurs.
+pub fn cartes() -> Vec<std::net::Ipv4Addr> {
     let mut out: Vec<std::net::Ipv4Addr> = nix::ifaddrs::getifaddrs()
         .into_iter()
         .flatten()
-        .filter(|i| !PONTS.iter().any(|p| i.interface_name.starts_with(p)))
+        .filter(|i| !pont(&i.interface_name))
         .filter_map(|i| Some(i.address?.as_sockaddr_in()?.ip()))
         .filter(|a| !a.is_loopback() && !a.is_link_local() && !a.is_unspecified())
         .collect();

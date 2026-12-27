@@ -32,7 +32,7 @@ ruche-cli.workspace = true
 
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 nix = { workspace = true, features = ["process", "user", "hostname", "net"] }
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["process", "net"] }
 futures.workspace = true
 zeroize.workspace = true
 serde_json.workspace = true
