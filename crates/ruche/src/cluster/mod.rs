@@ -1,5 +1,6 @@
 //! Cette machine dans le cluster : registre, inscriptions, lien.
 
+mod audit;
 mod carte;
 mod etats;
 mod exploiter;
@@ -18,9 +19,9 @@ use std::time::{Duration, SystemTime};
 use futures::future::BoxFuture;
 use ruche_api::{
     Arrivee, Bilan, CaaVu, CarteVue, EtatRecu, Exclusion, Exposition, Inscriptions, Journal,
-    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Trail,
+    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Trail, Verifie,
 };
-use ruche_audit::{AuditEntry, Outcome};
+use ruche_audit::{AuditEntry, AuditError, Outcome};
 use ruche_config::{Kind, Object, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_lien::{
@@ -59,6 +60,8 @@ const VISITE: u8 = 8;
 const RELANCE: u8 = 9;
 /// Flux : journal d'un service de l'autre machine.
 const JOURNAL: u8 = 10;
+/// Flux : journal d'audit de l'autre machine, précédé de sa taille.
+const AUDIT: u8 = 11;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -2220,6 +2223,8 @@ impl Service for Portier {
                 c.visiteur(&de, tete, flux).await;
             } else if let Some((&JOURNAL, demande)) = ouverture.split_first() {
                 c.journal_ici(&de, demande, flux).await;
+            } else if ouverture == [AUDIT] {
+                c.audit_ici(&de, flux).await;
             }
         })
     }
@@ -2281,6 +2286,12 @@ impl Noeuds for Cluster {
         requete: &'a str,
     ) -> BoxFuture<'a, Result<Journal, NoeudError>> {
         Box::pin(self.journal_la_bas(machine, ns, name, requete))
+    }
+    fn auditer<'a>(
+        &'a self,
+        machine: &'a str,
+    ) -> BoxFuture<'a, Result<Result<Verifie, AuditError>, NoeudError>> {
+        Box::pin(self.auditer_la_bas(machine))
     }
     fn caa(&self) -> BTreeMap<String, CaaVu> {
         self.caa_connus()

@@ -20,7 +20,7 @@ mod server;
 mod services;
 mod session;
 
-pub use audit::{FileTrail, Kept, Trail, TrailError, scope};
+pub use audit::{FileTrail, Kept, Trail, TrailError, Verifie, scope};
 pub use client::{ApiClient, ClientError, SessionStream};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use images::{Admitted, Harden, Hardened, Images, NoImages};

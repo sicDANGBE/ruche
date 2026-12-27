@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
-use ruche_audit::Outcome;
+use ruche_audit::{AuditError, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::Kind;
 use ruche_core::{Name, NamespacePath};
@@ -15,6 +15,7 @@ use ruche_state::{Command, StateError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::audit::Verifie;
 use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json, shares};
 use crate::services::{Journal, ServiceView};
 
@@ -299,6 +300,11 @@ pub trait Noeuds: Send + Sync {
         name: &'a Name,
         requete: &'a str,
     ) -> BoxFuture<'a, Result<Journal, NoeudError>>;
+    /// Vérifie ici le journal d'audit d'une autre machine.
+    fn auditer<'a>(
+        &'a self,
+        machine: &'a str,
+    ) -> BoxFuture<'a, Result<Result<Verifie, AuditError>, NoeudError>>;
     /// Sites mal protégés par le DNS, sur les machines dont l'état est connu.
     fn caa(&self) -> BTreeMap<String, CaaVu>;
     /// Mode sauvegarde ; `None` : tout va bien, ou cette machine est seule.
@@ -373,6 +379,12 @@ impl Noeuds for SansNoeuds {
         _: &'a Name,
         _: &'a str,
     ) -> BoxFuture<'a, Result<Journal, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn auditer<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Result<Verifie, AuditError>, NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
     fn caa(&self) -> BTreeMap<String, CaaVu> {

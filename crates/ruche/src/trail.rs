@@ -148,6 +148,10 @@ impl Trail for CopiedTrail {
         }
     }
 
+    fn fichier(&self) -> Option<(std::path::PathBuf, u64)> {
+        self.file.fichier()
+    }
+
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError> {
         self.file.visit(f)
     }

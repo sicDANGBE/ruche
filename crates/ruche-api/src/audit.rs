@@ -104,6 +104,10 @@ pub trait Trail: Send + Sync {
     fn kept(&self, _ns: &NamespacePath) -> Kept {
         Kept::Locale
     }
+    /// Fichier du journal, et octets déjà confirmés.
+    fn fichier(&self) -> Option<(PathBuf, u64)> {
+        None
+    }
     /// Vérifie le journal jusqu'au dernier point de contrôle et au-delà, en
     /// passant chaque entrée à `f`.
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError>;
@@ -286,6 +290,11 @@ impl Trail for FileTrail {
         Box::pin(async { Ok(self.write(e, true).await?.0) })
     }
 
+    fn fichier(&self) -> Option<(PathBuf, u64)> {
+        let (len, _) = *self.end.lock().unwrap_or_else(|e| e.into_inner());
+        Some((self.path.clone(), len))
+    }
+
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError> {
         // La dernière entrée écrite par ce démon doit y être : plus strict que
         // le point de contrôle de l'état, vérifié à l'ouverture.
@@ -341,12 +350,7 @@ async fn scan<T: Send + 'static>(
     .await;
     match r {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(coded(
-            StatusCode::CONFLICT,
-            "R1202",
-            e.to_string(),
-            Some("gardez une copie du dossier de données avant toute autre action"),
-        )),
+        Ok(Err(e)) => Err(altere(&e, "du dossier de données")),
         Err(e) => Err(error(
             StatusCode::INTERNAL_SERVER_ERROR,
             e.to_string(),
@@ -355,10 +359,64 @@ async fn scan<T: Send + 'static>(
     }
 }
 
-/// `GET /v1/audit/verify`
-pub(crate) async fn verify(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+fn altere(e: &AuditError, quoi: &str) -> Response<Body> {
+    let aide = format!("gardez une copie {quoi} avant toute autre action");
+    coded(StatusCode::CONFLICT, "R1202", e.to_string(), Some(&aide))
+}
+
+/// Vérification du journal d'une autre machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Verifie {
+    /// Entrées.
+    pub entrees: u64,
+    /// Fois où un journal altéré a été mis de côté.
+    pub ruptures: u64,
+    /// Dernière entrée dont le cluster garde l'empreinte ; elle y est bien.
+    pub garantie: Option<u64>,
+}
+
+impl Verifie {
+    /// Lit et vérifie dans `r` le journal de `nom`, dont le cluster connaît `tete`.
+    pub fn lire(
+        r: &mut dyn std::io::BufRead,
+        nom: &str,
+        tete: Option<Checkpoint>,
+    ) -> Result<Verifie, AuditError> {
+        let mut ruptures = 0;
+        let nom = PathBuf::from(format!("de {nom}"));
+        let vu = ruche_audit::visit_from(r, &nom, tete, &mut |e| {
+            ruptures += u64::from(e.action == BROKEN);
+        })?;
+        Ok(Verifie {
+            entrees: vu.entries,
+            ruptures,
+            garantie: tete.map(|t| t.seq),
+        })
+    }
+}
+
+/// `GET /v1/audit/verify[?noeud=<nom>]`
+pub(crate) async fn verify(ctx: &ApiContext, id: &Identity, query: &str) -> Response<Body> {
     if id.roles.iter().all(|b| !is_admin(id, &b.scope)) {
         return forbidden(id);
+    }
+    let nom = match query.split_once('=') {
+        None if query.is_empty() => None,
+        Some(("noeud", nom)) if !nom.contains('&') => Some(nom),
+        _ => {
+            let msg = "seul le filtre `noeud=<machine>` est admis";
+            return error(StatusCode::BAD_REQUEST, msg, None);
+        }
+    };
+    if let Some(nom) = nom.filter(|n| ctx.noeuds.lister().iter().all(|m| !m.ici || m.nom != *n)) {
+        return match ctx.noeuds.auditer(nom).await {
+            Ok(Ok(v)) => json_body(
+                StatusCode::OK,
+                json!({ "entrees": v.entrees, "ruptures": v.ruptures, "garantie": v.garantie }),
+            ),
+            Ok(Err(e)) => altere(&e, &format!("du dossier de données de {nom}")),
+            Err(e) => crate::noeud::refus(&e),
+        };
     }
     let r = scan(ctx, 0u64, |n, e| *n += u64::from(e.action == BROKEN)).await;
     match r {

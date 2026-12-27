@@ -1015,6 +1015,11 @@ impl StateNode {
         })
     }
 
+    /// Celle du journal d'une autre machine du cluster.
+    pub fn tete_audit_de(&self, id: u64) -> Option<(u64, [u8; 32])> {
+        lire_tete(&self.read(), id)
+    }
+
     /// Inscrit la dernière entrée du journal d'audit de cette machine. Un
     /// témoin ne donne pas d'ordre : le maître l'inscrit pour lui.
     pub async fn inscrire_audit(&self, seq: u64, hash: [u8; 32]) -> Result<(), StateError> {

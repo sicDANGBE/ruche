@@ -533,7 +533,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::DELETE, ["rejoindre"]) => crate::noeud::cancel(ctx, id).await,
         (Method::POST, ["rejoindre"]) => crate::noeud::join(ctx, id, req).await,
         (Method::GET, ["audit"]) => crate::audit::list(ctx, id, &query).await,
-        (Method::GET, ["audit", "verify"]) => crate::audit::verify(ctx, id).await,
+        (Method::GET, ["audit", "verify"]) => crate::audit::verify(ctx, id, &query).await,
         (Method::POST, ["mfa", "enrolement"]) => crate::mfa::own(ctx, id, req, false).await,
         (Method::POST, ["mfa", "confirmation"]) => crate::mfa::own(ctx, id, req, true).await,
         (Method::POST, ["mfa", p, "invitation"]) => crate::mfa::admin(ctx, id, p, true).await,

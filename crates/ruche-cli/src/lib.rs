@@ -502,6 +502,9 @@ pub enum AuditAction {
         /// Vérifie ce fichier sans le démon : une fin effacée n'est alors pas vue.
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Vérifie le journal d'une autre machine du cluster, d'ici.
+        #[arg(long, conflicts_with = "file", add = Noms::new(complete::nodes))]
+        node: Option<ruche_core::Name>,
     },
     /// Affiche les dernières entrées de vos namespaces.
     List {
@@ -834,11 +837,11 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         Commande::Image { action } => image::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
         Commande::Audit {
-            action: AuditAction::Verify { file: Some(f) },
+            action: AuditAction::Verify { file: Some(f), .. },
         } => audit_verify_file(f),
         Commande::Audit {
-            action: AuditAction::Verify { file: None },
-        } => audit_verify(&api).await,
+            action: AuditAction::Verify { file: None, node },
+        } => audit_verify(&api, node.as_ref()).await,
         Commande::Audit {
             action:
                 AuditAction::List {
@@ -1038,12 +1041,27 @@ async fn audit_list(api: &ApiClient, filters: &[(&str, &Option<String>)]) -> Exi
     }
 }
 
-async fn audit_verify(api: &ApiClient) -> ExitCode {
-    match api.request("GET", "/v1/audit/verify", None, &[]).await {
+async fn audit_verify(api: &ApiClient, node: Option<&ruche_core::Name>) -> ExitCode {
+    let (chemin, de) = match node {
+        Some(n) => (format!("/v1/audit/verify?noeud={n}"), format!(" de {n}")),
+        None => ("/v1/audit/verify".to_owned(), String::new()),
+    };
+    match api.request("GET", &chemin, None, &[]).await {
         Ok((200, body)) => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let n = v["entrees"].as_u64().unwrap_or(0);
-            println!("✓ journal d'audit intact : {}", entries(n));
+            println!("✓ journal d'audit{de} intact : {}", entries(n));
+            if let (Some(g), Some(m)) = (v.get("garantie"), node) {
+                match g.as_u64() {
+                    Some(g) if g < n => println!(
+                        "  le cluster en répond jusqu'à la n° {g} ; pour la suite, {m} est seule à la connaître"
+                    ),
+                    Some(_) => {}
+                    None => println!(
+                        "⚠ le cluster ne connaît encore aucune entrée de {m} : une fin effacée ne se verrait pas"
+                    ),
+                }
+            }
             if v["ruptures"].as_u64().unwrap_or(0) > 0 {
                 println!(
                     "⚠ un journal précédent était altéré : voir `ruche audit list --action audit-rompu`"
@@ -1051,7 +1069,7 @@ async fn audit_verify(api: &ApiClient) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Ok((_, body)) => fail(error_text(&body)),
+        Ok((_, body)) => mfa::refused(&serde_json::from_slice(&body).unwrap_or(Value::Null)),
         Err(e) => fail(e),
     }
 }
