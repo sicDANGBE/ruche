@@ -19,6 +19,7 @@ mod node;
 mod operate;
 mod people;
 mod routes;
+mod sante;
 mod trail;
 
 use ruche_cli::Commande;
@@ -84,6 +85,7 @@ fn main() -> ExitCode {
         Some("__exec") => return ruche_runtime::exec_main(&args[2..]),
         Some("__userns") => return ruche_runtime::rootfs::userns_main(),
         Some("__garde") => return ruche_runtime::garde_main(&args[2..]),
+        Some("__sante") => return sante::machine::sonde_main(&args[2..]),
         Some("__probe") => return ruche_runtime::probe::probe_main(&args[2..]),
         _ => {}
     }
