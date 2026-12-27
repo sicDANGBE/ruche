@@ -188,6 +188,7 @@ def main():
 
     print("== refus : rien n'est modifié")
     r = sh(ligne, 1)
+    assert "R0012" not in r, r + sh("ss -tanp; iptables -t nat -S; nft list ruleset", None)
     assert "R0004" in r and not os.path.exists(BIN) and not os.path.exists(IMG), r
     r = sh(f"{ligne} --verifier --allow-unencrypted-disk")
     assert "Rien n'a été modifié" in r and not os.path.exists(BIN), r
