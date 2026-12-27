@@ -26,6 +26,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
+  `ruche update --verifier` dit s'il y en a une. Cette version-ci s'installe encore avec la
+  commande d'installation ; les suivantes se prendront avec `ruche update`.
+  [Guide](docs/guide-installation.md#mettre-à-jour).
 - **Ruche survit à ses plantages** : il se relance seul et revient déverrouillé, donc les
   sites aussi. `ruche unlock` ne sert plus qu'après un redémarrage de la machine ou un
   `systemctl stop ruche`. La clé maître reste en mémoire, jamais sur le disque. Il faut
@@ -59,6 +63,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Changé
 
+- Le playbook Ansible n'est plus proposé pour installer ni mettre à jour Ruche. `relier.yml`
+  reste, pour relier des machines.
 - `ruche install --rester-verrouille` arrête Ruche avant de le relancer, pour qu'il
   oublie la clé.
 - L'hibernation (mise en veille sur le disque) est refusée par Linux tant que Ruche est

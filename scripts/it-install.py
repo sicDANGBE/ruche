@@ -33,6 +33,8 @@ BIN = "/usr/local/bin/ruche"
 IMG = "/var/lib/ruche.img"
 CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
 PORT, REGISTRE = 8099, 8098
+# La version que `ruche update` trouve, et ses fichiers.
+DERNIERE, SUIVANTE = "v99.0.0", "/root/ruche-suivante"
 # Des runners de GitHub tiennent déjà 127.0.0.2:443 : écouter partout y est impossible.
 HTTPS = "--https 127.0.0.1:443"
 UNE_LIGNE = (
@@ -91,10 +93,19 @@ def attendre(quoi, f, delai=120):
 
 def servir(dossier):
     class Depot(http.server.SimpleHTTPRequestHandler):
-        """`latest/download/<fichier>`, comme GitHub."""
+        """`latest/download/<fichier>` et `download/<version>/<fichier>`, comme GitHub."""
+
+        def do_GET(self):
+            if self.path != "/latest":
+                return super().do_GET()
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{PORT}/tag/{DERNIERE}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def translate_path(self, path):
-            return os.path.join(dossier, os.path.basename(path))
+            d = SUIVANTE if path.startswith(f"/download/{DERNIERE}/") else dossier
+            return os.path.join(d, os.path.basename(path))
 
         def log_message(self, *a):
             pass
@@ -215,6 +226,21 @@ def taille_imposee():
 def pid():
     """Le processus du service : le même tant que le conteneur n'est pas relancé."""
     return sh("pgrep -fx '/bin/busybox sleep 100000'").split()
+
+
+def publier(abime=False):
+    """Une version suivante : ce programme, un octet en plus, qui se dit en 99.0.0."""
+    os.makedirs(SUIVANTE, exist_ok=True)
+    vrai, nom = f"{SUIVANTE}/vrai", f"ruche-{platform.machine()}"
+    with open(BIN, "rb") as f, open(vrai, "wb") as g:
+        g.write(f.read() + b"\0")
+    os.chmod(vrai, 0o755)
+    script = f'#!/bin/sh\n[ "$1" = --version ] && echo "ruche {DERNIERE[1:]}" && exit\nexec {vrai} "$@"\n'
+    with open(f"{SUIVANTE}/{nom}", "w", encoding="utf-8") as f:
+        f.write(script)
+    sh(f"cd {SUIVANTE} && sha256sum {nom} > SHA256SUMS")
+    if abime:
+        sh(f"echo >> {SUIVANTE}/{nom}")
 
 
 def ouvert(voulu=True):
@@ -396,6 +422,20 @@ def main():
     conf = open(CONF, encoding="utf-8").read()
     assert "8880" in conf and "--miroir essai.local" in conf, conf
     assert not verrouille() and pid() == avant
+
+    print("== ruche update")
+    url = f"RUCHE_URL=http://127.0.0.1:{PORT}"
+    empreinte = sh(f"sha256sum {BIN}")
+    publier(abime=True)
+    assert "Rien n'a été modifié" in sh(f"{url} ruche update --verifier")
+    assert "empreinte" in sh(f"{url} ruche update", 1)
+    assert "ne revient pas en arrière" in sh(f"{url} ruche update 0.0.1", 1)
+    assert sh(f"sha256sum {BIN}") == empreinte and pid() == avant
+    publier()
+    assert "déverrouillé" in sh(f"{url} ruche update", 0, "")
+    assert sh(f"sha256sum {BIN}") != empreinte and not verrouille() and pid() == avant
+    assert not os.path.exists("/usr/local/bin/.ruche-update")
+    assert open(CONF, encoding="utf-8").read() == conf
 
     print("== agrandir sans redémarrer")
     depuis = sh("systemctl show -p ActiveEnterTimestamp ruche")
