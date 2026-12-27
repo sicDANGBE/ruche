@@ -21,8 +21,29 @@ pub struct Nouveaute {
 }
 
 /// Chemin dans l'objet (`Service.probe.Http.port`, `Service.trace=Autorise`
-/// pour une valeur) et nouveauté qu'il emploie.
-const NOUVEAUTES: &[(&str, Nouveaute)] = &[];
+/// pour une valeur, `Service.volumes.*.ephemere` sous un nom libre, `Disque`
+/// pour l'objet entier) et nouveauté qu'il emploie.
+const NOUVEAUTES: &[(&str, Nouveaute)] = &[
+    ("Disque", nouveau("disque", 2)),
+    ("Service.genre", nouveau("type", 2)),
+    ("Service.sauvegarde", nouveau("sauvegarde", 2)),
+    ("Service.volumes.*.ephemere", nouveau("ephemere", 2)),
+];
+
+const fn nouveau(champ: &'static str, niveau: u32) -> Nouveaute {
+    Nouveaute { champ, niveau }
+}
+
+/// Ce qui suit `motif` dans ce chemin ; `*` y vaut un nom.
+fn apres<'a>(motif: &str, chemin: &'a str) -> Option<&'a str> {
+    let mut morceaux = motif.split('*');
+    let mut reste = chemin.strip_prefix(morceaux.next()?)?;
+    for m in morceaux {
+        let nom = reste.find('.').unwrap_or(reste.len());
+        reste = reste[nom..].strip_prefix(m)?;
+    }
+    Some(reste)
+}
 
 /// La nouveauté la plus récente employée par cet objet.
 pub fn requis(o: &Object) -> Option<Nouveaute> {
@@ -34,16 +55,15 @@ fn requis_selon(o: &Object, table: &[(&str, Nouveaute)]) -> Option<Nouveaute> {
         return None;
     }
     let chemins = chemins(o);
-    let employees = table.iter().filter(|(c, _)| chemins.contains(*c));
+    let employe = |motif: &str| chemins.iter().any(|c| apres(motif, c) == Some(""));
+    let employees = table.iter().filter(|(motif, _)| employe(motif));
     employees.map(|(_, n)| *n).max_by_key(|n| n.niveau)
 }
 
 /// Vrai si ce chemin est une nouveauté, ou en fait partie.
 pub fn connue(chemin: &str) -> bool {
-    NOUVEAUTES.iter().any(|(c, _)| {
-        chemin
-            .strip_prefix(c)
-            .is_some_and(|r| r.is_empty() || r.starts_with(['.', '=']))
+    NOUVEAUTES.iter().any(|(motif, _)| {
+        apres(motif, chemin).is_some_and(|r| r.is_empty() || r.starts_with(['.', '=']))
     })
 }
 
@@ -100,5 +120,21 @@ mod tests {
         let table = [("Porte.target.port", clair)];
         assert_eq!(requis_selon(&porte(""), &table), Some(clair));
         assert_eq!(requis(&porte("http = \"clair\"")), None);
+    }
+
+    #[test]
+    fn a_star_stands_for_one_name() {
+        let motif = "Service.volumes.*.ephemere";
+        assert_eq!(apres(motif, "Service.volumes.data.ephemere"), Some(""));
+        for autre in [
+            "Service.volumes.data",
+            "Service.volumes.data.path",
+            "Service.volumes.data.x.ephemere",
+            "Service.env.ephemere",
+        ] {
+            assert_eq!(apres(motif, autre), None, "{autre}");
+        }
+        assert!(connue("Disque.lieu.Vm.machine=pc") && connue("Disque"));
+        assert!(!connue("Disques") && !connue("Service.volumes.data"));
     }
 }

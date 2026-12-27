@@ -490,6 +490,88 @@ async fn namespace_is_not_deleted_with_its_content() {
     }
 }
 
+fn disque_toml(name: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{name}\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"dsm01\"\ndossier = \"/mnt/{name}\"\nusage = \"sauvegarde\"\n"
+    )
+}
+
+/// Les copies du service s'arrêteraient sans bruit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disk_is_not_deleted_while_a_service_uses_it() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let web = format!(
+        "{}\n[sauvegarde]\nvers = [\"coffre\"]\nexport = [\"/bin/export\"]\n",
+        service_toml("a/x", "web")
+    );
+    for src in [
+        namespace_toml("plateforme", "a"),
+        namespace_toml("a", "x"),
+        disque_toml("coffre"),
+        disque_toml("pc"),
+        web.clone(),
+    ] {
+        let (s, b) = apply(&c, "o.toml", &src).await;
+        assert_eq!(s, 200, "{b}");
+    }
+    let (s, v) = get(&c, "/v1/objects/disque").await;
+    assert_eq!((s, v.as_array().unwrap().len()), (200, 2), "{v}");
+    let delete = async |path: &str| {
+        let path = format!("/v1/objects/{path}");
+        let r = c.request("DELETE", &path, None, &[]).await;
+        let (s, b) = r.unwrap();
+        (s, String::from_utf8(b.to_vec()).unwrap())
+    };
+    let (s, b) = delete("disque/plateforme/coffre").await;
+    assert_eq!(s, 409, "{b}");
+    for part in ["R1708", "a/x/web", "vers"] {
+        assert!(b.contains(part), "{part} absent : {b}");
+    }
+    assert_eq!(delete("disque/plateforme/pc").await.0, 200);
+    assert_eq!(delete("service/a/x/web").await.0, 200);
+    assert_eq!(delete("disque/plateforme/coffre").await.0, 200);
+}
+
+/// De même si le disque part pendant que l'image du service est lue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_is_refused_if_its_disk_left_meanwhile() {
+    let env = start(admin(), false).await;
+    let ctx = ApiContext {
+        validate: Arc::new(|store, o| {
+            let sans_disque = matches!(o, ruche_config::Object::Service(_))
+                && store.list(ruche_config::Kind::Disque, None).is_empty();
+            let refus = ruche_config::Diagnostic::error("R1706", "disque inconnu");
+            sans_disque.then_some(refus).into_iter().collect()
+        }),
+        ..env.context(admin(), false)
+    };
+    let socket = env.dir.path().join("disques.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(serve(listener, ctx));
+    let c = ApiClient::new(&socket);
+    apply(&c, "n.toml", &namespace_toml("plateforme", "a")).await;
+    apply(&c, "d.toml", &disque_toml("coffre")).await;
+    let gate = env.images.gate.clone().lock_owned().await;
+    let toml = format!(
+        "{}\n[sauvegarde]\nvers = [\"coffre\"]\nexport = [\"/bin/export\"]\n",
+        service_toml("a", "web")
+    );
+    let late = async { apply(&c, "web.toml", &toml).await };
+    let gone = async {
+        while env.images.submitted.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let r = c.request("DELETE", "/v1/objects/disque/plateforme/coffre", None, &[]);
+        assert_eq!(r.await.unwrap().0, 200);
+        drop(gate);
+    };
+    let ((s, b), ()) = tokio::join!(late, gone);
+    assert_eq!(s, 422, "{b}");
+    assert!(b.to_string().contains("R1706"), "{b}");
+    assert_eq!(get(&c, "/v1/objects/service/a/web").await.0, 404);
+}
+
 /// Lire une image peut durer : le namespace peut partir pendant ce temps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_is_refused_if_its_namespace_left_meanwhile() {

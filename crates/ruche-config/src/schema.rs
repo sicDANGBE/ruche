@@ -337,6 +337,20 @@ pub(crate) const SERVICE: &[Field] = &[
         "ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste.",
     ),
     field(
+        "type",
+        Type::Choice,
+        Optional,
+        "\"stateful\"",
+        "le service a-t-il des données à garder ? Sans ce champ, un service avec un volume à garder est `stateful`, les autres `stateless`",
+    )
+    .values(&[
+        (
+            "\"stateless\"",
+            "rien à garder ; refusé avec un volume qui n'est pas `ephemere`, ou avec `[sauvegarde]`",
+        ),
+        ("\"stateful\"", "des données à garder"),
+    ]),
+    field(
         "command",
         Type::Command,
         Optional,
@@ -422,6 +436,16 @@ pub(crate) const SERVICE: &[Field] = &[
         "Changer `size` relance l'instance. `size` compte les octets, pas le nombre de fichiers.",
         "Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la place puis lancez `ruche restart`.",
         "Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » : [les activer](guide-installation.md#limiter-la-taille-des-volumes).",
+    ]),
+    section(
+        "sauvegarde",
+        Optional,
+        "Ce que Ruche copie de ce service, et sur quels disques.",
+        SERVICE_SAUVEGARDE,
+    )
+    .notes(&[
+        "Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.",
+        "`export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`.",
     ]),
     section(
         "load",
@@ -584,6 +608,51 @@ pub(crate) const SERVICE_VOLUME: &[Field] = &[
         Optional,
         "\"5Gi\"",
         "taille maximale, au moins `1Mi`. Sans elle, le volume peut remplir tout l'espace de Ruche.",
+    ),
+    field(
+        "ephemere",
+        Type::Bool,
+        Or("false"),
+        "true",
+        "espace de travail, dont le contenu peut se perdre : il n'est jamais copié. Le changer relance l'instance.",
+    ),
+];
+
+pub(crate) const SERVICE_SAUVEGARDE: &[Field] = &[
+    field(
+        "vers",
+        Type::TextList,
+        Required,
+        "[\"coffre\"]",
+        "noms des `disque` qui reçoivent une copie. Deux valent mieux : un proche pour reprendre vite, un ailleurs pour survivre à la machine.",
+    ),
+    field(
+        "export",
+        Type::Command,
+        Optional,
+        "[\"pg_dumpall\", \"-U\", \"postgres\", \"--clean\", \"--if-exists\"]",
+        "commande lancée dans l'instance ; ce qu'elle écrit sur sa sortie est la copie",
+    ),
+    field(
+        "dossiers",
+        Type::TextList,
+        Optional,
+        "[\"data/config\", \"data/storage\"]",
+        "seuls dossiers à copier, rendus dans cet ordre : le nom d'un volume gardé, puis un chemin",
+    ),
+    field(
+        "exclure",
+        Type::TextList,
+        Optional,
+        "[\"data/storage/tmp\"]",
+        "dossiers à laisser de côté, écrits de même",
+    ),
+    field(
+        "arret",
+        Type::Bool,
+        Or("false"),
+        "true",
+        "arrête le service pendant la copie, puis le relance",
     ),
 ];
 
@@ -850,6 +919,40 @@ pub(crate) const DROIT: &[Field] = &[
     ]),
 ];
 
+pub(crate) const DISQUE: &[Field] = &[
+    field("type", Type::Choice, Required, "\"vm\"", "sorte de disque")
+        .values(&[("\"vm\"", "un dossier d'une machine")]),
+    field(
+        "machine",
+        Type::Name,
+        Required,
+        "\"dsm01\"",
+        "machine où se trouve ce dossier",
+    ),
+    field(
+        "dossier",
+        Type::Text,
+        Required,
+        "\"/mnt/disque2\"",
+        "chemin absolu du dossier, hors de `/var/lib/ruche`",
+    ),
+    field(
+        "usage",
+        Type::Choice,
+        Required,
+        "\"sauvegarde\"",
+        "à quoi sert ce disque",
+    )
+    .values(&[("\"sauvegarde\"", "il reçoit des copies")]),
+    field(
+        "defaut",
+        Type::Bool,
+        Or("false"),
+        "true",
+        "reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine",
+    ),
+];
+
 /// Tous les types, dans l'ordre de [`Kind::ALL`].
 pub static RESOURCES: [Resource; Kind::ALL.len()] = [
     Resource {
@@ -911,6 +1014,10 @@ db-password = "/run/secrets/db"
 [volumes.data]
 path = "/var/lib/app"
 size = "5Gi"
+
+[sauvegarde]
+vers = ["coffre"]
+dossiers = ["data"]
 "#,
         fields: SERVICE,
     },
@@ -1016,6 +1123,26 @@ personne = "alice"
 droits = ["membre", "debug"]
 "#,
         fields: DROIT,
+    },
+    Resource {
+        kind: Kind::Disque,
+        summary: "un endroit où Ruche range les copies des services",
+        place: "`plateforme` seulement",
+        kube: &[],
+        notes: &[
+            "Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Tant qu'un service le nomme, il ne se supprime pas.",
+            "Un disque de la même machine ne protège pas de la perte de cette machine.",
+        ],
+        example: r#"api = "ruche/v1"
+kind = "disque"
+name = "coffre"
+namespace = "plateforme"
+type = "vm"
+machine = "dsm01"
+dossier = "/mnt/disque2"
+usage = "sauvegarde"
+"#,
+        fields: DISQUE,
     },
 ];
 

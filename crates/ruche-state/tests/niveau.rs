@@ -14,15 +14,23 @@ fn octets(h: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Journal de référence du niveau 1 : une commande par ligne, telle qu'elle a
+/// Journal de référence de chaque niveau : une commande par ligne, telle qu'elle a
 /// été écrite, puis l'empreinte de l'état obtenu.
 ///
 /// S'il ne passe plus, un cluster où deux versions se côtoient aurait deux
 /// états différents. Ne pas le refaire : créer un niveau
 /// (`ruche_state::NIVEAU`) qui garde l'ancien effet pour l'ancien niveau.
 #[test]
-fn level_1_journal_gives_the_same_state() {
-    let texte = include_str!("niveaux/1.journal");
+fn journal_of_each_level_gives_the_same_state() {
+    let journaux = [
+        include_str!("niveaux/1.journal"),
+        include_str!("niveaux/2.journal"),
+    ];
+    assert_eq!(journaux.len(), NIVEAU as usize);
+    journaux.into_iter().for_each(rejouer);
+}
+
+fn rejouer(texte: &str) {
     let (journal, attendue) = texte.trim_end().rsplit_once('\n').unwrap();
     let mut s = Store::new(Bus::new(16));
     for l in journal.lines() {

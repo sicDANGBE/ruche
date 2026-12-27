@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use ruche_config::{
-    Diagnostic, DroitSpec, EnvolSpec, Kind, Listen, NamespaceSpec, Object, PersonneSpec,
-    PolicySpec, PorteSpec, SecretSpec, ServiceSpec, TlsVersion, Usage,
+    Diagnostic, DisqueSpec, DroitSpec, EnvolSpec, Kind, Lieu, Listen, NamespaceSpec, Object,
+    PersonneSpec, PolicySpec, PorteSpec, SecretSpec, ServiceSpec, TlsVersion, Usage,
 };
 use ruche_core::NamespacePath;
 use ruche_net::PortRange;
@@ -65,8 +65,9 @@ fn diag(e: ProxyError) -> Diagnostic {
 }
 
 /// Contrôles de l'`apply` qui dépendent de l'état : domaines attribués,
-/// cible existante, socle, quota de ports ; une envol n'élargit pas celle
-/// de son parent, un namespace ne dépasse pas le quota de ports du sien.
+/// cible existante, socle, quota de ports, disques de sauvegarde ; une envol
+/// n'élargit pas celle de son parent, un namespace ne dépasse pas le quota de
+/// ports du sien.
 pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
     let r = match obj {
         Object::Porte(p) => {
@@ -121,11 +122,16 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
             let refs: Option<Vec<&EnvolSpec>> = parent.as_ref().map(|v| v.iter().collect());
             validate_envol(e, refs.as_deref())
         }
-        Object::Service(s) => return debug_secrets(store, s),
+        Object::Service(s) => {
+            let mut d = debug_secrets(store, s);
+            d.extend(unknown_disks(store, s));
+            return d;
+        }
         Object::Secret(s) => return used_secret(store, s),
         Object::Personne(p) => return same_uid(store, p),
         Object::Droit(d) => return unknown_person(store, d),
-        _ => Ok(()),
+        Object::Disque(d) => return other_default(store, d),
+        Object::Policy(_) => Ok(()),
     };
     r.err().unwrap_or_default().into_iter().map(diag).collect()
 }
@@ -163,6 +169,54 @@ fn unknown_person(store: &Store, d: &DroitSpec) -> Vec<Diagnostic> {
     }
     let mut diag = Diagnostic::error("R1104", format!("personne inconnue : `{}`", d.person));
     diag.help = Some("créez d'abord l'objet `personne` dans le namespace `plateforme`".into());
+    vec![diag]
+}
+
+fn disks(store: &Store) -> impl Iterator<Item = &DisqueSpec> {
+    let all = store.list(Kind::Disque, None).into_iter();
+    all.filter_map(|v| match &v.value {
+        Object::Disque(d) => Some(d),
+        _ => None,
+    })
+}
+
+/// Un service ne se copie que sur des disques déclarés.
+fn unknown_disks(store: &Store, s: &ServiceSpec) -> Vec<Diagnostic> {
+    let wanted = s.sauvegarde.iter().flat_map(|b| &b.vers);
+    wanted
+        .filter(|n| !disks(store).any(|d| d.name == **n))
+        .map(|n| {
+            let mut d = Diagnostic::error("R1706", format!("disque de sauvegarde inconnu : `{n}`"));
+            d.help = Some(
+                "un administrateur doit d'abord créer cet objet `disque` : `ruche explain disque`"
+                    .into(),
+            );
+            d
+        })
+        .collect()
+}
+
+/// Un seul disque par défaut sur chaque machine : sinon, lequel prendre ?
+fn other_default(store: &Store, d: &DisqueSpec) -> Vec<Diagnostic> {
+    let Lieu::Vm { machine, .. } = &d.lieu;
+    let same = |o: &&DisqueSpec| {
+        let Lieu::Vm { machine: m, .. } = &o.lieu;
+        o.defaut && o.name != d.name && m == machine
+    };
+    let Some(other) = disks(store).find(same).filter(|_| d.defaut) else {
+        return vec![];
+    };
+    let mut diag = Diagnostic::error(
+        "R1707",
+        format!(
+            "`{}` est déjà le disque par défaut de la machine `{machine}`",
+            other.name
+        ),
+    );
+    diag.help = Some(format!(
+        "retirez `defaut = true` ici, ou d'abord sur `{}`",
+        other.name
+    ));
     vec![diag]
 }
 
@@ -432,6 +486,46 @@ mod tests {
         let bob = ALICE.replace("alice", "bob");
         assert_eq!(codes(&check(&s, &obj(&bob))), ["R1101"]);
         assert!(check(&s, &obj(&bob.replace("1001", "1002"))).is_empty());
+    }
+
+    fn disque(name: &str, machine: &str, defaut: bool) -> String {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{name}\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"{machine}\"\ndossier = \"/mnt/{name}\"\nusage = \"sauvegarde\"\ndefaut = {defaut}\n"
+        )
+    }
+
+    #[test]
+    fn unknown_disk_is_refused() {
+        let f = format!("{}[sauvegarde]\nvers = [\"coffre\", \"pc\"]\n", web());
+        let s = store(&[NS, SITE, &disque("coffre", "dsm01", false)]);
+        let d = check(&s, &obj(&f));
+        assert_eq!(codes(&d), ["R1706"]);
+        assert!(
+            d[0].message.contains("`pc`") && d[0].help.is_some(),
+            "{d:?}"
+        );
+        let both = [disque("coffre", "dsm01", false), disque("pc", "pc", false)];
+        let s = store(&[NS, SITE, &both[0], &both[1]]);
+        assert!(check(&s, &obj(&f)).is_empty());
+        // Les autres contrôles du service restent faits.
+        let f = format!("{f}[secrets]\njeton = \"/run/secrets/jeton\"\n");
+        let s = store(&[NS, SITE, &secret("debug")]);
+        assert_eq!(codes(&check(&s, &obj(&f))), ["R0205", "R1706", "R1706"]);
+    }
+
+    #[test]
+    fn one_default_disk_per_machine() {
+        let s = store(&[&disque("coffre", "dsm01", true)]);
+        let refus = check(&s, &obj(&disque("autre", "dsm01", true)));
+        assert_eq!(codes(&refus), ["R1707"]);
+        assert!(refus[0].message.contains("`coffre`"), "{refus:?}");
+        for permis in [
+            disque("coffre", "dsm01", true),
+            disque("autre", "dsm01", false),
+            disque("pc", "pc", true),
+        ] {
+            assert!(check(&s, &obj(&permis)).is_empty(), "{permis}");
+        }
     }
 
     #[test]

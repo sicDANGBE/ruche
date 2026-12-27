@@ -106,7 +106,7 @@ fn grants(b: &RoleBinding, verb: Verb, kind: Kind, ns: &NamespacePath) -> bool {
                 (Verb::Export, Kind::Service) => ns == &b.scope,
                 (Verb::Export, _) => false,
                 (Verb::Read, _) => true,
-                (_, Kind::Policy) => false,
+                (_, Kind::Policy | Kind::Disque) => false,
                 // Créer ou supprimer un projet sous son niveau 2.
                 (_, Kind::Namespace) => ns == &b.scope,
                 _ => true,

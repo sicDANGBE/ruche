@@ -129,6 +129,10 @@ db-password = "/run/secrets/db"
 [volumes.data]
 path = "/var/lib/app"
 size = "5Gi"
+
+[sauvegarde]
+vers = ["coffre"]
+dossiers = ["data"]
 ```
 
 Les services d'un même projet se joignent par leur nom. Pour être visible de l'extérieur, il faut une `porte` ; pour joindre Internet, un `envol`.
@@ -138,6 +142,7 @@ La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
 | `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste. |
+| `type` | choix | aucun | le service a-t-il des données à garder ? Sans ce champ, un service avec un volume à garder est `stateful`, les autres `stateless`. `"stateless"` : rien à garder ; refusé avec un volume qui n'est pas `ephemere`, ou avec `[sauvegarde]`. `"stateful"` : des données à garder |
 | `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. Sans lui, l'image décide. Le changer relance l'instance. |
 | `args` | commande | aucun | remplace le `CMD` de l'image. Sans lui, l'image décide. Le changer relance l'instance. |
 | `export` | `true` ou `false` | `false` | service placé dans une équipe : le rend joignable depuis ses projets, sous le nom `<service>.<equipe>.ruche.internal` |
@@ -207,6 +212,7 @@ Dossiers dont le contenu est gardé.
 |---|---|---|---|
 | `path` | texte | obligatoire | dossier dans le conteneur, en chemin absolu |
 | `size` | taille | aucun | taille maximale, au moins `1Mi`. Sans elle, le volume peut remplir tout l'espace de Ruche. |
+| `ephemere` | `true` ou `false` | `false` | espace de travail, dont le contenu peut se perdre : il n'est jamais copié. Le changer relance l'instance. |
 
 Un volume appartient à son service, il ne se partage pas. Il est chiffré et reste sur le disque quand le service est supprimé.
 
@@ -217,6 +223,22 @@ Changer `size` relance l'instance. `size` compte les octets, pas le nombre de fi
 Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la place puis lancez `ruche restart`.
 
 Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » : [les activer](guide-installation.md#limiter-la-taille-des-volumes).
+
+### `[sauvegarde]`
+
+Ce que Ruche copie de ce service, et sur quels disques.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `vers` | liste de textes | obligatoire | noms des `disque` qui reçoivent une copie. Deux valent mieux : un proche pour reprendre vite, un ailleurs pour survivre à la machine. |
+| `export` | commande | aucun | commande lancée dans l'instance ; ce qu'elle écrit sur sa sortie est la copie |
+| `dossiers` | liste de textes | aucun | seuls dossiers à copier, rendus dans cet ordre : le nom d'un volume gardé, puis un chemin |
+| `exclure` | liste de textes | aucun | dossiers à laisser de côté, écrits de même |
+| `arret` | `true` ou `false` | `false` | arrête le service pendant la copie, puis le relance |
+
+Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.
+
+`export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`.
 
 ### `[load]`
 
@@ -406,5 +428,34 @@ droits = ["membre", "debug"]
 |---|---|---|---|
 | `personne` | nom | obligatoire | nom de la `personne` |
 | `droits` | liste de choix | obligatoire | ce que cette personne peut faire dans ce namespace et ses projets. `"membre"` : gérer services, portes, envols et secrets ; jamais sur `plateforme`. `"admin"` : gérer aussi les droits ; seulement sur une équipe ou `plateforme`. `"debug"` : ouvrir un conteneur de débogage. `"debug-tracer"` : tracer l'instance réelle, avec un second facteur |
+
+## `disque`
+
+Un endroit où Ruche range les copies des services.
+
+- Vit dans : `plateforme` seulement
+
+```toml
+api = "ruche/v1"
+kind = "disque"
+name = "coffre"
+namespace = "plateforme"
+type = "vm"
+machine = "dsm01"
+dossier = "/mnt/disque2"
+usage = "sauvegarde"
+```
+
+Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Tant qu'un service le nomme, il ne se supprime pas.
+
+Un disque de la même machine ne protège pas de la perte de cette machine.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine |
+| `machine` | nom | obligatoire | machine où se trouve ce dossier |
+| `dossier` | texte | obligatoire | chemin absolu du dossier, hors de `/var/lib/ruche` |
+| `usage` | choix | obligatoire | à quoi sert ce disque. `"sauvegarde"` : il reçoit des copies |
+| `defaut` | `true` ou `false` | `false` | reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine |
 
 <!-- fin : objets -->

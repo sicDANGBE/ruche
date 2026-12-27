@@ -15,7 +15,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{
-    Kind, NamespaceSpec, Object, ObjectKey, SecretSource, Severity, SourceMap, load,
+    Kind, NamespaceSpec, Object, ObjectKey, SecretSource, ServiceSpec, Severity, SourceMap, load,
 };
 use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode};
@@ -709,8 +709,8 @@ pub(crate) fn stored(ctx: &ApiContext, key: &ObjectKey) -> Option<Object> {
     ctx.state.read().get(key).map(|v| v.value.clone())
 }
 
-/// Tenu pour supprimer un namespace, et pour y écrire : il ne disparaît pas
-/// sous un objet accepté juste avant.
+/// Tenu pour supprimer un namespace ou un disque, et pour écrire un objet : ils
+/// ne disparaissent pas sous un objet accepté juste avant.
 static NAMESPACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Ce qui empêche de supprimer un namespace : tout ce qu'il contient, ses
@@ -749,6 +749,31 @@ fn content(ctx: &ApiContext, id: &Identity, n: &NamespaceSpec) -> Option<Respons
         ),
         Some(&help),
     ))
+}
+
+/// Ce qui empêche de supprimer un disque : les services qui s'y copient.
+fn copied_to(ctx: &ApiContext, disk: &Name) -> Option<Response<Body>> {
+    let state = ctx.state.read();
+    let uses = |s: &ServiceSpec| s.sauvegarde.iter().any(|b| b.vers.contains(disk));
+    let names: Vec<String> = state
+        .list(Kind::Service, None)
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Service(s) if uses(s) => Some(format!("{}/{}", s.namespace, s.name)),
+            _ => None,
+        })
+        .collect();
+    (!names.is_empty()).then(|| {
+        coded(
+            StatusCode::CONFLICT,
+            "R1708",
+            format!(
+                "le disque `{disk}` reçoit les copies de : {}",
+                names.join(", ")
+            ),
+            Some("retirez-le d'abord de `vers`, dans la section `[sauvegarde]` de ces services"),
+        )
+    })
 }
 
 async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
@@ -846,13 +871,15 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         });
         named.collect()
     };
-    if !refused.is_empty() {
+    let refuse = async |list: Vec<Value>| {
         note(ctx, id, "apply", &target, Outcome::Refus).await;
-        let list = shown(refused);
-        return json_body(
+        json_body(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({ "erreur": format!("{file} refusé"), "diagnostics": list }),
-        );
+        )
+    };
+    if !refused.is_empty() {
+        return refuse(shown(refused)).await;
     }
 
     let _namespaces = NAMESPACES.lock().await;
@@ -864,6 +891,17 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             format!("le namespace `{}` vient d'être supprimé", key.namespace),
             None,
         );
+    }
+    // Un disque nommé a pu partir, ou un autre devenir le disque par défaut.
+    let disks = match &object {
+        Object::Service(s) => s.sauvegarde.is_some(),
+        o => matches!(o, Object::Disque(_)),
+    };
+    if disks {
+        let refused = (ctx.validate)(&ctx.state.read(), &object);
+        if !refused.is_empty() {
+            return refuse(shown(refused)).await;
+        }
     }
     put(ctx, id, "apply", object, exceptions, shown(warnings)).await
 }
@@ -1047,12 +1085,15 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
         return absent();
     };
     let _namespaces = match &object {
-        Object::Namespace(_) => Some(NAMESPACES.lock().await),
+        Object::Namespace(_) | Object::Disque(_) => Some(NAMESPACES.lock().await),
         _ => None,
     };
-    if let Object::Namespace(n) = &object
-        && let Some(refused) = content(ctx, id, n)
-    {
+    let used = match &object {
+        Object::Namespace(n) => content(ctx, id, n),
+        Object::Disque(d) => copied_to(ctx, &d.name),
+        _ => None,
+    };
+    if let Some(refused) = used {
         note(ctx, id, "delete", &target, Outcome::Refus).await;
         return refused;
     }

@@ -27,11 +27,13 @@ pub enum Kind {
     Personne,
     /// `droit` : ce qu'une personne peut faire dans un namespace.
     Droit,
+    /// `disque` : où vont les copies (admin plateforme).
+    Disque,
 }
 
 impl Kind {
     /// Tous les types, dans l'ordre d'affichage.
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 9] = [
         Kind::Namespace,
         Kind::Service,
         Kind::Porte,
@@ -40,6 +42,7 @@ impl Kind {
         Kind::Policy,
         Kind::Personne,
         Kind::Droit,
+        Kind::Disque,
     ];
 
     /// Nom TOML du type.
@@ -53,6 +56,7 @@ impl Kind {
             Kind::Policy => "policy",
             Kind::Personne => "personne",
             Kind::Droit => "droit",
+            Kind::Disque => "disque",
         }
     }
 
@@ -109,6 +113,8 @@ pub enum Object {
     Personne(PersonneSpec),
     /// Droit.
     Droit(DroitSpec),
+    /// Disque.
+    Disque(DisqueSpec),
 }
 
 impl Object {
@@ -123,6 +129,7 @@ impl Object {
             Object::Policy(o) => (Kind::Policy, o.namespace.clone(), o.name.clone()),
             Object::Personne(o) => (Kind::Personne, o.namespace.clone(), o.name.clone()),
             Object::Droit(o) => (Kind::Droit, o.namespace.clone(), o.name.clone()),
+            Object::Disque(o) => (Kind::Disque, o.namespace.clone(), o.name.clone()),
         };
         ObjectKey {
             kind,
@@ -285,6 +292,36 @@ pub struct VolumeSpec {
     pub path: String,
     /// Taille maximale.
     pub size: Option<Memory>,
+    /// Espace de travail, sans rien à garder : jamais copié.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemere: bool,
+}
+
+/// Un service a-t-il des données à garder ?
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Genre {
+    /// Non.
+    Stateless,
+    /// Oui.
+    Stateful,
+}
+
+/// Ce qu'il faut copier d'un service, et où.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SauvegardeSpec {
+    /// Disques de sauvegarde, au moins un.
+    pub vers: Vec<Name>,
+    /// Commande dont la sortie est la copie, à la place des fichiers.
+    pub export: Option<Vec<String>>,
+    /// Dossiers à copier, `volume/chemin`, dans l'ordre où ils sont rendus
+    /// (vide = tous les volumes gardés).
+    pub dossiers: Vec<String>,
+    /// Dossiers laissés de côté, `volume/chemin`.
+    pub exclure: Vec<String>,
+    /// Arrête le service pendant la copie.
+    pub arret: bool,
 }
 
 /// Service : l'unique objet de charge de Ruche.
@@ -337,6 +374,12 @@ pub struct ServiceSpec {
     /// Commande qui reçoit les données de `ruche load` sur son entrée.
     #[serde(default)]
     pub load: Option<Vec<String>>,
+    /// Type écrit dans le fichier ; [`ServiceSpec::genre`] le déduit sinon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<Genre>,
+    /// Copies à faire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sauvegarde: Option<SauvegardeSpec>,
 }
 
 impl ServiceSpec {
@@ -349,7 +392,17 @@ impl ServiceSpec {
         env.chain(self.secret_files.keys())
     }
 
-    /// Un service avec au moins un volume est un service avec état.
+    /// Le type écrit ; sinon, un volume à garder rend le service `stateful`.
+    pub fn genre(&self) -> Genre {
+        let garde = self.volumes.values().any(|v| !v.ephemere);
+        self.genre.unwrap_or(match garde {
+            true => Genre::Stateful,
+            false => Genre::Stateless,
+        })
+    }
+
+    /// Vrai avec au moins un volume, même éphémère : deux instances ne
+    /// l'ouvrent jamais ensemble. Ce qu'il faut garder : [`ServiceSpec::genre`].
     pub fn is_stateful(&self) -> bool {
         !self.volumes.is_empty()
     }
@@ -589,4 +642,43 @@ pub struct DroitSpec {
     pub granted_by: Option<String>,
     /// Quand (rempli par le serveur).
     pub granted_at: Option<SystemTime>,
+}
+
+/// À quoi sert un disque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum UsageDisque {
+    /// Données des services en marche (refusé pour l'instant).
+    Travail,
+    /// Copies.
+    Sauvegarde,
+}
+
+/// Où se trouve un disque.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Lieu {
+    /// Un dossier d'une machine.
+    Vm {
+        /// Nom de la machine.
+        machine: Name,
+        /// Chemin absolu, hors des données de Ruche.
+        dossier: String,
+    },
+}
+
+/// Disque : un endroit où Ruche range des copies.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisqueSpec {
+    /// Nom.
+    pub name: Name,
+    /// Toujours `plateforme`.
+    pub namespace: NamespacePath,
+    /// Usage.
+    pub usage: UsageDisque,
+    /// Emplacement.
+    pub lieu: Lieu,
+    /// Reçoit les copies des services `stateful` sans `[sauvegarde]`.
+    pub defaut: bool,
 }

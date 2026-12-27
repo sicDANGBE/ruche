@@ -476,6 +476,7 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
         Kind::Policy => policy_obj(cx, &root, name, namespace),
         Kind::Personne => personne_obj(cx, &root, name, namespace),
         Kind::Droit => droit_obj(cx, &root, name, namespace),
+        Kind::Disque => disque_obj(cx, &root, name, namespace),
     }
 }
 
@@ -785,7 +786,18 @@ fn service_obj(
                 label: format!("[volumes.{k}]"),
                 span: span.clone(),
             };
-            cx.unknown_keys(&sub, schema::SERVICE_VOLUME);
+            if t.contains_key("disque") {
+                let span = Cx::item_span(&sub, "disque");
+                cx.err(
+                    "R1704",
+                    format!("choisir le disque du volume `{k}` n'est pas encore possible"),
+                    span,
+                )
+                .help = Some(
+                    "retirez `disque` : un volume reste sur le disque de sa machine. Pour ses copies, écrivez `[sauvegarde]` avec `vers`".into(),
+                );
+            }
+            cx.keys_outside(&sub, volume_keys());
             let vname: Option<Name> = match k.parse() {
                 Ok(n) => Some(n),
                 Err(e) => {
@@ -810,11 +822,22 @@ fn service_obj(
                 cx.err("R0214", format!("volume `{k}` de {} octets", s.0), span)
                     .help = Some("ajoutez l'unité, par exemple `size = \"5Gi\"`".into());
             }
+            let ephemere = cx.opt_bool(&sub, "ephemere").unwrap_or(false);
             if let (Some(n), Some(path)) = (vname, path) {
-                volumes.insert(n, VolumeSpec { path, size });
+                let v = VolumeSpec {
+                    path,
+                    size,
+                    ephemere,
+                };
+                volumes.insert(n, v);
             }
         }
     }
+
+    let genre = genre(cx, root, &volumes);
+    let sauvegarde = cx
+        .section(r, "sauvegarde")
+        .and_then(|s| sauvegarde(cx, &s, &volumes));
 
     Some(Object::Service(ServiceSpec {
         name: name?,
@@ -835,7 +858,160 @@ fn service_obj(
         command,
         args,
         load,
+        genre,
+        sauvegarde,
     }))
+}
+
+/// Champs lus dans un volume, et `disque`, refusé avec sa propre phrase.
+fn volume_keys() -> Vec<&'static str> {
+    let lus = schema::SERVICE_VOLUME.iter().map(|f| f.name);
+    lus.chain(["disque"]).collect()
+}
+
+/// `type = "stateless"` ou `"stateful"`. Écrit, il doit dire vrai : un volume
+/// oublié là perdrait ses données.
+fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &BTreeMap<Name, VolumeSpec>) -> Option<Genre> {
+    let ecrit = cx.opt_str(root, "type")?;
+    let span = Cx::item_span(root, "type");
+    match ecrit.as_str() {
+        "stateful" => return Some(Genre::Stateful),
+        "stateless" => {}
+        autre => {
+            cx.err("R1701", format!("type de service inconnu `{autre}`"), span)
+                .help = Some("valeurs permises : \"stateless\", \"stateful\"".into());
+            return None;
+        }
+    }
+    if let Some((nom, _)) = volumes.iter().find(|(_, v)| !v.ephemere) {
+        cx.err(
+            "R1701",
+            format!("un service `stateless` ne garde rien, or le volume `{nom}` est à garder"),
+            span,
+        )
+        .help = Some(format!(
+            "écrivez `type = \"stateful\"`, ou `ephemere = true` dans `[volumes.{nom}]` si son contenu peut se perdre"
+        ));
+    } else if root.t.contains_key("sauvegarde") {
+        cx.err(
+            "R1701",
+            "un service `stateless` n'a rien à copier, or il a une section [sauvegarde]",
+            span,
+        )
+        .help = Some("retirez `[sauvegarde]`, ou écrivez `type = \"stateful\"`".into());
+    }
+    Some(Genre::Stateless)
+}
+
+fn sauvegarde(
+    cx: &mut Cx<'_>,
+    s: &Sec<'_>,
+    volumes: &BTreeMap<Name, VolumeSpec>,
+) -> Option<SauvegardeSpec> {
+    cx.unknown_keys(s, schema::SERVICE_SAUVEGARDE);
+    let vers = disques(cx, s);
+    let export = cx.program(s, "export");
+    let exclure = dossiers(cx, s, "exclure", volumes);
+    let dossiers = dossiers(cx, s, "dossiers", volumes);
+    let arret = cx.opt_bool(s, "arret").unwrap_or(false);
+    if s.t.contains_key("export") {
+        let en_trop = [
+            ("dossiers", s.t.contains_key("dossiers")),
+            ("exclure", s.t.contains_key("exclure")),
+            ("arret", arret),
+        ];
+        for (cle, _) in en_trop.into_iter().filter(|(_, ecrit)| *ecrit) {
+            let span = Cx::item_span(s, cle);
+            cx.err("R1702", format!("`{cle}` ne va pas avec `export`"), span)
+                .help = Some(
+                "avec `export`, la copie est la sortie de la commande, lancée dans le service en marche : gardez l'un ou l'autre"
+                    .into(),
+            );
+        }
+    }
+    Some(SauvegardeSpec {
+        vers: vers?,
+        export,
+        dossiers,
+        exclure,
+        arret,
+    })
+}
+
+/// `vers = ["coffre", "pc"]`
+fn disques(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Vec<Name>> {
+    let exemple = "vers = [\"coffre\"]";
+    if !s.t.contains_key("vers") {
+        cx.missing(s, "vers", exemple);
+        return None;
+    }
+    let liste = cx.str_list(s, "vers")?;
+    let span = Cx::item_span(s, "vers");
+    if liste.is_empty() {
+        cx.err("R1702", "`vers` ne nomme aucun disque", span).help =
+            Some(format!("par exemple `{exemple}`"));
+        return None;
+    }
+    let mut out: Vec<Name> = Vec::new();
+    for l in &liste {
+        match l.parse::<Name>() {
+            Ok(n) if out.contains(&n) => {
+                let msg = format!("le disque `{n}` est deux fois dans `vers`");
+                cx.err("R1702", msg, span.clone()).help =
+                    Some("une seconde copie va sur un autre disque".into());
+            }
+            Ok(n) => out.push(n),
+            Err(e) => {
+                cx.err(e.code(), e.to_string(), span.clone()).help =
+                    Some(format!("par exemple `{exemple}`"));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Liste de `volume/chemin`, chacun dans un volume gardé.
+fn dossiers(
+    cx: &mut Cx<'_>,
+    s: &Sec<'_>,
+    cle: &str,
+    volumes: &BTreeMap<Name, VolumeSpec>,
+) -> Vec<String> {
+    let liste = cx.str_list(s, cle).unwrap_or_default();
+    let gardes: Vec<&str> = volumes
+        .iter()
+        .filter(|(_, v)| !v.ephemere)
+        .map(|(n, _)| n.as_str())
+        .collect();
+    for d in &liste {
+        let volume = d.split('/').next().unwrap_or_default();
+        let ephemere = volumes
+            .iter()
+            .any(|(n, v)| v.ephemere && n.as_str() == volume);
+        let msg = if ephemere {
+            format!("`{d}` dans `{cle}` : le volume `{volume}` est éphémère, donc jamais copié")
+        } else if !gardes.contains(&volume) {
+            format!("`{d}` dans `{cle}` ne commence pas par le nom d'un volume du service")
+        } else if !d.split('/').all(vrai_nom) || d.contains('\0') {
+            format!("chemin `{d}` impossible dans `{cle}`")
+        } else {
+            continue;
+        };
+        let span = Cx::item_span(s, cle);
+        cx.err("R1702", msg, span).help = Some(match gardes.first() {
+            Some(v) => format!(
+                "écrivez le volume puis le chemin, sans `..`, par exemple `{v}/config` ; volumes gardés : {}",
+                gardes.join(", ")
+            ),
+            None => "ce service n'a aucun volume à garder : ajoutez `[volumes.data]`".into(),
+        });
+    }
+    liste
+}
+
+/// Nom de fichier ou de dossier dans un chemin.
+fn vrai_nom(n: &str) -> bool {
+    !matches!(n, "" | "." | "..")
 }
 
 /// `tmpfs = ["/chemin", { path = "/chemin", size = "256Mi" }]`. Une taille
@@ -1349,4 +1525,104 @@ fn droit_obj(
         granted_by: None,
         granted_at: None,
     }))
+}
+
+/// Où Ruche garde ses données : une copie rangée là partirait avec elles.
+const DONNEES: &str = "/var/lib/ruche";
+
+fn disque_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_root(root, schema::DISQUE);
+    if namespace.as_ref().is_some_and(|n| !n.is_platform()) {
+        let span = Cx::item_span(root, "namespace");
+        cx.err(
+            "R1705",
+            "les disques vivent dans le namespace `plateforme`",
+            span,
+        )
+        .help = Some("les services de tous les projets les nomment dans `[sauvegarde]`".into());
+    }
+    let vm = match cx.req_str(root, "type", "type = \"vm\"").as_deref() {
+        None => false,
+        Some("vm") => true,
+        Some(autre) => {
+            let msg = match autre {
+                "nfs" | "s3" => format!("les disques `{autre}` ne sont pas encore disponibles"),
+                _ => format!("type de disque inconnu `{autre}`"),
+            };
+            let span = Cx::item_span(root, "type");
+            cx.err("R1705", msg, span).help =
+                Some("écrivez `type = \"vm\"` : un dossier d'une machine".into());
+            false
+        }
+    };
+    let usage = match cx
+        .req_str(root, "usage", "usage = \"sauvegarde\"")
+        .as_deref()
+    {
+        None => None,
+        Some("sauvegarde") => Some(UsageDisque::Sauvegarde),
+        Some("travail") => {
+            let span = Cx::item_span(root, "usage");
+            cx.err(
+                "R1704",
+                "un disque de travail ne peut pas encore se déclarer",
+                span,
+            )
+            .help = Some(
+                "les volumes restent sur le disque de leur machine ; écrivez `usage = \"sauvegarde\"` pour un disque de copies".into(),
+            );
+            None
+        }
+        Some(autre) => {
+            let span = Cx::item_span(root, "usage");
+            cx.err(
+                "R1705",
+                format!("valeur `{autre}` inconnue pour `usage`"),
+                span,
+            )
+            .help = Some("valeur permise : \"sauvegarde\"".into());
+            None
+        }
+    };
+    let machine: Option<Name> = cx.parsed(root, "machine", "machine = \"dsm01\"", true);
+    let dossier = cx.req_str(root, "dossier", "dossier = \"/mnt/disque2\"");
+    let dossier = dossier.and_then(|d| dossier_de_disque(cx, root, &d));
+    let defaut = cx.opt_bool(root, "defaut").unwrap_or(false);
+    let lieu = Lieu::Vm {
+        machine: machine?,
+        dossier: dossier?,
+    };
+    Some(Object::Disque(DisqueSpec {
+        name: name?,
+        namespace: namespace?,
+        usage: usage?,
+        lieu: vm.then_some(lieu)?,
+        defaut,
+    }))
+}
+
+/// Chemin absolu, sans `/` final, hors des données de Ruche.
+fn dossier_de_disque(cx: &mut Cx<'_>, root: &Sec<'_>, ecrit: &str) -> Option<String> {
+    let d = ecrit.strip_suffix('/').unwrap_or(ecrit);
+    let droit = d
+        .strip_prefix('/')
+        .is_some_and(|r| r.split('/').all(vrai_nom) && !r.contains('\0'));
+    let msg = if !droit {
+        format!("dossier `{ecrit}` impossible : un chemin absolu est attendu, sans `..` ni `//`")
+    } else if Path::new(d).starts_with(DONNEES) {
+        format!("le dossier `{ecrit}` est dans les données de Ruche ({DONNEES})")
+    } else {
+        return Some(d.to_owned());
+    };
+    let span = Cx::item_span(root, "dossier");
+    cx.err("R1705", msg, span).help = Some(
+        "prenez un dossier d'un autre disque, par exemple `/mnt/disque2` : une copie doit survivre à la perte de l'original"
+            .into(),
+    );
+    None
 }

@@ -174,6 +174,8 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         command: None,
         args: None,
         load: None,
+        genre: None,
+        sauvegarde: None,
     }
 }
 
@@ -184,6 +186,7 @@ fn stateful(name: &str, tag: &str) -> ServiceSpec {
         VolumeSpec {
             path: "/data".into(),
             size: None,
+            ephemere: false,
         },
     );
     s

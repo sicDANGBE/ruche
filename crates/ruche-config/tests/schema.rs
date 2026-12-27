@@ -16,10 +16,11 @@ const IMAGE: &str =
 
 /// Des fichiers valides qui, à eux tous, écrivent chaque champ.
 fn complete(kind: Kind) -> Vec<DocumentMut> {
-    let probe = |p: &str| {
+    let probe = |p: &str, donnees: &str| {
         format!(
             r#"namespace = "a/b"
 ports = [80]
+type = "stateful"
 command = ["/a"]
 args = ["b"]
 export = true
@@ -32,9 +33,7 @@ secrets = {{ x = "/run/secrets/x" }}
 load = {{ command = ["/e"] }}
 [env]
 X = {{ secret = "f" }}
-[volumes]
-x = {{ path = "/g", size = "1Gi" }}
-"#
+{donnees}"#
         )
     };
     let bodies = match kind {
@@ -49,9 +48,26 @@ trace = { url = "https://s3.example/c", region = "d", identifiant = "e", secret 
             .to_owned(),
         ],
         Kind::Service => vec![
-            probe("http = \"/\", port = 80"),
-            probe("tcp = true, port = 80"),
-            probe("exec = [\"/h\"]"),
+            probe(
+                "http = \"/\", port = 80",
+                "[volumes]\nx = { path = \"/g\", size = \"1Gi\", ephemere = true }\n",
+            ),
+            probe(
+                "tcp = true, port = 80",
+                r#"[volumes]
+x = { path = "/g", size = "1Gi" }
+data = { path = "/i" }
+[sauvegarde]
+vers = ["j"]
+dossiers = ["x/k", "data"]
+exclure = ["x/k/l"]
+arret = true
+"#,
+            ),
+            probe(
+                "exec = [\"/h\"]",
+                "[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\n",
+            ),
         ],
         Kind::Porte => [
             r#"type = "https", chemin = "/a", http = "clair""#,
@@ -83,6 +99,16 @@ debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] 
         Kind::Droit => {
             vec!["namespace = \"a\"\npersonne = \"b\"\ndroits = [\"admin\"]\n".to_owned()]
         }
+        Kind::Disque => vec![
+            r#"namespace = "plateforme"
+type = "vm"
+machine = "a"
+dossier = "/b"
+usage = "sauvegarde"
+defaut = true
+"#
+            .to_owned(),
+        ],
     };
     let doc = |b: &String| format!("{HEAD}kind = \"{kind}\"\n{b}").parse().unwrap();
     bodies.iter().map(doc).collect()
@@ -120,17 +146,17 @@ fn key(f: &str) -> &str {
     }
 }
 
-/// Table qui contient un champ, dans un fichier complet.
-fn table<'a>(doc: &'a mut DocumentMut, path: &[&str]) -> &'a mut dyn TableLike {
+/// Table qui contient un champ, si ce fichier complet l'écrit.
+fn table<'a>(doc: &'a mut DocumentMut, path: &[&str]) -> Option<&'a mut dyn TableLike> {
     let mut at: &mut dyn TableLike = doc.as_table_mut();
     for p in path {
-        let item = at.get_mut(key(p)).unwrap_or_else(|| panic!("{path:?}"));
+        let item = at.get_mut(key(p))?;
         at = match item {
             Item::Value(Value::Array(a)) => a.get_mut(0).unwrap().as_inline_table_mut().unwrap(),
             i => i.as_table_like_mut().unwrap(),
         };
     }
-    at
+    Some(at)
 }
 
 /// Les fichiers complets qui écrivent ce champ, après `change`.
@@ -141,7 +167,7 @@ fn changed(
     change: impl Fn(&mut dyn TableLike, &str),
 ) -> Vec<(DocumentMut, Result<Object, Vec<Diagnostic>>)> {
     let all = complete(kind).into_iter().filter_map(|mut d| {
-        let t = table(&mut d, path);
+        let t = table(&mut d, path)?;
         t.contains_key(key(f.name))
             .then(|| change(t, key(f.name)))?;
         let r = read(&d);
@@ -320,7 +346,10 @@ fn unknown_field_message_points_to_a_real_help_page() {
     let mut pages = 0;
     each(|kind, path, _, name| {
         for mut d in complete(kind) {
-            table(&mut d, path).insert("champ_inconnu", Item::Value(1.into()));
+            let Some(t) = table(&mut d, path) else {
+                continue;
+            };
+            t.insert("champ_inconnu", Item::Value(1.into()));
             let text = format!("{:?}", read(&d).expect_err(&name));
             let Some((_, rest)) = text.split_once("`ruche explain ") else {
                 // `[env]` et `[secrets]` acceptent tout nom.
@@ -459,10 +488,15 @@ fn row(prefix: &str, f: &Field) -> String {
     format!("| {name} | {} | {need} | {} |\n", f.ty.label(), cell(&help))
 }
 
-/// Objets du premier niveau : par ligne, le fichier TOML et ce que l'état en
+/// Objets de chaque niveau : par ligne, le fichier TOML et ce que l'état en
 /// garde, en JSON.
-fn level_1() -> Vec<(String, String)> {
-    let lines = include_str!("niveaux/1.jsonl").lines();
+const LEVELS: [&str; 2] = [
+    include_str!("niveaux/1.jsonl"),
+    include_str!("niveaux/2.jsonl"),
+];
+
+fn level(n: usize) -> Vec<(String, String)> {
+    let lines = LEVELS[n - 1].lines();
     lines.map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
@@ -470,9 +504,13 @@ fn level_1() -> Vec<(String, String)> {
 /// écrit : donner au champ neuf `#[serde(default, skip_serializing_if = "…")]`.
 /// Ne pas refaire le fichier.
 #[test]
-fn level_1_objects_are_written_the_same() {
-    assert!(level_1().len() >= Kind::ALL.len());
-    for (toml, json) in level_1() {
+fn objects_of_each_level_are_written_the_same() {
+    let types: BTreeSet<Kind> = level(LEVELS.len())
+        .iter()
+        .map(|(_, json)| serde_json::from_str::<Object>(json).unwrap().key().kind)
+        .collect();
+    assert_eq!(types.len(), Kind::ALL.len());
+    for (toml, json) in (1..=LEVELS.len()).flat_map(level) {
         let o: Object = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json} : {e}"));
         assert_eq!(serde_json::to_string(&o).unwrap(), json);
         let lu = load(Path::new("t.toml"), &toml).unwrap().object;
@@ -486,17 +524,21 @@ fn level_1_objects_are_written_the_same() {
 #[test]
 fn every_later_field_states_its_level() {
     let lire = |(_, json): (String, String)| chemins(&serde_json::from_str(&json).unwrap());
-    let anciens: BTreeSet<String> = level_1().into_iter().flat_map(lire).collect();
+    let anciens: BTreeSet<String> = level(1).into_iter().flat_map(lire).collect();
     for kind in Kind::ALL {
         for d in complete(kind) {
             for c in chemins(&read(&d).unwrap()) {
+                // Un volume de plus, au nom libre : `x` montre déjà ses champs.
+                if c.starts_with("Service.volumes.data") {
+                    continue;
+                }
                 assert!(anciens.contains(&c) || connue(&c), "{c} n'a pas de niveau");
             }
         }
     }
 }
 
-/// A écrit `niveaux/1.jsonl` ; sert de modèle pour le prochain niveau.
+/// A écrit `niveaux/2.jsonl` ; sert de modèle pour le prochain niveau.
 #[test]
 #[ignore = "écrit les objets de référence d'un niveau"]
 fn write_the_reference_objects() {
@@ -508,6 +550,6 @@ fn write_the_reference_objects() {
             texte.push('\n');
         }
     }
-    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/1.jsonl");
+    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/2.jsonl");
     std::fs::write(f, texte).unwrap();
 }

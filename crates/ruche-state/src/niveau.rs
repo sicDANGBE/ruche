@@ -13,7 +13,7 @@ use crate::registre::Registre;
 use crate::store::{Command, Store};
 
 /// Plus haut niveau que cette version sait lire.
-pub const NIVEAU: u32 = 1;
+pub const NIVEAU: u32 = 2;
 /// Plus bas niveau que cette version sait lire.
 pub const PLANCHER: u32 = 1;
 
@@ -172,6 +172,17 @@ mod tests {
                 hash: [7; 32],
             },
             objet(envol),
+            Command::PutBlob {
+                key: BLOB.into(),
+                value: postcard::to_stdvec(&NIVEAU).unwrap(),
+            },
+            objet(
+                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"a\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\ndefaut = true\n",
+            ),
+            objet(&format!(
+                "kind = \"service\"\nnamespace = \"a/x\"\ntype = \"stateful\"\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\nvers = [\"web\"]\ndossiers = [\"data\"]\n",
+                "0".repeat(64)
+            )),
             r.fondation(),
         ];
         let Command::Put(o) = objet(envol) else {
@@ -219,6 +230,29 @@ mod tests {
             plancher: 1,
             niveau,
         }
+    }
+
+    /// Un disque entier est refusé, pas seulement un champ de plus.
+    #[test]
+    fn a_whole_new_object_waits_for_every_machine() {
+        let toml = "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"coffre\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"dsm01\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\n";
+        let o = ruche_config::load(std::path::Path::new("t.toml"), toml).unwrap();
+        let put = Command::Put(Box::new(o.object));
+        let mut s = Store::new(Bus::new(16));
+        let k = |b| ClePublique::depuis([b; 32]);
+        let mut r = Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
+        r.ajouter("pc".parse().unwrap(), k(2), Role::Confiance, vec![]);
+        s.apply(r.ecriture());
+        s.apply(annonce(1).ecriture(2));
+        let e = preparer(&s, 1, &put).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "`disque` demande un Ruche plus récent sur pc (0.1.0)"
+        );
+        s.apply(annonce(NIVEAU).ecriture(2));
+        s.apply(preparer(&s, 1, &put).unwrap().unwrap());
+        assert_eq!(s.niveau(), 2);
+        assert_eq!(preparer(&s, 1, &put), Ok(None));
     }
 
     /// Une nouveauté attend que toutes les machines sachent la lire, éteintes
