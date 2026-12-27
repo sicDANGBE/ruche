@@ -99,9 +99,9 @@ docs/guide-cluster.md                                                (nouveau)
 - `trait Service { fn appel(&self, de: Machine, genre: u8, corps: Vec<u8>) -> BoxFuture<Result<Vec<u8>, String>>; fn flux(&self, de: Machine, ouverture: Vec<u8>, f: Flux) -> BoxFuture<()>; }`.
 - `Lien::presences(&self) -> watch::Receiver<BTreeMap<u64, Presence>>`, `Presence { vu: Option<Instant>, aller_retour: Option<Duration>, version: String }`.
 
-- [ ] **Étape 1 : tests qui échouent** — `calls_cross_in_both_directions_on_one_connection` ; `slow_call_does_not_block_others` ; `stream_opens_toward_a_peer_that_cannot_be_dialed` (A n'a pas d'adresse pour B : B rappelle) ; `local_address_is_tried_first` ; `redials_after_cut` (délais 1, 2, 4 s avec horloge tokio en pause) ; `removed_machine_is_cut_at_once` ; `same_identity_twice_is_refused` (la première connexion vivante reste, `R1304` journalisé) ; `frame_over_8_mib_is_refused`.
-- [ ] **Étapes 2 et 3 :** trame = longueur sur 4 octets, numéro d'appel, genre, corps postcard ; 8 Mio au plus. Si les deux se sont appelées en même temps, garder la connexion ouverte par le plus petit `id`. Rappel d'un flux : jeton de 32 octets, valable 10 s, une fois.
-- [ ] **Étape 4 :** `SO_PRIORITY` 6 sur la connexion de contrôle. Tests verts. Commit `add the node link with calls, streams and dial-back`.
+- [x] **Étape 1 : tests qui échouent** — `calls_cross_in_both_directions_on_one_connection` ; `slow_call_does_not_block_others` ; `stream_opens_toward_a_peer_that_cannot_be_dialed` (A n'a pas d'adresse pour B : B rappelle) ; `local_address_is_tried_first` ; `redials_after_cut` (délais 1, 2, 4 s avec horloge tokio en pause) ; `removed_machine_is_cut_at_once` ; `same_identity_twice_is_refused` (la première connexion vivante reste, `R1304` journalisé) ; `frame_over_8_mib_is_refused`.
+- [x] **Étapes 2 et 3 :** trame = longueur sur 4 octets, numéro d'appel, genre, corps postcard ; 8 Mio au plus. Si les deux se sont appelées en même temps, garder la connexion ouverte par le plus petit `id`. Rappel d'un flux : jeton de 32 octets, valable 10 s, une fois.
+- [x] **Étape 4 :** `SO_PRIORITY` 6 sur la connexion de contrôle. Tests verts. Commit `add the node link with calls, streams and dial-back`.
 
 ### Tâche 4 : inviter et rejoindre
 

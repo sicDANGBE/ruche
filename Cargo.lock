@@ -2723,9 +2723,12 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "data-encoding",
+ "nix",
+ "postcard",
  "rcgen",
  "ring",
  "ruche-core",
+ "ruche-journal",
  "rustls",
  "serde",
  "serde_json",

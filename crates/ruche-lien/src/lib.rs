@@ -5,10 +5,16 @@
 //! cluster dit quelles clés sont admises ; aucun certificat n'expire.
 #![forbid(unsafe_code)]
 
+mod appel;
 mod identite;
+mod lien;
 pub mod tls;
+mod trame;
 
+pub use appel::{Attente, Flux, Service, TlsMachine, rejoindre};
 pub use identite::{Annuaire, ClePublique, Identite, Machine, Role};
+pub use lien::{Lien, Presence};
+pub use trame::MAX_CORPS;
 
 /// Erreur du lien entre machines.
 #[derive(Debug, thiserror::Error)]
@@ -24,4 +30,16 @@ pub enum LienError {
     /// Configuration TLS impossible.
     #[error("TLS entre machines : {0}")]
     Tls(String),
+    /// La machine demandée n'est pas reliée en ce moment.
+    #[error("machine injoignable")]
+    Absente,
+    /// Pas de réponse à temps, ou lien coupé avant : l'appel a pu aboutir.
+    #[error("pas de réponse de l'autre machine")]
+    SansReponse,
+    /// L'autre machine a répondu non.
+    #[error("{0}")]
+    Refus(String),
+    /// Message trop gros pour un appel.
+    #[error("message de {0} octets : 8 Mio au plus")]
+    TropGros(usize),
 }
