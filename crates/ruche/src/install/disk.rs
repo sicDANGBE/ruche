@@ -261,6 +261,28 @@ fn format(path: &str) -> Result<(), String> {
     run("mkfs.ext4", &args).map(drop)
 }
 
+/// Ajoute à un disque **démonté** les quotas qui font respecter la taille des
+/// volumes. `Err` : pourquoi il restera sans ; il marche quand même.
+fn add_quotas(disk: &Path) -> Result<(), String> {
+    let disk = &disk.display().to_string();
+    let about = run("dumpe2fs", &["-h", disk])?;
+    let features = about
+        .lines()
+        .find_map(|l| l.strip_prefix("Filesystem features:"));
+    if features.is_some_and(|f| f.split_whitespace().any(|w| w == "quota")) {
+        return Ok(());
+    }
+    // Sans ce module, un disque qui a des quotas ne se monte plus.
+    run("modprobe", &["-q", "quota_v2"]).map_err(|_| {
+        "ce noyau n'a pas le module quota_v2 (sur Ubuntu : paquet linux-generic, puis redémarrage)"
+    })?;
+    // Un premier passage qui répare rend 1 ; le second dit si le disque est sain.
+    run("e2fsck", &["-fp", disk]).or_else(|_| run("e2fsck", &["-fp", disk]))?;
+    let only_projects = "^usrquota,^grpquota,prjquota";
+    let args = ["-O", "quota,project", "-Q", only_projects, disk];
+    run("tune2fs", &args).map(drop)
+}
+
 fn reserve(f: &std::fs::File, size: u64) -> Result<(), String> {
     let all = rustix::fs::FallocateFlags::empty();
     rustix::fs::fallocate(f, all, 0, size).map_err(|e| format!("réservation de l'espace : {e}"))
@@ -317,6 +339,13 @@ impl Place {
             super::put(&to, unit::mount(p).as_bytes(), 0o644)?;
         }
         if !matches!(self, Place::Direct | Place::Mounted(_)) {
+            let unmounted = match self {
+                Place::Unit(p) => Some(p.as_path()),
+                p => p.fresh(),
+            };
+            if let Some(Err(e)) = unmounted.map(add_quotas) {
+                eprintln!("⚠ la taille des volumes ne sera pas imposée : {e}");
+            }
             run("systemctl", &["daemon-reload"])?;
             run("systemctl", &["enable", "--now", unit::MOUNT])?;
         }
