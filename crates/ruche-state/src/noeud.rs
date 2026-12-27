@@ -740,6 +740,11 @@ impl StateNode {
         self.gele.store(oui, Ordering::SeqCst);
     }
 
+    /// Où est gardé l'état d'avant le cluster.
+    pub fn ancien(&self) -> PathBuf {
+        avant(&self.dossier)
+    }
+
     /// Voir [`Store::arrets_ici`].
     pub fn arrets_ici(&self, arrets: BTreeMap<String, String>) {
         let s = self.store.write();

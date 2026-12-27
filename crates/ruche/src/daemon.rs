@@ -280,7 +280,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         state.clone(),
         local.clone(),
         audit.clone(),
-    )?;
+    )
+    .await?;
 
     let mut subsystems = None;
     let mut machines = None;

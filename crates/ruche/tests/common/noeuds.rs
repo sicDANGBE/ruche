@@ -126,6 +126,12 @@ impl Machine {
             .arg(&data)
             // Dix fois plus vite : élection 1,5 s, retour du maître 30 s.
             .env("RUCHE_TEST_ELECTION", "1500");
+        // Une seule fois : voir [`Machine::couper_a`].
+        let coupure = data.with_extension("coupure");
+        if let Ok(etape) = std::fs::read_to_string(&coupure) {
+            c.env("RUCHE_TEST_COUPURE", etape);
+            std::fs::remove_file(coupure).unwrap();
+        }
         if let Some(e) = &entree {
             e.ajouter(&mut c);
         }
@@ -151,6 +157,12 @@ impl Machine {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
         Machine::demarrer_avec(self.data.clone(), self.port, None, self.entree.clone())
+    }
+
+    /// Redémarre une machine qui se coupera net à cette étape du rattachement.
+    pub fn couper_a(self, etape: &str) -> Machine {
+        std::fs::write(self.data.with_extension("coupure"), etape).unwrap();
+        self.redemarrer()
     }
 
     pub fn commande(&self) -> Command {

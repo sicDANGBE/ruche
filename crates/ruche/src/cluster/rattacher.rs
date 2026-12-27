@@ -2,16 +2,34 @@
 //! oppose, et son entrée dans l'état du cluster en une seule écriture.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime};
 
-use ruche_config::{Kind, Listen, NamespaceSpec, Object, ObjectKey};
+use ruche_api::{Conflit, Rattachee, Sealer};
+use ruche_audit::{AuditEntry, Outcome};
+use ruche_config::{Kind, NamespaceSpec, Object, ObjectKey};
 use ruche_core::{Name, NamespacePath};
-use ruche_lien::Machine;
+use ruche_lien::{LienError, Machine};
 use ruche_net::PortRange;
-use ruche_state::{Annonce, Command, Store};
+use ruche_state::{Annonce, Applied, Command, Forme, Placement, StateError, Store};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use serde_json::json;
+use tokio::time::Instant;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::remise::cle_secret;
+use super::{APPEL, Cluster, RATTACHER, verrou};
+use crate::alloc::Alloc;
+use crate::keyring::Keyring;
+use crate::remise::{PROXY, cle_confiee, cle_secret, compte};
+
+/// Chez l'invitée : ses services sont peut-être déjà dans le cluster. Tant que
+/// ce n'est pas tranché, son état ne change plus.
+const PREPARE: &str = "rattachement";
+/// Secrets montrés pendant un débogage, à changer : voir `ruche_api`.
+const EXPOSE: &str = "expose/";
+/// Délai avant de renvoyer le même inventaire, refusé.
+const REPRISE: Duration = Duration::from_secs(10);
+/// Essais d'écriture quand l'état du cluster change en même temps.
+const ESSAIS: usize = 5;
 
 /// Ce qu'une machine apporte. Les secrets y sont en clair : il ne passe que par
 /// le lien, vers le maître.
@@ -31,6 +49,8 @@ pub(super) struct Inventaire {
     pub certificats: BTreeMap<String, Vec<u8>>,
     /// Ports de ses portes `tls`.
     pub ports: PortRange,
+    /// Secrets montrés pendant un débogage et pas changés depuis.
+    pub exposes: Vec<ObjectKey>,
 }
 
 impl std::fmt::Debug for Inventaire {
@@ -49,13 +69,56 @@ impl Zeroize for Inventaire {
     }
 }
 
-/// Une raison de ne rien rattacher.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Conflit {
-    /// Ce qui ne va pas.
-    pub quoi: String,
-    /// Quoi faire.
-    pub remede: String,
+/// Réponse du maître à un inventaire. Une erreur veut dire : rien n'est écrit.
+#[derive(Debug, Serialize, Deserialize)]
+enum Reponse {
+    /// Tout est dans l'état du cluster.
+    Fait,
+    /// Rien n'est écrit, et rien ne le sera.
+    Conflits(Vec<Conflit>),
+    /// Le maître ne sait pas si son écriture est passée.
+    Incertain,
+}
+
+/// Où en est le rattachement de cette machine.
+#[derive(Debug, Clone)]
+pub(super) enum Issue {
+    Fait(Rattachee),
+    Conflits(Vec<Conflit>),
+    Attente(String),
+}
+
+/// Dernier inventaire refusé.
+#[derive(Debug)]
+pub(super) struct Refusee {
+    revision: u64,
+    quand: Instant,
+    raison: String,
+}
+
+/// Marque d'une machine dont les services sont dans l'état.
+fn marque(id: u64) -> String {
+    format!("cluster/rattache/{id}")
+}
+
+/// Marque d'une machine qui a demandé à y entrer avec ses services.
+fn demande(id: u64) -> String {
+    format!("cluster/demande/{id}")
+}
+
+/// Vrai si les services de cette machine sont dans l'état.
+pub(super) fn rattachee(etat: &Store, id: u64) -> bool {
+    etat.blob(&marque(id)).is_some()
+}
+
+/// Coupe Ruche net à cette étape, dans les essais seulement.
+pub(super) fn coupure(etape: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var("RUCHE_TEST_COUPURE").is_ok_and(|e| e == etape) {
+        std::process::abort();
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = etape;
 }
 
 fn conflit(quoi: String, remede: impl Into<String>) -> Conflit {
@@ -99,7 +162,9 @@ pub(super) fn trier(etat: &Store) -> (Vec<Object>, Vec<String>) {
 ///
 /// Rien n'est à deviner d'une machine louée : elle ne peut ni changer un
 /// réglage du cluster, ni se servir d'un secret qu'elle n'apporte pas.
-pub(super) fn conflits(etat: &Store, de: &Machine, inv: &Inventaire) -> Vec<Conflit> {
+///
+/// `connus` : ports des portes `tls` du cluster.
+fn conflits(etat: &Store, de: &Machine, inv: &Inventaire, connus: &PortRange) -> Vec<Conflit> {
     let mut out = Vec::new();
     let apportes: BTreeMap<ObjectKey, &Object> = inv.objets.iter().map(|o| (o.key(), o)).collect();
     let mut essai = etat.copie();
@@ -157,7 +222,7 @@ pub(super) fn conflits(etat: &Store, de: &Machine, inv: &Inventaire) -> Vec<Conf
             ));
         }
         if let (Object::Porte(_), Some(port)) = (o, inv.ports.port(cle))
-            && !ports(etat).fixer(cle, port)
+            && !connus.clone().fixer(cle, port)
         {
             out.push(conflit(
                 format!("la porte {quoi} a le port {port}, déjà pris dans le cluster"),
@@ -185,10 +250,6 @@ fn article(k: Kind) -> &'static str {
         Kind::Envol => "l'envol",
         _ => "l'objet",
     }
-}
-
-fn ports(etat: &Store) -> PortRange {
-    crate::routes::ports_communs(etat).unwrap_or_default()
 }
 
 /// Vrai si le cluster a un service, un secret, une porte ou un envol dans `ns`
@@ -259,6 +320,412 @@ fn sorties_differentes(etat: &Store, apportes: &BTreeMap<ObjectKey, &Object>) ->
         .collect()
 }
 
+impl Cluster {
+    /// Chez l'invitée : confie ses services au cluster, avant de prendre une
+    /// copie de son état. Une erreur dit pourquoi ce n'est pas fait ; le maître
+    /// recommencera.
+    pub(super) async fn apporter(&self, de: &Machine, deja: bool) -> Result<Rattachee, String> {
+        let bilan = {
+            let (objets, laisses) = trier(&self.state.read());
+            let service = |o: &Object| match o {
+                Object::Service(s) => Some(format!("{}/{}", s.namespace, s.name)),
+                _ => None,
+            };
+            Rattachee {
+                services: objets.iter().filter_map(service).collect(),
+                laisses,
+                ancien: self.state.ancien().display().to_string(),
+            }
+        };
+        if deja {
+            return Ok(bilan);
+        }
+        let r = self.envoyer(de).await.map(|()| bilan);
+        if let Err(e) = &r
+            && !matches!(&*verrou(&self.issue), Some(Issue::Conflits(_)))
+        {
+            *verrou(&self.issue) = Some(Issue::Attente(e.clone()));
+        }
+        r
+    }
+
+    async fn envoyer(&self, de: &Machine) -> Result<(), String> {
+        let coffre = self.coffre.get().ok_or("démarrage en cours")?;
+        let incertain = self.prepare().map_err(|e| e.to_string())?;
+        if coffre.is_locked() {
+            return Err(match incertain {
+                true => {
+                    "coupée pendant qu'elle confiait ses services au cluster : déverrouillez-la \
+                     (`ruche unlock`, avec ses propres parts) pour finir"
+                }
+                false => {
+                    "elle a des services : déverrouillez-la (`ruche unlock`, avec ses propres \
+                     parts) pour qu'ils rejoignent le cluster"
+                }
+            }
+            .into());
+        }
+        let revision = self.state.read().revision();
+        if let Some(r) = &*verrou(&self.refusee)
+            && r.revision == revision
+            && r.quand.elapsed() < REPRISE
+        {
+            return Err(r.raison.clone());
+        }
+        // Ce qu'elle envoie ne doit plus changer ici.
+        self.state.geler(true).await;
+        let fait = self.proposer(de, coffre).await;
+        let (raison, tranche) = match fait {
+            Ok(Reponse::Fait) => {
+                coupure("reponse");
+                *verrou(&self.refusee) = None;
+                return Ok(());
+            }
+            Ok(Reponse::Conflits(c)) => {
+                let raison = raison(&c);
+                *verrou(&self.issue) = Some(Issue::Conflits(c));
+                (raison, true)
+            }
+            Ok(Reponse::Incertain) => ("le cluster n'a pas confirmé, nouvel essai".into(), false),
+            // L'appel a pu aboutir.
+            Err((e, false)) => (e, false),
+            // Rien n'est parti cette fois ; la fois d'avant, on ne sait pas.
+            Err((e, true)) => (e, !incertain),
+        };
+        if tranche {
+            self.degeler().await.map_err(|e| e.to_string())?;
+        }
+        *verrou(&self.refusee) = Some(Refusee {
+            revision,
+            quand: Instant::now(),
+            raison: raison.clone(),
+        });
+        Err(raison)
+    }
+
+    /// Envoie l'inventaire. L'erreur dit aussi si le maître n'a rien pu écrire.
+    async fn proposer(&self, de: &Machine, coffre: &Keyring) -> Result<Reponse, (String, bool)> {
+        let sans_effet = |e: String| (e, true);
+        let corps = {
+            let inv = Zeroizing::new(self.inventaire(coffre).map_err(sans_effet)?);
+            let corps = serde_json::to_vec(&*inv).map_err(|e| (e.to_string(), true))?;
+            Zeroizing::new(corps)
+        };
+        let marche = verrou(&self.marche).clone();
+        let marche = marche.ok_or_else(|| sans_effet("lien arrêté".into()))?;
+        let ecrit = self.local.ecrire(PREPARE, b"prepare");
+        ecrit.map_err(|e| (e.to_string(), true))?;
+        coupure("prepare");
+        let r = marche
+            .lien
+            .appeler(de.id, RATTACHER, corps.to_vec(), APPEL * 2)
+            .await;
+        match r {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| (e.to_string(), false)),
+            Err(e @ LienError::SansReponse) => Err((e.to_string(), false)),
+            Err(e) => Err((format!("{} ne prend pas ses services : {e}", de.nom), true)),
+        }
+    }
+
+    /// Vrai si ses services sont peut-être déjà dans le cluster.
+    fn prepare(&self) -> std::io::Result<bool> {
+        Ok(self.local.lire(PREPARE)?.is_some_and(|b| !b.is_empty()))
+    }
+
+    /// Son état change à nouveau : il est seul à compter, ou ne compte plus.
+    pub(super) async fn degeler(&self) -> std::io::Result<()> {
+        if self.prepare()? {
+            self.local.ecrire(PREPARE, b"")?;
+        }
+        self.state.geler(false).await;
+        Ok(())
+    }
+
+    /// Au démarrage : reprend un rattachement coupé.
+    pub(super) async fn retrouver(&self) -> std::io::Result<()> {
+        let seule = self.state.vue().is_ok_and(|v| v.forme == Forme::Seule);
+        match self.prepare()? && seule {
+            true => {
+                self.state.geler(true).await;
+                Ok(())
+            }
+            false => self.degeler().await,
+        }
+    }
+
+    /// Ce que cette machine apporte, secrets en clair.
+    fn inventaire(&self, coffre: &Keyring) -> Result<Inventaire, String> {
+        let verrouille = |_| "elle s'est verrouillée : `ruche unlock`".to_owned();
+        let mut inv = Inventaire {
+            annonce: Some(Annonce::ici()),
+            volumes: coffre.cles_de_volumes().map_err(verrouille)?,
+            ports: Alloc::load(&self.local).map_err(|e| e.to_string())?.ports,
+            ..Inventaire::default()
+        };
+        let mut labels = Vec::new();
+        {
+            let etat = self.state.read();
+            inv.objets = trier(&etat).0;
+            for o in &inv.objets {
+                let cle = o.key();
+                if let Object::Service(s) = o
+                    && let Some(par) = etat.stopped(&s.namespace, &s.name)
+                {
+                    let arret = (s.namespace.clone(), s.name.clone(), par.to_owned());
+                    inv.arretes.push(arret);
+                }
+                let revision = etat.get(&cle).map(|v| v.revision.to_string());
+                let expose = format!("{EXPOSE}{}/{}", cle.namespace, cle.name);
+                if cle.kind == Kind::Secret
+                    && etat.blob(&expose) == revision.as_deref().map(str::as_bytes)
+                {
+                    inv.exposes.push(cle);
+                }
+            }
+            let hotes = crate::edge::hosts(&etat, &Placement::Seule);
+            labels.extend(hotes.keys().map(|h| ruche_proxy::acme::cert_key(h)));
+            labels.push(ruche_proxy::acme::ACCOUNT_KEY.to_owned());
+        }
+        for o in &inv.objets {
+            let cle = o.key();
+            if cle.kind == Kind::Secret {
+                let v = coffre.lire_secret(&cle.namespace, &cle.name);
+                let v = v.map_err(|_| format!("secret illisible : {cle}"))?;
+                inv.valeurs.insert(cle.to_string(), v.to_vec());
+            }
+        }
+        for label in labels {
+            if let Some(v) = coffre.ouvrir_proxy(&label) {
+                inv.certificats.insert(label, v.to_vec());
+            }
+        }
+        Ok(inv)
+    }
+
+    /// Chez le maître : prend les services d'une machine inscrite qui n'a pas
+    /// encore sa copie de l'état. Tout est écrit d'un seul geste, ou rien.
+    pub(super) async fn rattacher(&self, de: &Machine, corps: Vec<u8>) -> Result<Vec<u8>, String> {
+        let corps = Zeroizing::new(corps);
+        let inv: Inventaire = serde_json::from_slice(&corps).map_err(|e| e.to_string())?;
+        let inv = Zeroizing::new(inv);
+        let r = self.adjoindre(de, &inv).await?;
+        serde_json::to_vec(&r).map_err(|e| e.to_string())
+    }
+
+    async fn adjoindre(&self, de: &Machine, inv: &Inventaire) -> Result<Reponse, String> {
+        let coffre = self.coffre.get().ok_or("démarrage en cours")?;
+        let _tour = self.tour.lock().await;
+        self.aligner_maitre().await.map_err(|e| e.message)?;
+        let r = self.registre.lire().filter(|r| !r.attend());
+        let r = r.ok_or("pas de cluster ici")?;
+        self.menee_ici(&r).map_err(|e| e.message)?;
+        if !self.copie() {
+            return Err("cluster en cours de création".into());
+        }
+        let nom = &de.nom;
+        if r.numero(de.id).is_none_or(|m| m.cle != de.cle) {
+            return Err(format!("{nom} n'est pas inscrite"));
+        }
+        let annonce = inv.annonce.as_ref().ok_or("version inconnue")?;
+        let v = self.state.vue().map_err(|e| e.to_string())?;
+        {
+            // Une machine qui a sa place ne donne plus d'ordres.
+            let etat = self.state.read();
+            let connue = Annonce::toutes(&etat).remove(&de.id).flatten().is_some();
+            let demandee = etat.blob(&demande(de.id)).is_some();
+            let placee = v.votants.contains(&de.id) || v.copies.contains(&de.id);
+            if !rattachee(&etat, de.id) && (placee || connue && !demandee) {
+                return Err(format!("{nom} a déjà sa place dans le cluster"));
+            }
+        }
+        if coffre.is_locked() {
+            return Err("cette machine est verrouillée, lancez-y `ruche unlock`".into());
+        }
+        // Une fois passée, tout ce qui a été écrit avant se lit ici.
+        let Command::PutBlob { key, value } = annonce.ecriture(de.id) else {
+            return Err("annonce illisible".into());
+        };
+        let entree = Command::PutBlobs(vec![(key, value), (demande(de.id), b"oui".to_vec())]);
+        self.state.write(entree).await.map_err(|e| e.to_string())?;
+        let mut trace = false;
+        for _ in 0..ESSAIS {
+            let (revision, connus) = {
+                let etat = self.state.read();
+                if rattachee(&etat, de.id) {
+                    return Ok(Reponse::Fait);
+                }
+                let connus = match crate::routes::ports_communs(&etat) {
+                    Some(p) => p,
+                    None => Alloc::load(&self.local).map_err(|e| e.to_string())?.ports,
+                };
+                let c = conflits(&etat, de, inv, &connus);
+                if !c.is_empty() {
+                    return Ok(Reponse::Conflits(c));
+                }
+                (etat.revision(), connus)
+            };
+            if !trace {
+                self.inscrire_rattachement(de, inv).await?;
+                trace = true;
+            }
+            let lot = self.lot(coffre, de, inv, revision, connus).await?;
+            match self.state.write(lot).await {
+                Ok(Applied::Lot { .. }) => {
+                    coupure("ecrit");
+                    ruche_journal::info!("{nom} rejoint le cluster avec ses services");
+                    return Ok(Reponse::Fait);
+                }
+                Ok(Applied::Perime { .. }) => {}
+                Err(
+                    e @ (StateError::TropTot(_) | StateError::Temoin | StateError::SansMajorite),
+                ) => return Err(e.to_string()),
+                Ok(_) | Err(_) => return Ok(Reponse::Incertain),
+            }
+        }
+        Err("l'état du cluster change sans cesse, nouvel essai".into())
+    }
+
+    async fn inscrire_rattachement(&self, de: &Machine, inv: &Inventaire) -> Result<(), String> {
+        let noms: Vec<String> = inv.objets.iter().map(|o| o.key().to_string()).collect();
+        let entree = AuditEntry {
+            at: SystemTime::now(),
+            actor: format!("noeud:{}", de.nom),
+            action: "node-rattacher".into(),
+            target: format!("noeud/{}", de.nom),
+            outcome: Outcome::Ok,
+            details: Some(json!({ "noms": noms })),
+        };
+        let r = self.audit.commit(entree).await;
+        r.map(drop).map_err(|e| e.to_string())
+    }
+
+    /// Tout ce qu'apporte `de`, en une seule écriture.
+    async fn lot(
+        &self,
+        coffre: &Keyring,
+        de: &Machine,
+        inv: &Inventaire,
+        attendu: u64,
+        mut ports: PortRange,
+    ) -> Result<Command, String> {
+        let verrouille = |_| "cette machine s'est verrouillée".to_owned();
+        let mut objets = Vec::new();
+        for o in &inv.objets {
+            // Le même des deux côtés : il reste à sa révision.
+            if self.state.read().get(&o.key()).is_some() {
+                continue;
+            }
+            let mut o = chez(o, de);
+            if let Object::Secret(s) = &mut o {
+                let cle = cle_secret(&s.namespace, &s.name);
+                let clair = inv.valeurs.get(&cle.to_string());
+                let clair = clair.ok_or_else(|| format!("sans sa valeur : {cle}"))?;
+                coffre
+                    .ensure_ns_key(&s.namespace)
+                    .await
+                    .map_err(verrouille)?;
+                s.source = coffre.seal(&cle, clair).map_err(verrouille)?;
+            }
+            if let (Object::Porte(_), Some(port)) = (&o, inv.ports.port(&o.key())) {
+                ports.fixer(&o.key(), port);
+            }
+            objets.push(o);
+        }
+        let mut blobs = vec![(marque(de.id), Vec::new())];
+        for (ns, nom, par) in &inv.arretes {
+            if let Command::PutBlob { key, value } = Command::stop(ns, nom, par) {
+                blobs.push((key, value));
+            }
+        }
+        for (ns, cle) in &inv.volumes {
+            let ns: NamespacePath = ns.parse().map_err(|_| format!("namespace `{ns}`"))?;
+            let label = cle_confiee(de.id, &ns);
+            let scelle = coffre.sceller(&label, cle)?;
+            blobs.push((label, scelle));
+        }
+        for cle in &inv.exposes {
+            let expose = format!("{EXPOSE}{}/{}", cle.namespace, cle.name);
+            blobs.push((expose, (attendu + 1).to_string().into_bytes()));
+        }
+        let (ici, sien) = {
+            let etat = self.state.read();
+            let sien = match self.state.placement(&etat) {
+                Placement::Cluster { registre, .. } => compte(&Placement::Cluster {
+                    moi: de.id,
+                    registre,
+                }),
+                _ => return Err("copie de l'état en cours".into()),
+            };
+            let mut essai = etat.copie();
+            essai.essayer(Command::Lot {
+                attendu,
+                objets: objets.clone(),
+                retires: Vec::new(),
+                blobs: Vec::new(),
+            });
+            let registre = self.registre.lire().ok_or("pas de cluster ici")?;
+            let place = Placement::Cluster {
+                moi: de.id,
+                registre,
+            };
+            (crate::edge::hosts(&essai, &place), sien)
+        };
+        for (label, clair) in &inv.certificats {
+            let label = match label.strip_prefix("acme/cert/") {
+                // Le certificat d'un nom qu'elle ne sert pas ne la regarde pas.
+                Some(h) if !ici.contains_key(h) => continue,
+                Some(_) => label,
+                None if label == ruche_proxy::acme::ACCOUNT_KEY => &sien,
+                None => continue,
+            };
+            let cle = format!("{PROXY}{label}");
+            if self.state.read().blob(&cle).is_none() {
+                blobs.push((cle, coffre.sceller(label, clair)?));
+            }
+        }
+        if !ports.assigned_ports().is_empty() {
+            let texte = serde_json::to_vec(&ports).map_err(|e| e.to_string())?;
+            blobs.push((crate::routes::PORTS.into(), texte));
+        }
+        Ok(Command::Lot {
+            attendu,
+            objets,
+            retires: Vec::new(),
+            blobs,
+        })
+    }
+
+    /// Un rattachement refusé puis abandonné (services supprimés) : la machine a
+    /// pris sa place sans rien apporter, et n'apportera plus rien.
+    pub(super) fn sans_suite(&self, id: u64) {
+        let ouverte = {
+            let etat = self.state.read();
+            etat.blob(&demande(id)).is_some() && !rattachee(&etat, id)
+        };
+        if ouverte {
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                let marquee = Command::PutBlob {
+                    key: marque(id),
+                    value: Vec::new(),
+                };
+                if let Err(e) = state.write(marquee).await {
+                    ruche_journal::detail!("machine {id} : {e}");
+                }
+            });
+        }
+    }
+}
+
+/// Les conflits en une ligne, pour `ruche node`.
+fn raison(c: &[Conflit]) -> String {
+    let quoi: Vec<&str> = c.iter().map(|c| &*c.quoi).collect();
+    format!(
+        "ses services restent chez elle : {} ; remèdes : `ruche join` sur elle, avec la même carte",
+        quoi.join(" ; ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,13 +782,17 @@ mod tests {
         (s, r.numero(pc).unwrap().clone())
     }
 
+    fn connus(etat: &Store) -> PortRange {
+        crate::routes::ports_communs(etat).unwrap_or_default()
+    }
+
     fn vus(la: &[Object], ici: &[Object]) -> Vec<Conflit> {
         let (etat, pc) = cluster(la);
         let inv = Inventaire {
             objets: ici.to_vec(),
             ..Inventaire::default()
         };
-        conflits(&etat, &pc, &inv)
+        conflits(&etat, &pc, &inv, &connus(&etat))
     }
 
     fn un(la: &[Object], ici: &[Object], quoi: &str, remede: &str) {
@@ -405,7 +876,7 @@ mod tests {
         let Object::Porte(p) = &mut site else {
             unreachable!()
         };
-        let Listen::Https { http, .. } = &mut p.listen else {
+        let ruche_config::Listen::Https { http, .. } = &mut p.listen else {
             unreachable!()
         };
         // Permis chez elle par sa propre `policy`.
@@ -444,13 +915,13 @@ mod tests {
             ports: siens,
             ..Inventaire::default()
         };
-        let c = conflits(&etat, &pc, &inv);
+        let c = conflits(&etat, &pc, &inv, &connus(&etat));
         assert_eq!(c.len(), 1, "{c:#?}");
         assert!(c[0].quoi.contains("port 30010"), "{c:#?}");
         // Un port libre lui reste.
         inv.ports = PortRange::default();
         assert!(inv.ports.fixer(&porte("jardin").key(), 30020));
-        assert_eq!(conflits(&etat, &pc, &inv), []);
+        assert_eq!(conflits(&etat, &pc, &inv, &connus(&etat)), []);
     }
 
     /// Une machine louée obtiendrait sinon les secrets des autres.

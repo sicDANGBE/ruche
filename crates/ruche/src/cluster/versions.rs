@@ -20,6 +20,9 @@ pub(super) struct Offre {
     /// Sa copie est fausse : l'effacer et la refaire.
     #[serde(default)]
     pub refaire: bool,
+    /// Ses services sont déjà dans l'état du cluster.
+    #[serde(default)]
+    pub rattachee: bool,
     /// Registre que suit le maître.
     pub registre: Registre,
     /// Dernière entrée du journal du maître : la copie est entière une fois
