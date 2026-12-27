@@ -5,8 +5,9 @@
 
 use std::io::IsTerminal;
 
-use chrono::{DateTime, Datelike, Local, TimeZone};
 use clap::ValueEnum;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, Zoned};
 use ruche_journal::{Entry, Level};
 
 /// Quand mettre un journal en forme et en couleur.
@@ -128,23 +129,23 @@ pub(crate) fn plain(s: &str) -> String {
     crate::logs::clean(s, false)
 }
 
-fn local(ms: u64) -> DateTime<Local> {
-    let at = Local.timestamp_millis_opt(ms.try_into().unwrap_or(i64::MAX));
-    at.single().unwrap_or_default()
+fn local(ms: u64) -> Zoned {
+    let at = Timestamp::from_millisecond(ms.try_into().unwrap_or(i64::MAX));
+    at.unwrap_or_default().to_zoned(TimeZone::system())
 }
 
 /// Date et heure de cette machine.
 pub(crate) fn date(ms: u64) -> String {
-    local(ms).format("%Y-%m-%d %H:%M:%S").to_string()
+    local(ms).strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 /// Décalage de l'heure affichée, par exemple `UTC+01:00`.
 pub(crate) fn zone() -> String {
-    Local::now().format("UTC%:z").to_string()
+    Zoned::now().strftime("UTC%:z").to_string()
 }
 
 fn time(ms: u64) -> String {
-    local(ms).format("%H:%M:%S").to_string()
+    local(ms).strftime("%H:%M:%S").to_string()
 }
 
 fn day(ms: u64) -> String {
@@ -166,9 +167,9 @@ fn day(ms: u64) -> String {
         "décembre",
     ];
     let d = local(ms);
-    let name = DAYS[d.weekday().num_days_from_monday() as usize];
+    let name = DAYS[d.weekday().to_monday_zero_offset() as usize];
     let first = if d.day() == 1 { "er" } else { "" };
-    let month = MONTHS[d.month0() as usize];
+    let month = MONTHS[d.month() as usize - 1];
     format!("{name} {}{first} {month} {}", d.day(), d.year())
 }
 
@@ -564,8 +565,9 @@ mod tests {
     #[test]
     fn days_are_in_french() {
         let ms = |y, m, d| {
-            let t = Local.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap();
-            t.timestamp_millis() as u64
+            let t = jiff::civil::date(y, m, d).at(12, 0, 0, 0);
+            let t = t.to_zoned(TimeZone::system()).unwrap();
+            t.timestamp().as_millisecond() as u64
         };
         assert_eq!(day(ms(2026, 12, 27)), "dimanche 27 décembre 2026");
         assert_eq!(day(ms(2027, 2, 1)), "lundi 1er février 2027");

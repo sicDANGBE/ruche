@@ -807,6 +807,13 @@ fn logs_of_the_daemon_by_level() {
     assert!(!ok && e.contains("`2h`"), "{e}");
     let (_, _, e) = out(&absent, &["--data", data]);
     assert!(e.contains("le démon ne répond pas"), "{e}");
+    // À l'heure de la machine.
+    if Path::new("/usr/share/zoneinfo/Europe/Paris").exists() {
+        let mut c = ruche(&absent);
+        c.args(["logs", "--niveau", "erreur", "--data", data]);
+        let (o, _) = outputs(c.env("TZ", "Europe/Paris"));
+        assert!(o.contains("1970-01-01 01:00:02"), "{o}");
+    }
     let (ok, _, e) = out(&absent, &["--data", "/nulle/part"]);
     assert!(!ok && e.contains("ruche server"), "{e}");
 
