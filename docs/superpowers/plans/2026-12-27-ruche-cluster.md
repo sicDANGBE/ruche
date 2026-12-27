@@ -19,14 +19,14 @@
 - Nouvelles variantes de `Command` et `Applied` **à la fin** ; nouveaux champs d'objets en `#[serde(default)]` ; `Snapshot` inchangé, le reste va dans les blobs `cluster/…`.
 - Codes d'erreur `R15xx`. Jamais de clé maître, de valeur de secret ni de jeton dans un journal ou l'audit.
 - Protocole `ruche-noeud/1`, TLS 1.3 seulement, certificat présenté des deux côtés, clé publique comparée au registre.
-- Délais : invitation 15 min ; battement 1 s ; délai openraft `15 000 à 16 000 ms`, soit 30 s environ avant reprise (l'essai montre 1,5 à 2 fois le délai) ; témoin 60 s ; retour du maître choisi après 5 min ; absent après 45 s ; rappel 1, 2, 4… 60 s ; écriture sans majorité refusée après 5 s.
+- Délais : battement 1 s ; délai openraft `15 000 à 16 000 ms`, soit 30 s environ avant reprise (l'essai montre 1,5 à 2 fois le délai) ; témoin 60 s ; retour du maître choisi après 5 min ; absent après 45 s ; rappel 1, 2, 4… 60 s ; écriture sans majorité refusée après 5 s.
 - Au repos : 1 Mio et 0,1 % d'un cœur au plus par machine reliée.
 - Tests root : `#[ignore]`, par `scripts/it-vm.sh` (« VM »). Tests à trois machines : `scripts/it-cluster.py` (tâche 5), « 3M » dans les tâches.
 
 ## Points d'attention pour la revue
 
 1. **Une écriture part, la majorité tombe avant la réponse** : ne pas dire « refusé » alors qu'elle peut aboutir. Message « résultat inconnu, relancez la même commande », sans effet en double. Test en tâche 10.
-2. **Horloges décalées** entre machines (PC sorti de veille) : ni l'invitation ni la présence ne doivent s'y fier ; tout délai est mesuré par une seule machine. Test en tâche 4.
+2. **Horloges décalées** entre machines (PC sorti de veille) : ni l'arrivée ni la présence ne doivent s'y fier ; tout délai est mesuré par une seule machine. Test en tâche 4.
 3. **Même compte Unix, deux personnes** : uid 1000 sur le PC et sur dsm01. Test en tâche 12.
 4. **`ruche rekey` pendant que le PC est éteint** : à son retour il a l'ancienne clé en mémoire ou sur ses parts. Il doit se verrouiller et le dire. Test en tâche 13.
 5. **Disque copié et deux machines avec la même identité** : la seconde est refusée et le journal le dit, au lieu de se disputer le lien. Test en tâche 3.
@@ -105,6 +105,8 @@ docs/guide-cluster.md                                                (nouveau)
 
 ### Tâche 4 : inviter et rejoindre
 
+**Remplacée par la tâche 4 bis** : plus aucun jeton. Le registre et le lien restent.
+
 **Fichiers :** créer `ruche-state/src/registre.rs`, `ruche/src/cluster/{mod,rejoindre}.rs`, `ruche-api/src/noeud.rs`, `ruche-cli/src/noeud.rs` ; `ruche-cli/src/{lib,aide}.rs`, `ruche/src/daemon.rs` ; tests `ruche/tests/cluster.rs`.
 
 **Interfaces, produit :**
@@ -117,17 +119,15 @@ docs/guide-cluster.md                                                (nouveau)
 - [x] **Étapes 2 et 3 :** pendant l'invitation, un client dont la clé est inconnue n'est admis que pour un seul appel, `Rejoindre { secret, cle, version }`, sur une configuration TLS à part. Les anciens dossiers `state/` et `master.check` de l'invité passent dans `avant-cluster-<date>/`.
 - [x] **Étape 4 :** audit `node-invite` et `node-join` sans jeton. Tests verts. Commit `add node invite and join`.
 
-### Tâche 4 bis : inviter une machine exposée depuis une machine cachée
+### Tâche 4 bis : des cartes publiques à la place du jeton
 
-Ajoutée le 2026-12-27 (spec §8.2) : dsm01 peut n'avoir aucun port ouvert.
+Remplace l'invitation de la tâche 4, à la demande de romeo le 2026-12-27 (spec §4.3) : un jeton volé doit être inutilisable, et l'arrivée automatisable.
 
-**Fichiers :** `ruche/src/cluster/{mod,rejoindre}.rs`, `ruche-api/src/noeud.rs`, `ruche-cli/src/{lib,noeud}.rs` ; tests `ruche/tests/cluster.rs`.
+**Fichiers :** `ruche/src/cluster/{mod,carte}.rs`, `ruche-state/src/registre.rs`, `ruche-api/src/noeud.rs`, `ruche-cli/src/{lib,noeud}.rs`, `deploy/ansible/relier.yml` ; `ruche-lien` perd `rejoindre` et l'ouverture aux inconnues ; tests `ruche/tests/cluster.rs`, `it-cluster.py`.
 
-**Interfaces, produit :** `POST /v1/rejoindre/attente { adresses } -> { jeton, adresses }` ; `Invitation.jeton: Option<String>` ; jeton `ruche2.` de même forme que `ruche1.` ; CLI `ruche join --attendre [--adresse hôte:port]…` et `ruche node invite <nom> [--temoin] --jeton <jeton>` (jeton demandé, caché, si la valeur est `-`).
+**Interfaces, produit :** `Carte { cle, adresses }`, texte `ruche1.` + base64url(postcard + 4 octets de contrôle) ; `POST /v1/noeuds/carte`, `POST /v1/noeuds { machines, complete, retirer, adresses }`, `POST` et `DELETE /v1/rejoindre` ; `Registre::provisoire` (génération 0) en attendant celui de la marraine ; CLI `node carte`, `node add`, `node apply -f`, `join <carte>`, `join --annuler`.
 
-- [x] **Étape 1 : tests qui échouent** — `hidden_machine_invites_an_exposed_one` (la machine qui invite n'a aucune adresse joignable) ; `waiting_token_works_once` ; `waiting_token_is_not_a_join_token` et l'inverse (`R1502`) ; `waiting_refused_when_services_exist` (`R1503`) ; `failed_call_does_not_register_the_machine` ; `waiting_machine_refuses_a_registry_without_its_key`.
-- [x] **Étapes 2 et 3 :** la machine qui attend n'admet qu'un appel `Rejoindre { secret, registre }`. Celle qui invite n'inscrit la nouvelle qu'après son accord ; une réponse perdue se redemande avec le même jeton.
-- [x] **Étape 4 :** audit des deux côtés, sans jeton. Tests verts. Commit `let a hidden machine invite an exposed one`.
+- [x] **Tests :** `cards_link_machines_in_any_order` ; `either_side_may_be_hidden` ; `bad_cards_change_nothing` ; `stolen_cards_open_nothing` ; `a_changed_key_is_never_accepted_silently` ; `machines_file_declares_the_cluster` ; `nothing_is_readable_on_the_wire` ; `man_in_the_middle_is_refused` ; `join_refused_when_services_exist`. Commit `replace invitation tokens with public machine cards`.
 
 ### Tâche 5 : voir, exclure, changer de port, et le banc à trois machines
 
@@ -137,10 +137,10 @@ Ajoutée le 2026-12-27 (spec §8.2) : dsm01 peut n'avoir aucun port ouvert.
 - `GET /v1/noeuds`, `DELETE /v1/noeuds/<nom>`, `PUT /v1/noeuds/<nom>/port` ; CLI `ruche node`, `node evict`, `node port`.
 - `it-cluster.py` : trois démons dans trois espaces réseau d'une même machine, `maison` (dsm01 et pc) derrière un NAT nftables, `vps` avec une adresse publique ; fonctions `couper(a, b)`, `retablir()`, `tuer(m)`, `demarrer(m)`, `ruche(m, *args)`.
 
-- [ ] **Étape 1 : tests qui échouent** — rendu exact du tableau de la spec §2 ; `evict_cuts_the_link_and_lists_received_secrets` ; `cannot_evict_yourself` (`R1505`) ; 3M : `three_machines_join_with_two_commands_each`, `box_cut_then_back`, `reserved_port_replaces_443`.
-- [ ] **Étapes 2 et 3 :** avec un port réservé, une écoute de plus et sa règle nftables dans `open_ports`. `ruche install` cite la règle à ajouter si un pare-feu est actif, et le 443 du panneau de l'hébergeur sur une adresse publique.
-- [ ] **Étape 4 :** refaire la mesure du §3.2 dans `it-cluster.py --mesure` et reporter les chiffres dans la spec. **Si rouvrir le lien dépasse 5 s au pire sous 800 visiteurs/s, prévenir romeo : sa règle demande alors un port réservé.**
-- [ ] **Étape 5 :** `docs/guide-cluster.md`, partie « relier ». Commit `add node list, evict and port`. **Pull request de l'étape 1.**
+- [x] **Étape 1 : tests qui échouent** — rendu exact du tableau de la spec §2 ; `evict_cuts_the_link_and_lists_received_secrets` ; `cannot_evict_yourself` (`R1505`) ; 3M : `three_machines_join_with_two_commands_each`, `box_cut_then_back`, `reserved_port_replaces_443`.
+- [x] **Étapes 2 et 3 :** avec un port réservé, une écoute de plus et sa règle nftables dans `open_ports`. `ruche install` cite la règle à ajouter si un pare-feu est actif, et le 443 du panneau de l'hébergeur sur une adresse publique.
+- [x] **Étape 4 :** refaire la mesure du §3.2 dans `it-cluster.py --mesure` et reporter les chiffres dans la spec. **Si rouvrir le lien dépasse 5 s au pire sous 800 visiteurs/s, prévenir romeo : sa règle demande alors un port réservé.**
+- [x] **Étape 5 :** `docs/guide-cluster.md`, partie « relier ». Commit `add node list, evict and port`. **Pull request de l'étape 1.**
 
 ---
 
@@ -319,7 +319,7 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.2).
 | §6 rattacher | 16, 17 |
 | §7 `node sauver` | 11 |
 | §8.1 entrée par n'importe quelle machine | 14 bis |
-| §8.2 machine cachée qui invite ; entrées, répartiteur, CAA | 4 bis ; 14 ter |
+| §8.2 machine cachée, rien en clair ; entrées, répartiteur, CAA | 4 bis ; 14 ter |
 | §8.2 relais entre machines cachées, changement de clé | plan suivant |
 | §7 `move`, `node replace` ; §8 entre services, `node` sur une porte | plan suivant |
 | §10 contraintes, audit, versions | 3 (version annoncée), 5, 11, 18 |

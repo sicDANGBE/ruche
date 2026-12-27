@@ -357,8 +357,8 @@ impl Cluster {
     /// Fait passer les liens d'une machine par un port réservé ; 443 : partagé
     /// avec les sites, comme au départ.
     async fn changer_port(&self, nom: &str, port: u16) -> Result<(), NoeudError> {
-        // 30010 à 30299 : ports dédiés des portes `tls`.
-        if port == 80 || port == 0 || (30_010..=30_299).contains(&port) {
+        // 30000 : administration à distance ; 30010 à 30299 : portes `tls`.
+        if [0, 80, 30_000].contains(&port) || (30_010..=30_299).contains(&port) {
             return Err(NoeudError::new(
                 "R1513",
                 format!("port {port} déjà réservé à un autre usage"),

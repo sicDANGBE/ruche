@@ -42,6 +42,10 @@ struct Banc {
 
 /// 443 d'une machine en cluster, limité à une requête par seconde et par IP.
 async fn banc() -> Banc {
+    banc_limite(1).await
+}
+
+async fn banc_limite(rate_limit_per_ip: u32) -> Banc {
     let pki = Pki::new();
     let id = || Identite::ouvrir(tempfile::tempdir().unwrap().path()).unwrap();
     let (ici, autre) = (id(), id());
@@ -60,7 +64,7 @@ async fn banc() -> Banc {
     let certs = StaticCerts::default();
     certs.insert("a.test", pki.leaf("a.test"));
     let (table, rx) = watch::channel(Arc::new(RouteTable {
-        rate_limit_per_ip: 1,
+        rate_limit_per_ip,
         https: vec![HttpsRoute {
             namespace: "m".into(),
             host: "a.test".into(),
@@ -144,4 +148,57 @@ async fn silent_client_blocks_nobody() {
     let b = banc().await;
     let _muet = TcpStream::connect(b.addr).await.unwrap();
     assert!(b.machine().await.is_ok());
+}
+
+/// Mesure (spec §3.2), à lancer en `--release` : temps pour rouvrir le lien
+/// pendant que 800 nouveaux visiteurs par seconde ouvrent le même 443.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mesure de 20 s"]
+async fn reconnecting_under_800_visitors_per_second() {
+    let mut b = banc_limite(0).await;
+    let (addr, pki) = (b.addr, Arc::new(Client::new(&b.pki)));
+    let servis = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let compte = servis.clone();
+    let charge = tokio::spawn(async move {
+        let mut tic = tokio::time::interval(Duration::from_micros(12_500));
+        loop {
+            tic.tick().await;
+            for _ in 0..10 {
+                let (c, n) = (pki.clone(), compte.clone());
+                tokio::spawn(async move {
+                    if c.get(addr, "a.test", "/").await.is_ok() {
+                        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (debut, avant) = (
+        std::time::Instant::now(),
+        servis.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let mut temps = Vec::new();
+    while debut.elapsed() < Duration::from_secs(18) {
+        let t = std::time::Instant::now();
+        let mut m = b.machine().await.unwrap();
+        m.write_all(b"x").await.unwrap();
+        let (mut s, _) = b.recues.recv().await.unwrap();
+        s.read_exact(&mut [0u8; 1]).await.unwrap();
+        temps.push(t.elapsed());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let servis = servis.load(std::sync::atomic::Ordering::Relaxed) - avant;
+    charge.abort();
+    temps.sort();
+    let (milieu, pire) = (temps[temps.len() / 2], temps[temps.len() - 1]);
+    println!(
+        "visiteurs/s : {:.0} ; rouvrir le lien : {milieu:?}, pire {pire:?} sur {}",
+        servis as f64 / debut.elapsed().as_secs_f64(),
+        temps.len()
+    );
+    assert!(
+        pire < Duration::from_secs(5),
+        "le 443 ne suffit plus : {pire:?}"
+    );
 }

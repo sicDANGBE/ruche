@@ -1,0 +1,61 @@
+# Relie en cluster les serveurs de l'inventaire. Rejouable : ne change rien si
+# tout est déjà relié. Aucun secret : chaque machine crée sa clé et la garde.
+#
+#   ansible-playbook relier.yml                          inscrit et relie
+#   ansible-playbook relier.yml -e ruche_retirer=true    retire aussi les machines
+#                                                        absentes de l'inventaire
+#
+# Voir ../../docs/guide-cluster.md.
+- name: Relier les machines
+  hosts: ruche
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    ruche: "{{ ruche_commande | default('ruche') }}"
+  tasks:
+    - name: Vérifier le maître choisi
+      ansible.builtin.assert:
+        that: ruche_maitre is defined and ruche_maitre in groups['ruche']
+        fail_msg: "Mettez dans `ruche_maitre` le nom d'inventaire de la machine maître"
+      run_once: true
+
+    # Lue par SSH : c'est lui qui garantit que la carte n'est pas remplacée.
+    - name: Lire la carte de chaque machine
+      ansible.builtin.command:
+        cmd: "{{ ruche }} node carte {{ ruche_adresses | default([]) | map('regex_replace', '^', '--adresse ') | join(' ') }}"
+      register: ruche_carte
+      changed_when: false
+
+    - name: Inscrire les machines sur le maître
+      ansible.builtin.command:
+        cmd: "{{ ruche }} node apply -f /dev/stdin {{ '--retirer' if ruche_retirer | default(false) | bool else '' }}"
+        stdin: |
+          {% for m in groups['ruche'] %}
+          [machines.{{ m }}]
+          carte = "{{ hostvars[m].ruche_carte.stdout }}"
+          temoin = {{ 'true' if hostvars[m].ruche_temoin | default(false) | bool else 'false' }}
+          {% endfor %}
+      when: inventory_hostname == ruche_maitre
+      register: ruche_inscription
+      changed_when: "ruche_inscription.stdout is search(': (inscrite|remplacée|retirée|nouvelles)')"
+
+    - name: Montrer ce qui a changé
+      ansible.builtin.debug:
+        msg: "{{ ruche_inscription.stdout_lines + ruche_inscription.stderr_lines | select('search', 'gardées') | list }}"
+      when: inventory_hostname == ruche_maitre
+
+    - name: Rejoindre le maître
+      ansible.builtin.command:
+        cmd: "{{ ruche }} join {{ hostvars[ruche_maitre].ruche_carte.stdout }}"
+      when: inventory_hostname != ruche_maitre
+      changed_when: false
+
+    - name: Attendre que tout soit relié
+      ansible.builtin.command:
+        cmd: "{{ ruche }} node --json"
+      register: ruche_vue
+      changed_when: false
+      until: (ruche_vue.stdout | from_json).noeuds | selectattr('presente') | length >= groups['ruche'] | length
+      retries: 40
+      delay: 2

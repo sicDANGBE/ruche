@@ -36,14 +36,17 @@ de ses volumes sont perdues comme aujourd'hui.
 ## 2. À quoi ça ressemble
 
 ```console
-romeo@dsm01$ sudo ruche node invite ionos --temoin
-Sur l'autre machine, dans les 15 minutes :
+romeo@dsm01$ sudo ruche node carte
+ruche1.9sX…Qk
 
-  sudo ruche join ruche1.8Kq…f3
+root@ionos$ sudo ruche join ruche1.9sX…Qk
+✓ en attente de la machine d'empreinte 5f0c…e1, seule acceptée
+Sur elle, si ce n'est pas déjà fait :
 
-root@ionos$ sudo ruche join ruche1.8Kq…f3
-✓ dsm01 joint par maison.example.org:443, identité vérifiée
-✓ cette machine s'appelle « ionos » et a rejoint le cluster
+  sudo ruche node add <nom> ruche1.bT4…zA
+
+romeo@dsm01$ sudo ruche node add ionos ruche1.bT4…zA --temoin
+✓ ionos : inscrite
 
 romeo@dsm01$ ruche node
 NOM     RÔLE     ÉTAT                    SERVICES  VERSION
@@ -107,6 +110,10 @@ deux ports, il ne prédit pas les temps réels.
   panneau IONOS et une dans `ufw` sur dsm01, pour que le PC le joigne.
 - **Attaque par saturation du 443** : seul cas où un port à part aide vraiment, car le
   pare-feu peut n'y admettre que les machines connues.
+
+- **Refait dans Ruche** à l'étape 1 (vrai proxy, vrai lien, une machine à 4 cœurs qui joue aussi
+  les visiteurs) : 767 nouveaux visiteurs par seconde servis, lien rouvert en 76 ms (médiane) et
+  1,1 s au pire sur 117 essais. Sous la limite de 5 s : le 443 reste le choix par défaut.
 
 **Retenu : 443**, avec trois précautions : les échanges du cluster ne traversent pas Pingora
 et ne comptent pas dans la limite de débit des visiteurs ; le contrôle a sa propre connexion,
@@ -182,13 +189,34 @@ change.
   l'ordre, la locale d'abord : le PC joint dsm01 sans sortir de la maison.
 - Un visiteur sans clé connue n'atteint rien : la poignée de main échoue avant tout échange.
 
-### 4.3 L'invitation
+### 4.3 L'arrivée d'une machine
 
-`ruche node invite <nom> [--adresse hôte:port]` donne un jeton valable 15 minutes, une seule
-fois : adresses de la machine qui invite, empreinte de sa clé, secret à usage unique. Sans `--adresse`,
-Ruche propose les noms des portes de dsm01, déjà joignables d'Internet, et son adresse
-locale. `ruche join` sans jeton le demande au clavier, pour ne pas le laisser dans
-l'historique. Rien n'est changé sur la nouvelle machine avant que tout soit vérifié.
+Révisé le 2026-12-27 à la demande de romeo : un jeton volé doit être inutilisable, et
+l'installation doit pouvoir venir d'un dépôt git ou d'Ansible. **Il n'y a donc plus de jeton
+secret : rien à voler.**
+
+- Chaque machine a une **carte** publique : sa clé publique et ses adresses (`ruche node carte`).
+  La clé privée est créée sur la machine et n'en sort jamais.
+- `ruche node add <nom> <carte>`, sur la machine qui a créé le cluster, inscrit cette clé
+  précise. `ruche join <carte>`, sur la nouvelle, n'accepte plus que cette autre clé précise.
+  L'ordre ne compte pas, refaire la même commande ne change rien.
+- Chaque côté prouve sa clé privée. Qui trouve l'adresse, ou vole toutes les cartes, n'obtient
+  rien : la poignée de main TLS échoue avant le premier octet utile. L'entrée n'est jamais
+  ouverte à une machine inconnue, même un instant.
+- **Ce qui reste à protéger est l'authenticité de la carte**, pas son secret : si quelqu'un la
+  remplace en chemin par la sienne, c'est lui qui est inscrit. Elle se copie donc par SSH, qui
+  vérifie déjà le serveur, ou par un dépôt dont les changements sont relus. Les deux commandes
+  montrent la même empreinte.
+- Un nom déjà inscrit avec une autre clé est **refusé** (`R1505`), sauf `--remplacer` : machine
+  réinstallée, ou quelqu'un qui se fait passer pour elle.
+- Une seule des deux machines a besoin d'être joignable, l'une ou l'autre.
+
+**Depuis un dépôt** : `ruche node apply -f machines.toml`, une table `[machines.<nom>]` par
+machine avec `carte` et `temoin`. Sans secret, sans question posée. Tout passe ou rien ne change.
+Une machine absente du fichier ou dont la clé a changé est seulement signalée ; `--retirer`
+l'exclut ou la remplace. Peut l'appliquer : un administrateur de Ruche sur la machine qui a créé
+le cluster. **Qui peut modifier le dépôt peut donc faire entrer une machine** : protéger la
+branche et relire. `deploy/ansible/relier.yml` fait tout, cartes comprises, par SSH.
 
 ### 4.4 Placement
 
@@ -400,7 +428,7 @@ la clé présentée à celle du registre, exactement.
 | Où il se place | Ce qui l'arrête |
 |---|---|
 | Entre deux machines | sa clé n'est pas au registre : la poignée de main échoue des deux côtés. Un proxy d'entreprise qui « inspecte » le TLS coupe le lien, il ne le lit pas |
-| Au premier contact (`join`) | le jeton contient la clé de la machine qui invite, et un secret qui prouve l'invité. Il ne faut pas passer le jeton par un canal lu par d'autres : qui le vole peut entrer à la place de l'invité, une fois, dans les 15 minutes. Cela se voit : le vrai `join` échoue (`R1501`), et l'arrivée est auditée. Remède : `node evict` |
+| Au premier contact | chaque machine attend une clé précise, donnée par la carte de l'autre (§4.3). Voler une carte ne sert à rien. La remplacer en chemin suppose d'avoir déjà percé SSH ou le dépôt, et se voit à l'empreinte |
 | À l'entrée, piratée | elle ne lit pas les sites (choix A) et n'a pas de quoi signer un ordre (§4.1) |
 | À l'entrée, piratée, qui **demande un certificat** | **le vrai risque restant** : le DNS la désigne, Let's Encrypt lui en donnerait un, et elle lirait alors les sites. Remède : un enregistrement DNS CAA qui n'accepte que le compte Let's Encrypt des machines de service (`accounturi`) et la méthode de Ruche (`validationmethods=tls-alpn-01`). Ruche affiche la ligne à copier et prévient si elle manque |
 | Dans le DNS | CAA et `accounturi` ne valent que si la zone est sûre : second facteur chez le registraire, DNSSEC si possible |
@@ -421,12 +449,22 @@ la clé présentée à celle du registre, exactement.
 
 **Machines cachées entre elles**
 
-- Une machine cachée peut inviter une machine exposée : c'est la nouvelle qui donne le jeton
-  (`ruche join --attendre` sur le VPS), et la machine cachée qui l'appelle
-  (`ruche node invite ionos --jeton …`). Même protection : le jeton porte la clé du VPS.
+- dsm01 peut n'avoir aucun port ouvert : il inscrit le VPS, puis c'est lui qui l'appelle.
 - Deux machines cachées sur deux sites différents ne peuvent pas s'appeler. Une entrée relaie alors
   leur lien, avec une poignée de main mTLS **de bout en bout** entre elles : l'entrée transporte des
   octets qu'elle ne peut pas lire. dsm01 et le PC, sur le même réseau, n'en ont pas besoin.
+
+**Rien en clair, par construction**
+
+- Le lien n'existe qu'en TLS 1.3 avec clé vérifiée des deux côtés : aucun réglage ne le désactive,
+  aucun repli en clair n'est écrit. Les flux et les appels ne prennent qu'une connexion TLS.
+- Essais permanents : un relais enregistre tous les octets entre deux machines, et n'y trouve
+  que des enregistrements chiffrés après la salutation, sans nom, adresse ni clé publique ;
+  un homme du milieu actif, qui répond avec sa propre clé, n'obtient aucun octet.
+- Ce qui reste visible : qu'il s'agit de Ruche (`ruche-noeud/1` dans la salutation), les adresses
+  et le volume.
+- **Ce que cela ne peut pas empêcher** : une machine piratée, ou l'hébergeur d'un VPS, lit ce que
+  cette machine déchiffre elle-même. D'où le témoin, qui n'a rien d'autre à lire.
 
 **Changer et retirer une clé**
 
@@ -436,8 +474,7 @@ la clé présentée à celle du registre, exactement.
 - `ruche node evict <nom>` coupe le lien aussitôt et retire la clé partout. Une machine absente du
   cluster à ce moment l'apprend à son retour, avant tout autre échange.
 
-**Effet sur le code** : le protocole du lien ne change pas. L'invitation dans l'autre sens s'ajoute à
-l'étape 1, l'entrée et le protocole PROXY à l'étape 3, le relais entre machines cachées et le
+**Effet sur le code** : le protocole du lien ne change pas. Les cartes sont dans l'étape 1, l'entrée et le protocole PROXY à l'étape 3, le relais entre machines cachées et le
 changement de clé à l'étape 5.
 
 ## 9. Décisions
@@ -453,6 +490,7 @@ changement de clé à l'étape 5.
 | 7 | Retour du maître choisi | proposé : il **reprend le rôle seul** après 5 minutes |
 | 8 | Où déchiffrer le trafic des visiteurs (§8.2) | proposé : **sur la machine du service**, l'entrée transmet chiffré |
 | 9 | Machines exposées | certaines seulement, romeo, 2026-12-27 ; réglage `entrée` par machine |
+| 10 | Arrivée d'une machine | cartes publiques, sans jeton (§4.3), sur l'exigence de romeo du 2026-12-27 |
 
 ## 10. Contraintes et contrôles
 
@@ -463,7 +501,7 @@ changement de clé à l'étape 5.
 - Versions : le lien accepte la version de protocole précédente ; au-delà, la machine garde
   ses services et s'affiche « à mettre à jour ». Mettre à jour une machine
   à la fois, pour garder la majorité.
-- Audit : invitation, arrivée, exclusion, élection, déplacement et envoi de secrets (noms,
+- Audit : inscription, arrivée, exclusion, élection, déplacement et envoi de secrets (noms,
   jamais les valeurs) sont écrits. Chaque machine garde sa chaîne et en confie le dernier
   hachage au cluster : un VPS compromis ne peut pas réécrire son passé sans que ça se voie.
 - Codes d'erreur `R15xx`.
@@ -484,7 +522,7 @@ filtrage par adresse de destination dans le pare-feu de Ruche (étape 5).
 |---|---|---|
 | WireGuard entre sites (§10.1), ports 30001 à 30003 | 443, ALPN `ruche-noeud/1` | décision 2 |
 | Certificats de machine de 24 h (§8.2) | clés inscrites au registre | un PC éteint plus d'un jour ne pourrait pas revenir |
-| `ruche join <adresse>` | `ruche join <jeton>` | l'adresse seule ne prouve rien |
+| `ruche join <adresse>` | `ruche join <carte>` | l'adresse seule ne prouve rien |
 | Secrets des autres namespaces jamais envoyés à un nœud (§8.1) | copie chiffrée sur le VPS, jamais ouvrable par lui | nécessaire pour qu'il vote |
 | Bail qui arrête les services avec état (§6.3) | inutile : un volume ne change jamais de machine seul | une machine isolée garde ses bases |
 
@@ -496,7 +534,7 @@ tâche par tâche, sera écrit après validation de ce document.
 
 | Étape | Livre | Preuve |
 |---|---|---|
-| **1. Relier** | identité, lien 443 (et port réservé), `node invite`, `join` (Ruche sans service), `node`, `node evict` | relier 3 VM ; jeton expiré, réutilisé ou modifié refusé ; clé inconnue refusée ; box coupée puis rétablie ; mesure du §3.2 refaite dans Ruche |
+| **1. Relier** | identité, lien 443 (et port réservé), `node carte`, `node add`, `node apply`, `join` (Ruche sans service), `node`, `node evict`, `relier.yml` | relier 3 machines ; cartes volées inutilisables ; rien en clair ; homme du milieu refusé ; clé inconnue refusée ; box coupée puis rétablie ; mesure du §3.2 refaite dans Ruche |
 | **2. Élire** | état copié et voté, modifications signées, maître choisi et ordre de reprise, mode sauvegarde, témoin, `node sauver` | chaque panne du §4.6 ; ordre forgé par le témoin refusé ; témoin seul à jour qui cède la place ; aucune modification acceptée perdue |
 | **3. Placer** | `node` sur un service, état local séparé, secrets et volumes en mémoire, certificats, entrée par n'importe quelle machine (§8.1), commandes à distance | PostgreSQL sur le VPS : isolé, il continue et se relance ; redémarré, il repart seul ; aucun secret étranger en clair sur le VPS |
 | **4. Rattacher** | `join` d'un Ruche avec services | PostgreSQL et site en marche : même conteneur avant et après, données intactes, puis redémarrage ; chaque conflit refusé sans rien changer ; coupure en plein rattachement |
