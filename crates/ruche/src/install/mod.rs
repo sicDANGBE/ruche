@@ -2,7 +2,7 @@
 //! tourne, sans autre outil que ce binaire.
 
 mod disk;
-mod host;
+pub mod host;
 pub mod remove;
 mod unit;
 pub mod update;
@@ -13,10 +13,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub use disk::readable;
 use ruche_api::ApiClient;
 use ruche_cli::InstallArgs;
 use ruche_runtime::prereq::{Finding, Severity};
-use unit::Settings;
+pub use unit::Settings;
 
 use crate::daemon;
 

@@ -33,5 +33,5 @@ pub use noeud::{
 };
 pub use rekey::RekeyError;
 pub use server::{ApiContext, EtatReprise, Locked, Refusals, Resolver, Sealer, Validator, serve};
-pub use services::{LogFile, NoOperator, Operator, ServiceView};
+pub use services::{Certificat, LogFile, NoOperator, Operator, ServiceView};
 pub use session::{Live, Net, OpenError, SESSION_MEMORY, SessionSpec, Sessions, Tools};

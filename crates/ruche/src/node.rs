@@ -438,7 +438,7 @@ pub async fn start(
         &o.cgroup,
     )
     .await?;
-    let operator = Arc::new(NodeOperator::new(driver.clone()));
+    let operator = Arc::new(NodeOperator::new(driver.clone(), edge.certificats.clone()));
     let shared = operator.clone();
     let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
     let images = tokio::spawn(clean_images(driver.clone()));
