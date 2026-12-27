@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pingora_core::apps::ServerApp;
+use pingora_core::apps::{HttpServerApp, ServerApp};
 use pingora_core::protocols::Stream;
 use pingora_core::server::ShutdownWatch;
 use pingora_core::server::configuration::ServerConf;
@@ -23,7 +23,7 @@ use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::TlsStream;
 
 use crate::EntreeNoeuds;
-use crate::accueil::{Attentes, accepter};
+use crate::accueil::{Attentes, EnCours, accepter, arret};
 use crate::certs::{ACME_TLS_ALPN, CertSource, https_config};
 use crate::io::Accepted;
 use crate::patience;
@@ -197,6 +197,7 @@ async fn serve_stream(app: Arc<HttpProxy<Gateway>>, stream: Stream, shutdown: Sh
 
 /// Écoute HTTPS. La configuration TLS est reconstruite quand le socle change ;
 /// les connexions en cours ne sont jamais coupées par un changement de table.
+/// À l'arrêt, n'accepte plus personne et laisse finir les réponses en cours.
 pub async fn serve_https(
     listener: TcpListener,
     table: watch::Receiver<Arc<RouteTable>>,
@@ -208,8 +209,13 @@ pub async fn serve_https(
     let mut min = table.borrow().tls_min;
     let mut sites = https_config(certs.clone(), min).map_err(std::io::Error::other)?;
     let attentes = Arc::new(Attentes::default());
+    let en_cours = EnCours::new();
+    let mut fin = shutdown.clone();
     loop {
-        let (tcp, visiteur) = accepter(&listener).await;
+        let (tcp, visiteur) = tokio::select! {
+            c = accepter(&listener) => c,
+            () = arret(&mut fin) => break,
+        };
         let now_min = table.borrow().tls_min;
         if now_min != min {
             match https_config(certs.clone(), now_min) {
@@ -222,7 +228,9 @@ pub async fn serve_https(
         };
         let (sites, app, shutdown) = (sites.clone(), app.clone(), shutdown.clone());
         let noeuds = noeuds.borrow().clone();
+        let vivante = en_cours.une();
         tokio::spawn(async move {
+            let _vivante = vivante;
             let _ = tcp.set_nodelay(true);
             let raw = Accepted::<()>::fd_of(&tcp);
             let accueil = accueillir(tcp, sites, noeuds);
@@ -242,6 +250,9 @@ pub async fn serve_https(
             serve_stream(app, Box::new(Accepted::with_fd(tls, raw)), shutdown).await;
         });
     }
+    drop(listener);
+    en_cours.finir(app.http_cleanup()).await;
+    Ok(())
 }
 
 /// Poignée de main. L'annonce du client dit si c'est une machine du cluster,
@@ -270,12 +281,21 @@ pub async fn serve_http(
     shutdown: ShutdownWatch,
 ) -> std::io::Result<()> {
     let app = gateway(table, false);
+    let en_cours = EnCours::new();
+    let mut fin = shutdown.clone();
     loop {
-        let (tcp, _) = accepter(&listener).await;
-        let (app, shutdown) = (app.clone(), shutdown.clone());
+        let (tcp, _) = tokio::select! {
+            c = accepter(&listener) => c,
+            () = arret(&mut fin) => break,
+        };
+        let (app, shutdown, vivante) = (app.clone(), shutdown.clone(), en_cours.une());
         tokio::spawn(async move {
+            let _vivante = vivante;
             let raw = Accepted::<()>::fd_of(&tcp);
             serve_stream(app, Box::new(Accepted::with_fd(tcp, raw)), shutdown).await;
         });
     }
+    drop(listener);
+    en_cours.finir(app.http_cleanup()).await;
+    Ok(())
 }

@@ -13,6 +13,7 @@ import functools
 import glob
 import gzip
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -179,11 +180,12 @@ def objets(image):
     os.makedirs("/tmp/objets", exist_ok=True)
     tete = 'api = "ruche/v1"\n'
     for nom, texte in {
-        "1.toml": 'kind = "namespace"\nname = "a"\nnamespace = "plateforme"\nregistres = ["essai.local"]\n[images]\nniveau = "compat"\n',
+        "1.toml": 'kind = "namespace"\nname = "a"\nnamespace = "plateforme"\nregistres = ["essai.local"]\ndomaines = ["essai.test"]\n[images]\nniveau = "compat"\n',
         "2.toml": 'kind = "namespace"\nname = "b"\nnamespace = "a"\n',
         "3.toml": f'''kind = "service"
 name = "temoin"
 namespace = "a/b"
+ports = [8000]
 args = ["sh", "-c", "echo lancement >> /data/f; while read l; do echo $l; done < /data/f; exec /bin/busybox sleep 100000"]
 [image]
 ref = "{image}"
@@ -197,6 +199,8 @@ interval = "1s"
 path = "/data"
 size = "64Mi"
 ''',
+        # Sans certificat dans cet essai, seule la redirection répond, si la route est connue.
+        "4.toml": 'kind = "porte"\nname = "site"\nnamespace = "a/b"\n[ecoute]\ntype = "https"\nhote = "essai.test"\nchemin = "/"\nhttp = "redirection"\n[vers]\nservice = "temoin"\nport = 8000\n',
     }.items():
         with open(f"/tmp/objets/{nom}", "w", encoding="utf-8") as f:
             f.write(tete + texte)
@@ -261,12 +265,59 @@ def arret_voulu():
     attendre("Ruche verrouillé", lambda: ouvert(False), 30)
 
 
+def visiter(port, geste):
+    """Ouvre le site 20 fois par seconde pendant `geste` ; renvoie les visites ratées."""
+    vus = []
+
+    def visite():
+        debut = time.time()
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            c.request("GET", "/f", headers={"Host": "essai.test"})
+            r = c.getresponse()
+            quoi = "" if r.status == 301 else f"code {r.status}"
+        except (OSError, http.client.HTTPException) as e:
+            quoi = repr(e)
+        vus.append((debut, time.time() - debut, quoi))
+
+    def repond():
+        visite()
+        return vus.pop()[2] == ""
+
+    attendre("site ouvert", repond, 30)
+    visites, fini, moment = [], None, None
+    while fini is None or time.time() < fini + 1.5:
+        visites.append(threading.Thread(target=visite))
+        visites[-1].start()
+        if len(visites) == 10:
+            moment = time.time()
+            geste()
+            fini = time.time()
+        time.sleep(0.05)
+    for v in visites:
+        v.join()
+    rates = [(d - moment, q) for d, _, q in vus if q]
+    print(f"-- {len(vus)} visites, {len(rates)} ratée(s) {rates}, attente la plus longue {max(a for _, a, _ in vus):.1f} s")
+    return rates
+
+
 def survie(parts):
-    print("== plantages : déverrouillé sans aide, conteneur intact")
-    avant = pid()
-    planter()
+    print("== mise à jour pendant des visites : aucune n'est refusée")
+    port = int(re.search(r"--http 0\.0\.0\.0:(\d+)", open(CONF, encoding="utf-8").read())[1])
+    relancer = lambda: subprocess.Popen(["systemctl", "restart", "ruche"])
+    assert visiter(port, relancer) == []
+    attendre("Ruche déverrouillé", ouvert, 30)
+    gardes = sh("systemd-analyze fdstore ruche")
+    assert "tcp-127.0.0.1_443" in gardes and f"tcp-0.0.0.0_{port}" in gardes and "udp-" in gardes, gardes
+
+    print("== plantage pendant des visites : au plus celles en cours sont perdues")
+    tuer = lambda: sh(f"kill -KILL {demon()}")
+    assert all(-0.5 < quand < 0.1 for quand, _ in visiter(port, tuer))
     attendre("Ruche déverrouillé", ouvert, 30)
     assert "a planté une fois" in sh("ruche status")
+
+    print("== plantages : déverrouillé sans aide, conteneur intact")
+    avant = pid()
     for _ in range(12):
         planter()
         attendre("Ruche déverrouillé", ouvert, 30)
@@ -312,6 +363,8 @@ def main():
     dossier = os.path.abspath(sys.argv[1])
     servir(dossier)
     image = registre()
+    # Aucune demande de certificat ne doit sortir de cet essai.
+    sh("echo 127.0.0.1 acme-v02.api.letsencrypt.org >> /etc/hosts")
     ligne = UNE_LIGNE.format(dossier)
 
     print("== refus : rien n'est modifié")

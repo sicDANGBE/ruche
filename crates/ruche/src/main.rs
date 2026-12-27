@@ -95,7 +95,7 @@ fn main() -> ExitCode {
         Some("__reprise") => return ExitCode::SUCCESS,
         _ => {}
     }
-    let reserve = ruche_reprise::Reserve::recevoir();
+    let reserve = std::sync::Arc::new(ruche_reprise::Reserve::recevoir());
     ruche_cli::complete_from_env();
     let cli = ruche_cli::parse();
     if let Commande::Check {

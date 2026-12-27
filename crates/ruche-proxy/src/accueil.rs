@@ -7,12 +7,55 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, timeout_at};
 
 /// Poignées de main en cours pour une même adresse. Large : derrière un
 /// répartiteur de charge, tous les visiteurs ont la même.
 const PAR_ADRESSE: usize = 256;
 /// Poignées de main en cours en tout.
 const EN_TOUT: usize = 4096;
+
+/// À l'arrêt, temps laissé aux visiteurs qui viennent d'arriver pour poser leur
+/// question, puis à toutes les réponses. Les suivants patientent d'autant.
+const PREMIERE_QUESTION: Duration = Duration::from_millis(300);
+const REPONSES: Duration = Duration::from_secs(1);
+
+/// Attend l'ordre d'arrêt ; jamais s'il ne peut plus venir.
+pub(crate) async fn arret(shutdown: &mut watch::Receiver<bool>) {
+    if shutdown.wait_for(|s| *s).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Connexions en cours d'une écoute.
+#[derive(Debug)]
+pub(crate) struct EnCours(mpsc::Sender<()>, mpsc::Receiver<()>);
+
+impl EnCours {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = mpsc::channel(1);
+        EnCours(tx, rx)
+    }
+
+    /// À garder tant que la connexion vit.
+    pub(crate) fn une(&self) -> mpsc::Sender<()> {
+        self.0.clone()
+    }
+
+    /// Laisse finir ce qui est en cours. `au_repos` ferme les connexions qui
+    /// n'attendent aucune réponse.
+    pub(crate) async fn finir(self, au_repos: impl Future<Output = ()>) {
+        let EnCours(tx, mut rx) = self;
+        drop(tx);
+        let debut = Instant::now();
+        let fini = timeout_at(debut + PREMIERE_QUESTION, rx.recv()).await;
+        if fini.is_err() {
+            au_repos.await;
+            let _ = timeout_at(debut + REPONSES, rx.recv()).await;
+        }
+    }
+}
 
 /// Attend la prochaine connexion. Une erreur (plus de descripteur libre, par
 /// exemple) passe : l'entrée attend un peu et reprend.

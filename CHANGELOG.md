@@ -35,6 +35,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   `systemctl stop ruche`. La clé maître reste en mémoire, jamais sur le disque. Il faut
   Linux 6.5 ou plus récent ; sinon rien ne change, et `ruche status` le dit.
 - `ruche install` met à jour sans demander de parts, si Ruche est déverrouillé.
+- **Mettre à jour Ruche ne refuse plus de visites** : ses ports restent ouverts, et les visiteurs
+  qui arrivent pendant la relance attendent un instant. Les réponses en cours ont une seconde pour
+  finir ; un téléchargement plus long est coupé. Après un plantage, seules les visites en cours
+  sont perdues. Cela vaut à partir de la mise à jour suivante.
 - `ruche status` dit si Ruche a planté, et l'audit garde chaque reprise.
 - **Un vrai cluster** : chaque machine reliée tient une copie des réglages. Si le maître est perdu,
   la suivante prend la suite, puis le maître choisi reprend son rôle à son retour. Il faut trois
