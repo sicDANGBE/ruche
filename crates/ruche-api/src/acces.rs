@@ -190,7 +190,7 @@ fn controle(
     if id.person.is_none() {
         return Err(coded(
             StatusCode::FORBIDDEN,
-            "R1602",
+            "R1802",
             "cette clé n'est plus déclarée",
             Some("un administrateur doit l'ajouter à `cles` dans votre `personne`"),
         ));
@@ -202,7 +202,7 @@ fn controle(
     if ctx.sealer.is_locked() && !toujours {
         return Err(coded(
             StatusCode::SERVICE_UNAVAILABLE,
-            "R1601",
+            "R1801",
             "Ruche est verrouillé : à distance, seuls `status` et `unlock` répondent",
             Some("déverrouillez avec `ruche --sur <machine> unlock` (2 parts sur 3)"),
         ));
@@ -255,7 +255,7 @@ fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response
     } else {
         "modifier à distance demande un code du téléphone, valable 8 heures"
     };
-    Err(coded(StatusCode::UNAUTHORIZED, "R1600", msg, None))
+    Err(coded(StatusCode::UNAUTHORIZED, "R1800", msg, None))
 }
 
 /// `POST /v1/acces` : donne un code du téléphone, qui permet de modifier.
@@ -267,7 +267,7 @@ pub(crate) async fn ouvrir(
     let (Some(d), Some(person)) = (&id.distance, &id.person) else {
         return coded(
             StatusCode::BAD_REQUEST,
-            "R1603",
+            "R1803",
             "aucun code n'est demandé sur la machine même",
             None,
         );

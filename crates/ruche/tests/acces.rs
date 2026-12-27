@@ -316,7 +316,7 @@ fn one_key_and_one_phone_for_the_whole_cluster() {
     // Son code du téléphone y vaut aussi, une seule fois pour les deux.
     let code = code(&secret, 30);
     p.viser(&b, b.admin);
-    refuse(&p.essai(&["mfa", "inviter", "romeo"]), "R1600");
+    refuse(&p.essai(&["mfa", "inviter", "romeo"]), "R1800");
     sortie(avec(p.sur(&["mfa", "code"]), &code));
     let ns = d.path().join("ns.toml");
     std::fs::write(
@@ -351,7 +351,7 @@ fn a_whole_life_without_ssh() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(!s.ecoute(), "aucune clé déclarée : aucun port");
     p.viser(&s, s.admin);
-    refuse(&p.essai(&["status"]), "R1621");
+    refuse(&p.essai(&["status"]), "R1821");
     s.declarer(&[&p.cle]);
     jusqua("port ouvert", || s.ecoute());
 
@@ -364,7 +364,7 @@ fn a_whole_life_without_ssh() {
     )
     .unwrap();
     let ns = ns.to_str().unwrap();
-    refuse(&p.essai(&["mfa", "inviter", "romeo"]), "R1600");
+    refuse(&p.essai(&["mfa", "inviter", "romeo"]), "R1800");
     let o = p.essai(&["apply", "-f", ns]);
     assert!(
         !o.status.success() && err(&o).contains("code du téléphone"),
@@ -384,7 +384,7 @@ fn a_whole_life_without_ssh() {
     jusqua("port ouvert", || s.ecoute());
     p.viser(&s, s.admin);
     sortie(p.essai(&["status"]));
-    refuse(&p.essai(&["get", "namespace"]), "R1601");
+    refuse(&p.essai(&["get", "namespace"]), "R1801");
     let mauvaises = format!("{}\n{}\n", s.parts[0], s.parts[0]);
     assert!(!avec(p.sur(&["unlock"]), &mauvaises).status.success());
     sortie(avec(p.sur(&["unlock"]), &s.deux_parts()));
@@ -410,7 +410,7 @@ fn a_withdrawn_key_is_cut_at_once() {
     let (s, p) = duo(d.path());
     let secours = Poste::neuf(d.path(), "secours");
     secours.viser(&s, s.admin);
-    refuse(&secours.essai(&["status"]), "R1623");
+    refuse(&secours.essai(&["status"]), "R1823");
     s.declarer(&[&p.cle, &secours.cle]);
     let suivi = |p: &Poste| {
         let mut c = p.sur(&["logs", "-f"]);
@@ -437,7 +437,7 @@ fn a_withdrawn_key_is_cut_at_once() {
     let debut = Instant::now();
     jusqua("suivi coupé", || a.try_wait().unwrap().is_some());
     assert!(debut.elapsed() < Duration::from_secs(2));
-    refuse(&p.essai(&["status"]), "R1623");
+    refuse(&p.essai(&["status"]), "R1823");
     sortie(secours.essai(&["status"]));
     assert!(b.try_wait().unwrap().is_none(), "l'autre clé continue");
     // Plus aucune clé : plus de port, plus de suivi.
@@ -556,7 +556,7 @@ async fn a_man_in_the_middle_reads_and_gets_nothing() {
         p.viser(&s, port);
         p.essai(&["status"])
     });
-    refuse(&o, "R1622");
+    refuse(&o, "R1822");
     assert!(!faux.await.unwrap(), "la personne ne s'est pas présentée");
 }
 
@@ -565,22 +565,22 @@ fn the_key_stays_closed_without_its_passphrase() {
     let d = tempfile::tempdir().unwrap();
     let (s, p) = duo(d.path());
     let o = avec(p.ruche(&["cle", "creer"]), PHRASE);
-    refuse(&o, "R1611");
+    refuse(&o, "R1811");
     assert_eq!(sortie(p.ruche(&["cle"]).output().unwrap()).trim(), p.cle);
     sortie(p.ruche(&["cle", "fermer"]).output().unwrap());
-    refuse(&p.essai(&["status"]), "R1612");
+    refuse(&p.essai(&["status"]), "R1812");
     refuse(
         &avec(p.ruche(&["cle", "ouvrir"]), "autre phrase longue"),
-        "R1612",
+        "R1812",
     );
-    refuse(&p.essai(&["status"]), "R1612");
+    refuse(&p.essai(&["status"]), "R1812");
     sortie(avec(p.ruche(&["cle", "ouvrir"]), PHRASE));
     sortie(p.essai(&["status"]));
     // Dossier de session ouvert à d'autres : la clé n'y est pas lue.
     let run = p.maison.join("run/ruche");
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o750)).unwrap();
-    refuse(&p.essai(&["status"]), "R1612");
+    refuse(&p.essai(&["status"]), "R1812");
     std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     // Ce qui n'agit que sur place le dit, au lieu d'agir ici.
@@ -594,11 +594,11 @@ fn the_key_stays_closed_without_its_passphrase() {
         &["doctor"],
         &["cle"],
     ] {
-        refuse(&p.essai(c), "R1624");
+        refuse(&p.essai(c), "R1824");
     }
     assert!(!Path::new(data).exists());
     let o = p.ruche(&["--sur", "inconnue", "status"]).output().unwrap();
-    refuse(&o, "R1620");
+    refuse(&o, "R1820");
     // Une autre carte sous le même nom : jamais en silence.
     let autre = ruche_lien::Carte {
         cle: Identite::neuve().unwrap().cle(),
@@ -609,7 +609,7 @@ fn the_key_stays_closed_without_its_passphrase() {
         &p.ruche(&["cible", "add", "dsm01", &autre])
             .output()
             .unwrap(),
-        "R1620",
+        "R1820",
     );
     sortie(
         p.ruche(&["cible", "add", "autre", &autre])
@@ -624,5 +624,5 @@ fn the_key_stays_closed_without_its_passphrase() {
     sortie(p.ruche(&["cible", "retirer", "autre"]).output().unwrap());
     // Démon arrêté : pas de repli sur le journal de cette machine-ci.
     drop(s);
-    refuse(&p.essai(&["logs"]), "R1621");
+    refuse(&p.essai(&["logs"]), "R1821");
 }

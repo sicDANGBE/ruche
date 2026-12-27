@@ -89,7 +89,7 @@ pub(crate) fn dossier() -> Result<PathBuf, Refus> {
         .map(|d| d.join("ruche"))
         .ok_or_else(|| {
             Refus::new(
-                "R1610",
+                "R1810",
                 "dossier personnel inconnu",
                 "définissez la variable HOME",
             )
@@ -115,7 +115,7 @@ fn ecrire_neuf(f: &Path, texte: &[u8]) -> std::io::Result<()> {
 fn hasard<const N: usize>() -> Result<[u8; N], Refus> {
     let mut b = [0; N];
     getrandom::fill(&mut b)
-        .map_err(|e| Refus::new("R1610", format!("tirage impossible : {e}"), "réessayez"))?;
+        .map_err(|e| Refus::new("R1810", format!("tirage impossible : {e}"), "réessayez"))?;
     Ok(b)
 }
 
@@ -142,7 +142,7 @@ fn sceller(moi: &Identite, phrase: &str) -> Result<Value, Refus> {
     let scelle = chiffre(phrase, &sel).and_then(|c| c.encrypt(&XNonce::from(nonce), msg).ok());
     let scelle = scelle.ok_or_else(|| {
         Refus::new(
-            "R1610",
+            "R1810",
             "chiffrement de la clé impossible",
             "il faut 64 Mio de mémoire libre",
         )
@@ -165,12 +165,12 @@ struct Coffre {
 fn lire(f: &Path) -> Result<Coffre, Refus> {
     let texte = std::fs::read(f).map_err(|e| match e.kind() {
         ErrorKind::NotFound => Refus::new(
-            "R1611",
+            "R1811",
             format!("aucune clé dans {}", f.display()),
             "créez la vôtre : `ruche cle creer` (autre fichier : `--cle`)",
         ),
         _ => Refus::new(
-            "R1611",
+            "R1811",
             format!("{} : {e}", f.display()),
             "vérifiez ses droits",
         ),
@@ -188,7 +188,7 @@ fn lire(f: &Path) -> Result<Coffre, Refus> {
     };
     coffre().ok_or_else(|| {
         Refus::new(
-            "R1611",
+            "R1811",
             format!(
                 "{} n'est pas une clé Ruche, ou elle est abîmée",
                 f.display()
@@ -271,7 +271,7 @@ pub(crate) async fn prete(choisi: Option<&Path>, muet: bool) -> Result<Identite,
     }
     let ferme = || {
         Refus::new(
-            "R1612",
+            "R1812",
             "la clé est fermée",
             "ouvrez-la d'abord : `ruche cle ouvrir` (phrase de passe sur l'entrée standard)",
         )
@@ -322,7 +322,7 @@ async fn creer(choisi: Option<&Path>) -> Result<(), Refus> {
     let f = fichier(choisi)?;
     let existe = || {
         Refus::new(
-            "R1611",
+            "R1811",
             format!("{} existe déjà : rien n'a été modifié", f.display()),
             "pour une clé de plus, choisissez un autre fichier avec `--cle`",
         )
@@ -335,21 +335,21 @@ async fn creer(choisi: Option<&Path>) -> Result<(), Refus> {
     let phrase = Zeroizing::new(read_hidden(&demande).await);
     if phrase.chars().count() < LONGUEUR {
         return Err(Refus::new(
-            "R1612",
+            "R1812",
             "phrase de passe trop courte",
             format!("{LONGUEUR} caractères au moins, par exemple quatre mots sans rapport"),
         ));
     }
     if terminal && *phrase != read_hidden("La même, pour vérifier : ").await {
         return Err(Refus::new(
-            "R1612",
+            "R1812",
             "les deux phrases diffèrent",
             "relancez la commande",
         ));
     }
     let moi = Identite::neuve().ok_or_else(|| {
         Refus::new(
-            "R1610",
+            "R1810",
             "tirage de la clé impossible",
             "relancez la commande",
         )
@@ -360,7 +360,7 @@ async fn creer(choisi: Option<&Path>) -> Result<(), Refus> {
         let mut b = std::fs::DirBuilder::new();
         b.recursive(true).mode(0o700).create(&d).map_err(|e| {
             Refus::new(
-                "R1610",
+                "R1810",
                 format!("{} : {e}", d.display()),
                 "vérifiez ses droits",
             )
@@ -369,7 +369,7 @@ async fn creer(choisi: Option<&Path>) -> Result<(), Refus> {
     ecrire_neuf(&f, format!("{coffre:#}\n").as_bytes()).map_err(|e| match e.kind() {
         ErrorKind::AlreadyExists => existe(),
         _ => Refus::new(
-            "R1610",
+            "R1810",
             format!("{} : {e}", f.display()),
             "vérifiez le dossier",
         ),
@@ -388,14 +388,14 @@ async fn ouvrir(choisi: Option<&Path>) -> Result<(), Refus> {
     let phrase = Zeroizing::new(phrase);
     let moi = coffre.ouvrir(&phrase).ok_or_else(|| {
         Refus::new(
-            "R1612",
+            "R1812",
             "ce n'est pas la bonne phrase",
             "relancez la commande",
         )
     })?;
     if !garder(&moi) {
         return Err(Refus::new(
-            "R1612",
+            "R1812",
             "aucun dossier de session où garder la clé ouverte",
             "XDG_RUNTIME_DIR manque ou n'est pas à vous seul ; la phrase sera demandée à chaque commande",
         ));
@@ -411,7 +411,7 @@ fn fermer(choisi: Option<&Path>) -> Result<(), Refus> {
         && e.kind() != ErrorKind::NotFound
     {
         return Err(Refus::new(
-            "R1612",
+            "R1812",
             format!("clé encore ouverte : {e}"),
             "réessayez",
         ));

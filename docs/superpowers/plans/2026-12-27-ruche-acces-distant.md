@@ -9,7 +9,7 @@ jour (étape 3) auront leur propre plan ; l'étape 2 attend l'étape 2 du cluste
 
 - Celles des jalons précédents : `forbid(unsafe_code)`, `clippy -D warnings`, `cargo deny`, erreurs avec code et aide.
 - **Sans clé déclarée, rien ne change** : aucun port ouvert, même consommation au repos.
-- Codes d'erreur `R16xx`. Jamais de clé privée, de phrase de passe, de part ni de code dans un journal ou l'audit.
+- Codes d'erreur `R18xx`. Jamais de clé privée, de phrase de passe, de part ni de code dans un journal ou l'audit.
 - Nouveaux champs d'objets facultatifs : l'état de dsm01 s'ouvre tel quel.
 
 ## Tâches

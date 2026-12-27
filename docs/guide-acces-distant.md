@@ -121,7 +121,7 @@ machine reliée ne saurait pas la lire. Ensuite, aucune ne revient à une versio
   coupe sans un mot ce qui ne vient pas d'une adresse privée, ou vient d'un conteneur. Sans clé
   déclarée, il n'écoute nulle part.
 - **Rien ne s'intercepte.** Votre poste connaît d'avance la clé de la machine, et elle la vôtre. Une
-  autre machine à la même adresse est reconnue (`R1622`) avant que quoi que ce soit ne lui soit envoyé.
+  autre machine à la même adresse est reconnue (`R1822`) avant que quoi que ce soit ne lui soit envoyé.
 - **Une clé de machine n'administre rien**, et une clé de personne ne rejoint pas le cluster.
 - **Tout est inscrit à l'audit**, refus compris, avec la personne, l'empreinte de la clé et l'adresse.
 
@@ -142,10 +142,10 @@ Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ru
 
 | Message | Cause probable |
 |---|---|
-| `R1621` ne répond pas | pas sur le même réseau, pare-feu de la machine, ou aucune clé déclarée |
-| `R1622` ce n'est pas la bonne machine | adresse reprise par une autre, ou Ruche réinstallé : comparez les empreintes |
-| `R1623` refuse cette clé | clé absente de `cles` ; `ruche cle` affiche la vôtre |
-| `R1600` code demandé | second facteur pas encore enregistré, ou commande sans terminal |
+| `R1821` ne répond pas | pas sur le même réseau, pare-feu de la machine, ou aucune clé déclarée |
+| `R1822` ce n'est pas la bonne machine | adresse reprise par une autre, ou Ruche réinstallé : comparez les empreintes |
+| `R1823` refuse cette clé | clé absente de `cles` ; `ruche cle` affiche la vôtre |
+| `R1800` code demandé | second facteur pas encore enregistré, ou commande sans terminal |
 | l'adresse de la machine a changé | `ruche cible add dsm01 <carte> --adresse <nouvelle> --remplacer` ; une adresse fixe dans la box l'évite |
 
 Pas encore possible : administrer le VPS à travers le cluster, installer une machine sans SSH, mettre

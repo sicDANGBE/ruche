@@ -61,7 +61,7 @@ struct Cible {
 fn abime(e: impl std::fmt::Display) -> Refus {
     let ou = chemin().map_or_else(|_| "cibles.toml".into(), |p| p.display().to_string());
     Refus::new(
-        "R1620",
+        "R1820",
         format!("{ou} illisible : {e}"),
         "corrigez-le, ou effacez-le puis refaites `ruche cible add`",
     )
@@ -112,7 +112,7 @@ fn ranger(doc: &toml_edit::DocumentMut) -> Result<(), Refus> {
         .and_then(|()| std::fs::rename(&neuf, &f))
         .map_err(|e| {
             Refus::new(
-                "R1620",
+                "R1820",
                 format!("{} : {e}", f.display()),
                 "vérifiez ses droits",
             )
@@ -175,14 +175,14 @@ fn privees(c: &Carte) -> Vec<String> {
 fn ajouter(nom: &str, carte: &str, adresses: &[String], remplacer: bool) -> Result<(), Refus> {
     nom.parse::<Name>().map_err(|e| {
         Refus::new(
-            "R1620",
+            "R1820",
             format!("nom invalide : {e}"),
             "par exemple `dsm01`",
         )
     })?;
     let c = Carte::lire(carte).ok_or_else(|| {
         Refus::new(
-            "R1620",
+            "R1820",
             "carte abîmée ou incomplète",
             "recopiez-la en entier : `ruche node carte` la donne sur la machine",
         )
@@ -191,7 +191,7 @@ fn ajouter(nom: &str, carte: &str, adresses: &[String], remplacer: bool) -> Resu
     for x in adresses {
         a.push(
             completer_port(x, PORT_ADMIN)
-                .map_err(|e| Refus::new("R1620", e, "attendu `hôte` ou `hôte:port`"))?,
+                .map_err(|e| Refus::new("R1820", e, "attendu `hôte` ou `hôte:port`"))?,
         );
     }
     if a.is_empty() {
@@ -199,7 +199,7 @@ fn ajouter(nom: &str, carte: &str, adresses: &[String], remplacer: bool) -> Resu
     }
     if a.is_empty() {
         return Err(Refus::new(
-            "R1620",
+            "R1820",
             "cette carte ne porte aucune adresse du réseau local",
             "donnez-la : `--adresse 192.168.…`",
         ));
@@ -211,7 +211,7 @@ fn ajouter(nom: &str, carte: &str, adresses: &[String], remplacer: bool) -> Resu
         && (d.carte.cle != c.cle || d.adresses != a)
     {
         return Err(Refus::new(
-            "R1620",
+            "R1820",
             format!("« {nom} » est déjà retenue, avec une autre clé ou d'autres adresses"),
             "si la machine a vraiment changé : `--remplacer`",
         ));
@@ -236,7 +236,7 @@ fn ajouter(nom: &str, carte: &str, adresses: &[String], remplacer: bool) -> Resu
 fn inconnue(nom: &str) -> Refus {
     let noms = noms().join(", ");
     Refus::new(
-        "R1620",
+        "R1820",
         format!("machine inconnue : « {nom} »"),
         if noms.is_empty() {
             "`ruche cible add <nom> <carte>` en retient une".to_owned()
@@ -273,7 +273,7 @@ pub(crate) async fn client(
 fn config(moi: &Identite, c: &Cible) -> Result<TlsConnector, Refus> {
     let tls = tls::client_admin(moi, c.carte.cle).map_err(|e| {
         Refus::new(
-            "R1610",
+            "R1810",
             e.to_string(),
             "clé inutilisable : créez-en une autre",
         )
@@ -330,19 +330,19 @@ impl Lointaine {
         let nom = &self.cible.nom;
         let r = match e {
             Echec::Muette(e) => Refus::new(
-                "R1621",
+                "R1821",
                 format!("« {nom} » ne répond pas ({e})"),
                 "il faut être sur son réseau local, y avoir déclaré une clé, et ouvrir le port 30000 à ce réseau dans son pare-feu",
             ),
             Echec::Autre => Refus::new(
-                "R1622",
+                "R1822",
                 format!(
                     "la machine qui répond n'est pas « {nom} » : elle n'a pas la clé de la carte"
                 ),
                 "rien ne lui a été envoyé. Adresse reprise par une autre machine, Ruche réinstallé, ou interception : comparez l'empreinte donnée par `ruche node carte` sur place",
             ),
             Echec::Refusee => Refus::new(
-                "R1623",
+                "R1823",
                 format!("« {nom} » refuse cette clé"),
                 "déclarez-la dans `cles` de votre `personne` ; `ruche cle` l'affiche",
             ),

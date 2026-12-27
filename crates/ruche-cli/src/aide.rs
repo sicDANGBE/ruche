@@ -150,7 +150,7 @@ pub fn parse() -> Cli {
     match r {
         Ok(c) if c.sur.is_some() && c.command.locale() => {
             eprintln!(
-                "error[R1624]: cette commande ne s'emploie que sur la machine même\n   = aide : retirez `--sur`, ou connectez-vous à la machine"
+                "error[R1824]: cette commande ne s'emploie que sur la machine même\n   = aide : retirez `--sur`, ou connectez-vous à la machine"
             );
             std::process::exit(2);
         }

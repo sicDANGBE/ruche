@@ -33,7 +33,7 @@ async fn changing_remotely_needs_a_phone_code_reading_does_not() {
     );
     // Sans téléphone inscrit, rien ne se modifie.
     let (s, v) = apply(&c, "s", &svc).await;
-    assert_eq!((s, &v["code"]), (401, &json!("R1600")));
+    assert_eq!((s, &v["code"]), (401, &json!("R1800")));
     let (s, v) = donner(&c, "123456").await;
     assert_eq!((s, &v["code"]), (403, &json!("R1112")));
 
@@ -68,7 +68,7 @@ async fn changing_remotely_needs_a_phone_code_reading_does_not() {
         ("DELETE", "/v1//rejoindre"),
     ] {
         let (s, v) = call(&c, m, p, Value::Null).await;
-        assert_eq!((s, &v["code"]), (401, &json!("R1600")), "{m} {p}");
+        assert_eq!((s, &v["code"]), (401, &json!("R1800")), "{m} {p}");
     }
     // Montrer la carte, oui ; en changer les adresses, non.
     let carte = |a: Value| call(&c, "POST", "/v1/noeuds/carte", a);
@@ -76,7 +76,7 @@ async fn changing_remotely_needs_a_phone_code_reading_does_not() {
     assert_eq!(carte(json!({ "adresses": ["a.test"] })).await.0, 401);
     // Le traçage demande déjà son propre code : pas un second avant.
     let (s, v) = call(&autre, "POST", "/v1/debug/a/x/web/cle", json!({})).await;
-    assert_ne!((s, &v["code"]), (401, &json!("R1600")));
+    assert_ne!((s, &v["code"]), (401, &json!("R1800")));
     // Après 8 heures : plus rien. Horloge en arrière : non plus.
     for t in [t + 8 * 3600, t - 1] {
         env.clock.store(t, SeqCst);
@@ -130,7 +130,7 @@ async fn locked_node_answers_only_status_and_unlock_remotely() {
         ("POST", "/v1/mfa/enrolement"),
     ] {
         let (s, v) = call(&c, m, p, Value::Null).await;
-        assert_eq!((s, &v["code"]), (503, &json!("R1601")), "{m} {p}");
+        assert_eq!((s, &v["code"]), (503, &json!("R1801")), "{m} {p}");
     }
 }
 
@@ -143,7 +143,7 @@ async fn a_withdrawn_key_gets_nothing_not_even_status() {
     };
     let c = env.listen_remote("k1", nul, false);
     let (s, v) = call(&c, "GET", "/v1/status", Value::Null).await;
-    assert_eq!((s, &v["code"]), (403, &json!("R1602")));
+    assert_eq!((s, &v["code"]), (403, &json!("R1802")));
 }
 
 #[tokio::test]
