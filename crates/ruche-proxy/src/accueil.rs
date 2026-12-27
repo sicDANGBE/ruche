@@ -22,7 +22,7 @@ const TEMOINS: usize = 1024;
 /// À l'arrêt, temps laissé aux visiteurs qui viennent d'arriver pour poser leur
 /// question, puis à toutes les réponses. Les suivants patientent d'autant.
 const PREMIERE_QUESTION: Duration = Duration::from_millis(300);
-const REPONSES: Duration = Duration::from_secs(1);
+pub(crate) const REPONSES: Duration = Duration::from_secs(1);
 
 /// Attend l'ordre d'arrêt ; jamais s'il ne peut plus venir.
 pub(crate) async fn arret(shutdown: &mut watch::Receiver<bool>) {

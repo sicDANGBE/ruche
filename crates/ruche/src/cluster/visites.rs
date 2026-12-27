@@ -20,6 +20,9 @@ use crate::edge::ROUTES_WAIT;
 /// Visiteurs transmis en même temps. En dessous de ce que le lien accepte
 /// d'une machine : il reste de la place pour les échanges du cluster.
 pub(super) const VISITEURS: usize = 7000;
+/// Une machine partie depuis moins longtemps redémarre peut-être : ses
+/// visiteurs l'attendent.
+const RELANCE: Duration = Duration::from_secs(10);
 /// Ouverture d'un flux, rappel d'une machine cachée compris.
 const OUVERTURE: Duration = Duration::from_secs(10);
 
@@ -104,14 +107,18 @@ impl Cluster {
     }
 
     async fn transmettre(&self, machine: u64, tete: Tete) -> Result<Box<dyn Octets>> {
-        // Le visiteur n'attend pas une machine que l'on sait absente.
-        if !self.reliees().contains(&machine) {
-            return Err(Error::other(format!("machine {machine} injoignable")));
-        }
         let place = self.visiteurs.clone().try_acquire_owned();
         let place = place.map_err(|_| Error::other("trop de visiteurs transmis"))?;
         let marche = verrou(&self.marche).clone();
         let marche = marche.ok_or_else(|| Error::other("lien arrêté"))?;
+        // Le visiteur n'attend pas une machine partie depuis longtemps.
+        let mut presences = marche.lien.presences();
+        let vue = presences.borrow().get(&machine).and_then(|p| p.vu);
+        let reste = vue.map_or(Duration::ZERO, |v| RELANCE.saturating_sub(v.elapsed()));
+        let reliee = presences.wait_for(|p| p.get(&machine).is_some_and(|p| p.reliee));
+        if !matches!(tokio::time::timeout(reste, reliee).await, Ok(Ok(_))) {
+            return Err(Error::other(format!("machine {machine} injoignable")));
+        }
         let mut corps = vec![VISITE];
         corps.extend(serde_json::to_vec(&tete)?);
         let flux = tokio::time::timeout(OUVERTURE, marche.lien.flux(machine, corps));

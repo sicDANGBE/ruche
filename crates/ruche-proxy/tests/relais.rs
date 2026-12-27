@@ -161,6 +161,22 @@ async fn visitor_address_crosses_and_cannot_be_forged() {
     drop(b);
 }
 
+/// L'entrée s'arrête pendant qu'une autre machine prépare la réponse : elle
+/// passe quand même.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_entrance_lets_the_answer_through() {
+    let pki = Pki::new();
+    let lent = backend("ok", Duration::from_millis(600)).await;
+    let (_lien, a, _b) = duo(&pki, lent, HttpMode::Refuse).await;
+    let c = Client::new(&pki);
+    let arret = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        a._tenus.1.send_replace(true);
+    };
+    let (r, ()) = tokio::join!(c.get(a.https, HOST, "/"), arret);
+    assert_eq!(r.unwrap().status, 200);
+}
+
 /// La limite de débit compte le visiteur, pas la machine qui relaie.
 #[tokio::test(flavor = "multi_thread")]
 async fn rate_limit_counts_the_visitor_not_the_relay() {

@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::StartHandshake;
 
-use crate::accueil::Attentes;
+use crate::accueil::{Attentes, REPONSES, arret};
 use crate::certs::{ACME_TLS_ALPN, CertSource, https_config};
 use crate::https::{Gateway, gateway, serve_stream};
 use crate::io::Accepted;
@@ -263,7 +263,8 @@ impl Porche {
         let mut fin = self.shutdown.clone();
         tokio::select! {
             r = tokio::io::copy_bidirectional(&mut flux, &mut vers) => r.map(drop),
-            _ = fin.wait_for(|f| *f) => Ok(()),
+            // La réponse en cours a le même temps pour finir qu'ailleurs.
+            () = async { arret(&mut fin).await; tokio::time::sleep(REPONSES).await } => Ok(()),
         }
     }
 }

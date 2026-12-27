@@ -114,10 +114,21 @@ async fn every_entrance_reaches_every_site() {
     let r = request(&mut s, "api.example.org", "/").await.unwrap();
     assert_eq!(r.body, "x-forwarded-for: 203.0.113.9");
     a.ok(&["node", "entree", moi, "oui"]);
-    // Machine éteinte : son site répond une erreur, les autres continuent.
+    // Machine qui redémarre : ses visiteurs l'attendent chez les autres.
+    let (data, port, e) = (b.data.clone(), b.port, b.entree.clone());
+    drop(b);
+    let (r, b) = tokio::join!(
+        en_clair(&a, "api.example.org"),
+        tokio::task::spawn_blocking(move || Machine::demarrer_avec(data, port, None, e)),
+    );
+    assert_eq!(r.unwrap().status, 200);
+    let b = b.unwrap();
+    // Machine éteinte : une fois l'attente passée, son site répond une erreur ;
+    // les autres continuent.
     drop(b);
     jusqua_async("absence", async || {
-        en_clair(&a, "api.example.org").await.unwrap().status == 502
+        let r = en_clair(&a, "api.example.org").await;
+        r.is_some_and(|r| r.status == 502)
     })
     .await;
     for m in [&a, &c] {

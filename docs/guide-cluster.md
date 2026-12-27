@@ -79,7 +79,8 @@ sinon Ruche dit laquelle (`R1529`). Un témoin ne commande que ses propres servi
 ## Choisir les machines exposées sur Internet
 
 Une requête peut arriver par n'importe quelle machine : elle est passée, **encore chiffrée**, à celle
-qui a le site. Le certificat et sa clé ne sont que sur la machine du site.
+qui a le site. Le certificat et sa clé ne sont que sur la machine du site. Si celle-ci redémarre, les
+visiteurs l'attendent, dix secondes au plus.
 
 Ici, seul ionos doit recevoir Internet. Sur le maître :
 
