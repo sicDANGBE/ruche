@@ -132,6 +132,8 @@ ruche logs n8n -n maison/automatisation -f             # en continu
 ruche logs n8n -n maison/automatisation -p             # l'instance d'avant
 ruche get service n8n -n maison/automatisation         # sa configuration (--json pour un script)
 ruche restart n8n -n maison/automatisation             # une instance neuve
+ruche stop n8n -n maison/automatisation                # l'arrête, sans rien effacer
+ruche start n8n -n maison/automatisation               # le relance
 ```
 
 - Un service qui redémarre en boucle : `ruche logs` montre d'office le journal de
@@ -140,9 +142,16 @@ ruche restart n8n -n maison/automatisation             # une instance neuve
 - `restart` ne coupe pas un service sans volume : l'ancienne instance sert jusqu'à
   ce que la nouvelle réponde. Avec un volume, elle s'arrête d'abord. Chaque
   relance est inscrite à l'audit.
+- `stop` garde la déclaration, les volumes et les secrets du service. Il reste arrêté
+  jusqu'à `ruche start`, même après un redémarrage de Ruche ou du serveur.
+  `ruche apply` enregistre une nouvelle déclaration sans le relancer, et le rappelle.
+  Le supprimer puis le redéclarer le fait démarrer.
+- Pendant l'arrêt, une `porte` HTTPS répond « 503 », et une `porte` TLS ferme la
+  connexion. Un certificat déjà obtenu reste renouvelé. S'il n'y en a pas encore, Ruche
+  attend la relance pour le demander, et la `porte` ne répond pas.
 - `ruche load` envoie une sauvegarde à un service qui déclare une commande `[load]` :
   [exemple avec PostgreSQL](guide-depuis-kubernetes.md#recharger-une-base).
-- Lire un journal demande le droit de lire le service, relancer celui de le
+- Lire un journal demande le droit de lire le service, relancer ou arrêter celui de le
   modifier. Une application peut écrire des secrets dans son journal : le droit
   `debug` seul n'y donne pas accès.
 - Les lignes ne sont pas datées par Ruche.

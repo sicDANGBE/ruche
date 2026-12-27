@@ -22,6 +22,7 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 | `securityContext`, `runAsUser` | l'image : `ruche harden --user <uid>` |
 | Role, RoleBinding | `personne` et `droit` |
 | `kubectl logs`, `rollout restart`, `exec` | `ruche logs`, `ruche restart`, `ruche debug` |
+| `kubectl scale --replicas=0`, puis `1` | `ruche stop`, puis `ruche start` |
 | `kubectl exec -i … < sauvegarde` | `ruche load`, voir [Recharger une base](#recharger-une-base) |
 
 Noms : entre services d'un même projet, `postgres` suffit, comme avant. Remplacez

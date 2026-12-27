@@ -799,7 +799,14 @@ fn service_obj(
                     .help =
                     Some("utilisez un chemin absolu dans le conteneur, par exemple `/data`".into());
             }
-            let size = cx.parsed(&sub, "size", "size = \"1Gi\"", false);
+            let size: Option<Memory> = cx.parsed(&sub, "size", "size = \"1Gi\"", false);
+            if let Some(s) = size
+                && s.0 < 1 << 20
+            {
+                let span = Cx::item_span(&sub, "size");
+                cx.err("R0214", format!("volume `{k}` de {} octets", s.0), span)
+                    .help = Some("ajoutez l'unité, par exemple `size = \"5Gi\"`".into());
+            }
             if let (Some(n), Some(path)) = (vname, path) {
                 volumes.insert(n, VolumeSpec { path, size });
             }

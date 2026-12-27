@@ -1,13 +1,13 @@
 //! Sous-systèmes du nœud : pare-feu, pilote de conteneurs, réconciliateur,
 //! DNS des projets, proxy d'entrée et de sortie, certificats.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ruche_config::{Kind, Object, ServiceSpec};
-use ruche_core::NamespacePath;
+use ruche_core::{Name, NamespacePath};
 use ruche_dns::{DnsServer, Zone};
 use ruche_journal::Level;
 use ruche_net::PortRange;
@@ -26,6 +26,8 @@ use crate::operate::NodeOperator;
 
 /// Rythme de la boucle de réconciliation.
 const TICK: Duration = Duration::from_secs(1);
+/// Rythme du regard sur la place des volumes.
+const VOLUMES_TICK: Duration = Duration::from_secs(5);
 use ruche_proxy::egress::EGRESS_PORT;
 /// Préfixe des ponts des projets.
 const BRIDGE_PREFIX: &str = "rb-";
@@ -216,6 +218,20 @@ async fn trim_logs(debugger: Arc<NodeDebugger>) {
     }
 }
 
+/// Surveille la place des volumes, à part de la réconciliation.
+async fn watch_volumes(operator: Arc<NodeOperator>, state: Arc<StateNode>) {
+    let mut interval = tokio::time::interval(VOLUMES_TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let (o, specs) = (operator.clone(), services(&state));
+        let new = tokio::task::spawn_blocking(move || o.check_volumes(&specs)).await;
+        for w in new.unwrap_or_default() {
+            ruche_journal::warn!("{w}");
+        }
+    }
+}
+
 fn services(state: &StateNode) -> Vec<ServiceSpec> {
     state
         .read()
@@ -225,6 +241,15 @@ fn services(state: &StateNode) -> Vec<ServiceSpec> {
             Object::Service(s) => Some(s.clone()),
             _ => None,
         })
+        .collect()
+}
+
+/// Ceux que quelqu'un a arrêtés.
+fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath, Name)> {
+    let state = state.read();
+    let all = specs.iter();
+    all.filter(|s| state.stopped(&s.namespace, &s.name).is_some())
+        .map(|s| (s.namespace.clone(), s.name.clone()))
         .collect()
 }
 
@@ -275,6 +300,7 @@ pub async fn start(
     .await?;
     let operator = Arc::new(NodeOperator::new(driver.clone()));
     let shared = operator.clone();
+    let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
@@ -291,6 +317,7 @@ pub async fn start(
             for (ns, name) in shared.take_restarts() {
                 rec.restart(&ns, &name);
             }
+            rec.set_stopped(&stopped(&state, &specs));
             rec.tick(&specs, start.elapsed()).await;
             let now = driver.bridges().await;
             if now != bridges {
@@ -349,6 +376,6 @@ pub async fn start(
     Ok(Node {
         debugger,
         operator,
-        tasks: vec![task, logs],
+        tasks: vec![task, logs, volumes],
     })
 }

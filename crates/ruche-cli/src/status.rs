@@ -1,4 +1,4 @@
-//! `ruche status`, `ruche restart` et `ruche get`.
+//! `ruche status`, `ruche restart`, `ruche stop`, `ruche start` et `ruche get`.
 
 use std::process::ExitCode;
 
@@ -53,12 +53,15 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
     }
     let name = |s: &Value| format!("{}/{}", text(&s["namespace"]), text(&s["nom"]));
     let width = all.iter().map(|s| name(s).len()).max().unwrap_or(0).max(7);
-    println!("\n{:<width$}  {:<10}  INSTANCES", "SERVICE", "ÉTAT");
+    println!("\n{:<width$}  {:<14}  INSTANCES", "SERVICE", "ÉTAT");
     for s in all {
-        let state = if s["pretes"].as_u64().unwrap_or(0) > 0 {
-            "prêt"
-        } else {
-            "en attente"
+        let stopped = s["arrete"].as_str();
+        let present = s["instances"].as_array().is_some_and(|i| !i.is_empty());
+        let state = match stopped {
+            Some(_) if present => "arrêt en cours",
+            Some(_) => "arrêté",
+            None if s["pretes"].as_u64().unwrap_or(0) > 0 => "prêt",
+            None => "en attente",
         };
         let instances: Vec<String> = s["instances"]
             .as_array()
@@ -70,15 +73,24 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
             true => "aucune".to_owned(),
             false => instances.join(", "),
         };
-        println!("{:<width$}  {state:<10}  {instances}", name(s));
+        println!("{:<width$}  {state:<14}  {instances}", name(s));
+        if let Some(by) = stopped {
+            let (ns, n) = (text(&s["namespace"]), text(&s["nom"]));
+            println!("  ↳ arrêté par {by} ; `ruche start {n} -n {ns}` le relance");
+        }
         // Le message peut citer l'application ou un registre.
         let why = match s["message"].as_str() {
             Some(m) => Some(m),
-            None if s["connu"] == false => Some("pas encore pris en charge par le nœud"),
+            None if s["connu"] == false && stopped.is_none() => {
+                Some("pas encore pris en charge par le nœud")
+            }
             None => None,
         };
         for l in why.into_iter().flat_map(str::lines) {
             println!("  ↳ {}", printable(l));
+        }
+        for w in s["avertissements"].as_array().into_iter().flatten() {
+            println!("  ⚠ {}", printable(text(w)));
         }
     }
     ExitCode::SUCCESS
@@ -90,6 +102,37 @@ pub(crate) async fn restart(api: &ApiClient, service: &str, ns: &str) -> ExitCod
         Ok(_) => {
             println!("✓ relance de service/{ns}/{service} demandée");
             println!("  suivez-la avec `ruche status -n {ns}`");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn stop(api: &ApiClient, service: &str, ns: &str) -> ExitCode {
+    let path = format!("/v1/stop/{ns}/{service}");
+    match call(api, "POST", &path, Value::Null).await {
+        Ok(v) => {
+            match v["change"].as_bool() {
+                Some(false) => println!("service/{ns}/{service} est déjà arrêté"),
+                _ => println!("✓ arrêt de service/{ns}/{service} demandé"),
+            }
+            println!("  sa déclaration, ses volumes et ses secrets sont gardés");
+            println!("  relancez-le avec `ruche start {service} -n {ns}`");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn start(api: &ApiClient, service: &str, ns: &str) -> ExitCode {
+    let path = format!("/v1/start/{ns}/{service}");
+    match call(api, "POST", &path, Value::Null).await {
+        Ok(v) => {
+            match v["change"].as_bool() {
+                Some(false) => println!("service/{ns}/{service} n'était pas arrêté"),
+                _ => println!("✓ service/{ns}/{service} relancé"),
+            }
+            println!("  suivez-le avec `ruche status -n {ns}`");
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,

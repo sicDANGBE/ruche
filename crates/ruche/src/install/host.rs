@@ -69,7 +69,10 @@ pub fn check(new: &Settings, current: Option<&Settings>) -> Vec<Finding> {
         if current.is_some_and(|c| at(c) == Some(a)) || !taken(a) {
             continue;
         }
-        let message = format!("port {} déjà pris", a.port());
+        let by = holder(a.port()).unwrap_or_else(|| {
+            "un programme non visible, ou une redirection comme celles de Kubernetes".into()
+        });
+        let message = format!("port {} déjà pris par {by}", a.port());
         let help = format!("arrêtez ce qui l'occupe, ou choisissez-en un autre avec `{option}`");
         out.push(if fatal {
             error(
@@ -139,6 +142,31 @@ fn taken(a: SocketAddr) -> bool {
     } else {
         try_ip(a.ip())
     }
+}
+
+/// Qui tient ce port, d'après `ss`.
+fn holder(port: u16) -> Option<String> {
+    let of = format!("sport = :{port}");
+    holders(&run("ss", &["-Htanp", &of]).ok()?)
+}
+
+/// Programmes nommés par `ss -Htanp`, ou l'état de la connexion sans programme.
+fn holders(ss: &str) -> Option<String> {
+    let mut all: Vec<String> = ss
+        .lines()
+        .filter_map(|l| {
+            let name = l
+                .split_once("users:((\"")
+                .and_then(|(_, r)| r.split_once('"'));
+            match name {
+                Some((n, _)) => Some(n.to_owned()),
+                None => Some(format!("une connexion ({})", l.split_whitespace().next()?)),
+            }
+        })
+        .collect();
+    all.sort();
+    all.dedup();
+    (!all.is_empty()).then(|| all.join(", "))
 }
 
 /// Interface étrangère à Ruche dont la route tombe dans 10.88.0.0/16.
@@ -230,6 +258,16 @@ mod tests {
         let a = l.local_addr().unwrap();
         drop(l);
         assert!(!taken(a));
+    }
+
+    #[test]
+    fn names_who_holds_a_port() {
+        let ss = r#"LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=12,fd=6),("nginx",pid=11,fd=6))
+LISTEN 0 511 [::]:443 [::]:* users:(("nginx",pid=12,fd=7))
+TIME-WAIT 0 0 10.0.0.4:443 10.0.0.9:51000
+"#;
+        assert_eq!(holders(ss).unwrap(), "nginx, une connexion (TIME-WAIT)");
+        assert_eq!(holders(""), None);
     }
 
     #[test]

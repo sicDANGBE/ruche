@@ -158,10 +158,22 @@ directement dans `/run/secrets/`. C'est la voie conseillée, avec les variables 
 | Champ | Défaut | Rôle |
 |---|---|---|
 | `path` | obligatoire | dossier dans le conteneur |
-| `size` | aucun | **indicatif** : Ruche n'impose aucun plafond de taille |
+| `size` | aucun | taille maximale, au moins `1Mi` : `size = "5Gi"`. Sans elle, le volume peut remplir tout l'espace de Ruche. |
 
 Un volume appartient à son service, il ne se partage pas. Il est chiffré et reste
 sur le disque quand le service est supprimé.
+
+Au-delà de `size`, l'écriture échoue dans l'application (« Disk quota exceeded »), et
+les autres services gardent leur place. Donnez de la marge à une base de données :
+PostgreSQL s'arrête quand il ne peut plus écrire. `ruche status` prévient dès 90 %.
+
+- Changer `size` relance l'instance.
+- Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas
+  bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la
+  place puis lancez `ruche restart`.
+- `size` compte les octets, pas le nombre de fichiers.
+- Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » :
+  [les activer](guide-installation.md#limiter-la-taille-des-volumes).
 
 ### `[load]`
 

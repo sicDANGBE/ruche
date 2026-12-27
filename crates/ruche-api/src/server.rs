@@ -504,13 +504,23 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             };
             crate::load::open(ctx, who, &ns, &name, req).await
         }
-        (method, [action @ ("logs" | "restart"), ns @ .., name]) if !ns.is_empty() => {
+        (
+            method,
+            [
+                action @ ("logs" | "restart" | "stop" | "start"),
+                ns @ ..,
+                name,
+            ],
+        ) if !ns.is_empty() => {
             let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
                 return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
             };
             match (method, *action) {
                 (Method::GET, "logs") => crate::services::logs(ctx, who, &ns, &name, &query).await,
                 (Method::POST, "restart") => crate::services::restart(ctx, id, &ns, &name).await,
+                (Method::POST, a @ ("stop" | "start")) => {
+                    crate::services::stop_or_start(ctx, id, a == "stop", &ns, &name).await
+                }
                 _ => error(StatusCode::METHOD_NOT_ALLOWED, "méthode non permise", None),
             }
         }
@@ -570,7 +580,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…",
+                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…",
             ),
         ),
     }
@@ -758,6 +768,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             Ok(a) => {
                 exceptions = a.exceptions;
                 warnings.extend(a.warnings);
+                warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
             }
             Err(d) => refused = d,
         },

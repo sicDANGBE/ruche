@@ -1,7 +1,7 @@
 //! Bord du nœud : proxy d'entrée (443, 80 sur demande, ports dédiés), proxy
 //! de sortie sur la passerelle de chaque projet, certificats ACME.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,7 @@ use ruche_core::NamespacePath;
 use ruche_proxy::acme::{AcmeConfig, CertStorage, CertStore, Outcome};
 use ruche_proxy::egress::{EGRESS_PORT, Egress};
 use ruche_proxy::{IngressConfig, RouteTable};
-use ruche_state::{Command, StateNode};
+use ruche_state::{Command, StateNode, Store};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tokio::sync::{mpsc, watch};
@@ -106,16 +106,18 @@ impl CertStorage for StateCerts {
     }
 }
 
-/// Noms d'hôte des portes (certificats à obtenir).
-fn hosts(state: &StateNode) -> Vec<String> {
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    for v in state.read().list(Kind::Porte, None) {
+/// Noms d'hôte des portes (certificats à obtenir) ; faux si tous les services
+/// derrière ce nom sont arrêtés.
+fn hosts(state: &Store) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    for v in state.list(Kind::Porte, None) {
         if let Object::Porte(p) = &v.value {
             let (Listen::Https { host, .. } | Listen::Tls { host, .. }) = &p.listen;
-            out.insert(host.to_ascii_lowercase());
+            let runs = state.stopped(&p.namespace, &p.target.service).is_none();
+            *out.entry(host.to_ascii_lowercase()).or_default() |= runs;
         }
     }
-    out.into_iter().collect()
+    out
 }
 
 fn acme_config(o: &EdgeOptions) -> Result<AcmeConfig, String> {
@@ -149,7 +151,14 @@ async fn acme_loop(
             }
             continue;
         }
-        for host in hosts(&state) {
+        let hosts = hosts(&state.read());
+        for (host, runs) in hosts {
+            // Service arrêté : son certificat reste servi et renouvelé, mais un
+            // premier attend la relance, où il est demandé tout de suite.
+            if !runs && certs.not_after(&host).is_none() && matches!(certs.load(&host), Ok(false)) {
+                retry.remove(&host);
+                continue;
+            }
             if retry.get(&host).is_some_and(|(at, _)| Instant::now() < *at) {
                 continue;
             }
@@ -255,5 +264,42 @@ impl Edge {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(s: &mut Store, src: &str) {
+        let o = ruche_config::load(std::path::Path::new("t.toml"), src);
+        s.apply(Command::Put(Box::new(o.unwrap().object)));
+    }
+
+    /// Un nom compte comme arrêté quand plus aucun service n'y répond.
+    #[test]
+    fn a_host_runs_while_one_of_its_services_does() {
+        let mut s = Store::new(ruche_state::Bus::new(16));
+        for (name, host, path, service) in [
+            ("a", "un.test", "/", "web"),
+            ("b", "un.test", "/api", "api"),
+            ("c", "Deux.test", "/", "web"),
+        ] {
+            put(
+                &mut s,
+                &format!(
+                    "api = \"ruche/v1\"\nkind = \"porte\"\nname = \"{name}\"\nnamespace = \"a/x\"\n[ecoute]\ntype = \"https\"\nhote = \"{host}\"\nchemin = \"{path}\"\n[vers]\nservice = \"{service}\"\nport = 80\n"
+                ),
+            );
+        }
+        let ns = "a/x".parse().unwrap();
+        let shown = |s: &Store| hosts(s).into_iter().collect::<Vec<_>>();
+        let (un, deux) = ("un.test".to_owned(), "deux.test".to_owned());
+        s.apply(Command::stop(&ns, &"web".parse().unwrap(), "alice"));
+        assert_eq!(shown(&s), [(deux.clone(), false), (un.clone(), true)]);
+        s.apply(Command::stop(&ns, &"api".parse().unwrap(), "alice"));
+        assert_eq!(shown(&s), [(deux.clone(), false), (un.clone(), false)]);
+        s.apply(Command::start(&ns, &"web".parse().unwrap()));
+        assert_eq!(shown(&s), [(deux, true), (un, true)]);
     }
 }

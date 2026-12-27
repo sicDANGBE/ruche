@@ -100,6 +100,30 @@ Demande un arrêt des services.
    `ruche unlock`. Sur un disque plus grand, `ruche install --taille 1G` prend
    ensuite toute la place.
 
+## Limiter la taille des volumes
+
+Un service ne dépasse pas le `size` de ses volumes : le noyau l'impose, avec les quotas
+d'ext4. `ruche install` les active en préparant le disque : une nouvelle installation
+n'a rien à faire.
+
+Un disque installé avant cette version continue sans plafond, et `ruche status`
+l'indique par « taille non imposée ». Mettre à jour n'arrête aucun service et n'y change
+rien, car les quotas ne s'ajoutent que disque démonté. Pour les activer, les services
+s'arrêtent un moment :
+
+1. sauvegardez vos données ;
+2. `sudo ruche uninstall` : arrête tout, garde les données ;
+3. relancez la commande d'installation, avec vos options, puis `sudo ruche unlock`.
+
+Un volume qui dépasse déjà son `size` n'est ni vidé ni bloqué : il reste sans plafond et
+`ruche status` le signale.
+
+Le noyau doit avoir le module `quota_v2`. Debian l'a. Ubuntu l'a avec le paquet
+`linux-generic`, mais pas avec le noyau allégé des images cloud : `ruche install` le dit
+et n'active rien. **Une fois les quotas activés, gardez un noyau qui a ce module**, sinon
+le disque ne se monte plus. Pour revenir en arrière, disque démonté :
+`sudo tune2fs -O ^quota,^project /var/lib/ruche.img`.
+
 ## Retirer
 
 ```sh
