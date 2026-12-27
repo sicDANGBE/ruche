@@ -13,7 +13,7 @@ use crate::registre::Registre;
 use crate::store::{Command, Store};
 
 /// Plus haut niveau que cette version sait lire.
-pub const NIVEAU: u32 = 1;
+pub const NIVEAU: u32 = 2;
 /// Plus bas niveau que cette version sait lire.
 pub const PLANCHER: u32 = 1;
 
@@ -173,6 +173,10 @@ mod tests {
             },
             objet(envol),
             r.fondation(),
+            objet(&format!(
+                "kind = \"personne\"\nnamespace = \"plateforme\"\ncles = [\"{}\"]\n",
+                ruche_core::CleAdmin::depuis([1; 32])
+            )),
         ];
         let Command::Put(o) = objet(envol) else {
             unreachable!()

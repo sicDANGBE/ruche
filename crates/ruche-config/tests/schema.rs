@@ -466,7 +466,11 @@ fn row(prefix: &str, f: &Field) -> String {
 /// Objets du premier niveau : par ligne, le fichier TOML et ce que l'état en
 /// garde, en JSON.
 fn level_1() -> Vec<(String, String)> {
-    let lines = include_str!("niveaux/1.jsonl").lines();
+    objects(include_str!("niveaux/1.jsonl"))
+}
+
+fn objects(jsonl: &str) -> Vec<(String, String)> {
+    let lines = jsonl.lines();
     lines.map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
@@ -474,9 +478,10 @@ fn level_1() -> Vec<(String, String)> {
 /// écrit : donner au champ neuf `#[serde(default, skip_serializing_if = "…")]`.
 /// Ne pas refaire le fichier.
 #[test]
-fn level_1_objects_are_written_the_same() {
-    assert!(level_1().len() >= Kind::ALL.len());
-    for (toml, json) in level_1() {
+fn objects_of_each_level_are_written_the_same() {
+    let level_2 = objects(include_str!("niveaux/2.jsonl"));
+    assert!(level_2.len() >= Kind::ALL.len());
+    for (toml, json) in level_1().into_iter().chain(level_2) {
         let o: Object = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json} : {e}"));
         assert_eq!(serde_json::to_string(&o).unwrap(), json);
         let lu = load(Path::new("t.toml"), &toml).unwrap().object;
@@ -500,7 +505,7 @@ fn every_later_field_states_its_level() {
     }
 }
 
-/// A écrit `niveaux/1.jsonl` ; sert de modèle pour le prochain niveau.
+/// A écrit `niveaux/2.jsonl` ; sert de modèle pour le prochain niveau.
 #[test]
 #[ignore = "écrit les objets de référence d'un niveau"]
 fn write_the_reference_objects() {
@@ -512,6 +517,6 @@ fn write_the_reference_objects() {
             texte.push('\n');
         }
     }
-    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/1.jsonl");
+    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/2.jsonl");
     std::fs::write(f, texte).unwrap();
 }

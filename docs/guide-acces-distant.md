@@ -103,6 +103,9 @@ retirée ou un téléphone réinitialisé l'est aussi partout, dès que l'autre 
 Une machine témoin, ou en mode sauvegarde, ne peut pas vérifier un nouveau code : à distance, on ne
 fait alors qu'y lire. `ruche node sauver` se lance sur la machine même.
 
+Mettez d'abord toutes les machines à jour : Ruche refuse la première clé (`R1523`) tant qu'une
+machine reliée ne saurait pas la lire. Ensuite, aucune ne revient à une version plus ancienne.
+
 ## 3. Clé perdue ou volée
 
 | Cas | Que faire |

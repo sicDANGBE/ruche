@@ -24,8 +24,6 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ## [Non publié]
 
-## [0.4.0] - 2026-12-27
-
 ### Ajouté
 
 - Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
@@ -33,6 +31,16 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
   le réseau local, et seulement si une clé est déclarée :
   [guide](docs/guide-acces-distant.md).
+
+### À faire en mettant à jour
+
+- Dès la première `personne` avec des `cles`, l'état ne se relit plus avec une version plus ancienne.
+  Dans un cluster, Ruche refuse la première (`R1523`) tant qu'une machine ne sait pas les lire.
+
+## [0.4.0] - 2026-12-27
+
+### Ajouté
+
 - **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
   `ruche update --verifier` dit s'il y en a une. Cette version-ci s'installe encore avec la
   commande d'installation ; les suivantes se prendront avec `ruche update`.
@@ -117,8 +125,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   ses services les garde, sans copie.
 - Une fois les réglages copiés, on ne revient pas à la 0.3.0. Une machine seule le peut, tant
   qu'elle n'a pas reçu de nouveau projet depuis la mise à jour : la 0.3.0 lui donnerait des adresses
-  et des identifiants déjà pris. Elle ne lit pas non plus une `personne` qui a des `cles` mais pas
-  d'`uid`.
+  et des identifiants déjà pris.
 
 ### Limites
 
