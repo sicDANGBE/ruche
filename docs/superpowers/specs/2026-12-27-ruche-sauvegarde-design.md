@@ -263,8 +263,11 @@ Le 2026-12-27, avec un programme jetable :
 | PostgreSQL 16, export de 172 Mo, rechargé puis exporté à nouveau | **identique à l'octet** |
 | La même chose, avec une base déjà créée par `POSTGRES_DB` | échec, sauf avec `--clean --if-exists` : alors identique (commande du §2 corrigée) |
 
-**Pas encore essayé** : PostgreSQL 18 et la vraie base de PeerTube ; NFS et S3 ; la mémoire au-delà de 500 Go ; la lecture d'un volume chiffré depuis le
-processus séparé.
+Puis, au début de l'étape 1 : PostgreSQL 18 (image officielle, avec `POSTGRES_USER` égal à `postgres` puis à un
+autre nom) revient identique ; un volume chiffré se lit depuis un processus séparé, sans pouvoir y écrire ; l'index
+de 2 To tient dans la mémoire prévue.
+
+**Pas encore essayé** : la vraie base de PeerTube ; NFS et S3.
 
 ## 10. Décisions
 

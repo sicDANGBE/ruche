@@ -26,7 +26,7 @@
 
 ## Points d'attention pour la revue
 
-1. **Disque USB débranché** : son dossier de montage existe encore, vide, sur le disque interne. Copier là remplirait dsm01 en faisant croire que tout va bien. Ruche refuse. Test en tâche 2.
+1. **Disque USB débranché** : son dossier de montage existe encore, vide, sur le disque interne. Copier là remplirait dsm01 en faisant croire que tout va bien. Ruche refuse. Test en tâche 7.
 2. **Une copie d'avant `ruche rekey`** doit se restaurer avec les parts d'aujourd'hui. Test en tâche 6.
 3. **Le disque de destination se remplit** en pleine copie : la copie précédente reste lisible, la nouvelle est dite manquée. Test en tâche 4.
 4. **Un conteneur pose un lien vers `/etc/shadow`** dans son volume : ni la copie ni la restauration ne sortent du volume. Test en tâches 4 et 5.
@@ -64,10 +64,11 @@ docs/guide-sauvegarde.md                                                        
 
 Essais jetables, aucun code de Ruche. Résultats dans la spec, §9.
 
-- [ ] **PostgreSQL 18**, image officielle, une fois avec `POSTGRES_USER=postgres`, une fois avec `POSTGRES_USER=peertube` : export, recharge dans une instance neuve, nouvel export, `cmp`. Attendu : identique. Écrire dans la spec la commande exacte des deux cas.
-- [ ] **Volume chiffré lu par un autre processus** (VM) : clé posée par le démon, lecture depuis un processus à part, dans son propre espace de montage, volume attaché en lecture seule, avec la seule capacité `CAP_DAC_READ_SEARCH`. Attendu : contenu clair, écriture refusée.
-- [ ] **Mémoire à 2 To** : fabriquer l'index de 2 To de vidéos (environ 1,4 million de morceaux) et mesurer. Attendu : sous 256 Mio ; sinon index sur disque, à décider ici.
-- [ ] Commit `record the backup trials`.
+Fait le 2026-12-27, tout passe :
+
+- [x] **PostgreSQL 18**, image officielle, base créée par `POSTGRES_DB`, une fois avec `POSTGRES_USER=postgres`, une fois avec `POSTGRES_USER=peertube` : nouvel export identique à l'octet. La recharge se connecte à la base `postgres`, et le filtre porte le nom du super-utilisateur.
+- [x] **Volume chiffré lu par un autre processus** : contenu clair avec la seule capacité `CAP_DAC_READ_SEARCH`, écriture refusée (noyau 6.18).
+- [x] **Mémoire à 2 To** : 1,5 million de morceaux dans une table de hachage prennent 153 Mio au pire. Trop près des 256 Mio avec le reste : l'index sera un **tableau trié** (48 octets par morceau, 72 Mio), les morceaux neufs dans une petite table à part.
 
 ### Tâche 2 : les objets
 
@@ -76,12 +77,10 @@ Essais jetables, aucun code de Ruche. Résultats dans la spec, §9.
 **Produit :**
 - `Kind::Disque`, `Object::Disque(DisqueSpec { name, namespace, usage: UsageDisque, lieu: Lieu, defaut: bool })`, `enum UsageDisque { Travail, Sauvegarde }`, `enum Lieu { Vm { machine: Name, dossier: String } }`.
 - `ServiceSpec.genre: Option<Genre>` (TOML `type`), `enum Genre { Stateless, Stateful }` ; `ServiceSpec::genre(&self) -> Genre` applique la déduction.
-- `VolumeSpec.ephemere: bool`, `VolumeSpec.disque: Option<Name>`.
+- `VolumeSpec.ephemere: bool` : un volume éphémère n'est jamais copié. `usage = "travail"` et `disque = "…"` dans un volume sont **refusés** à cette étape, avec une phrase claire : les accepter sans les appliquer tromperait.
 - `ServiceSpec.sauvegarde: Option<SauvegardeSpec { vers: Vec<Name>, export: Option<Vec<String>>, dossiers: Vec<String>, exclure: Vec<String>, arret: bool }>`.
-- `ruche::coffre::disque_present(dossier: &Path, attendu: Option<&str>) -> Result<String, String>` : identifiant du dépôt, ou `R1703`.
 
 - [ ] **Tests qui échouent** : `volume_makes_a_service_stateful` ; `stateless_with_a_kept_volume_is_refused` (R1701) ; `stateless_with_an_ephemeral_volume_is_fine` ; `export_with_dossiers_is_refused` et `export_with_arret_is_refused` (R1702) ; `dossier_must_start_with_a_volume_name` (`data/config` oui, `../x` et `autre/x` non) ; `unknown_disk_is_refused` ; `one_default_disk_per_machine` ; `disk_inside_ruche_data_is_refused` (`/var/lib/ruche/…`) ; `disk_belongs_to_plateforme` ; `old_files_parse_unchanged` et `old_level_refuses_the_new_fields`.
-- [ ] **Tests du disque absent** : `empty_mount_point_is_refused` : après un premier dépôt créé, un dossier vide au même endroit donne `R1703 : ce n'est pas le disque « coffre »`, sans rien y écrire ; `other_repository_is_refused`. L'identifiant attendu est dans le blob `coffre/disque/<nom>`. Au tout premier emploi, un `dossier` sur le même système de fichiers que `/` demande `ruche disque accepter <nom>`.
 - [ ] Code. `ruche explain disque` et `ruche explain service.sauvegarde` marchent, référence régénérée.
 - [ ] Tests verts, `scripts/gate.sh`. Commit `add disks, service types and the backup section`.
 
@@ -107,7 +106,7 @@ Essais jetables, aucun code de Ruche. Résultats dans la spec, §9.
 **Produit :**
 - `Decoupe::new(polynome: u64)` (morceaux de 512 Kio à 8 Mio, 1 Mio en moyenne, polynôme tiré par dépôt).
 - `Copie::commencer(&mut Depot, Origine { machine: String, service: String, date }) -> Copie`.
-- `Copie::dossier(&mut self, racine: OwnedFd, nom: &str, choix: &Choix) -> Result<(), _>`, `Choix { dossiers: Vec<String>, exclure: Vec<String> }` ; `Copie::flux(&mut self, nom: &str, impl Read) -> Result<Empreinte, _>` ; `Copie::finir(self) -> Result<Instantane, _>` ; `Copie::abandonner(self)`.
+- `Copie::dossier(&mut self, racine: OwnedFd, nom: &str, choix: &Choix) -> Result<(), _>`, `Choix { dossiers: Vec<String>, exclure: Vec<String>, base_uid: u32 }` (`base_uid` est retiré de chaque uid et gid : ils sont rangés relatifs à la plage de l'instance) ; `Copie::flux(&mut self, nom: &str, impl Read) -> Result<Empreinte, _>` ; `Copie::finir(self) -> Result<Instantane, _>` ; `Copie::abandonner(self)`.
 - `Instantane { id, service, date, octets: u64, nouveaux: u64, changes_pendant: Vec<String> }` ; `Depot::instantanes(&self)`.
 
 - [ ] **Tests qui échouent** : `files_come_back_identical_through_restic` (accents, fichier vide, creux, 3 Go, lien, droits, propriétaire, attributs étendus) ; `second_copy_sends_only_changes` (1 octet changé dans 1 Go : moins de 10 Mio envoyés) ; `unchanged_files_are_not_read_again` (taille, date et inode) ; `excluded_folder_is_absent` ; `symlink_out_of_the_volume_is_stored_not_followed` ; `folder_swapped_for_a_link_while_reading` ; `file_growing_while_read_is_reported` ; `full_disk_keeps_the_previous_copy` (petit système de fichiers, `ENOSPC`) ; `cut_at_every_write_leaves_a_valid_repository` (un `Support` qui échoue à la n-ième écriture, pour tout n) ; `abandoned_copy_is_never_listed`.
@@ -135,7 +134,7 @@ Les propriétaires sont rangés **relatifs** à la plage de l'instance (0 pour s
 - `cle::mot_de_passe(&Keyring, machine: &Name) -> Result<Zeroizing<String>, Locked>` ; `cle::depuis_parts(&[Share], &[u8]) -> Result<(MasterKey, Zeroizing<String>), SecretError>`.
 - `ruche sauvegarde cle` : demande 2 parts **au clavier, sans écho**, affiche le mot de passe et la commande `restic` à taper.
 
-- [ ] **Tests qui échouent** : `two_shares_open_the_copy_without_any_state` ; `one_share_does_not` ; `password_survives_a_rekey` ; `copy_from_before_rekey_opens_with_the_new_shares` ; `absent_disk_gets_its_new_key_file_later` (disque absent pendant `rekey` : `ruche disque` le signale, et la copie suivante commence par réécrire `ruche.cle`) ; `restic_opens_with_the_printed_password` ; `password_is_in_no_log_nor_audit`.
+- [ ] **Tests qui échouent** : `two_shares_open_the_copy_without_any_state` ; `one_share_does_not` ; `password_survives_a_rekey` ; `copy_from_before_rekey_opens_with_the_new_shares`  ; `restic_opens_with_the_printed_password` ; `password_is_in_no_log_nor_audit`.
 - [ ] Code : `swap` ré-emballe aussi `coffre/cle/*`, dans la même écriture que les clés de projet.
 - [ ] Guide : après un `rekey` dû à un **vol de parts**, l'ancien `ruche.cle` a pu être copié avant. Il faut alors un dépôt neuf. Commit `derive the backup key from the master key`.
 
@@ -146,9 +145,11 @@ Les propriétaires sont rangés **relatifs** à la plage de l'instance (0 pour s
 **Produit :**
 - `ruche __coffre`, piloté sur une paire de sockets par des trames postcard : `Ordre::{Copier, Rendre, Extraire, Verifier, Lister}` et `Nouvelle::{Avance { fait, total }, Fini(Instantane), Echec { code, texte }}`. Mot de passe et descripteurs passent par là, jamais par les arguments.
 - `Coffre::copier(&self, &ObjectKey) -> Result<Instantane, String>` côté démon.
+- `ruche::coffre::disque_present(dossier: &Path, attendu: Option<&str>) -> Result<String, String>` : identifiant du dépôt, ou `R1703`.
 - `Runtime::exec_flux(&self, id, args, sortie: OwnedFd) -> Result<Program, RuntimeError>` : sortie normale vers `sortie`, sortie d'erreur gardée à part (8 Kio au plus).
 
-- [ ] **Tests qui échouent** : `stderr_never_enters_the_copy` ; `failed_export_leaves_no_copy` (code 1 après 1 Mo) ; `export_killed_with_its_instance_leaves_no_copy` ; `coffre_sees_nothing_else` (VM : pas de réseau, pas de `/var/lib/ruche/state`, volume en lecture seule, ni les volumes voisins) ; `coffre_dies_with_the_daemon` ; `two_copies_of_one_disk_wait_in_line` ; `unreachable_disk_never_blocks_the_api` ; `stop_mode_restarts_even_if_the_copy_fails` ; `database_without_export_is_reported` (image postgres, mysql ou mariadb) ; `database_goes_before_files`.
+- [ ] **Tests qui échouent** : `stderr_never_enters_the_copy` ; `failed_export_leaves_no_copy` (code 1 après 1 Mo) ; `export_killed_with_its_instance_leaves_no_copy` ; `coffre_sees_nothing_else` (VM : pas de réseau, pas de `/var/lib/ruche/state`, volume en lecture seule, ni les volumes voisins) ; `coffre_dies_with_the_daemon` ; `two_copies_of_one_disk_wait_in_line` ; `unreachable_disk_never_blocks_the_api` ; `stop_mode_restarts_even_if_the_copy_fails` ; `database_without_export_is_reported` (image postgres, mysql ou mariadb) ; `database_goes_before_files` ; `absent_disk_gets_its_new_key_file_later` (disque absent pendant `rekey` : la copie suivante commence par réécrire `ruche.cle`).
+- [ ] **Tests du disque absent** : `empty_mount_point_is_refused` : après un premier dépôt créé, un dossier vide au même endroit donne `R1703 : ce n'est pas le disque « coffre »`, sans rien y écrire ; `other_repository_is_refused`. L'identifiant attendu est dans le blob `coffre/disque/<nom>`. Au tout premier emploi, un `dossier` sur le même système de fichiers que `/` demande `ruche disque accepter <nom>`.
 - [ ] Code. Enfermement : espaces de montage, réseau et PID à lui, `CAP_DAC_READ_SEARCH` seule pour copier, `seccomp`, cgroup à 256 Mio, `nice` et E/S au plus bas. Pour restaurer, s'ajoutent `CHOWN`, `FOWNER`, `DAC_OVERRIDE`, sur le seul volume neuf.
 - [ ] Mesure en VM : une page servie pendant une copie ne ralentit pas de plus de 10 %.
 - [ ] Commit `run backups in a confined process`.
@@ -166,7 +167,7 @@ Les propriétaires sont rangés **relatifs** à la plage de l'instance (0 pour s
 
 **Fichiers :** `ruche/src/coffre/mesure.rs`, `ruche-api/src/disque.rs`, `ruche-cli/src/{disque,status}.rs`.
 
-**Produit :** `Mesure { ecriture: Duration, lecture: Duration, libre: Option<u64>, a: SystemTime }` ; `Suivi::resume(&self) -> Resume { mediane, pire, lecture, depuis, etat: EtatDisque }`, `enum EtatDisque { Bon, Lent, MemeMachine, Muet { depuis }, Autre(String) }` ; `GET /v1/disques`, `POST /v1/disques/<nom>/mesurer`.
+**Produit :** `ruche __mesure <dossier>`, un petit processus par mesure ; `Mesure { ecriture: Duration, lecture: Duration, libre: Option<u64>, a: SystemTime }` ; `Suivi::resume(&self) -> Resume { mediane, pire, lecture, depuis, etat: EtatDisque }`, `enum EtatDisque { Bon, Lent, MemeMachine, Muet { depuis }, Autre(String) }` ; `GET /v1/disques`, `POST /v1/disques/<nom>/mesurer`.
 
 - [ ] **Tests qui échouent** : `write_time_includes_fsync` (4 Kio, écriture puis `fdatasync`) ; `read_bypasses_the_cache` (`O_DIRECT`, sinon « ~ » devant la valeur) ; `median_and_worst_over_24_hours` ; `since_restart_is_said` (« depuis 2 h » tant que 24 h ne sont pas passées) ; `stuck_disk_is_abandoned_after_5_s_and_not_probed_twice` ; `slow_work_disk_is_flagged_above_10_ms` ; `internal_disk_is_listed_without_being_declared`.
 - [ ] Code : mesure toutes les 5 minutes, colonnes de la spec §4. `ruche disque` tient dans 80 colonnes, `--json` disponible.
