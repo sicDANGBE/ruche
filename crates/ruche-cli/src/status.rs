@@ -19,6 +19,27 @@ pub(crate) fn json(v: &Value) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Plantages passés, et ce qu'il faudra faire au prochain.
+fn reprise(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let r = &v["reprise"];
+    let (n, dernier) = (r["plantages"].as_u64(), r["dernier"].as_u64());
+    if let (Some(n @ 1..), Some(s)) = (n, dernier) {
+        let fois = match n {
+            1 => "une fois".to_owned(),
+            n => format!("{n} fois, la dernière"),
+        };
+        out.push(format!(
+            "⚠ Ruche a planté {fois} le {} et s'est relancé seul : voir `ruche logs`",
+            crate::rendu::date(s * 1000)
+        ));
+    }
+    if v["verrouille"] == false && r["reserve"] == false {
+        out.push("  si Ruche plante, il faudra relancer `ruche unlock`".to_owned());
+    }
+    out
+}
+
 pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> ExitCode {
     let mut v = match call(api, "GET", "/v1/status", Value::Null).await {
         Ok(v) => v,
@@ -44,6 +65,9 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
         println!(
             "  l'une des machines de confiance doit être reliée et déverrouillée : `ruche node`"
         );
+    }
+    for l in reprise(&v) {
+        println!("{l}");
     }
     if let Some(l) = crate::noeud::sauvegarde(&v["sauvegarde"]) {
         println!("⚠ {l}");

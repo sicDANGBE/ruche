@@ -9,12 +9,12 @@ use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, NoOperator, TraceKeys, T
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_secrets::MasterCheck;
 use ruche_state::{Local, Options, StateNode};
-use rustix::process::{Resource, getrlimit, setrlimit};
+use rustix::process::{DumpableBehavior, Resource, getrlimit, set_dumpable_behavior, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cluster::Cluster;
 use crate::images::NodeImages;
-use crate::keyring::{Keyring, PLATFORM, init_keys};
+use crate::keyring::{Keyring, PLATFORM, Trouve, init_keys};
 
 const CHECK_FILE: &str = "master.check";
 
@@ -108,7 +108,7 @@ pub async fn init(data: &Path) -> Result<(), String> {
 }
 
 /// Options de `ruche server`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ServerOptions {
     /// Dossier de données.
     pub data: PathBuf,
@@ -122,6 +122,8 @@ pub struct ServerOptions {
     pub cgroup: PathBuf,
     /// Proxy et ACME.
     pub edge: crate::edge::EdgeOptions,
+    /// Ce que systemd a gardé du Ruche précédent.
+    pub reserve: ruche_reprise::Reserve,
 }
 
 /// Groupe Unix dont les membres peuvent joindre l'API.
@@ -168,7 +170,52 @@ pub async fn server(o: ServerOptions) -> Result<(), String> {
     r
 }
 
-async fn run(o: ServerOptions) -> Result<(), String> {
+/// Déverrouille avec la clé gardée par systemd, une fois l'audit écrit.
+async fn reprendre(keyring: &Keyring, trail: &FileTrail) {
+    let trouve = keyring.trouver();
+    let (outcome, suite) = match &trouve {
+        Trouve::Rien => return,
+        Trouve::Refusee => (Outcome::Refus, "clé d'un autre état"),
+        Trouve::Cle(r) if r.plantage().is_some() => (Outcome::Ok, "plantage"),
+        Trouve::Cle(_) => (Outcome::Ok, "arrêt normal"),
+    };
+    let ecrit = trail
+        .commit(AuditEntry {
+            at: SystemTime::now(),
+            actor: "ruche".into(),
+            action: "reprise".into(),
+            target: PLATFORM.into(),
+            outcome,
+            details: Some(serde_json::json!({
+                "apres": suite,
+                "version": env!("CARGO_PKG_VERSION"),
+            })),
+        })
+        .await;
+    match (trouve, ecrit) {
+        (Trouve::Cle(_), Err(e)) => {
+            ruche_journal::error!(
+                "Ruche reste verrouillé, sa reprise n'a pas pu être tracée : {e}"
+            );
+        }
+        (Trouve::Cle(r), Ok(_)) => {
+            match r.plantage() {
+                Some(n) => ruche_journal::warn!(
+                    "Ruche a planté et revient déverrouillé (plantage n° {n} depuis `ruche unlock`)"
+                ),
+                None => ruche_journal::info!("Ruche revient déverrouillé"),
+            }
+            keyring.reprendre(r);
+        }
+        _ => ruche_journal::warn!("la clé gardée en réserve n'ouvre pas ces données : jetée"),
+    }
+}
+
+async fn run(mut o: ServerOptions) -> Result<(), String> {
+    // Un vidage mémoire écrirait la clé maître sur le disque.
+    if let Err(e) = set_dumpable_behavior(DumpableBehavior::NotDumpable) {
+        ruche_journal::warn!("vidages mémoire non interdits : {e}");
+    }
     let check = o.data.join(CHECK_FILE);
     MasterCheck::load(&check).map_err(|_| {
         format!(
@@ -213,7 +260,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             rattrapage.rattraper().await;
         }
     });
-    let keyring = Keyring::new(state.clone(), check);
+    let keyring = Keyring::new(state.clone(), check, std::mem::take(&mut o.reserve));
+    reprendre(&keyring, &trail).await;
 
     let images = NodeImages::open(
         &crate::driver::Paths::under(&o.data).images,
@@ -316,6 +364,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         r = api => return Err(format!("l'API s'est arrêtée : {r:?}")),
     }
     ruche_journal::info!("arrêt (les conteneurs continuent de tourner)");
+    keyring.cloturer();
     cluster.passer_la_main().await;
     cluster.arreter();
     if let Some(m) = machines {

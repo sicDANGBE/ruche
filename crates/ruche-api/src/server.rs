@@ -32,6 +32,17 @@ pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Locked;
 
+/// Survie du déverrouillage à un plantage ou à une mise à jour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct EtatReprise {
+    /// La clé est gardée hors de Ruche, en mémoire.
+    pub reserve: bool,
+    /// Plantages depuis `ruche unlock`.
+    pub plantages: u32,
+    /// Reprise après le dernier, en secondes Unix.
+    pub dernier: u64,
+}
+
 /// Chiffrement des secrets avant leur entrée dans l'état.
 pub trait Sealer: Send + Sync {
     /// Chiffre `plaintext` pour l'objet `key`.
@@ -76,6 +87,10 @@ pub trait Sealer: Send + Sync {
     /// Déverrouille avec des parts de la clé maître (texte, une par ligne).
     fn unlock(&self, _shares: &[String]) -> Result<(), String> {
         Err("déverrouillage non pris en charge par ce serveur".into())
+    }
+    /// Ce que devient la clé maître si Ruche plante ; `None` : sans objet.
+    fn reprise(&self) -> Option<EtatReprise> {
+        None
     }
     /// Prépare une clé maître neuve, prouvée par des parts de l'actuelle, et
     /// rend ses parts. Rien ne change avant [`Sealer::rekey_confirm`].
@@ -495,6 +510,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                     "services": services,
                     "verrouille": ctx.sealer.is_locked() && !ctx.sealer.temoin(),
                     "manque": ctx.sealer.manque(),
+                    "reprise": ctx.sealer.reprise(),
                     "sauvegarde": ctx.noeuds.sauvegarde(),
                     "exposes": crate::secret::exposed(ctx, id),
                     "traces_effacables": crate::debug::erasable(ctx, id),

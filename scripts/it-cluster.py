@@ -171,7 +171,9 @@ def relier():
         ruche(m, "join", carte)
     for m in ADRESSES:
         voit(m, *ADRESSES)
-    assert dans("ionos", "ss -Htn state established sport = :443").count("203.0.113.2:") == 2
+    # Les liens se rouvrent une fois, une seconde environ, juste après l'inscription.
+    entrants = lambda: dans("ionos", "ss -Htn state established sport = :443").count("203.0.113.2:")
+    attendre("un lien par machine derrière la box", lambda: entrants() == 2)
     votes = '"copie": "vote"'
     for m in ADRESSES:
         attendre(f"{m} vote", lambda m=m: ruche(m, "node", "--json").count(votes) == 3)
