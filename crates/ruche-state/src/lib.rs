@@ -6,12 +6,16 @@
 
 mod bus;
 mod local;
+mod noeud;
+mod pairs;
 mod raft;
 mod registre;
 mod store;
 
 pub use bus::{Bus, Event, NamespaceFilter, Subscription};
 pub use local::Local;
-pub use raft::{DiskStats, NoNetwork, Options, StateError, StateNode, TypeConfig};
+pub use noeud::{DiskStats, Forme, Options, StateError, StateNode, Vue};
+pub use pairs::Pairs;
+pub use raft::TypeConfig;
 pub use registre::Registre;
 pub use store::{Applied, Command, Snapshot, Store, Versioned, VolumeKey};

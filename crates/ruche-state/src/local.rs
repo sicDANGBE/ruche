@@ -7,7 +7,7 @@ use std::path::Path;
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
-use crate::raft::StateError;
+use crate::noeud::StateError;
 use crate::store::{Store, VolumeKey};
 
 const FICHIER: &str = "local.redb";

@@ -1,0 +1,482 @@
+//! Trois copies de l'état reliées en mémoire, avec des délais de 1,5 s au lieu
+//! de 15.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::future::BoxFuture;
+use ruche_lien::{ClePublique, Machine, Role};
+use ruche_state::{Applied, Command, Forme, Options, Pairs, StateNode, Vue};
+use tempfile::TempDir;
+
+const ELECTION: Duration = Duration::from_millis(1500);
+const LONGTEMPS: Duration = Duration::from_secs(15);
+
+fn machine(id: u64, role: Role) -> Machine {
+    Machine {
+        id,
+        nom: format!("m{id}").parse().unwrap(),
+        cle: ClePublique::depuis([id as u8; 32]),
+        role,
+        adresses: vec![],
+    }
+}
+
+#[derive(Debug, Default)]
+struct Reseau {
+    noeuds: Mutex<BTreeMap<u64, Arc<StateNode>>>,
+    /// Paires qui ne se joignent plus.
+    coupes: Mutex<BTreeSet<(u64, u64)>>,
+    temoins: BTreeSet<u64>,
+}
+
+impl Reseau {
+    fn role(&self, id: u64) -> Role {
+        match self.temoins.contains(&id) {
+            true => Role::Temoin,
+            false => Role::Confiance,
+        }
+    }
+    fn couper(&self, a: u64, b: u64) {
+        self.coupes.lock().unwrap().insert((a.min(b), a.max(b)));
+    }
+    fn isoler(&self, a: u64) {
+        (1..5).filter(|b| *b != a).for_each(|b| self.couper(a, b));
+    }
+    fn retablir(&self) {
+        self.coupes.lock().unwrap().clear();
+    }
+}
+
+#[derive(Debug)]
+struct Depuis(u64, Arc<Reseau>);
+
+impl Pairs for Depuis {
+    fn appeler(
+        &self,
+        id: u64,
+        corps: Vec<u8>,
+        _: Duration,
+    ) -> BoxFuture<'_, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            let Depuis(moi, r) = self;
+            let paire = (id.min(*moi), id.max(*moi));
+            let coupe = || r.coupes.lock().unwrap().contains(&paire);
+            if coupe() {
+                return Err("coupé".into());
+            }
+            let vers = r.noeuds.lock().unwrap().get(&id).cloned();
+            let reponse = vers
+                .ok_or("éteint")?
+                .recevoir(&machine(*moi, r.role(*moi)), &corps)
+                .await?;
+            if coupe() {
+                return Err("coupé".into());
+            }
+            Ok(reponse)
+        })
+    }
+}
+
+struct Banc {
+    reseau: Arc<Reseau>,
+    dossiers: BTreeMap<u64, TempDir>,
+}
+
+fn opts() -> Options {
+    Options {
+        election: ELECTION,
+        ..Options::default()
+    }
+}
+
+fn ids<const N: usize>(v: [u64; N]) -> BTreeSet<u64> {
+    v.into()
+}
+
+fn blob(k: &str, v: impl Into<Vec<u8>>) -> Command {
+    Command::PutBlob {
+        key: k.into(),
+        value: v.into(),
+    }
+}
+
+impl Banc {
+    /// La machine 1 seule, avec déjà une donnée.
+    async fn seule(temoins: BTreeSet<u64>) -> Self {
+        let b = Banc {
+            reseau: Arc::new(Reseau {
+                temoins,
+                ..Reseau::default()
+            }),
+            dossiers: (1..=4).map(|i| (i, tempfile::tempdir().unwrap())).collect(),
+        };
+        b.allumer(1).await;
+        b.ecrire(1, "avant", "a").await;
+        b
+    }
+
+    /// 1 maître, 2 et 3 votants.
+    async fn trois(temoins: BTreeSet<u64>) -> Self {
+        let b = Self::seule(temoins).await;
+        b.n(1)
+            .changer_forme(Forme::Cluster { temoin: false })
+            .await
+            .unwrap();
+        b.jusqu_a("1 maître", |b| b.vue(1).chef == Some(1)).await;
+        for id in [2, 3] {
+            b.arriver(id).await;
+        }
+        b.n(1).membres(&ids([1]), &ids([2, 3])).await.unwrap();
+        b.copie("avant", &[2, 3]).await;
+        b.n(1).membres(&ids([1, 2, 3]), &ids([])).await.unwrap();
+        b
+    }
+
+    fn n(&self, id: u64) -> Arc<StateNode> {
+        self.reseau.noeuds.lock().unwrap()[&id].clone()
+    }
+    fn vue(&self, id: u64) -> Vue {
+        self.n(id).vue().unwrap()
+    }
+
+    async fn allumer(&self, id: u64) {
+        let d = self.dossiers[&id].path().join("state");
+        let n = StateNode::open(&d, 1, opts()).await.unwrap();
+        n.relier(Some(Arc::new(Depuis(id, self.reseau.clone()))));
+        self.reseau.noeuds.lock().unwrap().insert(id, Arc::new(n));
+    }
+
+    /// Une machine neuve prend sa place de copie.
+    async fn arriver(&self, id: u64) {
+        self.allumer(id).await;
+        let temoin = self.reseau.temoins.contains(&id);
+        self.n(id).copie_neuve(id, temoin).await.unwrap();
+    }
+
+    async fn eteindre(&self, id: u64) {
+        let mut n = self.reseau.noeuds.lock().unwrap().remove(&id).unwrap();
+        loop {
+            match Arc::try_unwrap(n) {
+                Ok(n) => return n.shutdown().await,
+                Err(x) => n = x,
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn ecrire(&self, id: u64, k: &str, v: &str) {
+        let debut = Instant::now();
+        // Juste après une élection, le nouveau maître refuse un instant.
+        while let Err(e) = self.n(id).write(blob(k, v)).await {
+            assert!(debut.elapsed() < LONGTEMPS, "{k} : {e}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn lit(&self, id: u64, k: &str) -> Option<String> {
+        let n = self.n(id);
+        let s = n.read();
+        s.blob(k).map(|b| String::from_utf8_lossy(b).into_owned())
+    }
+
+    async fn jusqu_a(&self, quoi: &str, f: impl Fn(&Self) -> bool) {
+        let debut = Instant::now();
+        while !f(self) {
+            if debut.elapsed() > LONGTEMPS {
+                let vues: Vec<_> = self
+                    .reseau
+                    .noeuds
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .cloned()
+                    .collect();
+                let vues: Vec<_> = vues.iter().map(|n| n.vue()).collect();
+                panic!("toujours pas : {quoi}\n{vues:#?}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn copie(&self, k: &str, vers: &[u64]) {
+        self.jusqu_a(&format!("{k} copié"), |b| {
+            vers.iter().all(|i| b.lit(*i, k).is_some())
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_takes_over_and_returning_master_catches_up() {
+    let b = Banc::trois(ids([3])).await;
+    b.ecrire(1, "k1", "a").await;
+    b.eteindre(1).await;
+    b.jusqu_a("2 maître", |b| b.vue(2).chef == Some(2)).await;
+    b.ecrire(2, "k2", "b").await;
+    b.allumer(1).await;
+    b.copie("k2", &[1, 3]).await;
+    assert_eq!(b.vue(1).chef, Some(2), "l'ancien maître n'impose rien");
+    assert_eq!(b.lit(1, "avant").as_deref(), Some("a"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn isolated_master_loses_its_pending_write() {
+    let b = Banc::trois(ids([3])).await;
+    b.reseau.isoler(1);
+    let n = b.n(1);
+    let perdue = tokio::spawn(async move { n.write(blob("perdue", "x")).await });
+    b.jusqu_a("2 maître", |b| b.vue(2).chef == Some(2)).await;
+    assert_eq!(b.vue(1).chef, Some(1), "isolée, elle se croit maître");
+    assert!(b.vue(1).accord.unwrap() > ELECTION);
+    b.ecrire(2, "gardee", "y").await;
+    b.reseau.retablir();
+    b.copie("gardee", &[1]).await;
+    assert!(perdue.await.unwrap().is_err());
+    for i in 1..=3 {
+        assert_eq!(b.lit(i, "perdue"), None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_election_while_witness_sees_master() {
+    let b = Banc::trois(ids([3])).await;
+    b.reseau.couper(1, 2);
+    tokio::time::sleep(ELECTION * 4).await;
+    assert_eq!((b.vue(1).chef, b.vue(3).chef), (Some(1), Some(1)));
+    b.ecrire(1, "k", "v").await;
+    b.reseau.retablir();
+    b.copie("k", &[2, 3]).await;
+    assert_eq!(b.vue(2).chef, Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn witness_never_leads_by_itself() {
+    let b = Banc::trois(ids([3])).await;
+    b.eteindre(1).await;
+    b.reseau.isoler(2);
+    tokio::time::sleep(ELECTION * 3).await;
+    assert_ne!(b.vue(3).chef, Some(3));
+    b.reseau.retablir();
+    b.jusqu_a("2 maître", |b| b.vue(3).chef == Some(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn witness_takes_over_when_asked_then_hands_over() {
+    let b = Banc::trois(ids([3])).await;
+    // Seul le témoin a la dernière écriture.
+    b.reseau.isoler(2);
+    b.ecrire(1, "derniere", "v").await;
+    b.eteindre(1).await;
+    b.reseau.retablir();
+    tokio::time::sleep(ELECTION * 3).await;
+    assert_eq!(b.lit(2, "derniere"), None);
+    b.n(3).se_presenter().await.unwrap();
+    b.copie("derniere", &[2]).await;
+    assert_eq!(b.vue(3).chef, Some(3));
+    b.n(3).ceder(2).await.unwrap();
+    b.jusqu_a("2 maître", |b| b.vue(2).chef == Some(2)).await;
+    b.ecrire(2, "suite", "v").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quick_restart_keeps_master() {
+    let b = Banc::trois(ids([3])).await;
+    b.eteindre(1).await;
+    b.allumer(1).await;
+    b.jusqu_a("1 maître", |b| b.vue(2).chef == Some(1)).await;
+    b.ecrire(1, "k", "v").await;
+    assert_eq!(b.vue(3).chef, Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_machines_do_not_vote() {
+    let b = Banc::seule(ids([])).await;
+    let forme = Forme::Cluster { temoin: false };
+    b.n(1).changer_forme(forme).await.unwrap();
+    b.jusqu_a("1 maître", |b| b.vue(1).chef == Some(1)).await;
+    b.arriver(2).await;
+    b.n(1).membres(&ids([1]), &ids([2])).await.unwrap();
+    b.copie("avant", &[2]).await;
+    b.eteindre(2).await;
+    b.ecrire(1, "k", "v").await;
+    b.eteindre(1).await;
+    // Seul votant : il repart sans attendre d'élection.
+    let debut = Instant::now();
+    b.allumer(1).await;
+    b.ecrire(1, "k2", "v").await;
+    assert!(debut.elapsed() < ELECTION, "{:?}", debut.elapsed());
+    b.allumer(2).await;
+    b.copie("k2", &[2]).await;
+    assert_eq!(b.vue(2).copies, ids([2]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_state_goes_by_snapshot() {
+    let b = Banc::seule(ids([])).await;
+    let gros = "x".repeat(1 << 20);
+    for i in 0..20 {
+        b.ecrire(1, &format!("gros{i}"), &gros).await;
+    }
+    // Le journal du début n'existe plus : seul un instantané peut servir.
+    b.n(1).forget_past().await.unwrap();
+    let forme = Forme::Cluster { temoin: false };
+    b.n(1).changer_forme(forme).await.unwrap();
+    b.jusqu_a("1 maître", |b| b.vue(1).chef == Some(1)).await;
+    b.arriver(2).await;
+    b.n(1).membres(&ids([1]), &ids([2])).await.unwrap();
+    b.copie("gros19", &[2]).await;
+    assert_eq!(b.lit(2, "gros0").unwrap().len(), 1 << 20);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_machine_no_longer_counts() {
+    let b = Banc::trois(ids([])).await;
+    b.eteindre(3).await;
+    b.n(1).membres(&ids([1]), &ids([2])).await.unwrap();
+    assert_eq!((b.vue(1).votants, b.vue(1).copies), (ids([1]), ids([2])));
+    b.eteindre(2).await;
+    b.ecrire(1, "k", "v").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_machine_starts_as_before() {
+    let b = Banc::seule(ids([])).await;
+    b.eteindre(1).await;
+    let debut = Instant::now();
+    b.allumer(1).await;
+    b.ecrire(1, "k", "v").await;
+    assert!(debut.elapsed() < Duration::from_secs(1));
+    assert_eq!(b.vue(1).forme, Forme::Seule);
+}
+
+/// Les lecteurs ne voient jamais un état plus ancien pendant le changement.
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_shape_loses_nothing() {
+    let b = Banc::seule(ids([])).await;
+    let n = b.n(1);
+    let mut abonne = n.bus().subscribe(ruche_state::NamespaceFilter::All);
+    let ecritures = tokio::spawn({
+        let n = n.clone();
+        async move {
+            for i in 0..100u32 {
+                n.write(blob("compteur", i.to_string())).await.unwrap();
+            }
+        }
+    });
+    n.changer_forme(Forme::Cluster { temoin: false })
+        .await
+        .unwrap();
+    n.changer_forme(Forme::Seule).await.unwrap();
+    ecritures.await.unwrap();
+    assert_eq!(b.lit(1, "compteur").as_deref(), Some("99"));
+    let relu = tokio::time::timeout(Duration::from_millis(100), abonne.recv()).await;
+    assert!(relu.is_err(), "les abonnés n'ont rien à relire : {relu:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_gives_back_the_previous_state() {
+    let b = Banc::seule(ids([])).await;
+    b.allumer(2).await;
+    b.ecrire(2, "a-moi", "v").await;
+    let n = b.n(2);
+    assert!(!n.revenir_seule().await.unwrap());
+    n.copie_neuve(2, false).await.unwrap();
+    assert_eq!(b.lit(2, "a-moi"), None);
+    // Refaire la copie ne touche pas à l'état mis de côté.
+    n.copie_neuve(2, false).await.unwrap();
+    drop(n);
+    b.eteindre(2).await;
+    b.allumer(2).await;
+    assert_eq!(b.vue(2).forme, Forme::Cluster { temoin: false });
+    assert!(b.n(2).revenir_seule().await.unwrap());
+    assert_eq!(b.lit(2, "a-moi").as_deref(), Some("v"));
+    assert_eq!(b.n(2).write(blob("k", "v")).await.unwrap(), Applied::Blob);
+}
+
+/// Coupure entre les deux renommages, dans un sens puis dans l'autre.
+#[tokio::test(flavor = "multi_thread")]
+async fn power_cut_while_switching_folders() {
+    let b = Banc::seule(ids([])).await;
+    b.allumer(2).await;
+    b.ecrire(2, "a-moi", "v").await;
+    b.n(2).copie_neuve(2, true).await.unwrap();
+    b.eteindre(2).await;
+    let d = b.dossiers[&2].path();
+    std::fs::rename(d.join("state"), d.join("state.neuf")).unwrap();
+    b.allumer(2).await;
+    assert_eq!(b.vue(2).forme, Forme::Cluster { temoin: true });
+    b.eteindre(2).await;
+    std::fs::rename(d.join("state"), d.join("state.vieux")).unwrap();
+    b.allumer(2).await;
+    assert_eq!(b.lit(2, "a-moi").as_deref(), Some("v"));
+    assert!(!d.join("state.vieux").exists());
+}
+
+/// Le seul votant est rétabli d'une sauvegarde : son état l'emporte, la copie
+/// plus récente se refait.
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_ahead_of_a_restored_master_starts_over() {
+    let b = Banc::seule(ids([])).await;
+    let forme = Forme::Cluster { temoin: false };
+    b.n(1).changer_forme(forme).await.unwrap();
+    b.arriver(2).await;
+    b.n(1).membres(&ids([1]), &ids([2])).await.unwrap();
+    b.copie("avant", &[2]).await;
+    b.eteindre(1).await;
+    let etat = b.dossiers[&1].path().join("state/raft.redb");
+    let sauvegarde = b.dossiers[&1].path().join("sauvegarde");
+    std::fs::copy(&etat, &sauvegarde).unwrap();
+    b.allumer(1).await;
+    for i in 0..5 {
+        b.ecrire(1, &format!("oublie{i}"), "v").await;
+    }
+    b.copie("oublie4", &[2]).await;
+    b.eteindre(1).await;
+    std::fs::copy(&sauvegarde, &etat).unwrap();
+    // La copie ne revient qu'après : elle a déjà une entrée à cet endroit.
+    b.reseau.couper(1, 2);
+    b.allumer(1).await;
+    b.ecrire(1, "neuf", "v").await;
+    b.reseau.retablir();
+    let mut perimee = b.n(2).perimee();
+    let vu = tokio::time::timeout(LONGTEMPS, perimee.wait_for(|p| *p))
+        .await
+        .is_ok();
+    assert!(vu, "copie contredite non vue");
+    b.n(2).copie_neuve(2, false).await.unwrap();
+    b.copie("neuf", &[2]).await;
+    assert_eq!(b.lit(2, "oublie4"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn message_in_another_name_is_refused() {
+    let b = Banc::trois(ids([3])).await;
+    let vrai = Arc::new(Mutex::new(Vec::new()));
+    #[derive(Debug)]
+    struct Ecoute(Arc<Mutex<Vec<u8>>>);
+    impl Pairs for Ecoute {
+        fn appeler(
+            &self,
+            _: u64,
+            corps: Vec<u8>,
+            _: Duration,
+        ) -> BoxFuture<'_, Result<Vec<u8>, String>> {
+            *self.0.lock().unwrap() = corps;
+            Box::pin(async { Err("écouté".into()) })
+        }
+    }
+    b.n(1).relier(Some(Arc::new(Ecoute(vrai.clone()))));
+    b.jusqu_a("un message", |_| !vrai.lock().unwrap().is_empty())
+        .await;
+    let corps = vrai.lock().unwrap().clone();
+    let n = b.n(2);
+    assert!(
+        n.recevoir(&machine(1, Role::Confiance), &corps)
+            .await
+            .is_ok()
+    );
+    let e = n.recevoir(&machine(3, Role::Temoin), &corps).await;
+    assert_eq!(e.unwrap_err(), "message au nom d'une autre machine");
+}

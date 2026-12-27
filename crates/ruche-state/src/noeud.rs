@@ -1,0 +1,817 @@
+//! Nœud d'état : openraft, son journal, et le magasin en mémoire.
+//!
+//! Une machine seule est un cluster Raft à un membre : même code, sans réseau.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::time::Duration;
+
+use openraft::alias::{EntryOf, LogIdOf, SnapshotOf, VoteOf};
+use openraft::async_runtime::watch::WatchReceiver;
+use openraft::{
+    BasicNode, ChangeMembers, Instant, Raft, RaftLogReader, ServerState, SnapshotPolicy,
+};
+use redb::{Database, ReadableDatabase, ReadableTableMetadata};
+use ruche_lien::{Machine, Role};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::bus::Bus;
+use crate::pairs::{Appel, Pairs, Reponse, Reseau};
+use crate::raft::{
+    Disk, LOG, LogStore, META, SmMeta, StateMachine, StoredSnapshot, TypeConfig, dec, discard, enc,
+    io_err, rewritten,
+};
+use crate::store::{Applied, Command, Snapshot, Store};
+
+const FILE: &str = "raft.redb";
+/// Clé de [`Place`] ; absente : machine seule, comme avant les clusters.
+const PLACE: &str = "place";
+/// Entrées gardées après un instantané, pour rattraper une machine absente.
+const GARDEES: u64 = 10_000;
+
+/// Temps laissé à un maître pour s'installer, ou à une élection pour finir.
+const INSTALLATION: Duration = Duration::from_secs(2);
+
+/// Façon de tenir l'état.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Forme {
+    /// Une machine seule : chef dès le démarrage.
+    Seule,
+    /// Copie d'un cluster. Un témoin ne se présente jamais de lui-même.
+    Cluster {
+        /// Témoin.
+        temoin: bool,
+    },
+}
+
+/// Numéro et forme de cette machine, rangés avec son journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Place {
+    id: u64,
+    forme: Forme,
+}
+
+/// Réglages du nœud d'état.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Instantané toutes les N entrées (10 000 par défaut).
+    pub snapshot_every: u64,
+    /// Délai maximal pour devenir chef au démarrage.
+    pub leader_timeout: Duration,
+    /// Dans un cluster, silence du maître avant une élection.
+    pub election: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            snapshot_every: 10_000,
+            leader_timeout: Duration::from_secs(10),
+            election: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Erreur du nœud d'état.
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    /// Fichier d'état illisible ou corrompu.
+    #[error(
+        "fichier d'état {path} illisible : {source}. Restaurez la dernière sauvegarde de /var/lib/ruche/state"
+    )]
+    Storage {
+        /// Chemin.
+        path: PathBuf,
+        /// Cause.
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// Erreur Raft.
+    #[error("consensus : {0}")]
+    Raft(String),
+}
+
+/// Statistiques disque (tests et supervision).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskStats {
+    /// Entrées présentes dans le journal.
+    pub log_entries: u64,
+    /// Un instantané est enregistré.
+    pub snapshot_present: bool,
+    /// Transactions redb validées depuis l'ouverture.
+    pub commits: u64,
+}
+
+/// Ce que cette machine sait du consensus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vue {
+    /// Numéro de cette machine.
+    pub id: u64,
+    /// Forme de l'état.
+    pub forme: Forme,
+    /// Maître du moment, à sa connaissance. Une machine isolée peut se croire
+    /// maître : voir `accord`.
+    pub chef: Option<u64>,
+    /// Machines qui votent.
+    pub votants: BTreeSet<u64>,
+    /// Machines qui copient sans voter.
+    pub copies: BTreeSet<u64>,
+    /// Dernière entrée du journal.
+    pub derniere: u64,
+    /// Dernière entrée appliquée.
+    pub appliquee: u64,
+    /// Chez le maître : temps écoulé depuis que la majorité lui a répondu.
+    pub accord: Option<Duration>,
+    /// Chez les autres : temps écoulé depuis le dernier signe du maître.
+    pub silence: Option<Duration>,
+    /// Chez le maître : dernière entrée connue de chaque autre machine.
+    pub suivis: BTreeMap<u64, u64>,
+}
+
+#[derive(Debug, Clone)]
+struct Moteur {
+    raft: Raft<TypeConfig, StateMachine>,
+    sm: StateMachine,
+    place: Place,
+}
+
+/// Nœud d'état : point d'entrée des écritures (via Raft) et des lectures (en mémoire).
+#[derive(Debug)]
+pub struct StateNode {
+    dossier: PathBuf,
+    opts: Options,
+    store: Arc<RwLock<Store>>,
+    /// Vide seulement pendant un changement de forme, ou après un échec.
+    moteur: RwLock<Option<Moteur>>,
+    reseau: Reseau,
+    /// Tenu en lecture par les écritures en cours, en écriture par un
+    /// changement de forme.
+    bascule: tokio::sync::RwLock<()>,
+    /// Le maître a perdu ce que cette copie a déjà appliqué.
+    perimee: watch::Sender<bool>,
+}
+
+fn raft_err(e: impl fmt::Display) -> StateError {
+    StateError::Raft(e.to_string())
+}
+
+fn storage(path: &Path, e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StateError {
+    StateError::Storage {
+        path: path.to_path_buf(),
+        source: e.into(),
+    }
+}
+
+fn voisin(dossier: &Path, suffixe: &str) -> PathBuf {
+    let mut nom = dossier.file_name().unwrap_or_default().to_os_string();
+    nom.push(suffixe);
+    dossier.with_file_name(nom)
+}
+
+/// État d'avant le cluster, repris si la machine en sort.
+fn avant(dossier: &Path) -> PathBuf {
+    voisin(dossier, ".avant")
+}
+
+/// Copie neuve en préparation : complète dès que `dossier` n'existe plus.
+fn neuf(dossier: &Path) -> PathBuf {
+    voisin(dossier, ".neuf")
+}
+
+/// État remplacé, à supprimer.
+fn vieux(dossier: &Path) -> PathBuf {
+    voisin(dossier, ".vieux")
+}
+
+fn supprimer(dossier: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(dossier) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Renomme, et attend que le disque l'ait noté.
+fn deplacer(de: &Path, vers: &Path) -> io::Result<()> {
+    std::fs::rename(de, vers)?;
+    match vers.parent() {
+        Some(p) => std::fs::File::open(p)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+/// Finit un remplacement de dossier coupé en route.
+fn reparer(dossier: &Path) -> io::Result<()> {
+    if !dossier.exists() {
+        for source in [neuf(dossier), avant(dossier)] {
+            if source.exists() {
+                deplacer(&source, dossier)?;
+                break;
+            }
+        }
+    }
+    supprimer(&neuf(dossier))?;
+    supprimer(&vieux(dossier))
+}
+
+fn ouvrir_disque(dossier: &Path) -> Result<Arc<Disk>, StateError> {
+    let path = dossier.join(FILE);
+    let creer = || -> Result<Database, Box<dyn std::error::Error + Send + Sync>> {
+        std::fs::create_dir_all(dossier)?;
+        let db = Database::create(&path)?;
+        let tx = db.begin_write()?;
+        tx.open_table(LOG)?;
+        tx.open_table(META)?;
+        tx.commit()?;
+        // Reste d'une réécriture coupée : l'ancien fichier fait foi.
+        discard(&rewritten(&path))?;
+        Ok(db)
+    };
+    let db = creer().map_err(|e| storage(&path, e))?;
+    Ok(Arc::new(Disk {
+        db: RwLock::new(db),
+        path,
+        commits: AtomicU64::new(0),
+    }))
+}
+
+/// Relit le dernier instantané de `disk` dans `store`.
+fn charger(disk: Arc<Disk>, store: Arc<RwLock<Store>>) -> Result<StateMachine, StateError> {
+    let lire = || -> io::Result<_> {
+        Ok(match disk.get_meta::<StoredSnapshot>("snapshot")? {
+            Some(s) => (
+                dec::<Snapshot>(&s.data)?,
+                SmMeta {
+                    last_applied: s.meta.last_log_id,
+                    membership: s.meta.last_membership,
+                },
+            ),
+            None => (Snapshot::default(), SmMeta::default()),
+        })
+    };
+    let (contenu, meta) = lire().map_err(|e| storage(&disk.path, e))?;
+    store
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .restore(contenu);
+    Ok(StateMachine {
+        store,
+        meta: Arc::new(RwLock::new(meta)),
+        disk,
+    })
+}
+
+fn reglages(opts: &Options, forme: Forme) -> openraft::Config {
+    let base = openraft::Config {
+        cluster_name: "ruche".into(),
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(opts.snapshot_every),
+        max_in_snapshot_log_to_keep: 0,
+        heartbeat_interval: 250,
+        election_timeout_min: 300,
+        election_timeout_max: 600,
+        ..Default::default()
+    };
+    let Forme::Cluster { temoin } = forme else {
+        return base;
+    };
+    let delai = u64::try_from(opts.election.as_millis()).unwrap_or(u64::MAX);
+    openraft::Config {
+        max_in_snapshot_log_to_keep: GARDEES,
+        heartbeat_interval: delai / 15,
+        election_timeout_min: delai,
+        election_timeout_max: delai + delai / 15,
+        enable_pre_vote: Some(true),
+        enable_elect: !temoin,
+        enable_leader_restore: Some(!temoin),
+        // Une machine rétablie d'une sauvegarde a un journal plus court que ce
+        // qu'elle avait confirmé : la recopier vaut mieux qu'arrêter le maître.
+        allow_log_reversion: Some(true),
+        ..base
+    }
+}
+
+/// Seul votant : fait repartir le numéro de mandat de l'heure actuelle. Rétabli
+/// d'une sauvegarde, il rendrait sinon à de nouvelles entrées des numéros déjà
+/// donnés à d'autres, que les copies croiraient avoir.
+fn rajeunir(sm: &StateMachine, id: u64) -> io::Result<()> {
+    if !sm.votants()?.eq(&BTreeSet::from([id])) {
+        return Ok(());
+    }
+    let ancien = sm.disk.get_meta::<VoteOf<TypeConfig>>("vote")?;
+    let heure = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mandat = ancien.map_or(0, |v| v.leader_id.term).max(heure);
+    sm.disk
+        .put_meta("vote", &VoteOf::<TypeConfig>::new(mandat, id))
+}
+
+/// Attend que les tâches Raft aient lâché le fichier d'état.
+async fn liberer(m: Moteur) -> Arc<Disk> {
+    let _ = m.raft.shutdown().await;
+    let disk = m.sm.disk.clone();
+    drop(m);
+    for _ in 0..500 {
+        if Arc::strong_count(&disk) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    disk
+}
+
+impl StateNode {
+    /// Ouvre (ou crée) l'état dans `dir`. Un état vide devient un cluster à un
+    /// membre, de numéro `node_id` ; un état déjà placé garde sa place.
+    pub async fn open(dir: &Path, node_id: u64, opts: Options) -> Result<Self, StateError> {
+        reparer(dir).map_err(|e| storage(dir, e))?;
+        let store = Arc::new(RwLock::new(Store::new(Bus::new(1024))));
+        let noeud = StateNode {
+            dossier: dir.to_path_buf(),
+            reseau: Reseau {
+                pairs: Arc::default(),
+                delai: opts.election / 3,
+            },
+            opts,
+            store,
+            moteur: RwLock::new(None),
+            bascule: tokio::sync::RwLock::default(),
+            perimee: watch::Sender::new(false),
+        };
+        noeud.ouvrir(node_id).await?;
+        Ok(noeud)
+    }
+
+    /// Relit l'état de `dossier` et démarre.
+    async fn ouvrir(&self, id: u64) -> Result<(), StateError> {
+        let disk = ouvrir_disque(&self.dossier)?;
+        let place = disk.get_meta::<Place>(PLACE);
+        let place = place.map_err(|e| storage(&disk.path, e))?.unwrap_or(Place {
+            id,
+            forme: Forme::Seule,
+        });
+        let sm = charger(disk, self.store.clone())?;
+        self.monter(sm, place).await
+    }
+
+    async fn monter(&self, sm: StateMachine, place: Place) -> Result<(), StateError> {
+        if place.forme != Forme::Seule {
+            rajeunir(&sm, place.id).map_err(|e| storage(&sm.disk.path, e))?;
+        }
+        let config = reglages(&self.opts, place.forme)
+            .validate()
+            .map_err(raft_err)?;
+        let log = LogStore {
+            disk: sm.disk.clone(),
+        };
+        let reseau = self.reseau.clone();
+        let raft = Raft::new(place.id, Arc::new(config), reseau, log, sm.clone())
+            .await
+            .map_err(raft_err)?;
+        let m = Moteur {
+            raft: raft.clone(),
+            sm,
+            place,
+        };
+        *self.moteur.write().unwrap_or_else(PoisonError::into_inner) = Some(m);
+        let chef = |delai| async move {
+            let r = raft.wait(Some(delai));
+            r.state(ServerState::Leader, "devenir chef").await
+        };
+        match place.forme {
+            Forme::Seule => {
+                let raft = &self.moteur()?.raft;
+                if !raft.is_initialized().await.map_err(raft_err)? {
+                    let moi = BasicNode {
+                        addr: String::new(),
+                    };
+                    raft.initialize(BTreeMap::from([(place.id, moi)]))
+                        .await
+                        .map_err(raft_err)?;
+                }
+                chef(self.opts.leader_timeout).await.map_err(raft_err)?;
+            }
+            // Seul votant : personne d'autre à attendre.
+            Forme::Cluster { .. } if self.seul_votant()? => {
+                let raft = &self.moteur()?.raft;
+                raft.trigger().elect(false).await.map_err(raft_err)?;
+                chef(self.opts.leader_timeout).await.map_err(raft_err)?;
+            }
+            Forme::Cluster { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn moteur(&self) -> Result<Moteur, StateError> {
+        self.moteur
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| raft_err("état en cours de remplacement"))
+    }
+
+    fn seul_votant(&self) -> Result<bool, StateError> {
+        let m = self.moteur()?;
+        Ok(m.raft.voter_ids().eq([m.place.id]))
+    }
+
+    /// Donne de quoi joindre les autres machines.
+    pub fn relier(&self, pairs: Option<Arc<dyn Pairs>>) {
+        *self
+            .reseau
+            .pairs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = pairs;
+    }
+
+    async fn arreter(&self) -> Result<Arc<Disk>, StateError> {
+        let m = self
+            .moteur
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| raft_err("état arrêté"))?;
+        Ok(liberer(m).await)
+    }
+
+    /// Change de réglages sans rien perdre ni relire : l'état en mémoire reste
+    /// visible pendant ce temps.
+    pub async fn changer_forme(&self, forme: Forme) -> Result<(), StateError> {
+        let _seul = self.bascule.write().await;
+        let m = self.moteur()?;
+        if m.place.forme == forme {
+            return Ok(());
+        }
+        let place = Place { forme, ..m.place };
+        let sm = m.sm.clone();
+        sm.disk.put_meta(PLACE, &place).map_err(raft_err)?;
+        drop(m);
+        let m = self
+            .moteur
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(m) = m {
+            // Rien de l'ancien moteur ne doit plus écrire : ses tâches
+            // tiennent le magasin par `meta`.
+            let _ = m.raft.shutdown().await;
+            drop(m);
+            for _ in 0..500 {
+                if Arc::strong_count(&sm.meta) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        self.monter(sm, place).await
+    }
+
+    /// Devient une copie vierge, de numéro `id`, à remplir par le maître. L'état
+    /// d'une machine seule est mis de côté pour [`StateNode::revenir_seule`] ;
+    /// une ancienne copie est supprimée.
+    pub async fn copie_neuve(&self, id: u64, temoin: bool) -> Result<(), StateError> {
+        let _seul = self.bascule.write().await;
+        let seule = self.moteur()?.place.forme == Forme::Seule;
+        let preparer = || -> Result<(), StateError> {
+            let neuf = neuf(&self.dossier);
+            supprimer(&neuf).map_err(|e| storage(&neuf, e))?;
+            let place = Place {
+                id,
+                forme: Forme::Cluster { temoin },
+            };
+            ouvrir_disque(&neuf)?
+                .put_meta(PLACE, &place)
+                .map_err(|e| storage(&neuf, e))
+        };
+        preparer()?;
+        drop(self.arreter().await?);
+        let ancien = if seule { avant } else { vieux }(&self.dossier);
+        let remplacer = || {
+            supprimer(&ancien)?;
+            deplacer(&self.dossier, &ancien)?;
+            deplacer(&neuf(&self.dossier), &self.dossier)?;
+            supprimer(&vieux(&self.dossier))
+        };
+        let fait = remplacer().map_err(|e| storage(&self.dossier, e));
+        self.rouvrir(id, fait).await
+    }
+
+    /// Reprend l'état d'avant le cluster ; faux s'il n'y en a pas, et alors
+    /// rien ne change.
+    pub async fn revenir_seule(&self) -> Result<bool, StateError> {
+        let _seul = self.bascule.write().await;
+        let source = avant(&self.dossier);
+        if !source.exists() {
+            return Ok(false);
+        }
+        drop(self.arreter().await?);
+        let remplacer = || {
+            supprimer(&neuf(&self.dossier))?;
+            supprimer(&vieux(&self.dossier))?;
+            deplacer(&self.dossier, &vieux(&self.dossier))?;
+            deplacer(&source, &self.dossier)?;
+            supprimer(&vieux(&self.dossier))
+        };
+        let fait = remplacer().map_err(|e| storage(&self.dossier, e));
+        self.rouvrir(1, fait).await.map(|()| true)
+    }
+
+    /// Redémarre sur le dossier en place, même si le remplacer a échoué.
+    async fn rouvrir(&self, id: u64, fait: Result<(), StateError>) -> Result<(), StateError> {
+        if fait.is_err() {
+            reparer(&self.dossier).map_err(|e| storage(&self.dossier, e))?;
+        }
+        self.ouvrir(id).await?;
+        self.perimee.send_replace(false);
+        fait
+    }
+
+    /// Vrai quand cette copie est à refaire : [`StateNode::copie_neuve`].
+    pub fn perimee(&self) -> watch::Receiver<bool> {
+        self.perimee.subscribe()
+    }
+
+    /// Répond au message d'une autre machine, transporté par [`Pairs`].
+    pub async fn recevoir(&self, de: &Machine, corps: &[u8]) -> Result<Vec<u8>, String> {
+        let m = self.moteur().map_err(|e| e.to_string())?;
+        if m.place.forme == Forme::Seule {
+            return Err("cette machine n'a pas encore de copie de l'état".into());
+        }
+        let appel: Appel = dec(corps).map_err(|e| e.to_string())?;
+        let vote = match &appel {
+            Appel::Ajout(a) => &a.vote,
+            Appel::Vote(v) | Appel::PreVote(v) => &v.vote,
+            Appel::Transfert(t) => t.from_leader(),
+            Appel::Instantane { vote, .. } => vote,
+        };
+        if vote.leader_id.node_id != de.id {
+            return Err("message au nom d'une autre machine".into());
+        }
+        self.confronter(&m, de, &appel).await?;
+        let raft = &m.raft;
+        let r = match appel {
+            Appel::Ajout(a) => Reponse::Ajout(
+                raft.append_entries(a)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(Into::into),
+            ),
+            Appel::Vote(v) => Reponse::Vote(raft.vote(v).await.map_err(|e| e.to_string())?),
+            Appel::PreVote(v) => Reponse::Vote(raft.pre_vote(v).await.map_err(|e| e.to_string())?),
+            Appel::Transfert(t) => Reponse::Transfert(
+                raft.handle_transfer_leader(t)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            ),
+            Appel::Instantane {
+                vote,
+                meta,
+                donnees,
+            } => {
+                let s = SnapshotOf::<TypeConfig, io::Cursor<Vec<u8>>> {
+                    meta,
+                    snapshot: io::Cursor::new(donnees),
+                };
+                let r = raft.install_full_snapshot(vote, s).await;
+                Reponse::Instantane(r.map_err(|e| e.to_string())?)
+            }
+        };
+        enc(&r).map_err(|e| e.to_string())
+    }
+
+    /// Refuse un maître dont le journal contredit ce qui est déjà appliqué ici :
+    /// il a été rétabli d'une sauvegarde. Cette copie est alors à refaire.
+    async fn confronter(&self, m: &Moteur, de: &Machine, appel: &Appel) -> Result<(), String> {
+        let (recus, entrees): (Vec<LogIdOf<TypeConfig>>, &[EntryOf<TypeConfig>]) = match appel {
+            Appel::Ajout(a) => (a.prev_log_id.into_iter().collect(), &a.entries),
+            Appel::Instantane { meta, .. } => (meta.last_log_id.into_iter().collect(), &[]),
+            _ => return Ok(()),
+        };
+        let applique = {
+            let meta = m.sm.meta.read().unwrap_or_else(PoisonError::into_inner);
+            meta.last_applied.map_or(0, |l| l.index)
+        };
+        let premier = recus.first().or(entrees.first().map(|e| &e.log_id));
+        let Some(debut) = premier.map(|l| l.index).filter(|i| *i <= applique) else {
+            return Ok(());
+        };
+        let mut log = LogStore {
+            disk: m.sm.disk.clone(),
+        };
+        let connues = log
+            .try_get_log_entries(debut..=applique)
+            .await
+            .map_err(|e| e.to_string())?;
+        let connue = |l: &LogIdOf<TypeConfig>| connues.iter().find(|c| c.log_id.index == l.index);
+        let contredit = recus
+            .iter()
+            .any(|l| connue(l).is_some_and(|c| c.log_id != *l))
+            || entrees
+                .iter()
+                .any(|e| connue(&e.log_id).is_some_and(|c| c != e));
+        if !contredit {
+            return Ok(());
+        }
+        if de.role == Role::Confiance {
+            self.perimee.send_replace(true);
+        }
+        Err("le journal du maître contredit cette copie".into())
+    }
+
+    /// Ce que cette machine sait du consensus.
+    pub fn vue(&self) -> Result<Vue, StateError> {
+        let m = self.moteur()?;
+        let r = m.raft.metrics();
+        let r = r.borrow_watched();
+        let membres = r.membership_config.membership();
+        let index = |l: &Option<LogIdOf<TypeConfig>>| l.map_or(0, |l| l.index);
+        Ok(Vue {
+            id: m.place.id,
+            forme: m.place.forme,
+            chef: r.current_leader,
+            votants: membres.voter_ids().collect(),
+            copies: membres.non_write_voter_ids().collect(),
+            derniere: r.last_log_index.unwrap_or(0),
+            appliquee: index(&r.last_applied),
+            accord: r.last_quorum_acked.map(|t| t.elapsed()),
+            silence: r.last_leader_contact.map(|t| t.elapsed()),
+            suivis: r
+                .replication
+                .iter()
+                .flatten()
+                .map(|(id, l)| (*id, index(l)))
+                .collect(),
+        })
+    }
+
+    /// Chez le maître : change les machines qui votent et celles qui copient.
+    /// Un votant doit déjà copier. Les autres machines sont oubliées.
+    pub async fn membres(
+        &self,
+        votants: &BTreeSet<u64>,
+        copies: &BTreeSet<u64>,
+    ) -> Result<(), StateError> {
+        let raft = self.moteur()?.raft;
+        let vue = self.vue()?;
+        let presents: BTreeSet<u64> = vue.votants.union(&vue.copies).copied().collect();
+        for id in copies.union(votants).filter(|i| !presents.contains(i)) {
+            let n = BasicNode {
+                addr: String::new(),
+            };
+            raft.add_learner(*id, n, false).await.map_err(raft_err)?;
+        }
+        if vue.votants != *votants {
+            raft.change_membership(votants.clone(), true)
+                .await
+                .map_err(raft_err)?;
+        }
+        let partis: BTreeSet<u64> = presents
+            .into_iter()
+            .filter(|i| !votants.contains(i) && !copies.contains(i))
+            .collect();
+        if !partis.is_empty() {
+            raft.change_membership(ChangeMembers::RemoveNodes(partis), false)
+                .await
+                .map_err(raft_err)?;
+        }
+        Ok(())
+    }
+
+    /// Chez le maître : passe le rôle à `id`. Le résultat se lit dans [`Vue`].
+    pub async fn ceder(&self, id: u64) -> Result<(), StateError> {
+        let raft = self.moteur()?.raft;
+        raft.trigger().transfer_leader(id).await.map_err(raft_err)
+    }
+
+    /// Demande une élection ; les autres refusent s'ils voient un maître.
+    pub async fn se_presenter(&self) -> Result<(), StateError> {
+        let raft = self.moteur()?.raft;
+        raft.trigger().elect(true).await.map_err(raft_err)
+    }
+
+    /// Écrit une commande : validée par Raft, écrite sur disque, puis appliquée.
+    pub async fn write(&self, cmd: Command) -> Result<Applied, StateError> {
+        let _en_place = self.bascule.read().await;
+        let debut = tokio::time::Instant::now();
+        loop {
+            let m = self.moteur()?;
+            let e = match m.raft.client_write(cmd.clone()).await {
+                Ok(r) => return Ok(r.data),
+                Err(e) => e,
+            };
+            // À peine élu, un maître refuse le temps de s'installer.
+            let installation = e
+                .forward_to_leader()
+                .is_some_and(|f| f.leader_id.is_none_or(|l| l == m.place.id));
+            if !installation || debut.elapsed() > INSTALLATION {
+                return Err(raft_err(e));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Lecture en mémoire.
+    ///
+    /// # Panics
+    /// Si une écriture a paniqué en tenant le verrou (bogue interne).
+    pub fn read(&self) -> RwLockReadGuard<'_, Store> {
+        self.store.read().expect("verrou de l'état empoisonné")
+    }
+
+    /// Le bus des abonnés.
+    pub fn bus(&self) -> Bus {
+        self.read().bus().clone()
+    }
+
+    /// Attend que tout le journal soit appliqué (utile juste après l'ouverture).
+    pub async fn wait_applied(&self, timeout: Duration) -> Result<(), StateError> {
+        let m = self.moteur()?;
+        if m.place.forme != Forme::Seule && !self.seul_votant()? {
+            // Le reste du journal attend l'accord des autres machines.
+            return Ok(());
+        }
+        let last = m.raft.metrics().borrow_watched().last_log_index;
+        m.raft
+            .wait(Some(timeout))
+            .applied_index_at_least(last, "journal appliqué")
+            .await
+            .map(|_| ())
+            .map_err(|e| StateError::Raft(e.to_string()))
+    }
+
+    /// Ne garde sur disque que l'état courant : les valeurs remplacées
+    /// quittent le journal, l'instantané et les pages libres du fichier.
+    pub async fn forget_past(&self) -> Result<(), StateError> {
+        let _en_place = self.bascule.read().await;
+        let moteur = self.moteur()?;
+        let raft = |e: &dyn fmt::Display| StateError::Raft(e.to_string());
+        let target = {
+            let m = moteur.raft.metrics();
+            let m = m.borrow_watched();
+            m.last_applied.as_ref().map_or(0, |l| l.index)
+        };
+        let mut tries = 0;
+        loop {
+            // Ignorée si un instantané plus ancien est en cours : on redemande.
+            let asked = moteur.raft.trigger().snapshot().await;
+            asked.map_err(|e| raft(&e))?;
+            let done = moteur
+                .raft
+                .wait(Some(Duration::from_secs(5)))
+                .metrics(
+                    |m| m.snapshot.as_ref().is_some_and(|l| l.index >= target),
+                    "instantané",
+                )
+                .await;
+            tries += 1;
+            match done {
+                Ok(_) => break,
+                Err(e) if tries == 3 => return Err(raft(&e)),
+                Err(_) => {}
+            }
+        }
+        let purge = moteur.raft.trigger().purge_log(target).await;
+        purge.map_err(|e| raft(&e))?;
+        moteur
+            .raft
+            .wait(Some(Duration::from_secs(10)))
+            .metrics(
+                |m| m.purged.as_ref().is_some_and(|l| l.index >= target),
+                "journal purgé",
+            )
+            .await
+            .map_err(|e| raft(&e))?;
+        moteur
+            .sm
+            .disk
+            .rewrite()
+            .map_err(|e| raft(&format!("réécriture du fichier d'état : {e}")))
+    }
+
+    /// Statistiques disque.
+    pub fn disk_stats(&self) -> Result<DiskStats, StateError> {
+        let wrap = |e: io::Error| StateError::Raft(e.to_string());
+        let disk = self.moteur()?.sm.disk;
+        let snapshot_present = disk
+            .get_meta::<StoredSnapshot>("snapshot")
+            .map_err(wrap)?
+            .is_some();
+        let db = disk.db();
+        let tx = db.begin_read().map_err(|e| wrap(io_err(e)))?;
+        let t = tx.open_table(LOG).map_err(|e| wrap(io_err(e)))?;
+        let log_entries = t.len().map_err(|e| wrap(io_err(e)))?;
+        Ok(DiskStats {
+            log_entries,
+            snapshot_present,
+            commits: disk.commits.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Arrêt propre : attend que les tâches Raft aient relâché le fichier d'état.
+    pub async fn shutdown(self) {
+        let _ = self.arreter().await;
+    }
+}
