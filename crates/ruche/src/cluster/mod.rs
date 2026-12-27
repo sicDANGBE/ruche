@@ -1,0 +1,640 @@
+//! Cette machine dans le cluster : registre, invitations, lien.
+
+mod rejoindre;
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::time::{Duration, SystemTime};
+
+use futures::future::BoxFuture;
+use ruche_api::{Arrivee, Invitation, Invite, NoeudError, NoeudVu, Noeuds, Trail};
+use ruche_audit::{AuditEntry, Outcome};
+use ruche_config::Kind;
+use ruche_core::Name;
+use ruche_lien::{
+    Annuaire, Attente, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service, tls,
+};
+use ruche_proxy::EntreeNoeuds;
+use ruche_state::{Registre, StateNode};
+use serde_json::json;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+
+use rejoindre::{Attendue, Demande, Jeton, VALIDITE, cartes, completer, devinees};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Appel : le fondateur envoie le registre à jour.
+const REGISTRE: u8 = 1;
+/// Attente d'un appel ordinaire.
+const APPEL: Duration = Duration::from_secs(10);
+/// Invitations en attente au plus.
+const INVITATIONS: usize = 8;
+
+/// Registre du moment, relu par le lien à chaque connexion.
+#[derive(Debug, Default)]
+struct Vivant(RwLock<Option<Registre>>);
+
+impl Vivant {
+    fn lire(&self) -> Option<Registre> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+    fn poser(&self, r: Option<Registre>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = r;
+    }
+}
+
+impl Annuaire for Vivant {
+    fn par_cle(&self, cle: &ClePublique) -> Option<Machine> {
+        self.lire()?.par_cle(cle)
+    }
+    fn toutes(&self) -> Vec<Machine> {
+        self.lire().map(|r| r.machines).unwrap_or_default()
+    }
+}
+
+/// Lien en marche.
+#[derive(Debug, Clone)]
+struct Marche {
+    lien: Arc<Lien>,
+    cle: ClePublique,
+    tx: mpsc::Sender<(
+        tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+        SocketAddr,
+    )>,
+}
+
+/// Cette machine dans le cluster ; ne fait rien tant qu'elle est seule.
+pub struct Cluster {
+    data: PathBuf,
+    ecoute: SocketAddr,
+    state: Arc<StateNode>,
+    audit: Arc<dyn Trail>,
+    registre: Arc<Vivant>,
+    marche: Mutex<Option<Marche>>,
+    invitations: Mutex<Vec<Attendue>>,
+    entree: watch::Sender<Option<EntreeNoeuds>>,
+    /// Une modification du registre à la fois.
+    tour: tokio::sync::Mutex<()>,
+    moi: Weak<Cluster>,
+}
+
+impl std::fmt::Debug for Cluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cluster").finish_non_exhaustive()
+    }
+}
+
+fn verrou<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn interne(e: impl std::fmt::Display) -> NoeudError {
+    NoeudError::new(
+        "R1510",
+        e.to_string(),
+        "rien n'a changé ; détails : `ruche logs`",
+    )
+}
+
+/// Nom de cette machine dans le cluster, tiré de son nom d'hôte.
+fn mon_nom(hote: &str) -> Option<Name> {
+    let court = hote.split('.').next()?.to_ascii_lowercase();
+    let sain: String = court
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    sain.trim_matches('-').parse().ok()
+}
+
+impl Cluster {
+    /// Ouvre le cluster de `state`, et relie cette machine si elle en a un.
+    /// `ecoute` : adresse du 443.
+    pub fn ouvrir(
+        data: PathBuf,
+        ecoute: SocketAddr,
+        state: Arc<StateNode>,
+        audit: Arc<dyn Trail>,
+    ) -> Result<Arc<Self>, String> {
+        let registre = Registre::lire(&state.read());
+        let c = Arc::new_cyclic(|moi| Cluster {
+            data,
+            ecoute,
+            state,
+            audit,
+            registre: Arc::new(Vivant::default()),
+            marche: Mutex::default(),
+            invitations: Mutex::default(),
+            entree: watch::Sender::new(None),
+            tour: tokio::sync::Mutex::default(),
+            moi: moi.clone(),
+        });
+        if registre.is_some() {
+            c.registre.poser(registre);
+            c.demarrer().map_err(|e| e.to_string())?;
+        }
+        Ok(c)
+    }
+
+    /// Entrée des autres machines sur le 443 ; `None` tant qu'on est seul.
+    pub fn entree(&self) -> watch::Receiver<Option<EntreeNoeuds>> {
+        self.entree.subscribe()
+    }
+
+    /// Arrête le lien. Les autres machines voient celle-ci partir aussitôt.
+    pub fn arreter(&self) {
+        self.entree.send_replace(None);
+        verrou(&self.marche).take();
+    }
+
+    fn demarrer(&self) -> Result<Marche, LienError> {
+        let mut marche = verrou(&self.marche);
+        if let Some(m) = &*marche {
+            return Ok(m.clone());
+        }
+        let identite = Identite::ouvrir(&self.data)?;
+        let cle = identite.cle();
+        let (tx, rx) = mpsc::channel(64);
+        let lien = Lien::demarrer(
+            identite,
+            self.registre.clone(),
+            rx,
+            Arc::new(Portier(self.moi.clone())),
+            VERSION,
+        );
+        tokio::spawn(diffuser(self.moi.clone(), lien.presences()));
+        let m = Marche { lien, cle, tx };
+        *marche = Some(m.clone());
+        drop(marche);
+        self.publier()?;
+        Ok(m)
+    }
+
+    /// Ouvre l'entrée aux machines du registre, ou à toute machine le temps
+    /// d'une invitation.
+    fn publier(&self) -> Result<(), LienError> {
+        let Some(m) = verrou(&self.marche).clone() else {
+            return Ok(());
+        };
+        let identite = Identite::ouvrir(&self.data)?;
+        let maintenant = Instant::now();
+        let invite = verrou(&self.invitations)
+            .iter()
+            .any(|i| i.prise.is_none() && maintenant < i.fin);
+        let tls = if invite {
+            tls::serveur_invitation(&identite)?
+        } else {
+            tls::serveur(&identite, self.registre.clone())?
+        };
+        self.entree
+            .send_replace(Some(EntreeNoeuds { tls, tx: m.tx }));
+        Ok(())
+    }
+
+    /// Range le registre dans l'état, puis l'applique.
+    async fn adopter(&self, r: Registre) -> Result<(), String> {
+        self.state
+            .write(r.ecriture())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.registre.poser(Some(r));
+        if let Some(m) = &*verrou(&self.marche) {
+            m.lien.revoir();
+        }
+        Ok(())
+    }
+
+    fn adresses(&self) -> Vec<String> {
+        let ip = self.ecoute.ip();
+        let locales = match ip {
+            IpAddr::V4(a) if !a.is_unspecified() => vec![a],
+            _ => cartes(),
+        };
+        devinees(&self.state.read(), &locales, self.ecoute.port())
+    }
+
+    async fn inviter(&self, d: Invitation) -> Result<Invite, NoeudError> {
+        let nom: Name = d.nom.parse().map_err(|e| {
+            NoeudError::new(
+                "R1505",
+                format!("nom de machine refusé : {e}"),
+                "exemple : `ruche node invite pc`",
+            )
+        })?;
+        let mut adresses = Vec::new();
+        for a in &d.adresses {
+            adresses.push(completer(a).map_err(|e| {
+                NoeudError::new("R1508", e, "exemple : --adresse maison.example.org:443")
+            })?);
+        }
+        let donnees = !adresses.is_empty();
+        if !donnees {
+            adresses = self.adresses();
+        }
+        if adresses.is_empty() {
+            return Err(NoeudError::new(
+                "R1508",
+                "aucune adresse où joindre cette machine",
+                "donnez-en une : --adresse maison.example.org:443",
+            ));
+        }
+        let _tour = self.tour.lock().await;
+        let cle = Identite::ouvrir(&self.data).map_err(interne)?.cle();
+        let mut r = match self.registre.lire() {
+            Some(r) => r,
+            None => {
+                let hote = nix::unistd::gethostname().unwrap_or_default();
+                let moi = mon_nom(&hote.to_string_lossy()).ok_or_else(|| {
+                    NoeudError::new(
+                        "R1505",
+                        format!("nom d'hôte inutilisable : {}", hote.to_string_lossy()),
+                        "changez-le : `sudo hostnamectl set-hostname <nom>`",
+                    )
+                })?;
+                Registre::nouveau(moi, cle, adresses.clone())
+            }
+        };
+        self.fondateur(&r, &cle)?;
+        let attendue = verrou(&self.invitations)
+            .iter()
+            .any(|i| i.nom == nom && i.prise.is_none() && Instant::now() < i.fin);
+        if r.nommee(nom.as_str()).is_some() {
+            return Err(NoeudError::new(
+                "R1505",
+                format!("une machine s'appelle déjà « {nom} »"),
+                "choisissez un autre nom, ou retirez-la : `ruche node evict`",
+            ));
+        }
+        // Le registre garde les adresses données : les autres s'en servent aussi.
+        if let Some(moi) = r.machines.iter_mut().find(|m| m.cle == cle)
+            && (donnees || moi.adresses.is_empty())
+            && moi.adresses != adresses
+        {
+            moi.adresses.clone_from(&adresses);
+            r.revision += 1;
+        }
+        if self.registre.lire().as_ref() != Some(&r) {
+            self.adopter(r).await.map_err(interne)?;
+        }
+        let mut secret = [0u8; 32];
+        rustls::crypto::SecureRandom::fill(rng(), &mut secret)
+            .map_err(|_| interne("tirage au sort impossible"))?;
+        let jeton = Jeton {
+            adresses: adresses.clone(),
+            cle,
+            secret,
+        };
+        let texte = jeton.texte().map_err(interne)?;
+        {
+            let mut inv = verrou(&self.invitations);
+            inv.retain(|i| Instant::now() < i.fin);
+            if attendue {
+                // Une nouvelle invitation au même nom remplace l'ancienne.
+                inv.retain(|i| i.nom != nom || i.prise.is_some());
+            }
+            if inv.len() >= INVITATIONS {
+                return Err(NoeudError::new(
+                    "R1506",
+                    "trop d'invitations en attente",
+                    "attendez 15 minutes",
+                ));
+            }
+            inv.push(Attendue {
+                nom,
+                role: if d.temoin {
+                    Role::Temoin
+                } else {
+                    Role::Confiance
+                },
+                hachage: blake3::hash(&secret),
+                fin: Instant::now() + VALIDITE,
+                prise: None,
+            });
+        }
+        self.demarrer().map_err(interne)?;
+        self.publier().map_err(interne)?;
+        let moi = self.moi.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(VALIDITE + Duration::from_secs(1)).await;
+            if let Some(c) = moi.upgrade()
+                && let Err(e) = c.publier()
+            {
+                ruche_journal::error!("fin d'invitation : {e}");
+            }
+        });
+        Ok(Invite {
+            jeton: texte,
+            adresses,
+        })
+    }
+
+    /// Les changements du registre se font sur la machine qui l'a créé.
+    fn fondateur(&self, r: &Registre, cle: &ClePublique) -> Result<(), NoeudError> {
+        match r.numero(r.fondateur) {
+            Some(f) if f.cle != *cle => Err(NoeudError::new(
+                "R1507",
+                "cette commande se lance sur la machine qui a créé le cluster",
+                format!("lancez-la sur {}", f.nom),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    async fn rejoindre(&self, jeton: String) -> Result<Arrivee, NoeudError> {
+        let _tour = self.tour.lock().await;
+        if self.registre.lire().is_some_and(|r| r.machines.len() > 1) {
+            return Err(NoeudError::new(
+                "R1504",
+                "cette machine est déjà dans un cluster",
+                "voyez lequel : `ruche node`",
+            ));
+        }
+        let objets = [Kind::Service, Kind::Secret, Kind::Porte, Kind::Envol];
+        if objets
+            .iter()
+            .any(|k| !self.state.read().list(*k, None).is_empty())
+        {
+            return Err(NoeudError::new(
+                "R1503",
+                "cette machine a déjà des services : la rattacher n'est pas encore possible",
+                "rien n'a changé ; une prochaine version de Ruche saura les garder",
+            ));
+        }
+        let j = Jeton::lire(&jeton).ok_or_else(|| {
+            NoeudError::new(
+                "R1502",
+                "jeton abîmé ou incomplet",
+                "recopiez-le en entier, il commence par `ruche1.`",
+            )
+        })?;
+        let identite = Identite::ouvrir(&self.data).map_err(interne)?;
+        let cle = identite.cle();
+        if j.cle == cle {
+            return Err(NoeudError::new(
+                "R1502",
+                "ce jeton vient de cette machine",
+                "lancez `ruche join` sur l'autre",
+            ));
+        }
+        let demande = Demande {
+            secret: j.secret,
+            version: VERSION.into(),
+            adresses: self.adresses(),
+        };
+        let corps = postcard::to_stdvec(&demande).map_err(interne)?;
+        let (adresse, b) = ruche_lien::rejoindre(&identite, j.cle, &j.adresses, corps)
+            .await
+            .map_err(|e| match e {
+                LienError::Absente => NoeudError::new(
+                    "R1509",
+                    format!(
+                        "la machine qui invite ne répond pas : {}",
+                        j.adresses.join(", ")
+                    ),
+                    "l'invitation date-t-elle de plus de 15 minutes ? Le port est-il ouvert ? Sinon, donnez une autre adresse avec `ruche node invite --adresse`",
+                ),
+                LienError::Refus(r) => {
+                    NoeudError::new("R1501", r, "demandez un nouveau jeton : `ruche node invite`")
+                }
+                e => NoeudError::new(
+                    "R1509",
+                    format!("{adresse} : {e}", adresse = j.adresses.join(", ")),
+                    "relancez la même commande",
+                ),
+            })?;
+        let r: Registre = serde_json::from_slice(&b).map_err(interne)?;
+        let (Some(moi), Some(par)) = (r.par_cle(&cle), r.par_cle(&j.cle)) else {
+            return Err(interne("réponse inattendue de la machine qui invite"));
+        };
+        self.arreter();
+        self.adopter(r).await.map_err(interne)?;
+        self.demarrer().map_err(interne)?;
+        ruche_journal::info!("cluster de {} rejoint sous le nom {}", par.nom, moi.nom);
+        Ok(Arrivee {
+            nom: moi.nom.to_string(),
+            par: par.nom.to_string(),
+            adresse,
+        })
+    }
+
+    /// Demande d'une machine inconnue, arrivée par le lien.
+    async fn admettre(&self, cle: ClePublique, corps: Vec<u8>) -> Result<Vec<u8>, String> {
+        const REFUS: &str = "invitation inconnue, déjà utilisée, ou de plus de 15 minutes";
+        let d: Demande = postcard::from_bytes(&corps).map_err(|_| REFUS.to_string())?;
+        let _tour = self.tour.lock().await;
+        let mut r = self.registre.lire().ok_or(REFUS)?;
+        let json = |r: &Registre| serde_json::to_vec(r).map_err(|e| e.to_string());
+        let (nom, role) = {
+            let inv = verrou(&self.invitations);
+            let i = inv
+                .iter()
+                .find(|i| i.ouvre(&d.secret, &cle, Instant::now()))
+                .ok_or(REFUS)?;
+            if i.prise.is_some() {
+                return json(&r);
+            }
+            (i.nom.clone(), i.role)
+        };
+        if r.par_cle(&cle).is_some() || r.nommee(nom.as_str()).is_some() {
+            return Err("cette machine, ou ce nom, est déjà dans le cluster".into());
+        }
+        let mut adresses: Vec<String> = Vec::new();
+        for a in d.adresses.iter().take(16) {
+            adresses.extend(completer(a).ok().filter(|a| a.len() < 300));
+        }
+        r.ajouter(nom.clone(), cle, role, adresses);
+        self.audit
+            .commit(AuditEntry {
+                at: SystemTime::now(),
+                actor: format!("noeud:{nom}"),
+                action: "node-join".into(),
+                target: format!("noeud/{nom}"),
+                outcome: Outcome::Ok,
+                details: Some(json!({ "cle": cle.empreinte() })),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        self.adopter(r.clone()).await?;
+        for i in verrou(&self.invitations).iter_mut() {
+            if i.ouvre(&d.secret, &cle, Instant::now()) {
+                i.prise = Some(cle);
+            }
+        }
+        // Plus d'invitation en attente : la porte se referme aussitôt.
+        self.publier().map_err(|e| e.to_string())?;
+        ruche_journal::info!("{nom} a rejoint le cluster (version {})", d.version);
+        json(&r)
+    }
+
+    /// Registre envoyé par le fondateur.
+    async fn recevoir_registre(&self, de: &Machine, corps: &[u8]) -> Result<Vec<u8>, String> {
+        let neuf: Registre = serde_json::from_slice(corps).map_err(|e| e.to_string())?;
+        let _tour = self.tour.lock().await;
+        let ancien = self.registre.lire().ok_or("pas de cluster ici")?;
+        if de.id != ancien.fondateur || de.role != Role::Confiance {
+            return Err("le registre ne vient que de la machine qui a créé le cluster".into());
+        }
+        if neuf.revision > ancien.revision && neuf.generation == ancien.generation {
+            self.adopter(neuf).await?;
+        }
+        Ok(Vec::new())
+    }
+
+    fn vues(&self) -> Vec<NoeudVu> {
+        let (Some(r), Some(m)) = (self.registre.lire(), verrou(&self.marche).clone()) else {
+            return Vec::new();
+        };
+        let presences = m.lien.presences().borrow().clone();
+        let machines = r.ordre.iter().filter_map(|id| r.numero(*id));
+        machines
+            .map(|n| {
+                let ici = n.cle == m.cle;
+                let p = presences.get(&n.id);
+                NoeudVu {
+                    nom: n.nom.to_string(),
+                    role: match n.role {
+                        Role::Temoin => "temoin",
+                        Role::Confiance if r.ordre.first() == Some(&n.id) => "maitre",
+                        Role::Confiance => "second",
+                    },
+                    ici,
+                    presente: ici || p.is_some_and(|p| p.reliee),
+                    vue_il_y_a: p.and_then(|p| p.vu).map(|v| v.elapsed().as_secs()),
+                    aller_retour_ms: p
+                        .and_then(|p| p.aller_retour)
+                        .and_then(|d| d.as_millis().try_into().ok()),
+                    version: match ici {
+                        true => Some(VERSION.into()),
+                        false => p.map(|p| p.version.clone()).filter(|v| !v.is_empty()),
+                    },
+                    refus: p.and_then(|p| p.refus.clone()),
+                    adresses: n.adresses.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Sans conteneurs, donc sans proxy : ouvre le 443 aux seules machines, dès
+/// qu'il y a un cluster.
+pub async fn ecouter_seul(ecoute: SocketAddr, mut noeuds: watch::Receiver<Option<EntreeNoeuds>>) {
+    if noeuds.wait_for(Option::is_some).await.is_err() {
+        return;
+    }
+    let servir = async {
+        let l = tokio::net::TcpListener::bind(ecoute).await?;
+        let (_table, table) = watch::channel(Arc::default());
+        let (_arret, arret) = watch::channel(false);
+        let certs = Arc::new(ruche_proxy::certs::StaticCerts::default());
+        ruche_proxy::https::serve_https(l, table, certs, noeuds, arret).await
+    };
+    if let Err(e) = servir.await {
+        ruche_journal::error!("error[R0706]: entrée {ecoute} indisponible : {e}");
+    }
+}
+
+fn rng() -> &'static dyn rustls::crypto::SecureRandom {
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider().secure_random
+}
+
+/// Le fondateur garde le registre des autres à jour.
+async fn diffuser(
+    cluster: Weak<Cluster>,
+    mut presences: watch::Receiver<BTreeMap<u64, ruche_lien::Presence>>,
+) {
+    let mut envoyes: BTreeMap<u64, u64> = BTreeMap::new();
+    loop {
+        {
+            let Some(c) = cluster.upgrade() else { return };
+            let marche = verrou(&c.marche).clone();
+            if let (Some(r), Some(m)) = (c.registre.lire(), marche)
+                && r.numero(r.fondateur).is_some_and(|f| f.cle == m.cle)
+            {
+                let reliees: Vec<u64> = presences
+                    .borrow_and_update()
+                    .iter()
+                    .filter_map(|(id, p)| p.reliee.then_some(*id))
+                    .collect();
+                envoyes.retain(|id, _| reliees.contains(id));
+                for id in reliees {
+                    if envoyes.get(&id) == Some(&r.revision) {
+                        continue;
+                    }
+                    let corps = serde_json::to_vec(&r).unwrap_or_default();
+                    match m.lien.appeler(id, REGISTRE, corps, APPEL).await {
+                        Ok(_) => {
+                            envoyes.insert(id, r.revision);
+                        }
+                        Err(e) => ruche_journal::detail!("registre vers la machine {id} : {e}"),
+                    }
+                }
+            }
+        }
+        // La présence change chaque seconde : un envoi manqué est repris là.
+        if presences.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Ce que cette machine répond aux autres.
+#[derive(Debug)]
+struct Portier(Weak<Cluster>);
+
+impl Service for Portier {
+    fn appel(
+        &self,
+        de: Machine,
+        genre: u8,
+        corps: Vec<u8>,
+    ) -> Attente<'_, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            let c = self.0.upgrade().ok_or("arrêt en cours")?;
+            match genre {
+                REGISTRE => c.recevoir_registre(&de, &corps).await,
+                _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
+            }
+        })
+    }
+
+    fn flux(&self, _de: Machine, _ouverture: Vec<u8>, _flux: Flux) -> Attente<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn rejoindre(&self, cle: ClePublique, corps: Vec<u8>) -> Attente<'_, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            let c = self.0.upgrade().ok_or("arrêt en cours")?;
+            c.admettre(cle, corps).await
+        })
+    }
+}
+
+impl Noeuds for Cluster {
+    fn inviter(&self, d: Invitation) -> BoxFuture<'_, Result<Invite, NoeudError>> {
+        Box::pin(self.inviter(d))
+    }
+    fn rejoindre(&self, jeton: String) -> BoxFuture<'_, Result<Arrivee, NoeudError>> {
+        Box::pin(self.rejoindre(jeton))
+    }
+    fn lister(&self) -> Vec<NoeudVu> {
+        self.vues()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_name_comes_from_the_host() {
+        let nom = |h| mon_nom(h).map(|n| n.to_string());
+        assert_eq!(nom("DSM01.maison.lan").as_deref(), Some("dsm01"));
+        assert_eq!(nom("mon_pc").as_deref(), Some("mon-pc"));
+        assert_eq!(nom("---"), None);
+    }
+}

@@ -11,6 +11,7 @@ mod load;
 mod logs;
 mod master;
 mod mfa;
+mod noeud;
 mod secret;
 mod status;
 
@@ -345,16 +346,19 @@ zsh, ils sont demandés avec sudo, s'il n'a pas de mot de passe à redemander.")
         #[arg(value_name = "COMMANDE")]
         commande: Vec<String>,
     },
-    /// Gestion des nœuds (à venir : Ruche fonctionne sur un seul nœud).
+    /// Montre les machines du cluster, ou en invite une.
     Node {
-        /// Action.
+        /// Action ; sans elle, la liste des machines.
         #[command(subcommand)]
-        action: NodeAction,
+        action: Option<NodeAction>,
+        /// Liste en JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Ajoute ce nœud à un cluster existant (à venir).
+    /// Relie cette machine à un cluster, avec le jeton de `ruche node invite`.
     Join {
-        /// Adresse d'un membre (port Raft 30001).
-        address: String,
+        /// Jeton ; sans lui, il est demandé sans être affiché.
+        jeton: Option<String>,
     },
 }
 
@@ -529,7 +533,22 @@ pub enum MfaAction {
 /// Actions sur les nœuds.
 #[derive(Debug, Subcommand)]
 pub enum NodeAction {
-    /// Exclut un nœud du cluster.
+    /// Prépare l'arrivée d'une machine : affiche la commande à lancer dessus.
+    ///
+    /// Le jeton sert une fois, dans les 15 minutes.
+    Invite {
+        /// Nom de la nouvelle machine.
+        nom: String,
+        /// Elle vote et garde ses services, mais ne peut ni ouvrir les autres
+        /// secrets ni donner d'ordres (serveur loué).
+        #[arg(long)]
+        temoin: bool,
+        /// Où elle joindra cette machine-ci, `hôte:port` (443 par défaut) ;
+        /// répétable. Sans elle : noms des portes et adresses de la machine.
+        #[arg(long, value_name = "HÔTE:PORT")]
+        adresse: Vec<String>,
+    },
+    /// Exclut un nœud du cluster (à venir).
     Evict {
         /// Nœud.
         node: String,
@@ -554,10 +573,21 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Server { .. } => return None,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
-        Commande::Join { .. } => not_yet("`ruche join`"),
+        Commande::Join { jeton } => noeud::join(&api, jeton.as_deref()).await,
         Commande::Node {
-            action: NodeAction::Evict { .. },
+            action: Some(NodeAction::Evict { .. }),
+            ..
         } => not_yet("`ruche node evict`"),
+        Commande::Node {
+            action:
+                Some(NodeAction::Invite {
+                    nom,
+                    temoin,
+                    adresse,
+                }),
+            ..
+        } => noeud::invite(&api, nom, *temoin, adresse).await,
+        Commande::Node { action: None, json } => noeud::list(&api, *json).await,
         Commande::Logs(a) => logs::run(&api, a).await,
         Commande::Restart { service, namespace } => status::restart(&api, service, namespace).await,
         Commande::Stop { service, namespace } => status::stop(&api, service, namespace).await,

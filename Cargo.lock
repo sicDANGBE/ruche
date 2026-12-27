@@ -2515,6 +2515,7 @@ name = "ruche"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "blake3",
  "bytes",
  "clap",
  "data-encoding",
@@ -2526,6 +2527,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nix",
+ "postcard",
  "rcgen",
  "ruche-api",
  "ruche-audit",
@@ -2537,6 +2539,7 @@ dependencies = [
  "ruche-dns",
  "ruche-image",
  "ruche-journal",
+ "ruche-lien",
  "ruche-net",
  "ruche-proxy",
  "ruche-reconcile",
@@ -2847,6 +2850,7 @@ dependencies = [
  "redb",
  "ruche-config",
  "ruche-core",
+ "ruche-lien",
  "serde",
  "serde_json",
  "tempfile",

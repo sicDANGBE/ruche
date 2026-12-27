@@ -130,7 +130,7 @@ pub(crate) async fn joindre(
     cle: ClePublique,
     adresses: &[String],
     prioritaire: bool,
-) -> Result<TlsMachine, LienError> {
+) -> Result<(String, TlsMachine), LienError> {
     let cfg = tls::client(moi, cle)?;
     for adresse in ordre(adresses) {
         let essai = async {
@@ -149,7 +149,7 @@ pub(crate) async fn joindre(
             DELAI_APPEL
         };
         match tokio::time::timeout(delai, essai).await {
-            Ok(Ok(s)) => return Ok(TlsStream::from(s)),
+            Ok(Ok(s)) => return Ok((adresse.clone(), TlsStream::from(s))),
             Ok(Err(e)) => ruche_journal::detail!("machine à {adresse} : {e}"),
             Err(_) => ruche_journal::detail!("machine à {adresse} : pas de réponse"),
         }
@@ -163,19 +163,20 @@ pub(crate) fn prioriser(tcp: &TcpStream) {
 }
 
 /// Présente une invitation à la machine `cle`, sans être encore au registre.
+/// Rend l'adresse qui a répondu, et la réponse.
 pub async fn rejoindre(
     moi: &Identite,
     cle: ClePublique,
     adresses: &[String],
     corps: Vec<u8>,
-) -> Result<Vec<u8>, LienError> {
-    let mut s = joindre(moi, cle, adresses, false).await?;
+) -> Result<(String, Vec<u8>), LienError> {
+    let (adresse, mut s) = joindre(moi, cle, adresses, false).await?;
     let echange = async {
         trame::envoyer(&mut s, &Ouverture::Rejoindre { corps }).await?;
         trame::recevoir(&mut s, MAX_CORPS).await
     };
     match tokio::time::timeout(Duration::from_secs(30), echange).await {
-        Ok(Ok(Accueil::Bienvenue { corps, .. })) => Ok(corps),
+        Ok(Ok(Accueil::Bienvenue { corps, .. })) => Ok((adresse, corps)),
         Ok(Ok(Accueil::Refus { raison })) => Err(LienError::Refus(raison)),
         _ => Err(LienError::SansReponse),
     }

@@ -259,6 +259,7 @@ pub async fn start(
     state: Arc<StateNode>,
     keyring: Arc<Keyring>,
     images: NodeImages,
+    noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
 ) -> Result<Node, String> {
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
@@ -290,7 +291,7 @@ pub async fn start(
     }
     let endpoints = rec.endpoints();
     let upstream = upstream_dns();
-    let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge)?;
+    let mut edge = Edge::start(&o.edge, state.clone(), keyring_for_edge, noeuds)?;
     let debugger = NodeDebugger::start(
         driver.clone(),
         SecretReader(keyring_for_debug),

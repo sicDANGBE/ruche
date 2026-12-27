@@ -315,7 +315,7 @@ async fn same_identity_twice_is_refused() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let copie = demarrer(b.identite(), l, &r);
     let p = attendre(&copie, 1, |p| p.refus.is_some()).await;
-    assert!(p.refus.unwrap().contains("R1304"));
+    assert!(p.refus.unwrap().contains("R1504"));
     assert_eq!(lb.appeler(1, 3, vec![], DELAI).await.unwrap(), b"m2");
     // La première partie, la copie est admise.
     drop(lb);

@@ -1,0 +1,162 @@
+//! `ruche node` et `ruche join` : machines du cluster.
+
+use std::process::ExitCode;
+
+use ruche_api::ApiClient;
+use serde_json::{Value, json};
+
+use crate::debug::printable;
+use crate::mfa::{call, read_hidden};
+
+fn texte(v: &Value) -> String {
+    printable(v.as_str().unwrap_or("?")).to_string()
+}
+
+pub(crate) async fn invite(
+    api: &ApiClient,
+    nom: &str,
+    temoin: bool,
+    adresses: &[String],
+) -> ExitCode {
+    let body = json!({ "nom": nom, "temoin": temoin, "adresses": adresses });
+    match call(api, "POST", "/v1/noeuds/invitations", body).await {
+        Ok(v) => {
+            eprintln!("Sur l'autre machine, dans les 15 minutes :\n");
+            println!("  sudo ruche join {}", texte(&v["jeton"]));
+            let vers: Vec<String> = v["adresses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(texte)
+                .collect();
+            eprintln!("\nElle joindra cette machine par : {}", vers.join(", "));
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn join(api: &ApiClient, jeton: Option<&str>) -> ExitCode {
+    let jeton = match jeton {
+        Some(j) => j.to_owned(),
+        None => read_hidden("Jeton : ").await,
+    };
+    match call(api, "POST", "/v1/rejoindre", json!({ "jeton": jeton })).await {
+        Ok(v) => {
+            println!(
+                "✓ {} joint par {}, identité vérifiée",
+                texte(&v["par"]),
+                texte(&v["adresse"])
+            );
+            println!(
+                "✓ cette machine s'appelle « {} » et a rejoint le cluster",
+                texte(&v["nom"])
+            );
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn list(api: &ApiClient, en_json: bool) -> ExitCode {
+    match call(api, "GET", "/v1/noeuds", Value::Null).await {
+        Ok(v) if en_json => {
+            println!("{v:#}");
+            ExitCode::SUCCESS
+        }
+        Ok(v) => {
+            print!("{}", tableau(&v["noeuds"]));
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+fn duree(s: u64) -> String {
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s / 60),
+        3600..172_800 => format!("{} h", s / 3600),
+        _ => format!("{} j", s / 86_400),
+    }
+}
+
+fn etat(n: &Value) -> String {
+    if n["ici"] == true {
+        return "présent (ici)".into();
+    }
+    if let Some(r) = n["refus"].as_str() {
+        return format!("refusé : {}", printable(r));
+    }
+    if n["presente"] == true {
+        return match n["aller_retour_ms"].as_u64() {
+            Some(ms) => format!("présent ({ms} ms)"),
+            None => "présent".into(),
+        };
+    }
+    match n["vue_il_y_a"].as_u64() {
+        Some(s) => format!("absent depuis {}", duree(s)),
+        None => "absent".into(),
+    }
+}
+
+/// Tableau de `ruche node`.
+fn tableau(noeuds: &Value) -> String {
+    let noeuds = noeuds.as_array().map(Vec::as_slice).unwrap_or_default();
+    if noeuds.is_empty() {
+        return "Cette machine est seule. En ajouter une : `ruche node invite <nom>`\n".into();
+    }
+    let mut lignes = vec![["NOM", "RÔLE", "ÉTAT", "VERSION"].map(String::from)];
+    lignes.extend(noeuds.iter().map(|n| {
+        let role = match n["role"].as_str() {
+            Some("maitre") => "maître",
+            Some("temoin") => "témoin",
+            _ => "second",
+        };
+        [
+            texte(&n["nom"]),
+            role.into(),
+            etat(n),
+            n["version"]
+                .as_str()
+                .map_or("-".into(), |v| printable(v).to_string()),
+        ]
+    }));
+    let large = |i: usize| {
+        lignes
+            .iter()
+            .map(|l| l[i].chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let (a, b, c) = (large(0), large(1), large(2));
+    lignes
+        .iter()
+        .map(|[n, r, e, v]| format!("{n:<a$}  {r:<b$}  {e:<c$}  {v}\n"))
+        .collect::<String>()
+        + "Dans cette version, chaque machine garde ses propres services et réglages.\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_shows_role_and_state() {
+        let v = json!([
+            { "nom": "dsm01", "role": "maitre", "ici": true, "presente": true, "version": "0.2.0" },
+            { "nom": "pc", "role": "second", "presente": false, "vue_il_y_a": 10_900, "version": "0.2.0" },
+            { "nom": "ionos", "role": "temoin", "presente": true, "aller_retour_ms": 24, "version": "0.2.0" },
+            { "nom": "neuf", "role": "second", "presente": false },
+        ]);
+        let attendu = "\
+NOM    RÔLE    ÉTAT               VERSION
+dsm01  maître  présent (ici)      0.2.0
+pc     second  absent depuis 3 h  0.2.0
+ionos  témoin  présent (24 ms)    0.2.0
+neuf   second  absent             -
+";
+        assert!(tableau(&v).starts_with(attendu), "{}", tableau(&v));
+        assert!(tableau(&json!([])).contains("seule"));
+    }
+}

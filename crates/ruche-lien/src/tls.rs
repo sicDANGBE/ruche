@@ -59,6 +59,8 @@ enum Admis {
     Registre(Arc<dyn Annuaire>),
     /// Une machine précise.
     Seule(ClePublique),
+    /// Toute machine qui prouve sa clé, le temps d'une invitation.
+    Toutes,
 }
 
 #[derive(Debug)]
@@ -80,6 +82,7 @@ impl Verificateur {
         let ok = match &self.admis {
             Admis::Registre(a) => a.par_cle(&cle).is_some(),
             Admis::Seule(attendue) => *attendue == cle,
+            Admis::Toutes => true,
         };
         if ok { Ok(()) } else { Err(refus()) }
     }
@@ -188,11 +191,21 @@ pub fn serveur(
     moi: &Identite,
     annuaire: Arc<dyn Annuaire>,
 ) -> Result<Arc<ServerConfig>, LienError> {
+    recevoir(moi, Admis::Registre(annuaire))
+}
+
+/// Côté qui reçoit pendant une invitation : une machine inconnue passe la
+/// poignée de main, mais le lien ne lui laisse que présenter son jeton.
+pub fn serveur_invitation(moi: &Identite) -> Result<Arc<ServerConfig>, LienError> {
+    recevoir(moi, Admis::Toutes)
+}
+
+fn recevoir(moi: &Identite, admis: Admis) -> Result<Arc<ServerConfig>, LienError> {
     let (cert, cle) = certificat(moi)?;
     let mut cfg = ServerConfig::builder_with_provider(fournisseur())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .and_then(|b| {
-            b.with_client_cert_verifier(Verificateur::nouveau(Admis::Registre(annuaire)))
+            b.with_client_cert_verifier(Verificateur::nouveau(admis))
                 .with_single_cert(vec![cert], cle)
         })
         .map_err(|e| LienError::Tls(e.to_string()))?;

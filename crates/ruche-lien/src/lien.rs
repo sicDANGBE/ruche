@@ -231,7 +231,7 @@ impl Lien {
         let i = &self.0;
         let m = i.machine(id).ok_or(LienError::Absente)?;
         if !m.adresses.is_empty()
-            && let Ok(mut s) = joindre(&i.moi, m.cle, &m.adresses, false).await
+            && let Ok((_, mut s)) = joindre(&i.moi, m.cle, &m.adresses, false).await
         {
             let o = Ouverture::Flux {
                 corps: ouverture.clone(),
@@ -368,7 +368,7 @@ impl Interieur {
     }
 
     async fn appeler_machine(self: Arc<Self>, moi: u64, m: &Machine) -> Result<(), LienError> {
-        let mut s = joindre(&self.moi, m.cle, &m.adresses, true).await?;
+        let (_, mut s) = joindre(&self.moi, m.cle, &m.adresses, true).await?;
         let o = Ouverture::Controle {
             protocole: PROTOCOLE,
             version: self.version.clone(),
@@ -416,7 +416,8 @@ impl Interieur {
                     let _ = tx.send(Flux::nouveau(s, self.admise(m.id)));
                 }
             }
-            (Ouverture::Rejoindre { corps }, None) => {
+            // Déjà membre : la réponse à sa première demande a pu se perdre.
+            (Ouverture::Rejoindre { corps }, _) => {
                 let a = match self.service.rejoindre(cle, corps).await {
                     Ok(corps) => Accueil::Bienvenue {
                         version: self.version.clone(),
@@ -427,7 +428,7 @@ impl Interieur {
                 let _ = trame::envoyer(&mut s, &a).await;
                 let _ = s.shutdown().await;
             }
-            // Inconnue qui veut autre chose, ou déjà membre : rien à répondre.
+            // Inconnue qui veut autre chose : rien à répondre.
             _ => {}
         }
     }
@@ -441,7 +442,7 @@ impl Interieur {
         mut s: TlsMachine,
     ) {
         let raison = if protocole != PROTOCOLE {
-            Some("error[R1306]: versions de Ruche trop éloignées : mettez à jour".to_string())
+            Some("error[R1506]: versions de Ruche trop éloignées : mettez à jour".to_string())
         } else {
             match self.active(m.id) {
                 None => None,
@@ -451,7 +452,7 @@ impl Interieur {
                 Some(c) if c.par != m.id => Some("déjà reliée".to_string()),
                 Some(_) => {
                     let e = format!(
-                        "error[R1304]: une autre machine utilise déjà l'identité de « {} » : \
+                        "error[R1504]: une autre machine utilise déjà l'identité de « {} » : \
                          disque copié ? Arrêtez l'une des deux",
                         m.nom
                     );
@@ -650,7 +651,7 @@ impl Interieur {
                 };
                 let (moi, jeton, ouverture) = (self.clone(), *jeton, ouverture.to_vec());
                 tokio::spawn(async move {
-                    let Ok(mut s) = joindre(&moi.moi, m.cle, &m.adresses, false).await else {
+                    let Ok((_, mut s)) = joindre(&moi.moi, m.cle, &m.adresses, false).await else {
                         return;
                     };
                     if trame::envoyer(&mut s, &Ouverture::Rappel { jeton })
