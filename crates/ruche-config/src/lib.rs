@@ -4,6 +4,7 @@
 
 mod diag;
 mod migrate;
+pub mod niveau;
 mod objects;
 mod parse;
 pub mod schema;

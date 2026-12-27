@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
@@ -22,10 +22,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::bus::Bus;
+use crate::niveau::{self, Annonce, NIVEAU, PLANCHER, TropTot};
 use crate::pairs::{Appel, Pairs, Reponse, Reseau};
 use crate::raft::{
-    Disk, LOG, LogStore, META, SmMeta, StateMachine, StoredSnapshot, TypeConfig, dec, discard, enc,
-    io_err, rewritten,
+    Disk, LOG, LogStore, META, META_NIVEAU, SmMeta, StateMachine, StoredSnapshot, TypeConfig, dec,
+    discard, enc, io_err, rewritten,
 };
 use crate::registre::Registre;
 use crate::signe::{self, Refus};
@@ -105,6 +106,14 @@ pub enum StateError {
     /// Cette machine ne donne pas d'ordre.
     #[error("cette machine est témoin : elle ne peut rien changer")]
     Temoin,
+    /// Contient une nouveauté qu'une autre machine ne sait pas lire.
+    #[error(transparent)]
+    TropTot(#[from] TropTot),
+    /// Écrit par une version plus récente, qu'il faut réinstaller.
+    #[error(
+        "cet état est au niveau {0}, et ce Ruche lit de {PLANCHER} à {NIVEAU} : remettez une version plus récente ; rien n'a été modifié"
+    )]
+    TropRecent(u32),
     /// Ordre refusé par le cluster : rien n'a changé.
     #[error("{0}")]
     Refusee(Refus),
@@ -184,6 +193,8 @@ pub struct StateNode {
     bascule: tokio::sync::RwLock<()>,
     /// Le maître a perdu ce que cette copie a déjà appliqué.
     perimee: watch::Sender<bool>,
+    /// Le maître écrit ce que cette version ne sait pas lire.
+    incompris: AtomicBool,
     /// Clé qui signe les ordres de cette machine.
     identite: RwLock<Option<Arc<Identite>>>,
     /// Dernier numéro d'ordre donné. Tenu jusqu'à la réponse : un ordre arrivé
@@ -376,6 +387,7 @@ impl StateNode {
             moteur: RwLock::new(None),
             bascule: tokio::sync::RwLock::default(),
             perimee: watch::Sender::new(false),
+            incompris: AtomicBool::new(false),
             identite: RwLock::default(),
             suite: tokio::sync::Mutex::default(),
         };
@@ -386,6 +398,11 @@ impl StateNode {
     /// Relit l'état de `dossier` et démarre.
     async fn ouvrir(&self, id: u64) -> Result<(), StateError> {
         let disk = ouvrir_disque(&self.dossier)?;
+        let niveau = disk.get_meta::<u32>(META_NIVEAU);
+        let niveau = niveau.map_err(|e| storage(&disk.path, e))?.unwrap_or(1);
+        if !Annonce::ici().lit(niveau) {
+            return Err(StateError::TropRecent(niveau));
+        }
         let place = disk.get_meta::<Place>(PLACE);
         let place = place.map_err(|e| storage(&disk.path, e))?.unwrap_or(Place {
             id,
@@ -580,13 +597,40 @@ impl StateNode {
         self.perimee.subscribe()
     }
 
+    /// Vrai si le maître envoie ce que cette version ne sait pas lire : la
+    /// copie n'avance plus.
+    pub fn incompris(&self) -> bool {
+        self.incompris.load(Ordering::Relaxed)
+    }
+
     /// Répond au message d'une autre machine, transporté par [`Pairs`].
     pub async fn recevoir(&self, de: &Machine, corps: &[u8]) -> Result<Vec<u8>, String> {
         let m = self.moteur().map_err(|e| e.to_string())?;
         if m.place.forme == Forme::Seule {
             return Err("cette machine n'a pas encore de copie de l'état".into());
         }
-        let appel: Appel = dec(corps).map_err(|e| e.to_string())?;
+        let appel = dec(corps)
+            .ok()
+            .filter(|a| match a {
+                Appel::Ajout(a) => a.entries.iter().all(|e| match &e.payload {
+                    EntryPayload::Normal(c) => signe::lisible(c),
+                    _ => true,
+                }),
+                Appel::Ecrire(c) => signe::lisible(c),
+                _ => true,
+            })
+            .ok_or("message que cette version de Ruche ne comprend pas");
+        // Rien de ce qu'elle ne comprend n'entre dans son journal.
+        let suivi = match &appel {
+            Ok(Appel::Ajout(a)) => !a.entries.is_empty(),
+            Ok(Appel::Instantane { .. }) => true,
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        if suivi && de.role == Role::Confiance {
+            self.incompris.store(appel.is_err(), Ordering::Relaxed);
+        }
+        let appel: Appel = appel?;
         if let Appel::Ecrire(c) = appel {
             let r = self.ecrire_pour(&m, de, c).await?;
             return enc(&r).map_err(|e| e.to_string());
@@ -769,8 +813,20 @@ impl StateNode {
     }
 
     /// Écrit une commande : validée par Raft, écrite sur disque, puis appliquée.
+    ///
+    /// Une nouveauté que toutes les machines savent lire monte d'abord le
+    /// niveau en service ; sinon, rien n'est écrit.
     pub async fn write(&self, cmd: Command) -> Result<Applied, StateError> {
         let _en_place = self.bascule.read().await;
+        let moi = self.moteur()?.place.id;
+        let monter = niveau::preparer(&self.read(), moi, &cmd)?;
+        if let Some(m) = monter {
+            self.ecrire(m).await?;
+        }
+        self.ecrire(cmd).await
+    }
+
+    async fn ecrire(&self, cmd: Command) -> Result<Applied, StateError> {
         if !signe::actif(&self.read()) {
             match self.proposer(cmd.clone()).await? {
                 // Le cluster vient de naître : à signer.

@@ -34,6 +34,7 @@ impl fmt::Display for Command {
             Command::AuditHead { seq, .. } => write!(f, "audit-head {seq}"),
             Command::PutBlob { key, .. } => write!(f, "blob {key}"),
             Command::PutBlobs(all) => write!(f, "blobs {}", all.len()),
+            Command::Controle { numero } => write!(f, "controle {numero}"),
             Command::Signee { par, suite, .. } => write!(f, "ordre {suite} de {par}"),
         }
     }
@@ -49,6 +50,8 @@ openraft::declare_raft_types!(
 
 pub(crate) const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
 pub(crate) const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+/// Niveau en service, dans `meta`.
+pub(crate) const META_NIVEAU: &str = "niveau";
 /// Version de l'encodage des données sur disque.
 const FORMAT: u8 = 2;
 
@@ -354,6 +357,22 @@ pub struct StateMachine {
 }
 
 impl StateMachine {
+    fn niveau(&self) -> io::Result<u32> {
+        let s = self.store.read();
+        Ok(s.map_err(|_| io::Error::other("verrou empoisonné"))?
+            .niveau())
+    }
+
+    /// Écrit le niveau en service à part, s'il a changé : une version trop
+    /// ancienne le lit avant le reste, qu'elle ne comprendrait pas.
+    fn noter_niveau(&self, avant: u32) -> io::Result<()> {
+        let n = self.niveau()?;
+        if n != avant {
+            self.disk.put_meta(META_NIVEAU, &n)?;
+        }
+        Ok(())
+    }
+
     /// Votants du dernier changement de membres, appliqué ou non.
     pub(crate) fn votants(&self) -> io::Result<BTreeSet<u64>> {
         let db = self.disk.db();
@@ -437,7 +456,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     .write()
                     .map_err(|_| io::Error::other("verrou empoisonné"))?;
                 m.last_applied = Some(entry.log_id);
-                match entry.payload {
+                let niveau = self.niveau()?;
+                let r = match entry.payload {
                     EntryPayload::Blank => Applied::NotFound,
                     EntryPayload::Normal(cmd) => self
                         .store
@@ -449,7 +469,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                             StoredMembershipOf::<TypeConfig>::new(Some(entry.log_id), mem);
                         Applied::NotFound
                     }
-                }
+                };
+                self.noter_niveau(niveau)?;
+                r
             };
             if let Some(r) = responder {
                 r.send(response);
@@ -477,6 +499,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             .write()
             .map_err(|_| io::Error::other("verrou empoisonné"))?
             .restore(snap);
+        self.noter_niveau(0)?;
         {
             let mut m = self
                 .meta

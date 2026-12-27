@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use ruche_config::{Kind, NamespaceSpec, Object, ObjectKey};
 use ruche_core::{Name, NamespacePath};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::{Bus, Event};
+use crate::niveau;
 use crate::signe::{self, Controle, Refus};
 
 /// Volume d'un service avec état, pour le jeton d'isolement.
@@ -61,7 +62,16 @@ pub enum Command {
         /// Signature Ed25519.
         sig: Vec<u8>,
     },
+    /// Fait calculer à chaque machine l'empreinte de son état, à ce point du
+    /// journal.
+    Controle {
+        /// Propre à ce contrôle.
+        numero: u64,
+    },
 }
+
+/// Contrôles gardés en mémoire.
+const CONTROLES: usize = 4;
 
 /// Préfixe des arrêts demandés : `arret/<namespace>/<service>`, valeur vide
 /// une fois le service relancé.
@@ -186,6 +196,8 @@ mod json_entries {
 #[derive(Debug)]
 pub struct Store {
     data: Snapshot,
+    /// Derniers contrôles, du plus ancien au plus récent.
+    empreintes: VecDeque<(u64, [u8; 32])>,
     bus: Bus,
 }
 
@@ -200,11 +212,49 @@ pub struct Snapshot {
     blobs: BTreeMap<String, Vec<u8>>,
 }
 
+impl Snapshot {
+    /// La même sur toutes les machines qui ont le même contenu, quelle que soit
+    /// leur version : un champ inutilisé ne s'écrit pas.
+    fn empreinte(&self) -> [u8; 32] {
+        let mut h = Hache(blake3::Hasher::new());
+        // Écrire dans un hachage n'échoue pas.
+        let _ = serde_json::to_writer(&mut h, &self.revision);
+        for (k, v) in &self.objects {
+            let _ = serde_json::to_writer(&mut h, &(k, v));
+        }
+        for (k, n) in &self.fences {
+            let _ = serde_json::to_writer(&mut h, &(k, n));
+        }
+        let _ = serde_json::to_writer(&mut h, &self.audit_head);
+        for (k, v) in &self.blobs {
+            // Longueurs d'abord : deux contenus différents ne se confondent pas.
+            for part in [k.as_bytes(), v] {
+                h.0.update(&(part.len() as u64).to_be_bytes());
+                h.0.update(part);
+            }
+        }
+        *h.0.finalize().as_bytes()
+    }
+}
+
+struct Hache(blake3::Hasher);
+
+impl std::io::Write for Hache {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Store {
     /// Magasin vide relié à `bus`.
     pub fn new(bus: Bus) -> Self {
         Store {
             data: Snapshot::default(),
+            empreintes: VecDeque::new(),
             bus,
         }
     }
@@ -273,7 +323,19 @@ impl Store {
                 Applied::AuditHead
             }
             Command::PutBlob { key, value } => {
+                let value = match key == niveau::BLOB {
+                    // Deux machines l'ont demandé ensemble : le plus haut reste.
+                    true => niveau::plus_haut(self.blob(&key), value),
+                    false => value,
+                };
                 self.data.blobs.insert(key, value);
+                Applied::Blob
+            }
+            Command::Controle { numero } => {
+                if self.empreintes.len() == CONTROLES {
+                    self.empreintes.pop_front();
+                }
+                self.empreintes.push_back((numero, self.data.empreinte()));
                 Applied::Blob
             }
             Command::PutBlobs(all) => {
@@ -281,6 +343,21 @@ impl Store {
                 Applied::Blob
             }
         }
+    }
+
+    /// Empreinte du contenu actuel.
+    pub fn empreinte(&self) -> [u8; 32] {
+        self.data.empreinte()
+    }
+
+    /// Empreintes des derniers contrôles : numéro et valeur.
+    pub fn empreintes(&self) -> impl DoubleEndedIterator<Item = (u64, [u8; 32])> {
+        self.empreintes.iter().copied()
+    }
+
+    /// Niveau en service : ce que l'état peut contenir.
+    pub fn niveau(&self) -> u32 {
+        niveau::lire(self.blob(niveau::BLOB))
     }
 
     fn bump(&mut self) -> u64 {

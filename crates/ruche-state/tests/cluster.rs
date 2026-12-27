@@ -29,6 +29,9 @@ struct Reseau {
     /// Paires qui ne se joignent plus.
     coupes: Mutex<BTreeSet<(u64, u64)>>,
     temoins: BTreeSet<u64>,
+    /// Machine qui reçoit abîmés les gros messages, comme si elle ne savait
+    /// pas les lire.
+    ancienne: Mutex<Option<u64>>,
 }
 
 impl Reseau {
@@ -65,6 +68,10 @@ impl Pairs for Depuis {
             let coupe = || r.coupes.lock().unwrap().contains(&paire);
             if coupe() {
                 return Err("coupé".into());
+            }
+            let mut corps = corps;
+            if *r.ancienne.lock().unwrap() == Some(id) && corps.len() > 1000 {
+                corps.pop();
             }
             let vers = r.noeuds.lock().unwrap().get(&id).cloned();
             let reponse = vers
@@ -625,4 +632,38 @@ async fn cut_after_sending_says_unknown() {
     let e = b.n(2).write(blob("k", "v")).await;
     assert!(matches!(e, Err(StateError::ResultatInconnu)), "{e:?}");
     assert_eq!(b.lit(1, "k").as_deref(), Some("v"));
+}
+
+/// Une copie qui ne sait pas lire la suite s'arrête là, sans rien en
+/// appliquer, et rattrape tout une fois mise à jour.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_machine_cannot_read_stops_its_copy() {
+    let b = Banc::trois(ids([])).await;
+    *b.reseau.ancienne.lock().unwrap() = Some(3);
+    b.ecrire(1, "neuf", &"x".repeat(2000)).await;
+    b.ecrire(1, "apres", "a").await;
+    b.copie("apres", &[2]).await;
+    b.jusqu_a("3 le dit", |b| b.n(3).incompris()).await;
+    assert!(b.n(3).read().blob("neuf").is_none() && b.n(3).read().blob("apres").is_none());
+    assert_eq!(b.vue(1).chef, Some(1), "les autres continuent");
+    *b.reseau.ancienne.lock().unwrap() = None;
+    b.copie("apres", &[3]).await;
+    assert!(!b.n(3).incompris());
+}
+
+/// Au même point du journal, toutes les copies ont la même empreinte, même
+/// après un instantané ; un écart se voit.
+#[tokio::test(flavor = "multi_thread")]
+async fn fingerprints_are_taken_at_the_same_point() {
+    let b = Banc::trois(ids([])).await;
+    for (numero, v) in [(1, "x"), (2, "y")] {
+        b.ecrire(1, "k", v).await;
+        b.n(1).write(Command::Controle { numero }).await.unwrap();
+    }
+    b.ecrire(1, "fin", "a").await;
+    b.copie("fin", &[2, 3]).await;
+    let vues = |id| b.n(id).read().empreintes().collect::<Vec<_>>();
+    assert_eq!(vues(1).len(), 2);
+    assert_ne!(vues(1)[0].1, vues(1)[1].1);
+    assert_eq!((vues(2), vues(3)), (vues(1), vues(1)));
 }

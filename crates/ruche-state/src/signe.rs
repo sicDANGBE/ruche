@@ -91,6 +91,15 @@ pub(crate) fn signer(
     })
 }
 
+/// Faux si cette version ne connaît pas la commande signée : l'écarter
+/// donnerait un autre état que celui des machines qui la connaissent.
+pub(crate) fn lisible(c: &Command) -> bool {
+    match c {
+        Command::Signee { corps, .. } => postcard::from_bytes::<Command>(corps).is_ok(),
+        _ => true,
+    }
+}
+
 /// Résultat du contrôle d'un ordre.
 pub(crate) enum Controle {
     /// À appliquer, puis à noter avec [`noter`].

@@ -6,6 +6,7 @@
 
 mod bus;
 mod local;
+mod niveau;
 mod noeud;
 mod pairs;
 mod raft;
@@ -15,6 +16,7 @@ mod store;
 
 pub use bus::{Bus, Event, NamespaceFilter, Subscription};
 pub use local::Local;
+pub use niveau::{Annonce, NIVEAU, PLANCHER, TropTot};
 pub use noeud::{DiskStats, Forme, Options, StateError, StateNode, Vue};
 pub use pairs::Pairs;
 pub use raft::TypeConfig;

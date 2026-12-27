@@ -92,7 +92,7 @@ C'est le filet, si le niveau ne suffit pas (défaut de Ruche, version de dévelo
 ### 4.4 Une empreinte pour comparer les copies
 
 Toutes les dix minutes, si l'état a changé, le maître inscrit un ordre « contrôle ». Comme tous les
-ordres s'appliquent dans le même ordre, chaque machine calcule l'empreinte (SHA-256) de son état
+ordres s'appliquent dans le même ordre, chaque machine calcule l'empreinte (BLAKE3) de son état
 **exactement au même point**, puis l'envoie au maître.
 
 - **Copie différente** : la machine refait sa copie à partir du maître, et l'écart est inscrit dans
