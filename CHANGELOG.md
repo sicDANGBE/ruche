@@ -38,6 +38,8 @@ Rien pour l'instant.
   journée, messages identiques regroupés. `--couleur auto|toujours|jamais` règle la
   couleur.
 - `ruche logs --depuis 2h` (`30m`, `7j`…) limite le journal de Ruche à une période.
+- Quand Ruche remplace une instance dont la sonde échoue, son journal dit pourquoi : la
+  sonde, le nombre d'échecs et la dernière erreur.
 
 ### Changé
 
