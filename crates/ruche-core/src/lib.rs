@@ -3,11 +3,13 @@
 //! Ce crate ne fait aucune entrée/sortie.
 #![forbid(unsafe_code)]
 
+mod cle;
 mod name;
 mod quantity;
 mod secret;
 mod time;
 
+pub use cle::{CleAdmin, CleError};
 pub use name::{Name, NameError, NamespacePath, PLATFORM};
 pub use quantity::{Cpu, Memory, QuantityError};
 pub use secret::{declared_secret, looks_secret};

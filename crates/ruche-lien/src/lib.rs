@@ -6,12 +6,14 @@
 #![forbid(unsafe_code)]
 
 mod appel;
+mod carte;
 mod identite;
 mod lien;
 pub mod tls;
 mod trame;
 
 pub use appel::{Attente, Flux, Service, TlsMachine};
+pub use carte::{Carte, completer};
 pub use identite::{Annuaire, ClePublique, Identite, Machine, Role};
 pub use lien::{Lien, Presence};
 pub use trame::MAX_CORPS;

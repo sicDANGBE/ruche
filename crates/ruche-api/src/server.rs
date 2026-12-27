@@ -662,7 +662,10 @@ async fn record_change(
 ) -> Result<u64, TrailError> {
     let details = match object {
         Some(Object::Droit(d)) => json!({ "personne": d.person, "droits": d.rights }),
-        Some(Object::Personne(p)) => json!({ "uid": p.uid }),
+        Some(Object::Personne(p)) => {
+            let cles: Vec<String> = p.cles.iter().map(|c| c.empreinte()).collect();
+            json!({ "uid": p.uid, "cles": cles })
+        }
         // Ce que le profil d'image a laissé passer, à la demande du service.
         Some(Object::Service(_)) if !exceptions.is_empty() => json!({ "exceptions": exceptions }),
         Some(Object::Namespace(n)) => match level_change(ctx, key, n) {

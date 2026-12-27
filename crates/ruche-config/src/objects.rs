@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use ruche_core::{Cpu, Memory, Name, NamespacePath};
+use ruche_core::{CleAdmin, Cpu, Memory, Name, NamespacePath};
 
 /// Type d'objet.
 #[derive(
@@ -23,7 +23,7 @@ pub enum Kind {
     Secret,
     /// `policy` : règles socles (admin plateforme).
     Policy,
-    /// `personne` : un compte Unix du nœud (admin plateforme).
+    /// `personne` : un compte Unix du nœud ou des clés (admin plateforme).
     Personne,
     /// `droit` : ce qu'une personne peut faire dans un namespace.
     Droit,
@@ -506,15 +506,20 @@ pub struct DebugPolicy {
     pub repositories: Vec<String>,
 }
 
-/// Personne : un compte Unix du nœud, reconnu par son uid.
+/// Personne : reconnue par son compte Unix sur le nœud, par ses clés à
+/// distance, ou les deux.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PersonneSpec {
     /// Nom, inscrit à l'audit.
     pub name: Name,
     /// Toujours `plateforme`.
     pub namespace: NamespacePath,
-    /// uid du compte (jamais root).
-    pub uid: u32,
+    /// uid du compte (jamais root) ; sans lui, elle n'entre qu'à distance.
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// Clés publiques pour administrer à distance.
+    #[serde(default)]
+    pub cles: Vec<CleAdmin>,
 }
 
 /// Droit accordable.

@@ -16,7 +16,8 @@ use ruche_audit::{AuditEntry, Outcome};
 use ruche_config::Kind;
 use ruche_core::Name;
 use ruche_lien::{
-    Annuaire, Attente, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service, tls,
+    Annuaire, Attente, Carte, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service,
+    completer, tls,
 };
 use ruche_proxy::EntreeNoeuds;
 use ruche_state::{Command, Registre, StateNode};
@@ -24,7 +25,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use carte::{Carte, cartes, completer, devinees};
+use carte::{cartes, devinees};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Appel : le fondateur envoie le registre à jour.

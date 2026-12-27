@@ -6,7 +6,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use ruche_core::{Memory, Name, NamespacePath, PLATFORM};
+use ruche_core::{CleAdmin, Memory, Name, NamespacePath, PLATFORM};
 use toml_edit::{Item, TableLike};
 
 use crate::diag::{Diagnostic, SourceMap};
@@ -1294,7 +1294,7 @@ fn personne_obj(
     name: Option<Name>,
     namespace: Option<NamespacePath>,
 ) -> Option<Object> {
-    cx.unknown_keys(root, &allowed(&["uid"]));
+    cx.unknown_keys(root, &allowed(&["uid", "cles"]));
     if namespace.as_ref().is_some_and(|n| !n.is_platform()) {
         let span = Cx::item_span(root, "namespace");
         cx.err(
@@ -1304,7 +1304,7 @@ fn personne_obj(
         )
         .help = Some("ce qu'une personne peut faire ailleurs s'écrit dans un objet `droit`".into());
     }
-    if !root.t.contains_key("uid") {
+    if !root.t.contains_key("uid") && !root.t.contains_key("cles") {
         cx.missing(root, "uid", "uid = 1001");
     }
     let uid = cx.opt_int(root, "uid", i64::from(u32::MAX) - 1);
@@ -1316,8 +1316,43 @@ fn personne_obj(
     Some(Object::Personne(PersonneSpec {
         name: name?,
         namespace: namespace?,
-        uid: u32::try_from(uid?).ok()?,
+        uid: uid.and_then(|u| u32::try_from(u).ok()),
+        cles: cles_de(cx, root),
     }))
+}
+
+/// Clés d'une personne : le PC, une de secours, et de quoi en changer.
+const CLES_MAX: usize = 8;
+
+fn cles_de(cx: &mut Cx<'_>, root: &Sec<'_>) -> Vec<CleAdmin> {
+    if !root.t.contains_key("cles") {
+        return vec![];
+    }
+    let list = cx.str_list(root, "cles").unwrap_or_default();
+    let span = Cx::item_span(root, "cles");
+    if list.len() > CLES_MAX {
+        let m = format!("{} clés : {CLES_MAX} au plus par personne", list.len());
+        cx.err("R1105", m, span.clone()).help = Some("retirez celles qui ne servent plus".into());
+    }
+    if list.is_empty() && !root.t.contains_key("uid") {
+        cx.err("R1105", "ni compte ni clé", span.clone()).help =
+            Some("donnez au moins un `uid` ou une clé".into());
+    }
+    let mut out: Vec<CleAdmin> = Vec::new();
+    for t in &list {
+        match t.parse::<CleAdmin>() {
+            Ok(c) if out.contains(&c) => {
+                cx.err("R1105", "clé donnée deux fois", span.clone());
+            }
+            Ok(c) => out.push(c),
+            Err(e) => {
+                cx.err("R1105", e.to_string(), span.clone()).help = Some(
+                    "`ruche cle`, sur le PC de cette personne, affiche la clé à recopier".into(),
+                );
+            }
+        }
+    }
+    out
 }
 
 fn droit_obj(

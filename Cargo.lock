@@ -2700,6 +2700,8 @@ dependencies = [
 name = "ruche-core"
 version = "0.2.0"
 dependencies = [
+ "blake3",
+ "data-encoding",
  "serde",
  "thiserror",
 ]
