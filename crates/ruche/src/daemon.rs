@@ -9,8 +9,10 @@ use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, NoOperator, TraceKeys, T
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_secrets::MasterCheck;
 use ruche_state::{Options, StateNode};
+use rustix::process::{Resource, getrlimit, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::cluster::Cluster;
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, init_keys};
 
@@ -179,6 +181,13 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     if let Err(e) = ruche_journal::open(&o.data) {
         ruche_journal::warn!("journal non gardé dans {} : {e}", o.data.display());
     }
+    // La limite douce de systemd (1024) serait vite atteinte par des
+    // connexions muettes sur le 443. Les conteneurs reçoivent la leur.
+    let mut fichiers = getrlimit(Resource::Nofile);
+    fichiers.current = fichiers.maximum;
+    if let Err(e) = setrlimit(Resource::Nofile, fichiers) {
+        ruche_journal::warn!("limite de fichiers ouverts inchangée : {e}");
+    }
     ruche_journal::info!("démarrage de la version {}", env!("CARGO_PKG_VERSION"));
     if o.containers {
         // Les conteneurs dont le processus de garde meurt restent rattachés à Ruche.
@@ -203,10 +212,32 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         state.clone(),
     )?;
 
+    let audit: Arc<dyn Trail> = Arc::new(crate::trail::CopiedTrail::new(
+        trail.clone(),
+        state.clone(),
+        crate::keyring::SecretReader(keyring.clone()),
+    ));
+    let cluster = Cluster::ouvrir(o.data.clone(), o.edge.https, state.clone(), audit.clone())?;
+
     let mut subsystems = None;
+    let mut machines = None;
     if o.containers {
-        subsystems =
-            Some(crate::node::start(&o, state.clone(), keyring.clone(), images.clone()).await?);
+        subsystems = Some(
+            crate::node::start(
+                &o,
+                state.clone(),
+                keyring.clone(),
+                images.clone(),
+                cluster.entree(),
+                cluster.port(),
+            )
+            .await?,
+        );
+    } else {
+        machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
+            o.edge.https,
+            cluster.entree(),
+        )));
     }
 
     let listener = bind_socket(
@@ -218,11 +249,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     )?;
     let ctx = ApiContext {
         state: state.clone(),
-        audit: Arc::new(crate::trail::CopiedTrail::new(
-            trail.clone(),
-            state.clone(),
-            crate::keyring::SecretReader(keyring.clone()),
-        )),
+        audit,
+        noeuds: cluster.clone(),
         mfa: Mfa::new(state.clone(), keyring.clone()),
         keys: TraceKeys::new(state.clone(), keyring.clone()),
         debugger: match &subsystems {
@@ -261,12 +289,16 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         r = api => return Err(format!("l'API s'est arrêtée : {r:?}")),
     }
     ruche_journal::info!("arrêt (les conteneurs continuent de tourner)");
+    cluster.arreter();
+    if let Some(m) = machines {
+        m.abort();
+    }
     if let Some(s) = subsystems {
         s.stop().await;
     }
     let _ = std::fs::remove_file(&o.socket);
     trail.checkpoint().await;
-    drop((keyring, trail));
+    drop((keyring, trail, cluster));
     // Laisse les tâches relâcher l'état, puis le ferme proprement.
     let mut state = state;
     for _ in 0..200 {

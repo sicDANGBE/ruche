@@ -72,6 +72,6 @@ fn main() {
             tls_bind: "127.0.0.1".parse().expect("adresse"),
         };
         eprintln!("prêt, pid {}", std::process::id());
-        let _ = run_ingress(cfg, rx, certs, srx).await;
+        let _ = run_ingress(cfg, rx, certs, ruche_proxy::aucune_machine(), srx).await;
     });
 }

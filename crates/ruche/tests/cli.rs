@@ -134,6 +134,7 @@ fn server() -> Server {
             debugger: Arc::new(NoDebugger),
             operator: Arc::new(OneInstance(d.join("web.log"))),
             images: Arc::new(ruche_api::NoImages),
+            noeuds: Arc::new(ruche_api::SansNoeuds),
             journal: d.clone(),
             sessions: Arc::default(),
             refusals: Arc::default(),
@@ -236,16 +237,6 @@ fn delete_and_status() {
         .failure();
     let out = ruche(&s.socket).arg("status").assert().success();
     assert!(String::from_utf8_lossy(&out.get_output().stdout).contains("révision 2"));
-}
-
-#[test]
-fn join_says_not_yet() {
-    let out = Command::cargo_bin("ruche")
-        .unwrap()
-        .args(["join", "10.0.0.2:30001"])
-        .assert()
-        .failure();
-    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("R0900"));
 }
 
 #[test]

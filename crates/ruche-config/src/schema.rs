@@ -1057,12 +1057,13 @@ pub static NOTIONS: [Notion; 3] = [
     },
     Notion {
         name: "noeud",
-        summary: "la machine où tourne Ruche",
+        summary: "une machine où tourne Ruche, seule ou reliée à d'autres",
         kube: &["Node"],
         notes: &[
             "Un seul programme y fait tout : il garde l'état, lance les conteneurs, sert les `porte` et contrôle les sorties. Il n'y a pas de rôles séparés à installer.",
+            "Des machines reliées se reconnaissent et se surveillent. L'une est le maître, les autres sont second ou témoin ; un témoin, par exemple un serveur loué, ne peut ni ouvrir les secrets des autres ni leur donner d'ordres. Dans cette version, chacune garde ses propres services et réglages : [relier plusieurs machines](guide-cluster.md).",
         ],
-        show: "ruche status",
+        show: "ruche node",
     },
 ];
 

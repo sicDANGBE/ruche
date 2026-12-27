@@ -1,0 +1,189 @@
+//! Clé d'identité d'une machine, et registre des machines connues.
+
+use std::fmt;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::str::FromStr;
+
+use data_encoding::BASE64URL_NOPAD;
+use ring::rand::SystemRandom;
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use ruche_core::Name;
+use serde::{Deserialize, Serialize};
+
+use crate::LienError;
+
+const FICHIER: &str = "noeud.cle";
+
+/// Clé publique d'une machine.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ClePublique([u8; 32]);
+
+impl ClePublique {
+    /// Depuis les 32 octets bruts.
+    pub fn depuis(octets: [u8; 32]) -> Self {
+        Self(octets)
+    }
+
+    /// Octets bruts.
+    pub fn octets(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Forme courte (96 bits) pour l'œil et les journaux ; ne sert jamais à autoriser.
+    pub fn empreinte(&self) -> String {
+        blake3::hash(&self.0).to_hex()[..24].to_string()
+    }
+
+    /// Vrai si `signature` porte sur `message` et vient de cette machine.
+    pub fn verifier(&self, message: &[u8], signature: &[u8]) -> bool {
+        UnparsedPublicKey::new(&ED25519, &self.0)
+            .verify(message, signature)
+            .is_ok()
+    }
+}
+
+impl fmt::Display for ClePublique {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&BASE64URL_NOPAD.encode(&self.0))
+    }
+}
+
+impl fmt::Debug for ClePublique {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ClePublique({})", self.empreinte())
+    }
+}
+
+impl FromStr for ClePublique {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        BASE64URL_NOPAD
+            .decode(s.as_bytes())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .map(Self)
+            .ok_or_else(|| "clé de machine illisible".into())
+    }
+}
+
+impl TryFrom<String> for ClePublique {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+impl From<ClePublique> for String {
+    fn from(c: ClePublique) -> String {
+        c.to_string()
+    }
+}
+
+/// Clé privée de cette machine, gardée dans le dossier de données.
+pub struct Identite {
+    paire: Ed25519KeyPair,
+    pkcs8: Vec<u8>,
+}
+
+impl fmt::Debug for Identite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Identite({})", self.cle().empreinte())
+    }
+}
+
+impl Identite {
+    /// Lit l'identité de `dossier`, créée au premier appel.
+    pub fn ouvrir(dossier: &Path) -> Result<Self, LienError> {
+        let chemin = dossier.join(FICHIER);
+        let err = |cause: String| LienError::Identite {
+            chemin: chemin.display().to_string(),
+            cause,
+        };
+        let pkcs8 = match std::fs::read(&chemin) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let neuve = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+                    .map_err(|_| err("tirage de la clé impossible".into()))?;
+                ecrire(dossier, &chemin, neuve.as_ref()).map_err(|e| err(e.to_string()))?;
+                neuve.as_ref().to_vec()
+            }
+            Err(e) => return Err(err(e.to_string())),
+        };
+        // Une clé abîmée n'est jamais remplacée : la machine changerait
+        // d'identité sans que personne ne le voie.
+        let paire = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| err("clé illisible".into()))?;
+        Ok(Self { paire, pkcs8 })
+    }
+
+    /// Clé publique, à inscrire au registre.
+    pub fn cle(&self) -> ClePublique {
+        let mut k = [0; 32];
+        k.copy_from_slice(self.paire.public_key().as_ref());
+        ClePublique(k)
+    }
+
+    /// Signe `message`.
+    pub fn signer(&self, message: &[u8]) -> Vec<u8> {
+        self.paire.sign(message).as_ref().to_vec()
+    }
+
+    pub(crate) fn pkcs8(&self) -> &[u8] {
+        &self.pkcs8
+    }
+}
+
+/// Écrit la clé en 0600, entière ou pas du tout.
+fn ecrire(dossier: &Path, chemin: &Path, cle: &[u8]) -> std::io::Result<()> {
+    let neuf = chemin.with_extension("neuf");
+    match std::fs::remove_file(&neuf) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&neuf)?;
+    f.write_all(cle)?;
+    f.sync_all()?;
+    std::fs::rename(&neuf, chemin)?;
+    std::fs::File::open(dossier)?.sync_all()
+}
+
+/// Ce qu'une machine a le droit de faire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Peut être maître, ouvrir les secrets et donner des ordres.
+    Confiance,
+    /// Vote et fait tourner ses services, rien de plus.
+    Temoin,
+}
+
+/// Machine inscrite au registre.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    /// Numéro, jamais réutilisé.
+    pub id: u64,
+    /// Nom choisi à l'inscription.
+    pub nom: Name,
+    /// Clé publique.
+    pub cle: ClePublique,
+    /// Rôle.
+    pub role: Role,
+    /// Adresses `hôte:port`, dans l'ordre d'essai. Vide : elle appelle les autres.
+    pub adresses: Vec<String>,
+}
+
+/// Machines admises. Relu à chaque connexion : une machine exclue l'est aussitôt.
+pub trait Annuaire: Send + Sync + fmt::Debug {
+    /// Machine qui a cette clé.
+    fn par_cle(&self, cle: &ClePublique) -> Option<Machine>;
+    /// Toutes les machines.
+    fn toutes(&self) -> Vec<Machine>;
+}

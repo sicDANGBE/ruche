@@ -95,7 +95,7 @@ impl Egress {
     /// Sert les connexions d'une écoute.
     pub async fn serve(self: Arc<Self>, l: TcpListener) -> std::io::Result<()> {
         loop {
-            let (tcp, peer) = l.accept().await?;
+            let (tcp, peer) = crate::accueil::accepter(&l).await;
             let me = self.clone();
             tokio::spawn(async move {
                 let _ = me.handle(tcp, peer).await;

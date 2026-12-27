@@ -246,6 +246,14 @@ pub(crate) fn people() -> Vec<CompletionCandidate> {
     names_of(Kind::Personne)
 }
 
+/// Machines du cluster.
+pub(crate) fn nodes() -> Vec<CompletionCandidate> {
+    let v = ask("/v1/noeuds", &["node"]);
+    let noms = v["noeuds"].as_array().into_iter().flatten();
+    noms.filter_map(|n| Some(CompletionCandidate::new(n["nom"].as_str()?)))
+        .collect()
+}
+
 /// Type visé par la ligne : donné (`get porte …`), ou celui de la commande.
 fn target(words: &[String]) -> Kind {
     let given = |c: &String| matches!(c.as_str(), "get" | "delete");

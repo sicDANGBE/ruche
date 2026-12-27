@@ -12,6 +12,7 @@ mod load;
 mod logs;
 mod master;
 mod mfa;
+mod noeud;
 mod rendu;
 mod secret;
 mod status;
@@ -380,16 +381,32 @@ Pour lister les objets qui existent : `ruche get service`.")]
         #[arg(value_name = "COMMANDE")]
         commande: Vec<String>,
     },
-    /// Gestion des nœuds (à venir : Ruche fonctionne sur un seul nœud).
+    /// Montre les machines du cluster, en inscrit ou en retire.
     Node {
-        /// Action.
+        /// Action ; sans elle, la liste des machines.
         #[command(subcommand)]
-        action: NodeAction,
+        action: Option<NodeAction>,
+        /// Liste en JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Ajoute ce nœud à un cluster existant (à venir).
+    /// Relie cette machine à un cluster, avec la carte de celle qui l'a créé.
+    ///
+    /// Cette machine n'accepte alors plus que celle de la carte. Celle-ci doit
+    /// aussi l'inscrire : `ruche node add`. L'ordre ne compte pas, et relancer
+    /// la commande ne change rien.
     Join {
-        /// Adresse d'un membre (port Raft 30001).
-        address: String,
+        /// Carte donnée par `ruche node carte` sur l'autre machine.
+        #[arg(required_unless_present = "annuler")]
+        carte: Option<String>,
+        /// Où les autres joindront cette machine-ci, `hôte:port` (443 par
+        /// défaut) ; répétable. Sans elle : noms des portes et adresses de la
+        /// machine.
+        #[arg(long, value_name = "HÔTE:PORT")]
+        adresse: Vec<String>,
+        /// Renonce à une arrivée encore en attente.
+        #[arg(long, conflicts_with_all = ["carte", "adresse"])]
+        annuler: bool,
     },
 }
 
@@ -589,17 +606,61 @@ pub enum MfaAction {
 /// Actions sur les nœuds.
 #[derive(Debug, Subcommand)]
 pub enum NodeAction {
-    /// Exclut un nœud du cluster.
-    Evict {
-        /// Nœud.
-        node: String,
+    /// Affiche la carte de cette machine, à donner aux autres.
+    ///
+    /// Elle ne contient aucun secret : clé publique et adresses. La voler ne
+    /// sert à rien ; copiez-la quand même par SSH ou un dépôt relu, pour
+    /// que personne ne la remplace.
+    Carte {
+        /// Où joindre cette machine, `hôte:port` (443 par défaut) ;
+        /// répétable, et retenu.
+        #[arg(long, value_name = "HÔTE:PORT")]
+        adresse: Vec<String>,
     },
-}
-
-fn not_yet(what: &str) -> ExitCode {
-    eprintln!("error[R0900]: {what} n'est pas encore disponible");
-    eprintln!("   = aide : Ruche fonctionne pour l'instant sur un seul nœud");
-    ExitCode::FAILURE
+    /// Inscrit une machine par sa carte. La relancer ne change rien.
+    Add {
+        /// Son nom dans le cluster.
+        nom: String,
+        /// Sa carte, donnée par `ruche node carte` ou `ruche join`.
+        carte: String,
+        /// Elle vote et garde ses services, mais ne peut ni ouvrir les autres
+        /// secrets ni donner d'ordres (serveur loué).
+        #[arg(long)]
+        temoin: bool,
+        /// Remplace la machine de ce nom si sa clé a changé.
+        #[arg(long)]
+        remplacer: bool,
+    },
+    /// Inscrit les machines d'un fichier, par exemple tenu dans un dépôt git.
+    ///
+    /// Tout passe, ou rien ne change. Le relancer ne change rien.
+    Apply {
+        /// Fichier : une table `[machines.<nom>]` par machine, avec `carte`,
+        /// et `temoin = true` pour un témoin.
+        #[arg(short, long, value_name = "FICHIER")]
+        file: PathBuf,
+        /// Retire les machines absentes du fichier, et remplace celles dont la
+        /// clé a changé. Sans elle, elles sont seulement signalées.
+        #[arg(long)]
+        retirer: bool,
+    },
+    /// Retire une machine du cluster. Ses services et ses données restent
+    /// sur elle. Nommer la machine où l'on est l'en fait sortir.
+    Evict {
+        /// Machine.
+        #[arg(add = Noms::new(complete::nodes))]
+        nom: String,
+    },
+    /// Fait passer les liens entre machines par un port réservé.
+    ///
+    /// Le 443, partagé avec les sites, reste en secours.
+    Port {
+        /// Machine qui reçoit les autres sur ce port.
+        #[arg(add = Noms::new(complete::nodes))]
+        nom: String,
+        /// Port, par exemple 30001 ; 443 pour n'avoir plus de port réservé.
+        port: u16,
+    },
 }
 
 /// Exécute une commande qui ne demande pas le démon local en processus.
@@ -614,10 +675,37 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Server { .. } => return None,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
-        Commande::Join { .. } => not_yet("`ruche join`"),
+        Commande::Join { annuler: true, .. } => noeud::cancel(&api).await,
+        Commande::Join { carte, adresse, .. } => {
+            noeud::join(&api, carte.as_deref().unwrap_or_default(), adresse).await
+        }
         Commande::Node {
-            action: NodeAction::Evict { .. },
-        } => not_yet("`ruche node evict`"),
+            action: Some(NodeAction::Evict { nom }),
+            ..
+        } => noeud::evict(&api, nom).await,
+        Commande::Node {
+            action: Some(NodeAction::Port { nom, port }),
+            ..
+        } => noeud::port(&api, nom, *port).await,
+        Commande::Node {
+            action: Some(NodeAction::Carte { adresse }),
+            ..
+        } => noeud::card(&api, adresse).await,
+        Commande::Node {
+            action:
+                Some(NodeAction::Add {
+                    nom,
+                    carte,
+                    temoin,
+                    remplacer,
+                }),
+            ..
+        } => noeud::add(&api, nom, carte, *temoin, *remplacer).await,
+        Commande::Node {
+            action: Some(NodeAction::Apply { file, retirer }),
+            ..
+        } => noeud::apply(&api, file, *retirer).await,
+        Commande::Node { action: None, json } => noeud::list(&api, *json).await,
         Commande::Logs(a) => logs::run(&api, a).await,
         Commande::Restart { service, namespace } => status::restart(&api, service, namespace).await,
         Commande::Stop { service, namespace } => status::stop(&api, service, namespace).await,
