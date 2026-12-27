@@ -1129,6 +1129,7 @@ fn an_isolated_machine_keeps_its_services_and_sends_stops_later() {
     let c = Machine::neuve(d.path(), "c");
     a.appliquer(MAISON);
     a.appliquer(SERVICE);
+    a.appliquer(&espace("bureau"));
     relier(&[&a, &b, &c], &["b", "c"]);
     jusqua("trois voix", || votantes(&a) == 3);
     assert!(etat(&a)["sauvegarde"].is_null());
@@ -1142,7 +1143,7 @@ fn an_isolated_machine_keeps_its_services_and_sends_stops_later() {
         "{vu}"
     );
     refuse(
-        &a.ruche(&["delete", "namespace", "maison", "-n", "plateforme"]),
+        &a.ruche(&["delete", "namespace", "bureau", "-n", "plateforme"]),
         "R1520",
     );
     let dit = a.ok(&["stop", "web", "-n", "maison"]);
