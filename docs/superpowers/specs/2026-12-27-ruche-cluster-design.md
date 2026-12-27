@@ -133,7 +133,7 @@ change.
   (TLS 1.3, certificat présenté des deux côtés). Pas de certificat qui expire : un PC éteint
   trois mois revient sans rien refaire. Exclure une machine = retirer sa clé.
 - Une seule connexion de contrôle par paire, gardée ouverte : ordres, états, présence (un
-  échange toutes les 15 s ; « absent » après 45 s). Coupée, elle est rappelée après 1 s, 2 s,
+  battement du maître par seconde ; « absent » après 45 s). Coupée, elle est rappelée après 1 s, 2 s,
   4 s… plafond 60 s.
 - Dans chaque paire, **une seule des deux machines a besoin d'être joignable**. Celle qui ne
   l'est pas appelle. Pour lui envoyer une connexion, l'autre le demande par la voie de
