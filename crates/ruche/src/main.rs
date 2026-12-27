@@ -79,14 +79,23 @@ fn main() -> ExitCode {
     // Sous-commandes internes, avant clap et avant tout runtime asynchrone :
     // `__run` et `__exec` doivent rester à un seul fil (ils appellent fork).
     let args: Vec<String> = std::env::args().collect();
+    // Rien de ce que ce processus a reçu ne doit passer à un conteneur.
+    if let Err(e) = ruche_runtime::descripteurs_prives() {
+        eprintln!("erreur : descripteurs reçus : {e}");
+        return ExitCode::FAILURE;
+    }
     match args.get(1).map(String::as_str) {
         Some("__run") => return ruche_runtime::run_main(&args[2..]),
         Some("__exec") => return ruche_runtime::exec_main(&args[2..]),
         Some("__userns") => return ruche_runtime::rootfs::userns_main(),
         Some("__garde") => return ruche_runtime::garde_main(&args[2..]),
         Some("__probe") => return ruche_runtime::probe::probe_main(&args[2..]),
+        // Lancée par l'unité avant `server` : un binaire qui ne la connaît pas ne
+        // sait pas non plus protéger la clé que systemd lui rendrait.
+        Some("__reprise") => return ExitCode::SUCCESS,
         _ => {}
     }
+    let reserve = ruche_reprise::Reserve::recevoir();
     ruche_cli::complete_from_env();
     let cli = ruche_cli::parse();
     if let Commande::Check {
@@ -138,6 +147,7 @@ fn main() -> ExitCode {
                         acme_contact: acme_contact.clone(),
                         acme_roots: acme_racine.clone(),
                     },
+                    reserve,
                 })
                 .await
             }
