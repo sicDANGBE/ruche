@@ -41,6 +41,7 @@ serde.workspace = true
 postcard.workspace = true
 blake3.workspace = true
 data-encoding.workspace = true
+sha2.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
 
@@ -55,7 +56,6 @@ hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
-sha2.workspace = true
 hex.workspace = true
 flate2.workspace = true
 tar.workspace = true

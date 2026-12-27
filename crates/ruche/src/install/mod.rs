@@ -5,6 +5,7 @@ mod disk;
 pub mod host;
 pub mod remove;
 mod unit;
+pub mod update;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
