@@ -41,7 +41,7 @@ pub use cle::CleAction;
 pub use complete::install_bash;
 pub use complete::{Shell, complete_from_env};
 pub use debug::{DebugAction, DebugArgs, DebugCommand};
-pub use install::{InstallArgs, Taille, UninstallArgs};
+pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
 pub use rendu::Couleur;
@@ -86,6 +86,19 @@ pub enum Commande {
   sudo ruche install --taille 40G          agrandit l'espace de Ruche, sans l'arrêter
   sudo ruche install --disque /dev/vg0/ruche   données sur un volume LVM ou un disque vierge")]
     Install(InstallArgs),
+    /// Met Ruche à jour sur cette machine, depuis la dernière version publiée.
+    ///
+    /// Télécharge le programme, compare son empreinte, puis fait comme `ruche
+    /// install` : les données, les réglages et les conteneurs restent. Les
+    /// sites sont coupés quelques secondes.
+    ///
+    /// Les autres machines d'un cluster ne sont pas touchées : `ruche node
+    /// plan` dit dans quel ordre les mettre à jour.
+    #[command(after_help = "Exemples :
+  sudo ruche update                        passe à la dernière version
+  ruche update --verifier                  dit s'il y en a une plus récente
+  sudo ruche update 0.4.1                  passe à cette version")]
+    Update(UpdateArgs),
     /// Arrête Ruche et ses conteneurs, et le retire de cette machine.
     ///
     /// Les données (volumes, secrets, état) restent : `ruche install` les
@@ -455,6 +468,7 @@ impl Commande {
         matches!(
             self,
             Commande::Install(_)
+                | Commande::Update(_)
                 | Commande::Uninstall(_)
                 | Commande::Check { .. }
                 | Commande::Init { .. }
@@ -784,6 +798,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     };
     Some(match &cli.command {
         Commande::Install(_)
+        | Commande::Update(_)
         | Commande::Uninstall(_)
         | Commande::Check { .. }
         | Commande::Init { .. }

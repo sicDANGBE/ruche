@@ -96,7 +96,7 @@ fn main() -> ExitCode {
         Some("__reprise") => return ExitCode::SUCCESS,
         _ => {}
     }
-    let reserve = ruche_reprise::Reserve::recevoir();
+    let reserve = std::sync::Arc::new(ruche_reprise::Reserve::recevoir());
     ruche_cli::complete_from_env();
     let cli = ruche_cli::parse();
     if let Commande::Check {
@@ -122,6 +122,7 @@ fn main() -> ExitCode {
         }
         let r = match &cli.command {
             Commande::Install(a) => install::install(a, &cli.socket).await,
+            Commande::Update(a) => install::update::update(a).await,
             Commande::Uninstall(a) => install::remove::uninstall(a),
             Commande::Init { data } => daemon::init(data).await,
             Commande::Server {

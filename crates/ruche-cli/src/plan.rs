@@ -10,6 +10,9 @@ use serde_json::Value;
 use crate::debug::printable;
 use crate::mfa::call;
 
+/// Première version qui garde sa clé et ses ports pendant une relance.
+const GARDE: Version = (0, 4, 0);
+
 struct Machine {
     nom: String,
     version: Option<Version>,
@@ -116,7 +119,12 @@ fn plan(noeuds: &Value, cible: Version, matrice: &Matrice) -> Result<String, Str
         t += &format!("  {}. {nom:<large$}  {role}  {effet}\n", i + 1);
         let retrait = " ".repeat(large + 7);
         if !m.temoin {
-            t += &format!("{retrait}sites coupés environ 3 s, puis `ruche unlock`\n");
+            // Jusqu'à la 0.3, Ruche perdait sa clé et ses ports en s'arrêtant.
+            let effet = match m.version {
+                Some(v) if v >= GARDE => "les visiteurs attendent quelques secondes",
+                _ => "sites coupés environ 3 s, puis `ruche unlock`",
+            };
+            t += &format!("{retrait}{effet}\n");
         }
         let depart = m.version.map(|v| (v, matrice.chemin(v, cible)));
         match depart {
@@ -235,9 +243,9 @@ Mettre à jour vers la 0.4.1, une machine à la fois :
 
   1. ionos  témoin  aucun effet sur les services
   2. pc     second  ses services continuent
-            sites coupés environ 3 s, puis `ruche unlock`
+            les visiteurs attendent quelques secondes
   3. dsm01  maître  pc devient maître, puis dsm01 le redevient seul
-            sites coupés environ 3 s, puis `ruche unlock`
+            les visiteurs attendent quelques secondes
 
 Avant de passer à la suivante, `ruche node` doit montrer la précédente présente, avec sa copie.
 ";

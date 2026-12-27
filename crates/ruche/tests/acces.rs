@@ -590,6 +590,7 @@ fn the_key_stays_closed_without_its_passphrase() {
         &["init", "--data", data][..],
         &["check"],
         &["uninstall"],
+        &["update"],
         &["cle"],
     ] {
         refuse(&p.essai(c), "R1624");
