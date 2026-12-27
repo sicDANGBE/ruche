@@ -3,7 +3,10 @@
 - Date : 2026-12-27
 - Statut : **en attente de validation par romeo**. Rien n'est codé.
 - Décidé par romeo le 2026-12-27 : **maître élu par les trois machines** (et non maître fixe),
-  liaison par le **port 443**. Le document a été repris en conséquence.
+  liaison par le **port 443** s'il est efficace, sinon port réservé au cluster.
+- Précisé par romeo le même jour : le maître est **choisi** par lui ; les autres ne s'accordent
+  pour le remplacer que s'il est perdu, dans un **ordre** connu ; une machine qui ne joint plus
+  personne se met en **sauvegarde**.
 - Complète la spec du 2026-12-19 (§5, §6.3, §8, §10). Les écarts sont au §11.
 
 ## 1. Ce qu'on veut
@@ -12,7 +15,7 @@ Relier trois machines et les piloter comme un seul Ruche :
 
 | Machine | Où | Particularité |
 |---|---|---|
-| dsm01 | chez romeo, derrière la box | **maître préféré** ; ses sites sont joignables d'Internet (443) ; disque interne à surveiller ; remplacée bientôt par un nouveau serveur |
+| dsm01 | chez romeo, derrière la box | **maître choisi** ; ses sites sont joignables d'Internet (443) ; disque interne à surveiller ; remplacée bientôt par un nouveau serveur |
 | VPS IONOS | Internet | adresse publique, loué, plus exposé |
 | PC | chez romeo | peut être éteint (**supposé**, à confirmer par romeo) |
 
@@ -45,16 +48,17 @@ root@ionos$ sudo ruche join ruche1.8Kq…f3
 romeo@dsm01$ ruche node
 NOM     RÔLE     ÉTAT                    SERVICES  VERSION
 dsm01   maître   présent                 9         0.2.0
-pc      relève   absent depuis 3 h       1         0.2.0
+pc      second   absent depuis 3 h       1         0.2.0
 ionos   témoin   présent (24 ms)         2         0.2.0
-Majorité : 2 machines sur 3 présentes, modifications possibles.
+Maître choisi : dsm01. Ordre de reprise : pc, ionos (relais seulement).
+2 machines sur 3 se joignent : modifications possibles.
 ```
 
 ```toml
 kind = "service"
 name = "site"
 namespace = "perso/web"
-node = "ionos"        # nouveau ; sans lui : la machine préférée (dsm01)
+node = "ionos"        # nouveau ; sans lui : le maître choisi (dsm01)
 ```
 
 `ruche apply`, `status`, `logs`, `restart`, `stop` et `start` se lancent sur dsm01 ou sur le PC,
@@ -66,8 +70,8 @@ quel que soit le maître du moment, et marchent pour les services de toutes les 
 
 | | A. Maître fixe | B. Maître élu à trois (**choisi**) |
 |---|---|---|
-| Qui décide | dsm01, toujours | la machine élue par 2 sur 3, dsm01 de préférence |
-| dsm01 éteint | plus de modification avant une promotion à la main | une autre machine prend le relais en une dizaine de secondes (visé) |
+| Qui décide | dsm01, toujours | le maître choisi (dsm01) ; s'il est perdu, le suivant dans l'ordre, si 2 machines sur 3 s'accordent |
+| dsm01 éteint | plus de modification avant une promotion à la main | le PC prend le relais après 30 s environ |
 | Une seule machine joignable | dsm01 seul peut encore tout modifier | rien n'est modifiable tant qu'il n'y a pas 2 machines sur 3 |
 | Volumes | restent sur leur machine | restent sur leur machine : l'élection ne ramène pas une base |
 
@@ -76,19 +80,45 @@ serait vrai si une base pouvait redémarrer seule ailleurs. Ici un volume ne qui
 machine sans un ordre : une machine isolée peut donc garder ses bases en marche sans risque de
 doublon. **Sans majorité, seules les modifications sont bloquées, aucun service ne s'arrête.**
 
-### 3.2 Par où passent les échanges ? (décidé : A)
+### 3.2 Port 443 ou port réservé au cluster ? (443, mesuré)
 
-| | A. TLS mutuel sur le port 443 (**choisi**) | B. WireGuard (spec du 19 décembre, §10.1) |
+Règle de romeo : le 443 s'il est efficace, sinon un port réservé, le 443 restant aux sites.
+
+Essai du 2026-12-27 : un serveur TLS jetable, avec les bibliothèques et les 2 fils de Ruche,
+écoute sur un port partagé avec les sites et sur un port à part. Médiane, et pire cas entre
+parenthèses.
+
+| Situation | Partagé avec les sites | Port à part |
 |---|---|---|
-| À ouvrir | rien de plus que pour les sites | UDP 30003 au moins sur le VPS (Ruche et panneau IONOS) |
-| Machine derrière une box | elle appelle, l'autre répond par la même voie | pareil, avec un envoi régulier pour garder le passage |
-| Réseaux | chaque machine garde ses adresses `10.88.x.x` ; deux Ruche déjà installés n'ont rien à changer | il faut des plages différentes par machine, donc renuméroter |
-| Ce qui passe | seulement les connexions que Ruche a autorisées | tout paquet, à filtrer ensuite |
-| Débit | un peu plus de processeur pour les gros transferts | meilleur |
-| Dépendances | aucune nouvelle | `defguard_wireguard_rs` |
+| Copie entre machines, sans autre charge | 1 510 Mo/s | 1 586 Mo/s |
+| Rouvrir le lien, au repos | 3 ms (3) | 3 ms (4) |
+| Rouvrir le lien, 50 téléchargements à 3 Go/s au total | 28 ms (48) | 31 ms (46) |
+| Rouvrir le lien, 870 nouveaux visiteurs par seconde | 210 ms (1 330) | 59 ms (230) |
 
-Ruche termine déjà TLS lui-même sur 443 et trie par protocole annoncé (ALPN), comme pour
-Let's Encrypt : les machines utilisent `ruche-noeud/1` à côté de `http/1.1`.
+Limites : tout tourne sur une seule machine, sans Pingora ni vrai réseau. L'essai compare les
+deux ports, il ne prédit pas les temps réels.
+
+- **Débit** : pareil. La limite réelle est l'envoi de la box, commune à tous les ports.
+- **Sites très chargés** : un lien déjà ouvert le reste. Le rouvrir est plus lent sur le port
+  partagé, mais 1,3 s au pire est loin des 30 s qui font déclarer un maître perdu.
+- **Redémarrage** : le proxy et le cluster sont le même programme. Un port à part ne
+  protégerait de rien.
+- **Ports à ouvrir** : rien de plus avec le 443. Un port à part demande une règle dans le
+  panneau IONOS et une dans `ufw` sur dsm01, pour que le PC le joigne.
+- **Attaque par saturation du 443** : seul cas où un port à part aide vraiment, car le
+  pare-feu peut n'y admettre que les machines connues.
+
+**Retenu : 443**, avec trois précautions : les échanges du cluster ne traversent pas Pingora
+et ne comptent pas dans la limite de débit des visiteurs ; le contrôle a sa propre connexion,
+prioritaire, séparée des copies de données ; la mesure est refaite à l'étape 1 dans le vrai
+programme, sur trois VM. L'adresse d'une machine contient toujours son port : `ruche node
+port <nom> 30001` passe le cluster sur un port réservé, sans rien réinstaller, si la mesure ou
+l'usage le demande.
+
+WireGuard, prévu par la spec, est écarté : port UDP à ouvrir, réseaux à renuméroter,
+dépendance de plus. Ruche termine déjà TLS lui-même sur 443 et trie par protocole annoncé
+(ALPN), comme pour Let's Encrypt : les machines utilisent `ruche-noeud/1` à côté de
+`http/1.1`.
 
 ## 4. Fonctionnement
 
@@ -107,8 +137,17 @@ machine de confiance. Il évite qu'un VPS loué, donc plus exposé, puisse ouvri
 secrets ou commander les machines de la maison. `ruche node role <nom> confiance|temoin` le
 change.
 
-- **Maître préféré** : dsm01 (`ruche node prefer <nom>`). Revenu et à jour, il reprend le rôle
-  par un transfert, sans coupure.
+- **Le maître est choisi**, avec l'ordre de reprise : `ruche node ordre dsm01 pc ionos`. Le
+  premier est le maître et le reste tant qu'il est joignable. Changer l'ordre transfère le
+  rôle aussitôt, sans coupure.
+- **Il n'est remplacé que s'il est perdu** : les deux autres ne le joignent plus, ni l'une ni
+  l'autre, depuis 30 s, et s'accordent. Le deuxième de l'ordre prend la suite. Si une seule
+  des deux ne le joint plus, il reste maître. Un redémarrage de Ruche, plus court, ne
+  déclenche rien. Aucun service n'attend le maître pour tourner, donc 30 s ne coûtent rien.
+- **À son retour**, l'ancien maître se met à jour en copiant ce qu'il a manqué, sans rien
+  imposer, puis reprend le rôle après 5 minutes de présence continue, pour éviter les
+  allers-retours si sa liaison est instable. Une modification qu'il n'avait pu faire écrire
+  par personne avant de tomber n'avait pas été acceptée : elle est abandonnée.
 - **Aucun ordre forgé.** Raft suppose que ses membres sont honnêtes. Chaque modification est
   donc signée par la machine de confiance qui l'a acceptée, avec son numéro de suite ; chaque
   machine vérifie avant d'appliquer, instantanés compris. Un VPS compromis peut gêner les
@@ -120,8 +159,8 @@ change.
 - **Deux magasins par machine** : l'état du cluster, copié partout, et un petit état local
   (adresses, plages d'uid, jetons des volumes de cette machine). Le second ne demande pas de
   majorité : une machine isolée peut relancer ses propres services.
-- Délais d'élection portés de 0,3-0,6 s à 5-10 s entre machines : une box qui hésite ne doit
-  pas provoquer d'élection. Une machine seule garde ses réglages actuels.
+- Délai avant élection : 30 s pour le deuxième, 60 s pour le témoin, au lieu de 0,3 à 0,6 s.
+  Une machine seule garde ses réglages actuels.
 - **À deux machines**, la majorité est de 2 : la première panne bloquerait tout. La deuxième
   copie donc sans voter ; le vote à trois commence quand la troisième arrive.
 - Trois votants au plus dans cette livraison ; une machine de plus copie sans voter.
@@ -152,7 +191,7 @@ l'historique. Rien n'est changé sur la nouvelle machine avant que tout soit vé
 
 ### 4.4 Placement
 
-- `node` absent = machine préférée au moment du premier lancement, puis **retenu** : une
+- `node` absent = maître choisi au moment du premier lancement, puis **retenu** : une
   élection ne déplace aucun service.
 - Machine inconnue : refusé, avec la liste des noms connus.
 - Service sans volume : changer `node` le démarre à la nouvelle place, attend sa sonde,
@@ -163,15 +202,35 @@ l'historique. Rien n'est changé sur la nouvelle machine avant que tout soit vé
 - `node` n'entre pas dans l'empreinte de configuration : les services en marche ne sont pas
   remplacés à la mise à jour.
 
-### 4.5 Quand une machine manque
+### 4.5 Mode sauvegarde
+
+Une machine qui ne joint **aucune** autre passe en sauvegarde (après 30 s pour un maître, 45 s
+pour une autre). Avec trois votants, c'est exactement le cas où elle n'a plus la majorité.
+
+- Ses services, bases comprises, **continuent**, ses sites aussi, et Ruche les relance s'ils
+  tombent.
+- Elle garde ses données et sa copie de l'état, et **refuse toute modification** : `apply`,
+  `delete`, `secret`, `move`. `logs`, `status`, `restart`, `stop`, `start` et `unlock`
+  marchent encore pour ses propres services ; `stop` et `start` y restent locaux jusqu'au
+  retour.
+- `status` affiche « en sauvegarde depuis 12 min : ne joint ni pc ni ionos ».
+- Elle rappelle les autres sans arrêt. Dès qu'une répond, elle rattrape son retard et sort
+  seule de ce mode.
+
+Arrêter les bases n'apporterait rien : aucune autre machine ne peut les avoir reprises.
+
+« Sauvegarde » ne veut pas dire copie de secours des données : les volumes ne sont toujours
+que sur leur machine.
+
+### 4.6 Quand une machine manque
 
 | Ce qui arrive | Effet |
 |---|---|
 | PC éteint | dsm01 et le VPS font la majorité ; tout marche, sauf les services du PC |
 | dsm01 éteint, PC allumé | le PC devient maître ; les services de dsm01 attendent son retour |
-| dsm01 éteint, **PC éteint** | le VPS garde ses services ; aucune modification possible |
-| Box coupée, PC allumé | dsm01 et PC font la majorité ; le VPS garde ses services et rattrape au retour |
-| Box coupée, **PC éteint** | dsm01 et VPS gardent chacun leurs services, relances comprises ; aucune modification |
+| dsm01 éteint, **PC éteint** | le VPS est en sauvegarde |
+| Box coupée, PC allumé | dsm01 reste maître avec le PC ; le VPS est en sauvegarde et rattrape au retour |
+| Box coupée, **PC éteint** | dsm01 et le VPS sont tous deux en sauvegarde : leurs services tournent, rien n'est modifiable |
 | dsm01 redémarre | il demande 2 parts comme aujourd'hui (§5) ; les autres ne sont pas touchés |
 | Le VPS redémarre | il reçoit ses secrets d'une machine de confiance déverrouillée, sans intervention ; sinon ses services avec secret, volume ou certificat attendent |
 
@@ -230,7 +289,7 @@ des services. Le plus simple est de donner des namespaces différents à chaque 
 - **Nouveau serveur à la place de dsm01, sans attendre ce projet.** Tout, identité comprise,
   est dans `/var/lib/ruche` : arrêter Ruche, copier le disque, démarrer sur le nouveau
   serveur, `unlock`, renvoyer le 443 de la box vers lui. Il reprend le nom, la voix et la
-  préférence. Vu les erreurs du disque de dsm01, la copie est à vérifier (empreintes, `fsck`,
+  place dans l'ordre. Vu les erreurs du disque de dsm01, la copie est à vérifier (empreintes, `fsck`,
   contrôle des bases). L'ancienne machine ne doit **plus jamais** démarrer avec cette copie :
   elle voterait deux fois.
 - **Ou en passant par le cluster** : le nouveau serveur rejoint comme quatrième machine, reçoit
@@ -264,11 +323,13 @@ des services. Le plus simple est de donner des namespaces différents à chaque 
 
 | # | Question | État |
 |---|---|---|
-| 1 | Maître fixe ou élu | **élu à trois**, romeo, 2026-12-27 |
-| 2 | Liaison par 443 ou WireGuard | **443**, romeo, 2026-12-27 |
+| 1 | Qui est maître | **choisi par romeo**, remplacé dans l'ordre s'il est perdu, romeo, 2026-12-27 |
+| 2 | Port du cluster | **443**, romeo, 2026-12-27, confirmé par la mesure ; port réservé en réglage |
 | 3 | Rôle du VPS | proposé : **témoin**. Il vote, mais ne peut ni ouvrir les secrets ni donner d'ordres |
 | 4 | dsm01 et le PC se déverrouillent-ils l'un l'autre ? | proposé : **non**, 2 parts après chaque redémarrage. Oui serait plus confortable, mais un PC volé et rallumé recevrait la clé maître |
 | 5 | Volumes quand une machine tombe | proposé : **ils attendent son retour** |
+| 6 | Mode sauvegarde | proposé : **les services continuent**, les modifications sont refusées |
+| 7 | Retour du maître choisi | proposé : il **reprend le rôle seul** après 5 minutes |
 
 ## 10. Contraintes et contrôles
 
@@ -291,7 +352,7 @@ des services. Le plus simple est de donner des namespaces différents à chaque 
    seulement) sans gêner les visiteurs ni Let's Encrypt ;
 2. le pare-feu de Ruche ne sait pas encore filtrer par adresse de destination, nécessaire aux
    adresses locales du §8 ;
-3. dans openraft : préférence et transfert de maître, témoin qui cède la place, vote à délais
+3. dans openraft : ordre de reprise, transfert de maître, redémarrage du maître sans élection, témoin qui cède la place, vote à délais
    différents, retour d'une machine après `node sauver` ;
 4. la signature des modifications et des instantanés, sans changer les journaux déjà écrits.
 
@@ -313,8 +374,8 @@ tâche par tâche, sera écrit après validation de ce document.
 
 | Étape | Livre | Preuve |
 |---|---|---|
-| **1. Relier** | identité, lien 443, `node invite`, `join` (Ruche sans service), `node`, `node evict` | relier 3 VM ; jeton expiré, réutilisé ou modifié refusé ; clé inconnue refusée ; box coupée puis rétablie |
-| **2. Élire** | état copié et voté, modifications signées, maître préféré, témoin, `node sauver` | chaque panne du §4.5 ; ordre forgé par le témoin refusé ; témoin seul à jour qui cède la place ; aucune modification acceptée perdue |
+| **1. Relier** | identité, lien 443 (et port réservé), `node invite`, `join` (Ruche sans service), `node`, `node evict` | relier 3 VM ; jeton expiré, réutilisé ou modifié refusé ; clé inconnue refusée ; box coupée puis rétablie ; mesure du §3.2 refaite dans Ruche |
+| **2. Élire** | état copié et voté, modifications signées, maître choisi et ordre de reprise, mode sauvegarde, témoin, `node sauver` | chaque panne du §4.6 ; ordre forgé par le témoin refusé ; témoin seul à jour qui cède la place ; aucune modification acceptée perdue |
 | **3. Placer** | `node` sur un service, état local séparé, secrets et volumes en mémoire, certificats, commandes à distance | PostgreSQL sur le VPS : isolé, il continue et se relance ; redémarré, il repart seul ; aucun secret étranger en clair sur le VPS |
 | **4. Rattacher** | `join` d'un Ruche avec services | PostgreSQL et site en marche : même conteneur avant et après, données intactes, puis redémarrage ; chaque conflit refusé sans rien changer ; coupure en plein rattachement |
 | **5. Se parler** | services d'un namespace entre machines, `node` sur une porte | site sur le VPS avec base sur dsm01 dans les deux sens ; namespace étranger refusé |
