@@ -92,10 +92,7 @@ Un fichier qui contient un mot de passe est un `secret`, pas une `config`.
 Un projet à la fois, du plus simple au plus important.
 
 1. Sauvegardez les données et la valeur des secrets (voir plus bas).
-2. Écrivez les fichiers, en partant de `examples/maison`, dans des dossiers numérotés :
-   `1-namespaces`, `2-secrets`, `3-envols`, `4-services`, `5-portes`. Ruche les lit
-   dans l'ordre alphabétique : l'équipe avant ses projets (`10-maison.toml`,
-   `20-site.toml`), aussi pour les `envol`.
+2. Écrivez les fichiers dans un dossier, en partant de `examples/maison`.
 3. Trouvez l'empreinte de chaque image. L'étiquette seule est refusée :
 
    ```sh
@@ -103,18 +100,20 @@ Un projet à la fois, du plus simple au plus important.
    skopeo inspect --format '{{.Digest}}' docker://docker.io/library/postgres:16-alpine
    ```
 
-4. Vérifiez : `ruche apply -f mon-projet --dry-run`.
+4. Vérifiez l'écriture : `ruche apply -f mon-projet --dry-run`.
 5. Envoyez les namespaces, puis contrôlez les images :
 
    ```sh
-   ruche apply -f mon-projet/1-namespaces
+   ruche apply -f mon-projet/1-namespaces --ensemble mon-projet
    ruche image check docker.io/library/postgres@sha256:… -n maison/site
    ruche harden docker.io/library/postgres@sha256:… -t postgres -n maison/site
    ```
 
    `harden` ne sert que si `check` refuse. Il affiche la référence `local/…` à écrire
    dans le service.
-6. Envoyez le reste : `ruche apply -f mon-projet`, puis `ruche status`.
+6. Envoyez le tout, d'un coup : `ruche apply -f mon-projet --ensemble mon-projet`, puis
+   `ruche status`. Avec `--retirer`, c'est `kubectl apply --prune`, en tout ou rien :
+   [envoyer tout un dossier](guide-demarrage.md#envoyer-tout-un-dossier).
 7. Rechargez les données, puis testez le site avant de passer au suivant.
 
 Une application qui s'arrête sur « Read-only file system » écrit hors de ses
