@@ -13,7 +13,7 @@ use crate::registre::Registre;
 use crate::store::{Command, Store};
 
 /// Plus haut niveau que cette version sait lire.
-pub const NIVEAU: u32 = 1;
+pub const NIVEAU: u32 = 2;
 /// Plus bas niveau que cette version sait lire.
 pub const PLANCHER: u32 = 1;
 
@@ -172,6 +172,9 @@ mod tests {
                 hash: [7; 32],
             },
             objet(envol),
+            objet(
+                "kind = \"personne\"\nnamespace = \"plateforme\"\nnode = \"b\"\nuid = 1001\n",
+            ),
             r.fondation(),
         ];
         let Command::Put(o) = objet(envol) else {

@@ -16,7 +16,7 @@
 depuis = ["0.2"]
 
 [versions."0.4"]
-niveaux = "1..1"
+niveaux = "1..2"
 messages = "1..1"
 avec = ["0.3"]
 depuis = ["0.2", "0.3"]

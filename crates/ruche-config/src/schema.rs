@@ -330,6 +330,13 @@ pub(crate) const NAMESPACE_TRACE: &[Field] = &[
 
 pub(crate) const SERVICE: &[Field] = &[
     field(
+        "node",
+        Type::Name,
+        Optional,
+        "\"pc\"",
+        "machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md).",
+    ),
+    field(
         "ports",
         Type::PortList,
         Optional,
@@ -810,13 +817,22 @@ pub(crate) const POLICY_DEBUG: &[Field] = &[
     ),
 ];
 
-pub(crate) const PERSONNE: &[Field] = &[field(
-    "uid",
-    Type::Int,
-    Required,
-    "1001",
-    "numéro du compte Linux (`id -u alice`), unique, différent de 0",
-)];
+pub(crate) const PERSONNE: &[Field] = &[
+    field(
+        "uid",
+        Type::Int,
+        Required,
+        "1001",
+        "numéro du compte Linux (`id -u alice`), unique sur sa machine, différent de 0",
+    ),
+    field(
+        "node",
+        Type::Name,
+        Optional,
+        "\"pc\"",
+        "machine du cluster où est ce compte. Sans lui : celle qui a créé le cluster.",
+    ),
+];
 
 pub(crate) const DROIT: &[Field] = &[
     field(

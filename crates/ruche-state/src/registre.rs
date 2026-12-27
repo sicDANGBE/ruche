@@ -117,6 +117,15 @@ impl Registre {
         self.machines.iter().find(|m| m.id == id)
     }
 
+    /// Machine où se trouve ce qui en nomme une, ou n'en nomme pas ; `None` :
+    /// elle n'est plus dans le cluster.
+    pub fn place(&self, node: Option<&Name>) -> Option<u64> {
+        match node {
+            Some(n) => self.nommee(n.as_str()).map(|m| m.id),
+            None => Some(self.fondateur),
+        }
+    }
+
     /// Inscrit une machine et rend son numéro. Un témoin passe après toutes
     /// les machines de confiance dans l'ordre de reprise.
     pub fn ajouter(

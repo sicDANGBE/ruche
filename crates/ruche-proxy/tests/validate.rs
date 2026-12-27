@@ -73,6 +73,7 @@ fn service(namespace: &str, n: &str, port: u16) -> ServiceSpec {
         command: None,
         args: None,
         load: None,
+        node: None,
     }
 }
 

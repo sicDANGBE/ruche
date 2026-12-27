@@ -337,6 +337,9 @@ pub struct ServiceSpec {
     /// Commande qui reçoit les données de `ruche load` sur son entrée.
     #[serde(default)]
     pub load: Option<Vec<String>>,
+    /// Machine du cluster où il tourne ; `None` : celle qui a créé le cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Name>,
 }
 
 impl ServiceSpec {
@@ -536,6 +539,10 @@ pub struct PersonneSpec {
     pub namespace: NamespacePath,
     /// uid du compte (jamais root).
     pub uid: u32,
+    /// Machine du cluster où est ce compte ; `None` : celle qui a créé le
+    /// cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Name>,
 }
 
 /// Droit accordable.

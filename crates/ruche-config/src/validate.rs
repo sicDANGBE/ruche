@@ -835,6 +835,7 @@ fn service_obj(
         command,
         args,
         load,
+        node: node(cx, root),
     }))
 }
 
@@ -1295,7 +1296,13 @@ fn personne_obj(
         name: name?,
         namespace: namespace?,
         uid: u32::try_from(uid?).ok()?,
+        node: node(cx, root),
     }))
+}
+
+/// Machine choisie. Seul le cluster sait si elle existe.
+fn node(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Name> {
+    cx.parsed(root, "node", "node = \"pc\"", false)
 }
 
 fn droit_obj(

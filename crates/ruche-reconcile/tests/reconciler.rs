@@ -174,6 +174,7 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         command: None,
         args: None,
         load: None,
+        node: None,
     }
 }
 
