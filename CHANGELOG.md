@@ -69,6 +69,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `sudo ruche test reseau` ouvre de vraies connexions : entre deux conteneurs d'essai, vers
   chaque site par son nom, vers les registres et Let's Encrypt.
   [Guide](docs/guide-sante.md#essayer-le-réseau).
+- Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
+  5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
 
 ### Changé
 

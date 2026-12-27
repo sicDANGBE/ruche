@@ -85,6 +85,19 @@ suivez [Disque en panne](#disque-en-panne) à partir de l'étape 1.
   [Limiter la taille des volumes](guide-installation.md#limiter-la-taille-des-volumes).
 - `R1614` : le disque de Ruche n'est pas monté. N'initialisez surtout pas un nouveau Ruche à sa place.
 
+## Contrôles réguliers
+
+Ruche refait seul ces contrôles toutes les 5 minutes, et interroge SMART une fois par heure. Il écrit
+dans son journal ce qui change : un problème qui apparaît, ou qui n'est plus vu.
+
+```console
+$ sudo ruche logs --niveau avertissement
+```
+
+Un problème qui va et vient est dit trois fois par jour au plus. Les pannes des services et les refus
+de certificat y sont déjà, dites au moment où elles arrivent. Les compteurs d'erreurs de câble sont
+gardés dans `sante.json`, dans le dossier de données : `doctor` sait ainsi lesquelles sont nouvelles.
+
 ## Essayer le disque
 
 `sudo ruche test disque` écrit et relit 64 Mio, puis relit les images et le journal d'audit, en

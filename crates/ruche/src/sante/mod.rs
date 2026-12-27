@@ -10,6 +10,7 @@ mod essai_disque;
 mod essai_reseau;
 pub mod machine;
 mod reseau;
+pub mod ronde;
 mod systeme;
 
 use std::io::{IsTerminal, Write};
@@ -100,6 +101,9 @@ pub struct Bilan {
     pub constats: Vec<Constat>,
     pub bien: Vec<(Theme, String)>,
     pub non_vus: Vec<(Theme, String)>,
+    /// Erreurs de câble comptées par chaque disque, par numéro de série.
+    #[serde(skip)]
+    crc: std::collections::BTreeMap<String, disque::Crc>,
 }
 
 impl Bilan {
