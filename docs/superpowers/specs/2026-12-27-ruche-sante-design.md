@@ -1,7 +1,7 @@
 # Ruche : surveiller et diagnostiquer (conception)
 
 - Date : 2026-12-27
-- Statut : **à valider par romeo**, rien n'est codé
+- Statut : **validée par romeo le 2026-12-27**, alertes comprises. Plan : `docs/superpowers/plans/2026-12-27-ruche-sante.md`
 - Demande : « une commande de monitoring, une commande doctor en cas de soucis, une commande de
   test réseau, de santé disque, tout le nécessaire pour la santé du cluster »
 
@@ -232,10 +232,10 @@ tard si le besoin vient.
 
 ## 9. Construction
 
-- Un crate `ruche-sante` : une fonction par contrôle, qui rend un constat (code, gravité, titre,
+- Un module `sante` du binaire `ruche` : une fonction par contrôle, qui rend un constat (code, gravité, titre,
   détail, remède, conséquences) ou « non examiné, parce que ». La commande et le démon l'appellent
-  tous deux. Il reprend le type `Finding` de `ruche check` et les contrôles de `ruche install`
-  (pare-feu, ports, plage réseau), déplacés et non recopiés.
+  tous deux. Il se sert des contrôles de `ruche install` (pare-feu, plage réseau), sans les
+  recopier.
 - Codes `R16xx` et `W16xx`. Chacun a sa section dans un nouveau `docs/guide-sante.md`.
 - Accès à la machine derrière un trait, comme `HostProbe` : chaque panne est jouée en test avec les
   fichiers et messages d'une vraie. Sur une VM : disque en erreur (`dmsetup error`), disque hôte plein,
