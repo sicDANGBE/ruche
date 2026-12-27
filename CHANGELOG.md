@@ -26,6 +26,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
+  `ruche update --verifier` dit s'il y en a une. Cette version-ci s'installe encore avec la
+  commande d'installation ; les suivantes se prendront avec `ruche update`.
+  [Guide](docs/guide-installation.md#mettre-à-jour).
 - **Un vrai cluster** : chaque machine reliée tient une copie des réglages. Si le maître est perdu,
   la suivante prend la suite, puis le maître choisi reprend son rôle à son retour. Il faut trois
   machines pour cela. `ruche node ordre` choisit le maître, `ruche node role` change le rôle d'une
@@ -49,6 +53,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Changé
 
+- Le playbook Ansible n'est plus proposé pour installer ni mettre à jour Ruche. `relier.yml`
+  reste, pour relier des machines.
 - Un champ inconnu est aussi refusé quand il arrive par l'API ou d'une autre machine.
 - `ruche node` montre l'état de chaque copie, et pourquoi il en manque une.
 - Un namespace qui contient encore des services, des volumes ou d'autres objets ne se

@@ -49,23 +49,35 @@ finiraient dans un journal, sur le disque qu'elles protègent. Terminez par
 
 ## Mettre à jour
 
-La même commande qu'à l'installation. Elle garde les données et les réglages, et ne
-change que les options données.
+```sh
+sudo ruche update
+```
 
-1. Elle demande 2 parts **avant** de toucher à quoi que ce soit, et les vérifie.
-2. Elle remplace le binaire, redémarre Ruche et le déverrouille.
+| Commande | Effet |
+|---|---|
+| `sudo ruche update` | passe à la dernière version publiée |
+| `ruche update --verifier` | dit s'il y en a une plus récente, sans rien modifier |
+| `sudo ruche update 0.4.1` | passe à cette version |
 
-Les conteneurs continuent de tourner. Les sites ne répondent pas en HTTPS le temps du
-redémarrage. Si rien n'a changé, rien ne redémarre.
+1. Elle télécharge le programme et compare son empreinte SHA-256.
+2. Elle demande 2 parts de la clé **avant** de toucher à quoi que ce soit, et les vérifie.
+3. Elle remplace le binaire et la complétion, redémarre Ruche et le déverrouille.
 
+Les données, les réglages et les conteneurs restent. Les sites ne répondent pas en HTTPS le
+temps du redémarrage, environ 3 secondes. `ruche update` ne revient jamais à une version plus
+ancienne.
+
+- **Jusqu'à la 0.3.0, `ruche update` n'existe pas** : relancez la commande d'installation, elle
+  fait la même mise à jour. Elle marche toujours.
+- Plusieurs machines : lancez-la sur chacune, dans l'ordre donné par
+  [`ruche node plan`](guide-cluster.md#mettre-à-jour-une-machine-à-la-fois).
 - Si le disque de Ruche a disparu ou ne se lit plus, la commande s'arrête : elle ne
   repart jamais d'un disque vide à la place du vôtre.
-- Une version précise : `… | sudo RUCHE_VERSION=v0.1.0 sh`.
-- Depuis un script : envoyez 2 parts sur l'entrée de `ruche install`, une par ligne,
+- Depuis un script : envoyez 2 parts sur l'entrée de `ruche update`, une par ligne,
   ou ajoutez `--rester-verrouille` et lancez `ruche unlock` plus tard. Les sites sont
   alors coupés jusque-là.
-- Une installation faite par le [playbook Ansible](../deploy/ansible/README.md) ou à la
-  main se met à jour de la même façon.
+- Une installation faite par le playbook Ansible ou à la main se met à jour de la même façon.
+- Le téléchargement ne passe pas par un proxy HTTP.
 
 L'empreinte protège d'un téléchargement abîmé, pas d'un compte GitHub piraté : les
 versions ne sont pas encore signées.
