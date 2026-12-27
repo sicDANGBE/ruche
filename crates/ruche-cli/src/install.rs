@@ -1,4 +1,4 @@
-//! Options de `ruche install` et `ruche uninstall`.
+//! Options de `ruche install`, `ruche update` et `ruche uninstall`.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -59,6 +59,20 @@ pub struct InstallArgs {
     pub miroirs: Vec<String>,
     /// Met à jour sans demander les parts : Ruche redémarre verrouillé, et ses
     /// sites ne répondent plus en HTTPS jusqu'à `ruche unlock`.
+    #[arg(long)]
+    pub rester_verrouille: bool,
+}
+
+/// Options de `ruche update`.
+#[derive(Debug, clap::Args)]
+pub struct UpdateArgs {
+    /// Version voulue, comme 0.4.1 ; sinon, la dernière publiée.
+    pub version: Option<String>,
+    /// Dit si une version plus récente existe, sans rien modifier.
+    #[arg(long)]
+    pub verifier: bool,
+    /// Ne demande pas les parts : Ruche redémarre verrouillé, et ses sites ne
+    /// répondent plus en HTTPS jusqu'à `ruche unlock`.
     #[arg(long)]
     pub rester_verrouille: bool,
 }

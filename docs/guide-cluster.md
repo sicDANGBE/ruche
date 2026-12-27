@@ -63,7 +63,6 @@ Tout se fait sans question posée, sans secret, et se relance sans effet.
 machine maître dans `ruche_maitre`, et `ruche_temoin: true` sous le serveur loué, puis :
 
 ```sh
-ansible-playbook installer.yml     # si Ruche n'est pas encore installé
 ansible-playbook relier.yml
 ```
 
@@ -196,9 +195,9 @@ Mettre à jour vers la 0.4.1, une machine à la fois :
             sites coupés environ 3 s, puis `ruche unlock`
 ```
 
-Ruche ne lance rien : mettez chaque machine à jour dans cet ordre, comme dans le
-[guide d'installation](guide-installation.md#mettre-à-jour). Entre deux, `ruche node` montre
-l'avancement.
+Ruche ne lance rien sur les autres machines : lancez
+[`sudo ruche update`](guide-installation.md#mettre-à-jour) sur chacune, dans cet ordre. Entre deux,
+`ruche node` montre l'avancement.
 
 - **Quelles versions vont ensemble** : [`compatibilite.toml`](../compatibilite.toml), aussi inclus
   dans Ruche. Une version trop éloignée reste reliée, sans copie des réglages, et `ruche node` dit
