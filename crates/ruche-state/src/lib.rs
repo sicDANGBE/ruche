@@ -10,6 +10,7 @@ mod noeud;
 mod pairs;
 mod raft;
 mod registre;
+mod signe;
 mod store;
 
 pub use bus::{Bus, Event, NamespaceFilter, Subscription};
@@ -18,4 +19,5 @@ pub use noeud::{DiskStats, Forme, Options, StateError, StateNode, Vue};
 pub use pairs::Pairs;
 pub use raft::TypeConfig;
 pub use registre::Registre;
+pub use signe::Refus;
 pub use store::{Applied, Command, Snapshot, Store, Versioned, VolumeKey};

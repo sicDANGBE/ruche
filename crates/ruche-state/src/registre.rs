@@ -6,6 +6,7 @@ use ruche_core::Name;
 use ruche_lien::{Annuaire, ClePublique, Machine, Role};
 use serde::{Deserialize, Serialize};
 
+use crate::signe;
 use crate::store::{Command, Store};
 
 /// Blob qui porte le registre.
@@ -90,12 +91,20 @@ impl Registre {
         }
     }
 
+    /// Écriture qui range ce registre, puis n'admet que des ordres signés.
+    pub fn fondation(&self) -> Command {
+        let registre = serde_json::to_vec(self).unwrap_or_default();
+        Command::PutBlobs(vec![(BLOB.into(), registre), signe::activer(true)])
+    }
+
+    /// Vrai si `store` n'admet que des ordres signés.
+    pub fn signe(store: &Store) -> bool {
+        signe::actif(store)
+    }
+
     /// Écriture qui rend la machine seule.
     pub fn oubli() -> Command {
-        Command::PutBlob {
-            key: BLOB.into(),
-            value: Vec::new(),
-        }
+        Command::PutBlobs(vec![(BLOB.into(), Vec::new()), signe::activer(false)])
     }
 
     /// Machine de ce nom.

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use ruche_lien::{ClePublique, Machine, Role};
-use ruche_state::{Applied, Command, Forme, Options, Pairs, StateNode, Vue};
+use ruche_lien::{ClePublique, Identite, Machine, Role};
+use ruche_state::{Applied, Command, Forme, Options, Pairs, Registre, StateNode, Vue};
 use tempfile::TempDir;
 
 const ELECTION: Duration = Duration::from_millis(1500);
@@ -479,4 +479,85 @@ async fn message_in_another_name_is_refused() {
     );
     let e = n.recevoir(&machine(3, Role::Temoin), &corps).await;
     assert_eq!(e.unwrap_err(), "message au nom d'une autre machine");
+}
+
+impl Banc {
+    fn identite(&self, id: u64) -> Arc<Identite> {
+        Arc::new(Identite::ouvrir(self.dossiers[&id].path()).unwrap())
+    }
+
+    /// Trois machines qui n'admettent que des ordres signés ; 3 est témoin.
+    async fn signees() -> Self {
+        let b = Self::trois(ids([3])).await;
+        let cle = |id| b.identite(id).cle();
+        let mut r = Registre::nouveau("m1".parse().unwrap(), cle(1), vec![]);
+        r.ajouter("m2".parse().unwrap(), cle(2), Role::Confiance, vec![]);
+        r.ajouter("m3".parse().unwrap(), cle(3), Role::Temoin, vec![]);
+        for id in 1..=3 {
+            b.n(id).signer_avec(b.identite(id));
+        }
+        b.n(1).write(r.fondation()).await.unwrap();
+        b.ecrire(1, "signee", "v").await;
+        b.copie("signee", &[2, 3]).await;
+        b
+    }
+
+    /// Le témoin devient maître, 1 éteinte.
+    async fn temoin_maitre() -> Self {
+        let b = Self::signees().await;
+        b.reseau.isoler(2);
+        b.ecrire(1, "derniere", "v").await;
+        b.eteindre(1).await;
+        b.reseau.retablir();
+        tokio::time::sleep(ELECTION * 2).await;
+        b.n(3).se_presenter().await.unwrap();
+        b.copie("derniere", &[2]).await;
+        assert_eq!(b.vue(2).chef, Some(3));
+        b
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_writes_all_pass_even_at_once() {
+    let b = Banc::signees().await;
+    let n = b.n(1);
+    let ecrites = (0..30).map(|i| {
+        let n = n.clone();
+        tokio::spawn(async move { n.write(blob(&format!("k{i}"), "v")).await })
+    });
+    for e in ecrites.collect::<Vec<_>>() {
+        assert_eq!(e.await.unwrap().unwrap(), Applied::Blob);
+    }
+    drop(n);
+    b.eteindre(1).await;
+    b.jusqu_a("2 maître", |b| b.vue(2).chef == Some(2)).await;
+    b.n(2).signer_avec(b.identite(2));
+    b.ecrire(2, "k", "v").await;
+    assert!((0..30).all(|i| b.lit(2, &format!("k{i}")).is_some()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn witness_leader_gives_no_order() {
+    let b = Banc::temoin_maitre().await;
+    let e = b.n(3).write(blob("ordre", "x")).await;
+    assert_eq!(
+        e.unwrap_err().to_string(),
+        "ordre d'une machine qui n'a pas à en donner"
+    );
+    let n = b.n(3);
+    let change = tokio::time::timeout(
+        ELECTION,
+        async move { n.membres(&ids([3]), &ids([])).await },
+    );
+    assert!(change.await.is_err(), "personne ne doit l'accepter");
+    assert_eq!(b.vue(2).votants, ids([1, 2, 3]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_from_witness_refused() {
+    let b = Banc::temoin_maitre().await;
+    b.n(3).forget_past().await.unwrap();
+    b.n(2).copie_neuve(2, false).await.unwrap();
+    tokio::time::sleep(ELECTION * 2).await;
+    assert_eq!(b.lit(2, "avant"), None);
 }

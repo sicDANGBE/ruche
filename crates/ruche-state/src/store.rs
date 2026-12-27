@@ -5,6 +5,7 @@ use ruche_core::{Name, NamespacePath};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::{Bus, Event};
+use crate::signe::{self, Controle, Refus};
 
 /// Volume d'un service avec état, pour le jeton d'isolement.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -49,6 +50,17 @@ pub enum Command {
         /// Clés et octets, comme [`Command::PutBlob`].
         Vec<(String, Vec<u8>)>,
     ),
+    /// Ordre signé par une machine de confiance du cluster.
+    Signee {
+        /// Machine qui l'a accepté.
+        par: u64,
+        /// Numéro croissant, propre à cette machine.
+        suite: u64,
+        /// Commande, en postcard.
+        corps: Vec<u8>,
+        /// Signature Ed25519.
+        sig: Vec<u8>,
+    },
 }
 
 /// Préfixe des arrêts demandés : `arret/<namespace>/<service>`, valeur vide
@@ -102,6 +114,8 @@ pub enum Applied {
     AuditHead,
     /// Donnée opaque écrite.
     Blob,
+    /// Ordre ignoré par toutes les machines du cluster.
+    Refusee(Refus),
 }
 
 /// Valeur accompagnée de la révision qui l'a écrite.
@@ -196,8 +210,35 @@ impl Store {
     }
 
     /// Applique une commande validée et prévient les abonnés.
+    ///
+    /// Dans un cluster, seuls comptent les ordres signés. Même décision sur
+    /// toutes les machines : elle ne dépend que du contenu du magasin.
     pub fn apply(&mut self, cmd: Command) -> Applied {
+        let Command::Signee {
+            par,
+            suite,
+            corps,
+            sig,
+        } = cmd
+        else {
+            if signe::actif(self) {
+                return Applied::Refusee(Refus::NonSigne);
+            }
+            return self.appliquer(cmd);
+        };
+        let r = match signe::controler(self, par, suite, &corps, &sig) {
+            Ok(Controle::Neuf(cmd)) => self.appliquer(*cmd),
+            Ok(Controle::Deja(r)) => return r,
+            Err(r) => return Applied::Refusee(r),
+        };
+        let (cle, valeur) = signe::noter(par, suite, sig, r.clone());
+        self.data.blobs.insert(cle, valeur);
+        r
+    }
+
+    fn appliquer(&mut self, cmd: Command) -> Applied {
         match cmd {
+            Command::Signee { .. } => Applied::Refusee(Refus::Signature),
             Command::Put(o) => {
                 let o = *o;
                 let revision = self.bump();

@@ -13,10 +13,11 @@ use std::time::Duration;
 use openraft::alias::{EntryOf, LogIdOf, SnapshotOf, VoteOf};
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::{
-    BasicNode, ChangeMembers, Instant, Raft, RaftLogReader, ServerState, SnapshotPolicy,
+    BasicNode, ChangeMembers, EntryPayload, Instant, Raft, RaftLogReader, ServerState,
+    SnapshotPolicy,
 };
 use redb::{Database, ReadableDatabase, ReadableTableMetadata};
-use ruche_lien::{Machine, Role};
+use ruche_lien::{Identite, Machine, Role};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -26,6 +27,7 @@ use crate::raft::{
     Disk, LOG, LogStore, META, SmMeta, StateMachine, StoredSnapshot, TypeConfig, dec, discard, enc,
     io_err, rewritten,
 };
+use crate::signe::{self, Refus};
 use crate::store::{Applied, Command, Snapshot, Store};
 
 const FILE: &str = "raft.redb";
@@ -93,6 +95,9 @@ pub enum StateError {
     /// Erreur Raft.
     #[error("consensus : {0}")]
     Raft(String),
+    /// Ordre refusé par le cluster : rien n'a changé.
+    #[error("{0}")]
+    Refusee(Refus),
 }
 
 /// Statistiques disque (tests et supervision).
@@ -153,6 +158,11 @@ pub struct StateNode {
     bascule: tokio::sync::RwLock<()>,
     /// Le maître a perdu ce que cette copie a déjà appliqué.
     perimee: watch::Sender<bool>,
+    /// Clé qui signe les ordres de cette machine.
+    identite: RwLock<Option<Arc<Identite>>>,
+    /// Dernier numéro d'ordre donné. Tenu jusqu'à la réponse : un ordre arrivé
+    /// après le suivant serait refusé.
+    suite: tokio::sync::Mutex<u64>,
 }
 
 fn raft_err(e: impl fmt::Display) -> StateError {
@@ -340,6 +350,8 @@ impl StateNode {
             moteur: RwLock::new(None),
             bascule: tokio::sync::RwLock::default(),
             perimee: watch::Sender::new(false),
+            identite: RwLock::default(),
+            suite: tokio::sync::Mutex::default(),
         };
         noeud.ouvrir(node_id).await?;
         Ok(noeud)
@@ -425,6 +437,14 @@ impl StateNode {
             .pairs
             .write()
             .unwrap_or_else(PoisonError::into_inner) = pairs;
+    }
+
+    /// Donne la clé qui signe les ordres de cette machine dans un cluster.
+    pub fn signer_avec(&self, identite: Arc<Identite>) {
+        *self
+            .identite
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(identite);
     }
 
     async fn arreter(&self) -> Result<Arc<Disk>, StateError> {
@@ -582,40 +602,60 @@ impl StateNode {
         enc(&r).map_err(|e| e.to_string())
     }
 
-    /// Refuse un maître dont le journal contredit ce qui est déjà appliqué ici :
-    /// il a été rétabli d'une sauvegarde. Cette copie est alors à refaire.
+    /// Refuse ce qu'un témoin n'a pas à envoyer, et un maître dont le journal
+    /// contredit ce qui est déjà appliqué ici : il a été rétabli d'une
+    /// sauvegarde. Cette copie est alors à refaire.
     async fn confronter(&self, m: &Moteur, de: &Machine, appel: &Appel) -> Result<(), String> {
-        let (recus, entrees): (Vec<LogIdOf<TypeConfig>>, &[EntryOf<TypeConfig>]) = match appel {
-            Appel::Ajout(a) => (a.prev_log_id.into_iter().collect(), &a.entries),
-            Appel::Instantane { meta, .. } => (meta.last_log_id.into_iter().collect(), &[]),
+        let temoin = de.role == Role::Temoin;
+        let (dernier, entrees): (Option<LogIdOf<TypeConfig>>, &[EntryOf<TypeConfig>]) = match appel
+        {
+            Appel::Ajout(a) => (a.prev_log_id, &a.entries),
+            Appel::Instantane { .. } if temoin => {
+                return Err("un témoin ne remplace pas l'état d'une autre machine".into());
+            }
+            Appel::Instantane { meta, .. } => (meta.last_log_id, &[]),
             _ => return Ok(()),
         };
         let applique = {
             let meta = m.sm.meta.read().unwrap_or_else(PoisonError::into_inner);
             meta.last_applied.map_or(0, |l| l.index)
         };
-        let premier = recus.first().or(entrees.first().map(|e| &e.log_id));
-        let Some(debut) = premier.map(|l| l.index).filter(|i| *i <= applique) else {
+        let premiere = dernier.map(|l| l.index);
+        let Some(debut) = premiere.or(entrees.first().map(|e| e.log_id.index)) else {
             return Ok(());
         };
+        let fin = entrees.last().map_or(debut, |e| e.log_id.index);
         let mut log = LogStore {
             disk: m.sm.disk.clone(),
         };
         let connues = log
-            .try_get_log_entries(debut..=applique)
+            .try_get_log_entries(debut..=fin)
             .await
             .map_err(|e| e.to_string())?;
-        let connue = |l: &LogIdOf<TypeConfig>| connues.iter().find(|c| c.log_id.index == l.index);
-        let contredit = recus
-            .iter()
-            .any(|l| connue(l).is_some_and(|c| c.log_id != *l))
+        let connue = |l: u64| connues.iter().find(|c| c.log_id.index == l);
+        if temoin {
+            let signes = signe::actif(&self.read());
+            let interdite = |e: &&EntryOf<TypeConfig>| match &e.payload {
+                EntryPayload::Blank | EntryPayload::Normal(Command::Signee { .. }) => false,
+                EntryPayload::Normal(_) => signes,
+                EntryPayload::Membership(_) => true,
+            };
+            let nouvelle = |e: &&EntryOf<TypeConfig>| connue(e.log_id.index) != Some(e);
+            if entrees.iter().filter(interdite).any(|e| nouvelle(&e)) {
+                return Err("un témoin ne donne pas d'ordre et ne change pas les membres".into());
+            }
+        }
+        let contredit = dernier
+            .filter(|l| l.index <= applique)
+            .is_some_and(|l| connue(l.index).is_some_and(|c| c.log_id != l))
             || entrees
                 .iter()
-                .any(|e| connue(&e.log_id).is_some_and(|c| c != e));
+                .filter(|e| e.log_id.index <= applique)
+                .any(|e| connue(e.log_id.index).is_some_and(|c| c != e));
         if !contredit {
             return Ok(());
         }
-        if de.role == Role::Confiance {
+        if !temoin {
             self.perimee.send_replace(true);
         }
         Err("le journal du maître contredit cette copie".into())
@@ -695,6 +735,37 @@ impl StateNode {
     /// Écrit une commande : validée par Raft, écrite sur disque, puis appliquée.
     pub async fn write(&self, cmd: Command) -> Result<Applied, StateError> {
         let _en_place = self.bascule.read().await;
+        if !signe::actif(&self.read()) {
+            match self.proposer(cmd.clone()).await? {
+                // Le cluster vient de naître : à signer.
+                Applied::Refusee(Refus::NonSigne) => {}
+                r => return Ok(r),
+            }
+        }
+        let mut suite = self.suite.lock().await;
+        loop {
+            let signee = {
+                let identite = self
+                    .identite
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                    .ok_or_else(|| raft_err("clé de cette machine absente"))?;
+                let id = self.moteur()?.place.id;
+                let store = self.read();
+                *suite = signe::derniere_suite(&store, id).max(*suite) + 1;
+                signe::signer(&store, &identite, id, *suite, &cmd).map_err(raft_err)?
+            };
+            match self.proposer(signee).await? {
+                // Numéro pris par un ordre d'avant un redémarrage.
+                Applied::Refusee(Refus::Suite) => {}
+                Applied::Refusee(r) => return Err(StateError::Refusee(r)),
+                r => return Ok(r),
+            }
+        }
+    }
+
+    async fn proposer(&self, cmd: Command) -> Result<Applied, StateError> {
         let debut = tokio::time::Instant::now();
         loop {
             let m = self.moteur()?;
