@@ -199,6 +199,28 @@ fn rules_touched_by_another_program_come_back() {
     assert!(nft_cli(&["list", "ruleset"]).contains("table inet autre"));
 }
 
+/// Un programme qui change ses propres règles interrompt la lecture : elle est
+/// reprise, ce n'est pas une panne.
+#[test]
+#[ignore = "root + nf_tables : lancé dans la VM (RUCHE_IT=1)"]
+fn reading_survives_changes_made_by_others() {
+    let s = spec(&[]);
+    let mut guard = Guard::default();
+    guard.ensure(&s).unwrap();
+    let start = std::time::Instant::now();
+    std::thread::scope(|t| {
+        let other = t.spawn(|| {
+            while start.elapsed().as_millis() < 1500 {
+                nft_cli(&["add", "table", "inet", "voisin"]);
+                nft_cli(&["delete", "table", "inet", "voisin"]);
+            }
+        });
+        while !other.is_finished() {
+            assert_eq!(guard.ensure(&s).unwrap(), Check::Kept);
+        }
+    });
+}
+
 /// Relire à chaque passage ne doit rien coûter au repos.
 #[test]
 #[ignore = "root + nf_tables : lancé dans la VM (RUCHE_IT=1)"]

@@ -631,7 +631,7 @@ pub(crate) const PORTE: &[Field] = &[
     )
     .notes(&[
         "Le certificat vient de Let's Encrypt : le nom doit pointer vers le serveur et le port 443 être joignable d'Internet. Sans certificat, la `porte` ne répond pas.",
-        "Une `porte` `tls` reçoit un port entre 30010 et 30299, pris sur `ports_tcp`. **Défaut connu** : le pare-feu de Ruche garde ces ports fermés ; ce type n'est donc pas utilisable de l'extérieur aujourd'hui.",
+        "Une `porte` `tls` reçoit un port entre 30010 et 30299, pris sur `ports_tcp`. `ruche logs` dit lequel. Ruche l'ouvre dans son propre pare-feu et coupe aussitôt les adresses non admises ; ouvrez-le aussi dans celui de la machine (`ufw`…), de la box ou de l'hébergeur.",
     ]),
     section(
         "vers",
