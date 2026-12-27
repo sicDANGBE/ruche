@@ -30,7 +30,7 @@ async fn line() -> Option<String> {
 /// Lit 2 parts sans les afficher. L'écho reste coupé d'un bout à l'autre :
 /// coller les 2 lignes d'un coup marche aussi. Par un tube, `all` lit jusqu'à
 /// la fin. `None` si la saisie s'arrête avant.
-async fn read_shares(what: &str, all: bool) -> Option<Vec<String>> {
+pub async fn read_shares(what: &str, all: bool) -> Option<Vec<String>> {
     let terminal = std::io::stdin().is_terminal();
     let _echo = Echo::off();
     let mut shares = Vec::new();
@@ -51,8 +51,8 @@ async fn read_shares(what: &str, all: bool) -> Option<Vec<String>> {
     Some(shares)
 }
 
-/// Code et réponse JSON.
-async fn send(api: &ApiClient, path: &str, shares: &[String]) -> Result<(u16, Value), String> {
+/// Envoie des parts au démon : code et réponse JSON.
+pub async fn send(api: &ApiClient, path: &str, shares: &[String]) -> Result<(u16, Value), String> {
     let body = Some(shares.join("\n").into_bytes());
     let (status, b) = api
         .request("POST", path, body, &[])
@@ -118,7 +118,9 @@ pub(crate) async fn rekey(api: &ApiClient) -> ExitCode {
         Err(e) => return fail(e),
     };
     drop(current);
-    if !show(&new).await {
+    let parts = new["parts"].as_array().into_iter().flatten();
+    let parts: Vec<String> = parts.filter_map(|s| Some(s.as_str()?.to_owned())).collect();
+    if !show(REKEY_INTRO, &parts).await {
         give_up(UNCHANGED);
     }
     loop {
@@ -144,15 +146,18 @@ pub(crate) async fn rekey(api: &ApiClient) -> ExitCode {
     }
 }
 
-/// Montre les nouvelles parts ; faux si l'on renonce.
-async fn show(v: &Value) -> bool {
+const REKEY_INTRO: &str =
+    "Voici les 3 parts de la nouvelle clé maître. 2 suffisent pour déverrouiller Ruche.
+Rangez-les maintenant à 3 endroits différents : elles ne seront plus jamais
+affichées. Gardez les anciennes jusqu'à la fin de la commande.";
+
+/// Montre des parts, puis les efface de l'écran ; faux si l'on renonce.
+pub async fn show(intro: &str, parts: &[String]) -> bool {
     let screen = Screen::open();
-    println!("Voici les 3 parts de la nouvelle clé maître. 2 suffisent pour déverrouiller Ruche.");
-    println!("Rangez-les maintenant à 3 endroits différents : elles ne seront plus jamais");
-    println!("affichées. Gardez les anciennes jusqu'à la fin de la commande.");
+    println!("{intro}");
     println!();
-    for (i, s) in v["parts"].as_array().into_iter().flatten().enumerate() {
-        println!("  part {} : {}", i + 1, s.as_str().unwrap_or("?"));
+    for (i, s) in parts.iter().enumerate() {
+        println!("  part {} : {s}", i + 1);
     }
     println!();
     if !screen.0 {

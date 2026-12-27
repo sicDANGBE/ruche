@@ -37,9 +37,22 @@ fn harden(data: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `ruche init` : crée l'état, la clé maître et la clé du namespace plateforme.
-pub async fn init(data: &Path) -> Result<(), String> {
-    if data.join(CHECK_FILE).exists() {
+/// Vrai si `data` porte un cluster.
+pub fn initialised(data: &Path) -> bool {
+    data.join(CHECK_FILE).exists()
+}
+
+/// Oublie un cluster neuf dont personne n'a gardé les parts.
+pub fn forget_new(data: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(data.join(CHECK_FILE))?;
+    std::fs::remove_file(data.join("audit.log"))?;
+    std::fs::remove_dir_all(data.join("state"))
+}
+
+/// Crée l'état, la clé maître et la clé du namespace plateforme ; rend les
+/// 3 parts.
+pub async fn create(data: &Path) -> Result<Vec<String>, String> {
+    if initialised(data) {
         return Err(format!(
             "{} est déjà initialisé : rien n'a été modifié",
             data.display()
@@ -71,6 +84,12 @@ pub async fn init(data: &Path) -> Result<(), String> {
         s.shutdown().await;
     }
     harden(data)?;
+    Ok(shares.iter().map(|s| s.to_text()).collect())
+}
+
+/// `ruche init`
+pub async fn init(data: &Path) -> Result<(), String> {
+    let shares = create(data).await?;
     println!("✓ Ruche initialisé dans {}", data.display());
     println!();
     println!("Voici les 3 parts de la clé maître. 2 suffisent pour déverrouiller Ruche.");
@@ -78,7 +97,7 @@ pub async fn init(data: &Path) -> Result<(), String> {
     println!("seront plus jamais affichées, et Ruche ne les écrit nulle part.");
     println!();
     for (i, s) in shares.iter().enumerate() {
-        println!("  part {} : {}", i + 1, s.to_text());
+        println!("  part {} : {}", i + 1, s);
     }
     println!();
     println!("Ensuite : `ruche server`, puis `ruche unlock` avec 2 parts.");

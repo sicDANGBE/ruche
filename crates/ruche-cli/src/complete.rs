@@ -113,6 +113,11 @@ pub(crate) fn script(shell: Shell, install: bool) -> ExitCode {
     }
 }
 
+/// Installe l'autocomplétion de bash pour tous les comptes.
+pub fn install_bash() -> std::io::Result<()> {
+    put(place(Shell::Bash), BASH)
+}
+
 /// Ce qui charge `/etc/bash_completion.d` à l'ouverture d'un terminal.
 const BASH_COMPLETION: &str = "/usr/share/bash-completion/bash_completion";
 

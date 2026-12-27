@@ -5,6 +5,7 @@ mod aide;
 mod complete;
 mod debug;
 mod image;
+mod install;
 mod journal;
 mod load;
 mod logs;
@@ -26,8 +27,12 @@ use ruche_journal::Level;
 use serde_json::Value;
 
 pub use aide::parse;
+pub use complete::install_bash;
 pub use complete::{Shell, complete_from_env};
 pub use debug::{DebugAction, DebugArgs, DebugCommand};
+pub use install::{InstallArgs, Taille, UninstallArgs};
+pub use master::{read_shares, send as send_shares, show as show_shares};
+pub use mfa::refused;
 
 /// Socket de l'API locale par défaut.
 pub const DEFAULT_SOCKET: &str = "/run/ruche/api.sock";
@@ -47,6 +52,26 @@ pub struct Cli {
 /// Commandes.
 #[derive(Debug, Subcommand)]
 pub enum Commande {
+    /// Installe Ruche sur cette machine et le démarre, ou le met à jour.
+    ///
+    /// Contrôle la machine, réserve un espace disque, crée les unités systemd,
+    /// affiche les 3 parts de la clé maître, puis démarre Ruche déverrouillé.
+    /// Rien n'est modifié si un contrôle échoue.
+    ///
+    /// Sur une machine où Ruche tourne déjà, remplace le binaire et garde les
+    /// données et les réglages ; seules les options données changent. Les 2
+    /// parts sont demandées avant la coupure, et les conteneurs continuent.
+    #[command(after_help = "Exemples :
+  sudo ./ruche install                     installe, ou met à jour
+  sudo ./ruche install --verifier          contrôle seul, ne modifie rien
+  sudo ruche install --taille 40G          agrandit l'espace de Ruche, sans l'arrêter
+  sudo ruche install --disque /dev/vg0/ruche   données sur un volume LVM ou un disque vierge")]
+    Install(InstallArgs),
+    /// Arrête Ruche et ses conteneurs, et le retire de cette machine.
+    ///
+    /// Les données (volumes, secrets, état) restent : `ruche install` les
+    /// reprend. `--effacer-donnees` les supprime, sans retour.
+    Uninstall(UninstallArgs),
     /// Vérifie que cette machine convient à Ruche (noyau, cgroups v2, user namespaces, disque chiffré).
     Check {
         /// Dossier de données à vérifier.
@@ -490,13 +515,15 @@ fn not_yet(what: &str) -> ExitCode {
 }
 
 /// Exécute une commande qui ne demande pas le démon local en processus.
-/// Renvoie `None` pour `check`, `init` et `server`, gérées par le binaire.
+/// Renvoie `None` pour les commandes gérées par le binaire lui-même.
 pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     let api = ApiClient::new(&cli.socket);
     Some(match &cli.command {
-        Commande::Check { .. } | Commande::Init { .. } | Commande::Server { .. } => {
-            return None;
-        }
+        Commande::Install(_)
+        | Commande::Uninstall(_)
+        | Commande::Check { .. }
+        | Commande::Init { .. }
+        | Commande::Server { .. } => return None,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
         Commande::Join { .. } => not_yet("`ruche join`"),

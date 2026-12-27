@@ -1,5 +1,11 @@
 # Installer Ruche avec Ansible
 
+**Facultatif.** `ruche install` fait la même chose sans Ansible, en une commande
+sur le serveur : [guide d'installation](../../docs/guide-installation.md). Ce
+playbook sert à gérer plusieurs serveurs depuis un poste. On peut passer de l'un à
+l'autre : `ruche install` reprend les données et les réglages du playbook ; le
+playbook reprend les données, et remet les réglages de l'inventaire.
+
 Le playbook installe Ruche sur un ou plusieurs serveurs. Il ne modifie ni le
 pare-feu, ni la partition racine, ni un Kubernetes en place, et s'arrête avant
 toute modification s'il trouve un conflit.
@@ -42,7 +48,7 @@ ruche status
 ```
 
 Suivez ensuite le [guide de démarrage](../../docs/guide-demarrage.md) à partir de
-l'étape 6.
+l'étape 4.
 
 | Sur le serveur | |
 |---|---|
