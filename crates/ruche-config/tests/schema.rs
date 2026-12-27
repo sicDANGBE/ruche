@@ -66,7 +66,7 @@ arret = true
             ),
             probe(
                 "exec = [\"/h\"]",
-                "[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\n",
+                "[volumes]\nx = { path = \"/g\" }\n[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\n",
             ),
         ],
         Kind::Porte => [

@@ -694,6 +694,34 @@ fn backup_needs_at_least_one_disk() {
     assert_eq!(codes(&d), ["R0111"]);
 }
 
+#[test]
+fn backup_that_copies_nothing_is_refused() {
+    let ephemere = a_donnees("", "ephemere = true\n[sauvegarde]\nvers = [\"coffre\"]\n");
+    refuse(&ephemere, "R1702", "ne copie rien");
+    let sans_volume = service(&format!("{PROBE}\n[sauvegarde]\nvers = [\"coffre\"]\n"));
+    refuse(&sans_volume, "R1702", "ne copie rien");
+    let arret = format!("{sans_volume}dossiers = []\narret = true\n");
+    refuse(&arret, "R1702", "ne copie rien");
+    // La sortie d'une commande se passe de volume.
+    for src in [&ephemere, &sans_volume] {
+        assert!(
+            load_str(&format!("{src}export = [\"/e\"]\n")).is_ok(),
+            "{src}"
+        );
+    }
+}
+
+/// Une seule faute, un seul message : le volume existe, il lui manque `path`.
+#[test]
+fn volume_without_a_path_is_still_a_volume() {
+    for reste in ["", "dossiers = [\"data/x\"]\n", "exclure = [\"data/x\"]\n"] {
+        let src = a_donnees("", &format!("[sauvegarde]\nvers = [\"coffre\"]\n{reste}"))
+            .replace("path = \"/data\"\n", "");
+        let d = load_str(&src).unwrap_err();
+        assert_eq!(codes(&d), ["R0106"], "{src}\n{d:#?}");
+    }
+}
+
 const EXPORT: &str = "vers = [\"coffre\"]\nexport = [\"pg_dumpall\"]\n";
 
 #[test]
@@ -779,13 +807,16 @@ fn disk_inside_ruche_data_is_refused() {
         "/var/./lib/ruche/copies",
         "/mnt/../var/lib/ruche/copies",
         "mnt/disque2",
-        "/",
         "",
     ] {
         refuse(&vers(faux), "R1705", "dossier");
     }
+    // Un parent les contient.
+    for faux in ["/var/lib", "/var/lib/", "/var", "/"] {
+        refuse(&vers(faux), "R1705", "contient les données de Ruche");
+    }
     // Même début de nom : ce n'est pas dedans.
-    for bon in ["/var/lib/ruche-copies", "/mnt/ruche/"] {
+    for bon in ["/var/lib/ruche-copies", "/var/lib/autre", "/mnt/ruche/"] {
         assert!(load_str(&vers(bon)).is_ok(), "{bon}");
     }
 }

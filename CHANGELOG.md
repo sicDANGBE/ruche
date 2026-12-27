@@ -46,8 +46,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   par `ruche harden` restent toujours.
 - Nouvel objet `disque` : un endroit où ranger des copies. Un service dit ce qu'il faut copier
   dans `[sauvegarde]`, s'il a des données à garder avec `type`, et quels volumes peuvent se
-  perdre avec `ephemere = true`. Vos fichiers actuels restent valables. **Aucune copie n'est
-  encore faite.** [Référence](docs/reference-objets.md#disque).
+  perdre avec `ephemere = true`. Seul un administrateur de la plateforme change `[sauvegarde]`.
+  Vos fichiers actuels restent valables. **Aucune copie n'est encore faite.** [Référence](docs/reference-objets.md#disque).
 - `ruche apply` prévient (`W0244`) quand les services se voient promettre plus de mémoire
   que la machine n'en a. L'envoi passe quand même.
 

@@ -770,8 +770,11 @@ fn service_obj(
     let (tmpfs, tmpfs_sizes) = tmpfs(cx, root, resources.as_ref().map(|r| r.memory));
 
     let mut volumes = BTreeMap::new();
+    // Tous les volumes écrits, même ceux refusés plus bas.
+    let mut ecrits = Volumes::new();
     if let Some(s) = cx.section(r, "volumes") {
         for (k, item) in s.t.iter() {
+            ecrits.insert(k.to_owned(), false);
             let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
             let Some(t) = item.as_table_like() else {
                 cx.err(
@@ -823,6 +826,7 @@ fn service_obj(
                     .help = Some("ajoutez l'unité, par exemple `size = \"5Gi\"`".into());
             }
             let ephemere = cx.opt_bool(&sub, "ephemere").unwrap_or(false);
+            ecrits.insert(k.to_owned(), ephemere);
             if let (Some(n), Some(path)) = (vname, path) {
                 let v = VolumeSpec {
                     path,
@@ -834,10 +838,10 @@ fn service_obj(
         }
     }
 
-    let genre = genre(cx, root, &volumes);
+    let genre = genre(cx, root, &ecrits);
     let sauvegarde = cx
         .section(r, "sauvegarde")
-        .and_then(|s| sauvegarde(cx, &s, &volumes));
+        .and_then(|s| sauvegarde(cx, &s, &ecrits));
 
     Some(Object::Service(ServiceSpec {
         name: name?,
@@ -869,9 +873,17 @@ fn volume_keys() -> Vec<&'static str> {
     lus.chain(["disque"]).collect()
 }
 
+/// Volumes écrits dans le fichier ; vrai pour un volume éphémère.
+type Volumes = BTreeMap<String, bool>;
+
+fn gardes(volumes: &Volumes) -> impl Iterator<Item = &str> {
+    let gardes = volumes.iter().filter(|(_, ephemere)| !**ephemere);
+    gardes.map(|(nom, _)| nom.as_str())
+}
+
 /// `type = "stateless"` ou `"stateful"`. Écrit, il doit dire vrai : un volume
 /// oublié là perdrait ses données.
-fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &BTreeMap<Name, VolumeSpec>) -> Option<Genre> {
+fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &Volumes) -> Option<Genre> {
     let ecrit = cx.opt_str(root, "type")?;
     let span = Cx::item_span(root, "type");
     match ecrit.as_str() {
@@ -883,7 +895,7 @@ fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &BTreeMap<Name, VolumeSpec>) 
             return None;
         }
     }
-    if let Some((nom, _)) = volumes.iter().find(|(_, v)| !v.ephemere) {
+    if let Some(nom) = gardes(volumes).next() {
         cx.err(
             "R1701",
             format!("un service `stateless` ne garde rien, or le volume `{nom}` est à garder"),
@@ -903,17 +915,27 @@ fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &BTreeMap<Name, VolumeSpec>) 
     Some(Genre::Stateless)
 }
 
-fn sauvegarde(
-    cx: &mut Cx<'_>,
-    s: &Sec<'_>,
-    volumes: &BTreeMap<Name, VolumeSpec>,
-) -> Option<SauvegardeSpec> {
+fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<SauvegardeSpec> {
     cx.unknown_keys(s, schema::SERVICE_SAUVEGARDE);
     let vers = disques(cx, s);
     let export = cx.program(s, "export");
     let exclure = dossiers(cx, s, "exclure", volumes);
     let dossiers = dossiers(cx, s, "dossiers", volumes);
     let arret = cx.opt_bool(s, "arret").unwrap_or(false);
+    // Un `stateless` ou un dossier nommé ont déjà leur propre message.
+    let muette =
+        dossiers.is_empty() && exclure.is_empty() && !cx.errors.iter().any(|e| e.code == "R1701");
+    if muette && !s.t.contains_key("export") && gardes(volumes).next().is_none() {
+        cx.err(
+            "R1702",
+            "[sauvegarde] ne copie rien : ce service n'a aucun volume à garder",
+            s.span.clone(),
+        )
+        .help = Some(
+            "retirez `ephemere = true` du volume à copier, ajoutez un volume, ou écrivez `export`"
+                .into(),
+        );
+    }
     if s.t.contains_key("export") {
         let en_trop = [
             ("dossiers", s.t.contains_key("dossiers")),
@@ -971,23 +993,12 @@ fn disques(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Vec<Name>> {
 }
 
 /// Liste de `volume/chemin`, chacun dans un volume gardé.
-fn dossiers(
-    cx: &mut Cx<'_>,
-    s: &Sec<'_>,
-    cle: &str,
-    volumes: &BTreeMap<Name, VolumeSpec>,
-) -> Vec<String> {
+fn dossiers(cx: &mut Cx<'_>, s: &Sec<'_>, cle: &str, volumes: &Volumes) -> Vec<String> {
     let liste = cx.str_list(s, cle).unwrap_or_default();
-    let gardes: Vec<&str> = volumes
-        .iter()
-        .filter(|(_, v)| !v.ephemere)
-        .map(|(n, _)| n.as_str())
-        .collect();
+    let gardes: Vec<&str> = gardes(volumes).collect();
     for d in &liste {
         let volume = d.split('/').next().unwrap_or_default();
-        let ephemere = volumes
-            .iter()
-            .any(|(n, v)| v.ephemere && n.as_str() == volume);
+        let ephemere = volumes.get(volume) == Some(&true);
         let msg = if ephemere {
             format!("`{d}` dans `{cle}` : le volume `{volume}` est éphémère, donc jamais copié")
         } else if !gardes.contains(&volume) {
@@ -1609,13 +1620,15 @@ fn disque_obj(
 /// Chemin absolu, sans `/` final, hors des données de Ruche.
 fn dossier_de_disque(cx: &mut Cx<'_>, root: &Sec<'_>, ecrit: &str) -> Option<String> {
     let d = ecrit.strip_suffix('/').unwrap_or(ecrit);
-    let droit = d
-        .strip_prefix('/')
-        .is_some_and(|r| r.split('/').all(vrai_nom) && !r.contains('\0'));
+    let droit = ecrit == "/"
+        || d.strip_prefix('/')
+            .is_some_and(|r| r.split('/').all(vrai_nom) && !r.contains('\0'));
     let msg = if !droit {
         format!("dossier `{ecrit}` impossible : un chemin absolu est attendu, sans `..` ni `//`")
     } else if Path::new(d).starts_with(DONNEES) {
         format!("le dossier `{ecrit}` est dans les données de Ruche ({DONNEES})")
+    } else if ecrit == "/" || Path::new(DONNEES).starts_with(d) {
+        format!("le dossier `{ecrit}` contient les données de Ruche ({DONNEES})")
     } else {
         return Some(d.to_owned());
     };

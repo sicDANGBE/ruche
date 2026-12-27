@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 
 use ruche_config::{
     Diagnostic, DisqueSpec, DroitSpec, EnvolSpec, Kind, Lieu, Listen, NamespaceSpec, Object,
@@ -130,7 +131,11 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
         Object::Secret(s) => return used_secret(store, s),
         Object::Personne(p) => return same_uid(store, p),
         Object::Droit(d) => return unknown_person(store, d),
-        Object::Disque(d) => return other_default(store, d),
+        Object::Disque(d) => {
+            let mut out = other_default(store, d);
+            out.extend(shared_folder(store, d));
+            return out;
+        }
         Object::Policy(_) => Ok(()),
     };
     r.err().unwrap_or_default().into_iter().map(diag).collect()
@@ -218,6 +223,34 @@ fn other_default(store: &Store, d: &DisqueSpec) -> Vec<Diagnostic> {
         other.name
     ));
     vec![diag]
+}
+
+/// Deux disques d'une machine ont chacun leur dossier, l'un hors de l'autre.
+fn shared_folder(store: &Store, d: &DisqueSpec) -> Vec<Diagnostic> {
+    let Lieu::Vm { machine, dossier } = &d.lieu;
+    let meets = |o: &&DisqueSpec| {
+        let Lieu::Vm {
+            machine: m,
+            dossier: other,
+        } = &o.lieu;
+        let (a, b) = (Path::new(dossier), Path::new(other));
+        o.name != d.name && m == machine && (a.starts_with(b) || b.starts_with(a))
+    };
+    let clashes = disks(store).filter(meets);
+    clashes
+        .map(|o| {
+            let Lieu::Vm { dossier: other, .. } = &o.lieu;
+            let mut diag = Diagnostic::error(
+                "R1710",
+                format!(
+                    "le dossier `{dossier}` rencontre celui du disque `{}` (`{other}`) sur `{machine}`",
+                    o.name
+                ),
+            );
+            diag.help = Some("donnez à chaque disque son propre dossier, l'un hors de l'autre".into());
+            diag
+        })
+        .collect()
 }
 
 fn debug_only(message: String) -> Vec<Diagnostic> {
@@ -496,7 +529,10 @@ mod tests {
 
     #[test]
     fn unknown_disk_is_refused() {
-        let f = format!("{}[sauvegarde]\nvers = [\"coffre\", \"pc\"]\n", web());
+        let f = format!(
+            "{}[volumes.data]\npath = \"/data\"\n[sauvegarde]\nvers = [\"coffre\", \"pc\"]\n",
+            web()
+        );
         let s = store(&[NS, SITE, &disque("coffre", "dsm01", false)]);
         let d = check(&s, &obj(&f));
         assert_eq!(codes(&d), ["R1706"]);
@@ -523,6 +559,28 @@ mod tests {
             disque("coffre", "dsm01", true),
             disque("autre", "dsm01", false),
             disque("pc", "pc", true),
+        ] {
+            assert!(check(&s, &obj(&permis)).is_empty(), "{permis}");
+        }
+    }
+
+    /// Deux dépôts mêlés, ou l'un copié dans l'autre.
+    #[test]
+    fn two_disks_never_share_a_folder() {
+        let a = |name: &str, machine: &str, dossier: &str| {
+            let f = disque(name, machine, false);
+            f.replace(&format!("/mnt/{name}"), dossier)
+        };
+        let s = store(&[&a("coffre", "dsm01", "/mnt/copies")]);
+        for refuse in ["/mnt/copies", "/mnt/copies/", "/mnt/copies/b", "/mnt"] {
+            let d = check(&s, &obj(&a("autre", "dsm01", refuse)));
+            assert_eq!(codes(&d), ["R1710"], "{refuse}");
+            assert!(d[0].message.contains("`coffre`") && d[0].help.is_some());
+        }
+        for permis in [
+            a("autre", "dsm01", "/mnt/copies2"),
+            a("autre", "pc", "/mnt/copies"),
+            a("coffre", "dsm01", "/mnt/copies/b"),
         ] {
             assert!(check(&s, &obj(&permis)).is_empty(), "{permis}");
         }

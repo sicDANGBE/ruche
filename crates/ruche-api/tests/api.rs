@@ -533,6 +533,85 @@ async fn disk_is_not_deleted_while_a_service_uses_it() {
     assert_eq!(delete("disque/plateforme/coffre").await.0, 200);
 }
 
+fn sauvegarde_toml(vers: &str) -> String {
+    format!(
+        "{}\n[sauvegarde]\nvers = [\"{vers}\"]\nexport = [\"/bin/export\"]\n",
+        service_toml("a/x", "web")
+    )
+}
+
+/// Choisir ce qui est copié, et où, revient à l'administrateur de la plateforme.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_platform_admin_changes_the_backup_section() {
+    let env = start(admin(), false).await;
+    let root = ApiClient::new(&env.socket);
+    let chef = Identity {
+        name: "chef".into(),
+        roles: vec![RoleBinding {
+            role: Role::ProjectAdmin,
+            scope: "a".parse().unwrap(),
+        }],
+        ..Identity::default()
+    };
+    let sans = service_toml("a/x", "web");
+    let (coffre, pc) = (sauvegarde_toml("coffre"), sauvegarde_toml("pc"));
+    for id in [member("a/x"), chef] {
+        let nom = id.name.clone();
+        let c = ApiClient::new(&env.as_identity(id).await);
+        let refuse = async |src: &str, cas: &str| {
+            let (s, v) = apply(&c, "web.toml", src).await;
+            assert_eq!((s, v["code"].as_str()), (403, Some("R1709")), "{nom} {cas}");
+            assert!(v["aide"].is_string(), "{v}");
+        };
+        // Service neuf, puis service sans section.
+        refuse(&coffre, "neuf").await;
+        assert_eq!(apply(&c, "web.toml", &sans).await.0, 200);
+        assert_eq!(apply(&c, "web.toml", &sans).await.0, 200);
+        refuse(&coffre, "ajout").await;
+        assert_eq!(apply(&root, "web.toml", &coffre).await.0, 200);
+        refuse(&pc, "changement").await;
+        refuse(&sans, "retrait").await;
+        // Le reste du service lui appartient toujours.
+        let ailleurs = coffre.replace("64Mi", "128Mi");
+        assert_eq!(apply(&c, "web.toml", &ailleurs).await.0, 200);
+        let (_, v) = get(&root, "/v1/audit?action=apply").await;
+        let refus = v["entrees"].as_array().unwrap().iter();
+        let refus = refus.filter(|e| {
+            e["target"] == "service/a/x/web" && e["outcome"] == "refus" && e["actor"] == *nom
+        });
+        assert_eq!(refus.count(), 4, "{v}");
+        // Supprimer le service entier reste permis.
+        let r = c.request("DELETE", "/v1/objects/service/a/x/web", None, &[]);
+        assert_eq!(r.await.unwrap().0, 200);
+    }
+}
+
+/// La section renvoyée par le membre était la bonne quand il l'a envoyée.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_apply_does_not_undo_a_backup_change() {
+    let env = start(admin(), false).await;
+    let root = ApiClient::new(&env.socket);
+    let c = ApiClient::new(&env.as_identity(member("a/x")).await);
+    let sans = service_toml("a/x", "web");
+    assert_eq!(apply(&root, "web.toml", &sans).await.0, 200);
+    let gate = env.images.gate.clone().lock_owned().await;
+    env.images.submitted.lock().unwrap().clear();
+    let late = async { apply(&c, "web.toml", &sans).await };
+    let change = async {
+        while env.images.submitted.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let neuf = ruche_config::load(std::path::Path::new("t.toml"), &sauvegarde_toml("coffre"));
+        let put = ruche_state::Command::Put(Box::new(neuf.unwrap().object));
+        env.state.write(put).await.unwrap();
+        drop(gate);
+    };
+    let ((s, v), ()) = tokio::join!(late, change);
+    assert_eq!((s, v["code"].as_str()), (403, Some("R1709")), "{v}");
+    let (_, v) = get(&root, "/v1/objects/service/a/x/web").await;
+    assert!(v.to_string().contains("coffre"), "{v}");
+}
+
 /// De même si le disque part pendant que l'image du service est lue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_is_refused_if_its_disk_left_meanwhile() {

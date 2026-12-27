@@ -212,7 +212,7 @@ Dossiers dont le contenu est gardé.
 |---|---|---|---|
 | `path` | texte | obligatoire | dossier dans le conteneur, en chemin absolu |
 | `size` | taille | aucun | taille maximale, au moins `1Mi`. Sans elle, le volume peut remplir tout l'espace de Ruche. |
-| `ephemere` | `true` ou `false` | `false` | espace de travail, dont le contenu peut se perdre : il n'est jamais copié. Le changer relance l'instance. |
+| `ephemere` | `true` ou `false` | `false` | espace de travail, dont le contenu peut se perdre : il n'est jamais copié |
 
 Un volume appartient à son service, il ne se partage pas. Il est chiffré et reste sur le disque quand le service est supprimé.
 
@@ -236,7 +236,9 @@ Ce que Ruche copie de ce service, et sur quels disques.
 | `exclure` | liste de textes | aucun | dossiers à laisser de côté, écrits de même |
 | `arret` | `true` ou `false` | `false` | arrête le service pendant la copie, puis le relance |
 
-Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.
+Seul un administrateur de la plateforme ajoute, change ou retire cette section. Les autres renvoient le service avec la section telle quelle.
+
+Sans `export`, il faut au moins un volume gardé. Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.
 
 `export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`.
 

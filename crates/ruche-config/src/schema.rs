@@ -444,7 +444,8 @@ pub(crate) const SERVICE: &[Field] = &[
         SERVICE_SAUVEGARDE,
     )
     .notes(&[
-        "Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.",
+        "Seul un administrateur de la plateforme ajoute, change ou retire cette section. Les autres renvoient le service avec la section telle quelle.",
+        "Sans `export`, il faut au moins un volume gardé. Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.",
         "`export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`.",
     ]),
     section(
@@ -614,7 +615,7 @@ pub(crate) const SERVICE_VOLUME: &[Field] = &[
         Type::Bool,
         Or("false"),
         "true",
-        "espace de travail, dont le contenu peut se perdre : il n'est jamais copié. Le changer relance l'instance.",
+        "espace de travail, dont le contenu peut se perdre : il n'est jamais copié",
     ),
 ];
 
