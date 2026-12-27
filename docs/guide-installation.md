@@ -52,8 +52,9 @@ finiraient dans un journal, sur le disque qu'elles protègent. Terminez par
 La même commande qu'à l'installation. Elle garde les données et les réglages, et ne
 change que les options données.
 
-1. Elle demande 2 parts **avant** de toucher à quoi que ce soit, et les vérifie.
-2. Elle remplace le binaire, redémarre Ruche et le déverrouille.
+Elle remplace le binaire et redémarre Ruche, qui revient déverrouillé. Si Ruche était
+verrouillé, ou plus ancien que cette possibilité, elle demande 2 parts **avant** de
+toucher à quoi que ce soit, et les vérifie.
 
 Les conteneurs continuent de tourner. Les sites ne répondent pas en HTTPS le temps du
 redémarrage. Si rien n'a changé, rien ne redémarre.
@@ -65,9 +66,11 @@ terminal.
 - Si le disque de Ruche a disparu ou ne se lit plus, la commande s'arrête : elle ne
   repart jamais d'un disque vide à la place du vôtre.
 - Une version précise : `… | sudo RUCHE_VERSION=v0.1.0 sh`.
-- Depuis un script : envoyez 2 parts sur l'entrée de `ruche install`, une par ligne,
-  ou ajoutez `--rester-verrouille` et lancez `ruche unlock` plus tard. Les sites sont
-  alors coupés jusque-là.
+- Depuis un script, si des parts sont nécessaires : envoyez-en 2 sur l'entrée de
+  `ruche install`, une par ligne.
+- `--rester-verrouille` fait oublier la clé : les sites sont coupés jusqu'à `ruche unlock`.
+- Revenir à une version plus ancienne : lancez son `ruche install`. Remplacer le seul
+  binaire ne suffit pas, Ruche refuserait de démarrer.
 - Une installation faite par le [playbook Ansible](../deploy/ansible/README.md) ou à la
   main se met à jour de la même façon.
 
@@ -158,7 +161,7 @@ sudo ruche uninstall --effacer-donnees    # efface tout, sans retour
 |---|---|---|---|
 | Installer un nœud | une commande | une commande | un moteur de conteneurs et trois paquets, puis `kubeadm init`, puis une extension réseau |
 | Mettre à jour | la même commande, réglages gardés | la même commande, en redonnant ses options, sinon elles sont perdues | `kubeadm upgrade`, puis kubelet, sur chaque nœud |
-| Après un redémarrage | `ruche unlock` avec 2 parts | rien à faire | rien à faire |
+| Après un redémarrage de la machine | `ruche unlock` avec 2 parts | rien à faire | rien à faire |
 | Plusieurs nœuds | pas encore | oui | oui |
 
 Le déverrouillage est le prix d'un choix : la clé qui protège secrets et volumes n'est

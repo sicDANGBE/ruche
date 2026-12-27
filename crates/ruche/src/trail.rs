@@ -181,7 +181,7 @@ mod tests {
             let (shares, check) = init_keys(&state).await.unwrap();
             let path = dir.path().join("master.check");
             check.save(&path).unwrap();
-            let ring = Keyring::new(state.clone(), path);
+            let ring = Keyring::new(state.clone(), path, ruche_reprise::Reserve::aucune());
             ring.unlock(&[shares[0].to_text(), shares[1].to_text()])
                 .unwrap();
             let s3 = FakeS3::start().await;

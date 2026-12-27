@@ -25,6 +25,7 @@ ruche-net.workspace = true
 ruche-dns.workspace = true
 ruche-proxy.workspace = true
 ruche-lien.workspace = true
+ruche-reprise.workspace = true
 ruche-reconcile.workspace = true
 ruche-api.workspace = true
 ruche-debug.workspace = true
@@ -46,6 +47,7 @@ rustls.workspace = true
 [dev-dependencies]
 nix = { workspace = true, features = ["term"] }
 assert_cmd.workspace = true
+ruche-reprise = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 rustix = { workspace = true, features = ["pty", "termios"] }
