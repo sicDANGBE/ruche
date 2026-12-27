@@ -96,6 +96,27 @@ def support_monte():
     return source or None
 
 
+def support_prevu():
+    """Fichier ou disque que l'unité de montage de Ruche attend, ou None sans installation."""
+    return (lancer("systemctl", "show", "--property=What", "--value", "var-lib-ruche.mount") or "").strip() or None
+
+
+def donnees_lisibles(c):
+    try:
+        for nom in os.listdir(DONNEES):
+            chemin = os.path.join(DONNEES, nom)
+            if os.path.isdir(chemin):
+                os.listdir(chemin)
+        if os.path.exists(f"{DONNEES}/state"):
+            with open(f"{DONNEES}/master.check", "rb") as f:
+                f.read()
+    except OSError as e:
+        c.bloque(
+            f"les données de Ruche ne se lisent plus ({e}) : disque en panne, débranché ou plein."
+            " Sauvegardez-les et réglez la cause avant toute mise à jour"
+        )
+
+
 def disque(c, o):
     monte = support_monte()
     if monte and os.path.realpath(monte) != os.path.realpath(o.disque):
@@ -104,6 +125,22 @@ def disque(c, o):
             " Voir « Changer de disque » dans README.md, ou remettez ruche_disque"
         )
         return
+    if monte:
+        donnees_lisibles(c)
+    elif prevu := support_prevu():
+        # Installé, mais pas monté : ne jamais repartir d'un disque vide ou d'une vieille copie.
+        if os.path.realpath(prevu) != os.path.realpath(o.disque):
+            c.bloque(
+                f"Ruche est installé sur {prevu}, qui n'est pas monté, et ruche_disque désigne {o.disque} :"
+                " il repartirait avec d'autres données. Corrigez ruche_disque, ou voir « Changer de disque » dans README.md"
+            )
+            return
+        if not os.path.exists(prevu):
+            c.bloque(
+                f"{prevu}, le disque de Ruche, a disparu : le playbook en créerait un vide."
+                " Rebranchez-le ou remettez-le en place. S'il est perdu : `ansible-playbook desinstaller.yml`, puis réinstallez"
+            )
+            return
     if o.disque != IMAGE and os.path.exists(IMAGE) and not monte:
         c.bloque(
             f"un fichier-disque de Ruche existe déjà ({IMAGE}) : Ruche repartirait vide sur {o.disque}."
