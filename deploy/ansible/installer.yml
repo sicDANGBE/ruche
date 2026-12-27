@@ -99,6 +99,12 @@
         state: directory
         mode: "0755"
 
+    - name: Retirer les réglages de `ruche install`, remplacés par ceux de l'inventaire
+      ansible.builtin.file:
+        path: /etc/systemd/system/ruche.service.d/reglages.conf
+        state: absent
+      notify: Redémarrer Ruche
+
     - name: Régler les ports et le montage
       ansible.builtin.template:
         src: ansible.conf.j2

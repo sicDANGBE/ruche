@@ -388,23 +388,24 @@ fn encode_rule(rule: &Rule) -> Msg {
     m
 }
 
+fn table(ty: u16, flags: u16) -> Msg {
+    let mut m = nft(ty, flags);
+    m.attr_str(1, TABLE);
+    m
+}
+
+fn edge(ty: u16) -> Msg {
+    nfgen(ty, F_REQUEST, NFPROTO_UNSPEC, NFNL_SUBSYS_NFTABLES)
+}
+
 /// Lot complet de messages (début de lot, table, chaînes, règles, fin de lot).
 pub fn batch(spec: &FirewallSpec) -> Vec<Msg> {
-    let mut msgs = Vec::new();
-    msgs.push(nfgen(
-        NFNL_MSG_BATCH_BEGIN,
-        F_REQUEST,
-        NFPROTO_UNSPEC,
-        NFNL_SUBSYS_NFTABLES,
-    ));
-    let table = |ty, flags| {
-        let mut m = nft(ty, flags);
-        m.attr_str(1, TABLE);
-        m
-    };
-    msgs.push(table(NFT_MSG_NEWTABLE, F_CREATE));
-    msgs.push(table(NFT_MSG_DELTABLE, 0));
-    msgs.push(table(NFT_MSG_NEWTABLE, F_CREATE));
+    let mut msgs = vec![
+        edge(NFNL_MSG_BATCH_BEGIN),
+        table(NFT_MSG_NEWTABLE, F_CREATE),
+        table(NFT_MSG_DELTABLE, 0),
+        table(NFT_MSG_NEWTABLE, F_CREATE),
+    ];
     for chain in [Chain::Input, Chain::Forward, Chain::Output] {
         let mut m = nft(NFT_MSG_NEWCHAIN, F_CREATE);
         m.attr_str(1, TABLE); // NFTA_CHAIN_TABLE
@@ -420,12 +421,7 @@ pub fn batch(spec: &FirewallSpec) -> Vec<Msg> {
     for r in rules(spec) {
         msgs.push(encode_rule(&r));
     }
-    msgs.push(nfgen(
-        NFNL_MSG_BATCH_END,
-        F_REQUEST,
-        NFPROTO_UNSPEC,
-        NFNL_SUBSYS_NFTABLES,
-    ));
+    msgs.push(edge(NFNL_MSG_BATCH_END));
     msgs
 }
 
@@ -440,14 +436,29 @@ pub fn batch_bytes(spec: &FirewallSpec, seq: u32) -> Vec<u8> {
 
 /// Remplace atomiquement la table `inet ruche`.
 pub fn apply(spec: &FirewallSpec) -> Result<(), NetError> {
+    send(&batch(spec), "application du pare-feu")
+}
+
+/// Retire la table `inet ruche`. Sans effet si elle n'existe pas.
+pub fn remove() -> Result<(), NetError> {
+    // La créer d'abord évite une erreur si elle manque ; le lot est atomique.
+    let msgs = [
+        edge(NFNL_MSG_BATCH_BEGIN),
+        table(NFT_MSG_NEWTABLE, F_CREATE),
+        table(NFT_MSG_DELTABLE, 0),
+        edge(NFNL_MSG_BATCH_END),
+    ];
+    send(&msgs, "retrait du pare-feu")
+}
+
+fn send(msgs: &[Msg], what: &str) -> Result<(), NetError> {
     let sock =
         Socket::open(NETLINK_NETFILTER).map_err(|e| NetError::netlink("socket nf_tables", e))?;
-    let msgs = batch(spec);
     let numbered: Vec<(u32, &Msg)> = msgs
         .iter()
         .enumerate()
         .map(|(i, m)| (i as u32 + 1, m))
         .collect();
     sock.transact(&numbered)
-        .map_err(|e| NetError::netlink("application du pare-feu", e))
+        .map_err(|e| NetError::netlink(what, e))
 }

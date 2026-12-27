@@ -34,7 +34,7 @@ depots = ["dl-cdn.alpinelinux.org"]      # facultatif, voir plus bas
 ```
 
 Les droits `debug` et `debug-tracer` s'accordent à une personne, dans un
-namespace : voir [Donner accès à d'autres personnes](guide-demarrage.md#8-donner-accès-à-dautres-personnes).
+namespace : voir [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes).
 
 ## 2. Le terminal d'outils
 

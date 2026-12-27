@@ -58,7 +58,7 @@ pub(crate) async fn read_hidden(prompt: &str) -> String {
 }
 
 /// Affiche une erreur de l'API avec son code et son aide.
-pub(crate) fn refused(v: &Value) -> ExitCode {
+pub fn refused(v: &Value) -> ExitCode {
     let msg = printable(v["erreur"].as_str().unwrap_or("refusé"));
     match v["code"].as_str() {
         Some(c) => eprintln!("error[{c}]: {msg}"),
