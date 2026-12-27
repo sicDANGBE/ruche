@@ -13,7 +13,7 @@ use crate::registre::Registre;
 use crate::store::{Command, Store};
 
 /// Plus haut niveau que cette version sait lire.
-pub const NIVEAU: u32 = 1;
+pub const NIVEAU: u32 = 2;
 /// Plus bas niveau que cette version sait lire.
 pub const PLANCHER: u32 = 1;
 
@@ -173,6 +173,13 @@ mod tests {
             },
             objet(envol),
             r.fondation(),
+            objet(
+                "kind = \"config\"\nnamespace = \"a/x\"\n[fichiers]\n\"a.conf\" = \"x\"\n[valeurs]\nA = \"1\"\n",
+            ),
+            objet(&format!(
+                "kind = \"service\"\nnamespace = \"a/x\"\nports = [80]\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\nimage = {{ ref = \"r.test/a@sha256:{}\" }}\nresources = {{ cpu = \"1\", memory = \"64Mi\" }}\nprobe = {{ tcp = true, port = 80 }}\n",
+                "0".repeat(64)
+            )),
         ];
         let Command::Put(o) = objet(envol) else {
             unreachable!()
