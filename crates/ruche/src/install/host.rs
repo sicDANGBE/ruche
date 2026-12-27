@@ -99,7 +99,7 @@ pub fn check(new: &Settings, current: Option<&Settings>) -> Vec<Finding> {
             "retirez cette route ; c'est aussi le réseau par défaut de Podman",
         ));
     }
-    out.extend(firewall(new));
+    out.extend(firewall(new, Path::new("/etc/ufw")));
     if ["/etc/rancher", "/etc/kubernetes", "/var/snap/microk8s"]
         .iter()
         .any(|p| Path::new(p).exists())
@@ -170,7 +170,7 @@ fn holders(ss: &str) -> Option<String> {
 }
 
 /// Interface étrangère à Ruche dont la route tombe dans 10.88.0.0/16.
-fn overlap(routes: &str) -> Option<String> {
+pub fn overlap(routes: &str) -> Option<String> {
     routes.lines().skip(1).find_map(|l| {
         let mut f = l.split_whitespace();
         let (dev, dst) = (f.next()?, f.next()?);
@@ -181,16 +181,16 @@ fn overlap(routes: &str) -> Option<String> {
 }
 
 /// Règles qui manquent à un pare-feu actif.
-fn firewall(s: &Settings) -> Option<Finding> {
+pub fn firewall(s: &Settings, ufw_dir: &Path) -> Option<Finding> {
     let port = s
         .get("--https")
         .and_then(|a| a.rsplit(':').next())
         .unwrap_or("443");
-    let ufw = std::fs::read_to_string("/etc/ufw/ufw.conf").unwrap_or_default();
+    let ufw = std::fs::read_to_string(ufw_dir.join("ufw.conf")).unwrap_or_default();
     let (name, help) = if ufw.lines().any(|l| l.trim() == "ENABLED=yes") {
         let set = ["user.rules", "before.rules"]
             .iter()
-            .filter_map(|f| std::fs::read_to_string(Path::new("/etc/ufw").join(f)).ok())
+            .filter_map(|f| std::fs::read_to_string(ufw_dir.join(f)).ok())
             .collect::<String>();
         let missing = missing_rules(&set, port);
         if missing.is_empty() {

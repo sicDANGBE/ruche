@@ -4,6 +4,7 @@ Ce guide installe Ruche sur une VM neuve et y lance n8n, PostgreSQL et un site
 web en HTTPS. Comptez un quart d'heure, téléchargement des images compris.
 
 Mettre à jour, déplacer les données, retirer Ruche : [guide d'installation](guide-installation.md).
+Un problème : `sudo ruche doctor`, et [ce guide](guide-sante.md).
 Remplacer un Kubernetes ou vivre à côté : [ce guide](../deploy/ansible/README.md#remplacer-un-kubernetes).
 
 Ensuite : la [référence des objets](reference-objets.md) donne tous les champs, et

@@ -504,6 +504,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 "traces_effacables": crate::debug::erasable(ctx, id),
             }),
         ),
+        (Method::GET, ["sante"]) => crate::services::health(ctx, id),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
         (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
@@ -611,7 +612,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
             ),
         ),
     }
