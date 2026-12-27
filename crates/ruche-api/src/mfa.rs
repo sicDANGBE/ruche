@@ -264,6 +264,7 @@ pub(crate) async fn admin(
             |code| json!({ "personne": person, "code": code, "valable_s": mfa::INVITATION_TTL }),
         )
     } else {
+        ctx.acces.oublier(&person);
         ctx.mfa
             .reset(&person)
             .await

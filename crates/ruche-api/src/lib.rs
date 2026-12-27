@@ -4,6 +4,7 @@
 //! suppression ou refus est inscrit au journal d'audit.
 #![forbid(unsafe_code)]
 
+mod acces;
 mod audit;
 mod client;
 mod debug;
@@ -19,6 +20,7 @@ mod server;
 mod services;
 mod session;
 
+pub use acces::{Acces, serve_remote};
 pub use audit::{FileTrail, Kept, Trail, TrailError, scope};
 pub use client::{ApiClient, ClientError, SessionStream};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};

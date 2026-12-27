@@ -250,6 +250,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let ctx = ApiContext {
         state: state.clone(),
         audit,
+        acces: Arc::default(),
         noeuds: cluster.clone(),
         mfa: Mfa::new(state.clone(), keyring.clone()),
         keys: TraceKeys::new(state.clone(), keyring.clone()),

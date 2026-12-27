@@ -177,6 +177,8 @@ pub struct ApiContext {
     pub sealer: Arc<dyn Sealer>,
     /// Seconds facteurs.
     pub mfa: Arc<crate::mfa::Mfa>,
+    /// Codes donnés à distance.
+    pub acces: Arc<crate::acces::Acces>,
     /// Clés de traçage.
     pub keys: Arc<crate::debug::TraceKeys>,
     /// Instances et sessions de débogage du nœud.
@@ -209,7 +211,7 @@ impl std::fmt::Debug for ApiContext {
 const PER_UID: u32 = 32;
 const TOTAL: u32 = 256;
 /// Temps laissé à un poste pour envoyer sa requête.
-const HEADERS: Duration = Duration::from_secs(10);
+pub(crate) const HEADERS: Duration = Duration::from_secs(10);
 /// Pause quand le système refuse une connexion (plus de descripteurs).
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// Réponse à une connexion de trop, sans même la lire.
@@ -385,7 +387,7 @@ pub(crate) async fn commit(
             action: action.to_owned(),
             target: target.to_owned(),
             outcome,
-            details,
+            details: crate::acces::origine(id, details),
         })
         .await
 }
@@ -409,7 +411,7 @@ pub(crate) async fn record(
             action: action.to_owned(),
             target: target.to_owned(),
             outcome,
-            details: None,
+            details: crate::acces::origine(id, None),
         })
         .await
 }
@@ -451,7 +453,7 @@ fn object_json(key: &ObjectKey, revision: u64, o: &Object) -> Value {
 }
 
 /// Sert une requête et en garde trace dans les détails du journal.
-async fn logged(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<Body> {
+pub(crate) async fn logged(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<Body> {
     // Sans les paramètres. Lire le journal ne le remplit pas.
     let call = (req.uri().path() != "/v1/journal")
         .then(|| (format!("{} {}", req.method(), req.uri().path()), who().name));
@@ -474,7 +476,11 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         );
     };
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if let Err(r) = crate::acces::garde(ctx, id, req.method(), &segs) {
+        return r;
+    }
     match (req.method().clone(), segs.as_slice()) {
+        (Method::POST, ["acces"]) => crate::acces::ouvrir(ctx, id, req).await,
         (Method::GET, ["status"]) => json_body(
             StatusCode::OK,
             json!({
@@ -739,6 +745,9 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     let mut object = loaded.object;
     let key = object.key();
     let target = key.to_string();
+    if let Err(r) = crate::acces::garde_objet(ctx, id, key.kind) {
+        return r;
+    }
 
     let mut check = verb_check(id, Verb::Write, &key);
     if check.is_ok()
@@ -1012,6 +1021,9 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
             && let Err(e) = ctx.mfa.reset(&p.name).await
         {
             return e.response();
+        }
+        if let Object::Personne(p) = &o {
+            ctx.acces.oublier(&p.name);
         }
         last = match ctx.state.write(Command::Delete(key.clone())).await {
             Ok(Applied::Deleted { revision }) => {
