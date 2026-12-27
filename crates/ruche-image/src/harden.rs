@@ -308,6 +308,7 @@ pub fn harden(
     changes: &[Change],
 ) -> Result<String, ImageError> {
     let absent = || ImageError::InvalidReference(format!("{} : absente", source.reference));
+    let _busy = store.busy();
     let layers = store.cached(&source.digest).ok_or_else(absent)?;
     let base = store.load_record(&source.digest).ok_or_else(absent)?;
     let mut correction = Correction {

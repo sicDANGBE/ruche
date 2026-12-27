@@ -81,6 +81,14 @@ pub enum Action {
         /// Délai d'arrêt propre.
         grace: Duration,
     },
+    /// Remplacée par une instance prête : ne plus lui envoyer personne, puis
+    /// l'arrêter une fois son adresse oubliée. Redemandée à chaque passage.
+    Retire {
+        /// Instance.
+        id: String,
+        /// Délai d'arrêt propre.
+        grace: Duration,
+    },
     /// Redimensionner à chaud.
     Resize {
         /// Instance.
@@ -204,7 +212,14 @@ pub fn plan(
         }
         InstanceState::Ready => {
             for o in old.iter().filter(|o| o.state != InstanceState::Stopping) {
-                out.push(stop(o, ROLLOUT_DRAIN));
+                out.push(match o.state {
+                    InstanceState::Ready => Action::Retire {
+                        id: o.id.clone(),
+                        grace: ROLLOUT_DRAIN,
+                    },
+                    // Personne ne l'atteint : rien à attendre.
+                    _ => stop(o, ROLLOUT_DRAIN),
+                });
             }
         }
         _ => {}

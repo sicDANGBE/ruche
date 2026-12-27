@@ -18,8 +18,8 @@ use hyper::header::HeaderValue;
 use hyper::{Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Identity, Verb};
-use ruche_config::{Diagnostic, Kind, ObjectKey};
-use ruche_core::{Name, NamespacePath};
+use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
+use ruche_core::{Name, NamespacePath, human};
 use ruche_journal::Level;
 use ruche_state::{Command, StateError};
 use serde_json::{Value, json};
@@ -63,6 +63,10 @@ pub trait Operator: Send + Sync {
     /// Instances prêtes d'un service.
     fn ready(&self, _ns: &NamespacePath, _service: &Name) -> Vec<String> {
         vec![]
+    }
+    /// Mémoire de la machine, en octets ; `None` si elle n'est pas connue.
+    fn memory(&self) -> Option<u64> {
+        None
     }
     /// Lance `command` dans une instance. [`Trame::Donnees`] puis
     /// [`Trame::Fin`] forment son entrée ; détruire le résultat avant sa
@@ -244,6 +248,50 @@ pub(crate) fn still_stopped(
         Diagnostic::warning("W0243", msg)
             .help(format!("pour le lancer : `ruche start {name} -n {ns}`")),
     )
+}
+
+/// Un dixième de la machine, entre 256 Mio et 1 Gio, pour le système et Ruche.
+fn system_share(total: u64) -> u64 {
+    (total / 10).clamp(256 << 20, 1 << 30)
+}
+
+/// Les services lancés peuvent-ils demander ensemble plus que la machine n'a ?
+/// Dit seulement quand cette déclaration en promet davantage. Un avertissement
+/// et non un refus : une limite n'est pas toujours atteinte.
+pub(crate) fn overpromised(ctx: &ApiContext, new: &ServiceSpec) -> Option<Diagnostic> {
+    let total = ctx.operator.memory()?;
+    let state = ctx.state.read();
+    if state.stopped(&new.namespace, &new.name).is_some() {
+        return None;
+    }
+    let (mut others, mut before) = (0u64, 0u64);
+    for v in state.list(Kind::Service, None) {
+        let Object::Service(s) = &v.value else {
+            continue;
+        };
+        if s.namespace == new.namespace && s.name == new.name {
+            before = s.resources.memory.0;
+        } else if state.stopped(&s.namespace, &s.name).is_none() {
+            others = others.saturating_add(s.resources.memory.0);
+        }
+    }
+    let wanted = new.resources.memory.0;
+    let promised = others.saturating_add(wanted);
+    let share = system_share(total);
+    let room = total.saturating_sub(share);
+    if promised <= room || wanted <= before {
+        return None;
+    }
+    let msg = format!(
+        "{} promis aux services, pour {} disponibles : la machine a {}, dont {} gardés pour le système",
+        human(promised),
+        human(room),
+        human(total),
+        human(share)
+    );
+    Some(Diagnostic::warning("W0244", msg).help(
+        "si tous s'en servent à la fois, le noyau en arrêtera : baissez `memory`, ou arrêtez un service avec `ruche stop`",
+    ))
 }
 
 /// Une valeur JSON par ligne.

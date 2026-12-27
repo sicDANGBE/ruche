@@ -26,7 +26,8 @@ use tokio::sync::watch;
 
 /// Domaine racine interne.
 pub const SUFFIX: &str = "ruche.internal";
-const TTL: u32 = 5;
+/// Durée de vie d'une réponse interne, en secondes.
+pub const TTL: u32 = 5;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Domaine d'un namespace : `equipe/web` → `web.equipe.ruche.internal`.

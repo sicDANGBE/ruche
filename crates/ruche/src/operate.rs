@@ -147,6 +147,11 @@ impl Operator for NodeOperator {
         s.map(|s| s.ready.clone()).unwrap_or_default()
     }
 
+    fn memory(&self) -> Option<u64> {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        crate::debug::meminfo(&text, "MemTotal")
+    }
+
     fn load(&self, instance: &str, command: &[String]) -> Result<Live, OpenError> {
         let busy = Busy::take(&self.loads, instance)
             .ok_or_else(|| OpenError(format!("{instance} reçoit déjà des données")))?;

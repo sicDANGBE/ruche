@@ -87,6 +87,8 @@ pub struct FakeImages {
     pub exceptions: std::sync::Mutex<Vec<String>>,
     /// Services et namespaces soumis.
     pub submitted: std::sync::Mutex<Vec<String>>,
+    /// Tenu par le test : l'admission d'un service attend.
+    pub gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Images for FakeImages {
@@ -110,6 +112,7 @@ impl Images for FakeImages {
     fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
         Box::pin(async move {
             self.submitted.lock().unwrap().push(s.name.to_string());
+            drop(self.gate.lock().await);
             match &*self.refusal.lock().unwrap() {
                 Some(d) => Err(vec![d.clone()]),
                 None => Ok(Admitted {
@@ -181,6 +184,8 @@ pub struct FakeOperator {
     pub ready: std::sync::Mutex<Vec<String>>,
     /// Chargements : instance, commande, données reçues, fin annoncée.
     pub loads: Arc<std::sync::Mutex<Vec<Load>>>,
+    /// Mémoire de la machine ; 0 : inconnue.
+    pub memory: AtomicU64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -207,6 +212,10 @@ impl Operator for FakeOperator {
 
     fn restart(&self, ns: &NamespacePath, name: &Name) {
         self.restarted.lock().unwrap().push(format!("{ns}/{name}"));
+    }
+
+    fn memory(&self) -> Option<u64> {
+        Some(self.memory.load(SeqCst)).filter(|m| *m > 0)
     }
 
     fn ready(&self, _: &NamespacePath, _: &Name) -> Vec<String> {

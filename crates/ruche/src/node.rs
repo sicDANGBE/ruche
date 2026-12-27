@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ruche_config::{Kind, Object, ServiceSpec};
-use ruche_core::{Name, NamespacePath};
+use ruche_core::{Name, NamespacePath, human};
 use ruche_dns::{DnsServer, Zone};
 use ruche_journal::Level;
 use ruche_net::PortRange;
-use ruche_net::nft::{self, FirewallSpec};
+use ruche_net::nft::{Check, FirewallSpec, Guard};
 use ruche_reconcile::{Fencer, Reconciler};
 use ruche_state::{Local, StateNode, VolumeKey};
 use tokio::sync::watch;
@@ -26,6 +26,16 @@ use crate::operate::NodeOperator;
 
 /// Rythme de la boucle de réconciliation.
 const TICK: Duration = Duration::from_secs(1);
+// Une instance retirée du DNS ne s'arrête qu'une fois les réponses périmées.
+const _: () = assert!(ruche_reconcile::DRAIN_PAUSE.as_secs() > ruche_dns::TTL as u64);
+/// Silence après avoir dit que le pare-feu a été remis.
+const FIREWALL_QUIET: Duration = Duration::from_secs(60);
+/// Une image qui ne sert plus reste encore ce temps-là.
+const IMAGES_KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Rythme du nettoyage des images, et attente du premier : les services
+/// démarrent d'abord.
+const IMAGES_TICK: Duration = Duration::from_secs(3600);
+const IMAGES_FIRST: Duration = Duration::from_secs(600);
 /// Rythme du regard sur la place des volumes.
 const VOLUMES_TICK: Duration = Duration::from_secs(5);
 use ruche_proxy::egress::EGRESS_PORT;
@@ -73,18 +83,58 @@ impl Fencer for LocalFencer {
     }
 }
 
-/// Pare-feu de base et réservation de la plage de ports du cluster.
-fn firewall(bridges: &[String], reserve: Option<u16>) -> Result<(), String> {
+/// Règles voulues : ponts des projets, et port réservé au cluster.
+fn firewall(bridges: Vec<String>, reserve: Option<u16>) -> FirewallSpec {
     let range = PortRange::default();
-    nft::apply(&FirewallSpec {
+    FirewallSpec {
         bridge_prefix: BRIDGE_PREFIX.into(),
-        bridges: bridges.to_vec(),
+        bridges,
         bridge_tcp_ports: vec![EGRESS_PORT],
         daemon_uid: rustix::process::geteuid().as_raw(),
         range: (range.start, range.end()),
         open_ports: reserve.into_iter().collect(),
-    })
-    .map_err(|e| format!("error[{}]: pare-feu : {e}", e.code()))
+    }
+}
+
+fn firewall_err(e: ruche_net::NetError) -> String {
+    format!("error[{}]: pare-feu : {e}", e.code())
+}
+
+/// Tient le pare-feu à jour, et le remet si un autre programme y touche. À part
+/// de la réconciliation : tirer une image peut la retenir plusieurs minutes.
+async fn hold_firewall(
+    mut guard: Guard,
+    driver: RuntimeDriver,
+    port: watch::Receiver<Option<u16>>,
+) {
+    let mut failed: Option<String> = None;
+    let mut told: Option<Instant> = None;
+    let mut interval = tokio::time::interval(TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let bridges = driver.bridges().await;
+        let voulu = *port.borrow();
+        match guard.ensure(&firewall(bridges, voulu)) {
+            Ok(done) => {
+                failed = None;
+                // Un programme qui insiste ne doit pas remplir le journal.
+                if done == Check::Restored && told.is_none_or(|t| t.elapsed() >= FIREWALL_QUIET) {
+                    ruche_journal::warn!(
+                        "pare-feu : un autre programme a effacé ou modifié les règles de Ruche, elles sont remises"
+                    );
+                    told = Some(Instant::now());
+                }
+            }
+            Err(e) => {
+                let e = firewall_err(e);
+                if failed.as_ref() != Some(&e) {
+                    ruche_journal::error!("{e}");
+                    failed = Some(e);
+                }
+            }
+        }
+    }
 }
 
 /// Retire la plage du cluster des ports que le noyau distribue.
@@ -236,6 +286,36 @@ async fn watch_volumes(operator: Arc<NodeOperator>, state: Arc<StateNode>) {
     }
 }
 
+/// Efface les images inutilisées, à part de la réconciliation.
+async fn clean_images(driver: RuntimeDriver) {
+    let start = tokio::time::Instant::now() + IMAGES_FIRST;
+    let mut interval = tokio::time::interval_at(start, IMAGES_TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failed: Option<String> = None;
+    loop {
+        interval.tick().await;
+        match driver.clean_images(IMAGES_KEPT).await {
+            Ok(done) => {
+                failed = None;
+                if let Some(s) = done.filter(|s| *s != Default::default()) {
+                    ruche_journal::info!(
+                        "nettoyage : {} image(s) inutilisée(s) et {} couche(s) effacées, {} rendus",
+                        s.images,
+                        s.layers,
+                        human(s.bytes)
+                    );
+                }
+            }
+            Err(e) => {
+                if failed.as_ref() != Some(&e) {
+                    ruche_journal::error!("images non nettoyées : {e}");
+                    failed = Some(e);
+                }
+            }
+        }
+    }
+}
+
 fn services(state: &StateNode) -> Vec<ServiceSpec> {
     if !state.sert() {
         return Vec::new();
@@ -278,9 +358,9 @@ pub async fn start(
         local.clone(),
         keyring.clone(),
     )?;
-    let mut bridges = driver.bridges().await;
-    let mut reserve = *port.borrow();
-    firewall(&bridges, reserve)?;
+    let mut guard = Guard::default();
+    let rules = firewall(driver.bridges().await, *port.borrow());
+    guard.ensure(&rules).map_err(firewall_err)?;
     reserve_ports();
     let purged = driver.purger_specs();
     if purged > 0 {
@@ -309,6 +389,8 @@ pub async fn start(
     let operator = Arc::new(NodeOperator::new(driver.clone()));
     let shared = operator.clone();
     let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
+    let images = tokio::spawn(clean_images(driver.clone()));
+    let firewall = tokio::spawn(hold_firewall(guard, driver.clone(), port));
     let task = tokio::spawn(async move {
         let start = Instant::now();
         let mut dns = BTreeMap::new();
@@ -316,7 +398,6 @@ pub async fn start(
         let mut last = BTreeMap::new();
         let mut told: Vec<String> = Vec::new();
         let mut names = None;
-        let mut firewall_told: Option<String> = None;
         let mut interval = tokio::time::interval(TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -329,22 +410,6 @@ pub async fn start(
             rec.tick(&specs, start.elapsed()).await;
             for e in rec.take_events() {
                 ruche_journal::warn!("{e}");
-            }
-            let now = driver.bridges().await;
-            let voulu = *port.borrow();
-            if now != bridges || voulu != reserve {
-                match firewall(&now, voulu) {
-                    Ok(()) => {
-                        bridges = now;
-                        reserve = voulu;
-                        firewall_told = None;
-                    }
-                    Err(e) if firewall_told.as_ref() != Some(&e) => {
-                        ruche_journal::error!("{e}");
-                        firewall_told = Some(e);
-                    }
-                    Err(_) => {}
-                }
             }
             let status = rec.status();
             shared.publish(status.clone());
@@ -389,6 +454,6 @@ pub async fn start(
     Ok(Node {
         debugger,
         operator,
-        tasks: vec![task, logs, volumes],
+        tasks: vec![task, logs, volumes, firewall, images],
     })
 }

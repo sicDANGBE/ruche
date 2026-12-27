@@ -57,6 +57,11 @@ pub const DENIED: &[&str] = &[
     "vhangup",
     "fanotify_init",
     "personality",
+    // Ses opérations se font hors de la vue de seccomp, et il a servi à sortir
+    // de conteneurs ; Docker et containerd le refusent aussi.
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
 ];
 
 /// Ce qu'une session de traçage a de plus, et rien d'autre.
@@ -122,6 +127,9 @@ fn number(name: &str) -> Option<i64> {
         "vhangup" => libc::SYS_vhangup,
         "fanotify_init" => libc::SYS_fanotify_init,
         "personality" => libc::SYS_personality,
+        "io_uring_setup" => libc::SYS_io_uring_setup,
+        "io_uring_enter" => libc::SYS_io_uring_enter,
+        "io_uring_register" => libc::SYS_io_uring_register,
         _ => return None,
     };
     Some(n)

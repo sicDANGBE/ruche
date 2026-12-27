@@ -7,7 +7,7 @@ use std::path::Path;
 
 use pulled::pull;
 use ruche_image::{ImageStore, LayerFacts, Puller, ensure, ensure_facts};
-use support::{E, TestRegistry, layer};
+use support::{E, TestRegistry, layer, sweep};
 
 fn hits(f: &LayerFacts) -> Vec<(&str, &str)> {
     f.secrets
@@ -277,11 +277,11 @@ async fn altered_layer_gives_no_facts() {
 async fn gc_drops_facts_with_their_layer() {
     let p = pull(&[&[E::File("a", b"x")]]).await;
     let digest = p.image.digest.clone();
-    assert_eq!(p.store.gc(&[digest]).unwrap(), 0);
+    assert_eq!(sweep(&p.store, &[&digest]).layers, 0);
     let hits = p.reg.hits();
     p.facts().await;
     assert_eq!(p.reg.hits(), hits, "les faits d'une image gardée restent");
-    assert_eq!(p.store.gc(&[]).unwrap(), 1);
+    assert_eq!(sweep(&p.store, &[]).layers, 1);
     assert_eq!(drop_facts(p.dir.path()), 0);
 }
 
