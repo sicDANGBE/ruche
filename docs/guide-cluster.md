@@ -93,7 +93,7 @@ Ruche devine les adresses de la carte : les noms de vos portes, puis les adresse
 réseau. Pour les choisir, une fois pour toutes :
 
 ```sh
-sudo ruche node carte --adresse maison.example.org --adresse 192.168.1.20
+sudo ruche node carte --adresse maison.example.org --adresse 192.168.50.20
 ```
 
 ## Retirer une machine

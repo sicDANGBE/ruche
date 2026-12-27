@@ -23,7 +23,7 @@ RUCHE = os.path.abspath(sys.argv[1])
 DEPOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOSSIER = tempfile.mkdtemp(prefix="it-cluster-")
 P = "rcit-"  # préfixe de nos espaces réseau
-ADRESSES = {"dsm01": "192.168.1.20", "pc": "192.168.1.30", "ionos": "203.0.113.10"}
+ADRESSES = {"dsm01": "192.168.50.20", "pc": "192.168.50.30", "ionos": "203.0.113.10"}
 demons = {}
 
 
@@ -55,8 +55,8 @@ def reseau():
     brancher("box", "wan", "203.0.113.2", "net", "internet")
     for m in ["dsm01", "pc"]:
         brancher(m, "eth0", ADRESSES[m], "box", "maison")
-        dans(m, "ip route add default via 192.168.1.1")
-    dans("box", "ip addr add 192.168.1.1/24 dev maison")
+        dans(m, "ip route add default via 192.168.50.1")
+    dans("box", "ip addr add 192.168.50.1/24 dev maison")
     dans("box", "sysctl -qw net.ipv4.ip_forward=1")
     # Comme une box : la maison sort, personne n'entre.
     dans("box", "nft -f -", entree="""
