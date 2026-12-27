@@ -149,7 +149,7 @@ fn reserve_ports() {
 }
 
 /// Premier serveur DNS de l'hôte (relais des domaines permis par une `envol`).
-fn upstream_dns() -> SocketAddr {
+pub(crate) fn upstream_dns() -> SocketAddr {
     std::fs::read_to_string("/etc/resolv.conf")
         .ok()
         .and_then(|s| {

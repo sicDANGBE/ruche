@@ -32,6 +32,7 @@ use crate::https::{Gateway, gateway, serve_stream};
 use crate::io::Accepted;
 use crate::ratelimit::RateLimiter;
 use crate::table::RouteTable;
+use crate::visiteur::Entree;
 
 /// Délai maximal d'une poignée de main TLS.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -56,6 +57,10 @@ pub type Ouverture<'a> = Pin<Box<dyn Future<Output = Result<Box<dyn Octets>>> + 
 pub trait Relais: Send + Sync + fmt::Debug {
     /// Ouvre un flux vers `machine`.
     fn ouvrir(&self, machine: u64, tete: Tete) -> Ouverture<'_>;
+    /// Ce que cette machine accepte de l'extérieur.
+    fn entree(&self) -> Entree {
+        Entree::default()
+    }
 }
 
 /// D'où vient une connexion.
@@ -135,6 +140,16 @@ impl Porche {
         }))
     }
 
+    /// Ce que cette machine accepte de l'extérieur ; seule, tout.
+    pub(crate) fn entree(&self) -> Entree {
+        self.relais.as_ref().map(|r| r.entree()).unwrap_or_default()
+    }
+
+    /// Faux pour un visiteur d'Internet arrivé droit sur une machine cachée.
+    fn admet(&self, v: &Visite) -> bool {
+        v.origine != Origine::Directe || self.entree().admet(v.visiteur.ip())
+    }
+
     /// Configuration TLS des sites, refaite quand le socle change.
     fn sites(&self) -> Arc<ServerConfig> {
         let min = self.table.borrow().tls_min;
@@ -161,6 +176,7 @@ impl Porche {
                 };
                 self.visiter(a, v, place).await;
             }
+            _ if !self.admet(&v) => {}
             HTTP => self.servir(false, flux, v).await,
             _ => {
                 if let Err(e) = self.port_dedie(port, flux, v).await {
@@ -177,6 +193,9 @@ impl Porche {
         v: Visite,
         place: impl Send,
     ) {
+        if !self.admet(&v) {
+            return;
+        }
         let table = self.table.borrow().clone();
         let hello = a.debut.client_hello();
         let ailleurs = hello.server_name().map(|n| table.ailleurs(n));

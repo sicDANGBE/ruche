@@ -1,6 +1,7 @@
 //! Machines du cluster : carte, inscrire, rejoindre, lister, exclure.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -61,6 +62,36 @@ pub struct Inscription {
     /// Ne pourra ni ouvrir les secrets ni donner d'ordres.
     #[serde(default)]
     pub temoin: bool,
+    /// Exposée sur Internet ou cachée ; absent : inchangé.
+    #[serde(default)]
+    pub entree: Option<Exposition>,
+}
+
+/// Ce qu'une machine reçoit d'Internet.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exposition {
+    /// Faux : cachée, elle ne sert que son réseau privé et les autres machines.
+    pub exposee: bool,
+    /// Répartiteurs de charge devant elle, qui donnent l'adresse du visiteur
+    /// (protocole PROXY, version 2).
+    #[serde(default)]
+    pub repartiteurs: Vec<IpAddr>,
+}
+
+impl Exposition {
+    /// Répartiteurs, ou `None` pour une machine cachée ; refuse un répartiteur
+    /// devant une machine cachée.
+    pub fn entree(&self) -> Result<Option<Vec<IpAddr>>, NoeudError> {
+        if !self.exposee && !self.repartiteurs.is_empty() {
+            return Err(NoeudError::new(
+                "R1530",
+                "un répartiteur ne peut pas mener à une machine cachée",
+                "exposez-la : `ruche node entree <nom> oui --repartiteur <adresse>`",
+            ));
+        }
+        Ok(self.exposee.then(|| self.repartiteurs.clone()))
+    }
 }
 
 /// Machines à inscrire, toutes ou aucune.
@@ -89,6 +120,8 @@ pub struct Bilan {
     pub remplacees: Vec<String>,
     /// Nouvelles adresses.
     pub changees: Vec<String>,
+    /// Exposées ou cachées autrement.
+    pub entrees: Vec<String>,
     /// Déjà comme demandé.
     pub inchangees: Vec<String>,
     /// Retirées.
@@ -139,6 +172,21 @@ pub struct EtatMachine {
     pub services: Option<BTreeMap<String, ServiceView>>,
     /// Sa mémoire, en octets.
     pub memoire: Option<u64>,
+    /// Ses sites mal protégés par le DNS.
+    #[serde(default)]
+    pub caa: BTreeMap<String, CaaVu>,
+}
+
+/// Le DNS d'un site laisse une entrée piratée le faire certifier, ou empêche
+/// Ruche de le faire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaaVu {
+    /// Enregistrement à mettre.
+    pub ligne: String,
+    /// Il y en a déjà, à remplacer.
+    pub remplace: bool,
+    /// Ceux qui y sont refusent Ruche : le certificat ne sera pas renouvelé.
+    pub bloque: bool,
 }
 
 /// État d'une machine, tel qu'il a été reçu.
@@ -200,6 +248,10 @@ pub struct NoeudVu {
     pub refus: Option<String>,
     /// Adresses connues.
     pub adresses: Vec<String>,
+    /// Exposée sur Internet.
+    pub entree: bool,
+    /// Répartiteurs de charge devant elle.
+    pub repartiteurs: Vec<IpAddr>,
 }
 
 /// Le cluster, vu par l'API.
@@ -222,12 +274,16 @@ pub trait Noeuds: Send + Sync {
     fn evincer(&self, nom: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>>;
     /// Change le port où une machine reçoit les autres.
     fn port(&self, nom: String, port: u16) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Expose une machine sur Internet, ou la cache.
+    fn entree(&self, nom: String, e: Exposition) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Change l'ordre de reprise : le premier nom est le maître.
     fn ordre(&self, noms: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Change le rôle d'une machine.
     fn role(&self, nom: String, temoin: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Machines, dans l'ordre de reprise ; vide si celle-ci est seule.
     fn lister(&self) -> Vec<NoeudVu>;
+    /// Sites mal protégés par le DNS, sur les machines dont l'état est connu.
+    fn caa(&self) -> BTreeMap<String, CaaVu>;
     /// Mode sauvegarde ; `None` : tout va bien, ou cette machine est seule.
     fn sauvegarde(&self) -> Option<Sauvegarde>;
     /// En sauvegarde : retient ici un ordre de [`Command::stop`] ou
@@ -272,6 +328,9 @@ impl Noeuds for SansNoeuds {
     fn port(&self, _: String, _: u16) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
+    fn entree(&self, _: String, _: Exposition) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
     fn ordre(&self, _: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
@@ -280,6 +339,9 @@ impl Noeuds for SansNoeuds {
     }
     fn lister(&self) -> Vec<NoeudVu> {
         Vec::new()
+    }
+    fn caa(&self) -> BTreeMap<String, CaaVu> {
+        BTreeMap::new()
     }
     fn sauvegarde(&self) -> Option<Sauvegarde> {
         None
@@ -550,6 +612,28 @@ pub(crate) async fn port(
     .await
 }
 
+/// `PUT /v1/noeuds/<nom>/entree`
+pub(crate) async fn entrance(
+    ctx: &ApiContext,
+    id: &Identity,
+    nom: &str,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-entree";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let e: Exposition = match lire(req).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
+    mener(ctx, id, ACTION, cible, move |n| async move {
+        n.entree(nom, e).await
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ordre {
@@ -616,6 +700,10 @@ pub(crate) async fn list(ctx: &ApiContext, id: &Identity) -> Response<Body> {
     }
     json_body(
         StatusCode::OK,
-        json!({ "noeuds": ctx.noeuds.lister(), "attend": ctx.noeuds.attendue() }),
+        json!({
+            "noeuds": ctx.noeuds.lister(),
+            "attend": ctx.noeuds.attendue(),
+            "caa": ctx.noeuds.caa(),
+        }),
     )
 }

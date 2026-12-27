@@ -242,15 +242,18 @@ pub(crate) async fn ecouter_https(
     noeuds: watch::Receiver<Option<EntreeNoeuds>>,
 ) {
     loop {
-        let (tcp, visiteur) = accepter(&listener).await;
-        let Some(place) = porche.attentes.entrer(visiteur.ip()) else {
-            continue;
-        };
+        let (mut tcp, de) = accepter(&listener).await;
         let porche = porche.clone();
         let noeuds = noeuds.borrow().clone();
         tokio::spawn(async move {
             let _ = tcp.set_nodelay(true);
-            let visite = directe(&tcp, visiteur);
+            let Some(visite) = directe(&porche, &mut tcp, de).await else {
+                return;
+            };
+            let visiteur = visite.visiteur;
+            let Some(place) = porche.attentes.entrer(visiteur.ip()) else {
+                return;
+            };
             let accueil = async {
                 let annonce = Annonce::lire(tcp).await?;
                 accueillir(annonce, noeuds, visiteur).await
@@ -262,11 +265,24 @@ pub(crate) async fn ecouter_https(
     }
 }
 
-pub(crate) fn directe(tcp: &TcpStream, visiteur: SocketAddr) -> Visite {
-    Visite {
-        visiteur,
-        fd: tcp.as_raw_fd(),
-        origine: Origine::Directe,
+/// La visite d'une connexion venue de `de` ; `None` : un répartiteur n'a pas
+/// dit qui elle amène.
+pub(crate) async fn directe(
+    porche: &Porche,
+    tcp: &mut TcpStream,
+    de: SocketAddr,
+) -> Option<Visite> {
+    let fd = tcp.as_raw_fd();
+    match porche.entree().visiteur(tcp, de).await {
+        Ok(visiteur) => Some(Visite {
+            visiteur,
+            fd,
+            origine: Origine::Directe,
+        }),
+        Err(e) => {
+            ruche_journal::detail!("connexion de {de} refusée : {e}");
+            None
+        }
     }
 }
 
@@ -295,11 +311,12 @@ async fn accueillir(
 /// Écoute HTTP en clair (port 80) : redirection ou clair selon la porte.
 pub(crate) async fn ecouter_http(listener: TcpListener, porche: Arc<Porche>) {
     loop {
-        let (tcp, visiteur) = accepter(&listener).await;
+        let (mut tcp, de) = accepter(&listener).await;
         let porche = porche.clone();
         tokio::spawn(async move {
-            let visite = directe(&tcp, visiteur);
-            porche.recevoir(HTTP, tcp, visite).await;
+            if let Some(visite) = directe(&porche, &mut tcp, de).await {
+                porche.recevoir(HTTP, tcp, visite).await;
+            }
         });
     }
 }

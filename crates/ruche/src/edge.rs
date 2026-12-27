@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use ruche_api::Sealer;
+use ruche_api::{CaaVu, Sealer};
 use ruche_config::{Kind, Object};
 use ruche_core::NamespacePath;
+use ruche_dns::caa::{Verdict, ligne, verifier};
 use ruche_proxy::acme::{AcmeConfig, CertStorage, CertStore, Outcome};
 use ruche_proxy::egress::{EGRESS_PORT, Egress};
 use ruche_proxy::{IngressConfig, Porche, RouteTable};
@@ -26,6 +27,8 @@ use crate::remise::{self, PROXY};
 const ACME_TICK: Duration = Duration::from_secs(10);
 /// Temps laissé aux autres machines pour connaître une nouvelle porte.
 const CONNUE: Duration = Duration::from_secs(3);
+/// Entre deux lectures des enregistrements CAA d'un site.
+const CAA_RELU: Duration = Duration::from_secs(600);
 /// Premier délai après un échec ACME ; doublé à chaque échec, plafonné.
 const ACME_RETRY: Duration = Duration::from_secs(60);
 const ACME_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
@@ -250,6 +253,75 @@ async fn acme_loop(
     }
 }
 
+/// Nom sous lequel l'autorité de cet annuaire se lit dans un CAA.
+fn autorite(annuaire: &str) -> Option<&'static str> {
+    let hote = annuaire.strip_prefix("https://")?.split('/').next()?;
+    (hote.ends_with(".letsencrypt.org")).then_some("letsencrypt.org")
+}
+
+/// En cluster, la machine que le DNS désigne n'est pas forcément celle du site :
+/// piratée, elle pourrait se faire certifier à sa place. Un enregistrement CAA
+/// l'empêche ; ceux qui manquent s'affichent dans `ruche node`.
+async fn caa_loop(
+    certs: Arc<CertStore>,
+    annuaire: String,
+    state: Arc<StateNode>,
+    cluster: std::sync::Weak<Cluster>,
+) {
+    let Some(autorite) = autorite(&annuaire) else {
+        return;
+    };
+    let mut vus: BTreeMap<String, (Instant, String, Verdict)> = BTreeMap::new();
+    loop {
+        tokio::time::sleep(ACME_TICK).await;
+        let compte = certs.account_uri().filter(|_| state.en_cluster());
+        let noms: Vec<String> = {
+            let etat = state.read();
+            let tous = hosts(&etat, &state.placement(&etat)).into_keys();
+            tous.filter(|h| compte.is_some() && !h.starts_with("*."))
+                .collect()
+        };
+        vus.retain(|h, (_, c, _)| noms.contains(h) && compte.as_ref() == Some(c));
+        for h in noms {
+            let Some(compte) = &compte else { break };
+            if vus.get(&h).is_some_and(|v| v.0.elapsed() < CAA_RELU) {
+                continue;
+            }
+            match verifier(&h, autorite, compte, crate::node::upstream_dns()).await {
+                Ok(v) => {
+                    if v == Verdict::Bloque && vus.get(&h).is_none_or(|a| a.2 != v) {
+                        ruche_journal::warn!(
+                            "le DNS de {h} (CAA) interdit à Ruche d'obtenir son certificat : `ruche node`"
+                        );
+                    }
+                    vus.insert(h, (Instant::now(), compte.clone(), v));
+                }
+                Err(e) => {
+                    ruche_journal::detail!("CAA de {e}");
+                    // Pas d'avis nouveau : l'ancien tient.
+                    if let Some(v) = vus.get_mut(&h) {
+                        v.0 = Instant::now();
+                    }
+                }
+            }
+        }
+        let Some(c) = cluster.upgrade() else { return };
+        let faibles = vus.iter().filter(|(_, v)| v.2 != Verdict::Protege);
+        c.noter_caa(
+            faibles
+                .map(|(h, (_, compte, v))| {
+                    let vu = CaaVu {
+                        ligne: ligne(h, autorite, compte),
+                        remplace: *v != Verdict::Absent,
+                        bloque: *v == Verdict::Bloque,
+                    };
+                    (h.clone(), vu)
+                })
+                .collect(),
+        );
+    }
+}
+
 /// Bord en marche.
 pub struct Edge {
     /// Table de routage publiée (mise à jour par la boucle du nœud).
@@ -288,6 +360,12 @@ impl Edge {
                 ruche_journal::error!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
             }
         });
+        let caa = tokio::spawn(caa_loop(
+            certs.clone(),
+            cfg.directory_url.clone(),
+            state.clone(),
+            cluster.faible(),
+        ));
         let acme = tokio::spawn(acme_loop(certs, cfg, state, keyring));
         Ok(Self {
             table,
@@ -295,7 +373,7 @@ impl Edge {
             egress_listeners: BTreeMap::new(),
             egress_failed: BTreeMap::new(),
             _shutdown: shutdown,
-            _tasks: vec![ingress_task, acme, writer],
+            _tasks: vec![ingress_task, acme, caa, writer],
         })
     }
 
@@ -338,6 +416,15 @@ mod tests {
     fn put(s: &mut Store, src: &str) {
         let o = ruche_config::load(std::path::Path::new("t.toml"), src);
         s.apply(Command::Put(Box::new(o.unwrap().object)));
+    }
+
+    #[test]
+    fn only_lets_encrypt_is_known_in_caa_records() {
+        use ruche_proxy::acme::{LETS_ENCRYPT, LETS_ENCRYPT_STAGING};
+        assert_eq!(autorite(LETS_ENCRYPT), Some("letsencrypt.org"));
+        assert_eq!(autorite(LETS_ENCRYPT_STAGING), Some("letsencrypt.org"));
+        assert_eq!(autorite("https://127.0.0.1:9/dir"), None);
+        assert_eq!(autorite("https://x.test/.letsencrypt.org"), None);
     }
 
     /// Un nom compte comme arrêté quand plus aucun service n'y répond.

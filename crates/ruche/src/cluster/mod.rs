@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    Arrivee, Bilan, CarteVue, EtatRecu, Exclusion, Inscriptions, NoeudError, NoeudVu, Noeuds,
-    Operator, Sauvegarde, Sauvetage, Trail,
+    Arrivee, Bilan, CaaVu, CarteVue, EtatRecu, Exclusion, Exposition, Inscriptions, NoeudError,
+    NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Trail,
 };
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_config::{Kind, Object, ServiceSpec};
@@ -173,6 +173,8 @@ pub struct Cluster {
     visiteurs: Arc<tokio::sync::Semaphore>,
     /// Dernier état connu de chaque autre machine.
     releves: Mutex<BTreeMap<u64, etats::Releve>>,
+    /// Sites de cette machine que le DNS protège mal.
+    caa: Mutex<BTreeMap<String, CaaVu>>,
     /// Dernière entrée du maître quand il a donné sa place à cette copie.
     a_copier: Mutex<Option<u64>>,
     /// Une modification du registre à la fois.
@@ -254,6 +256,7 @@ impl Cluster {
             coffre: OnceLock::new(),
             remises: Mutex::default(),
             releves: Mutex::default(),
+            caa: Mutex::default(),
             porche: OnceLock::new(),
             visiteurs: Arc::new(tokio::sync::Semaphore::new(visites::VISITEURS)),
             a_copier: Mutex::default(),
@@ -286,6 +289,11 @@ impl Cluster {
     pub fn exploiter(&self, o: Arc<dyn Operator>, coffre: Arc<Keyring>) {
         let _ = self.coffre.set(coffre);
         let _ = self.operateur.set(o);
+    }
+
+    /// Le cluster, sans le garder en vie.
+    pub fn faible(&self) -> Weak<Cluster> {
+        self.moi.clone()
     }
 
     /// Entrée des autres machines sur le 443 ; `None` tant qu'on est seul.
@@ -634,6 +642,18 @@ impl Cluster {
         self.adopter(r).await.map_err(interne)
     }
 
+    async fn changer_entree(&self, nom: &str, e: &Exposition) -> Result<(), NoeudError> {
+        let entree = e.entree()?;
+        let _tour = self.tour.lock().await;
+        self.aligner_maitre().await?;
+        let (mut r, m) = self.trouver(nom)?;
+        self.menee_ici(&r)?;
+        match r.exposer(m.id, entree) {
+            true => self.adopter(r).await.map_err(interne),
+            false => Ok(()),
+        }
+    }
+
     /// À appeler en tenant `tour`, avant de changer le registre : celui de
     /// l'état peut être plus récent que celui que cette machine suit, juste
     /// après une copie ou une élection.
@@ -693,7 +713,8 @@ impl Cluster {
                 )
             })?;
             let carte = Carte::lire(&i.carte).ok_or_else(|| abimee(&format!("de « {nom} »")))?;
-            voulues.push((nom, carte, i));
+            let entree = i.entree.as_ref().map(Exposition::entree).transpose()?;
+            voulues.push((nom, carte, i, entree));
         }
         let ici = Identite::ouvrir(&self.data).map_err(interne)?.cle();
         let adresses = self.joignable(&ici, &d.adresses).await?;
@@ -707,9 +728,9 @@ impl Cluster {
             Some(r) => r.clone(),
             None => {
                 // Le nom déclaré pour cette machine l'emporte sur son nom d'hôte.
-                let declaree = voulues.iter().find(|(_, c, _)| c.cle == ici);
+                let declaree = voulues.iter().find(|(_, c, _, _)| c.cle == ici);
                 let nom = match declaree {
-                    Some((n, _, _)) => n.clone(),
+                    Some((n, _, _, _)) => n.clone(),
                     None => self.nom_d_hote()?,
                 };
                 Registre::nouveau(nom, ici, adresses.clone())
@@ -727,7 +748,7 @@ impl Cluster {
         let mut sorties: Vec<Machine> = Vec::new();
         let mut arrets = Vec::new();
         for m in r.machines.clone() {
-            let citee = voulues.iter().any(|(n, _, _)| *n == m.nom);
+            let citee = voulues.iter().any(|(n, _, _, _)| *n == m.nom);
             if d.complete && !citee && m.cle != ici {
                 if d.retirer {
                     let (ordres, noms) = self.relever(&mut r, &m)?;
@@ -741,7 +762,9 @@ impl Cluster {
                 }
             }
         }
-        for (nom, carte, i) in voulues {
+        let mut entrees = Vec::new();
+        for (nom, carte, i, entree) in voulues {
+            entrees.extend(entree.map(|e| (nom.clone(), e)));
             let role = if i.temoin {
                 Role::Temoin
             } else {
@@ -797,6 +820,16 @@ impl Cluster {
                     }
                     r.ajouter(nom, carte.cle, role, carte.adresses);
                 }
+            }
+        }
+        // Après les inscriptions : toute machine déjà là reste exposée quand la
+        // première est cachée.
+        for (nom, entree) in entrees {
+            if let Some(m) = r.nommee(nom.as_str()).map(|m| m.id)
+                && r.exposer(m, entree)
+            {
+                b.inchangees.retain(|n| *n != nom.as_str());
+                b.entrees.push(nom.to_string());
             }
         }
         if !sorties.is_empty() {
@@ -1355,6 +1388,8 @@ impl Cluster {
                     },
                     refus: p.and_then(|p| p.refus.clone()),
                     adresses: n.adresses.clone(),
+                    entree: r.entree(n.id).is_some(),
+                    repartiteurs: r.entree(n.id).unwrap_or_default(),
                 }
             })
             .collect()
@@ -2206,6 +2241,9 @@ impl Noeuds for Cluster {
     fn port(&self, nom: String, port: u16) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async move { self.changer_port(&nom, port).await })
     }
+    fn entree(&self, nom: String, e: Exposition) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async move { self.changer_entree(&nom, &e).await })
+    }
     fn ordre(&self, noms: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async move { self.changer_ordre(&noms).await })
     }
@@ -2214,6 +2252,9 @@ impl Noeuds for Cluster {
     }
     fn lister(&self) -> Vec<NoeudVu> {
         self.vues()
+    }
+    fn caa(&self) -> BTreeMap<String, CaaVu> {
+        self.caa_connus()
     }
     fn sauvegarde(&self) -> Option<Sauvegarde> {
         self.sauvegarde()

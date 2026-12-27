@@ -17,6 +17,7 @@ use std::time::Duration;
 use noeuds::*;
 use proxy::visites::service as serveur;
 use proxy::{pebble, request};
+use tokio::io::AsyncWriteExt;
 
 /// Site `nom` de `maison` sur la machine `node`, servi au port `port`.
 fn site(m: &Machine, nom: &str, node: Option<&str>, port: u16, http: &str) {
@@ -87,6 +88,32 @@ async fn every_entrance_reaches_every_site() {
             .await;
         }
     }
+    // Un répartiteur devant `a` dit qui est le visiteur ; `b`, cachée, sert
+    // toujours son réseau privé.
+    let entrees = |m: &Machine| m.noeuds().iter().filter(|n| n["entree"] == true).count();
+    assert_eq!(entrees(&a), 3);
+    refuse(
+        &a.ruche(&["node", "entree", "b", "non", "--repartiteur", "127.0.0.1"]),
+        "R1530",
+    );
+    let dit = a.ok(&["node", "entree", "b", "non"]);
+    let vues = a.noeuds();
+    let moi = vues.iter().find(|n| n["ici"] == true).unwrap()["nom"].clone();
+    let moi = moi.as_str().unwrap();
+    assert!(dit.contains(&format!("doit mener à {moi} ou c")), "{dit}");
+    a.ok(&["node", "entree", moi, "oui", "--repartiteur", "127.0.0.1"]);
+    jusqua("choix connu de b", || entrees(&b) == 2);
+    assert!(b.ok(&["node"]).contains("répartiteur 127.0.0.1"));
+    assert_eq!(en_clair(&b, "web.example.org").await.unwrap().status, 200);
+    assert!(en_clair(&a, "api.example.org").await.is_none());
+    let entree = SocketAddr::from(([127, 0, 0, 1], a.entree.as_ref().unwrap().http));
+    let mut s = tokio::net::TcpStream::connect(entree).await.unwrap();
+    s.write_all(b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c\xcb\0\x71\x09\x7f\0\0\x01\x9c\x40\0\x50")
+        .await
+        .unwrap();
+    let r = request(&mut s, "api.example.org", "/").await.unwrap();
+    assert_eq!(r.body, "x-forwarded-for: 203.0.113.9");
+    a.ok(&["node", "entree", moi, "oui"]);
     // Machine éteinte : son site répond une erreur, les autres continuent.
     drop(b);
     jusqua_async("absence", async || {

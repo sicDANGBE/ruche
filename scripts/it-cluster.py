@@ -24,6 +24,16 @@ DEPOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOSSIER = tempfile.mkdtemp(prefix="it-cluster-")
 P = "rcit-"  # préfixe de nos espaces réseau
 ADRESSES = {"dsm01": "192.168.50.20", "pc": "192.168.50.30", "ionos": "203.0.113.10"}
+# Répartiteur de charge réduit à une demande : en-tête PROXY v2, puis HTTP.
+REPARTITEUR = r"""
+import socket, sys
+s = socket.create_connection((sys.argv[1], 80), 5)
+s.sendall(bytes.fromhex("0d0a0d0a000d0a515549540a2111000c" + "c6336407" + "cb00710a" + "9c400050"))
+s.sendall(f"GET / HTTP/1.0\r\nHost: {sys.argv[2]}\r\n\r\n".encode())
+r = b"".join(iter(lambda: s.recv(4096), b"")).decode()
+tete, _, corps = r.partition("\r\n\r\n")
+print(corps, tete.split()[1] if tete else "000", end="")
+"""
 demons = {}
 serveurs = []
 # Élection en 3 s au lieu de 15, retour du maître en 1 min au lieu de 5.
@@ -186,6 +196,11 @@ def demander(ns, entree, site):
     return dans(ns, f"{curl} http://{site}.example.org/", code=None)
 
 
+def repartir(ns, entree, site):
+    """Comme `demander`, amené par un répartiteur pour 198.51.100.7."""
+    return dans(ns, f"{sys.executable} -c '{REPARTITEUR}' {entree} {site}.example.org", code=None)
+
+
 def sites():
     """Un site par machine, demandé par chacune des trois entrées."""
     for m in ADRESSES:
@@ -228,6 +243,20 @@ port = 8080
                 attendu = f"{m} pour {ici} 200"
                 attendre(f"{site} par {e}", lambda: demander(ns, ADRESSES[e], site) == attendu)
     dire("chaque site répond par chaque entrée, dsm01 et le PC restant cachés derrière la box")
+    # Cachée, ionos ne sert plus Internet, mais reste reliée.
+    ruche("dsm01", "node", "entree", "ionos", "non")
+    attendre("ionos cachée", lambda: demander("net", ADRESSES["ionos"], "vitrine").endswith("000"))
+    voit("ionos", *ADRESSES)
+    ruche("dsm01", "node", "entree", "ionos", "oui")
+    attendre("ionos exposée", lambda: demander("net", ADRESSES["ionos"], "vitrine").endswith("200"))
+    # Un répartiteur dit qui il amène.
+    ruche("dsm01", "node", "entree", "ionos", "oui", "--repartiteur", "203.0.113.66")
+    attendu = "dsm01 pour 198.51.100.7 200"
+    attendre("répartiteur", lambda: repartir("net", ADRESSES["ionos"], "photos") == attendu)
+    assert demander("net", ADRESSES["ionos"], "photos").endswith("000")
+    ruche("dsm01", "node", "entree", "ionos", "oui")
+    attendre("ionos sans répartiteur", lambda: demander("net", ADRESSES["ionos"], "photos").endswith("200"))
+    dire("une machine cachée ne sert plus Internet ; un répartiteur déclaré donne le visiteur")
 
 
 def coupure():

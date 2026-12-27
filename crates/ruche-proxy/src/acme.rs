@@ -158,6 +158,18 @@ impl CertStore {
         self.storage.account()
     }
 
+    /// Adresse du compte chez l'autorité ; `None` : pas encore ouvert, ou
+    /// illisible pour l'instant.
+    pub fn account_uri(&self) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Compte {
+            id: String,
+        }
+        let cle = self.storage.account();
+        let clair = self.vault.open(&cle, &self.storage.load(&cle)?).ok()?;
+        Some(serde_json::from_slice::<Compte>(&clair).ok()?.id)
+    }
+
     /// Charge en mémoire le certificat stocké de `host`. Faux s'il n'y en a pas.
     pub fn load(&self, host: &str) -> Result<bool, AcmeError> {
         let key = cert_key(host);

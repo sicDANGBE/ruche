@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Weak;
 use std::time::Duration;
 
-use ruche_api::{EtatMachine, EtatRecu};
+use ruche_api::{CaaVu, EtatMachine, EtatRecu};
 use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath};
 use ruche_lien::{Machine, Role};
@@ -45,7 +45,23 @@ impl Cluster {
         Ok(EtatMachine {
             services: o.services(),
             memoire: o.memory(),
+            caa: verrou(&self.caa).clone(),
         })
+    }
+
+    /// Retient les sites de cette machine que le DNS protège mal.
+    pub fn noter_caa(&self, caa: BTreeMap<String, CaaVu>) {
+        *verrou(&self.caa) = caa;
+    }
+
+    /// Ceux de toutes les machines, d'après leur dernier état.
+    pub(super) fn caa_connus(&self) -> BTreeMap<String, CaaVu> {
+        let r = self.registre.lire();
+        let releves = verrou(&self.releves);
+        let inscrite = |id| r.as_ref().is_some_and(|r| r.numero(id).is_some());
+        let autres = releves.iter().filter(|(id, _)| inscrite(**id));
+        let autres = autres.flat_map(|(_, r)| r.etat.caa.clone());
+        autres.chain(verrou(&self.caa).clone()).collect()
     }
 
     /// Réponse à une autre machine. Un témoin n'a pas à savoir ce que font
@@ -220,6 +236,7 @@ mod tests {
                     .collect(),
             ),
             memoire: None,
+            caa: BTreeMap::new(),
         };
         assert!(!arrive(&etat, &s, &la_bas(None)), "pas encore vu");
         assert!(!arrive(&etat, &s, &la_bas(Some(0))), "démarre");

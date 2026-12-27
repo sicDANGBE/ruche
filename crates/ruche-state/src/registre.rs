@@ -1,6 +1,7 @@
 //! Registre du cluster : machines admises, rôles, ordre de reprise.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use ruche_core::Name;
 use ruche_lien::{Annuaire, ClePublique, Machine, Role};
@@ -31,6 +32,10 @@ pub struct Registre {
     /// Machines qui reçoivent les autres sur un port réservé, en plus du 443.
     #[serde(default)]
     pub ports: BTreeMap<u64, u16>,
+    /// Machines exposées sur Internet, et les répartiteurs de charge devant
+    /// chacune ; `None` : jamais choisi, toutes le sont.
+    #[serde(default)]
+    pub entrees: Option<BTreeMap<u64, Vec<IpAddr>>>,
 }
 
 impl Registre {
@@ -50,6 +55,7 @@ impl Registre {
                 adresses,
             }],
             ports: BTreeMap::new(),
+            entrees: None,
         }
     }
 
@@ -208,6 +214,40 @@ impl Registre {
         self.ordre.retain(|i| *i != id);
         self.machines.retain(|m| m.id != id);
         self.ports.remove(&id);
+        if let Some(e) = &mut self.entrees {
+            e.remove(&id);
+        }
+    }
+
+    /// Répartiteurs devant une machine exposée ; `None` : elle est cachée.
+    pub fn entree(&self, id: u64) -> Option<Vec<IpAddr>> {
+        match &self.entrees {
+            None => Some(Vec::new()),
+            Some(e) => e.get(&id).cloned(),
+        }
+    }
+
+    /// Expose une machine, derrière ces répartiteurs, ou la cache (`None`) ;
+    /// faux si c'est déjà le cas. Les autres restent comme elles sont, et une
+    /// machine inscrite ensuite sera cachée.
+    pub fn exposer(&mut self, id: u64, entree: Option<Vec<IpAddr>>) -> bool {
+        let entree = entree.map(|mut r| {
+            r.iter_mut().for_each(|ip| *ip = ip.to_canonical());
+            r.sort_unstable();
+            r.dedup();
+            r
+        });
+        if self.entree(id) == entree {
+            return false;
+        }
+        let toutes = self.machines.iter().map(|m| (m.id, Vec::new()));
+        let choisies = self.entrees.get_or_insert_with(|| toutes.collect());
+        match entree {
+            Some(r) => choisies.insert(id, r),
+            None => choisies.remove(&id),
+        };
+        self.revision += 1;
+        true
     }
 
     /// Change les adresses d'une machine ; faux si rien ne change. Un port
@@ -301,6 +341,32 @@ mod tests {
         assert!(r.par_cle(&k(3)).is_none());
         assert_eq!(r.ajouter(n("pc"), k(4), Role::Confiance, vec![]), 4);
         assert_eq!(r.revision, 5);
+    }
+
+    #[test]
+    fn every_machine_is_an_entrance_until_one_is_hidden() {
+        let mut r = Registre::nouveau(n("dsm01"), k(1), vec![]);
+        let vps = r.ajouter(n("ionos"), k(2), Role::Temoin, vec![]);
+        assert_eq!((r.entree(1), r.entree(vps)), (Some(vec![]), Some(vec![])));
+        let avant = r.clone();
+        assert!(!r.exposer(vps, Some(vec![])), "déjà exposée");
+        assert_eq!(r, avant);
+        // Exposer l'une ne cache pas les autres.
+        let lb: IpAddr = "10.0.0.5".parse().unwrap();
+        let lb6: IpAddr = "::ffff:10.0.0.5".parse().unwrap();
+        assert!(r.exposer(vps, Some(vec![lb6, lb])));
+        assert_eq!((r.entree(1), r.entree(vps)), (Some(vec![]), Some(vec![lb])));
+        assert!(r.exposer(1, None) && !r.exposer(1, None));
+        assert_eq!(r.revision, avant.revision + 2);
+        // Le choix est fait : une nouvelle machine ne s'expose pas seule.
+        let pc = r.ajouter(n("pc"), k(3), Role::Confiance, vec![]);
+        assert_eq!((r.entree(1), r.entree(pc)), (None, None));
+        r.retirer(vps);
+        assert_eq!(r.entree(vps), None);
+        // Un registre d'avant ce réglage.
+        let mut ancien = serde_json::to_value(&avant).unwrap();
+        ancien.as_object_mut().unwrap().remove("entrees");
+        assert_eq!(serde_json::from_value::<Registre>(ancien).unwrap(), avant);
     }
 
     #[test]

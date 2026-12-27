@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,8 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::https::directe;
-use crate::porche::{Porche, Reprise};
+use crate::porche::{Origine, Porche, Reprise, Visite};
 use crate::table::{EgressDenied, RouteTable};
 
 /// Port du proxy de sortie sur la passerelle de chaque pont.
@@ -170,7 +170,11 @@ impl Egress {
         if let Some(p) = porche.filter(|_| table.repond(&host, port)) {
             self.compter(ns, host);
             tcp.write_all(ETABLIE).await?;
-            let visite = directe(&tcp, peer);
+            let visite = Visite {
+                visiteur: peer,
+                fd: tcp.as_raw_fd(),
+                origine: Origine::Directe,
+            };
             p.recevoir(port, Reprise { lus, io: tcp }, visite).await;
             return Ok(());
         }

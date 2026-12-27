@@ -4,7 +4,7 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::io::{Error, Result};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,7 +14,7 @@ use ruche_proxy::certs::StaticCerts;
 use ruche_proxy::egress::Egress;
 use ruche_proxy::table::{EgressNamespace, EgressRule, HttpsRoute, TlsRoute};
 use ruche_proxy::{
-    IngressConfig, Octets, Origine, Ouverture, Porche, Relais, RouteTable, Tete, Visite,
+    Entree, IngressConfig, Octets, Origine, Ouverture, Porche, Relais, RouteTable, Tete, Visite,
     aucune_machine,
 };
 use support::visites::{HOST, adresse_vue, gros_envoi, service, websocket};
@@ -30,6 +30,7 @@ struct Lien {
     /// Ce qui passe est cru, ou vient d'un témoin.
     temoin: bool,
     passees: Mutex<Vec<(u64, Tete)>>,
+    entree: Mutex<Entree>,
 }
 
 impl Relais for Lien {
@@ -49,6 +50,9 @@ impl Relais for Lien {
             tokio::spawn(async move { vers.recevoir(tete.port, la, visite).await });
             Ok(Box::new(ici) as Box<dyn Octets>)
         })
+    }
+    fn entree(&self) -> Entree {
+        self.entree.lock().unwrap().clone()
     }
 }
 
@@ -379,4 +383,98 @@ async fn container_reaches_a_site_of_another_machine() {
     let mut s = Client::new(&pki).sur(s, HOST).await.unwrap();
     assert_eq!(request(&mut s, HOST, "/").await.unwrap().status, 200);
     assert_eq!(sortie.counters().values().sum::<u64>(), 1);
+}
+
+/// Se présente à `vers` comme un répartiteur qui amène `visiteur`.
+async fn annonce(vers: SocketAddr, visiteur: &str) -> TcpStream {
+    let v: SocketAddrV4 = format!("{visiteur}:40000").parse().unwrap();
+    let mut s = TcpStream::connect(vers).await.unwrap();
+    let mut e = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c".to_vec();
+    e.extend(v.ip().octets());
+    e.extend([127, 0, 0, 1]);
+    e.extend(v.port().to_be_bytes());
+    e.extend(vers.port().to_be_bytes());
+    s.write_all(&e).await.unwrap();
+    s
+}
+
+fn repartiteurs(exposee: bool) -> Entree {
+    Entree {
+        exposee,
+        repartiteurs: vec!["127.0.0.1".parse().unwrap()],
+    }
+}
+
+/// Cachée, une machine sert le réseau privé et ce que les entrées lui passent,
+/// pas un visiteur venu droit d'Internet.
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_machine_ignores_internet_visitors() {
+    let pki = Pki::new();
+    let (lien, _a, b) = duo(&pki, service().await, HttpMode::Clear).await;
+    *lien.entree.lock().unwrap() = repartiteurs(false);
+    let c = Client::new(&pki);
+    for (ip, servi) in [("192.168.1.7", true), ("203.0.113.9", false)] {
+        let https = async {
+            let mut s = c.sur(annonce(b.https, ip).await, HOST).await?;
+            request(&mut s, HOST, "/").await
+        };
+        assert_eq!(https.await.is_ok(), servi, "443 depuis {ip}");
+        let mut s = annonce(b.http, ip).await;
+        let r = request(&mut s, HOST, "/").await;
+        assert_eq!(r.is_ok_and(|r| r.status == 200), servi, "80 depuis {ip}");
+    }
+    let tete = Tete {
+        visiteur: "203.0.113.9:4000".parse().unwrap(),
+        port: 443,
+    };
+    let mut s = c.sur(lien.ouvrir(2, tete).await.unwrap(), HOST).await;
+    let r = request(s.as_mut().unwrap(), HOST, "/").await.unwrap();
+    assert_eq!(r.body, "x-forwarded-for: 203.0.113.9");
+}
+
+/// Deux entrées derrière un répartiteur mènent au même service, qui voit le
+/// vrai visiteur.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_entrances_reach_the_same_hidden_service() {
+    let pki = Pki::new();
+    let (lien, a, _b) = duo(&pki, service().await, HttpMode::Refuse).await;
+    let la = table(vec![route(HOST, HttpMode::Refuse, None, &[2])]);
+    let c = machine(&lien, 3, StaticCerts::default(), la).await;
+    *lien.entree.lock().unwrap() = repartiteurs(true);
+    for entree in [a.https, c.https] {
+        let s = annonce(entree, "203.0.113.9").await;
+        let mut s = Client::new(&pki).sur(s, HOST).await.unwrap();
+        let r = request(&mut s, HOST, "/").await.unwrap();
+        assert_eq!(r.body, "x-forwarded-for: 203.0.113.9");
+    }
+}
+
+/// Un en-tête ne vaut que du répartiteur déclaré, et lui doit en donner un.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_header_read_from_declared_balancer_only() {
+    let pki = Pki::new();
+    let (lien, a, _b) = duo(&pki, service().await, HttpMode::Clear).await;
+    let c = Client::new(&pki);
+    let forge = annonce(a.https, "203.0.113.9").await;
+    assert!(c.sur(forge, HOST).await.is_err(), "répartiteur non déclaré");
+    assert_eq!(c.get(a.https, HOST, "/").await.unwrap().status, 200);
+    *lien.entree.lock().unwrap() = repartiteurs(true);
+    assert!(c.get(a.https, HOST, "/").await.is_err(), "en-tête absent");
+}
+
+/// Un en-tête coupé, ou jamais envoyé, ne tient pas la connexion ouverte.
+#[tokio::test(flavor = "multi_thread")]
+async fn truncated_proxy_header_does_not_block() {
+    let pki = Pki::new();
+    let (lien, a, _b) = duo(&pki, service().await, HttpMode::Clear).await;
+    *lien.entree.lock().unwrap() = repartiteurs(true);
+    let debut = Instant::now();
+    let mut s = TcpStream::connect(a.https).await.unwrap();
+    s.write_all(b"\r\n\r\n\0\r\nQUIT\n\x21").await.unwrap();
+    // Les autres visiteurs n'attendent pas.
+    let autre = annonce(a.https, "203.0.113.9").await;
+    Client::new(&pki).sur(autre, HOST).await.unwrap();
+    assert!(debut.elapsed() < Duration::from_millis(900));
+    assert_eq!(s.read(&mut [0; 8]).await.unwrap_or(0), 0);
+    assert!(debut.elapsed() < Duration::from_secs(3));
 }

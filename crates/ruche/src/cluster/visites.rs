@@ -7,8 +7,8 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ruche_lien::{Flux, Machine, Role};
-use ruche_proxy::{Octets, Origine, Ouverture, Porche, Relais, Tete, Visite};
+use ruche_lien::{Annuaire, Flux, Machine, Role};
+use ruche_proxy::{Entree, Octets, Origine, Ouverture, Porche, Relais, Tete, Visite};
 use ruche_state::Command;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::OwnedSemaphorePermit;
@@ -67,12 +67,33 @@ impl Relais for Passeur {
             c.transmettre(machine, tete).await
         })
     }
+
+    fn entree(&self) -> Entree {
+        let cluster = self.0.upgrade();
+        cluster.map(|c| c.entree_ici()).unwrap_or_default()
+    }
 }
 
 impl Cluster {
     /// De quoi passer des visiteurs aux autres machines.
     pub fn relais(&self) -> Arc<dyn Relais> {
         Arc::new(Passeur(self.moi.clone()))
+    }
+
+    /// Ce que cette machine accepte d'Internet. Seule, ou pas encore inscrite :
+    /// tout.
+    fn entree_ici(&self) -> Entree {
+        let choix = || {
+            let r = self.registre.lire().filter(|r| !r.attend())?;
+            Some(r.entree(r.par_cle(&verrou(&self.marche).as_ref()?.cle)?.id))
+        };
+        match choix() {
+            None => Entree::default(),
+            Some(e) => Entree {
+                exposee: e.is_some(),
+                repartiteurs: e.unwrap_or_default(),
+            },
+        }
     }
 
     /// Donne l'entrée où servir les visiteurs que les autres transmettent.

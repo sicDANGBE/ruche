@@ -88,12 +88,13 @@ impl Drop for TlsPorts {
 
 async fn serve_port(l: TcpListener, port: u16, porche: Arc<Porche>) {
     loop {
-        let (tcp, visiteur) = accepter(&l).await;
+        let (mut tcp, de) = accepter(&l).await;
         let porche = porche.clone();
         tokio::spawn(async move {
             let _ = tcp.set_nodelay(true);
-            let visite = directe(&tcp, visiteur);
-            porche.recevoir(port, tcp, visite).await;
+            if let Some(visite) = directe(&porche, &mut tcp, de).await {
+                porche.recevoir(port, tcp, visite).await;
+            }
         });
     }
 }

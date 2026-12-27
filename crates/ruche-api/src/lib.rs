@@ -27,8 +27,8 @@ pub use images::{Admitted, Harden, Hardened, Images, NoImages};
 pub use inspect::SignalError;
 pub use mfa::{Clock, Mfa, MfaRefusal};
 pub use noeud::{
-    Arrivee, Bilan, CarteVue, EtatMachine, EtatRecu, Exclusion, Inscription, Inscriptions,
-    NoeudError, NoeudVu, Noeuds, SansNoeuds, Sauvegarde, Sauvetage,
+    Arrivee, Bilan, CaaVu, CarteVue, EtatMachine, EtatRecu, Exclusion, Exposition, Inscription,
+    Inscriptions, NoeudError, NoeudVu, Noeuds, SansNoeuds, Sauvegarde, Sauvetage,
 };
 pub use placer::{machine, nom_partage};
 pub use rekey::RekeyError;

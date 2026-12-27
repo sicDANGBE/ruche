@@ -18,6 +18,7 @@ mod rendu;
 mod secret;
 mod status;
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -637,7 +638,8 @@ pub enum NodeAction {
     /// Tout passe, ou rien ne change. Le relancer ne change rien.
     Apply {
         /// Fichier : une table `[machines.<nom>]` par machine, avec `carte`,
-        /// et `temoin = true` pour un témoin.
+        /// `temoin = true` pour un témoin, `entree = false` pour une machine
+        /// cachée d'Internet.
         #[arg(short, long, value_name = "FICHIER")]
         file: PathBuf,
         /// Retire les machines absentes du fichier, et remplace celles dont la
@@ -683,6 +685,24 @@ pub enum NodeAction {
         /// vote et garde une copie chiffrée, rien d'autre.
         #[arg(value_parser = ["confiance", "temoin"])]
         role: String,
+    },
+    /// Expose une machine sur Internet, ou la cache.
+    ///
+    /// Une machine exposée reçoit les visiteurs de tous les sites du cluster,
+    /// et les passe encore chiffrés à celle qui a le site. Une machine cachée
+    /// ne sert que son réseau privé et les autres machines.
+    Entree {
+        /// Machine.
+        #[arg(add = Noms::new(complete::nodes))]
+        nom: String,
+        /// `oui` : exposée ; `non` : cachée.
+        #[arg(value_parser = ["oui", "non"])]
+        exposee: String,
+        /// Adresse d'un répartiteur de charge devant elle ; répétable. Il doit
+        /// laisser passer le TCP sans le déchiffrer, avec le protocole PROXY
+        /// version 2.
+        #[arg(long, value_name = "ADRESSE IP")]
+        repartiteur: Vec<IpAddr>,
     },
     /// Fait passer les liens entre machines par un port réservé.
     ///
@@ -732,6 +752,15 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(NodeAction::Role { nom, role }),
             ..
         } => noeud::role(&api, nom, role == "temoin").await,
+        Commande::Node {
+            action:
+                Some(NodeAction::Entree {
+                    nom,
+                    exposee,
+                    repartiteur,
+                }),
+            ..
+        } => noeud::entrance(&api, nom, exposee == "oui", repartiteur).await,
         Commande::Node {
             action: Some(NodeAction::Port { nom, port }),
             ..

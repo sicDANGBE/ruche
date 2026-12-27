@@ -18,10 +18,12 @@ mod ratelimit;
 pub mod table;
 pub mod tcp;
 pub mod validate;
+mod visiteur;
 
 pub use error::ProxyError;
 pub use porche::{Octets, Origine, Ouverture, Porche, Relais, Tete, Visite};
 pub use table::RouteTable;
+pub use visiteur::Entree;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

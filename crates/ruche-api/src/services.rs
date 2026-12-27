@@ -782,6 +782,7 @@ mod tests {
             etat: crate::noeud::EtatMachine {
                 services: Some([("a/web".to_owned(), v)].into()),
                 memoire: None,
+                ..Default::default()
             },
             il_y_a,
         };
