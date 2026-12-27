@@ -1,0 +1,592 @@
+//! Le démon et ce qu'il est seul à savoir : services, certificats, machines.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use ruche_api::{ApiClient, ClientError};
+use ruche_journal::Entry;
+use serde_json::Value;
+
+use super::Theme::{Certificats, Demon, Machines, Services};
+use super::machine::{DELAI, Machine};
+use super::{Bilan, Constat, Gravite, Theme, duree, nombre};
+
+const JOUR: u64 = 86_400;
+
+/// Pourquoi le démon n'a rien dit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Muet {
+    /// Personne n'écoute.
+    Absent,
+    /// Il a pris l'appel, sans répondre.
+    Fige,
+    /// Ce compte n'a pas le droit de l'appeler.
+    Interdit,
+    Autre(String),
+}
+
+/// Réponses du démon.
+#[derive(Debug)]
+pub struct Reponses {
+    pub statut: Result<Value, Muet>,
+    pub delai: Duration,
+    /// `None` : non demandé, ou réservé à l'administrateur.
+    pub sante: Option<Value>,
+    pub noeuds: Option<Value>,
+}
+
+/// Interroge le démon, en 5 s au plus.
+pub async fn interroger(socket: &Path) -> Reponses {
+    let api = ApiClient::new(socket);
+    let demande = async |chemin: &str| {
+        let r = tokio::time::timeout(DELAI, api.request("GET", chemin, None, &[])).await;
+        match r {
+            Err(_) => Err(Muet::Fige),
+            Ok(Err(ClientError::Connect { source, .. })) => Err(match source.kind() {
+                std::io::ErrorKind::PermissionDenied => Muet::Interdit,
+                _ => Muet::Absent,
+            }),
+            Ok(Err(e)) => Err(Muet::Autre(e.to_string())),
+            Ok(Ok((200, b))) => serde_json::from_slice(&b).map_err(|e| Muet::Autre(e.to_string())),
+            Ok(Ok((401 | 403, _))) => Err(Muet::Interdit),
+            Ok(Ok((s, _))) => Err(Muet::Autre(format!("réponse {s}"))),
+        }
+    };
+    let debut = Instant::now();
+    let statut = async { (demande("/v1/status").await, debut.elapsed()) };
+    let ((statut, delai), sante, noeuds) =
+        futures::join!(statut, demande("/v1/sante"), demande("/v1/noeuds"));
+    Reponses {
+        statut,
+        delai,
+        sante: sante.ok(),
+        noeuds: noeuds.ok(),
+    }
+}
+
+/// `systemctl show ruche.service`
+fn unite(m: &Machine) -> BTreeMap<String, String> {
+    let champs =
+        "--property=LoadState,ActiveState,NRestarts,Result,MainPID,ActiveEnterTimestampMonotonic";
+    let r = m.lancer("systemctl", &["show", "ruche.service", champs]);
+    let t = r.map(|s| s.texte).unwrap_or_default();
+    let l = t.lines().filter_map(|l| l.split_once('='));
+    l.map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+}
+
+/// Rend vrai si le démon tourne.
+pub fn examiner(m: &Machine, r: &Reponses, erreurs: &[Entry], b: &mut Bilan) -> bool {
+    let u = unite(m);
+    let champ = |k: &str| u.get(k).map(String::as_str).unwrap_or("");
+    let relances: u64 = champ("NRestarts").parse().unwrap_or(0);
+    let pid = champ("MainPID");
+    let statut = match &r.statut {
+        Ok(s) => s,
+        Err(Muet::Interdit) => {
+            b.non_vu(Demon, "ce compte n'a pas le droit d'interroger Ruche");
+            return true;
+        }
+        Err(e) => {
+            b.constats.push(muet(m, e, &champ, relances, erreurs));
+            return *e != Muet::Absent;
+        }
+    };
+    let verrou = statut["verrouille"] == true;
+    let etat = if verrou {
+        "verrouillé"
+    } else {
+        "déverrouillé"
+    };
+    b.bien(
+        Demon,
+        format!("en marche, {etat}, réponse en {} ms", r.delai.as_millis()),
+    );
+    if verrou {
+        b.constats.push(
+            Constat::new("R1611", Demon, "Ruche est verrouillé")
+                .detail("C'est normal après chaque démarrage. Ce qui tournait continue, mais les secrets sont fermés et les sites ne répondent pas en HTTPS.")
+                .remede("`sudo ruche unlock`, avec 2 parts de la clé maître"),
+        );
+    }
+    let remplace = std::fs::read_link(m.chemin(&format!("/proc/{pid}/exe")))
+        .is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"));
+    if remplace {
+        b.constats.push(
+            Constat::new("W1612", Demon, "Ruche a été mis à jour, mais l'ancien tourne encore")
+                .remede("`sudo systemctl restart ruche`, puis `sudo ruche unlock` ; les conteneurs continuent"),
+        );
+    }
+    let marche = m.lire("/proc/uptime").and_then(|u| {
+        let u: f64 = u.split(' ').next()?.parse().ok()?;
+        let depuis: u64 = champ("ActiveEnterTimestampMonotonic").parse().ok()?;
+        Some((u as u64).saturating_sub(depuis / 1_000_000))
+    });
+    if relances >= 3 && marche.is_some_and(|s| s < 3600) {
+        let c = Constat::new("W1613", Demon, "Ruche redémarre souvent").detail(format!(
+            "{relances} arrêts anormaux ; il tourne depuis {}.",
+            duree(marche.unwrap_or(0))
+        ));
+        b.constats.push(
+            dernieres(m, c, erreurs).remede("la raison est dans `sudo ruche logs --niveau erreur`"),
+        );
+    }
+    true
+}
+
+/// Les erreurs du jour les plus récentes.
+fn dernieres(m: &Machine, mut c: Constat, erreurs: &[Entry]) -> Constat {
+    let recent = |e: &&Entry| m.maintenant().saturating_sub(e.at_ms / 1000) < JOUR;
+    for e in erreurs.iter().rev().filter(recent).take(2) {
+        let il_y_a = duree(m.maintenant().saturating_sub(e.at_ms / 1000));
+        let l = e.text.lines().next().unwrap_or("");
+        c = c.detail(format!("Il y a {il_y_a} : {l}"));
+    }
+    c
+}
+
+fn muet<'a>(
+    m: &Machine,
+    e: &Muet,
+    champ: &dyn Fn(&str) -> &'a str,
+    relances: u64,
+    erreurs: &[Entry],
+) -> Constat {
+    let c = |t: &str| Constat::new("R1610", Demon, t);
+    if *e == Muet::Fige {
+        let pid = champ("MainPID");
+        let etat = m.lire(&format!("/proc/{pid}/stat")).unwrap_or_default();
+        // `12 (ruche) D 1 …`
+        let bloque = etat
+            .rsplit_once(") ")
+            .is_some_and(|(_, r)| r.starts_with('D'));
+        let c = c("Ruche ne répond plus").detail(format!(
+            "Il a pris l'appel, puis rien en {} s.",
+            DELAI.as_secs()
+        ));
+        return match bloque {
+            true => c
+                .detail("Il attend une réponse du disque : c'est lui la cause.")
+                .remede("si le disque ne revient pas, redémarrez la machine"),
+            false => dernieres(m, c, erreurs)
+                .remede("`sudo systemctl restart ruche`, puis `sudo ruche unlock` ; les conteneurs continuent"),
+        };
+    }
+    if let Muet::Autre(e) = e {
+        return c("Ruche répond mal")
+            .detail(e.clone())
+            .remede("`sudo ruche logs`");
+    }
+    match (champ("LoadState"), champ("ActiveState")) {
+        ("not-found", _) => c("Ruche n'est pas installé sur cette machine")
+            .remede("https://github.com/sicDANGBE/ruche/blob/main/docs/guide-installation.md"),
+        (_, "active" | "activating") if relances > 0 => {
+            let c = c("Ruche s'arrête dès qu'il démarre").detail(format!(
+                "{} par systemd.",
+                nombre(relances as usize, "relance", "relances")
+            ));
+            dernieres(m, c, erreurs).remede("la raison est dans `sudo ruche logs --niveau erreur`")
+        }
+        (_, "active" | "activating") => {
+            c("Ruche démarre").remede("relancez `ruche doctor` dans une minute")
+        }
+        _ => {
+            let mut c = c("Ruche est arrêté");
+            if !["", "success"].contains(&champ("Result")) {
+                c = c.detail(format!(
+                    "Fin anormale, d'après systemd : {}.",
+                    champ("Result")
+                ));
+            }
+            dernieres(m, c, erreurs)
+                .detail("Les conteneurs déjà lancés continuent, sans surveillance.")
+                .remede("`sudo systemctl start ruche`, puis `sudo ruche unlock`")
+        }
+    }
+}
+
+fn texte(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+/// Une erreur d'écriture ou de lecture, telle que le noyau la nomme.
+fn du_disque(message: &str) -> bool {
+    // EIO, ENOSPC, EROFS
+    ["os error 5)", "os error 28)", "os error 30)"]
+        .iter()
+        .any(|e| message.contains(e))
+}
+
+pub fn services(statut: &Value, b: &mut Bilan) {
+    let tous = statut["services"].as_array().map(Vec::as_slice);
+    let mut prets = 0;
+    let mut sans_quota = Vec::new();
+    for s in tous.unwrap_or_default() {
+        if !s["arrete"].is_null() {
+            continue;
+        }
+        let (ns, n) = (texte(&s["namespace"]), texte(&s["nom"]));
+        let nom = format!("{ns}/{n}");
+        for a in s["avertissements"].as_array().into_iter().flatten() {
+            let a = texte(a);
+            if a.contains("taille non imposée") {
+                if !sans_quota.contains(&nom) {
+                    sans_quota.push(nom.clone());
+                }
+                continue;
+            }
+            b.constats.push(
+                Constat::new("W1620", Services, format!("{nom} : {a}")).remede(
+                    "augmentez `size` dans son fichier, puis `ruche apply` ; le service est relancé",
+                ),
+            );
+        }
+        let message = s["message"].as_str();
+        let pret = s["pretes"].as_u64().unwrap_or(0) > 0;
+        if pret && message.is_none() {
+            prets += 1;
+            continue;
+        }
+        // Une cause déjà trouvée l'explique : la dire une fois.
+        let cause = b.constats.iter_mut().find(|c| {
+            c.gravite == Gravite::Probleme
+                && match c.theme {
+                    Theme::Disque => message.is_some_and(du_disque),
+                    Theme::Demon => c.code == "R1611" && !pret,
+                    _ => false,
+                }
+        });
+        if let Some(c) = cause {
+            c.suites.push(format!("{nom} ne démarre pas"));
+            continue;
+        }
+        let (code, titre) = match (pret, message) {
+            (true, _) => (
+                "W1620",
+                format!("{nom} tourne, mais pas avec sa dernière version"),
+            ),
+            (false, Some(_)) => ("R1620", format!("{nom} ne marche pas")),
+            (false, None) => ("W1620", format!("{nom} n'est pas encore prêt")),
+        };
+        let mut c = Constat::new(code, Services, titre);
+        c.details = message
+            .into_iter()
+            .flat_map(str::lines)
+            .map(str::to_owned)
+            .collect();
+        b.constats.push(match message {
+            Some(_) => c.remede(format!("ce qu'il a écrit : `ruche logs {n} -n {ns}`")),
+            None => c.remede(format!(
+                "s'il vient d'être lancé, attendez une minute ; sinon : `ruche logs {n} -n {ns}`"
+            )),
+        });
+    }
+    if !sans_quota.is_empty() {
+        b.constats.push(
+            Constat::new("W1608", Theme::Disque, "la taille des volumes n'est pas imposée")
+                .detail(format!("Un volume peut remplir tout l'espace de Ruche : {}.", sans_quota.join(", ")))
+                .detail("Le disque de Ruche a été préparé sans quotas.")
+                .remede("arrête les services un moment ; voir « Limiter la taille des volumes » dans docs/guide-installation.md"),
+        );
+    }
+    if prets > 0 {
+        b.bien(Services, nombre(prets, "service prêt", "services prêts"));
+    }
+}
+
+pub fn certificats(sante: &Value, maintenant: u64, b: &mut Bilan) {
+    let tous = sante["certificats"].as_array().map(Vec::as_slice);
+    let mut bons: Vec<u64> = Vec::new();
+    for c in tous.unwrap_or_default() {
+        let hote = texte(&c["hote"]);
+        let expire = c["expire"].as_u64();
+        let reste = expire.map(|e| e.saturating_sub(maintenant));
+        let erreur = c["erreur"].as_str();
+        let (code, titre) = match (reste, erreur) {
+            (Some(0), _) => ("R1640", format!("{hote} : certificat expiré")),
+            (None, Some(_)) => (
+                "R1640",
+                format!("{hote} : Let's Encrypt refuse le certificat"),
+            ),
+            (Some(r), Some(_)) => (
+                "W1640",
+                format!("{hote} : renouvellement refusé, il reste {}", duree(r)),
+            ),
+            (Some(r), None) => {
+                bons.push(r);
+                continue;
+            }
+            (None, None) => {
+                b.bien(Certificats, format!("{hote} : première demande en cours"));
+                continue;
+            }
+        };
+        let mut k = Constat::new(code, Certificats, titre);
+        k.details = erreur
+            .into_iter()
+            .flat_map(str::lines)
+            .map(str::to_owned)
+            .collect();
+        if let Some(t) = c["prochain_essai"].as_u64() {
+            k = k.detail(format!(
+                "Prochain essai dans {}.",
+                duree(t.saturating_sub(maintenant))
+            ));
+        }
+        b.constats.push(
+            k.remede(format!("vérifiez que le nom {hote} mène à cette machine, et que le port 443 lui arrive d'Internet (box, hébergeur, pare-feu)")),
+        );
+    }
+    if let Some(premier) = bons.iter().min() {
+        b.bien(
+            Certificats,
+            format!(
+                "{}, le premier expire dans {}",
+                nombre(bons.len(), "valide", "valides"),
+                duree(*premier)
+            ),
+        );
+    }
+}
+
+pub fn machines(v: &Value, b: &mut Bilan) {
+    let toutes = v["noeuds"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let ici = toutes.iter().find(|n| n["ici"] == true);
+    let version = ici.map_or("", |n| texte(&n["version"]));
+    let mut presentes = 0;
+    for n in toutes.iter().filter(|n| n["ici"] != true) {
+        let nom = texte(&n["nom"]);
+        if let Some(r) = n["refus"].as_str() {
+            b.constats.push(
+                Constat::new("R1660", Machines, format!("{nom} refuse le lien"))
+                    .detail(r)
+                    .remede("voir « En cas de problème » dans docs/guide-cluster.md"),
+            );
+        } else if n["presente"] != true {
+            let depuis = n["vue_il_y_a"].as_u64();
+            let depuis = depuis.map_or(String::new(), |s| format!(" depuis {}", duree(s)));
+            b.constats.push(
+                Constat::new("W1660", Machines, format!("{nom} est absent{depuis}"))
+                    .detail("Éteinte, ou aucune des deux machines ne joint l'autre.")
+                    .remede(format!(
+                        "si {nom} est allumée : `sudo ruche doctor` sur elle, et son port 443"
+                    )),
+            );
+        } else {
+            presentes += 1;
+            let sienne = texte(&n["version"]);
+            if !sienne.is_empty() && !version.is_empty() && sienne != version {
+                b.constats.push(
+                    Constat::new(
+                        "W1660",
+                        Machines,
+                        format!("{nom} a une autre version de Ruche"),
+                    )
+                    .detail(format!("{sienne} là-bas, {version} ici."))
+                    .remede("mettez-les à jour, une à la fois : docs/guide-installation.md"),
+                );
+            }
+        }
+    }
+    if presentes > 0 {
+        b.bien(
+            Machines,
+            nombre(presentes, "machine reliée", "machines reliées"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const UNITE: &str = "systemctl show ruche.service --property=LoadState,ActiveState,NRestarts,Result,MainPID,ActiveEnterTimestampMonotonic";
+
+    fn reponses(statut: Result<Value, Muet>) -> Reponses {
+        Reponses {
+            statut,
+            delai: Duration::from_millis(4),
+            sante: None,
+            noeuds: None,
+        }
+    }
+
+    fn demon(unite: &str, statut: Result<Value, Muet>, erreurs: &[Entry]) -> Bilan {
+        let d = tempfile::tempdir().unwrap();
+        let mut m = Machine::fausse(d.path());
+        m.repond(UNITE, Ok(unite));
+        let p = d.path().join("proc/12");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("stat"), "12 (ruche) D 1 1").unwrap();
+        std::os::unix::fs::symlink("/usr/local/bin/ruche (deleted)", p.join("exe")).unwrap();
+        std::fs::write(d.path().join("proc/uptime"), "5000.12 1.0").unwrap();
+        let mut b = Bilan::default();
+        examiner(&m, &reponses(statut), erreurs, &mut b);
+        b
+    }
+
+    fn codes(b: &Bilan) -> Vec<&str> {
+        b.constats.iter().map(|c| c.code).collect()
+    }
+
+    fn service(nom: &str, pretes: u64, message: Option<&str>) -> Value {
+        json!({ "namespace": "perso", "nom": nom, "pretes": pretes, "message": message,
+                "arrete": null, "avertissements": [] })
+    }
+
+    #[test]
+    fn silent_daemon_says_why() {
+        let erreur = Entry {
+            at_ms: Machine::default().maintenant() * 1000 - 90_000,
+            level: ruche_journal::Level::Error,
+            text: "clé maître absente".into(),
+        };
+        let un = std::slice::from_ref(&erreur);
+        for (unite, muet, attendu) in [
+            ("LoadState=not-found", Muet::Absent, "pas installé"),
+            (
+                "LoadState=loaded\nActiveState=inactive\nResult=success",
+                Muet::Absent,
+                "est arrêté",
+            ),
+            (
+                "LoadState=loaded\nActiveState=activating\nNRestarts=9",
+                Muet::Absent,
+                "dès qu'il démarre",
+            ),
+            (
+                "LoadState=loaded\nActiveState=active\nMainPID=99",
+                Muet::Fige,
+                "ne répond plus",
+            ),
+        ] {
+            let b = demon(unite, Err(muet), un);
+            assert_eq!(codes(&b), ["R1610"], "{b:?}");
+            let c = &b.constats[0];
+            assert!(c.titre.contains(attendu), "{c:?}");
+            assert!(!c.remede.is_empty(), "{c:?}");
+            let cite = c
+                .details
+                .iter()
+                .any(|d| d == "Il y a 1 min : clé maître absente");
+            assert_eq!(cite, attendu != "pas installé", "{c:?}");
+        }
+        // Bloqué sur le disque : redémarrer le démon n'y changerait rien.
+        let b = demon("MainPID=12", Err(Muet::Fige), &[]);
+        assert!(
+            b.constats[0].remede[0].contains("redémarrez la machine"),
+            "{b:?}"
+        );
+        let b = demon("", Err(Muet::Interdit), &[]);
+        assert!(b.constats.is_empty() && b.non_vus.len() == 1);
+    }
+
+    #[test]
+    fn replaced_binary_and_restart_loop() {
+        let ok = || Ok(json!({ "verrouille": false }));
+        assert_eq!(codes(&demon("MainPID=12", ok(), &[])), ["W1612"]);
+        let u = "MainPID=9\nNRestarts=4\nActiveEnterTimestampMonotonic=4900000000";
+        assert_eq!(codes(&demon(u, ok(), &[])), ["W1613"]);
+        // Il tient depuis plus d'une heure : de l'histoire ancienne.
+        let u = "MainPID=9\nNRestarts=4\nActiveEnterTimestampMonotonic=1000000";
+        assert!(codes(&demon(u, ok(), &[])).is_empty());
+    }
+
+    #[test]
+    fn locked_ruche_explains_waiting_services() {
+        let mut b = demon("", Ok(json!({ "verrouille": true })), &[]);
+        let attend = Some("en attente : ruche verrouillé (lancez `ruche unlock`)");
+        services(
+            &json!({ "services": [service("web", 0, attend), service("db", 1, None)] }),
+            &mut b,
+        );
+        assert_eq!(codes(&b), ["R1611"]);
+        assert_eq!(b.constats[0].suites, ["perso/web ne démarre pas"]);
+    }
+
+    #[test]
+    fn services_blocked_by_the_disk_hang_under_it() {
+        let mut b = Bilan::default();
+        b.constats
+            .push(Constat::new("R1601", Theme::Disque, "disque"));
+        let eio = Some("error[R0602]: état : Input/output error (os error 5)");
+        let v = json!({ "services": [
+            service("db", 0, eio),
+            service("web", 0, Some("secret « a » absent")),
+        ] });
+        services(&v, &mut b);
+        assert_eq!(codes(&b), ["R1601", "R1620"], "{b:?}");
+        assert_eq!(b.constats[0].suites, ["perso/db ne démarre pas"]);
+        // Sans cause connue, l'erreur du service se montre.
+        let mut b = Bilan::default();
+        services(&json!({ "services": [service("db", 0, eio)] }), &mut b);
+        assert_eq!(codes(&b), ["R1620"]);
+    }
+
+    #[test]
+    fn stopped_old_and_starting_services() {
+        let mut arrete = service("a", 0, None);
+        arrete["arrete"] = json!("uid:0");
+        let mut plein = service("p", 1, None);
+        plein["avertissements"] = json!(["volume `data` presque plein : 9 Gio sur 10 Gio"]);
+        let mut sans = service("q", 1, None);
+        sans["avertissements"] = json!([
+            "volume `a` : taille non imposée, le disque de Ruche n'a pas de quotas",
+            "volume `b` : taille non imposée, le disque de Ruche n'a pas de quotas"
+        ]);
+        let v = json!({ "services": [
+            arrete, plein, sans, service("n", 0, None), service("v", 1, Some("échec")),
+        ] });
+        let mut b = Bilan::default();
+        services(&v, &mut b);
+        assert_eq!(codes(&b), ["W1620", "W1620", "W1620", "W1608"], "{b:?}");
+        assert!(b.constats[3].details[0].ends_with(": perso/q."), "{b:?}");
+        assert_eq!(b.bien, [(Services, "2 services prêts".into())]);
+    }
+
+    #[test]
+    fn refused_certificate_gives_reason_and_next_try() {
+        let v = json!({ "certificats": [
+            { "hote": "a.test", "expire": 1000 + 41 * JOUR },
+            { "hote": "b.test", "erreur": "error[R0721]: connexion refusée", "prochain_essai": 1240 },
+            { "hote": "c.test", "expire": 1000 + 5 * JOUR, "erreur": "x" },
+            { "hote": "d.test", "expire": 900 },
+            { "hote": "e.test" },
+        ] });
+        let mut b = Bilan::default();
+        certificats(&v, 1000, &mut b);
+        assert_eq!(codes(&b), ["R1640", "W1640", "R1640"], "{b:?}");
+        assert_eq!(
+            b.constats[0].details,
+            [
+                "error[R0721]: connexion refusée",
+                "Prochain essai dans 4 min."
+            ]
+        );
+        assert!(b.bien.contains(&(
+            Certificats,
+            "1 valide, le premier expire dans 41 jours".into()
+        )));
+    }
+
+    #[test]
+    fn absent_machine_and_version_gap() {
+        let v = json!({ "noeuds": [
+            { "nom": "dsm01", "ici": true, "presente": true, "version": "0.3.0" },
+            { "nom": "pc", "presente": false, "vue_il_y_a": 10_900 },
+            { "nom": "ionos", "presente": true, "version": "0.2.0" },
+            { "nom": "x", "presente": false, "refus": "versions trop éloignées" },
+        ] });
+        let mut b = Bilan::default();
+        machines(&v, &mut b);
+        assert_eq!(codes(&b), ["W1660", "W1660", "R1660"]);
+        assert_eq!(b.constats[0].titre, "pc est absent depuis 3 h");
+        machines(&json!({ "noeuds": [] }), &mut b);
+        assert_eq!(b.constats.len(), 3);
+    }
+}

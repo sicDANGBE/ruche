@@ -98,6 +98,9 @@ fn main() -> ExitCode {
     {
         return run_check(data, *allow_unencrypted_disk, &cli.socket);
     }
+    if let Commande::Doctor(a) = &cli.command {
+        return sante::doctor(a, &cli.socket);
+    }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

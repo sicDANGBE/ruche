@@ -1,0 +1,128 @@
+# Quand quelque chose ne va pas
+
+```sh
+sudo ruche doctor
+```
+
+La commande examine la machine, puis dit ce qui ne va pas, la cause d'abord, et quoi faire. Elle
+ne modifie rien, prend une dizaine de secondes au plus, et marche aussi quand Ruche est arrêté,
+verrouillé ou ne répond plus.
+
+| Signe | Sens |
+|---|---|
+| ✗ | un problème : quelque chose ne marche pas, ou des données sont en danger |
+| ⚠ | un avertissement : tout marche encore, à corriger bientôt |
+| ✓ | examiné, rien à signaler |
+| ? | **non examiné**, avec la raison |
+
+- Un seul thème : `ruche doctor disque` (ou `demon`, `systeme`, `reseau`, `services`,
+  `certificats`, `machines`).
+- `--detail` montre chaque contrôle réussi, `--json` sert aux scripts. Code de sortie : 0 rien,
+  1 avertissement, 2 problème, 3 rien n'a pu être vu.
+- **Demander de l'aide** : `sudo ruche doctor --rapport sante.txt` écrit un fichier sans nom de
+  domaine ni adresse IP. Les noms de vos services y restent : relisez-le avant de l'envoyer.
+- Pour l'état du câble et l'usure des disques : `sudo apt install smartmontools`.
+
+`doctor` ne fait passer aucun trafic d'essai et ne relit pas tout le disque : il ne voit que ce
+qui a déjà laissé une trace.
+
+## Disque en panne
+
+Codes `R1601`, `W1601` (erreurs vieilles de plus d'un jour), `R1606` et `W1606` (le disque annonce
+sa panne, ou fatigue), `R1607` (il ne répond plus ou n'est plus là).
+
+Un disque qui renvoie des erreurs peut lâcher d'un moment à l'autre, et chaque écriture l'use.
+**Copiez avant tout essai de réparation.**
+
+1. Arrêtez tout, services compris : `sudo ruche uninstall`. Les données sont gardées.
+   `systemctl stop ruche` ne suffit pas, car les conteneurs continueraient d'écrire.
+2. Copiez le fichier de Ruche sur un autre disque. `ddrescue` (paquet `gddrescue`) saute les
+   zones illisibles au lieu de s'arrêter :
+
+   ```sh
+   sudo ddrescue /srv/ssd/ruche.img /srv/autre/ruche.img /srv/autre/ruche.carte
+   ```
+
+3. Vérifiez **la copie**, jamais l'original : `sudo e2fsck -f /srv/autre/ruche.img`.
+4. Repartez dessus : `sudo ruche install --disque /srv/autre/ruche.img`, puis `sudo ruche unlock`.
+5. Vérifiez vos bases avec leurs propres outils avant d'effacer l'ancien disque.
+
+Le compte de `doctor` porte sur le journal du noyau des 7 derniers jours, ou depuis le démarrage
+sur une machine sans journal conservé.
+
+## Câble du disque
+
+Code `W1602`. Des données arrivent abîmées entre le disque et la carte mère, et sont redemandées.
+Le disque est souvent sain. Machine éteinte, rebranchez le câble SATA aux deux bouts, ou
+changez-le, puis relancez `doctor` le lendemain.
+
+Le compteur du disque (« erreurs CRC en tout ») ne redescend jamais, même avec un câble neuf. Seules
+des erreurs récentes comptent.
+
+## Disque hôte plein
+
+Codes `R1603` (plein) et `W1603` (peut se remplir).
+
+Le fichier de Ruche prend sa place au fur et à mesure. Si le disque qui le porte se remplit avant,
+les écritures de Ruche échouent avec `os error 5`, exactement comme si le disque était en panne.
+
+- **Avant** : libérez de la place, ou réservez-la avec la commande que `doctor` donne. Rien à arrêter.
+- **Après** : libérer ne suffit pas, le système de fichiers de Ruche est souvent abîmé. Libérez de la
+  place, puis suivez [Disque en panne](#disque-en-panne) : la copie se fait sans erreur, et
+  `e2fsck` la répare.
+
+## Système de fichiers abîmé
+
+Code `R1604`. Le noyau a noté des erreurs, ou a passé le disque en lecture seule pour protéger ce
+qui reste. S'il y a aussi un `R1601`, c'est la cause. Sinon (coupure de courant, disque plein),
+suivez [Disque en panne](#disque-en-panne) à partir de l'étape 1.
+
+## Place et volumes
+
+- `R1605`, `W1605` : l'espace de Ruche est plein, ou à plus de 90 %. Il s'agrandit sans arrêt :
+  [Donner plus de place](guide-installation.md#donner-plus-de-place).
+- `W1608` : les tailles de volumes ne sont pas imposées :
+  [Limiter la taille des volumes](guide-installation.md#limiter-la-taille-des-volumes).
+- `R1614` : le disque de Ruche n'est pas monté. N'initialisez surtout pas un nouveau Ruche à sa place.
+
+## Ruche lui-même
+
+- `R1610` : arrêté, planté, figé ou absent. Les conteneurs déjà lancés continuent.
+- `R1611` : verrouillé, comme après chaque démarrage : `sudo ruche unlock`.
+- `W1612` : le binaire a été remplacé, mais l'ancien tourne encore.
+- `W1613` : il redémarre souvent.
+
+## Services
+
+- `R1620` : un service ne marche pas. `W1620` : il marche, avec une réserve.
+- `W1621` : le noyau l'a tué parce qu'il dépassait son `memory`.
+
+## Réseau
+
+- `R1630` : les règles de pare-feu de Ruche ont été effacées par un autre programme.
+- `W1631` : Docker coupe les liaisons entre services d'un même projet. La règle proposée vaut pour
+  Docker avec iptables, son réglage habituel.
+- `W0014` : il manque des règles à ufw. `R0012` : un autre programme tient le port 443.
+  `R0013` : le réseau des conteneurs, 10.88.0.0/16, sert déjà.
+
+`doctor` lit les règles sans essayer de connexion : un pare-feu chez l'hébergeur ou sur la box lui
+échappe.
+
+## Certificats
+
+- `R1640` : expiré, ou refusé par Let's Encrypt. Le nom doit mener à cette machine, et le port 443
+  lui arriver d'Internet. Ruche réessaie seul, de moins en moins souvent.
+- `W1640` : le renouvellement échoue, mais le certificat actuel vaut encore.
+
+## Machine
+
+- `W1650` : mémoire presque pleine. `W1651` : horloge non synchronisée.
+- `R0001`, `R0002`, `R0003` : le noyau n'offre plus ce que Ruche exige, par exemple après un
+  changement de noyau.
+- `W0015` : Kubernetes tourne à côté.
+
+## Machines du cluster
+
+- `R1660` : une machine refuse le lien. `W1660` : elle est absente, ou a une autre version.
+
+Voir aussi [Relier plusieurs machines](guide-cluster.md#en-cas-de-problème).

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::Theme::Disque;
-use super::machine::{Machine, Quoi, Sonde};
+use super::machine::{Machine, Quoi, Sonde, Sortie};
 use super::{Bilan, Constat, duree, nombre, taille};
 
 const JOUR: u64 = 86_400;
@@ -297,7 +297,54 @@ fn chaine(m: &Machine, infos: &str, data: &Path) -> Result<Chaine, String> {
     Ok(c)
 }
 
-pub fn examiner(m: &Machine, data: &Path, noyau: &Result<Noyau, String>, b: &mut Bilan) {
+/// Ce que les disques ont répondu, demandé à tous à la fois : l'un d'eux peut
+/// ne jamais répondre.
+struct Lectures {
+    dossier: Result<Sonde, String>,
+    fichier: Option<Result<Sonde, String>>,
+    smart: Vec<Option<Result<Sortie, String>>>,
+}
+
+fn lectures(m: &Machine, data: &Path, c: &Chaine, disques: &BTreeSet<Physique>) -> Lectures {
+    let perdu = || Err("lecture interrompue".to_owned());
+    std::thread::scope(|s| {
+        let dossier = s.spawn(|| m.sonder(Quoi::Dossier, data));
+        let fichier = c.fichier.as_ref();
+        let fichier = fichier.map(|(f, _)| s.spawn(|| m.sonder(Quoi::Fichier, f)));
+        let smart: Vec<_> = disques
+            .iter()
+            .map(|d| {
+                (m.root && !d.virtuel()).then(|| {
+                    s.spawn(|| {
+                        let dev = format!("/dev/{}", d.nom);
+                        m.lancer("smartctl", &["--json=c", "-i", "-H", "-A", &dev])
+                    })
+                })
+            })
+            .collect();
+        Lectures {
+            dossier: dossier.join().unwrap_or_else(|_| perdu()),
+            fichier: fichier.map(|f| f.join().unwrap_or_else(|_| perdu())),
+            smart: smart
+                .into_iter()
+                .map(|t| {
+                    t.map(|t| {
+                        t.join()
+                            .unwrap_or_else(|_| Err("lecture interrompue".into()))
+                    })
+                })
+                .collect(),
+        }
+    })
+}
+
+/// Rend les dernières erreurs du journal de Ruche, si elles se lisent.
+pub fn examiner(
+    m: &Machine,
+    data: &Path,
+    noyau: &Result<Noyau, String>,
+    b: &mut Bilan,
+) -> Vec<ruche_journal::Entry> {
     let infos = m.lire("/proc/self/mountinfo").unwrap_or_default();
     let point = montage(&infos, data).map(|m| m.point).unwrap_or_default();
     let unite = m.chemin("/etc/systemd/system/var-lib-ruche.mount");
@@ -308,17 +355,21 @@ pub fn examiner(m: &Machine, data: &Path, noyau: &Result<Noyau, String>, b: &mut
                 .remede("branchez le disque s'il est externe, puis : `sudo systemctl start var-lib-ruche.mount`")
                 .remede("si cela échoue, la raison est dans : `systemctl status var-lib-ruche.mount`"),
         );
-        return;
+        return vec![];
     }
     let c = match chaine(m, &infos, data) {
         Ok(c) => c,
-        Err(e) => return b.non_vu(Disque, e),
+        Err(e) => {
+            b.non_vu(Disque, e);
+            return vec![];
+        }
     };
     // Celui du système compte aussi : Ruche en dépend.
     let mut disques = c.disques.clone();
     if let Some(d) = montage(&infos, Path::new("/")).and_then(|r| sys(m, &r)) {
         physiques(&d, 0, &mut disques);
     }
+    let lu = lectures(m, data, &c, &disques);
     let depart = b.constats.len();
     match noyau {
         Err(e) => b.non_vu(Disque, format!("erreurs des disques : {e}")),
@@ -339,15 +390,16 @@ pub fn examiner(m: &Machine, data: &Path, noyau: &Result<Noyau, String>, b: &mut
     let cause = b.constats[depart..]
         .iter()
         .any(|c| ["R1601", "R1607"].contains(&c.code));
-    place(m, data, &c, noyau.as_ref().ok(), cause, b);
+    place(m, data, &c, &lu, noyau.as_ref().ok(), cause, b);
     systeme_de_fichiers(m, &c, b);
-    for d in &disques {
-        smart(m, d, noyau.as_ref().ok(), b);
+    for (d, r) in disques.iter().zip(lu.smart) {
+        smart(m, d, r, noyau.as_ref().ok(), b);
     }
     let noms: Vec<_> = disques.iter().map(|d| d.nom.as_str()).collect();
     if b.constats.len() == depart && noyau.is_ok() {
         b.bien(Disque, format!("aucune erreur sur {}", noms.join(", ")));
     }
+    lu.dossier.map(|s| s.erreurs).unwrap_or_default()
 }
 
 fn erreurs(m: &Machine, d: &Physique, n: &Noyau, donnees: bool, c: &Chaine, b: &mut Bilan) {
@@ -393,13 +445,17 @@ fn erreurs(m: &Machine, d: &Physique, n: &Noyau, donnees: bool, c: &Chaine, b: &
 
 /// La place, et la cause d'une lecture impossible quand le disque physique
 /// n'a rien dit.
-fn place(m: &Machine, data: &Path, c: &Chaine, n: Option<&Noyau>, cause: bool, b: &mut Bilan) {
-    let hote = c
-        .fichier
-        .as_ref()
-        .map(|(f, _)| (f, m.sonder(Quoi::Fichier, f)));
+fn place(
+    m: &Machine,
+    data: &Path,
+    c: &Chaine,
+    lu: &Lectures,
+    n: Option<&Noyau>,
+    cause: bool,
+    b: &mut Bilan,
+) {
     let mut plein = false;
-    if let Some((f, Ok(s))) = &hote
+    if let (Some((f, _)), Some(Ok(s))) = (&c.fichier, &lu.fichier)
         && s.a_prendre > 0
         && s.libre < s.a_prendre
     {
@@ -424,7 +480,7 @@ fn place(m: &Machine, data: &Path, c: &Chaine, n: Option<&Noyau>, cause: bool, b
                     + &format!("`sudo fallocate -l $(stat -c %s {0}) {0}`", f.display()))
         });
     }
-    let s = match m.sonder(Quoi::Dossier, data) {
+    let s = match &lu.dossier {
         Ok(s) => s,
         Err(e) if cause => return b.non_vu(Disque, format!("place des données : {e}")),
         Err(e) => {
@@ -437,7 +493,7 @@ fn place(m: &Machine, data: &Path, c: &Chaine, n: Option<&Noyau>, cause: bool, b
             return;
         }
     };
-    remplissage(&s, b);
+    remplissage(s, b);
     if !m.root {
         return b.non_vu(Disque, "lecture des données : réservée à root");
     }
@@ -517,7 +573,13 @@ fn systeme_de_fichiers(m: &Machine, c: &Chaine, b: &mut Bilan) {
     );
 }
 
-fn smart(m: &Machine, d: &Physique, n: Option<&Noyau>, b: &mut Bilan) {
+fn smart(
+    m: &Machine,
+    d: &Physique,
+    r: Option<Result<Sortie, String>>,
+    n: Option<&Noyau>,
+    b: &mut Bilan,
+) {
     if d.virtuel() {
         return b.bien(
             Disque,
@@ -530,20 +592,16 @@ fn smart(m: &Machine, d: &Physique, n: Option<&Noyau>, b: &mut Bilan) {
         _ => vec![],
     };
     let mut crc = None;
-    if !m.root {
-        b.non_vu(Disque, format!("SMART de {} : réservé à root", d.nom));
-    } else {
-        let dev = format!("/dev/{}", d.nom);
-        match m.lancer("smartctl", &["--json=c", "-i", "-H", "-A", &dev]) {
-            Err(e) if e.contains("pas installé") => b.non_vu(
-                Disque,
-                format!("SMART de {} : installez le paquet `smartmontools`", d.nom),
-            ),
-            Err(e) => b.non_vu(Disque, format!("SMART de {} : {e}", d.nom)),
-            Ok(s) => {
-                let v: Value = serde_json::from_str(&s.texte).unwrap_or_default();
-                crc = lire_smart(&v, d, b);
-            }
+    match r {
+        None => b.non_vu(Disque, format!("SMART de {} : réservé à root", d.nom)),
+        Some(Err(e)) if e.contains("pas installé") => b.non_vu(
+            Disque,
+            format!("SMART de {} : installez le paquet `smartmontools`", d.nom),
+        ),
+        Some(Err(e)) => b.non_vu(Disque, format!("SMART de {} : {e}", d.nom)),
+        Some(Ok(s)) => {
+            let v: Value = serde_json::from_str(&s.texte).unwrap_or_default();
+            crc = lire_smart(&v, d, b);
         }
     }
     let ancien = crc.filter(|n| *n > 0);

@@ -83,7 +83,8 @@ impl Machine {
         Machine {
             racine: "/".into(),
             root: nix::unistd::geteuid().is_root(),
-            ..Machine::default()
+            #[cfg(test)]
+            reponses: None,
         }
     }
 

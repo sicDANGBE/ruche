@@ -26,6 +26,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- `ruche doctor` cherche ce qui ne va pas sur une machine (disque et câble, Ruche, services,
+  réseau, certificats, autres machines) et dit quoi faire. Il marche aussi quand Ruche est
+  arrêté, verrouillé ou figé. `--rapport` écrit un fichier à joindre à une demande d'aide.
+- `ruche status` signale les services en panne et renvoie vers `ruche doctor`.
 - `ruche logs` est plus lisible dans un terminal : niveaux en couleur, date en titre de
   journée, messages identiques regroupés. `--couleur auto|toujours|jamais` règle la
   couleur.

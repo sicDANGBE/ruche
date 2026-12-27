@@ -13,6 +13,7 @@ const NFNL_SUBSYS_NFTABLES: u16 = 10;
 const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
 const NFNL_MSG_BATCH_END: u16 = 0x11;
 const NFT_MSG_NEWTABLE: u16 = 0;
+const NFT_MSG_GETTABLE: u16 = 1;
 const NFT_MSG_DELTABLE: u16 = 2;
 const NFT_MSG_NEWCHAIN: u16 = 3;
 const NFT_MSG_NEWRULE: u16 = 6;
@@ -437,6 +438,18 @@ pub fn batch_bytes(spec: &FirewallSpec, seq: u32) -> Vec<u8> {
 /// Remplace atomiquement la table `inet ruche`.
 pub fn apply(spec: &FirewallSpec) -> Result<(), NetError> {
     send(&batch(spec), "application du pare-feu")
+}
+
+/// Vrai si la table `inet ruche` est en place. Un `nft flush ruleset` l'enlève
+/// sans que Ruche en soit prévenu.
+pub fn present() -> Result<bool, NetError> {
+    let what = "lecture du pare-feu";
+    let sock = Socket::open(NETLINK_NETFILTER).map_err(|e| NetError::netlink(what, e))?;
+    match sock.transact(&[(1, &table(NFT_MSG_GETTABLE, 0))]) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(NetError::netlink(what, e)),
+    }
 }
 
 /// Retire la table `inet ruche`. Sans effet si elle n'existe pas.
