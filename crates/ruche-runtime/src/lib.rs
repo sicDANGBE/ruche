@@ -24,6 +24,25 @@ pub mod seccomp;
 pub mod spec;
 pub mod volume;
 
+/// Marque tout descripteur au-delà de la sortie d'erreur « à ne pas transmettre »
+/// au prochain programme lancé.
+pub fn descripteurs_prives() -> std::io::Result<()> {
+    // SAFETY: ne touche à aucune mémoire, et ne ferme rien.
+    #[allow(unsafe_code)]
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    match r {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 pub use container::run_main;
 pub use error::RuntimeError;
 pub use exec::{Input, Program, exec_main};

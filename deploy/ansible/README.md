@@ -67,17 +67,18 @@ une `porte` ne répond pas en HTTPS.
 
 Relancez `ansible-playbook installer.yml`. Vos services **continuent de
 tourner** : conteneurs, volumes et secrets ne changent pas, `ruche restart` est
-inutile. Si le binaire ou un réglage change, Ruche redémarre **verrouillé** :
+inutile. Si le binaire ou un réglage change, Ruche redémarre et revient déverrouillé :
 
 | | Coupé |
 |---|---|
 | Services, liaisons entre eux, base de données | rien |
-| Sites en HTTPS | du redémarrage jusqu'à `ruche unlock` |
+| Sites en HTTPS | quelques secondes |
 | Sorties vers Internet (`envol`) | quelques secondes |
-| Service qui tombe pendant ce temps | relancé après `ruche unlock` s'il a un volume ou un secret |
+| Service qui tombe pendant ce temps | relancé dès que Ruche revient |
 
-Gardez donc 2 parts à portée de main. Il en va de même après un redémarrage du
-serveur. Un nouveau pare-feu ne s'applique, lui aussi, qu'au déverrouillage.
+La première fois, depuis une version qui ne gardait pas la clé, il revient
+**verrouillé** : lancez `ruche unlock` avec 2 parts. Il en va de même après chaque
+redémarrage du serveur. Un nouveau pare-feu ne s'applique, lui aussi, qu'au déverrouillage.
 
 Un service déjà lancé ne reçoit `HTTPS_PROXY` (ajouté après la première version)
 qu'à son prochain `ruche restart` : à faire seulement s'il a un `envol` et
