@@ -1,4 +1,4 @@
-//! Machines du cluster : inviter, rejoindre, lister, exclure.
+//! Machines du cluster : carte, inscrire, rejoindre, lister, exclure.
 
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
@@ -9,8 +9,7 @@ use ruche_config::Kind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::audit::unavailable;
-use crate::server::{ApiContext, Body, coded, commit, error, json_body, note, platform, read_json};
+use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json};
 
 /// Refus d'une opération sur le cluster.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -35,61 +34,75 @@ impl NoeudError {
     }
 }
 
-/// Demande d'invitation.
-#[derive(Clone, Deserialize)]
+/// Carte d'une machine : publique, sans secret.
+#[derive(Debug, Clone, Serialize)]
+pub struct CarteVue {
+    /// Texte à recopier.
+    pub carte: String,
+    /// Forme courte de la clé, à comparer à l'œil.
+    pub empreinte: String,
+    /// Où la machine se dit joignable.
+    pub adresses: Vec<String>,
+}
+
+/// Une machine à inscrire.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Invitation {
-    /// Nom de la future machine.
+pub struct Inscription {
+    /// Son nom dans le cluster.
     pub nom: String,
+    /// Sa carte, donnée par `ruche node carte`.
+    pub carte: String,
     /// Ne pourra ni ouvrir les secrets ni donner d'ordres.
     #[serde(default)]
     pub temoin: bool,
-    /// Où joindre cette machine-ci ; vide : adresses devinées.
+}
+
+/// Machines à inscrire, toutes ou aucune.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inscriptions {
+    /// Machines.
+    pub machines: Vec<Inscription>,
+    /// La liste dit tout : une machine inscrite qui n'y est pas est en trop.
+    #[serde(default)]
+    pub complete: bool,
+    /// Retire celles en trop, et remplace celles dont la clé a changé.
+    #[serde(default)]
+    pub retirer: bool,
+    /// Où joindre cette machine-ci ; vide : inchangé ou deviné.
     #[serde(default)]
     pub adresses: Vec<String>,
-    /// Jeton de la future machine, si c'est elle qui attend.
-    #[serde(default)]
-    pub jeton: Option<String>,
 }
 
-impl std::fmt::Debug for Invitation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Invitation")
-            .field("nom", &self.nom)
-            .field("temoin", &self.temoin)
-            .field("adresses", &self.adresses)
-            .finish_non_exhaustive()
-    }
+/// Ce qu'une inscription a changé : des noms de machines.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Bilan {
+    /// Nouvelles.
+    pub ajoutees: Vec<String>,
+    /// Même nom, nouvelle clé.
+    pub remplacees: Vec<String>,
+    /// Nouvelles adresses.
+    pub changees: Vec<String>,
+    /// Déjà comme demandé.
+    pub inchangees: Vec<String>,
+    /// Retirées.
+    pub retirees: Vec<String>,
+    /// Absentes de la liste, mais gardées.
+    pub en_trop: Vec<String>,
 }
 
-/// Invitation prête.
-#[derive(Clone, Serialize)]
-pub struct Invite {
-    /// À donner à l'autre machine ; absent si elle est déjà jointe.
-    pub jeton: Option<String>,
-    /// Adresses que celle qui a le jeton essaie.
-    pub adresses: Vec<String>,
-    /// Adresse qui a répondu, si la machine est déjà jointe.
-    pub jointe: Option<String>,
-}
-
-impl std::fmt::Debug for Invite {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Invite")
-            .field("adresses", &self.adresses)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Cluster rejoint.
+/// Demande d'arrivée acceptée ici.
 #[derive(Debug, Clone, Serialize)]
 pub struct Arrivee {
-    /// Nom de cette machine.
-    pub nom: String,
-    /// Machine qui l'a admise.
-    pub par: String,
-    /// Adresse qui a répondu.
-    pub adresse: String,
+    /// Nom de cette machine ; absent tant que l'autre ne l'a pas inscrite.
+    pub nom: Option<String>,
+    /// Nom de l'autre.
+    pub par: Option<String>,
+    /// Empreinte de l'autre, seule acceptée.
+    pub empreinte: String,
+    /// Carte de cette machine, à inscrire sur l'autre.
+    pub carte: String,
 }
 
 /// Machine retirée du cluster.
@@ -110,6 +123,8 @@ pub struct NoeudVu {
     pub role: &'static str,
     /// Celle qui répond.
     pub ici: bool,
+    /// Forme courte de sa clé.
+    pub empreinte: String,
     /// Reliée en ce moment.
     pub presente: bool,
     /// Secondes depuis le dernier signe de vie ; absent : jamais vue depuis
@@ -127,12 +142,20 @@ pub struct NoeudVu {
 
 /// Le cluster, vu par l'API.
 pub trait Noeuds: Send + Sync {
-    /// Prépare l'arrivée d'une machine.
-    fn inviter(&self, d: Invitation) -> BoxFuture<'_, Result<Invite, NoeudError>>;
-    /// Rejoint le cluster qui a donné ce jeton.
-    fn rejoindre(&self, jeton: String) -> BoxFuture<'_, Result<Arrivee, NoeudError>>;
-    /// Prépare cette machine à être appelée par celle qui invite.
-    fn attendre(&self, adresses: Vec<String>) -> BoxFuture<'_, Result<Invite, NoeudError>>;
+    /// Carte de cette machine ; des adresses données sont retenues.
+    fn carte(&self, adresses: Vec<String>) -> BoxFuture<'_, Result<CarteVue, NoeudError>>;
+    /// Inscrit des machines.
+    fn inscrire(&self, d: Inscriptions) -> BoxFuture<'_, Result<Bilan, NoeudError>>;
+    /// Attend d'être inscrite par la machine de cette carte.
+    fn rejoindre(
+        &self,
+        carte: String,
+        adresses: Vec<String>,
+    ) -> BoxFuture<'_, Result<Arrivee, NoeudError>>;
+    /// Renonce à une arrivée en attente.
+    fn annuler(&self) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Empreinte de la machine attendue, s'il y a une arrivée en attente.
+    fn attendue(&self) -> Option<String>;
     /// Retire une machine.
     fn evincer(&self, nom: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>>;
     /// Change le port où une machine reçoit les autres.
@@ -146,14 +169,20 @@ pub trait Noeuds: Send + Sync {
 pub struct SansNoeuds;
 
 impl Noeuds for SansNoeuds {
-    fn inviter(&self, _: Invitation) -> BoxFuture<'_, Result<Invite, NoeudError>> {
+    fn carte(&self, _: Vec<String>) -> BoxFuture<'_, Result<CarteVue, NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
-    fn rejoindre(&self, _: String) -> BoxFuture<'_, Result<Arrivee, NoeudError>> {
+    fn inscrire(&self, _: Inscriptions) -> BoxFuture<'_, Result<Bilan, NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
-    fn attendre(&self, _: Vec<String>) -> BoxFuture<'_, Result<Invite, NoeudError>> {
+    fn rejoindre(&self, _: String, _: Vec<String>) -> BoxFuture<'_, Result<Arrivee, NoeudError>> {
         Box::pin(async { Err(absent()) })
+    }
+    fn annuler(&self) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn attendue(&self) -> Option<String> {
+        None
     }
     fn evincer(&self, _: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>> {
         Box::pin(async { Err(absent()) })
@@ -185,71 +214,84 @@ async fn admin(ctx: &ApiContext, id: &Identity, action: &str) -> Result<(), Resp
     }
 }
 
-/// `POST /v1/noeuds/invitations`
-pub(crate) async fn invite(
+#[derive(Deserialize)]
+struct Adresses {
+    #[serde(default)]
+    adresses: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Rejoindre {
+    carte: String,
+    #[serde(default)]
+    adresses: Vec<String>,
+}
+
+async fn lire<T: serde::de::DeserializeOwned>(req: Request<Incoming>) -> Result<T, Response<Body>> {
+    serde_json::from_value(read_json(req).await?)
+        .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string(), None))
+}
+
+/// Trace l'issue, puis répond.
+async fn rendre<T: Serialize>(
     ctx: &ApiContext,
     id: &Identity,
-    req: Request<Incoming>,
+    action: &str,
+    cible: &str,
+    r: Result<T, NoeudError>,
 ) -> Response<Body> {
-    const ACTION: &str = "node-invite";
-    if let Err(r) = admin(ctx, id, ACTION).await {
-        return r;
-    }
-    let d = match read_json(req).await.map(serde_json::from_value) {
-        Ok(Ok(d)) => d,
-        Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, e.to_string(), None),
-        Err(r) => return r,
+    let issue = if r.is_ok() {
+        Outcome::Ok
+    } else {
+        Outcome::Refus
     };
-    let Invitation { nom, temoin, .. } = &d;
-    let (cible, role) = (
-        format!("noeud/{nom}"),
-        if *temoin { "temoin" } else { "confiance" },
-    );
-    match ctx.noeuds.inviter(d).await {
-        Ok(i) => {
-            // Sans trace possible, le jeton ne sort pas.
-            let details = Some(json!({ "role": role }));
-            if let Err(e) = commit(ctx, id, ACTION, &cible, Outcome::Ok, details).await {
-                return unavailable(&e);
-            }
-            json_body(StatusCode::OK, json!(i))
-        }
-        Err(e) => {
-            note(ctx, id, ACTION, &cible, Outcome::Refus).await;
-            refus(&e)
-        }
+    note(ctx, id, action, cible, issue).await;
+    match r {
+        Ok(v) => json_body(StatusCode::OK, json!(v)),
+        Err(e) => refus(&e),
     }
 }
 
-/// `POST /v1/rejoindre/attente`
-pub(crate) async fn wait(
+/// `POST /v1/noeuds/carte`
+pub(crate) async fn card(
     ctx: &ApiContext,
     id: &Identity,
     req: Request<Incoming>,
 ) -> Response<Body> {
-    const ACTION: &str = "node-wait";
+    if let Err(r) = admin(ctx, id, "node-card").await {
+        return r;
+    }
+    let a: Adresses = match lire(req).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match ctx.noeuds.carte(a.adresses).await {
+        Ok(c) => json_body(StatusCode::OK, json!(c)),
+        Err(e) => refus(&e),
+    }
+}
+
+/// `POST /v1/noeuds`
+pub(crate) async fn add(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
+    const ACTION: &str = "node-declare";
     if let Err(r) = admin(ctx, id, ACTION).await {
         return r;
     }
-    let v: Value = match read_json(req).await {
-        Ok(v) => v,
+    let d: Inscriptions = match lire(req).await {
+        Ok(d) => d,
         Err(r) => return r,
     };
-    let Ok(adresses) = serde_json::from_value(v["adresses"].clone()) else {
-        return error(StatusCode::BAD_REQUEST, "adresses illisibles", None);
-    };
-    match ctx.noeuds.attendre(adresses).await {
-        Ok(i) => {
-            if let Err(e) = commit(ctx, id, ACTION, "plateforme", Outcome::Ok, None).await {
-                return unavailable(&e);
-            }
-            json_body(StatusCode::OK, json!(i))
-        }
-        Err(e) => {
-            note(ctx, id, ACTION, "plateforme", Outcome::Refus).await;
-            refus(&e)
-        }
-    }
+    let noms: Vec<&str> = d.machines.iter().map(|m| m.nom.as_str()).collect();
+    let cible = format!("noeud/{}", noms.join(","));
+    // Dans sa propre tâche : un client qui coupe n'arrête pas un changement
+    // commencé.
+    let (ctx, id) = (ctx.clone(), id.clone());
+    let fait = tokio::spawn(async move {
+        let r = ctx.noeuds.inscrire(d).await;
+        rendre(&ctx, &id, ACTION, &cible, r).await
+    });
+    fait.await
+        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))
 }
 
 /// `POST /v1/rejoindre`
@@ -258,34 +300,26 @@ pub(crate) async fn join(
     id: &Identity,
     req: Request<Incoming>,
 ) -> Response<Body> {
-    const ACTION: &str = "node-join";
+    const ACTION: &str = "node-wait";
     if let Err(r) = admin(ctx, id, ACTION).await {
         return r;
     }
-    let v: Value = match read_json(req).await {
-        Ok(v) => v,
+    let d: Rejoindre = match lire(req).await {
+        Ok(d) => d,
         Err(r) => return r,
     };
-    let Some(jeton) = v["jeton"].as_str().map(str::to_owned) else {
-        return error(StatusCode::BAD_REQUEST, "jeton manquant", None);
-    };
-    // Dans sa propre tâche : un client qui coupe n'arrête pas une arrivée
-    // commencée.
-    let (ctx, id) = (ctx.clone(), id.clone());
-    let fait = tokio::spawn(async move {
-        match ctx.noeuds.rejoindre(jeton).await {
-            Ok(a) => {
-                note(&ctx, &id, ACTION, &format!("noeud/{}", a.nom), Outcome::Ok).await;
-                json_body(StatusCode::OK, json!(a))
-            }
-            Err(e) => {
-                note(&ctx, &id, ACTION, "plateforme", Outcome::Refus).await;
-                refus(&e)
-            }
-        }
-    });
-    fait.await
-        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))
+    let r = ctx.noeuds.rejoindre(d.carte, d.adresses).await;
+    rendre(ctx, id, ACTION, "plateforme", r).await
+}
+
+/// `DELETE /v1/rejoindre`
+pub(crate) async fn cancel(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+    const ACTION: &str = "node-cancel";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let r = ctx.noeuds.annuler().await;
+    rendre(ctx, id, ACTION, "plateforme", r).await
 }
 
 /// `DELETE /v1/noeuds/<nom>`
@@ -294,13 +328,8 @@ pub(crate) async fn evict(ctx: &ApiContext, id: &Identity, nom: &str) -> Respons
     if let Err(r) = admin(ctx, id, ACTION).await {
         return r;
     }
-    let cible = format!("noeud/{nom}");
-    let (issue, reponse) = match ctx.noeuds.evincer(nom.to_owned()).await {
-        Ok(e) => (Outcome::Ok, json_body(StatusCode::OK, json!(e))),
-        Err(e) => (Outcome::Refus, refus(&e)),
-    };
-    note(ctx, id, ACTION, &cible, issue).await;
-    reponse
+    let r = ctx.noeuds.evincer(nom.to_owned()).await;
+    rendre(ctx, id, ACTION, &format!("noeud/{nom}"), r).await
 }
 
 /// `PUT /v1/noeuds/<nom>/port`
@@ -321,13 +350,8 @@ pub(crate) async fn port(
     let Some(port) = v["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
         return error(StatusCode::BAD_REQUEST, "port illisible", None);
     };
-    let cible = format!("noeud/{nom}");
-    let (issue, reponse) = match ctx.noeuds.port(nom.to_owned(), port).await {
-        Ok(()) => (Outcome::Ok, json_body(StatusCode::OK, json!({}))),
-        Err(e) => (Outcome::Refus, refus(&e)),
-    };
-    note(ctx, id, ACTION, &cible, issue).await;
-    reponse
+    let r = ctx.noeuds.port(nom.to_owned(), port).await;
+    rendre(ctx, id, ACTION, &format!("noeud/{nom}"), r).await
 }
 
 /// `GET /v1/noeuds`
@@ -335,5 +359,8 @@ pub(crate) async fn list(ctx: &ApiContext, id: &Identity) -> Response<Body> {
     if let Decision::Deny(r) = authorize(id, Verb::Read, Kind::Policy, &platform()) {
         return error(StatusCode::FORBIDDEN, r, None);
     }
-    json_body(StatusCode::OK, json!({ "noeuds": ctx.noeuds.lister() }))
+    json_body(
+        StatusCode::OK,
+        json!({ "noeuds": ctx.noeuds.lister(), "attend": ctx.noeuds.attendue() }),
+    )
 }

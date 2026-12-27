@@ -231,7 +231,7 @@ impl Lien {
         let i = &self.0;
         let m = i.machine(id).ok_or(LienError::Absente)?;
         if !m.adresses.is_empty()
-            && let Ok((_, mut s)) = joindre(&i.moi, m.cle, &m.adresses, false).await
+            && let Ok(mut s) = joindre(&i.moi, m.cle, &m.adresses, false).await
         {
             let o = Ouverture::Flux {
                 corps: ouverture.clone(),
@@ -368,7 +368,7 @@ impl Interieur {
     }
 
     async fn appeler_machine(self: Arc<Self>, moi: u64, m: &Machine) -> Result<(), LienError> {
-        let (_, mut s) = joindre(&self.moi, m.cle, &m.adresses, true).await?;
+        let mut s = joindre(&self.moi, m.cle, &m.adresses, true).await?;
         let o = Ouverture::Controle {
             protocole: PROTOCOLE,
             version: self.version.clone(),
@@ -416,19 +416,7 @@ impl Interieur {
                     let _ = tx.send(Flux::nouveau(s, self.admise(m.id)));
                 }
             }
-            // Déjà membre : la réponse à sa première demande a pu se perdre.
-            (Ouverture::Rejoindre { corps }, _) => {
-                let a = match self.service.rejoindre(cle, corps).await {
-                    Ok(corps) => Accueil::Bienvenue {
-                        version: self.version.clone(),
-                        corps,
-                    },
-                    Err(raison) => Accueil::Refus { raison },
-                };
-                let _ = trame::envoyer(&mut s, &a).await;
-                let _ = s.shutdown().await;
-            }
-            // Inconnue qui veut autre chose : rien à répondre.
+            // Retirée depuis la poignée de main : rien à répondre.
             _ => {}
         }
     }
@@ -651,7 +639,7 @@ impl Interieur {
                 };
                 let (moi, jeton, ouverture) = (self.clone(), *jeton, ouverture.to_vec());
                 tokio::spawn(async move {
-                    let Ok((_, mut s)) = joindre(&moi.moi, m.cle, &m.adresses, false).await else {
+                    let Ok(mut s) = joindre(&moi.moi, m.cle, &m.adresses, false).await else {
                         return;
                     };
                     if trame::envoyer(&mut s, &Ouverture::Rappel { jeton })

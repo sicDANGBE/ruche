@@ -17,7 +17,7 @@ const BLOB: &str = "cluster/registre";
 pub struct Registre {
     /// Machine qui a créé le cluster ; ses services n'ont pas de `node`.
     pub fondateur: u64,
-    /// Augmente quand le cluster est recréé après la perte d'une majorité.
+    /// Plus grande quand le cluster est recréé ; 0 : registre provisoire.
     pub generation: u64,
     /// Augmente à chaque changement.
     pub revision: u64,
@@ -37,7 +37,7 @@ impl Registre {
     pub fn nouveau(nom: Name, cle: ClePublique, adresses: Vec<String>) -> Self {
         Registre {
             fondateur: 1,
-            generation: 1,
+            generation: maintenant(),
             revision: 1,
             suivant: 2,
             ordre: vec![1],
@@ -50,6 +50,25 @@ impl Registre {
             }],
             ports: BTreeMap::new(),
         }
+    }
+
+    /// Registre d'une machine qui attend d'être inscrite : elle n'y connaît
+    /// que sa marraine, qui lui enverra le vrai.
+    pub fn provisoire(
+        moi: (Name, ClePublique),
+        marraine: (Name, ClePublique),
+        adresses: Vec<String>,
+    ) -> Self {
+        let mut r = Self::nouveau(marraine.0, marraine.1, adresses);
+        r.ajouter(moi.0, moi.1, Role::Temoin, Vec::new());
+        r.generation = 0;
+        r.revision = 0;
+        r
+    }
+
+    /// Vrai tant que la marraine n'a pas envoyé le vrai registre.
+    pub fn attend(&self) -> bool {
+        self.generation == 0
     }
 
     /// Registre rangé dans l'état ; `None` si la machine est seule.
@@ -123,6 +142,26 @@ impl Registre {
         self.ports.remove(&id);
     }
 
+    /// Change les adresses d'une machine ; faux si rien ne change. Un port
+    /// réservé est gardé.
+    pub fn adresser(&mut self, id: u64, adresses: &[String]) -> bool {
+        let port = self.ports.get(&id).copied();
+        let mut essai = self.clone();
+        let Some(m) = essai.machines.iter_mut().find(|m| m.id == id) else {
+            return false;
+        };
+        m.adresses = adresses.to_vec();
+        if port.is_some() {
+            essai.reserver(id, port);
+        }
+        if essai.machines == self.machines {
+            return false;
+        }
+        essai.revision = self.revision + 1;
+        *self = essai;
+        true
+    }
+
     /// Donne à une machine un port réservé aux autres machines, ou le retire.
     /// Ses adresses gardent le 443 en secours, essayé après.
     pub fn reserver(&mut self, id: u64, port: Option<u16>) {
@@ -152,6 +191,14 @@ impl Registre {
             m.adresses = neuves;
         }
     }
+}
+
+/// Heure de création : un cluster recréé par la même machine l'emporte sur
+/// l'ancien.
+fn maintenant() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_secs().max(1))
 }
 
 impl Annuaire for Registre {

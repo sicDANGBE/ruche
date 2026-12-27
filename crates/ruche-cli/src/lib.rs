@@ -346,7 +346,7 @@ zsh, ils sont demandés avec sudo, s'il n'a pas de mot de passe à redemander.")
         #[arg(value_name = "COMMANDE")]
         commande: Vec<String>,
     },
-    /// Montre les machines du cluster, ou en invite une.
+    /// Montre les machines du cluster, en inscrit ou en retire.
     Node {
         /// Action ; sans elle, la liste des machines.
         #[command(subcommand)]
@@ -355,17 +355,23 @@ zsh, ils sont demandés avec sudo, s'il n'a pas de mot de passe à redemander.")
         #[arg(long)]
         json: bool,
     },
-    /// Relie cette machine à un cluster, avec le jeton de `ruche node invite`.
+    /// Relie cette machine à un cluster, avec la carte de celle qui l'a créé.
+    ///
+    /// Cette machine n'accepte alors plus que celle de la carte. Celle-ci doit
+    /// aussi l'inscrire : `ruche node add`. L'ordre ne compte pas, et relancer
+    /// la commande ne change rien.
     Join {
-        /// Jeton ; sans lui, il est demandé sans être affiché.
-        jeton: Option<String>,
-        /// Donne un jeton et attend : pour une machine exposée, invitée par
-        /// une autre qui n'est pas joignable.
-        #[arg(long, conflicts_with = "jeton")]
-        attendre: bool,
-        /// Avec `--attendre` : où joindre cette machine-ci ; répétable.
-        #[arg(long, value_name = "HÔTE:PORT", requires = "attendre")]
+        /// Carte donnée par `ruche node carte` sur l'autre machine.
+        #[arg(required_unless_present = "annuler")]
+        carte: Option<String>,
+        /// Où les autres joindront cette machine-ci, `hôte:port` (443 par
+        /// défaut) ; répétable. Sans elle : noms des portes et adresses de la
+        /// machine.
+        #[arg(long, value_name = "HÔTE:PORT")]
         adresse: Vec<String>,
+        /// Renonce à une arrivée encore en attente.
+        #[arg(long, conflicts_with_all = ["carte", "adresse"])]
+        annuler: bool,
     },
 }
 
@@ -540,24 +546,43 @@ pub enum MfaAction {
 /// Actions sur les nœuds.
 #[derive(Debug, Subcommand)]
 pub enum NodeAction {
-    /// Prépare l'arrivée d'une machine : affiche la commande à lancer dessus.
+    /// Affiche la carte de cette machine, à donner aux autres.
     ///
-    /// Le jeton sert une fois, dans les 15 minutes.
-    Invite {
-        /// Nom de la nouvelle machine.
+    /// Elle ne contient aucun secret : clé publique et adresses. La voler ne
+    /// sert à rien ; copiez-la quand même par SSH ou un dépôt relu, pour
+    /// que personne ne la remplace.
+    Carte {
+        /// Où joindre cette machine, `hôte:port` (443 par défaut) ;
+        /// répétable, et retenu.
+        #[arg(long, value_name = "HÔTE:PORT")]
+        adresse: Vec<String>,
+    },
+    /// Inscrit une machine par sa carte. La relancer ne change rien.
+    Add {
+        /// Son nom dans le cluster.
         nom: String,
+        /// Sa carte, donnée par `ruche node carte` ou `ruche join`.
+        carte: String,
         /// Elle vote et garde ses services, mais ne peut ni ouvrir les autres
         /// secrets ni donner d'ordres (serveur loué).
         #[arg(long)]
         temoin: bool,
-        /// Où elle joindra cette machine-ci, `hôte:port` (443 par défaut) ;
-        /// répétable. Sans elle : noms des portes et adresses de la machine.
-        #[arg(long, value_name = "HÔTE:PORT")]
-        adresse: Vec<String>,
-        /// Jeton de `ruche join --attendre`, quand c'est cette machine-ci qui
-        /// doit appeler l'autre ; `-` : demandé sans être affiché.
-        #[arg(long, value_name = "JETON", allow_hyphen_values = true)]
-        jeton: Option<String>,
+        /// Remplace la machine de ce nom si sa clé a changé.
+        #[arg(long)]
+        remplacer: bool,
+    },
+    /// Inscrit les machines d'un fichier, par exemple tenu dans un dépôt git.
+    ///
+    /// Tout passe, ou rien ne change. Le relancer ne change rien.
+    Apply {
+        /// Fichier : une table `[machines.<nom>]` par machine, avec `carte`,
+        /// et `temoin = true` pour un témoin.
+        #[arg(short, long, value_name = "FICHIER")]
+        file: PathBuf,
+        /// Retire les machines absentes du fichier, et remplace celles dont la
+        /// clé a changé. Sans elle, elles sont seulement signalées.
+        #[arg(long)]
+        retirer: bool,
     },
     /// Retire une machine du cluster. Ses services et ses données restent
     /// sur elle. Nommer la machine où l'on est l'en fait sortir.
@@ -590,12 +615,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Server { .. } => return None,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
-        Commande::Join {
-            attendre: true,
-            adresse,
-            ..
-        } => noeud::wait(&api, adresse).await,
-        Commande::Join { jeton, .. } => noeud::join(&api, jeton.as_deref()).await,
+        Commande::Join { annuler: true, .. } => noeud::cancel(&api).await,
+        Commande::Join { carte, adresse, .. } => {
+            noeud::join(&api, carte.as_deref().unwrap_or_default(), adresse).await
+        }
         Commande::Node {
             action: Some(NodeAction::Evict { nom }),
             ..
@@ -605,15 +628,23 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             ..
         } => noeud::port(&api, nom, *port).await,
         Commande::Node {
+            action: Some(NodeAction::Carte { adresse }),
+            ..
+        } => noeud::card(&api, adresse).await,
+        Commande::Node {
             action:
-                Some(NodeAction::Invite {
+                Some(NodeAction::Add {
                     nom,
+                    carte,
                     temoin,
-                    adresse,
-                    jeton,
+                    remplacer,
                 }),
             ..
-        } => noeud::invite(&api, nom, *temoin, adresse, jeton.as_deref()).await,
+        } => noeud::add(&api, nom, carte, *temoin, *remplacer).await,
+        Commande::Node {
+            action: Some(NodeAction::Apply { file, retirer }),
+            ..
+        } => noeud::apply(&api, file, *retirer).await,
         Commande::Node { action: None, json } => noeud::list(&api, *json).await,
         Commande::Logs(a) => logs::run(&api, a).await,
         Commande::Restart { service, namespace } => status::restart(&api, service, namespace).await,

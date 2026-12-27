@@ -32,9 +32,9 @@ impl ClePublique {
         &self.0
     }
 
-    /// Forme courte pour l'œil et les journaux ; ne sert jamais à autoriser.
+    /// Forme courte (96 bits) pour l'œil et les journaux ; ne sert jamais à autoriser.
     pub fn empreinte(&self) -> String {
-        blake3::hash(&self.0).to_hex()[..16].to_string()
+        blake3::hash(&self.0).to_hex()[..24].to_string()
     }
 
     /// Vrai si `signature` porte sur `message` et vient de cette machine.
@@ -170,7 +170,7 @@ pub enum Role {
 pub struct Machine {
     /// Numéro, jamais réutilisé.
     pub id: u64,
-    /// Nom choisi à l'invitation.
+    /// Nom choisi à l'inscription.
     pub nom: Name,
     /// Clé publique.
     pub cle: ClePublique,

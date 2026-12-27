@@ -2637,6 +2637,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "tokio",
+ "toml_edit",
 ]
 
 [[package]]

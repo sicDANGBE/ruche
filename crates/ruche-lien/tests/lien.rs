@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ruche_lien::{
     Annuaire, Attente, ClePublique, Flux, Identite, Lien, LienError, MAX_CORPS, Machine, Presence,
-    Role, Service, rejoindre, tls,
+    Role, Service, tls,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -374,14 +374,4 @@ async fn frame_over_8_mib_is_refused() {
     t[..4].copy_from_slice(&u32::MAX.to_be_bytes());
     s.write_all(&t).await.unwrap();
     attendre(&la, 2, |p| !p.reliee).await;
-}
-
-/// Sans invitation, une machine inconnue n'atteint rien.
-#[tokio::test(flavor = "multi_thread")]
-async fn unknown_machine_cannot_join() {
-    let (mut a, b) = (machine().await, machine().await);
-    let r = registre(&[(&a, Some(a.addr))]);
-    let _la = a.lien(&r);
-    let e = rejoindre(&b.identite(), a.cle, &[a.addr.to_string()], vec![1]).await;
-    assert!(e.is_err());
 }

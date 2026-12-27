@@ -1,6 +1,6 @@
-//! Cette machine dans le cluster : registre, invitations, lien.
+//! Cette machine dans le cluster : registre, inscriptions, lien.
 
-mod rejoindre;
+mod carte;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
-use ruche_api::{Arrivee, Exclusion, Invitation, Invite, NoeudError, NoeudVu, Noeuds, Trail};
+use ruche_api::{
+    Arrivee, Bilan, CarteVue, Exclusion, Inscriptions, NoeudError, NoeudVu, Noeuds, Trail,
+};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_config::Kind;
 use ruche_core::Name;
@@ -17,27 +19,26 @@ use ruche_lien::{
     Annuaire, Attente, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service, tls,
 };
 use ruche_proxy::EntreeNoeuds;
-use ruche_state::{Registre, StateNode};
+use ruche_state::{Command, Registre, StateNode};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use rejoindre::{
-    ATTEND, Attendue, Demande, INVITE, Jeton, Presentation, Secret, VALIDITE, cartes, completer,
-    devinees,
-};
+use carte::{Carte, cartes, completer, devinees};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Appel : le fondateur envoie le registre à jour.
 const REGISTRE: u8 = 1;
 /// Appel : celle qui appelle quitte le cluster.
 const DEPART: u8 = 2;
-/// Même réponse dans tous les cas : ne dit pas ce qui manque.
-const REFUS: &str = "jeton inconnu, déjà utilisé, ou de plus de 15 minutes";
 /// Attente d'un appel ordinaire.
 const APPEL: Duration = Duration::from_secs(10);
-/// Invitations en attente au plus.
-const INVITATIONS: usize = 8;
+/// Adresses données à la main pour cette machine, en JSON dans l'état.
+const ADRESSES: &str = "cluster/adresses";
+/// Temps laissé à une réponse pour partir avant de couper son lien.
+const REPONSE: Duration = Duration::from_millis(200);
+/// Attente de la marraine par `ruche join`, avant de rendre la main.
+const PATIENCE: Duration = Duration::from_secs(3);
 
 /// Registre du moment, relu par le lien à chaque connexion.
 #[derive(Debug, Default)]
@@ -83,9 +84,6 @@ pub struct Cluster {
     audit: Arc<dyn Trail>,
     registre: Arc<Vivant>,
     marche: Mutex<Option<Marche>>,
-    invitations: Mutex<Vec<Attendue>>,
-    /// Jeton donné par cette machine, qui attend qu'on l'appelle.
-    attente: Mutex<Option<Secret>>,
     entree: watch::Sender<Option<EntreeNoeuds>>,
     /// Port réservé aux machines, en plus du 443.
     port: watch::Sender<Option<u16>>,
@@ -112,32 +110,12 @@ fn interne(e: impl std::fmt::Display) -> NoeudError {
     )
 }
 
-/// Pourquoi l'appel d'un jeton a échoué ; `source` en donne un autre.
-fn injoignable(e: LienError, j: &Jeton, source: &str) -> NoeudError {
-    let adresses = j.adresses.join(", ");
-    match e {
-        LienError::Absente => NoeudError::new(
-            "R1509",
-            format!("l'autre machine ne répond pas : {adresses}"),
-            format!(
-                "le jeton date-t-il de plus de 15 minutes ? Le port est-il ouvert ? Sinon, donnez une autre adresse avec `--adresse` : {source}"
-            ),
-        ),
-        // Elle répond, puis coupe : plus aucun jeton n'est en attente chez elle.
-        LienError::SansReponse => NoeudError::new(
-            "R1501",
-            REFUS,
-            format!("demandez un nouveau jeton : {source}"),
-        ),
-        LienError::Refus(r) => {
-            NoeudError::new("R1501", r, format!("demandez un nouveau jeton : {source}"))
-        }
-        e => NoeudError::new(
-            "R1509",
-            format!("{adresses} : {e}"),
-            "relancez la même commande",
-        ),
-    }
+fn abimee(quoi: &str) -> NoeudError {
+    NoeudError::new(
+        "R1502",
+        format!("carte {quoi} abîmée ou incomplète"),
+        "recopiez-la en entier : `ruche node carte` la donne, elle commence par `ruche1.`",
+    )
 }
 
 /// Nom de cette machine dans le cluster, tiré de son nom d'hôte.
@@ -167,8 +145,6 @@ impl Cluster {
             audit,
             registre: Arc::new(Vivant::default()),
             marche: Mutex::default(),
-            invitations: Mutex::default(),
-            attente: Mutex::default(),
             entree: watch::Sender::new(None),
             port: watch::Sender::new(None),
             tour: tokio::sync::Mutex::default(),
@@ -232,22 +208,13 @@ impl Cluster {
         Ok(m)
     }
 
-    /// Ouvre l'entrée aux machines du registre, ou à toute machine le temps
-    /// d'une invitation.
+    /// Ouvre l'entrée aux machines du registre, et à elles seules.
     fn publier(&self) -> Result<(), LienError> {
-        let Some(m) = verrou(&self.marche).clone() else {
-            return Ok(());
-        };
-        let identite = Identite::ouvrir(&self.data)?;
-        let invite = verrou(&self.invitations).iter().any(|i| i.secret.libre())
-            || verrou(&self.attente).as_ref().is_some_and(Secret::libre);
-        let tls = if invite {
-            tls::serveur_invitation(&identite)?
-        } else {
-            tls::serveur(&identite, self.registre.clone())?
-        };
-        self.entree
-            .send_replace(Some(EntreeNoeuds { tls, tx: m.tx }));
+        if let Some(m) = verrou(&self.marche).clone() {
+            let tls = tls::serveur(&Identite::ouvrir(&self.data)?, self.registre.clone())?;
+            self.entree
+                .send_replace(Some(EntreeNoeuds { tls, tx: m.tx }));
+        }
         Ok(())
     }
 
@@ -274,39 +241,42 @@ impl Cluster {
         devinees(&self.state.read(), &locales, self.ecoute.port())
     }
 
-    /// Adresses données, ou devinées si aucune ne l'est.
-    fn joignable(&self, donnees: &[String]) -> Result<Vec<String>, NoeudError> {
+    /// Où joindre cette machine : adresses données, et alors retenues, sinon
+    /// celles retenues, sinon devinées.
+    async fn joignable(&self, donnees: &[String]) -> Result<Vec<String>, NoeudError> {
         let mut out = Vec::new();
         for a in donnees {
             out.push(completer(a).map_err(|e| {
                 NoeudError::new("R1508", e, "exemple : --adresse maison.example.org:443")
             })?);
         }
-        if out.is_empty() {
-            out = self.adresses();
+        if !out.is_empty() {
+            let retenir = Command::PutBlob {
+                key: ADRESSES.into(),
+                value: serde_json::to_vec(&out).map_err(interne)?,
+            };
+            self.state.write(retenir).await.map_err(interne)?;
+            return Ok(out);
         }
-        Ok(out)
+        let retenues: Option<Vec<String>> = self
+            .state
+            .read()
+            .blob(ADRESSES)
+            .and_then(|b| serde_json::from_slice(b).ok());
+        Ok(retenues.unwrap_or_else(|| self.adresses()))
     }
 
-    /// Jeton neuf ; son secret n'est gardé que haché.
-    fn jeton(&self, sorte: &str, adresses: &[String]) -> Result<(String, Secret), NoeudError> {
-        if adresses.is_empty() {
-            return Err(NoeudError::new(
-                "R1508",
-                "aucune adresse où joindre cette machine",
-                "donnez-en une : --adresse maison.example.org:443",
-            ));
-        }
-        let mut secret = [0u8; 32];
-        rng()
-            .fill(&mut secret)
-            .map_err(|_| interne("tirage au sort impossible"))?;
-        let j = Jeton {
-            adresses: adresses.to_vec(),
+    /// Carte de cette machine.
+    async fn ma_carte(&self, donnees: &[String]) -> Result<CarteVue, NoeudError> {
+        let c = Carte {
             cle: Identite::ouvrir(&self.data).map_err(interne)?.cle(),
-            secret,
+            adresses: self.joignable(donnees).await?,
         };
-        Ok((j.texte(sorte).map_err(interne)?, Secret::nouveau(&secret)))
+        Ok(CarteVue {
+            carte: c.texte().map_err(interne)?,
+            empreinte: c.cle.empreinte(),
+            adresses: c.adresses,
+        })
     }
 
     /// Rend cette machine seule. Ses services et ses données restent.
@@ -317,16 +287,12 @@ impl Cluster {
             .map_err(|e| e.to_string())?;
         self.registre.poser(None);
         self.noter_port();
-        *verrou(&self.attente) = None;
-        verrou(&self.invitations).clear();
         self.entree.send_replace(None);
         let moi = self.moi.clone();
         tokio::spawn(async move {
-            // Laisse partir la réponse à celle qui a demandé ce départ.
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(REPONSE).await;
             if let Some(c) = moi.upgrade()
                 && c.registre.lire().is_none()
-                && verrou(&c.attente).is_none()
             {
                 c.arreter();
             }
@@ -338,6 +304,9 @@ impl Cluster {
     async fn evincer(&self, nom: &str) -> Result<Exclusion, NoeudError> {
         let _tour = self.tour.lock().await;
         let (mut r, m) = self.trouver(nom)?;
+        if r.attend() {
+            return Err(self.en_attente(&r));
+        }
         let marche = self.demarrer().map_err(interne)?;
         let ici = m.cle == marche.cle;
         if ici {
@@ -360,12 +329,7 @@ impl Cluster {
         self.fondateur(&r, &marche.cle)?;
         r.retirer(m.id);
         // Son nouveau registre, sans elle : elle redevient seule.
-        let corps = serde_json::to_vec(&r).map_err(interne)?;
-        let prevenue = marche
-            .lien
-            .appeler(m.id, REGISTRE, corps, APPEL)
-            .await
-            .is_ok();
+        let prevenue = self.prevenir(&r, &m).await;
         self.adopter(r).await.map_err(interne)?;
         Ok(Exclusion { ici, prevenue })
     }
@@ -376,7 +340,7 @@ impl Cluster {
             NoeudError::new(
                 "R1512",
                 "cette machine est seule",
-                "pour en ajouter une : `ruche node invite <nom>`",
+                "pour en ajouter une : `ruche node add <nom> <carte>`",
             )
         })?;
         let Some(m) = r.nommee(nom).cloned() else {
@@ -409,176 +373,175 @@ impl Cluster {
         self.adopter(r).await.map_err(interne)
     }
 
-    /// Laisse entrer les machines inconnues le temps d'un jeton.
-    fn ouvrir_quinze_minutes(&self) -> Result<(), NoeudError> {
-        self.demarrer().map_err(interne)?;
-        self.publier().map_err(interne)?;
-        let moi = self.moi.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(VALIDITE + Duration::from_secs(1)).await;
-            if let Some(c) = moi.upgrade()
-                && let Err(e) = c.publier()
-            {
-                ruche_journal::error!("fin d'invitation : {e}");
-            }
-        });
-        Ok(())
+    fn en_attente(&self, r: &Registre) -> NoeudError {
+        let marraine = r.numero(r.fondateur).map(|m| m.cle.empreinte());
+        NoeudError::new(
+            "R1504",
+            format!(
+                "cette machine attend d'être inscrite par celle d'empreinte {}",
+                marraine.unwrap_or_default()
+            ),
+            "pour y renoncer : `ruche join --annuler`",
+        )
     }
 
-    async fn inviter(&self, d: Invitation) -> Result<Invite, NoeudError> {
-        let nom: Name = d.nom.parse().map_err(|e| {
-            NoeudError::new(
-                "R1505",
-                format!("nom de machine refusé : {e}"),
-                "exemple : `ruche node invite pc`",
-            )
-        })?;
-        let role = if d.temoin {
-            Role::Temoin
-        } else {
-            Role::Confiance
-        };
-        let adresses = self.joignable(&d.adresses)?;
+    /// Inscrit des machines par leur carte. Tout passe, ou rien ne change ;
+    /// refaire la même demande ne change rien.
+    async fn inscrire(&self, d: Inscriptions) -> Result<Bilan, NoeudError> {
+        let mut voulues = Vec::new();
+        for i in &d.machines {
+            let nom: Name = i.nom.parse().map_err(|e| {
+                NoeudError::new(
+                    "R1505",
+                    format!("nom de machine refusé : {e}"),
+                    "exemple : `ruche node add pc <carte>`",
+                )
+            })?;
+            let carte = Carte::lire(&i.carte).ok_or_else(|| abimee(&format!("de « {nom} »")))?;
+            voulues.push((nom, carte, i));
+        }
+        let adresses = self.joignable(&d.adresses).await?;
         let _tour = self.tour.lock().await;
-        let r = self.registre_pour(&nom, &adresses, !d.adresses.is_empty())?;
-        if let Some(j) = d.jeton {
-            return self.appeler_nouvelle(r, nom, role, &j).await;
+        let ici = Identite::ouvrir(&self.data).map_err(interne)?.cle();
+        let avant = self.registre.lire();
+        if let Some(r) = avant.as_ref().filter(|r| r.attend()) {
+            return Err(self.en_attente(r));
         }
-        let (jeton, secret) = self.jeton(INVITE, &adresses)?;
-        {
-            let mut inv = verrou(&self.invitations);
-            // Une nouvelle invitation au même nom remplace l'ancienne.
-            inv.retain(|i| Instant::now() < i.secret.fin && i.nom != nom);
-            if inv.len() >= INVITATIONS {
-                return Err(NoeudError::new(
-                    "R1506",
-                    "trop d'invitations en attente",
-                    "attendez 15 minutes",
-                ));
-            }
-        }
-        if self.registre.lire().as_ref() != Some(&r) {
-            self.adopter(r).await.map_err(interne)?;
-        }
-        verrou(&self.invitations).push(Attendue { nom, role, secret });
-        self.ouvrir_quinze_minutes()?;
-        Ok(Invite {
-            jeton: Some(jeton),
-            adresses,
-            jointe: None,
-        })
-    }
-
-    /// Registre prêt à recevoir `nom` ; créé si cette machine est seule.
-    fn registre_pour(
-        &self,
-        nom: &Name,
-        adresses: &[String],
-        donnees: bool,
-    ) -> Result<Registre, NoeudError> {
-        let cle = Identite::ouvrir(&self.data).map_err(interne)?.cle();
-        let mut r = match self.registre.lire() {
-            Some(r) => r,
+        let mut r = match &avant {
+            Some(r) => r.clone(),
             None => {
-                let hote = nix::unistd::gethostname().unwrap_or_default();
-                let hote = hote.to_string_lossy();
-                let moi = mon_nom(&hote).ok_or_else(|| {
-                    NoeudError::new(
-                        "R1505",
-                        format!("nom d'hôte inutilisable : {hote}"),
-                        "changez-le : `sudo hostnamectl set-hostname <nom>`",
-                    )
-                })?;
-                Registre::nouveau(moi, cle, adresses.to_vec())
+                // Le nom déclaré pour cette machine l'emporte sur son nom d'hôte.
+                let declaree = voulues.iter().find(|(_, c, _)| c.cle == ici);
+                let nom = match declaree {
+                    Some((n, _, _)) => n.clone(),
+                    None => self.nom_d_hote()?,
+                };
+                Registre::nouveau(nom, ici, adresses.clone())
             }
         };
-        self.fondateur(&r, &cle)?;
-        if r.nommee(nom.as_str()).is_some() {
-            return Err(NoeudError::new(
-                "R1505",
-                format!("une machine s'appelle déjà « {nom} »"),
-                "choisissez un autre nom, ou retirez-la : `ruche node evict`",
-            ));
-        }
-        // Le registre garde les adresses données : les autres s'en servent aussi.
-        if let Some(moi) = r.machines.iter_mut().find(|m| m.cle == cle)
-            && (donnees || moi.adresses.is_empty())
+        self.fondateur(&r, &ici)?;
+        if let Some(moi) = r.machines.iter_mut().find(|m| m.cle == ici)
+            && moi.adresses.is_empty() | !d.adresses.is_empty()
             && moi.adresses != adresses
         {
-            moi.adresses = adresses.to_vec();
+            moi.adresses = adresses;
             r.revision += 1;
         }
-        Ok(r)
-    }
-
-    /// Appelle une machine qui attend. Elle n'est inscrite ici qu'après avoir
-    /// accepté ; si sa réponse se perd, la même commande la redemande.
-    async fn appeler_nouvelle(
-        &self,
-        mut r: Registre,
-        nom: Name,
-        role: Role,
-        jeton: &str,
-    ) -> Result<Invite, NoeudError> {
-        let j = Jeton::lire(ATTEND, jeton).ok_or_else(|| {
-            NoeudError::new(
-                "R1502",
-                "jeton abîmé ou incomplet",
-                "recopiez-le en entier ; `ruche join --attendre` le donne, il commence par `ruche2.`",
-            )
-        })?;
-        if r.par_cle(&j.cle).is_some() {
-            return Err(NoeudError::new(
-                "R1504",
-                "cette machine est déjà dans le cluster",
-                "voyez sous quel nom : `ruche node`",
-            ));
+        let mut b = Bilan::default();
+        let mut sorties: Vec<Machine> = Vec::new();
+        for m in r.machines.clone() {
+            let citee = voulues.iter().any(|(n, _, _)| *n == m.nom);
+            if d.complete && !citee && m.cle != ici {
+                if d.retirer {
+                    b.retirees.push(m.nom.to_string());
+                    r.retirer(m.id);
+                    sorties.push(m);
+                } else {
+                    b.en_trop.push(m.nom.to_string());
+                }
+            }
         }
-        r.ajouter(nom, j.cle, role, j.adresses.clone());
-        let registre = serde_json::to_vec(&r).map_err(interne)?;
-        let corps = postcard::to_stdvec(&Presentation::Accueil {
-            secret: j.secret,
-            registre,
-        })
-        .map_err(interne)?;
-        let identite = Identite::ouvrir(&self.data).map_err(interne)?;
-        let (adresse, _) = ruche_lien::rejoindre(&identite, j.cle, &j.adresses, corps)
-            .await
-            .map_err(|e| injoignable(e, &j, "`ruche join --attendre` sur l'autre machine"))?;
-        if let Some(nouvelle) = r.par_cle(&j.cle) {
-            self.arrivee(&nouvelle).await.map_err(interne)?;
+        for (nom, carte, i) in voulues {
+            let role = if i.temoin {
+                Role::Temoin
+            } else {
+                Role::Confiance
+            };
+            if let Some(m) = r.par_cle(&carte.cle)
+                && m.nom != nom
+            {
+                return Err(NoeudError::new(
+                    "R1505",
+                    format!("la carte de « {nom} » est celle de « {} »", m.nom),
+                    "une clé ne sert qu'à une machine : vérifiez les deux cartes",
+                ));
+            }
+            match r.nommee(nom.as_str()).cloned() {
+                Some(m) if m.cle == carte.cle => {
+                    if m.role != role {
+                        return Err(NoeudError::new(
+                            "R1514",
+                            format!("« {nom} » est déjà inscrite avec l'autre rôle"),
+                            "pour en changer : `ruche node evict`, puis inscrivez-la à nouveau",
+                        ));
+                    }
+                    if m.cle != ici && r.adresser(m.id, &carte.adresses) {
+                        b.changees.push(nom.to_string());
+                    } else {
+                        b.inchangees.push(nom.to_string());
+                    }
+                }
+                Some(m) if !d.retirer || m.cle == ici => {
+                    return Err(NoeudError::new(
+                        "R1505",
+                        format!(
+                            "« {nom} » est inscrite avec une autre clé (empreinte {}, carte reçue {})",
+                            m.cle.empreinte(),
+                            carte.cle.empreinte()
+                        ),
+                        "machine réinstallée ? Vérifiez sa carte, puis relancez avec `--retirer` pour remplacer l'ancienne",
+                    ));
+                }
+                ancienne => {
+                    if let Some(m) = ancienne {
+                        r.retirer(m.id);
+                        b.remplacees.push(nom.to_string());
+                        sorties.push(m);
+                    } else {
+                        b.ajoutees.push(nom.to_string());
+                    }
+                    r.ajouter(nom, carte.cle, role, carte.adresses);
+                }
+            }
         }
-        self.adopter(r).await.map_err(interne)?;
+        for m in &sorties {
+            self.prevenir(&r, m).await;
+        }
+        if avant.as_ref() != Some(&r) {
+            for nom in b.ajoutees.iter().chain(&b.remplacees) {
+                if let Some(m) = r.nommee(nom) {
+                    self.tracer("node-add", m).await.map_err(interne)?;
+                }
+            }
+            for m in &sorties {
+                self.tracer("node-evict", m).await.map_err(interne)?;
+            }
+            self.adopter(r).await.map_err(interne)?;
+        }
         self.demarrer().map_err(interne)?;
-        Ok(Invite {
-            jeton: None,
-            adresses: j.adresses,
-            jointe: Some(adresse),
-        })
+        Ok(b)
     }
 
-    /// Donne un jeton à la machine qui invite, puis attend son appel.
-    async fn attendre(&self, adresses: Vec<String>) -> Result<Invite, NoeudError> {
-        let adresses = self.joignable(&adresses)?;
-        let _tour = self.tour.lock().await;
-        self.libre_de_rejoindre()?;
-        let (jeton, secret) = self.jeton(ATTEND, &adresses)?;
-        *verrou(&self.attente) = Some(secret);
-        self.ouvrir_quinze_minutes()?;
-        Ok(Invite {
-            jeton: Some(jeton),
-            adresses,
-            jointe: None,
+    /// Envoie à une machine retirée le registre sans elle ; elle redevient
+    /// seule. Faux si elle est absente.
+    async fn prevenir(&self, r: &Registre, m: &Machine) -> bool {
+        let marche = verrou(&self.marche).clone();
+        let (Some(marche), Ok(corps)) = (marche, serde_json::to_vec(r)) else {
+            return false;
+        };
+        let envoi = marche.lien.appeler(m.id, REGISTRE, corps, APPEL);
+        envoi.await.is_ok()
+    }
+
+    fn nom_d_hote(&self) -> Result<Name, NoeudError> {
+        let hote = nix::unistd::gethostname().unwrap_or_default();
+        let hote = hote.to_string_lossy();
+        mon_nom(&hote).ok_or_else(|| {
+            NoeudError::new(
+                "R1505",
+                format!("nom d'hôte inutilisable : {hote}"),
+                "changez-le : `sudo hostnamectl set-hostname <nom>`",
+            )
         })
     }
 
     /// Refuse une machine déjà en cluster, ou qui a des services.
     fn libre_de_rejoindre(&self) -> Result<(), NoeudError> {
-        if self.registre.lire().is_some_and(|r| r.machines.len() > 1) {
+        if (self.registre.lire()).is_some_and(|r| !r.attend() && r.machines.len() > 1) {
             return Err(NoeudError::new(
                 "R1504",
-                "cette machine est déjà dans un cluster",
-                "voyez lequel : `ruche node`",
+                "cette machine est déjà dans un autre cluster",
+                "voyez lequel : `ruche node`. Pour en sortir : `ruche node evict <son nom>`",
             ));
         }
         let objets = [Kind::Service, Kind::Secret, Kind::Porte, Kind::Envol];
@@ -605,105 +568,93 @@ impl Cluster {
         }
     }
 
-    async fn rejoindre(&self, jeton: String) -> Result<Arrivee, NoeudError> {
-        let _tour = self.tour.lock().await;
-        self.libre_de_rejoindre()?;
-        let j = Jeton::lire(INVITE, &jeton).ok_or_else(|| {
-            NoeudError::new(
-                "R1502",
-                "jeton abîmé ou incomplet",
-                "recopiez-le en entier, il commence par `ruche1.`",
-            )
-        })?;
-        let identite = Identite::ouvrir(&self.data).map_err(interne)?;
-        let cle = identite.cle();
-        if j.cle == cle {
-            return Err(NoeudError::new(
-                "R1502",
-                "ce jeton vient de cette machine",
-                "lancez `ruche join` sur l'autre",
-            ));
+    /// N'accepte plus que la machine de cette carte, et attend d'elle le
+    /// registre. L'ordre avec son `ruche node add` ne compte pas.
+    async fn rejoindre(&self, carte: &str, adresses: &[String]) -> Result<Arrivee, NoeudError> {
+        let c = Carte::lire(carte).ok_or_else(|| abimee("de l'autre machine"))?;
+        let moi = self.ma_carte(adresses).await?;
+        {
+            let _tour = self.tour.lock().await;
+            let ici = Identite::ouvrir(&self.data).map_err(interne)?.cle();
+            if c.cle == ici {
+                return Err(NoeudError::new(
+                    "R1502",
+                    "cette carte est celle de cette machine",
+                    "donnez celle de l'autre : lancez-y `ruche node carte`",
+                ));
+            }
+            let deja = self.registre.lire().filter(|r| {
+                let marraine = r.numero(r.fondateur);
+                marraine
+                    .is_some_and(|m| m.cle == c.cle && (!r.attend() || m.adresses == c.adresses))
+            });
+            if deja.is_none() {
+                self.libre_de_rejoindre()?;
+                let nom = self.nom_d_hote()?;
+                let marraine = "marraine".parse().map_err(interne)?;
+                self.arreter();
+                self.adopter(Registre::provisoire(
+                    (nom, ici),
+                    (marraine, c.cle),
+                    c.adresses,
+                ))
+                .await
+                .map_err(interne)?;
+            }
+            // Rappelle tout de suite, sans attendre le prochain essai.
+            self.demarrer().map_err(interne)?.lien.revoir();
         }
-        let demande = Demande {
-            secret: j.secret,
-            version: VERSION.into(),
-            adresses: self.adresses(),
+        let debut = Instant::now();
+        let reliee = loop {
+            if let Some(a) = self.marraine_reliee() {
+                break Some(a);
+            }
+            if debut.elapsed() > PATIENCE {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        let corps = postcard::to_stdvec(&Presentation::Arrivee(demande)).map_err(interne)?;
-        let (adresse, b) = ruche_lien::rejoindre(&identite, j.cle, &j.adresses, corps)
-            .await
-            .map_err(|e| injoignable(e, &j, "`ruche node invite` sur l'autre machine"))?;
-        let r: Registre = serde_json::from_slice(&b).map_err(interne)?;
-        let (Some(moi), Some(par)) = (r.par_cle(&cle), r.par_cle(&j.cle)) else {
-            return Err(interne("réponse inattendue de la machine qui invite"));
-        };
-        self.arreter();
-        self.adopter(r).await.map_err(interne)?;
-        self.demarrer().map_err(interne)?;
-        ruche_journal::info!("cluster de {} rejoint sous le nom {}", par.nom, moi.nom);
+        let (nom, par) = reliee.unzip();
         Ok(Arrivee {
-            nom: moi.nom.to_string(),
-            par: par.nom.to_string(),
-            adresse,
+            nom,
+            par,
+            empreinte: c.cle.empreinte(),
+            carte: moi.carte,
         })
     }
 
-    /// Demande d'une machine inconnue, arrivée par le lien.
-    async fn presenter(&self, cle: ClePublique, corps: &[u8]) -> Result<Vec<u8>, String> {
-        match postcard::from_bytes(corps) {
-            Ok(Presentation::Arrivee(d)) => self.admettre(cle, d).await,
-            Ok(Presentation::Accueil { secret, registre }) => {
-                self.accueillie(cle, &secret, &registre).await
-            }
-            Err(_) => Err(REFUS.into()),
-        }
+    /// Mon nom et celui de la marraine, une fois inscrite et reliée.
+    fn marraine_reliee(&self) -> Option<(String, String)> {
+        let r = self.registre.lire().filter(|r| !r.attend())?;
+        let m = verrou(&self.marche).clone()?;
+        let marraine = r.numero(r.fondateur)?;
+        let presences = m.lien.presences();
+        let reliee = presences.borrow().get(&marraine.id)?.reliee;
+        reliee.then(|| Some((r.par_cle(&m.cle)?.nom.to_string(), marraine.nom.to_string())))?
     }
 
-    /// Une machine appelle celle-ci, qui attend, avec le registre du cluster.
-    async fn accueillie(
-        &self,
-        par: ClePublique,
-        secret: &[u8; 32],
-        registre: &[u8],
-    ) -> Result<Vec<u8>, String> {
+    /// Renonce à une arrivée en attente.
+    async fn annuler(&self) -> Result<(), NoeudError> {
         let _tour = self.tour.lock().await;
-        let deja = {
-            let attente = verrou(&self.attente);
-            let a = attente
-                .as_ref()
-                .filter(|a| a.ouvre(secret, &par, Instant::now()))
-                .ok_or(REFUS)?;
-            a.prise.is_some()
-        };
-        if !deja {
-            self.libre_de_rejoindre().map_err(|e| e.message)?;
+        match self.registre.lire() {
+            Some(r) if r.attend() => self.oublier().await.map_err(interne),
+            Some(_) => Err(NoeudError::new(
+                "R1504",
+                "cette machine est déjà dans le cluster",
+                "pour en sortir : `ruche node evict <son nom>`",
+            )),
+            None => Ok(()),
         }
-        let r: Registre = serde_json::from_slice(registre).map_err(|e| e.to_string())?;
-        let ici = Identite::ouvrir(&self.data).map_err(|e| e.to_string())?;
-        let (Some(moi), Some(elle)) = (r.par_cle(&ici.cle()), r.par_cle(&par)) else {
-            return Err("ce registre ne contient pas les deux machines".into());
-        };
-        if elle.id != r.fondateur || elle.role != Role::Confiance {
-            return Err("seule la machine qui a créé le cluster peut inviter".into());
-        }
-        self.arrivee(&moi).await?;
-        let par_nom = elle.nom;
-        self.adopter(r).await?;
-        if let Some(a) = verrou(&self.attente).as_mut() {
-            a.prise = Some(par);
-        }
-        self.publier().map_err(|e| e.to_string())?;
-        ruche_journal::info!("cluster de {par_nom} rejoint sous le nom {}", moi.nom);
-        Ok(Vec::new())
     }
 
-    /// Trace une arrivée ; sans trace, pas d'arrivée.
-    async fn arrivee(&self, m: &Machine) -> Result<(), String> {
+    /// Inscrit un changement du registre au journal d'audit ; sans trace, pas
+    /// de changement.
+    async fn tracer(&self, action: &str, m: &Machine) -> Result<(), String> {
         self.audit
             .commit(AuditEntry {
                 at: SystemTime::now(),
                 actor: format!("noeud:{}", m.nom),
-                action: "node-join".into(),
+                action: action.into(),
                 target: format!("noeud/{}", m.nom),
                 outcome: Outcome::Ok,
                 details: Some(json!({ "cle": m.cle.empreinte() })),
@@ -711,44 +662,6 @@ impl Cluster {
             .await
             .map(drop)
             .map_err(|e| e.to_string())
-    }
-
-    /// Une nouvelle machine présente une invitation donnée ici.
-    async fn admettre(&self, cle: ClePublique, d: Demande) -> Result<Vec<u8>, String> {
-        let _tour = self.tour.lock().await;
-        let mut r = self.registre.lire().ok_or(REFUS)?;
-        let json = |r: &Registre| serde_json::to_vec(r).map_err(|e| e.to_string());
-        let (nom, role) = {
-            let inv = verrou(&self.invitations);
-            let i = inv
-                .iter()
-                .find(|i| i.secret.ouvre(&d.secret, &cle, Instant::now()))
-                .ok_or(REFUS)?;
-            if i.secret.prise.is_some() {
-                return json(&r);
-            }
-            (i.nom.clone(), i.role)
-        };
-        if r.par_cle(&cle).is_some() || r.nommee(nom.as_str()).is_some() {
-            return Err("cette machine, ou ce nom, est déjà dans le cluster".into());
-        }
-        let mut adresses: Vec<String> = Vec::new();
-        for a in d.adresses.iter().take(16) {
-            adresses.extend(completer(a).ok().filter(|a| a.len() < 300));
-        }
-        r.ajouter(nom.clone(), cle, role, adresses);
-        let nouvelle = r.par_cle(&cle).ok_or("machine non inscrite")?;
-        self.arrivee(&nouvelle).await?;
-        self.adopter(r.clone()).await?;
-        for i in verrou(&self.invitations).iter_mut() {
-            if i.secret.ouvre(&d.secret, &cle, Instant::now()) {
-                i.secret.prise = Some(cle);
-            }
-        }
-        // Plus d'invitation en attente : la porte se referme aussitôt.
-        self.publier().map_err(|e| e.to_string())?;
-        ruche_journal::info!("{nom} a rejoint le cluster (version {})", d.version);
-        json(&r)
     }
 
     /// Registre envoyé par le fondateur.
@@ -759,16 +672,49 @@ impl Cluster {
         if de.id != ancien.fondateur || de.role != Role::Confiance {
             return Err("le registre ne vient que de la machine qui a créé le cluster".into());
         }
-        if neuf.revision > ancien.revision && neuf.generation == ancien.generation {
-            let ici = Identite::ouvrir(&self.data).map_err(|e| e.to_string())?;
-            if neuf.par_cle(&ici.cle()).is_some() {
-                self.adopter(neuf).await?;
-            } else {
+        let ici = Identite::ouvrir(&self.data).map_err(|e| e.to_string())?;
+        let ancien_id = ancien.par_cle(&ici.cle()).map(|m| m.id);
+        let neuve = neuf.par_cle(&ici.cle());
+        if neuf.numero(neuf.fondateur).map(|m| m.cle) != Some(de.cle) || neuf.attend() {
+            return Err("registre qui ne vient pas de sa propre machine".into());
+        }
+        if (neuf.generation, neuf.revision) > (ancien.generation, ancien.revision) {
+            let Some(moi) = neuve else {
                 ruche_journal::warn!("{} a retiré cette machine du cluster", de.nom);
                 self.oublier().await?;
+                return Ok(Vec::new());
+            };
+            if ancien.attend() {
+                self.tracer("node-join", &moi).await?;
+                let par = neuf.numero(neuf.fondateur).map(|m| m.nom.to_string());
+                ruche_journal::info!(
+                    "cluster de {} rejoint sous le nom {}",
+                    par.unwrap_or_default(),
+                    moi.nom
+                );
+            }
+            self.adopter(neuf).await?;
+            if ancien_id != Some(moi.id) {
+                self.relancer();
             }
         }
         Ok(Vec::new())
+    }
+
+    /// Refait les liens sous un nouveau numéro, une fois la réponse partie.
+    fn relancer(&self) {
+        let moi = self.moi.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(REPONSE).await;
+            let Some(c) = moi.upgrade() else { return };
+            let _tour = c.tour.lock().await;
+            if c.registre.lire().is_some() {
+                c.arreter();
+                if let Err(e) = c.demarrer() {
+                    ruche_journal::error!("lien entre machines : {e}");
+                }
+            }
+        });
     }
 
     /// Une machine annonce qu'elle quitte le cluster.
@@ -777,17 +723,7 @@ impl Cluster {
         let mut r = self.registre.lire().ok_or("pas de cluster ici")?;
         let ici = Identite::ouvrir(&self.data).map_err(|e| e.to_string())?;
         self.fondateur(&r, &ici.cle()).map_err(|e| e.message)?;
-        self.audit
-            .commit(AuditEntry {
-                at: SystemTime::now(),
-                actor: format!("noeud:{}", de.nom),
-                action: "node-leave".into(),
-                target: format!("noeud/{}", de.nom),
-                outcome: Outcome::Ok,
-                details: None,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+        self.tracer("node-leave", de).await?;
         r.retirer(de.id);
         // Après la réponse : la retirer coupe le lien.
         let moi = self.moi.clone();
@@ -797,7 +733,7 @@ impl Cluster {
             .map_err(|e| e.to_string())?;
         self.registre.poser(Some(r));
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(REPONSE).await;
             if let Some(c) = moi.upgrade()
                 && let Some(m) = &*verrou(&c.marche)
             {
@@ -808,7 +744,8 @@ impl Cluster {
     }
 
     fn vues(&self) -> Vec<NoeudVu> {
-        let (Some(r), Some(m)) = (self.registre.lire(), verrou(&self.marche).clone()) else {
+        let registre = self.registre.lire().filter(|r| !r.attend());
+        let (Some(r), Some(m)) = (registre, verrou(&self.marche).clone()) else {
             return Vec::new();
         };
         let presences = m.lien.presences().borrow().clone();
@@ -825,6 +762,7 @@ impl Cluster {
                         Role::Confiance => "second",
                     },
                     ici,
+                    empreinte: n.cle.empreinte(),
                     presente: ici || p.is_some_and(|p| p.reliee),
                     vue_il_y_a: p.and_then(|p| p.vu).map(|v| v.elapsed().as_secs()),
                     aller_retour_ms: p
@@ -891,11 +829,6 @@ async fn servir_machines(ecoute: SocketAddr, noeuds: watch::Receiver<Option<Entr
     }
 }
 
-fn rng() -> &'static dyn rustls::crypto::SecureRandom {
-    #[allow(deprecated)]
-    rustls::crypto::ring::default_provider().secure_random
-}
-
 /// Le fondateur garde le registre des autres à jour.
 async fn diffuser(
     cluster: Weak<Cluster>,
@@ -960,24 +893,28 @@ impl Service for Portier {
     fn flux(&self, _de: Machine, _ouverture: Vec<u8>, _flux: Flux) -> Attente<'_, ()> {
         Box::pin(async {})
     }
-
-    fn rejoindre(&self, cle: ClePublique, corps: Vec<u8>) -> Attente<'_, Result<Vec<u8>, String>> {
-        Box::pin(async move {
-            let c = self.0.upgrade().ok_or("arrêt en cours")?;
-            c.presenter(cle, &corps).await
-        })
-    }
 }
 
 impl Noeuds for Cluster {
-    fn inviter(&self, d: Invitation) -> BoxFuture<'_, Result<Invite, NoeudError>> {
-        Box::pin(self.inviter(d))
+    fn carte(&self, adresses: Vec<String>) -> BoxFuture<'_, Result<CarteVue, NoeudError>> {
+        Box::pin(async move { self.ma_carte(&adresses).await })
     }
-    fn rejoindre(&self, jeton: String) -> BoxFuture<'_, Result<Arrivee, NoeudError>> {
-        Box::pin(self.rejoindre(jeton))
+    fn inscrire(&self, d: Inscriptions) -> BoxFuture<'_, Result<Bilan, NoeudError>> {
+        Box::pin(self.inscrire(d))
     }
-    fn attendre(&self, adresses: Vec<String>) -> BoxFuture<'_, Result<Invite, NoeudError>> {
-        Box::pin(self.attendre(adresses))
+    fn rejoindre(
+        &self,
+        carte: String,
+        adresses: Vec<String>,
+    ) -> BoxFuture<'_, Result<Arrivee, NoeudError>> {
+        Box::pin(async move { self.rejoindre(&carte, &adresses).await })
+    }
+    fn annuler(&self) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(self.annuler())
+    }
+    fn attendue(&self) -> Option<String> {
+        let r = self.registre.lire().filter(Registre::attend)?;
+        Some(r.numero(r.fondateur)?.cle.empreinte())
     }
     fn evincer(&self, nom: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>> {
         Box::pin(async move { self.evincer(&nom).await })

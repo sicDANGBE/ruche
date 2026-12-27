@@ -15,7 +15,6 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::{TlsConnector, TlsStream};
 
-use crate::trame::{self, Accueil, MAX_CORPS, Ouverture};
 use crate::{ClePublique, Identite, LienError, Machine, tls};
 
 /// Réponse à venir.
@@ -36,11 +35,6 @@ pub trait Service: Send + Sync + fmt::Debug {
     -> Attente<'_, Result<Vec<u8>, String>>;
     /// Sert un flux.
     fn flux(&self, de: Machine, ouverture: Vec<u8>, flux: Flux) -> Attente<'_, ()>;
-    /// Machine inconnue qui présente une invitation. Refusé par défaut.
-    fn rejoindre(&self, cle: ClePublique, corps: Vec<u8>) -> Attente<'_, Result<Vec<u8>, String>> {
-        let _ = (cle, corps);
-        Box::pin(async { Err("aucune invitation en cours".into()) })
-    }
 }
 
 /// Flux de données avec une autre machine, coupé dès qu'elle quitte le registre.
@@ -130,7 +124,7 @@ pub(crate) async fn joindre(
     cle: ClePublique,
     adresses: &[String],
     prioritaire: bool,
-) -> Result<(String, TlsMachine), LienError> {
+) -> Result<TlsMachine, LienError> {
     let cfg = tls::client(moi, cle)?;
     for adresse in ordre(adresses) {
         let essai = async {
@@ -149,7 +143,7 @@ pub(crate) async fn joindre(
             DELAI_APPEL
         };
         match tokio::time::timeout(delai, essai).await {
-            Ok(Ok(s)) => return Ok((adresse.clone(), TlsStream::from(s))),
+            Ok(Ok(s)) => return Ok(TlsStream::from(s)),
             Ok(Err(e)) => ruche_journal::detail!("machine à {adresse} : {e}"),
             Err(_) => ruche_journal::detail!("machine à {adresse} : pas de réponse"),
         }
@@ -160,26 +154,6 @@ pub(crate) async fn joindre(
 /// Le contrôle passe avant les copies de données dans la file de la machine.
 pub(crate) fn prioriser(tcp: &TcpStream) {
     let _ = setsockopt(&tcp.as_fd(), Priority, &6);
-}
-
-/// Présente une invitation à la machine `cle`, sans être encore au registre.
-/// Rend l'adresse qui a répondu, et la réponse.
-pub async fn rejoindre(
-    moi: &Identite,
-    cle: ClePublique,
-    adresses: &[String],
-    corps: Vec<u8>,
-) -> Result<(String, Vec<u8>), LienError> {
-    let (adresse, mut s) = joindre(moi, cle, adresses, false).await?;
-    let echange = async {
-        trame::envoyer(&mut s, &Ouverture::Rejoindre { corps }).await?;
-        trame::recevoir(&mut s, MAX_CORPS).await
-    };
-    match tokio::time::timeout(Duration::from_secs(30), echange).await {
-        Ok(Ok(Accueil::Bienvenue { corps, .. })) => Ok((adresse, corps)),
-        Ok(Ok(Accueil::Refus { raison })) => Err(LienError::Refus(raison)),
-        _ => Err(LienError::SansReponse),
-    }
 }
 
 #[cfg(test)]

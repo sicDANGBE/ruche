@@ -4,9 +4,12 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use assert_cmd::cargo::CommandCargoExt;
+use ruche_lien::{Attente, ClePublique, Flux, Identite, Lien, Machine as Autre, Role};
+use ruche_state::Registre;
 use serde_json::Value;
 
 fn bin() -> Command {
@@ -67,14 +70,24 @@ impl Machine {
         self.commande().args(args).output().unwrap()
     }
 
-    fn inviter(&self, args: &[&str]) -> String {
-        let o = self.ruche(&[&["node", "invite"], args].concat());
-        assert!(o.status.success(), "{}", err(&o));
-        let t = String::from_utf8(o.stdout).unwrap();
-        t.trim()
-            .strip_prefix("sudo ruche join ")
-            .unwrap()
-            .to_owned()
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.ruche(args);
+        assert!(o.status.success(), "{args:?} : {}", err(&o));
+        String::from_utf8(o.stdout).unwrap()
+    }
+
+    fn carte(&self, adresses: &[&str]) -> String {
+        let mut args = vec!["node", "carte"];
+        args.extend(adresses.iter().flat_map(|a| ["--adresse", a]));
+        self.ok(&args).trim().to_owned()
+    }
+
+    fn cle(&self) -> ClePublique {
+        Identite::ouvrir(&self.data).unwrap().cle()
+    }
+
+    fn adresse(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
     }
 
     fn noeuds(&self) -> Vec<Value> {
@@ -133,286 +146,27 @@ fn refuse(o: &Output, code: &str) {
     assert!(err(o).contains(&format!("error[{code}]")), "{}", err(o));
 }
 
-#[test]
-fn invite_then_join_registers_both() {
-    let d = tempfile::tempdir().unwrap();
-    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
-    assert!(a.noeuds().is_empty(), "seule");
-    let jeton = a.inviter(&["ionos", "--temoin"]);
-    let o = b.ruche(&["join", &jeton]);
-    assert!(o.status.success(), "{}", err(&o));
-    let t = String::from_utf8_lossy(&o.stdout).into_owned();
-    assert!(
-        t.contains(&format!("joint par 127.0.0.1:{}", a.port)),
-        "{t}"
-    );
-    assert!(t.contains("« ionos »"), "{t}");
-    for m in [&a, &b] {
-        jusqua("deux machines reliées", || m.presentes() == 2);
-        let n = m.noeuds();
-        assert_eq!(n[0]["role"], "maitre");
-        assert_eq!(
-            (&n[1]["nom"], &n[1]["role"]),
-            (&"ionos".into(), &"temoin".into())
-        );
+/// Relie les machines à la première, qui les inscrit sous ces noms.
+fn relier(m: &[&Machine], noms: &[&str]) {
+    let carte = m[0].carte(&[]);
+    for (x, nom) in m[1..].iter().zip(noms) {
+        m[0].ok(&["node", "add", nom, &x.carte(&[])]);
+        x.ok(&["join", &carte]);
     }
-    // Aucune trace du jeton, mais l'arrivée est auditée des deux côtés.
-    let secret = &jeton["ruche1.".len()..][60..];
-    for m in [&a, &b] {
-        assert!(!contient(&m.ecrits(), secret), "jeton écrit");
-        assert!(contient(&m.ecrits(), "node-join"));
-    }
-    assert!(contient(&a.ecrits(), "node-invite"));
-    // Une troisième : la deuxième l'apprend de la première.
-    let c = Machine::neuve(d.path(), "c");
-    let o = c.ruche(&["join", &a.inviter(&["pc"])]);
-    assert!(o.status.success(), "{}", err(&o));
-    for m in [&a, &b, &c] {
-        jusqua("trois machines reliées", || m.presentes() == 3);
-    }
-    // Le lien revient seul après un redémarrage de chaque côté.
-    let (a, b) = (a.redemarrer(), b.redemarrer());
-    for m in [&a, &b, &c] {
-        jusqua("reliées après redémarrage", || m.presentes() == 3);
-    }
-    // Seule la machine qui a créé le cluster invite.
-    refuse(&b.ruche(&["node", "invite", "x"]), "R1507");
-    refuse(&b.ruche(&["join", &a.inviter(&["autre"])]), "R1504");
-}
-
-#[test]
-fn token_works_once() {
-    let d = tempfile::tempdir().unwrap();
-    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
-    let c = Machine::neuve(d.path(), "c");
-    let jeton = a.inviter(&["pc"]);
-    assert!(b.ruche(&["join", &jeton]).status.success());
-    // Plus d'invitation en attente : l'entrée est fermée aux inconnues.
-    refuse(&c.ruche(&["join", &jeton]), "R1501");
-    // Une autre invitation la rouvre, pas pour ce jeton.
-    a.inviter(&["autre"]);
-    refuse(&c.ruche(&["join", &jeton]), "R1501");
-    assert_eq!(a.noeuds().len(), 2);
-    assert!(c.noeuds().is_empty());
-}
-
-#[test]
-fn failed_join_changes_nothing() {
-    let d = tempfile::tempdir().unwrap();
-    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
-    let jeton = a.inviter(&["pc"]);
-    let etat = |m: &Machine| {
-        let mut f: Vec<_> = std::fs::read_dir(&m.data)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        f.sort();
-        (f, std::fs::read(m.data.join("master.check")).unwrap())
-    };
-    let avant = etat(&b);
-    let mut abime = jeton.clone().into_bytes();
-    abime[20] ^= 1;
-    let abime = String::from_utf8(abime).unwrap();
-    refuse(&b.ruche(&["join", &abime]), "R1502");
-    refuse(&b.ruche(&["join", "bonjour"]), "R1502");
-    refuse(&a.ruche(&["join", &jeton]), "R1502");
-    assert_eq!(etat(&b), avant);
-    // Machine injoignable.
-    let perdu = a.inviter(&["loin", "--adresse", &format!("127.0.0.1:{}", port_libre())]);
-    refuse(&b.ruche(&["join", &perdu]), "R1509");
-    assert!(b.noeuds().is_empty());
-    // Le bon jeton marche ensuite.
-    let o = b.ruche(&["join", &jeton]);
-    assert!(o.status.success(), "{}", err(&o));
-}
-
-#[test]
-fn join_refused_when_services_exist() {
-    let d = tempfile::tempdir().unwrap();
-    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
-    b.appliquer(
-        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"docker.io\"]\n[images]\nniveau = \"compat\"\n",
-    );
-    b.appliquer("api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\n[image]\nref = \"docker.io/x/y@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n");
-    refuse(&b.ruche(&["join", &a.inviter(&["pc"])]), "R1503");
-    refuse(&b.ruche(&["join", "--attendre"]), "R1503");
-    assert_eq!(a.noeuds().len(), 1);
-}
-
-#[test]
-fn taken_name_is_refused() {
-    let d = tempfile::tempdir().unwrap();
-    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
-    // Deux invitations au même nom : seule la dernière vaut.
-    let vieux = a.inviter(&["pc"]);
-    let jeton = a.inviter(&["pc"]);
-    refuse(&b.ruche(&["join", &vieux]), "R1501");
-    assert!(b.ruche(&["join", &jeton]).status.success());
-    refuse(&a.ruche(&["node", "invite", "pc"]), "R1505");
-    refuse(&a.ruche(&["node", "invite", "Pas Un Nom"]), "R1505");
-    refuse(
-        &a.ruche(&["node", "invite", "x", "--adresse", "https://a.test"]),
-        "R1508",
-    );
-}
-
-#[test]
-fn join_prompt_hides_the_token() {
-    let d = tempfile::tempdir().unwrap();
-    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
-    let jeton = a.inviter(&["pc"]);
-    let pty = nix::pty::openpty(None, None).unwrap();
-    let mut maitre = std::fs::File::from(pty.master);
-    let mut enfant = b
-        .commande()
-        .arg("join")
-        .stdin(pty.slave.try_clone().unwrap())
-        .stdout(pty.slave.try_clone().unwrap())
-        .stderr(pty.slave)
-        .spawn()
-        .unwrap();
-    let (mut vu, mut tampon) = (Vec::new(), [0u8; 4096]);
-    while !contient(&vu, "Jeton : ") {
-        let n = maitre.read(&mut tampon).unwrap();
-        vu.extend(&tampon[..n]);
-    }
-    maitre.write_all(format!("{jeton}\n").as_bytes()).unwrap();
-    // La fermeture de l'autre côté se lit comme une erreur.
-    while let Ok(n) = maitre.read(&mut tampon) {
-        vu.extend(&tampon[..n]);
-        if n == 0 {
-            break;
-        }
-    }
-    let vu = String::from_utf8_lossy(&vu).into_owned();
-    assert!(enfant.wait().unwrap().success(), "{vu}");
-    assert!(vu.contains("a rejoint le cluster"), "{vu}");
-    assert!(!vu.contains("ruche1."), "{vu}");
-}
-
-/// Jeton de `ruche join --attendre`.
-fn attendre(m: &Machine) -> String {
-    let o = m.ruche(&["join", "--attendre"]);
-    assert!(o.status.success(), "{}", err(&o));
-    let t = String::from_utf8(o.stdout).unwrap();
-    let (avant, jeton) = t.trim().rsplit_once(' ').unwrap();
-    assert_eq!(avant, "sudo ruche node invite <nom> --jeton");
-    jeton.to_owned()
-}
-
-#[test]
-fn hidden_machine_invites_an_exposed_one() {
-    let d = tempfile::tempdir().unwrap();
-    let (cachee, vps) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
-    let jeton = attendre(&vps);
-    // Seule adresse connue de la machine cachée : personne n'y répond.
-    let nulle = format!("127.0.0.1:{}", port_libre());
-    let o = cachee.ruche(&[
-        "node",
-        "invite",
-        "ionos",
-        "--temoin",
-        "--adresse",
-        &nulle,
-        "--jeton",
-        &jeton,
-    ]);
-    assert!(o.status.success(), "{}", err(&o));
-    for m in [&cachee, &vps] {
-        jusqua("deux machines reliées", || m.presentes() == 2);
-        assert_eq!(m.noeuds()[1]["role"], "temoin");
-        assert!(contient(&m.ecrits(), "node-join"));
-        assert!(!contient(&m.ecrits(), &jeton[67..]), "jeton écrit");
-    }
-    let (cachee, vps) = (cachee.redemarrer(), vps.redemarrer());
-    for m in [&cachee, &vps] {
-        jusqua("reliées après redémarrage", || m.presentes() == 2);
+    for x in m {
+        jusqua("cluster relié", || x.presentes() == m.len());
     }
 }
 
-#[test]
-fn waiting_token_works_once() {
-    let d = tempfile::tempdir().unwrap();
-    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
-    let vps = Machine::neuve(d.path(), "c");
-    let jeton = attendre(&vps);
-    assert!(
-        a.ruche(&["node", "invite", "vps", "--jeton", &jeton])
-            .status
-            .success()
-    );
-    let o = b.ruche(&["node", "invite", "vps", "--jeton", &jeton]);
-    assert!(!o.status.success());
-    // La machine n'est pas inscrite chez celle dont l'appel a échoué.
-    assert!(b.noeuds().is_empty());
-    refuse(&vps.ruche(&["join", "--attendre"]), "R1504");
-    refuse(
-        &a.ruche(&["node", "invite", "x", "--jeton", &jeton]),
-        "R1504",
-    );
+fn duo(d: &Path) -> (Machine, Machine) {
+    (Machine::neuve(d, "a"), Machine::neuve(d, "b"))
 }
 
-#[test]
-fn tokens_are_not_interchangeable() {
-    let d = tempfile::tempdir().unwrap();
-    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
-    let attente = attendre(&b);
-    refuse(&a.ruche(&["join", &attente]), "R1502");
-    let invitation = a.inviter(&["pc"]);
-    refuse(
-        &b.ruche(&["node", "invite", "x", "--jeton", &invitation]),
-        "R1502",
-    );
-    let retouche = invitation.replace("ruche1.", "ruche2.");
-    refuse(
-        &b.ruche(&["node", "invite", "x", "--jeton", &retouche]),
-        "R1501",
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn waiting_machine_refuses_a_registry_without_its_key() {
-    let d = tempfile::tempdir().unwrap();
-    let vps = Machine::neuve(d.path(), "a");
-    let jeton = attendre(&vps);
-    let b = data_encoding::BASE64URL_NOPAD
-        .decode(jeton.strip_prefix("ruche2.").unwrap().as_bytes())
-        .unwrap();
-    let (adresses, cle, secret): (Vec<String>, ruche_lien::ClePublique, [u8; 32]) =
-        postcard::from_bytes(&b[..b.len() - 4]).unwrap();
-    let autre = d.path().join("autre");
-    std::fs::create_dir(&autre).unwrap();
-    let moi = ruche_lien::Identite::ouvrir(&autre).unwrap();
-    let mut r = ruche_state::Registre::nouveau("pirate".parse().unwrap(), moi.cle(), vec![]);
-    let presenter = async |secret: [u8; 32], r: &ruche_state::Registre| {
-        // Même forme que `Presentation::Accueil`.
-        let corps = postcard::to_stdvec(&(1u8, secret, serde_json::to_vec(r).unwrap())).unwrap();
-        ruche_lien::rejoindre(&moi, cle, &adresses, corps).await
-    };
-    let e = presenter(secret, &r).await.unwrap_err().to_string();
-    assert!(e.contains("ne contient pas les deux machines"), "{e}");
-    let role = ruche_lien::Role::Confiance;
-    r.ajouter("vps".parse().unwrap(), cle, role, vec![]);
-    let e = presenter([0; 32], &r).await.unwrap_err().to_string();
-    assert!(e.contains("jeton inconnu"), "{e}");
-    assert!(vps.noeuds().is_empty());
-    // Le même registre, complet et avec le bon secret, est accepté.
-    presenter(secret, &r).await.unwrap();
-    assert_eq!(vps.noeuds().len(), 2);
-}
-
-/// Relie `n` machines : la première invite les autres, nommées b, c…
-fn cluster(d: &Path, n: usize) -> Vec<Machine> {
-    let noms = ["a", "b", "c"];
-    let m: Vec<Machine> = noms[..n].iter().map(|n| Machine::neuve(d, n)).collect();
-    for i in 1..n {
-        let o = m[i].ruche(&["join", &m[0].inviter(&[noms[i]])]);
-        assert!(o.status.success(), "{}", err(&o));
-    }
-    for x in &m {
-        jusqua("cluster relié", || x.presentes() == n);
-    }
-    m
+fn trio(d: &Path) -> (Machine, Machine, Machine) {
+    let (a, b) = duo(d);
+    let c = Machine::neuve(d, "c");
+    relier(&[&a, &b, &c], &["b", "c"]);
+    (a, b, c)
 }
 
 fn mon_nom(m: &Machine) -> String {
@@ -420,154 +174,430 @@ fn mon_nom(m: &Machine) -> String {
     ici["nom"].as_str().unwrap().to_owned()
 }
 
-#[test]
-fn evict_cuts_the_link_everywhere() {
-    let d = tempfile::tempdir().unwrap();
-    let m = cluster(d.path(), 3);
-    // Seule la machine qui a créé le cluster retire les autres.
-    refuse(&m[1].ruche(&["node", "evict", "c"]), "R1507");
-    refuse(&m[0].ruche(&["node", "evict", "absente"]), "R1512");
-    let o = m[0].ruche(&["node", "evict", "b"]);
-    assert!(o.status.success(), "{}", err(&o));
-    assert!(!String::from_utf8_lossy(&o.stdout).contains("absent"));
-    jusqua("b seule", || m[1].noeuds().is_empty());
-    for x in [&m[0], &m[2]] {
-        jusqua("b oubliée", || x.noeuds().len() == 2 && x.presentes() == 2);
-    }
-    // Absente au moment de l'exclusion : sa clé ne lui ouvre plus rien.
-    let mut m = m.into_iter();
-    let (a, b, mut c) = (m.next().unwrap(), m.next().unwrap(), m.next().unwrap());
-    c.child.kill().unwrap();
-    c.child.wait().unwrap();
-    jusqua("c absente", || a.presentes() == 1);
-    let o = a.ruche(&["node", "evict", "c"]);
-    assert!(String::from_utf8_lossy(&o.stdout).contains("Il était absent"));
-    let c = Machine::demarrer(c.data.clone(), c.port);
-    std::thread::sleep(Duration::from_secs(2));
-    assert_eq!((c.presentes(), a.noeuds().len()), (1, 1));
-    // Elle oublie le cluster, puis chacune peut revenir avec un jeton neuf.
-    let o = c.ruche(&["node", "evict", "c"]);
-    assert!(o.status.success(), "{}", err(&o));
-    for x in [&b, &c] {
-        assert!(x.noeuds().is_empty());
-        let nom = if x.port == b.port { "b" } else { "c" };
-        let o = x.ruche(&["join", &a.inviter(&[nom])]);
-        assert!(o.status.success(), "{}", err(&o));
-    }
-    jusqua("toutes revenues", || a.presentes() == 3);
+fn nulle_part() -> String {
+    format!("127.0.0.1:{}", port_libre())
 }
 
 #[test]
-fn founder_leaves_last_and_others_can_leave() {
+fn cards_link_machines_in_any_order() {
     let d = tempfile::tempdir().unwrap();
-    let m = cluster(d.path(), 2);
-    let fondateur = mon_nom(&m[0]);
-    refuse(&m[0].ruche(&["node", "evict", &fondateur]), "R1511");
-    let o = m[1].ruche(&["node", "evict", "b"]);
-    assert!(o.status.success(), "{}", err(&o));
-    assert!(!String::from_utf8_lossy(&o.stdout).contains("ne l'ont pas su"));
-    assert!(m[1].noeuds().is_empty());
-    assert_eq!(m[0].noeuds().len(), 1);
-    assert!(contient(&m[0].ecrits(), "node-leave"));
-    assert!(m[0].ruche(&["node", "evict", &fondateur]).status.success());
-    assert!(m[0].noeuds().is_empty());
-    refuse(&m[0].ruche(&["node", "evict", &fondateur]), "R1512");
+    let (a, b) = duo(d.path());
+    let c = Machine::neuve(d.path(), "c");
+    assert!(a.noeuds().is_empty(), "seule");
+    // Inscrite d'abord, puis elle rejoint.
+    let t = a.ok(&["node", "add", "ionos", &b.carte(&[]), "--temoin"]);
+    assert!(t.contains("ionos : inscrite"), "{t}");
+    let t = b.ok(&["join", &a.carte(&[])]);
+    assert!(t.contains("« ionos »"), "{t}");
+    // Elle attend d'abord, puis elle est inscrite.
+    let t = c.ok(&["join", &a.carte(&[])]);
+    assert!(t.contains("en attente"), "{t}");
+    let t2 = c.ok(&["node"]);
+    assert!(t2.contains("attend d'être inscrite"), "{t2}");
+    let carte = t
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("sudo ruche node add <nom> "));
+    a.ok(&["node", "add", "pc", carte.unwrap()]);
+    for m in [&a, &b, &c] {
+        jusqua("trois machines reliées", || m.presentes() == 3);
+        let vues: Vec<_> = m.noeuds().into_iter().skip(1).collect();
+        let vues: Vec<_> = vues.iter().map(|n| (&n["nom"], &n["role"])).collect();
+        // Le témoin passe après les machines de confiance.
+        let (pc, ionos) = (Value::from("pc"), Value::from("ionos"));
+        let (second, temoin) = (Value::from("second"), Value::from("temoin"));
+        assert_eq!(vues, [(&pc, &second), (&ionos, &temoin)]);
+    }
+    assert!(contient(&a.ecrits(), "node-add") && contient(&b.ecrits(), "node-join"));
+    // Refaire les mêmes commandes ne change rien.
+    let avant = a.noeuds();
+    let t = a.ok(&["node", "add", "ionos", &b.carte(&[]), "--temoin"]);
+    assert!(t.contains("déjà inscrite"), "{t}");
+    b.ok(&["join", &a.carte(&[])]);
+    let cles = |v: &[Value]| v.iter().map(|n| n["empreinte"].clone()).collect::<Vec<_>>();
+    assert_eq!(cles(&a.noeuds()), cles(&avant));
+    // Le lien revient seul après un redémarrage de chaque côté.
+    let (a, b) = (a.redemarrer(), b.redemarrer());
+    for m in [&a, &b, &c] {
+        jusqua("reliées après redémarrage", || m.presentes() == 3);
+    }
+    // Seule la machine qui a créé le cluster inscrit, et une machine reliée
+    // ne passe pas dans un autre cluster.
+    let autre = Machine::neuve(d.path(), "d");
+    refuse(&b.ruche(&["node", "add", "x", &autre.carte(&[])]), "R1507");
+    refuse(&b.ruche(&["join", &autre.carte(&[])]), "R1504");
+}
+
+/// Une seule des deux a besoin d'être joignable, l'une ou l'autre.
+#[test]
+fn either_side_may_be_hidden() {
+    for cachee in [0, 1] {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = duo(d.path());
+        let nulle = nulle_part();
+        [&a, &b][cachee].carte(&[&nulle]);
+        // L'adresse donnée est retenue.
+        assert_eq!(
+            [&a, &b][cachee].carte(&[]),
+            [&a, &b][cachee].carte(&[&nulle])
+        );
+        relier(&[&a, &b], &["b"]);
+        assert_eq!(a.noeuds()[cachee]["adresses"], Value::from(vec![nulle]));
+        let (a, b) = (a.redemarrer(), b.redemarrer());
+        for m in [&a, &b] {
+            jusqua("reliées après redémarrage", || m.presentes() == 2);
+        }
+    }
+}
+
+#[test]
+fn bad_cards_change_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    let carte = a.carte(&[]);
+    let mut abimee = carte.clone().into_bytes();
+    abimee[20] ^= 1;
+    let abimee = String::from_utf8(abimee).unwrap();
+    for c in [&abimee, "bonjour", "ruche1."] {
+        refuse(&b.ruche(&["join", c]), "R1502");
+        refuse(&b.ruche(&["node", "add", "a", c]), "R1502");
+    }
+    refuse(&a.ruche(&["join", &carte]), "R1502");
+    refuse(&a.ruche(&["node", "add", "Pas Un Nom", &carte]), "R1505");
+    refuse(
+        &a.ruche(&["node", "carte", "--adresse", "https://a.test"]),
+        "R1508",
+    );
+    assert!(a.noeuds().is_empty() && b.noeuds().is_empty());
+    // Une arrivée en attente s'annule, ou change de machine attendue.
+    let c = Machine::neuve(d.path(), "c");
+    b.ok(&["join", &c.carte(&[])]);
+    refuse(&b.ruche(&["node", "add", "x", &carte]), "R1504");
+    b.ok(&["join", "--annuler"]);
+    assert!(b.ok(&["node"]).contains("seule"));
+    b.ok(&["join", &c.carte(&[])]);
+    relier(&[&a, &b], &["b"]);
+}
+
+#[test]
+fn join_refused_when_services_exist() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    b.appliquer("api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"docker.io\"]\n[images]\nniveau = \"compat\"\n");
+    b.appliquer("api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\n[image]\nref = \"docker.io/x/y@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n");
+    refuse(&b.ruche(&["join", &a.carte(&[])]), "R1503");
+    assert!(b.ok(&["node"]).contains("seule"));
+}
+
+#[test]
+fn a_changed_key_is_never_accepted_silently() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    let c = Machine::neuve(d.path(), "c");
+    relier(&[&a, &b], &["pc"]);
+    // Machine réinstallée, ou quelqu'un qui se fait passer pour elle.
+    let o = a.ruche(&["node", "add", "pc", &c.carte(&[])]);
+    refuse(&o, "R1505");
+    assert!(err(&o).contains("autre clé"), "{}", err(&o));
+    refuse(&a.ruche(&["node", "add", "autre", &b.carte(&[])]), "R1505");
+    refuse(
+        &a.ruche(&["node", "add", "pc", &b.carte(&[]), "--temoin"]),
+        "R1514",
+    );
+    assert_eq!(a.presentes(), 2);
+    let t = a.ok(&["node", "add", "pc", &c.carte(&[]), "--remplacer"]);
+    assert!(t.contains("remplacée"), "{t}");
+    c.ok(&["join", &a.carte(&[])]);
+    jusqua("la nouvelle reliée", || c.presentes() == 2);
+    jusqua("l'ancienne seule", || b.noeuds().is_empty());
+}
+
+#[test]
+fn machines_file_declares_the_cluster() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    let c = Machine::neuve(d.path(), "c");
+    let f = d.path().join("machines.toml");
+    let f = f.to_str().unwrap();
+    let table = |nom: &str, m: &Machine, plus: &str| {
+        format!("[machines.{nom}]\ncarte = \"{}\"\n{plus}\n", m.carte(&[]))
+    };
+    let (ta, tb) = (table("dsm01", &a, ""), table("ionos", &b, "temoin = true"));
+    let tc = table("pc", &c, "");
+    // Les machines rejoignent sans attendre la déclaration.
+    for m in [&b, &c] {
+        m.ok(&["join", &a.carte(&[])]);
+    }
+    // Une seule erreur : rien ne change.
+    std::fs::write(
+        f,
+        format!("{ta}{tb}[machines.pc]\ncarte = \"ruche1.faux\"\n"),
+    )
+    .unwrap();
+    refuse(&a.ruche(&["node", "apply", "-f", f]), "R1502");
+    std::fs::write(f, "[machine.pc]\n").unwrap();
+    refuse(&a.ruche(&["node", "apply", "-f", f]), "R1515");
+    assert!(a.noeuds().is_empty());
+    std::fs::write(f, format!("{ta}{tb}{tc}")).unwrap();
+    a.ok(&["node", "apply", "-f", f]);
+    for m in [&a, &b, &c] {
+        jusqua("cluster déclaré", || m.presentes() == 3);
+    }
+    assert_eq!(mon_nom(&a), "dsm01", "nommée par le fichier");
+    let t = a.ok(&["node", "apply", "-f", f]);
+    assert_eq!(t.matches("déjà inscrite").count(), 3, "{t}");
+    // Retirée du fichier : signalée, puis retirée si on le demande.
+    std::fs::write(f, format!("{ta}{tc}")).unwrap();
+    let o = a.ruche(&["node", "apply", "-f", f]);
+    assert!(err(&o).contains("gardées : ionos"), "{}", err(&o));
+    assert_eq!(a.presentes(), 3);
+    let t = a.ok(&["node", "apply", "-f", f, "--retirer"]);
+    assert!(t.contains("ionos : retirée"), "{t}");
+    jusqua("ionos seule", || b.noeuds().is_empty());
+    assert_eq!(a.noeuds().len(), 2);
+}
+
+#[test]
+fn evict_cuts_the_link_everywhere() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, mut c) = trio(d.path());
+    refuse(&b.ruche(&["node", "evict", "c"]), "R1507");
+    refuse(&a.ruche(&["node", "evict", "absente"]), "R1512");
+    assert!(!a.ok(&["node", "evict", "b"]).contains("absent"));
+    jusqua("b seule", || b.noeuds().is_empty());
+    for x in [&a, &c] {
+        jusqua("b oubliée", || x.noeuds().len() == 2 && x.presentes() == 2);
+    }
+    // Absente au moment de l'exclusion : sa clé ne lui ouvre plus rien.
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    jusqua("c absente", || a.presentes() == 1);
+    assert!(a.ok(&["node", "evict", "c"]).contains("Il était absent"));
+    let c = Machine::demarrer(c.data.clone(), c.port);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((c.presentes(), a.noeuds().len()), (1, 1));
+    // Inscrites à nouveau, sous un autre numéro, elles reviennent.
+    relier(&[&a, &b, &c], &["b", "c"]);
+}
+
+#[test]
+fn founder_leaves_last_and_can_start_again() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    relier(&[&a, &b], &["b"]);
+    let fondateur = mon_nom(&a);
+    refuse(&a.ruche(&["node", "evict", &fondateur]), "R1511");
+    assert!(!b.ok(&["node", "evict", "b"]).contains("ne l'ont pas su"));
+    assert!(b.noeuds().is_empty());
+    assert_eq!(a.noeuds().len(), 1);
+    assert!(contient(&a.ecrits(), "node-leave"));
+    a.ok(&["node", "evict", &fondateur]);
+    assert!(a.noeuds().is_empty());
+    refuse(&a.ruche(&["node", "evict", &fondateur]), "R1512");
+    relier(&[&a, &b], &["b"]);
 }
 
 #[test]
 fn reserved_port_is_used_then_given_back() {
     let d = tempfile::tempdir().unwrap();
-    let m = cluster(d.path(), 2);
-    let (nom, port) = (mon_nom(&m[0]), port_libre());
-    refuse(&m[0].ruche(&["node", "port", &nom, "30010"]), "R1513");
-    let ouvert = |p: u16| std::net::TcpStream::connect(("127.0.0.1", p)).is_ok();
-    let changer = |p: u16| {
-        let o = m[0].ruche(&["node", "port", &nom, &p.to_string()]);
-        assert!(o.status.success(), "{}", err(&o));
-    };
-    changer(port);
-    jusqua("port réservé ouvert", || ouvert(port));
-    let premiere = || m[1].noeuds()[0]["adresses"][0].as_str().unwrap().to_owned();
+    let (a, b) = duo(d.path());
+    relier(&[&a, &b], &["b"]);
+    let (nom, port) = (mon_nom(&a), port_libre());
+    refuse(&a.ruche(&["node", "port", &nom, "30010"]), "R1513");
+    let ouvert = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+    a.ok(&["node", "port", &nom, &port.to_string()]);
+    jusqua("port réservé ouvert", ouvert);
+    let premiere = || b.noeuds()[0]["adresses"][0].as_str().unwrap().to_owned();
     jusqua("adresse apprise", || {
         premiere() == format!("127.0.0.1:{port}")
     });
-    assert_eq!((m[0].presentes(), m[1].presentes()), (2, 2));
-    changer(443);
-    jusqua("port réservé fermé", || !ouvert(port));
-    jusqua("retour au 443", || {
-        premiere() == format!("127.0.0.1:{}", m[0].port)
-    });
-}
-
-/// Quelqu'un qui connaît l'adresse, le port, le protocole et même la clé
-/// publique de la machine, mais n'a ni clé inscrite ni jeton.
-#[tokio::test(flavor = "multi_thread")]
-async fn stranger_who_knows_the_address_gets_nothing() {
-    let d = tempfile::tempdir().unwrap();
-    let m = tokio::task::block_in_place(|| cluster(d.path(), 2));
-    let dossier = d.path().join("inconnu");
-    std::fs::create_dir(&dossier).unwrap();
-    let inconnu = ruche_lien::Identite::ouvrir(&dossier).unwrap();
-    let cle = ruche_lien::Identite::ouvrir(&m[0].data).unwrap().cle();
-    let adresse = vec![format!("127.0.0.1:{}", m[0].port)];
-    let forger = || {
-        let d = (0u8, [7u8; 32], "0.2.0", Vec::<String>::new());
-        postcard::to_stdvec(&d).unwrap()
-    };
-    // Aucune invitation ouverte : la poignée de main elle-même échoue.
-    let r = ruche_lien::rejoindre(&inconnu, cle, &adresse, forger()).await;
-    // TLS 1.3 : l'inconnu l'apprend au premier octet attendu.
-    let coupe = matches!(r, Err(ruche_lien::LienError::SansReponse));
-    assert!(coupe, "{r:?}");
-    // Invitation ouverte pour une autre : un secret au hasard ne vaut rien.
-    m[0].inviter(&["prevue"]);
-    let r = ruche_lien::rejoindre(&inconnu, cle, &adresse, forger()).await;
-    assert!(matches!(r, Err(ruche_lien::LienError::Refus(_))), "{r:?}");
-    // Le vrai programme, avec un registre inventé où il se dit membre.
-    let mut r = ruche_state::Registre::nouveau("a".parse().unwrap(), cle, adresse);
-    let role = ruche_lien::Role::Confiance;
-    r.ajouter("faux".parse().unwrap(), inconnu.cle(), role, vec![]);
-    let (_tx, rx) = tokio::sync::mpsc::channel(1);
-    let lien = ruche_lien::Lien::demarrer(
-        inconnu,
-        std::sync::Arc::new(r),
-        rx,
-        std::sync::Arc::new(Muet),
-        "0.2.0",
-    );
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(lien.presences().borrow().values().all(|p| !p.reliee));
-    let e = lien.appeler(1, 1, vec![], Duration::from_secs(1)).await;
-    assert!(e.is_err());
-    assert_eq!(m[0].noeuds().len(), 2, "rien d'inscrit");
-    assert_eq!(m[0].presentes(), 2, "le vrai lien tient");
+    assert_eq!((a.presentes(), b.presentes()), (2, 2));
+    a.ok(&["node", "port", &nom, "443"]);
+    jusqua("port réservé fermé", || !ouvert());
+    jusqua("retour au 443", || premiere() == a.adresse());
 }
 
 #[derive(Debug)]
 struct Muet;
 
 impl ruche_lien::Service for Muet {
-    fn appel(
-        &self,
-        _: ruche_lien::Machine,
-        _: u8,
-        _: Vec<u8>,
-    ) -> ruche_lien::Attente<'_, Result<Vec<u8>, String>> {
+    fn appel(&self, _: Autre, _: u8, _: Vec<u8>) -> Attente<'_, Result<Vec<u8>, String>> {
         Box::pin(async { Ok(vec![]) })
     }
-    fn flux(
-        &self,
-        _: ruche_lien::Machine,
-        _: Vec<u8>,
-        _: ruche_lien::Flux,
-    ) -> ruche_lien::Attente<'_, ()> {
+    fn flux(&self, _: Autre, _: Vec<u8>, _: Flux) -> Attente<'_, ()> {
         Box::pin(async {})
     }
-    fn rejoindre(
-        &self,
-        _: ruche_lien::ClePublique,
-        _: Vec<u8>,
-    ) -> ruche_lien::Attente<'_, Result<Vec<u8>, String>> {
-        Box::pin(async { Ok(vec![]) })
+}
+
+fn identite(d: &Path, nom: &str) -> Identite {
+    let dossier = d.join(nom);
+    std::fs::create_dir(&dossier).unwrap();
+    Identite::ouvrir(&dossier).unwrap()
+}
+
+/// Registre inventé, où `moi` est membre du cluster de `cible`.
+fn invente(cible: (ClePublique, String), moi: ClePublique) -> Arc<Registre> {
+    let mut r = Registre::nouveau("a".parse().unwrap(), cible.0, vec![cible.1]);
+    r.ajouter("faux".parse().unwrap(), moi, Role::Confiance, vec![]);
+    Arc::new(r)
+}
+
+/// Quelqu'un qui a les cartes de toutes les machines, leurs adresses, et le
+/// vrai programme, mais pas leurs clés privées.
+#[tokio::test(flavor = "multi_thread")]
+async fn stolen_cards_open_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, attente) = tokio::task::block_in_place(|| {
+        let (a, b) = duo(d.path());
+        relier(&[&a, &b], &["b"]);
+        // Une machine qui attend encore n'est pas plus ouverte.
+        let c = Machine::neuve(d.path(), "c");
+        c.ok(&["join", &a.carte(&[])]);
+        (a, b, c)
+    });
+    let mut liens = Vec::new();
+    for (i, m) in [&a, &b, &attente].into_iter().enumerate() {
+        let voleur = identite(d.path(), &format!("voleur{i}"));
+        let r = invente((m.cle(), m.adresse()), voleur.cle());
+        // La poignée de main TLS elle-même échoue.
+        let tcp = tokio::net::TcpStream::connect(m.adresse()).await.unwrap();
+        let cfg = ruche_lien::tls::client(&voleur, m.cle()).unwrap();
+        let s = tokio_rustls::TlsConnector::from(cfg)
+            .connect(ruche_lien::tls::nom(), tcp)
+            .await;
+        if let Ok(mut s) = s {
+            // TLS 1.3 : le refus arrive avec le premier octet attendu.
+            let lu = tokio::io::AsyncReadExt::read(&mut s, &mut [0u8; 1]).await;
+            // Une alerte TLS, pas une simple coupure par le lien.
+            let e = lu.unwrap_err();
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::InvalidData,
+                "machine {i} : {e}"
+            );
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        liens.push((Lien::demarrer(voleur, r, rx, Arc::new(Muet), "0.2.0"), tx));
     }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for (l, _) in &liens {
+        assert!(l.presences().borrow().values().all(|p| !p.reliee));
+        let e = l.appeler(1, 1, vec![], Duration::from_secs(1)).await;
+        assert!(e.is_err());
+    }
+    assert_eq!((a.noeuds().len(), a.presentes(), b.presentes()), (2, 2, 2));
+}
+
+type Octets = Arc<Mutex<Vec<u8>>>;
+
+/// Relais entre deux machines, qui garde tout ce qui passe dans chaque sens.
+fn ecoute(vers: String) -> (String, Arc<Mutex<Vec<[Octets; 2]>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let adresse = l.local_addr().unwrap().to_string();
+    let tout = Arc::new(Mutex::new(Vec::new()));
+    let note = tout.clone();
+    std::thread::spawn(move || {
+        for aller in l.incoming().map_while(Result::ok) {
+            let Ok(retour) = std::net::TcpStream::connect(&vers) else {
+                continue;
+            };
+            let garde = [Octets::default(), Octets::default()];
+            note.lock().unwrap().push(garde.clone());
+            let sens = [
+                (aller.try_clone().unwrap(), retour.try_clone().unwrap()),
+                (retour, aller),
+            ];
+            for ((mut de, mut vers), g) in sens.into_iter().zip(garde) {
+                std::thread::spawn(move || {
+                    let mut t = [0u8; 16384];
+                    while let Ok(n @ 1..) = de.read(&mut t) {
+                        g.lock().unwrap().extend(&t[..n]);
+                        if vers.write_all(&t[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = vers.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    (adresse, tout)
+}
+
+/// Rien de lisible entre deux machines, sans aucun réglage : que des
+/// enregistrements TLS chiffrés, et ni nom, ni adresse, ni clé publique.
+#[test]
+fn nothing_is_readable_on_the_wire() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    let (relais, tout) = ecoute(a.adresse());
+    // Seul chemin entre les deux : l'écoute.
+    a.carte(&[&relais]);
+    b.carte(&[&nulle_part()]);
+    relier(&[&a, &b], &["nom-tres-reconnaissable"]);
+    std::thread::sleep(Duration::from_secs(2));
+    let mut chiffres = 0;
+    for garde in tout.lock().unwrap().iter() {
+        for sens in garde {
+            let o = sens.lock().unwrap();
+            for clair in ["reconnaissable", "machines", "adresses", "127.0.0.1"] {
+                assert!(!contient(&o, clair), "« {clair} » en clair");
+            }
+            for m in [&a, &b] {
+                let cle = *m.cle().octets();
+                assert!(!o.windows(32).any(|w| w == cle), "clé publique en clair");
+            }
+            // Enregistrements : type, version (2), longueur (2), contenu.
+            let mut reste = &o[..];
+            let mut clairs = 0;
+            while let [t, 3, _, h, l, suite @ ..] = reste {
+                let n = usize::from(u16::from_be_bytes([*h, *l]));
+                match t {
+                    // Salutation seule : le reste de la poignée est chiffré.
+                    22 => clairs += 1,
+                    // Changement de chiffrement, sans contenu (compatibilité).
+                    20 => assert_eq!(n, 1),
+                    23 => chiffres += 1,
+                    t => panic!("enregistrement {t}"),
+                }
+                reste = suite.get(n..).unwrap_or_default();
+            }
+            assert!(reste.len() < 5, "des octets hors TLS");
+            assert!(clairs <= 1, "{clairs} messages en clair");
+        }
+    }
+    assert!(chiffres > 10, "l'écoute n'a rien vu : {chiffres}");
+}
+
+/// Un homme du milieu qui détourne l'adresse et répond avec sa propre clé.
+#[tokio::test(flavor = "multi_thread")]
+async fn man_in_the_middle_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let pirate = identite(d.path(), "pirate");
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let detour = l.local_addr().unwrap().to_string();
+    let (a, b) = tokio::task::block_in_place(|| {
+        let (a, b) = duo(d.path());
+        a.carte(&[&detour]);
+        b.carte(&[&nulle_part()]);
+        a.ok(&["node", "add", "b", &b.carte(&[])]);
+        (a, b)
+    });
+    // Il accepterait b, dont il connaît la clé publique.
+    let r = invente((a.cle(), a.adresse()), b.cle());
+    let tls = ruche_lien::tls::serveur(&pirate, r).unwrap();
+    let recus = tokio::spawn(async move {
+        let mut refus = 0;
+        while refus < 2 {
+            let (tcp, _) = l.accept().await.unwrap();
+            let s = tokio_rustls::TlsAcceptor::from(tls.clone())
+                .accept(tcp)
+                .await;
+            assert!(s.is_err(), "b a parlé au pirate");
+            refus += 1;
+        }
+    });
+    tokio::task::block_in_place(|| b.ok(&["join", &a.carte(&[])]));
+    recus.await.unwrap();
+    assert!(b.noeuds().is_empty(), "toujours en attente");
+    assert_eq!(a.presentes(), 1);
 }

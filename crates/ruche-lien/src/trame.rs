@@ -22,11 +22,9 @@ pub(crate) enum Ouverture {
     Flux { corps: Vec<u8> },
     /// Flux demandé par l'autre côté, qui ne pouvait pas appeler.
     Rappel { jeton: [u8; 32] },
-    /// Machine pas encore au registre, qui présente une invitation.
-    Rejoindre { corps: Vec<u8> },
 }
 
-/// Réponse à une ouverture `Controle` ou `Rejoindre`.
+/// Réponse à une ouverture `Controle`.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Accueil {
     Bienvenue { version: String, corps: Vec<u8> },

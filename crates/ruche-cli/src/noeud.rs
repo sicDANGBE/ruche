@@ -1,87 +1,180 @@
 //! `ruche node` et `ruche join` : machines du cluster.
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use ruche_api::ApiClient;
 use serde_json::{Value, json};
 
 use crate::debug::printable;
-use crate::mfa::{call, read_hidden};
+use crate::mfa::call;
 
 fn texte(v: &Value) -> String {
     printable(v.as_str().unwrap_or("?")).to_string()
 }
 
-/// Jeton prêt à recopier, avec la commande qui l'attend.
-fn donner(v: &Value, commande: &str) {
-    eprintln!("Sur l'autre machine, dans les 15 minutes :\n");
-    println!("  sudo ruche {commande}{}", texte(&v["jeton"]));
-    let vers: Vec<String> = v["adresses"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(texte)
-        .collect();
-    eprintln!("\nElle joindra cette machine par : {}", vers.join(", "));
+async fn ma_carte(api: &ApiClient, adresses: &[String]) -> Result<Value, ExitCode> {
+    let body = json!({ "adresses": adresses });
+    let r = call(api, "POST", "/v1/noeuds/carte", body).await;
+    r.map_err(|(_, code)| code)
 }
 
-pub(crate) async fn invite(
+pub(crate) async fn card(api: &ApiClient, adresses: &[String]) -> ExitCode {
+    match ma_carte(api, adresses).await {
+        Ok(v) => {
+            println!("{}", texte(&v["carte"]));
+            let ou = noms(&v["adresses"]).join(", ");
+            eprintln!("Empreinte : {}", texte(&v["empreinte"]));
+            eprintln!(
+                "Adresses  : {}",
+                if ou.is_empty() {
+                    "aucune, elle appellera les autres"
+                } else {
+                    &ou
+                }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+fn noms(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().map(texte).collect()
+}
+
+/// Dit ce qu'une inscription a changé, puis quoi faire sur les nouvelles.
+async fn bilan(api: &ApiClient, v: &Value) -> ExitCode {
+    for (cle, quoi) in [
+        ("ajoutees", "inscrite"),
+        ("remplacees", "remplacée : l'ancienne clé n'ouvre plus rien"),
+        ("changees", "nouvelles adresses"),
+        ("retirees", "retirée"),
+        ("inchangees", "déjà inscrite"),
+    ] {
+        for n in noms(&v[cle]) {
+            println!("✓ {n} : {quoi}");
+        }
+    }
+    let trop = noms(&v["en_trop"]);
+    if !trop.is_empty() {
+        eprintln!(
+            "Absentes du fichier, mais gardées : {}. Pour les retirer : `--retirer`",
+            trop.join(", ")
+        );
+    }
+    let neuves = [noms(&v["ajoutees"]), noms(&v["remplacees"])].concat();
+    if !neuves.is_empty() {
+        let c = match ma_carte(api, &[]).await {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        eprintln!(
+            "\nSur {}, si ce n'est pas déjà fait :\n\n  sudo ruche join {}\n\nEmpreinte de cette machine : {}",
+            neuves.join(" et "),
+            texte(&c["carte"]),
+            texte(&c["empreinte"])
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+pub(crate) async fn add(
     api: &ApiClient,
     nom: &str,
+    carte: &str,
     temoin: bool,
-    adresses: &[String],
-    jeton: Option<&str>,
+    remplacer: bool,
 ) -> ExitCode {
-    let jeton = match jeton {
-        Some("-") => Some(read_hidden("Jeton : ").await),
-        j => j.map(str::to_owned),
-    };
-    let body = json!({ "nom": nom, "temoin": temoin, "adresses": adresses, "jeton": jeton });
-    match call(api, "POST", "/v1/noeuds/invitations", body).await {
-        Ok(v) if v["jointe"].is_string() => {
-            println!(
-                "✓ {nom} joint par {}, identité vérifiée : il est dans le cluster",
-                texte(&v["jointe"])
-            );
-            ExitCode::SUCCESS
+    let m = json!({ "nom": nom, "carte": carte, "temoin": temoin });
+    let body = json!({ "machines": [m], "retirer": remplacer });
+    match call(api, "POST", "/v1/noeuds", body).await {
+        Ok(v) => bilan(api, &v).await,
+        Err((_, code)) => code,
+    }
+}
+
+/// Machines d'un `machines.toml`.
+fn machines(source: &str) -> Result<Vec<Value>, String> {
+    let doc: toml_edit::DocumentMut = source.parse().map_err(|e| format!("{e}"))?;
+    if let Some((k, _)) = doc.iter().find(|(k, _)| *k != "machines") {
+        return Err(format!(
+            "`{k}` inconnu : une table `[machines.<nom>]` par machine"
+        ));
+    }
+    let tables = doc.get("machines").and_then(|m| m.as_table_like());
+    let tables = tables.ok_or("aucune table `[machines.<nom>]`")?;
+    let mut out = Vec::new();
+    for (nom, m) in tables.iter() {
+        let t = m.as_table_like();
+        let t = t.ok_or_else(|| format!("`machines.{nom}` doit être une table"))?;
+        if let Some((k, _)) = t.iter().find(|(k, _)| !["carte", "temoin"].contains(k)) {
+            return Err(format!(
+                "`machines.{nom}.{k}` inconnu : `carte` ou `temoin`"
+            ));
         }
+        let carte = t.get("carte").and_then(|c| c.as_str());
+        let carte = carte.ok_or_else(|| format!("`machines.{nom}.carte` manque"))?;
+        let temoin = match t.get("temoin") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| format!("`machines.{nom}.temoin` : true ou false"))?,
+        };
+        out.push(json!({ "nom": nom, "carte": carte, "temoin": temoin }));
+    }
+    if out.is_empty() {
+        return Err("aucune table `[machines.<nom>]`".into());
+    }
+    Ok(out)
+}
+
+pub(crate) async fn apply(api: &ApiClient, fichier: &Path, retirer: bool) -> ExitCode {
+    let lu = std::fs::read_to_string(fichier).map_err(|e| e.to_string());
+    let machines = match lu.and_then(|s| machines(&s)) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error[R1515]: {} : {e}", fichier.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let body = json!({ "machines": machines, "complete": true, "retirer": retirer });
+    match call(api, "POST", "/v1/noeuds", body).await {
+        Ok(v) => bilan(api, &v).await,
+        Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn join(api: &ApiClient, carte: &str, adresses: &[String]) -> ExitCode {
+    let body = json!({ "carte": carte, "adresses": adresses });
+    match call(api, "POST", "/v1/rejoindre", body).await {
         Ok(v) => {
-            donner(&v, "join ");
+            let empreinte = texte(&v["empreinte"]);
+            if let (Some(nom), Some(par)) = (v["nom"].as_str(), v["par"].as_str()) {
+                println!(
+                    "✓ {} joint, identité vérifiée ({empreinte})",
+                    printable(par)
+                );
+                println!(
+                    "✓ cette machine s'appelle « {} » dans le cluster",
+                    printable(nom)
+                );
+            } else {
+                println!("✓ en attente de la machine d'empreinte {empreinte}, seule acceptée");
+                println!("\nSur elle, si ce n'est pas déjà fait :\n");
+                println!("  sudo ruche node add <nom> {}", texte(&v["carte"]));
+                println!("\nLe lien se fait ensuite seul, en une minute au plus : `ruche node`");
+            }
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
     }
 }
 
-/// `ruche join --attendre`
-pub(crate) async fn wait(api: &ApiClient, adresses: &[String]) -> ExitCode {
-    let body = json!({ "adresses": adresses });
-    match call(api, "POST", "/v1/rejoindre/attente", body).await {
-        Ok(v) => {
-            donner(&v, "node invite <nom> --jeton ");
-            eprintln!("Ajoutez `--temoin` si cette machine est louée. Résultat : `ruche node`");
-            ExitCode::SUCCESS
-        }
-        Err((_, code)) => code,
-    }
-}
-
-pub(crate) async fn join(api: &ApiClient, jeton: Option<&str>) -> ExitCode {
-    let jeton = match jeton {
-        Some(j) => j.to_owned(),
-        None => read_hidden("Jeton : ").await,
-    };
-    match call(api, "POST", "/v1/rejoindre", json!({ "jeton": jeton })).await {
-        Ok(v) => {
-            println!(
-                "✓ {} joint par {}, identité vérifiée",
-                texte(&v["par"]),
-                texte(&v["adresse"])
-            );
-            println!(
-                "✓ cette machine s'appelle « {} » et a rejoint le cluster",
-                texte(&v["nom"])
-            );
+pub(crate) async fn cancel(api: &ApiClient) -> ExitCode {
+    match call(api, "DELETE", "/v1/rejoindre", Value::Null).await {
+        Ok(_) => {
+            println!("✓ cette machine n'attend plus personne");
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
@@ -95,7 +188,13 @@ pub(crate) async fn list(api: &ApiClient, en_json: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(v) => {
-            print!("{}", tableau(&v["noeuds"]));
+            match v["attend"].as_str() {
+                Some(e) => println!(
+                    "Cette machine attend d'être inscrite par celle d'empreinte {}",
+                    printable(e)
+                ),
+                None => print!("{}", tableau(&v["noeuds"])),
+            }
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
@@ -175,7 +274,7 @@ fn etat(n: &Value) -> String {
 fn tableau(noeuds: &Value) -> String {
     let noeuds = noeuds.as_array().map(Vec::as_slice).unwrap_or_default();
     if noeuds.is_empty() {
-        return "Cette machine est seule. En ajouter une : `ruche node invite <nom>`\n".into();
+        return "Cette machine est seule. En ajouter une : `ruche node add <nom> <carte>`\n".into();
     }
     let mut lignes = vec![["NOM", "RÔLE", "ÉTAT", "VERSION"].map(String::from)];
     lignes.extend(noeuds.iter().map(|n| {
@@ -211,6 +310,38 @@ fn tableau(noeuds: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_file_is_read_strictly() {
+        let m = machines(
+            "[machines.pc]\ncarte = \"x\"\n[machines.ionos]\ncarte = \"y\"\ntemoin = true\n",
+        );
+        assert_eq!(
+            m.unwrap(),
+            [
+                json!({ "nom": "pc", "carte": "x", "temoin": false }),
+                json!({ "nom": "ionos", "carte": "y", "temoin": true }),
+            ]
+        );
+        for (source, dit) in [
+            ("", "aucune table"),
+            ("[machines]\n", "aucune table"),
+            ("machine = 1\n", "`machine` inconnu"),
+            ("[machines.pc]\n", "`machines.pc.carte` manque"),
+            ("[machines.pc]\ncarte = \"x\"\ntémoin = true\n", ""),
+            (
+                "[machines.pc]\ncarte = \"x\"\nrole = \"t\"\n",
+                "`machines.pc.role` inconnu",
+            ),
+            (
+                "[machines.pc]\ncarte = \"x\"\ntemoin = \"oui\"\n",
+                "true ou false",
+            ),
+        ] {
+            let e = machines(source).unwrap_err();
+            assert!(e.contains(dit), "{e}");
+        }
+    }
 
     #[test]
     fn table_shows_role_and_state() {
