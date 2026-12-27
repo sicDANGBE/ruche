@@ -3,9 +3,10 @@
 Exemple de bout en bout : **dsm01**, à la maison, sera le maître ; **pc**, à la maison aussi ;
 **ionos**, un serveur loué, le seul exposé sur Internet.
 
-> **Ce que fait cette version** : les machines se relient, se reconnaissent et se surveillent.
-> Chacune garde encore ses propres services et réglages. La copie de l'état, la reprise du
-> maître et le choix de la machine d'un service arrivent dans les versions suivantes.
+> **Ce que fait cette version** : les machines tiennent toutes une copie des réglages, et une autre
+> prend la suite si le maître est perdu. Les services, eux, tournent encore tous sur la machine qui
+> a créé le cluster : si elle s'arrête, ils s'arrêtent. Choisir la machine d'un service arrive dans
+> la version suivante.
 
 ## Avant de commencer
 
@@ -35,14 +36,17 @@ De même pour pc, sans `--temoin`. Le lien se fait ensuite seul, en une minute a
 
 ```console
 dsm01$ ruche node
-NOM    RÔLE    ÉTAT             VERSION
-dsm01  maître  présent (ici)    0.2.0
-pc     second  présent (2 ms)   0.2.0
-ionos  témoin  présent (24 ms)  0.2.0
+NOM    RÔLE    ÉTAT             COPIE  VERSION
+dsm01  maître  présent (ici)    vote   0.4.0
+pc     second  présent (2 ms)   vote   0.4.0
+ionos  témoin  présent (24 ms)  vote   0.4.0
 ```
 
-`--temoin` est à mettre pour un serveur loué : il votera et gardera ses services, mais ne pourra
-ni ouvrir les secrets des autres ni leur donner d'ordres.
+`--temoin` est à mettre pour un serveur loué : il vote et garde une copie chiffrée des réglages,
+mais ne peut ni ouvrir les secrets ni donner d'ordres.
+
+Sur pc, lancez `ruche unlock` avec **les parts de dsm01** : les réglages, secrets compris, sont
+maintenant les mêmes. Ceux que pc avait avant sont mis de côté et reviennent s'il quitte le cluster.
 
 ### Copier les cartes sans se faire piéger
 
@@ -105,7 +109,7 @@ redonnez ensuite sa nouvelle carte au maître : `ruche node add <nom> <carte>`.
 ## Retirer une machine
 
 ```sh
-sudo ruche node evict pc     # sur dsm01
+sudo ruche node evict pc     # sur le maître du moment
 ```
 
 Sa clé n'ouvre plus rien, aussitôt. Ses services et ses données restent sur elle. Si elle était
@@ -113,6 +117,98 @@ Sa clé n'ouvre plus rien, aussitôt. Ses services et ses données restent sur e
 
 **Machine réinstallée** : sa clé a changé, `node add` la refuse d'abord (`R1505`). Vérifiez que
 c'est bien elle, puis relancez avec `--remplacer`.
+
+## Le maître, et ce qui se passe en cas de panne
+
+Le premier de l'ordre est le maître. Vous le choisissez, et personne ne le remplace tant qu'il
+répond :
+
+```sh
+sudo ruche node ordre dsm01 pc ionos     # sur le maître ; effet immédiat
+```
+
+`apply`, `delete` et les autres commandes se lancent sur n'importe quelle machine de confiance :
+elles vont au maître toutes seules. Seules celles qui changent les machines (`node add`, `evict`,
+`ordre`, `role`, `port`) se lancent sur le maître.
+
+| Panne | Effet |
+|---|---|
+| pc ou ionos s'arrête | rien ; les deux autres continuent |
+| dsm01 s'arrête | pc devient maître en moins d'une minute. Au retour de dsm01, il reprend son rôle après 5 minutes |
+| dsm01 et pc s'arrêtent | ionos, témoin, passe en sauvegarde |
+| une machine ne joint plus personne | elle passe **en sauvegarde** |
+
+Avec deux machines seulement, aucune ne remplace l'autre : il en faut trois pour savoir laquelle
+est vraiment en panne.
+
+**En sauvegarde**, les services de la machine continuent, et `logs`, `status`, `restart` et `unlock`
+marchent. `stop` et `start` aussi : les autres l'apprendront à leur retour. Tout autre changement est
+refusé (`R1520`). Elle en sort seule dès qu'une autre répond.
+
+```console
+dsm01$ ruche status
+⚠ en sauvegarde depuis 12 min : ne joint ni pc ni ionos
+```
+
+« Sauvegarde » ne veut pas dire copie de vos données : un volume n'est que sur sa machine.
+
+### dsm01 est perdue pour de bon
+
+pc est alors le maître. Sur pc :
+
+```sh
+sudo ruche node evict dsm01
+```
+
+pc reprend les services, sauf ceux qui ont un volume : ils restent **à l'arrêt**, car leurs données
+sont sur dsm01. Rétablissez-les, puis `ruche start`. Si dsm01 a été réinstallée, inscrivez-la avec
+`ruche node add dsm01 <carte> --remplacer` : l'effet est le même. Ruche refuse les deux (`R1511`)
+tant que dsm01 répond. Ne le faites pas pour une simple coupure de réseau : dsm01 fait encore tourner
+ses services de son côté.
+
+### Les autres machines sont perdues pour de bon
+
+Sur la machine de confiance qui reste :
+
+```sh
+sudo ruche node sauver
+```
+
+Ruche montre ce qui sera perdu, puis demande le nom de la machine et 2 parts de la clé maître. Elle
+devient alors le maître d'un cluster neuf, avec tous vos réglages. Si les services tournaient
+ailleurs, ceux qui ont des volumes restent **à l'arrêt** : rétablissez leurs données, puis
+`ruche start`. Les autres démarrent ici.
+
+À ne faire que si les autres sont vraiment perdues. Rallumées, elles ne rejoignent pas ce cluster ;
+si elles sont plusieurs, elles continuent l'ancien de leur côté. Sur chacune, lancez
+`ruche node evict <son nom>`, puis inscrivez-la à nouveau.
+
+## Mettre à jour, une machine à la fois
+
+```console
+$ ./ruche-x86_64 node plan          # le binaire de la nouvelle version, sans l'installer
+Mettre à jour vers la 0.4.1, une machine à la fois :
+
+  1. ionos  témoin  aucun effet sur les services
+  2. pc     second  ses services continuent
+            sites coupés environ 3 s, puis `ruche unlock`
+  3. dsm01  maître  pc devient maître, puis dsm01 le redevient seul
+            sites coupés environ 3 s, puis `ruche unlock`
+```
+
+Ruche ne lance rien : mettez chaque machine à jour dans cet ordre, comme dans le
+[guide d'installation](guide-installation.md#mettre-à-jour). Entre deux, `ruche node` montre
+l'avancement.
+
+- **Quelles versions vont ensemble** : [`compatibilite.toml`](../compatibilite.toml), aussi inclus
+  dans Ruche. Une version trop éloignée reste reliée, sans copie des réglages, et `ruche node` dit
+  par laquelle passer.
+- **Une nouveauté qu'une machine plus ancienne ne sait pas lire** est refusée à l'`apply` (`R1523`),
+  avec le nom de cette machine. Rien ne se perd en silence.
+- **Revenir à la version d'avant** marche tant qu'aucune nouveauté n'a servi. Exception : une fois
+  l'état copié entre machines, on ne revient pas à la 0.3.0.
+- Ruche **compare les copies** toutes les 10 minutes, si quelque chose a changé. Une copie qui
+  diffère de celle du maître est refaite, et c'est écrit dans `ruche audit list`.
 
 ## Ce qui protège le lien
 
@@ -148,6 +244,9 @@ machines inscrites **depuis** la sauvegarde sont à inscrire à nouveau, et cell
 | `ruche node` montre | À vérifier |
 |---|---|
 | `attend d'être inscrite` | `ruche node add` n'a pas été lancé sur la machine maître, ou avec une autre carte |
+| `n'a pas de copie de l'état : elle a déjà ses propres services` | cette version ne sait pas les réunir : supprimez-les, ou laissez-la reliée ainsi |
+| `sa copie ne suit plus` | version trop ancienne : mettez-la à jour |
+| `sa copie diffère … même refaite` | disque ou mémoire de cette machine |
 | `absent` | la machine est éteinte, ou aucune des deux ne joint l'autre : port 443, adresses (`ruche node --json`) |
 | `refusé : une autre machine utilise déjà l'identité` | le disque a été copié : arrêtez l'une des deux |
 | `refusé : versions trop éloignées` | mettez Ruche à jour, une machine à la fois |

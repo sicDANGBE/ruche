@@ -2,8 +2,8 @@ mod support;
 
 use std::path::Path;
 
-use ruche_image::{ImageError, ImageStore, Puller, ensure};
-use support::{E, INDEX, TestRegistry, arch, layer};
+use ruche_image::{ImageError, ImageStore, Keep, Puller, Swept, ensure};
+use support::{E, INDEX, TestRegistry, arch, layer, sweep};
 
 fn puller(reg: &TestRegistry) -> Puller {
     Puller::new()
@@ -295,23 +295,164 @@ async fn plain_http_only_for_loopback() {
     assert_eq!(err.code(), "R0303");
 }
 
+/// Deux images qui partagent une couche, déjà notées par un premier passage.
+struct Shared {
+    dir: tempfile::TempDir,
+    store: ImageStore,
+    reg: TestRegistry,
+    a: String,
+    b: String,
+}
+
+const WEEK: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+impl Shared {
+    async fn new() -> Self {
+        let reg = TestRegistry::start().await;
+        let base = base_layer(&reg);
+        let own = reg.put_layer(layer(&[E::File("a", b"a")]));
+        let a = reg.put_manifest(reg.config(&["a"]), &[base.clone(), own]);
+        let b = reg.put_manifest(reg.config(&["b"]), &[base]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(dir.path()).unwrap();
+        let s = Shared {
+            dir,
+            store,
+            reg,
+            a,
+            b,
+        };
+        s.pull(&s.a).await;
+        s.pull(&s.b).await;
+        s
+    }
+
+    async fn pull(&self, digest: &str) {
+        let allowed = [self.reg.registry()];
+        let image = self.reg.image("x", digest);
+        ensure(&image, &allowed, &self.store, &puller(&self.reg))
+            .await
+            .unwrap();
+    }
+
+    fn gc(&self, services: &[(&str, &str)], recent: std::time::Duration) -> Swept {
+        let services = services.iter().map(|(s, d)| ((*s).into(), (*d).into()));
+        let keep = Keep {
+            services: services.collect(),
+            recent,
+            ..Keep::default()
+        };
+        self.store.gc(&keep).unwrap().expect("aucun tirage")
+    }
+
+    fn record(&self, digest: &str) -> std::path::PathBuf {
+        let hex = digest.trim_start_matches("sha256:");
+        self.dir.path().join(format!("images/sha256/{hex}.json"))
+    }
+
+    /// Image servie pour la dernière fois il y a huit jours.
+    fn old(&self, digest: &str) {
+        let f = std::fs::File::open(self.record(digest)).unwrap();
+        let then = std::time::SystemTime::now() - WEEK - WEEK / 7;
+        f.set_modified(then).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn gc_removes_unreferenced_layers() {
-    let reg = TestRegistry::start().await;
-    let base = base_layer(&reg);
-    let a = reg.put_layer(layer(&[E::File("a", b"a")]));
-    let ma = reg.put_manifest(reg.config(&["a"]), &[base.clone(), a]);
-    let mb = reg.put_manifest(reg.config(&["b"]), &[base]);
-    let dir = tempfile::tempdir().unwrap();
-    let store = ImageStore::open(dir.path()).unwrap();
-    let p = puller(&reg);
-    ensure(&reg.image("a", &ma), &[reg.registry()], &store, &p)
-        .await
-        .unwrap();
-    ensure(&reg.image("b", &mb), &[reg.registry()], &store, &p)
-        .await
-        .unwrap();
-    let removed = store.gc(std::slice::from_ref(&mb)).unwrap();
-    assert_eq!(removed, 1);
-    assert_eq!(layer_dirs(dir.path()), 1);
+    let s = Shared::new().await;
+    let removed = sweep(&s.store, &[&s.b]);
+    assert_eq!((removed.images, removed.layers), (1, 1));
+    assert!(removed.bytes > 0);
+    assert_eq!(layer_dirs(s.dir.path()), 1);
+    assert!(!s.record(&s.a).exists());
+    let hits = s.reg.hits();
+    s.pull(&s.b).await;
+    assert_eq!(s.reg.hits(), hits, "celle qui sert est restée entière");
+    s.pull(&s.a).await;
+    assert_eq!(layer_dirs(s.dir.path()), 2, "l'autre revient du registre");
+}
+
+/// Après une mise à jour de Ruche, les images d'avant ont toutes l'air vieilles.
+#[tokio::test]
+async fn first_gc_removes_nothing_and_starts_the_clock() {
+    let s = Shared::new().await;
+    s.old(&s.a);
+    s.old(&s.b);
+    assert_eq!(s.gc(&[], WEEK), Swept::default());
+    assert_eq!(s.gc(&[], WEEK), Swept::default(), "le délai part de là");
+    s.old(&s.a);
+    assert_eq!(s.gc(&[], WEEK).images, 1);
+}
+
+#[tokio::test]
+async fn gc_keeps_the_previous_version_and_recent_images() {
+    let s = Shared::new().await;
+    s.gc(&[("web", &s.a)], WEEK);
+    s.store.started("web", &s.b).unwrap();
+    s.old(&s.a);
+    assert_eq!(s.gc(&[("web", &s.b)], WEEK).images, 0, "version précédente");
+    // Le service parti, sa dernière image reste encore une semaine.
+    assert_eq!(s.gc(&[], WEEK).images, 0);
+    // Une image relue vient de servir.
+    s.old(&s.a);
+    s.pull(&s.a).await;
+    assert_eq!(s.gc(&[], WEEK).images, 0);
+    s.old(&s.a);
+    s.old(&s.b);
+    assert_eq!(s.gc(&[], WEEK).images, 2);
+}
+
+/// Une session de débogage, ou une instance dont on ignore le service.
+#[tokio::test]
+async fn gc_keeps_mounted_layers() {
+    let s = Shared::new().await;
+    s.gc(&[], WEEK);
+    let dir = s.dir.path().join("layers/sha256");
+    let names = std::fs::read_dir(&dir).unwrap().flatten();
+    let hex = |e: std::fs::DirEntry| e.file_name().into_string().unwrap();
+    let layers = names.filter(|e| e.path().is_dir()).map(hex).collect();
+    let keep = Keep {
+        layers,
+        ..Keep::default()
+    };
+    let done = s.store.gc(&keep).unwrap().unwrap();
+    assert_eq!((done.images, done.layers), (2, 0));
+    assert_eq!(layer_dirs(s.dir.path()), 2);
+    let done = s.store.gc(&Keep::default()).unwrap().unwrap();
+    assert_eq!(done.layers, 2, "démontées, elles partent");
+}
+
+#[tokio::test]
+async fn gc_removes_nothing_when_a_record_is_unreadable() {
+    let s = Shared::new().await;
+    s.gc(&[], WEEK);
+    std::fs::write(s.record(&s.a), b"{").unwrap();
+    assert!(s.store.gc(&Keep::default()).is_err());
+    assert_eq!(layer_dirs(s.dir.path()), 2);
+    assert!(s.record(&s.b).exists());
+}
+
+/// Une couche posée, dont l'image n'est pas encore enregistrée.
+#[tokio::test]
+async fn gc_waits_for_pulls_and_spares_their_leftovers() {
+    let s = Shared::new().await;
+    s.gc(&[], WEEK);
+    let extra = s.reg.put_layer(layer(&[E::File("c", b"c")]));
+    let lost = ("sha256:".to_owned() + &"1".repeat(64), 10);
+    let c = s.reg.put_manifest(s.reg.config(&["c"]), &[extra, lost]);
+    let image = s.reg.image("x", &c);
+    let allowed = [s.reg.registry()];
+    let p = puller(&s.reg);
+    let mut pull = Box::pin(ensure(&image, &allowed, &s.store, &p));
+    // Un premier pas suffit : le tirage est en cours.
+    let step = tokio::time::timeout(std::time::Duration::ZERO, &mut pull);
+    assert!(step.await.is_err());
+    assert_eq!(s.store.gc(&Keep::default()).unwrap(), None);
+    assert!(pull.await.is_err(), "une couche manque au registre");
+    assert_eq!(layer_dirs(s.dir.path()), 3);
+    s.gc(&[], WEEK);
+    assert_eq!(layer_dirs(s.dir.path()), 3, "reprise au prochain essai");
+    s.gc(&[], std::time::Duration::ZERO);
+    assert_eq!(layer_dirs(s.dir.path()), 0);
 }

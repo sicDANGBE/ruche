@@ -106,5 +106,7 @@ fichiers d'essai des bibliothèques publiées (`node_modules/…/test/…`,
   secret sans forme reconnaissable passe.
 - Au niveau `durci`, un registre injoignable fait refuser l'`apply` d'une image
   que le nœud n'a pas encore.
-- Le magasin d'images n'est pas nettoyé automatiquement : surveillez
-  `/var/lib/ruche/images`.
+- Une image que plus rien n'utilise est effacée après **7 jours**, avec une ligne dans
+  `ruche logs`. Restent toujours : l'image de chaque service déclaré, même arrêté, celle
+  de sa version précédente, et les images faites par `ruche harden`, qu'aucun registre ne
+  rendrait.

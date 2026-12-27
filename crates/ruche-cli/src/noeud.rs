@@ -1,5 +1,6 @@
 //! `ruche node` et `ruche join` : machines du cluster.
 
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -7,7 +8,9 @@ use ruche_api::ApiClient;
 use serde_json::{Value, json};
 
 use crate::debug::printable;
-use crate::mfa::call;
+use crate::fail;
+use crate::master::{give_up, line, read_shares, send};
+use crate::mfa::{call, refused};
 
 fn texte(v: &Value) -> String {
     printable(v.as_str().unwrap_or("?")).to_string()
@@ -43,6 +46,19 @@ fn noms(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().map(texte).collect()
 }
 
+/// Services arrêtés parce que la machine qui avait leurs données est partie.
+fn dire_arretes(v: &Value) {
+    let arretes = noms(&v["arretes"]);
+    if arretes.is_empty() {
+        return;
+    }
+    println!("  Laissés à l'arrêt, car leurs données étaient sur une autre machine :");
+    for s in arretes {
+        println!("    {s}");
+    }
+    println!("  Rétablissez leurs données, puis `ruche start <service> -n <namespace>`");
+}
+
 /// Dit ce qu'une inscription a changé, puis quoi faire sur les nouvelles.
 async fn bilan(api: &ApiClient, v: &Value) -> ExitCode {
     for (cle, quoi) in [
@@ -56,6 +72,7 @@ async fn bilan(api: &ApiClient, v: &Value) -> ExitCode {
             println!("✓ {n} : {quoi}");
         }
     }
+    dire_arretes(v);
     let trop = noms(&v["en_trop"]);
     if !trop.is_empty() {
         eprintln!(
@@ -209,11 +226,12 @@ pub(crate) async fn evict(api: &ApiClient, nom: &str) -> ExitCode {
                 println!("✓ cette machine a quitté le cluster ; elle garde ses services");
                 if !prevenue {
                     println!(
-                        "  Les autres ne l'ont pas su : lancez `ruche node evict {nom}` sur la machine qui a créé le cluster"
+                        "  Les autres ne l'ont pas su : lancez `ruche node evict {nom}` sur le maître"
                     );
                 }
             } else {
                 println!("✓ {nom} est retiré du cluster : sa clé n'ouvre plus rien ici");
+                dire_arretes(&v);
                 if !prevenue {
                     println!(
                         "  Il était absent : ses services tournent peut-être encore. Pour qu'il oublie le cluster : `ruche node evict {nom}` sur lui"
@@ -239,6 +257,101 @@ pub(crate) async fn port(api: &ApiClient, nom: &str, port: u16) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn order(api: &ApiClient, noms: &[String]) -> ExitCode {
+    match call(api, "PUT", "/v1/noeuds/ordre", json!({ "ordre": noms })).await {
+        Ok(_) => {
+            println!("✓ ordre de reprise : {}", noms.join(", "));
+            println!("  {} devient maître dès que sa copie est à jour", noms[0]);
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn role(api: &ApiClient, nom: &str, temoin: bool) -> ExitCode {
+    let path = format!("/v1/noeuds/{nom}/role");
+    match call(api, "PUT", &path, json!({ "temoin": temoin })).await {
+        Ok(_) if temoin => {
+            println!("✓ {nom} est témoin : elle vote, mais n'ouvre plus les secrets");
+            println!("  Si elle a pu être piratée, changez la clé maître : `ruche rekey`");
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            println!("✓ {nom} est une machine de confiance : déverrouillez-la avec `ruche unlock`");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// « en sauvegarde depuis 12 min : ne joint ni pc ni ionos ».
+pub(crate) fn sauvegarde(v: &Value) -> Option<String> {
+    let depuis = duree(v["depuis"].as_u64()?);
+    let absentes = noms(&v["absentes"]);
+    let qui = match &absentes[..] {
+        [] => "aucun maître".to_owned(),
+        [une] => format!("ne joint pas {une}"),
+        toutes => format!("ne joint ni {}", toutes.join(" ni ")),
+    };
+    Some(format!("en sauvegarde depuis {depuis} : {qui}"))
+}
+
+/// Refait le cluster à partir de cette machine, après avoir dit ce que cela
+/// coûte.
+pub(crate) async fn rescue(api: &ApiClient) -> ExitCode {
+    let vues = match call(api, "GET", "/v1/noeuds", Value::Null).await {
+        Ok(v) => v,
+        Err((_, code)) => return code,
+    };
+    let etat = match call(api, "GET", "/v1/status", Value::Null).await {
+        Ok(v) => v,
+        Err((_, code)) => return code,
+    };
+    let machines = vues["noeuds"].as_array().cloned().unwrap_or_default();
+    let ici = machines.iter().find(|n| n["ici"] == true);
+    let (Some(ici), Some(quoi)) = (ici, sauvegarde(&etat["sauvegarde"])) else {
+        eprintln!(
+            "error[R1525]: rien à sauver : cette machine est seule, ou le cluster a un maître"
+        );
+        eprintln!("   = aide : `ruche node` montre les machines");
+        return ExitCode::FAILURE;
+    };
+    let nom = texte(&ici["nom"]);
+    let autres = machines.iter().filter(|n| n["ici"] != true);
+    let autres: Vec<String> = autres.map(|n| texte(&n["nom"])).collect();
+    eprintln!("Cette machine est {quoi}.\n");
+    eprintln!("{nom} va refaire le cluster toute seule, à partir de sa copie :");
+    eprintln!("  - ce que les autres auraient changé depuis est perdu ;");
+    eprintln!(
+        "  - {} n'en font plus partie. À n'utiliser que si elles sont perdues",
+        autres.join(", ")
+    );
+    eprintln!("    pour de bon : rallumées ensemble, elles continueraient l'ancien cluster.\n");
+    if std::io::stdin().is_terminal() {
+        eprint!("Pour continuer, tapez le nom de cette machine ({nom}) : ");
+    }
+    if line().await.as_deref() != Some(nom.as_str()) {
+        eprintln!("Rien n'a changé.");
+        return ExitCode::FAILURE;
+    }
+    let what = "Collez 2 parts de la clé maître, une par ligne";
+    let Some(parts) = read_shares(what, true).await else {
+        give_up("Rien n'a changé.");
+    };
+    match send(api, "/v1/noeuds/sauver", &parts).await {
+        Ok((200, v)) => {
+            println!("✓ {nom} est maître d'un cluster neuf, avec tous vos réglages");
+            dire_arretes(&v);
+            println!(
+                "  Pour chaque machine retrouvée : `ruche node evict <son nom>` sur elle, puis `ruche node add` ici"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok((_, v)) => refused(&v),
+        Err(e) => fail(e),
     }
 }
 
@@ -276,10 +389,12 @@ fn tableau(noeuds: &Value) -> String {
     if noeuds.is_empty() {
         return "Cette machine est seule. En ajouter une : `ruche node add <nom> <carte>`\n".into();
     }
-    let mut lignes = vec![["NOM", "RÔLE", "ÉTAT", "VERSION"].map(String::from)];
+    let mut lignes = vec![["NOM", "RÔLE", "ÉTAT", "COPIE", "VERSION"].map(String::from)];
     lignes.extend(noeuds.iter().map(|n| {
         let role = match n["role"].as_str() {
-            Some("maitre") => "maître",
+            _ if n["maitre"] == true && n["role"] != "maitre" => "maître (intérim)",
+            Some("maitre") if n["maitre"] == true => "maître",
+            Some("maitre") => "maître choisi",
             Some("temoin") => "témoin",
             _ => "second",
         };
@@ -287,6 +402,12 @@ fn tableau(noeuds: &Value) -> String {
             texte(&n["nom"]),
             role.into(),
             etat(n),
+            match n["copie"].as_str() {
+                Some("vote") => "vote",
+                Some("copie") => "sans voix",
+                _ => "en attente",
+            }
+            .into(),
             n["version"]
                 .as_str()
                 .map_or("-".into(), |v| printable(v).to_string()),
@@ -299,12 +420,25 @@ fn tableau(noeuds: &Value) -> String {
             .max()
             .unwrap_or(0)
     };
-    let (a, b, c) = (large(0), large(1), large(2));
-    lignes
+    let (a, b, c, d) = (large(0), large(1), large(2), large(3));
+    let mut t: String = lignes
         .iter()
-        .map(|[n, r, e, v]| format!("{n:<a$}  {r:<b$}  {e:<c$}  {v}\n"))
-        .collect::<String>()
-        + "Dans cette version, chaque machine garde ses propres services et réglages.\n"
+        .map(|[n, r, e, k, v]| format!("{n:<a$}  {r:<b$}  {e:<c$}  {k:<d$}  {v}\n"))
+        .collect();
+    for n in noeuds {
+        if let Some(raison) = n["souci"].as_str() {
+            let (nom, raison) = (texte(&n["nom"]), printable(raison));
+            t += &match n["copie"].as_str() {
+                Some("vote" | "copie") => format!("{nom} : {raison}\n"),
+                _ => format!("{nom} n'a pas de copie de l'état : {raison}\n"),
+            };
+        }
+    }
+    t += &crate::plan::avancement(&json!(noeuds)).unwrap_or_default();
+    if noeuds.iter().all(|n| n["maitre"] != true) {
+        t += "Aucun maître en ce moment : les services continuent, rien ne peut changer.\n";
+    }
+    t + "Dans cette version, les services tournent sur la machine qui a créé le cluster.\n"
 }
 
 #[cfg(test)]
@@ -346,19 +480,31 @@ mod tests {
     #[test]
     fn table_shows_role_and_state() {
         let v = json!([
-            { "nom": "dsm01", "role": "maitre", "ici": true, "presente": true, "version": "0.2.0" },
-            { "nom": "pc", "role": "second", "presente": false, "vue_il_y_a": 10_900, "version": "0.2.0" },
-            { "nom": "ionos", "role": "temoin", "presente": true, "aller_retour_ms": 24, "version": "0.2.0" },
-            { "nom": "neuf", "role": "second", "presente": false },
+            { "nom": "dsm01", "role": "maitre", "maitre": true, "copie": "vote", "ici": true, "presente": true, "version": "0.2.0" },
+            { "nom": "pc", "role": "second", "copie": "vote", "presente": false, "vue_il_y_a": 10_900, "version": "0.2.0" },
+            { "nom": "ionos", "role": "temoin", "copie": "copie", "presente": true, "aller_retour_ms": 24, "version": "0.2.0" },
+            { "nom": "neuf", "role": "second", "copie": "attente", "souci": "elle a des services", "presente": false },
         ]);
         let attendu = "\
-NOM    RÔLE    ÉTAT               VERSION
-dsm01  maître  présent (ici)      0.2.0
-pc     second  absent depuis 3 h  0.2.0
-ionos  témoin  présent (24 ms)    0.2.0
-neuf   second  absent             -
+NOM    RÔLE    ÉTAT               COPIE       VERSION
+dsm01  maître  présent (ici)      vote        0.2.0
+pc     second  absent depuis 3 h  vote        0.2.0
+ionos  témoin  présent (24 ms)    sans voix   0.2.0
+neuf   second  absent             en attente  -
+neuf n'a pas de copie de l'état : elle a des services
 ";
         assert!(tableau(&v).starts_with(attendu), "{}", tableau(&v));
         assert!(tableau(&json!([])).contains("seule"));
+        let interim = json!([
+            { "nom": "dsm01", "role": "maitre", "copie": "vote" },
+            { "nom": "pc", "role": "second", "maitre": true, "copie": "vote" },
+        ]);
+        let t = tableau(&interim);
+        assert!(
+            t.contains("maître choisi") && t.contains("maître (intérim)"),
+            "{t}"
+        );
+        let t = tableau(&json!([{ "nom": "dsm01", "role": "maitre", "copie": "vote" }]));
+        assert!(t.contains("Aucun maître"), "{t}");
     }
 }

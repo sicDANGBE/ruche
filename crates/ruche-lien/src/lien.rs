@@ -275,6 +275,8 @@ impl Lien {
             return Err(LienError::TropGros(corps.len()));
         }
         let c = self.0.active(id).ok_or(LienError::Absente)?;
+        // Retirée du registre, elle n'a plus que son dernier appel.
+        self.0.admise_par(id, &c).ok_or(LienError::Absente)?;
         c.appeler(genre, corps, delai).await
     }
 
@@ -708,7 +710,16 @@ impl Interieur {
                 }
             }
             Genre::Appel => {
-                let m = self.admise_par(id, c).ok_or_else(ferme)?;
+                let Some(m) = self.admise_par(id, c) else {
+                    // Couper ici perdrait la réponse à son dernier appel ;
+                    // `trier` coupe quand ce n'en est pas un.
+                    let refus = Trame {
+                        corps: b"machine absente du registre".to_vec(),
+                        ..Trame::vide(t.numero, Genre::Echec)
+                    };
+                    let _ = c.envoi.try_send(refus);
+                    return Ok(());
+                };
                 // Rien d'autre n'est lu tant qu'il n'y a pas de place ; si cela
                 // dure, la connexion passe pour muette et tombe.
                 let taille = u32::try_from(t.corps.len()).unwrap_or(OCTETS);

@@ -4,7 +4,9 @@
 //! création (si absente), suppression, recréation, chaînes, règles.
 
 use crate::NetError;
-use crate::netlink::{F_ACK, F_APPEND, F_CREATE, F_REQUEST, Msg, NETLINK_NETFILTER, Socket};
+use crate::netlink::{
+    F_ACK, F_APPEND, F_CREATE, F_DUMP, F_REQUEST, Msg, NETLINK_NETFILTER, Socket,
+};
 
 /// Table gérée par Ruche.
 pub const TABLE: &str = "ruche";
@@ -13,9 +15,12 @@ const NFNL_SUBSYS_NFTABLES: u16 = 10;
 const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
 const NFNL_MSG_BATCH_END: u16 = 0x11;
 const NFT_MSG_NEWTABLE: u16 = 0;
+const NFT_MSG_GETTABLE: u16 = 1;
 const NFT_MSG_DELTABLE: u16 = 2;
 const NFT_MSG_NEWCHAIN: u16 = 3;
+const NFT_MSG_GETCHAIN: u16 = 4;
 const NFT_MSG_NEWRULE: u16 = 6;
+const NFT_MSG_GETRULE: u16 = 7;
 const NFPROTO_INET: u8 = 1;
 const NFPROTO_UNSPEC: u8 = 0;
 
@@ -461,4 +466,92 @@ fn send(msgs: &[Msg], what: &str) -> Result<(), NetError> {
         .collect();
     sock.transact(&numbered)
         .map_err(|e| NetError::netlink(what, e))
+}
+
+/// Ce qu'a fait [`Guard::ensure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// Rien : les règles voulues sont en place.
+    Kept,
+    /// Règles posées : premières, ou changées.
+    Applied,
+    /// Règles effacées ou modifiées par un autre programme, remises.
+    Restored,
+}
+
+/// La table telle que le noyau la rend : elle-même, ses chaînes, ses règles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Installed {
+    table: Vec<Vec<u8>>,
+    chains: Vec<Vec<u8>>,
+    rules: Vec<Vec<u8>>,
+}
+
+impl Installed {
+    fn read() -> Result<Self, NetError> {
+        let fail = |e| NetError::netlink("relecture du pare-feu", e);
+        let sock = Socket::open(NETLINK_NETFILTER).map_err(fail)?;
+        let list = |ty| {
+            let mut m = nfgen(
+                (NFNL_SUBSYS_NFTABLES << 8) | ty,
+                F_REQUEST | F_DUMP,
+                NFPROTO_INET,
+                0,
+            );
+            m.attr_str(1, TABLE); // suivi pour les règles, ignoré sinon
+            // L'en-tête nfgenmsg porte un numéro qui change avec n'importe
+            // quelle table de la machine.
+            let all = sock.dump(&m).map_err(fail)?.into_iter();
+            let bodies = all.filter_map(|b| b.get(4..).map(<[u8]>::to_vec));
+            Ok(bodies.filter(|b| of_ruche(b)).collect::<Vec<_>>())
+        };
+        Ok(Installed {
+            table: list(NFT_MSG_GETTABLE)?,
+            chains: list(NFT_MSG_GETCHAIN)?,
+            rules: list(NFT_MSG_GETRULE)?,
+        })
+    }
+}
+
+/// Le premier attribut de type 1 est la table, pour les trois sortes d'objets.
+fn of_ruche(mut attrs: &[u8]) -> bool {
+    while let [a, b, c, d, ..] = *attrs {
+        let len = usize::from(u16::from_ne_bytes([a, b]));
+        if u16::from_ne_bytes([c, d]) == 1 {
+            let name = attrs.get(4..len).unwrap_or_default();
+            return name.strip_suffix(&[0]) == Some(TABLE.as_bytes());
+        }
+        attrs = attrs.get(len.next_multiple_of(4).max(4)..).unwrap_or(&[]);
+    }
+    false
+}
+
+/// Tient la table `inet ruche` conforme à ce qui est voulu.
+#[derive(Debug, Default)]
+pub struct Guard {
+    applied: Option<(FirewallSpec, Installed)>,
+}
+
+impl Guard {
+    /// Pose les règles si elles manquent, ont changé ou ont été touchées.
+    pub fn ensure(&mut self, spec: &FirewallSpec) -> Result<Check, NetError> {
+        let mut done = Check::Applied;
+        if let Some((s, seen)) = &self.applied
+            && s == spec
+        {
+            if Installed::read()? == *seen {
+                return Ok(Check::Kept);
+            }
+            done = Check::Restored;
+        }
+        // En échec, tout est à refaire au prochain appel.
+        self.applied = None;
+        apply(spec)?;
+        let now = Installed::read()?;
+        // Effacées entre la pose et la relecture : ne pas prendre ce vide pour bon.
+        if now.table.len() == 1 && now.chains.len() == 3 && now.rules.len() == rules(spec).len() {
+            self.applied = Some((spec.clone(), now));
+        }
+        Ok(done)
+    }
 }
