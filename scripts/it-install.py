@@ -160,6 +160,7 @@ exec = ["/bin/busybox", "true"]
 interval = "1s"
 [volumes.data]
 path = "/data"
+size = "64Mi"
 ''',
     }.items():
         with open(f"/tmp/objets/{nom}", "w", encoding="utf-8") as f:
@@ -174,6 +175,13 @@ def lancements():
 def pret():
     s = json.loads(sh("ruche status --json"))["services"]
     return any(i["etat"] == "prête" for x in s for i in x["instances"])
+
+
+def taille_imposee():
+    """Le plafond du volume est en vigueur, si le noyau de cette machine le permet."""
+    possible = subprocess.run(["modprobe", "-q", "quota_v2"], check=False).returncode == 0
+    attendre("avertissement à jour", lambda: ("taille non imposée" in sh("ruche status")) != possible)
+    print(f"-- taille imposée : {'oui' if possible else 'non, noyau sans quota_v2'}")
 
 
 def pid():
@@ -214,6 +222,7 @@ def main():
     attendre("service prêt", pret)
     attendre("premier lancement", lambda: lancements() == 1)
     avant = pid()
+    taille_imposee()
 
     print("== relance sans changement")
     t = terminal(ligne)
@@ -262,11 +271,13 @@ def main():
     if os.path.exists("/usr/sbin/nft"):
         assert "table inet ruche" not in sh("nft list tables")
 
-    print("== réinstallation : mêmes données, mêmes parts")
+    print("== réinstallation : mêmes données, mêmes parts, quotas ajoutés à un ancien disque")
+    sh(f"tune2fs -O ^quota,^project {IMG}")
     t = terminal(f"{ligne} {HTTPS} --allow-unencrypted-disk --miroir essai.local=http://127.0.0.1:{REGISTRE}")
     assert "ruche unlock" in fin(t)
     sh("ruche unlock", 0, "\n".join(parts[1:]))
     attendre("service relancé sur son volume", lambda: pret() and lancements() == 2)
+    taille_imposee()
 
     print("== retrait complet")
     t = terminal("ruche uninstall --effacer-donnees")
