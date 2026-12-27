@@ -88,7 +88,8 @@ suivez [Disque en panne](#disque-en-panne) à partir de l'étape 1.
 ## Ruche lui-même
 
 - `R1610` : arrêté, planté, figé ou absent. Les conteneurs déjà lancés continuent.
-- `R1611` : verrouillé, comme après chaque démarrage : `sudo ruche unlock`.
+- `R1611` : verrouillé, comme après un démarrage de la machine ou un arrêt de Ruche :
+  `sudo ruche unlock`.
 - `W1612` : le binaire a été remplacé, mais l'ancien tourne encore.
 - `W1613` : il redémarre souvent.
 

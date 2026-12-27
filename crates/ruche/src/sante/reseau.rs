@@ -34,7 +34,7 @@ pub fn examiner(m: &Machine, demon: bool, regles: Option<bool>, b: &mut Bilan) {
             Constat::new("R1630", Reseau, "les règles de pare-feu de Ruche ont disparu")
                 .detail("Un autre programme les a effacées (`nft flush ruleset`, redémarrage de nftables). Les projets ne sont plus isolés les uns des autres.")
                 .detail("Ruche les remet d'habitude en une seconde : cette fois, il n'y arrive pas. `ruche logs` dit pourquoi.")
-                .remede("`sudo systemctl restart ruche`, puis `sudo ruche unlock` ; les conteneurs continuent"),
+                .remede("`sudo systemctl restart ruche`, puis `sudo ruche unlock` s'il revient verrouillé ; les conteneurs continuent"),
         ),
         None => b.non_vu(Reseau, "règles de pare-feu de Ruche : nftables ne répond pas"),
         _ => {}
@@ -72,7 +72,7 @@ pub fn examiner(m: &Machine, demon: bool, regles: Option<bool>, b: &mut Bilan) {
             Constat::new("R0012", Reseau, format!("le port {port} est tenu par {p}"))
                 .detail("Ruche doit y recevoir le HTTPS de tous les sites.")
                 .remede(format!(
-                    "arrêtez {p}, puis `sudo systemctl restart ruche` et `sudo ruche unlock`"
+                    "arrêtez {p}, puis `sudo systemctl restart ruche`, et `sudo ruche unlock` s'il revient verrouillé"
                 )),
         );
     }

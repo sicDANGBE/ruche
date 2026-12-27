@@ -149,6 +149,16 @@ fn active() -> bool {
 
 /// Ce que Ruche répond : verrouillé ou non, ou rien.
 async fn locked(api: &ApiClient) -> Option<bool> {
+    status(api).await?["verrouille"].as_bool()
+}
+
+/// La clé du Ruche en marche survivra à son redémarrage. Faux avant la 0.4.0.
+async fn key_kept(api: &ApiClient) -> bool {
+    let v = status(api).await.unwrap_or_default();
+    v["verrouille"] == false && v["reprise"]["reserve"] == true
+}
+
+async fn status(api: &ApiClient) -> Option<serde_json::Value> {
     let r = api.request("GET", "/v1/status", None, &[]);
     let (200, b) = tokio::time::timeout(Duration::from_secs(5), r)
         .await
@@ -157,7 +167,7 @@ async fn locked(api: &ApiClient) -> Option<bool> {
     else {
         return None;
     };
-    serde_json::from_slice::<serde_json::Value>(&b).ok()?["verrouille"].as_bool()
+    serde_json::from_slice(&b).ok()
 }
 
 async fn wait_ready(api: &ApiClient) -> Result<(), String> {
@@ -311,7 +321,7 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     }
 
     let api = ApiClient::new(socket);
-    let shares = if running && changed && !a.rester_verrouille {
+    let shares = if running && changed && !a.rester_verrouille && !key_kept(&api).await {
         shares_first(&api).await?
     } else {
         vec![]
@@ -361,6 +371,10 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     }
 
     if !running || changed {
+        if a.rester_verrouille {
+            // Un redémarrage rendrait la clé ; un arrêt la fait oublier.
+            run("systemctl", &["stop", "ruche.service"])?;
+        }
         run("systemctl", &["restart", "ruche.service"])?;
         wait_ready(&api).await?;
         println!("✓ Ruche est démarré");
@@ -370,7 +384,7 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
             unlock(&api, &s).await?;
             println!("✓ Ruche est déverrouillé");
         }
-        None if locked(&api).await == Some(false) => println!("✓ Ruche est à jour et tourne"),
+        None if locked(&api).await == Some(false) => println!("✓ Ruche est à jour et déverrouillé"),
         None => {
             println!("⚠ Ruche est verrouillé : ses sites ne répondent pas en HTTPS.");
             println!("  Déverrouillez-le : sudo ruche unlock");

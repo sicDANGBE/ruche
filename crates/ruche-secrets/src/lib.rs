@@ -16,6 +16,7 @@ use vsss_rs::Gf256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const CHECK_CONTEXT: &[u8] = b"ruche-master-check-v1";
+const RESERVE_CONTEXT: &[u8] = b"ruche-reserve-v1";
 const WRAP_AAD: &[u8] = b"ruche-namespace-key-v1";
 const SHARE_PREFIX: &str = "RUCHE1-";
 
@@ -70,6 +71,22 @@ impl MasterKey {
 
     fn cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new(&self.0.into())
+    }
+
+    /// Octets de la clé, pour la seule réserve en mémoire de `ruche-reprise`.
+    pub fn octets(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// La clé gardée par [`MasterKey::octets`].
+    pub fn depuis(octets: &[u8; 32]) -> Self {
+        MasterKey(*octets)
+    }
+
+    /// Nom court de la clé, qui n'en révèle rien.
+    pub fn empreinte(&self) -> String {
+        let h = blake3::keyed_hash(&self.0, RESERVE_CONTEXT);
+        data_encoding::HEXLOWER.encode(&h.as_bytes()[..8])
     }
 
     /// Octets bruts de la clé, pour les tests seulement.

@@ -1,0 +1,22 @@
+[package]
+name = "ruche-reprise"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "event", "pipe", "mm"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+ruche-reprise = { path = ".", features = ["test-util"] }
+
+[lints]
+workspace = true
+
+[features]
+# Faux systemd pour les tests ; jamais activé dans le binaire.
+test-util = []

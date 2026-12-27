@@ -105,7 +105,7 @@ pub fn examiner(m: &Machine, r: &Reponses, erreurs: &[Entry], b: &mut Bilan) -> 
     if verrou {
         b.constats.push(
             Constat::new("R1611", Demon, "Ruche est verrouillé")
-                .detail("C'est normal après chaque démarrage. Ce qui tournait continue, mais les secrets sont fermés et les sites ne répondent pas en HTTPS.")
+                .detail("C'est normal après un démarrage de la machine ou un arrêt de Ruche. Ce qui tournait continue, mais les secrets sont fermés et les sites ne répondent pas en HTTPS.")
                 .remede("`sudo ruche unlock`, avec 2 parts de la clé maître"),
         );
     }
@@ -114,7 +114,7 @@ pub fn examiner(m: &Machine, r: &Reponses, erreurs: &[Entry], b: &mut Bilan) -> 
     if remplace {
         b.constats.push(
             Constat::new("W1612", Demon, "Ruche a été mis à jour, mais l'ancien tourne encore")
-                .remede("`sudo systemctl restart ruche`, puis `sudo ruche unlock` ; les conteneurs continuent"),
+                .remede("`sudo systemctl restart ruche`, puis `sudo ruche unlock` s'il revient verrouillé ; les conteneurs continuent"),
         );
     }
     let marche = m.lire("/proc/uptime").and_then(|u| {
@@ -169,7 +169,7 @@ fn muet<'a>(
                 .detail("Il attend une réponse du disque : c'est lui la cause.")
                 .remede("si le disque ne revient pas, redémarrez la machine"),
             false => dernieres(m, c, erreurs)
-                .remede("`sudo systemctl restart ruche`, puis `sudo ruche unlock` ; les conteneurs continuent"),
+                .remede("`sudo systemctl restart ruche`, puis `sudo ruche unlock` s'il revient verrouillé ; les conteneurs continuent"),
         };
     }
     if let Muet::Autre(e) = e {
