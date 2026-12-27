@@ -89,6 +89,11 @@ impl Registre {
         serde_json::from_slice(store.blob(BLOB)?).ok()
     }
 
+    /// Le registre que porte ce blob, s'il en porte un.
+    pub(crate) fn du_blob(cle: &str, valeur: &[u8]) -> Option<Self> {
+        (cle == BLOB).then(|| serde_json::from_slice(valeur).ok())?
+    }
+
     /// Écriture qui range ce registre dans l'état.
     pub fn ecriture(&self) -> Command {
         Command::PutBlob {

@@ -28,7 +28,7 @@ use ruche_lien::{
     Annuaire, Attente, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service, tls,
 };
 use ruche_proxy::{EntreeNoeuds, Porche};
-use ruche_state::{Annonce, Command, Forme, Local, Options, Registre, StateNode, Vue};
+use ruche_state::{Annonce, Command, Forme, Local, Options, Registre, StateError, StateNode, Vue};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -695,9 +695,24 @@ impl Cluster {
         let (mut r, m) = self.trouver(nom)?;
         self.menee_ici(&r)?;
         match r.exposer(m.id, entree) {
-            true => self.adopter(r).await.map_err(interne),
+            true => {
+                self.lisible(&r)?;
+                self.adopter(r).await.map_err(interne)
+            }
             false => Ok(()),
         }
+    }
+
+    /// Refuse un registre que des machines plus anciennes ne sauraient pas lire.
+    fn lisible(&self, r: &Registre) -> Result<(), NoeudError> {
+        self.state.admet(&r.ecriture()).map_err(|e| match e {
+            StateError::TropTot(e) => NoeudError::new(
+                "R1523",
+                e.to_string(),
+                "rien n'a été changé ; mettez ces machines à jour (`ruche node plan`)",
+            ),
+            e => interne(e),
+        })
     }
 
     /// À appeler en tenant `tour`, avant de changer le registre : celui de
@@ -878,6 +893,7 @@ impl Cluster {
                 b.entrees.push(nom.to_string());
             }
         }
+        self.lisible(&r)?;
         if !sorties.is_empty() {
             b.absents = self.absents(&r);
         }
@@ -1295,7 +1311,7 @@ impl Cluster {
         }
         let temoin = moi.role == Role::Temoin;
         let v = self.state.vue().map_err(|e| e.to_string())?;
-        let texte = |e: ruche_state::StateError| e.to_string();
+        let texte = |e: StateError| e.to_string();
         match v.forme {
             Forme::Cluster { .. } if v.id == id && !offre.refaire => {
                 self.state
@@ -1856,7 +1872,7 @@ impl Cluster {
     /// copie à refaire, cluster qui commence.
     async fn suivre_etat(&self) -> Result<(), String> {
         let _tour = self.tour.lock().await;
-        let texte = |e: ruche_state::StateError| e.to_string();
+        let texte = |e: StateError| e.to_string();
         let v = self.state.vue().map_err(texte)?;
         let Forme::Cluster { temoin } = v.forme else {
             let r = self.registre.lire().filter(|r| !r.attend());

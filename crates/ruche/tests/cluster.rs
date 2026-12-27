@@ -820,6 +820,7 @@ fn a_stopping_master_names_its_successor() {
         "{:?}",
         debut.elapsed()
     );
+    jusqua("c le sait", || maitre(&c).as_deref() == Some("b"));
     c.appliquer(&espace("pendant"));
 }
 

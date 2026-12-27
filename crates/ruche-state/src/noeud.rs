@@ -963,6 +963,13 @@ impl StateNode {
         raft.trigger().elect(true).await.map_err(raft_err)
     }
 
+    /// Vrai si toutes les machines savent lire cette commande ; ne l'écrit pas.
+    pub fn admet(&self, cmd: &Command) -> Result<(), StateError> {
+        let moi = self.moteur()?.place.id;
+        niveau::preparer(&self.read(), moi, cmd)?;
+        Ok(())
+    }
+
     /// Écrit une commande : validée par Raft, écrite sur disque, puis appliquée.
     ///
     /// Une nouveauté que toutes les machines savent lire monte d'abord le
@@ -1544,9 +1551,11 @@ mod tests {
             .unwrap();
         let temoin = machine(3, Role::Temoin);
         let tete = |seq| enc(&Appel::Ecrire(Command::AuditHead { seq, hash: [0; 32] })).unwrap();
-        n.recevoir(&temoin, &tete(1)).await.unwrap();
-        let e = n.recevoir(&temoin, &tete(2)).await.unwrap_err();
-        assert_eq!(e, "trop d'inscriptions à la fois");
+        // Ensemble : une écriture lente dépasserait le délai entre deux.
+        let (une, deux) = (tete(1), tete(2));
+        let (r, e) = tokio::join!(n.recevoir(&temoin, &une), n.recevoir(&temoin, &deux));
+        r.unwrap();
+        assert_eq!(e.unwrap_err(), "trop d'inscriptions à la fois");
         tokio::time::sleep(RYTHME_AUDIT).await;
         n.recevoir(&temoin, &tete(2)).await.unwrap();
     }

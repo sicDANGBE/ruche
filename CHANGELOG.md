@@ -51,7 +51,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   de ses données. [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
 - **Un site répond par n'importe quelle machine du cluster** : la requête est passée, encore
   chiffrée, à celle qui a le service. `ruche node entree` choisit les machines exposées sur Internet,
-  avec ou sans répartiteur de charge devant elles.
+  avec ou sans répartiteur de charge devant elles, une fois toutes les machines en 0.5.
   [Guide](docs/guide-cluster.md#choisir-les-machines-exposées-sur-internet).
 - Une machine verrouillée ou témoin fait tourner ses services : une machine déverrouillée lui remet
   leurs secrets, en mémoire seulement et inscrits dans l'audit.
