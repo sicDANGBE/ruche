@@ -45,6 +45,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Corrigé
 
+- Les `porte` de type `tls` (30010 à 30299) sont joignables de l'extérieur : le pare-feu de
+  Ruche gardait leurs ports fermés. **Celles déjà déclarées s'ouvrent à la mise à jour**,
+  et Ruche y coupe les adresses hors de `sources` (ou de `sources_tcp`). Ouvrez aussi le
+  port dans le pare-feu de la machine, de la box ou de l'hébergeur.
 - Si un autre programme efface ou modifie les règles de pare-feu de Ruche, elles sont
   remises en une seconde environ et le journal le signale. Avant, elles restaient absentes
   jusqu'au redémarrage de Ruche ou au changement suivant.
