@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 mod diag;
+pub mod matrice;
 mod migrate;
+pub mod niveau;
 mod objects;
 mod parse;
 pub mod schema;

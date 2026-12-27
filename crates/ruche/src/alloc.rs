@@ -1,5 +1,5 @@
 //! Attributions propres au nœud : sous-réseaux, adresses et plages d'uid des
-//! projets. Gardées dans l'état (blob) pour survivre aux redémarrages.
+//! projets. Gardées dans l'état local pour survivre aux redémarrages.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -7,11 +7,11 @@ use std::net::Ipv4Addr;
 use ruche_core::NamespacePath;
 use ruche_net::{Ipam, NetError, PortRange, ProjectNet};
 use ruche_runtime::spec::UidRange;
-use ruche_state::Store;
+use ruche_state::Local;
 use serde::{Deserialize, Serialize};
 
-/// Clé du blob dans l'état.
-pub const BLOB: &str = "node/1/alloc";
+/// Clé dans l'état local.
+const CLE: &str = "alloc";
 
 /// Préfixe des sessions dans `slots` : `!` n'est permis dans aucun namespace.
 const SESSION: &str = "!debug/";
@@ -29,16 +29,21 @@ pub struct Alloc {
 }
 
 impl Alloc {
-    /// Lit les attributions enregistrées (vides si absentes ou illisibles).
-    pub fn load(store: &Store) -> Self {
-        store
-            .blob(BLOB)
-            .and_then(|b| serde_json::from_slice(b).ok())
-            .unwrap_or_default()
+    /// Lit les attributions enregistrées ; vides si absentes.
+    pub fn load(local: &Local) -> std::io::Result<Self> {
+        match local.lire(CLE)? {
+            // Repartir de rien donnerait à un service l'uid d'un autre.
+            Some(b) => Ok(serde_json::from_slice(&b)?),
+            None => Ok(Self::default()),
+        }
     }
 
-    /// Octets à enregistrer.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// Les enregistre.
+    pub fn save(&self, local: &Local) -> std::io::Result<()> {
+        local.ecrire(CLE, &self.to_bytes())
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("sérialisation sans échec")
     }
 

@@ -160,6 +160,10 @@ change.
   machine vérifie avant d'appliquer, et n'accepte ni instantané ni changement de membres venant
   du témoin. Un VPS compromis peut gêner les
   élections, pas donner un ordre ni rejouer un ancien.
+- **Ce que la signature ne couvre pas** : un témoin piraté peut voter deux fois, retenir des ordres
+  signés ou n'en montrer qu'à une machine. Il peut gêner ou retarder, pas inventer un ordre. Il ne
+  remplit jamais une copie vide, et ses messages impossibles (mandat, trou dans le journal) sont
+  refusés.
 - **Le témoin peut être maître un instant**, dans un seul cas : il est le seul à avoir la
   dernière modification (écrite avec dsm01, qui tombe avant que le PC se rallume). Il la
   transmet au PC, puis lui cède la place. Entre-temps il n'accepte aucune modification. Son

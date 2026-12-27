@@ -8,10 +8,11 @@ use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::Kind;
+use ruche_state::{Command, StateError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json};
+use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json, shares};
 
 /// Refus d'une opération sur le cluster.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -92,6 +93,9 @@ pub struct Bilan {
     pub retirees: Vec<String>,
     /// Absentes de la liste, mais gardées.
     pub en_trop: Vec<String>,
+    /// Services laissés à l'arrêt : leurs données sont restées sur la machine
+    /// retirée ou remplacée.
+    pub arretes: Vec<String>,
 }
 
 /// Demande d'arrivée acceptée ici.
@@ -108,12 +112,32 @@ pub struct Arrivee {
 }
 
 /// Machine retirée du cluster.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Exclusion {
     /// C'est celle qui répond : elle est seule à nouveau.
     pub ici: bool,
     /// L'autre bout l'a su aussitôt.
     pub prevenue: bool,
+    /// Services laissés à l'arrêt : leurs données sont restées sur elle.
+    pub arretes: Vec<String>,
+}
+
+/// Cette machine n'a pas de maître : ses services continuent, le reste attend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Sauvegarde {
+    /// Depuis combien de secondes.
+    pub depuis: u64,
+    /// Machines qu'elle ne joint pas.
+    pub absentes: Vec<String>,
+}
+
+/// Cluster refait à partir d'une seule machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Sauvetage {
+    /// Machines qui n'en font plus partie.
+    pub retirees: Vec<String>,
+    /// Services laissés à l'arrêt : leurs données sont restées ailleurs.
+    pub arretes: Vec<String>,
 }
 
 /// Une machine, vue d'ici.
@@ -121,8 +145,14 @@ pub struct Exclusion {
 pub struct NoeudVu {
     /// Nom.
     pub nom: String,
-    /// `maitre`, `second` ou `temoin`.
+    /// Rôle choisi : `maitre`, `second` ou `temoin`.
     pub role: &'static str,
+    /// Maître en ce moment ; un autre que le maître choisi assure l'intérim.
+    pub maitre: bool,
+    /// Copie de l'état : `vote`, `copie` (sans voix) ou `attente`.
+    pub copie: &'static str,
+    /// Pourquoi sa copie manque, ou ne va pas.
+    pub souci: Option<String>,
     /// Celle qui répond.
     pub ici: bool,
     /// Forme courte de sa clé.
@@ -162,8 +192,19 @@ pub trait Noeuds: Send + Sync {
     fn evincer(&self, nom: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>>;
     /// Change le port où une machine reçoit les autres.
     fn port(&self, nom: String, port: u16) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Change l'ordre de reprise : le premier nom est le maître.
+    fn ordre(&self, noms: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Change le rôle d'une machine.
+    fn role(&self, nom: String, temoin: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Machines, dans l'ordre de reprise ; vide si celle-ci est seule.
     fn lister(&self) -> Vec<NoeudVu>;
+    /// Mode sauvegarde ; `None` : tout va bien, ou cette machine est seule.
+    fn sauvegarde(&self) -> Option<Sauvegarde>;
+    /// En sauvegarde : retient ici un ordre de [`Command::stop`] ou
+    /// [`Command::start`], à donner aux autres à leur retour.
+    fn retenir(&self, ordre: &Command) -> Result<(), String>;
+    /// Refait le cluster à partir de cette seule machine.
+    fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>>;
 }
 
 /// Serveur sans cluster (tests).
@@ -192,8 +233,23 @@ impl Noeuds for SansNoeuds {
     fn port(&self, _: String, _: u16) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
+    fn ordre(&self, _: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn role(&self, _: String, _: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
     fn lister(&self) -> Vec<NoeudVu> {
         Vec::new()
+    }
+    fn sauvegarde(&self) -> Option<Sauvegarde> {
+        None
+    }
+    fn retenir(&self, _: &Command) -> Result<(), String> {
+        Err(absent().to_string())
+    }
+    fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
+        Box::pin(async { Err(absent()) })
     }
 }
 
@@ -203,6 +259,35 @@ fn absent() -> NoeudError {
 
 fn refus(e: &NoeudError) -> Response<Body> {
     coded(StatusCode::CONFLICT, e.code, &*e.message, Some(&e.aide))
+}
+
+/// L'état n'a pas pris une écriture.
+pub(crate) fn ecriture_refusee(e: &StateError) -> Response<Body> {
+    use StatusCode as S;
+    let (status, code, aide) = match e {
+        StateError::SansMajorite => (
+            S::SERVICE_UNAVAILABLE,
+            "R1520",
+            "les services continuent ; réessayez quand une autre machine est revenue : `ruche node`",
+        ),
+        StateError::ResultatInconnu => (
+            S::SERVICE_UNAVAILABLE,
+            "R1521",
+            "regardez si le changement est là avant de le refaire : `ruche get`",
+        ),
+        StateError::Temoin => (
+            S::CONFLICT,
+            "R1522",
+            "lancez cette commande sur une autre machine : `ruche node`",
+        ),
+        StateError::TropTot(_) => (
+            S::CONFLICT,
+            "R1523",
+            "rien n'a été changé ; mettez ces machines à jour (`ruche node plan`), ou retirez-les : `ruche node evict <nom>`",
+        ),
+        _ => return error(S::SERVICE_UNAVAILABLE, e.to_string(), None),
+    };
+    coded(status, code, e.to_string(), Some(aide))
 }
 
 /// Seuls les administrateurs de la plateforme touchent au cluster.
@@ -357,6 +442,33 @@ pub(crate) async fn cancel(ctx: &ApiContext, id: &Identity) -> Response<Body> {
     .await
 }
 
+/// `POST /v1/noeuds/sauver` : 2 parts de la clé maître, une par ligne. Une
+/// machine volée ne peut donc pas le faire seule.
+pub(crate) async fn rescue(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-sauver";
+    let parts = match shares(ctx, id, ACTION, req).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(e) = ctx.sealer.unlock(&parts) {
+        note(ctx, id, ACTION, "plateforme", Outcome::Refus).await;
+        return coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "R1401",
+            e,
+            Some("rien n'a changé ; donnez 2 parts différentes, une par ligne"),
+        );
+    }
+    mener(ctx, id, ACTION, "plateforme".into(), |n| async move {
+        n.sauver().await
+    })
+    .await
+}
+
 /// `DELETE /v1/noeuds/<nom>`
 pub(crate) async fn evict(ctx: &ApiContext, id: &Identity, nom: &str) -> Response<Body> {
     const ACTION: &str = "node-evict";
@@ -395,6 +507,65 @@ pub(crate) async fn port(
     let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
     mener(ctx, id, ACTION, cible, move |n| async move {
         n.port(nom, port).await
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ordre {
+    ordre: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeRole {
+    temoin: bool,
+}
+
+/// `PUT /v1/noeuds/ordre`
+pub(crate) async fn order(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-order";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: Ordre = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let cible = format!("noeud/{}", d.ordre.join(","));
+    mener(
+        ctx,
+        id,
+        ACTION,
+        cible,
+        |n| async move { n.ordre(d.ordre).await },
+    )
+    .await
+}
+
+/// `PUT /v1/noeuds/<nom>/role`
+pub(crate) async fn role(
+    ctx: &ApiContext,
+    id: &Identity,
+    nom: &str,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-role";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: ChangeRole = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
+    mener(ctx, id, ACTION, cible, move |n| async move {
+        n.role(nom, d.temoin).await
     })
     .await
 }
