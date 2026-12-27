@@ -237,6 +237,9 @@ async fn watch_volumes(operator: Arc<NodeOperator>, state: Arc<StateNode>) {
 }
 
 fn services(state: &StateNode) -> Vec<ServiceSpec> {
+    if !state.sert() {
+        return Vec::new();
+    }
     state
         .read()
         .list(Kind::Service, None)

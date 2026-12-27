@@ -115,7 +115,8 @@ fn server() -> Server {
                 .await
                 .unwrap(),
         );
-        let audit = FileTrail::open(&d.join("audit.log"), state.clone())
+        let local = ruche_state::Local::ouvrir(&d, &state.read()).unwrap();
+        let audit = FileTrail::open(&d.join("audit.log"), state.clone(), Arc::new(local))
             .await
             .unwrap();
         let listener = tokio::net::UnixListener::bind(&s).unwrap();

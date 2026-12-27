@@ -121,8 +121,14 @@ pub struct Exclusion {
 pub struct NoeudVu {
     /// Nom.
     pub nom: String,
-    /// `maitre`, `second` ou `temoin`.
+    /// Rôle choisi : `maitre`, `second` ou `temoin`.
     pub role: &'static str,
+    /// Maître en ce moment ; un autre que le maître choisi assure l'intérim.
+    pub maitre: bool,
+    /// Copie de l'état : `vote`, `copie` (sans voix) ou `attente`.
+    pub copie: &'static str,
+    /// Pourquoi elle n'a pas encore de copie.
+    pub sans_copie: Option<String>,
     /// Celle qui répond.
     pub ici: bool,
     /// Forme courte de sa clé.
@@ -162,6 +168,10 @@ pub trait Noeuds: Send + Sync {
     fn evincer(&self, nom: String) -> BoxFuture<'_, Result<Exclusion, NoeudError>>;
     /// Change le port où une machine reçoit les autres.
     fn port(&self, nom: String, port: u16) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Change l'ordre de reprise : le premier nom est le maître.
+    fn ordre(&self, noms: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Change le rôle d'une machine.
+    fn role(&self, nom: String, temoin: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Machines, dans l'ordre de reprise ; vide si celle-ci est seule.
     fn lister(&self) -> Vec<NoeudVu>;
 }
@@ -190,6 +200,12 @@ impl Noeuds for SansNoeuds {
         Box::pin(async { Err(absent()) })
     }
     fn port(&self, _: String, _: u16) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn ordre(&self, _: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn role(&self, _: String, _: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
     fn lister(&self) -> Vec<NoeudVu> {
@@ -395,6 +411,65 @@ pub(crate) async fn port(
     let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
     mener(ctx, id, ACTION, cible, move |n| async move {
         n.port(nom, port).await
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ordre {
+    ordre: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeRole {
+    temoin: bool,
+}
+
+/// `PUT /v1/noeuds/ordre`
+pub(crate) async fn order(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-order";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: Ordre = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let cible = format!("noeud/{}", d.ordre.join(","));
+    mener(
+        ctx,
+        id,
+        ACTION,
+        cible,
+        |n| async move { n.ordre(d.ordre).await },
+    )
+    .await
+}
+
+/// `PUT /v1/noeuds/<nom>/role`
+pub(crate) async fn role(
+    ctx: &ApiContext,
+    id: &Identity,
+    nom: &str,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-role";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: ChangeRole = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
+    mener(ctx, id, ACTION, cible, move |n| async move {
+        n.role(nom, d.temoin).await
     })
     .await
 }

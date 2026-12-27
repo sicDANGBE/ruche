@@ -209,7 +209,7 @@ pub(crate) async fn evict(api: &ApiClient, nom: &str) -> ExitCode {
                 println!("✓ cette machine a quitté le cluster ; elle garde ses services");
                 if !prevenue {
                     println!(
-                        "  Les autres ne l'ont pas su : lancez `ruche node evict {nom}` sur la machine qui a créé le cluster"
+                        "  Les autres ne l'ont pas su : lancez `ruche node evict {nom}` sur le maître"
                     );
                 }
             } else {
@@ -236,6 +236,33 @@ pub(crate) async fn port(api: &ApiClient, nom: &str, port: u16) -> ExitCode {
         Ok(_) => {
             println!("✓ les machines joignent {nom} par le port {port}, sinon par le 443");
             println!("  Ouvrez {port}/tcp dans son pare-feu, et chez son hébergeur");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn order(api: &ApiClient, noms: &[String]) -> ExitCode {
+    match call(api, "PUT", "/v1/noeuds/ordre", json!({ "ordre": noms })).await {
+        Ok(_) => {
+            println!("✓ ordre de reprise : {}", noms.join(", "));
+            println!("  {} devient maître dès que sa copie est à jour", noms[0]);
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+pub(crate) async fn role(api: &ApiClient, nom: &str, temoin: bool) -> ExitCode {
+    let path = format!("/v1/noeuds/{nom}/role");
+    match call(api, "PUT", &path, json!({ "temoin": temoin })).await {
+        Ok(_) if temoin => {
+            println!("✓ {nom} est témoin : elle vote, mais n'ouvre plus les secrets");
+            println!("  Si elle a pu être piratée, changez la clé maître : `ruche rekey`");
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            println!("✓ {nom} est une machine de confiance : déverrouillez-la avec `ruche unlock`");
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
@@ -276,10 +303,12 @@ fn tableau(noeuds: &Value) -> String {
     if noeuds.is_empty() {
         return "Cette machine est seule. En ajouter une : `ruche node add <nom> <carte>`\n".into();
     }
-    let mut lignes = vec![["NOM", "RÔLE", "ÉTAT", "VERSION"].map(String::from)];
+    let mut lignes = vec![["NOM", "RÔLE", "ÉTAT", "COPIE", "VERSION"].map(String::from)];
     lignes.extend(noeuds.iter().map(|n| {
         let role = match n["role"].as_str() {
-            Some("maitre") => "maître",
+            _ if n["maitre"] == true && n["role"] != "maitre" => "maître (intérim)",
+            Some("maitre") if n["maitre"] == true => "maître",
+            Some("maitre") => "maître choisi",
             Some("temoin") => "témoin",
             _ => "second",
         };
@@ -287,6 +316,12 @@ fn tableau(noeuds: &Value) -> String {
             texte(&n["nom"]),
             role.into(),
             etat(n),
+            match n["copie"].as_str() {
+                Some("vote") => "vote",
+                Some("copie") => "sans voix",
+                _ => "en attente",
+            }
+            .into(),
             n["version"]
                 .as_str()
                 .map_or("-".into(), |v| printable(v).to_string()),
@@ -299,12 +334,21 @@ fn tableau(noeuds: &Value) -> String {
             .max()
             .unwrap_or(0)
     };
-    let (a, b, c) = (large(0), large(1), large(2));
-    lignes
+    let (a, b, c, d) = (large(0), large(1), large(2), large(3));
+    let mut t: String = lignes
         .iter()
-        .map(|[n, r, e, v]| format!("{n:<a$}  {r:<b$}  {e:<c$}  {v}\n"))
-        .collect::<String>()
-        + "Dans cette version, chaque machine garde ses propres services et réglages.\n"
+        .map(|[n, r, e, k, v]| format!("{n:<a$}  {r:<b$}  {e:<c$}  {k:<d$}  {v}\n"))
+        .collect();
+    for n in noeuds {
+        if let Some(raison) = n["sans_copie"].as_str() {
+            let (nom, raison) = (texte(&n["nom"]), printable(raison));
+            t += &format!("{nom} n'a pas de copie de l'état : {raison}\n");
+        }
+    }
+    if noeuds.iter().all(|n| n["maitre"] != true) {
+        t += "Aucun maître en ce moment : les services continuent, rien ne peut changer.\n";
+    }
+    t + "Dans cette version, les services tournent sur la machine qui a créé le cluster.\n"
 }
 
 #[cfg(test)]
@@ -346,19 +390,31 @@ mod tests {
     #[test]
     fn table_shows_role_and_state() {
         let v = json!([
-            { "nom": "dsm01", "role": "maitre", "ici": true, "presente": true, "version": "0.2.0" },
-            { "nom": "pc", "role": "second", "presente": false, "vue_il_y_a": 10_900, "version": "0.2.0" },
-            { "nom": "ionos", "role": "temoin", "presente": true, "aller_retour_ms": 24, "version": "0.2.0" },
-            { "nom": "neuf", "role": "second", "presente": false },
+            { "nom": "dsm01", "role": "maitre", "maitre": true, "copie": "vote", "ici": true, "presente": true, "version": "0.2.0" },
+            { "nom": "pc", "role": "second", "copie": "vote", "presente": false, "vue_il_y_a": 10_900, "version": "0.2.0" },
+            { "nom": "ionos", "role": "temoin", "copie": "copie", "presente": true, "aller_retour_ms": 24, "version": "0.2.0" },
+            { "nom": "neuf", "role": "second", "copie": "attente", "sans_copie": "elle a des services", "presente": false },
         ]);
         let attendu = "\
-NOM    RÔLE    ÉTAT               VERSION
-dsm01  maître  présent (ici)      0.2.0
-pc     second  absent depuis 3 h  0.2.0
-ionos  témoin  présent (24 ms)    0.2.0
-neuf   second  absent             -
+NOM    RÔLE    ÉTAT               COPIE       VERSION
+dsm01  maître  présent (ici)      vote        0.2.0
+pc     second  absent depuis 3 h  vote        0.2.0
+ionos  témoin  présent (24 ms)    sans voix   0.2.0
+neuf   second  absent             en attente  -
+neuf n'a pas de copie de l'état : elle a des services
 ";
         assert!(tableau(&v).starts_with(attendu), "{}", tableau(&v));
         assert!(tableau(&json!([])).contains("seule"));
+        let interim = json!([
+            { "nom": "dsm01", "role": "maitre", "copie": "vote" },
+            { "nom": "pc", "role": "second", "maitre": true, "copie": "vote" },
+        ]);
+        let t = tableau(&interim);
+        assert!(
+            t.contains("maître choisi") && t.contains("maître (intérim)"),
+            "{t}"
+        );
+        let t = tableau(&json!([{ "nom": "dsm01", "role": "maitre", "copie": "vote" }]));
+        assert!(t.contains("Aucun maître"), "{t}");
     }
 }

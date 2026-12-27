@@ -44,6 +44,8 @@ impl Machine {
             .arg(format!("127.0.0.1:{port}"))
             .arg("--data")
             .arg(&data)
+            // Dix fois plus vite : élection 1,5 s, retour du maître 30 s.
+            .env("RUCHE_TEST_ELECTION", "1500")
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(data.with_extension("log")).unwrap())
             .spawn()
@@ -121,6 +123,10 @@ impl Drop for Machine {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            let journal = std::fs::read_to_string(self.data.with_extension("log"));
+            eprintln!("{} :\n{}", self.data.display(), journal.unwrap_or_default());
+        }
     }
 }
 
@@ -581,7 +587,9 @@ async fn pirater(
     let etat = StateNode::open(&dossier, 1, Options::default());
     let etat = etat.await.unwrap();
     etat.wait_applied(Duration::from_secs(10)).await.unwrap();
-    let r = Registre::lire(&etat.read()).unwrap();
+    let local = ruche_state::Local::ouvrir(&b.data, &etat.read()).unwrap();
+    let r = local.lire("registre").unwrap().unwrap();
+    let r: Registre = serde_json::from_slice(&r).unwrap();
     let id = Identite::ouvrir(&b.data).unwrap();
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let l = Lien::demarrer(id, Arc::new(r.clone()), rx, service, "0.2.0");
@@ -793,4 +801,146 @@ async fn man_in_the_middle_is_refused() {
     recus.await.unwrap();
     assert!(b.noeuds().is_empty(), "toujours en attente");
     assert_eq!(a.presentes(), 1);
+}
+
+const SERVICE: &str = "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\n[image]\nref = \"docker.io/x/y@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n";
+const MAISON: &str = "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"docker.io\"]\n[images]\nniveau = \"compat\"\n";
+
+fn espace(nom: &str) -> String {
+    MAISON.replace("maison", nom)
+}
+
+fn connait(m: &Machine, nom: &str) -> bool {
+    let o = m.ruche(&["get", "namespace", "--json"]);
+    contient(&o.stdout, &format!("\"{nom}\""))
+}
+
+/// Maître vu par cette machine.
+fn maitre(m: &Machine) -> Option<String> {
+    let n = m.noeuds().into_iter().find(|n| n["maitre"] == true)?;
+    Some(n["nom"].as_str()?.to_owned())
+}
+
+fn votantes(m: &Machine) -> usize {
+    m.noeuds().iter().filter(|n| n["copie"] == "vote").count()
+}
+
+/// Trois machines qui votent toutes.
+fn trio_votant(d: &Path) -> (Machine, Machine, Machine) {
+    let t = trio(d);
+    for m in [&t.0, &t.1, &t.2] {
+        jusqua("trois voix", || votantes(m) == 3);
+    }
+    t
+}
+
+#[test]
+fn state_is_copied_and_written_from_anywhere() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    a.appliquer(MAISON);
+    a.appliquer(SERVICE);
+    relier(&[&a, &b], &["b"]);
+    jusqua("copie faite", || connait(&b, "maison"));
+    // À deux, seul le maître vote : la panne de l'autre ne bloque rien.
+    jusqua("copie sans voix", || {
+        b.noeuds().iter().any(|n| n["copie"] == "copie")
+    });
+    b.appliquer(&espace("bureau"));
+    jusqua("écrit par b, lu par a", || connait(&a, "bureau"));
+    drop(b);
+    a.appliquer(&espace("cave"));
+    let a = a.redemarrer();
+    assert!(connait(&a, "cave"));
+}
+
+#[test]
+fn second_takes_over_then_the_chosen_master_returns() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut a, b, c) = trio_votant(d.path());
+    let nom = mon_nom(&a);
+    a.child.kill().unwrap();
+    a.child.wait().unwrap();
+    for m in [&b, &c] {
+        jusqua("b prend la suite", || maitre(m).as_deref() == Some("b"));
+    }
+    c.appliquer(&espace("pendant"));
+    let a = Machine::demarrer(a.data.clone(), a.port);
+    jusqua("rattrapage", || connait(&a, "pendant"));
+    jusqua("elle suit b", || maitre(&a).as_deref() == Some("b"));
+    let debut = Instant::now();
+    while maitre(&b).as_deref() != Some(nom.as_str()) {
+        assert!(
+            debut.elapsed() < Duration::from_secs(45),
+            "a n'est pas revenue"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(debut.elapsed() > Duration::from_secs(20));
+}
+
+#[test]
+fn new_order_moves_the_master_at_once() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c) = trio_votant(d.path());
+    let nom = mon_nom(&a);
+    refuse(&c.ruche(&["node", "ordre", "b", &nom, "c"]), "R1507");
+    a.ok(&["node", "ordre", "b", &nom, "c"]);
+    for m in [&a, &b, &c] {
+        jusqua("b est maître", || maitre(m).as_deref() == Some("b"));
+    }
+    refuse(&b.ruche(&["node", "ordre", "b", &nom]), "R1506");
+    refuse(&b.ruche(&["node", "ordre", "b", &nom, "x"]), "R1512");
+    // Le registre se change sur le maître, qui n'est plus la même machine.
+    let v = Machine::neuve(d.path(), "v");
+    b.ok(&["node", "role", "c", "temoin"]);
+    refuse(&b.ruche(&["node", "ordre", "c", "b", &nom]), "R1506");
+    refuse(&b.ruche(&["node", "role", "b", "temoin"]), "R1506");
+    b.ok(&["node", "add", "v", &v.carte(&[])]);
+    v.ok(&["join", &b.carte(&[])]);
+    jusqua("la quatrième copie", || {
+        v.noeuds()
+            .iter()
+            .any(|n| n["nom"] == "v" && n["copie"] == "vote")
+    });
+}
+
+/// Exclure deux machines coup sur coup ne fait pas perdre la majorité à celle
+/// qui reste.
+#[test]
+fn evicting_everyone_leaves_a_working_machine() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c) = trio_votant(d.path());
+    for x in ["b", "c"] {
+        assert!(!a.ok(&["node", "evict", x]).contains("absent"));
+    }
+    a.appliquer(MAISON);
+    assert_eq!(votantes(&a), 1);
+    for m in [&b, &c] {
+        jusqua("seule", || m.noeuds().is_empty());
+    }
+    relier(&[&a, &b, &c], &["b", "c"]);
+    // La même chose, quand elles partent d'elles-mêmes.
+    jusqua("trois voix", || votantes(&a) == 3);
+    b.ok(&["node", "evict", "b"]);
+    c.ok(&["node", "evict", "c"]);
+    a.appliquer(&espace("bureau"));
+}
+
+/// Une machine rentre dans son état d'avant quand elle sort du cluster.
+#[test]
+fn leaving_gives_the_old_state_back() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    b.appliquer(&espace("avant"));
+    a.appliquer(&espace("commun"));
+    relier(&[&a, &b], &["b"]);
+    jusqua("copie faite", || {
+        connait(&b, "commun") && !connait(&b, "avant")
+    });
+    b.ok(&["node", "evict", "b"]);
+    jusqua("seule", || b.noeuds().is_empty());
+    assert!(connait(&b, "avant") && !connait(&b, "commun"));
+    jusqua("a seule", || a.noeuds().len() == 1);
+    b.appliquer(&espace("apres"));
 }

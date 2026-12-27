@@ -149,6 +149,50 @@ impl Registre {
         id
     }
 
+    /// Vrai si une machine de confiance vient en premier, comme tout ordre doit
+    /// l'être : un témoin n'est jamais le maître choisi.
+    fn ordre_tenable(&self) -> bool {
+        let premiere = self.ordre.first().and_then(|i| self.numero(*i));
+        premiere.is_some_and(|m| m.role == Role::Confiance)
+    }
+
+    /// Change l'ordre de reprise, maître d'abord ; faux, sans rien changer, si
+    /// ce n'est pas un ordre de toutes les machines, ou si un témoin est en
+    /// tête.
+    pub fn ordonner(&mut self, ordre: &[u64]) -> bool {
+        let trie = |o: &[u64]| {
+            let mut o = o.to_vec();
+            o.sort_unstable();
+            o
+        };
+        let ancien = std::mem::replace(&mut self.ordre, ordre.to_vec());
+        if trie(&ancien) != trie(ordre) || !self.ordre_tenable() {
+            self.ordre = ancien;
+            return false;
+        }
+        self.revision += u64::from(self.ordre != ancien);
+        true
+    }
+
+    /// Change le rôle d'une machine ; faux, sans rien changer, s'il ne resterait
+    /// pas de machine de confiance en tête de l'ordre.
+    pub fn nommer(&mut self, id: u64, role: Role) -> bool {
+        let mut essai = self.clone();
+        let Some(m) = essai.machines.iter_mut().find(|m| m.id == id) else {
+            return false;
+        };
+        if m.role == role {
+            return true;
+        }
+        m.role = role;
+        if !essai.ordre_tenable() {
+            return false;
+        }
+        essai.revision += 1;
+        *self = essai;
+        true
+    }
+
     /// Retire une machine : sa clé n'ouvre plus rien.
     pub fn retirer(&mut self, id: u64) {
         self.revision += 1;

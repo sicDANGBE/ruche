@@ -27,6 +27,7 @@ use crate::raft::{
     Disk, LOG, LogStore, META, SmMeta, StateMachine, StoredSnapshot, TypeConfig, dec, discard, enc,
     io_err, rewritten,
 };
+use crate::registre::Registre;
 use crate::signe::{self, Refus};
 use crate::store::{Applied, Command, Snapshot, Store};
 
@@ -107,6 +108,22 @@ pub enum StateError {
     /// Ordre refusé par le cluster : rien n'a changé.
     #[error("{0}")]
     Refusee(Refus),
+}
+
+/// Dernière entrée du journal d'audit d'une machine du cluster.
+fn cle_audit(id: u64) -> String {
+    format!("cluster/audit/{id}")
+}
+
+fn lire_tete(etat: &Store, id: u64) -> Option<(u64, [u8; 32])> {
+    postcard::from_bytes(etat.blob(&cle_audit(id))?).ok()
+}
+
+fn ecrire_tete(id: u64, seq: u64, hash: [u8; 32]) -> Command {
+    Command::PutBlob {
+        key: cle_audit(id),
+        value: postcard::to_stdvec(&(seq, hash)).unwrap_or_default(),
+    }
 }
 
 /// Statistiques disque (tests et supervision).
@@ -691,7 +708,11 @@ impl StateNode {
             copies: membres.non_write_voter_ids().collect(),
             derniere: r.last_log_index.unwrap_or(0),
             appliquee: index(&r.last_applied),
-            accord: r.last_quorum_acked.map(|t| t.elapsed()),
+            // Seule à voter, une machine est toujours d'accord avec elle-même.
+            accord: match membres.voter_ids().eq([m.place.id]) {
+                true => Some(Duration::ZERO),
+                false => r.last_quorum_acked.map(|t| t.elapsed()),
+            },
             silence: r.last_leader_contact.map(|t| t.elapsed()),
             suivis: r
                 .replication
@@ -783,6 +804,61 @@ impl StateNode {
         }
     }
 
+    /// Vrai si les services sans machine désignée tournent ici : cette machine
+    /// est seule, ou c'est elle qui a créé le cluster.
+    pub fn sert(&self) -> bool {
+        self.sert_dans(&self.read())
+    }
+
+    fn sert_dans(&self, etat: &Store) -> bool {
+        match self.moteur().map(|m| m.place) {
+            Ok(Place {
+                forme: Forme::Cluster { .. },
+                id,
+            }) => Registre::lire(etat).is_some_and(|r| r.fondateur == id),
+            _ => true,
+        }
+    }
+
+    /// Vrai si l'état est copié entre plusieurs machines.
+    pub fn en_cluster(&self) -> bool {
+        (self.moteur()).is_ok_and(|m| m.place.forme != Forme::Seule)
+    }
+
+    /// Dernière entrée du journal d'audit de cette machine que l'état connaît.
+    pub fn tete_audit(&self) -> Option<(u64, [u8; 32])> {
+        let id = self.moteur().ok()?.place.id;
+        let etat = self.read();
+        let ici = (self.en_cluster()).then(|| lire_tete(&etat, id)).flatten();
+        // Celle d'avant le cluster appartient à la machine qui l'a créé.
+        ici.or_else(|| etat.audit_head().filter(|_| self.sert_dans(&etat)))
+    }
+
+    /// Inscrit la dernière entrée du journal d'audit de cette machine. Un
+    /// témoin ne donne pas d'ordre : le maître l'inscrit pour lui.
+    pub async fn inscrire_audit(&self, seq: u64, hash: [u8; 32]) -> Result<(), StateError> {
+        let tete = Command::AuditHead { seq, hash };
+        if !self.en_cluster() {
+            return self.write(tete).await.map(drop);
+        }
+        let v = self.vue()?;
+        if !self.temoin()? {
+            return self.write(ecrire_tete(v.id, seq, hash)).await.map(drop);
+        }
+        let chef = v.chef.ok_or(StateError::SansMajorite)?;
+        if chef == v.id {
+            return Err(StateError::Temoin);
+        }
+        let a = Appel::Ecrire(tete);
+        let r = self.reseau.appeler(chef, &a, self.opts.election / 3).await;
+        r.map(drop).map_err(raft_err)
+    }
+
+    /// Vrai si cette machine n'a ni clé maître ni ordre à donner.
+    pub fn est_temoin(&self) -> bool {
+        self.temoin().unwrap_or(false)
+    }
+
     fn temoin(&self) -> Result<bool, StateError> {
         Ok(self.moteur()?.place.forme == Forme::Cluster { temoin: true })
     }
@@ -837,6 +913,14 @@ impl StateNode {
     /// Écrit, si cette machine est le maître, l'ordre signé d'une autre.
     async fn ecrire_pour(&self, m: &Moteur, de: &Machine, c: Command) -> Result<Reponse, String> {
         match &c {
+            Command::AuditHead { seq, hash } => {
+                let connue = lire_tete(&self.read(), de.id);
+                if connue.is_some_and(|(s, h)| s > *seq || s == *seq && h != *hash) {
+                    return Err("journal d'audit plus court ou autre qu'avant".into());
+                }
+                let r = self.write(ecrire_tete(de.id, *seq, *hash)).await;
+                return r.map(|r| Reponse::Ecrite(0, r)).map_err(|e| e.to_string());
+            }
             Command::Signee { par, .. } if *par == de.id && de.role == Role::Confiance => {}
             _ => return Err("ordre qui ne vient pas de son auteur".into()),
         }

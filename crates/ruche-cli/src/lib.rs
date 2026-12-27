@@ -624,6 +624,24 @@ pub enum NodeAction {
         #[arg(add = Noms::new(complete::nodes))]
         nom: String,
     },
+    /// Choisit le maître, puis qui prend la suite s'il est perdu.
+    ///
+    /// Le changement est immédiat. Un témoin ne peut pas être le premier.
+    Ordre {
+        /// Toutes les machines, maître d'abord.
+        #[arg(required = true, add = Noms::new(complete::nodes))]
+        noms: Vec<String>,
+    },
+    /// Change ce qu'une machine a le droit de faire.
+    Role {
+        /// Machine.
+        #[arg(add = Noms::new(complete::nodes))]
+        nom: String,
+        /// `confiance` : ouvre les secrets et donne des ordres ; `temoin` :
+        /// vote et garde une copie chiffrée, rien d'autre.
+        #[arg(value_parser = ["confiance", "temoin"])]
+        role: String,
+    },
     /// Fait passer les liens entre machines par un port réservé.
     ///
     /// Le 443, partagé avec les sites, reste en secours.
@@ -656,6 +674,14 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(NodeAction::Evict { nom }),
             ..
         } => noeud::evict(&api, nom).await,
+        Commande::Node {
+            action: Some(NodeAction::Ordre { noms }),
+            ..
+        } => noeud::order(&api, noms).await,
+        Commande::Node {
+            action: Some(NodeAction::Role { nom, role }),
+            ..
+        } => noeud::role(&api, nom, role == "temoin").await,
         Commande::Node {
             action: Some(NodeAction::Port { nom, port }),
             ..
