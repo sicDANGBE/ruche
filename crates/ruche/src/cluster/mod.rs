@@ -118,10 +118,7 @@ fn valeurs(retenus: &BTreeMap<String, Retenu>) -> BTreeMap<String, String> {
 struct Marche {
     lien: Arc<Lien>,
     cle: ClePublique,
-    tx: mpsc::Sender<(
-        tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-        SocketAddr,
-    )>,
+    tx: mpsc::Sender<ruche_lien::Arrivee>,
 }
 
 /// Cette machine dans le cluster ; ne fait rien tant qu'elle est seule.
@@ -317,7 +314,7 @@ impl Cluster {
             rx,
             Arc::new(Portier(self.moi.clone())),
             VERSION,
-        );
+        )?;
         self.state
             .signer_avec(Arc::new(Identite::ouvrir(&self.data)?));
         self.state
@@ -325,19 +322,11 @@ impl Cluster {
         tokio::spawn(diffuser(self.moi.clone(), lien.presences()));
         let m = Marche { lien, cle, tx };
         *marche = Some(m.clone());
-        drop(marche);
-        self.publier()?;
+        self.entree.send_replace(Some(EntreeNoeuds {
+            alpn: vec![tls::ALPN.to_vec()],
+            tx: m.tx.clone(),
+        }));
         Ok(m)
-    }
-
-    /// Ouvre l'entrée aux machines du registre, et à elles seules.
-    fn publier(&self) -> Result<(), LienError> {
-        if let Some(m) = verrou(&self.marche).clone() {
-            let tls = tls::serveur(&Identite::ouvrir(&self.data)?, self.registre.clone())?;
-            self.entree
-                .send_replace(Some(EntreeNoeuds { tls, tx: m.tx }));
-        }
-        Ok(())
     }
 
     /// Vrai si cette machine tient une copie de l'état du cluster.

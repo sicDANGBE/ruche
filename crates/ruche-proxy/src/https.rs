@@ -25,7 +25,7 @@ use tokio_rustls::server::TlsStream;
 use crate::EntreeNoeuds;
 use crate::accueil::{Attentes, EnCours, accepter, arret};
 use crate::certs::{ACME_TLS_ALPN, CertSource, https_config};
-use crate::io::Accepted;
+use crate::io::{Accepted, Ecoutee};
 use crate::patience;
 use crate::ratelimit::RateLimiter;
 use crate::table::RouteTable;
@@ -233,16 +233,11 @@ pub async fn serve_https(
             let _vivante = vivante;
             let _ = tcp.set_nodelay(true);
             let raw = Accepted::<()>::fd_of(&tcp);
-            let accueil = accueillir(tcp, sites, noeuds);
-            let Ok(Ok((tls, machine))) = tokio::time::timeout(HANDSHAKE_TIMEOUT, accueil).await
-            else {
+            let accueil = accueillir(tcp, sites, noeuds, visiteur);
+            let Ok(Ok(Some(tls))) = tokio::time::timeout(HANDSHAKE_TIMEOUT, accueil).await else {
                 return;
             };
             drop(place);
-            if let Some(m) = machine {
-                let _ = m.tx.try_send((tls, visiteur));
-                return;
-            }
             // Le défi ACME s'arrête à la poignée de main.
             if tls.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN) {
                 return;
@@ -255,23 +250,32 @@ pub async fn serve_https(
     Ok(())
 }
 
-/// Poignée de main. L'annonce du client dit si c'est une machine du cluster,
-/// à qui un certificat est demandé, ou un visiteur, à qui rien ne l'est.
+/// Poignée de main d'un visiteur. L'annonce du client dit si c'est une machine du
+/// cluster : `ruche`, qui a la clé de cette machine, la reçoit telle quelle.
 async fn accueillir(
     tcp: TcpStream,
     sites: Arc<ServerConfig>,
     noeuds: Option<EntreeNoeuds>,
-) -> std::io::Result<(TlsStream<TcpStream>, Option<EntreeNoeuds>)> {
-    let annonce = LazyConfigAcceptor::new(Acceptor::default(), tcp).await?;
+    visiteur: SocketAddr,
+) -> std::io::Result<Option<TlsStream<Ecoutee>>> {
+    let ecoutee = Ecoutee {
+        tcp,
+        lu: noeuds.is_some().then(Vec::new),
+    };
+    let mut annonce = LazyConfigAcceptor::new(Acceptor::default(), ecoutee).await?;
+    let lu = annonce.io.lu.take().unwrap_or_default();
     let machine = noeuds.filter(|n| {
-        let connu = |p: &[u8]| n.tls.alpn_protocols.iter().any(|a| a == p);
+        let connu = |p: &[u8]| n.alpn.iter().any(|a| a == p);
         annonce
             .client_hello()
             .alpn()
             .is_some_and(|mut protos| protos.any(connu))
     });
-    let cfg = machine.as_ref().map_or(sites, |n| n.tls.clone());
-    Ok((annonce.into_stream(cfg).await?, machine))
+    if let Some(m) = machine {
+        let _ = m.tx.try_send((annonce.io.tcp.into_std()?, lu, visiteur));
+        return Ok(None);
+    }
+    Ok(Some(annonce.into_stream(sites).await?))
 }
 
 /// Écoute HTTP en clair (port 80) : redirection ou clair selon la porte.

@@ -26,9 +26,8 @@ use std::sync::Arc;
 
 use pingora_core::server::ShutdownWatch;
 use ruche_reprise::Reserve;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
-use tokio_rustls::server::TlsStream;
 
 use crate::certs::CertSource;
 
@@ -43,13 +42,17 @@ pub struct IngressConfig {
     pub tls_bind: IpAddr,
 }
 
+/// Connexion d'une autre machine, non déchiffrée : la socket, ce qui en a déjà été
+/// lu, et d'où elle vient.
+pub type Arrivee = (std::net::TcpStream, Vec<u8>, SocketAddr);
+
 /// Où vont les connexions des autres machines du cluster arrivées sur le 443.
 #[derive(Debug, Clone)]
 pub struct EntreeNoeuds {
-    /// Configuration TLS des machines ; son ALPN les distingue des visiteurs.
-    pub tls: Arc<rustls::ServerConfig>,
-    /// Connexions admises, avec leur adresse. File pleine : refusées.
-    pub tx: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
+    /// Protocoles (ALPN) qui les distinguent des visiteurs.
+    pub alpn: Vec<Vec<u8>>,
+    /// File pleine : refusées.
+    pub tx: mpsc::Sender<Arrivee>,
 }
 
 /// Pour une machine seule : aucune autre n'est attendue.

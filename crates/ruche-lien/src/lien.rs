@@ -5,19 +5,19 @@
 //! appelle, et rappelle quand on lui demande un flux.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
-use tokio_rustls::TlsStream;
+use tokio_rustls::TlsAcceptor;
 
 use crate::appel::{Flux, Service, TlsMachine, joindre, prioriser};
+use crate::fil::Fil;
 use crate::trame::{self, Accueil, Genre, MAX_CORPS, MAX_OUVERTURE, Ouverture, PROTOCOLE, Trame};
 use crate::{Annuaire, ClePublique, Identite, LienError, Machine, tls};
 
@@ -40,6 +40,10 @@ const APPELS: usize = 256;
 const OCTETS: u32 = 4 * MAX_CORPS as u32;
 /// Rappels en cours vers une même machine.
 const RAPPELS: usize = 32;
+/// Poignées de main en cours : pour une même adresse, puis en tout. Un inconnu
+/// peut se dire machine, mais pas prendre la place des vraies.
+const POIGNEES_PAR_ADRESSE: usize = 32;
+const POIGNEES: usize = 1024;
 /// Flux ouverts en même temps par une même machine ; les suivants sont coupés.
 const FLUX: usize = 1024;
 
@@ -47,6 +51,10 @@ const FLUX: usize = 1024;
 fn delai_rappel(echecs: u32) -> Duration {
     Duration::from_secs(1u64.checked_shl(echecs).map_or(60, |s| s.min(60)))
 }
+
+/// Connexion d'une autre machine arrivée par le 443 : la socket, ce qui en a déjà
+/// été lu, et d'où elle vient. La poignée de main TLS reste à faire.
+pub type Arrivee = (TcpStream, Vec<u8>, SocketAddr);
 
 /// Ce qu'on sait d'une autre machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -180,6 +188,9 @@ struct Interieur {
     version: String,
     actives: Mutex<BTreeMap<u64, Arc<Connexion>>>,
     admises: Mutex<HashMap<ClePublique, Admise>>,
+    /// Pour les connexions reçues.
+    tls: Arc<rustls::ServerConfig>,
+    poignees: Mutex<HashMap<IpAddr, usize>>,
     /// Machines retirées à qui on parle une dernière fois.
     adieux: Mutex<HashSet<ClePublique>>,
     rappels: Mutex<HashMap<[u8; 32], Rendezvous>>,
@@ -215,21 +226,24 @@ impl Lien {
         }
     }
 
-    /// Démarre le lien. `entrees` : connexions de machines reçues sur le 443.
+    /// Démarre le lien. `entrees` : connexions de machines reçues sur le 443, et
+    /// ce qui en a déjà été lu.
     pub fn demarrer(
         moi: Identite,
         annuaire: Arc<dyn Annuaire>,
-        mut entrees: mpsc::Receiver<(tokio_rustls::server::TlsStream<TcpStream>, SocketAddr)>,
+        mut entrees: mpsc::Receiver<Arrivee>,
         service: Arc<dyn Service>,
         version: &str,
-    ) -> Arc<Lien> {
+    ) -> Result<Arc<Lien>, LienError> {
         let i = Arc::new(Interieur {
-            moi,
-            annuaire,
             service,
             version: version.to_string(),
             actives: Mutex::default(),
             admises: Mutex::default(),
+            tls: tls::serveur(&moi, annuaire.clone())?,
+            poignees: Mutex::default(),
+            moi,
+            annuaire,
             adieux: Mutex::default(),
             rappels: Mutex::default(),
             presences: watch::Sender::default(),
@@ -240,15 +254,13 @@ impl Lien {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    Some((s, _)) = entrees.recv() => {
-                        tokio::spawn(r.clone().recevoir(s.into()));
-                    }
+                    Some(a) = entrees.recv() => r.saluer(a),
                     _ = arret.wait_for(|a| *a) => return,
                 }
             }
         });
         tokio::spawn(i.clone().veiller());
-        Arc::new(Lien(i))
+        Ok(Arc::new(Lien(i)))
     }
 
     /// À appeler quand le registre a changé : les machines retirées sont
@@ -491,6 +503,41 @@ impl Interieur {
         }
     }
 
+    /// Poignée de main d'une connexion reçue, si elle a sa place.
+    fn saluer(self: &Arc<Self>, (tcp, lu, adresse): Arrivee) {
+        let ip = adresse.ip();
+        {
+            let mut p = verrou(&self.poignees);
+            let ici = p.get(&ip).copied().unwrap_or(0);
+            if ici >= POIGNEES_PAR_ADRESSE || p.values().sum::<usize>() >= POIGNEES {
+                return;
+            }
+            p.insert(ip, ici + 1);
+        }
+        let i = self.clone();
+        tokio::spawn(async move {
+            let poignee = async {
+                let fil = Fil::nouveau(tcp, lu).ok()?;
+                TlsAcceptor::from(i.tls.clone()).accept(fil).await.ok()
+            };
+            let s = timeout(ACCUEIL, poignee).await;
+            i.rendre_place(ip);
+            if let Ok(Some(s)) = s {
+                i.recevoir(s.into()).await;
+            }
+        });
+    }
+
+    fn rendre_place(&self, ip: IpAddr) {
+        let mut p = verrou(&self.poignees);
+        if let Some(n) = p.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                p.remove(&ip);
+            }
+        }
+    }
+
     /// Première demande d'une connexion reçue.
     async fn recevoir(self: Arc<Self>, mut s: TlsMachine) {
         let Some(cle) = tls::cle_du_pair(s.get_ref().1.peer_certificates()) else {
@@ -619,7 +666,7 @@ impl Interieur {
         id: u64,
         c: Arc<Connexion>,
         mut file: mpsc::Receiver<Trame>,
-        s: TlsStream<TcpStream>,
+        s: TlsMachine,
     ) {
         let (mut r, mut w) = tokio::io::split(s);
         let ecrire = async {

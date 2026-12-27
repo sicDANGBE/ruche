@@ -639,7 +639,7 @@ async fn pirater(
     let r: Registre = serde_json::from_slice(&r).unwrap();
     let id = Identite::ouvrir(&b.data).unwrap();
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let l = Lien::demarrer(id, Arc::new(r.clone()), rx, service, "0.2.0");
+    let l = Lien::demarrer(id, Arc::new(r.clone()), rx, service, "0.2.0").unwrap();
     (l, r, tx)
 }
 
@@ -724,7 +724,8 @@ async fn stolen_cards_open_nothing() {
             );
         }
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        liens.push((Lien::demarrer(voleur, r, rx, Arc::new(Muet), "0.2.0"), tx));
+        let l = Lien::demarrer(voleur, r, rx, Arc::new(Muet), "0.2.0").unwrap();
+        liens.push((l, tx));
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     for (l, _) in &liens {

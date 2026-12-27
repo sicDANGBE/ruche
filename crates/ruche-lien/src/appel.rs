@@ -4,7 +4,6 @@ use std::fmt;
 use std::future::Future;
 use std::io::{Error, ErrorKind};
 use std::net::IpAddr;
-use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -15,12 +14,13 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::{TlsConnector, TlsStream};
 
+use crate::fil::Fil;
 use crate::{ClePublique, Identite, LienError, Machine, tls};
 
 /// Réponse à venir.
 pub type Attente<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Connexion chiffrée avec une autre machine.
-pub type TlsMachine = TlsStream<TcpStream>;
+pub type TlsMachine = TlsStream<Fil>;
 
 /// Une adresse locale répond vite ou pas du tout.
 const DELAI_LOCAL: Duration = Duration::from_secs(3);
@@ -130,11 +130,12 @@ pub(crate) async fn joindre(
         let essai = async {
             let tcp = TcpStream::connect(adresse.as_str()).await?;
             let _ = tcp.set_nodelay(true);
+            let fil = Fil::nouveau(tcp.into_std()?, Vec::new())?;
             if prioritaire {
-                prioriser(&tcp);
+                prioriser(&fil);
             }
             TlsConnector::from(cfg.clone())
-                .connect(tls::nom(), tcp)
+                .connect(tls::nom(), fil)
                 .await
         };
         let delai = if locale(adresse) {
@@ -152,8 +153,8 @@ pub(crate) async fn joindre(
 }
 
 /// Le contrôle passe avant les copies de données dans la file de la machine.
-pub(crate) fn prioriser(tcp: &TcpStream) {
-    let _ = setsockopt(&tcp.as_fd(), Priority, &6);
+pub(crate) fn prioriser(fil: &Fil) {
+    let _ = setsockopt(fil, Priority, &6);
 }
 
 #[cfg(test)]
