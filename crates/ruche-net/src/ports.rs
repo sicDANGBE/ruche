@@ -73,6 +73,17 @@ impl PortRange {
         self.assigned.get(&porte.to_string()).copied()
     }
 
+    /// Donne ce port à cette porte ; faux, sans rien changer, s'il est à une
+    /// autre.
+    pub fn fixer(&mut self, porte: &ObjectKey, port: u16) -> bool {
+        let cle = porte.to_string();
+        let libre = self.assigned.iter().all(|(k, p)| *p != port || *k == cle);
+        if libre {
+            self.assigned.insert(cle, port);
+        }
+        libre
+    }
+
     /// Libère le port d'une porte supprimée.
     pub fn release(&mut self, porte: &ObjectKey) {
         self.assigned.remove(&porte.to_string());

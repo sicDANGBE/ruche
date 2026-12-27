@@ -299,7 +299,9 @@ async fn forgotten_values_leave_the_file() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_frozen_state_takes_no_change() {
     let d = tempfile::tempdir().unwrap();
-    let n = StateNode::open(d.path(), 1, Options::default()).await.unwrap();
+    let n = StateNode::open(d.path(), 1, Options::default())
+        .await
+        .unwrap();
     let c = || Command::PutBlob {
         key: "a".into(),
         value: vec![1],

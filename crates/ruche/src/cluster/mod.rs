@@ -5,6 +5,7 @@ mod carte;
 mod etats;
 mod exploiter;
 mod pairs;
+mod rattacher;
 mod remise;
 mod veille;
 mod versions;
