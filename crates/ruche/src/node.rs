@@ -1,13 +1,13 @@
 //! Sous-systèmes du nœud : pare-feu, pilote de conteneurs, réconciliateur,
 //! DNS des projets, proxy d'entrée et de sortie, certificats.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ruche_config::{Kind, Object, ServiceSpec};
-use ruche_core::NamespacePath;
+use ruche_core::{Name, NamespacePath};
 use ruche_dns::{DnsServer, Zone};
 use ruche_journal::Level;
 use ruche_net::PortRange;
@@ -228,6 +228,15 @@ fn services(state: &StateNode) -> Vec<ServiceSpec> {
         .collect()
 }
 
+/// Ceux que quelqu'un a arrêtés.
+fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath, Name)> {
+    let state = state.read();
+    let all = specs.iter();
+    all.filter(|s| state.stopped(&s.namespace, &s.name).is_some())
+        .map(|s| (s.namespace.clone(), s.name.clone()))
+        .collect()
+}
+
 /// Démarre les sous-systèmes du nœud.
 pub async fn start(
     o: &ServerOptions,
@@ -291,6 +300,7 @@ pub async fn start(
             for (ns, name) in shared.take_restarts() {
                 rec.restart(&ns, &name);
             }
+            rec.set_stopped(&stopped(&state, &specs));
             rec.tick(&specs, start.elapsed()).await;
             let now = driver.bridges().await;
             if now != bridges {

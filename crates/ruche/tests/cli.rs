@@ -818,3 +818,28 @@ fn a_failed_start_is_in_the_journal() {
         "{text}"
     );
 }
+
+#[test]
+fn stop_then_start_a_service() {
+    let s = with_services(&[("a/x", "web"), ("a/x", "api")]);
+    let run = |args: &[&str]| outputs(ruche(&s.socket).args(args)).0;
+    let api = |args: &[&str]| run(&[args, &["api", "-n", "a/x"]].concat());
+    let out = api(&["stop"]);
+    assert!(out.contains("arrêt de service/a/x/api demandé"), "{out}");
+    assert!(out.contains("ruche start api -n a/x"), "{out}");
+    assert!(api(&["stop"]).contains("déjà arrêté"));
+    let line = |out: &str, name: &str| {
+        let l = out.lines().find(|l| l.starts_with(name));
+        l.unwrap_or_else(|| panic!("{out}")).to_owned()
+    };
+    let out = run(&["status"]);
+    assert!(line(&out, "a/x/api").contains("arrêté"), "{out}");
+    assert!(out.contains("↳ arrêté par alice"), "{out}");
+    assert!(line(&out, "a/x/web").contains("en attente"), "{out}");
+    // Son instance est encore là : l'arrêt n'est pas fini.
+    run(&["stop", "web", "-n", "a/x"]);
+    let out = run(&["status"]);
+    assert!(line(&out, "a/x/web").contains("arrêt en cours"), "{out}");
+    assert!(api(&["start"]).contains("service/a/x/api relancé"));
+    assert!(api(&["start"]).contains("n'était pas arrêté"));
+}

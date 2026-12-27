@@ -205,3 +205,59 @@ async fn daemon_journal_is_for_the_platform_admin() {
     let trail = std::fs::read_to_string(&env.audit).unwrap();
     assert!(trail.contains("\"journal\""), "refus non inscrit");
 }
+
+/// Arrêt et relance : droits, audit, et ce que deviennent `apply` et `restart`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_lasts_until_start() {
+    let (env, c) = with_web().await;
+    let post = async |c: &ApiClient, action: &str, name: &str| {
+        let path = format!("/v1/{action}/a/x/{name}");
+        let (s, b) = c.request("POST", &path, None, &[]).await.unwrap();
+        (s, serde_json::from_slice::<Value>(&b).unwrap())
+    };
+    let stopped = async || {
+        let v: Value = serde_json::from_str(&get(&c, "/v1/status").await.1).unwrap();
+        v["services"][0]["arrete"].clone()
+    };
+    let stranger = ApiClient::new(&env.as_identity(member("b/y")).await);
+    for action in ["stop", "start"] {
+        assert_eq!(post(&stranger, action, "web").await.0, 403);
+        assert_eq!(post(&c, action, "absent").await.0, 404);
+    }
+    assert_eq!(stopped().await, Value::Null);
+
+    let (s, b) = post(&c, "stop", "web").await;
+    assert_eq!((s, &b["change"]), (200, &Value::Bool(true)), "{b}");
+    let by = stopped().await;
+    assert!(by.is_string(), "{by}");
+    let (s, b) = post(&c, "stop", "web").await;
+    assert_eq!((s, &b["change"]), (200, &Value::Bool(false)), "{b}");
+
+    // Une nouvelle déclaration est gardée, sans relancer, et le dit.
+    let (s, b) = apply(&c, "web.toml", &service_toml("a/x", "web")).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["avertissements"][0]["code"], "W0243", "{b}");
+    assert_eq!(stopped().await, by);
+    let (s, b) = post(&c, "restart", "web").await;
+    assert_eq!((s, &b["code"]), (409, &Value::from("R1310")), "{b}");
+    assert!(
+        b["aide"]
+            .as_str()
+            .unwrap()
+            .contains("ruche start web -n a/x")
+    );
+    assert!(env.operator.restarted.lock().unwrap().is_empty());
+
+    assert_eq!(post(&c, "start", "web").await.1["change"], true);
+    assert_eq!(stopped().await, Value::Null);
+    assert_eq!(post(&c, "start", "web").await.1["change"], false);
+    assert_eq!(post(&c, "restart", "web").await.0, 200);
+    let audit = std::fs::read_to_string(&env.audit).unwrap();
+    for action in ["stop", "start"] {
+        let line = |o| {
+            format!("\"action\":\"{action}\",\"target\":\"service/a/x/web\",\"outcome\":\"{o}\"")
+        };
+        assert!(audit.contains(&line("ok")), "{audit}");
+        assert!(audit.contains(&line("refus")), "{audit}");
+    }
+}
