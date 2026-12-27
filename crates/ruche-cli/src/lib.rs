@@ -4,6 +4,7 @@
 mod aide;
 mod complete;
 mod debug;
+mod explain;
 mod image;
 mod install;
 mod journal;
@@ -348,6 +349,32 @@ zsh, ils sont demandés avec sudo, s'il n'a pas de mot de passe à redemander.")
         #[arg(long)]
         installer: bool,
     },
+    /// Liste les types d'objets et explique chaque champ de leurs fichiers.
+    ///
+    /// L'aide est dans ce programme : elle décrit la version installée, sans
+    /// Internet et sans le démon. Un nom d'objet de Kubernetes mène à son
+    /// équivalent.
+    #[command(aliases = ["api-resources", "resources"], after_help = "Exemples :
+  ruche explain                          les types d'objets
+  ruche explain service                  un type et ses champs
+  ruche explain service --tout           avec le détail de chaque section
+  ruche explain service.probe            une section
+  ruche explain service.probe.interval   un champ
+  ruche explain porte --exemple > porte.toml
+  ruche explain pod                      l'équivalent d'un mot de Kubernetes
+
+Pour lister les objets qui existent : `ruche get service`.")]
+    Explain {
+        /// Type d'objet, ou champ précédé de son type.
+        #[arg(value_name = "TYPE[.CHAMP]", add = Noms::new(complete::explained))]
+        sujet: Option<String>,
+        /// Déplie toutes les sections (ou `--recursive`).
+        #[arg(long, alias = "recursive", requires = "sujet")]
+        tout: bool,
+        /// Écrit seulement un exemple, à mettre dans un fichier.
+        #[arg(long, requires = "sujet", conflicts_with = "tout")]
+        exemple: bool,
+    },
     /// Affiche l'aide d'une commande.
     Help {
         /// Commande, par exemple `logs` ou `audit list`.
@@ -689,6 +716,11 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             file,
         } => load::run(&api, service, namespace, file.as_deref()).await,
         Commande::Completion { shell, installer } => complete::script(*shell, *installer),
+        Commande::Explain {
+            sujet,
+            tout,
+            exemple,
+        } => explain::run(sujet.as_deref(), *tout, *exemple),
         Commande::Help { commande } => aide::print(commande),
         Commande::Apply { file, dry_run } => apply(&api, file, *dry_run).await,
         Commande::Get {

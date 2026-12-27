@@ -12,6 +12,7 @@ use toml_edit::{Item, TableLike};
 use crate::diag::{Diagnostic, SourceMap};
 use crate::objects::*;
 use crate::parse::{RawDocument, parse_document};
+use crate::schema::{self, Field};
 
 /// Un objet validé et ses avertissements.
 #[derive(Debug, Clone)]
@@ -27,6 +28,7 @@ pub fn load(path: &Path, source: &str) -> Result<Loaded, Vec<Diagnostic>> {
     let raw = parse_document(path, source)?;
     let mut cx = Cx {
         map: raw.source(),
+        kind: raw.kind(),
         errors: Vec::new(),
         warnings: Vec::new(),
     };
@@ -42,9 +44,13 @@ pub fn load(path: &Path, source: &str) -> Result<Loaded, Vec<Diagnostic>> {
 
 struct Cx<'a> {
     map: &'a SourceMap,
+    kind: &'a str,
     errors: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
 }
+
+/// Nom de la table principale dans les messages.
+const ROOT: &str = "la racine";
 
 /// Une table en cours de lecture : on note les clés lues pour signaler les autres.
 struct Sec<'t> {
@@ -52,8 +58,6 @@ struct Sec<'t> {
     label: String,
     span: Range<usize>,
 }
-
-const ROOT_COMMON: &[&str] = &["api", "kind", "name", "namespace"];
 
 impl Cx<'_> {
     fn err(
@@ -67,7 +71,19 @@ impl Cx<'_> {
         self.errors.last_mut().expect("poussé juste avant")
     }
 
-    fn unknown_keys(&mut self, sec: &Sec<'_>, allowed: &[&str]) {
+    /// Signale les champs que [`schema`] ne décrit pas.
+    fn unknown_keys(&mut self, sec: &Sec<'_>, fields: &[Field]) {
+        let names = fields.iter().map(|f| f.name).collect();
+        self.keys_outside(sec, names);
+    }
+
+    /// De même à la racine, avec les champs communs à tous les objets.
+    fn unknown_root(&mut self, root: &Sec<'_>, fields: &[Field]) {
+        let names = schema::COMMON.iter().chain(fields).map(|f| f.name);
+        self.keys_outside(root, names.collect());
+    }
+
+    fn keys_outside(&mut self, sec: &Sec<'_>, allowed: Vec<&str>) {
         for (k, item) in sec.t.iter() {
             if allowed.contains(&k) {
                 continue;
@@ -82,11 +98,25 @@ impl Cx<'_> {
                 Diagnostic::error("R0104", format!("champ inconnu `{k}` dans {}", sec.label))
                     .at(self.map, span)
                     .label("champ inconnu");
-            d = match closest(k, allowed) {
+            d = match closest(k, &allowed) {
                 Some(s) => d.help(format!("vouliez-vous dire `{s}` ?")),
-                None => d.help(format!("champs permis : {}", allowed.join(", "))),
+                None => d.help(format!(
+                    "champs permis : {} ; `ruche explain {}` les détaille",
+                    allowed.join(", "),
+                    self.path(sec),
+                )),
             };
             self.errors.push(d);
+        }
+    }
+
+    /// Chemin de cette table pour `ruche explain`.
+    fn path(&self, sec: &Sec<'_>) -> String {
+        // `la racine`, `[probe]`, `[volumes.data]`, `[env] NOM` ou `tmpfs`.
+        match sec.label.strip_prefix('[').and_then(|l| l.split_once(']')) {
+            Some((name, _)) => format!("{}.{name}", self.kind),
+            None if sec.label == ROOT => self.kind.to_owned(),
+            None => format!("{}.{}", self.kind, sec.label),
         }
     }
 
@@ -393,7 +423,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     }
 }
 
-fn closest<'a>(word: &str, candidates: &[&'a str]) -> Option<&'a str> {
+pub(crate) fn closest<'a>(word: &str, candidates: &[&'a str]) -> Option<&'a str> {
     candidates
         .iter()
         .map(|c| (levenshtein(word, c), *c))
@@ -420,7 +450,7 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
     let root_table = raw.doc().as_table();
     let root = Sec {
         t: root_table,
-        label: "la racine".to_owned(),
+        label: ROOT.to_owned(),
         span: 0..0,
     };
     let Some(kind) = Kind::parse(raw.kind()) else {
@@ -449,20 +479,13 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
     }
 }
 
-fn allowed(extra: &[&'static str]) -> Vec<&'static str> {
-    ROOT_COMMON.iter().chain(extra).copied().collect()
-}
-
 fn namespace_obj(
     cx: &mut Cx<'_>,
     root: &Sec<'_>,
     name: Name,
     parent: NamespacePath,
 ) -> Option<Object> {
-    cx.unknown_keys(
-        root,
-        &allowed(&["registres", "domaines", "ports_tcp", "trace", "images"]),
-    );
+    cx.unknown_root(root, schema::NAMESPACE);
     let path_str = if parent.is_platform() {
         name.to_string()
     } else {
@@ -503,7 +526,7 @@ fn namespace_obj(
 }
 
 fn image_level(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Level> {
-    cx.unknown_keys(s, &["niveau"]);
+    cx.unknown_keys(s, schema::NAMESPACE_IMAGES);
     let v = cx.req_str(s, "niveau", "niveau = \"durci\"")?;
     let msg = match v.as_str() {
         "compat" => return Some(Level::Compat),
@@ -551,10 +574,7 @@ fn image_exceptions(cx: &mut Cx<'_>, s: &Sec<'_>) -> Vec<String> {
 }
 
 fn trace_copy(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<TraceCopy> {
-    cx.unknown_keys(
-        s,
-        &["url", "region", "identifiant", "secret", "retention_jours"],
-    );
+    cx.unknown_keys(s, schema::NAMESPACE_TRACE);
     let url = cx.req_str(
         s,
         "url",
@@ -623,24 +643,7 @@ fn service_obj(
     namespace: Option<NamespacePath>,
 ) -> Option<Object> {
     let r = root.t;
-    cx.unknown_keys(
-        root,
-        &allowed(&[
-            "image",
-            "resources",
-            "probe",
-            "env",
-            "volumes",
-            "tmpfs",
-            "ports",
-            "export",
-            "secrets",
-            "trace",
-            "command",
-            "args",
-            "load",
-        ]),
-    );
+    cx.unknown_root(root, schema::SERVICE);
     let ports = cx.port_list(root, "ports").unwrap_or_default();
     let export = cx.opt_bool(root, "export").unwrap_or(false);
     let trace = match cx.opt_str(root, "trace").as_deref() {
@@ -661,7 +664,7 @@ fn service_obj(
     let command = cx.program(root, "command");
     let args = cx.words(root, "args");
     let load = cx.section(r, "load").and_then(|s| {
-        cx.unknown_keys(&s, &["command"]);
+        cx.unknown_keys(&s, schema::SERVICE_LOAD);
         if !s.t.contains_key("command") {
             cx.missing(&s, "command", "command = [\"psql\", \"-U\", \"postgres\"]");
         }
@@ -671,7 +674,7 @@ fn service_obj(
     let mut exceptions = Vec::new();
     let image = match cx.section(r, "image") {
         Some(s) => {
-            cx.unknown_keys(&s, &["ref", "exceptions"]);
+            cx.unknown_keys(&s, schema::SERVICE_IMAGE);
             exceptions = image_exceptions(cx, &s);
             cx.parsed::<ImageRef>(
                 &s,
@@ -689,7 +692,7 @@ fn service_obj(
 
     let resources = match cx.section(r, "resources") {
         Some(s) => {
-            cx.unknown_keys(&s, &["cpu", "memory"]);
+            cx.unknown_keys(&s, schema::SERVICE_RESOURCES);
             let cpu = cx.parsed(&s, "cpu", "cpu = \"500m\"", true);
             let memory = cx.parsed(&s, "memory", "memory = \"256Mi\"", true);
             cpu.zip(memory)
@@ -736,7 +739,7 @@ fn service_obj(
                     label: format!("[env] {k}"),
                     span: span.clone(),
                 };
-                cx.unknown_keys(&sub, &["secret"]);
+                cx.unknown_keys(&sub, schema::SERVICE_ENV_SECRET);
                 if let Some(n) = cx.parsed::<Name>(&sub, "secret", "{ secret = \"nom\" }", true) {
                     cx.warnings.push(
                         Diagnostic::warning(
@@ -782,7 +785,7 @@ fn service_obj(
                 label: format!("[volumes.{k}]"),
                 span: span.clone(),
             };
-            cx.unknown_keys(&sub, &["path", "size"]);
+            cx.unknown_keys(&sub, schema::SERVICE_VOLUME);
             let vname: Option<Name> = match k.parse() {
                 Ok(n) => Some(n),
                 Err(e) => {
@@ -861,7 +864,7 @@ fn tmpfs(
                 label: "tmpfs".into(),
                 span: span.clone(),
             };
-            cx.unknown_keys(&sub, &["path", "size"]);
+            cx.unknown_keys(&sub, schema::SERVICE_TMPFS);
             let path = cx.req_str(&sub, "path", "path = \"/var/cache/nginx\"");
             let size: Option<Memory> = cx.parsed(&sub, "size", "size = \"256Mi\"", false);
             (path, size)
@@ -935,19 +938,7 @@ fn secret_files(cx: &mut Cx<'_>, root: &dyn TableLike) -> BTreeMap<Name, String>
 }
 
 fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
-    cx.unknown_keys(
-        s,
-        &[
-            "http",
-            "tcp",
-            "exec",
-            "port",
-            "interval",
-            "timeout",
-            "failures",
-            "start_period",
-        ],
-    );
+    cx.unknown_keys(s, schema::SERVICE_PROBE);
     let d = ProbeTiming::default();
     let timing = ProbeTiming {
         interval: cx.duration(s, "interval", d.interval),
@@ -992,20 +983,10 @@ fn porte_obj(
     name: Option<Name>,
     namespace: Option<NamespacePath>,
 ) -> Option<Object> {
-    cx.unknown_keys(root, &allowed(&["ecoute", "vers"]));
+    cx.unknown_root(root, schema::PORTE);
     let listen = match cx.section(root.t, "ecoute") {
         Some(s) => {
-            cx.unknown_keys(
-                &s,
-                &[
-                    "type",
-                    "hote",
-                    "chemin",
-                    "http",
-                    "sources",
-                    "certificat_client",
-                ],
-            );
+            cx.unknown_keys(&s, schema::PORTE_ECOUTE);
             let ty = cx.opt_str(&s, "type").unwrap_or_else(|| "https".into());
             let host = if s.t.contains_key("hote") {
                 cx.opt_str(&s, "hote")
@@ -1105,7 +1086,7 @@ fn target(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Target> {
             Some("ajoutez `[vers]` avec `service = \"nom\"` et `port = 8080`".into());
         return None;
     };
-    cx.unknown_keys(&s, &["service", "port"]);
+    cx.unknown_keys(&s, schema::PORTE_VERS);
     let service = cx.parsed(&s, "service", "service = \"web\"", true);
     let port = cx.port(&s, "port", true);
     service
@@ -1119,12 +1100,12 @@ fn envol_obj(
     name: Option<Name>,
     namespace: Option<NamespacePath>,
 ) -> Option<Object> {
-    cx.unknown_keys(root, &allowed(&["vers"]));
+    cx.unknown_root(root, schema::ENVOL);
     let Some(s) = cx.section(root.t, "vers") else {
         cx.err("R0106", "section [vers] manquante", 0..0);
         return None;
     };
-    cx.unknown_keys(&s, &["domaines", "ports"]);
+    cx.unknown_keys(&s, schema::ENVOL_VERS);
     let domains = cx.str_list(&s, "domaines").filter(|d| !d.is_empty());
     if domains.is_none() && !cx.errors.iter().any(|e| e.code == "R0107") {
         cx.err(
@@ -1149,7 +1130,7 @@ fn secret_obj(
     name: Option<Name>,
     namespace: Option<NamespacePath>,
 ) -> Option<Object> {
-    cx.unknown_keys(root, &allowed(&["valeur", "generer", "usage", "remplace"]));
+    cx.unknown_root(root, schema::SECRET);
     let source = match (
         root.t.contains_key("valeur"),
         root.t.contains_key("generer"),
@@ -1220,10 +1201,7 @@ fn policy_obj(
     name: Option<Name>,
     namespace: Option<NamespacePath>,
 ) -> Option<Object> {
-    cx.unknown_keys(
-        root,
-        &allowed(&["tls_min", "hsts", "limite_par_ip", "sources_tcp", "debug"]),
-    );
+    cx.unknown_root(root, schema::POLICY);
     let tls_min = match cx.opt_str(root, "tls_min").as_deref() {
         None | Some("1.2") => TlsVersion::V1_2,
         Some("1.3") => TlsVersion::V1_3,
@@ -1263,7 +1241,7 @@ fn policy_obj(
 }
 
 fn debug_policy(cx: &mut Cx<'_>, s: &Sec<'_>) -> DebugPolicy {
-    cx.unknown_keys(s, &["outils", "outils_trace", "depots"]);
+    cx.unknown_keys(s, schema::POLICY_DEBUG);
     let image = "ghcr.io/moi/debug@sha256:<empreinte>";
     let repositories = cx.str_list(s, "depots").unwrap_or_default();
     let bad = repositories.iter().find(|d| {
@@ -1294,7 +1272,7 @@ fn personne_obj(
     name: Option<Name>,
     namespace: Option<NamespacePath>,
 ) -> Option<Object> {
-    cx.unknown_keys(root, &allowed(&["uid"]));
+    cx.unknown_root(root, schema::PERSONNE);
     if namespace.as_ref().is_some_and(|n| !n.is_platform()) {
         let span = Cx::item_span(root, "namespace");
         cx.err(
@@ -1326,7 +1304,7 @@ fn droit_obj(
     name: Option<Name>,
     namespace: Option<NamespacePath>,
 ) -> Option<Object> {
-    cx.unknown_keys(root, &allowed(&["personne", "droits"]));
+    cx.unknown_root(root, schema::DROIT);
     let person: Option<Name> = cx.parsed(root, "personne", "personne = \"alice\"", true);
     if !root.t.contains_key("droits") {
         cx.missing(root, "droits", "droits = [\"debug\"]");

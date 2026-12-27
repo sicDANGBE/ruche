@@ -180,15 +180,16 @@ async fn daemon_journal_is_for_the_platform_admin() {
         .unwrap()
         .unwrap();
     apply(&c, "n.toml", &service_toml("a/x", "web")).await;
+    // Un autre test peut écrire l'une des deux lignes avant celui-ci.
+    let expected = [
+        "API : POST /v1/apply : 200 (uid:0)",
+        "service/a/x/web enregistré par uid:0",
+    ];
     let mut seen = String::new();
-    while !seen.contains("API : POST /v1/apply : 200 (uid:0)") {
+    while !expected.iter().all(|e| seen.contains(e)) {
         let l = tokio::time::timeout(std::time::Duration::from_secs(10), follow.next_line());
         seen += &l.await.expect("suivi muet").unwrap().unwrap();
     }
-    assert!(
-        seen.contains("service/a/x/web enregistré par uid:0"),
-        "{seen}"
-    );
     assert!(!seen.contains("/v1/journal"), "{seen}");
     let info = texts(&get("/v1/journal").await.1);
     assert!(info.iter().all(|t| !t.starts_with("API")), "{info:?}");
