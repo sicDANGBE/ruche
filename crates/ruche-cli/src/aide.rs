@@ -29,7 +29,7 @@ const GROUPS: [(&str, &[&str]); 6] = [
     ),
     ("Sécurité", &["image", "harden", "audit", "mfa", "rekey"]),
     ("Plusieurs machines", &["node", "join"]),
-    ("Aide", &["help", "completion"]),
+    ("Aide", &["explain", "help", "completion"]),
 ];
 
 const COMMON: &str = "Options communes";

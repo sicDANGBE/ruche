@@ -22,12 +22,12 @@ pub enum Couleur {
 }
 
 /// Attributs ANSI d'un caractère, vides pour du texte ordinaire.
-type Style = &'static str;
+pub(crate) type Style = &'static str;
 
-const BOLD: Style = "1";
-const DIM: Style = "2";
+pub(crate) const BOLD: Style = "1";
+pub(crate) const DIM: Style = "2";
 /// Ce qu'on peut taper.
-const COMMAND: Style = "4;36";
+pub(crate) const COMMAND: Style = "4;36";
 
 fn style(l: Level) -> Style {
     match l {
@@ -51,8 +51,8 @@ fn label(l: Level) -> &'static str {
 
 /// Colonne des messages : heure, niveau, et deux espaces après chacun.
 const COLUMN: usize = 8 + 2 + 6 + 2;
-/// Sous cette largeur, couper les lignes les rendrait plus difficiles à lire.
-const NARROW: usize = COLUMN + 30;
+/// Avec moins de place, couper les lignes les rendrait plus difficiles à lire.
+const NARROW: usize = 30;
 
 /// Comment écrire sur la sortie standard.
 #[derive(Debug, Clone, Copy)]
@@ -101,9 +101,9 @@ impl Screen {
     }
 
     /// Texte coupé entre deux mots, dont la suite reste sous la première ligne.
-    fn wrapped(self, text: &[(char, Style)]) -> String {
+    pub(crate) fn wrapped(self, text: &[(char, Style)], column: usize) -> String {
         let room = match self.width {
-            Some(w) if w >= NARROW => w - COLUMN,
+            Some(w) if w >= column + NARROW => w - column,
             _ => usize::MAX,
         };
         let mut lines = Vec::new();
@@ -120,7 +120,13 @@ impl Screen {
             rest = &rest[cut + 1..];
         }
         lines.push(self.spans(rest));
-        lines.join(&format!("\n{}", " ".repeat(COLUMN)))
+        lines.join(&format!("\n{}", " ".repeat(column)))
+    }
+
+    /// Lignes plus courtes, pour un texte suivi.
+    pub(crate) fn for_prose(self) -> Screen {
+        let width = self.width.map(|w| w.min(100));
+        Screen { width, ..self }
     }
 }
 
@@ -327,7 +333,7 @@ impl Journal {
                 0 => out.push_str(&format!("{at}  {}  ", s.paint(style(level), label(level)))),
                 _ => out.push_str(&" ".repeat(COLUMN)),
             }
-            out.push_str(&s.wrapped(&message(level, &plain(l))));
+            out.push_str(&s.wrapped(&message(level, &plain(l)), COLUMN));
             out.push('\n');
         }
         for l in &b.tail {

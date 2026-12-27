@@ -42,7 +42,9 @@ si un contrôle échoue, et dit quoi corriger. Elle pose au plus deux questions 
 ruche status
 ```
 
-`ruche help` liste les commandes, `ruche help logs` en détaille une. La touche Tab
+`ruche help` liste les commandes, `ruche help logs` en détaille une. `ruche explain`
+liste les types d'objets, `ruche explain service` en donne tous les champs, pour la
+version installée et sans Internet. La touche Tab
 propose les commandes, les options, et les noms de services et de namespaces que
 votre compte peut lire. En bash, il faut le paquet `bash-completion` ; pour zsh et
 fish : `ruche help completion`.
