@@ -842,9 +842,12 @@ fn mount_fs(
     data: Option<&str>,
 ) -> Res<()> {
     if !target.is_dir() {
+        // Le chemin vu de l'image, pas celui de l'hôte.
+        let inside = target.to_string_lossy();
+        let inside = inside.split_once("/rootfs/").map_or(&*inside, |(_, p)| p);
         return Err(format!(
-            "point de montage {} absent de l'image",
-            target.display()
+            "point de montage /{} absent de l'image",
+            inside.trim_start_matches('/')
         ));
     }
     let data = data.map(|d| CString::new(d).expect("options sans octet nul"));

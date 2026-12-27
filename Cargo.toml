@@ -33,6 +33,8 @@ ruche-debug = { path = "crates/ruche-debug" }
 ruche-journal = { path = "crates/ruche-journal" }
 ruche-api = { path = "crates/ruche-api" }
 ruche-cli = { path = "crates/ruche-cli" }
+# Heure locale du journal ; déjà tirée par pingora.
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 # `unstable-dynamic` : propose les noms du démon ; sans garantie de stabilité,
 # donc version épinglée.
