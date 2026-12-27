@@ -446,9 +446,12 @@ impl Keyring {
         nom: &Name,
     ) -> Result<Zeroizing<Vec<u8>>, SecretError> {
         let cle = remise::cle_secret(ns, nom);
-        let etat = self.state.read();
-        let (nonce, chiffre, empreinte) =
-            remise::scelle(&etat, &cle).ok_or(SecretError::Missing)?;
+        // Lâché aussitôt : `keys` relit l'état.
+        let (nonce, chiffre, empreinte) = {
+            let etat = self.state.read();
+            let s = remise::scelle(&etat, &cle).ok_or(SecretError::Missing)?;
+            (s.0.to_vec(), s.1.to_vec(), s.2)
+        };
         let Some((master, nsk)) = self.keys(ns) else {
             let remis = self.remise(&cle.to_string(), &empreinte);
             return remis.ok_or(match self.state.est_temoin() {
@@ -458,7 +461,7 @@ impl Keyring {
         };
         let scelle = Sealed {
             nonce: nonce.try_into().map_err(|_| SecretError::Missing)?,
-            ciphertext: chiffre.to_vec(),
+            ciphertext: chiffre,
         };
         ruche_secrets::open(&master, &nsk, &scelle, &cle).map_err(|_| SecretError::Missing)
     }
@@ -471,6 +474,40 @@ impl Keyring {
     pub(crate) fn a_confier(&self) -> Vec<(String, Zeroizing<Vec<u8>>)> {
         let c = self.confies();
         c.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Un nom que cette machine ne sert plus : personne ne le rangera.
+    pub(crate) fn ne_plus_confier(&self, label: &str) {
+        self.confies().remove(label);
+    }
+
+    /// Vrai si l'état garde déjà cette donnée du proxy.
+    pub(crate) fn deja_scelle(&self, label: &str, clair: &[u8]) -> bool {
+        let scelle = self
+            .state
+            .read()
+            .blob(&format!("{PROXY}{label}"))
+            .map(<[u8]>::to_vec);
+        let ouvert = scelle
+            .zip(self.platform().ok())
+            .and_then(|(s, (m, k))| ruche_secrets::open_labeled(&m, &k, &s, label).ok());
+        ouvert.is_some_and(|o| o[..] == *clair)
+    }
+
+    /// Devenue témoin, cette machine ne garde pas la clé maître : ni en
+    /// mémoire, ni chez systemd.
+    pub(crate) fn rendre_la_cle(&self) {
+        if !self.state.est_temoin() {
+            return;
+        }
+        let vide = self.masters().is_empty() && self.depot().is_none();
+        if vide && self.pending().is_none() {
+            return;
+        }
+        self.set_masters(Vec::new());
+        *self.pending() = None;
+        self.remplacer_depot(None);
+        ruche_journal::info!("machine devenue témoin : clé maître oubliée");
     }
 
     /// Vrai si `label` attend d'être rangé dans l'état.

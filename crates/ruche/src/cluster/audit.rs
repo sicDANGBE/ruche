@@ -13,6 +13,9 @@ use tokio::runtime::Handle;
 use super::exploiter::{REPONSE, TETE_MAX, impossible};
 use super::{AUDIT, Cluster};
 
+/// Piratée, une machine pourrait en envoyer sans fin.
+const TAILLE_MAX: u64 = 4 << 30;
+
 /// Lecture bloquante de ce qu'envoie l'autre machine.
 struct Recu {
     flux: BufReader<Flux>,
@@ -56,6 +59,9 @@ impl Cluster {
             let lu = (&mut flux).take(TETE_MAX * 2).read_line(&mut taille).await;
             lu.map_err(|e| e.to_string())?;
             let reste = taille.trim().parse().map_err(|_| "elle a refusé")?;
+            if reste > TAILLE_MAX {
+                return Err("journal trop gros".into());
+            }
             Ok(Recu {
                 flux,
                 reste,

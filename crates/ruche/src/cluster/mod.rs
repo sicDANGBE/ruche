@@ -126,6 +126,14 @@ struct Retenu {
     /// Valeur dans l'état du cluster à ce moment-là : si elle a changé depuis,
     /// un ordre plus récent est passé.
     avant: String,
+    /// Marque écrite avec l'ordre : sa réponse perdue, elle dit s'il est passé.
+    #[serde(default)]
+    marque: u128,
+}
+
+/// Dernier ordre de sauvegarde que chaque machine a rendu au cluster.
+fn cle_rendu(id: u64) -> String {
+    format!("cluster/rendu/{id}")
 }
 
 fn valeurs(retenus: &BTreeMap<String, Retenu>) -> BTreeMap<String, String> {
@@ -176,7 +184,9 @@ pub struct Cluster {
     /// Clés de cette machine ; donné avec l'opérateur.
     coffre: OnceLock<Arc<Keyring>>,
     /// Dernière remise de secrets inscrite à l'audit, par machine.
-    remises: Mutex<BTreeMap<u64, String>>,
+    remises: Mutex<BTreeMap<u64, remise::Remis>>,
+    /// Ce que chaque témoin peut encore déposer.
+    depots: Mutex<BTreeMap<u64, remise::Credit>>,
     /// Entrée des visiteurs que les autres machines transmettent.
     porche: OnceLock<Arc<Porche>>,
     /// Places des visiteurs transmis aux autres.
@@ -266,6 +276,7 @@ impl Cluster {
             operateur: OnceLock::new(),
             coffre: OnceLock::new(),
             remises: Mutex::default(),
+            depots: Mutex::default(),
             releves: Mutex::default(),
             caa: Mutex::default(),
             porche: OnceLock::new(),
@@ -1605,7 +1616,9 @@ impl Cluster {
         let mut retenus = verrou(&self.retenus);
         let mut neufs = retenus.clone();
         let avant = neufs.get(key).map_or(ecrit, |r| r.avant.clone());
-        neufs.insert(key.clone(), Retenu { par, avant });
+        let marque = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let marque = marque.map_or(0, |d| d.as_nanos());
+        neufs.insert(key.clone(), Retenu { par, avant, marque });
         self.garder_arrets(&neufs)?;
         *retenus = neufs;
         Ok(())
@@ -1634,16 +1647,20 @@ impl Cluster {
         }
         for (key, retenu) in retenus {
             let ecrit = self.ecrit(&key);
-            if ecrit != retenu.avant && ecrit != retenu.par {
+            let marque = retenu.marque.to_string();
+            let rendu = cle_rendu(v.id);
+            if self.ecrit(&rendu) == marque {
+                // Déjà passé : ce qui a changé depuis est plus récent.
+            } else if ecrit != retenu.avant && ecrit != retenu.par {
                 let service = key.split_once('/').map_or(&*key, |(_, s)| s);
                 ruche_journal::warn!(
                     "{service} : l'ordre donné ici en sauvegarde est oublié, un autre est passé depuis"
                 );
             } else {
-                let ordre = Command::PutBlob {
-                    key: key.clone(),
-                    value: retenu.par.clone().into(),
-                };
+                let ordre = Command::PutBlobs(vec![
+                    (key.clone(), retenu.par.clone().into()),
+                    (rendu, marque.into()),
+                ]);
                 if let Err(e) = self.state.write(ordre).await {
                     ruche_journal::detail!("arrêt décidé en sauvegarde, à renvoyer : {e}");
                     return Ok(());

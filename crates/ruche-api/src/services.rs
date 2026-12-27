@@ -805,10 +805,29 @@ pub(crate) async fn logs(
     r
 }
 
+/// Refus d'une autre machine : taille et durée au plus.
+const REFUS_MAX: usize = 64 << 10;
+const REFUS_DELAI: Duration = Duration::from_secs(10);
+
 /// Refus d'une autre machine, rendu tel quel.
 async fn la_bas_non(j: Journal) -> Response<Body> {
-    let corps: Vec<Vec<u8>> = j.suite.collect().await;
-    let mut r = raw_json(corps.concat());
+    // Piratée, elle pourrait en envoyer sans fin.
+    let mut corps = Vec::new();
+    let mut suite = j.suite;
+    let lire = async {
+        while let Some(l) = suite.next().await {
+            corps.extend(l);
+            if corps.len() > REFUS_MAX {
+                break;
+            }
+        }
+    };
+    let entier = tokio::time::timeout(REFUS_DELAI, lire).await.is_ok();
+    if !entier || corps.len() > REFUS_MAX {
+        let msg = "l'autre machine a refusé, sans réponse lisible";
+        return coded(StatusCode::BAD_GATEWAY, "R1531", msg, None);
+    }
+    let mut r = raw_json(corps);
     *r.status_mut() = StatusCode::from_u16(j.statut).unwrap_or(StatusCode::BAD_GATEWAY);
     r
 }
@@ -1012,5 +1031,18 @@ mod tests {
         let q = query("lignes=5&suivre=1&instance=web-1").unwrap();
         assert_eq!((q.lines, q.follow, q.previous), (Some(5), true, false));
         assert_eq!(q.instance.as_deref(), Some("web-1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endless_refusal_is_cut() {
+        let sans_fin = futures::stream::repeat(vec![b' '; 1024]).boxed();
+        let muet = futures::stream::pending().boxed();
+        for suite in [sans_fin, muet] {
+            let r = la_bas_non(Journal { statut: 404, suite }).await;
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        }
+        let suite = futures::stream::iter([b"{}".to_vec()]).boxed();
+        let r = la_bas_non(Journal { statut: 404, suite }).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 }

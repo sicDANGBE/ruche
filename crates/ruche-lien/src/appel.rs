@@ -123,15 +123,18 @@ pub(crate) fn ordre(adresses: &[String]) -> Vec<&String> {
     a
 }
 
-/// Appelle la machine `cle` à la première adresse qui répond avec cette clé.
+/// Appelle la machine `cle` à la première adresse qui répond avec cette clé,
+/// `bonne` d'abord, et dit laquelle.
 pub(crate) async fn joindre(
     moi: &Identite,
     cle: ClePublique,
+    bonne: Option<&String>,
     adresses: &[String],
     prioritaire: bool,
-) -> Result<TlsMachine, LienError> {
+) -> Result<(TlsMachine, String), LienError> {
     let cfg = tls::client(moi, cle)?;
-    for adresse in ordre(adresses) {
+    let autres = ordre(adresses).into_iter().filter(|a| Some(*a) != bonne);
+    for adresse in bonne.into_iter().chain(autres) {
         let essai = async {
             let tcp = TcpStream::connect(adresse.as_str()).await?;
             let _ = tcp.set_nodelay(true);
@@ -148,7 +151,7 @@ pub(crate) async fn joindre(
             DELAI_APPEL
         };
         match tokio::time::timeout(delai, essai).await {
-            Ok(Ok(s)) => return Ok(TlsStream::from(s)),
+            Ok(Ok(s)) => return Ok((TlsStream::from(s), adresse.clone())),
             Ok(Err(e)) => ruche_journal::detail!("machine à {adresse} : {e}"),
             Err(_) => ruche_journal::detail!("machine à {adresse} : pas de réponse"),
         }

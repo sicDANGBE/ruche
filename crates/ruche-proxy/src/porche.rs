@@ -167,7 +167,8 @@ impl Porche {
     pub async fn recevoir(&self, port: u16, flux: impl Octets + 'static, v: Visite) {
         match port {
             HTTPS => {
-                let Some(place) = self.attentes.entrer(v.visiteur.ip()) else {
+                let temoin = v.origine == Origine::Relayee { sure: false };
+                let Some(place) = self.attentes.entrer(v.visiteur.ip(), temoin) else {
                     return;
                 };
                 let Ok(Ok(a)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, Annonce::lire(flux)).await

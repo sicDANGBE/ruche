@@ -13,6 +13,9 @@ use tokio::net::{TcpListener, TcpStream};
 const PAR_ADRESSE: usize = 256;
 /// Poignées de main en cours en tout.
 const EN_TOUT: usize = 4096;
+/// Celles qu'annoncent les témoins, dont les adresses ne sont pas crues : il
+/// reste de la place pour les visiteurs directs et les liens du cluster.
+const TEMOINS: usize = 1024;
 
 /// Attend la prochaine connexion. Une erreur (plus de descripteur libre, par
 /// exemple) passe : l'entrée attend un peu et reprend.
@@ -33,11 +36,14 @@ pub(crate) async fn accepter(l: &TcpListener) -> (TcpStream, SocketAddr) {
 
 /// Compte des poignées de main en cours.
 #[derive(Debug, Default)]
-pub(crate) struct Attentes(Mutex<HashMap<IpAddr, usize>>);
+pub(crate) struct Attentes(Mutex<HashMap<Cle, usize>>);
+
+/// Vrai si un témoin l'annonce, puis l'adresse.
+type Cle = (bool, IpAddr);
 
 /// Une poignée de main en cours ; rend sa place en partant.
 #[derive(Debug)]
-pub(crate) struct Place(Arc<Attentes>, IpAddr);
+pub(crate) struct Place(Arc<Attentes>, Cle);
 
 /// Un visiteur IPv6 dispose d'un /64 entier : il compte pour une adresse.
 fn groupe(ip: IpAddr) -> IpAddr {
@@ -49,18 +55,22 @@ fn groupe(ip: IpAddr) -> IpAddr {
 
 impl Attentes {
     /// Place pour `ip`, ou `None` s'il y en a déjà trop.
-    pub(crate) fn entrer(self: &Arc<Self>, ip: IpAddr) -> Option<Place> {
-        let ip = groupe(ip);
+    pub(crate) fn entrer(self: &Arc<Self>, ip: IpAddr, temoin: bool) -> Option<Place> {
+        let cle = (temoin, groupe(ip));
         let mut m = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if m.values().sum::<usize>() >= EN_TOUT {
             return None;
         }
-        let n = m.entry(ip).or_default();
+        let annoncees = m.iter().filter(|((t, _), _)| *t).map(|(_, n)| n);
+        if temoin && annoncees.sum::<usize>() >= TEMOINS {
+            return None;
+        }
+        let n = m.entry(cle).or_default();
         if *n >= PAR_ADRESSE {
             return None;
         }
         *n += 1;
-        Some(Place(self.clone(), ip))
+        Some(Place(self.clone(), cle))
     }
 }
 
@@ -84,9 +94,12 @@ mod tests {
     fn one_address_never_takes_every_place() {
         let a = Arc::new(Attentes::default());
         let v6 = |n: u128| IpAddr::from(Ipv6Addr::from((0x2001_0db8 << 96) + n));
-        let mut prises: Vec<_> = (0..1000).filter_map(|n| a.entrer(v6(n))).collect();
+        let mut prises: Vec<_> = (0..1000).filter_map(|n| a.entrer(v6(n), false)).collect();
         assert_eq!(prises.len(), PAR_ADRESSE, "même /64");
-        prises.extend((0..5000).filter_map(|n| a.entrer(v6((n + 1) << 64))));
+        // Un témoin piraté invente des adresses, dont celle d'un visiteur.
+        let inventees = (0..5000).filter_map(|n| a.entrer(v6(n << 64), true));
+        assert_eq!(inventees.collect::<Vec<_>>().len(), TEMOINS);
+        prises.extend((0..5000).filter_map(|n| a.entrer(v6((n + 1) << 64), false)));
         assert_eq!(prises.len(), EN_TOUT);
         prises.clear();
         assert!(a.0.lock().unwrap().is_empty());

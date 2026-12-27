@@ -81,12 +81,20 @@ impl Placement {
         let trajet: Option<Trajet> = trajet.and_then(|b| serde_json::from_slice(b).ok());
         // Celui d'un choix plus ancien ne compte plus.
         let quitte = trajet.filter(|t| Some(t.vers) == machine && t.de != t.vers);
+        // Deux machines n'écrivent jamais les données d'un même service.
+        let quitte = quitte.filter(|_| !s.is_stateful());
         Some(Place {
             machine,
             quitte: quitte
                 .map(|t| t.de)
                 .filter(|i| registre.numero(*i).is_some()),
         })
+    }
+
+    /// Vrai si l'état garde un déménagement de ce service, même sans effet.
+    pub fn en_trajet(etat: &Store, s: &ServiceSpec) -> bool {
+        etat.blob(&blob(&s.namespace, &s.name))
+            .is_some_and(|b| !b.is_empty())
     }
 
     /// Machine qui répond pour ce service, ou pour un service inconnu (`None`) ;
@@ -176,9 +184,13 @@ mod tests {
     }
 
     fn service(node: Option<&str>) -> ServiceSpec {
+        lire(node, "")
+    }
+
+    fn lire(node: Option<&str>, fin: &str) -> ServiceSpec {
         let node = node.map_or(String::new(), |m| format!("node = \"{m}\"\n"));
         let t = format!(
-            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"a/x\"\n{node}[image]\nref = \"docker.io/x/y@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n",
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"a/x\"\n{node}[image]\nref = \"docker.io/x/y@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n{fin}",
             "0".repeat(64)
         );
         let o = ruche_config::load(std::path::Path::new("t"), &t).unwrap();
@@ -243,6 +255,10 @@ mod tests {
         etat.apply(Command::Put(Box::new(Object::Service(apres.clone()))));
         assert_eq!(lu(&etat, &apres), (vec![1, 2], vec![1]));
         assert_eq!(cluster(3).en_route(&etat), [(apres.clone(), 2)]);
+        // Un volume ajouté en route : une seule machine l'écrit.
+        let garde = lire(Some("pc"), "[volumes.d]\npath = \"/d\"\n");
+        assert!(garde.is_stateful());
+        assert_eq!(lu(&etat, &garde), (vec![2], vec![2]));
         // Un autre choix entre-temps l'annule.
         assert_eq!(lu(&etat, &avant), (vec![1], vec![1]));
         etat.apply(Command::arrive(&ns, &web));

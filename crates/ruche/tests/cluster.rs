@@ -1278,6 +1278,21 @@ fn a_witness_gets_its_secrets_without_shares() {
     assert!(!dit.contains("jeton-web"), "{dit}");
 }
 
+#[test]
+fn a_machine_turned_witness_forgets_the_master_key() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, _c) = trio_votant(d.path());
+    let parts = parts(&a);
+    assert!(deverrouiller(&b, &parts).status.success());
+    assert_eq!(etat(&b)["verrouille"], false);
+    a.ok(&["node", "role", "b", "temoin"]);
+    let dit = || std::fs::read_to_string(b.data.with_extension("log")).unwrap();
+    jusqua("oubliée", || dit().contains("clé maître oubliée"));
+    a.ok(&["node", "role", "b", "confiance"]);
+    jusqua("verrouillée", || etat(&b)["verrouille"] == true);
+    assert!(deverrouiller(&b, &parts).status.success());
+}
+
 /// Un témoin piraté, avec sa vraie clé.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stolen_witness_gets_nothing_more() {
@@ -1324,5 +1339,24 @@ async fn a_stolen_witness_gets_nothing_more() {
     let lot = demander(6, vec![]).await.unwrap();
     let lot: Value = serde_json::from_slice(&lot).unwrap();
     assert_eq!(lot["valeurs"].as_object().unwrap().len(), 3);
-    drop((a, b));
+    // Et il ne remplit ni l'audit ni l'état des autres : redites, ou neuves.
+    let traces = || std::fs::read_to_string(a.data.join("audit.log")).unwrap();
+    let avant = traces().lines().count();
+    for _ in 0..20 {
+        depot("acme/compte/c").await.unwrap();
+    }
+    assert_eq!(traces().lines().count(), avant, "déjà rangé");
+    let mut refus = 0;
+    for i in 0..80u8 {
+        demander(6, vec![i]).await.unwrap();
+        let d = serde_json::json!({ "label": "acme/compte/c", "clair": [i] });
+        let r = demander(7, serde_json::to_vec(&d).unwrap()).await;
+        refus += usize::from(r.is_err());
+    }
+    let neuves = traces().lines().count() - avant;
+    assert!(
+        refus > 20 && neuves <= 110,
+        "{refus} refus, {neuves} lignes"
+    );
+    drop(b);
 }

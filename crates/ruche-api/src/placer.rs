@@ -63,12 +63,19 @@ pub(crate) fn placer(
         }
     }
     let vers = machine(Some(r), s.node.as_ref())?;
-    let (Some(avant), Some(vers)) = (avant, vers) else {
+    let Some(vers) = vers else {
         return Ok(None);
+    };
+    // Un déménagement qui n'a plus de sens : service neuf au nom d'un ancien,
+    // ou volume ajouté en route.
+    let sans_trajet =
+        || Placement::en_trajet(etat, s).then(|| Command::arrive(&s.namespace, &s.name));
+    let Some(avant) = avant else {
+        return Ok(sans_trajet());
     };
     let place = p.de(etat, avant);
     let Some(de) = place.and_then(|p| p.machine).filter(|de| *de != vers) else {
-        return Ok(None);
+        return Ok(s.is_stateful().then(sans_trajet).flatten());
     };
     if avant.is_stateful() || s.is_stateful() {
         let nom = r.numero(de).map_or("", |m| m.nom.as_str());
@@ -269,5 +276,19 @@ mod tests {
         // pc n'est pas encore prêt : dsm01 sert toujours.
         assert_eq!(vers("ionos"), quitter(1, 3));
         assert_eq!(vers("dsm01"), Some(Command::arrive(&ns, &web)));
+
+        // Volume ajouté en route, ou service refait en route : plus de trajet,
+        // dsm01 et pc n'écrivent pas chacun leurs données.
+        assert_eq!(vers("pc"), quitter(1, 2));
+        let r2 = refaire(&mut etat, &r, service(Some("pc"), VOLUME)).unwrap();
+        assert_eq!(r2.1, Some(Command::arrive(&ns, &web)));
+        etat.apply(Command::quitter(&ns, &web, 1, 2));
+        etat.apply(Command::Delete(ObjectKey {
+            kind: Kind::Service,
+            namespace: ns.clone(),
+            name: web.clone(),
+        }));
+        let r2 = refaire(&mut etat, &r, service(Some("pc"), "")).unwrap();
+        assert_eq!(r2.1, Some(Command::arrive(&ns, &web)));
     }
 }

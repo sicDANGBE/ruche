@@ -18,7 +18,7 @@ mod store;
 pub use bus::{Bus, Event, NamespaceFilter, Subscription};
 pub use local::Local;
 pub use niveau::{Annonce, NIVEAU, PLANCHER, TropTot};
-pub use noeud::{DiskStats, Forme, Options, StateError, StateNode, Vue};
+pub use noeud::{DiskStats, Forme, Lecture, Options, StateError, StateNode, Vue};
 pub use pairs::{MESSAGES, Pairs};
 pub use placement::{Place, Placement};
 pub use raft::TypeConfig;
