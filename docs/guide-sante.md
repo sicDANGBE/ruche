@@ -135,6 +135,44 @@ Un problème qui va et vient est dit trois fois par jour au plus. Les pannes des
 de certificat y sont déjà, dites au moment où elles arrivent. Les compteurs d'erreurs de câble sont
 gardés dans `sante.json`, dans le dossier de données : `doctor` sait ainsi lesquelles sont nouvelles.
 
+## Être prévenu sur son téléphone
+
+```console
+$ sudo ruche alerte set
+Adresse (https://…) :
+Alertes envoyées à ntfy.sh (ntfy)
+Vérifiez qu'un message arrive : `sudo ruche alerte essai`
+```
+
+Ruche envoie à cette adresse ce que ses contrôles réguliers voient apparaître et ce qui est réglé.
+S'y ajoutent ce que `doctor` sait des services, des certificats, du verrou et des autres machines.
+
+| Adresse | Où la trouver |
+|---|---|
+| ntfy (`https://ntfy.sh/<sujet>`, ou votre serveur `ntfy.…`) | choisissez un sujet long et impossible à deviner, et abonnez-y l'application : qui connaît le sujet lit les messages |
+| Discord | réglages du salon, Intégrations, Webhooks |
+| Slack | une application avec « Incoming Webhooks » |
+| tout autre outil, comme n8n | il reçoit du JSON : `machine`, `texte`, et `annonces` avec `code`, `titre`, `regle` |
+
+Ruche devine la forme d'après l'adresse ; sinon : `--forme ntfy|discord|slack|json`.
+
+- Un message porte le nom de la machine, le code et le titre du problème. Le titre nomme parfois un
+  service, un site ou un disque. Ni secret, ni extrait de journal.
+- L'adresse contient souvent un jeton : elle n'est ni affichée, ni mise au journal ou à l'audit. Elle
+  est dans `alerte.json`, dans le dossier de données, que seul root lit. Seulement en `https://`.
+- Un problème est annoncé une fois revu au contrôle suivant, une minute plus tard. Un avertissement
+  doit durer 4 minutes. Le délai total est donc de 1 à 10 minutes.
+- Un même problème est annoncé trois fois par jour au plus.
+- Une alerte part aussi quand Ruche est verrouillé, donc après chaque redémarrage de la machine : c'est
+  le moment de lancer `ruche unlock`. Si l'envoi échoue, Ruche réessaie au contrôle suivant ;
+  `ruche alerte` le dit.
+- Après un redémarrage de Ruche, les problèmes en cours sont annoncés de nouveau.
+- `--sans W1660` tait un code ; à répéter pour plusieurs. Utile si une machine s'éteint tous les soirs.
+
+**Une machine éteinte ou sans Internet ne peut rien envoyer.** Dans un cluster, les autres annoncent
+son absence : réglez l'alerte sur deux machines au moins, chacune a la sienne. Avec une seule machine,
+seul un service extérieur, qui visite votre site, peut vous dire qu'elle est tombée.
+
 ## Essayer le disque
 
 `sudo ruche test disque` écrit et relit 64 Mio, puis relit les images et le journal d'audit, en
@@ -192,7 +230,8 @@ partout : seulement ce que cette machine voit. Avec `--cluster`, vos autres mach
 
 ## Services
 
-- `R1620` : un service ne marche pas. `W1620` : il marche, avec une réserve.
+- `R1620` : un service ne marche pas. `W1620` : il marche, avec une réserve : ancienne version, volume
+  presque plein, ou une de ses copies qui ne répond pas.
 - `W1621` : le noyau l'a tué parce qu'il dépassait son `memory`.
 
 ## Réseau

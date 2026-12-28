@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod acces;
+mod alerte;
 mod audit;
 mod choix;
 mod client;
@@ -33,6 +34,7 @@ mod services;
 mod session;
 
 pub use acces::{Acces, serve_remote};
+pub use alerte::{AlerteReglage, AlerteVue, Alertes};
 pub use audit::{FileTrail, Kept, Trail, TrailError, Verifie, scope};
 pub use choix::{Offre, choisir, interdite};
 pub use client::{ApiClient, Brute, ClientError, Distant, SessionStream, Tuyau};

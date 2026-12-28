@@ -576,6 +576,18 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
         (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
         (Method::POST, ["rekey", "confirmation"]) => crate::rekey::confirm(ctx, id, req).await,
+        (Method::GET, ["alerte"]) => crate::alerte::read(ctx, id).await.unwrap_or_else(|r| r),
+        (Method::PUT, ["alerte"]) => {
+            let r = crate::alerte::change(ctx, id, Some(req)).await;
+            r.unwrap_or_else(|r| r)
+        }
+        (Method::DELETE, ["alerte"]) => {
+            let r = crate::alerte::change(ctx, id, None).await;
+            r.unwrap_or_else(|r| r)
+        }
+        (Method::POST, ["alerte", "essai"]) => {
+            crate::alerte::test(ctx, id).await.unwrap_or_else(|r| r)
+        }
         (Method::POST, ["sauvegarde", "cle"]) => crate::sauvegarde::key(ctx, id, &query, req).await,
         (Method::POST, ["sauvegarde", "cle", "renouveler"]) => {
             crate::sauvegarde::renew(ctx, id).await
@@ -728,7 +740,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
+                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/alerte[/essai], /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
             ),
         ),
     }
