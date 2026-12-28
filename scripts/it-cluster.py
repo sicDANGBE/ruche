@@ -76,7 +76,16 @@ def dans(ns, cmd, **k):
     return sh(f"ip netns exec {P}{ns} {cmd}", **k)
 
 
+def nommer(adresse):
+    """Tous les sites mènent à cette adresse, vu des trois machines."""
+    for m in ADRESSES:
+        os.makedirs(f"/etc/netns/{P}{m}", exist_ok=True)
+        with open(f"/etc/netns/{P}{m}/hosts", "w", encoding="utf-8") as f:
+            f.write("127.0.0.1 localhost\n" + "".join(f"{adresse} {s}.example.org\n" for s in [*SITES, "photos-tls"]))
+
+
 def reseau():
+    nommer(ADRESSES["ionos"])
     for ns in ["net", "box", *ADRESSES]:
         sh(f"ip netns add {P}{ns}")
         dans(ns, "ip link set lo up")
@@ -333,6 +342,49 @@ def sites():
     dire("une machine cachée ne sert plus Internet ; un répartiteur déclaré donne le visiteur")
 
 
+def sante():
+    """Les pannes et les sites, vus d'une seule machine."""
+    def essai(m, *args):
+        cmd = ["ip", "netns", "exec", P + m, *commande(m), *args, "--cluster"]
+        debut = time.time()
+        r = subprocess.run([*cmd, "--json"], capture_output=True, text=True, check=False)
+        print(f"-- {m} : ruche {' '.join(args)} --cluster : {time.time() - debut:.1f} s", flush=True)
+        assert r.stdout, r.stderr
+        return json.loads(r.stdout)
+
+    vu = essai("dsm01", "doctor", "--data", f"{DOSSIER}/dsm01")["machines"]
+    assert sorted(vu) == ["ionos", "pc"] and all(m["bilan"]["bien"] for m in vu.values()), vu
+    assert not any(c["remede"] for m in vu.values() for c in m["bilan"]["constats"]), vu
+    # Un témoin n'apprend qu'un mot des autres.
+    vu = essai("ionos", "doctor", "--data", f"{DOSSIER}/ionos")["machines"]
+    assert sorted(vu) == ["dsm01", "pc"] and all(list(m) == ["etat"] for m in vu.values()), vu
+    print(dans("dsm01", f"{' '.join(commande('dsm01'))} doctor --cluster --data {DOSSIER}/dsm01", code=None))
+    mesures = json.loads(ruche("dsm01", "monitor", "--json"))["machines"]
+    assert sorted(m["nom"] for m in mesures if m["sante"]["memoire"][0] > 0) == ["ionos", "pc"], mesures
+
+    # Verrouillée, une machine ne sert pas ses sites.
+    sh(f"{' '.join(commande('dsm01'))} unlock", entree="\n".join(parts["dsm01"][:2]))
+    codes = lambda r: sorted(c["code"] for c in r["constats"] if c["code"] in {"R1621", "W1622", "R1626", "R1627", "R1629"})
+    r = essai("dsm01", "test", "reseau")
+    assert codes(r) == [] and any("depuis ionos" in b for _, b in r["bien"]), r
+    # La box n'ouvre rien : ionos le confirme, le PC ne prouverait rien.
+    nommer("203.0.113.2")
+    r = essai("dsm01", "test", "reseau")
+    # `photos-tls` aussi : Let's Encrypt vérifie son nom par le port 443.
+    assert codes(r) == ["R1629", "R1629"], r
+    nommer(ADRESSES["ionos"])
+    r = essai("ionos", "test", "reseau")
+    assert codes(r) == [] and any("témoin" in n for _, n in r["non_vus"]), r
+    tuer("pc")
+    voit("dsm01", "dsm01", "ionos")
+    vu = essai("dsm01", "doctor", "--data", f"{DOSSIER}/dsm01")["machines"]
+    assert "erreur" in vu["pc"] and "bilan" in vu["ionos"], vu
+    demarrer("pc")
+    for m in ADRESSES:
+        voit(m, *ADRESSES, delai=70)
+    dire("doctor, test reseau et monitor voient les trois machines ; le témoin n'apprend qu'un mot")
+
+
 def administrer():
     """De l'extérieur, par le 443 : l'entrée d'ionos, à part, passe la personne à `ruche`."""
     env = {**os.environ, "HOME": DOSSIER, "XDG_RUNTIME_DIR": f"{DOSSIER}/run"}
@@ -558,6 +610,7 @@ def ranger():
         d.wait()
     for ns in ["net", "box", *ADRESSES]:
         subprocess.run(["ip", "netns", "del", P + ns], check=False, capture_output=True)
+        shutil.rmtree(f"/etc/netns/{P}{ns}", ignore_errors=True)
     if compte_cree:
         subprocess.run(["userdel", COMPTE], check=False, capture_output=True)
     shutil.rmtree(DOSSIER, ignore_errors=True)
@@ -571,6 +624,7 @@ try:
     relier()
     sites()
     inconnu_dehors()
+    sante()
     administrer()
     coupure()
     arret_brutal()
