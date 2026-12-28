@@ -4,8 +4,7 @@
 réservé (30000) qui n'existe que sur le réseau local.
 
 **Gardez un accès de secours** (écran et clavier, console de l'hébergeur, ou SSH) : mettre à jour
-le système, réparer un disque ou un Ruche qui ne démarre plus se fait toujours sur la machine. Mettre
-à jour Ruche aussi, pour l'instant.
+le système, réparer un disque ou un Ruche qui ne démarre plus se fait toujours sur la machine.
 
 ## 1. Mise en place, une fois
 
@@ -112,7 +111,7 @@ ruche --sur dsm01 apply -f site.toml
 |---|---|
 | lire | votre clé ; sa phrase de passe est demandée toutes les 8 heures |
 | modifier, lancer une copie, restaurer un service | en plus, un code du téléphone, valable 8 heures pour cette clé |
-| personnes, droits, second facteur, machines, `rekey` | un code de moins de 5 minutes |
+| personnes, droits, second facteur, machines, `rekey`, `update` | un code de moins de 5 minutes |
 | `unlock` | votre clé et 2 parts, sans code : verrouillé, Ruche ne peut pas le vérifier |
 | `ruche sauvegarde cle`, `ruche restaurer --machine` | être sur la machine : ils ouvrent ou remplacent tout, et sont refusés à distance |
 
@@ -130,6 +129,23 @@ Dans un script, sans terminal, ouvrez la clé et donnez le code avant :
 ruche cle ouvrir < phrase
 ruche --sur dsm01 mfa code
 ```
+
+### Mettre Ruche à jour
+
+```sh
+ruche --sur dsm01 update --verifier     # dit s'il y a une version plus récente
+ruche --sur dsm01 update                # l'installe, et attend la fin
+```
+
+- La machine télécharge elle-même la version et vérifie sa signature : votre poste ne lui envoie aucun
+  programme. Elle ne revient jamais à une version plus ancienne que la sienne.
+- Il faut un code du téléphone de moins de 5 minutes, et un Ruche déverrouillé. Il le reste ensuite :
+  pas de parts à redonner. Sur un noyau qui ne sait pas garder la clé, la commande refuse et rien ne change.
+- Si le nouveau Ruche n'est pas aussi sain que l'ancien au bout de 5 minutes, la machine remet
+  l'ancien toute seule. La commande dit pourquoi.
+- Dans un cluster, visez le maître : les autres machines suivent 10 minutes après
+  ([détails](guide-cluster.md#mettre-à-jour)).
+- Mettez aussi à jour le programme de votre poste : `sudo ruche update` s'il y est installé.
 
 ### Plusieurs machines reliées
 
@@ -283,6 +299,7 @@ Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ru
 | `R1823` refuse cette clé | clé absente de `cles` ; `ruche cle` affiche la vôtre |
 | `R1814`, `R1824` ne se fait pas à distance | lancez la commande sur la machine même ; ou Ruche y est plus ancien que sur votre poste |
 | `R1809` un robot ne touche ni… | ce changement se fait avec votre propre clé |
+| `R1815` mise à jour impossible ou échouée | le message dit pourquoi ; l'ancienne version tourne toujours |
 | `R1813` administration fermée ici | la machine est réglée avec `--admin non` |
 | `R1804` un témoin ne vérifie pas le code | passez par une machine de confiance : `--par` |
 | `R1806` pas joignable d'ici | la machine du milieu n'est pas reliée à l'autre : `ruche --sur dsm01 node` |
@@ -291,4 +308,3 @@ Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ru
 | `R1807` cette machine est neuve | elle attend `ruche --sur <machine> init` |
 | `R1808` pendant `init` | la machine a déjà sa clé maître, ou un autre poste a relancé `init` : le message dit lequel, et si les parts affichées sont à détruire |
 
-Pas encore possible : mettre Ruche à jour à distance.

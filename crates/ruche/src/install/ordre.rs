@@ -291,7 +291,7 @@ fn installer(delai: Duration) -> Result<(), String> {
 
 async fn essayer(api: &ApiClient) -> Result<(), String> {
     let avant = status(api).await.ok_or("Ruche ne répondait pas")?;
-    if !key_kept(api).await {
+    if avant["temoin"] != true && !key_kept(api).await {
         return Err("Ruche ne garderait pas sa clé en redémarrant".into());
     }
     installer(INSTALLER)?;

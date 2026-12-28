@@ -132,6 +132,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Administrer depuis l'extérieur de chez vous, par le 443, si vous l'ouvrez :
   `ruche --sur dsm01 admin exterieur oui`. Fermé par défaut.
   [Guide](docs/guide-acces-distant.md#depuis-lextérieur-de-chez-vous).
+- Mettre Ruche à jour depuis votre poste : `ruche --sur dsm01 update`. La machine vérifie la
+  signature, garde sa clé, et revient seule à l'ancienne version si la nouvelle ne va pas.
+  [Guide](docs/guide-acces-distant.md#mettre-ruche-à-jour).
 - Déployer depuis un dépôt git : une `personne` avec `robot = true` applique ses fichiers sans code
   du téléphone, avec le seul droit `membre`.
   [Guide](docs/guide-acces-distant.md#un-robot-qui-déploie-gitops).
