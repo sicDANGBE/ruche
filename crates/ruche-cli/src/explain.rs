@@ -165,6 +165,16 @@ impl Page {
     }
 
     fn values(&mut self, f: &Field, indent: usize) {
+        // Leur nom dit tout.
+        if f.values.iter().all(|(_, meaning)| meaning.is_empty()) {
+            let noms: Vec<&str> = f.values.iter().map(|(v, _)| *v).collect();
+            if !noms.is_empty() {
+                let (chars, _) = markup(&format!("Au choix : {}.", noms.join(", ")), "");
+                let text = self.screen.wrapped(&chars, indent);
+                self.line(&format!("{}{text}", " ".repeat(indent)));
+            }
+            return;
+        }
         for (v, meaning) in f.values {
             let (chars, _) = markup(meaning, "");
             let text = self.screen.wrapped(&chars, indent + 2);

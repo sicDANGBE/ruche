@@ -31,13 +31,15 @@ pub enum Kind {
     Droit,
     /// `config` : réglages remis aux services.
     Config,
+    /// `tache` : programme lancé à heure dite.
+    Tache,
     /// `disque` : où vont les copies (admin plateforme).
     Disque,
 }
 
 impl Kind {
     /// Tous les types, dans l'ordre d'affichage.
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 11] = [
         Kind::Namespace,
         Kind::Service,
         Kind::Porte,
@@ -47,6 +49,7 @@ impl Kind {
         Kind::Personne,
         Kind::Droit,
         Kind::Config,
+        Kind::Tache,
         Kind::Disque,
     ];
 
@@ -63,6 +66,7 @@ impl Kind {
             Kind::Droit => "droit",
             Kind::Disque => "disque",
             Kind::Config => "config",
+            Kind::Tache => "tache",
         }
     }
 
@@ -121,6 +125,8 @@ pub enum Object {
     Droit(DroitSpec),
     /// Réglages.
     Config(ConfigSpec),
+    /// Tâche planifiée.
+    Tache(TacheSpec),
     /// Disque.
     Disque(DisqueSpec),
 }
@@ -139,11 +145,33 @@ impl Object {
             Object::Droit(o) => (Kind::Droit, o.namespace.clone(), o.name.clone()),
             Object::Disque(o) => (Kind::Disque, o.namespace.clone(), o.name.clone()),
             Object::Config(o) => (Kind::Config, o.namespace.clone(), o.name.clone()),
+            Object::Tache(o) => {
+                let p = &o.programme;
+                (Kind::Tache, p.namespace.clone(), p.name.clone())
+            }
         };
         ObjectKey {
             kind,
             namespace,
             name,
+        }
+    }
+
+    /// Ce que cet objet fait tourner, s'il est un service ou une tâche.
+    pub fn programme(&self) -> Option<&ServiceSpec> {
+        match self {
+            Object::Service(s) => Some(s),
+            Object::Tache(t) => Some(&t.programme),
+            _ => None,
+        }
+    }
+
+    /// De même, à compléter.
+    pub fn programme_mut(&mut self) -> Option<&mut ServiceSpec> {
+        match self {
+            Object::Service(s) => Some(s),
+            Object::Tache(t) => Some(&mut t.programme),
+            _ => None,
         }
     }
 }
@@ -499,6 +527,18 @@ pub struct SideSpec {
     /// Comme [`ServiceSpec::config_files`].
     #[serde(skip)]
     pub config_files: BTreeMap<String, String>,
+}
+
+/// Programme lancé à heure dite, sur une seule machine et jamais deux fois en
+/// même temps.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TacheSpec {
+    /// Quand le lancer.
+    pub horaire: crate::Horaire,
+    /// Quoi, sous la forme d'un service sans port ni sonde : réglages, secrets,
+    /// montage et durcissement suivent ainsi le même chemin.
+    pub programme: ServiceSpec,
 }
 
 /// Réglages non secrets, remis à des services du même namespace.

@@ -483,6 +483,7 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
         Kind::Droit => droit_obj(cx, &root, name, namespace),
         Kind::Disque => disque_obj(cx, &root, name, namespace),
         Kind::Config => config_obj(cx, &root, name, namespace),
+        Kind::Tache => tache_obj(cx, &root, name, namespace),
     }
 }
 
@@ -669,8 +670,6 @@ fn service_obj(
         }
     };
 
-    let command = cx.program(root, "command");
-    let args = cx.words(root, "args");
     let load = cx.section(r, "load").and_then(|s| {
         cx.unknown_keys(&s, schema::SERVICE_LOAD);
         if !s.t.contains_key("command") {
@@ -679,6 +678,101 @@ fn service_obj(
         cx.program(&s, "command")
     });
 
+    let (probe, timing) = match cx.section(r, "probe") {
+        Some(s) => probe(cx, &s),
+        None => {
+            cx.err("R0201", "sonde de vie manquante", 0..0).help =
+                Some("chaque service doit avoir une section [probe], par exemple `[probe]` `http = \"/\"` `port = 8080`".into());
+            (None, ProbeTiming::default())
+        }
+    };
+
+    let start = cx.section(r, "demarrage").and_then(|s| start(cx, r, &s));
+
+    let p = programme(cx, root, schema::SERVICE_VOLUME);
+    let genre = genre(cx, root, &p.ecrits);
+    let sauvegarde = cx
+        .section(r, "sauvegarde")
+        .and_then(|s| sauvegarde(cx, &s, &p.ecrits));
+    let containers = containers(cx, r, &p.volumes, &ports);
+
+    Some(Object::Service(ServiceSpec {
+        ports,
+        export,
+        trace,
+        load,
+        probe_timing: timing,
+        start,
+        copies,
+        containers,
+        genre,
+        sauvegarde,
+        ..p.service(name, namespace, probe)?
+    }))
+}
+
+/// Ce qu'un service et une tâche écrivent de la même façon.
+struct Programme {
+    image: Option<ImageRef>,
+    exceptions: Vec<String>,
+    resources: Option<Resources>,
+    command: Option<Vec<String>>,
+    args: Option<Vec<String>>,
+    env: BTreeMap<String, EnvValue>,
+    env_from: Vec<Name>,
+    secret_files: BTreeMap<Name, String>,
+    configs: BTreeMap<Name, String>,
+    volumes: BTreeMap<Name, VolumeSpec>,
+    ecrits: Volumes,
+    tmpfs: Vec<String>,
+    tmpfs_sizes: BTreeMap<String, Memory>,
+    node: Option<Name>,
+}
+
+impl Programme {
+    /// Rien s'il manque un champ, déjà signalé.
+    fn service(
+        self,
+        name: Option<Name>,
+        namespace: Option<NamespacePath>,
+        probe: Option<Probe>,
+    ) -> Option<ServiceSpec> {
+        Some(ServiceSpec {
+            name: name?,
+            namespace: namespace?,
+            image: self.image?,
+            resources: self.resources?,
+            probe: probe?,
+            probe_timing: ProbeTiming::default(),
+            env: self.env,
+            volumes: self.volumes,
+            tmpfs: self.tmpfs,
+            tmpfs_sizes: self.tmpfs_sizes,
+            ports: vec![],
+            export: false,
+            secret_files: self.secret_files,
+            trace: false,
+            image_exceptions: self.exceptions,
+            command: self.command,
+            args: self.args,
+            load: None,
+            node: self.node,
+            configs: self.configs,
+            env_from: self.env_from,
+            start: None,
+            copies: 1,
+            containers: BTreeMap::new(),
+            genre: None,
+            sauvegarde: None,
+            config_files: BTreeMap::new(),
+        })
+    }
+}
+
+fn programme(cx: &mut Cx<'_>, root: &Sec<'_>, volume: &'static [Field]) -> Programme {
+    let r = root.t;
+    let command = cx.program(root, "command");
+    let args = cx.words(root, "args");
     let mut exceptions = Vec::new();
     let image = match cx.section(r, "image") {
         Some(s) => {
@@ -712,17 +806,6 @@ fn service_obj(
             None
         }
     };
-
-    let (probe, timing) = match cx.section(r, "probe") {
-        Some(s) => probe(cx, &s),
-        None => {
-            cx.err("R0201", "sonde de vie manquante", 0..0).help =
-                Some("chaque service doit avoir une section [probe], par exemple `[probe]` `http = \"/\"` `port = 8080`".into());
-            (None, ProbeTiming::default())
-        }
-    };
-
-    let start = cx.section(r, "demarrage").and_then(|s| start(cx, r, &s));
 
     let env = env(cx, r);
     let secret_files = secret_files(cx, r);
@@ -760,7 +843,7 @@ fn service_obj(
                     "retirez `disque` : un volume reste sur le disque de sa machine. Pour ses copies, écrivez `[sauvegarde]` avec `vers`".into(),
                 );
             }
-            cx.keys_outside(&sub, volume_keys());
+            cx.keys_outside(&sub, volume_keys(volume));
             let vname: Option<Name> = match k.parse() {
                 Ok(n) => Some(n),
                 Err(e) => {
@@ -798,10 +881,6 @@ fn service_obj(
         }
     }
 
-    let genre = genre(cx, root, &ecrits);
-    let sauvegarde = cx
-        .section(r, "sauvegarde")
-        .and_then(|s| sauvegarde(cx, &s, &ecrits));
     let hidden: Vec<&str> = volumes
         .values()
         .map(|v| v.path.as_str())
@@ -809,85 +888,47 @@ fn service_obj(
         .collect();
     let configs = config_dirs(cx, r, &hidden);
     let env_from = env_from(cx, root);
-    let containers = containers(cx, r, &volumes, &ports);
-
-    Some(Object::Service(ServiceSpec {
-        name: name?,
-        namespace: namespace?,
-        image: image?,
-        resources: resources?,
-        probe: probe?,
-        probe_timing: timing,
-        env,
-        volumes,
-        tmpfs,
-        tmpfs_sizes,
-        ports,
-        export,
-        secret_files,
-        trace,
-        image_exceptions: exceptions,
+    Programme {
+        image,
+        exceptions,
+        resources,
         command,
         args,
-        load,
-        genre,
-        sauvegarde,
-        node: node(cx, root),
-        configs,
+        env,
         env_from,
-        start,
-        copies,
-        containers,
-        config_files: BTreeMap::new(),
-    }))
+        secret_files,
+        configs,
+        volumes,
+        ecrits,
+        tmpfs,
+        tmpfs_sizes,
+        node: node(cx, root),
+    }
 }
 
-/// Champs lus dans un volume, et `disque`, refusé avec sa propre phrase.
-fn volume_keys() -> Vec<&'static str> {
-    let lus = schema::SERVICE_VOLUME.iter().map(|f| f.name);
-    lus.chain(["disque"]).collect()
-}
-
-/// Volumes écrits dans le fichier ; vrai pour un volume éphémère.
-type Volumes = BTreeMap<String, bool>;
-
-fn gardes(volumes: &Volumes) -> impl Iterator<Item = &str> {
-    let gardes = volumes.iter().filter(|(_, ephemere)| !**ephemere);
-    gardes.map(|(nom, _)| nom.as_str())
-}
-
-/// `type = "stateless"` ou `"stateful"`. Écrit, il doit dire vrai : un volume
-/// oublié là perdrait ses données.
-fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &Volumes) -> Option<Genre> {
-    let ecrit = cx.opt_str(root, "type")?;
-    let span = Cx::item_span(root, "type");
-    match ecrit.as_str() {
-        "stateful" => return Some(Genre::Stateful),
-        "stateless" => {}
-        autre => {
-            cx.err("R1701", format!("type de service inconnu `{autre}`"), span)
-                .help = Some("valeurs permises : \"stateless\", \"stateful\"".into());
-            return None;
+fn tache_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_root(root, schema::TACHE);
+    let horaire = match cx.section(root.t, "horaire") {
+        Some(s) => horaire(cx, &s),
+        None => {
+            cx.err("R0106", "section [horaire] manquante", 0..0).help = Some(
+                "ajoutez `[horaire]` avec `toutes_les = \"1h\"`, ou `heure = \"03:00\"` et `fuseau = \"Europe/Paris\"`".into(),
+            );
+            None
         }
-    }
-    if let Some(nom) = gardes(volumes).next() {
-        cx.err(
-            "R1701",
-            format!("un service `stateless` ne garde rien, or le volume `{nom}` est à garder"),
-            span,
-        )
-        .help = Some(format!(
-            "écrivez `type = \"stateful\"`, ou `ephemere = true` dans `[volumes.{nom}]` si son contenu peut se perdre"
-        ));
-    } else if root.t.contains_key("sauvegarde") {
-        cx.err(
-            "R1701",
-            "un service `stateless` n'a rien à copier, or il a une section [sauvegarde]",
-            span,
-        )
-        .help = Some("retirez `[sauvegarde]`, ou écrivez `type = \"stateful\"`".into());
-    }
-    Some(Genre::Stateless)
+    };
+    // Jamais essayée : une tâche finit, elle ne répond à personne.
+    let probe = Probe::Exec { cmd: vec![] };
+    let programme = programme(cx, root, schema::TACHE_VOLUME).service(name, namespace, Some(probe));
+    Some(Object::Tache(TacheSpec {
+        horaire: horaire?,
+        programme: programme?,
+    }))
 }
 
 /// Section `[horaire]`.
@@ -987,6 +1028,54 @@ fn heure(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Quand> {
         jours,
         fuseau: fuseau?,
     })
+}
+
+/// Champs lus dans un volume, et `disque`, refusé avec sa propre phrase.
+fn volume_keys(champs: &'static [Field]) -> Vec<&'static str> {
+    let lus = champs.iter().map(|f| f.name);
+    lus.chain(["disque"]).collect()
+}
+
+/// Volumes écrits dans le fichier ; vrai pour un volume éphémère.
+type Volumes = BTreeMap<String, bool>;
+
+fn gardes(volumes: &Volumes) -> impl Iterator<Item = &str> {
+    let gardes = volumes.iter().filter(|(_, ephemere)| !**ephemere);
+    gardes.map(|(nom, _)| nom.as_str())
+}
+
+/// `type = "stateless"` ou `"stateful"`. Écrit, il doit dire vrai : un volume
+/// oublié là perdrait ses données.
+fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &Volumes) -> Option<Genre> {
+    let ecrit = cx.opt_str(root, "type")?;
+    let span = Cx::item_span(root, "type");
+    match ecrit.as_str() {
+        "stateful" => return Some(Genre::Stateful),
+        "stateless" => {}
+        autre => {
+            cx.err("R1701", format!("type de service inconnu `{autre}`"), span)
+                .help = Some("valeurs permises : \"stateless\", \"stateful\"".into());
+            return None;
+        }
+    }
+    if let Some(nom) = gardes(volumes).next() {
+        cx.err(
+            "R1701",
+            format!("un service `stateless` ne garde rien, or le volume `{nom}` est à garder"),
+            span,
+        )
+        .help = Some(format!(
+            "écrivez `type = \"stateful\"`, ou `ephemere = true` dans `[volumes.{nom}]` si son contenu peut se perdre"
+        ));
+    } else if root.t.contains_key("sauvegarde") {
+        cx.err(
+            "R1701",
+            "un service `stateless` n'a rien à copier, or il a une section [sauvegarde]",
+            span,
+        )
+        .help = Some("retirez `[sauvegarde]`, ou écrivez `type = \"stateful\"`".into());
+    }
+    Some(Genre::Stateless)
 }
 
 /// `heure`, `jours`, `fuseau` ou `toutes_les`, écrits à même `[sauvegarde]` ou un

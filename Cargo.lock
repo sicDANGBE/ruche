@@ -3001,6 +3001,7 @@ dependencies = [
  "ruche-config",
  "ruche-core",
  "ruche-state",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",

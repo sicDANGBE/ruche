@@ -910,7 +910,7 @@ fn old_files_parse_unchanged() {
     }
 }
 
-/// Un cluster dont une machine en est au niveau 1 ne reçoit rien de cela.
+/// Un cluster dont une machine en est à un niveau plus bas ne reçoit rien de cela.
 #[test]
 fn old_level_refuses_the_new_fields() {
     let requis = |src: &str| {
@@ -932,11 +932,15 @@ fn old_level_refuses_the_new_fields() {
         requis(&a_donnees("", "[sauvegarde]\nvers = [\"coffre\"]\n")),
         Some(("sauvegarde", 2))
     );
-    // Les deux sont au même niveau : c'est l'horaire qui est nommé.
     let quand = "toutes_les = \"6h\"\n";
-    assert_eq!(requis(&disque(quand)), Some(("heure", 2)));
+    assert_eq!(requis(&disque(quand)), Some(("heure", 3)));
+    assert_eq!(
+        requis(&disque("debit_max = \"5Mi\"\n")),
+        Some(("debit_max", 3))
+    );
+    assert_eq!(requis(&disque("part_max = 20\n")), Some(("part_max", 3)));
     let service = a_donnees("", &format!("[sauvegarde]\nvers = [\"coffre\"]\n{quand}"));
-    assert_eq!(requis(&service), Some(("heure", 2)));
+    assert_eq!(requis(&service), Some(("heure", 3)));
 }
 
 /// Le volume oublié ne reviendrait pas avec le serveur : le dire avant.

@@ -162,6 +162,8 @@ async fn relier(e: &Essais, moi: &str, autre: &str) -> Registre {
     e.env.state.write(r.ecriture()).await.unwrap();
     let forme = Forme::Cluster { temoin: false };
     e.env.state.changer_forme(forme).await.unwrap();
+    let annonce = ruche_state::Annonce::ici().ecriture(2);
+    e.env.state.write(annonce).await.unwrap();
     r
 }
 

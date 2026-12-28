@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use common::{
     ALICE, NOW, admin, alice, apply, call, code_of, droit, enrol, member, service_toml, start,
+    tache_toml,
 };
 use ruche_api::ApiClient;
 use ruche_authz::Identity;
@@ -384,4 +385,22 @@ async fn robots_and_members_never_reach_the_backups() {
     }
     let demandes = env.copies.0.lock().unwrap().clone();
     assert!(demandes.is_empty(), "{demandes:?}");
+}
+
+/// Une route oubliée dans `exige` est refusée à distance, même avec un code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_is_launched_from_afar_with_a_code() {
+    let env = start(admin(), false).await;
+    let local = ApiClient::new(&env.socket);
+    assert_eq!(apply(&local, "a", ALICE).await.0, 200);
+    assert_eq!(apply(&local, "nuit", &tache_toml("nuit")).await.0, 200);
+    let c = env.listen_remote("k1", chef(), false);
+    let secret = enrol(&local, &c).await;
+    let (s, v) = call(&c, "POST", "/v1/lancer/a/x/nuit", json!({})).await;
+    assert_eq!((s, &v["code"]), (401, &json!("R1800")), "{v}");
+    let t = NOW + 30;
+    env.clock.store(t, SeqCst);
+    assert_eq!(donner(&c, &code_of(&secret, t)).await.0, 200);
+    let (s, v) = call(&c, "POST", "/v1/lancer/a/x/nuit", json!({})).await;
+    assert_eq!(s, 200, "{v}");
 }

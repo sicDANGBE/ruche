@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use ruche_config::niveau::{chemins, connue};
+use ruche_config::niveau::{chemins, niveau_de};
 use ruche_config::schema::{
     COMMON, Field, Found, NOTIONS, Need, RESOURCES, Resource, Type, find, from_kube,
 };
@@ -131,6 +131,34 @@ debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] 
         ],
         Kind::Droit => {
             vec!["namespace = \"a\"\npersonne = \"b\"\ndroits = [\"admin\"]\n".to_owned()]
+        }
+        Kind::Tache => {
+            let reste = format!(
+                r#"node = "h"
+command = ["/a"]
+args = ["b"]
+env_de = ["y"]
+tmpfs = [{{ path = "/c", size = "1Mi" }}]
+image = {{ ref = "{IMAGE}", exceptions = ["P1:/d"] }}
+resources = {{ cpu = "1", memory = "2Gi" }}
+secrets = {{ x = "/run/secrets/x" }}
+configs = {{ x = "/i" }}
+[env]
+X = {{ secret = "f" }}
+[volumes]
+x = {{ path = "/g", size = "1Gi" }}
+"#
+            );
+            let quand = [
+                r#"heure = "01:00", fuseau = "UTC", jours = ["lundi"]"#,
+                r#"toutes_les = "1m""#,
+            ];
+            let tache = |q: &str| {
+                format!(
+                    "namespace = \"a/b\"\nhoraire = {{ {q}, rattrapage = \"1s\", duree_max = \"1s\" }}\n{reste}"
+                )
+            };
+            quand.map(tache).to_vec()
         }
         Kind::Disque => [
             "debit_max = \"5Mi\"\npart_max = 50\nheure = \"03:00\"\nfuseau = \"UTC\"\njours = [\"lundi\"]\n",
@@ -283,7 +311,7 @@ fn defaults_are_those_of_the_parser() {
     each(|kind, path, f, name| {
         let Need::Default(d) = f.need else { return };
         // Celui-ci est appliqué au montage : voir `ruche-runtime`.
-        if name == "service.tmpfs.size" {
+        if name.ends_with(".tmpfs.size") {
             return;
         }
         let without = changed(kind, path, f, remove);
@@ -382,6 +410,7 @@ fn kubernetes_words_lead_somewhere() {
     assert_eq!(from_kube("livenessProbe"), Some("service.probe"));
     assert_eq!(from_kube("startupProbe"), Some("service.demarrage"));
     assert_eq!(from_kube("sidecar"), Some("service.containers"));
+    assert_eq!(from_kube("CronJob"), Some("tache"));
     assert_eq!(from_kube("autre"), None);
 }
 
@@ -538,8 +567,13 @@ fn row(prefix: &str, f: &Field) -> String {
     };
     let mut help = f.help.to_owned();
     if !f.values.is_empty() {
-        let values = f.values.iter().map(|(v, h)| format!("`{v}` : {h}"));
-        help += &format!(". {}", values.collect::<Vec<_>>().join(". "));
+        let values = f.values.iter().map(|(v, h)| match h.is_empty() {
+            true => format!("`{v}`"),
+            false => format!("`{v}` : {h}"),
+        });
+        let muettes = f.values.iter().all(|(_, h)| h.is_empty());
+        let entre = if muettes { ", " } else { ". " };
+        help += &format!(". {}", values.collect::<Vec<_>>().join(entre));
     }
     let name = format!("`{prefix}{}`", f.name);
     format!("| {name} | {} | {need} | {} |\n", f.ty.label(), cell(&help))
@@ -547,9 +581,10 @@ fn row(prefix: &str, f: &Field) -> String {
 
 /// Objets de chaque niveau : par ligne, le fichier TOML et ce que l'état en
 /// garde, en JSON.
-const LEVELS: [&str; 2] = [
+const LEVELS: [&str; 3] = [
     include_str!("niveaux/1.jsonl"),
     include_str!("niveaux/2.jsonl"),
+    include_str!("niveaux/3.jsonl"),
 ];
 
 fn level(n: usize) -> Vec<(String, String)> {
@@ -575,13 +610,14 @@ fn objects_of_each_level_are_written_the_same() {
     }
 }
 
-/// Un champ ou une valeur que le premier niveau n'a pas doit dire son niveau,
+/// Un champ ou une valeur que les niveaux d'avant n'ont pas doit dire le sien,
 /// dans `NOUVEAUTES` (`niveau.rs`). Un simple texte changé dans [`complete`]
 /// arrive ici aussi : reprendre celui du fichier.
 #[test]
 fn every_later_field_states_its_level() {
     let lire = |(_, json): (String, String)| chemins(&serde_json::from_str(&json).unwrap());
-    let anciens: BTreeSet<String> = level(1).into_iter().flat_map(lire).collect();
+    let anciens: BTreeSet<String> = (1..LEVELS.len()).flat_map(level).flat_map(lire).collect();
+    let dernier = u32::try_from(LEVELS.len()).unwrap();
     for kind in Kind::ALL {
         for d in complete(kind) {
             for c in chemins(&read(&d).unwrap()) {
@@ -589,13 +625,14 @@ fn every_later_field_states_its_level() {
                 if c.starts_with("Service.volumes.data") {
                     continue;
                 }
-                assert!(anciens.contains(&c) || connue(&c), "{c} n'a pas de niveau");
+                let sait = anciens.contains(&c) || niveau_de(&c) == Some(dernier);
+                assert!(sait, "{c} n'a pas de niveau, ou un trop vieux");
             }
         }
     }
 }
 
-/// A écrit `niveaux/2.jsonl` ; sert de modèle pour le prochain niveau.
+/// A écrit `niveaux/3.jsonl` ; sert de modèle pour le prochain niveau.
 #[test]
 #[ignore = "écrit les objets de référence d'un niveau"]
 fn write_the_reference_objects() {
@@ -607,6 +644,6 @@ fn write_the_reference_objects() {
             texte.push('\n');
         }
     }
-    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/2.jsonl");
+    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/3.jsonl");
     std::fs::write(f, texte).unwrap();
 }

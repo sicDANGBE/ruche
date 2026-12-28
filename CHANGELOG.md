@@ -22,6 +22,43 @@ nombre, et un changement incompatible le premier.
 Un seul ajout suffit pour qu'une version ne soit plus un simple correctif. Une version
 publiée ne change plus : une erreur se corrige dans la suivante.
 
+## [0.6.0, en préparation]
+
+Rien de ceci n'est dans la 0.5.0. Quand elle sera sortie, cette partie prendra le nom « Non publié ».
+
+### Ajouté
+
+- **Copies à heure fixe** : `heure = "03:00"` et `fuseau = "Europe/Paris"`, ou `toutes_les = "6h"`, dans un
+  `disque` pour tout ce qui y va, ou dans `[sauvegarde]` pour un seul service. Machine éteinte ou Ruche
+  verrouillé à l'heure dite : une seule copie au retour. `ruche sauvegarde` donne la prochaine, et
+  l'audit les inscrit au nom de Ruche. Si un `cron` le faisait, retirez-le.
+  [Guide](docs/guide-sauvegarde.md#laisser-ruche-copier).
+- **Copier sur le disque d'une autre machine du cluster** : nommez-le dans `vers`. Une machine piratée ne
+  peut pas y détruire ses anciennes copies : ce qu'elle efface reste 30 jours chez l'autre, et
+  `ruche restaurer --avant <date>` retrouve tout ce qui y était arrivé. Un témoin peut porter le disque, et
+  n'en lit rien. Le débit laisse la moitié du lien aux sites (`debit_max`), et une machine prend au plus
+  la moitié du disque (`part_max`). `ruche disque rendre` rend les copies d'une machine perdue.
+  [Référence](docs/reference-sauvegarde.md#sur-le-disque-dune-autre-machine).
+- **Les vieilles copies partent seules** : Ruche garde 7 jours, 4 semaines et 6 mois de copies pour
+  chaque service, et toujours la dernière complète. Ce qu'il retire reste 30 jours dans la `corbeille`
+  du dépôt et peut être remis. Si une copie rétrécit de plus de moitié, plus rien n'est retiré pour ce
+  service jusqu'à `ruche sauvegarde accepter <service>`, qui montre d'abord ce que vous acceptez ; de
+  même si ses données sont abîmées. Une horloge qui saute ne vide pas la corbeille. `ruche status` dit
+  quand le ménage n'y arrive plus. Au premier ménage, les copies déjà accumulées suivent la même règle.
+  [Référence](docs/reference-sauvegarde.md#le-ménage-des-vieilles-copies).
+
+### Changé
+
+- `ruche apply` ne prévient plus (`W0248`) quand `vers` nomme le disque d'une autre machine du cluster :
+  la copie y va. Il prévient encore si cette machine n'est pas dans le cluster.
+
+### À faire en mettant à jour
+
+- Dès le premier `heure`, `toutes_les`, `debit_max` ou `part_max` d'un `disque`, ou le premier horaire dans
+  `[sauvegarde]`, l'état ne se relit plus avec une 0.5 : **y revenir devient impossible**, même après les
+  avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.6.0.
+- Une 0.3 ou une 0.4 passe d'abord par la 0.5.
+
 ## [Non publié]
 
 ### Ajouté
@@ -30,12 +67,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   au format de restic. La copie tourne dans un processus enfermé, qui ne voit que le dépôt et,
   en lecture seule, les volumes à copier. Bases de données par `export`, ou service arrêté le
   temps de la copie avec `arret = true`. 384 Mio de mémoire au plus, pour copier comme pour restaurer.
+  Pas encore d'horaire.
   [Guide](docs/guide-sauvegarde.md).
-- **Copies à heure fixe** : `heure = "03:00"` et `fuseau = "Europe/Paris"`, ou `toutes_les = "6h"`, dans un
-  `disque` pour tout ce qui y va, ou dans `[sauvegarde]` pour un seul service. Machine éteinte ou Ruche
-  verrouillé à l'heure dite : une seule copie au retour. `ruche sauvegarde` donne la prochaine, et
-  l'audit les inscrit au nom de Ruche. Si un `cron` le faisait, retirez-le.
-  [Guide](docs/guide-sauvegarde.md#laisser-ruche-copier).
 - **`ruche restaurer <service>`** remet un service comme il était à sa dernière copie, ou à une
   autre (`--copie`, `--depuis`). La copie est vérifiée dans un volume neuf pendant que le service
   continue ; une base est rechargée à part et comparée. Vous donnez l'accord en voyant ce qui sera
@@ -58,21 +91,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   À chaque changement de Ruche, une machine est détruite puis remontée depuis son disque.
 - Dans un cluster, chaque machine copie ses services vers ses propres disques, et nomme ceux des
   autres. Ce qu'un témoin porte n'est pas sauvegardé, et `ruche status` le dit. `ruche apply` prévient
-  (`W0248`) si `vers` nomme le disque d'une machine absente du cluster.
+  (`W0248`) si `vers` nomme un disque d'une autre machine.
   [Référence](docs/reference-sauvegarde.md#dans-un-cluster).
-- **Copier sur le disque d'une autre machine du cluster** : nommez-le dans `vers`. Une machine piratée ne
-  peut pas y détruire ses anciennes copies : ce qu'elle efface reste 30 jours chez l'autre, et
-  `ruche restaurer --avant <date>` retrouve tout ce qui y était arrivé. Un témoin peut porter le disque, et
-  n'en lit rien. Le débit laisse la moitié du lien aux sites (`debit_max`), et une machine prend au plus
-  la moitié du disque (`part_max`). `ruche disque rendre` rend les copies d'une machine perdue.
-  [Référence](docs/reference-sauvegarde.md#sur-le-disque-dune-autre-machine).
-- **Les vieilles copies partent seules** : Ruche garde 7 jours, 4 semaines et 6 mois de copies pour
-  chaque service, et toujours la dernière complète. Ce qu'il retire reste 30 jours dans la `corbeille`
-  du dépôt et peut être remis. Si une copie rétrécit de plus de moitié, plus rien n'est retiré pour ce
-  service jusqu'à `ruche sauvegarde accepter <service>`, qui montre d'abord ce que vous acceptez ; de
-  même si ses données sont abîmées. Une horloge qui saute ne vide pas la corbeille. `ruche status` dit
-  quand le ménage n'y arrive plus. Au premier ménage, les copies déjà accumulées suivent la même règle.
-  [Référence](docs/reference-sauvegarde.md#le-ménage-des-vieilles-copies).
 - `ruche sauvegarde` montre où en sont les copies de chaque service, et `ruche sauvegarde lister`
   celles d'un service. `ruche apply` (`W0245`) et `ruche status` préviennent quand un service a des
   données et aucune sauvegarde. `ruche apply` prévient aussi quand `dossiers` ou `export` laisse un
@@ -198,6 +218,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   journaux à côté de l'application, joignable par `localhost`. Il démarre avant elle, s'arrête
   après elle, et est relancé seul s'il tombe. Il garde son image, ses limites et ses secrets.
   [Guide](docs/guide-depuis-kubernetes.md#plusieurs-conteneurs).
+- **Tâches planifiées** : un objet `tache` lance un programme à heure dite (`heure = "03:00"` et
+  un fuseau) ou toutes les tant de minutes, comme un CronJob de Kubernetes. Jamais deux fois en
+  même temps, arrêtée après `duree_max`, rattrapée au retour de la machine avec `rattrapage`.
+  `ruche tache` montre les 10 derniers résultats, `ruche tache lancer` la lance tout de suite.
+  Une tâche et un service d'un même projet ne peuvent pas porter le même nom (`R0833`).
+  [Guide](docs/guide-depuis-kubernetes.md#les-tâches-planifiées).
 
 ### Changé
 
@@ -234,7 +260,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
   déclaration, le premier `disque`, le premier service avec `[sauvegarde]`, `type`, `ephemere`,
-  `[demarrage]`, `relance_apres`, `[containers.x]` ou `copies`, ou le premier `--ensemble`, l'état ne
+  `[demarrage]`, `relance_apres`, `[containers.x]` ou `copies`, la première `tache`, ou le premier `--ensemble`, l'état ne
   se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**, même
   après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas
   en 0.5.0.

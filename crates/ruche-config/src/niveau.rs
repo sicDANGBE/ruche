@@ -27,6 +27,7 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Service.node", nouveau("node", 2)),
     ("Personne.node", nouveau("node", 2)),
     ("Config", nouveau("config", 2)),
+    ("Tache", nouveau("tache", 2)),
     ("Service.configs", nouveau("configs", 2)),
     ("Service.env_from", nouveau("env_de", 2)),
     // Sans `uid`, une personne a toujours des `cles`.
@@ -35,10 +36,10 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Disque", nouveau("disque", 2)),
     ("Service.genre", nouveau("type", 2)),
     ("Service.sauvegarde", nouveau("sauvegarde", 2)),
-    ("Service.sauvegarde.quand", nouveau("heure", 2)),
-    ("Disque.quand", nouveau("heure", 2)),
-    ("Disque.debit_max", nouveau("debit_max", 2)),
-    ("Disque.part_max", nouveau("part_max", 2)),
+    ("Service.sauvegarde.quand", nouveau("heure", 3)),
+    ("Disque.quand", nouveau("heure", 3)),
+    ("Disque.debit_max", nouveau("debit_max", 3)),
+    ("Disque.part_max", nouveau("part_max", 3)),
     ("Service.volumes.*.ephemere", nouveau("ephemere", 2)),
     ("Service.start", nouveau("demarrage", 2)),
     ("Service.copies", nouveau("copies", 2)),
@@ -79,11 +80,12 @@ fn requis_selon(o: &Object, table: &[(&str, Nouveaute)]) -> Option<Nouveaute> {
     employees.map(|(_, n)| *n).max_by_key(|n| n.niveau)
 }
 
-/// Vrai si ce chemin est une nouveauté, ou en fait partie.
-pub fn connue(chemin: &str) -> bool {
-    NOUVEAUTES.iter().any(|(motif, _)| {
-        apres(motif, chemin).is_some_and(|r| r.is_empty() || r.starts_with(['.', '=']))
-    })
+/// Niveau de ce chemin, s'il est une nouveauté ou en fait partie.
+pub fn niveau_de(chemin: &str) -> Option<u32> {
+    let dedans =
+        |motif| apres(motif, chemin).is_some_and(|r| r.is_empty() || r.starts_with(['.', '=']));
+    let trouvees = NOUVEAUTES.iter().filter(|(motif, _)| dedans(motif));
+    trouvees.map(|(_, n)| n.niveau).max()
 }
 
 /// Tous les chemins écrits par cet objet, et ses textes sous la forme
@@ -153,7 +155,9 @@ mod tests {
         ] {
             assert_eq!(apres(motif, autre), None, "{autre}");
         }
-        assert!(connue("Disque.lieu.Vm.machine=pc") && connue("Disque"));
-        assert!(!connue("Disques") && !connue("Service.volumes.data"));
+        assert_eq!(niveau_de("Disque.lieu.Vm.machine=pc"), Some(2));
+        assert_eq!(niveau_de("Disque.quand.Heure.fuseau=UTC"), Some(3));
+        assert_eq!(niveau_de("Disques"), None);
+        assert_eq!(niveau_de("Service.volumes.data"), None);
     }
 }

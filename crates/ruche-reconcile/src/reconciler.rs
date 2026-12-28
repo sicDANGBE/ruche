@@ -60,6 +60,10 @@ pub trait Driver {
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// État d'une instance.
     fn status(&self, id: &str) -> impl Future<Output = RuntimeState> + Send;
+    /// Code de sortie d'une instance finie ; `None` : tuée, ou inconnu.
+    fn exit_code(&self, _id: &str) -> Option<i32> {
+        None
+    }
     /// Demande l'arrêt.
     fn stop(&self, id: &str, grace: Duration) -> impl Future<Output = Result<(), String>> + Send;
     /// Relance les conteneurs ajoutés d'une instance en marche qui se sont
@@ -146,10 +150,10 @@ pub struct ServiceStatus {
 }
 
 /// Pourquoi un service attend un secret.
-struct Unresolved {
-    message: String,
+pub(crate) struct Unresolved {
+    pub(crate) message: String,
     /// Faux si Ruche est verrouillé : il l'est à chaque démarrage.
-    problem: bool,
+    pub(crate) problem: bool,
 }
 
 impl ServiceStatus {
@@ -218,10 +222,77 @@ struct Svc {
 
 /// Valeurs résolues d'un service.
 #[derive(Default)]
-struct Resolved {
-    env: Vec<(String, String)>,
-    files: Vec<(String, String)>,
-    added: Vec<Added>,
+pub(crate) struct Resolved {
+    pub(crate) env: Vec<(String, String)>,
+    pub(crate) files: Vec<(String, String)>,
+    pub(crate) added: Vec<Added>,
+}
+
+fn resolve_secret(
+    secrets: &impl Secrets,
+    spec: &ServiceSpec,
+    name: &Name,
+) -> Result<String, Unresolved> {
+    secrets
+        .resolve(&spec.namespace, name)
+        .map_err(|e| match e {
+            SecretError::Locked => Unresolved {
+                message: "en attente : ruche verrouillé (lancez `ruche unlock`)".into(),
+                problem: false,
+            },
+            SecretError::Awaited => Unresolved {
+                message: "en attente de ses secrets : aucune machine de confiance déverrouillée ne les a encore donnés".into(),
+                problem: false,
+            },
+            SecretError::Missing => Unresolved {
+                message: format!("en attente : secret « {name} » absent"),
+                problem: true,
+            },
+        })
+}
+
+fn resolve(secrets: &impl Secrets, spec: &ServiceSpec) -> Result<Resolved, Unresolved> {
+    let mut env = Vec::with_capacity(spec.env.len());
+    for (k, v) in &spec.env {
+        let val = match v {
+            EnvValue::Plain(s) => s.clone(),
+            EnvValue::Secret(name) => resolve_secret(secrets, spec, name)?,
+        };
+        env.push((k.clone(), val));
+    }
+    let files = spec
+        .secret_files
+        .iter()
+        .map(|(name, path)| Ok((path.clone(), resolve_secret(secrets, spec, name)?)))
+        .collect::<Result<_, Unresolved>>()?;
+    let mut added = Vec::with_capacity(spec.containers.len());
+    for name in spec.containers.keys() {
+        let Some(own) = spec.container(name) else {
+            continue;
+        };
+        let r = resolve(secrets, &own)?;
+        added.push(Added {
+            name: name.clone(),
+            spec: own,
+            env: r.env,
+            files: r.files,
+        });
+    }
+    Ok(Resolved { env, files, added })
+}
+
+/// Ce service avec ses `config`, et ses valeurs résolues.
+pub(crate) fn prepare(
+    secrets: &impl Secrets,
+    spec: &ServiceSpec,
+) -> Result<(Resolved, ServiceSpec), Unresolved> {
+    let full = spec
+        .with_configs(|n| secrets.config(&spec.namespace, n))
+        .map_err(|e| Unresolved {
+            message: format!("en attente : {e}"),
+            problem: true,
+        })?;
+    Ok((resolve(secrets, &full)?, full))
 }
 
 impl Svc {
@@ -315,13 +386,22 @@ fn pod_hash(spec: &ServiceSpec, values: &Resolved) -> String {
     blake3::hash(v.to_string().as_bytes()).to_hex()[..8].to_string()
 }
 
-/// Décompose `{préfixe}-{config}-{n}`.
-/// Préfixe de service d'un identifiant d'instance, comparable à
+/// Préfixe de service ou de tâche d'un identifiant d'instance, comparable à
 /// [`service_prefix`].
 pub fn instance_prefix(id: &str) -> Option<&str> {
-    parse_id(id).map(|(prefix, _, _)| prefix)
+    let service = parse_id(id).map(|(prefix, _, _)| prefix);
+    service.or_else(|| task_prefix(id))
 }
 
+/// De même, pour les seules exécutions de tâches : `{préfixe}-tache-{n}`. Le
+/// réconciliateur ne les prend pas pour des instances de service.
+pub fn task_prefix(id: &str) -> Option<&str> {
+    let (rest, n) = id.rsplit_once('-')?;
+    n.parse::<u64>().ok()?;
+    rest.strip_suffix("-tache")
+}
+
+/// Décompose `{préfixe}-{config}-{n}`.
 fn parse_id(id: &str) -> Option<(&str, &str, u64)> {
     let (rest, n) = id.rsplit_once('-')?;
     let (prefix, config) = rest.rsplit_once('-')?;
@@ -684,65 +764,9 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         }
     }
 
-    fn resolve_secret(&self, spec: &ServiceSpec, name: &Name) -> Result<String, Unresolved> {
-        self.secrets
-            .resolve(&spec.namespace, name)
-            .map_err(|e| match e {
-                SecretError::Locked => Unresolved {
-                    message: "en attente : ruche verrouillé (lancez `ruche unlock`)".into(),
-                    problem: false,
-                },
-                SecretError::Awaited => Unresolved {
-                    message: "en attente de ses secrets : aucune machine de confiance déverrouillée ne les a encore donnés".into(),
-                    problem: false,
-                },
-                SecretError::Missing => Unresolved {
-                    message: format!("en attente : secret « {name} » absent"),
-                    problem: true,
-                },
-            })
-    }
-
-    fn resolve(&self, spec: &ServiceSpec) -> Result<Resolved, Unresolved> {
-        let mut env = Vec::with_capacity(spec.env.len());
-        for (k, v) in &spec.env {
-            let val = match v {
-                EnvValue::Plain(s) => s.clone(),
-                EnvValue::Secret(name) => self.resolve_secret(spec, name)?,
-            };
-            env.push((k.clone(), val));
-        }
-        let files = spec
-            .secret_files
-            .iter()
-            .map(|(name, path)| Ok((path.clone(), self.resolve_secret(spec, name)?)))
-            .collect::<Result<_, Unresolved>>()?;
-        let mut added = Vec::with_capacity(spec.containers.len());
-        for name in spec.containers.keys() {
-            let Some(own) = spec.container(name) else {
-                continue;
-            };
-            let r = self.resolve(&own)?;
-            added.push(Added {
-                name: name.clone(),
-                spec: own,
-                env: r.env,
-                files: r.files,
-            });
-        }
-        Ok(Resolved { env, files, added })
-    }
-
     async fn reconcile(&mut self, prefix: &str, spec: &ServiceSpec, now: Duration) {
         // La version retenue pour un retour arrière garde ainsi ses réglages.
-        let full = spec
-            .with_configs(|n| self.secrets.config(&spec.namespace, n))
-            .map_err(|e| Unresolved {
-                message: format!("en attente : {e}"),
-                problem: true,
-            });
-        let ready = full.and_then(|s| Ok((self.resolve(&s)?, s)));
-        let (values, spec) = match ready {
+        let (values, spec) = match prepare(&self.secrets, spec) {
             Ok(r) => r,
             Err(why) => {
                 // Rien n'est arrêté : les instances en place continuent de servir.
@@ -816,7 +840,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         let target_values = if target_config == wanted {
             values
         } else {
-            self.resolve(&target_spec).unwrap_or_default()
+            resolve(&self.secrets, &target_spec).unwrap_or_default()
         };
         for a in actions {
             self.execute(prefix, a, &target_spec, &target_values, now)

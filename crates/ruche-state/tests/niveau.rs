@@ -25,6 +25,7 @@ fn each_level_journal_gives_the_same_state() {
     let journaux = [
         include_str!("niveaux/1.journal"),
         include_str!("niveaux/2.journal"),
+        include_str!("niveaux/3.journal"),
     ];
     assert_eq!(journaux.len(), NIVEAU as usize);
     journaux.into_iter().for_each(same_state);
