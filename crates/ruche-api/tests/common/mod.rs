@@ -35,6 +35,9 @@ pub fn service_toml(ns: &str, name: &str) -> String {
 /// Mot de passe des copies donné par [`FakeSealer`].
 pub const COPIES: &str = "mot-de-passe-des-copies";
 
+/// Machines dont la clé a été demandée, donc créée au besoin.
+pub static DONNES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
 pub struct FakeSealer {
     pub locked: bool,
 }
@@ -53,14 +56,18 @@ impl Sealer for FakeSealer {
         self.locked
     }
     /// Accepte les parts `a` et `b`.
-    fn copy_password<'a>(&'a self, shares: &'a [String]) -> CopyPassword<'a> {
-        Box::pin(async move {
-            match shares {
-                _ if self.locked => Err(CleCopieError::Verrouille),
-                [a, b] if a == "a" && b == "b" => Ok((3, COPIES.to_owned().into())),
-                _ => Err(CleCopieError::Parts("parts fausses".into())),
-            }
-        })
+    fn copy_machine(&self, shares: &[String], autre: Option<&Name>) -> Result<u64, CleCopieError> {
+        match (shares, autre.map(Name::as_str)) {
+            _ if self.locked => Err(CleCopieError::Verrouille),
+            ([a, b], None) if a == "a" && b == "b" => Ok(3),
+            ([a, b], Some("pc")) if a == "a" && b == "b" => Ok(4),
+            ([a, b], Some(n)) if a == "a" && b == "b" => Err(CleCopieError::Machine(n.into())),
+            _ => Err(CleCopieError::Parts("parts fausses".into())),
+        }
+    }
+    fn copy_password<'a>(&'a self, _: &'a [String], machine: u64) -> CopyPassword<'a> {
+        DONNES.lock().unwrap().push(machine);
+        Box::pin(async { Ok(COPIES.to_owned().into()) })
     }
     fn seal_label(
         &self,

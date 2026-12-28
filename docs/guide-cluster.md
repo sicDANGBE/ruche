@@ -244,6 +244,7 @@ machines inscrites **depuis** la sauvegarde sont à inscrire à nouveau, et cell
 |---|---|
 | `attend d'être inscrite` | `ruche node add` n'a pas été lancé sur la machine maître, ou avec une autre carte |
 | `n'a pas de copie de l'état : elle a déjà ses propres services` | cette version ne sait pas les réunir : supprimez-les, ou laissez-la reliée ainsi |
+| `n'a pas de copie de l'état : elle a déjà ses propres sauvegardes` | ses copies ne s'ouvriraient plus : voir le [guide des sauvegardes](guide-sauvegarde.md#entrer-dans-un-cluster-en-sortir) |
 | `sa copie ne suit plus` | version trop ancienne : mettez-la à jour |
 | `sa copie diffère … même refaite` | disque ou mémoire de cette machine |
 | `absent` | la machine est éteinte, ou aucune des deux ne joint l'autre : port 443, adresses (`ruche node --json`) |

@@ -646,18 +646,22 @@ pub enum SauvegardeAction {
     /// Affiche le mot de passe des copies, contre 2 parts de la clé maître.
     ///
     /// Le programme `restic` ouvre alors les copies sans Ruche. Ce mot de passe
-    /// ouvre à lui seul toutes les copies de cette machine : ne le gardez pas,
+    /// ouvre à lui seul toutes les copies de la machine : ne le gardez pas,
     /// 2 parts le redonnent. `ruche rekey` ne le change pas.
     #[command(after_help = "Exemples :
   sudo ruche sauvegarde cle                          les copies de cette machine
+  sudo ruche sauvegarde cle --machine pc             celles d'une autre machine du cluster
   sudo ruche sauvegarde cle --depuis /mnt/usb/ruche  tout a brûlé sauf ce disque
 
-Le mot de passe est seul sur la sortie standard. Voir docs/guide-sauvegarde.md.")]
+Vers un fichier ou un tube, la sortie standard ne reçoit que le mot de passe. Voir docs/guide-sauvegarde.md.")]
     Cle {
         /// Dossier d'un dépôt : lit sa clé dans son fichier `ruche.cle`, sans
         /// démon ni installation.
         #[arg(long, value_name = "DOSSIER", value_hint = clap::ValueHint::DirPath)]
         depuis: Option<PathBuf>,
+        /// Autre machine du cluster : son nom, ou son numéro si elle en est sortie.
+        #[arg(long, value_name = "NOM", conflicts_with = "depuis")]
+        machine: Option<ruche_core::Name>,
     },
 }
 
@@ -785,11 +789,13 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Init { .. }
         | Commande::Server { .. }
         | Commande::Sauvegarde {
-            action: SauvegardeAction::Cle { depuis: Some(_) },
+            action: SauvegardeAction::Cle {
+                depuis: Some(_), ..
+            },
         } => return None,
         Commande::Sauvegarde {
-            action: SauvegardeAction::Cle { depuis: None },
-        } => sauvegarde::cle(&api).await,
+            action: SauvegardeAction::Cle { machine, .. },
+        } => sauvegarde::cle(&api, machine.as_ref()).await,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
         Commande::Join { annuler: true, .. } => noeud::cancel(&api).await,

@@ -162,6 +162,7 @@ fn main() -> ExitCode {
                 action:
                     SauvegardeAction::Cle {
                         depuis: Some(depot),
+                        ..
                     },
             } => return coffre::cle::hors_ligne(depot).await,
             _ => Err("commande inattendue".into()),

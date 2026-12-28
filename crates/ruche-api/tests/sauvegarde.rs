@@ -5,14 +5,18 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::{Broken, COPIES, admin, member, start};
+use common::{Broken, COPIES, DONNES, admin, member, start};
 use ruche_api::ApiClient;
 
 const CLE: &str = "/v1/sauvegarde/cle";
 
 async fn demander(socket: &Path, parts: &str) -> (u16, String) {
+    demander_a(socket, CLE, parts).await
+}
+
+async fn demander_a(socket: &Path, chemin: &str, parts: &str) -> (u16, String) {
     let c = ApiClient::new(socket);
-    let r = c.request("POST", CLE, Some(parts.into()), &[]).await;
+    let r = c.request("POST", chemin, Some(parts.into()), &[]).await;
     let (s, b) = r.unwrap();
     (s, String::from_utf8(b.to_vec()).unwrap())
 }
@@ -43,10 +47,24 @@ async fn password_needs_an_admin_two_shares_and_a_written_trace() {
         assert_eq!(s, statut, "{b}");
         assert!(b.contains(code), "{b}");
         assert!(!b.contains(COPIES), "{b}");
+        // Aucune clé créée sans trace, ni pour qui n'y a pas droit.
+        assert_eq!(*DONNES.lock().unwrap(), [3], "{code}");
     }
 
     let audit = std::fs::read_to_string(&env.audit).unwrap();
     assert_eq!(audit.matches("sauvegarde-cle").count(), 5, "{audit}");
     assert!(audit.contains(r#"{"machine":3}"#), "{audit}");
     assert!(!audit.contains(COPIES), "{audit}");
+
+    // Une autre machine du cluster.
+    let autre = |q: &'static str| {
+        let socket = env.socket.clone();
+        async move { demander_a(&socket, &format!("{CLE}?{q}"), "a\nb").await }
+    };
+    let (s, b) = autre("machine=pc").await;
+    assert!(s == 200 && b.contains(r#""machine":4"#), "{b}");
+    let (s, b) = autre("machine=nas").await;
+    assert!(s == 404 && b.contains("R1719") && b.contains("nas"), "{b}");
+    assert_eq!(autre("qui=pc").await.0, 400);
+    assert_eq!(*DONNES.lock().unwrap(), [3, 4]);
 }

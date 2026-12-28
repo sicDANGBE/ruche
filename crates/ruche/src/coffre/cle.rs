@@ -12,13 +12,12 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use data_encoding::BASE64;
-use ruche_api::Locked;
+use ruche_api::{Locked, MotDePasse};
 use ruche_coffre::{Dossier, Support};
 use ruche_secrets::{MasterKey, SecretError, Share, WrappedKey};
 use ruche_state::StateNode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zeroize::Zeroizing;
 
 use crate::keyring::{self, Keyring};
 
@@ -77,14 +76,14 @@ struct Contenu {
 }
 
 /// Le mot de passe que cette clé donne.
-pub fn deriver(maitre: &MasterKey, cle: &WrappedKey) -> Result<Zeroizing<String>, SecretError> {
+pub fn deriver(maitre: &MasterKey, cle: &WrappedKey) -> Result<MotDePasse, SecretError> {
     let brut = ruche_secrets::derive_key(maitre, cle, ETIQUETTE)?;
-    Ok(Zeroizing::new(BASE64.encode(&*brut)))
+    Ok(BASE64.encode(&*brut).into())
 }
 
 /// Mot de passe des copies d'une machine ; sa clé est créée au premier appel.
 #[allow(dead_code)] // branché avec la copie (tâche 7)
-pub async fn mot_de_passe(ring: &Keyring, machine: u64) -> Result<Zeroizing<String>, Locked> {
+pub async fn mot_de_passe(ring: &Keyring, machine: u64) -> Result<MotDePasse, Locked> {
     let (maitre, cle) = ring.copie(machine).await?;
     deriver(&maitre, &cle).map_err(|_| Locked)
 }
@@ -145,7 +144,7 @@ fn lire(octets: &[u8]) -> Result<(u64, WrappedKey), FichierError> {
 pub fn depuis_parts(
     parts: &[Share],
     contenu: &[u8],
-) -> Result<(MasterKey, Zeroizing<String>), FichierError> {
+) -> Result<(MasterKey, MotDePasse), FichierError> {
     let (_, cle) = lire(contenu)?;
     let maitre = ruche_secrets::unlock_wrapped(parts, &cle).map_err(FichierError::Parts)?;
     let mot = deriver(&maitre, &cle).map_err(FichierError::Parts)?;
@@ -175,7 +174,7 @@ pub async fn hors_ligne(depot: &Path) -> ExitCode {
     };
     match depuis_parts(&parts, &contenu) {
         Ok((_, mot)) => {
-            ruche_cli::montrer_cle_copies(&mot, machine, Some(depot));
+            ruche_cli::montrer_cle_copies(&mot, machine, Some(depot)).await;
             ExitCode::SUCCESS
         }
         Err(e) => refuser(e.json()),

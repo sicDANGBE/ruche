@@ -71,6 +71,7 @@ const EMPREINTES: usize = 64;
 /// Attente du remplaçant, à l'arrêt du maître.
 const RELEVE: Duration = Duration::from_secs(3);
 const SERVICES: &str = "elle a déjà ses propres services";
+const COPIES: &str = "elle a déjà ses propres sauvegardes";
 /// Attente de la marraine par `ruche join`, avant de rendre la main.
 const PATIENCE: Duration = Duration::from_secs(3);
 
@@ -850,6 +851,15 @@ impl Cluster {
                 "rien n'a changé ; une prochaine version de Ruche saura les garder",
             ));
         }
+        if let Some(quoi) = self.a_des_copies() {
+            return Err(NoeudError::new(
+                "R1503",
+                format!(
+                    "cette machine a déjà {quoi} : dans un cluster, elle ne saurait plus ouvrir ses copies"
+                ),
+                "rien n'a changé. Sans copie à garder : `ruche delete disque <nom> -n plateforme` si elle n'a encore aucune clé de copie, sinon réinstallez-la, puis rejoignez et redéclarez ses disques",
+            ));
+        }
         Ok(())
     }
 
@@ -1170,6 +1180,7 @@ impl Cluster {
                 return Err("cette machine a créé le cluster".into());
             }
             Forme::Seule if self.a_des_services() => return Err(SERVICES.into()),
+            Forme::Seule if self.a_des_copies().is_some() => return Err(COPIES.into()),
             forme => {
                 self.state.copie_neuve(id, temoin).await.map_err(texte)?;
                 match forme {
@@ -1197,6 +1208,16 @@ impl Cluster {
         let objets = [Kind::Service, Kind::Secret, Kind::Porte, Kind::Envol];
         let etat = self.state.read();
         objets.iter().any(|k| !etat.list(*k, None).is_empty())
+    }
+
+    /// Ce qui serait perdu en prenant l'état du cluster : sa clé de copie reste
+    /// dans l'état d'avant, et le cluster lui en donnerait une autre.
+    fn a_des_copies(&self) -> Option<&'static str> {
+        let etat = self.state.read();
+        if !etat.list(Kind::Disque, None).is_empty() {
+            return Some("un disque de sauvegarde");
+        }
+        crate::keyring::a_une_copie(&etat).then_some("une clé de copie")
     }
 
     async fn changer_ordre(&self, noms: &[String]) -> Result<(), NoeudError> {

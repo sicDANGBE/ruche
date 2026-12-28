@@ -12,7 +12,7 @@ use ruche_core::{Name, NamespacePath};
 use ruche_reconcile::SecretError;
 use ruche_reprise::{CLE, Coffre, Contenu, Reserve};
 use ruche_secrets::{MasterCheck, MasterKey, Sealed, Share, WrappedKey};
-use ruche_state::{Command, StateNode};
+use ruche_state::{Command, Registre, StateNode, Store};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -112,10 +112,38 @@ fn copie_blob(machine: u64) -> String {
     format!("{COPIE}{machine}")
 }
 
-/// Clé de copie enveloppée d'une machine, lue dans l'état ; `None` si elle n'a
-/// jamais été créée.
+/// Un changement de clé maître n'a pas fini de ré-emballer.
+const EN_COURS: &str = "rekey/en-cours";
+
+/// Tours laissés à une clé pour être créée, ou rattrapée par un changement.
+const ESSAIS: usize = 4;
+
+/// Marque d'une clé créée en cluster, tant qu'elle n'a pas servi.
+fn neuve(blob: &str) -> String {
+    format!("neuve/{blob}")
+}
+
+fn plein(state: &Store, blob: &str) -> bool {
+    state.blob(blob).is_some_and(|b| !b.is_empty())
+}
+
+fn lue(state: &Store, blob: &str) -> Option<WrappedKey> {
+    WrappedKey::from_bytes(state.blob(blob)?).ok()
+}
+
+/// La clé, si elle peut servir : une clé neuve sera peut-être refaite.
+fn posee(state: &Store, blob: &str) -> Option<WrappedKey> {
+    lue(state, blob).filter(|_| !plein(state, &neuve(blob)))
+}
+
+/// Clé de copie enveloppée d'une machine ; `None` si l'état lu ici n'en a pas.
 pub fn copie_enveloppee(state: &StateNode, machine: u64) -> Option<WrappedKey> {
-    WrappedKey::from_bytes(state.read().blob(&copie_blob(machine))?).ok()
+    posee(&state.read(), &copie_blob(machine))
+}
+
+/// Vrai si l'état garde la clé de copie d'une machine.
+pub fn a_une_copie(state: &Store) -> bool {
+    state.blob_keys(COPIE).any(|k| plein(state, k))
 }
 
 /// Lit des parts recopiées ; l'erreur dit laquelle est illisible.
@@ -320,7 +348,7 @@ impl Keyring {
     }
 
     fn wrapped(&self, blob: &str) -> Option<WrappedKey> {
-        WrappedKey::from_bytes(self.state.read().blob(blob)?).ok()
+        lue(&self.state.read(), blob)
     }
 
     /// Clé du namespace, créée et enregistrée au besoin (déverrouillé seulement).
@@ -328,26 +356,58 @@ impl Keyring {
         self.ensure(nskey_blob(ns)).await
     }
 
+    /// En cluster, une autre machine change peut-être la clé maître pendant
+    /// cette création : la clé naît marquée « neuve », et ne sert qu'une fois
+    /// relue sous la clé maître en service. Sinon elle est refaite.
     async fn ensure(&self, blob: String) -> Result<WrappedKey, Locked> {
-        if let Some(k) = self.wrapped(&blob) {
+        if let Some(k) = posee(&self.state.read(), &blob) {
             return Ok(k);
         }
         // Une clé enveloppée par l'ancienne clé maître pendant qu'on en change
         // serait perdue.
         let _writing = self.writing.lock().await;
-        if let Some(k) = self.wrapped(&blob) {
-            return Ok(k);
+        for _ in 0..ESSAIS {
+            self.master().ok_or(Locked)?;
+            // Absente ici ne veut pas dire jamais créée.
+            self.state.barriere().await.map_err(|_| Locked)?;
+            // Avant l'état : le prendre d'abord bloquerait un lecteur.
+            let masters = self.masters().clone();
+            let (master, marquee, en_cours) = {
+                let state = self.state.read();
+                if let Some(k) = posee(&state, &blob) {
+                    return Ok(k);
+                }
+                let preuve = lue(&state, &nskey_blob(&platform_ns())).ok_or(Locked)?;
+                let mut ouvre = masters.iter().filter(|m| ruche_secrets::opens(m, &preuve));
+                let master = ouvre.next().cloned().ok_or(Locked)?;
+                (master, lue(&state, &blob), plein(&state, EN_COURS))
+            };
+            match marquee {
+                Some(k) if ruche_secrets::opens(&master, &k) => {
+                    let ordre = Command::PutBlob {
+                        key: neuve(&blob),
+                        value: Vec::new(),
+                    };
+                    self.state.write(ordre).await.map_err(|_| Locked)?;
+                    return Ok(k);
+                }
+                // Peut-être sur le point d'être ré-emballée : ne pas la remplacer.
+                Some(_) if en_cours => return Err(Locked),
+                _ => {}
+            }
+            let k = ruche_secrets::new_namespace_key(&master).map_err(|_| Locked)?;
+            let mut ordre = vec![(blob.clone(), k.to_bytes())];
+            let seule = !self.state.en_cluster();
+            if !seule {
+                ordre.push((neuve(&blob), vec![1]));
+            }
+            let ordre = Command::PutBlobs(ordre);
+            self.state.write(ordre).await.map_err(|_| Locked)?;
+            if seule {
+                return Ok(k);
+            }
         }
-        let master = self.master().ok_or(Locked)?;
-        let k = ruche_secrets::new_namespace_key(&master).map_err(|_| Locked)?;
-        self.state
-            .write(Command::PutBlob {
-                key: blob,
-                value: k.to_bytes(),
-            })
-            .await
-            .map_err(|_| Locked)?;
-        Ok(k)
+        Err(Locked)
     }
 
     /// Clé de copie d'une machine, créée et enregistrée au besoin, et la clé
@@ -388,19 +448,17 @@ impl Keyring {
     /// laisse tout sous l'ancienne clé ou tout sous la nouvelle.
     async fn swap(&self, new: &MasterKey) -> Result<(), RekeyError> {
         let _writing = self.writing.lock().await;
-        let old = self.master().ok_or(RekeyError::Locked)?;
-        let wrapped = {
-            let state = self.state.read();
-            let keys = state.blob_keys(NSKEY).chain(state.blob_keys(COPIE));
-            let all = keys.map(|k| {
-                let w = WrappedKey::from_bytes(state.blob(k).unwrap_or_default())?;
-                let w = ruche_secrets::rewrap(&old, new, &w)?;
-                Ok((k.to_owned(), w.to_bytes()))
-            });
-            all.collect::<Result<Vec<_>, ruche_secrets::SecretError>>()
-        };
+        self.master().ok_or(RekeyError::Locked)?;
         // Rien n'est encore écrit : l'ancienne clé reste seule en service.
-        let wrapped = wrapped.map_err(|e| RekeyError::Unchanged(e.to_string()))?;
+        let inchange = |e: String| RekeyError::Unchanged(e);
+        // Une clé pas encore lue ici resterait sous l'ancienne clé maître.
+        (self.state.barriere().await).map_err(|e| inchange(e.to_string()))?;
+        let old = self.master().ok_or(RekeyError::Locked)?;
+        let mut wrapped = self.emballer(new).map_err(inchange)?;
+        let cluster = self.state.en_cluster();
+        if cluster {
+            wrapped.push((EN_COURS.into(), vec![1]));
+        }
         // Les deux en réserve pendant l'écriture : après un plantage, l'état dit
         // laquelle sert.
         let neuf = self.confier(new);
@@ -409,9 +467,64 @@ impl Keyring {
         // les deux clés en mémoire, et l'état dira laquelle sert.
         let done = self.state.write(Command::PutBlobs(wrapped)).await;
         done.map_err(|e| RekeyError::Unknown(e.to_string()))?;
+        if cluster {
+            self.rattraper(new).await.map_err(RekeyError::Unknown)?;
+        }
         self.set_masters(vec![new.clone()]);
         self.remplacer_depot(neuf);
         Ok(())
+    }
+
+    /// Les clés de l'état sous une clé maître connue ici, ré-emballées par
+    /// `new`. Une clé que rien n'ouvre arrête tout, sauf si elle est neuve :
+    /// elle n'a jamais servi et sera refaite.
+    fn emballer(&self, new: &MasterKey) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let masters = self.masters().clone();
+        let state = self.state.read();
+        let mut faites = Vec::new();
+        for k in state.blob_keys(NSKEY).chain(state.blob_keys(COPIE)) {
+            let octets = state.blob(k).unwrap_or_default();
+            if octets.is_empty() {
+                continue;
+            }
+            let w = WrappedKey::from_bytes(octets).map_err(|e| format!("{k} : {e}"))?;
+            if ruche_secrets::opens(new, &w) {
+                continue;
+            }
+            let Some(old) = masters.iter().find(|m| ruche_secrets::opens(m, &w)) else {
+                if plein(&state, &neuve(k)) {
+                    continue;
+                }
+                return Err(format!("{k} : la clé maître en service ne l'ouvre pas"));
+            };
+            let w = ruche_secrets::rewrap(old, new, &w).map_err(|e| format!("{k} : {e}"))?;
+            faites.push((k.to_owned(), w.to_bytes()));
+        }
+        Ok(faites)
+    }
+
+    /// Après l'écriture de `new` : ré-emballe les clés qu'une autre machine a
+    /// créées entre la lecture et l'écriture. Celles qui arrivent plus tard ne
+    /// servent pas : leur machine voit que la clé maître a changé.
+    async fn rattraper(&self, new: &MasterKey) -> Result<(), String> {
+        let mut echec = String::new();
+        for _ in 0..ESSAIS {
+            if let Err(e) = self.state.barriere().await {
+                echec = e.to_string();
+                continue;
+            }
+            let preuve = self.ns_key(&platform_ns());
+            if !preuve.is_some_and(|p| ruche_secrets::opens(new, &p)) {
+                return Err("une autre machine a changé la clé maître en même temps".into());
+            }
+            let mut reste = self.emballer(new)?;
+            reste.push((EN_COURS.into(), Vec::new()));
+            match self.state.write(Command::PutBlobs(reste)).await {
+                Ok(_) => return Ok(()),
+                Err(e) => echec = e.to_string(),
+            }
+        }
+        Err(echec)
     }
 }
 
@@ -472,29 +585,48 @@ impl Sealer for Keyring {
         Ok(())
     }
 
-    fn copy_password<'a>(&'a self, shares: &'a [String]) -> CopyPassword<'a> {
-        Box::pin(async move {
-            if self.state.est_temoin() {
-                return Err(CleCopieError::Temoin);
+    fn copy_machine(&self, shares: &[String], autre: Option<&Name>) -> Result<u64, CleCopieError> {
+        if self.state.est_temoin() {
+            return Err(CleCopieError::Temoin);
+        }
+        self.combine(shares).map_err(CleCopieError::Parts)?;
+        let vue = self.state.vue();
+        let ici = vue.map_err(|e| CleCopieError::Echec(e.to_string()))?.id;
+        let Some(nom) = autre else {
+            if copie_enveloppee(&self.state, ici).is_some() {
+                return Ok(ici);
             }
-            let master = self.combine(shares).map_err(CleCopieError::Parts)?;
+            // Sans disque déclaré, rien n'entre dans l'état.
+            if self.state.read().list(Kind::Disque, None).is_empty() {
+                return Err(CleCopieError::SansDisque);
+            }
+            if self.is_locked() {
+                return Err(CleCopieError::Verrouille);
+            }
+            return Ok(ici);
+        };
+        let registre = Registre::lire(&self.state.read());
+        let nommee = registre.and_then(|r| r.nommee(nom.as_str()).map(|m| m.id));
+        // Sortie du cluster, une machine n'a plus que son numéro.
+        nommee
+            .or_else(|| nom.as_str().parse().ok())
+            .filter(|n| copie_enveloppee(&self.state, *n).is_some())
+            .ok_or_else(|| CleCopieError::Machine(nom.to_string()))
+    }
+
+    fn copy_password<'a>(&'a self, shares: &'a [String], machine: u64) -> CopyPassword<'a> {
+        Box::pin(async move {
             let echec = |e: String| CleCopieError::Echec(e);
-            let machine = self.state.vue().map_err(|e| echec(e.to_string()))?.id;
-            if copie_enveloppee(&self.state, machine).is_none() {
-                // Sans disque déclaré, rien n'entre dans l'état.
-                if self.state.read().list(Kind::Disque, None).is_empty() {
-                    return Err(CleCopieError::SansDisque);
-                }
-                if self.is_locked() {
-                    return Err(CleCopieError::Verrouille);
-                }
+            let ici = self.state.vue().map_err(|e| echec(e.to_string()))?.id;
+            // Chaque machine crée sa clé elle-même : deux en feraient deux.
+            if copie_enveloppee(&self.state, machine).is_none() && machine == ici {
                 let faite = self.copie(machine).await;
                 faite.map_err(|_| echec("elle n'a pas pu être enregistrée".into()))?;
             }
+            let master = self.combine(shares).map_err(CleCopieError::Parts)?;
             let cle = copie_enveloppee(&self.state, machine)
                 .ok_or_else(|| echec("elle vient de disparaître".into()))?;
-            let mot = cle::deriver(&master, &cle).map_err(|e| echec(e.to_string()))?;
-            Ok((machine, mot))
+            cle::deriver(&master, &cle).map_err(|e| echec(e.to_string()))
         })
     }
 
@@ -622,6 +754,9 @@ pub async fn init_keys(state: &StateNode) -> Result<([Share; 3], MasterCheck), S
 }
 
 #[cfg(test)]
+mod croise;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use ruche_reprise::essai::Systemd;
     use ruche_state::Options;
@@ -744,7 +879,7 @@ pub(crate) mod tests {
     async fn copy_password_needs_a_disk_and_two_right_shares() {
         let e = Env::new().await;
         // Sans disque déclaré, rien n'entre dans l'état.
-        let r = e.ring.copy_password(&e.shares[..2]).await;
+        let r = e.ring.copy_machine(&e.shares[..2], None);
         assert_eq!(r, Err(CleCopieError::SansDisque));
         assert!(copie_enveloppee(&e.state, 1).is_none());
 
@@ -752,17 +887,23 @@ pub(crate) mod tests {
         let put = Command::Put(Box::new(o.object));
         e.state.write(put).await.unwrap();
         // Des parts fausses ne créent rien non plus.
-        let r = e.ring.copy_password(&e.shares[..1]).await;
+        let r = e.ring.copy_machine(&e.shares[..1], None);
         assert!(matches!(r, Err(CleCopieError::Parts(_))), "{r:?}");
-        let r = e.restarted().copy_password(&e.shares[..2]).await;
+        let r = e.restarted().copy_machine(&e.shares[..2], None);
         assert_eq!(r, Err(CleCopieError::Verrouille), "clé à créer");
         assert!(copie_enveloppee(&e.state, 1).is_none());
 
-        let mot = e.ring.copy_password(&e.shares[..2]).await.unwrap();
-        assert_eq!(mot.0, 1);
-        assert_eq!(mot.1, cle::mot_de_passe(&e.ring, 1).await.unwrap());
+        assert_eq!(e.ring.copy_machine(&e.shares[..2], None), Ok(1));
+        assert!(
+            copie_enveloppee(&e.state, 1).is_none(),
+            "vérifier ne crée rien"
+        );
+        let mot = e.ring.copy_password(&e.shares[..2], 1).await.unwrap();
+        assert_eq!(mot, cle::mot_de_passe(&e.ring, 1).await.unwrap());
         // La clé existe : les parts suffisent, même verrouillé.
-        let r = e.restarted().copy_password(&e.shares[1..]).await;
+        let ferme = e.restarted();
+        assert_eq!(ferme.copy_machine(&e.shares[1..], None), Ok(1));
+        let r = ferme.copy_password(&e.shares[1..], 1).await;
         assert_eq!(r, Ok(mot));
     }
 
@@ -775,7 +916,7 @@ pub(crate) mod tests {
         for machine in [1, 2] {
             assert_eq!(cle::mot_de_passe(&e.ring, machine).await, Err(Locked));
         }
-        let r = e.ring.copy_password(&e.shares[..2]).await;
+        let r = e.ring.copy_machine(&e.shares[..2], None);
         assert_eq!(r, Err(CleCopieError::Temoin));
         assert!(copie_enveloppee(&e.state, 2).is_none());
     }

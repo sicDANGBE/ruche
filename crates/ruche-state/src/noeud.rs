@@ -207,6 +207,8 @@ pub struct StateNode {
     /// Dernier numéro d'ordre donné. Tenu jusqu'à la réponse : un ordre arrivé
     /// après le suivant serait refusé.
     suite: tokio::sync::Mutex<u64>,
+    /// Tenu d'un bout à l'autre d'une [`StateNode::barriere`].
+    barriere: tokio::sync::Mutex<()>,
     /// Dernière inscription d'audit demandée par chaque autre machine.
     inscriptions: Mutex<BTreeMap<u64, std::time::Instant>>,
 }
@@ -423,6 +425,7 @@ impl StateNode {
             incompris: AtomicBool::new(false),
             identite: RwLock::default(),
             suite: tokio::sync::Mutex::default(),
+            barriere: tokio::sync::Mutex::default(),
             inscriptions: Mutex::default(),
         };
         noeud.ouvrir(node_id).await?;
@@ -917,6 +920,41 @@ impl StateNode {
             self.ecrire(m).await?;
         }
         self.ecrire(cmd).await
+    }
+
+    /// Attend que tout ce que le cluster a écrit avant cet appel se lise ici.
+    /// À faire avant de conclure qu'une chose absente n'a jamais existé : une
+    /// copie en retard ne le sait pas. Sans effet sur une machine seule.
+    pub async fn barriere(&self) -> Result<(), StateError> {
+        if !self.en_cluster() {
+            return Ok(());
+        }
+        let _seule = self.barriere.lock().await;
+        let cle = format!("cluster/barriere/{}", self.vue()?.id);
+        let maintenant = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        // Jamais la valeur d'avant, même si l'heure a reculé.
+        let avant = self.read().blob(&cle).map(<[u8]>::to_vec);
+        let valeur = [maintenant, maintenant + 1]
+            .map(|n| n.to_be_bytes().to_vec())
+            .into_iter()
+            .find(|v| avant.as_ref() != Some(v))
+            .unwrap_or_default();
+        let ordre = Command::PutBlob {
+            key: cle.clone(),
+            value: valeur.clone(),
+        };
+        self.write(ordre).await?;
+        // Écrit ne veut pas dire lu ici : seule cette valeur le prouve.
+        let limite = tokio::time::Instant::now() + self.opts.election / 3;
+        while self.read().blob(&cle) != Some(&valeur[..]) {
+            if tokio::time::Instant::now() > limite {
+                return Err(raft_err("la copie de cette machine est en retard"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
     }
 
     async fn ecrire(&self, cmd: Command) -> Result<Applied, StateError> {

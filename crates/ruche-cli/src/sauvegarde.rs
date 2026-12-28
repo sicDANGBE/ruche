@@ -4,23 +4,28 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use ruche_api::ApiClient;
+use ruche_core::Name;
 
 use crate::debug::printable;
 use crate::fail;
-use crate::master::{give_up, read_shares, send};
-use crate::mfa::refused;
+use crate::master::{Screen, give_up, line, read_shares, send};
+use crate::mfa::{Echo, refused};
 
-pub(crate) async fn cle(api: &ApiClient) -> ExitCode {
+pub(crate) async fn cle(api: &ApiClient, machine: Option<&Name>) -> ExitCode {
     let what = "Collez 2 parts de la clé maître, une par ligne";
     let Some(shares) = read_shares(what, true).await else {
         give_up("Rien n'a été affiché.");
     };
-    match send(api, "/v1/sauvegarde/cle", &shares).await {
+    let mut chemin = "/v1/sauvegarde/cle".to_owned();
+    if let Some(nom) = machine {
+        chemin = format!("{chemin}?machine={nom}");
+    }
+    match send(api, &chemin, &shares).await {
         Ok((200, v)) => {
             let Some(mot) = v["mot_de_passe"].as_str() else {
                 return fail("réponse du démon illisible");
             };
-            montrer(mot, v["machine"].as_u64().unwrap_or_default(), None);
+            montrer(mot, v["machine"].as_u64().unwrap_or_default(), None).await;
             ExitCode::SUCCESS
         }
         Ok((_, v)) => refused(&v),
@@ -28,16 +33,26 @@ pub(crate) async fn cle(api: &ApiClient) -> ExitCode {
     }
 }
 
-/// Affiche le mot de passe des copies d'une machine, seul sur la sortie
-/// standard, et comment s'en servir.
-pub fn montrer(mot_de_passe: &str, machine: u64, depot: Option<&Path>) {
+/// Affiche le mot de passe des copies d'une machine, puis comment s'en servir :
+/// sur le second écran dans un terminal, seul sur la sortie standard sinon.
+pub async fn montrer(mot_de_passe: &str, machine: u64, depot: Option<&Path>) {
     let depot = depot.map_or("<dossier du dépôt>".into(), |d| {
         citer(&printable(&d.display().to_string()))
     });
+    let screen = Screen::open();
     eprintln!("Mot de passe des copies de la machine numéro {machine} :");
     eprintln!();
     println!("{mot_de_passe}");
     eprintln!();
+    if screen.0 {
+        let _echo = Echo::off();
+        eprint!("Entrée quand il est copié (il disparaîtra de l'écran) : ");
+        if line().await.is_none() {
+            drop((_echo, screen));
+            give_up("Le mot de passe est effacé de l'écran.");
+        }
+    }
+    drop(screen);
     eprintln!("⚠ Il ouvre à lui seul toutes les copies de cette machine, même après un");
     eprintln!("  `ruche rekey`. Ne le gardez pas et ne l'envoyez pas : 2 parts le redonnent.");
     eprintln!();

@@ -31,7 +31,7 @@ pub use noeud::{
     SansNoeuds, Sauvegarde, Sauvetage,
 };
 pub use rekey::RekeyError;
-pub use sauvegarde::CleCopieError;
+pub use sauvegarde::{CleCopieError, MotDePasse};
 pub use server::{
     ApiContext, CopyPassword, EtatReprise, Locked, Refusals, Resolver, Sealer, Validator, serve,
 };

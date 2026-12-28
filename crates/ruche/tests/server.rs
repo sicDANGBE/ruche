@@ -512,6 +512,31 @@ fn restic(depot: &Path, mot: &str, args: &[&str]) -> std::process::Output {
         .expect("le programme `restic` doit être installé (apt install restic)")
 }
 
+/// Un disque pas encore réécrit s'ouvre avec les anciennes parts : ne jamais
+/// dire de les détruire.
+#[test]
+fn rekey_says_to_keep_the_old_shares_while_disks_need_them() {
+    for disque in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, shares) = with_disk(dir.path());
+        if !disque {
+            let mut c = ruche(&d.socket);
+            c.args(["delete", "disque", "coffre", "-n", "plateforme"]);
+            c.assert().success();
+        }
+        let (mut client, new) = rekey_to_confirmation(&d.socket, &shares);
+        let mut stdin = client.stdin.take().unwrap();
+        writeln!(stdin, "{}\n{}", new[0], new[1]).unwrap();
+        drop(stdin);
+        let o = client.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        let dit = String::from_utf8(o.stdout).unwrap();
+        assert_eq!(dit.contains("détruisez les deux"), !disque, "{dit}");
+        assert_eq!(dit.contains("coffre"), disque, "{dit}");
+        assert_eq!(dit.contains("gardez les anciennes parts"), disque, "{dit}");
+    }
+}
+
 /// Avec le démon, puis sans lui ni ses données : le vrai restic ouvre.
 #[test]
 fn restic_opens_with_the_printed_password() {
@@ -577,12 +602,24 @@ fn password_is_in_no_log_nor_audit() {
     let mot = password(&d.socket, &shares[..2]);
     assert!(!with_shares(&d.socket, &CLE, &[&shares[0]]).status.success());
 
-    // Dans un terminal : les parts tapées restent cachées.
+    // Dans un terminal : les parts tapées restent cachées, et le mot de passe
+    // ne se montre que sur le second écran.
     let mut t = Tty::run(&d.socket, &CLE);
     t.wait("part 1 sur 2", 1);
     t.send(&[&shares[0], &shares[2]]);
+    let montre = t.wait(&mot, 1);
+    let (_, second) = montre.split_once("\x1b[?1049h").expect("second écran");
+    assert!(second.contains(&mot), "{montre}");
+    t.wait("Entrée quand", 1);
+    t.send(&[""]);
     let (ok, text) = t.end();
-    assert!(ok && text.contains(&mot), "{text}");
+    assert!(ok, "{text}");
+    let (_, apres) = text.split_once("\x1b[?1049l").expect("premier écran");
+    assert!(
+        !apres.contains(&mot) && apres.contains("restic -r"),
+        "{apres}"
+    );
+    assert_eq!(text.matches(&mot).count(), 1, "{text}");
     assert!(!text.contains("RUCHE1-"), "part affichée :\n{text}");
 
     let out = ruche(&d.socket).args(["audit", "list"]).assert().success();

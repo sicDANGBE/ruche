@@ -21,11 +21,10 @@ use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode};
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
-use zeroize::Zeroizing;
 
 use crate::audit::{Trail, TrailError, unavailable};
 use crate::rekey::RekeyError;
-use crate::sauvegarde::CleCopieError;
+use crate::sauvegarde::{CleCopieError, MotDePasse};
 use crate::session::Mode;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -99,20 +98,25 @@ pub trait Sealer: Send + Sync {
     {
         Box::pin(async { Err(RekeyError::NotPending) })
     }
-    /// Numéro de cette machine et mot de passe de ses copies, contre des parts
-    /// de la clé maître.
-    fn copy_password<'a>(&'a self, _shares: &'a [String]) -> CopyPassword<'a> {
+    /// Numéro de la machine dont [`Sealer::copy_password`] donnera le mot de
+    /// passe : `autre`, ou celle-ci. Vérifie tout, ne crée rien.
+    fn copy_machine(
+        &self,
+        _shares: &[String],
+        _autre: Option<&Name>,
+    ) -> Result<u64, CleCopieError> {
+        Err(CleCopieError::Verrouille)
+    }
+    /// Mot de passe des copies d'une machine, contre des parts de la clé
+    /// maître. La clé de cette machine-ci est créée au besoin.
+    fn copy_password<'a>(&'a self, _shares: &'a [String], _machine: u64) -> CopyPassword<'a> {
         Box::pin(async { Err(CleCopieError::Verrouille) })
     }
 }
 
 /// Réponse de [`Sealer::copy_password`].
 pub type CopyPassword<'a> = std::pin::Pin<
-    Box<
-        dyn std::future::Future<Output = Result<(u64, Zeroizing<String>), CleCopieError>>
-            + Send
-            + 'a,
-    >,
+    Box<dyn std::future::Future<Output = Result<MotDePasse, CleCopieError>> + Send + 'a>,
 >;
 
 /// Associe (uid, gid) de l'appelant à une identité Ruche.
@@ -525,7 +529,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
         (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
         (Method::POST, ["rekey", "confirmation"]) => crate::rekey::confirm(ctx, id, req).await,
-        (Method::POST, ["sauvegarde", "cle"]) => crate::sauvegarde::key(ctx, id, req).await,
+        (Method::POST, ["sauvegarde", "cle"]) => crate::sauvegarde::key(ctx, id, &query, req).await,
         (Method::GET, ["noeuds"]) => crate::noeud::list(ctx, id).await,
         (Method::POST, ["noeuds"]) => crate::noeud::add(ctx, id, req).await,
         (Method::POST, ["noeuds", "sauver"]) => crate::noeud::rescue(ctx, id, req).await,
