@@ -14,6 +14,7 @@ use crate::{NetError, ProjectNet};
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_NEWADDR: u16 = 20;
+const RTM_DELADDR: u16 = 21;
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MASTER: u16 = 10;
@@ -71,7 +72,12 @@ fn set_up(name: &str, master: Option<u32>) -> Msg {
 }
 
 fn add_addr(ifindex: u32, addr: Ipv4Addr, prefix: u8) -> Msg {
-    let mut m = Msg::new(RTM_NEWADDR, F_REQUEST | F_ACK | F_CREATE | F_REPLACE);
+    let flags = F_REQUEST | F_ACK | F_CREATE | F_REPLACE;
+    adresse(RTM_NEWADDR, flags, ifindex, addr, prefix)
+}
+
+fn adresse(ty: u16, flags: u16, ifindex: u32, addr: Ipv4Addr, prefix: u8) -> Msg {
+    let mut m = Msg::new(ty, flags);
     let mut h = [0u8; 8];
     h[0] = AF_INET;
     h[1] = prefix;
@@ -94,12 +100,16 @@ pub fn ensure_bridge(net: &ProjectNet) -> Result<(), NetError> {
         run(&format!("création du pont {}", net.bridge), &[m])?;
     }
     let idx = index(&net.bridge).ok_or_else(|| NetError::UnknownProject(net.bridge.clone()))?;
+    // Une adresse matérielle à lui : sinon le pont prend la plus petite de ses
+    // cartes, qui change quand une instance part, et les autres écrivent
+    // plusieurs secondes à l'ancienne. L'annoncer sert aux ponts d'avant.
+    let annonce = format!("/proc/sys/net/ipv4/conf/{}/arp_notify", net.bridge);
+    std::fs::write(&annonce, "1").map_err(|e| NetError::netlink(annonce, e))?;
+    let mut haut = set_up(&net.bridge, None);
+    haut.attr(IFLA_ADDRESS, &instance_mac(net.gateway));
     run(
         &format!("pont {}", net.bridge),
-        &[
-            add_addr(idx, net.gateway, net.prefix),
-            set_up(&net.bridge, None),
-        ],
+        &[add_addr(idx, net.gateway, net.prefix), haut],
     )
 }
 
@@ -222,6 +232,33 @@ pub fn attach(
                 set_up("lo", None),
             ],
         )
+    })
+}
+
+/// Donne une adresse de plus à l'`eth0` de `netns`. Idempotent.
+pub fn add_extra(netns: &Path, addr: Ipv4Addr) -> Result<(), NetError> {
+    in_netns(netns, move || {
+        let idx =
+            index(CONTAINER_IF).ok_or_else(|| NetError::UnknownProject(CONTAINER_IF.into()))?;
+        run(&format!("adresse {addr}"), &[add_addr(idx, addr, 32)])
+    })
+}
+
+/// Retire une adresse donnée par [`add_extra`]. Idempotent.
+pub fn del_extra(netns: &Path, addr: Ipv4Addr) -> Result<(), NetError> {
+    in_netns(netns, move || {
+        let Some(idx) = index(CONTAINER_IF) else {
+            return Ok(());
+        };
+        let m = adresse(RTM_DELADDR, F_REQUEST | F_ACK, idx, addr, 32);
+        match run(&format!("retrait de {addr}"), &[m]) {
+            Err(NetError::Netlink { source, .. })
+                if source.kind() == std::io::ErrorKind::AddrNotAvailable =>
+            {
+                Ok(())
+            }
+            r => r,
+        }
     })
 }
 
