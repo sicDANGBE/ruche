@@ -102,8 +102,10 @@ async fn every_entrance_reaches_every_site() {
     let moi = moi.as_str().unwrap();
     assert!(dit.contains(&format!("doit mener à {moi} ou c")), "{dit}");
     a.ok(&["node", "entree", moi, "oui", "--repartiteur", "127.0.0.1"]);
-    jusqua("choix connu de b", || entrees(&b) == 2);
-    assert!(b.ok(&["node"]).contains("répartiteur 127.0.0.1"));
+    // Deux changements : le compte des entrées ne dit que l'arrivée du premier.
+    jusqua("choix connu de b", || {
+        entrees(&b) == 2 && b.ok(&["node"]).contains("répartiteur 127.0.0.1")
+    });
     assert_eq!(en_clair(&b, "web.example.org").await.unwrap().status, 200);
     assert!(en_clair(&a, "api.example.org").await.is_none());
     let entree = SocketAddr::from(([127, 0, 0, 1], a.entree.as_ref().unwrap().http));
