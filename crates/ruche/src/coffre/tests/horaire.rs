@@ -1,6 +1,7 @@
 //! Copies automatiques, avec une horloge que le test règle.
 
 use ruche_api::Trail;
+use ruche_state::Forme;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -278,6 +279,69 @@ async fn run_cut_by_a_stop_is_caught_up_after_it() {
     boucle.abort();
 }
 
+/// Coupé au milieu d'un passage : au retour, seul ce qui n'était pas fait part, puis
+/// l'état.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_cut_in_the_middle_goes_on_where_it_stopped() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    let [fois, la] = ["fois", "la"].map(|n| e.env.dir.path().join(n));
+    let premier = format!("echo x >> {}; echo a", fois.display());
+    e.export("a", &premier).await;
+    e.export("b", &format!("touch {}; sleep 60", la.display()))
+        .await;
+    let h = Fausse::new(NUIT - 3600);
+    let boucle = suivre(&e.coffre, &h, &e.audit);
+    prevue(&e, &e.coffre, "m/b", NUIT).await;
+    h.passe(NUIT);
+    attendre(|| la.exists()).await;
+    e.coffre.arreter().await;
+    boucle.await.unwrap();
+
+    e.export("b", "echo bon").await;
+    let coffre = e.avec(ici(&e.env, &e.local, &e.audit), e.env.ring.clone());
+    let h = Fausse::new(NUIT + 3600);
+    let boucle = suivre(&coffre, &h, &e.audit);
+    prevue(&e, &coffre, "m/b", NUIT + 3900).await;
+    prevue(&e, &coffre, MACHINE, NUIT + 3900).await;
+    prevue(&e, &coffre, "m/a", NUIT + JOUR).await;
+    h.passe(NUIT + 3900);
+    prevue(&e, &coffre, "m/b", NUIT + JOUR).await;
+    prevue(&e, &coffre, MACHINE, NUIT + JOUR).await;
+    let fois = std::fs::read_to_string(&fois).unwrap();
+    assert_eq!(fois.lines().count(), 1, "`a` n'est pas refait");
+    assert!(coffre.suivis().lire()["m/b"]["coffre"].bonne.is_some());
+    boucle.abort();
+}
+
+/// Au démarrage d'un cluster, la machine ne sait pas encore ce qu'elle fait tourner.
+/// Dès qu'elle le sait, la copie manquée est prévue : ni oubliée, ni une heure après.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missed_run_is_planned_once_the_machine_knows_its_services() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    e.fichiers("site", "").await;
+    let h = Fausse::new(NUIT - 3600);
+    let boucle = suivre(&e.coffre, &h, &e.audit);
+    prevue(&e, &e.coffre, "m/site", NUIT).await;
+    e.coffre.arreter().await;
+    boucle.await.unwrap();
+
+    // Sans registre, comme une copie de l'état qui n'a pas tout reçu.
+    let forme = |temoin| e.env.state.changer_forme(Forme::Cluster { temoin });
+    forme(false).await.unwrap();
+    let coffre = e.avec(ici(&e.env, &e.local, &e.audit), e.env.ring.clone());
+    let h = Fausse::new(NUIT + 7200);
+    let boucle = suivre(&coffre, &h, &e.audit);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(e.copie_de(&coffre, "m/site")["prochaine"], Value::Null);
+    e.en_cluster().await;
+    forme(true).await.unwrap();
+    forme(false).await.unwrap();
+    prevue(&e, &coffre, "m/site", NUIT + 7500).await;
+    boucle.abort();
+}
+
 /// L'heure reculée pendant l'attente : le réveil suit, sans copie en double.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changed_clock_moves_the_wake_up() {
@@ -308,7 +372,7 @@ async fn each_machine_schedules_its_own_services() {
     e.en_cluster().await;
     e.disque_a(HEURE).await;
     e.fichiers("site", "").await;
-    assert!(e.coffre.horaires_voulus().contains_key("m/site"));
+    assert!(e.coffre.horaires_voulus().unwrap().contains_key("m/site"));
     let o = {
         let state = e.env.state.read();
         state.get(&cle_de("site")).unwrap().value.clone()
@@ -319,7 +383,7 @@ async fn each_machine_schedules_its_own_services() {
     s.node = Some("dsm01".parse().unwrap());
     let put = Command::Put(Box::new(ruche_config::Object::Service(s)));
     e.env.state.write(put).await.unwrap();
-    let voulus = e.coffre.horaires_voulus();
+    let voulus = e.coffre.horaires_voulus().unwrap();
     assert_eq!(voulus.keys().collect::<Vec<_>>(), [MACHINE]);
 }
 

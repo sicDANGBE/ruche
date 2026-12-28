@@ -314,12 +314,18 @@ impl Coffre {
     /// s'il a changé : remonté, il connaît alors tout ce que les services copiés
     /// connaissaient, et tous les disques où ils sont.
     pub async fn tout(&self, services: &[ObjectKey]) -> Vec<Value> {
-        self.enchainer(services, None).await
+        self.enchainer(services, None, &mut |_| {}).await
     }
 
     /// [`Coffre::tout`], ou seulement ce que l'horaire demande : chaque service vers ses
-    /// disques dus, et l'état vers tous ceux-là.
-    pub(super) async fn enchainer(&self, services: &[ObjectKey], dus: Option<&Dus>) -> Vec<Value> {
+    /// disques dus, et l'état vers tous ceux-là. `fini` reçoit ce qui n'est plus à faire,
+    /// après chaque service : un arrêt ne coupe que la suite.
+    pub(super) async fn enchainer(
+        &self,
+        services: &[ObjectKey],
+        dus: Option<&Dus>,
+        fini: &mut (dyn FnMut(&Dus) + Send),
+    ) -> Vec<Value> {
         let _un_seul = self.horaires.passage.lock().await;
         let pour_l_etat = dus.map(|d| self.vers_l_etat(d));
         let avec_etat = pour_l_etat.as_ref().is_none_or(|d| !d.is_empty());
@@ -335,9 +341,20 @@ impl Coffre {
             let voulus = dus.map(|d| d.get(&nom));
             let garder = |d: &str| voulus.is_none_or(|v| v.is_some_and(|v| v.contains_key(d)));
             let r = self.copier_vers(s, garder).await;
-            if let (Err(e), Some(Some(disques)), false) = (&r, voulus, *self.arret.borrow()) {
-                ruche_journal::warn!("{nom} : pas copié : {e}");
-                self.manquer(&nom, disques.keys(), e);
+            if let Some(Some(disques)) = voulus {
+                let arret = *self.arret.borrow();
+                if let (Err(e), false) = (&r, arret) {
+                    ruche_journal::warn!("{nom} : pas copié : {e}");
+                    self.manquer(&nom, disques.keys(), e);
+                }
+                // Pendant un arrêt, un échec peut venir de lui : seul ce qui est copié l'est.
+                let copie = |d: &String| {
+                    let faits = r.as_deref().unwrap_or_default();
+                    faits.iter().any(|f| f.disque == *d && f.resultat.is_ok())
+                };
+                let mut siens = disques.clone();
+                siens.retain(|d, _| !arret || copie(d));
+                fini(&Dus::from([(nom.clone(), siens)]));
             }
             faits.extend(en_json(r, &nom));
         }

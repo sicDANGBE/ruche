@@ -2026,7 +2026,7 @@ impl Coffre {
     /// Où en sont les copies de chaque service qui en a, ou devrait en avoir.
     pub fn tableau(&self) -> Vec<Value> {
         let suivi = self.suivis.lire();
-        let voulues = self.horaires_voulus();
+        let voulues = self.horaires_voulus().unwrap_or_default();
         let quand = |service: &str, l: &mut Value| {
             for c in l["copies"].as_array_mut().into_iter().flatten() {
                 let disque = c["disque"].as_str().unwrap_or_default().to_owned();

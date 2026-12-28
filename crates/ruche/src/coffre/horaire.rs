@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use ruche_api::{Porteur, Sealer, Trail};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_config::{Kind, Object, Quand};
-use ruche_state::{Event, Local, NamespaceFilter, Subscription};
+use ruche_state::{Event, Local, NamespaceFilter, Placement, Subscription};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -23,7 +23,7 @@ use super::Echec;
 use super::etat::secondes;
 use super::machine::MACHINE;
 use super::reprise::nom;
-use super::service::{Coffre, destinations, existe};
+use super::service::{Coffre, destinations};
 
 /// Clé dans l'état local.
 const CLE: &str = "coffre/horaire";
@@ -106,15 +106,20 @@ pub(super) enum Prevue {
 struct Repere {
     quand: Quand,
     vu: i64,
+    /// Heure à laquelle on a vu que `vu` était loin dans l'avenir : ce qui sonne après
+    /// est dû. `vu` reste tel quel : une machine sans pile démarre en 1970, puis se remet
+    /// à l'heure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recul: Option<i64>,
 }
 
 /// Où en est chaque copie automatique.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Agenda {
     reperes: Par<Repere>,
-    /// Heure à laquelle on a vu qu'un repère était loin dans l'avenir. En mémoire
-    /// seulement : une machine sans pile démarre en 1970, puis se remet à l'heure.
-    reculs: BTreeMap<(String, String), i64>,
+    /// Disques où l'état doit encore partir avec un passage commencé. Vide hors d'un
+    /// passage, sauf si un arrêt l'a coupé.
+    etat: BTreeSet<String>,
 }
 
 /// Ce que donne un regard sur l'agenda.
@@ -129,60 +134,62 @@ impl Agenda {
     fn lire(local: &Local) -> Self {
         let lu = local.lire(CLE).and_then(|b| match b {
             Some(b) => Ok(serde_json::from_slice(&b)?),
-            None => Ok(Par::default()),
+            None => Ok(Agenda::default()),
         });
-        let reperes = lu.unwrap_or_else(|e| {
+        lu.unwrap_or_else(|e| {
             ruche_journal::error!("horaire des copies illisible, il repart de maintenant : {e}");
-            Par::default()
-        });
-        Agenda {
-            reperes,
-            reculs: BTreeMap::new(),
-        }
+            Agenda::default()
+        })
     }
 
     fn ecrire(&self, local: &Local) {
-        let octets = serde_json::to_vec(&self.reperes).expect("sérialisation sans échec");
+        let octets = serde_json::to_vec(self).expect("sérialisation sans échec");
         if let Err(e) = local.ecrire(CLE, &octets) {
             ruche_journal::error!("horaire des copies non enregistré : {e}");
         }
     }
 
-    /// Compare les horaires voulus à ce qui a été fait.
+    /// Oublie ce qui n'a plus d'horaire : remis plus tard, il est neuf.
+    fn oublier(&mut self, voulus: &Par<Quand>) {
+        self.reperes.retain(|service, disques| {
+            let siens = voulus.get(service);
+            disques.retain(|d, _| siens.is_some_and(|v| v.contains_key(d)));
+            !disques.is_empty()
+        });
+        self.etat
+            .retain(|d| voulus.values().any(|v| v.contains_key(d)));
+    }
+
+    /// Compare les horaires voulus à ce qui a été fait. `voulus` est complet : ce qui n'y
+    /// est pas est oublié.
     fn regarder(&mut self, voulus: &Par<Quand>, maintenant: i64, decalage: i64) -> Regard {
+        self.oublier(voulus);
+        let ici = maintenant - decalage;
         let mut r = Regard::default();
         let couples = voulus
             .iter()
             .flat_map(|(s, disques)| disques.iter().map(move |(d, q)| (s, d, q)));
         for (service, disque, quand) in couples {
-            let couple = (service.clone(), disque.clone());
-            let disques = self.reperes.entry(service.clone()).or_default();
-            // Neuf ou changé : rien pour les heures déjà passées.
-            let repere = match disques.get(disque) {
-                Some(r) if r.quand == *quand => r.clone(),
-                _ => {
-                    let neuf = Repere {
-                        quand: quand.clone(),
-                        vu: maintenant,
-                    };
-                    disques.insert(disque.clone(), neuf.clone());
-                    neuf
-                }
+            let neuf = || Repere {
+                quand: quand.clone(),
+                vu: maintenant,
+                recul: None,
             };
+            let disques = self.reperes.entry(service.clone()).or_default();
+            let repere = disques.entry(disque.clone()).or_insert_with(neuf);
+            // Neuf ou changé : rien pour les heures déjà passées.
+            if repere.quand != *quand {
+                *repere = neuf();
+            }
             // Traité plus loin que le prochain passage : l'heure a reculé d'un passage
             // entier ou plus. Attendre qu'elle y revienne serait un long silence.
-            let vu = match quand.prochain(maintenant) {
+            repere.recul = match quand.prochain(maintenant) {
                 Some(p) if p < repere.vu => {
-                    let recul = self.reculs.entry(couple).or_insert(maintenant);
-                    *recul = (*recul).min(maintenant);
-                    *recul
+                    Some(repere.recul.map_or(maintenant, |r| r.min(maintenant)))
                 }
-                _ => {
-                    self.reculs.remove(&couple);
-                    repere.vu
-                }
+                _ => None,
             };
-            let ici = maintenant - decalage;
+            let vu = repere.recul.unwrap_or(repere.vu);
             if let Some(p) = quand.dernier(vu, ici) {
                 let dus = r.dus.entry(service.clone()).or_default();
                 dus.insert(disque.clone(), p);
@@ -190,6 +197,10 @@ impl Agenda {
                 let siens = r.a_venir.entry(service.clone()).or_default();
                 siens.insert(disque.clone(), p + decalage);
             }
+        }
+        for disque in &self.etat {
+            let siens = r.dus.entry(MACHINE.into()).or_default();
+            siens.entry(disque.clone()).or_insert(ici);
         }
         r
     }
@@ -199,10 +210,12 @@ impl Agenda {
         for (service, disques) in dus {
             for (disque, passage) in disques {
                 let repere = self.reperes.get_mut(service);
-                if let Some(r) = repere.and_then(|d| d.get_mut(disque)) {
+                if let Some(r) = repere.and_then(|d| d.get_mut(disque))
+                    && (r.vu < *passage || r.recul.is_some())
+                {
                     r.vu = *passage;
+                    r.recul = None;
                 }
-                self.reculs.remove(&(service.clone(), disque.clone()));
             }
         }
     }
@@ -249,8 +262,9 @@ async fn change(objets: &mut Subscription) {
 
 impl Coffre {
     /// Les copies de cette machine qui ont un horaire : celui du service, ou celui du
-    /// disque. Celle de l'état de Ruche suit le disque.
-    pub(super) fn horaires_voulus(&self) -> Par<Quand> {
+    /// disque. Celle de l'état de Ruche suit le disque. `None` : cette machine ne sait pas
+    /// encore ce qu'elle fait tourner.
+    pub(super) fn horaires_voulus(&self) -> Option<Par<Quand>> {
         let mut voulus: Par<Quand> = BTreeMap::new();
         // Lus avant d'ouvrir l'état : ils le lisent eux-mêmes.
         let siens = match self.state.est_temoin() {
@@ -265,6 +279,9 @@ impl Coffre {
         }
         let state = self.state.read();
         let placement = self.state.placement(&state);
+        if matches!(placement, Placement::Inconnu) {
+            return None;
+        }
         for v in state.list(Kind::Service, None) {
             let Object::Service(s) = &v.value else {
                 continue;
@@ -285,12 +302,13 @@ impl Coffre {
                 }
             }
         }
-        voulus
+        Some(voulus)
     }
 
     /// Lance les copies à leur heure, jusqu'à l'arrêt de Ruche.
     pub async fn suivre_l_horaire(&self, horloge: &dyn Horloge, audit: &dyn Trail) {
         let mut objets = self.state.bus().subscribe(NamespaceFilter::All);
+        let mut placement = self.state.placement_change();
         let mut cle = self.keyring.watch();
         let mut arret = self.arret.subscribe();
         let mut agenda = Agenda::lire(&self.ici.local);
@@ -299,18 +317,19 @@ impl Coffre {
         let mut dit = false;
         while !*arret.borrow_and_update() {
             cle.borrow_and_update();
-            let voulus = self.horaires_voulus();
-            let avant = agenda.reperes.clone();
-            {
-                let state = self.state.read();
-                agenda.reperes.retain(|s, _| existe(&state, s));
-            }
+            placement.borrow_and_update();
             let maintenant = horloge.maintenant();
             let machine = self.state.vue().map_or(1, |v| v.id);
-            let Regard { dus, a_venir } = agenda.regarder(&voulus, maintenant, decalage(machine));
-            if agenda.reperes != avant {
-                agenda.ecrire(&self.ici.local);
+            // Sans placement, rien n'est prévu ni oublié : son annonce réveille.
+            let mut regard = Regard::default();
+            if let Some(voulus) = self.horaires_voulus() {
+                let avant = agenda.clone();
+                regard = agenda.regarder(&voulus, maintenant, decalage(machine));
+                if agenda != avant {
+                    agenda.ecrire(&self.ici.local);
+                }
             }
+            let Regard { dus, a_venir } = regard;
 
             ouvert = match self.keyring.is_locked() {
                 true => None,
@@ -332,10 +351,11 @@ impl Coffre {
                 dit = true;
             }
             if !dus.is_empty() && reste == Some(Duration::ZERO) {
-                self.passer(&dus, audit).await;
-                // Coupée par l'arrêt : elle sera rattrapée au retour.
+                self.passer(&dus, &mut agenda, audit).await;
+                // Coupé par l'arrêt : ce qui n'est pas fait partira au retour.
                 if !*arret.borrow() {
                     agenda.traiter(&dus);
+                    agenda.etat.clear();
                     agenda.ecrire(&self.ici.local);
                 }
                 continue;
@@ -356,6 +376,7 @@ impl Coffre {
             tokio::select! {
                 () = attendre => {}
                 () = change(&mut objets) => {}
+                _ = placement.changed() => {}
                 _ = cle.changed() => {}
                 _ = arret.changed() => {}
             }
@@ -367,10 +388,11 @@ impl Coffre {
     }
 
     /// Un passage : le même chemin que `ruche sauvegarde lancer`, au nom de Ruche.
-    async fn passer(&self, dus: &Dus, audit: &dyn Trail) {
+    async fn passer(&self, dus: &Dus, agenda: &mut Agenda, audit: &dyn Trail) {
         let mut services = self.a_copier(None);
         services.retain(|s| dus.contains_key(&nom(s)));
-        let etat = !self.vers_l_etat(dus).is_empty();
+        let vers = self.vers_l_etat(dus);
+        let etat = !vers.is_empty();
         let cible = match &services[..] {
             [seul] if !etat => seul.to_string(),
             _ => "plateforme".to_owned(),
@@ -400,7 +422,14 @@ impl Coffre {
             }
             return;
         }
-        self.enchainer(&services, Some(dus)).await;
+        // Noté d'abord : coupé après le dernier service, l'état part encore au retour.
+        agenda.etat = vers;
+        agenda.ecrire(&self.ici.local);
+        let mut fini = |faits: &Dus| {
+            agenda.traiter(faits);
+            agenda.ecrire(&self.ici.local);
+        };
+        self.enchainer(&services, Some(dus), &mut fini).await;
     }
 
     /// Disques de cette machine où l'état part avec ce passage : ceux où va quelque chose.
@@ -436,8 +465,9 @@ fn prevues(dus: &Dus, attente: Prevue, a_venir: &Par<i64>) -> Par<Prevue> {
             siens.extend(disques.iter().map(|(d, t)| (d.clone(), f(*t))));
         }
     };
-    poser(dus, &|_| attente);
     poser(a_venir, &Prevue::A);
+    // L'état peut être dû avant son heure : la fin d'un passage coupé.
+    poser(dus, &|_| attente);
     p
 }
 
@@ -476,6 +506,11 @@ mod tests {
         r.dus.get("m/site").map(|d| d["coffre"])
     }
 
+    /// Ce qui est noté survit à l'arrêt, et rien d'autre.
+    fn redemarre(g: &Agenda) -> Agenda {
+        serde_json::from_slice(&serde_json::to_vec(g).unwrap()).unwrap()
+    }
+
     /// Heures des copies entre deux moments, en regardant chaque minute.
     fn copies(q: &Quand, de: &str, fin: &str) -> Vec<String> {
         let mut g = Agenda::default();
@@ -505,13 +540,7 @@ mod tests {
         let q = a(3, 0);
         let avant = s("2026-12-28T12:00:00Z");
         assert_eq!(passe(&mut g, &q, avant), None);
-        // Ce qui est noté survit à l'arrêt.
-        let garde = serde_json::to_vec(&g.reperes).unwrap();
-        let reperes = serde_json::from_slice(&garde).unwrap();
-        let mut g = Agenda {
-            reperes,
-            ..Agenda::default()
-        };
+        let mut g = redemarre(&g);
         let retour = avant + 3 * JOUR;
         assert_eq!(passe(&mut g, &q, retour), Some(s("2026-12-31T02:00:00Z")));
         assert_eq!(passe(&mut g, &q, retour + 60), None);
@@ -529,6 +558,71 @@ mod tests {
         assert_eq!(passe(&mut g, &a(16, 0), t + 120), None);
         let soir = s("2026-12-28T15:00:00Z");
         assert_eq!(passe(&mut g, &a(16, 0), soir), Some(soir));
+    }
+
+    /// Retiré une semaine, puis remis tel quel en plein jour : les nuits sans horaire
+    /// ne sont pas dues.
+    #[test]
+    fn schedule_put_back_does_not_run_for_the_past() {
+        let (q, mut g) = (a(3, 0), Agenda::default());
+        let t = s("2026-12-28T13:00:00Z");
+        assert_eq!(passe(&mut g, &q, t), None);
+        g.regarder(&Par::new(), t + 60, 0);
+        assert_eq!(passe(&mut g, &q, t + 7 * JOUR), None);
+        let nuit = s("2027-01-05T02:00:00Z");
+        assert_eq!(passe(&mut g, &q, nuit), Some(nuit));
+        // Un seul de ses deux disques : l'autre garde le sien.
+        let mut deux = un(q.clone());
+        let siens = deux.get_mut("m/site").unwrap();
+        siens.insert("autre".into(), q.clone());
+        g.regarder(&deux, nuit + 60, 0);
+        g.regarder(&un(q), nuit + 120, 0);
+        let r = g.regarder(&deux, nuit + JOUR, 0);
+        assert_eq!(r.dus["m/site"].keys().collect::<Vec<_>>(), ["coffre"]);
+    }
+
+    /// L'horloge part en 2030 le temps d'une copie. Ensuite la machine ne tourne que de
+    /// 8 h à 20 h : chaque nuit manquée est rattrapée le matin.
+    #[test]
+    fn missed_runs_are_caught_up_after_a_wrong_clock() {
+        let (q, mut g) = (a(3, 0), Agenda::default());
+        let matin = s("2026-12-28T07:00:00Z");
+        passe(&mut g, &q, matin);
+        assert!(passe(&mut g, &q, s("2030-06-01T12:00:00Z")).is_some());
+        let mut faites = vec![];
+        for jour in 0..5 {
+            g = redemarre(&g);
+            let heures = (0..=12).map(|h| matin + jour * JOUR + h * 3600);
+            faites.extend(heures.filter_map(|t| passe(&mut g, &q, t)));
+        }
+        let nuit = s("2026-12-28T02:00:00Z");
+        assert_eq!(faites, [1, 2, 3, 4].map(|j| nuit + j * JOUR));
+    }
+
+    /// Coupé après le dernier service, avant la dernière copie de l'état : lui seul part
+    /// au retour, et son propre horaire ne change pas.
+    #[test]
+    fn state_still_goes_after_a_cut_run() {
+        let nuit = s("2026-12-28T02:00:00Z");
+        let mut q = un(a(3, 0));
+        q.insert(MACHINE.into(), un(a(5, 0)).remove("m/site").unwrap());
+        let mut g = Agenda::default();
+        g.regarder(&q, nuit - 60, 0);
+        let r = g.regarder(&q, nuit, 0);
+        g.etat = BTreeSet::from(["coffre".into()]);
+        g.traiter(&r.dus);
+        let mut g = redemarre(&g);
+        let r = g.regarder(&q, nuit + 60, 0);
+        assert_eq!(r.dus.keys().collect::<Vec<_>>(), [MACHINE]);
+        g.traiter(&r.dus);
+        g.etat.clear();
+        assert!(g.regarder(&q, nuit + 120, 0).dus.is_empty());
+        let r = g.regarder(&q, nuit + 2 * 3600, 0);
+        assert_eq!(r.dus.keys().collect::<Vec<_>>(), [MACHINE]);
+        // Sans plus aucun horaire vers ce disque, il n'est plus à faire.
+        g.etat = BTreeSet::from(["coffre".into()]);
+        assert!(g.regarder(&Par::new(), nuit + 7300, 0).dus.is_empty());
+        assert!(g.etat.is_empty());
     }
 
     #[test]
@@ -561,6 +655,8 @@ mod tests {
         passe(&mut g, &q, nuit - 60);
         assert_eq!(passe(&mut g, &q, nuit), Some(nuit));
         assert_eq!(passe(&mut g, &q, 30), None);
+        // Même coupée avant de se remettre à l'heure.
+        let mut g = redemarre(&g);
         assert_eq!(passe(&mut g, &q, nuit + 7200), None);
         assert_eq!(passe(&mut g, &q, nuit + JOUR), Some(nuit + JOUR));
     }
