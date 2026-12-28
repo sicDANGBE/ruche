@@ -24,6 +24,23 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ## [Non publié]
 
+### Ajouté
+
+- **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire et le nombre de projets
+  d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des voisins est
+  refusé à l'envoi, avec le compte exact. `ruche quota` montre où chacun en est.
+  [Guide](docs/guide-demarrage.md#8-partager-la-machine-entre-équipes).
+
+### Changé
+
+- `ports_tcp` d'une équipe vaut pour l'équipe et ses projets réunis, et non plus pour chacun. Les
+  ports déjà ouverts restent ; seul un port de plus est refusé.
+
+### À faire en mettant à jour
+
+- Dès le premier `[quota]`, l'état ne se relit plus avec la 0.5.0 : revenir en arrière devient
+  impossible. Dans un cluster, Ruche le refuse (`R1523`) tant qu'une machine n'est pas à jour.
+
 ## [0.5.0] - 2026-12-28
 
 En bref :
@@ -143,10 +160,6 @@ Lisez **À faire en mettant à jour**, plus bas, avant d'installer.
   `ruche tache` montre les 10 derniers résultats, `ruche tache lancer` la lance tout de suite.
   Une tâche et un service d'un même projet ne peuvent pas porter le même nom (`R0833`).
   [Guide](docs/guide-depuis-kubernetes.md#les-tâches-planifiées).
-- **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire et le nombre de projets
-  d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des voisins est
-  refusé à l'envoi, avec le compte exact. `ruche quota` montre où chacun en est.
-  [Guide](docs/guide-demarrage.md#8-partager-la-machine-entre-équipes).
 
 #### Cluster
 
@@ -244,8 +257,6 @@ Lisez **À faire en mettant à jour**, plus bas, avant d'installer.
 
 ### Changé
 
-- `ports_tcp` d'une équipe vaut pour l'équipe et ses projets réunis, et non plus pour chacun. Les
-  ports déjà ouverts restent ; seul un port de plus est refusé.
 - `ruche update` et `ruche install` mettent aussi à jour l'autocomplétion de zsh et de fish si
   elle est installée, et `ruche uninstall` la retire. Avant, seul bash était traité.
 - Un `envol` vers un site que Ruche sert lui-même y va directement, sans passer par Internet.
@@ -292,8 +303,6 @@ Lisez **À faire en mettant à jour**, plus bas, avant d'installer.
   se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**, même
   après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas
   en 0.5.0.
-- Dès le premier `[quota]`, l'état ne se relit plus avec la 0.5.0. Dans un cluster, Ruche le refuse
-  (`R1523`) tant que toutes les machines ne sont pas à jour.
 - Une application figée, qui était relancée après 30 secondes environ, l'est maintenant après
   5 minutes. Pour l'ancien comportement : `relance_apres = "0s"` dans `[probe]`.
 
