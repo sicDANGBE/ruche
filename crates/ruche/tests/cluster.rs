@@ -1393,7 +1393,8 @@ fn envoyer_ensemble(m: &Machine, dossier: &Path) -> String {
         if o.status.success() {
             return String::from_utf8(o.stdout).unwrap();
         }
-        let encore = err(&o).contains("R1521") && debut.elapsed() < Duration::from_secs(15);
+        let passager = ["R1521", "R1534"].iter().any(|c| err(&o).contains(c));
+        let encore = passager && debut.elapsed() < Duration::from_secs(15);
         assert!(encore, "{}", err(&o));
     }
 }

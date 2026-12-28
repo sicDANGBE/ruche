@@ -99,6 +99,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `ruche doctor` ne se plaint plus d'un programme qui tient le même port à une autre adresse.
 - Une nouvelle version qui s'arrête à chaque lancement est abandonnée, et l'ancienne reprend. Un
   service à volume restait alors éteint.
+- Une machine qui reçoit encore l'état du cluster refuse `ruche apply` d'un service (`R1534`), au
+  lieu de le placer sans savoir où il tourne déjà.
 
 ### À faire en mettant à jour
 

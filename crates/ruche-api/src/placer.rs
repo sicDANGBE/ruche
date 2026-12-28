@@ -38,7 +38,13 @@ pub(crate) fn placer(
 ) -> Result<Option<Command>, Box<Diagnostic>> {
     let r = match p {
         Placement::Cluster { registre, .. } => registre,
-        _ => return machine(None, s.node.as_ref()).map(|_| None),
+        Placement::Seule => return machine(None, s.node.as_ref()).map(|_| None),
+        // Ni la machine d'un service déjà déclaré, ni ses données : on ne sait rien.
+        Placement::Inconnu => {
+            let msg = "cette machine reçoit encore l'état du cluster : elle ne sait pas où sont les services";
+            let aide = "rien n'a été changé ; réessayez dans quelques secondes, ou depuis une autre machine : `ruche node`";
+            return Err(Box::new(Diagnostic::error("R1534", msg).help(aide)));
+        }
     };
     let cle = ObjectKey {
         kind: Kind::Service,
@@ -223,6 +229,16 @@ mod tests {
             placer(&etat, &Placement::Seule, &mut service(None, "")),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn a_copy_still_arriving_places_nothing() {
+        let etat = Store::new(Bus::new(4));
+        for node in [None, Some("pc")] {
+            let mut s = service(node, VOLUME);
+            let e = placer(&etat, &Placement::Inconnu, &mut s).unwrap_err();
+            assert_eq!(e.code, "R1534", "{e:?}");
+        }
     }
 
     #[test]
