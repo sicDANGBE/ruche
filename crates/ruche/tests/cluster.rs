@@ -913,6 +913,9 @@ fn passer(ancien: &Path, ordre: [usize; 3]) {
         a.appliquer(MAISON);
         relier(&[a, b, c], &["b", "c"]);
     }
+    let placer = d.path().join("placer.toml");
+    std::fs::write(&placer, service("web", Some("b"), "")).unwrap();
+    let envoyer = |m: &Machine| m.ruche(&["apply", "-f", placer.to_str().unwrap()]);
     for (fait, i) in ordre.into_iter().enumerate() {
         m[i] = m[i].take().map(mettre_a_jour);
         jusqua("reliées à nouveau", || {
@@ -922,11 +925,23 @@ fn passer(ancien: &Path, ordre: [usize; 3]) {
         m[0].as_ref()
             .unwrap()
             .appliquer(&espace(&format!("e{fait}")));
+        // `node`, que l'ancienne perdrait en silence, attend la dernière.
+        if fait == 0 && ancien.to_string_lossy().ends_with("0.4.0") {
+            jusqua("refus de `node`", || {
+                let o = envoyer(m[i].as_ref().unwrap());
+                assert!(!o.status.success(), "accepté trop tôt");
+                err(&o).contains("R1523")
+            });
+        }
     }
     jusqua("trois voix", || toutes(&m, &|x| votantes(x) == 3));
     for nom in ["maison", "e0", "e1", "e2"] {
         jusqua("état complet", || toutes(&m, &|x| connait(x, nom)));
     }
+    // Chacune dit sa version un instant après son démarrage.
+    jusqua("`node` accepté", || {
+        envoyer(m[0].as_ref().unwrap()).status.success()
+    });
 }
 
 fn tuer(m: &mut Machine) {

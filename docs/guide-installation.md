@@ -78,7 +78,9 @@ ancienne.
 - Depuis un script, si des parts sont nécessaires : envoyez-en 2 sur l'entrée de
   `ruche update`, une par ligne.
 - `--rester-verrouille` fait oublier la clé : les sites sont coupés jusqu'à `ruche unlock`.
-- Revenir à une version plus ancienne : lancez son `ruche install`. Remplacer le seul
+- Revenir à une version plus ancienne : `sudo systemctl stop ruche`, puis son `ruche install`, puis
+  `sudo ruche unlock`. Sans l'arrêt, revenir à la 0.3.0 fait planter systemd, et il faut éteindre la
+  machine. Remplacer le seul
   binaire ne suffit pas, Ruche refuserait de démarrer.
 - Une installation faite par le playbook Ansible ou à la main se met à jour de la même façon.
 - Le téléchargement ne passe pas par un proxy HTTP.
