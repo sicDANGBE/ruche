@@ -74,9 +74,6 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### Corrigé
 
 - Un ordre donné en sauvegarde, puis annulé par un autre, ne revient plus après coup.
-
-### Corrigé
-
 - `ruche doctor`, sur une machine reliée, annonçait en panne les services qui tournent sur une autre.
   Il ne parle plus que des siens, et dit de quelle machine sont les parts à donner à `ruche unlock`.
 - `ruche doctor` ne met plus sur le compte du disque actuel des erreurs d'avant son montage, donc
