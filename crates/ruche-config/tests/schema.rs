@@ -30,6 +30,8 @@ resources = {{ cpu = "1", memory = "2Gi" }}
 probe = {{ {p}, interval = "1s", timeout = "1s", failures = 1, start_period = "1s" }}
 secrets = {{ x = "/run/secrets/x" }}
 load = {{ command = ["/e"] }}
+env_de = ["y"]
+configs = {{ x = "/i" }}
 [env]
 X = {{ secret = "f" }}
 [volumes]
@@ -87,6 +89,9 @@ debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] 
         Kind::Droit => {
             vec!["namespace = \"a\"\npersonne = \"b\"\ndroits = [\"admin\"]\n".to_owned()]
         }
+        Kind::Config => vec![
+            "namespace = \"a\"\n[fichiers]\nx = \"b\"\n[valeurs]\nX = \"b\"\n".to_owned(),
+        ],
     };
     let doc = |b: &String| format!("{HEAD}kind = \"{kind}\"\n{b}").parse().unwrap();
     bodies.iter().map(doc).collect()
@@ -314,7 +319,7 @@ fn kubernetes_words_lead_somewhere() {
     }
     assert_eq!(from_kube("pods"), Some("instance"));
     assert_eq!(from_kube("ingress"), Some("porte"));
-    assert_eq!(from_kube("ConfigMap"), Some("service.env"));
+    assert_eq!(from_kube("ConfigMap"), Some("config"));
     assert_eq!(from_kube("livenessProbe"), Some("service.probe"));
     assert_eq!(from_kube("autre"), None);
 }
@@ -329,8 +334,10 @@ fn unknown_field_message_points_to_a_real_help_page() {
             let Some((_, rest)) = text.split_once("`ruche explain ") else {
                 // `[env]` et `[secrets]` acceptent tout nom.
                 assert!(
-                    path.iter()
-                        .any(|p| matches!(*p, "env" | "secrets" | "volumes")),
+                    path.iter().any(|p| matches!(
+                        *p,
+                        "env" | "secrets" | "volumes" | "configs" | "fichiers" | "valeurs"
+                    )),
                     "{text}"
                 );
                 continue;
