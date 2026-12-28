@@ -160,6 +160,7 @@ async fn services_keep_to_their_size() {
         write(&f, mib);
         let f = f.to_str().unwrap();
         let o = ruche(&d.socket, &["load", name, "-n", "maison", "-f", f]);
+        eprint!("{name}, {mib} Mio : {}", String::from_utf8_lossy(&o.stderr));
         o.status.success()
     };
 
