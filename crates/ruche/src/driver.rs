@@ -1099,6 +1099,11 @@ impl Driver for RuntimeDriver {
             {
                 RuntimeState::Exited
             }
+            // Le réconciliateur ne demande jamais l'état pendant une création.
+            InstanceStatus::Unknown if self.0.rt.never_launched(id) => {
+                ruche_journal::warn!("{id} : création interrompue, l'instance sera refaite");
+                RuntimeState::Exited
+            }
             InstanceStatus::Unknown => RuntimeState::Unknown,
         }
     }

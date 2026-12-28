@@ -208,7 +208,9 @@ fn machines_file_declares_the_cluster() {
     std::fs::write(f, format!("{ta}{tc}")).unwrap();
     let o = a.ruche(&["node", "apply", "-f", f]);
     assert!(err(&o).contains("gardées : ionos"), "{}", err(&o));
-    assert_eq!(a.presentes(), 3);
+    assert_eq!(a.noeuds().len(), 3, "gardée");
+    // Deux appels qui se croisent peuvent couper le lien un instant.
+    jusqua("toujours reliée", || a.presentes() == 3);
     let t = a.ok(&["node", "apply", "-f", f, "--retirer"]);
     assert!(t.contains("ionos : retirée"), "{t}");
     jusqua("ionos seule", || b.noeuds().is_empty());
@@ -467,7 +469,7 @@ async fn pirater(
     let r: Registre = serde_json::from_slice(&r).unwrap();
     let id = Identite::ouvrir(&b.data).unwrap();
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let l = Lien::demarrer(id, Arc::new(r.clone()), rx, service, "0.2.0");
+    let l = Lien::demarrer(id, Arc::new(r.clone()), rx, service, "0.2.0").unwrap();
     (l, r, tx)
 }
 
@@ -552,7 +554,8 @@ async fn stolen_cards_open_nothing() {
             );
         }
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        liens.push((Lien::demarrer(voleur, r, rx, Arc::new(Muet), "0.2.0"), tx));
+        let l = Lien::demarrer(voleur, r, rx, Arc::new(Muet), "0.2.0").unwrap();
+        liens.push((l, tx));
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     for (l, _) in &liens {

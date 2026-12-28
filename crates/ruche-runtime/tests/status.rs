@@ -50,6 +50,59 @@ fn instance_without_cgroup_nor_init_is_over() {
     assert_eq!(rt.status("web-1"), InstanceStatus::Exited(None));
 }
 
+/// `ruche` tué pendant une création : le dossier reste, sans rien dedans.
+#[test]
+fn interrupted_creation_never_ran() {
+    let state = tempfile::tempdir().unwrap();
+    let cg = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(state.path(), cg.path(), "/bin/false").unwrap();
+    assert!(
+        !rt.never_launched("web-1"),
+        "aucun dossier : on ne sait pas"
+    );
+    let dir = rt.prepare_instance("web-1").unwrap();
+    assert!(rt.never_launched("web-1"));
+    // L'état brut reste prudent : une création en cours a la même allure.
+    assert_eq!(rt.status("web-1"), InstanceStatus::Unknown);
+
+    // Son assistant travaille encore.
+    let mut helper = std::process::Command::new("sh")
+        .args(["-c", "read _; exit", "__run"])
+        .arg(&dir)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(
+        rt.never_launched("web-1"),
+        "`sh -c …` n'est pas un assistant"
+    );
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    let script = state.path().join("__run");
+    std::fs::write(&script, "read _\n").unwrap();
+    let mut helper = std::process::Command::new("sh")
+        .arg("__run")
+        .arg(&dir)
+        .current_dir(state.path())
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(!rt.never_launched("web-1"));
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    assert!(rt.never_launched("web-1"));
+
+    // Un pid noté, un cgroup ou un autre démarrage : ce n'est plus ce cas.
+    std::fs::write(dir.join("pid"), "").unwrap();
+    assert!(!rt.never_launched("web-1"));
+    std::fs::remove_file(dir.join("pid")).unwrap();
+    std::fs::create_dir(cg.path().join("web-1")).unwrap();
+    assert!(!rt.never_launched("web-1"));
+    std::fs::remove_dir(cg.path().join("web-1")).unwrap();
+    std::fs::write(dir.join("boot"), "").unwrap();
+    assert!(!rt.never_launched("web-1"));
+}
+
 #[test]
 fn status_reads_exit_code_and_pid() {
     let state = tempfile::tempdir().unwrap();

@@ -61,8 +61,10 @@ sites ne répondent pas en HTTPS tant que `ruche unlock` n'a pas reçu 2 parts. 
 script peut les envoyer par un tube, une par ligne.
 
 Si c'est Ruche seul qui plante ou redémarre, il revient déverrouillé : systemd garde la
-clé en mémoire et la lui rend. `systemctl stop ruche` la fait oublier. `ruche status`
-prévient si votre système ne permet pas de la garder (il faut Linux 6.5 ou plus récent).
+clé en mémoire et la lui rend. Les sites restent ouverts pendant ce temps : un
+[second service](guide-installation.md#deux-services-sur-la-machine) reçoit les visiteurs.
+`systemctl stop ruche` fait oublier la clé. `ruche status` prévient si votre système ne
+permet pas de la garder (il faut Linux 6.5 ou plus récent).
 
 ### Changer la clé maître
 
