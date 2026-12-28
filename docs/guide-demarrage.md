@@ -357,6 +357,8 @@ la refait. Une mise à jour ou un `ruche restart` les remplace une par une.
 - Chaque copie prend sa mémoire : deux copies à 512 Mio en demandent 1 Gio.
 - Elles sont toutes sur la même machine : elles protègent d'une application qui tombe, pas
   d'une machine qui s'arrête.
+- Une copie peut mourir en pleine visite. Une page demandée est alors redemandée à l'autre ;
+  un formulaire envoyé ne l'est pas, car il a pu être enregistré : le visiteur voit une erreur.
 
 Ruche garde les 5 dernières versions de chaque service :
 
