@@ -13,8 +13,8 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
-use crate::arbre::{Genre, Noeud, instant, mode_unix};
-use crate::source::{PERSONNE, PLAGE, attribut_utile, ouvrir, vers_la_plage};
+use crate::arbre::{Attribut, Genre, MAX_NOMBRE_ATTRIBUTS, Noeud, instant, mode_unix};
+use crate::source::{DROITS, PERSONNE, PLAGE, attribut_utile, ouvrir, vers_la_plage};
 
 /// Un passage de zéros de cette taille devient un trou dans le fichier.
 const TROU: usize = 64 << 10;
@@ -121,35 +121,48 @@ impl Plage<'_> {
     /// Remet propriétaire, droits, attributs, puis dates. L'ordre compte :
     /// changer le propriétaire retire setuid et les capacités.
     ///
-    /// Un attribut ou une date que le disque refuse ne fait pas perdre le
-    /// fichier : ils sont rendus, en clair.
+    /// Un attribut, un droit ou une date que le disque refuse ne fait pas
+    /// perdre le fichier : ils sont rendus, en clair.
     pub(crate) fn finir(&self, fd: impl AsFd, noeud: &Noeud) -> io::Result<Option<String>> {
         let (uid, gid) = self.proprietaires(noeud)?;
         rustix::fs::fchown(&fd, uid, gid)?;
-        rustix::fs::fchmod(&fd, Mode::from_raw_mode(mode_unix(noeud.mode)))?;
-        let mut refuses = Vec::new();
-        for attribut in &noeud.extended_attributes {
+        let mut pertes = Vec::new();
+        // Reçues du dossier où l'on restaure, elles ouvriraient le fichier à
+        // d'autres que la copie.
+        let listes = [DROITS[0], DROITS[1]].map(|nom| rustix::fs::fremovexattr(&fd, nom));
+        if listes.into_iter().any(refusee) {
+            pertes.push(LISTE_GARDEE.to_owned());
+        }
+        let voulus = mode_unix(noeud.mode);
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(voulus))?;
+        let refuses = self.attributs(&fd, noeud);
+        pertes.extend(droits_perdus(rustix::fs::fstat(&fd)?.st_mode, voulus));
+        if refuses.total > 0 {
+            pertes.push(refuses.dire());
+        }
+        if !dates(noeud).is_some_and(|d| rustix::fs::futimens(&fd, &d).is_ok()) {
+            pertes.push(SANS_DATE.to_owned());
+        }
+        Ok(dire(&pertes))
+    }
+
+    /// Pose les attributs, et rend ceux qui n'ont pas pu l'être.
+    fn attributs(&self, fd: impl AsFd, noeud: &Noeud) -> Refuses {
+        let mut refuses = Refuses::default();
+        for (i, attribut) in noeud.extended_attributes.iter().enumerate() {
             let nom = attribut.name.as_bytes();
-            let pose = attribut_utile(nom)
-                .then(|| BASE64.decode(attribut.value.as_bytes()).ok())
-                .flatten()
+            let pose = valeur(attribut)
+                .filter(|_| i < MAX_NOMBRE_ATTRIBUTS)
                 .map(|mut valeur| {
                     vers_la_plage(nom, &mut valeur, |id| self.id(id));
                     rustix::fs::fsetxattr(&fd, nom, &valeur, XattrFlags::empty())
                 });
             if !matches!(pose, Some(Ok(()))) {
-                refuses.push(attribut.name.as_str());
+                refuses.ajouter(&attribut.name);
             }
         }
-        let date = dates(noeud).is_some_and(|d| rustix::fs::futimens(&fd, &d).is_ok());
-        Ok(match (refuses.is_empty(), date) {
-            (true, true) => None,
-            (true, false) => Some(SANS_DATE.to_owned()),
-            (false, _) => Some(format!(
-                "rendu, mais sans ces attributs : {}",
-                refuses.join(", ")
-            )),
-        })
+        refuses.trop = noeud.extended_attributes.len() > MAX_NOMBRE_ATTRIBUTS;
+        refuses
     }
 
     /// Crée un lien symbolique, tel quel : il n'est jamais suivi.
@@ -159,13 +172,17 @@ impl Plage<'_> {
         nom: &[u8],
         noeud: &Noeud,
     ) -> io::Result<Option<String>> {
-        let brute = noeud.linktarget_raw.as_ref();
-        let cible = match brute.map(|b| BASE64.decode(b.as_bytes())) {
-            None => noeud.linktarget.clone().into_bytes(),
-            Some(lue) => lue.map_err(|_| Errno::INVAL)?,
-        };
+        let cible = vise(noeud).ok_or(Errno::INVAL)?;
         rustix::fs::symlinkat(cible, &dossier, nom)?;
-        self.nommer(&dossier, nom, noeud)
+        let donne = self.proprietaires(noeud).and_then(|(uid, gid)| {
+            let ici = AtFlags::SYMLINK_NOFOLLOW;
+            Ok(rustix::fs::chownat(&dossier, nom, uid, gid, ici)?)
+        });
+        if let Err(e) = donne {
+            effacer(&dossier, nom);
+            return Err(e);
+        }
+        Ok(dire(dater(dossier, nom, noeud).as_slice()))
     }
 
     /// Crée un périphérique.
@@ -182,43 +199,117 @@ impl Plage<'_> {
         rustix::fs::mknodat(&dossier, nom, genre, Mode::empty(), noeud.device)?;
         // `chmod` par son nom suivrait un lien mis à sa place.
         let options = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let droits =
+        let mut pertes = Vec::new();
+        let fait =
             rustix::fs::openat2(&dossier, nom, options, Mode::empty(), DEDANS).and_then(|fd| {
                 let (uid, gid) = self.proprietaires(noeud).map_err(|_| Errno::INVAL)?;
                 let ici = AtFlags::EMPTY_PATH;
                 rustix::fs::chownat(&fd, "", uid, gid, ici)?;
                 let chemin = format!("/proc/self/fd/{}", fd.as_raw_fd());
-                rustix::fs::chmod(chemin, Mode::from_raw_mode(mode_unix(noeud.mode)))
+                if refusee(rustix::fs::removexattr(&chemin, DROITS[0])) {
+                    pertes.push(LISTE_GARDEE.to_owned());
+                }
+                let voulus = mode_unix(noeud.mode);
+                rustix::fs::chmod(&chemin, Mode::from_raw_mode(voulus))?;
+                pertes.extend(droits_perdus(rustix::fs::fstat(&fd)?.st_mode, voulus));
+                Ok(())
             });
-        if let Err(e) = droits {
+        if let Err(e) = fait {
             effacer(&dossier, nom);
             return Err(e.into());
         }
-        Ok(self.dater(&dossier, nom, noeud))
-    }
-
-    /// Propriétaire et date d'un lien, sans le suivre.
-    fn nommer(&self, dossier: impl AsFd, nom: &[u8], noeud: &Noeud) -> io::Result<Option<String>> {
-        let donne = self.proprietaires(noeud).and_then(|(uid, gid)| {
-            let ici = AtFlags::SYMLINK_NOFOLLOW;
-            Ok(rustix::fs::chownat(&dossier, nom, uid, gid, ici)?)
-        });
-        if let Err(e) = donne {
-            effacer(&dossier, nom);
-            return Err(e);
-        }
-        Ok(self.dater(dossier, nom, noeud))
-    }
-
-    fn dater(&self, dossier: impl AsFd, nom: &[u8], noeud: &Noeud) -> Option<String> {
-        let ici = AtFlags::SYMLINK_NOFOLLOW;
-        let date =
-            dates(noeud).is_some_and(|d| rustix::fs::utimensat(dossier, nom, &d, ici).is_ok());
-        (!date).then(|| SANS_DATE.to_owned())
+        pertes.extend(dater(&dossier, nom, noeud));
+        Ok(dire(&pertes))
     }
 }
 
-const SANS_DATE: &str = "rendu, mais pas sa date";
+/// Ce que `rendre` refuserait dans cette entrée, ou ne rendrait pas entier.
+/// Ni son nom ni son contenu : l'appelant s'en charge.
+pub(crate) fn defaut(noeud: &Noeud) -> Option<&'static str> {
+    let attributs = &noeud.extended_attributes;
+    if noeud.genre == Genre::Autre {
+        Some(AUTRE)
+    } else if noeud.genre == Genre::Lien && vise(noeud).is_none() {
+        Some("lien dont la cible est illisible")
+    } else if attributs.len() > MAX_NOMBRE_ATTRIBUTS {
+        Some("plus de 10000 attributs")
+    } else if attributs.iter().any(|a| valeur(a).is_none()) {
+        Some("attribut illisible ou interdit")
+    } else if dates(noeud).is_none() {
+        Some("date illisible")
+    } else {
+        None
+    }
+}
+
+pub(crate) const AUTRE: &str = "ni fichier, ni dossier, ni lien : laissé de côté";
+const SANS_DATE: &str = "sans sa date";
+const LISTE_GARDEE: &str = "avec une liste d'accès du dossier où il est rendu";
+
+/// Attributs refusés : leur nombre, et le nom des premiers.
+#[derive(Default)]
+struct Refuses {
+    total: usize,
+    noms: Vec<String>,
+    trop: bool,
+}
+
+impl Refuses {
+    fn ajouter(&mut self, nom: &str) {
+        self.total += 1;
+        if self.noms.len() < 10 {
+            self.noms.push(nom.chars().take(255).collect());
+        }
+    }
+
+    fn dire(&self) -> String {
+        let mut dit = format!("sans ces attributs : {}", self.noms.join(", "));
+        if self.trop {
+            dit += ", et tous ceux après les 10000 attributs permis";
+        } else if self.total > self.noms.len() {
+            dit += &format!(", et {} autres", self.total - self.noms.len());
+        }
+        dit
+    }
+}
+
+fn dire(pertes: &[String]) -> Option<String> {
+    (!pertes.is_empty()).then(|| format!("rendu, mais {}", pertes.join(" ; ")))
+}
+
+/// Vrai si retirer un attribut a échoué, et non s'il n'y était pas.
+fn refusee(retrait: rustix::io::Result<()>) -> bool {
+    !matches!(retrait, Ok(()) | Err(Errno::NODATA | Errno::NOTSUP))
+}
+
+/// Sans `CAP_FSETID`, le noyau retire setgid sans le dire.
+fn droits_perdus(lus: u32, voulus: u32) -> Option<String> {
+    let lus = lus & 0o7777;
+    (lus != voulus).then(|| format!("sans ses droits {voulus:o} : il a {lus:o}"))
+}
+
+/// Valeur d'un attribut qu'on peut poser.
+fn valeur(attribut: &Attribut) -> Option<Vec<u8>> {
+    let permis = attribut_utile(attribut.name.as_bytes()) && !attribut.name.contains('\0');
+    let lue = permis.then(|| BASE64.decode(attribut.value.as_bytes()));
+    lue?.ok()
+}
+
+/// Cible d'un lien. Rien si le noyau la refuserait.
+pub(crate) fn vise(noeud: &Noeud) -> Option<Vec<u8>> {
+    let cible = match &noeud.linktarget_raw {
+        None => noeud.linktarget.clone().into_bytes(),
+        Some(brute) => BASE64.decode(brute.as_bytes()).ok()?,
+    };
+    // `PATH_MAX`, avec le zéro de la fin.
+    ((1..4096).contains(&cible.len()) && !cible.contains(&0)).then_some(cible)
+}
+
+fn dater(dossier: impl AsFd, nom: &[u8], noeud: &Noeud) -> Option<String> {
+    let ici = AtFlags::SYMLINK_NOFOLLOW;
+    let date = dates(noeud).is_some_and(|d| rustix::fs::utimensat(dossier, nom, &d, ici).is_ok());
+    (!date).then(|| SANS_DATE.to_owned())
+}
 
 fn dates(noeud: &Noeud) -> Option<Timestamps> {
     let lue = |texte: &str| {

@@ -184,7 +184,8 @@ pub(crate) fn attributs(fichier: impl AsFd, base: u32, noeud: &mut Noeud) -> Res
 }
 
 const CAPACITES: &[u8] = b"security.capability";
-const DROITS: [&[u8]; 2] = [b"system.posix_acl_access", b"system.posix_acl_default"];
+/// Listes d'accès POSIX : la sienne, et pour un dossier celle de ce qu'on y crée.
+pub(crate) const DROITS: [&[u8]; 2] = [b"system.posix_acl_access", b"system.posix_acl_default"];
 
 /// Vrai si la valeur de cet attribut dépend de la plage de l'instance.
 pub(crate) fn depend_de_la_plage(attribut: &Attribut) -> bool {

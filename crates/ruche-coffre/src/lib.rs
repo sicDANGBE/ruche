@@ -135,6 +135,12 @@ pub enum CoffreError {
         #[source]
         cause: io::Error,
     },
+    /// L'appelant a demandé l'arrêt.
+    #[error("arrêté en route, à la demande")]
+    Annule,
+    /// Entrée d'une copie qu'une restauration ne rendrait pas, ou pas entière.
+    #[error("{0}")]
+    Irrecuperable(&'static str),
     /// Une copie sans rien dedans ferait croire que tout va bien.
     #[error("rien à copier : aucun fichier ni flux, vérifier les volumes et la liste des dossiers")]
     Vide,
