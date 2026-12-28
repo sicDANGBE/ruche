@@ -31,6 +31,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   en lecture seule, les volumes à copier. Bases de données par `export`, ou service arrêté le
   temps de la copie avec `arret = true`. Pas encore d'horaire ni de restauration.
   [Guide](docs/guide-sauvegarde.md).
+- **`ruche disque`** montre les disques et leur latence mesurée : le temps d'une écriture
+  confirmée (médiane et pire sur 24 h), la lecture, la place libre, et ce qui cloche.
+  `ruche disque mesurer <nom>` mesure tout de suite.
 - `ruche disque accepter` confirme un disque de sauvegarde neuf ou remplacé : Ruche refuse
   d'écrire dans un dossier où son disque n'est pas monté.
 - `ruche sauvegarde cle --renouveler` : après un vol de parts, les copies repartent dans un

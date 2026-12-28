@@ -159,6 +159,11 @@ fn posee(state: &Store, blob: &str) -> Option<WrappedKey> {
     lue(state, blob).filter(|_| !plein(state, &neuve(blob)))
 }
 
+/// Numéro du dépôt où vont les copies d'une machine.
+pub fn numero_copie(state: &StateNode, machine: u64) -> u64 {
+    numero(&state.read(), machine)
+}
+
 /// Clé de copie enveloppée d'une machine ; `None` si l'état lu ici n'en a pas.
 pub fn copie_enveloppee(state: &StateNode, machine: u64) -> Option<WrappedKey> {
     posee(&state.read(), &copie_blob(machine))

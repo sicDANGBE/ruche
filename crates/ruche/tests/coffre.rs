@@ -402,3 +402,41 @@ fn renewed_key_goes_to_a_new_folder() {
     ok(&mut s.client(&["disque", "accepter", "coffre"]));
     ok(&mut s.lancer());
 }
+
+#[test]
+fn a_silent_disk_is_abandoned_and_the_rest_is_still_measured() {
+    if sans_root() {
+        return;
+    }
+    let s = Serveur::new();
+    let lire = |args: &[&str]| -> serde_json::Value {
+        let o = ok(s.client(args).arg("--json"));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let coffre = || lire(&["disque", "mesurer", "coffre"])["disques"][0].clone();
+    assert_eq!(coffre()["etat"], "attente", "aucune copie encore");
+    ok(&mut s.lancer());
+    let d = coffre();
+    assert_eq!(d["etat"], "meme-machine", "{d}");
+    assert!(d["ecriture_ms"].is_number(), "{d}");
+    let depot = s.disque.mnt.join("machine-1-1");
+    let restes = std::fs::read_dir(&depot).unwrap().flatten();
+    let restes: Vec<_> = restes
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ruche.mesure"))
+        .collect();
+    assert!(restes.is_empty(), "{restes:?}");
+
+    s.disque.geler(true);
+    let debut = Instant::now();
+    let d = coffre();
+    assert_eq!(d["etat"], "muet", "{d}");
+    assert!(debut.elapsed() < Duration::from_secs(8));
+    // Le processus vit encore : pas d'autre mesure, et pas d'attente.
+    let debut = Instant::now();
+    assert_eq!(coffre()["etat"], "muet");
+    assert!(debut.elapsed() < Duration::from_secs(2));
+    let tous = lire(&["disque"]);
+    assert_eq!(tous["disques"][0]["etat"], "bon", "{tous}");
+    s.disque.geler(false);
+    attendre("reprise", || coffre()["etat"] == "meme-machine");
+}

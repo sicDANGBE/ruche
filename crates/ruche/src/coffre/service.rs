@@ -547,8 +547,14 @@ fn nom_depot(machine: u64, numero: u64) -> String {
     format!("machine-{machine}-{numero}")
 }
 
+/// Dernier dépôt que la machine `ici` a écrit sur ce disque.
+pub(super) fn depot_ecrit(state: &Store, disque: &Name, ici: u64) -> Option<String> {
+    let f = Fiche::lire(state, disque);
+    (f.id.is_some() && f.machine == ici).then(|| nom_depot(ici, f.numero))
+}
+
 /// Son nom dans le cluster, ou celui du système si elle est seule.
-fn nom_machine(state: &Store, id: u64) -> String {
+pub(super) fn nom_machine(state: &Store, id: u64) -> String {
     let connue = Registre::lire(state).and_then(|r| r.numero(id).map(|m| m.nom.to_string()));
     connue.unwrap_or_else(|| {
         let nom = nix::unistd::gethostname().unwrap_or_default();

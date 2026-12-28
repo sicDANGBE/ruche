@@ -246,6 +246,13 @@ pub(crate) fn people() -> Vec<CompletionCandidate> {
     names_of(Kind::Personne)
 }
 
+/// Disques déclarés, et celui de Ruche.
+pub(crate) fn disques() -> Vec<CompletionCandidate> {
+    let mut noms = named(list(Kind::Disque.as_str()), None);
+    noms.push(CompletionCandidate::new("interne"));
+    noms
+}
+
 /// Machines du cluster.
 pub(crate) fn nodes() -> Vec<CompletionCandidate> {
     let v = ask("/v1/noeuds", &["node"]);

@@ -104,7 +104,7 @@ pub async fn acces(ring: &Keyring, machine: u64) -> Result<Acces, Locked> {
 }
 
 /// Contenu de `ruche.cle`. L'enveloppe est copiée telle quelle.
-fn fichier(cle: &WrappedKey, machine: u64) -> Vec<u8> {
+pub(super) fn fichier(cle: &WrappedKey, machine: u64) -> Vec<u8> {
     let contenu = Contenu {
         version: VERSION,
         machine,

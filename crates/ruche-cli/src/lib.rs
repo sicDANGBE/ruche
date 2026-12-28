@@ -4,6 +4,7 @@
 mod aide;
 mod complete;
 mod debug;
+mod disque;
 mod explain;
 mod image;
 mod install;
@@ -156,11 +157,23 @@ pub enum Commande {
         #[command(subcommand)]
         action: SauvegardeAction,
     },
-    /// Disques de sauvegarde.
+    /// Montre les disques et leur latence mesurée.
+    ///
+    /// « Écriture » : le temps d'écrire 4 Kio et que le disque le confirme, ce
+    /// qui compte pour une base. Médiane et pire des 24 dernières heures.
+    /// Mesure toutes les 5 minutes dès qu'un disque est déclaré, sinon à
+    /// chaque consultation.
+    #[command(after_help = "Exemples :
+  sudo ruche disque                    tous les disques
+  sudo ruche disque --json             pour un script
+  sudo ruche disque mesurer coffre     mesure tout de suite")]
     Disque {
-        /// Action.
+        /// Action ; sans elle, la liste des disques.
         #[command(subcommand)]
-        action: DisqueAction,
+        action: Option<DisqueAction>,
+        /// Sortie JSON.
+        #[arg(long, global = true)]
+        json: bool,
     },
     /// Envoie des fichiers d'objets (un fichier ou un dossier de *.toml).
     #[command(after_help = "Exemples :
@@ -646,9 +659,17 @@ pub enum ImageAction {
     },
 }
 
-/// Actions sur les disques de sauvegarde.
+/// Actions sur les disques.
 #[derive(Debug, Subcommand)]
 pub enum DisqueAction {
+    /// Mesure un disque tout de suite (administrateur).
+    #[command(after_help = "Exemple :
+  sudo ruche disque mesurer coffre")]
+    Mesurer {
+        /// Disque.
+        #[arg(value_name = "NOM", add = Noms::new(complete::disques))]
+        nom: ruche_core::Name,
+    },
     /// Confirme le dossier d'un disque, avant sa première copie ou après son
     /// remplacement.
     ///
@@ -842,8 +863,14 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         Commande::Sauvegarde {
             action: SauvegardeAction::Lancer { service, namespace },
         } => sauvegarde::lancer(&api, service.as_deref(), namespace.as_deref()).await,
+        Commande::Disque { action: None, json } => disque::liste(&api, *json).await,
         Commande::Disque {
-            action: DisqueAction::Accepter { nom },
+            action: Some(DisqueAction::Mesurer { nom }),
+            json,
+        } => disque::mesurer(&api, nom, *json).await,
+        Commande::Disque {
+            action: Some(DisqueAction::Accepter { nom }),
+            ..
         } => sauvegarde::accepter(&api, nom).await,
         Commande::Sauvegarde {
             action: SauvegardeAction::Cle {
