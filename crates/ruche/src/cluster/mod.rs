@@ -29,7 +29,7 @@ use ruche_api::{
     Trail, Tuyau, Verifie,
 };
 use ruche_audit::{AuditEntry, AuditError, Outcome};
-use ruche_config::{Kind, ServiceSpec};
+use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath};
 use ruche_lien::{
     Annuaire, Attente, Carte, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service,
