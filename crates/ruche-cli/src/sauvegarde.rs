@@ -130,6 +130,13 @@ fn tableau(v: &Value) -> String {
                     printable(r)
                 ));
             }
+            for m in c["menage"].as_array().into_iter().flatten() {
+                fin.push(format!(
+                    "⚠ {} : {}",
+                    printable(text(&c["disque"])),
+                    printable(text(m))
+                ));
+            }
         }
         fin.extend(horaire(copies).filter(|_| l["sur"].is_null()));
         if let Some(d) = l["restaurable"].as_u64() {
@@ -385,6 +392,48 @@ pub(crate) async fn accepter(api: &ApiClient, nom: &Name) -> ExitCode {
     }
 }
 
+/// Ce qu'il y a à accepter pour ce service, dans le tableau des copies.
+fn a_accepter(v: &Value, nom: &str) -> Vec<String> {
+    let lignes = v["services"].as_array().into_iter().flatten();
+    let siennes = lignes.filter(|l| l["service"] == nom);
+    let copies = siennes.flat_map(|l| l["copies"].as_array().into_iter().flatten());
+    let dites = copies.flat_map(|c| c["a_accepter"].as_array().into_iter().flatten());
+    dites.map(|d| text(d).to_owned()).collect()
+}
+
+/// `ruche sauvegarde accepter <service>`
+pub(crate) async fn accepter_petite(api: &ApiClient, service: &str, projet: &str) -> ExitCode {
+    let nom = format!("{projet}/{service}");
+    let vues = match call(api, "GET", "/v1/sauvegarde", Value::Null).await {
+        Ok(v) => a_accepter(&v, &nom),
+        Err((_, code)) => return code,
+    };
+    // Vide, le serveur dit pourquoi.
+    if !vues.is_empty() {
+        eprintln!("`{}` :", printable(&nom));
+        for v in &vues {
+            eprintln!("  ⚠ {}", printable(v));
+        }
+        eprintln!("Accepter fait partir ses vieilles copies, 30 jours plus tard pour de bon.\n");
+        if std::io::stdin().is_terminal() {
+            eprint!("Pour continuer, tapez « accepter » : ");
+        }
+        if line().await.as_deref() != Some("accepter") {
+            eprintln!("Rien n'a changé.");
+            return ExitCode::FAILURE;
+        }
+    }
+    let chemin = format!("/v1/sauvegarde/accepter/{nom}");
+    match call(api, "POST", &chemin, json!({ "vues": vues })).await {
+        Ok(_) => {
+            println!("✓ accepté : le ménage des vieilles copies de `{nom}` reprend");
+            println!("  ce qu'il retire reste 30 jours dans la corbeille du dépôt");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
 /// `ruche sauvegarde cle --renouveler`
 pub(crate) async fn renouveler(api: &ApiClient) -> ExitCode {
     eprintln!(
@@ -457,6 +506,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_what_concerns_this_service_is_accepted() {
+        let v = json!({ "services": [
+            { "service": "m/a", "copies": [
+                { "disque": "un", "a_accepter": ["petite"], "menage": ["petite", "panne"] },
+                { "disque": "deux", "a_accepter": ["abîmée"] },
+                { "disque": "trois" },
+            ] },
+            { "service": "m/b", "copies": [{ "disque": "un", "a_accepter": ["autre"] }] },
+        ] });
+        assert_eq!(a_accepter(&v, "m/a"), ["petite", "abîmée"]);
+        assert!(a_accepter(&v, "m/c").is_empty());
+    }
+
+    #[test]
     fn unsafe_copy_is_never_shown_as_good() {
         let bonne = json!({
             "service": "m/site", "disque": "coffre", "octets": 2048, "nouveaux": 1024,
@@ -525,6 +588,11 @@ mod tests {
             l[5].starts_with("m/site") && l[6].contains("⚠ aucune sauvegarde"),
             "{t}"
         );
+        let menage = json!({ "services": [{ "service": "m/base", "copies": [
+            { "disque": "usb", "etat": "jamais", "menage": ["la copie a rétréci"] },
+        ] }] });
+        let dit = tableau(&menage);
+        assert!(dit.ends_with("  ⚠ usb : la copie a rétréci\n"), "{dit}");
         assert!(l[7].starts_with("m/loin   -"), "{t}");
         assert_eq!(
             l[8],

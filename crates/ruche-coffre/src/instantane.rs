@@ -104,8 +104,10 @@ struct Fichier {
     tags: Vec<String>,
     #[serde(default)]
     summary: Resume,
-    #[serde(default)]
-    ruche: Suite,
+    /// Absent : l'instantané n'est pas de nous, ou restic l'a récrit
+    /// (`restic tag`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ruche: Option<Suite>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -148,6 +150,21 @@ pub(crate) struct Precedent {
     pub(crate) arbre: Empreinte,
     pub(crate) date: SystemTime,
     pub(crate) memoire: bool,
+    /// Écrit par ce crate, pour un service, et pas récrit depuis.
+    pub(crate) a_nous: bool,
+}
+
+/// Ce que le ménage regarde d'un instantané.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Vue {
+    pub(crate) id: Empreinte,
+    pub(crate) arbre: Empreinte,
+    pub(crate) a_nous: bool,
+    pub(crate) machine: String,
+    pub(crate) service: String,
+    pub(crate) date: SystemTime,
+    pub(crate) octets: u64,
+    pub(crate) complet: bool,
 }
 
 impl Instantane {
@@ -174,7 +191,7 @@ impl Instantane {
                 total_files_processed: interne.fichiers,
                 total_bytes_processed: self.octets,
             },
-            ruche: Suite {
+            ruche: Some(Suite {
                 sautes: self.sautes,
                 changes: self.changes,
                 changes_pendant: self.changes_pendant.clone(),
@@ -184,7 +201,7 @@ impl Instantane {
                 alertes: self.alertes.clone(),
                 memoire: interne.memoire,
                 occupe: self.occupe,
-            },
+            }),
         };
         let json = serde_json::to_vec(&fichier)
             .map_err(|_| CoffreError::Interne("instantané impossible à écrire"))?;
@@ -197,6 +214,9 @@ impl Instantane {
         let f: Fichier = serde_json::from_slice(json).ok()?;
         let service = f.tags.iter().find_map(|t| t.strip_prefix(ETIQUETTE));
         let date = date_lue(&f.time)?;
+        let services = f.tags.iter().filter(|t| t.starts_with(ETIQUETTE)).count();
+        let a_nous = f.ruche.is_some() && services == 1 && service != Some("");
+        let ruche = f.ruche.unwrap_or_default();
         let instantane = Instantane {
             id,
             machine: f.hostname,
@@ -204,22 +224,23 @@ impl Instantane {
             date,
             chemins: f.paths,
             octets: f.summary.total_bytes_processed,
-            occupe: f.ruche.occupe,
+            occupe: ruche.occupe,
             nouveaux: f.summary.data_added_packed,
-            sautes: f.ruche.sautes,
-            changes: f.ruche.changes,
-            changes_pendant: f.ruche.changes_pendant,
+            sautes: ruche.sautes,
+            changes: ruche.changes,
+            changes_pendant: ruche.changes_pendant,
             complet: !f.tags.iter().any(|t| t == INCOMPLET),
-            non_copies_total: f.ruche.non_copies_total,
-            non_copies: f.ruche.non_copies,
-            remplaces: f.ruche.remplaces,
-            alertes: f.ruche.alertes,
+            non_copies_total: ruche.non_copies_total,
+            non_copies: ruche.non_copies,
+            remplaces: ruche.remplaces,
+            alertes: ruche.alertes,
         };
         let precedent = Precedent {
             id,
             arbre: f.tree,
             date,
-            memoire: f.ruche.memoire,
+            memoire: ruche.memoire,
+            a_nous,
         };
         Some((instantane, precedent))
     }
@@ -252,6 +273,28 @@ impl Depot {
             abimes,
             abimes_le,
         })
+    }
+
+    /// Tous les instantanés, en bref. Un seul illisible est une erreur : on ne
+    /// saurait pas ce dont il a besoin.
+    pub(crate) fn vues(&self) -> Result<Vec<Vue>, CoffreError> {
+        let mut vues = Vec::new();
+        let abimes = self.chaque_instantane(|i, p| {
+            vues.push(Vue {
+                id: i.id,
+                arbre: p.arbre,
+                a_nous: p.a_nous,
+                machine: i.machine,
+                service: i.service,
+                date: i.date,
+                octets: i.octets,
+                complet: i.complet,
+            });
+        })?;
+        match abimes.first() {
+            Some(id) => Err(CoffreError::Altere(format!("{INSTANTANES}/{id}"))),
+            None => Ok(vues),
+        }
     }
 
     /// Dernière copie du même service sur la même machine, et les instantanés

@@ -261,6 +261,7 @@ async fn backup_routes_follow_the_same_rule_remotely() {
     // Modifier : un code, valable 8 heures.
     let modifier = [
         "sauvegarde/lancer",
+        "sauvegarde/accepter/a/x/web",
         "restaurer/a/x/web",
         "disques/usb/mesurer",
         "disques/usb/accepter",

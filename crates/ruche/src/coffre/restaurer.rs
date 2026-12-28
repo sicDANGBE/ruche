@@ -124,6 +124,11 @@ impl EnCours {
         Ok((place, vu))
     }
 
+    /// Vrai si aucune restauration n'est en cours.
+    pub(super) fn aucune(&self) -> bool {
+        self.table().is_empty()
+    }
+
     /// Vrai si ce service est en cours de restauration.
     pub fn contient(&self, service: &str) -> bool {
         self.table().contains_key(service)
@@ -926,6 +931,7 @@ impl Coffre {
                 }
             }
         };
+        let appel = self.menages.ecarter(d.name.as_str()).await;
         let tour = self.file(&format!("lecture {}", d.name)).lock_owned().await;
         let mission = Mission {
             usage,
@@ -945,6 +951,7 @@ impl Coffre {
         };
         let reponse = self.delais.reponse;
         let mut e = self.lanceur.lancer(mission, tube, tour, reponse).await?;
+        e.appel = Some(appel);
         match e.lire().await {
             Ok(Nouvelle::Disque) => e.muet = self.delais.muet,
             r => return Err(refus(r)),
@@ -962,6 +969,7 @@ impl Coffre {
             generation: 0,
             // D'un ancien, l'état n'a que la clé : elle suffit à le reconnaître.
             attendu: Some(source.id.clone()).filter(|id| !id.is_empty()),
+            jeton: e.tenir(&self.jetons),
         });
         e.dire(&ouvrir).await?;
         drop(ouvrir);
@@ -2087,11 +2095,21 @@ impl Coffre {
             l["restaurable"] = json!(self.annulable(&nom));
             lignes.push(l);
         }
+        self.ajouter_menage(&mut lignes);
         lignes
     }
 
     /// Ce que `ruche status` doit dire de chaque service.
     pub fn alertes(&self) -> BTreeMap<String, Vec<String>> {
+        let mut alertes = self.perdus();
+        for (service, dite) in self.menages.alertes(&self.noms_ici()) {
+            alertes.entry(service).or_default().push(dite);
+        }
+        alertes
+    }
+
+    /// Volumes gardés que plus aucune note ne dit, par service.
+    fn perdus(&self) -> BTreeMap<String, Vec<String>> {
         let racine = self.hote.racine();
         let mut perdues = reprise::sans_note(&self.notes, &racine);
         if perdues.is_empty() {

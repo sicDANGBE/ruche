@@ -150,6 +150,9 @@ autre service, ou écrivez `ephemere = true` si son contenu peut se perdre.
 - Un verrou illisible arrête les copies 30 min au plus : ensuite, Ruche l'ignore, comme un verrou
   périmé. Pour ne pas attendre, si rien ne copie sur ce disque : `restic unlock --remove-all`. Un
   verrou vide ne compte pas.
+- Le verrou laissé par une copie ou un ménage de cette machine, coupé net, est enlevé tout de suite par
+  la copie suivante. Tout autre verrou compte 30 min : celui de `restic`, d'une autre machine, ou d'avant
+  un redémarrage de celle-ci, car une machine clonée aurait le même.
 - Un index illisible arrête les copies et les restaurations de ce dépôt : `restic repair index` le
   refait à partir des données.
 
@@ -205,6 +208,95 @@ maison/site/web    -                              -
 
 `sudo ruche sauvegarde lister base -n maison/site` relit les disques et donne le numéro, la date et
 la taille de chaque copie du service.
+
+## Le ménage des vieilles copies
+
+Une fois par jour et par disque, après une copie réussie, Ruche retire les vieilles copies. Il garde,
+pour chaque service et pour l'état de Ruche, la dernière copie :
+
+- de chacun des 7 derniers jours qui en ont une ;
+- de chacune des 4 dernières semaines qui en ont une (du lundi au dimanche) ;
+- de chacun des 6 derniers mois qui en ont un.
+
+Jours, semaines et mois sont ceux de l'heure UTC. Restent aussi, quoi qu'il arrive :
+
+- la dernière copie complète, même très vieille. Une copie incomplète n'en fait jamais partir une complète ;
+- une copie datée du futur ;
+- les copies d'une autre machine, celles faites par `restic`, et celles qu'il a étiquetées ;
+- les dépôts d'avant un `ruche sauvegarde cle --renouveler` : effacez-les à la main ;
+- les copies faites sous un ancien nom de la machine.
+
+Un service supprimé garde donc ses dernières copies, sans limite de temps.
+
+Pour garder une copie pour toujours : `restic -r <dossier du dépôt> tag --add garder <numéro>`.
+
+Le ménage passe après tout le monde : il attend qu'aucune copie ni restauration ne se serve du
+disque, et s'arrête si l'une d'elles arrive. Il reprend plus tard.
+
+### Une copie qui rétrécit
+
+Si une copie fait moins de la moitié de la précédente, rien n'est plus retiré pour ce service : ses
+données ont peut-être été perdues, et les bonnes copies sont alors les vieilles. `ruche status` et
+`ruche sauvegarde` le disent. Vérifiez le service, puis, si c'est voulu (la commande montre ce que vous
+acceptez, avec les tailles, et demande de taper « accepter ») :
+
+```sh
+sudo ruche sauvegarde accepter base -n maison/site
+sudo ruche sauvegarde accepter machine -n ruche       # l'état de Ruche
+```
+
+### La corbeille
+
+Rien n'est effacé tout de suite. Ce qui est retiré va dans `corbeille/<date>/`, dans le dossier du
+dépôt, et y reste 30 jours. **Sa place n'est donc rendue qu'après 30 jours.**
+
+Ces jours sont comptés de ménage en ménage, 7 au plus d'un coup, et non d'après l'heure seule : une
+horloge qui saute ne vide pas la corbeille. Un disque rarement branché la vide donc bien plus tard. Si des
+données gardées sont [abîmées](#quand-le-ménage-refuse), le délai passe à 60 jours.
+
+Pour remettre toutes les copies de la corbeille, quand rien ne copie sur ce disque, dans un terminal
+root. Il faut autant de place libre que la corbeille en prend (`du -sh corbeille`, puis `df -h .`) :
+
+```sh
+cd /mnt/coffre/machine-1-1
+cp -a corbeille/*/. .
+restic -r . check                     # avec le mot de passe de `ruche sauvegarde cle`
+```
+
+Prenez bien toutes les dates : une copie retirée un jour partage des données avec celles des jours
+suivants. Elles reviennent dans `ruche sauvegarde lister` et se restaurent. Le ménage suivant les
+retirera de nouveau : étiquetez celles à garder. Un `restic prune` lancé entre-temps peut avoir effacé
+une partie de leurs données.
+
+Un paquet qui ne sert plus qu'en partie est récrit sans ce qui est de trop. Cela prend d'abord de la
+place : le ménage y va petit à petit, et ne récrit plus rien sous 5 % de libre.
+
+Disque plein ? Le ménage se fait quand même, sauf ce qui demande de la place. Pour en avoir tout de
+suite, vous pouvez effacer le dossier `corbeille` : les copies gardées n'en ont pas besoin, mais celles
+qui ont été retirées sont alors perdues.
+
+### Quand le ménage refuse
+
+Il ne retire rien s'il n'est pas sûr de lui. `ruche sauvegarde` et `ruche status` disent pourquoi :
+
+- **le dépôt sert à quelqu'un** (`R1740`) : `restic`, ou une autre machine. Il réessaie seul, et
+  `ruche status` n'en parle que si cela dure depuis 20 h.
+- **des données sont abîmées** (`R1741`, avec le nom du service) : les vieilles copies de ce service
+  restent toutes, celles des autres sont triées comme d'habitude.
+  1. Relancez une copie du service : elle renvoie ce qui est abîmé, si le service l'a encore.
+  2. Le ménage du lendemain le voit, et l'alerte part.
+  3. Si elle reste, le service n'a plus ces données. `accepter` montre combien de blocs sont abîmés, et
+     dans quelles copies ; restaurez ailleurs ce qui peut l'être, puis renoncez au reste :
+     `sudo ruche sauvegarde accepter base -n maison/site`. Si d'autres blocs s'abîment ensuite, une
+     nouvelle alerte le dit.
+- **un index, une copie ou un dossier ne se lit pas** (`R1741`) : rien n'est plus retiré, pour personne.
+  Un index : `restic repair index`. Une copie illisible : effacez son fichier dans `snapshots/`, elle est
+  perdue de toute façon. Sinon, `restic check` dit quoi.
+- **la date a sauté de plus de 31 jours depuis le dernier ménage** (`R1741`) : vérifiez l'heure
+  (`timedatectl`). Si elle est bonne, il n'y a rien à faire : le ménage reprend à la prochaine copie d'un
+  autre jour, même des mois plus tard. Un disque branché moins d'une fois par mois est donc nettoyé une
+  fois sur deux.
+- **la plupart des copies sont datées du futur** (`R1741`) : remettez la machine à l'heure.
 
 ## Restaurer
 
@@ -597,3 +689,5 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1737` | `ruche.generation` est illisible, ou son numéro est absurde | si ce serveur n'a jamais été remonté ailleurs, effacer ce fichier du dépôt ; la copie suivante le refait |
 | `R1738` | le service a été relancé à la main : ses volumes ne sont pas remis | `ruche stop <service>`, puis relancer la même commande |
 | `R1739` | ce serveur porte une restauration abandonnée | `sudo ruche uninstall --effacer-donnees`, puis `sudo ruche install` |
+| `R1740` | le ménage attend : quelqu'un se sert du dépôt | rien : il réessaie |
+| `R1741` | le ménage refuse : quelque chose ne se lit pas, ou la date a sauté | voir [Quand le ménage refuse](#quand-le-ménage-refuse) |

@@ -4,6 +4,7 @@ mod echange;
 mod etat;
 mod horaire;
 mod machines;
+mod menage;
 mod pertes;
 mod restaurer;
 mod serveur;

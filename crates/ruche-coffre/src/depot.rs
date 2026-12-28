@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use zstd::zstd_safe::compress_bound;
 
 use crate::chiffre::{Cles, SURPOIDS, hasard};
+use crate::corbeille;
 use crate::fichier::{MAX_PETIT, NIVEAU, lu, noms, ranger, relire, sur};
 use crate::index::{Index, Place};
 use crate::paquet::{Paquet, TAILLE, chemin};
-use crate::verrou::{Rythme, Verrou, date_ecrite, machine};
+use crate::verrou::{Jeton, Rythme, Verrou, date_ecrite, machine};
 use crate::{CoffreError, Empreinte, Sorte, Support, polynome};
 
 const CONFIG: &str = "config";
@@ -50,6 +51,7 @@ pub struct Depot {
     pub(crate) verrou: Option<Verrou>,
     /// Délais du verrou. Réduits dans les tests.
     pub(crate) rythme: Rythme,
+    pub(crate) jeton: Option<Jeton>,
     /// Octets chiffrés ajoutés par `deposer` depuis l'ouverture.
     ajoutes: u64,
     /// Une écriture a échoué : l'index en mémoire ne dit plus la vérité.
@@ -173,10 +175,16 @@ impl Depot {
             zstd,
             verrou: None,
             rythme: Rythme::default(),
+            jeton: None,
             ajoutes: 0,
             casse: false,
             sans_verrou: AtomicBool::new(false),
         })
+    }
+
+    /// Signe les verrous à venir. Ceux que `jeton` sait morts sont enlevés.
+    pub fn signer(&mut self, jeton: Jeton) {
+        self.jeton = Some(jeton);
     }
 
     /// Identité du dépôt, tirée au hasard à sa création.
@@ -200,7 +208,48 @@ impl Depot {
             self.casse = r.is_err();
             return r;
         }
-        let verrou = Verrou::poser(self.support.clone(), self.cles.clone(), self.rythme)?;
+        let verrou = Verrou::poser(
+            self.support.clone(),
+            self.cles.clone(),
+            self.rythme,
+            self.jeton.as_ref(),
+        )?;
+        self.verrou_pose(verrou)
+    }
+
+    /// Prend le dépôt pour nous seuls, le temps d'un ménage. `rendre` finit.
+    pub(crate) fn reserver(&mut self) -> Result<(), CoffreError> {
+        if self.casse {
+            return Err(CoffreError::Interrompu);
+        }
+        if self.verrou.is_some() {
+            return Err(CoffreError::Interne("copie à finir avant le ménage"));
+        }
+        let (support, cles) = (self.support.clone(), self.cles.clone());
+        self.verrou_pose(Verrou::poser_exclusif(
+            support,
+            cles,
+            self.rythme,
+            self.jeton.as_ref(),
+        )?)
+    }
+
+    /// Rend le verrou, et relit l'index si le ménage l'a changé.
+    pub(crate) fn rendre_reserve(&mut self) -> Result<(), CoffreError> {
+        let relu = self.relire_index();
+        self.verrou = None;
+        relu
+    }
+
+    fn verrou_pose(&mut self, verrou: Verrou) -> Result<(), CoffreError> {
+        self.relire_index()?;
+        self.verrou = Some(verrou);
+        // De la place perdue ne vaut pas de refuser une copie.
+        let _ = self.support.nettoyer();
+        Ok(())
+    }
+
+    pub(crate) fn relire_index(&mut self) -> Result<(), CoffreError> {
         // Avant le verrou, un autre programme a pu effacer des morceaux que
         // nous croirions encore là.
         if !self.index.a_jour(&*self.support)? {
@@ -208,9 +257,6 @@ impl Depot {
             self.index = Index::default();
             self.index = self.ecrire(|d| Index::charger(&*d.support, &d.cles))?;
         }
-        self.verrou = Some(verrou);
-        // De la place perdue ne vaut pas de refuser une copie.
-        let _ = self.support.nettoyer();
         Ok(())
     }
 
@@ -232,6 +278,12 @@ impl Depot {
     /// morceaux seront acceptés de nouveau par `deposer`.
     pub(crate) fn controler_paquets(&mut self) -> Result<usize, CoffreError> {
         self.verrouiller()?;
+        // Ce qu'un ménage n'a pas su lire se renvoie aussi.
+        if let Ok((connus, _)) = corbeille::lire_mauvais(&*self.support, &self.cles) {
+            for (id, sorte, place) in self.index.retrouver(&connus) {
+                self.index.noter_mauvais(id, sorte, place.paquet);
+            }
+        }
         self.index.controler(&*self.support)
     }
 
@@ -350,7 +402,8 @@ impl Depot {
         Err(echec)
     }
 
-    fn lire(
+    /// Relit un morceau à cette place, et nulle part ailleurs.
+    pub(crate) fn lire(
         &self,
         index: &Index,
         id: &Empreinte,
@@ -376,7 +429,15 @@ impl Depot {
         if !(SURPOIDS..=max).contains(&taille) || clair > sorte.max() {
             return Err(CoffreError::Altere(nom));
         }
-        let bloc = source(&nom, place).map_err(lu(&nom))?;
+        let bloc = match source(&nom, place) {
+            // Rangé par un ménage pendant une lecture sans verrou : il est encore
+            // là pour 30 jours.
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                corbeille::dans_la_corbeille(&*self.support, &nom, place).ok_or(e)
+            }
+            lu => lu,
+        };
+        let bloc = bloc.map_err(lu(&nom))?;
         self.ouvrir_bloc(id, bloc, place)
             .ok_or(CoffreError::Altere(nom))
     }

@@ -249,6 +249,18 @@ impl ruche_api::Sauvegardes for FakeCopies {
         })
     }
 
+    fn menage(&self) -> Vec<String> {
+        vec!["ménage en panne".into()]
+    }
+
+    fn accepter_petite(&self, s: &ObjectKey, vues: &[String]) -> Result<(), Value> {
+        self.noter(format!("accepter {s} {vues:?}"));
+        match s.name.as_str() {
+            "site" => Ok(()),
+            _ => Err(serde_json::json!({ "code": "R1724", "erreur": "rien", "aide": "a" })),
+        }
+    }
+
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
         self.noter("renouveler".into());
         Box::pin(async { Ok("machine-1-2".into()) })

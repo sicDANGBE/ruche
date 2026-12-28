@@ -84,6 +84,12 @@ impl Support for Surveille {
     fn effacer(&self, nom: &str) -> io::Result<()> {
         self.faire(|d| d.effacer(nom))
     }
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()> {
+        self.faire(|d| d.deplacer(de, vers))
+    }
+    fn effacer_vides(&self, dossier: &str) -> io::Result<()> {
+        self.faire(|d| d.effacer_vides(dossier))
+    }
     fn nettoyer(&self) -> io::Result<()> {
         self.faire(Support::nettoyer)
     }

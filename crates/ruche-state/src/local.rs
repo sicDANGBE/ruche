@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -29,7 +30,11 @@ fn cle(v: &VolumeKey) -> String {
 
 /// État local. Chaque écriture est sur le disque quand elle rend la main.
 #[derive(Debug)]
-pub struct Local(Database);
+pub struct Local {
+    base: Database,
+    /// Disque et numéro de son fichier.
+    fichier: (u64, u64),
+}
 
 impl Local {
     /// Ouvre l'état local de `dossier`. La toute première fois, reprend de
@@ -64,12 +69,23 @@ impl Local {
             }
         }
         tx.commit().map_err(io_err)?;
-        Ok(Local(db))
+        let m = std::fs::metadata(path)?;
+        Ok(Local {
+            base: db,
+            fichier: (m.dev(), m.ino()),
+        })
+    }
+
+    /// Disque et numéro du fichier ouvert. Un seul processus peut l'ouvrir : tant que la
+    /// machine ne redémarre pas, qui l'a ouvert avant celui-ci n'est plus là. Recopié
+    /// ailleurs, il en a d'autres.
+    pub fn fichier(&self) -> (u64, u64) {
+        self.fichier
     }
 
     /// Valeur rangée sous `cle`.
     pub fn lire(&self, cle: &str) -> io::Result<Option<Vec<u8>>> {
-        let tx = self.0.begin_read().map_err(io_err)?;
+        let tx = self.base.begin_read().map_err(io_err)?;
         let t = tx.open_table(VALEURS).map_err(io_err)?;
         let v = t.get(cle).map_err(io_err)?;
         Ok(v.map(|v| v.value().to_vec()))
@@ -77,7 +93,7 @@ impl Local {
 
     /// Range `valeur` sous `cle`.
     pub fn ecrire(&self, cle: &str, valeur: &[u8]) -> io::Result<()> {
-        let tx = self.0.begin_write().map_err(io_err)?;
+        let tx = self.base.begin_write().map_err(io_err)?;
         {
             let mut t = tx.open_table(VALEURS).map_err(io_err)?;
             t.insert(cle, valeur).map_err(io_err)?;
@@ -87,7 +103,7 @@ impl Local {
 
     /// Clés qui commencent par `prefixe`.
     pub fn cles(&self, prefixe: &str) -> io::Result<Vec<String>> {
-        let tx = self.0.begin_read().map_err(io_err)?;
+        let tx = self.base.begin_read().map_err(io_err)?;
         let t = tx.open_table(VALEURS).map_err(io_err)?;
         let mut cles = vec![];
         for e in t.range(prefixe..).map_err(io_err)? {
@@ -102,7 +118,7 @@ impl Local {
 
     /// Jeton d'isolement en cours d'un volume ; 0 s'il n'a jamais servi.
     pub fn epoque(&self, v: &VolumeKey) -> io::Result<u64> {
-        let tx = self.0.begin_read().map_err(io_err)?;
+        let tx = self.base.begin_read().map_err(io_err)?;
         let t = tx.open_table(EPOQUES).map_err(io_err)?;
         let n = t.get(cle(v).as_str()).map_err(io_err)?;
         Ok(n.map_or(0, |n| n.value()))
@@ -110,7 +126,7 @@ impl Local {
 
     /// Jetons de tous les volumes, par `projet/service/volume`.
     pub fn epoques(&self) -> io::Result<BTreeMap<String, u64>> {
-        let tx = self.0.begin_read().map_err(io_err)?;
+        let tx = self.base.begin_read().map_err(io_err)?;
         let t = tx.open_table(EPOQUES).map_err(io_err)?;
         let tous = t.iter().map_err(io_err)?;
         tous.map(|e| {
@@ -123,7 +139,7 @@ impl Local {
     /// Reprend les jetons d'une autre machine ([`Local::epoques`]) : le prochain
     /// de chaque volume dépassera les siens. Aucun ne recule.
     pub fn relever_epoques(&self, epoques: &BTreeMap<String, u64>) -> io::Result<()> {
-        let tx = self.0.begin_write().map_err(io_err)?;
+        let tx = self.base.begin_write().map_err(io_err)?;
         {
             let mut t = tx.open_table(EPOQUES).map_err(io_err)?;
             for (k, n) in epoques {
@@ -136,7 +152,7 @@ impl Local {
 
     /// Jeton d'isolement neuf : les instances d'avant n'écrivent plus.
     pub fn epoque_suivante(&self, v: &VolumeKey) -> io::Result<u64> {
-        let tx = self.0.begin_write().map_err(io_err)?;
+        let tx = self.base.begin_write().map_err(io_err)?;
         let n = {
             let mut t = tx.open_table(EPOQUES).map_err(io_err)?;
             let n = t.get(cle(v).as_str()).map_err(io_err)?;

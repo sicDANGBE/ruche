@@ -48,7 +48,12 @@ impl<'d> Lecteur<'d> {
         };
         depot.sans_verrou.store(false, Ordering::Relaxed);
         if depot.verrou.is_none() {
-            match Verrou::poser(depot.support.clone(), depot.cles.clone(), depot.rythme) {
+            match Verrou::poser(
+                depot.support.clone(),
+                depot.cles.clone(),
+                depot.rythme,
+                depot.jeton.as_ref(),
+            ) {
                 Ok(verrou) => lecteur.verrou = Some(verrou),
                 Err(_) => lecteur.perdre_verrou(),
             }
@@ -90,6 +95,18 @@ impl<'d> Lecteur<'d> {
         let (support, cache) = (&*self.depot.support, &mut self.cache);
         self.depot
             .prendre_dans(index, id, &mut |nom, place| cache.lire(support, nom, place))
+    }
+
+    /// Relit et contrôle un morceau à cette place, et nulle part ailleurs.
+    pub(crate) fn a_la_place(
+        &mut self,
+        id: &Empreinte,
+        ici: (Sorte, Place),
+    ) -> Result<Vec<u8>, CoffreError> {
+        let index = self.neuf.as_ref().unwrap_or(&self.depot.index);
+        let (support, cache) = (&*self.depot.support, &mut self.cache);
+        self.depot
+            .lire(index, id, ici, &mut |nom, p| cache.lire(support, nom, p))
     }
 
     /// Un morceau de fichier.

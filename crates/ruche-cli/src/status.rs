@@ -44,6 +44,14 @@ fn deux(v: &Value) -> Option<&'static str> {
     }
 }
 
+/// Ce que le ménage des vieilles copies ne peut plus faire.
+fn menage(v: &Value) -> Vec<String> {
+    let pannes = v["menage"].as_array().into_iter().flatten();
+    pannes
+        .map(|p| format!("⚠ {}", printable(text(p))))
+        .collect()
+}
+
 /// Plantages passés, et ce qu'il faudra faire au prochain.
 fn reprise(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -111,6 +119,9 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
     if let Some(l) = crate::noeud::sauvegarde(&v["sauvegarde"]) {
         println!("⚠ {l}");
         println!("  les services continuent ; rien d'autre ne peut changer avant leur retour");
+    }
+    for l in menage(&v) {
+        println!("{l}");
     }
     for s in secret::exposed(&v) {
         println!(

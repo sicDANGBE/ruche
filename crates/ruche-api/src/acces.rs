@@ -190,6 +190,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["images", "harden"]
             | ["debug", .., "signal" | "session" | "capture" | "revocation"]
             | ["sauvegarde", "lancer"]
+            | ["sauvegarde", "accepter", ..]
             | ["disques", _, "mesurer" | "accepter"],
         ) => Exige::Code(SESSION),
         _ => Exige::Inconnue,

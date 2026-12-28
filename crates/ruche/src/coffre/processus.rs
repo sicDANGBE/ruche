@@ -19,6 +19,8 @@
 //! resté arrêté comme prévu. Dès Disque, des Avance disent que le disque de
 //! destination répond ([`super::veille`]).
 //!
+//! Pour le ménage, Menage remplace Copier, et la réponse aussi.
+//!
 //! Pour relire une copie ([`Usage`]), après Disque : Cle donne `ruche.cle`, puis,
 //! après Pret, viennent les ordres de [`super::lecture`].
 //!
@@ -35,7 +37,9 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use ruche_coffre::{Choix, CoffreError, Copie, Depot, Instantane, NonCopie, Origine, Support};
+use ruche_coffre::{
+    Choix, CoffreError, Copie, Depot, Instantane, Jeton, NonCopie, Origine, Support,
+};
 use ruche_runtime::coffre::{DEPOT, VOLUMES, Vue, enfermer, preparer, tube};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
@@ -46,7 +50,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::generation::{self, Lue};
 use super::service::nom_depot;
 use super::veille::{Battement, Surveille};
-use super::{Echec, cle, lecture};
+use super::{Echec, cle, lecture, menage};
 
 /// Numéro de génération, à la racine du dépôt.
 pub const GENERATION: &str = "ruche.generation";
@@ -64,6 +68,8 @@ const VEILLE: Duration = Duration::from_millis(250);
 pub enum Usage {
     /// Copier. Le dépôt est créé au besoin.
     Copier,
+    /// Retirer les vieilles copies d'un dépôt déjà écrit.
+    Menage,
     /// Relire un dépôt, sans rien y changer.
     Lire,
     /// Relire un dépôt, et rendre une copie dans des volumes neufs.
@@ -100,6 +106,7 @@ impl Mission {
     pub fn ouvrir(&self) -> Result<OwnedFd, Echec> {
         match self.usage {
             Usage::Copier => self.disque.ouvrir(&self.a_part()),
+            Usage::Menage => self.disque.nettoyer(),
             Usage::Lire | Usage::Rendre | Usage::Chercher(_) => self.disque.relire(),
         }
     }
@@ -132,6 +139,8 @@ pub enum Ordre {
     Ouvrir(Ouvrir),
     /// Copier un service.
     Copier(Copier),
+    /// Retirer les vieilles copies.
+    Menage(menage::Menager),
     /// L'export est fini, ou les volumes sont lus ; l'erreur dit pourquoi cela ne
     /// vaut rien.
     Verdict(Result<(), String>),
@@ -163,6 +172,8 @@ pub struct Ouvrir {
     pub generation: u64,
     /// Identité du dépôt déjà écrit sur ce disque.
     pub attendu: Option<String>,
+    /// Signe les verrous, et reconnaît ceux de nos morts.
+    pub jeton: Option<Jeton>,
 }
 
 impl Drop for Ouvrir {
@@ -213,6 +224,10 @@ pub enum Nouvelle {
     Pret(String),
     /// La copie est écrite.
     Fini(Box<Instantane>),
+    /// Jours comptés par le ménage, à garder pour le suivant.
+    Jours(ruche_coffre::Calendrier),
+    /// Le ménage est fait.
+    Menage(Box<menage::Range>),
     /// Contenu de `ruche.cle`, vide s'il est absent ou trop long.
     Cle(Vec<u8>),
     /// Une copie de la liste.
@@ -498,6 +513,14 @@ impl Disque {
         }
     }
 
+    /// Comme `relire`, et refuse comme une copie si ce serveur a été remonté ailleurs :
+    /// ces copies ne sont plus à lui.
+    fn nettoyer(&self) -> Result<OwnedFd, Echec> {
+        let racine = self.racine().map_err(|e| self.injoignable(e))?;
+        self.a_nous(&racine)?;
+        self.relire()
+    }
+
     fn dans(&self, racine: &OwnedFd) -> Result<OwnedFd, Echec> {
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
         rustix::fs::openat(racine, &self.depot, flags, Mode::empty())
@@ -552,6 +575,7 @@ pub fn servir(canal: &UnixStream, place: Place) -> Result<(), Echec> {
     });
     match place.usage {
         Usage::Copier => servir_copie(canal, place, &voix, &battement),
+        Usage::Menage => menage::servir(canal, place, &voix, &battement),
         Usage::Lire | Usage::Rendre | Usage::Chercher(_) => {
             lecture::servir(canal, place, &voix, &battement)
         }
@@ -591,7 +615,7 @@ type Verdicts = Receiver<(Result<(), String>, Instant)>;
 
 /// Ouvre le dépôt ou le crée, puis met à jour nos deux fichiers. Rien n'est
 /// écrit dans un dépôt qui n'est pas le nôtre.
-fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<Depot, Echec> {
+pub(super) fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<Depot, Echec> {
     let rate = |e: io::Error| Echec::new("R1723", format!("disque « {} » : {e}", place.nom));
     let support = Arc::new(Surveille::ouvrir(&place.depot, b).map_err(rate)?);
     let ouvert = match Depot::ouvrir(support.clone(), &o.mot_de_passe) {
@@ -600,7 +624,7 @@ fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<Depot, Echec
         }
         r => r,
     };
-    let depot = match ouvert {
+    let mut depot = match ouvert {
         Ok(d) => d,
         Err(CoffreError::Absent | CoffreError::MotDePasse) => {
             return Err(mauvais_disque(&place.nom));
@@ -610,6 +634,7 @@ fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<Depot, Echec
     if o.attendu.as_ref().is_some_and(|id| id != depot.id()) {
         return Err(mauvais_disque(&place.nom));
     }
+    o.jeton.iter().for_each(|j| depot.signer(j.clone()));
     let lue = match support.lire_tout(GENERATION, 4 << 10) {
         Ok(b) => generation::comprendre(&b),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Lue::Absente,
@@ -667,7 +692,12 @@ fn echec_depot(e: &CoffreError) -> Echec {
         | CoffreError::Chemin { .. }
         | CoffreError::Contenu { .. } => "un dossier à copier manque, ou est refusé".into(),
         // Rien d'autre ne nomme un fichier d'un volume.
-        _ => return Echec::new("R1723", e.to_string()),
+        _ => {
+            let mut echec = Echec::new("R1723", e.to_string());
+            echec.plein = matches!(e, CoffreError::Support { cause, .. }
+                if matches!(cause.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded));
+            return echec;
+        }
     };
     Echec::new("R1723", texte).avec(e.to_string())
 }

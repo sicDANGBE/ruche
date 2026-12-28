@@ -184,6 +184,13 @@ pub trait Sauvegardes: Send + Sync {
     /// Reconnaît un disque neuf ; faux s'il n'est pas déclaré. L'erreur : `code`,
     /// `erreur` et `aide`.
     fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, Value>>;
+    /// Accepte que la copie d'un service ait rétréci de plus de moitié, ou renonce à ses
+    /// données abîmées : le ménage de ses vieilles copies reprend. `vues` : les
+    /// `a_accepter` du tableau, tels que montrés ; autre chose est refusé. L'erreur :
+    /// `code`, `erreur` et `aide`.
+    fn accepter_petite(&self, service: &ObjectKey, vues: &[String]) -> Result<(), Value>;
+    /// Ce que `ruche status` doit dire du ménage : disques en panne, état de Ruche.
+    fn menage(&self) -> Vec<String>;
     /// Change la clé des copies de cette machine ; rend le nom du dépôt neuf.
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>>;
     /// Où en sont les copies de chaque service, sans toucher aux disques.
@@ -417,6 +424,12 @@ impl Sauvegardes for SansSauvegardes {
     fn accepter<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<bool, Value>> {
         Box::pin(async { Ok(false) })
     }
+    fn accepter_petite(&self, _: &ObjectKey, _: &[String]) -> Result<(), Value> {
+        Err(json!({ "code": "R1724", "erreur": "pas de copies sur ce serveur" }))
+    }
+    fn menage(&self) -> Vec<String> {
+        vec![]
+    }
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async { Err("pas de copies sur ce serveur".into()) })
     }
@@ -637,6 +650,51 @@ pub(crate) async fn accept(ctx: &ApiContext, id: &Identity, nom: &str) -> Respon
             Some("les disques déclarés : `ruche get disque`"),
         ),
         Err(e) => json_body(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Acceptees {
+    vues: Vec<String>,
+}
+
+/// `POST /v1/sauvegarde/accepter/<namespace>/<service>` : la copie a rétréci, et c'est
+/// voulu ; ou ses données abîmées ne reviendront pas.
+pub(crate) async fn accept_smaller(
+    ctx: &ApiContext,
+    id: &Identity,
+    namespace: NamespacePath,
+    name: Name,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "sauvegarde-accepter";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let v = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Acceptees { vues } = match serde_json::from_value(v) {
+        Ok(d) => d,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string(), None),
+    };
+    let k = ObjectKey {
+        kind: Kind::Service,
+        namespace,
+        name,
+    };
+    if let Some(r) = pas_ici(ctx, &k, "ruche sauvegarde accepter") {
+        note(ctx, id, ACTION, &k.to_string(), Outcome::Refus).await;
+        return r;
+    }
+    if let Err(e) = commit(ctx, id, ACTION, &k.to_string(), Outcome::Ok, None).await {
+        return unavailable(&e);
+    }
+    match ctx.sauvegardes.accepter_petite(&k, &vues) {
+        Ok(()) => json_body(StatusCode::OK, json!({ "service": k.to_string() })),
+        Err(e) => json_body(StatusCode::CONFLICT, e),
     }
 }
 

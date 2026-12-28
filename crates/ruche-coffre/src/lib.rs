@@ -9,6 +9,7 @@
 mod arbre;
 mod chiffre;
 mod cible;
+mod corbeille;
 mod decoupe;
 mod depot;
 mod ecrire;
@@ -17,6 +18,7 @@ mod index;
 mod instantane;
 mod lecteur;
 mod lire;
+mod menage;
 mod paquet;
 mod polynome;
 mod source;
@@ -28,11 +30,14 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
+pub use corbeille::Calendrier;
 pub use depot::Depot;
 pub use ecrire::{Choix, Copie, Origine};
 pub use instantane::{Copies, Instantane, NonCopie};
 pub use lire::Rendu;
+pub use menage::{Abime, Bilan, Bornes, Regle, Retire, Retreci, Tri};
 pub use support::{Avance, Dossier, Support};
+pub use verrou::Jeton;
 
 /// Plus gros morceau de fichier : 8 Mio, comme la découpe de restic.
 pub const MAX_MORCEAU: usize = 8 << 20;
@@ -79,6 +84,35 @@ pub enum CoffreError {
         par: String,
         /// Date du verrou, telle qu'écrite.
         depuis: String,
+    },
+    /// Le ménage veut le dépôt pour lui seul, et quelqu'un s'en sert.
+    #[error("une copie ou une lecture de ce dépôt est en cours ({par}, depuis {depuis})")]
+    Occupe {
+        /// Machine et processus qui tiennent le verrou.
+        par: String,
+        /// Date du verrou, telle qu'écrite.
+        depuis: String,
+    },
+    /// Quelque chose ne se lit pas : on ne sait plus ce qui sert encore.
+    #[error("ménage impossible, aucune donnée n'a été retirée : {0}")]
+    MenageImpossible(#[source] Box<CoffreError>),
+    /// Paquet dont une copie gardée a besoin.
+    #[error(
+        "{0} : paquet absent ou coupé, une copie gardée en a besoin ; `restic check` dit lesquelles"
+    )]
+    PaquetPerdu(String),
+    /// La plupart des copies sont datées du futur.
+    #[error("la plupart des copies sont datées du futur : l'horloge de la machine retarde")]
+    Horloge,
+    /// La date a bondi depuis le dernier ménage : elle est peut-être fausse.
+    #[error(
+        "la date est passée de {avant} à {apres} depuis le dernier ménage : si elle est bonne, il reprend à son prochain passage, un jour d'après ; sinon, remettre la machine à l'heure"
+    )]
+    HorlogeSautee {
+        /// Jour du dernier ménage.
+        avant: String,
+        /// Jour de celui-ci.
+        apres: String,
     },
     /// Verrou récent qui ne se lit pas : on ne sait pas ce qu'il protège.
     #[error(

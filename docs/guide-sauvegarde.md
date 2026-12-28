@@ -173,6 +173,16 @@ toutes_les = "1h"
   ne vous prévient** : regardez `sudo ruche sauvegarde` de temps en temps.
 - Vous aviez un `cron` pour cela ? Retirez-le : `sudo rm /etc/cron.d/ruche-sauvegarde`.
 
+**Les vieilles copies partent seules.** Ruche garde, pour chaque service, une copie par jour pendant
+7 jours, par semaine pendant 4 semaines et par mois pendant 6 mois, et toujours la dernière complète. Ce qu'il retire
+reste 30 jours dans la `corbeille` du dépôt : [comment le remettre](reference-sauvegarde.md#la-corbeille).
+La place n'est rendue qu'après : surveillez-la avec `sudo ruche disque`.
+
+Si une copie fait moins de la moitié de la précédente, Ruche ne retire plus rien pour ce service et
+le dit dans `ruche status`. Vérifiez ses données, puis, si c'est voulu :
+`sudo ruche sauvegarde accepter base -n maison/site`. Même chose si des données sont abîmées :
+[que faire](reference-sauvegarde.md#quand-le-ménage-refuse).
+
 ## 4. Restaurer un service
 
 ```sh
@@ -296,10 +306,9 @@ n'abîme pas celles d'avant.
 
 ## 7. Limites
 
-**Pas encore là** : les copies sur une autre machine, NFS ou S3, l'effacement des vieilles
-copies et les essais de restauration automatiques. Donc :
+**Pas encore là** : les copies sur une autre machine, NFS ou S3, et les essais de restauration
+automatiques. Donc :
 
-- **les copies s'accumulent** : surveillez la place avec `sudo ruche disque` ;
 - **un pirate devenu root efface aussi le disque branché** : gardez-en un débranché.
 
 **Le format**
