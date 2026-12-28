@@ -1047,7 +1047,10 @@ fn an_isolated_machine_keeps_its_services_and_sends_stops_later() {
     let d = tempfile::tempdir().unwrap();
     let (a, b) = duo(d.path());
     let c = Machine::neuve(d.path(), "c");
-    a.appliquer(MAISON);
+    a.appliquer(&format!("{MAISON}[quota]\nmemory = \"64Mi\"\n"));
+    // De la place pour un seul des deux.
+    a.appliquer(&SERVICE.replace("\"web\"", "\"zoe\""));
+    a.ok(&["stop", "zoe", "-n", "maison"]);
     a.appliquer(SERVICE);
     a.appliquer(&espace("bureau"));
     relier(&[&a, &b, &c], &["b", "c"]);
@@ -1066,8 +1069,14 @@ fn an_isolated_machine_keeps_its_services_and_sends_stops_later() {
         &a.ruche(&["delete", "namespace", "bureau", "-n", "plateforme"]),
         "R1520",
     );
+    let zoe = |ordre: &str| a.ruche(&[ordre, "zoe", "-n", "maison"]);
+    refuse(&zoe("start"), "R0834");
     let dit = a.ok(&["stop", "web", "-n", "maison"]);
     assert!(dit.contains("à leur retour"), "{dit}");
+    // La place rendue ici sert ici, une fois.
+    assert!(zoe("start").status.success());
+    refuse(&a.ruche(&["start", "web", "-n", "maison"]), "R0834");
+    assert!(zoe("stop").status.success());
     let a = a.redemarrer();
     let arrete = |m: &Machine| !etat(m)["services"][0]["arrete"].is_null();
     assert!(arrete(&a), "oublié au redémarrage");
@@ -1679,4 +1688,41 @@ fn a_whole_folder_is_placed_together() {
     let avant = etat(&a)["revision"].clone();
     envoyer_ensemble(&a, &dossier);
     assert_eq!(etat(&a)["revision"], avant);
+}
+
+/// Un seul service tient dans le quota, et deux machines en envoient un chacune
+/// au même instant : l'une est refusée, quel que soit l'ordre.
+#[test]
+fn two_machines_send_for_the_last_room() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, _b, c) = trio_votant(d.path());
+    a.appliquer(&format!("{MAISON}[quota]\nmemory = \"64Mi\"\n"));
+    jusqua("maison", || connait(&c, "maison"));
+    let envoyer = |m: &Machine, nom: &str| {
+        let f = m.data.with_extension("toml");
+        std::fs::write(&f, service(nom, Some("b"), "")).unwrap();
+        m.commande().args(["apply", "-f"]).arg(&f).output().unwrap()
+    };
+    for tour in 0..5 {
+        let (un, deux) = (format!("un{tour}"), format!("deux{tour}"));
+        let (x, y) = std::thread::scope(|s| {
+            let x = s.spawn(|| envoyer(&a, &un));
+            let y = s.spawn(|| envoyer(&c, &deux));
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        let (passe, trop) = match x.status.success() {
+            true => (&un, &y),
+            false => (&deux, &x),
+        };
+        refuse(trop, "R0834");
+        let seul = |m: &Machine| {
+            let liste = m.ok(&["get", "service"]);
+            liste.lines().count() == 2 && liste.contains(passe.as_str())
+        };
+        jusqua("un seul", || seul(&a) && seul(&c));
+        a.ok(&["delete", "service", passe, "-n", "maison"]);
+        jusqua("supprimé", || {
+            c.ok(&["get", "service"]).lines().count() != 2
+        });
+    }
 }

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ruche_api::{ApiClient, ClientError};
+use ruche_core::human;
 use ruche_journal::Entry;
 use serde_json::Value;
 
@@ -364,6 +365,47 @@ pub fn services(statut: &Value, b: &mut Bilan) {
     }
 }
 
+/// Équipes presque au bout de leur mémoire, et celles qui n'ont pas de limite
+/// alors que d'autres en ont une.
+pub fn quotas(statut: &Value, namespaces: Option<&Value>, b: &mut Bilan) {
+    for q in statut["quotas"].as_array().into_iter().flatten() {
+        let nom = texte(&q["namespace"]);
+        let lire = |c: &str| human(q[c].as_u64().unwrap_or(0));
+        let titre = format!("{nom} arrive au bout de son quota de mémoire");
+        b.constats.push(
+            Constat::new("W1670", Services, titre)
+                .detail(format!(
+                    "{} promis sur {} : le prochain envoi peut être refusé.",
+                    lire("promis"),
+                    lire("accorde")
+                ))
+                .remede(format!(
+                    "qui prend quoi : `ruche quota {nom}` ; baissez `memory` d'un service, ou augmentez `[quota]`"
+                )),
+        );
+    }
+    let tous = namespaces.and_then(Value::as_array).into_iter().flatten();
+    let equipes = tous.map(|n| &n["objet"]["Namespace"]);
+    let (avec, sans): (Vec<_>, Vec<_>) = equipes
+        .filter(|n| n["parent"] == "plateforme")
+        .partition(|n| n["quota"]["memory"].is_u64());
+    if !avec.is_empty() && !sans.is_empty() {
+        let noms: Vec<_> = sans.iter().map(|n| texte(&n["path"])).collect();
+        b.constats.push(
+            Constat::new(
+                "W1671",
+                Services,
+                "des équipes n'ont pas de limite de mémoire",
+            )
+            .detail(format!(
+                "D'autres en ont une, mais celles-ci peuvent prendre toute la machine : {}.",
+                noms.join(", ")
+            ))
+            .remede("donnez-leur `memory` dans `[quota]` : `ruche explain namespace.quota`"),
+        );
+    }
+}
+
 pub fn certificats(sante: &Value, maintenant: u64, b: &mut Bilan) {
     let tous = sante["certificats"].as_array().map(Vec::as_slice);
     let mut bons: Vec<u64> = Vec::new();
@@ -613,6 +655,36 @@ mod tests {
         // Il tient depuis plus d'une heure : de l'histoire ancienne.
         let u = "MainPID=9\nNRestarts=4\nActiveEnterTimestampMonotonic=1000000";
         assert!(codes(&demon(u, ok(), &[])).is_empty());
+    }
+
+    #[test]
+    fn teams_without_quota_are_named_only_if_another_has_one() {
+        let ns = |parent: &str, nom: &str, quota: Value| json!({ "objet": { "Namespace": { "parent": parent, "path": nom, "quota": quota } } });
+        let codes = |statut: Value, n: Value| {
+            let mut b = Bilan::default();
+            quotas(&statut, Some(&n), &mut b);
+            let c = b.constats.iter().map(|c| (c.code, c.details.join(" ")));
+            c.collect::<Vec<_>>()
+        };
+        let sans = json!([
+            ns("plateforme", "a", Value::Null),
+            ns("plateforme", "b", Value::Null)
+        ]);
+        assert!(codes(json!({}), sans).is_empty());
+        let mixte = json!([
+            ns("plateforme", "a", json!({ "memory": 1 })),
+            ns("a", "a/projet", Value::Null),
+            ns("plateforme", "b", Value::Null)
+        ]);
+        let c = codes(json!({}), mixte);
+        assert_eq!(c.len(), 1);
+        assert!(c[0].0 == "W1671" && c[0].1.ends_with(": b."), "{c:?}");
+        let plein = json!({ "quotas": [{ "namespace": "a", "promis": 9u64 << 30, "accorde": 10u64 << 30 }] });
+        let c = codes(plein, json!([]));
+        assert!(
+            c[0].0 == "W1670" && c[0].1.contains("9 Gio promis sur 10 Gio"),
+            "{c:?}"
+        );
     }
 
     #[test]

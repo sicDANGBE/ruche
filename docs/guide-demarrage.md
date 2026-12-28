@@ -373,3 +373,48 @@ ruche revenir blog -n maison/site --version 7     # une version précise
 
 `revenir` ne touche ni aux données d'un volume, ni aux secrets, ni aux objets `config`.
 Corrigez aussi le fichier du service : le prochain `ruche apply` remet ce qu'il contient.
+
+## 8. Partager la machine entre équipes
+
+Chaque équipe est un `namespace` de niveau 2. Son responsable y est `admin` : il crée ses projets,
+envoie ses services et donne des droits sans vous. `[quota]` fixe ce qu'il peut prendre, pour que ses
+voisins gardent leur part :
+
+```toml
+api = "ruche/v1"
+kind = "namespace"
+name = "boutique"
+namespace = "plateforme"
+ports_tcp = 2            # ports `tls` dédiés, pour toute l'équipe
+
+[quota]
+memory = "8Gi"           # somme des `memory` de ses services et de ses tâches
+projets = 10             # nombre de projets, même non déclarés
+```
+
+Seul un `admin` de `plateforme` change le quota d'une équipe. Celle-ci peut découper le sien : un
+projet accepte aussi `[quota] memory`, sans pouvoir dépasser celui de l'équipe (`R0836`).
+
+Ce qui dépasserait est refusé à l'envoi (`R0834`), avec le compte exact. Rien de ce qui tourne ne
+s'arrête, et ce qui fait baisser le total passe toujours. Un service arrêté par `ruche stop` ne
+compte plus. Une tâche compte même entre deux passages, pour qu'elle ait sa place à l'heure dite.
+
+`ruche quota` montre où en est chaque équipe :
+
+```
+ÉQUIPE              PROMIS      ACCORDÉ
+boutique
+  mémoire           7 Gio       8 Gio       87 %
+  projets           3           10          30 %
+  ports `tls`       1           2           50 %
+  boutique/site     5 Gio       6 Gio       83 %
+  boutique/admin    2 Gio       sans limite
+```
+
+- Un membre ne voit que son équipe et ses propres projets.
+- Pendant une mise à jour, l'ancienne et la nouvelle instance prennent de la mémoire ensemble. Si
+  l'équipe est pleine, ses mises à jour passent l'une après l'autre.
+- `ruche apply` prévient si un quota est plus petit que ce qui est déjà promis (`W0834`), ou si les
+  quotas réunis dépassent la mémoire des machines (`W0835`).
+- Sans `[quota]`, rien ne change : l'équipe n'a pas de limite.
+- Le processeur et le disque ne sont pas encore limités par équipe.

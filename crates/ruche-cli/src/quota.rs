@@ -1,0 +1,123 @@
+//! `ruche quota` : ce qu'une équipe a reçu, et ce qu'elle a promis.
+
+use std::process::ExitCode;
+
+use ruche_api::ApiClient;
+use ruche_core::human;
+use serde_json::Value;
+
+use crate::mfa::call;
+use crate::status::{json, text};
+
+pub(crate) async fn run(api: &ApiClient, ns: Option<&str>, as_json: bool) -> ExitCode {
+    let chemin = match ns {
+        Some(n) => format!("/v1/quota/{n}"),
+        None => "/v1/quota".to_owned(),
+    };
+    let v = match call(api, "GET", &chemin, Value::Null).await {
+        Ok(v) => v,
+        Err((_, code)) => return code,
+    };
+    if as_json {
+        return json(&v);
+    }
+    let equipes = v["equipes"].as_array().map(Vec::as_slice);
+    let equipes = equipes.unwrap_or_default();
+    if equipes.is_empty() {
+        println!("Aucune équipe déclarée.");
+        return ExitCode::SUCCESS;
+    }
+    tableau(equipes).iter().for_each(|l| println!("{l}"));
+    ExitCode::SUCCESS
+}
+
+/// Part promise d'un quota : `88 %`.
+pub(crate) fn part(promis: u64, accorde: u64) -> String {
+    let p = u128::from(promis) * 100 / u128::from(accorde.max(1));
+    format!("{p} %")
+}
+
+/// Une ligne par ressource de l'équipe, puis une par projet.
+fn tableau(equipes: &[Value]) -> Vec<String> {
+    let detail = |e: &'_ Value| e["detail"].as_array().cloned().unwrap_or_default();
+    let noms = equipes.iter().flat_map(detail);
+    let large = noms.map(|p| text(&p["namespace"]).chars().count());
+    let large = large.max().unwrap_or(0).max(16);
+    let ligne = |nom: &str, v: &Value, dire: fn(u64) -> String| {
+        let promis = v["promis"].as_u64().unwrap_or(0);
+        let (accorde, part) = match v["accorde"].as_u64() {
+            Some(0) if promis == 0 => ("0".to_owned(), String::new()),
+            Some(a) => (dire(a), part(promis, a)),
+            None => ("sans limite".to_owned(), String::new()),
+        };
+        let l = format!("  {nom:<large$}  {:<10}  {accorde:<12}{part}", dire(promis));
+        l.trim_end().to_owned()
+    };
+    let nombre = |n: u64| n.to_string();
+    let mut out = vec![format!(
+        "{:<w$}  {:<10}  ACCORDÉ",
+        "ÉQUIPE",
+        "PROMIS",
+        w = large + 2
+    )];
+    for e in equipes {
+        out.push(text(&e["namespace"]).to_owned());
+        out.push(ligne("mémoire", &e["memoire"], human));
+        out.push(ligne("projets", &e["projets"], nombre));
+        out.push(ligne("ports `tls`", &e["ports"], nombre));
+        for p in detail(e) {
+            out.push(ligne(text(&p["namespace"]), &p["memoire"], human));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_table_fits_in_80_columns() {
+        let gi = |n: u64| n << 30;
+        let equipes = [
+            json!({
+                "namespace": "boutique",
+                "memoire": { "promis": gi(7), "accorde": gi(8) },
+                "projets": { "promis": 3, "accorde": 10 },
+                "ports": { "promis": 1, "accorde": 2 },
+                "detail": [
+                    { "namespace": "boutique/site", "memoire": { "promis": gi(5), "accorde": gi(6) } },
+                    { "namespace": "boutique/admin", "memoire": { "promis": gi(2), "accorde": null } },
+                ],
+            }),
+            json!({
+                "namespace": "libre",
+                "memoire": { "promis": 0, "accorde": null },
+                "projets": { "promis": 0, "accorde": null },
+                "ports": { "promis": 0, "accorde": 0 },
+                "detail": [],
+            }),
+        ];
+        let attendu = [
+            "ÉQUIPE              PROMIS      ACCORDÉ",
+            "boutique",
+            "  mémoire           7 Gio       8 Gio       87 %",
+            "  projets           3           10          30 %",
+            "  ports `tls`       1           2           50 %",
+            "  boutique/site     5 Gio       6 Gio       83 %",
+            "  boutique/admin    2 Gio       sans limite",
+            "libre",
+            "  mémoire           0 Kio       sans limite",
+            "  projets           0           sans limite",
+            "  ports `tls`       0           0",
+        ];
+        assert_eq!(tableau(&equipes), attendu);
+    }
+
+    #[test]
+    fn a_team_above_its_quota_shows_more_than_100_percent() {
+        assert_eq!(part(3, 2), "150 %");
+        assert_eq!(part(u64::MAX, 1 << 30), "1717986918399 %");
+    }
+}

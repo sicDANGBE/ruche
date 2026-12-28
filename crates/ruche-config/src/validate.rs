@@ -522,6 +522,9 @@ fn namespace_obj(
     let image_level = cx
         .section(root.t, "images")
         .and_then(|s| image_level(cx, &s));
+    let enveloppe = cx
+        .section(root.t, "quota")
+        .and_then(|s| quota_obj(cx, &s, &parent));
     Some(Object::Namespace(NamespaceSpec {
         name,
         parent,
@@ -531,7 +534,42 @@ fn namespace_obj(
         tcp_port_quota: u16::try_from(quota).unwrap_or(0),
         trace,
         image_level,
+        quota: enveloppe,
     }))
+}
+
+/// Champs prévus : les accepter sans les appliquer tromperait.
+const QUOTA_A_VENIR: [&str; 3] = ["cpu", "disque", "debit_disque"];
+
+fn quota_obj(cx: &mut Cx<'_>, s: &Sec<'_>, parent: &NamespacePath) -> Option<Quota> {
+    let champs = schema::NAMESPACE_QUOTA.iter().map(|f| f.name);
+    cx.keys_outside(s, champs.chain(QUOTA_A_VENIR).collect());
+    for champ in QUOTA_A_VENIR {
+        if s.t.get(champ).is_some() {
+            let span = Cx::item_span(s, champ);
+            cx.err("R0104", format!("`{champ}` pas encore disponible"), span)
+                .help = Some("retirez cette ligne : elle n'aurait aucun effet".into());
+        }
+    }
+    if s.t.is_empty() {
+        cx.err("R0106", "`[quota]` ne fixe rien", s.span.clone())
+            .help = Some("donnez `memory` ou `projets`, ou retirez la section".into());
+    }
+    let projets = cx.opt_int(s, "projets", 255);
+    if projets == Some(0) {
+        let span = Cx::item_span(s, "projets");
+        cx.err("R0107", "`projets` : au moins 1", span);
+    }
+    if projets.is_some() && !parent.is_platform() {
+        let span = Cx::item_span(s, "projets");
+        cx.err("R0836", "`projets` se fixe sur l'équipe", span).help = Some(format!(
+            "retirez cette ligne, ou écrivez-la dans le namespace `{parent}`"
+        ));
+    }
+    Some(Quota {
+        memory: cx.parsed(s, "memory", "memory = \"8Gi\"", false),
+        projets: projets.and_then(|n| u32::try_from(n).ok()),
+    })
 }
 
 fn image_level(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Level> {

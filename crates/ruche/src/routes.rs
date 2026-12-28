@@ -16,6 +16,7 @@ use ruche_proxy::cidr::Cidr;
 use ruche_proxy::table::{EgressNamespace, EgressRule, HttpsRoute, TlsRoute};
 use ruche_proxy::validate::{PorteContext, effective_domains, validate_envol, validate_porte};
 use ruche_proxy::{ProxyError, RouteTable};
+use ruche_state::quota::ports_permis;
 use ruche_state::{Placement, Registre, Store};
 
 /// Politique socle (`policy` du namespace plateforme), ou ses valeurs par défaut.
@@ -67,23 +68,15 @@ fn diag(e: ProxyError) -> Diagnostic {
 }
 
 /// Contrôles de l'`apply` qui dépendent de l'état : domaines attribués,
-/// cible existante, socle, quota de ports, disques de sauvegarde ; une envol
-/// n'élargit pas celle de son parent, un namespace ne dépasse pas le quota de
-/// ports du sien.
+/// cible existante, socle, disques de sauvegarde ; une envol n'élargit pas
+/// celle de son parent, un namespace ne dépasse pas le quota de ports du sien.
+/// Le nombre de ports se compte avec les autres quotas : `ruche_state::quota`.
 pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
     let r = match obj {
         Object::Porte(p) => {
             let chain = store.chain(&p.namespace);
             let refs: Vec<&NamespaceSpec> = chain.iter().collect();
             let domains = effective_domains(&refs);
-            let quota = chain
-                .iter()
-                .find(|n| n.path == p.namespace)
-                .map_or(0, |n| n.tcp_port_quota);
-            let in_use = portes(store, Some(&p.namespace))
-                .iter()
-                .filter(|o| o.name != p.name && matches!(o.listen, Listen::Tls { .. }))
-                .count();
             let services: Vec<ServiceSpec> = store
                 .list(Kind::Service, Some(&p.namespace))
                 .into_iter()
@@ -97,8 +90,6 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
                 p,
                 &PorteContext {
                     domains: &domains,
-                    tcp_quota: quota,
-                    tls_portes_in_use: in_use,
                     policy: &policy,
                     services: &services,
                 },
@@ -429,12 +420,6 @@ fn evites(store: &Store) -> Vec<u16> {
     serde_json::from_slice(b).unwrap_or_default()
 }
 
-fn quota(store: &Store, ns: &NamespacePath) -> usize {
-    let chaine = store.chain(ns);
-    let ici = chaine.iter().find(|n| n.path == *ns);
-    ici.map_or(0, |n| usize::from(n.tcp_port_quota))
-}
-
 fn portes_tls(store: &Store) -> impl Iterator<Item = PorteSpec> {
     let toutes = portes(store, None).into_iter();
     toutes.filter(|p| matches!(p.listen, Listen::Tls { .. }))
@@ -448,7 +433,7 @@ pub fn attribuer(store: &Store, connus: PortRange) -> Option<PortRange> {
     ports.retain(|k| cles.iter().any(|c| c.to_string() == k));
     for c in &cles {
         // Refus de quota : dit par la table de la machine qui sert.
-        let _ = ports.allocate(c, quota(store, &c.namespace));
+        let _ = ports.allocate(c, &ports_permis(store, &c.namespace));
     }
     let ecrits = ports_communs(store).is_some() || ports.assigned_ports().is_empty();
     (ports != connus || !ecrits).then_some(ports)
@@ -509,10 +494,10 @@ pub fn table(
                 client_cert,
             } => {
                 let key = Object::Porte(p.clone()).key();
-                let quota = quota(store, &p.namespace);
+                let quota = ports_permis(store, &p.namespace);
                 let port = match place {
-                    Placement::Seule => ports.allocate_sauf(&key, quota, &evites(store)),
-                    _ => match (ports.port(&key), ports.clone().allocate(&key, quota)) {
+                    Placement::Seule => ports.allocate_sauf(&key, &quota, &evites(store)),
+                    _ => match (ports.port(&key), ports.clone().allocate(&key, &quota)) {
                         (Some(p), _) => Ok(p),
                         (None, Err(e)) => Err(e),
                         // Le maître ne l'a pas encore donné.
@@ -637,13 +622,50 @@ mod tests {
         assert_eq!(codes(&check(&s, &obj(&bad_target))), ["R0702"]);
         let d = check(&s, &obj(&https("www.autre.net")));
         assert!(d[0].help.is_some(), "aide fournie");
-        // Quota de 1 porte `tls` dans le namespace : la seconde est refusée.
-        let s = store(&[NS, SITE, POLICY, &web(), &tls("pg")]);
-        assert!(
-            check(&s, &obj(&tls("pg"))).is_empty(),
-            "réappliquer la même"
+    }
+
+    /// Une équipe qui dépasse déjà, par exemple depuis une version où chaque
+    /// projet comptait seul, garde ses ports. Elle n'en reçoit pas de plus.
+    #[test]
+    fn ports_in_use_survive_the_upgrade() {
+        let boutique = SITE.replace("\"site\"", "\"boutique\"");
+        let la = |n: &str| tls(n).replace("maison/site", "maison/boutique");
+        let mut ports = PortRange::default();
+        let live = Live {
+            endpoints: &BTreeMap::new(),
+            addr: &|_| None,
+            subnets: &[],
+            twins: &[],
+        };
+        let mut faire = |fichiers: &[&str]| {
+            let mut tout = vec![NS, SITE, &boutique, POLICY];
+            tout.extend(fichiers);
+            let (t, log) = table(&store(&tout), &Placement::Seule, &live, &mut ports);
+            let v: Vec<u16> = t.tls.iter().map(|r| r.port).collect();
+            (v, log.iter().any(|l| l.contains("R0502")))
+        };
+        let (un, deux) = (tls("pg"), la("mq"));
+        assert_eq!(faire(&[&un]), (vec![30010], false));
+        assert_eq!(
+            faire(&[&un, &deux]),
+            (vec![30010], true),
+            "un pour l'équipe"
         );
-        assert_eq!(codes(&check(&s, &obj(&tls("pg2")))), ["R0704"]);
+        assert_eq!(
+            faire(&[&deux]),
+            (vec![30010], false),
+            "rendu à l'autre projet"
+        );
+        let cle = obj(&un).key();
+        let large = "maison".parse().unwrap();
+        ports.allocate(&cle, &[(large, 9)]).unwrap();
+        let (t, log) = table(
+            &store(&[NS, SITE, &boutique, POLICY, &un, &deux]),
+            &Placement::Seule,
+            &live,
+            &mut ports,
+        );
+        assert_eq!((t.tls.len(), log.len()), (2, 0), "{log:?}");
     }
 
     #[test]
@@ -939,8 +961,8 @@ mod tests {
         };
         let mut avant = PortRange::default();
         let cle = |n: &str| obj(&tls(n)).key();
-        avant.allocate(&cle("vieux"), 9).unwrap();
-        assert_eq!(avant.allocate(&cle("pg"), 9).unwrap(), 30011);
+        avant.allocate(&cle("vieux"), &[]).unwrap();
+        assert_eq!(avant.allocate(&cle("pg"), &[]).unwrap(), 30011);
         let sur = deux_machines(&mut s);
         let vus = |s: &Store, moi, ports: &mut PortRange| -> Vec<(u16, bool)> {
             let (t, log) = table(s, &sur(moi), &live, ports);

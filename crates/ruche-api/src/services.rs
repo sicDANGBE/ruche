@@ -22,16 +22,17 @@ use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{EtatTache, Name, NamespacePath, human};
 use ruche_journal::Level;
-use ruche_state::{Command, Placement, StateError, Store};
+use ruche_state::{Command, Placement, StateError, Store, quota};
 use serde_json::{Value, json};
 
 use crate::audit::unavailable;
 use crate::mesures::{Historique, MesureMachine, MesureService};
 use crate::noeud::EtatRecu;
+use crate::quota::Refus;
 use crate::sauvegarde::sans_copie;
 use crate::server::{
-    ApiContext, Body, Who, coded, error, json_body, note, platform, raw_json, record, stored,
-    verb_check,
+    ApiContext, Body, NAMESPACES, Who, coded, conflict, error, json_body, note, platform, raw_json,
+    record, stored, verb_check,
 };
 use crate::session::{Live, OpenError};
 
@@ -448,6 +449,21 @@ pub(crate) async fn restart(
     )
 }
 
+/// Ce que relancer ce service ferait dépasser. Avec `ici`, les ordres retenus
+/// par cette machine comptent aussi.
+fn trop_relance(ctx: &ApiContext, key: &ObjectKey, ici: bool) -> Option<Diagnostic> {
+    let etat = ctx.state.read();
+    let avant = match ici {
+        true => etat.avec_arrets_ici(),
+        false => etat.copie(),
+    };
+    drop(etat);
+    let mut apres = avant.copie();
+    apres.essayer(Command::start(&key.namespace, &key.name));
+    let par = format!("`{}/{}`", key.namespace, key.name);
+    crate::quota::refus(&avant, &apres, &par).into_iter().next()
+}
+
 /// `POST /v1/stop/<namespace>/<service>` et `POST /v1/start/…`. L'arrêt est
 /// gardé dans l'état : il survit à un redémarrage de Ruche et à `apply`.
 pub(crate) async fn stop_or_start(
@@ -466,10 +482,24 @@ pub(crate) async fn stop_or_start(
         return r;
     }
     let target = key.to_string();
+    // Relancer reprend de la mémoire : un `apply` finit d'abord ce qu'il a
+    // contrôlé. Arrêter en rend toujours, donc n'attend personne.
+    let limite = !stop && crate::quota::concerne(&ctx.state.read(), &key);
+    let _namespaces = match limite {
+        true => Some(NAMESPACES.lock().await),
+        false => None,
+    };
+    let change = ctx.state.read().stopped(ns, name).is_some() != stop;
+    let compte = limite && change;
+    // Sans maître, un service d'ici s'arrête et se relance quand même.
+    let retenu = change && lance_ici(ctx, &key) && ctx.noeuds.sauvegarde().is_some();
+    if compte && let Some(d) = trop_relance(ctx, &key, retenu) {
+        note(ctx, id, action, &target, Outcome::Refus).await;
+        return conflict(&d);
+    }
     if let Err(e) = record(ctx, id, action, &target, Outcome::Ok).await {
         return unavailable(&e);
     }
-    let change = ctx.state.read().stopped(ns, name).is_some() != stop;
     let mut ici = false;
     if change {
         let by = id.person.as_ref().map_or(id.name.as_str(), Name::as_str);
@@ -477,11 +507,20 @@ pub(crate) async fn stop_or_start(
             true => Command::stop(ns, name, by),
             false => Command::start(ns, name),
         };
-        // Sans maître, un service d'ici s'arrête quand même.
-        ici = lance_ici(ctx, &key) && ctx.noeuds.sauvegarde().is_some();
-        let fait = match ici {
-            true => ctx.noeuds.retenir(&command).map_err(StateError::Raft),
-            false => ctx.state.write(command).await.map(drop),
+        ici = retenu;
+        let fait = match command {
+            c if ici => ctx.noeuds.retenir(&c).map_err(StateError::Raft),
+            Command::PutBlob { key: cle, value } if compte => {
+                match crate::quota::ecrire(ctx, &key, &[(cle, value)]).await {
+                    Ok(_) => Ok(()),
+                    Err(Refus::Etat(e)) => Err(e),
+                    Err(r) => {
+                        note(ctx, id, action, &target, Outcome::Refus).await;
+                        return r.reponse();
+                    }
+                }
+            }
+            c => ctx.state.write(c).await.map(drop),
         };
         if let Err(e) = fait {
             note(ctx, id, action, &target, Outcome::Erreur).await;
@@ -577,11 +616,6 @@ pub(crate) fn cpu_promised_to(s: &ServiceSpec) -> u64 {
     one.saturating_mul(s.copies.into())
 }
 
-/// Mémoire que ce service peut demander, tous conteneurs et toutes copies compris.
-pub(crate) fn promised_to(s: &ServiceSpec) -> u64 {
-    s.pod_memory().0.saturating_mul(s.copies.into())
-}
-
 /// Les services lancés peuvent-ils demander ensemble plus que la machine n'a ?
 /// `state` a déjà la nouvelle déclaration ; dit seulement quand elle en promet davantage
 /// qu'`avant`. Un avertissement et non un refus : une limite n'est pas toujours atteinte.
@@ -604,7 +638,7 @@ pub(crate) fn overpromised(
     };
     let before = avant.cle_programme(&new.namespace, &new.name);
     let before = before.and_then(|k| avant.get(&k)?.value.programme());
-    let before = before.map_or(0, promised_to);
+    let before = before.map_or(0, quota::memoire);
     let mut others = 0u64;
     for s in state.programmes(None) {
         let autre = s.namespace != new.namespace || s.name != new.name;
@@ -612,10 +646,10 @@ pub(crate) fn overpromised(
             && places.de(state, s).and_then(|p| p.machine) == sur
             && state.stopped(&s.namespace, &s.name).is_none()
         {
-            others = others.saturating_add(promised_to(s));
+            others = others.saturating_add(quota::memoire(s));
         }
     }
-    let wanted = promised_to(new);
+    let wanted = quota::memoire(new);
     let promised = others.saturating_add(wanted);
     let share = system_share(total);
     let room = total.saturating_sub(share);

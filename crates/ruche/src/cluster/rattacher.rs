@@ -1162,13 +1162,13 @@ mod tests {
         let tout = |n: &str| [ns(n, "ports_tcp = 1\n"), service(n, "bdd", ""), porte(n)];
         let (mut etat, pc) = cluster(&tout("maison"));
         let mut ports = PortRange::default();
-        ports.allocate(&porte("maison").key(), 1).unwrap();
+        ports.allocate(&porte("maison").key(), &[]).unwrap();
         etat.essayer(Command::PutBlob {
             key: crate::routes::PORTS.into(),
             value: serde_json::to_vec(&ports).unwrap(),
         });
         let mut siens = PortRange::default();
-        siens.allocate(&porte("jardin").key(), 1).unwrap();
+        siens.allocate(&porte("jardin").key(), &[]).unwrap();
         let mut inv = Inventaire {
             objets: tout("jardin").to_vec(),
             ports: siens,

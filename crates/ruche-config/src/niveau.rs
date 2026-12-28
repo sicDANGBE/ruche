@@ -46,6 +46,7 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
         nouveau("relance_apres", 2),
     ),
     ("Depot", nouveau("depot", 2)),
+    ("Namespace.quota", nouveau("quota", 2)),
 ];
 
 const fn nouveau(champ: &'static str, niveau: u32) -> Nouveaute {
