@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, chown, lchown, symlink};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,11 @@ use volume::*;
 /// Une autre plage que celle de la copie.
 const NEUVE: u32 = 900_000;
 
+/// Suivi qui ne demande jamais l'arrêt.
+fn suivre(_: u64, _: u64) -> ControlFlow<()> {
+    ControlFlow::Continue(())
+}
+
 /// Rend `chemin` dans un dossier neuf `nom`, avec les propriétaires décalés de
 /// `base`.
 fn rendre_dans(
@@ -34,7 +40,7 @@ fn rendre_dans(
 ) -> (PathBuf, Result<Rendu, CoffreError>) {
     let vers = essai.0.join(nom);
     fs::create_dir_all(&vers).unwrap();
-    let r = depot.rendre(id, chemin, ouvrir(&vers), &|id| base + id, &mut |_, _| ());
+    let r = depot.rendre(id, chemin, ouvrir(&vers), &|id| base + id, &mut suivre);
     (vers, r)
 }
 
@@ -144,6 +150,7 @@ fn round_trip_keeps_everything() {
     let r = depot
         .rendre(&id, "data", ouvrir(&vers), &|id| id, &mut |fait, total| {
             etapes.push((fait, total));
+            suivre(fait, total)
         })
         .unwrap();
     assert_eq!((r.octets, r.fichiers), (i.octets, 12), "{r:?}");
@@ -336,7 +343,7 @@ fn hostile_names_stay_inside() {
     assert_eq!(fs::read(rendu.join("un")).unwrap(), b"un");
     assert_eq!(fs::read(rendu.join("deux")).unwrap(), b"deux");
     // Et ce qui ne reviendrait pas se sait d'avance.
-    assert!(depot.verifier(&id).is_err());
+    assert!(depot.verifier(&id, &mut suivre).is_err());
     // Un chemin demandé ne sort pas non plus.
     for chemin in ["", "..", "data/../data", "data//bon", "data/bon/", "//data"] {
         let r = rendre_dans(&essai, &depot, (&id, chemin), "rendu", 0).1;
@@ -436,7 +443,7 @@ fn missing_block_names_the_file() {
         .unwrap()
         .id
         .to_string();
-    depot.verifier(&id).unwrap();
+    depot.verifier(&id, &mut suivre).unwrap();
     let r = |depot: &Depot, nom: &str| {
         let (vers, r) = rendre_dans(&essai, depot, (&id, "data"), nom, 0);
         let r = r.unwrap();
@@ -451,7 +458,7 @@ fn missing_block_names_the_file() {
         for nom in ["avant", "zut"] {
             assert!(fs::read(vers.join(nom)).unwrap() == hasard(3_000_000, 31));
         }
-        let e = depot.verifier(&id).unwrap_err();
+        let e = depot.verifier(&id, &mut suivre).unwrap_err();
         assert!(e.to_string().starts_with("data/gros"), "{e}");
         let mut lu = Vec::new();
         assert!(depot.flux(&id, "data/gros", &mut lu).is_err());
@@ -490,7 +497,7 @@ fn unreadable_folder_is_named_and_not_created() {
     assert!(!vers.join("absent").exists() && !vers.join("sans").exists());
     assert_eq!(fs::read(vers.join("coupe/f")).unwrap(), b"f");
     assert_eq!(fs::read(vers.join("bon")).unwrap(), b"bon");
-    assert!(depot.verifier(&id).is_err());
+    assert!(depot.verifier(&id, &mut suivre).is_err());
 }
 
 #[test]
@@ -518,6 +525,7 @@ fn folders_come_back_in_the_given_order() {
                 vus.push(d);
             }
         }
+        ControlFlow::Continue(())
     });
     let r = r.unwrap();
     assert_eq!((r.fichiers, r.manquants.len()), (4, 0), "{r:?}");
@@ -572,13 +580,14 @@ fn reading_holds_a_shared_lock() {
     depot
         .rendre(&id, "data", ouvrir(&vers), &|id| id, &mut |_, _| {
             verrous.insert(essai.fichiers("locks").len());
+            ControlFlow::Continue(())
         })
         .unwrap();
     assert!(verrous.iter().eq(&[1]), "{verrous:?}");
     assert!(essai.fichiers("locks").is_empty() && !depot.lu_sans_verrou());
     // Un verrou déjà tenu par ce dépôt suffit, et lui reste.
     depot.verrouiller().unwrap();
-    depot.verifier(&id).unwrap();
+    depot.verifier(&id, &mut suivre).unwrap();
     assert_eq!(essai.fichiers("locks").len(), 1);
 }
 
@@ -624,7 +633,7 @@ fn read_only_disk_is_read_without_a_lock() {
     let r = r.unwrap();
     assert!(r.sans_verrou && r.manquants.is_empty(), "{r:?}");
     assert_eq!(fs::read(vers.join("f")).unwrap(), b"x");
-    depot.verifier(&id).unwrap();
+    depot.verifier(&id, &mut suivre).unwrap();
     assert!(depot.lu_sans_verrou());
 }
 
@@ -669,7 +678,7 @@ fn very_deep_folders_come_back() {
             .unwrap()
             .id
             .to_string();
-        depot.verifier(&id).unwrap();
+        depot.verifier(&id, &mut suivre).unwrap();
         let vers = rendre(&essai, &depot, (&id, "data"), "rendu");
         assert_eq!(fs::read(vers.join(&fond).join("fond")).unwrap(), b"au fond");
         // Fabriqué, sans fin utile : refusé là, sans planter.
@@ -680,7 +689,22 @@ fn very_deep_folders_come_back() {
         let id = fabriquer(&mut depot, &[n]);
         let (_, r) = rendre_dans(&essai, &depot, (&id, "data"), "trop", 0);
         assert_eq!(r.unwrap().manquants_total, 1);
-        depot.verifier(&id).unwrap();
+        let e = depot.verifier(&id, &mut suivre).unwrap_err();
+        assert!(e.to_string().contains("l'un dans l'autre"), "{e}");
+        // Un arbre déjà contrôlé près de la racine, revu trop bas.
+        let mut n = fichier(&mut depot, "f", b"f");
+        for _ in 0..300 {
+            n = dossier(&mut depot, "d", &[n]);
+        }
+        let haut = n.replace(r#""name":"d""#, r#""name":"a""#);
+        for _ in 0..300 {
+            n = dossier(&mut depot, "d", &[n]);
+        }
+        let id = fabriquer(&mut depot, &[haut, n]);
+        let (_, r) = rendre_dans(&essai, &depot, (&id, "data"), "revu", 0);
+        assert_eq!(r.unwrap().manquants_total, 1);
+        let e = depot.verifier(&id, &mut suivre).unwrap_err();
+        assert!(e.to_string().contains("l'un dans l'autre"), "{e}");
     });
     fil.unwrap().join().unwrap();
 }
@@ -801,6 +825,354 @@ fn repartir() {
     fs::write("/proc/self/clear_refs", "5").unwrap();
 }
 
+/// Relance ce test seul dans un autre processus, sous `commande`. Vrai dans
+/// ce processus.
+fn a_part(nom: &str, commande: &[&str]) -> bool {
+    if std::env::var_os("COFFRE_A_PART").is_some() {
+        return true;
+    }
+    let moi = std::env::current_exe().unwrap();
+    let mut args: Vec<&OsStr> = commande.iter().map(OsStr::new).collect();
+    args.extend([moi.as_os_str(), "--exact".as_ref(), nom.as_ref()]);
+    let s = Command::new(args[0])
+        .args(&args[1..])
+        .env("COFFRE_A_PART", "1")
+        .output();
+    let s = s.unwrap();
+    let dit = [s.stdout, s.stderr].concat();
+    assert!(s.status.success(), "{}", String::from_utf8_lossy(&dit));
+    false
+}
+
+/// Des noms longs, l'un dans l'autre, et beaucoup de dossiers au fond : ce
+/// qu'un conteneur ordinaire peut créer.
+#[test]
+fn verification_memory_is_bounded() {
+    if !a_part("verification_memory_is_bounded", &["env"]) {
+        return;
+    }
+    let essai = Essai::new();
+    let mut depot = essai.creer();
+    let fond: Vec<_> = (10_000..25_000)
+        .map(|n| dossier(&mut depot, &n.to_string(), &[]))
+        .collect();
+    let mut n = dossier(&mut depot, "fond", &fond);
+    for _ in 0..200 {
+        n = dossier(&mut depot, &"n".repeat(250), &[n]);
+    }
+    let id = fabriquer(&mut depot, &[n]);
+    let avant = pic();
+    depot.verifier(&id, &mut suivre).unwrap();
+    assert!(pic() < avant + 100, "{} puis {} Mio", avant, pic());
+}
+
+/// Sans `CAP_FSETID`, le noyau retire setgid sans rien dire.
+#[test]
+fn lost_setgid_is_reported() {
+    let sans = [
+        "setpriv",
+        "--bounding-set",
+        "-fsetid",
+        "--inh-caps",
+        "-fsetid",
+    ];
+    if !a_part("lost_setgid_is_reported", &sans) {
+        return;
+    }
+    let essai = Essai::new();
+    let v = volume(&essai);
+    fs::write(v.join("f"), "x").unwrap();
+    fs::create_dir(v.join("d")).unwrap();
+    let s = Command::new("mknod")
+        .arg(v.join("nul"))
+        .args(["c", "1", "3"])
+        .status();
+    assert!(s.unwrap().success());
+    for nom in ["f", "d", "nul"] {
+        // Le groupe est le nôtre : ici setgid tient encore.
+        fs::set_permissions(v.join(nom), fs::Permissions::from_mode(0o2750)).unwrap();
+        assert_eq!(fs::metadata(v.join(nom)).unwrap().mode() & 0o7777, 0o2750);
+    }
+    fs::hard_link(v.join("f"), v.join("g")).unwrap();
+    let mut depot = essai.creer();
+    let id = copier(&mut depot, &v, &choix(&[], &[]))
+        .unwrap()
+        .id
+        .to_string();
+    let (vers, r) = rendre_dans(&essai, &depot, (&id, "data"), "rendu", NEUVE);
+    let r = r.unwrap();
+    // Le second nom du fichier aussi.
+    assert_eq!(manquants(&r), ["data/f", "data/g", "data/nul", "data/d"]);
+    for m in &r.manquants {
+        assert!(
+            m.raison.starts_with("rendu, mais sans") && m.raison.contains("2750"),
+            "{m:?}"
+        );
+    }
+    assert_eq!(fs::metadata(vers.join("f")).unwrap().mode() & 0o7777, 0o750);
+}
+
+/// Arrête au `n`-ième appel, et compte.
+fn arreter(n: u32) -> (impl FnMut(u64, u64) -> ControlFlow<()>, Arc<AtomicU64>) {
+    let appels = Arc::new(AtomicU64::new(0));
+    let a = appels.clone();
+    let suivi = move |_, _| {
+        if a.fetch_add(1, Ordering::Relaxed) + 1 >= u64::from(n) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    };
+    (suivi, appels)
+}
+
+#[test]
+fn reading_stops_when_asked() {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    fs::write(v.join("a"), "a").unwrap();
+    fs::write(v.join("gros"), hasard(20_000_000, 40)).unwrap();
+    let mut depot = essai.creer();
+    let id = copier(&mut depot, &v, &choix(&[], &[]))
+        .unwrap()
+        .id
+        .to_string();
+    let vers = essai.0.join("rendu");
+    fs::create_dir(&vers).unwrap();
+    let (mut suivi, appels) = arreter(6);
+    let r = depot.rendre(&id, "data", ouvrir(&vers), &|id| id, &mut suivi);
+    assert!(matches!(r, Err(CoffreError::Annule)), "{r:?}");
+    assert_eq!(appels.load(Ordering::Relaxed), 6);
+    // Rien d'incomplet sous un vrai nom.
+    assert!(vers.join("a").exists() && !vers.join("gros").exists());
+    let (mut suivi, appels) = arreter(4);
+    let r = depot.verifier(&id, &mut suivi);
+    assert!(matches!(r, Err(CoffreError::Annule)), "{r:?}");
+    assert_eq!(appels.load(Ordering::Relaxed), 4);
+    let mut etapes = Vec::new();
+    let suivi = &mut |fait, total| {
+        etapes.push((fait, total));
+        suivre(fait, total)
+    };
+    depot.verifier(&id, suivi).unwrap();
+    assert!(etapes.is_sorted() && etapes.len() > 5);
+    assert!(etapes.iter().all(|e| e.1 == 20_000_001));
+    assert_eq!(etapes.last().unwrap().0, 20_000_001);
+}
+
+/// Dossiers qui se répètent : 10^40 dossiers, dans un dépôt de quelques Kio.
+/// Ni fichier ni octet, mais on peut l'arrêter, dès le calcul du total.
+#[test]
+fn endless_folders_can_be_stopped_and_are_checked_once() {
+    let essai = Essai::new();
+    let mut depot = essai.creer();
+    let mut dedans = Vec::new();
+    for _ in 0..40 {
+        let json = dossier(&mut depot, "0", &dedans);
+        dedans = (0..10)
+            .map(|n| json.replace(r#""name":"0""#, &format!(r#""name":"{n}""#)))
+            .collect();
+    }
+    let id = fabriquer(&mut depot, &dedans);
+    let vers = essai.0.join("rendu");
+    fs::create_dir(&vers).unwrap();
+    let (mut suivi, _) = arreter(500);
+    let r = depot.rendre(&id, "data", ouvrir(&vers), &|id| id, &mut suivi);
+    assert!(matches!(r, Err(CoffreError::Annule)), "{r:?}");
+    assert_eq!(fs::read_dir(&vers).unwrap().count(), 0, "mesurait encore");
+    depot.verifier(&id, &mut suivre).unwrap();
+}
+
+#[test]
+fn full_backup_disk_is_read_without_a_lock() {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    fs::write(v.join("f"), "x").unwrap();
+    let petit = ["-t", "tmpfs", "-o", "size=8m", "essai"];
+    let _monte = Monte::new(&petit, &essai.depot());
+    let mut depot = essai.creer();
+    let id = copier(&mut depot, &v, &choix(&[], &[]))
+        .unwrap()
+        .id
+        .to_string();
+    let mut bourre = File::create(essai.depot().join("bourre")).unwrap();
+    let e = io::copy(&mut Hasard(41), &mut bourre).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+    let (vers, r) = rendre_dans(&essai, &depot, (&id, "data"), "rendu", 0);
+    let r = r.unwrap();
+    assert!(r.sans_verrou && r.manquants.is_empty(), "{r:?}");
+    assert_eq!(fs::read(vers.join("f")).unwrap(), b"x");
+    depot.verifier(&id, &mut suivre).unwrap();
+    assert!(depot.lu_sans_verrou());
+}
+
+#[test]
+fn access_lists_of_the_target_do_not_leak() {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    fs::create_dir_all(v.join("d/e")).unwrap();
+    fs::write(v.join("d/f"), "x").unwrap();
+    let mut mknod = Command::new("mknod");
+    let s = mknod.arg(v.join("d/nul")).args(["c", "1", "3"]).status();
+    assert!(s.unwrap().success());
+    let mut depot = essai.creer();
+    let id = copier(&mut depot, &v, &choix(&[], &[]))
+        .unwrap()
+        .id
+        .to_string();
+    let vers = essai.0.join("rendu");
+    fs::create_dir_all(vers.join("d")).unwrap();
+    for d in [&vers, &vers.join("d")] {
+        attribut(d, "system.posix_acl_default", &acl(7, 8));
+        attribut(d, "system.posix_acl_access", &acl(7, 8));
+    }
+    rendre(&essai, &depot, (&id, "data"), "rendu");
+    assert_eq!(etat(&vers, 0), etat(&v, 0));
+    for nom in [".", "d", "d/e", "d/f", "d/nul"] {
+        for a in ["system.posix_acl_default", "system.posix_acl_access"] {
+            assert_eq!(attribut_lu(&vers.join(nom), a), None, "{nom} {a}");
+        }
+    }
+    // Un fichier seul : le dossier qui le reçoit garde les siennes, pas lui.
+    attribut(&vers, "system.posix_acl_default", &acl(7, 8));
+    fs::remove_file(vers.join("d/f")).unwrap();
+    rendre(&essai, &depot, (&id, "data/d/f"), "rendu");
+    assert_eq!(
+        attribut_lu(&vers.join("f"), "system.posix_acl_access"),
+        None
+    );
+    assert!(attribut_lu(&vers, "system.posix_acl_default").is_some());
+}
+
+/// Pose une copie dont les dossiers demandés sont `chemins`.
+fn fabriquer_avec(depot: &mut Depot, racine: Empreinte, chemins: &str) -> String {
+    let json = format!(
+        r#"{{"time":"2026-12-27T00:00:00Z","tree":"{racine}","paths":[{chemins}],"hostname":"e"}}"#
+    );
+    let id = depot.poser_instantane(json.as_bytes()).unwrap();
+    depot.cloturer().unwrap();
+    id.to_string()
+}
+
+#[test]
+fn repeated_name_in_an_asked_folder_is_missing() {
+    let essai = Essai::new();
+    let mut depot = essai.creer();
+    let d = &mut depot;
+    let (f, g) = (fichier(d, "f", b"un"), fichier(d, "g", b"g"));
+    let a = dossier(d, "a", &[f]);
+    let autre = fichier(d, "a", b"deux");
+    let b = dossier(d, "b", &[g]);
+    let data = dossier(d, "data", &[a, autre, b]);
+    let racine = arbre(d, &[data]);
+    // Demandé deux fois : ce n'est pas un doublon.
+    let id = fabriquer_avec(d, racine, r#""/data/b","/data/a","/data/a""#);
+    let (vers, r) = rendre_dans(&essai, &depot, (&id, "data"), "rendu", 0);
+    assert_eq!(manquants(&r.unwrap()), ["data/a"]);
+    assert_eq!(fs::read(vers.join("a/f")).unwrap(), b"un");
+    let e = depot.verifier(&id, &mut suivre).unwrap_err();
+    assert!(e.to_string().starts_with("data/a : "), "{e}");
+}
+
+/// Un million de dossiers demandés ferait lire la racine un million de fois.
+#[test]
+fn asked_folders_and_attributes_are_bounded() {
+    let essai = Essai::new();
+    let mut depot = essai.creer();
+    let un = r#"{"name":"user.a","value":""}"#;
+    let liste = vec![un; 200_000].join(",");
+    let f = fichier(&mut depot, "f", b"f");
+    let f = f.replace(
+        r#","size""#,
+        &format!(r#","extended_attributes":[{liste}],"size""#),
+    );
+    let data = dossier(&mut depot, "data", &[f]);
+    let racine = arbre(&mut depot, &[data]);
+    let chemins = vec![r#""/data/x""#; 300_000].join(",");
+    let id = fabriquer_avec(&mut depot, racine, &chemins);
+    let lus = depot.instantanes().unwrap();
+    assert!(lus.abimes.is_empty() && lus.instantanes[0].chemins.len() == 4096);
+    let (_, r) = rendre_dans(&essai, &depot, (&id, "data"), "rendu", 0);
+    let r = r.unwrap();
+    assert_eq!((manquants(&r), r.fichiers), (vec!["data/f"], 1));
+    assert!(r.manquants[0].raison.contains("10000 attributs"), "{r:?}");
+    assert!(depot.verifier(&id, &mut suivre).is_err());
+}
+
+/// Tout ce que `rendre` dirait manquant, `verifier` le sait d'avance.
+#[test]
+fn verification_refuses_what_would_not_come_back() {
+    let essai = Essai::new();
+    let mut depot = essai.creer();
+    let lien = |suite: &str| noeud("n", "symlink", suite);
+    let d = &mut depot;
+    let bon = fichier(d, "n", b"n");
+    let attribut = |nom: &str, valeur: &str| {
+        let a = format!(r#","extended_attributes":[{{"name":"{nom}","value":"{valeur}"}}],"size""#);
+        bon.replace(r#","size""#, &a)
+    };
+    let cas = [
+        fichier(d, &"n".repeat(256), b"n"),
+        lien(""),
+        lien(r#","linktarget":"a\u0000b""#),
+        lien(r#","linktarget":"a","linktarget_raw":"*""#),
+        lien(&format!(r#","linktarget":"{}""#, "n".repeat(4096))),
+        noeud("n", "socket", ""),
+        attribut("user.a", "*"),
+        attribut("security.selinux", "eA=="),
+        bon.replace("2026-12-27T00:00:00Z", "hier"),
+        format!("{bon},{bon}"),
+    ];
+    for (i, n) in cas.into_iter().enumerate() {
+        let id = fabriquer(&mut depot, std::slice::from_ref(&n));
+        let e = depot.verifier(&id, &mut suivre).map_err(|e| e.to_string());
+        assert!(
+            e.as_ref().is_err_and(|e| e.starts_with("data/n")),
+            "{e:?} {n}"
+        );
+        let (_, r) = rendre_dans(&essai, &depot, (&id, "data"), &format!("r{i}"), 0);
+        assert_eq!(r.unwrap().manquants_total, 1, "{n}");
+    }
+    let id = fabriquer(
+        &mut depot,
+        &[
+            bon,
+            lien(r#","linktarget":"a""#).replace(r#""n""#, r#""o""#),
+        ],
+    );
+    depot.verifier(&id, &mut suivre).unwrap();
+}
+
+#[test]
+fn links_and_devices_with_several_names_come_back_linked() {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    fs::create_dir(v.join("d")).unwrap();
+    symlink("nulle part", v.join("lien")).unwrap();
+    symlink("nulle part", v.join("seul")).unwrap();
+    let s = Command::new("mknod")
+        .arg(v.join("nul"))
+        .args(["c", "1", "3"])
+        .status();
+    assert!(s.unwrap().success());
+    for nom in ["lien", "nul"] {
+        fs::hard_link(v.join(nom), v.join("d").join(nom)).unwrap();
+    }
+    fs::write(v.join("f"), "f").unwrap();
+    let mut depot = essai.creer();
+    let id = copier(&mut depot, &v, &choix(&[], &[]))
+        .unwrap()
+        .id
+        .to_string();
+    let vers = rendre(&essai, &depot, (&id, "data"), "rendu");
+    assert_eq!(etat(&vers, 0), etat(&v, 0));
+    let infos = |n: &str| fs::symlink_metadata(vers.join(n)).unwrap();
+    for nom in ["lien", "nul"] {
+        assert_eq!(infos(nom).ino(), infos(&format!("d/{nom}")).ino());
+        assert_eq!(infos(nom).nlink(), 2);
+    }
+    assert_eq!(infos("seul").nlink(), 1);
+}
+
 /// Débit et mémoire. Lancé à la main :
 /// `cargo test --release -p ruche-coffre --test lire -- --ignored --nocapture`.
 #[test]
@@ -841,7 +1213,7 @@ fn big_and_many_files_come_back_fast() {
     }
     repartir();
     let debut = Instant::now();
-    depot.verifier(&id).unwrap();
+    depot.verifier(&id, &mut suivre).unwrap();
     let duree = debut.elapsed().as_secs_f64();
     let debit = (GROS + total) as f64 / duree / 1e6;
     println!("vérifier : {debit:.0} Mo/s, pic {} Mio", pic());

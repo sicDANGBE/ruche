@@ -31,9 +31,10 @@ pub(crate) struct Lecteur<'d> {
 }
 
 impl<'d> Lecteur<'d> {
-    /// Pose un verrou, sauf si le dépôt en a déjà un ou si son disque est en
-    /// lecture seule : personne ne peut alors rien y effacer.
+    /// Pose un verrou, sauf si le dépôt en a déjà un, ou si son disque est
+    /// plein ou en lecture seule : ce jour-là surtout, il faut pouvoir lire.
     pub(crate) fn new(depot: &'d Depot) -> Result<Self, CoffreError> {
+        use io::ErrorKind::{QuotaExceeded, ReadOnlyFilesystem, StorageFull};
         if depot.casse {
             return Err(CoffreError::Interrompu);
         }
@@ -50,7 +51,10 @@ impl<'d> Lecteur<'d> {
             match Verrou::poser(depot.support.clone(), depot.cles.clone(), depot.rythme) {
                 Ok(verrou) => lecteur.verrou = Some(verrou),
                 Err(CoffreError::Support { cause, .. })
-                    if cause.kind() == io::ErrorKind::ReadOnlyFilesystem =>
+                    if matches!(
+                        cause.kind(),
+                        ReadOnlyFilesystem | StorageFull | QuotaExceeded
+                    ) =>
                 {
                     lecteur.perdre_verrou();
                 }

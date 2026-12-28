@@ -20,7 +20,7 @@ use rustix::io::Errno;
 
 use crate::arbre::{Ecriture, Genre, Lecture, Noeud, citer, date};
 use crate::decoupe::Decoupe;
-use crate::instantane::{Interne, Precedent};
+use crate::instantane::{Interne, MAX_CHEMINS, Precedent};
 use crate::source::{
     MAX_ATTRIBUTS, attributs, dates, depend_de_la_plage, deplace, infos, lister, noeud, ouvrir,
     poser_pages, type_de,
@@ -240,6 +240,7 @@ impl<'d> Copie<'d> {
     pub fn flux(&mut self, nom: &str, mut source: impl Read) -> Result<Empreinte, CoffreError> {
         self.etape(|c| {
             c.nom_libre(nom)?;
+            c.place_pour(1, nom)?;
             let mut somme = ring::digest::Context::new(&ring::digest::SHA256);
             let (contenu, size) = c.contenu(&mut source, nom, |m| somme.update(m))?;
             let heure = Timestamp::try_from(c.origine.date)
@@ -371,6 +372,14 @@ impl<'d> Copie<'d> {
         Err(refus(nom, raison))
     }
 
+    /// Une restauration ne lit pas une liste plus longue.
+    fn place_pour(&self, nombre: usize, nom: &str) -> Result<(), CoffreError> {
+        if self.chemins.len() + nombre > MAX_CHEMINS {
+            return Err(refus(nom, "plus de 4096 dossiers et flux dans une copie"));
+        }
+        Ok(())
+    }
+
     fn volume(&mut self, racine: &OwnedFd, nom: &str, choix: &Choix) -> Result<(), CoffreError> {
         self.nom_libre(nom)?;
         self.base_uid = choix.base_uid;
@@ -394,6 +403,7 @@ impl<'d> Copie<'d> {
         }
         let mut vus = BTreeSet::new();
         dossiers.retain(|d| vus.insert(d.clone()));
+        self.place_pour(dossiers.len().max(1), nom)?;
         for demande in &dossiers {
             if exclus.iter().any(|e| dans(demande, e)) {
                 return Err(refus(demande, "ce dossier est à la fois demandé et exclu"));
@@ -1162,6 +1172,33 @@ mod tests {
                 if cause.kind() == io::ErrorKind::NotFound),
             "{r:?}"
         );
+    }
+
+    /// Une lecture n'en garderait que les premiers.
+    #[test]
+    fn copy_never_lists_more_folders_than_a_reading_keeps() {
+        let v = std::env::temp_dir().join(format!("ruche-coffre-liste-{}", std::process::id()));
+        fs::create_dir_all(v.join("a")).unwrap();
+        let mut depot = Depot::creer(Arc::new(Memoire::default()), "secret").unwrap();
+        let mut essayer = |noms: &[&str], flux: bool| {
+            let mut copie = Copie::commencer(&mut depot, origine()).unwrap();
+            copie.chemins = vec!["/x".into(); MAX_CHEMINS - 1];
+            let choix = Choix {
+                dossiers: noms.iter().map(|n| (*n).to_owned()).collect(),
+                ..Choix::default()
+            };
+            let r = copie.dossier(File::open(&v).unwrap().into(), "v", &choix);
+            if flux {
+                return r.and_then(|()| copie.flux("f", &b"f"[..]).map(|_| ()));
+            }
+            r
+        };
+        essayer(&["v/a"], false).unwrap();
+        essayer(&[], false).unwrap();
+        for r in [essayer(&["v/a", "v/b"], false), essayer(&[], true)] {
+            assert!(matches!(r, Err(CoffreError::Chemin { .. })), "{r:?}");
+        }
+        fs::remove_dir_all(&v).unwrap();
     }
 
     #[test]

@@ -1,12 +1,14 @@
 //! Arbres : la description d'un dossier, au format JSON de restic. Un nœud par
 //! fichier, triés par nom, octet par octet.
 
-use std::fmt::Write;
+use std::fmt::{self, Write};
+use std::marker::PhantomData;
 use std::ops::Range;
 
 use data_encoding::BASE64;
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{CoffreError, Empreinte};
 
@@ -30,6 +32,40 @@ pub(crate) enum Genre {
     /// Écrit par restic, jamais par nous.
     #[serde(other)]
     Autre,
+}
+
+/// Attributs d'un fichier, au plus. Le noyau en liste moins de 9400 : leurs
+/// noms tiennent dans 64 Kio.
+pub(crate) const MAX_NOMBRE_ATTRIBUTS: usize = 10_000;
+
+/// Lit une liste et n'en garde que les `N` premiers. `null` est une liste vide.
+pub(crate) fn au_plus<'de, const N: usize, T, D>(d: D) -> Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct Lecteur<T, const N: usize>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for Lecteur<T, N> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("une liste")
+        }
+        fn visit_unit<E>(self) -> Result<Vec<T>, E> {
+            Ok(Vec::new())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut suite: A) -> Result<Vec<T>, A::Error> {
+            let mut liste = Vec::new();
+            while liste.len() < N {
+                let Some(un) = suite.next_element()? else {
+                    return Ok(liste);
+                };
+                liste.push(un);
+            }
+            while suite.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(liste)
+        }
+    }
+    d.deserialize_any(Lecteur::<T, N>(PhantomData))
 }
 
 /// Attribut étendu, sa valeur en base64.
@@ -68,7 +104,12 @@ pub(crate) struct Noeud {
     /// Cible exacte, en base64, quand elle n'est pas de l'UTF-8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) linktarget_raw: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Un de plus que `MAX_NOMBRE_ATTRIBUTS` : il y en avait trop.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "au_plus::<{ MAX_NOMBRE_ATTRIBUTS + 1 }, _, _>"
+    )]
     pub(crate) extended_attributes: Vec<Attribut>,
     #[serde(default, skip_serializing_if = "est_nul")]
     pub(crate) device: u64,

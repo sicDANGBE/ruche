@@ -4,8 +4,10 @@
 //! ne peut pas être rendu est nommé et le reste revient ; rien ne s'écrit hors
 //! du dossier donné, ni par-dessus un fichier.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 
 use rustix::io::Errno;
@@ -13,6 +15,7 @@ use rustix::io::Errno;
 use crate::arbre::{Genre, Lecture, Noeud, nom_lu};
 use crate::cible::{self, Plage, nom_permis};
 use crate::ecrire::{Noms, texte, vrai_nom};
+use crate::instantane::MAX_CHEMINS;
 use crate::lecteur::Lecteur;
 use crate::{CoffreError, Depot, Empreinte, Instantane, MAX_ARBRE, NonCopie, Sorte};
 
@@ -22,10 +25,15 @@ const PROFONDEUR: usize = 512;
 /// Descriptions de sous-dossiers en attente, du volume au dossier courant. Une
 /// de nos copies n'en a jamais plus de 64 Mio, voir `Copie::retenir`.
 const MAX_ATTENTE: usize = MAX_ARBRE / 2 * 3;
-/// Place pour retrouver les fichiers à plusieurs noms : environ 200 000.
+/// Place pour retrouver les fichiers à plusieurs noms : environ 100 000.
 const PLACE_LIENS: usize = 32 << 20;
 /// Ce qu'un tel fichier y prend en plus de son chemin.
-const PAR_LIEN: usize = 100;
+const PAR_LIEN: usize = 180;
+
+/// Plus long nom de fichier, pour le noyau.
+const MAX_NOM: usize = 255;
+/// Entrées regardées pour estimer un total, au plus.
+const MAX_MESURE: usize = 5_000_000;
 
 /// Ce qu'une restauration a rendu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,8 +64,13 @@ impl Depot {
     /// même ordre.
     ///
     /// `uid` donne le propriétaire à écrire pour chaque identifiant de
-    /// l'instance, de 0 à 65535. `suivi(fait, total)` compte en octets, et est
-    /// appelé à chaque morceau.
+    /// l'instance, de 0 à 65535.
+    ///
+    /// `suivi(fait, total)` compte en octets. Il est appelé pour chaque
+    /// morceau et chaque entrée : à espacer avant de l'afficher. S'il rend
+    /// `Break`, tout s'arrête avec `Annule` ; ce qui est déjà rendu reste là.
+    /// Pour une partie de copie, le total se calcule d'abord et grandit
+    /// pendant ce temps ; au-delà de 5 millions d'entrées, il est trop petit.
     ///
     /// Un fichier déjà présent n'est pas touché, et compte parmi les
     /// manquants. Une erreur veut dire que la restauration s'est arrêtée en
@@ -68,7 +81,7 @@ impl Depot {
         chemin: &str,
         vers: OwnedFd,
         uid: &dyn Fn(u32) -> u32,
-        suivi: &mut dyn FnMut(u64, u64),
+        suivi: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
     ) -> Result<Rendu, CoffreError> {
         let etapes = etapes(chemin)?;
         let mut lecteur = Lecteur::new(self)?;
@@ -76,22 +89,28 @@ impl Depot {
         let noeud = lecteur
             .trouver(arbre, &etapes)?
             .ok_or_else(|| absent(chemin))?;
-        let total = mesurer(&mut lecteur, &noeud);
+        let mut avance = Avance::new(suivi);
+        let entiere = demandes(&instantane, &etapes).count() == instantane.chemins.len()
+            && instantane.chemins.len() < MAX_CHEMINS
+            && instantane.octets > 0;
+        if entiere {
+            avance.total = instantane.octets;
+        } else {
+            mesurer(&mut lecteur, &noeud, &mut avance, MAX_MESURE)?;
+        }
         let mut r = Restauration {
             lecteur,
             racine: vers,
             // Un fichier seul garde son nom ; un dossier donne le sien à `vers`.
             prefixe: 0,
             plage: Plage(uid),
-            suivi,
-            total,
-            fait: 0,
+            avance,
             fichiers: 0,
             octets: 0,
             manquants: Noms::new(),
             liens: Liens::default(),
             attente: 0,
-            faits: BTreeSet::new(),
+            faits: BTreeMap::new(),
         };
         let mut chemin = etapes.join("/").into_bytes();
         if noeud.genre == Genre::Dossier {
@@ -106,7 +125,7 @@ impl Depot {
         }
         // Rendu veut dire sur le disque, même après une coupure de courant.
         rustix::fs::syncfs(&r.racine).map_err(|e| refuse(&chemin)(e.into()))?;
-        (r.suivi)(total, total);
+        r.avance.finir()?;
         Ok(Rendu {
             fichiers: r.fichiers,
             octets: r.octets,
@@ -136,7 +155,7 @@ impl Depot {
         let mut taille = 0;
         for morceau in noeud.content.iter().flatten() {
             lecteur.tenir();
-            let octets = lecteur.morceau(morceau).map_err(dans_fichier(nom))?;
+            let octets = lecteur.morceau(morceau).map_err(dans(nom.as_bytes()))?;
             somme.update(octets);
             taille += octets.len() as u64;
             vers.write_all(octets).map_err(refuse(nom.as_bytes()))?;
@@ -151,46 +170,28 @@ impl Depot {
     }
 
     /// Relit et contrôle tout ce qu'il faut pour rendre une copie, sans rien
-    /// écrire. L'erreur nomme le premier fichier qui ne reviendrait pas. Un
-    /// morceau commun à plusieurs fichiers n'est relu qu'une fois.
-    pub fn verifier(&self, id: &str) -> Result<(), CoffreError> {
-        let mut lecteur = Lecteur::new(self)?;
-        let arbre = self.instantane(id)?.1;
-        let mut vus = Vus::default();
-        let mut pile = vec![(Some(arbre), Vec::new())];
-        while let Some((arbre, chemin)) = pile.pop() {
-            let ici = if chemin.is_empty() {
-                "/".into()
-            } else {
-                texte(&chemin)
-            };
-            let rang = arbre.and_then(|a| lecteur.rang(&a, Sorte::Arbre));
-            if rang.is_some_and(|(rang, _)| vus.deja(rang)) {
-                continue;
-            }
-            let mut lecture = lecteur.arbre(arbre).map_err(dans_fichier(&ici))?;
-            if let Some((rang, _)) = rang {
-                vus.noter(rang);
-            }
-            while let Some(noeud) = lecture
-                .suivant()
-                .map_err(|_| CoffreError::Altere(ici.clone()))?
-            {
-                lecteur.tenir();
-                let Some(nom) = nom_lu(&noeud.name).filter(|n| nom_permis(n)) else {
-                    let enfant = joindre(&chemin, noeud.name.as_bytes());
-                    return Err(CoffreError::Altere(texte(&enfant)));
-                };
-                let enfant = joindre(&chemin, &nom);
-                match noeud.genre {
-                    Genre::Dossier => pile.push((noeud.subtree, enfant)),
-                    Genre::Fichier => relire(&mut lecteur, &mut vus, &noeud)
-                        .map_err(dans_fichier(&texte(&enfant)))?,
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
+    /// écrire. L'erreur nomme la première entrée qui ne reviendrait pas, ou
+    /// pas entière. Un morceau ou un dossier répété n'est relu qu'une fois.
+    ///
+    /// `suivi` est celui de `rendre`. Un dossier répété ne le fait pas avancer.
+    pub fn verifier(
+        &self,
+        id: &str,
+        suivi: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
+    ) -> Result<(), CoffreError> {
+        let lecteur = Lecteur::new(self)?;
+        let (instantane, arbre) = self.instantane(id)?;
+        let mut avance = Avance::new(suivi);
+        avance.total = instantane.octets;
+        let mut v = Verification {
+            lecteur,
+            avance,
+            vus: Vus::default(),
+            hauteurs: Vec::new(),
+            attente: 0,
+        };
+        v.contenu(Some(arbre), &mut Vec::new(), 1)?;
+        v.avance.finir()
     }
 
     /// Vrai si la dernière lecture s'est faite sans verrou, au moins en partie :
@@ -200,25 +201,171 @@ impl Depot {
     }
 }
 
-/// Contrôle le contenu d'un fichier.
-fn relire(lecteur: &mut Lecteur<'_>, vus: &mut Vus, noeud: &Noeud) -> Result<(), CoffreError> {
-    let mut taille = 0;
-    for id in noeud.content.iter().flatten() {
-        taille += match lecteur.rang(id, Sorte::Donnees) {
-            Some((rang, clair)) if vus.deja(rang) => clair,
-            rang => {
-                let lu = lecteur.morceau(id)?.len() as u64;
-                if let Some((rang, _)) = rang {
-                    vus.noter(rang);
-                }
-                lu
+/// Où en est une longue lecture, et si l'appelant veut l'arrêter.
+struct Avance<'a> {
+    suivi: &'a mut dyn FnMut(u64, u64) -> ControlFlow<()>,
+    /// Octets des fichiers passés, rendus ou non.
+    fait: u64,
+    total: u64,
+}
+
+impl<'a> Avance<'a> {
+    fn new(suivi: &'a mut dyn FnMut(u64, u64) -> ControlFlow<()>) -> Self {
+        Avance {
+            suivi,
+            fait: 0,
+            total: 0,
+        }
+    }
+
+    /// Dit où l'on en est, avec `en_cours` octets du fichier courant.
+    fn dire(&mut self, en_cours: u64) -> Result<(), CoffreError> {
+        let fait = self.fait.saturating_add(en_cours).min(self.total);
+        match (self.suivi)(fait, self.total) {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(()) => Err(CoffreError::Annule),
+        }
+    }
+
+    /// Une entrée est passée. Un dossier n'a pas de taille à lui.
+    fn passer(&mut self, noeud: &Noeud) -> Result<(), CoffreError> {
+        if noeud.genre != Genre::Dossier {
+            self.fait = self.fait.saturating_add(noeud.size);
+        }
+        self.dire(0)
+    }
+
+    fn finir(&mut self) -> Result<(), CoffreError> {
+        self.fait = self.total;
+        self.dire(0)
+    }
+}
+
+/// Vérification en cours : la même descente que `Restauration`.
+struct Verification<'a> {
+    lecteur: Lecteur<'a>,
+    avance: Avance<'a>,
+    vus: Vus,
+    /// Pour chaque arbre contrôlé, par son rang : un de plus que le nombre de
+    /// dossiers l'un dans l'autre qu'il contient. Zéro : pas encore vu.
+    hauteurs: Vec<u16>,
+    attente: usize,
+}
+
+impl Verification<'_> {
+    /// Contrôle ce que contient un dossier, et rend sa hauteur.
+    fn contenu(
+        &mut self,
+        arbre: Option<Empreinte>,
+        chemin: &mut Vec<u8>,
+        niveau: usize,
+    ) -> Result<usize, CoffreError> {
+        let rang = arbre.and_then(|a| self.lecteur.rang(&a, Sorte::Arbre));
+        let rang = rang.map(|(rang, _)| rang);
+        let connue = rang.and_then(|r| self.hauteurs.get(r).copied());
+        if let Some(h) = connue.and_then(|h| h.checked_sub(1)) {
+            // Contrôlé ailleurs, peut-être moins profond qu'ici.
+            if h > 0 && niveau + usize::from(h) > PROFONDEUR {
+                return Err(irrecuperable(chemin, TROP_PROFOND));
             }
-        };
+            return Ok(h.into());
+        }
+        let attente = self.attente;
+        let mut hauteur = 0;
+        for json in self.fichiers(arbre, chemin)? {
+            let Ok(noeud) = serde_json::from_slice::<Box<Noeud>>(&json) else {
+                continue;
+            };
+            drop(json);
+            let avant = chemin.len();
+            ajouter(chemin, &nom_lu(&noeud.name).unwrap_or_default());
+            if niveau >= PROFONDEUR {
+                return Err(irrecuperable(chemin, TROP_PROFOND));
+            }
+            self.avance.dire(0)?;
+            hauteur = hauteur.max(1 + self.contenu(noeud.subtree, chemin, niveau + 1)?);
+            chemin.truncate(avant);
+        }
+        self.attente = attente;
+        if let Some(rang) = rang {
+            if self.hauteurs.len() <= rang {
+                self.hauteurs.resize(rang + 1, 0);
+            }
+            self.hauteurs[rang] = hauteur as u16 + 1;
+        }
+        Ok(hauteur)
     }
-    if taille != noeud.size {
-        return Err(CoffreError::Interne(TAILLE_FAUSSE));
+
+    /// Contrôle les entrées d'un dossier, et rend ses sous-dossiers.
+    #[inline(never)]
+    fn fichiers(
+        &mut self,
+        arbre: Option<Empreinte>,
+        chemin: &mut Vec<u8>,
+    ) -> Result<Vec<Box<[u8]>>, CoffreError> {
+        let mut lecture = self.lecteur.arbre(arbre).map_err(dans(chemin))?;
+        let mut sous_dossiers = Vec::new();
+        let mut precedent: Option<Vec<u8>> = None;
+        while let Some(noeud) = lecture
+            .suivant()
+            .map_err(|_| irrecuperable(chemin, "description abîmée"))?
+        {
+            self.lecteur.tenir();
+            let nom = nom_lu(&noeud.name).filter(|n| nom_permis(n));
+            let avant = chemin.len();
+            ajouter(chemin, nom.as_deref().unwrap_or(noeud.name.as_bytes()));
+            let nom = nom.ok_or_else(|| irrecuperable(chemin, NOM_INTERDIT))?;
+            let ordre = precedent.as_ref().map(|p| p.cmp(&nom));
+            let defaut = match ordre {
+                Some(Ordering::Equal) => Some("deux entrées de ce nom"),
+                // Rien ne prouve plus qu'il n'y a pas de doublon.
+                Some(Ordering::Greater) => Some("noms en désordre dans son dossier"),
+                _ if nom.len() > MAX_NOM => Some("nom de plus de 255 octets"),
+                _ => cible::defaut(&noeud),
+            };
+            if let Some(defaut) = defaut {
+                return Err(irrecuperable(chemin, defaut));
+            }
+            match noeud.genre {
+                Genre::Dossier => {
+                    let json = lecture.dernier();
+                    self.attente += json.len();
+                    if self.attente > MAX_ATTENTE {
+                        return Err(irrecuperable(chemin, "trop de sous-dossiers"));
+                    }
+                    sous_dossiers.push(json.into());
+                }
+                Genre::Fichier => self.relire(&noeud, chemin)?,
+                _ => {}
+            }
+            self.avance.passer(&noeud)?;
+            chemin.truncate(avant);
+            precedent = Some(nom);
+        }
+        Ok(sous_dossiers)
     }
-    Ok(())
+
+    /// Contrôle le contenu d'un fichier.
+    fn relire(&mut self, noeud: &Noeud, chemin: &[u8]) -> Result<(), CoffreError> {
+        let mut taille = 0u64;
+        for id in noeud.content.iter().flatten() {
+            taille += match self.lecteur.rang(id, Sorte::Donnees) {
+                Some((rang, clair)) if self.vus.deja(rang) => clair,
+                rang => {
+                    let lu = self.lecteur.morceau(id).map_err(dans(chemin))?.len();
+                    if let Some((rang, _)) = rang {
+                        self.vus.noter(rang);
+                    }
+                    lu as u64
+                }
+            };
+            self.avance.dire(taille)?;
+        }
+        if taille != noeud.size {
+            return Err(irrecuperable(chemin, TAILLE_FAUSSE));
+        }
+        Ok(())
+    }
 }
 
 /// Morceaux déjà contrôlés, un bit pour chacun : 190 Kio à 1,5 million.
@@ -240,24 +387,54 @@ impl Vus {
     }
 }
 
-/// Octets à rendre. Un dossier illisible ne compte pas : il manquera.
-fn mesurer(lecteur: &mut Lecteur<'_>, noeud: &Noeud) -> u64 {
+/// Calcule le total de `avance`. Un dossier illisible ne compte pas : il
+/// manquera. Après `max` entrées, ou trop de dossiers en attente, le total
+/// reste ce qu'il est.
+fn mesurer(
+    lecteur: &mut Lecteur<'_>,
+    noeud: &Noeud,
+    avance: &mut Avance<'_>,
+    max: usize,
+) -> Result<(), CoffreError> {
     if noeud.genre != Genre::Dossier {
-        return noeud.size;
+        avance.total = noeud.size;
+        return Ok(());
     }
-    let (mut total, mut pile) = (0u64, vec![noeud.subtree]);
-    while let Some(arbre) = pile.pop() {
+    let mut entrees = 0;
+    let mut pile = vec![(noeud.subtree, 1)];
+    while let Some((arbre, niveau)) = pile.pop() {
+        avance.dire(0)?;
         let Ok(mut lecture) = lecteur.arbre(arbre) else {
             continue;
         };
         while let Ok(Some(noeud)) = lecture.suivant() {
-            match noeud.genre {
-                Genre::Dossier => pile.push(noeud.subtree),
-                _ => total = total.saturating_add(noeud.size),
+            entrees += 1;
+            if entrees > max || size_of_val(&pile[..]) > MAX_ATTENTE {
+                return Ok(());
+            }
+            if noeud.genre != Genre::Dossier {
+                avance.total = avance.total.saturating_add(noeud.size);
+            } else if niveau < PROFONDEUR {
+                pile.push((noeud.subtree, niveau + 1));
             }
         }
     }
-    total
+    Ok(())
+}
+
+/// Dossiers et flux demandés à la copie sous `etapes`, ou là, dans leur ordre.
+/// Un nom interdit n'est qu'un chemin de moins.
+fn demandes<'a>(copie: &'a Instantane, etapes: &[&str]) -> impl Iterator<Item = &'a str> {
+    let ici = etapes.join("/");
+    copie.chemins.iter().filter_map(move |c| {
+        let c = c.strip_prefix('/').unwrap_or(c);
+        let sous = match &*ici {
+            "" => c,
+            ici if c == ici => return Some(""),
+            ici => c.strip_prefix(ici)?.strip_prefix('/')?,
+        };
+        sous.split('/').all(vrai_nom).then_some(sous)
+    })
 }
 
 /// Ce qui empêche de rendre une entrée.
@@ -271,7 +448,9 @@ enum Echec {
 impl From<CoffreError> for Echec {
     fn from(e: CoffreError) -> Self {
         match e {
-            CoffreError::Interrompu | CoffreError::Ecriture { .. } => Echec::Partout(e),
+            CoffreError::Interrompu | CoffreError::Annule | CoffreError::Ecriture { .. } => {
+                Echec::Partout(e)
+            }
             e => Echec::Ici(e.to_string()),
         }
     }
@@ -295,6 +474,8 @@ fn echec(chemin: &[u8]) -> impl Fn(io::Error) -> Echec {
 }
 
 const DEJA_LA: &str = "il y a déjà quelque chose à ce nom : rien n'y a été touché";
+const NOM_INTERDIT: &str = "nom interdit : il sortirait de son dossier";
+const TROP_PROFOND: &str = "plus de 512 dossiers l'un dans l'autre";
 const TAILLE_FAUSSE: &str = "le contenu n'a pas la taille annoncée";
 
 struct Restauration<'a> {
@@ -303,18 +484,16 @@ struct Restauration<'a> {
     /// Début d'un chemin qui mène à `racine`.
     prefixe: usize,
     plage: Plage<'a>,
-    suivi: &'a mut dyn FnMut(u64, u64),
-    total: u64,
-    /// Octets des fichiers passés, rendus ou non.
-    fait: u64,
+    avance: Avance<'a>,
     fichiers: u64,
     octets: u64,
     manquants: Noms<NonCopie>,
     liens: Liens,
     /// Octets des sous-dossiers en attente.
     attente: usize,
-    /// Dossiers demandés déjà rendus, avant leur parent.
-    faits: BTreeSet<Vec<u8>>,
+    /// Dossiers demandés déjà rendus, avant leur parent. Vrai une fois revus
+    /// dans celui-ci : au suivant du même nom, c'est un doublon.
+    faits: BTreeMap<Vec<u8>, bool>,
 }
 
 impl Restauration<'_> {
@@ -326,27 +505,17 @@ impl Restauration<'_> {
         instantane: &Instantane,
         chemin: &mut Vec<u8>,
     ) -> Result<(), CoffreError> {
-        let ici = etapes.join("/");
-        // Ceux demandés sous ce dossier, dans leur ordre. Le reste, ce sont
-        // les dossiers qui y mènent.
-        let demandes = instantane.chemins.iter().filter_map(|c| {
-            let c = c.strip_prefix('/').unwrap_or(c);
-            let sous = match &*ici {
-                "" => c,
-                ici => c.strip_prefix(ici)?.strip_prefix('/')?,
-            };
-            sous.split('/').all(vrai_nom).then_some(sous)
-        });
-        let demandes: Vec<&str> = demandes.collect();
+        // Le reste, ce sont les dossiers qui y mènent.
+        let mut vues = HashSet::new();
+        let demandes: Vec<&str> = demandes(instantane, etapes)
+            .filter(|d| !d.is_empty() && vues.insert(*d))
+            .collect();
         if demandes.len() > 1 {
             for demande in demandes {
                 self.demande(noeud, demande, &mut chemin.clone())?;
             }
         }
-        let lecture = self
-            .lecteur
-            .arbre(noeud.subtree)
-            .map_err(dans_fichier(&format!("/{ici}")))?;
+        let lecture = self.lecteur.arbre(noeud.subtree).map_err(dans(chemin))?;
         let racine = self.racine.try_clone().map_err(refuse(chemin))?;
         self.contenu(&racine, lecture, chemin, 1)?;
         if !etapes.is_empty() {
@@ -369,18 +538,22 @@ impl Restauration<'_> {
         let mut ici = self.racine.try_clone().map_err(refuse(chemin))?;
         let etapes: Vec<&str> = demande.split('/').collect();
         for (i, nom) in etapes.iter().enumerate() {
+            self.avance.dire(0)?;
             let lu = self.lecteur.arbre(arbre).ok();
             let Some(noeud) = lu.and_then(|mut l| l.chercher(nom.as_bytes())) else {
                 return Ok(());
             };
             let enfant = joindre(chemin, nom.as_bytes());
-            if i + 1 == etapes.len() {
-                self.entree(&ici, &noeud, chemin, i + 1)?;
-                self.faits.insert(enfant);
+            // Demandé deux fois, ou rendu avec un dossier qui le contient.
+            if self.faits.contains_key(&enfant) {
                 return Ok(());
             }
-            // Déjà rendu avec un dossier qui le contient.
-            if self.faits.contains(&enfant) || noeud.genre != Genre::Dossier {
+            if i + 1 == etapes.len() {
+                self.entree(&ici, &noeud, chemin, i + 1)?;
+                self.faits.insert(enfant, false);
+                return Ok(());
+            }
+            if noeud.genre != Genre::Dossier {
                 return Ok(());
             }
             match cible::dossier(&ici, nom.as_bytes()) {
@@ -444,38 +617,29 @@ impl Restauration<'_> {
         let avant = chemin.len();
         let Some(nom) = nom_lu(&noeud.name).filter(|n| nom_permis(n)) else {
             let enfant = joindre(chemin, noeud.name.as_bytes());
-            self.manquer(&enfant, "nom interdit : il sortirait de son dossier");
-            self.passer(noeud);
-            return Ok(());
+            self.manquer(&enfant, NOM_INTERDIT);
+            return self.avance.passer(noeud);
         };
         ajouter(chemin, &nom);
-        if !self.faits.contains(chemin) {
-            self.lecteur.tenir();
-            let fait = match noeud.genre {
-                Genre::Dossier => self.dossier(dossier, &nom, noeud, chemin, niveau),
-                Genre::Fichier => self.fichier(dossier, &nom, noeud, chemin),
-                Genre::Lien => self.plage.lien(dossier, &nom, noeud).map_err(echec(chemin)),
-                Genre::Bloc | Genre::Caractere => self
-                    .plage
-                    .peripherique(dossier, &nom, noeud)
-                    .map_err(echec(chemin)),
-                Genre::Autre => Err(Echec::Ici(
-                    "ni fichier, ni dossier, ni lien : laissé de côté".to_owned(),
-                )),
-            };
-            self.passer(noeud);
-            self.noter(fait, chemin)?;
+        match self.faits.get_mut(chemin) {
+            Some(revu) if !*revu => *revu = true,
+            Some(_) => {
+                self.manquer(chemin, DEJA_LA);
+                self.avance.passer(noeud)?;
+            }
+            None => {
+                self.lecteur.tenir();
+                let fait = match noeud.genre {
+                    Genre::Dossier => self.dossier(dossier, &nom, noeud, chemin, niveau),
+                    Genre::Autre => Err(Echec::Ici(cible::AUTRE.to_owned())),
+                    _ => self.unique(dossier, &nom, noeud, chemin),
+                };
+                self.noter(fait, chemin)?;
+                self.avance.passer(noeud)?;
+            }
         }
         chemin.truncate(avant);
         Ok(())
-    }
-
-    /// Un fichier est passé, rendu ou non.
-    fn passer(&mut self, noeud: &Noeud) {
-        if noeud.genre != Genre::Dossier {
-            self.fait = self.fait.saturating_add(noeud.size);
-            (self.suivi)(self.fait.min(self.total), self.total);
-        }
     }
 
     /// Nomme ce qui manque. Seul un échec général est une erreur.
@@ -495,11 +659,7 @@ impl Restauration<'_> {
     #[inline(never)]
     fn manquer(&mut self, chemin: &[u8], raison: &str) {
         let taille = chemin.len() + raison.len();
-        let chemin = if chemin.is_empty() {
-            "/".into()
-        } else {
-            texte(chemin)
-        };
+        let chemin = montrer(chemin);
         let raison = raison.to_owned();
         self.manquants.ajouter(NonCopie { chemin, raison }, taille);
     }
@@ -513,7 +673,7 @@ impl Restauration<'_> {
         niveau: usize,
     ) -> Result<Option<String>, Echec> {
         if niveau >= PROFONDEUR {
-            return Err(Echec::Ici("plus de 512 dossiers l'un dans l'autre".into()));
+            return Err(Echec::Ici(TROP_PROFOND.to_owned()));
         }
         // D'abord ce qu'il contient : illisible, le dossier n'est pas créé.
         let lecture = self.lecteur.arbre(noeud.subtree)?;
@@ -524,22 +684,24 @@ impl Restauration<'_> {
         self.plage.finir(&fd, noeud).map_err(echec(chemin))
     }
 
+    /// Rend une entrée qui n'est pas un dossier. Si un autre de ses noms est
+    /// déjà revenu, c'est un second nom, avec les mêmes pertes.
     #[inline(never)]
-    fn fichier(
+    fn unique(
         &mut self,
         dossier: &OwnedFd,
         nom: &[u8],
         noeud: &Noeud,
         chemin: &[u8],
     ) -> Result<Option<String>, Echec> {
-        let contenu = noeud.content.as_deref().unwrap_or_default();
         let mut separe = None;
-        let lien = (noeud.links > 1).then(|| Lien::de(noeud, contenu));
-        if let Some(source) = lien.as_ref().and_then(|l| self.liens.trouver(l)) {
-            match cible::relier(&self.racine, source, dossier, nom) {
+        let lien = (noeud.links > 1).then(|| Lien::de(noeud));
+        if let Some(premier) = lien.as_ref().and_then(|l| self.liens.premiers.get(l)) {
+            match cible::relier(&self.racine, &premier.chemin, dossier, nom) {
                 Ok(()) => {
+                    let remarque = premier.remarque.as_deref().map(str::to_owned);
                     self.compter(noeud);
-                    return Ok(None);
+                    return Ok(remarque);
                 }
                 Err(e) => match echec(chemin)(e) {
                     // Trop de noms, ou chemin trop long : une copie à part.
@@ -550,29 +712,54 @@ impl Restauration<'_> {
                 },
             }
         }
+        let remarque = match noeud.genre {
+            Genre::Fichier => self.fichier(dossier, nom, noeud, chemin)?,
+            Genre::Lien => {
+                let fait = self.plage.lien(dossier, nom, noeud);
+                fait.map_err(echec(chemin))?
+            }
+            _ => {
+                let fait = self.plage.peripherique(dossier, nom, noeud);
+                fait.map_err(echec(chemin))?
+            }
+        };
+        self.compter(noeud);
+        if let (Some(lien), None) = (lien, &separe) {
+            let relatif = &chemin[self.prefixe..];
+            let relatif = relatif.strip_prefix(b"/").unwrap_or(relatif);
+            if !self.liens.noter(lien, relatif, remarque.as_deref()) {
+                separe = Some("rendu, mais à part de ses autres noms : ils sont trop".into());
+            }
+        }
+        Ok(match (remarque, separe) {
+            (Some(r), Some(s)) => Some(format!("{r} ; {s}")),
+            (r, s) => r.or(s),
+        })
+    }
+
+    fn fichier(
+        &mut self,
+        dossier: &OwnedFd,
+        nom: &[u8],
+        noeud: &Noeud,
+        chemin: &[u8],
+    ) -> Result<Option<String>, Echec> {
+        let contenu = noeud.content.as_deref().unwrap_or_default();
         // Savoir qu'il manque avant d'écrire un téraoctet pour rien.
         if let Some(id) = contenu.iter().find(|id| !self.lecteur.connait(id)) {
             return Err(CoffreError::Inconnu(*id).into());
         }
         let fichier = cible::creer(dossier, nom).map_err(echec(chemin))?;
-        let fini = self
-            .remplir(&fichier, noeud, contenu, chemin)
-            .and_then(|()| self.plage.finir(&fichier, noeud).map_err(echec(chemin)));
-        let remarque = fini.inspect_err(|_| cible::effacer(dossier, nom))?;
-        self.compter(noeud);
-        if let (Some(lien), None) = (lien, &separe) {
-            let relatif = &chemin[self.prefixe..];
-            let relatif = relatif.strip_prefix(b"/").unwrap_or(relatif);
-            if !self.liens.noter(lien, relatif) {
-                separe = Some("rendu, mais à part de ses autres noms : ils sont trop".into());
-            }
-        }
-        Ok(remarque.or(separe))
+        self.remplir(&fichier, noeud, contenu, chemin)
+            .and_then(|()| self.plage.finir(&fichier, noeud).map_err(echec(chemin)))
+            .inspect_err(|_| cible::effacer(dossier, nom))
     }
 
     fn compter(&mut self, noeud: &Noeud) {
-        self.fichiers += 1;
-        self.octets += noeud.size;
+        if noeud.genre == Genre::Fichier {
+            self.fichiers += 1;
+            self.octets += noeud.size;
+        }
     }
 
     fn remplir(
@@ -592,7 +779,7 @@ impl Restauration<'_> {
             }
             cible::poser(fichier, place, octets).map_err(echec(chemin))?;
             place = fin;
-            (self.suivi)(self.fait.saturating_add(place).min(self.total), self.total);
+            self.avance.dire(place)?;
         }
         if place != noeud.size {
             return Err(Echec::Ici(TAILLE_FAUSSE.into()));
@@ -602,7 +789,7 @@ impl Restauration<'_> {
     }
 }
 
-/// Fichier à plusieurs noms. Le contenu en fait partie : pendant une copie, un
+/// Entrée à plusieurs noms. Le contenu en fait partie : pendant une copie, un
 /// numéro d'inode libéré peut resservir pour un autre fichier.
 #[derive(PartialEq, Eq, Hash)]
 struct Lien {
@@ -612,20 +799,32 @@ struct Lien {
 }
 
 impl Lien {
-    fn de(noeud: &Noeud, contenu: &[Empreinte]) -> Self {
-        let ids: Vec<u8> = contenu.iter().flat_map(|id| *id.octets()).collect();
+    fn de(noeud: &Noeud) -> Self {
+        let mut contenu = vec![noeud.genre as u8];
+        contenu.extend(noeud.device.to_le_bytes());
+        if noeud.genre == Genre::Lien {
+            contenu.extend(cible::vise(noeud).unwrap_or_default());
+        }
+        for id in noeud.content.iter().flatten() {
+            contenu.extend(id.octets());
+        }
         Lien {
             disque: noeud.device_id,
             inode: noeud.inode,
-            contenu: Empreinte::de(&ids),
+            contenu: Empreinte::de(&contenu),
         }
     }
 }
 
-/// Où est revenu le premier nom de chacun, sous `racine`.
+/// Premier nom revenu d'une entrée, sous `racine`, et ce qu'elle a perdu.
+struct Premier {
+    chemin: Box<[u8]>,
+    remarque: Option<Box<str>>,
+}
+
 struct Liens {
     place: usize,
-    premiers: HashMap<Lien, Box<[u8]>>,
+    premiers: HashMap<Lien, Premier>,
 }
 
 impl Default for Liens {
@@ -638,17 +837,18 @@ impl Default for Liens {
 }
 
 impl Liens {
-    fn trouver(&self, lien: &Lien) -> Option<&[u8]> {
-        self.premiers.get(lien).map(|c| &**c)
-    }
-
     /// Faux s'il n'y a plus de place.
-    fn noter(&mut self, lien: Lien, chemin: &[u8]) -> bool {
-        let Some(reste) = self.place.checked_sub(chemin.len() + PAR_LIEN) else {
+    fn noter(&mut self, lien: Lien, chemin: &[u8], remarque: Option<&str>) -> bool {
+        let taille = chemin.len() + remarque.map_or(0, str::len) + PAR_LIEN;
+        let Some(reste) = self.place.checked_sub(taille) else {
             return false;
         };
         self.place = reste;
-        self.premiers.insert(lien, chemin.into());
+        let premier = Premier {
+            chemin: chemin.into(),
+            remarque: remarque.map(Into::into),
+        };
+        self.premiers.insert(lien, premier);
         true
     }
 }
@@ -676,10 +876,23 @@ fn absent(chemin: &str) -> CoffreError {
     }
 }
 
-fn dans_fichier(chemin: &str) -> impl Fn(CoffreError) -> CoffreError {
+/// Nomme l'entrée qui ne se relit pas.
+fn dans(chemin: &[u8]) -> impl Fn(CoffreError) -> CoffreError {
     move |cause| CoffreError::Contenu {
-        fichier: chemin.to_owned(),
+        fichier: montrer(chemin),
         cause: Box::new(cause),
+    }
+}
+
+fn irrecuperable(chemin: &[u8], raison: &'static str) -> CoffreError {
+    dans(chemin)(CoffreError::Irrecuperable(raison))
+}
+
+/// La racine de la copie s'écrit `/`.
+fn montrer(chemin: &[u8]) -> String {
+    match chemin {
+        b"" => "/".into(),
+        chemin => texte(chemin),
     }
 }
 
@@ -701,4 +914,46 @@ fn joindre(chemin: &[u8], nom: &[u8]) -> Vec<u8> {
     let mut enfant = chemin.to_vec();
     ajouter(&mut enfant, nom);
     enfant
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::support::Memoire;
+
+    /// Vingt dossiers qui contiennent chacun deux fois le suivant : un million
+    /// de chemins pour vingt arbres.
+    #[test]
+    fn measuring_stops_at_its_limit_or_when_asked() {
+        let mut depot = Depot::creer(Arc::new(Memoire::default()), "secret").unwrap();
+        let f = r#"{"name":"f","type":"file","mtime":"","atime":"","ctime":"","uid":0,"gid":0,"content":null,"size":3}"#;
+        let mut arbre = format!(r#"{{"nodes":[{f}]}}"#);
+        for _ in 0..20 {
+            let id = depot.deposer(Sorte::Arbre, arbre.as_bytes()).unwrap();
+            let d = |nom: &str| {
+                f.replace(r#""f","type":"file""#, &format!(r#""{nom}","type":"dir""#))
+                    .replace(r#""size":3"#, &format!(r#""subtree":"{id}""#))
+            };
+            arbre = format!(r#"{{"nodes":[{f},{},{}]}}"#, d("g"), d("h"));
+        }
+        let racine = depot.deposer(Sorte::Arbre, arbre.as_bytes()).unwrap();
+        depot.cloturer().unwrap();
+        let mut lecteur = Lecteur::new(&depot).unwrap();
+        let racine = Noeud::dossier(racine);
+        let mut lus = 0;
+        let mut compter = |_, _| {
+            lus += 1;
+            ControlFlow::Continue(())
+        };
+        let mut avance = Avance::new(&mut compter);
+        mesurer(&mut lecteur, &racine, &mut avance, 1000).unwrap();
+        // 1000 entrées, dossiers et fichiers de 3 octets.
+        assert!((300..=3000).contains(&avance.total), "{}", avance.total);
+        assert!((300..=1001).contains(&lus), "{lus}");
+        let mut arreter = |_, _| ControlFlow::Break(());
+        let r = mesurer(&mut lecteur, &racine, &mut Avance::new(&mut arreter), 1000);
+        assert!(matches!(r, Err(CoffreError::Annule)), "{r:?}");
+    }
 }

@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::arbre::au_plus;
 use crate::verrou::{date_ecrite, date_lue};
 use crate::{CoffreError, Depot, Empreinte};
 
@@ -12,6 +13,10 @@ use crate::{CoffreError, Depot, Empreinte};
 const ETIQUETTE: &str = "service=";
 /// Étiquette d'une copie où il manque quelque chose.
 const INCOMPLET: &str = "incomplet";
+
+/// Dossiers et flux d'une copie, au plus. Pour chacun, une restauration relit
+/// les dossiers qui y mènent.
+pub(crate) const MAX_CHEMINS: usize = 4096;
 
 /// Une copie finie.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +29,8 @@ pub struct Instantane {
     pub service: String,
     /// Date donnée au début de la copie.
     pub date: SystemTime,
-    /// Dossiers et flux, avec `/` devant, dans l'ordre demandé.
+    /// Dossiers et flux, avec `/` devant, dans l'ordre demandé. Au plus 4096 :
+    /// nos copies n'en ont jamais plus, celles de restic peuvent.
     pub chemins: Vec<String>,
     /// Taille des fichiers et des flux.
     pub octets: u64,
@@ -80,8 +86,8 @@ struct Fichier {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<Empreinte>,
     tree: Empreinte,
-    #[serde(default)]
-    paths: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "au_plus::<MAX_CHEMINS, _, _>")]
+    paths: Vec<String>,
     #[serde(default)]
     hostname: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -149,7 +155,7 @@ impl Instantane {
             time: date_ecrite(self.date)?,
             parent: interne.parent,
             tree: interne.arbre,
-            paths: Some(self.chemins.clone()),
+            paths: self.chemins.clone(),
             hostname: self.machine.clone(),
             excludes: interne.exclus,
             tags,
@@ -185,7 +191,7 @@ impl Instantane {
             machine: f.hostname,
             service: service.unwrap_or_default().to_owned(),
             date,
-            chemins: f.paths.unwrap_or_default(),
+            chemins: f.paths,
             octets: f.summary.total_bytes_processed,
             nouveaux: f.summary.data_added_packed,
             sautes: f.ruche.sautes,
