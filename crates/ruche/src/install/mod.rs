@@ -447,8 +447,9 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     if ansible.exists() {
         std::fs::remove_file(&ansible).map_err(|e| format!("{} : {e}", ansible.display()))?;
     }
-    if let Err(e) = ruche_cli::install_bash() {
+    if let Err(e) = ruche_cli::refresh_completion() {
         eprintln!("⚠ autocomplétion non installée : {e}");
+        eprintln!("   = aide : `sudo ruche completion --mettre-a-jour`");
     }
     run("systemctl", &["daemon-reload"])?;
     run("systemctl", &["enable", "ruche.service"])?;

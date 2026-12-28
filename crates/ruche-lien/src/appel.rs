@@ -4,7 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::{Error, ErrorKind};
 use std::net::IpAddr;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -41,7 +41,7 @@ pub trait Service: Send + Sync + fmt::Debug {
 /// Flux de données avec une autre machine, coupé dès qu'elle quitte le registre.
 pub struct Flux {
     tls: TlsMachine,
-    exclue: Attente<'static, ()>,
+    exclue: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
 }
 
 impl fmt::Debug for Flux {
@@ -59,6 +59,11 @@ impl Flux {
                 let _ = admise.wait_for(|a| !a).await;
             }),
         }
+    }
+
+    /// Descripteur de la connexion, ouvert tant que le flux vit.
+    pub fn descripteur(&self) -> RawFd {
+        self.tls.get_ref().0.as_raw_fd()
     }
 
     fn admise(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
@@ -120,15 +125,18 @@ pub(crate) fn ordre(adresses: &[String]) -> Vec<&String> {
     a
 }
 
-/// Appelle la machine `cle` à la première adresse qui répond avec cette clé.
+/// Appelle la machine `cle` à la première adresse qui répond avec cette clé,
+/// `bonne` d'abord, et dit laquelle.
 pub(crate) async fn joindre(
     moi: &Identite,
     cle: ClePublique,
+    bonne: Option<&String>,
     adresses: &[String],
     prioritaire: bool,
-) -> Result<TlsMachine, LienError> {
+) -> Result<(TlsMachine, String), LienError> {
     let cfg = tls::client(moi, cle)?;
-    for adresse in ordre(adresses) {
+    let autres = ordre(adresses).into_iter().filter(|a| Some(*a) != bonne);
+    for adresse in bonne.into_iter().chain(autres) {
         let essai = async {
             let tcp = TcpStream::connect(adresse.as_str()).await?;
             let _ = tcp.set_nodelay(true);
@@ -145,7 +153,7 @@ pub(crate) async fn joindre(
             DELAI_APPEL
         };
         match tokio::time::timeout(delai, essai).await {
-            Ok(Ok(s)) => return Ok(TlsStream::from(s)),
+            Ok(Ok(s)) => return Ok((TlsStream::from(s), adresse.clone())),
             Ok(Err(e)) => ruche_journal::detail!("machine à {adresse} : {e}"),
             Err(_) => ruche_journal::detail!("machine à {adresse} : pas de réponse"),
         }

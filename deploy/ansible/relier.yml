@@ -35,10 +35,14 @@
           [machines."{{ hostvars[m].ruche_nom | default(m.split('.')[0] | lower | replace('_', '-')) }}"]
           carte = "{{ hostvars[m].ruche_carte.stdout }}"
           temoin = {{ 'true' if hostvars[m].ruche_temoin | default(false) | bool else 'false' }}
+          {% if hostvars[m].ruche_entree is defined %}
+          entree = {{ 'true' if hostvars[m].ruche_entree | bool else 'false' }}
+          repartiteurs = {{ hostvars[m].ruche_repartiteurs | default([]) | to_json }}
+          {% endif %}
           {% endfor %}
       when: inventory_hostname == ruche_maitre
       register: ruche_inscription
-      changed_when: "ruche_inscription.stdout is search(': (inscrite|remplacée|retirée|nouvelles)')"
+      changed_when: "ruche_inscription.stdout is search(': (inscrite|remplacée|retirée|nouvelles|entrée changée)')"
 
     - name: Montrer ce qui a changé
       ansible.builtin.debug:

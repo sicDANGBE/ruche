@@ -26,6 +26,21 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Chaque service sur la machine de votre choix** : `node = "ionos"` dans sa déclaration. Sans
+  volume, il change de machine sans coupure ; avec un volume, Ruche refuse plutôt que de le séparer
+  de ses données. [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
+- **Un site répond par n'importe quelle machine du cluster** : la requête est passée, encore
+  chiffrée, à celle qui a le service. `ruche node entree` choisit les machines exposées sur Internet,
+  avec ou sans répartiteur de charge devant elles, une fois toutes les machines en 0.5.
+  [Guide](docs/guide-cluster.md#choisir-les-machines-exposées-sur-internet).
+- Une machine verrouillée ou témoin fait tourner ses services : une machine déverrouillée lui remet
+  leurs secrets, en mémoire seulement et inscrits dans l'audit.
+- `logs`, `restart`, `stop` et `start` marchent depuis n'importe quelle machine de confiance, et
+  `ruche status` montre où est chaque service.
+- `ruche node` donne la ligne DNS (CAA) qui empêche une machine piratée d'obtenir un certificat pour
+  vos sites.
+- `ruche audit verify --node <nom>` vérifie d'ici le journal d'audit d'une autre machine.
+- `ruche apply` prévient (`W0246`) quand un nom d'hôte est servi par deux machines.
 - Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
   personne a sa clé (`ruche cle`, champ `cles` de `personne`), modifier demande un code du
   téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
@@ -50,13 +65,36 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient
   avec ses anciens réglages. `{ depuis = "nginx.conf" }` prend un fichier à côté du TOML.
   [Guide](docs/guide-depuis-kubernetes.md#les-réglages), `ruche explain config`.
+- `sudo ruche completion --mettre-a-jour` remet à jour l'autocomplétion seule, et
+  `ruche help completion` explique comment elle suit la version installée.
+- `sudo ruche test disque` écrit et relit pour vérifier que le disque rend bien ce qu'on lui
+  confie, puis relit les images et le journal d'audit. `--complet` relit tout le disque.
+- `sudo ruche test reseau` ouvre de vraies connexions : entre deux conteneurs d'essai, vers
+  chaque site par son nom, vers les registres et Let's Encrypt.
+  [Guide](docs/guide-sante.md#essayer-le-réseau).
+- Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
+  5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
+
+### Changé
+
+- `ruche update` et `ruche install` mettent aussi à jour l'autocomplétion de zsh et de fish si
+  elle est installée, et `ruche uninstall` la retire. Avant, seul bash était traité.
+- Un `envol` vers un site que Ruche sert lui-même y va directement, sans passer par Internet.
+- Un témoin oublie la clé maître dès que son rôle change.
+
+### Corrigé
+
+- Un ordre donné en sauvegarde, puis annulé par un autre, ne revient plus après coup.
+- `ruche doctor`, sur une machine reliée, annonçait en panne les services qui tournent sur une autre.
+  Il ne parle plus que des siens, et dit de quelle machine sont les parts à donner à `ruche unlock`.
+- `ruche doctor` ne met plus sur le compte du disque actuel des erreurs d'avant son montage, donc
+  parfois celles d'un ancien disque.
 
 ### À faire en mettant à jour
 
-- Dès la première `personne` avec des `cles`, l'état ne se relit plus avec une version plus ancienne.
-  Dans un cluster, Ruche refuse la première (`R1523`) tant qu'une machine ne sait pas les lire.
-- Dès la première `config`, l'état ne se relit plus avec une version plus ancienne. Dans un cluster,
-  Ruche refuse la première tant qu'une machine n'est pas en 0.5.0.
+- Dès la première `config`, la première `personne` avec des `cles`, ou le premier `node` dans une
+  déclaration, l'état ne se relit plus avec une version plus ancienne. Dans un cluster, Ruche les
+  refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
 
 ### Limites
 

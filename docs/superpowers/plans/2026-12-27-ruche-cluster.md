@@ -232,8 +232,8 @@ R1520 à R1525. Essai avec des services qui tournent pendant les pannes : tâche
 
 **Interfaces, produit :** appel `Remise { namespaces, versions } -> Lot { valeurs, volumes, certificats }` (`Zeroize`, `Debug` masqué) ; `trait Coffre { fn valeur(&self, ns, nom) -> …; async fn cle_volume(&self, ns) -> …; }`, tenu par `Keyring` s'il est déverrouillé, sinon par le dernier `Lot`.
 
-- [ ] **Étape 1 : tests qui échouent** — `witness_gets_only_its_secrets` (demande d'un autre secret refusée et auditée) ; `nothing_readable_on_witness_disk` (`grep` des valeurs et des clés dans tout son dossier) ; `restarted_witness_starts_without_shares` ; `restarted_witness_waits_when_no_unlocked_machine` (raison dans `status`) ; `locked_second_runs_its_services` ; `changed_secret_reaches_the_witness` ; `unlock_works_alone_in_backup_mode` ; `rekey_locks_the_other_trusted_machine` (`R1522`, demande les nouvelles parts, puis efface ses traces de l'ancienne clé) ; `witness_never_asks_shares` ; 3M : PostgreSQL sur `vps`, coupé puis tué : relancé, données intactes.
-- [ ] **Étapes 2 à 4 :** l'autorisation se lit dans l'état : un secret est remis si un service placé sur le demandeur le référence. Un maître élu mais verrouillé l'affiche dans `status`. Tests verts. Commit `hand out secrets in memory only`.
+- [x] **Étape 1 : tests qui échouent** — `witness_gets_only_its_secrets` (demande d'un autre secret refusée et auditée) ; `nothing_readable_on_witness_disk` (`grep` des valeurs et des clés dans tout son dossier) ; `restarted_witness_starts_without_shares` ; `restarted_witness_waits_when_no_unlocked_machine` (raison dans `status`) ; `locked_second_runs_its_services` ; `changed_secret_reaches_the_witness` ; `unlock_works_alone_in_backup_mode` ; `rekey_locks_the_other_trusted_machine` (`R1522`, demande les nouvelles parts, puis efface ses traces de l'ancienne clé) ; `witness_never_asks_shares` ; 3M : PostgreSQL sur `vps`, coupé puis tué : relancé, données intactes.
+- [x] **Étapes 2 à 4 :** l'autorisation se lit dans l'état : un secret est remis si un service placé sur le demandeur le référence. Un maître élu mais verrouillé l'affiche dans `status`. Tests verts. Commit `hand out secrets in memory only`.
 
 ### Tâche 14 : certificats
 
@@ -241,8 +241,8 @@ R1520 à R1525. Essai avec des services qui tournent pendant les pannes : tâche
 
 **Interfaces, produit :** appel `Depot { hote, chaine, cle }`, accepté seulement si une porte placée sur le demandeur porte cet hôte.
 
-- [ ] **Étape 1 : tests qui échouent** — `each_machine_asks_only_for_its_hosts` ; `witness_certificate_survives_its_restart` ; `deposit_for_foreign_host_refused` ; `certificate_kept_in_memory_until_someone_is_unlocked` ; `acme_account_not_sent_to_witness` (compte propre à chaque machine).
-- [ ] **Étapes 2 à 4 :** Tests verts. Commit `obtain certificates where the door is`.
+- [x] **Étape 1 : tests qui échouent** — `each_machine_asks_only_for_its_hosts` ; `witness_certificate_survives_its_restart` ; `deposit_for_foreign_host_refused` ; `certificate_kept_in_memory_until_someone_is_unlocked` ; `acme_account_not_sent_to_witness` (compte propre à chaque machine).
+- [x] **Étapes 2 à 4 :** Tests verts. Commit `obtain certificates where the door is`.
 
 ### Tâche 14 bis : entrer par n'importe quelle machine
 
@@ -252,9 +252,9 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.1).
 
 **Interfaces, produit :** `RouteTable.ailleurs: BTreeMap<String, u64>` (nom d'hôte → machine) ; `trait Relais { fn ouvrir(&self, machine: u64, tete: Tete) -> BoxFuture<io::Result<Flux>>; }`, `Tete { visiteur: SocketAddr, port: u16 }` ; `serve_https` prend aussi les connexions qui arrivent par le lien, avec leur adresse de visiteur.
 
-- [ ] **Étape 1 : tests qui échouent**, chacun entrant par une autre machine que celle du service — `websocket_crosses`, `large_upload_crosses`, `tls12_crosses` ; `visitor_address_crosses` et `visitor_address_cannot_be_forged` ; `rate_limit_counts_the_visitor_not_the_relay` ; `relay_holds_no_certificate` ; `certificate_is_obtained_through_the_relay` (Pebble) ; `relayed_once_only` ; `dead_machine_closes_quickly_and_spares_other_sites` ; `redirect_is_answered_at_the_entrance` ; `restricted_sources_refused_through_witness` ; `container_reaches_a_site_of_another_machine` et le même sans `envol` : refusé ; `one_host_on_two_machines_is_refused` (`R1524`) ; 3M : **chaque site demandé par chacune des trois entrées**, avant et pendant une coupure de la box.
-- [ ] **Étapes 2 et 3 :** lire le nom avec `LazyConfigAcceptor` en gardant les octets lus, pour les rejouer au relais. Aucun déchiffrement à l'entrée.
-- [ ] **Étape 4 :** Tests verts. Guide : enregistrement CAA. Commit `route a request from any machine`.
+- [x] **Étape 1 : tests qui échouent**, chacun entrant par une autre machine que celle du service — `websocket_crosses`, `large_upload_crosses`, `tls12_crosses` ; `visitor_address_crosses` et `visitor_address_cannot_be_forged` ; `rate_limit_counts_the_visitor_not_the_relay` ; `relay_holds_no_certificate` ; `certificate_is_obtained_through_the_relay` (Pebble) ; `relayed_once_only` ; `dead_machine_closes_quickly_and_spares_other_sites` ; `redirect_is_answered_at_the_entrance` ; `restricted_sources_refused_through_witness` ; `container_reaches_a_site_of_another_machine` et le même sans `envol` : refusé ; `one_host_on_two_machines_is_refused` (`R1524`) ; 3M : **chaque site demandé par chacune des trois entrées**, avant et pendant une coupure de la box.
+- [x] **Étapes 2 et 3 :** lire le nom avec `LazyConfigAcceptor` en gardant les octets lus, pour les rejouer au relais. Aucun déchiffrement à l'entrée.
+- [x] **Étape 4 :** Tests verts. Guide : enregistrement CAA. Commit `route a request from any machine`.
 
 ### Tâche 14 ter : machines d'entrée
 
@@ -264,9 +264,9 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.2).
 
 **Interfaces, produit :** `Machine.entree: Option<Entree { repartiteurs: Vec<IpAddr> }>` ; `PUT /v1/noeuds/<nom>/entree` ; CLI `ruche node entree <nom> oui|non [--repartiteur ip]…` ; `ruche node` montre la colonne `ENTRÉE` et la ligne CAA de chaque nom.
 
-- [ ] **Étape 1 : tests qui échouent** — `hidden_machine_ignores_internet_visitors` et `hidden_machine_serves_private_addresses` ; `proxy_header_read_from_declared_balancer_only` ; `forged_proxy_header_is_refused` ; `truncated_proxy_header_does_not_block` ; `two_entrances_reach_the_same_hidden_service` ; `certificate_is_obtained_through_either_entrance` (Pebble) ; `missing_caa_is_reported` ; `single_machine_is_an_entrance` (rien ne change pour une machine seule).
-- [ ] **Étapes 2 et 3 :** protocole PROXY v2 lu avant la poignée de main TLS, 1 s et 536 octets au plus. Une mise à jour d'un cluster existant garde toutes ses machines en entrée jusqu'au premier `node entree`.
-- [ ] **Étape 4 :** guide : exposer une machine, répartiteur en TCP, CAA. Tests verts. Commit `choose which machines face the internet`.
+- [x] **Étape 1 : tests qui échouent** — `hidden_machine_ignores_internet_visitors` et `hidden_machine_serves_private_addresses` ; `proxy_header_read_from_declared_balancer_only` ; `forged_proxy_header_is_refused` ; `truncated_proxy_header_does_not_block` ; `two_entrances_reach_the_same_hidden_service` ; `certificate_is_obtained_through_either_entrance` (Pebble) ; `missing_caa_is_reported` ; `single_machine_is_an_entrance` (rien ne change pour une machine seule).
+- [x] **Étapes 2 et 3 :** protocole PROXY v2 lu avant la poignée de main TLS, 1 s et 536 octets au plus. Une mise à jour d'un cluster existant garde toutes ses machines en entrée jusqu'au premier `node entree`.
+- [x] **Étape 4 :** guide : exposer une machine, répartiteur en TCP, CAA. Tests verts. Commit `choose which machines face the internet`.
 
 ### Tâche 15 : piloter à distance
 
@@ -274,12 +274,24 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.2).
 
 **Interfaces, produit :** appels `Etats`, `Relancer`, flux `Journal { service, suivre, lignes }` ; `status` gagne la colonne `MACHINE` seulement en cluster.
 
-- [ ] **Étape 1 : tests qui échouent** — `status_shows_all_machines` ; `absent_machine_shows_last_known_state_with_age` ; `logs_follow_crosses_the_link` ; `restart_stop_start_reach_the_right_machine` ; `witness_status_is_local_only` ; `witness_cannot_order_others` (appel `Relancer` venant du témoin refusé et audité) ; `debug_and_load_on_another_machine_say_where_to_run` (`R1523`) ; `status_unchanged_when_alone`.
-- [ ] **Étapes 2 à 4 :** Tests verts, `ruche completion` propose les machines. Guide, partie « placer ». Commit `operate services on any machine`. **Pull request de l'étape 3.**
+- [x] **Étape 1 : tests qui échouent** — `status_shows_all_machines` ; `absent_machine_shows_last_known_state_with_age` ; `logs_follow_crosses_the_link` ; `restart_stop_start_reach_the_right_machine` ; `witness_status_is_local_only` ; `witness_cannot_order_others` (appel `Relancer` venant du témoin refusé et audité) ; `debug_and_load_on_another_machine_say_where_to_run` (`R1523`) ; `status_unchanged_when_alone`.
+- [x] **Étapes 2 à 4 :** Tests verts, `ruche completion` propose les machines. Guide, partie « placer ». Commit `operate services on any machine`. **Pull request de l'étape 3.**
 
 ---
 
 # Étape 4 : rattacher
+
+**Écarts de l'étape 3, à la livraison.**
+
+- `node entree <nom> non` cache cette machine seule ; une machine ajoutée ensuite est cachée. Un
+  répartiteur déclaré **doit** envoyer l'en-tête PROXY version 2.
+- Codes : R1526 à R1531, W0245 et W0246, au lieu de ceux du plan, déjà pris.
+- `ruche audit verify --node` : le journal est envoyé en entier, et vérifié par la machine qui demande.
+- Le plan de mise à jour exécuté par le maître est fait avec `ruche update` (autre conception).
+- Relecture finale : huit défauts corrigés. Relire l'état pendant qu'on le lit pouvait figer Ruche ;
+  tout essai qui le fait échoue maintenant. Un témoin a un nombre borné de dépôts, de traces d'audit
+  et de visiteurs annoncés.
+- Placement automatique et copies d'un service : demandés depuis par romeo, conception à part.
 
 ### Tâche 16 : inventaire et conflits
 

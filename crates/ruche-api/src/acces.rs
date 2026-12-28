@@ -403,7 +403,7 @@ fn controle(
         (&Method::GET, ["status"]) | (&Method::POST, ["unlock"] | ["noeuds", _, "passage"])
     );
     // Un témoin n'a jamais la clé maître : rien n'attend un `unlock`.
-    if ctx.sealer.is_locked() && !toujours && !ctx.state.est_temoin() {
+    if ctx.sealer.is_locked() && !toujours && !ctx.sealer.temoin() {
         return Err(coded(
             StatusCode::SERVICE_UNAVAILABLE,
             "R1801",
@@ -486,7 +486,7 @@ fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response
         v["defi"] = json!(defi);
         v["grave"] = json!(max == GRAVE);
     }
-    if ctx.state.est_temoin() {
+    if ctx.sealer.temoin() {
         v["temoin"] = json!(true);
         v["aide"] = json!(PASSER);
     }
@@ -567,7 +567,7 @@ pub(crate) async fn ouvrir(
     if body["attestation"].is_object() {
         return croire(ctx, id, person, &d.cle, &t, &body["attestation"]).await;
     }
-    if ctx.state.est_temoin() {
+    if ctx.sealer.temoin() {
         note(ctx, id, "acces", &t, Outcome::Refus).await;
         return coded(
             StatusCode::FORBIDDEN,

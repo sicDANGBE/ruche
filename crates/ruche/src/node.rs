@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ruche_config::{Kind, Object, ServiceSpec};
+use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath, human};
 use ruche_dns::{DnsServer, Zone};
 use ruche_journal::Level;
@@ -17,6 +17,7 @@ use ruche_reprise::Reserve;
 use ruche_state::{Local, StateNode, VolumeKey};
 use tokio::sync::watch;
 
+use crate::cluster::Cluster;
 use crate::daemon::ServerOptions;
 use crate::debug::NodeDebugger;
 use crate::driver::{Paths, RuntimeDriver};
@@ -166,7 +167,7 @@ fn reserve_ports() {
 }
 
 /// Premier serveur DNS de l'hôte (relais des domaines permis par une `envol`).
-fn upstream_dns() -> SocketAddr {
+pub(crate) fn upstream_dns() -> SocketAddr {
     std::fs::read_to_string("/etc/resolv.conf")
         .ok()
         .and_then(|s| {
@@ -318,7 +319,10 @@ async fn watch_volumes(operator: Arc<NodeOperator>, state: Arc<StateNode>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let (o, specs) = (operator.clone(), services(&state));
+        let Some(specs) = services(&state) else {
+            continue;
+        };
+        let o = operator.clone();
         let new = tokio::task::spawn_blocking(move || o.check_volumes(&specs)).await;
         for w in new.unwrap_or_default() {
             ruche_journal::warn!("{w}");
@@ -356,19 +360,11 @@ async fn clean_images(driver: RuntimeDriver) {
     }
 }
 
-fn services(state: &StateNode) -> Vec<ServiceSpec> {
-    if !state.sert() {
-        return Vec::new();
-    }
-    state
-        .read()
-        .list(Kind::Service, None)
-        .into_iter()
-        .filter_map(|v| match &v.value {
-            Object::Service(s) => Some(s.clone()),
-            _ => None,
-        })
-        .collect()
+/// Services de cette machine ; `None` : son état ne le dit pas encore, et ceux
+/// qui tournent continuent.
+fn services(state: &StateNode) -> Option<Vec<ServiceSpec>> {
+    let etat = state.read();
+    state.placement(&etat).services(&etat)
 }
 
 /// Ceux que quelqu'un a arrêtés.
@@ -380,6 +376,99 @@ fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath,
         .collect()
 }
 
+/// Dans les essais, sans conteneurs : où répond chaque service, sous la forme
+/// `namespace/service=adresse`, séparés par des virgules. Le port est celui de
+/// la porte.
+pub const AMONTS: &str = "RUCHE_TEST_AMONTS";
+
+/// Dans les essais, sans conteneurs : le journal d'un service est le fichier
+/// `<données>/essai/<service>.log`, et une relance s'y écrit.
+#[derive(Debug)]
+pub struct OperateurEssai(pub std::path::PathBuf);
+
+impl OperateurEssai {
+    fn fichier(&self, service: &Name) -> std::path::PathBuf {
+        self.0.join("essai").join(format!("{service}.log"))
+    }
+}
+
+impl ruche_api::Operator for OperateurEssai {
+    fn services(&self) -> Option<BTreeMap<String, ruche_api::ServiceView>> {
+        None
+    }
+    fn logs(&self, _: &NamespacePath, service: &Name) -> Vec<ruche_api::LogFile> {
+        let path = self.fichier(service);
+        let l = ruche_api::LogFile {
+            instance: format!("{service}-essai"),
+            path,
+        };
+        l.path.exists().then_some(l).into_iter().collect()
+    }
+    fn previous_log(&self, _: &NamespacePath, _: &Name) -> Option<ruche_api::LogFile> {
+        None
+    }
+    fn restart(&self, _: &NamespacePath, service: &Name) {
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.fichier(service));
+        if let Ok(mut f) = f {
+            let _ = std::io::Write::write_all(&mut f, b"relance\n");
+        }
+    }
+}
+
+/// L'entrée et les certificats, vers des services lancés à la main.
+pub fn entree_seule(
+    o: &crate::edge::EdgeOptions,
+    amonts: &str,
+    state: &Arc<StateNode>,
+    keyring: &Arc<Keyring>,
+    cluster: &Cluster,
+    reserve: Arc<Reserve>,
+) -> Result<impl Future<Output = ()> + Send + use<>, String> {
+    let edge = Arc::new(Edge::start(
+        o,
+        state.clone(),
+        keyring.clone(),
+        cluster,
+        ruche_proxy::aucune_machine(),
+        reserve,
+    )?);
+    let ici: BTreeMap<String, Vec<String>> = amonts
+        .split(',')
+        .filter_map(|a| a.split_once('='))
+        .map(|(nom, a)| (nom.to_owned(), vec![a.to_owned()]))
+        .collect();
+    let state = state.clone();
+    Ok(async move {
+        let mut ports = ruche_net::PortRange::default();
+        let live = crate::routes::Live {
+            endpoints: &ici,
+            addr: &|a| a.parse().ok(),
+            subnets: &[],
+            twins: &[],
+        };
+        loop {
+            let table = {
+                let etat = state.read();
+                let place = state.placement(&etat);
+                Arc::new(crate::routes::table(&etat, &place, &live, &mut ports).0)
+            };
+            edge.table.send_replace(table);
+            edge.ouvrir();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+}
+
+/// Par où l'administration à distance arrive.
+pub struct Administration {
+    /// Port réservé, ouvert dans le pare-feu.
+    pub port: watch::Receiver<Option<u16>>,
+    /// Entrée par le 443, de l'extérieur.
+    pub dehors: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
+}
+
 /// Démarre les sous-systèmes du nœud.
 pub async fn start(
     o: &ServerOptions,
@@ -387,9 +476,10 @@ pub async fn start(
     local: Arc<Local>,
     keyring: Arc<Keyring>,
     images: NodeImages,
-    noeuds: ruche_proxy::Entrees,
-    ports: [watch::Receiver<Option<u16>>; 2],
+    cluster: &Cluster,
+    admin: Administration,
 ) -> Result<Node, String> {
+    let ports = [cluster.port(), admin.port];
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
         o.cgroup.clone(),
@@ -427,7 +517,8 @@ pub async fn start(
         &o.edge,
         state.clone(),
         keyring_for_edge,
-        noeuds,
+        cluster,
+        admin.dehors,
         reserve.clone(),
     )?;
     let entree = edge.entree();
@@ -459,7 +550,9 @@ pub async fn start(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         for tour in 0u64.. {
             interval.tick().await;
-            let specs = services(&state);
+            let Some(specs) = services(&state) else {
+                continue;
+            };
             for (ns, name) in shared.take_restarts() {
                 rec.restart(&ns, &name);
             }

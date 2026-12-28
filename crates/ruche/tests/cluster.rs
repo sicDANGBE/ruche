@@ -1,212 +1,19 @@
 //! `ruche node` et `ruche join` entre vrais démons, sans conteneurs.
 
+#[path = "common/noeuds.rs"]
+mod noeuds;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use assert_cmd::cargo::CommandCargoExt;
+use noeuds::*;
 use ruche_lien::{Attente, ClePublique, Flux, Identite, Lien, Machine as Autre, Role};
 use ruche_state::{Options, Registre, StateNode};
 use serde_json::Value;
-
-fn bin() -> Command {
-    Command::cargo_bin("ruche").unwrap()
-}
-
-/// Celui de `ancien`, ou celui de ce dépôt.
-fn bin_de(ancien: Option<&Path>) -> Command {
-    ancien.map_or_else(bin, Command::new)
-}
-
-/// Hors des ports que le système prête aux connexions sortantes (32768 et
-/// plus) : un autre essai pourrait prendre celui-ci avant que Ruche n'y écoute.
-fn port_libre() -> u16 {
-    static SUIVANT: AtomicU32 = AtomicU32::new(0);
-    loop {
-        let n = std::process::id() * 64 + SUIVANT.fetch_add(1, SeqCst);
-        let p = 10_000 + (n % 19_000) as u16;
-        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
-            return p;
-        }
-    }
-}
-
-struct Machine {
-    child: Child,
-    data: PathBuf,
-    port: u16,
-    ancien: Option<PathBuf>,
-}
-
-impl Machine {
-    fn neuve(dossier: &Path, nom: &str) -> Machine {
-        Machine::neuve_de(dossier, nom, None)
-    }
-
-    fn neuve_de(dossier: &Path, nom: &str, ancien: Option<&Path>) -> Machine {
-        let data = dossier.join(nom);
-        let o = bin_de(ancien)
-            .args(["init", "--data"])
-            .arg(&data)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", err(&o));
-        std::fs::write(data.with_extension("parts"), &o.stdout).unwrap();
-        Machine::demarrer_de(data, port_libre(), ancien)
-    }
-
-    fn demarrer(data: PathBuf, port: u16) -> Machine {
-        Machine::demarrer_de(data, port, None)
-    }
-
-    fn demarrer_de(data: PathBuf, port: u16, ancien: Option<&Path>) -> Machine {
-        let _ = std::fs::remove_file(data.join("api.sock"));
-        let child = bin_de(ancien)
-            .arg("--socket")
-            .arg(data.join("api.sock"))
-            .args(["server", "--sans-conteneurs", "--https"])
-            .arg(format!("127.0.0.1:{port}"))
-            .arg("--data")
-            .arg(&data)
-            // Dix fois plus vite : élection 1,5 s, retour du maître 30 s.
-            .env("RUCHE_TEST_ELECTION", "1500")
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(data.with_extension("log")).unwrap())
-            .spawn()
-            .unwrap();
-        let ancien = ancien.map(Path::to_owned);
-        let m = Machine {
-            child,
-            data,
-            port,
-            ancien,
-        };
-        jusqua("démarrage", || m.ruche(&["status"]).status.success());
-        m
-    }
-
-    /// Coupe net, puis redémarre avec les mêmes données.
-    fn redemarrer(mut self) -> Machine {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        Machine::demarrer(self.data.clone(), self.port)
-    }
-
-    fn commande(&self) -> Command {
-        let mut c = bin_de(self.ancien.as_deref());
-        c.arg("--socket").arg(self.data.join("api.sock"));
-        c
-    }
-
-    fn ruche(&self, args: &[&str]) -> Output {
-        self.commande().args(args).output().unwrap()
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let o = self.ruche(args);
-        assert!(o.status.success(), "{args:?} : {}", err(&o));
-        String::from_utf8(o.stdout).unwrap()
-    }
-
-    fn carte(&self, adresses: &[&str]) -> String {
-        let mut args = vec!["node", "carte"];
-        args.extend(adresses.iter().flat_map(|a| ["--adresse", a]));
-        self.ok(&args).trim().to_owned()
-    }
-
-    fn cle(&self) -> ClePublique {
-        Identite::ouvrir(&self.data).unwrap().cle()
-    }
-
-    fn adresse(&self) -> String {
-        format!("127.0.0.1:{}", self.port)
-    }
-
-    fn noeuds(&self) -> Vec<Value> {
-        let o = self.ruche(&["node", "--json"]);
-        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-        v["noeuds"].as_array().unwrap().clone()
-    }
-
-    fn presentes(&self) -> usize {
-        let n = self.noeuds();
-        n.iter().filter(|n| n["presente"] == true).count()
-    }
-
-    fn appliquer(&self, toml: &str) {
-        let f = self.data.with_extension("toml");
-        std::fs::write(&f, toml).unwrap();
-        // Élection dix fois plus courte : une écriture n'a que 0,5 s pour
-        // aboutir, et une machine chargée la dépasse. Renvoyer le même objet
-        // ne change rien.
-        let debut = Instant::now();
-        loop {
-            let o = self.commande().args(["apply", "-f"]).arg(&f).output();
-            let o = o.unwrap();
-            let tard = debut.elapsed() > Duration::from_secs(15);
-            if o.status.success() {
-                return;
-            }
-            assert!(!tard && err(&o).contains("R1521"), "{}", err(&o));
-        }
-    }
-
-    /// Tout ce que la machine a écrit, journal compris.
-    fn ecrits(&self) -> Vec<u8> {
-        let mut out = std::fs::read(self.data.with_extension("log")).unwrap();
-        out.extend(std::fs::read(self.data.join("audit.log")).unwrap());
-        out
-    }
-}
-
-impl Drop for Machine {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if std::thread::panicking() {
-            let journal = std::fs::read_to_string(self.data.with_extension("log"));
-            eprintln!("{} :\n{}", self.data.display(), journal.unwrap_or_default());
-        }
-    }
-}
-
-fn err(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
-fn jusqua(quoi: &str, mut f: impl FnMut() -> bool) {
-    let debut = Instant::now();
-    while !f() {
-        assert!(debut.elapsed() < Duration::from_secs(20), "jamais : {quoi}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn contient(foin: &[u8], aiguille: &str) -> bool {
-    foin.windows(aiguille.len())
-        .any(|w| w == aiguille.as_bytes())
-}
-
-fn refuse(o: &Output, code: &str) {
-    assert!(!o.status.success());
-    assert!(err(o).contains(&format!("error[{code}]")), "{}", err(o));
-}
-
-/// Relie les machines à la première, qui les inscrit sous ces noms.
-fn relier(m: &[&Machine], noms: &[&str]) {
-    let carte = m[0].carte(&[]);
-    for (x, nom) in m[1..].iter().zip(noms) {
-        m[0].ok(&["node", "add", nom, &x.carte(&[])]);
-        x.ok(&["join", &carte]);
-    }
-    for x in m {
-        jusqua("cluster relié", || x.presentes() == m.len());
-    }
-}
 
 fn duo(d: &Path) -> (Machine, Machine) {
     (Machine::neuve(d, "a"), Machine::neuve(d, "b"))
@@ -869,9 +676,6 @@ async fn man_in_the_middle_is_refused() {
     assert_eq!(a.presentes(), 1);
 }
 
-const SERVICE: &str = "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\n[image]\nref = \"docker.io/x/y@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n";
-const MAISON: &str = "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"docker.io\"]\n[images]\nniveau = \"compat\"\n";
-
 fn espace(nom: &str) -> String {
     MAISON.replace("maison", nom)
 }
@@ -879,16 +683,6 @@ fn espace(nom: &str) -> String {
 fn connait(m: &Machine, nom: &str) -> bool {
     let o = m.ruche(&["get", "namespace", "--json"]);
     contient(&o.stdout, &format!("\"{nom}\""))
-}
-
-/// Maître vu par cette machine.
-fn maitre(m: &Machine) -> Option<String> {
-    let n = m.noeuds().into_iter().find(|n| n["maitre"] == true)?;
-    Some(n["nom"].as_str()?.to_owned())
-}
-
-fn votantes(m: &Machine) -> usize {
-    m.noeuds().iter().filter(|n| n["copie"] == "vote").count()
 }
 
 /// Trois machines qui votent toutes.
@@ -1117,6 +911,9 @@ fn passer(ancien: &Path, ordre: [usize; 3]) {
         a.appliquer(MAISON);
         relier(&[a, b, c], &["b", "c"]);
     }
+    let placer = d.path().join("placer.toml");
+    std::fs::write(&placer, service("web", Some("b"), "")).unwrap();
+    let envoyer = |m: &Machine| m.ruche(&["apply", "-f", placer.to_str().unwrap()]);
     for (fait, i) in ordre.into_iter().enumerate() {
         m[i] = m[i].take().map(mettre_a_jour);
         jusqua("reliées à nouveau", || {
@@ -1126,20 +923,28 @@ fn passer(ancien: &Path, ordre: [usize; 3]) {
         m[0].as_ref()
             .unwrap()
             .appliquer(&espace(&format!("e{fait}")));
+        // `node`, que l'ancienne perdrait en silence, attend la dernière.
+        if fait == 0 && ancien.to_string_lossy().ends_with("0.4.0") {
+            jusqua("refus de `node`", || {
+                let o = envoyer(m[i].as_ref().unwrap());
+                assert!(!o.status.success(), "accepté trop tôt");
+                err(&o).contains("R1523")
+            });
+        }
     }
     jusqua("trois voix", || toutes(&m, &|x| votantes(x) == 3));
     for nom in ["maison", "e0", "e1", "e2"] {
         jusqua("état complet", || toutes(&m, &|x| connait(x, nom)));
     }
+    // Chacune dit sa version un instant après son démarrage.
+    jusqua("`node` accepté", || {
+        envoyer(m[0].as_ref().unwrap()).status.success()
+    });
 }
 
 fn tuer(m: &mut Machine) {
     m.child.kill().unwrap();
     m.child.wait().unwrap();
-}
-
-fn etat(m: &Machine) -> Value {
-    serde_json::from_str(&m.ok(&["status", "--json"])).unwrap()
 }
 
 #[test]
@@ -1201,12 +1006,7 @@ fn a_lost_cluster_starts_again_from_one_machine() {
         let _ = c.stdin.take().unwrap().write_all(entree.as_bytes());
         c.wait_with_output().unwrap()
     };
-    let dites = std::fs::read_to_string(a.data.with_extension("parts")).unwrap();
-    let parts: Vec<&str> = dites
-        .split_whitespace()
-        .filter(|m| m.starts_with("RUCHE1-"))
-        .collect();
-    assert_eq!(parts.len(), 3, "{dites}");
+    let parts = parts(&a);
     let bonne = format!("b\n{}\n{}\n", parts[0], parts[2]);
     refuse(&sauver(&b, &bonne), "R1525");
     let (mut a, mut c) = (a, c);
@@ -1325,4 +1125,254 @@ fn a_stop_kept_in_backup_mode_yields_to_a_newer_order() {
         arrete(&a) && arrete(&b),
         "l'ancien ordre est repassé devant"
     );
+}
+
+const VOLUME: &str = "[volumes.data]\npath = \"/data\"\n";
+
+#[test]
+fn services_are_placed_on_a_chosen_machine() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c) = trio(d.path());
+    let nom = mon_nom(&a);
+    jusqua("copies", || {
+        [&a, &b, &c]
+            .iter()
+            .all(|m| m.noeuds().iter().all(|n| n["copie"] != "attente"))
+    });
+    a.appliquer(MAISON);
+    a.appliquer(&service("web", None, ""));
+    a.appliquer(&service("base", Some("b"), VOLUME));
+    // Une machine reliée donne les ordres comme le maître.
+    jusqua("maison", || connait(&b, "maison"));
+    b.appliquer(&service("api", Some("c"), ""));
+    appliquer_refuse(&b, &service("x", Some("pcc"), ""), "R1526");
+    appliquer_refuse(&a, &service("base", Some("c"), VOLUME), "R1527");
+    for m in [&a, &b, &c] {
+        jusqua("placés", || {
+            est_sur(m, "web", &nom) && est_sur(m, "base", "b") && est_sur(m, "api", "c")
+        });
+    }
+    // Un autre maître ne déplace rien, mais reçoit les nouveaux services.
+    a.ok(&["node", "ordre", "b", &nom, "c"]);
+    jusqua("b maître", || maitre(&a).as_deref() == Some("b"));
+    b.appliquer(&service("neuf", None, ""));
+    b.appliquer(&service("web", None, ""));
+    jusqua("neuf", || est_sur(&a, "neuf", "b"));
+    assert!(est_sur(&a, "web", &nom) && est_sur(&b, "web", &nom));
+    // Sans volume, il change de machine une fois l'autre prête.
+    b.appliquer(&service("web", Some("c"), ""));
+    for m in [&a, &b, &c] {
+        jusqua("web sur c", || est_sur(m, "web", "c"));
+    }
+    let t = a.ok(&["status"]);
+    assert!(t.contains("MACHINE") && !t.contains("ne répond pas"), "{t}");
+    // Un témoin ne voit pas ce que font les autres.
+    b.ok(&["node", "role", "c", "temoin"]);
+    jusqua("témoin", || c.ok(&["status"]).contains("n'a rien dit"));
+    // Absente : son dernier état, avec son âge.
+    drop(c);
+    jusqua("absente", || {
+        a.ok(&["status"])
+            .contains("c ne répond pas : c'est son état")
+    });
+}
+
+#[test]
+fn an_evicted_machine_leaves_its_services_waiting() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c) = trio_votant(d.path());
+    a.appliquer(MAISON);
+    a.appliquer(&service("web", Some("c"), ""));
+    a.appliquer(&service("base", Some("c"), VOLUME));
+    jusqua("copie", || est_sur(&b, "base", "c"));
+    drop(c);
+    let t = a.ok(&["node", "evict", "c"]);
+    assert!(t.contains("nulle part") && t.contains("maison/web"), "{t}");
+    assert!(t.contains("à l'arrêt"), "{t}");
+    let base = |m: &Machine| {
+        let v = etat(m);
+        let s = v["services"].as_array().unwrap().iter();
+        s.clone().find(|s| s["nom"] == "base").unwrap()["arrete"].clone()
+    };
+    assert_eq!(base(&a), "node evict");
+    // Le choix est à refaire, puis `ruche start` pour ceux qui ont des données.
+    a.appliquer(&service("web", Some("b"), ""));
+    a.appliquer(&service("base", Some("b"), VOLUME));
+    jusqua("sur b", || {
+        est_sur(&b, "web", "b") && est_sur(&b, "base", "b")
+    });
+    assert_eq!(base(&b), "node evict");
+}
+
+#[test]
+fn a_machine_alone_has_no_other_place() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Machine::neuve(d.path(), "a");
+    a.appliquer(MAISON);
+    appliquer_refuse(&a, &service("web", Some("a"), ""), "R1526");
+    a.appliquer(SERVICE);
+    assert_eq!(etat(&a)["services"][0]["machine"], Value::Null);
+}
+
+/// Un site par machine, chacun avec son secret : `web` sur a, `api` sur c, qui
+/// est témoin. Seule a est déverrouillée.
+fn avec_secrets(d: &Path) -> (Machine, Machine, Machine, Vec<String>) {
+    let (a, b, c) = trio_votant(d);
+    let parts = parts(&a);
+    assert!(deverrouiller(&a, &parts).status.success());
+    a.ok(&["node", "role", "c", "temoin"]);
+    a.appliquer(&domaine());
+    for (nom, node) in [("web", None), ("api", Some("c"))] {
+        a.appliquer(&secret(
+            &format!("jeton-{nom}"),
+            &format!("valeur-de-{nom}"),
+        ));
+        let env = format!("[env]\nJETON = {{ secret = \"jeton-{nom}\" }}\n");
+        let s = service(nom, node, &format!("{env}{VOLUME}"));
+        a.appliquer(&s.replace("[image]", "ports = [80]\n[image]"));
+        a.appliquer(&porte(nom));
+    }
+    (a, b, c, parts)
+}
+
+fn remises(m: &Machine) -> Vec<Value> {
+    let t = std::fs::read_to_string(m.data.join("audit.log")).unwrap();
+    let lignes = t.lines().filter_map(|l| serde_json::from_str(l).ok());
+    lignes
+        .filter(|v: &Value| v.to_string().contains("secret-remis"))
+        .collect()
+}
+
+#[test]
+fn a_witness_gets_its_secrets_without_shares() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c, parts) = avec_secrets(d.path());
+    jusqua("copie", || est_sur(&c, "api", "c"));
+    jusqua("remise", || attend(&c) == 0);
+    let vues = remises(&a);
+    assert_eq!(vues.len(), 1, "{vues:?}");
+    let dit = vues[0].to_string();
+    assert!(dit.contains("secret/maison/jeton-api") && dit.contains("volumes/maison"));
+    assert!(
+        !dit.contains("jeton-web") && !dit.contains("valeur-de"),
+        "{dit}"
+    );
+    // On ne lui demande jamais de parts.
+    let v = etat(&c);
+    assert_eq!(v["verrouille"], false, "{v}");
+    assert!(!deverrouiller(&c, &parts).status.success());
+
+    // Relancé, il les reçoit encore, sans personne.
+    let c = c.redemarrer();
+    jusqua("remise après redémarrage", || attend(&c) == 0);
+    // Un secret changé lui arrive.
+    a.appliquer(&secret("jeton-api", "valeur-neuve-de-api"));
+    jusqua("nouvelle valeur", || remises(&a).len() == 3);
+    jusqua("remise", || attend(&c) == 0);
+
+    // Plus aucune machine déverrouillée : il attend, et le dit.
+    let (a, c) = (a.redemarrer(), c.redemarrer());
+    jusqua("reliées", || c.presentes() == 3);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(attend(&c), 2);
+    assert!(c.ok(&["status"]).contains("attendus d'une autre machine"));
+    // La seconde suffit, avec les mêmes parts ; la première reçoit alors aussi
+    // les siens, sans être déverrouillée.
+    assert!(deverrouiller(&b, &parts).status.success());
+    jusqua("servis par b", || attend(&c) == 0 && attend(&a) == 0);
+    assert_eq!(etat(&a)["verrouille"], true);
+
+    for m in [&a, &b, &c] {
+        for valeur in ["valeur-de-web", "valeur-de-api", "valeur-neuve-de-api"] {
+            assert!(!sur_disque(m, valeur), "{valeur} dans {}", m.data.display());
+        }
+    }
+    assert!(sur_disque(&c, "plateforme"), "témoin de la recherche");
+    // Exclu, on sait quoi changer.
+    let dit = a.ok(&["node", "evict", "c"]);
+    assert!(dit.contains("secret/maison/jeton-api"), "{dit}");
+    assert!(!dit.contains("jeton-web"), "{dit}");
+}
+
+#[test]
+fn a_machine_turned_witness_forgets_the_master_key() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, _c) = trio_votant(d.path());
+    let parts = parts(&a);
+    assert!(deverrouiller(&b, &parts).status.success());
+    assert_eq!(etat(&b)["verrouille"], false);
+    a.ok(&["node", "role", "b", "temoin"]);
+    let dit = || std::fs::read_to_string(b.data.with_extension("log")).unwrap();
+    jusqua("oubliée", || dit().contains("clé maître oubliée"));
+    a.ok(&["node", "role", "b", "confiance"]);
+    jusqua("verrouillée", || etat(&b)["verrouille"] == true);
+    assert!(deverrouiller(&b, &parts).status.success());
+}
+
+/// Un témoin piraté, avec sa vraie clé.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stolen_witness_gets_nothing_more() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c, _) = tokio::task::block_in_place(|| {
+        let t = avec_secrets(d.path());
+        jusqua("remise", || attend(&t.2) == 0);
+        t
+    });
+    let (l, r, _tx) = pirater(c, Arc::new(Muet)).await;
+    let ida = r.fondateur;
+    let mut p = l.presences();
+    let reliee = p.wait_for(|p| p.get(&ida).is_some_and(|p| p.reliee));
+    let ok = tokio::time::timeout(Duration::from_secs(20), reliee).await;
+    ok.expect("pirate relié").unwrap();
+    let demander = |genre: u8, corps: Vec<u8>| {
+        let l = l.clone();
+        async move { l.appeler(ida, genre, corps, Duration::from_secs(5)).await }
+    };
+    // Quoi qu'il demande, il n'a que les siens.
+    let lot = demander(6, b"secret/maison/jeton-web".to_vec())
+        .await
+        .unwrap();
+    let lot: Value = serde_json::from_slice(&lot).unwrap();
+    let noms: Vec<&String> = lot["valeurs"].as_object().unwrap().keys().collect();
+    assert_eq!(noms, ["secret/maison/jeton-api"]);
+    // Ce que font les autres, le certificat d'un autre site, leur compte.
+    assert!(demander(5, vec![]).await.is_err());
+    let depot = |label: &str| {
+        let d = serde_json::json!({ "label": label, "clair": [1, 2, 3] });
+        demander(7, serde_json::to_vec(&d).unwrap())
+    };
+    for a_autrui in [
+        "acme/cert/web.example.org",
+        "acme/cert/inconnu.example.org",
+        "acme/compte",
+        "nskey/plateforme",
+    ] {
+        assert!(depot(a_autrui).await.is_err(), "{a_autrui}");
+    }
+    // Le sien, il peut le confier, et le retrouve.
+    depot("acme/cert/api.example.org").await.unwrap();
+    depot("acme/compte/c").await.unwrap();
+    let lot = demander(6, vec![]).await.unwrap();
+    let lot: Value = serde_json::from_slice(&lot).unwrap();
+    assert_eq!(lot["valeurs"].as_object().unwrap().len(), 3);
+    // Et il ne remplit ni l'audit ni l'état des autres : redites, ou neuves.
+    let traces = || std::fs::read_to_string(a.data.join("audit.log")).unwrap();
+    let avant = traces().lines().count();
+    for _ in 0..20 {
+        depot("acme/compte/c").await.unwrap();
+    }
+    assert_eq!(traces().lines().count(), avant, "déjà rangé");
+    let mut refus = 0;
+    for i in 0..80u8 {
+        demander(6, vec![i]).await.unwrap();
+        let d = serde_json::json!({ "label": "acme/compte/c", "clair": [i] });
+        let r = demander(7, serde_json::to_vec(&d).unwrap()).await;
+        refus += usize::from(r.is_err());
+    }
+    let neuves = traces().lines().count() - avant;
+    assert!(
+        refus > 20 && neuves <= 110,
+        "{refus} refus, {neuves} lignes"
+    );
+    drop(b);
 }

@@ -33,6 +33,8 @@ import pexpect
 
 BIN = "/usr/local/bin/ruche"
 IMG = "/var/lib/ruche.img"
+BASH = "/etc/bash_completion.d/ruche"
+ZSH = "/usr/local/share/zsh/site-functions/_ruche"
 CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
 PORT, REGISTRE = 8099, 8098
 # La version que `ruche update` trouve, et ses fichiers.
@@ -383,11 +385,31 @@ def repond():
     return subprocess.run(["ruche", "status"], capture_output=True, check=False).returncode == 0
 
 
+def essais():
+    """Les essais réels passent sur une machine saine, et ne laissent rien."""
+    def codes(cmd):
+        debut = time.time()
+        r = subprocess.run(["ruche", "test", *cmd, "--json"], capture_output=True, text=True, check=False)
+        print(f"-- ruche test {' '.join(cmd)} : {time.time() - debut:.1f} s\n{r.stdout}{r.stderr}")
+        return {c["code"] for c in json.loads(r.stdout)["constats"]}
+
+    # Un disque de machine virtuelle partagée peut être lent.
+    assert codes(["disque"]) <= {"W1623"}
+    # essai.test n'a pas d'adresse, et Let's Encrypt est détourné ci-dessous.
+    assert codes(["reseau"]) == {"R1626", "W1624"}
+    assert not [n for n in os.listdir("/sys/class/net") if n.startswith("rt-")]
+    assert os.listdir("/run/ruche-essai") == ["verrou"]
+    # Un tour des contrôles réguliers du démon.
+    tour = json.loads(sh("ruche __sante ronde-smart /var/lib/ruche"))
+    assert not [c for c, _ in tour["constats"] if c.startswith("R")], tour
+
+
 def diagnostic(parts):
     """Chaque panne est nommée, et une machine saine n'en a aucune."""
     avant = pid()
     print("-- saine")
     doctor()
+    essais()
     print("-- démon figé")
     fige = demon()
     sh(f"kill -STOP {fige}")
@@ -606,10 +628,17 @@ def main():
     assert "R0019" in sh("ruche install", 1) and not os.path.exists(IMG)
     sh(f"mv {IMG}.loin {IMG}; systemctl start var-lib-ruche.mount ruche")
 
+    print("== autocomplétion : `ruche install` remet à jour les scripts installés")
+    sh("ruche completion zsh --installer")
+    sh(f"echo ancien | tee {BASH} {ZSH}")
+    sh("ruche install")
+    assert sh(f"cat {BASH}") == sh("ruche completion bash")
+    assert sh(f"cat {ZSH}") == sh("ruche completion zsh")
+
     print("== retrait, données gardées")
     assert "--oui" in sh("ruche uninstall", 1)
     print(sh("ruche uninstall --oui"))
-    reste = sh("ls -d /sys/fs/cgroup/ruche /sys/class/net/r[bv]-* /etc/systemd/system/*ruche* /usr/local/bin/*ruche* 2>/dev/null; grep /var/lib/ruche /proc/mounts", None)
+    reste = sh(f"ls -d /sys/fs/cgroup/ruche /sys/class/net/r[bv]-* /etc/systemd/system/*ruche* /usr/local/bin/*ruche* {BASH} {ZSH} 2>/dev/null; grep /var/lib/ruche /proc/mounts", None)
     assert reste == "" and os.path.exists(IMG), reste
     if os.path.exists("/usr/sbin/nft"):
         assert "table inet ruche" not in sh("nft list tables")

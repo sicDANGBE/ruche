@@ -3,29 +3,35 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use ruche_config::{Kind, Listen, Object};
+use ruche_api::{CaaVu, Sealer};
+use ruche_config::{Kind, Object};
 use ruche_core::NamespacePath;
+use ruche_dns::caa::{Verdict, ligne, verifier};
 use ruche_proxy::acme::{AcmeConfig, CertStorage, CertStore, Outcome};
 use ruche_proxy::egress::{EGRESS_PORT, Egress};
-use ruche_proxy::{IngressConfig, RouteTable};
+use ruche_proxy::{IngressConfig, Porche, RouteTable};
 use ruche_reprise::Reserve;
-use ruche_state::{Command, StateNode, Store};
+use ruche_state::{Command, Placement, StateNode, Store};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tokio::sync::{mpsc, watch};
 
+use crate::cluster::Cluster;
 use crate::keyring::{Keyring, PlatformVault};
+use crate::remise::{self, PROXY};
 
 /// Attente des routes au démarrage, au plus.
-const ROUTES_WAIT: Duration = Duration::from_secs(10);
-/// Préfixe des blobs du proxy dans l'état (toujours scellés par le coffre).
-const BLOB_PREFIX: &str = "proxy/";
+pub(crate) const ROUTES_WAIT: Duration = Duration::from_secs(10);
 /// Rythme de la boucle ACME (aucune requête réseau tant que tout est frais).
 const ACME_TICK: Duration = Duration::from_secs(10);
+/// Temps laissé aux autres machines pour connaître une nouvelle porte.
+const CONNUE: Duration = Duration::from_secs(3);
+/// Entre deux lectures des enregistrements CAA d'un site.
+const CAA_RELU: Duration = Duration::from_secs(600);
 /// Premier délai après un échec ACME ; doublé à chaque échec, plafonné.
 const ACME_RETRY: Duration = Duration::from_secs(60);
 const ACME_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
@@ -50,12 +56,13 @@ pub struct EdgeOptions {
 #[derive(Debug)]
 struct StateCerts {
     state: Arc<StateNode>,
+    keyring: Arc<Keyring>,
     pending: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     tx: mpsc::UnboundedSender<(String, Vec<u8>)>,
 }
 
 impl StateCerts {
-    fn new(state: Arc<StateNode>) -> Arc<Self> {
+    fn new(state: Arc<StateNode>, keyring: Arc<Keyring>) -> Arc<Self> {
         let (tx, mut rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
         let pending: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
         let (st, p) = (state.clone(), pending.clone());
@@ -64,7 +71,7 @@ impl StateCerts {
             while let Some((key, value)) = rx.recv().await {
                 let r = st
                     .write(Command::PutBlob {
-                        key: format!("{BLOB_PREFIX}{key}"),
+                        key: format!("{PROXY}{key}"),
                         value: value.clone(),
                     })
                     .await;
@@ -79,7 +86,12 @@ impl StateCerts {
                 }
             }
         });
-        Arc::new(Self { state, pending, tx })
+        Arc::new(Self {
+            state,
+            keyring,
+            pending,
+            tx,
+        })
     }
 }
 
@@ -93,13 +105,26 @@ impl CertStorage for StateCerts {
         {
             return Some(v.clone());
         }
+        // Le coffre l'a en mémoire.
+        if self.keyring.confie(key) {
+            return Some(Vec::new());
+        }
         self.state
             .read()
-            .blob(&format!("{BLOB_PREFIX}{key}"))
+            .blob(&format!("{PROXY}{key}"))
             .map(<[u8]>::to_vec)
     }
 
+    fn account(&self) -> String {
+        let etat = self.state.read();
+        remise::compte(&self.state.placement(&etat))
+    }
+
     fn store(&self, key: &str, value: Vec<u8>) -> Result<(), String> {
+        // Gardé par le coffre, qui n'a pas pu le sceller.
+        if value.is_empty() {
+            return Ok(());
+        }
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -111,28 +136,32 @@ impl CertStorage for StateCerts {
 }
 
 /// Noms d'hôte des portes (certificats à obtenir) ; faux si tous les services
-/// derrière ce nom sont arrêtés.
-pub(crate) fn hosts(state: &Store) -> BTreeMap<String, bool> {
+/// derrière ce nom sont arrêtés, ou servis pour l'instant par la machine
+/// qu'ils quittent.
+pub(crate) fn hosts(state: &Store, place: &Placement) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
     for v in state.list(Kind::Porte, None) {
-        if let Object::Porte(p) = &v.value {
-            let (Listen::Https { host, .. } | Listen::Tls { host, .. }) = &p.listen;
-            let runs = state.stopped(&p.namespace, &p.target.service).is_none();
-            *out.entry(host.to_ascii_lowercase()).or_default() |= runs;
+        if let Object::Porte(p) = &v.value
+            && let Some(repond) = crate::routes::porte_ici(state, place, p)
+        {
+            let runs = repond && state.stopped(&p.namespace, &p.target.service).is_none();
+            *out.entry(p.listen.host().to_ascii_lowercase()).or_default() |= runs;
         }
     }
     out
 }
 
+/// Autorités d'un fichier PEM.
+pub(crate) fn racines(p: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let l = CertificateDer::pem_file_iter(p).and_then(Iterator::collect);
+    l.map_err(|e| format!("error[R0723]: {} : {e}", p.display()))
+}
+
 fn acme_config(o: &EdgeOptions) -> Result<AcmeConfig, String> {
-    let mut extra_roots = Vec::new();
-    if let Some(path) = &o.acme_roots {
-        for c in CertificateDer::pem_file_iter(path)
-            .map_err(|e| format!("error[R0723]: {} : {e}", path.display()))?
-        {
-            extra_roots.push(c.map_err(|e| format!("error[R0723]: {} : {e}", path.display()))?);
-        }
-    }
+    let extra_roots = match &o.acme_roots {
+        Some(p) => racines(p)?,
+        None => Vec::new(),
+    };
     Ok(AcmeConfig {
         directory_url: o.acme_directory.clone(),
         contact: o.acme_contact.iter().cloned().collect(),
@@ -158,7 +187,10 @@ impl Certificats {
             let d = t.duration_since(SystemTime::UNIX_EPOCH);
             d.map_or(0, |d| d.as_secs())
         };
-        let noms = hosts(&self.state.read());
+        let noms = {
+            let etat = self.state.read();
+            hosts(&etat, &self.state.placement(&etat))
+        };
         let refus = self.refus.lock().unwrap_or_else(|e| e.into_inner());
         let actifs = noms.into_iter().filter(|(_, marche)| *marche);
         actifs
@@ -181,21 +213,48 @@ async fn acme_loop(
     refus: Refus,
     cfg: AcmeConfig,
     state: Arc<StateNode>,
-    mut unlocked: watch::Receiver<bool>,
+    keyring: Arc<Keyring>,
 ) {
     let mut retry: BTreeMap<String, (Instant, Duration)> = BTreeMap::new();
+    let mut vus: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut unlocked = keyring.watch();
     loop {
-        if !*unlocked.borrow_and_update() {
-            if unlocked.changed().await.is_err() {
-                return;
+        unlocked.borrow_and_update();
+        let (verrouille, temoin) = (keyring.is_locked(), keyring.temoin());
+        if verrouille && !state.en_cluster() {
+            // Elle peut aussi entrer dans un cluster, sans être déverrouillée.
+            tokio::select! {
+                _ = tokio::time::sleep(ACME_TICK) => {}
+                r = unlocked.changed() => if r.is_err() { return },
             }
             continue;
         }
-        let hosts = match state.sert() {
-            true => hosts(&state.read()),
-            false => BTreeMap::new(),
+        // Sans la clé maître : ce que les autres machines ont remis.
+        let manque = keyring.manque();
+        let attendu = |label: String| manque.contains(&format!("{PROXY}{label}"));
+        let hosts = {
+            let etat = state.read();
+            hosts(&etat, &state.placement(&etat))
         };
+        let compte = attendu(certs.account_key());
+        vus.retain(|h, _| hosts.contains_key(h));
+        let mut rythme = ACME_TICK;
         for (host, runs) in hosts {
+            // Le visiteur de l'autorité peut entrer par une autre machine, qui
+            // doit déjà connaître la porte.
+            let vu = vus.entry(host.clone()).or_insert_with(Instant::now);
+            if state.en_cluster() && vu.elapsed() < CONNUE {
+                rythme = CONNUE;
+                continue;
+            }
+            if attendu(ruche_proxy::acme::cert_key(&host)) {
+                continue;
+            }
+            if verrouille && (!temoin || compte) {
+                // Elle ne peut rien demander à l'autorité : elle sert ce qu'elle a.
+                let _ = certs.load(&host);
+                continue;
+            }
             // Service arrêté : son certificat reste servi et renouvelé, mais un
             // premier attend la relance, où il est demandé tout de suite.
             if !runs && certs.not_after(&host).is_none() && matches!(certs.load(&host), Ok(false)) {
@@ -241,9 +300,78 @@ async fn acme_loop(
             }
         }
         tokio::select! {
-            _ = tokio::time::sleep(ACME_TICK) => {}
+            _ = tokio::time::sleep(rythme) => {}
             _ = unlocked.changed() => {}
         }
+    }
+}
+
+/// Nom sous lequel l'autorité de cet annuaire se lit dans un CAA.
+fn autorite(annuaire: &str) -> Option<&'static str> {
+    let hote = annuaire.strip_prefix("https://")?.split('/').next()?;
+    (hote.ends_with(".letsencrypt.org")).then_some("letsencrypt.org")
+}
+
+/// En cluster, la machine que le DNS désigne n'est pas forcément celle du site :
+/// piratée, elle pourrait se faire certifier à sa place. Un enregistrement CAA
+/// l'empêche ; ceux qui manquent s'affichent dans `ruche node`.
+async fn caa_loop(
+    certs: Arc<CertStore>,
+    annuaire: String,
+    state: Arc<StateNode>,
+    cluster: std::sync::Weak<Cluster>,
+) {
+    let Some(autorite) = autorite(&annuaire) else {
+        return;
+    };
+    let mut vus: BTreeMap<String, (Instant, String, Verdict)> = BTreeMap::new();
+    loop {
+        tokio::time::sleep(ACME_TICK).await;
+        let compte = certs.account_uri().filter(|_| state.en_cluster());
+        let noms: Vec<String> = {
+            let etat = state.read();
+            let tous = hosts(&etat, &state.placement(&etat)).into_keys();
+            tous.filter(|h| compte.is_some() && !h.starts_with("*."))
+                .collect()
+        };
+        vus.retain(|h, (_, c, _)| noms.contains(h) && compte.as_ref() == Some(c));
+        for h in noms {
+            let Some(compte) = &compte else { break };
+            if vus.get(&h).is_some_and(|v| v.0.elapsed() < CAA_RELU) {
+                continue;
+            }
+            match verifier(&h, autorite, compte, crate::node::upstream_dns()).await {
+                Ok(v) => {
+                    if v == Verdict::Bloque && vus.get(&h).is_none_or(|a| a.2 != v) {
+                        ruche_journal::warn!(
+                            "le DNS de {h} (CAA) interdit à Ruche d'obtenir son certificat : `ruche node`"
+                        );
+                    }
+                    vus.insert(h, (Instant::now(), compte.clone(), v));
+                }
+                Err(e) => {
+                    ruche_journal::detail!("CAA de {e}");
+                    // Pas d'avis nouveau : l'ancien tient.
+                    if let Some(v) = vus.get_mut(&h) {
+                        v.0 = Instant::now();
+                    }
+                }
+            }
+        }
+        let Some(c) = cluster.upgrade() else { return };
+        let faibles = vus.iter().filter(|(_, v)| v.2 != Verdict::Protege);
+        c.noter_caa(
+            faibles
+                .map(|(h, (_, compte, v))| {
+                    let vu = CaaVu {
+                        ligne: ligne(h, autorite, compte),
+                        remplace: *v != Verdict::Absent,
+                        bloque: *v == Verdict::Bloque,
+                    };
+                    (h.clone(), vu)
+                })
+                .collect(),
+        );
     }
 }
 
@@ -259,7 +387,7 @@ pub struct Edge {
     reserve: Arc<Reserve>,
     ouverte: watch::Sender<bool>,
     entree: Option<Entree>,
-    acme: tokio::task::JoinHandle<()>,
+    boucles: [tokio::task::JoinHandle<()>; 2],
 }
 
 /// De quoi arrêter l'entrée sans couper une réponse en cours.
@@ -280,7 +408,9 @@ impl Entree {
 
 impl Drop for Edge {
     fn drop(&mut self) {
-        self.acme.abort();
+        for t in &self.boucles {
+            t.abort();
+        }
         for (_, t) in self.egress_listeners.values() {
             t.abort();
         }
@@ -293,11 +423,12 @@ impl Edge {
         o: &EdgeOptions,
         state: Arc<StateNode>,
         keyring: Arc<Keyring>,
-        noeuds: ruche_proxy::Entrees,
+        cluster: &Cluster,
+        admin: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
         reserve: Arc<Reserve>,
     ) -> Result<Self, String> {
         let cfg = acme_config(o)?;
-        let storage = StateCerts::new(state.clone());
+        let storage = StateCerts::new(state.clone(), keyring.clone());
         let certs = CertStore::new(storage, Arc::new(PlatformVault(keyring.clone())));
         let (table, rx) = watch::channel(Arc::new(RouteTable::default()));
         let (shutdown, srx) = watch::channel(false);
@@ -306,14 +437,21 @@ impl Edge {
             http: o.http,
             tls_bind: IpAddr::from([0, 0, 0, 0]),
         };
-        let (rx2, certs2, ports) = (rx.clone(), certs.clone(), reserve.clone());
+        let porche = Porche::new(rx, certs.clone(), Some(cluster.relais()), srx.clone())
+            .map_err(|e| format!("error[R0706]: entrée : {e}"))?;
+        let (entree, ports) = (porche.clone(), reserve.clone());
+        let noeuds = cluster.entree();
+        let entrees = ruche_proxy::Entrees { noeuds, admin };
         let (ouverte, mut ouvrir) = watch::channel(false);
+        let voisines = cluster.faible();
         let ingress_task = tokio::spawn(async move {
             // Accueillis avant que les routes soient connues, les visiteurs
             // recevraient une erreur : ils patientent dans le port.
             let _ = tokio::time::timeout(ROUTES_WAIT, ouvrir.wait_for(|o| *o)).await;
-            let servir = ruche_proxy::run_ingress(ingress, rx2, certs2, noeuds, srx, ports);
-            if let Err(e) = servir.await {
+            if let Some(c) = voisines.upgrade() {
+                c.accueillir(entree.clone());
+            }
+            if let Err(e) = ruche_proxy::ouvrir(ingress, entree, entrees, srx, ports).await {
                 ruche_journal::error!("error[R0706]: entrée {} indisponible : {e}", ingress.https);
             }
         });
@@ -323,11 +461,17 @@ impl Edge {
             state: state.clone(),
         };
         let refus = certificats.refus.clone();
-        let acme = tokio::spawn(acme_loop(certs, refus, cfg, state, keyring.watch()));
+        let caa = tokio::spawn(caa_loop(
+            certs.clone(),
+            cfg.directory_url.clone(),
+            state.clone(),
+            cluster.faible(),
+        ));
+        let acme = tokio::spawn(acme_loop(certs, refus, cfg, state, keyring));
         Ok(Self {
             table,
             certificats,
-            egress: Egress::new(rx),
+            egress: Egress::par(porche),
             egress_listeners: BTreeMap::new(),
             egress_failed: BTreeMap::new(),
             reserve,
@@ -336,7 +480,7 @@ impl Edge {
                 shutdown,
                 task: ingress_task,
             }),
-            acme,
+            boucles: [acme, caa],
         })
     }
 
@@ -404,6 +548,15 @@ mod tests {
         s.apply(Command::Put(Box::new(o.unwrap().object)));
     }
 
+    #[test]
+    fn only_lets_encrypt_is_known_in_caa_records() {
+        use ruche_proxy::acme::{LETS_ENCRYPT, LETS_ENCRYPT_STAGING};
+        assert_eq!(autorite(LETS_ENCRYPT), Some("letsencrypt.org"));
+        assert_eq!(autorite(LETS_ENCRYPT_STAGING), Some("letsencrypt.org"));
+        assert_eq!(autorite("https://127.0.0.1:9/dir"), None);
+        assert_eq!(autorite("https://x.test/.letsencrypt.org"), None);
+    }
+
     /// Un nom compte comme arrêté quand plus aucun service n'y répond.
     #[test]
     fn a_host_runs_while_one_of_its_services_does() {
@@ -421,7 +574,7 @@ mod tests {
             );
         }
         let ns = "a/x".parse().unwrap();
-        let shown = |s: &Store| hosts(s).into_iter().collect::<Vec<_>>();
+        let shown = |s: &Store| hosts(s, &Placement::Seule).into_iter().collect::<Vec<_>>();
         let (un, deux) = ("un.test".to_owned(), "deux.test".to_owned());
         s.apply(Command::stop(&ns, &"web".parse().unwrap(), "alice"));
         assert_eq!(shown(&s), [(deux.clone(), false), (un.clone(), true)]);

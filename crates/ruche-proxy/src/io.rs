@@ -2,7 +2,8 @@
 //! au type de transport attendu par Pingora.
 
 use std::fmt;
-use std::os::fd::{AsRawFd, RawFd};
+use std::net::SocketAddr;
+use std::os::fd::RawFd;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -21,21 +22,17 @@ pub(crate) struct Accepted<S> {
     socket: Arc<SocketDigest>,
 }
 
-impl Accepted<()> {
-    /// Descripteur de la socket TCP, relevé avant que TLS ne l'enveloppe.
-    pub(crate) fn fd_of(tcp: &impl AsRawFd) -> RawFd {
-        tcp.as_raw_fd()
-    }
-}
-
 impl<S> Accepted<S> {
     /// `fd` : descripteur de la socket TCP sous-jacente, toujours ouverte
-    /// tant que `inner` vit (le flux TLS la possède).
-    pub(crate) fn with_fd(inner: S, fd: RawFd) -> Self {
+    /// tant que `inner` vit (le flux TLS la possède). `visiteur` : son adresse,
+    /// qui n'est pas celle de la socket après un relais.
+    pub(crate) fn new(inner: S, fd: RawFd, visiteur: SocketAddr) -> Self {
+        let socket = SocketDigest::from_raw_fd(fd);
+        let _ = socket.peer_addr.set(Some(visiteur.into()));
         Accepted {
             inner,
             id: fd,
-            socket: Arc::new(SocketDigest::from_raw_fd(fd)),
+            socket: Arc::new(socket),
         }
     }
 }

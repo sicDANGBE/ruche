@@ -408,7 +408,7 @@ impl Port {
             if !admise(ip, ici, &verrou(&self.cartes)) {
                 continue;
             }
-            if let Some(place) = self.attentes.entrer(ip) {
+            if let Some(place) = self.attentes.entrer(ip, false) {
                 let _ = garder_en_vie(&tcp);
                 tokio::spawn(self.clone().recevoir(tcp, ip.to_string(), place));
             }
@@ -434,7 +434,7 @@ impl Port {
             let Ok(double) = rustix::io::fcntl_dupfd_cloexec(tcp, 0) else {
                 continue;
             };
-            if let Some(place) = self.attentes.entrer(ip) {
+            if let Some(place) = self.attentes.entrer(ip, false) {
                 let debut = Instant::now() + POIGNEE;
                 let de = format!("{ip} (443)");
                 tokio::spawn(self.clone().servir_a(flux, double, de, true, place, debut));
@@ -447,7 +447,7 @@ impl Guichet for Port {
     fn servir(self: Arc<Self>, par: String, flux: Flux) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             // Tous les passages comptent pour une seule adresse.
-            let Some(place) = self.attentes.entrer(Ipv6Addr::UNSPECIFIED.into()) else {
+            let Some(place) = self.attentes.entrer(Ipv6Addr::UNSPECIFIED.into(), false) else {
                 return;
             };
             // Une clé retirée se coupe par un descripteur : le lien n'en montre pas.

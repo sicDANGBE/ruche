@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::audit::unavailable;
 use crate::server::{ApiContext, Body, Who, coded, commit, stored, verb_check};
-use crate::services::{allowed, key};
+use crate::services::{ailleurs, allowed, key};
 use crate::session::{Live, OpenError, PROTOCOL};
 
 /// Rythme des contrôles : poste toujours là, droit toujours accordé.
@@ -59,6 +59,9 @@ pub(crate) async fn open(
             format!("cette route demande `Upgrade: {PROTOCOL}`"),
             Some("envoyez les données avec `ruche load`"),
         );
+    }
+    if let Some(r) = ailleurs(ctx, &key, "ruche load") {
+        return r;
     }
     let command = match stored(ctx, &key) {
         Some(Object::Service(s)) => s.load,

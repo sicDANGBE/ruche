@@ -4,9 +4,9 @@ Exemple de bout en bout : **dsm01**, à la maison, sera le maître ; **pc**, à 
 **ionos**, un serveur loué, le seul exposé sur Internet.
 
 > **Ce que fait cette version** : les machines tiennent toutes une copie des réglages, et une autre
-> prend la suite si le maître est perdu. Les services, eux, tournent encore tous sur la machine qui
-> a créé le cluster : si elle s'arrête, ils s'arrêtent. Choisir la machine d'un service arrive dans
-> la version suivante.
+> prend la suite si le maître est perdu. Vous choisissez la machine de chaque service, et un site
+> répond par n'importe laquelle. Un service reste sur **sa** machine : si elle s'arrête, il s'arrête.
+> Rien ne le déplace encore tout seul.
 
 ## Avant de commencer
 
@@ -39,14 +39,15 @@ De même pour pc, sans `--temoin`. Le lien se fait ensuite seul, en une minute a
 
 ```console
 dsm01$ ruche node
-NOM    RÔLE    ÉTAT             COPIE  VERSION
-dsm01  maître  présent (ici)    vote   0.4.0
-pc     second  présent (2 ms)   vote   0.4.0
-ionos  témoin  présent (24 ms)  vote   0.4.0
+NOM    RÔLE    ÉTAT             COPIE  ENTRÉE    VERSION
+dsm01  maître  présent (ici)    vote   Internet  0.4.0
+pc     second  présent (2 ms)   vote   Internet  0.4.0
+ionos  témoin  présent (24 ms)  vote   Internet  0.4.0
 ```
 
 `--temoin` est à mettre pour un serveur loué : il vote et garde une copie chiffrée des réglages,
-mais ne peut ni ouvrir les secrets ni donner d'ordres.
+mais ne peut ni ouvrir les secrets ni donner d'ordres. Il reçoit seulement ceux des services que
+vous placez sur lui, et les garde en mémoire.
 
 Sur pc, lancez `ruche unlock` avec **les parts de dsm01** : les réglages, secrets compris, sont
 maintenant les mêmes. Ceux que pc avait avant sont mis de côté et reviennent s'il quitte le cluster.
@@ -57,6 +58,66 @@ Une carte n'est **pas secrète** : la voler ne donne aucun accès, il faudrait l
 quitte jamais sa machine. Mais si quelqu'un la **remplaçait** par la sienne en chemin, c'est sa
 machine que vous inscririez. Copiez-la donc d'un terminal SSH à l'autre, et comparez les
 empreintes que les deux commandes affichent.
+
+## Choisir la machine d'un service
+
+```toml
+kind = "service"
+name = "blog"
+node = "ionos"
+```
+
+- Sans `node`, un service déjà déclaré reste où il est ; un nouveau va sur le maître choisi.
+- **Sans volume**, changer `node` le déplace : la nouvelle machine le démarre pendant que l'ancienne
+  répond encore, puis prend la suite.
+- **Avec un volume**, Ruche refuse (`R1527`) : ses données ne le suivraient pas. Copiez-les,
+  supprimez le service, déclarez-le sur l'autre machine, puis rechargez-les.
+- Les services qui partagent un nom d'hôte (`site.fr/` et `site.fr/api`) doivent être sur la même
+  machine (`R1528`).
+
+`ruche status` montre la machine de chaque service. `logs`, `restart`, `stop` et `start` marchent
+depuis n'importe quelle machine de confiance. `debug` et `load` se lancent sur celle du service ;
+sinon Ruche dit laquelle (`R1529`). Un témoin ne commande que ses propres services.
+
+## Choisir les machines exposées sur Internet
+
+Une requête peut arriver par n'importe quelle machine : elle est passée, **encore chiffrée**, à celle
+qui a le site. Le certificat et sa clé ne sont que sur la machine du site. Si celle-ci redémarre, les
+visiteurs l'attendent, dix secondes au plus.
+
+Ici, seul ionos doit recevoir Internet. Sur le maître :
+
+```sh
+sudo ruche node entree dsm01 non
+sudo ruche node entree pc non
+```
+
+Faites ensuite mener le DNS de **tous** vos sites à ionos. La box garde ses ports fermés. dsm01 et
+pc répondent encore aux appareils de la maison, et à eux seuls. Dès qu'une machine est cachée, une
+machine ajoutée plus tard l'est aussi, jusqu'à `ruche node entree <nom> oui`.
+
+Si ionos s'arrête, les sites ne répondent plus d'Internet. Pour l'éviter, exposez deux machines : deux
+adresses dans le DNS, ou un répartiteur de charge devant elles.
+
+### Avec un répartiteur de charge
+
+Réglez-le en **TCP**, ports 443 et 80, sans certificat, avec le **protocole PROXY version 2** : il ne
+déchiffre rien, et Ruche connaît la vraie adresse du visiteur. Puis, pour chaque machine derrière
+lui, donnez son adresse :
+
+```sh
+sudo ruche node entree ionos oui --repartiteur 10.0.0.5
+```
+
+Un répartiteur déclaré qui n'envoie pas cet en-tête est refusé. La même chose venant d'une autre
+adresse aussi : personne ne se fait passer pour un autre visiteur.
+
+### Protéger vos noms (CAA)
+
+Une machine d'entrée piratée ne lit pas le trafic, mais elle pourrait demander un certificat pour vos
+sites. Un enregistrement DNS l'en empêche : il ne permet qu'au compte de Ruche d'en obtenir.
+`ruche node` affiche la ligne exacte à ajouter pour chaque site qui ne l'a pas. Si le site change de
+machine vers un témoin, ou l'inverse, la ligne change : `ruche node` le dit.
 
 ## Relier depuis un dépôt git ou Ansible
 
@@ -72,6 +133,9 @@ ansible-playbook relier.yml
 Chaque machine prend le début de son nom d'inventaire (`pc.example.org` devient `pc`) ; pour un
 inventaire en adresses IP, ou pour choisir, ajoutez `ruche_nom: pc` sous elle.
 
+Pour cacher une machine d'Internet : `ruche_entree: false`. Pour un répartiteur devant elle :
+`ruche_entree: true` et `ruche_repartiteurs: ["10.0.0.5"]`.
+
 Les cartes sont lues par SSH, qui vérifie déjà chaque serveur.
 
 **Avec un fichier dans un dépôt**, `machines.toml` :
@@ -79,10 +143,13 @@ Les cartes sont lues par SSH, qui vérifie déjà chaque serveur.
 ```toml
 [machines.dsm01]
 carte = "ruche1.9sX…Qk"
+entree = false                    # cachée d'Internet
 
 [machines.ionos]
 carte = "ruche1.bT4…zA"
 temoin = true
+entree = true
+# repartiteurs = ["10.0.0.5"]     # s'il y en a un devant
 ```
 
 ```sh
@@ -131,12 +198,12 @@ sudo ruche node ordre dsm01 pc ionos     # sur le maître ; effet immédiat
 
 `apply`, `delete` et les autres commandes se lancent sur n'importe quelle machine de confiance :
 elles vont au maître toutes seules. Seules celles qui changent les machines (`node add`, `evict`,
-`ordre`, `role`, `port`) se lancent sur le maître.
+`ordre`, `role`, `entree`, `port`) se lancent sur le maître.
 
 | Panne | Effet |
 |---|---|
-| pc ou ionos s'arrête | rien ; les deux autres continuent |
-| dsm01 s'arrête | pc devient maître en moins d'une minute. Au retour de dsm01, il reprend son rôle après 5 minutes |
+| pc ou ionos s'arrête | ses services s'arrêtent ; les deux autres continuent |
+| dsm01 s'arrête | ses services s'arrêtent ; pc devient maître en moins d'une minute. Au retour de dsm01, il reprend son rôle après 5 minutes |
 | dsm01 et pc s'arrêtent | ionos, témoin, passe en sauvegarde |
 | une machine ne joint plus personne | elle passe **en sauvegarde** |
 
@@ -162,8 +229,9 @@ pc est alors le maître. Sur pc :
 sudo ruche node evict dsm01
 ```
 
-pc reprend les services, sauf ceux qui ont un volume : ils restent **à l'arrêt**, car leurs données
-sont sur dsm01. Rétablissez-les, puis `ruche start`. Si dsm01 a été réinstallée, inscrivez-la avec
+pc reprend les services de dsm01 qui n'ont pas de `node`, sauf ceux qui ont un volume : ils restent
+**à l'arrêt**, car leurs données sont sur dsm01. Rétablissez-les, puis `ruche start`. Ceux qui nomment
+dsm01 dans `node` attendent que vous choisissiez une autre machine. Si dsm01 a été réinstallée, inscrivez-la avec
 `ruche node add dsm01 <carte> --remplacer` : l'effet est le même. Ruche refuse les deux (`R1511`)
 tant que dsm01 répond. Ne le faites pas pour une simple coupure de réseau : dsm01 fait encore tourner
 ses services de son côté.
@@ -225,6 +293,15 @@ Ruche ne lance rien sur les autres machines : lancez
 La clé d'une machine est dans `/var/lib/ruche/noeud.cle`, lisible par root seul. Ne la copiez pas :
 deux machines avec la même clé se gênent, et Ruche le signale (`R1504`).
 
+### Vérifier l'audit d'une autre machine
+
+```sh
+ruche audit verify --node ionos
+```
+
+ionos envoie son journal, et la vérification se fait ici, avec l'empreinte que le cluster en garde.
+Une ligne changée ou une fin effacée se voit donc, même si ionos est piraté (`R1202`).
+
 ## Un port réservé, si besoin
 
 Les liens passent par le 443, avec les sites. Pour les en séparer :
@@ -249,6 +326,8 @@ machines inscrites **depuis** la sauvegarde sont à inscrire à nouveau, et cell
 | `n'a pas de copie de l'état : elle a déjà ses propres services` | cette version ne sait pas les réunir : supprimez-les, ou laissez-la reliée ainsi |
 | `sa copie ne suit plus` | version trop ancienne : mettez-la à jour |
 | `sa copie diffère … même refaite` | disque ou mémoire de cette machine |
+| un site répond `502` | sa machine est absente : `ruche node`, puis `ruche status` |
+| `attendus d'une autre machine` (dans `ruche status`) | aucune machine de confiance reliée n'est déverrouillée : `ruche unlock` sur l'une d'elles |
 | `absent` | la machine est éteinte, ou aucune des deux ne joint l'autre : port 443, adresses (`ruche node --json`) |
 | `refusé : une autre machine utilise déjà l'identité` | le disque a été copié : arrêtez l'une des deux |
 | `refusé : versions trop éloignées` | mettez Ruche à jour, une machine à la fois |

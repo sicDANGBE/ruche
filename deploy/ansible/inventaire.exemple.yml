@@ -37,4 +37,6 @@ ruche:
     # Facultatif : relier les serveurs en cluster (relier.yml, docs/guide-cluster.md).
     # Le nom du serveur maître ; sous un serveur loué : ruche_temoin: true ; sous
     # un serveur dont Ruche ne devine pas l'adresse : ruche_adresses: ["maison.example.org"].
+    # Pour cacher un serveur d'Internet : ruche_entree: false ; pour un répartiteur
+    # de charge devant lui : ruche_entree: true et ruche_repartiteurs: ["10.0.0.5"].
     # ruche_maitre: serveur1

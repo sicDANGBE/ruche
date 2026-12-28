@@ -17,6 +17,13 @@ pub const NIVEAU: u32 = 2;
 /// Plus bas niveau que cette version sait lire.
 pub const PLANCHER: u32 = 1;
 
+/// Un registre sans ce choix expose toutes les machines : une version qui ne le
+/// connaît pas ne doit pas le réécrire.
+const ENTREES: Nouveaute = Nouveaute {
+    champ: "node entree",
+    niveau: 2,
+};
+
 /// Blob du niveau en service.
 pub(crate) const BLOB: &str = "cluster/niveau";
 /// Ce que chaque machine a annoncé savoir lire.
@@ -93,20 +100,33 @@ pub struct TropTot {
 /// Commande à écrire avant `cmd` pour que l'état l'admette, s'il en faut une.
 /// `moi` sait lire ce qu'elle écrit.
 pub(crate) fn preparer(s: &Store, moi: u64, cmd: &Command) -> Result<Option<Command>, TropTot> {
-    match cmd {
-        Command::Put(o) => monter(s, moi, ruche_config::niveau::requis(o)),
-        _ => Ok(None),
-    }
+    let blobs = match cmd {
+        Command::Put(o) => return monter(s, moi, ruche_config::niveau::requis(o), true),
+        Command::PutBlob { key, value } => vec![(key, value)],
+        Command::PutBlobs(b) => b.iter().map(|(k, v)| (k, v)).collect(),
+        _ => return Ok(None),
+    };
+    let registre = blobs.into_iter().find_map(|(k, v)| Registre::du_blob(k, v));
+    let entrees = registre.filter(|r| r.entrees.is_some()).map(|_| ENTREES);
+    // Le premier registre nomme des machines jamais vues. Trop vieilles, elles
+    // ne recevront pas de copie de ce niveau.
+    monter(s, moi, entrees, false)
 }
 
-fn monter(s: &Store, moi: u64, n: Option<Nouveaute>) -> Result<Option<Command>, TropTot> {
+/// `inconnues` : une machine jamais vue compte comme trop vieille.
+fn monter(
+    s: &Store,
+    moi: u64,
+    n: Option<Nouveaute>,
+    inconnues: bool,
+) -> Result<Option<Command>, TropTot> {
     let Some(n) = n.filter(|n| n.niveau > s.niveau()) else {
         return Ok(None);
     };
     let r = Registre::lire(s);
     let retard: Vec<String> = Annonce::toutes(s)
         .into_iter()
-        .filter(|(id, a)| *id != moi && !a.as_ref().is_some_and(|a| a.lit(n.niveau)))
+        .filter(|(id, a)| *id != moi && !a.as_ref().map_or(!inconnues, |a| a.lit(n.niveau)))
         .filter_map(|(id, a)| {
             let nom = &r.as_ref()?.numero(id)?.nom;
             let version = a.map_or("version inconnue".into(), |a| a.version);
@@ -172,6 +192,7 @@ mod tests {
                 hash: [7; 32],
             },
             objet(envol),
+            objet("kind = \"personne\"\nnamespace = \"plateforme\"\nnode = \"b\"\nuid = 1001\n"),
             r.fondation(),
             objet(&format!(
                 "kind = \"personne\"\nnamespace = \"plateforme\"\ncles = [\"{}\"]\n",
@@ -242,23 +263,23 @@ mod tests {
             niveau: 2,
         };
         // Seule : rien ne s'y oppose.
-        assert!(monter(&s, 1, Some(neuf)).unwrap().is_some());
+        assert!(monter(&s, 1, Some(neuf), true).unwrap().is_some());
         let k = |b| ClePublique::depuis([b; 32]);
         let mut r = Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
         r.ajouter("pc".parse().unwrap(), k(2), Role::Confiance, vec![]);
         r.ajouter("ionos".parse().unwrap(), k(3), Role::Temoin, vec![]);
         s.apply(r.ecriture());
         s.apply(annonce(1).ecriture(2));
-        let e = monter(&s, 1, Some(neuf)).unwrap_err();
+        let e = monter(&s, 1, Some(neuf), true).unwrap_err();
         assert_eq!(
             e.to_string(),
             "`redemarrage` demande un Ruche plus récent sur pc (0.1.0), ionos (version inconnue)"
         );
         s.apply(annonce(3).ecriture(2));
         s.apply(annonce(2).ecriture(3));
-        s.apply(monter(&s, 1, Some(neuf)).unwrap().unwrap());
+        s.apply(monter(&s, 1, Some(neuf), true).unwrap().unwrap());
         assert_eq!(s.niveau(), 2);
-        assert_eq!(monter(&s, 1, Some(neuf)), Ok(None), "déjà en service");
+        assert_eq!(monter(&s, 1, Some(neuf), true), Ok(None), "déjà en service");
         assert!(!annonce(1).lit(s.niveau()));
         // Il ne redescend pas.
         let bas = Command::PutBlob {
@@ -267,5 +288,29 @@ mod tests {
         };
         s.apply(bas);
         assert_eq!(s.niveau(), 2);
+    }
+
+    /// Une machine plus ancienne réécrirait le registre sans les entrées
+    /// choisies : une machine cachée redeviendrait exposée.
+    #[test]
+    fn a_hidden_machine_needs_everyone_to_know() {
+        let mut s = Store::new(Bus::new(16));
+        let k = |b| ClePublique::depuis([b; 32]);
+        let mut r = Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
+        let pc = r.ajouter("pc".parse().unwrap(), k(2), Role::Confiance, vec![]);
+        s.apply(r.ecriture());
+        s.apply(annonce(1).ecriture(pc));
+        assert_eq!(preparer(&s, 1, &r.ecriture()), Ok(None));
+        r.exposer(pc, None);
+        let Command::PutBlob { key, value } = r.ecriture() else {
+            unreachable!()
+        };
+        let avec_un_arret = Command::PutBlobs(vec![(key, value)]);
+        for ordre in [r.ecriture(), avec_un_arret, r.fondation()] {
+            let e = preparer(&s, 1, &ordre).unwrap_err();
+            assert_eq!(e.machines, ["pc (0.1.0)"]);
+        }
+        s.apply(annonce(2).ecriture(pc));
+        assert!(preparer(&s, 1, &r.ecriture()).unwrap().is_some());
     }
 }

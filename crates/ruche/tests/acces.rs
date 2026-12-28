@@ -929,6 +929,7 @@ fn the_key_stays_closed_without_its_passphrase() {
         &["uninstall"],
         &["update"],
         &["doctor"],
+        &["test", "disque"],
         &["cle"],
     ] {
         refuse(&p.essai(c), "R1824");

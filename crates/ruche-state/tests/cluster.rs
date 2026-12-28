@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use ruche_lien::{ClePublique, Identite, Machine, Role};
-use ruche_state::{Applied, Command, Forme, Options, Pairs, Registre, StateError, StateNode, Vue};
+use ruche_state::{
+    Applied, Command, Forme, Options, Pairs, Placement, Registre, StateError, StateNode, Vue,
+};
 use tempfile::TempDir;
 
 const ELECTION: Duration = Duration::from_millis(1500);
@@ -456,6 +458,44 @@ async fn leaving_gives_back_the_previous_state() {
     assert!(b.n(2).revenir_seule().await.unwrap());
     assert_eq!(b.lit(2, "a-moi").as_deref(), Some("v"));
     assert_eq!(b.n(2).write(blob("k", "v")).await.unwrap(), Applied::Blob);
+}
+
+/// Tant qu'une copie refaite n'a pas tout reçu, elle ne dit pas que ses
+/// services ont disparu, même après un redémarrage.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_copy_does_not_say_what_runs() {
+    let b = Banc::seule(ids([])).await;
+    let inconnu = |b: &Banc, id| {
+        let n = b.n(id);
+        let etat = n.read();
+        matches!(n.placement(&etat), Placement::Inconnu)
+    };
+    b.arriver(2).await;
+    b.eteindre(2).await;
+    b.allumer(2).await;
+    assert!(b.n(2).partielle() && inconnu(&b, 2));
+    b.n(1)
+        .changer_forme(Forme::Cluster { temoin: false })
+        .await
+        .unwrap();
+    let cle = ruche_lien::ClePublique::depuis([1; 32]);
+    let r = Registre::nouveau("a".parse().unwrap(), cle, vec![]);
+    b.n(1).write(r.ecriture()).await.unwrap();
+    b.n(1).membres(&ids([1]), &ids([2])).await.unwrap();
+    b.copie("avant", &[2]).await;
+    assert!(inconnu(&b, 2), "le maître n'a pas dit où il en est");
+    let derniere = b.vue(1).derniere;
+    b.n(2).completer(derniere + 1).unwrap();
+    assert!(inconnu(&b, 2));
+    b.jusqu_a("tout reçu", |b| {
+        b.n(2).completer(derniere).unwrap();
+        !b.n(2).partielle()
+    })
+    .await;
+    assert!(!inconnu(&b, 2));
+    b.eteindre(2).await;
+    b.allumer(2).await;
+    assert!(!b.n(2).partielle(), "retenu");
 }
 
 /// Coupure entre les deux renommages, dans un sens puis dans l'autre.
