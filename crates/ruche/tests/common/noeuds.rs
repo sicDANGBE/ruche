@@ -198,9 +198,8 @@ impl Machine {
         let f = self.data.with_extension("toml");
         std::fs::write(&f, toml).unwrap();
         // Élection dix fois plus courte : une écriture n'a que 0,5 s pour
-        // aboutir, et une machine chargée la dépasse (R1521). Une copie peut
-        // aussi être encore en route (R1534). Renvoyer le même objet ne change
-        // rien.
+        // aboutir, et une machine chargée la dépasse. Renvoyer le même objet
+        // ne change rien.
         let debut = Instant::now();
         loop {
             let o = self.commande().args(["apply", "-f"]).arg(&f).output();
@@ -209,8 +208,7 @@ impl Machine {
             if o.status.success() {
                 return;
             }
-            let passager = ["R1521", "R1534"].iter().any(|c| err(&o).contains(c));
-            assert!(!tard && passager, "{}", err(&o));
+            assert!(!tard && err(&o).contains("R1521"), "{}", err(&o));
         }
     }
 
