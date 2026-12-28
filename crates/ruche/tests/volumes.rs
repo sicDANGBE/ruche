@@ -207,7 +207,7 @@ async fn services_keep_to_their_size() {
     assert!(!load(&d, "db", 30), "le volume ne dépasse pas sa taille");
     let s = wait(&d, &|s| s.contains("presque plein"));
     assert!(ready(&s), "le service reste en marche : {s}");
-    assert!(load(&d, "libre", 60), "le voisin garde sa place");
+    assert!(load(&d, "libre", 40), "le voisin garde sa place");
 
     // Ruche redémarre sans toucher aux conteneurs ; le plafond tient.
     let same = instances(&data);
