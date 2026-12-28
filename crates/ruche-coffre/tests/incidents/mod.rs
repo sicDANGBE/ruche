@@ -350,18 +350,20 @@ fn hard_links_come_back_linked() {
 }
 
 /// Copie 40 Mo sans motif, puis perd un paquet de données et en coupe un autre
-/// à `reste` octets.
+/// à `reste` octets. Leur nombre dépend du polynôme de découpe, tiré au hasard.
 fn abimer(essai: &Essai, v: &Path, reste: u64) -> Instantane {
     fs::write(v.join("a"), hasard(40_000_000, 23)).unwrap();
     let mut depot = essai.creer();
     let i = copier(&mut depot, v, &choix(&[], &[])).unwrap();
     drop(depot);
-    // Restent un paquet de données et celui des arbres.
+    // Reste au moins celui des arbres, tout petit.
     let mut paquets = essai.fichiers("data");
     paquets.sort_by_key(|p| fs::metadata(p).unwrap().len());
-    assert_eq!(paquets.len(), 4);
-    fs::remove_file(&paquets[3]).unwrap();
-    let f = File::options().write(true).open(&paquets[2]).unwrap();
+    let perdu = paquets.pop().unwrap();
+    let coupe = paquets.pop().unwrap();
+    assert!(!paquets.is_empty() && fs::metadata(&coupe).unwrap().len() > 16 << 20);
+    fs::remove_file(perdu).unwrap();
+    let f = File::options().write(true).open(coupe).unwrap();
     f.set_len(reste).unwrap();
     assert!(!essai.restic(&["check"]).status.success());
     i

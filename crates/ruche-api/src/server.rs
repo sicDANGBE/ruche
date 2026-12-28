@@ -16,7 +16,7 @@ use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{
     ConfigSpec, Diagnostic, Kind, NamespaceSpec, Object, ObjectKey, SecretSource, ServiceSpec,
-    Severity, SourceMap, load,
+    Severity, SourceMap, TacheSpec, load,
 };
 use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode, Store, ensemble};
@@ -545,12 +545,13 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             crate::acces::dehors(ctx, id, req).await
         }
         (Method::GET, ["status"]) => {
-            let services = crate::services::overview(ctx, id).await;
+            let (services, taches) = crate::services::overview(ctx, id).await;
             json_body(
                 StatusCode::OK,
                 json!({
                     "revision": ctx.state.read().revision(),
                     "services": services,
+                    "taches": taches,
                     "verrouille": ctx.sealer.is_locked() && !ctx.sealer.temoin(),
                     "temoin": ctx.sealer.temoin(),
                     "manque": ctx.sealer.manque(),
@@ -634,7 +635,8 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (
             method,
             [
-                action @ ("logs" | "restart" | "stop" | "start" | "historique" | "revenir"),
+                action @ ("logs" | "restart" | "lancer" | "stop" | "start" | "historique"
+                | "revenir"),
                 ns @ ..,
                 name,
             ],
@@ -648,7 +650,12 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 (Method::POST, "revenir") => {
                     crate::historique::back(ctx, id, &ns, &name, req).await
                 }
-                (Method::POST, "restart") => crate::services::restart(ctx, id, &ns, &name).await,
+                (Method::POST, "restart") => {
+                    crate::services::restart(ctx, id, Kind::Service, &ns, &name).await
+                }
+                (Method::POST, "lancer") => {
+                    crate::services::restart(ctx, id, Kind::Tache, &ns, &name).await
+                }
                 (Method::POST, a @ ("stop" | "start")) => {
                     crate::services::stop_or_start(ctx, id, a == "stop", &ns, &name).await
                 }
@@ -717,7 +724,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
+                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
             ),
         ),
     }
@@ -795,7 +802,9 @@ pub(crate) async fn record_change(
             json!({ "uid": p.uid, "cles": cles, "robot": p.robot })
         }
         // Ce que le profil d'image a laissé passer, à la demande du service.
-        Some(Object::Service(_)) if !exceptions.is_empty() => json!({ "exceptions": exceptions }),
+        Some(Object::Service(_) | Object::Tache(_)) if !exceptions.is_empty() => {
+            json!({ "exceptions": exceptions })
+        }
         Some(Object::Namespace(n)) => match level_change(ctx, key, n) {
             Some(d) => d,
             None => return record(ctx, id, action, &key.to_string(), Outcome::Ok).await,
@@ -1032,9 +1041,11 @@ pub(crate) async fn declare(
     let levels = |ctx: &ApiContext| ctx.state.read().chain(&key.namespace).len();
     let declared = levels(ctx);
     let mut refused = (ctx.validate)(&ctx.state.read(), &object);
-    if let Object::Service(s) = &object {
+    refused.extend(crate::placer::homonyme(&ctx.state.read(), &object));
+    if let Some(s) = object.programme() {
         // Avant l'image : inutile de la tirer pour une machine inconnue.
-        refused.extend(placement(ctx, &mut s.clone()).err().map(|d| *d));
+        let placee = placement(ctx, key.kind, &mut s.clone());
+        refused.extend(placee.err().map(|d| *d));
     }
     let mut exceptions = vec![];
     match &mut object {
@@ -1051,7 +1062,7 @@ pub(crate) async fn declare(
                 Err(d) => refused.push(*d),
             }
         }
-        Object::Service(s) => {
+        Object::Service(s) | Object::Tache(TacheSpec { programme: s, .. }) => {
             let chain = ctx.state.read().chain(&s.namespace);
             match ctx.images.admit(s, &chain).await {
                 Ok(a) => {
@@ -1113,6 +1124,11 @@ pub(crate) async fn declare(
             None,
         );
     }
+    let homonyme = crate::placer::homonyme(&ctx.state.read(), &object);
+    if let Some(d) = homonyme {
+        note(ctx, id, action, &target, Outcome::Refus).await;
+        return conflict(&d);
+    }
     // La section a pu changer depuis : ne pas la défaire.
     if let Some(d) = backup_check(id, &object, stored(ctx, &key).as_ref()) {
         note(ctx, id, action, &target, Outcome::Refus).await;
@@ -1129,8 +1145,8 @@ pub(crate) async fn declare(
             return refuse(shown(refused)).await;
         }
     }
-    if let Object::Service(s) = &mut object {
-        let avant = match placement(ctx, s) {
+    if let Some(s) = object.programme_mut() {
+        let avant = match placement(ctx, key.kind, s) {
             Ok(c) => c,
             // Le cluster a changé depuis le premier contrôle.
             Err(d) => return conflict(&d),
@@ -1170,10 +1186,11 @@ pub(crate) async fn etat_recu(ctx: &ApiContext) {
 
 fn placement(
     ctx: &ApiContext,
+    kind: Kind,
     s: &mut ruche_config::ServiceSpec,
 ) -> Result<Option<Command>, Box<ruche_config::Diagnostic>> {
     let etat = ctx.state.read();
-    crate::placer::placer(&etat, &ctx.state.placement(&etat), s)
+    crate::placer::placer(&etat, &ctx.state.placement(&etat), kind, s)
 }
 
 /// Vrai si ce secret garde la valeur déjà chiffrée.
@@ -1383,14 +1400,9 @@ fn list(ctx: &ApiContext, id: &Identity, kind: &str, query: &str) -> Response<Bo
 /// plus redémarrer.
 pub(crate) fn config_users(state: &Store, c: &ConfigSpec) -> Option<Diagnostic> {
     let users: Vec<String> = state
-        .list(Kind::Service, Some(&c.namespace))
-        .into_iter()
-        .filter_map(|v| match &v.value {
-            Object::Service(s) if s.config_names().any(|n| *n == c.name) => {
-                Some(s.name.to_string())
-            }
-            _ => None,
-        })
+        .programmes(Some(&c.namespace))
+        .filter(|s| s.config_names().any(|n| *n == c.name))
+        .map(|s| s.name.to_string())
         .collect();
     if users.is_empty() {
         return None;
@@ -1398,7 +1410,7 @@ pub(crate) fn config_users(state: &Store, c: &ConfigSpec) -> Option<Diagnostic> 
     let msg = format!("`{}` sert à : {}", c.name, users.join(", "));
     Some(
         Diagnostic::error("R0825", msg)
-            .help("retirez-la d'abord de `[configs]` et de `env_de` dans ces services"),
+            .help("retirez-la d'abord de `[configs]` et de `env_de` dans ces objets"),
     )
 }
 

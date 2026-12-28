@@ -135,7 +135,12 @@ fn grants(b: &RoleBinding, verb: Verb, kind: Kind, ns: &NamespacePath) -> bool {
                 (Verb::Read, _)
                     | (
                         Verb::Write | Verb::Delete,
-                        Kind::Service | Kind::Porte | Kind::Envol | Kind::Secret | Kind::Config
+                        Kind::Service
+                            | Kind::Tache
+                            | Kind::Porte
+                            | Kind::Envol
+                            | Kind::Secret
+                            | Kind::Config
                     )
             )
         }

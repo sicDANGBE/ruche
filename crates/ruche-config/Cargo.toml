@@ -12,6 +12,8 @@ serde_json.workspace = true
 toml_edit.workspace = true
 thiserror.workspace = true
 ruche-core.workspace = true
+# La base des fuseaux est dans le binaire : la même sur toutes les machines.
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 
 [dev-dependencies]
 tempfile.workspace = true

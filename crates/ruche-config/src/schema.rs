@@ -733,6 +733,9 @@ pub(crate) const SERVICE_VOLUME: &[Field] = &[
     ),
 ];
 
+/// Sans `ephemere` : Ruche ne copie pas les volumes d'une tâche.
+pub(crate) const TACHE_VOLUME: &[Field] = SERVICE_VOLUME.split_at(2).0;
+
 pub(crate) const SERVICE_SAUVEGARDE: &[Field] = &[
     field(
         "vers",
@@ -1042,6 +1045,150 @@ pub(crate) const CONFIG: &[Field] = &[
             "\"fr\"",
             "valeur de la variable de ce nom, entre guillemets même pour un nombre",
         )],
+    ),
+];
+
+pub(crate) const TACHE: &[Field] = &[
+    field(
+        "node",
+        Type::Name,
+        Optional,
+        "\"pc\"",
+        "machine du cluster qui lance la tâche. Elle seule la lance. Sans lui, une nouvelle tâche va sur le maître choisi et y reste : [guide du cluster](guide-cluster.md).",
+    ),
+    field(
+        "command",
+        Type::Command,
+        Optional,
+        "[\"/bin/nettoyer\", \"--vieux\"]",
+        "programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré.",
+    ),
+    field(
+        "args",
+        Type::Command,
+        Optional,
+        "[\"--vieux\"]",
+        "remplace le `CMD` de l'image. Sans lui, l'image décide.",
+    ),
+    field(
+        "env_de",
+        Type::NameList,
+        Optional,
+        "[\"reglages\"]",
+        "objets `config` du même namespace dont les `[valeurs]` deviennent des variables. Si deux donnent la même, la dernière l'emporte ; `[env]` l'emporte sur toutes.",
+    ),
+    field(
+        "tmpfs",
+        Type::TmpfsList,
+        Optional,
+        "[\"/var/cache/app\", { path = \"/tmp\", size = \"128Mi\" }]",
+        "dossiers en mémoire où le programme peut écrire. Ce qui y est écrit compte dans `memory` et disparaît à la fin.",
+    )
+    .fields(SERVICE_TMPFS),
+    section(
+        "horaire",
+        Required,
+        "Quand lancer la tâche : à une heure dite (`heure`), ou à intervalle régulier (`toutes_les`).",
+        TACHE_HORAIRE,
+    )
+    .notes(&[
+        "Changement d'heure : la tâche part une fois, et une seule, chaque jour dit. Une heure qui n'existe pas ce jour-là (02:30 au printemps) devient l'heure suivante ; une heure qui existe deux fois compte la première fois.",
+        "Si la précédente tourne encore, le passage est sauté. `ruche status` montre les passages sautés et manqués.",
+        "Changer l'horaire ne lance rien pour les heures déjà passées.",
+    ]),
+    section(
+        "image",
+        Required,
+        "L'image à lancer. Une image corrigée par `ruche harden` s'appelle `local/<nom>@sha256:…`.",
+        SERVICE_IMAGE,
+    ),
+    section(
+        "resources",
+        Required,
+        "Ce que le programme peut consommer. Ce sont des plafonds, pas des réservations.",
+        SERVICE_RESOURCES,
+    ),
+    section(
+        "env",
+        Optional,
+        "Variables d'environnement du programme.",
+        SERVICE_ENV,
+    ),
+    section(
+        "secrets",
+        Optional,
+        "Secrets remis au programme sous forme de fichiers.",
+        SERVICE_SECRETS,
+    ),
+    section(
+        "configs",
+        Optional,
+        "Fichiers de réglages, pris dans des objets `config` du même namespace.",
+        SERVICE_CONFIGS,
+    ),
+    section(
+        "volumes",
+        Optional,
+        "Dossiers dont le contenu est gardé d'une exécution à l'autre.",
+        &[section("<nom>", Optional, "Un volume, sous le nom de votre choix.", TACHE_VOLUME)],
+    )
+    .notes(&[
+        "Un volume appartient à sa tâche. Elle n'accède pas à ceux d'un service : elle le joint par son nom, comme une autre application.",
+        "Il n'est pas dans les copies de `ruche sauvegarde`, qui ne prennent que les services.",
+    ]),
+];
+
+pub(crate) const TACHE_HORAIRE: &[Field] = &[
+    field(
+        "heure",
+        Type::Text,
+        Depends("un seul parmi `heure` et `toutes_les`"),
+        "\"03:00\"",
+        "heure de départ, de `\"00:00\"` à `\"23:59\"`, dans le fuseau `fuseau`",
+    ),
+    field(
+        "fuseau",
+        Type::Text,
+        Depends("obligatoire avec `heure`"),
+        "\"Europe/Paris\"",
+        "fuseau horaire de `heure`, par son nom IANA. `\"UTC\"` ignore les changements d'heure.",
+    ),
+    field(
+        "jours",
+        Type::ChoiceList,
+        Optional,
+        "[\"lundi\", \"jeudi\"]",
+        "jours de départ, avec `heure`. Sans lui, tous les jours",
+    )
+    .values(&[
+        ("\"lundi\"", ""),
+        ("\"mardi\"", ""),
+        ("\"mercredi\"", ""),
+        ("\"jeudi\"", ""),
+        ("\"vendredi\"", ""),
+        ("\"samedi\"", ""),
+        ("\"dimanche\"", ""),
+    ]),
+    field(
+        "toutes_les",
+        Type::Duration,
+        Depends("un seul parmi `heure` et `toutes_les`"),
+        "\"15m\"",
+        "intervalle, de `\"1m\"` à `\"168h\"`. Il se compte depuis minuit UTC, pas depuis la déclaration : `\"15m\"` part à :00, :15, :30 et :45.",
+    ),
+    field(
+        "rattrapage",
+        Type::Duration,
+        Or("\"0s\""),
+        "\"2h\"",
+        "retard admis si la machine était éteinte, ou Ruche verrouillé, à l'heure dite. Au retour, la tâche part une seule fois, même si plusieurs passages ont manqué. Une minute de retard est toujours admise.",
+    ),
+    field(
+        "duree_max",
+        Type::Duration,
+        Or("\"1h\""),
+        "\"30m\"",
+        "temps au plus d'une exécution. Au-delà, elle est arrêtée.",
     ),
 ];
 
@@ -1457,6 +1604,39 @@ LANGUE = "fr"
         fields: CONFIG,
     },
     Resource {
+        kind: Kind::Tache,
+        summary: "un programme lancé à heure dite, qui finit",
+        place: "un projet, ou une équipe",
+        kube: &["CronJob", "Job"],
+        notes: &[
+            "Elle s'écrit comme un `service`, sans port ni sonde : personne ne la joint. Elle joint les services du projet par leur nom, et Internet par un `envol`.",
+            "Une seule machine la lance, jamais deux fois en même temps. Elle a réussi si son programme sort avec le code 0. Un échec ne la relance pas : elle repart à l'heure suivante, ou tout de suite par `ruche tache lancer <nom>`.",
+            "`ruche status` montre le prochain départ et le dernier résultat, `ruche tache <nom>` les 10 derniers, `ruche logs <nom>` ce qu'elle a écrit la dernière fois. `ruche stop <nom>` la suspend.",
+            "Une tâche et un service du même namespace ne portent pas le même nom.",
+        ],
+        example: r#"api = "ruche/v1"
+kind = "tache"
+name = "nettoyage"
+namespace = "maison/site"
+command = ["/app/nettoyer", "--vieux"]
+
+[horaire]
+heure = "03:00"
+jours = ["lundi", "jeudi"]
+fuseau = "Europe/Paris"
+rattrapage = "2h"
+duree_max = "30m"
+
+[image]
+ref = "docker.io/organisation/app@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[resources]
+cpu = "500m"
+memory = "256Mi"
+"#,
+        fields: TACHE,
+    },
+    Resource {
         kind: Kind::Disque,
         summary: "un endroit où Ruche range les copies des services",
         place: "`plateforme` seulement",
@@ -1489,7 +1669,7 @@ usage = "sauvegarde"
         ],
         notes: &[
             "Ruche lit la branche toutes les minutes, sans port à ouvrir, puis applique tout le dossier, ou rien : [guide](guide-depot-git.md).",
-            "Le dépôt agit comme un membre des `namespaces` nommés : il y gère services, portes, envols, secrets et configs, et rien d'autre. N'y mettez ni `namespace`, ni `personne`, ni `droit`.",
+            "Le dépôt agit comme un membre des `namespaces` nommés : il y gère services, portes, envols, secrets, configs et tâches, et rien d'autre. N'y mettez ni `namespace`, ni `personne`, ni `droit`.",
             "Un `secret` avec `valeur` est refusé : le mot de passe resterait dans l'historique de Git. Utilisez `generer`, puis `ruche secret set` si besoin.",
         ],
         example: r#"api = "ruche/v1"

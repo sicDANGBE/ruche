@@ -222,6 +222,10 @@ mod tests {
             objet(
                 "kind = \"config\"\nnamespace = \"a/x\"\n[fichiers]\n\"a.conf\" = \"x\"\n[valeurs]\nA = \"1\"\n",
             ),
+            objet(&format!(
+                "kind = \"tache\"\nnamespace = \"a/y\"\n[horaire]\nheure = \"03:00\"\nfuseau = \"UTC\"\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n",
+                "0".repeat(64)
+            )),
             objet(
                 "kind = \"depot\"\nnamespace = \"plateforme\"\nurl = \"https://h.test/a.git\"\nnamespaces = [\"a/x\"]\n",
             ),
@@ -253,8 +257,8 @@ mod tests {
             Command::Delete(o.key()),
             Command::Delete(o.key()),
             annonce(1).ecriture(2),
-            lot(9),
             lot(10),
+            lot(11),
             Command::PutBlob {
                 key: "depot/web/suivi".into(),
                 value: b"{}".to_vec(),

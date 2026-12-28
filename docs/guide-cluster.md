@@ -66,7 +66,7 @@ pc$ sudo ruche join ruche1.9sX…Qk
 ```
 
 - Ses conteneurs ne sont **pas relancés**, ses données ne bougent pas, et un service arrêté reste
-  arrêté. Ses déclarations reçoivent `node = "pc"` : ajoutez-le à vos fichiers. Pendant quelques
+  arrêté. Ses tâches planifiées la suivent aussi. Ses déclarations reçoivent `node = "pc"` : ajoutez-le à vos fichiers. Pendant quelques
   secondes, elle refuse les changements (`R1533`).
 - Ne sont pas repris, et sont affichés : personnes, droits, seconds facteurs et `policy`. Ce sont
   ceux du cluster. Une machine sans aucun service ni donnée ne garde pas non plus ses namespaces.

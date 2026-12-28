@@ -182,12 +182,9 @@ pub(crate) fn exposed(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
         }
         let uses = |s: &ServiceSpec| s.namespace == ns && secrets_of(s).contains(&name);
         let services: Vec<Name> = state
-            .list(Kind::Service, Some(&ns))
-            .into_iter()
-            .filter_map(|v| match &v.value {
-                Object::Service(s) if uses(s) => Some(s.name.clone()),
-                _ => None,
-            })
+            .programmes(Some(&ns))
+            .filter(|s| uses(s))
+            .map(|s| s.name.clone())
             .collect();
         out.push(json!({
             "namespace": ns,

@@ -151,7 +151,7 @@ pub(crate) fn besoins(etat: &Store, p: &Placement) -> Besoins {
         },
         ..Besoins::default()
     };
-    for s in p.services(etat).unwrap_or_default() {
+    for s in p.programmes(etat) {
         for nom in s.secrets() {
             let cle = cle_secret(&s.namespace, nom);
             if let Some((_, _, e)) = scelle(etat, &cle) {
