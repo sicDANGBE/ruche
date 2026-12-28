@@ -2,16 +2,20 @@
 
 pub mod banc;
 pub mod cle;
+mod debit;
 mod etat;
 pub mod generation;
 pub mod horaire;
 pub mod hote;
 mod jetons;
 mod lecture;
+pub mod loin;
 pub mod machine;
 mod menage;
 pub mod mesure;
 pub mod processus;
+pub mod recevoir;
+pub mod rendre;
 pub mod reprise;
 mod restaurer;
 pub mod serveur;
@@ -137,6 +141,9 @@ impl Echec {
             }
             "R1741" => {
                 "rien n'a été effacé, et rien ne le sera tant que cela dure ; si quelque chose ne se lit pas, `restic check` dit quoi : voir « Quand le ménage refuse » dans docs/reference-sauvegarde.md"
+            }
+            "R1742" => {
+                "rien n'est perdu : ce qui est arrivé ne sera pas renvoyé ; voyez `ruche node`, puis relancez, ou attendez la prochaine copie"
             }
             _ => "relancez : `ruche sauvegarde lancer`",
         }

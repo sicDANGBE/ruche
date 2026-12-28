@@ -1299,6 +1299,20 @@ pub(crate) const DISQUE: &[Field] = &[
     FUSEAU,
     JOURS,
     TOUTES_LES,
+    field(
+        "debit_max",
+        Type::Size,
+        Optional,
+        "\"5Mi\"",
+        "octets par seconde, au plus, que chaque autre machine du cluster envoie sur ce disque, `\"64Ki\"` au moins ; sans lui, la moitié de ce que le lien sait porter ; les copies de cette machine et les restaurations ne sont pas bridées",
+    ),
+    field(
+        "part_max",
+        Type::Int,
+        Optional,
+        "50",
+        "part du disque que chaque autre machine du cluster peut occuper, corbeille comprise, de 1 à 95 centièmes ; sans elle, 50",
+    ),
 ];
 
 /// Tous les types, dans l'ordre de [`Kind::ALL`].

@@ -240,6 +240,9 @@ pub struct Restauration {
     /// Revenir au volume d'avant la dernière restauration, ou arrêter celle en
     /// cours.
     pub annuler: bool,
+    /// La dernière copie d'avant cette heure, en secondes Unix. Sur le disque d'une autre
+    /// machine, tout ce qui y est arrivé depuis est ignoré, et ce qui en a été jeté revient.
+    pub avant: Option<u64>,
 }
 
 /// La machine qui a les volumes d'un service, et donc le copie.
@@ -301,7 +304,8 @@ fn a_garder(s: &ServiceSpec) -> bool {
 }
 
 /// Pourquoi les données d'un service ne sont copiées nulle part ; `None` si elles
-/// ont un disque où aller, sur la machine qui les a, ou s'il n'y en a pas.
+/// ont un disque où aller, ou s'il n'y en a pas. Un disque par défaut ne sert qu'à sa
+/// machine ; un disque nommé, à toutes celles du cluster.
 pub fn sans_copie(state: &Store, p: &Placement, s: &ServiceSpec) -> Option<String> {
     let porteur = Porteur::de(p, s);
     // Sa machine est perdue : c'est dit autrement.
@@ -315,15 +319,21 @@ pub fn sans_copie(state: &Store, p: &Placement, s: &ServiceSpec) -> Option<Strin
         ));
     }
     let choisi = |d: &DisqueSpec| match &s.sauvegarde {
-        Some(r) => r.vers.contains(&d.name),
-        None => d.defaut,
+        Some(r) => r.vers.contains(&d.name) && (porteur.a(d) || dans_le_cluster(p, d)),
+        None => d.defaut && porteur.a(d),
     };
-    let un = disques(state).any(|d| choisi(d) && porteur.a(d));
+    let un = disques(state).any(choisi);
     (!un).then(|| "aucune sauvegarde : ses données ne sont copiées nulle part".into())
 }
 
-/// Disques que `vers` nomme et qui sont sur une autre machine que le service, avec
-/// leur machine ; et celle du service.
+/// Vrai si la machine de ce disque se joint d'ici.
+fn dans_le_cluster(p: &Placement, d: &DisqueSpec) -> bool {
+    let Lieu::Vm { machine, .. } = &d.lieu;
+    matches!(p, Placement::Cluster { registre, .. } if registre.nommee(machine.as_str()).is_some())
+}
+
+/// Disques que `vers` nomme et dont la machine n'est pas dans le cluster, avec leur
+/// machine ; et celle du service.
 pub(crate) fn vers_ailleurs(
     state: &Store,
     p: &Placement,
@@ -334,7 +344,8 @@ pub(crate) fn vers_ailleurs(
     if porteur.temoin || porteur.perdue {
         return None;
     }
-    let loin = disques(state).filter(|d| r.vers.contains(&d.name) && !porteur.a(d));
+    let loin = disques(state)
+        .filter(|d| r.vers.contains(&d.name) && !porteur.a(d) && !dans_le_cluster(p, d));
     let loin = loin.map(|d| {
         let Lieu::Vm { machine, .. } = &d.lieu;
         (d.name.clone(), machine.clone())

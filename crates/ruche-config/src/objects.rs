@@ -966,4 +966,11 @@ pub struct DisqueSpec {
     /// Quand y copier l'état de Ruche, et les services sans horaire à eux.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quand: Option<Quand>,
+    /// Octets par seconde, au plus, qu'une autre machine envoie ici ; sans lui, la moitié
+    /// de ce que le lien sait porter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debit_max: Option<Memory>,
+    /// Part du disque qu'une autre machine peut occuper, en centièmes ; sans elle, 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_max: Option<u8>,
 }

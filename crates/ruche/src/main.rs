@@ -30,7 +30,7 @@ mod routes;
 mod sante;
 mod trail;
 
-use ruche_cli::{Commande, SauvegardeAction};
+use ruche_cli::{Commande, DisqueAction, SauvegardeAction};
 use ruche_runtime::prereq::{CheckOptions, RealHost, Severity, check, erasable_trace};
 
 /// Services traçables sans copie protégée, si un démon répond.
@@ -197,6 +197,10 @@ fn main() -> ExitCode {
                     }),
                 ..
             } => return coffre::cle::hors_ligne(depot).await,
+            Commande::Disque {
+                action: Some(DisqueAction::Rendre { depot, vers, avant }),
+                ..
+            } => return coffre::rendre::commande(depot, vers, *avant),
             Commande::Restaurer {
                 copie,
                 depuis,

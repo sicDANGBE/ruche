@@ -524,6 +524,7 @@ impl Coffre {
         let source = Depuis {
             disque: connu.clone().unwrap_or_else(|| sans_nom(&a.source)),
             depot: Ou::Serveur(a.source.clone()),
+            avant: None,
         };
         let mut tous = vec![source];
         if !a.volumes_seuls {
@@ -532,6 +533,7 @@ impl Coffre {
             tous.extend(autres.map(|d| Depuis {
                 disque: d.clone(),
                 depot: Ou::Ici,
+                avant: None,
             }));
             // Déjà le premier, quand l'état en vient.
             let source = |d: &Depuis| {
@@ -554,6 +556,7 @@ impl Coffre {
                     id: String::new(),
                     ..a.source.clone()
                 }),
+                avant: None,
             });
             let anciens: Vec<_> = anciens.collect();
             tous.extend(anciens);
@@ -600,6 +603,7 @@ impl Coffre {
             copie: None,
             depuis: None,
             annuler: false,
+            avant: None,
         };
         let prete = self.preparer(s, &r, candidats, a.limite, poste, coupure);
         let mut p = prete.await?;
@@ -759,5 +763,7 @@ fn sans_nom(s: &Source) -> DisqueSpec {
         },
         defaut: false,
         quand: None,
+        debit_max: None,
+        part_max: None,
     }
 }

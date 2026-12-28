@@ -1061,8 +1061,13 @@ impl<'a> Menage<'a> {
                 touches.push(nom);
                 continue;
             }
-            let ecrits = ecrire_index(depot, partent, &corbeille)
-                .and_then(|jete| Ok((jete, ecrire_index(depot, restent, index::DOSSIER)?)));
+            // Un support qui garde ce qu'on efface garde l'ancien index entier.
+            let jete = match support.garde() {
+                true => Ok(ancien),
+                false => ecrire_index(depot, partent, &corbeille),
+            };
+            let ecrits =
+                jete.and_then(|jete| Ok((jete, ecrire_index(depot, restent, index::DOSSIER)?)));
             match sauf_plein(ecrits)? {
                 Some((jete, _)) => {
                     support.effacer(&nom).map_err(sur(&nom))?;

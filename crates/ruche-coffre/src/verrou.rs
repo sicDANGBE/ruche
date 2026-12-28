@@ -16,7 +16,7 @@ use crate::chiffre::Cles;
 use crate::fichier::{MAX_PETIT, noms, ranger, relire, sur};
 use crate::{CoffreError, Empreinte, Support};
 
-const DOSSIER: &str = "locks";
+pub(crate) const DOSSIER: &str = "locks";
 /// Verrous datés du futur : quand nous les avons vus pour la première fois. Loin des
 /// dossiers que restic lit.
 const VUS: &str = "corbeille/.verrous";

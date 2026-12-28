@@ -37,6 +37,8 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Service.sauvegarde", nouveau("sauvegarde", 2)),
     ("Service.sauvegarde.quand", nouveau("heure", 2)),
     ("Disque.quand", nouveau("heure", 2)),
+    ("Disque.debit_max", nouveau("debit_max", 2)),
+    ("Disque.part_max", nouveau("part_max", 2)),
     ("Service.volumes.*.ephemere", nouveau("ephemere", 2)),
     ("Service.start", nouveau("demarrage", 2)),
     ("Service.copies", nouveau("copies", 2)),

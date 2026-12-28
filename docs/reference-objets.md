@@ -609,5 +609,7 @@ Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
 | `fuseau` | texte | obligatoire avec `heure` | fuseau horaire de `heure`, par son nom IANA |
 | `jours` | liste de textes | aucun | jours de copie, de `"lundi"` à `"dimanche"`, avec `heure`. Sans lui, tous les jours |
 | `toutes_les` | durée | aucun | à la place de `heure` : intervalle entre deux copies, de `"1m"` à `"168h"`, compté depuis minuit UTC |
+| `debit_max` | taille | aucun | octets par seconde, au plus, que chaque autre machine du cluster envoie sur ce disque, `"64Ki"` au moins ; sans lui, la moitié de ce que le lien sait porter ; les copies de cette machine et les restaurations ne sont pas bridées |
+| `part_max` | entier | aucun | part du disque que chaque autre machine du cluster peut occuper, corbeille comprise, de 1 à 95 centièmes ; sans elle, 50 |
 
 <!-- fin : objets -->

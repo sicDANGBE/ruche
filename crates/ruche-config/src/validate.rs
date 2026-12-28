@@ -2094,6 +2094,9 @@ fn droit_obj(
 /// Où Ruche garde ses données : une copie rangée là partirait avec elles.
 const DONNEES: &str = "/var/lib/ruche";
 
+/// Plus lent, une copie ne finirait pas, et un paquet passerait pour un lien mort.
+const DEBIT_MIN: u64 = 64 << 10;
+
 /// Son disque, dans `ruche disque`.
 const DISQUE_DE_RUCHE: &str = "interne";
 
@@ -2167,6 +2170,21 @@ fn disque_obj(
     let dossier = dossier.and_then(|d| dossier_de_disque(cx, root, &d));
     let defaut = cx.opt_bool(root, "defaut").unwrap_or(false);
     let quand = quand(cx, root);
+    let debit_max: Option<Memory> = cx.parsed(root, "debit_max", "debit_max = \"5Mi\"", false);
+    if debit_max.is_some_and(|d| d.0 < DEBIT_MIN) {
+        let span = Cx::item_span(root, "debit_max");
+        cx.err("R1705", "`debit_max` est trop bas", span).help = Some(
+            "`\"64Ki\"` par seconde au moins, soit 5 Gio par jour ; `\"5Mi\"` pour une ligne à 100 Mbit/s".into(),
+        );
+    }
+    let part_max = cx.opt_int(root, "part_max", i64::MAX);
+    if part_max.is_some_and(|p| !(1..=95).contains(&p)) {
+        let span = Cx::item_span(root, "part_max");
+        cx.err("R1705", "`part_max` va de 1 à 95", span).help = Some(
+            "en centièmes du disque ; pour qu'une machine ne copie rien ici, ne nommez pas ce disque dans ses services"
+                .into(),
+        );
+    }
     let lieu = Lieu::Vm {
         machine: machine?,
         dossier: dossier?,
@@ -2178,6 +2196,8 @@ fn disque_obj(
         lieu: vm.then_some(lieu)?,
         defaut,
         quand,
+        debit_max,
+        part_max: part_max.and_then(|p| u8::try_from(p).ok()),
     }))
 }
 

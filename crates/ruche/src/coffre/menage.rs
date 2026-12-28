@@ -24,7 +24,8 @@ use super::cle;
 use super::etat::{interrompue, secondes};
 use super::machine::MACHINE;
 use super::processus::{
-    Disque, Mission, Nouvelle, Ordre, Ouvrir, Place, Usage, Voix, interne, lire, ouvrir_depot,
+    But, Disque, Mission, Nouvelle, Ordre, Ouvrir, Place, Tenir, Usage, Voix, coupure, interne,
+    lire, ouvrir_depot,
 };
 use super::service::{
     BATTEMENT, Coffre, Enfant, Fiche, generation, nom_depot, nom_machine, refus, refusee, rien,
@@ -162,7 +163,7 @@ pub(super) fn servir(
     if ouvrir.attendu.is_none() {
         return Err(interne("ménage d'un dépôt inconnu"));
     }
-    let mut depot = ouvrir_depot(&place, &ouvrir, battement)?;
+    let (mut depot, support) = ouvrir_depot(&place, &ouvrir, battement)?;
     drop(ouvrir);
     voix.dire(&Nouvelle::Pret(depot.id().to_owned()))?;
     let Ordre::Menage(m) = lire(canal).map_err(interne)? else {
@@ -184,11 +185,7 @@ pub(super) fn servir(
     let date = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
     regle.acceptes = m.acceptes.into_iter().map(|(s, d)| (s, date(d))).collect();
     regle.renonces = m.renonces.into_iter().collect();
-    let place = rustix::fs::statvfs(&place.depot);
-    let recrits = place.map_or(0, |s| {
-        let octets = |blocs: u64| blocs.saturating_mul(s.f_frsize);
-        a_recrire(octets(s.f_bavail), octets(s.f_blocks))
-    });
+    let recrits = support.libre().map_or(0, |(l, t)| a_recrire(l, t));
     let bornes = Bornes {
         temps: m.temps,
         recrits,
@@ -210,7 +207,7 @@ pub(super) fn servir(
             },
         )
     });
-    let fait = fait.map_err(|e| echec(&e))?;
+    let fait = fait.map_err(|e| coupure(&e).unwrap_or_else(|| echec(&e)))?;
     voix.dire(&Nouvelle::Menage(Box::new(fait.into())))
 }
 
@@ -554,7 +551,7 @@ impl Coffre {
         let Ok(_en_cours) = self.entrer().await else {
             return Fin::Faite;
         };
-        let siens = self.disques_ici().into_iter();
+        let siens = self.disques_a_nous().into_iter();
         let Some(d) = siens.filter_map(|(_, d)| d).find(|d| d.name == *disque) else {
             return Fin::Faite;
         };
@@ -618,12 +615,20 @@ impl Coffre {
         let acces = acces.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
         let (fiche, generation, machine) = {
             let state = self.state.read();
-            let fiche = Fiche::lire(&state, &d.name);
+            let fiche = Fiche::de(&state, d, ici);
             (fiche, generation(&state), nom_machine(&state, ici))
         };
+        let voisine = self.voisine(&self.state.read(), d)?;
         if fiche.id.is_none() || (fiche.machine, fiche.numero) != (ici, acces.numero) {
             return Ok(None);
         }
+        let porte = match &voisine {
+            Some(h) => {
+                let vers = self.ouvrir_loin(h, d, acces.numero, But::Menage, self.delais.muet);
+                Some(vers.await?)
+            }
+            None => None,
+        };
         let Lieu::Vm { dossier, .. } = &d.lieu;
         let mission = Mission {
             usage: Usage::Menage,
@@ -640,9 +645,10 @@ impl Coffre {
             volumes: vec![],
             donnees: vec![],
             battement: BATTEMENT.min(self.delais.muet / 5),
+            loin: None,
+            tenir: Tenir::default(),
         };
-        let reponse = self.delais.reponse;
-        let mut e = self.lanceur.lancer(mission, None, tour, reponse).await?;
+        let mut e = self.lancer_vers(porte, mission, None, tour).await?;
         match e.lire().await {
             Ok(Nouvelle::Disque) => e.muet = self.delais.muet,
             r => return Err(refus(r)),

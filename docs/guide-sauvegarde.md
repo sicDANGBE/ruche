@@ -64,7 +64,9 @@ sudo ruche apply -f coffre.toml
   [Autres horaires](#laisser-ruche-copier).
 
 Un disque branché au serveur ne protège ni du feu, ni du vol, ni d'un pirate devenu root. Ayez-en
-deux, et gardez-en toujours un ailleurs.
+deux, et gardez-en toujours un ailleurs. Avec une seconde machine reliée, copiez aussi
+[sur son disque](reference-sauvegarde.md#sur-le-disque-dune-autre-machine) : la première, même piratée,
+ne peut pas y détruire ses anciennes copies.
 
 ## 2. Dire quoi copier
 
@@ -306,10 +308,10 @@ n'abîme pas celles d'avant.
 
 ## 7. Limites
 
-**Pas encore là** : les copies sur une autre machine, NFS ou S3, et les essais de restauration
-automatiques. Donc :
+**Pas encore là** : les copies sur NFS ou S3, et les essais de restauration automatiques.
 
-- **un pirate devenu root efface aussi le disque branché** : gardez-en un débranché.
+**Un pirate devenu root efface aussi le disque branché** : gardez-en un débranché, ou copiez aussi
+[sur une autre machine](reference-sauvegarde.md#sur-le-disque-dune-autre-machine).
 
 **Le format**
 

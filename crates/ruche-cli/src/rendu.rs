@@ -10,6 +10,14 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 use ruche_journal::{Entry, Level};
 
+/// Lit une date d'ici, avec ou sans heure, en secondes Unix.
+pub(crate) fn lire_date(s: &str) -> Result<u64, String> {
+    let lue = s.parse::<jiff::civil::DateTime>().ok();
+    let lue = lue.and_then(|d| d.to_zoned(TimeZone::system()).ok());
+    lue.and_then(|z| u64::try_from(z.timestamp().as_second()).ok())
+        .ok_or_else(|| "écrivez 2026-12-20, ou \"2026-12-20 14:30\"".into())
+}
+
 /// Quand mettre un journal en forme et en couleur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Couleur {
@@ -465,6 +473,18 @@ pub(crate) fn service_line(s: Screen, line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_date_is_read_with_or_without_the_hour() {
+        let jour = lire_date("2026-12-20").unwrap();
+        assert_eq!(lire_date("2026-12-20 14:30").unwrap(), jour + 52_200);
+        for faux in ["hier", "20/12/2026", "1900-01-01", ""] {
+            assert!(
+                lire_date(faux).unwrap_err().contains("2026-12-20"),
+                "{faux}"
+            );
+        }
+    }
 
     const PLAIN: Screen = Screen {
         pretty: true,

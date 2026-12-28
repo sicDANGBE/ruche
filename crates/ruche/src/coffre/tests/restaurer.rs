@@ -67,6 +67,7 @@ pub(super) fn demande(service: &str) -> Restauration {
         copie: None,
         depuis: None,
         annuler: false,
+        avant: None,
     }
 }
 

@@ -25,11 +25,14 @@ pub(crate) struct Demande<'a> {
     pub(crate) copie: Option<&'a str>,
     pub(crate) depuis: Option<&'a ruche_core::Name>,
     pub(crate) annuler: bool,
+    /// Secondes Unix.
+    pub(crate) avant: Option<u64>,
 }
 
 pub(crate) async fn run(api: &ApiClient, d: &Demande<'_>) -> ExitCode {
     let (nom, ns) = (d.service, d.namespace);
-    let corps = json!({ "copie": d.copie, "depuis": d.depuis, "annuler": d.annuler });
+    let corps =
+        json!({ "copie": d.copie, "depuis": d.depuis, "annuler": d.annuler, "avant": d.avant });
     let chemin = format!("/v1/restaurer/{ns}/{nom}");
     let io = match api.session(&chemin, &corps).await {
         Ok(Ok(io)) => io,

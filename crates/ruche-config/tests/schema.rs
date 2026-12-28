@@ -133,7 +133,7 @@ debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] 
             vec!["namespace = \"a\"\npersonne = \"b\"\ndroits = [\"admin\"]\n".to_owned()]
         }
         Kind::Disque => [
-            "heure = \"03:00\"\nfuseau = \"UTC\"\njours = [\"lundi\"]\n",
+            "debit_max = \"5Mi\"\npart_max = 50\nheure = \"03:00\"\nfuseau = \"UTC\"\njours = [\"lundi\"]\n",
             "toutes_les = \"6h\"\n",
         ]
         .map(|quand| {
