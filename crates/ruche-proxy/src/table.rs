@@ -20,6 +20,8 @@ pub struct HttpsRoute {
     pub http: HttpMode,
     /// Instances prêtes.
     pub upstreams: Vec<SocketAddr>,
+    /// Machines qui y répondent ; vide si c'est celle-ci.
+    pub machines: Vec<u64>,
 }
 
 /// Porte TLS sur port dédié.
@@ -37,6 +39,8 @@ pub struct TlsRoute {
     pub client_cert: bool,
     /// Instances prêtes.
     pub upstreams: Vec<SocketAddr>,
+    /// Machines qui y répondent ; vide si c'est celle-ci.
+    pub machines: Vec<u64>,
 }
 
 /// Une règle de sortie.
@@ -115,6 +119,32 @@ impl RouteTable {
             .iter()
             .filter(|r| r.host == host && path_matches(&r.path, path))
             .max_by_key(|r| r.path.len())
+    }
+
+    /// Machines qui servent `host` ; vide si c'est celle-ci, ou personne.
+    pub fn ailleurs(&self, host: &str) -> &[u64] {
+        // Une porte `tls` compte aussi : son certificat s'obtient par le 443.
+        let sites = self.https.iter().map(|r| (&r.host, &r.machines));
+        let dedies = self.tls.iter().map(|r| (&r.host, &r.machines));
+        let mut routes = sites
+            .chain(dedies)
+            .filter(|(h, _)| h.eq_ignore_ascii_case(host))
+            .map(|(_, m)| m.as_slice());
+        let premiere = routes.next().unwrap_or_default();
+        if routes.any(<[u64]>::is_empty) {
+            return &[];
+        }
+        premiere
+    }
+
+    /// Vrai si une porte du cluster répond à ce nom, sur ce port.
+    pub fn repond(&self, host: &str, port: u16) -> bool {
+        let mut sites = self.https.iter().filter(|r| r.host == host);
+        match port {
+            443 => sites.next().is_some(),
+            80 => sites.any(|r| r.http != HttpMode::Refuse),
+            p => self.tls_route(p).is_some_and(|r| r.host == host),
+        }
     }
 
     /// Le port 80 n'est ouvert que si une porte le demande explicitement.

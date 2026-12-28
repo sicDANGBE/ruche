@@ -21,6 +21,8 @@ use pingora_core::{Error, ErrorType, OrErr, Result};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+use crate::porche::{Octets, Relais, Tete, ouvrir};
+
 /// Le premier tour remplit la file du corps, le deuxième la vide ; un de plus
 /// au cas où la réponse est regardée avant.
 const TOURS: u8 = 3;
@@ -28,9 +30,42 @@ const TOURS: u8 = 3;
 /// Fait passer `peer` par une connexion neuve et patiente, jamais partagée
 /// avec les requêtes ordinaires.
 pub(crate) fn pour(peer: &mut HttpPeer) {
-    peer.options.custom_l4 = Some(Arc::new(Patient));
+    neuve(peer, 1, Patient);
+}
+
+fn neuve(peer: &mut HttpPeer, groupe: u64, par: impl Connect + Send + Sync + 'static) {
+    peer.options.custom_l4 = Some(Arc::new(par));
     peer.options.idle_timeout = Some(Duration::ZERO);
-    peer.group_key = 1;
+    peer.group_key = groupe;
+}
+
+/// Fait passer `peer` par une autre machine du cluster. Connexion neuve à
+/// chaque fois : elle porte l'adresse du visiteur.
+pub(crate) fn passer(peer: &mut HttpPeer, relais: Arc<dyn Relais>, machines: Vec<u64>, tete: Tete) {
+    let par = Passeur {
+        relais,
+        machines,
+        tete,
+    };
+    neuve(peer, 2, par);
+}
+
+#[derive(Debug)]
+struct Passeur {
+    relais: Arc<dyn Relais>,
+    machines: Vec<u64>,
+    tete: Tete,
+}
+
+#[async_trait]
+impl Connect for Passeur {
+    async fn connect(&self, _: &SocketAddr) -> Result<Stream> {
+        let io = ouvrir(&*self.relais, &self.machines, 0, self.tete)
+            .await
+            .or_err(ErrorType::ConnectError, "machine injoignable")?;
+        let flux = Flux { io, tours: TOURS };
+        Ok(VirtualSocketStream::new(Box::new(flux)).into())
+    }
 }
 
 #[derive(Debug)]
@@ -46,18 +81,21 @@ impl Connect for Patient {
             .await
             .or_err(ErrorType::ConnectError, "service injoignable")?;
         let _ = tcp.set_nodelay(true);
-        let flux = Flux { tcp, tours: TOURS };
+        let flux = Flux {
+            io: tcp,
+            tours: TOURS,
+        };
         Ok(VirtualSocketStream::new(Box::new(flux)).into())
     }
 }
 
 #[derive(Debug)]
-struct Flux {
-    tcp: TcpStream,
+struct Flux<S> {
+    io: S,
     tours: u8,
 }
 
-impl AsyncRead for Flux {
+impl<S: AsyncRead + Unpin> AsyncRead for Flux<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -68,31 +106,29 @@ impl AsyncRead for Flux {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        Pin::new(&mut self.tcp).poll_read(cx, buf)
+        Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
 
-impl AsyncWrite for Flux {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Flux<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.tcp).poll_write(cx, buf)
+        Pin::new(&mut self.io).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.tcp).poll_flush(cx)
+        Pin::new(&mut self.io).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.tcp).poll_shutdown(cx)
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
-impl VirtualSocket for Flux {
-    fn set_socket_option(&self, opt: VirtualSockOpt) -> std::io::Result<()> {
-        match opt {
-            VirtualSockOpt::NoDelay => self.tcp.set_nodelay(true),
-            _ => Ok(()),
-        }
+impl<S: Octets> VirtualSocket for Flux<S> {
+    /// Rien à régler : `nodelay` l'est à la connexion.
+    fn set_socket_option(&self, _: VirtualSockOpt) -> std::io::Result<()> {
+        Ok(())
     }
 }

@@ -318,7 +318,25 @@ pub fn visit(
     checkpoint: Option<Checkpoint>,
     f: &mut dyn FnMut(LoggedEntry),
 ) -> Result<VerifyReport, AuditError> {
-    let w = walk(path, limit, checkpoint, f)?;
+    finie(walk(path, limit, checkpoint, f)?, path)
+}
+
+/// Comme [`visit`], pour le journal d'une autre machine, lu dans `r` ; `nom`
+/// ne sert qu'aux messages. Elle peut être piratée : une ligne sans fin
+/// n'emplit pas la mémoire.
+pub fn visit_from(
+    r: &mut dyn BufRead,
+    nom: &Path,
+    checkpoint: Option<Checkpoint>,
+    f: &mut dyn FnMut(LoggedEntry),
+) -> Result<VerifyReport, AuditError> {
+    finie(walk_from(r, nom, LINE_MAX, checkpoint, f)?, nom)
+}
+
+/// Plus longue ligne admise d'une autre machine.
+const LINE_MAX: u64 = 1 << 20;
+
+fn finie(w: Walk, path: &Path) -> Result<VerifyReport, AuditError> {
     if w.unfinished {
         return Err(AuditError::Tampered {
             path: path.to_owned(),
@@ -342,18 +360,33 @@ fn walk(
     checkpoint: Option<Checkpoint>,
     f: &mut dyn FnMut(LoggedEntry),
 ) -> Result<Walk, AuditError> {
+    let file = File::open(path).map_err(|source| AuditError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    let mut r = BufReader::new(file.take(limit));
+    walk_from(&mut r, path, u64::MAX, checkpoint, f)
+}
+
+fn walk_from(
+    r: &mut dyn BufRead,
+    path: &Path,
+    line_max: u64,
+    checkpoint: Option<Checkpoint>,
+    f: &mut dyn FnMut(LoggedEntry),
+) -> Result<Walk, AuditError> {
     let io = |source| AuditError::Io {
         path: path.to_owned(),
         source,
     };
-    let mut r = BufReader::new(File::open(path).map_err(io)?.take(limit));
     let mut head = [0u8; 32];
     let (mut n, mut len, mut unfinished) = (0u64, 0u64, false);
     let mut checkpoint_seen = false;
     let mut raw = Vec::new();
     loop {
         raw.clear();
-        let read = r.read_until(b'\n', &mut raw).map_err(io)?;
+        let mut one = (&mut *r).take(line_max);
+        let read = one.read_until(b'\n', &mut raw).map_err(io)?;
         if read == 0 {
             break;
         }

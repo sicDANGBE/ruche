@@ -81,6 +81,17 @@ impl Drop for Pebble {
 }
 
 impl Pebble {
+    /// Client qui ne fait confiance qu'à l'autorité de Pebble.
+    pub async fn visiteur(&self) -> super::Client {
+        use rustls::pki_types::pem::PemObject;
+        let c = super::Client::new(&self.pki);
+        let pem = c.get(self.mgmt, "localhost", "/roots/0").await.unwrap();
+        let racine = rustls::pki_types::CertificateDer::from_pem_slice(pem.body.as_bytes());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(racine.unwrap()).unwrap();
+        super::Client { roots, ..c }
+    }
+
     /// Repart à vide, à la même adresse : Pebble garde tout en mémoire.
     pub async fn restart(&mut self) {
         let _ = self.child.kill();

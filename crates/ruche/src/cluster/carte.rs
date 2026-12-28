@@ -2,16 +2,31 @@
 
 use std::path::Path;
 
-use ruche_state::Store;
+use ruche_state::{Placement, Store};
 
-/// Adresses devinées : les noms de ses
-/// portes, publics, puis les adresses de ses cartes réseau.
-pub fn devinees(store: &Store, locales: &[std::net::Ipv4Addr], port: u16) -> Vec<String> {
-    let mut noms: Vec<String> = crate::edge::hosts(store).into_keys().collect();
-    noms.retain(|n| !n.starts_with("*."));
-    noms.truncate(4);
+/// Adresses où cette machine est sans doute joignable : les noms de ses
+/// portes, publics, puis les adresses de ses cartes réseau. En cluster, le nom
+/// d'un site mène à n'importe quelle entrée : seuls restent les noms sous
+/// lesquels les autres la connaissent déjà.
+pub fn devinees(
+    store: &Store,
+    connue: Option<&[String]>,
+    locales: &[std::net::Ipv4Addr],
+    port: u16,
+) -> Vec<String> {
+    let noms: Vec<String> = match connue {
+        Some(adresses) => {
+            let ip = |a: &str| a.parse::<std::net::SocketAddr>().is_ok();
+            adresses.iter().filter(|a| !ip(a)).cloned().collect()
+        }
+        None => crate::edge::hosts(store, &Placement::Seule)
+            .into_keys()
+            .filter(|n| !n.starts_with("*."))
+            .take(4)
+            .map(|n| format!("{n}:443"))
+            .collect(),
+    };
     noms.into_iter()
-        .map(|n| format!("{n}:443"))
         .chain(locales.iter().map(|a| format!("{a}:{port}")))
         .collect()
 }
@@ -71,8 +86,15 @@ mod tests {
         }
         let locales = ["192.168.1.4".parse().unwrap()];
         assert_eq!(
-            devinees(&s, &locales, 443),
+            devinees(&s, None, &locales, 443),
             ["blog.test:443", "site.test:443", "192.168.1.4:443"]
+        );
+        // Reliée, un nouveau site ne change pas sa carte ; une nouvelle
+        // adresse de carte réseau, si.
+        let connue = ["maison.test:443".into(), "192.168.1.9:443".into()];
+        assert_eq!(
+            devinees(&s, Some(&connue), &locales, 443),
+            ["maison.test:443", "192.168.1.4:443"]
         );
     }
 }
