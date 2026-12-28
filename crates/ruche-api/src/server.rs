@@ -540,6 +540,9 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         return r;
     }
     match (req.method().clone(), segs.as_slice()) {
+        (Method::GET, ["maj"]) => crate::noeud::versions(ctx, id, false).await,
+        (Method::GET, ["maj", "publiee"]) => crate::noeud::versions(ctx, id, true).await,
+        (Method::POST, ["maj"]) => crate::noeud::update(ctx, id, req).await,
         (Method::POST, ["acces"]) => crate::acces::ouvrir(ctx, id, req).await,
         (Method::GET | Method::PUT, ["acces", "exterieur"]) => {
             crate::acces::dehors(ctx, id, req).await
@@ -609,6 +612,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::PUT, ["noeuds", "maj"]) => crate::noeud::updates(ctx, id, req).await,
         (Method::PUT, ["noeuds", "ordre"]) => crate::noeud::order(ctx, id, req).await,
         (Method::PUT, ["noeuds", n, "role"]) => crate::noeud::role(ctx, id, n, req).await,
+        (Method::PUT, ["noeuds", n, "auto"]) => crate::noeud::auto(ctx, id, n, req).await,
         (Method::PUT, ["noeuds", n, "entree"]) => crate::noeud::entrance(ctx, id, n, req).await,
         (Method::PUT, ["noeuds", n, "port"]) => crate::noeud::port(ctx, id, n, req).await,
         (Method::DELETE, ["rejoindre"]) => crate::noeud::cancel(ctx, id).await,
@@ -722,7 +726,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/apply, /v1/ensemble, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
+                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/apply, /v1/ensemble, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
             ),
         ),
     }
@@ -1040,9 +1044,10 @@ pub(crate) async fn declare(
     let declared = levels(ctx);
     let mut refused = (ctx.validate)(&ctx.state.read(), &object);
     refused.extend(crate::placer::homonyme(&ctx.state.read(), &object));
-    if let Some(s) = object.programme() {
+    if object.programme().is_some() {
         // Avant l'image : inutile de la tirer pour une machine inconnue.
-        let placee = placement(ctx, key.kind, &mut s.clone());
+        let offres = offres(ctx).await;
+        let placee = placement(ctx, id, offres.as_deref(), &mut object.clone());
         refused.extend(placee.err().map(|d| *d));
     }
     let mut exceptions = vec![];
@@ -1067,8 +1072,6 @@ pub(crate) async fn declare(
                     exceptions = a.exceptions;
                     warnings.extend(a.warnings);
                     warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
-                    let etat = ctx.state.read();
-                    warnings.extend(crate::services::overpromised(ctx, &etat, &etat, s));
                 }
                 Err(d) => refused = d,
             }
@@ -1143,20 +1146,26 @@ pub(crate) async fn declare(
             return refuse(shown(refused)).await;
         }
     }
-    if let Some(s) = object.programme_mut() {
-        let avant = match placement(ctx, key.kind, s) {
-            Ok(c) => c,
+    if object.programme().is_some() {
+        let offres = offres(ctx).await;
+        let mut objet = object.clone();
+        let essai = match placement(ctx, id, offres.as_deref(), &mut objet) {
+            Ok(essai) => essai,
             // Le cluster a changé depuis le premier contrôle.
             Err(d) => return conflict(&d),
         };
-        warnings.extend(crate::placer::sans_machine(&ctx.state.read(), s));
-        warnings.extend(crate::placer::nom_coupe(&ctx.state.read(), s));
-        warnings.extend(crate::restaurer::unsaved(ctx, &ctx.state.read(), s));
-        // Sans effet tant que la déclaration n'est pas écrite.
-        if let Some(c) = avant
-            && let Err(e) = ctx.state.write(c).await
-        {
-            return crate::noeud::ecriture_refusee(&e);
+        // Vus de l'état tel qu'il sera.
+        let mut etat = ctx.state.read().copie();
+        for c in essai.avant {
+            etat.essayer(c);
+        }
+        etat.essayer(Command::Put(Box::new(objet.clone())));
+        if let Some(s) = objet.programme() {
+            let avant = ctx.state.read();
+            warnings.extend(crate::services::overpromised(ctx, &avant, &etat, s));
+            warnings.extend(crate::placer::sans_machine(&etat, s));
+            warnings.extend(crate::placer::nom_coupe(&etat, s));
+            warnings.extend(crate::restaurer::unsaved(ctx, &etat, s));
         }
     }
     if owner.is_some() {
@@ -1166,6 +1175,39 @@ pub(crate) async fn declare(
         }
     }
     put(ctx, id, action, object, exceptions, shown(warnings)).await
+}
+
+/// Attente de ce qu'une machine reliée peut recevoir.
+const PREMIER_RELEVE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Ce que chaque machine peut recevoir ; `None` : l'une d'elles ne saurait pas
+/// lire un choix de machine.
+pub(crate) async fn offres(ctx: &ApiContext) -> Option<Vec<crate::Offre>> {
+    let lot = Command::Lot {
+        attendu: 0,
+        objets: vec![],
+        retires: vec![],
+        blobs: vec![],
+    };
+    ctx.state.admet(&lot).ok()?;
+    // Une machine tout juste reliée n'a pas encore dit sa mémoire.
+    let debut = std::time::Instant::now();
+    loop {
+        let offres = ctx.noeuds.offres();
+        let muette = (offres.iter()).any(|o| o.presente && o.memoire.is_none());
+        if !muette || debut.elapsed() > PREMIER_RELEVE {
+            return Some(offres);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Ce qui s'écrit avec un service, contrôlé sur une révision.
+struct Essai {
+    revision: u64,
+    /// Historique du service, cette version comprise.
+    version: Option<(String, Vec<u8>)>,
+    avant: Vec<Command>,
 }
 
 /// Attend, un instant au plus, qu'une machine qui vient d'entrer dans un
@@ -1184,11 +1226,93 @@ pub(crate) async fn etat_recu(ctx: &ApiContext) {
 
 fn placement(
     ctx: &ApiContext,
-    kind: Kind,
-    s: &mut ruche_config::ServiceSpec,
-) -> Result<Option<Command>, Box<ruche_config::Diagnostic>> {
+    id: &Identity,
+    offres: Option<&[crate::Offre]>,
+    objet: &mut Object,
+) -> Result<Essai, Box<ruche_config::Diagnostic>> {
     let etat = ctx.state.read();
-    crate::placer::placer(&etat, &ctx.state.placement(&etat), kind, s)
+    let kind = objet.key().kind;
+    let avant = match objet.programme_mut() {
+        Some(s) => crate::placer::placer(&etat, &ctx.state.placement(&etat), kind, offres, s)?,
+        None => vec![],
+    };
+    let version = match objet {
+        Object::Service(s) => crate::historique::noter(&etat, s, id),
+        _ => None,
+    };
+    Ok(Essai {
+        revision: etat.revision(),
+        version,
+        avant,
+    })
+}
+
+/// Essais d'une écriture que d'autres devancent.
+const REPRISES: usize = 20;
+
+/// Écrit un objet. Un service ou une tâche s'écrit d'un coup avec la machine choisie, sur
+/// l'état où elle l'a été : deux machines ne choisissent pas chacune la leur.
+async fn ecrire(ctx: &ApiContext, id: &Identity, object: Object) -> Result<u64, Response<Body>> {
+    let cle = object.key();
+    if object.programme().is_none() {
+        return match ctx.state.write(Command::Put(Box::new(object))).await {
+            Ok(Applied::Put { revision }) => Ok(revision),
+            Ok(other) => Err(inattendue(&other)),
+            Err(e) => Err(crate::noeud::ecriture_refusee(&e)),
+        };
+    }
+    let offres = offres(ctx).await;
+    for _ in 0..REPRISES {
+        let mut objet = object.clone();
+        let essai = placement(ctx, id, offres.as_deref(), &mut objet)
+            .map_err(|d| coded(StatusCode::CONFLICT, d.code, d.message, d.help.as_deref()))?;
+        let (cmd, a_noter) = match essai.avant.is_empty() {
+            true => (Command::Put(Box::new(objet)), essai.version),
+            false => {
+                let mut blobs = crate::placer::blobs(essai.avant);
+                blobs.extend(essai.version);
+                let lot = Command::Lot {
+                    attendu: essai.revision,
+                    objets: vec![objet],
+                    retires: vec![],
+                    blobs,
+                };
+                (lot, None)
+            }
+        };
+        match ctx.state.write(cmd).await {
+            Ok(Applied::Put { revision } | Applied::Lot { revision }) => {
+                // Le service est déjà en place : une version non notée se
+                // retrouve au changement suivant.
+                if let Some((key, value)) = a_noter
+                    && let Err(e) = ctx.state.write(Command::PutBlob { key, value }).await
+                {
+                    ruche_journal::warn!("{cle} : version non gardée : {e}");
+                }
+                return Ok(revision);
+            }
+            // L'état de cette machine suit celui du maître d'un instant.
+            Ok(Applied::Perime { .. }) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Ok(other) => return Err(inattendue(&other)),
+            Err(e) => return Err(crate::noeud::ecriture_refusee(&e)),
+        }
+    }
+    Err(coded(
+        StatusCode::CONFLICT,
+        "R1534",
+        "l'état du cluster change sans cesse : rien n'a été écrit",
+        Some("relancez `ruche apply`"),
+    ))
+}
+
+fn inattendue(r: &Applied) -> Response<Body> {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("réponse inattendue : {r:?}"),
+        None,
+    )
 }
 
 /// Vrai si ce secret garde la valeur déjà chiffrée.
@@ -1270,22 +1394,11 @@ pub(crate) async fn put(
             json!({ "key": target, "revision": old.revision, "avertissements": warnings }),
         );
     }
-    let versions = match &object {
-        Object::Service(s) => crate::historique::noter(&ctx.state.read(), s, id),
-        _ => None,
-    };
-    match ctx.state.write(Command::Put(Box::new(object))).await {
-        Ok(Applied::Put { revision }) => {
+    match ecrire(ctx, id, object).await {
+        Ok(revision) => {
             // Une clé retirée puis remise redemande un code.
             if let Some((p, cles)) = &cles {
                 ctx.acces.oublier(p, cles);
-            }
-            // Le service est déjà en place : une version non notée se retrouve
-            // au changement suivant.
-            if let Some((key, value)) = versions
-                && let Err(e) = ctx.state.write(Command::PutBlob { key, value }).await
-            {
-                ruche_journal::warn!("{target} : version non gardée : {e}");
             }
             if let Some(old) = before
                 && let Err(e) =
@@ -1299,14 +1412,9 @@ pub(crate) async fn put(
                 json!({ "key": target, "revision": revision, "avertissements": warnings }),
             )
         }
-        Ok(other) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("réponse inattendue : {other:?}"),
-            None,
-        ),
-        Err(e) => {
+        Err(r) => {
             note(ctx, id, action, &target, Outcome::Erreur).await;
-            crate::noeud::ecriture_refusee(&e)
+            r
         }
     }
 }

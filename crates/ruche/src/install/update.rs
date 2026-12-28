@@ -53,6 +53,14 @@ fn derniere(location: &str) -> Option<&str> {
     version(v).map(|_| v)
 }
 
+/// Dernière version publiée.
+pub async fn publiee(web: &Puller) -> Result<Version, String> {
+    let to = web.location(&format!("{}/latest", source())).await?;
+    derniere(&to)
+        .and_then(version)
+        .ok_or_else(|| format!("version illisible dans {to}"))
+}
+
 fn source() -> String {
     std::env::var("RUCHE_URL").unwrap_or_else(|_| SOURCE.into())
 }
@@ -218,12 +226,7 @@ pub async fn update(a: &UpdateArgs, socket: &Path) -> Result<(), String> {
     let ici = env!("CARGO_PKG_VERSION");
     let voulue = match &a.version {
         Some(v) => v.trim_start_matches('v').to_owned(),
-        None => {
-            let to = web.location(&format!("{source}/latest")).await?;
-            derniere(&to)
-                .ok_or_else(|| format!("version illisible dans {to}"))?
-                .to_owned()
-        }
+        None => ecrite(publiee(&web).await?),
     };
     let cible = version(&voulue)
         .ok_or_else(|| format!("`{voulue}` n'est pas un numéro de version, comme 0.4.1"))?;

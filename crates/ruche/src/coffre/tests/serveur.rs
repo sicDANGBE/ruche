@@ -5,13 +5,14 @@
 use std::collections::BTreeMap;
 
 use ruche_config::Object;
-use ruche_lien::{ClePublique, Identite};
-use ruche_state::{Forme, Registre, StateNode, VolumeKey};
+use ruche_lien::{ClePublique, Identite, Role};
+use ruche_state::{Command, Forme, Registre, StateNode, Store, VolumeKey};
 
 use super::restaurer::suite;
 use super::*;
 use crate::coffre::serveur::{
-    Avancement, Contenu, Etape, PAR, Place, Suite, Volumes, cluster_refuse, d_un_cluster, trouver,
+    Avancement, Contenu, Etape, PAR, Place, Suite, Volumes, attendus, cluster_refuse, d_un_cluster,
+    magasin, trouver,
 };
 use crate::keyring::Keyring;
 
@@ -579,6 +580,62 @@ async fn lost_cluster_comes_back_on_one_machine() {
     let (v, code) = m.suite(Value::Null).await;
     assert_eq!(code, 0, "{v}");
     assert_eq!(m.lu("site").as_deref(), Some("bonjour"));
+}
+
+/// Celui que Ruche avait placé ailleurs n'y tient pas : il vient sur le serveur
+/// neuf, sans nommer la machine perdue.
+#[test]
+fn a_service_placed_by_ruche_comes_to_the_new_server() {
+    let k = |b| ClePublique::depuis([b; 32]);
+    let mut r = Registre::nouveau("ici".parse().unwrap(), k(1), vec![]);
+    r.ajouter("pc".parse().unwrap(), k(2), Role::Confiance, vec![]);
+    r.fondateur = 2;
+    let mut s = Store::new(ruche_state::Bus::new(4));
+    s.apply(r.ecriture());
+    let lire = |nom: &str, fin: &str| {
+        let t = format!(
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"{nom}\"\nnamespace = \"a/x\"\n[image]\nref = \"docker.io/x/y@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n{fin}",
+            "0".repeat(64)
+        );
+        ruche_config::load(Path::new("t"), &t).unwrap().object
+    };
+    let tache = |nom: &str, fin: &str| {
+        let t = format!(
+            "api = \"ruche/v1\"\nkind = \"tache\"\nname = \"{nom}\"\nnamespace = \"a/x\"\n[image]\nref = \"docker.io/x/y@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[horaire]\ntoutes_les = \"1h\"\n{fin}",
+            "0".repeat(64)
+        );
+        ruche_config::load(Path::new("t"), &t).unwrap().object
+    };
+    for o in [
+        lire("web", ""),
+        lire("base", "[volumes.d]\npath = \"/d\"\n"),
+        tache("menage", ""),
+        tache("copie", "[volumes.d]\npath = \"/d\"\n"),
+    ] {
+        s.apply(Command::Put(Box::new(o)));
+    }
+    let (ns, web) = ("a/x".parse().unwrap(), "web".parse().unwrap());
+    s.apply(Command::choisir(&ns, &web, Some(2)));
+    let etat = s.snapshot();
+    let siens = attendus(&etat, 1);
+    assert_eq!(siens.keys().collect::<Vec<_>>(), ["a/x/web"]);
+    let mut etat = etat;
+    etat.nommer_machine(&"pc".parse().unwrap());
+    let node = |nom: &str| {
+        let s = crate::coffre::serveur::services(&etat)
+            .find(|s| s.name.as_str() == nom)
+            .unwrap();
+        s.node.as_ref().map(ToString::to_string)
+    };
+    assert_eq!((node("web"), node("base")), (None, Some("pc".into())));
+    // Une tâche sans volume tourne ici ; les données de l'autre sont restées là-bas.
+    let machine = |nom: &str| {
+        let m = magasin(&etat);
+        let t = m.programmes(None).find(|s| s.name.as_str() == nom);
+        t.unwrap().node.as_ref().map(ToString::to_string)
+    };
+    assert_eq!(machine("menage"), None);
+    assert_eq!(machine("copie"), Some("pc".into()));
 }
 
 /// Le cluster a gardé son état : il n'est pas touché, seuls les volumes perdus

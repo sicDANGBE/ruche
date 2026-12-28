@@ -286,18 +286,31 @@ async fn planifier(
     }
 
     // L'état final. Les namespaces d'abord, parents avant enfants : le niveau
-    // d'images de chacun dépend de celui de son parent.
+    // d'images de chacun dépend de celui de son parent. Les services dont la
+    // machine est dite avant ceux que Ruche place : ils prennent leur place, et
+    // attirent ceux de leur projet. Puis les plus gros.
+    let services = objets.iter().any(|o| matches!(o, Object::Service(_)));
+    let offres = match services {
+        true => crate::server::offres(ctx).await,
+        false => None,
+    };
     let mut apres = avant.copie();
     let mut ordre: Vec<usize> = (0..lus.len()).collect();
     ordre.sort_by_key(|i| match &objets[*i] {
-        Object::Namespace(n) => n.path.segments().len(),
-        _ => usize::MAX,
+        Object::Namespace(n) => (0, n.path.segments().len() as u64),
+        Object::Service(s) if s.se_place() => (3, u64::MAX - crate::services::promised_to(s)),
+        Object::Service(_) | Object::Tache(_) => (2, 0),
+        _ => (1, 0),
     });
     for i in ordre {
         let (o, l) = (&mut objets[i], &lus[i]);
-        match regler(ctx, avant, &apres, o).await {
+        match regler(ctx, avant, &apres, offres.as_deref(), o).await {
             Ok((w, b)) => {
                 avertis.extend(w.into_iter().map(|w| l.montrer(w)));
+                for (key, value) in &b {
+                    let (key, value) = (key.clone(), value.clone());
+                    apres.essayer(Command::PutBlob { key, value });
+                }
                 blobs.extend(b);
             }
             Err(e) => refus.push(l.montrer(*e)),
@@ -412,6 +425,7 @@ async fn regler(
     ctx: &ApiContext,
     avant: &Store,
     apres: &Store,
+    offres: Option<&[crate::Offre]>,
     o: &mut Object,
 ) -> Result<Reglage, Box<Diagnostic>> {
     let cle = o.key();
@@ -425,14 +439,12 @@ async fn regler(
             Ok((w, vec![]))
         }
         (o @ (Object::Service(_) | Object::Tache(_)), _) => {
-            let place = ctx.state.placement(avant);
+            let place = ctx.state.placement(apres);
             let Some(s) = o.programme_mut() else {
                 return Ok(Reglage::default());
             };
-            Ok(match crate::placer::placer(avant, &place, cle.kind, s)? {
-                Some(Command::PutBlob { key, value }) => (vec![], vec![(key, value)]),
-                _ => Reglage::default(),
-            })
+            let ordres = crate::placer::placer(apres, &place, cle.kind, offres, s)?;
+            Ok((vec![], crate::placer::blobs(ordres)))
         }
         (Object::Secret(s), Some(Object::Secret(vieux))) => {
             let w = crate::secret::keep_value(s, vieux.clone());
