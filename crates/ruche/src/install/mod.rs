@@ -280,8 +280,22 @@ async fn sans_parts(api: &ApiClient) -> bool {
     v["attend"].is_string() || noeuds.any(|n| n["ici"] == true && n["role"] == "temoin")
 }
 
+/// Attend que Ruche réponde au poste : systemd rend la main avant.
+async fn attendre_ecoute(a: std::net::SocketAddr) -> Result<(), String> {
+    let debut = Instant::now();
+    while tokio::net::TcpStream::connect(a).await.is_err() {
+        if debut.elapsed() > Duration::from_secs(60) {
+            return Err(format!(
+                "Ruche est installé mais n'écoute pas sur {a} : voir `journalctl -u ruche -n 50`"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
 /// Dit comment créer la clé maître depuis le poste.
-fn attendre_init(data: &Path, ecoute: EcouteAdmin) -> Result<(), String> {
+async fn attendre_init(data: &Path, ecoute: EcouteAdmin) -> Result<(), String> {
     let cle = ruche_lien::Identite::ouvrir(data)
         .map_err(|e| e.to_string())?
         .cle();
@@ -307,6 +321,14 @@ fn attendre_init(data: &Path, ecoute: EcouteAdmin) -> Result<(), String> {
 Reliez-la plutôt à une machine de chez vous : `--rejoindre <sa carte>`"
                 .into(),
         );
+    }
+    let ici = match ecoute {
+        EcouteAdmin::Fixe(a) => Some(a),
+        _ => (locales.iter().find(|a| ruche_cli::privee((**a).into())))
+            .map(|a| std::net::SocketAddr::new((*a).into(), port)),
+    };
+    if let Some(a) = ici {
+        attendre_ecoute(a).await?;
     }
     let empreinte = cle.empreinte();
     let carte = ruche_lien::Carte { cle, adresses };
@@ -464,7 +486,7 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         if let (Some(cle), None) = (admin, &a.rejoindre) {
             premier::attendre_cle(data, &cle)?;
             run("systemctl", &["start", "ruche.service"])?;
-            return attendre_init(data, ecoute);
+            return attendre_init(data, ecoute).await;
         }
         premier::renoncer(data)?;
         if a.rejoindre.is_some() {

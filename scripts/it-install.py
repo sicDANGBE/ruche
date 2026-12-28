@@ -473,7 +473,8 @@ def sans_ssh(ligne, dossier):
     nom = ajout[2]
     empreinte = re.search(r"cette empreinte : (\S+)", r)[1]
     assert empreinte in sh(f"{env} {ajout[1]}")
-    assert "R1807" in sh(f"{env} --sur {nom} status", 1)
+    r = sh(f"{env} --sur {nom} status 2>&1", 1)
+    assert "R1807" in r, r
     assert "attend sa clé" in sh("ruche doctor", 2)
     t = terminal("ruche install")
     assert ajout[1] in fin(t).replace("\r\n", "\n"), "relancer sur place continue d'attendre"
