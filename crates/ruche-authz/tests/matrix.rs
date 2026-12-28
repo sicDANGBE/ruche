@@ -184,6 +184,20 @@ fn matrix_row_policy() {
 }
 
 #[test]
+fn matrix_row_disks() {
+    let ecrire = |i: &Identity, v: Verb, ns: &str| allowed(i, v, Kind::Disque, ns);
+    for v in [Verb::Write, Verb::Delete] {
+        let p = id(Role::PlatformAdmin, "plateforme");
+        assert!(ecrire(&p, v, "plateforme"));
+        for i in [id(Role::ProjectAdmin, "a"), id(Role::Member, "a/x")] {
+            for ns in ["plateforme", "a", "a/x"] {
+                assert!(!ecrire(&i, v, ns), "{ns}");
+            }
+        }
+    }
+}
+
+#[test]
 fn matrix_row_workloads() {
     for k in [
         Kind::Service,

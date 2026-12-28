@@ -2,12 +2,14 @@
 
 #[path = "common/noeuds.rs"]
 mod noeuds;
+#[path = "restaurer_cluster/mod.rs"]
+mod restaurer;
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,21 @@ use noeuds::*;
 use ruche_lien::{Attente, ClePublique, Flux, Identite, Lien, Machine as Autre, Role};
 use ruche_state::{Options, Registre, StateNode};
 use serde_json::Value;
+
+/// Lance une commande avec 2 parts de la clé maître que `de` a créée.
+fn avec_parts(m: &Machine, args: &[&str], de: &Machine) -> Output {
+    let dit = std::fs::read_to_string(de.data.with_extension("parts")).unwrap();
+    let parts = dit.split_whitespace().filter(|p| p.starts_with("RUCHE1-"));
+    let parts: Vec<&str> = parts.take(2).collect();
+    let mut c = m.commande();
+    let piped = c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = piped.stderr(Stdio::piped()).spawn().unwrap();
+    let texte = format!("{}\n", parts.join("\n"));
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(texte.as_bytes()).unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
 
 fn duo(d: &Path) -> (Machine, Machine) {
     (Machine::neuve(d, "a"), Machine::neuve(d, "b"))
@@ -146,6 +163,78 @@ fn join_needs_unlock_when_services_exist() {
     refuse(&o, "R1503");
     assert!(err(&o).contains("ruche unlock"), "{}", err(&o));
     assert!(b.ok(&["node"]).contains("seule"));
+}
+
+fn disque(machine: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"coffre\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"{machine}\"\ndossier = \"/mnt/coffre\"\nusage = \"sauvegarde\"\n"
+    )
+}
+
+/// Sa clé de copie resterait derrière elle : ses copies, illisibles.
+#[test]
+fn join_refused_when_it_has_backups() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    b.appliquer(&disque("pc"));
+    let refus = |quoi: &str| {
+        let o = b.ruche(&["join", &a.carte(&[])]);
+        refuse(&o, "R1503");
+        assert!(err(&o).contains(quoi), "{}", err(&o));
+    };
+    refus("disque de sauvegarde");
+    let ouvrir = avec_parts(&b, &["unlock"], &b);
+    assert!(ouvrir.status.success(), "{}", err(&ouvrir));
+    let o = avec_parts(&b, &["sauvegarde", "cle"], &b);
+    assert!(o.status.success(), "{}", err(&o));
+    // Sans le disque, la clé reste.
+    b.ok(&["delete", "disque", "coffre", "-n", "plateforme"]);
+    refus("clé de copie");
+    assert!(b.ok(&["node"]).contains("seule"));
+}
+
+/// Machine perdue, disque sauvé : une autre donne son mot de passe.
+#[test]
+fn another_machine_gives_the_copy_password() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    relier(&[&a, &b], &["pc"]);
+    let f = d.path().join("disque.toml");
+    std::fs::write(&f, disque("pc")).unwrap();
+    let f = f.to_str().unwrap();
+    jusqua("version de pc connue", || {
+        a.ruche(&["apply", "-f", f]).status.success()
+    });
+    let nom_a = mon_nom(&a);
+    let cle = ["sauvegarde", "cle"];
+    let autre = |nom: &str| avec_parts(&a, &[&cle[..], &["--machine", nom]].concat(), &a);
+    // Seule la machine crée la sienne.
+    refuse(&autre("pc"), "R1719");
+    refuse(&autre("inconnue"), "R1719");
+    for m in [&a, &b] {
+        jusqua("ouverte", || {
+            avec_parts(m, &["unlock"], &a).status.success()
+        });
+    }
+    let mots = [&a, &b].map(|m| {
+        jusqua("clé", || avec_parts(m, &cle, &a).status.success());
+        avec_parts(m, &cle, &a).stdout
+    });
+    assert_ne!(mots[0], mots[1]);
+    let o = autre(&nom_a);
+    assert_eq!(o.stdout, mots[0], "{}", err(&o));
+    let o = autre("pc");
+    assert_eq!(o.stdout, mots[1], "{}", err(&o));
+    let (data, port) = (b.data.clone(), b.port);
+    drop(b);
+    assert_eq!(autre("pc").stdout, mots[1], "machine perdue");
+    // Sortie du cluster, elle n'a plus de nom : son numéro suffit.
+    let b = Machine::demarrer(data, port);
+    jusqua("reliée", || a.presentes() == 2);
+    b.ok(&["node", "evict", "pc"]);
+    jusqua("a seule", || a.noeuds().len() == 1);
+    refuse(&autre("pc"), "R1719");
+    assert_eq!(autre("2").stdout, mots[1]);
 }
 
 #[test]

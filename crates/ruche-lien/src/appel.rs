@@ -158,6 +158,15 @@ pub(crate) async fn joindre(
     Err(LienError::Absente)
 }
 
+/// Vrai si la machine `cle` répond à l'une de ces adresses. Elle prouve sa clé
+/// avant de regarder qui appelle : pas besoin d'être dans son registre.
+pub async fn repond(cle: ClePublique, adresses: &[String]) -> bool {
+    match Identite::passagere() {
+        Some(moi) => joindre(&moi, cle, None, adresses, false).await.is_ok(),
+        None => false,
+    }
+}
+
 /// Le contrôle passe avant les copies de données dans la file de la machine.
 pub(crate) fn prioriser(fil: &Fil) {
     let _ = setsockopt(fil, Priority, &6);

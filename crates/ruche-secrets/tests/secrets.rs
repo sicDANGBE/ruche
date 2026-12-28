@@ -167,3 +167,30 @@ fn check_is_replaced_in_one_step() {
     assert_eq!(ruche_secrets::MasterCheck::load(&path).unwrap(), b);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+/// Une clé de projet passe de la clé maître à la clé de copie, puis à une autre
+/// clé maître, sans rien perdre.
+#[test]
+fn copy_key_carries_project_keys_across_a_rekey() {
+    use ruche_secrets::{cle_de_copie, opens, rewrap};
+    let (old, _, _) = init_master().unwrap();
+    let (new, _, _) = init_master().unwrap();
+    let copie = new_namespace_key(&old).unwrap();
+    let projet = new_namespace_key(&old).unwrap();
+    let sealed = seal(&old, &projet, b"x", &key("a/x")).unwrap();
+
+    let dans_la_copie = rewrap(&old, &cle_de_copie(&old, &copie).unwrap(), &projet).unwrap();
+    assert!(!opens(&old, &dans_la_copie), "les anciennes parts seules");
+
+    let copie = rewrap(&old, &new, &copie).unwrap();
+    let cle = cle_de_copie(&new, &copie).unwrap();
+    let rendue = rewrap(&cle, &new, &dans_la_copie).unwrap();
+    assert_eq!(
+        &open(&new, &rendue, &sealed, &key("a/x")).unwrap()[..],
+        b"x"
+    );
+    assert!(cle_de_copie(&old, &copie).is_err());
+    let autre = new_namespace_key(&new).unwrap();
+    let autre = cle_de_copie(&new, &autre).unwrap();
+    assert!(!opens(&autre, &dans_la_copie), "une clé par machine");
+}

@@ -7,6 +7,7 @@ mod cible;
 mod cle;
 mod complete;
 mod debug;
+mod disque;
 mod ecoute;
 mod ensemble;
 mod explain;
@@ -22,7 +23,10 @@ mod monitor;
 mod noeud;
 mod plan;
 mod rendu;
+mod restaurer;
+mod sauvegarde;
 mod secret;
+mod serveur;
 mod status;
 
 pub use ecoute::{EcouteAdmin, PORT_ADMIN, privee};
@@ -48,10 +52,12 @@ pub use complete::{Shell, complete_from_env};
 pub use complete::{files as completion_files, refresh as refresh_completion};
 pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
-pub use master::{read_shares, send as send_shares, show as show_shares};
+pub use master::{line as saisir, read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
 pub use noeud::{regler_maj, rejoindre};
-pub use rendu::Couleur;
+pub use rendu::{Couleur, jour};
+pub use sauvegarde::montrer as montrer_cle_copies;
+pub use serveur::{montrer as montrer_serveur, suivre as suivre_serveur};
 
 /// Socket de l'API locale par défaut.
 pub const DEFAULT_SOCKET: &str = "/run/ruche/api.sock";
@@ -180,6 +186,100 @@ pub enum Commande {
     /// Une copie du disque faite avant le changement s'ouvre toujours avec les
     /// anciennes parts : voir docs/guide-demarrage.md.
     Rekey,
+    /// Montre où en sont les copies des services, ou les lance.
+    ///
+    /// « Copie locale » : sur un disque de cette machine. « Copie ailleurs » : sur
+    /// celui d'une autre. La date est celle de la dernière copie écrite.
+    #[command(after_help = "Exemples :
+  sudo ruche sauvegarde                             où en est chaque service
+  sudo ruche sauvegarde lister base -n maison/site  les copies d'un service
+  sudo ruche sauvegarde lancer                      copie tout, maintenant
+
+Pour remettre un service comme il était : `ruche restaurer`.")]
+    Sauvegarde {
+        /// Action ; sans elle, le tableau des copies.
+        #[command(subcommand)]
+        action: Option<SauvegardeAction>,
+        /// Sortie JSON du tableau.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remet un service comme il était à sa dernière copie, ou à une autre.
+    ///
+    /// La copie est relue et vérifiée dans un volume neuf, à côté de l'ancien, pendant
+    /// que le service continue. Une base est rechargée à part, sans réseau, puis
+    /// comparée à la copie. Ensuite seulement, la commande montre la date, la taille et
+    /// ce qui sera perdu, et demande l'accord. Avant lui, Ctrl-C ne change rien.
+    ///
+    /// Le service s'arrête le temps d'échanger les volumes. S'il ne repart pas,
+    /// l'ancien volume revient tout seul. Sinon il est gardé 7 jours.
+    ///
+    /// Avec `--machine`, remonte un serveur perdu, sur un Ruche installé et encore sans
+    /// service : état, secrets, certificats, images, puis chaque service et ses volumes.
+    /// Il faut 2 parts de la clé maître de l'ancien serveur, et il doit être éteint pour
+    /// de bon. Coupée, la même commande reprend où elle en était. Dans un cluster qui
+    /// marche encore, seuls les volumes perdus reviennent.
+    #[command(after_help = "Exemples :
+  sudo ruche restaurer base -n maison/site                  la dernière copie
+  sudo ruche restaurer base -n maison/site --copie 1f3a9c2e  une plus ancienne
+  sudo ruche restaurer base -n maison/site --depuis usb     d'un disque précis
+  sudo ruche restaurer base -n maison/site --annuler        revient au volume d'avant
+  sudo ruche restaurer --machine --depuis /mnt/coffre       remonte un serveur entier
+  sudo ruche restaurer --machine --abandonner               y renonce, avant ses services
+
+Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md.")]
+    Restaurer {
+        /// Service.
+        #[arg(required_unless_present = "machine", requires = "namespace", add = Noms::new(complete::services))]
+        service: Option<String>,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+        /// Remonte le serveur entier.
+        #[arg(long, conflicts_with_all = ["service", "namespace", "annuler"])]
+        machine: bool,
+        /// Numéro d'une copie, ou son début ; sans lui, la dernière. Avec `--machine` :
+        /// une copie de l'état, et les services reviennent à la même époque.
+        #[arg(long, value_name = "NUMÉRO")]
+        copie: Option<String>,
+        /// Disque à lire, par son nom ; sans lui, celui de la machine, puis les autres.
+        /// Avec `--machine` : le dossier où il est monté.
+        #[arg(long, value_name = "DISQUE", add = Noms::new(complete::disques))]
+        depuis: Option<String>,
+        /// Remet le volume d'avant la dernière restauration, ou arrête celle qui
+        /// attend l'accord.
+        #[arg(long, conflicts_with_all = ["copie", "depuis"])]
+        annuler: bool,
+        /// Avec `--machine` : toutes les machines de l'ancien cluster sont perdues,
+        /// celle-ci repart seule.
+        #[arg(long, requires = "machine")]
+        cluster_perdu: bool,
+        /// Avec `--machine` : laisse une restauration commencée, tant qu'aucun service n'a
+        /// repris ici. L'ancien serveur retrouve le droit de copier sur ses disques.
+        #[arg(long, requires = "machine", conflicts_with_all = ["copie", "depuis", "cluster_perdu"])]
+        abandonner: bool,
+        /// Dossier de données de Ruche.
+        #[arg(long, default_value = "/var/lib/ruche", hide = true)]
+        data: PathBuf,
+    },
+    /// Montre les disques et leur latence mesurée.
+    ///
+    /// « Écriture » : le temps d'écrire 4 Kio et que le disque le confirme, ce
+    /// qui compte pour une base. Médiane et pire des 24 dernières heures.
+    /// Mesure toutes les 5 minutes dès qu'un disque est déclaré, sinon à
+    /// chaque consultation.
+    #[command(after_help = "Exemples :
+  sudo ruche disque                    tous les disques
+  sudo ruche disque --json             pour un script
+  sudo ruche disque mesurer coffre     mesure tout de suite")]
+    Disque {
+        /// Action ; sans elle, la liste des disques.
+        #[command(subcommand)]
+        action: Option<DisqueAction>,
+        /// Sortie JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Envoie des fichiers d'objets (un fichier ou un dossier de *.toml).
     #[command(after_help = "Exemples :
   ruche apply -f objets/ --dry-run   vérifie les fichiers, n'envoie rien
@@ -611,6 +711,13 @@ impl Commande {
                 | Commande::Audit {
                     action: AuditAction::Verify { file: Some(_), .. }
                 }
+                // Un serveur entier remplacé, 2 parts contre toutes les copies :
+                // le démon les refuse aussi à distance.
+                | Commande::Restaurer { machine: true, .. }
+                | Commande::Sauvegarde {
+                    action: Some(SauvegardeAction::Cle { .. }),
+                    ..
+                }
         )
     }
 
@@ -873,6 +980,98 @@ pub enum ImageAction {
     },
 }
 
+/// Actions sur les disques.
+#[derive(Debug, Subcommand)]
+pub enum DisqueAction {
+    /// Mesure un disque tout de suite (administrateur).
+    #[command(after_help = "Exemple :
+  sudo ruche disque mesurer coffre")]
+    Mesurer {
+        /// Disque.
+        #[arg(value_name = "NOM", add = Noms::new(complete::disques))]
+        nom: ruche_core::Name,
+    },
+    /// Confirme le dossier d'un disque, avant sa première copie ou après son
+    /// remplacement.
+    ///
+    /// Ruche refuse d'écrire dans un dossier où il ne retrouve pas ses copies,
+    /// ou qui est sur le disque du système : le disque n'y est sans doute pas
+    /// monté. Vérifiez-le (`findmnt <dossier>`), puis confirmez.
+    #[command(after_help = "Exemple :
+  sudo ruche disque accepter coffre")]
+    Accepter {
+        /// Disque.
+        #[arg(value_name = "NOM")]
+        nom: ruche_core::Name,
+    },
+}
+
+/// Actions sur les sauvegardes.
+#[derive(Debug, Subcommand)]
+pub enum SauvegardeAction {
+    /// Copie maintenant un service, un projet, ou tout.
+    ///
+    /// Sans service ni projet, l'état de Ruche est copié aussi : objets, secrets,
+    /// certificats, identité de la machine, images `local/…`.
+    ///
+    /// Rend la main à la fin. Couper la commande n'arrête pas la copie. Une
+    /// copie où il manque quelque chose est écrite, mais la commande échoue et
+    /// dit quoi.
+    #[command(after_help = "Exemples :
+  sudo ruche sauvegarde lancer                          l'état de Ruche et tous les services
+  sudo ruche sauvegarde lancer -n maison/site           ceux d'un projet
+  sudo ruche sauvegarde lancer base -n maison/site      un seul")]
+    Lancer {
+        /// Service.
+        #[arg(requires = "namespace", add = Noms::new(complete::services))]
+        service: Option<String>,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+    },
+    /// Montre les copies d'un service, relues sur chacun de ses disques.
+    #[command(after_help = "Exemple :
+  sudo ruche sauvegarde lister base -n maison/site
+
+Le numéro sert à `ruche restaurer --copie`.")]
+    Lister {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Affiche le mot de passe des copies, contre 2 parts de la clé maître.
+    ///
+    /// Le programme `restic` ouvre alors les copies sans Ruche. Ce mot de passe
+    /// ouvre à lui seul toutes les copies de la machine : ne le gardez pas,
+    /// 2 parts le redonnent. `ruche rekey` ne le change pas.
+    #[command(after_help = "Exemples :
+  sudo ruche sauvegarde cle                          les copies de cette machine
+  sudo ruche sauvegarde cle --machine pc             celles d'une autre machine du cluster
+  sudo ruche sauvegarde cle --depuis /mnt/usb/ruche  tout a brûlé sauf ce disque
+  sudo ruche sauvegarde cle --renouveler             des parts ont été volées
+
+Vers un fichier ou un tube, la sortie standard ne reçoit que le mot de passe. Voir docs/guide-sauvegarde.md.")]
+    Cle {
+        /// Dossier d'un dépôt : lit sa clé dans son fichier `ruche.cle`, sans
+        /// démon ni installation.
+        #[arg(long, value_name = "DOSSIER", value_hint = clap::ValueHint::DirPath)]
+        depuis: Option<PathBuf>,
+        /// Autre machine du cluster : son nom, ou son numéro si elle en est sortie.
+        #[arg(long, value_name = "NOM", conflicts_with = "depuis")]
+        machine: Option<ruche_core::Name>,
+        /// Crée une clé neuve : la prochaine copie repart dans un dépôt neuf,
+        /// l'ancien reste lisible avec les parts de sa dernière copie.
+        #[arg(long, conflicts_with_all = ["depuis", "machine"])]
+        renouveler: bool,
+    },
+}
+
 /// Actions sur le second facteur.
 #[derive(Debug, Subcommand)]
 pub enum MfaAction {
@@ -1032,12 +1231,74 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Check { .. }
         | Commande::Doctor(_)
         | Commande::Test { .. }
-        | Commande::Server { .. } => return None,
+        | Commande::Server { .. }
+        | Commande::Sauvegarde {
+            action: Some(SauvegardeAction::Cle {
+                depuis: Some(_), ..
+            }),
+            ..
+        }
+        | Commande::Restaurer { machine: true, .. } => return None,
         Commande::Init { .. } if cli.sur.is_none() => return None,
         Commande::Init { personne, .. } => {
             let nom = cli.sur.as_deref().unwrap_or_default();
             master::init(&api, nom, personne.as_deref()).await
         }
+        Commande::Sauvegarde { action: None, json } => sauvegarde::table(&api, *json).await,
+        Commande::Sauvegarde {
+            action:
+                Some(SauvegardeAction::Lister {
+                    service,
+                    namespace,
+                    json,
+                }),
+            ..
+        } => sauvegarde::lister(&api, service, namespace, *json).await,
+        Commande::Restaurer {
+            service,
+            namespace,
+            copie,
+            depuis,
+            annuler,
+            ..
+        } => {
+            let depuis = depuis.as_deref().map(str::parse::<ruche_core::Name>);
+            let depuis = match depuis.transpose() {
+                Ok(d) => d,
+                Err(e) => return Some(fail(format!("--depuis : {e}"))),
+            };
+            let d = restaurer::Demande {
+                service: service.as_deref().unwrap_or_default(),
+                namespace: namespace.as_deref().unwrap_or_default(),
+                copie: copie.as_deref(),
+                depuis: depuis.as_ref(),
+                annuler: *annuler,
+            };
+            restaurer::run(&api, &d).await
+        }
+        Commande::Sauvegarde {
+            action: Some(SauvegardeAction::Lancer { service, namespace }),
+            ..
+        } => sauvegarde::lancer(&api, service.as_deref(), namespace.as_deref()).await,
+        Commande::Disque { action: None, json } => disque::liste(&api, *json).await,
+        Commande::Disque {
+            action: Some(DisqueAction::Mesurer { nom }),
+            json,
+        } => disque::mesurer(&api, nom, *json).await,
+        Commande::Disque {
+            action: Some(DisqueAction::Accepter { nom }),
+            ..
+        } => sauvegarde::accepter(&api, nom).await,
+        Commande::Sauvegarde {
+            action: Some(SauvegardeAction::Cle {
+                renouveler: true, ..
+            }),
+            ..
+        } => sauvegarde::renouveler(&api).await,
+        Commande::Sauvegarde {
+            action: Some(SauvegardeAction::Cle { machine, .. }),
+            ..
+        } => sauvegarde::cle(&api, machine.as_ref()).await,
         Commande::Cle { action } => cle::run(cli.cle.as_deref(), action.as_ref()).await,
         Commande::Cible { action } => cible::run(cli.cle.as_deref(), action.as_ref()).await,
         Commande::Unlock => master::unlock(&api).await,
