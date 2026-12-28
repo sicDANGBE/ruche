@@ -3,7 +3,7 @@
 //! (lecture des secrets), le proxy (certificats) et les volumes.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use ruche_api::{CleCopieError, CopyPassword, EtatReprise, Locked, RekeyError, Sealer};
@@ -83,6 +83,11 @@ pub struct Keyring {
     reserve: Arc<Reserve>,
     /// Vide si la clé en service ne survivrait pas à un plantage.
     depot: Mutex<Option<Depot>>,
+    /// Clés de la réserve qui n'ouvrent plus l'état, gardées avec leur nom tant
+    /// que le changement coupé n'est pas fini : elles seules ouvrent peut-être
+    /// une clé restée en arrière.
+    anciennes: Mutex<Vec<(String, MasterKey)>>,
+    moi: Weak<Keyring>,
 }
 
 impl std::fmt::Debug for Keyring {
@@ -135,11 +140,16 @@ pub struct CleCopie {
     pub numero: u64,
 }
 
-/// Un changement de clé maître n'a pas fini de ré-emballer.
+/// Un changement de clé maître n'a pas fini de ré-emballer. Contient le numéro
+/// de la machine qui le fait : elle seule le reprend. Une autre, pendant qu'il
+/// avance encore, pourrait lui laisser remettre une clé déjà remplacée.
 const EN_COURS: &str = "rekey/en-cours";
 
 /// Tours laissés à une clé pour être créée, ou rattrapée par un changement.
 const ESSAIS: usize = 4;
+
+/// Entre deux essais de finir un changement de clé maître coupé.
+const REPRISE: Duration = Duration::from_secs(5);
 
 /// Marque d'une clé créée en cluster, tant qu'elle n'a pas servi.
 fn neuve(blob: &str) -> String {
@@ -222,7 +232,9 @@ async fn forget_old_master(state: &StateNode, key: &MasterKey, check: &Path) -> 
 impl Keyring {
     /// Trousseau verrouillé ; `check` est le chemin du témoin.
     pub fn new(state: Arc<StateNode>, check: PathBuf, reserve: Arc<Reserve>) -> Arc<Self> {
-        Arc::new(Keyring {
+        Arc::new_cyclic(|moi| Keyring {
+            moi: moi.clone(),
+            anciennes: Mutex::default(),
             check,
             masters: RwLock::default(),
             pending: Mutex::default(),
@@ -279,14 +291,78 @@ impl Keyring {
         }
     }
 
-    /// Cherche en réserve la clé qui ouvre cet état, et jette les autres.
+    fn anciennes(&self) -> std::sync::MutexGuard<'_, Vec<(String, MasterKey)>> {
+        self.anciennes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Vrai si cette machine a commencé un changement de clé maître et ne l'a
+    /// pas fini.
+    fn a_finir(&self) -> bool {
+        let id = self.state.vue().map_or(0, |v| v.id).to_be_bytes();
+        !self.state.est_temoin() && self.state.read().blob(EN_COURS) == Some(&id[..])
+    }
+
+    /// Finit le changement de clé maître que cette machine a commencé, dès que
+    /// le cluster répond.
+    async fn finir(moi: Weak<Keyring>, new: MasterKey, anciennes: Vec<MasterKey>) {
+        let mut attend = false;
+        loop {
+            let Some(ring) = moi.upgrade() else { return };
+            let writing = ring.writing.lock().await;
+            // Fini par un autre essai, ou clé maître encore changée depuis.
+            let ouvre = |k: &WrappedKey| ruche_secrets::opens(&new, k);
+            if !ring.a_finir() || !ring.ns_key(&platform_ns()).as_ref().is_some_and(ouvre) {
+                return;
+            }
+            match ring.state.barriere().await {
+                Ok(()) => {
+                    ring.set_masters([std::slice::from_ref(&new), &anciennes].concat());
+                    if let Err(e) = ring.rattraper(&new).await {
+                        ruche_journal::error!("changement de clé maître à finir : {e}");
+                        drop(writing);
+                        ring.effacer_traces(&new).await;
+                        return;
+                    }
+                    ring.set_masters(vec![new.clone()]);
+                    let finies = std::mem::take(&mut *ring.anciennes());
+                    finies.iter().for_each(|(nom, _)| ring.oublier(nom));
+                    drop(writing);
+                    ruche_journal::info!("changement de clé maître repris et fini");
+                    ring.effacer_traces(&new).await;
+                    return;
+                }
+                Err(e) if !attend => {
+                    ruche_journal::warn!("changement de clé maître à finir, en attente : {e}");
+                    attend = true;
+                }
+                Err(_) => {}
+            }
+            drop(writing);
+            drop(ring);
+            tokio::time::sleep(REPRISE).await;
+        }
+    }
+
+    async fn effacer_traces(&self, key: &MasterKey) {
+        match forget_old_master(&self.state, key, &self.check).await {
+            Ok(()) => ruche_journal::info!("traces de l'ancienne clé maître effacées"),
+            Err(e) => ruche_journal::error!(
+                "traces de l'ancienne clé maître encore sur le disque, nouvel essai au prochain `ruche unlock` : {e}"
+            ),
+        }
+    }
+
+    /// Cherche en réserve la clé qui ouvre cet état, et jette les autres, sauf
+    /// si un changement de clé maître reste à finir.
     pub fn trouver(&self) -> Trouve {
         // Devenue témoin, cette machine ne doit plus rien ouvrir.
         let preuve = self
             .ns_key(&platform_ns())
             .filter(|_| !self.state.est_temoin());
+        let a_finir = self.a_finir();
         let mut trouve = Trouve::Rien;
         for (nom, coffre) in self.reserve.coffres() {
+            let lue = coffre.lire().map(|c| MasterKey::depuis(&c.cle));
             let bon = coffre.lire().filter(|c| {
                 let key = MasterKey::depuis(&c.cle);
                 preuve
@@ -306,7 +382,10 @@ impl Keyring {
                 // Déposée deux fois : retirer ce nom retirerait la bonne aussi.
                 (Some(_), Trouve::Cle(_)) => {}
                 (None, _) => {
-                    self.oublier(&nom);
+                    match lue.filter(|_| a_finir) {
+                        Some(key) => self.anciennes().push((nom, key)),
+                        None => self.oublier(&nom),
+                    }
                     if matches!(trouve, Trouve::Rien) {
                         trouve = Trouve::Refusee;
                     }
@@ -338,18 +417,17 @@ impl Keyring {
 
     /// Met `master`, déjà vérifiée, en service.
     fn ouvrir(&self, master: MasterKey) {
-        // Changement de clé coupé après l'écriture, ou état restauré : les
-        // traces d'une autre clé sont peut-être encore là.
-        if !MasterCheck::load(&self.check).is_ok_and(|c| c.matches(&master)) {
-            let (state, key, check) = (self.state.clone(), master.clone(), self.check.clone());
-            tokio::spawn(async move {
-                match forget_old_master(&state, &key, &check).await {
-                    Ok(()) => ruche_journal::info!("traces de l'ancienne clé maître effacées"),
-                    Err(e) => ruche_journal::error!(
-                        "traces de l'ancienne clé maître encore sur le disque, nouvel essai au prochain `ruche unlock` : {e}"
-                    ),
-                }
-            });
+        if self.a_finir() {
+            let mut vieilles = self.masters().clone();
+            vieilles.extend(self.anciennes().iter().map(|(_, k)| k.clone()));
+            tokio::spawn(Self::finir(self.moi.clone(), master.clone(), vieilles));
+        } else if !MasterCheck::load(&self.check).is_ok_and(|c| c.matches(&master)) {
+            // Changement de clé coupé après l'écriture, ou état restauré : les
+            // traces d'une autre clé sont peut-être encore là.
+            if let Some(ring) = self.moi.upgrade() {
+                let key = master.clone();
+                tokio::spawn(async move { ring.effacer_traces(&key).await });
+            }
         }
         // Un second `unlock` pendant un changement ne retire aucune clé.
         let perdue = self.is_locked();
@@ -594,7 +672,8 @@ impl Keyring {
         let mut wrapped = self.emballer(new).map_err(inchange)?;
         let cluster = self.state.en_cluster();
         if cluster {
-            wrapped.push((EN_COURS.into(), vec![1]));
+            let id = self.state.vue().map_err(|e| inchange(e.to_string()))?.id;
+            wrapped.push((EN_COURS.into(), id.to_be_bytes().to_vec()));
         }
         // Les deux en réserve pendant l'écriture : après un plantage, l'état dit
         // laquelle sert.
