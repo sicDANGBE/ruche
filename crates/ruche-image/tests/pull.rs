@@ -286,6 +286,29 @@ async fn index_picks_current_platform() {
     assert_eq!(r.config.cmd, vec!["sh".to_string()]);
 }
 
+/// Avant de remonter un serveur : ce que le registre n'a plus se sait sans rien tirer.
+#[tokio::test]
+async fn registry_says_what_it_still_has() {
+    let reg = TestRegistry::start().await;
+    let m = reg.put_manifest(reg.config(&["sh"]), &[]);
+    let index = |arch: &str| {
+        let v = serde_json::json!({
+            "schemaVersion": 2, "mediaType": INDEX,
+            "manifests": [{"mediaType": support::MANIFEST, "digest": m, "size": 1,
+                "platform": {"architecture": arch, "os": "linux"}}]
+        });
+        reg.put(INDEX, serde_json::to_vec(&v).unwrap())
+    };
+    let voir =
+        async |digest: &str| ruche_image::presente(&reg.image("app", digest), &puller(&reg)).await;
+    voir(&m).await.unwrap();
+    voir(&index(arch())).await.unwrap();
+    let r = voir(&index("autre")).await;
+    assert!(matches!(r, Err(ImageError::NoPlatform { .. })), "{r:?}");
+    let absente = format!("sha256:{}", "0".repeat(64));
+    assert!(voir(&absente).await.is_err());
+}
+
 #[tokio::test]
 async fn plain_http_only_for_loopback() {
     let err = Puller::new()

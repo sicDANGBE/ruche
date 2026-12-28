@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use ruche_api::ApiClient;
 use serde_json::{Value, json};
 
+use crate::debug::printable;
 use crate::fail;
 use crate::mfa::{Echo, refused};
 
@@ -14,7 +15,7 @@ use crate::mfa::{Echo, refused};
 const NEEDED: usize = 2;
 
 /// Lit une ligne, ou `None` sur Ctrl-C ou à la fin de l'entrée.
-pub(crate) async fn line() -> Option<String> {
+pub async fn line() -> Option<String> {
     let read = tokio::task::spawn_blocking(|| {
         let mut s = String::new();
         match std::io::stdin().lock().read_line(&mut s) {
@@ -85,10 +86,10 @@ pub(crate) async fn unlock(api: &ApiClient) -> ExitCode {
 
 /// Second écran du terminal : son contenu ne reste ni affiché ni dans
 /// l'historique de défilement.
-struct Screen(bool);
+pub(crate) struct Screen(pub(crate) bool);
 
 impl Screen {
-    fn open() -> Self {
+    pub(crate) fn open() -> Self {
         let on = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         if on {
             print!("\x1b[?1049h\x1b[2J\x1b[H");
@@ -172,8 +173,18 @@ pub async fn show(intro: &str, parts: &[String]) -> bool {
 
 fn done(v: &Value) -> ExitCode {
     println!("✓ clé maître changée : seules les nouvelles parts ouvrent Ruche");
-    println!("  Une copie du disque faite avant s'ouvre toujours avec les anciennes parts :");
-    println!("  détruisez les deux, ou changez aussi les secrets si une copie a pu sortir.");
+    let disques = v["disques"].as_array().into_iter().flatten();
+    let disques: Vec<&str> = disques.filter_map(Value::as_str).collect();
+    if disques.is_empty() {
+        println!("  Une copie du disque faite avant s'ouvre toujours avec les anciennes parts :");
+        println!("  détruisez les deux, ou changez aussi les secrets si une copie a pu sortir.");
+    } else {
+        println!(
+            "⚠ gardez les anciennes parts jusqu'à la prochaine copie sur chacun de ces disques"
+        );
+        println!("  de sauvegarde : {}", printable(&disques.join(", ")));
+        println!("  D'ici là, si le serveur est perdu, elles seules ouvrent ces copies.");
+    }
     if v["nettoye"] != true {
         eprintln!(
             "⚠ des traces de l'ancienne clé restent sur le disque : relancez `ruche unlock` pour les effacer (voir `ruche logs`)"

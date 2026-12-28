@@ -186,7 +186,7 @@ impl Quoi {
 pub struct Sonde {
     /// Rien à cet endroit.
     pub absent: bool,
-    /// Place libre et totale du système de fichiers, en octets.
+    /// Place libre et utilisable du système de fichiers, en octets.
     pub libre: u64,
     pub total: u64,
     /// Fichier : ce qu'il lui reste à prendre sur son disque.
@@ -223,7 +223,9 @@ pub fn sonde_main(args: &[String]) -> std::process::ExitCode {
     match rustix::fs::statvfs(p) {
         Ok(v) => {
             s.libre = v.f_bavail * v.f_frsize;
-            s.total = v.f_blocks * v.f_frsize;
+            // Comme `df` et `ruche disque` : sans la réserve de root.
+            let pris = v.f_blocks.saturating_sub(v.f_bfree);
+            s.total = (pris + v.f_bavail) * v.f_frsize;
         }
         Err(rustix::io::Errno::NOENT) => s.absent = true,
         Err(e) => s.illisible = Some(e.to_string()),

@@ -1,0 +1,825 @@
+//! `ruche __coffre` : le processus qui lit les volumes et écrit les copies.
+//!
+//! Le démon le lance pour une seule copie. Son entrée standard est une paire
+//! de sockets ; sa sortie standard, s'il y a un export, est le bout de lecture
+//! du tube où l'export écrit. Chaque trame est une taille, puis du postcard :
+//!
+//! ```text
+//! démon                       processus
+//!  Mission (sans secret)  →   se met à part, vérifie et ouvre le disque
+//!                         ←   Disque, puis il s'enferme
+//!  Ouvrir (mot de passe)  →   ouvre ou crée le dépôt
+//!                         ←   Pret
+//!  Copier                 →   copie ; volumes : Lu une fois tout lu
+//!  Verdict                →   avant l'instantané : refusé, rien n'est gardé
+//!                         ←   Fini ou Echec
+//! ```
+//!
+//! Le verdict dit comment la commande d'export a fini, ou si le service est
+//! resté arrêté comme prévu. Dès Disque, des Avance disent que le disque de
+//! destination répond ([`super::veille`]).
+//!
+//! Pour relire une copie ([`Usage`]), après Disque : Cle donne `ruche.cle`, puis,
+//! après Pret, viennent les ordres de [`super::lecture`].
+//!
+//! Le mot de passe n'arrive qu'une fois le processus enfermé. Si la paire se
+//! ferme, le démon est mort ou n'en veut plus : le processus s'arrête.
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use ruche_coffre::{Choix, CoffreError, Copie, Depot, Instantane, NonCopie, Origine, Support};
+use ruche_runtime::coffre::{DEPOT, VOLUMES, Vue, enfermer, preparer, tube};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+use super::generation::{self, Lue};
+use super::service::nom_depot;
+use super::veille::{Battement, Surveille};
+use super::{Echec, cle, lecture};
+
+/// Numéro de génération, à la racine du dépôt.
+pub const GENERATION: &str = "ruche.generation";
+/// Nom de l'export dans la copie.
+pub(super) const EXPORT: &str = "export";
+/// Trame la plus longue : un instantané et ses listes bornées.
+const TRAME: usize = 4 << 20;
+/// Dépôts dits au plus : chaque `cle --renouveler` en ajoute un.
+const PRESENTS: usize = 1000;
+/// Rythme auquel un export muet est surveillé.
+const VEILLE: Duration = Duration::from_millis(250);
+
+/// Ce que le processus vient faire : ses droits en dépendent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Usage {
+    /// Copier. Le dépôt est créé au besoin.
+    Copier,
+    /// Relire un dépôt, sans rien y changer.
+    Lire,
+    /// Relire un dépôt, et rendre une copie dans des volumes neufs.
+    Rendre,
+    /// Dire quels dépôts de cette machine sont sur le disque, sans en ouvrir un.
+    Chercher(u64),
+}
+
+/// Première trame : de quoi préparer l'enfermement. Aucun secret.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Mission {
+    /// Ce qu'il vient faire.
+    pub usage: Usage,
+    /// Cgroup à rejoindre.
+    pub cgroup: Option<PathBuf>,
+    /// Disque de destination.
+    pub disque: Disque,
+    /// Nom et dossier des volumes à montrer.
+    pub volumes: Vec<(String, PathBuf)>,
+    /// Dossiers de Ruche, dont la copie ne doit pas partager le disque.
+    pub donnees: Vec<PathBuf>,
+    /// Entre deux Avance.
+    pub battement: Duration,
+}
+
+impl Mission {
+    /// Tout ce dont la copie doit être séparée.
+    pub fn a_part(&self) -> Vec<PathBuf> {
+        let volumes = self.volumes.iter().map(|(_, p)| p);
+        volumes.chain(&self.donnees).cloned().collect()
+    }
+
+    /// Ouvre le dossier du dépôt, créé au besoin si on vient y copier.
+    pub fn ouvrir(&self) -> Result<OwnedFd, Echec> {
+        match self.usage {
+            Usage::Copier => self.disque.ouvrir(&self.a_part()),
+            Usage::Lire | Usage::Rendre | Usage::Chercher(_) => self.disque.relire(),
+        }
+    }
+}
+
+/// Où écrire, et à quoi reconnaître que c'est le bon disque.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Disque {
+    /// Nom de l'objet, pour les messages.
+    pub nom: String,
+    /// Son dossier.
+    pub dossier: PathBuf,
+    /// Dépôt voulu, dans ce dossier.
+    pub depot: String,
+    /// Un dépôt y a déjà été écrit : il doit y être.
+    pub connu: bool,
+    /// Dépôt d'avant un changement de clé : il prouve que c'est le bon disque.
+    pub precedent: Option<String>,
+    /// Quelqu'un a confirmé ce dossier.
+    pub accepte: bool,
+    /// Génération de l'état, pour une copie : un autre dépôt de cette machine qui en a
+    /// une plus grande dit qu'elle a été remplacée.
+    pub generation: u64,
+}
+
+/// Ordres du démon.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Ordre {
+    /// Ouvrir le dépôt, ou le créer.
+    Ouvrir(Ouvrir),
+    /// Copier un service.
+    Copier(Copier),
+    /// L'export est fini, ou les volumes sont lus ; l'erreur dit pourquoi cela ne
+    /// vaut rien.
+    Verdict(Result<(), String>),
+    /// Dire les copies d'un service.
+    Lister(String),
+    /// Relire toute une copie.
+    Verifier(String),
+    /// Écrire l'export d'une copie dans le tube, puis sortir.
+    Extraire(String),
+    /// Rendre une copie dans les volumes montrés.
+    Rendre {
+        /// Copie.
+        id: String,
+        /// Début de la plage d'uid du projet.
+        base_uid: u32,
+    },
+    /// Arrêter ce qui est en cours.
+    Arreter,
+}
+
+/// De quoi ouvrir le dépôt.
+#[derive(Serialize, Deserialize)]
+pub struct Ouvrir {
+    /// Mot de passe du dépôt, effacé de la mémoire après usage.
+    pub mot_de_passe: String,
+    /// Contenu voulu de `ruche.cle`.
+    pub cle: Vec<u8>,
+    /// Génération de l'état.
+    pub generation: u64,
+    /// Identité du dépôt déjà écrit sur ce disque.
+    pub attendu: Option<String>,
+}
+
+impl Drop for Ouvrir {
+    fn drop(&mut self) {
+        self.mot_de_passe.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Ouvrir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ouvrir")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Ce qu'il faut copier.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Copier {
+    /// Machine d'où viennent les données.
+    pub machine: String,
+    /// `projet/service`.
+    pub service: String,
+    /// Copier l'export, et pas les volumes.
+    pub export: bool,
+    /// `dossiers` du service.
+    pub dossiers: Vec<String>,
+    /// `exclure` du service.
+    pub exclure: Vec<String>,
+    /// Début de la plage d'uid du projet.
+    pub base_uid: u32,
+    /// Temps laissé, après la commande d'export, à ce qui tient encore sa sortie.
+    pub reste: Duration,
+}
+
+/// Réponses du processus.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Nouvelle {
+    /// Le disque est là et répond.
+    Disque,
+    /// Numéros des dépôts de la machine demandée, du plus récent au plus ancien.
+    Depots(Vec<u64>),
+    /// Le disque répond encore, ou rien ne lui est demandé.
+    Avance,
+    /// Tous les volumes sont lus : reste à dire s'ils valent quelque chose.
+    Lu,
+    /// Le dépôt est ouvert ; son identité.
+    Pret(String),
+    /// La copie est écrite.
+    Fini(Box<Instantane>),
+    /// Contenu de `ruche.cle`, vide s'il est absent ou trop long.
+    Cle(Vec<u8>),
+    /// Une copie de la liste.
+    Copie(Box<Instantane>),
+    /// Fin de la liste, et ce qui ne s'y lit pas.
+    Liste(Illisibles),
+    /// Octets passés, sur ce total.
+    Avancement(u64, u64),
+    /// La copie se relit entière.
+    Verifiee,
+    /// L'export qui arrive est lu sans verrou. Dit avant son premier octet : celui qui
+    /// lit peut s'arrêter avant la fin.
+    SansVerrou,
+    /// Tout l'export est dans le tube, et c'est bien celui de la copie.
+    Extrait {
+        /// Lu sans verrou : il n'a pas pu être posé.
+        sans_verrou: bool,
+    },
+    /// Les volumes sont rendus.
+    Rendue(Box<Revenu>),
+    /// Elle ne l'est pas.
+    Echec(Echec),
+}
+
+/// Copies dont même la date et le service ne se lisent pas.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Illisibles {
+    /// Leur nombre, tous services confondus.
+    pub nombre: u64,
+    /// Quand la dernière a été écrite, d'après le disque.
+    pub date: u64,
+}
+
+impl Illisibles {
+    /// Vrai si l'une d'elles est peut-être plus récente qu'une copie de cette heure.
+    pub fn apres(&self, prise: u64) -> bool {
+        self.nombre > 0 && self.date >= prise
+    }
+}
+
+/// Ce qu'une restauration a rendu, tous volumes ensemble.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revenu {
+    /// Fichiers rendus.
+    pub fichiers: u64,
+    /// Leur taille.
+    pub octets: u64,
+    /// Ce qui manque, et ce qui est revenu sans un de ses attributs. Les
+    /// premiers seulement s'il y en a trop.
+    pub manquants: Vec<NonCopie>,
+    /// Leur vrai nombre.
+    pub manquants_total: u64,
+    /// Lue sans verrou : il n'a pas pu être posé.
+    pub sans_verrou: bool,
+}
+
+/// Trame prête à écrire. Effacée après usage : elle porte peut-être un secret.
+pub fn trame<T: Serialize>(v: &T) -> io::Result<Zeroizing<Vec<u8>>> {
+    // Assez grand pour qu'un ordre ne laisse pas de copie en s'étendant.
+    let debut = Vec::with_capacity(64 << 10);
+    let corps = postcard::to_extend(v, debut).map_err(io::Error::other)?;
+    let corps = Zeroizing::new(corps);
+    let mut t = Zeroizing::new(Vec::with_capacity(corps.len() + 4));
+    t.extend_from_slice(&taille(corps.len())?.to_be_bytes());
+    t.extend_from_slice(&corps);
+    Ok(t)
+}
+
+fn taille(n: usize) -> io::Result<u32> {
+    match u32::try_from(n) {
+        Ok(t) if n <= TRAME => Ok(t),
+        _ => Err(io::Error::other("trame trop longue")),
+    }
+}
+
+/// Taille annoncée, vérifiée.
+pub fn longueur(t: [u8; 4]) -> io::Result<usize> {
+    let n = u32::from_be_bytes(t);
+    taille(n as usize).map(|n| n as usize)
+}
+
+/// Contenu d'une trame.
+pub fn decoder<T: DeserializeOwned>(corps: &[u8]) -> io::Result<T> {
+    postcard::from_bytes(corps).map_err(io::Error::other)
+}
+
+pub(super) fn lire<T: DeserializeOwned>(mut canal: &UnixStream) -> io::Result<T> {
+    let mut t = [0u8; 4];
+    canal.read_exact(&mut t)?;
+    let mut corps = Zeroizing::new(vec![0u8; longueur(t)?]);
+    canal.read_exact(&mut corps)?;
+    decoder(&corps)
+}
+
+/// Écriture partagée avec le fil des Avance : une trame à la fois.
+pub(super) struct Voix(Mutex<UnixStream>);
+
+impl Voix {
+    pub(super) fn dire(&self, n: &Nouvelle) -> Result<(), Echec> {
+        dire(&self.0.lock().unwrap_or_else(|e| e.into_inner()), n)
+    }
+}
+
+fn dire(mut canal: &UnixStream, n: &Nouvelle) -> Result<(), Echec> {
+    let t = trame(n).and_then(|t| canal.write_all(&t));
+    t.map_err(interne)
+}
+
+pub(super) fn interne(e: impl std::fmt::Display) -> Echec {
+    Echec::new("R1723", format!("processus de sauvegarde : {e}"))
+}
+
+/// Point d'entrée de `ruche __coffre`.
+pub fn coffre_main() -> ExitCode {
+    let canal = match io::stdin().as_fd().try_clone_to_owned() {
+        Ok(fd) => UnixStream::from(fd),
+        Err(_) => return ExitCode::FAILURE,
+    };
+    match mener(&canal) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = dire(&canal, &Nouvelle::Echec(e));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn mener(canal: &UnixStream) -> Result<(), Echec> {
+    let m: Mission = lire(canal).map_err(interne)?;
+    preparer(m.cgroup.as_deref()).map_err(interne)?;
+    if let Usage::Chercher(machine) = m.usage {
+        return chercher(canal, &m, machine);
+    }
+    let depot = m.ouvrir()?;
+    let noms = m.volumes.iter();
+    let place = Place {
+        usage: m.usage,
+        nom: m.disque.nom.clone(),
+        depot: DEPOT.into(),
+        volumes: noms
+            .map(|(n, _)| (n.clone(), Path::new(VOLUMES).join(n)))
+            .collect(),
+        tube: tube().ok(),
+        battement: m.battement,
+        coupe: || std::process::exit(1),
+    };
+    let vue = Vue {
+        depot,
+        volumes: m.volumes,
+        rendre: m.usage == Usage::Rendre,
+    };
+    enfermer(vue).map_err(interne)?;
+    servir(canal, place)
+}
+
+/// Répond à [`Usage::Chercher`] : seuls des noms de dossiers sont lus.
+pub fn chercher(canal: &UnixStream, m: &Mission, machine: u64) -> Result<(), Echec> {
+    let siens = m.disque.racine().and_then(|r| presents(&r, machine));
+    let siens = siens.map_err(|e| m.disque.injoignable(e))?;
+    dire(canal, &Nouvelle::Depots(siens))
+}
+
+/// Numéros des dépôts d'une machine sur ce disque, du plus récent au plus ancien.
+fn presents(racine: &OwnedFd, machine: u64) -> rustix::io::Result<Vec<u64>> {
+    let mut siens = vec![];
+    for e in rustix::fs::Dir::read_from(racine)? {
+        let e = e?;
+        let nom = e.file_name().to_str().unwrap_or_default();
+        let n = nom.rsplit_once('-').and_then(|(_, n)| n.parse().ok());
+        // Un nombre énorme n'est pas de nous, et ne laisserait plus de place au suivant.
+        let n = n.filter(|n| *n <= generation::MAX && nom == nom_depot(machine, *n));
+        if let Some(n) = n
+            && disque_present(racine, nom)?
+        {
+            siens.push(n);
+        }
+    }
+    siens.sort_unstable_by_key(|n| std::cmp::Reverse(*n));
+    siens.truncate(PRESENTS);
+    Ok(siens)
+}
+
+/// Ces copies ont été reprises par un autre serveur.
+fn remplacee(disque: &str, n: u64, ici: u64) -> Echec {
+    Echec::new(
+        "R1713",
+        format!(
+            "les copies du disque « {disque} » sont à la génération {n}, cette machine à la {ici} : elles ont été restaurées ailleurs"
+        ),
+    )
+}
+
+impl Disque {
+    fn racine(&self) -> rustix::io::Result<OwnedFd> {
+        let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC;
+        rustix::fs::open(&self.dossier, flags, Mode::empty())
+    }
+
+    fn injoignable(&self, e: rustix::io::Errno) -> Echec {
+        let ou = self.dossier.display();
+        Echec::new(
+            "R1720",
+            format!("disque « {} » introuvable : {ou} : {e}", self.nom),
+        )
+    }
+
+    /// Refuse si un autre dépôt de cette machine, ici, a été repris ailleurs : celui où
+    /// l'on va écrire est peut-être neuf, et n'en sait rien.
+    fn a_nous(&self, racine: &OwnedFd) -> Result<(), Echec> {
+        let machine = self.depot.strip_prefix("machine-");
+        let machine = machine.and_then(|d| d.split_once('-')?.0.parse().ok());
+        let Some(machine) = machine else {
+            return Ok(());
+        };
+        let siens = presents(racine, machine).map_err(|e| self.injoignable(e))?;
+        for n in siens {
+            // Celui-ci est contrôlé une fois ouvert.
+            let nom = nom_depot(machine, n);
+            if nom != self.depot
+                && let Ok(Lue::Numero(n)) = generation::lire_dans(&self.dossier, &nom)
+                && n > self.generation
+            {
+                return Err(remplacee(&self.nom, n, self.generation));
+            }
+        }
+        Ok(())
+    }
+
+    /// Vérifie que c'est le bon disque et ouvre le dossier du dépôt, créé au
+    /// besoin. N'écrit rien avant d'en être sûr. `donnees` : ce qu'on copie, qui
+    /// ne doit pas être sur le même disque sans accord.
+    pub fn ouvrir(&self, donnees: &[PathBuf]) -> Result<OwnedFd, Echec> {
+        let injoignable = |e| self.injoignable(e);
+        let racine = self.racine().map_err(injoignable)?;
+        self.a_nous(&racine)?;
+        if disque_present(&racine, &self.depot).map_err(injoignable)? {
+            return self.dans(&racine);
+        }
+        let precedent = match &self.precedent {
+            Some(p) => disque_present(&racine, p).map_err(injoignable)?,
+            None => false,
+        };
+        if self.connu || (self.precedent.is_some() && !precedent) {
+            return Err(self.mauvais());
+        }
+        if !precedent && !self.accepte {
+            let ici = rustix::fs::fstat(&racine).map_err(injoignable)?.st_dev;
+            let autres = donnees.iter().map(PathBuf::as_path);
+            let meme = std::iter::once(Path::new("/"))
+                .chain(autres)
+                .any(|p| rustix::fs::stat(p).is_ok_and(|s| s.st_dev == ici));
+            if meme {
+                return Err(Echec::new(
+                    "R1721",
+                    format!(
+                        "{} est sur le même système de fichiers que le système ou les données : le disque « {} » n'est sans doute pas monté",
+                        self.dossier.display(),
+                        self.nom
+                    ),
+                ));
+            }
+        }
+        match rustix::fs::mkdirat(&racine, &self.depot, Mode::RWXU) {
+            Ok(()) => {
+                let _ = rustix::fs::fsync(&racine);
+            }
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(injoignable(e)),
+        }
+        self.dans(&racine)
+    }
+
+    /// Ouvre le dossier d'un dépôt déjà écrit, sans rien créer : le disque a pu
+    /// être monté en lecture seule.
+    fn relire(&self) -> Result<OwnedFd, Echec> {
+        let la = self
+            .racine()
+            .and_then(|r| disque_present(&r, &self.depot).map(|oui| (r, oui)));
+        match la {
+            Ok((racine, true)) => self.dans(&racine),
+            Ok((_, false)) => Err(self.mauvais()),
+            Err(e) => Err(self.injoignable(e)),
+        }
+    }
+
+    fn dans(&self, racine: &OwnedFd) -> Result<OwnedFd, Echec> {
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
+        rustix::fs::openat(racine, &self.depot, flags, Mode::empty())
+            .map_err(|e| Echec::new("R1720", format!("{} : {e}", self.dossier.display())))
+    }
+
+    fn mauvais(&self) -> Echec {
+        mauvais_disque(&self.nom)
+    }
+}
+
+pub(super) fn mauvais_disque(nom: &str) -> Echec {
+    Echec::new("R1703", format!("ce n'est pas le disque « {nom} »"))
+}
+
+/// Vrai si `racine` contient le dépôt `nom`. Son identité est chiffrée : elle ne
+/// se vérifie qu'une fois le dépôt ouvert.
+pub(super) fn disque_present(racine: &OwnedFd, nom: &str) -> rustix::io::Result<bool> {
+    let config = Path::new(nom).join("config");
+    match rustix::fs::statat(racine, &config, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(s) => Ok(FileType::from_raw_mode(s.st_mode).is_file()),
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Ce que [`servir`] a sous la main.
+pub struct Place {
+    /// Ce que le processus vient faire.
+    pub usage: Usage,
+    /// Nom du disque, pour les messages.
+    pub nom: String,
+    /// Dossier du dépôt.
+    pub depot: PathBuf,
+    /// Volumes.
+    pub volumes: Vec<(String, PathBuf)>,
+    /// Bout de lecture du tube de l'export.
+    pub tube: Option<OwnedFd>,
+    /// Entre deux Avance.
+    pub battement: Duration,
+    /// Le démon ne répond plus.
+    pub coupe: fn(),
+}
+
+/// Ouvre le dépôt, copie ou relit, et rend compte.
+pub fn servir(canal: &UnixStream, place: Place) -> Result<(), Echec> {
+    let voix = Arc::new(Voix(Mutex::new(canal.try_clone().map_err(interne)?)));
+    voix.dire(&Nouvelle::Disque)?;
+    let pouls = voix.clone();
+    let battement = Battement::lancer(place.battement, move || {
+        pouls.dire(&Nouvelle::Avance).is_ok()
+    });
+    match place.usage {
+        Usage::Copier => servir_copie(canal, place, &voix, &battement),
+        Usage::Lire | Usage::Rendre | Usage::Chercher(_) => {
+            lecture::servir(canal, place, &voix, &battement)
+        }
+    }
+}
+
+fn servir_copie(
+    canal: &UnixStream,
+    mut place: Place,
+    voix: &Voix,
+    battement: &Battement,
+) -> Result<(), Echec> {
+    let Ordre::Ouvrir(ouvrir) = lire(canal).map_err(interne)? else {
+        return Err(interne("ordre inattendu"));
+    };
+    let mut depot = ouvrir_depot(&place, &ouvrir, battement)?;
+    drop(ouvrir);
+    voix.dire(&Nouvelle::Pret(depot.id().to_owned()))?;
+    let Ordre::Copier(c) = lire(canal).map_err(interne)? else {
+        return Err(interne("ordre inattendu"));
+    };
+    let ecoute = canal.try_clone().map_err(interne)?;
+    let coupe = place.coupe;
+    let (tx, verdict) = channel();
+    std::thread::spawn(move || {
+        while let Ok(Ordre::Verdict(v)) = lire(&ecoute) {
+            let _ = tx.send((v, Instant::now()));
+        }
+        coupe();
+    });
+    let fini = copier(&mut depot, &mut place, &c, verdict, voix)?;
+    voix.dire(&Nouvelle::Fini(Box::new(fini)))
+}
+
+/// Un verdict, et l'heure où il est arrivé.
+type Verdicts = Receiver<(Result<(), String>, Instant)>;
+
+/// Ouvre le dépôt ou le crée, puis met à jour nos deux fichiers. Rien n'est
+/// écrit dans un dépôt qui n'est pas le nôtre.
+fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<Depot, Echec> {
+    let rate = |e: io::Error| Echec::new("R1723", format!("disque « {} » : {e}", place.nom));
+    let support = Arc::new(Surveille::ouvrir(&place.depot, b).map_err(rate)?);
+    let ouvert = match Depot::ouvrir(support.clone(), &o.mot_de_passe) {
+        Err(CoffreError::Absent) if o.attendu.is_none() => {
+            Depot::creer(support.clone(), &o.mot_de_passe)
+        }
+        r => r,
+    };
+    let depot = match ouvert {
+        Ok(d) => d,
+        Err(CoffreError::Absent | CoffreError::MotDePasse) => {
+            return Err(mauvais_disque(&place.nom));
+        }
+        Err(e) => return Err(echec_depot(&e)),
+    };
+    if o.attendu.as_ref().is_some_and(|id| id != depot.id()) {
+        return Err(mauvais_disque(&place.nom));
+    }
+    let lue = match support.lire_tout(GENERATION, 4 << 10) {
+        Ok(b) => generation::comprendre(&b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Lue::Absente,
+        // Trop long, ou pas un fichier ordinaire : il n'est pas de nous.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::FileTooLarge | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Lue::Illisible
+        }
+        Err(e) => return Err(rate(e)),
+    };
+    match lue {
+        Lue::Numero(n) if n == o.generation => {}
+        Lue::Numero(n) if n > o.generation => {
+            return Err(remplacee(&place.nom, n, o.generation));
+        }
+        // Ni l'un ni l'autre ne dit qu'un autre serveur a repris ces copies.
+        Lue::Illisible | Lue::Absurde => return Err(illisible(&place.nom)),
+        Lue::Numero(_) | Lue::Absente => {
+            let n = format!("{}\n", o.generation);
+            support.ecrire(GENERATION, n.as_bytes()).map_err(rate)?;
+        }
+    }
+    if lire_petit(&support, cle::FICHIER).map_err(rate)?.as_deref() != Some(&o.cle[..]) {
+        support.ecrire(cle::FICHIER, &o.cle).map_err(rate)?;
+    }
+    Ok(depot)
+}
+
+/// `ruche.generation` n'est pas un numéro de Ruche.
+pub(super) fn illisible(disque: &str) -> Echec {
+    Echec::new(
+        "R1737",
+        format!("`{GENERATION}` du disque « {disque} » n'est pas un numéro de Ruche"),
+    )
+}
+
+/// Un de nos fichiers ; trop long, il n'est pas de nous.
+pub(super) fn lire_petit(s: &Surveille, nom: &str) -> io::Result<Option<Vec<u8>>> {
+    match s.lire_tout(nom, 4 << 10) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Ok(Some(vec![0xff])),
+        Err(e) => Err(e),
+    }
+}
+
+fn echec_depot(e: &CoffreError) -> Echec {
+    let texte = match e {
+        CoffreError::Lecture { cause, .. } => format!("un volume ne se lit pas ({cause})"),
+        CoffreError::DossierAbsent(_)
+        | CoffreError::Chemin { .. }
+        | CoffreError::Contenu { .. } => "un dossier à copier manque, ou est refusé".into(),
+        // Rien d'autre ne nomme un fichier d'un volume.
+        _ => return Echec::new("R1723", e.to_string()),
+    };
+    Echec::new("R1723", texte).avec(e.to_string())
+}
+
+fn copier(
+    depot: &mut Depot,
+    place: &mut Place,
+    c: &Copier,
+    verdict: Verdicts,
+    voix: &Voix,
+) -> Result<Instantane, Echec> {
+    let rate = |e: CoffreError| echec_depot(&e);
+    let origine = Origine {
+        machine: c.machine.clone(),
+        service: c.service.clone(),
+        date: SystemTime::now(),
+    };
+    let mut copie = Copie::commencer(depot, origine).map_err(rate)?;
+    let fait = if c.export {
+        match place.tube.take() {
+            Some(t) => {
+                let mut flux = Flux::new(t, verdict, c.reste);
+                let lu = copie.flux(EXPORT, &mut flux).map(drop);
+                lu.map_err(|e| match flux.faute {
+                    Some(f) => Echec::new("R1722", format!("l'export a échoué : {f}")),
+                    None => rate(e),
+                })
+            }
+            None => return Err(interne("tube de l'export absent")),
+        }
+    } else {
+        copier_volumes(&mut copie, place, c)
+            .map_err(rate)
+            .and_then(|()| {
+                voix.dire(&Nouvelle::Lu)?;
+                match verdict.recv() {
+                    Ok((v, _)) => v.map_err(|e| Echec::new("R1723", e)),
+                    Err(_) => Err(interne("copie interrompue")),
+                }
+            })
+    };
+    match fait {
+        Ok(()) => copie.finir().map_err(rate),
+        Err(e) => {
+            copie.abandonner();
+            Err(e)
+        }
+    }
+}
+
+fn copier_volumes(copie: &mut Copie<'_>, place: &Place, c: &Copier) -> Result<(), CoffreError> {
+    let choix = Choix {
+        dossiers: c.dossiers.clone(),
+        exclure: c.exclure.clone(),
+        base_uid: c.base_uid,
+    };
+    for (nom, chemin) in &place.volumes {
+        #[cfg(test)]
+        super::tests::attendre_la_source(chemin);
+        let racine = File::open(chemin).map_err(|cause| CoffreError::Lecture {
+            fichier: nom.clone(),
+            cause,
+        })?;
+        copie.dossier(racine.into(), nom, &choix)?;
+    }
+    Ok(())
+}
+
+/// Sortie d'un export. Elle ne finit bien que si la commande a réussi : une
+/// fin de tube ne suffit pas, un programme tué en laisse une aussi.
+struct Flux {
+    tube: File,
+    verdict: Verdicts,
+    /// Temps laissé, après la commande, à ce qui tient encore le tube.
+    reste: Duration,
+    /// La commande a réussi : le tube doit se fermer avant cette heure, même si
+    /// quelqu'un y écrit encore.
+    jusqua: Option<Instant>,
+    /// Rien n'est encore arrivé.
+    vide: bool,
+    /// Ce que l'export a fait de travers.
+    faute: Option<String>,
+}
+
+impl Flux {
+    fn new(tube: OwnedFd, verdict: Verdicts, reste: Duration) -> Self {
+        Flux {
+            tube: tube.into(),
+            verdict,
+            reste,
+            jusqua: None,
+            vide: true,
+            faute: None,
+        }
+    }
+
+    fn juger(&mut self, (v, recu): (Result<(), String>, Instant)) -> io::Result<()> {
+        self.jusqua = Some(recu + self.reste);
+        v.map_err(io::Error::other)
+    }
+
+    fn fauter<T>(&mut self, quoi: &str) -> io::Result<T> {
+        self.faute = Some(quoi.to_owned());
+        Err(io::Error::other(quoi.to_owned()))
+    }
+}
+
+impl Read for Flux {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let coupe = || io::Error::other("copie interrompue");
+        loop {
+            if self.jusqua.is_none() {
+                match self.verdict.try_recv() {
+                    Ok(v) => self.juger(v)?,
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => return Err(coupe()),
+                }
+            }
+            let mut fds = [PollFd::new(&self.tube, PollFlags::IN)];
+            let veille = rustix::time::Timespec {
+                tv_sec: 0,
+                tv_nsec: VEILLE.as_nanos() as i64,
+            };
+            let prets = match poll(&mut fds, Some(&veille)) {
+                Ok(n) => n,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            // Rendu par tous : ce qui reste dedans est à lire, sans se presser.
+            let rendu = fds[0].revents().contains(PollFlags::HUP);
+            if !rendu && self.jusqua.is_some_and(|t| Instant::now() >= t) {
+                return self.fauter(
+                    "la commande a fini, mais un programme qu'elle a lancé tient encore sa sortie",
+                );
+            }
+            if prets == 0 {
+                continue;
+            }
+            let n = self.tube.read(buf)?;
+            if n > 0 {
+                self.vide = false;
+                return Ok(n);
+            }
+            // Le tube est fermé ; reste à savoir comment la commande a fini.
+            if self.jusqua.is_none() {
+                let v = self.verdict.recv().map_err(|_| coupe())?;
+                self.juger(v)?;
+            }
+            if self.vide {
+                return self.fauter("la commande a réussi, mais n'a rien écrit");
+            }
+            return Ok(0);
+        }
+    }
+}

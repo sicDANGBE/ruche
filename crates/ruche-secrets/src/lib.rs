@@ -310,6 +310,19 @@ pub fn rewrap(
     wrap(new, &unwrap_raw(old, wrapped)?)
 }
 
+/// Ce que la clé d'une copie protège : les clés de projet qu'elle contient.
+const COPIE: &str = "coffre/cles";
+
+/// La clé sous laquelle mettre (`rewrap`) les clés de projet d'une copie. Elle
+/// vient de `copie`, la clé de copie d'une machine : un `ruche rekey` ne la
+/// change donc pas, et les parts en vigueur rouvrent les copies d'avant.
+pub fn cle_de_copie(master: &MasterKey, copie: &WrappedKey) -> Result<MasterKey, SecretError> {
+    let longue = derive_key(master, copie, COPIE)?;
+    let mut cle = MasterKey([0; 32]);
+    cle.0.copy_from_slice(&longue[..32]);
+    Ok(cle)
+}
+
 fn wrap(master: &MasterKey, ns: &Zeroizing<[u8; 32]>) -> Result<WrappedKey, SecretError> {
     let nonce = random::<24>()?;
     let ciphertext = master

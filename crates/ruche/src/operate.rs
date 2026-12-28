@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, watch};
 use crate::driver::RuntimeDriver;
 use crate::edge::Certificats;
 use crate::mesures::{self, Memoire};
+use crate::pauses::Pauses;
 
 /// Partagé entre l'API et la boucle de réconciliation.
 #[derive(Debug)]
@@ -29,6 +30,8 @@ pub struct NodeOperator {
     volumes: Mutex<BTreeMap<String, Vec<String>>>,
     loads: Loads,
     certificats: Certificats,
+    /// Services tenus arrêtés le temps de leur copie.
+    pub pauses: Arc<Pauses>,
     mesures: Mutex<Memoire>,
 }
 
@@ -69,6 +72,7 @@ impl NodeOperator {
             volumes: Mutex::default(),
             loads: Loads::default(),
             certificats,
+            pauses: Arc::default(),
             mesures: Mutex::default(),
         }
     }

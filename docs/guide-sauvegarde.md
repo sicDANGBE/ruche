@@ -1,0 +1,297 @@
+# Sauvegarder et restaurer
+
+Ruche copie vos services sur un disque, chiffrés, et sait remonter un serveur entier avec ce
+disque et **2 de vos 3 parts** de la clé maître. Sans 2 parts, les copies sont perdues aussi.
+
+**Ruche ne copie pas encore de lui-même** : c'est vous, ou un `cron`, qui lancez la commande.
+
+Dans l'ordre : [le premier disque](#1-le-premier-disque), [ce qu'il faut copier](#2-dire-quoi-copier),
+[la copie](#3-copier), [remettre un service](#4-restaurer-un-service),
+[changer de serveur](#5-déménager-sur-un-serveur-neuf),
+[tout perdu sauf le disque](#6-tout-est-perdu-sauf-le-disque), [les limites](#7-limites).
+Le reste, et tous les messages : [les détails](reference-sauvegarde.md).
+
+## 1. Le premier disque
+
+**Prenez un disque sain.** Un disque qui a déjà coupé, ralenti ou rendu des erreurs ne doit pas
+porter vos seules copies. Avec le paquet `smartmontools`, sur le disque que montre `lsblk` :
+
+```sh
+lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINTS
+sudo smartctl -H -A /dev/sdX          # certains boîtiers USB demandent d'ajouter : -d sat
+```
+
+« PASSED » ne suffit pas. Sur un disque dur ou un SSD SATA, si `Reallocated_Sector_Ct`, `Current_Pending_Sector` ou
+`Offline_Uncorrectable` n'est pas à 0, prenez un autre disque.
+
+Formatez-le en ext4. **Cela efface tout ce qu'il contient** : relisez deux fois son nom.
+
+```sh
+sudo mkfs.ext4 -L coffre /dev/sdX1
+sudo mkdir -p /mnt/coffre
+echo 'LABEL=coffre /mnt/coffre ext4 defaults,nofail 0 2' | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload
+sudo mount /mnt/coffre
+findmnt /mnt/coffre                   # doit afficher le disque
+```
+
+`nofail` : le serveur démarre même si le disque est débranché.
+
+Déclarez-le, dans `coffre.toml`. `machine` est le nom de ce serveur, dans la colonne
+MACHINE de `sudo ruche disque` :
+
+```toml
+api = "ruche/v1"
+kind = "disque"
+name = "coffre"
+namespace = "plateforme"
+type = "vm"
+machine = "serveur"
+dossier = "/mnt/coffre"
+usage = "sauvegarde"
+defaut = true
+```
+
+```sh
+sudo ruche apply -f coffre.toml
+```
+
+`defaut = true` : il reçoit tous les services qui ont un volume, même sans réglage.
+
+Un disque branché au serveur ne protège ni du feu, ni du vol, ni d'un pirate devenu root. Ayez-en
+deux, et gardez-en toujours un ailleurs.
+
+## 2. Dire quoi copier
+
+Un service à fichiers n'a rien à régler. **Une base de données, si** : ses fichiers copiés en
+marche sont inutilisables.
+
+### PostgreSQL
+
+Dans le fichier du service :
+
+```toml
+[load]
+command = ["psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"]
+
+[sauvegarde]
+vers = ["coffre"]
+export = ["bash", "-o", "pipefail", "-c",
+  "pg_dumpall -U postgres --clean --if-exists --restrict-key=ruche | grep -vE '^(CREATE|ALTER|DROP) ROLE (IF EXISTS )?postgres( |;)'"]
+```
+
+Copiez ces lignes telles quelles : `export` fait la copie, `[load]` la recharge.
+
+| Morceau | Sans lui |
+|---|---|
+| `bash -o pipefail` | un export raté passe pour réussi : seul le code de `grep` compte |
+| `--clean --if-exists` | la recharge échoue si l'image crée la base au démarrage (`POSTGRES_DB`) |
+| `--restrict-key=ruche` | deux exports de la même base diffèrent toujours, et Ruche ne peut plus les comparer |
+| le `grep` | la recharge efface le rôle qui la fait |
+
+- `export` ne copie que la base : ce qui est dans un autre volume du même service n'est pas copié, et
+  `ruche apply` le dit (`W0249`).
+- Avec `POSTGRES_USER = "autre"`, remplacez `postgres` par `autre` après `-U` (deux fois) et dans le
+  `grep` ; gardez `-d postgres`.
+- `--restrict-key` existe depuis les versions 13.22, 14.19, 15.14, 16.10 et 17.6. Plus ancien :
+  mettez d'abord l'image à jour.
+- Essayez avant de compter dessus : `sudo ruche sauvegarde lancer base -n maison/site`.
+
+### PeerTube
+
+Sa base est PostgreSQL : réglez-la comme ci-dessus. Pour l'application, qui garde ses réglages et ses
+vidéos dans deux volumes :
+
+```toml
+[volumes.config]
+path = "/config"
+
+[volumes.data]
+path = "/data"
+
+[sauvegarde]
+vers = ["coffre"]
+dossiers = ["config", "data"]
+exclure = ["data/tmp"]
+```
+
+`dossiers` et `exclure` s'écrivent « nom du volume, puis chemin ». Un volume que `dossiers` ne nomme pas
+n'est pas copié : `ruche apply` le dit (`W0249`). Quand vous copiez tout le projet,
+la base passe avant les fichiers : une vidéo ajoutée entre les deux est en trop, pas perdue.
+
+### Redis
+
+```toml
+[sauvegarde]
+vers = ["coffre"]
+arret = true
+```
+
+Ruche arrête Redis, qui écrit alors ses données, copie le volume, et le relance. Comptez quelques
+secondes d'arrêt. S'il ne sert que de cache, écrivez plutôt `ephemere = true` dans son volume : rien
+n'est copié. `arret = true` convient aussi à SQLite et à une application que vous ne connaissez pas.
+
+## 3. Copier
+
+```sh
+sudo ruche sauvegarde lancer            # l'état de Ruche, puis tous les services
+sudo ruche sauvegarde                   # où en sont les copies
+```
+
+`✓` : tout y est. `⚠` : la copie est écrite, mais il y manque quelque chose. `✗` : rien n'a été
+écrit, les copies d'avant sont intactes. La première copie est longue ; les suivantes n'ajoutent que
+ce qui a changé.
+
+Chaque nuit, en attendant que Ruche le fasse seul, dans `/etc/cron.d/ruche-sauvegarde` :
+
+```
+0 3 * * * root /usr/local/bin/ruche sauvegarde lancer 2>&1 | logger -t ruche-sauvegarde
+```
+
+Rien ne vous prévient d'un échec : regardez `sudo ruche sauvegarde` de temps en temps.
+
+## 4. Restaurer un service
+
+```sh
+sudo ruche sauvegarde lister base -n maison/site              # ses copies, et leur numéro
+sudo ruche restaurer base -n maison/site                      # la dernière
+sudo ruche restaurer base -n maison/site --copie 1f3a9c2e     # une plus ancienne
+```
+
+Ruche relit la copie dans un volume neuf pendant que le service continue, puis montre ce qui sera
+perdu et **demande l'accord**. Avant lui, rien ne change. Si le service ne repart pas, l'ancien volume
+revient tout seul ; sinon il est gardé 7 jours, Ruche en marche :
+
+```sh
+sudo ruche restaurer base -n maison/site --annuler            # revient à l'ancien
+```
+
+- `--annuler` alterne entre les deux derniers volumes. Les plus anciens sont dans `_gardes`, au chemin
+  affiché.
+- Un service qui n'avait pas de volume avant : `--annuler` le remet sans lui, et il en recrée un vide.
+- Copie incomplète, ou abîmée et remplacée par une plus ancienne : la commande le dit **avant**
+  l'accord. Lisez sa date.
+
+Il faut la place d'un second volume. Essayez une fois, un jour calme : une copie jamais restaurée
+n'est qu'un espoir.
+
+## 5. Déménager sur un serveur neuf
+
+Avec un disque USB, préparé [comme le premier](#1-le-premier-disque), et vos parts.
+
+**Sur l'ancien :**
+
+1. Copiez tout, services en marche. C'est la partie longue.
+
+   ```sh
+   sudo ruche sauvegarde lancer
+   ```
+
+2. Le jour du déménagement, prévenez, puis recopiez : c'est court. Continuez seulement si chaque
+   ligne est `✓`. **Ce qui sera écrit après cette copie ne suivra pas.**
+3. Arrêtez tout de suite Ruche et ses services. Ses données restent sur l'ancien : n'y touchez pas.
+
+   ```sh
+   sudo ruche sauvegarde lancer
+   sudo ruche uninstall
+   sudo umount /mnt/coffre
+   ```
+
+**Sur le neuf**, une fois le disque rebranché :
+
+4. [Installez Ruche](guide-installation.md), sans rien déclarer. Il donne 3 parts : elles ne
+   serviront plus, ne les confondez pas avec les vôtres.
+5. Montez le disque et restaurez :
+
+   ```sh
+   sudo mkdir -p /mnt/coffre
+   sudo mount LABEL=coffre /mnt/coffre
+   sudo ruche restaurer --machine --depuis /mnt/coffre
+   ```
+
+   La commande demande 2 parts **de l'ancien**, montre ce que contient la copie et ce qu'il faut savoir
+   avant de dire oui, puis fait taper le nom de l'ancien pour confirmer qu'il est éteint. Si elle nomme
+   un disque à brancher, faites-le d'abord : il a peut-être les copies les plus récentes. Les bases
+   reviennent d'abord, puis les autres services, du plus petit au plus gros.
+6. Contrôlez : `sudo ruche status`, puis chaque site et ses données.
+7. Faites pointer vos noms de domaine, ou le port 443 de la box, vers le neuf.
+8. Remettez la ligne de `/etc/fstab`, et le `cron`. Ruche ne les copie pas.
+
+- **Coupée ou en partie ratée ?** Relancez la même commande : elle reprend, et ne réessaie que ce
+  qui manque. Un bilan qui commence par `⚠` nomme ce qui n'est pas revenu, ou revenu d'une copie plus
+  ancienne : lisez-le avant de continuer. Il donne aussi la date de la copie rendue à chaque service.
+- **Parts refusées ?** Après un `ruche rekey`, ce sont les nouvelles ; mais si le disque n'a reçu aucune
+  copie depuis, il veut encore **celles d'avant**. La commande dit quel dépôt demande lesquelles.
+- **Vous préférez garder l'ancien ?** Tant qu'aucun service n'est revenu sur le neuf :
+  `sudo ruche restaurer --machine --abandonner`. L'ancien peut alors copier de nouveau et
+  redémarrer ; le neuf est [à réinstaller](reference-sauvegarde.md#y-renoncer).
+- Le serveur neuf prend le nom et l'identité de l'ancien dans Ruche, **avec ses parts**.
+- Il lui faut Internet : les images publiques sont tirées de nouveau. Celles faites par `ruche harden`
+  sont dans la copie.
+- **N'effacez l'ancien qu'après plusieurs jours, et une copie faite par le neuf. Ne le relancez
+  jamais** : deux serveurs avec la même identité se gêneraient.
+
+## 6. Tout est perdu, sauf le disque
+
+Il vous faut ce disque et 2 parts. Sur une machine neuve, faites les étapes 4 à 8 ci-dessus : ce sont
+les mêmes. Vous retrouvez l'état de la dernière copie.
+
+**Sans Ruche**, sur n'importe quelle machine Linux : les copies sont au format de
+[restic](https://restic.net). Avec le programme `ruche`, sans l'installer, et le dossier
+`machine-…` du disque :
+
+```sh
+ls /mnt/coffre
+sudo ./ruche sauvegarde cle --depuis /mnt/coffre/machine-1-1    # 2 parts, puis un mot de passe
+```
+
+Puis dans un terminal root (`sudo -s`) :
+
+```sh
+read -rs RESTIC_PASSWORD              # collez le mot de passe : rien ne s'affiche
+export RESTIC_PASSWORD
+restic -r /mnt/coffre/machine-1-1 check --read-data
+restic -r /mnt/coffre/machine-1-1 snapshots
+restic -r /mnt/coffre/machine-1-1 restore latest --tag service=maison/site/app --target /root/relu
+restic -r /mnt/coffre/machine-1-1 dump --tag service=maison/site/base latest /export > base.sql
+unset RESTIC_PASSWORD
+```
+
+`export` est le nom du fichier où Ruche range ce qu'écrit la commande `export` : ici, du SQL. Ce mot de
+passe ouvre toutes les copies : ne le gardez pas, 2 parts le redonnent.
+
+Si restic refuse (avant le `unset`) :
+
+| Il dit | Faites |
+|---|---|
+| `repository is already locked` : une copie a été coupée net | `restic -r … unlock --remove-all`, **seulement si aucune copie ne tourne** sur ce disque, puis `check` |
+| un index ne se lit pas | `restic -r … repair index`, puis `check --read-data` |
+
+`unlock` sans `--remove-all` laisse un verrou de moins de 30 minutes, ou abîmé. Une copie coupée
+n'abîme pas celles d'avant.
+
+## 7. Limites
+
+**Pas encore là** : l'horaire, les copies sur une autre machine, NFS ou S3, l'effacement des vieilles
+copies et les essais de restauration automatiques. Donc :
+
+- **les copies s'accumulent** : surveillez la place avec `sudo ruche disque` ;
+- **un pirate devenu root efface aussi le disque branché** : gardez-en un débranché.
+
+**Le format**
+
+- Un morceau abîmé ne se voit qu'en le lisant : à la restauration, ou avec `restic check --read-data`.
+- Si le disque revient en entier à un état ancien, rien ne le montre, sauf la date de la dernière copie.
+- La même clé écrit et lit : ce qui peut copier peut lire toutes les copies. Après un vol de parts :
+  [quoi faire](reference-sauvegarde.md#des-parts-ont-été-volées).
+- Sans la clé, on voit le nombre, la taille et la date des fichiers du dépôt, et le nom de la machine.
+- Un dossier de plus de 200 000 fichiers n'est pas copié ; la copie est alors marquée incomplète.
+- Tubes et sockets ne sont pas copiés : les applications les recréent.
+
+**La latence** : `sudo ruche disque` montre le temps d'une écriture confirmée. Au-delà de 10 ms sur
+`interne`, une base sera lente ; sur le disque de sauvegarde, cela n'allonge que les copies. Une
+mesure ne prouve pas qu'un disque est sain.
+
+**Essayé, et pas essayé** : à chaque changement de Ruche, une machine est détruite puis remontée depuis son
+disque, avec PostgreSQL 18, Redis, des fichiers de toutes sortes et une image `local/…`, et tout est
+comparé. Pas essayés : un vrai PeerTube, MySQL et MariaDB, des volumes de plusieurs centaines de Go.

@@ -690,6 +690,20 @@ fn a_robot_deploys_without_a_phone_and_nothing_more() {
         assert!(!o.status.success());
         assert!(err(&o).contains("un robot ne touche"), "{}", err(&o));
     }
+    // Ni aux copies.
+    let restaurer = ["restaurer", "site", "-n", "maison"];
+    for c in [
+        &["sauvegarde", "lancer"][..],
+        &["sauvegarde", "lancer", "site", "-n", "maison"],
+        &["sauvegarde", "lister", "site", "-n", "maison"],
+        &["disque", "accepter", "coffre"],
+        &restaurer,
+    ] {
+        let o = robot.essai(c);
+        assert!(!o.status.success());
+        assert!(err(&o).contains("n'a pas le droit"), "{c:?} : {}", err(&o));
+    }
+    refuse(&robot.essai(&["sauvegarde", "cle"]), "R1824");
 }
 
 #[test]
@@ -949,6 +963,8 @@ fn the_key_stays_closed_without_its_passphrase() {
         &["update"],
         &["doctor"],
         &["test", "disque"],
+        &["restaurer", "--machine"],
+        &["sauvegarde", "cle"],
         &["cle"],
     ] {
         refuse(&p.essai(c), "R1824");
@@ -1023,6 +1039,19 @@ fn a_new_machine_is_set_up_from_the_desk() {
     refuse(&voleur.essai(&init), "R1823");
     refuse(&p.essai(&["status"]), "R1807");
     refuse(&p.essai(&["get", "personne"]), "R1807");
+    // Remonter un serveur ici demande d'abord la clé maître, et dit où la créer.
+    let mut c = s.ici(&[
+        "restaurer",
+        "--machine",
+        "--depuis",
+        "/nulle-part",
+        "--data",
+    ]);
+    let o = c.arg(&s.data).stdin(Stdio::null()).output().unwrap();
+    assert!(!o.status.success());
+    if nix::unistd::geteuid().is_root() {
+        assert!(err(&o).contains("--sur <machine> init"), "{}", err(&o));
+    }
     assert!(!s.data.join("master.check").exists());
 
     // Interrompue avant que les parts soient rangées : elles n'ouvrent rien.

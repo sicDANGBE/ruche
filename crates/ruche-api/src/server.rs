@@ -15,8 +15,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{
-    ConfigSpec, Diagnostic, Kind, NamespaceSpec, Object, ObjectKey, SecretSource, Severity,
-    SourceMap, load,
+    ConfigSpec, Diagnostic, Kind, NamespaceSpec, Object, ObjectKey, SecretSource, ServiceSpec,
+    Severity, SourceMap, load,
 };
 use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode, Store, ensemble};
@@ -25,6 +25,7 @@ use tokio::net::UnixListener;
 
 use crate::audit::{Trail, TrailError, unavailable};
 use crate::rekey::RekeyError;
+use crate::sauvegarde::{CleCopieError, MotDePasse};
 use crate::session::Mode;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -107,7 +108,26 @@ pub trait Sealer: Send + Sync {
     {
         Box::pin(async { Err(RekeyError::NotPending) })
     }
+    /// Numéro de la machine dont [`Sealer::copy_password`] donnera le mot de
+    /// passe : `autre`, ou celle-ci. Vérifie tout, ne crée rien.
+    fn copy_machine(
+        &self,
+        _shares: &[String],
+        _autre: Option<&Name>,
+    ) -> Result<u64, CleCopieError> {
+        Err(CleCopieError::Verrouille)
+    }
+    /// Mot de passe des copies d'une machine, contre des parts de la clé
+    /// maître. La clé de cette machine-ci est créée au besoin.
+    fn copy_password<'a>(&'a self, _shares: &'a [String], _machine: u64) -> CopyPassword<'a> {
+        Box::pin(async { Err(CleCopieError::Verrouille) })
+    }
 }
+
+/// Réponse de [`Sealer::copy_password`].
+pub type CopyPassword<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<MotDePasse, CleCopieError>> + Send + 'a>,
+>;
 
 /// Associe (uid, gid) de l'appelant à une identité Ruche.
 pub type Resolver = Arc<dyn Fn(u32, u32) -> Identity + Send + Sync>;
@@ -217,6 +237,12 @@ pub struct ApiContext {
     pub operator: Arc<dyn crate::services::Operator>,
     /// Machines du cluster.
     pub noeuds: Arc<dyn crate::noeud::Noeuds>,
+    /// Copies des services.
+    pub sauvegardes: Arc<dyn crate::sauvegarde::Sauvegardes>,
+    /// Copies demandées, en attente ou en cours.
+    pub copies: Arc<crate::sauvegarde::Demandees>,
+    /// Disques et leurs mesures.
+    pub disques: Arc<dyn crate::disque::Disques>,
     /// Magasin et contrôle des images.
     pub images: Arc<dyn crate::images::Images>,
     /// Dossier du journal du démon.
@@ -531,6 +557,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                     "reprise": ctx.sealer.reprise(),
                     "entree": ctx.operator.entree(),
                     "sauvegarde": ctx.noeuds.sauvegarde(),
+                    "remplacee": ctx.sauvegardes.remplacee() || ctx.disques.remplacee(),
                     "exposes": crate::secret::exposed(ctx, id),
                     "traces_effacables": crate::debug::erasable(ctx, id),
                 }),
@@ -543,6 +570,31 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
         (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
         (Method::POST, ["rekey", "confirmation"]) => crate::rekey::confirm(ctx, id, req).await,
+        (Method::POST, ["sauvegarde", "cle"]) => crate::sauvegarde::key(ctx, id, &query, req).await,
+        (Method::POST, ["sauvegarde", "cle", "renouveler"]) => {
+            crate::sauvegarde::renew(ctx, id).await
+        }
+        (Method::POST, ["sauvegarde", "lancer"]) => crate::sauvegarde::run(ctx, id, req).await,
+        (Method::GET, ["sauvegarde"]) => crate::restaurer::table(ctx, id),
+        (Method::GET, ["sauvegarde", "copies", ns @ .., name]) if !ns.is_empty() => {
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            crate::restaurer::copies(ctx, id, &ns, &name).await
+        }
+        (Method::POST, ["restaurer", ns @ .., name]) if !ns.is_empty() => {
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            crate::restaurer::open(ctx, who, &ns, &name, req).await
+        }
+        (Method::GET, ["restaurer-machine"]) => crate::serveur::state(ctx, id).await,
+        (Method::POST, ["restaurer-machine"]) => crate::serveur::open(ctx, who, req).await,
+        (Method::GET, ["disques"]) => crate::disque::list(ctx, id).await,
+        (Method::POST, ["disques", nom, "mesurer"]) => crate::disque::measure(ctx, id, nom).await,
+        (Method::POST, ["disques", nom, "accepter"]) => {
+            crate::sauvegarde::accept(ctx, id, nom).await
+        }
         (Method::GET, ["noeuds"]) => crate::noeud::list(ctx, id).await,
         (Method::POST, ["noeuds"]) => crate::noeud::add(ctx, id, req).await,
         (Method::POST, ["noeuds", "sauver"]) => crate::noeud::rescue(ctx, id, req).await,
@@ -664,7 +716,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/ensemble, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/apply, /v1/ensemble, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
             ),
         ),
     }
@@ -798,8 +850,8 @@ pub(crate) fn stored(ctx: &ApiContext, key: &ObjectKey) -> Option<Object> {
     ctx.state.read().get(key).map(|v| v.value.clone())
 }
 
-/// Tenu pour supprimer un namespace, et pour y écrire : il ne disparaît pas
-/// sous un objet accepté juste avant.
+/// Tenu pour supprimer un namespace, un disque ou une `config`, et pour écrire un
+/// objet ou un ensemble : ils ne disparaissent pas sous un objet accepté juste avant.
 pub(crate) static NAMESPACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Ce qui empêche de supprimer un namespace : tout ce qu'il contient, ses
@@ -833,6 +885,60 @@ pub(crate) fn content(state: &Store, id: &Identity, n: &NamespaceSpec) -> Option
         names.join(", ")
     );
     Some(Diagnostic::error("R0824", msg).help(help))
+}
+
+/// Ce qui empêche de supprimer un disque : les services qui s'y copient.
+fn copied_to(state: &Store, disk: &Name) -> Option<Diagnostic> {
+    let uses = |s: &ServiceSpec| s.sauvegarde.iter().any(|b| b.vers.contains(disk));
+    let names: Vec<String> = state
+        .list(Kind::Service, None)
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Service(s) if uses(s) => Some(format!("{}/{}", s.namespace, s.name)),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let msg = format!(
+        "le disque `{disk}` reçoit les copies de : {}",
+        names.join(", ")
+    );
+    let aide = "retirez-le d'abord de `vers`, dans la section `[sauvegarde]` de ces services";
+    Some(Diagnostic::error("R1708", msg).help(aide))
+}
+
+/// Refuse un changement de `[sauvegarde]` à qui n'administre pas la plateforme.
+/// La même section, renvoyée avec le reste du service, passe. `old` : l'objet de
+/// l'état.
+pub(crate) fn backup_check(
+    id: &Identity,
+    new: &Object,
+    old: Option<&Object>,
+) -> Option<Diagnostic> {
+    let Object::Service(new) = new else {
+        return None;
+    };
+    let old = match old {
+        Some(Object::Service(s)) => s.sauvegarde.as_ref(),
+        _ => None,
+    };
+    let admin = authorize(id, Verb::Write, Kind::Disque, &platform()) == Decision::Allow;
+    if admin || old == new.sauvegarde.as_ref() {
+        return None;
+    }
+    let msg = format!(
+        "{} ne peut pas ajouter, changer ni retirer `[sauvegarde]` du service `{}/{}`",
+        id.name, new.namespace, new.name
+    );
+    let aide = "remettez la section telle qu'elle est dans `ruche get service`, ou demandez à un administrateur de la plateforme";
+    Some(Diagnostic::error("R1709", msg).help(aide))
+}
+
+/// Refus faute de droit, sans fichier à montrer.
+pub(crate) fn forbidden(d: &Diagnostic) -> Response<Body> {
+    coded(StatusCode::FORBIDDEN, d.code, &d.message, d.help.as_deref())
 }
 
 async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
@@ -911,6 +1017,10 @@ pub(crate) async fn declare(
         note(ctx, id, action, &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, reason, None);
     }
+    if let Some(d) = backup_check(id, &object, stored(ctx, &key).as_ref()) {
+        note(ctx, id, action, &target, Outcome::Refus).await;
+        return forbidden(&d);
+    }
 
     etat_recu(ctx).await;
     // Tenu jusqu'à l'écriture : un renouvellement simultané n'est pas défait.
@@ -971,13 +1081,15 @@ pub(crate) async fn declare(
         });
         named.collect()
     };
-    if !refused.is_empty() {
+    let refuse = async |list: Vec<Value>| {
         note(ctx, id, action, &target, Outcome::Refus).await;
-        let list = shown(refused);
-        return json_body(
+        json_body(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({ "erreur": format!("{file} refusé"), "diagnostics": list }),
-        );
+        )
+    };
+    if !refused.is_empty() {
+        return refuse(shown(refused)).await;
     }
 
     let _namespaces = NAMESPACES.lock().await;
@@ -1004,6 +1116,22 @@ pub(crate) async fn declare(
             None,
         );
     }
+    // La section a pu changer depuis : ne pas la défaire.
+    if let Some(d) = backup_check(id, &object, stored(ctx, &key).as_ref()) {
+        note(ctx, id, action, &target, Outcome::Refus).await;
+        return forbidden(&d);
+    }
+    // Un disque nommé a pu partir, ou un autre devenir le disque par défaut.
+    let disks = match &object {
+        Object::Service(s) => s.sauvegarde.is_some(),
+        o => matches!(o, Object::Disque(_)),
+    };
+    if disks {
+        let refused = (ctx.validate)(&ctx.state.read(), &object);
+        if !refused.is_empty() {
+            return refuse(shown(refused)).await;
+        }
+    }
     if let Object::Service(s) = &object {
         let offres = offres(ctx).await;
         let mut s = s.clone();
@@ -1026,6 +1154,7 @@ pub(crate) async fn declare(
         ));
         warnings.extend(crate::placer::sans_machine(&etat, &s));
         warnings.extend(crate::placer::nom_coupe(&etat, &s));
+        warnings.extend(crate::restaurer::unsaved(ctx, &etat, &s));
     }
     if owner.is_some() {
         let (key, value) = ensemble::liberer(&key);
@@ -1386,6 +1515,7 @@ pub(crate) fn conflict(d: &Diagnostic) -> Response<Body> {
 pub(crate) fn still_needed(state: &Store, id: &Identity, o: &Object) -> Option<Diagnostic> {
     match o {
         Object::Namespace(n) => content(state, id, n),
+        Object::Disque(d) => copied_to(state, &d.name),
         Object::Config(c) => config_users(state, c),
         _ => None,
     }
@@ -1408,7 +1538,9 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
         return absent();
     };
     let _namespaces = match &object {
-        Object::Namespace(_) => Some(NAMESPACES.lock().await),
+        Object::Namespace(_) | Object::Disque(_) | Object::Config(_) => {
+            Some(NAMESPACES.lock().await)
+        }
         _ => None,
     };
     let refused = still_needed(&ctx.state.read(), id, &object);

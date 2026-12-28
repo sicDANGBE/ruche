@@ -156,8 +156,7 @@ pub(super) fn decider(r: &Regard, d: &Delais) -> (Vec<Geste>, Vec<String>) {
             // attend cette machine, il y reviendra lui aussi.
             Some(sert) if (r.silence)(la) >= d.definitif => {
                 let attendue = |x: &ServiceSpec| {
-                    (x.node.is_some() || x.is_stateful())
-                        && registre.place(x.node.as_ref()) == Some(la)
+                    (x.node.is_some() || x.attache()) && registre.place(x.node.as_ref()) == Some(la)
                 };
                 let voisins = voisins(r.etat, s);
                 let retenu =

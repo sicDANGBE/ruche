@@ -212,8 +212,18 @@ mod tests {
                 hash: [7; 32],
             },
             objet(envol),
+            Command::PutBlob {
+                key: BLOB.into(),
+                value: postcard::to_stdvec(&NIVEAU).unwrap(),
+            },
+            objet(
+                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"a\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\ndefaut = true\n",
+            ),
+            objet(&format!(
+                "kind = \"service\"\nnamespace = \"a/x\"\ntype = \"stateful\"\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\nvers = [\"web\"]\ndossiers = [\"data\"]\n",
+                "0".repeat(64)
+            )),
             objet("kind = \"personne\"\nnamespace = \"plateforme\"\nnode = \"b\"\nuid = 1001\n"),
-            r.fondation(),
             objet(&format!(
                 "kind = \"personne\"\nnamespace = \"plateforme\"\ncles = [\"{}\"]\n",
                 ruche_core::CleAdmin::depuis([1; 32])
@@ -221,10 +231,8 @@ mod tests {
             objet(
                 "kind = \"config\"\nnamespace = \"a/x\"\n[fichiers]\n\"a.conf\" = \"x\"\n[valeurs]\nA = \"1\"\n",
             ),
-            objet(&format!(
-                "kind = \"service\"\nnamespace = \"a/x\"\nports = [80]\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\nimage = {{ ref = \"r.test/a@sha256:{}\" }}\nresources = {{ cpu = \"1\", memory = \"64Mi\" }}\nprobe = {{ tcp = true, port = 80 }}\n",
-                "0".repeat(64)
-            )),
+            // En dernier : ensuite, un ordre sans signature est écarté.
+            r.fondation(),
         ];
         let porte = ruche_config::ObjectKey {
             kind: ruche_config::Kind::Porte,
@@ -246,8 +254,8 @@ mod tests {
             Command::Delete(o.key()),
             Command::Delete(o.key()),
             annonce(1).ecriture(2),
-            lot(7),
             lot(8),
+            lot(9),
             Command::Controle { numero: 1 },
         ];
         let mut s = Store::new(Bus::new(16));
@@ -285,6 +293,29 @@ mod tests {
             plancher: 1,
             niveau,
         }
+    }
+
+    /// Un disque entier est refusé, pas seulement un champ de plus.
+    #[test]
+    fn a_whole_new_object_waits_for_every_machine() {
+        let toml = "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"coffre\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"dsm01\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\n";
+        let o = ruche_config::load(std::path::Path::new("t.toml"), toml).unwrap();
+        let put = Command::Put(Box::new(o.object));
+        let mut s = Store::new(Bus::new(16));
+        let k = |b| ClePublique::depuis([b; 32]);
+        let mut r = Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
+        r.ajouter("pc".parse().unwrap(), k(2), Role::Confiance, vec![]);
+        s.apply(r.ecriture());
+        s.apply(annonce(1).ecriture(2));
+        let e = preparer(&s, 1, &put).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "`disque` demande un Ruche plus récent sur pc (0.1.0)"
+        );
+        s.apply(annonce(NIVEAU).ecriture(2));
+        s.apply(preparer(&s, 1, &put).unwrap().unwrap());
+        assert_eq!(s.niveau(), 2);
+        assert_eq!(preparer(&s, 1, &put), Ok(None));
     }
 
     /// Une nouveauté attend que toutes les machines sachent la lire, éteintes

@@ -65,10 +65,10 @@ pub(crate) fn placer(
     };
     let place = avant.and_then(|a| p.de(etat, a));
     let de = place.and_then(|p| p.machine);
-    if s.is_stateful()
+    if s.attache()
         && let (Some(a), Some(la)) = (avant, place)
         && let (Some(sert), Some(machine)) = (la.quitte, la.machine)
-        && !a.is_stateful()
+        && !a.attache()
     {
         let nom = |id| r.numero(id).map_or("", |m| m.nom.as_str());
         if r.place(s.node.as_ref()) == Some(sert) && s.node.is_some() {
@@ -92,7 +92,7 @@ pub(crate) fn placer(
             return Err(Box::new(Diagnostic::error("R1536", msg).help(aide)));
         }
     }
-    if s.node.is_none() && s.is_stateful() {
+    if s.node.is_none() && s.attache() {
         s.node = match (avant, de) {
             // Sa machine est sortie du cluster : il attend qu'on en choisisse une.
             (Some(a), None) => {
@@ -125,7 +125,7 @@ pub(crate) fn placer(
         // ancien, ou volume ajouté en route.
         let sert = place.and_then(|p| p.quitte);
         let interdit = sert.is_some_and(|id| interdite(r, s, id));
-        if en_trajet && (avant.is_none() || s.is_stateful() || interdit) {
+        if en_trajet && (avant.is_none() || s.attache() || interdit) {
             ecrire.push(Command::arrive(ns, nom));
         }
         return Ok(ecrire);
@@ -207,7 +207,7 @@ pub(crate) fn sans_machine(etat: &Store, s: &ServiceSpec) -> Option<Diagnostic> 
     let n = n.filter(|_| ruche_state::machine(etat, &r, s).is_none())?;
     let msg = format!("« {n} » n'est plus dans le cluster : le service ne tourne nulle part");
     let aide = "choisissez une autre machine avec `node` ; ses données, s'il en a, sont restées sur l'ancienne";
-    Some(Diagnostic::warning("W0245", msg).help(aide))
+    Some(Diagnostic::warning("W0247", msg).help(aide))
 }
 
 /// Une autre porte au même nom, dont le service est sur une autre machine que
@@ -493,6 +493,29 @@ mod tests {
         s.ailleurs = true;
         let p = redeclarer(&mut etat, &r, &[1, 2, 3], s);
         assert_eq!(p.machine, Some(3), "fermée et témoin, mais nommée");
+    }
+
+    /// Ses copies sont sur les disques de sa machine : il y reste désormais.
+    #[test]
+    fn a_saved_service_stays_with_its_backups() {
+        let r = registre();
+        for fin in [
+            "[sauvegarde]\nvers = [\"coffre\"]\nexport = [\"/dump\"]\n",
+            VOLUME,
+        ] {
+            let mut etat = Store::new(Bus::new(4));
+            let web = service(None, "");
+            etat.apply(Command::Put(Box::new(Object::Service(web.clone()))));
+            etat.apply(Command::choisir(&web.namespace, &web.name, Some(2)));
+            let (la, _) = refaire(&mut etat, &r, service(None, fin)).unwrap();
+            assert_eq!(la.as_deref(), Some("pc"));
+            let cle = Object::Service(web).key();
+            let Some(Object::Service(s)) = etat.get(&cle).map(|v| &v.value) else {
+                unreachable!()
+            };
+            assert_eq!(s.node.as_ref().map(ToString::to_string), Some("pc".into()));
+            assert!(!s.se_place());
+        }
     }
 
     #[test]

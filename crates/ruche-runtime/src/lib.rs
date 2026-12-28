@@ -2,11 +2,12 @@
 //! maison : namespaces, pivot_root, capacités, seccomp, Landlock), cgroups v2.
 //!
 //! Le code `unsafe` se limite à `fork` dans l'assistant de lancement (processus
-//! à un seul fil), à `mount_setattr` (absent de rustix), aux ioctl fscrypt, aux quotas
-//! et à un appel `keyctl` de la sonde de test, chacun justifié.
+//! à un seul fil), à `mount_setattr` et `ioprio_set` (absents de rustix), aux ioctl
+//! fscrypt, aux quotas et à un appel `keyctl` de la sonde de test, chacun justifié.
 #![deny(unsafe_code)]
 
 mod cgroup;
+pub mod coffre;
 mod container;
 pub mod debug;
 mod error;
@@ -45,6 +46,6 @@ pub fn descripteurs_prives() -> std::io::Result<()> {
 
 pub use container::run_main;
 pub use error::RuntimeError;
-pub use exec::{Input, Program, exec_main};
+pub use exec::{Export, Input, Program, exec_main};
 pub use garde::{Garde, garde_main};
 pub use instance::{InstanceStatus, Runtime};

@@ -181,9 +181,13 @@ impl Drop for Ext4 {
 }
 
 pub fn ext4() -> Ext4 {
+    ext4_de("512M")
+}
+
+pub fn ext4_de(taille: &str) -> Ext4 {
     let img = tempfile::tempdir().unwrap();
     let file = img.path().join("fs.img");
-    ok(Command::new("truncate").args(["-s", "512M"]).arg(&file));
+    ok(Command::new("truncate").args(["-s", taille]).arg(&file));
     ok(Command::new("mkfs.ext4")
         .args(["-q", "-O", "encrypt"])
         .arg(&file));
@@ -201,7 +205,7 @@ pub struct Purge;
 
 impl Purge {
     pub fn now() {
-        for root in ["", "-debug", "-b", "-b-debug"].map(|s| format!("{CGROUP}{s}")) {
+        for root in ["", "-debug", "-reprise", "-b", "-b-debug"].map(|s| format!("{CGROUP}{s}")) {
             let Ok(dir) = std::fs::read_dir(root) else {
                 continue;
             };

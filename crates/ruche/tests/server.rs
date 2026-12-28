@@ -94,10 +94,15 @@ impl Drop for Daemon {
 }
 
 fn unlock(socket: &Path, shares: &[&str]) -> std::process::Output {
+    with_shares(socket, &["unlock"], shares)
+}
+
+/// Lance une commande qui lit des parts sur son entrée.
+fn with_shares(socket: &Path, args: &[&str], shares: &[&str]) -> std::process::Output {
     let mut c = bin()
         .arg("--socket")
         .arg(socket)
-        .arg("unlock")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -236,7 +241,7 @@ struct Tty {
 }
 
 impl Tty {
-    fn run(socket: &Path, command: &str) -> Tty {
+    fn run(socket: &Path, command: &[&str]) -> Tty {
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         grantpt(&master).unwrap();
@@ -250,7 +255,7 @@ impl Tty {
         let child = bin()
             .arg("--socket")
             .arg(socket)
-            .arg(command)
+            .args(command)
             .stdin(side.try_clone().unwrap())
             .stdout(side.try_clone().unwrap())
             .stderr(side)
@@ -323,7 +328,7 @@ fn rekey_in_a_terminal_hides_what_is_typed() {
     let d = Daemon::start(&data);
 
     // Les 2 parts collées d'un coup.
-    let mut t = Tty::run(&d.socket, "unlock");
+    let mut t = Tty::run(&d.socket, &["unlock"]);
     t.wait("part 1 sur 2", 1);
     t.send(&[&old[0], &old[1]]);
     let (ok, text) = t.end();
@@ -331,7 +336,7 @@ fn rekey_in_a_terminal_hides_what_is_typed() {
     assert!(text.contains("déverrouillé"));
     assert!(!text.contains("RUCHE1-"), "part affichée :\n{text}");
 
-    let mut t = Tty::run(&d.socket, "rekey");
+    let mut t = Tty::run(&d.socket, &["rekey"]);
     t.wait("part 1 sur 2", 1);
     t.send(&[&old[1]]);
     t.wait("part 2 sur 2", 1);
@@ -408,6 +413,7 @@ fn rekey_survives_a_crash_at_any_moment() {
     std::fs::create_dir(&objs).unwrap();
     std::fs::write(objs.join("a-ns.toml"), NS).unwrap();
     std::fs::write(objs.join("b-secret.toml"), SECRET).unwrap();
+    std::fs::write(objs.join("c-disque.toml"), DISQUE).unwrap();
     let d = Daemon::start(&data);
     assert!(
         unlock(&d.socket, &[&shares[0], &shares[1]])
@@ -416,6 +422,7 @@ fn rekey_survives_a_crash_at_any_moment() {
     );
     let apply = ["apply", "-f"];
     ruche(&d.socket).args(apply).arg(&objs).assert().success();
+    let copies = password(&d.socket, &shares[..2]);
     drop(d);
 
     let mut changed = 0;
@@ -455,6 +462,198 @@ fn rekey_survives_a_crash_at_any_moment() {
             changed += 1;
             shares = new;
         }
+        assert_eq!(password(&d.socket, &shares[1..]), copies, "{ms} ms");
     }
     eprintln!("{changed} changements aboutis sur {}", DELAYS_MS.len());
+}
+
+const DISQUE: &str = "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"coffre\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"dsm01\"\ndossier = \"/mnt/coffre\"\nusage = \"sauvegarde\"\n";
+const CLE: [&str; 2] = ["sauvegarde", "cle"];
+
+fn stderr(o: &std::process::Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// Mot de passe des copies, seul sur la sortie standard.
+fn password(socket: &Path, shares: &[String]) -> String {
+    let shares: Vec<&str> = shares.iter().map(String::as_str).collect();
+    let o = with_shares(socket, &CLE, &shares);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let text = String::from_utf8(o.stdout).unwrap();
+    let mot = text.strip_suffix('\n').unwrap();
+    assert_eq!(mot.len(), 88, "{text}");
+    mot.to_owned()
+}
+
+/// Démon ouvert, avec un disque de sauvegarde déclaré.
+fn with_disk(dir: &Path) -> (Daemon, Vec<String>) {
+    let data = dir.join("data");
+    let shares = init(&data);
+    let d = Daemon::start(&data);
+    let f = dir.join("disque.toml");
+    std::fs::write(&f, DISQUE).unwrap();
+    let mut apply = ruche(&d.socket);
+    apply.args(["apply", "-f"]).arg(&f).assert().success();
+    assert!(
+        unlock(&d.socket, &[&shares[0], &shares[1]])
+            .status
+            .success()
+    );
+    (d, shares)
+}
+
+fn restic(depot: &Path, mot: &str, args: &[&str]) -> std::process::Output {
+    Std::new("restic")
+        .args(["--no-cache", "-r"])
+        .arg(depot)
+        .args(args)
+        .env("RESTIC_PASSWORD", mot)
+        .output()
+        .expect("le programme `restic` doit être installé (apt install restic)")
+}
+
+/// Un disque pas encore réécrit s'ouvre avec les anciennes parts : ne jamais
+/// dire de les détruire.
+#[test]
+fn rekey_says_to_keep_the_old_shares_while_disks_need_them() {
+    for disque in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, shares) = with_disk(dir.path());
+        if !disque {
+            let mut c = ruche(&d.socket);
+            c.args(["delete", "disque", "coffre", "-n", "plateforme"]);
+            c.assert().success();
+        }
+        let (mut client, new) = rekey_to_confirmation(&d.socket, &shares);
+        let mut stdin = client.stdin.take().unwrap();
+        writeln!(stdin, "{}\n{}", new[0], new[1]).unwrap();
+        drop(stdin);
+        let o = client.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        let dit = String::from_utf8(o.stdout).unwrap();
+        assert_eq!(dit.contains("détruisez les deux"), !disque, "{dit}");
+        assert_eq!(dit.contains("coffre"), disque, "{dit}");
+        assert_eq!(dit.contains("gardez les anciennes parts"), disque, "{dit}");
+    }
+}
+
+/// Avec le démon, puis sans lui ni ses données : le vrai restic ouvre.
+#[test]
+fn restic_opens_with_the_printed_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, shares) = with_disk(dir.path());
+    let mot = password(&d.socket, &shares[1..]);
+    assert!(d.stop().success());
+
+    let depot = dir.path().join("mon depot");
+    std::fs::create_dir(&depot).unwrap();
+    let support = ruche_coffre::Dossier::ouvrir(&depot).unwrap();
+    drop(ruche_coffre::Depot::creer(std::sync::Arc::new(support), &mot).unwrap());
+
+    // Pas encore de `ruche.cle`.
+    let depuis = [&CLE[..], &["--depuis", depot.to_str().unwrap()]].concat();
+    let rien = Path::new("/nonexistent");
+    let deux = [shares[0].as_str(), shares[2].as_str()];
+    let o = with_shares(rien, &depuis, &deux);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("R1715"), "{}", stderr(&o));
+
+    // Le format du fichier, écrit à la main depuis l'état.
+    let data = dir.path().join("data");
+    let enveloppe = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let options = ruche_state::Options::default();
+        let dossier = data.join("state");
+        let state = ruche_state::StateNode::open(&dossier, 1, options);
+        let state = state.await.unwrap();
+        let b = state.read().blob("coffre/cle/1").unwrap().to_vec();
+        state.shutdown().await;
+        b
+    });
+    let cle = data_encoding::BASE64.encode(&enveloppe);
+    let contenu = format!("{{\"version\":1,\"machine\":1,\"cle\":\"{cle}\"}}\n");
+    std::fs::write(depot.join("ruche.cle"), contenu).unwrap();
+    std::fs::remove_dir_all(&data).unwrap();
+
+    let o = with_shares(rien, &depuis, &deux);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        String::from_utf8(o.stdout.clone()).unwrap(),
+        format!("{mot}\n")
+    );
+    let dit = stderr(&o);
+    let commande = format!("restic -r '{}' snapshots", depot.display());
+    assert!(dit.contains(&commande), "{dit}");
+    assert!(!dit.contains("RUCHE1-") && !dit.contains(&mot), "{dit}");
+    let o = with_shares(rien, &depuis, &deux[..1]);
+    assert!(!o.status.success() && o.stdout.is_empty());
+    assert!(stderr(&o).contains("R1401"), "{}", stderr(&o));
+
+    for args in [&["snapshots"][..], &["check", "--read-data"]] {
+        let o = restic(&depot, &mot, args);
+        assert!(o.status.success(), "{args:?} : {}", stderr(&o));
+    }
+    assert!(!restic(&depot, "autre", &["snapshots"]).status.success());
+}
+
+#[test]
+fn password_is_in_no_log_nor_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut d, shares) = with_disk(dir.path());
+    let mot = password(&d.socket, &shares[..2]);
+    assert!(!with_shares(&d.socket, &CLE, &[&shares[0]]).status.success());
+
+    // Dans un terminal : les parts tapées restent cachées, et le mot de passe
+    // ne se montre que sur le second écran.
+    let mut t = Tty::run(&d.socket, &CLE);
+    t.wait("part 1 sur 2", 1);
+    t.send(&[&shares[0], &shares[2]]);
+    let montre = t.wait(&mot, 1);
+    let (_, second) = montre.split_once("\x1b[?1049h").expect("second écran");
+    assert!(second.contains(&mot), "{montre}");
+    t.wait("Entrée quand", 1);
+    t.send(&[""]);
+    let (ok, text) = t.end();
+    assert!(ok, "{text}");
+    let (_, apres) = text.split_once("\x1b[?1049l").expect("premier écran");
+    assert!(
+        !apres.contains(&mot) && apres.contains("restic -r"),
+        "{apres}"
+    );
+    assert_eq!(text.matches(&mot).count(), 1, "{text}");
+    assert!(!text.contains("RUCHE1-"), "part affichée :\n{text}");
+
+    let out = ruche(&d.socket).args(["audit", "list"]).assert().success();
+    let audit = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    let lignes = audit.lines().filter(|l| l.contains("sauvegarde-cle"));
+    let refus = lignes.clone().filter(|l| l.contains("refus")).count();
+    assert_eq!((lignes.count(), refus), (3, 1), "{audit}");
+
+    let mut erreurs = d.child.stderr.take().unwrap();
+    assert!(d.stop().success());
+    let mut dit = Vec::new();
+    std::io::Read::read_to_end(&mut erreurs, &mut dit).unwrap();
+    let mut lus = vec![("sortie du démon".to_owned(), dit)];
+    let mut stack = vec![dir.path().join("data")];
+    while let Some(p) = stack.pop() {
+        for e in std::fs::read_dir(&p).unwrap() {
+            let p = e.unwrap().path();
+            match p.is_dir() {
+                true => stack.push(p),
+                false => lus.push((p.display().to_string(), std::fs::read(&p).unwrap())),
+            }
+        }
+    }
+    let a = |needle: &str| {
+        let ici = |b: &[u8]| b.windows(needle.len()).any(|w| w == needle.as_bytes());
+        let noms = lus.iter().filter(|(_, b)| ici(b)).map(|(n, _)| n.as_str());
+        noms.collect::<Vec<_>>()
+    };
+    assert!(
+        a("/v1/sauvegarde/cle")
+            .iter()
+            .any(|n| n.ends_with("ruche-detail.log")),
+        "témoin de l'essai"
+    );
+    assert_eq!(a(&mot), Vec::<&str>::new());
+    assert_eq!(a(&shares[0]), Vec::<&str>::new());
 }

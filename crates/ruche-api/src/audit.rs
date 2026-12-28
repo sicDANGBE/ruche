@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures::future::BoxFuture;
 use hyper::{Response, StatusCode};
 use ruche_audit::{
-    AuditEntry, AuditError, AuditLog, Checkpoint, LoggedEntry, Outcome, VerifyReport,
+    AuditEntry, AuditError, AuditLog, Checkpoint, Fin, LoggedEntry, Outcome, VerifyReport,
 };
 use ruche_authz::{Identity, is_admin};
 use ruche_core::NamespacePath;
@@ -217,6 +217,12 @@ impl FileTrail {
         if let Some(c) = log.last() {
             let _ = self.inscrire(c, true).await;
         }
+    }
+
+    /// Fin du journal, pour une sauvegarde ; tout le journal est relu et vérifié.
+    pub fn fin(&self) -> Result<Option<Fin>, AuditError> {
+        let (len, last) = *self.end.lock().unwrap_or_else(|e| e.into_inner());
+        ruche_audit::fin(&self.path, len, last)
     }
 
     /// Dans un cluster, inscrit ce qui ne l'est pas encore : chaque minute, et

@@ -129,6 +129,49 @@ impl Identite {
         Some(Self { paire, pkcs8 })
     }
 
+    /// Contenu de la clé de `dossier`, pour une sauvegarde chiffrée ; `None` tant
+    /// que cette machine n'en a pas eu besoin.
+    pub fn exporter(dossier: &Path) -> Result<Option<Vec<u8>>, LienError> {
+        match dossier.join(FICHIER).try_exists() {
+            Ok(false) => Ok(None),
+            _ => Self::ouvrir(dossier).map(|i| Some(i.pkcs8)),
+        }
+    }
+
+    /// Une identité sauvegardée, sans rien écrire ; `None` si elle est abîmée.
+    pub fn relire(octets: &[u8]) -> Option<Self> {
+        let paire = Ed25519KeyPair::from_pkcs8(octets).ok()?;
+        let pkcs8 = octets.to_vec();
+        Some(Self { paire, pkcs8 })
+    }
+
+    /// Clé publique d'une identité sauvegardée ; `None` si elle est abîmée.
+    pub fn exportee(octets: &[u8]) -> Option<ClePublique> {
+        Self::relire(octets).map(|i| i.cle())
+    }
+
+    /// Remet dans `dossier` une identité sauvegardée, à la place de la sienne.
+    pub fn remettre(dossier: &Path, octets: &[u8]) -> Result<Self, LienError> {
+        let chemin = dossier.join(FICHIER);
+        let err = |cause: String| LienError::Identite {
+            chemin: chemin.display().to_string(),
+            cause,
+        };
+        if Self::exportee(octets).is_none() {
+            return Err(err("clé illisible".into()));
+        }
+        ecrire(dossier, &chemin, octets).map_err(|e| err(e.to_string()))?;
+        Self::ouvrir(dossier)
+    }
+
+    /// Une identité qui ne sert qu'une fois, écrite nulle part.
+    pub(crate) fn passagere() -> Option<Self> {
+        let neuve = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).ok()?;
+        let paire = Ed25519KeyPair::from_pkcs8(neuve.as_ref()).ok()?;
+        let pkcs8 = neuve.as_ref().to_vec();
+        Some(Self { paire, pkcs8 })
+    }
+
     /// Clé publique, à inscrire au registre.
     pub fn cle(&self) -> ClePublique {
         let mut k = [0; 32];
