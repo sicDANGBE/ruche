@@ -354,6 +354,7 @@ pub fn entree_seule(
     state: &Arc<StateNode>,
     keyring: &Arc<Keyring>,
     cluster: &Cluster,
+    local: &Arc<Local>,
     reserve: Arc<ruche_reprise::Reserve>,
 ) -> Result<impl Future<Output = ()> + Send + use<>, String> {
     let edge = Arc::new(Edge::start(
@@ -368,9 +369,9 @@ pub fn entree_seule(
         .filter_map(|a| a.split_once('='))
         .map(|(nom, a)| (nom.to_owned(), vec![a.to_owned()]))
         .collect();
-    let state = state.clone();
+    let (state, local) = (state.clone(), local.clone());
+    let mut alloc = crate::alloc::Alloc::load(&local).map_err(|e| e.to_string())?;
     Ok(async move {
-        let mut ports = ruche_net::PortRange::default();
         let live = crate::routes::Live {
             endpoints: &ici,
             addr: &|a| a.parse().ok(),
@@ -378,11 +379,17 @@ pub fn entree_seule(
             twins: &[],
         };
         loop {
+            let avant = alloc.ports.clone();
             let table = {
                 let etat = state.read();
                 let place = state.placement(&etat);
-                crate::routes::table(&etat, &place, &live, &mut ports).0
+                crate::routes::table(&etat, &place, &live, &mut alloc.ports).0
             };
+            if alloc.ports != avant
+                && let Err(e) = alloc.save(&local)
+            {
+                ruche_journal::error!("ports des portes : {e}");
+            }
             edge.publier(table, Vec::new());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
