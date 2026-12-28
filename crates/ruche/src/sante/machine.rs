@@ -202,12 +202,17 @@ pub struct Sonde {
 /// Compteurs gardés par les contrôles réguliers, dans le dossier de données.
 pub const MEMOIRE: &str = "sante.json";
 
-/// `ruche __sante dossier|fichier|ronde|ronde-smart <chemin>`, et ce que
+/// `ruche __sante dossier|fichier|ronde|ronde-smart <chemin>`, la ronde qui
+/// interroge aussi le démon (`… <chemin> <socket>`), et ce que
 /// demandent les autres machines.
 pub fn sonde_main(args: &[String]) -> std::process::ExitCode {
     match args {
         [q, data, api] if q == "distant" => {
             return super::distant::examen_main(Path::new(data), Path::new(api));
+        }
+        [q, data, socket] if q.starts_with("ronde") => {
+            let socket = Some(Path::new(socket));
+            return super::ronde::tour_main(Path::new(data), q == "ronde-smart", socket);
         }
         [q, sites] if q == "sites" => return super::distant::essai_main(sites),
         _ => {}
@@ -217,7 +222,7 @@ pub fn sonde_main(args: &[String]) -> std::process::ExitCode {
     };
     let p = Path::new(chemin);
     if quoi.starts_with("ronde") {
-        return super::ronde::tour_main(p, quoi == "ronde-smart");
+        return super::ronde::tour_main(p, quoi == "ronde-smart", None);
     }
     let mut s = Sonde::default();
     match rustix::fs::statvfs(p) {

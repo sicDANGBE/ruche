@@ -348,6 +348,10 @@ impl ruche_api::Operator for OperateurEssai {
     fn previous_log(&self, _: &NamespacePath, _: &Name) -> Option<ruche_api::LogFile> {
         None
     }
+    fn alertes(&self) -> Option<Arc<dyn ruche_api::Alertes>> {
+        let a = crate::sante::alerte::ici()?;
+        Some(a)
+    }
     fn certificats(&self) -> Vec<ruche_api::Certificat> {
         let etat = self.1.read();
         let noms = crate::edge::hosts(&etat, &self.1.placement(&etat));

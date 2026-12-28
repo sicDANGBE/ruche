@@ -4,6 +4,7 @@
 //! seul sait : elle sert surtout quand il ne répond plus.
 
 mod affichage;
+pub mod alerte;
 mod demon;
 mod disque;
 pub mod distant;
@@ -174,13 +175,19 @@ fn examiner(m: &Machine, data: &Path, r: &demon::Reponses, noyau: &Result<Noyau,
     systeme::examiner(m, noyau.as_ref().ok(), &mut b);
     let regles = m.root.then(|| ruche_net::nft::present().ok()).flatten();
     reseau::examiner(m, tourne, regles, &mut b);
+    servis(m, r, &mut b);
+    b
+}
+
+/// Ce que Ruche fait tourner, et les autres machines.
+fn servis(m: &Machine, r: &demon::Reponses, b: &mut Bilan) {
     if let Ok(s) = &r.statut {
-        demon::services(s, &mut b);
+        demon::services(s, b);
         let verrou = s["verrouille"] == true;
         match &r.sante {
             // Verrouillé, il ne les a pas ouverts.
             _ if verrou => {}
-            Some(s) => demon::certificats(s, m.maintenant(), &mut b),
+            Some(s) => demon::certificats(s, m.maintenant(), b),
             None => b.non_vu(Theme::Certificats, "réservés à l'administrateur de Ruche"),
         }
         if let Some(n) = &r.noeuds {
@@ -188,11 +195,10 @@ fn examiner(m: &Machine, data: &Path, r: &demon::Reponses, noyau: &Result<Noyau,
             demon::machines(
                 n,
                 statut.map_or(&serde_json::Value::Null, |s| &s["sauvegarde"]),
-                &mut b,
+                b,
             );
         }
     }
-    b
 }
 
 fn theme(mot: &str) -> Option<Theme> {

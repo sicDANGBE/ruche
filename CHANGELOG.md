@@ -102,6 +102,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   plus dans le dossier, sans toucher aux données. Un objet n'a qu'un ensemble : le changer
   d'ailleurs est refusé, sauf avec `--prendre`.
   [Guide](docs/guide-demarrage.md#envoyer-tout-un-dossier).
+- `sudo ruche alerte set` prévient votre téléphone (ntfy, Discord, Slack, ou tout outil qui reçoit
+  du JSON) quand un problème apparaît ou est réglé, quand Ruche attend `ruche unlock` et quand une
+  autre machine ne répond plus. [Guide](docs/guide-sante.md#être-prévenu-sur-son-téléphone).
 
 ### Changé
 

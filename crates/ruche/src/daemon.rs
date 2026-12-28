@@ -440,8 +440,9 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         );
     }
 
-    if o.containers {
-        crate::sante::ronde::lancer(&o.data);
+    if o.containers || std::env::var_os(crate::sante::ronde::ESSAI).is_some() {
+        crate::sante::alerte::Alerte::ouvrir(&o.data);
+        crate::sante::ronde::lancer(&o.data, &o.socket);
     }
 
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;

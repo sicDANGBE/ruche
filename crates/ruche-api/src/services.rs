@@ -105,6 +105,10 @@ pub trait Operator: Send + Sync {
     fn historique(&self, _cle: &str) -> Option<Historique> {
         None
     }
+    /// Qui prévenir quand quelque chose ne va pas.
+    fn alertes(&self) -> Option<std::sync::Arc<dyn crate::alerte::Alertes>> {
+        None
+    }
     /// Journaux des instances présentes d'un service.
     fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile>;
     /// Journal de la dernière instance retirée d'un service.

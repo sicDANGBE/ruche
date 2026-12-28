@@ -184,6 +184,11 @@ impl Operator for NodeOperator {
         self.certificats.lister()
     }
 
+    fn alertes(&self) -> Option<Arc<dyn ruche_api::Alertes>> {
+        let a = crate::sante::alerte::ici()?;
+        Some(a)
+    }
+
     fn machine(&self) -> Option<MesureMachine> {
         Some(MesureMachine {
             disque: self.driver.disque(),
