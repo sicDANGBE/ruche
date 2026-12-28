@@ -49,6 +49,21 @@ fn exec(unit: &str) -> Option<String> {
     lines.next_back()
 }
 
+/// Vrai si passer d'une unité à l'autre baisse `FileDescriptorStoreMax`. Il faut
+/// alors arrêter Ruche avant `daemon-reload` : avec une réserve trop pleine pour
+/// la nouvelle limite, systemd plante, et la machine ne se pilote plus (vu en
+/// 255 en revenant à la 0.3.0).
+pub fn reserve_baisse(avant: &str, apres: &str) -> bool {
+    let max = |unit: &str| {
+        let v = unit.lines().rev().find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == "FileDescriptorStoreMax").then(|| v.trim().parse().ok())?
+        });
+        v.unwrap_or(0u32)
+    };
+    max(apres) < max(avant)
+}
+
 impl Settings {
     /// Réglages en service, d'après l'unité et ses compléments ; `None` si
     /// Ruche n'est pas installé.
@@ -201,6 +216,16 @@ mod tests {
             std::fs::write(d.path().join(p), t).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn a_smaller_reserve_needs_a_stop_first() {
+        let avec = |n: &str| format!("# FileDescriptorStoreMax=9\n[Service]\n{n}\nType=simple\n");
+        let (plein, sans) = (avec("FileDescriptorStoreMax=512"), avec(""));
+        assert!(reserve_baisse(SERVICE, &sans));
+        assert!(reserve_baisse(&plein, &avec("FileDescriptorStoreMax=64")));
+        assert!(!reserve_baisse(&plein, SERVICE));
+        assert!(!reserve_baisse(&sans, SERVICE));
     }
 
     #[test]

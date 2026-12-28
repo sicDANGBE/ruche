@@ -34,6 +34,7 @@ IMG = "/var/lib/ruche.img"
 BASH = "/etc/bash_completion.d/ruche"
 ZSH = "/usr/local/share/zsh/site-functions/_ruche"
 CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
+UNITE_ENTREE = "/etc/systemd/system/ruche-entree.service"
 PORT, REGISTRE = 8099, 8098
 # La version que `ruche update` trouve, et ses fichiers.
 DERNIERE, SUIVANTE = "v99.0.0", "/root/ruche-suivante"
@@ -487,6 +488,45 @@ def survie(parts):
     assert "a planté" not in sh("ruche status")
 
 
+def ordonner(neuf):
+    """Ce que fait le démon à qui le maître ordonne une mise à jour, une fois le programme reçu."""
+    d = "/usr/local/bin/.ruche-avant"
+    sh(f"rm -rf {d}; install -d -m 700 {d}; cp {BIN} {d}/ruche; cp /etc/systemd/system/ruche.service {UNITE_ENTREE} {d}/")
+    sh(f"cp {CONF} {d}/reglages.conf; install -m 755 {neuf} {d}/neuf")
+    with open("/var/lib/ruche/maj.json", "w", encoding="utf-8") as f:
+        json.dump({"version": [99, 0, 0], "phase": "en_cours"}, f)
+    sh(f"systemd-run --unit=ruche-maj --collect --quiet {d}/ruche __maj")
+
+    def phase():
+        with open("/var/lib/ruche/maj.json", encoding="utf-8") as f:
+            return json.load(f)["phase"]
+
+    attendre("fin de la mise à jour", lambda: phase() != "en_cours", 200)
+    return phase()
+
+
+def sur_ordre():
+    print("== mise à jour ordonnée par le maître : un programme cassé est remplacé par l'ancien")
+    poses = f"sha256sum {BIN} {CONF} {UNITE_ENTREE}"
+    avant, empreinte = pid(), sh(poses)
+    with open("/root/casse", "w", encoding="utf-8") as f:
+        f.write(
+            '#!/bin/sh\n[ "$1" = server ] && exec sleep 1000\n[ "$1" = install ] || exit 0\n'
+            f"cp $0 {BIN}.n; mv {BIN}.n {BIN}; echo >> {CONF}; echo >> {UNITE_ENTREE}; systemctl daemon-reload; systemctl restart ruche ruche-entree; exit 1\n"
+        )
+    phase = ordonner("/root/casse")
+    assert phase == {"echec": "le nouveau Ruche ne s'est pas installé"}, phase
+    attendre("Ruche déverrouillé", ouvert, 30)
+    attendre("entrée reliée", lambda: json.loads(sh("ruche status --json"))["entree"], 30)
+    assert sh(poses) == empreinte and pid() == avant
+    assert not sh("pgrep -fx 'sleep 1000'", None)
+
+    print("== mise à jour ordonnée par le maître : réussie, sans parts")
+    publier()
+    assert ordonner(f"{SUIVANTE}/vrai") == "faite"
+    assert ouvert() and sh(poses) != empreinte and pid() == avant
+
+
 def doctor(*attendus):
     """`ruche doctor` annonce ces problèmes et aucun autre, sans jamais traîner."""
     debut = time.time()
@@ -658,6 +698,7 @@ def main():
     sh("ruche unlock", 0, "\n".join(parts[:2]))
     assert "déverrouillé" in sh("ruche install --http 0.0.0.0:81", 0, "\n".join(parts[:2]))
 
+    sur_ordre()
     survie(parts)
 
     print("== disque disparu : refus, rien n'est créé à la place")
@@ -675,7 +716,7 @@ def main():
     print("== retrait, données gardées")
     assert "--oui" in sh("ruche uninstall", 1)
     print(sh("ruche uninstall --oui"))
-    reste = sh(f"ls -d /sys/fs/cgroup/ruche /sys/class/net/r[bv]-* /etc/systemd/system/*ruche* /usr/local/bin/*ruche* {BASH} {ZSH} 2>/dev/null; grep /var/lib/ruche /proc/mounts", None)
+    reste = sh(f"ls -d /sys/fs/cgroup/ruche /sys/class/net/r[bv]-* /etc/systemd/system/*ruche* /usr/local/bin/*ruche* /usr/local/bin/.ruche* {BASH} {ZSH} 2>/dev/null; grep /var/lib/ruche /proc/mounts", None)
     assert reste == "" and os.path.exists(IMG), reste
     sh("id ruche-entree", 1)
     assert "ruche" not in sh("ss -Hltnup")

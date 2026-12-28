@@ -74,8 +74,7 @@ peut être coupée. `ruche update` ne revient jamais à une version plus ancienn
 
 - **Jusqu'à la 0.3.0, `ruche update` n'existe pas** : relancez la commande d'installation, elle
   fait la même mise à jour. Elle marche toujours.
-- Plusieurs machines : lancez-la sur chacune, dans l'ordre donné par
-  [`ruche node plan`](guide-cluster.md#mettre-à-jour-une-machine-à-la-fois).
+- Plusieurs machines : lancez-la sur le maître, [les autres suivent](guide-cluster.md#mettre-à-jour).
 - Si le disque de Ruche a disparu ou ne se lit plus, la commande s'arrête : elle ne
   repart jamais d'un disque vide à la place du vôtre.
 - Depuis un script, si des parts sont nécessaires : envoyez-en 2 sur l'entrée de

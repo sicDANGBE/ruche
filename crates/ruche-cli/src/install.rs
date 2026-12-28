@@ -68,6 +68,12 @@ pub struct InstallArgs {
 pub struct UpdateArgs {
     /// Version voulue, comme 0.4.1 ; sinon, la dernière publiée.
     pub version: Option<String>,
+    /// Cluster : garde les autres machines dans leur version, jusqu'à `--reprendre`.
+    #[arg(long, conflicts_with_all = ["reprendre", "version", "verifier", "rester_verrouille"])]
+    pub suspendre: bool,
+    /// Cluster : le maître met à nouveau les autres à jour, même après un échec.
+    #[arg(long, conflicts_with_all = ["version", "verifier", "rester_verrouille"])]
+    pub reprendre: bool,
     /// Dit si une version plus récente existe, sans rien modifier.
     #[arg(long)]
     pub verifier: bool,

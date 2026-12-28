@@ -84,10 +84,10 @@ fn plan(noeuds: &Value, cible: Version, matrice: &Matrice) -> Result<String, Str
             ecrite(cible)
         ));
     }
-    // Le témoin, puis les copies en commençant par la fin de l'ordre, puis le
-    // maître.
+    // Le maître, qui fera suivre les autres ; puis comme lui : le témoin, et les
+    // copies en commençant par la fin de l'ordre.
     suite.reverse();
-    suite.sort_by_key(|m| (m.maitre, !m.temoin));
+    suite.sort_by_key(|m| (!m.maitre, !m.temoin));
     let votants = toutes.iter().filter(|m| m.vote).count();
     let releve = votants >= 3;
     let suivante = toutes.iter().find(|m| !m.temoin && !m.maitre && m.vote);
@@ -143,8 +143,8 @@ fn plan(noeuds: &Value, cible: Version, matrice: &Matrice) -> Result<String, Str
         }
     }
 
-    t += "\nAvant de passer à la suivante, `ruche node` doit montrer la précédente présente, \
-          avec sa copie.\n";
+    t += "\nLancez `sudo ruche update` sur le maître : 10 minutes après, il fait suivre les autres, \
+          une par une, et s'arrête si l'une échoue.\n";
     let separees = || {
         let non = |m: &&Machine| {
             m.version
@@ -236,18 +236,18 @@ depuis = ["0.3"]
     }
 
     #[test]
-    fn witness_first_master_last() {
+    fn master_first_then_the_witness() {
         let t = faire(&trois("0.4.0", "0.4.0", true, "0.4.0"), "0.4.1");
         let attendu = "\
 Mettre à jour vers la 0.4.1, une machine à la fois :
 
-  1. ionos  témoin  aucun effet sur les services
-  2. pc     second  ses services continuent
+  1. dsm01  maître  pc devient maître, puis dsm01 le redevient seul
             les visiteurs attendent quelques secondes
-  3. dsm01  maître  pc devient maître, puis dsm01 le redevient seul
+  2. ionos  témoin  aucun effet sur les services
+  3. pc     second  ses services continuent
             les visiteurs attendent quelques secondes
 
-Avant de passer à la suivante, `ruche node` doit montrer la précédente présente, avec sa copie.
+Lancez `sudo ruche update` sur le maître : 10 minutes après, il fait suivre les autres, une par une, et s'arrête si l'une échoue.
 ";
         assert_eq!(t, attendu);
     }

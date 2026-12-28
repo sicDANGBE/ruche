@@ -3,6 +3,7 @@
 
 mod disk;
 pub mod host;
+pub mod ordre;
 pub mod remove;
 mod signature;
 mod unit;
@@ -185,10 +186,26 @@ async fn locked(api: &ApiClient) -> Option<bool> {
     status(api).await?["verrouille"].as_bool()
 }
 
-/// La clé du Ruche en marche survivra à son redémarrage. Faux avant la 0.4.0.
+/// Redémarrer Ruche ne demandera pas de parts : sa clé y survivra (jamais avant
+/// la 0.4.0), ou il n'en a pas.
 async fn key_kept(api: &ApiClient) -> bool {
     let v = status(api).await.unwrap_or_default();
-    v["verrouille"] == false && v["reprise"]["reserve"] == true
+    v["verrouille"] == false && v["reprise"]["reserve"] == true || temoin(api).await
+}
+
+/// Un témoin n'a jamais la clé maître. Jusqu'à la 0.4.0, seule la liste des
+/// machines le dit : `/v1/status` le donne verrouillé.
+async fn temoin(api: &ApiClient) -> bool {
+    let r = api.request("GET", "/v1/noeuds", None, &[]);
+    match tokio::time::timeout(Duration::from_secs(5), r).await {
+        Ok(Ok((200, b))) => serde_json::from_slice(&b).is_ok_and(|v| temoin_ici(&v)),
+        _ => false,
+    }
+}
+
+fn temoin_ici(noeuds: &serde_json::Value) -> bool {
+    let mut tous = noeuds["noeuds"].as_array().into_iter().flatten();
+    tous.any(|n| n["ici"] == true && n["role"] == "temoin")
 }
 
 async fn status(api: &ApiClient) -> Option<serde_json::Value> {
@@ -357,7 +374,14 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     }
 
     let api = ApiClient::new(socket);
-    let shares = if running && changed && !a.rester_verrouille && !key_kept(&api).await {
+    let baisse = |nom: &str, neuve| {
+        let ancienne = std::fs::read_to_string(units.join(nom)).unwrap_or_default();
+        unit::reserve_baisse(&ancienne, neuve)
+    };
+    let vider = running && baisse("ruche.service", unit::SERVICE);
+    let vider_entree = entree && baisse(ENTREE, unit::ENTREE);
+    let garde = !vider && key_kept(&api).await;
+    let shares = if running && changed && !a.rester_verrouille && !garde {
         shares_first(&api).await?
     } else {
         vec![]
@@ -373,6 +397,11 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         println!("✓ {done}");
     }
     compte()?;
+    for (service, oui) in [("ruche.service", vider), (ENTREE, vider_entree)] {
+        if oui {
+            run("systemctl", &["stop", service])?;
+        }
+    }
     for (p, b, mode) in &stale {
         put(p, b, *mode)?;
     }
@@ -438,4 +467,23 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         println!("État de Ruche   : sudo ruche status");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_witness_is_known_before_it_says_so() {
+        // Réponse de la 0.4.0 à `GET /v1/noeuds`.
+        let vu = |role: &str| {
+            serde_json::json!({ "attend": null, "noeuds": [
+                { "nom": "dsm01", "ici": false, "role": "temoin" },
+                { "nom": "ionos", "ici": true, "role": role },
+            ]})
+        };
+        assert!(temoin_ici(&vu("temoin")));
+        assert!(!temoin_ici(&vu("second")));
+        assert!(!temoin_ici(&serde_json::json!({ "noeuds": [] })));
+    }
 }
