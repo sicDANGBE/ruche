@@ -6,6 +6,7 @@
 
 mod acces;
 mod audit;
+mod choix;
 mod client;
 mod debug;
 mod disque;
@@ -32,6 +33,7 @@ mod session;
 
 pub use acces::{Acces, serve_remote};
 pub use audit::{FileTrail, Kept, Trail, TrailError, Verifie, scope};
+pub use choix::{Offre, choisir, interdite};
 pub use client::{ApiClient, Brute, ClientError, Distant, SessionStream, Tuyau};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use disque::{Disques, SansDisques};

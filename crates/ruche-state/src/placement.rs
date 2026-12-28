@@ -1,6 +1,7 @@
 //! Sur quelle machine tourne chaque service.
 //!
-//! Un service nomme sa machine (`node`) ; sans nom, il est sur celle qui a créé
+//! Un service nomme sa machine (`node`) ; sinon Ruche la choisit, et l'écrit à
+//! côté de sa déclaration. Sans choix écrit, il est sur la machine qui a créé
 //! le cluster. Changer de machine un service sans volume se fait en deux
 //! temps : la nouvelle le lance pendant que l'ancienne sert encore, puis le
 //! maître écrit que c'est fait.
@@ -14,6 +15,8 @@ use crate::store::{Command, Store};
 
 /// Déménagements en cours : `place/<namespace>/<service>`, vide une fois fini.
 const BLOB: &str = "place/";
+/// Machines choisies par Ruche : `choix/<namespace>/<service>`, un numéro.
+const CHOIX: &str = "choix/";
 
 /// Service qui change de machine, sous sa forme dans l'état.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +29,43 @@ struct Trajet {
 
 fn blob(ns: &NamespacePath, service: &Name) -> String {
     format!("{BLOB}{ns}/{service}")
+}
+
+pub(crate) fn choix(ns: &NamespacePath, service: &Name) -> String {
+    format!("{CHOIX}{ns}/{service}")
+}
+
+/// Machine que Ruche a choisie pour ce service, si elle est encore là.
+pub fn choisie(etat: &Store, r: &Registre, s: &ServiceSpec) -> Option<u64> {
+    r.numero(ecrit(etat, s)?).map(|m| m.id)
+}
+
+/// Machine où va ce service ; `None` : elle n'est plus dans le cluster.
+pub fn machine(etat: &Store, r: &Registre, s: &ServiceSpec) -> Option<u64> {
+    if !s.se_place() {
+        return r.place(s.node.as_ref());
+    }
+    // Il allait vers une machine sortie du cluster : il reste sur l'autre.
+    if let Some(t) = trajet(etat, s)
+        && r.numero(t.vers).is_none()
+        && r.numero(t.de).is_some()
+    {
+        return Some(t.de);
+    }
+    match ecrit(etat, s) {
+        // Le choix d'une machine sortie est à refaire.
+        Some(id) if s.node.is_none() => r.numero(id).map(|m| m.id),
+        Some(id) => (r.numero(id).map(|m| m.id)).or_else(|| r.place(s.node.as_ref())),
+        None => r.place(s.node.as_ref()),
+    }
+}
+
+fn trajet(etat: &Store, s: &ServiceSpec) -> Option<Trajet> {
+    serde_json::from_slice(etat.blob(&blob(&s.namespace, &s.name))?).ok()
+}
+
+fn ecrit(etat: &Store, s: &ServiceSpec) -> Option<u64> {
+    serde_json::from_slice(etat.blob(&choix(&s.namespace, &s.name))?).ok()
 }
 
 /// Où est un service.
@@ -76,9 +116,8 @@ impl Placement {
         let Placement::Cluster { registre, .. } = self else {
             return None;
         };
-        let machine = registre.place(s.node.as_ref());
-        let trajet = etat.blob(&blob(&s.namespace, &s.name));
-        let trajet: Option<Trajet> = trajet.and_then(|b| serde_json::from_slice(b).ok());
+        let machine = machine(etat, registre, s);
+        let trajet = trajet(etat, s);
         // Celui d'un choix plus ancien ne compte plus.
         let quitte = trajet.filter(|t| Some(t.vers) == machine && t.de != t.vers);
         // Deux machines n'écrivent jamais les données d'un même service.
@@ -188,6 +227,14 @@ impl Command {
         }
     }
 
+    /// Ruche met ce service sur cette machine ; `None` : retour à `node`.
+    pub fn choisir(ns: &NamespacePath, service: &Name, machine: Option<u64>) -> Command {
+        Command::PutBlob {
+            key: choix(ns, service),
+            value: machine.map_or(vec![], |m| m.to_string().into_bytes()),
+        }
+    }
+
     /// La nouvelle machine a pris la suite : l'ancienne arrête le service.
     pub fn arrive(ns: &NamespacePath, service: &Name) -> Command {
         Command::PutBlob {
@@ -278,6 +325,30 @@ mod tests {
         assert_eq!(Placement::Inconnu.taches(&etat), None);
         let cle = etat.cle_programme(&t.programme.namespace, &t.programme.name);
         assert_eq!(cle.unwrap().kind, Kind::Tache);
+    }
+
+    #[test]
+    fn a_chosen_machine_holds_until_it_leaves() {
+        let mut etat = Store::new(Bus::new(4));
+        let (ns, web) = ("a/x".parse().unwrap(), n("web"));
+        etat.apply(Command::choisir(&ns, &web, Some(2)));
+        assert_eq!(lu(&etat, &service(None)), (vec![2], vec![2]));
+        assert_eq!(lu(&etat, &service(Some("ionos"))), (vec![3], vec![3]));
+        let mut souple = service(Some("ionos"));
+        souple.ailleurs = true;
+        assert_eq!(lu(&etat, &souple), (vec![2], vec![2]));
+        // Ses données ne le suivraient pas.
+        let garde = lire(None, "[volumes.d]\npath = \"/d\"\n");
+        assert_eq!(lu(&etat, &garde), (vec![1], vec![1]));
+        // Une machine sortie du cluster ne compte plus : le choix est à refaire.
+        etat.apply(Command::choisir(&ns, &web, Some(9)));
+        assert_eq!(lu(&etat, &service(None)), (vec![], vec![]));
+        assert_eq!(lu(&etat, &souple), (vec![3], vec![3]));
+        // Supprimé puis recréé : tout est à choisir.
+        etat.apply(Command::Put(Box::new(Object::Service(service(None)))));
+        etat.apply(Command::choisir(&ns, &web, Some(2)));
+        etat.apply(Command::Delete(Object::Service(service(None)).key()));
+        assert_eq!(lu(&etat, &service(None)), (vec![1], vec![1]));
     }
 
     #[test]

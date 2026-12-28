@@ -695,6 +695,13 @@ fn service_obj(
         .section(r, "sauvegarde")
         .and_then(|s| sauvegarde(cx, &s, &p.ecrits));
     let containers = containers(cx, r, &p.volumes, &ports);
+    let attache = match (p.volumes.is_empty(), sauvegarde.is_some(), genre) {
+        (false, ..) => Some("qui a des volumes"),
+        (_, true, _) => Some("qui a une section [sauvegarde]"),
+        (.., Some(Genre::Stateful)) => Some("`stateful`"),
+        _ => None,
+    };
+    let ailleurs = ailleurs(cx, root, p.node.is_some(), attache);
 
     Some(Object::Service(ServiceSpec {
         ports,
@@ -707,6 +714,7 @@ fn service_obj(
         containers,
         genre,
         sauvegarde,
+        ailleurs,
         ..p.service(name, namespace, probe)?
     }))
 }
@@ -757,6 +765,7 @@ impl Programme {
             args: self.args,
             load: None,
             node: self.node,
+            ailleurs: false,
             configs: self.configs,
             env_from: self.env_from,
             start: None,
@@ -2063,6 +2072,25 @@ fn personne_obj(
 /// Machine choisie. Seul le cluster sait si elle existe.
 fn node(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Name> {
     cx.parsed(root, "node", "node = \"pc\"", false)
+}
+
+/// `ailleurs = true` : une autre machine si la sienne manque.
+fn ailleurs(cx: &mut Cx<'_>, root: &Sec<'_>, node: bool, attache: Option<&str>) -> bool {
+    let oui = cx.opt_bool(root, "ailleurs").unwrap_or(false);
+    let span = Cx::item_span(root, "ailleurs");
+    if let Some(pourquoi) = attache.filter(|_| oui) {
+        cx.err(
+            "R0217",
+            format!("`ailleurs` sur un service {pourquoi}"),
+            span,
+        )
+        .help = Some("il partirait sans ses données : retirez `ailleurs`".into());
+    } else if oui && !node {
+        cx.err("R0217", "`ailleurs` sans `node`", span).help = Some(
+            "sans `node`, Ruche choisit déjà la machine : retirez `ailleurs`, ou dites laquelle vous préférez avec `node`".into(),
+        );
+    }
+    oui
 }
 
 /// Clés d'une personne : le PC, une de secours, et de quoi en changer.
