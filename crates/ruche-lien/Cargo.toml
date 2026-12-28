@@ -16,6 +16,7 @@ blake3.workspace = true
 data-encoding.workspace = true
 ring.workspace = true
 nix = { workspace = true, features = ["socket", "net"] }
+rustix.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
