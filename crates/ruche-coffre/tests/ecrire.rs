@@ -819,12 +819,10 @@ fn snapshots_of_others_are_listed_but_never_compared() {
     let relus = depot.instantanes().unwrap().instantanes;
     assert_eq!(relus.len(), 3);
     assert!(relus.contains(&premier) && relus.contains(&autre));
-    // Celui de restic, sans service ni taille.
+    // Celui de restic, sans service. Depuis sa version 0.17, il note la taille.
     let sien = relus.iter().find(|i| i.service.is_empty()).unwrap();
-    assert_eq!(
-        (sien.octets, &sien.chemins[0][..]),
-        (0, v.to_str().unwrap())
-    );
+    assert!(sien.octets <= 1, "{sien:?}");
+    assert_eq!(sien.chemins[0], v.to_str().unwrap());
     let id = depot.deposer(Sorte::Donnees, b"a").unwrap();
     assert_eq!(id, Empreinte::de(b"a"));
 }
