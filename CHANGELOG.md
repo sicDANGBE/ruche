@@ -248,10 +248,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
   déclaration, la première machine choisie par Ruche, le premier `disque`, le premier `depot`, le
   premier service avec `[sauvegarde]`, `type`, `ephemere`, `[demarrage]`, `relance_apres`,
-  `[containers.x]` ou `copies`, la première `tache`, le premier `[quota]`, ou le premier `--ensemble`, l'état ne
+  `[containers.x]` ou `copies`, la première `tache`, ou le premier `--ensemble`, l'état ne
   se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**, même
   après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas
   en 0.5.0.
+- Dès le premier `[quota]`, l'état ne se relit plus avec la 0.5.0. Dans un cluster, Ruche le refuse
+  (`R1523`) tant que toutes les machines ne sont pas à jour.
 - Une application figée, qui était relancée après 30 secondes environ, l'est maintenant après
   5 minutes. Pour l'ancien comportement : `relance_apres = "0s"` dans `[probe]`.
 
