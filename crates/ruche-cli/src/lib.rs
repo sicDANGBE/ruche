@@ -1061,6 +1061,20 @@ pub enum ImageAction {
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
     },
+    /// Donne l'empreinte d'une image à partir de son étiquette.
+    ///
+    /// Ruche n'accepte qu'une empreinte : une étiquette peut changer de contenu
+    /// sans prévenir. L'image n'est pas téléchargée. Les deux lignes affichées se
+    /// recopient dans le fichier du service.
+    #[command(after_help = "Exemple :
+  ruche image empreinte docker.io/library/nginx:1.29 -n maison/site")]
+    Empreinte {
+        /// Image, avec son étiquette.
+        image: String,
+        /// Namespace, comme pour `check`.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+    },
 }
 
 /// Actions sur les disques.

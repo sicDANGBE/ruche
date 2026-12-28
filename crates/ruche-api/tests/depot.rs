@@ -165,7 +165,8 @@ async fn a_signed_commit_is_applied_as_a_whole_and_once() {
     let a = Some("a".repeat(40));
     assert_eq!(
         lectures,
-        [(None, None), (a.clone(), a.clone()), (a.clone(), a)]
+        [(None, None), (None, a.clone()), (None, a)],
+        "relu en entier après un envoi ou un redémarrage : les écarts se voient"
     );
 
     // Une erreur dans un fichier : rien ne change, et le commit reste le même.
@@ -269,7 +270,7 @@ async fn an_outage_changes_nothing_and_is_shown() {
     assert_eq!(v["suivi"]["etat"], "injoignable");
     assert_eq!(v["suivi"]["vu"]["commit"], "a".repeat(40));
     assert_eq!(e.valeur("un").await, "1");
-    e.pousser(commit("a", valide(), &[]));
+    e.pousser(commit("a", valide(), &[config("a/x", "un", "1")]));
     assert_eq!(e.apres(60).await["suivi"]["etat"], "a-jour");
 }
 
@@ -287,6 +288,119 @@ async fn a_password_in_the_repository_is_refused() {
     e.pousser(commit("b", valide(), &[format!("{s}generer = 32\n")]));
     let v = e.apres(60).await;
     assert_eq!(v["suivi"]["etat"], "a-jour", "{v}");
+}
+
+/// Un changement fait à la main est remis comme dans le dépôt, sans nouveau
+/// commit, et se voit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_made_by_hand_is_undone() {
+    let secret = "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"mdp\"\nnamespace = \"a/x\"\n";
+    let f = [
+        config("a/x", "un", "1"),
+        config("a/x", "deux", "1"),
+        format!("{secret}generer = 32\n"),
+    ];
+    let mut e = Essai::new(commit("a", valide(), &f)).await;
+    assert_eq!(e.apres(0).await["suivi"]["etat"], "a-jour");
+    let calme = e.apres(5).await;
+    for _ in 0..30 {
+        assert_eq!(e.apres(5).await, calme);
+    }
+    // Une valeur de secret donnée sur la machine n'est pas un écart.
+    let valeur = json!({ "valeur": "autre" });
+    let r = call(&e.c, "POST", "/v1/secrets/a/x/mdp/valeur", valeur).await;
+    assert_eq!(r.0, 200, "{}", r.1);
+    assert_eq!(e.apres(5).await, calme);
+    let revision = e.env.state.read().revision();
+    let ici = format!("{secret}valeur = \"autre\"\n");
+    let un = config("a/x", "un", "2");
+    for (nom, t) in [("mdp", &ici), ("un", &un)] {
+        let (s, v) = apply(&e.c, "main.toml", t).await;
+        assert_eq!((s, &v["code"]), (409, &json!("R0826")), "{nom}");
+        assert!(
+            v["aide"]
+                .as_str()
+                .unwrap()
+                .contains("ruche depot pause maison")
+        );
+    }
+    assert_eq!(e.env.state.read().revision(), revision);
+
+    let (s, v) = call_prendre(&e.c, &un).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, _) = call(&e.c, "DELETE", "/v1/objects/config/a/x/deux", Value::Null).await;
+    assert_eq!(s, 200);
+    let v = e.apres(5).await;
+    assert_eq!(
+        (e.valeur("un").await, e.valeur("deux").await),
+        (json!("1"), json!("1"))
+    );
+    assert_eq!(v["suivi"]["etat"], "a-jour", "{v}");
+    let objets = &v["suivi"]["objets"];
+    assert_eq!(*objets, json!(["~ config/a/x/un", "+ config/a/x/deux"]));
+    assert!(v["suivi"]["corrige"].is_u64());
+    // Montré jusqu'au commit suivant, corrigé une seule fois.
+    assert_eq!(e.apres(5).await, v);
+    assert_eq!(e.apres(120).await["suivi"], v["suivi"]);
+    assert_eq!(e.audit("ecart").len(), 1);
+    // Repris au même endroit, il est de nouveau à ce dépôt : un commit le change.
+    e.pousser(commit(
+        "b",
+        valide(),
+        &[config("a/x", "un", "3"), f[1].clone(), f[2].clone()],
+    ));
+    let v = e.apres(60).await;
+    assert_eq!(e.valeur("un").await, "3", "{v}");
+    assert_eq!(v["suivi"]["corrige"], Value::Null);
+}
+
+/// Un accord ou une signature ne passe pas outre une pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_applies_nothing_and_corrects_nothing() {
+    let mut e = Essai::new(commit("a", valide(), &[config("a/x", "un", "1")])).await;
+    e.apres(0).await;
+    let pause = "/v1/depots/maison/pause";
+    let membre = ApiClient::new(&e.env.as_identity(member("a/x")).await);
+    assert_eq!(call(&membre, "POST", pause, Value::Null).await.0, 403);
+    assert_eq!(
+        call(&e.c, "POST", "/v1/depots/autre/pause", Value::Null)
+            .await
+            .0,
+        404
+    );
+    for _ in 0..2 {
+        assert_eq!(call(&e.c, "POST", pause, Value::Null).await.0, 200);
+    }
+    assert_eq!(e.audit("pause").len(), 2, "refus et accord");
+    assert_eq!(
+        call_prendre(&e.c, &config("a/x", "un", "main")).await.0,
+        200
+    );
+    let v = e.apres(5).await;
+    assert_eq!(
+        (v["suivi"]["etat"].clone(), e.valeur("un").await),
+        (json!("a-jour"), json!("main"))
+    );
+    assert!(v["pause"]["par"].is_string(), "{v}");
+
+    e.pousser(commit("b", valide(), &[config("a/x", "un", "2")]));
+    let v = e.apres(60).await;
+    assert_eq!(
+        (v["suivi"]["etat"].clone(), e.valeur("un").await),
+        (json!("attente"), json!("main"))
+    );
+    assert!(v["suivi"]["raison"].as_str().unwrap().contains("pause"));
+
+    let reprendre = "/v1/depots/maison/reprendre";
+    assert_eq!(call(&e.c, "POST", reprendre, Value::Null).await.0, 200);
+    let v = e.apres(5).await;
+    // Changé à la main pendant la pause, il est resté au dépôt.
+    assert_eq!(v["pause"], Value::Null);
+    assert_eq!(
+        (v["suivi"]["etat"].clone(), e.valeur("un").await),
+        (json!("a-jour"), json!("2")),
+        "{v}"
+    );
 }
 
 /// Un commit, même signé, n'ajoute, ne change et ne retire aucune
@@ -349,4 +463,55 @@ async fn a_locked_machine_does_not_read() {
     let v = e.apres(0).await;
     assert_eq!(v["suivi"], Value::Null);
     assert!(e.distant.lectures.lock().unwrap().is_empty());
+}
+
+/// `ruche apply --prendre`.
+async fn call_prendre(c: &ApiClient, texte: &str) -> (u16, Value) {
+    let corps = Some(texte.as_bytes().to_vec());
+    let r = c.request(
+        "POST",
+        "/v1/apply?prendre=1",
+        corps,
+        &[("x-ruche-file", "main.toml")],
+    );
+    let (s, b) = r.await.unwrap();
+    (s, serde_json::from_slice(&b).unwrap_or_default())
+}
+
+/// Deux dépôts ne se reprennent pas un objet sans fin, et ce qui n'est plus dans
+/// le dépôt est libre.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_of_another_repository_is_left_alone() {
+    let f = [config("a/x", "un", "1"), config("a/x", "deux", "1")];
+    let mut e = Essai::new(commit("a", valide(), &f)).await;
+    e.apres(0).await;
+    e.pousser(commit("b", valide(), &f[..1]));
+    let v = e.apres(60).await;
+    assert_eq!(v["suivi"]["en_trop"], json!(["config/a/x/deux"]), "{v}");
+    let main = config("a/x", "deux", "2");
+    assert_eq!(call_prendre(&e.c, &main).await.0, 200);
+    let main = config("a/x", "deux", "3");
+    assert_eq!(apply(&e.c, "main.toml", &main).await.0, 200, "libre");
+    let v = e.apres(5).await;
+    assert_eq!(v["suivi"]["en_trop"], json!([]), "{v}");
+    assert_eq!(e.valeur("deux").await, "3");
+
+    // `autre` est un dépôt déclaré, qui a pris `un`.
+    let pris = json!({
+        "nom": "autre", "prendre": true,
+        "fichiers": [{ "nom": "un.toml", "texte": config("a/x", "un", "2") }],
+    });
+    let r = call(&e.c, "POST", "/v1/ensemble", pris).await;
+    assert_eq!(r.0, 200, "{}", r.1);
+    let autre = depot("").replace("\"maison\"", "\"autre\"");
+    assert_eq!(apply(&e.c, "autre.toml", &autre).await.0, 200);
+    let lu = ruche_config::load(std::path::Path::new("d"), &depot("")).unwrap();
+    let suivi = |e: &Essai| {
+        let s = e.env.state.read();
+        ruche_state::depot::suivi(&s, &lu.object.key().name).unwrap()
+    };
+    e.apres(5).await;
+    let s = suivi(&e);
+    assert_eq!(s.etat, ruche_state::depot::Etat::Echec);
+    assert!(s.raison.unwrap().contains("« autre »"));
 }

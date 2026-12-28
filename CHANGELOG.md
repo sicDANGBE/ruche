@@ -24,6 +24,23 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ## [Non publié]
 
+### Ajouté
+
+- **Le dépôt Git fait foi** : un objet qu'il déclare, changé ou supprimé à la main, est remis comme
+  dans le dernier commit en quelques secondes. `ruche depot` montre ce qui l'a été, et ce que le dépôt
+  n'a plus. `ruche depot pause <nom>` suspend le suivi pendant un incident, `ruche depot reprendre
+  <nom>` le reprend. [Guide](docs/guide-depot-git.md#changer-quelque-chose-à-la-main).
+- `ruche image empreinte <image:étiquette>` donne la ligne à recopier dans un service, sans télécharger
+  l'image.
+
+### Corrigé
+
+- Un service à volume s'arrêtait avant que sa nouvelle image soit téléchargée, si elle n'était pas déjà
+  sur la machine : la coupure durait autant que le téléchargement. L'image arrive maintenant d'abord,
+  et une image introuvable n'arrête plus rien. Un téléchargement ne retient plus les autres services.
+- `ruche restart` ou `ruche tache lancer`, juste après `ruche apply`, pouvait être refusé (`R1531`) par
+  l'autre machine du cluster, qui n'avait pas encore reçu la déclaration. Elle l'attend maintenant.
+
 ## [0.5.0] - 2026-12-28
 
 En bref :

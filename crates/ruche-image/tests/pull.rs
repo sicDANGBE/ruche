@@ -310,6 +310,43 @@ async fn registry_says_what_it_still_has() {
 }
 
 #[tokio::test]
+async fn a_tag_gives_the_digest_it_names_now() {
+    let reg = TestRegistry::start().await;
+    let p = puller(&reg);
+    let (un, deux) = (
+        reg.put_manifest(reg.config(&["un"]), &[]),
+        reg.put_manifest(reg.config(&["deux"]), &[]),
+    );
+    let nom = format!("{}/equipe/app", reg.registry());
+    let permis = [reg.registry()];
+    let voir = async |image: &str, permis: &[String]| {
+        ruche_image::empreinte(&image.parse()?, permis, &p).await
+    };
+    let v1 = format!("{nom}:v1");
+    for m in [un, deux] {
+        reg.tag("v1", &m);
+        let vu = voir(&v1, &permis).await.unwrap();
+        assert_eq!(vu, format!("{nom}@{m}"));
+        assert!(vu.parse::<ruche_config::ImageRef>().is_ok());
+    }
+    let avant = reg.hits();
+    assert_eq!(voir(&v1, &[]).await.unwrap_err().code(), "R0300");
+    for faux in [
+        &nom,
+        &format!("{nom}:"),
+        &format!("{nom}:a/b"),
+        &format!("{nom}:a?b"),
+        &format!("{nom}@sha256:00"),
+        "local/x:1",
+    ] {
+        let e = voir(faux, &permis).await.unwrap_err();
+        assert!(matches!(e, ImageError::InvalidReference(_)), "{faux} : {e}");
+    }
+    assert_eq!(reg.hits(), avant, "rien n'est demandé au registre");
+    assert!(voir(&format!("{nom}:v2"), &permis).await.is_err());
+}
+
+#[tokio::test]
 async fn plain_http_only_for_loopback() {
     let err = Puller::new()
         .unwrap()
