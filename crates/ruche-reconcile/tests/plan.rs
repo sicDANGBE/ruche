@@ -13,6 +13,7 @@ fn desired(config: &str, stateful: bool) -> Desired {
         cpu: Cpu(500),
         memory: Memory(256 * MIB),
         stateful,
+        copies: 1,
         grace: Duration::from_secs(10),
         has_rollback: false,
     }
@@ -23,6 +24,7 @@ fn inst(id: &str, config: &str, state: InstanceState) -> Instance {
         id: id.into(),
         config: config.into(),
         state,
+        draining: false,
         cpu: Cpu(500),
         memory: Memory(256 * MIB),
     }
@@ -212,4 +214,97 @@ fn hot_resize_emits_resize_not_restart() {
             memory: Memory(512 * MIB)
         }]
     );
+}
+
+use InstanceState::{Cut, Ready, Starting, Unhealthy};
+
+fn copies(config: &str, n: u32) -> Desired {
+    Desired {
+        copies: n,
+        ..desired(config, false)
+    }
+}
+
+fn next(d: &Desired, actual: &[Instance]) -> Vec<Action> {
+    plan(d, actual, Duration::ZERO, None)
+}
+
+fn create(config: &str) -> Action {
+    Action::Create {
+        config: config.into(),
+    }
+}
+
+fn retire(id: &str) -> Action {
+    Action::Retire {
+        id: id.into(),
+        grace: ROLLOUT_DRAIN,
+    }
+}
+
+#[test]
+fn missing_copies_are_created_together() {
+    assert_eq!(next(&copies("v1", 3), &[]), vec![create("v1"); 3]);
+    let one = [inst("a", "v1", Ready)];
+    assert_eq!(next(&copies("v1", 3), &one), vec![create("v1"); 2]);
+}
+
+/// Au plus une de plus, jamais une prête de moins.
+#[test]
+fn copies_are_replaced_one_by_one() {
+    let d = copies("v2", 2);
+    let (a, b) = (inst("a", "v1", Ready), inst("b", "v1", Ready));
+    assert_eq!(next(&d, &[a.clone(), b.clone()]), [create("v2")]);
+    let c = |state| inst("c", "v2", state);
+    assert_eq!(next(&d, &[a.clone(), b.clone(), c(Starting)]), []);
+    assert_eq!(next(&d, &[a.clone(), b.clone(), c(Ready)]), [retire("a")]);
+    // Son retrait se poursuit ; rien de plus tant qu'elle est là.
+    let mut leaving = a.clone();
+    leaving.draining = true;
+    assert_eq!(next(&d, &[leaving, b.clone(), c(Ready)]), [retire("a")]);
+    assert_eq!(next(&d, &[b.clone(), c(Ready)]), [create("v2")]);
+    let e = inst("e", "v2", Ready);
+    assert_eq!(next(&d, &[b, c(Ready), e]), [retire("b")]);
+}
+
+#[test]
+fn a_failed_copy_stops_the_update() {
+    let d = copies("v2", 2);
+    let actual = [
+        inst("a", "v1", Ready),
+        inst("b", "v2", Ready),
+        inst("c", "v2", Unhealthy),
+    ];
+    let failed = Action::RolloutFailed {
+        config: "v2".into(),
+    };
+    assert_eq!(next(&d, &actual), [failed, stop("c", 10)]);
+    // Sans autre version à remettre, celles qui servent restent.
+    let p = plan(&d, &actual[..2], Duration::ZERO, Some("v2"));
+    assert!(matches!(&p[..], [Action::Wait { .. }]), "{p:?}");
+}
+
+#[test]
+fn copies_in_excess_leave_the_proxy_first() {
+    let all = ["a", "b", "c"].map(|i| inst(i, "v1", Ready));
+    assert_eq!(next(&copies("v1", 1), &all), [retire("b"), retire("c")]);
+    // D'abord celle qui ne sert à personne.
+    let some = [inst("a", "v1", Cut), inst("b", "v1", Ready)];
+    assert_eq!(next(&copies("v1", 1), &some), [stop("a", 10)]);
+}
+
+/// La cause est ailleurs : en relancer une, et voir.
+#[test]
+fn silent_copies_are_restarted_one_at_a_time() {
+    let d = copies("v1", 3);
+    let all = ["a", "b", "c"].map(|i| inst(i, "v1", Unhealthy));
+    assert_eq!(next(&d, &all), [stop("a", 10)]);
+    let [_, b, c] = all;
+    let gone = inst("a", "v1", InstanceState::Stopping);
+    assert_eq!(next(&d, &[gone, b.clone(), c.clone()]), []);
+    assert_eq!(next(&d, &[b.clone(), c.clone()]), [create("v1")]);
+    let new = inst("d", "v1", Starting);
+    assert_eq!(next(&d, &[b.clone(), c.clone(), new]), []);
+    let new = inst("d", "v1", Ready);
+    assert_eq!(next(&d, &[b, c, new]), [stop("b", 10)]);
 }

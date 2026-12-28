@@ -339,6 +339,13 @@ pub(crate) const SERVICE: &[Field] = &[
         "machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md).",
     ),
     field(
+        "copies",
+        Type::Int,
+        Or("1"),
+        "2",
+        "instances en marche ensemble, de 1 à 20. Les visites se partagent entre elles, et une mise à jour les remplace une par une. À laisser à 1 pour une application qui garde des sessions en mémoire ou lance ses propres tâches ; toujours 1 avec un volume.",
+    ),
+    field(
         "ports",
         Type::PortList,
         Optional,
@@ -1022,7 +1029,7 @@ niveau = "durci"
     },
     Resource {
         kind: Kind::Service,
-        summary: "une application : une image, une seule instance",
+        summary: "une application : une image, en une ou plusieurs copies",
         place: "un projet, ou une équipe pour servir à tous ses projets",
         kube: &["Deployment", "StatefulSet", "Service"],
         notes: &[

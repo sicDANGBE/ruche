@@ -703,3 +703,26 @@ fn start_period_is_useless_next_to_a_start_probe() {
     )));
     assert_eq!(w, ["W0204"]);
 }
+
+#[test]
+fn copies_are_one_unless_said() {
+    let with = |c: &str| service_of(&service_top(c)).0;
+    let one = with("");
+    assert_eq!(one.copies, 1);
+    assert_eq!(with("copies = 1"), one);
+    assert!(!serde_json::to_string(&one).unwrap().contains("copies"));
+    assert_eq!(with("copies = 3").copies, 3);
+    let refused = |src: &str| codes(&load_str(src).unwrap_err());
+    assert_eq!(refused(&service_top("copies = 0")), ["R0107"]);
+    assert_eq!(refused(&service_top("copies = 21")), ["R0107"]);
+}
+
+/// Deux bases sur les mêmes fichiers les abîment.
+#[test]
+fn a_service_with_a_volume_has_one_copy() {
+    let volume = "[volumes.data]\npath = \"/data\"\n";
+    let src = service_top("copies = 2") + volume;
+    let e = load_str(&src).unwrap_err();
+    assert_eq!(codes(&e), ["R0217"], "{e:#?}");
+    load_str(&(service_top("copies = 1") + volume)).unwrap();
+}

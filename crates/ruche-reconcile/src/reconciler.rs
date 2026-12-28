@@ -545,7 +545,9 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                         let patient = start.is_none();
                         let due = t.last_probe.is_none_or(|p| now >= p + interval);
                         let mut wait = Duration::ZERO;
-                        if t.state != InstanceState::Unhealthy && due && t.probe.is_empty() {
+                        // Muette, mais en attente de son tour : elle peut encore revenir.
+                        let judged = t.state == InstanceState::Unhealthy && t.cut.is_none();
+                        if !judged && due && t.probe.is_empty() {
                             t.last_probe = Some(now);
                             // Instance reprise : elle servait, et sort du proxy tant
                             // que sa première sonde n'a pas répondu.
@@ -592,7 +594,8 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                 svc.failures = 0;
                                 svc.last_failure = None;
                                 svc.trial = None;
-                                svc.last_good = Some((t.config.clone(), probed.clone()));
+                                svc.last_good
+                                    .get_or_insert_with(|| (t.config.clone(), probed.clone()));
                             }
                         } else {
                             t.probe_failures += 1;
@@ -720,6 +723,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             cpu: spec.resources.cpu,
             memory: spec.resources.memory,
             stateful: spec.is_stateful(),
+            copies: spec.copies,
             grace: STOP_GRACE,
             has_rollback: svc
                 .last_good
@@ -738,6 +742,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     t.config.clone()
                 },
                 state: t.state,
+                draining: t.drain.is_some(),
                 cpu: t.cpu,
                 memory: t.memory,
             })
@@ -759,6 +764,15 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         }
         let svc = self.services.get_mut(prefix).expect("service connu");
         svc.status.ready = serving(svc);
+        let current = |t: &Tracked| t.config == target_config && !t.replace;
+        let live = || {
+            let all = svc.instances.values();
+            all.filter(|t| t.state != InstanceState::Stopped)
+        };
+        // Une version n'est bonne qu'avec toutes ses copies, et elles seules.
+        if svc.status.ready.len() >= spec.copies as usize && live().all(current) {
+            svc.last_good = Some((target_config, target_spec));
+        }
         let cut = |t: &&Tracked| t.state == InstanceState::Cut && !t.replace;
         if svc.status.message.is_none()
             && svc.status.ready.is_empty()
