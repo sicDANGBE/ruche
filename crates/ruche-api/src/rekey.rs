@@ -6,6 +6,7 @@ use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::Identity;
+use ruche_config::{Kind, Object, UsageDisque};
 use serde_json::json;
 
 use crate::audit::unavailable;
@@ -109,13 +110,26 @@ pub(crate) async fn confirm(
             Ok(clean) => {
                 note(&ctx, &id, ACTION, TARGET, Outcome::Ok).await;
                 ruche_journal::info!("clé maître changée par {}", id.name);
-                json_body(StatusCode::OK, json!({ "nettoye": clean }))
+                let v = json!({ "nettoye": clean, "disques": disques(&ctx) });
+                json_body(StatusCode::OK, v)
             }
             Err(e) => refused(&ctx, &id, ACTION, e).await,
         }
     });
     done.await
         .unwrap_or_else(|e| RekeyError::Unknown(e.to_string()).response())
+}
+
+/// Disques de sauvegarde déclarés : `ruche.cle` y reste sous l'ancienne clé
+/// maître jusqu'à la prochaine copie.
+fn disques(ctx: &ApiContext) -> Vec<String> {
+    let etat = ctx.state.read();
+    let disques = etat.list(Kind::Disque, None).into_iter();
+    let noms = disques.filter_map(|v| match &v.value {
+        Object::Disque(d) if d.usage == UsageDisque::Sauvegarde => Some(d.name.to_string()),
+        _ => None,
+    });
+    noms.collect()
 }
 
 async fn refused(ctx: &ApiContext, id: &Identity, action: &str, e: RekeyError) -> Response<Body> {

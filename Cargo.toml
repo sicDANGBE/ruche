@@ -34,6 +34,7 @@ ruche-journal = { path = "crates/ruche-journal" }
 ruche-api = { path = "crates/ruche-api" }
 ruche-cli = { path = "crates/ruche-cli" }
 ruche-lien = { path = "crates/ruche-lien" }
+ruche-coffre = { path = "crates/ruche-coffre" }
 ruche-reprise = { path = "crates/ruche-reprise" }
 ruche-git = { path = "crates/ruche-git" }
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -91,6 +92,35 @@ rustls-native-certs = "0.8"
 # Ruche lui donne son propre HTTPS (crates/ruche-git/src/https.rs).
 gix = { version = "0.91", default-features = false, features = ["blocking-network-client", "sha1", "sha256"] }
 gix-transport = { version = "0.63", default-features = false, features = ["http-client"] }
+# Chiffrement des dépôts de sauvegarde, fixé par le format restic.
+aes = { version = "0.9", features = ["zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
+poly1305 = { version = "0.9", features = ["zeroize"] }
+scrypt = { version = "0.12", default-features = false }
+zstd = { version = "0.14", default-features = false }
+
+# Chiffrer, compresser et dériver une clé sans optimisation prend 10 à 50 fois
+# plus de temps : les tests de ruche-coffre en dépendent.
+[profile.dev.package.ruche-coffre]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.ctr]
+opt-level = 3
+[profile.dev.package.cipher]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.ring]
+opt-level = 3
+[profile.dev.package.zstd-sys]
+opt-level = 3
 
 [profile.release]
 lto = true

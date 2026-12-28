@@ -27,6 +27,9 @@ Seuls les fichiers `*.toml` sont des objets. **Jamais de mot de passe** : un `se
 est refusé (`R1903`), car il resterait dans l'historique. Écrivez `generer = 32`, ou donnez la valeur
 sur la machine avec `ruche secret set`.
 
+Un commit ne peut ni ajouter, ni changer, ni retirer la section `[sauvegarde]` d'un service : un
+administrateur l'écrit avec `ruche apply`, et le dépôt garde la même.
+
 Les objets `namespace`, `personne`, `droit` et `depot` restent hors du dépôt : ils disent qui peut
 quoi, et se déclarent avec `ruche apply`.
 

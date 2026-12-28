@@ -33,6 +33,17 @@ fn libre(port: u16) -> Result<(), String> {
     }
 }
 
+/// Comme `--admin` l'écrit.
+impl std::fmt::Display for EcouteAdmin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EcouteAdmin::Non => f.write_str("non"),
+            EcouteAdmin::Privees(p) => write!(f, "{p}"),
+            EcouteAdmin::Fixe(a) => write!(f, "{a}"),
+        }
+    }
+}
+
 impl FromStr for EcouteAdmin {
     type Err = String;
 
@@ -73,6 +84,9 @@ mod tests {
             "[fd00::1]:9",
         ] {
             assert!(matches!(p(s), Ok(EcouteAdmin::Fixe(_))), "{s}");
+        }
+        for s in ["non", "30005", "192.168.1.4:30000", "[fd00::1]:9"] {
+            assert_eq!(p(s).unwrap().to_string(), s);
         }
         for s in [
             "0.0.0.0:30000",

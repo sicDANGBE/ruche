@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 
 use crate::audit::unavailable;
 use crate::server::{
-    ApiContext, Body, NAMESPACES, coded, complete, conflict, diag_json, error, grant_check,
-    json_body, kept_secret, may_write, note, read_json, record, record_change, still_needed,
-    verb_check,
+    ApiContext, Body, NAMESPACES, backup_check, coded, complete, conflict, diag_json, error,
+    forbidden, grant_check, json_body, kept_secret, may_write, note, read_json, record,
+    record_change, still_needed, verb_check,
 };
 
 /// Envois d'affilée, si d'autres écrivent en même temps.
@@ -328,6 +328,12 @@ async fn planifier(
     if let Err(raison) = droits(id, d, lus, &membres, avant) {
         return Err(error(StatusCode::FORBIDDEN, raison, None));
     }
+    for l in lus {
+        let ancien = avant.get(&l.objet.key()).map(|v| &v.value);
+        if let Some(d) = backup_check(id, &l.objet, ancien) {
+            return Err(forbidden(&d));
+        }
+    }
     let mut refus: Vec<Value> = vec![];
     let mut avertis: Vec<Value> = vec![];
     let mut blobs = vec![];
@@ -383,6 +389,11 @@ async fn planifier(
         }
         if proprietaire.as_ref() != Some(&d.nom) {
             blobs.push(ensemble::donner(&cle, &d.nom));
+        }
+        // Même inchangé : le disque où il se copiait peut partir avec ce dossier.
+        if let Object::Service(s) = &o {
+            let w = crate::restaurer::unsaved(ctx, &apres, s);
+            avertis.extend(w.into_iter().map(|w| l.montrer(w)));
         }
         let mut exceptions = vec![];
         if let Object::Service(s) = &o

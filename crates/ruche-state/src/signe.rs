@@ -12,7 +12,7 @@ use crate::store::{Applied, Command, Store};
 /// suffit pas : la version 0.3.0 l'écrivait sans rien signer.
 const ACTIF: &str = "cluster/signe";
 /// Dernier ordre appliqué de chaque machine.
-const SUITE: &str = "cluster/suite/";
+pub(crate) const SUITE: &str = "cluster/suite/";
 
 /// Raison de ne pas appliquer un ordre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

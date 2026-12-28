@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use crate::audit::unavailable;
 use crate::mesures::{Historique, MesureMachine, MesureService};
 use crate::noeud::EtatRecu;
+use crate::sauvegarde::sans_copie;
 use crate::server::{
     ApiContext, Body, Who, coded, error, json_body, note, platform, raw_json, record, stored,
     verb_check,
@@ -162,6 +163,8 @@ impl Operator for NoOperator {
 /// Services que l'appelant peut lire, avec leur état.
 pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
     let views = ctx.operator.services();
+    // Avant l'état : elles le lisent aussi.
+    let mut alertes = ctx.sauvegardes.alertes();
     let ailleurs = ctx.noeuds.etats().await;
     let state = ctx.state.read();
     let placement = ctx.state.placement(&state);
@@ -171,7 +174,12 @@ pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
         .map(|(k, o)| {
             let (machine, quitte) = machines(&placement, &state, o);
             let nom = format!("{}/{}", k.namespace, k.name);
-            let vues = Vues::de(&nom, views.as_ref(), &ailleurs, [&machine, &quitte]);
+            let mut vues = Vues::de(&nom, views.as_ref(), &ailleurs, [&machine, &quitte]);
+            let avertissements = &mut vues.avertissements;
+            avertissements.extend(alertes.remove(&nom).unwrap_or_default());
+            if let Object::Service(s) = o {
+                avertissements.extend(sans_copie(&state, &placement, s));
+            }
             json!({
                 "namespace": k.namespace,
                 "nom": k.name,

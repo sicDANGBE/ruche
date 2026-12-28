@@ -289,6 +289,34 @@ async fn a_password_in_the_repository_is_refused() {
     assert_eq!(v["suivi"]["etat"], "a-jour", "{v}");
 }
 
+/// Un commit, même signé, n'ajoute, ne change et ne retire aucune
+/// `[sauvegarde]` : seul un administrateur le fait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_changes_no_backup_section() {
+    let sans = service_toml("a/x", "web");
+    let avec = |dossiers: &str| format!("{sans}[sauvegarde]\nvers = [\"coffre\"]\n{dossiers}");
+    let export = avec("export = [\"/bin/export\"]\n");
+    let mut e = Essai::new(commit("a", valide(), std::slice::from_ref(&export))).await;
+    let refuse = |v: &Value| {
+        let raison = v["suivi"]["raison"].as_str().unwrap_or_default();
+        assert!(raison.contains("ni retirer `[sauvegarde]`"), "{v}");
+    };
+    refuse(&e.apres(0).await);
+
+    let disque = "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"coffre\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"a\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\n";
+    assert_eq!(apply(&e.c, "disque.toml", disque).await.0, 200);
+    let (s, v) = apply(&e.c, "web.toml", &export).await;
+    assert_eq!(s, 200, "{v}");
+    e.pousser(commit("b", valide(), std::slice::from_ref(&sans)));
+    refuse(&e.apres(3600).await);
+    e.pousser(commit(
+        "c",
+        valide(),
+        &[avec("export = [\"/bin/autre\"]\n")],
+    ));
+    refuse(&e.apres(3600).await);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_declaration_reads_the_commit_again() {
     let f = [config("a/x", "un", "1")];

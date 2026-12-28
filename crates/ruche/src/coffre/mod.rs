@@ -1,0 +1,137 @@
+//! Sauvegardes : clé, processus de copie, copie des services et de l'état.
+
+pub mod banc;
+pub mod cle;
+mod etat;
+pub mod generation;
+pub mod hote;
+mod lecture;
+pub mod machine;
+pub mod mesure;
+pub mod processus;
+pub mod reprise;
+mod restaurer;
+pub mod serveur;
+pub mod service;
+#[cfg(test)]
+mod tests;
+mod veille;
+
+use serde::{Deserialize, Serialize};
+
+/// Pourquoi une copie n'a pas été faite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Echec {
+    /// Code `R17xx`.
+    pub code: String,
+    /// En clair, sans secret ni donnée.
+    pub texte: String,
+    /// Suite qui peut contenir une donnée ou un nom de fichier : montrée à celui
+    /// qui lance la copie, jamais gardée ni écrite dans un journal.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+impl Echec {
+    /// Une cause et son code.
+    pub fn new(code: &str, texte: impl Into<String>) -> Self {
+        Echec {
+            code: code.into(),
+            texte: texte.into(),
+            detail: None,
+        }
+    }
+
+    /// Ajoute de quoi comprendre, pour celui qui a lancé la copie.
+    fn avec(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into()).filter(|d| !d.is_empty());
+        self
+    }
+
+    /// Ce qui peut se garder.
+    fn sans_detail(&self) -> Self {
+        Echec::new(&self.code, self.texte.clone())
+    }
+
+    /// Tout, pour celui qui a lancé la copie.
+    fn complet(&self) -> String {
+        match &self.detail {
+            Some(d) => format!("{} : {d}", self.texte),
+            None => self.texte.clone(),
+        }
+    }
+
+    /// Quoi faire.
+    pub fn aide(&self) -> &'static str {
+        match self.code.as_str() {
+            "R1400" => "déverrouillez avec `ruche unlock` (2 parts sur 3), puis relancez",
+            "R1401" => {
+                "donnez 2 parts différentes de l'ancien serveur, une par ligne ; après un `ruche rekey`, les nouvelles ; mais si le disque n'a reçu aucune copie depuis, il veut encore celles d'avant"
+            }
+            "R1703" => {
+                "branchez et montez le bon disque ; si vous l'avez remplacé : `ruche disque accepter <nom>`"
+            }
+            "R1711" => {
+                "remontez-le sur un Ruche neuf, sans service ; pour un seul service : `ruche restaurer <service> -n <namespace>`"
+            }
+            "R1712" => {
+                "éteignez-le pour de bon, puis relancez : deux serveurs avec la même identité se disputeraient tout"
+            }
+            "R1713" => {
+                "une restauration a déjà repris ces copies ailleurs : n'y écrivez plus depuis cette machine"
+            }
+            "R1720" => "vérifiez que le disque est branché et monté, puis relancez",
+            "R1721" => {
+                "montez-y le disque ; si ce dossier est bien l'endroit voulu : `ruche disque accepter <nom>`"
+            }
+            "R1722" => {
+                "rien n'a été gardé de cette copie ; essayez la commande d'export dans le service, et voyez `ruche logs`"
+            }
+            "R1723" => "les copies précédentes restent lisibles ; corrigez la cause et relancez",
+            "R1724" => "voyez `ruche explain service` pour `[sauvegarde]`, et `ruche get disque`",
+            "R1726" => "les copies : `ruche sauvegarde lister <service>`",
+            "R1727" => {
+                "rien n'a changé ; libérez de la place, ou augmentez `size` du volume, puis relancez"
+            }
+            "R1728" => {
+                "rien de ce que le service avait n'est perdu ; essayez une autre copie (`--copie`) ou un autre disque (`--depuis`)"
+            }
+            "R1729" => {
+                "l'ancien volume n'a pas été touché ; `[load]` doit recharger ce que `export` écrit : voir « Recharger une base » dans docs/reference-sauvegarde.md"
+            }
+            "R1730" => "rien n'a changé ; relancez quand vous voulez",
+            "R1731" => "voyez `ruche sauvegarde`",
+            "R1732" => {
+                "le service a retrouvé ce qu'il avait avant ; voyez `ruche logs`, puis essayez une copie plus ancienne (`--copie`)"
+            }
+            "R1733" => {
+                "si une autre machine de ce cluster marche encore : reliez celle-ci avec `ruche join`, puis relancez, et seuls les volumes reviendront ; si toutes sont perdues : ajoutez `--cluster-perdu`"
+            }
+            "R1734" => {
+                "pour finir : corrigez la cause, puis relancez la même commande, sans `--abandonner` ; ce qui est déjà fait ne sera pas refait. `--abandonner` n'est possible que tant qu'aucun service n'est revenu"
+            }
+            "R1735" => {
+                "rien n'est effacé ; `ruche restaurer <service> --annuler` réessaie, un redémarrage de Ruche aussi"
+            }
+            "R1736" => {
+                "rien n'a changé pour ses données ; relancez : la restauration suivra les réglages d'aujourd'hui"
+            }
+            "R1737" => {
+                "le fichier `ruche.generation`, à la racine du dépôt, tient en un nombre ; si ce serveur n'a jamais été remonté ailleurs, effacez-le : la copie suivante le refait"
+            }
+            "R1738" => {
+                "ses volumes n'ont pas été touchés ; pour les remettre : `ruche stop <service>`, puis relancez la même commande ; ce qu'il a écrit depuis est gardé 7 jours"
+            }
+            "R1739" => {
+                "pour resservir de cette machine : `sudo ruche uninstall --effacer-donnees`, puis `sudo ruche install`"
+            }
+            _ => "relancez : `ruche sauvegarde lancer`",
+        }
+    }
+}
+
+impl std::fmt::Display for Echec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} : {}", self.code, self.texte)
+    }
+}

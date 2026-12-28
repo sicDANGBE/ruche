@@ -16,12 +16,21 @@ const IMAGE: &str =
 
 /// Des fichiers valides qui, à eux tous, écrivent chaque champ.
 fn complete(kind: Kind) -> Vec<DocumentMut> {
-    let probe = |p: &str| {
+    let probe = |p: &str, donnees: &str| {
+        // Plusieurs copies seulement sans volume.
+        let copies = if donnees.is_empty() { 2 } else { 1 };
+        // Un seul fichier le fait voir au conteneur ajouté : `[volumes]` doit
+        // pouvoir manquer dans un autre.
+        let vus = match donnees.contains("ephemere") {
+            true => "volumes = { x = \"/g\" }\n",
+            false => "",
+        };
         format!(
             r#"namespace = "a/b"
 node = "h"
-copies = 1
+copies = {copies}
 ports = [80]
+type = "stateful"
 command = ["/a"]
 args = ["b"]
 export = true
@@ -34,7 +43,7 @@ demarrage = {{ {p}, timeout = "1s", max = "1s" }}
 secrets = {{ x = "/run/secrets/x" }}
 load = {{ command = ["/e"] }}
 env_de = ["y"]
-configs = {{ x = "/i" }}
+configs = {{ x = "/n" }}
 [env]
 X = {{ secret = "f" }}
 [containers.x]
@@ -49,10 +58,7 @@ tmpfs = ["/c"]
 env = {{ X = {{ secret = "f" }} }}
 secrets = {{ x = "/run/secrets/x" }}
 configs = {{ x = "/i" }}
-volumes = {{ x = "/g" }}
-[volumes]
-x = {{ path = "/g", size = "1Gi" }}
-"#
+{vus}{donnees}"#
         )
     };
     let bodies = match kind {
@@ -67,12 +73,27 @@ trace = { url = "https://s3.example/c", region = "d", identifiant = "e", secret 
             .to_owned(),
         ],
         Kind::Service => vec![
-            probe("http = \"/\", port = 80"),
-            probe("tcp = true, port = 80").replace("volumes = { x = \"/g\" }\n", ""),
-            probe("exec = [\"/h\"]")
-                .replace("copies = 1", "copies = 2")
-                .replace("volumes = { x = \"/g\" }\n", "")
-                .replace("[volumes]\nx = { path = \"/g\", size = \"1Gi\" }\n", ""),
+            probe(
+                "http = \"/\", port = 80",
+                "[volumes]\nx = { path = \"/g\", size = \"1Gi\", ephemere = true }\n",
+            ),
+            probe(
+                "tcp = true, port = 80",
+                r#"[volumes]
+x = { path = "/g", size = "1Gi" }
+data = { path = "/i" }
+[sauvegarde]
+vers = ["j"]
+dossiers = ["x/k", "data"]
+exclure = ["x/k/l"]
+arret = true
+"#,
+            ),
+            probe(
+                "exec = [\"/h\"]",
+                "[volumes]\nx = { path = \"/g\" }\n[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\n",
+            ),
+            probe("exec = [\"/h\"]", ""),
         ],
         Kind::Porte => [
             r#"type = "https", chemin = "/a", http = "clair""#,
@@ -108,6 +129,16 @@ debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] 
         Kind::Droit => {
             vec!["namespace = \"a\"\npersonne = \"b\"\ndroits = [\"admin\"]\n".to_owned()]
         }
+        Kind::Disque => vec![
+            r#"namespace = "plateforme"
+type = "vm"
+machine = "a"
+dossier = "/b"
+usage = "sauvegarde"
+defaut = true
+"#
+            .to_owned(),
+        ],
         Kind::Config => vec![
             "namespace = \"a\"\n[fichiers]\nx = \"b\"\n[valeurs]\nX = \"b\"\n".to_owned(),
         ],
@@ -151,7 +182,7 @@ fn key(f: &str) -> &str {
     }
 }
 
-/// Table qui contient un champ, dans un fichier complet.
+/// Table qui contient un champ, si ce fichier complet l'écrit.
 fn table<'a>(doc: &'a mut DocumentMut, path: &[&str]) -> Option<&'a mut dyn TableLike> {
     let mut at: &mut dyn TableLike = doc.as_table_mut();
     for p in path {
@@ -508,14 +539,15 @@ fn row(prefix: &str, f: &Field) -> String {
     format!("| {name} | {} | {need} | {} |\n", f.ty.label(), cell(&help))
 }
 
-/// Objets du premier niveau : par ligne, le fichier TOML et ce que l'état en
+/// Objets de chaque niveau : par ligne, le fichier TOML et ce que l'état en
 /// garde, en JSON.
-fn level_1() -> Vec<(String, String)> {
-    objects(include_str!("niveaux/1.jsonl"))
-}
+const LEVELS: [&str; 2] = [
+    include_str!("niveaux/1.jsonl"),
+    include_str!("niveaux/2.jsonl"),
+];
 
-fn objects(jsonl: &str) -> Vec<(String, String)> {
-    let lines = jsonl.lines();
+fn level(n: usize) -> Vec<(String, String)> {
+    let lines = LEVELS[n - 1].lines();
     lines.map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
@@ -524,9 +556,12 @@ fn objects(jsonl: &str) -> Vec<(String, String)> {
 /// Ne pas refaire le fichier.
 #[test]
 fn objects_of_each_level_are_written_the_same() {
-    let level_2 = objects(include_str!("niveaux/2.jsonl"));
-    assert!(level_2.len() >= Kind::ALL.len());
-    for (toml, json) in level_1().into_iter().chain(level_2) {
+    let types: BTreeSet<Kind> = level(LEVELS.len())
+        .iter()
+        .map(|(_, json)| serde_json::from_str::<Object>(json).unwrap().key().kind)
+        .collect();
+    assert_eq!(types.len(), Kind::ALL.len());
+    for (toml, json) in (1..=LEVELS.len()).flat_map(level) {
         let o: Object = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json} : {e}"));
         assert_eq!(serde_json::to_string(&o).unwrap(), json);
         let lu = load(Path::new("t.toml"), &toml).unwrap().object;
@@ -540,10 +575,14 @@ fn objects_of_each_level_are_written_the_same() {
 #[test]
 fn every_later_field_states_its_level() {
     let lire = |(_, json): (String, String)| chemins(&serde_json::from_str(&json).unwrap());
-    let anciens: BTreeSet<String> = level_1().into_iter().flat_map(lire).collect();
+    let anciens: BTreeSet<String> = level(1).into_iter().flat_map(lire).collect();
     for kind in Kind::ALL {
         for d in complete(kind) {
             for c in chemins(&read(&d).unwrap()) {
+                // Un volume de plus, au nom libre : `x` montre déjà ses champs.
+                if c.starts_with("Service.volumes.data") {
+                    continue;
+                }
                 assert!(anciens.contains(&c) || connue(&c), "{c} n'a pas de niveau");
             }
         }

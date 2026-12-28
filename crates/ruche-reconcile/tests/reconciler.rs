@@ -202,6 +202,8 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         command: None,
         args: None,
         load: None,
+        genre: None,
+        sauvegarde: None,
         node: None,
         configs: BTreeMap::new(),
         env_from: vec![],
@@ -219,6 +221,7 @@ fn stateful(name: &str, tag: &str) -> ServiceSpec {
         VolumeSpec {
             path: "/data".into(),
             size: None,
+            ephemere: false,
         },
     );
     s
@@ -1059,6 +1062,42 @@ fn start_command_is_part_of_the_config_but_load_is_not() {
     for (i, a) in all.iter().enumerate() {
         assert!(!all[i + 1..].contains(a), "{all:?}");
     }
+}
+
+/// Dire ce qu'il faut garder ou copier ne change rien dans le conteneur.
+#[test]
+fn backup_settings_do_not_restart_the_instance() {
+    let hash = |s: &ServiceSpec| ruche_reconcile::config_hash(s, &[], &[]);
+    let base = stateful("db", "a");
+    assert_eq!(
+        hash(&base),
+        "24d453f5",
+        "mettre Ruche à jour ne relance rien"
+    );
+    let mut genre = base.clone();
+    genre.genre = Some(ruche_config::Genre::Stateful);
+    let mut sauvegarde = base.clone();
+    sauvegarde.sauvegarde = Some(ruche_config::SauvegardeSpec {
+        vers: vec!["coffre".parse().unwrap()],
+        export: None,
+        dossiers: vec![],
+        exclure: vec![],
+        arret: true,
+    });
+    let mut ephemere = base.clone();
+    ephemere
+        .volumes
+        .values_mut()
+        .for_each(|v| v.ephemere = true);
+    for s in [&genre, &sauvegarde, &ephemere] {
+        assert_eq!(hash(s), hash(&base), "{s:?}");
+    }
+    let mut chemin = base.clone();
+    chemin
+        .volumes
+        .values_mut()
+        .for_each(|v| v.path = "/b".into());
+    assert_ne!(hash(&chemin), hash(&base));
 }
 
 /// Un service arrêté le reste, sort du proxy et reste connu ; relancé, il
