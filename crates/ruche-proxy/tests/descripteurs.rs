@@ -31,6 +31,7 @@ async fn entree(pki: &Pki) -> (SocketAddr, SocketAddr, impl Sized) {
             path: "/".into(),
             http: HttpMode::Clear,
             upstreams: vec![backend("A", Duration::ZERO).await],
+            machines: vec![],
         }],
         ..RouteTable::default()
     }));
@@ -91,21 +92,18 @@ async fn ingress_survives_a_flood() {
     };
     tokio::time::sleep(Duration::from_millis(500)).await;
     setrlimit(Resource::Nofile, low).unwrap();
+    // Leur descripteur est pris d'avance : il n'en restera aucun pour l'entrée.
+    let visiteurs = [https, http].map(|a| (TcpSocket::new_v4().unwrap(), a));
     let mut all = Vec::new();
     while let Ok(f) = std::fs::File::open("/dev/null") {
         all.push(f);
     }
-    // Un descripteur par visiteur, aucun pour l'entrée.
-    for a in [https, http] {
-        all.pop();
-        all.push(
-            std::net::TcpStream::connect(a)
-                .map(|s| std::os::fd::OwnedFd::from(s).into())
-                .unwrap(),
-        );
+    let mut presents = Vec::new();
+    for (s, a) in visiteurs {
+        presents.push(s.connect(a).await.unwrap());
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    drop(all);
+    drop((all, presents));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let r = tokio::time::timeout(Duration::from_secs(10), c.get(https, "a.test", "/")).await;
     assert_eq!(r.expect("443 sourd").unwrap().status, 200);

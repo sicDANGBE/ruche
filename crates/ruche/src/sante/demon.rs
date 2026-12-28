@@ -79,11 +79,13 @@ pub async fn interroger(socket: &Path) -> Reponses {
 /// Une machine reliée connaît les réglages de toutes : ne garde que les
 /// services qu'elle fait tourner elle-même.
 fn d_ici(statut: &mut Value, noeuds: &Value) {
-    if noeuds["noeuds"].as_array().is_none_or(|n| n.len() < 2) {
+    let liste = noeuds["noeuds"].as_array();
+    let liste = liste.filter(|n| n.len() > 1).into_iter().flatten();
+    let Some(ici) = liste.into_iter().find(|n| n["ici"] == true) else {
         return;
-    }
+    };
     if let Some(l) = statut["services"].as_array_mut() {
-        l.retain(|s| s["connu"] != false);
+        l.retain(|s| [&s["machine"], &s["quitte"]].contains(&&ici["nom"]));
     }
 }
 
@@ -584,17 +586,30 @@ mod tests {
     #[test]
     fn a_linked_machine_only_names_its_own_services() {
         let mut ailleurs = service("web", 0, None);
-        ailleurs["connu"] = json!(false);
+        // Son état est connu : l'autre machine le dit.
+        ailleurs["machine"] = json!("pc");
         let mut ici = service("db", 0, Some("attend"));
-        ici["connu"] = json!(true);
+        ici["machine"] = json!("dsm01");
         let v = json!({ "services": [ailleurs, ici] });
         let noms = |noeuds: &[&str]| {
-            let l: Vec<_> = noeuds.iter().map(|n| json!({ "nom": n })).collect();
+            let l: Vec<_> = noeuds
+                .iter()
+                .map(|n| json!({ "nom": n, "ici": *n == "dsm01" }))
+                .collect();
             let mut v = v.clone();
             d_ici(&mut v, &json!({ "noeuds": l }));
             v["services"].as_array().unwrap().len()
         };
         assert_eq!(noms(&["dsm01", "pc"]), 1);
+        // Un service qui part tourne encore ici.
+        let mut part = service("web", 0, None);
+        (part["machine"], part["quitte"]) = (json!("pc"), json!("dsm01"));
+        let mut v = json!({ "services": [part] });
+        d_ici(
+            &mut v,
+            &json!({ "noeuds": [{ "nom": "dsm01", "ici": true }, { "nom": "pc" }] }),
+        );
+        assert_eq!(v["services"].as_array().unwrap().len(), 1);
         // Seule, un service qu'elle ne prend pas en charge est un problème.
         assert_eq!((noms(&["pc"]), noms(&[])), (2, 2));
     }

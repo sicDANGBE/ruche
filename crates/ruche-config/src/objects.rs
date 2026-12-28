@@ -344,6 +344,9 @@ pub struct ServiceSpec {
     /// Commande qui reçoit les données de `ruche load` sur son entrée.
     #[serde(default)]
     pub load: Option<Vec<String>>,
+    /// Machine du cluster où il tourne ; `None` : celle qui a créé le cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Name>,
     /// Objets `config` dont les fichiers sont posés dans un dossier.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub configs: BTreeMap<Name, String>,
@@ -476,6 +479,14 @@ pub enum Listen {
         /// Certificat client exigé (mTLS).
         client_cert: bool,
     },
+}
+
+impl Listen {
+    /// Nom d'hôte.
+    pub fn host(&self) -> &str {
+        let (Listen::Https { host, .. } | Listen::Tls { host, .. }) = self;
+        host
+    }
 }
 
 /// Cible d'une porte.
@@ -625,6 +636,10 @@ pub struct PersonneSpec {
     /// uid du compte (jamais root) ; sans lui, elle n'entre qu'à distance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
+    /// Machine du cluster où est ce compte ; `None` : celle qui a créé le
+    /// cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Name>,
     /// Clés publiques pour administrer à distance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cles: Vec<CleAdmin>,

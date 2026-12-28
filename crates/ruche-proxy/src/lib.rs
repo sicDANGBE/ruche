@@ -13,13 +13,17 @@ pub mod error;
 pub mod https;
 mod io;
 mod patience;
+mod porche;
 mod ratelimit;
 pub mod table;
 pub mod tcp;
 pub mod validate;
+mod visiteur;
 
 pub use error::ProxyError;
+pub use porche::{Octets, Origine, Ouverture, Porche, Relais, Tete, Visite};
 pub use table::RouteTable;
+pub use visiteur::Entree;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -57,38 +61,41 @@ pub fn aucune_machine() -> watch::Receiver<Option<EntreeNoeuds>> {
     watch::channel(None).1
 }
 
-/// Lance l'entrée : 443 en permanence ; 80 et les ports dédiés suivent la
-/// table. Les ports viennent de `reserve`. Rend la main quand `shutdown` est
-/// passé à vrai et que les réponses en cours sont finies, ou trop longues.
+/// Lance l'entrée d'une machine seule. Rend la main quand `shutdown` est passé
+/// à vrai et que les réponses en cours sont finies, ou trop longues.
 pub async fn run_ingress(
     cfg: IngressConfig,
-    mut table: watch::Receiver<Arc<RouteTable>>,
+    table: watch::Receiver<Arc<RouteTable>>,
     certs: Arc<dyn CertSource>,
+    noeuds: watch::Receiver<Option<EntreeNoeuds>>,
+    shutdown: ShutdownWatch,
+    reserve: Arc<Reserve>,
+) -> std::io::Result<()> {
+    let porche = Porche::new(table, certs, None, shutdown.clone())?;
+    ouvrir(cfg, porche, noeuds, shutdown, reserve).await
+}
+
+/// Ouvre les ports d'un porche : 443 en permanence ; 80 et les ports dédiés
+/// suivent la table. Les ports viennent de `reserve`. Rend la main quand
+/// `shutdown` est passé à vrai et que les réponses en cours sont finies, ou
+/// trop longues.
+pub async fn ouvrir(
+    cfg: IngressConfig,
+    porche: Arc<Porche>,
     noeuds: watch::Receiver<Option<EntreeNoeuds>>,
     mut shutdown: ShutdownWatch,
     reserve: Arc<Reserve>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::from_std(reserve.tcp(cfg.https)?)?;
-    let mut https = tokio::spawn(https::serve_https(
-        listener,
-        table.clone(),
-        certs.clone(),
-        noeuds,
-        shutdown.clone(),
-    ));
-    let mut port80: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
-    let mut ports = tcp::TlsPorts::new(cfg.tls_bind, table.clone(), certs, reserve.clone());
+    let mut table = porche.table.clone();
+    let mut https = tokio::spawn(https::ecouter_https(listener, porche.clone(), noeuds));
+    let mut port80: Option<tokio::task::JoinHandle<()>> = None;
+    let mut ports = tcp::TlsPorts::new(cfg.tls_bind, porche.clone(), reserve.clone());
     loop {
         let want80 = table.borrow().needs_port_80();
         match (want80, port80.as_ref()) {
             (true, None) => match reserve.tcp(cfg.http).and_then(TcpListener::from_std) {
-                Ok(l) => {
-                    port80 = Some(tokio::spawn(https::serve_http(
-                        l,
-                        table.clone(),
-                        shutdown.clone(),
-                    )))
-                }
+                Ok(l) => port80 = Some(tokio::spawn(https::ecouter_http(l, porche.clone()))),
                 Err(e) => {
                     ruche_journal::error!("error[R0706]: port {} indisponible : {e}", cfg.http)
                 }
@@ -110,7 +117,7 @@ pub async fn run_ingress(
                 let _ = tokio::join!(&mut https, clair);
                 return Ok(());
             },
-            r = &mut https => return r.unwrap_or_else(|e| Err(std::io::Error::other(e))),
+            r = &mut https => return r.map_err(std::io::Error::other),
         }
     }
     https.abort();

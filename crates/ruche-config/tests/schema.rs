@@ -19,6 +19,7 @@ fn complete(kind: Kind) -> Vec<DocumentMut> {
     let probe = |p: &str| {
         format!(
             r#"namespace = "a/b"
+node = "h"
 ports = [80]
 command = ["/a"]
 args = ["b"]
@@ -82,7 +83,7 @@ debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] 
 "#
         )],
         Kind::Personne => vec![
-            "namespace = \"plateforme\"\nuid = 1\n".to_owned(),
+            "namespace = \"plateforme\"\nnode = \"h\"\nuid = 1\n".to_owned(),
             "namespace = \"plateforme\"\nuid = 1\ncles = [\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]\n".to_owned(),
             "namespace = \"plateforme\"\ncles = [\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]\n".to_owned(),
         ],

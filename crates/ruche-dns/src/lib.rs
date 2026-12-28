@@ -10,6 +10,8 @@
 //! hickory-server : moins de mémoire, et nos besoins tiennent en une zone.
 #![deny(unsafe_code)]
 
+pub mod caa;
+
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;

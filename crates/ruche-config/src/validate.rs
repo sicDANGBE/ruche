@@ -844,6 +844,7 @@ fn service_obj(
         command,
         args,
         load,
+        node: node(cx, root),
         configs,
         env_from,
         config_files: BTreeMap::new(),
@@ -1455,8 +1456,14 @@ fn personne_obj(
         name: name?,
         namespace: namespace?,
         uid: uid.and_then(|u| u32::try_from(u).ok()),
+        node: node(cx, root),
         cles: cles_de(cx, root),
     }))
+}
+
+/// Machine choisie. Seul le cluster sait si elle existe.
+fn node(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Name> {
+    cx.parsed(root, "node", "node = \"pc\"", false)
 }
 
 /// Clés d'une personne : le PC, une de secours, et de quoi en changer.

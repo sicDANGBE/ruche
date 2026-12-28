@@ -2,12 +2,12 @@
 //! Pingora, socle appliqué (limite de débit, en-têtes de sécurité, HSTS).
 
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
-use pingora_core::apps::{HttpServerApp, ServerApp};
+use pingora_core::apps::ServerApp;
 use pingora_core::protocols::Stream;
 use pingora_core::server::ShutdownWatch;
 use pingora_core::server::configuration::ServerConf;
@@ -15,23 +15,16 @@ use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::{Error, ErrorType, Result};
 use pingora_proxy::{HttpProxy, ProxyHttp, Session, http_proxy};
 use ruche_config::HttpMode;
-use rustls::ServerConfig;
-use rustls::server::Acceptor;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio_rustls::LazyConfigAcceptor;
-use tokio_rustls::server::TlsStream;
 
 use crate::EntreeNoeuds;
-use crate::accueil::{Attentes, EnCours, accepter, arret};
-use crate::certs::{ACME_TLS_ALPN, CertSource, https_config};
-use crate::io::Accepted;
+use crate::accueil::{EnCours, accepter, arret};
+use crate::certs::CertSource;
 use crate::patience;
+use crate::porche::{Annonce, HANDSHAKE_TIMEOUT, HTTP, Origine, Porche, Relais, Tete, Visite};
 use crate::ratelimit::RateLimiter;
 use crate::table::RouteTable;
-
-/// Délai maximal d'une poignée de main TLS.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// En-têtes de sécurité ajoutés s'ils manquent.
 const SECURITY_HEADERS: [(&str, &str); 3] = [
@@ -42,17 +35,19 @@ const SECURITY_HEADERS: [(&str, &str); 3] = [
 
 /// Logique de routage confiée à Pingora.
 #[derive(Debug)]
-pub struct Gateway {
+pub(crate) struct Gateway {
     table: watch::Receiver<Arc<RouteTable>>,
     tls: bool,
-    limiter: RateLimiter,
+    relais: Option<Arc<dyn Relais>>,
+    limiter: Arc<RateLimiter>,
     next: AtomicUsize,
 }
 
 /// État d'une requête.
 #[derive(Debug, Default)]
-pub struct Ctx {
+pub(crate) struct Ctx {
     upstream: Option<SocketAddr>,
+    machines: Vec<u64>,
     hsts: bool,
 }
 
@@ -123,6 +118,15 @@ impl ProxyHttp for Gateway {
                 HttpMode::Clear => {}
             }
         }
+        if !route.machines.is_empty() {
+            // Chiffré, le visiteur a demandé un autre nom à la poignée de main ;
+            // en clair, un relais ne relaie pas.
+            if self.tls || self.relais.is_none() {
+                return respond(session, 421, None).await;
+            }
+            ctx.machines.clone_from(&route.machines);
+            return Ok(false);
+        }
         if route.upstreams.is_empty() {
             return respond(session, 503, None).await;
         }
@@ -133,6 +137,18 @@ impl ProxyHttp for Gateway {
     }
 
     async fn upstream_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
+        let visiteur = session.client_addr().and_then(|a| a.as_inet()).copied();
+        if let (Some(relais), Some(visiteur), false) =
+            (&self.relais, visiteur, ctx.machines.is_empty())
+        {
+            let mut peer = HttpPeer::new("127.0.0.1:80", false, String::new());
+            let tete = Tete {
+                visiteur,
+                port: HTTP,
+            };
+            patience::passer(&mut peer, relais.clone(), ctx.machines.clone(), tete);
+            return Ok(Box::new(peer));
+        }
         let addr = ctx
             .upstream
             .ok_or_else(|| Error::new(ErrorType::InternalError))?;
@@ -175,29 +191,40 @@ impl ProxyHttp for Gateway {
 }
 
 /// Moteur HTTP pour une écoute (`tls` : 443 ; sinon : 80).
-pub fn gateway(table: watch::Receiver<Arc<RouteTable>>, tls: bool) -> Arc<HttpProxy<Gateway>> {
+pub(crate) fn gateway(
+    table: watch::Receiver<Arc<RouteTable>>,
+    tls: bool,
+    relais: Option<Arc<dyn Relais>>,
+    limiter: Arc<RateLimiter>,
+) -> Arc<HttpProxy<Gateway>> {
     let conf = Arc::new(ServerConf::default());
     Arc::new(http_proxy(
         &conf,
         Gateway {
             table,
             tls,
-            limiter: RateLimiter::default(),
+            relais,
+            limiter,
             next: AtomicUsize::new(0),
         },
     ))
 }
 
-async fn serve_stream(app: Arc<HttpProxy<Gateway>>, stream: Stream, shutdown: ShutdownWatch) {
+pub(crate) async fn serve_stream(
+    app: Arc<HttpProxy<Gateway>>,
+    stream: Stream,
+    shutdown: ShutdownWatch,
+) {
     let mut next = Some(stream);
     while let Some(s) = next.take() {
         next = app.process_new(s, &shutdown).await;
     }
 }
 
-/// Écoute HTTPS. La configuration TLS est reconstruite quand le socle change ;
-/// les connexions en cours ne sont jamais coupées par un changement de table.
-/// À l'arrêt, n'accepte plus personne et laisse finir les réponses en cours.
+/// Écoute HTTPS d'une machine seule. La configuration TLS est reconstruite
+/// quand le socle change ; les connexions en cours ne sont jamais coupées par
+/// un changement de table. À l'arrêt, n'accepte plus personne et laisse finir
+/// les réponses en cours.
 pub async fn serve_https(
     listener: TcpListener,
     table: watch::Receiver<Arc<RouteTable>>,
@@ -205,97 +232,109 @@ pub async fn serve_https(
     noeuds: watch::Receiver<Option<EntreeNoeuds>>,
     shutdown: ShutdownWatch,
 ) -> std::io::Result<()> {
-    let app = gateway(table.clone(), true);
-    let mut min = table.borrow().tls_min;
-    let mut sites = https_config(certs.clone(), min).map_err(std::io::Error::other)?;
-    let attentes = Arc::new(Attentes::default());
+    let porche = Porche::new(table, certs, None, shutdown)?;
+    ecouter_https(listener, porche, noeuds).await;
+    Ok(())
+}
+
+pub(crate) async fn ecouter_https(
+    listener: TcpListener,
+    porche: Arc<Porche>,
+    noeuds: watch::Receiver<Option<EntreeNoeuds>>,
+) {
     let en_cours = EnCours::new();
-    let mut fin = shutdown.clone();
+    let mut fin = porche.shutdown.clone();
     loop {
-        let (tcp, visiteur) = tokio::select! {
+        let (mut tcp, de) = tokio::select! {
             c = accepter(&listener) => c,
             () = arret(&mut fin) => break,
         };
-        let now_min = table.borrow().tls_min;
-        if now_min != min {
-            match https_config(certs.clone(), now_min) {
-                Ok(c) => (sites, min) = (c, now_min),
-                Err(e) => ruche_journal::error!("error[R0706]: version de TLS inchangée : {e}"),
-            }
-        }
-        let Some(place) = attentes.entrer(visiteur.ip()) else {
-            continue;
-        };
-        let (sites, app, shutdown) = (sites.clone(), app.clone(), shutdown.clone());
+        let porche = porche.clone();
         let noeuds = noeuds.borrow().clone();
         let vivante = en_cours.une();
         tokio::spawn(async move {
             let _vivante = vivante;
             let _ = tcp.set_nodelay(true);
-            let raw = Accepted::<()>::fd_of(&tcp);
-            let accueil = accueillir(tcp, sites, noeuds);
-            let Ok(Ok((tls, machine))) = tokio::time::timeout(HANDSHAKE_TIMEOUT, accueil).await
-            else {
+            let Some(visite) = directe(&porche, &mut tcp, de).await else {
                 return;
             };
-            drop(place);
-            if let Some(m) = machine {
-                let _ = m.tx.try_send((tls, visiteur));
+            let visiteur = visite.visiteur;
+            let Some(place) = porche.attentes.entrer(visiteur.ip(), false) else {
                 return;
+            };
+            let accueil = async {
+                let annonce = Annonce::lire(tcp).await?;
+                accueillir(annonce, noeuds, visiteur).await
+            };
+            if let Ok(Ok(Some(a))) = tokio::time::timeout(HANDSHAKE_TIMEOUT, accueil).await {
+                porche.visiter(a, visite, place).await;
             }
-            // Le défi ACME s'arrête à la poignée de main.
-            if tls.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN) {
-                return;
-            }
-            serve_stream(app, Box::new(Accepted::with_fd(tls, raw)), shutdown).await;
         });
     }
     drop(listener);
-    en_cours.finir(app.http_cleanup()).await;
-    Ok(())
+    en_cours.finir(porche.au_repos()).await;
 }
 
-/// Poignée de main. L'annonce du client dit si c'est une machine du cluster,
-/// à qui un certificat est demandé, ou un visiteur, à qui rien ne l'est.
+/// La visite d'une connexion venue de `de` ; `None` : un répartiteur n'a pas
+/// dit qui elle amène.
+pub(crate) async fn directe(
+    porche: &Porche,
+    tcp: &mut TcpStream,
+    de: SocketAddr,
+) -> Option<Visite> {
+    let fd = tcp.as_raw_fd();
+    match porche.entree().visiteur(tcp, de).await {
+        Ok(visiteur) => Some(Visite {
+            visiteur,
+            fd,
+            origine: Origine::Directe,
+        }),
+        Err(e) => {
+            ruche_journal::detail!("connexion de {de} refusée : {e}");
+            None
+        }
+    }
+}
+
+/// L'annonce du client dit si c'est une machine du cluster, à qui un
+/// certificat est demandé, ou un visiteur, rendu à l'appelant.
 async fn accueillir(
-    tcp: TcpStream,
-    sites: Arc<ServerConfig>,
+    a: Annonce<TcpStream>,
     noeuds: Option<EntreeNoeuds>,
-) -> std::io::Result<(TlsStream<TcpStream>, Option<EntreeNoeuds>)> {
-    let annonce = LazyConfigAcceptor::new(Acceptor::default(), tcp).await?;
+    de: SocketAddr,
+) -> std::io::Result<Option<Annonce<TcpStream>>> {
     let machine = noeuds.filter(|n| {
         let connu = |p: &[u8]| n.tls.alpn_protocols.iter().any(|a| a == p);
-        annonce
+        a.debut
             .client_hello()
             .alpn()
             .is_some_and(|mut protos| protos.any(connu))
     });
-    let cfg = machine.as_ref().map_or(sites, |n| n.tls.clone());
-    Ok((annonce.into_stream(cfg).await?, machine))
+    let Some(m) = machine else {
+        return Ok(Some(a));
+    };
+    let tls = a.debut.into_stream(m.tls.clone()).await?;
+    let _ = m.tx.try_send((tls, de));
+    Ok(None)
 }
 
 /// Écoute HTTP en clair (port 80) : redirection ou clair selon la porte.
-pub async fn serve_http(
-    listener: TcpListener,
-    table: watch::Receiver<Arc<RouteTable>>,
-    shutdown: ShutdownWatch,
-) -> std::io::Result<()> {
-    let app = gateway(table, false);
+pub(crate) async fn ecouter_http(listener: TcpListener, porche: Arc<Porche>) {
     let en_cours = EnCours::new();
-    let mut fin = shutdown.clone();
+    let mut fin = porche.shutdown.clone();
     loop {
-        let (tcp, _) = tokio::select! {
+        let (mut tcp, de) = tokio::select! {
             c = accepter(&listener) => c,
             () = arret(&mut fin) => break,
         };
-        let (app, shutdown, vivante) = (app.clone(), shutdown.clone(), en_cours.une());
+        let (porche, vivante) = (porche.clone(), en_cours.une());
         tokio::spawn(async move {
             let _vivante = vivante;
-            let raw = Accepted::<()>::fd_of(&tcp);
-            serve_stream(app, Box::new(Accepted::with_fd(tcp, raw)), shutdown).await;
+            if let Some(visite) = directe(&porche, &mut tcp, de).await {
+                porche.recevoir(HTTP, tcp, visite).await;
+            }
         });
     }
     drop(listener);
-    en_cours.finir(app.http_cleanup()).await;
-    Ok(())
+    en_cours.finir(porche.au_repos()).await;
 }
