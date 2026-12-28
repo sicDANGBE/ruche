@@ -137,6 +137,10 @@ La clé et le téléphone déclarés sur une machine valent sur toutes celles du
 seulement à votre poste (`ruche cible add pc ruche1.…`) et ouvrez le port dans son pare-feu. Une clé
 retirée ou un téléphone réinitialisé l'est aussi partout, dès que l'autre machine est joignable.
 
+Une machine qui [entre dans le cluster](guide-cluster.md) avec ses services n'y apporte pas ses
+personnes : une clé déclarée seulement sur elle cesse d'y être admise. Déclarez-la d'abord sur le
+maître.
+
 Une machine en mode sauvegarde ne peut pas vérifier un nouveau code : à distance, on ne fait alors
 qu'y lire. `ruche node sauver` se lance sur la machine même.
 

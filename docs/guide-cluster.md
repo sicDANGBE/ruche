@@ -11,8 +11,8 @@ Exemple de bout en bout : **dsm01**, à la maison, sera le maître ; **pc**, à 
 ## Avant de commencer
 
 - Ruche installé et démarré sur chaque machine : [guide d'installation](guide-installation.md).
-- Les machines qui **rejoignent** n'ont encore aucun service. dsm01 peut avoir les siens : rien
-  n'y est touché.
+- dsm01 peut avoir ses services : rien n'y est touché. Les machines qui **rejoignent** aussi :
+  voir [Relier une machine qui a déjà des services](#relier-une-machine-qui-a-déjà-des-services).
 - Pour chaque paire de machines, **une seule** doit pouvoir joindre l'autre sur le port 443.
   Ici, ionos est joignable de partout, et dsm01 et pc se voient dans la maison : **aucun port à
   ouvrir sur la box**. Chez l'hébergeur, ouvrez 443/tcp vers ionos dans le panneau.
@@ -51,6 +51,37 @@ vous placez sur lui, et les garde en mémoire.
 
 Sur pc, lancez `ruche unlock` avec **les parts de dsm01** : les réglages, secrets compris, sont
 maintenant les mêmes. Ceux que pc avait avant sont mis de côté et reviennent s'il quitte le cluster.
+
+### Relier une machine qui a déjà des services
+
+Les commandes sont les mêmes. Avant, déverrouillez les **deux** machines, celle qui arrive avec ses
+propres parts : ses secrets sont rescellés par le cluster.
+
+```console
+pc$ sudo ruche unlock          # les parts de pc
+pc$ sudo ruche join ruche1.9sX…Qk
+✓ dsm01 joint, identité vérifiée (…)
+✓ cette machine s'appelle « pc » dans le cluster
+✓ 2 services repris, toujours sur elle
+```
+
+- Ses conteneurs ne sont **pas relancés**, ses données ne bougent pas, et un service arrêté reste
+  arrêté. Ses déclarations reçoivent `node = "pc"` : ajoutez-le à vos fichiers. Pendant quelques
+  secondes, elle refuse les changements (`R1533`).
+- Ne sont pas repris, et sont affichés : personnes, droits, seconds facteurs et `policy`. Ce sont
+  ceux du cluster. Une machine sans aucun service ni donnée ne garde pas non plus ses namespaces.
+- **Si quelque chose ne va pas ensemble, rien ne change d'aucun côté**, et `join` affiche tout d'un
+  coup avec le remède (`R1532`) : même service, même secret ou même nom de site des deux côtés,
+  namespace réglé autrement, port déjà pris, porte ou service oublié qui se mêlerait à ceux qui
+  arrivent. Corrigez et relancez la même commande. Le plus simple est de donner à chaque machine ses
+  propres namespaces.
+- **Pour faire revenir une machine sortie du cluster**, supprimez d'abord d'un côté ce que les deux
+  déclarent : ses services y sont encore, en attente d'elle.
+- Une coupure de courant au milieu ne casse rien : la machine est seule comme avant, ou reliée. Si
+  `ruche node` dit qu'elle a été coupée, déverrouillez-la.
+- Ensuite, elle s'ouvre avec **les parts du cluster**. Gardez quand même les siennes : elles seules
+  ouvrent son état d'avant, rangé là où `join` l'affiche. Il revient si elle quitte le cluster, tel
+  qu'il était en y entrant.
 
 ### Copier les cartes sans se faire piéger
 
@@ -181,7 +212,9 @@ redonnez ensuite sa nouvelle carte au maître : `ruche node add <nom> <carte>`.
 sudo ruche node evict pc     # sur le maître du moment
 ```
 
-Sa clé n'ouvre plus rien, aussitôt. Ses services et ses données restent sur elle. Si elle était
+Sa clé n'ouvre plus rien, aussitôt. Elle retrouve l'état qu'elle avait avant d'entrer dans le
+cluster ; ses données restent sur elle, mais celles d'un volume créé **depuis** ne s'ouvrent
+qu'avec les clés du cluster : copiez-les avant. Si elle était
 éteinte, lancez la même commande sur elle à son retour pour qu'elle oublie le cluster.
 
 **Machine réinstallée** : sa clé a changé, `node add` la refuse d'abord (`R1505`). Vérifiez que
@@ -323,7 +356,8 @@ machines inscrites **depuis** la sauvegarde sont à inscrire à nouveau, et cell
 | `ruche node` montre | À vérifier |
 |---|---|
 | `attend d'être inscrite` | `ruche node add` n'a pas été lancé sur la machine maître, ou avec une autre carte |
-| `n'a pas de copie de l'état : elle a déjà ses propres services` | cette version ne sait pas les réunir : supprimez-les, ou laissez-la reliée ainsi |
+| `elle a des services : déverrouillez-la` | `ruche unlock` sur elle, avec ses propres parts |
+| `ses services restent chez elle : …` | [ce qui ne va pas ensemble](#relier-une-machine-qui-a-déjà-des-services) ; `ruche join` sur elle, avec la même carte, donne les remèdes |
 | `sa copie ne suit plus` | version trop ancienne : mettez-la à jour |
 | `sa copie diffère … même refaite` | disque ou mémoire de cette machine |
 | un site répond `502` | sa machine est absente : `ruche node`, puis `ruche status` |

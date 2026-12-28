@@ -149,6 +149,32 @@ pub struct Arrivee {
     pub empreinte: String,
     /// Carte de cette machine, à inscrire sur l'autre.
     pub carte: String,
+    /// Ses services ont rejoint le cluster.
+    pub rattachee: Option<Rattachee>,
+    /// Pourquoi ses services n'y sont pas encore.
+    pub souci: Option<String>,
+    /// Ce qui empêche ses services d'y entrer : elle continue seule.
+    pub conflits: Vec<Conflit>,
+}
+
+/// Une raison de ne pas prendre les services d'une machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conflit {
+    /// Ce qui ne va pas.
+    pub quoi: String,
+    /// Quoi faire.
+    pub remede: String,
+}
+
+/// Ce qu'une machine a apporté au cluster.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Rattachee {
+    /// Services repris, toujours sur elle.
+    pub services: Vec<String>,
+    /// Ce qui n'est pas repris : le cluster a les siens.
+    pub laisses: Vec<String>,
+    /// Où est gardé son état d'avant.
+    pub ancien: String,
 }
 
 /// Machine retirée du cluster.
@@ -456,6 +482,11 @@ pub(crate) fn ecriture_refusee(e: &StateError) -> Response<Body> {
             S::CONFLICT,
             "R1523",
             "rien n'a été changé ; mettez ces machines à jour (`ruche node plan`), ou retirez-les : `ruche node evict <nom>`",
+        ),
+        StateError::Gelee => (
+            S::SERVICE_UNAVAILABLE,
+            "R1533",
+            "réessayez dans une minute ; si `ruche node` montre toujours la même raison, `ruche node evict <son nom>` sur elle la rend seule",
         ),
         _ => return error(S::SERVICE_UNAVAILABLE, e.to_string(), None),
     };

@@ -349,30 +349,30 @@ impl ruche_api::Operator for OperateurEssai {
 
 /// L'entrée et les certificats, vers des services lancés à la main.
 pub fn entree_seule(
-    o: &crate::edge::EdgeOptions,
+    o: &ServerOptions,
     amonts: &str,
     state: &Arc<StateNode>,
     keyring: &Arc<Keyring>,
     cluster: &Cluster,
     noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
-    reserve: Arc<ruche_reprise::Reserve>,
+    local: &Arc<Local>,
 ) -> Result<impl Future<Output = ()> + Send + use<>, String> {
     let edge = Arc::new(Edge::start(
-        o,
+        &o.edge,
         state.clone(),
         keyring.clone(),
         cluster,
         noeuds,
-        reserve,
+        o.reserve.clone(),
     )?);
     let ici: BTreeMap<String, Vec<String>> = amonts
         .split(',')
         .filter_map(|a| a.split_once('='))
         .map(|(nom, a)| (nom.to_owned(), vec![a.to_owned()]))
         .collect();
-    let state = state.clone();
+    let (state, local) = (state.clone(), local.clone());
+    let mut alloc = crate::alloc::Alloc::load(&local).map_err(|e| e.to_string())?;
     Ok(async move {
-        let mut ports = ruche_net::PortRange::default();
         let live = crate::routes::Live {
             endpoints: &ici,
             addr: &|a| a.parse().ok(),
@@ -380,11 +380,17 @@ pub fn entree_seule(
             twins: &[],
         };
         loop {
+            let avant = alloc.ports.clone();
             let table = {
                 let etat = state.read();
                 let place = state.placement(&etat);
-                crate::routes::table(&etat, &place, &live, &mut ports).0
+                crate::routes::table(&etat, &place, &live, &mut alloc.ports).0
             };
+            if alloc.ports != avant
+                && let Err(e) = alloc.save(&local)
+            {
+                ruche_journal::error!("ports des portes : {e}");
+            }
             edge.publier(table, Vec::new());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }

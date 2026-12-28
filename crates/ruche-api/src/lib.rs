@@ -32,8 +32,9 @@ pub use images::{Admitted, Harden, Hardened, Images, NoImages};
 pub use inspect::SignalError;
 pub use mfa::{Clock, Mfa, MfaRefusal, inviter_premier};
 pub use noeud::{
-    Arrivee, Bilan, CaaVu, CarteVue, EtatMachine, EtatRecu, Exclusion, Exposition, Inscription,
-    Inscriptions, NoeudError, NoeudVu, Noeuds, SansNoeuds, Sauvegarde, Sauvetage,
+    Arrivee, Bilan, CaaVu, CarteVue, Conflit, EtatMachine, EtatRecu, Exclusion, Exposition,
+    Inscription, Inscriptions, NoeudError, NoeudVu, Noeuds, Rattachee, SansNoeuds, Sauvegarde,
+    Sauvetage,
 };
 pub use placer::{machine, nom_partage};
 pub use premier::{Neuve, servir_neuve};

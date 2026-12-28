@@ -336,7 +336,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         state.clone(),
         local.clone(),
         audit.clone(),
-    )?;
+    )
+    .await?;
 
     let port_admin = tokio::sync::watch::Sender::new(None);
     let admin_dehors = tokio::sync::watch::Sender::new(None);
@@ -364,15 +365,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             .await?,
         );
     } else if let Ok(amonts) = std::env::var(crate::node::AMONTS) {
-        let essai = crate::node::entree_seule(
-            &o.edge,
-            &amonts,
-            &state,
-            &keyring,
-            &cluster,
-            noeuds,
-            o.reserve.clone(),
-        )?;
+        let essai =
+            crate::node::entree_seule(&o, &amonts, &state, &keyring, &cluster, noeuds, &local)?;
         machines = Some(tokio::spawn(essai));
     } else {
         machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
