@@ -364,6 +364,8 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["sauvegarde", "copies", ..]
             | ["logs" | "historique" | "objects", ..]
             | ["debug", "sessions"]
+            | ["maj"]
+            | ["maj", "publiee"]
             | ["debug", .., "env" | "ps"],
         )
         // Preuves à part : 2 parts, une invitation, ou un code du téléphone.
@@ -380,7 +382,9 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         // Commits, clés, parts, machines, et l'accès par le 443.
         ("POST", ["depots", _, "accepter"])
         | ("POST" | "PUT" | "DELETE", ["rekey" | "mfa" | "noeuds" | "rejoindre", ..])
-        | ("PUT", ["acces", "exterieur"]) => Exige::Code(GRAVE),
+        | ("PUT", ["acces", "exterieur"])
+        // Remplacer Ruche lui-même.
+        | ("POST", ["maj"]) => Exige::Code(GRAVE),
         ("DELETE", ["objects", kind, ..]) => {
             let grave = Kind::parse(kind).is_some_and(grave);
             Exige::Code(if grave { GRAVE } else { SESSION })
@@ -517,7 +521,7 @@ fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response
         return Err(coded(
             StatusCode::FORBIDDEN,
             "R1809",
-            "un robot ne touche ni aux personnes, ni aux droits, ni aux dépôts, ni aux machines",
+            "un robot ne touche ni aux personnes, ni aux droits, ni aux dépôts, ni aux machines, ni à Ruche",
             Some("faites-le avec votre propre clé"),
         ));
     }

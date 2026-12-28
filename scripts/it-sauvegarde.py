@@ -66,7 +66,7 @@ def telecharger(dossier):
         if not os.path.exists(chemin):
             entetes = {"Accept": "application/vnd.oci.image.manifest.v1+json"}
             r = urllib.request.Request(f"https://registry-1.docker.io/v2/{depot}/{sorte}/{empreinte}", headers=entetes)
-            # Pour ce registre seulement : l'hôte des couches peut refuser un jeton qui n'est pas pour lui.
+            # Pas renvoyée au stockage vers lequel Docker Hub redirige : S3 la refuse (400).
             r.add_unredirected_header("Authorization", f"Bearer {cle()}")
             with urllib.request.urlopen(r, timeout=300) as f:
                 b = f.read()
