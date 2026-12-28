@@ -3,6 +3,7 @@
 
 mod disk;
 pub mod host;
+pub mod ordre;
 pub mod remove;
 mod signature;
 mod unit;
@@ -198,10 +199,16 @@ async fn locked(api: &ApiClient) -> Option<bool> {
     status(api).await?["verrouille"].as_bool()
 }
 
-/// La clé du Ruche en marche survivra à son redémarrage. Faux avant la 0.4.0.
+/// Redémarrer Ruche ne demandera pas de parts : sa clé y survivra (jamais avant
+/// la 0.4.0), ou il n'en a pas.
 async fn key_kept(api: &ApiClient) -> bool {
     let v = status(api).await.unwrap_or_default();
-    v["verrouille"] == false && v["reprise"]["reserve"] == true
+    v["verrouille"] == false && v["reprise"]["reserve"] == true || sans_parts(api).await
+}
+
+fn temoin_ici(noeuds: &serde_json::Value) -> bool {
+    let mut tous = noeuds["noeuds"].as_array().into_iter().flatten();
+    tous.any(|n| n["ici"] == true && n["role"] == "temoin")
 }
 
 async fn status(api: &ApiClient) -> Option<serde_json::Value> {
@@ -313,15 +320,15 @@ async fn arriver(api: &ApiClient, a: &InstallArgs) -> Result<(), String> {
 }
 
 /// Vrai si personne n'a de parts à donner ici : un témoin n'ouvre rien, et une
-/// machine qui attend d'être reliée recevra la clé maître du cluster.
+/// machine qui attend d'être reliée recevra la clé maître du cluster. Jusqu'à la
+/// 0.4.0, `/v1/status` donne un témoin pour verrouillé : seule cette liste le dit.
 async fn sans_parts(api: &ApiClient) -> bool {
     let r = api.request("GET", "/v1/noeuds", None, &[]);
     let Ok(Ok((200, b))) = tokio::time::timeout(Duration::from_secs(5), r).await else {
         return false;
     };
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
-    let mut noeuds = v["noeuds"].as_array().into_iter().flatten();
-    v["attend"].is_string() || noeuds.any(|n| n["ici"] == true && n["role"] == "temoin")
+    v["attend"].is_string() || temoin_ici(&v)
 }
 
 /// Attend que Ruche réponde au poste : systemd rend la main avant.
@@ -490,8 +497,15 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     }
 
     let api = ApiClient::new(socket);
+    let baisse = |nom: &str, neuve| {
+        let ancienne = std::fs::read_to_string(units.join(nom)).unwrap_or_default();
+        unit::reserve_baisse(&ancienne, neuve)
+    };
+    let vider = running && baisse("ruche.service", unit::SERVICE);
+    let vider_entree = entree && baisse(ENTREE, unit::ENTREE);
     let demander = running && !en_attente && changed && !a.rester_verrouille;
-    let shares = if demander && !key_kept(&api).await && !sans_parts(&api).await {
+    let garde = !vider && key_kept(&api).await;
+    let shares = if demander && !garde && !sans_parts(&api).await {
         shares_first(&api).await?
     } else {
         vec![]
@@ -513,6 +527,11 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         println!("✓ {done}");
     }
     compte()?;
+    for (service, oui) in [("ruche.service", vider), (ENTREE, vider_entree)] {
+        if oui {
+            run("systemctl", &["stop", service])?;
+        }
+    }
     for (p, b, mode) in &stale {
         put(p, b, *mode)?;
     }
@@ -602,4 +621,23 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         println!("État de Ruche   : sudo ruche status");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_witness_is_known_before_it_says_so() {
+        // Réponse de la 0.4.0 à `GET /v1/noeuds`.
+        let vu = |role: &str| {
+            serde_json::json!({ "attend": null, "noeuds": [
+                { "nom": "dsm01", "ici": false, "role": "temoin" },
+                { "nom": "ionos", "ici": true, "role": role },
+            ]})
+        };
+        assert!(temoin_ici(&vu("temoin")));
+        assert!(!temoin_ici(&vu("second")));
+        assert!(!temoin_ici(&serde_json::json!({ "noeuds": [] })));
+    }
 }

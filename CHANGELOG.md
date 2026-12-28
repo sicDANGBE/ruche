@@ -26,6 +26,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Le maître met les autres machines à jour** : 10 minutes après lui, une par une. Chacune vérifie
+  la signature, reçoit le programme du maître si elle ne peut pas le télécharger, et revient seule à
+  l'ancienne version si la nouvelle ne marche pas ; tout s'arrête alors. `ruche update --suspendre`
+  et `--reprendre`. Une machine en 0.4 ou avant ne suit pas : passez-y à la 0.5.0 à la main, une
+  dernière fois. [Guide](docs/guide-cluster.md#mettre-à-jour).
 - **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
   visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
   arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
