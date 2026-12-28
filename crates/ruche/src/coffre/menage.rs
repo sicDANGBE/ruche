@@ -626,7 +626,6 @@ impl Coffre {
         let porte = porte.await?;
         let (dossier, distant) = lieu(d);
         let depot = nom_depot(ici, acces.numero);
-        let cache = self.cache_s3(d, &depot);
         let mission = Mission {
             usage: Usage::Menage,
             cgroup: None,
@@ -645,7 +644,8 @@ impl Coffre {
             battement: BATTEMENT.min(self.delais.muet / 5),
             loin: None,
             tenir: Tenir::default(),
-            cache,
+            // Ce qui part se décide sur le vrai dépôt.
+            cache: None,
         };
         let mut e = self.lancer_vers(porte, mission, None, tour).await?;
         match e.lire().await {

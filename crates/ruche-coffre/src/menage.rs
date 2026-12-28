@@ -165,7 +165,9 @@ impl Depot {
     /// Seules comptent les copies faites par ce crate pour cette machine. Un
     /// instantané de restic, ou récrit par lui (`restic tag`), est toujours gardé.
     pub fn a_garder(&self, regle: Regle, maintenant: SystemTime) -> Result<Tri, CoffreError> {
-        let vues = self.vues().map_err(impossible)?;
+        // Ce qui part se décide sur le vrai dépôt.
+        self.support.sans_cache();
+        let vues = self.vues(false).map_err(impossible)?;
         trier(&vues, regle, maintenant)
     }
 
@@ -476,7 +478,7 @@ impl<'a> Menage<'a> {
     ) -> Result<Examen, CoffreError> {
         let support = self.depot.support.clone();
         self.depot.index.controler(&*support)?;
-        let vues = self.depot.vues().map_err(impossible)?;
+        let vues = self.depot.vues(true).map_err(impossible)?;
         let neuf = trier(&vues, tri.regle.clone(), tri.maintenant)?;
         self.bilan.retrecis = neuf.retrecis;
         self.bilan.retires = neuf.retires;

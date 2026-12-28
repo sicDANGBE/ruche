@@ -110,15 +110,27 @@ pub(crate) struct Index {
     douteux: HashSet<u32>,
     /// Fichiers d'index lus ou écrits.
     fichiers: BTreeSet<Empreinte>,
+    /// Lu à travers le cache d'un support.
+    par_cache: bool,
 }
 
 impl Index {
     /// Lit tous les fichiers d'index du dépôt. Sans verrou, un ménage peut les
     /// remplacer pendant ce temps : la lecture recommence jusqu'à être stable.
     pub(crate) fn charger(support: &dyn Support, cles: &Cles) -> Result<Self, CoffreError> {
+        Self::insister(support, cles, true)
+    }
+
+    /// Comme `charger`, sans la dernière liste, qui dit si rien n'a changé : `a_jour` est
+    /// à appeler avant de s'en servir, une fois le verrou posé.
+    pub(crate) fn a_confirmer(support: &dyn Support, cles: &Cles) -> Result<Self, CoffreError> {
+        Self::insister(support, cles, false)
+    }
+
+    fn insister(support: &dyn Support, cles: &Cles, sur: bool) -> Result<Self, CoffreError> {
         for _ in 1..ESSAIS {
             match Self::essayer(support, cles) {
-                Ok(index) if index.a_jour(support)? => return Ok(index),
+                Ok(index) if !sur || index.a_jour(support)? => return Ok(index),
                 Ok(_) => {}
                 Err(CoffreError::Support { cause, .. }) if cause.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -128,7 +140,10 @@ impl Index {
     }
 
     fn essayer(support: &dyn Support, cles: &Cles) -> Result<Self, CoffreError> {
-        let mut index = Index::default();
+        let mut index = Index {
+            par_cache: support.cache(),
+            ..Index::default()
+        };
         let mut numeros = HashMap::new();
         for nom in noms(support, DOSSIER)? {
             index.ajouter(FichierIndex::lire(support, cles, &nom)?, &mut numeros);
@@ -189,8 +204,16 @@ impl Index {
         self.douteux.contains(&paquet)
     }
 
+    /// Vrai si le cache qui a servi à lire l'index n'est plus permis.
+    pub(crate) fn a_relire(&self, support: &dyn Support) -> bool {
+        self.par_cache && !support.cache()
+    }
+
     /// Vrai si le dépôt a encore exactement les fichiers d'index déjà lus.
     pub(crate) fn a_jour(&self, support: &dyn Support) -> Result<bool, CoffreError> {
+        if self.a_relire(support) {
+            return Ok(false);
+        }
         let presents: BTreeSet<_> = noms(support, DOSSIER)?.into_iter().collect();
         Ok(presents == self.fichiers)
     }

@@ -161,7 +161,8 @@ impl Depot {
             .ok()
             .filter(|p| polynome::irreductible(*p))
             .ok_or_else(altere)?;
-        let index = Index::charger(&*support, &cles)?;
+        // Copie, lecture et ménage regardent s'il est à jour, une fois leur verrou posé.
+        let index = Index::a_confirmer(&*support, &cles)?;
         let zstd = zstd::bulk::Compressor::new(NIVEAU)
             .map_err(|_| CoffreError::Interne("compression impossible"))?;
         Ok(Depot {
@@ -225,6 +226,7 @@ impl Depot {
         if self.verrou.is_some() {
             return Err(CoffreError::Interne("copie à finir avant le ménage"));
         }
+        self.support.sans_cache();
         let (support, cles) = (self.support.clone(), self.cles.clone());
         self.verrou_pose(Verrou::poser_exclusif(
             support,
@@ -319,16 +321,10 @@ impl Depot {
         self.ajoutes
     }
 
-    /// Noms des instantanés, et le contenu de chacun, en JSON.
-    pub(crate) fn instantanes_json(
-        &self,
-    ) -> Result<impl Iterator<Item = (Empreinte, Result<Vec<u8>, CoffreError>)>, CoffreError> {
-        let noms = noms(&*self.support, INSTANTANES)?;
-        // Il peut avoir été effacé depuis la liste, par `restic forget`.
-        Ok(noms.into_iter().filter_map(|nom| {
-            let lu = self.instantane_json(&nom).transpose()?;
-            Some((nom, lu))
-        }))
+    /// Noms des instantanés. L'un d'eux peut être effacé avant d'être lu, par `restic
+    /// forget`.
+    pub(crate) fn noms_instantanes(&self) -> Result<Vec<Empreinte>, CoffreError> {
+        noms(&*self.support, INSTANTANES)
     }
 
     /// Contenu d'un instantané, en JSON. Rien s'il n'existe pas.

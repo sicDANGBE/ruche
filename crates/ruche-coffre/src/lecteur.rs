@@ -47,6 +47,8 @@ impl<'d> Lecteur<'d> {
             dernier: None,
         };
         depot.sans_verrou.store(false, Ordering::Relaxed);
+        // Ce qui se lit ici sert à rendre, à vérifier ou à ranger.
+        depot.support.sans_cache();
         if depot.verrou.is_none() {
             match Verrou::poser(
                 depot.support.clone(),
@@ -62,6 +64,8 @@ impl<'d> Lecteur<'d> {
             if !depot.index.a_jour(&*depot.support)? {
                 lecteur.neuf = Some(Index::charger(&*depot.support, &depot.cles)?);
             }
+        } else if depot.index.a_relire(&*depot.support) {
+            lecteur.neuf = Some(Index::charger(&*depot.support, &depot.cles)?);
         }
         lecteur.cache.tailles = lecteur.index().tailles();
         Ok(lecteur)

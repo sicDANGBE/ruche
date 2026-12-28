@@ -8,6 +8,7 @@
 mod cache;
 mod echange;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -33,6 +34,8 @@ pub use echange::{Hote, Reseau};
 const ESSAIS: u32 = 6;
 /// Plus grosse page de liste : mille clés d'un Kio, et ce qui les entoure.
 const PAGE_MAX: usize = 8 << 20;
+/// Pages d'une liste, au plus : dix millions de clés, bien plus qu'un dépôt n'en a.
+const PAGES: usize = 10_000;
 /// Plus grosse réponse aux autres questions.
 const PETITE: usize = 64 << 10;
 /// Objet vide et permanent, qui sert à voir si le serveur sait refuser de remplacer.
@@ -86,7 +89,8 @@ pub struct Acces {
 /// Délais d'un échange.
 #[derive(Debug, Clone, Copy)]
 pub struct Delais {
-    /// Sans un octet reçu ni envoyé pendant ce temps, la requête est abandonnée.
+    /// S'il passe moins de 16 Kio pendant ce temps, dans les deux sens, la requête est
+    /// abandonnée. Une petite réponse a ce délai pour arriver.
     pub silence: Duration,
     /// Avant le deuxième envoi d'une requête. Double ensuite à chaque fois.
     pub pause: Duration,
@@ -128,8 +132,8 @@ pub struct S3 {
 
 impl fmt::Debug for S3 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Pas l'hôte, comme pour `Seau`.
         f.debug_struct("S3")
-            .field("hote", &self.hote)
             .field("seau", &self.seau)
             .finish_non_exhaustive()
     }
@@ -143,6 +147,8 @@ struct Demande {
     /// Triée et écrite comme elle part.
     recherche: String,
     entetes: Vec<(&'static str, String)>,
+    /// Début et taille de ce qui est voulu de l'objet. Rien : tout.
+    plage: Option<(u64, usize)>,
 }
 
 impl Demande {
@@ -152,6 +158,7 @@ impl Demande {
             cle,
             recherche: String::new(),
             entetes: Vec::new(),
+            plage: None,
         }
     }
 
@@ -187,7 +194,9 @@ impl S3 {
         if !simple(&seau.cle) || !simple(&seau.region) || seau.secret.is_empty() {
             return Err(invalide("clé d'accès ou région impossible"));
         }
-        if !simple(&seau.nom) || seau.nom.contains('/') || !nom_simple(&seau.nom) {
+        // Rien qui sorte du nom une fois dans l'adresse : `a?b` viserait le seau `a`.
+        let permis = |b: u8| b.is_ascii_alphanumeric() || b".-_".contains(&b);
+        if !seau.nom.bytes().all(permis) || !nom_simple(&seau.nom) {
             return Err(invalide("nom de seau impossible"));
         }
         let prefixe = seau.prefixe.trim_matches('/').to_owned();
@@ -238,7 +247,9 @@ impl S3 {
 
     /// Garde dans ce dossier, qui existe, les index, les instantanés et les paquets
     /// d'arbres déjà lus, encore chiffrés. Sans lui, chaque copie les redemande tous, un
-    /// par un.
+    /// par un. À chaque ouverture, un de chaque sorte, le plus anciennement lu, est
+    /// pourtant redemandé : ce que le stockage a perdu ne reste pas caché. Vérifier,
+    /// restaurer et ranger ne s'en servent jamais.
     pub fn avec_cache(mut self, dossier: &Path) -> io::Result<S3> {
         self.cache = Some(Cache::ouvrir(dossier)?);
         Ok(self)
@@ -253,7 +264,7 @@ impl S3 {
         if matches!(r.statut.as_u16(), 403 | 501) {
             return Ok(Versions::Inconnues);
         }
-        let texte = texte(reussie(r)?)?;
+        let texte = texte(reussie(&d, r)?)?;
         if !texte.contains("<VersioningConfiguration") {
             return Err(inattendue("rien sur les versions du seau"));
         }
@@ -277,7 +288,7 @@ impl S3 {
             401 | 403 if code(&r) == "AccessDenied" => Ok(false),
             // L'objet manque, et c'est tout ce qui gêne.
             404 => Ok(true),
-            _ => reussie(r).map(|_| true),
+            _ => reussie(&d, r).map(|_| true),
         }
     }
 
@@ -289,14 +300,10 @@ impl S3 {
         };
         let prefixe = format!("{racine}{debut}");
         let mut noms = Vec::new();
-        self.pages(&prefixe, true, &mut |page| {
-            for d in page.split("<CommonPrefixes>").skip(1) {
-                let nom = balise(d, "Prefix").and_then(clair);
-                let nom = nom.ok_or_else(|| inattendue("liste illisible"))?;
-                let nom = nom.strip_prefix(&racine).and_then(|n| n.strip_suffix('/'));
-                noms.extend(nom.filter(|n| nom_simple(n)).map(str::to_owned));
-            }
-            Ok(())
+        self.pages(&prefixe, true, &mut |cle, taille| {
+            let nom = cle.strip_prefix(&racine).filter(|_| taille.is_none());
+            let nom = nom.and_then(|n| n.strip_suffix('/'));
+            noms.extend(nom.filter(|n| nom_simple(n)).map(str::to_owned));
         })?;
         Ok(noms)
     }
@@ -331,6 +338,12 @@ impl S3 {
             .header("x-amz-date", stamp(maintenant, false));
         for (nom, valeur) in &d.entetes {
             r = r.header(*nom, valeur);
+        }
+        if let Some((debut, taille)) = d.plage {
+            r = r.header(
+                "range",
+                format!("bytes={debut}-{}", debut + taille as u64 - 1),
+            );
         }
         let mut r = r.body(()).map_err(|_| invalide("requête impossible"))?;
         let s = &self.seau;
@@ -374,7 +387,7 @@ impl S3 {
     /// Une requête sur un objet, qui doit réussir.
     fn objet(&self, methode: Method, nom: &str, max: usize) -> io::Result<Reponse> {
         let d = Demande::new(methode, self.cle(nom)?);
-        reussie(self.demander(&d, b"", max)?.reponse)
+        reussie(&d, self.demander(&d, b"", max)?.reponse)
     }
 
     /// Demande d'écriture. Le sceau d'intégrité est exigé par les seaux verrouillés.
@@ -402,7 +415,7 @@ impl S3 {
                     return Ok(());
                 }
                 501 => break,
-                _ => reussie(r)?,
+                _ => reussie(&d, r)?,
             };
         }
         Err(io::Error::new(
@@ -428,42 +441,46 @@ impl S3 {
             d.recherche += "delimiter=%2F&";
         }
         d.recherche += &format!("list-type=2&prefix={}", encoder(prefixe, b""));
-        let texte = texte(reussie(self.demander(&d, b"", PAGE_MAX)?.reponse)?)?;
-        // Prise pour une liste vide, une page d'autre chose ferait croire à un dépôt vide.
-        match texte.contains("<ListBucketResult") {
-            true => Ok(texte),
-            false => Err(inattendue("pas une liste")),
-        }
+        texte(reussie(&d, self.demander(&d, b"", PAGE_MAX)?.reponse)?)
     }
 
-    /// Montre à `vu` chaque page d'une liste.
+    /// Donne à `vu` chaque clé qui commence par `prefixe`, et sa taille ; un dossier n'en
+    /// a pas. Tout ce qui ferait douter de la liste est une erreur : prise pour entière,
+    /// une liste coupée ferait croire des copies parties, et jeter ce dont elles ont
+    /// besoin.
     fn pages(
         &self,
         prefixe: &str,
         dossiers: bool,
-        vu: &mut dyn FnMut(&str) -> io::Result<()>,
+        vu: &mut dyn FnMut(&str, Option<u64>),
     ) -> io::Result<()> {
+        let mut jetons = BTreeSet::new();
         let mut jeton: Option<String> = None;
-        loop {
+        for _ in 0..PAGES {
             let page = self.page(prefixe, dossiers, jeton.as_deref())?;
-            vu(&page)?;
-            if balise(&page, "IsTruncated") != Some("true") {
+            let page = Page::lire(&page).ok_or_else(|| inattendue("liste incomplète"))?;
+            for (cle, taille) in &page.cles {
+                if !cle.starts_with(prefixe) || (taille.is_none() && !dossiers) {
+                    return Err(inattendue("liste d'un autre dossier"));
+                }
+                vu(cle, *taille);
+            }
+            let Some(suite) = page.suite else {
                 return Ok(());
+            };
+            if !jetons.insert(suite.clone()) {
+                break;
             }
-            let suite = balise(&page, "NextContinuationToken").and_then(clair);
-            // Une liste incomplète ferait croire des paquets perdus.
-            if suite.is_none() || suite == jeton {
-                return Err(inattendue("liste sans suite"));
-            }
-            jeton = suite;
+            jeton = Some(suite);
         }
+        Err(inattendue("liste sans fin"))
     }
 }
 
 impl Support for S3 {
     fn ecrire(&self, nom: &str, octets: &[u8]) -> io::Result<()> {
         let d = self.ecriture(nom, octets)?;
-        reussie(self.demander(&d, octets, PETITE)?.reponse)?;
+        reussie(&d, self.demander(&d, octets, PETITE)?.reponse)?;
         if let Some(c) = &self.cache {
             c.ecrit(nom, octets);
         }
@@ -479,7 +496,7 @@ impl Support for S3 {
             .avec(MARQUE, marque.clone());
         let r = self.demander(&d, octets, PETITE)?;
         if r.reponse.statut != 412 {
-            return reussie(r.reponse).map(drop);
+            return reussie(&d, r.reponse).map(drop);
         }
         // Une réponse s'est perdue : c'est peut-être notre propre objet qui nous refuse.
         if r.doute && self.porte(nom, &marque)? {
@@ -492,9 +509,8 @@ impl Support for S3 {
         let court = || io::Error::from(ErrorKind::UnexpectedEof);
         let mut d = Demande::new(Method::GET, self.cle(nom)?);
         // Aucun objet n'est aussi gros.
-        let fin = debut
-            .checked_add(taille as u64)
-            .filter(|f| i64::try_from(*f).is_ok())
+        let fin = debut.checked_add(taille as u64);
+        fin.filter(|f| i64::try_from(*f).is_ok())
             .ok_or_else(court)?;
         if taille == 0 {
             let r = self.objet(Method::HEAD, nom, PETITE)?;
@@ -506,8 +522,8 @@ impl Support for S3 {
                 None => Err(inattendue("objet sans taille")),
             };
         }
-        d = d.avec("range", format!("bytes={debut}-{}", fin - 1));
-        let entier = |max| {
+        d.plage = Some((debut, taille));
+        let entier = |nom: &str, max| {
             let r = self.objet(Method::GET, nom, max).ok()?;
             (!r.trop_long).then_some(r.corps)
         };
@@ -519,14 +535,17 @@ impl Support for S3 {
         if r.statut == 416 {
             return Err(court());
         }
-        let r = reussie(r)?;
+        let r = reussie(&d, r)?;
         // Un serveur qui ne connaît pas les plages rend tout l'objet.
-        let ici = r.entetes.get("content-range").map_or(debut == 0, |p| {
-            p.to_str()
-                .is_ok_and(|p| p.starts_with(&format!("bytes {debut}-")))
-        });
+        let ici = match r.statut.as_u16() {
+            206 => plage(&r).is_some_and(|(d, _)| d == debut),
+            _ => debut == 0,
+        };
         if r.trop_long || !ici {
             return Err(inattendue("pas la plage demandée"));
+        }
+        if plage_coupee(&d, &r) {
+            return Err(inattendue("plage incomplète"));
         }
         if r.corps.len() < taille {
             return Err(court());
@@ -551,19 +570,10 @@ impl Support for S3 {
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
         let prefixe = self.cle(dossier)? + "/";
         let mut liste = Vec::new();
-        self.pages(&prefixe, false, &mut |page| {
-            for objet in page.split("<Contents>").skip(1) {
-                let cle = balise(objet, "Key").and_then(clair);
-                let taille = balise(objet, "Size").and_then(|t| t.parse().ok());
-                let (Some(cle), Some(taille)) = (cle, taille) else {
-                    return Err(inattendue("liste illisible"));
-                };
-                // Le dépôt n'a que des noms simples : le reste n'est pas à lui.
-                if let Some(nom) = cle.strip_prefix(&prefixe).filter(|n| nom_simple(n)) {
-                    liste.push((nom.to_owned(), taille));
-                }
-            }
-            Ok(())
+        self.pages(&prefixe, false, &mut |cle, taille| {
+            // Le dépôt n'a que des noms simples : le reste n'est pas à lui.
+            let nom = cle.strip_prefix(&prefixe).filter(|n| nom_simple(n));
+            liste.extend(nom.zip(taille).map(|(n, t)| (n.to_owned(), t)));
         })?;
         if let Some(c) = &self.cache {
             c.lister(dossier, &liste);
@@ -595,11 +605,21 @@ impl Support for S3 {
             return self.objet(Method::HEAD, de, PETITE).map(drop);
         }
         let d = Demande::new(Method::PUT, cible).avec("x-amz-copy-source", self.chemin(&source));
-        let r = reussie(self.demander(&d, b"", PETITE)?.reponse)?;
+        let r = reussie(&d, self.demander(&d, b"", PETITE)?.reponse)?;
         if !copiee(&r) {
             return Err(inattendue("copie non confirmée"));
         }
         self.effacer(de)
+    }
+
+    fn cache(&self) -> bool {
+        self.cache.as_ref().is_some_and(Cache::sert)
+    }
+
+    fn sans_cache(&self) {
+        if let Some(c) = &self.cache {
+            c.fermer();
+        }
     }
 }
 
@@ -627,11 +647,76 @@ fn encoder(texte: &str, aussi: &[u8]) -> String {
     ecrit
 }
 
-/// Contenu de la première balise `nom`, tel qu'écrit. Ces réponses n'ont ni attribut sur
-/// ces balises, ni `<` dans leurs valeurs.
+/// Une page de liste.
+struct Page {
+    /// Clés, et la taille de chacune ; un dossier n'en a pas.
+    cles: Vec<(String, Option<u64>)>,
+    /// De quoi demander la suivante.
+    suite: Option<String>,
+}
+
+impl Page {
+    /// La lit. Rien si elle n'est pas entière, ou si elle se contredit.
+    fn lire(texte: &str) -> Option<Page> {
+        let (page, fin) = element(texte, "ListBucketResult")?;
+        if !fin.trim().is_empty() {
+            return None;
+        }
+        let mut cles = Vec::new();
+        for objet in elements(page, "Contents") {
+            let taille = balise(objet, "Size")?.trim().parse().ok()?;
+            cles.push((clair(balise(objet, "Key")?)?, Some(taille)));
+        }
+        for dossier in elements(page, "CommonPrefixes") {
+            cles.push((clair(balise(dossier, "Prefix")?)?, None));
+        }
+        // Tous les serveurs ne le donnent pas.
+        if let Some(n) = balise(page, "KeyCount")
+            && n.trim().parse() != Ok(cles.len())
+        {
+            return None;
+        }
+        let suite = match balise(page, "IsTruncated")?.trim() {
+            "false" => None,
+            "true" => Some(clair(balise(page, "NextContinuationToken")?)?),
+            _ => return None,
+        };
+        Some(Page { cles, suite })
+    }
+}
+
+/// Contenu du premier élément `nom`, tel qu'écrit, et ce qui le suit. Rien s'il ne finit
+/// pas. Ses attributs et son préfixe d'espace de noms ne comptent pas. Suffit pour ces
+/// réponses, où un élément ne contient jamais un autre du même nom.
+fn element<'t>(texte: &'t str, nom: &str) -> Option<(&'t str, &'t str)> {
+    let mut reste = texte;
+    loop {
+        let (balise, apres) = reste.split_once('<')?.1.split_once('>')?;
+        let entier = balise.split([' ', '\t', '\r', '\n', '/']).next()?;
+        if entier.rsplit(':').next() == Some(nom) {
+            return match balise.ends_with('/') {
+                true => Some(("", apres)),
+                false => apres.split_once(&format!("</{entier}>")),
+            };
+        }
+        reste = apres;
+    }
+}
+
+/// Contenu de chaque élément `nom`.
+fn elements<'t>(texte: &'t str, nom: &str) -> impl Iterator<Item = &'t str> {
+    let mut reste = texte;
+    std::iter::from_fn(move || {
+        let (contenu, apres) = element(reste, nom)?;
+        reste = apres;
+        Some(contenu)
+    })
+}
+
+/// Texte du premier élément `nom`, tel qu'écrit.
 fn balise<'t>(texte: &'t str, nom: &str) -> Option<&'t str> {
-    let (_, reste) = texte.split_once(&format!("<{nom}>"))?;
-    reste.split_once(&format!("</{nom}>")).map(|(v, _)| v)
+    let texte = element(texte, nom)?.0;
+    (!texte.contains('<')).then_some(texte)
 }
 
 /// Remplace les `&…;` du XML.
@@ -681,6 +766,30 @@ fn code(r: &Reponse) -> String {
     if bon { code.to_owned() } else { String::new() }
 }
 
+/// Début de la plage rendue, et taille de l'objet si elle est dite.
+fn plage(r: &Reponse) -> Option<(u64, Option<u64>)> {
+    let p = r.entetes.get("content-range")?.to_str().ok()?;
+    let (debut, reste) = p.strip_prefix("bytes ")?.split_once('-')?;
+    let total = reste.split_once('/')?.1;
+    Some((debut.parse().ok()?, total.parse().ok()))
+}
+
+/// Vrai si la réponse a moins que demandé, sans que l'objet soit plus court pour autant.
+fn plage_coupee(d: &Demande, r: &Reponse) -> bool {
+    let (Some((debut, taille)), 206) = (d.plage, r.statut.as_u16()) else {
+        return false;
+    };
+    let total = plage(r).and_then(|(_, total)| total);
+    let reste = total.map_or(u64::MAX, |t| t.saturating_sub(debut));
+    !r.trop_long && (r.corps.len() as u64) < reste.min(taille as u64)
+}
+
+/// Vrai pour un 404 qui ne dit pas ce qui manque : un intermédiaire a pu répondre à la
+/// place du stockage. `HEAD` n'a jamais de corps, et ne peut pas le dire.
+fn egare(d: &Demande, r: &Reponse) -> bool {
+    r.statut == 404 && d.methode != Method::HEAD && code(r).is_empty()
+}
+
 /// Vrai si la même requête peut réussir plus tard. Jamais un refus.
 fn passagere(d: &Demande, r: &Reponse) -> bool {
     match r.statut.as_u16() {
@@ -688,21 +797,23 @@ fn passagere(d: &Demande, r: &Reponse) -> bool {
         400 => code(r) == "RequestTimeout",
         409 => matches!(&*code(r), "ConditionalRequestConflict" | "OperationAborted"),
         200 => d.entetes.iter().any(|(n, _)| *n == "x-amz-copy-source") && !copiee(r),
+        206 => plage_coupee(d, r),
+        404 => egare(d, r),
         _ => false,
     }
 }
 
-/// La réponse, ou l'erreur qu'elle dit.
-fn reussie(r: Reponse) -> io::Result<Reponse> {
+/// La réponse à cette demande, ou l'erreur qu'elle dit.
+fn reussie(d: &Demande, r: Reponse) -> io::Result<Reponse> {
     if r.statut.is_success() {
         return Ok(r);
     }
     let (statut, code) = (r.statut.as_u16(), code(&r));
     let genre = match (statut, &*code) {
-        // Seul l'objet manque. Un seau absent n'est pas un dépôt vide. Sans corps, à une
-        // question sur un objet, on ne peut pas le savoir.
+        // Seul l'objet manque. Un seau absent n'est pas un dépôt vide. `HEAD` ne sait pas
+        // dire lequel des deux.
         (404, "NoSuchKey") => ErrorKind::NotFound,
-        (404, "") if r.corps.is_empty() => ErrorKind::NotFound,
+        (404, _) if d.methode == Method::HEAD => ErrorKind::NotFound,
         (507, _) => ErrorKind::StorageFull,
         (_, c) if c.contains("QuotaExceeded") => ErrorKind::QuotaExceeded,
         (401 | 403, _) => ErrorKind::PermissionDenied,
@@ -732,6 +843,18 @@ mod tests {
             assert_eq!(clair(faux), None, "{faux}");
         }
         assert_eq!(balise("<Key>a</Key><Key>b</Key>", "Key"), Some("a"));
-        assert_eq!(balise("<Key/>", "Key"), None);
+        assert_eq!(balise("<Key/>", "Key"), Some(""));
+        assert_eq!(balise("<s:Key a='1'>a</s:Key>", "Key"), Some("a"));
+        assert_eq!(balise("<Keys>a</Keys><Key>b</Key>", "Key"), Some("b"));
+        for faux in [
+            "<Key>a",
+            "<Key",
+            "<Key><b/></Key>",
+            "</Key>",
+            "<Key>a</s:Key>",
+        ] {
+            assert_eq!(balise(faux, "Key"), None, "{faux}");
+        }
+        assert_eq!(elements("<a>1</a><b/><a>2</a>", "a").count(), 2);
     }
 }

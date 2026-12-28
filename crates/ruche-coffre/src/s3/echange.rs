@@ -1,10 +1,11 @@
-//! Un aller et retour HTTP. Le délai se compte depuis le dernier octet passé dans un
-//! sens ou dans l'autre, jamais sur la requête entière : un lien lent n'est pas muet.
+//! Un aller et retour HTTP. Le délai se compte depuis que quelques Kio sont passés dans
+//! un sens ou dans l'autre, jamais sur la requête entière : un lien lent n'est pas muet.
 
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::thread::JoinHandle;
@@ -34,6 +35,9 @@ const TRANCHE: usize = 256 << 10;
 const ERREUR_MAX: usize = 64 << 10;
 /// Pour joindre une adresse. Au-delà, la suivante.
 const JOINDRE: Duration = Duration::from_secs(10);
+/// Ce qui doit passer pendant chaque délai de silence. Moins que cela n'est pas un lien
+/// lent : un octet de temps en temps tiendrait une copie sans fin.
+const SOUFFLE: u64 = 16 << 10;
 /// Une connexion inoccupée plus longtemps ne sert plus : le serveur l'a peut-être
 /// fermée.
 const REPOS: Duration = Duration::from_secs(10);
@@ -300,10 +304,7 @@ impl Serveur {
     async fn saluer(&self, tcp: TcpStream, avance: &Avance) -> Result<Lien, Rate> {
         // Un corps suit ses en-têtes : ne pas attendre leur accusé de réception.
         tcp.set_nodelay(true).map_err(passager)?;
-        let vie = Arc::new(Vie {
-            dernier: Mutex::new(Instant::now()),
-            avance: avance.clone(),
-        });
+        let vie = Arc::new(Vie::new(avance.clone()));
         let io = Suivi {
             io: tcp,
             vie: vie.clone(),
@@ -355,7 +356,8 @@ impl Lien {
         Ok(Lien { tx, tache, vie })
     }
 
-    /// Rend la réponse, et vrai si la connexion peut resservir.
+    /// Rend la réponse, et vrai si la connexion peut resservir. Un succès dit avant la
+    /// fin de l'envoi n'en est pas un : le serveur n'a pas pu tout garder.
     async fn echanger(
         &mut self,
         requete: Request<()>,
@@ -368,6 +370,7 @@ impl Lien {
             reste: octets.len() as u64,
         };
         let mut tranches = octets.chunks(TRANCHE);
+        let avant = self.vie.ecrits.load(Ordering::Relaxed);
         let nourrir = async {
             for t in tranches.by_ref() {
                 if donner.send(Bytes::copy_from_slice(t)).await.is_err() {
@@ -382,7 +385,12 @@ impl Lien {
             r = lire(reponse, max) => r?,
             () = nourrir => unreachable!("n'en finit jamais"),
         };
-        Ok((r, entiere && tranches.len() == 0))
+        let partis = self.vie.ecrits.load(Ordering::Relaxed) - avant;
+        let tout = tranches.len() == 0 && partis >= octets.len() as u64;
+        if r.statut.is_success() && !tout {
+            return Err(passager("succès annoncé avant la fin de l'envoi"));
+        }
+        Ok((r, entiere && tout))
     }
 }
 
@@ -455,26 +463,46 @@ impl Body for Corps {
     }
 }
 
-/// Quand un octet est passé pour la dernière fois.
+/// Ce qui passe par une connexion.
 struct Vie {
-    dernier: Mutex<Instant>,
+    /// Début du délai de silence en cours, et octets passés depuis.
+    souffle: Mutex<(Instant, u64)>,
+    /// Octets envoyés depuis l'ouverture.
+    ecrits: AtomicU64,
     avance: Avance,
 }
 
 impl Vie {
-    fn toucher(&self) {
-        *self.dernier.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    fn new(avance: Avance) -> Self {
+        Vie {
+            souffle: Mutex::new((Instant::now(), 0)),
+            ecrits: AtomicU64::new(0),
+            avance,
+        }
     }
 
-    fn pas(&self) {
-        self.toucher();
+    fn souffle(&self) -> MutexGuard<'_, (Instant, u64)> {
+        self.souffle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn toucher(&self) {
+        *self.souffle() = (Instant::now(), 0);
+    }
+
+    fn pas(&self, octets: usize) {
+        let mut s = self.souffle();
+        s.1 += octets as u64;
+        if s.1 >= SOUFFLE {
+            *s = (Instant::now(), 0);
+        }
+        drop(s);
         self.avance.pas();
     }
 
-    /// Finit quand rien n'est passé depuis `silence`.
+    /// Finit quand il n'est passé presque rien pendant `silence`.
     async fn muette(&self, silence: Duration) {
         loop {
-            let dernier = *self.dernier.lock().unwrap_or_else(PoisonError::into_inner);
+            let dernier = self.souffle().0;
             if dernier.elapsed() >= silence {
                 return;
             }
@@ -497,8 +525,9 @@ impl AsyncRead for Suivi {
     ) -> Poll<io::Result<()>> {
         let avant = tampon.filled().len();
         let r = ready!(Pin::new(&mut self.io).poll_read(cx, tampon));
-        if tampon.filled().len() > avant {
-            self.vie.pas();
+        let lus = tampon.filled().len() - avant;
+        if lus > 0 {
+            self.vie.pas(lus);
         }
         Poll::Ready(r)
     }
@@ -511,8 +540,9 @@ impl AsyncWrite for Suivi {
         octets: &[u8],
     ) -> Poll<io::Result<usize>> {
         let r = ready!(Pin::new(&mut self.io).poll_write(cx, octets));
-        if matches!(r, Ok(n) if n > 0) {
-            self.vie.pas();
+        if let Some(n) = r.as_ref().ok().filter(|n| **n > 0) {
+            self.vie.ecrits.fetch_add(*n as u64, Ordering::Relaxed);
+            self.vie.pas(*n);
         }
         Poll::Ready(r)
     }

@@ -228,12 +228,11 @@ impl Verrou {
         jeton: Option<&Jeton>,
         exclusif: bool,
     ) -> Result<Self, CoffreError> {
-        let controler = |notre: Option<Empreinte>| match exclusif {
-            true => refuser_tout(&*support, &cles, SystemTime::now(), notre),
-            false => refuser_exclusif(&*support, &cles, SystemTime::now()),
+        let controler = |autres: Vec<Pose>| match exclusif {
+            true => refuser_tout(&*support, autres, SystemTime::now()),
+            false => refuser_exclusif(&*support, autres, SystemTime::now()),
         };
-        enlever_morts(&*support, &cles, jeton)?;
-        controler(None)?;
+        controler(enlever_morts(&*support, &cles, jeton)?)?;
         let debut = horloge();
         let marque = jeton.map(Jeton::marque);
         let (maintenant, signe) = (SystemTime::now(), marque.clone());
@@ -254,7 +253,7 @@ impl Verrou {
         };
         std::thread::sleep(ATTENTE);
         // Il n'est pas encore renouvelé : il porte toujours ce nom.
-        controler(Some(nom))?;
+        controler(poses(&*support, &cles, Some(nom))?)?;
         let (arret, fin) = mpsc::channel();
         let fil = std::thread::Builder::new()
             .name("verrou".into())
@@ -325,10 +324,15 @@ struct Pose {
     lu: Option<(SystemTime, FichierVerrou)>,
 }
 
-fn poses(support: &dyn Support, cles: &Cles) -> Result<Vec<Pose>, CoffreError> {
+/// Tous les verrous, sauf `notre`.
+fn poses(
+    support: &dyn Support,
+    cles: &Cles,
+    notre: Option<Empreinte>,
+) -> Result<Vec<Pose>, CoffreError> {
     let mut poses = Vec::new();
     for (nom, taille) in support.lister(DOSSIER).map_err(sur(DOSSIER))? {
-        let Some(nom) = Empreinte::lire(&nom) else {
+        let Some(nom) = Empreinte::lire(&nom).filter(|n| Some(*n) != notre) else {
             continue;
         };
         let lu = match relire(support, cles, DOSSIER, &nom, MAX_PETIT) {
@@ -352,28 +356,28 @@ fn poses(support: &dyn Support, cles: &Cles) -> Result<Vec<Pose>, CoffreError> {
 }
 
 /// Enlève les verrous laissés par nos processus morts, et oublie ceux du futur qui sont
-/// partis. Ne pas y arriver n'arrête rien : ils comptent alors comme les autres.
+/// partis. Rend les autres. Ne pas y arriver n'arrête rien : ils comptent alors aussi.
 fn enlever_morts(
     support: &dyn Support,
     cles: &Cles,
     jeton: Option<&Jeton>,
-) -> Result<(), CoffreError> {
+) -> Result<Vec<Pose>, CoffreError> {
     let mut restent = Vec::new();
-    for p in poses(support, cles)? {
+    for p in poses(support, cles, None)? {
         let marque = p.lu.as_ref().and_then(|(_, v)| v.ruche.as_ref());
         let mort = jeton
             .zip(marque)
             .is_some_and(|(jeton, m)| jeton.sait_mort(m));
         if !mort || support.effacer(&p.chemin).is_err() {
-            restent.push(p.nom);
+            restent.push(p);
         }
     }
     for nom in noms(support, VUS).unwrap_or_default() {
-        if !restent.contains(&nom) {
+        if !restent.iter().any(|p| p.nom == nom) {
             let _ = support.effacer(&format!("{VUS}/{nom}"));
         }
     }
-    Ok(())
+    Ok(restent)
 }
 
 fn age_compte(pose: SystemTime, maintenant: SystemTime) -> Option<bool> {
@@ -407,10 +411,10 @@ fn fichier_recent(
 /// pas.
 fn refuser_exclusif(
     support: &dyn Support,
-    cles: &Cles,
+    poses: Vec<Pose>,
     maintenant: SystemTime,
 ) -> Result<(), CoffreError> {
-    for p in poses(support, cles)?.into_iter().filter(|p| !p.vide) {
+    for p in poses.into_iter().filter(|p| !p.vide) {
         let ecrite = match &p.lu {
             Some((_, v)) if !v.exclusive => continue,
             Some((pose, _)) => age_compte(*pose, maintenant),
@@ -441,14 +445,10 @@ fn refuser_exclusif(
 /// retarder), et même vide.
 fn refuser_tout(
     support: &dyn Support,
-    cles: &Cles,
+    poses: Vec<Pose>,
     maintenant: SystemTime,
-    notre: Option<Empreinte>,
 ) -> Result<(), CoffreError> {
-    for p in poses(support, cles)? {
-        if Some(p.nom) == notre {
-            continue;
-        }
+    for p in poses {
         let vivant = match fichier_recent(support, &p, maintenant) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(_) => true,
@@ -500,7 +500,11 @@ mod tests {
                 r#"{{"time":"{date}","exclusive":{exclusif},"hostname":"pc","username":"root","pid":42}}"#
             );
             ranger(&*support, &cles, DOSSIER, json.as_bytes()).unwrap();
-            match refuser_exclusif(&*support, &cles, maintenant) {
+            match refuser_exclusif(
+                &*support,
+                poses(&*support, &cles, None).unwrap(),
+                maintenant,
+            ) {
                 Err(CoffreError::Verrouille { par, .. }) => {
                     assert!(refus && par == "pc, processus 42", "{date}");
                 }
@@ -517,13 +521,13 @@ mod tests {
         let nom = format!("{DOSSIER}/{}", Empreinte::de(b""));
         support.ecrire(&nom, b"").unwrap();
         let maintenant = SystemTime::now();
-        refuser_exclusif(&support, &cles, maintenant).unwrap();
+        refuser_exclusif(&support, poses(&support, &cles, None).unwrap(), maintenant).unwrap();
         support.ecrire(&nom, b"abime").unwrap();
-        let r = refuser_exclusif(&support, &cles, maintenant);
+        let r = refuser_exclusif(&support, poses(&support, &cles, None).unwrap(), maintenant);
         let dit = r.unwrap_err().to_string();
         assert!(dit.contains("restic unlock --remove-all"), "{dit}");
         let plus_tard = maintenant + PERIME + Duration::from_secs(5);
-        refuser_exclusif(&support, &cles, plus_tard).unwrap();
+        refuser_exclusif(&support, poses(&support, &cles, None).unwrap(), plus_tard).unwrap();
     }
 
     #[test]
@@ -610,8 +614,12 @@ mod tests {
         let premier = ecrire(&support, &cles, hier + an, true, None).unwrap();
         for prudent in [false, true] {
             let refuse = |maintenant| match prudent {
-                true => refuser_tout(&support, &cles, maintenant, None).is_err(),
-                false => refuser_exclusif(&support, &cles, maintenant).is_err(),
+                true => refuser_tout(&support, poses(&support, &cles, None).unwrap(), maintenant)
+                    .is_err(),
+                false => {
+                    refuser_exclusif(&support, poses(&support, &cles, None).unwrap(), maintenant)
+                        .is_err()
+                }
             };
             assert!(refuse(hier), "horloge revenue en arrière");
             assert!(support.date("").unwrap() > hier);
@@ -624,6 +632,6 @@ mod tests {
         ecrire(&support, &cles, hier + an, true, None).unwrap();
         enlever_morts(&support, &cles, None).unwrap();
         assert!(noms(&support, VUS).unwrap().is_empty());
-        assert!(refuser_exclusif(&support, &cles, hier).is_err());
+        assert!(refuser_exclusif(&support, poses(&support, &cles, None).unwrap(), hier).is_err());
     }
 }

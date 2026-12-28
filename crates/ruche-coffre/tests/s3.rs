@@ -547,6 +547,321 @@ fn local_cache_is_never_trusted_blindly() {
     assert_eq!(gardes().len(), 0);
 }
 
+/// Dépôt de trois copies faites avec ce cache.
+fn depot_avec_cache(essai: &Essai, faux: &Faux) -> (std::path::PathBuf, std::path::PathBuf) {
+    let v = volume(essai);
+    for n in 0..4 {
+        fs::create_dir(v.join(format!("d{n}"))).unwrap();
+        fs::write(v.join(format!("d{n}/f")), hasard(3000, n)).unwrap();
+    }
+    let cache = essai.0.join("cache");
+    fs::create_dir(&cache).unwrap();
+    drop(Depot::creer(Arc::new(faux.support()), MOT_DE_PASSE).unwrap());
+    for n in 0..3 {
+        fs::write(v.join("d0/neuf"), hasard(3000, 50 + n)).unwrap();
+        copie_de_plus(faux, Some(&cache), &v, "essai");
+    }
+    (v, cache)
+}
+
+/// Copie avec ce cache, sans exiger qu'elle réussisse.
+fn essayer_copie(faux: &Faux, cache: &Path, v: &Path) -> Result<(), CoffreError> {
+    let s = faux.support().avec_cache(cache).unwrap();
+    let mut depot = Depot::ouvrir(Arc::new(s), MOT_DE_PASSE)?;
+    let mut o = origine();
+    o.service = "essai".into();
+    let mut copie = Copie::commencer(&mut depot, o)?;
+    copie.dossier(ouvrir(v), "data", &choix(&[], &[]))?;
+    copie.finir().map(drop)
+}
+
+/// Change le contenu de chaque objet de ce dossier du dépôt.
+fn changer(faux: &Faux, dossier: &str, f: impl Fn(&mut Vec<u8>)) {
+    let debut = cle(dossier);
+    for (c, v) in &mut faux.etat().objets {
+        if let Some(o) = v.last_mut().filter(|_| c.starts_with(&debut)) {
+            o.octets.iter_mut().for_each(&f);
+        }
+    }
+}
+
+/// Un dépôt abîmé se voit, même quand cette machine garde encore ce qui est perdu.
+#[test]
+fn cache_never_hides_a_damaged_repository() {
+    type Degat = fn(&mut Vec<u8>);
+    let vider: Degat = Vec::clear;
+    // La liste, elle, ne montre rien.
+    let abimer: Degat = |o| o.iter_mut().for_each(|b| *b ^= 1);
+    for (dossier, degat) in [("index/", vider), ("index/", abimer)] {
+        let (essai, faux) = (Essai::new(), Faux::lancer());
+        let (v, cache) = depot_avec_cache(&essai, &faux);
+        changer(&faux, dossier, degat);
+        let r = essayer_copie(&faux, &cache, &v);
+        assert!(matches!(r, Err(CoffreError::IndexAbime(_))), "{r:?}");
+    }
+    // Un seul index : trouvé en autant de copies qu'il y a d'index, au plus.
+    let (essai, faux) = (Essai::new(), Faux::lancer());
+    let (v, cache) = depot_avec_cache(&essai, &faux);
+    let index = faux.support().lister("index").unwrap();
+    changer(&faux, &format!("index/{}", index[0].0), abimer);
+    let vu = (0..=index.len()).any(|_| essayer_copie(&faux, &cache, &v).is_err());
+    assert!(vu, "jamais vu");
+}
+
+/// Vérifier, trier et ranger relisent le vrai dépôt, même ouvert à travers le cache.
+#[test]
+fn verification_and_cleanup_ignore_the_cache() {
+    let (essai, faux) = (Essai::new(), Faux::lancer());
+    let (_, cache) = depot_avec_cache(&essai, &faux);
+    let ouvrir = || {
+        let s = faux.support().avec_cache(&cache).unwrap();
+        Depot::ouvrir(Arc::new(s), MOT_DE_PASSE).unwrap()
+    };
+    let id = ouvrir().instantanes().unwrap().instantanes[0].id;
+    let regle = || Regle::new("dsm01");
+    // Une copie faite dans la même seconde qu'une autre prend de l'avance sur l'horloge.
+    let bientot = || SystemTime::now() + Duration::from_secs(60);
+    for dossier in ["index/", "snapshots/", "data/"] {
+        let mut depot = ouvrir();
+        let tri = depot.a_garder(regle(), bientot()).unwrap();
+        // Tout est dans le cache, et le dépôt déjà ouvert.
+        let mut depot2 = ouvrir();
+        let avant = faux.etat().objets.clone();
+        changer(&faux, dossier, |o| o.iter_mut().for_each(|b| *b ^= 1));
+        for _ in 0..2 {
+            let r = depot2.verifier(&id.to_string(), &mut |_, _| ControlFlow::Continue(()));
+            assert!(r.is_err(), "{dossier} vérifié");
+            let ici = essai.0.join("rendu");
+            fs::create_dir_all(&ici).unwrap();
+            let vers = fs::File::open(&ici).unwrap().into();
+            let r = depot2.rendre(&id.to_string(), "data", vers, &|u| u, &mut |_, _| {
+                ControlFlow::Continue(())
+            });
+            assert!(r.is_err() || !r.unwrap().manquants.is_empty(), "{dossier}");
+        }
+        if dossier == "snapshots/" {
+            ouvrir().a_garder(regle(), bientot()).unwrap_err();
+        }
+        let bornes = Bornes {
+            temps: Duration::from_secs(60),
+            recrits: u64::MAX,
+        };
+        for d in [&mut depot, &mut depot2] {
+            let mut jours = Calendrier::default();
+            let r = d.menage(&tri, bornes, (&mut jours, &mut |_| {}), &mut || {
+                ControlFlow::Continue(())
+            });
+            assert!(r.is_err(), "{dossier} rangé : {r:?}");
+        }
+        faux.etat().objets = avant;
+    }
+}
+
+/// Un paquet d'arbres abîmé sans changer de taille est vu, et récrit.
+#[test]
+fn damaged_trees_are_repaired_despite_the_cache() {
+    let (essai, faux) = (Essai::new(), Faux::lancer());
+    let (v, cache) = depot_avec_cache(&essai, &faux);
+    essayer_copie(&faux, &cache, &v).unwrap();
+    changer(&faux, "data/", |o| {
+        // Les paquets d'arbres sont les petits que le cache garde.
+        let garde = |d: fs::DirEntry| fs::read_dir(d.path()).unwrap().map(|f| f.unwrap());
+        let mut gardes = fs::read_dir(cache.join("data")).unwrap();
+        if gardes.any(|d| garde(d.unwrap()).any(|f| fs::read(f.path()).unwrap() == *o)) {
+            o.iter_mut().for_each(|b| *b ^= 1);
+        }
+    });
+    let sain = || {
+        let depot = Depot::ouvrir(Arc::new(faux.support()), MOT_DE_PASSE).unwrap();
+        let mut copies = depot.instantanes().unwrap().instantanes;
+        copies.sort_by_key(|c| c.date);
+        let id = copies.last().unwrap().id.to_string();
+        depot.verifier(&id, &mut |_, _| ControlFlow::Continue(()))
+    };
+    sain().unwrap_err();
+    let paquets = faux.support().lister("data").unwrap().len();
+    let repare = (0..paquets).any(|_| {
+        essayer_copie(&faux, &cache, &v).unwrap();
+        sain().is_ok()
+    });
+    assert!(repare, "jamais récrit");
+}
+
+/// Prise pour entière, une liste coupée ferait jeter les paquets d'une copie.
+#[test]
+fn incomplete_listing_is_refused() {
+    let faux = Faux::lancer();
+    let s = faux.support();
+    for n in ["a", "b"] {
+        s.ecrire(&format!("snapshots/{n}"), b"x").unwrap();
+        s.ecrire(&format!("machine-{n}/config"), b"x").unwrap();
+    }
+    let attendu = s.lister("snapshots").unwrap();
+    let bonnes: [fn(&str) -> String; 4] = [
+        |t| t.replace("<Contents>", "<Contents xmlns=\"x\">"),
+        |t| {
+            t.replace("</", "</s3:")
+                .replace('<', "<s3:")
+                .replace("<s3:/s3:", "</s3:")
+        },
+        |t| t.replace("><", ">\n  <"),
+        // Tous ne le donnent pas.
+        |t| t.replace("<KeyCount>2</KeyCount>", ""),
+    ];
+    for (n, f) in bonnes.into_iter().enumerate() {
+        faux.etat().retouche = Some(("", f));
+        assert_eq!(s.lister("snapshots").unwrap(), attendu, "{n}");
+        assert_eq!(s.dossiers("machine-").unwrap().len(), 2, "{n}");
+    }
+    let mauvaises: [fn(&str) -> String; 8] = [
+        |t| t.replace("</ListBucketResult>", ""),
+        |t| t[..t.len() * 3 / 4].to_owned(),
+        |t| t.replace("<IsTruncated>false</IsTruncated>", ""),
+        |t| t.replace("<IsTruncated>false<", "<IsTruncated>peut-être<"),
+        |t| t.replace("<KeyCount>2<", "<KeyCount>3<"),
+        |t| t.replace("<KeyCount>2<", "<KeyCount>x<"),
+        |t| {
+            t.replace("Contents>", "Objet>")
+                .replace("CommonPrefixes>", "Objet>")
+        },
+        |t| {
+            t.replace("<Key>ruche", "<Key>autre")
+                .replace("s><Prefix>ruche", "s><Prefix>autre")
+        },
+    ];
+    for (n, f) in mauvaises.into_iter().enumerate() {
+        faux.etat().retouche = Some(("", f));
+        let e = s.lister("snapshots").expect_err(&n.to_string());
+        assert_eq!(e.kind(), ErrorKind::Other, "{n} : {e}");
+        s.dossiers("machine-").expect_err(&n.to_string());
+    }
+}
+
+#[test]
+fn endless_listing_is_given_up() {
+    let faux = Faux::lancer();
+    faux.etat().boucle = true;
+    let e = faux.support().lister("data").unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Other, "{e}");
+    assert!(faux.recues().len() < 10);
+}
+
+/// Un 404 qui ne vient pas de S3 ne dit rien de l'objet.
+#[test]
+fn a_stray_404_is_not_an_absence() {
+    let faux = Faux::lancer();
+    let s = faux.support();
+    s.ecrire("snapshots/a", b"x").unwrap();
+    for taille in [0, 10, 100_000] {
+        faux.panne("GET", "snapshots/a", Panne::Egare(taille), 2);
+        assert_eq!(s.lire_tout("snapshots/a", 9).unwrap(), b"x");
+        faux.panne("GET", "snapshots/a", Panne::Egare(taille), 100);
+        for e in [
+            s.lire_tout("snapshots/a", 9).unwrap_err(),
+            s.lire("snapshots/a", 0, 1).unwrap_err(),
+        ] {
+            assert_eq!(e.kind(), ErrorKind::Other, "{taille} : {e}");
+        }
+        faux.etat().pannes.clear();
+        faux.panne("GET", "", Panne::Egare(taille), 100);
+        assert_eq!(s.lister("snapshots").unwrap_err().kind(), ErrorKind::Other);
+        faux.etat().pannes.clear();
+    }
+    for e in [
+        s.lire_tout("snapshots/b", 9).unwrap_err(),
+        s.lire("snapshots/b", 0, 1).unwrap_err(),
+        s.date("snapshots/b").unwrap_err(),
+    ] {
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+    }
+}
+
+/// Un succès dit avant la fin de l'envoi ne prouve pas que tout est arrivé.
+#[test]
+fn success_before_the_end_of_the_upload_is_not_a_success() {
+    for tls in [true, false] {
+        let faux = Faux::avec(tls);
+        let s = faux.support();
+        let gros = hasard(64 << 20, 4);
+        faux.panne("PUT", "data/aa", Panne::TropTot, 1);
+        s.ecrire("data/aa/gros", &gros).unwrap();
+        assert!(s.lire_tout("data/aa/gros", gros.len()).unwrap() == gros);
+        faux.panne("PUT", "data/bb", Panne::TropTot, 100);
+        s.ecrire("data/bb/gros", &gros).unwrap_err();
+    }
+}
+
+#[test]
+fn short_range_is_not_a_short_object() {
+    let faux = Faux::lancer();
+    let s = faux.support();
+    let octets = hasard(1000, 5);
+    s.ecrire("data/x", &octets).unwrap();
+    faux.panne("GET", "data/x", Panne::PlageCourte, 1);
+    assert_eq!(s.lire("data/x", 100, 400).unwrap(), octets[100..500]);
+    faux.panne("GET", "data/x", Panne::PlageCourte, 100);
+    let e = s.lire("data/x", 100, 400).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Other, "{e}");
+    faux.etat().pannes.clear();
+    let e = s.lire("data/x", 900, 200).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::UnexpectedEof, "{e}");
+}
+
+#[test]
+fn server_without_ranges_never_gives_wrong_bytes() {
+    let faux = Faux::lancer();
+    let s = faux.support();
+    faux.etat().plages = false;
+    s.ecrire("data/x", b"bonjour").unwrap();
+    assert_eq!(s.lire("data/x", 0, 7).unwrap(), b"bonjour");
+    assert_eq!(s.lire_tout("data/x", 7).unwrap(), b"bonjour");
+    for (debut, taille) in [(0, 3), (2, 3), (2, 5), (3, 7)] {
+        let e = s.lire("data/x", debut, taille).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Other, "{debut} {taille} : {e}");
+    }
+    let e = s.lire("data/x", 0, 9).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::UnexpectedEof, "{e}");
+}
+
+/// Un octet de temps en temps n'est pas un lien lent.
+#[test]
+fn trickling_server_is_given_up() {
+    let faux = Faux::lancer();
+    faux.support().ecrire("config", &[7; 2000]).unwrap();
+    let mut acces = faux.acces();
+    acces.delais.silence = Duration::from_millis(300);
+    let s = S3::ouvrir(faux.seau(), acces, Avance::default()).unwrap();
+    // Un octet toutes les 50 ms : 100 s en tout.
+    faux.etat().debit = Some(20);
+    let debut = Instant::now();
+    let e = s.lire_tout("config", 2000).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::TimedOut, "{e}");
+    assert!(debut.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn bucket_name_cannot_change_the_request() {
+    let faux = Faux::lancer();
+    let ouvrir = |nom: &str| {
+        let mut seau = faux.seau();
+        seau.nom = nom.into();
+        S3::ouvrir(seau, faux.acces(), Avance::default())
+    };
+    for nom in [
+        "a?b", "a#b", "a%2Fb", "a/b", "..", ".", "", "a b", "é", "a&b", "a:b",
+    ] {
+        let e = ouvrir(nom).expect_err(nom);
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{nom}");
+    }
+    for nom in ["seau", "Mon_Seau.exemple-1"] {
+        let s = ouvrir(nom).unwrap();
+        // Une clé a pu être collée dans l'adresse : ni l'un ni l'autre ne la montre.
+        for dit in [format!("{s:?}"), format!("{:?}", faux.seau())] {
+            assert!(!dit.contains("localhost"), "{dit}");
+        }
+    }
+}
+
 /// Un vrai serveur, à la main. `S3_ADRESSE`, `S3_SEAU`, `S3_CLE`, `S3_SECRET`, et
 /// `S3_AUTORITE` (certificat en DER) si l'adresse est en https.
 #[test]
@@ -583,5 +898,13 @@ fn real_server() {
     println!("dépôt : {depot}");
     let mut depot = Depot::creer(Arc::new(ouvrir(&depot)), MOT_DE_PASSE).unwrap();
     copier(&mut depot, &v, &choix(&[], &[])).unwrap();
-    copier(&mut depot, &v, &choix(&[], &[])).unwrap();
+    let id = copier(&mut depot, &v, &choix(&[], &[])).unwrap().id;
+    let suivi = &mut |_, _| ControlFlow::Continue(());
+    depot.verifier(&id.to_string(), suivi).unwrap();
+    let ici = essai.0.join("rendu");
+    fs::create_dir(&ici).unwrap();
+    let vers = fs::File::open(&ici).unwrap().into();
+    let r = depot.rendre(&id.to_string(), "data", vers, &|u| u, suivi);
+    assert_eq!(r.unwrap().manquants, []);
+    assert!(fs::read(ici.join("gros")).unwrap() == volume::hasard(40 << 20, 3));
 }

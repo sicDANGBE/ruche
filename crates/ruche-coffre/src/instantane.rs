@@ -261,7 +261,7 @@ impl Depot {
     /// part.
     pub fn instantanes(&self) -> Result<Copies, CoffreError> {
         let mut instantanes = Vec::new();
-        let mut abimes = self.chaque_instantane(|i, _| instantanes.push(i))?;
+        let (mut abimes, _) = self.chaque_instantane(|i, _| instantanes.push(i))?;
         instantanes.sort_by_key(|i| (i.date, i.id));
         abimes.sort_unstable();
         let dates = abimes
@@ -276,10 +276,11 @@ impl Depot {
     }
 
     /// Tous les instantanés, en bref. Un seul illisible est une erreur : on ne
-    /// saurait pas ce dont il a besoin.
-    pub(crate) fn vues(&self) -> Result<Vec<Vue>, CoffreError> {
+    /// saurait pas ce dont il a besoin. De même s'il est listé puis introuvable, quand
+    /// `seuls` dit que personne d'autre ne peut l'avoir effacé.
+    pub(crate) fn vues(&self, seuls: bool) -> Result<Vec<Vue>, CoffreError> {
         let mut vues = Vec::new();
-        let abimes = self.chaque_instantane(|i, p| {
+        let (abimes, absents) = self.chaque_instantane(|i, p| {
             vues.push(Vue {
                 id: i.id,
                 arbre: p.arbre,
@@ -291,7 +292,8 @@ impl Depot {
                 complet: i.complet,
             });
         })?;
-        match abimes.first() {
+        let absents = absents.iter().filter(|_| seuls);
+        match abimes.iter().chain(absents).next() {
             Some(id) => Err(CoffreError::Altere(format!("{INSTANTANES}/{id}"))),
             None => Ok(vues),
         }
@@ -305,7 +307,7 @@ impl Depot {
         service: &str,
     ) -> Result<(Option<Precedent>, Vec<Empreinte>), CoffreError> {
         let mut dernier: Option<Precedent> = None;
-        let abimes = self.chaque_instantane(|i, p| {
+        let (abimes, _) = self.chaque_instantane(|i, p| {
             if i.machine == machine
                 && i.service == service
                 && dernier.as_ref().is_none_or(|d| d.date <= p.date)
@@ -316,18 +318,27 @@ impl Depot {
         Ok((dernier, abimes))
     }
 
-    /// Passe chaque instantané à `faire`, et rend les noms des illisibles.
+    /// Passe chaque instantané à `faire`, et rend les noms des illisibles, puis de ceux
+    /// qui étaient listés et ne sont plus là.
     fn chaque_instantane(
         &self,
         mut faire: impl FnMut(Instantane, Precedent),
-    ) -> Result<Vec<Empreinte>, CoffreError> {
-        let mut abimes = Vec::new();
-        for (id, json) in self.instantanes_json()? {
-            match json.ok().and_then(|j| Instantane::lire(id, &j)) {
+    ) -> Result<(Vec<Empreinte>, Vec<Empreinte>), CoffreError> {
+        let (mut abimes, mut absents) = (Vec::new(), Vec::new());
+        for id in self.noms_instantanes()? {
+            let lu = match self.instantane_json(&id) {
+                Ok(None) => {
+                    absents.push(id);
+                    continue;
+                }
+                Ok(Some(j)) => Instantane::lire(id, &j),
+                Err(_) => None,
+            };
+            match lu {
                 Some((instantane, precedent)) => faire(instantane, precedent),
                 None => abimes.push(id),
             }
         }
-        Ok(abimes)
+        Ok((abimes, absents))
     }
 }

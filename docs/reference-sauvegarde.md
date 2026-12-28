@@ -211,10 +211,14 @@ pas les trois autres droits du point 3, ni la règle du point 4.
   la première copie.
 - Le processus qui copie n'a pas de réseau : Ruche lui ouvre des connexions vers cette adresse, et vers
   aucune autre.
-- **Coût** : une copie de service sans rien de neuf fait 20 requêtes au plus jusque vers 60 Go de copies,
-  puis une de plus par 16 Go. La mesure en fait une quinzaine par heure et par machine. Pour cela, Ruche garde ce
-  que chaque copie relit, chiffré, dans `/var/lib/ruche/cache-copies` : 1 Gio environ par stockage,
-  rien s'il reste moins de 2 Gio. Effacer ce dossier est sans danger.
+- **Coût** : une copie de service sans rien de neuf fait 20 requêtes au plus jusque vers 16 Go de copies,
+  puis une de plus par 16 Go ; et une de plus juste après une copie qui a apporté du neuf. La mesure en fait
+  une quinzaine par heure et par machine. Pour cela, Ruche garde ce que chaque copie relit, chiffré, dans
+  `/var/lib/ruche/cache-copies` : 1 Gio environ par stockage, rien s'il reste moins de 2 Gio. Effacer ce
+  dossier est sans danger.
+- **Ce cache ne cache pas une panne** : la taille de chaque fichier est comparée à chaque copie, et trois fichiers,
+  les plus anciennement relus, sont redemandés au stockage. Vérifier, restaurer et ranger ne s'en servent
+  jamais.
 - Avec `defaut = true`, il sert à toutes les machines : aucune autre ne peut alors avoir de disque par
   défaut (`R1707`).
 - Chaque machine n'écrit que dans son dossier, `machine-<numéro>-…`, mais **la clé ouvre tout le seau** : une

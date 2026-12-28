@@ -286,3 +286,36 @@ async fn new_server_gets_everything_back() {
     rendre(&Lanceur::Fil, ou, Some(&cle), 1, 1).await.unwrap();
     l.e.copier("site").await.unwrap();
 }
+
+/// Un vrai serveur en `http://`, à la main : `S3_ADRESSE`, `S3_CLE`, `S3_SECRET`, et un
+/// seau nommé `seau`. Un service entier, copié puis restauré.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "demande un vrai serveur S3"]
+async fn real_server() {
+    let lire = |n: &str| std::env::var(n).expect(n);
+    let l = Loin::new().await;
+    l.secret(&format!("{}:{}", lire("S3_CLE"), lire("S3_SECRET")))
+        .await;
+    let d = disque(&lire("S3_ADRESSE"), "reseau_local = true\n");
+    l.e.poser(&d).await;
+    l.garni("site", "bonjour").await;
+    l.e.copier("site").await.unwrap();
+    let page = l.e.hote.volumes.join("m_site/v/page");
+    std::fs::write(&page, "bonsoir").unwrap();
+    l.e.copier("site").await.unwrap();
+    std::fs::write(&page, "perdu").unwrap();
+    let r = ruche_api::Restauration {
+        service: cle_de("site"),
+        copie: None,
+        depuis: Some("loin".parse().unwrap()),
+        annuler: false,
+        avant: None,
+    };
+    let mut s = l.e.coffre.clone().restaurer(r);
+    let (dit, fin) = suite(&mut s).await;
+    assert_eq!(fin, None, "{dit}");
+    let (dit, fin) = accepter(&mut s).await;
+    assert_eq!(fin, 0, "{dit}");
+    assert_eq!(std::fs::read_to_string(page).unwrap(), "bonsoir");
+    assert_eq!(l.faux.etat().connexions, 0, "rien n'est allé au faux");
+}

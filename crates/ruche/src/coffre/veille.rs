@@ -127,6 +127,12 @@ impl Support for Surveille {
     fn nettoyer(&self) -> io::Result<()> {
         self.faire(|d| d.nettoyer())
     }
+    fn cache(&self) -> bool {
+        self.faire(|d| d.cache())
+    }
+    fn sans_cache(&self) {
+        self.faire(|d| d.sans_cache())
+    }
     fn garde(&self) -> bool {
         matches!(self.depot, Depot::Loin(_))
     }

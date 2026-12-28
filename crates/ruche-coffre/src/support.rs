@@ -60,6 +60,13 @@ pub trait Support: Send + Sync {
     fn garde(&self) -> bool {
         false
     }
+    /// Vrai si ce qui se lit peut encore venir d'un cache de cette machine : le vrai
+    /// fichier est peut-être abîmé.
+    fn cache(&self) -> bool {
+        false
+    }
+    /// Ne lit plus que le vrai dépôt, pour toujours.
+    fn sans_cache(&self) {}
     /// Efface les dossiers vides sous `dossier`, et lui-même s'il l'est. Rien à faire
     /// pour un support sans dossiers.
     fn effacer_vides(&self, _dossier: &str) -> io::Result<()> {

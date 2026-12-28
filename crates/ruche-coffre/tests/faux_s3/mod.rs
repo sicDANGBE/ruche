@@ -53,6 +53,12 @@ pub enum Panne {
     Muet,
     /// Répond 200, avec une erreur dans le corps.
     ErreurDansLeCorps,
+    /// 404 d'un intermédiaire, qui ne connaît pas S3 : autant d'octets sans rapport.
+    Egare(usize),
+    /// Rend la moitié de la plage, et le dit.
+    PlageCourte,
+    /// Répond 200 dès les premiers octets reçus, et n'en garde rien.
+    TropTot,
 }
 
 /// Ce que le serveur fait de `If-None-Match: *`.
@@ -62,6 +68,8 @@ pub enum Condition {
     Ignoree,
     Refusee,
 }
+
+pub type Retouche = fn(&str) -> String;
 
 /// Une requête reçue.
 #[derive(Clone, Debug)]
@@ -98,6 +106,10 @@ pub struct Etat {
     pub page: usize,
     /// Cle en trop dans chaque liste.
     pub intrus: Vec<String>,
+    /// Change le texte des listes dont le préfixe contient ceci.
+    pub retouche: Option<(&'static str, Retouche)>,
+    /// Listes sans fin : deux jetons à tour de rôle.
+    pub boucle: bool,
     /// Un autre écrit cette clé juste avant la prochaine écriture conditionnelle.
     pub devance: bool,
     /// Ce que la signature a de faux. Doit rester vide.
@@ -176,6 +188,8 @@ impl Faux {
             debit: None,
             page: PAGE,
             intrus: Vec::new(),
+            retouche: None,
+            boucle: false,
             devance: false,
             fautes: Vec::new(),
         }));
@@ -442,6 +456,17 @@ async fn repondre(
     let (p, mut entrant) = r.into_parts();
     let debit = etat.lock().unwrap().debit;
     let mut corps = Vec::new();
+    if p.method == Method::PUT {
+        let mut e = etat.lock().unwrap();
+        let cle = lue(&p).cle;
+        let tot = |q: &&mut (_, &str, Panne, usize)| {
+            q.2 == Panne::TropTot && q.3 > 0 && cle.contains(q.1)
+        };
+        if let Some(panne) = e.pannes.iter_mut().find(tot) {
+            panne.3 -= 1;
+            return Ok(reponse(200, Vec::new()));
+        }
+    }
     while let Some(t) = entrant.frame().await {
         let t = t.map_err(io::Error::other)?.into_data().unwrap();
         if let Some(debit) = debit {
@@ -471,6 +496,7 @@ async fn repondre(
         Some(Panne::Statut(s)) => return Ok(erreur(s, code(s))),
         Some(Panne::Coupe) => return Err(io::ErrorKind::BrokenPipe.into()),
         Some(Panne::Muet) => std::future::pending().await,
+        Some(Panne::Egare(n)) => return Ok(reponse(404, vec![b' '; n])),
         Some(Panne::ErreurDansLeCorps) => return Ok(erreur(200, "InternalError")),
         _ => {}
     }
@@ -483,6 +509,17 @@ async fn repondre(
             let c = r.body_mut();
             c.reste.truncate(c.reste.len() / 2);
             c.coupe = true;
+        }
+        Some(Panne::PlageCourte) => {
+            let plage = r.headers()["content-range"].to_str().unwrap().to_owned();
+            let c = r.body_mut();
+            c.reste.truncate(c.reste.len() / 2);
+            c.annonce = c.reste.len() as u64;
+            let (debut, reste) = plage[6..].split_once('-').unwrap();
+            let fin = debut.parse::<u64>().unwrap() + c.annonce - 1;
+            let total = reste.split_once('/').unwrap().1;
+            let plage = format!("bytes {debut}-{fin}/{total}").parse().unwrap();
+            r.headers_mut().insert("content-range", plage);
         }
         _ => {}
     }
@@ -529,6 +566,14 @@ fn servir(p: &hyper::http::request::Parts, corps: Vec<u8>, e: &mut Etat) -> Resp
                 200,
                 format!("<VersioningConfiguration>{statut}</VersioningConfiguration>").into(),
             )
+        }
+        (&Method::GET, "") if e.boucle => {
+            let n = e.recues.len() % 2;
+            let page = format!(
+                "<ListBucketResult><IsTruncated>true</IsTruncated>\
+                 <NextContinuationToken>{n}</NextContinuationToken></ListBucketResult>"
+            );
+            reponse(200, page.into())
         }
         (&Method::GET, "") => lister(&r, e),
         (&Method::PUT, _) if p.headers.contains_key("x-amz-copy-source") => {
@@ -652,8 +697,10 @@ fn lister(r: &Recue, e: &Etat) -> Response<Corps> {
     cles.truncate(e.page);
     let xml = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;");
     let mut corps = format!(
-        "<ListBucketResult><Prefix>{}</Prefix><IsTruncated>{suite}</IsTruncated>",
-        encoder(prefixe)
+        "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Prefix>{}</Prefix><KeyCount>{}</KeyCount><IsTruncated>{suite}</IsTruncated>",
+        encoder(prefixe),
+        cles.len()
     );
     if suite {
         let jeton = xml(&format!("jeton/+={}", cles.last().unwrap().0));
@@ -661,7 +708,7 @@ fn lister(r: &Recue, e: &Etat) -> Response<Corps> {
     }
     for (cle, taille) in cles {
         let cle = xml(&cle);
-        if cle.ends_with('/') {
+        if cle.ends_with('/') && r.recherche.contains_key("delimiter") {
             corps += &format!("<CommonPrefixes><Prefix>{cle}</Prefix></CommonPrefixes>");
             continue;
         }
@@ -669,5 +716,9 @@ fn lister(r: &Recue, e: &Etat) -> Response<Corps> {
             "<Contents><Key>{cle}</Key><ETag>&quot;x&quot;</ETag><Size>{taille}</Size></Contents>"
         );
     }
-    reponse(200, (corps + "</ListBucketResult>").into())
+    corps += "</ListBucketResult>";
+    if let Some((_, f)) = e.retouche.filter(|(p, _)| prefixe.contains(p)) {
+        corps = f(&corps);
+    }
+    reponse(200, corps.into())
 }
