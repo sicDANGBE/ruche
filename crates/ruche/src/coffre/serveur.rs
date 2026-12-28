@@ -63,7 +63,7 @@ const CLE: &str = "coffre/serveur";
 /// Donnée de l'état posé : le numéro de la restauration qui l'a posé.
 const MARQUE: &str = "coffre/restauration";
 /// Numéro de génération, dans l'état.
-const BLOB_GENERATION: &str = "coffre/generation";
+pub(super) const BLOB_GENERATION: &str = "coffre/generation";
 /// Qui a arrêté un service qui attend ses volumes.
 pub(super) const PAR: &str = "ruche restaurer --machine";
 /// L'ancien serveur a pu ouvrir ses volumes après la copie : les jetons d'isolement

@@ -233,9 +233,16 @@ impl ruche_api::Sauvegardes for FakeCopies {
         Box::pin(async { vec![serde_json::json!({ "service": "ruche/machine" })] })
     }
 
-    fn accepter<'a>(&'a self, d: &'a Name) -> BoxFuture<'a, Result<bool, String>> {
+    fn accepter<'a>(&'a self, d: &'a Name) -> BoxFuture<'a, Result<bool, Value>> {
         self.noter(format!("accepter {d}"));
-        Box::pin(async move { Ok(d.as_str() == "coffre") })
+        Box::pin(async move {
+            match d.as_str() {
+                "casse" => Err(serde_json::json!({
+                    "code": "R1799", "erreur": "raison", "aide": "quoi faire",
+                })),
+                d => Ok(d == "coffre"),
+            }
+        })
     }
 
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
@@ -252,6 +259,18 @@ impl ruche_api::Sauvegardes for FakeCopies {
     fn lister<'a>(&'a self, s: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
         self.noter(format!("lister {s}"));
         Box::pin(async { vec![serde_json::json!({ "disque": "coffre" })] })
+    }
+
+    fn alertes(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        Default::default()
+    }
+
+    fn remplacee(&self) -> bool {
+        false
+    }
+
+    fn serveur(&self) -> Value {
+        Value::Null
     }
 
     /// Finit bien, sans rien demander.

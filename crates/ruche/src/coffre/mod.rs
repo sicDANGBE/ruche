@@ -97,7 +97,7 @@ impl Echec {
                 "rien de ce que le service avait n'est perdu ; essayez une autre copie (`--copie`) ou un autre disque (`--depuis`)"
             }
             "R1729" => {
-                "l'ancien volume n'a pas été touché ; `[load]` doit recharger ce que `export` écrit : voir docs/guide-sauvegarde.md"
+                "l'ancien volume n'a pas été touché ; `[load]` doit recharger ce que `export` écrit : voir « Recharger une base » dans docs/reference-sauvegarde.md"
             }
             "R1730" => "rien n'a changé ; relancez quand vous voulez",
             "R1731" => "voyez `ruche sauvegarde`",
@@ -108,7 +108,7 @@ impl Echec {
                 "si une autre machine de ce cluster marche encore : reliez celle-ci avec `ruche join`, puis relancez, et seuls les volumes reviendront ; si toutes sont perdues : ajoutez `--cluster-perdu`"
             }
             "R1734" => {
-                "ce qui est déjà fait ne sera pas refait ; corrigez la cause, puis relancez la même commande"
+                "pour finir : corrigez la cause, puis relancez la même commande, sans `--abandonner` ; ce qui est déjà fait ne sera pas refait. `--abandonner` n'est possible que tant qu'aucun service n'est revenu"
             }
             "R1735" => {
                 "rien n'est effacé ; `ruche restaurer <service> --annuler` réessaie, un redémarrage de Ruche aussi"

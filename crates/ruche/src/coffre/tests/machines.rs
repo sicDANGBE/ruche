@@ -220,3 +220,37 @@ async fn local_image_missing_here_names_its_machine() {
 fn nom_de(k: &ObjectKey) -> String {
     format!("{}/{}", k.namespace, k.name)
 }
+
+/// Ce que `ruche __coffre` dit en mourant peut nommer un fichier : montré à qui a
+/// lancé la copie, jamais gardé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_words_of_the_copy_process_are_never_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Essais::new().await;
+    e.fichiers("site", "").await;
+    let programme = e.env.dir.path().join("mourant");
+    let script = "#!/bin/sh\ntimeout 0.5 cat >/dev/null\necho dossier-intime >&2\nexit 3\n";
+    std::fs::write(&programme, script).unwrap();
+    std::fs::set_permissions(&programme, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let coffre = Coffre::new(
+        e.env.state.clone(),
+        e.env.ring.clone(),
+        ici(&e.env, &e.local, &e.audit),
+        Box::new(e.hote.clone()),
+        Lanceur::Processus {
+            programme,
+            cgroup: None,
+        },
+        delais(),
+    );
+    let r = coffre.copier(&cle_de("site")).await.unwrap().remove(0);
+    let r = r.resultat.unwrap_err();
+    assert_eq!(r.code, "R1723");
+    assert!(r.complet().contains("dossier-intime"), "{r:?}");
+    let garde = format!("{:?}", coffre.suivis().lire());
+    assert!(garde.contains("R1723"), "{garde}");
+    assert!(
+        !garde.contains("intime") && !r.to_string().contains("intime"),
+        "{garde}"
+    );
+}

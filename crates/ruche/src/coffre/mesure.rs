@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::{BoxFuture, join_all};
 use ruche_api::Disques;
-use ruche_config::{Kind, Lieu, Object, UsageDisque};
+use ruche_config::{Kind, Lieu, Object};
 use ruche_core::Name;
 use ruche_state::StateNode;
 use rustix::fs::{Mode, OFlags};
@@ -426,11 +426,12 @@ fn lire_cle(depot: BorrowedFd<'_>) -> Option<String> {
 pub fn mesure_main(args: &[String]) -> ExitCode {
     // Il ne survit pas au démon.
     let _ = rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
-    let r = match args {
+    // Un disque branché ici a pu être préparé pour tromper qui le lit.
+    let r = ruche_runtime::coffre::filtrer().and_then(|()| match args {
         [dossier] => mesurer(Path::new(dossier), None),
         [dossier, depot] => mesurer(Path::new(dossier), Some(depot)),
         _ => Err("usage : ruche __mesure <dossier> [<dépôt>]".into()),
-    };
+    });
     println!("{}", json!(r));
     match r {
         Ok(_) => ExitCode::SUCCESS,
@@ -692,7 +693,7 @@ impl Mesureur {
             lignes.push(Ligne {
                 nom: d.name.to_string(),
                 machine: porteuse.to_string(),
-                travail: d.usage == UsageDisque::Travail,
+                travail: false,
                 ici,
                 cible: depot.map(|depot| Cible {
                     dossier: dossier.into(),

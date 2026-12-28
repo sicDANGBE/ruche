@@ -34,6 +34,7 @@ use super::machine::{Ici, MACHINE, Moi};
 use super::processus::{
     Copier, Disque, Mission, Nouvelle, Ordre, Ouvrir, Usage, decoder, longueur, trame,
 };
+use super::serveur::BLOB_GENERATION;
 use crate::keyring::Keyring;
 
 /// Temps laissé au processus pour sortir après sa réponse.
@@ -44,7 +45,6 @@ const DERNIERS_MOTS: u64 = 8 << 10;
 const REGARD: Duration = Duration::from_secs(1);
 const BASE_EN_MARCHE: &str = "base de données copiée pendant qu'elle écrivait : ces fichiers ne se relisent pas toujours ; donnez `export` dans `[sauvegarde]`, ou `arret = true`";
 /// Numéro de génération des copies ; absent : 0.
-const GENERATION: &str = "coffre/generation";
 /// Images qui sont des bases de données : leurs fichiers, copiés pendant
 /// qu'elles écrivent, ne se relisent pas toujours.
 const BASES: [&str; 6] = [
@@ -871,8 +871,12 @@ impl Sauvegardes for Coffre {
         Box::pin(Coffre::tout(self, services))
     }
 
-    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, String>> {
-        Box::pin(async move { Coffre::accepter(self, disque).await.map_err(|e| e.texte) })
+    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, Value>> {
+        Box::pin(async move {
+            Coffre::accepter(self, disque)
+                .await
+                .map_err(|e| refusee(&e))
+        })
     }
 
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
@@ -1081,7 +1085,7 @@ fn existe(state: &Store, service: &str) -> bool {
 
 /// Le numéro de génération de cet état.
 pub(super) fn generation(state: &Store) -> u64 {
-    let g = state.blob(GENERATION).unwrap_or_default();
+    let g = state.blob(BLOB_GENERATION).unwrap_or_default();
     let g = std::str::from_utf8(g).ok().and_then(|t| t.parse().ok());
     g.unwrap_or(0)
 }
@@ -1425,7 +1429,8 @@ impl Enfant {
         let fin = fin.map_or("ne s'arrête pas".into(), |s| {
             s.map_or_else(|e| e.to_string(), |s| s.to_string())
         });
-        interne(format!("arrêté sans réponse ({fin}) {}", dit.trim()))
+        // Il a pu y nommer un fichier : jamais gardé.
+        interne(format!("arrêté sans réponse ({fin})")).avec(dit.trim())
     }
 
     /// Attend sa sortie : une fois la copie écrite, ou en le renvoyant s'il relit.

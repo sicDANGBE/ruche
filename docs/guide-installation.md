@@ -89,6 +89,9 @@ ancienne.
   `sudo ruche unlock`. Sans l'arrêt, revenir à la 0.3.0 fait planter systemd, et il faut éteindre la
   machine. Remplacer le seul
   binaire ne suffit pas, Ruche refuserait de démarrer.
+- **Pas de retour à la 0.4.0** ni avant dès que vous avez déclaré un `disque`, ou un service avec
+  `[sauvegarde]`, `type` ou `ephemere` : elle ne sait pas lire cet état, même si vous les retirez
+  ensuite. Les autres cas sont dans le [journal des versions](../CHANGELOG.md).
 - Une installation faite par le playbook Ansible ou à la main se met à jour de la même façon.
 - Le téléchargement ne passe pas par un proxy HTTP.
 

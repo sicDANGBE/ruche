@@ -47,6 +47,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   PostgreSQL, PeerTube, Redis, restaurer un service, déménager avec un disque USB, tout perdu sauf le
   disque. Les détails et les messages sont dans [un second fichier](docs/reference-sauvegarde.md).
   À chaque changement de Ruche, une machine est détruite puis remontée depuis son disque.
+- Dans un cluster, chaque machine copie ses services vers ses propres disques, et nomme ceux des
+  autres. Ce qu'un témoin porte n'est pas sauvegardé, et `ruche status` le dit. `ruche apply` prévient
+  (`W0248`) si `vers` nomme un disque d'une autre machine.
+  [Référence](docs/reference-sauvegarde.md#dans-un-cluster).
 - `ruche sauvegarde` montre où en sont les copies de chaque service, et `ruche sauvegarde lister`
   celles d'un service. `ruche apply` (`W0245`) et `ruche status` préviennent quand un service a des
   données et aucune sauvegarde.
@@ -116,6 +120,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   elle est installée, et `ruche uninstall` la retire. Avant, seul bash était traité.
 - Un `envol` vers un site que Ruche sert lui-même y va directement, sans passer par Internet.
 - Un témoin oublie la clé maître dès que son rôle change.
+- Les conteneurs ne peuvent plus faire d'appels système « x32 », une seconde numérotation que le
+  noyau garde sur PC et que le filtre ne connaissait pas. Presque aucun programme ne s'en sert.
 
 ### Corrigé
 
@@ -129,7 +135,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
   déclaration, le premier `disque`, ou le premier service avec `[sauvegarde]`, `type` ou `ephemere`,
-  l'état ne se relit plus avec une version plus ancienne. Dans un cluster, Ruche les refuse (`R1523`)
+  l'état ne se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**,
+  même après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`)
   tant qu'une machine n'est pas en 0.5.0.
 
 ### Limites

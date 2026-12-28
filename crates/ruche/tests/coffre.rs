@@ -742,3 +742,29 @@ fn restoring_process_sees_only_the_new_volume() {
     let _ = client.wait();
     assert_eq!(std::fs::metadata(&gros).unwrap().len(), 60 << 20);
 }
+
+/// La mesure lit un disque qu'on peut avoir branché ici exprès : elle n'a droit qu'à
+/// ce que `__coffre` peut demander au noyau.
+#[test]
+fn disk_measure_runs_under_the_same_filter() {
+    let d = tempfile::tempdir().unwrap();
+    // Un tube plein : elle reste là au moment de répondre.
+    let (_lire, ecrire) = rustix::pipe::pipe().unwrap();
+    rustix::io::ioctl_fionbio(&ecrire, true).unwrap();
+    while rustix::io::write(&ecrire, &[0; 4096]).is_ok() {}
+    while rustix::io::write(&ecrire, &[0]).is_ok() {}
+    rustix::io::ioctl_fionbio(&ecrire, false).unwrap();
+    let mut c = ruche(&["__mesure"]);
+    let mut c = c.arg(d.path()).stdout(ecrire).spawn().unwrap();
+    let statut = format!("/proc/{}/status", c.id());
+    let debut = Instant::now();
+    let mut enferme = false;
+    while !enferme && debut.elapsed() < Duration::from_secs(10) {
+        let s = std::fs::read_to_string(&statut).unwrap();
+        enferme = s.contains("Seccomp:\t2") && s.contains("NoNewPrivs:\t1");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    c.kill().unwrap();
+    c.wait().unwrap();
+    assert!(enferme);
+}

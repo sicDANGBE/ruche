@@ -181,6 +181,7 @@ pub fn enfermer(vue: Vue) -> Result<(), String> {
         )?;
         arbres.push((Path::new(VOLUMES).join(nom), cloner(&fd)?));
     }
+    // Avant de rien changer.
     let filtres = build_filter(Profile::Coffre)?;
 
     ctx(
@@ -203,10 +204,20 @@ pub fn enfermer(vue: Vue) -> Result<(), String> {
     drop(arbres);
     reduire(proprio.st_uid, proprio.st_gid, droits(vue.rendre))?;
     lier_au_parent()?;
+    poser(&filtres)
+}
+
+/// Interdit à ce processus, qui doit n'avoir qu'un fil, les appels système que
+/// `ruche __coffre` n'a pas : ni programme, ni réseau, ni montage.
+pub fn filtrer() -> Result<(), String> {
+    poser(&build_filter(Profile::Coffre)?)
+}
+
+fn poser(filtres: &[seccompiler::BpfProgram]) -> Result<(), String> {
     ctx(rustix::thread::set_no_new_privs(true), || {
         "no_new_privs".into()
     })?;
-    for f in &filtres {
+    for f in filtres {
         ctx(seccompiler::apply_filter(f), || "seccomp".into())?;
     }
     Ok(())

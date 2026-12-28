@@ -190,8 +190,23 @@ async fn copies_need_an_admin_and_a_written_trace() {
             .0,
         404
     );
+    // Un échec garde son code et son aide.
+    let casse = "/v1/disques/casse/accepter";
+    let (s, b) = demander_a(&env.socket, casse, "").await;
+    assert!(
+        s == 500 && b.contains("R1799") && b.contains("quoi faire"),
+        "{b}"
+    );
     assert_eq!(demander_a(&env.socket, RENOUVELER, "").await.0, 200);
-    assert_eq!(fait(), ["accepter coffre", "accepter autre", "renouveler"]);
+    assert_eq!(
+        fait(),
+        [
+            "accepter coffre",
+            "accepter autre",
+            "accepter casse",
+            "renouveler"
+        ]
+    );
     let audit = std::fs::read_to_string(&env.audit).unwrap();
     assert!(audit.contains(r#""etat":true"#), "{audit}");
     for action in [

@@ -58,9 +58,24 @@ changé entre-temps.
 - **Couche `perdue`** : `ruche harden` l'avait faite ici, et aucun registre ne l'a. Relancez aussi le
   même `ruche harden`.
 - Une image abîmée sur cette machine est écartée et nommée ; le reste de la copie est bon.
-- Dans un cluster, lancez la copie sur la machine qui porte les services : les autres n'ont pas
-  les images `local/…`. Elles le disent (`↳`), et leur copie reste bonne. « État peut-être
+- Dans un cluster, une image `local/…` n'est que sur la machine de son service : les autres la
+  nomment (`↳`), et leur copie reste bonne. Copiez donc l'état depuis chacune. « État peut-être
   ancien » (`⚠`) : cette machine ne joint plus les autres, elle copie ce qu'elle sait.
+
+### Dans un cluster
+
+Chaque machine copie **ses** services, ceux qui y ont leurs volumes, vers **ses** disques :
+
+- déclarez un disque par machine, avec `defaut = true` sur chacun. Celui d'une autre machine ne
+  compte pas ; le nommer dans `vers` est signalé (`W0248`), et ses copies échouent (`R1720`) ;
+- lancez `sudo ruche sauvegarde lancer` sur chaque machine. Les services des autres sont nommés
+  (`↳`), sans que ce soit un échec ;
+- `ruche restaurer`, `ruche sauvegarde lister` et `ruche sauvegarde lancer <service>` se lancent sur
+  la machine du service ; ailleurs, Ruche dit laquelle (`R1529`) ;
+- **ce qu'un témoin porte n'est pas sauvegardé** : il n'a pas de clé de copie. `ruche apply`
+  (`W0245`) et `ruche status` le disent. Gardez les services à données sur une machine de confiance ;
+- un service supprimé puis déclaré sur une autre machine y repart avec des volumes vides. Les anciens
+  volumes et les copies restent sur l'ancienne machine, et plus rien ne les y copie.
 
 ### Bases de données
 
@@ -113,7 +128,8 @@ Un disque débranché laisse un dossier vide : y copier remplirait le disque du 
 faisant croire que tout va bien. Ruche refuse donc :
 
 - un dossier où il ne retrouve pas ses copies (`R1703`) ;
-- pour la première copie, un dossier du même disque que le système ou les données (`R1721`).
+- pour la première copie, un dossier du même système de fichiers que le système ou les données
+  (`R1721`). Une autre partition du même disque passe : vérifiez que c'est bien un autre disque.
 
 Vérifiez avec `findmnt <dossier>`. Si le disque est neuf, ou si ce dossier est vraiment celui que
 vous voulez :
@@ -131,13 +147,13 @@ Sur le disque, chaque machine a son dossier, `machine-<numéro>-<numéro de clé
 $ sudo ruche sauvegarde
 SERVICE            COPIE LOCALE                   COPIE AILLEURS
 ruche/machine      2026-12-28 à 03:00 (coffre)    -
-maison/site/base   2026-12-28 à 03:01 (coffre)    2026-12-28 à 03:09 (pc)
+maison/site/base   2026-12-28 à 03:01 (coffre)    -
 maison/site/web    -                              -
   ⚠ aucune sauvegarde : ses données ne sont copiées nulle part
 ```
 
-- « Locale » : sur un disque de cette machine. « Ailleurs » : sur celui d'une autre. Les disques
-  ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
+- « Locale » : sur un disque de cette machine. « Ailleurs » : sur celui d'une autre, ce qui n'est pas
+  encore possible. Les disques ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
 - `⚠ incomplète`, `⚠ échec` : la dernière copie n'est pas sûre ; la ligne dit de quand date la
   dernière bonne, et la suite dit pourquoi.
 - **`⚠ aucune sauvegarde`** : ce service a des données, et rien ne les copie. `ruche apply`
@@ -296,10 +312,13 @@ sudo ruche restaurer --machine --abandonner
   montez le disque sur celle-ci et lancez la même commande. L'état du cluster, plus récent que la copie,
   ne change pas ; seuls reviennent les volumes des services arrêtés faute de données. Ceux qui tournent
   ne sont pas touchés. Si un `ruche rekey` a eu lieu depuis la dernière copie sur ce disque, il ne
-  s'ouvre plus ainsi : relisez-le avec `restic` et les parts d'avant.
+  s'ouvre plus ainsi : relisez-le avec `restic` et les parts d'avant. Un service dont la machine est
+  sortie du cluster attend d'abord que vous lui en donniez une : `node`, puis `ruche apply`.
 - **Toutes les machines sont perdues** : ajoutez `--cluster-perdu`. Ce serveur repart seul avec l'état
   copié ; les autres sortent du cluster et devront y être inscrites de nouveau. Sans cette option, la
-  commande refuse (`R1733`).
+  commande refuse (`R1733`). Seuls les services de l'ancien serveur reviennent. Ceux des autres machines
+  ne sont ni arrêtés, ni remis : ils gardent leur `node`, ne tournent nulle part, et leurs données sont
+  dans les copies de leur machine.
 - Si l'ancien serveur, ou une machine dite perdue, répond encore sur le réseau, elle refuse (`R1712`).
   Une machine qui était seule n'a pas d'adresse connue : Ruche ne peut pas vérifier, et le dit.
 
@@ -345,7 +364,7 @@ mémoire, elle est alors bien trop belle.
 | À l'écran | Que faire |
 |---|---|
 | lent pour une base | plus de 10 ms par écriture, en médiane : une base y sera lente |
-| même machine que les données | si la machine brûle, ces copies aussi : ajoutez un disque ailleurs |
+| même machine que les données | si la machine brûle, ces copies aussi : ayez deux disques, et gardez-en un débranché, ailleurs. Copier vers une autre machine n'est pas encore possible |
 | ne répond plus depuis … | vérifiez le disque, son câble ou le réseau |
 | n'a pas répondu à une mesure … | il est revenu ; si cela se répète, mêmes vérifications |
 | le disque n'est pas monté, depuis … | montez-le, voir [Le bon disque](#le-bon-disque) |
@@ -462,6 +481,7 @@ de passe que ces copies contiennent.
 | Code | Ce qui se passe | Que faire |
 |---|---|---|
 | `R1401` | les parts ne vont pas | 2 parts différentes ; pour un disque débranché lors du dernier `ruche rekey`, celles d'avant |
+| `R1529` | ce service est sur une autre machine | lancer la même commande sur celle que nomme le message |
 | `R1503` | une machine qui a des sauvegardes veut rejoindre un cluster | voir [plus haut](#entrer-dans-un-cluster-en-sortir) |
 | `R1714` | aucun disque de sauvegarde déclaré | déclarer un objet [`disque`](reference-objets.md#disque) |
 | `R1715` | `ruche.cle` absent ou abîmé | vérifier le dossier, ou prendre un autre disque |
@@ -471,14 +491,23 @@ de passe que ces copies contiennent.
 | `R1719` | nom inconnu, ou machine sans clé de copie | voir `ruche node` ; machine sortie du cluster : son numéro |
 | `R1400` | Ruche est verrouillé | `ruche unlock`, puis relancer |
 | `R1703` | ce n'est pas le bon disque, ou il n'est pas monté | le monter ; s'il a été remplacé : [`ruche disque accepter`](#le-bon-disque) |
+| `R1701` | `type` et le contenu du service ne vont pas ensemble | suivre l'aide du message, ou retirer `type` |
+| `R1702` | `[sauvegarde]` ou `[load]` impossible | suivre l'aide du message ; `ruche explain service` |
+| `R1704` | choisir le disque d'un volume n'est pas encore possible | retirer `disque`, ou écrire `usage = "sauvegarde"` |
+| `R1705` | objet `disque` impossible | suivre l'aide du message ; `ruche explain disque` |
+| `R1706` | `vers` nomme un disque qui n'existe pas | déclarer le disque d'abord |
+| `R1707` | cette machine a déjà un disque par défaut | retirer `defaut = true` de l'un des deux |
+| `R1708` | ce disque reçoit encore des copies | le retirer d'abord de `vers` |
+| `R1709` | changer `[sauvegarde]` demande d'administrer la plateforme | remettre la section, ou demander à un administrateur |
+| `R1710` | deux disques d'une machine ont le même dossier, ou l'un dans l'autre | donner à chacun son dossier |
 | `R1711` | ce serveur a déjà un service | remonter l'ancien sur un Ruche neuf, voir [Remonter un serveur entier](#remonter-un-serveur-entier) |
 | `R1712` | l'ancien serveur, ou une machine de son cluster, répond encore | l'éteindre pour de bon, puis relancer |
 | `R1713` | ces copies ont été restaurées sur une autre machine | éteindre celle-ci : une autre l'a remplacée |
 | `R1720` | disque introuvable, ou qui ne répond pas ou plus | le brancher et le monter, puis relancer |
-| `R1721` | le dossier est sur le disque du système ou des données | y monter le disque, ou [accepter ce dossier](#le-bon-disque) |
+| `R1721` | le dossier est sur le même système de fichiers que le système ou les données | y monter le disque, ou [accepter ce dossier](#le-bon-disque) |
 | `R1722` | l'export a échoué, n'a rien écrit ou n'a pas fini, ou aucune instance n'est prête | essayer la commande dans le service ; `ruche logs <service>` |
 | `R1723` | la copie n'a pas pu s'écrire | la suite du message dit pourquoi ; les copies d'avant sont intactes |
-| `R1724` | rien à copier | déclarer un disque, ou `[sauvegarde]` dans le service |
+| `R1724` | rien à copier, ou la machine du service est un témoin | déclarer un disque sur cette machine, ou `[sauvegarde]` dans le service ; pas de données sur un témoin |
 | `R1725` | copie interrompue | la relancer |
 | `R1726` | aucune copie, ou ce numéro n'existe pas | `ruche sauvegarde lister <service>` |
 | `R1727` | pas assez de place pour un volume neuf | en libérer, ou augmenter `size` ; rien n'a changé |
@@ -488,7 +517,7 @@ de passe que ces copies contiennent.
 | `R1731` | une restauration de ce service est déjà en cours, ou il n'y a rien à annuler | attendre, ou `--annuler` |
 | `R1732` | le service ne repartait pas avec la copie : l'ancien volume est revenu | `ruche logs`, puis une copie plus ancienne |
 | `R1733` | la copie vient d'un cluster | voir [Quand il était dans un cluster](#quand-il-était-dans-un-cluster) |
-| `R1734` | la restauration du serveur s'est arrêtée en route | corriger la cause, relancer la même commande : elle reprend |
+| `R1734` | la restauration du serveur s'est arrêtée en route | corriger la cause, relancer la même commande sans `--abandonner` : elle reprend |
 | `R1735` | les volumes d'avant n'ont pas pu être remis ; le service est arrêté | rien n'est effacé : `--annuler`, ou redémarrer Ruche, réessaie |
 | `R1736` | le service a changé depuis l'accord | rien n'a changé pour ses données ; relancer |
 | `R1737` | `ruche.generation` est illisible, ou son numéro est absurde | si ce serveur n'a jamais été remonté ailleurs, effacer ce fichier du dépôt ; la copie suivante le refait |

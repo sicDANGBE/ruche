@@ -659,7 +659,7 @@ pub(crate) const SERVICE_SAUVEGARDE: &[Field] = &[
         Type::TextList,
         Required,
         "[\"coffre\"]",
-        "noms des `disque` qui reçoivent une copie. Deux valent mieux : un proche pour reprendre vite, un ailleurs pour survivre à la machine.",
+        "noms des `disque` qui reçoivent une copie. Ils doivent être sur la machine du service : copier vers une autre n'est pas encore possible. Deux valent mieux ; débranchez-en un de temps en temps, et gardez-le ailleurs.",
     ),
     field(
         "export",

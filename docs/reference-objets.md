@@ -244,7 +244,7 @@ Ce que Ruche copie de ce service, et sur quels disques.
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
-| `vers` | liste de textes | obligatoire | noms des `disque` qui reçoivent une copie. Deux valent mieux : un proche pour reprendre vite, un ailleurs pour survivre à la machine. |
+| `vers` | liste de textes | obligatoire | noms des `disque` qui reçoivent une copie. Ils doivent être sur la machine du service : copier vers une autre n'est pas encore possible. Deux valent mieux ; débranchez-en un de temps en temps, et gardez-le ailleurs. |
 | `export` | commande | aucun | commande lancée dans l'instance ; ce qu'elle écrit sur sa sortie est la copie |
 | `dossiers` | liste de textes | aucun | seuls dossiers à copier, rendus dans cet ordre : le nom d'un volume gardé, puis un chemin |
 | `exclure` | liste de textes | aucun | dossiers à laisser de côté, écrits de même |

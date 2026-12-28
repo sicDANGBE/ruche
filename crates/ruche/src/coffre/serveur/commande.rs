@@ -56,6 +56,8 @@ enum Arret {
     Texte(String),
     /// La personne a renoncé.
     Renonce,
+    /// De même, au milieu d'une restauration commencée.
+    Suspendu,
 }
 
 impl From<Echec> for Arret {
@@ -84,8 +86,15 @@ pub async fn commande(o: Options<'_>) -> ExitCode {
             eprintln!("erreur : {t}");
             ExitCode::FAILURE
         }
-        Err(Arret::Renonce) => {
-            eprintln!("\nRien n'a changé.");
+        Err(a @ (Arret::Renonce | Arret::Suspendu)) => {
+            eprintln!(
+                "\n{}",
+                match a {
+                    Arret::Suspendu =>
+                        "La restauration reste où elle en était : relancez la même commande pour la finir.",
+                    _ => "Rien n'a changé.",
+                }
+            );
             // Sans attendre le fil qui lit encore l'entrée.
             std::process::exit(130);
         }
@@ -205,6 +214,16 @@ fn reste_arrete(systemd: bool) {
     eprintln!("⚠ Ruche est arrêté : une fois la cause corrigée, {comment} le relance.");
 }
 
+/// Redémarre le Ruche d'avant. L'arrêt lui a fait oublier sa clé.
+async fn relancer(api: &ApiClient, systemd: bool) -> Result<(), Arret> {
+    let fait = install::demarrer(api).await;
+    fait.inspect_err(|_| reste_arrete(systemd))?;
+    if install::locked(api).await == Some(true) {
+        eprintln!("⚠ Ruche est reparti verrouillé : lancez `ruche unlock`.");
+    }
+    Ok(())
+}
+
 async fn mener(o: &Options<'_>) -> Result<ExitCode, Arret> {
     install::need_root("restaurer --machine")?;
     if !crate::daemon::initialised(o.data) {
@@ -247,27 +266,11 @@ async fn mener(o: &Options<'_>) -> Result<ExitCode, Arret> {
                 )));
             }
             eprintln!("Reprise de la restauration de « {} ».", a.nom);
-            match a.etape {
-                Etape::Services => {}
-                Etape::Reglages => {
-                    if marche {
-                        demander_l_arret(systemd)?;
-                        install::arreter()?;
-                    }
-                    if let Some(code) = finir(o, &api, systemd).await? {
-                        return Ok(code);
-                    }
-                }
-                _ => return poser(o, &api, Some(&a), &vu, marche, systemd).await,
-            }
-            if a.etape == Etape::Services && !marche {
-                if !systemd {
-                    return Ok(a_demarrer(&a));
-                }
-                install::demarrer(&api).await?;
-            }
-            deverrouiller(&api, &a.nom, None).await?;
-            suivre(o, &api, &a).await
+            let suite = reprendre(o, &api, &a, &vu, marche, systemd).await;
+            suite.map_err(|e| match e {
+                Arret::Renonce => Arret::Suspendu,
+                e => e,
+            })
         }
         None if vu["cluster"] == true => {
             if !marche {
@@ -285,6 +288,38 @@ async fn mener(o: &Options<'_>) -> Result<ExitCode, Arret> {
             poser(o, &api, None, &vu, marche, systemd).await
         }
     }
+}
+
+/// Reprend une restauration commencée ici, à l'étape où elle en est.
+async fn reprendre(
+    o: &Options<'_>,
+    api: &ApiClient,
+    a: &Avancement,
+    vu: &Value,
+    marche: bool,
+    systemd: bool,
+) -> Result<ExitCode, Arret> {
+    match a.etape {
+        Etape::Services => {}
+        Etape::Reglages => {
+            if marche {
+                demander_l_arret(systemd)?;
+                install::arreter()?;
+            }
+            if let Some(code) = finir(o, api, systemd).await? {
+                return Ok(code);
+            }
+        }
+        _ => return poser(o, api, Some(a), vu, marche, systemd).await,
+    }
+    if a.etape == Etape::Services && !marche {
+        if !systemd {
+            return Ok(a_demarrer(a));
+        }
+        install::demarrer(api).await?;
+    }
+    deverrouiller(api, &a.nom, None).await?;
+    suivre(o, api, a).await
 }
 
 fn liste(v: &Value) -> Vec<String> {
@@ -411,9 +446,7 @@ async fn abandonner(
     let rates = match fait {
         None => {
             if marche {
-                install::demarrer(api)
-                    .await
-                    .inspect_err(|_| reste_arrete(systemd))?;
+                relancer(api, systemd).await?;
             }
             possible?;
             vec![]
@@ -422,9 +455,7 @@ async fn abandonner(
     };
     if !engagee {
         if marche {
-            install::demarrer(api)
-                .await
-                .inspect_err(|_| reste_arrete(systemd))?;
+            relancer(api, systemd).await?;
         }
         println!(
             "✓ restauration de « {} » oubliée : rien n'avait changé ici",
@@ -541,9 +572,7 @@ async fn poser(
                 "⚠ Ruche est arrêté : relancez la même commande pour finir, ou laissez tout avec `--abandonner`."
             );
         } else if marche {
-            install::demarrer(api)
-                .await
-                .inspect_err(|_| reste_arrete(systemd))?;
+            relancer(api, systemd).await?;
         }
         return Err(e);
     }

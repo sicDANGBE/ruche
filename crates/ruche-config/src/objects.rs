@@ -755,8 +755,6 @@ pub struct DroitSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum UsageDisque {
-    /// Données des services en marche (refusé pour l'instant).
-    Travail,
     /// Copies.
     Sauvegarde,
 }

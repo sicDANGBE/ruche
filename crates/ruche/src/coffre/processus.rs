@@ -370,7 +370,7 @@ impl Disque {
                 return Err(Echec::new(
                     "R1721",
                     format!(
-                        "{} est sur le même disque que le système ou les données : le disque « {} » n'est sans doute pas monté",
+                        "{} est sur le même système de fichiers que le système ou les données : le disque « {} » n'est sans doute pas monté",
                         self.dossier.display(),
                         self.nom
                     ),

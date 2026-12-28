@@ -181,8 +181,9 @@ pub trait Sauvegardes: Send + Sync {
     fn etat_a_copier(&self) -> bool;
     /// Copie l'état de Ruche, ces services, puis l'état encore s'il a changé.
     fn tout<'a>(&'a self, services: &'a [ObjectKey]) -> BoxFuture<'a, Vec<Value>>;
-    /// Reconnaît un disque neuf ; faux s'il n'est pas déclaré.
-    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, String>>;
+    /// Reconnaît un disque neuf ; faux s'il n'est pas déclaré. L'erreur : `code`,
+    /// `erreur` et `aide`.
+    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, Value>>;
     /// Change la clé des copies de cette machine ; rend le nom du dépôt neuf.
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>>;
     /// Où en sont les copies de chaque service, sans toucher aux disques.
@@ -199,22 +200,14 @@ pub trait Sauvegardes: Send + Sync {
     /// - [`Trame::Cloture`] vient toujours, en dernier.
     fn restaurer(self: Arc<Self>, r: Restauration) -> Live;
     /// Ce que `ruche status` doit dire des volumes d'un service, par `projet/service`.
-    fn alertes(&self) -> BTreeMap<String, Vec<String>> {
-        BTreeMap::new()
-    }
+    fn alertes(&self) -> BTreeMap<String, Vec<String>>;
     /// Vrai si un disque de sauvegarde dit que ce serveur a été remonté ailleurs.
-    fn remplacee(&self) -> bool {
-        false
-    }
+    fn remplacee(&self) -> bool;
     /// Ce que `ruche restaurer --machine` doit savoir de ce serveur.
-    fn serveur(&self) -> Value {
-        Value::Null
-    }
+    fn serveur(&self) -> Value;
     /// Rend leurs volumes aux services d'un serveur remonté d'une copie. Mêmes trames
     /// que [`Sauvegardes::restaurer`], sans accord : il a été donné avant.
-    fn remonter(self: Arc<Self>, _demande: Value) -> Live {
-        sans_copies()
-    }
+    fn remonter(self: Arc<Self>, demande: Value) -> Live;
 }
 
 fn sans_copies() -> Live {
@@ -421,7 +414,7 @@ impl Sauvegardes for SansSauvegardes {
     fn tout<'a>(&'a self, _: &'a [ObjectKey]) -> BoxFuture<'a, Vec<Value>> {
         Box::pin(async { vec![] })
     }
-    fn accepter<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<bool, String>> {
+    fn accepter<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<bool, Value>> {
         Box::pin(async { Ok(false) })
     }
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
@@ -434,6 +427,18 @@ impl Sauvegardes for SansSauvegardes {
         Box::pin(async { vec![] })
     }
     fn restaurer(self: Arc<Self>, _: Restauration) -> Live {
+        sans_copies()
+    }
+    fn alertes(&self) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::new()
+    }
+    fn remplacee(&self) -> bool {
+        false
+    }
+    fn serveur(&self) -> Value {
+        Value::Null
+    }
+    fn remonter(self: Arc<Self>, _: Value) -> Live {
         sans_copies()
     }
 }
@@ -631,7 +636,7 @@ pub(crate) async fn accept(ctx: &ApiContext, id: &Identity, nom: &str) -> Respon
             format!("aucun disque de sauvegarde « {nom} »"),
             Some("les disques déclarés : `ruche get disque`"),
         ),
-        Err(e) => echec(e),
+        Err(e) => json_body(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
