@@ -602,6 +602,26 @@ async fn frozen_source_does_not_keep_the_service_stopped() {
     assert_eq!(e.relire().await.len(), 1);
 }
 
+/// Son temps d'arrêt vaut pour tous ses disques ensemble.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_time_is_shared_by_all_disks() {
+    let e = Essais::new().await;
+    let usb = tempfile::tempdir_in("/dev/shm").unwrap();
+    e.declarer_disque("usb", usb.path()).await;
+    let s = "[sauvegarde]\nvers = [\"coffre\", \"usb\"]\narret = true\n";
+    e.service("site", "exemple.org/site", s).await;
+    std::fs::write(e.hote.volumes.join("gel"), "").unwrap();
+    let site = cle_de("site");
+    let copie = tokio::time::timeout(Duration::from_secs(20), e.coffre.copier(&site));
+    let faits = copie.await.expect("arrêté sans fin").unwrap();
+    std::fs::remove_file(e.hote.volumes.join("gel")).unwrap();
+    let textes = faits.iter().map(|f| f.resultat.clone().unwrap_err().texte);
+    let textes: Vec<String> = textes.collect();
+    assert!(textes[0].contains("arrêté depuis 5 s"), "{textes:?}");
+    assert!(textes[1].contains("a déjà été arrêté 5 s"), "{textes:?}");
+    assert_eq!(*e.hote.arrets.lock().unwrap(), ["arrêté", "relancé"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn endless_export_is_stopped() {
     let e = Essais::new().await;

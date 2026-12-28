@@ -9,15 +9,28 @@
 //! [`Avancement`] dit où cela en est, dans l'état propre à la machine : relancer la
 //! commande reprend là. Il ne contient ni part, ni clé.
 //!
+//! | Étape | Écrit | Coupée ici, relancée |
+//! |---|---|---|
+//! | contrôles | rien | recommence |
+//! | `Etat`, pas posée | audit, avancement | recommence ; une autre copie est permise |
+//! | `Etat`, posée | l'état, d'un geste | même copie ; refait la suite locale |
+//! | suite locale | identité, jetons, témoin de la clé, audit | refaite |
+//! | `Images` | images ; ce qui manque est noté | refaite |
+//! | `Reglages` | options du démon, puis `ruche.generation` sur les disques | refaite, sans part |
+//! | `Services` | volumes, un service à la fois | ne reprend que ce qui manque |
+//!
+//! Tant qu'aucun service n'a ses volumes, [`Place::abandonner`] rend à l'ancien serveur
+//! le droit d'écrire.
+//!
 //! L'ancien serveur a la même identité. Un numéro les distingue, `coffre/generation`,
-//! recopié sur chaque disque de sauvegarde : qui en lit un plus grand que le sien a été
-//! remplacé et n'écrit plus (`R1713`).
+//! recopié sur chaque disque de sauvegarde ([`super::generation`]) : qui en lit un plus
+//! grand que le sien a été remplacé et n'écrit plus (`R1713`).
 
 pub mod commande;
 pub(super) mod suite;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,7 +48,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::etat::secondes;
-use super::machine::{MACHINE, Relue, relire};
+use super::generation::{self, Lue};
+use super::machine::{MACHINE, Reglages, Relue, relire};
 use super::processus::{Disque, GENERATION, Mission, Nouvelle, Ordre, Ouvrir, Usage};
 use super::restaurer::{choisir, jusque, lister};
 use super::service::{
@@ -73,12 +87,16 @@ pub struct Source {
 /// Où en est la restauration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Etape {
-    /// L'état est en train d'être posé.
+    /// L'état se pose. L'est-il ? Lui seul le dit, il le porte.
     Etat,
-    /// Il l'est ; restent les images faites sur l'ancien serveur.
+    /// Restent les images faites sur l'ancien serveur.
     Images,
+    /// Restent les options du démon, et le numéro à écrire sur les disques.
+    Reglages,
     /// Au démon : les services.
     Services,
+    /// Rendue à l'ancien serveur : celui-ci ne copie plus rien, et se réinstalle.
+    Abandonnee,
 }
 
 /// Ce qu'est devenu un service.
@@ -88,8 +106,19 @@ pub enum Suite {
     Attend,
     /// Ses volumes sont en place ; ce qu'il faut en savoir.
     Rendu(Option<String>),
+    /// De même, mais des données manquent : lesquelles.
+    Incomplet(String),
+    /// Relancé à la main avant d'avoir ses volumes : ils n'ont pas été remis. À réessayer.
+    NonRemis(String),
     /// Rien n'a été remis : il reste arrêté.
     Manque(Echec),
+}
+
+impl Suite {
+    /// Vrai s'il n'y a plus rien à lui remettre.
+    pub(super) fn faite(&self) -> bool {
+        matches!(self, Suite::Rendu(_) | Suite::Incomplet(_))
+    }
 }
 
 /// Un service à remonter.
@@ -120,6 +149,10 @@ pub struct Avancement {
     pub limite: Option<u64>,
     /// Images à compléter depuis leur registre.
     pub images: BTreeSet<String>,
+    /// Images qui ne reviendront pas, et pourquoi.
+    pub perdues: BTreeMap<String, String>,
+    /// Options de `ruche server` sur l'ancien serveur.
+    pub reglages: Option<Reglages>,
     /// Services, par `projet/nom`.
     pub services: BTreeMap<String, Attendu>,
 }
@@ -153,6 +186,14 @@ fn rate(e: impl std::fmt::Display) -> Echec {
     )
 }
 
+/// Plus rien ne se reprend ici.
+fn abandonnee(a: &Avancement) -> Echec {
+    Echec::new(
+        "R1739",
+        format!("la restauration de « {} » a été abandonnée ici", a.nom),
+    )
+}
+
 fn illisible(e: impl std::fmt::Display) -> Echec {
     Echec::new("R1728", e.to_string())
 }
@@ -171,7 +212,7 @@ pub struct Depot {
 impl Depot {
     /// Son dossier à lui.
     pub fn chemin(&self) -> PathBuf {
-        self.dossier.join(nom_depot(self.machine, self.numero))
+        self.dossier.join(self.nom())
     }
 
     fn nomme(dossier: &Path, nom: &str) -> Option<Depot> {
@@ -181,7 +222,26 @@ impl Depot {
             numero: numero.parse().ok()?,
             dossier: dossier.to_owned(),
         };
-        (d.chemin() == dossier.join(nom) && d.chemin().join("config").is_file()).then_some(d)
+        (d.nom() == nom && d.la().unwrap_or(false)).then_some(d)
+    }
+
+    fn nom(&self) -> String {
+        nom_depot(self.machine, self.numero)
+    }
+
+    /// Vrai si c'est bien un dépôt, et pas un lien.
+    fn la(&self) -> io::Result<bool> {
+        let d = generation::depot(&self.dossier, &self.nom())?;
+        let s = rustix::fs::statat(&d, "config", rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(rustix::fs::FileType::from_raw_mode(s.st_mode).is_file())
+    }
+
+    fn generation(&self) -> io::Result<Lue> {
+        generation::lire_dans(&self.dossier, &self.nom())
+    }
+
+    fn marquer(&self, n: u64) -> io::Result<()> {
+        generation::ecrire_dans(&self.dossier, &self.nom(), n)
     }
 }
 
@@ -326,7 +386,7 @@ async fn ouvrir(
 
 /// Fait passer la copie `id` par le tube, jusqu'à `f`, qui peut s'arrêter avant la fin.
 async fn verser<T: Send + 'static>(
-    mut e: Enfant,
+    e: &mut Enfant,
     id: String,
     tube: OwnedFd,
     f: impl FnOnce(std::fs::File) -> Result<T, String> + Send + 'static,
@@ -380,6 +440,39 @@ pub(super) fn nom(s: &ServiceSpec) -> String {
     format!("{}/{}", s.namespace, s.name)
 }
 
+/// La copie `voulue` de l'état, ou la dernière ; et l'heure de la suivante, si elle est
+/// ancienne.
+async fn lire_etat(
+    enfant: &mut Enfant,
+    depot: &Depot,
+    voulue: Option<&str>,
+    lecture: OwnedFd,
+) -> Result<(Instantane, Option<u64>, Relue<()>), Echec> {
+    let (copies, _) = lister(enfant, MACHINE).await?;
+    if copies.is_empty() {
+        return Err(Echec::new(
+            "R1726",
+            format!(
+                "{} : aucune copie de l'état de Ruche, seulement de services ; `ruche sauvegarde lancer`, sans service nommé, la fait",
+                depot.chemin().display()
+            ),
+        ));
+    }
+    let dates: Vec<u64> = copies.iter().map(|i| secondes(i.date)).collect();
+    let (copie, _) = choisir(copies, voulue)?;
+    let prise = secondes(copie.date);
+    let limite = voulue.and_then(|_| dates.into_iter().filter(|d| *d > prise).min());
+    let relue = verser(enfant, copie.id.to_string(), lecture, |f| {
+        let r = relire(f).map_err(|e| e.to_string());
+        r.map(Relue::sans_images)
+    });
+    let relue = relue.await?;
+    match relue.entete.machine == depot.machine {
+        true => Ok((copie, limite, relue)),
+        false => Err(illisible("la copie est celle d'une autre machine")),
+    }
+}
+
 impl Contenu {
     /// Relit la copie `voulue` de l'état, ou la dernière, et liste celles des services.
     pub async fn lire(
@@ -390,40 +483,10 @@ impl Contenu {
     ) -> Result<Contenu, Echec> {
         let (lecture, ecriture) = tube()?;
         let mut o = ouvrir(lanceur, depot, parts, Some(ecriture)).await?;
-        let (copies, _) = lister(&mut o.enfant, MACHINE).await?;
-        if copies.is_empty() {
-            return Err(Echec::new(
-                "R1726",
-                format!(
-                    "{} : aucune copie de l'état de Ruche, seulement de services ; `ruche sauvegarde lancer`, sans service nommé, la fait",
-                    depot.chemin().display()
-                ),
-            ));
-        }
-        let dates: Vec<u64> = copies.iter().map(|i| secondes(i.date)).collect();
-        let (copie, _) = choisir(copies, voulue)?;
-        let prise = secondes(copie.date);
-        let limite = voulue.and_then(|_| dates.into_iter().filter(|d| *d > prise).min());
-        let relue = verser(o.enfant, copie.id.to_string(), lecture, |f| {
-            let r = relire(f).map_err(|e| e.to_string());
-            r.map(Relue::sans_images)
-        });
-        let relue = relue.await?;
-        if relue.entete.machine != depot.machine {
-            return Err(illisible("la copie est celle d'une autre machine"));
-        }
-
-        // Extraire finit le processus : un autre, pour les services.
-        let noms: Vec<String> = services(relue.etat()).map(nom).collect();
-        let mut o2 = ouvrir(lanceur, depot, parts, None).await?;
-        let mut copies = BTreeMap::new();
-        for n in noms {
-            let (siennes, _) = lister(&mut o2.enfant, &n).await?;
-            if let Some(i) = jusque(siennes, limite).pop() {
-                copies.insert(n, i);
-            }
-        }
-        Ok(Contenu {
+        let lu = lire_etat(&mut o.enfant, depot, voulue, lecture).await;
+        o.enfant.sortir().await;
+        let (copie, limite, relue) = lu?;
+        let mut c = Contenu {
             source: Source {
                 dossier: depot.dossier.clone(),
                 machine: depot.machine,
@@ -433,10 +496,44 @@ impl Contenu {
             copie,
             limite,
             relue,
-            copies,
+            copies: BTreeMap::new(),
             maitre: o.maitre,
             enveloppe: o.enveloppe,
-        })
+        };
+        // Extraire finit le processus : un autre, pour les services.
+        c.completer(lanceur, depot, parts).await?;
+        Ok(c)
+    }
+
+    /// Cherche dans ce dépôt les copies des services qui n'en ont pas encore : un disque
+    /// garde ceux d'avant un `cle --renouveler`.
+    pub async fn completer(
+        &mut self,
+        lanceur: &Lanceur,
+        depot: &Depot,
+        parts: &[Share],
+    ) -> Result<(), Echec> {
+        let noms = services(self.relue.etat()).map(nom);
+        let noms: Vec<String> = noms.filter(|n| !self.copies.contains_key(n)).collect();
+        if noms.is_empty() {
+            return Ok(());
+        }
+        let mut o = ouvrir(lanceur, depot, parts, None).await?;
+        let mut fait = Ok(());
+        for n in noms {
+            match lister(&mut o.enfant, &n).await {
+                Ok((siennes, _)) => {
+                    let derniere = jusque(siennes, self.limite).pop();
+                    self.copies.extend(derniere.map(|i| (n, i)));
+                }
+                Err(e) => {
+                    fait = Err(e);
+                    break;
+                }
+            }
+        }
+        o.enfant.sortir().await;
+        fait
     }
 
     /// Heure à partir de laquelle une copie de service ne compte pas : celle de la
@@ -459,58 +556,81 @@ impl Contenu {
         machines
     }
 
-    /// Dépôts de l'ancien serveur branchés ici, celui de la copie compris.
-    fn ses_depots(&self) -> Vec<PathBuf> {
-        let mut dossiers = BTreeSet::from([self.source.dossier.clone()]);
-        for o in self.relue.etat().objets() {
-            if let Object::Disque(d) = o {
-                let Lieu::Vm { dossier, .. } = &d.lieu;
-                dossiers.insert(dossier.into());
+    /// Le numéro à prendre : plus grand que tous ceux qu'on connaît.
+    pub fn generation(&self) -> Result<u64, Echec> {
+        let etat = magasin(self.relue.etat());
+        let mut plus_grand = nombre(etat.blob(BLOB_GENERATION).unwrap_or_default());
+        for d in ses_depots(&etat, &self.source) {
+            match d.generation() {
+                Ok(Lue::Numero(n)) => plus_grand = plus_grand.max(n),
+                // Pris tel quel, il finirait par ne plus pouvoir augmenter.
+                Ok(Lue::Absurde) => {
+                    return Err(super::processus::illisible(
+                        &d.chemin().display().to_string(),
+                    ));
+                }
+                // Dit par [`Contenu::a_savoir`] ; il sera refait.
+                Ok(Lue::Absente | Lue::Illisible) | Err(_) => {}
             }
         }
-        let siens = dossiers.iter().flat_map(|d| depots(d).unwrap_or_default());
-        let siens = siens.filter(|d| d.machine == self.source.machine);
-        siens.map(|d| d.chemin()).collect()
+        match plus_grand < generation::MAX {
+            true => Ok(plus_grand + 1),
+            false => Err(illisible(format!(
+                "la copie se dit à la génération {plus_grand} : ce n'est pas un numéro de Ruche"
+            ))),
+        }
     }
 
-    /// Le numéro à prendre : plus grand que tous ceux qu'on connaît.
-    pub fn generation(&self) -> u64 {
-        let etat = self.relue.etat().blob(BLOB_GENERATION).unwrap_or_default();
-        let sur_disque = self.ses_depots().into_iter().map(|d| lire_generation(&d));
-        sur_disque.chain([nombre(etat)]).max().unwrap_or(0) + 1
+    /// Ce que les disques branchés ici, ou pas, laissent craindre.
+    pub fn a_savoir(&self) -> Vec<String> {
+        let etat = magasin(self.relue.etat());
+        let mut dits = absents(&etat, &self.source);
+        for d in ses_depots(&etat, &self.source) {
+            let quoi = match d.generation() {
+                Ok(Lue::Illisible) => "illisible, il sera refait".to_owned(),
+                Err(e) => e.to_string(),
+                Ok(_) => continue,
+            };
+            dits.push(format!("{} : `{GENERATION}` {quoi}", d.chemin().display()));
+        }
+        dits
     }
+}
 
-    /// Écrit ce numéro sur les disques branchés : l'ancien serveur n'y copie plus dès
-    /// maintenant. Rend ceux où cela n'a pas pu se faire.
-    pub fn poser_generation(&self, n: u64) -> Vec<String> {
-        let depots = self.ses_depots().into_iter();
-        let rates = depots.filter_map(|d| {
-            let e = ecrire_generation(&d, n).err()?;
-            Some(format!("{} : {e}", d.display()))
-        });
-        rates.collect()
+/// Dépôts de l'ancien serveur branchés ici, celui de la copie compris.
+fn ses_depots(etat: &Store, source: &Source) -> Vec<Depot> {
+    let mut dossiers = BTreeSet::from([source.dossier.clone()]);
+    for d in disques(etat) {
+        let Lieu::Vm { dossier, .. } = &d.lieu;
+        dossiers.insert(dossier.into());
     }
+    let siens = dossiers.iter().flat_map(|d| depots(d).unwrap_or_default());
+    siens.filter(|d| d.machine == source.machine).collect()
+}
+
+/// Disques où l'ancien serveur copiait, et qui ne sont pas là : lui, s'il se rallume avec
+/// eux, y écrira encore.
+fn absents(etat: &Store, source: &Source) -> Vec<String> {
+    let porte = declare(etat, source).map(|d| d.name);
+    let copie = |d: &&ruche_config::DisqueSpec| {
+        let f = super::service::Fiche::lire(etat, &d.name);
+        f.id.is_some() && f.machine == source.machine && Some(&d.name) != porte.as_ref()
+    };
+    let siens = disques(etat).filter(copie).filter(|d| {
+        let Lieu::Vm { dossier, .. } = &d.lieu;
+        let la = depots(Path::new(dossier)).unwrap_or_default();
+        !la.iter().any(|x| x.machine == source.machine)
+    });
+    let dits = siens.map(|d| {
+        let Lieu::Vm { dossier, .. } = &d.lieu;
+        format!("disque « {} » : ses copies ne sont pas dans {dossier}, il n'est sans doute pas branché", d.name)
+    });
+    dits.collect()
 }
 
 fn nombre(b: &[u8]) -> u64 {
     let t = std::str::from_utf8(b).unwrap_or_default();
     t.trim().parse().unwrap_or(0)
-}
-
-fn lire_generation(depot: &Path) -> u64 {
-    let mut b = vec![];
-    let lu = std::fs::File::open(depot.join(GENERATION));
-    let _ = lu.and_then(|f| f.take(32).read_to_end(&mut b));
-    nombre(&b)
-}
-
-fn ecrire_generation(depot: &Path, n: u64) -> io::Result<()> {
-    let neuf = depot.join(format!("{GENERATION}.neuf"));
-    let mut f = std::fs::File::create(&neuf)?;
-    writeln!(f, "{n}")?;
-    f.sync_all()?;
-    std::fs::rename(&neuf, depot.join(GENERATION))?;
-    std::fs::File::open(depot)?.sync_all()
 }
 
 fn services(etat: &Snapshot) -> impl Iterator<Item = &ServiceSpec> {
@@ -528,7 +648,11 @@ fn magasin(etat: &Snapshot) -> Store {
 }
 
 fn registre(etat: &Snapshot) -> Option<Registre> {
-    Registre::lire(&magasin(etat)).filter(|r| !r.attend())
+    registre_de(&magasin(etat))
+}
+
+fn registre_de(etat: &Store) -> Option<Registre> {
+    Registre::lire(etat).filter(|r| !r.attend())
 }
 
 /// Parmi ces machines, celles qui répondent encore, avec leur clé à elles.
@@ -570,6 +694,9 @@ pub struct Place {
     state: Arc<StateNode>,
     local: Arc<Local>,
     audit: Arc<FileTrail>,
+    /// Écriture où tout s'arrête, comme si Ruche était tué ; 0 : aucune.
+    #[cfg(test)]
+    pub(super) coupure: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for Place {
@@ -605,7 +732,23 @@ impl Place {
             state,
             local,
             audit,
+            #[cfg(test)]
+            coupure: 0.into(),
         })
+    }
+
+    /// À appeler avant chaque écriture.
+    fn pas(&self) -> Result<(), Echec> {
+        #[cfg(test)]
+        if self.coupure.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && self
+                .coupure
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+                == 1
+        {
+            return Err(rate("coupure"));
+        }
+        Ok(())
     }
 
     /// Les ferme, pour que le démon puisse les rouvrir.
@@ -639,46 +782,72 @@ impl Place {
         self.state.en_cluster()
     }
 
-    fn posee(&self, generation: u64) -> bool {
-        let state = self.state.read();
-        nombre(state.blob(MARQUE).unwrap_or_default()) == generation
+    fn noter(&self, a: &Avancement) -> Result<(), Echec> {
+        self.pas()?;
+        a.ecrire(&self.local)
     }
 
-    /// Pose l'état de l'ancien serveur à la place de celui-ci, ses services arrêtés.
-    /// Coupée n'importe où, elle se refait. Rend les disques où le numéro de génération
-    /// n'a pas pu être écrit.
-    pub async fn poser(
-        &self,
-        c: &Contenu,
-        cluster_perdu: bool,
-        acteur: &str,
-    ) -> Result<Vec<String>, Echec> {
+    /// Une restauration dont l'état est en place : elle se finit, ou s'abandonne.
+    pub fn engagee(&self) -> Result<Option<Avancement>, Echec> {
+        let a = self.avancement()?;
+        Ok(a.filter(|a| engagee(&self.state.read(), a)))
+    }
+
+    /// Après un échec : vrai si rien n'avait changé ici, et tout est alors oublié.
+    pub fn renoncer(&self) -> Result<bool, Echec> {
+        match (self.engagee()?, self.avancement()?) {
+            (Some(_), _) => Ok(false),
+            (None, None) => Ok(true),
+            (None, Some(_)) => Avancement::effacer(&self.local).map(|()| true),
+        }
+    }
+
+    /// Pose l'état de l'ancien serveur à la place de celui-ci, ses services arrêtés. Tout
+    /// ce qui peut refuser passe d'abord ; aucun disque n'est touché. Coupée n'importe où,
+    /// elle se refait.
+    pub async fn poser(&self, c: &Contenu, cluster_perdu: bool, acteur: &str) -> Result<(), Echec> {
         let entete = &c.relue.entete;
-        let avant = self.avancement()?;
-        let commencee = avant.filter(|a| a.copie == c.copie.id.to_string());
-        let mut a = match commencee {
-            Some(a) if a.etape != Etape::Etat => return Ok(vec![]),
-            Some(a) => a,
+        let copie = c.copie.id.to_string();
+        let mut a = match self.engagee()? {
+            Some(a) if a.etape == Etape::Abandonnee => return Err(abandonnee(&a)),
+            Some(a) if a.copie != copie => {
+                return Err(rate(format!(
+                    "l'état en place vient de la copie {}, elle seule peut la finir",
+                    court(&a.copie)
+                )));
+            }
+            Some(a) if a.etape != Etape::Etat => return Ok(()),
+            Some(a) => return self.finir_pose(c, a).await,
             None => Avancement {
-                generation: c.generation(),
+                generation: c.generation()?,
                 etape: Etape::Etat,
                 volumes_seuls: false,
                 nom: entete.nom.clone(),
-                copie: c.copie.id.to_string(),
+                copie,
                 source: c.source.clone(),
                 limite: Some(c.avant()),
                 images: BTreeSet::new(),
+                perdues: BTreeMap::new(),
+                reglages: Some(entete.reglages.clone()),
                 services: BTreeMap::new(),
             },
         };
-        let posee = self.posee(a.generation);
-        if !posee {
-            match self.services() {
-                s if !s.is_empty() => return Err(deja_servi(&s)),
-                _ if self.en_cluster() => return Err(rate("cette machine est dans un cluster")),
-                _ => {}
-            }
+        match self.services() {
+            s if !s.is_empty() => return Err(deja_servi(&s)),
+            _ if self.en_cluster() => return Err(rate("cette machine est dans un cluster")),
+            _ => {}
         }
+        a.services = attendus(c.relue.etat());
+        let identite = match &c.relue.identite {
+            Some(i) => {
+                let i = Identite::relire(i);
+                Some(i.ok_or_else(|| illisible("l'identité copiée est abîmée"))?)
+            }
+            None => None,
+        };
+        let etat = c.relue.rouvrir(&c.maitre, &c.enveloppe);
+        let etat = preparer(etat.map_err(illisible)?, &a, entete.machine);
+
         // Inscrit avant d'agir.
         let details = json!({
             "machine": entete.nom,
@@ -688,39 +857,45 @@ impl Place {
         });
         self.inscrire(acteur, "restaurer-machine", Some(details))
             .await?;
-        a.services = attendus(c.relue.etat());
-        a.ecrire(&self.local)?;
-        let rates = c.poser_generation(a.generation);
+        self.noter(&a)?;
+        // En mémoire seulement : l'état d'un cluster ne s'ouvre qu'avec elle.
+        if let Some(i) = identite {
+            self.state.signer_avec(Arc::new(i));
+        }
+        self.pas()?;
+        let fait = self.state.installer(entete.machine, entete.forme, etat);
+        fait.await.map_err(rate)?;
+        self.finir_pose(c, a).await
+    }
 
+    /// Ce que l'état ne porte pas. Jusqu'au bout, Ruche refuse de démarrer : voir
+    /// [`demarrage`].
+    async fn finir_pose(&self, c: &Contenu, mut a: Avancement) -> Result<(), Echec> {
+        let entete = &c.relue.entete;
         if let Some(i) = &c.relue.identite {
+            self.pas()?;
             let i = Identite::remettre(&self.data, i).map_err(rate)?;
             self.state.signer_avec(Arc::new(i));
         }
         let epoques = entete.epoques.iter();
         let epoques = epoques.map(|(k, n)| (k.clone(), n.saturating_add(MARGE_EPOQUES)));
+        self.pas()?;
         self.local
             .relever_epoques(&epoques.collect())
             .map_err(rate)?;
         if let Some(alloc) = &c.relue.alloc {
+            self.pas()?;
             alloc.save(&self.local).map_err(rate)?;
-        }
-        if !posee {
-            let etat = c
-                .relue
-                .rouvrir(&c.maitre, &c.enveloppe)
-                .map_err(illisible)?;
-            let etat = preparer(etat, &a, entete.machine);
-            let fait = self.state.installer(entete.machine, entete.forme, etat);
-            fait.await.map_err(rate)?;
         }
         // Sinon, `ruche unlock` effacerait encore les traces d'un `rekey`.
         let temoin = self.data.join(crate::daemon::CHECK_FILE);
+        self.pas()?;
         MasterCheck::of(&c.maitre).save(&temoin).map_err(rate)?;
+        self.pas()?;
         let coupe = self.audit.commit(c.relue.suite_audit()).await;
         coupe.map_err(rate)?;
         a.etape = Etape::Images;
-        a.ecrire(&self.local)?;
-        Ok(rates)
+        self.noter(&a)
     }
 
     async fn inscrire(
@@ -737,11 +912,13 @@ impl Place {
             outcome: Outcome::Ok,
             details,
         };
+        self.pas()?;
         self.audit.commit(e).await.map(drop).map_err(rate)
     }
 
-    /// Remet les images faites sur l'ancien serveur. Rend ce qui n'est pas revenu ; le
-    /// démon ira chercher les couches qui manquent.
+    /// Remet les images faites sur l'ancien serveur. Rend ce qui n'est pas revenu : les
+    /// services de ces images le diront, tout le reste continue. Le démon ira chercher les
+    /// couches qui manquent.
     pub async fn images(
         &self,
         lanceur: &Lanceur,
@@ -752,28 +929,178 @@ impl Place {
         if a.etape != Etape::Images {
             return Ok(BTreeMap::new());
         }
-        let mut faites = Reprises::default();
-        if !c.relue.entete.images.is_empty() {
-            let depot = Depot {
-                machine: c.source.machine,
-                numero: c.source.numero,
-                dossier: c.source.dossier.clone(),
-            };
-            let (lecture, ecriture) = tube()?;
-            let o = ouvrir(lanceur, &depot, parts, Some(ecriture)).await?;
-            let dossier = crate::driver::Paths::under(&self.data).images;
-            let magasin = ImageStore::open(dossier).map_err(rate)?;
-            let importer = verser(o.enfant, a.copie.clone(), lecture, move |f| {
-                let relue = relire(f).map_err(|e| e.to_string())?;
-                relue.images(&magasin).map_err(|e| e.to_string())
-            });
-            faites = importer.await?;
+        let voulues = &c.relue.entete.images;
+        if !voulues.is_empty() {
+            self.pas()?;
+            match self.importer(lanceur, parts, c).await {
+                Ok(faites) => {
+                    a.images = faites.incompletes.into_keys().collect();
+                    a.perdues = faites.refusees;
+                }
+                Err(e) => {
+                    let raison = format!("les images de la copie ne se lisent pas : {}", e.texte);
+                    let toutes = voulues.iter().map(|i| (i.clone(), raison.clone()));
+                    a.perdues = toutes.collect();
+                }
+            }
         }
-        a.images = faites.incompletes.into_keys().collect();
-        a.etape = Etape::Services;
-        a.ecrire(&self.local)?;
-        Ok(faites.refusees)
+        a.etape = Etape::Reglages;
+        self.noter(&a)?;
+        Ok(a.perdues)
     }
+
+    async fn importer(
+        &self,
+        lanceur: &Lanceur,
+        parts: &[Share],
+        c: &Contenu,
+    ) -> Result<Reprises, Echec> {
+        let depot = Depot {
+            machine: c.source.machine,
+            numero: c.source.numero,
+            dossier: c.source.dossier.clone(),
+        };
+        let (lecture, ecriture) = tube()?;
+        let mut o = ouvrir(lanceur, &depot, parts, Some(ecriture)).await?;
+        let dossier = crate::driver::Paths::under(&self.data).images;
+        let magasin = ImageStore::open(dossier).map_err(rate)?;
+        let importer = verser(&mut o.enfant, c.copie.id.to_string(), lecture, move |f| {
+            let relue = relire(f).map_err(|e| e.to_string())?;
+            relue.images(&magasin).map_err(|e| e.to_string())
+        });
+        let faites = importer.await;
+        o.enfant.sortir().await;
+        faites
+    }
+
+    /// Une fois les options du démon reprises : écrit le numéro sur les disques branchés,
+    /// et l'ancien serveur n'y copie plus. Rend ceux où cela n'a pas pu se faire.
+    pub fn marquer(&self) -> Result<Vec<String>, Echec> {
+        let mut a = self.avancement()?.ok_or_else(|| rate("avancement perdu"))?;
+        if a.etape != Etape::Reglages {
+            return Ok(vec![]);
+        }
+        let (siens, mut rates) = {
+            let state = self.state.read();
+            (ses_depots(&state, &a.source), absents(&state, &a.source))
+        };
+        for d in siens {
+            self.pas()?;
+            let fait = match d.generation() {
+                Ok(Lue::Numero(n)) if n > a.generation => {
+                    Err(format!("à la génération {n}, un autre serveur l'a repris"))
+                }
+                _ => d.marquer(a.generation).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = fait {
+                rates.push(format!("{} : {e}", d.chemin().display()));
+            }
+        }
+        a.etape = Etape::Services;
+        self.noter(&a)?;
+        Ok(rates)
+    }
+
+    /// Ce que l'abandon ferait, ou pourquoi il est trop tard. `None` : rien n'a changé
+    /// ici, il n'y a qu'à oublier.
+    pub fn abandonnable(&self) -> Result<Option<Avancement>, Echec> {
+        let Some(a) = self.engagee()? else {
+            return match self.avancement()? {
+                Some(_) => Ok(None),
+                None => Err(rate("aucune n'est commencée ici")),
+            };
+        };
+        if a.volumes_seuls {
+            return Err(rate(
+                "seuls des volumes reviennent, dans un cluster qui a son état : il n'y a rien à rendre à l'ancienne machine",
+            ));
+        }
+        let state = self.state.read();
+        let mut servis = a.services.iter().filter(|(n, x)| {
+            let k = super::reprise::cle(n);
+            // Relancé à la main : il a pu écrire.
+            let tourne = k.is_some_and(|k| {
+                state.get(&k).is_some() && state.stopped(&k.namespace, &k.name).is_none()
+            });
+            tourne || !matches!(x.suite, Suite::Attend | Suite::Manque(_))
+        });
+        match servis.next() {
+            Some((n, _)) => Err(rate(format!(
+                "trop tard pour l'abandonner : `{n}` a déjà repris ici, l'ancien serveur ne doit plus revenir"
+            ))),
+            None => {
+                drop(servis);
+                drop(state);
+                Ok(Some(a))
+            }
+        }
+    }
+
+    /// Rend à l'ancien serveur le droit d'écrire sur ses disques. Ce Ruche-ci n'a plus
+    /// qu'à être réinstallé. Rend les disques qui restent à faire : relancer les réessaie.
+    pub fn abandonner(&self) -> Result<Vec<String>, Echec> {
+        let Some(mut a) = self.abandonnable()? else {
+            Avancement::effacer(&self.local)?;
+            return Ok(vec![]);
+        };
+        // D'abord : deux serveurs ne doivent jamais avoir ce droit ensemble.
+        a.etape = Etape::Abandonnee;
+        self.noter(&a)?;
+        let (siens, mut rates) = {
+            let state = self.state.read();
+            (ses_depots(&state, &a.source), absents(&state, &a.source))
+        };
+        for d in siens {
+            self.pas()?;
+            let fait = match d.generation() {
+                // Le numéro pris ici est celui d'avant, plus 1.
+                Ok(Lue::Numero(n)) if n == a.generation => {
+                    d.marquer(n - 1).map_err(|e| e.to_string())
+                }
+                Ok(Lue::Numero(n)) if n > a.generation => {
+                    Err(format!("à la génération {n}, un autre serveur l'a repris"))
+                }
+                Ok(Lue::Numero(_) | Lue::Absente) => Ok(()),
+                Ok(Lue::Illisible | Lue::Absurde) => Err(format!("`{GENERATION}` illisible")),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = fait {
+                rates.push(format!("{} : {e}", d.chemin().display()));
+            }
+        }
+        Ok(rates)
+    }
+}
+
+/// Vrai si l'état de cette restauration est en place : il porte son numéro.
+fn engagee(state: &Store, a: &Avancement) -> bool {
+    a.etape != Etape::Etat || nombre(state.blob(MARQUE).unwrap_or_default()) == a.generation
+}
+
+/// Une restauration abandonnée a rendu les disques à l'ancien serveur.
+pub(super) fn copies_permises(local: &Local) -> Result<(), Echec> {
+    match Avancement::lire(local)? {
+        Some(a) if a.etape == Etape::Abandonnee => Err(abandonnee(&a)),
+        _ => Ok(()),
+    }
+}
+
+/// Au démarrage du démon : l'état de l'ancien serveur, sans son identité ni ses jetons, ne
+/// doit rien faire tourner.
+pub fn demarrage(state: &StateNode, local: &Local) -> Result<(), String> {
+    let a = Avancement::lire(local).map_err(|e| e.to_string())?;
+    match a.filter(|a| a.etape == Etape::Etat && engagee(&state.read(), a)) {
+        Some(a) => Err(format!(
+            "la restauration de « {} » a été coupée : relancez `sudo ruche restaurer --machine`, ou ajoutez `--abandonner`",
+            a.nom
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Début d'un numéro de copie.
+fn court(copie: &str) -> &str {
+    copie.get(..8).unwrap_or(copie)
 }
 
 /// Services à remonter, d'après la copie.

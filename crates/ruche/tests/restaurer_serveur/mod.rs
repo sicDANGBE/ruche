@@ -124,8 +124,25 @@ fn lost_server_comes_back_with_the_command() {
     assert!(!bien && dit.contains("arrêtez `ruche server`"), "{dit}");
     n.arreter();
 
+    // Un autre serveur y renonce : l'ancien retrouve son disque.
+    let laisse = Neuf::new();
+    let (bien, dit) = laisse.remonter(&["--abandonner"], &[]);
+    assert!(!bien && dit.contains("aucune restauration"), "{dit}");
+    let (bien, dit) = laisse.remonter(&depuis, &[&a, &b, &nom]);
+    assert!(bien && dit.contains("Démarrez maintenant"), "{dit}");
+    assert!(!s.lancer().output().unwrap().status.success());
+    let (bien, dit) = laisse.remonter(&["--abandonner"], &["autre"]);
+    assert!(!bien && dit.contains("Rien n'a changé"), "{dit}");
+    let (bien, dit) = laisse.remonter(&["--abandonner"], &[&nom]);
+    assert!(bien && dit.contains("a retrouvé ses disques"), "{dit}");
+    ok(&mut s.client(&["sauvegarde", "lancer"]));
+    let (bien, dit) = laisse.remonter(&depuis, &[&a, &b, &nom]);
+    assert!(!bien && dit.contains("error[R1739]"), "{dit}");
+
     let (bien, dit) = n.remonter(&depuis, &[&a, &b, &nom]);
     assert!(bien && dit.contains("Démarrez maintenant"), "{dit}");
+    // Sans systemd, ses options se remettent à la main.
+    assert!(dit.contains("--acme-annuaire https://"), "{dit}");
     // L'ancien, encore allumé, n'écrit plus, et le dit.
     let o = s.lancer().output().unwrap();
     assert!(!o.status.success());
@@ -168,10 +185,10 @@ fn lost_server_comes_back_with_the_command() {
     let mut cle = cle.unwrap();
     writeln!(cle.stdin.take().unwrap(), "{a}\n{b}").unwrap();
     let mot = String::from_utf8(cle.wait_with_output().unwrap().stdout).unwrap();
-    // Un démon tué net pendant une copie laisse son verrou, périmé après 30 minutes.
     n.arreter();
     let depot = s.disque.mnt.join("machine-1-1");
-    restic(&depot, mot.trim(), &["unlock", "--remove-all"]);
+    let verrous = std::fs::read_dir(depot.join("locks")).unwrap();
+    assert_eq!(verrous.count(), 0, "chaque lecture a rendu le sien");
     restic(&depot, mot.trim(), &["check", "--read-data"]);
     // Aucune part dans ce que Ruche a écrit.
     for f in ["audit.log", "local.redb", "state/raft.redb"] {
@@ -180,4 +197,92 @@ fn lost_server_comes_back_with_the_command() {
             assert!(!b.windows(p.len()).any(|w| w == p.as_bytes()), "{f}");
         }
     }
+}
+
+/// Une image faite ici, dont la grosse couche fait durer la lecture de l'état.
+fn image_locale(s: &Serveur) -> String {
+    use sha2::Digest;
+    let images = s.donnees.mnt.join("ruche/images");
+    let poser = |octets: &[u8]| {
+        let h = hex::encode(sha2::Sha256::digest(octets));
+        std::fs::write(images.join("blobs/sha256").join(&h), octets).unwrap();
+        format!("sha256:{h}")
+    };
+    let mut couche = vec![0u8; 40 << 20];
+    let mut hasard = std::fs::File::open("/dev/urandom").unwrap();
+    std::io::Read::read_exact(&mut hasard, &mut couche).unwrap();
+    let couche = poser(&couche);
+    let config = poser(br#"{"config":{"Cmd":["srv"]}}"#);
+    let digest = poser(
+        format!(
+            r#"{{"config":{{"digest":"{config}"}},"layers":[{{"digest":"{couche}","size":{}}}]}}"#,
+            40 << 20
+        )
+        .as_bytes(),
+    );
+    let hex = &digest["sha256:".len()..];
+    let fiche = format!(
+        r#"{{"manifest":"{digest}","config":"{config}","layers":["{couche}"],"local":["m"]}}"#
+    );
+    std::fs::write(images.join(format!("images/sha256/{hex}.json")), fiche).unwrap();
+    let service = SERVICE
+        .replace("exemple.org/site@sha256:0000000000000000000000000000000000000000000000000000000000000000", &format!("local/m@{digest}"))
+        .replace("\"site\"", "\"web\"");
+    let (service, _) = service.split_once("[volumes.v]").unwrap();
+    s.appliquer(service);
+    digest
+}
+
+/// L'état se lit au début de la copie, le reste s'abandonne : le verrou est quand même
+/// rendu, sinon restic refuserait d'ouvrir le dépôt pendant 30 minutes.
+#[test]
+fn reading_the_state_leaves_no_lock_behind() {
+    if sans_root() {
+        return;
+    }
+    let s = Serveur::new();
+    image_locale(&s);
+    ok(&mut s.client(&["sauvegarde", "lancer"]));
+    let disque = s.disque.mnt.display().to_string();
+    let n = Neuf::new();
+    // Une machine chargée : la lecture passe après tout le monde.
+    let fini = std::sync::atomic::AtomicBool::new(false);
+    let charge = || {
+        while !fini.load(std::sync::atomic::Ordering::Relaxed) {
+            std::hint::spin_loop()
+        }
+    };
+    let coeurs = std::thread::available_parallelism().unwrap().get();
+    std::thread::scope(|fils| {
+        (0..2 * coeurs).for_each(|_| drop(fils.spawn(charge)));
+        // Lancée par la commande, sans cgroup : sa mémoire est quand même bornée.
+        let bornee = fils.spawn(|| {
+            while !fini.load(std::sync::atomic::Ordering::Relaxed) {
+                for p in std::fs::read_dir("/proc").unwrap().flatten() {
+                    let lire = |f: &str| std::fs::read(p.path().join(f)).unwrap_or_default();
+                    let limites = String::from_utf8(lire("limits")).unwrap_or_default();
+                    let bornee = limites
+                        .lines()
+                        .any(|l| l.starts_with("Max data size") && l.contains("268435456"));
+                    if bornee && lire("cmdline").ends_with(b"\0__coffre\0") {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sans_verrou(&s, &n, &disque)
+        }));
+        fini.store(true, std::sync::atomic::Ordering::Relaxed);
+        r.unwrap();
+        assert!(bornee.join().unwrap());
+    });
+}
+
+fn sans_verrou(s: &Serveur, n: &Neuf, disque: &str) {
+    let (bien, dit) = n.remonter(&["--depuis", disque], &[&s.parts[1], &s.parts[2], "autre"]);
+    assert!(!bien && dit.contains("Rien n'a changé"), "{dit}");
+    let verrous = std::fs::read_dir(s.disque.mnt.join("machine-1-1/locks"));
+    assert_eq!(verrous.unwrap().count(), 0);
 }

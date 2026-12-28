@@ -89,7 +89,7 @@ ni le journal ni l'état ne le gardent.
 
 Sans export, `arret = true` arrête le service le temps de copier ses fichiers, puis le relance,
 même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. **Il reste arrêté 1 h au
-plus** : au-delà, il repart et la copie échoue (`R1723`). C'est le cas d'un volume trop gros, ou
+plus, tous disques compris** : au-delà, il repart et la copie échoue (`R1723`). C'est le cas d'un volume trop gros, ou
 d'un disque des données qui se fige : employez alors `export`, ou une copie sans arrêt.
 
 Si vous arrêtez Ruche pendant ce temps, il relance d'abord le service, et attend 10 s au plus
@@ -169,14 +169,17 @@ l'échange. Dans l'ordre :
 5. Le service s'arrête, les volumes sont échangés, il redémarre. **S'il ne redevient pas prêt,
    l'ancien volume revient tout seul** (`R1732`).
 
-L'ancien volume est gardé 7 jours, et prend de la place pendant ce temps. Pour y revenir :
+L'ancien volume est gardé 7 jours, et prend de la place pendant ce temps. Ces jours se comptent Ruche
+en marche : machine éteinte, ils n'avancent pas. Après un échec (`R1732`), c'est le volume restauré qui
+est gardé 7 jours : comptez aussi sa place. Pour revenir à l'ancien :
 
 ```sh
 sudo ruche restaurer base -n maison/site --annuler
 ```
 
 Ce qui a été écrit depuis la restauration est alors gardé 7 jours à son tour. `--annuler`, dans un
-autre terminal, arrête aussi une restauration qui attend l'accord.
+autre terminal, arrête aussi une restauration qui attend l'accord. Il refuse (`R1731`) si un des volumes
+gardés a disparu.
 
 | Option | Effet |
 |---|---|
@@ -192,7 +195,13 @@ autre terminal, arrête aussi une restauration qui attend l'accord.
   ne revient pas, et c'est signalé. Les tubes et sockets ne sont pas copiés : l'application les
   recrée.
 - Si Ruche s'arrête en route, le service retrouve au démarrage un volume entier : l'ancien tant que
-  l'échange n'est pas fini, le restauré ensuite.
+  l'échange n'est pas fini, le restauré ensuite. `--annuler` revient alors à l'ancien.
+- **Les volumes d'avant n'ont pas pu être remis** (`R1735`) : le service reste arrêté, `ruche status` dit
+  pourquoi. `--annuler`, ou un redémarrage de Ruche, réessaie.
+- Taille seulement annoncée (copie faite par `restic`, ou par un Ruche d'avant) : si la place semble
+  manquer, Ruche avertit sans refuser.
+- **Après `ruche sauvegarde cle --renouveler`**, les copies d'avant restent dans la liste et se restaurent
+  avec `--copie`, sans les anciennes parts. N'effacez pas l'ancien dépôt trop tôt.
 - Le service doit encore être déclaré, avec les mêmes volumes. L'état de Ruche (`ruche/machine`)
   revient avec [le serveur entier](#remonter-un-serveur-entier).
 
@@ -224,7 +233,7 @@ sudo ruche restaurer --machine --depuis /mnt/coffre
 
 La commande demande **2 parts de l'ancien serveur**, puis montre ce que contient la copie, sans rien
 changer : sa date, chaque service et la date de sa dernière copie, les images que leur registre n'a
-plus, un processeur différent. Elle demande ensuite le nom de l'ancien serveur, pour confirmer qu'il
+plus, un processeur différent, les disques de l'ancien qui ne sont pas branchés. Elle demande ensuite le nom de l'ancien serveur, pour confirmer qu'il
 est éteint. Après seulement :
 
 1. l'état revient : objets, secrets, certificats, identité, options de `ruche server`, images
@@ -234,11 +243,23 @@ est éteint. Après seulement :
 
 - **Un service en échec n'arrête pas les autres.** Il reste arrêté, plutôt que de repartir vide, et le
   bilan le nomme avec la raison. Relancer la même commande ne réessaie que ceux-là.
+- **Le bilan commence par `✓` seulement si tout est revenu.** Copie incomplète, volume sans copie,
+  image perdue : il commence par `⚠`, dit quoi, et la commande finit avec le code 1.
+- **Image `local/…` perdue** (abîmée sur le disque, ou absente de la copie) : les autres reviennent. Le
+  bilan la nomme ; refaites-la ici avant de relancer ses services.
+- **Un service relancé à la main pendant la restauration** garde les volumes qu'il a, et n'est pas remis
+  (`R1738`). Pour le remettre : `ruche stop <service>`, puis la même commande.
 - **Coupée, la commande reprend où elle en était** : relancez-la. Elle redemande 2 parts si Ruche est
-  verrouillé ou si l'état n'était pas encore en place.
+  verrouillé ou si l'état n'était pas encore en place. Avant que l'état change, `--copie` peut encore
+  désigner une autre copie ; après, c'est la même jusqu'au bout.
 - **Les parts de l'ancien serveur restent les bonnes.** Détruisez celles de `ruche install`.
 - Un service arrêté avant la copie retrouve ses données et reste arrêté.
 - Une adresse d'écoute que ce serveur n'a pas n'est pas reprise ; la commande le dit.
+- Sans systemd, Ruche ne change pas vos options : la commande affiche celles de l'ancien, à donner à
+  `ruche server`.
+- **Copie d'avant un `ruche sauvegarde cle --renouveler`** : si le dépôt neuf n'a pas encore de copie de
+  l'état, tout revient depuis l'ancien. La commande le dit, et nomme le dépôt plus récent : ses copies se
+  lisent avec `restic`.
 - `--copie <numéro>` : une copie plus ancienne de `ruche/machine`. Les services reviennent alors à leur
   copie de la même époque.
 - `--depuis` accepte aussi le dossier du dépôt, `/mnt/coffre/machine-1-1` : il le faut si le disque a
@@ -246,9 +267,25 @@ est éteint. Après seulement :
 - Refusé si ce serveur a déjà un service (`R1711`).
 
 **Si l'ancien serveur se rallume**, il ne copie plus : chaque restauration marque les disques branchés,
-et il refuse d'y écrire (`R1713`). `ruche status` le dit en première ligne. Ses services tournent quand
+et il refuse d'y écrire (`R1713`). `ruche status` le dit en première ligne, dès la première mesure du
+disque ou la première copie. Ses services tournent quand
 même, et se disputeraient les mêmes noms et adresses : éteignez-le. Un disque qui n'était pas branché
 pendant la restauration est marqué à la première copie du serveur neuf.
+
+### Y renoncer
+
+```sh
+sudo ruche restaurer --machine --abandonner
+```
+
+- **Si l'état n'a pas encore changé**, la restauration est oubliée. Rien n'a bougé ici.
+- **S'il est en place, mais qu'aucun service n'est revenu**, elle demande le nom de l'ancien serveur, puis
+  lui rend le droit de copier sur ses disques : il peut redémarrer. Celui-ci a son identité : il reste
+  arrêté et ne copie plus (`R1739`). Pour en refaire un serveur : `sudo ruche uninstall
+  --effacer-donnees`, puis `sudo ruche install`.
+- Un disque n'était pas branché : branchez-le et relancez la même commande.
+- **Dès qu'un service est revenu, c'est refusé** : il a peut-être déjà écrit. Relancez plutôt la
+  restauration.
 
 ### Quand il était dans un cluster
 
@@ -268,8 +305,8 @@ pendant la restauration est marqué à la première copie du serveur neuf.
 ```console
 $ sudo ruche disque
 NOM      TYPE  MACHINE  ÉCRITURE        LECTURE  LIBRE    USAGE       ÉTAT
-interne  vm    dsm01    4 ms (pire 38)  0,3 ms   34 Gio   travail     ⚠
-  ↳ lent par moments pour une base
+interne  vm    dsm01    14 ms (pire 38) 0,3 ms   34 Gio   travail     ⚠
+  ↳ lent pour une base
 coffre   vm    dsm01    6 ms (pire 9)   0,4 ms   410 Gio  sauvegarde  ✓
   ↳ même machine que les données
 Écriture : médiane et pire des dernières 24 h.
@@ -304,7 +341,7 @@ mémoire, elle est alors bien trop belle.
 
 | À l'écran | Que faire |
 |---|---|
-| lent pour une base | plus de 10 ms par écriture : une base y sera lente |
+| lent pour une base | plus de 10 ms par écriture, en médiane : une base y sera lente |
 | même machine que les données | si la machine brûle, ces copies aussi : ajoutez un disque ailleurs |
 | ne répond plus depuis … | vérifiez le disque, son câble ou le réseau |
 | n'a pas répondu à une mesure … | il est revenu ; si cela se répète, mêmes vérifications |
@@ -449,3 +486,8 @@ de passe que ces copies contiennent.
 | `R1732` | le service ne repartait pas avec la copie : l'ancien volume est revenu | `ruche logs`, puis une copie plus ancienne |
 | `R1733` | la copie vient d'un cluster | voir [Quand il était dans un cluster](#quand-il-était-dans-un-cluster) |
 | `R1734` | la restauration du serveur s'est arrêtée en route | corriger la cause, relancer la même commande : elle reprend |
+| `R1735` | les volumes d'avant n'ont pas pu être remis ; le service est arrêté | rien n'est effacé : `--annuler`, ou redémarrer Ruche, réessaie |
+| `R1736` | le service a changé depuis l'accord | rien n'a changé pour ses données ; relancer |
+| `R1737` | `ruche.generation` est illisible, ou son numéro est absurde | si ce serveur n'a jamais été remonté ailleurs, effacer ce fichier du dépôt ; la copie suivante le refait |
+| `R1738` | le service a été relancé à la main : ses volumes ne sont pas remis | `ruche stop <service>`, puis relancer la même commande |
+| `R1739` | ce serveur porte une restauration abandonnée | `sudo ruche uninstall --effacer-donnees`, puis `sudo ruche install` |

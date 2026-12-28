@@ -174,6 +174,7 @@ fn main() -> ExitCode {
                 copie,
                 depuis,
                 cluster_perdu,
+                abandonner,
                 data,
                 ..
             } => {
@@ -181,6 +182,7 @@ fn main() -> ExitCode {
                     depuis: depuis.as_deref().map(std::path::Path::new),
                     copie: copie.as_deref(),
                     cluster_perdu: *cluster_perdu,
+                    abandonner: *abandonner,
                     data,
                     socket: &cli.socket,
                 };

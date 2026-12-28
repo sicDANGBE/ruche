@@ -4,7 +4,8 @@
 //! Rien n'est changé dans le dépôt, à part le verrou que restic y pose ; sur un
 //! disque plein ou en lecture seule, la lecture se fait sans lui, et le dit. Les
 //! ordres viennent l'un après l'autre, sauf [`Ordre::Arreter`], entendu pendant
-//! le travail.
+//! le travail : le processus rend alors le verrou, et sort. Tué, il le laisserait,
+//! et restic refuserait d'ouvrir le dépôt pendant 30 minutes.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -55,7 +56,9 @@ pub(super) fn servir(
     std::thread::spawn(move || {
         while let Ok(ordre) = lire(&ecoute) {
             match ordre {
-                Ordre::Arreter => vu.store(true, SeqCst),
+                // Le travail en cours s'arrête, ou il n'y en a plus : la boucle des ordres
+                // finit, et le verrou du dépôt est rendu.
+                Ordre::Arreter => return vu.store(true, SeqCst),
                 o => {
                     let _ = tx.send(o);
                 }

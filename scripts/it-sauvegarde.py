@@ -30,9 +30,9 @@ IMAGES = {
 ICI = "/ruche/sauvegarde"
 COFFRE = "/mnt/coffre"
 REGISTRE = 5000
-# La lecture de la copie peut laisser son verrou, sur une machine chargée : restic refuse alors
-# d'ouvrir le dépôt pendant 30 minutes. À passer à False une fois corrigé : la recette le refusera.
-VERROU_TOLERE = True
+# Un verrou laissé par la lecture d'une copie ferme le dépôt à restic pendant 30 minutes : la
+# recette le refuse. True, seulement pour passer outre et voir la suite.
+VERROU_TOLERE = False
 JETON = "jeton-de-la-recette"
 EXPORT = (
     "pg_dumpall -U postgres --clean --if-exists --restrict-key=ruche"

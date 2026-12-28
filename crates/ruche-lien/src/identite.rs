@@ -129,11 +129,16 @@ impl Identite {
         }
     }
 
-    /// Clé publique d'une identité sauvegardée ; `None` si elle est abîmée.
-    pub fn exportee(octets: &[u8]) -> Option<ClePublique> {
+    /// Une identité sauvegardée, sans rien écrire ; `None` si elle est abîmée.
+    pub fn relire(octets: &[u8]) -> Option<Self> {
         let paire = Ed25519KeyPair::from_pkcs8(octets).ok()?;
         let pkcs8 = octets.to_vec();
-        Some(Self { paire, pkcs8 }.cle())
+        Some(Self { paire, pkcs8 })
+    }
+
+    /// Clé publique d'une identité sauvegardée ; `None` si elle est abîmée.
+    pub fn exportee(octets: &[u8]) -> Option<ClePublique> {
+        Self::relire(octets).map(|i| i.cle())
     }
 
     /// Remet dans `dossier` une identité sauvegardée, à la place de la sienne.

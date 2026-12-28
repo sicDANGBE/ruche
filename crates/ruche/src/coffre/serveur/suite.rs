@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 use super::super::Echec;
 use super::super::etat::{Essai, secondes};
+use super::super::generation;
 use super::super::machine::MACHINE;
 use super::super::reprise::cle;
 use super::super::restaurer::{Coupure, Depuis, Ou, Poste, coupee, jusque, ranger};
@@ -27,12 +28,14 @@ use super::super::service::{
     Coffre, disques, est_une_base, interne, nom_depot, nom_machine, refusee,
 };
 use super::{
-    Attendu, Avancement, BLOB_GENERATION, Etape, MARGE_EPOQUES, PAR, Source, Suite, declare, nom,
-    nombre, rate,
+    Attendu, Avancement, BLOB_GENERATION, Etape, MARGE_EPOQUES, PAR, Source, Suite, abandonnee,
+    declare, engagee, nom, nombre, rate, registre_de,
 };
 
 /// Qui arrête un service parti sans ses volumes : son serveur est perdu.
 const SANS_VOLUMES: [&str; 3] = [PAR, "node evict", "node sauver"];
+
+const NON_REMIS: &str = "relancé à la main avant d'avoir ses volumes : ils n'ont pas été remis";
 
 /// Ce que la commande demande au démon.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -117,8 +120,7 @@ impl Coffre {
             let poste = Poste(dire);
             let (raison, code) = match self.mener_serveur(demande, &poste, recu).await {
                 Ok(v) => {
-                    let bon = |n: &str| v[n].as_array().is_none_or(Vec::is_empty);
-                    let bon = bon("manques") && bon("pas_prets");
+                    let bon = sans_reserve(&v);
                     poste.donner(&v).await;
                     ("terminé".to_owned(), i32::from(!bon))
                 }
@@ -168,7 +170,7 @@ impl Coffre {
         for r in &rendus {
             self.relancer(r).await?;
         }
-        let reste = self.par_ordre(&mut a, poste, &mut coupure).await?;
+        let (reste, pannes) = self.par_ordre(&mut a, poste, &mut coupure).await?;
         let total = reste.len();
         for (i, (spec, candidats)) in reste.into_iter().enumerate() {
             let service = nom(&spec);
@@ -176,10 +178,10 @@ impl Coffre {
                 .avis(format!("{service} ({} sur {total})", i + 1))
                 .await;
             let suite = match self
-                .rendre_un(&spec, &a, candidats, poste, &mut coupure)
+                .rendre_un(&spec, &a, candidats, pannes.is_empty(), poste, &mut coupure)
                 .await
             {
-                Ok(reserve) => Suite::Rendu(reserve),
+                Ok(suite) => suite,
                 Err(e) if coupee(&e) => return Err(e),
                 Err(e) => {
                     ruche_journal::warn!("{service} : pas remonté : {e}");
@@ -187,7 +189,7 @@ impl Coffre {
                     Suite::Manque(e.sans_detail())
                 }
             };
-            let rendu = matches!(suite, Suite::Rendu(_));
+            let rendu = suite.faite();
             let Some(x) = a.services.get_mut(&service) else {
                 continue;
             };
@@ -229,7 +231,7 @@ impl Coffre {
                 pas_prets.push(json!({ "service": nom(&r.spec), "raison": e }));
             }
         }
-        self.bilan(&a, pas_prets)
+        self.bilan(&a, pas_prets, &pannes)
     }
 
     /// L'avancement gardé, ou un neuf pour les volumes d'une machine perdue.
@@ -237,6 +239,7 @@ impl Coffre {
         let garde = Avancement::lire(&self.ici.local)?;
         let v = match (garde, neuf) {
             (None, None) => return Err(rate("aucune n'est commencée ici")),
+            (Some(a), _) if a.etape == Etape::Abandonnee => return Err(abandonnee(&a)),
             (Some(a), _) if a.etape != Etape::Services => {
                 return Err(rate(
                     "l'état n'est pas entièrement posé : arrêtez Ruche, puis relancez la commande",
@@ -253,7 +256,7 @@ impl Coffre {
             return Err(rate("cette machine n'est pas dans un cluster"));
         }
         // Un nombre faux bloquerait ces volumes pour toujours.
-        if v.epoques.values().any(|n| *n > u64::MAX / 4) || v.generation > u64::MAX / 4 {
+        if v.epoques.values().any(|n| *n > u64::MAX / 4) || v.generation > generation::MAX {
             return Err(rate("jetons impossibles"));
         }
         let services = {
@@ -288,7 +291,7 @@ impl Coffre {
                 .unwrap_or_default()
                 .into_iter();
             let mut siens = siens.filter(|d| d.machine == source.machine);
-            siens.try_for_each(|d| super::ecrire_generation(&d.chemin(), n))
+            siens.try_for_each(|d| d.marquer(n))
         });
         if let Err(e) = marquer.await.map_err(rate)? {
             ruche_journal::warn!("génération des copies de « {} » : {e}", v.nom);
@@ -302,6 +305,8 @@ impl Coffre {
             source: v.source,
             limite: v.limite,
             images: BTreeSet::new(),
+            perdues: BTreeMap::new(),
+            reglages: None,
             services,
         };
         a.ecrire(&self.ici.local)?;
@@ -363,7 +368,7 @@ impl Coffre {
 
     fn deja_rendus(&self, a: &Avancement) -> Vec<Rendu> {
         let faits = a.services.iter();
-        let faits = faits.filter(|(_, x)| matches!(x.suite, Suite::Rendu(_)));
+        let faits = faits.filter(|(_, x)| x.suite.faite());
         let rendus = faits.filter_map(|(n, x)| {
             Some(Rendu {
                 spec: self.service(&cle(n)?).ok()?,
@@ -385,15 +390,15 @@ impl Coffre {
     }
 
     /// Services qui restent, chacun avec les dépôts qui ont sa copie : les bases, puis
-    /// les autres, du plus petit au plus gros.
+    /// les autres, du plus petit au plus gros. Avec eux, les disques qui ne se lisent pas.
     async fn par_ordre(
         &self,
         a: &mut Avancement,
         poste: &Poste,
         coupure: &mut Coupure,
-    ) -> Result<Vec<(ServiceSpec, Vec<Depuis>)>, Echec> {
+    ) -> Result<(Vec<(ServiceSpec, Vec<Depuis>)>, Vec<String>), Echec> {
         let restent = a.services.iter();
-        let restent = restent.filter(|(_, x)| !matches!(x.suite, Suite::Rendu(_)));
+        let restent = restent.filter(|(_, x)| !x.suite.faite());
         let noms: Vec<String> = restent.map(|(n, _)| n.clone()).collect();
         let mut specs = vec![];
         for n in &noms {
@@ -406,17 +411,21 @@ impl Coffre {
             }
         }
         let mut copies: BTreeMap<String, Vec<(Depuis, Instantane)>> = BTreeMap::new();
+        let mut pannes: Vec<String> = vec![];
         if specs.iter().any(a_garder) {
             let noms: Vec<String> = specs.iter().map(nom).collect();
-            let mut pannes = vec![];
-            let depots = self.depots(a);
-            let total = depots.len();
-            for d in depots {
-                poste
-                    .avis(format!("lecture du disque « {} »", d.disque.name))
-                    .await;
+            let mut premiere = None;
+            let mut lus = 0;
+            for d in self.depots(a) {
+                let ancien = d.depot.ancien();
+                let quoi = match ancien {
+                    true => "lecture d'un ancien dépôt du disque",
+                    false => "lecture du disque",
+                };
+                poste.avis(format!("{quoi} « {} »", d.disque.name)).await;
                 match coupure.sous(self.copies_de(&d, &noms)).await {
                     Ok(lues) => {
+                        lus += 1;
                         for (n, l) in lues {
                             if let Some(i) = jusque(l, a.limite).pop() {
                                 copies.entry(n).or_default().push((d.clone(), i));
@@ -424,18 +433,22 @@ impl Coffre {
                         }
                     }
                     Err(e) if coupee(&e) => return Err(e),
+                    // Il n'est pas sur ce disque : rien ne dit qu'il y a été.
+                    Err(e) if ancien && e.code == "R1703" => {}
+                    // Rien n'y a jamais été copié.
+                    Err(e) if e.code == "R1726" => {}
                     Err(e) => {
-                        poste
-                            .avis(format!("disque « {} » : {}", d.disque.name, e.texte))
-                            .await;
-                        pannes.push(e);
+                        let dit = format!("disque « {} » : {}", d.disque.name, e.texte);
+                        poste.avis(&dit).await;
+                        if !pannes.contains(&dit) {
+                            pannes.push(dit);
+                        }
+                        premiere = premiere.or(Some(e));
                     }
                 }
             }
             // Sans aucun disque lisible, chaque service échouerait pour la même raison.
-            if pannes.len() == total
-                && let Some(e) = pannes.into_iter().next()
-            {
+            if let Some(e) = premiere.filter(|_| lus == 0) {
                 return Err(e);
             }
         }
@@ -451,11 +464,20 @@ impl Coffre {
             })
             .collect();
         suite.sort_by_key(|(rang, ..)| *rang);
-        Ok(suite.into_iter().map(|(_, s, d)| (s, d)).collect())
+        Ok((suite.into_iter().map(|(_, s, d)| (s, d)).collect(), pannes))
     }
 
-    /// Où chercher : le dépôt de l'ancien serveur, puis ses autres disques branchés.
+    /// Où chercher : le dépôt de l'ancien serveur, ses autres disques branchés, puis leurs
+    /// dépôts d'avant un `cle --renouveler`.
     fn depots(&self, a: &Avancement) -> Vec<Depuis> {
+        // Avant de lire l'état ici : elle le lit aussi.
+        let anciens = {
+            let declares: Vec<_> = disques(&self.state.read()).cloned().collect();
+            declares
+                .iter()
+                .flat_map(|d| self.anciens(d))
+                .collect::<Vec<_>>()
+        };
         let state = self.state.read();
         let connu = declare(&state, &a.source);
         let source = Depuis {
@@ -470,29 +492,55 @@ impl Coffre {
                 disque: d.clone(),
                 depot: Ou::Ici,
             }));
+            // Déjà le premier, quand l'état en vient.
+            let source = |d: &Depuis| {
+                let Lieu::Vm { dossier, .. } = &d.disque.lieu;
+                a.source.dossier.as_path() == dossier
+                    && matches!(d.depot, Ou::Ancien(n) if n == a.source.numero)
+            };
+            tous.extend(anciens.into_iter().filter(|d| !source(d)));
+        } else {
+            let numeros = crate::keyring::anciens_depots(&state, a.source.machine).into_iter();
+            let numeros = numeros.filter(|n| *n != a.source.numero);
+            let anciens = numeros.map(|numero| Depuis {
+                disque: tous[0].disque.clone(),
+                depot: Ou::Serveur(Source {
+                    numero,
+                    // L'état n'en a que la clé : elle suffit à le reconnaître.
+                    id: String::new(),
+                    ..a.source.clone()
+                }),
+            });
+            let anciens: Vec<_> = anciens.collect();
+            tous.extend(anciens);
         }
         tous
     }
 
-    /// Rend ses volumes à un service arrêté. Ce qu'il faut en savoir, s'il y a.
+    /// Rend ses volumes à un service arrêté. `lus` : tous les disques se lisent.
     async fn rendre_un(
         &self,
         s: &ServiceSpec,
         a: &Avancement,
         candidats: Vec<Depuis>,
+        lus: bool,
         poste: &Poste,
         coupure: &mut Coupure,
-    ) -> Result<Option<String>, Echec> {
+    ) -> Result<Suite, Echec> {
         let service = nom(s);
         if !a_garder(s) {
-            return Ok(None);
+            return Ok(Suite::Rendu(None));
         }
-        let attendu = a.services.get(&service).is_some_and(|x| x.relancer);
-        if attendu && self.state.read().stopped(&s.namespace, &s.name).is_none() {
-            // Ce qu'il a écrit depuis serait perdu.
-            return Ok(Some(
-                "relancé à la main avant d'avoir ses volumes : ils n'ont pas été remis ; `ruche restaurer` le fait".into(),
-            ));
+        if self.state.read().stopped(&s.namespace, &s.name).is_none() {
+            return Ok(if self.annulable(&service).is_some() {
+                // `ruche restaurer <service>` les a remis depuis.
+                Suite::Rendu(None)
+            } else if candidats.is_empty() && lus {
+                Suite::Incomplet("relancé sans ses données : il n'en a aucune copie".into())
+            } else {
+                // Ce qu'il a écrit depuis serait perdu.
+                Suite::NonRemis(NON_REMIS.into())
+            });
         }
         if candidats.is_empty() {
             return Err(Echec::new("R1726", "aucune copie de ce service"));
@@ -507,58 +555,95 @@ impl Coffre {
         let prete = self.preparer(s, &r, candidats, a.limite, poste, coupure);
         let p = prete.await?;
         place.lancer()?;
-        let dit = p.manque().into_iter().chain(p.alertes.iter().cloned());
-        let dit: Vec<String> = dit.collect();
-        self.mettre(s, &p, poste, coupure).await?;
-        Ok((!dit.is_empty()).then(|| dit.join(" ; ")))
+        let manque = p.manque();
+        let dit: Vec<String> = manque.iter().chain(&p.alertes).cloned().collect();
+        let dit = (!dit.is_empty()).then(|| dit.join(" ; "));
+        match self.mettre_arrete(s, &p, poste, coupure).await {
+            Ok(_) => Ok(match (manque, dit) {
+                (Some(_), Some(dit)) => Suite::Incomplet(dit),
+                (_, dit) => Suite::Rendu(dit),
+            }),
+            // Relancé pendant que ses volumes se préparaient.
+            Err(e) if e.code == "R1738" => Ok(Suite::NonRemis(NON_REMIS.into())),
+            Err(e) => Err(e),
+        }
     }
 
-    fn bilan(&self, a: &Avancement, pas_prets: Vec<Value>) -> Result<Value, Echec> {
-        let (mut rendus, mut reserves, mut manques) = (0, vec![], vec![]);
+    fn bilan(
+        &self,
+        a: &Avancement,
+        pas_prets: Vec<Value>,
+        pannes: &[String],
+    ) -> Result<Value, Echec> {
+        let mut rendus = 0;
+        let (mut reserves, mut incomplets) = (vec![], vec![]);
+        let (mut non_remis, mut manques) = (vec![], vec![]);
         for (n, x) in &a.services {
+            let dit = |raison: &str| json!({ "service": n, "raison": raison });
+            rendus += usize::from(x.suite.faite());
             match &x.suite {
-                Suite::Rendu(dit) => {
-                    rendus += 1;
-                    let dit = dit.iter().map(|d| json!({ "service": n, "raison": d }));
-                    reserves.extend(dit);
-                }
+                Suite::Rendu(quoi) => reserves.extend(quoi.as_deref().map(dit)),
+                Suite::Incomplet(quoi) => incomplets.push(dit(quoi)),
+                Suite::NonRemis(quoi) => non_remis.push(dit(quoi)),
                 Suite::Manque(e) => {
                     manques.push(json!({ "service": n, "code": e.code, "raison": e.texte }));
                 }
-                Suite::Attend => manques.push(json!({ "service": n, "raison": "pas essayé" })),
+                Suite::Attend => manques.push(dit("pas essayé")),
             }
         }
-        if manques.is_empty() && a.images.is_empty() {
+        if !a.reste() && a.images.is_empty() {
             Avancement::effacer(&self.ici.local)?;
         }
         let state = self.state.read();
         let arretes = specs(&state).into_iter().filter(|s| {
             let x = a.services.get(&nom(s));
-            x.is_some_and(|x| !x.relancer && matches!(x.suite, Suite::Rendu(_)))
-                && state.stopped(&s.namespace, &s.name).is_some()
+            x.is_some_and(|x| x.suite.faite()) && state.stopped(&s.namespace, &s.name).is_some()
         });
         ruche_journal::info!(
-            "serveur « {} » remonté : {rendus} service(s), {} en échec",
+            "serveur « {} » remonté : {rendus} service(s), {} pas remis",
             a.nom,
-            manques.len()
+            manques.len() + non_remis.len()
         );
         Ok(json!({
             "fait": format!("« {} »", a.nom),
             "volumes_seuls": a.volumes_seuls,
             "rendus": rendus,
             "reserves": reserves,
+            "incomplets": incomplets,
+            "non_remis": non_remis,
             "manques": manques,
             "pas_prets": pas_prets,
             "arretes": arretes.map(nom).collect::<Vec<_>>(),
             "images": a.images,
+            "perdues": a.perdues,
+            "pannes": pannes,
             "fini": secondes(SystemTime::now()),
         }))
     }
 }
 
+/// Vrai si tout est revenu. Un autre disque en panne se nomme, sans plus.
+fn sans_reserve(bilan: &Value) -> bool {
+    let vide = |n: &str| match &bilan[n] {
+        Value::Array(l) => l.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => true,
+    };
+    [
+        "manques",
+        "non_remis",
+        "incomplets",
+        "pas_prets",
+        "images",
+        "perdues",
+    ]
+    .into_iter()
+    .all(vide)
+}
+
 /// Ce que la commande regarde avant de remplacer quoi que ce soit.
 pub(super) fn vue(node: &StateNode, local: &Local) -> Value {
-    let avancement = Avancement::lire(local);
+    let avancement = Avancement::lire(local).ok().flatten();
     let ici = node.vue().map_or(0, |v| v.id);
     let sert = node.sert();
     let state = node.read();
@@ -572,14 +657,17 @@ pub(super) fn vue(node: &StateNode, local: &Local) -> Value {
         "services": specs(&state).into_iter().map(nom).collect::<Vec<_>>(),
         "objets": objets.collect::<Vec<_>>(),
         "generation": nombre(state.blob(BLOB_GENERATION).unwrap_or_default()),
-        "avancement": avancement.ok().flatten(),
+        // Son nom ne dit pas quelle machine c'est : deux peuvent avoir le même.
+        "cle": registre_de(&state).and_then(|r| Some(r.numero(ici)?.cle.to_string())),
+        "engagee": avancement.as_ref().is_some_and(|a| engagee(&state, a)),
+        "avancement": avancement,
     })
 }
 
 impl Avancement {
     fn reste(&self) -> bool {
         let mut tous = self.services.values();
-        tous.any(|x| !matches!(x.suite, Suite::Rendu(_)))
+        tous.any(|x| !x.suite.faite())
     }
 }
 

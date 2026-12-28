@@ -43,15 +43,26 @@ impl Neuf {
 
     /// Pose l'état de l'ancien, comme la commande.
     async fn poser(&self, e: &Essais, c: &Contenu, perdu: bool) -> Result<Vec<String>, Echec> {
+        self.poser_coupee(e, c, perdu, 0).await
+    }
+
+    /// De même, tué juste avant sa `coupure`-ième écriture.
+    async fn poser_coupee(
+        &self,
+        e: &Essais,
+        c: &Contenu,
+        perdu: bool,
+        coupure: usize,
+    ) -> Result<Vec<String>, Echec> {
         let p = self.place().await;
-        let mut fait = p.poser(c, perdu, "uid:0").await;
-        if fait.is_ok() {
+        p.coupure.store(coupure, SeqCst);
+        let fait = async {
+            p.poser(c, perdu, "uid:0").await?;
             let parts = crate::keyring::parse(&e.env.shares[1..]).unwrap();
-            let refusees = p.images(&Lanceur::Fil, &parts, c).await;
-            if let Err(x) = refusees {
-                fait = Err(x);
-            }
-        }
+            p.images(&Lanceur::Fil, &parts, c).await?;
+            p.marquer()
+        };
+        let fait = fait.await;
         p.fermer().await;
         fait
     }
@@ -316,6 +327,7 @@ async fn interrupted_restore_resumes() {
         // Le démon attend la fin de cette étape.
         m.ring.unlock(&e.env.shares[..2]).unwrap();
         assert_eq!(m.suite(Value::Null).await.0["code"], "R1734");
+        assert!(crate::coffre::serveur::demarrage(&m.state, &m.local).is_err());
         m.eteindre().await;
     }
     neuf.poser(&e, &c, false).await.unwrap();
@@ -379,9 +391,11 @@ async fn one_failed_service_does_not_stop_the_others() {
     m.ordre(Command::start(&k, &"jamais".parse().unwrap()))
         .await;
     let (v, code) = m.suite(Value::Null).await;
-    assert_eq!((code, &v["rendus"]), (0, &json!(2)), "{v}");
-    assert_eq!(noms(&v["reserves"]), ["m/jamais"], "{v}");
+    // Il tourne, sans données, et aucune copie n'y changera rien.
+    assert_eq!((code, &v["rendus"]), (1, &json!(2)), "{v}");
+    assert_eq!(noms(&v["incomplets"]), ["m/jamais"], "{v}");
     assert_eq!(m.lu("site").as_deref(), Some("ecrit depuis"));
+    assert_eq!(m.coffre.serveur()["avancement"], Value::Null);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -578,7 +592,7 @@ async fn volumes_d_un_cluster(rekey: bool) {
         copie: c.copie.id.to_string(),
         source: c.source.clone(),
         limite: c.limite,
-        generation: c.generation(),
+        generation: c.generation().unwrap(),
         epoques,
     };
     let demande = json!({ "volumes": volumes });
@@ -601,4 +615,348 @@ impl Essais {
     fn volume(&self, service: &str) -> PathBuf {
         self.hote.volumes.join(format!("m_{service}/v"))
     }
+}
+
+impl Essais {
+    /// Un service sans volume, d'une image faite ici, avec une grosse couche.
+    async fn image_locale(&self) -> String {
+        let images = crate::driver::Paths::under(self.env.dir.path()).images;
+        let poser = |octets: &[u8]| {
+            use sha2::Digest;
+            let h = hex::encode(sha2::Sha256::digest(octets));
+            std::fs::write(images.join("blobs/sha256").join(&h), octets).unwrap();
+            format!("sha256:{h}")
+        };
+        // Au hasard, pour qu'elle prenne plusieurs paquets.
+        let mut couche = vec![0u8; 48 << 20];
+        let source = ring::rand::SystemRandom::new();
+        ring::rand::SecureRandom::fill(&source, &mut couche).unwrap();
+        let couche = poser(&couche);
+        let config = poser(br#"{"config":{"Cmd":["srv"]}}"#);
+        let m = json!({ "config": { "digest": config }, "layers": [{ "digest": couche, "size": 48 << 20 }] });
+        let digest = poser(m.to_string().as_bytes());
+        let fiche =
+            json!({ "manifest": digest, "config": config, "layers": [couche], "local": ["m"] });
+        let hex = &digest["sha256:".len()..];
+        let nom = images.join("images/sha256").join(format!("{hex}.json"));
+        std::fs::write(nom, fiche.to_string()).unwrap();
+        self.poser(&format!(
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"m\"\n[image]\nref = \"local/m@{digest}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n",
+        ))
+        .await;
+        digest
+    }
+
+    /// Abîme la fin des gros paquets : celle des images, qui suivent l'état.
+    fn abimer_images(&self) {
+        let mut n = 0;
+        for d in std::fs::read_dir(self.depot().join("data")).unwrap() {
+            for f in std::fs::read_dir(d.unwrap().path()).unwrap() {
+                let p = f.unwrap().path();
+                let mut b = std::fs::read(&p).unwrap();
+                if b.len() > 4 << 20 {
+                    let ou = b.len() * 3 / 4;
+                    b[ou] ^= 0xff;
+                    std::fs::remove_file(&p).unwrap();
+                    std::fs::write(&p, b).unwrap();
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 0);
+    }
+}
+
+/// Des images perdues se disent ; tout le reste revient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_image_archive_does_not_stop_the_restore() {
+    let e = Essais::new().await;
+    e.garni("site", "bonjour").await;
+    let image = e.image_locale().await;
+    e.etat_copie().await;
+    e.abimer_images();
+    let neuf = Neuf::new().await;
+    neuf.poser(&e, &e.contenu(None).await, false).await.unwrap();
+    let m = neuf.demarrer().await;
+    m.ring.unlock(&e.env.shares[..2]).unwrap();
+    let (v, code) = m.suite(Value::Null).await;
+    assert_eq!((code, &v["rendus"]), (1, &json!(2)), "{v}");
+    assert_eq!(m.lu("site").as_deref(), Some("bonjour"));
+    assert!(v["perdues"][&image].is_string(), "{v}");
+}
+
+/// Un lien sur le disque de sauvegarde ne fait rien écrire ailleurs, et rien lire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn links_on_the_backup_disk_are_never_followed() {
+    use std::os::unix::fs::symlink;
+    let e = Essais::new().await;
+    e.garni("site", "bonjour").await;
+    e.etat_copie().await;
+    let c = e.contenu(None).await;
+    let victime = e.env.dir.path().join("victime");
+    std::fs::write(&victime, "7\n").unwrap();
+    let g = e.depot().join(GENERATION);
+    std::fs::remove_file(&g).unwrap();
+    symlink(&victime, &g).unwrap();
+    symlink(&victime, e.depot().join("ruche.generation.neuf")).unwrap();
+    // Le dépôt d'à côté est tout entier un lien.
+    let ailleurs = e.env.dir.path().join("ailleurs");
+    std::fs::create_dir(&ailleurs).unwrap();
+    std::fs::write(ailleurs.join("config"), "").unwrap();
+    symlink(&ailleurs, e.disque.path().join("machine-1-9")).unwrap();
+    assert_eq!(trouver(e.disque.path()).unwrap().len(), 1);
+
+    let neuf = Neuf::new().await;
+    neuf.poser(&e, &c, false).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&victime).unwrap(), "7\n");
+    assert!(!ailleurs.join(GENERATION).exists());
+    assert!(g.symlink_metadata().unwrap().is_file());
+    assert_eq!(e.generation(), "1\n", "le lien n'a pas été lu");
+}
+
+/// Tuée avant chacune de ses écritures, seule ou pour un cluster perdu : tant que l'état
+/// n'est pas posé, les disques sont intacts et une autre copie est permise ; ensuite, la
+/// même commande finit, et l'abandon rend ses disques à l'ancien serveur.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_at_any_write_it_finishes_or_gives_up() {
+    for perdu in [false, true] {
+        let e = Essais::new().await;
+        Identite::ouvrir(e.env.dir.path()).unwrap();
+        e.garni("site", "bonjour").await;
+        if perdu {
+            e.en_cluster().await;
+        }
+        let ancienne = e.etat_copie().await.id.to_string();
+        e.etat_copie().await;
+        let (c, autre) = (e.contenu(None).await, e.contenu(Some(&ancienne)).await);
+        let (mut coupure, mut avant, mut apres) = (1, 0, 0);
+        loop {
+            let ou = format!("cluster {perdu}, écriture {coupure}");
+            let [finie, laissee] = [Neuf::new().await, Neuf::new().await];
+            let r = finie.poser_coupee(&e, &c, perdu, coupure).await;
+            if r.is_ok() {
+                e.regler_generation(0);
+                break;
+            }
+            let p = finie.place().await;
+            let engagee = p.engagee().unwrap();
+            p.fermer().await;
+            match engagee {
+                None => {
+                    avant += 1;
+                    assert_eq!(e.generation(), "0\n", "{ou}");
+                    finie.poser(&e, &autre, perdu).await.expect(&ou);
+                }
+                Some(_) => {
+                    apres += 1;
+                    let r = finie.poser(&e, &autre, perdu).await;
+                    // Une fois tout posé, il n'y a plus rien à refuser.
+                    let fini = r.is_ok();
+                    assert!(fini || r.unwrap_err().texte.contains("elle seule"), "{ou}");
+                    finie.poser(&e, &c, perdu).await.expect(&ou);
+                }
+            }
+            assert_eq!(e.generation(), "1\n", "{ou}");
+            let m = finie.demarrer().await;
+            crate::coffre::serveur::demarrage(&m.state, &m.local).expect(&ou);
+            m.ring.unlock(&e.env.shares[..2]).expect(&ou);
+            let (v, fin) = m.suite(Value::Null).await;
+            assert_eq!(fin, 0, "{ou} : {v}");
+            assert_eq!(m.lu("site").as_deref(), Some("bonjour"), "{ou}");
+            let id = |d: &Path| Identite::ouvrir(d).unwrap().cle();
+            assert_eq!(id(finie.dir.path()), id(e.env.dir.path()), "{ou}");
+            m.eteindre().await;
+            // Trop tard : `site` a repris.
+            let p = finie.place().await;
+            assert_eq!(code(p.abandonnable()), "R1734", "{ou}");
+            p.fermer().await;
+
+            e.regler_generation(0);
+            laissee
+                .poser_coupee(&e, &c, perdu, coupure)
+                .await
+                .unwrap_err();
+            let p = laissee.place().await;
+            let engagee = p.engagee().unwrap().is_some();
+            if p.avancement().unwrap().is_some() {
+                assert_eq!(p.abandonner().unwrap(), Vec::<String>::new(), "{ou}");
+            }
+            let reste = p.avancement().unwrap().map(|a| a.etape);
+            assert_eq!(reste, engagee.then_some(Etape::Abandonnee), "{ou}");
+            p.fermer().await;
+            assert_eq!(e.generation(), "0\n", "{ou}");
+            assert!(
+                e.coffre.copier(&cle_de("site")).await.unwrap()[0]
+                    .resultat
+                    .is_ok()
+            );
+            if engagee {
+                // Ce Ruche-ci n'est plus à personne.
+                assert_eq!(code(laissee.poser(&e, &c, perdu).await), "R1739");
+                let m = laissee.demarrer().await;
+                m.ring.unlock(&e.env.shares[..2]).unwrap();
+                assert_eq!(m.suite(Value::Null).await.0["code"], "R1739", "{ou}");
+                let faits = m.coffre.copier_etat().await.unwrap();
+                assert_eq!(code(faits[0].resultat.clone()), "R1739", "{ou}");
+            }
+            coupure += 1;
+        }
+        assert!(avant >= 3 && apres >= 6, "{avant} avant, {apres} après");
+    }
+}
+
+impl Essais {
+    fn regler_generation(&self, n: u64) {
+        std::fs::write(self.depot().join(GENERATION), format!("{n}\n")).unwrap();
+    }
+}
+
+/// Un numéro abîmé n'est pas un autre serveur ; un numéro impossible ne se suit pas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn odd_generation_is_not_a_replacement() {
+    let e = Essais::new().await;
+    e.garni("site", "bonjour").await;
+    e.etat_copie().await;
+    let f = e.depot().join(GENERATION);
+    std::fs::write(&f, "18446744073709551615\n").unwrap();
+    assert_eq!(code(e.copier("site").await), "R1737");
+    assert!(!e.coffre.remplacee());
+    let c = e.contenu(None).await;
+    assert_eq!(code(c.generation()), "R1737");
+    std::fs::write(&f, "abime").unwrap();
+    assert_eq!(code(e.copier("site").await), "R1737");
+    assert!(!e.coffre.remplacee());
+    assert_eq!(c.generation().unwrap(), 1);
+    assert!(c.a_savoir()[0].contains("illisible"), "{:?}", c.a_savoir());
+    std::fs::remove_file(&f).unwrap();
+    e.copier("site").await.unwrap();
+}
+
+/// Un disque de l'ancien serveur, pas branché : dit avant, et à la fin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_disk_is_named() {
+    let e = Essais::new().await;
+    e.garni("site", "bonjour").await;
+    let usb = tempfile::tempdir_in("/dev/shm").unwrap();
+    e.declarer_disque("usb", usb.path()).await;
+    e.coffre.copier_etat().await.unwrap();
+    e.coffre.copier_etat().await.unwrap();
+    let c = e.contenu(None).await;
+    assert_eq!(c.a_savoir(), Vec::<String>::new());
+    std::fs::remove_dir_all(usb.path().join("machine-1-1")).unwrap();
+    assert!(c.a_savoir()[0].contains("« usb »"), "{:?}", c.a_savoir());
+    let neuf = Neuf::new().await;
+    let rates = neuf.poser(&e, &c, false).await.unwrap();
+    assert!(rates[0].contains("« usb »"), "{rates:?}");
+    // La panne d'un autre disque se nomme, et n'est pas un échec.
+    let m = neuf.demarrer().await;
+    m.ring.unlock(&e.env.shares[..2]).unwrap();
+    let (v, code) = m.suite(Value::Null).await;
+    assert_eq!(code, 0, "{v}");
+    assert!(v["pannes"][0].as_str().unwrap().contains("« usb »"), "{v}");
+}
+
+/// Relancé à la main : ses volumes ne sont pas remis, et la commande ne dit pas « ✓ ».
+/// Arrêté, il les retrouve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_started_by_hand_is_not_called_restored() {
+    let e = Essais::new().await;
+    e.garni("site", "bonjour").await;
+    e.garni("autre", "salut").await;
+    e.etat_copie().await;
+    let neuf = Neuf::new().await;
+    neuf.poser(&e, &e.contenu(None).await, false).await.unwrap();
+    let m = neuf.demarrer().await;
+    m.ring.unlock(&e.env.shares[..2]).unwrap();
+    let (k, site): (NamespacePath, ruche_core::Name) =
+        ("m".parse().unwrap(), "site".parse().unwrap());
+    m.ordre(Command::start(&k, &site)).await;
+    for _ in 0..2 {
+        let (v, code) = m.suite(Value::Null).await;
+        assert_eq!((code, noms(&v["non_remis"])), (1, vec!["m/site"]), "{v}");
+        assert_eq!(v["rendus"], 1, "{v}");
+        assert_eq!(m.lu("site"), None);
+        assert_ne!(m.coffre.serveur()["avancement"], Value::Null);
+    }
+    m.ordre(Command::stop(&k, &site, "marie")).await;
+    let (v, code) = m.suite(Value::Null).await;
+    assert_eq!((code, &v["rendus"]), (0, &json!(2)), "{v}");
+    assert_eq!(m.lu("site").as_deref(), Some("bonjour"));
+    assert_eq!(v["arretes"], json!(["m/site"]), "à relancer par marie");
+    assert_eq!(m.coffre.serveur()["avancement"], Value::Null);
+}
+
+/// Relancé pendant que ses volumes se préparent : vu juste avant l'échange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_started_during_its_restore_keeps_what_it_wrote() {
+    let e = Essais::new().await;
+    e.garni("site", "bonjour").await;
+    e.etat_copie().await;
+    let neuf = Neuf::new().await;
+    neuf.poser(&e, &e.contenu(None).await, false).await.unwrap();
+    let m = neuf.demarrer().await;
+    m.ring.unlock(&e.env.shares[..2]).unwrap();
+    // Une copie tient son tour : l'échange attend, volumes prêts.
+    let tour = m.coffre.file("service m/site").lock_owned().await;
+    let mut l = m.coffre.clone().remonter(Value::Null);
+    super::restaurer::avis(&mut l, "attente de sa fin").await;
+    m.ordre(Command::start(
+        &"m".parse().unwrap(),
+        &"site".parse().unwrap(),
+    ))
+    .await;
+    drop(tour);
+    let (v, code) = suite(&mut l).await;
+    assert_eq!(
+        (code, noms(&v["non_remis"])),
+        (Some(1), vec!["m/site"]),
+        "{v}"
+    );
+    assert_eq!(m.lu("site"), None);
+}
+
+/// Des fichiers manquent dans la copie : le service revient, la commande le dit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_copy_is_not_a_success() {
+    let e = Essais::new().await;
+    e.garni("site", "bonjour").await;
+    e.etat_copie().await;
+    let neuf = Neuf::new().await;
+    neuf.poser(&e, &e.contenu(None).await, false).await.unwrap();
+    super::restaurer::abimer_contenu(&e).await;
+    let m = neuf.demarrer().await;
+    m.ring.unlock(&e.env.shares[..2]).unwrap();
+    let (v, code) = m.suite(Value::Null).await;
+    assert_eq!((code, noms(&v["incomplets"])), (1, vec!["m/site"]), "{v}");
+}
+
+/// La dernière copie d'un service, et même de l'état, est d'avant un
+/// `cle --renouveler`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_from_before_a_renewal_come_back() {
+    let e = Essais::new().await;
+    e.garni("site", "bonjour").await;
+    e.garni("autre", "vieux").await;
+    e.coffre.renouveler().await.unwrap();
+    e.garni("autre", "neuf").await;
+    e.etat_copie().await;
+    let parts = crate::keyring::parse(&e.env.shares[..2]).unwrap();
+    let depots = trouver(e.disque.path()).unwrap();
+    assert_eq!((depots.len(), depots[0].numero), (2, 2));
+    let mut c = Contenu::lire(&Lanceur::Fil, &depots[0], &parts, None)
+        .await
+        .unwrap();
+    assert!(!c.copies.contains_key("m/site"));
+    c.completer(&Lanceur::Fil, &depots[1], &parts)
+        .await
+        .unwrap();
+    assert!(c.copies.contains_key("m/site"));
+    let neuf = Neuf::new().await;
+    neuf.poser(&e, &c, false).await.unwrap();
+    let m = neuf.demarrer().await;
+    m.ring.unlock(&e.env.shares[..2]).unwrap();
+    let (v, code) = m.suite(Value::Null).await;
+    assert_eq!((code, &v["rendus"]), (0, &json!(2)), "{v}");
+    assert_eq!(m.lu("site").as_deref(), Some("bonjour"));
+    assert_eq!(m.lu("autre").as_deref(), Some("neuf"));
 }

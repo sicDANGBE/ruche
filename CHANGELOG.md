@@ -39,6 +39,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - **`ruche restaurer --machine --depuis <dossier du disque>`** remonte un serveur perdu sur un Ruche
   neuf, avec 2 parts de l'ancien : état, secrets, certificats, images, puis chaque service et ses
   volumes. Coupée, elle reprend ; un service en échec n'arrête pas les autres et le bilan le nomme.
+  `--abandonner` y renonce tant qu'aucun service n'est revenu, et rend ses disques à l'ancien.
   L'ancien serveur, s'il se rallume, n'écrit plus sur ces copies et `ruche status` le dit. Dans un
   cluster qui marche encore, seuls les volumes perdus reviennent.
   [Guide](docs/guide-sauvegarde.md#5-déménager-sur-un-serveur-neuf).

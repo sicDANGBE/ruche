@@ -43,6 +43,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::generation::{self, Lue};
 use super::veille::{Battement, Surveille};
 use super::{Echec, cle, lecture};
 
@@ -516,35 +517,50 @@ fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<Depot, Echec
     if o.attendu.as_ref().is_some_and(|id| id != depot.id()) {
         return Err(mauvais_disque(&place.nom));
     }
-    let lu = lire_petit(&support, GENERATION).map_err(rate)?;
-    let texte = lu.as_deref().map(String::from_utf8_lossy);
-    let sur_disque = match texte.as_deref().map(|t| t.trim().parse::<u64>()) {
-        None => 0,
-        Some(Ok(n)) => n,
-        Some(Err(_)) => {
+    let lue = match support.lire_tout(GENERATION, 4 << 10) {
+        Ok(b) => generation::comprendre(&b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Lue::Absente,
+        // Trop long, ou pas un fichier ordinaire : il n'est pas de nous.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::FileTooLarge | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Lue::Illisible
+        }
+        Err(e) => return Err(rate(e)),
+    };
+    match lue {
+        Lue::Numero(n) if n == o.generation => {}
+        Lue::Numero(n) if n > o.generation => {
             return Err(Echec::new(
                 "R1713",
-                format!("`{GENERATION}` illisible sur le disque « {} »", place.nom),
+                format!(
+                    "les copies du disque « {} » sont à la génération {n}, cette machine à la {} : elles ont été restaurées ailleurs",
+                    place.nom, o.generation
+                ),
             ));
         }
-    };
-    if sur_disque > o.generation {
-        return Err(Echec::new(
-            "R1713",
-            format!(
-                "les copies du disque « {} » sont à la génération {sur_disque}, cette machine à la {} : elles ont été restaurées ailleurs",
-                place.nom, o.generation
-            ),
-        ));
-    }
-    if lu.is_none() || sur_disque != o.generation {
-        let n = format!("{}\n", o.generation);
-        support.ecrire(GENERATION, n.as_bytes()).map_err(rate)?;
+        // Ni l'un ni l'autre ne dit qu'un autre serveur a repris ces copies.
+        Lue::Illisible | Lue::Absurde => return Err(illisible(&place.nom)),
+        Lue::Numero(_) | Lue::Absente => {
+            let n = format!("{}\n", o.generation);
+            support.ecrire(GENERATION, n.as_bytes()).map_err(rate)?;
+        }
     }
     if lire_petit(&support, cle::FICHIER).map_err(rate)?.as_deref() != Some(&o.cle[..]) {
         support.ecrire(cle::FICHIER, &o.cle).map_err(rate)?;
     }
     Ok(depot)
+}
+
+/// `ruche.generation` n'est pas un numéro de Ruche.
+pub(super) fn illisible(disque: &str) -> Echec {
+    Echec::new(
+        "R1737",
+        format!("`{GENERATION}` du disque « {disque} » n'est pas un numéro de Ruche"),
+    )
 }
 
 /// Un de nos fichiers ; trop long, il n'est pas de nous.

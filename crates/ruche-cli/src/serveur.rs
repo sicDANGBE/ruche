@@ -90,6 +90,19 @@ pub fn montrer(v: &Value) -> String {
         "Images qui manqueront, leurs services ne démarreront pas sans elles :",
         &v["images"],
     );
+    alerte(
+        &mut t,
+        &format!("Si « {nom} » se rallume, il pourra encore écrire sur ce qui suit :"),
+        &v["disques"],
+    );
+    if let Some(p) = v["recent"].as_str() {
+        t.push_str(&format!(
+            "\n⚠ Cette copie vient d'avant un `ruche sauvegarde cle --renouveler`. Le dépôt en service depuis,\n  \
+             {}, n'a pas de copie de l'état : les services reviendront à leur dernière copie d'avant.\n  \
+             Ce qu'il a de plus récent se lit avec restic : `ruche sauvegarde cle --depuis {0}` donne son mot de passe.\n",
+            printable(p)
+        ));
+    }
     if let Some(p) = v["porteuse"].as_str() {
         t.push_str(&format!(
             "\n⚠ Copie faite sur « {nom} », mais les services tournaient sur « {} » : ses copies à elle ont leurs données.\n",
@@ -194,12 +207,17 @@ fn bilan(v: &Value) -> String {
     let n = v["rendus"].as_u64().unwrap_or_default();
     let nom = printable(text(&v["fait"]));
     let (manques, pas_prets) = (liste(&v["manques"]), liste(&v["pas_prets"]));
-    let mut t = match (manques.is_empty(), v["volumes_seuls"] == true) {
-        (true, false) => format!("✓ {nom} est remonté, avec {n} service(s)\n"),
-        (true, true) => format!("✓ volumes de {nom} revenus pour {n} service(s)\n"),
-        (false, _) => format!(
+    let (incomplets, non_remis) = (liste(&v["incomplets"]), liste(&v["non_remis"]));
+    let perdues = v["perdues"].as_object().filter(|p| !p.is_empty());
+    let absents = manques.len() + non_remis.len();
+    let reserve = !incomplets.is_empty() || !liste(&v["images"]).is_empty() || perdues.is_some();
+    let mut t = match (absents, reserve, v["volumes_seuls"] == true) {
+        (0, false, false) => format!("✓ {nom} est remonté, avec {n} service(s)\n"),
+        (0, false, true) => format!("✓ volumes de {nom} revenus pour {n} service(s)\n"),
+        (0, true, _) => format!("⚠ {nom} est remonté, mais tout n'est pas revenu\n"),
+        _ => format!(
             "⚠ {nom} n'est pas entièrement remonté : {n} service(s) sur {}\n",
-            n as usize + manques.len()
+            n as usize + absents
         ),
     };
     let mut ligne = |titre: &str, l: &[Value]| {
@@ -217,11 +235,13 @@ fn bilan(v: &Value) -> String {
         }
     };
     ligne("Restent arrêtés, sans leurs données :", manques);
+    ligne("Tournent sans leurs données :", non_remis);
+    ligne("Rendus, mais des données manquent :", incomplets);
     ligne("Rendus, mais pas prêts :", pas_prets);
     ligne("À contrôler :", liste(&v["reserves"]));
     if !liste(&v["arretes"]).is_empty() {
         t.push_str(&format!(
-            "\nArrêtés avant la copie, ils le restent : {}\n",
+            "\nArrêtés par quelqu'un, ils le restent : {}\n",
             mots(&v["arretes"])
         ));
     }
@@ -230,6 +250,27 @@ fn bilan(v: &Value) -> String {
             "\nImages pas complétées : {}\n",
             mots(&v["images"])
         ));
+    }
+    if let Some(p) = perdues {
+        t.push_str("\nImages perdues, à refaire ici avant de relancer leurs services :\n");
+        for (i, raison) in p {
+            t.push_str(&format!(
+                "  {} : {}\n",
+                printable(i),
+                printable(text(raison))
+            ));
+        }
+    }
+    if !liste(&v["pannes"]).is_empty() {
+        t.push_str("\nDisques qui n'ont pas pu être lus :\n");
+        for p in liste(&v["pannes"]) {
+            t.push_str(&format!("  {}\n", printable(text(p))));
+        }
+    }
+    if !non_remis.is_empty() {
+        t.push_str(
+            "\nPour leur rendre leurs données : `ruche stop`, puis la même commande. Ce qu'ils ont écrit\ndepuis est gardé 7 jours, et `ruche restaurer <service> --annuler` y revient.\n",
+        );
     }
     if !manques.is_empty() {
         t.push_str(
@@ -289,6 +330,13 @@ mod tests {
             assert!(t.contains(m), "{m} : {t}");
         }
         let mut v = copie();
+        v["disques"] = json!(["disque « usb » : pas branché"]);
+        v["recent"] = json!("/mnt/coffre/machine-1-2");
+        let t = montrer(&v);
+        for m in ["« usb »", "cle --depuis /mnt/coffre/machine-1-2"] {
+            assert!(t.contains(m), "{m} : {t}");
+        }
+        let mut v = copie();
         v["volumes_seuls"] = json!(true);
         v["gardes"] = json!(["m/vivant"]);
         let t = montrer(&v);
@@ -313,6 +361,29 @@ mod tests {
         ] {
             assert!(t.contains(m), "{m} : {t}");
         }
+        // Rien n'a échoué, mais des données manquent : ce n'est pas un succès.
+        let dit = |cle: &str, quoi: Value| {
+            let mut v = json!({ "fait": "« vieux »", "rendus": 2 });
+            v[cle] = quoi;
+            bilan(&v)
+        };
+        let un = |raison: &str| json!([{ "service": "m/a", "raison": raison }]);
+        for (t, mot) in [
+            (
+                dit("incomplets", un("copie incomplète")),
+                "copie incomplète",
+            ),
+            (dit("non_remis", un("relancé à la main")), "`ruche stop`"),
+            (dit("images", json!(["sha256:ab"])), "sha256:ab"),
+            (
+                dit("perdues", json!({ "sha256:cd": "illisible" })),
+                "sha256:cd : illisible",
+            ),
+        ] {
+            assert!(t.starts_with('⚠') && t.contains(mot), "{t}");
+        }
+        let t = dit("pannes", json!(["disque « usb » : muet"]));
+        assert!(t.starts_with('✓') && t.contains("« usb »"), "{t}");
         let v = json!({ "fait": "« vieux »", "rendus": 2 });
         assert_eq!(bilan(&v), "✓ « vieux » est remonté, avec 2 service(s)\n");
     }

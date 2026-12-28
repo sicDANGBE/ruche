@@ -12,6 +12,7 @@ use futures::StreamExt;
 use ruche_api::ApiClient;
 use ruche_config::{ImageRef, ServiceSpec};
 use ruche_image::{ImageError, LOCAL};
+use ruche_lien::Identite;
 use ruche_secrets::Share;
 use serde_json::{Value, json};
 
@@ -20,8 +21,9 @@ use super::super::etat::secondes;
 use super::super::service::Lanceur;
 use super::suite::a_garder;
 use super::{
-    Avancement, Contenu, Demande, Depot, Etape, Place, Volumes, cluster_refuse, d_un_cluster,
-    deja_servi, encore_la, nom, registre, services, trouver, vivantes,
+    Avancement, Contenu, Demande, Depot, Etape, Place, Reglages, Volumes, abandonnee,
+    cluster_refuse, court, d_un_cluster, deja_servi, encore_la, nom, registre, services, trouver,
+    vivantes,
 };
 use crate::install;
 use crate::keyring;
@@ -39,6 +41,8 @@ pub struct Options<'a> {
     pub copie: Option<&'a str>,
     /// Aucune autre machine du cluster ne reviendra.
     pub cluster_perdu: bool,
+    /// Laisser une restauration commencée, et rendre l'ancien serveur à lui-même.
+    pub abandonner: bool,
     /// Données de ce serveur.
     pub data: &'a Path,
     /// Son démon.
@@ -138,10 +142,19 @@ async fn lire(
     copie: Option<&str>,
 ) -> Result<Contenu, Echec> {
     let mut premiere = None;
-    for d in depots {
+    for (i, d) in depots.iter().enumerate() {
         match Contenu::lire(lanceur, d, &parts.lues, copie).await {
             Err(e) if e.code == "R1726" => premiere = premiere.or(Some(e)),
-            r => return r,
+            Err(e) => return Err(e),
+            Ok(mut c) => {
+                // Plus rien copié depuis `cle --renouveler` : le démon les y prendra aussi.
+                for ancien in &depots[i + 1..] {
+                    if let Err(e) = c.completer(lanceur, ancien, &parts.lues).await {
+                        eprintln!("⚠ {} : {}", ancien.chemin().display(), e.texte);
+                    }
+                }
+                return Ok(c);
+            }
         }
     }
     Err(premiere.unwrap_or_else(|| Echec::new("R1726", "aucune copie de l'état de Ruche")))
@@ -170,6 +183,27 @@ async fn ouvrir(
     }
 }
 
+/// Les données de ce serveur, Ruche arrêté. Un démon que systemd relance sans cesse les
+/// tient par moments.
+async fn place(o: &Options<'_>, systemd: bool) -> Result<Place, Arret> {
+    match Place::ouvrir(o.data).await {
+        Err(_) if systemd => {
+            install::arreter()?;
+            Ok(Place::ouvrir(o.data).await?)
+        }
+        r => Ok(r?),
+    }
+}
+
+/// Ce qui suit l'arrêt de Ruche : un échec le laisse arrêté, il faut le dire.
+fn reste_arrete(systemd: bool) {
+    let comment = match systemd {
+        true => "`sudo systemctl start ruche`",
+        false => "`ruche server`",
+    };
+    eprintln!("⚠ Ruche est arrêté : une fois la cause corrigée, {comment} le relance.");
+}
+
 async fn mener(o: &Options<'_>) -> Result<ExitCode, Arret> {
     install::need_root("restaurer --machine")?;
     if !crate::daemon::initialised(o.data) {
@@ -178,12 +212,13 @@ async fn mener(o: &Options<'_>) -> Result<ExitCode, Arret> {
         ));
     }
     let api = ApiClient::new(o.socket);
+    let systemd = install::par_systemd(o.data)?;
     let vu = voir(&api).await?;
     // Démon arrêté : ce serveur se lit sur le disque.
     let vu_arrete = match &vu {
         Some(_) => None,
         None => {
-            let p = Place::ouvrir(o.data).await?;
+            let p = place(o, systemd).await?;
             let v = p.vue();
             p.fermer().await;
             Some(v?)
@@ -193,24 +228,40 @@ async fn mener(o: &Options<'_>) -> Result<ExitCode, Arret> {
     let vu = vu.or(vu_arrete).unwrap_or_default();
     let avancement: Option<Avancement> =
         serde_json::from_value(vu["avancement"].clone()).map_err(|e| e.to_string())?;
-    let systemd = install::par_systemd(o.data)?;
+    if o.abandonner {
+        return abandonner(o, &api, avancement.as_ref(), &vu, marche, systemd).await;
+    }
+    if avancement.is_some() && vu["engagee"] != true {
+        eprintln!("La restauration commencée ici n'avait rien changé : elle repart du début.");
+    }
 
-    match avancement {
+    match avancement.filter(|_| vu["engagee"] == true) {
+        Some(a) if a.etape == Etape::Abandonnee => Err(abandonnee(&a).into()),
         Some(a) => {
             if let Some(c) = o.copie.filter(|c| !a.copie.starts_with(c)) {
                 return Err(Arret::Texte(format!(
-                    "une restauration de « {} » est commencée, depuis la copie {} et pas {c} : finissez-la d'abord, sans `--copie`",
+                    "une restauration de « {} » est commencée, depuis la copie {} et pas {c} : finissez-la d'abord, sans `--copie`, ou laissez-la avec `--abandonner`",
                     a.nom,
-                    &a.copie[..a.copie.len().min(8)]
+                    court(&a.copie)
                 )));
             }
             eprintln!("Reprise de la restauration de « {} ».", a.nom);
-            if a.etape != Etape::Services {
-                return poser(o, &api, Some(&a), &vu, marche, systemd).await;
+            match a.etape {
+                Etape::Services => {}
+                Etape::Reglages => {
+                    if marche {
+                        demander_l_arret(systemd)?;
+                        install::arreter()?;
+                    }
+                    if let Some(code) = finir(o, &api, systemd).await? {
+                        return Ok(code);
+                    }
+                }
+                _ => return poser(o, &api, Some(&a), &vu, marche, systemd).await,
             }
-            if !marche {
+            if a.etape == Etape::Services && !marche {
                 if !systemd {
-                    return Ok(a_demarrer());
+                    return Ok(a_demarrer(&a));
                 }
                 install::demarrer(&api).await?;
             }
@@ -240,11 +291,165 @@ fn liste(v: &Value) -> Vec<String> {
     v.filter_map(|s| s.as_str().map(str::to_owned)).collect()
 }
 
-fn a_demarrer() -> ExitCode {
+/// Sans systemd, personne d'autre ne reprendra les options de l'ancien serveur.
+fn a_demarrer(a: &Avancement) -> ExitCode {
     println!(
         "Démarrez maintenant `ruche server`, puis relancez cette commande : les services suivront."
     );
+    if let Some(r) = &a.reglages {
+        println!("L'ancien serveur avait ces options : {}", options(r));
+        if let Some(pem) = &r.acme_racine {
+            println!(
+                "et `--acme-racine` avec un fichier qui contient :\n{}",
+                pem.trim()
+            );
+        }
+    }
     ExitCode::SUCCESS
+}
+
+fn options(r: &Reglages) -> String {
+    let mut o = vec![
+        format!("--https {}", r.https),
+        format!("--http {}", r.http),
+        format!("--acme-annuaire {}", r.acme_annuaire),
+    ];
+    o.extend(r.acme_contact.iter().map(|c| format!("--acme-contact {c}")));
+    o.extend(r.miroirs.iter().map(|m| format!("--miroir {m}")));
+    o.join(" ")
+}
+
+fn demander_l_arret(systemd: bool) -> Result<(), Arret> {
+    match systemd {
+        true => Ok(()),
+        false => Err(Arret::Texte(
+            "arrêtez `ruche server`, puis relancez : l'état se remplace Ruche arrêté".into(),
+        )),
+    }
+}
+
+/// Reprend les options de l'ancien serveur, prend ses disques, et démarre Ruche. Un code :
+/// la suite revient à la personne.
+async fn finir(o: &Options<'_>, api: &ApiClient, systemd: bool) -> Result<Option<ExitCode>, Arret> {
+    let fait = async {
+        let p = place(o, systemd).await?;
+        let fait = prendre(&p, systemd);
+        p.fermer().await;
+        fait
+    };
+    let a = fait.await.inspect_err(|_| {
+        eprintln!("⚠ Ruche est arrêté : relancez la même commande pour finir.");
+    })?;
+    if !systemd {
+        return Ok(Some(a_demarrer(&a)));
+    }
+    install::demarrer(api).await?;
+    Ok(None)
+}
+
+fn prendre(p: &Place, systemd: bool) -> Result<Avancement, Arret> {
+    let a = p
+        .avancement()?
+        .ok_or_else(|| Arret::Texte("avancement perdu".into()))?;
+    if let (true, Etape::Reglages, Some(r)) = (systemd, a.etape, &a.reglages) {
+        for n in install::reprendre(r)? {
+            eprintln!("⚠ {n}");
+        }
+    }
+    for r in p.marquer()? {
+        eprintln!("⚠ non marqué, l'ancien serveur pourrait encore y écrire : {r}");
+    }
+    Ok(a)
+}
+
+/// `--abandonner`
+async fn abandonner(
+    o: &Options<'_>,
+    api: &ApiClient,
+    a: Option<&Avancement>,
+    vu: &Value,
+    marche: bool,
+    systemd: bool,
+) -> Result<ExitCode, Arret> {
+    let Some(a) = a else {
+        return Err(Arret::Texte(
+            "aucune restauration n'est commencée ici".into(),
+        ));
+    };
+    if a.volumes_seuls {
+        return Err(Arret::Texte(
+            "seuls des volumes reviennent, dans un cluster qui a son état : il n'y a rien à rendre à l'ancienne machine".into(),
+        ));
+    }
+    if marche {
+        demander_l_arret(systemd)?;
+    }
+    let engagee = vu["engagee"] == true;
+    if engagee && a.etape != Etape::Abandonnee {
+        eprintln!(
+            "« {0} » pourra de nouveau copier sur ses disques, et redémarrer. Ce serveur-ci, qui a son\nidentité, restera arrêté et sera à réinstaller.",
+            a.nom
+        );
+        demander_le_nom("Pour abandonner cette restauration", &a.nom).await?;
+    }
+    if marche {
+        install::arreter()?;
+    }
+    let p = match place(o, systemd).await {
+        Ok(p) => p,
+        Err(e) => {
+            reste_arrete(systemd);
+            return Err(e);
+        }
+    };
+    // Avant, pas après : trop tard, tout reste comme c'était.
+    let possible = p.abandonnable().map(drop);
+    let fait = possible.is_ok().then(|| p.abandonner());
+    p.fermer().await;
+    let rates = match fait {
+        None => {
+            if marche {
+                install::demarrer(api)
+                    .await
+                    .inspect_err(|_| reste_arrete(systemd))?;
+            }
+            possible?;
+            vec![]
+        }
+        Some(r) => r?,
+    };
+    if !engagee {
+        if marche {
+            install::demarrer(api)
+                .await
+                .inspect_err(|_| reste_arrete(systemd))?;
+        }
+        println!(
+            "✓ restauration de « {} » oubliée : rien n'avait changé ici",
+            a.nom
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    for r in &rates {
+        eprintln!("⚠ pas rendu à « {} » : {r}", a.nom);
+    }
+    match rates.is_empty() {
+        true => println!(
+            "✓ restauration abandonnée : « {} » a retrouvé ses disques",
+            a.nom
+        ),
+        false => println!(
+            "⚠ restauration abandonnée, mais « {} » ne copiera pas encore sur ces disques : branchez-les, puis relancez la même commande",
+            a.nom
+        ),
+    }
+    println!(
+        "Ce serveur est arrêté. Pour qu'il serve à autre chose : `sudo ruche uninstall --effacer-donnees`, puis `sudo ruche install`."
+    );
+    Ok(match rates.is_empty() {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
+    })
 }
 
 /// Dossier du disque : celui donné, ou celui d'avant.
@@ -277,15 +482,17 @@ async fn poser(
     marche: bool,
     systemd: bool,
 ) -> Result<ExitCode, Arret> {
-    if marche && !systemd {
-        return Err(Arret::Texte(
-            "arrêtez `ruche server`, puis relancez : l'état se remplace Ruche arrêté".into(),
-        ));
+    if marche {
+        demander_l_arret(systemd)?;
     }
     let lanceur = lanceur()?;
     let depots = dossier(o, commencee)?;
     let copie = commencee.map(|a| &*a.copie).or(o.copie);
     let (c, parts) = ouvrir(&lanceur, &depots, copie, "l'ancien serveur").await?;
+    // Un refus se dit avant de demander l'accord.
+    if commencee.is_none() {
+        c.generation()?;
+    }
     if commencee.is_none() && d_un_cluster(&c) && !o.cluster_perdu {
         return Err(cluster_refuse(&c).into());
     }
@@ -301,6 +508,9 @@ async fn poser(
             json!(!eteintes.is_empty() && eteintes.iter().all(|m| !m.adresses.is_empty()));
         v["objets"] = vu["objets"].clone();
         v["images"] = json!(images(&c).await);
+        v["disques"] = json!(c.a_savoir());
+        let recent = depots.iter().find(|d| d.numero > c.source.numero);
+        v["recent"] = json!(recent.map(Depot::chemin));
         if o.cluster_perdu {
             let moi = c.relue.entete.machine;
             let autres = eteintes.iter().filter(|m| m.id != moi);
@@ -313,24 +523,23 @@ async fn poser(
     if marche {
         install::arreter()?;
     }
-    let place = Place::ouvrir(o.data).await?;
-    let fait = remplacer(&place, &lanceur, &c, &parts, o.cluster_perdu).await;
-    let rien_fait = fait.is_err() && matches!(place.avancement(), Ok(None));
-    place.fermer().await;
-    if let Err(e) = fait {
-        if marche && rien_fait {
-            install::demarrer(api).await?;
+    let fait = remplacer(o, &lanceur, &c, &parts, systemd).await;
+    if let Err((e, rien_fait)) = fait {
+        if !rien_fait {
+            eprintln!(
+                "⚠ Ruche est arrêté : relancez la même commande pour finir, ou laissez tout avec `--abandonner`."
+            );
+        } else if marche {
+            install::demarrer(api)
+                .await
+                .inspect_err(|_| reste_arrete(systemd))?;
         }
-        return Err(e.into());
+        return Err(e);
     }
     println!("✓ état de « {} » en place", c.relue.entete.nom);
-    if !systemd {
-        return Ok(a_demarrer());
+    if let Some(code) = finir(o, api, systemd).await? {
+        return Ok(code);
     }
-    for n in install::reprendre(&c.relue.entete.reglages)? {
-        eprintln!("⚠ {n}");
-    }
-    install::demarrer(api).await?;
     deverrouiller(api, &c.relue.entete.nom, Some(&parts)).await?;
     let a = voir(api).await?.unwrap_or_default();
     let a: Avancement =
@@ -338,21 +547,27 @@ async fn poser(
     suivre(o, api, &a).await
 }
 
+/// L'erreur, et si rien n'a changé.
 async fn remplacer(
-    place: &Place,
+    o: &Options<'_>,
     lanceur: &Lanceur,
     c: &Contenu,
     parts: &Parts,
-    cluster_perdu: bool,
-) -> Result<(), Echec> {
+    systemd: bool,
+) -> Result<(), (Arret, bool)> {
+    let p = place(o, systemd).await.map_err(|e| (e, true))?;
     let acteur = format!("uid:{}", nix::unistd::getuid());
-    for r in place.poser(c, cluster_perdu, &acteur).await? {
-        eprintln!("⚠ non marqué, l'ancien serveur pourrait encore y écrire : {r}");
-    }
-    for (i, pourquoi) in place.images(lanceur, &parts.lues, c).await? {
-        eprintln!("⚠ image {i} non reprise : {pourquoi}");
-    }
-    Ok(())
+    let fait = async {
+        p.poser(c, o.cluster_perdu, &acteur).await?;
+        for (i, pourquoi) in p.images(lanceur, &parts.lues, c).await? {
+            eprintln!("⚠ image {i} non reprise : {pourquoi}");
+        }
+        Ok::<_, Echec>(())
+    };
+    let fait = fait.await;
+    let fait = fait.map_err(|e| (e.into(), p.renoncer().unwrap_or(false)));
+    p.fermer().await;
+    fait
 }
 
 /// Ouvre Ruche avec ces parts, ou celles qu'il demande.
@@ -384,8 +599,12 @@ async fn confirmer(nom: &str) -> Result<(), Arret> {
     eprintln!(
         "Deux serveurs avec la même identité se gêneraient : l'ancien ne doit jamais redémarrer."
     );
+    demander_le_nom("S'il est éteint pour de bon", nom).await
+}
+
+async fn demander_le_nom(si: &str, nom: &str) -> Result<(), Arret> {
     if std::io::stdin().is_terminal() {
-        eprint!("S'il est éteint pour de bon, tapez son nom, « {nom} » : ");
+        eprint!("{si}, tapez son nom, « {nom} » : ");
     }
     match ruche_cli::saisir().await {
         Some(l) if l == nom => Ok(()),
@@ -416,7 +635,13 @@ async fn volumes_seuls(o: &Options<'_>, api: &ApiClient, vu: &Value) -> Result<E
     let depots = dossier(o, None)?;
     let (c, _) = ouvrir(&lanceur, &depots, o.copie, "la machine perdue").await?;
     let nom = &c.relue.entete.nom;
-    let ici = vu["nom"].as_str() == Some(nom);
+    let cle = c
+        .relue
+        .identite
+        .as_ref()
+        .and_then(|i| Identite::exportee(i));
+    // La clé, pas le nom : une autre machine a pu le prendre.
+    let ici = cle.is_some_and(|k| vu["cle"].as_str() == Some(&k.to_string()));
     let eteintes = match ici {
         true => vec![],
         false => c.eteintes(false),
@@ -447,7 +672,7 @@ async fn volumes_seuls(o: &Options<'_>, api: &ApiClient, vu: &Value) -> Result<E
             source: c.source.clone(),
             limite: Some(c.avant()),
             generation: c
-                .generation()
+                .generation()?
                 .max(vu["generation"].as_u64().unwrap_or(0) + 1),
             epoques: c.relue.entete.epoques.clone(),
         }),

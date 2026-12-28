@@ -88,7 +88,7 @@ pub(super) async fn suite(l: &mut Live) -> (Value, Option<i32>) {
 }
 
 /// Attend cet avis.
-async fn avis(l: &mut Live, voulu: &str) {
+pub(super) async fn avis(l: &mut Live, voulu: &str) {
     loop {
         match l.output.recv().await.expect("un avis d'abord") {
             Trame::Avis(a) if a.contains(voulu) => return,
@@ -338,7 +338,7 @@ async fn damaged_copy_falls_back_to_the_other_disk() {
 }
 
 /// Abîme les paquets de contenu seulement : les dossiers se lisent encore.
-async fn abimer_contenu(e: &Essais) {
+pub(super) async fn abimer_contenu(e: &Essais) {
     let mot = e.mot().await;
     let index = e.restic(&e.depot(), &mot, &["list", "index"]);
     for id in String::from_utf8(index).unwrap().split_whitespace() {

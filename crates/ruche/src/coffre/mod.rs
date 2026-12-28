@@ -3,6 +3,7 @@
 pub mod banc;
 pub mod cle;
 mod etat;
+pub mod generation;
 pub mod hote;
 mod lecture;
 pub mod machine;
@@ -114,6 +115,15 @@ impl Echec {
             }
             "R1736" => {
                 "rien n'a changé pour ses données ; relancez : la restauration suivra les réglages d'aujourd'hui"
+            }
+            "R1737" => {
+                "le fichier `ruche.generation`, à la racine du dépôt, tient en un nombre ; si ce serveur n'a jamais été remonté ailleurs, effacez-le : la copie suivante le refait"
+            }
+            "R1738" => {
+                "ses volumes n'ont pas été touchés ; pour les remettre : `ruche stop <service>`, puis relancez la même commande ; ce qu'il a écrit depuis est gardé 7 jours"
+            }
+            "R1739" => {
+                "pour resservir de cette machine : `sudo ruche uninstall --effacer-donnees`, puis `sudo ruche install`"
             }
             _ => "relancez : `ruche sauvegarde lancer`",
         }

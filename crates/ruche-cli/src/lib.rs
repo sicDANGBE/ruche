@@ -193,6 +193,7 @@ Pour remettre un service comme il était : `ruche restaurer`.")]
   sudo ruche restaurer base -n maison/site --depuis usb     d'un disque précis
   sudo ruche restaurer base -n maison/site --annuler        revient au volume d'avant
   sudo ruche restaurer --machine --depuis /mnt/coffre       remonte un serveur entier
+  sudo ruche restaurer --machine --abandonner               y renonce, avant ses services
 
 Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md.")]
     Restaurer {
@@ -221,6 +222,10 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
         /// celle-ci repart seule.
         #[arg(long, requires = "machine")]
         cluster_perdu: bool,
+        /// Avec `--machine` : laisse une restauration commencée, tant qu'aucun service n'a
+        /// repris ici. L'ancien serveur retrouve le droit de copier sur ses disques.
+        #[arg(long, requires = "machine", conflicts_with_all = ["copie", "depuis", "cluster_perdu"])]
+        abandonner: bool,
         /// Dossier de données de Ruche.
         #[arg(long, default_value = "/var/lib/ruche", hide = true)]
         data: PathBuf,

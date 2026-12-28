@@ -44,8 +44,6 @@ use crate::keyring;
 const RETARD: u64 = 6 * 3600;
 /// Attente d'un accord : une nuit, puis tout est rendu.
 const ACCORD: Duration = Duration::from_secs(24 * 3600);
-/// Attente du verrou du dépôt rendu, après une demande d'arrêt.
-const FIN: Duration = Duration::from_secs(5);
 /// Place laissée libre, en plus de la copie : 5 %, et ceci.
 const MARGE: u64 = 64 << 20;
 /// Entre deux avis de ce qui avance.
@@ -287,6 +285,17 @@ pub(super) enum Ou {
     Ancien(u64),
     /// Celui d'où un serveur entier revient.
     Serveur(Source),
+}
+
+impl Ou {
+    /// Vrai si le dépôt n'est peut-être pas sur ce disque : son absence n'est pas une panne.
+    pub(super) fn ancien(&self) -> bool {
+        match self {
+            Ou::Ici => false,
+            Ou::Ancien(_) => true,
+            Ou::Serveur(s) => s.id.is_empty(),
+        }
+    }
 }
 
 /// Une copie choisie.
@@ -718,7 +727,7 @@ impl Coffre {
 
     /// Les anciens dépôts à chercher sur ce disque : ceux dont l'état a la clé. Le
     /// processus dira lesquels y sont.
-    fn anciens(&self, d: &DisqueSpec) -> Vec<Depuis> {
+    pub(super) fn anciens(&self, d: &DisqueSpec) -> Vec<Depuis> {
         let Ok(ici) = self.ici_id() else {
             return vec![];
         };
@@ -835,7 +844,9 @@ impl Coffre {
 
     async fn copies(&self, d: &Depuis, service: &str) -> Result<(Vec<Instantane>, u64), Echec> {
         let mut e = self.relire(d, Usage::Lire, vec![], None).await?;
-        lister(&mut e, service).await
+        let lues = lister(&mut e, service).await;
+        e.sortir().await;
+        lues
     }
 
     /// Les copies d'un service sur ce disque, anciens dépôts compris, de la plus
@@ -884,6 +895,7 @@ impl Coffre {
         for s in services {
             tout.insert(s.clone(), lister(&mut e, s).await?.0);
         }
+        e.sortir().await;
         Ok(tout)
     }
 
@@ -902,8 +914,7 @@ impl Coffre {
             let lu = tokio::select! {
                 r = e.lire() => r,
                 pourquoi = coupure.attendre() => {
-                    let _ = e.dire(&Ordre::Arreter).await;
-                    let _ = tokio::time::timeout(FIN, e.sortir()).await;
+                    e.sortir().await;
                     return Err(pourquoi);
                 }
             };
@@ -952,7 +963,7 @@ impl Coffre {
         let mut derniere: Option<Echec> = None;
         for depuis in candidats {
             let d = &depuis.disque;
-            let ancien = matches!(depuis.depot, Ou::Ancien(_));
+            let ancien = depuis.depot.ancien();
             if ancien && muets.contains(&d.name) {
                 continue;
             }
@@ -1071,7 +1082,9 @@ impl Coffre {
             "contrôle de la copie du disque « {} »",
             c.depuis.disque.name
         );
-        match self.suivre(&mut e, &quoi, None, poste, coupure).await? {
+        let n = self.suivre(&mut e, &quoi, None, poste, coupure).await?;
+        e.sortir().await;
+        match n {
             Nouvelle::Verifiee => Ok(()),
             n => Err(refus(Ok(n))),
         }
@@ -1269,7 +1282,9 @@ impl Coffre {
         };
         e.dire(&ordre).await?;
         let suivi = self.suivre(&mut e, "restauration", reserve, poste, coupure);
-        match suivi.await? {
+        let n = suivi.await?;
+        e.sortir().await;
+        match n {
             Nouvelle::Rendue(r) => Ok(*r),
             n => Err(refus(Ok(n))),
         }
@@ -1356,7 +1371,7 @@ impl Coffre {
             }
             Err(e) => return Err(rate(e)),
         }
-        drop(enfant);
+        enfant.sortir().await;
 
         match s.sauvegarde.as_ref().and_then(|r| r.export.as_ref()) {
             None => alertes.push(
@@ -1435,6 +1450,18 @@ impl Coffre {
         coupure: &mut Coupure,
     ) -> Result<Echangee, Echec> {
         self.echanger(s, Remise::Neufs(p), poste, coupure).await
+    }
+
+    /// Comme [`Coffre::mettre`], pour un service qui attend ses volumes, arrêté. Relancé
+    /// entre-temps, il a pu écrire : `R1738`, et rien n'est échangé.
+    pub(super) async fn mettre_arrete(
+        &self,
+        s: &ServiceSpec,
+        p: &Prete,
+        poste: &Poste,
+        coupure: &mut Coupure,
+    ) -> Result<Echangee, Echec> {
+        self.echanger(s, Remise::Attendus(p), poste, coupure).await
     }
 
     async fn demander(
@@ -1599,7 +1626,7 @@ impl Coffre {
         let mut note = self.notes.lire(&service)?;
         self.solder(s, &lieux, &mut note, poste).await?;
         let (volumes, de, garde) = match &remise {
-            Remise::Neufs(p) => {
+            Remise::Neufs(p) | Remise::Attendus(p) => {
                 let v = p.volumes.iter().map(|v| Garde {
                     volume: v.clone(),
                     existait: true,
@@ -1618,12 +1645,20 @@ impl Coffre {
         let pause = self.hote.arreter(s).await?;
         // L'arrêt a pu prendre du temps.
         self.inchange(s)?;
+        if matches!(remise, Remise::Attendus(_))
+            && self.state.read().stopped(&s.namespace, &s.name).is_none()
+        {
+            return Err(Echec::new(
+                "R1738",
+                "le service a été relancé à la main avant d'avoir ses volumes",
+            ));
+        }
         self.hote.epoque(s, &noms)?;
         let e = lieux.prevoir(&volumes, &de, garde)?;
         let ancien = e.mouvements.iter().any(|m| m.ancien.is_some());
         note.echange = Some(e.clone());
         self.notes.ecrire(&service, &note)?;
-        let de = matches!(remise, Remise::Neufs(_)).then_some(de);
+        let de = (!matches!(remise, Remise::Garde(_))).then_some(de);
         if let Err(x) = echanger_sur_disque(&lieux, &e, de).await {
             self.remettre(s, &lieux, &mut note).await?;
             return Err(Echec::new("R1728", format!("échange des volumes : {x}")));
@@ -1817,7 +1852,7 @@ impl Coffre {
     }
 
     /// Heure de la dernière restauration qui s'annule encore.
-    fn annulable(&self, service: &str) -> Option<u64> {
+    pub(super) fn annulable(&self, service: &str) -> Option<u64> {
         let r = self.notes.lire(service).ok()?;
         r.a_remettre().map(|g| g.date)
     }
@@ -1887,6 +1922,8 @@ pub(super) fn jusque(mut copies: Vec<Instantane>, avant: Option<u64>) -> Vec<Ins
 enum Remise<'a> {
     /// Une copie restaurée.
     Neufs(&'a Prete),
+    /// De même, pour un service qui doit être arrêté.
+    Attendus(&'a Prete),
     /// Ce qu'une restauration avait remplacé.
     Garde(Gardee),
 }

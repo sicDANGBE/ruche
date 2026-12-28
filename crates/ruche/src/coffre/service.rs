@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use ruche_api::{Live, Restauration, Sauvegardes};
@@ -66,7 +66,7 @@ pub struct Delais {
     pub muet: Duration,
     /// Le même, quand le service est arrêté le temps de sa copie.
     pub muet_arret: Duration,
-    /// Tout ce qu'un service reste arrêté pour sa copie, même si le disque avance :
+    /// Tout ce qu'un service reste arrêté pour ses copies, tous disques ensemble, même si le disque avance :
     /// rien d'autre ne borne un volume figé, ou trop gros.
     pub arret: Duration,
     /// Un export, du début à la fin.
@@ -344,6 +344,8 @@ impl Coffre {
         disques: Vec<(Name, Option<DisqueSpec>)>,
     ) -> Vec<Fait> {
         let mut faits = Vec::new();
+        // Pour tous ses disques ensemble : un service arrêté le reste cela au plus.
+        let mut pause = self.delais.arret;
         for (nom_disque, d) in disques {
             let mut infos = Vec::new();
             let resultat = match d {
@@ -354,7 +356,7 @@ impl Coffre {
                 Some(d) => {
                     self.suivis.commence(nom, nom_disque.as_str());
                     let r = tokio::select! {
-                        r = self.vers(quoi, &d, &mut infos) => r,
+                        r = self.vers(quoi, &d, &mut infos, &mut pause) => r,
                         () = self.coupee(quoi) => Err(interrompue()),
                     };
                     match &r {
@@ -458,7 +460,9 @@ impl Coffre {
         quoi: Quoi<'_>,
         d: &DisqueSpec,
         infos: &mut Vec<String>,
+        pause: &mut Duration,
     ) -> Result<Instantane, Echec> {
+        super::serveur::copies_permises(&self.ici.local)?;
         let ici = self.state.vue().map_err(|e| interne(e.to_string()))?.id;
         let machine = nom_machine(&self.state.read(), ici);
         let Lieu::Vm {
@@ -493,7 +497,7 @@ impl Coffre {
         let acces = cle::acces(&self.keyring, ici).await;
         let acces = acces.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
         match quoi {
-            Quoi::Service(s) => self.mener(s, &demande, &acces, tour).await,
+            Quoi::Service(s) => self.mener(s, &demande, &acces, tour, pause).await,
             Quoi::Etat => self.mener_etat(&demande, &acces, tour, infos).await,
         }
     }
@@ -578,9 +582,7 @@ impl Coffre {
         let disque = &q.disque.name;
         let (fiche, generation) = {
             let state = self.state.read();
-            let g = state.blob(GENERATION).unwrap_or_default();
-            let g = std::str::from_utf8(g).ok().and_then(|t| t.parse().ok());
-            (Fiche::lire(&state, disque), g.unwrap_or(0))
+            (Fiche::lire(&state, disque), generation(&state))
         };
         let connue = fiche.id.is_some() && fiche.machine == q.ici;
         let courante = connue && fiche.numero == acces.numero;
@@ -640,6 +642,7 @@ impl Coffre {
         q: &Demande<'_>,
         acces: &Acces,
         tour: Tour,
+        pause: &mut Duration,
     ) -> Result<Instantane, Echec> {
         let regle = s.sauvegarde.as_ref();
         let export = regle.and_then(|r| r.export.as_ref());
@@ -674,17 +677,28 @@ impl Coffre {
         if !arret {
             return copie.await;
         }
-        // L'abandonner tue le processus et relance le service.
-        match tokio::time::timeout(self.delais.arret, copie).await {
-            Ok(r) => r,
-            Err(_) => Err(Echec::new(
+        if pause.is_zero() {
+            return Err(Echec::new(
                 "R1723",
                 format!(
-                    "le service était arrêté depuis {} pour sa copie, qui n'a pas fini : il est relancé, et cette copie abandonnée",
+                    "le service a déjà été arrêté {} pour ses copies vers les autres disques : il ne l'est pas une fois de plus",
                     duree(self.delais.arret)
                 ),
-            )),
+            ));
         }
+        // L'abandonner tue le processus et relance le service.
+        let debut = Instant::now();
+        let fait = tokio::time::timeout(*pause, copie).await;
+        *pause = pause.saturating_sub(debut.elapsed());
+        fait.unwrap_or_else(|_| {
+            Err(Echec::new(
+                "R1723",
+                format!(
+                    "le service était arrêté depuis {} pour ses copies, tous disques compris, et celle-ci n'a pas fini : il est relancé, et elle est abandonnée",
+                    duree(self.delais.arret)
+                ),
+            ))
+        })
     }
 
     /// Arrête le service si sa règle le veut, le copie, et le relance.
@@ -867,6 +881,10 @@ pub(super) fn interne(e: impl std::fmt::Display) -> Echec {
     Echec::new("R1723", format!("processus de sauvegarde : {e}"))
 }
 
+fn parti() -> Echec {
+    interne("il est déjà sorti")
+}
+
 fn a_tourne() -> Echec {
     Echec::new(
         "R1723",
@@ -1020,6 +1038,13 @@ fn existe(state: &Store, service: &str) -> bool {
     parse().is_some_and(|k| state.get(&k).is_some())
 }
 
+/// Le numéro de génération de cet état.
+pub(super) fn generation(state: &Store) -> u64 {
+    let g = state.blob(GENERATION).unwrap_or_default();
+    let g = std::str::from_utf8(g).ok().and_then(|t| t.parse().ok());
+    g.unwrap_or(0)
+}
+
 fn disque(state: &Store, nom: &Name) -> Option<DisqueSpec> {
     disques(state).find(|d| d.name == *nom).cloned()
 }
@@ -1097,9 +1122,11 @@ impl Lanceur {
             Lanceur::Processus { programme, cgroup } => (programme, cgroup),
             #[cfg(test)]
             Lanceur::Fil => {
+                let lecteur = m.usage != Usage::Copier;
                 super::tests::fil(lui, m, tube);
                 return Ok(Enfant {
-                    canal,
+                    lecteur,
+                    canal: Some(canal),
                     disque,
                     muet,
                     processus: None,
@@ -1110,6 +1137,7 @@ impl Lanceur {
         };
         // Relire n'attend pas la fin d'une copie : deux cgroups. Aucun disque n'a
         // de point dans son nom.
+        let lecteur = m.usage != Usage::Copier;
         let nom = match m.usage {
             Usage::Copier => m.disque.nom.clone(),
             Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
@@ -1131,7 +1159,8 @@ impl Lanceur {
             .spawn()
             .map_err(interne)?;
         let mut enfant = Enfant {
-            canal,
+            lecteur,
+            canal: Some(canal),
             disque,
             muet,
             processus: Some(processus),
@@ -1159,7 +1188,8 @@ impl Lanceur {
 
 /// Copie en cours. L'abandonner l'arrête.
 pub(super) struct Enfant {
-    canal: UnixStream,
+    /// `None` : on n'attend plus rien de lui.
+    canal: Option<UnixStream>,
     /// Disque de destination.
     disque: String,
     /// Silence au bout duquel ce disque ne répond plus.
@@ -1168,6 +1198,8 @@ pub(super) struct Enfant {
     processus: Option<tokio::process::Child>,
     enclos: Option<Enclos>,
     tour: Option<Tour>,
+    /// Il relit : à arrêter avant de l'abandonner, pour qu'il rende le verrou.
+    lecteur: bool,
 }
 
 /// Le disque est à nous tant qu'on la garde.
@@ -1175,14 +1207,38 @@ pub(super) type Tour = tokio::sync::OwnedMutexGuard<()>;
 
 impl Drop for Enfant {
     fn drop(&mut self) {
-        // Le disque n'est rendu qu'une fois tout le monde sorti.
-        if let (Some(e), Some(tour)) = (self.enclos.take(), self.tour.take()) {
-            tokio::spawn(async move {
-                e.fermer().await;
-                drop(tour);
-            });
+        let (enclos, tour) = (self.enclos.take(), self.tour.take());
+        let canal = self.canal.take().filter(|_| self.lecteur);
+        // Une copie abandonnée se tue tout de suite.
+        let processus = self.processus.take().filter(|_| self.lecteur);
+        if canal.is_none() && enclos.is_none() {
+            return;
         }
+        let Ok(ici) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // Le disque n'est rendu qu'une fois tout le monde sorti.
+        ici.spawn(async move {
+            if let Some(mut c) = canal {
+                let _ = tokio::time::timeout(SORTIE, renvoyer(&mut c)).await;
+            }
+            // Tué s'il est encore là.
+            drop(processus);
+            if let Some(e) = enclos {
+                e.fermer().await;
+            }
+            drop(tour);
+        });
     }
+}
+
+/// Demande à un lecteur de sortir, et attend qu'il l'ait fait : il ferme son bout.
+async fn renvoyer(canal: &mut UnixStream) {
+    if let Ok(t) = trame(&Ordre::Arreter) {
+        let _ = canal.write_all(&t).await;
+    }
+    let mut reste = [0u8; 4 << 10];
+    while canal.read(&mut reste).await.is_ok_and(|n| n > 0) {}
 }
 
 /// Pourquoi il n'y a pas de réponse.
@@ -1219,7 +1275,8 @@ async fn recevoir(
 impl Enfant {
     pub(super) async fn dire<T: Serialize>(&mut self, v: &T) -> Result<(), Echec> {
         let t = trame(v).map_err(interne)?;
-        match tokio::time::timeout(self.muet, self.canal.write_all(&t)).await {
+        let canal = self.canal.as_mut().ok_or_else(parti)?;
+        match tokio::time::timeout(self.muet, canal.write_all(&t)).await {
             Ok(Ok(())) => Ok(()),
             // Il a pu dire pourquoi avant de partir.
             Ok(Err(_)) => Err(refus(self.lire().await)),
@@ -1228,7 +1285,8 @@ impl Enfant {
     }
 
     pub(super) async fn lire(&mut self) -> Result<Nouvelle, Echec> {
-        match recevoir(&mut self.canal, self.muet).await {
+        let canal = self.canal.as_mut().ok_or_else(parti)?;
+        match recevoir(canal, self.muet).await {
             Ok(n) => Ok(n),
             Err(s) => Err(self.silence(s).await),
         }
@@ -1265,7 +1323,7 @@ impl Enfant {
         let muet = self.muet;
         let (reponse, rate) = {
             let mut fin = std::pin::pin!(fin);
-            let (mut lu, mut ecrit) = self.canal.split();
+            let (mut lu, mut ecrit) = self.canal.as_mut().ok_or_else(parti)?.split();
             let mut lecture = std::pin::pin!(recevoir(&mut lu, muet));
             let export = tokio::select! {
                 // D'abord : un disque plein ferme le tube, et l'export échoue aussi.
@@ -1313,7 +1371,8 @@ impl Enfant {
             let _ = tokio::time::timeout(SORTIE, e.read_to_string(&mut dit)).await;
         }
         let fin = tokio::time::timeout(SORTIE, p.wait()).await;
-        if epuisee {
+        // Ce que dit Rust quand on lui refuse de la mémoire.
+        if epuisee || dit.contains("memory allocation of") {
             return interne("arrêté faute de mémoire, ce dépôt est trop gros pour lui");
         }
         let fin = fin.map_or("ne s'arrête pas".into(), |s| {
@@ -1322,11 +1381,20 @@ impl Enfant {
         interne(format!("arrêté sans réponse ({fin}) {}", dit.trim()))
     }
 
-    /// Attend sa sortie, une fois la copie écrite.
+    /// Attend sa sortie : une fois la copie écrite, ou en le renvoyant s'il relit.
     pub(super) async fn sortir(&mut self) {
-        if let Some(p) = &mut self.processus {
-            let _ = tokio::time::timeout(SORTIE, p.wait()).await;
-        }
+        let fin = async {
+            if self.lecteur
+                && let Some(c) = &mut self.canal
+            {
+                renvoyer(c).await;
+            }
+            if let Some(p) = &mut self.processus {
+                let _ = p.wait().await;
+            }
+        };
+        let _ = tokio::time::timeout(SORTIE, fin).await;
+        self.canal = None;
     }
 }
 

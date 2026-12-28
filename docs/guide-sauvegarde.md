@@ -157,7 +157,7 @@ sudo ruche restaurer base -n maison/site --copie 1f3a9c2e     # une plus ancienn
 
 Ruche relit la copie dans un volume neuf pendant que le service continue, puis montre ce qui sera
 perdu et **demande l'accord**. Avant lui, rien ne change. Si le service ne repart pas, l'ancien volume
-revient tout seul ; sinon il est gardé 7 jours :
+revient tout seul ; sinon il est gardé 7 jours, Ruche en marche :
 
 ```sh
 sudo ruche restaurer base -n maison/site --annuler            # revient à l'ancien
@@ -208,7 +208,11 @@ Avec un disque USB, préparé [comme le premier](#1-le-premier-disque), et vos p
 8. Remettez la ligne de `/etc/fstab`, et le `cron`. Ruche ne les copie pas.
 
 - **Coupée ou en partie ratée ?** Relancez la même commande : elle reprend, et ne réessaie que ce
-  qui manque.
+  qui manque. Un bilan qui commence par `⚠` nomme ce qui n'est pas revenu : lisez-le avant de
+  continuer.
+- **Vous préférez garder l'ancien ?** Tant qu'aucun service n'est revenu sur le neuf :
+  `sudo ruche restaurer --machine --abandonner`. L'ancien peut alors copier de nouveau et
+  redémarrer ; le neuf est [à réinstaller](reference-sauvegarde.md#y-renoncer).
 - Le serveur neuf prend le nom et l'identité de l'ancien dans Ruche, **avec ses parts**.
 - Il lui faut Internet : les images publiques sont tirées de nouveau. Celles faites par `ruche harden`
   sont dans la copie.

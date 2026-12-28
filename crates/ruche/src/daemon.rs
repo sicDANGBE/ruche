@@ -258,6 +258,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let local = Arc::new(Local::ouvrir(&o.data, &state.read()).map_err(|e| e.to_string())?);
+    crate::coffre::serveur::demarrage(&state, &local)?;
     let trail = FileTrail::open(&o.data.join("audit.log"), state.clone(), local.clone()).await?;
     let rattrapage = trail.clone();
     let rattrapage = tokio::spawn(async move {

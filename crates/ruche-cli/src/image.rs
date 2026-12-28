@@ -129,6 +129,9 @@ pub(crate) async fn harden(api: &ApiClient, body: Value) -> ExitCode {
              l'application ne lira plus ses données. Relancez alors avec `--user` et son numéro."
         );
     }
+    if let Some(a) = v["alerte"].as_str() {
+        eprintln!("\n⚠ {}", printable(a));
+    }
     let mut left = v["regles"].clone();
     if let Some(l) = left.as_array_mut() {
         l.retain(|r| r["etat"] == "manque");
