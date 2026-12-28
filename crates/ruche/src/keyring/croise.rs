@@ -383,3 +383,35 @@ async fn no_password_given_is_ever_lost() {
         assert_eq!(relu.unwrap(), mot, "{machine}");
     }
 }
+
+/// 1 renouvelle sa clé de copie, volée, pendant que l'écriture d'un changement de
+/// clé maître fait par 2 est en route avec l'ancienne.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rekey_on_its_way_does_not_bring_back_a_renewed_copy_key() {
+    let d = Duo::new().await;
+    let vieux = cle::tests::mot_de_passe(&d.un, 1).await.unwrap();
+    attendre("2 a la clé", || {
+        copie_enveloppee(&d.deux.state, 1).is_some()
+    })
+    .await;
+    let neuves = d.deux.rekey_begin(&d.parts[..2]).unwrap();
+    d.reseau.retenir(Some("nskey/plateforme"));
+    let (deux, p) = (d.deux.clone(), neuves.clone());
+    let change = tokio::spawn(async move { deux.rekey_confirm(&p[..2]).await });
+    attendre("écriture retenue", || d.reseau.en_attente.load(SeqCst)).await;
+    assert_eq!(d.un.renouveler_copie(1).await, Ok(2));
+    let mot = cle::tests::mot_de_passe(&d.un, 1).await.unwrap();
+    assert_ne!(mot, vieux);
+    d.reseau.retenir(None);
+    change.await.unwrap().unwrap();
+    d.un.unlock(&neuves[..2]).unwrap();
+    assert_eq!(cle::tests::mot_de_passe(&d.un, 1).await.unwrap(), mot);
+    tient(&d, 1, &mot, &neuves).await;
+    // L'ancienne, remise sous son ancien nom, n'entre pas dans une copie de l'état.
+    let c = d.un.copie(1).await.unwrap();
+    assert_eq!(c.numero, 2);
+    let etat = d.un.pour_copie(1, 2).unwrap();
+    assert_eq!(etat.cles(COPIE), Vec::<String>::new());
+    let etat = depuis_copie(etat, 1, &c.maitre, &c.cle).unwrap();
+    assert_eq!(etat.cles(COPIE), ["coffre/cle/1/2"]);
+}
