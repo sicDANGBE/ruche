@@ -974,7 +974,7 @@ fn a_service_shows_its_versions_and_goes_back() {
         lines[1].starts_with("2 ") && lines[1].contains("env"),
         "{out}"
     );
-    assert!(lines[1].contains("en place"), "{out}");
+    assert!(lines[1].contains("déclarée"), "{out}");
     assert!(lines[2].starts_with("1 "), "{out}");
     assert!(lines[3].contains("ruche revenir web -n a/x"), "{out}");
 

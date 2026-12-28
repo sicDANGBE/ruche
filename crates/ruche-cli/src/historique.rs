@@ -40,7 +40,7 @@ pub(crate) async fn list(api: &ApiClient, service: &str, ns: &str) -> ExitCode {
         let mut end = changed.join(", ");
         if i == 0 {
             let sep = if end.is_empty() { "" } else { " " };
-            end = format!("{end}{sep}(en place)");
+            end = format!("{end}{sep}(déclarée)");
         }
         println!(
             "{:<8} {date:<20} {:<width$}  {:<44} {end}",

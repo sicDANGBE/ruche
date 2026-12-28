@@ -50,6 +50,8 @@ async fn a_killed_copy_and_updates_lose_no_visit() {
         &d.socket,
         &objs,
         &[
+            // Pour des visites sans certificat.
+            ("p.toml", "api = \"ruche/v1\"\nkind = \"policy\"\nname = \"socle\"\nnamespace = \"plateforme\"\nhsts = false\nlimite_par_ip = 0\n".into()),
             ("a.toml", format!(
                 "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\ndomaines = [\"web.test\"]\n[images]\nniveau = \"compat\"\n"
             )),
@@ -137,7 +139,7 @@ async fn a_killed_copy_and_updates_lose_no_visit() {
         apply(&d.socket, &objs, &[("b.toml", web("deux", "/"))]);
         wait("mise à jour", &|| two("deux"));
         let h = run(&["historique", "web", "-n", "maison"]);
-        assert!(h.lines().nth(1).unwrap().contains("env (en place)"), "{h}");
+        assert!(h.lines().nth(1).unwrap().contains("env (déclarée)"), "{h}");
         run(&["revenir", "web", "-n", "maison"]);
         wait("retour", &|| two("un"));
         println!(
