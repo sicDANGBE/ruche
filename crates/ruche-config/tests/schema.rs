@@ -39,6 +39,7 @@ configs = {{ x = "/i" }}
 X = {{ secret = "f" }}
 [containers.x]
 image = "{IMAGE}"
+exceptions = ["P1:/d"]
 cpu = "1"
 memory = "1Gi"
 probe_tcp = 81

@@ -909,6 +909,7 @@ fn containers(
             "docker.io/library/redis@sha256:<empreinte>",
             true,
         );
+        let image_exceptions = image_exceptions(cx, &s);
         let cpu = cx.parsed(&s, "cpu", "cpu = \"200m\"", true);
         let memory = cx.parsed(&s, "memory", "memory = \"64Mi\"", true);
         let probe_tcp = cx.port(&s, "probe_tcp", false);
@@ -967,6 +968,7 @@ fn containers(
             SideSpec {
                 image,
                 resources: Resources { cpu, memory },
+                image_exceptions,
                 probe_tcp,
                 command,
                 args,

@@ -26,7 +26,7 @@ reglages = "/etc/redis"
 - `command`, `args`, `tmpfs` et `configs` complètent ce que montrait la
   conception : sans eux, un envoi de journaux ne pourrait pas être réglé.
 - Le conteneur principal reste celui du service. Ports, sondes, `porte`,
-  `ruche exec`, `ruche debug` et `ruche load` ne parlent que de lui.
+  `ruche debug` et `ruche load` ne parlent que de lui.
 
 ## Partagé, ou pas
 
@@ -74,7 +74,7 @@ les instances d'un service ne le confond pas avec l'une d'elles.
 
 ## Limites
 
-- Pas de `ruche exec` ni de `ruche debug` dans un conteneur ajouté.
+- Pas de `ruche debug` dans un conteneur ajouté.
 - Le journal d'un conteneur ajouté part avec le pod.
 - Un conteneur ajouté qui fige sans s'arrêter n'est pas relancé.
 - Une session de débogage sur une copie de service n'a pas ses conteneurs

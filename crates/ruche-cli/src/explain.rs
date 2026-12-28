@@ -344,12 +344,13 @@ fn snippet(r: &Resource, chain: &[&'static Field]) -> String {
 
 /// Nom à écrire à la place de `<nom>`.
 fn concrete(above: &[&Field], f: &Field) -> &'static str {
-    match (f.name, above.first().map(|f| f.name)) {
+    match (f.name, above.last().map(|f| f.name)) {
         ("<NOM>", Some("valeurs")) => "LANGUE",
         ("<NOM>", _) => "PORT",
         ("<nom>", Some("configs")) => "reglages",
         ("<nom>", Some("fichiers")) => "\"app.conf\"",
         ("<nom>", Some("secrets")) => "db-password",
+        ("<nom>", Some("containers")) => "cache",
         ("<nom>", _) => "data",
         (n, _) => n,
     }
@@ -382,6 +383,8 @@ fn section(r: &Resource, above: &[&'static Field], f: &'static Field) -> String 
     let lines = f
         .fields
         .iter()
+        // Celles d'un conteneur ajouté ont leur propre page.
+        .filter(|g| g.ty != Type::Table)
         .map(|g| format!("{} = {}\n", concrete(&path, g), g.example));
     format!("{head}{}", lines.collect::<String>())
 }

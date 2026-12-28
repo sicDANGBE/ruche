@@ -261,11 +261,12 @@ Les conteneurs ajoutés démarrent avant le principal et s'arrêtent après lui.
 
 Chacun garde son image, ses limites, sa racine en lecture seule et ses secrets. Il ne voit un volume du service que s'il le demande. Leur mémoire s'ajoute à celle du service.
 
-Les `porte`, les sondes, `ruche exec` et `ruche debug` ne s'adressent qu'au conteneur principal. `ruche logs` les montre tous.
+Les `porte`, les sondes et `ruche debug` ne s'adressent qu'au conteneur principal. `ruche logs` les montre tous.
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
 | `image` | image | obligatoire | image et son empreinte, soumise aux mêmes contrôles que celle du service |
+| `exceptions` | liste de textes | aucun | manques acceptés de cette image, comme dans `[image]` |
 | `cpu` | CPU | obligatoire | temps de processeur au plus |
 | `memory` | taille | obligatoire | mémoire au plus. S'il la dépasse, lui seul est arrêté, puis relancé. |
 | `probe_tcp` | port | aucun | port qui répond quand il est prêt : le principal l'attend pour démarrer. Sans lui, le principal part dès que ce conteneur tourne. |

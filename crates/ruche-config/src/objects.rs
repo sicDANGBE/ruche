@@ -414,6 +414,8 @@ pub struct SideSpec {
     pub image: ImageRef,
     /// Ressources.
     pub resources: Resources,
+    /// Comme [`ServiceSpec::image_exceptions`].
+    pub image_exceptions: Vec<String>,
     /// Port qui répond quand il est prêt ; `None` : prêt dès qu'il tourne.
     pub probe_tcp: Option<u16>,
     /// Remplace l'`ENTRYPOINT` de l'image ; son `CMD` est alors ignoré.
@@ -528,7 +530,7 @@ impl ServiceSpec {
             export: false,
             secret_files: c.secret_files.clone(),
             trace: false,
-            image_exceptions: Vec::new(),
+            image_exceptions: c.image_exceptions.clone(),
             command: c.command.clone(),
             args: c.args.clone(),
             load: None,

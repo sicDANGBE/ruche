@@ -475,7 +475,7 @@ pub(crate) const SERVICE: &[Field] = &[
     .notes(&[
         "Les conteneurs ajoutés démarrent avant le principal et s'arrêtent après lui. L'un d'eux tombe : il est relancé seul. Le changer remplace l'instance entière.",
         "Chacun garde son image, ses limites, sa racine en lecture seule et ses secrets. Il ne voit un volume du service que s'il le demande. Leur mémoire s'ajoute à celle du service.",
-        "Les `porte`, les sondes, `ruche exec` et `ruche debug` ne s'adressent qu'au conteneur principal. `ruche logs` les montre tous.",
+        "Les `porte`, les sondes et `ruche debug` ne s'adressent qu'au conteneur principal. `ruche logs` les montre tous.",
     ]),
     section(
         "load",
@@ -708,6 +708,13 @@ pub(crate) const SERVICE_CONTAINER: &[Field] = &[
         Required,
         "\"docker.io/library/redis@sha256:0000000000000000000000000000000000000000000000000000000000000000\"",
         "image et son empreinte, soumise aux mêmes contrôles que celle du service",
+    ),
+    field(
+        "exceptions",
+        Type::TextList,
+        Optional,
+        "[\"P10:/chemin/exact\"]",
+        "manques acceptés de cette image, comme dans `[image]`",
     ),
     field(
         "cpu",
