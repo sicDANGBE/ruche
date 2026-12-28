@@ -251,6 +251,10 @@ Ce que Ruche copie de ce service, et sur quels disques.
 | `dossiers` | liste de textes | aucun | seuls dossiers à copier, rendus dans cet ordre : le nom d'un volume gardé, puis un chemin |
 | `exclure` | liste de textes | aucun | dossiers à laisser de côté, écrits de même |
 | `arret` | `true` ou `false` | `false` | arrête le service pendant la copie, puis le relance |
+| `heure` | texte | avec `fuseau` ; jamais avec `toutes_les` | heure de la copie automatique, de `"00:00"` à `"23:59"`, dans le fuseau `fuseau`. Dans un cluster, chaque machine y ajoute un décalage qui ne change pas, 10 minutes au plus |
+| `fuseau` | texte | obligatoire avec `heure` | fuseau horaire de `heure`, par son nom IANA |
+| `jours` | liste de textes | aucun | jours de copie, de `"lundi"` à `"dimanche"`, avec `heure`. Sans lui, tous les jours |
+| `toutes_les` | durée | aucun | à la place de `heure` : intervalle entre deux copies, de `"1m"` à `"168h"`, compté depuis minuit UTC |
 
 Seul un administrateur de la plateforme ajoute, change ou retire cette section. Les autres renvoient le service avec la section telle quelle.
 
@@ -509,11 +513,15 @@ type = "vm"
 machine = "dsm01"
 dossier = "/mnt/disque2"
 usage = "sauvegarde"
+heure = "03:00"
+fuseau = "Europe/Paris"
 ```
 
 Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Tant qu'un service le nomme, il ne se supprime pas.
 
 Un disque de la même machine ne protège pas de la perte de cette machine.
+
+Avec `heure` et `fuseau`, ou `toutes_les`, Ruche y copie de lui-même son état et les services qui y vont. Un service qui a son propre horaire dans `[sauvegarde]` suit le sien. Sans aucun horaire, rien ne part seul : `ruche sauvegarde lancer`.
 
 Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
 
@@ -524,5 +532,9 @@ Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
 | `dossier` | texte | obligatoire | chemin absolu du dossier, hors de `/var/lib/ruche` |
 | `usage` | choix | obligatoire | à quoi sert ce disque. `"sauvegarde"` : il reçoit des copies |
 | `defaut` | `true` ou `false` | `false` | reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine |
+| `heure` | texte | avec `fuseau` ; jamais avec `toutes_les` | heure de la copie automatique, de `"00:00"` à `"23:59"`, dans le fuseau `fuseau`. Dans un cluster, chaque machine y ajoute un décalage qui ne change pas, 10 minutes au plus |
+| `fuseau` | texte | obligatoire avec `heure` | fuseau horaire de `heure`, par son nom IANA |
+| `jours` | liste de textes | aucun | jours de copie, de `"lundi"` à `"dimanche"`, avec `heure`. Sans lui, tous les jours |
+| `toutes_les` | durée | aucun | à la place de `heure` : intervalle entre deux copies, de `"1m"` à `"168h"`, compté depuis minuit UTC |
 
 <!-- fin : objets -->

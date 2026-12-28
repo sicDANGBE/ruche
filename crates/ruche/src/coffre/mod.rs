@@ -4,6 +4,7 @@ pub mod banc;
 pub mod cle;
 mod etat;
 pub mod generation;
+pub mod horaire;
 pub mod hote;
 mod lecture;
 pub mod machine;

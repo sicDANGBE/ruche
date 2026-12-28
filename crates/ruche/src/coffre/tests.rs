@@ -2,6 +2,7 @@
 
 mod echange;
 mod etat;
+mod horaire;
 mod machines;
 mod pertes;
 mod restaurer;

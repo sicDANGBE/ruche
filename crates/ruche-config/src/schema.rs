@@ -653,6 +653,38 @@ pub(crate) const SERVICE_VOLUME: &[Field] = &[
     ),
 ];
 
+const HEURE: Field = field(
+    "heure",
+    Type::Text,
+    Depends("avec `fuseau` ; jamais avec `toutes_les`"),
+    "\"03:00\"",
+    "heure de la copie automatique, de `\"00:00\"` à `\"23:59\"`, dans le fuseau `fuseau`. Dans un cluster, chaque machine y ajoute un décalage qui ne change pas, 10 minutes au plus",
+);
+const FUSEAU: Field = field(
+    "fuseau",
+    Type::Text,
+    Depends("obligatoire avec `heure`"),
+    "\"Europe/Paris\"",
+    "fuseau horaire de `heure`, par son nom IANA",
+);
+const JOURS: Field = field(
+    "jours",
+    Type::TextList,
+    Optional,
+    "[\"lundi\", \"jeudi\"]",
+    "jours de copie, de `\"lundi\"` à `\"dimanche\"`, avec `heure`. Sans lui, tous les jours",
+);
+const TOUTES_LES: Field = field(
+    "toutes_les",
+    Type::Duration,
+    Optional,
+    "\"6h\"",
+    "à la place de `heure` : intervalle entre deux copies, de `\"1m\"` à `\"168h\"`, compté depuis minuit UTC",
+);
+
+/// Quand copier, dans `[sauvegarde]` et dans un `disque`.
+pub(crate) const QUAND: [Field; 4] = [HEURE, FUSEAU, JOURS, TOUTES_LES];
+
 pub(crate) const SERVICE_SAUVEGARDE: &[Field] = &[
     field(
         "vers",
@@ -689,6 +721,10 @@ pub(crate) const SERVICE_SAUVEGARDE: &[Field] = &[
         "true",
         "arrête le service pendant la copie, puis le relance",
     ),
+    HEURE,
+    FUSEAU,
+    JOURS,
+    TOUTES_LES,
 ];
 
 pub(crate) const SERVICE_LOAD: &[Field] = &[field(
@@ -876,6 +912,60 @@ pub(crate) const CONFIG: &[Field] = &[
     ),
 ];
 
+pub(crate) const TACHE_HORAIRE: &[Field] = &[
+    field(
+        "heure",
+        Type::Text,
+        Depends("un seul parmi `heure` et `toutes_les`"),
+        "\"03:00\"",
+        "heure de départ, de `\"00:00\"` à `\"23:59\"`, dans le fuseau `fuseau`",
+    ),
+    field(
+        "fuseau",
+        Type::Text,
+        Depends("obligatoire avec `heure`"),
+        "\"Europe/Paris\"",
+        "fuseau horaire de `heure`, par son nom IANA. `\"UTC\"` ignore les changements d'heure.",
+    ),
+    field(
+        "jours",
+        Type::ChoiceList,
+        Optional,
+        "[\"lundi\", \"jeudi\"]",
+        "jours de départ, avec `heure`. Sans lui, tous les jours",
+    )
+    .values(&[
+        ("\"lundi\"", ""),
+        ("\"mardi\"", ""),
+        ("\"mercredi\"", ""),
+        ("\"jeudi\"", ""),
+        ("\"vendredi\"", ""),
+        ("\"samedi\"", ""),
+        ("\"dimanche\"", ""),
+    ]),
+    field(
+        "toutes_les",
+        Type::Duration,
+        Depends("un seul parmi `heure` et `toutes_les`"),
+        "\"15m\"",
+        "intervalle, de `\"1m\"` à `\"168h\"`. Il se compte depuis minuit UTC, pas depuis la déclaration : `\"15m\"` part à :00, :15, :30 et :45.",
+    ),
+    field(
+        "rattrapage",
+        Type::Duration,
+        Or("\"0s\""),
+        "\"2h\"",
+        "retard admis si la machine était éteinte, ou Ruche verrouillé, à l'heure dite. Au retour, la tâche part une seule fois, même si plusieurs passages ont manqué. Une minute de retard est toujours admise.",
+    ),
+    field(
+        "duree_max",
+        Type::Duration,
+        Or("\"1h\""),
+        "\"30m\"",
+        "temps au plus d'une exécution. Au-delà, elle est arrêtée.",
+    ),
+];
+
 pub(crate) const POLICY: &[Field] = &[
     field(
         "tls_min",
@@ -1029,6 +1119,10 @@ pub(crate) const DISQUE: &[Field] = &[
         "true",
         "reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine",
     ),
+    HEURE,
+    FUSEAU,
+    JOURS,
+    TOUTES_LES,
 ];
 
 /// Tous les types, dans l'ordre de [`Kind::ALL`].
@@ -1236,6 +1330,7 @@ LANGUE = "fr"
         notes: &[
             "Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Tant qu'un service le nomme, il ne se supprime pas.",
             "Un disque de la même machine ne protège pas de la perte de cette machine.",
+            "Avec `heure` et `fuseau`, ou `toutes_les`, Ruche y copie de lui-même son état et les services qui y vont. Un service qui a son propre horaire dans `[sauvegarde]` suit le sien. Sans aucun horaire, rien ne part seul : `ruche sauvegarde lancer`.",
             "Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.",
         ],
         example: r#"api = "ruche/v1"
@@ -1246,6 +1341,8 @@ type = "vm"
 machine = "dsm01"
 dossier = "/mnt/disque2"
 usage = "sauvegarde"
+heure = "03:00"
+fuseau = "Europe/Paris"
 "#,
         fields: DISQUE,
     },

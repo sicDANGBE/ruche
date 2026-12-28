@@ -32,6 +32,8 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
 use super::etat::{Compte, Essai, Suivi, interrompue, secondes};
+use super::horaire::Prevue;
+use super::machine::MACHINE;
 use super::processus::{Disque, Illisibles, Mission, Nouvelle, Ordre, Ouvrir, Revenu, Usage};
 use super::reprise::{self, Echange, Garde, Gardee, Issue, Lieux, Neufs, Reprise, nom};
 use super::serveur::Source;
@@ -2024,6 +2026,21 @@ impl Coffre {
     /// Où en sont les copies de chaque service qui en a, ou devrait en avoir.
     pub fn tableau(&self) -> Vec<Value> {
         let suivi = self.suivis.lire();
+        let voulues = self.horaires_voulus();
+        let quand = |service: &str, l: &mut Value| {
+            for c in l["copies"].as_array_mut().into_iter().flatten() {
+                let disque = c["disque"].as_str().unwrap_or_default().to_owned();
+                let a_l_heure = voulues
+                    .get(service)
+                    .is_some_and(|d| d.contains_key(&disque));
+                c["horaire"] = json!(a_l_heure);
+                match self.horaires.prevue(service, &disque).filter(|_| a_l_heure) {
+                    Some(Prevue::A(t)) => c["prochaine"] = json!(t),
+                    Some(Prevue::Verrouille) => c["verrouille"] = json!(true),
+                    None => {}
+                }
+            }
+        };
         let state = self.state.read();
         let ici = self.ici_id().map(|i| nom_machine(&state, i));
         let seule = !self.state.en_cluster();
@@ -2036,9 +2053,13 @@ impl Coffre {
         };
         let placement = self.state.placement(&state);
         let mut lignes = vec![];
-        if let Some(copies) = suivi.get(super::machine::MACHINE) {
-            let voulus = copies.keys().cloned().collect();
-            lignes.push(ligne(super::machine::MACHINE, voulus, copies, &local));
+        let etat = voulues.get(MACHINE).map(|d| d.keys().cloned().collect());
+        if suivi.contains_key(MACHINE) || etat.is_some() {
+            let vide = BTreeMap::new();
+            let copies = suivi.get(MACHINE).unwrap_or(&vide);
+            let mut l = ligne(MACHINE, etat.unwrap_or_default(), copies, &local);
+            quand(MACHINE, &mut l);
+            lignes.push(l);
         }
         for v in state.list(Kind::Service, None) {
             let Object::Service(s) = &v.value else {
@@ -2056,6 +2077,7 @@ impl Coffre {
                 continue;
             }
             let mut l = ligne(&nom, voulus, copies, &local);
+            quand(&nom, &mut l);
             let avis = sans_copie(&state, &placement, s);
             l["sans_copie"] = json!(avis.is_some());
             l["avis"] = json!(avis);

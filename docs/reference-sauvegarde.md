@@ -30,6 +30,29 @@ sudo ruche sauvegarde lancer base -n maison/site    # un seul service
 - Pendant une copie, les services passent d'abord. Elle prend 384 Mio de mémoire au plus,
   comme une restauration.
 
+### À heure fixe
+
+L'horaire s'écrit dans un `disque`, ou dans `[sauvegarde]` d'un service : `heure` avec `fuseau`, et
+`jours` au besoin ; ou `toutes_les`. [Exemples](guide-sauvegarde.md#laisser-ruche-copier).
+
+| Copie | Horaire suivi |
+|---|---|
+| service qui a le sien | le sien, vers tous ses disques |
+| service sans horaire | celui de chaque disque où il va |
+| état de Ruche | celui de chaque disque de cette machine, et il part aussi avec tout service copié, sur les mêmes disques |
+
+- C'est la même copie qu'avec `ruche sauvegarde lancer`. L'audit l'inscrit au nom de `ruche`.
+- Un passage à la fois. S'il dure plus que l'intervalle, un seul le suit, pas un par heure manquée.
+- Après un arrêt de la machine, un déverrouillage, ou un arrêt de Ruche en pleine copie : une seule
+  copie rattrape tout, 5 minutes après, le temps que les services reviennent.
+- Écrire ou changer un horaire ne lance rien pour une heure déjà passée.
+- Changement d'heure : une copie par jour, même si 02:30 n'existe pas cette nuit-là ou existe deux
+  fois. `toutes_les` se compte depuis minuit UTC.
+- Horloge de la machine corrigée : pas de copie en double si elle recule un peu, et pas d'attente si
+  elle revient de loin.
+- Dans un cluster, chaque machine part avec un décalage à elle, 10 minutes au plus, toujours le même.
+  `ruche sauvegarde` montre l'heure vraie.
+
 ### L'état de Ruche
 
 Sans rien nommer, `ruche sauvegarde lancer` copie aussi, sous le nom `ruche/machine`, de quoi
@@ -69,7 +92,7 @@ Chaque machine copie **ses** services, ceux qui y ont leurs volumes, vers **ses*
 
 - déclarez un disque par machine, avec `defaut = true` sur chacun. Celui d'une autre machine ne
   compte pas ; le nommer dans `vers` est signalé (`W0248`), et ses copies échouent (`R1720`) ;
-- lancez `sudo ruche sauvegarde lancer` sur chaque machine. Les services des autres sont nommés
+- écrivez l'horaire dans chacun de ces disques, ou lancez `sudo ruche sauvegarde lancer` sur chaque machine. Les services des autres sont nommés
   (`↳`), sans que ce soit un échec ;
 - `ruche restaurer`, `ruche sauvegarde lister` et `ruche sauvegarde lancer <service>` se lancent sur
   la machine du service ; ailleurs, Ruche dit laquelle (`R1529`) ;

@@ -3,7 +3,8 @@
 Ruche copie vos services sur un disque, chiffrés, et sait remonter un serveur entier avec ce
 disque et **2 de vos 3 parts** de la clé maître. Sans 2 parts, les copies sont perdues aussi.
 
-**Ruche ne copie pas encore de lui-même** : c'est vous, ou un `cron`, qui lancez la commande.
+**Ruche copie de lui-même dès qu'un disque a un horaire** : deux lignes, au premier chapitre. Sans
+elles, rien ne part seul.
 
 Dans l'ordre : [le premier disque](#1-le-premier-disque), [ce qu'il faut copier](#2-dire-quoi-copier),
 [la copie](#3-copier), [remettre un service](#4-restaurer-un-service),
@@ -50,13 +51,17 @@ machine = "serveur"
 dossier = "/mnt/coffre"
 usage = "sauvegarde"
 defaut = true
+heure = "03:00"
+fuseau = "Europe/Paris"
 ```
 
 ```sh
 sudo ruche apply -f coffre.toml
 ```
 
-`defaut = true` : il reçoit tous les services qui ont un volume, même sans réglage.
+- `defaut = true` : il reçoit tous les services qui ont un volume, même sans réglage.
+- `heure` et `fuseau` : chaque nuit à 3 h, Ruche y copie tout ce qui y va, et son propre état.
+  [Autres horaires](#laisser-ruche-copier).
 
 Un disque branché au serveur ne protège ni du feu, ni du vol, ni d'un pirate devenu root. Ayez-en
 deux, et gardez-en toujours un ailleurs.
@@ -142,13 +147,31 @@ sudo ruche sauvegarde                   # où en sont les copies
 écrit, les copies d'avant sont intactes. La première copie est longue ; les suivantes n'ajoutent que
 ce qui a changé.
 
-Chaque nuit, en attendant que Ruche le fasse seul, dans `/etc/cron.d/ruche-sauvegarde` :
+### Laisser Ruche copier
 
-```
-0 3 * * * root /usr/local/bin/ruche sauvegarde lancer 2>&1 | logger -t ruche-sauvegarde
+L'horaire s'écrit dans le disque. Il vaut pour l'état de Ruche et pour chaque service qui y va :
+
+```toml
+heure = "03:00"                       # ou, à la place des trois : toutes_les = "6h"
+fuseau = "Europe/Paris"
+jours = ["lundi", "jeudi"]            # sans cette ligne : tous les jours
 ```
 
-Rien ne vous prévient d'un échec : regardez `sudo ruche sauvegarde` de temps en temps.
+Un service qui doit suivre un autre rythme a le sien dans `[sauvegarde]`, avec les mêmes mots ; il
+passe alors avant celui du disque :
+
+```toml
+[sauvegarde]
+vers = ["coffre"]
+toutes_les = "1h"
+```
+
+- `sudo ruche sauvegarde` donne la date de la prochaine copie, ou dit qu'il n'y a pas d'horaire.
+- Machine éteinte à l'heure dite : une seule copie, 5 minutes après son retour. Ruche verrouillé :
+  elle attend `sudo ruche unlock`, et `ruche sauvegarde` le dit.
+- Une copie ratée (disque débranché, par exemple) n'est pas réessayée avant l'heure suivante. **Rien
+  ne vous prévient** : regardez `sudo ruche sauvegarde` de temps en temps.
+- Vous aviez un `cron` pour cela ? Retirez-le : `sudo rm /etc/cron.d/ruche-sauvegarde`.
 
 ## 4. Restaurer un service
 
@@ -215,7 +238,8 @@ Avec un disque USB, préparé [comme le premier](#1-le-premier-disque), et vos p
    reviennent d'abord, puis les autres services, du plus petit au plus gros.
 6. Contrôlez : `sudo ruche status`, puis chaque site et ses données.
 7. Faites pointer vos noms de domaine, ou le port 443 de la box, vers le neuf.
-8. Remettez la ligne de `/etc/fstab`, et le `cron`. Ruche ne les copie pas.
+8. Remettez la ligne de `/etc/fstab` : Ruche ne la copie pas. L'horaire, lui, revient avec le disque
+   déclaré.
 
 - **Coupée ou en partie ratée ?** Relancez la même commande : elle reprend, et ne réessaie que ce
   qui manque. Un bilan qui commence par `⚠` nomme ce qui n'est pas revenu, ou revenu d'une copie plus
@@ -272,7 +296,7 @@ n'abîme pas celles d'avant.
 
 ## 7. Limites
 
-**Pas encore là** : l'horaire, les copies sur une autre machine, NFS ou S3, l'effacement des vieilles
+**Pas encore là** : les copies sur une autre machine, NFS ou S3, l'effacement des vieilles
 copies et les essais de restauration automatiques. Donc :
 
 - **les copies s'accumulent** : surveillez la place avec `sudo ruche disque` ;

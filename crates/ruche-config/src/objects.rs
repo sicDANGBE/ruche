@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime};
 
 use ruche_core::{CleAdmin, Cpu, Memory, Name, NamespacePath};
 
+use crate::horaire::Quand;
+
 /// Type d'objet.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -329,6 +331,9 @@ pub struct SauvegardeSpec {
     pub exclure: Vec<String>,
     /// Arrête le service pendant la copie.
     pub arret: bool,
+    /// Quand le copier ; sinon, selon ses disques.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quand: Option<Quand>,
 }
 
 impl SauvegardeSpec {
@@ -809,4 +814,7 @@ pub struct DisqueSpec {
     pub lieu: Lieu,
     /// Reçoit les copies des services `stateful` sans `[sauvegarde]`.
     pub defaut: bool,
+    /// Quand y copier l'état de Ruche, et les services sans horaire à eux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quand: Option<Quand>,
 }

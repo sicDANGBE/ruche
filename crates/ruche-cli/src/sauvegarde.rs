@@ -131,6 +131,7 @@ fn tableau(v: &Value) -> String {
                 ));
             }
         }
+        fin.extend(horaire(copies).filter(|_| l["sur"].is_null()));
         if let Some(d) = l["restaurable"].as_u64() {
             let (ns, n) = service.rsplit_once('/').unwrap_or_default();
             fin.push(format!(
@@ -154,6 +155,34 @@ fn tableau(v: &Value) -> String {
         }
     }
     t
+}
+
+/// Quand partent les prochaines copies d'un service. Un Ruche plus ancien ne le dit pas.
+fn horaire(copies: &[Value]) -> Option<String> {
+    if copies.iter().any(|c| c["verrouille"] == true) {
+        return Some(
+            "⚠ copie automatique en attente : Ruche est verrouillé, elle partira après `ruche unlock`"
+                .into(),
+        );
+    }
+    let mut a_venir: Vec<(u64, String)> = copies
+        .iter()
+        .filter_map(|c| Some((c["prochaine"].as_u64()?, printable(text(&c["disque"])))))
+        .collect();
+    a_venir.sort();
+    let (premiere, _) = match a_venir.first() {
+        Some(p) => p,
+        None if !copies.is_empty() && copies.iter().all(|c| c["horaire"] == false) => {
+            return Some("↳ pas d'horaire : seul `ruche sauvegarde lancer` le copie".into());
+        }
+        None => return None,
+    };
+    if a_venir.iter().all(|(t, _)| t == premiere) {
+        return Some(format!("↳ prochaine copie : {}", jour(*premiere)));
+    }
+    let chacune = a_venir.iter().map(|(t, d)| format!("{} ({d})", jour(*t)));
+    let chacune: Vec<String> = chacune.collect();
+    Some(format!("↳ prochaines copies : {}", chacune.join(", ")))
 }
 
 /// Un service dont les volumes sont sur une autre machine. `copies` d'ici : il y est
@@ -502,6 +531,28 @@ mod tests {
             "  ↳ sur « b » : `ruche sauvegarde` y montre ses copies"
         );
         assert!(tableau(&json!({ "services": [] })).contains("Rien à copier"));
+    }
+
+    #[test]
+    fn table_tells_when_the_next_copy_starts() {
+        let dit = |copies: Value| horaire(copies.as_array().unwrap());
+        let (t, u) = (1_800_000_000, 1_800_003_600);
+        let c = |d: &str, t: u64| json!({ "disque": d, "horaire": true, "prochaine": t });
+        assert_eq!(
+            dit(json!([c("a", t), c("b", t)])).unwrap(),
+            format!("↳ prochaine copie : {}", jour(t))
+        );
+        assert_eq!(
+            dit(json!([c("a", u), c("b", t)])).unwrap(),
+            format!("↳ prochaines copies : {} (b), {} (a)", jour(t), jour(u))
+        );
+        let attend = json!([{ "disque": "a", "horaire": true, "verrouille": true }]);
+        assert!(dit(attend).unwrap().contains("`ruche unlock`"));
+        let sans = json!([{ "disque": "a", "horaire": false }]);
+        assert!(dit(sans).unwrap().contains("pas d'horaire"));
+        // Un Ruche plus ancien, ou aucun disque.
+        assert_eq!(dit(json!([{ "disque": "a" }])), None);
+        assert_eq!(dit(json!([])), None);
     }
 
     #[test]

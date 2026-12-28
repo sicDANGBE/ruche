@@ -10,6 +10,7 @@ use ruche_core::{CleAdmin, Memory, Name, NamespacePath, PLATFORM};
 use toml_edit::{Item, TableLike};
 
 use crate::diag::{Diagnostic, SourceMap};
+use crate::horaire::{Horaire, Jour, Quand, fuseau_connu};
 use crate::objects::*;
 use crate::parse::{RawDocument, parse_document};
 use crate::schema::{self, Field};
@@ -927,6 +928,131 @@ fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &Volumes) -> Option<Genre> {
     Some(Genre::Stateless)
 }
 
+/// Section `[horaire]`.
+fn horaire(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Horaire> {
+    const SEMAINE: Duration = Duration::from_secs(7 * 24 * 3600);
+    let before = cx.errors.len();
+    cx.unknown_keys(s, schema::TACHE_HORAIRE);
+    let a = |k: &str| s.t.contains_key(k);
+    let msg = match (a("heure"), a("toutes_les")) {
+        (true, true) => Some("`heure` et `toutes_les` ensemble"),
+        (false, false) => Some("ni `heure` ni `toutes_les` dans [horaire]"),
+        (false, true) if a("jours") || a("fuseau") => {
+            Some("`jours` et `fuseau` ne vont qu'avec `heure`")
+        }
+        _ => None,
+    };
+    if let Some(m) = msg {
+        cx.err("R0270", m, s.span.clone()).help = Some(
+            "soit `heure = \"03:00\"` avec `fuseau`, et `jours` au besoin ; soit `toutes_les = \"15m\"`".into(),
+        );
+    }
+    let quand = match a("heure") {
+        true => heure(cx, s),
+        false => {
+            let p = cx.duration(s, "toutes_les", Duration::from_secs(3600));
+            if !(Duration::from_secs(60)..=SEMAINE).contains(&p) {
+                let span = Cx::item_span(s, "toutes_les");
+                cx.err("R0274", "`toutes_les` : de `1m` à `168h`", span).help =
+                    Some("plus souvent, faites-en un `service` ; plus rarement, écrivez `heure` et `jours`".into());
+            }
+            Some(Quand::ToutesLes(p))
+        }
+    };
+    let rattrapage = cx.duration(s, "rattrapage", Duration::ZERO);
+    let duree_max = cx.duration(s, "duree_max", Duration::from_secs(3600));
+    for (k, d, min) in [("rattrapage", rattrapage, 0), ("duree_max", duree_max, 1)] {
+        if !(Duration::from_secs(min)..=SEMAINE).contains(&d) {
+            let span = Cx::item_span(s, k);
+            cx.err("R0274", format!("`{k}` : de `{min}s` à `168h`"), span)
+                .help = Some(format!("par exemple `{k} = \"1h\"`"));
+        }
+    }
+    let quand = quand.filter(|_| cx.errors.len() == before)?;
+    Some(Horaire {
+        quand,
+        rattrapage,
+        duree_max,
+    })
+}
+
+/// `heure`, `jours` et `fuseau`.
+fn heure(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Quand> {
+    let h = cx.opt_str(s, "heure").and_then(|h| {
+        let lue = h.split_once(':').and_then(|(a, b)| {
+            let n = |t: &str, max: u8| {
+                let deux = t.len() == 2 && t.bytes().all(|c| c.is_ascii_digit());
+                deux.then(|| t.parse::<u8>().ok())?.filter(|n| *n < max)
+            };
+            Some((n(a, 24)?, n(b, 60)?))
+        });
+        if lue.is_none() {
+            let span = Cx::item_span(s, "heure");
+            cx.err("R0271", format!("heure `{h}` invalide"), span).help =
+                Some("deux chiffres pour l'heure et pour les minutes, de `00:00` à `23:59`".into());
+        }
+        lue
+    });
+    let fuseau = cx.req_str(s, "fuseau", "fuseau = \"Europe/Paris\"");
+    let connu = |f: &String| fuseau_connu(f);
+    if let Some(f) = fuseau.as_ref().filter(|f| !connu(f)) {
+        let span = Cx::item_span(s, "fuseau");
+        cx.err("R0272", format!("fuseau `{f}` inconnu"), span).help =
+            Some("un nom de la base IANA : `Europe/Paris`, `Africa/Porto-Novo`, `UTC`…".into());
+    }
+    let mut jours = vec![];
+    if let Some(noms) = cx.str_list(s, "jours") {
+        let inconnu = noms.iter().find(|n| Jour::parse(n).is_none());
+        let msg = match inconnu {
+            Some(n) => Some(format!("jour `{n}` inconnu")),
+            None => noms.is_empty().then(|| "`jours` est vide".to_owned()),
+        };
+        if let Some(m) = msg {
+            let span = Cx::item_span(s, "jours");
+            let tous = Jour::ALL.map(Jour::as_str).join(", ");
+            cx.err("R0273", m, span).help = Some(format!(
+                "jours : {tous} ; tous les jours : retirez ce champ"
+            ));
+        }
+        jours = noms.iter().filter_map(|n| Jour::parse(n)).collect();
+        jours.sort_unstable();
+        jours.dedup();
+    }
+    let (heure, minute) = h?;
+    Some(Quand::Heure {
+        heure,
+        minute,
+        jours,
+        fuseau: fuseau?,
+    })
+}
+
+/// `heure`, `jours`, `fuseau` ou `toutes_les`, écrits à même `[sauvegarde]` ou un
+/// disque. Aucun : pas d'horaire.
+fn quand(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Quand> {
+    let mut t = toml_edit::Table::new();
+    for champ in schema::QUAND {
+        if let Some((k, v)) = s.t.get_key_value(champ.name) {
+            t.insert_formatted(k, v.clone());
+        }
+    }
+    let premier = t.iter().next().map(|(k, _)| k.to_owned())?;
+    if !t.contains_key("heure") && !t.contains_key("toutes_les") {
+        let span = Cx::item_span(s, &premier);
+        let msg = format!("`{premier}` sans `heure` dans {}", s.label);
+        cx.err("R0270", msg, span).help =
+            Some("ajoutez `heure = \"03:00\"`, ou écrivez seulement `toutes_les = \"6h\"`".into());
+        return None;
+    }
+    let seule = Sec {
+        t: &t,
+        label: s.label.clone(),
+        span: Cx::item_span(s, &premier),
+    };
+    // Une copie manquée se rattrape toujours, et sa durée a ses propres bornes.
+    horaire(cx, &seule).map(|h| h.quand)
+}
+
 fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<SauvegardeSpec> {
     cx.unknown_keys(s, schema::SERVICE_SAUVEGARDE);
     let vers = disques(cx, s);
@@ -963,12 +1089,14 @@ fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<Sauvega
             );
         }
     }
+    let quand = quand(cx, s);
     let regle = SauvegardeSpec {
         vers: vers?,
         export,
         dossiers,
         exclure,
         arret,
+        quand,
     };
     let dehors = regle.hors_copie(gardes(volumes));
     if !dehors.is_empty() {
@@ -1842,6 +1970,7 @@ fn disque_obj(
     let dossier = cx.req_str(root, "dossier", "dossier = \"/mnt/disque2\"");
     let dossier = dossier.and_then(|d| dossier_de_disque(cx, root, &d));
     let defaut = cx.opt_bool(root, "defaut").unwrap_or(false);
+    let quand = quand(cx, root);
     let lieu = Lieu::Vm {
         machine: machine?,
         dossier: dossier?,
@@ -1852,6 +1981,7 @@ fn disque_obj(
         usage: usage?,
         lieu: vm.then_some(lieu)?,
         defaut,
+        quand,
     }))
 }
 

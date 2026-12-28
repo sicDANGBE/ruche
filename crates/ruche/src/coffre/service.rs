@@ -29,6 +29,7 @@ use tokio::sync::watch;
 use super::Echec;
 use super::cle::{self, Acces};
 use super::etat::{Suivis, interrompue};
+use super::horaire::Dus;
 use super::hote::{Export, Garde, Hote};
 use super::machine::{Ici, MACHINE, Moi};
 use super::processus::{
@@ -197,6 +198,8 @@ pub struct Coffre {
     pub(super) reprises: super::restaurer::EnCours,
     /// Volumes échangés et gardés.
     pub(super) notes: super::reprise::Notes,
+    /// Passages, et ceux à venir.
+    pub(super) horaires: super::horaire::Horaires,
 }
 
 impl std::fmt::Debug for Coffre {
@@ -228,6 +231,7 @@ impl Coffre {
             arret: watch::Sender::new(false),
             en_cours: tokio::sync::RwLock::default(),
             reprises: super::restaurer::EnCours::default(),
+            horaires: super::horaire::Horaires::default(),
         })
     }
 
@@ -246,6 +250,15 @@ impl Coffre {
     /// Copie un service vers chacun de ses disques. L'échec de l'un n'arrête
     /// pas les autres. L'erreur : rien n'a pu être essayé.
     pub async fn copier(&self, service: &ObjectKey) -> Result<Vec<Fait>, Echec> {
+        self.copier_vers(service, |_| true).await
+    }
+
+    /// De même, vers ceux de ses disques que `garder` retient.
+    async fn copier_vers(
+        &self,
+        service: &ObjectKey,
+        garder: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Fait>, Echec> {
         let _en_cours = self.entrer().await?;
         let nom = format!("{}/{}", service.namespace, service.name);
         if nom == MACHINE {
@@ -254,7 +267,7 @@ impl Coffre {
             )));
         }
         let _tour = self.file(&format!("service {nom}")).lock_owned().await;
-        let (spec, disques) = {
+        let (spec, mut disques) = {
             let state = self.state.read();
             self.suivis.garder(|s| existe(&state, s));
             let Some(Object::Service(s)) = state.get(service).map(|v| &v.value) else {
@@ -264,12 +277,19 @@ impl Coffre {
             let porteur = Porteur::de(&self.state.placement(&state), s);
             (s.clone(), destinations(&state, &porteur, s)?)
         };
+        disques.retain(|(n, _)| garder(n.as_str()));
         self.sans_suspens(&spec).await?;
         Ok(self.essayer(Quoi::Service(&spec), &nom, disques).await)
     }
 
     /// Copie l'état de Ruche vers chaque disque de sauvegarde de cette machine.
+    #[cfg(test)]
     pub async fn copier_etat(&self) -> Result<Vec<Fait>, Echec> {
+        self.copier_etat_vers(|_| true).await
+    }
+
+    /// De même, vers ceux de ces disques que `garder` retient.
+    async fn copier_etat_vers(&self, garder: impl Fn(&str) -> bool) -> Result<Vec<Fait>, Echec> {
         let _en_cours = self.entrer().await?;
         let _tour = self.file("etat").lock_owned().await;
         if self.state.est_temoin() {
@@ -277,7 +297,8 @@ impl Coffre {
                 "cette machine est témoin, elle n'ouvre aucun secret : l'état se copie depuis une machine de confiance",
             ));
         }
-        let disques = self.disques_ici();
+        let mut disques = self.disques_ici();
+        disques.retain(|(n, _)| garder(n.as_str()));
         if disques.is_empty() {
             return Err(rien("aucun disque de sauvegarde sur cette machine"));
         }
@@ -293,14 +314,35 @@ impl Coffre {
     /// s'il a changé : remonté, il connaît alors tout ce que les services copiés
     /// connaissaient, et tous les disques où ils sont.
     pub async fn tout(&self, services: &[ObjectKey]) -> Vec<Value> {
+        self.enchainer(services, None).await
+    }
+
+    /// [`Coffre::tout`], ou seulement ce que l'horaire demande : chaque service vers ses
+    /// disques dus, et l'état vers tous ceux-là.
+    pub(super) async fn enchainer(&self, services: &[ObjectKey], dus: Option<&Dus>) -> Vec<Value> {
+        let _un_seul = self.horaires.passage.lock().await;
+        let pour_l_etat = dus.map(|d| self.vers_l_etat(d));
+        let avec_etat = pour_l_etat.as_ref().is_none_or(|d| !d.is_empty());
+        let garder = |d: &str| pour_l_etat.as_ref().is_none_or(|v| v.contains(d));
         let avant = self.marque();
-        let mut etat = self.copier_etat().await;
+        let mut etat = Ok(vec![]);
+        if avec_etat {
+            etat = self.copier_etat_vers(garder).await;
+        }
         let mut faits = Vec::new();
         for s in services {
-            faits.extend(Sauvegardes::copier(self, s).await);
+            let nom = super::reprise::nom(s);
+            let voulus = dus.map(|d| d.get(&nom));
+            let garder = |d: &str| voulus.is_none_or(|v| v.is_some_and(|v| v.contains_key(d)));
+            let r = self.copier_vers(s, garder).await;
+            if let (Err(e), Some(Some(disques)), false) = (&r, voulus, *self.arret.borrow()) {
+                ruche_journal::warn!("{nom} : pas copié : {e}");
+                self.manquer(&nom, disques.keys(), e);
+            }
+            faits.extend(en_json(r, &nom));
         }
-        if self.marque() != avant {
-            etat = self.copier_etat().await;
+        if avec_etat && self.marque() != avant {
+            etat = self.copier_etat_vers(garder).await;
         }
         let mut tous = en_json(etat, MACHINE);
         tous.append(&mut faits);
@@ -317,7 +359,7 @@ impl Coffre {
     }
 
     /// Disques de sauvegarde branchés sur cette machine.
-    fn disques_ici(&self) -> Vec<(Name, Option<DisqueSpec>)> {
+    pub(super) fn disques_ici(&self) -> Vec<(Name, Option<DisqueSpec>)> {
         let Ok(vue) = self.state.vue() else {
             return vec![];
         };
@@ -1121,7 +1163,7 @@ async fn finir(
 }
 
 /// Vrai si ce suivi sert encore.
-fn existe(state: &Store, service: &str) -> bool {
+pub(super) fn existe(state: &Store, service: &str) -> bool {
     if service == MACHINE {
         return true;
     }

@@ -910,6 +910,11 @@ fn old_level_refuses_the_new_fields() {
         requis(&a_donnees("", "[sauvegarde]\nvers = [\"coffre\"]\n")),
         Some(("sauvegarde", 2))
     );
+    // Les deux sont au même niveau : c'est l'horaire qui est nommé.
+    let quand = "toutes_les = \"6h\"\n";
+    assert_eq!(requis(&disque(quand)), Some(("heure", 2)));
+    let service = a_donnees("", &format!("[sauvegarde]\nvers = [\"coffre\"]\n{quand}"));
+    assert_eq!(requis(&service), Some(("heure", 2)));
 }
 
 /// Le volume oublié ne reviendrait pas avec le serveur : le dire avant.
@@ -941,5 +946,60 @@ fn kept_volume_left_out_of_the_copies_is_told() {
     ] {
         let l = load_str(&deux(ephemere, regle)).unwrap();
         assert!(!codes(&l.warnings).contains(&"W0249"), "{ephemere}{regle}");
+    }
+}
+
+/// Le même horaire s'écrit à même le disque et à même `[sauvegarde]`.
+#[test]
+fn schedule_is_read_on_a_disk_and_on_a_service() {
+    use ruche_config::{Jour, Quand};
+    let lu = |quand: &str| {
+        let service = a_donnees("", &format!("[sauvegarde]\nvers = [\"coffre\"]\n{quand}"));
+        let Object::Service(s) = load_str(&service).unwrap().object else {
+            panic!("service")
+        };
+        let Object::Disque(d) = load_str(&disque(quand)).unwrap().object else {
+            panic!("disque")
+        };
+        let s = s.sauvegarde.unwrap().quand;
+        assert_eq!(s, d.quand, "{quand}");
+        s
+    };
+    assert_eq!(lu(""), None);
+    let six = Quand::ToutesLes(std::time::Duration::from_secs(6 * 3600));
+    assert_eq!(lu("toutes_les = \"6h\"\n"), Some(six));
+    let heure = Quand::Heure {
+        heure: 3,
+        minute: 0,
+        jours: vec![Jour::Lundi],
+        fuseau: "Europe/Paris".into(),
+    };
+    let ecrit = "heure = \"03:00\"\nfuseau = \"Europe/Paris\"\njours = [\"lundi\"]\n";
+    assert_eq!(lu(ecrit), Some(heure));
+}
+
+#[test]
+fn wrong_schedule_is_refused_where_it_is_written() {
+    for (quand, code, mot) in [
+        ("fuseau = \"UTC\"\n", "R0270", "`fuseau` sans `heure`"),
+        ("jours = [\"lundi\"]\n", "R0270", "`jours` sans `heure`"),
+        (
+            "heure = \"03:00\"\nfuseau = \"UTC\"\ntoutes_les = \"6h\"\n",
+            "R0270",
+            "ensemble",
+        ),
+        ("heure = \"3h\"\nfuseau = \"UTC\"\n", "R0271", "`3h`"),
+        (
+            "heure = \"03:00\"\nfuseau = \"Paris\"\n",
+            "R0272",
+            "`Paris`",
+        ),
+        ("heure = \"03:00\"\n", "R0106", "fuseau"),
+        ("toutes_les = \"30s\"\n", "R0274", "toutes_les"),
+        ("rattrapage = \"1h\"\n", "R0104", "rattrapage"),
+    ] {
+        refuse(&disque(quand), code, mot);
+        let service = a_donnees("", &format!("[sauvegarde]\nvers = [\"coffre\"]\n{quand}"));
+        refuse(&service, code, mot);
     }
 }

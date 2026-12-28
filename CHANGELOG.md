@@ -30,8 +30,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   au format de restic. La copie tourne dans un processus enfermé, qui ne voit que le dépôt et,
   en lecture seule, les volumes à copier. Bases de données par `export`, ou service arrêté le
   temps de la copie avec `arret = true`. 384 Mio de mémoire au plus, pour copier comme pour restaurer.
-  Pas encore d'horaire.
   [Guide](docs/guide-sauvegarde.md).
+- **Copies à heure fixe** : `heure = "03:00"` et `fuseau = "Europe/Paris"`, ou `toutes_les = "6h"`, dans un
+  `disque` pour tout ce qui y va, ou dans `[sauvegarde]` pour un seul service. Machine éteinte ou Ruche
+  verrouillé à l'heure dite : une seule copie au retour. `ruche sauvegarde` donne la prochaine, et
+  l'audit les inscrit au nom de Ruche. Si un `cron` le faisait, retirez-le.
+  [Guide](docs/guide-sauvegarde.md#laisser-ruche-copier).
 - **`ruche restaurer <service>`** remet un service comme il était à sa dernière copie, ou à une
   autre (`--copie`, `--depuis`). La copie est vérifiée dans un volume neuf pendant que le service
   continue ; une base est rechargée à part et comparée. Vous donnez l'accord en voyant ce qui sera

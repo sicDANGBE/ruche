@@ -52,6 +52,7 @@ rustls.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]
+jiff.workspace = true
 nix = { workspace = true, features = ["term"] }
 assert_cmd.workspace = true
 ruche-reprise = { workspace = true, features = ["test-util"] }

@@ -398,6 +398,13 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             }
         }
     });
+    let horaire = tokio::spawn({
+        let (coffre, audit) = (coffre.clone(), audit.clone());
+        async move {
+            let horloge = crate::coffre::horaire::Systeme::new();
+            coffre.suivre_l_horaire(&horloge, &*audit).await;
+        }
+    });
     let operator: Arc<dyn ruche_api::Operator> = match &subsystems {
         Some(n) => n.operator.clone(),
         None if std::env::var_os(crate::node::AMONTS).is_some() => {
@@ -480,6 +487,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     coffre.arreter().await;
     mesures.abort();
     gardes.abort();
+    horaire.abort();
     if let Some(s) = subsystems {
         s.stop().await;
     }

@@ -65,11 +65,14 @@ vers = ["j"]
 dossiers = ["x/k", "data"]
 exclure = ["x/k/l"]
 arret = true
+heure = "03:00"
+fuseau = "UTC"
+jours = ["lundi"]
 "#,
             ),
             probe(
                 "exec = [\"/h\"]",
-                "[volumes]\nx = { path = \"/g\" }\n[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\n",
+                "[volumes]\nx = { path = \"/g\" }\n[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\ntoutes_les = \"6h\"\n",
             ),
         ],
         Kind::Porte => [
@@ -106,16 +109,22 @@ debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] 
         Kind::Droit => {
             vec!["namespace = \"a\"\npersonne = \"b\"\ndroits = [\"admin\"]\n".to_owned()]
         }
-        Kind::Disque => vec![
-            r#"namespace = "plateforme"
+        Kind::Disque => [
+            "heure = \"03:00\"\nfuseau = \"UTC\"\njours = [\"lundi\"]\n",
+            "toutes_les = \"6h\"\n",
+        ]
+        .map(|quand| {
+            format!(
+                r#"namespace = "plateforme"
 type = "vm"
 machine = "a"
 dossier = "/b"
 usage = "sauvegarde"
 defaut = true
-"#
-            .to_owned(),
-        ],
+{quand}"#
+            )
+        })
+        .to_vec(),
         Kind::Config => vec![
             "namespace = \"a\"\n[fichiers]\nx = \"b\"\n[valeurs]\nX = \"b\"\n".to_owned(),
         ],

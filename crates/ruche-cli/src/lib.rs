@@ -177,7 +177,8 @@ pub enum Commande {
     /// Montre où en sont les copies des services, ou les lance.
     ///
     /// « Copie locale » : sur un disque de cette machine. « Copie ailleurs » : sur
-    /// celui d'une autre. La date est celle de la dernière copie écrite.
+    /// celui d'une autre. La date est celle de la dernière copie écrite. Dessous, celle de
+    /// la prochaine : l'horaire s'écrit dans le `disque` ou dans `[sauvegarde]`.
     #[command(after_help = "Exemples :
   sudo ruche sauvegarde                             où en est chaque service
   sudo ruche sauvegarde lister base -n maison/site  les copies d'un service

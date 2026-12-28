@@ -1038,6 +1038,7 @@ fn backup_settings_do_not_restart_the_instance() {
         dossiers: vec![],
         exclure: vec![],
         arret: true,
+        quand: Some(ruche_config::Quand::ToutesLes(Duration::from_secs(3600))),
     });
     let mut ephemere = base.clone();
     ephemere

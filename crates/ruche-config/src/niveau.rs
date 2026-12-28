@@ -34,6 +34,8 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Disque", nouveau("disque", 2)),
     ("Service.genre", nouveau("type", 2)),
     ("Service.sauvegarde", nouveau("sauvegarde", 2)),
+    ("Service.sauvegarde.quand", nouveau("heure", 2)),
+    ("Disque.quand", nouveau("heure", 2)),
     ("Service.volumes.*.ephemere", nouveau("ephemere", 2)),
 ];
 
