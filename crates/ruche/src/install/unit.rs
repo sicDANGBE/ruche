@@ -169,9 +169,23 @@ impl Settings {
         Ok(dits)
     }
 
-    /// Le complément d'unité qui porte ces réglages.
+    /// Le complément d'unité qui porte ces réglages, avec l'entrée dans son service.
     pub fn render(&self) -> String {
+        self.rendre(true)
+    }
+
+    /// `entree` : les visiteurs sont servis par `ruche-entree.service`. Faux, `ruche`
+    /// les sert lui-même : une installation sans ce service ne démarrerait pas.
+    pub fn rendre(&self, entree: bool) -> String {
         let args = self.0.iter().map(|(k, v)| format!(" {k} {v}"));
+        let entree = match entree {
+            true => format!(
+                "# Les visiteurs sont servis par ruche-entree.service, qui lit cette ligne.
+Environment={VARIABLE}={SOCKET}
+"
+            ),
+            false => String::new(),
+        };
         format!(
             "# Écrit par `ruche install`, qui garde ces réglages. Pour en changer un :
 # `ruche install --https …`, par exemple.
@@ -181,15 +195,19 @@ RequiresMountsFor={data}
 ConditionPathExists={data}/master.check
 
 [Service]
-# Les visiteurs sont servis par ruche-entree.service, qui lit cette ligne.
-Environment={VARIABLE}={SOCKET}
-ExecStart=
+{entree}ExecStart=
 ExecStart={BIN} server{args}
 ",
             data = super::DATA,
             args = args.collect::<String>(),
         )
     }
+}
+
+/// Vrai si l'installation faite ici sert les visiteurs par `ruche-entree.service`.
+pub fn entree_a_part(units: &Path) -> bool {
+    let conf = std::fs::read_to_string(units.join(SETTINGS)).unwrap_or_default();
+    conf.contains(&format!("\nEnvironment={VARIABLE}="))
 }
 
 /// Vrai si cette machine a l'adresse.
@@ -350,6 +368,31 @@ mod tests {
             assert_eq!(s.as_deref(), Some("non"), "{a}");
             assert!(dits.len() == 1 && dits[0].contains("--admin"), "{dits:?}");
         }
+    }
+
+    /// Le playbook n'installe que `ruche` : lui dire d'attendre l'entrée l'empêcherait
+    /// de démarrer.
+    #[test]
+    fn the_entry_is_asked_only_where_it_is_installed() {
+        let d = tempfile::tempdir().unwrap();
+        let conf = d.path().join(SETTINGS);
+        std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        assert!(!entree_a_part(d.path()));
+        let s = Settings::default();
+        for entree in [true, false] {
+            std::fs::write(&conf, s.rendre(entree)).unwrap();
+            assert_eq!(entree_a_part(d.path()), entree);
+            assert_eq!(
+                Settings::parse(&exec(&s.rendre(entree)).unwrap())
+                    .unwrap()
+                    .0,
+                s.0
+            );
+        }
+        assert!(
+            s.rendre(false)
+                .contains("[Service]\nExecStart=\nExecStart=")
+        );
     }
 
     #[test]

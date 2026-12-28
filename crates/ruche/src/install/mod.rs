@@ -268,7 +268,11 @@ pub fn arreter() -> Result<(), String> {
 /// Démarre Ruche et attend qu'il réponde.
 pub async fn demarrer(api: &ApiClient) -> Result<(), String> {
     run("systemctl", &["start", "ruche.service"])?;
-    wait_ready(api).await
+    wait_ready(api).await?;
+    match unit::entree_a_part(Path::new(unit::UNITS)) {
+        true => entree_reliee(api).await,
+        false => Ok(()),
+    }
 }
 
 /// Reprend les options d'un serveur remonté ici ; rend ce qui n'a pas pu l'être.
@@ -284,7 +288,8 @@ pub fn reprendre(r: &Reglages) -> Result<Vec<String>, String> {
         }
     };
     let dits = s.reprendre(r, racine)?;
-    put(&units.join(unit::SETTINGS), s.render().as_bytes(), 0o644)?;
+    let texte = s.rendre(unit::entree_a_part(units));
+    put(&units.join(unit::SETTINGS), texte.as_bytes(), 0o644)?;
     run("systemctl", &["daemon-reload"])?;
     Ok(dits)
 }
