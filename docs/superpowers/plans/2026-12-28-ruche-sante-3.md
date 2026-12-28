@@ -24,8 +24,17 @@
 
 ## Tâches
 
-- [ ] 1. `ruche-api/src/mesures.rs` : `Releve`, `Machine`, `MesureService`, `Historique` ; `Operator::mesures`, `Operator::historique` ; route et droits.
-- [ ] 2. `ruche/src/mesures.rs` : lecture de `/proc`, des cgroups, des veth, des volumes ; `Memoire` (un point par minute, 1440 au plus) ; nombre de relances sur 24 h compté par le réconciliateur.
-- [ ] 3. `ruche-cli/src/monitor.rs` : débits, écran, tri, détail d'un service avec ses courbes, `--une-fois`, `--json`.
-- [ ] 4. Alertes en cours (contrôles réguliers) dans l'en-tête ; autres machines d'après `/v1/noeuds`.
-- [ ] 5. Vrais conteneurs, mesure au repos, guide, notes de version, PR.
+- [x] 1. `ruche-api/src/mesures.rs` : `Releve`, `Machine`, `MesureService`, `Historique` ; `Operator::mesures`, `Operator::historique` ; route et droits.
+- [x] 2. `ruche/src/mesures.rs` : lecture de `/proc`, des cgroups, des veth, des volumes ; `Memoire` (un point par minute, 1440 au plus) ; nombre de relances sur 24 h compté par le réconciliateur.
+- [x] 3. `ruche-cli/src/monitor.rs` : débits, écran, tri, détail d'un service avec ses courbes, `--une-fois`, `--json`.
+- [x] 4. Alertes en cours (contrôles réguliers) dans l'en-tête ; autres machines d'après `/v1/noeuds`.
+- [x] 5. Vrais conteneurs, mesure au repos, guide, notes de version, PR.
+
+## Écarts et mesures
+
+- Une instance adoptée après une relance de Ruche laisse un blanc d'une minute, au lieu d'un faux pic.
+- Coût : la machine se lit en 27 µs, une fois par minute ; 23 Kio de mémoire par service pour 24 h.
+  Le CPU au repos n'a pas pu être comparé proprement : la VM d'essai est émulée.
+- Ajouté : `R1650` (systemd figé, essayé en plantant celui de la VM) et `R1651` (contrôleur absent).
+  `doctor` restait bloqué dans le premier cas, à cause d'une question à firewalld sans limite de temps.
+- Non essayé en vrai : la colonne DISQUE (la VM n'a pas de quotas) et plusieurs machines.

@@ -205,11 +205,12 @@ fn tranches(points: &[u32], largeur: usize) -> Vec<Option<u32>> {
     points.rchunks(pas).rev().map(pic).collect()
 }
 
-/// Courbe en blocs, de haut en bas.
-fn courbe(points: &[u32], largeur: usize, hauteur: usize) -> Vec<String> {
+/// Courbe en blocs, de haut en bas. `max` : le haut, sinon la plus grande valeur.
+fn courbe(points: &[u32], max: Option<u32>, largeur: usize, hauteur: usize) -> Vec<String> {
     const BLOCS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let l = tranches(points, largeur);
-    let max = u64::from(l.iter().flatten().max().copied().unwrap_or(0)).max(1);
+    let max = max.or(l.iter().flatten().max().copied()).unwrap_or(0);
+    let max = u64::from(max).max(1);
     let plein = hauteur as u64 * 8;
     let ligne = |h: usize| {
         let bas = (hauteur - 1 - h) as u64 * 8;
@@ -296,7 +297,10 @@ fn entete(v: &Vue, a: &Autour<'_>) -> Vec<Ligne> {
             // La dernière heure, deux minutes par colonne.
             let derniere = &cpu[cpu.len().saturating_sub(60)..];
             l.push(mot(" "));
-            l.push((courbe(derniere, 30, 1).concat(), CYAN));
+            l.push((
+                courbe(derniere, Some(m.coeurs * 1000), 30, 1).concat(),
+                CYAN,
+            ));
         }
         l.push(mot("   mémoire "));
         l.push((
@@ -417,7 +421,11 @@ fn detail(s: &Service, h: Option<&Historique>, largeur: usize) -> Vec<Ligne> {
             vec![],
             vec![(format!("{t:<8}"), BOLD), mot(maintenant), (pic, DIM)],
         ];
-        l.extend(courbe(&c, largeur, 3).into_iter().map(|c| vec![(c, CYAN)]));
+        l.extend(
+            courbe(&c, None, largeur, 3)
+                .into_iter()
+                .map(|c| vec![(c, CYAN)]),
+        );
         l
     };
     let max = match s.cpu_max {
@@ -922,9 +930,10 @@ mod tests {
         p[1439] = TROU;
         let t = tranches(&p, 100);
         assert!(t.len() <= 100 && t.contains(&Some(800)), "{t:?}");
-        assert_eq!(courbe(&[0, 4, 8, TROU], 10, 1), ["▁▄█ "]);
-        assert_eq!(courbe(&[4, 8], 10, 2), [" █", "██"]);
-        assert_eq!(courbe(&[], 10, 1), [""]);
+        assert_eq!(courbe(&[0, 4, 8, TROU], None, 10, 1), ["▁▄█ "]);
+        assert_eq!(courbe(&[4, 8], None, 10, 2), [" █", "██"]);
+        assert_eq!(courbe(&[], None, 10, 1), [""]);
+        assert_eq!(courbe(&[1000], Some(4000), 10, 1), ["▂"]);
         assert_eq!(tranches(&[TROU, TROU, 5], 2), [None, Some(5)]);
     }
 

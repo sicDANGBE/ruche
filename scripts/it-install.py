@@ -400,11 +400,32 @@ def essais():
     assert not [c for c, _ in tour["constats"] if c.startswith("R")], tour
 
 
+def moniteur():
+    """`ruche monitor` mesure la machine et le service, et rend le terminal."""
+    v = json.loads(sh("ruche monitor --json"))
+    s = next(s for s in v["services"] if s["nom"] == "temoin")
+    assert s["etat"] == "prêt" and s["memoire"] > 0 and s["cpu"] is not None, s
+    assert 0 < v["machine"]["memoire"] < v["machine"]["memoire_max"], v["machine"]
+    assert "a/b/temoin" in sh("ruche monitor --une-fois")
+    t = terminal("ruche monitor; stty -a")
+    t.setwinsize(20, 90)
+    t.expect("a/b/temoin")
+    t.send("\r")
+    t.expect("mémoire")
+    t.send("\x1b")
+    t.expect("SERVICE")
+    t.send("q")
+    # Écran d'origine et saisie normale.
+    t.expect_exact("\x1b[?1049l")
+    assert " icanon" in fin(t)
+
+
 def diagnostic(parts):
     """Chaque panne est nommée, et une machine saine n'en a aucune."""
     avant = pid()
     print("-- saine")
     doctor()
+    moniteur()
     essais()
     print("-- démon figé")
     fige = demon()
