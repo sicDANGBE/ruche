@@ -1,13 +1,14 @@
 //! Copies de bout en bout, relues par le vrai `restic`.
 
 mod etat;
+mod restaurer;
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,8 +34,9 @@ use crate::keyring::tests::Env;
 pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>) {
     std::thread::spawn(move || {
         let mener = || {
-            let _depot = m.disque.ouvrir(&m.a_part())?;
+            let _depot = m.ouvrir()?;
             let place = Place {
+                usage: m.usage,
                 nom: m.disque.nom.clone(),
                 depot: m.disque.dossier.join(&m.disque.depot),
                 volumes: m.volumes.clone(),
@@ -67,6 +69,7 @@ fn delais() -> Delais {
         muet_arret: Duration::from_secs(1),
         reste: Duration::from_secs(2),
         export: Duration::from_secs(8),
+        reprise: Duration::from_secs(1),
         ..Delais::default()
     }
 }
@@ -87,6 +90,21 @@ struct Faux {
     gele: Mutex<Option<PathBuf>>,
     /// Exports lancés.
     exports: AtomicUsize,
+    /// Place libre annoncée ; 0 : beaucoup.
+    libre: AtomicU64,
+    /// Fichier sans lequel `v` ne permet pas d'être prêt.
+    exige: Mutex<Option<&'static str>>,
+}
+
+impl Faux {
+    /// Volumes d'un service, rangés comme les vrais ; sinon, ceux de tous.
+    fn volume(&self, s: &str, n: &str) -> PathBuf {
+        let sien = ruche_runtime::volume::volume_dir(&self.volumes, s, n);
+        match sien.is_dir() {
+            true => sien,
+            false => self.volumes.join(n),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -102,11 +120,12 @@ impl Drop for Relance {
 impl Hote for Arc<Faux> {
     fn volumes<'a>(
         &'a self,
-        _: &'a ServiceSpec,
+        s: &'a ServiceSpec,
         noms: Vec<String>,
     ) -> BoxFuture<'a, Result<Volumes, Echec>> {
+        let qui = format!("{}/{}", s.namespace, s.name);
         let noms = noms.into_iter();
-        let tous = noms.map(|n| (n.clone(), self.volumes.join(n)));
+        let tous = noms.map(|n| (n.clone(), self.volume(&qui, &n)));
         let dossiers = tous.filter(|(_, p)| p.is_dir()).collect();
         Box::pin(async move {
             Ok(Volumes {
@@ -116,8 +135,11 @@ impl Hote for Arc<Faux> {
         })
     }
 
-    fn prete(&self, _: &NamespacePath, _: &Name) -> Option<String> {
-        self.prete.load(SeqCst).then(|| "instance-1".into())
+    fn prete(&self, ns: &NamespacePath, service: &Name) -> Option<String> {
+        let v = self.volume(&format!("{ns}/{service}"), "v");
+        let exige = *self.exige.lock().unwrap();
+        let bon = exige.is_none_or(|f| v.join(f).exists());
+        (bon && self.prete.load(SeqCst)).then(|| "instance-1".into())
     }
 
     fn en_marche(&self, _: &NamespacePath, _: &Name) -> bool {
@@ -149,6 +171,63 @@ impl Hote for Arc<Faux> {
         }
         let relance = Relance(self.arrets.clone(), self.marche.clone());
         Box::pin(async { Ok(Box::new(relance) as Garde) })
+    }
+
+    fn racine(&self) -> PathBuf {
+        self.volumes.clone()
+    }
+
+    fn lance(&self) -> bool {
+        true
+    }
+
+    fn instances(&self, _: &NamespacePath, _: &Name) -> Vec<String> {
+        vec![]
+    }
+
+    fn neufs<'a>(
+        &'a self,
+        s: &'a ServiceSpec,
+        noms: Vec<String>,
+    ) -> BoxFuture<'a, Result<Volumes, Echec>> {
+        let neufs = super::reprise::Lieux::neufs(&self.volumes);
+        let qui = format!("{}/{}", s.namespace, s.name);
+        let dossiers = noms.into_iter().map(|n| {
+            let d = ruche_runtime::volume::volume_dir(&neufs, &qui, &n);
+            std::fs::create_dir_all(&d).unwrap();
+            (n, d)
+        });
+        let dossiers = dossiers.collect();
+        Box::pin(async move {
+            Ok(Volumes {
+                dossiers,
+                base_uid: 0,
+            })
+        })
+    }
+
+    fn libre(&self) -> Result<u64, Echec> {
+        Ok(match self.libre.load(SeqCst) {
+            0 => u64::MAX,
+            n => n,
+        })
+    }
+
+    fn occupe<'a>(&'a self, _: &'a ServiceSpec, _: Vec<String>) -> BoxFuture<'a, u64> {
+        Box::pin(async { 0 })
+    }
+
+    fn epoque(&self, _: &ServiceSpec, _: &[String]) -> Result<(), Echec> {
+        Ok(())
+    }
+
+    fn a_part<'a>(
+        &'a self,
+        _: &'a ServiceSpec,
+        volumes: Volumes,
+    ) -> BoxFuture<'a, Result<Box<dyn super::banc::Banc>, Echec>> {
+        let v = volumes.dossiers[0].1.clone();
+        Box::pin(async move { Ok(Box::new(restaurer::FauxBanc(v)) as _) })
     }
 }
 
@@ -260,7 +339,7 @@ impl Essais {
     async fn service(&self, nom: &str, image: &str, sauvegarde: &str) {
         let zeros = "0".repeat(64);
         self.poser(&format!(
-            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"{nom}\"\nnamespace = \"m\"\n[image]\nref = \"{image}@sha256:{zeros}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.v]\npath = \"/v\"\n{sauvegarde}",
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"{nom}\"\nnamespace = \"m\"\n[image]\nref = \"{image}@sha256:{zeros}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\nstart_period = \"1s\"\n[volumes.v]\npath = \"/v\"\n{sauvegarde}",
         ))
         .await;
     }

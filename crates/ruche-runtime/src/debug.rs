@@ -20,6 +20,7 @@ use rustix::net::{
 use rustix::termios::Winsize;
 use tokio::io::unix::AsyncFd;
 
+use crate::exec::{Export, Input, Program};
 use crate::execwatch::ExecWatch;
 use crate::garde::Garde;
 use crate::instance::{InstanceStatus, Runtime};
@@ -185,13 +186,18 @@ impl DebugRuntime {
         Runtime::new(state_root, cgroup_root, helper).map(DebugRuntime)
     }
 
+    /// Prépare le cgroup parent. Ce qui y tourne passe après les applications
+    /// quand le CPU manque.
+    pub fn creer_cgroups(&self) -> Result<(), RuntimeError> {
+        self.0.prepare_cgroups()?;
+        let weight = self.0.cgroup_root.join("cpu.weight");
+        std::fs::write(&weight, "1").map_err(|e| RuntimeError::io(&weight, e))
+    }
+
     /// Prépare le cgroup parent, puis tue et efface les sessions laissées par
     /// un démon précédent. Renvoie leurs identifiants.
     pub async fn prepare(&self) -> Result<Vec<String>, RuntimeError> {
-        self.0.prepare_cgroups()?;
-        // Le débogage passe après les applications quand le CPU manque.
-        let weight = self.0.cgroup_root.join("cpu.weight");
-        std::fs::write(&weight, "1").map_err(|e| RuntimeError::io(&weight, e))?;
+        self.creer_cgroups()?;
         let mut left: Vec<String> = [&self.0.state_root, &self.0.cgroup_root]
             .into_iter()
             .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
@@ -346,6 +352,31 @@ impl DebugRuntime {
         let garde = Garde::arm(&self.0.helper, self.0.cgroup(&spec.id).dir(), ttl, false)?;
         self.0.create(spec, secret).await?;
         Ok(garde)
+    }
+
+    /// Lance une commande dans une copie en marche ; voir [`Runtime::exec`].
+    pub fn exec(
+        &self,
+        id: &str,
+        args: &[String],
+        output: bool,
+    ) -> Result<(Input, Program), RuntimeError> {
+        self.0.exec(id, args, output)
+    }
+
+    /// Lance un export dans une copie en marche ; voir [`Runtime::exec_flux`].
+    pub fn exec_flux(
+        &self,
+        id: &str,
+        args: &[String],
+        sortie: OwnedFd,
+    ) -> Result<Export, RuntimeError> {
+        self.0.exec_flux(id, args, sortie)
+    }
+
+    /// Demande à une copie de s'arrêter, et la tue au bout de `grace`.
+    pub async fn stop(&self, id: &str, grace: Duration) -> Result<(), RuntimeError> {
+        self.0.stop(id, grace).await
     }
 
     /// De quoi rejoindre une copie en marche.

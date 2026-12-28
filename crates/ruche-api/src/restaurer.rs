@@ -1,0 +1,365 @@
+//! `ruche restaurer` (`POST /v1/restaurer/<namespace>/<service>`), et ce qu'on
+//! lit des copies.
+//!
+//! Tout est inscrit avant d'agir : la demande avant de préparer quoi que ce soit,
+//! l'accord avant d'échanger les volumes. L'audit garde qui, quelle copie, quel
+//! disque et la fin ; jamais un nom de fichier, ni ce que la recharge affiche.
+
+use std::time::{Duration, Instant};
+
+use hyper::body::Incoming;
+use hyper::header::{HeaderValue, UPGRADE};
+use hyper::upgrade::OnUpgrade;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use ruche_audit::Outcome;
+use ruche_authz::{Identity, Verb};
+use ruche_config::{Diagnostic, Kind, ObjectKey, ServiceSpec};
+use ruche_core::{Name, NamespacePath};
+use ruche_debug::trame::{Decodeur, Trame, encode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::oneshot;
+
+use crate::audit::unavailable;
+use crate::load::switch;
+use crate::sauvegarde::{Restauration, sans_copie};
+use crate::server::{
+    ApiContext, Body, Who, coded, commit, error, json_body, note, platform, read_json, verb_check,
+};
+use crate::services::{allowed, key};
+use crate::session::{Live, PROTOCOL};
+
+/// Rythme des contrôles : poste toujours là, droit toujours accordé.
+const CHECK: Duration = Duration::from_secs(5);
+const ACTION: &str = "restaurer";
+
+/// Restaurer remplace des données : administrateur de la plateforme, comme pour
+/// tout ce qui touche aux copies, et droit de modifier ce service.
+fn permis(id: &Identity, k: &ObjectKey) -> Result<(), String> {
+    let disques = ObjectKey {
+        kind: Kind::Disque,
+        namespace: platform(),
+        name: k.name.clone(),
+    };
+    verb_check(id, Verb::Write, &disques)?;
+    verb_check(id, Verb::Write, k)
+}
+
+async fn admis(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    k: &ObjectKey,
+) -> Result<(), Response<Body>> {
+    if let Err(r) = permis(id, k) {
+        note(ctx, id, action, &k.to_string(), Outcome::Refus).await;
+        return Err(error(StatusCode::FORBIDDEN, r, None));
+    }
+    allowed(ctx, id, Verb::Write, action, k).await
+}
+
+/// `GET /v1/sauvegarde` : où en sont les copies des services qu'on peut lire.
+pub(crate) fn table(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+    let mut lignes = ctx.sauvegardes.tableau();
+    lignes.retain(|l| {
+        let nom = l["service"].as_str().unwrap_or_default();
+        let (ns, nom) = nom.rsplit_once('/').unwrap_or_default();
+        let (Ok(ns), Ok(nom)) = (ns.parse(), nom.parse()) else {
+            return false;
+        };
+        let k = key(&ns, &nom);
+        // `ruche` n'est pas un projet : cette ligne est l'état de la machine.
+        match ns.to_string() == "ruche" {
+            true => permis(id, &k).is_ok(),
+            false => verb_check(id, Verb::Read, &k).is_ok(),
+        }
+    });
+    json_body(StatusCode::OK, json!({ "services": lignes }))
+}
+
+/// `GET /v1/sauvegarde/copies/<namespace>/<service>`
+pub(crate) async fn copies(
+    ctx: &ApiContext,
+    id: &Identity,
+    ns: &NamespacePath,
+    name: &Name,
+) -> Response<Body> {
+    let k = key(ns, name);
+    if let Err(r) = admis(ctx, id, "sauvegarde-lister", &k).await {
+        return r;
+    }
+    let disques = ctx.sauvegardes.lister(&k).await;
+    json_body(StatusCode::OK, json!({ "disques": disques }))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Demande {
+    copie: Option<String>,
+    depuis: Option<Name>,
+    annuler: bool,
+}
+
+impl Demande {
+    fn lire(v: Value) -> Result<Self, String> {
+        if v.is_null() {
+            return Ok(Demande::default());
+        }
+        let d: Demande = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        let numero = |c: &String| {
+            (1..=64).contains(&c.len()) && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        if !d.copie.iter().all(numero) {
+            return Err(
+                "`copie` : le début d'un numéro de copie, en chiffres et lettres de a à f".into(),
+            );
+        }
+        if d.annuler && (d.copie.is_some() || d.depuis.is_some()) {
+            return Err("`annuler` va seul : il remet le volume d'avant".into());
+        }
+        Ok(d)
+    }
+}
+
+/// `POST /v1/restaurer/<namespace>/<service>`
+pub(crate) async fn open(
+    ctx: &ApiContext,
+    who: Who,
+    ns: &NamespacePath,
+    name: &Name,
+    mut req: Request<Incoming>,
+) -> Response<Body> {
+    let id = who();
+    let k = key(ns, name);
+    if let Err(r) = admis(ctx, &id, ACTION, &k).await {
+        return r;
+    }
+    if req.headers().get(UPGRADE).map(HeaderValue::as_bytes) != Some(PROTOCOL.as_bytes()) {
+        return coded(
+            StatusCode::UPGRADE_REQUIRED,
+            "R1309",
+            format!("cette route demande `Upgrade: {PROTOCOL}`"),
+            Some("restaurez avec `ruche restaurer`"),
+        );
+    }
+    let upgrade = hyper::upgrade::on(&mut req);
+    let d = match read_json(req).await {
+        Ok(v) => match Demande::lire(v) {
+            Ok(d) => d,
+            Err(e) => return error(StatusCode::BAD_REQUEST, e, None),
+        },
+        Err(r) => return r,
+    };
+    let r = Restauration {
+        service: k,
+        copie: d.copie,
+        depuis: d.depuis,
+        annuler: d.annuler,
+    };
+    let (reply, answer) = oneshot::channel();
+    // Hors de cette requête : même si le poste part, la fin est inscrite.
+    tokio::spawn(run(ctx.clone(), who, id, r, upgrade, reply));
+    answer.await.unwrap_or_else(|_| {
+        let msg = "restauration interrompue";
+        error(StatusCode::INTERNAL_SERVER_ERROR, msg, None)
+    })
+}
+
+/// Trace d'ouverture, relais, trace de fin.
+async fn run(
+    ctx: ApiContext,
+    who: Who,
+    id: Identity,
+    r: Restauration,
+    upgrade: OnUpgrade,
+    reply: oneshot::Sender<Response<Body>>,
+) {
+    let k = r.service.clone();
+    let cible = k.to_string();
+    let details = json!({ "copie": r.copie, "depuis": r.depuis, "annuler": r.annuler });
+    if let Err(e) = commit(&ctx, &id, ACTION, &cible, Outcome::Ok, Some(details)).await {
+        let _ = reply.send(unavailable(&e));
+        return;
+    }
+    let debut = Instant::now();
+    let _ = reply.send(switch());
+    let mut fin = Fin::default();
+    match upgrade.await {
+        Ok(io) => {
+            let live = ctx.sauvegardes.clone().restaurer(r);
+            relay(TokioIo::new(io), live, &ctx, &who, &id, &k, &mut fin).await;
+        }
+        Err(_) => fin.code = Some("R1730".into()),
+    }
+    let outcome = match fin.reussie {
+        true => Outcome::Ok,
+        false => Outcome::Erreur,
+    };
+    let details = json!({ "code": fin.code, "duree": debut.elapsed().as_secs() });
+    if let Err(e) = commit(&ctx, &id, "restaurer-fin", &cible, outcome, Some(details)).await {
+        ruche_journal::error!("{e} (restaurer-fin {cible}, {})", id.name);
+    }
+}
+
+/// Ce qu'il reste d'une restauration.
+#[derive(Default)]
+struct Fin {
+    /// Ce qui est demandé en ce moment à la personne, pour l'audit.
+    proposition: Option<Value>,
+    /// Code de l'erreur.
+    code: Option<String>,
+    reussie: bool,
+}
+
+impl Fin {
+    fn noter(&mut self, donnees: &[u8]) {
+        let v: Value = serde_json::from_slice(donnees).unwrap_or_default();
+        if v["proposition"].is_string() {
+            self.proposition = Some(match v["proposition"] == "annuler" {
+                true => json!({ "annuler": v["date"] }),
+                false => json!({
+                    "copie": v["copie"],
+                    "disque": v["disque"],
+                    "complet": v["complet"],
+                    "manquants": v["manquants_total"],
+                }),
+            });
+        }
+        if let Some(c) = v["code"].as_str() {
+            self.code = Some(c.to_owned());
+        }
+    }
+}
+
+/// Relaie jusqu'à la clôture. Un poste perdu ou un droit retiré arrête tout avant
+/// l'accord ; après, la restauration va au bout, et sa fin s'inscrit quand même.
+async fn relay(
+    io: impl AsyncRead + AsyncWrite,
+    live: Live,
+    ctx: &ApiContext,
+    who: &Who,
+    id: &Identity,
+    k: &ObjectKey,
+    fin: &mut Fin,
+) {
+    let Live { input, mut output } = live;
+    let mut input = Some(input);
+    let (mut rx, mut tx) = tokio::io::split(io);
+    let (mut d, mut buf) = (Decodeur::default(), vec![0u8; 4096]);
+    let mut check = tokio::time::interval(CHECK);
+    let mut parti = false;
+    let encore = || {
+        let now = who();
+        now.name == id.name && permis(&now, k).is_ok()
+    };
+    loop {
+        // Une trame à envoyer au poste, ou rien. Vers la restauration, jamais
+        // d'attente : occupée à échanger, elle ne lit plus.
+        let t = tokio::select! {
+            t = output.recv() => match t {
+                Some(t) => Some(t),
+                None => return,
+            },
+            _ = check.tick() => {
+                if !encore() {
+                    input = None;
+                }
+                // Vide, elle ne s'affiche pas ; elle échoue si le poste est parti.
+                Some(Trame::Avis(String::new()))
+            }
+            n = rx.read(&mut buf), if !parti => {
+                match n {
+                    Ok(n) if n > 0 => d.push(&buf[..n]),
+                    _ => parti = true,
+                }
+                None
+            }
+        };
+        if let Some(t) = t {
+            if let Trame::Donnees(b) = &t {
+                fin.noter(b);
+            }
+            // Un poste figé ne retient pas la suite.
+            if !parti {
+                let envoi = async {
+                    tx.write_all(&encode(&t)).await?;
+                    tx.flush().await
+                };
+                let envoi = tokio::time::timeout(CHECK, envoi).await;
+                parti = !matches!(envoi, Ok(Ok(())));
+            }
+            if let Trame::Cloture { code, .. } = t {
+                fin.reussie = code == 0;
+                let _ = tokio::time::timeout(CHECK, tx.shutdown()).await;
+                return;
+            }
+        }
+        while !parti {
+            match d.suivante() {
+                Ok(None) => break,
+                Ok(Some(Trame::Ligne(l))) if l == "oui" => {
+                    // Un seul accord, pour ce qui a été montré.
+                    let Some(p) = fin.proposition.take() else {
+                        continue;
+                    };
+                    let cible = k.to_string();
+                    let inscrit = match encore() {
+                        true => commit(ctx, id, "restaurer-accord", &cible, Outcome::Ok, Some(p))
+                            .await
+                            .is_ok(),
+                        false => false,
+                    };
+                    match &input {
+                        Some(i) if inscrit => {
+                            let _ = i.try_send(Trame::Ligne(l));
+                        }
+                        _ => input = None,
+                    }
+                }
+                Ok(Some(Trame::Interruption)) => {
+                    if let Some(i) = &input {
+                        let _ = i.try_send(Trame::Interruption);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(_) => parti = true,
+            }
+        }
+        if parti {
+            input = None;
+        }
+    }
+}
+
+/// Prévient pour un service qui a des données et aucun disque où les copier.
+pub(crate) fn unsaved(ctx: &ApiContext, s: &ServiceSpec) -> Option<Diagnostic> {
+    sans_copie(&ctx.state.read(), s).then(|| {
+        let msg = format!("aucune sauvegarde : rien ne copie les données de `{}`", s.name);
+        Diagnostic::warning("W0245", msg).help(
+            "déclarez un disque de sauvegarde (`ruche explain disque`), avec `defaut = true` ou cité dans `[sauvegarde] vers`",
+        )
+    })
+}
+
+/// La même chose, en une ligne de `ruche status`.
+pub(crate) const UNSAVED: &str = "aucune sauvegarde : ses données ne sont copiées nulle part";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_keeps_neither_file_names_nor_messages() {
+        let mut fin = Fin::default();
+        let p = json!({ "proposition": "restaurer", "copie": "ab", "disque": "coffre",
+            "complet": false, "manquants_total": 1, "manquants": ["prive"] });
+        fin.noter(p.to_string().as_bytes());
+        fin.noter(br#"{"code":"R1729","erreur":"prive"}"#);
+        fin.noter(b"illisible");
+        assert_eq!(fin.code.as_deref(), Some("R1729"));
+        let p = fin.proposition.unwrap().to_string();
+        assert!(p.contains("coffre") && !p.contains("prive"), "{p}");
+    }
+}

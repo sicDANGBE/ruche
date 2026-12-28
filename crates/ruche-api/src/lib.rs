@@ -15,6 +15,7 @@ mod load;
 mod mfa;
 mod noeud;
 mod rekey;
+mod restaurer;
 mod sauvegarde;
 mod secret;
 mod server;
@@ -33,7 +34,9 @@ pub use noeud::{
     SansNoeuds, Sauvegarde, Sauvetage,
 };
 pub use rekey::RekeyError;
-pub use sauvegarde::{CleCopieError, MotDePasse, SansSauvegardes, Sauvegardes};
+pub use sauvegarde::{
+    CleCopieError, MotDePasse, Restauration, SansSauvegardes, Sauvegardes, sans_copie,
+};
 pub use server::{
     ApiContext, CopyPassword, EtatReprise, Locked, Refusals, Resolver, Sealer, Validator, serve,
 };

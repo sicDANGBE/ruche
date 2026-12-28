@@ -561,6 +561,17 @@ impl RuntimeDriver {
         Ok((config, dirs))
     }
 
+    /// Plage d'uid d'un projet, enregistrée avant usage.
+    pub async fn project_range(&self, ns: &NamespacePath) -> Result<UidRange, String> {
+        let mut alloc = self.0.alloc.lock().await;
+        let avant = alloc.clone();
+        let plage = alloc.uid_range(ns);
+        if *alloc != avant {
+            self.save_alloc(&alloc)?;
+        }
+        Ok(plage)
+    }
+
     /// Plage d'uid d'une session, enregistrée avant usage.
     pub async fn session_range(&self, session: &str) -> Result<UidRange, String> {
         let mut alloc = self.0.alloc.lock().await;
@@ -916,6 +927,46 @@ impl RuntimeDriver {
             files,
         })
         .await
+    }
+
+    /// Instance d'un service à part, sur les volumes donnés et sans réseau : `netns`
+    /// n'a que lui-même. Inconnue du réconciliateur, du DNS et du proxy.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apart(
+        &self,
+        id: &str,
+        dir: &Path,
+        spec: &ServiceSpec,
+        range: UidRange,
+        volumes: Vec<VolumeMount>,
+        netns: &Path,
+        env: &[(String, String)],
+        files: &[(String, String)],
+    ) -> Result<(ContainerSpec, Confidentiel), String> {
+        let allowed = allowed_registries(&self.0.state, &spec.namespace);
+        let images = &self.0.images;
+        let layers = ruche_image::ensure(&spec.image, &allowed, &images.store, &images.puller);
+        let layers = layers.await.map_err(|e| err(e.code(), e))?;
+        std::fs::create_dir_all(dir).map_err(|e| err("R0901", e))?;
+        self.assemble(Build {
+            id,
+            dir,
+            spec,
+            layers,
+            range,
+            volumes,
+            netns,
+            addr: Ipv4Addr::LOCALHOST,
+            gateway: Ipv4Addr::LOCALHOST,
+            env,
+            files,
+        })
+        .await
+    }
+
+    /// Espace réseau d'une instance de ce nœud.
+    pub fn netns(&self, id: &str) -> PathBuf {
+        link::netns_path(&self.0.paths.netns, id)
     }
 
     /// Racine, fichiers de noms, volumes et spécification d'une instance dont

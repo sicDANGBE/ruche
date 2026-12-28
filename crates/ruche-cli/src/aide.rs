@@ -36,7 +36,7 @@ const GROUPS: [(&str, &[&str]); 7] = [
         ],
     ),
     ("Sécurité", &["image", "harden", "audit", "mfa", "rekey"]),
-    ("Sauvegarder", &["sauvegarde", "disque"]),
+    ("Sauvegarder", &["sauvegarde", "restaurer", "disque"]),
     ("Plusieurs machines", &["node", "join"]),
     ("Aide", &["explain", "help", "completion"]),
 ];

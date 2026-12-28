@@ -11,16 +11,20 @@ use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Decision, Identity, Verb, authorize};
-use ruche_config::{Kind, Object, ObjectKey, UsageDisque};
+use ruche_config::{Genre, Kind, Object, ObjectKey, ServiceSpec, UsageDisque};
 use ruche_core::{Name, NameError, NamespacePath};
+use ruche_debug::trame::Trame;
+use ruche_state::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::audit::unavailable;
 use crate::server::{
     ApiContext, Body, coded, commit, error, json_body, note, platform, read_json, shares,
 };
+use crate::session::Live;
 
 const TARGET: &str = "plateforme";
 
@@ -180,6 +184,42 @@ pub trait Sauvegardes: Send + Sync {
     fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, String>>;
     /// Change la clé des copies de cette machine ; rend le nom du dépôt neuf.
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>>;
+    /// Où en sont les copies de chaque service, sans toucher aux disques.
+    fn tableau(&self) -> Vec<Value>;
+    /// Les copies d'un service, lues sur ses disques : un objet JSON par disque.
+    fn lister<'a>(&'a self, service: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>>;
+    /// Remet un service comme il était. La suite se fait par des trames :
+    ///
+    /// - [`Trame::Avis`] : ce qui avance ;
+    /// - [`Trame::Donnees`] : un objet JSON, `proposition` (à accepter par
+    ///   `Ligne("oui")`), `fait`, ou une erreur ;
+    /// - [`Trame::Interruption`], ou la fermeture d'`input`, arrête tout tant que
+    ///   l'accord n'est pas donné ;
+    /// - [`Trame::Cloture`] vient toujours, en dernier.
+    fn restaurer(self: Arc<Self>, r: Restauration) -> Live;
+}
+
+/// Ce qu'on demande à `ruche restaurer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restauration {
+    /// Service.
+    pub service: ObjectKey,
+    /// Début du numéro d'une copie ; la dernière sinon.
+    pub copie: Option<String>,
+    /// Disque à lire, et lui seul.
+    pub depuis: Option<Name>,
+    /// Revenir au volume d'avant la dernière restauration, ou arrêter celle en
+    /// cours.
+    pub annuler: bool,
+}
+
+/// Vrai pour un service qui a des données, et aucun disque où les copier.
+pub fn sans_copie(state: &Store, s: &ServiceSpec) -> bool {
+    s.sauvegarde.is_none()
+        && s.genre() == Genre::Stateful
+        && !state.list(Kind::Disque, None).iter().any(|v| {
+            matches!(&v.value, Object::Disque(d) if d.defaut && d.usage == UsageDisque::Sauvegarde)
+        })
 }
 
 /// Serveur sans copies.
@@ -204,6 +244,22 @@ impl Sauvegardes for SansSauvegardes {
     }
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async { Err("pas de copies sur ce serveur".into()) })
+    }
+    fn tableau(&self) -> Vec<Value> {
+        vec![]
+    }
+    fn lister<'a>(&'a self, _: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
+        Box::pin(async { vec![] })
+    }
+    fn restaurer(self: Arc<Self>, _: Restauration) -> Live {
+        let (input, _) = mpsc::channel(1);
+        let (tx, output) = mpsc::channel(1);
+        let fin = Trame::Cloture {
+            raison: "pas de copies sur ce serveur".into(),
+            code: 1,
+        };
+        let _ = tx.try_send(fin);
+        Live { input, output }
     }
 }
 

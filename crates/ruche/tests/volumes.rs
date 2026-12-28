@@ -199,7 +199,9 @@ async fn services_keep_to_their_size() {
             .success()
     );
     wait(&d, &|s| {
-        ready(s) && !s.contains('⚠') && instances(&data) != old
+        // Le seul avertissement qui reste : ces services n'ont pas de copies.
+        let autres = |l: &str| l.contains('⚠') && !l.contains("aucune sauvegarde");
+        ready(s) && !s.lines().any(autres) && instances(&data) != old
     });
     assert!(!load(&d, "db", 30), "le volume ne dépasse pas sa taille");
     let s = wait(&d, &|s| s.contains("presque plein"));

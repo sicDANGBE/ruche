@@ -198,6 +198,52 @@ impl Serveur {
     }
 }
 
+/// `ruche restaurer site`, avec cette réponse à la question.
+fn restaurer(s: &Serveur, args: &[&str], reponse: &str) -> (bool, String) {
+    let mut c = s.client(&["restaurer", "site", "-n", "m"]);
+    let c = c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut c = c.stderr(Stdio::piped()).spawn().unwrap();
+    writeln!(c.stdin.take().unwrap(), "{reponse}").unwrap();
+    let o = c.wait_with_output().unwrap();
+    let dit = [&o.stdout[..], &o.stderr[..]].concat();
+    (
+        o.status.success(),
+        String::from_utf8_lossy(&dit).into_owned(),
+    )
+}
+
+/// Tout ce qui compte d'un dossier : type, droits, propriétaires, dates, liens,
+/// attributs et contenu.
+fn portrait(d: &Path) -> Vec<String> {
+    let format = "%P %y %m %U:%G %n %l %T@ %s\\n";
+    let o = ok(Command::new("find").arg(d).args(["-printf", format]));
+    let mut l: Vec<String> = String::from_utf8(o.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let o = ok(Command::new("find")
+        .arg(d)
+        .args(["-type", "f", "-exec", "sha256sum", "{}", "+"]));
+    l.extend(
+        String::from_utf8(o.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned),
+    );
+    let tous = ok(Command::new("find").arg(d));
+    for f in String::from_utf8(tous.stdout).unwrap().lines() {
+        for nom in ["user.note", "security.capability"] {
+            let mut lu = [0u8; 256];
+            if let Ok(n) = rustix::fs::lgetxattr(f, nom, &mut lu[..]) {
+                l.push(format!("{f} {nom} {:?}", &lu[..n]));
+            }
+        }
+    }
+    l.sort();
+    l
+}
+
 impl Drop for Serveur {
     fn drop(&mut self) {
         let _ = self.demon.kill();
@@ -475,4 +521,202 @@ fn a_silent_disk_is_abandoned_and_the_rest_is_still_measured() {
     assert_eq!(tous["disques"][0]["etat"], "bon", "{tous}");
     s.disque.geler(false);
     attendre("reprise", || coffre()["etat"] == "meme-machine");
+}
+
+/// Les fichiers reviennent comme ils étaient, l'accord dit ce qui sera perdu, et
+/// `--annuler` remet ceux d'avant. Refuser ne change rien.
+#[test]
+fn files_come_back_with_their_owners() {
+    if sans_root() {
+        return;
+    }
+    let s = Serveur::new();
+    let v = s.volumes().join("m_site/v");
+    ok(Command::new("sh").arg("-c").current_dir(&v).arg(
+        // Une instance n'écrit que sous ses propres numéros, à partir de 165536 ; un
+        // tube ne se copie pas.
+        "mkdir -p sous/vide && chown -R 165536:165537 . && chown 200000:200000 page && \
+         chown 200001:200002 sous && chmod 2750 sous && \
+         head -c 3000000 /dev/urandom > sous/gros && ln sous/gros lien && \
+         ln -s /etc/passwd dehors && chown -h 200003:200003 dehors && \
+         mknod nul c 1 3 && chmod 666 nul && cp /bin/true suid && chown -h 165536:165536 lien nul suid && chmod 4755 suid && \
+         setcap -n 165536 cap_net_raw+ep sous/gros && \
+         touch -d '2020-01-02 03:04:05.678' sous/vide page",
+    ));
+    let note = rustix::fs::XattrFlags::empty();
+    rustix::fs::lsetxattr(v.join("page"), "user.note", b"oui", note).unwrap();
+    let avant = portrait(&v);
+    let texte = avant.join("\n");
+    assert!(
+        texte.contains("user.note") && texte.contains("security.capability"),
+        "{texte}"
+    );
+    ok(&mut s.lancer());
+    std::fs::remove_dir_all(v.join("sous")).unwrap();
+    std::fs::write(v.join("page"), "ecrasee").unwrap();
+    std::fs::write(v.join("neuve"), "apres").unwrap();
+    let gate = portrait(&v);
+    let ino = || std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&v).unwrap());
+    let ancien = ino();
+
+    let (bien, dit) = restaurer(&s, &[], "non");
+    assert!(!bien && dit.contains("Rien n'a changé"), "{dit}");
+    assert!(
+        dit.contains("tout ce qui a été écrit depuis") && dit.contains("disque « coffre »"),
+        "{dit}"
+    );
+    assert_eq!((portrait(&v), ino()), (gate.clone(), ancien));
+
+    let (bien, dit) = restaurer(&s, &[], "restaurer");
+    assert!(bien && dit.contains("✓ restauré"), "{dit}");
+    assert!(!dit.contains('⚠'), "{dit}");
+    assert_eq!(portrait(&v), avant);
+    let (bien, dit) = restaurer(&s, &["--annuler"], "annuler");
+    assert!(bien, "{dit}");
+    assert_eq!((portrait(&v), ino()), (gate, ancien));
+
+    let o = ok(&mut s.client(&["sauvegarde"]));
+    let t = String::from_utf8_lossy(&o.stdout);
+    assert!(t.contains("m/site") && t.contains("(coffre)"), "{t}");
+    let o = ok(&mut s.client(&["sauvegarde", "lister", "site", "-n", "m", "--json"]));
+    let l: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = l["disques"][0]["copies"][0]["copie"].as_str().unwrap();
+    let mot = s.avec_parts(&["sauvegarde", "cle"]);
+    let depot = s.disque.mnt.join("machine-1-1");
+    let vrais = restic(&depot, mot.trim(), &["snapshots", "--json"]);
+    assert!(String::from_utf8(vrais).unwrap().contains(id), "{l}");
+    // Aucun verrou laissé.
+    restic(&depot, mot.trim(), &["check", "--read-data"]);
+}
+
+/// Restaurer passe avant tout : ni disque plein ni lecture seule ne l'empêchent.
+#[test]
+fn full_or_read_only_disk_still_restores() {
+    if sans_root() {
+        return;
+    }
+    let s = Serveur::new();
+    ok(&mut s.lancer());
+    let page = s.volumes().join("m_site/v/page");
+    let remonter = |o: &str| {
+        ok(Command::new("mount").args(["-o", o]).arg(&s.disque.mnt));
+    };
+    let plein = || {
+        let bourre = s.disque.mnt.join("bourre");
+        let mut c = Command::new("sh");
+        c.arg("-c").arg("cat /dev/zero > \"$0\"; sync").arg(bourre);
+        c.stderr(Stdio::null()).status().unwrap();
+        // Plus un seul bloc, même réservé à root.
+        let f = s.disque.mnt.join("reste");
+        assert!(std::fs::write(f, [1; 9000]).is_err());
+    };
+    remonter("remount,ro");
+    std::fs::write(&page, "ecrasee").unwrap();
+    let (bien, dit) = restaurer(&s, &[], "restaurer");
+    assert!(bien && dit.contains("sans verrou"), "{dit}");
+    assert_eq!(std::fs::read(&page).unwrap(), b"bonjour");
+
+    remonter("remount,rw");
+    plein();
+    std::fs::write(&page, "ecrasee").unwrap();
+    let (bien, dit) = restaurer(&s, &[], "restaurer");
+    assert!(bien && dit.contains("sans verrou"), "{dit}");
+    assert_eq!(std::fs::read(&page).unwrap(), b"bonjour");
+}
+
+/// Celui qui rend garde de quoi remettre propriétaires et droits, rien de plus, et
+/// n'écrit que dans le volume neuf.
+#[test]
+fn restoring_process_sees_only_the_new_volume() {
+    if sans_root() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    for n in ["depot", "volume"] {
+        std::fs::create_dir(d.path().join(n)).unwrap();
+    }
+    std::fs::write(d.path().join("volume/page"), "bonjour").unwrap();
+    let mut c = ruche(&["__probe", "coffre"]);
+    let c = c.arg(d.path().join("depot")).arg(d.path().join("volume"));
+    let o = ok(c.arg("rendre"));
+    let dit = String::from_utf8(o.stdout).unwrap();
+    for refuse in [
+        "ecrire-racine",
+        "sortir",
+        "remonter",
+        "reseau",
+        "programme",
+        "ioctl",
+        "monter",
+        "poignee",
+    ] {
+        let l = dit.lines().find(|l| l.starts_with(&format!("{refuse} ")));
+        assert!(l.is_some_and(|l| !l.ends_with(" 0")), "{refuse} : {dit}");
+    }
+    assert!(
+        dit.ends_with("vu /depot /proc /volumes /volumes/v\n"),
+        "{dit}"
+    );
+
+    let s = Serveur::new();
+    let gros = s.volumes().join("m_site/v/gros");
+    ok(Command::new("sh")
+        .arg("-c")
+        .arg("head -c 60M /dev/urandom > \"$0\"")
+        .arg(&gros));
+    ok(&mut s.lancer());
+    let mut client = s.client(&["restaurer", "site", "-n", "m"]);
+    let client = client.stdin(Stdio::piped()).stdout(Stdio::null());
+    let mut client = client.stderr(Stdio::null()).spawn().unwrap();
+    // Figé dès qu'il écrit, le temps de le regarder.
+    let mut pids = Vec::new();
+    attendre("restauration", || {
+        pids = descendants(s.demon.id());
+        let Some(p) = pids.get(1) else { return false };
+        if statut(*p).get("Seccomp").is_none_or(|s| s != "2") {
+            return false;
+        }
+        let montes = std::fs::read_to_string(format!("/proc/{p}/mountinfo"));
+        if !montes.unwrap_or_default().contains(" /volumes/") {
+            return false;
+        }
+        ok(Command::new("kill").args(["-STOP", &p.to_string()]));
+        true
+    });
+    let st = statut(pids[1]);
+    // CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, MKNOD, SETFCAP.
+    let voulues = [0, 1, 2, 3, 4, 27, 31].iter().fold(0u64, |m, b| m | 1 << b);
+    for c in ["CapEff", "CapPrm", "CapBnd"] {
+        assert_eq!(st[c], format!("{voulues:016x}"), "{c}");
+    }
+    for c in ["CapInh", "CapAmb"] {
+        assert_eq!(st[c], "0000000000000000", "{c}");
+    }
+    assert_eq!(st["NoNewPrivs"], "1");
+    let proc = PathBuf::from(format!("/proc/{}", pids[1]));
+    let montes = std::fs::read_to_string(proc.join("mountinfo")).unwrap();
+    let montes: Vec<Vec<&str>> = montes.lines().map(|l| l.split(' ').collect()).collect();
+    let points = montes.iter().map(|m| (m[4], m[5].split(',').next(), m[3]));
+    let mut points: Vec<_> = points.collect();
+    points.sort();
+    let (ro, rw) = (Some("ro"), Some("rw"));
+    let vus: Vec<_> = points.iter().map(|p| (p.0, p.1)).collect();
+    assert_eq!(
+        vus,
+        [("/", ro), ("/depot", rw), ("/proc", ro), ("/volumes/v", rw)]
+    );
+    assert!(
+        points[3].2.contains("/_neufs/"),
+        "le volume neuf : {points:?}"
+    );
+    let net = std::fs::read_to_string(proc.join("net/dev")).unwrap();
+    assert_eq!(net.lines().count(), 3, "seulement `lo` : {net}");
+
+    // Le démon meurt : elle aussi, et rien n'a changé.
+    let pid = s.demon.id().to_string();
+    ok(Command::new("kill").args(["-KILL", &pid]));
+    let parti = |p: &u32| statut(*p).get("State").is_none_or(|e| e.starts_with('Z'));
+    attendre("fin", || pids.iter().all(parti));
+    let _ = client.wait();
+    assert_eq!(std::fs::metadata(&gros).unwrap().len(), 60 << 20);
 }

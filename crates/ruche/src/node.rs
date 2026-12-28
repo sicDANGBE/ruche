@@ -490,7 +490,7 @@ pub async fn start(
                 let mut status = rec.status();
                 for (ns, name) in &pauses {
                     if let Some(s) = status.get_mut(&format!("{ns}/{name}")) {
-                        let texte = || "arrêté le temps de sa copie".into();
+                        let texte = || "arrêté le temps de sa copie, ou de sa restauration".into();
                         s.message.get_or_insert_with(texte);
                     }
                 }

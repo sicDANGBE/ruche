@@ -16,6 +16,7 @@ mod mfa;
 mod noeud;
 mod plan;
 mod rendu;
+mod restaurer;
 mod sauvegarde;
 mod secret;
 mod status;
@@ -151,11 +152,57 @@ pub enum Commande {
     /// Une copie du disque faite avant le changement s'ouvre toujours avec les
     /// anciennes parts : voir docs/guide-demarrage.md.
     Rekey,
-    /// Copie les services sur leurs disques de sauvegarde.
+    /// Montre où en sont les copies des services, ou les lance.
+    ///
+    /// « Copie locale » : sur un disque de cette machine. « Copie ailleurs » : sur
+    /// celui d'une autre. La date est celle de la dernière copie écrite.
+    #[command(after_help = "Exemples :
+  sudo ruche sauvegarde                             où en est chaque service
+  sudo ruche sauvegarde lister base -n maison/site  les copies d'un service
+  sudo ruche sauvegarde lancer                      copie tout, maintenant
+
+Pour remettre un service comme il était : `ruche restaurer`.")]
     Sauvegarde {
-        /// Action.
+        /// Action ; sans elle, le tableau des copies.
         #[command(subcommand)]
-        action: SauvegardeAction,
+        action: Option<SauvegardeAction>,
+        /// Sortie JSON du tableau.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remet un service comme il était à sa dernière copie, ou à une autre.
+    ///
+    /// La copie est relue et vérifiée dans un volume neuf, à côté de l'ancien, pendant
+    /// que le service continue. Une base est rechargée à part, sans réseau, puis
+    /// comparée à la copie. Ensuite seulement, la commande montre la date, la taille et
+    /// ce qui sera perdu, et demande l'accord. Avant lui, Ctrl-C ne change rien.
+    ///
+    /// Le service s'arrête le temps d'échanger les volumes. S'il ne repart pas,
+    /// l'ancien volume revient tout seul. Sinon il est gardé 7 jours.
+    #[command(after_help = "Exemples :
+  sudo ruche restaurer base -n maison/site                  la dernière copie
+  sudo ruche restaurer base -n maison/site --copie 1f3a9c2e  une plus ancienne
+  sudo ruche restaurer base -n maison/site --depuis usb     d'un disque précis
+  sudo ruche restaurer base -n maison/site --annuler        revient au volume d'avant
+
+Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md.")]
+    Restaurer {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+        /// Numéro d'une copie, ou son début ; sans lui, la dernière.
+        #[arg(long, value_name = "NUMÉRO")]
+        copie: Option<String>,
+        /// Disque à lire ; sans lui, celui de la machine, puis les autres.
+        #[arg(long, value_name = "DISQUE", add = Noms::new(complete::disques))]
+        depuis: Option<ruche_core::Name>,
+        /// Remet le volume d'avant la dernière restauration, ou arrête celle qui
+        /// attend l'accord.
+        #[arg(long, conflicts_with_all = ["copie", "depuis"])]
+        annuler: bool,
     },
     /// Montre les disques et leur latence mesurée.
     ///
@@ -708,6 +755,22 @@ pub enum SauvegardeAction {
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
     },
+    /// Montre les copies d'un service, relues sur chacun de ses disques.
+    #[command(after_help = "Exemple :
+  sudo ruche sauvegarde lister base -n maison/site
+
+Le numéro sert à `ruche restaurer --copie`.")]
+    Lister {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Affiche le mot de passe des copies, contre 2 parts de la clé maître.
     ///
     /// Le programme `restic` ouvre alors les copies sans Ruche. Ce mot de passe
@@ -859,12 +922,40 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Init { .. }
         | Commande::Server { .. }
         | Commande::Sauvegarde {
-            action: SauvegardeAction::Cle {
+            action: Some(SauvegardeAction::Cle {
                 depuis: Some(_), ..
-            },
+            }),
+            ..
         } => return None,
+        Commande::Sauvegarde { action: None, json } => sauvegarde::table(&api, *json).await,
         Commande::Sauvegarde {
-            action: SauvegardeAction::Lancer { service, namespace },
+            action:
+                Some(SauvegardeAction::Lister {
+                    service,
+                    namespace,
+                    json,
+                }),
+            ..
+        } => sauvegarde::lister(&api, service, namespace, *json).await,
+        Commande::Restaurer {
+            service,
+            namespace,
+            copie,
+            depuis,
+            annuler,
+        } => {
+            let d = restaurer::Demande {
+                service,
+                namespace,
+                copie: copie.as_deref(),
+                depuis: depuis.as_ref(),
+                annuler: *annuler,
+            };
+            restaurer::run(&api, &d).await
+        }
+        Commande::Sauvegarde {
+            action: Some(SauvegardeAction::Lancer { service, namespace }),
+            ..
         } => sauvegarde::lancer(&api, service.as_deref(), namespace.as_deref()).await,
         Commande::Disque { action: None, json } => disque::liste(&api, *json).await,
         Commande::Disque {
@@ -876,12 +967,14 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             ..
         } => sauvegarde::accepter(&api, nom).await,
         Commande::Sauvegarde {
-            action: SauvegardeAction::Cle {
+            action: Some(SauvegardeAction::Cle {
                 renouveler: true, ..
-            },
+            }),
+            ..
         } => sauvegarde::renouveler(&api).await,
         Commande::Sauvegarde {
-            action: SauvegardeAction::Cle { machine, .. },
+            action: Some(SauvegardeAction::Cle { machine, .. }),
+            ..
         } => sauvegarde::cle(&api, machine.as_ref()).await,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,

@@ -6,7 +6,8 @@
 #   scripts/it-vm.sh up                 démarre la VM (QEMU, KVM si présent)
 #   scripts/it-vm.sh test [cargo args]  compile les tests en musl et les lance dans la VM
 #                                       (RUCHE_PEBBLE=/chemin/pebble : copié et transmis aux tests ;
-#                                        RUCHE_J1=/chemin/ruche : binaire du jalon 1, pour la mise à jour en place)
+#                                        RUCHE_J1=/chemin/ruche : binaire du jalon 1, pour la mise à jour en place ;
+#                                        RUCHE_POSTGRES=/dossier : image PostgreSQL, pour la restauration)
 #   scripts/it-vm.sh ssh [cmd]          commande dans la VM
 #   scripts/it-vm.sh down               arrête la VM
 #
@@ -88,6 +89,12 @@ tests() {
   if [ -n "${RUCHE_J1:-}" ]; then
     cp "$RUCHE_J1" "$ROOT/target/it/ruche-j1"
     PEB="$PEB RUCHE_J1=/ruche/ruche-j1"
+  fi
+  # Image PostgreSQL officielle : manifest.json, et chaque objet sous son sha256.
+  if [ -n "${RUCHE_POSTGRES:-}" ]; then
+    rm -rf "$ROOT/target/it/postgres"
+    cp -r "$RUCHE_POSTGRES" "$ROOT/target/it/postgres"
+    PEB="$PEB RUCHE_POSTGRES=/ruche/postgres"
   fi
   : > "$ROOT/target/it/run.sh"
   while read -r exe; do

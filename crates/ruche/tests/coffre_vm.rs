@@ -3,6 +3,8 @@
 //! par `scripts/it-vm.sh test -p ruche --test coffre_vm`.
 
 mod common;
+#[path = "restaurer_vm/mod.rs"]
+mod restaurer;
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -27,9 +29,13 @@ struct Essai {
 
 impl Essai {
     async fn new(reg: &TestRegistry) -> Essai {
+        Essai::avec(reg, ext4()).await
+    }
+
+    async fn avec(reg: &TestRegistry, donnees: Ext4) -> Essai {
         assert!(std::env::var_os("RUCHE_IT").is_some());
         let registre = reg.registry();
-        let (donnees, disque) = (ext4(), ext4());
+        let disque = ext4();
         Purge::now();
         let data = donnees.mnt.path().join("data");
         let mut e = Essai {

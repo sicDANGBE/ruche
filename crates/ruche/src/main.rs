@@ -164,10 +164,11 @@ fn main() -> ExitCode {
             }
             Commande::Sauvegarde {
                 action:
-                    SauvegardeAction::Cle {
+                    Some(SauvegardeAction::Cle {
                         depuis: Some(depot),
                         ..
-                    },
+                    }),
+                ..
             } => return coffre::cle::hors_ligne(depot).await,
             _ => Err("commande inattendue".into()),
         };

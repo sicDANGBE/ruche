@@ -25,6 +25,8 @@ use ruche_state::{Command, StateError};
 use serde_json::{Value, json};
 
 use crate::audit::unavailable;
+use crate::restaurer::UNSAVED;
+use crate::sauvegarde::sans_copie;
 use crate::server::{
     ApiContext, Body, Who, coded, error, json_body, note, platform, record, stored, verb_check,
 };
@@ -123,13 +125,17 @@ pub(crate) fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
     let views = ctx.operator.services();
     let state = ctx.state.read();
     let keys = state.list(Kind::Service, None).into_iter();
-    keys.map(|v| v.value.key())
-        .filter(|k| verb_check(id, Verb::Read, k).is_ok())
-        .map(|k| {
+    keys.map(|v| (v.value.key(), &v.value))
+        .filter(|(k, _)| verb_check(id, Verb::Read, k).is_ok())
+        .map(|(k, objet)| {
             let view = views
                 .as_ref()
                 .and_then(|v| v.get(&format!("{}/{}", k.namespace, k.name)));
             let v = view.cloned().unwrap_or_default();
+            let mut warnings = v.warnings;
+            if matches!(objet, Object::Service(s) if sans_copie(&state, s)) {
+                warnings.push(UNSAVED.into());
+            }
             let instances: Vec<Value> = v
                 .instances
                 .iter()
@@ -143,7 +149,7 @@ pub(crate) fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
                 "instances": instances,
                 "message": v.message,
                 "arrete": state.stopped(&k.namespace, &k.name),
-                "avertissements": v.warnings,
+                "avertissements": warnings,
             })
         })
         .collect()

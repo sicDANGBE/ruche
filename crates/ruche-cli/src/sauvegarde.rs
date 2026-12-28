@@ -12,6 +12,9 @@ use crate::debug::printable;
 use crate::fail;
 use crate::master::{Screen, give_up, line, read_shares, send};
 use crate::mfa::{Echo, call, refused};
+use crate::rendu::jour;
+use crate::restaurer::reste;
+use crate::status::{json as brut, text};
 
 pub(crate) async fn cle(api: &ApiClient, machine: Option<&Name>) -> ExitCode {
     let what = "Collez 2 parts de la clé maître, une par ligne";
@@ -33,6 +36,187 @@ pub(crate) async fn cle(api: &ApiClient, machine: Option<&Name>) -> ExitCode {
         Ok((_, v)) => refused(&v),
         Err(e) => fail(e),
     }
+}
+
+/// Le début d'un numéro de copie, comme restic les montre.
+pub(crate) fn numero(v: &Value) -> String {
+    printable(text(v)).chars().take(8).collect()
+}
+
+/// Des fichiers et pourquoi, un par ligne.
+pub(crate) fn fichiers(liste: &[Value], total: u64) -> String {
+    let un = |f: &Value| {
+        let mot = |n: &str| printable(text(&f[n]));
+        format!("    {} : {}\n", mot("chemin"), mot("raison"))
+    };
+    liste.iter().map(un).collect::<String>() + &reste(total, liste.len())
+}
+
+/// `ruche sauvegarde`
+pub(crate) async fn table(api: &ApiClient, en_json: bool) -> ExitCode {
+    match call(api, "GET", "/v1/sauvegarde", Value::Null).await {
+        Ok(v) if en_json => brut(&v),
+        Ok(v) => {
+            print!("{}", tableau(&v));
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// Une copie dans sa case : sa date et son disque.
+fn case(c: &Value) -> String {
+    let date = |n: &str| c[n].as_u64().map(jour);
+    let quoi = match text(&c["etat"]) {
+        "jamais" => "pas encore".to_owned(),
+        "en-cours" => "en cours".to_owned(),
+        "incomplete" => format!("⚠ incomplète, {}", date("date").unwrap_or_default()),
+        "manquee" => match date("bonne") {
+            Some(b) => format!("⚠ échec, bonne : {b}"),
+            None => "⚠ échec, aucune bonne".to_owned(),
+        },
+        _ => date("date").unwrap_or_default(),
+    };
+    format!("{quoi} ({})", printable(text(&c["disque"])))
+}
+
+fn tableau(v: &Value) -> String {
+    let lignes = v["services"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if lignes.is_empty() {
+        return "Rien à copier : aucun service n'a de données à garder.\n".into();
+    }
+    // Un service peut aller sur plusieurs disques : une ligne chacun.
+    let mut cases = vec![[
+        "SERVICE".into(),
+        "COPIE LOCALE".into(),
+        "COPIE AILLEURS".into(),
+    ]];
+    let mut notes = vec![vec![]];
+    for l in lignes {
+        let copies = l["copies"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let cote = |local: bool| {
+            let c = copies.iter().filter(move |c| (c["local"] == true) == local);
+            c.map(case).collect::<Vec<String>>()
+        };
+        let (ici, ailleurs) = (cote(true), cote(false));
+        let service = printable(text(&l["service"]));
+        for i in 0..ici.len().max(ailleurs.len()).max(1) {
+            let mot = |v: &[String]| v.get(i).cloned();
+            let vide = |v: &[String]| if v.is_empty() { "-" } else { "" }.to_owned();
+            let nom = if i == 0 {
+                service.clone()
+            } else {
+                String::new()
+            };
+            cases.push([
+                nom,
+                mot(&ici).unwrap_or_else(|| vide(&ici)),
+                mot(&ailleurs).unwrap_or_else(|| vide(&ailleurs)),
+            ]);
+            notes.push(vec![]);
+        }
+        let fin = notes.last_mut().expect("une ligne au moins");
+        if l["sans_copie"] == true {
+            fin.push("⚠ aucune sauvegarde : ses données ne sont copiées nulle part".to_owned());
+        }
+        for c in copies {
+            if let Some(r) = c["raison"].as_str() {
+                fin.push(format!(
+                    "↳ {} : {}",
+                    printable(text(&c["disque"])),
+                    printable(r)
+                ));
+            }
+        }
+        if let Some(d) = l["restaurable"].as_u64() {
+            let (ns, n) = service.rsplit_once('/').unwrap_or_default();
+            fin.push(format!(
+                "↳ restauré le {} : `ruche restaurer {n} -n {ns} --annuler` remet le volume d'avant",
+                jour(d)
+            ));
+        }
+    }
+    let large = |i: usize| {
+        let l = cases.iter().map(|c| c[i].chars().count());
+        l.max().unwrap_or(0)
+    };
+    let (a, b) = (large(0), large(1));
+    let mut t = String::new();
+    for (c, notes) in cases.iter().zip(&notes) {
+        let ligne = format!("{:<a$}  {:<b$}  {}", c[0], c[1], c[2]);
+        t.push_str(ligne.trim_end());
+        t.push('\n');
+        for n in notes {
+            t.push_str(&format!("  {n}\n"));
+        }
+    }
+    t
+}
+
+/// `ruche sauvegarde lister <service>`
+pub(crate) async fn lister(
+    api: &ApiClient,
+    service: &str,
+    namespace: &str,
+    en_json: bool,
+) -> ExitCode {
+    let chemin = format!("/v1/sauvegarde/copies/{namespace}/{service}");
+    match call(api, "GET", &chemin, Value::Null).await {
+        Ok(v) if en_json => brut(&v),
+        Ok(v) => {
+            let (texte, lu) = copies(&v);
+            print!("{texte}");
+            match lu {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::FAILURE,
+            }
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// Les copies de chaque disque, et si l'un d'eux au moins s'est lu.
+fn copies(v: &Value) -> (String, bool) {
+    let mut t = String::new();
+    let mut lu = false;
+    for d in v["disques"].as_array().into_iter().flatten() {
+        if let Some(nom) = d["disque"].as_str() {
+            t.push_str(&format!("Disque « {} »\n", printable(nom)));
+        }
+        if let Some(code) = d["code"].as_str() {
+            t.push_str(&format!(
+                "  ✗ {} : {}\n   = aide : {}\n",
+                printable(code),
+                printable(text(&d["erreur"])),
+                printable(text(&d["aide"]))
+            ));
+            continue;
+        }
+        lu = true;
+        let copies = d["copies"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if copies.is_empty() {
+            t.push_str("  aucune copie\n");
+        }
+        for c in copies {
+            let date = jour(c["date"].as_u64().unwrap_or_default());
+            let taille = human(c["octets"].as_u64().unwrap_or_default());
+            t.push_str(&format!("  {}  {date}  {taille:>9}", numero(&c["copie"])));
+            if c["complet"] != true {
+                let n = c["non_copies_total"].as_u64().unwrap_or_default();
+                t.push_str(&format!("  ⚠ incomplète, il y manque {n} fichier(s)"));
+            }
+            let alertes = c["alertes"].as_array().map_or(0, Vec::len);
+            if alertes > 0 {
+                t.push_str("  ⚠ copie pas sûre");
+            }
+            t.push('\n');
+        }
+        match d["abimees"].as_u64().unwrap_or_default() {
+            0 => {}
+            n => t.push_str(&format!("  ⚠ {n} copie(s) illisible(s), non montrée(s)\n")),
+        }
+    }
+    (t, lu)
 }
 
 /// `ruche sauvegarde lancer`
@@ -225,6 +409,59 @@ mod tests {
         let (t, ok) = une_copie(&v);
         assert_eq!(t, "✗ m/site : R1720 : x\n   = aide : y\n");
         assert!(!ok);
+    }
+
+    #[test]
+    fn table_tells_each_disk_and_who_has_none() {
+        let v = json!({ "services": [
+            { "service": "m/base", "sans_copie": false, "restaurable": 1_700_000_000, "copies": [
+                { "disque": "coffre", "local": true, "etat": "bonne", "date": 1_800_000_000 },
+                { "disque": "usb", "local": true, "etat": "jamais" },
+                { "disque": "nas", "local": false, "etat": "manquee", "raison": "R1720 : absent" },
+            ] },
+            { "service": "m/site", "sans_copie": true, "copies": [] },
+        ] });
+        let t = tableau(&v);
+        let l: Vec<&str> = t.lines().collect();
+        assert!(l[0].starts_with("SERVICE  COPIE LOCALE"), "{t}");
+        assert!(
+            l[1].contains(&jour(1_800_000_000)) && l[1].contains("(coffre)"),
+            "{t}"
+        );
+        assert!(l[1].ends_with("⚠ échec, aucune bonne (nas)"), "{t}");
+        assert_eq!(l[2].trim(), "pas encore (usb)");
+        assert_eq!(l[3], "  ↳ nas : R1720 : absent");
+        assert!(l[4].contains("ruche restaurer base -n m --annuler"), "{t}");
+        assert!(
+            l[5].starts_with("m/site") && l[6].contains("⚠ aucune sauvegarde"),
+            "{t}"
+        );
+        assert!(tableau(&json!({ "services": [] })).contains("Rien à copier"));
+    }
+
+    #[test]
+    fn copies_are_listed_disk_by_disk() {
+        let v = json!({ "disques": [
+            { "disque": "coffre", "abimees": 1, "copies": [
+                { "copie": "0123456789", "date": 1_800_000_000, "octets": 2048, "complet": true, "alertes": [] },
+                { "copie": "ffffffffff", "date": 1_700_000_000, "octets": 0, "complet": false, "non_copies_total": 3 },
+            ] },
+            { "disque": "usb", "code": "R1720", "erreur": "absent", "aide": "branchez-le" },
+        ] });
+        let (t, lu) = copies(&v);
+        assert!(
+            t.contains("  01234567  ") && t.contains("2 Kio\n") && lu,
+            "{t}"
+        );
+        assert!(
+            t.contains("manque 3 fichier(s)") && t.contains("1 copie(s) illisible(s)"),
+            "{t}"
+        );
+        assert!(
+            t.contains("Disque « usb »\n  ✗ R1720 : absent\n   = aide : branchez-le"),
+            "{t}"
+        );
+        assert!(!copies(&json!({ "disques": [{ "code": "R1724" }] })).1);
     }
 
     #[test]

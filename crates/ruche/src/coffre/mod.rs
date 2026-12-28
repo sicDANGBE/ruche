@@ -1,11 +1,15 @@
 //! Sauvegardes : clé, processus de copie, copie des services et de l'état.
 
+pub mod banc;
 pub mod cle;
 mod etat;
 pub mod hote;
+mod lecture;
 pub mod machine;
 pub mod mesure;
 pub mod processus;
+pub mod reprise;
+mod restaurer;
 pub mod service;
 #[cfg(test)]
 mod tests;
@@ -74,6 +78,21 @@ impl Echec {
             }
             "R1723" => "les copies précédentes restent lisibles ; corrigez la cause et relancez",
             "R1724" => "voyez `ruche explain service` pour `[sauvegarde]`, et `ruche get disque`",
+            "R1726" => "les copies : `ruche sauvegarde lister <service>`",
+            "R1727" => {
+                "rien n'a changé ; libérez de la place, ou augmentez `size` du volume, puis relancez"
+            }
+            "R1728" => {
+                "l'ancien volume n'a pas été touché ; essayez une autre copie (`--copie`) ou un autre disque (`--depuis`)"
+            }
+            "R1729" => {
+                "l'ancien volume n'a pas été touché ; `[load]` doit recharger ce que `export` écrit : voir docs/guide-sauvegarde.md"
+            }
+            "R1730" => "rien n'a changé ; relancez quand vous voulez",
+            "R1731" => "voyez `ruche sauvegarde`",
+            "R1732" => {
+                "l'ancien volume est revenu ; voyez `ruche logs`, puis essayez une copie plus ancienne (`--copie`)"
+            }
             _ => "relancez : `ruche sauvegarde lancer`",
         }
     }

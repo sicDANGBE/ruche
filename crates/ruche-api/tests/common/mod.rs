@@ -235,6 +235,52 @@ impl ruche_api::Sauvegardes for FakeCopies {
         self.noter("renouveler".into());
         Box::pin(async { Ok("machine-1-2".into()) })
     }
+
+    fn tableau(&self) -> Vec<Value> {
+        ["ruche/machine", "maison/site", "voisin/site"]
+            .map(|s| serde_json::json!({ "service": s }))
+            .into()
+    }
+
+    fn lister<'a>(&'a self, s: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
+        self.noter(format!("lister {s}"));
+        Box::pin(async { vec![serde_json::json!({ "disque": "coffre" })] })
+    }
+
+    /// Propose, attend l'accord, puis dit ce qui a été reçu.
+    fn restaurer(self: Arc<Self>, r: ruche_api::Restauration) -> Live {
+        self.noter(format!(
+            "restaurer {} {:?} {:?} {}",
+            r.service,
+            r.copie.as_deref(),
+            r.depuis.as_ref().map(Name::as_str),
+            r.annuler
+        ));
+        let (input, mut rx) = tokio::sync::mpsc::channel(4);
+        let (tx, output) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let json = |v: Value| Trame::Donnees(v.to_string().into_bytes());
+            let p = serde_json::json!({
+                "proposition": "restaurer", "copie": "abcd", "disque": "coffre",
+                "complet": false, "manquants_total": 2, "manquants": ["nom-confidentiel"],
+            });
+            let _ = tx.send(json(p)).await;
+            let recu = rx.recv().await;
+            self.noter(format!("reçu {recu:?}"));
+            let ok = recu == Some(Trame::Ligne("oui".into()));
+            let v = match ok {
+                true => serde_json::json!({ "fait": "restauré" }),
+                false => serde_json::json!({ "code": "R1730", "erreur": "mot-confidentiel" }),
+            };
+            let _ = tx.send(json(v)).await;
+            let fin = Trame::Cloture {
+                raison: "fini".into(),
+                code: i32::from(!ok),
+            };
+            let _ = tx.send(fin).await;
+        });
+        Live { input, output }
+    }
 }
 
 /// Instances en marche, choisies par le test, sessions demandées et signaux envoyés.

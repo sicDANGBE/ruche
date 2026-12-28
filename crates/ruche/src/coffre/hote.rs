@@ -1,24 +1,29 @@
-//! Ce que la copie demande à la machine : volumes, exports, arrêts.
+//! Ce que les copies et les restaurations demandent à la machine : volumes,
+//! exports, arrêts, volumes neufs et instance à part.
 
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath};
-use ruche_runtime::volume;
-use ruche_state::Local;
+use ruche_runtime::spec::UidRange;
+use ruche_runtime::{quota, volume};
+use ruche_state::{Local, VolumeKey};
 
 use super::Echec;
+use super::banc::{Banc, Bancs};
+use super::reprise::Lieux;
 use crate::alloc::Alloc;
 use crate::driver::{RuntimeDriver, VOLUME_LABEL};
 use crate::keyring::Keyring;
 use crate::operate::NodeOperator;
 use crate::pauses::Pause;
 
-/// Temps laissé à un service pour s'arrêter avant sa copie.
+/// Temps laissé à un service pour s'arrêter avant sa copie, ou l'échange de ses
+/// volumes.
 const ARRET: Duration = Duration::from_secs(60);
 
 /// Volumes d'un service, prêts à lire.
@@ -53,6 +58,33 @@ pub trait Hote: Send + Sync {
     fn exporter(&self, id: &str, commande: &[String], sortie: OwnedFd) -> Result<Export, String>;
     /// Arrête le service jusqu'à ce que la garde soit rendue.
     fn arreter<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Garde, Echec>>;
+
+    /// Dossier des volumes.
+    fn racine(&self) -> PathBuf;
+    /// Vrai si les services tournent ici : faux avec `--sans-conteneurs`.
+    fn lance(&self) -> bool;
+    /// Instances du service qui tournent, prêtes ou non.
+    fn instances(&self, ns: &NamespacePath, service: &Name) -> Vec<String>;
+    /// Crée ces volumes, vides, avec leur clé et leur taille, à côté de ceux du
+    /// service.
+    fn neufs<'a>(
+        &'a self,
+        s: &'a ServiceSpec,
+        noms: Vec<String>,
+    ) -> BoxFuture<'a, Result<Volumes, Echec>>;
+    /// Place libre pour les volumes, en octets.
+    fn libre(&self) -> Result<u64, Echec>;
+    /// Place que ces volumes du service occupent.
+    fn occupe<'a>(&'a self, s: &'a ServiceSpec, noms: Vec<String>) -> BoxFuture<'a, u64>;
+    /// Augmente l'époque de ces volumes : une instance d'avant n'y écrit plus.
+    fn epoque(&self, s: &ServiceSpec, noms: &[String]) -> Result<(), Echec>;
+    /// Lance le service à part, sans réseau, sur ces volumes, et attend qu'il
+    /// soit prêt.
+    fn a_part<'a>(
+        &'a self,
+        s: &'a ServiceSpec,
+        volumes: Volumes,
+    ) -> BoxFuture<'a, Result<Box<dyn Banc>, Echec>>;
 }
 
 /// Cette machine.
@@ -66,6 +98,41 @@ pub struct Machine {
     pub local: Arc<Local>,
     /// Conteneurs ; absents avec `--sans-conteneurs`.
     pub conteneurs: Option<(RuntimeDriver, Arc<NodeOperator>)>,
+    /// Où lancer un service à part.
+    pub bancs: Bancs,
+}
+
+impl Machine {
+    /// Plage d'uid du projet, enregistrée si elle est neuve.
+    async fn plage(&self, ns: &NamespacePath) -> Result<UidRange, String> {
+        if let Some((driver, _)) = &self.conteneurs {
+            return driver.project_range(ns).await;
+        }
+        let mut alloc = Alloc::load(&self.local).map_err(|e| e.to_string())?;
+        let avant = alloc.clone();
+        let plage = alloc.uid_range(ns);
+        if alloc != avant {
+            alloc.save(&self.local).map_err(|e| e.to_string())?;
+        }
+        Ok(plage)
+    }
+}
+
+/// Octets sur le disque de ce que contient un dossier.
+fn poids(dossier: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = 0;
+    let mut reste = vec![dossier.to_owned()];
+    while let Some(d) = reste.pop() {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            total += m.blocks() * 512;
+            if m.is_dir() {
+                reste.push(e.path());
+            }
+        }
+    }
+    total
 }
 
 impl Hote for Machine {
@@ -141,11 +208,136 @@ impl Hote for Machine {
                 Err(_) => Err(Echec::new(
                     "R1723",
                     format!(
-                        "le service ne s'est pas arrêté en {} s, il n'a pas été copié",
+                        "le service ne s'est pas arrêté en {} s, rien n'a été fait",
                         ARRET.as_secs()
                     ),
                 )),
             }
+        })
+    }
+
+    fn racine(&self) -> PathBuf {
+        self.volumes.clone()
+    }
+
+    fn lance(&self) -> bool {
+        self.conteneurs.is_some()
+    }
+
+    fn instances(&self, ns: &NamespacePath, service: &Name) -> Vec<String> {
+        let c = self.conteneurs.as_ref();
+        let tournent = c.map(|(d, _)| d.running(ns, service));
+        let ids = tournent.into_iter().flatten().map(|r| r.id);
+        ids.collect()
+    }
+
+    fn neufs<'a>(
+        &'a self,
+        s: &'a ServiceSpec,
+        noms: Vec<String>,
+    ) -> BoxFuture<'a, Result<Volumes, Echec>> {
+        Box::pin(async move {
+            let rate = |e: String| Echec::new("R1728", format!("volume neuf : {e}"));
+            let cle = self.keyring.volume_key(&s.namespace, VOLUME_LABEL).await;
+            let cle = cle.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
+            let plage = self.plage(&s.namespace).await.map_err(rate)?;
+            let nom = format!("{}/{}", s.namespace, s.name);
+            let racine = self.volumes.clone();
+            let voulus: Vec<_> = noms
+                .into_iter()
+                .map(|n| {
+                    let v = s.volumes.iter().find(|(k, _)| k.as_str() == n);
+                    let taille = v.and_then(|(_, v)| v.size).map(|t| t.0);
+                    (n, taille)
+                })
+                .collect();
+            let creer = tokio::task::spawn_blocking(move || {
+                std::fs::create_dir_all(&racine).map_err(|e| e.to_string())?;
+                let id = volume::add_key(&racine, &cle).map_err(|e| e.to_string())?;
+                let quotas = quota::enable(&racine).is_ok();
+                let neufs = Lieux::neufs(&racine);
+                let mut dossiers = vec![];
+                for (n, taille) in voulus {
+                    let d = volume::ensure_volume(&neufs, &nom, &n, &id, plage);
+                    let d = d.map_err(|e| e.to_string())?;
+                    if quotas {
+                        quota::prepare(&d, taille).map_err(|e| e.to_string())?;
+                    }
+                    dossiers.push((n, d));
+                }
+                Ok(dossiers)
+            });
+            let dossiers = creer.await.map_err(|e| rate(e.to_string()))?;
+            Ok(Volumes {
+                dossiers: dossiers.map_err(rate)?,
+                base_uid: plage.start,
+            })
+        })
+    }
+
+    fn libre(&self) -> Result<u64, Echec> {
+        let s = rustix::fs::statvfs(&self.volumes)
+            .map_err(|e| Echec::new("R1728", format!("place libre inconnue : {e}")))?;
+        Ok(s.f_bavail * s.f_frsize)
+    }
+
+    fn occupe<'a>(&'a self, s: &'a ServiceSpec, noms: Vec<String>) -> BoxFuture<'a, u64> {
+        let (racine, qui) = (self.volumes.clone(), format!("{}/{}", s.namespace, s.name));
+        Box::pin(async move {
+            let compter = tokio::task::spawn_blocking(move || {
+                let dossiers = noms.iter().map(|n| volume::volume_dir(&racine, &qui, n));
+                let place = |d: PathBuf| match quota::usage(&d) {
+                    Ok(Some(u)) => u.used,
+                    _ => poids(&d),
+                };
+                dossiers.map(place).sum()
+            });
+            compter.await.unwrap_or_default()
+        })
+    }
+
+    fn epoque(&self, s: &ServiceSpec, noms: &[String]) -> Result<(), Echec> {
+        let qui = format!("{}/{}", s.namespace, s.name);
+        for (nom, _) in s
+            .volumes
+            .iter()
+            .filter(|(n, _)| noms.contains(&n.to_string()))
+        {
+            let cle = VolumeKey {
+                namespace: s.namespace.clone(),
+                service: s.name.clone(),
+                volume: nom.clone(),
+            };
+            let rate = |e: String| Echec::new("R1728", format!("époque du volume `{nom}` : {e}"));
+            let e = ruche_reconcile::fencing::acquire(&self.local, &cle, true);
+            let e = e.map_err(|e| rate(e.to_string()))?;
+            let dossier = volume::volume_dir(&self.volumes, &qui, nom.as_str());
+            if dossier.parent().is_some_and(Path::is_dir) {
+                volume::write_fence(&dossier, e).map_err(|e| rate(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn a_part<'a>(
+        &'a self,
+        s: &'a ServiceSpec,
+        volumes: Volumes,
+    ) -> BoxFuture<'a, Result<Box<dyn Banc>, Echec>> {
+        Box::pin(async move {
+            let Some((driver, _)) = &self.conteneurs else {
+                return Err(Echec::new(
+                    "R1729",
+                    "cette base se recharge dans une instance à part, et ce démon ne lance aucun conteneur",
+                ));
+            };
+            let plage = self.plage(&s.namespace).await;
+            let plage = plage.map_err(|e| Echec::new("R1728", e))?;
+            let base = self
+                .bancs
+                .lancer(driver, s, volumes.dossiers, plage)
+                .await?;
+            Ok(Box::new(base) as Box<dyn Banc>)
         })
     }
 }

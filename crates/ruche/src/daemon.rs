@@ -13,6 +13,7 @@ use rustix::process::{DumpableBehavior, Resource, getrlimit, set_dumpable_behavi
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cluster::Cluster;
+use crate::coffre::banc::Bancs;
 use crate::coffre::hote::Machine;
 use crate::coffre::machine::{Ici, Reglages};
 use crate::coffre::mesure::{Mesureur, sonde_processus};
@@ -286,6 +287,12 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         audit.clone(),
     )?;
 
+    // Avant de lancer un service : chacun doit trouver un volume entier.
+    if let Ok(vue) = state.vue() {
+        let volumes = crate::driver::Paths::under(&o.data).volumes;
+        crate::coffre::reprise::reprendre(&state, &volumes, vue.id).await;
+    }
+
     let mut subsystems = None;
     let mut machines = None;
     if o.containers {
@@ -308,6 +315,14 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         )));
     }
 
+    let bancs = Bancs {
+        dossier: o.data.join("reprises"),
+        cgroup: o.cgroup.clone(),
+        secrets: crate::keyring::SecretReader(keyring.clone()),
+    };
+    if let Some(n) = &subsystems {
+        bancs.balayer(&n.driver).await;
+    }
     let coffre = Coffre::new(
         state.clone(),
         keyring.clone(),
@@ -331,6 +346,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             keyring: keyring.clone(),
             local: local.clone(),
             conteneurs: (subsystems.as_ref()).map(|n| (n.driver.clone(), n.operator.clone())),
+            bancs,
         }),
         Lanceur::Processus {
             programme: std::env::current_exe().map_err(|e| e.to_string())?,
@@ -350,6 +366,16 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let mesures = tokio::spawn({
         let disques = disques.clone();
         async move { disques.tourner().await }
+    });
+    let gardes = tokio::spawn({
+        let coffre = Arc::downgrade(&coffre);
+        async move {
+            while let Some(c) = coffre.upgrade() {
+                c.balayer_gardes(SystemTime::now()).await;
+                drop(c);
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        }
     });
 
     let listener = bind_socket(
@@ -415,6 +441,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     // Avant la boucle : elle relance les services arrêtés pour leur copie.
     coffre.arreter().await;
     mesures.abort();
+    gardes.abort();
     if let Some(s) = subsystems {
         s.stop().await;
     }

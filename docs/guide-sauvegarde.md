@@ -1,8 +1,7 @@
 # Sauvegarder
 
-**Ruche copie quand vous le lui demandez.** Il ne le fait pas encore de lui-même chaque nuit, et
-ne sait pas encore restaurer : pour relire une copie, voir
-[plus bas](#lire-les-copies-sans-ruche).
+**Ruche copie quand vous le lui demandez.** Il ne le fait pas encore de lui-même chaque nuit.
+Pour remettre un service comme il était : [Restaurer](#restaurer).
 
 ## Faire une copie
 
@@ -108,6 +107,90 @@ sudo ruche disque accepter coffre
 
 Sur le disque, chaque machine a son dossier, `machine-<numéro>-<numéro de clé>` : c'est lui, le
 « dossier du dépôt » dans la suite.
+
+## Où en sont les copies
+
+```console
+$ sudo ruche sauvegarde
+SERVICE            COPIE LOCALE                   COPIE AILLEURS
+ruche/machine      2026-12-28 à 03:00 (coffre)    -
+maison/site/base   2026-12-28 à 03:01 (coffre)    2026-12-28 à 03:09 (pc)
+maison/site/web    -                              -
+  ⚠ aucune sauvegarde : ses données ne sont copiées nulle part
+```
+
+- « Locale » : sur un disque de cette machine. « Ailleurs » : sur celui d'une autre. Les disques
+  ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
+- `⚠ incomplète`, `⚠ échec` : la dernière copie n'est pas sûre ; la ligne dit de quand date la
+  dernière bonne, et la suite dit pourquoi.
+- **`⚠ aucune sauvegarde`** : ce service a des données, et rien ne les copie. `ruche apply`
+  (`W0245`) et `ruche status` le disent aussi. Déclarez un disque avec `defaut = true`, ou
+  `[sauvegarde]` dans le service ; si ces données ne comptent pas, `ephemere = true` sur le volume.
+- Chacun voit les services qu'il peut lire ; l'état de Ruche, l'administrateur seulement.
+  `--json` pour un script.
+
+`sudo ruche sauvegarde lister base -n maison/site` relit les disques et donne le numéro, la date et
+la taille de chaque copie du service.
+
+## Restaurer
+
+```sh
+sudo ruche restaurer base -n maison/site
+```
+
+Réservé aux administrateurs de la plateforme, et inscrit dans l'audit avant de commencer, puis avant
+l'échange. Dans l'ordre :
+
+1. Ruche prend la dernière copie, sur le disque de la machine d'abord. Si elle manque ou si elle est
+   abîmée, il essaie les autres disques.
+2. Il la relit et la vérifie dans un **volume neuf**, à côté de l'ancien. Le service continue. Il
+   faut donc la place d'un second volume : sinon, `R1727` avant de commencer.
+3. Une copie par `export` est rechargée dans une instance à part, sans réseau, par la commande
+   [`[load]`](reference-objets.md#load) du service. Ruche refait l'export et le compare à la copie.
+4. **Il demande l'accord** : date et taille de la copie, et ce qui sera perdu (« tout ce qui a été
+   écrit depuis 03:00 »). Jusque-là, Ctrl-C ou toute autre réponse ne change rien.
+5. Le service s'arrête, les volumes sont échangés, il redémarre. **S'il ne redevient pas prêt,
+   l'ancien volume revient tout seul** (`R1732`).
+
+L'ancien volume est gardé 7 jours, et prend de la place pendant ce temps. Pour y revenir :
+
+```sh
+sudo ruche restaurer base -n maison/site --annuler
+```
+
+Ce qui a été écrit depuis la restauration est alors gardé 7 jours à son tour. `--annuler`, dans un
+autre terminal, arrête aussi une restauration qui attend l'accord.
+
+| Option | Effet |
+|---|---|
+| `--copie 1f3a9c2e` | une copie plus ancienne ; les numéros : `ruche sauvegarde lister` |
+| `--depuis usb` | ce disque, et lui seul |
+
+- **Copie incomplète** : la commande liste ce qui manque, donne la dernière copie complète s'il y en
+  a une, et demande de taper « restaurer quand même ».
+- **Disque de sauvegarde plein ou en lecture seule** : la restauration marche, sans verrou, et le
+  dit. N'effacez pas de copies avec `restic` pendant ce temps.
+- Un volume que la copie ne contient pas reste comme il est ; c'est dit avant l'accord.
+- Les fichiers reviennent avec propriétaires, droits, dates et attributs. Un attribut `trusted.*`
+  ne revient pas, et c'est signalé. Les tubes et sockets ne sont pas copiés : l'application les
+  recrée.
+- Si Ruche s'arrête en route, le service retrouve au démarrage un volume entier : l'ancien tant que
+  l'échange n'est pas fini, le restauré ensuite.
+- Le service doit encore être déclaré, avec les mêmes volumes. L'état de Ruche (`ruche/machine`) ne
+  se restaure pas encore ainsi.
+
+### Recharger une base
+
+`[load]` doit accepter ce que `export` écrit. Avec l'export [ci-dessus](#bases-de-données) :
+
+```toml
+[load]
+command = ["psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"]
+```
+
+Sans `[load]`, une copie par `export` ne se restaure pas (`R1729`). Si le nouvel export n'est pas
+identique à la copie, Ruche le dit avant l'accord : la base peut dater ou trier autrement ses
+exports, contrôlez-la après la restauration.
 
 ## Voir les disques
 
@@ -270,3 +353,10 @@ de passe que ces copies contiennent.
 | `R1723` | la copie n'a pas pu s'écrire | la suite du message dit pourquoi ; les copies d'avant sont intactes |
 | `R1724` | rien à copier | déclarer un disque, ou `[sauvegarde]` dans le service |
 | `R1725` | copie interrompue | la relancer |
+| `R1726` | aucune copie, ou ce numéro n'existe pas | `ruche sauvegarde lister <service>` |
+| `R1727` | pas assez de place pour un volume neuf | en libérer, ou augmenter `size` ; rien n'a changé |
+| `R1728` | la restauration a échoué ; le service garde ses données | essayer `--copie` ou `--depuis` |
+| `R1729` | la base n'a pas pu être rechargée ; le service garde ses données | corriger `[load]`, voir [Recharger une base](#recharger-une-base) |
+| `R1730` | restauration arrêtée avant l'accord | rien n'a changé |
+| `R1731` | une restauration de ce service est déjà en cours, ou il n'y a rien à annuler | attendre, ou `--annuler` |
+| `R1732` | le service ne repartait pas avec la copie : l'ancien volume est revenu | `ruche logs`, puis une copie plus ancienne |

@@ -4,7 +4,9 @@
 //! disque venu de l'extérieur. Une fois enfermé, il ne voit que le dépôt, en
 //! écriture, et les volumes à copier, en lecture seule : ni réseau, ni autres
 //! processus, ni état de Ruche. Il garde une seule capacité,
-//! `CAP_DAC_READ_SEARCH`, pour lire des fichiers qui ne sont pas à lui.
+//! `CAP_DAC_READ_SEARCH`, pour lire des fichiers qui ne sont pas à lui. Pour rendre
+//! une copie, les volumes sont neufs et en écriture, et il garde de quoi remettre
+//! propriétaires et droits ([`Vue::rendre`]).
 //!
 //! ```text
 //! P0 (root hôte)    [`preparer`] : cgroup, priorités ; ouvre le disque et les
@@ -21,6 +23,7 @@ use std::time::Duration;
 
 use nix::sched::CloneFlags;
 use nix::sys::wait::WaitStatus;
+use rustix::fs::StatVfsMountFlags;
 use rustix::mount::{
     MountFlags, MountPropagationFlags, MoveMountFlags, OpenTreeFlags, UnmountFlags,
 };
@@ -147,6 +150,9 @@ pub struct Vue {
     pub depot: OwnedFd,
     /// Nom et dossier des volumes.
     pub volumes: Vec<(String, PathBuf)>,
+    /// Les volumes sont neufs, et à remplir : il y écrit, et garde de quoi
+    /// remettre propriétaires, droits et attributs.
+    pub rendre: bool,
 }
 
 /// Enferme ce processus, qui doit n'avoir qu'un fil. Ne rend la main que dans
@@ -187,9 +193,9 @@ pub fn enfermer(vue: Vue) -> Result<(), String> {
         attendre(p1);
     }
     lier_au_parent()?;
-    changer_de_racine(&arbres)?;
+    changer_de_racine(&arbres, vue.rendre)?;
     drop(arbres);
-    reduire(proprio.st_uid, proprio.st_gid)?;
+    reduire(proprio.st_uid, proprio.st_gid, droits(vue.rendre))?;
     lier_au_parent()?;
     ctx(rustix::thread::set_no_new_privs(true), || {
         "no_new_privs".into()
@@ -232,7 +238,7 @@ fn attendre(p1: nix::unistd::Pid) -> ! {
     }
 }
 
-fn changer_de_racine(arbres: &[(PathBuf, OwnedFd)]) -> Res<()> {
+fn changer_de_racine(arbres: &[(PathBuf, OwnedFd)], rendre: bool) -> Res<()> {
     let prive = MountPropagationFlags::PRIVATE | MountPropagationFlags::REC;
     ctx(rustix::mount::mount_change("/", prive), || {
         "propagation privée".into()
@@ -257,12 +263,27 @@ fn changer_de_racine(arbres: &[(PathBuf, OwnedFd)]) -> Res<()> {
             quoi,
         )?;
         let en_plus = if cible.ends_with(&DEPOT[1..]) {
+            // Un disque monté en lecture seule le reste.
+            let etat = ctx(rustix::fs::statvfs(&cible), quoi)?.f_flag;
+            match etat.contains(StatVfsMountFlags::RDONLY) {
+                true => MountFlags::RDONLY,
+                false => MountFlags::empty(),
+            }
+        } else if rendre {
             MountFlags::empty()
         } else {
             // Lire ne doit rien écrire, pas même une date d'accès.
             MountFlags::RDONLY | MountFlags::NOATIME
         };
         remount(&cible, sobre | en_plus)?;
+    }
+    if rendre {
+        // Changer les droits d'un périphérique passe par `/proc/self/fd` : il n'y
+        // voit que lui-même.
+        let proc = racine.join("proc");
+        mkdir(&proc)?;
+        let flags = sobre | MountFlags::RDONLY;
+        mount_fs("proc", &proc, "proc", flags, Some("subset=pid"))?;
     }
     let quoi = || "nouvelle racine".to_string();
     ctx(rustix::process::chdir(racine), quoi)?;
@@ -272,11 +293,30 @@ fn changer_de_racine(arbres: &[(PathBuf, OwnedFd)]) -> Res<()> {
     remount(Path::new("/"), sobre | MountFlags::RDONLY)
 }
 
-/// Ne garde que `CAP_DAC_READ_SEARCH`. Sur un disque sans droits Unix (exFAT,
+/// Ce que l'enfermé garde. Pour rendre des fichiers : pas `CAP_SYS_ADMIN`, un
+/// attribut `trusted.*` ne revient pas, et la restauration le dit.
+fn droits(rendre: bool) -> CapabilitySet {
+    let lire = CapabilitySet::DAC_READ_SEARCH;
+    match rendre {
+        false => lire,
+        true => {
+            lire | CapabilitySet::CHOWN
+                | CapabilitySet::DAC_OVERRIDE
+                | CapabilitySet::FOWNER
+                | CapabilitySet::FSETID
+                | CapabilitySet::SETFCAP
+                | CapabilitySet::MKNOD
+        }
+    }
+}
+
+/// Ne garde que ces capacités. Sur un disque sans droits Unix (exFAT,
 /// NTFS), tout est à un utilisateur fixe : il faut alors devenir lui.
-fn reduire(uid: u32, gid: u32) -> Res<()> {
-    let seule = CapabilitySet::DAC_READ_SEARCH;
-    for cap in CapabilitySet::all().iter().filter(|c| *c != seule) {
+fn reduire(uid: u32, gid: u32, gardees: CapabilitySet) -> Res<()> {
+    for cap in CapabilitySet::all()
+        .iter()
+        .filter(|c| !gardees.contains(*c))
+    {
         match rustix::thread::remove_capability_from_bounding_set(cap) {
             Ok(()) | Err(rustix::io::Errno::INVAL) => {}
             Err(e) => return Err(format!("ensemble bornant : {e}")),
@@ -284,8 +324,8 @@ fn reduire(uid: u32, gid: u32) -> Res<()> {
     }
     let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
     let sets = CapabilitySets {
-        effective: seule,
-        permitted: seule,
+        effective: gardees,
+        permitted: gardees,
         inheritable: CapabilitySet::empty(),
     };
     let r = rustix::thread::set_keep_capabilities(true)
@@ -297,8 +337,8 @@ fn reduire(uid: u32, gid: u32) -> Res<()> {
     ctx(r, || "droits réduits".into())
 }
 
-/// Bout de lecture du tube d'un export : la sortie standard de ce processus,
-/// que le démon a remplacée par lui.
+/// Tube d'un export, à lire ou à remplir : la sortie standard de ce processus, que
+/// le démon a remplacée par lui.
 pub fn tube() -> std::io::Result<OwnedFd> {
     std::io::stdout().as_fd().try_clone_to_owned()
 }

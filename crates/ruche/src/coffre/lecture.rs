@@ -1,0 +1,237 @@
+//! Relire un dépôt, côté processus : lister, vérifier, extraire un export, rendre
+//! des volumes.
+//!
+//! Rien n'est changé dans le dépôt, à part le verrou que restic y pose ; sur un
+//! disque plein ou en lecture seule, la lecture se fait sans lui, et le dit. Les
+//! ordres viennent l'un après l'autre, sauf [`Ordre::Arreter`], entendu pendant
+//! le travail.
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::ops::ControlFlow;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+use ruche_coffre::{CoffreError, Depot};
+
+use super::processus::{
+    EXPORT, Nouvelle, Ordre, Ouvrir, Place, Revenu, Voix, interne, lire, lire_petit, mauvais_disque,
+};
+use super::veille::{Battement, Surveille};
+use super::{Echec, cle};
+
+/// Entre deux nouvelles de ce qui avance.
+const RYTHME: Duration = Duration::from_secs(1);
+/// Noms gardés de ce qui manque : autant que pour un volume seul.
+const NOMS: usize = 1000;
+
+/// Donne `ruche.cle`, ouvre le dépôt, puis suit les ordres jusqu'à la fin du canal.
+pub(super) fn servir(
+    canal: &UnixStream,
+    mut place: Place,
+    voix: &Voix,
+    battement: &Battement,
+) -> Result<(), Echec> {
+    let rate = |e: io::Error| Echec::new("R1723", format!("disque « {} » : {e}", place.nom));
+    let support = Arc::new(Surveille::ouvrir(&place.depot, battement).map_err(rate)?);
+    let cle = lire_petit(&support, cle::FICHIER).map_err(rate)?;
+    voix.dire(&Nouvelle::Cle(cle.unwrap_or_default()))?;
+    let Ordre::Ouvrir(ouvrir) = lire(canal).map_err(interne)? else {
+        return Err(interne("ordre inattendu"));
+    };
+    let depot = ouvrir_depot(support, &ouvrir, &place.nom)?;
+    drop(ouvrir);
+    voix.dire(&Nouvelle::Pret(depot.id().to_owned()))?;
+
+    let ecoute = canal.try_clone().map_err(interne)?;
+    let arret = Arc::new(AtomicBool::new(false));
+    let (tx, ordres) = channel();
+    let (vu, coupe) = (arret.clone(), place.coupe);
+    std::thread::spawn(move || {
+        while let Ok(ordre) = lire(&ecoute) {
+            match ordre {
+                Ordre::Arreter => vu.store(true, SeqCst),
+                o => {
+                    let _ = tx.send(o);
+                }
+            }
+        }
+        // Dans un fil de test, rien ne tue le travail en cours.
+        vu.store(true, SeqCst);
+        coupe();
+    });
+    let mut avance = Annonce {
+        voix,
+        arret: &arret,
+        dite: Instant::now(),
+    };
+    for ordre in ordres {
+        let fait = match ordre {
+            Ordre::Lister(service) => lister(&depot, &service, voix)?,
+            Ordre::Verifier(id) => {
+                let r = depot.verifier(&id, &mut |f, t| avance.passe(f, t));
+                r.map_err(|e| echec(&e))?;
+                Nouvelle::Verifiee
+            }
+            Ordre::Extraire(id) => {
+                let tube = place.tube.take();
+                let tube = tube.ok_or_else(|| interne("tube de l'export absent"))?;
+                extraire(&depot, &id, tube, &mut avance)?;
+                // Sortir ferme le tube : sa fin suit la réponse.
+                return voix.dire(&Nouvelle::Extrait {
+                    sans_verrou: depot.lu_sans_verrou(),
+                });
+            }
+            Ordre::Rendre { id, base_uid } => {
+                let r = rendre(&depot, &id, base_uid, &place.volumes, &mut avance)?;
+                Nouvelle::Rendue(Box::new(r))
+            }
+            _ => return Err(interne("ordre inattendu")),
+        };
+        voix.dire(&fait)?;
+    }
+    Ok(())
+}
+
+/// Ouvre un dépôt tel qu'il est : ni créé, ni mis à jour. Une génération plus
+/// récente que la nôtre n'empêche pas de lire.
+fn ouvrir_depot(support: Arc<Surveille>, o: &Ouvrir, nom: &str) -> Result<Depot, Echec> {
+    let depot = match Depot::ouvrir(support, &o.mot_de_passe) {
+        Ok(d) => d,
+        Err(CoffreError::Absent | CoffreError::MotDePasse) => return Err(mauvais_disque(nom)),
+        Err(e) => return Err(echec(&e)),
+    };
+    match o.attendu.as_ref().is_some_and(|id| id != depot.id()) {
+        true => Err(mauvais_disque(nom)),
+        false => Ok(depot),
+    }
+}
+
+/// Ce qui empêche de relire. Un nom de fichier n'est que dans le détail.
+fn echec(e: &CoffreError) -> Echec {
+    let texte = match e {
+        CoffreError::Annule => return super::restaurer::arretee(),
+        CoffreError::CopieAbsente(_) => return Echec::new("R1726", e.to_string()),
+        CoffreError::Contenu { .. } | CoffreError::Altere(_) | CoffreError::Inconnu(_) => {
+            "la copie est abîmée"
+        }
+        CoffreError::Ecriture { cause, .. } => {
+            return Echec::new("R1728", format!("écriture impossible : {cause}"))
+                .avec(e.to_string());
+        }
+        _ => "la copie ne se lit pas",
+    };
+    Echec::new("R1728", texte).avec(e.to_string())
+}
+
+/// Dit au plus une fois par seconde où en est un travail, et s'il faut l'arrêter.
+struct Annonce<'a> {
+    voix: &'a Voix,
+    arret: &'a AtomicBool,
+    dite: Instant,
+}
+
+impl Annonce<'_> {
+    fn passe(&mut self, fait: u64, total: u64) -> ControlFlow<()> {
+        if self.arret.load(SeqCst) {
+            return ControlFlow::Break(());
+        }
+        if self.dite.elapsed() >= RYTHME {
+            self.dite = Instant::now();
+            if self.voix.dire(&Nouvelle::Avancement(fait, total)).is_err() {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Les copies d'un service, de la plus ancienne à la plus récente, une par trame.
+fn lister(depot: &Depot, service: &str, voix: &Voix) -> Result<Nouvelle, Echec> {
+    let copies = depot.instantanes().map_err(|e| echec(&e))?;
+    for i in copies.instantanes {
+        if i.service == service {
+            voix.dire(&Nouvelle::Copie(Box::new(i)))?;
+        }
+    }
+    Ok(Nouvelle::Liste(copies.abimes.len() as u64))
+}
+
+/// Tube de l'export : il compte ce qui passe, et s'arrête sur demande.
+struct Sortie<'a, 'b> {
+    tube: File,
+    fait: u64,
+    total: u64,
+    avance: &'a mut Annonce<'b>,
+}
+
+impl Write for Sortie<'_, '_> {
+    fn write(&mut self, octets: &[u8]) -> io::Result<usize> {
+        let n = self.tube.write(octets)?;
+        self.fait += n as u64;
+        match self.avance.passe(self.fait, self.total) {
+            ControlFlow::Continue(()) => Ok(n),
+            ControlFlow::Break(()) => Err(io::Error::other("arrêté")),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn extraire(depot: &Depot, id: &str, tube: OwnedFd, avance: &mut Annonce<'_>) -> Result<(), Echec> {
+    let copies = depot.instantanes().map_err(|e| echec(&e))?.instantanes;
+    let total = copies.iter().find(|i| i.id.to_string() == id);
+    let mut sortie = Sortie {
+        tube: tube.into(),
+        fait: 0,
+        total: total.map_or(0, |i| i.octets),
+        avance,
+    };
+    let lu = depot.flux(id, EXPORT, &mut sortie);
+    match lu {
+        Ok(_) => Ok(()),
+        Err(_) if sortie.avance.arret.load(SeqCst) => Err(super::restaurer::arretee()),
+        Err(e) => Err(echec(&e)),
+    }
+}
+
+/// Chaque volume dans son dossier, qui doit être vide.
+fn rendre(
+    depot: &Depot,
+    id: &str,
+    base_uid: u32,
+    volumes: &[(String, PathBuf)],
+    avance: &mut Annonce<'_>,
+) -> Result<Revenu, Echec> {
+    let mut tout = Revenu::default();
+    for (nom, chemin) in volumes {
+        let vers = ouvrir_volume(chemin)?;
+        let uid = |id: u32| base_uid.saturating_add(id);
+        let deja = tout.octets;
+        let r = depot.rendre(id, nom, vers, &uid, &mut |fait, total| {
+            avance.passe(deja + fait, deja + total)
+        });
+        let r = r.map_err(|e| echec(&e))?;
+        tout.fichiers += r.fichiers;
+        tout.octets += r.octets;
+        tout.manquants_total += r.manquants_total;
+        tout.manquants.extend(r.manquants);
+        tout.manquants.truncate(NOMS);
+        tout.sans_verrou |= r.sans_verrou;
+    }
+    Ok(tout)
+}
+
+fn ouvrir_volume(chemin: &Path) -> Result<OwnedFd, Echec> {
+    let ouvert = File::open(chemin);
+    ouvert
+        .map(OwnedFd::from)
+        .map_err(|e| Echec::new("R1728", format!("volume neuf : {e}")))
+}

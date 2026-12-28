@@ -83,7 +83,7 @@ pub struct Suivi {
 }
 
 /// Par service (`projet/service`), puis par disque.
-type Table = BTreeMap<String, BTreeMap<String, Suivi>>;
+pub type Table = BTreeMap<String, BTreeMap<String, Suivi>>;
 
 /// Suivi des copies de cette machine.
 #[derive(Debug)]
@@ -171,7 +171,6 @@ impl Suivis {
     }
 
     /// Tout le suivi.
-    #[cfg(test)]
     pub fn lire(&self) -> Table {
         self.table.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

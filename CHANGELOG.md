@@ -29,8 +29,16 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - **`ruche sauvegarde lancer`** copie les données de vos services sur un disque, chiffrées et
   au format de restic. La copie tourne dans un processus enfermé, qui ne voit que le dépôt et,
   en lecture seule, les volumes à copier. Bases de données par `export`, ou service arrêté le
-  temps de la copie avec `arret = true`. Pas encore d'horaire ni de restauration.
+  temps de la copie avec `arret = true`. Pas encore d'horaire.
   [Guide](docs/guide-sauvegarde.md).
+- **`ruche restaurer <service>`** remet un service comme il était à sa dernière copie, ou à une
+  autre (`--copie`, `--depuis`). La copie est vérifiée dans un volume neuf pendant que le service
+  continue ; une base est rechargée à part et comparée. Vous donnez l'accord en voyant ce qui sera
+  perdu. Si le service ne repart pas, l'ancien volume revient ; sinon il est gardé 7 jours, et
+  `--annuler` y revient. [Guide](docs/guide-sauvegarde.md#restaurer).
+- `ruche sauvegarde` montre où en sont les copies de chaque service, et `ruche sauvegarde lister`
+  celles d'un service. `ruche apply` (`W0245`) et `ruche status` préviennent quand un service a des
+  données et aucune sauvegarde.
 - Sans service nommé, `ruche sauvegarde lancer` copie aussi l'état de Ruche : objets, secrets,
   certificats, identité de la machine et images `local/…`. Une copie d'avant un `ruche rekey`
   s'ouvre avec les parts d'aujourd'hui. La clé maître n'y est jamais.

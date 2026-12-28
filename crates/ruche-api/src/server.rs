@@ -540,6 +540,19 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             crate::sauvegarde::renew(ctx, id).await
         }
         (Method::POST, ["sauvegarde", "lancer"]) => crate::sauvegarde::run(ctx, id, req).await,
+        (Method::GET, ["sauvegarde"]) => crate::restaurer::table(ctx, id),
+        (Method::GET, ["sauvegarde", "copies", ns @ .., name]) if !ns.is_empty() => {
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            crate::restaurer::copies(ctx, id, &ns, &name).await
+        }
+        (Method::POST, ["restaurer", ns @ .., name]) if !ns.is_empty() => {
+            let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
+                return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
+            };
+            crate::restaurer::open(ctx, who, &ns, &name, req).await
+        }
         (Method::GET, ["disques"]) => crate::disque::list(ctx, id).await,
         (Method::POST, ["disques", nom, "mesurer"]) => crate::disque::measure(ctx, id, nom).await,
         (Method::POST, ["disques", nom, "accepter"]) => {
@@ -648,7 +661,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
             ),
         ),
     }
@@ -942,6 +955,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
                 warnings.extend(a.warnings);
                 warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
                 warnings.extend(crate::services::overpromised(ctx, s));
+                warnings.extend(crate::restaurer::unsaved(ctx, s));
             }
             Err(d) => refused = d,
         },

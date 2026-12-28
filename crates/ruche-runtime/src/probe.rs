@@ -173,7 +173,8 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             }
             Err(e) => code(e.into()),
         },
-        ["coffre", depot, volume] => coffre(depot, volume),
+        ["coffre", depot, volume] => coffre(depot, volume, false),
+        ["coffre", depot, volume, "rendre"] => coffre(depot, volume, true),
         ["exec", path, args @ ..] => {
             use std::os::unix::process::CommandExt;
             code(std::process::Command::new(path).args(args).exec())
@@ -223,7 +224,7 @@ fn goutter(secs: u64) -> ExitCode {
 
 /// S'enferme comme une copie, puis essaie d'en sortir. Une ligne par essai :
 /// son nom, et l'errno obtenu.
-fn coffre(depot: &str, volume: &str) -> ExitCode {
+fn coffre(depot: &str, volume: &str, rendre: bool) -> ExitCode {
     use crate::coffre::{DEPOT, VOLUMES, Vue, enfermer, preparer};
     use std::os::unix::process::CommandExt;
     let mener = || -> Result<(), String> {
@@ -232,6 +233,7 @@ fn coffre(depot: &str, volume: &str) -> ExitCode {
         enfermer(Vue {
             depot: depot.into(),
             volumes: vec![("v".into(), volume.into())],
+            rendre,
         })
     };
     if let Err(e) = mener() {

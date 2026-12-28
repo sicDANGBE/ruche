@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use ruche_api::Sauvegardes;
+use ruche_api::{Live, Restauration, Sauvegardes};
 use ruche_coffre::Instantane;
 use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec, UsageDisque};
 use ruche_core::{Name, NamespacePath};
@@ -30,7 +30,7 @@ use super::etat::{Suivis, interrompue};
 use super::hote::{Export, Garde, Hote};
 use super::machine::{Ici, MACHINE};
 use super::processus::{
-    Copier, Disque, Mission, Nouvelle, Ordre, Ouvrir, decoder, longueur, trame,
+    Copier, Disque, Mission, Nouvelle, Ordre, Ouvrir, Usage, decoder, longueur, trame,
 };
 use crate::keyring::Keyring;
 
@@ -68,6 +68,9 @@ pub struct Delais {
     pub export: Duration,
     /// Ce qui tient encore la sortie d'un export après sa commande.
     pub reste: Duration,
+    /// Un service qui redémarre sur ses volumes restaurés, en plus de la grâce de
+    /// sa sonde.
+    pub reprise: Duration,
 }
 
 impl Default for Delais {
@@ -78,21 +81,22 @@ impl Default for Delais {
             muet_arret: Duration::from_secs(2 * 60),
             export: Duration::from_secs(6 * 3600),
             reste: Duration::from_secs(30),
+            reprise: Duration::from_secs(5 * 60),
         }
     }
 }
 
 /// Entre deux signes de vie du processus, au plus.
-const BATTEMENT: Duration = Duration::from_secs(5);
+pub(super) const BATTEMENT: Duration = Duration::from_secs(5);
 
 /// Ce que Ruche sait d'un disque de sauvegarde.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Fiche {
+pub(super) struct Fiche {
     /// Machine et numéro du dernier dépôt écrit.
-    machine: u64,
-    numero: u64,
+    pub(super) machine: u64,
+    pub(super) numero: u64,
     /// Son identité.
-    id: Option<String>,
+    pub(super) id: Option<String>,
     /// Quelqu'un a confirmé le dossier (`ruche disque accepter`).
     accepte: bool,
 }
@@ -102,7 +106,7 @@ fn blob_disque(nom: &Name) -> String {
 }
 
 impl Fiche {
-    fn lire(state: &Store, nom: &Name) -> Fiche {
+    pub(super) fn lire(state: &Store, nom: &Name) -> Fiche {
         let b = state.blob(&blob_disque(nom)).unwrap_or_default();
         serde_json::from_slice(b).unwrap_or_default()
     }
@@ -162,19 +166,21 @@ pub struct Fait {
 
 /// Les copies de cette machine.
 pub struct Coffre {
-    state: Arc<StateNode>,
-    keyring: Arc<Keyring>,
+    pub(super) state: Arc<StateNode>,
+    pub(super) keyring: Arc<Keyring>,
     ici: Arc<Ici>,
-    hote: Box<dyn Hote>,
-    lanceur: Lanceur,
-    delais: Delais,
+    pub(super) hote: Box<dyn Hote>,
+    pub(super) lanceur: Lanceur,
+    pub(super) delais: Delais,
     /// Une copie à la fois par service et par disque.
     files: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    suivis: Suivis,
+    pub(super) suivis: Suivis,
     /// Vrai quand Ruche s'arrête.
-    arret: watch::Sender<bool>,
+    pub(super) arret: watch::Sender<bool>,
     /// Prise en lecture par chaque copie.
     en_cours: tokio::sync::RwLock<()>,
+    /// Restaurations en cours.
+    pub(super) reprises: super::restaurer::EnCours,
 }
 
 impl std::fmt::Debug for Coffre {
@@ -204,6 +210,7 @@ impl Coffre {
             files: Mutex::default(),
             arret: watch::Sender::new(false),
             en_cours: tokio::sync::RwLock::default(),
+            reprises: super::restaurer::EnCours::default(),
         })
     }
 
@@ -299,7 +306,7 @@ impl Coffre {
     }
 
     /// Compte une copie de plus, sauf si Ruche s'arrête.
-    async fn entrer(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, Echec> {
+    pub(super) async fn entrer(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, Echec> {
         let garde = self.en_cours.read().await;
         match *self.arret.borrow() {
             true => Err(interrompue()),
@@ -396,7 +403,7 @@ impl Coffre {
             .map_err(|e| Echec::new("R1723", format!("disque « {nom} » non enregistré : {e}")))
     }
 
-    fn file(&self, nom: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn file(&self, nom: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut f = self.files.lock().unwrap_or_else(|e| e.into_inner());
         f.entry(nom.to_owned()).or_default().clone()
     }
@@ -524,6 +531,7 @@ impl Coffre {
         let connue = fiche.id.is_some() && fiche.machine == q.ici;
         let courante = connue && fiche.numero == acces.numero;
         let mission = Mission {
+            usage: Usage::Copier,
             cgroup: None,
             disque: Disque {
                 nom: disque.to_string(),
@@ -703,7 +711,7 @@ impl Fait {
     }
 }
 
-fn refusee(e: &Echec) -> Value {
+pub(super) fn refusee(e: &Echec) -> Value {
     json!({ "code": e.code, "erreur": e.complet(), "aide": e.aide() })
 }
 
@@ -745,9 +753,21 @@ impl Sauvegardes for Coffre {
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(Coffre::renouveler(self))
     }
+
+    fn tableau(&self) -> Vec<Value> {
+        Coffre::tableau(self)
+    }
+
+    fn lister<'a>(&'a self, service: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
+        Box::pin(Coffre::lister(self, service))
+    }
+
+    fn restaurer(self: Arc<Self>, r: Restauration) -> Live {
+        Coffre::restaurer(self, r)
+    }
 }
 
-fn interne(e: impl std::fmt::Display) -> Echec {
+pub(super) fn interne(e: impl std::fmt::Display) -> Echec {
     Echec::new("R1723", format!("processus de sauvegarde : {e}"))
 }
 
@@ -759,7 +779,7 @@ fn a_tourne() -> Echec {
 }
 
 /// « 45 s », « 10 min », « 6 h ».
-fn duree(d: Duration) -> String {
+pub(super) fn duree(d: Duration) -> String {
     match d.as_secs() {
         s @ 0..120 => format!("{s} s"),
         s @ 120..7200 => format!("{} min", s / 60),
@@ -767,11 +787,11 @@ fn duree(d: Duration) -> String {
     }
 }
 
-fn rien(texte: impl Into<String>) -> Echec {
+pub(super) fn rien(texte: impl Into<String>) -> Echec {
     Echec::new("R1724", texte)
 }
 
-fn refus(r: Result<Nouvelle, Echec>) -> Echec {
+pub(super) fn refus(r: Result<Nouvelle, Echec>) -> Echec {
     match r {
         Ok(Nouvelle::Echec(e)) | Err(e) => e,
         Ok(_) => interne("réponse inattendue"),
@@ -779,7 +799,7 @@ fn refus(r: Result<Nouvelle, Echec>) -> Echec {
 }
 
 /// Dépôt d'une machine, dans le dossier d'un disque.
-fn nom_depot(machine: u64, numero: u64) -> String {
+pub(super) fn nom_depot(machine: u64, numero: u64) -> String {
     format!("machine-{machine}-{numero}")
 }
 
@@ -807,7 +827,7 @@ fn cle_objet(s: &ServiceSpec) -> ObjectKey {
 }
 
 /// Lecture et écriture.
-fn tube() -> Result<(OwnedFd, OwnedFd), Echec> {
+pub(super) fn tube() -> Result<(OwnedFd, OwnedFd), Echec> {
     rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(interne)
 }
 
@@ -846,7 +866,7 @@ fn disque(state: &Store, nom: &Name) -> Option<DisqueSpec> {
     disques(state).find(|d| d.name == *nom).cloned()
 }
 
-fn disques(state: &Store) -> impl Iterator<Item = &DisqueSpec> {
+pub(super) fn disques(state: &Store) -> impl Iterator<Item = &DisqueSpec> {
     let tous = state.list(Kind::Disque, None).into_iter();
     tous.filter_map(|v| match &v.value {
         Object::Disque(d) if d.usage == UsageDisque::Sauvegarde => Some(d),
@@ -856,7 +876,10 @@ fn disques(state: &Store) -> impl Iterator<Item = &DisqueSpec> {
 
 /// Disques où va un service : les siens, ou ceux par défaut s'il a des données
 /// à garder.
-fn destinations(state: &Store, s: &ServiceSpec) -> Result<Vec<(Name, Option<DisqueSpec>)>, Echec> {
+pub(super) fn destinations(
+    state: &Store,
+    s: &ServiceSpec,
+) -> Result<Vec<(Name, Option<DisqueSpec>)>, Echec> {
     let v: Vec<_> = match &s.sauvegarde {
         Some(r) => r
             .vers
@@ -895,13 +918,13 @@ fn voulus(s: &ServiceSpec) -> Vec<String> {
     noms
 }
 
-fn est_une_base(s: &ServiceSpec) -> bool {
+pub(super) fn est_une_base(s: &ServiceSpec) -> bool {
     let nom = s.image.repository.rsplit('/').next().unwrap_or_default();
     BASES.contains(&nom)
 }
 
 impl Lanceur {
-    async fn lancer(
+    pub(super) async fn lancer(
         &self,
         mut m: Mission,
         tube: Option<OwnedFd>,
@@ -927,8 +950,14 @@ impl Lanceur {
                 });
             }
         };
+        // Relire n'attend pas la fin d'une copie : deux cgroups. Aucun disque n'a
+        // de point dans son nom.
+        let nom = match m.usage {
+            Usage::Copier => m.disque.nom.clone(),
+            Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
+        };
         let enclos = match cgroup {
-            Some(racine) => Some(self.enclos(racine, &m.disque.nom).await?),
+            Some(racine) => Some(self.enclos(racine, &nom).await?),
             None => None,
         };
         m.cgroup = enclos.as_ref().map(|e| e.dossier().to_owned());
@@ -971,12 +1000,12 @@ impl Lanceur {
 }
 
 /// Copie en cours. L'abandonner l'arrête.
-struct Enfant {
+pub(super) struct Enfant {
     canal: UnixStream,
     /// Disque de destination.
     disque: String,
     /// Silence au bout duquel ce disque ne répond plus.
-    muet: Duration,
+    pub(super) muet: Duration,
     /// `None` dans un fil de test.
     processus: Option<tokio::process::Child>,
     enclos: Option<Enclos>,
@@ -984,7 +1013,7 @@ struct Enfant {
 }
 
 /// Le disque est à nous tant qu'on la garde.
-type Tour = tokio::sync::OwnedMutexGuard<()>;
+pub(super) type Tour = tokio::sync::OwnedMutexGuard<()>;
 
 impl Drop for Enfant {
     fn drop(&mut self) {
@@ -1030,7 +1059,7 @@ async fn recevoir(
 }
 
 impl Enfant {
-    async fn dire<T: Serialize>(&mut self, v: &T) -> Result<(), Echec> {
+    pub(super) async fn dire<T: Serialize>(&mut self, v: &T) -> Result<(), Echec> {
         let t = trame(v).map_err(interne)?;
         match tokio::time::timeout(self.muet, self.canal.write_all(&t)).await {
             Ok(Ok(())) => Ok(()),
@@ -1040,7 +1069,7 @@ impl Enfant {
         }
     }
 
-    async fn lire(&mut self) -> Result<Nouvelle, Echec> {
+    pub(super) async fn lire(&mut self) -> Result<Nouvelle, Echec> {
         match recevoir(&mut self.canal, self.muet).await {
             Ok(n) => Ok(n),
             Err(s) => Err(self.silence(s).await),
@@ -1136,7 +1165,7 @@ impl Enfant {
     }
 
     /// Attend sa sortie, une fois la copie écrite.
-    async fn sortir(&mut self) {
+    pub(super) async fn sortir(&mut self) {
         if let Some(p) = &mut self.processus {
             let _ = tokio::time::timeout(SORTIE, p.wait()).await;
         }
