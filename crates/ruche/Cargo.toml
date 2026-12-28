@@ -47,6 +47,9 @@ sha2.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
 
+[build-dependencies]
+blake3.workspace = true
+
 [dev-dependencies]
 nix = { workspace = true, features = ["term"] }
 assert_cmd.workspace = true

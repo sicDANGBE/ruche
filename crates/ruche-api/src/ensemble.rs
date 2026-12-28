@@ -166,6 +166,7 @@ pub(crate) async fn apply(
     // Un nouvel essai ne réécrit pas la même ligne à l'audit.
     let mut inscrits = BTreeSet::new();
     for _ in 0..ESSAIS {
+        crate::server::etat_recu(ctx).await;
         let avant = ctx.state.read().copie();
         let plan = match planifier(ctx, id, &d, &lus, &avant).await {
             Ok(p) => p,

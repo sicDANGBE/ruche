@@ -43,10 +43,12 @@ seul ; avec affinité, une option l'autorise à aller ailleurs ; « le service D
 5. `crates/ruche/src/cluster/secours.rs` : `decider`, pur, puis écrit par le maître, avec l'audit.
 6. Essais à trois machines : placé seul ; deux `apply` à la fois ; machine coupée, secours, retour ;
    coupure longue ; `ailleurs`, retour. VM : de vrais conteneurs, machine coupée sous visites.
-7. Image de secours tirée d'avance ; arrêt propre d'une machine qui prévient.
-8. Guide, référence, notes de version.
+7. Guide, référence, notes de version.
 
 ## Laissé pour plus tard
+
+Image de secours tirée d'avance (le secours tire l'image du registre à ce moment-là), arrêt prévu d'une
+machine qui prévient avant de s'éteindre (aujourd'hui, une demi-minute comme une panne).
 
 `copies` sur plusieurs machines (après la PR des copies), allègement d'une machine chargée (étape E),
 carte graphique, copie des données entre machines.

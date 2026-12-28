@@ -26,11 +26,19 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Un service survit à la perte de sa machine.** Dans un cluster, un service sans volume et sans
+  `node` va seul là où il y a de la place. Sa machine ne répond plus : il repart ailleurs en une
+  demi-minute, et y revient sans coupure à son retour. `ailleurs = true` le permet à un service qui
+  nomme sa machine, et `ruche node auto pc non` empêche Ruche de placer quoi que ce soit sur pc.
+  [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
 - **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
   visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
   arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
   [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
-- `ruche doctor` signale une entrée arrêtée (`R1614`).
+- `ruche doctor` signale une entrée arrêtée (`R1615`), et `ruche status` montre les deux services.
+- Si une instance d'un service ne répond pas, la visite va aussitôt à la suivante du même service.
+- **Une mise à jour ne coupe plus les longs téléchargements** si `ruche-entree` n'a pas changé d'une
+  version à l'autre : il n'est alors pas relancé. Cela vaut à partir de la mise à jour suivante.
 - **Chaque service sur la machine de votre choix** : `node = "ionos"` dans sa déclaration. Sans
   volume, il change de machine sans coupure ; avec un volume, Ruche refuse plutôt que de le séparer
   de ses données. [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
@@ -104,7 +112,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
-  déclaration ou le premier `--ensemble`, l'état ne se relit plus avec une version plus
+  déclaration, la première machine choisie par Ruche ou le premier `--ensemble`, l'état ne se relit plus avec une version plus
   ancienne. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
 
 ### Limites

@@ -44,7 +44,13 @@ pub(crate) fn placer(
 ) -> Result<Vec<Command>, Box<Diagnostic>> {
     let r = match p {
         Placement::Cluster { registre, .. } => registre,
-        _ => return machine(None, s.node.as_ref()).map(|_| vec![]),
+        Placement::Seule => return machine(None, s.node.as_ref()).map(|_| vec![]),
+        Placement::Inconnu => {
+            let msg = "cette machine n'a pas fini de recevoir l'état du cluster";
+            let aide =
+                "relancez dans un instant ; si cela dure, `ruche node` dit ce qui l'en empêche";
+            return Err(Box::new(Diagnostic::error("R1535", msg).help(aide)));
+        }
     };
     let cle = ObjectKey {
         kind: Kind::Service,
@@ -291,6 +297,11 @@ mod tests {
             placer(&etat, &Placement::Seule, None, &mut service(None, "")),
             Ok(vec![])
         );
+        // Son état n'est pas encore là : ni « seule », ni écrit sans machine.
+        for mut s in [s, service(None, VOLUME)] {
+            let e = placer(&etat, &Placement::Inconnu, None, &mut s).unwrap_err();
+            assert_eq!(e.code, "R1535");
+        }
     }
 
     #[test]
