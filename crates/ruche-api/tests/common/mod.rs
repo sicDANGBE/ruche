@@ -488,6 +488,7 @@ impl Env {
             operator: self.operator.clone(),
             noeuds: Arc::new(ruche_api::SansNoeuds),
             sauvegardes: self.copies.clone(),
+            disques: Arc::new(ruche_api::SansDisques),
             images: self.images.clone(),
             journal: self.dir.path().to_owned(),
             sessions: self.sessions.clone(),

@@ -91,6 +91,7 @@ fn main() -> ExitCode {
         Some("__exec") => return ruche_runtime::exec_main(&args[2..], false),
         Some("__flux") => return ruche_runtime::exec_main(&args[2..], true),
         Some("__coffre") => return coffre::processus::coffre_main(),
+        Some("__mesure") => return coffre::mesure::mesure_main(&args[2..]),
         Some("__userns") => return ruche_runtime::rootfs::userns_main(),
         Some("__garde") => return ruche_runtime::garde_main(&args[2..]),
         Some("__sante") => return sante::machine::sonde_main(&args[2..]),

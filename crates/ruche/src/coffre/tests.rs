@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use ruche_api::{FileTrail, Sealer};
+use ruche_api::FileTrail;
+use ruche_api::{Disques, Sealer};
 use ruche_coffre::Instantane;
 use ruche_config::{Kind, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 use super::etat::{Essai, Suivi, Suivis};
 use super::hote::{Export, Garde, Hote, Volumes};
 use super::machine::{Ici, Reglages};
+use super::mesure::{Mesureur, Sonde, mesurer};
 use super::processus::{GENERATION, Mission, Nouvelle, Place, servir, trame};
 use super::service::{Coffre, Lanceur};
 use super::{Echec, cle};
@@ -661,4 +663,26 @@ async fn follow_up_survives_a_restart() {
     e.env.state.write(ordre).await.unwrap();
     e.copier("autre").await.unwrap();
     assert!(!e.coffre.suivis().lire().contains_key("m/site"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rekey_is_flagged_until_the_next_copy() {
+    let e = Essais::new().await;
+    e.fichiers("site", "").await;
+    e.copier("site").await.unwrap();
+    let donnees = tempfile::tempdir().unwrap();
+    let sonde: Sonde =
+        Box::new(|c, _| Box::pin(async move { mesurer(&c.dossier, c.depot.as_deref()) }));
+    let m = Mesureur::new(e.env.state.clone(), donnees.path().into(), sonde);
+    let remarques = async || {
+        let nom = "coffre".parse().unwrap();
+        let v = Disques::mesurer(&m, &nom).await.unwrap();
+        v["disques"][0]["remarques"].to_string()
+    };
+    assert!(!remarques().await.contains("ruche.cle"));
+    let new = e.env.ring.rekey_begin(&e.env.shares[..2]).unwrap();
+    assert_eq!(e.env.ring.rekey_confirm(&new[..2]).await, Ok(true));
+    assert!(remarques().await.contains("`ruche.cle` pas à jour"));
+    e.copier("site").await.unwrap();
+    assert!(!remarques().await.contains("ruche.cle"));
 }

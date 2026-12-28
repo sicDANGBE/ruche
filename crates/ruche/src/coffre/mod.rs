@@ -4,6 +4,7 @@ pub mod cle;
 mod etat;
 pub mod hote;
 pub mod machine;
+pub mod mesure;
 pub mod processus;
 pub mod service;
 #[cfg(test)]

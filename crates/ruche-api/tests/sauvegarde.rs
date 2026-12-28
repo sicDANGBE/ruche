@@ -143,3 +143,24 @@ async fn copies_need_an_admin_and_a_written_trace() {
         assert!(audit.contains(action), "{action}");
     }
 }
+
+/// Lire les disques suit les droits ; mesurer : administrateur, avec trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn measuring_a_disk_needs_an_admin_and_a_written_trace() {
+    const MESURER: &str = "/v1/disques/coffre/mesurer";
+    let env = start(admin(), false).await;
+    let lire = async |socket: &Path| {
+        let c = ApiClient::new(socket);
+        c.request("GET", "/v1/disques", None, &[]).await.unwrap().0
+    };
+    let membre = env.as_identity(member("maison")).await;
+    let casse = env.listen("casse", Arc::new(Broken(env.trail.clone())), admin(), false);
+    assert_eq!(lire(&env.socket).await, 200);
+    assert_eq!(lire(&membre).await, 403);
+    assert_eq!(demander_a(&membre, MESURER, "").await.0, 403);
+    assert_eq!(demander_a(&casse, MESURER, "").await.0, 503);
+    // `SansDisques` ne connaît aucun disque, mais la demande est inscrite.
+    assert_eq!(demander_a(&env.socket, MESURER, "").await.0, 404);
+    let audit = std::fs::read_to_string(&env.audit).unwrap();
+    assert!(audit.contains("disque-mesurer"), "{audit}");
+}

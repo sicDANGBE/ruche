@@ -298,7 +298,7 @@ fn mauvais_disque(nom: &str) -> Echec {
 
 /// Vrai si `racine` contient le dépôt `nom`. Son identité est chiffrée : elle ne
 /// se vérifie qu'une fois le dépôt ouvert.
-fn disque_present(racine: &OwnedFd, nom: &str) -> rustix::io::Result<bool> {
+pub(super) fn disque_present(racine: &OwnedFd, nom: &str) -> rustix::io::Result<bool> {
     let config = Path::new(nom).join("config");
     match rustix::fs::statat(racine, &config, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(s) => Ok(FileType::from_raw_mode(s.st_mode).is_file()),

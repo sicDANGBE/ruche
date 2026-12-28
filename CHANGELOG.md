@@ -34,6 +34,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Sans service nommé, `ruche sauvegarde lancer` copie aussi l'état de Ruche : objets, secrets,
   certificats, identité de la machine et images `local/…`. Une copie d'avant un `ruche rekey`
   s'ouvre avec les parts d'aujourd'hui. La clé maître n'y est jamais.
+- **`ruche disque`** montre les disques et leur latence mesurée : le temps d'une écriture
+  confirmée (médiane et pire sur 24 h), la lecture, la place libre, et ce qui cloche.
+  `ruche disque mesurer <nom>` mesure tout de suite.
 - `ruche disque accepter` confirme un disque de sauvegarde neuf ou remplacé : Ruche refuse
   d'écrire dans un dossier où son disque n'est pas monté.
 - `ruche sauvegarde cle --renouveler` : après un vol de parts, les copies repartent dans un

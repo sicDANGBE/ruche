@@ -15,6 +15,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::cluster::Cluster;
 use crate::coffre::hote::Machine;
 use crate::coffre::machine::{Ici, Reglages};
+use crate::coffre::mesure::{Mesureur, sonde_processus};
 use crate::coffre::service::{Coffre, Lanceur};
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, Trouve, init_keys};
@@ -340,6 +341,16 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         ruche_runtime::coffre::Enclos::balayer(&o.cgroup).await;
     }
 
+    let disques = Arc::new(Mesureur::new(
+        state.clone(),
+        o.data.clone(),
+        sonde_processus(std::env::current_exe().map_err(|e| e.to_string())?),
+    ));
+    let mesures = tokio::spawn({
+        let disques = disques.clone();
+        async move { disques.tourner().await }
+    });
+
     let listener = bind_socket(
         &o.socket,
         nix::unistd::Group::from_name(API_GROUP)
@@ -358,6 +369,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             None => Arc::new(NoDebugger),
         },
         sauvegardes: coffre.clone(),
+        disques,
         images: Arc::new(images),
         journal: o.data.clone(),
         operator: match &subsystems {
@@ -400,6 +412,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     }
     // Avant la boucle : un service arrêté pour sa copie doit pouvoir repartir.
     coffre.arreter().await;
+    mesures.abort();
     if let Some(s) = subsystems {
         s.stop().await;
     }

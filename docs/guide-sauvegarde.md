@@ -83,6 +83,41 @@ sudo ruche disque accepter coffre
 Sur le disque, chaque machine a son dossier, `machine-<numéro>-<numéro de clé>` : c'est lui, le
 « dossier du dépôt » dans la suite.
 
+## Voir les disques
+
+```console
+$ sudo ruche disque
+NOM      TYPE  MACHINE  ÉCRITURE        LECTURE  LIBRE    USAGE       ÉTAT
+interne  vm    dsm01    4 ms (pire 38)  0,3 ms   34 Gio   travail     ⚠
+  ↳ lent par moments pour une base
+coffre   vm    dsm01    6 ms (pire 9)   0,4 ms   410 Gio  sauvegarde  ✓
+  ↳ même machine que les données
+```
+
+`interne` est le disque où Ruche et vos services travaillent ; il est toujours là. « Écriture »
+est le temps d'écrire 4 Kio et que le disque le **confirme** : c'est ce qui compte pour une base.
+Ruche en donne la valeur médiane et la pire des 24 dernières heures (moins juste après un
+redémarrage : la sortie le dit). Un `~` devant la lecture : le disque ne permet pas de la
+mesurer sans la mémoire, la valeur est approchée.
+
+- Dès qu'un disque est déclaré, Ruche mesure toutes les 5 minutes. Sans disque, seulement quand
+  vous consultez : rien ne tourne au repos.
+- `sudo ruche disque mesurer coffre` mesure tout de suite. Administrateur de la plateforme
+  seulement, et inscrit dans l'audit. `--json` pour un script.
+- Un disque de sauvegarde n'est mesuré qu'après sa première copie, et seulement si ses copies y
+  sont : un disque débranché n'est jamais écrit.
+- La mesure tourne à part et s'abandonne après 5 s. Un disque figé ne bloque pas Ruche.
+- Un disque d'une autre machine est affiché sans mesure.
+
+| À l'écran | Que faire |
+|---|---|
+| lent pour une base | plus de 10 ms par écriture : une base y sera lente |
+| même machine que les données | si la machine brûle, ces copies aussi : ajoutez un disque ailleurs |
+| ne répond plus depuis … | vérifiez le disque, son câble ou le réseau |
+| le disque n'est pas monté | montez-le, voir [Le bon disque](#le-bon-disque) |
+| plein à plus de 90 % | faites de la place, ou changez de disque |
+| `ruche.cle` pas à jour | après un `ruche rekey` : gardez les anciennes parts jusqu'à la prochaine copie |
+
 ## La clé des copies
 
 Tout est chiffré avant d'arriver sur le disque de sauvegarde. Qui trouve ce disque n'y voit
