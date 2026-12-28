@@ -527,8 +527,13 @@ fn row(prefix: &str, f: &Field) -> String {
     };
     let mut help = f.help.to_owned();
     if !f.values.is_empty() {
-        let values = f.values.iter().map(|(v, h)| format!("`{v}` : {h}"));
-        help += &format!(". {}", values.collect::<Vec<_>>().join(". "));
+        let values = f.values.iter().map(|(v, h)| match h.is_empty() {
+            true => format!("`{v}`"),
+            false => format!("`{v}` : {h}"),
+        });
+        let muettes = f.values.iter().all(|(_, h)| h.is_empty());
+        let entre = if muettes { ", " } else { ". " };
+        help += &format!(". {}", values.collect::<Vec<_>>().join(entre));
     }
     let name = format!("`{prefix}{}`", f.name);
     format!("| {name} | {} | {need} | {} |\n", f.ty.label(), cell(&help))

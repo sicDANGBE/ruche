@@ -1084,7 +1084,7 @@ pub(crate) const TACHE_HORAIRE: &[Field] = &[
         Type::ChoiceList,
         Optional,
         "[\"lundi\", \"jeudi\"]",
-        "jours de départ, avec `heure`. Sans lui, tous les jours.",
+        "jours de départ, avec `heure`. Sans lui, tous les jours",
     )
     .values(&[
         ("\"lundi\"", ""),

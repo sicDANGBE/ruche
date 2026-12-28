@@ -124,6 +124,14 @@ impl Quand {
         n.filter(|n| *n > vu)
     }
 
+    /// Nombre de passages après `vu`, jusqu'à `t` compris ; 1000 au plus.
+    pub fn combien(&self, vu: i64, t: i64) -> u32 {
+        const MAX: usize = 1000;
+        let suivants = std::iter::successors(Some(vu), |v| self.prochain(*v)).skip(1);
+        let n = suivants.take_while(|n| *n <= t).take(MAX).count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
     /// Passages des jours `ecarts` autour de `t`, dans l'ordre.
     fn autour(&self, t: i64, ecarts: std::ops::RangeInclusive<i64>) -> Vec<i64> {
         let Quand::Heure {

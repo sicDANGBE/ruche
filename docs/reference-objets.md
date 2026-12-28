@@ -598,7 +598,7 @@ Quand lancer la tâche : à une heure dite (`heure`), ou à intervalle régulier
 |---|---|---|---|
 | `heure` | texte | un seul parmi `heure` et `toutes_les` | heure de départ, de `"00:00"` à `"23:59"`, dans le fuseau `fuseau` |
 | `fuseau` | texte | obligatoire avec `heure` | fuseau horaire de `heure`, par son nom IANA. `"UTC"` ignore les changements d'heure. |
-| `jours` | liste de choix | aucun | jours de départ, avec `heure`. Sans lui, tous les jours.. `"lundi"` : . `"mardi"` : . `"mercredi"` : . `"jeudi"` : . `"vendredi"` : . `"samedi"` : . `"dimanche"` :  |
+| `jours` | liste de choix | aucun | jours de départ, avec `heure`. Sans lui, tous les jours. `"lundi"`, `"mardi"`, `"mercredi"`, `"jeudi"`, `"vendredi"`, `"samedi"`, `"dimanche"` |
 | `toutes_les` | durée | un seul parmi `heure` et `toutes_les` | intervalle, de `"1m"` à `"168h"`. Il se compte depuis minuit UTC, pas depuis la déclaration : `"15m"` part à :00, :15, :30 et :45. |
 | `rattrapage` | durée | `"0s"` | retard admis si la machine était éteinte, ou Ruche verrouillé, à l'heure dite. Au retour, la tâche part une seule fois, même si plusieurs passages ont manqué. Une minute de retard est toujours admise. |
 | `duree_max` | durée | `"1h"` | temps au plus d'une exécution. Au-delà, elle est arrêtée. |
