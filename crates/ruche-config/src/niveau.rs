@@ -31,12 +31,20 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Service.env_from", nouveau("env_de", 2)),
     // Sans `uid`, une personne a toujours des `cles`.
     ("Personne.cles", nouveau("cles", 2)),
+    ("Personne.robot", nouveau("robot", 2)),
     ("Disque", nouveau("disque", 2)),
     ("Service.genre", nouveau("type", 2)),
     ("Service.sauvegarde", nouveau("sauvegarde", 2)),
     ("Service.sauvegarde.quand", nouveau("heure", 2)),
     ("Disque.quand", nouveau("heure", 2)),
     ("Service.volumes.*.ephemere", nouveau("ephemere", 2)),
+    ("Service.start", nouveau("demarrage", 2)),
+    ("Service.copies", nouveau("copies", 2)),
+    ("Service.containers", nouveau("containers", 2)),
+    (
+        "Service.probe_timing.restart_after",
+        nouveau("relance_apres", 2),
+    ),
 ];
 
 const fn nouveau(champ: &'static str, niveau: u32) -> Nouveaute {

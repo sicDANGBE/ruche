@@ -46,10 +46,13 @@ Avec le script, elles se placent après `-s --` : `… | sudo sh -s -- --taille 
 | `--https`, `--http` | adresses d'écoute, `0.0.0.0:443` et `0.0.0.0:80` sinon |
 | `--acme-contact mailto:…` | adresse prévenue par Let's Encrypt |
 | `--miroir registre=url` | miroir de registre, répétable |
+| `--rejoindre CARTE` | relie la machine à un cluster, sans rien afficher de secret |
+| `--admin CLÉ` | machine neuve : sa clé maître se crée ensuite depuis votre poste |
 
 Sans terminal (cloud-init, script), tout est installé sauf la clé maître : ses parts
 finiraient dans un journal, sur le disque qu'elles protègent. Terminez par
-`sudo ruche install` dans un terminal.
+`sudo ruche install` dans un terminal, ou donnez dès le départ `--admin` ou `--rejoindre` :
+[installer sans SSH](guide-acces-distant.md#installer-une-machine-sans-ssh).
 
 ## Mettre à jour
 
@@ -79,8 +82,7 @@ revient jamais à une version plus ancienne.
 
 - **Jusqu'à la 0.3.0, `ruche update` n'existe pas** : relancez la commande d'installation, elle
   fait la même mise à jour. Elle marche toujours.
-- Plusieurs machines : lancez-la sur chacune, dans l'ordre donné par
-  [`ruche node plan`](guide-cluster.md#mettre-à-jour-une-machine-à-la-fois).
+- Plusieurs machines : lancez-la sur le maître, [les autres suivent](guide-cluster.md#mettre-à-jour).
 - Si le disque de Ruche a disparu ou ne se lit plus, la commande s'arrête : elle ne
   repart jamais d'un disque vide à la place du vôtre.
 - Depuis un script, si des parts sont nécessaires : envoyez-en 2 sur l'entrée de

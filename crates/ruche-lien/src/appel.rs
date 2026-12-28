@@ -4,11 +4,13 @@ use std::fmt;
 use std::future::Future;
 use std::io::{Error, ErrorKind};
 use std::net::IpAddr;
+use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use nix::sys::socket::{setsockopt, sockopt::Priority};
+use nix::sys::socket::setsockopt;
+use nix::sys::socket::sockopt::{KeepAlive, Priority, TcpKeepCount, TcpKeepIdle, TcpKeepInterval};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -51,6 +53,7 @@ impl fmt::Debug for Flux {
 
 impl Flux {
     pub(crate) fn nouveau(tls: TlsMachine, mut admise: watch::Receiver<bool>) -> Self {
+        surveiller(tls.get_ref().0);
         Flux {
             tls,
             exclue: Box::pin(async move {
@@ -167,6 +170,16 @@ pub async fn repond(cle: ClePublique, adresses: &[String]) -> bool {
 /// Le contrôle passe avant les copies de données dans la file de la machine.
 pub(crate) fn prioriser(fil: &Fil) {
     let _ = setsockopt(fil, Priority, &6);
+}
+
+/// Une connexion peut rester des heures sans un octet (une base de données) : TCP
+/// vérifie que l'autre bout est là, ce qui empêche aussi une box de l'oublier,
+/// et la dit morte au bout de 30 s.
+pub fn surveiller(s: &impl AsFd) {
+    let _ = setsockopt(s, TcpKeepIdle, &15);
+    let _ = setsockopt(s, TcpKeepInterval, &5);
+    let _ = setsockopt(s, TcpKeepCount, &3);
+    let _ = setsockopt(s, KeepAlive, &true);
 }
 
 #[cfg(test)]

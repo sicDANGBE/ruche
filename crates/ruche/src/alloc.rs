@@ -193,6 +193,7 @@ mod tests {
         a.ipam.instance(&ns("maison/site"), "web-1").unwrap();
         a.ipam.instance(&ns("maison/site"), "web-2").unwrap();
         a.ipam.project(&ns("maison/base")).unwrap();
+        a.ipam.passage(&ns("maison/site"), "maison/cache").unwrap();
         let porte = |n: &str| ruche_config::ObjectKey {
             kind: ruche_config::Kind::Service,
             namespace: ns("maison"),
@@ -230,6 +231,9 @@ mod tests {
             (format!("{site}/instances/web-2"), 2),
             (format!("{site}/instances/web-2"), 1),
             (format!("{site}/instances/web-2"), 255),
+            // Celle de `web-1`.
+            (format!("{site}/passages/maison~1cache"), 2),
+            (format!("{site}/passages/maison~1cache"), 1),
             (b.clone(), a.ports.assigned_ports()[0]),
             (b, 1),
         ] {

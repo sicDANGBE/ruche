@@ -117,7 +117,8 @@ export = ["bash", "-o", "pipefail", "-c",
 **Si la commande contient un tube (`|`), gardez `bash -o pipefail`** : sans lui, seul le dernier
 programme compte, et l'échec de `pg_dumpall` passerait pour une réussite.
 
-Il faut une instance prête. Rien n'est gardé si :
+Il faut une instance prête : un service qui tourne mais ne répond plus à sa sonde n'est pas exporté
+(`R1722`). Rien n'est gardé si :
 
 - la commande échoue, ou le conteneur s'arrête en route ;
 - elle réussit sans rien écrire ;
@@ -127,8 +128,11 @@ Il faut une instance prête. Rien n'est gardé si :
 Ce que la commande écrit sur sa sortie d'erreur ne s'affiche que chez celui qui lance la copie :
 ni le journal ni l'état ne le gardent.
 
-Sans export, `arret = true` arrête le service le temps de copier ses fichiers, puis le relance,
-même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. **Il reste arrêté 1 h au
+Avec plusieurs `copies`, une seule instance prête fait l'export. Un service à volume n'en a qu'une
+(`R0217`). `export` se lance dans le conteneur principal, jamais dans un conteneur ajouté.
+
+Sans export, `arret = true` arrête le service, conteneurs ajoutés compris, le temps de copier ses
+fichiers, puis le relance, même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. **Il reste arrêté 1 h au
 plus, tous disques compris** : au-delà, il repart et la copie échoue (`R1723`). C'est le cas d'un volume trop gros, ou
 d'un disque des données qui se fige : employez alors `export`, ou une copie sans arrêt.
 
@@ -318,7 +322,8 @@ l'échange. Dans l'ordre :
 4. **Il demande l'accord** : date et taille de la copie, et ce qui sera perdu (« tout ce qui a été
    écrit depuis 03:00 »). Jusque-là, Ctrl-C ou toute autre réponse ne change rien.
 5. Le service s'arrête, les volumes sont échangés, il redémarre. **S'il ne redevient pas prêt,
-   l'ancien volume revient tout seul** (`R1732`).
+   l'ancien volume revient tout seul** (`R1732`). Il a 5 minutes pour l'être, plus son `start_period`
+   ou le `max` de son `[demarrage]`.
 
 L'ancien volume est gardé 7 jours, et prend de la place pendant ce temps. Ces jours se comptent Ruche
 en marche : machine éteinte, ils n'avancent pas. Après un échec (`R1732`), c'est le volume restauré qui
@@ -377,6 +382,8 @@ gardés a disparu.
 command = ["psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"]
 ```
 
+L'instance à part n'a pas les conteneurs ajoutés du service : la base doit démarrer sans eux.
+
 Sans `[load]`, une copie par `export` ne se restaure pas (`R1729`). Si le nouvel export n'est pas
 identique à la copie, Ruche le dit avant l'accord : la base peut dater ou trier autrement ses
 exports, contrôlez-la après la restauration.
@@ -404,6 +411,9 @@ est éteint. Après seulement :
 2. les bases de données, l'une après l'autre ;
 3. les autres services, du plus petit au plus gros. Chacun repart dès que ses données sont là.
 
+- **L'historique des services revient aussi** (`ruche historique`). Il date de la copie. `ruche revenir`
+  suit les règles d'un `ruche apply` : seul un administrateur change `[sauvegarde]`, et une version
+  dont l'image `local/…` n'était plus gardée est refusée. Il ne rend jamais de données.
 - **Un service en échec n'arrête pas les autres.** Il reste arrêté, plutôt que de repartir vide, et le
   bilan le nomme avec la raison. Relancer la même commande ne réessaie que ceux-là.
 - **Le bilan commence par `✓` seulement si tout est revenu.** Copie incomplète, volume absent de la copie,
@@ -430,6 +440,8 @@ est éteint. Après seulement :
   `--admin`, l'administration à distance reste fermée, jamais plus ouverte qu'avant.
 - Les clés déclarées dans `personne` reviennent, et l'identité du serveur aussi : votre poste le reconnaît.
   Si son adresse a changé, [mettez votre cible à jour](guide-acces-distant.md#5-réglages-et-pannes).
+- L'accès [de l'extérieur, par le 443](guide-acces-distant.md#depuis-lextérieur-de-chez-vous), n'est pas
+  repris : il reste comme sur ce serveur-ci, donc fermé s'il est neuf. `ruche admin exterieur oui` l'ouvre.
 - Sans systemd, Ruche ne change pas vos options : la commande affiche celles de l'ancien, à donner à
   `ruche server`.
 - **Copie d'avant un `ruche sauvegarde cle --renouveler`** : si le dépôt neuf n'a pas encore de copie de

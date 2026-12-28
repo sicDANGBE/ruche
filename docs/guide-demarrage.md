@@ -280,6 +280,10 @@ le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
   proxy et le DNS dès que la nouvelle est prête, puis s'arrête 6 s plus tard au moins.
 - Les conteneurs n'ont pas droit à `io_uring`, comme sous Docker. PostgreSQL 18 marche avec
   son réglage d'origine, pas avec `io_method = io_uring`.
+- Une application qui ne répond plus à sa sonde ne reçoit plus de visiteurs, mais n'est pas
+  relancée tout de suite : ils reviennent dès qu'elle répond. Au bout de 5 minutes de
+  silence, Ruche la relance ; `relance_apres` dans `[probe]` change ce délai. Une
+  application qui s'arrête d'elle-même est relancée aussitôt.
 - Une sonde attend 2 s. Pour un service plus lent, écrivez `timeout = "10s"` dans
   `[probe]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.
@@ -342,3 +346,28 @@ doit être juste (NTP).
 
 Pour ouvrir une session, tracer un service ou vérifier qui l'a fait :
 [Déboguer un service](guide-debogage.md).
+
+## 7. Plusieurs copies, et retour en arrière
+
+`copies = 2` en tête d'un `service` garde deux instances en marche. Les visites se
+partagent entre elles. Si l'une tombe, les suivantes passent par l'autre pendant que Ruche
+la refait. Une mise à jour ou un `ruche restart` les remplace une par une.
+
+- Un service à volume n'a qu'une copie (`R0217`) : deux bases sur les mêmes fichiers les
+  abîmeraient.
+- Laissez une seule copie à une application qui garde ses sessions en mémoire, ou qui
+  lance elle-même des tâches à heure fixe : chaque copie les lancerait.
+- Chaque copie prend sa mémoire : deux copies à 512 Mio en demandent 1 Gio.
+- Elles sont toutes sur la même machine : elles protègent d'une application qui tombe, pas
+  d'une machine qui s'arrête.
+
+Ruche garde les 5 dernières versions de chaque service :
+
+```sh
+ruche historique blog -n maison/site              # numéro, date, auteur, ce qui a changé
+ruche revenir blog -n maison/site                 # la version d'avant
+ruche revenir blog -n maison/site --version 7     # une version précise
+```
+
+`revenir` ne touche ni aux données d'un volume, ni aux secrets, ni aux objets `config`.
+Corrigez aussi le fichier du service : le prochain `ruche apply` remet ce qu'il contient.

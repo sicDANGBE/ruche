@@ -2,8 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use ruche_api::{Live, LogFile, OpenError, Operator, ServiceView};
+use ruche_api::{
+    Historique, Live, LogFile, MesureMachine, MesureService, OpenError, Operator, ServiceView,
+};
 use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::trame::Trame;
@@ -13,6 +16,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::driver::RuntimeDriver;
 use crate::edge::Certificats;
+use crate::mesures::{self, Memoire};
 use crate::pauses::Pauses;
 
 /// Partagé entre l'API et la boucle de réconciliation.
@@ -28,6 +32,7 @@ pub struct NodeOperator {
     certificats: Certificats,
     /// Services tenus arrêtés le temps de leur copie.
     pub pauses: Arc<Pauses>,
+    mesures: Mutex<Memoire>,
 }
 
 /// Instances qui reçoivent des données.
@@ -68,11 +73,17 @@ impl NodeOperator {
             loads: Loads::default(),
             certificats,
             pauses: Arc::default(),
+            mesures: Mutex::default(),
         }
     }
 
     /// Publie l'état des services.
     pub fn publish(&self, status: BTreeMap<String, ServiceStatus>) {
+        let mut m = self.mesures.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, s) in &status {
+            m.echecs(k, s.echecs, Instant::now());
+        }
+        drop(m);
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
@@ -102,6 +113,33 @@ impl NodeOperator {
         new
     }
 
+    fn instances(&self, cle: &str) -> Vec<String> {
+        let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let s = status.get(cle);
+        s.map(|s| s.instances.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Un point de plus dans la mémoire des mesures.
+    pub fn retenir(&self) {
+        let noms: Vec<String> = {
+            let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            status.keys().cloned().collect()
+        };
+        let releve = noms
+            .into_iter()
+            .map(|k| {
+                let ids = self.instances(&k).into_iter();
+                let vues = ids.filter_map(|id| Some((self.driver.mesure(&id)?, id)));
+                let vues = vues.map(|(m, id)| (id, m)).collect();
+                (k, vues)
+            })
+            .collect();
+        let machine = mesures::machine();
+        let mut m = self.mesures.lock().unwrap_or_else(|e| e.into_inner());
+        m.retenir(releve, &machine, Instant::now());
+    }
+
     /// Relances demandées depuis le dernier tour.
     pub fn take_restarts(&self) -> BTreeSet<(NamespacePath, Name)> {
         std::mem::take(&mut *self.restarts.lock().unwrap_or_else(|e| e.into_inner()))
@@ -113,6 +151,7 @@ fn word(s: InstanceState) -> &'static str {
         InstanceState::Creating => "création",
         InstanceState::Starting => "démarrage",
         InstanceState::Ready => "prête",
+        InstanceState::Cut => "ne répond plus",
         InstanceState::Unhealthy => "malsaine",
         InstanceState::Stopping => "arrêt en cours",
         InstanceState::Stopped => "arrêtée",
@@ -150,6 +189,34 @@ impl Operator for NodeOperator {
         self.certificats.lister()
     }
 
+    fn machine(&self) -> Option<MesureMachine> {
+        Some(MesureMachine {
+            disque: self.driver.disque(),
+            soucis: crate::sante::ronde::soucis(),
+            ..mesures::machine()
+        })
+    }
+
+    fn mesures(&self, s: &ServiceSpec) -> MesureService {
+        let cle = format!("{}/{}", s.namespace, s.name);
+        let ids = self.instances(&cle).into_iter();
+        let instances = ids
+            .filter_map(|id| Some((self.driver.mesure(&id)?, id)))
+            .map(|(m, id)| (id, m))
+            .collect();
+        let m = self.mesures.lock().unwrap_or_else(|e| e.into_inner());
+        MesureService {
+            instances,
+            relances: m.relances(&cle, Instant::now()),
+            disque: self.driver.place(s),
+        }
+    }
+
+    fn historique(&self, cle: &str) -> Option<Historique> {
+        let m = self.mesures.lock().unwrap_or_else(|e| e.into_inner());
+        m.historique(cle)
+    }
+
     fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile> {
         self.driver.logs(ns, service)
     }
@@ -167,6 +234,11 @@ impl Operator for NodeOperator {
         let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         let s = status.get(&format!("{ns}/{service}"));
         s.map(|s| s.ready.clone()).unwrap_or_default()
+    }
+
+    fn adresses(&self, ns: &NamespacePath, service: &Name) -> Vec<std::net::Ipv4Addr> {
+        let pretes = self.ready(ns, service).into_iter();
+        pretes.filter_map(|id| self.driver.addr(&id)).collect()
     }
 
     fn memory(&self) -> Option<u64> {

@@ -8,7 +8,8 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 | Kubernetes | Ruche |
 |---|---|
 | Namespace | `namespace` : une équipe (`maison`), puis un projet (`maison/site`) |
-| Deployment, StatefulSet, Service | `service` : une seule instance, joignable par son nom |
+| Deployment, StatefulSet, Service | `service`, joignable par son nom. `replicas` s'écrit `copies`, sans volume seulement |
+| plusieurs conteneurs par pod, « sidecar » | `[containers.<nom>]` du service ; voir [Plusieurs conteneurs](#plusieurs-conteneurs) |
 | Ingress, IngressRoute | `porte`, une par nom et par chemin |
 | Certificat, cert-manager | automatique avec la `porte` |
 | NetworkPolicy de sortie | `envol` : tout est fermé par défaut |
@@ -18,11 +19,12 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 | `emptyDir` | `tmpfs`, en mémoire ; pour un gros cache, un volume |
 | `command`, `args` | `command`, `args`, avec le même sens |
 | `resources.limits` | `[resources]`. Pas de `requests`. |
-| `livenessProbe`, `readinessProbe`, `startupProbe` | une seule `[probe]`, `http`, `tcp` ou `exec`, avec `start_period` pour le démarrage |
+| `livenessProbe`, `readinessProbe`, `startupProbe` | `[probe]`, `http`, `tcp` ou `exec`, et `[demarrage]` si démarrer se vérifie autrement ; voir [Les sondes](#les-sondes) |
 | `securityContext`, `runAsUser` | l'image : `ruche harden --user <uid>` |
 | Role, RoleBinding | `personne` et `droit` |
 | `kubectl api-resources`, `kubectl explain` | `ruche explain`, qui comprend aussi les noms de Kubernetes : `ruche explain pod` |
 | `kubectl logs`, `rollout restart`, `exec` | `ruche logs`, `ruche restart`, `ruche debug` |
+| `kubectl rollout history`, `rollout undo` | `ruche historique`, `ruche revenir` |
 | `kubectl scale --replicas=0`, puis `1` | `ruche stop`, puis `ruche start` |
 | `kubectl exec -i … < sauvegarde` | `ruche load`, voir [Recharger une base](#recharger-une-base) |
 
@@ -30,14 +32,57 @@ Noms : entre services d'un même projet, `postgres` suffit, comme avant. Remplac
 `postgres.base.svc.cluster.local` par `postgres`. Les projets ne se voient pas
 entre eux : mettez une application et sa base dans le même.
 
+## Les sondes
+
+`[probe]` tient lieu de `readinessProbe` et de `livenessProbe` à la fois :
+
+- Après `failures` échecs, l'instance ne reçoit plus de visiteurs, mais n'est pas relancée.
+  Dès qu'elle répond, ils reviennent.
+- Toujours en échec après `relance_apres`, 5 minutes si rien n'est écrit, elle est relancée.
+
+Dans Kubernetes, une `livenessProbe` qui interroge aussi la base relance toutes les
+applications dès que la base s'arrête. Ici, une base coupée deux minutes ne relance rien.
+
+`[demarrage]` est la `startupProbe`, essayée chaque seconde pendant `max` au plus :
+
+```toml
+[demarrage]
+exec = ["/app/migrations-faites"]
+max = "10m"
+```
+
+## Plusieurs conteneurs
+
+Un cache ou un envoi de journaux qui ne sert qu'à une application se place à côté d'elle,
+dans le même fichier :
+
+```toml
+[containers.cache]
+image = "docker.io/library/redis@sha256:…"
+cpu = "200m"
+memory = "64Mi"
+probe_tcp = 6379
+args = ["redis-server", "--bind", "127.0.0.1", "--save", ""]
+```
+
+- L'application le joint par `localhost:6379`. Chacun garde son image, ses limites, ses
+  variables et ses secrets.
+- Il démarre avant l'application, qui attend que `probe_tcp` réponde, et s'arrête après elle.
+- S'il tombe, il est relancé seul, et `ruche status` le dit.
+- Il ne voit un volume du service que par `[containers.cache.volumes]`, avec
+  `data = "/data"`.
+
+Faites-le écouter sur `127.0.0.1` : sinon, les autres services du projet peuvent aussi le
+joindre. Une application et sa base restent deux services : on met à jour l'une sans
+arrêter l'autre.
+
 ## Ce que Ruche ne sait pas reprendre
 
 | Besoin | Que faire |
 |---|---|
 | registre privé (`imagePullSecrets`) | [copie dans un registre local](#image-privée-ou-modifiée) |
 | CronJob, Job | un minuteur systemd sur le serveur, ou le planificateur de l'application |
-| conteneur d'initialisation | le faire dans l'image, ou à la main une fois |
-| plusieurs conteneurs par pod | un service chacun ; ils ne partagent ni `localhost` ni volume |
+| conteneur d'initialisation, qui finit avant le principal | le faire dans l'image, ou à la main une fois |
 | plusieurs instances | une seule |
 | volume partagé par plusieurs services | non |
 | dossier de l'hôte, GPU, USB, conteneur privilégié, réseau de l'hôte | non |

@@ -90,6 +90,27 @@ fn identity_is_stable_and_0600() {
     );
 }
 
+/// `ruche install` et le démon qu'il vient de lancer la demandent ensemble.
+#[test]
+fn a_new_identity_is_the_same_for_everyone() {
+    for _ in 0..20 {
+        let d = tempfile::tempdir().unwrap();
+        let depart = std::sync::Barrier::new(8);
+        let cles: Vec<_> = std::thread::scope(|s| {
+            let un = || {
+                depart.wait();
+                Identite::ouvrir(d.path()).map(|i| i.cle())
+            };
+            let tous: Vec<_> = (0..8).map(|_| s.spawn(un)).collect();
+            tous.into_iter()
+                .map(|t| t.join().unwrap().unwrap())
+                .collect()
+        });
+        assert!(cles.iter().all(|c| *c == cles[0]), "{cles:?}");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+}
+
 #[test]
 fn damaged_identity_is_never_replaced() {
     let d = tempfile::tempdir().unwrap();

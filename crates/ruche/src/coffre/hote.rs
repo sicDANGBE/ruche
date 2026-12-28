@@ -51,7 +51,8 @@ pub trait Hote: Send + Sync {
     ) -> BoxFuture<'a, Result<Volumes, Echec>>;
     /// Une instance prête du service.
     fn prete(&self, ns: &NamespacePath, service: &Name) -> Option<String>;
-    /// Vrai si une instance du service tourne, prête ou non.
+    /// Vrai si une instance du service tourne, prête ou non, ou l'un de ses
+    /// conteneurs ajoutés.
     fn en_marche(&self, ns: &NamespacePath, service: &Name) -> bool;
     /// Lance un export dans une instance, sa sortie vers `sortie`.
     fn exporter(&self, id: &str, commande: &[String], sortie: OwnedFd) -> Result<Export, String>;
@@ -181,7 +182,7 @@ impl Hote for Machine {
 
     fn en_marche(&self, ns: &NamespacePath, service: &Name) -> bool {
         let c = self.conteneurs.as_ref();
-        c.is_some_and(|(d, _)| !d.running(ns, service).is_empty())
+        c.is_some_and(|(d, _)| d.occupe(ns, service))
     }
 
     fn exporter(&self, id: &str, commande: &[String], sortie: OwnedFd) -> Result<Export, String> {

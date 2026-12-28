@@ -233,7 +233,8 @@ impl Base {
     /// Attend que la sonde du service réussisse plusieurs fois de suite.
     async fn attendre(&self, s: &ServiceSpec) -> Result<(), Echec> {
         let t = &s.probe_timing;
-        let max = PRETE + t.start_period + t.interval * t.failures;
+        let max = PRETE + super::restaurer::demarrage(s) + t.interval * t.failures;
+        let mut demarrage = s.start.as_ref();
         let debut = Instant::now();
         let mut suite = 0;
         while suite < REUSSITES {
@@ -245,7 +246,10 @@ impl Base {
                 let e = rate(format!("elle s'est arrêtée au démarrage ({code})"));
                 return Err(e.avec(self.derniers_mots()));
             }
-            let pourquoi = match self.sonder(&s.probe, t.timeout).await {
+            // Celle de `[demarrage]` d'abord, une fois ; puis l'autre.
+            let (sonde, delai) = demarrage.map_or((&s.probe, t.timeout), |d| (&d.probe, d.timeout));
+            let pourquoi = match self.sonder(sonde, delai).await {
+                Ok(()) if demarrage.take().is_some() => continue,
                 Ok(()) => {
                     suite += 1;
                     String::new()

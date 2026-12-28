@@ -135,6 +135,12 @@ impl Placement {
         (!matches!(self, Placement::Inconnu)).then(|| miens.cloned().collect())
     }
 
+    /// Services sans données que d'autres machines font tourner.
+    pub fn partis(&self, etat: &Store) -> Vec<ServiceSpec> {
+        let autres = services(etat).filter(|s| !self.lance(etat, s) && !s.is_stateful());
+        autres.cloned().collect()
+    }
+
     /// Services en cours de déménagement, avec leur nouvelle machine.
     pub fn en_route(&self, etat: &Store) -> Vec<(ServiceSpec, u64)> {
         let en_route = |s: &ServiceSpec| {

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use ruche_api::{ApiClient, LogFile, ServiceView};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 async fn with_web() -> (Env, ApiClient) {
     let env = start(admin(), false).await;
@@ -316,4 +316,166 @@ async fn more_memory_promised_than_the_machine_has_is_said() {
     // À elle seule, plus que la machine.
     let m = warned(toml("gros", "8Gi")).await.expect("averti");
     assert!(m.contains("10 Gio promis"), "{m}");
+    // Chaque copie compte.
+    let src = toml("trio", "100Mi").replace("[image]", "copies = 10\n[image]");
+    let m = warned(src).await.expect("averti");
+    assert!(m.contains("10,9 Gio promis"), "{m}");
+    let v: Value = serde_json::from_str(&get(&c, "/v1/status").await.1).unwrap();
+    let all = v["services"].as_array().unwrap();
+    let s = all.iter().find(|s| s["nom"] == "trio").unwrap();
+    assert_eq!(s["copies"], 10);
+}
+
+/// `GET /v1/historique/…` et `POST /v1/revenir/…`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_goes_back_to_an_earlier_version() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let toml = |cpu: &str| {
+        service_toml("a/x", "web").replace("[probe]", &format!("[env]\nV = \"{cpu}\"\n[probe]"))
+    };
+    let history = async |c: &ApiClient| {
+        let (s, b) = get(c, "/v1/historique/a/x/web").await;
+        let v: Value = serde_json::from_str(&b).unwrap_or_default();
+        (s, v["versions"].as_array().cloned().unwrap_or_default())
+    };
+    let back = async |c: &ApiClient, body: Value| {
+        let (s, b) = c
+            .request(
+                "POST",
+                "/v1/revenir/a/x/web",
+                Some(body.to_string().into_bytes()),
+                &[],
+            )
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap_or_default();
+        (s, v)
+    };
+    let value = async || {
+        let b = get(&c, "/v1/objects/service/a/x/web").await.1;
+        let v: Value = serde_json::from_str(&b).unwrap();
+        v["objet"]["Service"]["env"]["V"]["Plain"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    assert_eq!(history(&c).await.0, 404);
+    assert_eq!(apply(&c, "s.toml", &toml("un")).await.0, 200);
+    let (s, b) = back(&c, json!({})).await;
+    assert_eq!((s, b["code"].as_str()), (409, Some("R1320")), "{b}");
+    assert_eq!(apply(&c, "s.toml", &toml("deux")).await.0, 200);
+    assert_eq!(apply(&c, "s.toml", &toml("deux")).await.0, 200);
+
+    let (_, v) = history(&c).await;
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert_eq!(
+        (v[0]["version"].as_u64(), v[1]["version"].as_u64()),
+        (Some(2), Some(1))
+    );
+    assert_eq!(v[0]["change"], json!(["env"]));
+    assert!(v[0]["par"].is_string() && v[0]["quand"].is_u64(), "{v:?}");
+    assert!(v[0]["image"].as_str().unwrap().contains("@sha256:"));
+
+    let (s, b) = back(&c, json!({})).await;
+    assert_eq!((s, b["version"].as_u64()), (200, Some(1)), "{b}");
+    assert_eq!(value().await.as_deref(), Some("un"));
+    // Une nouvelle version : rien n'est perdu, et « revenir » deux fois remet
+    // ce qu'il y avait.
+    assert_eq!(history(&c).await.1.len(), 3);
+    assert_eq!(back(&c, json!({})).await.0, 200);
+    assert_eq!(value().await.as_deref(), Some("deux"));
+    assert_eq!(back(&c, json!({ "version": 1 })).await.0, 200);
+    assert_eq!(value().await.as_deref(), Some("un"));
+    let (s, b) = back(&c, json!({ "version": 99 })).await;
+    assert_eq!((s, b["code"].as_str()), (404, Some("R1321")), "{b}");
+
+    // Mêmes droits que `apply` et `get`.
+    let stranger = ApiClient::new(&env.as_identity(member("b/y")).await);
+    assert_eq!(history(&stranger).await.0, 403);
+    assert_eq!(back(&stranger, json!({})).await.0, 403);
+
+    let (s, _) = c
+        .request("DELETE", "/v1/objects/service/a/x/web", None, &[])
+        .await
+        .unwrap();
+    assert_eq!(s, 200);
+    assert_eq!(apply(&c, "s.toml", &toml("trois")).await.0, 200);
+    assert_eq!(history(&c).await.1.len(), 1, "l'ancien service est oublié");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_back_out_of_a_set_is_asked_for() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let send = async |cpu: &str| {
+        let src = service_toml("a/x", "web")
+            .replace("[probe]", &format!("[env]\nV = \"{cpu}\"\n[probe]"));
+        let ns = "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"x\"\nnamespace = \"a\"\n[images]\nniveau = \"compat\"\n";
+        let body = json!({ "nom": "maison", "fichiers": [
+            { "nom": "ns.toml", "texte": ns },
+            { "nom": "web.toml", "texte": src },
+        ], "prendre": true });
+        c.request(
+            "POST",
+            "/v1/ensemble",
+            Some(body.to_string().into_bytes()),
+            &[],
+        )
+        .await
+        .unwrap()
+    };
+    for v in ["un", "deux"] {
+        let (s, b) = send(v).await;
+        assert_eq!(s, 200, "{}", String::from_utf8_lossy(&b));
+    }
+    let back = async |body: Value| {
+        c.request(
+            "POST",
+            "/v1/revenir/a/x/web",
+            Some(body.to_string().into_bytes()),
+            &[],
+        )
+        .await
+        .unwrap()
+    };
+    let (s, b) = back(json!({})).await;
+    let b = String::from_utf8_lossy(&b).into_owned();
+    assert!(s == 409 && b.contains("R0826"), "{s} {b}");
+    assert_eq!(back(json!({ "prendre": true })).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_measures_of_a_service_say_whether_ruche_is_locked() {
+    let (_env, c) = with_web().await;
+    let (s, body) = get(&c, "/v1/mesures").await;
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["verrouille"], false);
+    assert_eq!(v["services"][0]["nom"], "web");
+    assert_eq!(v["services"][0]["memoire_max"], 64 << 20);
+}
+
+/// La consommation est celle de toutes les copies, conteneurs ajoutés compris :
+/// la limite aussi.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_limits_count_every_copy() {
+    let (_env, c) = with_web().await;
+    let src = service_toml("a/x", "trio").replace("[image]", "copies = 3\n[image]");
+    assert_eq!(apply(&c, "trio.toml", &src).await.0, 200);
+    let v: Value = serde_json::from_str(&get(&c, "/v1/mesures").await.1).unwrap();
+    let all = v["services"].as_array().unwrap();
+    let trio = all.iter().find(|s| s["nom"] == "trio").unwrap();
+    assert_eq!(trio["memoire_max"], 192u64 << 20);
+    let web = all.iter().find(|s| s["nom"] == "web").unwrap();
+    let one = web["cpu_max"].as_u64().unwrap();
+    assert_eq!(trio["cpu_max"], one * 3);
+    let image = src.lines().find_map(|l| l.strip_prefix("ref = ")).unwrap();
+    let side =
+        format!("\n[containers.cache]\nimage = {image}\ncpu = \"100m\"\nmemory = \"32Mi\"\n");
+    assert_eq!(apply(&c, "trio.toml", &(src + &side)).await.0, 200);
+    let v: Value = serde_json::from_str(&get(&c, "/v1/mesures").await.1).unwrap();
+    let all = v["services"].as_array().unwrap();
+    let trio = all.iter().find(|s| s["nom"] == "trio").unwrap();
+    assert_eq!(trio["memoire_max"], (96u64 << 20) * 3);
+    assert_eq!(trio["cpu_max"], (one + 100) * 3);
 }

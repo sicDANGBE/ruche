@@ -244,7 +244,7 @@ fn bilan(v: &Value) -> String {
     ligne("Rendus, mais pas prêts :", pas_prets);
     ligne("À contrôler :", liste(&v["reserves"]));
     if !liste(&v["copies"]).is_empty() {
-        t.push_str("\nChaque service est revenu à sa copie du :\n");
+        t.push_str("\nDonnées revenues à leur copie du :\n");
         for c in liste(&v["copies"]) {
             let date = jour(c["date"].as_u64().unwrap_or_default());
             t.push_str(&format!("  {} : {date}\n", printable(text(&c["service"]))));
@@ -418,7 +418,12 @@ mod tests {
             "copies",
             json!([{ "service": "m/a", "date": 1_798_416_000u64 }]),
         );
-        assert!(t.starts_with('✓') && t.contains("m/a : 2026-12-2"), "{t}");
+        // Le second service n'a rien à garder : il compte, sans être dit revenu à une copie.
+        assert!(
+            t.starts_with("✓ « vieux » est remonté, avec 2 service(s)\n")
+                && t.contains("\nDonnées revenues à leur copie du :\n  m/a : 2026-12-2"),
+            "{t}"
+        );
         assert!(dit("cle_remplacee", json!(true)).contains("--renouveler"));
         let v = json!({ "fait": "« vieux »", "rendus": 2 });
         assert_eq!(bilan(&v), "✓ « vieux » est remonté, avec 2 service(s)\n");

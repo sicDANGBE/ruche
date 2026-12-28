@@ -69,6 +69,24 @@ impl Runtime {
         Ok(rt)
     }
 
+    /// Ce qu'une instance a consommé : microsecondes de processeur, et octets
+    /// de mémoire sans le cache que le noyau peut reprendre. `None` : elle ne
+    /// tourne pas.
+    pub fn consomme(&self, id: &str) -> Option<(u64, u64)> {
+        let dir = self.cgroup_root.join(id);
+        let lire = |f: &str| fs::read_to_string(dir.join(f)).ok();
+        let champ = |t: &str, nom: &str| -> Option<u64> {
+            let l = t
+                .lines()
+                .find_map(|l| l.strip_prefix(nom)?.strip_prefix(' '))?;
+            l.trim().parse().ok()
+        };
+        let cpu = champ(&lire("cpu.stat")?, "usage_usec")?;
+        let memoire: u64 = lire("memory.current")?.trim().parse().ok()?;
+        let cache = lire("memory.stat").and_then(|t| champ(&t, "inactive_file"));
+        Some((cpu, memoire.saturating_sub(cache.unwrap_or(0))))
+    }
+
     /// Crée le cgroup parent et y délègue cpu, memory et pids.
     pub fn prepare_cgroups(&self) -> Result<(), RuntimeError> {
         let root = &self.cgroup_root;
@@ -265,6 +283,17 @@ impl Runtime {
             // Après l'assistant : il a pu créer le cgroup juste avant de finir.
             && ne(self.cgroup(id).dir().to_path_buf())
             && ne(dir.join(PID_FILE))
+    }
+
+    /// Vrai si rien ne tourne sous cet identifiant : son cgroup n'existe pas.
+    pub fn absent(&self, id: &str) -> bool {
+        !self.cgroup(id).dir().exists()
+    }
+
+    /// Vrai si l'instance est préparée mais n'a jamais été lancée.
+    pub fn never_ran(&self, id: &str) -> bool {
+        let dir = self.instance_dir(id);
+        self.absent(id) && dir.exists() && !dir.join(SPEC_FILE).exists()
     }
 
     /// Arrêt propre : SIGTERM à l'init (relayé à la charge), puis

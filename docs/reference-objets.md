@@ -97,7 +97,7 @@ Copie des traces de débogage vers un stockage S3, pour ce namespace et ses proj
 
 ## `service`
 
-Une application : une image, une seule instance.
+Une application : une image, en une ou plusieurs copies.
 
 - Vit dans : un projet, ou une équipe pour servir à tous ses projets
 - Dans Kubernetes : Deployment, StatefulSet, Service
@@ -144,7 +144,8 @@ La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
 | `node` | nom | aucun | machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md). |
-| `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste. |
+| `copies` | entier | `1` | instances en marche ensemble, de 1 à 20. Les visites se partagent entre elles, et une mise à jour les remplace une par une. À laisser à 1 pour une application qui garde des sessions en mémoire ou lance ses propres tâches ; toujours 1 avec un volume. |
+| `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste, et un service d'une autre machine ou d'un autre projet n'en joint pas d'autre. |
 | `type` | choix | aucun | le service a-t-il des données à garder ? Sans ce champ, un service avec un volume à garder est `stateful`, les autres `stateless`. `"stateless"` : rien à garder ; refusé avec un volume qui n'est pas `ephemere`, ou avec `[sauvegarde]`. `"stateful"` : des données à garder |
 | `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. Sans lui, l'image décide. Le changer relance l'instance. |
 | `args` | commande | aucun | remplace le `CMD` de l'image. Sans lui, l'image décide. Le changer relance l'instance. |
@@ -185,12 +186,30 @@ Comment savoir si l'application répond. Tant que la sonde échoue, la `porte` n
 | `port` | port | obligatoire avec `http` et `tcp` | port interrogé |
 | `interval` | durée | `"10s"` | entre deux essais |
 | `timeout` | durée | `"2s"` | attente d'une réponse |
-| `failures` | entier | `3` | échecs de suite avant de remplacer l'instance, 100 au plus |
-| `start_period` | durée | `"60s"` | temps laissé au démarrage. Allongez-le pour une base qui s'initialise. |
+| `failures` | entier | `3` | échecs de suite avant de ne plus envoyer personne à l'instance, 100 au plus |
+| `relance_apres` | durée | `"5m"` | temps sans réponse, une fois les visiteurs écartés, avant de relancer l'instance. `"0s"` : tout de suite. |
+| `start_period` | durée | `"60s"` | temps laissé au démarrage. Allongez-le pour une base qui s'initialise. Sans effet avec `[demarrage]`. |
 
 Écrivez `http`, `tcp` ou `exec`, un seul des trois.
 
 Une commande `exec` a les droits, les limites et les fichiers de l'application, secrets compris, et les textes de `[env]`. Elle ne reçoit pas les secrets placés dans `[env]`. Au bout de `timeout`, elle est tuée et compte comme un échec. Si elle ne peut pas être lancée, `ruche logs` dit pourquoi.
+
+Une instance qui ne répond plus n'est pas relancée aussitôt : Ruche ne lui envoie plus personne, et les visiteurs reviennent dès qu'elle répond. Une base en panne deux minutes ne fait donc relancer aucun de ses clients.
+
+### `[demarrage]`
+
+Comment savoir si l'application est prête, au lancement. Essayée chaque seconde, elle laisse ensuite la place à `[probe]`. Sans cette section, `[probe]` sert aussi au démarrage.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `http` | texte | un seul parmi `http`, `tcp` et `exec` | page qui doit répondre un code 200 à 399. Ruche l'appelle en HTTP/1.0 avec `Host: <adresse>:<port>` : une application qui filtre les noms d'hôte doit l'accepter. |
+| `tcp` | `true` ou `false` | un seul parmi `http`, `tcp` et `exec` | la connexion au port doit s'ouvrir |
+| `exec` | commande | un seul parmi `http`, `tcp` et `exec` | commande lancée dans l'instance, qui doit sortir avec le code 0 |
+| `port` | port | obligatoire avec `http` et `tcp` | port interrogé |
+| `timeout` | durée | `"2s"` | attente d'une réponse |
+| `max` | durée | `"60s"` | temps laissé au démarrage. Au-delà, l'ancienne version reprend ; s'il n'y en a pas, l'instance est relancée. |
+
+Utile quand démarrer prend plus de temps que répondre, ou se vérifie autrement : fin d'une migration, cache rempli.
 
 ### `[env]`
 
@@ -261,6 +280,59 @@ Seul un administrateur de la plateforme ajoute, change ou retire cette section. 
 Sans `export`, il faut au moins un volume gardé. Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.
 
 `export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`.
+
+### `[containers.<nom>]`
+
+Conteneurs ajoutés à côté du principal, 5 au plus. Ils tournent sur la même machine, et chacun joint les autres par `localhost`. Ils servent à ce qui ne vit pas séparément : un cache local, un envoi de journaux. Une application et sa base restent deux services.
+
+Les conteneurs ajoutés démarrent avant le principal et s'arrêtent après lui. L'un d'eux tombe : il est relancé seul. Le changer remplace l'instance entière.
+
+Chacun garde son image, ses limites, sa racine en lecture seule et ses secrets. Il ne voit un volume du service que s'il le demande. Leur mémoire s'ajoute à celle du service.
+
+Les `porte`, les sondes et `ruche debug` ne s'adressent qu'au conteneur principal. `ruche logs` les montre tous.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `image` | image | obligatoire | image et son empreinte, soumise aux mêmes contrôles que celle du service |
+| `exceptions` | liste de textes | aucun | manques acceptés de cette image, comme dans `[image]` |
+| `cpu` | CPU | obligatoire | temps de processeur au plus |
+| `memory` | taille | obligatoire | mémoire au plus. S'il la dépasse, lui seul est arrêté, puis relancé. |
+| `probe_tcp` | port | aucun | port qui répond quand il est prêt : le principal l'attend pour démarrer. Sans lui, le principal part dès que ce conteneur tourne. |
+| `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image |
+| `args` | commande | aucun | remplace le `CMD` de l'image |
+| `tmpfs` | liste de textes | aucun | dossiers en mémoire où il peut écrire, 64 Mio au plus chacun |
+
+### `[containers.<nom>.env]`
+
+Ses variables d'environnement. Celles du principal ne lui sont pas données.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<NOM>` | texte ou secret | aucun | valeur de la variable `NOM`. `NOM = { secret = "db-password" }` y place un secret, avec un avertissement, car l'environnement d'un processus se lit plus facilement qu'un fichier. |
+
+### `[containers.<nom>.secrets]`
+
+Ses secrets, en fichiers.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | fichier où l'application lit ce `secret` du même namespace, directement dans `/run/secrets/` |
+
+### `[containers.<nom>.volumes]`
+
+Volumes du service qu'il voit aussi.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | chemin où il voit ce volume, déclaré par `[volumes.<nom>]` |
+
+### `[containers.<nom>.configs]`
+
+Ses fichiers de réglages, pris dans des objets `config`.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | dossier où poser les fichiers de cette `config`, hors des volumes, des `tmpfs` et de `/tmp`, `/run`, `/dev`, `/proc`, `/sys` |
 
 ### `[load]`
 
@@ -431,6 +503,7 @@ Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d
 | `uid` | entier | obligatoire sans `cles` | numéro du compte Linux (`id -u alice`), unique sur sa machine, différent de 0 |
 | `node` | nom | aucun | machine du cluster où est ce compte. Sans lui : celle qui a créé le cluster. |
 | `cles` | liste de textes | obligatoire sans `uid` | clés publiques données par `ruche cle` sur ses postes, 8 au plus, pour administrer à distance ; une clé n'appartient qu'à une personne |
+| `robot` | `true` ou `false` | `false` | programme qui déploie seul (GitOps) : aucun code du téléphone, mais une clé sans `uid`, et le seul droit `membre` |
 
 ## `droit`
 

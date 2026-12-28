@@ -16,7 +16,7 @@ use ruche_image::{ImageConfig, Keep, LABEL_TMPFS, Swept, declared};
 use ruche_net::ProjectNet;
 use ruche_net::link;
 use ruche_proxy::egress::EGRESS_PORT;
-use ruche_reconcile::{Driver, ProbeFuture, RuntimeState, instance_prefix, service_prefix};
+use ruche_reconcile::{Added, Driver, ProbeFuture, RuntimeState, instance_prefix, service_prefix};
 use ruche_runtime::spec::{
     BindMount, Confidentiel, ContainerConfig, ContainerSpec, Join, UidRange, VolumeMount,
     build_spec,
@@ -24,6 +24,9 @@ use ruche_runtime::spec::{
 use ruche_runtime::{InstanceStatus, Runtime, quota, rootfs, volume};
 use ruche_state::{Local, StateNode};
 use serde::{Deserialize, Serialize};
+
+#[path = "pod.rs"]
+mod pod;
 
 use crate::alloc::Alloc;
 use crate::images::{NodeImages, allowed_registries};
@@ -46,6 +49,8 @@ pub struct Paths {
     pub images: PathBuf,
     /// Dossiers d'instance.
     pub instances: PathBuf,
+    /// Dossiers des conteneurs ajoutés aux instances.
+    pub added: PathBuf,
     /// Namespaces réseau (montages liés).
     pub netns: PathBuf,
     /// Volumes chiffrés.
@@ -60,6 +65,7 @@ impl Paths {
         Self {
             images: data.join("images"),
             instances: data.join("instances"),
+            added: data.join("annexes"),
             netns: data.join("netns"),
             volumes: data.join("volumes"),
             journaux: data.join("journaux"),
@@ -113,6 +119,8 @@ struct Build<'a> {
     layers: ruche_image::RootfsLayers,
     range: UidRange,
     volumes: Vec<VolumeMount>,
+    /// Il décide du propriétaire des volumes neufs.
+    owns: bool,
     netns: &'a Path,
     addr: Ipv4Addr,
     gateway: Ipv4Addr,
@@ -123,6 +131,10 @@ struct Build<'a> {
 #[derive(Debug)]
 struct Inner {
     rt: Runtime,
+    /// Conteneurs ajoutés : à part, pour n'être pris pour aucune instance.
+    annexes: Runtime,
+    /// Instances à plusieurs conteneurs.
+    pods: Mutex<BTreeMap<String, pod::Pod>>,
     helper: PathBuf,
     images: NodeImages,
     archive: Archive,
@@ -155,6 +167,12 @@ fn err(code: &str, e: impl std::fmt::Display) -> String {
 fn runtime_err(e: ruche_runtime::RuntimeError) -> String {
     err(e.code(), e)
 }
+
+/// Préfixe des espaces réseau où Ruche écoute pour un projet. `!` n'est permis
+/// dans aucun nom de service, donc dans aucune instance.
+const PASSAGES: &str = "!passages-";
+/// Première adresse de cet espace réseau, qui ne mène à aucun service.
+const PORTEUR: &str = "";
 
 fn net_err(e: ruche_net::NetError) -> String {
     err(e.code(), e)
@@ -239,6 +257,17 @@ pub(crate) fn proxy_env<'a>(
         .collect()
 }
 
+/// Journalise les dernières lignes d'un conteneur terminé.
+fn last_words(log: &Path) {
+    let out = ruche_runtime::journal::tail(log, LAST_WORDS);
+    let text = String::from_utf8_lossy(&out);
+    let tail: Vec<&str> = text.lines().rev().take(5).collect();
+    for l in tail.iter().rev() {
+        let l: String = l.chars().take(200).collect();
+        ruche_journal::warn!("  | {l}");
+    }
+}
+
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| err("R0901", format!("{} : {e}", path.display())))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
@@ -257,6 +286,7 @@ impl RuntimeDriver {
         keyring: Arc<Keyring>,
     ) -> Result<Self, String> {
         let helper = std::env::current_exe().map_err(|e| err("R0901", e))?;
+        let annexes = Runtime::new(&paths.added, &cgroup, &helper).map_err(runtime_err)?;
         let rt = Runtime::new(&paths.instances, cgroup, &helper).map_err(runtime_err)?;
         rt.prepare_cgroups().map_err(runtime_err)?;
         let alloc = Alloc::load(&local)
@@ -283,6 +313,8 @@ impl RuntimeDriver {
         archive.trim();
         Ok(Self(Arc::new(Inner {
             rt,
+            annexes,
+            pods: Mutex::new(BTreeMap::new()),
             helper,
             images,
             archive,
@@ -329,15 +361,37 @@ impl RuntimeDriver {
             .collect()
     }
 
+    /// Vrai tant qu'un conteneur de ce service tourne ou va partir. Un conteneur
+    /// ajouté s'arrête après le principal, et écrit peut-être encore dans un
+    /// volume.
+    pub fn occupe(&self, ns: &NamespacePath, service: &Name) -> bool {
+        let prefix = service_prefix(ns, service);
+        let ids: Vec<String> = {
+            let nets = self.0.nets.lock().unwrap_or_else(|e| e.into_inner());
+            let siens = nets.keys();
+            let siens = siens.filter(|id| instance_prefix(id) == Some(prefix.as_str()));
+            siens.cloned().collect()
+        };
+        let tourne = |rt: &Runtime, id: &str| matches!(rt.status(id), InstanceStatus::Running(_));
+        ids.iter().any(|id| {
+            let ajoutes = self.added(id).into_iter();
+            let mut ajoutes = ajoutes.map(|n| pod::added_id(id, &n));
+            self.busy(id) || tourne(&self.0.rt, id) || ajoutes.any(|a| tourne(&self.0.annexes, &a))
+        })
+    }
+
     /// Journaux des instances présentes d'un service, en marche ou non.
     pub fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile> {
         let prefix = service_prefix(ns, service);
         let nets = self.0.nets.lock().unwrap_or_else(|e| e.into_inner());
         nets.keys()
             .filter(|id| instance_prefix(id) == Some(prefix.as_str()))
-            .map(|id| LogFile {
-                instance: id.clone(),
-                path: self.0.rt.log_path(id),
+            .flat_map(|id| {
+                let main = LogFile {
+                    instance: id.clone(),
+                    path: self.0.rt.log_path(id),
+                };
+                std::iter::once(main).chain(self.added_logs(id))
             })
             .filter(|l| l.path.exists())
             .collect()
@@ -351,7 +405,9 @@ impl RuntimeDriver {
 
     /// Borne le journal de chaque instance. Renvoie les échecs.
     pub fn trim_logs(&self) -> Vec<String> {
-        self.0.rt.trim_logs()
+        let mut failed = self.0.rt.trim_logs();
+        failed.extend(self.0.annexes.trim_logs());
+        failed
     }
 
     /// Efface les journaux gardés des services qui ne sont plus déclarés.
@@ -367,11 +423,16 @@ impl RuntimeDriver {
             let state = self.0.state.read();
             let all = state.list(Kind::Service, None).into_iter();
             all.filter_map(|v| match &v.value {
-                Object::Service(s) => Some((
-                    service_prefix(&s.namespace, &s.name),
-                    s.image.digest.clone(),
-                )),
+                Object::Service(s) => Some(s),
                 _ => None,
+            })
+            .flat_map(|s| {
+                let service = service_prefix(&s.namespace, &s.name);
+                let added = s.containers.iter();
+                let added = added
+                    .map(|(n, c)| (format!("{service}/{n}"), c.image.digest.clone()))
+                    .collect::<Vec<_>>();
+                std::iter::once((service, s.image.digest.clone())).chain(added)
             })
             .collect()
         };
@@ -656,6 +717,118 @@ impl RuntimeDriver {
         }
     }
 
+    /// Espace réseau branché sur le pont du projet, où Ruche écoute pour lui.
+    /// Son dossier sert à [`Self::ouvrir_passage`].
+    pub async fn brancher_passages(
+        &self,
+        ns: &NamespacePath,
+        net: &ProjectNet,
+    ) -> Result<PathBuf, String> {
+        let addr = self.adresse_passage(ns, PORTEUR).await?;
+        let id = format!("{PASSAGES}{}", net.bridge);
+        let path = link::netns_path(&self.0.paths.netns, &id);
+        let (p, net) = (path.clone(), net.clone());
+        tokio::task::spawn_blocking(move || {
+            // Reste d'un essai manqué : un montage empêcherait de le refaire.
+            link::delete_netns(&p)?;
+            link::create_netns(&p)?;
+            link::ensure_bridge(&net)?;
+            link::attach(&id, &p, &net, addr)
+        })
+        .await
+        .map_err(|e| err("R0901", e))?
+        .map_err(net_err)?;
+        Ok(path)
+    }
+
+    async fn adresse_passage(&self, ns: &NamespacePath, id: &str) -> Result<Ipv4Addr, String> {
+        let mut alloc = self.0.alloc.lock().await;
+        let avant = alloc.clone();
+        let addr = alloc.ipam.passage(ns, id).map_err(net_err)?;
+        if *alloc != avant {
+            self.save_alloc(&alloc)?;
+        }
+        Ok(addr)
+    }
+
+    /// Donne au service `id` son adresse de passage dans le projet `ns`.
+    pub async fn ouvrir_passage(
+        &self,
+        ns: &NamespacePath,
+        netns: &Path,
+        id: &str,
+    ) -> Result<Ipv4Addr, String> {
+        let addr = self.adresse_passage(ns, id).await?;
+        let netns = netns.to_owned();
+        tokio::task::spawn_blocking(move || link::add_extra(&netns, addr))
+            .await
+            .map_err(|e| err("R0901", e))?
+            .map_err(net_err)?;
+        Ok(addr)
+    }
+
+    /// Rend l'adresse d'un passage fermé.
+    pub async fn fermer_passage(&self, ns: &NamespacePath, netns: &Path, id: &str) {
+        let addr = self.0.alloc.lock().await.ipam.passages(ns).remove(id);
+        if let Some(addr) = addr {
+            let netns = netns.to_owned();
+            let retrait = tokio::task::spawn_blocking(move || link::del_extra(&netns, addr));
+            if let Ok(Err(e)) = retrait.await {
+                ruche_journal::warn!("passage vers {id} : {}", net_err(e));
+            }
+        }
+        self.garder_passages(|n, i| n != ns || i != id).await;
+    }
+
+    /// Rend les adresses de passage que `garder` ne retient pas.
+    pub async fn garder_passages(&self, garder: impl Fn(&NamespacePath, &str) -> bool) {
+        let mut alloc = self.0.alloc.lock().await;
+        let avant = alloc.clone();
+        for ns in alloc.ipam.projets() {
+            for id in alloc.ipam.passages(&ns).into_keys() {
+                if id != PORTEUR && !garder(&ns, &id) {
+                    alloc.ipam.release_passage(&ns, &id);
+                }
+            }
+        }
+        if *alloc != avant
+            && let Err(e) = self.save_alloc(&alloc)
+        {
+            ruche_journal::error!("{e}");
+        }
+    }
+
+    /// Retire les espaces réseau des passages : un seul, ou tous ceux d'un
+    /// démon précédent.
+    pub async fn debrancher_passages(&self, pont: Option<&str>) {
+        let dossier = self.0.paths.netns.clone();
+        let un = pont.map(|p| format!("{PASSAGES}{p}"));
+        let retrait = tokio::task::spawn_blocking(move || {
+            let ids = match un {
+                Some(id) => vec![id],
+                None => std::fs::read_dir(&dossier)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n.starts_with(PASSAGES))
+                    .collect(),
+            };
+            for id in ids {
+                let netns = link::netns_path(&dossier, &id);
+                for r in [
+                    link::delete_link(&link::host_veth(&id)),
+                    link::delete_netns(&netns),
+                ] {
+                    if let Err(e) = r {
+                        ruche_journal::warn!("{id} : {}", net_err(e));
+                    }
+                }
+            }
+        });
+        let _ = retrait.await;
+    }
+
     /// Ponts de tous les projets connus de ce nœud.
     pub async fn bridges(&self) -> Vec<String> {
         self.0.alloc.lock().await.ipam.bridges()
@@ -785,6 +958,56 @@ impl RuntimeDriver {
         .map_err(|e| err("R0901", e))?
     }
 
+    /// Consommation d'une instance depuis son lancement, conteneurs ajoutés
+    /// compris.
+    pub fn mesure(&self, id: &str) -> Option<ruche_api::MesureInstance> {
+        let (mut cpu_us, mut memoire) = self.0.rt.consomme(id)?;
+        for nom in self.added(id) {
+            let un = self.0.annexes.consomme(&pod::added_id(id, &nom));
+            let (c, m) = un.unwrap_or_default();
+            cpu_us += c;
+            memoire += m;
+        }
+        // Vu de l'hôte : ce qu'il reçoit de la paire est ce que l'instance envoie.
+        let octets = |sens: &str| {
+            let v = ruche_net::link::host_veth(id);
+            let t = std::fs::read_to_string(format!("/sys/class/net/{v}/statistics/{sens}_bytes"));
+            t.ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+        };
+        Some(ruche_api::MesureInstance {
+            cpu_us,
+            memoire,
+            recu: octets("tx"),
+            envoye: octets("rx"),
+        })
+    }
+
+    /// Place prise par les volumes d'un service, et leur taille promise.
+    pub fn place(&self, spec: &ServiceSpec) -> Option<[u64; 2]> {
+        if !self.0.quotas {
+            return None;
+        }
+        let owner = format!("{}/{}", spec.namespace, spec.name);
+        let mut total = None;
+        for (name, v) in &spec.volumes {
+            let dir = volume::volume_dir(&self.0.paths.volumes, &owner, name.as_str());
+            let (Some(size), Ok(Some(u))) = (v.size, quota::usage(&dir)) else {
+                continue;
+            };
+            let t = total.get_or_insert([0, 0]);
+            t[0] += u.used;
+            t[1] += size.0;
+        }
+        total
+    }
+
+    /// Occupation du disque de Ruche.
+    pub fn disque(&self) -> Option<[u64; 2]> {
+        let v = rustix::fs::statvfs(&self.0.paths.volumes).ok()?;
+        let total = v.f_blocks * v.f_frsize;
+        Some([total.saturating_sub(v.f_bavail * v.f_frsize), total])
+    }
+
     /// Ce qu'il faut savoir de la place des volumes d'un service.
     pub fn volume_warnings(&self, spec: &ServiceSpec) -> Vec<String> {
         let owner = format!("{}/{}", spec.namespace, spec.name);
@@ -810,36 +1033,48 @@ impl RuntimeDriver {
             .collect()
     }
 
-    async fn create_inner(
-        &self,
-        id: &str,
-        spec: &ServiceSpec,
-        env: &[(String, String)],
-        files: &[(String, String)],
-        epoch: Option<u64>,
-    ) -> Result<(), String> {
-        let ns = &spec.namespace;
-        let allowed = allowed_registries(&self.0.state, ns);
-        let layers = ruche_image::ensure(
+    /// Couches de l'image d'un service, tirée au besoin.
+    async fn layers(&self, spec: &ServiceSpec) -> Result<ruche_image::RootfsLayers, String> {
+        let allowed = allowed_registries(&self.0.state, &spec.namespace);
+        ruche_image::ensure(
             &spec.image,
             &allowed,
             &self.0.images.store,
             &self.0.images.puller,
         )
         .await
-        .map_err(|e| err(e.code(), e))?;
+        .map_err(|e| err(e.code(), e))
+    }
 
-        let (net, addr, range) = {
-            let mut alloc = self.0.alloc.lock().await;
-            let before = alloc.clone();
-            let net = alloc.ipam.project(ns).map_err(net_err)?;
-            let addr = alloc.ipam.instance(ns, id).map_err(net_err)?;
-            let range = alloc.uid_range(ns);
-            if *alloc != before {
-                self.save_alloc(&alloc)?;
-            }
-            (net, addr, range)
-        };
+    /// Réseau du projet, adresse de l'instance et plage d'uid.
+    async fn adresser(
+        &self,
+        ns: &NamespacePath,
+        id: &str,
+    ) -> Result<(ProjectNet, Ipv4Addr, UidRange), String> {
+        let mut alloc = self.0.alloc.lock().await;
+        let before = alloc.clone();
+        let net = alloc.ipam.project(ns).map_err(net_err)?;
+        let addr = alloc.ipam.instance(ns, id).map_err(net_err)?;
+        let range = alloc.uid_range(ns);
+        if *alloc != before {
+            self.save_alloc(&alloc)?;
+        }
+        Ok((net, addr, range))
+    }
+
+    async fn create_inner(
+        &self,
+        id: &str,
+        spec: &ServiceSpec,
+        env: &[(String, String)],
+        files: &[(String, String)],
+        added: &[Added],
+        epoch: Option<u64>,
+    ) -> Result<(), String> {
+        let ns = &spec.namespace;
+        let layers = self.layers(spec).await?;
+        let (net, addr, range) = self.adresser(ns, id).await?;
         let owner = format!("{}/{}", spec.namespace, spec.name);
         let root = self.0.paths.volumes.clone();
         let volumes = self.volumes(spec, root, owner, range, epoch).await?;
@@ -878,6 +1113,7 @@ impl RuntimeDriver {
                 layers,
                 range,
                 volumes,
+                owns: true,
                 netns: &netns,
                 addr,
                 gateway,
@@ -885,11 +1121,10 @@ impl RuntimeDriver {
                 files,
             })
             .await?;
-        self.0
-            .stopped
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        self.stopped().remove(id);
+        if !added.is_empty() {
+            return self.launch_pod(id, &dir, added, (cs, secret)).await;
+        }
         self.0.rt.create(&cs, secret).await.map_err(runtime_err)?;
         Ok(())
     }
@@ -909,15 +1144,7 @@ impl RuntimeDriver {
         env: &[(String, String)],
         files: &[(String, String)],
     ) -> Result<(ContainerSpec, Confidentiel), String> {
-        let allowed = allowed_registries(&self.0.state, &spec.namespace);
-        let layers = ruche_image::ensure(
-            &spec.image,
-            &allowed,
-            &self.0.images.store,
-            &self.0.images.puller,
-        )
-        .await
-        .map_err(|e| err(e.code(), e))?;
+        let layers = self.layers(spec).await?;
         let root = self.0.paths.volumes.join(COPIES);
         let volumes = self
             .volumes(spec, root, session.to_owned(), range, None)
@@ -930,6 +1157,7 @@ impl RuntimeDriver {
             layers,
             range,
             volumes,
+            owns: true,
             netns: net.0,
             addr: net.1.addr,
             gateway: net.1.gateway,
@@ -965,6 +1193,7 @@ impl RuntimeDriver {
             layers,
             range,
             volumes,
+            owns: true,
             netns,
             addr: Ipv4Addr::LOCALHOST,
             gateway: Ipv4Addr::LOCALHOST,
@@ -989,6 +1218,7 @@ impl RuntimeDriver {
             layers,
             range,
             volumes,
+            owns,
             netns,
             addr,
             gateway,
@@ -1059,7 +1289,7 @@ impl RuntimeDriver {
         // à ce chemin (postgres : 1777, l'entrée passe ensuite en uid 70),
         // sinon l'utilisateur de l'image (n8n : uid 1000). Un volume déjà
         // rempli garde ses propriétaires.
-        for v in &cfg.volumes {
+        for v in cfg.volumes.iter().filter(|_| owns) {
             let empty = std::fs::read_dir(&v.host).is_ok_and(|mut d| d.next().is_none());
             if empty {
                 let (u, g, mode) = rootfs::image_dir_owner(&layers.lower_dirs, &v.target)
@@ -1095,7 +1325,12 @@ impl RuntimeDriver {
             .collect()
     }
 
+    fn stopped(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.0.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn cleanup(&self, id: &str) -> Result<(), String> {
+        self.clean_added(id)?;
         let dir = self.0.paths.instances.join(id);
         rootfs::unmount_rootfs(&dir).map_err(runtime_err)?;
         link::delete_link(&link::host_veth(id)).map_err(net_err)?;
@@ -1124,10 +1359,11 @@ impl Driver for RuntimeDriver {
         spec: &ServiceSpec,
         env: &[(String, String)],
         files: &[(String, String)],
+        added: &[Added],
         epoch: Option<u64>,
     ) -> Result<(), String> {
         let start = std::time::Instant::now();
-        let r = self.create_inner(id, spec, env, files, epoch).await;
+        let r = self.create_inner(id, spec, env, files, added, epoch).await;
         if r.is_ok() {
             let ms = start.elapsed().as_millis();
             ruche_journal::detail!("instance {id} créée en {ms} ms");
@@ -1138,6 +1374,7 @@ impl Driver for RuntimeDriver {
         } else {
             // Rien ne doit rester à moitié monté ; le réconciliateur réessaiera.
             let _ = self.0.rt.stop(id, Duration::from_secs(1)).await;
+            self.stop_added(id, Duration::from_secs(1)).await;
             let _ = self.cleanup(id);
             self.forget(id, &spec.namespace).await;
         }
@@ -1145,20 +1382,18 @@ impl Driver for RuntimeDriver {
     }
 
     async fn status(&self, id: &str) -> RuntimeState {
+        if self.busy(id) {
+            return RuntimeState::Running;
+        }
         match self.0.rt.status(id) {
             InstanceStatus::Running(_) => RuntimeState::Running,
             InstanceStatus::Exited(code) => {
                 self.report_exit(id, code);
                 RuntimeState::Exited
             }
-            InstanceStatus::Unknown
-                if self
-                    .0
-                    .stopped
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains(id) =>
-            {
+            InstanceStatus::Unknown if self.stopped().contains(id) => RuntimeState::Exited,
+            // Ruche s'est arrêté pendant que le principal attendait les autres.
+            InstanceStatus::Unknown if self.0.rt.never_ran(id) && !self.added(id).is_empty() => {
                 RuntimeState::Exited
             }
             // Le réconciliateur ne demande jamais l'état pendant une création.
@@ -1175,18 +1410,21 @@ impl Driver for RuntimeDriver {
         let this = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
-            match this.0.rt.stop(&id, grace).await {
+            match this.stop_all(&id, grace).await {
                 Ok(()) => {
-                    this.0
-                        .stopped
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(id);
+                    this.stopped().insert(id);
                 }
-                Err(e) => ruche_journal::error!("arrêt de {id} : {}", runtime_err(e)),
+                Err(e) => ruche_journal::error!("arrêt de {id} : {e}"),
             }
         });
         Ok(())
+    }
+
+    async fn tend(&self, id: &str, added: &[Added]) -> Result<(), String> {
+        match self.busy(id) {
+            true => Ok(()),
+            false => self.watch(id, added).await,
+        }
     }
 
     async fn resize(&self, id: &str, cpu: Cpu, memory: Memory) -> Result<(), String> {
@@ -1212,6 +1450,7 @@ impl Driver for RuntimeDriver {
         {
             ruche_journal::warn!("journal de {id} non gardé : {e}");
         }
+        self.stop_added(id, pod::LEFTOVER).await;
         self.cleanup(id)?;
         ruche_journal::detail!("instance {id} retirée");
         if let Some(ns) = ns {
@@ -1234,7 +1473,11 @@ impl Driver for RuntimeDriver {
     fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture {
         let (this, id, probe) = (self.clone(), id.to_owned(), probe.clone());
         let ip = self.addr(&id);
+        let waits = self.waits(&id);
         Box::pin(async move {
+            if let Some(name) = waits {
+                return Err(format!("conteneur `{name}` pas encore prêt"));
+            }
             let at = |port: u16| match ip {
                 Some(ip) => Ok(SocketAddr::from((ip, port))),
                 None => Err("instance sans adresse réseau".to_string()),
@@ -1306,15 +1549,9 @@ impl RuntimeDriver {
         {
             return;
         }
-        let out = ruche_runtime::journal::tail(&self.0.rt.log_path(id), LAST_WORDS);
-        let text = String::from_utf8_lossy(&out);
-        let tail: Vec<&str> = text.lines().rev().take(5).collect();
         let code = code.map_or("inconnu (tué)".to_string(), |c| c.to_string());
         ruche_journal::warn!("instance {id} terminée, code {code}");
-        for l in tail.iter().rev() {
-            let l: String = l.chars().take(200).collect();
-            ruche_journal::warn!("  | {l}");
-        }
+        last_words(&self.0.rt.log_path(id));
     }
 
     async fn forget(&self, id: &str, ns: &NamespacePath) {

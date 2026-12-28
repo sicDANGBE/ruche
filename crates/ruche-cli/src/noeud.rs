@@ -216,12 +216,20 @@ pub(crate) async fn join(api: &ApiClient, carte: &str, adresses: &[String]) -> E
                 println!("✓ en attente de la machine d'empreinte {empreinte}, seule acceptée");
                 println!("\nSur elle, si ce n'est pas déjà fait :\n");
                 println!("  sudo ruche node add <nom> {}", texte(&v["carte"]));
+                println!(
+                    "\n(avec `--temoin` pour un serveur loué ; depuis votre poste : `ruche --sur <elle> node add …`)"
+                );
                 println!("\nLe lien se fait ensuite seul, en une minute au plus : `ruche node`");
             }
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
     }
+}
+
+/// Relie cette machine-ci ; vrai si la demande est prise.
+pub async fn rejoindre(api: &ApiClient, carte: &str) -> bool {
+    join(api, carte, &[]).await == ExitCode::SUCCESS
 }
 
 /// Ses services et ceux du cluster ne vont pas ensemble : tous les refus à la
@@ -428,6 +436,21 @@ pub(crate) async fn role(api: &ApiClient, nom: &str, temoin: bool) -> ExitCode {
     }
 }
 
+/// `ruche update --suspendre` et `--reprendre`.
+pub async fn regler_maj(api: &ApiClient, suspendre: bool) -> Result<(), String> {
+    let body = json!({ "suspendre": suspendre });
+    if call(api, "PUT", "/v1/noeuds/maj", body).await.is_err() {
+        return Err("rien n'a changé".into());
+    }
+    if suspendre {
+        println!("✓ les autres machines gardent leur version, jusqu'à `ruche update --reprendre`");
+        println!("  Celle qui est déjà en train de changer va au bout.");
+    } else {
+        println!("✓ le maître fait à nouveau suivre les autres machines");
+    }
+    Ok(())
+}
+
 /// « en sauvegarde depuis 12 min : ne joint ni pc ni ionos ».
 pub(crate) fn sauvegarde(v: &Value) -> Option<String> {
     let depuis = duree(v["depuis"].as_u64()?);
@@ -580,6 +603,11 @@ fn tableau(noeuds: &Value) -> String {
                 Some("vote" | "copie") => format!("{nom} : {raison}\n"),
                 _ => format!("{nom} n'a pas de copie de l'état : {raison}\n"),
             };
+        }
+    }
+    for n in noeuds {
+        if let Some(maj) = n["maj"].as_str() {
+            t += &format!("{} : {}\n", texte(&n["nom"]), printable(maj));
         }
     }
     t += &crate::plan::avancement(&json!(noeuds)).unwrap_or_default();

@@ -318,6 +318,12 @@ struct Choisie {
     complete: Option<Instantane>,
 }
 
+/// Temps que le service se donne pour démarrer.
+pub(super) fn demarrage(s: &ServiceSpec) -> Duration {
+    let d = s.start.as_ref();
+    d.map_or(s.probe_timing.start_period, |d| d.max)
+}
+
 /// Volumes neufs prêts, et ce qu'il faut en dire.
 pub(super) struct Prete {
     choisie: Choisie,
@@ -1972,7 +1978,7 @@ impl Coffre {
         if arrete || !self.hote.lance() {
             return Ok(false);
         }
-        let max = self.delais.reprise + s.probe_timing.start_period;
+        let max = self.delais.reprise + demarrage(s);
         let debut = Instant::now();
         let mut vues = std::collections::BTreeSet::new();
         let mut suite = 0;

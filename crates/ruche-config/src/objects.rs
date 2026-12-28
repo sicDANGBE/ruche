@@ -268,8 +268,23 @@ pub struct ProbeTiming {
     pub timeout: Duration,
     /// Échecs consécutifs avant « malade » (3).
     pub failures: u32,
-    /// Grâce au démarrage (60 s).
+    /// Grâce au démarrage (60 s), sans sonde de démarrage.
     pub start_period: Duration,
+    /// Temps sans réponse, trafic coupé, avant de relancer l'instance.
+    #[serde(
+        default = "restart_after",
+        skip_serializing_if = "is_default_restart_after"
+    )]
+    pub restart_after: Duration,
+}
+
+fn restart_after() -> Duration {
+    Duration::from_secs(300)
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // imposé par serde
+fn is_default_restart_after(d: &Duration) -> bool {
+    *d == restart_after()
 }
 
 impl Default for ProbeTiming {
@@ -279,8 +294,21 @@ impl Default for ProbeTiming {
             timeout: Duration::from_secs(2),
             failures: 3,
             start_period: Duration::from_secs(60),
+            restart_after: restart_after(),
         }
     }
+}
+
+/// Sonde de démarrage : quand envoyer les premiers visiteurs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartProbe {
+    /// Ce qui est vérifié, chaque seconde.
+    pub probe: Probe,
+    /// Attente d'une réponse (2 s).
+    pub timeout: Duration,
+    /// Temps au plus avant de renoncer à cette version (60 s).
+    pub max: Duration,
 }
 
 /// Valeur d'une variable d'environnement.
@@ -351,6 +379,15 @@ impl SauvegardeSpec {
     }
 }
 
+fn one() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // imposé par serde
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
 /// Service : l'unique objet de charge de Ruche.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -417,8 +454,49 @@ pub struct ServiceSpec {
     /// doublon, le dernier l'emporte, et `env` sur tous.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_from: Vec<Name>,
+    /// Sonde de démarrage ; `None` : la même que `probe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<StartProbe>,
+    /// Instances à garder en marche ensemble ; 1 avec un volume.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub copies: u32,
+    /// Conteneurs ajoutés à côté du principal, par nom.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub containers: BTreeMap<Name, SideSpec>,
     /// Fichiers des `configs`, chemin complet → contenu. Remplis par
     /// [`ServiceSpec::with_configs`], jamais écrits dans l'état.
+    #[serde(skip)]
+    pub config_files: BTreeMap<String, String>,
+}
+
+/// Conteneur ajouté à un service : même adresse, même machine, le reste à lui.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SideSpec {
+    /// Image.
+    pub image: ImageRef,
+    /// Ressources.
+    pub resources: Resources,
+    /// Comme [`ServiceSpec::image_exceptions`].
+    pub image_exceptions: Vec<String>,
+    /// Port qui répond quand il est prêt ; `None` : prêt dès qu'il tourne.
+    pub probe_tcp: Option<u16>,
+    /// Remplace l'`ENTRYPOINT` de l'image ; son `CMD` est alors ignoré.
+    pub command: Option<Vec<String>>,
+    /// Remplace le `CMD` de l'image.
+    pub args: Option<Vec<String>>,
+    /// Dossiers inscriptibles éphémères.
+    pub tmpfs: Vec<String>,
+    /// Environnement.
+    pub env: BTreeMap<String, EnvValue>,
+    /// Secrets montés en fichiers : secret du namespace → chemin sous
+    /// `/run/secrets/`.
+    pub secret_files: BTreeMap<Name, String>,
+    /// Volumes du service qu'il voit, et où.
+    pub volumes: BTreeMap<Name, String>,
+    /// Objets `config` dont les fichiers sont posés dans un dossier.
+    pub configs: BTreeMap<Name, String>,
+    /// Comme [`ServiceSpec::config_files`].
     #[serde(skip)]
     pub config_files: BTreeMap<String, String>,
 }
@@ -459,18 +537,78 @@ impl fmt::Display for ConfigError {
 }
 
 impl ServiceSpec {
-    /// Secrets utilisés, par l'environnement ou par un fichier.
+    /// Secrets utilisés par le service et ses conteneurs ajoutés, par
+    /// l'environnement ou par un fichier.
     pub fn secrets(&self) -> impl Iterator<Item = &Name> {
-        let env = self.env.values().filter_map(|v| match v {
+        let added = self.containers.values().flat_map(|c| c.env.values());
+        let env = self.env.values().chain(added).filter_map(|v| match v {
             EnvValue::Secret(n) => Some(n),
             EnvValue::Plain(_) => None,
         });
+        let added = self.containers.values();
         env.chain(self.secret_files.keys())
+            .chain(added.flat_map(|c| c.secret_files.keys()))
     }
 
-    /// Objets `config` dont il se sert.
+    /// Objets `config` dont lui et ses conteneurs ajoutés se servent.
     pub fn config_names(&self) -> impl Iterator<Item = &Name> {
-        self.configs.keys().chain(&self.env_from)
+        let added = self.containers.values().flat_map(|c| c.configs.keys());
+        self.configs.keys().chain(&self.env_from).chain(added)
+    }
+
+    /// Ses images : la sienne, puis celles de ses conteneurs ajoutés.
+    pub fn images(&self) -> impl Iterator<Item = &ImageRef> {
+        std::iter::once(&self.image).chain(self.containers.values().map(|c| &c.image))
+    }
+
+    /// Mémoire d'une instance, tous conteneurs compris.
+    pub fn pod_memory(&self) -> Memory {
+        let added = self.containers.values().map(|c| c.resources.memory.0);
+        Memory(added.fold(self.resources.memory.0, u64::saturating_add))
+    }
+
+    /// Un conteneur ajouté, sous la forme d'un service : réglages, secrets,
+    /// montage et durcissement suivent ainsi le même chemin.
+    pub fn container(&self, name: &Name) -> Option<ServiceSpec> {
+        let c = self.containers.get(name)?;
+        let volumes = c.volumes.iter().filter_map(|(n, path)| {
+            let volume = VolumeSpec {
+                path: path.clone(),
+                ..self.volumes.get(n)?.clone()
+            };
+            Some((n.clone(), volume))
+        });
+        Some(ServiceSpec {
+            name: self.name.clone(),
+            namespace: self.namespace.clone(),
+            image: c.image.clone(),
+            resources: c.resources,
+            probe: Probe::Tcp {
+                port: c.probe_tcp.unwrap_or_default(),
+            },
+            probe_timing: ProbeTiming::default(),
+            env: c.env.clone(),
+            volumes: volumes.collect(),
+            tmpfs: c.tmpfs.clone(),
+            tmpfs_sizes: BTreeMap::new(),
+            ports: c.probe_tcp.into_iter().collect(),
+            export: false,
+            secret_files: c.secret_files.clone(),
+            trace: false,
+            image_exceptions: c.image_exceptions.clone(),
+            command: c.command.clone(),
+            args: c.args.clone(),
+            load: None,
+            genre: None,
+            sauvegarde: None,
+            node: self.node.clone(),
+            configs: c.configs.clone(),
+            env_from: Vec::new(),
+            start: None,
+            copies: 1,
+            containers: BTreeMap::new(),
+            config_files: c.config_files.clone(),
+        })
     }
 
     /// Ce service avec le contenu de ses `config`, lues par `get`.
@@ -479,18 +617,26 @@ impl ServiceSpec {
         get: impl Fn(&Name) -> Option<ConfigSpec>,
     ) -> Result<ServiceSpec, ConfigError> {
         let read = |n: &Name| get(n).ok_or_else(|| ConfigError::Missing(n.clone()));
-        let mut out = self.clone();
-        out.config_files.clear();
-        for (name, dir) in &self.configs {
-            for (file, text) in read(name)?.files {
-                let path = format!("{}/{file}", dir.trim_end_matches('/'));
-                if ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"].contains(&path.as_str()) {
-                    return Err(ConfigError::Reserved(path));
-                }
-                if out.config_files.insert(path.clone(), text).is_some() {
-                    return Err(ConfigError::Twice(path));
+        let files = |configs: &BTreeMap<Name, String>| {
+            let mut out = BTreeMap::new();
+            for (name, dir) in configs {
+                for (file, text) in read(name)?.files {
+                    let path = format!("{}/{file}", dir.trim_end_matches('/'));
+                    if ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"].contains(&path.as_str())
+                    {
+                        return Err(ConfigError::Reserved(path));
+                    }
+                    if out.insert(path.clone(), text).is_some() {
+                        return Err(ConfigError::Twice(path));
+                    }
                 }
             }
+            Ok(out)
+        };
+        let mut out = self.clone();
+        out.config_files = files(&self.configs)?;
+        for c in out.containers.values_mut() {
+            c.config_files = files(&c.configs)?;
         }
         for name in &self.env_from {
             for (k, v) in read(name)?.values {
@@ -724,6 +870,9 @@ pub struct PersonneSpec {
     /// Clés publiques pour administrer à distance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cles: Vec<CleAdmin>,
+    /// Programme : modifie sans code du téléphone, avec `membre` seulement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub robot: bool,
 }
 
 /// Droit accordable.

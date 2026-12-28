@@ -65,6 +65,9 @@ pub struct Identity {
     pub grants: Vec<Grant>,
     /// Compte Unix d'où vient la demande.
     pub uid: Option<u32>,
+    /// Programme déclaré `robot = true`.
+    #[serde(default)]
+    pub robot: bool,
     /// D'où vient une demande à distance ; `None` : depuis la machine même.
     pub distance: Option<Distance>,
 }
@@ -74,8 +77,8 @@ pub struct Identity {
 pub struct Distance {
     /// Empreinte de la clé utilisée.
     pub cle: String,
-    /// Adresse d'où elle vient.
-    pub adresse: std::net::IpAddr,
+    /// D'où elle vient : adresse, ou machine du cluster qui l'a portée.
+    pub adresse: String,
 }
 
 /// Action demandée.

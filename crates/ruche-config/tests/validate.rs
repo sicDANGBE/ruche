@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use ruche_config::{
-    Diagnostic, EnvValue, Genre, HttpMode, Kind, Lieu, Listen, Object, Probe, Severity,
+    ConfigSpec, Diagnostic, EnvValue, Genre, HttpMode, Kind, Lieu, Listen, Object, Probe, Severity,
     UsageDisque, load,
 };
 
@@ -473,6 +474,14 @@ fn a_person_may_have_keys_instead_of_an_account() {
         assert_eq!(codes(&d), ["R1105"], "{l}");
     }
     assert!(load(String::new()).is_err(), "ni compte ni clé");
+    load(format!("robot = true\ncles = [\"{a}\"]\n")).unwrap();
+    for l in [
+        "uid = 1001\n".into(),
+        format!("uid = 1001\ncles = [\"{a}\"]\n"),
+    ] {
+        let d = load(format!("robot = true\n{l}")).unwrap_err();
+        assert_eq!(codes(&d), ["R1106"], "{l}");
+    }
 }
 
 #[test]
@@ -1002,4 +1011,145 @@ fn wrong_schedule_is_refused_where_it_is_written() {
         let service = a_donnees("", &format!("[sauvegarde]\nvers = [\"coffre\"]\n{quand}"));
         refuse(&service, code, mot);
     }
+}
+
+fn service_of(src: &str) -> (ruche_config::ServiceSpec, Vec<&'static str>) {
+    let l = load_str(src).unwrap_or_else(|d| panic!("{src}\n{d:#?}"));
+    let warnings = codes(&l.warnings);
+    match l.object {
+        Object::Service(s) => (s, warnings),
+        o => panic!("{o:?}"),
+    }
+}
+
+/// Sans rien de neuf, un service s'écrit dans l'état comme avant : son
+/// empreinte ne change pas, et une machine plus ancienne le lit.
+#[test]
+fn the_two_probes_are_written_only_when_used() {
+    let (s, _) = service_of(&service(PROBE));
+    assert_eq!(s.start, None);
+    assert_eq!(s.probe_timing.restart_after.as_secs(), 300);
+    let text = serde_json::to_string(&s).unwrap();
+    assert!(!text.contains("restart_after") && !text.contains("\"start\""));
+    assert_eq!(
+        serde_json::from_str::<ruche_config::ServiceSpec>(&text).unwrap(),
+        s
+    );
+}
+
+#[test]
+fn a_start_probe_has_its_own_time_limit() {
+    let (s, w) = service_of(&service(&format!(
+        "{PROBE}relance_apres = \"0s\"\n[demarrage]\nexec = [\"/app/pret\"]\nmax = \"5m\"\n"
+    )));
+    assert_eq!(s.probe_timing.restart_after.as_secs(), 0);
+    let start = s.start.clone().unwrap();
+    assert!(matches!(&start.probe, Probe::Exec { cmd } if cmd == &["/app/pret"]));
+    assert_eq!((start.max.as_secs(), start.timeout.as_secs()), (300, 2));
+    assert!(w.is_empty(), "{w:?}");
+    let used = ruche_config::niveau::requis(&Object::Service(s)).unwrap();
+    assert_eq!(used.niveau, 2);
+}
+
+#[test]
+fn a_start_probe_without_a_test_is_refused() {
+    let e = load_str(&service(&format!("{PROBE}[demarrage]\nmax = \"5m\"\n"))).unwrap_err();
+    assert_eq!(codes(&e), ["R0202"]);
+    assert!(e[0].message.contains("[demarrage]"), "{e:#?}");
+    let help = e[0].help.as_deref().unwrap();
+    assert!(help.contains("start_period"), "{help}");
+}
+
+#[test]
+fn start_period_is_useless_next_to_a_start_probe() {
+    let (_, w) = service_of(&service(&format!(
+        "{PROBE}start_period = \"5m\"\n[demarrage]\ntcp = true\nport = 80\n"
+    )));
+    assert_eq!(w, ["W0204"]);
+}
+
+#[test]
+fn copies_are_one_unless_said() {
+    let with = |c: &str| service_of(&service_top(c)).0;
+    let one = with("");
+    assert_eq!(one.copies, 1);
+    assert_eq!(with("copies = 1"), one);
+    assert!(!serde_json::to_string(&one).unwrap().contains("copies"));
+    assert_eq!(with("copies = 3").copies, 3);
+    let refused = |src: &str| codes(&load_str(src).unwrap_err());
+    assert_eq!(refused(&service_top("copies = 0")), ["R0107"]);
+    assert_eq!(refused(&service_top("copies = 21")), ["R0107"]);
+}
+
+/// Deux bases sur les mêmes fichiers les abîment.
+#[test]
+fn a_service_with_a_volume_has_one_copy() {
+    let volume = "[volumes.data]\npath = \"/data\"\n";
+    let src = service_top("copies = 2") + volume;
+    let e = load_str(&src).unwrap_err();
+    assert_eq!(codes(&e), ["R0217"], "{e:#?}");
+    load_str(&(service_top("copies = 1") + volume)).unwrap();
+}
+
+const SIDE: &str = "[containers.cache]\nimage = \"docker.io/library/redis@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\ncpu = \"200m\"\nmemory = \"64Mi\"\n";
+
+#[test]
+fn added_containers_are_read_and_seen_as_small_services() {
+    let src = service_top("")
+        + "[volumes.data]\npath = \"/var/lib/app\"\nsize = \"1Gi\"\n"
+        + SIDE
+        + "probe_tcp = 6379\n[containers.cache.env]\nMODE = \"cache\"\nCLE = { secret = \"cle\" }\n[containers.cache.volumes]\ndata = \"/data\"\n[containers.cache.configs]\nreglages = \"/etc/redis\"\n";
+    let l = load_str(&src).unwrap();
+    let Object::Service(s) = &l.object else {
+        panic!()
+    };
+    let name = "cache".parse().unwrap();
+    let c = s.container(&name).unwrap();
+    assert_eq!((&c.name, &c.namespace), (&s.name, &s.namespace));
+    assert_eq!(c.volumes.values().next().unwrap().path, "/data");
+    assert_eq!(s.volumes.values().next().unwrap().path, "/var/lib/app");
+    assert_eq!(c.env.len(), 2);
+    assert!(s.secrets().any(|n| n.as_str() == "cle"));
+    assert!(s.config_names().any(|n| n.as_str() == "reglages"));
+    assert_eq!(s.images().count(), 2);
+    assert_eq!(s.pod_memory().0, s.resources.memory.0 + (64 << 20));
+
+    let config = ConfigSpec {
+        name: "reglages".parse().unwrap(),
+        namespace: s.namespace.clone(),
+        files: [("redis.conf".to_owned(), "x".to_owned())].into(),
+        values: BTreeMap::new(),
+    };
+    let full = s.with_configs(|_| Some(config.clone())).unwrap();
+    assert!(full.config_files.is_empty());
+    let c = full.container(&name).unwrap();
+    assert!(c.config_files.contains_key("/etc/redis/redis.conf"));
+}
+
+#[test]
+fn a_container_cannot_take_a_port_or_a_volume_that_is_not_its_own() {
+    let refused = |more: &str| {
+        let e = load_str(&(service_top("ports = [80]") + SIDE + more)).unwrap_err();
+        assert!(e.iter().all(|e| e.help.is_some()), "{e:#?}");
+        codes(&e).join(" ")
+    };
+    assert_eq!(refused("probe_tcp = 80\n"), "R0218");
+    let second = SIDE.replace("cache", "autre") + "probe_tcp = 81\n";
+    assert_eq!(refused(&format!("probe_tcp = 81\n{second}")), "R0218");
+    assert_eq!(refused("volumes = { data = \"/data\" }\n"), "R0219");
+    assert_eq!(refused("tmpfs = [\"data\"]\n"), "R0212");
+    let many: String = (0..5)
+        .map(|n| SIDE.replace("cache", &format!("c{n}")))
+        .collect();
+    assert_eq!(refused(&many), "R0107");
+}
+
+#[test]
+fn an_unknown_field_of_a_container_names_its_page() {
+    let e = load_str(&(service_top("") + SIDE + "zzzzzzz = 1\n")).unwrap_err();
+    let help = e[0].help.as_deref().unwrap();
+    assert!(
+        help.contains("`ruche explain service.containers.cache`"),
+        "{help}"
+    );
 }

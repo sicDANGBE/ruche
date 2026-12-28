@@ -710,6 +710,17 @@ async fn damaged_image_archive_does_not_stop_the_restore() {
     let e = Essais::new().await;
     e.garni("site", "bonjour").await;
     let image = e.image_locale().await;
+    let s = e.coffre.service(&cle_de("site")).unwrap();
+    let versions = |etat: &StateNode| ruche_state::historique::lire(&etat.read(), &cle_de("site"));
+    let ecrite = ruche_state::historique::noter(
+        &e.env.state.read(),
+        &s,
+        "alice",
+        std::time::SystemTime::now(),
+    );
+    let (key, value) = ecrite.unwrap();
+    let blob = Command::PutBlob { key, value };
+    e.env.state.write(blob).await.unwrap();
     e.etat_copie().await;
     e.abimer_images();
     let neuf = Neuf::new().await;
@@ -720,6 +731,10 @@ async fn damaged_image_archive_does_not_stop_the_restore() {
     assert_eq!((code, &v["rendus"]), (1, &json!(2)), "{v}");
     assert_eq!(m.lu("site").as_deref(), Some("bonjour"));
     assert!(v["perdues"][&image].is_string(), "{v}");
+    // Les anciennes versions des services aussi.
+    let revenues = versions(&m.state);
+    assert_eq!(revenues.len(), 1);
+    assert_eq!(revenues, versions(&e.env.state));
 }
 
 /// Un lien sur le disque de sauvegarde ne fait rien écrire ailleurs, et rien lire.

@@ -202,6 +202,13 @@ async fn relancer(api: &ApiClient, systemd: bool) -> Result<(), Arret> {
 async fn mener(o: &Options<'_>) -> Result<ExitCode, Arret> {
     install::need_root("restaurer --machine")?;
     if !crate::daemon::initialised(o.data) {
+        // `ruche install` seul continuerait d'attendre le poste.
+        if crate::premier::attendue(o.data).is_some() {
+            return Err(Arret::Texte(
+                "cette machine attend sa clé maître : créez-la depuis votre poste, avec `ruche --sur <machine> init`, puis relancez ici"
+                    .into(),
+            ));
+        }
         return Err(Arret::Texte(
             "Ruche n'est pas installé ici : `sudo ruche install` d'abord, puis relancez".into(),
         ));
@@ -745,7 +752,7 @@ async fn images(c: &Contenu) -> Vec<String> {
     let e = &c.relue.entete;
     let r = registre(c.relue.etat());
     let siens = services(c.relue.etat()).filter(|s| ailleurs(r.as_ref(), s, e.machine).is_none());
-    let mut toutes: Vec<&ImageRef> = siens.map(|s| &s.image).collect();
+    let mut toutes: Vec<&ImageRef> = siens.flat_map(ServiceSpec::images).collect();
     toutes.sort_by(|a, b| a.reference.cmp(&b.reference));
     toutes.dedup_by(|a, b| a.reference == b.reference);
     let (locales, autres): (Vec<_>, Vec<_>) = toutes.into_iter().partition(|i| i.registry == LOCAL);

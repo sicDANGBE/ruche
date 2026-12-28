@@ -13,7 +13,7 @@ mod lien;
 pub mod tls;
 mod trame;
 
-pub use appel::{Attente, Flux, Service, TlsMachine, repond};
+pub use appel::{Attente, Flux, Service, TlsMachine, repond, surveiller};
 pub use carte::{Carte, completer, completer_port};
 pub use fil::Fil;
 pub use identite::{Annuaire, ClePublique, Identite, Machine, Role};

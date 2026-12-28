@@ -16,12 +16,21 @@ const GROUPS: [(&str, &[&str]); 7] = [
     (
         "Déployer",
         &[
-            "apply", "get", "delete", "stop", "start", "restart", "load", "secret",
+            "apply",
+            "get",
+            "delete",
+            "historique",
+            "revenir",
+            "stop",
+            "start",
+            "restart",
+            "load",
+            "secret",
         ],
     ),
     (
         "Observer et dépanner",
-        &["status", "doctor", "test", "logs", "debug"],
+        &["status", "monitor", "doctor", "test", "logs", "debug"],
     ),
     (
         "Installer et démarrer",
@@ -35,7 +44,10 @@ const GROUPS: [(&str, &[&str]); 7] = [
             "uninstall",
         ],
     ),
-    ("Sécurité", &["image", "harden", "audit", "mfa", "rekey"]),
+    (
+        "Sécurité",
+        &["image", "harden", "audit", "mfa", "admin", "rekey"],
+    ),
     ("Sauvegarder", &["sauvegarde", "restaurer", "disque"]),
     ("Plusieurs machines", &["cible", "cle", "node", "join"]),
     ("Aide", &["explain", "help", "completion"]),

@@ -166,6 +166,7 @@ pub(crate) async fn apply(
     // Un nouvel essai ne réécrit pas la même ligne à l'audit.
     let mut inscrits = BTreeSet::new();
     for _ in 0..ESSAIS {
+        crate::server::etat_recu(ctx).await;
         let avant = ctx.state.read().copie();
         let plan = match planifier(ctx, id, &d, &lus, &avant).await {
             Ok(p) => p,
@@ -532,11 +533,18 @@ async fn ecrire(
     let ecrits = de(&[Action::Cree, Action::Change]);
     let retires = de(&[Action::Retire]);
     let bilan = format!("{} écrits, {} retirés", ecrits.len(), retires.len());
+    let services = ecrits.iter().filter_map(|e| match &e.objet {
+        Some(Object::Service(s)) => crate::historique::noter(avant, s, id),
+        _ => None,
+    });
+    let oublies = retires.iter().filter(|e| e.cle.kind == Kind::Service);
+    let oublies = oublies.map(|e| ruche_state::historique::oublier(&e.cle));
+    let blobs = plan.blobs.iter().cloned().chain(services).chain(oublies);
     let lot = Command::Lot {
         attendu: avant.revision(),
         objets: ecrits.iter().filter_map(|e| e.objet.clone()).collect(),
         retires: retires.iter().map(|e| e.cle.clone()).collect(),
-        blobs: plan.blobs.clone(),
+        blobs: blobs.collect(),
     };
     match ctx.state.write(lot).await {
         Ok(Applied::Lot { revision }) => {

@@ -347,26 +347,31 @@ async fn local_image_travels_with_the_state() {
         std::fs::write(images.join("blobs/sha256").join(&h), octets).unwrap();
         h
     };
-    let config = poser(br#"{"config":{"Cmd":["srv"]}}"#);
-    let m = json!({ "config": { "digest": format!("sha256:{config}") }, "layers": [] });
-    let h = poser(m.to_string().as_bytes());
-    let fiche = json!({
-        "manifest": format!("sha256:{h}"),
-        "config": format!("sha256:{config}"),
-        "layers": [],
-        "local": ["m"],
-    });
-    let nom = images.join("images/sha256").join(format!("{h}.json"));
-    std::fs::write(nom, fiche.to_string()).unwrap();
+    let image = |commande: &str| {
+        let config = json!({ "config": { "Cmd": [commande] } }).to_string();
+        let config = poser(config.as_bytes());
+        let m = json!({ "config": { "digest": format!("sha256:{config}") }, "layers": [] });
+        let h = poser(m.to_string().as_bytes());
+        let fiche = json!({
+            "manifest": format!("sha256:{h}"),
+            "config": format!("sha256:{config}"),
+            "layers": [],
+            "local": ["m"],
+        });
+        let nom = images.join("images/sha256").join(format!("{h}.json"));
+        std::fs::write(nom, fiche.to_string()).unwrap();
+        (h, config)
+    };
+    let ((h, config), (ajoutee, _)) = (image("srv"), image("cache"));
     e.poser(&format!(
-        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"m\"\n[image]\nref = \"local/m@sha256:{h}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n",
+        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"m\"\n[image]\nref = \"local/m@sha256:{h}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[containers.cache]\nimage = \"local/m@sha256:{ajoutee}\"\ncpu = \"1\"\nmemory = \"64Mi\"\n",
     ))
     .await;
     let i = e.etat().await.unwrap();
     assert!(i.alertes.is_empty(), "{i:?}");
     let flux = e.flux(&i.id.to_string()).await;
     let relue = lue(&flux);
-    let attendue = BTreeSet::from([format!("sha256:{h}")]);
+    let attendue = BTreeSet::from([&h, &ajoutee].map(|h| format!("sha256:{h}")));
     assert_eq!(relue.entete.images, attendue);
     let d = tempfile::tempdir().unwrap();
     relue

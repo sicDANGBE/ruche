@@ -403,60 +403,95 @@ fn fetch(host: &str, port: &str, path: &str) -> ExitCode {
     }
 }
 
+/// `attente` : secondes entre l'ouverture de la connexion et la demande.
+fn demander(url: &str, attente: u64) -> std::io::Result<String> {
+    use std::io::{Error, Read, Write};
+    use std::net::ToSocketAddrs;
+    let (hote, chemin) = url.split_once('/').unwrap_or((url, ""));
+    let adresse = hote.to_socket_addrs()?.next();
+    let adresse = adresse.ok_or_else(|| Error::other("aucune adresse"))?;
+    let delai = std::time::Duration::from_secs(10);
+    let mut s = std::net::TcpStream::connect_timeout(&adresse, delai)?;
+    s.set_read_timeout(Some(delai))?;
+    std::thread::sleep(std::time::Duration::from_secs(attente));
+    write!(s, "GET /{chemin} HTTP/1.0\r\n\r\n")?;
+    let mut t = String::new();
+    s.read_to_string(&mut t)?;
+    let (_, corps) = t
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| Error::other("connexion coupée"))?;
+    Ok(corps.to_owned())
+}
+
 /// Petit serveur HTTP/1.0 : `/` → ok, `/env/NOM` → variable, `/resolve/NOM`
 /// → adresse IPv4 résolue, `/read/CHEMIN` → contenu de `/CHEMIN`,
-/// `/write/CHEMIN` → y écrit `x`.
+/// `/write/CHEMIN` → y écrit `x`, `/get/HOTE:PORT/CHEMIN` → ce que répond un
+/// autre serveur de cette sorte, `/tenir/…` → de même, demandé 20 s après avoir
+/// ouvert la connexion.
 fn http(port: &str) -> ExitCode {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::ToSocketAddrs;
     let listener = match std::net::TcpListener::bind(("0.0.0.0", port.parse().unwrap_or(8080))) {
         Ok(l) => l,
         Err(e) => return code(e),
     };
     println!("écoute sur {port}");
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        let mut line = String::new();
-        if BufReader::new(&stream).read_line(&mut line).is_err() {
-            continue;
-        }
-        let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-        if path != "/" {
-            println!("reçu {path}");
-        }
-        let (status, body) = if path == "/" {
-            (200, "ok".to_string())
-        } else if let Some(k) = path.strip_prefix("/env/") {
-            match std::env::var(k) {
-                Ok(v) => (200, v),
-                Err(_) => (404, String::new()),
-            }
-        } else if let Some(n) = path.strip_prefix("/resolve/") {
-            match (n, 0).to_socket_addrs() {
-                Ok(mut a) => match a.find(|a| a.is_ipv4()) {
-                    Some(a) => (200, a.ip().to_string()),
-                    None => (502, String::new()),
-                },
-                Err(e) => (502, e.to_string()),
-            }
-        } else if let Some(p) = path.strip_prefix("/read/") {
-            match std::fs::read_to_string(format!("/{p}")) {
-                Ok(t) => (200, t),
-                Err(e) => (404, e.to_string()),
-            }
-        } else if let Some(p) = path.strip_prefix("/write/") {
-            match std::fs::write(format!("/{p}"), b"x") {
-                Ok(()) => (200, String::new()),
-                Err(e) => (500, e.to_string()),
-            }
-        } else {
-            (404, String::new())
-        };
-        let _ = write!(
-            stream,
-            "HTTP/1.0 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
+    for stream in listener.incoming().flatten() {
+        std::thread::spawn(move || repondre(stream));
     }
     ExitCode::SUCCESS
+}
+
+fn repondre(mut stream: std::net::TcpStream) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::ToSocketAddrs;
+    let mut line = String::new();
+    if BufReader::new(&stream).read_line(&mut line).is_err() {
+        return;
+    }
+    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    if path != "/" {
+        println!("reçu {path}");
+    }
+    let (status, body) = if path == "/" {
+        (200, "ok".to_string())
+    } else if let Some(k) = path.strip_prefix("/env/") {
+        match std::env::var(k) {
+            Ok(v) => (200, v),
+            Err(_) => (404, String::new()),
+        }
+    } else if let Some(n) = path.strip_prefix("/resolve/") {
+        match (n, 0).to_socket_addrs() {
+            Ok(mut a) => match a.find(|a| a.is_ipv4()) {
+                Some(a) => (200, a.ip().to_string()),
+                None => (502, String::new()),
+            },
+            Err(e) => (502, e.to_string()),
+        }
+    } else if let Some(u) = path.strip_prefix("/tenir/") {
+        match demander(u, 20) {
+            Ok(t) => (200, t),
+            Err(e) => (502, e.to_string()),
+        }
+    } else if let Some(u) = path.strip_prefix("/get/") {
+        match demander(u, 0) {
+            Ok(t) => (200, t),
+            Err(e) => (502, e.to_string()),
+        }
+    } else if let Some(p) = path.strip_prefix("/read/") {
+        match std::fs::read_to_string(format!("/{p}")) {
+            Ok(t) => (200, t),
+            Err(e) => (404, e.to_string()),
+        }
+    } else if let Some(p) = path.strip_prefix("/write/") {
+        match std::fs::write(format!("/{p}"), b"x") {
+            Ok(()) => (200, String::new()),
+            Err(e) => (500, e.to_string()),
+        }
+    } else {
+        (404, String::new())
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.0 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
 }
