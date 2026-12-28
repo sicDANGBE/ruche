@@ -483,8 +483,13 @@ fn system_share(total: u64) -> u64 {
     (total / 10).clamp(256 << 20, 1 << 30)
 }
 
+/// Processeur que ce service peut demander, toutes copies comprises.
+pub(crate) fn cpu_promised_to(s: &ServiceSpec) -> u64 {
+    u64::from(s.resources.cpu.0).saturating_mul(s.copies.into())
+}
+
 /// Mémoire que ce service peut demander, toutes copies comprises.
-fn promised_to(s: &ServiceSpec) -> u64 {
+pub(crate) fn promised_to(s: &ServiceSpec) -> u64 {
     s.resources.memory.0.saturating_mul(s.copies.into())
 }
 

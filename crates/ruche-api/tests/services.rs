@@ -454,3 +454,18 @@ async fn the_measures_of_a_service_say_whether_ruche_is_locked() {
     assert_eq!(v["services"][0]["nom"], "web");
     assert_eq!(v["services"][0]["memoire_max"], 64 << 20);
 }
+
+/// La consommation est celle de toutes les copies : la limite aussi.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_limits_count_every_copy() {
+    let (_env, c) = with_web().await;
+    let src = service_toml("a/x", "trio").replace("[image]", "copies = 3\n[image]");
+    assert_eq!(apply(&c, "trio.toml", &src).await.0, 200);
+    let v: Value = serde_json::from_str(&get(&c, "/v1/mesures").await.1).unwrap();
+    let all = v["services"].as_array().unwrap();
+    let trio = all.iter().find(|s| s["nom"] == "trio").unwrap();
+    assert_eq!(trio["memoire_max"], 192u64 << 20);
+    let web = all.iter().find(|s| s["nom"] == "web").unwrap();
+    let one = web["cpu_max"].as_u64().unwrap();
+    assert_eq!(trio["cpu_max"], one * 3);
+}
