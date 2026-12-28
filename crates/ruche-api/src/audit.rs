@@ -24,6 +24,10 @@ const BROKEN: &str = "audit-rompu";
 const TETE: &str = "audit";
 /// Attente du cluster pour une action qui peut se passer de lui.
 const CLUSTER: Duration = Duration::from_secs(1);
+/// Entre deux inscriptions de ce que le cluster ne connaît pas encore.
+const MINUTE: Duration = Duration::from_secs(60);
+/// Après un échec.
+const REPRISE: Duration = Duration::from_secs(1);
 /// Entrées renvoyées au plus par une consultation.
 const LIST_MAX: usize = 1000;
 
@@ -120,6 +124,8 @@ pub struct FileTrail {
     local: Arc<Local>,
     /// Dernier numéro inscrit dans l'état du cluster ; `None` après un échec.
     inscrit: std::sync::Mutex<Option<u64>>,
+    /// Réveille [`Self::rattraper`] après un échec.
+    manque: tokio::sync::Notify,
     log: Mutex<AuditLog>,
     /// Taille et dernière entrée confirmées, lisibles sans attendre une écriture.
     end: std::sync::Mutex<(u64, Option<Checkpoint>)>,
@@ -181,6 +187,7 @@ impl FileTrail {
             state,
             local,
             inscrit: std::sync::Mutex::new(Some(0)),
+            manque: tokio::sync::Notify::new(),
             end: std::sync::Mutex::new((log.len(), log.last())),
             log: Mutex::new(log),
         });
@@ -212,12 +219,27 @@ impl FileTrail {
         }
     }
 
-    /// Dans un cluster, inscrit ce qui ne l'est pas encore.
+    /// Dans un cluster, inscrit ce qui ne l'est pas encore : chaque minute, et
+    /// une seconde après un refus, puis de moins en moins souvent.
     pub async fn rattraper(&self) {
-        let log = self.log.lock().await;
-        let Some(c) = log.last() else { return };
-        if self.state.en_cluster() && self.inscrit() != Some(c.seq) {
-            let _ = self.inscrire(c, true).await;
+        let mut pause = MINUTE;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(pause) => {}
+                // Un seul essai manqué ne laisse pas une minute sans empreinte.
+                () = self.manque.notified(), if pause == MINUTE => {
+                    tokio::time::sleep(REPRISE).await;
+                }
+            }
+            let log = self.log.lock().await;
+            let Some(c) = log.last() else { continue };
+            let du = self.state.en_cluster() && self.inscrit() != Some(c.seq);
+            let manque = du && self.inscrire(c, true).await.is_err();
+            pause = match manque {
+                true if pause == MINUTE => REPRISE * 2,
+                true => (pause * 2).min(MINUTE),
+                false => MINUTE,
+            };
         }
     }
 
@@ -242,6 +264,7 @@ impl FileTrail {
                 Ok(Ok(())) => Ok(()),
                 _ => {
                     *self.inscrit.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.manque.notify_one();
                     return Ok(());
                 }
             }

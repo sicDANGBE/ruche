@@ -256,12 +256,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let local = Arc::new(Local::ouvrir(&o.data, &state.read()).map_err(|e| e.to_string())?);
     let trail = FileTrail::open(&o.data.join("audit.log"), state.clone(), local.clone()).await?;
     let rattrapage = trail.clone();
-    let rattrapage = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            rattrapage.rattraper().await;
-        }
-    });
+    let rattrapage = tokio::spawn(async move { rattrapage.rattraper().await });
     let keyring = Keyring::new(state.clone(), check, o.reserve.clone());
     reprendre(&keyring, &trail).await;
 
