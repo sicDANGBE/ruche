@@ -1029,7 +1029,7 @@ niveau = "durci"
     },
     Resource {
         kind: Kind::Service,
-        summary: "une application : une image, une seule instance",
+        summary: "une application : une image, en une ou plusieurs copies",
         place: "un projet, ou une équipe pour servir à tous ses projets",
         kube: &["Deployment", "StatefulSet", "Service"],
         notes: &[

@@ -97,7 +97,7 @@ Copie des traces de débogage vers un stockage S3, pour ce namespace et ses proj
 
 ## `service`
 
-Une application : une image, une seule instance.
+Une application : une image, en une ou plusieurs copies.
 
 - Vit dans : un projet, ou une équipe pour servir à tous ses projets
 - Dans Kubernetes : Deployment, StatefulSet, Service

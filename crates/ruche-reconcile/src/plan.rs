@@ -228,7 +228,7 @@ pub fn plan(
         .filter(|(_, c)| c.state != InstanceState::Stopping)
         .collect();
     let excess = extra.len().saturating_sub(copies);
-    extra.sort_by_key(|(n, c)| (serves(&c), !c.draining, std::cmp::Reverse(*n)));
+    extra.sort_by_key(|(n, c)| (serves(c), !c.draining, std::cmp::Reverse(*n)));
     extra.truncate(excess);
     extra.sort_by_key(|(n, _)| *n);
     for (_, c) in &extra {

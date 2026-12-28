@@ -54,6 +54,8 @@ ruche revenir blog -n maison/site --version 7
   Revenir remet la déclaration du service, avec leurs valeurs du moment.
 - Supprimer le service efface son historique.
 
-Dans l'état : un blob `historique/<ns>/<nom>`, écrit avec l'objet par
-`Command::Lot`, donc au niveau 2. Au niveau 1 (une machine plus ancienne dans le
-cluster), le service s'écrit comme avant, sans historique.
+Dans l'état : un blob `historique/<ns>/<nom>`, écrit juste après l'objet, ou
+avec lui dans un ensemble. Une version plus ancienne de Ruche le garde sans le
+lire : l'historique ne demande donc aucun nouveau niveau, et n'empêche pas de
+revenir à une version plus ancienne de Ruche. Si cette seconde écriture se perd,
+la version manquante est retrouvée au changement suivant, sans date ni auteur.

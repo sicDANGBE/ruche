@@ -943,6 +943,49 @@ fn stop_then_start_a_service() {
     assert!(api(&["start"]).contains("n'était pas arrêté"));
 }
 
+#[test]
+fn a_service_shows_its_versions_and_goes_back() {
+    let s = with_services(&[("a/x", "web")]);
+    let run =
+        |args: &[&str]| outputs(ruche(&s.socket).args([args, &["web", "-n", "a/x"]].concat()));
+    let (out, _) = run(&["historique"]);
+    assert!(out.contains("VERSION") && out.contains("alice"), "{out}");
+    let refused = |args: &[&str]| {
+        let args = [args, &["web", "-n", "a/x"]].concat();
+        let o = ruche(&s.socket).args(args).output().unwrap();
+        assert!(!o.status.success());
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    };
+    let err = refused(&["revenir"]);
+    assert!(err.contains("R1320"), "{err}");
+
+    let f = s.dir.path().join("web.toml");
+    let toml = service("a/x", "web").replace("[probe]", "[env]\nA = \"1\"\n[probe]");
+    std::fs::write(&f, toml).unwrap();
+    ruche(&s.socket)
+        .args(["apply", "-f"])
+        .arg(&f)
+        .assert()
+        .success();
+    let (out, _) = run(&["historique"]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    assert!(
+        lines[1].starts_with("2 ") && lines[1].contains("env"),
+        "{out}"
+    );
+    assert!(lines[1].contains("en place"), "{out}");
+    assert!(lines[2].starts_with("1 "), "{out}");
+    assert!(lines[3].contains("ruche revenir web -n a/x"), "{out}");
+
+    let (out, _) = run(&["revenir"]);
+    assert!(out.contains("revenu à la version 1"), "{out}");
+    let (out, _) = run(&["historique"]);
+    assert!(out.lines().nth(1).unwrap().starts_with("3 "), "{out}");
+    let err = refused(&["revenir", "--version", "9"]);
+    assert!(err.contains("R1321"), "{err}");
+}
+
 /// Un dossier passe en entier ou pas du tout, et `--dry-run` dit ce qui
 /// changerait.
 #[test]
