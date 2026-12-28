@@ -490,6 +490,32 @@ async fn namespace_is_not_deleted_with_its_content() {
     }
 }
 
+/// Un service sans ses réglages ne redémarrerait plus.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_in_use_is_not_deleted() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let web = service_toml("a", "web");
+    let using = web.replacen("[image]", "env_de = [\"reglages\"]\n[image]", 1);
+    assert_ne!(web, using);
+    let config = "api = \"ruche/v1\"\nkind = \"config\"\nname = \"reglages\"\nnamespace = \"a\"\n[valeurs]\nLANGUE = \"fr\"\n";
+    for src in [&namespace_toml("plateforme", "a"), config, &using] {
+        let (s, b) = apply(&c, "o.toml", src).await;
+        assert_eq!(s, 200, "{b}");
+    }
+    let delete = async || {
+        let path = "/v1/objects/config/a/reglages";
+        let (s, b) = c.request("DELETE", path, None, &[]).await.unwrap();
+        (s, String::from_utf8(b.to_vec()).unwrap())
+    };
+    let (s, b) = delete().await;
+    assert_eq!(s, 409, "{b}");
+    assert!(b.contains("R0825") && b.contains("web"), "{b}");
+    assert_eq!(apply(&c, "o.toml", &web).await.0, 200);
+    let (s, b) = delete().await;
+    assert_eq!(s, 200, "{b}");
+}
+
 /// Lire une image peut durer : le namespace peut partir pendant ce temps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_is_refused_if_its_namespace_left_meanwhile() {

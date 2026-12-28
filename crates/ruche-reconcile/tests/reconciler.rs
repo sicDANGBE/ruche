@@ -3,7 +3,9 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ruche_config::{EnvValue, ImageRef, Probe, ProbeTiming, Resources, ServiceSpec, VolumeSpec};
+use ruche_config::{
+    ConfigSpec, EnvValue, ImageRef, Probe, ProbeTiming, Resources, ServiceSpec, VolumeSpec,
+};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_reconcile::{
     DRAIN_PAUSE, Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, SecretError, Secrets,
@@ -131,13 +133,20 @@ impl Fencer for Fake {
 }
 
 #[derive(Clone, Default)]
-struct Vault(Arc<Mutex<Option<BTreeMap<String, String>>>>);
+struct Vault(
+    Arc<Mutex<Option<BTreeMap<String, String>>>>,
+    Arc<Mutex<Option<ConfigSpec>>>,
+);
 
 impl Secrets for Vault {
     fn resolve(&self, _ns: &NamespacePath, name: &Name) -> Result<String, SecretError> {
         let g = self.0.lock().unwrap();
         let m = g.as_ref().ok_or(SecretError::Locked)?;
         m.get(name.as_str()).cloned().ok_or(SecretError::Missing)
+    }
+    fn config(&self, _ns: &NamespacePath, name: &Name) -> Option<ConfigSpec> {
+        let c = self.1.lock().unwrap();
+        c.clone().filter(|c| c.name == *name)
     }
 }
 
@@ -174,6 +183,9 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         command: None,
         args: None,
         load: None,
+        configs: BTreeMap::new(),
+        env_from: vec![],
+        config_files: BTreeMap::new(),
     }
 }
 
@@ -445,6 +457,83 @@ async fn stateful_rollback_on_probe_failure() {
         "retour à la version saine : {running:?}"
     );
     assert!(r.status()["equipe/db"].ready.len() == 1);
+}
+
+fn reglages(text: &str) -> Option<ConfigSpec> {
+    Some(ConfigSpec {
+        name: Name::from_str("reglages").unwrap(),
+        namespace: NamespacePath::from_str("equipe").unwrap(),
+        files: [("app.conf".into(), text.into())].into(),
+        values: [("LANGUE".into(), text.into())].into(),
+    })
+}
+
+/// L'instance d'un service qui reçoit ces réglages.
+fn configured(app: &ServiceSpec, c: &Option<ConfigSpec>) -> String {
+    let full = app.with_configs(|_| c.clone()).unwrap();
+    let env: Vec<_> = full
+        .env
+        .iter()
+        .map(|(k, v)| match v {
+            EnvValue::Plain(v) => (k.clone(), v.clone()),
+            EnvValue::Secret(_) => unreachable!(),
+        })
+        .collect();
+    ruche_reconcile::config_hash(&full, &env, &[])
+}
+
+/// Changer une `config` remplace l'instance ; si la nouvelle échoue, la
+/// version saine revient avec ses anciens réglages, même arrêtée entre-temps.
+#[tokio::test]
+async fn a_changed_config_replaces_and_rolls_back() {
+    for stateful_app in [false, true] {
+        let (f, v) = (Fake::default(), Vault::default());
+        let mut r = new(&f, &v);
+        let mut app = match stateful_app {
+            true => stateful("app", "a"),
+            false => svc("app", "a"),
+        };
+        app.probe_timing.start_period = Duration::ZERO;
+        let name = Name::from_str("reglages").unwrap();
+        app.configs.insert(name.clone(), "/etc/app".into());
+        app.env_from.push(name);
+        let specs = [app.clone()];
+
+        // Absente : le service attend et le dit.
+        r.tick(&specs, s(0)).await;
+        let st = r.status()["equipe/app"].clone();
+        assert_eq!(
+            st.message.as_deref(),
+            Some("en attente : config « reglages » absente")
+        );
+        assert!(st.problem && f.running().is_empty());
+
+        let run = async |r: &mut Reconciler<_, _, _>, from: u64| {
+            for t in from..from + 12 {
+                r.tick(&specs, s(t)).await;
+            }
+        };
+        let (un, deux, trois) = (reglages("un"), reglages("deux"), reglages("trois"));
+        for (i, c) in [&un, &deux].into_iter().enumerate() {
+            *v.1.lock().unwrap() = c.clone();
+            run(&mut r, 1 + 20 * i as u64).await;
+            let up = f.running();
+            assert_eq!(up.len(), 1, "{up:?}");
+            assert!(up[0].contains(&configured(&app, c)), "{up:?}");
+        }
+        f.w().unhealthy.insert(configured(&app, &trois));
+        *v.1.lock().unwrap() = trois;
+        run(&mut r, 41).await;
+        let up = f.running();
+        assert_eq!(up.len(), 1, "{up:?}");
+        assert!(up[0].contains(&configured(&app, &deux)), "{up:?}");
+
+        // Supprimée : ce qui sert continue de servir.
+        *v.1.lock().unwrap() = None;
+        run(&mut r, 61).await;
+        assert_eq!(f.running(), up);
+        assert_eq!(r.status()["equipe/app"].ready.len(), 1);
+    }
 }
 
 #[tokio::test]

@@ -79,6 +79,7 @@ pub enum Type {
     ChoiceList,
     TextList,
     PortList,
+    NameList,
     Command,
     EnvValue,
     TmpfsList,
@@ -116,6 +117,7 @@ impl Type {
             Type::ChoiceList => "liste de choix",
             Type::TextList => "liste de textes",
             Type::PortList => "liste de ports",
+            Type::NameList => "liste de noms",
             Type::Command => "commande",
             Type::EnvValue => "texte ou secret",
             Type::TmpfsList => "liste de dossiers",
@@ -369,6 +371,13 @@ pub(crate) const SERVICE: &[Field] = &[
         ("\"autorise\"", "permet `ruche debug --tracer`, avec le droit `debug-tracer`"),
     ]),
     field(
+        "env_de",
+        Type::NameList,
+        Optional,
+        "[\"reglages\"]",
+        "objets `config` du même namespace dont les `[valeurs]` deviennent des variables. Si deux donnent la même, la dernière l'emporte ; `[env]` l'emporte sur toutes.",
+    ),
+    field(
         "tmpfs",
         Type::TmpfsList,
         Optional,
@@ -410,6 +419,16 @@ pub(crate) const SERVICE: &[Field] = &[
         "Secrets remis à l'application sous forme de fichiers. C'est la voie conseillée, avec les variables en `_FILE` que beaucoup d'images acceptent.",
         SERVICE_SECRETS,
     ),
+    section(
+        "configs",
+        Optional,
+        "Fichiers de réglages, pris dans des objets `config` du même namespace.",
+        SERVICE_CONFIGS,
+    )
+    .notes(&[
+        "Les fichiers s'ajoutent à ceux que l'image a déjà dans ce dossier, et remplacent ceux du même nom. L'application les lit sans pouvoir les modifier.",
+        "Changer une `config` remplace l'instance, comme changer le service. Si la nouvelle échoue à sa sonde, l'ancienne version revient, avec ses anciens réglages.",
+    ]),
     section(
         "volumes",
         Optional,
@@ -568,6 +587,14 @@ pub(crate) const SERVICE_SECRETS: &[Field] = &[field(
     Optional,
     "\"/run/secrets/db\"",
     "fichier où l'application lit ce `secret` du même namespace, directement dans `/run/secrets/`",
+)];
+
+pub(crate) const SERVICE_CONFIGS: &[Field] = &[field(
+    "<nom>",
+    Type::Text,
+    Optional,
+    "\"/etc/app\"",
+    "dossier où poser les fichiers de cette `config`, hors des volumes, des `tmpfs` et de `/tmp`, `/run`, `/dev`, `/proc`, `/sys`",
 )];
 
 pub(crate) const SERVICE_VOLUME: &[Field] = &[
@@ -745,6 +772,33 @@ pub(crate) const SECRET: &[Field] = &[
     ),
 ];
 
+pub(crate) const CONFIG: &[Field] = &[
+    section(
+        "fichiers",
+        Optional,
+        "Fichiers à donner aux services, par `[configs]`.",
+        &[field(
+            "<nom>",
+            Type::Text,
+            Optional,
+            "\"port = 8080\"",
+            "contenu du fichier de ce nom, en texte. `{ depuis = \"app.conf\" }` le lit à côté de ce fichier TOML, ou dans un sous-dossier, au moment de `ruche apply`.",
+        )],
+    ),
+    section(
+        "valeurs",
+        Optional,
+        "Variables à donner aux services, par `env_de`.",
+        &[field(
+            "<NOM>",
+            Type::Text,
+            Optional,
+            "\"fr\"",
+            "valeur de la variable de ce nom, entre guillemets même pour un nombre",
+        )],
+    ),
+];
+
 pub(crate) const POLICY: &[Field] = &[
     field(
         "tls_min",
@@ -810,13 +864,22 @@ pub(crate) const POLICY_DEBUG: &[Field] = &[
     ),
 ];
 
-pub(crate) const PERSONNE: &[Field] = &[field(
-    "uid",
-    Type::Int,
-    Required,
-    "1001",
-    "numéro du compte Linux (`id -u alice`), unique, différent de 0",
-)];
+pub(crate) const PERSONNE: &[Field] = &[
+    field(
+        "uid",
+        Type::Int,
+        Depends("obligatoire sans `cles`"),
+        "1001",
+        "numéro du compte Linux (`id -u alice`), unique, différent de 0",
+    ),
+    field(
+        "cles",
+        Type::TextList,
+        Depends("obligatoire sans `uid`"),
+        "[\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]",
+        "clés publiques données par `ruche cle` sur ses postes, 8 au plus, pour administrer à distance ; une clé n'appartient qu'à une personne",
+    ),
+];
 
 pub(crate) const DROIT: &[Field] = &[
     field(
@@ -836,7 +899,7 @@ pub(crate) const DROIT: &[Field] = &[
     .values(&[
         (
             "\"membre\"",
-            "gérer services, portes, envols et secrets ; jamais sur `plateforme`",
+            "gérer services, portes, envols, secrets et configs ; jamais sur `plateforme`",
         ),
         (
             "\"admin\"",
@@ -988,11 +1051,11 @@ limite_par_ip = 100
     },
     Resource {
         kind: Kind::Personne,
-        summary: "un compte de la machine, reconnu par Ruche",
+        summary: "un compte de la machine, ou quelqu'un qui administre à distance avec sa clé",
         place: "`plateforme` seulement",
         kube: &["User"],
         notes: &[
-            "Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes).",
+            "Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes), [Administrer sans SSH](guide-acces-distant.md).",
         ],
         example: r#"api = "ruche/v1"
 kind = "personne"
@@ -1016,6 +1079,32 @@ personne = "alice"
 droits = ["membre", "debug"]
 "#,
         fields: DROIT,
+    },
+    Resource {
+        kind: Kind::Config,
+        summary: "des réglages, en fichiers ou en variables, remis à des services",
+        place: "le namespace des services qui l'utilisent",
+        kube: &["ConfigMap"],
+        notes: &[
+            "Une `config` n'est **pas chiffrée**, et tout membre du namespace peut la lire. Un fichier qui contient un mot de passe est un `secret`, remis par `[secrets]`.",
+            "Un service la reçoit par `[configs]` (fichiers) ou `env_de` (variables). La changer remplace ses instances. Tant qu'un service s'en sert, elle ne se supprime pas.",
+            "`[fichiers]`, `[valeurs]` ou les deux. 256 Kio au plus, en texte UTF-8.",
+        ],
+        example: r#"api = "ruche/v1"
+kind = "config"
+name = "reglages"
+namespace = "maison/site"
+
+[fichiers]
+"app.conf" = """
+port = 8080
+langue = fr
+"""
+
+[valeurs]
+LANGUE = "fr"
+"#,
+        fields: CONFIG,
     },
 ];
 
@@ -1068,8 +1157,7 @@ pub static NOTIONS: [Notion; 3] = [
 ];
 
 /// Autres mots de Kubernetes, et où en lire l'équivalent.
-const FROM_KUBE: [(&str, &str); 9] = [
-    ("ConfigMap", "service.env"),
+const FROM_KUBE: [(&str, &str); 8] = [
     ("emptyDir", "service.tmpfs"),
     ("livenessProbe", "service.probe"),
     ("readinessProbe", "service.probe"),

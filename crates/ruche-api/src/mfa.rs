@@ -117,6 +117,16 @@ impl std::fmt::Debug for Mfa {
     }
 }
 
+/// Un téléphone inscrit, reconnu à son secret scellé.
+#[derive(PartialEq, Eq)]
+pub struct Telephone(Vec<u8>);
+
+impl std::fmt::Debug for Telephone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telephone")
+    }
+}
+
 fn blob(person: &Name) -> String {
     format!("mfa/{person}")
 }
@@ -202,14 +212,20 @@ impl Mfa {
 
     /// Vérifie un code. Le nouvel état (code consommé, échec compté) est
     /// enregistré avant de répondre.
-    pub async fn verify(&self, person: &Name, code: &str) -> Result<(), MfaRefusal> {
+    pub async fn verify(&self, person: &Name, code: &str) -> Result<Telephone, MfaRefusal> {
         let _g = self.lock.lock().await;
         let mut s = self.load(person)?;
         let sealed = s.secret.clone().ok_or(MfaError::NotEnrolled)?;
         let secret = self.open(person, &sealed)?;
         let r = mfa::check(&mut s, &secret, code, (self.clock)());
         self.save(person, &s).await?;
-        Ok(r?)
+        r?;
+        Ok(Telephone(sealed))
+    }
+
+    /// Téléphone inscrit en ce moment.
+    pub(crate) fn telephone(&self, person: &Name) -> Option<Telephone> {
+        self.load(person).ok()?.secret.map(Telephone)
     }
 
     /// Oublie le second facteur d'une personne.

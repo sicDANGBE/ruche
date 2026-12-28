@@ -13,5 +13,8 @@ toml_edit.workspace = true
 thiserror.workspace = true
 ruche-core.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

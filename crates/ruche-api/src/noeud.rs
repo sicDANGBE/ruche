@@ -377,6 +377,9 @@ pub(crate) async fn card(
     };
     // Donner une adresse la retient, et corrige le registre : cela se trace.
     if !a.adresses.is_empty() {
+        if let Err(r) = crate::acces::garde_grave(ctx, id, ACTION).await {
+            return r;
+        }
         return mener(ctx, id, ACTION, "plateforme".into(), |n| async move {
             n.carte(a.adresses).await
         })

@@ -30,6 +30,8 @@ resources = {{ cpu = "1", memory = "2Gi" }}
 probe = {{ {p}, interval = "1s", timeout = "1s", failures = 1, start_period = "1s" }}
 secrets = {{ x = "/run/secrets/x" }}
 load = {{ command = ["/e"] }}
+env_de = ["y"]
+configs = {{ x = "/i" }}
 [env]
 X = {{ secret = "f" }}
 [volumes]
@@ -79,10 +81,17 @@ sources_tcp = ["192.0.2.0/24"]
 debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] }}
 "#
         )],
-        Kind::Personne => vec!["namespace = \"plateforme\"\nuid = 1\n".to_owned()],
+        Kind::Personne => vec![
+            "namespace = \"plateforme\"\nuid = 1\n".to_owned(),
+            "namespace = \"plateforme\"\nuid = 1\ncles = [\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]\n".to_owned(),
+            "namespace = \"plateforme\"\ncles = [\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]\n".to_owned(),
+        ],
         Kind::Droit => {
             vec!["namespace = \"a\"\npersonne = \"b\"\ndroits = [\"admin\"]\n".to_owned()]
         }
+        Kind::Config => vec![
+            "namespace = \"a\"\n[fichiers]\nx = \"b\"\n[valeurs]\nX = \"b\"\n".to_owned(),
+        ],
     };
     let doc = |b: &String| format!("{HEAD}kind = \"{kind}\"\n{b}").parse().unwrap();
     bodies.iter().map(doc).collect()
@@ -310,7 +319,7 @@ fn kubernetes_words_lead_somewhere() {
     }
     assert_eq!(from_kube("pods"), Some("instance"));
     assert_eq!(from_kube("ingress"), Some("porte"));
-    assert_eq!(from_kube("ConfigMap"), Some("service.env"));
+    assert_eq!(from_kube("ConfigMap"), Some("config"));
     assert_eq!(from_kube("livenessProbe"), Some("service.probe"));
     assert_eq!(from_kube("autre"), None);
 }
@@ -325,8 +334,10 @@ fn unknown_field_message_points_to_a_real_help_page() {
             let Some((_, rest)) = text.split_once("`ruche explain ") else {
                 // `[env]` et `[secrets]` acceptent tout nom.
                 assert!(
-                    path.iter()
-                        .any(|p| matches!(*p, "env" | "secrets" | "volumes")),
+                    path.iter().any(|p| matches!(
+                        *p,
+                        "env" | "secrets" | "volumes" | "configs" | "fichiers" | "valeurs"
+                    )),
                     "{text}"
                 );
                 continue;
@@ -462,7 +473,11 @@ fn row(prefix: &str, f: &Field) -> String {
 /// Objets du premier niveau : par ligne, le fichier TOML et ce que l'état en
 /// garde, en JSON.
 fn level_1() -> Vec<(String, String)> {
-    let lines = include_str!("niveaux/1.jsonl").lines();
+    objects(include_str!("niveaux/1.jsonl"))
+}
+
+fn objects(jsonl: &str) -> Vec<(String, String)> {
+    let lines = jsonl.lines();
     lines.map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
@@ -470,9 +485,10 @@ fn level_1() -> Vec<(String, String)> {
 /// écrit : donner au champ neuf `#[serde(default, skip_serializing_if = "…")]`.
 /// Ne pas refaire le fichier.
 #[test]
-fn level_1_objects_are_written_the_same() {
-    assert!(level_1().len() >= Kind::ALL.len());
-    for (toml, json) in level_1() {
+fn objects_of_each_level_are_written_the_same() {
+    let level_2 = objects(include_str!("niveaux/2.jsonl"));
+    assert!(level_2.len() >= Kind::ALL.len());
+    for (toml, json) in level_1().into_iter().chain(level_2) {
         let o: Object = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json} : {e}"));
         assert_eq!(serde_json::to_string(&o).unwrap(), json);
         let lu = load(Path::new("t.toml"), &toml).unwrap().object;
@@ -496,7 +512,7 @@ fn every_later_field_states_its_level() {
     }
 }
 
-/// A écrit `niveaux/1.jsonl` ; sert de modèle pour le prochain niveau.
+/// A écrit `niveaux/2.jsonl` ; sert de modèle pour le prochain niveau.
 #[test]
 #[ignore = "écrit les objets de référence d'un niveau"]
 fn write_the_reference_objects() {
@@ -508,6 +524,6 @@ fn write_the_reference_objects() {
             texte.push('\n');
         }
     }
-    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/1.jsonl");
+    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/2.jsonl");
     std::fs::write(f, texte).unwrap();
 }
