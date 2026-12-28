@@ -114,6 +114,12 @@ impl Noyau {
         }
     }
 
+    /// Dernier montage du périphérique `nom`, s'il est encore au journal.
+    fn monte(&self, nom: &str) -> Option<u64> {
+        let dit = format!("({nom}): mounted filesystem");
+        self.quand(|t| t.contains(&dit)).into_iter().max()
+    }
+
     /// Erreurs de transmission du port `ata3`.
     fn cable(&self, port: &str) -> Vec<u64> {
         self.quand(|t| {
@@ -552,16 +558,39 @@ fn place(
         return b.non_vu(Disque, "lecture des données : réservée à root");
     }
     let boucle = n.map(|n| n.erreurs(&c.dev)).unwrap_or_default();
-    let recentes = boucle
-        .iter()
-        .any(|a| m.maintenant().saturating_sub(*a) < JOUR);
-    if !cause && !plein && (s.illisible.is_some() || recentes) {
+    let il_y_a = |a: u64| m.maintenant().saturating_sub(a);
+    // `loop0` est un nom qui resert : avant le dernier montage, c'était
+    // peut-être un autre fichier, sur un autre disque.
+    let monte = n.and_then(|n| n.monte(&c.dev)).unwrap_or(0);
+    let (avant, boucle): (Vec<u64>, Vec<u64>) = boucle.into_iter().partition(|a| *a < monte);
+    let derniere = |l: &[u64]| l.iter().max().map(|a| il_y_a(*a)).filter(|a| *a < JOUR);
+    let recentes = derniere(&boucle);
+    if let (Some(age), None, None) = (derniere(&avant), recentes, &s.illisible)
+        && !cause
+        && !plein
+    {
+        b.constats.push(
+            Constat::new("W1601", Disque, "erreurs de lecture avant le dernier montage du disque de Ruche")
+                .detail(format!(
+                    "{} sur {}, la dernière il y a {} ; aucune depuis le montage, il y a {}.",
+                    nombre(avant.len(), "erreur", "erreurs"),
+                    c.dev,
+                    duree(age),
+                    duree(il_y_a(monte))
+                ))
+                .detail("Si Ruche était alors sur un autre disque, elles viennent de lui, et celui-ci n'est pas en cause.")
+                .remede("si vous n'avez pas changé de disque, copiez les données : ".to_owned() + GUIDE + "#disque-en-panne")
+                .remede("pour en avoir le cœur net : `sudo ruche test disque --complet` relit tout"),
+        );
+    }
+    if !cause && !plein && (s.illisible.is_some() || recentes.is_some()) {
         let vu = match &s.illisible {
             Some(e) => format!("Lecture refusée : {e}."),
             None => format!(
-                "{} sur {} dans le journal du noyau.",
+                "{} sur {} dans le journal du noyau, la dernière il y a {}.",
                 nombre(boucle.len(), "erreur", "erreurs"),
-                c.dev
+                c.dev,
+                duree(recentes.unwrap_or(0))
             ),
         };
         b.constats.push(
@@ -938,6 +967,27 @@ mod tests {
             r#"{"libre":4294967296,"total":9000,"a_prendre":8589934592}"#,
         );
         assert_eq!(codes(&t.bilan()), ["W1603"]);
+    }
+
+    /// Vu sur dsm01 : Ruche a quitté un SSD en panne, `loop0` a resservi.
+    #[test]
+    fn errors_from_before_the_mount_do_not_blame_this_disk() {
+        let monte = "EXT4-fs (loop0): mounted filesystem 1a-2b r/w with ordered data mode.";
+        let mut t = Dsm01::new();
+        t.dit(9000, "I/O error, dev loop0, sector 5 op 0x0:(READ)");
+        t.dit(8000, monte);
+        let b = t.bilan();
+        assert_eq!(codes(&b), ["W1601"], "{b:?}");
+        assert!(
+            b.constats[0].details[0].contains("il y a 2 h ; aucune"),
+            "{b:?}"
+        );
+        assert!(!format!("{b:?}").contains("uninstall"), "{b:?}");
+        // Une seule depuis : c'est bien lui.
+        t.dit(60, "I/O error, dev loop0, sector 5 op 0x0:(READ)");
+        let b = t.bilan();
+        assert_eq!(codes(&b), ["R1601"], "{b:?}");
+        assert!(b.constats[0].details[0].starts_with("1 erreur "), "{b:?}");
     }
 
     #[test]

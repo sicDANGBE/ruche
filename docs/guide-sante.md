@@ -48,7 +48,8 @@ Un disque qui renvoie des erreurs peut lâcher d'un moment à l'autre, et chaque
 5. Vérifiez vos bases avec leurs propres outils avant d'effacer l'ancien disque.
 
 Le compte de `doctor` porte sur le journal du noyau des 7 derniers jours, ou depuis le démarrage
-sur une machine sans journal conservé.
+sur une machine sans journal conservé. Si le fichier de Ruche a été remonté depuis les erreurs, `doctor`
+n'accuse plus le disque actuel : elles viennent peut-être de celui que vous avez quitté.
 
 ## Câble du disque
 
