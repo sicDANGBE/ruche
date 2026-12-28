@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::bus::{Bus, Event};
 use crate::ensemble;
 use crate::niveau;
+use crate::placement;
 use crate::signe::{self, Controle, Refus};
 
 /// Volume d'un service avec état, pour le jeton d'isolement.
@@ -398,6 +399,10 @@ impl Store {
     fn retirer(&mut self, key: ObjectKey, revision: u64) {
         if self.data.objects.remove(&key).is_some() {
             self.data.blobs.remove(&ensemble::blob(&key));
+            if key.kind == Kind::Service {
+                let choix = placement::choix(&key.namespace, &key.name);
+                self.data.blobs.remove(&choix);
+            }
             self.bus.publish(Event::Deleted { key, revision });
         }
     }

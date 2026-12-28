@@ -1,6 +1,6 @@
 //! Registre du cluster : machines admises, rôles, ordre de reprise.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use ruche_core::Name;
@@ -36,6 +36,9 @@ pub struct Registre {
     /// chacune ; `None` : jamais choisi, toutes le sont.
     #[serde(default)]
     pub entrees: Option<BTreeMap<u64, Vec<IpAddr>>>,
+    /// Machines où Ruche ne place rien de lui-même.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sans_auto: BTreeSet<u64>,
 }
 
 impl Registre {
@@ -56,6 +59,7 @@ impl Registre {
             }],
             ports: BTreeMap::new(),
             entrees: None,
+            sans_auto: BTreeSet::new(),
         }
     }
 
@@ -219,6 +223,7 @@ impl Registre {
         self.ordre.retain(|i| *i != id);
         self.machines.retain(|m| m.id != id);
         self.ports.remove(&id);
+        self.sans_auto.remove(&id);
         if let Some(e) = &mut self.entrees {
             e.remove(&id);
         }
@@ -253,6 +258,17 @@ impl Registre {
         };
         self.revision += 1;
         true
+    }
+
+    /// Laisse Ruche placer des services sur cette machine, ou non ; faux si
+    /// c'est déjà le cas.
+    pub fn laisser_placer(&mut self, id: u64, oui: bool) -> bool {
+        let change = match oui {
+            true => self.sans_auto.remove(&id),
+            false => self.sans_auto.insert(id),
+        };
+        self.revision += u64::from(change);
+        change
     }
 
     /// Change les adresses d'une machine ; faux si rien ne change. Un port

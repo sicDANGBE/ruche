@@ -24,6 +24,7 @@ pub struct Nouveaute {
 /// pour une valeur) et nouveauté qu'il emploie.
 const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Service.node", neuf("node", 2)),
+    ("Service.ailleurs", neuf("ailleurs", 2)),
     ("Personne.node", neuf("node", 2)),
     ("Config", neuf("config", 2)),
     ("Service.configs", neuf("configs", 2)),

@@ -1828,7 +1828,7 @@ impl Cluster {
         let services = etat.list(Kind::Service, None).into_iter();
         services
             .filter_map(|v| match &v.value {
-                Object::Service(s) if r.place(s.node.as_ref()).is_none() => {
+                Object::Service(s) if ruche_state::machine(&etat, r, s).is_none() => {
                     Some(format!("{}/{}", s.namespace, s.name))
                 }
                 _ => None,
@@ -2488,6 +2488,9 @@ impl Noeuds for Cluster {
     }
     fn memoire(&self, nom: &str) -> Option<u64> {
         self.memoire_de(nom)
+    }
+    fn offres(&self) -> Vec<ruche_api::Offre> {
+        self.offres()
     }
 }
 

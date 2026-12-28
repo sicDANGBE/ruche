@@ -336,7 +336,14 @@ pub(crate) const SERVICE: &[Field] = &[
         Type::Name,
         Optional,
         "\"pc\"",
-        "machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md).",
+        "machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, Ruche choisit celle qui a le plus de place, et en change si elle ne répond plus. Un service avec des volumes, lui, va sur le maître choisi et n'en bouge jamais seul : [guide du cluster](guide-cluster.md).",
+    ),
+    field(
+        "ailleurs",
+        Type::Bool,
+        Or("false"),
+        "true",
+        "avec `node` : le service peut tourner sur une autre machine quand la sienne ne répond plus ou n'a plus la place ; il y revient ensuite. Refusé avec des volumes.",
     ),
     field(
         "ports",

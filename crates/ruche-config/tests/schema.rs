@@ -55,6 +55,9 @@ trace = { url = "https://s3.example/c", region = "d", identifiant = "e", secret 
             probe("http = \"/\", port = 80"),
             probe("tcp = true, port = 80"),
             probe("exec = [\"/h\"]"),
+            format!(
+                "namespace = \"a/b\"\nnode = \"h\"\nailleurs = true\nimage = {{ ref = \"{IMAGE}\" }}\nresources = {{ cpu = \"1\", memory = \"64Mi\" }}\nprobe = {{ tcp = true, port = 80 }}\n"
+            ),
         ],
         Kind::Porte => [
             r#"type = "https", chemin = "/a", http = "clair""#,

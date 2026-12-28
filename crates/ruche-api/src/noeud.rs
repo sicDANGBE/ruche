@@ -200,6 +200,12 @@ pub struct EtatMachine {
     pub services: Option<BTreeMap<String, ServiceView>>,
     /// Sa mémoire, en octets.
     pub memoire: Option<u64>,
+    /// Ses processeurs.
+    #[serde(default)]
+    pub processeurs: Option<u32>,
+    /// Leur sorte : `x86_64`, `aarch64`.
+    #[serde(default)]
+    pub sorte: String,
     /// Ses sites mal protégés par le DNS.
     #[serde(default)]
     pub caa: BTreeMap<String, CaaVu>,
@@ -348,6 +354,10 @@ pub trait Noeuds: Send + Sync {
     /// Mémoire d'une machine, si elle l'a déjà dite.
     fn memoire(&self, _nom: &str) -> Option<u64> {
         None
+    }
+    /// Ce que chaque machine peut recevoir ; vide hors d'un cluster.
+    fn offres(&self) -> Vec<crate::Offre> {
+        vec![]
     }
 }
 

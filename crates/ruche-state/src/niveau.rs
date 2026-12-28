@@ -24,6 +24,12 @@ const ENTREES: Nouveaute = Nouveaute {
     niveau: 2,
 };
 
+/// Réécrit par une version qui ne le connaît pas, le registre l'oublierait.
+const AUTO: Nouveaute = Nouveaute {
+    champ: "node auto",
+    niveau: 2,
+};
+
 const LOT: Nouveaute = Nouveaute {
     champ: "apply --ensemble",
     niveau: 2,
@@ -118,7 +124,10 @@ pub(crate) fn preparer(s: &Store, moi: u64, cmd: &Command) -> Result<Option<Comm
         _ => return Ok(None),
     };
     let registre = blobs.into_iter().find_map(|(k, v)| Registre::du_blob(k, v));
-    let entrees = registre.filter(|r| r.entrees.is_some()).map(|_| ENTREES);
+    let entrees = registre.and_then(|r| match r.entrees {
+        Some(_) => Some(ENTREES),
+        None => (!r.sans_auto.is_empty()).then_some(AUTO),
+    });
     // Le premier registre nomme des machines jamais vues. Trop vieilles, elles
     // ne recevront pas de copie de ce niveau.
     monter(s, moi, entrees, false)

@@ -6,6 +6,7 @@
 
 mod acces;
 mod audit;
+mod choix;
 mod client;
 mod debug;
 mod images;
@@ -23,6 +24,7 @@ mod session;
 
 pub use acces::{Acces, serve_remote};
 pub use audit::{FileTrail, Kept, Trail, TrailError, Verifie, scope};
+pub use choix::{Offre, choisir};
 pub use client::{ApiClient, ClientError, Distant, SessionStream, Tuyau};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use images::{Admitted, Harden, Hardened, Images, NoImages};

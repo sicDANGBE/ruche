@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Weak;
 use std::time::Duration;
 
-use ruche_api::{CaaVu, EtatMachine, EtatRecu};
+use ruche_api::{CaaVu, EtatMachine, EtatRecu, Offre};
 use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath};
 use ruche_lien::{Machine, Role};
@@ -45,6 +45,10 @@ impl Cluster {
         Ok(EtatMachine {
             services: o.services(),
             memoire: o.memory(),
+            processeurs: std::thread::available_parallelism()
+                .ok()
+                .and_then(|n| u32::try_from(n.get()).ok()),
+            sorte: std::env::consts::ARCH.into(),
             caa: verrou(&self.caa).clone(),
         })
     }
@@ -130,6 +134,31 @@ impl Cluster {
     pub(super) fn memoire_de(&self, nom: &str) -> Option<u64> {
         let id = self.registre.lire()?.nommee(nom)?.id;
         verrou(&self.releves).get(&id)?.etat.memoire
+    }
+
+    /// Ce que chaque machine peut recevoir.
+    pub(super) fn offres(&self) -> Vec<Offre> {
+        let (Ok(vue), Some(r)) = (self.state.vue(), self.registre.lire()) else {
+            return vec![];
+        };
+        let reliees = self.reliees();
+        let mut offres = Vec::new();
+        for m in &r.machines {
+            let ici = m.id == vue.id;
+            let etat = match ici {
+                true => self.etat_ici().ok(),
+                false => verrou(&self.releves).get(&m.id).map(|r| r.etat.clone()),
+            };
+            let etat = etat.unwrap_or_default();
+            offres.push(Offre {
+                id: m.id,
+                presente: ici || reliees.contains(&m.id),
+                memoire: etat.memoire,
+                processeurs: etat.processeurs,
+                sorte: etat.sorte,
+            });
+        }
+        offres
     }
 
     /// Chez le maître : les services déménagés dont la nouvelle machine a pris
@@ -235,8 +264,7 @@ mod tests {
                     .into_iter()
                     .collect(),
             ),
-            memoire: None,
-            caa: BTreeMap::new(),
+            ..EtatMachine::default()
         };
         assert!(!arrive(&etat, &s, &la_bas(None)), "pas encore vu");
         assert!(!arrive(&etat, &s, &la_bas(Some(0))), "démarre");

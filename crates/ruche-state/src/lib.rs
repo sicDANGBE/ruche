@@ -21,7 +21,7 @@ pub use local::Local;
 pub use niveau::{Annonce, NIVEAU, PLANCHER, TropTot};
 pub use noeud::{DiskStats, Forme, Lecture, Options, StateError, StateNode, Vue};
 pub use pairs::{MESSAGES, Pairs};
-pub use placement::{Place, Placement};
+pub use placement::{Place, Placement, choisie, machine};
 pub use raft::TypeConfig;
 pub use registre::Registre;
 pub use signe::Refus;

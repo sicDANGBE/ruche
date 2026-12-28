@@ -435,6 +435,24 @@ fn a_service_and_a_person_may_name_their_machine() {
 }
 
 #[test]
+fn elsewhere_needs_a_machine_and_no_data() {
+    let lire = |plus: &str, fin: &str| {
+        load_str(&(service(PROBE).replace("namespace = ", &format!("{plus}\nnamespace = ")) + fin))
+    };
+    let lu = |plus: &str| match lire(plus, "").unwrap().object {
+        Object::Service(s) => (s.ailleurs, s.se_place()),
+        _ => panic!(),
+    };
+    assert_eq!(lu(""), (false, true));
+    assert_eq!(lu("node = \"pc\""), (false, false));
+    let ailleurs = "node = \"pc\"\nailleurs = true";
+    assert_eq!(lu(ailleurs), (true, true));
+    let volume = "\n[volumes.d]\npath = \"/d\"\n";
+    assert_eq!(codes(&lire(ailleurs, volume).unwrap_err()), ["R0217"]);
+    assert_eq!(codes(&lire("ailleurs = true", "").unwrap_err()), ["R0217"]);
+}
+
+#[test]
 fn people_live_in_the_platform_and_are_not_root() {
     let Object::Personne(p) = load_str(&doc("personne", "plateforme", "uid = 1001\n"))
         .unwrap()

@@ -390,7 +390,7 @@ fn sur(ctx: &ApiContext, key: &ObjectKey) -> Result<Option<String>, Box<Response
     let Some(Object::Service(s)) = etat.get(key).map(|v| &v.value) else {
         return Ok(None);
     };
-    let Some(m) = registre.place(s.node.as_ref()) else {
+    let Some(m) = ruche_state::machine(&etat, &registre, s) else {
         let msg = format!("la machine de `{key}` n'est plus dans le cluster");
         let aide = "choisissez-lui une machine avec `node`, puis `ruche apply`";
         return Err(Box::new(coded(
@@ -454,34 +454,43 @@ pub(crate) fn still_stopped(
 }
 
 /// Un dixième de la machine, entre 256 Mio et 1 Gio, pour le système et Ruche.
-fn system_share(total: u64) -> u64 {
+pub(crate) fn system_share(total: u64) -> u64 {
     (total / 10).clamp(256 << 20, 1 << 30)
 }
 
 /// Les services lancés peuvent-ils demander ensemble plus que la machine n'a ?
-/// Dit seulement quand cette déclaration en promet davantage. Un avertissement
+/// `state` a déjà la nouvelle déclaration. Dit seulement quand elle en promet
+/// davantage. Un avertissement
 /// et non un refus : une limite n'est pas toujours atteinte.
-pub(crate) fn overpromised(ctx: &ApiContext, new: &ServiceSpec) -> Option<Diagnostic> {
-    let state = ctx.state.read();
-    let places = ctx.state.placement(&state);
+pub(crate) fn overpromised(
+    ctx: &ApiContext,
+    state: &Store,
+    new: &ServiceSpec,
+) -> Option<Diagnostic> {
+    let places = ctx.state.placement(state);
     if state.stopped(&new.namespace, &new.name).is_some() {
         return None;
     }
-    let sur = places.de(&state, new).and_then(|p| p.machine);
+    let sur = places.de(state, new).and_then(|p| p.machine);
     let total = match &places {
         Placement::Cluster { moi, registre } if sur != Some(*moi) => {
             ctx.noeuds.memoire(registre.numero(sur?)?.nom.as_str())?
         }
         _ => ctx.operator.memory()?,
     };
-    let (mut others, mut before) = (0u64, 0u64);
+    let before = match stored(ctx, &key(&new.namespace, &new.name)) {
+        Some(Object::Service(s)) => s.resources.memory.0,
+        _ => 0,
+    };
+    let mut others = 0u64;
     for v in state.list(Kind::Service, None) {
         let Object::Service(s) = &v.value else {
             continue;
         };
         if s.namespace == new.namespace && s.name == new.name {
-            before = s.resources.memory.0;
-        } else if places.de(&state, s).and_then(|p| p.machine) == sur
+            continue;
+        }
+        if places.de(state, s).and_then(|p| p.machine) == sur
             && state.stopped(&s.namespace, &s.name).is_none()
         {
             others = others.saturating_add(s.resources.memory.0);

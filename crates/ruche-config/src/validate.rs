@@ -824,6 +824,8 @@ fn service_obj(
         .collect();
     let configs = config_dirs(cx, r, &hidden);
     let env_from = env_from(cx, root);
+    let node = node(cx, root);
+    let ailleurs = ailleurs(cx, root, node.is_some(), !volumes.is_empty());
 
     Some(Object::Service(ServiceSpec {
         name: name?,
@@ -844,7 +846,8 @@ fn service_obj(
         command,
         args,
         load,
-        node: node(cx, root),
+        node,
+        ailleurs,
         configs,
         env_from,
         config_files: BTreeMap::new(),
@@ -1464,6 +1467,21 @@ fn personne_obj(
 /// Machine choisie. Seul le cluster sait si elle existe.
 fn node(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Name> {
     cx.parsed(root, "node", "node = \"pc\"", false)
+}
+
+/// `ailleurs = true` : une autre machine si la sienne manque.
+fn ailleurs(cx: &mut Cx<'_>, root: &Sec<'_>, node: bool, volumes: bool) -> bool {
+    let oui = cx.opt_bool(root, "ailleurs").unwrap_or(false);
+    let span = Cx::item_span(root, "ailleurs");
+    if oui && volumes {
+        cx.err("R0217", "`ailleurs` sur un service qui a des volumes", span)
+            .help = Some("il partirait sans ses données : retirez `ailleurs`".into());
+    } else if oui && !node {
+        cx.err("R0217", "`ailleurs` sans `node`", span).help = Some(
+            "sans `node`, Ruche choisit déjà la machine : retirez `ailleurs`, ou dites laquelle vous préférez avec `node`".into(),
+        );
+    }
+    oui
 }
 
 /// Clés d'une personne : le PC, une de secours, et de quoi en changer.

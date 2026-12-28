@@ -862,7 +862,9 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     let mut refused = (ctx.validate)(&ctx.state.read(), &object);
     if let Object::Service(s) = &object {
         // Avant l'image : inutile de la tirer pour une machine inconnue.
-        refused.extend(placement(ctx, &mut s.clone()).err().map(|d| *d));
+        let mut s = s.clone();
+        let offres = offres(ctx);
+        refused.extend(placement(ctx, offres.as_deref(), &mut s).err().map(|d| *d));
     }
     let mut exceptions = vec![];
     match &mut object {
@@ -884,7 +886,6 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
                 exceptions = a.exceptions;
                 warnings.extend(a.warnings);
                 warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
-                warnings.extend(crate::services::overpromised(ctx, s));
             }
             Err(d) => refused = d,
         },
@@ -921,30 +922,116 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             None,
         );
     }
-    if let Object::Service(s) = &mut object {
-        let avant = match placement(ctx, s) {
-            Ok(c) => c,
+    if let Object::Service(s) = &object {
+        let offres = offres(ctx);
+        let mut s = s.clone();
+        let essai = match placement(ctx, offres.as_deref(), &mut s) {
+            Ok(essai) => essai,
             // Le cluster a changé depuis le premier contrôle.
             Err(d) => return coded(StatusCode::CONFLICT, d.code, d.message, d.help.as_deref()),
         };
-        warnings.extend(crate::placer::sans_machine(&ctx.state.read(), s));
-        warnings.extend(crate::placer::nom_coupe(&ctx.state.read(), s));
-        // Sans effet tant que la déclaration n'est pas écrite.
-        if let Some(c) = avant
-            && let Err(e) = ctx.state.write(c).await
-        {
-            return crate::noeud::ecriture_refusee(&e);
+        // Vus de l'état tel qu'il sera.
+        let mut etat = ctx.state.read().copie();
+        for c in essai.avant {
+            etat.essayer(c);
         }
+        etat.essayer(Command::Put(Box::new(Object::Service(s.clone()))));
+        warnings.extend(crate::services::overpromised(ctx, &etat, &s));
+        warnings.extend(crate::placer::sans_machine(&etat, &s));
+        warnings.extend(crate::placer::nom_coupe(&etat, &s));
     }
     put(ctx, id, "apply", object, exceptions, shown(warnings)).await
 }
 
+/// Ce que chaque machine peut recevoir ; `None` : l'une d'elles ne saurait pas
+/// lire un choix de machine.
+fn offres(ctx: &ApiContext) -> Option<Vec<crate::Offre>> {
+    let lot = Command::Lot {
+        attendu: 0,
+        objets: vec![],
+        retires: vec![],
+        blobs: vec![],
+    };
+    ctx.state.admet(&lot).ok()?;
+    Some(ctx.noeuds.offres())
+}
+
+/// Ce qui s'écrit avec un service, contrôlé sur une révision.
+struct Essai {
+    revision: u64,
+    avant: Vec<Command>,
+}
+
 fn placement(
     ctx: &ApiContext,
+    offres: Option<&[crate::Offre]>,
     s: &mut ruche_config::ServiceSpec,
-) -> Result<Option<Command>, Box<ruche_config::Diagnostic>> {
+) -> Result<Essai, Box<ruche_config::Diagnostic>> {
     let etat = ctx.state.read();
-    crate::placer::placer(&etat, &ctx.state.placement(&etat), s)
+    let avant = crate::placer::placer(&etat, &ctx.state.placement(&etat), offres, s)?;
+    Ok(Essai {
+        revision: etat.revision(),
+        avant,
+    })
+}
+
+/// Essais d'une écriture que d'autres devancent.
+const REPRISES: usize = 20;
+
+/// Écrit un objet. Un service s'écrit d'un coup avec la machine choisie, sur
+/// l'état où elle l'a été : deux machines ne choisissent pas chacune la leur.
+async fn ecrire(ctx: &ApiContext, object: Object) -> Result<u64, Response<Body>> {
+    let Object::Service(voulu) = object else {
+        return match ctx.state.write(Command::Put(Box::new(object))).await {
+            Ok(Applied::Put { revision }) => Ok(revision),
+            Ok(other) => Err(inattendue(&other)),
+            Err(e) => Err(crate::noeud::ecriture_refusee(&e)),
+        };
+    };
+    let offres = offres(ctx);
+    for _ in 0..REPRISES {
+        let mut s = voulu.clone();
+        let essai = placement(ctx, offres.as_deref(), &mut s)
+            .map_err(|d| coded(StatusCode::CONFLICT, d.code, d.message, d.help.as_deref()))?;
+        let objet = Object::Service(s);
+        let cmd = match essai.avant.is_empty() {
+            true => Command::Put(Box::new(objet)),
+            false => Command::Lot {
+                attendu: essai.revision,
+                objets: vec![objet],
+                retires: vec![],
+                blobs: (essai.avant.into_iter())
+                    .filter_map(|c| match c {
+                        Command::PutBlob { key, value } => Some((key, value)),
+                        _ => None,
+                    })
+                    .collect(),
+            },
+        };
+        match ctx.state.write(cmd).await {
+            Ok(Applied::Put { revision } | Applied::Lot { revision }) => return Ok(revision),
+            // L'état de cette machine suit celui du maître d'un instant.
+            Ok(Applied::Perime { .. }) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Ok(other) => return Err(inattendue(&other)),
+            Err(e) => return Err(crate::noeud::ecriture_refusee(&e)),
+        }
+    }
+    Err(coded(
+        StatusCode::CONFLICT,
+        "R1534",
+        "l'état du cluster change sans cesse : rien n'a été écrit",
+        Some("relancez `ruche apply`"),
+    ))
+}
+
+fn inattendue(r: &Applied) -> Response<Body> {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("réponse inattendue : {r:?}"),
+        None,
+    )
 }
 
 /// Écrit un objet déjà contrôlé : secrets chiffrés, trace, puis état.
@@ -1008,8 +1095,8 @@ pub(crate) async fn put(
             json!({ "key": target, "revision": old.revision, "avertissements": warnings }),
         );
     }
-    match ctx.state.write(Command::Put(Box::new(object))).await {
-        Ok(Applied::Put { revision }) => {
+    match ecrire(ctx, object).await {
+        Ok(revision) => {
             // Une clé retirée puis remise redemande un code.
             if let Some((p, cles)) = &cles {
                 ctx.acces.oublier(p, cles);
@@ -1026,14 +1113,9 @@ pub(crate) async fn put(
                 json!({ "key": target, "revision": revision, "avertissements": warnings }),
             )
         }
-        Ok(other) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("réponse inattendue : {other:?}"),
-            None,
-        ),
-        Err(e) => {
+        Err(r) => {
             note(ctx, id, action, &target, Outcome::Erreur).await;
-            crate::noeud::ecriture_refusee(&e)
+            r
         }
     }
 }
