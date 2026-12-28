@@ -1649,6 +1649,8 @@ impl Cluster {
     async fn tour_de_veille(&self, m: &mut Memoire) -> Result<(), String> {
         self.suivre_etat().await?;
         let Some(r) = self.registre.lire().filter(|r| !r.attend()) else {
+            // Seule aussi, elle inscrit la fin d'une mise à jour demandée du poste.
+            self.suivre_maj(false);
             return Ok(());
         };
         let v = self.state.vue().map_err(|e| e.to_string())?;
@@ -2512,6 +2514,15 @@ impl Noeuds for Cluster {
     }
     fn maj(&self, suspendre: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(self.regler_maj(suspendre))
+    }
+    fn version(&self) -> ruche_api::Version {
+        self.dire_version()
+    }
+    fn publiee(&self) -> BoxFuture<'_, Result<ruche_api::Publiee, NoeudError>> {
+        Box::pin(maj::publiee())
+    }
+    fn mettre_a_jour(&self, vers: String) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(self.demander_maj(vers))
     }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(self.sauver())

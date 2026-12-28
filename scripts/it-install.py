@@ -648,6 +648,15 @@ def code_du_telephone(secret):
     return f"{n % 10**6:06}"
 
 
+def publications():
+    """Le démon cherche ses versions ici."""
+    reglage = "/etc/systemd/system/ruche.service.d/essai.conf"
+    with open(reglage, "w", encoding="utf-8") as f:
+        f.write(f"[Service]\nEnvironment=RUCHE_URL=http://127.0.0.1:{PORT} RUCHE_CLES={SUIVANTE}/cle.pub\n")
+    sh("systemctl daemon-reload && systemctl restart ruche")
+    return reglage
+
+
 def sans_ssh(ligne, dossier):
     """Le poste est ici un simple dossier personnel, avec sa clé."""
     poste = "/tmp/poste"
@@ -691,6 +700,20 @@ def sans_ssh(ligne, dossier):
     assert "a déjà sa clé maître" in sh(f"{base} --admin {cle}", 1)
     attendre("entrée à part reliée", lambda: "R1615" not in sh("ruche doctor", None))
     assert demon("ruche-entree")
+
+    print("== mise à jour depuis le poste")
+    publier()
+    reglage = publications()
+    attendre("Ruche a repris sa clé", ouvert)
+    avant = demon()
+    # Un code ne sert qu'une fois : attendre le suivant.
+    time.sleep(31 - time.time() % 30)
+    sh(f"{env} --sur {nom} mfa code", 0, code_du_telephone(secret))
+    r = sh(f"{env} --sur {nom} update")
+    print(r)
+    assert f"est en Ruche {DERNIERE[1:]}" in r and demon() != avant and ouvert()
+    attendre("fin inscrite", lambda: "maj-fin" in sh("cat /var/lib/ruche/audit.log"))
+    os.remove(reglage)
     effacer()
 
     print("== machine neuve qui rejoint un cluster, sans terminal")
@@ -717,6 +740,18 @@ def sans_ssh(ligne, dossier):
         assert "vps" in sh(f"{ouverte} --rejoindre {carte}"), "relancer ne change rien"
         r = sh(f"ruche install {HTTPS.replace('127.0.0.1', ip).replace(':443', ':444')}", 0, "")
         assert "à jour" in r and "unlock" not in r, r
+
+        print("== un témoin, toujours verrouillé, se met à jour sur demande")
+        api = "curl -s --unix-socket /run/ruche/api.sock http://ruche/v1"
+        reglage = publications()
+        attendre("témoin relié", lambda: json.loads(sh(f"{api}/status", None) or "{}").get("temoin"))
+        avant = demon()
+        r = sh(f"""{api}/maj -d '{{"version": "{DERNIERE[1:]}"}}'""")
+        assert r == "{}", r
+        attendre("finie", lambda: '"en_cours"' not in (sh(f"{api}/maj", None) or '"en_cours"'), 200)
+        r = sh(f"{api}/maj")
+        assert '"faite"' in r and demon() != avant, r
+        os.remove(reglage)
     finally:
         p.terminate()
         p.wait()

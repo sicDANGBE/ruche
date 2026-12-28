@@ -350,7 +350,7 @@ fn exige(method: &Method, segs: &[&str]) -> Option<u64> {
         // Donner une adresse à la carte demande plus : voir `noeud::card`.
         (_, ["noeuds", "carte"]) => Some(SESSION),
         (_, ["acces", ..]) => Some(GRAVE),
-        (_, ["rekey" | "mfa" | "noeuds" | "rejoindre", ..]) => Some(GRAVE),
+        (_, ["rekey" | "mfa" | "maj" | "noeuds" | "rejoindre", ..]) => Some(GRAVE),
         (_, ["objects", kind, ..]) if Kind::parse(kind).is_some_and(grave) => Some(GRAVE),
         _ => Some(SESSION),
     }
@@ -463,7 +463,7 @@ fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response
         return Err(coded(
             StatusCode::FORBIDDEN,
             "R1809",
-            "un robot ne touche ni aux personnes, ni aux droits, ni aux machines",
+            "un robot ne touche ni aux personnes, ni aux droits, ni aux machines, ni à Ruche",
             Some("faites-le avec votre propre clé"),
         ));
     }

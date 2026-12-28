@@ -59,6 +59,7 @@ sudo ruche update
 | Commande | Effet |
 |---|---|
 | `sudo ruche update` | passe à la dernière version publiée |
+| `ruche --sur dsm01 update` | met à jour dsm01 [depuis votre poste](guide-acces-distant.md#mettre-ruche-à-jour) |
 | `ruche update --verifier` | dit s'il y en a une plus récente, sans rien modifier |
 | `sudo ruche update 0.4.1` | passe à cette version |
 

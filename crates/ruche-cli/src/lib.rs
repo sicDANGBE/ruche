@@ -15,6 +15,7 @@ mod install;
 mod journal;
 mod load;
 mod logs;
+mod maj;
 mod master;
 mod mfa;
 mod monitor;
@@ -105,6 +106,7 @@ pub enum Commande {
   sudo ruche update                        passe à la dernière version
   ruche update --verifier                  dit s'il y en a une plus récente
   sudo ruche update 0.4.1                  passe à cette version
+  ruche --sur dsm01 update                 met à jour dsm01 depuis votre poste
   sudo ruche update --suspendre            garde les autres machines où elles en sont
   sudo ruche update --reprendre            les fait suivre à nouveau")]
     Update(UpdateArgs),
@@ -563,7 +565,6 @@ impl Commande {
         matches!(
             self,
             Commande::Install(_)
-                | Commande::Update(_)
                 | Commande::Doctor(_)
                 | Commande::Test { .. }
                 | Commande::Uninstall(_)
@@ -985,13 +986,13 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     };
     Some(match &cli.command {
         Commande::Install(_)
-        | Commande::Update(_)
         | Commande::Uninstall(_)
         | Commande::Check { .. }
         | Commande::Doctor(_)
         | Commande::Test { .. }
         | Commande::Server { .. } => return None,
-        Commande::Init { .. } if cli.sur.is_none() => return None,
+        Commande::Init { .. } | Commande::Update(_) if cli.sur.is_none() => return None,
+        Commande::Update(a) => maj::run(&api, cli.sur.as_deref().unwrap_or_default(), a).await,
         Commande::Init { personne, .. } => {
             let nom = cli.sur.as_deref().unwrap_or_default();
             master::init(&api, nom, personne.as_deref()).await

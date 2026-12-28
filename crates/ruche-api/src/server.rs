@@ -514,6 +514,9 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         return r;
     }
     match (req.method().clone(), segs.as_slice()) {
+        (Method::GET, ["maj"]) => crate::noeud::versions(ctx, id, false).await,
+        (Method::GET, ["maj", "publiee"]) => crate::noeud::versions(ctx, id, true).await,
+        (Method::POST, ["maj"]) => crate::noeud::update(ctx, id, req).await,
         (Method::POST, ["acces"]) => crate::acces::ouvrir(ctx, id, req).await,
         (Method::GET | Method::PUT, ["acces", "exterieur"]) => {
             crate::acces::dehors(ctx, id, req).await

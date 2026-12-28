@@ -15,9 +15,11 @@ use ruche_state::{Command, StateError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::audit::Verifie;
+use crate::audit::{Verifie, unavailable};
 use crate::client::Tuyau;
-use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json, shares};
+use crate::server::{
+    ApiContext, Body, coded, commit, error, json_body, note, platform, read_json, shares,
+};
 use crate::services::{Journal, ServiceView};
 
 /// Refus d'une opération sur le cluster.
@@ -41,6 +43,30 @@ impl NoeudError {
             aide: aide.into(),
         }
     }
+}
+
+/// Version de Ruche ici, et dernière mise à jour lancée d'ailleurs.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Version {
+    /// Celle qui tourne.
+    pub ici: String,
+    /// Celle qui était demandée.
+    pub version: Option<String>,
+    /// `en_cours`, `faite` ou `echec`.
+    pub etat: Option<&'static str>,
+    /// Pourquoi elle a échoué ; l'ancienne version est alors remise.
+    pub raison: Option<String>,
+}
+
+/// Dernière version publiée.
+#[derive(Debug, Clone, Serialize)]
+pub struct Publiee {
+    /// Celle qui tourne ici.
+    pub ici: String,
+    /// La dernière.
+    pub publiee: String,
+    /// Vrai s'il y a de quoi se mettre à jour.
+    pub plus_recente: bool,
 }
 
 /// Carte d'une machine : publique, sans secret.
@@ -345,6 +371,13 @@ pub trait Noeuds: Send + Sync {
     fn retenir(&self, ordre: &Command) -> Result<(), String>;
     /// Suspend ou reprend les mises à jour ordonnées par le maître.
     fn maj(&self, suspendre: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Où en est la mise à jour de cette machine.
+    fn version(&self) -> Version;
+    /// Dernière version publiée.
+    fn publiee(&self) -> BoxFuture<'_, Result<Publiee, NoeudError>>;
+    /// Met cette machine à jour, une fois la signature vérifiée. Rend la main
+    /// avant le téléchargement : le démon va redémarrer.
+    fn mettre_a_jour(&self, vers: String) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Refait le cluster à partir de cette seule machine.
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>>;
     /// Ouvre un tuyau vers le port d'administration d'une autre machine.
@@ -439,6 +472,15 @@ impl Noeuds for SansNoeuds {
         Err(absent().to_string())
     }
     fn maj(&self, _: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn version(&self) -> Version {
+        Version::default()
+    }
+    fn publiee(&self) -> BoxFuture<'_, Result<Publiee, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn mettre_a_jour(&self, _: String) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
@@ -812,6 +854,54 @@ pub(crate) async fn updates(
         n.maj(d.suspendre).await
     })
     .await
+}
+
+/// `GET /v1/maj` et `/v1/maj/publiee`
+pub(crate) async fn versions(ctx: &ApiContext, id: &Identity, publiee: bool) -> Response<Body> {
+    if let Err(r) = admin(ctx, id, "update").await {
+        return r;
+    }
+    if !publiee {
+        return json_body(StatusCode::OK, json!(ctx.noeuds.version()));
+    }
+    match ctx.noeuds.publiee().await {
+        Ok(p) => json_body(StatusCode::OK, json!(p)),
+        Err(e) => refus(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vers {
+    version: String,
+}
+
+/// `POST /v1/maj`
+pub(crate) async fn update(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "update";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: Vers = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    // Écrit avant d'agir : la suite se passe hors de ce démon.
+    let cible = format!("ruche/{}", d.version.chars().take(40).collect::<String>());
+    if let Err(e) = commit(ctx, id, ACTION, &cible, Outcome::Ok, None).await {
+        return unavailable(&e);
+    }
+    match ctx.noeuds.mettre_a_jour(d.version).await {
+        Ok(()) => json_body(StatusCode::OK, json!({})),
+        Err(e) => {
+            note(ctx, id, ACTION, &cible, Outcome::Refus).await;
+            refus(&e)
+        }
+    }
 }
 
 /// `PUT /v1/noeuds/<nom>/role`
