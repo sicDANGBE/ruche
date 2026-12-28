@@ -37,6 +37,19 @@ env_de = ["y"]
 configs = {{ x = "/i" }}
 [env]
 X = {{ secret = "f" }}
+[containers.x]
+image = "{IMAGE}"
+exceptions = ["P1:/d"]
+cpu = "1"
+memory = "1Gi"
+probe_tcp = 81
+command = ["/a"]
+args = ["b"]
+tmpfs = ["/c"]
+env = {{ X = {{ secret = "f" }} }}
+secrets = {{ x = "/run/secrets/x" }}
+configs = {{ x = "/i" }}
+volumes = {{ x = "/g" }}
 [volumes]
 x = {{ path = "/g", size = "1Gi" }}
 "#
@@ -55,9 +68,10 @@ trace = { url = "https://s3.example/c", region = "d", identifiant = "e", secret 
         ],
         Kind::Service => vec![
             probe("http = \"/\", port = 80"),
-            probe("tcp = true, port = 80"),
+            probe("tcp = true, port = 80").replace("volumes = { x = \"/g\" }\n", ""),
             probe("exec = [\"/h\"]")
                 .replace("copies = 1", "copies = 2")
+                .replace("volumes = { x = \"/g\" }\n", "")
                 .replace("[volumes]\nx = { path = \"/g\", size = \"1Gi\" }\n", ""),
         ],
         Kind::Porte => [
@@ -327,6 +341,7 @@ fn kubernetes_words_lead_somewhere() {
     assert_eq!(from_kube("ConfigMap"), Some("config"));
     assert_eq!(from_kube("livenessProbe"), Some("service.probe"));
     assert_eq!(from_kube("startupProbe"), Some("service.demarrage"));
+    assert_eq!(from_kube("sidecar"), Some("service.containers"));
     assert_eq!(from_kube("autre"), None);
 }
 
@@ -345,7 +360,13 @@ fn unknown_field_message_points_to_a_real_help_page() {
                 assert!(
                     path.iter().any(|p| matches!(
                         *p,
-                        "env" | "secrets" | "volumes" | "configs" | "fichiers" | "valeurs"
+                        "env"
+                            | "secrets"
+                            | "volumes"
+                            | "containers"
+                            | "configs"
+                            | "fichiers"
+                            | "valeurs"
                     )),
                     "{text}"
                 );
@@ -453,7 +474,12 @@ fn fields(at: &str, all: &[Field]) -> String {
             && inner.ty == Type::Table
         {
             out += &format!("### `[{path}.{}]`\n\n{}\n\n", inner.name, f.help);
-            out += &fields("", inner.fields);
+            if inner.fields.iter().any(|f| f.ty == Type::Table) {
+                out += &paragraphs(f.notes);
+                out += &fields(&format!("{path}.{}.", inner.name), inner.fields);
+                continue;
+            }
+            out += &fields(&format!("{path}.{}.", inner.name), inner.fields);
         } else {
             out += &format!("### `[{path}]`\n\n{}{need}\n\n", f.help);
             out += &fields(&format!("{path}."), f.fields);

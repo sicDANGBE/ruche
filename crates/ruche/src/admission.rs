@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use ruche_api::Admitted;
 use ruche_config::{Diagnostic, ServiceSpec};
+use ruche_core::Name;
 use ruche_image::{
     Detail, ImageConfig, ImageError, LABEL_VOLUMES, Rule, Status, Verdict, declared,
 };
@@ -11,9 +12,11 @@ use ruche_image::{
 /// Détails cités dans un refus ; `ruche image check` les donne tous.
 const SHOWN: usize = 5;
 
-/// Décide d'après les avis du profil et les exceptions du service.
+/// Décide d'après les avis du profil et les exceptions du service. `added` :
+/// `s` est ce conteneur ajouté, vu comme un service.
 pub fn judge(
     s: &ServiceSpec,
+    added: Option<&Name>,
     config: &ImageConfig,
     verdicts: &[Verdict],
 ) -> Result<Admitted, Vec<Diagnostic>> {
@@ -27,7 +30,7 @@ pub fn judge(
             continue;
         }
         let mut d = refusal(v, &left);
-        d.help = Some(help(s, v, &left[0].sujet));
+        d.help = Some(help(s, added, v, &left[0].sujet));
         refused.push(d);
     }
     if !refused.is_empty() {
@@ -43,7 +46,7 @@ pub fn judge(
             d
         })
         .collect();
-    warnings.extend(missing_volumes(s, config));
+    warnings.extend(missing_volumes(s, added, config));
     Ok(Admitted {
         exceptions: used.into_iter().collect(),
         warnings,
@@ -117,17 +120,27 @@ fn pasteable(subject: &str) -> bool {
     subject.chars().all(plain)
 }
 
-fn help(s: &ServiceSpec, v: &Verdict, subject: &str) -> String {
+fn help(s: &ServiceSpec, added: Option<&Name>, v: &Verdict, subject: &str) -> String {
+    let (table, key) = match added {
+        None => ("[image]".to_owned(), "`[image] ref`".to_owned()),
+        Some(n) => {
+            let t = format!("[containers.{n}]");
+            let key = format!("`image`, sous `{t}`");
+            (t, key)
+        }
+    };
     match v.rule {
         Rule::P1 | Rule::P2 | Rule::P3 | Rule::P9 => format!(
-            "`ruche harden {} -t {} -n {}` corrige l'image ; mettez la référence obtenue dans `[image] ref`",
-            s.image.reference, s.name, s.namespace
+            "`ruche harden {} -t {} -n {}` corrige l'image ; mettez la référence obtenue dans {key}",
+            s.image.reference,
+            added.unwrap_or(&s.name),
+            s.namespace
         ),
         _ => {
             let fix = v.fix.as_deref().unwrap_or("voir `ruche image check`");
             match pasteable(subject) {
                 true => format!(
-                    "{fix} ; si c'est sans danger : `exceptions = [\"{}:{subject}\"]` dans `[image]`",
+                    "{fix} ; si c'est sans danger : `exceptions = [\"{}:{subject}\"]` dans `{table}`",
                     v.rule
                 ),
                 false => fix.to_owned(),
@@ -138,7 +151,7 @@ fn help(s: &ServiceSpec, v: &Verdict, subject: &str) -> String {
 
 /// L'image garde des données dans un dossier que le service ne monte pas :
 /// la racine étant en lecture seule, l'application échouera.
-fn missing_volumes(s: &ServiceSpec, config: &ImageConfig) -> Vec<Diagnostic> {
+fn missing_volumes(s: &ServiceSpec, added: Option<&Name>, config: &ImageConfig) -> Vec<Diagnostic> {
     let mounted = |p: &str| {
         let volumes = s.volumes.values().map(|v| v.path.as_str());
         let all = volumes.chain(s.tmpfs.iter().map(String::as_str));
@@ -153,7 +166,12 @@ fn missing_volumes(s: &ServiceSpec, config: &ImageConfig) -> Vec<Diagnostic> {
                 "W0823",
                 format!("l'image garde ses données dans `{p}`, que le service ne monte pas"),
             );
-            d.help = Some(format!("ajoutez `[volumes.donnees]` avec `path = \"{p}\"`"));
+            d.help = Some(match added {
+                None => format!("ajoutez `[volumes.donnees]` avec `path = \"{p}\"`"),
+                Some(n) => format!(
+                    "ajoutez `tmpfs = [\"{p}\"]` sous `[containers.{n}]`, ou montez-y un volume du service"
+                ),
+            });
             d
         })
         .collect()

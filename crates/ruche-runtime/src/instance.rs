@@ -285,6 +285,17 @@ impl Runtime {
             && ne(dir.join(PID_FILE))
     }
 
+    /// Vrai si rien ne tourne sous cet identifiant : son cgroup n'existe pas.
+    pub fn absent(&self, id: &str) -> bool {
+        !self.cgroup(id).dir().exists()
+    }
+
+    /// Vrai si l'instance est préparée mais n'a jamais été lancée.
+    pub fn never_ran(&self, id: &str) -> bool {
+        let dir = self.instance_dir(id);
+        self.absent(id) && dir.exists() && !dir.join(SPEC_FILE).exists()
+    }
+
     /// Arrêt propre : SIGTERM à l'init (relayé à la charge), puis
     /// `cgroup.kill` après `grace`.
     pub async fn stop(&self, id: &str, grace: Duration) -> Result<(), RuntimeError> {

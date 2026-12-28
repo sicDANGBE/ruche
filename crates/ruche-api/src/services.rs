@@ -487,14 +487,16 @@ fn system_share(total: u64) -> u64 {
     (total / 10).clamp(256 << 20, 1 << 30)
 }
 
-/// Processeur que ce service peut demander, toutes copies comprises.
+/// Processeur que ce service peut demander, tous conteneurs et toutes copies compris.
 pub(crate) fn cpu_promised_to(s: &ServiceSpec) -> u64 {
-    u64::from(s.resources.cpu.0).saturating_mul(s.copies.into())
+    let added = s.containers.values().map(|c| u64::from(c.resources.cpu.0));
+    let one = u64::from(s.resources.cpu.0) + added.sum::<u64>();
+    one.saturating_mul(s.copies.into())
 }
 
-/// Mémoire que ce service peut demander, toutes copies comprises.
+/// Mémoire que ce service peut demander, tous conteneurs et toutes copies compris.
 pub(crate) fn promised_to(s: &ServiceSpec) -> u64 {
-    s.resources.memory.0.saturating_mul(s.copies.into())
+    s.pod_memory().0.saturating_mul(s.copies.into())
 }
 
 /// Les services lancés peuvent-ils demander ensemble plus que la machine n'a ?
