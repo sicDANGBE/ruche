@@ -6,8 +6,11 @@
 mod affichage;
 mod demon;
 mod disque;
+mod essai_disque;
+mod essai_reseau;
 pub mod machine;
 mod reseau;
+pub mod ronde;
 mod systeme;
 
 use std::io::{IsTerminal, Write};
@@ -15,12 +18,15 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
-use ruche_cli::DoctorArgs;
+use ruche_cli::{DoctorArgs, TestAction};
 use serde::Serialize;
 
 use affichage::Ecran;
 use disque::Noyau;
 use machine::Machine;
+
+/// Où chaque code est expliqué.
+const GUIDE: &str = "docs/guide-sante.md";
 
 /// Gravité d'un constat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -95,6 +101,9 @@ pub struct Bilan {
     pub constats: Vec<Constat>,
     pub bien: Vec<(Theme, String)>,
     pub non_vus: Vec<(Theme, String)>,
+    /// Erreurs de câble comptées par chaque disque, par numéro de série.
+    #[serde(skip)]
+    crc: std::collections::BTreeMap<String, disque::Crc>,
 }
 
 impl Bilan {
@@ -196,37 +205,38 @@ fn theme(mot: &str) -> Option<Theme> {
     })
 }
 
-/// `ruche doctor`
-pub fn doctor(a: &DoctorArgs, socket: &Path) -> ExitCode {
+/// Ce que le démon répond, ou pourquoi rien.
+fn demander(socket: &Path) -> Result<demon::Reponses, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
-    let rt = match rt {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("erreur : {e}");
-            return ExitCode::from(3);
-        }
-    };
+    let rt = rt.map_err(|e| e.to_string())?;
+    Ok(rt.block_on(demon::interroger(socket)))
+}
+
+/// `ruche doctor`
+pub fn doctor(a: &DoctorArgs, socket: &Path) -> ExitCode {
     let m = Machine::ici();
     let (r, noyau) = std::thread::scope(|s| {
         let noyau = s.spawn(|| Noyau::lire(&m));
-        let r = rt.block_on(demon::interroger(socket));
+        let r = demander(socket);
         let noyau = noyau.join();
         (
             r,
             noyau.unwrap_or_else(|_| Err("lecture interrompue".into())),
         )
     });
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            return ExitCode::from(3);
+        }
+    };
     let mut b = examiner(&m, &a.data, &r, &noyau);
     b.ranger(a.theme.as_deref().and_then(theme));
 
-    let hote = nix::unistd::gethostname().unwrap_or_default();
-    let titre = format!(
-        "Ruche {} sur {}",
-        env!("CARGO_PKG_VERSION"),
-        hote.to_string_lossy()
-    );
+    let titre = titre();
     if let Some(p) = &a.rapport {
         let nu = Ecran {
             couleur: false,
@@ -249,9 +259,15 @@ pub fn doctor(a: &DoctorArgs, socket: &Path) -> ExitCode {
         );
         return ExitCode::from(b.sortie(m.root));
     }
+    montrer(&b, &titre, a.json, a.detail, m.root);
+    ExitCode::from(b.sortie(m.root))
+}
+
+/// Écrit le bilan, pour un humain ou un script.
+fn montrer(b: &Bilan, titre: &str, json: bool, detail: bool, root: bool) {
     let mut out = std::io::stdout();
-    let texte = if a.json {
-        serde_json::to_string_pretty(&b).unwrap_or_default() + "\n"
+    let texte = if json {
+        serde_json::to_string_pretty(b).unwrap_or_default() + "\n"
     } else {
         let terminal = out.is_terminal();
         let sans = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
@@ -260,14 +276,73 @@ pub fn doctor(a: &DoctorArgs, socket: &Path) -> ExitCode {
             couleur: terminal && !sans,
             largeur: largeur.map(|w| w.ws_col.into()).filter(|w| *w >= 40),
         };
-        let mut t = format!("{titre}\n\n{}", e.rendre(&b, a.detail));
-        if !m.root {
+        let mut t = format!("{titre}\n\n{}", e.rendre(b, detail));
+        if !root {
             t += "Lancé sans root, ce contrôle ne voit pas tout : `sudo ruche doctor`\n";
         }
         t
     };
     // Lecteur parti (`| head`) : rien à dire.
     let _ = out.write_all(texte.as_bytes());
+}
+
+fn titre() -> String {
+    let hote = nix::unistd::gethostname().unwrap_or_default();
+    format!(
+        "Ruche {} sur {}",
+        env!("CARGO_PKG_VERSION"),
+        hote.to_string_lossy()
+    )
+}
+
+/// `ruche test …`
+pub fn essayer(a: &TestAction, socket: &Path) -> ExitCode {
+    let m = Machine::ici();
+    if !m.root {
+        eprintln!("erreur : cet essai demande root : `sudo ruche test …`");
+        return ExitCode::from(3);
+    }
+    let (complet, quand_meme, json, data) = match a {
+        TestAction::Reseau { json } => return essayer_reseau(&m, socket, *json),
+        TestAction::Disque {
+            complet,
+            quand_meme,
+            json,
+            data,
+        } => (complet, quand_meme, json, data),
+    };
+    let anime = !json && std::io::stderr().is_terminal();
+    match essai_disque::examiner(&m, data, *complet, *quand_meme, anime) {
+        Err(e) => {
+            eprintln!("essai refusé : {e}");
+            eprintln!(
+                "  = aide : `sudo ruche doctor disque` ; pour essayer malgré tout, `--quand-meme`"
+            );
+            ExitCode::from(3)
+        }
+        Ok(mut b) => {
+            b.ranger(None);
+            montrer(&b, &format!("Disque de {}", titre()), *json, true, m.root);
+            if !json && !complet {
+                println!("\nPour relire tout le disque : `sudo ruche test disque --complet`");
+            }
+            ExitCode::from(b.sortie(m.root))
+        }
+    }
+}
+
+fn essayer_reseau(m: &Machine, socket: &Path, json: bool) -> ExitCode {
+    let r = match demander(socket) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let mut b = Bilan::default();
+    essai_reseau::examiner(m, &r, &mut b);
+    b.ranger(None);
+    montrer(&b, &format!("Réseau de {}", titre()), json, true, m.root);
     ExitCode::from(b.sortie(m.root))
 }
 
@@ -302,6 +377,8 @@ mod tests {
         let source = [
             include_str!("disque.rs"),
             include_str!("demon.rs"),
+            include_str!("essai_disque.rs"),
+            include_str!("essai_reseau.rs"),
             include_str!("reseau.rs"),
             include_str!("systeme.rs"),
         ];

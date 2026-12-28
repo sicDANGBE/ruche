@@ -216,20 +216,7 @@ async fn issues_cert_via_tls_alpn01_and_reuses_account() {
     );
 
     // Le certificat servi par le proxy est bien celui de l'autorité de test.
-    let root_pem = support::Client::new(&p.pki)
-        .get(p.mgmt, "localhost", "/roots/0")
-        .await
-        .unwrap()
-        .body;
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(rustls::pki_types::CertificateDer::from_pem_slice(root_pem.as_bytes()).unwrap())
-        .unwrap();
-    let client = support::Client {
-        roots,
-        tls12_only: false,
-        client_cert: None,
-    };
+    let client = p.visiteur().await;
     let addr: SocketAddr = format!("127.0.0.1:{tls_port}").parse().unwrap();
     let r = client.get(addr, "n8n.maison.test", "/").await.unwrap();
     assert_eq!(

@@ -1,6 +1,6 @@
 //! Échange entre `ruche` et `ruche-entree`, par un socket local. `ruche` envoie
 //! des vues entières ; l'entrée répond par de courts messages, et y joint les
-//! connexions des autres machines.
+//! connexions des autres machines, et ce qu'il faut leur passer.
 
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, IoSlice, IoSliceMut, Result};
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ruche_journal::Level;
-use ruche_proxy::Arrivee;
+use ruche_proxy::{Arrivee, Tete};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -23,7 +23,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use super::moteur::Retours;
+use super::moteur::{Passage, Relayee, Retours};
 use super::vue::{Vue, VueError};
 
 /// Taille d'un message, au plus.
@@ -36,6 +36,10 @@ const PAROLES: u32 = 60;
 /// Entre deux essais de joindre `ruche`.
 const RAPPEL: Duration = Duration::from_millis(200);
 
+/// Début d'un message de `ruche` qui n'est pas une vue, mais un visiteur venu
+/// d'une autre machine ; sa liaison est jointe. Jamais le numéro d'un format.
+const RELAYEE: [u8; 4] = u32::MAX.to_le_bytes();
+
 /// Ce que dit l'entrée.
 #[derive(Debug, Serialize, Deserialize)]
 enum Dit {
@@ -45,6 +49,8 @@ enum Dit {
     Machine { lu: Vec<u8>, adresse: SocketAddr },
     /// Message à garder dans le journal de Ruche.
     Journal { niveau: Level, texte: String },
+    /// Visiteur à passer à une autre machine ; sa liaison est jointe.
+    Passer { machine: u64, tete: Tete },
 }
 
 /// Lit des messages, et prend les descripteurs joints.
@@ -162,6 +168,7 @@ pub async fn tenir(
     l: UnixListener,
     uid: u32,
     vues: watch::Receiver<Option<Arc<Vue>>>,
+    mut relayees: mpsc::Receiver<Relayee>,
     retours: Retours,
     reliee: watch::Sender<bool>,
 ) {
@@ -182,7 +189,7 @@ pub async fn tenir(
         };
         reliee.send_replace(true);
         tokio::select! {
-            e = parler(&flux, vues.clone(), &retours) => {
+            e = parler(&flux, vues.clone(), &mut relayees, &retours) => {
                 reliee.send_replace(false);
                 ruche_journal::detail!("entrée partie : {e}");
             }
@@ -195,13 +202,21 @@ pub async fn tenir(
 async fn parler(
     flux: &UnixStream,
     mut vues: watch::Receiver<Option<Arc<Vue>>>,
+    relayees: &mut mpsc::Receiver<Relayee>,
     retours: &Retours,
 ) -> Error {
     let dire = async {
         vues.mark_changed();
         loop {
-            if vues.changed().await.is_err() {
-                std::future::pending::<()>().await;
+            tokio::select! {
+                Ok(()) = vues.changed() => {}
+                Some(r) = relayees.recv() => {
+                    if let Err(e) = remettre(flux, &r).await {
+                        return e;
+                    }
+                    continue;
+                }
+                else => std::future::pending::<()>().await,
             }
             let vue = vues.borrow_and_update().clone();
             if let Some(v) = vue
@@ -231,6 +246,13 @@ async fn parler(
                         .machines
                         .try_send((TcpStream::from(fd), lu, adresse));
                 }
+                Ok(Dit::Passer { machine, tete }) => {
+                    let Some(fil) = lecteur.joints.pop_front() else {
+                        return Error::other("visiteur annoncé mais absent");
+                    };
+                    let p = Passage { machine, tete, fil };
+                    let _ = retours.passages.try_send(p);
+                }
                 Ok(Dit::Journal { niveau, texte }) => {
                     if depuis.elapsed() > Duration::from_secs(60) {
                         (depuis, paroles) = (Instant::now(), 0);
@@ -252,6 +274,11 @@ async fn parler(
     tokio::select! { e = dire => e, e = ecouter => e }
 }
 
+async fn remettre(flux: &UnixStream, r: &Relayee) -> Result<()> {
+    let m = postcard::to_extend(&(r.tete, r.sure), RELAYEE.to_vec()).map_err(Error::other)?;
+    envoyer(flux, &m, Some(r.fil.as_fd())).await
+}
+
 /// Ce que l'entrée fait passer à `ruche`.
 #[derive(Debug)]
 pub struct Envois {
@@ -259,6 +286,8 @@ pub struct Envois {
     pub servie: watch::Receiver<u64>,
     /// Connexions des autres machines.
     pub machines: mpsc::Receiver<Arrivee>,
+    /// Visiteurs à passer aux autres machines.
+    pub passages: mpsc::Receiver<Passage>,
     /// Messages du journal.
     pub journal: mpsc::Receiver<(Level, String)>,
 }
@@ -268,6 +297,7 @@ pub struct Envois {
 pub async fn suivre(
     socket: &Path,
     vues: &watch::Sender<Option<Arc<Vue>>>,
+    relayees: &mpsc::Sender<Relayee>,
     mut envois: Envois,
     encore: impl Fn() -> bool,
 ) {
@@ -275,7 +305,7 @@ pub async fn suivre(
         if let Ok(flux) = UnixStream::connect(socket).await {
             // Celles d'avant ont abandonné.
             while envois.machines.try_recv().is_ok() {}
-            let e = ecouter(&flux, vues, &mut envois).await;
+            let e = ecouter(&flux, vues, relayees, &mut envois).await;
             ruche_journal::detail!("`ruche` est parti : {e}");
             continue;
         }
@@ -286,6 +316,7 @@ pub async fn suivre(
 async fn ecouter(
     flux: &UnixStream,
     vues: &watch::Sender<Option<Arc<Vue>>>,
+    relayees: &mpsc::Sender<Relayee>,
     envois: &mut Envois,
 ) -> Error {
     let mut lecteur = Lecteur::new(flux, MAX_VUE);
@@ -293,6 +324,16 @@ async fn ecouter(
     loop {
         let (dit, joint) = tokio::select! {
             m = lecteur.lire() => {
+                if let Ok(Some(suite)) = m.as_ref().map(|m| m.strip_prefix(&RELAYEE)) {
+                    let Some(fil) = lecteur.joints.pop_front() else {
+                        return Error::other("visiteur annoncé mais absent");
+                    };
+                    if let Ok((tete, sure)) = postcard::from_bytes(suite) {
+                        let fil = fil.into();
+                        let _ = relayees.try_send(Relayee { tete, sure, fil });
+                    }
+                    continue;
+                }
                 match m.map(|m| Vue::lire(&m)) {
                     Ok(Ok(mut v)) => {
                         if let Some(a) = &*vues.borrow() {
@@ -310,13 +351,17 @@ async fn ecouter(
                 continue;
             }
             Ok(()) = envois.servie.changed() => (Dit::Servie(*envois.servie.borrow_and_update()), None),
-            Some((tcp, lu, adresse)) = envois.machines.recv() => (Dit::Machine { lu, adresse }, Some(tcp)),
+            Some((tcp, lu, adresse)) = envois.machines.recv() => (Dit::Machine { lu, adresse }, Some(tcp.into())),
+            Some(p) = envois.passages.recv() => {
+                let Passage { machine, tete, fil } = p;
+                (Dit::Passer { machine, tete }, Some(fil))
+            }
             Some((niveau, texte)) = envois.journal.recv() => (Dit::Journal { niveau, texte }, None),
         };
         let Ok(m) = postcard::to_stdvec(&dit) else {
             continue;
         };
-        if let Err(e) = envoyer(flux, &m, joint.as_ref().map(AsFd::as_fd)).await {
+        if let Err(e) = envoyer(flux, &m, joint.as_ref().map(OwnedFd::as_fd)).await {
             return e;
         }
     }

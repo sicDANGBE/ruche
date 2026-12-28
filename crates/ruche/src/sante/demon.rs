@@ -34,6 +34,8 @@ pub struct Reponses {
     /// `None` : non demandé, ou réservé à l'administrateur.
     pub sante: Option<Value>,
     pub noeuds: Option<Value>,
+    /// Les namespaces, pour leurs registres.
+    pub namespaces: Option<Value>,
 }
 
 /// Interroge le démon, en 5 s au plus.
@@ -55,13 +57,35 @@ pub async fn interroger(socket: &Path) -> Reponses {
     };
     let debut = Instant::now();
     let statut = async { (demande("/v1/status").await, debut.elapsed()) };
-    let ((statut, delai), sante, noeuds) =
-        futures::join!(statut, demande("/v1/sante"), demande("/v1/noeuds"));
+    let ((statut, delai), sante, noeuds, namespaces) = futures::join!(
+        statut,
+        demande("/v1/sante"),
+        demande("/v1/noeuds"),
+        demande("/v1/objects/namespace")
+    );
+    let (mut statut, noeuds) = (statut, noeuds.ok());
+    if let (Ok(s), Some(n)) = (&mut statut, &noeuds) {
+        d_ici(s, n);
+    }
     Reponses {
         statut,
         delai,
         sante: sante.ok(),
-        noeuds: noeuds.ok(),
+        noeuds,
+        namespaces: namespaces.ok(),
+    }
+}
+
+/// Une machine reliée connaît les réglages de toutes : ne garde que les
+/// services qu'elle fait tourner elle-même.
+fn d_ici(statut: &mut Value, noeuds: &Value) {
+    let liste = noeuds["noeuds"].as_array();
+    let liste = liste.filter(|n| n.len() > 1).into_iter().flatten();
+    let Some(ici) = liste.into_iter().find(|n| n["ici"] == true) else {
+        return;
+    };
+    if let Some(l) = statut["services"].as_array_mut() {
+        l.retain(|s| [&s["machine"], &s["quitte"]].contains(&&ici["nom"]));
     }
 }
 
@@ -106,7 +130,7 @@ pub fn examiner(m: &Machine, r: &Reponses, erreurs: &[Entry], b: &mut Bilan) -> 
         b.constats.push(
             Constat::new("R1611", Demon, "Ruche est verrouillé")
                 .detail("C'est normal après un démarrage de la machine ou un arrêt de Ruche. Ce qui tournait continue, mais les secrets sont fermés. Après un démarrage de la machine, les sites ne répondent pas en HTTPS.")
-                .remede("`sudo ruche unlock`, avec 2 parts de la clé maître"),
+                .remede("`sudo ruche unlock`, avec 2 parts de la clé maître ; si la machine est reliée à d'autres, celles de la machine qui a créé le cluster, ou du dernier `ruche rekey`"),
         );
     }
     if statut["entree"] == false {
@@ -297,7 +321,7 @@ pub fn services(statut: &Value, b: &mut Bilan) {
             Constat::new("W1608", Theme::Disque, "la taille des volumes n'est pas imposée")
                 .detail(format!("Un volume peut remplir tout l'espace de Ruche : {}.", sans_quota.join(", ")))
                 .detail("Le disque de Ruche a été préparé sans quotas, ou ce noyau n'a pas le module quota_v2 (sur Ubuntu : paquet linux-generic, puis redémarrage).")
-                .remede("arrête les services un moment ; voir « Limiter la taille des volumes » dans docs/guide-installation.md"),
+                .remede("suivez « Limiter la taille des volumes » dans docs/guide-installation.md ; les services s'arrêtent un moment"),
         );
     }
     if prets > 0 {
@@ -388,7 +412,15 @@ pub fn machines(v: &Value, sauvegarde: &Value, b: &mut Bilan) {
     let ici = toutes.iter().find(|n| n["ici"] == true);
     let version = ici.map_or("", |n| texte(&n["version"]));
     let mut presentes = 0;
+    let ecart = |n: &Value| {
+        let v = texte(&n["version"]);
+        !v.is_empty() && !version.is_empty() && v != version
+    };
     for n in toutes {
+        // Deux versions différentes l'expliquent déjà.
+        if ecart(n) && n["presente"] == true {
+            continue;
+        }
         if let Some(souci) = n["souci"].as_str() {
             b.constats.push(
                 Constat::new(
@@ -421,17 +453,21 @@ pub fn machines(v: &Value, sauvegarde: &Value, b: &mut Bilan) {
             );
         } else {
             presentes += 1;
-            let sienne = texte(&n["version"]);
-            if !sienne.is_empty() && !version.is_empty() && sienne != version {
-                b.constats.push(
-                    Constat::new(
-                        "W1660",
-                        Machines,
-                        format!("{nom} a une autre version de Ruche"),
-                    )
-                    .detail(format!("{sienne} là-bas, {version} ici."))
-                    .remede("`ruche node plan` donne l'ordre des mises à jour"),
-                );
+            if ecart(n) {
+                let sienne = texte(&n["version"]);
+                let mut c = Constat::new(
+                    "W1660",
+                    Machines,
+                    format!("{nom} a une autre version de Ruche"),
+                )
+                .detail(format!("{sienne} là-bas, {version} ici."));
+                if let Some(souci) = n["souci"].as_str() {
+                    c = c.detail(format!(
+                        "Sa copie des réglages attend la mise à jour : {souci}."
+                    ));
+                }
+                b.constats
+                    .push(c.remede("`ruche node plan` donne l'ordre des mises à jour"));
             }
         }
     }
@@ -457,6 +493,7 @@ mod tests {
             delai: Duration::from_millis(4),
             sante: None,
             noeuds: None,
+            namespaces: None,
         }
     }
 
@@ -556,6 +593,37 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_machine_only_names_its_own_services() {
+        let mut ailleurs = service("web", 0, None);
+        // Son état est connu : l'autre machine le dit.
+        ailleurs["machine"] = json!("pc");
+        let mut ici = service("db", 0, Some("attend"));
+        ici["machine"] = json!("dsm01");
+        let v = json!({ "services": [ailleurs, ici] });
+        let noms = |noeuds: &[&str]| {
+            let l: Vec<_> = noeuds
+                .iter()
+                .map(|n| json!({ "nom": n, "ici": *n == "dsm01" }))
+                .collect();
+            let mut v = v.clone();
+            d_ici(&mut v, &json!({ "noeuds": l }));
+            v["services"].as_array().unwrap().len()
+        };
+        assert_eq!(noms(&["dsm01", "pc"]), 1);
+        // Un service qui part tourne encore ici.
+        let mut part = service("web", 0, None);
+        (part["machine"], part["quitte"]) = (json!("pc"), json!("dsm01"));
+        let mut v = json!({ "services": [part] });
+        d_ici(
+            &mut v,
+            &json!({ "noeuds": [{ "nom": "dsm01", "ici": true }, { "nom": "pc" }] }),
+        );
+        assert_eq!(v["services"].as_array().unwrap().len(), 1);
+        // Seule, un service qu'elle ne prend pas en charge est un problème.
+        assert_eq!((noms(&["pc"]), noms(&[])), (2, 2));
+    }
+
+    #[test]
     fn services_blocked_by_the_disk_hang_under_it() {
         let mut b = Bilan::default();
         b.constats
@@ -625,13 +693,14 @@ mod tests {
         let v = json!({ "noeuds": [
             { "nom": "dsm01", "ici": true, "presente": true, "version": "0.3.0" },
             { "nom": "pc", "presente": false, "vue_il_y_a": 10_900 },
-            { "nom": "ionos", "presente": true, "version": "0.2.0" },
+            { "nom": "ionos", "presente": true, "version": "0.2.0", "souci": "demande inconnue : 4" },
             { "nom": "x", "presente": false, "refus": "versions trop éloignées" },
         ] });
         let mut b = Bilan::default();
         machines(&v, &Value::Null, &mut b);
         assert_eq!(codes(&b), ["W1660", "W1660", "R1660"]);
         assert_eq!(b.constats[0].titre, "pc est absent depuis 3 h");
+        assert!(b.constats[1].details[1].contains("demande inconnue"));
         machines(&json!({ "noeuds": [] }), &Value::Null, &mut b);
         assert_eq!(b.constats.len(), 3);
     }

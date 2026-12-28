@@ -89,6 +89,7 @@ impl NodeDebugger {
     fn secret(&self, ns: &NamespacePath, name: &Name) -> Result<String, String> {
         self.secrets.resolve(ns, name).map_err(|e| match e {
             SecretError::Locked => "Ruche est verrouillé, lancez `ruche unlock`".into(),
+            SecretError::Awaited => "cette machine n'a pas encore reçu ses secrets".into(),
             SecretError::Missing => format!("secret `{name}` absent"),
         })
     }

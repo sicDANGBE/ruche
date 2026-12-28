@@ -48,7 +48,8 @@ Un disque qui renvoie des erreurs peut lâcher d'un moment à l'autre, et chaque
 5. Vérifiez vos bases avec leurs propres outils avant d'effacer l'ancien disque.
 
 Le compte de `doctor` porte sur le journal du noyau des 7 derniers jours, ou depuis le démarrage
-sur une machine sans journal conservé.
+sur une machine sans journal conservé. Si le fichier de Ruche a été remonté depuis les erreurs, `doctor`
+n'accuse plus le disque actuel : elles viennent peut-être de celui que vous avez quitté.
 
 ## Câble du disque
 
@@ -85,11 +86,67 @@ suivez [Disque en panne](#disque-en-panne) à partir de l'étape 1.
   [Limiter la taille des volumes](guide-installation.md#limiter-la-taille-des-volumes).
 - `R1614` : le disque de Ruche n'est pas monté. N'initialisez surtout pas un nouveau Ruche à sa place.
 
+## Contrôles réguliers
+
+Ruche refait seul ces contrôles toutes les 5 minutes, et interroge SMART une fois par heure. Il écrit
+dans son journal ce qui change : un problème qui apparaît, ou qui n'est plus vu.
+
+```console
+$ sudo ruche logs --niveau avertissement
+```
+
+Un problème qui va et vient est dit trois fois par jour au plus. Les pannes des services et les refus
+de certificat y sont déjà, dites au moment où elles arrivent. Les compteurs d'erreurs de câble sont
+gardés dans `sante.json`, dans le dossier de données : `doctor` sait ainsi lesquelles sont nouvelles.
+
+## Essayer le disque
+
+`sudo ruche test disque` écrit et relit 64 Mio, puis relit les images et le journal d'audit, en
+moins d'une minute. `--complet` relit aussi tout ce qui a été écrit sur le disque de Ruche, pour
+trouver les secteurs morts avant qu'une base n'en ait besoin ; il laisse passer les services et
+s'arrête par Ctrl-C.
+
+L'essai est refusé si `doctor` voit déjà le disque en panne, car le relire peut l'achever :
+copiez d'abord. Il ne prouve pas que le contenu de vos bases est juste : elles ont leurs outils.
+
+- `R1623` : le disque rend autre chose que ce qui a été écrit, ou refuse d'écrire. Mémoire, câble ou
+  disque : ne faites plus confiance à cette machine avant d'avoir trouvé lequel.
+- `W1623` : confirmer une écriture prend plus de 10 ms. Les bases de données seront lentes.
+- `R1625` : la chaîne du journal d'audit est rompue, par le disque ou par quelqu'un.
+
+## Images abîmées
+
+Code `R1624`. Des fichiers d'images ne se lisent plus, ou plus comme à l'arrivée. Réglez d'abord la
+cause (disque, câble). Ruche ne remplace pas seul une image déjà là : changez l'image du service
+pour une autre version, puis revenez-y quand Ruche a effacé l'ancienne.
+
+## Essayer le réseau
+
+`sudo ruche test reseau` ouvre de vraies connexions, en une dizaine de secondes, sans toucher à vos
+services :
+
+1. entre deux conteneurs vides, créés pour l'essai puis retirés, comme deux services d'un projet ;
+2. vers chaque site par son nom, comme un visiteur. Ruche compare le certificat reçu au sien, et
+   sait ainsi si c'est bien lui qui répond ;
+3. vers les registres d'images de vos namespaces et vers Let's Encrypt, sans rien leur demander.
+
+Aucun autre service d'Internet n'est interrogé. Il ne peut donc pas dire si un site est joignable de
+partout : seulement ce que cette machine voit.
+
+- `R1622` : deux conteneurs d'un même projet ne se joignent pas. Un pare-feu les coupe, et l'essai
+  dit lequel quand il le reconnaît.
+- `R1621` : le nom d'un site mène à une autre machine. Changez son adresse chez votre fournisseur
+  de nom de domaine. `R1626` : il ne mène nulle part.
+- `R1627` : l'adresse est la bonne, mais la réponse n'est pas celle de Ruche.
+- `W1622` : le site ne répond pas depuis cette machine. Beaucoup de box refusent qu'une machine passe
+  par sa propre adresse publique : essayez depuis un téléphone en 4G avant de chercher plus loin.
+- `W1624` : un registre ou Let's Encrypt ne répond pas. `R1628` : la machine ne traduit plus aucun nom.
+
 ## Ruche lui-même
 
 - `R1610` : arrêté, planté, figé ou absent. Les conteneurs déjà lancés continuent.
 - `R1611` : verrouillé, comme après un démarrage de la machine ou un arrêt de Ruche :
-  `sudo ruche unlock`.
+  `sudo ruche unlock`. Une machine reliée à d'autres demande les parts de celle qui a créé le cluster.
 - `W1612` : le binaire a été remplacé, mais l'ancien tourne encore.
 - `W1613` : il redémarre souvent.
 - `R1614` : le service `ruche-entree`, qui reçoit les visiteurs, n'est pas relié à Ruche.
@@ -109,8 +166,8 @@ suivez [Disque en panne](#disque-en-panne) à partir de l'étape 1.
 - `W0014` : il manque des règles à ufw. `R0012` : un autre programme tient le port 443.
   `R0013` : le réseau des conteneurs, 10.88.0.0/16, sert déjà.
 
-`doctor` lit les règles sans essayer de connexion : un pare-feu chez l'hébergeur ou sur la box lui
-échappe.
+`doctor` lit les règles sans essayer de connexion. Pour essayer vraiment :
+[`sudo ruche test reseau`](#essayer-le-réseau).
 
 ## Certificats
 

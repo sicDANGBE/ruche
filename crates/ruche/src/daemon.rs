@@ -120,6 +120,8 @@ pub struct ServerOptions {
     pub mirrors: Vec<String>,
     /// cgroup parent des conteneurs.
     pub cgroup: PathBuf,
+    /// Port d'administration à distance.
+    pub admin: ruche_cli::EcouteAdmin,
     /// Proxy et ACME.
     pub edge: crate::edge::EdgeOptions,
     /// Ce que systemd a gardé du Ruche précédent.
@@ -254,12 +256,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let local = Arc::new(Local::ouvrir(&o.data, &state.read()).map_err(|e| e.to_string())?);
     let trail = FileTrail::open(&o.data.join("audit.log"), state.clone(), local.clone()).await?;
     let rattrapage = trail.clone();
-    let rattrapage = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            rattrapage.rattraper().await;
-        }
-    });
+    let rattrapage = tokio::spawn(async move { rattrapage.rattraper().await });
     let keyring = Keyring::new(state.clone(), check, o.reserve.clone());
     reprendre(&keyring, &trail).await;
 
@@ -282,6 +279,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         audit.clone(),
     )?;
 
+    let port_admin = tokio::sync::watch::Sender::new(None);
     let mut subsystems = None;
     let mut machines = None;
     if o.containers {
@@ -292,13 +290,21 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 local.clone(),
                 keyring.clone(),
                 images.clone(),
-                crate::edge::Machines {
-                    noeuds: cluster.entree(),
-                    port: cluster.port(),
-                },
+                &cluster,
+                port_admin.subscribe(),
             )
             .await?,
         );
+    } else if let Ok(amonts) = std::env::var(crate::node::AMONTS) {
+        let essai = crate::node::entree_seule(
+            &o.edge,
+            &amonts,
+            &state,
+            &keyring,
+            &cluster,
+            o.reserve.clone(),
+        )?;
+        machines = Some(tokio::spawn(essai));
     } else {
         machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
             o.edge.https,
@@ -306,6 +312,15 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             cluster.port(),
         )));
     }
+
+    let operator: Arc<dyn ruche_api::Operator> = match &subsystems {
+        Some(n) => n.operator.clone(),
+        None if std::env::var_os(crate::node::AMONTS).is_some() => {
+            Arc::new(crate::node::OperateurEssai(o.data.clone()))
+        }
+        None => Arc::new(NoOperator),
+    };
+    cluster.exploiter(operator.clone(), keyring.clone());
 
     let listener = bind_socket(
         &o.socket,
@@ -317,6 +332,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let ctx = ApiContext {
         state: state.clone(),
         audit,
+        acces: Arc::default(),
         noeuds: cluster.clone(),
         mfa: Mfa::new(state.clone(), keyring.clone()),
         keys: TraceKeys::new(state.clone(), keyring.clone()),
@@ -326,10 +342,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         },
         images: Arc::new(images),
         journal: o.data.clone(),
-        operator: match &subsystems {
-            Some(n) => n.operator.clone(),
-            None => Arc::new(NoOperator),
-        },
+        operator,
         sessions: Arc::default(),
         refusals: Arc::default(),
         sealer: keyring.clone(),
@@ -337,19 +350,28 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             let own = nix::unistd::geteuid().as_raw();
             let state = state.clone();
             Arc::new(move |uid, _gid| {
-                // Avant la lecture : `sert` lit aussi l'état.
-                let sert = state.sert();
-                crate::people::identity(&state.read(), uid, own, sert)
+                let etat = state.read();
+                crate::people::identity(&etat, uid, own, &state.placement(&etat))
             })
         },
         validate: Arc::new(crate::routes::check),
     };
+    let distant = tokio::spawn(crate::acces::ecouter(
+        o.admin,
+        o.data.clone(),
+        ctx.clone(),
+        port_admin,
+    ));
     let mut api = tokio::spawn(serve(listener, ctx));
     ruche_journal::info!("prêt (API sur {})", o.socket.display());
     if ruche_api::Sealer::is_locked(&*keyring) {
         ruche_journal::warn!(
             "Ruche est verrouillé : les services en marche continuent, les autres attendent `ruche unlock`"
         );
+    }
+
+    if o.containers {
+        crate::sante::ronde::lancer(&o.data);
     }
 
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
@@ -362,13 +384,15 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     ruche_journal::info!("arrêt (les conteneurs continuent de tourner)");
     keyring.cloturer();
     cluster.passer_la_main().await;
-    cluster.arreter();
+    distant.abort();
     if let Some(m) = machines {
         m.abort();
     }
     if let Some(s) = subsystems {
         s.stop().await;
     }
+    // Après l'entrée : des visiteurs y passent d'une machine à l'autre.
+    cluster.arreter();
     api.abort();
     rattrapage.abort();
     let _ = std::fs::remove_file(&o.socket);

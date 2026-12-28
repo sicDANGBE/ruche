@@ -1,7 +1,12 @@
 //! Trousseau : clé maître (en mémoire après `unlock`), clés de namespace
 //! enveloppées dans l'état. Sert l'API (scellement), le réconciliateur
 //! (lecture des secrets), le proxy (certificats) et les volumes.
+//!
+//! Dans un cluster, une machine sans clé maître (un témoin, ou une autre pas
+//! encore déverrouillée) se sert de ce qu'une machine déverrouillée lui a
+//! remis : voir [`crate::remise`].
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -15,6 +20,8 @@ use ruche_secrets::{MasterCheck, MasterKey, Sealed, Share, WrappedKey};
 use ruche_state::{Command, StateNode};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
+
+use crate::remise::{self, Besoins, Lot, PROXY, Valeur};
 
 /// Namespace de la plateforme (certificats, compte ACME).
 pub const PLATFORM: &str = "plateforme";
@@ -78,6 +85,11 @@ pub struct Keyring {
     writing: tokio::sync::Mutex<()>,
     state: Arc<StateNode>,
     unlocked: watch::Sender<bool>,
+    /// Reçu d'une machine déverrouillée, pour les services d'ici.
+    recu: RwLock<Lot>,
+    /// Certificats et compte obtenus sans clé maître : une machine
+    /// déverrouillée doit encore les ranger dans l'état.
+    confies: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>>,
     reserve: Arc<Reserve>,
     /// Vide si la clé en service ne survivrait pas à un plantage.
     depot: Mutex<Option<Depot>>,
@@ -125,6 +137,8 @@ impl Keyring {
             writing: tokio::sync::Mutex::default(),
             state,
             unlocked: watch::Sender::new(false),
+            recu: RwLock::default(),
+            confies: Mutex::default(),
             reserve,
             depot: Mutex::default(),
         })
@@ -258,8 +272,7 @@ impl Keyring {
         self.unlocked.send_replace(true);
     }
 
-    /// Passe à vrai au déverrouillage.
-    #[allow(dead_code)] // branché avec le proxy (tâche 20c)
+    /// Passe à vrai au déverrouillage ; change aussi à chaque remise.
     pub fn watch(&self) -> watch::Receiver<bool> {
         self.unlocked.subscribe()
     }
@@ -326,15 +339,180 @@ impl Keyring {
         ns: &NamespacePath,
         label: &str,
     ) -> Result<Zeroizing<[u8; 64]>, Locked> {
+        if self.is_locked() {
+            let recu = self.recu.read().unwrap_or_else(|e| e.into_inner());
+            let k = recu.volumes.get(&ns.to_string()).ok_or(Locked)?;
+            let k = <[u8; 64]>::try_from(&k.clair[..]).map_err(|_| Locked)?;
+            return Ok(Zeroizing::new(k));
+        }
         self.ensure_ns_key(ns).await?;
         let (master, k) = self.keys(ns).ok_or(Locked)?;
         ruche_secrets::derive_key(&master, &k, label).map_err(|_| Locked)
     }
 
-    #[allow(dead_code)] // branché avec le proxy (tâche 20c)
+    /// Scelle une donnée du proxy avec la clé du namespace plateforme.
+    pub(crate) fn sceller(&self, label: &str, clair: &[u8]) -> Result<Vec<u8>, String> {
+        let (m, k) = self.platform()?;
+        ruche_secrets::seal_labeled(&m, &k, clair, label).map_err(|e| e.to_string())
+    }
+
     fn platform(&self) -> Result<(MasterKey, WrappedKey), String> {
         self.keys(&platform_ns())
             .ok_or_else(|| "Ruche est verrouillé".into())
+    }
+
+    /// Garde ce qu'une machine déverrouillée a remis ; vide : rien à garder.
+    pub(crate) fn recevoir(&self, lot: Lot) {
+        let mut recu = self.recu.write().unwrap_or_else(|e| e.into_inner());
+        if *recu == lot {
+            return;
+        }
+        let rangees = |label: &str, v: &[u8]| {
+            let r = lot.valeurs.get(&format!("{PROXY}{label}"));
+            r.is_some_and(|r| r.clair == v)
+        };
+        self.confies().retain(|label, v| !rangees(label, v));
+        *recu = lot;
+        drop(recu);
+        self.unlocked.send_modify(|_| {});
+    }
+
+    /// Ce qui manque encore aux services de cette machine : rien si elle est
+    /// déverrouillée, ou seule.
+    pub(crate) fn manque(&self) -> Vec<String> {
+        if !self.is_locked() || !self.state.en_cluster() {
+            return Vec::new();
+        }
+        let etat = self.state.read();
+        let besoins = remise::besoins(&etat, &self.state.placement(&etat));
+        besoins.manque(&self.recu.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Valeur remise, si elle correspond toujours à l'état.
+    fn remise(&self, cle: &str, empreinte: &str) -> Option<Zeroizing<Vec<u8>>> {
+        let recu = self.recu.read().unwrap_or_else(|e| e.into_inner());
+        let v = recu.valeurs.get(cle).filter(|v| v.empreinte == empreinte)?;
+        Some(Zeroizing::new(v.clair.clone()))
+    }
+
+    /// Ouvre ce dont une autre machine a besoin. Ce qui manque à l'état manque
+    /// à la réponse.
+    pub(crate) async fn remettre(&self, b: &Besoins) -> Result<Lot, Locked> {
+        if self.is_locked() {
+            return Err(Locked);
+        }
+        let mut lot = Lot::default();
+        for (cle, empreinte) in &b.valeurs {
+            let clair = match cle.strip_prefix(PROXY) {
+                Some(label) => {
+                    let scelle = self.state.read().blob(cle).map(<[u8]>::to_vec);
+                    let (m, k) = self.platform().map_err(|_| Locked)?;
+                    scelle.and_then(|s| ruche_secrets::open_labeled(&m, &k, &s, label).ok())
+                }
+                None => {
+                    let (ns, nom) = cle
+                        .strip_prefix("secret/")
+                        .and_then(|c| c.rsplit_once('/'))
+                        .ok_or(Locked)?;
+                    let (ns, nom) = (ns.parse(), nom.parse());
+                    ns.ok()
+                        .zip(nom.ok())
+                        .and_then(|(ns, nom)| self.lire_secret(&ns, &nom).ok())
+                }
+            };
+            if let Some(clair) = clair {
+                let valeur = Valeur {
+                    empreinte: empreinte.clone(),
+                    clair: clair.to_vec(),
+                };
+                lot.valeurs.insert(cle.clone(), valeur);
+            }
+        }
+        for ns in &b.volumes {
+            let k = self.volume_key(ns, crate::driver::VOLUME_LABEL).await?;
+            let valeur = Valeur {
+                empreinte: String::new(),
+                clair: k.to_vec(),
+            };
+            lot.volumes.insert(ns.to_string(), valeur);
+        }
+        Ok(lot)
+    }
+
+    /// Secret en clair, avec la clé maître.
+    fn lire_secret(
+        &self,
+        ns: &NamespacePath,
+        nom: &Name,
+    ) -> Result<Zeroizing<Vec<u8>>, SecretError> {
+        let cle = remise::cle_secret(ns, nom);
+        // Lâché aussitôt : `keys` relit l'état.
+        let (nonce, chiffre, empreinte) = {
+            let etat = self.state.read();
+            let s = remise::scelle(&etat, &cle).ok_or(SecretError::Missing)?;
+            (s.0.to_vec(), s.1.to_vec(), s.2)
+        };
+        let Some((master, nsk)) = self.keys(ns) else {
+            let remis = self.remise(&cle.to_string(), &empreinte);
+            return remis.ok_or(match self.state.est_temoin() {
+                true => SecretError::Awaited,
+                false => SecretError::Locked,
+            });
+        };
+        let scelle = Sealed {
+            nonce: nonce.try_into().map_err(|_| SecretError::Missing)?,
+            ciphertext: chiffre,
+        };
+        ruche_secrets::open(&master, &nsk, &scelle, &cle).map_err(|_| SecretError::Missing)
+    }
+
+    fn confies(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Zeroizing<Vec<u8>>>> {
+        self.confies.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ce qu'une machine déverrouillée doit encore ranger dans l'état.
+    pub(crate) fn a_confier(&self) -> Vec<(String, Zeroizing<Vec<u8>>)> {
+        let c = self.confies();
+        c.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Un nom que cette machine ne sert plus : personne ne le rangera.
+    pub(crate) fn ne_plus_confier(&self, label: &str) {
+        self.confies().remove(label);
+    }
+
+    /// Vrai si l'état garde déjà cette donnée du proxy.
+    pub(crate) fn deja_scelle(&self, label: &str, clair: &[u8]) -> bool {
+        let scelle = self
+            .state
+            .read()
+            .blob(&format!("{PROXY}{label}"))
+            .map(<[u8]>::to_vec);
+        let ouvert = scelle
+            .zip(self.platform().ok())
+            .and_then(|(s, (m, k))| ruche_secrets::open_labeled(&m, &k, &s, label).ok());
+        ouvert.is_some_and(|o| o[..] == *clair)
+    }
+
+    /// Devenue témoin, cette machine ne garde pas la clé maître : ni en
+    /// mémoire, ni chez systemd.
+    pub(crate) fn rendre_la_cle(&self) {
+        if !self.state.est_temoin() {
+            return;
+        }
+        let vide = self.masters().is_empty() && self.depot().is_none();
+        if vide && self.pending().is_none() {
+            return;
+        }
+        self.set_masters(Vec::new());
+        *self.pending() = None;
+        self.remplacer_depot(None);
+        ruche_journal::info!("machine devenue témoin : clé maître oubliée");
+    }
+
+    /// Vrai si `label` attend d'être rangé dans l'état.
+    pub(crate) fn confie(&self, label: &str) -> bool {
+        self.confies().contains_key(label)
     }
 
     /// Reconstitue la clé maître de l'état.
@@ -392,6 +570,14 @@ impl Sealer for Keyring {
         self.state.est_temoin()
             || self.masters().is_empty()
             || (self.ns_key(&platform_ns())).is_some_and(|k| !self.opens(&k))
+    }
+
+    fn temoin(&self) -> bool {
+        self.state.est_temoin()
+    }
+
+    fn manque(&self) -> Vec<String> {
+        self.manque()
     }
 
     fn prepare<'a>(
@@ -503,23 +689,8 @@ pub struct SecretReader(pub Arc<Keyring>);
 
 impl ruche_reconcile::Secrets for SecretReader {
     fn resolve(&self, ns: &NamespacePath, name: &Name) -> Result<String, SecretError> {
-        let key = ObjectKey {
-            kind: Kind::Secret,
-            namespace: ns.clone(),
-            name: name.clone(),
-        };
-        let source = match self.0.state.read().get(&key).map(|v| &v.value) {
-            Some(Object::Secret(s)) => s.source.clone(),
-            _ => return Err(SecretError::Missing),
-        };
-        let SecretSource::Sealed { nonce, ciphertext } = source else {
-            return Err(SecretError::Missing);
-        };
-        let (master, nsk) = self.0.keys(ns).ok_or(SecretError::Locked)?;
-        let nonce: [u8; 24] = nonce.try_into().map_err(|_| SecretError::Missing)?;
-        let plain = ruche_secrets::open(&master, &nsk, &Sealed { nonce, ciphertext }, &key)
-            .map_err(|_| SecretError::Missing)?;
-        String::from_utf8(plain.to_vec()).map_err(|_| SecretError::Missing)
+        let clair = self.0.lire_secret(ns, name)?;
+        String::from_utf8(clair.to_vec()).map_err(|_| SecretError::Missing)
     }
 
     fn config(&self, ns: &NamespacePath, name: &Name) -> Option<ruche_config::ConfigSpec> {
@@ -536,21 +707,38 @@ impl ruche_reconcile::Secrets for SecretReader {
 }
 
 /// Coffre des certificats (clé du namespace plateforme).
-#[allow(dead_code)] // branché avec le proxy (tâche 20c)
 #[derive(Debug, Clone)]
 pub struct PlatformVault(pub Arc<Keyring>);
 
 impl ruche_proxy::acme::Vault for PlatformVault {
+    /// Vide : sans clé maître, la donnée reste en mémoire jusqu'à ce qu'une
+    /// machine déverrouillée la range. Voir [`crate::edge`], qui n'écrit rien.
     fn seal(&self, label: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
-        let (m, k) = self.0.platform()?;
-        ruche_secrets::seal_labeled(&m, &k, plain, label).map_err(|e| e.to_string())
+        match self.0.sceller(label, plain) {
+            Ok(s) => Ok(s),
+            Err(e) if !self.0.state.est_temoin() => Err(e),
+            Err(_) => {
+                let clair = Zeroizing::new(plain.to_vec());
+                self.0.confies().insert(label.to_owned(), clair);
+                Ok(Vec::new())
+            }
+        }
     }
 
     fn open(&self, label: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
-        let (m, k) = self.0.platform()?;
-        ruche_secrets::open_labeled(&m, &k, sealed, label)
-            .map(|z| z.to_vec())
-            .map_err(|e| e.to_string())
+        if let Some(v) = self.0.confies().get(label) {
+            return Ok(v.to_vec());
+        }
+        match self.0.platform() {
+            Ok((m, k)) => ruche_secrets::open_labeled(&m, &k, sealed, label)
+                .map(|z| z.to_vec())
+                .map_err(|e| e.to_string()),
+            Err(e) => {
+                let cle = format!("{PROXY}{label}");
+                let remis = self.0.remise(&cle, &remise::empreinte(&[sealed]));
+                remis.map(|z| z.to_vec()).ok_or(e)
+            }
+        }
     }
 }
 
@@ -678,6 +866,23 @@ mod tests {
             "ancienne enveloppe lisible"
         );
         assert_eq!(e.ring.masters().len(), 1);
+    }
+
+    /// Clé changée depuis une autre machine : les anciennes parts, gardées en
+    /// mémoire ici, ne servent plus à rien.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rekey_locks_the_other_machines_until_the_new_shares() {
+        let e = Env::new().await;
+        let autre = e.restarted();
+        autre.unlock(&e.shares[..2]).unwrap();
+        let new = e.ring.rekey_begin(&e.shares[..2]).unwrap();
+        assert!(!autre.is_locked());
+        assert_eq!(e.ring.rekey_confirm(&new[..2]).await, Ok(true));
+        assert!(!e.ring.is_locked() && autre.is_locked());
+        assert!(autre.volume_key(&ns("a"), "volume/pg").await.is_err());
+        autre.unlock(&e.shares[..2]).unwrap_err();
+        autre.unlock(&new[1..]).unwrap();
+        assert!(!autre.is_locked());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -24,9 +24,40 @@ DEPOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOSSIER = tempfile.mkdtemp(prefix="it-cluster-")
 P = "rcit-"  # préfixe de nos espaces réseau
 ADRESSES = {"dsm01": "192.168.50.20", "pc": "192.168.50.30", "ionos": "203.0.113.10"}
+# Répartiteur de charge réduit à une demande : en-tête PROXY v2, puis HTTP.
+REPARTITEUR = r"""
+import socket, sys
+s = socket.create_connection((sys.argv[1], 80), 5)
+s.sendall(bytes.fromhex("0d0a0d0a000d0a515549540a2111000c" + "c6336407" + "cb00710a" + "9c400050"))
+s.sendall(f"GET / HTTP/1.0\r\nHost: {sys.argv[2]}\r\n\r\n".encode())
+r = b"".join(iter(lambda: s.recv(4096), b"")).decode()
+tete, _, corps = r.partition("\r\n\r\n")
+print(corps, tete.split()[1] if tete else "000", end="")
+"""
 demons = {}
+serveurs = []
+# Celles dont les visiteurs passent par `ruche-entree`, à part ; le PC sert lui-même.
+ENTREES = ["dsm01", "ionos"]
+COMPTE = "ruche-entree"
+compte_cree = False
 # Élection en 3 s au lieu de 15, retour du maître en 1 min au lieu de 5.
 os.environ["RUCHE_TEST_ELECTION"] = "3000"
+# Sans conteneurs, ce qui répond à la place de chaque service : voir `sites`.
+SITES = {"photos": "dsm01", "blog": "pc", "vitrine": "ionos"}
+os.environ["RUCHE_TEST_AMONTS"] = ",".join(f"maison/{s}=127.0.0.1" for s in SITES)
+SERVEUR = """
+import http.server, sys
+class R(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        corps = f"{sys.argv[1]} pour {self.headers['X-Forwarded-For']}".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(corps)))
+        self.end_headers()
+        self.wfile.write(corps)
+    def log_message(self, *a):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", 8080), R).serve_forever()
+"""
 
 
 def sh(cmd, code=0, entree=None):
@@ -79,6 +110,23 @@ def ruche(m, *args, code=0):
     return r.stdout
 
 
+def separer():
+    """Lance l'entrée de chaque machine de ENTREES, sous son compte, une fois pour toutes."""
+    global compte_cree
+    if "id=" not in sh(f"id {COMPTE}", code=None):
+        sh(f"useradd --system --no-create-home --shell /usr/sbin/nologin {COMPTE}")
+        compte_cree = True
+    os.chmod(DOSSIER, 0o711)
+    shutil.copy(RUCHE, f"{DOSSIER}/ruche")
+    for m in ENTREES:
+        dans(m, "sysctl -qw net.ipv4.ip_unprivileged_port_start=0")
+        with open(f"{DOSSIER}/entree-{m}.log", "a", encoding="utf-8") as journal:
+            serveurs.append(subprocess.Popen(
+                ["ip", "netns", "exec", P + m, "setpriv", f"--reuid={COMPTE}", f"--regid={COMPTE}", "--clear-groups",
+                 f"{DOSSIER}/ruche", "__entree", f"{DOSSIER}/entree-{m}.sock"],
+                stdout=journal, stderr=journal))
+
+
 def demarrer(m):
     d = f"{DOSSIER}/{m}"
     if not os.path.exists(d):
@@ -86,11 +134,14 @@ def demarrer(m):
     if os.path.exists(f"{d}/api.sock"):
         os.unlink(f"{d}/api.sock")
     # Son propre nom d'hôte, comme sur une vraie machine.
-    lancer = f"hostname {m}; exec {' '.join(commande(m))} server --sans-conteneurs --https 0.0.0.0:443 --data {d}"
+    lancer = f"hostname {m}; exec {' '.join(commande(m))} server --sans-conteneurs --https 0.0.0.0:443 --acme-annuaire https://127.0.0.1:9/dir --data {d}"
+    env = dict(os.environ)
+    if m in ENTREES:
+        env["RUCHE_ENTREE"] = f"{DOSSIER}/entree-{m}.sock"
     with open(f"{d}.log", "a", encoding="utf-8") as journal:
         demons[m] = subprocess.Popen(
             ["ip", "netns", "exec", P + m, "unshare", "--uts", "sh", "-c", lancer],
-            stdout=journal, stderr=journal)
+            stdout=journal, stderr=journal, env=env)
     attendre(f"{m} démarre", lambda: ruche(m, "status", code=None))
 
 
@@ -157,7 +208,6 @@ def relier():
 
 def inconnu_dehors():
     # Depuis Internet, rien ne mène à la maison ; ionos refuse sans clé inscrite.
-    dans("net", "ip addr add 203.0.113.66/24 dev internet")
     essai = "timeout 5 openssl s_client -alpn ruche-noeud/1 -tls1_3 -connect"
     vu = dans("net", f"sh -c 'sleep 2 | {essai} 203.0.113.10:443 2>&1'", code=None)
     assert "alert" in vu and "certificate required" in vu, vu
@@ -166,25 +216,106 @@ def inconnu_dehors():
     dire("un inconnu qui a l'adresse, le port et le protocole est refusé")
 
 
+def demander(ns, entree, site):
+    """Ce que répond `site` à un visiteur de `ns`, entré par l'adresse `entree`."""
+    curl = f"curl -s -m 5 -w ' %{{http_code}}' --resolve {site}.example.org:80:{entree}"
+    return dans(ns, f"{curl} http://{site}.example.org/", code=None)
+
+
+def repartir(ns, entree, site):
+    """Comme `demander`, amené par un répartiteur pour 198.51.100.7."""
+    return dans(ns, f"{sys.executable} -c '{REPARTITEUR}' {entree} {site}.example.org", code=None)
+
+
+def sites():
+    """Un site par machine, demandé par chacune des trois entrées."""
+    for m in ADRESSES:
+        serveurs.append(subprocess.Popen(["ip", "netns", "exec", P + m, sys.executable, "-c", SERVEUR, m]))
+    tete = 'api = "ruche/v1"\nkind = "{}"\nname = "{}"\nnamespace = "{}"\n'
+    objets = [tete.format("policy", "socle", "plateforme") + "hsts = false\n",
+              tete.format("namespace", "maison", "plateforme")
+              + 'registres = ["docker.io"]\ndomaines = ["example.org"]\n[images]\nniveau = "compat"\n']
+    for site, m in SITES.items():
+        objets.append(tete.format("service", site, "maison") + f"""node = "{m}"
+ports = [8080]
+[image]
+ref = "docker.io/x/y@sha256:{"0" * 64}"
+[resources]
+cpu = "1"
+memory = "64Mi"
+[probe]
+tcp = true
+port = 8080
+""")
+        objets.append(tete.format("porte", site, "maison") + f"""[ecoute]
+type = "https"
+hote = "{site}.example.org"
+chemin = "/"
+http = "clair"
+[vers]
+service = "{site}"
+port = 8080
+""")
+    for o in objets:
+        with open(f"{DOSSIER}/objet.toml", "w", encoding="utf-8") as f:
+            f.write(o)
+        ruche("dsm01", "apply", "-f", f"{DOSSIER}/objet.toml")
+    # De dehors, seule ionos est joignable ; à la maison, les trois.
+    dans("net", "ip addr add 203.0.113.66/24 dev internet")
+    for ns, entrees, visiteur in [("net", ["ionos"], "203.0.113.66"), ("box", ADRESSES, None)]:
+        for e in entrees:
+            for site, m in SITES.items():
+                ici = visiteur or ("203.0.113.2" if e == "ionos" else "192.168.50.1")
+                attendu = f"{m} pour {ici} 200"
+                attendre(f"{site} par {e}", lambda: demander(ns, ADRESSES[e], site) == attendu)
+    dire("chaque site répond par chaque entrée, dsm01 et le PC restant cachés derrière la box")
+    # Cachée, ionos ne sert plus Internet, mais reste reliée.
+    ruche("dsm01", "node", "entree", "ionos", "non")
+    attendre("ionos cachée", lambda: demander("net", ADRESSES["ionos"], "vitrine").endswith("000"))
+    voit("ionos", *ADRESSES)
+    ruche("dsm01", "node", "entree", "ionos", "oui")
+    attendre("ionos exposée", lambda: demander("net", ADRESSES["ionos"], "vitrine").endswith("200"))
+    # Un répartiteur dit qui il amène.
+    ruche("dsm01", "node", "entree", "ionos", "oui", "--repartiteur", "203.0.113.66")
+    attendu = "dsm01 pour 198.51.100.7 200"
+    attendre("répartiteur", lambda: repartir("net", ADRESSES["ionos"], "photos") == attendu)
+    assert demander("net", ADRESSES["ionos"], "photos").endswith("000")
+    ruche("dsm01", "node", "entree", "ionos", "oui")
+    attendre("ionos sans répartiteur", lambda: demander("net", ADRESSES["ionos"], "photos").endswith("200"))
+    dire("une machine cachée ne sert plus Internet ; un répartiteur déclaré donne le visiteur")
+
+
 def coupure():
     dans("box", "ip link set wan down")
     voit("ionos", "ionos")
     voit("dsm01", "dsm01", "pc")
     voit("pc", "dsm01", "pc")
+    # Chaque côté sert ce qu'il a, et répond vite pour le reste.
+    assert demander("net", ADRESSES["ionos"], "vitrine").endswith("200")
+    debut = time.time()
+    assert demander("net", ADRESSES["ionos"], "photos").endswith("502")
+    assert time.time() - debut < 1
+    assert demander("box", ADRESSES["pc"], "photos").startswith("dsm01 pour")
     time.sleep(5)
     dans("box", "ip link set wan up")
     t = max(voit(m, *ADRESSES, delai=70) for m in ADRESSES)
     mene("dsm01")
+    attendre("photos de nouveau servi", lambda: demander("net", ADRESSES["ionos"], "photos").endswith("200"))
     dire(f"box coupée puis rétablie : la maison reste reliée, ionos revient en {t:.0f} s")
 
 
 def arret_brutal():
     tuer("dsm01")
     voit("pc", "ionos", "pc")
+    # Son entrée, à part, sert encore ses sites ; ceux des autres demandent `ruche`.
+    assert demander("box", ADRESSES["dsm01"], "photos").endswith("200")
+    assert demander("box", ADRESSES["pc"], "blog").endswith("200")
     t = mene("pc")
-    dire(f"dsm01 perdu : pc est maître en {t:.0f} s")
+    dire(f"dsm01 perdu : pc est maître en {t:.0f} s, et le site de dsm01 répond toujours chez lui")
     demarrer("dsm01")
     t = max(voit(m, *ADRESSES, delai=70) for m in ADRESSES)
+    for site, m in SITES.items():
+        attendre(f"{site} par dsm01", lambda s=site, m=m: demander("box", ADRESSES["dsm01"], s).startswith(f"{m} pour"))
     dire(f"dsm01 relancé : tout est relié en {t:.0f} s")
     mene("pc")
     mene("dsm01", delai=90)
@@ -236,19 +367,23 @@ def ansible():
 
 
 def ranger():
-    for d in demons.values():
+    for d in [*demons.values(), *serveurs]:
         d.kill()
         d.wait()
     for ns in ["net", "box", *ADRESSES]:
         subprocess.run(["ip", "netns", "del", P + ns], check=False, capture_output=True)
+    if compte_cree:
+        subprocess.run(["userdel", COMPTE], check=False, capture_output=True)
     shutil.rmtree(DOSSIER, ignore_errors=True)
 
 
 try:
     reseau()
+    separer()
     for machine in ADRESSES:
         demarrer(machine)
     relier()
+    sites()
     inconnu_dehors()
     coupure()
     arret_brutal()
@@ -259,6 +394,8 @@ except BaseException:
     for machine in ADRESSES:
         if os.path.exists(f"{DOSSIER}/{machine}.log"):
             print(f"--- journal de {machine}\n" + sh(f"tail -n 25 {DOSSIER}/{machine}.log"))
+        if machine in ENTREES:
+            print(sh(f"tail -n 25 {DOSSIER}/entree-{machine}.log", code=None))
     raise
 finally:
     ranger()

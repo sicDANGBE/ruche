@@ -47,7 +47,8 @@ liste les types d'objets, `ruche explain service` en donne tous les champs, pour
 version installée et sans Internet. La touche Tab
 propose les commandes, les options, et les noms de services et de namespaces que
 votre compte peut lire. En bash, il faut le paquet `bash-completion` ; pour zsh et
-fish : `ruche help completion`.
+fish : `ruche help completion`. Elle suit la version installée ; `sudo ruche completion
+--mettre-a-jour` la remet à jour seule.
 
 ## 3. Après un redémarrage de la machine
 
@@ -281,7 +282,7 @@ l'audit et seulement ses droits :
    droits = ["membre", "debug"]
    ```
 
-Alice se connecte en SSH avec son compte et utilise `ruche` directement. Les
+Alice se connecte en SSH avec son compte (ou se passe de SSH : [guide](guide-acces-distant.md)) et utilise `ruche` directement. Les
 droits valent pour le namespace nommé et ses projets : `membre` gère services,
 portes, envols, secrets et configs ; `admin` (niveau 2 ou `plateforme`) gère aussi les
 droits ; `debug` ouvre un conteneur de débogage ; `debug-tracer` permet de tracer

@@ -135,6 +135,7 @@ fn server() -> Server {
             debugger: Arc::new(NoDebugger),
             operator: Arc::new(OneInstance(d.join("web.log"))),
             images: Arc::new(ruche_api::NoImages),
+            acces: Arc::default(),
             noeuds: Arc::new(ruche_api::SansNoeuds),
             journal: d.clone(),
             sessions: Arc::default(),
@@ -811,6 +812,21 @@ fn zsh_script_calls_the_function_it_declares() {
     assert!(out.contains(&format!("function {f}()")), "{out}");
     assert!(out.contains(&format!("{f} \"$@\"")), "{out}");
     assert!(out.contains("RUCHE_COMPLETE_SUDO="), "{out}");
+}
+
+#[test]
+fn completion_wants_a_shell_or_an_update() {
+    for args in [
+        &["completion"][..],
+        &["completion", "--installer"],
+        &["completion", "bash", "--mettre-a-jour"],
+    ] {
+        let mut c = Command::cargo_bin("ruche").unwrap();
+        c.args(args).assert().code(2);
+    }
+    let mut c = Command::cargo_bin("ruche").unwrap();
+    let (help, _) = outputs(c.args(["help", "completion"]));
+    assert!(help.contains("sudo ruche completion --mettre-a-jour"));
 }
 
 /// `ruche logs` seul montre le journal de Ruche, démon en marche ou arrêté.

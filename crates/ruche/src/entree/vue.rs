@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use ruche_dns::Zone;
-use ruche_proxy::RouteTable;
 use ruche_proxy::certs::Certificat;
+use ruche_proxy::{Entree, RouteTable};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -47,6 +47,8 @@ pub struct Vue {
     pub machines: Vec<Vec<u8>>,
     /// Port réservé aux autres machines, en plus du 443.
     pub port_machines: Option<u16>,
+    /// Ce que cette machine accepte de l'extérieur.
+    pub exposition: Entree,
 }
 
 /// Vue refusée.
@@ -99,6 +101,7 @@ impl Vue {
             defis,
             machines,
             port_machines,
+            exposition,
         } = self;
         *https == autre.https
             && *http == autre.http
@@ -109,6 +112,7 @@ impl Vue {
             && *defis == autre.defis
             && *machines == autre.machines
             && *port_machines == autre.port_machines
+            && *exposition == autre.exposition
     }
 }
 
@@ -144,6 +148,7 @@ pub(crate) mod tests {
                     path: "/".into(),
                     http: HttpMode::Redirect,
                     upstreams: upstreams.clone(),
+                    machines: vec![2],
                 }],
                 tls: vec![TlsRoute {
                     namespace: "a/x".into(),
@@ -152,6 +157,7 @@ pub(crate) mod tests {
                     sources: vec!["203.0.113.0/24".parse().unwrap()],
                     client_cert: true,
                     upstreams,
+                    machines: vec![],
                 }],
                 egress: vec![EgressNamespace {
                     namespace: "a/x".into(),
@@ -173,6 +179,10 @@ pub(crate) mod tests {
             defis: [("b.test".into(), cert(2))].into(),
             machines: vec![b"m/1".to_vec()],
             port_machines: Some(30000),
+            exposition: Entree {
+                exposee: false,
+                repartiteurs: vec!["203.0.113.9".parse().unwrap()],
+            },
         }
     }
 
@@ -183,7 +193,7 @@ pub(crate) mod tests {
         let v = temoin();
         let octets = v.octets();
         let empreinte = blake3::hash(&octets).to_hex();
-        assert_eq!((FORMAT, &empreinte[..16]), (1, "4e34280eee1f086d"));
+        assert_eq!((FORMAT, &empreinte[..16]), (1, "71bd145b7b5bf4ae"));
         assert_eq!(Vue::lire(&octets), Ok(v));
     }
 

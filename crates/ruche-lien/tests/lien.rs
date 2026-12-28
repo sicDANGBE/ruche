@@ -229,6 +229,25 @@ async fn stream_opens_toward_a_peer_that_cannot_be_dialed() {
     assert!(matches!(la.flux(9, vec![]).await, Err(LienError::Absente)));
 }
 
+/// Une adresse qui ne répond rien, derrière une box par exemple, ne fait
+/// attendre aucun visiteur, dans un sens ni dans l'autre.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_address_costs_nothing_to_streams() {
+    let (mut a, mut b) = (machine().await, machine().await);
+    // Accepte, puis se tait.
+    let muette = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let muet = muette.local_addr().unwrap();
+    let r = registre(&[(&a, None), (&b, Some(muet))]);
+    r.0.lock().unwrap()[0].adresses = vec![muet.to_string(), a.addr.to_string()];
+    let (la, lb) = (a.lien(&r), b.lien(&r));
+    reliees(&la, &lb, 1, 2).await;
+    for (l, id) in [(&la, 2), (&lb, 1), (&la, 2)] {
+        let t = Instant::now();
+        l.flux(id, b"-photo".to_vec()).await.unwrap();
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+}
+
 /// Les deux s'appellent en même temps : il ne reste qu'une connexion, stable.
 #[tokio::test(flavor = "multi_thread")]
 async fn crossed_calls_leave_one_connection() {

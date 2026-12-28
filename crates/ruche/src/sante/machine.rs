@@ -1,5 +1,6 @@
 //! Ce que `doctor` lit sur la machine, sans jamais rester figé.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -74,6 +75,8 @@ pub struct Machine {
     racine: PathBuf,
     /// Lancé par root : le reste ne voit ni le noyau ni les disques.
     pub root: bool,
+    /// Interroger les disques eux-mêmes (`smartctl`), ce qui les réveille.
+    pub smart: bool,
     #[cfg(test)]
     pub reponses: Option<std::collections::BTreeMap<String, Result<Sortie, String>>>,
 }
@@ -83,6 +86,7 @@ impl Machine {
         Machine {
             racine: "/".into(),
             root: nix::unistd::geteuid().is_root(),
+            smart: true,
             #[cfg(test)]
             reponses: None,
         }
@@ -93,6 +97,7 @@ impl Machine {
         Machine {
             racine: racine.into(),
             root: true,
+            smart: true,
             reponses: Some(Default::default()),
         }
     }
@@ -140,13 +145,12 @@ impl Machine {
     pub fn sonder(&self, quoi: Quoi, p: &Path) -> Result<Sonde, String> {
         let args = ["__sante", quoi.mot(), &p.to_string_lossy()].map(str::to_owned);
         let args = args.each_ref().map(String::as_str);
-        let moi = match std::env::current_exe() {
-            #[cfg(test)]
-            _ if self.reponses.is_some() => "ruche".into(),
-            Ok(p) => p.to_string_lossy().into_owned(),
-            Err(e) => return Err(e.to_string()),
-        };
-        let r = self.lancer(&moi, &args);
+        #[cfg(test)]
+        let moi = "ruche";
+        // Marche encore après une mise à jour, quand ce binaire a été remplacé.
+        #[cfg(not(test))]
+        let moi = "/proc/self/exe";
+        let r = self.lancer(moi, &args);
         let texte = r.map_err(|_| "le disque ne répond pas".to_owned())?.texte;
         serde_json::from_str(&texte).map_err(|_| "la lecture a échoué".to_owned())
     }
@@ -191,14 +195,22 @@ pub struct Sonde {
     pub illisible: Option<String>,
     /// Dernières erreurs du journal de Ruche.
     pub erreurs: Vec<ruche_journal::Entry>,
+    /// Compteurs des câbles, au dernier contrôle régulier.
+    pub crc: BTreeMap<String, super::disque::Crc>,
 }
 
-/// `ruche __sante dossier|fichier <chemin>`
+/// Compteurs gardés par les contrôles réguliers, dans le dossier de données.
+pub const MEMOIRE: &str = "sante.json";
+
+/// `ruche __sante dossier|fichier|ronde|ronde-smart <chemin>`
 pub fn sonde_main(args: &[String]) -> std::process::ExitCode {
     let [quoi, chemin] = args else {
         return std::process::ExitCode::FAILURE;
     };
     let p = Path::new(chemin);
+    if quoi.starts_with("ronde") {
+        return super::ronde::tour_main(p, quoi == "ronde-smart");
+    }
     let mut s = Sonde::default();
     match rustix::fs::statvfs(p) {
         Ok(v) => {
@@ -217,6 +229,8 @@ pub fn sonde_main(args: &[String]) -> std::process::ExitCode {
         if let Ok((lus, _)) = ruche_journal::Reader::open(p, ruche_journal::Level::Error, 5) {
             s.erreurs = lus;
         }
+        let crc = std::fs::read(p.join(MEMOIRE)).unwrap_or_default();
+        s.crc = serde_json::from_slice(&crc).unwrap_or_default();
     } else if let Ok(m) = std::fs::metadata(p) {
         use std::os::unix::fs::MetadataExt;
         s.a_prendre = m.len().saturating_sub(m.blocks() * 512);

@@ -137,6 +137,7 @@ La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
+| `node` | nom | aucun | machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md). |
 | `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste. |
 | `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. Sans lui, l'image décide. Le changer relance l'instance. |
 | `args` | commande | aucun | remplace le `CMD` de l'image. Sans lui, l'image décide. Le changer relance l'instance. |
@@ -380,7 +381,7 @@ Images et dépôts réservés au débogage, permis dans tous les namespaces : [g
 
 ## `personne`
 
-Un compte de la machine, reconnu par Ruche.
+Un compte de la machine, ou quelqu'un qui administre à distance avec sa clé.
 
 - Vit dans : `plateforme` seulement
 - Dans Kubernetes : User
@@ -393,11 +394,13 @@ namespace = "plateforme"
 uid = 1001
 ```
 
-Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes).
+Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes), [Administrer sans SSH](guide-acces-distant.md).
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
-| `uid` | entier | obligatoire | numéro du compte Linux (`id -u alice`), unique, différent de 0 |
+| `uid` | entier | obligatoire sans `cles` | numéro du compte Linux (`id -u alice`), unique sur sa machine, différent de 0 |
+| `node` | nom | aucun | machine du cluster où est ce compte. Sans lui : celle qui a créé le cluster. |
+| `cles` | liste de textes | obligatoire sans `uid` | clés publiques données par `ruche cle` sur ses postes, 8 au plus, pour administrer à distance ; une clé n'appartient qu'à une personne |
 
 ## `droit`
 

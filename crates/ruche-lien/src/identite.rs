@@ -84,7 +84,8 @@ impl From<ClePublique> for String {
     }
 }
 
-/// Clé privée de cette machine, gardée dans le dossier de données.
+/// Clé privée : celle de cette machine, dans son dossier de données, ou celle
+/// d'une personne.
 pub struct Identite {
     paire: Ed25519KeyPair,
     pkcs8: Vec<u8>,
@@ -116,8 +117,19 @@ impl Identite {
         };
         // Une clé abîmée n'est jamais remplacée : la machine changerait
         // d'identité sans que personne ne le voie.
-        let paire = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| err("clé illisible".into()))?;
-        Ok(Self { paire, pkcs8 })
+        Self::depuis_pkcs8(pkcs8).ok_or_else(|| err("clé illisible".into()))
+    }
+
+    /// Clé neuve, gardée en mémoire seulement ; `None` si l'aléa manque.
+    pub fn neuve() -> Option<Self> {
+        let b = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).ok()?;
+        Self::depuis_pkcs8(b.as_ref().to_vec())
+    }
+
+    /// Clé déjà lue ; `None` si elle est abîmée.
+    pub fn depuis_pkcs8(pkcs8: Vec<u8>) -> Option<Self> {
+        let paire = Ed25519KeyPair::from_pkcs8(&pkcs8).ok()?;
+        Some(Self { paire, pkcs8 })
     }
 
     /// Clé publique, à inscrire au registre.
@@ -132,7 +144,8 @@ impl Identite {
         self.paire.sign(message).as_ref().to_vec()
     }
 
-    pub(crate) fn pkcs8(&self) -> &[u8] {
+    /// Clé privée, à ne garder que chiffrée.
+    pub fn pkcs8(&self) -> &[u8] {
         &self.pkcs8
     }
 }

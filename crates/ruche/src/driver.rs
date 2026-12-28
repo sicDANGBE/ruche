@@ -37,7 +37,7 @@ pub(crate) const LAST_WORDS: u64 = 64 << 10;
 /// Volumes des copies, sous celui des volumes : `_` n'ouvre aucun namespace.
 const COPIES: &str = "_copies";
 /// Étiquette de dérivation de la clé des volumes d'un namespace.
-const VOLUME_LABEL: &str = "volumes";
+pub(crate) const VOLUME_LABEL: &str = "volumes";
 
 /// Dossiers du nœud.
 #[derive(Debug, Clone)]
@@ -691,7 +691,11 @@ impl RuntimeDriver {
         };
         let mut alloc = self.0.alloc.lock().await;
         let before = alloc.ports.clone();
-        let (table, mut log) = crate::routes::table(&self.0.state.read(), &live, &mut alloc.ports);
+        let (table, mut log) = {
+            let etat = self.0.state.read();
+            let place = self.0.state.placement(&etat);
+            crate::routes::table(&etat, &place, &live, &mut alloc.ports)
+        };
         if alloc.ports != before
             && let Err(e) = self.save_alloc(&alloc)
         {
@@ -722,7 +726,13 @@ impl RuntimeDriver {
             .keyring
             .volume_key(&spec.namespace, VOLUME_LABEL)
             .await
-            .map_err(|_| err("R0904", "Ruche est verrouillé : volumes inaccessibles"))?;
+            .map_err(|_| {
+                let msg = match ruche_api::Sealer::temoin(&*self.0.keyring) {
+                    true => "clé des volumes attendue d'une machine de confiance déverrouillée",
+                    false => "Ruche est verrouillé : volumes inaccessibles",
+                };
+                err("R0904", msg)
+            })?;
         let quotas = self.0.quotas;
         let wanted: Vec<_> = spec
             .volumes

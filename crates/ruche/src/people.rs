@@ -1,46 +1,75 @@
 //! Qui appelle l'API : uid Unix, personne déclarée, droits accordés.
 
+use std::net::IpAddr;
 use std::time::SystemTime;
 
-use ruche_authz::{Grant, Identity, Right, Role, RoleBinding};
-use ruche_config::{Kind, Object, RightName};
-use ruche_core::NamespacePath;
-use ruche_state::Store;
+use ruche_authz::{Distance, Grant, Identity, Right, Role, RoleBinding};
+use ruche_config::{Kind, Object, PersonneSpec, RightName};
+use ruche_core::{CleAdmin, Name};
+use ruche_state::{Placement, Store};
 
 use crate::keyring::PLATFORM;
+
+fn person(store: &Store, matches: impl Fn(&PersonneSpec) -> bool) -> Option<Name> {
+    store
+        .list(Kind::Personne, None)
+        .into_iter()
+        .find_map(|v| match &v.value {
+            Object::Personne(p) if matches(p) => Some(p.name.clone()),
+            _ => None,
+        })
+}
 
 /// Identité d'un appelant de la socket locale, lue dans l'état à chaque
 /// requête. Sont toujours administrateurs de la plateforme root et l'uid qui
 /// fait tourner le démon : ils lisent déjà le dossier de données. Les autres
 /// comptes n'ont que les droits de la `personne` qui porte leur uid.
 ///
-/// `connus` : les fiches parlent des comptes de cette machine. Ailleurs dans
-/// le cluster, le même uid est quelqu'un d'autre.
-pub fn identity(store: &Store, uid: u32, own_uid: u32, connus: bool) -> Identity {
-    let platform: NamespacePath = PLATFORM.parse().expect("nom valide");
-    let person = store
-        .list(Kind::Personne, None)
-        .into_iter()
-        .filter(|_| connus)
-        .find_map(|v| match &v.value {
-            Object::Personne(p) if p.uid == uid => Some(p.name.clone()),
-            _ => None,
-        });
+/// Une fiche parle d'un compte d'une seule machine : ailleurs dans le cluster,
+/// le même uid est quelqu'un d'autre.
+pub fn identity(store: &Store, uid: u32, own_uid: u32, place: &Placement) -> Identity {
+    let person = person(store, |p| p.uid == Some(uid) && place.ici(p.node.as_ref()));
     let mut id = Identity {
         name: person
             .as_ref()
             .map_or_else(|| format!("uid:{uid}"), ToString::to_string),
-        person: person.clone(),
+        person,
         uid: Some(uid),
         ..Identity::default()
     };
     if uid == 0 || uid == own_uid {
         id.roles.push(RoleBinding {
             role: Role::PlatformAdmin,
-            scope: platform,
+            scope: PLATFORM.parse().expect("nom valide"),
         });
     }
-    let Some(person) = person else { return id };
+    with_rights(store, id)
+}
+
+/// Identité d'un appelant à distance, lue dans l'état à chaque requête : la
+/// `personne` qui a déclaré cette clé, avec ses droits et rien de plus. Clé
+/// retirée : plus aucun droit.
+pub fn remote_identity(store: &Store, cle: &CleAdmin, adresse: IpAddr) -> Identity {
+    let person = person(store, |p| p.cles.contains(cle));
+    let id = Identity {
+        name: person
+            .as_ref()
+            .map_or_else(|| format!("clé:{}", cle.empreinte()), ToString::to_string),
+        person,
+        distance: Some(Distance {
+            cle: cle.empreinte(),
+            adresse,
+        }),
+        ..Identity::default()
+    };
+    with_rights(store, id)
+}
+
+/// Ajoute les droits accordés à la personne.
+fn with_rights(store: &Store, mut id: Identity) -> Identity {
+    let Some(person) = id.person.clone() else {
+        return id;
+    };
     for v in store.list(Kind::Droit, None) {
         let Object::Droit(d) = &v.value else { continue };
         if d.person != person {
@@ -106,7 +135,7 @@ mod tests {
             (1002, 1001, false),
             (1001, 0, false),
         ] {
-            let id = identity(&s, uid, own, true);
+            let id = identity(&s, uid, own, &Placement::Seule);
             assert_eq!(id.name, format!("uid:{uid}"));
             assert_eq!(!id.roles.is_empty(), admin, "uid {uid}, démon {own}");
         }
@@ -117,7 +146,7 @@ mod tests {
         let mut s = Store::new(Bus::new(4));
         put(&mut s, ALICE);
         put(&mut s, &droit("a", "\"admin\", \"debug\""));
-        let id = identity(&s, 1002, 0, true);
+        let id = identity(&s, 1002, 0, &Placement::Seule);
         assert_eq!(id.person, None);
         assert!(id.roles.is_empty() && id.grants.is_empty());
     }
@@ -131,9 +160,32 @@ mod tests {
             &ALICE.replace("alice", "bob").replace("1001", "1002"),
         );
         put(&mut s, &droit("a", "\"admin\", \"debug\""));
-        let id = identity(&s, 1002, 0, true);
+        let id = identity(&s, 1002, 0, &Placement::Seule);
         assert_eq!(id.name, "bob");
         assert!(id.roles.is_empty() && id.grants.is_empty());
+    }
+
+    #[test]
+    fn same_uid_on_two_machines_is_two_people() {
+        let mut s = Store::new(Bus::new(4));
+        put(&mut s, ALICE);
+        put(
+            &mut s,
+            &ALICE
+                .replace("alice", "bob")
+                .replace("uid", "node = \"pc\"\nuid"),
+        );
+        let cle = |b| ruche_lien::ClePublique::depuis([b; 32]);
+        let mut registre = ruche_state::Registre::nouveau("dsm01".parse().unwrap(), cle(1), vec![]);
+        let confiance = ruche_lien::Role::Confiance;
+        registre.ajouter("pc".parse().unwrap(), cle(2), confiance, vec![]);
+        registre.ajouter("vps".parse().unwrap(), cle(3), confiance, vec![]);
+        let nom = |moi| {
+            let registre = registre.clone();
+            identity(&s, 1001, 0, &Placement::Cluster { moi, registre }).name
+        };
+        assert_eq!([nom(1), nom(2), nom(3)], ["alice", "bob", "uid:1001"]);
+        assert_eq!(identity(&s, 1001, 0, &Placement::Inconnu).person, None);
     }
 
     #[test]
@@ -141,7 +193,7 @@ mod tests {
         let mut s = Store::new(Bus::new(4));
         put(&mut s, ALICE);
         put(&mut s, &droit("a/x", "\"membre\", \"debug-tracer\""));
-        let id = identity(&s, 1001, 0, true);
+        let id = identity(&s, 1001, 0, &Placement::Seule);
         assert_eq!(id.name, "alice");
         assert_eq!(id.roles.len(), 1);
         assert_eq!(id.roles[0].role, Role::Member);
@@ -153,13 +205,35 @@ mod tests {
         let mut s = Store::new(Bus::new(4));
         put(&mut s, ALICE);
         put(&mut s, &droit("a", "\"debug\""));
-        assert_eq!(identity(&s, 1001, 0, true).grants.len(), 1);
+        assert_eq!(identity(&s, 1001, 0, &Placement::Seule).grants.len(), 1);
         s.apply(Command::Delete(ObjectKey {
             kind: Kind::Personne,
             namespace: "plateforme".parse().unwrap(),
             name: "alice".parse().unwrap(),
         }));
-        let id = identity(&s, 1001, 0, true);
+        let id = identity(&s, 1001, 0, &Placement::Seule);
         assert!(id.grants.is_empty() && id.person.is_none());
+    }
+
+    #[test]
+    fn a_key_gives_its_owners_rights_and_never_root() {
+        let mut s = Store::new(Bus::new(4));
+        let (cle, autre) = (CleAdmin::depuis([1; 32]), CleAdmin::depuis([2; 32]));
+        let ip: IpAddr = "192.168.1.9".parse().unwrap();
+        put(&mut s, &format!("{ALICE}cles = [\"{cle}\"]\n"));
+        put(&mut s, &droit("a", "\"debug\""));
+        let id = remote_identity(&s, &cle, ip);
+        assert_eq!(
+            (id.name.as_str(), id.uid, id.grants.len()),
+            ("alice", None, 1)
+        );
+        assert!(id.roles.is_empty());
+        assert_eq!(id.distance.unwrap().cle, cle.empreinte());
+        // Clé inconnue : aucun droit, et aucun compte par défaut.
+        let id = remote_identity(&s, &autre, ip);
+        assert!(id.person.is_none() && id.roles.is_empty() && id.grants.is_empty());
+        // Clé retirée : à la demande suivante.
+        put(&mut s, ALICE);
+        assert!(remote_identity(&s, &cle, ip).person.is_none());
     }
 }

@@ -51,6 +51,9 @@ pub fn ouvrir_socket(chemin: &Path, uid: u32) -> Result<UnixListener, String> {
     ouvrir().map_err(|e: std::io::Error| format!("{} : {e}", chemin.display()))
 }
 
+/// Visiteurs en attente entre `ruche` et l'entrée, dans chaque sens. Au-delà,
+/// refusés.
+pub const FILE: usize = 1024;
 /// Attente avant de confier de nouveau une vue que systemd n'a pas prise.
 const REPRISE: Duration = Duration::from_secs(5);
 
@@ -182,20 +185,25 @@ async fn tourner(
     let (ancienne, noms) = retrouver(&reserve);
     let vues = watch::Sender::new(ancienne.map(Arc::new));
     let (machines, arrivees) = mpsc::channel(64);
+    let (passages, a_passer) = mpsc::channel(FILE);
+    let (relayer, relayees) = mpsc::channel(FILE);
     let retours = Retours {
         servie: watch::Sender::new(0),
         machines,
+        passages,
     };
     let envois = Envois {
         servie: retours.servie.subscribe(),
         machines: arrivees,
+        passages: a_passer,
         journal: paroles,
     };
     let garde = tokio::spawn(garder(reserve.clone(), vues.subscribe(), noms));
     let (fin, shutdown) = watch::channel(false);
-    let moteur = tokio::spawn(moteur::servir(vues.subscribe(), retours, reserve, shutdown));
+    let servir = moteur::servir(vues.subscribe(), relayees, retours, reserve, shutdown);
+    let moteur = tokio::spawn(servir);
     tokio::select! {
-        () = canal::suivre(socket, &vues, envois, encore) => {
+        () = canal::suivre(socket, &vues, &relayer, envois, encore) => {
             ruche_journal::info!("`ruche` sert lui-même les visiteurs : l'entrée s'arrête");
         }
         () = arret => {}
@@ -208,13 +216,14 @@ async fn tourner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moteur::{Passage, Relayee};
     use std::net::SocketAddr;
     use std::time::Duration;
 
     use ruche_config::HttpMode;
     use ruche_proxy::certs::Certificat;
     use ruche_proxy::table::HttpsRoute;
-    use ruche_proxy::{Arrivee, RouteTable};
+    use ruche_proxy::{Arrivee, RouteTable, Tete};
     use ruche_reprise::essai::Systemd;
     use rustls::pki_types::{CertificateDer, ServerName};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -264,6 +273,7 @@ mod tests {
                         path: "/".into(),
                         http: HttpMode::Refuse,
                         upstreams,
+                        machines: vec![],
                     }],
                     ..RouteTable::default()
                 },
@@ -273,6 +283,7 @@ mod tests {
                 defis: Default::default(),
                 machines: vec![],
                 port_machines: None,
+                exposition: Default::default(),
             };
             Banc {
                 dossier: tempfile::tempdir().unwrap(),
@@ -290,19 +301,25 @@ mod tests {
         fn ruche(&self, vue: Vue) -> Ruche {
             let l = ouvrir_socket(&self.socket(), moi()).unwrap();
             let (tx, machines) = mpsc::channel(4);
+            let (passages, a_passer) = mpsc::channel(4);
+            let (relayer, relayees) = mpsc::channel(4);
             let servie = watch::Sender::new(0);
             let retours = Retours {
                 servie: servie.clone(),
                 machines: tx,
+                passages,
             };
             let vues = watch::Sender::new(Some(Arc::new(vue)));
             let reliee = watch::Sender::new(false);
             let r = reliee.subscribe();
-            let t = tokio::spawn(canal::tenir(l, moi(), vues.subscribe(), retours, reliee));
+            let recues = vues.subscribe();
+            let t = tokio::spawn(canal::tenir(l, moi(), recues, relayees, retours, reliee));
             Ruche {
                 vues,
                 servie: servie.subscribe(),
                 machines,
+                a_passer,
+                relayer,
                 reliee: r,
                 tache: t,
             }
@@ -353,6 +370,8 @@ mod tests {
         vues: watch::Sender<Option<Arc<Vue>>>,
         servie: watch::Receiver<u64>,
         machines: mpsc::Receiver<Arrivee>,
+        a_passer: mpsc::Receiver<Passage>,
+        relayer: mpsc::Sender<Relayee>,
         reliee: watch::Receiver<bool>,
         tache: JoinHandle<()>,
     }
@@ -440,6 +459,76 @@ mod tests {
         b.sert().await;
     }
 
+    /// Un visiteur change deux fois de machine sans être déchiffré en route :
+    /// l'entrée le donne à `ruche`, et `ruche` rend à l'entrée celui d'une autre.
+    #[tokio::test]
+    async fn visitors_cross_machines_undeciphered() {
+        let b = Banc::new().await;
+        let (_fin, _entree) = b.entree();
+        // La même entrée joue les deux machines : la route change entre temps.
+        let mut vue = b.vue.clone();
+        vue.table.https[0].machines = vec![7, 8];
+        let mut ruche = b.ruche(vue);
+        ruche.servie(b.vue.numero).await;
+        let passer = async {
+            // La première machine ne répond pas : la suivante est essayée.
+            drop(ruche.a_passer.recv().await.unwrap());
+            let p = ruche.a_passer.recv().await.unwrap();
+            assert!([7, 8].contains(&p.machine) && p.tete.port == 443);
+            let ici = Vue {
+                numero: b.vue.numero + 1,
+                ..b.vue.clone()
+            };
+            ruche.vues.send_replace(Some(Arc::new(ici)));
+            let vue = ruche.servie.wait_for(|v| *v == b.vue.numero + 1);
+            vue.await.unwrap();
+            let mut fil = std::os::unix::net::UnixStream::from(p.fil);
+            std::io::Write::write_all(&mut fil, &[moteur::OUVERT]).unwrap();
+            let relayee = Relayee {
+                tete: p.tete,
+                sure: true,
+                fil,
+            };
+            ruche.relayer.send(relayee).await.unwrap();
+        };
+        let (r, ()) = tokio::join!(b.visiter(), passer);
+        let r = r.unwrap();
+        assert!(r.starts_with("HTTP/1.1 200") && r.ends_with("ok"), "{r}");
+    }
+
+    /// Cachée, l'entrée ne sert pas Internet, mais bien les autres machines.
+    #[tokio::test]
+    async fn a_hidden_entry_still_serves_other_machines() {
+        let b = Banc::new().await;
+        let (_fin, _entree) = b.entree();
+        let mut vue = b.vue.clone();
+        vue.exposition.exposee = false;
+        let mut ruche = b.ruche(vue);
+        ruche.servie(b.vue.numero).await;
+        // Depuis cette machine même : réseau privé, donc servi.
+        b.sert().await;
+        for (sure, port) in [(true, 443), (false, 443)] {
+            let (ici, la) = UnixStream::pair().unwrap();
+            let tete = Tete {
+                visiteur: "203.0.113.5:999".parse().unwrap(),
+                port,
+            };
+            let fil = la.into_std().unwrap();
+            let relayee = Relayee { tete, sure, fil };
+            ruche.relayer.send(relayee).await.unwrap();
+            let c = CertificateDer::from(b.cert.chaine[0].clone());
+            let cfg = Arc::new(ruche_proxy::certs::client_tls(&[c]).unwrap());
+            let nom = ServerName::try_from("a.test").unwrap();
+            let appel = tokio_rustls::TlsConnector::from(cfg).connect(nom, ici);
+            let mut s = tokio::time::timeout(DELAI, appel).await.unwrap().unwrap();
+            let q = b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n";
+            s.write_all(q).await.unwrap();
+            let mut r = Vec::new();
+            let _ = s.read_to_end(&mut r).await;
+            assert!(r.starts_with(b"HTTP/1.1 200"), "{r:?}");
+        }
+    }
+
     /// Une entrée piratée ne bloque pas `ruche`, et un autre compte n'est pas écouté.
     #[tokio::test]
     async fn odd_callers_are_cut() {
@@ -462,10 +551,18 @@ mod tests {
         let retours = Retours {
             servie: watch::Sender::new(0),
             machines: mpsc::channel(1).0,
+            passages: mpsc::channel(1).0,
         };
         let vues = watch::channel(Some(Arc::new(b.vue.clone()))).1;
         let oui = watch::Sender::new(false);
-        tokio::spawn(canal::tenir(l, moi() + 1, vues, retours, oui.clone()));
+        tokio::spawn(canal::tenir(
+            l,
+            moi() + 1,
+            vues,
+            mpsc::channel(1).1,
+            retours,
+            oui.clone(),
+        ));
         let mut s = UnixStream::connect(b.socket()).await.unwrap();
         let mut recu = Vec::new();
         let _ = s.read_to_end(&mut recu).await;

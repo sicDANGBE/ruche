@@ -30,6 +30,7 @@ rustix.workspace = true
 ring.workspace = true
 
 [dev-dependencies]
+ruche-lien.workspace = true
 tempfile.workspace = true
 rustix = { workspace = true, features = ["process"] }
 data-encoding.workspace = true

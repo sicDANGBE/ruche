@@ -416,6 +416,24 @@ fn doc(kind: &str, ns: &str, extra: &str) -> String {
     )
 }
 
+/// La machine se lit sans vérifier qu'elle existe : seul le cluster le sait.
+#[test]
+fn a_service_and_a_person_may_name_their_machine() {
+    let lire = |src: &str| match load_str(src).unwrap().object {
+        Object::Service(s) => s.node,
+        Object::Personne(p) => p.node,
+        _ => panic!(),
+    };
+    let a_part = |src: String| src.replace("namespace = ", "node = \"pc\"\nnamespace = ");
+    let alice = doc("personne", "plateforme", "uid = 1001\n");
+    for src in [service(PROBE), alice] {
+        assert_eq!(lire(&src), None);
+        assert_eq!(lire(&a_part(src.clone())), Some("pc".parse().unwrap()));
+        let faux = a_part(src).replace("\"pc\"", "\"Mon PC\"");
+        assert_eq!(codes(&load_str(&faux).unwrap_err()), ["R0111"]);
+    }
+}
+
 #[test]
 fn people_live_in_the_platform_and_are_not_root() {
     let Object::Personne(p) = load_str(&doc("personne", "plateforme", "uid = 1001\n"))
@@ -424,11 +442,34 @@ fn people_live_in_the_platform_and_are_not_root() {
     else {
         panic!()
     };
-    assert_eq!((p.name.as_str(), p.uid), ("alice", 1001));
+    assert_eq!((p.name.as_str(), p.uid), ("alice", Some(1001)));
     for (ns, uid) in [("a", "1001"), ("plateforme", "0")] {
         let d = load_str(&doc("personne", ns, &format!("uid = {uid}\n"))).unwrap_err();
         assert_eq!(codes(&d), ["R1102"], "{ns} {uid}");
     }
+}
+
+#[test]
+fn a_person_may_have_keys_instead_of_an_account() {
+    let cle = |n| ruche_core::CleAdmin::depuis([n; 32]).to_string();
+    let (a, b) = (cle(1), cle(2));
+    let load = |extra: String| load_str(&doc("personne", "plateforme", &extra));
+    let Object::Personne(p) = load(format!("cles = [\"{a}\", \"{b}\"]\n")).unwrap().object else {
+        panic!()
+    };
+    assert_eq!((p.uid, p.cles.len()), (None, 2));
+    let trop: Vec<String> = (0..9).map(|n| format!("\"{}\"", cle(n))).collect();
+    for l in [
+        String::new(),
+        format!("\"{a}\", \"{a}\""),
+        format!("\"{}\"", &a[..a.len() - 1]),
+        "\"ruche1.AAAA\"".into(),
+        trop.join(", "),
+    ] {
+        let d = load(format!("cles = [{l}]\n")).unwrap_err();
+        assert_eq!(codes(&d), ["R1105"], "{l}");
+    }
+    assert!(load(String::new()).is_err(), "ni compte ni clé");
 }
 
 #[test]
