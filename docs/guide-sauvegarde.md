@@ -51,14 +51,16 @@ changé entre-temps.
 - Une machine témoin ne copie pas l'état : elle n'ouvre aucun secret. Déclarez un disque sur une
   machine de confiance.
 - Un service `machine` d'un projet `ruche` n'est pas copié (`R1724`) : ce nom est pris.
-- **`image … non rendable sans le registre de …`** : Ruche ne garde pas l'archive des couches
-  qu'il tire d'un registre. Une image `local/…` part donc sans celles de son image d'origine, et
-  la copie le signale (`⚠`) avec leurs noms. Tant que ce registre donne encore l'image d'origine,
-  elles pourront être tirées de nouveau ; sinon, l'image ne reviendra pas.
+- **Image `local/…` incomplète** (`⚠`) : l'archive d'une de ses couches n'est pas sur cette
+  machine. `ruche harden` garde ces archives, sauf si le registre ne répondait pas, ou si l'image a
+  été faite par un Ruche plus ancien. Relancez le même `ruche harden` : il les tire de nouveau, et
+  l'image garde son empreinte. Si le registre ne donne plus l'image d'origine, elle ne reviendra pas.
+- **Couche `perdue`** : `ruche harden` l'avait faite ici, et aucun registre ne l'a. Relancez aussi le
+  même `ruche harden`.
 - Une image abîmée sur cette machine est écartée et nommée ; le reste de la copie est bon.
 - Dans un cluster, lancez la copie sur la machine qui porte les services : les autres n'ont pas
-  les images `local/…`, et le disent. « État peut-être ancien » : cette machine ne joint plus les
-  autres, elle copie ce qu'elle sait.
+  les images `local/…`. Elles le disent (`↳`), et leur copie reste bonne. « État peut-être
+  ancien » (`⚠`) : cette machine ne joint plus les autres, elle copie ce qu'elle sait.
 
 ### Bases de données
 

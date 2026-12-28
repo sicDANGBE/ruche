@@ -420,8 +420,15 @@ async fn secondary_or_isolated_machine_says_so() {
     let forme = Forme::Cluster { temoin: false };
     e.env.state.changer_forme(forme).await.unwrap();
     let i = e.etat().await.unwrap();
-    assert_eq!(i.alertes.len(), 1, "{i:?}");
-    let a = &i.alertes[0];
+    assert_eq!(
+        i.alertes,
+        Vec::<String>::new(),
+        "rien ne manque à cette copie"
+    );
+    let faits = e.coffre.copier_etat().await.unwrap();
+    let a = &faits[0].json()["infos"];
+    assert_eq!(a.as_array().unwrap().len(), 1, "{a}");
+    let a = a[0].as_str().unwrap();
     assert!(a.contains("« dsm01 »"), "{a}");
     assert!(a.contains("local/m@") && a.contains("local/autre@"), "{a}");
     let flux = e.flux(&i.id.to_string()).await;
@@ -435,7 +442,7 @@ async fn secondary_or_isolated_machine_says_so() {
     e.env.state.write(signe).await.unwrap();
     let i = e.etat().await.unwrap();
     assert!(i.alertes[0].contains("état peut-être ancien"), "{i:?}");
-    assert_eq!(i.alertes.len(), 2, "{i:?}");
+    assert_eq!(i.alertes.len(), 1, "{i:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

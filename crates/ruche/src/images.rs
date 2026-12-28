@@ -108,13 +108,23 @@ impl NodeImages {
         let allowed = self.allowed(Some(ns), image);
         let layers = ruche_image::ensure(image, &allowed, &self.store, &self.puller).await?;
         let facts = ruche_image::ensure_facts(image, &allowed, &self.store, &self.puller).await?;
-        let (store, image, options) = (self.store.clone(), image.clone(), ask.options.clone());
+        let options = ask.options.clone();
+        let prevoir = move || Ok(ruche_image::plan(&layers, &facts, &options));
+        let changes = blocking(prevoir).await?;
+        if changes.is_empty() {
+            return Ok((image.reference.clone(), changes));
+        }
+        let gardees = ruche_image::garder_archives(image, &allowed, &self.store, &self.puller);
+        if let Err(e) = gardees.await {
+            // L'image marche sans : seule sa copie en a besoin, et elle le dira.
+            ruche_journal::warn!(
+                "{} : archives des couches non gardées, l'image durcie ne se copiera pas entière : {e}",
+                image.reference
+            );
+        }
+        let (store, image) = (self.store.clone(), image.clone());
         let (name, ns) = (ask.name.clone(), ns.to_string());
         blocking(move || {
-            let changes = ruche_image::plan(&layers, &facts, &options);
-            if changes.is_empty() {
-                return Ok((image.reference, changes));
-            }
             let digest = ruche_image::harden(&store, &image, &changes)?;
             store.grant(&digest, &ns)?;
             Ok((format!("{LOCAL}/{name}@{digest}"), changes))

@@ -626,6 +626,7 @@ async fn files_changed_during_their_copy_are_counted() {
         service: "m/site".into(),
         disque: "coffre".into(),
         resultat: Ok(i),
+        infos: vec![],
     };
     assert_eq!(fait.json()["changes"], 3);
 }

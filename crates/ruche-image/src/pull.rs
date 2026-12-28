@@ -681,6 +681,7 @@ pub async fn ensure(
         layers: m.layers.iter().map(|l| l.digest.clone()).collect(),
         sbom: None,
         local: None,
+        faites: vec![],
     };
     store.save_record(&image.digest, &rec)?;
     let lower_dirs = rec
@@ -713,11 +714,7 @@ pub async fn ensure_facts(
     let rec = store
         .load_record(&image.digest)
         .ok_or_else(|| missing("enregistrement absent du magasin"))?;
-    // Les couches du dessous d'une image locale viennent de son origine.
-    let source = layers.config.labels.get(LABEL_SOURCE);
-    let origin: Option<ImageRef> = source
-        .filter(|_| rec.local.is_some())
-        .and_then(|s| s.parse().ok());
+    let origin = origine(&rec, &layers.config);
     let mut s = puller.session(origin.as_ref().unwrap_or(image));
     let mut out = Vec::with_capacity(rec.layers.len());
     for digest in rec.layers.iter().rev() {
@@ -734,16 +731,9 @@ pub async fn ensure_facts(
             out.push(f);
             continue;
         }
-        let path = store
-            .blob_path(&rec.manifest)
-            .ok_or_else(|| missing("manifeste"))?;
-        let bytes = std::fs::read(&path).map_err(|e| ImageError::io(&path, e))?;
-        let m: Manifest = serde_json::from_slice(&bytes)
-            .map_err(|e| s.err(format!("manifeste illisible : {e}")))?;
-        let size = m.layers.iter().find(|l| l.digest == *digest);
-        let size = size
-            .ok_or_else(|| missing("couche hors du manifeste"))?
-            .size;
+        let sizes = tailles(store, &rec)?;
+        let size = sizes.get(digest);
+        let size = *size.ok_or_else(|| missing("couche hors du manifeste"))?;
         let blob = tempfile_in(&store.tmp_dir());
         let result = async {
             s.fetch_blob_to(digest, size, &blob).await?;
@@ -759,4 +749,74 @@ pub async fn ensure_facts(
         out.push(f);
     }
     Ok(out)
+}
+
+/// Image d'où viennent les couches du dessous d'une image faite ici.
+fn origine(rec: &ImageRecord, config: &ImageConfig) -> Option<ImageRef> {
+    let source = config.labels.get(LABEL_SOURCE);
+    source
+        .filter(|_| rec.local.is_some())
+        .and_then(|s| s.parse().ok())
+}
+
+/// Taille de l'archive de chaque couche, d'après le manifeste en magasin.
+fn tailles(store: &ImageStore, rec: &ImageRecord) -> Result<HashMap<String, u64>, ImageError> {
+    let absent = || ImageError::InvalidReference(rec.manifest.clone());
+    let path = store.blob_path(&rec.manifest).ok_or_else(absent)?;
+    let bytes = std::fs::read(&path).map_err(|e| ImageError::io(&path, e))?;
+    let m: Manifest =
+        serde_json::from_slice(&bytes).map_err(|e| ImageError::io(&path, e.into()))?;
+    Ok(m.layers.into_iter().map(|l| (l.digest, l.size)).collect())
+}
+
+/// Garde en magasin l'archive des couches que cette image a d'un registre, tirées de
+/// nouveau si besoin : `ensure` n'en garde que le contenu, d'où elles ne se refont
+/// pas. À faire avant [`crate::harden`], pour que l'image obtenue se copie entière.
+///
+/// Elles restent tant qu'une image du magasin a ces couches.
+pub async fn garder_archives(
+    image: &ImageRef,
+    allowed: &[String],
+    store: &ImageStore,
+    puller: &Puller,
+) -> Result<(), ImageError> {
+    let _busy = store.busy();
+    let layers = ensure(image, allowed, store, puller).await?;
+    let rec = store
+        .load_record(&image.digest)
+        .ok_or_else(|| ImageError::InvalidReference(image.reference.clone()))?;
+    let origin = origine(&rec, &layers.config);
+    tirer_archives(&rec, origin.as_ref().unwrap_or(image), store, puller).await
+}
+
+/// Tire de `origin` les archives qui manquent, sauf celles des couches faites ici.
+pub(crate) async fn tirer_archives(
+    rec: &ImageRecord,
+    origin: &ImageRef,
+    store: &ImageStore,
+    puller: &Puller,
+) -> Result<(), ImageError> {
+    let sizes = tailles(store, rec)?;
+    let config = store.blob_path(&rec.config);
+    let config = config.and_then(|p| std::fs::read(p).ok());
+    let config = serde_json::from_slice(&config.unwrap_or_default()).unwrap_or_default();
+    let faites = rec.faites_ici(&config);
+    let mut s = puller.session(origin);
+    for (digest, size) in &sizes {
+        let absent = || ImageError::InvalidReference(digest.clone());
+        let kept = store.blob_path(digest).ok_or_else(absent)?;
+        let entiere = std::fs::metadata(&kept).is_ok_and(|m| m.len() == *size);
+        if entiere || faites.contains(digest) {
+            continue;
+        }
+        let tmp = tempfile_in(&store.tmp_dir());
+        let result = s.fetch_blob_to(digest, *size, &tmp).await;
+        let result = result
+            .and_then(|()| std::fs::rename(&tmp, &kept).map_err(|e| ImageError::io(&kept, e)));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result?;
+    }
+    Ok(())
 }

@@ -171,6 +171,8 @@ pub struct Fait {
     pub disque: String,
     /// Copie, ou raison.
     pub resultat: Result<Instantane, Echec>,
+    /// Bon à savoir, sans que la copie en vaille moins.
+    pub infos: Vec<String>,
 }
 
 /// Les copies de cette machine.
@@ -339,6 +341,7 @@ impl Coffre {
     ) -> Vec<Fait> {
         let mut faits = Vec::new();
         for (nom_disque, d) in disques {
+            let mut infos = Vec::new();
             let resultat = match d {
                 None => Err(Echec::new(
                     "R1720",
@@ -347,7 +350,7 @@ impl Coffre {
                 Some(d) => {
                     self.suivis.commence(nom, nom_disque.as_str());
                     let r = tokio::select! {
-                        r = self.vers(quoi, &d) => r,
+                        r = self.vers(quoi, &d, &mut infos) => r,
                         () = self.coupee(quoi) => Err(interrompue()),
                     };
                     match &r {
@@ -365,6 +368,7 @@ impl Coffre {
                 service: nom.to_owned(),
                 disque: nom_disque.to_string(),
                 resultat,
+                infos,
             });
         }
         faits
@@ -445,7 +449,12 @@ impl Coffre {
 
     /// Attend son tour sur ce disque, puis copie. Tout abandon, ici ou plus bas,
     /// tue le processus et relance le service arrêté.
-    async fn vers(&self, quoi: Quoi<'_>, d: &DisqueSpec) -> Result<Instantane, Echec> {
+    async fn vers(
+        &self,
+        quoi: Quoi<'_>,
+        d: &DisqueSpec,
+        infos: &mut Vec<String>,
+    ) -> Result<Instantane, Echec> {
         let ici = self.state.vue().map_err(|e| interne(e.to_string()))?.id;
         let machine = nom_machine(&self.state.read(), ici);
         let Lieu::Vm {
@@ -481,7 +490,7 @@ impl Coffre {
         let acces = acces.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
         match quoi {
             Quoi::Service(s) => self.mener(s, &demande, &acces, tour).await,
-            Quoi::Etat => self.mener_etat(&demande, &acces, tour).await,
+            Quoi::Etat => self.mener_etat(&demande, &acces, tour, infos).await,
         }
     }
 
@@ -492,6 +501,7 @@ impl Coffre {
         q: &Demande<'_>,
         acces: &Acces,
         tour: Tour,
+        infos: &mut Vec<String>,
     ) -> Result<Instantane, Echec> {
         let (tube, sortie) = tube()?;
         let mut enfant = self.ouvrir(q, acces, vec![], Some(tube), tour).await?;
@@ -511,6 +521,7 @@ impl Coffre {
         let paquet = tokio::task::spawn_blocking(move || ici.preparer(&ring, moi));
         let mut paquet = paquet.await.map_err(interne)??;
         alertes.append(&mut paquet.alertes);
+        infos.append(&mut paquet.infos);
         let copier = Ordre::Copier(Copier {
             machine: q.machine.clone(),
             service: MACHINE.into(),
@@ -773,6 +784,7 @@ impl Fait {
             }),
             Err(e) => refusee(e),
         };
+        v["infos"] = json!(self.infos);
         v["service"] = json!(self.service);
         v["disque"] = json!(self.disque);
         v

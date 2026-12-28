@@ -5,10 +5,11 @@
 //! images/<hex>.json   projets qui peuvent s'en servir, couches, ce qui manque
 //! ```
 //!
-//! Ruche ne garde pas l'archive des couches qu'il tire d'un registre, et ne peut
-//! pas la refaire : le dossier décompressé a perdu dates, droits spéciaux et
-//! compression, son empreinte serait autre. La fiche nomme donc ces couches et
-//! l'image d'origine ; [`completer`] les tire de nouveau.
+//! Ruche ne garde l'archive des couches qu'il tire d'un registre que pour les images
+//! faites ici ([`crate::garder_archives`]), et ne peut pas la refaire : le dossier
+//! décompressé a perdu dates, droits spéciaux et compression, son empreinte serait
+//! autre. S'il en manque, la fiche nomme ces couches et l'image d'origine ;
+//! [`completer`] les tire de nouveau.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -20,8 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use crate::pull::tirer_archives;
 use crate::store::{ImageRecord, tempfile_in};
-use crate::{ImageError, ImageStore, LABEL_SOURCE, LOCAL, Puller, digest_hex, ensure};
+use crate::{ImageError, ImageStore, LABEL_SOURCE, LOCAL, Puller, digest_hex};
 
 const IMAGES: &str = "images/";
 const BLOBS: &str = "blobs/";
@@ -53,6 +55,9 @@ pub struct Reprises {
 pub struct Incomplete {
     /// Empreintes de ces couches.
     pub manquantes: Vec<String>,
+    /// Celles d'entre elles que `ruche harden` avait faites : aucun registre ne les
+    /// redonnera, l'image est à refaire.
+    pub perdues: Vec<String>,
     /// Image d'origine, dont le registre peut les redonner.
     pub origine: Option<String>,
 }
@@ -66,12 +71,23 @@ struct Fiche {
     /// Celles qui ne sont pas jointes : l'image n'est pas rendable telle quelle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     manquantes: Vec<String>,
+    /// Celles que `ruche harden` a faites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    faites: Vec<String>,
     /// Image d'origine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origine: Option<String>,
     /// Image abîmée sur la machine copiée : pourquoi elle est écartée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ecartee: Option<String>,
+}
+
+impl Fiche {
+    /// Couches qui ne sont pas jointes : faites ici et perdues, puis d'un registre.
+    fn absentes(&self) -> (Vec<String>, Vec<String>) {
+        let toutes = self.manquantes.iter().cloned();
+        toutes.partition(|c| self.faites.contains(c))
+    }
 }
 
 /// Début d'une empreinte, assez long pour la reconnaître.
@@ -229,15 +245,23 @@ impl ImageStore {
             let nom = court(digest);
             if let Some(raison) = &fiche.ecartee {
                 alertes.push(format!("image `{nom}` abîmée, pas copiée : {raison}"));
-            } else if !fiche.manquantes.is_empty() {
-                let couches: Vec<&str> = fiche.manquantes.iter().map(|c| court(c)).collect();
+            }
+            let (perdues, tirees) = fiche.absentes();
+            let liste = |l: &[String]| l.iter().map(|c| court(c)).collect::<Vec<_>>().join(", ");
+            if !perdues.is_empty() {
+                alertes.push(format!(
+                    "image `{nom}` incomplète : couche faite ici et perdue, qu'aucun registre n'a : {} ; relancez le même `ruche harden`",
+                    liste(&perdues)
+                ));
+            }
+            if !tirees.is_empty() {
                 let ou = match &fiche.origine {
                     Some(o) => format!("sans le registre de `{o}`"),
                     None => "de cette copie".into(),
                 };
                 alertes.push(format!(
-                    "image `{nom}` non rendable {ou} : l'archive de ces couches n'est pas sur cette machine : {}",
-                    couches.join(", ")
+                    "image `{nom}` non rendable {ou} : l'archive de ces couches n'est pas sur cette machine : {} ; relancez le même `ruche harden` pour les garder",
+                    liste(&tirees)
                 ));
             }
             let fiche = serde_json::to_vec(&fiche).expect("sérialisable");
@@ -260,7 +284,8 @@ impl ImageStore {
             ecartee: Some(raison),
             ..Fiche::default()
         };
-        let Some(namespaces) = self.load_record(digest).and_then(|r| r.local) else {
+        let rec = self.load_record(digest).unwrap_or_default();
+        let Some(namespaces) = rec.local.clone() else {
             return Ok(ecartee("elle n'est plus dans le magasin".into()));
         };
         let lus = self.texte(digest).and_then(|manifeste| {
@@ -283,6 +308,8 @@ impl ImageStore {
             }
         }
         let origine = origine(&contenu);
+        let lue = serde_json::from_slice(&contenu).unwrap_or_default();
+        let faites = rec.faites_ici(&lue);
         for (d, octets) in [(digest, manifeste), (&config, contenu)] {
             if envoi.faits.insert(d.to_owned(), true).is_none() {
                 envoi.blob(d, octets.len() as u64, &octets[..])?;
@@ -292,6 +319,7 @@ impl ImageStore {
             namespaces,
             couches,
             manquantes,
+            faites,
             origine,
             ecartee: None,
         })
@@ -481,6 +509,7 @@ impl ImageStore {
                 blobs.1.insert(d.to_owned());
             }
         }
+        let (perdues, _) = fiche.absentes();
         // L'enregistrement en dernier : sans lui, le reste ne sert à rien.
         let note = self.update_record(digest, |avant| {
             let mut rec = avant.unwrap_or(ImageRecord {
@@ -489,6 +518,7 @@ impl ImageStore {
                 layers: couches,
                 sbom: None,
                 local: None,
+                faites: fiche.faites,
             });
             let droits = rec.local.get_or_insert_default();
             droits.extend(fiche.namespaces);
@@ -497,6 +527,7 @@ impl ImageStore {
         note.map_err(|e| e.to_string())?;
         Ok(Incomplete {
             manquantes: fiche.manquantes,
+            perdues,
             origine: fiche.origine,
         })
     }
@@ -542,12 +573,15 @@ pub async fn completer(
     let config = fs::read(&config).map_err(|e| ImageError::io(&config, e))?;
     let origine = origine(&config).and_then(|o| o.parse().ok());
     let origine: ImageRef = origine.ok_or_else(absente)?;
-    ensure(
-        &origine,
-        std::slice::from_ref(&origine.registry),
-        store,
-        puller,
-    )
-    .await?;
+    // Gardées : l'image se copiera entière à son tour.
+    tirer_archives(&rec, &origine, store, puller).await?;
+    for couche in rec.layers {
+        let archive = store.blob_path(&couche).filter(|p| p.is_file());
+        let archive = archive.ok_or_else(absente)?;
+        let magasin = store.clone();
+        let pose = tokio::task::spawn_blocking(move || magasin.install_layer(&archive, &couche));
+        pose.await
+            .map_err(|e| ImageError::io(digest, io::Error::other(e)))??;
+    }
     store.cached(digest).map(drop).ok_or_else(absente)
 }

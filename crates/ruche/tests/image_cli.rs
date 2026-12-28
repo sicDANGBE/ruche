@@ -345,6 +345,17 @@ async fn hardened_image_is_admitted_in_its_namespace_only() {
     ] {
         assert!(t.contains(w), "{w} : {t}");
     }
+    // Toutes ses couches ont leur archive ici : elle se copiera entière.
+    let blob = |digest: &str| {
+        let hex = digest.rsplit_once("sha256:").unwrap().1;
+        d._dir.path().join("data/images/blobs/sha256").join(hex)
+    };
+    let m: Value = serde_json::from_slice(&std::fs::read(blob(&r)).unwrap()).unwrap();
+    let couches = m["layers"].as_array().unwrap();
+    assert_eq!(couches.len(), 2);
+    for c in couches {
+        assert!(blob(c["digest"].as_str().unwrap()).is_file(), "{c}");
+    }
     let s = service("maison", &r, &[]);
     let o = d.apply("s.toml", &format!("{s}[volumes.d]\npath = \"/data\"\n"));
     assert!(o.status.success(), "{}", out(&o));

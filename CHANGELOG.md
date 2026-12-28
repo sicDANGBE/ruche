@@ -43,6 +43,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   certificats, identité de la machine et images `local/…`. Une copie d'avant un `ruche rekey`
   s'ouvre avec les parts d'aujourd'hui. La clé maître n'y est jamais. Une image
   dont une couche manque ou est abîmée est nommée, et n'empêche pas de copier le reste.
+- `ruche harden` garde les archives des couches d'origine, pour que l'image durcie se copie
+  entière : comptez en plus la taille de l'image compressée. Pour une image déjà durcie, relancez
+  le même `ruche harden`.
 - **`ruche disque`** montre les disques et leur latence mesurée : le temps d'une écriture
   confirmée (médiane, et pire de toutes sur 24 h), la lecture sans la mémoire du système, la
   place libre, et ce qui cloche, même un disque figé puis revenu.
