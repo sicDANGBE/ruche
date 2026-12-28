@@ -82,6 +82,9 @@ pub enum ImageError {
     /// Image locale que ce nœud n'a pas.
     #[error("{0} : image locale absente de ce nœud")]
     LocalMissing(String),
+    /// Images d'une sauvegarde abîmées ou incomplètes.
+    #[error("images sauvegardées illisibles : {0} ; aucune n'a été reprise")]
+    Sauvegarde(String),
     /// Référence d'image invalide.
     #[error("référence d'image invalide : {0}")]
     InvalidReference(String),
@@ -103,6 +106,7 @@ impl ImageError {
             Self::InvalidReference(_) => "R0309",
             Self::LocalForbidden(_) => "R0830",
             Self::LocalMissing(_) => "R0831",
+            Self::Sauvegarde(_) => "R0833",
         }
     }
 
@@ -127,6 +131,7 @@ impl ImageError {
             Self::LocalMissing(_) => Some(
                 "relancez `ruche harden` sur l'image d'origine avec les mêmes options : l'empreinte sera la même",
             ),
+            Self::Sauvegarde(_) => Some("essayez une copie plus ancienne, ou l'autre disque"),
             _ => None,
         }
     }

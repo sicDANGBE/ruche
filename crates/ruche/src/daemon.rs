@@ -3,7 +3,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, NoOperator, TraceKeys, Trail, serve};
 use ruche_audit::{AuditEntry, Outcome};
@@ -15,6 +15,12 @@ use rustix::process::{DumpableBehavior, Resource, getrlimit, set_dumpable_behavi
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cluster::Cluster;
+use crate::coffre::banc::Bancs;
+use crate::coffre::hote::Machine;
+use crate::coffre::machine::{Ici, Reglages};
+use crate::coffre::mesure::{Mesureur, sonde_processus};
+use crate::coffre::reprise::Notes;
+use crate::coffre::service::{Coffre, Delais, Lanceur};
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, Trouve, init_keys};
 
@@ -313,6 +319,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let local = Arc::new(Local::ouvrir(&o.data, &state.read()).map_err(|e| e.to_string())?);
+    crate::coffre::serveur::demarrage(&state, &local)?;
     let trail = FileTrail::open(&o.data.join("audit.log"), state.clone(), local.clone()).await?;
     let rattrapage = trail.clone();
     let rattrapage = tokio::spawn(async move { rattrapage.rattraper().await });
@@ -339,6 +346,14 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     )
     .await?;
 
+    // Avant de lancer un service : chacun doit trouver un volume entier.
+    let bloques = {
+        let volumes = crate::driver::Paths::under(&o.data).volumes;
+        let avec_volumes = || crate::coffre::service::avec_volumes(&state.read());
+        crate::coffre::reprise::reprendre(&Notes::new(local.clone()), &volumes, avec_volumes)
+            .bloques
+    };
+
     let port_admin = tokio::sync::watch::Sender::new(None);
     let admin_dehors = tokio::sync::watch::Sender::new(None);
     let noeuds = crate::acces::reunir(
@@ -356,11 +371,14 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 local.clone(),
                 keyring.clone(),
                 images.clone(),
-                &cluster,
-                crate::node::Administration {
-                    port: port_admin.subscribe(),
-                    noeuds,
-                },
+                (
+                    &cluster,
+                    crate::node::Administration {
+                        port: port_admin.subscribe(),
+                        noeuds,
+                    },
+                ),
+                bloques,
             )
             .await?,
         );
@@ -376,6 +394,74 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         )));
     }
 
+    let bancs = Bancs {
+        dossier: o.data.join("reprises"),
+        cgroup: o.cgroup.clone(),
+        secrets: crate::keyring::SecretReader(keyring.clone()),
+    };
+    if let Some(n) = &subsystems {
+        bancs.balayer(&n.driver).await;
+    }
+    let coffre = Coffre::new(
+        state.clone(),
+        keyring.clone(),
+        Ici {
+            data: o.data.clone(),
+            local: local.clone(),
+            images: images.store.clone(),
+            audit: trail.clone(),
+            reglages: Reglages {
+                https: o.edge.https.to_string(),
+                http: o.edge.http.to_string(),
+                miroirs: o.mirrors.clone(),
+                acme_annuaire: o.edge.acme_directory.clone(),
+                acme_contact: o.edge.acme_contact.clone(),
+                acme_racine: None,
+                cgroup: o.cgroup.display().to_string(),
+                admin: o.admin.to_string(),
+            },
+            acme_racine: o.edge.acme_roots.clone(),
+        },
+        Box::new(Machine {
+            volumes: crate::driver::Paths::under(&o.data).volumes,
+            keyring: keyring.clone(),
+            local: local.clone(),
+            conteneurs: (subsystems.as_ref()).map(|n| (n.driver.clone(), n.operator.clone())),
+            bancs,
+        }),
+        Lanceur::Processus {
+            programme: std::env::current_exe().map_err(|e| e.to_string())?,
+            cgroup: o.containers.then(|| o.cgroup.clone()),
+        },
+        Delais::default(),
+    );
+    if o.containers {
+        ruche_runtime::coffre::Enclos::balayer(&o.cgroup).await;
+    }
+
+    let disques = Arc::new(Mesureur::new(
+        state.clone(),
+        o.data.clone(),
+        sonde_processus(std::env::current_exe().map_err(|e| e.to_string())?),
+    ));
+    let mesures = tokio::spawn({
+        let disques = disques.clone();
+        async move { disques.tourner().await }
+    });
+    let gardes = tokio::spawn({
+        let coffre = Arc::downgrade(&coffre);
+        async move {
+            // Compté ici, et non d'après l'heure : elle peut sauter.
+            let mut vu = Instant::now();
+            while let Some(c) = coffre.upgrade() {
+                let maintenant = Instant::now();
+                c.balayer_gardes(maintenant - vu).await;
+                vu = maintenant;
+                drop(c);
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        }
+    });
     let operator: Arc<dyn ruche_api::Operator> = match &subsystems {
         Some(n) => n.operator.clone(),
         None => match std::env::var(crate::node::AMONTS) {
@@ -410,6 +496,9 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             Some(n) => n.debugger.clone(),
             None => Arc::new(NoDebugger),
         },
+        sauvegardes: coffre.clone(),
+        copies: Arc::default(),
+        disques,
         images: Arc::new(images),
         journal: o.data.clone(),
         operator,
@@ -463,6 +552,10 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     if let Some(m) = machines {
         m.abort();
     }
+    // Avant la boucle : elle relance les services arrêtés pour leur copie.
+    coffre.arreter().await;
+    mesures.abort();
+    gardes.abort();
     if let Some(s) = subsystems {
         s.stop().await;
     }
@@ -473,7 +566,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let _ = std::fs::remove_file(&o.socket);
     // Dans un cluster qui ne répond plus, la copie locale suffit.
     let _ = tokio::time::timeout(Duration::from_secs(1), trail.checkpoint()).await;
-    drop((keyring, trail, cluster));
+    drop((keyring, trail, cluster, coffre));
     // Laisse les tâches relâcher l'état, puis le ferme proprement. Une commande
     // encore ouverte peut le retenir : les visiteurs, eux, attendent déjà.
     let mut state = state;

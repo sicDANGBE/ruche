@@ -128,6 +128,11 @@ impl Registre {
         self.machines.iter().find(|m| m.id == id)
     }
 
+    /// Vrai si cette machine est un témoin.
+    pub fn temoin(&self, id: u64) -> bool {
+        self.numero(id).is_some_and(|m| m.role == Role::Temoin)
+    }
+
     /// Machine où se trouve ce qui en nomme une, ou n'en nomme pas ; `None` :
     /// elle n'est plus dans le cluster.
     pub fn place(&self, node: Option<&Name>) -> Option<u64> {
@@ -149,7 +154,7 @@ impl Registre {
         let id = self.suivant;
         self.suivant += 1;
         self.revision += 1;
-        let temoin = |i: &u64| self.numero(*i).is_some_and(|m| m.role == Role::Temoin);
+        let temoin = |i: &u64| self.temoin(*i);
         let place = match role {
             Role::Temoin => self.ordre.len(),
             Role::Confiance => self

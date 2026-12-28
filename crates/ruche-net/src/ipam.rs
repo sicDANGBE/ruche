@@ -1,6 +1,6 @@
 //! Adresses : un /24 par projet dans 10.88.0.0/16, `.1` pour la passerelle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
 use ruche_core::NamespacePath;
@@ -88,6 +88,20 @@ impl Ipam {
             },
         );
         Ok(net_of(ns, octet))
+    }
+
+    /// Vrai si chaque projet a son réseau, et chaque instance ou passage son
+    /// adresse.
+    pub fn coherent(&self) -> bool {
+        let uniques = |o: Vec<u8>| o.iter().collect::<BTreeSet<_>>().len() == o.len();
+        let projets = self.projects.values();
+        uniques(projets.clone().map(|p| p.octet).collect())
+            && projets.clone().all(|p| {
+                let ici = p.instances.values().chain(p.passages.values());
+                p.octet > 0
+                    && uniques(ici.clone().copied().collect())
+                    && ici.clone().all(|o| (2..=254).contains(o))
+            })
     }
 
     /// Réseau d'un projet déjà connu.

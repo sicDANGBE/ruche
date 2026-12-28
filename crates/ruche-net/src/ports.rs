@@ -2,7 +2,7 @@
 //! 30000–30009 sont réservés au cluster (API, Raft, est-ouest, WireGuard) ;
 //! 30010–30299 servent aux portes `tls` sur port dédié.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ruche_config::ObjectKey;
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,17 @@ impl PortRange {
     /// Ne garde que les attributions dont la clé passe `keep` (portes supprimées).
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.assigned.retain(|k, _| keep(k));
+    }
+
+    /// Vrai si chaque porte a son port, dans la plage.
+    pub fn coherent(&self) -> bool {
+        let fin = u32::from(self.start) + u32::from(self.len);
+        let uniques: BTreeSet<u16> = self.assigned.values().copied().collect();
+        fin <= 1 << 16
+            && uniques.len() == self.assigned.len()
+            && uniques
+                .iter()
+                .all(|p| *p >= self.start && u32::from(*p) < fin)
     }
 
     /// Ports attribués.

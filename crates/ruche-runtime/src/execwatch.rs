@@ -21,11 +21,11 @@ const AUDIT_ARCH: u32 = 0xC000_003E;
 #[cfg(target_arch = "aarch64")]
 const AUDIT_ARCH: u32 = 0xC000_00B7;
 /// Appels « x32 » : mêmes numéros, avec ce bit.
-const X32_BIT: u32 = 0x4000_0000;
+pub(crate) const X32_BIT: u32 = 0x4000_0000;
 /// Un signal ne fait pas recommencer un appel déjà vu (Linux 5.19).
 const WAIT_KILLABLE_RECV: libc::c_ulong = 1 << 5;
 
-const RET_ERRNO_EPERM: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+pub(crate) const RET_ERRNO_EPERM: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
 
 /// Filtre : autre architecture, processus tué ; appel x32, `EPERM` ;
 /// `execve` et `execveat`, notification ; le reste passe.

@@ -26,6 +26,64 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **`ruche sauvegarde lancer`** copie les données de vos services sur un disque, chiffrées et
+  au format de restic. La copie tourne dans un processus enfermé, qui ne voit que le dépôt et,
+  en lecture seule, les volumes à copier. Bases de données par `export`, ou service arrêté le
+  temps de la copie avec `arret = true`. 384 Mio de mémoire au plus, pour copier comme pour restaurer.
+  Pas encore d'horaire.
+  [Guide](docs/guide-sauvegarde.md).
+- **`ruche restaurer <service>`** remet un service comme il était à sa dernière copie, ou à une
+  autre (`--copie`, `--depuis`). La copie est vérifiée dans un volume neuf pendant que le service
+  continue ; une base est rechargée à part et comparée. Vous donnez l'accord en voyant ce qui sera
+  perdu. Si le service ne repart pas, l'ancien volume revient ; sinon il est gardé 7 jours, et
+  `--annuler` alterne entre les deux derniers. Un volume gardé que Ruche ne connaît plus est signalé,
+  jamais effacé. Un verrou abîmé ou un disque plein n'empêche pas de restaurer.
+  [Guide](docs/guide-sauvegarde.md#4-restaurer-un-service).
+- **`ruche restaurer --machine --depuis <dossier du disque>`** remonte un serveur perdu sur un Ruche
+  neuf, avec 2 parts de l'ancien : état, secrets, certificats, images, puis chaque service et ses
+  volumes. Coupée, elle reprend ; un service en échec n'arrête pas les autres et le bilan le nomme.
+  `--abandonner` y renonce tant qu'aucun service n'est revenu, et rend ses disques à l'ancien.
+  Le bilan donne la date de la copie rendue à chaque service, et commence par `⚠` si un volume manque ou
+  si une copie abîmée a été remplacée par une plus ancienne.
+  L'ancien serveur, s'il se rallume, n'écrit plus sur ces copies et `ruche status` le dit. Dans un
+  cluster qui marche encore, seuls les volumes perdus reviennent.
+  [Guide](docs/guide-sauvegarde.md#5-déménager-sur-un-serveur-neuf).
+- Le [guide des sauvegardes](docs/guide-sauvegarde.md) suit l'ordre où on s'en sert : premier disque,
+  PostgreSQL, PeerTube, Redis, restaurer un service, déménager avec un disque USB, tout perdu sauf le
+  disque. Les détails et les messages sont dans [un second fichier](docs/reference-sauvegarde.md).
+  À chaque changement de Ruche, une machine est détruite puis remontée depuis son disque.
+- Dans un cluster, chaque machine copie ses services vers ses propres disques, et nomme ceux des
+  autres. Ce qu'un témoin porte n'est pas sauvegardé, et `ruche status` le dit. `ruche apply` prévient
+  (`W0248`) si `vers` nomme un disque d'une autre machine.
+  [Référence](docs/reference-sauvegarde.md#dans-un-cluster).
+- `ruche sauvegarde` montre où en sont les copies de chaque service, et `ruche sauvegarde lister`
+  celles d'un service. `ruche apply` (`W0245`) et `ruche status` préviennent quand un service a des
+  données et aucune sauvegarde. `ruche apply` prévient aussi quand `dossiers` ou `export` laisse un
+  volume hors des copies (`W0249`).
+- Sans service nommé, `ruche sauvegarde lancer` copie aussi l'état de Ruche : objets, secrets,
+  certificats, identité de la machine et images `local/…`. Une copie d'avant un `ruche rekey`
+  s'ouvre avec les parts d'aujourd'hui. La clé maître n'y est jamais. Une image
+  dont une couche manque ou est abîmée est nommée, et n'empêche pas de copier le reste.
+- `ruche harden` garde les archives des couches d'origine, pour que l'image durcie se copie
+  entière : comptez en plus la taille de l'image compressée. Pour une image déjà durcie, relancez
+  le même `ruche harden`.
+- **`ruche disque`** montre les disques et leur latence mesurée : le temps d'une écriture
+  confirmée (médiane, et pire de toutes sur 24 h), la lecture sans la mémoire du système, la
+  place libre, et ce qui cloche, même un disque figé puis revenu.
+  `ruche disque mesurer <nom>` mesure tout de suite.
+- `ruche disque accepter` confirme un disque de sauvegarde neuf ou remplacé : Ruche refuse
+  d'écrire dans un dossier où son disque n'est pas monté.
+- `ruche sauvegarde cle --renouveler` : après un vol de parts, les copies repartent dans un
+  dépôt neuf, sous une clé neuve.
+- Nouvel objet `disque` : un endroit où ranger des copies. Un service dit ce qu'il faut copier
+  dans `[sauvegarde]`, s'il a des données à garder avec `type`, et quels volumes peuvent se
+  perdre avec `ephemere = true`. Seul un administrateur de la plateforme change `[sauvegarde]`.
+  Vos fichiers actuels restent valables. [Référence](docs/reference-objets.md#disque).
+- `ruche sauvegarde cle` donne, contre 2 parts de la clé maître, le mot de passe qui ouvre les
+  copies avec le programme `restic`, même sans serveur. `--machine <nom>` donne celui d'une autre
+  machine du cluster. [Guide](docs/guide-sauvegarde.md).
+- Une machine seule qui a déjà un disque de sauvegarde ne peut pas rejoindre un cluster : ses
+  copies n'y seraient plus lisibles (`R1503`).
 - **Le maître met les autres machines à jour** : 10 minutes après lui, une par une. Chacune vérifie
   la signature, reçoit le programme du maître si elle ne peut pas le télécharger, et revient seule à
   l'ancienne version si la nouvelle ne marche pas ; tout s'arrête alors. `ruche update --suspendre`
@@ -60,7 +118,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
   personne a sa clé (`ruche cle`, champ `cles` de `personne`), modifier demande un code du
   téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
-  le réseau local, et seulement si une clé est déclarée :
+  le réseau local, et seulement si une clé est déclarée. Lancer une copie ou restaurer un service
+  marche aussi à distance ; `ruche sauvegarde cle` et `ruche restaurer --machine`, non :
   [guide](docs/guide-acces-distant.md).
 - Administrer un serveur loué à travers une machine de la maison, sans rien y ouvrir :
   `ruche cible add ionos --par dsm01`, puis `ruche --sur ionos status`. La machine du milieu ne
@@ -103,7 +162,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
   `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est
   plus dans le dossier, sans toucher aux données. Un objet n'a qu'un ensemble : le changer
-  d'ailleurs est refusé, sauf avec `--prendre`.
+  d'ailleurs est refusé, sauf avec `--prendre`. Les règles des sauvegardes valent aussi pour un
+  dossier, et `ruche restaurer --machine` rend à chaque objet son ensemble.
   [Guide](docs/guide-demarrage.md#envoyer-tout-un-dossier).
 - **Une panne ne relance plus tout le monde** : une application qui ne répond plus à sa sonde ne
   reçoit plus de visiteurs, et ils reviennent dès qu'elle répond. Elle n'est relancée qu'après
@@ -131,6 +191,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   elle est installée, et `ruche uninstall` la retire. Avant, seul bash était traité.
 - Un `envol` vers un site que Ruche sert lui-même y va directement, sans passer par Internet.
 - Un témoin oublie la clé maître dès que son rôle change.
+- Les conteneurs ne peuvent plus faire d'appels système « x32 », une seconde numérotation que le
+  noyau garde sur PC et que le filtre ne connaissait pas. Presque aucun programme ne s'en sert.
 - `systemctl stop ruche` ne coupe plus les sites. Pour les couper aussi :
   `systemctl stop ruche ruche-entree`.
 
@@ -156,10 +218,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### À faire en mettant à jour
 
-- Dès que vous vous servez d'une nouveauté de cette liste, l'état ne se relit plus avec une version
-  plus ancienne. Dans un cluster, Ruche la refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
-  `config`, `cles` d'une `personne`, `node` dans une déclaration, `--ensemble`,
-  `[demarrage]`, `relance_apres`, `[containers.x]`, `copies`.
+- Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
+  déclaration, le premier `disque`, le premier service avec `[sauvegarde]`, `type`, `ephemere`,
+  `[demarrage]`, `relance_apres`, `[containers.x]` ou `copies`, ou le premier `--ensemble`, l'état ne
+  se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**, même
+  après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas
+  en 0.5.0.
 - Une application figée, qui était relancée après 30 secondes environ, l'est maintenant après
   5 minutes. Pour l'ancien comportement : `relance_apres = "0s"` dans `[probe]`.
 

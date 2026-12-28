@@ -70,6 +70,19 @@ impl Cgroup {
         self.write("cpu.max", &v)
     }
 
+    /// Passe après tous les autres pour le processeur. Au mieux : sans ce
+    /// réglage, la copie marche aussi bien.
+    pub(crate) fn set_last(&self) {
+        let _ = self.write("cpu.weight", "1");
+    }
+
+    /// Vrai si le noyau a tué un processus d'ici, faute de mémoire.
+    pub(crate) fn oom(&self) -> bool {
+        let lu = self.read("memory.events").unwrap_or_default();
+        lu.lines()
+            .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
+    }
+
     /// Change `memory.max` ; refuse de descendre sous l'usage courant.
     pub(crate) fn set_memory(&self, memory: u64) -> Result<(), RuntimeError> {
         let current: u64 = self

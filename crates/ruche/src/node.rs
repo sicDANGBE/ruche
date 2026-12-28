@@ -6,12 +6,12 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ruche_config::ServiceSpec;
+use ruche_config::{ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath, human};
 use ruche_journal::Level;
 use ruche_net::PortRange;
 use ruche_net::nft::{Check, FirewallSpec, Guard};
-use ruche_reconcile::{Fencer, Reconciler};
+use ruche_reconcile::{Fencer, InstanceState, Reconciler, ServiceStatus};
 use ruche_state::{Local, StateNode, VolumeKey};
 use tokio::sync::watch;
 
@@ -30,6 +30,9 @@ use crate::passages::Passages;
 const TICK: Duration = Duration::from_secs(1);
 // Une instance retirée du DNS ne s'arrête qu'une fois les réponses périmées.
 const _: () = assert!(ruche_reconcile::DRAIN_PAUSE.as_secs() > ruche_dns::TTL as u64);
+/// Temps laissé, à l'arrêt de Ruche, pour relancer un service arrêté le temps
+/// de sa copie.
+const RELANCE: Duration = Duration::from_secs(10);
 /// Silence après avoir dit que le pare-feu a été remis.
 const FIREWALL_QUIET: Duration = Duration::from_secs(60);
 /// Une image qui ne sert plus reste encore ce temps-là.
@@ -50,6 +53,8 @@ const BRIDGE_PREFIX: &str = "rb-";
 pub struct Node {
     /// Débogage des instances.
     pub debugger: Arc<NodeDebugger>,
+    /// Conteneurs.
+    pub driver: RuntimeDriver,
     /// État, journaux et relances des services.
     pub operator: Arc<NodeOperator>,
     entree: Option<Entree>,
@@ -57,8 +62,20 @@ pub struct Node {
 }
 
 impl Node {
-    /// Arrête l'entrée, puis les boucles (les conteneurs restent en marche).
+    /// Arrête l'entrée, puis les boucles (les conteneurs restent en marche). Un
+    /// service arrêté le temps d'une copie est d'abord relancé.
     pub async fn stop(self) {
+        let pauses = &self.operator.pauses;
+        if tokio::time::timeout(RELANCE, pauses.relances())
+            .await
+            .is_err()
+        {
+            ruche_journal::warn!(
+                "{} : arrêté pour sa copie, pas relancé en {} s ; après `systemctl stop ruche`, il reste arrêté jusqu'à `ruche unlock`, sinon il repart avec Ruche",
+                pauses.a_relancer().join(", "),
+                RELANCE.as_secs()
+            );
+        }
         if let Some(e) = self.entree {
             e.arreter().await;
         }
@@ -317,6 +334,13 @@ fn services(state: &StateNode) -> Option<Vec<ServiceSpec>> {
     state.placement(&etat).services(&etat)
 }
 
+/// Vrai si une instance tourne et n'est pas en train de s'arrêter.
+fn tourne(s: &ServiceStatus) -> bool {
+    use InstanceState::{Cut, Ready, Starting, Unhealthy};
+    let mut etats = s.instances.values();
+    etats.any(|e| matches!(e, Starting | Ready | Cut | Unhealthy))
+}
+
 /// Ceux qu'une autre machine fait tourner, et que personne n'a arrêtés.
 fn partis(state: &StateNode) -> BTreeSet<(NamespacePath, Name)> {
     let etat = state.read();
@@ -494,15 +518,16 @@ pub struct Administration {
     pub noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
 }
 
-/// Démarre les sous-systèmes du nœud.
+/// Démarre les sous-systèmes du nœud. `bloques` : services à ne pas lancer, et
+/// pourquoi.
 pub async fn start(
     o: &ServerOptions,
     state: Arc<StateNode>,
     local: Arc<Local>,
     keyring: Arc<Keyring>,
     images: NodeImages,
-    cluster: &Cluster,
-    admin: Administration,
+    (cluster, admin): (&Cluster, Administration),
+    bloques: Vec<(ObjectKey, String)>,
 ) -> Result<Node, String> {
     let ports = [cluster.port(), admin.port];
     let driver = RuntimeDriver::new(
@@ -560,7 +585,12 @@ pub async fn start(
     .await?;
     let operator = NodeOperator::new(driver.clone(), edge.certificats.clone(), edge.reliee());
     let operator = Arc::new(operator);
+    // Avant le premier tour de la boucle.
+    for (k, raison) in bloques {
+        operator.pauses.bloquer(&k.namespace, &k.name, Some(raison));
+    }
     let shared = operator.clone();
+    let conteneurs = driver.clone();
     let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
     let mesures = tokio::spawn(retenir_mesures(operator.clone()));
     let images = tokio::spawn(clean_images(driver.clone()));
@@ -588,7 +618,10 @@ pub async fn start(
             for (ns, name) in shared.take_restarts() {
                 rec.restart(&ns, &name);
             }
-            rec.set_stopped(&stopped(&state, &specs));
+            let (numero, pauses) = shared.pauses.commencer();
+            let mut arrets = stopped(&state, &specs);
+            arrets.extend(pauses.iter().cloned());
+            rec.set_stopped(&arrets);
             rec.set_partis(&partis(&state));
             if tour == 0 {
                 // Les visiteurs attendent : d'abord ce qui marche déjà.
@@ -598,8 +631,24 @@ pub async fn start(
                 for e in rec.take_events() {
                     ruche_journal::warn!("{e}");
                 }
-                let status = rec.status();
+                let mut status = rec.status();
+                for (ns, name) in &pauses {
+                    if let Some(s) = status.get_mut(&format!("{ns}/{name}")) {
+                        if let Some(r) = shared.pauses.raison(ns, name) {
+                            s.message = Some(r);
+                            continue;
+                        }
+                        let texte = || "arrêté le temps de sa copie, ou de sa restauration".into();
+                        s.message.get_or_insert_with(texte);
+                    }
+                }
                 shared.publish(status.clone());
+                shared.pauses.finir(numero, pauses, |(ns, name)| {
+                    let voulu = specs.iter().any(|s| s.namespace == *ns && s.name == *name)
+                        && !arrets.contains(&(ns.clone(), name.clone()));
+                    let instances = status.get(&format!("{ns}/{name}"));
+                    !voulu || instances.is_some_and(tourne) && !driver.running(ns, name).is_empty()
+                });
                 // Un service supprimé puis recréé ne montre pas les anciens journaux.
                 let now: Vec<String> = status.keys().cloned().collect();
                 if names.as_ref() != Some(&now) {
@@ -632,8 +681,25 @@ pub async fn start(
     let logs = tokio::spawn(trim_logs(debugger.clone()));
     Ok(Node {
         debugger,
+        driver: conteneurs,
         operator,
         entree,
         tasks: vec![task, logs, volumes, firewall, images, mesures],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Après une copie, Ruche attend que le service tourne, pas qu'il réponde.
+    #[test]
+    fn a_silent_instance_still_runs() {
+        let avec = |e| ServiceStatus {
+            instances: BTreeMap::from([("site-1".to_owned(), e)]),
+            ..Default::default()
+        };
+        assert!(tourne(&avec(InstanceState::Cut)));
+        assert!(!tourne(&avec(InstanceState::Stopping)));
+    }
 }

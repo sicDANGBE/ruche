@@ -127,11 +127,23 @@ pub enum StateError {
     /// Ordre refusé par le cluster : rien n'a changé.
     #[error("{0}")]
     Refusee(Refus),
+    /// État exporté incomplet, abîmé ou qui se contredit.
+    #[error("état sauvegardé illisible : {0} ; rien n'a été repris")]
+    Export(String),
+    /// État exporté par une version plus récente.
+    #[error(
+        "état sauvegardé au format {0}, plus récent que ce Ruche : prenez la dernière version ; rien n'a été repris"
+    )]
+    FormatRecent(u32),
     /// Voir [`StateNode::geler`].
     #[error("les services de cette machine passent au cluster : rien n'a changé")]
     Gelee,
 }
 
+/// Têtes des journaux d'audit, par machine.
+pub(crate) const AUDIT: &str = "cluster/audit/";
+/// Dernière [`StateNode::barriere`] de chaque machine.
+pub(crate) const BARRIERE: &str = "cluster/barriere/";
 /// L'état, en lecture. À lâcher avant tout appel qui pourrait le relire.
 #[derive(Debug)]
 pub struct Lecture<'a> {
@@ -161,8 +173,8 @@ impl Drop for Lecture<'_> {
 }
 
 /// Dernière entrée du journal d'audit d'une machine du cluster.
-fn cle_audit(id: u64) -> String {
-    format!("cluster/audit/{id}")
+pub(crate) fn cle_audit(id: u64) -> String {
+    format!("{AUDIT}{id}")
 }
 
 fn lire_tete(etat: &Store, id: u64) -> Option<(u64, [u8; 32])> {
@@ -243,6 +255,8 @@ pub struct StateNode {
     /// Dernier numéro d'ordre donné. Tenu jusqu'à la réponse : un ordre arrivé
     /// après le suivant serait refusé.
     suite: tokio::sync::Mutex<u64>,
+    /// Tenu d'un bout à l'autre d'une [`StateNode::barriere`].
+    barriere: tokio::sync::Mutex<()>,
     /// Voir [`StateNode::geler`].
     gele: AtomicBool,
     /// Dernière inscription d'audit demandée par chaque autre machine.
@@ -463,6 +477,7 @@ impl StateNode {
             gele: AtomicBool::new(false),
             identite: RwLock::default(),
             suite: tokio::sync::Mutex::default(),
+            barriere: tokio::sync::Mutex::default(),
             inscriptions: Mutex::default(),
         };
         noeud.ouvrir(node_id).await?;
@@ -708,6 +723,36 @@ impl StateNode {
             let _ = supprimer(&avant(&self.dossier));
         }
         self.rouvrir(place.id, fait).await
+    }
+
+    /// Remplace tout l'état de cette machine seule par `etat`, lu dans une copie,
+    /// d'un seul geste : une coupure laisse l'ancien ou le neuf. Révisions et
+    /// jetons sont repris tels quels. La machine prend le numéro `id` et la forme
+    /// de celle qui a fait la copie ; dans un cluster, elle y vote seule, et
+    /// [`StateNode::repartir`] retire ensuite les machines perdues.
+    ///
+    /// Les jetons propres à la machine sont à part : [`crate::Local::relever_epoques`].
+    pub async fn installer(&self, id: u64, forme: Forme, etat: Snapshot) -> Result<(), StateError> {
+        let _seul = self.bascule.write().await;
+        let avant = self.moteur()?.place;
+        if avant.forme != Forme::Seule {
+            return Err(raft_err(
+                "cette machine est dans un cluster : elle garde son état",
+            ));
+        }
+        drop(self.arreter().await?);
+        let fait = {
+            // À part : l'état en mémoire reste visible pendant ce temps.
+            let vide = Arc::new(RwLock::new(Store::new(Bus::new(1))));
+            ouvrir_disque(&self.dossier)
+                .and_then(|disk| charger(disk, vide))
+                .and_then(|sm| {
+                    let ecrire = enc(&Place { id, forme })
+                        .and_then(|p| sm.installer(id, &[(PLACE, p)], &etat));
+                    ecrire.map_err(|e| storage(&self.dossier, e))
+                })
+        };
+        self.rouvrir(avant.id, fait).await
     }
 
     /// Redémarre sur le dossier en place, même si le remplacer a échoué.
@@ -1007,6 +1052,41 @@ impl StateNode {
             self.ecrire(m).await?;
         }
         self.ecrire(cmd).await
+    }
+
+    /// Attend que tout ce que le cluster a écrit avant cet appel se lise ici.
+    /// À faire avant de conclure qu'une chose absente n'a jamais existé : une
+    /// copie en retard ne le sait pas. Sans effet sur une machine seule.
+    pub async fn barriere(&self) -> Result<(), StateError> {
+        if !self.en_cluster() {
+            return Ok(());
+        }
+        let _seule = self.barriere.lock().await;
+        let cle = format!("{BARRIERE}{}", self.vue()?.id);
+        let maintenant = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        // Jamais la valeur d'avant, même si l'heure a reculé.
+        let avant = self.read().blob(&cle).map(<[u8]>::to_vec);
+        let valeur = [maintenant, maintenant + 1]
+            .map(|n| n.to_be_bytes().to_vec())
+            .into_iter()
+            .find(|v| avant.as_ref() != Some(v))
+            .unwrap_or_default();
+        let ordre = Command::PutBlob {
+            key: cle.clone(),
+            value: valeur.clone(),
+        };
+        self.write(ordre).await?;
+        // Écrit ne veut pas dire lu ici : seule cette valeur le prouve.
+        let limite = tokio::time::Instant::now() + self.opts.election / 3;
+        while self.read().blob(&cle) != Some(&valeur[..]) {
+            if tokio::time::Instant::now() > limite {
+                return Err(raft_err("la copie de cette machine est en retard"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
     }
 
     async fn ecrire(&self, cmd: Command) -> Result<Applied, StateError> {

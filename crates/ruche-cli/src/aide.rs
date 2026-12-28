@@ -12,7 +12,7 @@ use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches};
 use crate::{Cli, fail};
 
 /// Commandes par thème, dans l'ordre de l'aide.
-const GROUPS: [(&str, &[&str]); 6] = [
+const GROUPS: [(&str, &[&str]); 7] = [
     (
         "Déployer",
         &[
@@ -50,6 +50,7 @@ const GROUPS: [(&str, &[&str]); 6] = [
         "Sécurité",
         &["image", "harden", "audit", "mfa", "admin", "rekey"],
     ),
+    ("Sauvegarder", &["sauvegarde", "restaurer", "disque"]),
     ("Plusieurs machines", &["cible", "cle", "node", "join"]),
     ("Aide", &["explain", "help", "completion"]),
 ];
@@ -330,6 +331,32 @@ mod tests {
                 assert!(h.contains("Affiche cette aide"), "{path}");
             }
         });
+    }
+
+    #[test]
+    fn what_opens_or_replaces_the_whole_server_stays_on_the_machine() {
+        let locale = |args: &[&str]| {
+            let m = command().try_get_matches_from(args).unwrap();
+            Cli::from_arg_matches(&m).unwrap().command.locale()
+        };
+        for args in [
+            &["ruche", "restaurer", "--machine"][..],
+            &["ruche", "sauvegarde", "cle"],
+            &["ruche", "sauvegarde", "cle", "--machine", "pc"],
+            &["ruche", "sauvegarde", "cle", "--depuis", "/mnt/usb"],
+            &["ruche", "sauvegarde", "cle", "--renouveler"],
+        ] {
+            assert!(locale(args), "{args:?}");
+        }
+        for args in [
+            &["ruche", "restaurer", "web", "-n", "a/x"][..],
+            &["ruche", "sauvegarde"],
+            &["ruche", "sauvegarde", "lancer"],
+            &["ruche", "sauvegarde", "lister", "web", "-n", "a/x"],
+            &["ruche", "disque", "mesurer", "usb"],
+        ] {
+            assert!(!locale(args), "{args:?}");
+        }
     }
 
     #[test]

@@ -603,16 +603,25 @@ fn place(
     }
 }
 
+/// Vrai si plus de `part` % de `total` est pris. La même règle pour le disque de
+/// Ruche et pour les disques de sauvegarde.
+pub fn pris_a_plus_de(part: u64, libre: u64, total: u64) -> bool {
+    let pris = u128::from(total.saturating_sub(libre));
+    pris * 100 > u128::from(total) * u128::from(part)
+}
+
 fn remplissage(s: &Sonde, b: &mut Bilan) {
     if s.total == 0 {
         return;
     }
-    let pris = 100 - s.libre * 100 / s.total;
+    let plus_de = |part| pris_a_plus_de(part, s.libre, s.total);
     let vu = format!("{} libres sur {}", taille(s.libre), taille(s.total));
-    let (code, titre) = match pris {
-        97.. => ("R1605", "l'espace de Ruche est plein"),
-        90.. => ("W1605", "l'espace de Ruche est presque plein"),
-        _ => return b.bien(Disque, vu),
+    let (code, titre) = if plus_de(97) {
+        ("R1605", "l'espace de Ruche est plein")
+    } else if plus_de(90) {
+        ("W1605", "l'espace de Ruche est presque plein")
+    } else {
+        return b.bien(Disque, vu);
     };
     b.constats.push(
         Constat::new(code, Disque, titre)
@@ -1086,6 +1095,11 @@ mod tests {
         let mut t = Dsm01::new();
         t.sonde("dossier", DATA, r#"{"libre":2,"total":100}"#);
         assert_eq!(codes(&t.bilan()), ["R1605"]);
+        // Mêmes nombres que `the_90_percent_warning_is_the_one_of_doctor`.
+        t.sonde("dossier", DATA, r#"{"libre":99,"total":1000}"#);
+        assert_eq!(codes(&t.bilan()), ["W1605"]);
+        t.sonde("dossier", DATA, r#"{"libre":100,"total":1000}"#);
+        assert_eq!(codes(&t.bilan()), [""; 0]);
 
         let mut t = Dsm01::new();
         let ext4 = t.d.path().join("sys/fs/ext4/loop0");

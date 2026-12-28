@@ -9,6 +9,7 @@ mod alerte;
 mod audit;
 mod client;
 mod debug;
+mod disque;
 mod ensemble;
 mod historique;
 mod images;
@@ -22,8 +23,11 @@ mod passage;
 mod placer;
 mod premier;
 mod rekey;
+mod restaurer;
+mod sauvegarde;
 mod secret;
 mod server;
+mod serveur;
 mod services;
 mod session;
 
@@ -32,6 +36,7 @@ pub use alerte::{AlerteReglage, AlerteVue, Alertes};
 pub use audit::{FileTrail, Kept, Trail, TrailError, Verifie, scope};
 pub use client::{ApiClient, Brute, ClientError, Distant, SessionStream, Tuyau};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
+pub use disque::{Disques, SansDisques};
 pub use images::{Admitted, Harden, Hardened, Images, NoImages};
 pub use inspect::SignalError;
 pub use mesures::{Historique, MesureInstance, MesureMachine, MesureService, TROU};
@@ -44,7 +49,12 @@ pub use noeud::{
 pub use placer::{machine, nom_partage};
 pub use premier::{Neuve, servir_neuve};
 pub use rekey::RekeyError;
-pub use server::{ApiContext, EtatReprise, Locked, Refusals, Resolver, Sealer, Validator, serve};
+pub use sauvegarde::{
+    CleCopieError, MotDePasse, Porteur, Restauration, SansSauvegardes, Sauvegardes, sans_copie,
+};
+pub use server::{
+    ApiContext, CopyPassword, EtatReprise, Locked, Refusals, Resolver, Sealer, Validator, serve,
+};
 pub use services::{
     Certificat, Journal, Lignes, LogFile, NoOperator, Operator, ServiceView, journal,
 };
