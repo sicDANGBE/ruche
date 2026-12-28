@@ -8,7 +8,7 @@ use ruche_api::{Admitted, Harden, Hardened, Images};
 use ruche_authz::effective_level;
 use ruche_config::{Diagnostic, ImageRef, Level, NamespaceSpec, ServiceSpec};
 use ruche_core::NamespacePath;
-use ruche_image::{Change, ImageConfig, ImageError, ImageStore, LOCAL, Puller, Verdict};
+use ruche_image::{Change, Etiquette, ImageConfig, ImageError, ImageStore, LOCAL, Puller, Verdict};
 use ruche_state::StateNode;
 
 use crate::admission;
@@ -207,6 +207,20 @@ impl Images for NodeImages {
             let layers = ruche_image::ensure(image, &allowed, &self.store, &self.puller).await?;
             let (store, digest) = (self.store.clone(), image.digest.clone());
             blocking(move || store.ensure_sbom(&digest, &layers)).await
+        })
+    }
+
+    fn empreinte<'a>(
+        &'a self,
+        ns: Option<&'a NamespacePath>,
+        image: &'a Etiquette,
+    ) -> BoxFuture<'a, Result<String, ImageError>> {
+        Box::pin(async move {
+            let allowed = match ns {
+                Some(ns) => allowed_registries(&self.state, ns),
+                None => vec![image.registry.clone()],
+            };
+            ruche_image::empreinte(image, &allowed, &self.puller).await
         })
     }
 

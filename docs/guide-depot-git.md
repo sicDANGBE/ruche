@@ -95,6 +95,18 @@ plutôt que de l'écraser. Pour choisir la version du dossier, une fois :
 
 ## Au quotidien
 
+Pour une nouvelle version, demandez l'empreinte de son image, puis recopiez les deux lignes dans le
+fichier du service :
+
+```sh
+ruche image empreinte docker.io/chocobozzz/peertube:v9.0.1 -n perso/videotheque
+```
+
+```text
+# docker.io/chocobozzz/peertube:v9.0.1
+ref = "docker.io/chocobozzz/peertube@sha256:b3d31cda…"
+```
+
 ```sh
 git commit -am "PeerTube 7.3.1" && git push
 ruche depot                          # dans la minute
@@ -112,7 +124,8 @@ maison  ⏸ attend votre accord
 ```
 
 - **Appliqué** : le dernier commit est enregistré dans Ruche. Si la nouvelle version d'un service ne
-  démarre pas, l'ancienne continue de servir, et `ruche status` dit pourquoi.
+  démarre pas, l'ancienne continue de servir, et `ruche status` dit pourquoi. Un service qui a un
+  volume s'arrête le temps de passer à la nouvelle version, jamais le temps de la télécharger.
 - **Attend votre accord** : `ruche depot accepter maison` montre le commit, puis demande. L'accord ne
   vaut que pour ce commit. À distance, il demande un code du téléphone de moins de 5 minutes.
 - **Refusé** : rien n'a changé, et la raison s'affiche comme avec `ruche apply`. Corrigez par un
@@ -123,10 +136,31 @@ maison  ⏸ attend votre accord
 seul. Une branche réécrite (`push --force`) attend toujours un accord, même signée : sinon, quelqu'un
 qui tient le serveur Git pourrait remettre en service une ancienne version vulnérable.
 
-**Supprimer** : un fichier retiré du dépôt laisse son objet en place, sauf avec `retirer = true` dans
-le `depot`. Les données des volumes restent toujours sur le disque.
+**Supprimer** : un fichier retiré du dépôt laisse son objet en place, et `ruche depot` le montre « en
+trop ». Avec `retirer = true` dans le `depot`, il est supprimé. Les données des volumes restent toujours sur le disque.
 
-Chaque commit appliqué et chaque accord sont inscrits à l'audit : `ruche audit list`.
+## Changer quelque chose à la main
+
+Le dépôt fait foi. Un objet changé ou supprimé sur la machine est remis comme dans le dernier commit
+en quelques secondes, et `ruche depot` montre ce qui l'a été. Ne sont pas des écarts : un service
+arrêté par `ruche stop`, la machine où il tourne, et la valeur d'un secret donnée par
+`ruche secret set`.
+
+Pendant un incident, suspendez le suivi :
+
+```sh
+ruche depot pause maison
+ruche apply -f correction.toml --prendre      # reste en place
+ruche depot reprendre maison                  # le dépôt fait foi de nouveau
+```
+
+En pause, Ruche lit toujours le dépôt et montre ce qu'un nouveau commit changerait, sans l'appliquer.
+Avant de reprendre, poussez votre correction : sinon, elle est défaite.
+
+Les écarts sont corrigés quand le dernier commit de la branche est en service. Tant qu'un autre attend
+votre accord, ou est refusé, rien n'est corrigé.
+
+Chaque commit appliqué, chaque accord, chaque pause et chaque écart corrigé sont inscrits à l'audit : `ruche audit list`.
 
 ## Ce que cela protège
 
@@ -143,5 +177,5 @@ données. Ruche ne suit pas les redirections : le jeton ne part que vers l'adres
 
 - `https://` seulement, et signatures SSH `ed25519` seulement : ni GPG, ni RSA.
 - 1 Mio et 1 000 fichiers au plus ; un dépôt dont le contenu dépasse 256 Mio n'est pas lu.
-- Un objet changé à la main n'est pas encore remis comme dans le dépôt avant le commit suivant.
-- Dans un cluster, c'est le maître qui lit. Il faut que toutes les machines soient en 0.5.0.
+- Dans un cluster, c'est le maître qui lit. Il faut que toutes les machines soient en 0.5.0 au moins,
+  et le maître en 0.6.0 pour les écarts et la pause.

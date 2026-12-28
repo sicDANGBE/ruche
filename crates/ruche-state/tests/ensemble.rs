@@ -107,7 +107,7 @@ fn every_object_is_announced_but_a_trial_is_silent() {
 
 #[test]
 fn a_deleted_repository_forgets_its_commits() {
-    use ruche_state::depot::{self, Accepte, Applique, Etat, Suivi};
+    use ruche_state::depot::{self, Accepte, Applique, Etat, Pause, Suivi};
     let t = "api = \"ruche/v1\"\nkind = \"depot\"\nname = \"maison\"\nnamespace = \"plateforme\"\nurl = \"https://h.test/a.git\"\nnamespaces = [\"a/x\"]\n";
     let o = ruche_config::load(Path::new("t.toml"), t).unwrap().object;
     let mut s = Store::new(Bus::new(16));
@@ -132,6 +132,8 @@ fn a_deleted_repository_forgets_its_commits() {
         vu: None,
         raison: None,
         objets: vec![],
+        corrige: None,
+        en_trop: vec![],
     };
     let accepte = Accepte {
         commit: "abc".into(),
@@ -139,6 +141,15 @@ fn a_deleted_repository_forgets_its_commits() {
     };
     s.apply(suivi.ecriture(&n));
     s.apply(accepte.ecriture(&n));
+    let pause = Pause {
+        par: "alice".into(),
+        le: 1,
+    };
+    s.apply(depot::suspendre(&n, Some(&pause)));
+    assert_eq!(depot::pause(&s, &n).as_ref(), Some(&pause));
+    s.apply(depot::suspendre(&n, None));
+    assert_eq!(depot::pause(&s, &n), None);
+    s.apply(depot::suspendre(&n, Some(&pause)));
     for key in ["depot/maison/futur", "depot/maison-2/suivi"] {
         s.apply(Command::PutBlob {
             key: key.into(),
@@ -154,6 +165,7 @@ fn a_deleted_repository_forgets_its_commits() {
     assert_eq!(depot::applique(&s, &n), None);
     assert_eq!(depot::suivi(&s, &n), None);
     assert_eq!(depot::accepte(&s, &n), None);
+    assert_eq!(depot::pause(&s, &n), None);
     assert_eq!(s.blob("depot/maison/futur"), None);
     assert!(s.blob("depot/maison-2/suivi").is_some());
 }

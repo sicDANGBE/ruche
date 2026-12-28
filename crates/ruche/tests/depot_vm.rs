@@ -40,7 +40,7 @@ async fn a_service_follows_the_commits() {
 
     let service = |version: &str, image: &str| {
         format!(
-            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\nports = [8080]\n[env]\nVERSION = \"{version}\"\n[image]\nref = \"{image}\"\n[resources]\ncpu = \"500m\"\nmemory = \"64Mi\"\n[probe]\nhttp = \"/env/VERSION\"\nport = 8080\ninterval = \"1s\"\nfailures = 2\nstart_period = \"2s\"\n"
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\nports = [8080]\n[env]\nVERSION = \"{version}\"\n[image]\nref = \"{image}\"\n[resources]\ncpu = \"500m\"\nmemory = \"64Mi\"\n[probe]\nhttp = \"/env/VERSION\"\nport = 8080\ninterval = \"1s\"\nfailures = 2\nstart_period = \"2s\"\n[volumes.data]\npath = \"/data\"\n"
         )
     };
     let status = |args: &[&str]| {
@@ -86,7 +86,7 @@ async fn a_service_follows_the_commits() {
     wait("deuxième version", &|| served("2"));
     let avant = instances(&data);
 
-    // Une image qui n'existe pas : la version 2 continue de servir.
+    // Une image qui n'existe pas : la version 2 continue de servir, même avec un volume.
     let (nom, _) = image.split_once("@sha256:").unwrap();
     let absente = format!("{nom}@sha256:{}", "0".repeat(64));
     s.ecrire("web.toml", &service("3", &absente));

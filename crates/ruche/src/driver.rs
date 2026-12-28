@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ruche_api::{LogFile, Running, SignalError, Tools};
-use ruche_config::{EnvValue, Kind, Probe, ServiceSpec};
+use ruche_config::{EnvValue, ImageRef, Kind, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath, human};
 use ruche_debug::ps::{self, Proc};
 use ruche_image::{ImageConfig, Keep, LABEL_TMPFS, Swept, declared};
@@ -156,7 +156,15 @@ struct Inner {
     probes: Mutex<BTreeMap<String, String>>,
     /// Le disque sait plafonner les volumes.
     quotas: bool,
+    /// Images en train d'arriver.
+    arrivees: Mutex<BTreeMap<(NamespacePath, String), Arrivee>>,
 }
+
+/// Téléchargement en cours, qui se poursuit seul.
+type Arrivee = tokio::task::JoinHandle<Result<(), String>>;
+
+/// Attente d'une image à chaque passage : assez pour une image déjà là.
+const IMAGE_PRETE: Duration = Duration::from_millis(200);
 
 /// Pilote partagé (clonable : réconciliateur, DNS, proxy).
 #[derive(Debug, Clone)]
@@ -331,6 +339,7 @@ impl RuntimeDriver {
             reported: Mutex::new(BTreeSet::new()),
             probes: Mutex::new(BTreeMap::new()),
             quotas: quotas.is_ok(),
+            arrivees: Mutex::new(BTreeMap::new()),
         })))
     }
 
@@ -1027,17 +1036,40 @@ impl RuntimeDriver {
             .collect()
     }
 
+    /// Image présente sur ce nœud ? Sinon, son téléchargement commence ou
+    /// continue, sans retenir les autres services.
+    async fn arrivee(&self, ns: &NamespacePath, image: &ImageRef) -> Result<bool, String> {
+        let arrivees = || self.0.arrivees.lock().unwrap_or_else(|e| e.into_inner());
+        let cle = (ns.clone(), image.reference.clone());
+        let en_cours = arrivees().remove(&cle);
+        let mut tache = en_cours.unwrap_or_else(|| {
+            let (moi, ns, image) = (self.clone(), ns.clone(), image.clone());
+            tokio::spawn(async move { moi.tirer(&ns, &image).await.map(drop) })
+        });
+        let Ok(fin) = tokio::time::timeout(IMAGE_PRETE, &mut tache).await else {
+            let mut a = arrivees();
+            // Une image dont plus personne ne veut a fini d'arriver.
+            a.retain(|_, t| !t.is_finished());
+            a.insert(cle, tache);
+            return Ok(false);
+        };
+        fin.map_err(|e| err("R0901", e))?.map(|()| true)
+    }
+
     /// Couches de l'image d'un service, tirée au besoin.
     async fn layers(&self, spec: &ServiceSpec) -> Result<ruche_image::RootfsLayers, String> {
-        let allowed = allowed_registries(&self.0.state, &spec.namespace);
-        ruche_image::ensure(
-            &spec.image,
-            &allowed,
-            &self.0.images.store,
-            &self.0.images.puller,
-        )
-        .await
-        .map_err(|e| err(e.code(), e))
+        self.tirer(&spec.namespace, &spec.image).await
+    }
+
+    async fn tirer(
+        &self,
+        ns: &NamespacePath,
+        image: &ImageRef,
+    ) -> Result<ruche_image::RootfsLayers, String> {
+        let allowed = allowed_registries(&self.0.state, ns);
+        ruche_image::ensure(image, &allowed, &self.0.images.store, &self.0.images.puller)
+            .await
+            .map_err(|e| err(e.code(), e))
     }
 
     /// Réseau du projet, adresse de l'instance et plage d'uid.
@@ -1345,6 +1377,15 @@ impl Driver for RuntimeDriver {
             .filter(|e| e.path().is_dir())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect())
+    }
+
+    async fn prepare(&self, spec: &ServiceSpec, added: &[Added]) -> Result<bool, String> {
+        let images = added.iter().map(|a| &a.spec.image);
+        let mut toutes = true;
+        for image in images.chain([&spec.image]) {
+            toutes &= self.arrivee(&spec.namespace, image).await?;
+        }
+        Ok(toutes)
     }
 
     async fn create(

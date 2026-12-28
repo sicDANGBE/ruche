@@ -30,6 +30,10 @@ struct World {
     fallen: BTreeMap<String, String>,
     /// Panne à l'arrêt.
     stuck: bool,
+    /// Images qui arrivent encore (`None`), ou en échec, par empreinte.
+    images: BTreeMap<String, Option<String>>,
+    /// Images demandées.
+    asked: usize,
 }
 
 #[derive(Clone, Default)]
@@ -58,6 +62,15 @@ impl Fake {
 impl Driver for Fake {
     async fn list(&self) -> Result<Vec<String>, String> {
         Ok(self.w().running.keys().cloned().collect())
+    }
+    async fn prepare(&self, spec: &ServiceSpec, _: &[Added]) -> Result<bool, String> {
+        let mut w = self.w();
+        w.asked += 1;
+        match w.images.get(&spec.image.digest) {
+            None => Ok(true),
+            Some(None) => Ok(false),
+            Some(Some(e)) => Err(e.clone()),
+        }
     }
     async fn create(
         &self,
@@ -459,6 +472,65 @@ async fn stateful_replace_waits_for_stop_then_fences() {
         log[1].starts_with("create") && log[1].contains("epoch=Some(2)"),
         "{log:?}"
     );
+}
+
+fn message(r: &Reconciler<Fake, Vault, Fake>, service: &str) -> (Option<String>, bool) {
+    let s = r.status()[service].clone();
+    (s.message, s.problem)
+}
+
+/// La coupure ne dure pas le temps du téléchargement.
+#[tokio::test]
+async fn the_image_arrives_before_the_old_instance_stops() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    for t in 0..2 {
+        r.tick(&[stateful("db", "a"), svc("web", "a")], s(t)).await;
+    }
+    let before = f.running();
+    f.log();
+    let next = [stateful("db", "b"), svc("web", "b")];
+    f.w().images.insert("sha256:b".into(), None);
+    for t in 2..60 {
+        r.tick(&next, s(t)).await;
+    }
+    assert_eq!((f.log(), f.running()), (vec![], before));
+    let (m, problem) = message(&r, "equipe/db");
+    assert_eq!(m.as_deref(), Some("téléchargement de l'image"));
+    assert!(!problem);
+
+    f.w().images.clear();
+    for t in 60..80 {
+        r.tick(&next, s(t)).await;
+    }
+    assert!(f.log()[0].starts_with("stop db-"));
+    assert!(images(&f).iter().all(|i| i == "sha256:b"));
+    assert_eq!(message(&r, "equipe/db"), (None, false));
+}
+
+/// Une image introuvable ne coupe rien, et n'est pas redemandée sans arrêt.
+#[tokio::test]
+async fn a_missing_image_leaves_the_old_instance_alone() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    for t in 0..2 {
+        r.tick(&[stateful("db", "a")], s(t)).await;
+    }
+    let before = f.running();
+    let absent = Some("introuvable".to_owned());
+    f.w().images.insert("sha256:b".into(), absent);
+    f.w().asked = 0;
+    for t in 2..102 {
+        r.tick(&[stateful("db", "b")], s(t)).await;
+        let (m, problem) = message(&r, "equipe/db");
+        assert!(problem && m.unwrap().contains("introuvable"));
+    }
+    assert_eq!(f.running(), before);
+    assert!((5..=8).contains(&f.w().asked), "{}", f.w().asked);
+    // Revenir à l'ancienne version ne coupe rien non plus.
+    r.tick(&[stateful("db", "a")], s(102)).await;
+    assert_eq!(f.running(), before);
+    assert_eq!(message(&r, "equipe/db"), (None, false));
 }
 
 #[tokio::test]

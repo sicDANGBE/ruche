@@ -573,6 +573,8 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["ensemble"]) => crate::ensemble::apply(ctx, id, req).await,
         (Method::GET, ["depots"]) => crate::depot::liste(ctx, id),
         (Method::POST, ["depots", n, "accepter"]) => crate::depot::accepter(ctx, id, n, req).await,
+        (Method::POST, ["depots", n, "pause"]) => crate::depot::pause(ctx, id, n, true).await,
+        (Method::POST, ["depots", n, "reprendre"]) => crate::depot::pause(ctx, id, n, false).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
         (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
         (Method::POST, ["rekey", "confirmation"]) => crate::rekey::confirm(ctx, id, req).await,
@@ -638,6 +640,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["mfa", p, "invitation"]) => crate::mfa::admin(ctx, id, p, true).await,
         (Method::DELETE, ["mfa", p]) => crate::mfa::admin(ctx, id, p, false).await,
         (Method::POST, ["images", "check"]) => crate::images::check(ctx, id, req).await,
+        (Method::POST, ["images", "empreinte"]) => crate::images::empreinte(ctx, id, req).await,
         (Method::POST, ["images", "harden"]) => crate::images::harden(ctx, id, req).await,
         (Method::POST, ["images", "sbom"]) => crate::images::sbom(ctx, id, req).await,
         (Method::GET, ["journal"]) => crate::journal::read(ctx, who, &query).await,
@@ -740,7 +743,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/alerte[/essai], /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
+                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/alerte[/essai], /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter|pause|reprendre], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
             ),
         ),
     }
@@ -1120,14 +1123,20 @@ pub(crate) async fn declare(
     if let Some(n) = &owner
         && !prendre
     {
+        let depot = ctx.state.read().get(&crate::depot::cle(n)).is_some();
         note(ctx, id, action, &target, Outcome::Refus).await;
         return coded(
             StatusCode::CONFLICT,
             "R0826",
             format!("`{target}` est dans l'ensemble « {n} »"),
-            Some(&format!(
-                "changez-le dans son dossier, puis `ruche apply --ensemble {n}` ; pour l'en sortir : `--prendre`"
-            )),
+            Some(&match depot {
+                true => format!(
+                    "changez-le dans le dépôt Git ; pour le changer ici le temps d'un incident : `ruche depot pause {n}`, puis `--prendre`"
+                ),
+                false => format!(
+                    "changez-le dans son dossier, puis `ruche apply --ensemble {n}` ; pour l'en sortir : `--prendre`"
+                ),
+            }),
         );
     }
     if levels(ctx) < declared {
@@ -1182,7 +1191,9 @@ pub(crate) async fn declare(
             warnings.extend(crate::restaurer::unsaved(ctx, &etat, s));
         }
     }
-    if owner.is_some() {
+    // Un objet du dépôt Git lui reste : il ne change ici que le temps d'une pause.
+    let suivi = |n: &Name| crate::depot::tient(&ctx.state.read(), n, &key);
+    if owner.as_ref().is_some_and(|n| !suivi(n)) {
         let (key, value) = ensemble::liberer(&key);
         if let Err(e) = ctx.state.write(Command::PutBlob { key, value }).await {
             return crate::noeud::ecriture_refusee(&e);

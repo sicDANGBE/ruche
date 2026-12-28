@@ -26,6 +26,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Le dépôt Git fait foi** : un objet qu'il déclare, changé ou supprimé à la main, est remis comme
+  dans le dernier commit en quelques secondes. `ruche depot` montre ce qui l'a été, et ce que le dépôt
+  n'a plus. `ruche depot pause <nom>` suspend le suivi pendant un incident, `ruche depot reprendre
+  <nom>` le reprend. [Guide](docs/guide-depot-git.md#changer-quelque-chose-à-la-main).
+- `ruche image empreinte <image:étiquette>` donne la ligne à recopier dans un service, sans télécharger
+  l'image.
 - **Un service survit à la perte de sa machine.** Dans un cluster, un service sans volume et sans
   `node` va seul là où il y a de la place. Sa machine ne répond plus : il repart ailleurs en une
   demi-minute, et y revient sans coupure à son retour. `ailleurs = true` le permet à un service qui
@@ -216,6 +222,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Corrigé
 
+- Un service à volume s'arrêtait avant que sa nouvelle image soit téléchargée, si elle n'était pas déjà
+  sur la machine : la coupure durait autant que le téléchargement. L'image arrive maintenant d'abord,
+  et une image introuvable n'arrête plus rien. Un téléchargement ne retient plus les autres services.
 - Un service `export` d'une équipe se joint depuis ses projets. Avant, son nom répondait mais la
   connexion était bloquée. Il doit déclarer ses `ports`.
 - Le départ d'une instance ne gêne plus, quelques secondes, l'accès des autres au DNS et à Internet.

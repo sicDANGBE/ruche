@@ -7,7 +7,7 @@ use ruche_audit::Outcome;
 use ruche_authz::{Identity, Verb, effective_level};
 use ruche_config::{Diagnostic, ImageRef, Kind, Level, NamespaceSpec, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
-use ruche_image::{Change, HardenOptions, ImageError, Status, Verdict};
+use ruche_image::{Change, Etiquette, HardenOptions, ImageError, Status, Verdict};
 use ruche_state::Store;
 use serde_json::{Value, json};
 
@@ -31,6 +31,13 @@ pub trait Images: Send + Sync {
         ns: Option<&'a NamespacePath>,
         image: &'a ImageRef,
     ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>>;
+
+    /// Référence par empreinte de ce que désigne une étiquette, sans la tirer.
+    fn empreinte<'a>(
+        &'a self,
+        ns: Option<&'a NamespacePath>,
+        image: &'a Etiquette,
+    ) -> BoxFuture<'a, Result<String, ImageError>>;
 
     /// Corrige une image pour ce namespace.
     fn harden<'a>(
@@ -108,6 +115,14 @@ impl Images for NoImages {
         _: Option<&'a NamespacePath>,
         _: &'a ImageRef,
     ) -> BoxFuture<'a, Result<Vec<u8>, ImageError>> {
+        Box::pin(async { Err(no_store()) })
+    }
+
+    fn empreinte<'a>(
+        &'a self,
+        _: Option<&'a NamespacePath>,
+        _: &'a Etiquette,
+    ) -> BoxFuture<'a, Result<String, ImageError>> {
         Box::pin(async { Err(no_store()) })
     }
 
@@ -239,6 +254,18 @@ async fn target(
             Some("donnez l'empreinte : `docker.io/library/nginx@sha256:…`"),
         )
     })?;
+    let ns = demandeur(ctx, id, action, v, &image.reference).await?;
+    Ok((ns, image))
+}
+
+/// Namespace demandé, si l'appelant peut y déployer.
+async fn demandeur(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    v: &Value,
+    image: &str,
+) -> Result<Option<NamespacePath>, Response<Body>> {
     let ns = match v["namespace"].as_str() {
         None => None,
         Some(s) => Some(s.parse().map_err(|e| {
@@ -255,10 +282,35 @@ async fn target(
         name: "image".parse().expect("nom valide"),
     };
     if let Err(r) = verb_check(id, Verb::Write, &key) {
-        note(ctx, id, action, &image.reference, Outcome::Refus).await;
+        note(ctx, id, action, image, Outcome::Refus).await;
         return Err(error(StatusCode::FORBIDDEN, r, None));
     }
-    Ok((ns, image))
+    Ok(ns)
+}
+
+/// `POST /v1/images/empreinte` : `{ "image": "nom:étiquette", "namespace": … }`
+pub(crate) async fn empreinte(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    let v = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let texte = v["image"].as_str().unwrap_or_default();
+    let image: Etiquette = match texte.parse() {
+        Ok(i) => i,
+        Err(e) => return refused(&e),
+    };
+    let ns = match demandeur(ctx, id, "image-empreinte", &v, texte).await {
+        Ok(ns) => ns,
+        Err(r) => return r,
+    };
+    match ctx.images.empreinte(ns.as_ref(), &image).await {
+        Ok(r) => json_body(StatusCode::OK, json!({ "image": texte, "reference": r })),
+        Err(e) => refused(&e),
+    }
 }
 
 pub(crate) fn verdict_json(v: &Verdict) -> Value {
