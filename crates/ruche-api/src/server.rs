@@ -222,6 +222,8 @@ pub struct ApiContext {
     pub operator: Arc<dyn crate::services::Operator>,
     /// Machines du cluster.
     pub noeuds: Arc<dyn crate::noeud::Noeuds>,
+    /// Copies des services.
+    pub sauvegardes: Arc<dyn crate::sauvegarde::Sauvegardes>,
     /// Magasin et contrôle des images.
     pub images: Arc<dyn crate::images::Images>,
     /// Dossier du journal du démon.
@@ -530,6 +532,13 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
         (Method::POST, ["rekey", "confirmation"]) => crate::rekey::confirm(ctx, id, req).await,
         (Method::POST, ["sauvegarde", "cle"]) => crate::sauvegarde::key(ctx, id, &query, req).await,
+        (Method::POST, ["sauvegarde", "cle", "renouveler"]) => {
+            crate::sauvegarde::renew(ctx, id).await
+        }
+        (Method::POST, ["sauvegarde", "lancer"]) => crate::sauvegarde::run(ctx, id, req).await,
+        (Method::POST, ["disques", nom, "accepter"]) => {
+            crate::sauvegarde::accept(ctx, id, nom).await
+        }
         (Method::GET, ["noeuds"]) => crate::noeud::list(ctx, id).await,
         (Method::POST, ["noeuds"]) => crate::noeud::add(ctx, id, req).await,
         (Method::POST, ["noeuds", "sauver"]) => crate::noeud::rescue(ctx, id, req).await,
@@ -633,7 +642,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde/cle, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/disques/<nom>/accepter, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
             ),
         ),
     }

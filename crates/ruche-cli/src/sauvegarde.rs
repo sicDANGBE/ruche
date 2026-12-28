@@ -1,15 +1,17 @@
-//! `ruche sauvegarde` : mot de passe des copies.
+//! `ruche sauvegarde` et `ruche disque` : copies, leurs disques et leur clé.
 
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
 use ruche_api::ApiClient;
-use ruche_core::Name;
+use ruche_core::{Name, human};
+use serde_json::{Value, json};
 
 use crate::debug::printable;
 use crate::fail;
 use crate::master::{Screen, give_up, line, read_shares, send};
-use crate::mfa::{Echo, refused};
+use crate::mfa::{Echo, call, refused};
 
 pub(crate) async fn cle(api: &ApiClient, machine: Option<&Name>) -> ExitCode {
     let what = "Collez 2 parts de la clé maître, une par ligne";
@@ -30,6 +32,113 @@ pub(crate) async fn cle(api: &ApiClient, machine: Option<&Name>) -> ExitCode {
         }
         Ok((_, v)) => refused(&v),
         Err(e) => fail(e),
+    }
+}
+
+/// `ruche sauvegarde lancer`
+pub(crate) async fn lancer(
+    api: &ApiClient,
+    service: Option<&str>,
+    namespace: Option<&str>,
+) -> ExitCode {
+    let demande = json!({ "service": service, "namespace": namespace });
+    let v = match call(api, "POST", "/v1/sauvegarde/lancer", demande).await {
+        Ok(v) => v,
+        Err((_, code)) => return code,
+    };
+    let copies = v["copies"].as_array().cloned().unwrap_or_default();
+    let mut bonnes = !copies.is_empty();
+    for c in &copies {
+        let (texte, bonne) = une_copie(c);
+        print!("{texte}");
+        bonnes &= bonne;
+    }
+    match bonnes {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
+    }
+}
+
+/// Ce qu'une copie a donné, et si on peut compter dessus.
+fn une_copie(c: &Value) -> (String, bool) {
+    let mot = |v: &Value| printable(v.as_str().unwrap_or_default());
+    let mut ou = mot(&c["service"]);
+    if let Some(d) = c["disque"].as_str() {
+        ou = format!("{ou} → {}", printable(d));
+    }
+    if let Some(code) = c["code"].as_str() {
+        let (e, aide) = (mot(&c["erreur"]), mot(&c["aide"]));
+        let code = printable(code);
+        return (
+            format!("✗ {ou} : {code} : {e}\n   = aide : {aide}\n"),
+            false,
+        );
+    }
+    let taille = |n: &str| human(c[n].as_u64().unwrap_or_default());
+    let fait = format!(
+        "{} copiés, {} ajoutés",
+        taille("octets"),
+        taille("nouveaux")
+    );
+    let liste = |n: &str| c[n].as_array().cloned().unwrap_or_default();
+    let alertes = liste("alertes");
+    let complet = c["complet"] == true;
+    if complet && alertes.is_empty() {
+        return (format!("✓ {ou} : {fait}\n"), true);
+    }
+    let mut t = format!("⚠ {ou} : {fait}, mais la copie n'est pas sûre\n");
+    if !complet {
+        let n = c["manquants"].as_u64().unwrap_or_default();
+        t.push_str(&format!("  il y manque {n} fichier(s) ou dossier(s) :\n"));
+        for f in liste("non_copies") {
+            t.push_str(&format!(
+                "    {} : {}\n",
+                mot(&f["chemin"]),
+                mot(&f["raison"])
+            ));
+        }
+    }
+    for a in &alertes {
+        t.push_str(&format!("  {}\n", mot(a)));
+    }
+    (t, false)
+}
+
+/// `ruche disque accepter <nom>`
+pub(crate) async fn accepter(api: &ApiClient, nom: &Name) -> ExitCode {
+    let chemin = format!("/v1/disques/{nom}/accepter");
+    match call(api, "POST", &chemin, Value::Null).await {
+        Ok(_) => {
+            println!("✓ disque « {nom} » accepté : la prochaine copie y crée son dépôt");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// `ruche sauvegarde cle --renouveler`
+pub(crate) async fn renouveler(api: &ApiClient) -> ExitCode {
+    eprintln!(
+        "Les prochaines copies de cette machine iront dans un dépôt neuf, sous une clé neuve :"
+    );
+    eprintln!("  - la première reprend tout : il faut autant de place que la première fois ;");
+    eprintln!("  - l'ancien dépôt reste, et se lit avec `ruche sauvegarde cle --depuis` et les");
+    eprintln!("    parts d'au moment de sa dernière copie : gardez-les tant que vous le gardez.");
+    eprintln!("Si des parts ont été volées, faites d'abord `ruche rekey`.\n");
+    if std::io::stdin().is_terminal() {
+        eprint!("Pour continuer, tapez « renouveler » : ");
+    }
+    if line().await.as_deref() != Some("renouveler") {
+        eprintln!("Rien n'a changé.");
+        return ExitCode::FAILURE;
+    }
+    match call(api, "POST", "/v1/sauvegarde/cle/renouveler", Value::Null).await {
+        Ok(v) => {
+            let depot = printable(v["depot"].as_str().unwrap_or_default());
+            println!("✓ clé renouvelée : la prochaine copie crée le dépôt `{depot}`");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
     }
 }
 
@@ -77,6 +186,37 @@ fn citer(chemin: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsafe_copy_is_never_shown_as_good() {
+        let bonne = json!({
+            "service": "m/site", "disque": "coffre", "octets": 2048, "nouveaux": 1024,
+            "complet": true, "manquants": 0, "non_copies": [], "alertes": [],
+        });
+        let (t, ok) = une_copie(&bonne);
+        assert_eq!(t, "✓ m/site → coffre : 2 Kio copiés, 1 Kio ajoutés\n");
+        assert!(ok);
+        let mut v = bonne.clone();
+        v["alertes"] = json!(["attention"]);
+        let (t, ok) = une_copie(&v);
+        assert!(
+            t.starts_with("⚠") && t.contains("  attention\n") && !ok,
+            "{t}"
+        );
+        let mut v = bonne;
+        v["complet"] = json!(false);
+        v["manquants"] = json!(1);
+        v["non_copies"] = json!([{ "chemin": "v/a", "raison": "illisible" }]);
+        let (t, ok) = une_copie(&v);
+        assert!(
+            t.contains("manque 1") && t.contains("v/a : illisible") && !ok,
+            "{t}"
+        );
+        let v = json!({ "service": "m/site", "code": "R1720", "erreur": "x", "aide": "y" });
+        let (t, ok) = une_copie(&v);
+        assert_eq!(t, "✗ m/site : R1720 : x\n   = aide : y\n");
+        assert!(!ok);
+    }
 
     #[test]
     fn printed_path_is_safe_to_paste() {

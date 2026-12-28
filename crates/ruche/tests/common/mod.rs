@@ -148,6 +148,12 @@ impl Ext4 {
             .arg(self.mnt.path()));
     }
 
+    /// Démonte et remonte : le noyau oublie les clés des volumes.
+    pub fn remonter(&self) {
+        ok(Command::new("umount").arg("-R").arg(self.mnt.path()));
+        self.mount();
+    }
+
     /// Ajoute les quotas de projet comme le fait l'installateur : démonté,
     /// contenu gardé.
     pub fn add_quotas(&self) {

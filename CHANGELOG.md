@@ -26,6 +26,15 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **`ruche sauvegarde lancer`** copie les données de vos services sur un disque, chiffrées et
+  au format de restic. La copie tourne dans un processus enfermé, qui ne voit que le dépôt et,
+  en lecture seule, les volumes à copier. Bases de données par `export`, ou service arrêté le
+  temps de la copie avec `arret = true`. Pas encore d'horaire ni de restauration.
+  [Guide](docs/guide-sauvegarde.md).
+- `ruche disque accepter` confirme un disque de sauvegarde neuf ou remplacé : Ruche refuse
+  d'écrire dans un dossier où son disque n'est pas monté.
+- `ruche sauvegarde cle --renouveler` : après un vol de parts, les copies repartent dans un
+  dépôt neuf, sous une clé neuve.
 - **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
   `ruche update --verifier` dit s'il y en a une. Cette version-ci s'installe encore avec la
   commande d'installation ; les suivantes se prendront avec `ruche update`.

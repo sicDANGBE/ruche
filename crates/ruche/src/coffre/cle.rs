@@ -15,7 +15,6 @@ use data_encoding::BASE64;
 use ruche_api::{Locked, MotDePasse};
 use ruche_coffre::{Dossier, Support};
 use ruche_secrets::{MasterKey, SecretError, Share, WrappedKey};
-use ruche_state::StateNode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -81,38 +80,39 @@ pub fn deriver(maitre: &MasterKey, cle: &WrappedKey) -> Result<MotDePasse, Secre
     Ok(BASE64.encode(&*brut).into())
 }
 
-/// Mot de passe des copies d'une machine ; sa clé est créée au premier appel.
-#[allow(dead_code)] // branché avec la copie (tâche 7)
-pub async fn mot_de_passe(ring: &Keyring, machine: u64) -> Result<MotDePasse, Locked> {
-    let (maitre, cle) = ring.copie(machine).await?;
-    deriver(&maitre, &cle).map_err(|_| Locked)
+/// De quoi écrire dans le dépôt d'une machine.
+#[derive(Debug)]
+pub struct Acces {
+    /// Mot de passe du dépôt.
+    pub mot_de_passe: MotDePasse,
+    /// `ruche.cle` tel qu'il doit être aujourd'hui. Avant d'en remplacer un, ouvrir
+    /// le dépôt : s'il est à une autre clé, son `ruche.cle` est peut-être le seul
+    /// moyen de l'ouvrir.
+    pub fichier: Vec<u8>,
+    /// Numéro du dépôt : il augmente à chaque clé neuve.
+    pub numero: u64,
 }
 
-/// Contenu de `ruche.cle` pour une machine ; `None` si elle n'a pas de clé de
-/// copie. Rien à déverrouiller : l'enveloppe est copiée telle quelle.
-#[allow(dead_code)] // branché avec la copie (tâche 7)
-pub fn fichier(state: &StateNode, machine: u64) -> Option<Vec<u8>> {
-    let cle = keyring::copie_enveloppee(state, machine)?;
+/// Accès au dépôt d'une machine ; sa clé est créée au premier appel.
+pub async fn acces(ring: &Keyring, machine: u64) -> Result<Acces, Locked> {
+    let c = ring.copie(machine).await?;
+    Ok(Acces {
+        mot_de_passe: deriver(&c.maitre, &c.cle).map_err(|_| Locked)?,
+        fichier: fichier(&c.cle, machine),
+        numero: c.numero,
+    })
+}
+
+/// Contenu de `ruche.cle`. L'enveloppe est copiée telle quelle.
+fn fichier(cle: &WrappedKey, machine: u64) -> Vec<u8> {
     let contenu = Contenu {
         version: VERSION,
         machine,
         cle: BASE64.encode(&cle.to_bytes()),
     };
-    let mut octets = serde_json::to_vec(&contenu).ok()?;
+    let mut octets = serde_json::to_vec(&contenu).expect("sérialisation sans échec");
     octets.push(b'\n');
-    Some(octets)
-}
-
-/// Vrai si ce `ruche.cle` est celui que l'état donnerait aujourd'hui. Faux
-/// après un `ruche rekey` : les parts actuelles ne l'ouvrent pas.
-///
-/// Avant de remplacer un fichier périmé, ouvrir le dépôt avec
-/// [`mot_de_passe`]. S'il refuse, ce dépôt est à une autre clé, et son
-/// `ruche.cle` est peut-être le seul moyen de l'ouvrir : ne pas y toucher.
-#[allow(dead_code)] // branché avec la copie (tâche 7)
-pub fn a_jour(state: &StateNode, machine: u64, contenu: &[u8]) -> bool {
-    let voulue = keyring::copie_enveloppee(state, machine);
-    lire(contenu).is_ok_and(|(m, cle)| m == machine && voulue == Some(cle))
+    octets
 }
 
 /// Numéro de la machine et clé enveloppée d'un `ruche.cle`. Le disque a pu
@@ -206,14 +206,23 @@ fn parts_refusees(e: &str) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use ruche_api::Sealer;
     use ruche_coffre::{Depot, Sorte};
+    use ruche_state::StateNode;
 
     use super::*;
     use crate::keyring::tests::Env;
+
+    pub(crate) async fn mot_de_passe(ring: &Keyring, m: u64) -> Result<MotDePasse, Locked> {
+        acces(ring, m).await.map(|a| a.mot_de_passe)
+    }
+
+    fn fichier(state: &StateNode, machine: u64) -> Option<Vec<u8>> {
+        keyring::copie_enveloppee(state, machine).map(|c| super::fichier(&c, machine))
+    }
 
     fn parts(textes: &[String]) -> Vec<Share> {
         keyring::parse(textes).unwrap()
@@ -263,17 +272,13 @@ mod tests {
         let e = Env::new().await;
         let mot = mot_de_passe(&e.ring, 1).await.unwrap();
         let avant = fichier(&e.state, 1).unwrap();
-        assert!(a_jour(&e.state, 1, &avant));
-        assert!(!a_jour(&e.state, 2, &avant), "celui d'une autre machine");
         let ancienne = keyring::copie_enveloppee(&e.state, 1).unwrap().to_bytes();
         assert!(e.on_disk(&ancienne));
 
         let new = e.ring.rekey_begin(&e.shares[..2]).unwrap();
         assert_eq!(e.ring.rekey_confirm(&new[..2]).await, Ok(true));
         let apres = fichier(&e.state, 1).unwrap();
-        assert!(!a_jour(&e.state, 1, &avant));
-        assert!(a_jour(&e.state, 1, &apres));
-        assert!(!a_jour(&e.state, 1, &apres[..apres.len() / 2]));
+        assert_ne!(avant, apres);
         assert!(!e.on_disk(&ancienne), "ancienne enveloppe lisible");
         assert_eq!(mot_de_passe(&e.ring, 1).await.unwrap(), mot);
         let ring = e.restarted();

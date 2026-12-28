@@ -79,7 +79,7 @@ fn run_check(
 
 fn main() -> ExitCode {
     // Sous-commandes internes, avant clap et avant tout runtime asynchrone :
-    // `__run` et `__exec` doivent rester à un seul fil (ils appellent fork).
+    // `__run`, `__exec` et `__coffre` doivent rester à un seul fil (ils appellent fork).
     let args: Vec<String> = std::env::args().collect();
     // Rien de ce que ce processus a reçu ne doit passer à un conteneur.
     if let Err(e) = ruche_runtime::descripteurs_prives() {
@@ -88,7 +88,9 @@ fn main() -> ExitCode {
     }
     match args.get(1).map(String::as_str) {
         Some("__run") => return ruche_runtime::run_main(&args[2..]),
-        Some("__exec") => return ruche_runtime::exec_main(&args[2..]),
+        Some("__exec") => return ruche_runtime::exec_main(&args[2..], false),
+        Some("__flux") => return ruche_runtime::exec_main(&args[2..], true),
+        Some("__coffre") => return coffre::processus::coffre_main(),
         Some("__userns") => return ruche_runtime::rootfs::userns_main(),
         Some("__garde") => return ruche_runtime::garde_main(&args[2..]),
         Some("__sante") => return sante::machine::sonde_main(&args[2..]),

@@ -1,0 +1,813 @@
+//! Copie d'un service vers ses disques, côté démon.
+//!
+//! Le démon ne touche jamais au disque de sauvegarde : débranché en pleine
+//! écriture, il figerait l'API. Tout passe par `ruche __coffre`.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use ruche_api::Sauvegardes;
+use ruche_coffre::Instantane;
+use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec, UsageDisque};
+use ruche_core::{Name, NamespacePath};
+use ruche_runtime::coffre::Enclos;
+use ruche_state::{Command, Local, Registre, StateNode, Store};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::watch;
+
+use super::Echec;
+use super::cle::{self, Acces};
+use super::etat::{Suivis, interrompue};
+use super::hote::{Garde, Hote};
+use super::processus::{
+    Copier, Disque, Mission, Nouvelle, Ordre, Ouvrir, decoder, longueur, trame,
+};
+use crate::keyring::Keyring;
+
+/// Temps laissé à un disque pour répondre, une fois son tour venu.
+const REPONSE: Duration = Duration::from_secs(60);
+/// Temps laissé au processus pour sortir après sa réponse.
+const SORTIE: Duration = Duration::from_secs(5);
+/// Fin de sa sortie d'erreur lue s'il meurt.
+const DERNIERS_MOTS: u64 = 8 << 10;
+/// Numéro de génération des copies ; absent : 0.
+const GENERATION: &str = "coffre/generation";
+/// Images qui sont des bases de données : leurs fichiers, copiés pendant
+/// qu'elles écrivent, ne se relisent pas toujours.
+const BASES: [&str; 6] = [
+    "postgres",
+    "postgresql",
+    "postgis",
+    "pgvector",
+    "mysql",
+    "mariadb",
+];
+
+/// Ce que Ruche sait d'un disque de sauvegarde.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Fiche {
+    /// Machine et numéro du dernier dépôt écrit.
+    machine: u64,
+    numero: u64,
+    /// Son identité.
+    id: Option<String>,
+    /// Quelqu'un a confirmé le dossier (`ruche disque accepter`).
+    accepte: bool,
+}
+
+fn blob_disque(nom: &Name) -> String {
+    format!("coffre/disque/{nom}")
+}
+
+impl Fiche {
+    fn lire(state: &Store, nom: &Name) -> Fiche {
+        let b = state.blob(&blob_disque(nom)).unwrap_or_default();
+        serde_json::from_slice(b).unwrap_or_default()
+    }
+
+    fn ecriture(&self, nom: &Name) -> Command {
+        Command::PutBlob {
+            key: blob_disque(nom),
+            value: serde_json::to_vec(self).expect("sérialisation sans échec"),
+        }
+    }
+}
+
+/// Qui fait la copie.
+#[derive(Debug)]
+pub enum Lanceur {
+    /// `ruche __coffre`, enfermé.
+    Processus {
+        /// Ce programme.
+        programme: PathBuf,
+        /// Cgroup parent ; `None` : aucun cgroup à elle.
+        cgroup: Option<PathBuf>,
+    },
+    /// Un fil de ce programme : la même copie, sans l'enfermement.
+    #[cfg(test)]
+    Fil,
+}
+
+/// Copie demandée, d'un service vers un disque.
+struct Demande<'a> {
+    service: &'a ServiceSpec,
+    disque: &'a DisqueSpec,
+    dossier: &'a str,
+}
+
+/// Résultat d'une copie sur un disque.
+#[derive(Debug, Clone)]
+pub struct Fait {
+    /// `projet/service`.
+    pub service: String,
+    /// Disque.
+    pub disque: String,
+    /// Copie, ou raison.
+    pub resultat: Result<Instantane, Echec>,
+}
+
+/// Les copies de cette machine.
+pub struct Coffre {
+    state: Arc<StateNode>,
+    keyring: Arc<Keyring>,
+    hote: Box<dyn Hote>,
+    lanceur: Lanceur,
+    /// Une copie à la fois par service et par disque.
+    files: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    suivis: Suivis,
+    /// Vrai quand Ruche s'arrête.
+    arret: watch::Sender<bool>,
+    /// Prise en lecture par chaque copie.
+    en_cours: tokio::sync::RwLock<()>,
+}
+
+impl std::fmt::Debug for Coffre {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Coffre").finish_non_exhaustive()
+    }
+}
+
+impl Coffre {
+    /// Prêt à copier ; rien ne tourne avant.
+    pub fn new(
+        state: Arc<StateNode>,
+        local: Arc<Local>,
+        keyring: Arc<Keyring>,
+        hote: Box<dyn Hote>,
+        lanceur: Lanceur,
+    ) -> Arc<Self> {
+        Arc::new(Coffre {
+            state,
+            keyring,
+            hote,
+            lanceur,
+            files: Mutex::default(),
+            suivis: Suivis::ouvrir(local),
+            arret: watch::Sender::new(false),
+            en_cours: tokio::sync::RwLock::default(),
+        })
+    }
+
+    /// Suivi des copies.
+    #[cfg(test)]
+    pub fn suivis(&self) -> &Suivis {
+        &self.suivis
+    }
+
+    /// Arrête les copies en cours et attend leur fin.
+    pub async fn arreter(&self) {
+        self.arret.send_replace(true);
+        let _ = self.en_cours.write().await;
+    }
+
+    /// Copie un service vers chacun de ses disques. L'échec de l'un n'arrête
+    /// pas les autres. L'erreur : rien n'a pu être essayé.
+    pub async fn copier(&self, service: &ObjectKey) -> Result<Vec<Fait>, Echec> {
+        let _en_cours = self.en_cours.read().await;
+        if *self.arret.borrow() {
+            return Err(interrompue());
+        }
+        let nom = format!("{}/{}", service.namespace, service.name);
+        let _tour = self.file(&format!("service {nom}")).lock_owned().await;
+        let (spec, disques) = {
+            let state = self.state.read();
+            if !self.state.sert() {
+                return Err(rien("les services ne tournent pas sur cette machine"));
+            }
+            self.suivis.garder(|s| existe(&state, s));
+            let Some(Object::Service(s)) = state.get(service).map(|v| &v.value) else {
+                return Err(rien(format!("aucun service `{nom}`")));
+            };
+            (s.clone(), destinations(&state, s)?)
+        };
+        let mut faits = Vec::new();
+        for (nom_disque, d) in disques {
+            let resultat = match d {
+                None => Err(Echec::new(
+                    "R1720",
+                    format!("disque « {nom_disque} » : il n'est plus déclaré"),
+                )),
+                Some(d) => {
+                    self.suivis.commence(&nom, nom_disque.as_str());
+                    let r = tokio::select! {
+                        r = self.vers(&spec, &d) => r,
+                        () = self.coupee(service) => Err(interrompue()),
+                    };
+                    match &r {
+                        Ok(_) => ruche_journal::info!("{nom} : copié sur « {nom_disque} »"),
+                        // Ce qu'un export a dit peut contenir des données.
+                        Err(e) if e.code == "R1722" => ruche_journal::warn!(
+                            "{nom} : pas copié sur « {nom_disque} » : R1722 : l'export a échoué"
+                        ),
+                        Err(e) => {
+                            ruche_journal::warn!("{nom} : pas copié sur « {nom_disque} » : {e}");
+                        }
+                    }
+                    r
+                }
+            };
+            self.suivis.finit(&nom, nom_disque.as_str(), &resultat);
+            faits.push(Fait {
+                service: nom.clone(),
+                disque: nom_disque.to_string(),
+                resultat,
+            });
+        }
+        Ok(faits)
+    }
+
+    /// Services à copier, les bases de données d'abord : ce qui en dépend est
+    /// alors toujours plus récent que ce qu'elles contiennent. `projet` : ceux de ce projet.
+    pub fn a_copier(&self, projet: Option<&NamespacePath>) -> Vec<ObjectKey> {
+        let state = self.state.read();
+        let mut specs: Vec<&ServiceSpec> = state
+            .list(Kind::Service, projet)
+            .into_iter()
+            .filter_map(|v| match &v.value {
+                Object::Service(s) if destinations(&state, s).is_ok() => Some(s),
+                _ => None,
+            })
+            .collect();
+        specs.sort_by_key(|s| {
+            let export = s.sauvegarde.as_ref().is_some_and(|b| b.export.is_some());
+            (s.namespace.to_string(), !export, s.name.to_string())
+        });
+        let cles = specs.into_iter().map(|s| ObjectKey {
+            kind: Kind::Service,
+            namespace: s.namespace.clone(),
+            name: s.name.clone(),
+        });
+        cles.collect()
+    }
+
+    /// Reconnaît un disque neuf, ou le dossier où il est monté : la prochaine
+    /// copie y créera son dépôt. Faux si ce disque n'est pas déclaré.
+    pub async fn accepter(&self, nom: &Name) -> Result<bool, Echec> {
+        let connu = {
+            let state = self.state.read();
+            disque(&state, nom).is_some()
+        };
+        if connu {
+            let fiche = Fiche {
+                accepte: true,
+                ..Fiche::default()
+            };
+            self.enregistrer(&fiche, nom).await?;
+        }
+        Ok(connu)
+    }
+
+    /// Change la clé des copies de cette machine : la prochaine ira dans un
+    /// dépôt neuf, dont le nom est rendu.
+    pub async fn renouveler(&self) -> Result<String, String> {
+        let ici = self.state.vue().map_err(|e| e.to_string())?.id;
+        let n = self.keyring.renouveler_copie(ici).await?;
+        Ok(nom_depot(ici, n))
+    }
+
+    async fn enregistrer(&self, f: &Fiche, nom: &Name) -> Result<(), Echec> {
+        let fait = self.state.write(f.ecriture(nom)).await;
+        fait.map(drop)
+            .map_err(|e| Echec::new("R1723", format!("disque « {nom} » non enregistré : {e}")))
+    }
+
+    fn file(&self, nom: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut f = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        f.entry(nom.to_owned()).or_default().clone()
+    }
+
+    /// Rend la main si la copie n'a plus lieu d'être.
+    async fn coupee(&self, service: &ObjectKey) {
+        let mut arret = self.arret.subscribe();
+        let supprime = async {
+            while self.state.read().get(service).is_some() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::select! {
+            _ = arret.wait_for(|a| *a) => {}
+            () = supprime => {}
+        }
+    }
+
+    /// Attend son tour sur ce disque, puis copie. Tout abandon, ici ou plus bas,
+    /// tue le processus et relance le service arrêté.
+    async fn vers(&self, s: &ServiceSpec, d: &DisqueSpec) -> Result<Instantane, Echec> {
+        let ici = self.state.vue().map_err(|e| interne(e.to_string()))?.id;
+        let machine = nom_machine(&self.state.read(), ici);
+        let Lieu::Vm {
+            machine: porteuse,
+            dossier,
+        } = &d.lieu;
+        // Seule, la machine peut avoir changé de nom : le disque est ici.
+        if self.state.en_cluster() && porteuse.as_str() != machine {
+            return Err(Echec::new(
+                "R1720",
+                format!(
+                    "le disque « {} » est sur la machine « {porteuse} » : copier vers une autre machine n'est pas encore possible",
+                    d.name
+                ),
+            ));
+        }
+        let demande = Demande {
+            service: s,
+            disque: d,
+            dossier,
+        };
+        let tour = self.file(&format!("disque {}", d.name)).lock_owned().await;
+        let acces = cle::acces(&self.keyring, ici).await;
+        let acces = acces.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
+        self.mener(&demande, &acces, ici, machine, tour).await
+    }
+
+    async fn mener(
+        &self,
+        q: &Demande<'_>,
+        acces: &Acces,
+        ici: u64,
+        machine: String,
+        tour: Tour,
+    ) -> Result<Instantane, Echec> {
+        let (s, disque) = (q.service, &q.disque.name);
+        let regle = s.sauvegarde.as_ref();
+        let export = regle.and_then(|r| r.export.as_ref());
+        let mut alertes = Vec::new();
+        let mut volumes = super::hote::Volumes::default();
+        if export.is_some() {
+            // Avant de réveiller le disque.
+            self.prete(s)?;
+        } else {
+            let voulus = voulus(s);
+            volumes = self.hote.volumes(s, voulus.clone()).await?;
+            for n in &voulus {
+                if !volumes.dossiers.iter().any(|(v, _)| v == n) {
+                    alertes.push(format!("volume `{n}` absent : il n'a jamais été créé"));
+                }
+            }
+            if volumes.dossiers.is_empty() {
+                return Err(rien(
+                    "aucun volume à copier : le service n'a jamais démarré",
+                ));
+            }
+        }
+        let arret = regle.is_some_and(|r| r.arret);
+
+        let (fiche, generation) = {
+            let state = self.state.read();
+            let g = state.blob(GENERATION).unwrap_or_default();
+            let g = std::str::from_utf8(g).ok().and_then(|t| t.parse().ok());
+            (Fiche::lire(&state, disque), g.unwrap_or(0))
+        };
+        let connue = fiche.id.is_some() && fiche.machine == ici;
+        let courante = connue && fiche.numero == acces.numero;
+        let mission = Mission {
+            cgroup: None,
+            disque: Disque {
+                nom: disque.to_string(),
+                dossier: q.dossier.into(),
+                depot: nom_depot(ici, acces.numero),
+                connu: courante,
+                precedent: (connue && !courante).then(|| nom_depot(ici, fiche.numero)),
+                accepte: fiche.accepte,
+            },
+            volumes: volumes.dossiers,
+        };
+        let (tube, sortie) = match export {
+            Some(_) => {
+                let p = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC);
+                let (r, w) = p.map_err(|e| interne(e.to_string()))?;
+                (Some(r), Some(w))
+            }
+            None => (None, None),
+        };
+        let mut enfant = self.lanceur.lancer(mission, tube, tour).await?;
+        match tokio::time::timeout(REPONSE, enfant.lire()).await {
+            Ok(Ok(Nouvelle::Disque)) => {}
+            Ok(r) => return Err(refus(r)),
+            Err(_) => {
+                return Err(Echec::new(
+                    "R1720",
+                    format!(
+                        "le disque « {disque} » ne répond pas depuis {} s",
+                        REPONSE.as_secs()
+                    ),
+                ));
+            }
+        }
+        let ouvrir = Ordre::Ouvrir(Ouvrir {
+            mot_de_passe: acces.mot_de_passe.to_string(),
+            cle: acces.fichier.clone(),
+            generation,
+            attendu: fiche.id.clone().filter(|_| courante),
+        });
+        enfant.dire(&ouvrir).await?;
+        drop(ouvrir);
+        let id = match enfant.lire().await {
+            Ok(Nouvelle::Pret(id)) => id,
+            r => return Err(refus(r)),
+        };
+        if !courante {
+            let fiche = Fiche {
+                machine: ici,
+                numero: acces.numero,
+                id: Some(id),
+                accepte: false,
+            };
+            self.enregistrer(&fiche, disque).await?;
+        }
+
+        let _pause: Option<Garde> = match arret {
+            true => Some(self.hote.arreter(s).await?),
+            false => None,
+        };
+        if export.is_none() && self.hote.en_marche(&s.namespace, &s.name) && est_une_base(s) {
+            alertes.push(
+                "base de données copiée pendant qu'elle écrivait : ces fichiers ne se relisent pas toujours ; donnez `export` dans `[sauvegarde]`, ou `arret = true`"
+                    .into(),
+            );
+        }
+        let copier = Ordre::Copier(Copier {
+            machine,
+            service: format!("{}/{}", s.namespace, s.name),
+            export: export.is_some(),
+            dossiers: regle.map_or(vec![], |r| r.dossiers.clone()),
+            exclure: regle.map_or(vec![], |r| r.exclure.clone()),
+            base_uid: volumes.base_uid,
+        });
+        let fini = match (export, sortie) {
+            (Some(commande), Some(sortie)) => {
+                // Relue : elle a pu être remplacée entre-temps.
+                let id = self.prete(s)?;
+                let fin = self.hote.exporter(&id, commande, sortie);
+                let fin = fin.map_err(|e| Echec::new("R1722", format!("export : {e}")))?;
+                enfant.dire(&copier).await?;
+                enfant.suivre(fin).await?
+            }
+            _ => {
+                enfant.dire(&copier).await?;
+                enfant.lire().await?
+            }
+        };
+        let Nouvelle::Fini(mut fini) = fini else {
+            return Err(refus(Ok(fini)));
+        };
+        enfant.sortir().await;
+        alertes.append(&mut fini.alertes);
+        fini.alertes = alertes;
+        Ok(*fini)
+    }
+
+    fn prete(&self, s: &ServiceSpec) -> Result<String, Echec> {
+        self.hote.prete(&s.namespace, &s.name).ok_or_else(|| {
+            Echec::new(
+                "R1722",
+                "export impossible : aucune instance du service n'est prête",
+            )
+        })
+    }
+}
+
+impl Fait {
+    fn json(&self) -> Value {
+        let mut v = match &self.resultat {
+            Ok(i) => json!({
+                "instantane": i.id.to_string(),
+                "octets": i.octets,
+                "nouveaux": i.nouveaux,
+                "complet": i.complet,
+                "manquants": i.non_copies_total,
+                "non_copies": i.non_copies,
+                "alertes": i.alertes,
+            }),
+            Err(e) => refusee(e),
+        };
+        v["service"] = json!(self.service);
+        v["disque"] = json!(self.disque);
+        v
+    }
+}
+
+fn refusee(e: &Echec) -> Value {
+    json!({ "code": e.code, "erreur": e.texte, "aide": e.aide() })
+}
+
+impl Sauvegardes for Coffre {
+    fn a_copier(&self, projet: Option<&NamespacePath>) -> Vec<ObjectKey> {
+        Coffre::a_copier(self, projet)
+    }
+
+    fn copier<'a>(&'a self, service: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            match Coffre::copier(self, service).await {
+                Ok(faits) => faits.iter().map(Fait::json).collect(),
+                Err(e) => {
+                    let mut v = refusee(&e);
+                    v["service"] = json!(format!("{}/{}", service.namespace, service.name));
+                    vec![v]
+                }
+            }
+        })
+    }
+
+    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move { Coffre::accepter(self, disque).await.map_err(|e| e.texte) })
+    }
+
+    fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(Coffre::renouveler(self))
+    }
+}
+
+fn interne(e: impl std::fmt::Display) -> Echec {
+    Echec::new("R1723", format!("processus de sauvegarde : {e}"))
+}
+
+fn rien(texte: impl Into<String>) -> Echec {
+    Echec::new("R1724", texte)
+}
+
+fn refus(r: Result<Nouvelle, Echec>) -> Echec {
+    match r {
+        Ok(Nouvelle::Echec(e)) | Err(e) => e,
+        Ok(_) => interne("réponse inattendue"),
+    }
+}
+
+/// Dépôt d'une machine, dans le dossier d'un disque.
+fn nom_depot(machine: u64, numero: u64) -> String {
+    format!("machine-{machine}-{numero}")
+}
+
+/// Son nom dans le cluster, ou celui du système si elle est seule.
+fn nom_machine(state: &Store, id: u64) -> String {
+    let connue = Registre::lire(state).and_then(|r| r.numero(id).map(|m| m.nom.to_string()));
+    connue.unwrap_or_else(|| {
+        let nom = nix::unistd::gethostname().unwrap_or_default();
+        nom.to_string_lossy().into_owned()
+    })
+}
+
+fn existe(state: &Store, service: &str) -> bool {
+    let parse = || {
+        let (ns, nom) = service.rsplit_once('/')?;
+        Some(ObjectKey {
+            kind: Kind::Service,
+            namespace: ns.parse().ok()?,
+            name: nom.parse().ok()?,
+        })
+    };
+    parse().is_some_and(|k| state.get(&k).is_some())
+}
+
+fn disque(state: &Store, nom: &Name) -> Option<DisqueSpec> {
+    disques(state).find(|d| d.name == *nom).cloned()
+}
+
+fn disques(state: &Store) -> impl Iterator<Item = &DisqueSpec> {
+    let tous = state.list(Kind::Disque, None).into_iter();
+    tous.filter_map(|v| match &v.value {
+        Object::Disque(d) if d.usage == UsageDisque::Sauvegarde => Some(d),
+        _ => None,
+    })
+}
+
+/// Disques où va un service : les siens, ou ceux par défaut s'il a des données
+/// à garder.
+fn destinations(state: &Store, s: &ServiceSpec) -> Result<Vec<(Name, Option<DisqueSpec>)>, Echec> {
+    let v: Vec<_> = match &s.sauvegarde {
+        Some(r) => r
+            .vers
+            .iter()
+            .map(|n| (n.clone(), disque(state, n)))
+            .collect(),
+        None if s.genre() == Genre::Stateful => disques(state)
+            .filter(|d| d.defaut)
+            .map(|d| (d.name.clone(), Some(d.clone())))
+            .collect(),
+        None => return Err(rien("ce service n'a rien à garder")),
+    };
+    match v.is_empty() {
+        true => Err(rien(
+            "aucun disque de sauvegarde : ni `[sauvegarde]` dans le service, ni disque `defaut = true`",
+        )),
+        false => Ok(v),
+    }
+}
+
+/// Volumes à copier : ceux que `dossiers` nomme, dans cet ordre, ou tous ceux à
+/// garder.
+fn voulus(s: &ServiceSpec) -> Vec<String> {
+    let dossiers = s.sauvegarde.as_ref().map(|r| &r.dossiers[..]);
+    let mut noms: Vec<String> = Vec::new();
+    for d in dossiers.unwrap_or_default() {
+        let nom = d.split('/').next().unwrap_or(d);
+        if !noms.iter().any(|n| n == nom) {
+            noms.push(nom.to_owned());
+        }
+    }
+    if noms.is_empty() {
+        let gardes = s.volumes.iter().filter(|(_, v)| !v.ephemere);
+        noms = gardes.map(|(n, _)| n.to_string()).collect();
+    }
+    noms
+}
+
+fn est_une_base(s: &ServiceSpec) -> bool {
+    let nom = s.image.repository.rsplit('/').next().unwrap_or_default();
+    BASES.contains(&nom)
+}
+
+impl Lanceur {
+    async fn lancer(
+        &self,
+        mut m: Mission,
+        tube: Option<OwnedFd>,
+        tour: Tour,
+    ) -> Result<Enfant, Echec> {
+        let (nous, lui) = std::os::unix::net::UnixStream::pair().map_err(interne)?;
+        nous.set_nonblocking(true).map_err(interne)?;
+        let canal = UnixStream::from_std(nous).map_err(interne)?;
+        let (programme, cgroup) = match self {
+            Lanceur::Processus { programme, cgroup } => (programme, cgroup),
+            #[cfg(test)]
+            Lanceur::Fil => {
+                super::tests::fil(lui, m, tube);
+                return Ok(Enfant {
+                    canal,
+                    processus: None,
+                    enclos: None,
+                    tour: Some(tour),
+                });
+            }
+        };
+        let enclos = match cgroup {
+            Some(racine) => Some(self.enclos(racine, &m.disque.nom).await?),
+            None => None,
+        };
+        m.cgroup = enclos.as_ref().map(|e| e.dossier().to_owned());
+        let sortie = tube.map_or_else(Stdio::null, Stdio::from);
+        let processus = tokio::process::Command::new(programme)
+            .arg("__coffre")
+            .env_clear()
+            .current_dir("/")
+            .stdin(OwnedFd::from(lui))
+            .stdout(sortie)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(interne)?;
+        let mut enfant = Enfant {
+            canal,
+            processus: Some(processus),
+            enclos,
+            tour: Some(tour),
+        };
+        enfant.dire(&m).await?;
+        Ok(enfant)
+    }
+
+    async fn enclos(&self, racine: &std::path::Path, disque: &str) -> Result<Enclos, Echec> {
+        // Un processus tué qui attend un disque muet ne meurt pas.
+        let e = Enclos::creer(racine, disque).map_err(interne)?;
+        if !e.fermer().await {
+            return Err(Echec::new(
+                "R1720",
+                format!(
+                    "une copie précédente attend encore le disque « {disque} », qui ne répond plus"
+                ),
+            ));
+        }
+        Enclos::creer(racine, disque).map_err(interne)
+    }
+}
+
+/// Copie en cours. L'abandonner l'arrête.
+struct Enfant {
+    canal: UnixStream,
+    /// `None` dans un fil de test.
+    processus: Option<tokio::process::Child>,
+    enclos: Option<Enclos>,
+    tour: Option<Tour>,
+}
+
+/// Le disque est à nous tant qu'on la garde.
+type Tour = tokio::sync::OwnedMutexGuard<()>;
+
+impl Drop for Enfant {
+    fn drop(&mut self) {
+        // Le disque n'est rendu qu'une fois tout le monde sorti.
+        if let (Some(e), Some(tour)) = (self.enclos.take(), self.tour.take()) {
+            tokio::spawn(async move {
+                e.fermer().await;
+                drop(tour);
+            });
+        }
+    }
+}
+
+/// Lit une réponse. Abandonnée en route, le reste de la trame est perdu.
+async fn recevoir(canal: &mut (impl AsyncReadExt + Unpin)) -> io::Result<Nouvelle> {
+    let mut t = [0u8; 4];
+    canal.read_exact(&mut t).await?;
+    let mut corps = vec![0u8; longueur(t)?];
+    canal.read_exact(&mut corps).await?;
+    decoder(&corps)
+}
+
+impl Enfant {
+    async fn dire<T: Serialize>(&mut self, v: &T) -> Result<(), Echec> {
+        let t = trame(v).map_err(interne)?;
+        match self.canal.write_all(&t).await {
+            Ok(()) => Ok(()),
+            // Il a pu dire pourquoi avant de partir.
+            Err(_) => Err(refus(self.lire().await)),
+        }
+    }
+
+    async fn lire(&mut self) -> Result<Nouvelle, Echec> {
+        match recevoir(&mut self.canal).await {
+            Ok(n) => Ok(n),
+            Err(_) => Err(self.mort().await),
+        }
+    }
+
+    /// Attend la copie et l'export. Le résultat de l'export est transmis avant
+    /// que la copie puisse s'écrire ; raté, c'est lui l'erreur à montrer.
+    async fn suivre(&mut self, fin: super::hote::Export) -> Result<Nouvelle, Echec> {
+        let (reponse, rate) = {
+            let mut fin = std::pin::pin!(fin);
+            let (mut lu, mut ecrit) = self.canal.split();
+            let mut lecture = std::pin::pin!(recevoir(&mut lu));
+            let export = tokio::select! {
+                // D'abord : un disque plein ferme le tube, et l'export échoue aussi.
+                biased;
+                r = &mut lecture => Err(r),
+                r = &mut fin => Ok(r),
+            };
+            match export {
+                Err(r) => (r, None),
+                Ok(r) => {
+                    let rate = match r {
+                        Ok((0, _)) => None,
+                        Ok((code, dit)) if dit.is_empty() => {
+                            Some(format!("code {code}, sans message"))
+                        }
+                        Ok((code, dit)) => Some(format!("code {code} : {dit}")),
+                        Err(e) => Some(e),
+                    };
+                    let verdict = rate
+                        .as_ref()
+                        .map_or(Ok(()), |_| Err("export raté".to_owned()));
+                    let t = trame(&Ordre::Export(verdict)).map_err(interne)?;
+                    // S'il est déjà parti, sa réponse le dira.
+                    let _ = ecrit.write_all(&t).await;
+                    (lecture.await, rate)
+                }
+            }
+        };
+        if let Some(e) = rate {
+            return Err(Echec::new("R1722", format!("l'export a échoué : {e}")));
+        }
+        match reponse {
+            Ok(n) => Ok(n),
+            Err(_) => Err(self.mort().await),
+        }
+    }
+
+    /// Pourquoi il s'est arrêté sans répondre.
+    async fn mort(&mut self) -> Echec {
+        let epuisee = self.enclos.as_ref().is_some_and(Enclos::memoire_epuisee);
+        let Some(p) = &mut self.processus else {
+            return interne("arrêté sans réponse");
+        };
+        let mut dit = String::new();
+        if let Some(e) = p.stderr.take() {
+            let mut e = e.take(DERNIERS_MOTS);
+            let _ = tokio::time::timeout(SORTIE, e.read_to_string(&mut dit)).await;
+        }
+        let fin = tokio::time::timeout(SORTIE, p.wait()).await;
+        if epuisee {
+            return interne("arrêté faute de mémoire, ce dépôt est trop gros pour lui");
+        }
+        let fin = fin.map_or("ne s'arrête pas".into(), |s| {
+            s.map_or_else(|e| e.to_string(), |s| s.to_string())
+        });
+        interne(format!("arrêté sans réponse ({fin}) {}", dit.trim()))
+    }
+
+    /// Attend sa sortie, une fois la copie écrite.
+    async fn sortir(&mut self) {
+        if let Some(p) = &mut self.processus {
+            let _ = tokio::time::timeout(SORTIE, p.wait()).await;
+        }
+    }
+}

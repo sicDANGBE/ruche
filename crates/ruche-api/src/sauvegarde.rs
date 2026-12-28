@@ -1,17 +1,23 @@
-//! Clé des copies d'une machine, donnée contre 2 parts de la clé maître.
+//! Sauvegardes : clé des copies, donnée contre 2 parts de la clé maître, et
+//! ordres d'administrateur (copier, reconnaître un disque, changer de clé).
 
 use std::fmt;
 
+use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
-use ruche_authz::Identity;
-use ruche_core::{Name, NameError};
-use serde_json::json;
+use ruche_authz::{Decision, Identity, Verb, authorize};
+use ruche_config::{Kind, ObjectKey};
+use ruche_core::{Name, NameError, NamespacePath};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::audit::unavailable;
-use crate::server::{ApiContext, Body, coded, commit, error, json_body, note, shares};
+use crate::server::{
+    ApiContext, Body, coded, commit, error, json_body, note, platform, read_json, shares,
+};
 
 const TARGET: &str = "plateforme";
 
@@ -155,6 +161,168 @@ async fn refused(ctx: &ApiContext, id: &Identity, e: CleCopieError) -> Response<
     };
     note(ctx, id, "sauvegarde-cle", TARGET, outcome).await;
     e.response()
+}
+
+/// Copies des services de cette machine.
+pub trait Sauvegardes: Send + Sync {
+    /// Services qui ont un disque où aller, dans l'ordre où les copier.
+    fn a_copier(&self, projet: Option<&NamespacePath>) -> Vec<ObjectKey>;
+    /// Copie un service, et rend un objet JSON par disque.
+    fn copier<'a>(&'a self, service: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>>;
+    /// Reconnaît un disque neuf ; faux s'il n'est pas déclaré.
+    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, String>>;
+    /// Change la clé des copies de cette machine ; rend le nom du dépôt neuf.
+    fn renouveler(&self) -> BoxFuture<'_, Result<String, String>>;
+}
+
+/// Serveur sans copies.
+#[derive(Debug)]
+pub struct SansSauvegardes;
+
+impl Sauvegardes for SansSauvegardes {
+    fn a_copier(&self, _: Option<&NamespacePath>) -> Vec<ObjectKey> {
+        vec![]
+    }
+    fn copier<'a>(&'a self, _: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
+        Box::pin(async { vec![] })
+    }
+    fn accepter<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async { Err("pas de copies sur ce serveur".into()) })
+    }
+}
+
+/// Seuls les administrateurs de la plateforme touchent aux copies.
+async fn admin(ctx: &ApiContext, id: &Identity, action: &str) -> Result<(), Response<Body>> {
+    match authorize(id, Verb::Write, Kind::Disque, &platform()) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(r) => {
+            note(ctx, id, action, TARGET, Outcome::Refus).await;
+            Err(error(StatusCode::FORBIDDEN, r, None))
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Demande {
+    namespace: Option<NamespacePath>,
+    service: Option<Name>,
+}
+
+/// `POST /v1/sauvegarde/lancer` : copie un service, ceux d'un projet, ou tous.
+pub(crate) async fn run(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
+    const ACTION: &str = "sauvegarde-lancer";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let v = match read_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let invalide = |e: String| error(StatusCode::BAD_REQUEST, e, None);
+    let d: Demande = match v {
+        Value::Null => Demande::default(),
+        v => match serde_json::from_value(v) {
+            Ok(d) => d,
+            Err(e) => return invalide(e.to_string()),
+        },
+    };
+    let services = match (d.namespace, d.service) {
+        (Some(namespace), Some(name)) => vec![ObjectKey {
+            kind: Kind::Service,
+            namespace,
+            name,
+        }],
+        (None, Some(_)) => return invalide("`service` demande `namespace`".into()),
+        (ns, None) => ctx.sauvegardes.a_copier(ns.as_ref()),
+    };
+    if services.is_empty() {
+        return coded(
+            StatusCode::CONFLICT,
+            "R1724",
+            "rien à copier : aucun service n'a de disque de sauvegarde",
+            Some("voyez `ruche explain disque`, et `ruche explain service` pour `[sauvegarde]`"),
+        );
+    }
+    let cible = match &services[..] {
+        [seul] => seul.to_string(),
+        _ => TARGET.to_owned(),
+    };
+    let details = json!({ "services": services.len() });
+    if let Err(e) = commit(ctx, id, ACTION, &cible, Outcome::Ok, Some(details)).await {
+        return unavailable(&e);
+    }
+    // Dans sa propre tâche : un client qui coupe n'arrête pas la copie.
+    let copies = ctx.sauvegardes.clone();
+    let fait = tokio::spawn(async move {
+        let mut faits = Vec::new();
+        for s in &services {
+            faits.extend(copies.copier(s).await);
+        }
+        faits
+    });
+    match fait.await {
+        Ok(faits) => json_body(StatusCode::OK, json!({ "copies": faits })),
+        Err(e) => echec(format!("copie interrompue : {e}")),
+    }
+}
+
+fn echec(e: String) -> Response<Body> {
+    coded(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "R1723",
+        e,
+        Some("rien n'a changé ; voyez `ruche logs`, puis relancez"),
+    )
+}
+
+/// `POST /v1/disques/<nom>/accepter`
+pub(crate) async fn accept(ctx: &ApiContext, id: &Identity, nom: &str) -> Response<Body> {
+    const ACTION: &str = "disque-accepter";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let nom: Name = match nom.parse() {
+        Ok(n) => n,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("{e}"), None),
+    };
+    let cible = format!("disque/{nom}");
+    if let Err(e) = commit(ctx, id, ACTION, &cible, Outcome::Ok, None).await {
+        return unavailable(&e);
+    }
+    match ctx.sauvegardes.accepter(&nom).await {
+        Ok(true) => json_body(StatusCode::OK, json!({ "disque": nom })),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            format!("aucun disque de sauvegarde « {nom} »"),
+            Some("les disques déclarés : `ruche get disque`"),
+        ),
+        Err(e) => echec(e),
+    }
+}
+
+/// `POST /v1/sauvegarde/cle/renouveler`
+pub(crate) async fn renew(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+    const ACTION: &str = "sauvegarde-cle-renouveler";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    if ctx.sealer.is_locked() {
+        note(ctx, id, ACTION, TARGET, Outcome::Refus).await;
+        return CleCopieError::Verrouille.response();
+    }
+    if let Err(e) = commit(ctx, id, ACTION, TARGET, Outcome::Ok, None).await {
+        return unavailable(&e);
+    }
+    let copies = ctx.sauvegardes.clone();
+    let fait = tokio::spawn(async move { copies.renouveler().await }).await;
+    match fait.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(depot) => json_body(StatusCode::OK, json!({ "depot": depot })),
+        Err(e) => CleCopieError::Echec(e).response(),
+    }
 }
 
 #[cfg(test)]

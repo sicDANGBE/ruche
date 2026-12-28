@@ -13,6 +13,8 @@ use rustix::process::{DumpableBehavior, Resource, getrlimit, set_dumpable_behavi
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cluster::Cluster;
+use crate::coffre::hote::Machine;
+use crate::coffre::service::{Coffre, Lanceur};
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, Trouve, init_keys};
 
@@ -304,6 +306,25 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         )));
     }
 
+    let coffre = Coffre::new(
+        state.clone(),
+        local.clone(),
+        keyring.clone(),
+        Box::new(Machine {
+            volumes: crate::driver::Paths::under(&o.data).volumes,
+            keyring: keyring.clone(),
+            local: local.clone(),
+            conteneurs: (subsystems.as_ref()).map(|n| (n.driver.clone(), n.operator.clone())),
+        }),
+        Lanceur::Processus {
+            programme: std::env::current_exe().map_err(|e| e.to_string())?,
+            cgroup: o.containers.then(|| o.cgroup.clone()),
+        },
+    );
+    if o.containers {
+        ruche_runtime::coffre::Enclos::balayer(&o.cgroup).await;
+    }
+
     let listener = bind_socket(
         &o.socket,
         nix::unistd::Group::from_name(API_GROUP)
@@ -321,6 +342,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             Some(n) => n.debugger.clone(),
             None => Arc::new(NoDebugger),
         },
+        sauvegardes: coffre.clone(),
         images: Arc::new(images),
         journal: o.data.clone(),
         operator: match &subsystems {
@@ -361,6 +383,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     if let Some(m) = machines {
         m.abort();
     }
+    // Avant la boucle : un service arrêté pour sa copie doit pouvoir repartir.
+    coffre.arreter().await;
     if let Some(s) = subsystems {
         s.stop().await;
     }
@@ -369,7 +393,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let _ = std::fs::remove_file(&o.socket);
     // Dans un cluster qui ne répond plus, la copie locale suffit.
     let _ = tokio::time::timeout(Duration::from_secs(1), trail.checkpoint()).await;
-    drop((keyring, trail, cluster));
+    drop((keyring, trail, cluster, coffre));
     // Laisse les tâches relâcher l'état, puis le ferme proprement. Une commande
     // encore ouverte peut le retenir : les visiteurs, eux, attendent déjà.
     let mut state = state;

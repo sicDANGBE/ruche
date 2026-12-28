@@ -153,12 +153,12 @@ async fn changer(ring: &Keyring, parts: &[String]) -> Vec<String> {
 /// changement de clé de plus.
 async fn tient(d: &Duo, machine: u64, mot: &ruche_api::MotDePasse, parts: &[String]) {
     for ring in [&d.un, &d.deux] {
-        assert_eq!(&cle::mot_de_passe(ring, machine).await.unwrap(), mot);
+        assert_eq!(&cle::tests::mot_de_passe(ring, machine).await.unwrap(), mot);
     }
     let parts = changer(&d.un, parts).await;
     d.rattrapee(&parts).await;
     for ring in [&d.un, &d.deux] {
-        assert_eq!(&cle::mot_de_passe(ring, machine).await.unwrap(), mot);
+        assert_eq!(&cle::tests::mot_de_passe(ring, machine).await.unwrap(), mot);
     }
 }
 
@@ -168,7 +168,7 @@ async fn key_made_across_a_rekey_is_made_again() {
     let d = Duo::new().await;
     d.reseau.retenir(Some("coffre/cle/2"));
     let deux = d.deux.clone();
-    let creation = tokio::spawn(async move { cle::mot_de_passe(&deux, 2).await });
+    let creation = tokio::spawn(async move { cle::tests::mot_de_passe(&deux, 2).await });
     attendre("ordre retenu", || d.reseau.en_attente.load(SeqCst)).await;
     let parts = changer(&d.un, &d.parts).await;
     d.reseau.retenir(None);
@@ -178,7 +178,7 @@ async fn key_made_across_a_rekey_is_made_again() {
         "clé sous l'ancienne clé maître"
     );
     d.rattrapee(&parts).await;
-    let mot = cle::mot_de_passe(&d.deux, 2).await.unwrap();
+    let mot = cle::tests::mot_de_passe(&d.deux, 2).await.unwrap();
     tient(&d, 2, &mot, &parts).await;
 }
 
@@ -210,7 +210,7 @@ async fn key_made_while_a_rekey_is_on_its_way_is_kept() {
     let (deux, p) = (d.deux.clone(), neuves.clone());
     let change = tokio::spawn(async move { deux.rekey_confirm(&p[..2]).await });
     attendre("écriture retenue", || d.reseau.en_attente.load(SeqCst)).await;
-    let mot = cle::mot_de_passe(&d.un, 1).await.unwrap();
+    let mot = cle::tests::mot_de_passe(&d.un, 1).await.unwrap();
     d.reseau.retenir(None);
     change.await.unwrap().unwrap();
     d.un.unlock(&neuves[..2]).unwrap();
@@ -222,12 +222,12 @@ async fn key_made_while_a_rekey_is_on_its_way_is_kept() {
 async fn a_late_machine_never_replaces_a_key() {
     let d = Duo::new().await;
     d.sourde(true);
-    let mot = cle::mot_de_passe(&d.un, 2).await.unwrap();
-    let r = cle::mot_de_passe(&d.deux, 2).await;
+    let mot = cle::tests::mot_de_passe(&d.un, 2).await.unwrap();
+    let r = cle::tests::mot_de_passe(&d.deux, 2).await;
     assert_eq!(r, Err(Locked), "absente ici ne veut pas dire jamais créée");
     d.sourde(false);
     // Sans attendre que la copie se rattrape.
-    assert_eq!(cle::mot_de_passe(&d.deux, 2).await.unwrap(), mot);
+    assert_eq!(cle::tests::mot_de_passe(&d.deux, 2).await.unwrap(), mot);
     tient(&d, 2, &mot, &d.parts).await;
 }
 
@@ -236,7 +236,7 @@ async fn a_late_machine_never_replaces_a_key() {
 async fn a_late_machine_does_not_forget_a_key_in_a_rekey() {
     let d = Duo::new().await;
     d.sourde(true);
-    let mot = cle::mot_de_passe(&d.un, 1).await.unwrap();
+    let mot = cle::tests::mot_de_passe(&d.un, 1).await.unwrap();
     let neuves = d.deux.rekey_begin(&d.parts[..2]).unwrap();
     let r = d.deux.rekey_confirm(&neuves[..2]).await;
     assert!(matches!(r, Err(RekeyError::Unchanged(_))), "{r:?}");
@@ -259,7 +259,7 @@ async fn no_password_given_is_ever_lost() {
             if f.load(SeqCst) {
                 break;
             }
-            match cle::mot_de_passe(&deux, machine).await {
+            match cle::tests::mot_de_passe(&deux, machine).await {
                 Ok(mot) => donnes.push((machine, mot)),
                 Err(Locked) => tokio::time::sleep(Duration::from_millis(5)).await,
             }
@@ -278,7 +278,7 @@ async fn no_password_given_is_ever_lost() {
     changer(&d.un, &parts).await;
     for (machine, mot) in donnes {
         assert_eq!(
-            cle::mot_de_passe(&d.un, machine).await.unwrap(),
+            cle::tests::mot_de_passe(&d.un, machine).await.unwrap(),
             mot,
             "{machine}"
         );

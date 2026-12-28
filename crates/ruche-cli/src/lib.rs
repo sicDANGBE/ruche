@@ -150,11 +150,17 @@ pub enum Commande {
     /// Une copie du disque faite avant le changement s'ouvre toujours avec les
     /// anciennes parts : voir docs/guide-demarrage.md.
     Rekey,
-    /// Donne accès aux copies de cette machine.
+    /// Copie les services sur leurs disques de sauvegarde.
     Sauvegarde {
         /// Action.
         #[command(subcommand)]
         action: SauvegardeAction,
+    },
+    /// Disques de sauvegarde.
+    Disque {
+        /// Action.
+        #[command(subcommand)]
+        action: DisqueAction,
     },
     /// Envoie des fichiers d'objets (un fichier ou un dossier de *.toml).
     #[command(after_help = "Exemples :
@@ -640,9 +646,44 @@ pub enum ImageAction {
     },
 }
 
+/// Actions sur les disques de sauvegarde.
+#[derive(Debug, Subcommand)]
+pub enum DisqueAction {
+    /// Confirme le dossier d'un disque, avant sa première copie ou après son
+    /// remplacement.
+    ///
+    /// Ruche refuse d'écrire dans un dossier où il ne retrouve pas ses copies,
+    /// ou qui est sur le disque du système : le disque n'y est sans doute pas
+    /// monté. Vérifiez-le (`findmnt <dossier>`), puis confirmez.
+    #[command(after_help = "Exemple :
+  sudo ruche disque accepter coffre")]
+    Accepter {
+        /// Disque.
+        #[arg(value_name = "NOM")]
+        nom: ruche_core::Name,
+    },
+}
+
 /// Actions sur les sauvegardes.
 #[derive(Debug, Subcommand)]
 pub enum SauvegardeAction {
+    /// Copie maintenant un service, un projet, ou tout.
+    ///
+    /// Rend la main à la fin. Couper la commande n'arrête pas la copie. Une
+    /// copie où il manque quelque chose est écrite, mais la commande échoue et
+    /// dit quoi.
+    #[command(after_help = "Exemples :
+  sudo ruche sauvegarde lancer                          tous les services
+  sudo ruche sauvegarde lancer -n maison/site           ceux d'un projet
+  sudo ruche sauvegarde lancer base -n maison/site      un seul")]
+    Lancer {
+        /// Service.
+        #[arg(requires = "namespace", add = Noms::new(complete::services))]
+        service: Option<String>,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+    },
     /// Affiche le mot de passe des copies, contre 2 parts de la clé maître.
     ///
     /// Le programme `restic` ouvre alors les copies sans Ruche. Ce mot de passe
@@ -652,6 +693,7 @@ pub enum SauvegardeAction {
   sudo ruche sauvegarde cle                          les copies de cette machine
   sudo ruche sauvegarde cle --machine pc             celles d'une autre machine du cluster
   sudo ruche sauvegarde cle --depuis /mnt/usb/ruche  tout a brûlé sauf ce disque
+  sudo ruche sauvegarde cle --renouveler             des parts ont été volées
 
 Vers un fichier ou un tube, la sortie standard ne reçoit que le mot de passe. Voir docs/guide-sauvegarde.md.")]
     Cle {
@@ -662,6 +704,10 @@ Vers un fichier ou un tube, la sortie standard ne reçoit que le mot de passe. V
         /// Autre machine du cluster : son nom, ou son numéro si elle en est sortie.
         #[arg(long, value_name = "NOM", conflicts_with = "depuis")]
         machine: Option<ruche_core::Name>,
+        /// Crée une clé neuve : la prochaine copie repart dans un dépôt neuf,
+        /// l'ancien reste lisible avec les parts de sa dernière copie.
+        #[arg(long, conflicts_with_all = ["depuis", "machine"])]
+        renouveler: bool,
     },
 }
 
@@ -793,6 +839,17 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
                 depuis: Some(_), ..
             },
         } => return None,
+        Commande::Sauvegarde {
+            action: SauvegardeAction::Lancer { service, namespace },
+        } => sauvegarde::lancer(&api, service.as_deref(), namespace.as_deref()).await,
+        Commande::Disque {
+            action: DisqueAction::Accepter { nom },
+        } => sauvegarde::accepter(&api, nom).await,
+        Commande::Sauvegarde {
+            action: SauvegardeAction::Cle {
+                renouveler: true, ..
+            },
+        } => sauvegarde::renouveler(&api).await,
         Commande::Sauvegarde {
             action: SauvegardeAction::Cle { machine, .. },
         } => sauvegarde::cle(&api, machine.as_ref()).await,

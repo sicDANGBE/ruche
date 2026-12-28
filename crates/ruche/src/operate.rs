@@ -9,7 +9,7 @@ use ruche_core::{Name, NamespacePath};
 use ruche_debug::trame::Trame;
 use ruche_reconcile::{InstanceState, ServiceStatus};
 use ruche_runtime::{Input, Program};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::driver::RuntimeDriver;
 use crate::edge::Certificats;
@@ -24,6 +24,34 @@ pub struct NodeOperator {
     volumes: Mutex<BTreeMap<String, Vec<String>>>,
     loads: Loads,
     certificats: Certificats,
+    pauses: Mutex<Pauses>,
+    /// Services tenus arrêtés à la fin du dernier tour de la boucle.
+    tenus: watch::Sender<Arrets>,
+}
+
+/// Services tenus arrêtés le temps de leur copie. En mémoire seulement : si
+/// Ruche plante, ils repartent avec lui.
+type Pauses = BTreeMap<(NamespacePath, Name), usize>;
+/// Services, par projet et nom.
+pub type Arrets = BTreeSet<(NamespacePath, Name)>;
+
+/// Tient un service arrêté ; la rendre le relance.
+#[derive(Debug)]
+pub struct Pause {
+    operator: Arc<NodeOperator>,
+    service: (NamespacePath, Name),
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        let mut p = self.operator.pauses_mut();
+        if let Some(n) = p.get_mut(&self.service) {
+            *n -= 1;
+            if *n == 0 {
+                p.remove(&self.service);
+            }
+        }
+    }
 }
 
 /// Instances qui reçoivent des données.
@@ -57,7 +85,38 @@ impl NodeOperator {
             volumes: Mutex::default(),
             loads: Loads::default(),
             certificats,
+            pauses: Mutex::default(),
+            tenus: watch::Sender::default(),
         }
+    }
+
+    fn pauses_mut(&self) -> std::sync::MutexGuard<'_, Pauses> {
+        self.pauses.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Demande l'arrêt d'un service, et attend que la boucle s'en charge : après,
+    /// elle ne lui crée plus d'instance.
+    pub async fn pause(self: Arc<Self>, ns: &NamespacePath, service: &Name) -> Pause {
+        let service = (ns.clone(), service.clone());
+        *self.pauses_mut().entry(service.clone()).or_default() += 1;
+        let mut tenus = self.tenus.subscribe();
+        let pause = Pause {
+            operator: self,
+            service,
+        };
+        // L'émetteur vit autant que `pause`.
+        let _ = tenus.wait_for(|t| t.contains(&pause.service)).await;
+        pause
+    }
+
+    /// Services à tenir arrêtés à ce tour.
+    pub fn pauses(&self) -> Arrets {
+        self.pauses_mut().keys().cloned().collect()
+    }
+
+    /// Un tour vient de finir en tenant ceux-ci arrêtés.
+    pub fn tenir(&self, tenus: Arrets) {
+        self.tenus.send_replace(tenus);
     }
 
     /// Publie l'état des services.

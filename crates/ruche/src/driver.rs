@@ -37,7 +37,7 @@ pub(crate) const LAST_WORDS: u64 = 64 << 10;
 /// Volumes des copies, sous celui des volumes : `_` n'ouvre aucun namespace.
 const COPIES: &str = "_copies";
 /// Étiquette de dérivation de la clé des volumes d'un namespace.
-const VOLUME_LABEL: &str = "volumes";
+pub(crate) const VOLUME_LABEL: &str = "volumes";
 
 /// Dossiers du nœud.
 #[derive(Debug, Clone)]
@@ -423,6 +423,17 @@ impl RuntimeDriver {
         cmd: &[String],
     ) -> Result<(ruche_runtime::Input, ruche_runtime::Program), String> {
         self.0.rt.exec(id, cmd, true).map_err(runtime_err)
+    }
+
+    /// Lance un export dans une instance : sa sortie normale va dans `sortie`.
+    pub fn exporter(
+        &self,
+        id: &str,
+        cmd: &[String],
+        sortie: std::os::fd::OwnedFd,
+    ) -> Result<ruche_runtime::Export, String> {
+        let e = self.0.rt.exec_flux(id, cmd, sortie);
+        e.map_err(runtime_err)
     }
 
     /// Plage d'uid d'une instance.

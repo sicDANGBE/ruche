@@ -67,6 +67,12 @@ pub const DENIED: &[&str] = &[
 /// Ce qu'une session de traçage a de plus, et rien d'autre.
 const TRACING: &[&str] = &["ptrace", "process_vm_readv", "process_vm_writev"];
 
+/// Refusé en plus au processus de sauvegarde : il ne lance rien et ne parle à
+/// personne. `open_by_handle_at`, qui ouvrirait n'importe quel fichier du disque
+/// avec `CAP_DAC_READ_SEARCH`, est déjà dans [`DENIED`]. `ioctl` retirerait les
+/// clés des volumes chiffrés ; seuls les deux de la bibliothèque standard restent.
+const COFFRE: &[&str] = &["execve", "execveat", "socket", "chroot", "pidfd_getfd"];
+
 /// À qui s'applique le filtre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -74,6 +80,8 @@ pub enum Profile {
     Normal,
     /// Session de traçage : elle attache et lit la mémoire.
     Trace,
+    /// Processus de sauvegarde (`ruche __coffre`).
+    Coffre,
 }
 
 /// `libc` n'expose pas ce numéro pour aarch64-musl ; le noyau le fixe à 294
@@ -130,6 +138,11 @@ fn number(name: &str) -> Option<i64> {
         "io_uring_setup" => libc::SYS_io_uring_setup,
         "io_uring_enter" => libc::SYS_io_uring_enter,
         "io_uring_register" => libc::SYS_io_uring_register,
+        "execve" => libc::SYS_execve,
+        "execveat" => libc::SYS_execveat,
+        "socket" => libc::SYS_socket,
+        "chroot" => libc::SYS_chroot,
+        "pidfd_getfd" => libc::SYS_pidfd_getfd,
         _ => return None,
     };
     Some(n)
@@ -144,12 +157,27 @@ fn arch() -> Result<TargetArch, String> {
 pub fn build_filter(profile: Profile) -> Result<Vec<BpfProgram>, String> {
     let eperm = SeccompAction::Errno(libc::EPERM as u32);
     let mut deny: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-    for name in DENIED {
+    let en_plus = match profile {
+        Profile::Coffre => COFFRE,
+        Profile::Normal | Profile::Trace => &[],
+    };
+    for name in DENIED.iter().chain(en_plus) {
         if profile == Profile::Trace && TRACING.contains(name) {
             continue;
         }
         let n = number(name).ok_or_else(|| format!("appel système inconnu : {name}"))?;
         deny.insert(n, vec![]);
+    }
+    if profile == Profile::Coffre {
+        let sauf = |permis: u64| {
+            SeccompCondition::new(1, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, permis)
+                .map_err(|e| e.to_string())
+        };
+        // Leur type dépend de la libc.
+        #[allow(clippy::unnecessary_cast)]
+        let regle = vec![sauf(libc::FIONBIO as u64)?, sauf(libc::FIOCLEX as u64)?];
+        let regle = SeccompRule::new(regle).map_err(|e| e.to_string())?;
+        deny.insert(libc::SYS_ioctl, vec![regle]);
     }
     // `personality` : seule la valeur par défaut (et la lecture 0xffffffff) passe.
     let persona = |v: u64| {

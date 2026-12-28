@@ -181,6 +181,43 @@ pub struct Env {
     pub sessions: Arc<Sessions>,
     pub operator: Arc<FakeOperator>,
     pub images: Arc<FakeImages>,
+    pub copies: Arc<FakeCopies>,
+}
+
+/// Ce qui a été demandé aux copies, dans l'ordre.
+#[derive(Default)]
+pub struct FakeCopies(pub std::sync::Mutex<Vec<String>>);
+
+impl FakeCopies {
+    fn noter(&self, quoi: String) {
+        self.0.lock().unwrap().push(quoi);
+    }
+}
+
+impl ruche_api::Sauvegardes for FakeCopies {
+    fn a_copier(&self, projet: Option<&NamespacePath>) -> Vec<ObjectKey> {
+        let cle = |ns: &NamespacePath, nom: &str| ObjectKey {
+            kind: ruche_config::Kind::Service,
+            namespace: ns.clone(),
+            name: nom.parse().unwrap(),
+        };
+        projet.map_or(vec![], |p| vec![cle(p, "base"), cle(p, "site")])
+    }
+
+    fn copier<'a>(&'a self, s: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
+        self.noter(format!("copier {s}"));
+        Box::pin(async move { vec![serde_json::json!({ "service": s.name })] })
+    }
+
+    fn accepter<'a>(&'a self, d: &'a Name) -> BoxFuture<'a, Result<bool, String>> {
+        self.noter(format!("accepter {d}"));
+        Box::pin(async move { Ok(d.as_str() == "coffre") })
+    }
+
+    fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
+        self.noter("renouveler".into());
+        Box::pin(async { Ok("machine-1-2".into()) })
+    }
 }
 
 /// Instances en marche, choisies par le test, sessions demandées et signaux envoyés.
@@ -438,6 +475,7 @@ impl Env {
             debugger: self.debugger.clone(),
             operator: self.operator.clone(),
             noeuds: Arc::new(ruche_api::SansNoeuds),
+            sauvegardes: self.copies.clone(),
             images: self.images.clone(),
             journal: self.dir.path().to_owned(),
             sessions: self.sessions.clone(),
@@ -495,6 +533,7 @@ pub async fn start_with(
         sessions: Arc::default(),
         operator: Arc::default(),
         images: Arc::default(),
+        copies: Arc::default(),
     };
     env.socket = env.listen("api", env.trail.clone(), identity, locked);
     env
@@ -595,10 +634,10 @@ pub const ALICE: &str = "api = \"ruche/v1\"\nkind = \"personne\"\nname = \"alice
 pub struct Broken(pub Arc<dyn Trail>);
 
 impl Trail for Broken {
-    fn record(&self, _: AuditEntry) -> futures::future::BoxFuture<'_, Result<u64, TrailError>> {
+    fn record(&self, _: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>> {
         Box::pin(async { Err(TrailError::Write("disque plein".into())) })
     }
-    fn commit(&self, e: AuditEntry) -> futures::future::BoxFuture<'_, Result<u64, TrailError>> {
+    fn commit(&self, e: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>> {
         self.record(e)
     }
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError> {

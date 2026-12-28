@@ -52,6 +52,8 @@ const BRIDGE_PREFIX: &str = "rb-";
 pub struct Node {
     /// Débogage des instances.
     pub debugger: Arc<NodeDebugger>,
+    /// Conteneurs.
+    pub driver: RuntimeDriver,
     /// État, journaux et relances des services.
     pub operator: Arc<NodeOperator>,
     entree: Option<Entree>,
@@ -439,6 +441,7 @@ pub async fn start(
     .await?;
     let operator = Arc::new(NodeOperator::new(driver.clone(), edge.certificats.clone()));
     let shared = operator.clone();
+    let conteneurs = driver.clone();
     let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
     let images = tokio::spawn(clean_images(driver.clone()));
     let firewall = tokio::spawn(hold_firewall(
@@ -462,7 +465,10 @@ pub async fn start(
             for (ns, name) in shared.take_restarts() {
                 rec.restart(&ns, &name);
             }
-            rec.set_stopped(&stopped(&state, &specs));
+            let pauses = shared.pauses();
+            let mut arrets = stopped(&state, &specs);
+            arrets.extend(pauses.iter().cloned());
+            rec.set_stopped(&arrets);
             if tour == 0 {
                 // Les visiteurs attendent : d'abord ce qui marche déjà.
                 rec.retrouver(&specs, start.elapsed()).await;
@@ -471,8 +477,15 @@ pub async fn start(
                 for e in rec.take_events() {
                     ruche_journal::warn!("{e}");
                 }
-                let status = rec.status();
+                let mut status = rec.status();
+                for (ns, name) in &pauses {
+                    if let Some(s) = status.get_mut(&format!("{ns}/{name}")) {
+                        let texte = || "arrêté le temps de sa copie".into();
+                        s.message.get_or_insert_with(texte);
+                    }
+                }
                 shared.publish(status.clone());
+                shared.tenir(pauses);
                 // Un service supprimé puis recréé ne montre pas les anciens journaux.
                 let now: Vec<String> = status.keys().cloned().collect();
                 if names.as_ref() != Some(&now) {
@@ -532,6 +545,7 @@ pub async fn start(
     let logs = tokio::spawn(trim_logs(debugger.clone()));
     Ok(Node {
         debugger,
+        driver: conteneurs,
         operator,
         entree,
         tasks: vec![task, logs, volumes, firewall, images],

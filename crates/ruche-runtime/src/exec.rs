@@ -13,6 +13,10 @@
 //! abandonne avant la sortie du programme, celui-ci est tué. Il ne voit une fin
 //! de fichier que si tout est arrivé : une sauvegarde coupée ne passe jamais
 //! pour complète.
+//!
+//! Pour un export ([`Runtime::exec_flux`], `ruche __flux`), la sortie normale va
+//! droit dans un tube donné par l'appelant, et la sortie d'erreur reste à part :
+//! un avertissement n'entre pas dans la copie.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -42,6 +46,8 @@ const FRAME: usize = 64 * 1024;
 /// Code de l'assistant quand le programme n'a pas pu être lancé ou suivi ; la
 /// raison est sur sa sortie d'erreur, qui ne sert qu'à cela.
 const FAILED: u8 = 125;
+/// Fin de la sortie d'erreur d'un export, gardée pour dire pourquoi il échoue.
+const ERREURS: usize = 8 * 1024;
 /// Temps laissé pour lire ce qu'un programme sorti a écrit.
 const LAST_WORDS: Duration = Duration::from_secs(1);
 
@@ -116,7 +122,104 @@ impl Program {
     }
 }
 
+/// Export en cours dans une instance. Le détruire le tue.
+#[derive(Debug)]
+pub struct Export {
+    id: String,
+    child: tokio::process::Child,
+    /// Gardée jusqu'au bout : la détruire tue le programme.
+    entree: Input,
+}
+
+impl Export {
+    /// Attend sa fin. Rend son code (128 + n s'il est tué par le signal n) et
+    /// la fin de sa sortie d'erreur. Le code 125 est aussi celui de l'assistant
+    /// quand il n'a pas pu le lancer ou le suivre.
+    ///
+    /// À attendre tout de suite : son entrée n'est fermée, et sa sortie d'erreur
+    /// lue, qu'ici.
+    pub async fn fin(mut self) -> Result<(i32, String), RuntimeError> {
+        // Rien à lire pour lui. L'assistant a pu partir déjà : son code le dira.
+        let _ = self.entree.close().await;
+        let mut dit = Vec::new();
+        if let Some(mut e) = self.child.stderr.take() {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = tokio::select! {
+                    biased;
+                    n = e.read(&mut buf) => n,
+                    _ = self.child.wait() => {
+                        // Un enfant qui a changé de session la garde ouverte.
+                        tokio::time::timeout(LAST_WORDS, e.read(&mut buf)).await.unwrap_or(Ok(0))
+                    }
+                };
+                match n {
+                    Ok(n @ 1..) => garder_la_fin(&mut dit, &buf[..n]),
+                    _ => break,
+                }
+            }
+        }
+        let status = self.child.wait().await;
+        let code = status.ok().and_then(|s| s.code());
+        let code = code.ok_or_else(|| RuntimeError::Exec {
+            id: self.id,
+            message: "assistant interrompu".into(),
+        })?;
+        Ok((code, String::from_utf8_lossy(&dit).trim().to_owned()))
+    }
+}
+
+/// Ajoute à `dit`, et n'en garde que les derniers octets.
+fn garder_la_fin(dit: &mut Vec<u8>, neuf: &[u8]) {
+    dit.extend_from_slice(neuf);
+    let trop = dit.len().saturating_sub(ERREURS);
+    dit.drain(..trop);
+}
+
 impl Runtime {
+    /// Lance un export dans l'instance `id` : sa sortie normale va dans
+    /// `sortie`, un tube, et rien d'autre n'y va. Son entrée est vide. Abandonner
+    /// l'[`Export`] tue la commande et ses enfants : l'assistant y veille.
+    pub fn exec_flux(
+        &self,
+        id: &str,
+        args: &[String],
+        sortie: OwnedFd,
+    ) -> Result<Export, RuntimeError> {
+        let mut child = self
+            .assistant("__flux", id, args)?
+            .stdout(Stdio::from(sortie))
+            .spawn()
+            .map_err(|e| RuntimeError::io(&self.helper, e))?;
+        Ok(Export {
+            id: id.to_owned(),
+            entree: Input(child.stdin.take().expect("entrée pipée")),
+            child,
+        })
+    }
+
+    /// Commande de l'assistant qui rejoint l'instance `id` pour y lancer `args`.
+    fn assistant(
+        &self,
+        action: &str,
+        id: &str,
+        args: &[String],
+    ) -> Result<tokio::process::Command, RuntimeError> {
+        let join = self
+            .join(id)
+            .ok_or_else(|| RuntimeError::NotFound(id.to_owned()))?;
+        let mut c = tokio::process::Command::new(&self.helper);
+        c.arg(action)
+            .arg(self.instance_dir(id))
+            .arg(&join.cgroup)
+            .arg(join.pid.to_string())
+            .args(args)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped());
+        Ok(c)
+    }
+
     /// Lance `args` dans l'instance `id`. Sans `output`, ce qu'il écrit est jeté.
     pub fn exec(
         &self,
@@ -124,23 +227,13 @@ impl Runtime {
         args: &[String],
         output: bool,
     ) -> Result<(Input, Program), RuntimeError> {
-        let join = self
-            .join(id)
-            .ok_or_else(|| RuntimeError::NotFound(id.to_owned()))?;
-        let mut child = tokio::process::Command::new(&self.helper)
-            .arg("__exec")
-            .arg(self.instance_dir(id))
-            .arg(&join.cgroup)
-            .arg(join.pid.to_string())
-            .args(args)
-            .env_clear()
-            .stdin(Stdio::piped())
+        let mut child = self
+            .assistant("__exec", id, args)?
             .stdout(if output {
                 Stdio::piped()
             } else {
                 Stdio::null()
             })
-            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| RuntimeError::io(&self.helper, e))?;
         let input = Input(child.stdin.take().expect("entrée pipée"));
@@ -158,9 +251,10 @@ impl Runtime {
 }
 
 /// Point d'entrée de `ruche __exec <instance> <cgroup> <pid> <programme> [arg…]`.
-pub fn exec_main(args: &[String]) -> ExitCode {
+/// `flux` (`ruche __flux …`) : la sortie d'erreur du programme reste à part.
+pub fn exec_main(args: &[String], flux: bool) -> ExitCode {
     let [instance, cgroup, pid, program @ ..] = args else {
-        eprintln!("usage : ruche __exec <instance> <cgroup> <pid> <programme> [arg…]");
+        eprintln!("usage : ruche __exec|__flux <instance> <cgroup> <pid> <programme> [arg…]");
         return ExitCode::from(FAILED);
     };
     let r = pid.parse().map_err(|_| "pid illisible".to_string());
@@ -170,7 +264,7 @@ pub fn exec_main(args: &[String]) -> ExitCode {
             cgroup: cgroup.into(),
             watch: false,
         };
-        run(Path::new(instance), &join, program)
+        run(Path::new(instance), &join, program, flux)
     });
     match r {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
@@ -181,7 +275,7 @@ pub fn exec_main(args: &[String]) -> ExitCode {
     }
 }
 
-fn run(instance: &Path, join: &Join, program: &[String]) -> Res<i32> {
+fn run(instance: &Path, join: &Join, program: &[String], flux: bool) -> Res<i32> {
     if program.is_empty() {
         return Err("aucun programme".into());
     }
@@ -235,7 +329,7 @@ fn run(instance: &Path, join: &Join, program: &[String]) -> Res<i32> {
     match fork()? {
         Forked::Child => {
             drop((data_w, report_r, target));
-            let e = enter(&spec, program, procs, data_r, &held, &filters);
+            let e = enter(&spec, program, flux, procs, data_r, &held, &filters);
             die(&report_w, &e)
         }
         Forked::Parent(child) => {
@@ -254,6 +348,7 @@ fn run(instance: &Path, join: &Join, program: &[String]) -> Res<i32> {
 fn enter(
     spec: &ContainerSpec,
     program: &[String],
+    flux: bool,
     mut procs: File,
     input: OwnedFd,
     held: &SigSet,
@@ -264,10 +359,13 @@ fn enter(
         ctx(procs.write_all(b"0"), || "cgroup de l'instance".into())?;
         ctx(rustix::process::setsid(), || "session".into())?;
         ctx(rustix::stdio::dup2_stdin(&input), || "entrée".into())?;
-        // La sortie d'erreur de l'assistant est réservée à ses propres messages.
-        ctx(rustix::stdio::dup2_stderr(std::io::stdout()), || {
-            "sortie".into()
-        })?;
+        // Sinon, la sortie d'erreur de l'assistant est réservée à ses propres
+        // messages.
+        if !flux {
+            ctx(rustix::stdio::dup2_stderr(std::io::stdout()), || {
+                "sortie".into()
+            })?;
+        }
         become_root()?;
         restrict(spec)?;
         ctx(
@@ -432,6 +530,17 @@ fn feed(child: Pid, pipe: OwnedFd) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_end_of_the_errors_is_kept() {
+        let mut dit = Vec::new();
+        garder_la_fin(&mut dit, b"debut");
+        assert_eq!(dit, b"debut");
+        garder_la_fin(&mut dit, &[b'x'; ERREURS - 3]);
+        garder_la_fin(&mut dit, b"fin");
+        assert_eq!(dit.len(), ERREURS);
+        assert!(dit.starts_with(b"xx") && dit.ends_with(b"xfin"));
+    }
 
     #[test]
     fn frames_are_rebuilt_whatever_the_cuts() {

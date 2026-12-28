@@ -1,7 +1,63 @@
 # Sauvegarder
 
-**Ruche ne fait encore aucune copie.** Ce guide commence par la clé qui les protégera ; il
-grandira avec la commande de sauvegarde.
+**Ruche copie quand vous le lui demandez.** Il ne le fait pas encore de lui-même chaque nuit, et
+ne sait pas encore restaurer : pour relire une copie, voir
+[plus bas](#lire-les-copies-sans-ruche).
+
+## Faire une copie
+
+1. Branchez et montez le disque, puis déclarez-le avec un objet
+   [`disque`](reference-objets.md#disque). Avec `defaut = true`, il reçoit tous les services qui
+   ont des données à garder ; sinon, nommez-le dans `[sauvegarde]` de chaque service.
+2. Lancez la copie, en administrateur de la plateforme :
+
+```sh
+sudo ruche sauvegarde lancer                        # tout, bases de données d'abord
+sudo ruche sauvegarde lancer base -n maison/site    # un seul service
+```
+
+- `✓` : tout y est. `⚠` : la copie est écrite, mais **ne comptez pas dessus** ; la suite dit ce
+  qui manque. `✗` : rien n'a été écrit, les copies d'avant sont intactes. Dans les deux derniers
+  cas, la commande échoue.
+- Un disque absent n'empêche pas de copier sur les autres.
+- Couper la commande n'arrête pas la copie. Arrêter Ruche, si : relancez-la ensuite.
+- Une copie après l'autre sur un même disque. La première est longue, les suivantes n'ajoutent
+  que ce qui a changé.
+- Pendant une copie, les services passent d'abord. Elle prend 384 Mio de mémoire au plus.
+
+### Bases de données
+
+Les fichiers d'une base qui écrit ne se relisent pas toujours. Donnez-lui une commande
+d'export, lancée dans son conteneur : ce qu'elle écrit sur sa sortie est la copie.
+
+```toml
+[sauvegarde]
+vers = ["coffre"]
+export = ["pg_dumpall", "--clean", "--if-exists", "-U", "postgres"]
+```
+
+Il faut une instance prête. Si la commande échoue, ou si le conteneur s'arrête en route, rien
+n'est gardé. Sans export, `arret = true` arrête le service le temps de copier ses fichiers, puis
+le relance, même si la copie échoue ou si Ruche plante. Ruche signale une base PostgreSQL, MySQL
+ou MariaDB copiée sans l'un ni l'autre.
+
+### Le bon disque
+
+Un disque débranché laisse un dossier vide : y copier remplirait le disque du serveur en
+faisant croire que tout va bien. Ruche refuse donc :
+
+- un dossier où il ne retrouve pas ses copies (`R1703`) ;
+- pour la première copie, un dossier du même disque que le système ou les données (`R1721`).
+
+Vérifiez avec `findmnt <dossier>`. Si le disque est neuf, ou si ce dossier est vraiment celui que
+vous voulez :
+
+```sh
+sudo ruche disque accepter coffre
+```
+
+Sur le disque, chaque machine a son dossier, `machine-<numéro>-<numéro de clé>` : c'est lui, le
+« dossier du dépôt » dans la suite.
 
 ## La clé des copies
 
@@ -42,7 +98,7 @@ Tout a brûlé sauf le disque ? Sur n'importe quelle machine Linux, avec le prog
 sans l'installer, et le dossier du dépôt :
 
 ```sh
-sudo ./ruche sauvegarde cle --depuis /mnt/usb/ruche
+sudo ./ruche sauvegarde cle --depuis /mnt/usb/machine-1-1
 ```
 
 Ensuite, dans un terminal root (`sudo -s`) :
@@ -56,20 +112,20 @@ terminal. Puis :
 
 ```sh
 export RESTIC_PASSWORD
-restic -r /mnt/usb/ruche snapshots
+restic -r /mnt/usb/machine-1-1 snapshots
 unset RESTIC_PASSWORD
 ```
 
 Disque monté en lecture seule : ajoutez `--no-lock` à la commande `restic`.
 
-Ce mot de passe ouvre à lui seul toutes les copies de la machine, et il ne change pas. Ne le
+Ce mot de passe ouvre à lui seul toutes les copies du dépôt, et il ne change pas. Ne le
 gardez pas : 2 parts le redonnent. La commande est réservée aux administrateurs de la
 plateforme, et chaque demande est inscrite dans l'audit, sans le mot de passe.
 
 ## Après un `ruche rekey`
 
 Les nouvelles parts ouvrent aussi les anciennes copies : la clé des copies reste la même,
-seule sa protection change. `ruche.cle` doit être réécrit sur chaque disque. **Tant qu'un
+seule sa protection change. La copie suivante réécrit `ruche.cle` sur chaque disque. **Tant qu'un
 disque débranché n'a pas été réécrit, il s'ouvre avec les parts d'avant** : gardez-les jusqu'à la
 prochaine copie sur chacun. À la fin, `ruche rekey` donne le nom des disques déclarés.
 
@@ -79,11 +135,16 @@ prochaine copie sur chacun. À la fin, `ruche rekey` donne le nom des disques d�
 avec 2 anciennes parts, il en tire le mot de passe, qui n'a pas changé. S'il a pu lire un
 disque de sauvegarde :
 
-- il faut **un dépôt neuf, avec une clé neuve**, et effacer l'ancien une fois le neuf vérifié ;
-- un dossier vide ne suffit pas : Ruche garde la même clé de copie pour la machine, et ne sait
-  pas encore la renouveler. En attendant, mettez les disques de sauvegarde hors de sa portée ;
-- ce qu'il a déjà recopié reste lisible pour lui : changez aussi les secrets et les mots de
-  passe que ces copies contiennent.
+1. `sudo ruche rekey` : les parts volées n'ouvrent plus Ruche ;
+2. `sudo ruche sauvegarde cle --renouveler`, sur chaque machine qui a des copies, **dans cet
+   ordre** : la prochaine copie va dans un dépôt neuf, avec une clé neuve. Elle reprend tout :
+   il faut autant de place que la première fois ;
+3. vérifiez la nouvelle copie, puis effacez l'ancien dossier. D'ici là, il se lit avec
+   `ruche sauvegarde cle --depuis <ancien dossier>` et **les parts d'avant le `rekey`** : gardez-les
+   tant que vous le gardez.
+
+Ce que le voleur a déjà recopié reste lisible pour lui : changez aussi les secrets et les mots
+de passe que ces copies contiennent.
 
 ## Entrer dans un cluster, en sortir
 
@@ -107,3 +168,12 @@ disque de sauvegarde :
 | `R1717` | la machine est témoin | `ruche sauvegarde cle --machine <nom>`, sur une machine de confiance |
 | `R1718` | la clé n'a pas pu être lue ou créée | relancer, puis essayer `--depuis` |
 | `R1719` | nom inconnu, ou machine sans clé de copie | voir `ruche node` ; machine sortie du cluster : son numéro |
+| `R1400` | Ruche est verrouillé | `ruche unlock`, puis relancer |
+| `R1703` | ce n'est pas le bon disque, ou il n'est pas monté | le monter ; s'il a été remplacé : [`ruche disque accepter`](#le-bon-disque) |
+| `R1713` | ces copies ont été restaurées sur une autre machine | ne plus copier depuis celle-ci |
+| `R1720` | disque introuvable, ou qui ne répond pas | le brancher et le monter, puis relancer |
+| `R1721` | le dossier est sur le disque du système ou des données | y monter le disque, ou [accepter ce dossier](#le-bon-disque) |
+| `R1722` | l'export a échoué, ou aucune instance n'est prête | essayer la commande dans le service ; `ruche logs <service>` |
+| `R1723` | la copie n'a pas pu s'écrire | la suite du message dit pourquoi ; les copies d'avant sont intactes |
+| `R1724` | rien à copier | déclarer un disque, ou `[sauvegarde]` dans le service |
+| `R1725` | copie interrompue | la relancer |

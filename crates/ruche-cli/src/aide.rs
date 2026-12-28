@@ -12,7 +12,7 @@ use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches};
 use crate::{Cli, fail};
 
 /// Commandes par thème, dans l'ordre de l'aide.
-const GROUPS: [(&str, &[&str]); 6] = [
+const GROUPS: [(&str, &[&str]); 7] = [
     (
         "Déployer",
         &[
@@ -35,10 +35,8 @@ const GROUPS: [(&str, &[&str]); 6] = [
             "uninstall",
         ],
     ),
-    (
-        "Sécurité",
-        &["image", "harden", "audit", "mfa", "rekey", "sauvegarde"],
-    ),
+    ("Sécurité", &["image", "harden", "audit", "mfa", "rekey"]),
+    ("Sauvegarder", &["sauvegarde", "disque"]),
     ("Plusieurs machines", &["node", "join"]),
     ("Aide", &["explain", "help", "completion"]),
 ];

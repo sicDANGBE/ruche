@@ -1,4 +1,4 @@
-//! `POST /v1/sauvegarde/cle` : droits, audit et refus.
+//! Sauvegardes : droits, audit et refus.
 
 mod common;
 
@@ -67,4 +67,68 @@ async fn password_needs_an_admin_two_shares_and_a_written_trace() {
     assert!(s == 404 && b.contains("R1719") && b.contains("nas"), "{b}");
     assert_eq!(autre("qui=pc").await.0, 400);
     assert_eq!(*DONNES.lock().unwrap(), [3, 4]);
+}
+
+/// Un administrateur seulement, et jamais sans trace écrite avant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_need_an_admin_and_a_written_trace() {
+    const LANCER: &str = "/v1/sauvegarde/lancer";
+    const ACCEPTER: &str = "/v1/disques/coffre/accepter";
+    const RENOUVELER: &str = "/v1/sauvegarde/cle/renouveler";
+    let env = start(admin(), false).await;
+    let fait = || std::mem::take(&mut *env.copies.0.lock().unwrap());
+    let membre = env.as_identity(member("maison")).await;
+    let casse = env.listen("casse", Arc::new(Broken(env.trail.clone())), admin(), false);
+    for (socket, statut) in [(&membre, 403), (&casse, 503)] {
+        for (chemin, corps) in [
+            (LANCER, r#"{"namespace":"maison"}"#),
+            (ACCEPTER, ""),
+            (RENOUVELER, ""),
+        ] {
+            let (s, b) = demander_a(socket, chemin, corps).await;
+            assert_eq!(s, statut, "{chemin} : {b}");
+        }
+    }
+    assert!(fait().is_empty());
+    let ferme = env.listen("ferme", env.trail.clone(), admin(), true);
+    assert_eq!(demander_a(&ferme, RENOUVELER, "").await.0, 503);
+    assert!(fait().is_empty());
+
+    let (s, b) = demander_a(&env.socket, LANCER, r#"{"namespace":"maison"}"#).await;
+    assert_eq!(
+        (s, b.as_str()),
+        (200, r#"{"copies":[{"service":"base"},{"service":"site"}]}"#)
+    );
+    let un = r#"{"namespace":"maison","service":"site"}"#;
+    assert_eq!(demander_a(&env.socket, LANCER, un).await.0, 200);
+    let copier = |n: &str| format!("copier service/maison/{n}");
+    assert_eq!(fait(), [copier("base"), copier("site"), copier("site")]);
+    for (corps, statut) in [
+        ("", 409),
+        (r#"{"service":"site"}"#, 400),
+        (r#"{"x":1}"#, 400),
+    ] {
+        assert_eq!(
+            demander_a(&env.socket, LANCER, corps).await.0,
+            statut,
+            "{corps}"
+        );
+    }
+    assert_eq!(demander_a(&env.socket, ACCEPTER, "").await.0, 200);
+    assert_eq!(
+        demander_a(&env.socket, "/v1/disques/autre/accepter", "")
+            .await
+            .0,
+        404
+    );
+    assert_eq!(demander_a(&env.socket, RENOUVELER, "").await.0, 200);
+    assert_eq!(fait(), ["accepter coffre", "accepter autre", "renouveler"]);
+    let audit = std::fs::read_to_string(&env.audit).unwrap();
+    for action in [
+        "sauvegarde-lancer",
+        "disque-accepter",
+        "sauvegarde-cle-renouveler",
+    ] {
+        assert!(audit.contains(action), "{action}");
+    }
 }
