@@ -6,7 +6,7 @@ members = ["crates/*", "bench/measure"]
 version = "0.4.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.88"
+rust-version = "1.95"
 publish = false
 
 [workspace.lints.rust]
@@ -35,6 +35,7 @@ ruche-api = { path = "crates/ruche-api" }
 ruche-cli = { path = "crates/ruche-cli" }
 ruche-lien = { path = "crates/ruche-lien" }
 ruche-reprise = { path = "crates/ruche-reprise" }
+ruche-git = { path = "crates/ruche-git" }
 clap = { version = "4.6", features = ["derive", "env"] }
 # `unstable-dynamic` : propose les noms du démon ; sans garantie de stabilité,
 # donc version épinglée.
@@ -86,6 +87,10 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem",
 instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
 ring = { version = "0.17", default-features = false }
 rustls-native-certs = "0.8"
+# Sans ses modules réseau : l'un est en C, l'autre apporte une licence de plus.
+# Ruche lui donne son propre HTTPS (crates/ruche-git/src/https.rs).
+gix = { version = "0.91", default-features = false, features = ["blocking-network-client", "sha1", "sha256"] }
+gix-transport = { version = "0.63", default-features = false, features = ["http-client"] }
 
 [profile.release]
 lto = true

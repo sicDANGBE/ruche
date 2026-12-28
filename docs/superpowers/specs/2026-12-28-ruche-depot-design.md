@@ -39,7 +39,7 @@ ruche depot accepter maison      # montre le commit en attente, puis l'accepte
 - Un `secret` avec `valeur` est refusé (R1903) : elle resterait dans l'historique.
 - Le commit appliqué est écrit dans le même `Command::Lot` que les objets : un
   changement de maître ne rejoue ni ne saute rien.
-- Un commit refusé est réessayé après 1, 2, 4… 60 min, ou dès qu'un autre arrive.
+- Un commit refusé est réessayé après 1, 2, 4, 8, puis toutes les 15 min, ou dès qu'un autre arrive.
 - Déclarer un `depot`, comme une personne ou un droit : administrateur de la
   plateforme, et à distance un code de moins de 5 minutes.
 
