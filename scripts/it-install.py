@@ -392,6 +392,17 @@ def entree(parts):
     print(f"-- mémoire propre : {etat['RssAnon'].strip()}")
 
 
+def telecharger(port):
+    """Commence une réponse de `ABSENCE` + 8 secondes."""
+    c = ["curl", "-sS", "-H", "Host: essai.test", "-o", "/dev/null", "-w", "%{http_code} %{size_download}"]
+    return subprocess.Popen([*c, f"http://127.0.0.1:{port}/cgi-bin/long"], stdout=subprocess.PIPE, text=True)
+
+
+def entier(long):
+    recu = long.communicate(timeout=ABSENCE + 60)[0]
+    assert recu == f"200 {(ABSENCE + 8) * 65536}", recu
+
+
 def sans_ruche(port):
     print("== `ruche` arrêté : les sites, les noms et un long téléchargement continuent")
     vu = glob.glob("/proc/[0-9]*/root/tmp/vu")[0]
@@ -400,9 +411,7 @@ def sans_ruche(port):
         with open(vu, encoding="utf-8") as f:
             return f.read().split()
 
-    long = subprocess.Popen(
-        ["curl", "-sS", "-H", "Host: essai.test", "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
-         f"http://127.0.0.1:{port}/cgi-bin/long"], stdout=subprocess.PIPE, text=True)  # fmt: skip
+    long = telecharger(port)
 
     def arret():
         sh("systemctl stop ruche")
@@ -413,7 +422,7 @@ def sans_ruche(port):
         assert len(noms) > ABSENCE / 3 and set(noms) == {"ok"}, noms
 
     assert visiter(port, arret) == []
-    assert long.communicate(timeout=60)[0] == f"200 {(ABSENCE + 8) * 65536}"
+    entier(long)
 
     print("== l'entrée plante aussi, `ruche` toujours arrêté : elle retrouve ses réglages")
     planter_entree()
@@ -430,6 +439,7 @@ def survie(parts):
     assert visiter(port, relancer) == []
     attendre("Ruche déverrouillé", ouvert, 30)
     entree(parts)
+    assert "ruche-entree : en marche" in sh("ruche status")
     gardes = sh("systemd-analyze fdstore ruche-entree")
     assert "tcp-127.0.0.1_443" in gardes and f"tcp-0.0.0.0_{port}" in gardes and "udp-" in gardes, gardes
 
@@ -551,7 +561,7 @@ def diagnostic(parts):
     print("-- entrée arrêtée")
     sh("systemctl stop ruche-entree; systemctl start ruche")
     attendre("le démon répond", repond)
-    doctor("R1611", "R1614")
+    doctor("R1611", "R1615")
     sh("systemctl stop ruche; systemctl start ruche-entree")
     sh("systemctl start ruche")
     attendre("le démon répond", repond)
@@ -618,7 +628,7 @@ def sans_ssh(ligne, dossier):
     assert "alice" in sh("ruche get personne")
     assert not any(p in sh("cat /var/lib/ruche/audit.log; journalctl -u ruche") for p in [*parts, secret])
     assert "a déjà sa clé maître" in sh(f"{base} --admin {cle}", 1)
-    attendre("entrée à part reliée", lambda: "R1614" not in sh("ruche doctor", None))
+    attendre("entrée à part reliée", lambda: "R1615" not in sh("ruche doctor", None))
     assert demon("ruche-entree")
     effacer()
 
@@ -730,10 +740,19 @@ def main():
     assert "ne revient pas en arrière" in sh(f"{url} ruche update 0.0.1", 1)
     assert sh(f"sha256sum {BIN}") == empreinte and pid() == avant
     publier()
-    assert "déverrouillé" in sh(f"{url} ruche update", 0, "")
+    portier, long = demon("ruche-entree"), telecharger(8880)
+    maj = lambda: sh(f"{url} ruche update", 0, "")
+    assert visiter(8880, maj) == []
+    assert demon("ruche-entree") == portier, "entrée relancée alors qu'elle n'a pas changé"
+    entier(long)
     assert sh(f"sha256sum {BIN}") != empreinte and not verrouille() and pid() == avant
     assert not os.path.exists("/usr/local/bin/.ruche-update")
     assert open(CONF, encoding="utf-8").read() == conf
+
+    print("== une unité modifiée relance l'entrée")
+    sh("echo '# autre' >> /etc/systemd/system/ruche-entree.service")
+    assert "déverrouillé" in sh("ruche install", 0, "")
+    assert demon("ruche-entree") not in (0, portier)
 
     print("== agrandir sans redémarrer")
     depuis = sh("systemctl show -p ActiveEnterTimestamp ruche")

@@ -685,7 +685,8 @@ async fn isolated_write_is_refused_and_leaves_nothing() {
     assert!(matches!(e, Err(StateError::SansMajorite)), "{e:?}");
     assert!(debut.elapsed() < Duration::from_secs(5));
     b.reseau.retablir();
-    b.n(1).write(blob("apres", "v")).await.unwrap();
+    // Réseau à peine revenu et machine lente : le premier essai peut rester sans réponse.
+    b.ecrire(1, "apres", "v").await;
     b.copie("apres", &[1, 2, 3]).await;
     assert_eq!(b.lit(2, "perdue"), None);
 }

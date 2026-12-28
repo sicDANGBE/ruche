@@ -99,6 +99,11 @@ fn main() -> ExitCode {
         // Lancée par l'unité avant `server` : un binaire qui ne la connaît pas ne
         // sait pas non plus protéger la clé que systemd lui rendrait.
         Some("__reprise") => return ExitCode::SUCCESS,
+        // Lancée par `ruche install` sur le programme de l'entrée en marche.
+        Some("__empreinte") => {
+            println!("{}", entree::EMPREINTE);
+            return ExitCode::SUCCESS;
+        }
         _ => {}
     }
     let reserve = ruche_reprise::Reserve::recevoir();

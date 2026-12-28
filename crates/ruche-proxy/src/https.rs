@@ -1,10 +1,10 @@
 //! Entrée HTTP(S) : TLS terminé par Ruche, routage par hôte et chemin dans
 //! Pingora, socle appliqué (limite de débit, en-têtes de sécurité, HSTS).
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use pingora_core::apps::ServerApp;
@@ -21,6 +21,7 @@ use tokio::sync::watch;
 use crate::EntreeNoeuds;
 use crate::accueil::{EnCours, accepter, arret};
 use crate::certs::CertSource;
+use crate::instances::{Instances, delai};
 use crate::patience;
 use crate::porche::{Annonce, HANDSHAKE_TIMEOUT, HTTP, Origine, Porche, Relais, Tete, Visite};
 use crate::ratelimit::RateLimiter;
@@ -40,13 +41,14 @@ pub(crate) struct Gateway {
     tls: bool,
     relais: Option<Arc<dyn Relais>>,
     limiter: Arc<RateLimiter>,
-    next: AtomicUsize,
+    instances: Arc<Instances>,
 }
 
 /// État d'une requête.
 #[derive(Debug, Default)]
 pub(crate) struct Ctx {
-    upstream: Option<SocketAddr>,
+    /// Instance essayée, puis celles qui restent.
+    essais: VecDeque<SocketAddr>,
     machines: Vec<u64>,
     hsts: bool,
 }
@@ -130,8 +132,7 @@ impl ProxyHttp for Gateway {
         if route.upstreams.is_empty() {
             return respond(session, 503, None).await;
         }
-        let i = self.next.fetch_add(1, Ordering::Relaxed) % route.upstreams.len();
-        ctx.upstream = Some(route.upstreams[i]);
+        ctx.essais = self.instances.ordre(&route.upstreams).into();
         ctx.hsts = self.tls && table.hsts;
         Ok(false)
     }
@@ -150,13 +151,30 @@ impl ProxyHttp for Gateway {
             return Ok(Box::new(peer));
         }
         let addr = ctx
-            .upstream
+            .essais
+            .front()
             .ok_or_else(|| Error::new(ErrorType::InternalError))?;
-        let mut peer = HttpPeer::new(addr, false, String::new());
+        let mut peer = HttpPeer::new(*addr, false, String::new());
+        peer.options.connection_timeout = Some(delai(ctx.essais.len()));
         if session.req_header().headers.contains_key("upgrade") {
             patience::pour(&mut peer);
         }
         Ok(Box::new(peer))
+    }
+
+    /// Rien n'est encore envoyé : l'instance suivante peut servir la demande.
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Ctx,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        if let Some(a) = ctx.essais.pop_front() {
+            self.instances.muette(a);
+        }
+        e.set_retry(!ctx.essais.is_empty());
+        e
     }
 
     async fn upstream_request_filter(
@@ -196,6 +214,7 @@ pub(crate) fn gateway(
     tls: bool,
     relais: Option<Arc<dyn Relais>>,
     limiter: Arc<RateLimiter>,
+    instances: Arc<Instances>,
 ) -> Arc<HttpProxy<Gateway>> {
     let conf = Arc::new(ServerConf::default());
     Arc::new(http_proxy(
@@ -205,7 +224,7 @@ pub(crate) fn gateway(
             tls,
             relais,
             limiter,
-            next: AtomicUsize::new(0),
+            instances,
         },
     ))
 }
