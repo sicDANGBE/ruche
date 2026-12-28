@@ -48,7 +48,7 @@ pub(super) struct Credit {
 }
 
 impl Credit {
-    fn de(plein: f64) -> Credit {
+    pub(super) fn de(plein: f64) -> Credit {
         Credit {
             reste: plein,
             plein,
@@ -56,7 +56,7 @@ impl Credit {
         }
     }
 
-    fn prendre(&mut self) -> bool {
+    pub(super) fn prendre(&mut self) -> bool {
         let gagne = self.quand.elapsed().as_secs_f64() / 60.0;
         self.quand = Instant::now();
         self.reste = (self.reste + gagne).min(self.plein);

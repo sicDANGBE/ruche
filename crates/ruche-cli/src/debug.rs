@@ -423,6 +423,9 @@ async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {
         }
     }
     if a.tracer {
+        if let Err(code) = crate::mfa::pas_a_travers(api) {
+            return code;
+        }
         let code = crate::mfa::read_hidden("Code affiché par l'application : ").await;
         let mut ask = json!({ "code": code });
         if let Some(i) = &a.instance {

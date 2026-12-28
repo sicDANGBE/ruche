@@ -121,6 +121,19 @@ impl std::fmt::Debug for Mfa {
 #[derive(PartialEq, Eq)]
 pub struct Telephone(Vec<u8>);
 
+impl Telephone {
+    #[cfg(test)]
+    pub(crate) fn essai(n: u8) -> Self {
+        Telephone(vec![n])
+    }
+
+    /// Le désigne sans rien dire de son secret, même scellé.
+    pub(crate) fn empreinte(&self) -> String {
+        let d = ring::digest::digest(&ring::digest::SHA256, &self.0);
+        d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 impl std::fmt::Debug for Telephone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Telephone")
@@ -129,6 +142,17 @@ impl std::fmt::Debug for Telephone {
 
 fn blob(person: &Name) -> String {
     format!("mfa/{person}")
+}
+
+/// Invite la première personne d'une machine neuve : rien n'y est encore
+/// ouvert, et une invitation ne demande pas la clé maître.
+pub async fn inviter_premier(state: &StateNode, person: &Name) -> Result<String, String> {
+    let mut s = MfaState::default();
+    let code = mfa::invite(&mut s, system_clock()()).map_err(|e| e.to_string())?;
+    let value = serde_json::to_vec(&s).map_err(|e| e.to_string())?;
+    let key = blob(person);
+    let r = state.write(Command::PutBlob { key, value }).await;
+    r.map(|_| code).map_err(|e| e.to_string())
 }
 
 /// Ce qui oublie le second facteur d'une personne, à écrire dans l'état.

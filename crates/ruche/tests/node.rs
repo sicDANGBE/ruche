@@ -338,3 +338,138 @@ async fn load_exec_probe_and_start_command() {
     assert!(get(addr, "/").is_some() || !instances(&data).is_empty());
     d.stop();
 }
+
+/// Démarrage du premier processus de l'instance, en battements d'horloge.
+fn started_at(id: &str) -> (String, String) {
+    let procs = Path::new(CGROUP).join(id).join("cgroup.procs");
+    let procs = std::fs::read_to_string(&procs).unwrap_or_default();
+    let pid = procs.lines().next().unwrap_or_default().to_owned();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let after_name = stat.rsplit_once(')').unwrap().1;
+    let start = after_name.split_whitespace().nth(19).unwrap();
+    (pid, start.to_owned())
+}
+
+fn until(what: &str, data: &Path, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        let late = start.elapsed() > Duration::from_secs(90);
+        assert!(!late, "jamais : {what}\n{}", log_of(data));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Une machine entre dans un cluster avec ses services : ses conteneurs ne sont
+/// pas relancés, et ses volumes se lisent encore après un redémarrage, sans ses
+/// parts.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn containers_and_data_survive_joining_a_cluster() {
+    assert!(std::env::var_os("RUCHE_IT").is_some());
+    let reg = TestRegistry::start().await;
+    let image_ref = probe_image(&reg, "1000");
+    let registry = reg.registry();
+    let mirror = format!("{registry}=http://{registry}");
+    let fs = ext4();
+    Purge::now();
+    let _purge = Purge;
+
+    // Le maître, sans conteneurs.
+    let la = tempfile::tempdir().unwrap();
+    let maitre = la.path().join("data");
+    let parts = init(&maitre);
+    let a = Daemon::start(&maitre, &["--sans-conteneurs", "--https", "127.0.0.1:8443"]);
+    unlock(&a.socket, &parts);
+
+    let data = fs.mnt.path().join("data");
+    let siennes = init(&data);
+    let b = Daemon::start(&data, &["--miroir", &mirror]);
+    unlock(&b.socket, &siennes);
+    let service = |nom: &str, plus: &str| {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"{nom}\"\nnamespace = \"maison\"\nports = [8080]\n{plus}[image]\nref = \"{image_ref}\"\n[resources]\ncpu = \"200m\"\nmemory = \"64Mi\"\n[probe]\nhttp = \"/\"\nport = 8080\n[env]\nTOKEN = {{ secret = \"jeton\" }}\n[volumes.data]\npath = \"/data\"\n"
+        )
+    };
+    let objs = fs.mnt.path().join("objs");
+    let files = [
+        (
+            "a.toml",
+            format!(
+                "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"{registry}\"]\n[images]\nniveau = \"compat\"\n"
+            ),
+        ),
+        (
+            "b.toml",
+            format!(
+                "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"jeton\"\nnamespace = \"maison\"\nvaleur = \"{SECRET}\"\n"
+            ),
+        ),
+        ("c.toml", service("web", "")),
+    ];
+    apply(&b.socket, &objs, &files);
+    let (id, addr) = wait_ready(&data);
+    assert_eq!(get(addr, "/write/data/x").unwrap().0, 200);
+    let ecrit = data.join("volumes/maison_web/data/x");
+    let contenu: Vec<u8> = b"ligne\n".repeat(200_000);
+    std::fs::write(&ecrit, &contenu).unwrap();
+    let avant = started_at(&id);
+
+    let dit = |d: &Daemon, args: &[&str]| {
+        let o = ruche(&d.socket, args);
+        let erreur = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(o.status.success(), "{args:?} : {erreur}\n{}", log_of(&data));
+        String::from_utf8(o.stdout).unwrap().trim().to_owned()
+    };
+    let carte = dit(&b, &["node", "carte", "--adresse", "127.0.0.1:443"]);
+    dit(&a, &["node", "add", "pc", &carte]);
+    let carte = dit(&a, &["node", "carte", "--adresse", "127.0.0.1:8443"]);
+    let r = dit(&b, &["join", &carte]);
+    assert!(r.contains("maison/web"), "{r}");
+    // Assez pour plusieurs tours de réconciliation, secrets remis compris.
+    std::thread::sleep(Duration::from_secs(20));
+    assert_eq!(
+        instances(&data),
+        vec![(id.clone(), addr)],
+        "{}",
+        log_of(&data)
+    );
+    assert_eq!(started_at(&id), avant, "conteneur relancé");
+    assert_eq!(get(addr, "/env/TOKEN").unwrap().1, SECRET);
+
+    // Un volume neuf, dans un namespace d'avant.
+    apply(
+        &a.socket,
+        &la.path().join("objs"),
+        &[("d.toml", service("neuf", "node = \"pc\"\n"))],
+    );
+    let adresse = |nom: &str| {
+        let i = instances(&data).into_iter();
+        i.filter(|(id, _)| id.starts_with(nom))
+            .map(|(_, a)| a)
+            .next()
+    };
+    let repond = |nom: &str| adresse(nom).is_some_and(|a| get(a, "/").is_some_and(|r| r.0 == 200));
+    until("neuf en marche", &data, || repond("neuf-"));
+    assert_eq!(
+        get(adresse("neuf-").unwrap(), "/write/data/y").unwrap().0,
+        200
+    );
+    let neuf = data.join("volumes/maison_neuf/data/y");
+    let contenu_neuf = std::fs::read(&neuf).unwrap();
+
+    // Redémarrage de la machine : plus de conteneurs, plus de clés de volume.
+    b.stop();
+    Purge::now();
+    fs.remount();
+    assert!(std::fs::read(&ecrit).is_err(), "volume lisible sans sa clé");
+    let b = Daemon::start(&data, &["--miroir", &mirror]);
+    until("les deux en marche", &data, || {
+        repond("web-") && repond("neuf-")
+    });
+    assert_eq!(std::fs::read(&ecrit).unwrap(), contenu);
+    assert_eq!(std::fs::read(&neuf).unwrap(), contenu_neuf);
+    let web = adresse("web-").unwrap();
+    assert_eq!(get(web, "/env/TOKEN").unwrap().1, SECRET, "sans ses parts");
+    b.stop();
+    a.stop();
+}

@@ -120,3 +120,22 @@ fn reserved_ports_sysctl_value() {
         "déjà présent"
     );
 }
+
+#[test]
+fn a_door_never_takes_a_reserved_or_avoided_port() {
+    let cle = |nom: &str| ObjectKey {
+        kind: ruche_config::Kind::Porte,
+        namespace: "maison".parse().unwrap(),
+        name: nom.parse().unwrap(),
+    };
+    let mut p = PortRange::default();
+    for port in [22, 443, 30001, 30009, 30300] {
+        assert!(!p.fixer(&cle("a"), port), "{port}");
+    }
+    assert!(p.fixer(&cle("a"), 30299));
+    assert!(!p.fixer(&cle("b"), 30299));
+    assert_eq!(
+        p.allocate_sauf(&cle("b"), 2, &[30010, 30011]).unwrap(),
+        30012
+    );
+}

@@ -97,7 +97,14 @@ impl StateCerts {
                             p.remove(&key);
                         }
                     }
-                    Err(e) => ruche_journal::error!("enregistrement de {key} : {e}"),
+                    Err(e) => {
+                        ruche_journal::error!("enregistrement de {key} : {e}");
+                        // Scellé par une clé qui ne servira plus dans le
+                        // cluster : celui de l'état compte.
+                        if matches!(e, ruche_state::StateError::Gelee) {
+                            p.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                        }
+                    }
                 }
             }
         });
@@ -127,6 +134,7 @@ impl CertStorage for StateCerts {
         self.state
             .read()
             .blob(&format!("{PROXY}{key}"))
+            .filter(|b| !b.is_empty())
             .map(<[u8]>::to_vec)
     }
 
@@ -531,7 +539,8 @@ impl Compositeur {
     }
 }
 
-/// Passe au cluster les machines arrivées par l'entrée.
+/// Passe à Ruche les machines, et les personnes qui administrent, arrivées par
+/// l'entrée.
 async fn aiguiller(
     mut arrivees: mpsc::Receiver<Arrivee>,
     noeuds: watch::Receiver<Option<EntreeNoeuds>>,
@@ -572,6 +581,7 @@ impl Edge {
         state: Arc<StateNode>,
         keyring: Arc<Keyring>,
         cluster: &Cluster,
+        noeuds: watch::Receiver<Option<EntreeNoeuds>>,
         reserve: Arc<Reserve>,
     ) -> Result<Self, String> {
         let cfg = acme_config(o)?;
@@ -582,7 +592,7 @@ impl Edge {
         let vues = watch::Sender::new(None);
         let charges = watch::Sender::new(false);
         let machines = Machines {
-            noeuds: cluster.entree(),
+            noeuds,
             port: cluster.port(),
             exposition: cluster.exposition(),
         };

@@ -8,7 +8,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use nix::sys::socket::{setsockopt, sockopt::Priority};
+use nix::sys::socket::setsockopt;
+use nix::sys::socket::sockopt::{KeepAlive, Priority, TcpKeepCount, TcpKeepIdle, TcpKeepInterval};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -51,6 +52,7 @@ impl fmt::Debug for Flux {
 
 impl Flux {
     pub(crate) fn nouveau(tls: TlsMachine, mut admise: watch::Receiver<bool>) -> Self {
+        garder_en_vie(tls.get_ref().0);
         Flux {
             tls,
             exclue: Box::pin(async move {
@@ -153,6 +155,14 @@ pub(crate) async fn joindre(
         }
     }
     Err(LienError::Absente)
+}
+
+/// Coupe, après deux minutes, un flux dont la machine a disparu sans prévenir.
+fn garder_en_vie(fil: &Fil) {
+    let _ = setsockopt(fil, KeepAlive, &true);
+    let _ = setsockopt(fil, TcpKeepIdle, &60);
+    let _ = setsockopt(fil, TcpKeepInterval, &15);
+    let _ = setsockopt(fil, TcpKeepCount, &4);
 }
 
 /// Le contrôle passe avant les copies de données dans la file de la machine.

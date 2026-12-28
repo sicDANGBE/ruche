@@ -49,11 +49,28 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   vos sites.
 - `ruche audit verify --node <nom>` vérifie d'ici le journal d'audit d'une autre machine.
 - `ruche apply` prévient (`W0246`) quand un nom d'hôte est servi par deux machines.
+- **Une machine qui a déjà des services peut entrer dans un cluster**, sans relancer ses conteneurs
+  ni toucher à ses données. Si quelque chose ne va pas avec ceux du cluster, rien ne change et tout
+  s'affiche avec le remède. [Guide](docs/guide-cluster.md#relier-une-machine-qui-a-déjà-des-services).
 - Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
   personne a sa clé (`ruche cle`, champ `cles` de `personne`), modifier demande un code du
   téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
   le réseau local, et seulement si une clé est déclarée :
   [guide](docs/guide-acces-distant.md).
+- Administrer un serveur loué à travers une machine de la maison, sans rien y ouvrir :
+  `ruche cible add ionos --par dsm01`, puis `ruche --sur ionos status`. La machine du milieu ne
+  peut ni lire ni changer ce qui passe.
+  [Guide](docs/guide-acces-distant.md#un-serveur-loué-à-travers-une-machine-de-la-maison).
+- Installer une machine sans SSH : `ruche install --rejoindre <carte>` la relie au cluster,
+  `ruche install --admin <clé>` laisse créer sa clé maître depuis votre poste, avec
+  `ruche --sur <machine> init`.
+  [Guide](docs/guide-acces-distant.md#installer-une-machine-sans-ssh).
+- Administrer depuis l'extérieur de chez vous, par le 443, si vous l'ouvrez :
+  `ruche --sur dsm01 admin exterieur oui`. Fermé par défaut.
+  [Guide](docs/guide-acces-distant.md#depuis-lextérieur-de-chez-vous).
+- Déployer depuis un dépôt git : une `personne` avec `robot = true` applique ses fichiers sans code
+  du téléphone, avec le seul droit `membre`.
+  [Guide](docs/guide-acces-distant.md#un-robot-qui-déploie-gitops).
 - **Réglages** : un objet `config` garde des fichiers et des valeurs, comme un ConfigMap de
   Kubernetes. Un service les reçoit par `[configs]` (des fichiers dans un dossier) ou `env_de`
   (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient

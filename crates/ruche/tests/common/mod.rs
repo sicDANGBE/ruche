@@ -148,6 +148,13 @@ impl Ext4 {
             .arg(self.mnt.path()));
     }
 
+    /// Démonte et remonte, comme un redémarrage : les clés des volumes chiffrés
+    /// ne sont plus dans le noyau.
+    pub fn remount(&self) {
+        ok(Command::new("umount").arg("-R").arg(self.mnt.path()));
+        self.mount();
+    }
+
     /// Ajoute les quotas de projet comme le fait l'installateur : démonté,
     /// contenu gardé.
     pub fn add_quotas(&self) {

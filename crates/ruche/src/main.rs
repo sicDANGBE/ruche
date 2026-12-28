@@ -21,6 +21,7 @@ mod mesures;
 mod node;
 mod operate;
 mod people;
+mod premier;
 mod remise;
 mod routes;
 mod sante;
@@ -144,7 +145,10 @@ fn main() -> ExitCode {
             Commande::Install(a) => install::install(a, &cli.socket).await,
             Commande::Update(a) => install::update::update(a).await,
             Commande::Uninstall(a) => install::remove::uninstall(a),
-            Commande::Init { data } => daemon::init(data).await,
+            Commande::Init { data, .. } => {
+                let ici = std::path::Path::new("/var/lib/ruche");
+                daemon::init(data.as_deref().unwrap_or(ici)).await
+            }
             Commande::Server {
                 data,
                 sans_conteneurs,
