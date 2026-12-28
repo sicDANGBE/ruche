@@ -3,6 +3,7 @@
 mod echange;
 mod etat;
 mod machines;
+mod pertes;
 mod restaurer;
 mod serveur;
 
@@ -28,7 +29,7 @@ use super::etat::{Essai, Suivi, Suivis};
 use super::hote::{Export, Garde, Hote, Volumes};
 use super::machine::{Ici, Reglages};
 use super::mesure::{Mesureur, Sonde, mesurer};
-use super::processus::{GENERATION, Mission, Nouvelle, Place, servir, trame};
+use super::processus::{GENERATION, Mission, Nouvelle, Place, Usage, chercher, servir, trame};
 use super::service::{Coffre, Delais, Fait, Lanceur};
 use super::{Echec, cle};
 use crate::keyring::tests::Env;
@@ -37,6 +38,9 @@ use crate::keyring::tests::Env;
 pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>) {
     std::thread::spawn(move || {
         let mener = || {
+            if let Usage::Chercher(machine) = m.usage {
+                return chercher(&canal, &m, machine);
+            }
             let _depot = m.ouvrir()?;
             let place = Place {
                 usage: m.usage,
@@ -837,6 +841,9 @@ async fn database_goes_before_files() {
     e.export("zbase", "echo x").await;
     // Sans `[sauvegarde]` ni disque par défaut : pas copié.
     e.service("autre", "exemple.org/site", "").await;
+    // Copiée par ses fichiers : une base quand même.
+    let s = "[sauvegarde]\nvers = [\"coffre\"]\n";
+    e.service("ybase", "docker.io/library/postgres", s).await;
     let noms: Vec<_> = e
         .coffre
         .a_copier(None)
@@ -845,7 +852,7 @@ async fn database_goes_before_files() {
         .collect();
     assert_eq!(
         noms.iter().map(Name::as_str).collect::<Vec<_>>(),
-        ["zbase", "appli"]
+        ["ybase", "zbase", "appli"]
     );
 }
 

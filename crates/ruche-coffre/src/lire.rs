@@ -48,8 +48,8 @@ pub struct Rendu {
     pub manquants: Vec<NonCopie>,
     /// Leur vrai nombre. Zéro : tout est revenu.
     pub manquants_total: u64,
-    /// La lecture s'est faite sans verrou, au moins en partie : disque en
-    /// lecture seule, ou devenu impossible à écrire. À signaler.
+    /// La lecture s'est faite sans verrou, au moins en partie : disque où rien
+    /// ne s'écrit, dépôt réservé par un autre, verrou abîmé. À signaler.
     pub sans_verrou: bool,
 }
 
@@ -195,7 +195,7 @@ impl Depot {
     }
 
     /// Vrai si la dernière lecture s'est faite sans verrou, au moins en partie :
-    /// disque en lecture seule, ou devenu impossible à écrire.
+    /// disque où rien ne s'écrit, dépôt réservé par un autre, verrou abîmé.
     pub fn lu_sans_verrou(&self) -> bool {
         self.sans_verrou.load(std::sync::atomic::Ordering::Relaxed)
     }

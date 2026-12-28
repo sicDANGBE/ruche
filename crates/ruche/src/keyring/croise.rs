@@ -399,7 +399,7 @@ async fn a_rekey_on_its_way_does_not_bring_back_a_renewed_copy_key() {
     let (deux, p) = (d.deux.clone(), neuves.clone());
     let change = tokio::spawn(async move { deux.rekey_confirm(&p[..2]).await });
     attendre("écriture retenue", || d.reseau.en_attente.load(SeqCst)).await;
-    assert_eq!(d.un.renouveler_copie(1).await, Ok(2));
+    assert_eq!(d.un.renouveler_copie(1, 0).await, Ok(2));
     let mot = cle::tests::mot_de_passe(&d.un, 1).await.unwrap();
     assert_ne!(mot, vieux);
     d.reseau.retenir(None);

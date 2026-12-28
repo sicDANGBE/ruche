@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ruche_coffre::{Avance, Dossier, Support};
 
@@ -77,6 +77,9 @@ impl Support for Surveille {
     }
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
         self.faire(|d| d.lister(dossier))
+    }
+    fn date(&self, nom: &str) -> io::Result<SystemTime> {
+        self.faire(|d| d.date(nom))
     }
     fn effacer(&self, nom: &str) -> io::Result<()> {
         self.faire(|d| d.effacer(nom))

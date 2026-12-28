@@ -196,7 +196,7 @@ fn huge_index_is_refused_before_reading() {
     let f = File::create(essai.depot().join("index").join("a".repeat(64))).unwrap();
     f.set_len(40 << 30).unwrap();
     let r = essai.ouvrir();
-    assert!(matches!(r, Err(CoffreError::Altere(_))), "{r:?}");
+    assert!(matches!(r, Err(CoffreError::IndexAbime(_))), "{r:?}");
 }
 
 #[test]

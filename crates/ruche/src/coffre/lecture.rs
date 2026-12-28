@@ -1,8 +1,8 @@
 //! Relire un dépôt, côté processus : lister, vérifier, extraire un export, rendre
 //! des volumes.
 //!
-//! Rien n'est changé dans le dépôt, à part le verrou que restic y pose ; sur un
-//! disque plein ou en lecture seule, la lecture se fait sans lui, et le dit. Les
+//! Rien n'est changé dans le dépôt, à part le verrou que restic y pose ; quand il ne
+//! peut pas l'être, la lecture se fait sans lui, et le dit. Les
 //! ordres viennent l'un après l'autre, sauf [`Ordre::Arreter`], entendu pendant
 //! le travail : le processus rend alors le verrou, et sort. Tué, il le laisserait,
 //! et restic refuserait d'ouvrir le dépôt pendant 30 minutes.
@@ -20,8 +20,10 @@ use std::time::{Duration, Instant};
 
 use ruche_coffre::{CoffreError, Depot};
 
+use super::etat::secondes;
 use super::processus::{
-    EXPORT, Nouvelle, Ordre, Ouvrir, Place, Revenu, Voix, interne, lire, lire_petit, mauvais_disque,
+    EXPORT, Illisibles, Nouvelle, Ordre, Ouvrir, Place, Revenu, Voix, interne, lire, lire_petit,
+    mauvais_disque,
 };
 use super::veille::{Battement, Surveille};
 use super::{Echec, cle};
@@ -125,6 +127,9 @@ fn echec(e: &CoffreError) -> Echec {
     let texte = match e {
         CoffreError::Annule => return super::restaurer::arretee(),
         CoffreError::CopieAbsente(_) => return Echec::new("R1726", e.to_string()),
+        CoffreError::IndexAbime(_) => {
+            "l'index du dépôt est abîmé, pas forcément les données : `restic repair index` le refait"
+        }
         CoffreError::Contenu { .. } | CoffreError::Altere(_) | CoffreError::Inconnu(_) => {
             "la copie est abîmée"
         }
@@ -180,11 +185,16 @@ fn lister(depot: &Depot, service: &str, voix: &Voix) -> Result<Nouvelle, Echec> 
             voix.dire(&Nouvelle::Copie(Box::new(i)))?;
         }
     }
-    Ok(Nouvelle::Liste(copies.abimes.len() as u64))
+    Ok(Nouvelle::Liste(Illisibles {
+        nombre: copies.abimes.len() as u64,
+        // Sans date, elle compte comme la dernière.
+        date: copies.abimes_le.map_or(u64::MAX, secondes),
+    }))
 }
 
 /// Tube de l'export : il compte ce qui passe, et s'arrête sur demande.
 struct Sortie<'a, 'b> {
+    depot: &'a Depot,
     tube: File,
     fait: u64,
     total: u64,
@@ -193,6 +203,10 @@ struct Sortie<'a, 'b> {
 
 impl Write for Sortie<'_, '_> {
     fn write(&mut self, octets: &[u8]) -> io::Result<usize> {
+        if self.fait == 0 && self.depot.lu_sans_verrou() {
+            let dit = self.avance.voix.dire(&Nouvelle::SansVerrou);
+            dit.map_err(|_| io::Error::other("arrêté"))?;
+        }
         let n = self.tube.write(octets)?;
         self.fait += n as u64;
         match self.avance.passe(self.fait, self.total) {
@@ -210,6 +224,7 @@ fn extraire(depot: &Depot, id: &str, tube: OwnedFd, avance: &mut Annonce<'_>) ->
     let copies = depot.instantanes().map_err(|e| echec(&e))?.instantanes;
     let total = copies.iter().find(|i| i.id.to_string() == id);
     let mut sortie = Sortie {
+        depot,
         tube: tube.into(),
         fait: 0,
         total: total.map_or(0, |i| i.octets),

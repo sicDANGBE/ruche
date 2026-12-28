@@ -18,7 +18,7 @@ use crate::{CoffreError, Empreinte, Sorte, Support, polynome};
 
 const CONFIG: &str = "config";
 const CLES: &str = "keys";
-const INSTANTANES: &str = "snapshots";
+pub(crate) const INSTANTANES: &str = "snapshots";
 /// Plus gros instantané lu. Les nôtres ont une liste de fichiers changés, dont
 /// la taille est bornée.
 const MAX_INSTANTANE: usize = 4 << 20;
@@ -584,7 +584,7 @@ mod tests {
         let faux = format!("index/{}", Empreinte::de(b"faux"));
         support.ecrire(&faux, b"abime").unwrap();
         let r = autre.deposer(Sorte::Donnees, b"neuf");
-        assert!(matches!(r, Err(CoffreError::Altere(_))), "{r:?}");
+        assert!(matches!(r, Err(CoffreError::IndexAbime(_))), "{r:?}");
         let r = autre.prendre(&id);
         assert!(matches!(r, Err(CoffreError::Interrompu)), "{r:?}");
         assert!(matches!(autre.cloturer(), Err(CoffreError::Interrompu)));

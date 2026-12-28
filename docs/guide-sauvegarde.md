@@ -89,6 +89,8 @@ Copiez ces lignes telles quelles : `export` fait la copie, `[load]` la recharge.
 | `--restrict-key=ruche` | deux exports de la même base diffèrent toujours, et Ruche ne peut plus les comparer |
 | le `grep` | la recharge efface le rôle qui la fait |
 
+- `export` ne copie que la base : ce qui est dans un autre volume du même service n'est pas copié, et
+  `ruche apply` le dit (`W0249`).
 - Avec `POSTGRES_USER = "autre"`, remplacez `postgres` par `autre` après `-U` (deux fois) et dans le
   `grep` ; gardez `-d postgres`.
 - `--restrict-key` existe depuis les versions 13.22, 14.19, 15.14, 16.10 et 17.6. Plus ancien :
@@ -113,7 +115,8 @@ dossiers = ["config", "data"]
 exclure = ["data/tmp"]
 ```
 
-`dossiers` et `exclure` s'écrivent « nom du volume, puis chemin ». Quand vous copiez tout le projet,
+`dossiers` et `exclure` s'écrivent « nom du volume, puis chemin ». Un volume que `dossiers` ne nomme pas
+n'est pas copié : `ruche apply` le dit (`W0249`). Quand vous copiez tout le projet,
 la base passe avant les fichiers : une vidéo ajoutée entre les deux est en trop, pas perdue.
 
 ### Redis
@@ -163,6 +166,12 @@ revient tout seul ; sinon il est gardé 7 jours, Ruche en marche :
 sudo ruche restaurer base -n maison/site --annuler            # revient à l'ancien
 ```
 
+- `--annuler` alterne entre les deux derniers volumes. Les plus anciens sont dans `_gardes`, au chemin
+  affiché.
+- Un service qui n'avait pas de volume avant : `--annuler` le remet sans lui, et il en recrée un vide.
+- Copie incomplète, ou abîmée et remplacée par une plus ancienne : la commande le dit **avant**
+  l'accord. Lisez sa date.
+
 Il faut la place d'un second volume. Essayez une fois, un jour calme : une copie jamais restaurée
 n'est qu'un espoir.
 
@@ -200,16 +209,19 @@ Avec un disque USB, préparé [comme le premier](#1-le-premier-disque), et vos p
    sudo ruche restaurer --machine --depuis /mnt/coffre
    ```
 
-   La commande demande 2 parts **de l'ancien**, montre ce que contient la copie, puis fait taper le
-   nom de l'ancien pour confirmer qu'il est éteint. Les bases reviennent d'abord, puis les autres
-   services, du plus petit au plus gros.
+   La commande demande 2 parts **de l'ancien**, montre ce que contient la copie et ce qu'il faut savoir
+   avant de dire oui, puis fait taper le nom de l'ancien pour confirmer qu'il est éteint. Si elle nomme
+   un disque à brancher, faites-le d'abord : il a peut-être les copies les plus récentes. Les bases
+   reviennent d'abord, puis les autres services, du plus petit au plus gros.
 6. Contrôlez : `sudo ruche status`, puis chaque site et ses données.
 7. Faites pointer vos noms de domaine, ou le port 443 de la box, vers le neuf.
 8. Remettez la ligne de `/etc/fstab`, et le `cron`. Ruche ne les copie pas.
 
 - **Coupée ou en partie ratée ?** Relancez la même commande : elle reprend, et ne réessaie que ce
-  qui manque. Un bilan qui commence par `⚠` nomme ce qui n'est pas revenu : lisez-le avant de
-  continuer.
+  qui manque. Un bilan qui commence par `⚠` nomme ce qui n'est pas revenu, ou revenu d'une copie plus
+  ancienne : lisez-le avant de continuer. Il donne aussi la date de la copie rendue à chaque service.
+- **Parts refusées ?** Après un `ruche rekey`, ce sont les nouvelles ; mais si le disque n'a reçu aucune
+  copie depuis, il veut encore **celles d'avant**. La commande dit quel dépôt demande lesquelles.
 - **Vous préférez garder l'ancien ?** Tant qu'aucun service n'est revenu sur le neuf :
   `sudo ruche restaurer --machine --abandonner`. L'ancien peut alors copier de nouveau et
   redémarrer ; le neuf est [à réinstaller](reference-sauvegarde.md#y-renoncer).
@@ -247,6 +259,16 @@ unset RESTIC_PASSWORD
 
 `export` est le nom du fichier où Ruche range ce qu'écrit la commande `export` : ici, du SQL. Ce mot de
 passe ouvre toutes les copies : ne le gardez pas, 2 parts le redonnent.
+
+Si restic refuse (avant le `unset`) :
+
+| Il dit | Faites |
+|---|---|
+| `repository is already locked` : une copie a été coupée net | `restic -r … unlock --remove-all`, **seulement si aucune copie ne tourne** sur ce disque, puis `check` |
+| un index ne se lit pas | `restic -r … repair index`, puis `check --read-data` |
+
+`unlock` sans `--remove-all` laisse un verrou de moins de 30 minutes, ou abîmé. Une copie coupée
+n'abîme pas celles d'avant.
 
 ## 7. Limites
 

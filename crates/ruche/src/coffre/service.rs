@@ -291,7 +291,7 @@ impl Coffre {
 
     /// Copie l'état de Ruche, ces services dans cet ordre, puis l'état encore
     /// s'il a changé : remonté, il connaît alors tout ce que les services copiés
-    /// connaissaient.
+    /// connaissaient, et tous les disques où ils sont.
     pub async fn tout(&self, services: &[ObjectKey]) -> Vec<Value> {
         let avant = self.marque();
         let mut etat = self.copier_etat().await;
@@ -308,11 +308,12 @@ impl Coffre {
     }
 
     /// Change avec tout ce qu'une copie de l'état reprendrait : objets, certificats,
-    /// seconds facteurs, clés… Pas avec ce que les copies y notent elles-mêmes.
+    /// seconds facteurs, clés… Avec les fiches des disques aussi : une copie n'en écrit
+    /// une qu'à sa première fois dans un dépôt.
     fn marque(&self) -> [u8; 32] {
         let ici = self.state.vue().map_or(0, |v| v.id);
         let state = self.state.read();
-        state.marque(|k| k.starts_with(FICHES) || crate::keyring::hors_copie(k, ici))
+        state.marque(|k| crate::keyring::hors_copie(k, ici))
     }
 
     /// Disques de sauvegarde branchés sur cette machine.
@@ -401,8 +402,8 @@ impl Coffre {
             })
             .collect();
         specs.sort_by_key(|s| {
-            let export = s.sauvegarde.as_ref().is_some_and(|b| b.export.is_some());
-            (s.namespace.to_string(), !export, s.name.to_string())
+            let base = super::serveur::suite::d_abord(s);
+            (s.namespace.to_string(), !base, s.name.to_string())
         });
         specs.into_iter().map(cle_objet).collect()
     }
@@ -428,8 +429,57 @@ impl Coffre {
     /// dépôt neuf, dont le nom est rendu.
     pub async fn renouveler(&self) -> Result<String, String> {
         let ici = self.state.vue().map_err(|e| e.to_string())?.id;
-        let n = self.keyring.renouveler_copie(ici).await?;
+        let n = self
+            .keyring
+            .renouveler_copie(ici, self.plus_grand().await)
+            .await?;
         Ok(nom_depot(ici, n))
+    }
+
+    /// Plus grand numéro des dépôts de cette machine, sur les disques branchés ici ; 0
+    /// s'il n'y en a pas.
+    pub(super) async fn plus_grand(&self) -> u64 {
+        let Ok(ici) = self.ici_id() else {
+            return 0;
+        };
+        let mut max = 0;
+        for d in self.disques_ici().into_iter().filter_map(|(_, d)| d) {
+            let siens = self.presents(&d, ici).await.unwrap_or_default();
+            max = max.max(siens.first().copied().unwrap_or(0));
+        }
+        max
+    }
+
+    /// Dépôts de la machine `de` que ce disque porte vraiment, du plus récent au plus
+    /// ancien.
+    pub(super) async fn presents(&self, d: &DisqueSpec, de: u64) -> Result<Vec<u64>, Echec> {
+        let Lieu::Vm { dossier, .. } = &d.lieu;
+        let tour = self.file(&format!("lecture {}", d.name)).lock_owned().await;
+        let mission = Mission {
+            usage: Usage::Chercher(de),
+            cgroup: None,
+            disque: Disque {
+                nom: d.name.to_string(),
+                dossier: dossier.into(),
+                depot: String::new(),
+                connu: true,
+                precedent: None,
+                accepte: true,
+                generation: 0,
+            },
+            volumes: vec![],
+            donnees: vec![],
+            battement: BATTEMENT,
+        };
+        let reponse = self.delais.reponse;
+        let mut e = self.lanceur.lancer(mission, None, tour, reponse).await?;
+        match e.lire().await {
+            Ok(Nouvelle::Depots(n)) => {
+                e.sortir().await;
+                Ok(n)
+            }
+            r => Err(refus(r)),
+        }
     }
 
     async fn enregistrer(&self, f: &Fiche, nom: &Name) -> Result<(), Echec> {
@@ -511,7 +561,7 @@ impl Coffre {
         let acces = cle::acces(&self.keyring, ici).await;
         let acces = acces.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
         match quoi {
-            Quoi::Service(s) => self.mener(s, &demande, &acces, tour, pause).await,
+            Quoi::Service(s) => self.mener(s, &demande, &acces, tour, infos, pause).await,
             Quoi::Etat => self.mener_etat(&demande, &acces, tour, infos).await,
         }
     }
@@ -623,6 +673,7 @@ impl Coffre {
                 connu: courante,
                 precedent: (connue && !courante).then(|| nom_depot(q.ici, fiche.numero)),
                 accepte: fiche.accepte,
+                generation,
             },
             volumes,
             donnees: vec![
@@ -669,8 +720,10 @@ impl Coffre {
         q: &Demande<'_>,
         acces: &Acces,
         tour: Tour,
+        infos: &mut Vec<String>,
         pause: &mut Duration,
     ) -> Result<Instantane, Echec> {
+        infos.extend(hors_copie(s));
         let regle = s.sauvegarde.as_ref();
         let export = regle.and_then(|r| r.export.as_ref());
         let mut alertes = Vec::new();
@@ -1152,6 +1205,24 @@ fn voulus(s: &ServiceSpec) -> Vec<String> {
     noms
 }
 
+/// Volumes à garder que les copies du service n'ont pas. Bon à savoir à chaque copie :
+/// elle est bonne, mais un serveur remonté depuis elle ne les aura pas.
+fn hors_copie(s: &ServiceSpec) -> Option<String> {
+    let dehors = s.hors_copie();
+    let noms: Vec<String> = dehors.iter().map(|n| format!("`{n}`")).collect();
+    if noms.is_empty() {
+        return None;
+    }
+    let noms = noms.join(", ");
+    let export = s.sauvegarde.as_ref().is_some_and(|r| r.export.is_some());
+    Some(match export {
+        true => {
+            format!("l'export ne garde que la base : le reste des volumes {noms} n'est pas copié")
+        }
+        false => format!("volume {noms} pas copié : `dossiers` ne le nomme pas"),
+    })
+}
+
 pub(super) fn est_une_base(s: &ServiceSpec) -> bool {
     let nom = s.image.repository.rsplit('/').next().unwrap_or_default();
     BASES.contains(&nom)
@@ -1191,7 +1262,7 @@ impl Lanceur {
         let lecteur = m.usage != Usage::Copier;
         let nom = match m.usage {
             Usage::Copier => m.disque.nom.clone(),
-            Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
+            Usage::Lire | Usage::Rendre | Usage::Chercher(_) => format!("lecture.{}", m.disque.nom),
         };
         let enclos = match cgroup {
             Some(racine) => Some(self.enclos(racine, &nom).await?),

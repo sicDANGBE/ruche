@@ -19,7 +19,7 @@ use crate::keyring::Keyring;
 pub(super) struct Neuf {
     dir: tempfile::TempDir,
     /// Parts données par `ruche install`.
-    parts: Vec<String>,
+    pub(super) parts: Vec<String>,
 }
 
 /// Le même, démarré.
@@ -38,7 +38,7 @@ impl Neuf {
         Neuf { dir, parts }
     }
 
-    async fn place(&self) -> Place {
+    pub(super) async fn place(&self) -> Place {
         Place::ouvrir(self.dir.path()).await.unwrap()
     }
 
@@ -53,7 +53,7 @@ impl Neuf {
     }
 
     /// De même, tué juste avant sa `coupure`-ième écriture.
-    async fn poser_coupee(
+    pub(super) async fn poser_coupee(
         &self,
         e: &Essais,
         c: &Contenu,
@@ -125,7 +125,7 @@ impl Neuf {
 }
 
 impl Marche {
-    async fn eteindre(self) {
+    pub(super) async fn eteindre(self) {
         let Marche {
             state,
             ring,
@@ -155,14 +155,14 @@ impl Marche {
         par.map(ToOwned::to_owned)
     }
 
-    async fn ordre(&self, c: Command) {
+    pub(super) async fn ordre(&self, c: Command) {
         self.state.write(c).await.unwrap();
     }
 }
 
 impl Essais {
     /// Un service `m/<nom>`, avec ses propres fichiers, copié.
-    async fn garni(&self, nom: &str, texte: &str) {
+    pub(super) async fn garni(&self, nom: &str, texte: &str) {
         self.fichiers(nom, "").await;
         let v = self.hote.volumes.join(format!("m_{nom}/v"));
         std::fs::create_dir_all(&v).unwrap();
@@ -181,18 +181,22 @@ impl Essais {
         r.unwrap()
     }
 
-    async fn contenu_avec(&self, p: &[String], copie: Option<&str>) -> Result<Contenu, Echec> {
+    pub(super) async fn contenu_avec(
+        &self,
+        p: &[String],
+        copie: Option<&str>,
+    ) -> Result<Contenu, Echec> {
         let parts = crate::keyring::parse(p).unwrap();
         let depots = trouver(self.disque.path()).unwrap();
         Contenu::lire(&Lanceur::Fil, &depots[0], &parts, copie).await
     }
 
-    fn generation(&self) -> String {
+    pub(super) fn generation(&self) -> String {
         std::fs::read_to_string(self.depot().join(GENERATION)).unwrap()
     }
 }
 
-fn noms(v: &Value) -> Vec<&str> {
+pub(super) fn noms(v: &Value) -> Vec<&str> {
     let v = v.as_array().unwrap().iter();
     v.map(|m| m["service"].as_str().unwrap()).collect()
 }
@@ -645,14 +649,14 @@ async fn volumes_d_un_cluster(rekey: bool) {
 }
 
 impl Essais {
-    fn volume(&self, service: &str) -> PathBuf {
+    pub(super) fn volume(&self, service: &str) -> PathBuf {
         self.hote.volumes.join(format!("m_{service}/v"))
     }
 }
 
 impl Essais {
     /// Un service sans volume, d'une image faite ici, avec une grosse couche.
-    async fn image_locale(&self) -> String {
+    pub(super) async fn image_locale(&self) -> String {
         let images = crate::driver::Paths::under(self.env.dir.path()).images;
         let poser = |octets: &[u8]| {
             use sha2::Digest;
@@ -681,7 +685,7 @@ impl Essais {
     }
 
     /// Abîme la fin des gros paquets : celle des images, qui suivent l'état.
-    fn abimer_images(&self) {
+    pub(super) fn abimer_images(&self) {
         let mut n = 0;
         for d in std::fs::read_dir(self.depot().join("data")).unwrap() {
             for f in std::fs::read_dir(d.unwrap().path()).unwrap() {
@@ -839,7 +843,7 @@ async fn killed_at_any_write_it_finishes_or_gives_up() {
 }
 
 impl Essais {
-    fn regler_generation(&self, n: u64) {
+    pub(super) fn regler_generation(&self, n: u64) {
         std::fs::write(self.depot().join(GENERATION), format!("{n}\n")).unwrap();
     }
 }

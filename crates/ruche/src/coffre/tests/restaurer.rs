@@ -61,7 +61,7 @@ impl Banc for FauxBanc {
     }
 }
 
-fn demande(service: &str) -> Restauration {
+pub(super) fn demande(service: &str) -> Restauration {
     Restauration {
         service: cle_de(service),
         copie: None,
@@ -98,7 +98,7 @@ pub(super) async fn avis(l: &mut Live, voulu: &str) {
     }
 }
 
-async fn accepter(l: &mut Live) -> (Value, i32) {
+pub(super) async fn accepter(l: &mut Live) -> (Value, i32) {
     l.input.send(Trame::Ligne("oui".into())).await.unwrap();
     let (v, code) = suite(l).await;
     (v, code.expect("finie"))
@@ -168,7 +168,7 @@ impl Essais {
 }
 
 /// Abîme tous les paquets d'un dépôt.
-fn abimer(depot: &Path) {
+pub(super) fn abimer(depot: &Path) {
     let mut n = 0;
     for d in std::fs::read_dir(depot.join("data")).unwrap().flatten() {
         for f in std::fs::read_dir(d.path()).unwrap().flatten() {
@@ -180,7 +180,7 @@ fn abimer(depot: &Path) {
 }
 
 /// Le début seulement : la table, à la fin, se lit encore.
-fn abimer_paquet(p: &Path) {
+pub(super) fn abimer_paquet(p: &Path) {
     let mut b = std::fs::read(p).unwrap();
     b.iter_mut().take(20).for_each(|o| *o ^= 0xff);
     std::fs::remove_file(p).unwrap();

@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use super::super::Echec;
 use super::super::etat::secondes;
 use super::super::service::Lanceur;
+use super::choix::lire;
 use super::suite::a_garder;
 use super::{
     Avancement, Contenu, Demande, Depot, Etape, Place, Reglages, Volumes, abandonnee, ailleurs,
@@ -144,32 +145,6 @@ fn lanceur() -> Result<Lanceur, Arret> {
     })
 }
 
-/// Lit la copie dans le plus récent des dépôts qui en a une.
-async fn lire(
-    lanceur: &Lanceur,
-    depots: &[Depot],
-    parts: &Parts,
-    copie: Option<&str>,
-) -> Result<Contenu, Echec> {
-    let mut premiere = None;
-    for (i, d) in depots.iter().enumerate() {
-        match Contenu::lire(lanceur, d, &parts.lues, copie).await {
-            Err(e) if e.code == "R1726" => premiere = premiere.or(Some(e)),
-            Err(e) => return Err(e),
-            Ok(mut c) => {
-                // Plus rien copié depuis `cle --renouveler` : le démon les y prendra aussi.
-                for ancien in &depots[i + 1..] {
-                    if let Err(e) = c.completer(lanceur, ancien, &parts.lues).await {
-                        eprintln!("⚠ {} : {}", ancien.chemin().display(), e.texte);
-                    }
-                }
-                return Ok(c);
-            }
-        }
-    }
-    Err(premiere.unwrap_or_else(|| Echec::new("R1726", "aucune copie de l'état de Ruche")))
-}
-
 /// Demande les parts jusqu'à ce qu'elles ouvrent la copie.
 async fn ouvrir(
     lanceur: &Lanceur,
@@ -181,7 +156,7 @@ async fn ouvrir(
         let lu = async {
             let parts = demander_parts(de_qui).await?;
             eprintln!("Lecture de la copie…");
-            let c = lire(lanceur, depots, &parts, copie).await?;
+            let c = lire(lanceur, depots, &parts.lues, copie).await?;
             Ok((c, parts))
         };
         match lu.await {
@@ -551,8 +526,7 @@ async fn poser(
         v["objets"] = vu["objets"].clone();
         v["images"] = json!(images(&c).await);
         v["disques"] = json!(c.a_savoir());
-        let recent = depots.iter().find(|d| d.numero > c.source.numero);
-        v["recent"] = json!(recent.map(Depot::chemin));
+        v["recent"] = json!(c.plus_recent);
         if o.cluster_perdu {
             let moi = c.relue.entete.machine;
             let autres = eteintes.iter().filter(|m| m.id != moi);
@@ -751,6 +725,8 @@ fn resume(c: &Contenu, voulu: impl Fn(&String) -> bool) -> Value {
         numero: c.source.numero,
         dossier: c.source.dossier.clone(),
     };
+    let mut avertis = c.alertes.clone();
+    avertis.extend(c.a_brancher());
     json!({
         "nom": e.nom,
         "date": secondes(c.copie.date),
@@ -758,6 +734,7 @@ fn resume(c: &Contenu, voulu: impl Fn(&String) -> bool) -> Value {
         "ruche": e.ruche,
         "depot": depot.chemin(),
         "architecture": (e.architecture != std::env::consts::ARCH).then_some(&e.architecture),
+        "avertissements": avertis,
         "services": siens.iter().map(|s| ligne(s)).collect::<Vec<_>>(),
         "noms": siens.iter().map(|s| nom(s)).collect::<Vec<_>>(),
     })

@@ -107,10 +107,12 @@ impl Index {
         let mut index = Index::default();
         let mut numeros = HashMap::new();
         for nom in noms(support, DOSSIER)? {
-            let json = relire(support, cles, DOSSIER, &nom, MAX_FICHIER)?;
-            index
-                .ajouter(&json, &mut numeros)
-                .ok_or_else(|| CoffreError::Altere(format!("{DOSSIER}/{nom}")))?;
+            let abime = || CoffreError::IndexAbime(format!("{DOSSIER}/{nom}"));
+            let json = relire(support, cles, DOSSIER, &nom, MAX_FICHIER).map_err(|e| match e {
+                CoffreError::Altere(_) => abime(),
+                autre => autre,
+            })?;
+            index.ajouter(&json, &mut numeros).ok_or_else(abime)?;
             index.fichiers.insert(nom);
         }
         index.tries.sort_unstable();
@@ -441,7 +443,7 @@ mod tests {
         for faux in [r#"{"packs":[{}]}"#, "{}", r#"{"paquets":[]}"#] {
             let nom = ranger(&support, &cles, DOSSIER, faux.as_bytes()).unwrap();
             let r = Index::charger(&support, &cles);
-            assert!(matches!(r, Err(CoffreError::Altere(_))), "{faux}");
+            assert!(matches!(r, Err(CoffreError::IndexAbime(_))), "{faux}");
             support.effacer(&format!("{DOSSIER}/{nom}")).unwrap();
         }
     }

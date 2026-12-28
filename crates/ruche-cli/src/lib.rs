@@ -49,7 +49,7 @@ pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{line as saisir, read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
-pub use rendu::Couleur;
+pub use rendu::{Couleur, jour};
 pub use sauvegarde::montrer as montrer_cle_copies;
 pub use serveur::{montrer as montrer_serveur, suivre as suivre_serveur};
 

@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::generation::{self, Lue};
+use super::service::nom_depot;
 use super::veille::{Battement, Surveille};
 use super::{Echec, cle, lecture};
 
@@ -53,6 +54,8 @@ pub const GENERATION: &str = "ruche.generation";
 pub(super) const EXPORT: &str = "export";
 /// Trame la plus longue : un instantané et ses listes bornées.
 const TRAME: usize = 4 << 20;
+/// Dépôts dits au plus : chaque `cle --renouveler` en ajoute un.
+const PRESENTS: usize = 1000;
 /// Rythme auquel un export muet est surveillé.
 const VEILLE: Duration = Duration::from_millis(250);
 
@@ -65,6 +68,8 @@ pub enum Usage {
     Lire,
     /// Relire un dépôt, et rendre une copie dans des volumes neufs.
     Rendre,
+    /// Dire quels dépôts de cette machine sont sur le disque, sans en ouvrir un.
+    Chercher(u64),
 }
 
 /// Première trame : de quoi préparer l'enfermement. Aucun secret.
@@ -95,7 +100,7 @@ impl Mission {
     pub fn ouvrir(&self) -> Result<OwnedFd, Echec> {
         match self.usage {
             Usage::Copier => self.disque.ouvrir(&self.a_part()),
-            Usage::Lire | Usage::Rendre => self.disque.relire(),
+            Usage::Lire | Usage::Rendre | Usage::Chercher(_) => self.disque.relire(),
         }
     }
 }
@@ -115,6 +120,9 @@ pub struct Disque {
     pub precedent: Option<String>,
     /// Quelqu'un a confirmé ce dossier.
     pub accepte: bool,
+    /// Génération de l'état, pour une copie : un autre dépôt de cette machine qui en a
+    /// une plus grande dit qu'elle a été remplacée.
+    pub generation: u64,
 }
 
 /// Ordres du démon.
@@ -195,6 +203,8 @@ pub struct Copier {
 pub enum Nouvelle {
     /// Le disque est là et répond.
     Disque,
+    /// Numéros des dépôts de la machine demandée, du plus récent au plus ancien.
+    Depots(Vec<u64>),
     /// Le disque répond encore, ou rien ne lui est demandé.
     Avance,
     /// Tous les volumes sont lus : reste à dire s'ils valent quelque chose.
@@ -207,21 +217,40 @@ pub enum Nouvelle {
     Cle(Vec<u8>),
     /// Une copie de la liste.
     Copie(Box<Instantane>),
-    /// Fin de la liste : copies illisibles, tous services confondus.
-    Liste(u64),
+    /// Fin de la liste, et ce qui ne s'y lit pas.
+    Liste(Illisibles),
     /// Octets passés, sur ce total.
     Avancement(u64, u64),
     /// La copie se relit entière.
     Verifiee,
+    /// L'export qui arrive est lu sans verrou. Dit avant son premier octet : celui qui
+    /// lit peut s'arrêter avant la fin.
+    SansVerrou,
     /// Tout l'export est dans le tube, et c'est bien celui de la copie.
     Extrait {
-        /// Lu sans verrou : disque plein ou en lecture seule.
+        /// Lu sans verrou : il n'a pas pu être posé.
         sans_verrou: bool,
     },
     /// Les volumes sont rendus.
     Rendue(Box<Revenu>),
     /// Elle ne l'est pas.
     Echec(Echec),
+}
+
+/// Copies dont même la date et le service ne se lisent pas.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Illisibles {
+    /// Leur nombre, tous services confondus.
+    pub nombre: u64,
+    /// Quand la dernière a été écrite, d'après le disque.
+    pub date: u64,
+}
+
+impl Illisibles {
+    /// Vrai si l'une d'elles est peut-être plus récente qu'une copie de cette heure.
+    pub fn apres(&self, prise: u64) -> bool {
+        self.nombre > 0 && self.date >= prise
+    }
 }
 
 /// Ce qu'une restauration a rendu, tous volumes ensemble.
@@ -236,7 +265,7 @@ pub struct Revenu {
     pub manquants: Vec<NonCopie>,
     /// Leur vrai nombre.
     pub manquants_total: u64,
-    /// Lue sans verrou : disque plein, ou en lecture seule.
+    /// Lue sans verrou : il n'a pas pu être posé.
     pub sans_verrou: bool,
 }
 
@@ -314,6 +343,9 @@ pub fn coffre_main() -> ExitCode {
 fn mener(canal: &UnixStream) -> Result<(), Echec> {
     let m: Mission = lire(canal).map_err(interne)?;
     preparer(m.cgroup.as_deref()).map_err(interne)?;
+    if let Usage::Chercher(machine) = m.usage {
+        return chercher(canal, &m, machine);
+    }
     let depot = m.ouvrir()?;
     let noms = m.volumes.iter();
     let place = Place {
@@ -336,20 +368,86 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
     servir(canal, place)
 }
 
+/// Répond à [`Usage::Chercher`] : seuls des noms de dossiers sont lus.
+pub fn chercher(canal: &UnixStream, m: &Mission, machine: u64) -> Result<(), Echec> {
+    let siens = m.disque.racine().and_then(|r| presents(&r, machine));
+    let siens = siens.map_err(|e| m.disque.injoignable(e))?;
+    dire(canal, &Nouvelle::Depots(siens))
+}
+
+/// Numéros des dépôts d'une machine sur ce disque, du plus récent au plus ancien.
+fn presents(racine: &OwnedFd, machine: u64) -> rustix::io::Result<Vec<u64>> {
+    let mut siens = vec![];
+    for e in rustix::fs::Dir::read_from(racine)? {
+        let e = e?;
+        let nom = e.file_name().to_str().unwrap_or_default();
+        let n = nom.rsplit_once('-').and_then(|(_, n)| n.parse().ok());
+        // Un nombre énorme n'est pas de nous, et ne laisserait plus de place au suivant.
+        let n = n.filter(|n| *n <= generation::MAX && nom == nom_depot(machine, *n));
+        if let Some(n) = n
+            && disque_present(racine, nom)?
+        {
+            siens.push(n);
+        }
+    }
+    siens.sort_unstable_by_key(|n| std::cmp::Reverse(*n));
+    siens.truncate(PRESENTS);
+    Ok(siens)
+}
+
+/// Ces copies ont été reprises par un autre serveur.
+fn remplacee(disque: &str, n: u64, ici: u64) -> Echec {
+    Echec::new(
+        "R1713",
+        format!(
+            "les copies du disque « {disque} » sont à la génération {n}, cette machine à la {ici} : elles ont été restaurées ailleurs"
+        ),
+    )
+}
+
 impl Disque {
+    fn racine(&self) -> rustix::io::Result<OwnedFd> {
+        let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC;
+        rustix::fs::open(&self.dossier, flags, Mode::empty())
+    }
+
+    fn injoignable(&self, e: rustix::io::Errno) -> Echec {
+        let ou = self.dossier.display();
+        Echec::new(
+            "R1720",
+            format!("disque « {} » introuvable : {ou} : {e}", self.nom),
+        )
+    }
+
+    /// Refuse si un autre dépôt de cette machine, ici, a été repris ailleurs : celui où
+    /// l'on va écrire est peut-être neuf, et n'en sait rien.
+    fn a_nous(&self, racine: &OwnedFd) -> Result<(), Echec> {
+        let machine = self.depot.strip_prefix("machine-");
+        let machine = machine.and_then(|d| d.split_once('-')?.0.parse().ok());
+        let Some(machine) = machine else {
+            return Ok(());
+        };
+        let siens = presents(racine, machine).map_err(|e| self.injoignable(e))?;
+        for n in siens {
+            // Celui-ci est contrôlé une fois ouvert.
+            let nom = nom_depot(machine, n);
+            if nom != self.depot
+                && let Ok(Lue::Numero(n)) = generation::lire_dans(&self.dossier, &nom)
+                && n > self.generation
+            {
+                return Err(remplacee(&self.nom, n, self.generation));
+            }
+        }
+        Ok(())
+    }
+
     /// Vérifie que c'est le bon disque et ouvre le dossier du dépôt, créé au
     /// besoin. N'écrit rien avant d'en être sûr. `donnees` : ce qu'on copie, qui
     /// ne doit pas être sur le même disque sans accord.
     pub fn ouvrir(&self, donnees: &[PathBuf]) -> Result<OwnedFd, Echec> {
-        let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC;
-        let injoignable = |e: rustix::io::Errno| {
-            let ou = self.dossier.display();
-            Echec::new(
-                "R1720",
-                format!("disque « {} » introuvable : {ou} : {e}", self.nom),
-            )
-        };
-        let racine = rustix::fs::open(&self.dossier, flags, Mode::empty()).map_err(injoignable)?;
+        let injoignable = |e| self.injoignable(e);
+        let racine = self.racine().map_err(injoignable)?;
+        self.a_nous(&racine)?;
         if disque_present(&racine, &self.depot).map_err(injoignable)? {
             return self.dans(&racine);
         }
@@ -390,20 +488,13 @@ impl Disque {
     /// Ouvre le dossier d'un dépôt déjà écrit, sans rien créer : le disque a pu
     /// être monté en lecture seule.
     fn relire(&self) -> Result<OwnedFd, Echec> {
-        let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC;
-        let racine = rustix::fs::open(&self.dossier, flags, Mode::empty());
-        let la = racine.and_then(|r| disque_present(&r, &self.depot).map(|oui| (r, oui)));
+        let la = self
+            .racine()
+            .and_then(|r| disque_present(&r, &self.depot).map(|oui| (r, oui)));
         match la {
             Ok((racine, true)) => self.dans(&racine),
             Ok((_, false)) => Err(self.mauvais()),
-            Err(e) => Err(Echec::new(
-                "R1720",
-                format!(
-                    "disque « {} » introuvable : {} : {e}",
-                    self.nom,
-                    self.dossier.display()
-                ),
-            )),
+            Err(e) => Err(self.injoignable(e)),
         }
     }
 
@@ -461,7 +552,9 @@ pub fn servir(canal: &UnixStream, place: Place) -> Result<(), Echec> {
     });
     match place.usage {
         Usage::Copier => servir_copie(canal, place, &voix, &battement),
-        Usage::Lire | Usage::Rendre => lecture::servir(canal, place, &voix, &battement),
+        Usage::Lire | Usage::Rendre | Usage::Chercher(_) => {
+            lecture::servir(canal, place, &voix, &battement)
+        }
     }
 }
 
@@ -534,13 +627,7 @@ fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<Depot, Echec
     match lue {
         Lue::Numero(n) if n == o.generation => {}
         Lue::Numero(n) if n > o.generation => {
-            return Err(Echec::new(
-                "R1713",
-                format!(
-                    "les copies du disque « {} » sont à la génération {n}, cette machine à la {} : elles ont été restaurées ailleurs",
-                    place.nom, o.generation
-                ),
-            ));
+            return Err(remplacee(&place.nom, n, o.generation));
         }
         // Ni l'un ni l'autre ne dit qu'un autre serveur a repris ces copies.
         Lue::Illisible | Lue::Absurde => return Err(illisible(&place.nom)),

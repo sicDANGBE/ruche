@@ -69,6 +69,7 @@ pub fn montrer(v: &Value) -> String {
         };
         t.push_str(&format!("{:<large$}  {quoi}\n", printable(text(&s["nom"]))));
     }
+    alerte(&mut t, "À savoir avant de dire oui :", &v["avertissements"]);
     if v["volumes_seuls"] == true {
         t.push_str(
             "\nCe cluster a encore son état : il ne change pas. Seuls ces volumes reviennent.\n",
@@ -99,7 +100,8 @@ pub fn montrer(v: &Value) -> String {
         t.push_str(&format!(
             "\n⚠ Cette copie vient d'avant un `ruche sauvegarde cle --renouveler`. Le dépôt en service depuis,\n  \
              {}, n'a pas de copie de l'état : les services reviendront à leur dernière copie d'avant.\n  \
-             Ce qu'il a de plus récent se lit avec restic : `ruche sauvegarde cle --depuis {0}` donne son mot de passe.\n",
+             Ce qu'il a de plus récent se lit avec restic : `ruche sauvegarde cle --depuis {0}` donne son mot de passe.\n  \
+             Remonté, ce serveur copiera de nouveau avec la clé d'avant : relancez alors `ruche sauvegarde cle --renouveler`.\n",
             printable(p)
         ));
     }
@@ -241,6 +243,18 @@ fn bilan(v: &Value) -> String {
     ligne("Rendus, mais des données manquent :", incomplets);
     ligne("Rendus, mais pas prêts :", pas_prets);
     ligne("À contrôler :", liste(&v["reserves"]));
+    if !liste(&v["copies"]).is_empty() {
+        t.push_str("\nChaque service est revenu à sa copie du :\n");
+        for c in liste(&v["copies"]) {
+            let date = jour(c["date"].as_u64().unwrap_or_default());
+            t.push_str(&format!("  {} : {date}\n", printable(text(&c["service"]))));
+        }
+    }
+    if v["cle_remplacee"] == true {
+        t.push_str(
+            "\n⚠ Ce serveur a repris une clé de copie remplacée depuis. Si elle a pu être lue par quelqu'un :\n  `ruche sauvegarde cle --renouveler`.\n",
+        );
+    }
     if !liste(&v["arretes"]).is_empty() {
         t.push_str(&format!(
             "\nArrêtés par quelqu'un, ils le restent : {}\n",
@@ -334,8 +348,14 @@ mod tests {
         let mut v = copie();
         v["disques"] = json!(["disque « usb » : pas branché"]);
         v["recent"] = json!("/mnt/coffre/machine-1-2");
+        v["avertissements"] = json!(["la dernière copie de l'état est abîmée"]);
         let t = montrer(&v);
-        for m in ["« usb »", "cle --depuis /mnt/coffre/machine-1-2"] {
+        for m in [
+            "« usb »",
+            "cle --depuis /mnt/coffre/machine-1-2",
+            "À savoir avant de dire oui :\n    la dernière copie de l'état est abîmée",
+            "cle --renouveler`.\n",
+        ] {
             assert!(t.contains(m), "{m} : {t}");
         }
         let mut v = copie();
@@ -386,6 +406,12 @@ mod tests {
         }
         let t = dit("pannes", json!(["disque « usb » : muet"]));
         assert!(t.starts_with('✓') && t.contains("« usb »"), "{t}");
+        let t = dit(
+            "copies",
+            json!([{ "service": "m/a", "date": 1_798_416_000u64 }]),
+        );
+        assert!(t.starts_with('✓') && t.contains("m/a : 2026-12-2"), "{t}");
+        assert!(dit("cle_remplacee", json!(true)).contains("--renouveler"));
         let v = json!({ "fait": "« vieux »", "rendus": 2 });
         assert_eq!(bilan(&v), "✓ « vieux » est remonté, avec 2 service(s)\n");
     }

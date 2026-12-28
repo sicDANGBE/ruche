@@ -732,9 +732,11 @@ impl Keyring {
     }
 
     /// Remplace la clé de copie de cette machine, et rend le numéro du dépôt
-    /// neuf que la prochaine copie créera. La clé de l'ancien dépôt reste dans l'état :
-    /// elle ne sert plus qu'à le relire.
-    pub async fn renouveler_copie(&self, machine: u64) -> Result<u64, String> {
+    /// neuf que la prochaine copie créera : après celui en service, et après `deja`, le
+    /// plus grand que portent ses disques. Un état remonté peut en avoir
+    /// oublié. La clé de l'ancien dépôt reste dans l'état : elle ne sert plus qu'à le
+    /// relire.
+    pub async fn renouveler_copie(&self, machine: u64, deja: u64) -> Result<u64, String> {
         let verrouille = || "Ruche est verrouillé".to_owned();
         numero_copie(&self.state, machine).ok_or_else(|| numero_illisible(machine))?;
         self.ensure(|s| copie_en_service(s, machine))
@@ -751,7 +753,8 @@ impl Keyring {
                         .into(),
                 );
             }
-            numero(&state, machine).ok_or_else(|| numero_illisible(machine))? + 1
+            let n = numero(&state, machine).ok_or_else(|| numero_illisible(machine))?;
+            n.max(deja) + 1
         };
         let cle = ruche_secrets::new_namespace_key(&master).map_err(|e| e.to_string())?;
         let blob = copie_blob(machine, suivant);
@@ -1583,11 +1586,11 @@ pub(crate) mod tests {
             value: v,
         };
         e.state.write(marque(vec![2])).await.unwrap();
-        let r = e.ring.renouveler_copie(1).await;
+        let r = e.ring.renouveler_copie(1, 0).await;
         assert!(r.unwrap_err().contains("ruche rekey"));
         assert_eq!(numero_copie(&e.state, 1), Some(1));
         e.state.write(marque(vec![])).await.unwrap();
-        assert_eq!(e.ring.renouveler_copie(1).await, Ok(2));
+        assert_eq!(e.ring.renouveler_copie(1, 0).await, Ok(2));
     }
 
     /// Un numéro illisible n'est pas 1 : rien ne s'écrit, et aucune clé n'est créée.
@@ -1595,7 +1598,7 @@ pub(crate) mod tests {
     async fn unreadable_repository_number_is_refused() {
         let e = Env::new().await;
         cle::tests::mot_de_passe(&e.ring, 1).await.unwrap();
-        assert_eq!(e.ring.renouveler_copie(1).await, Ok(2));
+        assert_eq!(e.ring.renouveler_copie(1, 0).await, Ok(2));
         let abime = Command::PutBlob {
             key: format!("{NUMERO}1"),
             value: b"deux".to_vec(),
@@ -1605,7 +1608,7 @@ pub(crate) mod tests {
         assert!(e.ring.copie(1).await.is_err());
         assert!(copie_enveloppee(&e.state, 1).is_none());
         for r in [
-            e.ring.renouveler_copie(1).await.map(|_| ()),
+            e.ring.renouveler_copie(1, 0).await.map(|_| ()),
             e.ring.pour_copie(1, 1).map(|_| ()),
         ] {
             assert!(r.unwrap_err().contains("illisible"));
@@ -1621,7 +1624,7 @@ pub(crate) mod tests {
     async fn unreadable_old_copy_key_is_told_and_blocks_nothing() {
         let e = Env::new().await;
         cle::tests::mot_de_passe(&e.ring, 1).await.unwrap();
-        assert_eq!(e.ring.renouveler_copie(1).await, Ok(2));
+        assert_eq!(e.ring.renouveler_copie(1, 0).await, Ok(2));
         let abimer = |k: &str| Command::PutBlob {
             key: k.into(),
             value: vec![7; 72],
