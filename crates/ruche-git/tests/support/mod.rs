@@ -1,4 +1,5 @@
 //! Un vrai serveur Git en HTTPS, et la lecture dans son processus à part.
+#![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};

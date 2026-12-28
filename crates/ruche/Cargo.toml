@@ -29,9 +29,10 @@ ruche-reprise.workspace = true
 ruche-reconcile.workspace = true
 ruche-api.workspace = true
 ruche-debug.workspace = true
+ruche-git.workspace = true
 ruche-cli.workspace = true
 
-tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "process", "io-util"] }
 nix = { workspace = true, features = ["process", "user", "hostname", "net"] }
 rustix = { workspace = true, features = ["process", "net", "termios"] }
 futures.workspace = true

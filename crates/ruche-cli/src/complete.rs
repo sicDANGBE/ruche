@@ -309,6 +309,10 @@ pub(crate) fn people() -> Vec<CompletionCandidate> {
     names_of(Kind::Personne)
 }
 
+pub(crate) fn depots() -> Vec<CompletionCandidate> {
+    names_of(Kind::Depot)
+}
+
 /// Machines retenues pour `--sur`.
 pub(crate) fn cibles() -> Vec<CompletionCandidate> {
     let noms = crate::cible::noms().into_iter();
