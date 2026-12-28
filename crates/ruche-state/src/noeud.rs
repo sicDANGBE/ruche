@@ -138,6 +138,33 @@ pub enum StateError {
 pub(crate) const AUDIT: &str = "cluster/audit/";
 /// Dernière [`StateNode::barriere`] de chaque machine.
 pub(crate) const BARRIERE: &str = "cluster/barriere/";
+/// L'état, en lecture. À lâcher avant tout appel qui pourrait le relire.
+#[derive(Debug)]
+pub struct Lecture<'a> {
+    garde: RwLockReadGuard<'a, Store>,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    store: usize,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// États que ce fil est en train de lire.
+    static LUS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl std::ops::Deref for Lecture<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.garde
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Lecture<'_> {
+    fn drop(&mut self) {
+        LUS.with_borrow_mut(|lus| lus.retain(|s| *s != self.store));
+    }
+}
 
 /// Dernière entrée du journal d'audit d'une machine du cluster.
 pub(crate) fn cle_audit(id: u64) -> String {
@@ -1193,8 +1220,20 @@ impl StateNode {
     ///
     /// # Panics
     /// Si une écriture a paniqué en tenant le verrou (bogue interne).
-    pub fn read(&self) -> RwLockReadGuard<'_, Store> {
-        self.store.read().expect("verrou de l'état empoisonné")
+    ///
+    /// Dans les essais, relire pendant une lecture panique aussi : si une
+    /// écriture attend entre les deux, Ruche se fige.
+    pub fn read(&self) -> Lecture<'_> {
+        let store = Arc::as_ptr(&self.store) as usize;
+        #[cfg(debug_assertions)]
+        LUS.with_borrow_mut(|lus| {
+            assert!(!lus.contains(&store), "état relu pendant qu'il est lu");
+            lus.push(store);
+        });
+        Lecture {
+            garde: self.store.read().expect("verrou de l'état empoisonné"),
+            store,
+        }
     }
 
     /// Le bus des abonnés.

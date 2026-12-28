@@ -14,6 +14,8 @@ Type=simple
 # Réserve de systemd : la clé maître, en mémoire seulement, y survit à un plantage
 # ou à un redémarrage de Ruche. `systemctl stop ruche` la vide, et `ruche unlock`
 # redevient nécessaire. N'ajoutez pas FileDescriptorStorePreserve.
+# Ne baissez jamais ce nombre : systemd planterait au rechargement si la réserve en
+# contient plus.
 NotifyAccess=main
 FileDescriptorStoreMax=512
 # Un ancien binaire ne connaît pas cette commande et ne démarre donc pas : il

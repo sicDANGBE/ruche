@@ -64,6 +64,20 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   d'écrire dans un dossier où son disque n'est pas monté.
 - `ruche sauvegarde cle --renouveler` : après un vol de parts, les copies repartent dans un
   dépôt neuf, sous une clé neuve.
+- Nouvel objet `disque` : un endroit où ranger des copies. Un service dit ce qu'il faut copier
+  dans `[sauvegarde]`, s'il a des données à garder avec `type`, et quels volumes peuvent se
+  perdre avec `ephemere = true`. Seul un administrateur de la plateforme change `[sauvegarde]`.
+  Vos fichiers actuels restent valables. [Référence](docs/reference-objets.md#disque).
+- `ruche sauvegarde cle` donne, contre 2 parts de la clé maître, le mot de passe qui ouvre les
+  copies avec le programme `restic`, même sans serveur. `--machine <nom>` donne celui d'une autre
+  machine du cluster. [Guide](docs/guide-sauvegarde.md).
+- Une machine seule qui a déjà un disque de sauvegarde ne peut pas rejoindre un cluster : ses
+  copies n'y seraient plus lisibles (`R1503`).
+
+## [0.4.0] - 2026-12-27
+
+### Ajouté
+
 - **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
   `ruche update --verifier` dit s'il y en a une. Cette version-ci s'installe encore avec la
   commande d'installation ; les suivantes se prendront avec `ruche update`.
@@ -97,15 +111,6 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   l'écrit dans son journal. Rien n'est effacé dans les 7 jours qui suivent la mise à jour.
   L'image de chaque service déclaré, celle de sa version précédente et les images faites
   par `ruche harden` restent toujours.
-- Nouvel objet `disque` : un endroit où ranger des copies. Un service dit ce qu'il faut copier
-  dans `[sauvegarde]`, s'il a des données à garder avec `type`, et quels volumes peuvent se
-  perdre avec `ephemere = true`. Seul un administrateur de la plateforme change `[sauvegarde]`.
-  Vos fichiers actuels restent valables. [Référence](docs/reference-objets.md#disque).
-- `ruche sauvegarde cle` donne, contre 2 parts de la clé maître, le mot de passe qui ouvre les
-  copies avec le programme `restic`, même sans serveur. `--machine <nom>` donne celui d'une autre
-  machine du cluster. [Guide](docs/guide-sauvegarde.md).
-- Une machine seule qui a déjà un disque de sauvegarde ne peut pas rejoindre un cluster : ses
-  copies n'y seraient plus lisibles (`R1503`).
 - `ruche apply` prévient (`W0244`) quand les services se voient promettre plus de mémoire
   que la machine n'en a. L'envoi passe quand même.
 - `ruche doctor` cherche ce qui ne va pas sur une machine (disque et câble, Ruche, services,
@@ -133,6 +138,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Corrigé
 
+- Sur une Debian 13 neuve, Ruche ne démarrait pas tant que personne n'avait ouvert de session
+  (`délégation des contrôleurs`).
 - Si les vidages mémoire étaient activés, un plantage de Ruche écrivait la clé maître sur
   le disque.
 - Les `porte` de type `tls` (30010 à 30299) sont joignables de l'extérieur : le pare-feu de
@@ -149,8 +156,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Cette mise à jour demande encore 2 parts ; les suivantes, non.
-- Pour revenir à une version plus ancienne, lancez son `ruche install`. Remplacer le seul
-  binaire ne suffit pas : Ruche refuserait de démarrer.
+- **Pour revenir à la 0.3.0, lancez d'abord `sudo systemctl stop ruche`**, puis son
+  `ruche install`, puis `sudo ruche unlock`. Sans cet arrêt, systemd plante et il faut éteindre la
+  machine. Remplacer le seul binaire ne suffit pas : Ruche refuserait de démarrer.
 - **Machines déjà reliées en 0.3.0** : mettez-les à jour une par une. Celles sans service prennent
   alors les réglages du maître ; déverrouillez-les ensuite avec **ses** parts. Une machine qui a déjà
   ses services les garde, sans copie.
@@ -261,7 +269,8 @@ Première version publiée, pour x86_64 et ARM 64 bits, sur une seule machine.
 - **Débogage** : `ruche debug` ouvre des outils à côté d'un service, sans y toucher.
 - **Depuis Kubernetes** : un guide et un inventaire pour recréer ses services.
 
-[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...main
+[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.4.0...main
+[0.4.0]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sicDANGBE/ruche/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sicDANGBE/ruche/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sicDANGBE/ruche/releases/tag/v0.1.0
