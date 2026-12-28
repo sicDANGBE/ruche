@@ -190,9 +190,11 @@ fn proposition(v: &Value, annuler: &str, now: &Zoned) -> (String, &'static str) 
         let mut t = format!(
             "\nRemet {service} comme il était avant sa restauration du {}.\n\
              Quitte le service : tout ce qui a été écrit depuis {depuis}, gardé 7 jours.\n\
-             Le service s'arrête le temps de l'échange.\n",
+             Le service s'arrête le temps de l'échange.\n\
+             `{annuler}`, relancé ensuite, y revient : il alterne entre ces deux-là.\n",
             jour(date)
         );
+        t.push_str(&plus_anciennes(v));
         for a in v["avertissements"].as_array().into_iter().flatten() {
             t.push_str(&format!("\n⚠ {}\n", printable(text(a))));
         }
@@ -201,13 +203,23 @@ fn proposition(v: &Value, annuler: &str, now: &Zoned) -> (String, &'static str) 
     let taille = human(v["octets"].as_u64().unwrap_or_default());
     let mut t = format!(
         "\nCopie de {service} du {}, {taille}\n  disque « {} », numéro {}\n\n\
-         Sera perdu : tout ce qui a été écrit depuis {depuis}.\n\
-         Le service s'arrête le temps de l'échange. Son volume actuel est gardé 7 jours :\n\
-         `{annuler}` le remet.\n",
+         {}\n",
         jour(date),
         printable(text(&v["disque"])),
         numero(&v["copie"]),
+        match v["avant"] == false {
+            true =>
+                "Ce service n'a pas de volume à remplacer : rien ne sera perdu, et il n'y aura\n\
+                     rien à remettre avec `--annuler`."
+                    .to_owned(),
+            false => format!(
+                "Sera perdu : tout ce qui a été écrit depuis {depuis}.\n\
+                 Le service s'arrête le temps de l'échange. Son volume actuel est gardé 7 jours :\n\
+                 `{annuler}` le remet."
+            ),
+        },
     );
+    t.push_str(&plus_anciennes(v));
     let liste = |n: &str| v[n].as_array().cloned().unwrap_or_default();
     let mut manque = |titre: &str, n: &str| {
         let total = v[format!("{n}_total")].as_u64().unwrap_or_default();
@@ -245,6 +257,19 @@ fn proposition(v: &Value, annuler: &str, now: &Zoned) -> (String, &'static str) 
         false => "restaurer quand même",
     };
     (t, mot)
+}
+
+/// Les volumes gardés que `--annuler` n'atteint pas, et où ils sont.
+fn plus_anciennes(v: &Value) -> String {
+    let gardes = v["plus_anciennes"].as_array().into_iter().flatten();
+    let dites = gardes.map(|g| {
+        format!(
+            "  gardé aussi, hors de portée de `--annuler` : celui remplacé le {}, dans {}\n",
+            jour(g["date"].as_u64().unwrap_or_default()),
+            printable(text(&g["dossier"]))
+        )
+    });
+    dites.collect()
 }
 
 /// Ce que la liste ne montre pas.
@@ -338,5 +363,28 @@ mod tests {
         let (t, mot) = proposition(&v, ANNULER, &midi());
         assert!(t.contains("écrit depuis hier 12:00, gardé 7 jours"), "{t}");
         assert_eq!(mot, "annuler");
+        assert!(
+            t.contains("alterne") && !t.contains("hors de portée"),
+            "{t}"
+        );
+        let mut v = v;
+        v["plus_anciennes"] = json!([{ "date": hier, "dossier": "/v/_gardes/m_s/3" }]);
+        let (t, _) = proposition(&v, ANNULER, &midi());
+        assert!(
+            t.contains("remplacé le 2026-12-27 à 12:00, dans /v/_gardes/m_s/3"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn nothing_to_lose_without_an_old_volume() {
+        let mut v = copie(true);
+        v["avant"] = json!(false);
+        let (t, _) = proposition(&v, ANNULER, &midi());
+        assert!(
+            t.contains("rien ne sera perdu") && !t.contains("Sera perdu"),
+            "{t}"
+        );
+        assert!(!t.contains("7 jours"), "{t}");
     }
 }

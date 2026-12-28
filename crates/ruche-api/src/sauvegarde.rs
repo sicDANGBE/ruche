@@ -197,6 +197,10 @@ pub trait Sauvegardes: Send + Sync {
     ///   l'accord n'est pas donné ;
     /// - [`Trame::Cloture`] vient toujours, en dernier.
     fn restaurer(self: Arc<Self>, r: Restauration) -> Live;
+    /// Ce que `ruche status` doit dire des volumes d'un service, par `projet/service`.
+    fn alertes(&self) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::new()
+    }
     /// Vrai si un disque de sauvegarde dit que ce serveur a été remonté ailleurs.
     fn remplacee(&self) -> bool {
         false

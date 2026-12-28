@@ -910,7 +910,9 @@ impl Mesureur {
             return false;
         };
         // Après `cle --renouveler`, l'ancien dépôt garde son ancienne clé.
-        let numero = keyring::numero_copie(&self.state, vue.id);
+        let Some(numero) = keyring::numero_copie(&self.state, vue.id) else {
+            return false;
+        };
         if *depot != format!("machine-{}-{numero}", vue.id) {
             return false;
         }

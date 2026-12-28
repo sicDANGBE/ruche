@@ -1,5 +1,6 @@
 //! Copies de bout en bout, relues par le vrai `restic`.
 
+mod echange;
 mod etat;
 mod restaurer;
 mod serveur;
@@ -108,6 +109,8 @@ struct Faux {
     neufs_rate: AtomicUsize,
     /// Pourquoi le service doit rester arrêté.
     bloque: Mutex<Option<String>>,
+    /// Ce que fait le service quand il est relancé.
+    depart: Depart,
 }
 
 impl Faux {
@@ -121,13 +124,27 @@ impl Faux {
     }
 }
 
+type Action = Box<dyn Fn() + Send>;
+
+#[derive(Default, Clone)]
+struct Depart(Arc<Mutex<Option<Action>>>);
+
+impl std::fmt::Debug for Depart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Depart")
+    }
+}
+
 #[derive(Debug)]
-struct Relance(Arc<Mutex<Vec<&'static str>>>, Arc<AtomicBool>);
+struct Relance(Arc<Mutex<Vec<&'static str>>>, Arc<AtomicBool>, Depart);
 
 impl Drop for Relance {
     fn drop(&mut self) {
         self.1.store(true, SeqCst);
         self.0.lock().unwrap().push("relancé");
+        if let Some(f) = &*self.2.0.lock().unwrap() {
+            f();
+        }
     }
 }
 
@@ -183,7 +200,11 @@ impl Hote for Arc<Faux> {
         if let Some(d) = self.gele.lock().unwrap().take() {
             std::fs::create_dir(d).unwrap();
         }
-        let relance = Relance(self.arrets.clone(), self.marche.clone());
+        let relance = Relance(
+            self.arrets.clone(),
+            self.marche.clone(),
+            self.depart.clone(),
+        );
         Box::pin(async { Ok(Box::new(relance) as Garde) })
     }
 

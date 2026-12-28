@@ -123,16 +123,18 @@ impl Operator for NoOperator {
 /// Services que l'appelant peut lire, avec leur état.
 pub(crate) fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
     let views = ctx.operator.services();
+    // Avant l'état : elles le lisent aussi.
+    let mut alertes = ctx.sauvegardes.alertes();
     let state = ctx.state.read();
     let keys = state.list(Kind::Service, None).into_iter();
     keys.map(|v| (v.value.key(), &v.value))
         .filter(|(k, _)| verb_check(id, Verb::Read, k).is_ok())
         .map(|(k, objet)| {
-            let view = views
-                .as_ref()
-                .and_then(|v| v.get(&format!("{}/{}", k.namespace, k.name)));
+            let nom = format!("{}/{}", k.namespace, k.name);
+            let view = views.as_ref().and_then(|v| v.get(&nom));
             let v = view.cloned().unwrap_or_default();
             let mut warnings = v.warnings;
+            warnings.extend(alertes.remove(&nom).unwrap_or_default());
             if matches!(objet, Object::Service(s) if sans_copie(&state, s)) {
                 warnings.push(UNSAVED.into());
             }

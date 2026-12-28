@@ -157,7 +157,7 @@ fn rate(e: impl std::fmt::Display) -> Echec {
 impl Ici {
     /// Rassemble la copie.
     pub fn preparer(&self, ring: &Keyring, moi: Moi) -> Result<Paquet, Echec> {
-        let etat = ring.pour_copie(moi.machine, moi.depot).map_err(rate)?;
+        let (etat, mut alertes) = ring.pour_copie(moi.machine, moi.depot).map_err(rate)?;
         let octets = etat.exporter();
         // Une copie que rien ne relirait ne vaut pas mieux que pas de copie.
         match Snapshot::importer(&octets) {
@@ -165,7 +165,7 @@ impl Ici {
             Ok(_) => return Err(rate("il ne se relit pas à l'identique")),
             Err(e) => return Err(rate(e)),
         }
-        let (mut alertes, mut infos) = (Vec::new(), Vec::new());
+        let mut infos = Vec::new();
         let services = etat.objets().filter_map(|o| match o {
             Object::Service(s) => Some((service_prefix(&s.namespace, &s.name), s.image.clone())),
             _ => None,

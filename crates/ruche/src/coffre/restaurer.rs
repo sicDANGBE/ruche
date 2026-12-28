@@ -50,8 +50,6 @@ const MARGE: u64 = 64 << 20;
 const AVIS: Duration = Duration::from_secs(10);
 /// Instances différentes au bout desquelles le service est dit cassé.
 const RELANCES: usize = 3;
-/// Rythme auquel on regarde si le service est prêt.
-const REGARD: Duration = Duration::from_millis(500);
 /// Noms montrés dans une proposition, et leur longueur.
 const NOMS: usize = 40;
 const LONGUEUR: usize = 300;
@@ -752,14 +750,20 @@ impl Coffre {
         sur_disque: &[u8],
     ) -> Result<(MotDePasse, bool), Echec> {
         let verrou = |_| Echec::new("R1400", "Ruche est verrouillé");
-        let c = self.keyring.copie(self.ici_id()?).await.map_err(verrou)?;
+        let ici = self.ici_id()?;
+        let c = match self.keyring.copie(ici).await {
+            Ok(c) => Some(c),
+            // Sans savoir lequel est en service, un dépôt se relit quand même.
+            Err(_) if keyring::numero_copie(&self.state, ici).is_none() => None,
+            Err(e) => return Err(verrou(e)),
+        };
         let etat = || {
             let a = self.keyring.copie_ancienne(source.machine, source.numero)?;
             cle::deriver(&a.maitre, &a.cle).ok()
         };
         let disque = || {
             let (_, k) = cle::lire(sur_disque).ok()?;
-            cle::deriver(&c.maitre, &k).ok()
+            cle::deriver(&c.as_ref()?.maitre, &k).ok()
         };
         // Le numéro d'une machine d'ailleurs peut être celui d'une autre d'ici : son
         // disque d'abord. Il ne suit pas un `ruche rekey` fait depuis ; l'état, si.
@@ -829,7 +833,7 @@ impl Coffre {
             cle: vec![],
             generation: 0,
             // D'un ancien, l'état n'a que la clé : elle suffit à le reconnaître.
-            attendu: Some(source.id).filter(|id| !id.is_empty()),
+            attendu: Some(source.id.clone()).filter(|id| !id.is_empty()),
         });
         e.dire(&ouvrir).await?;
         drop(ouvrir);
@@ -837,6 +841,14 @@ impl Coffre {
             Ok(Nouvelle::Pret(_)) => Ok(e),
             r => match refus(r) {
                 x if x.code == "R1703" && !sur => Err(cle_fermee()),
+                // Son dossier est là : ce n'est plus « pas sur ce disque ».
+                x if x.code == "R1703" && depuis.depot.ancien() => Err(Echec::new(
+                    "R1728",
+                    format!(
+                        "le dépôt `{}` est là, mais la clé gardée ne l'ouvre pas",
+                        nom_depot(source.machine, source.numero)
+                    ),
+                )),
                 x => Err(x),
             },
         }
@@ -1412,11 +1424,20 @@ impl Coffre {
         place: &Place,
     ) -> Result<Value, Echec> {
         let copie = &p.choisie.copie;
+        let lieux = Lieux::new(&self.hote.racine(), &place.service);
+        // Gardées aujourd'hui, `--annuler` n'y reviendra plus.
+        let anciennes = match self.notes.lire(&place.service) {
+            Ok(note) => plus_anciennes(&lieux, &note, None),
+            Err(_) => vec![],
+        };
+        let avant = p.volumes.iter().any(|v| lieux.en_place(v).exists());
         let mut max = NOMS;
         let v = loop {
             let mut v = montrer(copie, max);
             v["proposition"] = json!("restaurer");
             v["service"] = json!(place.service);
+            v["avant"] = json!(avant);
+            v["plus_anciennes"] = json!(anciennes);
             v["disque"] = json!(p.choisie.depuis.disque.name);
             v["complet"] = json!(copie.complet && !abimee(&p.revenu));
             v["fichiers"] = json!(p.revenu.fichiers);
@@ -1449,7 +1470,8 @@ impl Coffre {
         poste: &Poste,
         coupure: &mut Coupure,
     ) -> Result<Echangee, Echec> {
-        self.echanger(s, Remise::Neufs(p), poste, coupure).await
+        let remise = Remise::Neufs(&p.volumes, &p.neufs);
+        self.echanger(s, remise, poste, coupure).await
     }
 
     /// Comme [`Coffre::mettre`], pour un service qui attend ses volumes, arrêté. Relancé
@@ -1461,7 +1483,8 @@ impl Coffre {
         poste: &Poste,
         coupure: &mut Coupure,
     ) -> Result<Echangee, Echec> {
-        self.echanger(s, Remise::Attendus(p), poste, coupure).await
+        let remise = Remise::Attendus(&p.volumes, &p.neufs);
+        self.echanger(s, remise, poste, coupure).await
     }
 
     async fn demander(
@@ -1492,21 +1515,24 @@ impl Coffre {
         place: &Place,
     ) -> Result<Value, Echec> {
         let lieux = Lieux::new(&self.hote.racine(), &place.service);
-        let (gardee, defait) = {
+        let (gardee, defait, anciennes) = {
             let arret = coupure.arret.clone();
             let tour = self.tour(&place.service, poste, arret);
             let _tour = coupure.sous(tour).await?;
             let mut note = self.notes.lire(&place.service)?;
             let defait = self.solder(s, &lieux, &mut note, poste).await?;
-            (note.a_remettre().cloned(), defait)
+            let g = note.a_remettre().cloned();
+            let anciennes = plus_anciennes(&lieux, &note, g.as_ref());
+            (g, defait, anciennes)
         };
-        if defait {
-            return Ok(json!({ "fait": "volume d'avant la restauration remis" }));
+        if let Some(vides) = defait {
+            let fait = format!("échange en suspens défait{vides}");
+            return Ok(json!({ "fait": fait }));
         }
         let Some(g) = gardee else {
             return Err(Echec::new(
                 "R1731",
-                "rien à annuler : aucune restauration de ce service depuis 7 jours",
+                "rien à annuler : aucune restauration de ce service sur cette machine depuis 7 jours",
             ));
         };
         entiere(&lieux, &g)?;
@@ -1522,6 +1548,7 @@ impl Coffre {
             "service": place.service,
             "date": g.date,
             "avertissements": dites(&sans.collect::<Vec<_>>(), NOMS),
+            "plus_anciennes": anciennes,
         });
         self.demander(&v, poste, coupure, place).await?;
         let e = self.echanger(s, Remise::Garde(g), poste, coupure).await?;
@@ -1548,19 +1575,19 @@ impl Coffre {
         }
     }
 
-    /// Règle un échange resté en suspens, sous le tour du service. Vrai si des
-    /// volumes ont été remis.
+    /// Règle un échange resté en suspens, sous le tour du service. Si des volumes ont
+    /// été remis, dit ceux qui n'avaient rien à remettre.
     async fn solder(
         &self,
         s: &ServiceSpec,
         lieux: &Lieux,
         note: &mut Reprise,
         poste: &Poste,
-    ) -> Result<bool, Echec> {
-        let Some(e) = &note.echange else {
-            return Ok(false);
+    ) -> Result<Option<String>, Echec> {
+        let Some(e) = note.echange.clone() else {
+            return Ok(None);
         };
-        let a_defaire = lieux.a_defaire(e)?;
+        let a_defaire = lieux.a_defaire(&e)?;
         let mut pause = None;
         if a_defaire {
             poste
@@ -1573,9 +1600,10 @@ impl Coffre {
         if let Err(x) = self.notes.ecrire(&nom(&cle_objet(s)), note) {
             ruche_journal::warn!("{} : {x}", nom(&cle_objet(s)));
         }
+        let vides = lieux.vides(&e);
         self.hote.bloquer(&cle_objet(s), None);
         drop(pause);
-        Ok(a_defaire && issue == Some(Issue::Defait))
+        Ok((a_defaire && issue != Some(Issue::Fini)).then_some(vides))
     }
 
     /// Avant une copie : ses volumes sont-ils bien les siens ?
@@ -1611,7 +1639,7 @@ impl Coffre {
     /// Arrête le service, échange ses volumes, le relance. S'il ne repart pas avec des
     /// volumes restaurés, il retrouve ceux d'avant. L'ordre des étapes, et ce que fait
     /// une coupure à chacune : voir [`super::reprise`].
-    async fn echanger(
+    pub(super) async fn echanger(
         &self,
         s: &ServiceSpec,
         remise: Remise<'_>,
@@ -1626,13 +1654,13 @@ impl Coffre {
         let mut note = self.notes.lire(&service)?;
         self.solder(s, &lieux, &mut note, poste).await?;
         let (volumes, de, garde) = match &remise {
-            Remise::Neufs(p) | Remise::Attendus(p) => {
-                let v = p.volumes.iter().map(|v| Garde {
+            Remise::Neufs(v, neufs) | Remise::Attendus(v, neufs) => {
+                let v = v.iter().map(|v| Garde {
                     volume: v.clone(),
                     existait: true,
                 });
                 let numero = note.numero_libre(&lieux);
-                (v.collect(), p.neufs.dossier.clone(), numero)
+                (v.collect(), neufs.dossier.clone(), numero)
             }
             Remise::Garde(g) => {
                 entiere(&lieux, g)?;
@@ -1645,7 +1673,7 @@ impl Coffre {
         let pause = self.hote.arreter(s).await?;
         // L'arrêt a pu prendre du temps.
         self.inchange(s)?;
-        if matches!(remise, Remise::Attendus(_))
+        if matches!(remise, Remise::Attendus(..))
             && self.state.read().stopped(&s.namespace, &s.name).is_none()
         {
             return Err(Echec::new(
@@ -1657,11 +1685,17 @@ impl Coffre {
         let e = lieux.prevoir(&volumes, &de, garde)?;
         let ancien = e.mouvements.iter().any(|m| m.ancien.is_some());
         note.echange = Some(e.clone());
-        self.notes.ecrire(&service, &note)?;
+        // Un volume qui n'existait pas ne peut pas revenir : le service repart sans.
+        let dire = |mut x: Echec| {
+            x.texte.push_str(&lieux.vides(&e));
+            x
+        };
+        self.notes.ecrire(&service, &note).map_err(dire)?;
         let de = (!matches!(remise, Remise::Garde(_))).then_some(de);
         if let Err(x) = echanger_sur_disque(&lieux, &e, de).await {
             self.remettre(s, &lieux, &mut note).await?;
-            return Err(Echec::new("R1728", format!("échange des volumes : {x}")));
+            let x = Echec::new("R1728", format!("échange des volumes : {x}"));
+            return Err(dire(x));
         }
         poste.avis("volumes échangés, le service redémarre").await;
         drop(pause);
@@ -1682,9 +1716,11 @@ impl Coffre {
                 false
             }
             Some(Err(pourquoi)) => {
-                poste
-                    .avis(format!("{pourquoi} : l'ancien volume revient"))
-                    .await;
+                let suite = match ancien {
+                    true => "les volumes d'avant reviennent",
+                    false => "les volumes restaurés sont retirés, il n'y en avait pas avant",
+                };
+                poste.avis(format!("{pourquoi} : {suite}")).await;
                 let _pause = match self.hote.arreter(s).await {
                     Ok(p) => p,
                     Err(x) => {
@@ -1692,8 +1728,12 @@ impl Coffre {
                         return Err(Echec::new(
                             "R1735",
                             format!(
-                                "le service ne repart pas ({pourquoi}), et ne s'arrête pas non plus ({}) : le volume restauré reste, l'ancien est gardé",
-                                x.texte
+                                "le service ne repart pas ({pourquoi}), et ne s'arrête pas non plus ({}) : les volumes restaurés restent, {}",
+                                x.texte,
+                                match ancien {
+                                    true => "ceux d'avant sont gardés",
+                                    false => "il n'y en avait pas avant",
+                                }
                             ),
                         ));
                     }
@@ -1702,10 +1742,9 @@ impl Coffre {
                     ruche_journal::warn!("{service} : {x}");
                 }
                 self.remettre(s, &lieux, &mut note).await?;
-                return Err(Echec::new(
-                    "R1732",
-                    format!("avec le volume restauré, le service ne repart pas : {pourquoi}"),
-                ));
+                let x =
+                    format!("avec les volumes restaurés, le service ne repart pas : {pourquoi}");
+                return Err(dire(Echec::new("R1732", x)));
             }
         };
         self.finir(&service, &mut note);
@@ -1788,27 +1827,37 @@ impl Coffre {
                     super::service::duree(max)
                 ));
             }
-            tokio::time::sleep(REGARD).await;
+            tokio::time::sleep(self.delais.regard).await;
         }
     }
 
     /// Fait vieillir les volumes gardés, et efface ceux de plus de 7 jours. `ecoule` :
-    /// depuis le passage précédent.
-    pub async fn balayer_gardes(&self, ecoule: Duration) {
+    /// depuis le passage précédent. Rend ce qui a été réglé, déjà au journal.
+    pub async fn balayer_gardes(&self, ecoule: Duration) -> Vec<String> {
+        let mut dits = vec![];
         let Ok(_en_cours) = self.entrer().await else {
-            return;
+            return dits;
         };
-        for service in self.notes.services() {
+        let services = self.notes.services().unwrap_or_else(|e| {
+            ruche_journal::error!("{e}");
+            vec![]
+        });
+        for service in services {
             let file = self.file(&format!("service {service}"));
             // Occupé : la prochaine fois.
             let Ok(_tour) = file.try_lock() else { continue };
-            if !self.reprises.contient(&service)
-                && reprise::vieillir(&self.notes, &self.hote.racine(), &service, ecoule)
-                && let Some(k) = reprise::cle(&service)
-            {
-                self.hote.bloquer(&k, None);
+            if self.reprises.contient(&service) {
+                continue;
+            }
+            let racine = self.hote.racine();
+            if let Ok(dit) = reprise::vieillir(&self.notes, &racine, &service, ecoule) {
+                dits.extend(dit);
+                if let Some(k) = reprise::cle(&service) {
+                    self.hote.bloquer(&k, None);
+                }
             }
         }
+        dits
     }
 
     /// Où en sont les copies de chaque service qui en a, ou devrait en avoir.
@@ -1849,6 +1898,26 @@ impl Coffre {
             lignes.push(l);
         }
         lignes
+    }
+
+    /// Ce que `ruche status` doit dire de chaque service.
+    pub fn alertes(&self) -> BTreeMap<String, Vec<String>> {
+        let racine = self.hote.racine();
+        let mut perdues = reprise::sans_note(&self.notes, &racine);
+        if perdues.is_empty() {
+            return BTreeMap::new();
+        }
+        let noms: Vec<String> = {
+            let state = self.state.read();
+            let tous = state.list(Kind::Service, None).into_iter();
+            tous.map(|v| nom(&v.value.key())).collect()
+        };
+        let siennes = noms.into_iter().filter_map(|n| {
+            let gardes = perdues.remove(Lieux::new(&racine, &n).dossier())?;
+            let dites = gardes.iter().map(|g| reprise::oubliee(g)).collect();
+            Some((n, dites))
+        });
+        siennes.collect()
     }
 
     /// Heure de la dernière restauration qui s'annule encore.
@@ -1919,11 +1988,11 @@ pub(super) fn jusque(mut copies: Vec<Instantane>, avant: Option<u64>) -> Vec<Ins
 }
 
 /// Ce qui prend la place des volumes du service.
-enum Remise<'a> {
-    /// Une copie restaurée.
-    Neufs(&'a Prete),
+pub(super) enum Remise<'a> {
+    /// Une copie restaurée : ses volumes, et où ils sont.
+    Neufs(&'a [String], &'a Neufs),
     /// De même, pour un service qui doit être arrêté.
-    Attendus(&'a Prete),
+    Attendus(&'a [String], &'a Neufs),
     /// Ce qu'une restauration avait remplacé.
     Garde(Gardee),
 }
@@ -1953,6 +2022,14 @@ impl Echangee {
             "avant": self.ancien,
         })
     }
+}
+
+/// Gardes où `--annuler` n'ira pas, `sauf` celle-là exceptée : leur date, et où elles sont.
+fn plus_anciennes(lieux: &Lieux, note: &Reprise, sauf: Option<&Gardee>) -> Vec<Value> {
+    let autres = note.gardes.iter();
+    let autres = autres.filter(|g| !g.ecartee && sauf.is_none_or(|s| s.numero != g.numero));
+    let dites = autres.map(|g| json!({ "date": g.date, "dossier": lieux.garde(g.numero) }));
+    borner(dites, NOMS)
 }
 
 /// Refuse une garde où un volume manque : le service repartirait vide.

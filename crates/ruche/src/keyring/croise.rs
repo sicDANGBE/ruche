@@ -417,7 +417,8 @@ async fn a_rekey_on_its_way_does_not_bring_back_a_renewed_copy_key() {
     // Dans une copie de l'état, celle en service n'entre pas.
     let c = d.un.copie(1).await.unwrap();
     assert_eq!(c.numero, 2);
-    let etat = d.un.pour_copie(1, 2).unwrap();
+    let (etat, alertes) = d.un.pour_copie(1, 2).unwrap();
+    assert!(alertes.is_empty(), "{alertes:?}");
     assert_eq!(etat.cles(COPIE), ["coffre/cle/1"]);
     let etat = depuis_copie(etat, 1, &c.maitre, &c.cle).unwrap();
     assert_eq!(etat.cles(COPIE), ["coffre/cle/1", "coffre/cle/1/2"]);

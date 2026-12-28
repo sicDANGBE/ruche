@@ -292,7 +292,9 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     // Avant de lancer un service : chacun doit trouver un volume entier.
     let bloques = {
         let volumes = crate::driver::Paths::under(&o.data).volumes;
-        crate::coffre::reprise::reprendre(&Notes::new(local.clone()), &volumes)
+        let avec_volumes = || crate::coffre::service::avec_volumes(&state.read());
+        crate::coffre::reprise::reprendre(&Notes::new(local.clone()), &volumes, avec_volumes)
+            .bloques
     };
 
     let mut subsystems = None;
