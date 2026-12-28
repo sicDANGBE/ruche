@@ -94,7 +94,7 @@ impl Echec {
                 "rien n'a changé ; libérez de la place, ou augmentez `size` du volume, puis relancez"
             }
             "R1728" => {
-                "l'ancien volume n'a pas été touché ; essayez une autre copie (`--copie`) ou un autre disque (`--depuis`)"
+                "rien de ce que le service avait n'est perdu ; essayez une autre copie (`--copie`) ou un autre disque (`--depuis`)"
             }
             "R1729" => {
                 "l'ancien volume n'a pas été touché ; `[load]` doit recharger ce que `export` écrit : voir docs/guide-sauvegarde.md"
@@ -102,7 +102,7 @@ impl Echec {
             "R1730" => "rien n'a changé ; relancez quand vous voulez",
             "R1731" => "voyez `ruche sauvegarde`",
             "R1732" => {
-                "l'ancien volume est revenu ; voyez `ruche logs`, puis essayez une copie plus ancienne (`--copie`)"
+                "le service a retrouvé ce qu'il avait avant ; voyez `ruche logs`, puis essayez une copie plus ancienne (`--copie`)"
             }
             "R1733" => {
                 "si une autre machine de ce cluster marche encore : reliez celle-ci avec `ruche join`, puis relancez, et seuls les volumes reviendront ; si toutes sont perdues : ajoutez `--cluster-perdu`"

@@ -263,7 +263,7 @@ fn reading_the_state_leaves_no_lock_behind() {
                     let limites = String::from_utf8(lire("limits")).unwrap_or_default();
                     let bornee = limites
                         .lines()
-                        .any(|l| l.starts_with("Max data size") && l.contains("268435456"));
+                        .any(|l| l.starts_with("Max data size") && l.contains("402653184"));
                     if bornee && lire("cmdline").ends_with(b"\0__coffre\0") {
                         return true;
                     }

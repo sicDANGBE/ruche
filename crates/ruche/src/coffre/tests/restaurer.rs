@@ -153,8 +153,8 @@ impl Essais {
     /// Ce que fait le démarrage suivant, avant de lancer un service.
     fn redemarrer(&self) -> Vec<String> {
         let notes = Notes::new(self.local.clone());
-        let bloques = reprendre(&notes, &self.hote.volumes);
-        bloques.into_iter().map(|(_, r)| r).collect()
+        let fait = reprendre(&notes, &self.hote.volumes, Vec::new);
+        fait.bloques.into_iter().map(|(_, r)| r).collect()
     }
 
     /// Second disque, sur un autre tmpfs.
@@ -716,8 +716,76 @@ async fn kept_volumes_wait_for_the_service() {
         e.coffre.balayer_gardes(GARDE).await;
         assert_eq!(e.gardes().len(), 1);
     }
+    // Le premier passage ne compte pas ce qui a précédé la garde.
+    e.coffre.balayer_gardes(GARDE).await;
+    assert_eq!(e.gardes().len(), 1);
     e.coffre.balayer_gardes(GARDE).await;
     assert!(e.gardes().is_empty());
+}
+
+/// Un volume gardé que plus aucune note ne connaît : `ruche status` le dit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forgotten_guard_is_shown_with_its_service() {
+    let e = Essais::new().await;
+    e.site().await;
+    assert!(e.coffre.alertes().is_empty());
+    let garde = e.hote.volumes.join("_gardes/m_site/3");
+    std::fs::create_dir_all(garde.join("v")).unwrap();
+    let dites = e.coffre.alertes();
+    assert!(dites["m/site"][0].contains("_gardes/m_site/3"), "{dites:?}");
+}
+
+/// Un ancien dépôt absent se tait ; présent mais fermé, il est nommé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_repository_that_does_not_open_is_told() {
+    let e = Essais::new().await;
+    e.site().await;
+    e.coffre.renouveler().await.unwrap();
+    e.copier("site").await.unwrap();
+    let pannes = async || {
+        let l = e.coffre.lister(&cle_de("site")).await;
+        l[0]["pannes"].clone()
+    };
+    assert_eq!(pannes().await, json!([]));
+    std::fs::remove_dir_all(e.depot()).unwrap();
+    assert_eq!(pannes().await, json!([]), "absent");
+    std::fs::create_dir(e.depot()).unwrap();
+    let support = Arc::new(ruche_coffre::Dossier::ouvrir(&e.depot()).unwrap());
+    drop(ruche_coffre::Depot::creer(support, "un autre").unwrap());
+    let dites = pannes().await;
+    assert!(
+        dites[0].to_string().contains("`machine-1-1` est là"),
+        "{dites}"
+    );
+}
+
+/// `--annuler` alterne entre les deux derniers volumes ; les autres sont nommés.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_says_where_older_volumes_are() {
+    let e = Essais::new().await;
+    e.site().await;
+    for n in 0..2 {
+        let mut l = e.restaurer(demande("site"));
+        let (p, _) = suite(&mut l).await;
+        assert_eq!(p["avant"], true);
+        assert_eq!(p["plus_anciennes"].as_array().unwrap().len(), n, "{p}");
+        assert_eq!(accepter(&mut l).await.1, 0);
+    }
+    let vieux = e.coffre.notes.lire("m/site").unwrap().gardes[0].numero;
+    for _ in 0..2 {
+        let mut l = e.restaurer(annuler());
+        let (p, _) = suite(&mut l).await;
+        let [g] = &p["plus_anciennes"].as_array().unwrap()[..] else {
+            panic!("{p}");
+        };
+        assert!(
+            g["dossier"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("m_site/{vieux}"))
+        );
+        assert_eq!(accepter(&mut l).await.1, 0);
+    }
 }
 
 /// Une copie de `v/sous` remplace tout `v`.

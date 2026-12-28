@@ -106,7 +106,12 @@ pub(super) fn servir(
 fn ouvrir_depot(support: Arc<Surveille>, o: &Ouvrir, nom: &str) -> Result<Depot, Echec> {
     let depot = match Depot::ouvrir(support, &o.mot_de_passe) {
         Ok(d) => d,
-        Err(CoffreError::Absent | CoffreError::MotDePasse) => return Err(mauvais_disque(nom)),
+        Err(CoffreError::Absent) => return Err(mauvais_disque(nom)),
+        Err(CoffreError::MotDePasse) => {
+            let x = mauvais_disque(nom);
+            let texte = format!("{} : son dépôt refuse le mot de passe", x.texte);
+            return Err(Echec::new(&x.code, texte));
+        }
         Err(e) => return Err(echec(&e)),
     };
     match o.attendu.as_ref().is_some_and(|id| id != depot.id()) {

@@ -76,6 +76,8 @@ pub struct Delais {
     /// Un service qui redémarre sur ses volumes restaurés, en plus de la grâce de
     /// sa sonde.
     pub reprise: Duration,
+    /// Entre deux regards, pendant ce temps.
+    pub regard: Duration,
 }
 
 impl Default for Delais {
@@ -88,6 +90,7 @@ impl Default for Delais {
             export: Duration::from_secs(6 * 3600),
             reste: Duration::from_secs(30),
             reprise: Duration::from_secs(5 * 60),
+            regard: Duration::from_millis(500),
         }
     }
 }
@@ -494,6 +497,12 @@ impl Coffre {
             },
         };
         let tour = self.file(&format!("disque {}", d.name)).lock_owned().await;
+        if crate::keyring::numero_copie(&self.state, ici).is_none() {
+            return Err(Echec::new(
+                "R1723",
+                "le numéro du dépôt de cette machine est illisible dans l'état : écrire dans un autre mêlerait deux clés",
+            ));
+        }
         let acces = cle::acces(&self.keyring, ici).await;
         let acces = acces.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
         match quoi {
@@ -864,6 +873,10 @@ impl Sauvegardes for Coffre {
         Coffre::restaurer(self, r)
     }
 
+    fn alertes(&self) -> BTreeMap<String, Vec<String>> {
+        Coffre::alertes(self)
+    }
+
     fn remplacee(&self) -> bool {
         Coffre::remplacee(self)
     }
@@ -938,6 +951,16 @@ pub(super) fn cle_objet(s: &ServiceSpec) -> ObjectKey {
         namespace: s.namespace.clone(),
         name: s.name.clone(),
     }
+}
+
+/// Services qui ont des volumes.
+pub fn avec_volumes(state: &Store) -> Vec<ObjectKey> {
+    let tous = state.list(Kind::Service, None).into_iter();
+    let siens = tous.filter_map(|v| match &v.value {
+        Object::Service(s) if !s.volumes.is_empty() => Some(cle_objet(s)),
+        _ => None,
+    });
+    siens.collect()
 }
 
 /// Lecture et écriture.
