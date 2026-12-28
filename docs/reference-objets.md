@@ -567,6 +567,127 @@ Variables à donner aux services, par `env_de`.
 |---|---|---|---|
 | `<NOM>` | texte | aucun | valeur de la variable de ce nom, entre guillemets même pour un nombre |
 
+## `tache`
+
+Un programme lancé à heure dite, qui finit.
+
+- Vit dans : un projet, ou une équipe
+- Dans Kubernetes : CronJob, Job
+
+```toml
+api = "ruche/v1"
+kind = "tache"
+name = "nettoyage"
+namespace = "maison/site"
+command = ["/app/nettoyer", "--vieux"]
+
+[horaire]
+heure = "03:00"
+jours = ["lundi", "jeudi"]
+fuseau = "Europe/Paris"
+rattrapage = "2h"
+duree_max = "30m"
+
+[image]
+ref = "docker.io/organisation/app@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[resources]
+cpu = "500m"
+memory = "256Mi"
+```
+
+Elle s'écrit comme un `service`, sans port ni sonde : personne ne la joint. Elle joint les services du projet par leur nom, et Internet par un `envol`.
+
+Une seule machine la lance, jamais deux fois en même temps. Elle a réussi si son programme sort avec le code 0. Un échec ne la relance pas : elle repart à l'heure suivante, ou tout de suite par `ruche tache lancer <nom>`.
+
+`ruche status` montre le prochain départ et le dernier résultat, `ruche tache <nom>` les 10 derniers, `ruche logs <nom>` ce qu'elle a écrit la dernière fois. `ruche stop <nom>` la suspend.
+
+Une tâche et un service du même namespace ne portent pas le même nom.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `node` | nom | aucun | machine du cluster qui lance la tâche. Elle seule la lance. Sans lui, une nouvelle tâche va sur le maître choisi et y reste : [guide du cluster](guide-cluster.md). |
+| `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré. |
+| `args` | commande | aucun | remplace le `CMD` de l'image. Sans lui, l'image décide. |
+| `env_de` | liste de noms | aucun | objets `config` du même namespace dont les `[valeurs]` deviennent des variables. Si deux donnent la même, la dernière l'emporte ; `[env]` l'emporte sur toutes. |
+| `tmpfs` | liste de dossiers | aucun | dossiers en mémoire où le programme peut écrire. Ce qui y est écrit compte dans `memory` et disparaît à la fin. |
+| `tmpfs.path` | texte | obligatoire | chemin absolu dans le conteneur. Écrit seul, sans `size`, il n'a pas besoin des accolades. |
+| `tmpfs.size` | taille | `"64Mi"` | taille maximale, au plus la mémoire du service |
+
+### `[horaire]`
+
+Quand lancer la tâche : à une heure dite (`heure`), ou à intervalle régulier (`toutes_les`). Obligatoire.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `heure` | texte | un seul parmi `heure` et `toutes_les` | heure de départ, de `"00:00"` à `"23:59"`, dans le fuseau `fuseau` |
+| `fuseau` | texte | obligatoire avec `heure` | fuseau horaire de `heure`, par son nom IANA. `"UTC"` ignore les changements d'heure. |
+| `jours` | liste de choix | aucun | jours de départ, avec `heure`. Sans lui, tous les jours. `"lundi"`, `"mardi"`, `"mercredi"`, `"jeudi"`, `"vendredi"`, `"samedi"`, `"dimanche"` |
+| `toutes_les` | durée | un seul parmi `heure` et `toutes_les` | intervalle, de `"1m"` à `"168h"`. Il se compte depuis minuit UTC, pas depuis la déclaration : `"15m"` part à :00, :15, :30 et :45. |
+| `rattrapage` | durée | `"0s"` | retard admis si la machine était éteinte, ou Ruche verrouillé, à l'heure dite. Au retour, la tâche part une seule fois, même si plusieurs passages ont manqué. Une minute de retard est toujours admise. |
+| `duree_max` | durée | `"1h"` | temps au plus d'une exécution. Au-delà, elle est arrêtée. |
+
+Changement d'heure : la tâche part une fois, et une seule, chaque jour dit. Une heure qui n'existe pas ce jour-là (02:30 au printemps) devient l'heure suivante ; une heure qui existe deux fois compte la première fois.
+
+Si la précédente tourne encore, le passage est sauté. `ruche status` montre les passages sautés et manqués.
+
+Changer l'horaire ne lance rien pour les heures déjà passées.
+
+### `[image]`
+
+L'image à lancer. Une image corrigée par `ruche harden` s'appelle `local/<nom>@sha256:…`. Obligatoire.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `ref` | image | obligatoire | image et son empreinte, d'un des `registres` du namespace |
+| `exceptions` | liste de textes | aucun | défauts d'image acceptés, un par un. Règles et codes : [guide des images](guide-images.md) |
+
+### `[resources]`
+
+Ce que le programme peut consommer. Ce sont des plafonds, pas des réservations. Obligatoire.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `cpu` | CPU | obligatoire | temps de processeur au plus |
+| `memory` | taille | obligatoire | mémoire au plus. Une application qui la dépasse est arrêtée puis relancée. |
+
+### `[env]`
+
+Variables d'environnement du programme.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<NOM>` | texte ou secret | aucun | valeur de la variable `NOM`. `NOM = { secret = "db-password" }` y place un secret, avec un avertissement, car l'environnement d'un processus se lit plus facilement qu'un fichier. |
+
+### `[secrets]`
+
+Secrets remis au programme sous forme de fichiers.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | fichier où l'application lit ce `secret` du même namespace, directement dans `/run/secrets/` |
+
+### `[configs]`
+
+Fichiers de réglages, pris dans des objets `config` du même namespace.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | dossier où poser les fichiers de cette `config`, hors des volumes, des `tmpfs` et de `/tmp`, `/run`, `/dev`, `/proc`, `/sys` |
+
+### `[volumes.<nom>]`
+
+Dossiers dont le contenu est gardé d'une exécution à l'autre.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `path` | texte | obligatoire | dossier dans le conteneur, en chemin absolu |
+| `size` | taille | aucun | taille maximale, au moins `1Mi`. Sans elle, le volume peut remplir tout l'espace de Ruche. |
+
+Un volume appartient à sa tâche. Elle n'accède pas à ceux d'un service : elle le joint par son nom, comme une autre application.
+
+Il n'est pas dans les copies de `ruche sauvegarde`, qui ne prennent que les services.
+
 ## `disque`
 
 Un endroit où Ruche range les copies des services.

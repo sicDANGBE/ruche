@@ -301,6 +301,17 @@ pub(crate) fn services() -> Vec<CompletionCandidate> {
     names_of(Kind::Service)
 }
 
+pub(crate) fn taches() -> Vec<CompletionCandidate> {
+    names_of(Kind::Tache)
+}
+
+/// Services et tâches.
+pub(crate) fn programmes() -> Vec<CompletionCandidate> {
+    let mut all = list(Kind::Service.as_str());
+    all.extend(list(Kind::Tache.as_str()));
+    named(all, namespace_typed(&words()).as_deref())
+}
+
 pub(crate) fn secrets() -> Vec<CompletionCandidate> {
     names_of(Kind::Secret)
 }
@@ -339,9 +350,11 @@ fn target(words: &[String]) -> Kind {
             .find_map(|w| Kind::parse(w))
             .unwrap_or(Kind::Service);
     }
-    match words.iter().any(|w| w == "secret") {
-        true => Kind::Secret,
-        false => Kind::Service,
+    let dit = |m: &str| words.iter().any(|w| w == m);
+    match () {
+        () if dit("secret") => Kind::Secret,
+        () if dit("tache") => Kind::Tache,
+        () => Kind::Service,
     }
 }
 
@@ -382,7 +395,14 @@ pub(crate) fn explained() -> Vec<CompletionCandidate> {
 /// Namespaces de l'objet déjà nommé, sinon tous.
 pub(crate) fn namespaces() -> Vec<CompletionCandidate> {
     let words = words();
-    let typed: BTreeSet<String> = list(target(&words).as_str())
+    let mut objets = list(target(&words).as_str());
+    if ["logs", "stop", "start"]
+        .iter()
+        .any(|c| words.iter().any(|w| w == c))
+    {
+        objets.extend(list(Kind::Tache.as_str()));
+    }
+    let typed: BTreeSet<String> = objets
         .into_iter()
         .filter(|(_, name)| words.contains(name))
         .map(|(ns, _)| ns)

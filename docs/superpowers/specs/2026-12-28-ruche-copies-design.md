@@ -33,8 +33,10 @@ la deuxième copie échoue, on revient donc à l'ancienne partout. Une relance
   Ruche en relance une, et attend qu'elle ait fini de démarrer avant la
   suivante. Celles qui attendent sont toujours sondées, et reviennent seules.
 - Le proxy HTTPS essaie une autre copie quand la première refuse la connexion
-  (celui des portes `tls` le faisait déjà). Une requête déjà envoyée n'est
-  jamais rejouée : elle a pu avoir un effet.
+  (celui des portes `tls` le faisait déjà). Si la copie meurt après avoir pris
+  la requête, sans avoir rien répondu, une lecture (`GET`, `HEAD`, `OPTIONS`)
+  est donnée une fois, et une seule, à une autre copie : la requête elle-même a
+  pu tuer la première. Un envoi n'est jamais rejoué : il a pu avoir un effet.
 
 ## Historique
 

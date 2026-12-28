@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use ruche_config::{Kind, NamespaceSpec, Object, ObjectKey};
+use ruche_config::{Kind, NamespaceSpec, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use serde::{Deserialize, Serialize};
 
@@ -401,7 +401,7 @@ impl Store {
         let v = Versioned { revision, value };
         let old = self.data.objects.insert(key.clone(), v);
         // Un service recréé démarre, même si l'ancien était arrêté.
-        if old.is_none() && key.kind == Kind::Service {
+        if old.is_none() && matches!(key.kind, Kind::Service | Kind::Tache) {
             let blob = stopped_blob(&key.namespace, &key.name);
             self.data.blobs.remove(&blob);
         }
@@ -489,6 +489,29 @@ impl Store {
             .filter(|(k, _)| k.kind == kind && namespace.is_none_or(|ns| k.namespace.is_within(ns)))
             .map(|(_, v)| v)
             .collect()
+    }
+
+    /// Ce que font tourner les services puis les tâches, éventuellement dans un
+    /// namespace et ses descendants.
+    pub fn programmes(
+        &self,
+        namespace: Option<&NamespacePath>,
+    ) -> impl Iterator<Item = &ServiceSpec> + use<'_> {
+        let services = self.list(Kind::Service, namespace);
+        let taches = self.list(Kind::Tache, namespace);
+        let tous = services.into_iter().chain(taches);
+        tous.filter_map(|v| v.value.programme())
+    }
+
+    /// Clé du service ou de la tâche de ce nom : un seul des deux existe.
+    pub fn cle_programme(&self, namespace: &NamespacePath, name: &Name) -> Option<ObjectKey> {
+        let cle = |kind| ObjectKey {
+            kind,
+            namespace: namespace.clone(),
+            name: name.clone(),
+        };
+        let mut deux = [Kind::Service, Kind::Tache].into_iter().map(cle);
+        deux.find(|k| self.get(k).is_some())
     }
 
     /// Époque courante d'un volume (0 si jamais monté).
