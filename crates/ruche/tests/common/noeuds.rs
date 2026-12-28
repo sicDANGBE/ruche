@@ -197,9 +197,19 @@ impl Machine {
     pub fn appliquer(&self, toml: &str) {
         let f = self.data.with_extension("toml");
         std::fs::write(&f, toml).unwrap();
-        let o = self.commande().args(["apply", "-f"]).arg(&f).output();
-        let o = o.unwrap();
-        assert!(o.status.success(), "{}", err(&o));
+        // Élection dix fois plus courte : une écriture n'a que 0,5 s pour
+        // aboutir, et une machine chargée la dépasse. Renvoyer le même objet
+        // ne change rien.
+        let debut = Instant::now();
+        loop {
+            let o = self.commande().args(["apply", "-f"]).arg(&f).output();
+            let o = o.unwrap();
+            let tard = debut.elapsed() > Duration::from_secs(15);
+            if o.status.success() {
+                return;
+            }
+            assert!(!tard && err(&o).contains("R1521"), "{}", err(&o));
+        }
     }
 
     /// Tout ce que la machine a écrit, journal compris.

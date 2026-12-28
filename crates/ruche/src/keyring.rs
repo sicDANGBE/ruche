@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use ruche_api::{EtatReprise, Locked, RekeyError, Sealer};
-use ruche_config::{ObjectKey, SecretSource};
+use ruche_config::{Kind, Object, ObjectKey, SecretSource};
 use ruche_core::{Name, NamespacePath};
 use ruche_reconcile::SecretError;
 use ruche_reprise::{CLE, Coffre, Contenu, Reserve};
@@ -691,6 +691,18 @@ impl ruche_reconcile::Secrets for SecretReader {
     fn resolve(&self, ns: &NamespacePath, name: &Name) -> Result<String, SecretError> {
         let clair = self.0.lire_secret(ns, name)?;
         String::from_utf8(clair.to_vec()).map_err(|_| SecretError::Missing)
+    }
+
+    fn config(&self, ns: &NamespacePath, name: &Name) -> Option<ruche_config::ConfigSpec> {
+        let key = ObjectKey {
+            kind: Kind::Config,
+            namespace: ns.clone(),
+            name: name.clone(),
+        };
+        match self.0.state.read().get(&key).map(|v| &v.value) {
+            Some(Object::Config(c)) => Some(c.clone()),
+            _ => None,
+        }
     }
 }
 

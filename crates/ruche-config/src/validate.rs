@@ -476,6 +476,7 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
         Kind::Policy => policy_obj(cx, &root, name, namespace),
         Kind::Personne => personne_obj(cx, &root, name, namespace),
         Kind::Droit => droit_obj(cx, &root, name, namespace),
+        Kind::Config => config_obj(cx, &root, name, namespace),
     }
 }
 
@@ -816,6 +817,14 @@ fn service_obj(
         }
     }
 
+    let hidden: Vec<&str> = volumes
+        .values()
+        .map(|v| v.path.as_str())
+        .chain(tmpfs.iter().map(String::as_str))
+        .collect();
+    let configs = config_dirs(cx, r, &hidden);
+    let env_from = env_from(cx, root);
+
     Some(Object::Service(ServiceSpec {
         name: name?,
         namespace: namespace?,
@@ -836,6 +845,9 @@ fn service_obj(
         args,
         load,
         node: node(cx, root),
+        configs,
+        env_from,
+        config_files: BTreeMap::new(),
     }))
 }
 
@@ -934,6 +946,71 @@ fn secret_files(cx: &mut Cx<'_>, root: &dyn TableLike) -> BTreeMap<Name, String>
         cx.err("R0204", msg, span).help = Some(format!(
             "un secret se monte directement dans {DIR}, par exemple `{k} = \"{DIR}{k}\"`"
         ));
+    }
+    out
+}
+
+/// Dossiers en mémoire ou du système : ce qu'on y poserait serait masqué.
+const COVERED: [&str; 6] = ["/dev", "/proc", "/run", "/sys", "/tmp", "/var/run"];
+
+/// Section `[configs]` : `nom = "/dossier"`.
+fn config_dirs(cx: &mut Cx<'_>, root: &dyn TableLike, hidden: &[&str]) -> BTreeMap<Name, String> {
+    let mut out = BTreeMap::new();
+    let Some(s) = cx.section(root, "configs") else {
+        return out;
+    };
+    for (k, _) in s.t.iter() {
+        let name = match k.parse::<Name>() {
+            Ok(n) => n,
+            Err(e) => {
+                let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
+                cx.err("R0111", format!("{e}"), span);
+                continue;
+            }
+        };
+        let Some(dir) = cx.opt_str(&s, k) else {
+            continue;
+        };
+        let span = Cx::item_span(&s, k);
+        let plain = |c: &str| !matches!(c, "" | "." | "..") && !c.contains('\0');
+        let ok = dir
+            .strip_prefix('/')
+            .is_some_and(|d| d.trim_end_matches('/').split('/').all(plain));
+        if !ok {
+            cx.err(
+                "R0215",
+                format!("`{dir}` n'est pas un dossier du conteneur"),
+                span,
+            )
+            .help = Some(format!(
+                "utilisez un chemin absolu, sans `..`, par exemple `{k} = \"/etc/app\"`"
+            ));
+            continue;
+        }
+        let within = |top: &&str| Path::new(&dir).starts_with(top);
+        if let Some(top) = COVERED.iter().chain(hidden).find(|t| within(t)) {
+            cx.err("R0216", format!("`{dir}` serait masqué par `{top}`"), span)
+                .help = Some(
+                "les fichiers d'une `config` se posent sur ceux de l'image : choisissez un dossier hors des volumes, des `tmpfs` et des dossiers du système".into(),
+            );
+            continue;
+        }
+        out.insert(name, dir);
+    }
+    out
+}
+
+/// `env_de = ["reglages"]`.
+fn env_from(cx: &mut Cx<'_>, root: &Sec<'_>) -> Vec<Name> {
+    let mut out = Vec::new();
+    for n in cx.str_list(root, "env_de").unwrap_or_default() {
+        match n.parse::<Name>() {
+            Ok(n) => out.push(n),
+            Err(e) => {
+                let span = Cx::item_span(root, "env_de");
+                cx.err("R0111", format!("{e}"), span);
+            }
+        }
     }
     out
 }
@@ -1193,6 +1270,89 @@ fn secret_obj(
         replaces,
         generated: None,
         modified: None,
+    }))
+}
+
+/// Taille maximale d'une `config` : chaque machine la garde en mémoire.
+pub const CONFIG_MAX: usize = 256 * 1024;
+
+fn config_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_root(root, schema::CONFIG);
+    let before = cx.errors.len();
+    let mut texts = |section: &str, code, ok: fn(&str) -> bool, why: &str| {
+        let mut out = BTreeMap::new();
+        let Some(s) = cx.section(root.t, section) else {
+            return out;
+        };
+        for (k, item) in s.t.iter() {
+            let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
+            if !ok(k) {
+                cx.err(code, format!("nom `{k}` impossible dans [{section}]"), span)
+                    .help = Some(why.into());
+                continue;
+            }
+            if item
+                .as_table_like()
+                .is_some_and(|t| t.contains_key("depuis"))
+            {
+                cx.err("R0262", format!("`{k}` n'a pas été lu"), span).help = Some(
+                    "`depuis` est lu par `ruche apply`, sur votre poste : envoyez ce fichier avec cette commande".into(),
+                );
+                continue;
+            }
+            let Some(v) = cx.opt_str(&s, k) else { continue };
+            if section == "valeurs" && ruche_core::looks_secret(k, &v) {
+                cx.warnings.push(
+                    Diagnostic::warning(
+                        "W0201",
+                        format!("`{k}` ressemble à un secret écrit en clair"),
+                    )
+                    .at(cx.map, span)
+                    .label("valeur en clair")
+                    .help("une `config` n'est pas chiffrée : créez un objet `secret`"),
+                );
+            }
+            out.insert(k.to_owned(), v);
+        }
+        out
+    };
+    let file = |n: &str| !matches!(n, "" | "." | "..") && !n.contains(['/', '\0']) && n.len() < 256;
+    let var = |n: &str| !n.is_empty() && !n.contains(['=', '\0']);
+    let files = texts(
+        "fichiers",
+        "R0261",
+        file,
+        "un nom de fichier simple, sans `/` : le dossier se choisit dans `[configs]` du service",
+    );
+    let values = texts("valeurs", "R0261", var, "un nom de variable, sans `=`");
+    let empty = files.is_empty() && values.is_empty();
+    if empty && cx.errors.len() == before {
+        cx.err("R0260", "cette `config` ne contient rien", 0..0)
+            .help = Some("ajoutez `[fichiers]` ou `[valeurs]`".into());
+    }
+    let size: usize = files
+        .iter()
+        .chain(&values)
+        .map(|(k, v)| k.len() + v.len())
+        .sum();
+    if size > CONFIG_MAX {
+        cx.err(
+            "R0263",
+            format!("`config` de {} Kio, 256 au plus", size.div_ceil(1024)),
+            0..0,
+        )
+        .help = Some("mettez les gros fichiers dans l'image ou dans un volume".into());
+    }
+    Some(Object::Config(ConfigSpec {
+        name: name?,
+        namespace: namespace?,
+        files,
+        values,
     }))
 }
 

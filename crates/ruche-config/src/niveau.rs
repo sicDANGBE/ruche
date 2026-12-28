@@ -22,11 +22,17 @@ pub struct Nouveaute {
 
 /// Chemin dans l'objet (`Service.probe.Http.port`, `Service.trace=Autorise`
 /// pour une valeur) et nouveauté qu'il emploie.
-const NOUVEAUTES: &[(&str, Nouveaute)] = &[("Service.node", NODE), ("Personne.node", NODE)];
-const NODE: Nouveaute = Nouveaute {
-    champ: "node",
-    niveau: 2,
-};
+const NOUVEAUTES: &[(&str, Nouveaute)] = &[
+    ("Service.node", neuf("node", 2)),
+    ("Personne.node", neuf("node", 2)),
+    ("Config", neuf("config", 2)),
+    ("Service.configs", neuf("configs", 2)),
+    ("Service.env_from", neuf("env_de", 2)),
+];
+
+const fn neuf(champ: &'static str, niveau: u32) -> Nouveaute {
+    Nouveaute { champ, niveau }
+}
 
 /// La nouveauté la plus récente employée par cet objet.
 pub fn requis(o: &Object) -> Option<Nouveaute> {

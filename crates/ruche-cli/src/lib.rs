@@ -961,6 +961,7 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
         Err(e) => return fail(format!("{} : {e}", path.display())),
     };
     let mut ok = true;
+    let (mut ready, mut used) = (Vec::new(), std::collections::BTreeSet::new());
     for f in list {
         let source = match std::fs::read_to_string(&f) {
             Ok(s) => s,
@@ -970,6 +971,25 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
                 continue;
             }
         };
+        let source = match ruche_config::inline_files(&f, &source) {
+            Ok((s, files)) => {
+                used.extend(files);
+                s
+            }
+            Err(diags) => {
+                ok = false;
+                let map = SourceMap::new(&f, &source);
+                for d in &diags {
+                    eprintln!("{}", d.render(&map));
+                }
+                continue;
+            }
+        };
+        ready.push((f, source));
+    }
+    // Un réglage pris par `depuis` peut finir par `.toml` : ce n'est pas un objet.
+    let object = |f: &Path| !f.canonicalize().is_ok_and(|f| used.contains(&f));
+    for (f, source) in ready.into_iter().filter(|(f, _)| object(f)) {
         if dry_run {
             let map = SourceMap::new(&f, &source);
             match ruche_config::load(&f, &source) {

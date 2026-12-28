@@ -41,6 +41,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   vos sites.
 - `ruche audit verify --node <nom>` vérifie d'ici le journal d'audit d'une autre machine.
 - `ruche apply` prévient (`W0246`) quand un nom d'hôte est servi par deux machines.
+- **Réglages** : un objet `config` garde des fichiers et des valeurs, comme un ConfigMap de
+  Kubernetes. Un service les reçoit par `[configs]` (des fichiers dans un dossier) ou `env_de`
+  (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient
+  avec ses anciens réglages. `{ depuis = "nginx.conf" }` prend un fichier à côté du TOML.
+  [Guide](docs/guide-depuis-kubernetes.md#les-réglages), `ruche explain config`.
 
 ### Changé
 
@@ -50,6 +55,15 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### Corrigé
 
 - Un ordre donné en sauvegarde, puis annulé par un autre, ne revient plus après coup.
+
+### À faire en mettant à jour
+
+- Dès la première `config`, ou le premier `node` dans une déclaration, l'état ne se relit plus avec
+  une version plus ancienne. Dans un cluster, Ruche les refuse tant qu'une machine n'est pas en 0.5.0.
+
+### Limites
+
+- Une `config` n'est pas chiffrée : un mot de passe reste un `secret`.
 
 ## [0.4.0] - 2026-12-27
 
