@@ -11,8 +11,9 @@ use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Identity, Verb};
-use ruche_config::{Diagnostic, Kind, Object, ObjectKey, SourceMap, load};
+use ruche_config::{DepotSpec, Diagnostic, Kind, Object, ObjectKey, SecretSource, SourceMap, load};
 use ruche_core::Name;
+use ruche_state::depot::{self, Applique};
 use ruche_state::{Applied, Command, Store, ensemble};
 use serde_json::{Value, json};
 
@@ -30,25 +31,44 @@ const RETARD: Duration = Duration::from_secs(5);
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Demande {
-    nom: Name,
-    fichiers: Vec<Fichier>,
+pub(crate) struct Demande {
+    pub(crate) nom: Name,
+    pub(crate) fichiers: Vec<Fichier>,
     /// Supprimer ce qui n'est plus dans le dossier.
     #[serde(default)]
-    retirer: bool,
+    pub(crate) retirer: bool,
     /// Prendre ce qui est à un autre ensemble, ou à aucun.
     #[serde(default)]
-    prendre: bool,
+    pub(crate) prendre: bool,
     /// Montrer sans rien changer.
     #[serde(default)]
-    essai: bool,
+    pub(crate) essai: bool,
+}
+
+/// Commit qu'un envoi met en service, écrit avec ses objets.
+pub(crate) struct Commit {
+    /// Dépôt, tel que déclaré quand ce commit a été lu.
+    pub(crate) depot: DepotSpec,
+    /// Commit qu'il remplace.
+    pub(crate) avant: Option<Applique>,
+    pub(crate) nouveau: Applique,
+}
+
+impl Commit {
+    /// Rien n'a changé depuis la décision d'appliquer ce commit.
+    fn tient(&self, etat: &Store) -> bool {
+        let cle = Object::Depot(self.depot.clone()).key();
+        let declare = etat.get(&cle).map(|v| &v.value);
+        matches!(declare, Some(Object::Depot(d)) if *d == self.depot)
+            && depot::applique(etat, &self.depot.name) == self.avant
+    }
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Fichier {
-    nom: String,
-    texte: String,
+pub(crate) struct Fichier {
+    pub(crate) nom: String,
+    pub(crate) texte: String,
 }
 
 /// Fichier lu, et son texte pour y montrer les erreurs.
@@ -150,11 +170,32 @@ pub(crate) async fn apply(
             );
         }
     };
+    envoyer(ctx, id, &d, None).await
+}
+
+/// L'envoi lui-même ; `commit` : celui dont viennent les fichiers.
+pub(crate) async fn envoyer(
+    ctx: &ApiContext,
+    id: &Identity,
+    d: &Demande,
+    commit: Option<&Commit>,
+) -> Response<Body> {
     let cible = format!("ensemble/{}", d.nom);
     let lus = match lire(&d.fichiers) {
         Ok(l) => l,
         Err(list) => return refuses(list),
     };
+    let en_clair: Vec<Value> = (lus.iter())
+        .filter(|l| commit.is_some() && ecrit_en_clair(&l.objet))
+        .map(|l| {
+            let m = "mot de passe écrit dans le dépôt : il reste dans son historique";
+            let aide = "changez-le, retirez `valeur`, et donnez-le avec `ruche secret set`";
+            l.montrer(Diagnostic::error("R1903", m).help(aide))
+        })
+        .collect();
+    if !en_clair.is_empty() {
+        return refuses(en_clair);
+    }
     if lus.is_empty() {
         return coded(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -167,8 +208,19 @@ pub(crate) async fn apply(
     let mut inscrits = BTreeSet::new();
     for _ in 0..ESSAIS {
         let avant = ctx.state.read().copie();
-        let plan = match planifier(ctx, id, &d, &lus, &avant).await {
-            Ok(p) => p,
+        if commit.is_some_and(|c| !c.tient(&avant)) {
+            return error(
+                StatusCode::CONFLICT,
+                "le dépôt a changé pendant l'envoi : rien n'a été changé",
+                None,
+            );
+        }
+        let plan = match planifier(ctx, id, d, &lus, &avant).await {
+            Ok(mut p) => {
+                p.blobs
+                    .extend(commit.map(|c| depot::noter_applique(&d.nom, &c.nouveau)));
+                p
+            }
             Err(r) => {
                 note(ctx, id, "apply", &cible, Outcome::Refus).await;
                 return r;
@@ -183,7 +235,7 @@ pub(crate) async fn apply(
                 return r;
             }
         }
-        match ecrire(ctx, id, &d.nom, plan, &avant, &mut inscrits).await {
+        match ecrire(ctx, id, &d.nom, commit, plan, &avant, &mut inscrits).await {
             Ok(r) => return r,
             Err(revision) => attendre(ctx, revision).await,
         }
@@ -194,6 +246,10 @@ pub(crate) async fn apply(
         "d'autres changements passent sans arrêt : rien n'a été changé",
         Some("réessayez dans un instant"),
     )
+}
+
+fn ecrit_en_clair(o: &Object) -> bool {
+    matches!(o, Object::Secret(s) if matches!(s.source, SecretSource::Value(_)))
 }
 
 /// Lit tous les fichiers, ou rend toutes les erreurs de tous les fichiers.
@@ -473,6 +529,7 @@ async fn ecrire(
     ctx: &ApiContext,
     id: &Identity,
     nom: &Name,
+    commit: Option<&Commit>,
     mut plan: Plan,
     avant: &Store,
     inscrits: &mut BTreeSet<(ObjectKey, &'static str)>,
@@ -480,6 +537,17 @@ async fn ecrire(
     // Un `apply` seul, sur cette machine, finit d'abord ce qu'il a contrôlé.
     let _secrets = crate::secret::CHANGES.lock().await;
     let _namespaces = NAMESPACES.lock().await;
+    if let Some(c) = commit
+        && inscrits.insert((Object::Depot(c.depot.clone()).key(), "commit"))
+    {
+        let n = &c.nouveau;
+        let details = json!({ "commit": n.commit, "titre": n.titre, "par": n.par });
+        let cible = format!("depot/{nom}");
+        let trace = crate::server::commit(ctx, id, "commit", &cible, Outcome::Ok, Some(details));
+        if let Err(e) = trace.await {
+            return Ok(unavailable(&e));
+        }
+    }
     let mut gardes = vec![];
     for e in &mut plan.effets {
         let faire = match e.action {

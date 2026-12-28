@@ -15,6 +15,7 @@ ruche-state.workspace = true
 ruche-audit.workspace = true
 ruche-authz.workspace = true
 ruche-debug.workspace = true
+ruche-git.workspace = true
 zeroize.workspace = true
 tokio.workspace = true
 hyper.workspace = true

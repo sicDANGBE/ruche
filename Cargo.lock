@@ -3739,6 +3739,7 @@ dependencies = [
  "ruche-config",
  "ruche-core",
  "ruche-debug",
+ "ruche-git",
  "ruche-image",
  "ruche-journal",
  "ruche-lien",
