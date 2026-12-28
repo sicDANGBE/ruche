@@ -253,6 +253,7 @@ mod tests {
                 (Theme::Systeme, "mémoire".into()),
             ],
             non_vus: vec![(Theme::Disque, "SMART de sdb".into())],
+            ..Default::default()
         }
     }
 

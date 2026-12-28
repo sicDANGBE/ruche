@@ -24,6 +24,11 @@ pub struct Nouveaute {
 /// pour une valeur, `Service.volumes.*.ephemere` sous un nom libre, `Disque`
 /// pour l'objet entier) et nouveauté qu'il emploie.
 const NOUVEAUTES: &[(&str, Nouveaute)] = &[
+    ("Config", nouveau("config", 2)),
+    ("Service.configs", nouveau("configs", 2)),
+    ("Service.env_from", nouveau("env_de", 2)),
+    // Sans `uid`, une personne a toujours des `cles`.
+    ("Personne.cles", nouveau("cles", 2)),
     ("Disque", nouveau("disque", 2)),
     ("Service.genre", nouveau("type", 2)),
     ("Service.sauvegarde", nouveau("sauvegarde", 2)),

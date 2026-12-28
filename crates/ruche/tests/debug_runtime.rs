@@ -97,6 +97,7 @@ async fn env() -> Env {
         std::slice::from_ref(&layer),
         range,
         &["/data".into()],
+        &Default::default(),
     )
     .unwrap();
     let image = ImageConfig {

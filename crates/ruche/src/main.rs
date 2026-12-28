@@ -3,6 +3,7 @@
 
 use std::process::ExitCode;
 
+mod acces;
 mod admission;
 mod alloc;
 mod capture;
@@ -115,6 +116,9 @@ fn main() -> ExitCode {
     if let Commande::Doctor(a) = &cli.command {
         return sante::doctor(a, &cli.socket);
     }
+    if let Commande::Test { action } = &cli.command {
+        return sante::essayer(action, &cli.socket);
+    }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -144,6 +148,7 @@ fn main() -> ExitCode {
                 acme_annuaire,
                 acme_contact,
                 acme_racine,
+                admin,
             } => {
                 daemon::server(daemon::ServerOptions {
                     data: data.clone(),
@@ -151,6 +156,7 @@ fn main() -> ExitCode {
                     containers: !sans_conteneurs,
                     mirrors: miroirs.clone(),
                     cgroup: cgroup.clone(),
+                    admin: *admin,
                     edge: edge::EdgeOptions {
                         https: *https,
                         http: *http,

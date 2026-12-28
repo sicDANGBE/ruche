@@ -55,5 +55,7 @@ jobs:
         run: |
           sudo apt-get install -y qemu-system-x86 qemu-utils genisoimage
           sudo scripts/it-sauvegarde.sh target/x86_64-unknown-linux-musl/release/ruche
+      # Le port d'administration, vu du réseau local, d'Internet et d'un conteneur.
+      - run: sudo python3 scripts/it-acces.py target/x86_64-unknown-linux-musl/release/ruche
 
   # La compilation ARM et l'essai d'installation sont dans release.yml.

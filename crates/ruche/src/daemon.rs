@@ -126,6 +126,8 @@ pub struct ServerOptions {
     pub mirrors: Vec<String>,
     /// cgroup parent des conteneurs.
     pub cgroup: PathBuf,
+    /// Port d'administration à distance.
+    pub admin: ruche_cli::EcouteAdmin,
     /// Proxy et ACME.
     pub edge: crate::edge::EdgeOptions,
     /// Ce que systemd a gardé du Ruche précédent.
@@ -295,6 +297,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         crate::coffre::reprise::reprendre(&Notes::new(local.clone()), &volumes)
     };
 
+    let port_admin = tokio::sync::watch::Sender::new(None);
     let mut subsystems = None;
     let mut machines = None;
     if o.containers {
@@ -305,7 +308,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 local.clone(),
                 keyring.clone(),
                 images.clone(),
-                (cluster.entree(), cluster.port()),
+                (cluster.entree(), [cluster.port(), port_admin.subscribe()]),
                 bloques,
             )
             .await?,
@@ -395,6 +398,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let ctx = ApiContext {
         state: state.clone(),
         audit,
+        acces: Arc::default(),
         noeuds: cluster.clone(),
         mfa: Mfa::new(state.clone(), keyring.clone()),
         keys: TraceKeys::new(state.clone(), keyring.clone()),
@@ -425,12 +429,22 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         },
         validate: Arc::new(crate::routes::check),
     };
+    let distant = tokio::spawn(crate::acces::ecouter(
+        o.admin,
+        o.data.clone(),
+        ctx.clone(),
+        port_admin,
+    ));
     let mut api = tokio::spawn(serve(listener, ctx));
     ruche_journal::info!("prêt (API sur {})", o.socket.display());
     if ruche_api::Sealer::is_locked(&*keyring) {
         ruche_journal::warn!(
             "Ruche est verrouillé : les services en marche continuent, les autres attendent `ruche unlock`"
         );
+    }
+
+    if o.containers {
+        crate::sante::ronde::lancer(&o.data);
     }
 
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
@@ -444,6 +458,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     keyring.cloturer();
     cluster.passer_la_main().await;
     cluster.arreter();
+    distant.abort();
     if let Some(m) = machines {
         m.abort();
     }

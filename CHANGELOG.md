@@ -74,6 +74,50 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   machine du cluster. [Guide](docs/guide-sauvegarde.md).
 - Une machine seule qui a déjà un disque de sauvegarde ne peut pas rejoindre un cluster : ses
   copies n'y seraient plus lisibles (`R1503`).
+- Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
+  personne a sa clé (`ruche cle`, champ `cles` de `personne`), modifier demande un code du
+  téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
+  le réseau local, et seulement si une clé est déclarée :
+  [guide](docs/guide-acces-distant.md).
+- **Réglages** : un objet `config` garde des fichiers et des valeurs, comme un ConfigMap de
+  Kubernetes. Un service les reçoit par `[configs]` (des fichiers dans un dossier) ou `env_de`
+  (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient
+  avec ses anciens réglages. `{ depuis = "nginx.conf" }` prend un fichier à côté du TOML.
+  [Guide](docs/guide-depuis-kubernetes.md#les-réglages), `ruche explain config`.
+- `sudo ruche completion --mettre-a-jour` remet à jour l'autocomplétion seule, et
+  `ruche help completion` explique comment elle suit la version installée.
+- `sudo ruche test disque` écrit et relit pour vérifier que le disque rend bien ce qu'on lui
+  confie, puis relit les images et le journal d'audit. `--complet` relit tout le disque.
+- `sudo ruche test reseau` ouvre de vraies connexions : entre deux conteneurs d'essai, vers
+  chaque site par son nom, vers les registres et Let's Encrypt.
+  [Guide](docs/guide-sante.md#essayer-le-réseau).
+- Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
+  5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
+
+### Changé
+
+- `ruche update` et `ruche install` mettent aussi à jour l'autocomplétion de zsh et de fish si
+  elle est installée, et `ruche uninstall` la retire. Avant, seul bash était traité.
+
+### Corrigé
+
+- `ruche doctor`, sur une machine reliée, annonçait en panne les services qui tournent sur une autre.
+  Il ne parle plus que des siens, et dit de quelle machine sont les parts à donner à `ruche unlock`.
+- `ruche doctor` ne met plus sur le compte du disque actuel des erreurs d'avant son montage, donc
+  parfois celles d'un ancien disque.
+
+### À faire en mettant à jour
+
+- Dès la première `personne` avec des `cles`, l'état ne se relit plus avec une version plus ancienne.
+  Dans un cluster, Ruche refuse la première (`R1523`) tant qu'une machine ne sait pas les lire.
+- Dès la première `config`, l'état ne se relit plus avec une version plus ancienne. Dans un cluster,
+  Ruche refuse la première tant qu'une machine n'est pas en 0.5.0.
+- De même dès le premier `disque`, ou le premier service avec `[sauvegarde]`, `type` ou
+  `ephemere`.
+
+### Limites
+
+- Une `config` n'est pas chiffrée : un mot de passe reste un `secret`.
 
 ## [0.4.0] - 2026-12-27
 

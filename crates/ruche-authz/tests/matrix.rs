@@ -199,7 +199,13 @@ fn matrix_row_disks() {
 
 #[test]
 fn matrix_row_workloads() {
-    for k in [Kind::Service, Kind::Porte, Kind::Envol, Kind::Secret] {
+    for k in [
+        Kind::Service,
+        Kind::Porte,
+        Kind::Envol,
+        Kind::Secret,
+        Kind::Config,
+    ] {
         assert!(allowed(
             &id(Role::PlatformAdmin, "plateforme"),
             Verb::Write,

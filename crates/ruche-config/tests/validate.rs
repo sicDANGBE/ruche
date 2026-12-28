@@ -427,11 +427,34 @@ fn people_live_in_the_platform_and_are_not_root() {
     else {
         panic!()
     };
-    assert_eq!((p.name.as_str(), p.uid), ("alice", 1001));
+    assert_eq!((p.name.as_str(), p.uid), ("alice", Some(1001)));
     for (ns, uid) in [("a", "1001"), ("plateforme", "0")] {
         let d = load_str(&doc("personne", ns, &format!("uid = {uid}\n"))).unwrap_err();
         assert_eq!(codes(&d), ["R1102"], "{ns} {uid}");
     }
+}
+
+#[test]
+fn a_person_may_have_keys_instead_of_an_account() {
+    let cle = |n| ruche_core::CleAdmin::depuis([n; 32]).to_string();
+    let (a, b) = (cle(1), cle(2));
+    let load = |extra: String| load_str(&doc("personne", "plateforme", &extra));
+    let Object::Personne(p) = load(format!("cles = [\"{a}\", \"{b}\"]\n")).unwrap().object else {
+        panic!()
+    };
+    assert_eq!((p.uid, p.cles.len()), (None, 2));
+    let trop: Vec<String> = (0..9).map(|n| format!("\"{}\"", cle(n))).collect();
+    for l in [
+        String::new(),
+        format!("\"{a}\", \"{a}\""),
+        format!("\"{}\"", &a[..a.len() - 1]),
+        "\"ruche1.AAAA\"".into(),
+        trop.join(", "),
+    ] {
+        let d = load(format!("cles = [{l}]\n")).unwrap_err();
+        assert_eq!(codes(&d), ["R1105"], "{l}");
+    }
+    assert!(load(String::new()).is_err(), "ni compte ni clé");
 }
 
 #[test]

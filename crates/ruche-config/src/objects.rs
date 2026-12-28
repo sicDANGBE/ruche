@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use ruche_core::{Cpu, Memory, Name, NamespacePath};
+use ruche_core::{CleAdmin, Cpu, Memory, Name, NamespacePath};
 
 /// Type d'objet.
 #[derive(
@@ -23,17 +23,19 @@ pub enum Kind {
     Secret,
     /// `policy` : règles socles (admin plateforme).
     Policy,
-    /// `personne` : un compte Unix du nœud (admin plateforme).
+    /// `personne` : un compte Unix du nœud ou des clés (admin plateforme).
     Personne,
     /// `droit` : ce qu'une personne peut faire dans un namespace.
     Droit,
+    /// `config` : réglages remis aux services.
+    Config,
     /// `disque` : où vont les copies (admin plateforme).
     Disque,
 }
 
 impl Kind {
     /// Tous les types, dans l'ordre d'affichage.
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Namespace,
         Kind::Service,
         Kind::Porte,
@@ -42,6 +44,7 @@ impl Kind {
         Kind::Policy,
         Kind::Personne,
         Kind::Droit,
+        Kind::Config,
         Kind::Disque,
     ];
 
@@ -57,6 +60,7 @@ impl Kind {
             Kind::Personne => "personne",
             Kind::Droit => "droit",
             Kind::Disque => "disque",
+            Kind::Config => "config",
         }
     }
 
@@ -113,6 +117,8 @@ pub enum Object {
     Personne(PersonneSpec),
     /// Droit.
     Droit(DroitSpec),
+    /// Réglages.
+    Config(ConfigSpec),
     /// Disque.
     Disque(DisqueSpec),
 }
@@ -130,6 +136,7 @@ impl Object {
             Object::Personne(o) => (Kind::Personne, o.namespace.clone(), o.name.clone()),
             Object::Droit(o) => (Kind::Droit, o.namespace.clone(), o.name.clone()),
             Object::Disque(o) => (Kind::Disque, o.namespace.clone(), o.name.clone()),
+            Object::Config(o) => (Kind::Config, o.namespace.clone(), o.name.clone()),
         };
         ObjectKey {
             kind,
@@ -380,6 +387,52 @@ pub struct ServiceSpec {
     /// Copies à faire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sauvegarde: Option<SauvegardeSpec>,
+    /// Objets `config` dont les fichiers sont posés dans un dossier.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub configs: BTreeMap<Name, String>,
+    /// Objets `config` dont les valeurs deviennent des variables. En cas de
+    /// doublon, le dernier l'emporte, et `env` sur tous.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_from: Vec<Name>,
+    /// Fichiers des `configs`, chemin complet → contenu. Remplis par
+    /// [`ServiceSpec::with_configs`], jamais écrits dans l'état.
+    #[serde(skip)]
+    pub config_files: BTreeMap<String, String>,
+}
+
+/// Réglages non secrets, remis à des services du même namespace.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigSpec {
+    /// Nom.
+    pub name: Name,
+    /// Namespace.
+    pub namespace: NamespacePath,
+    /// Fichiers : nom → contenu.
+    pub files: BTreeMap<String, String>,
+    /// Valeurs : variable → texte.
+    pub values: BTreeMap<String, String>,
+}
+
+/// Pourquoi les `config` d'un service ne sont pas utilisables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// Cet objet n'existe pas.
+    Missing(Name),
+    /// Deux objets donnent ce même fichier.
+    Twice(String),
+    /// Ce fichier est écrit par Ruche dans chaque instance.
+    Reserved(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Missing(n) => write!(f, "config « {n} » absente"),
+            ConfigError::Twice(p) => write!(f, "deux `config` donnent le fichier {p}"),
+            ConfigError::Reserved(p) => write!(f, "{p} est écrit par Ruche"),
+        }
+    }
 }
 
 impl ServiceSpec {
@@ -390,6 +443,40 @@ impl ServiceSpec {
             EnvValue::Plain(_) => None,
         });
         env.chain(self.secret_files.keys())
+    }
+
+    /// Objets `config` dont il se sert.
+    pub fn config_names(&self) -> impl Iterator<Item = &Name> {
+        self.configs.keys().chain(&self.env_from)
+    }
+
+    /// Ce service avec le contenu de ses `config`, lues par `get`.
+    pub fn with_configs(
+        &self,
+        get: impl Fn(&Name) -> Option<ConfigSpec>,
+    ) -> Result<ServiceSpec, ConfigError> {
+        let read = |n: &Name| get(n).ok_or_else(|| ConfigError::Missing(n.clone()));
+        let mut out = self.clone();
+        out.config_files.clear();
+        for (name, dir) in &self.configs {
+            for (file, text) in read(name)?.files {
+                let path = format!("{}/{file}", dir.trim_end_matches('/'));
+                if ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"].contains(&path.as_str()) {
+                    return Err(ConfigError::Reserved(path));
+                }
+                if out.config_files.insert(path.clone(), text).is_some() {
+                    return Err(ConfigError::Twice(path));
+                }
+            }
+        }
+        for name in &self.env_from {
+            for (k, v) in read(name)?.values {
+                if !self.env.contains_key(&k) {
+                    out.env.insert(k, EnvValue::Plain(v));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Le type écrit ; sinon, un volume à garder rend le service `stateful`.
@@ -579,7 +666,8 @@ pub struct DebugPolicy {
     pub repositories: Vec<String>,
 }
 
-/// Personne : un compte Unix du nœud, reconnu par son uid.
+/// Personne : reconnue par son compte Unix sur le nœud, par ses clés à
+/// distance, ou les deux.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersonneSpec {
@@ -587,8 +675,12 @@ pub struct PersonneSpec {
     pub name: Name,
     /// Toujours `plateforme`.
     pub namespace: NamespacePath,
-    /// uid du compte (jamais root).
-    pub uid: u32,
+    /// uid du compte (jamais root) ; sans lui, elle n'entre qu'à distance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// Clés publiques pour administrer à distance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cles: Vec<CleAdmin>,
 }
 
 /// Droit accordable.
@@ -596,7 +688,7 @@ pub struct PersonneSpec {
 #[serde(deny_unknown_fields)]
 #[serde(rename_all = "kebab-case")]
 pub enum RightName {
-    /// Gérer services, portes, envols et secrets.
+    /// Gérer services, portes, envols, secrets et configs.
     Membre,
     /// Administrer un namespace de niveau 2, ou la plateforme.
     Admin,

@@ -1,0 +1,184 @@
+//! Demandes à distance : clé seule, code du téléphone, Ruche verrouillé.
+
+mod common;
+
+use std::sync::atomic::Ordering::SeqCst;
+
+use common::{ALICE, NOW, admin, alice, apply, call, code_of, droit, enrol, service_toml, start};
+use ruche_api::ApiClient;
+use ruche_authz::Identity;
+use serde_json::{Value, json};
+
+fn chef() -> Identity {
+    Identity {
+        roles: admin().roles,
+        ..alice()
+    }
+}
+
+async fn donner(c: &ApiClient, code: &str) -> (u16, Value) {
+    call(c, "POST", "/v1/acces", json!({ "code": code })).await
+}
+
+#[tokio::test]
+async fn changing_remotely_needs_a_phone_code_reading_does_not() {
+    let env = start(admin(), false).await;
+    let local = ApiClient::new(&env.socket);
+    assert_eq!(apply(&local, "a", ALICE).await.0, 200);
+    let c = env.listen_remote("k1", chef(), false);
+    let svc = service_toml("a/x", "web");
+    assert_eq!(
+        call(&c, "GET", "/v1/objects/service", Value::Null).await.0,
+        200
+    );
+    // Sans téléphone inscrit, rien ne se modifie.
+    let (s, v) = apply(&c, "s", &svc).await;
+    assert_eq!((s, &v["code"]), (401, &json!("R1800")));
+    let (s, v) = donner(&c, "123456").await;
+    assert_eq!((s, &v["code"]), (403, &json!("R1112")));
+
+    let secret = enrol(&local, &c).await;
+    assert_eq!(donner(&c, "000000").await.0, 403);
+    assert_eq!(apply(&c, "s", &svc).await.0, 401);
+    let t = NOW + 30;
+    env.clock.store(t, SeqCst);
+    assert_eq!(donner(&c, &code_of(&secret, t)).await.0, 200);
+    assert_eq!(apply(&c, "s", &svc).await.0, 200);
+    assert_eq!(apply(&c, "d", &droit("a/x", "\"debug\"")).await.0, 200);
+    // Un code ne sert qu'une fois, et qu'à la clé qui l'a donné.
+    assert_eq!(donner(&c, &code_of(&secret, t)).await.0, 403);
+    let autre = env.listen_remote("k2", chef(), false);
+    assert_eq!(apply(&autre, "s", &svc).await.0, 401);
+
+    // Après 5 minutes : modifier, oui ; personnes, droits, machines, non.
+    env.clock.store(t + 300, SeqCst);
+    assert_eq!(apply(&c, "s", &svc).await.0, 200);
+    assert_eq!(apply(&c, "d", &droit("a/x", "\"debug\"")).await.0, 401);
+    for (m, p) in [
+        ("DELETE", "/v1/objects/droit/a/x/alice-x"),
+        ("DELETE", "/v1/objects/personne/plateforme/alice"),
+        ("DELETE", "/v1/mfa/alice"),
+        ("POST", "/v1/mfa/alice/invitation"),
+        ("POST", "/v1/rekey"),
+        ("POST", "/v1/rekey/confirmation"),
+        ("POST", "/v1/noeuds"),
+        ("DELETE", "/v1/noeuds/n1"),
+        ("PUT", "/v1/noeuds/n1/port"),
+        ("POST", "/v1/rejoindre"),
+        ("DELETE", "/v1//rejoindre"),
+    ] {
+        let (s, v) = call(&c, m, p, Value::Null).await;
+        assert_eq!((s, &v["code"]), (401, &json!("R1800")), "{m} {p}");
+    }
+    // Montrer la carte, oui ; en changer les adresses, non.
+    let carte = |a: Value| call(&c, "POST", "/v1/noeuds/carte", a);
+    assert_ne!(carte(json!({ "adresses": [] })).await.0, 401);
+    assert_eq!(carte(json!({ "adresses": ["a.test"] })).await.0, 401);
+    // Le traçage demande déjà son propre code : pas un second avant.
+    let (s, v) = call(&autre, "POST", "/v1/debug/a/x/web/cle", json!({})).await;
+    assert_ne!((s, &v["code"]), (401, &json!("R1800")));
+    // Après 8 heures : plus rien. Horloge en arrière : non plus.
+    for t in [t + 8 * 3600, t - 1] {
+        env.clock.store(t, SeqCst);
+        assert_eq!(apply(&c, "s", &svc).await.0, 401, "{t}");
+    }
+
+    // Un refus laisse une trace, avec la clé et ce qui était demandé.
+    let journal = std::fs::read_to_string(&env.audit).unwrap();
+    let refus = |cle: &str, quoi: &str| {
+        let mut l = journal.lines().filter(|l| l.contains("\"distance\""));
+        l.any(|l| l.contains(cle) && l.contains(quoi))
+    };
+    assert!(refus("\"k2\"", "POST /v1/apply") && refus("\"k1\"", "apply droit"));
+
+    // Téléphone réinitialisé : le code donné ne vaut plus rien.
+    env.clock.store(t + 60, SeqCst);
+    assert_eq!(apply(&c, "s", &svc).await.0, 200);
+    assert_eq!(
+        call(&local, "DELETE", "/v1/mfa/alice", Value::Null).await.0,
+        200
+    );
+    assert_eq!(apply(&c, "s", &svc).await.0, 401);
+
+    // L'audit dit qui, avec quelle clé, d'où ; jamais le code.
+    let journal = std::fs::read_to_string(&env.audit).unwrap();
+    let la = journal
+        .lines()
+        .find(|l| l.contains("service/a/x/web") && l.contains("alice"))
+        .unwrap();
+    assert!(la.contains("\"k1\"") && la.contains("192.168.1.9"), "{la}");
+    assert!(!journal.contains(&code_of(&secret, t)));
+    // Sur la machine même, rien ne change.
+    assert_eq!(apply(&local, "s", &svc).await.0, 200);
+    assert_eq!(donner(&local, "123456").await.0, 400);
+}
+
+#[tokio::test]
+async fn locked_node_answers_only_status_and_unlock_remotely() {
+    let env = start(admin(), true).await;
+    let c = env.listen_remote("k1", chef(), true);
+    assert_eq!(call(&c, "GET", "/v1/status", Value::Null).await.0, 200);
+    let (s, v) = call(&c, "POST", "/v1/unlock", Value::Null).await;
+    assert_eq!(s, 422, "atteint le déverrouillage : {v}");
+    for (m, p) in [
+        ("GET", "/v1/objects/service"),
+        ("GET", "/v1/audit"),
+        ("GET", "/v1/journal"),
+        ("GET", "/v1/unlock"),
+        ("POST", "/v1/apply"),
+        ("POST", "/v1/acces"),
+        ("POST", "/v1/mfa/enrolement"),
+    ] {
+        let (s, v) = call(&c, m, p, Value::Null).await;
+        assert_eq!((s, &v["code"]), (503, &json!("R1801")), "{m} {p}");
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawn_key_gets_nothing_not_even_status() {
+    let env = start(admin(), false).await;
+    let nul = Identity {
+        name: "clé:x".into(),
+        ..Identity::default()
+    };
+    let c = env.listen_remote("k1", nul, false);
+    let (s, v) = call(&c, "GET", "/v1/status", Value::Null).await;
+    assert_eq!((s, &v["code"]), (403, &json!("R1802")));
+}
+
+#[tokio::test]
+async fn a_key_withdrawn_then_restored_needs_a_new_code() {
+    let env = start(admin(), false).await;
+    let local = ApiClient::new(&env.socket);
+    assert_eq!(apply(&local, "a", ALICE).await.0, 200);
+    let cle = ruche_core::CleAdmin::depuis([7; 32]);
+    let c = env.listen_remote(&cle.empreinte(), chef(), false);
+    let secret = enrol(&local, &c).await;
+    env.clock.store(NOW + 30, SeqCst);
+    assert_eq!(donner(&c, &code_of(&secret, NOW + 30)).await.0, 200);
+    let svc = service_toml("a/x", "web");
+    let avec = format!("{ALICE}cles = [\"{cle}\"]\n");
+    assert_eq!(apply(&local, "a", &avec).await.0, 200);
+    assert_eq!(apply(&c, "s", &svc).await.0, 200);
+    assert_eq!(apply(&local, "a", ALICE).await.0, 200);
+    assert_eq!(apply(&local, "a", &avec).await.0, 200);
+    assert_eq!(apply(&c, "s", &svc).await.0, 401);
+
+    // Clé retirée, puis téléphone réinitialisé, depuis une autre machine :
+    // rien ne passe par cette API, seul l'état change.
+    env.clock.store(NOW + 60, SeqCst);
+    assert_eq!(donner(&c, &code_of(&secret, NOW + 60)).await.0, 200);
+    env.acces.garder(&[cle].into());
+    assert_eq!(apply(&c, "s", &svc).await.0, 200);
+    env.acces.garder(&[].into());
+    assert_eq!(apply(&c, "s", &svc).await.0, 401);
+    env.clock.store(NOW + 90, SeqCst);
+    assert_eq!(donner(&c, &code_of(&secret, NOW + 90)).await.0, 200);
+    assert_eq!(apply(&c, "s", &svc).await.0, 200);
+    let vide = ruche_state::Command::PutBlob {
+        key: "mfa/alice".into(),
+        value: serde_json::to_vec(&ruche_debug::mfa::MfaState::default()).unwrap(),
+    };
+    env.state.write(vide).await.unwrap();
+    assert_eq!(apply(&c, "s", &svc).await.0, 401);
+}

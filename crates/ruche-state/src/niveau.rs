@@ -180,9 +180,17 @@ mod tests {
                 "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"a\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\ndefaut = true\n",
             ),
             objet(&format!(
-                "kind = \"service\"\nnamespace = \"a/x\"\ntype = \"stateful\"\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\nvers = [\"web\"]\ndossiers = [\"data\"]\n",
+                "kind = \"service\"\nnamespace = \"a/x\"\ntype = \"stateful\"\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\nvers = [\"web\"]\ndossiers = [\"data\"]\n",
                 "0".repeat(64)
             )),
+            objet(&format!(
+                "kind = \"personne\"\nnamespace = \"plateforme\"\ncles = [\"{}\"]\n",
+                ruche_core::CleAdmin::depuis([1; 32])
+            )),
+            objet(
+                "kind = \"config\"\nnamespace = \"a/x\"\n[fichiers]\n\"a.conf\" = \"x\"\n[valeurs]\nA = \"1\"\n",
+            ),
+            // En dernier : ensuite, un ordre sans signature est écarté.
             r.fondation(),
         ];
         let Command::Put(o) = objet(envol) else {

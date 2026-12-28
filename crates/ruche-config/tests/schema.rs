@@ -31,6 +31,8 @@ resources = {{ cpu = "1", memory = "2Gi" }}
 probe = {{ {p}, interval = "1s", timeout = "1s", failures = 1, start_period = "1s" }}
 secrets = {{ x = "/run/secrets/x" }}
 load = {{ command = ["/e"] }}
+env_de = ["y"]
+configs = {{ x = "/n" }}
 [env]
 X = {{ secret = "f" }}
 {donnees}"#
@@ -95,7 +97,11 @@ sources_tcp = ["192.0.2.0/24"]
 debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] }}
 "#
         )],
-        Kind::Personne => vec!["namespace = \"plateforme\"\nuid = 1\n".to_owned()],
+        Kind::Personne => vec![
+            "namespace = \"plateforme\"\nuid = 1\n".to_owned(),
+            "namespace = \"plateforme\"\nuid = 1\ncles = [\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]\n".to_owned(),
+            "namespace = \"plateforme\"\ncles = [\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]\n".to_owned(),
+        ],
         Kind::Droit => {
             vec!["namespace = \"a\"\npersonne = \"b\"\ndroits = [\"admin\"]\n".to_owned()]
         }
@@ -108,6 +114,9 @@ usage = "sauvegarde"
 defaut = true
 "#
             .to_owned(),
+        ],
+        Kind::Config => vec![
+            "namespace = \"a\"\n[fichiers]\nx = \"b\"\n[valeurs]\nX = \"b\"\n".to_owned(),
         ],
     };
     let doc = |b: &String| format!("{HEAD}kind = \"{kind}\"\n{b}").parse().unwrap();
@@ -336,7 +345,7 @@ fn kubernetes_words_lead_somewhere() {
     }
     assert_eq!(from_kube("pods"), Some("instance"));
     assert_eq!(from_kube("ingress"), Some("porte"));
-    assert_eq!(from_kube("ConfigMap"), Some("service.env"));
+    assert_eq!(from_kube("ConfigMap"), Some("config"));
     assert_eq!(from_kube("livenessProbe"), Some("service.probe"));
     assert_eq!(from_kube("autre"), None);
 }
@@ -354,8 +363,10 @@ fn unknown_field_message_points_to_a_real_help_page() {
             let Some((_, rest)) = text.split_once("`ruche explain ") else {
                 // `[env]` et `[secrets]` acceptent tout nom.
                 assert!(
-                    path.iter()
-                        .any(|p| matches!(*p, "env" | "secrets" | "volumes")),
+                    path.iter().any(|p| matches!(
+                        *p,
+                        "env" | "secrets" | "volumes" | "configs" | "fichiers" | "valeurs"
+                    )),
                     "{text}"
                 );
                 continue;

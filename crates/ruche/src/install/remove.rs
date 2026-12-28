@@ -141,9 +141,11 @@ pub fn uninstall(a: &UninstallArgs) -> Result<(), String> {
     for f in [
         units.join("ruche.service"),
         units.join(unit::MOUNT),
-        "/etc/bash_completion.d/ruche".into(),
         unit::BIN.into(),
-    ] {
+    ]
+    .into_iter()
+    .chain(ruche_cli::completion_files())
+    {
         gone(std::fs::remove_file(&f), &f)?;
     }
     run("systemctl", &["daemon-reload"])?;

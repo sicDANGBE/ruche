@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -124,15 +124,17 @@ pub(crate) fn hosts(state: &Store) -> BTreeMap<String, bool> {
     out
 }
 
+/// Autorités d'un fichier PEM.
+pub(crate) fn racines(p: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let l = CertificateDer::pem_file_iter(p).and_then(Iterator::collect);
+    l.map_err(|e| format!("error[R0723]: {} : {e}", p.display()))
+}
+
 fn acme_config(o: &EdgeOptions) -> Result<AcmeConfig, String> {
-    let mut extra_roots = Vec::new();
-    if let Some(path) = &o.acme_roots {
-        for c in CertificateDer::pem_file_iter(path)
-            .map_err(|e| format!("error[R0723]: {} : {e}", path.display()))?
-        {
-            extra_roots.push(c.map_err(|e| format!("error[R0723]: {} : {e}", path.display()))?);
-        }
-    }
+    let extra_roots = match &o.acme_roots {
+        Some(p) => racines(p)?,
+        None => Vec::new(),
+    };
     Ok(AcmeConfig {
         directory_url: o.acme_directory.clone(),
         contact: o.acme_contact.iter().cloned().collect(),

@@ -2,9 +2,12 @@
 #![forbid(unsafe_code)]
 
 mod aide;
+mod cible;
+mod cle;
 mod complete;
 mod debug;
 mod disque;
+mod ecoute;
 mod explain;
 mod image;
 mod install;
@@ -22,6 +25,7 @@ mod secret;
 mod serveur;
 mod status;
 
+pub use ecoute::{EcouteAdmin, PORT_ADMIN, privee};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -36,8 +40,10 @@ use ruche_journal::Level;
 use serde_json::Value;
 
 pub use aide::parse;
-pub use complete::install_bash;
+pub use cible::CibleAction;
+pub use cle::CleAction;
 pub use complete::{Shell, complete_from_env};
+pub use complete::{files as completion_files, refresh as refresh_completion};
 pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{line as saisir, read_shares, send as send_shares, show as show_shares};
@@ -56,6 +62,13 @@ pub struct Cli {
     /// Socket de l'API locale.
     #[arg(long, global = true, env = "RUCHE_SOCKET", default_value = DEFAULT_SOCKET)]
     pub socket: PathBuf,
+    /// Machine distante, retenue par `ruche cible add`, au lieu de celle-ci.
+    #[arg(long, global = true, value_name = "MACHINE", add = Noms::new(complete::cibles))]
+    pub sur: Option<String>,
+    /// Fichier de votre clé, pour `--sur` et `ruche cle` ; sans elle :
+    /// `~/.config/ruche/cle.json`.
+    #[arg(long, global = true, value_name = "FICHIER", value_hint = clap::ValueHint::FilePath)]
+    pub cle: Option<PathBuf>,
     /// Commande.
     #[command(subcommand)]
     pub command: Commande,
@@ -141,6 +154,11 @@ pub enum Commande {
         /// Autorités supplémentaires (PEM) pour joindre l'annuaire ACME (serveur de test).
         #[arg(long)]
         acme_racine: Option<PathBuf>,
+        /// Administration à distance : port, ouvert sur les adresses privées
+        /// de la machine dès qu'une personne a une clé ; `adresse:port` pour
+        /// une seule adresse ; `non` pour ne jamais l'ouvrir.
+        #[arg(long, value_name = "PORT", default_value = "30000")]
+        admin: EcouteAdmin,
     },
     /// Déverrouille Ruche avec 2 parts sur 3 (saisie masquée, ou tube).
     Unlock,
@@ -312,6 +330,12 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
   sudo ruche doctor --detail             avec chaque contrôle réussi
   sudo ruche doctor --rapport sante.txt  à joindre à une demande d'aide")]
     Doctor(DoctorArgs),
+    /// Essaie le disque pour de vrai, au lieu de seulement l'examiner.
+    Test {
+        /// Ce qu'il faut essayer.
+        #[command(subcommand)]
+        action: TestAction,
+    },
     /// Journal de Ruche, ou d'un service.
     ///
     /// Sans nom de service : ce que fait Ruche lui-même, classé par niveau et
@@ -460,20 +484,31 @@ puis, dans le fichier du service :
         #[command(subcommand)]
         action: MfaAction,
     },
-    /// Écrit le script d'autocomplétion pour votre shell.
+    /// Écrit, installe ou met à jour l'autocomplétion de votre shell.
     #[command(after_help = "Pour l'activer, puis ouvrir un nouveau terminal :
   sudo ruche completion bash --installer      pour tous les comptes (ou zsh, fish)
   source <(ruche completion bash)             pour ce terminal, ou dans ~/.bashrc
+
+Mise à jour : rien à faire. Les commandes et les options proposées sont celles
+du programme installé, et `ruche update` remet aussi le script à jour. Pour ne
+mettre à jour que lui, puis ouvrir un nouveau terminal :
+  sudo ruche completion --mettre-a-jour       bash, et zsh ou fish si installés
+Une copie faite ailleurs, par exemple dans votre dossier personnel, reste à
+refaire à la main.
 
 Les noms de services, d'objets et de namespaces viennent du démon : ils sont
 proposés si votre compte a le droit de les lire. Après `sudo ruche`, en bash et
 zsh, ils sont demandés avec sudo, s'il n'a pas de mot de passe à redemander.")]
     Completion {
         /// Shell.
-        shell: Shell,
+        #[arg(required_unless_present = "mettre_a_jour")]
+        shell: Option<Shell>,
         /// L'installe pour tous les comptes au lieu de l'afficher (root).
         #[arg(long)]
         installer: bool,
+        /// Remet à jour les scripts déjà installés sur la machine (root).
+        #[arg(long, conflicts_with_all = ["shell", "installer"])]
+        mettre_a_jour: bool,
     },
     /// Liste les types d'objets et explique chaque champ de leurs fichiers.
     ///
@@ -516,6 +551,26 @@ Pour lister les objets qui existent : `ruche get service`.")]
         #[arg(long)]
         json: bool,
     },
+    /// Montre votre clé d'administration à distance, la crée, l'ouvre ou la ferme.
+    #[command(after_help = "Exemples :
+  ruche cle creer                              une fois, sur votre poste
+  ruche cle                                    sa partie publique, à déclarer
+  ruche --cle /media/usb/ruche.cle cle creer   clé de secours, à ranger ailleurs")]
+    Cle {
+        /// Action ; sans elle, affiche la partie publique.
+        #[command(subcommand)]
+        action: Option<CleAction>,
+    },
+    /// Retient les machines à administrer à distance, sans SSH.
+    #[command(after_help = "Exemples :
+  ruche cible add dsm01 ruche1.…     la carte vient de `ruche node carte`, sur dsm01
+  ruche --sur dsm01 status
+  ruche --sur dsm01 apply -f site.toml")]
+    Cible {
+        /// Action ; sans elle, la liste.
+        #[command(subcommand)]
+        action: Option<CibleAction>,
+    },
     /// Relie cette machine à un cluster, avec la carte de celle qui l'a créé.
     ///
     /// Cette machine n'accepte alors plus que celle de la carte. Celle-ci doit
@@ -536,6 +591,40 @@ Pour lister les objets qui existent : `ruche get service`.")]
     },
 }
 
+impl Commande {
+    /// Vrai si la commande n'a de sens que sur cette machine.
+    fn locale(&self) -> bool {
+        matches!(
+            self,
+            Commande::Install(_)
+                | Commande::Update(_)
+                | Commande::Doctor(_)
+                | Commande::Test { .. }
+                | Commande::Uninstall(_)
+                | Commande::Check { .. }
+                | Commande::Init { .. }
+                | Commande::Server { .. }
+                | Commande::Completion { .. }
+                | Commande::Cle { .. }
+                | Commande::Cible { .. }
+                | Commande::Audit {
+                    action: AuditAction::Verify { file: Some(_) }
+                }
+        )
+    }
+
+    /// Vrai si la commande n'appelle aucun démon.
+    fn seule(&self) -> bool {
+        self.locale()
+            || matches!(
+                self,
+                Commande::Help { .. }
+                    | Commande::Explain { .. }
+                    | Commande::Apply { dry_run: true, .. }
+            )
+    }
+}
+
 fn kinds() -> PossibleValuesParser {
     PossibleValuesParser::new(Kind::ALL.map(Kind::as_str))
 }
@@ -553,6 +642,47 @@ fn age(s: &str) -> Result<Duration, String> {
     days.and_then(|n| n.checked_mul(86_400).map(Duration::from_secs))
         .or_else(|| ruche_config::parse_duration(s))
         .ok_or_else(|| "attendu `30m`, `2h` ou `7j`".into())
+}
+
+/// Essais de `ruche test`.
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum TestAction {
+    /// Le disque rend-il bien ce qu'on lui a confié ?
+    ///
+    /// Écrit puis relit 64 Mio, mesure le temps d'une confirmation, relit les
+    /// images et le journal d'audit. Moins d'une minute, sans toucher à vos
+    /// services. Refusé si `ruche doctor` voit déjà le disque en panne.
+    /// Ne dit rien du contenu de vos bases : elles ont leurs propres outils.
+    #[command(after_help = "Exemples :
+  sudo ruche test disque             essai court
+  sudo ruche test disque --complet   relit aussi tout le disque, en laissant passer les services")]
+    Disque {
+        /// Relit tout le disque de Ruche, pour trouver les secteurs morts. Peut durer des heures ; Ctrl-C l'arrête sans risque.
+        #[arg(long)]
+        complet: bool,
+        /// Essaie même un disque en panne ou presque plein : il peut s'arrêter pour de bon.
+        #[arg(long)]
+        quand_meme: bool,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+        /// Dossier de données de Ruche.
+        #[arg(long, default_value = "/var/lib/ruche", hide = true)]
+        data: PathBuf,
+    },
+    /// Services, sites et sorties se joignent-ils ?
+    ///
+    /// Relie deux conteneurs d'essai, ouvre chaque site par son nom comme un
+    /// visiteur, et joint les registres et Let's Encrypt, sans demander de
+    /// certificat. Une dizaine de secondes, sans toucher à vos services.
+    #[command(after_help = "Exemples :
+  sudo ruche test reseau
+  sudo ruche test reseau --json | jq .constats")]
+    Reseau {
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Arguments de `ruche doctor`.
@@ -835,6 +965,11 @@ pub enum MfaAction {
     },
     /// Enregistre votre application, avec le code d'invitation reçu.
     Enroler,
+    /// Donne un code à une machine distante, par exemple avant un script.
+    ///
+    /// Il permet de modifier pendant 8 heures avec la même clé. Sans cette
+    /// commande, le code est demandé quand il manque.
+    Code,
     /// Oublie le second facteur d'une personne (administrateur).
     Reinitialiser {
         /// Personne.
@@ -938,13 +1073,22 @@ pub enum NodeAction {
 /// Exécute une commande qui ne demande pas le démon local en processus.
 /// Renvoie `None` pour les commandes gérées par le binaire lui-même.
 pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
-    let api = ApiClient::new(&cli.socket);
+    let api = match &cli.sur {
+        Some(nom) if !cli.command.seule() => {
+            match cible::client(nom, cli.cle.as_deref(), false).await {
+                Ok(api) => api,
+                Err(e) => return Some(e.dire()),
+            }
+        }
+        _ => ApiClient::new(&cli.socket),
+    };
     Some(match &cli.command {
         Commande::Install(_)
         | Commande::Update(_)
         | Commande::Uninstall(_)
         | Commande::Check { .. }
         | Commande::Doctor(_)
+        | Commande::Test { .. }
         | Commande::Init { .. }
         | Commande::Server { .. }
         | Commande::Sauvegarde {
@@ -1009,6 +1153,8 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(SauvegardeAction::Cle { machine, .. }),
             ..
         } => sauvegarde::cle(&api, machine.as_ref()).await,
+        Commande::Cle { action } => cle::run(cli.cle.as_deref(), action.as_ref()).await,
+        Commande::Cible { action } => cible::run(action.as_ref()),
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
         Commande::Join { annuler: true, .. } => noeud::cancel(&api).await,
@@ -1067,7 +1213,12 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             namespace,
             file,
         } => load::run(&api, service, namespace, file.as_deref()).await,
-        Commande::Completion { shell, installer } => complete::script(*shell, *installer),
+        Commande::Completion {
+            shell: Some(shell),
+            installer,
+            ..
+        } => complete::script(*shell, *installer),
+        Commande::Completion { shell: None, .. } => complete::update(),
         Commande::Explain {
             sujet,
             tout,
@@ -1183,6 +1334,7 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
         Err(e) => return fail(format!("{} : {e}", path.display())),
     };
     let mut ok = true;
+    let (mut ready, mut used) = (Vec::new(), std::collections::BTreeSet::new());
     for f in list {
         let source = match std::fs::read_to_string(&f) {
             Ok(s) => s,
@@ -1192,6 +1344,25 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
                 continue;
             }
         };
+        let source = match ruche_config::inline_files(&f, &source) {
+            Ok((s, files)) => {
+                used.extend(files);
+                s
+            }
+            Err(diags) => {
+                ok = false;
+                let map = SourceMap::new(&f, &source);
+                for d in &diags {
+                    eprintln!("{}", d.render(&map));
+                }
+                continue;
+            }
+        };
+        ready.push((f, source));
+    }
+    // Un réglage pris par `depuis` peut finir par `.toml` : ce n'est pas un objet.
+    let object = |f: &Path| !f.canonicalize().is_ok_and(|f| used.contains(&f));
+    for (f, source) in ready.into_iter().filter(|(f, _)| object(f)) {
         if dry_run {
             let map = SourceMap::new(&f, &source);
             match ruche_config::load(&f, &source) {

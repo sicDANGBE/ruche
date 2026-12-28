@@ -21,16 +21,16 @@ fn octets(h: &str) -> Vec<u8> {
 /// états différents. Ne pas le refaire : créer un niveau
 /// (`ruche_state::NIVEAU`) qui garde l'ancien effet pour l'ancien niveau.
 #[test]
-fn journal_of_each_level_gives_the_same_state() {
+fn each_level_journal_gives_the_same_state() {
     let journaux = [
         include_str!("niveaux/1.journal"),
         include_str!("niveaux/2.journal"),
     ];
     assert_eq!(journaux.len(), NIVEAU as usize);
-    journaux.into_iter().for_each(rejouer);
+    journaux.into_iter().for_each(same_state);
 }
 
-fn rejouer(texte: &str) {
+fn same_state(texte: &str) {
     let (journal, attendue) = texte.trim_end().rsplit_once('\n').unwrap();
     let mut s = Store::new(Bus::new(16));
     for l in journal.lines() {

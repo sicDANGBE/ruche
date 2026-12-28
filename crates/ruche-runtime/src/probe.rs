@@ -404,7 +404,8 @@ fn fetch(host: &str, port: &str, path: &str) -> ExitCode {
 }
 
 /// Petit serveur HTTP/1.0 : `/` → ok, `/env/NOM` → variable, `/resolve/NOM`
-/// → adresse IPv4 résolue, `/write/CHEMIN` → écrit `x` dans `/CHEMIN`.
+/// → adresse IPv4 résolue, `/read/CHEMIN` → contenu de `/CHEMIN`,
+/// `/write/CHEMIN` → y écrit `x`.
 fn http(port: &str) -> ExitCode {
     use std::io::{BufRead, BufReader, Write};
     use std::net::ToSocketAddrs;
@@ -437,6 +438,11 @@ fn http(port: &str) -> ExitCode {
                     None => (502, String::new()),
                 },
                 Err(e) => (502, e.to_string()),
+            }
+        } else if let Some(p) = path.strip_prefix("/read/") {
+            match std::fs::read_to_string(format!("/{p}")) {
+                Ok(t) => (200, t),
+                Err(e) => (404, e.to_string()),
             }
         } else if let Some(p) = path.strip_prefix("/write/") {
             match std::fs::write(format!("/{p}"), b"x") {

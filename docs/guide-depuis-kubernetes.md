@@ -13,7 +13,7 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 | Certificat, cert-manager | automatique avec la `porte` |
 | NetworkPolicy de sortie | `envol` : tout est fermé par défaut |
 | Secret | `secret`, remis en fichier par `[secrets]` |
-| ConfigMap en variables | `[env]` |
+| ConfigMap | `config`, remise en fichiers par `[configs]` ou en variables par `env_de` ; voir [Les réglages](#les-réglages) |
 | PersistentVolumeClaim | `[volumes.<nom>]` du service |
 | `emptyDir` | `tmpfs`, en mémoire ; pour un gros cache, un volume |
 | `command`, `args` | `command`, `args`, avec le même sens |
@@ -34,7 +34,6 @@ entre eux : mettez une application et sa base dans le même.
 
 | Besoin | Que faire |
 |---|---|
-| fichier de ConfigMap monté | image modifiée, ou variables si l'application les accepte |
 | registre privé (`imagePullSecrets`) | [copie dans un registre local](#image-privée-ou-modifiée) |
 | CronJob, Job | un minuteur systemd sur le serveur, ou le planificateur de l'application |
 | conteneur d'initialisation | le faire dans l'image, ou à la main une fois |
@@ -49,6 +48,44 @@ entre eux : mettez une application et sa base dans le même.
 
 Un service qui dépend d'une ligne « non » doit rester ailleurs, par exemple dans
 Docker sur le même serveur, sur un autre port.
+
+## Les réglages
+
+Un `config` remplace un ConfigMap. Gardez vos fichiers tels quels, à côté du fichier
+TOML :
+
+```toml
+api = "ruche/v1"
+kind = "config"
+name = "reglages"
+namespace = "maison/site"
+
+[fichiers]
+"nginx.conf" = { depuis = "nginx.conf" }
+
+[valeurs]
+LANGUE = "fr"
+```
+
+Dans le service :
+
+```toml
+env_de = ["reglages"]        # LANGUE devient une variable
+
+[configs]
+reglages = "/etc/nginx"      # /etc/nginx/nginx.conf
+```
+
+Ce qui change par rapport à un ConfigMap :
+
+- Les fichiers **s'ajoutent** au dossier de l'image. Dans Kubernetes, ils masquaient tout
+  son contenu, sauf avec `subPath`.
+- Une modification relance l'application avec ses nouveaux réglages. Si sa sonde échoue,
+  l'ancienne instance reprend avec les anciens. Dans Kubernetes, rien ne se relançait.
+- Une `config` utilisée par un service ne se supprime pas (`R0825`).
+- Pas de fichier binaire, et 256 Kio au plus.
+
+Un fichier qui contient un mot de passe est un `secret`, pas une `config`.
 
 ## L'ordre à suivre
 

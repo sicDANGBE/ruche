@@ -97,6 +97,12 @@ impl Settings {
         all.next_back().map(|(_, v)| v.as_str())
     }
 
+    /// Un réglage répété, comme `--miroir`.
+    pub fn tous(&self, name: &str) -> Vec<&str> {
+        let all = self.0.iter().filter(|(k, _)| k == name);
+        all.map(|(_, v)| v.as_str()).collect()
+    }
+
     fn set(&mut self, name: &str, values: &[String]) -> Result<(), String> {
         if values.is_empty() {
             return Ok(());
