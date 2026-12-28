@@ -170,6 +170,7 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
             timeout: Duration::from_secs(1),
             failures: 3,
             start_period: Duration::from_secs(60),
+            restart_after: Duration::from_secs(300),
         },
         env: BTreeMap::new(),
         volumes: BTreeMap::new(),
@@ -186,6 +187,7 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         node: None,
         configs: BTreeMap::new(),
         env_from: vec![],
+        start: None,
         config_files: BTreeMap::new(),
     }
 }
@@ -662,6 +664,7 @@ async fn unhealthy_replacement_reports_reason_once() {
         path: "/health?token=abc".into(),
         port: 80,
     };
+    web.probe_timing.restart_after = Duration::ZERO;
     let specs = [web];
     r.tick(&specs, s(0)).await;
     r.tick(&specs, s(1)).await;
@@ -711,7 +714,10 @@ async fn failed_rollout_reports_reason() {
 #[tokio::test]
 async fn unhealthy_adopted_instance_names_its_probe() {
     let (f, v) = (Fake::default(), Vault::default());
-    let specs = [svc("web", "a")];
+    let mut web = svc("web", "a");
+    web.probe_timing.start_period = Duration::ZERO;
+    web.probe_timing.restart_after = Duration::ZERO;
+    let specs = [web];
     new(&f, &v).tick(&specs, s(0)).await;
     f.w().unhealthy.insert("web".into());
     let mut r = new(&f, &v);
@@ -894,6 +900,7 @@ async fn slow_probe_gets_its_full_timeout_without_holding_the_loop() {
         timeout: Duration::from_secs(30),
         failures: 1,
         start_period: Duration::ZERO,
+        restart_after: Duration::ZERO,
     };
     let specs = [slow, svc("web", "b")];
     let start = tokio::time::Instant::now();
@@ -1127,4 +1134,220 @@ async fn failed_stop_is_reported_and_retried() {
     r.tick(&specs, s(2)).await;
     assert!(f.running().is_empty());
     assert_eq!(r.status()["equipe/web"].message, None);
+}
+
+/// Passe chaque seconde de `from` à `to`, et rend les images lancées.
+async fn run(r: &mut Reconciler<Fake, Vault, Fake>, specs: &[ServiceSpec], from: u64, to: u64) {
+    for t in from..to {
+        r.tick(specs, s(t)).await;
+    }
+}
+
+/// La preuve principale : une base coupée deux minutes ne relance personne.
+#[tokio::test]
+async fn a_dependency_down_two_minutes_restarts_nothing() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let mut specs = [svc("web", "a"), svc("api", "a"), stateful("file", "a")];
+    for s in &mut specs {
+        s.probe_timing.interval = Duration::from_secs(10);
+    }
+    run(&mut r, &specs, 0, 20).await;
+    let before = f.running();
+    let eps = r.endpoints();
+    assert_eq!(eps.borrow()["equipe/web"].len(), 1);
+    f.log();
+    f.w()
+        .unhealthy
+        .extend(["web", "api", "file"].map(String::from));
+    run(&mut r, &specs, 20, 60).await;
+    assert!(eps.borrow().values().all(Vec::is_empty), "trafic coupé");
+    let st = r.status()["equipe/web"].clone();
+    let states: Vec<_> = st.instances.values().copied().collect();
+    assert_eq!(states, [ruche_reconcile::InstanceState::Cut]);
+    let why = st.message.unwrap();
+    assert!(why.contains("ne répond plus"), "{why}");
+    run(&mut r, &specs, 60, 140).await;
+    f.w().unhealthy.clear();
+    run(&mut r, &specs, 140, 152).await;
+    assert_eq!(f.log(), Vec::<String>::new(), "rien n'est relancé");
+    assert_eq!(r.status()["equipe/web"].echecs, 0);
+    assert_eq!(f.running(), before);
+    assert!(eps.borrow().values().all(|i| i.len() == 1), "trafic revenu");
+    let ev = r.take_events();
+    assert_eq!(ev.len(), 6, "une coupure et un retour chacun : {ev:#?}");
+    assert!(
+        ev.iter().any(|e| e.starts_with("equipe/web : ")
+            && e.contains("ne reçoit plus de visiteurs")
+            && e.contains("sonde TCP (port 80) en échec 3 fois de suite")
+            && e.contains("réponse HTTP 503")),
+        "{ev:#?}"
+    );
+    assert!(
+        ev.iter()
+            .any(|e| e.starts_with("equipe/web : ") && e.contains("répond de nouveau")),
+        "{ev:#?}"
+    );
+}
+
+#[tokio::test]
+async fn an_instance_silent_for_too_long_is_restarted() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let mut web = svc("web", "a");
+    web.probe_timing.restart_after = Duration::from_secs(100);
+    let specs = [web];
+    run(&mut r, &specs, 0, 10).await;
+    let id = f.running()[0].clone();
+    f.w().unhealthy.insert(id.clone());
+    run(&mut r, &specs, 10, 111).await;
+    assert_eq!(
+        f.running(),
+        std::slice::from_ref(&id),
+        "coupée depuis moins de 100 s"
+    );
+    run(&mut r, &specs, 111, 120).await;
+    assert_eq!(f.running().len(), 1);
+    assert_ne!(f.running()[0], id, "remplacée");
+    assert_eq!(r.status()["equipe/web"].ready.len(), 1);
+    assert_eq!(r.status()["equipe/web"].echecs, 1);
+}
+
+fn started(max: u64) -> ServiceSpec {
+    let mut web = svc("web", "a");
+    web.probe_timing.interval = Duration::from_secs(10);
+    web.start = Some(ruche_config::StartProbe {
+        probe: Probe::Exec {
+            cmd: vec!["true".into()],
+        },
+        timeout: Duration::from_secs(1),
+        max: Duration::from_secs(max),
+    });
+    web
+}
+
+/// `[demarrage]` décide des premiers visiteurs, `[probe]` de la suite.
+#[tokio::test]
+async fn the_start_probe_then_the_state_probe() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [started(60)];
+    // `[probe]` échoue : elle ne compte pas encore.
+    f.w().unhealthy.insert("web".into());
+    run(&mut r, &specs, 0, 2).await;
+    assert_eq!(r.status()["equipe/web"].ready.len(), 1);
+    run(&mut r, &specs, 2, 45).await;
+    assert!(
+        r.status()["equipe/web"].ready.is_empty(),
+        "`[probe]` échoue"
+    );
+}
+
+/// Prête à la 4e seconde, servie à la 5e, sans attendre `interval`.
+#[tokio::test]
+async fn a_starting_instance_is_probed_every_second() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let mut web = svc("web", "a");
+    web.probe_timing.interval = Duration::from_secs(10);
+    let specs = [web];
+    f.w().unhealthy.insert("web".into());
+    run(&mut r, &specs, 0, 4).await;
+    f.w().unhealthy.clear();
+    run(&mut r, &specs, 4, 6).await;
+    assert_eq!(r.status()["equipe/web"].ready.len(), 1);
+}
+
+#[tokio::test]
+async fn a_version_not_ready_in_time_goes_back() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let old = [stateful("web", "a")];
+    run(&mut r, &old, 0, 5).await;
+    let mut new = started(120);
+    new.volumes = old[0].volumes.clone();
+    new.image = svc("web", "b").image;
+    new.start.as_mut().unwrap().probe = Probe::Exec {
+        cmd: vec!["false".into()],
+    };
+    let new = [new];
+    run(&mut r, &new, 5, 120).await;
+    let made = |f: &Fake| f.w().created.last().unwrap().1.clone();
+    assert_eq!(made(&f), "sha256:b", "`max` n'est pas passé");
+    run(&mut r, &new, 120, 140).await;
+    assert_eq!(made(&f), "sha256:a");
+    let st = &r.status()["equipe/web"];
+    assert_eq!(st.ready.len(), 1);
+    assert!(
+        st.message.as_deref().unwrap().contains("en échec"),
+        "{st:?}"
+    );
+}
+
+/// Elle s'arrête à chaque lancement : sans retour, un service à volume
+/// resterait éteint.
+#[tokio::test]
+async fn a_version_that_keeps_exiting_goes_back() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let old = [stateful("db", "a")];
+    run(&mut r, &old, 0, 5).await;
+    f.w()
+        .unhealthy
+        .insert(ruche_reconcile::config_hash(&stateful("db", "b"), &[], &[]));
+    let bad = [stateful("db", "b")];
+    for t in 5..200 {
+        r.tick(&bad, s(t)).await;
+        let last = f.w().created.last().unwrap().clone();
+        if last.1 == "sha256:b" {
+            f.crash(&last.0);
+        }
+    }
+    assert_eq!(f.w().created.last().unwrap().1, "sha256:a");
+    assert_eq!(r.status()["equipe/db"].ready.len(), 1);
+    let ev = r.take_events();
+    assert!(
+        ev.iter()
+            .any(|e| e.contains("s'arrête à chaque lancement") && e.contains("version précédente")),
+        "{ev:#?}"
+    );
+    // Elle n'est pas réessayée sans fin.
+    let n = f.w().created.len();
+    for t in 200..400 {
+        r.tick(&bad, s(t)).await;
+    }
+    assert_eq!(f.w().created.len(), n);
+}
+
+/// Ruche relancé pendant une panne : on attend, comme s'il avait tout vu.
+#[tokio::test]
+async fn adopting_a_silent_instance_does_not_restart_it() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut web = svc("web", "a");
+    web.probe_timing.start_period = Duration::ZERO;
+    let specs = [web];
+    let mut r = new(&f, &v);
+    run(&mut r, &specs, 0, 5).await;
+    let before = f.running();
+    f.w().unhealthy.insert("web".into());
+    let mut r = new(&f, &v);
+    r.adopt().await.unwrap();
+    run(&mut r, &specs, 0, 120).await;
+    assert_eq!(f.running(), before);
+    f.w().unhealthy.clear();
+    run(&mut r, &specs, 120, 122).await;
+    assert_eq!(r.status()["equipe/web"].ready, before);
+}
+
+/// Ajouter ces champs à Ruche ne remplace aucune instance en marche.
+#[test]
+fn the_start_probe_is_part_of_the_config_only_when_used() {
+    let hash = |s: &ServiceSpec| ruche_reconcile::config_hash(s, &[], &[]);
+    let base = svc("web", "a");
+    let mut other = base.clone();
+    other.start = started(60).start;
+    assert_ne!(hash(&base), hash(&other));
+    let mut other = base.clone();
+    other.probe_timing.restart_after = Duration::from_secs(5);
+    assert_ne!(hash(&base), hash(&other));
 }

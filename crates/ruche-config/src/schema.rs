@@ -413,6 +413,16 @@ pub(crate) const SERVICE: &[Field] = &[
     .notes(&[
         "Écrivez `http`, `tcp` ou `exec`, un seul des trois.",
         "Une commande `exec` a les droits, les limites et les fichiers de l'application, secrets compris, et les textes de `[env]`. Elle ne reçoit pas les secrets placés dans `[env]`. Au bout de `timeout`, elle est tuée et compte comme un échec. Si elle ne peut pas être lancée, `ruche logs` dit pourquoi.",
+        "Une instance qui ne répond plus n'est pas relancée aussitôt : Ruche ne lui envoie plus personne, et les visiteurs reviennent dès qu'elle répond. Une base en panne deux minutes ne fait donc relancer aucun de ses clients.",
+    ]),
+    section(
+        "demarrage",
+        Optional,
+        "Comment savoir si l'application est prête, au lancement. Essayée chaque seconde, elle laisse ensuite la place à `[probe]`. Sans cette section, `[probe]` sert aussi au démarrage.",
+        SERVICE_DEMARRAGE,
+    )
+    .notes(&[
+        "Utile quand démarrer prend plus de temps que répondre, ou se vérifie autrement : fin d'une migration, cache rempli.",
     ]),
     section(
         "env",
@@ -560,14 +570,66 @@ pub(crate) const SERVICE_PROBE: &[Field] = &[
         Type::Int,
         Or("3"),
         "5",
-        "échecs de suite avant de remplacer l'instance, 100 au plus",
+        "échecs de suite avant de ne plus envoyer personne à l'instance, 100 au plus",
+    ),
+    field(
+        "relance_apres",
+        Type::Duration,
+        Or("\"5m\""),
+        "\"30s\"",
+        "temps sans réponse, une fois les visiteurs écartés, avant de relancer l'instance. `\"0s\"` : tout de suite.",
     ),
     field(
         "start_period",
         Type::Duration,
         Or("\"60s\""),
         "\"5m\"",
-        "temps laissé au démarrage. Allongez-le pour une base qui s'initialise.",
+        "temps laissé au démarrage. Allongez-le pour une base qui s'initialise. Sans effet avec `[demarrage]`.",
+    ),
+];
+
+pub(crate) const SERVICE_DEMARRAGE: &[Field] = &[
+    field(
+        "http",
+        Type::Text,
+        Depends("un seul parmi `http`, `tcp` et `exec`"),
+        "\"/healthz\"",
+        "page qui doit répondre un code 200 à 399. Ruche l'appelle en HTTP/1.0 avec `Host: <adresse>:<port>` : une application qui filtre les noms d'hôte doit l'accepter.",
+    ),
+    field(
+        "tcp",
+        Type::Bool,
+        Depends("un seul parmi `http`, `tcp` et `exec`"),
+        "true",
+        "la connexion au port doit s'ouvrir",
+    ),
+    field(
+        "exec",
+        Type::Command,
+        Depends("un seul parmi `http`, `tcp` et `exec`"),
+        "[\"pg_isready\", \"-U\", \"postgres\"]",
+        "commande lancée dans l'instance, qui doit sortir avec le code 0",
+    ),
+    field(
+        "port",
+        Type::Port,
+        Depends("obligatoire avec `http` et `tcp`"),
+        "8080",
+        "port interrogé",
+    ),
+    field(
+        "timeout",
+        Type::Duration,
+        Or("\"2s\""),
+        "\"5s\"",
+        "attente d'une réponse",
+    ),
+    field(
+        "max",
+        Type::Duration,
+        Or("\"60s\""),
+        "\"5m\"",
+        "temps laissé au démarrage. Au-delà, l'ancienne version reprend ; s'il n'y en a pas, l'instance est relancée.",
     ),
 ];
 
@@ -1182,7 +1244,7 @@ const FROM_KUBE: [(&str, &str); 8] = [
     ("emptyDir", "service.tmpfs"),
     ("livenessProbe", "service.probe"),
     ("readinessProbe", "service.probe"),
-    ("startupProbe", "service.probe.start_period"),
+    ("startupProbe", "service.demarrage"),
     ("limits", "service.resources"),
     ("container", "instance"),
     ("PVC", "volume"),

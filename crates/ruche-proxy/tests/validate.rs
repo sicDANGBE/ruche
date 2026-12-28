@@ -76,6 +76,7 @@ fn service(namespace: &str, n: &str, port: u16) -> ServiceSpec {
         node: None,
         configs: BTreeMap::new(),
         env_from: vec![],
+        start: None,
         config_files: BTreeMap::new(),
     }
 }
