@@ -482,6 +482,10 @@ impl ruche_api::Operator for OperateurEssai {
     fn previous_log(&self, _: &NamespacePath, _: &Name) -> Option<ruche_api::LogFile> {
         None
     }
+    fn alertes(&self) -> Option<Arc<dyn ruche_api::Alertes>> {
+        let a = crate::sante::alerte::ici()?;
+        Some(a)
+    }
     fn adresses(&self, ns: &NamespacePath, service: &Name) -> Vec<Ipv4Addr> {
         let nom = format!("{ns}/{service}");
         let a = amonts(&self.1).filter(|(n, _)| *n == nom);

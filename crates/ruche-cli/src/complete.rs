@@ -320,6 +320,10 @@ pub(crate) fn people() -> Vec<CompletionCandidate> {
     names_of(Kind::Personne)
 }
 
+pub(crate) fn depots() -> Vec<CompletionCandidate> {
+    names_of(Kind::Depot)
+}
+
 /// Disques déclarés, et celui de Ruche.
 pub(crate) fn disques() -> Vec<CompletionCandidate> {
     let mut noms = named(list(Kind::Disque.as_str()), None);

@@ -16,6 +16,16 @@ use crate::{Diagnostic, parse_document};
 /// Le texte rendu garde les mêmes lignes : les erreurs du serveur désignent
 /// toujours celles du fichier d'origine.
 pub fn inline_files(path: &Path, source: &str) -> Result<(String, Vec<PathBuf>), Vec<Diagnostic>> {
+    inline_with(path, source, |from| du_disque(path, from))
+}
+
+/// Comme [`inline_files`], pour des fichiers qui ne sont pas sur le disque :
+/// `lire` reçoit le chemin écrit dans `depuis`, relatif et sans `..`.
+pub fn inline_with(
+    path: &Path,
+    source: &str,
+    lire: impl Fn(&Path) -> Result<(PathBuf, String), String>,
+) -> Result<(String, Vec<PathBuf>), Vec<Diagnostic>> {
     // Un fichier mal écrit est refusé plus loin, avec toutes ses erreurs.
     let Ok(raw) = parse_document(path, source) else {
         return Ok((source.to_owned(), vec![]));
@@ -32,7 +42,7 @@ pub fn inline_files(path: &Path, source: &str) -> Result<(String, Vec<PathBuf>),
         };
         let span = item.span().unwrap_or(0..0);
         let whole = item.as_inline_table().is_some();
-        match read(path, t).and_then(|r| match whole {
+        match depuis(t).and_then(&lire).and_then(|r| match whole {
             true => Ok(r),
             false => Err("écrivez-le sur une ligne, `{ depuis = \"…\" }`".into()),
         }) {
@@ -59,7 +69,7 @@ pub fn inline_files(path: &Path, source: &str) -> Result<(String, Vec<PathBuf>),
     Ok((out, used))
 }
 
-fn read(toml: &Path, t: &dyn TableLike) -> Result<(PathBuf, String), String> {
+fn depuis(t: &dyn TableLike) -> Result<&Path, String> {
     if t.len() != 1 {
         return Err("`depuis` s'écrit seul".into());
     }
@@ -71,6 +81,10 @@ fn read(toml: &Path, t: &dyn TableLike) -> Result<(PathBuf, String), String> {
     if !inside {
         return Err("chemin relatif attendu, sans `..`".into());
     }
+    Ok(from)
+}
+
+fn du_disque(toml: &Path, from: &Path) -> Result<(PathBuf, String), String> {
     let dir = match toml.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),

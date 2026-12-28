@@ -1106,9 +1106,9 @@ mod tests {
         let e = Essai::new();
         let (neufs, mut x) = e.prets();
         e.lieux.echanger(&x, Some(&neufs.dossier)).unwrap();
+        // Ouvert, l'ancien dossier garde son inode : le nouveau en reçoit un autre.
+        let _ouvert = std::fs::File::open(e.place("b")).unwrap();
         std::fs::remove_dir_all(e.place("b")).unwrap();
-        // Entre les deux, pour ne pas reprendre l'inode.
-        poser(&e.d.path().join("autre"), "");
         poser(&e.place("b"), "servi");
         x.retour = true;
         let r = Reprise {

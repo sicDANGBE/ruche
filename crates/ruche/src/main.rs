@@ -11,6 +11,7 @@ mod cluster;
 mod coffre;
 mod daemon;
 mod debug;
+mod depot;
 mod driver;
 mod edge;
 mod entree;
@@ -102,6 +103,7 @@ fn main() -> ExitCode {
         Some("__userns") => return ruche_runtime::rootfs::userns_main(),
         Some("__garde") => return ruche_runtime::garde_main(&args[2..]),
         Some("__sante") => return sante::machine::sonde_main(&args[2..]),
+        Some("__depot") => return ruche_git::programme(),
         Some("__probe") => return ruche_runtime::probe::probe_main(&args[2..]),
         // Lancée par l'unité avant `server` : un binaire qui ne la connaît pas ne
         // sait pas non plus protéger la clé que systemd lui rendrait.

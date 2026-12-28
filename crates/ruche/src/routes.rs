@@ -138,7 +138,7 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
             out.extend(shared_folder(store, d));
             return out;
         }
-        Object::Policy(_) | Object::Config(_) => Ok(()),
+        Object::Policy(_) | Object::Config(_) | Object::Depot(_) => Ok(()),
     };
     let mut d: Vec<Diagnostic> = r.err().unwrap_or_default().into_iter().map(diag).collect();
     if let Object::Porte(p) = obj {

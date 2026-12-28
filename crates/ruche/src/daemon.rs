@@ -525,6 +525,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             dehors: admin_dehors,
         },
     ));
+    let depots = crate::depot::lancer(&o.data, keyring.clone(), ctx.clone());
     let mut api = tokio::spawn(serve(listener, ctx));
     ruche_journal::info!("prêt (API sur {})", o.socket.display());
     if ruche_api::Sealer::is_locked(&*keyring) {
@@ -533,8 +534,9 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         );
     }
 
-    if o.containers {
-        crate::sante::ronde::lancer(&o.data);
+    if o.containers || std::env::var_os(crate::sante::ronde::ESSAI).is_some() {
+        crate::sante::alerte::Alerte::ouvrir(&o.data);
+        crate::sante::ronde::lancer(&o.data, &o.socket);
     }
 
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
@@ -548,6 +550,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     keyring.cloturer();
     cluster.passer_la_main().await;
     distant.abort();
+    depots.abort();
     if let Some(m) = machines {
         m.abort();
     }

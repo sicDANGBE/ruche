@@ -262,6 +262,7 @@ async fn backup_routes_follow_the_same_rule_remotely() {
         "sauvegarde/copies/a/x/web",
         "disques",
         "mesures",
+        "alerte",
         "acces/exterieur",
         "historique/a/x/web",
     ] {
@@ -275,10 +276,15 @@ async fn backup_routes_follow_the_same_rule_remotely() {
         "disques/usb/mesurer",
         "disques/usb/accepter",
         "revenir/a/x/web",
+        "alerte/essai",
     ];
     for p in modifier {
         let r = demander("POST", &format!("/v1/{p}")).await;
         assert_eq!(r, (401, "R1800".into()), "{p}");
+    }
+    for m in ["PUT", "DELETE"] {
+        let r = demander(m, "/v1/alerte").await;
+        assert_eq!(r, (401, "R1800".into()), "{m}");
     }
     let secret = enrol(&local, &c).await;
     let t = NOW + 30;
