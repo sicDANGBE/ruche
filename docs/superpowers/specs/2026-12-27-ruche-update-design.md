@@ -1,6 +1,6 @@
 # `ruche update` : mettre à jour une machine, puis tout le cluster
 
-Date : 2026-12-27. Statut : **étape 1 codée ; étapes 2 et 3 à valider par romeo**.
+Date : 2026-12-27. Statut : **validée par romeo le 2026-12-27 ; étape 1 codée, étape 2 en cours**.
 Complète le plan de mise à jour de [deux versions ensemble](2026-12-27-ruche-versions-melangees-design.md) (4.7).
 
 ## 1. La demande
@@ -60,8 +60,15 @@ avant la signature passerait. Recompiler chez soi et comparer fermerait ce trou,
 - On signe une petite fiche : numéro de version, empreinte SHA-256 de chaque fichier, versions d'où
   l'on peut venir. Un fichier d'une autre version ne peut donc pas être présenté à la place.
 
+- **Où sont les clés publiques** : dans le dépôt, `packaging/cles-de-version.pub`. Le modifier ne
+  suffit pas à faire accepter une clé : une machine ne connaît que celles du programme qu'elle a
+  déjà. Une nouvelle clé n'arrive donc que par une version signée avec une ancienne, et
+  `signer.sh` montre tout changement de clé avant de signer.
+- **La clé privée reste hors de GitHub et de tout git**, même privé : sinon ce serait le choix B.
+
 Publier devient : pousser l'étiquette, attendre la compilation, puis `scripts/signer.sh v0.5.0`. Tant
-que la version n'est pas signée, `ruche update` ne la voit pas.
+que la version n'est pas signée, c'est une préversion : ni `ruche update` ni la commande `curl` ne
+la voient.
 
 ## 5. L'ordre donné par le maître
 
@@ -120,7 +127,7 @@ cela, n'est **pas** mise à jour : `ruche node` dit d'y lancer `ruche update`.
 
 Une machine doit déjà avoir la version de l'étape 3 pour obéir : celle-là s'installe à la main partout.
 
-## 9. À valider par romeo
+## 9. Validé par romeo
 
 1. La clé de signature sur son PC, avec une clé de secours (A).
 2. Les autres machines suivent toutes seules, 10 minutes après le maître, sauf `--suspendre`.

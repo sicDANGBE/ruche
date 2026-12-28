@@ -1,0 +1,5 @@
+# Clés publiques de romeo qui signent les versions de Ruche : celle de tous les
+# jours, puis celle de secours. Incluses dans chaque programme ; `ruche update`
+# refuse une version qu'aucune des deux n'a signée. Format d'OpenSSH.
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZxexWmbd8l8Bj0H2RLGHXBUgKJzULQq7dVdxBE2elg ruche
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPAYOZ44SZiPh96DHfpd2lMzclEaoFwSeFVRRPPIXtWU ruche-secours
