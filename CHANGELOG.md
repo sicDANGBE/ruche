@@ -39,6 +39,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   `ruche install --admin <clé>` laisse créer sa clé maître depuis votre poste, avec
   `ruche --sur <machine> init`.
   [Guide](docs/guide-acces-distant.md#installer-une-machine-sans-ssh).
+- Administrer depuis l'extérieur de chez vous, par le 443, si vous l'ouvrez :
+  `ruche --sur dsm01 admin exterieur oui`. Fermé par défaut.
+  [Guide](docs/guide-acces-distant.md#depuis-lextérieur-de-chez-vous).
+- Déployer depuis un dépôt git : une `personne` avec `robot = true` applique ses fichiers sans code
+  du téléphone, avec le seul droit `membre`.
+  [Guide](docs/guide-acces-distant.md#un-robot-qui-déploie-gitops).
 
 ### À faire en mettant à jour
 

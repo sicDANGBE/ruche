@@ -52,6 +52,32 @@ pub struct EntreeNoeuds {
     pub tx: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
 }
 
+/// Protocoles de Ruche admis sur le 443, à côté des sites. Une entrée absente
+/// est refusée comme n'importe quel protocole inconnu.
+#[derive(Debug, Clone)]
+pub struct Entrees {
+    /// Machines du cluster.
+    pub noeuds: watch::Receiver<Option<EntreeNoeuds>>,
+    /// Personnes qui administrent de l'extérieur.
+    pub admin: watch::Receiver<Option<EntreeNoeuds>>,
+}
+
+impl From<watch::Receiver<Option<EntreeNoeuds>>> for Entrees {
+    fn from(noeuds: watch::Receiver<Option<EntreeNoeuds>>) -> Self {
+        let admin = aucune_machine();
+        Entrees { noeuds, admin }
+    }
+}
+
+impl Entrees {
+    /// Entrées ouvertes ; vrai pour celle des personnes.
+    fn ouvertes(&self) -> Vec<(EntreeNoeuds, bool)> {
+        let (n, a) = (self.noeuds.borrow().clone(), self.admin.borrow().clone());
+        let n = n.into_iter().map(|n| (n, false));
+        n.chain(a.map(|a| (a, true))).collect()
+    }
+}
+
 /// Pour une machine seule : aucune autre n'est attendue.
 pub fn aucune_machine() -> watch::Receiver<Option<EntreeNoeuds>> {
     watch::channel(None).1
@@ -64,7 +90,7 @@ pub async fn run_ingress(
     cfg: IngressConfig,
     mut table: watch::Receiver<Arc<RouteTable>>,
     certs: Arc<dyn CertSource>,
-    noeuds: watch::Receiver<Option<EntreeNoeuds>>,
+    entrees: impl Into<Entrees>,
     mut shutdown: ShutdownWatch,
     reserve: Arc<Reserve>,
 ) -> std::io::Result<()> {
@@ -73,7 +99,7 @@ pub async fn run_ingress(
         listener,
         table.clone(),
         certs.clone(),
-        noeuds,
+        entrees.into(),
         shutdown.clone(),
     ));
     let mut port80: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;

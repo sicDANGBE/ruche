@@ -387,7 +387,7 @@ pub async fn start(
     local: Arc<Local>,
     keyring: Arc<Keyring>,
     images: NodeImages,
-    noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
+    noeuds: ruche_proxy::Entrees,
     ports: [watch::Receiver<Option<u16>>; 2],
 ) -> Result<Node, String> {
     let driver = RuntimeDriver::new(

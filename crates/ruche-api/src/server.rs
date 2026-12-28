@@ -501,6 +501,9 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
     }
     match (req.method().clone(), segs.as_slice()) {
         (Method::POST, ["acces"]) => crate::acces::ouvrir(ctx, id, req).await,
+        (Method::GET | Method::PUT, ["acces", "exterieur"]) => {
+            crate::acces::dehors(ctx, id, req).await
+        }
         (Method::GET, ["status"]) => json_body(
             StatusCode::OK,
             json!({
@@ -700,7 +703,7 @@ async fn record_change(
         Some(Object::Droit(d)) => json!({ "personne": d.person, "droits": d.rights }),
         Some(Object::Personne(p)) => {
             let cles: Vec<String> = p.cles.iter().map(|c| c.empreinte()).collect();
-            json!({ "uid": p.uid, "cles": cles })
+            json!({ "uid": p.uid, "cles": cles, "robot": p.robot })
         }
         // Ce que le profil d'image a laissé passer, à la demande du service.
         Some(Object::Service(_)) if !exceptions.is_empty() => json!({ "exceptions": exceptions }),

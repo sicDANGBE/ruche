@@ -65,6 +65,9 @@ pub struct Identity {
     pub grants: Vec<Grant>,
     /// Compte Unix d'où vient la demande.
     pub uid: Option<u32>,
+    /// Programme déclaré `robot = true`.
+    #[serde(default)]
+    pub robot: bool,
     /// D'où vient une demande à distance ; `None` : depuis la machine même.
     pub distance: Option<Distance>,
 }

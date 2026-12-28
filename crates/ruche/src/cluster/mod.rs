@@ -24,7 +24,7 @@ use ruche_lien::{
     Annuaire, Attente, Carte, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service,
     completer, tls,
 };
-use ruche_proxy::EntreeNoeuds;
+use ruche_proxy::{EntreeNoeuds, Entrees};
 use ruche_state::{Annonce, Command, Forme, Local, Options, Registre, StateNode, Vue};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
@@ -1978,11 +1978,16 @@ impl Cluster {
 }
 
 /// Sans conteneurs, donc sans proxy : ouvre le 443 aux seules machines, dès
-/// qu'il y a un cluster.
-pub async fn ecouter_seul(ecoute: SocketAddr, mut noeuds: watch::Receiver<Option<EntreeNoeuds>>) {
-    if noeuds.wait_for(Option::is_some).await.is_ok() {
-        servir_machines(ecoute, noeuds).await;
+/// qu'il y a un cluster, et à qui administre de l'extérieur.
+pub async fn ecouter_seul(ecoute: SocketAddr, mut entrees: Entrees) {
+    let Entrees { noeuds, admin } = &mut entrees;
+    // Une entrée abandonnée ne fait pas renoncer à l'autre.
+    tokio::select! {
+        Ok(_) = noeuds.wait_for(Option::is_some) => {}
+        Ok(_) = admin.wait_for(Option::is_some) => {}
+        else => return,
     }
+    servir_machines(ecoute, entrees).await;
 }
 
 /// Écoute le port réservé tant que le registre en donne un à cette machine.
@@ -1995,7 +2000,7 @@ async fn ecouter_reserve(
         let p = *port.borrow_and_update();
         let ecouter = async {
             match p {
-                Some(p) => servir_machines(SocketAddr::new(ip, p), noeuds.clone()).await,
+                Some(p) => servir_machines(SocketAddr::new(ip, p), noeuds.clone().into()).await,
                 None => std::future::pending().await,
             }
         };
@@ -2007,7 +2012,7 @@ async fn ecouter_reserve(
 }
 
 /// Entrée réservée aux machines : aucun site n'y répond. Port pris : réessaie.
-async fn servir_machines(ecoute: SocketAddr, noeuds: watch::Receiver<Option<EntreeNoeuds>>) {
+async fn servir_machines(ecoute: SocketAddr, entrees: Entrees) {
     let mut dit = false;
     loop {
         let servir = async {
@@ -2015,7 +2020,7 @@ async fn servir_machines(ecoute: SocketAddr, noeuds: watch::Receiver<Option<Entr
             let (_table, table) = watch::channel(Arc::default());
             let (_arret, arret) = watch::channel(false);
             let certs = Arc::new(ruche_proxy::certs::StaticCerts::default());
-            ruche_proxy::https::serve_https(l, table, certs, noeuds.clone(), arret).await
+            ruche_proxy::https::serve_https(l, table, certs, entrees.clone(), arret).await
         };
         if let Err(e) = servir.await
             && !std::mem::replace(&mut dit, true)

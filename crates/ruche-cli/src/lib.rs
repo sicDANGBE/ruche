@@ -1,6 +1,7 @@
 //! Ligne de commande de Ruche : définition des commandes et commandes clientes.
 #![forbid(unsafe_code)]
 
+mod admin;
 mod aide;
 mod cible;
 mod cle;
@@ -35,6 +36,7 @@ pub(crate) use ruche_core::utc;
 use ruche_journal::Level;
 use serde_json::Value;
 
+pub use admin::AdminAction;
 pub use aide::parse;
 pub use cible::CibleAction;
 pub use cle::CleAction;
@@ -382,6 +384,16 @@ puis, dans le fichier du service :
         /// Action.
         #[command(subcommand)]
         action: MfaAction,
+    },
+    /// Par où cette machine s'administre à distance.
+    #[command(after_help = "Exemples :
+  ruche admin                              dit si l'accès de l'extérieur est ouvert
+  ruche --sur dsm01 admin exterieur oui    l'ouvre, par le 443
+  ruche --sur dsm01 admin exterieur non    le ferme, et coupe ce qui y passait")]
+    Admin {
+        /// Action ; sans elle, montre le réglage.
+        #[command(subcommand)]
+        action: Option<AdminAction>,
     },
     /// Écrit le script d'autocomplétion pour votre shell.
     #[command(after_help = "Pour l'activer, puis ouvrir un nouveau terminal :
@@ -953,6 +965,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         }
         Commande::Image { action } => image::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
+        Commande::Admin { action } => admin::run(&api, action.as_ref()).await,
         Commande::Audit {
             action: AuditAction::Verify { file: Some(f) },
         } => audit_verify_file(f),

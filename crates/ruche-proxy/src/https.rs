@@ -2,9 +2,9 @@
 //! Pingora, socle appliqué (limite de débit, en-têtes de sécurité, HSTS).
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use pingora_core::apps::{HttpServerApp, ServerApp};
@@ -22,13 +22,13 @@ use tokio::sync::watch;
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::EntreeNoeuds;
 use crate::accueil::{Attentes, EnCours, accepter, arret};
 use crate::certs::{ACME_TLS_ALPN, CertSource, https_config};
 use crate::io::Accepted;
 use crate::patience;
 use crate::ratelimit::RateLimiter;
 use crate::table::RouteTable;
+use crate::{EntreeNoeuds, Entrees};
 
 /// Délai maximal d'une poignée de main TLS.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -202,9 +202,10 @@ pub async fn serve_https(
     listener: TcpListener,
     table: watch::Receiver<Arc<RouteTable>>,
     certs: Arc<dyn CertSource>,
-    noeuds: watch::Receiver<Option<EntreeNoeuds>>,
+    entrees: impl Into<Entrees>,
     shutdown: ShutdownWatch,
 ) -> std::io::Result<()> {
+    let entrees = entrees.into();
     let app = gateway(table.clone(), true);
     let mut min = table.borrow().tls_min;
     let mut sites = https_config(certs.clone(), min).map_err(std::io::Error::other)?;
@@ -227,7 +228,7 @@ pub async fn serve_https(
             continue;
         };
         let (sites, app, shutdown) = (sites.clone(), app.clone(), shutdown.clone());
-        let noeuds = noeuds.borrow().clone();
+        let noeuds = entrees.ouvertes();
         let vivante = en_cours.une();
         tokio::spawn(async move {
             let _vivante = vivante;
@@ -255,23 +256,41 @@ pub async fn serve_https(
     Ok(())
 }
 
-/// Poignée de main. L'annonce du client dit si c'est une machine du cluster,
-/// à qui un certificat est demandé, ou un visiteur, à qui rien ne l'est.
+/// Poignée de main. L'annonce du client dit si c'est une machine du cluster
+/// ou une personne qui administre, à qui un certificat est demandé, ou un visiteur, à qui rien ne l'est.
 async fn accueillir(
     tcp: TcpStream,
     sites: Arc<ServerConfig>,
-    noeuds: Option<EntreeNoeuds>,
+    noeuds: Vec<(EntreeNoeuds, bool)>,
 ) -> std::io::Result<(TlsStream<TcpStream>, Option<EntreeNoeuds>)> {
+    let visiteur = tcp.peer_addr();
     let annonce = LazyConfigAcceptor::new(Acceptor::default(), tcp).await?;
-    let machine = noeuds.filter(|n| {
+    let machine = noeuds.into_iter().find(|(n, _)| {
         let connu = |p: &[u8]| n.tls.alpn_protocols.iter().any(|a| a == p);
         annonce
             .client_hello()
             .alpn()
             .is_some_and(|mut protos| protos.any(connu))
     });
-    let cfg = machine.as_ref().map_or(sites, |n| n.tls.clone());
-    Ok((annonce.into_stream(cfg).await?, machine))
+    let cfg = machine.as_ref().map_or(sites, |(n, _)| n.tls.clone());
+    let r = annonce.into_stream(cfg).await;
+    if let (Err(_), Some((_, true)), Ok(de)) = (&r, &machine, visiteur) {
+        signaler(de);
+    }
+    Ok((r?, machine.map(|(n, _)| n)))
+}
+
+/// Au plus un avertissement par minute : n'importe qui peut essayer.
+fn signaler(de: SocketAddr) {
+    static DIT: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut dit = DIT.lock().unwrap_or_else(PoisonError::into_inner);
+    if dit.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        *dit = Some(Instant::now());
+        ruche_journal::warn!(
+            "administration à distance refusée à {} (443) : clé inconnue, ou poignée de main ratée",
+            de.ip().to_canonical()
+        );
+    }
 }
 
 /// Écoute HTTP en clair (port 80) : redirection ou clair selon la porte.

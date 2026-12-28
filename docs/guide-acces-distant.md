@@ -164,6 +164,77 @@ ruche --sur ionos status
 Mettez d'abord toutes les machines à jour : Ruche refuse la première clé (`R1523`) tant qu'une
 machine reliée ne saurait pas la lire. Ensuite, aucune ne revient à une version plus ancienne.
 
+### Depuis l'extérieur de chez vous
+
+Fermé tant que vous ne le demandez pas. Pour administrer dsm01 sans être sur son réseau local :
+
+```sh
+ruche --sur dsm01 admin exterieur oui     # demande un code de moins de 5 minutes
+ruche cible add dehors ruche1.… --adresse dsm01.example.org:443     # sa carte, son adresse publique
+ruche --sur dehors status
+```
+
+- Rien de plus à ouvrir : c'est le 443 de vos sites. Il doit arriver à Ruche sans être déchiffré en
+  chemin (pas de Cloudflare en mode proxy, ni de Traefik devant).
+- Mêmes clés, même code du téléphone. Une clé inconnue est refusée pendant la poignée de main TLS.
+- Ce que vous y perdez : l'invisibilité. Qui parle ce protocole au 443 sait qu'un Ruche y répond.
+- `ruche --sur dsm01 admin exterieur non` referme, et coupe ce qui y passait. `ruche admin` dit où
+  vous en êtes. Le réglage vaut pour cette machine seulement.
+- Pour un serveur loué, passez encore par dsm01 : `ruche cible add ionos --par dehors --remplacer`.
+
+### Un robot qui déploie (GitOps)
+
+Un robot a sa propre clé, et ne donne pas de code du téléphone. En échange, il n'a que le droit
+`membre`, dans les namespaces que vous nommez : il ne crée ni personne, ni droit, ni accès (`R1809`).
+
+Créez sa clé sur votre poste, avec une phrase de passe tirée au hasard :
+
+```sh
+ruche --cle robot.cle cle creer
+```
+
+```toml
+# robot.toml
+api = "ruche/v1"
+kind = "personne"
+name = "robot-site"
+namespace = "plateforme"
+robot = true
+cles = ["ruche-cle1.…"]
+```
+
+```toml
+# robot-droit.toml
+api = "ruche/v1"
+kind = "droit"
+name = "robot-site"
+namespace = "maison/site"
+personne = "robot-site"
+droits = ["membre"]
+```
+
+Rangez le contenu de `robot.cle` et sa phrase dans les secrets de votre outil, jamais dans git, puis
+effacez le fichier. Dans GitHub Actions, avec l'accès de l'extérieur ouvert et le binaire `ruche`
+installé :
+
+```yaml
+- env:
+    CLE: ${{ secrets.RUCHE_CLE }}
+    PHRASE: ${{ secrets.RUCHE_PHRASE }}
+  run: |
+    umask 077
+    export XDG_RUNTIME_DIR="$(mktemp -d)"
+    printf '%s\n' "$CLE" > "$RUNNER_TEMP/robot.cle"
+    printf '%s\n' "$PHRASE" | ruche --cle "$RUNNER_TEMP/robot.cle" cle ouvrir
+    ruche cible add dsm01 ruche1.… --adresse dsm01.example.org:443
+    ruche --cle "$RUNNER_TEMP/robot.cle" --sur dsm01 apply -f ruche/site.toml
+```
+
+Un exécuteur installé chez vous évite d'ouvrir l'accès de l'extérieur.
+
+**Ce qu'un dépôt git piraté permet encore** : changer les services de ces namespaces, donc aussi leur
+faire lire et envoyer les secrets qui s'y trouvent. Donnez à chaque robot un seul projet.
+
 ## 3. Clé perdue ou volée
 
 | Cas | Que faire |
@@ -175,13 +246,14 @@ machine reliée ne saurait pas la lire. Ensuite, aucune ne revient à une versio
 
 ## 4. Ce qui protège ce port
 
-- **Il n'existe pas sur Internet.** Ruche n'écoute que sur les adresses privées de la machine, et
+- **Il n'existe pas sur Internet**, sauf si vous ouvrez [l'accès de l'extérieur](#depuis-lextérieur-de-chez-vous). Ruche n'écoute que sur les adresses privées de la machine, et
   coupe sans un mot ce qui ne vient pas d'une adresse privée, ou vient d'un conteneur. Sans clé
   déclarée, il n'écoute nulle part.
 - **Rien ne s'intercepte.** Votre poste connaît d'avance la clé de la machine, et elle la vôtre. Une
   autre machine à la même adresse est reconnue (`R1822`) avant que quoi que ce soit ne lui soit envoyé.
 - **Une clé de machine n'administre rien**, et une clé de personne ne rejoint pas le cluster.
 - **Tout est inscrit à l'audit**, refus compris, avec la personne, l'empreinte de la clé et l'adresse.
+  Une clé inconnue n'arrive pas jusque-là : `ruche logs` la signale, une fois par minute au plus.
 
 Ce que cela n'empêche pas : un poste infecté pendant que vous travaillez peut agir à votre place.
 
@@ -203,6 +275,8 @@ Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ru
 | `R1821` ne répond pas | pas sur le même réseau, pare-feu de la machine, ou aucune clé déclarée |
 | `R1822` ce n'est pas la bonne machine | adresse reprise par une autre, ou Ruche réinstallé : comparez les empreintes |
 | `R1823` refuse cette clé | clé absente de `cles` ; `ruche cle` affiche la vôtre |
+| `R1809` un robot ne touche ni… | ce changement se fait avec votre propre clé |
+| `R1813` administration fermée ici | la machine est réglée avec `--admin non` |
 | `R1804` un témoin ne vérifie pas le code | passez par une machine de confiance : `--par` |
 | `R1806` pas joignable d'ici | la machine du milieu n'est pas reliée à l'autre : `ruche --sur dsm01 node` |
 | `R1800` code demandé | second facteur pas encore enregistré, ou commande sans terminal |
@@ -210,4 +284,4 @@ Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ru
 | `R1807` cette machine est neuve | elle attend `ruche --sur <machine> init` |
 | `R1808` pendant `init` | la machine a déjà sa clé maître, ou un autre poste a relancé `init` : le message dit lequel, et si les parts affichées sont à détruire |
 
-Pas encore possible : mettre Ruche à jour à distance, et administrer depuis l'extérieur du réseau local.
+Pas encore possible : mettre Ruche à jour à distance.

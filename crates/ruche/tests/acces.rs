@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,9 +22,17 @@ fn bin() -> Command {
     c
 }
 
+/// Hors des ports que le système prête aux connexions sortantes (32768 et
+/// plus) : un autre essai pourrait prendre celui-ci avant que Ruche n'y écoute.
 fn port_libre() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    static SUIVANT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = std::process::id() * 64 + SUIVANT.fetch_add(1, SeqCst);
+        let p = 10_000 + (n % 19_000) as u16;
+        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
 }
 
 fn err(o: &Output) -> String {
@@ -58,11 +67,8 @@ fn avec(mut c: Command, entree: &str) -> Output {
     c.stdin(Stdio::piped());
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut e = c.spawn().unwrap();
-    e.stdin
-        .take()
-        .unwrap()
-        .write_all(entree.as_bytes())
-        .unwrap();
+    // Une commande qui refuse tôt ne lit pas son entrée.
+    let _ = e.stdin.take().unwrap().write_all(entree.as_bytes());
     e.wait_with_output().unwrap()
 }
 
@@ -624,6 +630,115 @@ fn a_whole_life_without_ssh() {
     for x in [&s.parts[0], &s.parts[2], &secret, PHRASE, invitation.trim()] {
         assert!(!contient(&ecrits, x), "{x}");
     }
+}
+
+#[test]
+fn a_robot_deploys_without_a_phone_and_nothing_more() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, p) = duo(d.path());
+    let robot = Poste::neuf(d.path(), "robot");
+    robot.viser(&s, s.admin);
+    let doc = |kind: &str, name: &str, ns: &str, reste: &str| {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"{kind}\"\nname = \"{name}\"\nnamespace = \"{ns}\"\n{reste}"
+        )
+    };
+    let droit = "personne = \"robot\"\ndroits = [\"membre\"]\n";
+    let cles = format!("robot = true\ncles = [\"{}\"]\n", robot.cle);
+    s.appliquer(&doc("namespace", "maison", "plateforme", ""));
+    s.appliquer(&doc("namespace", "autre", "plateforme", ""));
+    s.appliquer(&doc("personne", "robot", "plateforme", &cles));
+    s.appliquer(&doc("droit", "robot", "maison", droit));
+
+    let essai = |p: &Poste, toml: String| {
+        let f = d.path().join("essai.toml");
+        std::fs::write(&f, toml).unwrap();
+        p.essai(&["apply", "-f", f.to_str().unwrap()])
+    };
+    let secret = |ns: &str| doc("secret", "jeton", ns, "generer = 16\n");
+    sortie(essai(&robot, secret("maison")));
+    let o = essai(&robot, secret("autre"));
+    assert!(err(&o).contains("n'a pas le droit"), "{}", err(&o));
+    // Une personne, elle, doit encore donner son code.
+    let o = essai(&p, secret("maison"));
+    assert!(err(&o).contains("code du téléphone"), "{}", err(&o));
+    for o in [
+        essai(&robot, doc("droit", "plus", "maison", droit)),
+        essai(&robot, doc("personne", "robot", "plateforme", &cles)),
+        robot.essai(&["mfa", "inviter", "robot"]),
+        robot.essai(&["admin", "exterieur", "oui"]),
+    ] {
+        assert!(!o.status.success());
+        assert!(err(&o).contains("un robot ne touche"), "{}", err(&o));
+    }
+}
+
+#[test]
+fn port_443_administers_only_when_asked() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, p) = duo(d.path());
+    let (_, secret) = enroler(&s, &p);
+    let dehors = |s: &Serveur, p: &Poste| {
+        let (carte, a) = (s.carte(), format!("127.0.0.1:{}", s.https));
+        let args = [
+            "cible",
+            "add",
+            "dehors",
+            &carte,
+            "--adresse",
+            &a,
+            "--remplacer",
+        ];
+        sortie(p.ruche(&args).output().unwrap());
+    };
+    let essai =
+        |p: &Poste, args: &[&str]| p.ruche(&["--sur", "dehors"]).args(args).output().unwrap();
+    dehors(&s, &p);
+    refuse(&essai(&p, &["status"]), "R1821");
+    assert!(sortie(p.essai(&["admin"])).contains("fermée"));
+    refuse(&p.essai(&["admin", "exterieur", "oui"]), "R1800");
+    sortie(avec(p.sur(&["mfa", "code"]), &code(&secret, 30)));
+    sortie(p.essai(&["admin", "exterieur", "oui"]));
+    jusqua("443 ouvert", || essai(&p, &["status"]).status.success());
+
+    // Mêmes clés que sur le réseau local, et rien pour les autres.
+    let inconnu = Poste::neuf(d.path(), "inconnu");
+    dehors(&s, &inconnu);
+    refuse(&essai(&inconnu, &["status"]), "R1823");
+    assert!(contient(&s.ecrits(), "\"ouvert\":true"));
+    jusqua("refus signalé", || {
+        contient(&s.ecrits(), "refusée à 127.0.0.1 (443)")
+    });
+
+    // Il le reste après un redémarrage.
+    s.redemarrer();
+    jusqua("443 ouvert", || essai(&p, &["status"]).status.success());
+    sortie(avec(
+        {
+            let mut c = p.ruche(&["--sur", "dehors"]);
+            c.arg("unlock");
+            c
+        },
+        &s.deux_parts(),
+    ));
+
+    // Fermé : ce qui y passait est coupé, le réseau local continue.
+    jusqua("port ouvert", || s.ecoute());
+    p.viser(&s, s.admin);
+    let suivi = |mut c: Command| {
+        let c = c.args(["logs", "-f"]).stdout(Stdio::null());
+        c.stderr(Stdio::null()).spawn().unwrap()
+    };
+    let mut loin = suivi(p.ruche(&["--sur", "dehors"]));
+    let mut pres = suivi(p.sur(&[]));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(loin.try_wait().unwrap().is_none());
+    sortie(s.ici(&["admin", "exterieur", "non"]).output().unwrap());
+    jusqua("suivi coupé", || loin.try_wait().unwrap().is_some());
+    refuse(&essai(&p, &["status"]), "R1821");
+    assert!(pres.try_wait().unwrap().is_none());
+    let _ = pres.kill();
+    let _ = pres.wait();
 }
 
 #[test]

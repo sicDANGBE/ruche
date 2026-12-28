@@ -4,17 +4,17 @@ use std::time::SystemTime;
 
 use ruche_authz::{Distance, Grant, Identity, Right, Role, RoleBinding};
 use ruche_config::{Kind, Object, PersonneSpec, RightName};
-use ruche_core::{CleAdmin, Name};
+use ruche_core::CleAdmin;
 use ruche_state::Store;
 
 use crate::keyring::PLATFORM;
 
-fn person(store: &Store, matches: impl Fn(&PersonneSpec) -> bool) -> Option<Name> {
+fn person(store: &Store, matches: impl Fn(&PersonneSpec) -> bool) -> Option<PersonneSpec> {
     store
         .list(Kind::Personne, None)
         .into_iter()
         .find_map(|v| match &v.value {
-            Object::Personne(p) if matches(p) => Some(p.name.clone()),
+            Object::Personne(p) if matches(p) => Some(p.clone()),
             _ => None,
         })
 }
@@ -27,7 +27,7 @@ fn person(store: &Store, matches: impl Fn(&PersonneSpec) -> bool) -> Option<Name
 /// `connus` : les fiches parlent des comptes de cette machine. Ailleurs dans
 /// le cluster, le même uid est quelqu'un d'autre.
 pub fn identity(store: &Store, uid: u32, own_uid: u32, connus: bool) -> Identity {
-    let person = person(store, |p| connus && p.uid == Some(uid));
+    let person = person(store, |p| connus && p.uid == Some(uid)).map(|p| p.name);
     let mut id = Identity {
         name: person
             .as_ref()
@@ -50,11 +50,14 @@ pub fn identity(store: &Store, uid: u32, own_uid: u32, connus: bool) -> Identity
 /// retirée : plus aucun droit.
 pub fn remote_identity(store: &Store, cle: &CleAdmin, adresse: &str) -> Identity {
     let person = person(store, |p| p.cles.contains(cle));
+    let robot = person.as_ref().is_some_and(|p| p.robot);
+    let person = person.map(|p| p.name);
     let id = Identity {
         name: person
             .as_ref()
             .map_or_else(|| format!("clé:{}", cle.empreinte()), ToString::to_string),
         person,
+        robot,
         distance: Some(Distance {
             cle: cle.empreinte(),
             adresse: adresse.to_owned(),
@@ -75,6 +78,10 @@ fn with_rights(store: &Store, mut id: Identity) -> Identity {
             continue;
         }
         for r in &d.rights {
+            // Refusé dès l'écriture (R1106) ; ici aussi, quoi que dise l'état.
+            if id.robot && *r != RightName::Membre {
+                continue;
+            }
             let role = match r {
                 RightName::Membre => Some(Role::Member),
                 RightName::Admin if d.namespace.is_platform() => Some(Role::PlatformAdmin),
@@ -189,6 +196,19 @@ mod tests {
         }));
         let id = identity(&s, 1001, 0, true);
         assert!(id.grants.is_empty() && id.person.is_none());
+    }
+
+    #[test]
+    fn a_robot_never_has_more_than_member() {
+        let mut s = Store::new(Bus::new(4));
+        let cle = CleAdmin::depuis([1; 32]);
+        let robot = ALICE.replace("uid = 1001", &format!("robot = true\ncles = [\"{cle}\"]"));
+        put(&mut s, &robot);
+        put(&mut s, &droit("a", "\"admin\", \"membre\", \"debug\""));
+        let id = remote_identity(&s, &cle, "203.0.113.9");
+        assert!(id.robot && id.grants.is_empty());
+        let roles: Vec<Role> = id.roles.iter().map(|r| r.role).collect();
+        assert_eq!(roles, [Role::Member]);
     }
 
     #[test]

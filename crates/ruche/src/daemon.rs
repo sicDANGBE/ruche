@@ -83,6 +83,7 @@ async fn declarer(state: &StateNode, p: &Premier) -> Result<String, String> {
             namespace: plateforme.clone(),
             uid: None,
             cles: vec![p.cle],
+            robot: false,
         }),
         Object::Droit(DroitSpec {
             name: nom.clone(),
@@ -342,6 +343,11 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     )?;
 
     let port_admin = tokio::sync::watch::Sender::new(None);
+    let admin_dehors = tokio::sync::watch::Sender::new(None);
+    let entrees = ruche_proxy::Entrees {
+        noeuds: cluster.entree(),
+        admin: admin_dehors.subscribe(),
+    };
     let mut subsystems = None;
     let mut machines = None;
     if o.containers {
@@ -352,7 +358,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 local.clone(),
                 keyring.clone(),
                 images.clone(),
-                cluster.entree(),
+                entrees,
                 [cluster.port(), port_admin.subscribe()],
             )
             .await?,
@@ -360,7 +366,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     } else {
         machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
             o.edge.https,
-            cluster.entree(),
+            entrees,
         )));
     }
 
@@ -374,7 +380,10 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let ctx = ApiContext {
         state: state.clone(),
         audit,
-        acces: Arc::default(),
+        acces: ruche_api::Acces::avec_exterieur(
+            o.data.join("admin-exterieur"),
+            o.admin != ruche_cli::EcouteAdmin::Non,
+        ),
         noeuds: cluster.clone(),
         mfa: Mfa::new(state.clone(), keyring.clone()),
         keys: TraceKeys::new(state.clone(), keyring.clone()),
@@ -407,7 +416,10 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         o.data.clone(),
         ctx.clone(),
         Arc::downgrade(&cluster),
-        port_admin,
+        crate::acces::Ouvert {
+            port: port_admin,
+            dehors: admin_dehors,
+        },
     ));
     let mut api = tokio::spawn(serve(listener, ctx));
     ruche_journal::info!("prêt (API sur {})", o.socket.display());

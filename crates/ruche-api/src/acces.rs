@@ -2,6 +2,7 @@
 //! un code du téléphone, et la trace de l'origine dans l'audit.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hyper::body::Incoming;
@@ -12,16 +13,18 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ring::hmac;
 use ring::rand::SystemRandom;
 use ruche_audit::Outcome;
-use ruche_authz::Identity;
+use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::Kind;
 use ruche_core::{CleAdmin, Name};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 
 use crate::audit::unavailable;
 use crate::mfa::{Clock, MfaRefusal, Telephone, system_clock};
 use crate::server::{
-    ApiContext, Body, HEADERS, Who, coded, commit, json_body, logged, note, platform, read_json,
+    ApiContext, Body, HEADERS, Who, coded, commit, error, json_body, logged, note, platform,
+    read_json,
 };
 
 /// Durée pendant laquelle un code permet de modifier.
@@ -43,6 +46,11 @@ pub struct Acces {
     /// Scelle les défis, jusqu'au redémarrage.
     sceau: Option<hmac::Key>,
     passages: Mutex<HashMap<Name, usize>>,
+    /// Sa présence sur le disque ouvre l'accès par le 443.
+    dehors: Option<PathBuf>,
+    /// Faux : aucune administration à distance ici, quel que soit le fichier.
+    distance: bool,
+    exterieur: watch::Sender<bool>,
 }
 
 /// Passage ouvert vers une autre machine, compté tant qu'il vit.
@@ -95,6 +103,49 @@ impl Acces {
             codes: Mutex::default(),
             sceau: sceau.ok(),
             passages: Mutex::default(),
+            dehors: None,
+            distance: true,
+            exterieur: watch::Sender::new(false),
+        }
+    }
+
+    /// Avec un accès de l'extérieur réglé par la présence de `fichier`. Sans
+    /// `distance`, il ne peut plus que se fermer.
+    pub fn avec_exterieur(fichier: PathBuf, distance: bool) -> Arc<Self> {
+        Arc::new(Acces {
+            exterieur: watch::Sender::new(distance && fichier.exists()),
+            distance,
+            dehors: Some(fichier),
+            ..Acces::default()
+        })
+    }
+
+    /// Vrai quand l'administration passe aussi par le 443.
+    pub fn exterieur(&self) -> watch::Receiver<bool> {
+        self.exterieur.subscribe()
+    }
+
+    /// Dans le doute, fermé : ici comme après un redémarrage.
+    fn regler(&self, fichier: &Path, oui: bool) -> std::io::Result<()> {
+        static UN: Mutex<()> = Mutex::new(());
+        let _un = UN.lock().unwrap_or_else(PoisonError::into_inner);
+        let ranger = || match fichier.parent() {
+            Some(d) => std::fs::File::open(d)?.sync_all(),
+            None => Ok(()),
+        };
+        if oui {
+            let r = std::fs::File::create(fichier).and_then(|f| f.sync_all());
+            if let Err(e) = r.and_then(|()| ranger()) {
+                let _ = std::fs::remove_file(fichier);
+                return Err(e);
+            }
+            self.exterieur.send_replace(true);
+            return Ok(());
+        }
+        self.exterieur.send_replace(false);
+        match std::fs::remove_file(fichier) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => ranger(),
         }
     }
 
@@ -298,6 +349,7 @@ fn exige(method: &Method, segs: &[&str]) -> Option<u64> {
         (_, ["noeuds", _, "attestation"]) => Some(SESSION),
         // Donner une adresse à la carte demande plus : voir `noeud::card`.
         (_, ["noeuds", "carte"]) => Some(SESSION),
+        (_, ["acces", ..]) => Some(GRAVE),
         (_, ["rekey" | "mfa" | "noeuds" | "rejoindre", ..]) => Some(GRAVE),
         (_, ["objects", kind, ..]) if Kind::parse(kind).is_some_and(grave) => Some(GRAVE),
         _ => Some(SESSION),
@@ -403,6 +455,17 @@ fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response
     let Some(d) = &id.distance else {
         return Ok(());
     };
+    if id.robot {
+        if max > GRAVE {
+            return Ok(());
+        }
+        return Err(coded(
+            StatusCode::FORBIDDEN,
+            "R1809",
+            "un robot ne touche ni aux personnes, ni aux droits, ni aux machines",
+            Some("faites-le avec votre propre clé"),
+        ));
+    }
     if id
         .person
         .as_ref()
@@ -431,6 +494,56 @@ fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response
 }
 
 const PASSER: &str = "cette machine est un témoin, elle ne vérifie pas les codes : passez par une machine de confiance, `ruche cible add <témoin> --par <machine> --remplacer`";
+
+/// `/v1/acces/exterieur` : l'administration passe-t-elle aussi par le 443 ?
+pub(crate) async fn dehors(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform()) {
+        note(ctx, id, "exterieur", "plateforme", Outcome::Refus).await;
+        return error(StatusCode::FORBIDDEN, r, None);
+    }
+    if req.method() == Method::GET {
+        let ouvert = *ctx.acces.exterieur.borrow();
+        return json_body(StatusCode::OK, json!({ "exterieur": ouvert }));
+    }
+    let voulu = match read_json(req).await {
+        Ok(v) => v["exterieur"].as_bool(),
+        Err(r) => return r,
+    };
+    let Some(voulu) = voulu else {
+        return error(StatusCode::BAD_REQUEST, "`exterieur` : vrai ou faux", None);
+    };
+    let permis = |_: &&PathBuf| ctx.acces.distance || !voulu;
+    let Some(fichier) = ctx.acces.dehors.as_ref().filter(permis) else {
+        return coded(
+            StatusCode::CONFLICT,
+            "R1813",
+            "l'administration à distance est fermée sur cette machine",
+            Some("retirez `--admin non` des réglages de Ruche"),
+        );
+    };
+    let details = json!({ "ouvert": voulu });
+    let trace = commit(
+        ctx,
+        id,
+        "exterieur",
+        "plateforme",
+        Outcome::Ok,
+        Some(details),
+    );
+    if let Err(e) = trace.await {
+        return unavailable(&e);
+    }
+    if let Err(e) = ctx.acces.regler(fichier, voulu) {
+        note(ctx, id, "exterieur", "plateforme", Outcome::Erreur).await;
+        let m = format!("{} : {e}", fichier.display());
+        return error(StatusCode::INTERNAL_SERVER_ERROR, m, None);
+    }
+    json_body(StatusCode::OK, json!({ "exterieur": voulu }))
+}
 
 /// `POST /v1/acces` : donne un code du téléphone, qui permet de modifier.
 pub(crate) async fn ouvrir(
@@ -679,5 +792,29 @@ mod tests {
         assert!(acces.passer(&romeo).is_some());
         tenus.clear();
         assert!(acces.passages().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod exterieur {
+    use super::*;
+
+    #[test]
+    fn a_leftover_setting_can_always_be_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("admin-exterieur");
+        let a = Acces::avec_exterieur(f.clone(), true);
+        assert!(!*a.exterieur().borrow());
+        a.regler(&f, true).unwrap();
+        assert!(*a.exterieur().borrow());
+        assert!(*Acces::avec_exterieur(f.clone(), true).exterieur().borrow());
+        let ferme = Acces::avec_exterieur(f.clone(), false);
+        assert!(!*ferme.exterieur().borrow(), "administration fermée ici");
+        ferme.regler(&f, false).unwrap();
+        ferme.regler(&f, false).unwrap();
+        assert!(!f.exists());
+        let nulle_part = d.path().join("absent/admin-exterieur");
+        assert!(a.regler(&nulle_part, false).is_err());
+        assert!(!*a.exterieur().borrow(), "dans le doute, fermé");
     }
 }

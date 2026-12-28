@@ -293,7 +293,7 @@ impl Edge {
         o: &EdgeOptions,
         state: Arc<StateNode>,
         keyring: Arc<Keyring>,
-        noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
+        noeuds: ruche_proxy::Entrees,
         reserve: Arc<Reserve>,
     ) -> Result<Self, String> {
         let cfg = acme_config(o)?;
