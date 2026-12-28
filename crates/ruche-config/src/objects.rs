@@ -474,9 +474,13 @@ pub struct ServiceSpec {
     /// Copies à faire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sauvegarde: Option<SauvegardeSpec>,
-    /// Machine du cluster où il tourne ; `None` : celle qui a créé le cluster.
+    /// Machine du cluster où il tourne ; `None` : Ruche choisit, ou
+    /// celle qui a créé le cluster pour un service avec des volumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<Name>,
+    /// Peut tourner sur une autre machine que `node` si celle-ci manque.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ailleurs: bool,
     /// Objets `config` dont les fichiers sont posés dans un dossier.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub configs: BTreeMap<Name, String>,
@@ -644,6 +648,7 @@ impl ServiceSpec {
             genre: None,
             sauvegarde: None,
             node: self.node.clone(),
+            ailleurs: self.ailleurs,
             configs: c.configs.clone(),
             env_from: Vec::new(),
             start: None,
@@ -711,6 +716,18 @@ impl ServiceSpec {
     /// l'ouvrent jamais ensemble. Ce qu'il faut garder : [`ServiceSpec::genre`].
     pub fn is_stateful(&self) -> bool {
         !self.volumes.is_empty()
+    }
+
+    /// Vrai s'il tient à sa machine : ses volumes ou ses copies de sauvegarde y
+    /// sont, et ne le suivraient pas.
+    pub fn attache(&self) -> bool {
+        self.is_stateful() || self.sauvegarde.is_some() || self.genre() == Genre::Stateful
+    }
+
+    /// Vrai si Ruche peut choisir sa machine : rien ne l'y attache, et `node`
+    /// seul est un ordre.
+    pub fn se_place(&self) -> bool {
+        !self.attache() && (self.node.is_none() || self.ailleurs)
     }
 }
 

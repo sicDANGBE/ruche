@@ -26,6 +26,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Un service survit à la perte de sa machine.** Dans un cluster, un service sans volume et sans
+  `node` va seul là où il y a de la place. Sa machine ne répond plus : il repart ailleurs en une
+  demi-minute, et y revient sans coupure à son retour. `ailleurs = true` le permet à un service qui
+  nomme sa machine, et `ruche node auto pc non` empêche Ruche de placer quoi que ce soit sur pc.
+  [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
 - **`ruche sauvegarde lancer`** copie les données de vos services sur un disque, chiffrées et
   au format de restic. La copie tourne dans un processus enfermé, qui ne voit que le dépôt et,
   en lecture seule, les volumes à copier. Bases de données par `export`, ou service arrêté le
@@ -229,9 +234,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
-  déclaration, le premier `disque`, le premier `depot`, le premier service avec `[sauvegarde]`,
-  `type`, `ephemere`, `[demarrage]`, `relance_apres`, `[containers.x]` ou `copies`, la première
-  `tache`, ou le premier `--ensemble`, l'état ne
+  déclaration, la première machine choisie par Ruche, le premier `disque`, le premier `depot`, le
+  premier service avec `[sauvegarde]`, `type`, `ephemere`, `[demarrage]`, `relance_apres`,
+  `[containers.x]` ou `copies`, la première `tache`, ou le premier `--ensemble`, l'état ne
   se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**, même
   après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas
   en 0.5.0.

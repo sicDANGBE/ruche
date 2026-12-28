@@ -151,7 +151,7 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
 /// lit le nom, pas le chemin.
 fn ailleurs(store: &Store, p: &PorteSpec) -> Option<Diagnostic> {
     let r = Registre::lire(store)?;
-    let ici = r.place(cible(store, p)?.node.as_ref());
+    let ici = ruche_state::machine(store, &r, cible(store, p)?);
     let moi = |o: &PorteSpec| o.namespace == p.namespace && o.name == p.name;
     let hote = p.listen.host();
     let (autre, la) = ruche_api::nom_partage(store, &r, moi, hote, ici)?;

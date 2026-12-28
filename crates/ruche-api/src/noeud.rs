@@ -94,6 +94,9 @@ pub struct Inscription {
     /// Exposée sur Internet ou cachée ; absent : inchangé.
     #[serde(default)]
     pub entree: Option<Exposition>,
+    /// Ruche peut y placer des services de lui-même ; absent : inchangé.
+    #[serde(default)]
+    pub auto: Option<bool>,
 }
 
 /// Ce qu'une machine reçoit d'Internet.
@@ -151,6 +154,8 @@ pub struct Bilan {
     pub changees: Vec<String>,
     /// Exposées ou cachées autrement.
     pub entrees: Vec<String>,
+    /// Ouvertes ou fermées au placement.
+    pub autos: Vec<String>,
     /// Déjà comme demandé.
     pub inchangees: Vec<String>,
     /// Retirées.
@@ -225,11 +230,20 @@ pub struct Exclusion {
 pub struct EtatMachine {
     /// État par `namespace/nom` ; `None` : elle ne lance aucun conteneur.
     pub services: Option<BTreeMap<String, ServiceView>>,
+    /// Révision de sa copie de l'état.
+    #[serde(default)]
+    pub revision: Option<u64>,
     /// Ses tâches, par `namespace/nom`.
     #[serde(default)]
     pub taches: BTreeMap<String, EtatTache>,
     /// Sa mémoire, en octets.
     pub memoire: Option<u64>,
+    /// Ses processeurs.
+    #[serde(default)]
+    pub processeurs: Option<u32>,
+    /// Leur sorte : `x86_64`, `aarch64`.
+    #[serde(default)]
+    pub sorte: String,
     /// Ses sites mal protégés par le DNS.
     #[serde(default)]
     pub caa: BTreeMap<String, CaaVu>,
@@ -314,6 +328,8 @@ pub struct NoeudVu {
     pub entree: bool,
     /// Répartiteurs de charge devant elle.
     pub repartiteurs: Vec<IpAddr>,
+    /// Ruche peut y placer des services de lui-même.
+    pub auto: bool,
 }
 
 /// Ce qu'on demande aux autres machines sur leur santé.
@@ -372,6 +388,8 @@ pub trait Noeuds: Send + Sync {
     fn port(&self, nom: String, port: u16) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Expose une machine sur Internet, ou la cache.
     fn entree(&self, nom: String, e: Exposition) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Laisse Ruche placer des services sur une machine, ou non.
+    fn auto(&self, nom: String, oui: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Change l'ordre de reprise : le premier nom est le maître.
     fn ordre(&self, noms: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Change le rôle d'une machine.
@@ -439,6 +457,10 @@ pub trait Noeuds: Send + Sync {
     fn memoire(&self, _nom: &str) -> Option<u64> {
         None
     }
+    /// Ce que chaque machine peut recevoir ; vide hors d'un cluster.
+    fn offres(&self) -> Vec<crate::Offre> {
+        vec![]
+    }
 }
 
 /// Serveur sans cluster (tests).
@@ -468,6 +490,9 @@ impl Noeuds for SansNoeuds {
         Box::pin(async { Err(absent()) })
     }
     fn entree(&self, _: String, _: Exposition) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn auto(&self, _: String, _: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
     fn ordre(&self, _: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>> {
@@ -861,6 +886,34 @@ struct Ordre {
 #[serde(deny_unknown_fields)]
 struct ChangeRole {
     temoin: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Auto {
+    auto: bool,
+}
+
+/// `PUT /v1/noeuds/<nom>/auto`
+pub(crate) async fn auto(
+    ctx: &ApiContext,
+    id: &Identity,
+    nom: &str,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-auto";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: Auto = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
+    mener(ctx, id, ACTION, cible, move |n| async move {
+        n.auto(nom, d.auto).await
+    })
+    .await
 }
 
 /// `PUT /v1/noeuds/ordre`
