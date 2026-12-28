@@ -7,8 +7,10 @@ use std::time::{Duration, SystemTime};
 
 use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, NoOperator, TraceKeys, Trail, serve};
 use ruche_audit::{AuditEntry, Outcome};
+use ruche_config::{DroitSpec, Object, PersonneSpec, RightName};
+use ruche_core::{CleAdmin, Name, NamespacePath};
 use ruche_secrets::MasterCheck;
-use ruche_state::{Local, Options, StateNode};
+use ruche_state::{Command, Local, Options, StateNode};
 use rustix::process::{DumpableBehavior, Resource, getrlimit, set_dumpable_behavior, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -16,7 +18,7 @@ use crate::cluster::Cluster;
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, Trouve, init_keys};
 
-const CHECK_FILE: &str = "master.check";
+pub const CHECK_FILE: &str = "master.check";
 
 /// Droits du dossier de données : traversable (0711) pour que les uid des
 /// conteneurs atteignent leur racine et leurs volumes, mais rien de listable ;
@@ -51,9 +53,54 @@ pub fn forget_new(data: &Path) -> std::io::Result<()> {
     std::fs::remove_dir_all(data.join("state"))
 }
 
+/// Première personne d'une machine mise en route à distance.
+pub struct Premier {
+    /// Son nom.
+    pub personne: Name,
+    /// Sa clé.
+    pub cle: CleAdmin,
+}
+
 /// Crée l'état, la clé maître et la clé du namespace plateforme ; rend les
 /// 3 parts.
 pub async fn create(data: &Path) -> Result<Vec<String>, String> {
+    creer(data, None).await.map(|(parts, _)| parts)
+}
+
+/// Comme [`create`], avec un premier administrateur ; rend aussi l'invitation
+/// à inscrire son téléphone.
+pub async fn create_for(data: &Path, p: &Premier) -> Result<(Vec<String>, String), String> {
+    creer(data, Some(p)).await
+}
+
+/// Déclare le premier administrateur, sans compte sur la machine.
+async fn declarer(state: &StateNode, p: &Premier) -> Result<String, String> {
+    let nom = p.personne.clone();
+    let plateforme: NamespacePath = PLATFORM.parse().map_err(|e| format!("{e}"))?;
+    let objets = [
+        Object::Personne(PersonneSpec {
+            name: nom.clone(),
+            namespace: plateforme.clone(),
+            uid: None,
+            cles: vec![p.cle],
+        }),
+        Object::Droit(DroitSpec {
+            name: nom.clone(),
+            namespace: plateforme.clone(),
+            person: nom.clone(),
+            rights: vec![RightName::Admin],
+            granted_by: Some("ruche install".into()),
+            granted_at: Some(SystemTime::now()),
+        }),
+    ];
+    for o in objets {
+        let r = state.write(Command::Put(Box::new(o))).await;
+        r.map_err(|e| e.to_string())?;
+    }
+    ruche_api::inviter_premier(state, &nom).await
+}
+
+async fn creer(data: &Path, premier: Option<&Premier>) -> Result<(Vec<String>, String), String> {
     if initialised(data) {
         return Err(format!(
             "{} est déjà initialisé : rien n'a été modifié",
@@ -65,6 +112,10 @@ pub async fn create(data: &Path) -> Result<Vec<String>, String> {
         .await
         .map_err(|e| e.to_string())?;
     let (shares, check) = init_keys(&state).await?;
+    let invitation = match premier {
+        Some(p) => declarer(&state, p).await?,
+        None => String::new(),
+    };
     check
         .save(&data.join(CHECK_FILE))
         .map_err(|e| e.to_string())?;
@@ -74,11 +125,14 @@ pub async fn create(data: &Path) -> Result<Vec<String>, String> {
     trail
         .commit(AuditEntry {
             at: SystemTime::now(),
-            actor: format!("uid:{}", nix::unistd::geteuid()),
+            actor: match premier {
+                Some(p) => p.personne.to_string(),
+                None => format!("uid:{}", nix::unistd::geteuid()),
+            },
             action: "init".into(),
             target: PLATFORM.into(),
             outcome: Outcome::Ok,
-            details: None,
+            details: premier.map(|p| serde_json::json!({ "cle": p.cle.empreinte() })),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -87,7 +141,7 @@ pub async fn create(data: &Path) -> Result<Vec<String>, String> {
         s.shutdown().await;
     }
     harden(data)?;
-    Ok(shares.iter().map(|s| s.to_text()).collect())
+    Ok((shares.iter().map(|s| s.to_text()).collect(), invitation))
 }
 
 /// `ruche init`
@@ -164,7 +218,14 @@ fn bind_socket(
 /// DNS, proxy, réconciliateur) → API. Sur SIGTERM, s'arrête proprement en
 /// laissant les conteneurs tourner.
 pub async fn server(o: ServerOptions) -> Result<(), String> {
-    let r = run(o).await;
+    // Un vidage mémoire écrirait la clé maître sur le disque.
+    if let Err(e) = set_dumpable_behavior(DumpableBehavior::NotDumpable) {
+        ruche_journal::warn!("vidages mémoire non interdits : {e}");
+    }
+    let r = match crate::premier::attendre(&o.data, o.admin).await {
+        Ok(()) => run(o).await,
+        Err(e) => Err(e),
+    };
     if let Err(e) = &r {
         // Déjà rendu à l'appelant, qui l'affiche.
         ruche_journal::keep(ruche_journal::Level::Error, e);
@@ -214,10 +275,6 @@ async fn reprendre(keyring: &Keyring, trail: &FileTrail) {
 }
 
 async fn run(o: ServerOptions) -> Result<(), String> {
-    // Un vidage mémoire écrirait la clé maître sur le disque.
-    if let Err(e) = set_dumpable_behavior(DumpableBehavior::NotDumpable) {
-        ruche_journal::warn!("vidages mémoire non interdits : {e}");
-    }
     let check = o.data.join(CHECK_FILE);
     MasterCheck::load(&check).map_err(|_| {
         format!(

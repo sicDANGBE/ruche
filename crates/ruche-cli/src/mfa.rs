@@ -182,6 +182,10 @@ pub(crate) async fn run(api: &ApiClient, action: &MfaAction) -> ExitCode {
 
 async fn enrol(api: &ApiClient) -> Result<(), (Value, ExitCode)> {
     let invitation = read_hidden("Code d'invitation : ").await;
+    inscrire(api, &invitation).await
+}
+
+pub(crate) async fn inscrire(api: &ApiClient, invitation: &str) -> Result<(), (Value, ExitCode)> {
     let body = json!({ "invitation": invitation });
     let v = call(api, "POST", "/v1/mfa/enrolement", body).await?;
     println!("Ajoutez ce compte à votre application d'authentification :");

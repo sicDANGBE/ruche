@@ -9,10 +9,12 @@ réinstalle puis efface, avec un service qui tourne et un volume chiffré.
 Demande python3-pexpect, busybox et systemd.
 """
 
+import base64
 import functools
 import glob
 import gzip
 import hashlib
+import hmac
 import http.client
 import http.server
 import io
@@ -414,6 +416,92 @@ def diagnostic(parts):
     assert pid() == avant
 
 
+def effacer():
+    t = terminal("ruche uninstall --effacer-donnees")
+    t.expect("Tapez")
+    t.sendline("effacer")
+    fin(t)
+    assert not os.path.exists(IMG) and not os.path.exists(BIN)
+
+
+def code_du_telephone(secret):
+    compteur = (int(time.time()) // 30).to_bytes(8, "big")
+    h = hmac.new(base64.b32decode(secret + "=" * (-len(secret) % 8)), compteur, "sha1").digest()
+    n = int.from_bytes(h[h[-1] & 15 :][:4], "big") & 0x7FFFFFFF
+    return f"{n % 10**6:06}"
+
+
+def sans_ssh(ligne, dossier):
+    """Le poste est ici un simple dossier personnel, avec sa clé."""
+    poste = "/tmp/poste"
+    os.makedirs(f"{poste}/run", mode=0o700)
+    ruche = f"{dossier}/ruche-{platform.machine()}"
+    env = f"env -u SUDO_USER HOME={poste} XDG_CONFIG_HOME={poste}/config XDG_RUNTIME_DIR={poste}/run {ruche}"
+    phrase = "quatre mots sans rapport\n"
+    cle = re.search(r"ruche-cle1\.\S+", sh(f"{env} cle creer", 0, phrase))[0]
+    sh(f"{env} cle ouvrir", 0, phrase)
+
+    print("== machine neuve mise en route depuis le poste")
+    base = f"{ligne} {HTTPS} --taille 2G --allow-unencrypted-disk"
+    assert "carte d'une machine" in sh(f"{base} --admin ruche1.abc", 2)
+    r = sh(f"{base} --admin {cle}")
+    print(r)
+    assert "part " not in r
+    ajout = re.search(r"ruche (cible add (\S+) \S+)", r)
+    nom = ajout[2]
+    empreinte = re.search(r"cette empreinte : (\S+)", r)[1]
+    assert empreinte in sh(f"{env} {ajout[1]}")
+    assert "R1807" in sh(f"{env} --sur {nom} status", 1)
+    assert "attend sa clé" in sh("ruche doctor", 2)
+    t = terminal("ruche install")
+    assert ajout[1] in fin(t).replace("\r\n", "\n"), "relancer sur place continue d'attendre"
+    t = terminal(f"{env} --sur {nom} init --personne alice")
+    parts = []
+    for i in (1, 2, 3):
+        t.expect(rf"part {i} : (\S+)")
+        parts.append(t.match[1])
+    t.expect("rangées")
+    t.sendline("")
+    t.expect(r"secret  : (\S+)")
+    secret = t.match[1]
+    t.expect("Code affiché")
+    t.sendline(code_du_telephone(secret))
+    assert "est prête" in fin(t)
+    assert "verrouillé" not in sh(f"{env} --sur {nom} status")
+    assert "alice" in sh("ruche get personne")
+    assert not any(p in sh("cat /var/lib/ruche/audit.log; journalctl -u ruche") for p in [*parts, secret])
+    assert "a déjà sa clé maître" in sh(f"{base} --admin {cle}", 1)
+    effacer()
+
+    print("== machine neuve qui rejoint un cluster, sans terminal")
+    ip = sh("hostname -I").split()[0]
+    maitre = f"{ruche} --socket /tmp/maitre.sock"
+    parts = re.findall(r"part \d : (\S+)", sh(f"{ruche} init --data /tmp/maitre"))
+    p = subprocess.Popen(
+        f"exec {maitre} server --data /tmp/maitre --sans-conteneurs --admin non --https {ip}:8443 --http 127.0.0.1:8088",
+        shell=True,
+    )
+    try:
+        attendre("maître démarré", lambda: "révision" in sh(f"{maitre} status", None))
+        sh(f"{maitre} unlock", 0, "\n".join(parts[:2]))
+        carte = sh(f"{maitre} node carte --adresse {ip}:8443").split()[0]
+        assert "abîmée" in sh(f"{base} --rejoindre ruche1.abc", 1) and not os.path.exists(IMG)
+        ouverte = base.replace(HTTPS, f"--https {ip}:443")
+        r = sh(f"{ouverte} --rejoindre {carte}")
+        print(r)
+        assert "part " not in r
+        sienne = re.search(r"node add <nom> (\S+)", r)[1]
+        sh(f"{maitre} node add vps {sienne} --temoin")
+        attendre("relié", lambda: "vps" in sh("ruche node", None))
+        assert "vps" in sh(f"{ouverte} --rejoindre {carte}"), "relancer ne change rien"
+        r = sh(f"ruche install {HTTPS.replace('127.0.0.1', ip).replace(':443', ':444')}", 0, "")
+        assert "à jour" in r and "unlock" not in r, r
+    finally:
+        p.terminate()
+        p.wait()
+    effacer()
+
+
 def main():
     assert not os.path.exists(BIN) and not os.path.exists(IMG), "Ruche est déjà là : machine jetable seulement"
     dossier = os.path.abspath(sys.argv[1])
@@ -535,11 +623,9 @@ def main():
     taille_imposee()
 
     print("== retrait complet")
-    t = terminal("ruche uninstall --effacer-donnees")
-    t.expect("Tapez")
-    t.sendline("effacer")
-    fin(t)
-    assert not os.path.exists(IMG) and not os.path.exists(BIN)
+    effacer()
+
+    sans_ssh(ligne, dossier)
     print("\n✓ tout est passé")
 
 

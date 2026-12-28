@@ -44,6 +44,7 @@ pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
+pub use noeud::rejoindre;
 pub use rendu::Couleur;
 
 /// Socket de l'API locale par défaut.
@@ -115,9 +116,13 @@ pub enum Commande {
     },
     /// Crée un cluster à un membre et sa clé maître (affiche 3 parts, 2 suffisent).
     Init {
-        /// Dossier de données.
-        #[arg(long, default_value = "/var/lib/ruche")]
-        data: PathBuf,
+        /// Dossier de données (/var/lib/ruche par défaut).
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Avec `--sur` : votre nom sur la machine neuve (celui de votre compte
+        /// par défaut).
+        #[arg(long, value_name = "NOM")]
+        personne: Option<String>,
     },
     /// Démarre le démon.
     Server {
@@ -484,7 +489,7 @@ impl Commande {
                 | Commande::Doctor(_)
                 | Commande::Uninstall(_)
                 | Commande::Check { .. }
-                | Commande::Init { .. }
+                | Commande::Init { data: Some(_), .. }
                 | Commande::Server { .. }
                 | Commande::Completion { .. }
                 | Commande::Cle { .. }
@@ -842,8 +847,12 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Uninstall(_)
         | Commande::Check { .. }
         | Commande::Doctor(_)
-        | Commande::Init { .. }
         | Commande::Server { .. } => return None,
+        Commande::Init { .. } if cli.sur.is_none() => return None,
+        Commande::Init { personne, .. } => {
+            let nom = cli.sur.as_deref().unwrap_or_default();
+            master::init(&api, nom, personne.as_deref()).await
+        }
         Commande::Cle { action } => cle::run(cli.cle.as_deref(), action.as_ref()).await,
         Commande::Cible { action } => cible::run(cli.cle.as_deref(), action.as_ref()).await,
         Commande::Unlock => master::unlock(&api).await,

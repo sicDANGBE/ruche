@@ -180,12 +180,20 @@ pub(crate) async fn join(api: &ApiClient, carte: &str, adresses: &[String]) -> E
                 println!("✓ en attente de la machine d'empreinte {empreinte}, seule acceptée");
                 println!("\nSur elle, si ce n'est pas déjà fait :\n");
                 println!("  sudo ruche node add <nom> {}", texte(&v["carte"]));
+                println!(
+                    "\n(avec `--temoin` pour un serveur loué ; depuis votre poste : `ruche --sur <elle> node add …`)"
+                );
                 println!("\nLe lien se fait ensuite seul, en une minute au plus : `ruche node`");
             }
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
     }
+}
+
+/// Relie cette machine-ci ; vrai si la demande est prise.
+pub async fn rejoindre(api: &ApiClient, carte: &str) -> bool {
+    join(api, carte, &[]).await == ExitCode::SUCCESS
 }
 
 pub(crate) async fn cancel(api: &ApiClient) -> ExitCode {

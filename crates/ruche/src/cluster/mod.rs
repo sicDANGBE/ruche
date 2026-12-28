@@ -222,7 +222,7 @@ fn abimee(quoi: &str) -> NoeudError {
 }
 
 /// Nom de cette machine dans le cluster, tiré de son nom d'hôte.
-fn mon_nom(hote: &str) -> Option<Name> {
+pub fn mon_nom(hote: &str) -> Option<Name> {
     let court = hote.split('.').next()?.to_ascii_lowercase();
     let sain: String = court
         .chars()

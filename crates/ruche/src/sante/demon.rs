@@ -184,6 +184,11 @@ fn muet<'a>(
             c("Ruche n'est pas installé sur cette machine")
                 .remede("https://github.com/sicDANGBE/ruche/blob/main/docs/guide-installation.md")
         }
+        (_, "active") if m.chemin("/var/lib/ruche/premier-admin").exists() => {
+            c("Ruche attend sa clé maître").remede(
+                "depuis votre poste : `ruche --sur <machine> init` ; `sudo ruche install` redonne les commandes",
+            )
+        }
         (_, "active" | "activating") if relances > 0 => {
             let c = c("Ruche s'arrête dès qu'il démarre").detail(format!(
                 "{} par systemd.",

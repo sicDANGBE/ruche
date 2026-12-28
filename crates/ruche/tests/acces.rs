@@ -848,3 +848,175 @@ fn the_key_stays_closed_without_its_passphrase() {
     drop(s);
     refuse(&p.essai(&["logs"]), "R1821");
 }
+
+/// Machine installée avec `--admin`, jamais mise en route.
+fn neuve(d: &Path, cle: &str) -> Serveur {
+    let data = d.join("neuve");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("premier-admin"), cle).unwrap();
+    let https = port_libre();
+    let (child, admin) = Serveur::lancer(&data, https);
+    let s = Serveur {
+        child,
+        data,
+        admin,
+        https,
+        parts: vec![],
+    };
+    jusqua("machine neuve à l'écoute", || s.ecoute());
+    s
+}
+
+#[test]
+fn a_new_machine_is_set_up_from_the_desk() {
+    let d = tempfile::tempdir().unwrap();
+    let (p, voleur) = (Poste::neuf(d.path(), "pc"), Poste::neuf(d.path(), "voleur"));
+    let mut s = neuve(d.path(), &p.cle);
+    let carte = ruche_lien::Carte {
+        cle: Identite::ouvrir(&s.data).unwrap().cle(),
+        adresses: vec![],
+    };
+    let carte = carte.texte().unwrap();
+    let a = format!("127.0.0.1:{}", s.admin);
+    for poste in [&p, &voleur] {
+        let args = ["cible", "add", "dsm01", &carte, "--adresse", &a];
+        sortie(poste.ruche(&args).output().unwrap());
+    }
+
+    // Une seule clé entre, pour une seule action.
+    let init = ["init", "--personne", "romeo"];
+    refuse(&voleur.essai(&init), "R1823");
+    refuse(&p.essai(&["status"]), "R1807");
+    refuse(&p.essai(&["get", "personne"]), "R1807");
+    assert!(!s.data.join("master.check").exists());
+
+    // Interrompue avant que les parts soient rangées : elles n'ouvrent rien.
+    let abandon = {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        let maitre = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&maitre).unwrap();
+        unlockpt(&maitre).unwrap();
+        let chemin = ptsname(&maitre, vec![]).unwrap().into_string().unwrap();
+        let tty = || {
+            let mut o = std::fs::File::options();
+            Stdio::from(o.read(true).write(true).open(&chemin).unwrap())
+        };
+        let mut c = p.sur(&init);
+        c.stdin(tty()).stdout(tty()).stderr(tty());
+        let mut c = c.spawn().unwrap();
+        let mut vu = Vec::new();
+        let mut maitre = std::fs::File::from(maitre);
+        while !contient(&vu, "Ctrl-C pour renoncer") {
+            let mut b = [0; 4096];
+            let n = maitre.read(&mut b).unwrap();
+            vu.extend(&b[..n]);
+        }
+        c.kill().unwrap();
+        c.wait().unwrap();
+        let vu = String::from_utf8(vu).unwrap();
+        let l = vu.lines().find(|l| l.contains("part 1")).unwrap();
+        l.trim().to_owned()
+    };
+    assert!(!s.data.join("master.check").exists());
+    s.child.kill().unwrap();
+    s.child.wait().unwrap();
+    (s.child, s.admin) = Serveur::lancer(&s.data, s.https);
+    jusqua("machine neuve relancée", || s.ecoute());
+    let a = format!("127.0.0.1:{}", s.admin);
+    for poste in [&p, &voleur] {
+        let args = [
+            "cible",
+            "add",
+            "dsm01",
+            &carte,
+            "--adresse",
+            &a,
+            "--remplacer",
+        ];
+        sortie(poste.ruche(&args).output().unwrap());
+    }
+
+    let mut c = p.sur(&init);
+    let mut c = c
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut entree = c.stdin.take().unwrap();
+    let mut lignes = BufReader::new(c.stdout.take().unwrap()).lines();
+    let mut vues = vec![];
+    let secret = lignes
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|l| {
+            let s = l.split_once("secret  : ").map(|s| s.1.to_owned());
+            vues.push(l);
+            s
+        })
+        .unwrap();
+    entree.write_all(code(&secret, 0).as_bytes()).unwrap();
+    drop(entree);
+    assert!(c.wait().unwrap().success(), "{vues:?}");
+    let parts = vues.iter().filter_map(|l| l.trim().strip_prefix("part "));
+    s.parts = parts.map(|l| l[4..].to_owned()).collect();
+    assert_eq!(s.parts.len(), 3);
+    assert!(
+        !vues.iter().any(|l| l.trim() == abandon),
+        "les parts abandonnées reviennent"
+    );
+    for f in ["premier-admin", "neuf"] {
+        assert!(!s.data.join(f).exists(), "{f}");
+    }
+
+    // Déverrouillée, administrée, et fermée aux autres.
+    assert!(!sortie(p.essai(&["status"])).contains("verrouillé"));
+    refuse(&voleur.essai(&["status"]), "R1823");
+    refuse(&p.essai(&init), "R1808");
+    sortie(avec(p.sur(&["mfa", "code"]), &code(&secret, 30)));
+    refuse(&avec(p.sur(&["mfa", "code"]), &code(&secret, 30)), "R1113");
+    sortie(p.essai(&["mfa", "reinitialiser", "romeo"]));
+    // Les parts n'ont jamais été écrites sur la machine.
+    let ecrits = s.ecrits();
+    for x in s.parts.iter().chain([&secret]) {
+        assert!(!contient(&ecrits, x));
+    }
+    // Un redémarrage ne rouvre pas la première mise en route.
+    s.redemarrer();
+    refuse(&p.sur(&init).output().unwrap(), "R1821");
+}
+
+#[test]
+fn a_new_machine_set_up_on_the_spot_keeps_its_own_state() {
+    let d = tempfile::tempdir().unwrap();
+    let p = Poste::neuf(d.path(), "pc");
+    let mut s = neuve(d.path(), &p.cle);
+    let carte = ruche_lien::Carte {
+        cle: Identite::ouvrir(&s.data).unwrap().cle(),
+        adresses: vec![],
+    };
+    let a = format!("127.0.0.1:{}", s.admin);
+    let args = [
+        "cible",
+        "add",
+        "dsm01",
+        &carte.texte().unwrap(),
+        "--adresse",
+        &a,
+    ];
+    sortie(p.ruche(&args).output().unwrap());
+    let o = bin()
+        .args(["init", "--data"])
+        .arg(&s.data)
+        .output()
+        .unwrap();
+    s.parts = sortie(o)
+        .lines()
+        .filter_map(|l| Some(l.trim().strip_prefix("part ")?[4..].to_owned()))
+        .collect();
+    let o = p.essai(&["init", "--personne", "romeo"]);
+    refuse(&o, "R1808");
+    assert!(err(&o).contains("sur place"), "{}", err(&o));
+    s.redemarrer();
+    sortie(avec(s.ici(&["unlock"]), &s.deux_parts()));
+    assert!(!s.data.join("premier-admin").exists());
+}

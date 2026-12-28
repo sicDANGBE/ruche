@@ -35,6 +35,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   `ruche cible add ionos --par dsm01`, puis `ruche --sur ionos status`. La machine du milieu ne
   peut ni lire ni changer ce qui passe.
   [Guide](docs/guide-acces-distant.md#un-serveur-loué-à-travers-une-machine-de-la-maison).
+- Installer une machine sans SSH : `ruche install --rejoindre <carte>` la relie au cluster,
+  `ruche install --admin <clé>` laisse créer sa clé maître depuis votre poste, avec
+  `ruche --sur <machine> init`.
+  [Guide](docs/guide-acces-distant.md#installer-une-machine-sans-ssh).
 
 ### À faire en mettant à jour
 

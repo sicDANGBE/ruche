@@ -144,6 +144,17 @@ fn blob(person: &Name) -> String {
     format!("mfa/{person}")
 }
 
+/// Invite la première personne d'une machine neuve : rien n'y est encore
+/// ouvert, et une invitation ne demande pas la clé maître.
+pub async fn inviter_premier(state: &StateNode, person: &Name) -> Result<String, String> {
+    let mut s = MfaState::default();
+    let code = mfa::invite(&mut s, system_clock()()).map_err(|e| e.to_string())?;
+    let value = serde_json::to_vec(&s).map_err(|e| e.to_string())?;
+    let key = blob(person);
+    let r = state.write(Command::PutBlob { key, value }).await;
+    r.map(|_| code).map_err(|e| e.to_string())
+}
+
 impl Mfa {
     /// Avec l'horloge du système.
     pub fn new(state: Arc<StateNode>, sealer: Arc<dyn Sealer>) -> Arc<Self> {

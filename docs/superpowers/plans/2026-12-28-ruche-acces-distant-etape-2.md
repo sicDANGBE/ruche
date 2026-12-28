@@ -34,7 +34,18 @@
 
 ## 2b. Installer sans SSH
 
-`install.sh --rejoindre <carte>`, `--admin <clé>`, `ruche --sur <nom> init`. Plan détaillé après 2a.
+1. **`ruche install --rejoindre <carte>`** : installe, crée un état dont les parts sont jetées (le cluster a
+   les siennes, et l'état d'avant ne porte rien), puis fait `ruche join`. Rien de secret : marche sans
+   terminal, donc au premier démarrage d'un serveur loué.
+2. **`ruche install --admin <clé>`** : écrit la clé publique dans `premier-admin`. Au démarrage, sans clé
+   maître et avec ce fichier, Ruche n'ouvre que le port 30000, à cette seule clé, pour `init`.
+3. **`ruche --sur <nom> init`** : la machine prépare tout dans un dossier à part (`neuf`) : clé maître,
+   personne, droit `admin`, invitation du téléphone. Le poste montre les parts, puis confirme avec un
+   jeton. Alors seulement tout prend sa place, l'empreinte de la clé maître en dernier. Coupure avant : rien
+   n'a existé. Coupure après : le démarrage suivant finit le déplacement. Le poste déverrouille et inscrit
+   le téléphone dans la foulée.
+4. **Refus.** Autre clé ; `--admin` sur une machine qui a déjà sa clé maître ; un état présent sans clé
+   maître ; une machine sans adresse privée (elle passe par `--rejoindre`).
 
 ## 2c. De l'extérieur, et robots
 

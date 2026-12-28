@@ -9,7 +9,8 @@ le système, réparer un disque ou un Ruche qui ne démarre plus se fait toujour
 
 ## 1. Mise en place, une fois
 
-Ruche doit être installé des deux côtés ; sur le poste, le binaire suffit.
+Ruche doit être installé des deux côtés ; sur le poste, le binaire suffit. Pour une machine où Ruche
+n'est pas encore installé, tout se fait [sans SSH](#installer-une-machine-sans-ssh).
 
 **Sur votre poste**, créez votre clé. La phrase de passe la protège si le poste est volé :
 
@@ -62,6 +63,42 @@ ruche cible add dsm01 ruche1.…    # la carte ; comparez l'empreinte avec celle
 ruche --sur dsm01 status
 ruche --sur dsm01 mfa enroler     # invitation, puis votre application d'authentification
 ```
+
+### Installer une machine sans SSH
+
+Une ligne à lancer sur la machine, à l'écran, dans la console de l'hébergeur ou dans son script de
+premier démarrage. Elle n'affiche et ne demande rien de secret.
+
+**Une machine de plus dans votre cluster.** Donnez-lui la carte de dsm01 (`ruche --sur dsm01 node carte`,
+sur votre poste) :
+
+```sh
+curl -fsSL https://github.com/sicDANGBE/ruche/releases/latest/download/install.sh | sudo sh -s -- --allow-unencrypted-disk --rejoindre ruche1.…
+```
+
+Elle affiche sa propre carte. Depuis votre poste :
+
+```sh
+ruche --sur dsm01 node add ionos ruche1.… --temoin   # sans `--temoin` si elle est chez vous
+ruche cible add ionos --par dsm01
+ruche --sur ionos status
+```
+
+Un témoin est prêt ainsi. Une machine de confiance demande encore les parts de dsm01 :
+`ruche --sur pc unlock`.
+
+**Une première machine, seule, sur votre réseau local.** Donnez-lui votre clé publique (`ruche cle`) :
+
+```sh
+curl -fsSL https://github.com/sicDANGBE/ruche/releases/latest/download/install.sh | sudo sh -s -- --allow-unencrypted-disk --admin ruche-cle1.…
+```
+
+Elle affiche les deux commandes à lancer sur votre poste, `ruche cible add` puis `ruche --sur … init`.
+La seconde crée la clé maître, montre ses 3 parts **sur votre poste seulement**, déverrouille Ruche,
+vous déclare administrateur et inscrit votre téléphone. Jusque-là, la machine n'accepte que votre clé,
+et pour cette seule action.
+
+`--allow-unencrypted-disk` accepte un disque sans LUKS, le cas de presque tous les serveurs loués.
 
 ## 2. Au quotidien
 
@@ -170,6 +207,7 @@ Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ru
 | `R1806` pas joignable d'ici | la machine du milieu n'est pas reliée à l'autre : `ruche --sur dsm01 node` |
 | `R1800` code demandé | second facteur pas encore enregistré, ou commande sans terminal |
 | l'adresse de la machine a changé | `ruche cible add dsm01 <carte> --adresse <nouvelle> --remplacer` ; une adresse fixe dans la box l'évite |
+| `R1807` cette machine est neuve | elle attend `ruche --sur <machine> init` |
+| `R1808` pendant `init` | la machine a déjà sa clé maître, ou un autre poste a relancé `init` : le message dit lequel, et si les parts affichées sont à détruire |
 
-Pas encore possible : installer une machine sans SSH, mettre
-Ruche à jour à distance, et administrer depuis l'extérieur du réseau local.
+Pas encore possible : mettre Ruche à jour à distance, et administrer depuis l'extérieur du réseau local.

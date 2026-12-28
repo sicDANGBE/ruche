@@ -2,9 +2,10 @@
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use ruche_api::ApiClient;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::fail;
 use crate::mfa::{Echo, refused};
@@ -179,4 +180,112 @@ fn done(v: &Value) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+const INIT_INTRO: &str =
+    "Voici les 3 parts de la clé maître de la machine. 2 suffisent pour déverrouiller
+Ruche, ce qu'il demande après chaque redémarrage de la machine.
+Rangez-les maintenant à 3 endroits différents, jamais 2 sur ce poste : elles ne
+seront plus jamais affichées, et Ruche ne les écrit nulle part. Sans elles, les
+données sont perdues.";
+
+/// Attente du démarrage d'une machine neuve.
+const DEMARRAGE: Duration = Duration::from_secs(60);
+
+fn compte() -> Option<String> {
+    let nom = nix::unistd::User::from_uid(nix::unistd::getuid())
+        .ok()??
+        .name;
+    let nom = nom.to_ascii_lowercase();
+    (nom != "root" && nom.parse::<ruche_core::Name>().is_ok()).then_some(nom)
+}
+
+/// `ruche --sur <machine> init` : crée la clé maître d'une machine neuve, dont
+/// les parts ne s'affichent qu'ici.
+pub(crate) async fn init(api: &ApiClient, sur: &str, personne: Option<&str>) -> ExitCode {
+    let Some(personne) = personne.map(str::to_owned).or_else(compte) else {
+        return refused(&json!({
+            "code": "R1808",
+            "erreur": "sous quel nom vous inscrire sur la machine ?",
+            "aide": "par exemple `--personne alice`",
+        }));
+    };
+    let mut neuve = match envoyer(api, "/v1/init", &json!({ "personne": personne })).await {
+        Ok((200, v)) => v,
+        // Seule une machine neuve connaît ce chemin.
+        Ok((_, v)) if v["code"] != "R1808" => {
+            return refused(&json!({
+                "code": "R1808",
+                "erreur": format!("« {sur} » n'est pas une machine neuve : rien n'a changé"),
+                "aide": format!("son état : `ruche --sur {sur} status`"),
+            }));
+        }
+        Ok((_, v)) => return refused(&v),
+        Err(e) => return fail(e),
+    };
+    let parts: Vec<String> = serde_json::from_value(neuve["parts"].take()).unwrap_or_default();
+    if parts.len() != 3 {
+        return fail("réponse incomprise : mettez Ruche à jour ici, ou sur la machine");
+    }
+    if !show(INIT_INTRO, &parts).await {
+        give_up(
+            "Abandonné : ces parts n'ouvrent rien. Relancez la commande pour en avoir d'autres.",
+        );
+    }
+    // Réponse perdue, ou machine déjà passée à la suite : `unlock` tranche.
+    let jeton = json!({ "jeton": neuve["jeton"] });
+    let sure = match envoyer(api, "/v1/init/confirmation", &jeton).await {
+        Ok((200, _)) => true,
+        Ok((_, v)) if v["code"] == "R1808" => return refused(&v),
+        _ => matches!(
+            envoyer(api, "/v1/init/confirmation", &jeton).await,
+            Ok((200, _))
+        ),
+    };
+    if sure {
+        println!("✓ clé maître créée sur « {sur} », et vous en êtes l'administrateur : {personne}");
+    } else {
+        eprintln!("⚠ « {sur} » n'a pas répondu : je regarde si elle a gardé ces parts…");
+    }
+    let invitation = neuve["invitation"].as_str().unwrap_or_default();
+    let reste = |quoi: &str| {
+        eprintln!("Il reste à faire, d'ici :");
+        eprintln!(
+            "{quoi}  ruche --sur {sur} mfa enroler     avec l'invitation {invitation}, valable 24 h"
+        );
+        ExitCode::FAILURE
+    };
+    let debut = Instant::now();
+    loop {
+        match send(api, "/v1/unlock", &parts[..NEEDED]).await {
+            Ok((200, _)) => break,
+            _ if debut.elapsed() < DEMARRAGE => {
+                tokio::time::sleep(Duration::from_millis(300)).await
+            }
+            Ok((_, v)) => {
+                refused(&v);
+                return reste(&format!("  ruche --sur {sur} unlock\n"));
+            }
+            Err(e) => {
+                eprintln!("erreur : {e}");
+                return reste(&format!("  ruche --sur {sur} unlock\n"));
+            }
+        }
+    }
+    drop(parts);
+    println!("✓ Ruche est déverrouillé");
+    println!();
+    println!("Dernière étape : votre téléphone, demandé pour modifier la machine.");
+    if crate::mfa::inscrire(api, invitation).await.is_err() {
+        return reste("");
+    }
+    println!("✓ « {sur} » est prête. Ajoutez une clé de secours : docs/guide-acces-distant.md");
+    ExitCode::SUCCESS
+}
+
+async fn envoyer(api: &ApiClient, path: &str, corps: &Value) -> Result<(u16, Value), String> {
+    let corps = corps.to_string().into_bytes();
+    let r = api.request("POST", path, Some(corps), &[]).await;
+    let (status, b) = r.map_err(|e| e.to_string())?;
+    Ok((status, serde_json::from_slice(&b).unwrap_or(Value::Null)))
 }

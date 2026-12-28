@@ -31,9 +31,9 @@ use tokio_rustls::rustls::server::Acceptor;
 use crate::cluster::{Cluster, Guichet};
 
 /// Relecture des adresses de la machine.
-const RELECTURE: Duration = Duration::from_secs(10);
+pub(crate) const RELECTURE: Duration = Duration::from_secs(10);
 /// Temps laissé à la poignée de main.
-const POIGNEE: Duration = Duration::from_secs(10);
+pub(crate) const POIGNEE: Duration = Duration::from_secs(10);
 /// Une annonce TLS tient dans un seul enregistrement, ou presque.
 const ANNONCE_MAX: usize = 32 * 1024;
 /// Connexions ouvertes en même temps, au plus, par clé et en tout.
@@ -43,7 +43,7 @@ const EN_TOUT: usize = 128;
 const RAPPEL: Duration = Duration::from_secs(60);
 /// Envoyé dès que la clé est acceptée : sans lui, le poste ne distinguerait
 /// pas un refus d'une panne.
-const BIENVENUE: &[u8] = b"\n";
+pub(crate) const BIENVENUE: &[u8] = b"\n";
 
 fn verrou<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -77,14 +77,14 @@ impl tls::Personnes for Declarees {
 
 /// Une carte réseau et ce qu'il faut en savoir.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Carte {
+pub(crate) struct Carte {
     ip: IpAddr,
     masque: Option<IpAddr>,
     conteneurs: bool,
 }
 
 /// Cartes de la machine ; `None` si le système ne les donne pas.
-fn cartes() -> Option<Vec<Carte>> {
+pub(crate) fn cartes() -> Option<Vec<Carte>> {
     let ip = |a: Option<nix::sys::socket::SockaddrStorage>| -> Option<IpAddr> {
         let a = a?;
         let v4 = a.as_sockaddr_in().map(|a| a.ip().into());
@@ -109,6 +109,27 @@ fn adresses(cartes: &[Carte], port: u16) -> HashSet<SocketAddr> {
         .collect()
 }
 
+/// Choisir une adresse à la main, c'est se fier à son réseau.
+pub(crate) fn vues(reglage: EcouteAdmin, mut cartes: Vec<Carte>) -> Vec<Carte> {
+    if let EcouteAdmin::Fixe(a) = reglage {
+        for c in cartes.iter_mut().filter(|c| c.ip == a.ip()) {
+            c.conteneurs = false;
+        }
+    }
+    cartes
+}
+
+/// Où écouter avec ce réglage. Sans la liste des cartes, nulle part : un
+/// conteneur ne se reconnaîtrait pas.
+pub(crate) fn voulues(reglage: EcouteAdmin, cartes: &[Carte]) -> HashSet<SocketAddr> {
+    match reglage {
+        _ if cartes.is_empty() => HashSet::new(),
+        EcouteAdmin::Fixe(a) => HashSet::from([a]),
+        EcouteAdmin::Privees(p) => adresses(cartes, p),
+        EcouteAdmin::Non => HashSet::new(),
+    }
+}
+
 fn meme_reseau(ip: IpAddr, c: &Carte) -> bool {
     match (ip, c.ip, c.masque) {
         (IpAddr::V4(a), IpAddr::V4(b), Some(IpAddr::V4(m))) => {
@@ -123,7 +144,7 @@ fn meme_reseau(ip: IpAddr, c: &Carte) -> bool {
 
 /// Origine acceptée : privée, et qui n'est pas un conteneur. La boucle locale
 /// ne passe que si l'on écoute sur elle.
-fn admise(ip: IpAddr, ici: IpAddr, cartes: &[Carte]) -> bool {
+pub(crate) fn admise(ip: IpAddr, ici: IpAddr, cartes: &[Carte]) -> bool {
     let ip = ip.to_canonical();
     if ip.is_loopback() {
         return ici.is_loopback();
@@ -174,7 +195,7 @@ fn couper(r: &Registre, gardees: &HashSet<CleAdmin>) {
 }
 
 /// Connexion dont le début a déjà été lu, et rejoué ensuite.
-struct Relue<S> {
+pub(crate) struct Relue<S> {
     tcp: S,
     debut: Vec<u8>,
     lu: usize,
@@ -249,7 +270,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Assise<S> {
 
 /// Lit l'annonce TLS ; `None` si ce n'est pas le protocole d'administration.
 /// Rien n'a encore été répondu.
-async fn trier<S: AsyncRead + Unpin>(mut tcp: S) -> Option<Relue<S>> {
+pub(crate) async fn trier<S: AsyncRead + Unpin>(mut tcp: S) -> Option<Relue<S>> {
     let mut debut = Vec::with_capacity(2048);
     let mut a = Acceptor::default();
     loop {
@@ -276,7 +297,7 @@ async fn trier<S: AsyncRead + Unpin>(mut tcp: S) -> Option<Relue<S>> {
 }
 
 /// Coupe une connexion dont le poste a disparu sans prévenir.
-fn garder_en_vie(tcp: &TcpStream) -> io::Result<()> {
+pub(crate) fn garder_en_vie(tcp: &TcpStream) -> io::Result<()> {
     use rustix::net::sockopt;
     sockopt::set_socket_keepalive(tcp, true)?;
     sockopt::set_tcp_keepidle(tcp, Duration::from_secs(60))?;
@@ -449,20 +470,10 @@ pub async fn ecouter(
         {
             connues = c;
         }
-        let mut cartes = connues.clone();
-        // Choisir une adresse à la main, c'est se fier à son réseau.
-        if let EcouteAdmin::Fixe(a) = reglage {
-            for c in cartes.iter_mut().filter(|c| c.ip == a.ip()) {
-                c.conteneurs = false;
-            }
-        }
-        let voulues = match reglage {
-            _ if declarees.is_empty() => HashSet::new(),
-            // Sans la liste des cartes, impossible de reconnaître un conteneur.
-            _ if cartes.is_empty() => HashSet::new(),
-            EcouteAdmin::Fixe(a) => HashSet::from([a]),
-            EcouteAdmin::Privees(p) => adresses(&cartes, p),
-            EcouteAdmin::Non => return,
+        let cartes = vues(reglage, connues.clone());
+        let voulues = match declarees.is_empty() {
+            true => HashSet::new(),
+            false => voulues(reglage, &cartes),
         };
         // Sans adresse privée non plus : on y vient aussi par le cluster.
         if port.is_none() && !declarees.is_empty() {
