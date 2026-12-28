@@ -471,4 +471,40 @@ Variables à donner aux services, par `env_de`.
 |---|---|---|---|
 | `<NOM>` | texte | aucun | valeur de la variable de ce nom, entre guillemets même pour un nombre |
 
+## `depot`
+
+Un dépôt Git que Ruche lit et applique tout seul.
+
+- Vit dans : `plateforme` seulement
+- Dans Kubernetes : Application, AppProject, GitRepository, Kustomization
+
+```toml
+api = "ruche/v1"
+kind = "depot"
+name = "maison"
+namespace = "plateforme"
+url = "https://gitlab.com/exemple/maison.git"
+branche = "main"
+dossier = "ruche"
+acces = "jeton-depot"
+namespaces = ["maison/site"]
+signatures = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"]
+```
+
+Ruche lit la branche toutes les minutes, sans port à ouvrir, puis applique tout le dossier, ou rien : [guide](guide-depot-git.md).
+
+Le dépôt agit comme un membre des `namespaces` nommés : il y gère services, portes, envols, secrets et configs, et rien d'autre. N'y mettez ni `namespace`, ni `personne`, ni `droit`.
+
+Un `secret` avec `valeur` est refusé : le mot de passe resterait dans l'historique de Git. Utilisez `generer`, puis `ruche secret set` si besoin.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `url` | texte | obligatoire | adresse HTTPS du dépôt, sans mot de passe |
+| `branche` | texte | `"main"` | branche suivie. Seul son dernier commit compte. |
+| `dossier` | texte | `""` | dossier du dépôt où sont les objets, sous-dossiers compris ; sans lui, tout le dépôt |
+| `acces` | nom | aucun | pour un dépôt privé : `secret` de `plateforme` qui contient un jeton en lecture seule, `jeton` ou `utilisateur:jeton` |
+| `namespaces` | liste de textes | obligatoire | seuls namespaces où le dépôt peut écrire, projets compris ; jamais `plateforme` |
+| `signatures` | liste de textes | aucun | clés publiques SSH `ed25519` dont les commits signés passent seuls. Les autres commits, ou tous sans cette liste, attendent `ruche depot accepter`. |
+| `retirer` | `true` ou `false` | `false` | supprime les objets absents du dépôt ; sinon, ils restent. Les données des volumes restent toujours. |
+
 <!-- fin : objets -->

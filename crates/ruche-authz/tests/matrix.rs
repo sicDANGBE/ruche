@@ -183,6 +183,19 @@ fn matrix_row_policy() {
     ));
 }
 
+/// Un dépôt donne des droits sur les namespaces qu'il nomme.
+#[test]
+fn matrix_row_git_repositories() {
+    let k = Kind::Depot;
+    let admin = id(Role::PlatformAdmin, "plateforme");
+    assert!(allowed(&admin, Verb::Write, k, "plateforme"));
+    for ns in ["plateforme", "a", "a/x"] {
+        assert!(!allowed(&id(Role::ProjectAdmin, "a"), Verb::Write, k, ns));
+        assert!(!allowed(&id(Role::Member, "a"), Verb::Write, k, ns));
+        assert!(!allowed(&id(Role::Member, "a"), Verb::Delete, k, ns));
+    }
+}
+
 #[test]
 fn matrix_row_workloads() {
     for k in [

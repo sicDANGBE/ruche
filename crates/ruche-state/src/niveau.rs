@@ -212,6 +212,9 @@ mod tests {
             objet(
                 "kind = \"config\"\nnamespace = \"a/x\"\n[fichiers]\n\"a.conf\" = \"x\"\n[valeurs]\nA = \"1\"\n",
             ),
+            objet(
+                "kind = \"depot\"\nnamespace = \"plateforme\"\nurl = \"https://h.test/a.git\"\nnamespaces = [\"a/x\"]\n",
+            ),
             objet(&format!(
                 "kind = \"service\"\nnamespace = \"a/x\"\nports = [80]\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\nimage = {{ ref = \"r.test/a@sha256:{}\" }}\nresources = {{ cpu = \"1\", memory = \"64Mi\" }}\nprobe = {{ tcp = true, port = 80 }}\n",
                 "0".repeat(64)
@@ -224,6 +227,11 @@ mod tests {
         };
         let Command::Put(o) = objet(envol) else {
             unreachable!()
+        };
+        let depot = ruche_config::ObjectKey {
+            kind: ruche_config::Kind::Depot,
+            namespace: "plateforme".parse().unwrap(),
+            name: web.clone(),
         };
         // Le premier est périmé : il ne change rien.
         let lot = |attendu| Command::Lot {
@@ -239,6 +247,11 @@ mod tests {
             annonce(1).ecriture(2),
             lot(7),
             lot(8),
+            Command::PutBlob {
+                key: "depot/web/suivi".into(),
+                value: b"{}".to_vec(),
+            },
+            Command::Delete(depot),
             Command::Controle { numero: 1 },
         ];
         let mut s = Store::new(Bus::new(16));

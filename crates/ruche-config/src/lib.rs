@@ -12,7 +12,7 @@ mod parse;
 pub mod schema;
 mod validate;
 
-pub use depuis::inline_files;
+pub use depuis::{inline_files, inline_with};
 pub use diag::{Diagnostic, Severity, SourceMap};
 pub use migrate::{Migration, migrations};
 pub use objects::*;

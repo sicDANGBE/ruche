@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use ruche_core::{CleAdmin, Cpu, Memory, Name, NamespacePath};
+use ruche_core::{CleAdmin, CleSsh, Cpu, Memory, Name, NamespacePath};
 
 /// Type d'objet.
 #[derive(
@@ -29,11 +29,13 @@ pub enum Kind {
     Droit,
     /// `config` : réglages remis aux services.
     Config,
+    /// `depot` : dépôt Git suivi par Ruche (admin plateforme).
+    Depot,
 }
 
 impl Kind {
     /// Tous les types, dans l'ordre d'affichage.
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Namespace,
         Kind::Service,
         Kind::Porte,
@@ -43,6 +45,7 @@ impl Kind {
         Kind::Personne,
         Kind::Droit,
         Kind::Config,
+        Kind::Depot,
     ];
 
     /// Nom TOML du type.
@@ -57,6 +60,7 @@ impl Kind {
             Kind::Personne => "personne",
             Kind::Droit => "droit",
             Kind::Config => "config",
+            Kind::Depot => "depot",
         }
     }
 
@@ -115,6 +119,8 @@ pub enum Object {
     Droit(DroitSpec),
     /// Réglages.
     Config(ConfigSpec),
+    /// Dépôt Git suivi.
+    Depot(DepotSpec),
 }
 
 impl Object {
@@ -130,6 +136,7 @@ impl Object {
             Object::Personne(o) => (Kind::Personne, o.namespace.clone(), o.name.clone()),
             Object::Droit(o) => (Kind::Droit, o.namespace.clone(), o.name.clone()),
             Object::Config(o) => (Kind::Config, o.namespace.clone(), o.name.clone()),
+            Object::Depot(o) => (Kind::Depot, o.namespace.clone(), o.name.clone()),
         };
         ObjectKey {
             kind,
@@ -699,4 +706,28 @@ pub struct DroitSpec {
     pub granted_by: Option<String>,
     /// Quand (rempli par le serveur).
     pub granted_at: Option<SystemTime>,
+}
+
+/// Dépôt Git dont Ruche applique le contenu.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepotSpec {
+    /// Nom, aussi celui de l'ensemble envoyé.
+    pub name: Name,
+    /// Toujours `plateforme`.
+    pub namespace: NamespacePath,
+    /// Adresse HTTPS, sans identifiants.
+    pub url: String,
+    /// Branche suivie.
+    pub branche: String,
+    /// Dossier des objets ; vide : tout le dépôt.
+    pub dossier: String,
+    /// Secret du même namespace qui permet de lire un dépôt privé.
+    pub acces: Option<Name>,
+    /// Namespaces où il peut écrire, projets compris.
+    pub namespaces: Vec<NamespacePath>,
+    /// Clés dont les commits passent sans accord.
+    pub signatures: Vec<CleSsh>,
+    /// Supprimer les objets qui ne sont plus dans le dépôt.
+    pub retirer: bool,
 }

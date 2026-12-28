@@ -104,3 +104,48 @@ fn every_object_is_announced_but_a_trial_is_silent() {
     }
     assert_eq!(noms, ["un", "deux"]);
 }
+
+#[test]
+fn a_deleted_repository_forgets_its_commits() {
+    use ruche_state::depot::{self, Accepte, Applique, Etat, Suivi};
+    let t = "api = \"ruche/v1\"\nkind = \"depot\"\nname = \"maison\"\nnamespace = \"plateforme\"\nurl = \"https://h.test/a.git\"\nnamespaces = [\"a/x\"]\n";
+    let o = ruche_config::load(Path::new("t.toml"), t).unwrap().object;
+    let mut s = Store::new(Bus::new(16));
+    let n = nom("maison");
+    s.apply(Command::Put(Box::new(o.clone())));
+    let applique = Applique {
+        commit: "abc".into(),
+        titre: "premier".into(),
+        par: "alice".into(),
+        le: 1,
+        source: "x".into(),
+    };
+    let r = s.apply(Command::Lot {
+        attendu: 1,
+        objets: vec![],
+        retires: vec![],
+        blobs: vec![depot::noter_applique(&n, &applique)],
+    });
+    assert_eq!(r, Applied::Lot { revision: 2 });
+    let suivi = Suivi {
+        etat: Etat::AJour,
+        vu: None,
+        raison: None,
+        objets: vec![],
+    };
+    let accepte = Accepte {
+        commit: "abc".into(),
+        par: "alice".into(),
+    };
+    s.apply(suivi.ecriture(&n));
+    s.apply(accepte.ecriture(&n));
+    s.apply(Command::Put(Box::new(o.clone())));
+    assert_eq!(depot::applique(&s, &n), Some(applique));
+    assert_eq!(depot::suivi(&s, &n), Some(suivi));
+    assert_eq!(depot::accepte(&s, &n), Some(accepte));
+
+    s.apply(Command::Delete(o.key()));
+    assert_eq!(depot::applique(&s, &n), None);
+    assert_eq!(depot::suivi(&s, &n), None);
+    assert_eq!(depot::accepte(&s, &n), None);
+}

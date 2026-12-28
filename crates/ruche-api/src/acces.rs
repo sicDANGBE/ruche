@@ -357,7 +357,7 @@ fn exige(method: &Method, segs: &[&str]) -> Option<u64> {
 }
 
 fn grave(kind: Kind) -> bool {
-    matches!(kind, Kind::Personne | Kind::Droit)
+    matches!(kind, Kind::Personne | Kind::Droit | Kind::Depot)
 }
 
 /// Contrôle une demande avant de la servir. Sans effet sur la machine même.
@@ -463,7 +463,7 @@ fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response
         return Err(coded(
             StatusCode::FORBIDDEN,
             "R1809",
-            "un robot ne touche ni aux personnes, ni aux droits, ni aux machines",
+            "un robot ne touche ni aux personnes, ni aux droits, ni aux dépôts, ni aux machines",
             Some("faites-le avec votre propre clé"),
         ));
     }

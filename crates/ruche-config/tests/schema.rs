@@ -93,6 +93,9 @@ debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] 
         Kind::Config => vec![
             "namespace = \"a\"\n[fichiers]\nx = \"b\"\n[valeurs]\nX = \"b\"\n".to_owned(),
         ],
+        Kind::Depot => vec![
+            "namespace = \"plateforme\"\nurl = \"https://h.example/a.git\"\nbranche = \"b\"\ndossier = \"c\"\nacces = \"d\"\nnamespaces = [\"e\"]\nsignatures = [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\"]\nretirer = true\n".to_owned(),
+        ],
     };
     let doc = |b: &String| format!("{HEAD}kind = \"{kind}\"\n{b}").parse().unwrap();
     bodies.iter().map(doc).collect()

@@ -5,6 +5,7 @@ use ruche_core::{Name, NamespacePath};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::{Bus, Event};
+use crate::depot;
 use crate::ensemble;
 use crate::niveau;
 use crate::signe::{self, Controle, Refus};
@@ -398,6 +399,11 @@ impl Store {
     fn retirer(&mut self, key: ObjectKey, revision: u64) {
         if self.data.objects.remove(&key).is_some() {
             self.data.blobs.remove(&ensemble::blob(&key));
+            if key.kind == Kind::Depot {
+                for blob in depot::blobs(&key.name) {
+                    self.data.blobs.remove(&blob);
+                }
+            }
             self.bus.publish(Event::Deleted { key, revision });
         }
     }
