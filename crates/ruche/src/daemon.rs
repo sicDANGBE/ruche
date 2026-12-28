@@ -369,6 +369,10 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         );
     }
 
+    if o.containers {
+        crate::sante::ronde::lancer(&o.data);
+    }
+
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
     tokio::select! {

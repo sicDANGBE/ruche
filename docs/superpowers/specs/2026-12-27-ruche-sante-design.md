@@ -262,6 +262,6 @@ l'intérieur des applications (requêtes lentes de PostgreSQL, par exemple).
 ## 11. Trouvé en préparant ce document
 
 - Les portes `tls` à port dédié (30010 et suivants) ne sont pas joignables de l'extérieur : le pare-feu
-  de Ruche n'ouvre jamais ces ports (`open_ports: vec![]`, `crates/ruche/src/node.rs`). `doctor` le
-  verrait ; c'est à corriger à part.
+  de Ruche n'ouvre jamais ces ports (`open_ports: vec![]`, `crates/ruche/src/node.rs`). Corrigé
+  à part (PR 36).
 - Le dernier refus de Let's Encrypt n'est aujourd'hui que dans le journal. L'étape 1 le garde en mémoire.
