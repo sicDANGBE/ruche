@@ -83,6 +83,42 @@ fn rate(e: impl std::fmt::Display) -> Echec {
     Echec::new("R1729", format!("instance à part : {e}"))
 }
 
+/// Ce que l'instance reçoit : le service avec ses `config`, ses variables, et ses
+/// fichiers de secrets.
+#[derive(Debug)]
+struct Apprete {
+    service: ServiceSpec,
+    env: Vec<(String, String)>,
+    fichiers: Vec<(String, String)>,
+}
+
+/// Une base sans ses réglages ne serait pas celle qui tourne : langue, extensions…
+fn appreter(s: &ServiceSpec, secrets: &impl Secrets) -> Result<Apprete, Echec> {
+    let service = s.with_configs(|n| secrets.config(&s.namespace, n));
+    let service = service.map_err(rate)?;
+    let secret = |nom: &Name| {
+        secrets.resolve(&s.namespace, nom).map_err(|e| match e {
+            SecretError::Locked => Echec::new("R1400", "Ruche est verrouillé"),
+            SecretError::Missing => rate(format!("secret `{nom}` absent")),
+        })
+    };
+    let env = service.env.iter().map(|(k, v)| {
+        Ok(match v {
+            EnvValue::Plain(p) => (k.clone(), p.clone()),
+            EnvValue::Secret(n) => (k.clone(), secret(n)?),
+        })
+    });
+    let env = env.collect::<Result<_, Echec>>()?;
+    let fichiers = service.secret_files.iter();
+    let fichiers = fichiers.map(|(n, chemin)| Ok((chemin.clone(), secret(n)?)));
+    let fichiers = fichiers.collect::<Result<_, Echec>>()?;
+    Ok(Apprete {
+        service,
+        env,
+        fichiers,
+    })
+}
+
 impl Bancs {
     fn outil(&self) -> Result<DebugRuntime, Echec> {
         let mut cgroup = self.cgroup.as_os_str().to_owned();
@@ -108,15 +144,6 @@ impl Bancs {
         }
     }
 
-    fn secret(&self, s: &ServiceSpec, nom: &Name) -> Result<String, Echec> {
-        self.secrets
-            .resolve(&s.namespace, nom)
-            .map_err(|e| match e {
-                SecretError::Locked => Echec::new("R1400", "Ruche est verrouillé"),
-                SecretError::Missing => rate(format!("secret `{nom}` absent")),
-            })
-    }
-
     /// Lance `s` sur ces volumes, et attend qu'il soit prêt.
     pub async fn lancer(
         &self,
@@ -137,16 +164,7 @@ impl Bancs {
             _garde: None,
             fermee: false,
         };
-        let env = s.env.iter().map(|(k, v)| {
-            Ok(match v {
-                EnvValue::Plain(p) => (k.clone(), p.clone()),
-                EnvValue::Secret(n) => (k.clone(), self.secret(s, n)?),
-            })
-        });
-        let env = env.collect::<Result<Vec<_>, Echec>>()?;
-        let fichiers = s.secret_files.iter();
-        let fichiers = fichiers.map(|(n, chemin)| Ok((chemin.clone(), self.secret(s, n)?)));
-        let fichiers = fichiers.collect::<Result<Vec<_>, Echec>>()?;
+        let a = appreter(s, &self.secrets)?;
         let montes = s.volumes.iter().filter_map(|(n, v)| {
             let (_, host) = volumes.iter().find(|(m, _)| m == n.as_str())?;
             Some(VolumeMount {
@@ -164,12 +182,12 @@ impl Bancs {
         let pret = driver.apart(
             &base.id,
             &dossier,
-            s,
+            &a.service,
             plage,
             montes,
             &base.netns,
-            &env,
-            &fichiers,
+            &a.env,
+            &a.fichiers,
         );
         let (spec, secret) = pret.await.map_err(rate)?;
         base._garde = Some(base.rt.copy(&spec, secret, VIE).await.map_err(rate)?);
@@ -337,5 +355,55 @@ impl Banc for Base {
                 false => Ok(()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruche_config::{ConfigSpec, Object};
+    use ruche_core::NamespacePath;
+
+    use super::*;
+
+    struct Faux(Option<ConfigSpec>);
+
+    impl Secrets for Faux {
+        fn resolve(&self, _: &NamespacePath, nom: &Name) -> Result<String, SecretError> {
+            Ok(format!("clair de {nom}"))
+        }
+        fn config(&self, ns: &NamespacePath, nom: &Name) -> Option<ConfigSpec> {
+            let c = self.0.clone();
+            c.filter(|c| c.namespace == *ns && c.name == *nom)
+        }
+    }
+
+    fn lire(toml: &str) -> Object {
+        ruche_config::load(Path::new("x.toml"), toml)
+            .unwrap()
+            .object
+    }
+
+    #[test]
+    fn a_database_is_reloaded_with_its_configs() {
+        let zeros = "0".repeat(64);
+        let Object::Service(s) = lire(&format!(
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"base\"\nnamespace = \"m\"\nenv_de = [\"pg\"]\n[image]\nref = \"exemple.org/pg@sha256:{zeros}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[configs]\npg = \"/etc/pg\"\n[env]\nMDP = {{ secret = \"mdp\" }}\n"
+        )) else {
+            panic!("pas un service");
+        };
+        let Object::Config(c) = lire(
+            "api = \"ruche/v1\"\nkind = \"config\"\nname = \"pg\"\nnamespace = \"m\"\n[valeurs]\nLANGUE = \"fr\"\n[fichiers]\n\"pg.conf\" = \"jit = off\"\n",
+        ) else {
+            panic!("pas une config");
+        };
+        let a = appreter(&s, &Faux(Some(c))).unwrap();
+        let fichier = a.service.config_files.get("/etc/pg/pg.conf");
+        assert_eq!(fichier.map(String::as_str), Some("jit = off"));
+        for (k, v) in [("LANGUE", "fr"), ("MDP", "clair de mdp")] {
+            assert!(a.env.contains(&(k.into(), v.into())), "{:?}", a.env);
+        }
+        // Absente : refusée, jamais lancée sans.
+        let e = appreter(&s, &Faux(None)).unwrap_err();
+        assert!(e.code == "R1729" && e.texte.contains("pg"), "{e}");
     }
 }

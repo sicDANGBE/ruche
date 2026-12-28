@@ -447,3 +447,24 @@ async fn removed_disk_is_forgotten() {
     m.liste().await;
     assert_eq!(suivis(), [INTERNE]);
 }
+
+/// `ruche doctor` et `ruche disque` parlent parfois du même disque.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_90_percent_warning_is_the_one_of_doctor() {
+    let e = Env::new().await;
+    for (libre, prevenu) in [(99, true), (100, false)] {
+        let sonde: Sonde = Box::new(move |_, _| {
+            Box::pin(async move {
+                Ok(Mesure {
+                    libre: Some(libre),
+                    occupe: Some(1000 - libre),
+                    ..une(1, SystemTime::now())
+                })
+            })
+        });
+        let m = Mesureur::new(e.state.clone(), e.dir.path().into(), sonde);
+        let v = m.mesurer_un(INTERNE).await.unwrap();
+        let dit = v["disques"][0]["remarques"].to_string();
+        assert_eq!(dit.contains("plein à plus de 90 %"), prevenu, "{v}");
+    }
+}

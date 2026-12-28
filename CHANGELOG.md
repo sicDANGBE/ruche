@@ -77,7 +77,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
   personne a sa clé (`ruche cle`, champ `cles` de `personne`), modifier demande un code du
   téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
-  le réseau local, et seulement si une clé est déclarée :
+  le réseau local, et seulement si une clé est déclarée. Lancer une copie ou restaurer un service
+  marche aussi à distance ; `ruche sauvegarde cle` et `ruche restaurer --machine`, non :
   [guide](docs/guide-acces-distant.md).
 - **Réglages** : un objet `config` garde des fichiers et des valeurs, comme un ConfigMap de
   Kubernetes. Un service les reçoit par `[configs]` (des fichiers dans un dossier) ou `env_de`

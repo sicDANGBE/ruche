@@ -182,3 +182,62 @@ async fn a_key_withdrawn_then_restored_needs_a_new_code() {
     env.state.write(vide).await.unwrap();
     assert_eq!(apply(&c, "s", &svc).await.0, 401);
 }
+
+#[tokio::test]
+async fn backup_routes_follow_the_same_rule_remotely() {
+    let env = start(admin(), false).await;
+    let local = ApiClient::new(&env.socket);
+    assert_eq!(apply(&local, "a", ALICE).await.0, 200);
+    let c = env.listen_remote("k1", chef(), false);
+    let demander = async |m: &str, p: &str| {
+        let (s, v) = call(&c, m, p, json!({})).await;
+        (s, v["code"].as_str().unwrap_or("").to_owned())
+    };
+    // Lire : la clé suffit.
+    for p in ["sauvegarde", "sauvegarde/copies/a/x/web", "disques"] {
+        let (s, code) = demander("GET", &format!("/v1/{p}")).await;
+        assert!(!code.starts_with("R180"), "{p} : {s} {code}");
+    }
+    // Modifier : un code, valable 8 heures.
+    let modifier = [
+        "sauvegarde/lancer",
+        "restaurer/a/x/web",
+        "disques/usb/mesurer",
+        "disques/usb/accepter",
+    ];
+    for p in modifier {
+        let r = demander("POST", &format!("/v1/{p}")).await;
+        assert_eq!(r, (401, "R1800".into()), "{p}");
+    }
+    let secret = enrol(&local, &c).await;
+    let t = NOW + 30;
+    env.clock.store(t, SeqCst);
+    assert_eq!(donner(&c, &code_of(&secret, t)).await.0, 200);
+    env.clock.store(t + 300, SeqCst);
+    for p in modifier {
+        let (_, code) = demander("POST", &format!("/v1/{p}")).await;
+        assert!(!code.starts_with("R180"), "{p} : {code}");
+    }
+    // Même avec un code tout frais : sur la machine seulement, ou inconnu.
+    env.clock.store(t, SeqCst);
+    for (m, p) in [
+        ("POST", "sauvegarde/cle"),
+        ("POST", "sauvegarde/cle?machine=pc"),
+        ("POST", "sauvegarde/cle/renouveler"),
+        ("GET", "restaurer-machine"),
+        ("POST", "restaurer-machine"),
+        ("GET", "inconnue"),
+        ("POST", "inconnue"),
+        ("POST", "sauvegarde/inconnue"),
+        ("DELETE", "disques/usb"),
+        ("GET", "debug/a/x/web/inconnue"),
+    ] {
+        let r = demander(m, &format!("/v1/{p}")).await;
+        assert_eq!(r, (403, "R1804".into()), "{m} {p}");
+    }
+    let (_, v) = call(&c, "POST", "/v1/sauvegarde/cle", json!({})).await;
+    assert!(v.to_string().contains("ne se fait pas à distance"), "{v}");
+    // Sur la machine même, elles répondent.
+    let (s, v) = call(&local, "POST", "/v1/sauvegarde/cle", json!({})).await;
+    assert_ne!((s, &v["code"]), (403, &json!("R1804")));
+}

@@ -320,6 +320,32 @@ mod tests {
     }
 
     #[test]
+    fn what_opens_or_replaces_the_whole_server_stays_on_the_machine() {
+        let locale = |args: &[&str]| {
+            let m = command().try_get_matches_from(args).unwrap();
+            Cli::from_arg_matches(&m).unwrap().command.locale()
+        };
+        for args in [
+            &["ruche", "restaurer", "--machine"][..],
+            &["ruche", "sauvegarde", "cle"],
+            &["ruche", "sauvegarde", "cle", "--machine", "pc"],
+            &["ruche", "sauvegarde", "cle", "--depuis", "/mnt/usb"],
+            &["ruche", "sauvegarde", "cle", "--renouveler"],
+        ] {
+            assert!(locale(args), "{args:?}");
+        }
+        for args in [
+            &["ruche", "restaurer", "web", "-n", "a/x"][..],
+            &["ruche", "sauvegarde"],
+            &["ruche", "sauvegarde", "lancer"],
+            &["ruche", "sauvegarde", "lister", "web", "-n", "a/x"],
+            &["ruche", "disque", "mesurer", "usb"],
+        ] {
+            assert!(!locale(args), "{args:?}");
+        }
+    }
+
+    #[test]
     fn errors_are_in_french_and_say_what_to_do() {
         for (args, expected) in [
             (&["ruche", "stauts"][..], "`status`"),

@@ -279,6 +279,7 @@ fn reglages() -> Reglages {
         acme_contact: None,
         acme_racine: None,
         cgroup: "/sys/fs/cgroup/ruche".into(),
+        admin: "30005".into(),
     }
 }
 

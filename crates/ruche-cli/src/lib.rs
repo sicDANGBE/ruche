@@ -610,6 +610,13 @@ impl Commande {
                 | Commande::Audit {
                     action: AuditAction::Verify { file: Some(_) }
                 }
+                // Un serveur entier remplacé, 2 parts contre toutes les copies :
+                // le démon les refuse aussi à distance.
+                | Commande::Restaurer { machine: true, .. }
+                | Commande::Sauvegarde {
+                    action: Some(SauvegardeAction::Cle { .. }),
+                    ..
+                }
         )
     }
 

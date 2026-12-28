@@ -313,6 +313,7 @@ fn options(r: &Reglages) -> String {
         format!("--https {}", r.https),
         format!("--http {}", r.http),
         format!("--acme-annuaire {}", r.acme_annuaire),
+        format!("--admin {}", r.admin),
     ];
     o.extend(r.acme_contact.iter().map(|c| format!("--acme-contact {c}")));
     o.extend(r.miroirs.iter().map(|m| format!("--miroir {m}")));

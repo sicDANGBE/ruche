@@ -40,7 +40,7 @@ changé entre-temps.
 |---|---|
 | tous vos objets, les secrets, les certificats HTTPS, le registre du cluster | la clé maître : gardez vos parts |
 | l'identité de cette machine, les plages d'uid de vos projets | les données des services : elles ont leurs propres copies |
-| les options de `ruche server` (ports, miroirs, ACME, cgroup) | les journaux des services, les sessions de débogage |
+| les options de `ruche server` (ports, miroirs, ACME, administration à distance, cgroup) | les journaux des services, les sessions de débogage |
 | la fin du journal d'audit : 1000 lignes, 1 Mio au plus | le journal d'audit entier |
 | vos images `local/…` déclarées ou employées, et leur version précédente | les autres images : le registre les redonne |
 
@@ -254,7 +254,10 @@ est éteint. Après seulement :
   désigner une autre copie ; après, c'est la même jusqu'au bout.
 - **Les parts de l'ancien serveur restent les bonnes.** Détruisez celles de `ruche install`.
 - Un service arrêté avant la copie retrouve ses données et reste arrêté.
-- Une adresse d'écoute que ce serveur n'a pas n'est pas reprise ; la commande le dit.
+- Une adresse d'écoute que ce serveur n'a pas n'est pas reprise ; la commande le dit. Si c'est celle de
+  `--admin`, l'administration à distance reste fermée, jamais plus ouverte qu'avant.
+- Les clés déclarées dans `personne` reviennent, et l'identité du serveur aussi : votre poste le reconnaît.
+  Si son adresse a changé, [mettez votre cible à jour](guide-acces-distant.md#5-réglages-et-pannes).
 - Sans systemd, Ruche ne change pas vos options : la commande affiche celles de l'ancien, à donner à
   `ruche server`.
 - **Copie d'avant un `ruche sauvegarde cle --renouveler`** : si le dépôt neuf n'a pas encore de copie de

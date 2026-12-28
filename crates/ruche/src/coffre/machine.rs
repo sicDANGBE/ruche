@@ -65,6 +65,8 @@ pub struct Reglages {
     pub acme_racine: Option<String>,
     /// `--cgroup`
     pub cgroup: String,
+    /// `--admin`
+    pub admin: String,
 }
 
 /// Première ligne.

@@ -791,8 +791,8 @@ pub(crate) fn stored(ctx: &ApiContext, key: &ObjectKey) -> Option<Object> {
     ctx.state.read().get(key).map(|v| v.value.clone())
 }
 
-/// Tenu pour supprimer un namespace ou un disque, et pour écrire un objet : ils
-/// ne disparaissent pas sous un objet accepté juste avant.
+/// Tenu pour supprimer un namespace, un disque ou une `config`, et pour écrire un
+/// objet : ils ne disparaissent pas sous un objet accepté juste avant.
 static NAMESPACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Ce qui empêche de supprimer un namespace : tout ce qu'il contient, ses
@@ -1244,21 +1244,18 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
         return absent();
     };
     let _namespaces = match &object {
-        Object::Namespace(_) | Object::Disque(_) => Some(NAMESPACES.lock().await),
+        Object::Namespace(_) | Object::Disque(_) | Object::Config(_) => {
+            Some(NAMESPACES.lock().await)
+        }
         _ => None,
     };
     let used = match &object {
         Object::Namespace(n) => content(ctx, id, n),
         Object::Disque(d) => copied_to(ctx, &d.name),
+        Object::Config(c) => config_users(ctx, c),
         _ => None,
     };
     if let Some(refused) = used {
-        note(ctx, id, "delete", &target, Outcome::Refus).await;
-        return refused;
-    }
-    if let Object::Config(c) = &object
-        && let Some(refused) = config_users(ctx, c)
-    {
         note(ctx, id, "delete", &target, Outcome::Refus).await;
         return refused;
     }

@@ -299,6 +299,7 @@ async fn machine_comes_back_whole() {
         ("0.0.0.0:443", Some("PEM"))
     );
     assert_eq!(r.cgroup, "/sys/fs/cgroup/ruche");
+    assert_eq!(r.admin, "30005");
     assert_eq!(relue.entete.forme, Forme::Seule);
     assert_eq!(
         relue.etat().blob("proxy/acme/exemple.org"),

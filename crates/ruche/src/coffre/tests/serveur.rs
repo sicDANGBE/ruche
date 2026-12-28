@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use ruche_config::Object;
 use ruche_lien::{ClePublique, Identite};
 use ruche_state::{Forme, Registre, StateNode, VolumeKey};
 
@@ -197,6 +198,12 @@ async fn new_server_gets_everything_back() {
     Identite::ouvrir(e.env.dir.path()).unwrap();
     e.garni("site", "bonjour").await;
     e.garni("range", "vieux").await;
+    // Ce que l'administration à distance et les `config` mettent dans l'état.
+    let cle = ruche_core::CleAdmin::depuis([7; 32]);
+    e.poser(&format!("api = \"ruche/v1\"\nkind = \"personne\"\nname = \"marie\"\nnamespace = \"plateforme\"\nuid = 1000\ncles = [\"{cle}\"]\n")).await;
+    e.poser("api = \"ruche/v1\"\nkind = \"config\"\nname = \"pages\"\nnamespace = \"m\"\n[fichiers]\n\"a.conf\" = \"x = 1\"\n").await;
+    let zeros = "0".repeat(64);
+    e.poser(&format!("api = \"ruche/v1\"\nkind = \"service\"\nname = \"site\"\nnamespace = \"m\"\n[image]\nref = \"exemple.org/site@sha256:{zeros}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\nstart_period = \"1s\"\n[volumes.v]\npath = \"/v\"\n[configs]\npages = \"/etc/pages\"\n[sauvegarde]\nvers = [\"coffre\"]\n")).await;
     let arret = Command::stop(&"m".parse().unwrap(), &"range".parse().unwrap(), "marie");
     e.env.state.write(arret).await.unwrap();
     e.etat_copie().await;
@@ -211,6 +218,27 @@ async fn new_server_gets_everything_back() {
     );
     let m = neuf.demarrer().await;
     assert_eq!(m.arrete("site").as_deref(), Some(PAR));
+    let objet = |kind, ns: &str, nom: &str| {
+        let k = ObjectKey {
+            kind,
+            namespace: ns.parse().unwrap(),
+            name: nom.parse().unwrap(),
+        };
+        m.state.read().get(&k).map(|v| v.value.clone())
+    };
+    let Some(Object::Personne(p)) = objet(Kind::Personne, "plateforme", "marie") else {
+        panic!("marie absente");
+    };
+    assert_eq!(p.cles, [cle]);
+    let Some(Object::Service(s)) = objet(Kind::Service, "m", "site") else {
+        panic!("site absent");
+    };
+    let s = s.with_configs(|n| match objet(Kind::Config, "m", n.as_str()) {
+        Some(Object::Config(c)) => Some(c),
+        _ => None,
+    });
+    let fichiers = s.unwrap().config_files;
+    assert_eq!(fichiers["/etc/pages/a.conf"], "x = 1");
     // Verrouillé, rien ne revient.
     assert_eq!(m.suite(Value::Null).await.0["code"], "R1400");
     m.ring.unlock(&e.env.shares[1..]).unwrap();

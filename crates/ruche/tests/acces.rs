@@ -593,6 +593,8 @@ fn the_key_stays_closed_without_its_passphrase() {
         &["update"],
         &["doctor"],
         &["test", "disque"],
+        &["restaurer", "--machine"],
+        &["sauvegarde", "cle"],
         &["cle"],
     ] {
         refuse(&p.essai(c), "R1824");

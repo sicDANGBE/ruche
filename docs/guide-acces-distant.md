@@ -74,9 +74,10 @@ ruche --sur dsm01 apply -f site.toml
 | Pour | Il faut |
 |---|---|
 | lire | votre clé ; sa phrase de passe est demandée toutes les 8 heures |
-| modifier | en plus, un code du téléphone, valable 8 heures pour cette clé |
+| modifier, lancer une copie, restaurer un service | en plus, un code du téléphone, valable 8 heures pour cette clé |
 | personnes, droits, second facteur, machines, `rekey` | un code de moins de 5 minutes |
 | `unlock` | votre clé et 2 parts, sans code : verrouillé, Ruche ne peut pas le vérifier |
+| `ruche sauvegarde cle`, `ruche restaurer --machine` | être sur la machine : ils ouvrent ou remplacent tout, et sont refusés à distance |
 
 Tant que Ruche est verrouillé, seuls `status` et `unlock` répondent à distance :
 
@@ -145,6 +146,7 @@ Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ru
 | `R1821` ne répond pas | pas sur le même réseau, pare-feu de la machine, ou aucune clé déclarée |
 | `R1822` ce n'est pas la bonne machine | adresse reprise par une autre, ou Ruche réinstallé : comparez les empreintes |
 | `R1823` refuse cette clé | clé absente de `cles` ; `ruche cle` affiche la vôtre |
+| `R1804`, `R1824` ne se fait pas à distance | lancez la commande sur la machine même ; ou Ruche y est plus ancien que sur votre poste |
 | `R1800` code demandé | second facteur pas encore enregistré, ou commande sans terminal |
 | l'adresse de la machine a changé | `ruche cible add dsm01 <carte> --adresse <nouvelle> --remplacer` ; une adresse fixe dans la box l'évite |
 

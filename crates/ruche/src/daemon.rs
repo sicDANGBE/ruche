@@ -344,6 +344,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 acme_contact: o.edge.acme_contact.clone(),
                 acme_racine: None,
                 cgroup: o.cgroup.display().to_string(),
+                admin: o.admin.to_string(),
             },
             acme_racine: o.edge.acme_roots.clone(),
         },

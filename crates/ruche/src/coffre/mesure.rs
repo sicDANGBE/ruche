@@ -36,6 +36,7 @@ use super::generation::{self, Lue};
 use super::processus::disque_present;
 use super::{cle, service};
 use crate::keyring;
+use crate::sante::pris_a_plus_de;
 
 /// Le disque de Ruche, toujours listé.
 pub const INTERNE: &str = "interne";
@@ -892,7 +893,7 @@ impl Mesureur {
     fn alertes(&self, c: &Cible, m: &Mesure) -> Vec<String> {
         let mut alertes = Vec::new();
         if let (Some(libre), Some(occupe)) = (m.libre, m.occupe)
-            && u128::from(occupe) * 10 > (u128::from(occupe) + u128::from(libre)) * 9
+            && pris_a_plus_de(90, libre, occupe.saturating_add(libre))
         {
             alertes.push("plein à plus de 90 %".to_owned());
         }

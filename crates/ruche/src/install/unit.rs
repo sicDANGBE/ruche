@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use ruche_cli::InstallArgs;
+use ruche_cli::{EcouteAdmin, InstallArgs};
 
 use crate::coffre::machine::Reglages;
 
@@ -134,16 +134,27 @@ impl Settings {
     ) -> Result<Vec<String>, String> {
         let mut dits = vec![];
         for (option, voulue) in [("--https", &r.https), ("--http", &r.http)] {
-            let ici = voulue
-                .parse::<std::net::SocketAddr>()
-                .is_ok_and(|a| std::net::TcpListener::bind((a.ip(), 0)).is_ok());
-            match ici {
+            match voulue.parse().is_ok_and(d_ici) {
                 true => self.set(option, std::slice::from_ref(voulue))?,
                 false => dits.push(format!(
                     "l'ancien serveur écoutait sur `{option} {voulue}`, une adresse que celui-ci n'a pas : `ruche install {option} …` en donne une autre"
                 )),
             }
         }
+        // Jamais plus ouvert qu'avant : une adresse perdue ferme l'administration.
+        let admin = match r.admin.parse() {
+            Ok(EcouteAdmin::Fixe(a)) if !d_ici(a) => None,
+            Ok(a) => Some(a),
+            Err(_) => None,
+        };
+        if admin.is_none() {
+            dits.push(format!(
+                "l'administration à distance (`--admin {}`) est fermée : cette adresse n'est pas d'ici ; docs/guide-acces-distant.md dit comment la rouvrir",
+                r.admin
+            ));
+        }
+        let admin = admin.unwrap_or(EcouteAdmin::Non).to_string();
+        self.set("--admin", &[admin])?;
         let un = |v: &Option<String>| v.iter().cloned().collect::<Vec<_>>();
         self.set("--acme-contact", &un(&r.acme_contact))?;
         self.set("--acme-annuaire", std::slice::from_ref(&r.acme_annuaire))?;
@@ -171,6 +182,11 @@ ExecStart={BIN} server{args}
             args = args.collect::<String>(),
         )
     }
+}
+
+/// Vrai si cette machine a l'adresse.
+fn d_ici(a: std::net::SocketAddr) -> bool {
+    std::net::TcpListener::bind((a.ip(), 0)).is_ok()
 }
 
 /// Sans rien que systemd interpréterait (espaces, guillemets, `%`, `$`).
@@ -274,6 +290,7 @@ mod tests {
             acme_contact: None,
             acme_racine: Some("PEM".into()),
             cgroup: "/ailleurs".into(),
+            admin: "30005".into(),
         };
         let mut s = Settings::default();
         let dits = s.reprendre(&r, Some("/var/lib/ruche/acme-racine.pem".into()));
@@ -290,7 +307,30 @@ mod tests {
             Some("/var/lib/ruche/acme-racine.pem")
         );
         assert_eq!(s.get("--data"), Some("/var/lib/ruche"));
+        assert_eq!(s.get("--admin"), Some("30005"));
         assert!(!s.render().contains("ailleurs"));
+
+        // Fermé reste fermé. Une adresse d'ailleurs ferme, au lieu d'ouvrir partout.
+        let avec = |admin: &str| {
+            let r = Reglages {
+                http: "0.0.0.0:80".into(),
+                admin: admin.into(),
+                ..r.clone()
+            };
+            let mut s = Settings::default();
+            let dits = s.reprendre(&r, None).unwrap();
+            (s.get("--admin").map(ToOwned::to_owned), dits)
+        };
+        assert_eq!(avec("non"), (Some("non".into()), vec![]));
+        assert_eq!(
+            avec("127.0.0.1:30000"),
+            (Some("127.0.0.1:30000".into()), vec![])
+        );
+        for a in ["10.255.255.254:30000", "0.0.0.0:30000", "n'importe quoi"] {
+            let (s, dits) = avec(a);
+            assert_eq!(s.as_deref(), Some("non"), "{a}");
+            assert!(dits.len() == 1 && dits[0].contains("--admin"), "{dits:?}");
+        }
     }
 
     #[test]
