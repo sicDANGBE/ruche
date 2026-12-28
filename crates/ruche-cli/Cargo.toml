@@ -18,7 +18,7 @@ jiff.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 tokio = { workspace = true, features = ["signal", "process", "net", "time"] }
-nix = { workspace = true, features = ["term"] }
+nix = { workspace = true, features = ["term", "user"] }
 rustix = { workspace = true, features = ["termios", "process"] }
 ruche-debug.workspace = true
 serde_json.workspace = true

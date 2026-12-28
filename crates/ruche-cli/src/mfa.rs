@@ -129,7 +129,26 @@ pub(crate) async fn call(
     }
 }
 
+/// Refuse, avant de le demander, un code pour une machine jointe à travers une
+/// autre : piratée, elle pourrait le rejouer.
+pub(crate) fn pas_a_travers(api: &ApiClient) -> Result<(), ExitCode> {
+    let Some(par) = api.relais() else {
+        return Ok(());
+    };
+    let e =
+        "cette machine ne reçoit aucun code du téléphone : c'est celle du milieu qui le vérifie";
+    let aide = format!("`ruche --sur {par} mfa code`, puis relancez vos commandes ici");
+    Err(refused(
+        &json!({ "code": "R1804", "erreur": e, "aide": aide }),
+    ))
+}
+
 pub(crate) async fn run(api: &ApiClient, action: &MfaAction) -> ExitCode {
+    if matches!(action, MfaAction::Enroler | MfaAction::Code)
+        && let Err(code) = pas_a_travers(api)
+    {
+        return code;
+    }
     let r = match action {
         MfaAction::Inviter { personne } => {
             let path = format!("/v1/mfa/{personne}/invitation");
@@ -163,6 +182,10 @@ pub(crate) async fn run(api: &ApiClient, action: &MfaAction) -> ExitCode {
 
 async fn enrol(api: &ApiClient) -> Result<(), (Value, ExitCode)> {
     let invitation = read_hidden("Code d'invitation : ").await;
+    inscrire(api, &invitation).await
+}
+
+pub(crate) async fn inscrire(api: &ApiClient, invitation: &str) -> Result<(), (Value, ExitCode)> {
     let body = json!({ "invitation": invitation });
     let v = call(api, "POST", "/v1/mfa/enrolement", body).await?;
     println!("Ajoutez ce compte à votre application d'authentification :");

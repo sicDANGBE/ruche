@@ -412,20 +412,21 @@ impl ruche_api::Operator for OperateurEssai {
 
 /// L'entrée et les certificats, vers des services lancés à la main.
 pub fn entree_seule(
-    o: &crate::edge::EdgeOptions,
+    o: &ServerOptions,
     amonts: &str,
     state: &Arc<StateNode>,
     keyring: &Arc<Keyring>,
     cluster: &Cluster,
+    noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
     local: &Arc<Local>,
-    reserve: Arc<ruche_reprise::Reserve>,
 ) -> Result<impl Future<Output = ()> + Send + use<>, String> {
     let edge = Arc::new(Edge::start(
-        o,
+        &o.edge,
         state.clone(),
         keyring.clone(),
         cluster,
-        reserve,
+        noeuds,
+        o.reserve.clone(),
     )?);
     let _ = passages_essai(&cluster.faible());
     let ici: BTreeMap<String, Vec<String>> = self::amonts(amonts)
@@ -458,6 +459,14 @@ pub fn entree_seule(
     })
 }
 
+/// Par où l'administration à distance arrive.
+pub struct Administration {
+    /// Port réservé, ouvert dans le pare-feu.
+    pub port: watch::Receiver<Option<u16>>,
+    /// Entrée par le 443, de l'extérieur, avec celle des autres machines.
+    pub noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
+}
+
 /// Démarre les sous-systèmes du nœud.
 pub async fn start(
     o: &ServerOptions,
@@ -466,9 +475,9 @@ pub async fn start(
     keyring: Arc<Keyring>,
     images: NodeImages,
     cluster: &Cluster,
-    port_admin: watch::Receiver<Option<u16>>,
+    admin: Administration,
 ) -> Result<Node, String> {
-    let ports = [cluster.port(), port_admin];
+    let ports = [cluster.port(), admin.port];
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
         o.cgroup.clone(),
@@ -511,6 +520,7 @@ pub async fn start(
         state.clone(),
         keyring_for_edge,
         cluster,
+        admin.noeuds,
         o.reserve.clone(),
     )?;
     let entree = edge.entree();

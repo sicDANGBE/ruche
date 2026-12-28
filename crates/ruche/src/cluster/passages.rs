@@ -185,7 +185,7 @@ impl Cluster {
     }
 
     /// Sert une connexion demandée par un service de la machine `de`.
-    pub(super) async fn passage_ici(&self, de: &Machine, corps: &[u8], mut flux: Flux) {
+    pub(super) async fn service_ici(&self, de: &Machine, corps: &[u8], mut flux: Flux) {
         let Ok(d) = serde_json::from_slice::<Demande>(corps) else {
             return;
         };

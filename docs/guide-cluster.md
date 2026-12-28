@@ -32,6 +32,9 @@ ionos$ sudo ruche join ruche1.9sX…Qk
 dsm01$ sudo ruche node add ionos ruche1.bT4…zA --temoin
 ```
 
+Sur une machine où Ruche n'est pas encore installé, `ruche install --rejoindre ruche1.9sX…Qk` fait
+les deux d'un coup.
+
 De même pour pc, sans `--temoin`. Le lien se fait ensuite seul, en une minute au plus :
 
 ```console

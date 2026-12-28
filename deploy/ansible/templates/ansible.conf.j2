@@ -2,7 +2,8 @@
 [Unit]
 RequiresMountsFor=/var/lib/ruche
 # Pas de démarrage en boucle avant `ruche init`.
-ConditionPathExists=/var/lib/ruche/master.check
+ConditionPathExists=|/var/lib/ruche/master.check
+ConditionPathExists=|/var/lib/ruche/premier-admin
 
 [Service]
 ExecStart=

@@ -5,6 +5,7 @@ pub mod carte;
 mod etats;
 mod exploiter;
 mod pairs;
+mod passage;
 mod passages;
 mod rattacher;
 mod remise;
@@ -21,7 +22,7 @@ use std::time::{Duration, SystemTime};
 use futures::future::BoxFuture;
 use ruche_api::{
     Arrivee, Bilan, CaaVu, CarteVue, EtatRecu, Exclusion, Exposition, Inscriptions, Journal,
-    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Sealer, Trail, Verifie,
+    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Sealer, Trail, Tuyau, Verifie,
 };
 use ruche_audit::{AuditEntry, AuditError, Outcome};
 use ruche_config::{Kind, Object, ServiceSpec};
@@ -39,6 +40,7 @@ use tokio::time::Instant;
 use crate::keyring::Keyring;
 use carte::{cartes, devinees};
 use pairs::{ParLien, RAFT};
+pub use passage::Guichet;
 use veille::{Delais, Geste, Regard};
 use versions::{Offre, Prise, Verdict, juger, separees};
 
@@ -65,6 +67,8 @@ const RELANCE: u8 = 9;
 const JOURNAL: u8 = 10;
 /// Flux : journal d'audit de l'autre machine, précédé de sa taille.
 const AUDIT: u8 = 11;
+/// Flux : connexion d'administration, portée jusqu'ici par l'autre machine.
+const ADMIN: u8 = 12;
 /// Appel : une machine apporte ses services au cluster.
 const RATTACHER: u8 = 15;
 /// Flux : un service en appelle un autre, sur une autre machine.
@@ -241,6 +245,8 @@ pub struct Cluster {
     demandes: Mutex<BTreeMap<u64, remise::Credit>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
+    /// Qui sert les passages d'administration menés ici.
+    guichet: Mutex<Option<Weak<dyn Guichet>>>,
     /// Moment du démarrage, en nanosecondes : le distingue des précédents.
     demarrage: u64,
     moi: Weak<Cluster>,
@@ -273,7 +279,7 @@ fn abimee(quoi: &str) -> NoeudError {
 }
 
 /// Nom de cette machine dans le cluster, tiré de son nom d'hôte.
-fn mon_nom(hote: &str) -> Option<Name> {
+pub fn mon_nom(hote: &str) -> Option<Name> {
     let court = hote.split('.').next()?.to_ascii_lowercase();
     let sain: String = court
         .chars()
@@ -331,6 +337,7 @@ impl Cluster {
             refusee: Mutex::default(),
             demandes: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
+            guichet: Mutex::default(),
             demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
                 .map_or(0, |d| d.as_nanos() as u64),
             moi: moi.clone(),
@@ -1520,6 +1527,7 @@ impl Cluster {
                     souci: soucis.get(&n.id).cloned(),
                     ici,
                     empreinte: n.cle.empreinte(),
+                    carte: passage::carte(n),
                     presente: ici || p.is_some_and(|p| p.reliee),
                     vue_il_y_a: p.and_then(|p| p.vu).map(|v| v.elapsed().as_secs()),
                     aller_retour_ms: p
@@ -2235,7 +2243,8 @@ impl Cluster {
 }
 
 /// Sans conteneurs, donc sans entrée : ouvre le 443 et le port réservé aux
-/// seules machines, dès qu'il y a un cluster.
+/// seules machines, dès qu'il y a un cluster, et le 443 à qui administre de
+/// l'extérieur.
 pub async fn ecouter_seul(
     ecoute: SocketAddr,
     mut noeuds: watch::Receiver<Option<EntreeNoeuds>>,
@@ -2409,9 +2418,11 @@ impl Service for Portier {
             } else if let Some((&JOURNAL, demande)) = ouverture.split_first() {
                 c.journal_ici(&de, demande, flux).await;
             } else if let Some((&PASSAGE, demande)) = ouverture.split_first() {
-                c.passage_ici(&de, demande, flux).await;
+                c.service_ici(&de, demande, flux).await;
             } else if ouverture == [AUDIT] {
                 c.audit_ici(&de, flux).await;
+            } else if ouverture == [ADMIN] {
+                c.passage_ici(&de, flux).await;
             }
         })
     }
@@ -2491,6 +2502,21 @@ impl Noeuds for Cluster {
     }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(self.sauver())
+    }
+    fn passage<'a>(
+        &'a self,
+        machine: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn Tuyau>, NoeudError>> {
+        Box::pin(self.passage_vers(machine))
+    }
+    fn signer(&self, message: &[u8]) -> Result<(String, Vec<u8>), NoeudError> {
+        self.signer(message)
+    }
+    fn signe(&self, par: &str, message: &[u8], signature: &[u8]) -> bool {
+        self.signe(par, message, signature)
+    }
+    fn nom(&self) -> Option<String> {
+        self.nom()
     }
     fn etats(&self) -> BoxFuture<'_, BTreeMap<String, EtatRecu>> {
         Box::pin(self.etats_connus())
