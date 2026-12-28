@@ -1928,6 +1928,18 @@ impl Cluster {
         })
     }
 
+    /// Le lien suit l'état avec un instant de retard : une machine qui vient de
+    /// devenir témoin, ou d'être retirée, ne commande plus rien d'ici là.
+    fn selon_etat(&self, mut de: Machine) -> Machine {
+        if de.role == Role::Confiance {
+            let ecrit = Registre::lire(&self.state.read());
+            if dechue(ecrit.as_ref(), self.registre.lire().as_ref(), de.id) {
+                de.role = Role::Temoin;
+            }
+        }
+        de
+    }
+
     fn reliees(&self) -> BTreeSet<u64> {
         let Some(m) = verrou(&self.marche).clone() else {
             return BTreeSet::new();
@@ -2317,6 +2329,16 @@ async fn diffuser(
 /// Génération et révision d'un registre.
 type Edition = (u64, u64);
 
+/// Vrai si le registre de l'état, plus récent que celui que suit le lien, ne
+/// fait plus confiance à cette machine.
+fn dechue(ecrit: Option<&Registre>, suivi: Option<&Registre>, id: u64) -> bool {
+    let edition = |r: &Registre| (r.generation, r.revision);
+    ecrit.is_some_and(|e| {
+        suivi.is_none_or(|s| edition(s) < edition(e))
+            && e.numero(id).is_none_or(|m| m.role != Role::Confiance)
+    })
+}
+
 /// Ce que cette machine répond aux autres.
 #[derive(Debug)]
 struct Portier(Weak<Cluster>);
@@ -2330,6 +2352,10 @@ impl Service for Portier {
     ) -> Attente<'_, Result<Vec<u8>, String>> {
         Box::pin(async move {
             let c = self.0.upgrade().ok_or("arrêt en cours")?;
+            if genre == RAFT {
+                return c.state.recevoir(&de, &corps).await;
+            }
+            let de = c.selon_etat(de);
             match genre {
                 REGISTRE => c.recevoir_registre(&de, &corps).await,
                 DEPART => c.depart(&de).await,
@@ -2337,7 +2363,6 @@ impl Service for Portier {
                 ETATS => c.dire_etat(&de),
                 REMISE => c.remettre(&de, &corps).await,
                 DEPOT => c.ranger(&de, &corps).await,
-                RAFT => c.state.recevoir(&de, &corps).await,
                 RELANCE => c.relancer_ici(&de, &corps).await,
                 RATTACHER => c.rattacher(&de, corps).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
@@ -2351,7 +2376,10 @@ impl Service for Portier {
             if ouverture == [RAFT] {
                 let repondre = async |corps: Vec<u8>| c.state.recevoir(&de, &corps).await;
                 pairs::servir(&de, flux, repondre).await;
-            } else if let Some((&VISITE, tete)) = ouverture.split_first() {
+                return;
+            }
+            let de = c.selon_etat(de);
+            if let Some((&VISITE, tete)) = ouverture.split_first() {
                 c.visiteur(&de, tete, flux).await;
             } else if let Some((&JOURNAL, demande)) = ouverture.split_first() {
                 c.journal_ici(&de, demande, flux).await;
@@ -2448,6 +2476,27 @@ impl Noeuds for Cluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_state_takes_trust_away_at_once() {
+        let k = |b| ClePublique::depuis([b; 32]);
+        let mut suivi = Registre::nouveau("dsm01".parse().unwrap(), k(1), vec![]);
+        let pc = suivi.ajouter("pc".parse().unwrap(), k(2), Role::Confiance, vec![]);
+        let mut temoin = suivi.clone();
+        temoin
+            .machines
+            .iter_mut()
+            .find(|m| m.id == pc)
+            .unwrap()
+            .role = Role::Temoin;
+        temoin.revision += 1;
+        assert!(dechue(Some(&temoin), Some(&suivi), pc));
+        assert!(!dechue(Some(&temoin), Some(&suivi), suivi.fondateur));
+        assert!(dechue(Some(&temoin), Some(&suivi), 99), "retirée");
+        // Un état en retard ne reprend rien, et rien ne rend la confiance ici.
+        assert!(!dechue(Some(&suivi), Some(&temoin), pc));
+        assert!(!dechue(None, Some(&suivi), pc));
+    }
 
     #[test]
     fn machine_name_comes_from_the_host() {
