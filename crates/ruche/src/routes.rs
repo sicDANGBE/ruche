@@ -123,7 +123,7 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
         }
         Object::Service(s) => return debug_secrets(store, s),
         Object::Secret(s) => return used_secret(store, s),
-        Object::Personne(p) => return same_uid(store, p),
+        Object::Personne(p) => return same_person(store, p),
         Object::Droit(d) => return unknown_person(store, d),
         _ => Ok(()),
     };
@@ -164,27 +164,33 @@ fn people(store: &Store) -> Vec<PersonneSpec> {
         .collect()
 }
 
-/// Un uid désigne une seule personne sur chaque machine : l'audit doit dire
-/// qui.
-fn same_uid(store: &Store, p: &PersonneSpec) -> Vec<Diagnostic> {
+/// Un uid, sur sa machine, et une clé désignent une seule personne : l'audit
+/// doit dire qui.
+fn same_person(store: &Store, p: &PersonneSpec) -> Vec<Diagnostic> {
     let r = Registre::lire(store);
     let place = match ruche_api::machine(r.as_ref(), p.node.as_ref()) {
         Ok(place) => place,
         Err(d) => return vec![*d],
     };
     let la = |o: &PersonneSpec| r.as_ref().and_then(|r| r.place(o.node.as_ref())) == place;
-    people(store)
-        .into_iter()
-        .filter(|o| o.uid == p.uid && o.name != p.name && la(o))
-        .map(|o| {
+    let mut out = Vec::new();
+    for o in people(store).into_iter().filter(|o| o.name != p.name) {
+        if let Some(uid) = p.uid.filter(|_| o.uid == p.uid && la(&o)) {
             let mut d = Diagnostic::error(
                 "R1101",
-                format!("l'uid {} est déjà celui de `{}`", p.uid, o.name),
+                format!("l'uid {uid} est déjà celui de `{}`", o.name),
             );
             d.help = Some("un compte Unix par personne ; `id -u <compte>` donne son uid".into());
-            d
-        })
-        .collect()
+            out.push(d);
+        }
+        if let Some(c) = p.cles.iter().find(|c| o.cles.contains(c)) {
+            let m = format!("la clé {} est déjà celle de `{}`", c.empreinte(), o.name);
+            let mut d = Diagnostic::error("R1101", m);
+            d.help = Some("chacun crée la sienne, sur son PC : `ruche cle creer`".into());
+            out.push(d);
+        }
+    }
+    out
 }
 
 fn unknown_person(store: &Store, d: &DroitSpec) -> Vec<Diagnostic> {

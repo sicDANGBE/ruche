@@ -1,13 +1,24 @@
 //! Qui appelle l'API : uid Unix, personne déclarée, droits accordés.
 
+use std::net::IpAddr;
 use std::time::SystemTime;
 
-use ruche_authz::{Grant, Identity, Right, Role, RoleBinding};
-use ruche_config::{Kind, Object, RightName};
-use ruche_core::NamespacePath;
+use ruche_authz::{Distance, Grant, Identity, Right, Role, RoleBinding};
+use ruche_config::{Kind, Object, PersonneSpec, RightName};
+use ruche_core::{CleAdmin, Name};
 use ruche_state::{Placement, Store};
 
 use crate::keyring::PLATFORM;
+
+fn person(store: &Store, matches: impl Fn(&PersonneSpec) -> bool) -> Option<Name> {
+    store
+        .list(Kind::Personne, None)
+        .into_iter()
+        .find_map(|v| match &v.value {
+            Object::Personne(p) if matches(p) => Some(p.name.clone()),
+            _ => None,
+        })
+}
 
 /// Identité d'un appelant de la socket locale, lue dans l'état à chaque
 /// requête. Sont toujours administrateurs de la plateforme root et l'uid qui
@@ -17,31 +28,48 @@ use crate::keyring::PLATFORM;
 /// Une fiche parle d'un compte d'une seule machine : ailleurs dans le cluster,
 /// le même uid est quelqu'un d'autre.
 pub fn identity(store: &Store, uid: u32, own_uid: u32, place: &Placement) -> Identity {
-    let platform: NamespacePath = PLATFORM.parse().expect("nom valide");
-    let person = store
-        .list(Kind::Personne, None)
-        .into_iter()
-        .find_map(|v| match &v.value {
-            Object::Personne(p) if p.uid == uid && place.ici(p.node.as_ref()) => {
-                Some(p.name.clone())
-            }
-            _ => None,
-        });
+    let person = person(store, |p| p.uid == Some(uid) && place.ici(p.node.as_ref()));
     let mut id = Identity {
         name: person
             .as_ref()
             .map_or_else(|| format!("uid:{uid}"), ToString::to_string),
-        person: person.clone(),
+        person,
         uid: Some(uid),
         ..Identity::default()
     };
     if uid == 0 || uid == own_uid {
         id.roles.push(RoleBinding {
             role: Role::PlatformAdmin,
-            scope: platform,
+            scope: PLATFORM.parse().expect("nom valide"),
         });
     }
-    let Some(person) = person else { return id };
+    with_rights(store, id)
+}
+
+/// Identité d'un appelant à distance, lue dans l'état à chaque requête : la
+/// `personne` qui a déclaré cette clé, avec ses droits et rien de plus. Clé
+/// retirée : plus aucun droit.
+pub fn remote_identity(store: &Store, cle: &CleAdmin, adresse: IpAddr) -> Identity {
+    let person = person(store, |p| p.cles.contains(cle));
+    let id = Identity {
+        name: person
+            .as_ref()
+            .map_or_else(|| format!("clé:{}", cle.empreinte()), ToString::to_string),
+        person,
+        distance: Some(Distance {
+            cle: cle.empreinte(),
+            adresse,
+        }),
+        ..Identity::default()
+    };
+    with_rights(store, id)
+}
+
+/// Ajoute les droits accordés à la personne.
+fn with_rights(store: &Store, mut id: Identity) -> Identity {
+    let Some(person) = id.person.clone() else {
+        return id;
+    };
     for v in store.list(Kind::Droit, None) {
         let Object::Droit(d) = &v.value else { continue };
         if d.person != person {
@@ -185,5 +213,27 @@ mod tests {
         }));
         let id = identity(&s, 1001, 0, &Placement::Seule);
         assert!(id.grants.is_empty() && id.person.is_none());
+    }
+
+    #[test]
+    fn a_key_gives_its_owners_rights_and_never_root() {
+        let mut s = Store::new(Bus::new(4));
+        let (cle, autre) = (CleAdmin::depuis([1; 32]), CleAdmin::depuis([2; 32]));
+        let ip: IpAddr = "192.168.1.9".parse().unwrap();
+        put(&mut s, &format!("{ALICE}cles = [\"{cle}\"]\n"));
+        put(&mut s, &droit("a", "\"debug\""));
+        let id = remote_identity(&s, &cle, ip);
+        assert_eq!(
+            (id.name.as_str(), id.uid, id.grants.len()),
+            ("alice", None, 1)
+        );
+        assert!(id.roles.is_empty());
+        assert_eq!(id.distance.unwrap().cle, cle.empreinte());
+        // Clé inconnue : aucun droit, et aucun compte par défaut.
+        let id = remote_identity(&s, &autre, ip);
+        assert!(id.person.is_none() && id.roles.is_empty() && id.grants.is_empty());
+        // Clé retirée : à la demande suivante.
+        put(&mut s, ALICE);
+        assert!(remote_identity(&s, &cle, ip).person.is_none());
     }
 }

@@ -34,6 +34,7 @@ pub fn service_toml(ns: &str, name: &str) -> String {
 
 pub struct FakeSealer {
     pub locked: bool,
+    pub temoin: bool,
 }
 
 impl Sealer for FakeSealer {
@@ -48,6 +49,9 @@ impl Sealer for FakeSealer {
     }
     fn is_locked(&self) -> bool {
         self.locked
+    }
+    fn temoin(&self) -> bool {
+        self.temoin
     }
     fn seal_label(
         &self,
@@ -150,6 +154,8 @@ impl Images for FakeImages {
 }
 
 pub struct Env {
+    /// Vrai : les prochains contextes sont ceux d'un témoin.
+    pub temoin: std::sync::atomic::AtomicBool,
     pub dir: tempfile::TempDir,
     pub socket: PathBuf,
     pub audit: PathBuf,
@@ -161,6 +167,7 @@ pub struct Env {
     pub sessions: Arc<Sessions>,
     pub operator: Arc<FakeOperator>,
     pub images: Arc<FakeImages>,
+    pub acces: Arc<ruche_api::Acces>,
 }
 
 /// Instances en marche, choisies par le test, sessions demandées et signaux envoyés.
@@ -408,12 +415,38 @@ impl Env {
         socket
     }
 
+    /// Sert l'API comme à une personne qui se connecte à distance.
+    pub fn listen_remote(&self, name: &str, id: Identity, locked: bool) -> ApiClient {
+        let socket = self.dir.path().join(format!("{name}.sock"));
+        let ctx = self.context(admin(), locked);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let id = Identity {
+            distance: Some(ruche_authz::Distance {
+                cle: name.into(),
+                adresse: "192.168.1.9".parse().unwrap(),
+            }),
+            ..id
+        };
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let id = id.clone();
+                let who = Arc::new(move || id.clone());
+                tokio::spawn(ruche_api::serve_remote(ctx.clone(), s, who));
+            }
+        });
+        ApiClient::new(&socket)
+    }
+
     pub fn context(&self, identity: Identity, locked: bool) -> ApiContext {
-        let sealer = Arc::new(FakeSealer { locked });
+        let sealer = Arc::new(FakeSealer {
+            locked,
+            temoin: self.temoin.load(SeqCst),
+        });
         let clock = self.clock.clone();
         let clock: ruche_api::Clock = Arc::new(move || clock.load(SeqCst));
         ApiContext {
             mfa: Mfa::with_clock(self.state.clone(), sealer.clone(), clock.clone()),
+            acces: self.acces.clone(),
             keys: TraceKeys::with_clock(self.state.clone(), sealer.clone(), clock),
             debugger: self.debugger.clone(),
             operator: self.operator.clone(),
@@ -463,14 +496,20 @@ pub async fn start_with(
             .await
             .unwrap(),
     );
+    let clock = Arc::new(AtomicU64::new(NOW));
     let mut env = Env {
+        temoin: false.into(),
+        acces: {
+            let c = clock.clone();
+            ruche_api::Acces::with_clock(Arc::new(move || c.load(SeqCst)))
+        },
         dir,
         socket: PathBuf::new(),
         audit,
         local,
         state,
         trail,
-        clock: Arc::new(AtomicU64::new(NOW)),
+        clock,
         debugger: Arc::default(),
         sessions: Arc::default(),
         operator: Arc::default(),

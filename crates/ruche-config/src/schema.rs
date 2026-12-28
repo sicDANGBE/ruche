@@ -875,7 +875,7 @@ pub(crate) const PERSONNE: &[Field] = &[
     field(
         "uid",
         Type::Int,
-        Required,
+        Depends("obligatoire sans `cles`"),
         "1001",
         "numéro du compte Linux (`id -u alice`), unique sur sa machine, différent de 0",
     ),
@@ -885,6 +885,13 @@ pub(crate) const PERSONNE: &[Field] = &[
         Optional,
         "\"pc\"",
         "machine du cluster où est ce compte. Sans lui : celle qui a créé le cluster.",
+    ),
+    field(
+        "cles",
+        Type::TextList,
+        Depends("obligatoire sans `uid`"),
+        "[\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]",
+        "clés publiques données par `ruche cle` sur ses postes, 8 au plus, pour administrer à distance ; une clé n'appartient qu'à une personne",
     ),
 ];
 
@@ -1058,11 +1065,11 @@ limite_par_ip = 100
     },
     Resource {
         kind: Kind::Personne,
-        summary: "un compte de la machine, reconnu par Ruche",
+        summary: "un compte de la machine, ou quelqu'un qui administre à distance avec sa clé",
         place: "`plateforme` seulement",
         kube: &["User"],
         notes: &[
-            "Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes).",
+            "Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes), [Administrer sans SSH](guide-acces-distant.md).",
         ],
         example: r#"api = "ruche/v1"
 kind = "personne"

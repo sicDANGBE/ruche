@@ -1,13 +1,18 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::Request;
+use hyper::http::response::Parts;
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, Lines,
+};
 use tokio::net::UnixStream;
 
-/// Erreur de connexion à l'API locale.
+/// Erreur d'échange avec l'API.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     /// Socket injoignable.
@@ -23,6 +28,9 @@ pub enum ClientError {
     /// Erreur HTTP.
     #[error("échange avec Ruche interrompu : {0}")]
     Http(#[from] hyper::Error),
+    /// Machine distante injoignable, ou qui n'est pas la bonne.
+    #[error("{0}")]
+    Distant(String),
     /// Requête mal formée.
     #[error("requête invalide : {0}")]
     Request(#[from] hyper::http::Error),
@@ -34,34 +42,110 @@ pub type SessionStream = TokioIo<hyper::upgrade::Upgraded>;
 /// Lignes JSON reçues au fil de l'eau.
 pub type EventLines = Lines<BufReader<DuplexStream>>;
 
-/// Client de l'API locale.
+/// Connexion vers une machine distante, déjà chiffrée et authentifiée.
+pub trait Tuyau: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Tuyau for T {}
+
+/// Machine administrée à distance.
+pub trait Distant: Send + Sync + std::fmt::Debug {
+    /// Ouvre une connexion.
+    fn joindre(&self) -> BoxFuture<'_, Result<Box<dyn Tuyau>, ClientError>>;
+    /// Demande un code du téléphone à la personne, après avoir montré
+    /// pourquoi le précédent est refusé ; `None` si elle renonce.
+    fn code(&self, refus: Option<&str>) -> BoxFuture<'_, Option<String>>;
+}
+
+#[derive(Debug, Clone)]
+enum Vers {
+    Ici(PathBuf),
+    Distant(Arc<dyn Distant>),
+}
+
+/// Client de l'API, sur cette machine ou à distance.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
-    socket: PathBuf,
+    vers: Vers,
 }
+
+type Reponse = hyper::Response<BoxBody<Bytes, hyper::Error>>;
 
 impl ApiClient {
     /// Client pour le socket `socket`.
     pub fn new(socket: &Path) -> Self {
         ApiClient {
-            socket: socket.to_owned(),
+            vers: Vers::Ici(socket.to_owned()),
         }
     }
 
+    /// Client pour une machine distante.
+    pub fn distant(d: Arc<dyn Distant>) -> Self {
+        ApiClient {
+            vers: Vers::Distant(d),
+        }
+    }
+
+    async fn ouvrir(&self) -> Result<Box<dyn Tuyau>, ClientError> {
+        match &self.vers {
+            Vers::Ici(path) => match UnixStream::connect(path).await {
+                Ok(s) => Ok(Box::new(s)),
+                Err(source) => Err(ClientError::Connect {
+                    path: path.clone(),
+                    source,
+                }),
+            },
+            Vers::Distant(d) => d.joindre().await,
+        }
+    }
+
+    /// Envoie une demande. À distance, donne d'abord un code du téléphone si
+    /// la machine en réclame un, puis la renvoie.
     async fn send(
         &self,
         method: &str,
         path: &str,
         body: Option<Vec<u8>>,
         headers: &[(&str, &str)],
-    ) -> Result<hyper::Response<hyper::body::Incoming>, ClientError> {
-        let stream =
-            UnixStream::connect(&self.socket)
-                .await
-                .map_err(|source| ClientError::Connect {
-                    path: self.socket.clone(),
-                    source,
-                })?;
+    ) -> Result<Reponse, ClientError> {
+        let r = self.une_fois(method, path, body.clone(), headers).await?;
+        let Vers::Distant(d) = &self.vers else {
+            return Ok(r);
+        };
+        if r.status() != hyper::StatusCode::UNAUTHORIZED {
+            return Ok(r);
+        }
+        let (parts, demande) = lire(r).await?;
+        let mut refus = None;
+        loop {
+            let Some(code) = d.code(refus.as_deref()).await else {
+                return Ok(rendre(parts, demande));
+            };
+            let (parts, b) = self.donner(&code).await?;
+            if parts.status.is_success() {
+                return self.une_fois(method, path, body, headers).await;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+            // Un code faux se retape ; tout le reste arrête.
+            if v["code"] != "R1113" {
+                return Ok(rendre(parts, b));
+            }
+            refus = Some(v["erreur"].as_str().unwrap_or("code refusé").to_owned());
+        }
+    }
+
+    async fn donner(&self, code: &str) -> Result<(Parts, Bytes), ClientError> {
+        let body = serde_json::json!({ "code": code }).to_string();
+        let r = self.une_fois("POST", "/v1/acces", Some(body.into_bytes()), &[]);
+        lire(r.await?).await
+    }
+
+    async fn une_fois(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        headers: &[(&str, &str)],
+    ) -> Result<Reponse, ClientError> {
+        let stream = self.ouvrir().await?;
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(conn.with_upgrades());
@@ -76,7 +160,8 @@ impl ApiClient {
             Some(b) => Full::new(Bytes::from(b)).boxed(),
             None => Empty::new().boxed(),
         };
-        Ok(sender.send_request(req.body(body)?).await?)
+        let r = sender.send_request(req.body(body)?).await?;
+        Ok(r.map(BodyExt::boxed))
     }
 
     /// Requête complète : renvoie le code HTTP et le corps.
@@ -136,7 +221,17 @@ impl ApiClient {
     }
 }
 
-fn event_lines(resp: hyper::Response<hyper::body::Incoming>) -> EventLines {
+async fn lire(r: Reponse) -> Result<(Parts, Bytes), ClientError> {
+    let (parts, body) = r.into_parts();
+    Ok((parts, body.collect().await?.to_bytes()))
+}
+
+fn rendre(parts: Parts, body: Bytes) -> Reponse {
+    let body = Full::new(body).map_err(|e| match e {}).boxed();
+    hyper::Response::from_parts(parts, body)
+}
+
+fn event_lines(resp: Reponse) -> EventLines {
     let (reader, mut writer) = tokio::io::duplex(64 * 1024);
     let mut body = resp.into_body();
     tokio::spawn(async move {
