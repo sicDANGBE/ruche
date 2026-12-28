@@ -286,6 +286,7 @@ Entrée pour ouvrir un service, Échap pour revenir.")]
   sudo ruche doctor                      tout examiner
   sudo ruche doctor disque               un seul thème
   sudo ruche doctor --detail             avec chaque contrôle réussi
+  sudo ruche doctor --cluster            avec les autres machines reliées
   sudo ruche doctor --rapport sante.txt  à joindre à une demande d'aide")]
     Doctor(DoctorArgs),
     /// Essaie le disque pour de vrai, au lieu de seulement l'examiner.
@@ -644,8 +645,12 @@ pub enum TestAction {
     /// certificat. Une dizaine de secondes, sans toucher à vos services.
     #[command(after_help = "Exemples :
   sudo ruche test reseau
+  sudo ruche test reseau --cluster         vos sites, essayés aussi depuis les autres machines
   sudo ruche test reseau --json | jq .constats")]
     Reseau {
+        /// Demande aux autres machines du cluster de joindre vos sites, comme un visiteur.
+        #[arg(long)]
+        cluster: bool,
         /// Sortie JSON.
         #[arg(long)]
         json: bool,
@@ -660,6 +665,9 @@ pub struct DoctorArgs {
         "disque", "demon", "systeme", "reseau", "services", "certificats", "machines",
     ])]
     pub theme: Option<String>,
+    /// Examine aussi les autres machines du cluster.
+    #[arg(long)]
+    pub cluster: bool,
     /// Montre aussi chaque contrôle réussi.
     #[arg(long)]
     pub detail: bool,

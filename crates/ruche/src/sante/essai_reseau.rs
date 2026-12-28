@@ -12,14 +12,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ruche_api::SiteAttendu;
 use ruche_net::{NetError, ProjectNet, link};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Digest;
 
 use super::Theme::Reseau as Theme;
 use super::demon::Reponses;
+use super::distant::Ailleurs;
 use super::machine::Machine;
 use super::reseau::{PLAGE, repris};
 use super::{Bilan, Constat, nombre};
@@ -225,6 +229,105 @@ fn ensemble<'a, T: Sync, R: Send>(l: &'a [T], f: impl Fn(&'a T) -> R + Sync) -> 
     })
 }
 
+/// Un site, vu d'une autre machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Vue {
+    /// La réponse attendue.
+    Bon,
+    /// Un autre certificat, ou un autre programme.
+    Autre,
+    Muet,
+    SansAdresse,
+}
+
+fn empreinte(certificat: &[u8]) -> String {
+    let d = sha2::Sha256::digest(certificat);
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Joint les sites d'une autre machine. Le certificat attendu vient d'elle :
+/// celle-ci n'a pas à le connaître.
+fn ailleurs(l: &[SiteAttendu], r: &dyn Reseau) -> BTreeMap<String, Vue> {
+    let vues = ensemble(l, |s| {
+        let vus = ensemble(&r.adresses(&s.hote), |a| r.voir(Some(*a), &s.hote));
+        let une = |v: &Vu| match (v, &s.empreinte) {
+            (Vu::HorsPortee, _) => None,
+            (Vu::Muet, _) => Some(Vue::Muet),
+            (Vu::Certificat(c), Some(e)) if empreinte(c) == *e => Some(Vue::Bon),
+            (Vu::Ouvert, None) => Some(Vue::Bon),
+            _ => Some(Vue::Autre),
+        };
+        let mut vus: Vec<Vue> = vus.iter().filter_map(une).collect();
+        // La moins bonne : un visiteur peut tomber sur n'importe quelle adresse.
+        vus.sort_by_key(|v| matches!(v, Vue::Bon));
+        (
+            s.hote.clone(),
+            vus.first().copied().unwrap_or(Vue::SansAdresse),
+        )
+    });
+    vues.into_iter().collect()
+}
+
+/// Les sites, comme les voit un visiteur depuis cette machine.
+pub fn voir_ailleurs(l: &[SiteAttendu]) -> Result<BTreeMap<String, Vue>, String> {
+    Ok(ailleurs(l, &Vrai::new("0.0.0.0:443", &[])?))
+}
+
+/// Demande aux autres machines de joindre ces sites.
+pub type Autres<'a> = &'a (dyn Fn(Vec<SiteAttendu>) -> Result<Vec<Ailleurs>, String> + Sync);
+
+/// Ce qu'en disent les autres machines : retire de `muets` ceux qu'elles
+/// joignent.
+fn departager(muets: &mut Vec<&str>, autres: &[Ailleurs], b: &mut Bilan) {
+    for a in autres {
+        match &a.vus {
+            Err(e) => b.non_vu(Theme, format!("sites vus de {} : {e}", a.nom)),
+            Ok(vus) => {
+                let bons = vus.values().filter(|v| **v == Vue::Bon).count();
+                if bons > 0 {
+                    let n = nombre(bons, "site joint", "sites joints");
+                    b.bien(Theme, format!("{n} depuis {}", a.nom));
+                }
+            }
+        }
+    }
+    let vue = |a: &Ailleurs, h: &str| a.vus.as_ref().ok().and_then(|v| v.get(h).copied());
+    muets.retain(|h| {
+        if autres.iter().any(|a| vue(a, h) == Some(Vue::Bon)) {
+            return false;
+        }
+        // Derrière la même box, un silence ne prouve rien.
+        let dehors = autres.iter().filter(|a| a.dehors);
+        let muet: Vec<&str> = dehors
+            .filter(|a| matches!(vue(a, h), Some(Vue::Muet | Vue::Autre)))
+            .map(|a| a.nom.as_str())
+            .collect();
+        if muet.is_empty() {
+            return true;
+        }
+        let dehors_autre = autres
+            .iter()
+            .any(|a| a.dehors && vue(a, h) == Some(Vue::Autre));
+        b.constats.push(
+            Constat::new(
+                "R1629",
+                Theme,
+                format!("{h} n'est pas joignable d'Internet"),
+            )
+            .detail(match dehors_autre {
+                true => format!(
+                    "Depuis {}, un autre programme répond à ce nom.",
+                    muet.join(", ")
+                ),
+                false => format!("Ni d'ici, ni depuis {}.", muet.join(", ")),
+            })
+            .remede("renvoyez le port 443 vers cette machine, ou menez ce nom à une machine exposée (`ruche node`)"),
+        );
+        false
+    });
+}
+
 struct Site<'a> {
     hote: &'a str,
     /// Ce que Ruche sert ici sous ce nom.
@@ -239,7 +342,7 @@ impl Site<'_> {
     }
 }
 
-fn sites(hotes: &[String], r: &dyn Reseau, b: &mut Bilan) {
+fn sites(hotes: &[String], r: &dyn Reseau, autres: Option<Autres<'_>>, b: &mut Bilan) {
     let vus = ensemble(hotes, |h| {
         let adresses = r.adresses(h);
         Site {
@@ -248,6 +351,24 @@ fn sites(hotes: &[String], r: &dyn Reseau, b: &mut Bilan) {
             vus: ensemble(&adresses, |a| (*a, r.voir(Some(*a), h))),
         }
     });
+    let attendus = || {
+        let l = vus.iter().map(|s| SiteAttendu {
+            hote: s.hote.to_owned(),
+            empreinte: match &s.ici {
+                Vu::Certificat(c) => Some(empreinte(c)),
+                _ => None,
+            },
+        });
+        l.collect()
+    };
+    let autres = match autres.map(|f| f(attendus())) {
+        None => vec![],
+        Some(Ok(l)) => l,
+        Some(Err(e)) => {
+            b.non_vu(Theme, format!("sites vus des autres machines : {e}"));
+            vec![]
+        }
+    };
     let mut compte: BTreeMap<IpAddr, usize> = BTreeMap::new();
     let mut prouvees = BTreeSet::new();
     for s in &vus {
@@ -324,6 +445,7 @@ fn sites(hotes: &[String], r: &dyn Reseau, b: &mut Bilan) {
         );
     }
     a_verifier.dedup();
+    departager(&mut a_verifier, &autres, b);
     if let Some(h) = a_verifier.first() {
         b.constats.push(
             Constat::new(
@@ -570,7 +692,7 @@ fn registres(namespaces: Option<&Value>, miroirs: &[&str]) -> Vec<Sortie> {
 }
 
 /// L'essai entier, une dizaine de secondes au plus dans le pire cas courant.
-pub fn examiner(m: &Machine, r: &Reponses, b: &mut Bilan) {
+pub fn examiner(m: &Machine, r: &Reponses, autres: Option<Autres<'_>>, b: &mut Bilan) {
     guetter();
     let unites = m.chemin("/etc/systemd/system");
     let reglages = Settings::read(&unites).ok().flatten().unwrap_or_default();
@@ -584,7 +706,7 @@ pub fn examiner(m: &Machine, r: &Reponses, b: &mut Bilan) {
     let (liaison, reste) = std::thread::scope(|s| {
         let liaison = s.spawn(|| entre_services(&routes));
         let mut b = Bilan::default();
-        noms(r, &reglages, &dehors, &mut b);
+        noms(r, &reglages, &dehors, autres, &mut b);
         let liaison = liaison.join();
         (
             liaison.unwrap_or_else(|_| Err("essai interrompu".into())),
@@ -601,7 +723,13 @@ pub fn examiner(m: &Machine, r: &Reponses, b: &mut Bilan) {
     b.non_vus.extend(reste.non_vus);
 }
 
-fn noms(r: &Reponses, reglages: &Settings, dehors: &[Sortie], b: &mut Bilan) {
+fn noms(
+    r: &Reponses,
+    reglages: &Settings,
+    dehors: &[Sortie],
+    autres: Option<Autres<'_>>,
+    b: &mut Bilan,
+) {
     let https = reglages.get("--https").unwrap_or("0.0.0.0:443");
     // Un annuaire de certificats privé a sa propre autorité.
     let racines = reglages.get("--acme-racine");
@@ -628,7 +756,7 @@ fn noms(r: &Reponses, reglages: &Settings, dehors: &[Sortie], b: &mut Bilan) {
         ),
         Some(_) if verrou => b.non_vu(Theme, "sites : Ruche est verrouillé"),
         Some(h) if h.is_empty() => b.bien(Theme, "aucun site déclaré sur cette machine"),
-        Some(h) => sites(h, &vrai, b),
+        Some(h) => sites(h, &vrai, autres, b),
     }
     sorties(dehors, &vrai, b);
 }
@@ -676,11 +804,66 @@ mod tests {
     fn codes(f: &Faux, hotes: &[&str]) -> (Vec<&'static str>, Vec<String>) {
         let mut b = Bilan::default();
         let hotes: Vec<String> = hotes.iter().map(|h| h.to_string()).collect();
-        sites(&hotes, f, &mut b);
+        sites(&hotes, f, None, &mut b);
         (
             b.constats.iter().map(|c| c.code).collect(),
             b.bien.into_iter().map(|b| b.1).collect(),
         )
+    }
+
+    #[test]
+    fn another_machine_settles_it() {
+        let f = Faux {
+            noms: [("a", vec![ICI]), ("b", vec![ICI]), ("c", vec![ICI])].into(),
+            ici: [("a", 1), ("b", 2)].into(),
+            ..Default::default()
+        };
+        let essai = |dehors: bool, vus: &[(&str, Vue)]| {
+            let vus: BTreeMap<_, _> = vus.iter().map(|(h, v)| (h.to_string(), *v)).collect();
+            let demande = move |l: Vec<SiteAttendu>| {
+                assert!(l[0].empreinte.is_some() && l[2].empreinte.is_none());
+                Ok(vec![Ailleurs {
+                    nom: "ionos".into(),
+                    dehors,
+                    vus: Ok(vus.clone()),
+                }])
+            };
+            let mut b = Bilan::default();
+            let hotes = ["a", "b", "c"].map(str::to_owned);
+            sites(&hotes, &f, Some(&demande), &mut b);
+            let titres = b.constats.iter().map(|c| format!("{} {}", c.code, c.titre));
+            titres.collect::<Vec<_>>()
+        };
+        let tous = [("a", Vue::Bon), ("b", Vue::Bon), ("c", Vue::Bon)];
+        assert_eq!(essai(true, &tous), [""; 0]);
+        let un = [("a", Vue::Bon), ("b", Vue::Muet), ("c", Vue::Bon)];
+        assert_eq!(essai(true, &un), ["R1629 b n'est pas joignable d'Internet"]);
+        // Même maison, même box.
+        assert_eq!(essai(false, &un), ["W1622 1 site à vérifier d'ailleurs"]);
+    }
+
+    #[test]
+    fn seen_from_elsewhere() {
+        let f = Faux {
+            noms: [("a", vec![ICI, LOIN]), ("b", vec![ICI])].into(),
+            dehors: [
+                ((ICI, "a"), Vu::Certificat(vec![1])),
+                ((LOIN, "a"), Vu::Muet),
+                ((ICI, "b"), Vu::Certificat(vec![2])),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let s = |hote: &str, n: u8| SiteAttendu {
+            hote: hote.into(),
+            empreinte: Some(empreinte(&[n])),
+        };
+        let v = ailleurs(&[s("a", 1), s("b", 2), s("c", 3)], &f);
+        assert_eq!(
+            (v["a"], v["b"], v["c"]),
+            (Vue::Muet, Vue::Bon, Vue::SansAdresse)
+        );
+        assert_eq!(ailleurs(&[s("b", 9)], &f)["b"], Vue::Autre);
     }
 
     #[test]

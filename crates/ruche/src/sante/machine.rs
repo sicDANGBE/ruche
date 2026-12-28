@@ -202,8 +202,16 @@ pub struct Sonde {
 /// Compteurs gardés par les contrôles réguliers, dans le dossier de données.
 pub const MEMOIRE: &str = "sante.json";
 
-/// `ruche __sante dossier|fichier|ronde|ronde-smart <chemin>`
+/// `ruche __sante dossier|fichier|ronde|ronde-smart <chemin>`, et ce que
+/// demandent les autres machines.
 pub fn sonde_main(args: &[String]) -> std::process::ExitCode {
+    match args {
+        [q, data, api] if q == "distant" => {
+            return super::distant::examen_main(Path::new(data), Path::new(api));
+        }
+        [q, sites] if q == "sites" => return super::distant::essai_main(sites),
+        _ => {}
+    }
     let [quoi, chemin] = args else {
         return std::process::ExitCode::FAILURE;
     };
