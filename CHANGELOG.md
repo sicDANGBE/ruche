@@ -26,6 +26,21 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
+  visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
+  arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
+  [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
+- `ruche doctor` signale une entrée arrêtée (`R1614`).
+
+### Changé
+
+- `systemctl stop ruche` ne coupe plus les sites. Pour les couper aussi :
+  `systemctl stop ruche ruche-entree`.
+
+## [0.4.0] - 2026-12-27
+
+### Ajouté
+
 - **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
   `ruche update --verifier` dit s'il y en a une. Cette version-ci s'installe encore avec la
   commande d'installation ; les suivantes se prendront avec `ruche update`.
@@ -36,13 +51,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   `systemctl stop ruche`. La clé maître reste en mémoire, jamais sur le disque. Il faut
   Linux 6.5 ou plus récent ; sinon rien ne change, et `ruche status` le dit.
 - `ruche install` met à jour sans demander de parts, si Ruche est déverrouillé.
-- **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
-  visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
-  arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
-  [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
 - **Mettre à jour Ruche ne refuse plus de visites** : ses ports restent ouverts, et les visiteurs
   qui arrivent pendant la relance attendent un instant. Les réponses en cours ont une seconde pour
-  finir ; un téléchargement plus long est coupé. Cela vaut à partir de la mise à jour suivante.
+  finir ; un téléchargement plus long est coupé. Après un plantage, seules les visites en cours
+  sont perdues. Cela vaut à partir de la mise à jour suivante.
 - `ruche status` dit si Ruche a planté, et l'audit garde chaque reprise.
 - **Un vrai cluster** : chaque machine reliée tient une copie des réglages. Si le maître est perdu,
   la suivante prend la suite, puis le maître choisi reprend son rôle à son retour. Il faut trois
@@ -71,8 +83,6 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Changé
 
-- `systemctl stop ruche` ne coupe plus les sites. Pour les couper aussi :
-  `systemctl stop ruche ruche-entree`.
 - Le playbook Ansible n'est plus proposé pour installer ni mettre à jour Ruche. `relier.yml`
   reste, pour relier des machines.
 - `ruche install --rester-verrouille` arrête Ruche avant de le relancer, pour qu'il
@@ -91,6 +101,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Corrigé
 
+- Sur une Debian 13 neuve, Ruche ne démarrait pas tant que personne n'avait ouvert de session
+  (`délégation des contrôleurs`).
 - Si les vidages mémoire étaient activés, un plantage de Ruche écrivait la clé maître sur
   le disque.
 - Les `porte` de type `tls` (30010 à 30299) sont joignables de l'extérieur : le pare-feu de
@@ -107,8 +119,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Cette mise à jour demande encore 2 parts ; les suivantes, non.
-- Pour revenir à une version plus ancienne, lancez son `ruche install`. Remplacer le seul
-  binaire ne suffit pas : Ruche refuserait de démarrer.
+- **Pour revenir à la 0.3.0, lancez d'abord `sudo systemctl stop ruche`**, puis son
+  `ruche install`, puis `sudo ruche unlock`. Sans cet arrêt, systemd plante et il faut éteindre la
+  machine. Remplacer le seul binaire ne suffit pas : Ruche refuserait de démarrer.
 - **Machines déjà reliées en 0.3.0** : mettez-les à jour une par une. Celles sans service prennent
   alors les réglages du maître ; déverrouillez-les ensuite avec **ses** parts. Une machine qui a déjà
   ses services les garde, sans copie.
@@ -219,7 +232,8 @@ Première version publiée, pour x86_64 et ARM 64 bits, sur une seule machine.
 - **Débogage** : `ruche debug` ouvre des outils à côté d'un service, sans y toucher.
 - **Depuis Kubernetes** : un guide et un inventaire pour recréer ses services.
 
-[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...main
+[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.4.0...main
+[0.4.0]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sicDANGBE/ruche/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sicDANGBE/ruche/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sicDANGBE/ruche/releases/tag/v0.1.0
