@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use ruche_config::{EnvValue, Probe, ServiceSpec};
+use ruche_config::{ConfigSpec, EnvValue, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -88,6 +88,8 @@ pub enum SecretError {
 pub trait Secrets {
     /// Valeur du secret `name` du namespace `ns`.
     fn resolve(&self, ns: &NamespacePath, name: &Name) -> Result<String, SecretError>;
+    /// Objet `config` `name` du namespace `ns`.
+    fn config(&self, ns: &NamespacePath, name: &Name) -> Option<ConfigSpec>;
 }
 
 /// Prise du jeton d'isolement avant de démarrer un service avec état.
@@ -210,6 +212,9 @@ pub fn config_hash(
     });
     if !files.is_empty() {
         v["files"] = serde_json::json!(files);
+    }
+    if !spec.config_files.is_empty() {
+        v["configs"] = serde_json::json!(spec.config_files);
     }
     if spec.trace {
         v["trace"] = serde_json::json!(true);
@@ -521,8 +526,16 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
     }
 
     async fn reconcile(&mut self, prefix: &str, spec: &ServiceSpec, now: Duration) {
-        let values = match self.resolve(spec) {
-            Ok(e) => e,
+        // La version retenue pour un retour arrière garde ainsi ses réglages.
+        let full = spec
+            .with_configs(|n| self.secrets.config(&spec.namespace, n))
+            .map_err(|e| Unresolved {
+                message: format!("en attente : {e}"),
+                problem: true,
+            });
+        let ready = full.and_then(|s| Ok((self.resolve(&s)?, s)));
+        let (values, spec) = match ready {
+            Ok(r) => r,
             Err(why) => {
                 // Rien n'est arrêté : les instances en place continuent de servir.
                 let svc = self.services.get_mut(prefix).expect("service connu");
@@ -532,6 +545,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 return;
             }
         };
+        let spec = &spec;
         let wanted = config_hash(spec, &values.env, &values.files);
         let svc = self.services.get_mut(prefix).expect("service connu");
         if svc.failed_config.as_ref().is_some_and(|f| *f != wanted) {

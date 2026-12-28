@@ -2696,6 +2696,7 @@ dependencies = [
  "ruche-core",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "toml_edit",
 ]
