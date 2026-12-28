@@ -47,7 +47,8 @@ liste les types d'objets, `ruche explain service` en donne tous les champs, pour
 version installée et sans Internet. La touche Tab
 propose les commandes, les options, et les noms de services et de namespaces que
 votre compte peut lire. En bash, il faut le paquet `bash-completion` ; pour zsh et
-fish : `ruche help completion`.
+fish : `ruche help completion`. Elle suit la version installée ; `sudo ruche completion
+--mettre-a-jour` la remet à jour seule.
 
 ## 3. Après un redémarrage de la machine
 
