@@ -100,7 +100,7 @@ gardent leur contenu.
   démonterait.
 
 Les copies faites par Ruche ont leurs propres règles après un changement ou un vol de parts :
-[guide des sauvegardes](guide-sauvegarde.md#après-un-ruche-rekey).
+[guide des sauvegardes](reference-sauvegarde.md#après-un-ruche-rekey).
 
 Faut-il changer aussi les secrets ? Non, si personne d'autre n'a pu lire le
 disque ou une copie : des parts seules n'ouvrent rien. Oui, si une copie a pu
