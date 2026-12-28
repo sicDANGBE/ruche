@@ -17,6 +17,7 @@ use ruche_authz::{Identity, Verb};
 use ruche_config::{Diagnostic, Kind, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::trame::{Decodeur, Trame, encode};
+use ruche_state::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -340,12 +341,11 @@ pub(crate) async fn relay(
 }
 
 /// Prévient pour un service dont les données n'ont aucun disque où aller, ou pas
-/// celui qu'il nomme. Sa machine doit déjà être choisie.
-pub(crate) fn unsaved(ctx: &ApiContext, s: &ServiceSpec) -> Vec<Diagnostic> {
-    let state = ctx.state.read();
-    let placement = ctx.state.placement(&state);
+/// celui qu'il nomme, dans l'état `state`. Sa machine doit déjà être choisie.
+pub(crate) fn unsaved(ctx: &ApiContext, state: &Store, s: &ServiceSpec) -> Vec<Diagnostic> {
+    let placement = ctx.state.placement(state);
     let mut dits = vec![];
-    if let Some(e) = sans_copie(&state, &placement, s) {
+    if let Some(e) = sans_copie(state, &placement, s) {
         let aide = match Porteur::de(&placement, s).temoin {
             true => {
                 "gardez les services à données sur une machine de confiance ; `ruche node` les montre"
@@ -356,7 +356,7 @@ pub(crate) fn unsaved(ctx: &ApiContext, s: &ServiceSpec) -> Vec<Diagnostic> {
         };
         dits.push(Diagnostic::warning("W0245", format!("`{}` : {e}", s.name)).help(aide));
     }
-    if let Some((machine, loin)) = vers_ailleurs(&state, &placement, s) {
+    if let Some((machine, loin)) = vers_ailleurs(state, &placement, s) {
         dits.extend(loin.into_iter().map(|(disque, la)| {
             let msg = format!(
                 "`vers` : le disque « {disque} » est sur « {la} », et `{}` tourne sur « {machine} » : rien n'y sera copié",

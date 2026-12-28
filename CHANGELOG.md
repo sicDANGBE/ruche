@@ -131,7 +131,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
   `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est
   plus dans le dossier, sans toucher aux données. Un objet n'a qu'un ensemble : le changer
-  d'ailleurs est refusé, sauf avec `--prendre`.
+  d'ailleurs est refusé, sauf avec `--prendre`. Les règles des sauvegardes valent aussi pour un
+  dossier, et `ruche restaurer --machine` rend à chaque objet son ensemble.
   [Guide](docs/guide-demarrage.md#envoyer-tout-un-dossier).
 
 ### Changé

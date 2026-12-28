@@ -379,6 +379,23 @@ impl Essais {
         self.env.state.write(put).await.unwrap();
     }
 
+    /// Comme `ruche delete`, ou comme `ruche apply --ensemble --retirer`.
+    async fn supprimer(&self, service: &str, ensemble: bool) {
+        let cle = cle_de(service);
+        let attendu = self.env.state.read().revision();
+        let ordre = match ensemble {
+            false => Command::Delete(cle),
+            true => Command::Lot {
+                attendu,
+                objets: vec![],
+                retires: vec![cle],
+                blobs: vec![],
+            },
+        };
+        let fait = self.env.state.write(ordre).await.unwrap();
+        assert!(!matches!(fait, ruche_state::Applied::Perime { .. }));
+    }
+
     async fn declarer_disque(&self, nom: &str, dossier: &Path) {
         let dossier = dossier.display();
         self.poser(&format!(
@@ -740,7 +757,7 @@ async fn export_needs_a_ready_instance() {
 /// Un export muet attend sans limite, mais s'arrête quand on le demande.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_export_stops_with_the_service_or_ruche() {
-    for supprime in [true, false] {
+    for supprime in [Some(false), Some(true), None] {
         let e = Essais::new().await;
         let pid = e.env.dir.path().join("pid");
         let script = format!("echo $$ > {}; exec sleep 600", pid.display());
@@ -749,9 +766,8 @@ async fn silent_export_stops_with_the_service_or_ruche() {
         let copie = tokio::spawn(async move { coffre.copier(&cle).await });
         attendre(|| std::fs::read_to_string(&pid).is_ok_and(|p| p.ends_with('\n'))).await;
         assert!(matches!(e.essai("base").essai, Essai::EnCours(_)));
-        if supprime {
-            let ordre = Command::Delete(cle_de("base"));
-            e.env.state.write(ordre).await.unwrap();
+        if let Some(ensemble) = supprime {
+            e.supprimer("base", ensemble).await;
         } else {
             e.coffre.arreter().await;
             assert_eq!(

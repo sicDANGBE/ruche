@@ -894,34 +894,35 @@ fn copied_to(state: &Store, disk: &Name) -> Option<Diagnostic> {
 }
 
 /// Refuse un changement de `[sauvegarde]` à qui n'administre pas la plateforme.
-/// La même section, renvoyée avec le reste du service, passe.
-fn backup_check(ctx: &ApiContext, id: &Identity, new: &Object) -> Option<Response<Body>> {
+/// La même section, renvoyée avec le reste du service, passe. `old` : l'objet de
+/// l'état.
+pub(crate) fn backup_check(
+    id: &Identity,
+    new: &Object,
+    old: Option<&Object>,
+) -> Option<Diagnostic> {
     let Object::Service(new) = new else {
         return None;
     };
-    let key = ObjectKey {
-        kind: Kind::Service,
-        namespace: new.namespace.clone(),
-        name: new.name.clone(),
-    };
-    let old = match stored(ctx, &key) {
-        Some(Object::Service(s)) => s.sauvegarde,
+    let old = match old {
+        Some(Object::Service(s)) => s.sauvegarde.as_ref(),
         _ => None,
     };
     let admin = authorize(id, Verb::Write, Kind::Disque, &platform()) == Decision::Allow;
-    (!admin && old != new.sauvegarde).then(|| {
-        coded(
-            StatusCode::FORBIDDEN,
-            "R1709",
-            format!(
-                "{} ne peut pas ajouter, changer ni retirer `[sauvegarde]` du service `{}/{}`",
-                id.name, new.namespace, new.name
-            ),
-            Some(
-                "remettez la section telle qu'elle est dans `ruche get service`, ou demandez à un administrateur de la plateforme",
-            ),
-        )
-    })
+    if admin || old == new.sauvegarde.as_ref() {
+        return None;
+    }
+    let msg = format!(
+        "{} ne peut pas ajouter, changer ni retirer `[sauvegarde]` du service `{}/{}`",
+        id.name, new.namespace, new.name
+    );
+    let aide = "remettez la section telle qu'elle est dans `ruche get service`, ou demandez à un administrateur de la plateforme";
+    Some(Diagnostic::error("R1709", msg).help(aide))
+}
+
+/// Refus faute de droit, sans fichier à montrer.
+pub(crate) fn forbidden(d: &Diagnostic) -> Response<Body> {
+    coded(StatusCode::FORBIDDEN, d.code, &d.message, d.help.as_deref())
 }
 
 async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
@@ -966,9 +967,9 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         note(ctx, id, "apply", &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, reason, None);
     }
-    if let Some(refused) = backup_check(ctx, id, &object) {
+    if let Some(d) = backup_check(id, &object, stored(ctx, &key).as_ref()) {
         note(ctx, id, "apply", &target, Outcome::Refus).await;
-        return refused;
+        return forbidden(&d);
     }
 
     // Tenu jusqu'à l'écriture : un renouvellement simultané n'est pas défait.
@@ -1061,9 +1062,9 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         );
     }
     // La section a pu changer depuis : ne pas la défaire.
-    if let Some(refused) = backup_check(ctx, id, &object) {
+    if let Some(d) = backup_check(id, &object, stored(ctx, &key).as_ref()) {
         note(ctx, id, "apply", &target, Outcome::Refus).await;
-        return refused;
+        return forbidden(&d);
     }
     // Un disque nommé a pu partir, ou un autre devenir le disque par défaut.
     let disks = match &object {
@@ -1084,7 +1085,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         };
         warnings.extend(crate::placer::sans_machine(&ctx.state.read(), s));
         warnings.extend(crate::placer::nom_coupe(&ctx.state.read(), s));
-        warnings.extend(crate::restaurer::unsaved(ctx, s));
+        warnings.extend(crate::restaurer::unsaved(ctx, &ctx.state.read(), s));
         // Sans effet tant que la déclaration n'est pas écrite.
         if let Some(c) = avant
             && let Err(e) = ctx.state.write(c).await

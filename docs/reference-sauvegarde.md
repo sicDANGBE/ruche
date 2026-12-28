@@ -524,6 +524,9 @@ de passe que ces copies contiennent.
 
 ## Messages
 
+Un dossier envoyé avec `ruche apply --ensemble` suit les mêmes règles, sur ce qu'il laisserait en
+place : un disque peut arriver, ou partir, dans le même envoi que le service qui le cite.
+
 | Code | Ce qui se passe | Que faire |
 |---|---|---|
 | `W0249` | un volume à garder n'est pas dans les copies | voir [Un volume hors des copies](#un-volume-hors-des-copies) |

@@ -199,6 +199,60 @@ fn lost_server_comes_back_with_the_command() {
     }
 }
 
+/// À quel ensemble est chaque objet revient avec l'état : renvoyer le même dossier au
+/// serveur remonté ne prend, ne change ni ne supprime rien.
+#[test]
+fn folders_come_back_with_the_server() {
+    if sans_root() {
+        return;
+    }
+    let s = Serveur::new();
+    let dossier = s.donnees.mnt.join("maison");
+    std::fs::create_dir(&dossier).unwrap();
+    let poser = |f: &str, t: &str| std::fs::write(dossier.join(f), t).unwrap();
+    let config = "api = \"ruche/v1\"\nkind = \"config\"\nname = \"reglages\"\nnamespace = \"m\"\n[valeurs]\nA = \"1\"\n";
+    poser("a.toml", SERVICE);
+    poser("b.toml", config);
+    poser("c.toml", &config.replace("reglages", "vieux"));
+    let secret =
+        "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"pg\"\nnamespace = \"m\"\ngenerer = 16\n";
+    poser("d.toml", secret);
+    let envoyer = |mut c: Command, plus: &[&str]| {
+        c.arg("-f").arg(&dossier).args(plus);
+        let o = ok(&mut c);
+        let dit = [&o.stdout[..], &o.stderr[..]].concat();
+        String::from_utf8(dit).unwrap()
+    };
+    let apply = ["apply", "--ensemble", "maison"];
+    let dit = envoyer(s.client(&apply), &[]);
+    assert!(dit.contains("3 créés, 1 inchangé"), "{dit}");
+    ok(&mut s.client(&["sauvegarde", "lancer"]));
+
+    let mut n = Neuf::new();
+    let disque = s.disque.mnt.display().to_string();
+    let (a, b) = (&s.parts[1], &s.parts[2]);
+    let (bien, dit) = n.remonter(&["--depuis", &disque], &[a, b, &hote()]);
+    assert!(bien, "{dit}");
+    n.demarrer();
+    let (bien, dit) = n.remonter(&[], &[a, b]);
+    assert!(bien, "{dit}");
+
+    // Un autre dossier ne peut toujours pas les prendre sans le dire.
+    let mut autre = n.client(&["apply", "--ensemble", "jardin", "-f"]);
+    let o = autre.arg(&dossier).output().unwrap();
+    let dit = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(dit.matches("error[R0826]").count(), 4, "{dit}");
+    let dit = envoyer(n.client(&apply), &["--retirer"]);
+    assert!(dit.starts_with("✓ maison : 4 inchangés"), "{dit}");
+    // Et il sait toujours ce qui n'est plus dans le dossier.
+    std::fs::remove_file(dossier.join("c.toml")).unwrap();
+    let dit = envoyer(n.client(&apply), &["--retirer"]);
+    assert!(
+        dit.contains("- config/m/vieux") && dit.contains("1 retiré, 3 inchangés"),
+        "{dit}"
+    );
+}
+
 /// Une image faite ici, dont la grosse couche fait durer la lecture de l'état.
 fn image_locale(s: &Serveur) -> String {
     use sha2::Digest;

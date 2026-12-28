@@ -848,6 +848,24 @@ async fn service_changed_after_the_agreement_is_refused() {
     assert!(e.hote.arrets.lock().unwrap().is_empty() && e.sans_trace());
 }
 
+/// Supprimé seul ou avec un dossier, il n'est pas refait et rien ne reste.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_deleted_during_its_restore_stays_deleted() {
+    for ensemble in [false, true] {
+        let e = Essais::new().await;
+        e.site().await;
+        e.ecrire("page", "apres");
+        let mut l = e.restaurer(demande("site"));
+        suite(&mut l).await;
+        e.supprimer("site", ensemble).await;
+        let (v, code) = accepter(&mut l).await;
+        assert_eq!((v["code"].as_str(), code), (Some("R1726"), 1), "{v}");
+        assert_eq!(e.lu("page").as_deref(), Some("apres"));
+        assert!(e.sans_trace());
+        assert!(e.env.state.read().get(&cle_de("site")).is_none());
+    }
+}
+
 /// Un dépôt d'avant `cle --renouveler`, alors que le neuf a déjà des copies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn old_repository_restores_after_a_renewal() {

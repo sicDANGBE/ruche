@@ -162,3 +162,72 @@ fn what_a_witness_carries_is_said_not_saved() {
     assert!(err(&o).contains("témoin"), "{}", err(&o));
     assert!(!dd.path().join("machine-2-1").exists());
 }
+
+/// Un dossier entier passe les mêmes contrôles qu'un objet seul, sur l'état qu'il
+/// donnerait.
+#[test]
+fn a_folder_follows_the_rules_of_disks() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = duo(d.path());
+    relier(&[&a, &b], &["b"]);
+    let nom = mon_nom(&a);
+    let dossier = d.path().join("maison");
+    let disque = |nom: &str, machine: &str, defaut: bool| {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{nom}\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"{machine}\"\ndossier = \"/mnt/{nom}\"\nusage = \"sauvegarde\"\ndefaut = {defaut}\n"
+        )
+    };
+    let envoyer = |fichiers: &[String]| {
+        let _ = std::fs::remove_dir_all(&dossier);
+        std::fs::create_dir(&dossier).unwrap();
+        for (i, t) in fichiers.iter().enumerate() {
+            std::fs::write(dossier.join(format!("{i}.toml")), t).unwrap();
+        }
+        let mut c = a.commande();
+        c.args(["apply", "--ensemble", "maison", "--retirer", "-f"]);
+        let o = c.arg(&dossier).output().unwrap();
+        (o.status.success(), err(&o))
+    };
+    let vers = |d: &str| format!("{DONNEES}[sauvegarde]\nvers = [\"{d}\"]\n");
+    let web = service("web", None, &vers("chez-a"));
+    // La version des autres peut ne pas être encore connue.
+    jusqua("premier dossier", || envoyer(&[MAISON.into()]).0);
+
+    let (bien, dit) = envoyer(&[web.clone(), MAISON.into()]);
+    assert!(!bien && dit.contains("error[R1706]"), "{dit}");
+    let deux = [disque("chez-a", &nom, true), disque("usb", &nom, true)];
+    let (bien, dit) = envoyer(&[&deux[..], &[MAISON.into()]].concat());
+    assert!(!bien && dit.contains("error[R1707]"), "{dit}");
+
+    // Le service avant son disque, et un disque par défaut sur chaque machine.
+    let loin = disque("chez-b", "b", true);
+    let bon = [web.clone(), deux[0].clone(), loin.clone(), MAISON.into()];
+    let (bien, dit) = envoyer(&bon);
+    assert!(bien && !dit.contains("W024"), "{dit}");
+
+    // Le défaut passe d'un disque à l'autre dans le même envoi.
+    let echange = [
+        web.clone(),
+        disque("chez-a", &nom, false),
+        deux[1].clone(),
+        loin.clone(),
+        MAISON.into(),
+    ];
+    let (bien, dit) = envoyer(&echange);
+    assert!(bien, "{dit}");
+
+    let ailleurs = [
+        service("web", None, &vers("chez-b")),
+        echange[1].clone(),
+        loin,
+        MAISON.into(),
+    ];
+    let (bien, dit) = envoyer(&ailleurs);
+    assert!(
+        bien && dit.contains("W0248") && dit.contains("chez-b"),
+        "{dit}"
+    );
+    // Retiré alors qu'il est encore cité.
+    let (bien, dit) = envoyer(&[ailleurs[0].clone(), MAISON.into()]);
+    assert!(!bien && dit.contains("R1708"), "{dit}");
+}
