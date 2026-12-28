@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use hyper::header::HeaderValue;
@@ -21,19 +21,21 @@ use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath, human};
 use ruche_journal::Level;
-use ruche_state::{Command, StateError};
+use ruche_state::{Command, Placement, StateError, Store};
 use serde_json::{Value, json};
 
 use crate::audit::unavailable;
+use crate::noeud::EtatRecu;
 use crate::restaurer::UNSAVED;
 use crate::sauvegarde::sans_copie;
 use crate::server::{
-    ApiContext, Body, Who, coded, error, json_body, note, platform, record, stored, verb_check,
+    ApiContext, Body, Who, coded, error, json_body, note, platform, raw_json, record, stored,
+    verb_check,
 };
 use crate::session::{Live, OpenError};
 
 /// État d'un service sur ce nœud.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServiceView {
     /// Instances et leur état, en un mot (`prête`, `démarrage`…).
     pub instances: Vec<(String, String)>,
@@ -52,6 +54,23 @@ pub struct LogFile {
     pub instance: String,
     /// Fichier.
     pub path: PathBuf,
+}
+
+/// Morceaux d'un journal, une valeur JSON par ligne.
+pub type Lignes = futures::stream::BoxStream<'static, Vec<u8>>;
+
+/// Réponse d'une machine à qui l'on demande un journal.
+pub struct Journal {
+    /// Code HTTP ; autre que 200, `suite` dit pourquoi.
+    pub statut: u16,
+    /// Lignes.
+    pub suite: Lignes,
+}
+
+impl std::fmt::Debug for Journal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Journal({})", self.statut)
+    }
 }
 
 /// Certificat du nom d'une porte.
@@ -121,40 +140,113 @@ impl Operator for NoOperator {
 }
 
 /// Services que l'appelant peut lire, avec leur état.
-pub(crate) fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
+pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
     let views = ctx.operator.services();
     // Avant l'état : elles le lisent aussi.
     let mut alertes = ctx.sauvegardes.alertes();
+    let ailleurs = ctx.noeuds.etats().await;
     let state = ctx.state.read();
+    let placement = ctx.state.placement(&state);
     let keys = state.list(Kind::Service, None).into_iter();
     keys.map(|v| (v.value.key(), &v.value))
         .filter(|(k, _)| verb_check(id, Verb::Read, k).is_ok())
-        .map(|(k, objet)| {
+        .map(|(k, o)| {
+            let (machine, quitte) = machines(&placement, &state, o);
             let nom = format!("{}/{}", k.namespace, k.name);
-            let view = views.as_ref().and_then(|v| v.get(&nom));
-            let v = view.cloned().unwrap_or_default();
-            let mut warnings = v.warnings;
-            warnings.extend(alertes.remove(&nom).unwrap_or_default());
-            if matches!(objet, Object::Service(s) if sans_copie(&state, s)) {
-                warnings.push(UNSAVED.into());
+            let mut vues = Vues::de(&nom, views.as_ref(), &ailleurs, [&machine, &quitte]);
+            let avertissements = &mut vues.avertissements;
+            avertissements.extend(alertes.remove(&nom).unwrap_or_default());
+            if matches!(o, Object::Service(s) if sans_copie(&state, s)) {
+                avertissements.push(UNSAVED.into());
             }
-            let instances: Vec<Value> = v
-                .instances
-                .iter()
-                .map(|(id, etat)| json!({ "id": id, "etat": etat }))
-                .collect();
             json!({
                 "namespace": k.namespace,
                 "nom": k.name,
-                "connu": view.is_some(),
-                "pretes": v.ready,
-                "instances": instances,
-                "message": v.message,
+                "connu": vues.connu,
+                "pretes": vues.pretes,
+                "instances": vues.instances,
+                "message": vues.message,
                 "arrete": state.stopped(&k.namespace, &k.name),
-                "avertissements": warnings,
+                "avertissements": vues.avertissements,
+                "machine": machine,
+                "quitte": quitte,
+                "vu_il_y_a": vues.il_y_a,
+                "invisible": vues.invisible,
             })
         })
         .collect()
+}
+
+/// Un service, tel que le disent les machines qui le font tourner.
+#[derive(Default)]
+struct Vues {
+    connu: bool,
+    pretes: usize,
+    instances: Vec<Value>,
+    message: Option<String>,
+    avertissements: Vec<String>,
+    /// Secondes depuis que sa machine ne répond plus.
+    il_y_a: Option<u64>,
+    /// Sa machine n'a rien dit : elle n'a pas répondu, ou n'a pas à le faire.
+    invisible: bool,
+}
+
+impl Vues {
+    fn de(
+        nom: &str,
+        ici: Option<&BTreeMap<String, ServiceView>>,
+        ailleurs: &BTreeMap<String, EtatRecu>,
+        machines: [&Option<String>; 2],
+    ) -> Vues {
+        let mut v = Vues::default();
+        let machines: Vec<&String> = machines.into_iter().flatten().collect();
+        if machines.is_empty() || ailleurs.is_empty() {
+            v.ajouter(ici.and_then(|s| s.get(nom)), None);
+            return v;
+        }
+        v.invisible = !ailleurs.contains_key(machines[0]);
+        for (i, m) in machines.into_iter().enumerate() {
+            let Some(recu) = ailleurs.get(m) else {
+                continue;
+            };
+            let services = recu.etat.services.as_ref();
+            v.ajouter(services.and_then(|s| s.get(nom)), Some(m));
+            if i == 0 {
+                v.il_y_a = recu.il_y_a;
+            }
+        }
+        v
+    }
+
+    fn ajouter(&mut self, vue: Option<&ServiceView>, machine: Option<&String>) {
+        let Some(vue) = vue else { return };
+        self.connu = true;
+        self.pretes += vue.ready;
+        for (id, etat) in &vue.instances {
+            let mut i = json!({ "id": id, "etat": etat });
+            if let Some(m) = machine {
+                i["machine"] = json!(m);
+            }
+            self.instances.push(i);
+        }
+        if self.message.is_none() {
+            self.message.clone_from(&vue.message);
+        }
+        self.avertissements.extend(vue.warnings.iter().cloned());
+    }
+}
+
+/// Machine d'un service, et celle qu'il quitte s'il est en train d'en changer.
+/// Rien hors d'un cluster.
+fn machines(p: &Placement, etat: &Store, o: &Object) -> (Option<String>, Option<String>) {
+    let (Placement::Cluster { registre, .. }, Object::Service(s)) = (p, o) else {
+        return (None, None);
+    };
+    let nom = |id| registre.numero(id).map(|m| m.nom.to_string());
+    let place = p.de(etat, s);
+    let machine = place.and_then(|p| nom(p.machine?));
+    let voulue = || s.node.as_ref().map(ToString::to_string);
+    (machine.or_else(voulue), place.and_then(|p| nom(p.quitte?)))
 }
 
 /// `GET /v1/sante` : ce que `ruche doctor` ne peut pas voir de l'extérieur.
@@ -222,12 +314,28 @@ pub(crate) async fn restart(
             Some(&format!("`ruche start {name} -n {ns}` le relance")),
         );
     }
+    let la_bas = match sur(ctx, &key) {
+        Ok(m) => m,
+        Err(r) => return *r,
+    };
     if let Err(e) = record(ctx, id, "restart", &key.to_string(), Outcome::Ok).await {
         return unavailable(&e);
     }
-    ctx.operator.restart(ns, name);
+    match &la_bas {
+        None => ctx.operator.restart(ns, name),
+        Some(machine) => {
+            let par = id.person.as_ref().map_or(id.name.as_str(), Name::as_str);
+            if let Err(e) = ctx.noeuds.relancer(machine, ns, name, par).await {
+                note(ctx, id, "restart", &key.to_string(), Outcome::Erreur).await;
+                return crate::noeud::refus(&e);
+            }
+        }
+    }
     ruche_journal::info!("{key} : relance demandée par {}", id.name);
-    json_body(StatusCode::OK, json!({ "key": key.to_string() }))
+    json_body(
+        StatusCode::OK,
+        json!({ "key": key.to_string(), "machine": la_bas }),
+    )
 }
 
 /// `POST /v1/stop/<namespace>/<service>` et `POST /v1/start/…`. L'arrêt est
@@ -260,7 +368,7 @@ pub(crate) async fn stop_or_start(
             false => Command::start(ns, name),
         };
         // Sans maître, un service d'ici s'arrête quand même.
-        ici = ctx.state.sert() && ctx.noeuds.sauvegarde().is_some();
+        ici = lance_ici(ctx, &key) && ctx.noeuds.sauvegarde().is_some();
         let fait = match ici {
             true => ctx.noeuds.retenir(&command).map_err(StateError::Raft),
             false => ctx.state.write(command).await.map(drop),
@@ -275,6 +383,63 @@ pub(crate) async fn stop_or_start(
         StatusCode::OK,
         json!({ "key": target, "change": change, "ici": ici }),
     )
+}
+
+/// Machine à qui parler de ce service ; `None` : celle-ci.
+fn sur(ctx: &ApiContext, key: &ObjectKey) -> Result<Option<String>, Box<Response<Body>>> {
+    let etat = ctx.state.read();
+    let Placement::Cluster { moi, registre } = ctx.state.placement(&etat) else {
+        return Ok(None);
+    };
+    let Some(Object::Service(s)) = etat.get(key).map(|v| &v.value) else {
+        return Ok(None);
+    };
+    let Some(m) = registre.place(s.node.as_ref()) else {
+        let msg = format!("la machine de `{key}` n'est plus dans le cluster");
+        let aide = "choisissez-lui une machine avec `node`, puis `ruche apply`";
+        return Err(Box::new(coded(
+            StatusCode::CONFLICT,
+            "R1526",
+            msg,
+            Some(aide),
+        )));
+    };
+    let nom = registre.numero(m).map(|m| m.nom.to_string());
+    Ok(nom.filter(|_| m != moi))
+}
+
+/// Refus de ce qui ne se fait que sur la machine du service ; `commande` est à
+/// y lancer.
+pub(crate) fn ailleurs(
+    ctx: &ApiContext,
+    key: &ObjectKey,
+    commande: &str,
+) -> Option<Response<Body>> {
+    if lance_ici(ctx, key) {
+        return None;
+    }
+    let machine = match sur(ctx, key) {
+        Ok(m) => m?,
+        Err(r) => return Some(*r),
+    };
+    Some(coded(
+        StatusCode::CONFLICT,
+        "R1529",
+        format!("`{key}` tourne sur {machine}"),
+        Some(&format!(
+            "lancez cette commande sur {machine} : `{commande} {} -n {}`",
+            key.name, key.namespace
+        )),
+    ))
+}
+
+/// Vrai si cette machine fait tourner ce service.
+fn lance_ici(ctx: &ApiContext, key: &ObjectKey) -> bool {
+    let etat = ctx.state.read();
+    match etat.get(key).map(|v| &v.value) {
+        Some(Object::Service(s)) => ctx.state.placement(&etat).lance(&etat, s),
+        _ => false,
+    }
 }
 
 /// Rappel à qui redéclare un service arrêté.
@@ -301,11 +466,18 @@ fn system_share(total: u64) -> u64 {
 /// Dit seulement quand cette déclaration en promet davantage. Un avertissement
 /// et non un refus : une limite n'est pas toujours atteinte.
 pub(crate) fn overpromised(ctx: &ApiContext, new: &ServiceSpec) -> Option<Diagnostic> {
-    let total = ctx.operator.memory()?;
     let state = ctx.state.read();
+    let places = ctx.state.placement(&state);
     if state.stopped(&new.namespace, &new.name).is_some() {
         return None;
     }
+    let sur = places.de(&state, new).and_then(|p| p.machine);
+    let total = match &places {
+        Placement::Cluster { moi, registre } if sur != Some(*moi) => {
+            ctx.noeuds.memoire(registre.numero(sur?)?.nom.as_str())?
+        }
+        _ => ctx.operator.memory()?,
+    };
     let (mut others, mut before) = (0u64, 0u64);
     for v in state.list(Kind::Service, None) {
         let Object::Service(s) = &v.value else {
@@ -313,7 +485,9 @@ pub(crate) fn overpromised(ctx: &ApiContext, new: &ServiceSpec) -> Option<Diagno
         };
         if s.namespace == new.namespace && s.name == new.name {
             before = s.resources.memory.0;
-        } else if state.stopped(&s.namespace, &s.name).is_none() {
+        } else if places.de(&state, s).and_then(|p| p.machine) == sur
+            && state.stopped(&s.namespace, &s.name).is_none()
+        {
             others = others.saturating_add(s.resources.memory.0);
         }
     }
@@ -633,13 +807,13 @@ pub(crate) async fn logs(
     who: Who,
     ns: &NamespacePath,
     name: &Name,
-    q: &str,
+    brute: &str,
 ) -> Response<Body> {
     let key = key(ns, name);
     if let Err(r) = allowed(ctx, &who(), Verb::Read, "logs", &key).await {
         return r;
     }
-    let q = match query(q) {
+    let q = match query(brute) {
         Ok(q) if q.level.is_some() => {
             let msg = "`niveau` ne vaut que pour le journal de Ruche";
             return coded(StatusCode::BAD_REQUEST, "R1304", msg, None);
@@ -647,51 +821,140 @@ pub(crate) async fn logs(
         Ok(q) => q,
         Err(e) => return coded(StatusCode::BAD_REQUEST, "R1304", e, None),
     };
-    let follow = q.follow;
-    let (op, ns, name) = (ctx.operator.clone(), ns.clone(), name.clone());
-    let first = match tokio::task::spawn_blocking(move || start(op, ns, name, q)).await {
-        Ok(Ok(f)) => f,
-        Ok(Err(r)) => return r,
-        Err(e) => {
-            return coded(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "R1303",
-                e.to_string(),
-                None,
-            );
+    let la_bas = match sur(ctx, &key) {
+        Ok(m) => m,
+        Err(r) => return *r,
+    };
+    let lu = match la_bas {
+        None => lire(ctx.operator.clone(), ns.clone(), name.clone(), q).await,
+        Some(machine) => match ctx.noeuds.journal(&machine, ns, name, brute).await {
+            Ok(j) if j.statut == StatusCode::OK.as_u16() => Ok(j.suite),
+            Ok(j) => Err(la_bas_non(j).await),
+            Err(e) => Err(crate::noeud::refus(&e)),
+        },
+    };
+    let lignes = match lu {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    // Droit retiré ou service supprimé : le suivi s'arrête.
+    let ctx = ctx.clone();
+    let permis =
+        move || verb_check(&who(), Verb::Read, &key).is_ok() && stored(&ctx, &key).is_some();
+    let body = tant_que(lignes, permis).map(|b| Ok::<_, Infallible>(Frame::data(Bytes::from(b))));
+    let mut r = Response::new(BodyExt::boxed_unsync(StreamBody::new(body.boxed())));
+    r.headers_mut().insert("content-type", NDJSON);
+    r
+}
+
+/// Refus d'une autre machine : taille et durée au plus.
+const REFUS_MAX: usize = 64 << 10;
+const REFUS_DELAI: Duration = Duration::from_secs(10);
+
+/// Refus d'une autre machine, rendu tel quel.
+async fn la_bas_non(j: Journal) -> Response<Body> {
+    // Piratée, elle pourrait en envoyer sans fin.
+    let mut corps = Vec::new();
+    let mut suite = j.suite;
+    let lire = async {
+        while let Some(l) = suite.next().await {
+            corps.extend(l);
+            if corps.len() > REFUS_MAX {
+                break;
+            }
         }
     };
-    let (head, state) = first;
+    let entier = tokio::time::timeout(REFUS_DELAI, lire).await.is_ok();
+    if !entier || corps.len() > REFUS_MAX {
+        let msg = "l'autre machine a refusé, sans réponse lisible";
+        return coded(StatusCode::BAD_GATEWAY, "R1531", msg, None);
+    }
+    let mut r = raw_json(corps);
+    *r.status_mut() = StatusCode::from_u16(j.statut).unwrap_or(StatusCode::BAD_GATEWAY);
+    r
+}
+
+/// Rend `lignes` tant que `permis` le dit, revu à chaque tour.
+fn tant_que(
+    lignes: Lignes,
+    permis: impl Fn() -> bool + Send + 'static,
+) -> impl Stream<Item = Vec<u8>> + Send {
+    let etat = (lignes, tokio::time::interval(POLL), permis);
+    futures::stream::unfold(etat, |(mut lignes, mut horloge, permis)| async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = horloge.tick() => if !permis() { return None },
+                l = lignes.next() => return Some((l?, (lignes, horloge, permis))),
+            }
+        }
+    })
+}
+
+/// Journal d'un service de cette machine, pour une autre qui l'a demandé avec
+/// la même requête.
+pub async fn journal(
+    operator: Arc<dyn Operator>,
+    ns: NamespacePath,
+    name: Name,
+    requete: &str,
+) -> Journal {
+    let q = query(requete).map_err(|e| coded(StatusCode::BAD_REQUEST, "R1304", e, None));
+    let lu = match q {
+        Ok(q) => lire(operator, ns, name, q).await,
+        Err(r) => Err(r),
+    };
+    match lu {
+        Ok(suite) => Journal {
+            statut: StatusCode::OK.as_u16(),
+            suite,
+        },
+        Err(r) => {
+            let statut = r.status().as_u16();
+            let corps = r.into_body().collect().await;
+            let corps = corps.map(|c| c.to_bytes().to_vec()).unwrap_or_default();
+            Journal {
+                statut,
+                suite: futures::stream::iter([corps]).boxed(),
+            }
+        }
+    }
+}
+
+/// Journal d'un service de cette machine : ce qui est écrit, puis la suite si
+/// elle est demandée.
+async fn lire(
+    op: Arc<dyn Operator>,
+    ns: NamespacePath,
+    name: Name,
+    q: Query,
+) -> Result<Lignes, Response<Body>> {
+    let follow = q.follow;
+    let first = tokio::task::spawn_blocking(move || start(op, ns, name, q)).await;
+    let (head, state) = first.unwrap_or_else(|e| {
+        Err(coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "R1303",
+            e.to_string(),
+            None,
+        ))
+    })?;
     let head = futures::stream::iter((!head.is_empty()).then_some(head));
     let more = follow.then(|| {
-        let ctx = ctx.clone();
-        futures::stream::unfold(state, move |mut f| {
-            let (ctx, who, key) = (ctx.clone(), who.clone(), key.clone());
-            async move {
-                loop {
-                    tokio::time::sleep(POLL).await;
-                    // Droit retiré ou service supprimé : le suivi s'arrête.
-                    if verb_check(&who(), Verb::Read, &key).is_err() || stored(&ctx, &key).is_none()
-                    {
-                        return None;
-                    }
-                    let (out, next) = tokio::task::spawn_blocking(move || (f.turn(), f))
-                        .await
-                        .ok()?;
-                    f = next;
-                    if !out.is_empty() {
-                        return Some((out, f));
-                    }
+        futures::stream::unfold(state, |mut f| async move {
+            loop {
+                tokio::time::sleep(POLL).await;
+                let (out, next) = tokio::task::spawn_blocking(move || (f.turn(), f))
+                    .await
+                    .ok()?;
+                f = next;
+                if !out.is_empty() {
+                    return Some((out, f));
                 }
             }
         })
     });
-    let body = head
-        .chain(futures::stream::iter(more).flatten())
-        .map(|b| Ok::<_, Infallible>(Frame::data(Bytes::from(b))));
-    let mut r = Response::new(BodyExt::boxed_unsync(StreamBody::new(body.boxed())));
-    r.headers_mut().insert("content-type", NDJSON);
-    r
+    Ok(head.chain(futures::stream::iter(more).flatten()).boxed())
 }
 
 #[cfg(test)]
@@ -720,6 +983,43 @@ mod tests {
         assert_eq!(text(t.next().unwrap()), ["vidé"], "journal vidé");
         write!(f, "fin").unwrap();
         assert_eq!(text(t.finish()), ["fin"]);
+    }
+
+    #[test]
+    fn status_merges_what_machines_say() {
+        let vue = |id: &str, etat: &str, ready| ServiceView {
+            instances: vec![(id.into(), etat.into())],
+            ready,
+            ..ServiceView::default()
+        };
+        let sur = |v: ServiceView, il_y_a| EtatRecu {
+            etat: crate::noeud::EtatMachine {
+                services: Some([("a/web".to_owned(), v)].into()),
+                memoire: None,
+                ..Default::default()
+            },
+            il_y_a,
+        };
+        let ici = BTreeMap::from([("a/web".to_owned(), vue("web-1", "prête", 1))]);
+        let nom = |m: &str| Some(m.to_owned());
+        // Seule : rien ne nomme de machine.
+        let v = Vues::de("a/web", Some(&ici), &BTreeMap::new(), [&None, &None]);
+        assert_eq!((v.connu, v.pretes, v.invisible), (true, 1, false));
+        assert_eq!(
+            v.instances,
+            [json!({ "id": "web-1", "etat": "prête" })],
+            "comme avant"
+        );
+        // En déménagement : les deux machines comptent.
+        let tous = BTreeMap::from([
+            ("dsm01".to_owned(), sur(vue("web-1", "prête", 1), None)),
+            ("pc".to_owned(), sur(vue("web-2", "démarrage", 0), Some(40))),
+        ]);
+        let v = Vues::de("a/web", None, &tous, [&nom("pc"), &nom("dsm01")]);
+        assert_eq!((v.pretes, v.instances.len(), v.il_y_a), (1, 2, Some(40)));
+        // Rien de reçu : on ne dit pas qu'il est à l'arrêt.
+        let v = Vues::de("a/web", None, &tous, [&nom("ionos"), &None]);
+        assert!(v.invisible && !v.connu);
     }
 
     #[test]
@@ -773,5 +1073,18 @@ mod tests {
         let q = query("lignes=5&suivre=1&instance=web-1").unwrap();
         assert_eq!((q.lines, q.follow, q.previous), (Some(5), true, false));
         assert_eq!(q.instance.as_deref(), Some("web-1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endless_refusal_is_cut() {
+        let sans_fin = futures::stream::repeat(vec![b' '; 1024]).boxed();
+        let muet = futures::stream::pending().boxed();
+        for suite in [sans_fin, muet] {
+            let r = la_bas_non(Journal { statut: 404, suite }).await;
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        }
+        let suite = futures::stream::iter([b"{}".to_vec()]).boxed();
+        let r = la_bas_non(Journal { statut: 404, suite }).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 }

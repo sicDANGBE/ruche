@@ -24,6 +24,10 @@ const BROKEN: &str = "audit-rompu";
 const TETE: &str = "audit";
 /// Attente du cluster pour une action qui peut se passer de lui.
 const CLUSTER: Duration = Duration::from_secs(1);
+/// Entre deux inscriptions de ce que le cluster ne connaît pas encore.
+const MINUTE: Duration = Duration::from_secs(60);
+/// Après un échec.
+const REPRISE: Duration = Duration::from_secs(1);
 /// Entrées renvoyées au plus par une consultation.
 const LIST_MAX: usize = 1000;
 
@@ -104,6 +108,10 @@ pub trait Trail: Send + Sync {
     fn kept(&self, _ns: &NamespacePath) -> Kept {
         Kept::Locale
     }
+    /// Fichier du journal, et octets déjà confirmés.
+    fn fichier(&self) -> Option<(PathBuf, u64)> {
+        None
+    }
     /// Vérifie le journal jusqu'au dernier point de contrôle et au-delà, en
     /// passant chaque entrée à `f`.
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError>;
@@ -116,6 +124,8 @@ pub struct FileTrail {
     local: Arc<Local>,
     /// Dernier numéro inscrit dans l'état du cluster ; `None` après un échec.
     inscrit: std::sync::Mutex<Option<u64>>,
+    /// Réveille [`Self::rattraper`] après un échec.
+    manque: tokio::sync::Notify,
     log: Mutex<AuditLog>,
     /// Taille et dernière entrée confirmées, lisibles sans attendre une écriture.
     end: std::sync::Mutex<(u64, Option<Checkpoint>)>,
@@ -177,6 +187,7 @@ impl FileTrail {
             state,
             local,
             inscrit: std::sync::Mutex::new(Some(0)),
+            manque: tokio::sync::Notify::new(),
             end: std::sync::Mutex::new((log.len(), log.last())),
             log: Mutex::new(log),
         });
@@ -214,12 +225,27 @@ impl FileTrail {
         ruche_audit::fin(&self.path, len, last)
     }
 
-    /// Dans un cluster, inscrit ce qui ne l'est pas encore.
+    /// Dans un cluster, inscrit ce qui ne l'est pas encore : chaque minute, et
+    /// une seconde après un refus, puis de moins en moins souvent.
     pub async fn rattraper(&self) {
-        let log = self.log.lock().await;
-        let Some(c) = log.last() else { return };
-        if self.state.en_cluster() && self.inscrit() != Some(c.seq) {
-            let _ = self.inscrire(c, true).await;
+        let mut pause = MINUTE;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(pause) => {}
+                // Un seul essai manqué ne laisse pas une minute sans empreinte.
+                () = self.manque.notified(), if pause == MINUTE => {
+                    tokio::time::sleep(REPRISE).await;
+                }
+            }
+            let log = self.log.lock().await;
+            let Some(c) = log.last() else { continue };
+            let du = self.state.en_cluster() && self.inscrit() != Some(c.seq);
+            let manque = du && self.inscrire(c, true).await.is_err();
+            pause = match manque {
+                true if pause == MINUTE => REPRISE * 2,
+                true => (pause * 2).min(MINUTE),
+                false => MINUTE,
+            };
         }
     }
 
@@ -244,6 +270,7 @@ impl FileTrail {
                 Ok(Ok(())) => Ok(()),
                 _ => {
                     *self.inscrit.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.manque.notify_one();
                     return Ok(());
                 }
             }
@@ -290,6 +317,11 @@ impl Trail for FileTrail {
 
     fn commit(&self, e: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>> {
         Box::pin(async { Ok(self.write(e, true).await?.0) })
+    }
+
+    fn fichier(&self) -> Option<(PathBuf, u64)> {
+        let (len, _) = *self.end.lock().unwrap_or_else(|e| e.into_inner());
+        Some((self.path.clone(), len))
     }
 
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError> {
@@ -347,12 +379,7 @@ async fn scan<T: Send + 'static>(
     .await;
     match r {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(coded(
-            StatusCode::CONFLICT,
-            "R1202",
-            e.to_string(),
-            Some("gardez une copie du dossier de données avant toute autre action"),
-        )),
+        Ok(Err(e)) => Err(altere(&e, "du dossier de données")),
         Err(e) => Err(error(
             StatusCode::INTERNAL_SERVER_ERROR,
             e.to_string(),
@@ -361,10 +388,64 @@ async fn scan<T: Send + 'static>(
     }
 }
 
-/// `GET /v1/audit/verify`
-pub(crate) async fn verify(ctx: &ApiContext, id: &Identity) -> Response<Body> {
+fn altere(e: &AuditError, quoi: &str) -> Response<Body> {
+    let aide = format!("gardez une copie {quoi} avant toute autre action");
+    coded(StatusCode::CONFLICT, "R1202", e.to_string(), Some(&aide))
+}
+
+/// Vérification du journal d'une autre machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Verifie {
+    /// Entrées.
+    pub entrees: u64,
+    /// Fois où un journal altéré a été mis de côté.
+    pub ruptures: u64,
+    /// Dernière entrée dont le cluster garde l'empreinte ; elle y est bien.
+    pub garantie: Option<u64>,
+}
+
+impl Verifie {
+    /// Lit et vérifie dans `r` le journal de `nom`, dont le cluster connaît `tete`.
+    pub fn lire(
+        r: &mut dyn std::io::BufRead,
+        nom: &str,
+        tete: Option<Checkpoint>,
+    ) -> Result<Verifie, AuditError> {
+        let mut ruptures = 0;
+        let nom = PathBuf::from(format!("de {nom}"));
+        let vu = ruche_audit::visit_from(r, &nom, tete, &mut |e| {
+            ruptures += u64::from(e.action == BROKEN);
+        })?;
+        Ok(Verifie {
+            entrees: vu.entries,
+            ruptures,
+            garantie: tete.map(|t| t.seq),
+        })
+    }
+}
+
+/// `GET /v1/audit/verify[?noeud=<nom>]`
+pub(crate) async fn verify(ctx: &ApiContext, id: &Identity, query: &str) -> Response<Body> {
     if id.roles.iter().all(|b| !is_admin(id, &b.scope)) {
         return forbidden(id);
+    }
+    let nom = match query.split_once('=') {
+        None if query.is_empty() => None,
+        Some(("noeud", nom)) if !nom.contains('&') => Some(nom),
+        _ => {
+            let msg = "seul le filtre `noeud=<machine>` est admis";
+            return error(StatusCode::BAD_REQUEST, msg, None);
+        }
+    };
+    if let Some(nom) = nom.filter(|n| ctx.noeuds.lister().iter().all(|m| !m.ici || m.nom != *n)) {
+        return match ctx.noeuds.auditer(nom).await {
+            Ok(Ok(v)) => json_body(
+                StatusCode::OK,
+                json!({ "entrees": v.entrees, "ruptures": v.ruptures, "garantie": v.garantie }),
+            ),
+            Ok(Err(e)) => altere(&e, &format!("du dossier de données de {nom}")),
+            Err(e) => crate::noeud::refus(&e),
+        };
     }
     let r = scan(ctx, 0u64, |n, e| *n += u64::from(e.action == BROKEN)).await;
     match r {

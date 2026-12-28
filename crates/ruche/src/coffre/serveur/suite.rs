@@ -152,9 +152,9 @@ impl Coffre {
             true => Demande::default(),
             false => serde_json::from_value(demande).map_err(rate)?,
         };
-        if !self.state.sert() {
+        if self.state.partielle() {
             return Err(rate(
-                "les services ne tournent pas sur cette machine : lancez la commande sur celle qui les porte",
+                "cette machine n'a pas encore reçu tout l'état du cluster : attendez, puis relancez",
             ));
         }
         let ici = self.ici_id()?;
@@ -645,7 +645,6 @@ fn sans_reserve(bilan: &Value) -> bool {
 pub(super) fn vue(node: &StateNode, local: &Local) -> Value {
     let avancement = Avancement::lire(local).ok().flatten();
     let ici = node.vue().map_or(0, |v| v.id);
-    let sert = node.sert();
     let state = node.read();
     let objets = Kind::ALL.iter().filter(|k| **k != Kind::Service);
     let objets = objets.flat_map(|k| state.list(*k, None));
@@ -653,7 +652,7 @@ pub(super) fn vue(node: &StateNode, local: &Local) -> Value {
     json!({
         "nom": nom_machine(&state, ici),
         "cluster": node.en_cluster(),
-        "sert": sert,
+        "sert": !node.partielle(),
         "services": specs(&state).into_iter().map(nom).collect::<Vec<_>>(),
         "objets": objets.collect::<Vec<_>>(),
         "generation": nombre(state.blob(BLOB_GENERATION).unwrap_or_default()),

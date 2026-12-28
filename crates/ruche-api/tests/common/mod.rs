@@ -40,6 +40,7 @@ pub static DONNES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new()
 
 pub struct FakeSealer {
     pub locked: bool,
+    pub temoin: bool,
 }
 
 impl Sealer for FakeSealer {
@@ -68,6 +69,9 @@ impl Sealer for FakeSealer {
     fn copy_password<'a>(&'a self, _: &'a [String], machine: u64) -> CopyPassword<'a> {
         DONNES.lock().unwrap().push(machine);
         Box::pin(async { Ok(COPIES.to_owned().into()) })
+    }
+    fn temoin(&self) -> bool {
+        self.temoin
     }
     fn seal_label(
         &self,
@@ -170,6 +174,8 @@ impl Images for FakeImages {
 }
 
 pub struct Env {
+    /// Vrai : les prochains contextes sont ceux d'un témoin.
+    pub temoin: std::sync::atomic::AtomicBool,
     pub dir: tempfile::TempDir,
     pub socket: PathBuf,
     pub audit: PathBuf,
@@ -562,7 +568,10 @@ impl Env {
     }
 
     pub fn context(&self, identity: Identity, locked: bool) -> ApiContext {
-        let sealer = Arc::new(FakeSealer { locked });
+        let sealer = Arc::new(FakeSealer {
+            locked,
+            temoin: self.temoin.load(SeqCst),
+        });
         let clock = self.clock.clone();
         let clock: ruche_api::Clock = Arc::new(move || clock.load(SeqCst));
         ApiContext {
@@ -622,6 +631,7 @@ pub async fn start_with(
     );
     let clock = Arc::new(AtomicU64::new(NOW));
     let mut env = Env {
+        temoin: false.into(),
         acces: {
             let c = clock.clone();
             ruche_api::Acces::with_clock(Arc::new(move || c.load(SeqCst)))

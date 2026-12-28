@@ -263,12 +263,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     crate::coffre::serveur::demarrage(&state, &local)?;
     let trail = FileTrail::open(&o.data.join("audit.log"), state.clone(), local.clone()).await?;
     let rattrapage = trail.clone();
-    let rattrapage = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            rattrapage.rattraper().await;
-        }
-    });
+    let rattrapage = tokio::spawn(async move { rattrapage.rattraper().await });
     let keyring = Keyring::new(state.clone(), check, o.reserve.clone());
     reprendre(&keyring, &trail).await;
 
@@ -310,11 +305,21 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 local.clone(),
                 keyring.clone(),
                 images.clone(),
-                (cluster.entree(), [cluster.port(), port_admin.subscribe()]),
+                (&cluster, port_admin.subscribe()),
                 bloques,
             )
             .await?,
         );
+    } else if let Ok(amonts) = std::env::var(crate::node::AMONTS) {
+        let essai = crate::node::entree_seule(
+            &o.edge,
+            &amonts,
+            &state,
+            &keyring,
+            &cluster,
+            o.reserve.clone(),
+        )?;
+        machines = Some(tokio::spawn(essai));
     } else {
         machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
             o.edge.https,
@@ -390,6 +395,14 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             }
         }
     });
+    let operator: Arc<dyn ruche_api::Operator> = match &subsystems {
+        Some(n) => n.operator.clone(),
+        None if std::env::var_os(crate::node::AMONTS).is_some() => {
+            Arc::new(crate::node::OperateurEssai(o.data.clone()))
+        }
+        None => Arc::new(NoOperator),
+    };
+    cluster.exploiter(operator.clone(), keyring.clone());
 
     let listener = bind_socket(
         &o.socket,
@@ -414,10 +427,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         disques,
         images: Arc::new(images),
         journal: o.data.clone(),
-        operator: match &subsystems {
-            Some(n) => n.operator.clone(),
-            None => Arc::new(NoOperator),
-        },
+        operator,
         sessions: Arc::default(),
         refusals: Arc::default(),
         sealer: keyring.clone(),
@@ -425,9 +435,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             let own = nix::unistd::geteuid().as_raw();
             let state = state.clone();
             Arc::new(move |uid, _gid| {
-                // Avant la lecture : `sert` lit aussi l'état.
-                let sert = state.sert();
-                crate::people::identity(&state.read(), uid, own, sert)
+                let etat = state.read();
+                crate::people::identity(&etat, uid, own, &state.placement(&etat))
             })
         },
         validate: Arc::new(crate::routes::check),
@@ -460,7 +469,6 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     ruche_journal::info!("arrêt (les conteneurs continuent de tourner)");
     keyring.cloturer();
     cluster.passer_la_main().await;
-    cluster.arreter();
     distant.abort();
     if let Some(m) = machines {
         m.abort();
@@ -472,6 +480,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     if let Some(s) = subsystems {
         s.stop().await;
     }
+    // Après l'entrée : des visiteurs y passent d'une machine à l'autre.
+    cluster.arreter();
     api.abort();
     rattrapage.abort();
     let _ = std::fs::remove_file(&o.socket);

@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use crate::bus::Bus;
 use crate::niveau::{self, Annonce, NIVEAU, PLANCHER, TropTot};
 use crate::pairs::{Appel, Pairs, Reponse, Reseau};
+use crate::placement::Placement;
 use crate::raft::{
     Disk, LOG, LogStore, META, META_NIVEAU, SmMeta, StateMachine, StoredSnapshot, TypeConfig, dec,
     discard, enc, io_err, rewritten,
@@ -36,6 +37,8 @@ use crate::store::{Applied, Command, Snapshot, Store};
 const FILE: &str = "raft.redb";
 /// Clé de [`Place`] ; absente : machine seule, comme avant les clusters.
 const PLACE: &str = "place";
+/// Vrai tant qu'une copie neuve n'a pas tout reçu.
+const PARTIELLE: &str = "partielle";
 /// Entrées gardées après un instantané, pour rattraper une machine absente.
 const GARDEES: u64 = 10_000;
 
@@ -242,6 +245,8 @@ pub struct StateNode {
     perimee: watch::Sender<bool>,
     /// Le maître écrit ce que cette version ne sait pas lire.
     incompris: AtomicBool,
+    /// Copie neuve qui n'a pas encore tout reçu.
+    partielle: AtomicBool,
     /// Clé qui signe les ordres de cette machine.
     identite: RwLock<Option<Arc<Identite>>>,
     /// Dernier numéro d'ordre donné. Tenu jusqu'à la réponse : un ordre arrivé
@@ -463,6 +468,7 @@ impl StateNode {
             bascule: tokio::sync::RwLock::default(),
             perimee: watch::Sender::new(false),
             incompris: AtomicBool::new(false),
+            partielle: AtomicBool::new(false),
             identite: RwLock::default(),
             suite: tokio::sync::Mutex::default(),
             barriere: tokio::sync::Mutex::default(),
@@ -485,6 +491,11 @@ impl StateNode {
             id,
             forme: Forme::Seule,
         });
+        let partielle = disk.get_meta::<bool>(PARTIELLE);
+        let partielle = partielle.map_err(|e| storage(&disk.path, e))?;
+        // Avant que son contenu ne devienne visible.
+        self.partielle
+            .store(partielle == Some(true), Ordering::SeqCst);
         let sm = charger(disk, self.store.clone())?;
         self.monter(sm, place).await
     }
@@ -624,8 +635,9 @@ impl StateNode {
                 id,
                 forme: Forme::Cluster { temoin },
             };
-            ouvrir_disque(&neuf)?
-                .put_meta(PLACE, &place)
+            let disk = ouvrir_disque(&neuf)?;
+            disk.put_meta(PLACE, &place)
+                .and_then(|()| disk.put_meta(PARTIELLE, &true))
                 .map_err(|e| storage(&neuf, e))
         };
         preparer()?;
@@ -639,6 +651,24 @@ impl StateNode {
         };
         let fait = remplacer().map_err(|e| storage(&self.dossier, e));
         self.rouvrir(id, fait).await
+    }
+
+    /// Cette copie est entière si elle a appliqué l'entrée `derniere`, la
+    /// dernière du maître. Avant, ce qu'elle dit des services est ancien ou
+    /// incomplet : voir [`StateNode::placement`].
+    pub fn completer(&self, derniere: u64) -> Result<(), StateError> {
+        let m = self.moteur()?;
+        if !self.partielle.load(Ordering::SeqCst) || self.vue()?.appliquee < derniere {
+            return Ok(());
+        }
+        m.sm.disk.put_meta(PARTIELLE, &false).map_err(raft_err)?;
+        self.partielle.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Vrai tant qu'une copie neuve n'a pas tout reçu.
+    pub fn partielle(&self) -> bool {
+        self.partielle.load(Ordering::SeqCst)
     }
 
     /// Reprend l'état d'avant le cluster ; faux s'il n'y en a pas, et alors
@@ -978,6 +1008,13 @@ impl StateNode {
         raft.trigger().elect(true).await.map_err(raft_err)
     }
 
+    /// Vrai si toutes les machines savent lire cette commande ; ne l'écrit pas.
+    pub fn admet(&self, cmd: &Command) -> Result<(), StateError> {
+        let moi = self.moteur()?.place.id;
+        niveau::preparer(&self.read(), moi, cmd)?;
+        Ok(())
+    }
+
     /// Écrit une commande : validée par Raft, écrite sur disque, puis appliquée.
     ///
     /// Une nouveauté que toutes les machines savent lire monte d'abord le
@@ -1061,19 +1098,18 @@ impl StateNode {
         }
     }
 
-    /// Vrai si les services sans machine désignée tournent ici : cette machine
-    /// est seule, ou c'est elle qui a créé le cluster.
-    pub fn sert(&self) -> bool {
-        self.sert_dans(&self.read())
-    }
-
-    fn sert_dans(&self, etat: &Store) -> bool {
-        match self.moteur().map(|m| m.place) {
-            Ok(Place {
-                forme: Forme::Cluster { .. },
-                id,
-            }) => Registre::lire(etat).is_some_and(|r| r.fondateur == id),
-            _ => true,
+    /// Ce que cette machine fait tourner. `etat` : le sien.
+    pub fn placement(&self, etat: &Store) -> Placement {
+        let Ok(place) = self.moteur().map(|m| m.place) else {
+            return Placement::Inconnu;
+        };
+        match (place.forme, Registre::lire(etat)) {
+            (Forme::Seule, _) => Placement::Seule,
+            (_, Some(registre)) if !self.partielle() => Placement::Cluster {
+                moi: place.id,
+                registre,
+            },
+            _ => Placement::Inconnu,
         }
     }
 
@@ -1088,7 +1124,15 @@ impl StateNode {
         let etat = self.read();
         let ici = (self.en_cluster()).then(|| lire_tete(&etat, id)).flatten();
         // Celle d'avant le cluster appartient à la machine qui l'a créé.
-        ici.or_else(|| etat.audit_head().filter(|_| self.sert_dans(&etat)))
+        ici.or_else(|| {
+            etat.audit_head()
+                .filter(|_| self.placement(&etat).ici(None))
+        })
+    }
+
+    /// Celle du journal d'une autre machine du cluster.
+    pub fn tete_audit_de(&self, id: u64) -> Option<(u64, [u8; 32])> {
+        lire_tete(&self.read(), id)
     }
 
     /// Inscrit la dernière entrée du journal d'audit de cette machine. Un

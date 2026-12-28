@@ -141,6 +141,7 @@ La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
+| `node` | nom | aucun | machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md). |
 | `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste. |
 | `type` | choix | aucun | le service a-t-il des données à garder ? Sans ce champ, un service avec un volume à garder est `stateful`, les autres `stateless`. `"stateless"` : rien à garder ; refusé avec un volume qui n'est pas `ephemere`, ou avec `[sauvegarde]`. `"stateful"` : des données à garder |
 | `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. Sans lui, l'image décide. Le changer relance l'instance. |
@@ -421,7 +422,8 @@ Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
-| `uid` | entier | obligatoire sans `cles` | numéro du compte Linux (`id -u alice`), unique, différent de 0 |
+| `uid` | entier | obligatoire sans `cles` | numéro du compte Linux (`id -u alice`), unique sur sa machine, différent de 0 |
+| `node` | nom | aucun | machine du cluster où est ce compte. Sans lui : celle qui a créé le cluster. |
 | `cles` | liste de textes | obligatoire sans `uid` | clés publiques données par `ruche cle` sur ses postes, 8 au plus, pour administrer à distance ; une clé n'appartient qu'à une personne |
 
 ## `droit`

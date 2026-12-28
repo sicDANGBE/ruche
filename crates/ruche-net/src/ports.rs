@@ -68,6 +68,11 @@ impl PortRange {
         Ok(port)
     }
 
+    /// Port déjà attribué à cette porte.
+    pub fn port(&self, porte: &ObjectKey) -> Option<u16> {
+        self.assigned.get(&porte.to_string()).copied()
+    }
+
     /// Libère le port d'une porte supprimée.
     pub fn release(&mut self, porte: &ObjectKey) {
         self.assigned.remove(&porte.to_string());

@@ -44,7 +44,13 @@ async fn wrong_first_code_does_not_enrol() {
     let (s, r) = call(&c, "POST", "/v1/mfa/confirmation", bad).await;
     assert_eq!((s, r["code"].as_str()), (403, Some("R1113")), "{r}");
     let now = NOW;
-    let mfa = Mfa::new(env.state.clone(), Arc::new(FakeSealer { locked: false }));
+    let mfa = Mfa::new(
+        env.state.clone(),
+        Arc::new(FakeSealer {
+            locked: false,
+            temoin: false,
+        }),
+    );
     let code = code_of(v["secret"].as_str().unwrap(), now);
     let e = mfa.verify(&"alice".parse().unwrap(), &code).await;
     assert_eq!(e.unwrap_err().code(), "R1112", "pas encore enrôlée");
@@ -60,7 +66,10 @@ async fn lock_survives_restart() {
     let later = NOW + 60;
     // Une instance neuve n'a en mémoire rien de la précédente.
     let mfa = || {
-        let sealer = Arc::new(FakeSealer { locked: false });
+        let sealer = Arc::new(FakeSealer {
+            locked: false,
+            temoin: false,
+        });
         Mfa::with_clock(env.state.clone(), sealer, Arc::new(move || later))
     };
     let name = "alice".parse().unwrap();
@@ -88,7 +97,10 @@ async fn used_code_is_remembered_across_restart() {
     let later = NOW + 60;
     let good = code_of(&secret, later);
     let mfa = || {
-        let sealer = Arc::new(FakeSealer { locked: false });
+        let sealer = Arc::new(FakeSealer {
+            locked: false,
+            temoin: false,
+        });
         Mfa::with_clock(env.state.clone(), sealer, Arc::new(move || later))
     };
     let name = "alice".parse().unwrap();
@@ -156,7 +168,13 @@ async fn deleting_a_person_forgets_their_second_factor() {
     root.request("DELETE", "/v1/objects/personne/plateforme/alice", None, &[])
         .await
         .unwrap();
-    let mfa = Mfa::new(env.state.clone(), Arc::new(FakeSealer { locked: false }));
+    let mfa = Mfa::new(
+        env.state.clone(),
+        Arc::new(FakeSealer {
+            locked: false,
+            temoin: false,
+        }),
+    );
     let e = mfa
         .verify(&"alice".parse().unwrap(), &code_of(&secret, 0))
         .await;

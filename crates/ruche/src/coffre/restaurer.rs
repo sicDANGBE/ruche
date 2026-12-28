@@ -35,7 +35,7 @@ use super::reprise::{self, Echange, Garde, Gardee, Issue, Lieux, Neufs, Reprise,
 use super::serveur::Source;
 use super::service::{
     BATTEMENT, Coffre, Enfant, Fiche, cle_objet, destinations, disques, est_une_base, interne,
-    nom_depot, nom_machine, refus, refusee, rien, tube,
+    nom_depot, nom_machine, refus, refusee, tube,
 };
 use super::{Echec, cle};
 use crate::keyring;
@@ -639,11 +639,9 @@ impl Coffre {
     }
 
     pub(super) fn service(&self, k: &ObjectKey) -> Result<ServiceSpec, Echec> {
-        if !self.state.sert() {
-            return Err(rien("les services ne tournent pas sur cette machine"));
-        }
-        match self.state.read().get(k).map(|v| &v.value) {
-            Some(Object::Service(s)) => Ok(s.clone()),
+        let state = self.state.read();
+        match state.get(k).map(|v| &v.value) {
+            Some(Object::Service(s)) => self.d_ici(&state, s).map(|()| s.clone()),
             _ => Err(Echec::new(
                 "R1726",
                 format!(

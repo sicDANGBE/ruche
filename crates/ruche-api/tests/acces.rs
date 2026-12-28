@@ -64,6 +64,8 @@ async fn changing_remotely_needs_a_phone_code_reading_does_not() {
         ("POST", "/v1/noeuds"),
         ("DELETE", "/v1/noeuds/n1"),
         ("PUT", "/v1/noeuds/n1/port"),
+        ("PUT", "/v1/noeuds/n1/role"),
+        ("PUT", "/v1/noeuds/n1/entree"),
         ("POST", "/v1/rejoindre"),
         ("DELETE", "/v1//rejoindre"),
     ] {
@@ -132,6 +134,20 @@ async fn locked_node_answers_only_status_and_unlock_remotely() {
         let (s, v) = call(&c, m, p, Value::Null).await;
         assert_eq!((s, &v["code"]), (503, &json!("R1801")), "{m} {p}");
     }
+}
+
+/// Un témoin n'aura jamais la clé maître : l'inviter à la donner serait faux.
+#[tokio::test]
+async fn a_witness_is_read_remotely_and_never_changed() {
+    let env = start(admin(), true).await;
+    env.temoin.store(true, SeqCst);
+    let c = env.listen_remote("k1", chef(), true);
+    for p in ["/v1/status", "/v1/objects/service", "/v1/audit"] {
+        assert_eq!(call(&c, "GET", p, Value::Null).await.0, 200, "{p}");
+    }
+    let (s, v) = apply(&c, "s", &service_toml("a/x", "web")).await;
+    assert_eq!((s, &v["code"]), (401, &json!("R1800")));
+    assert_ne!(donner(&c, "123456").await.0, 200);
 }
 
 #[tokio::test]

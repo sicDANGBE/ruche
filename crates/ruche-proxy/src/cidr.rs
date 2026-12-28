@@ -45,6 +45,11 @@ impl Cidr {
         prefix: 0,
     };
 
+    /// Vrai si toutes les adresses y sont.
+    pub fn tout(&self) -> bool {
+        self.prefix == 0
+    }
+
     /// Vrai si `ip` est dans le réseau.
     pub fn contains(&self, ip: IpAddr) -> bool {
         let ip = canon(ip);

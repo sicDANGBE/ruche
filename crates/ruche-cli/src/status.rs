@@ -78,6 +78,13 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
     if v["verrouille"].as_bool() == Some(true) {
         println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");
     }
+    let manque = v["manque"].as_array().map_or(0, Vec::len);
+    if manque > 0 {
+        println!("⚠ {manque} secret(s), volume(s) ou certificat(s) attendus d'une autre machine");
+        println!(
+            "  l'une des machines de confiance doit être reliée et déverrouillée : `ruche node`"
+        );
+    }
     let bad = problems(&v);
     if bad > 0 {
         let s = if bad > 1 { "s" } else { "" };
@@ -105,11 +112,21 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
     }
     let name = |s: &Value| format!("{}/{}", text(&s["namespace"]), text(&s["nom"]));
     let width = all.iter().map(|s| name(s).len()).max().unwrap_or(0).max(7);
-    println!("\n{:<width$}  {:<14}  INSTANCES", "SERVICE", "ÉTAT");
+    // Hors d'un cluster, aucun service ne nomme de machine.
+    let col = all.iter().filter_map(|s| s["machine"].as_str());
+    let col = col.map(|m| m.chars().count().max(7)).max();
+    let machine = |m: &str| col.map_or(String::new(), |l| format!("{m:<l$}  "));
+    println!(
+        "\n{:<width$}  {}{:<14}  INSTANCES",
+        "SERVICE",
+        machine("MACHINE"),
+        "ÉTAT"
+    );
     for s in all {
         let stopped = s["arrete"].as_str();
         let present = s["instances"].as_array().is_some_and(|i| !i.is_empty());
         let state = match stopped {
+            None if s["invisible"] == true => "inconnu",
             Some(_) if present => "arrêt en cours",
             Some(_) => "arrêté",
             None if s["pretes"].as_u64().unwrap_or(0) > 0 => "prêt",
@@ -119,13 +136,30 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
             .as_array()
             .into_iter()
             .flatten()
-            .map(|i| format!("{} ({})", text(&i["id"]), text(&i["etat"])))
+            .map(|i| {
+                // Pendant un changement de machine, les deux le font tourner.
+                let ailleurs = i["machine"].as_str().filter(|m| s["machine"] != **m);
+                let sur = ailleurs.map_or(String::new(), |m| format!(", encore sur {m}"));
+                format!("{} ({}{sur})", text(&i["id"]), text(&i["etat"]))
+            })
             .collect();
         let instances = match instances.is_empty() {
+            true if s["invisible"] == true => "?".to_owned(),
             true => "aucune".to_owned(),
             false => instances.join(", "),
         };
-        println!("{:<width$}  {state:<14}  {instances}", name(s));
+        println!(
+            "{:<width$}  {}{state:<14}  {instances}",
+            name(s),
+            machine(text(&s["machine"]))
+        );
+        if let Some(depuis) = s["vu_il_y_a"].as_u64() {
+            println!(
+                "  ↳ {} ne répond pas : c'est son état d'il y a {}",
+                text(&s["machine"]),
+                crate::noeud::duree(depuis)
+            );
+        }
         if let Some(by) = stopped {
             let (ns, n) = (text(&s["namespace"]), text(&s["nom"]));
             println!("  ↳ arrêté par {by} ; `ruche start {n} -n {ns}` le relance");
@@ -133,6 +167,9 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
         // Le message peut citer l'application ou un registre.
         let why = match s["message"].as_str() {
             Some(m) => Some(m),
+            None if s["invisible"] == true => {
+                Some("sa machine n'a rien dit : regardez depuis elle, ou `ruche node`")
+            }
             None if s["connu"] == false && stopped.is_none() => {
                 Some("pas encore pris en charge par le nœud")
             }

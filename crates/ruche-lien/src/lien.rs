@@ -30,7 +30,9 @@ const ACCUEIL: Duration = Duration::from_secs(10);
 /// Temps laissé à une connexion déjà là pour prouver qu'elle vit encore.
 const PREUVE: Duration = Duration::from_secs(3);
 /// Validité d'une demande de rappel.
-const RAPPEL: Duration = Duration::from_secs(10);
+const RAPPEL: Duration = Duration::from_secs(4);
+/// Ouverture d'un flux en appelant l'autre machine, toutes adresses comprises.
+const DIRECT: Duration = Duration::from_secs(4);
 /// Au-delà, une connexion est tenue pour stable : les délais repartent de 1 s.
 const STABLE: Duration = Duration::from_secs(30);
 /// Appels d'une même machine servis en même temps. Au-delà, ses messages
@@ -41,7 +43,8 @@ const OCTETS: u32 = 4 * MAX_CORPS as u32;
 /// Rappels en cours vers une même machine.
 const RAPPELS: usize = 32;
 /// Flux ouverts en même temps par une même machine ; les suivants sont coupés.
-const FLUX: usize = 1024;
+/// Chaque visiteur transmis en est un.
+const FLUX: usize = 8192;
 
 /// Délai avant le nouvel essai qui suit `echecs` échecs : 1, 2, 4… 60 s.
 fn delai_rappel(echecs: u32) -> Duration {
@@ -183,7 +186,11 @@ struct Interieur {
     /// Machines retirées à qui on parle une dernière fois.
     adieux: Mutex<HashSet<ClePublique>>,
     rappels: Mutex<HashMap<[u8; 32], Rendezvous>>,
+    /// Adresse qui a répondu la dernière fois, essayée en premier.
+    bonnes: Mutex<HashMap<ClePublique, String>>,
     presences: watch::Sender<BTreeMap<u64, Presence>>,
+    /// Vrai si le dernier flux s'est ouvert en appelant cette machine.
+    directes: Mutex<HashMap<ClePublique, bool>>,
     /// Le registre ou les connexions ont changé.
     reveil: Notify,
     arret: watch::Sender<bool>,
@@ -232,6 +239,8 @@ impl Lien {
             admises: Mutex::default(),
             adieux: Mutex::default(),
             rappels: Mutex::default(),
+            bonnes: Mutex::default(),
+            directes: Mutex::default(),
             presences: watch::Sender::default(),
             reveil: Notify::new(),
             arret: watch::Sender::new(false),
@@ -309,25 +318,49 @@ impl Lien {
         }
         let i = &self.0;
         let m = i.machine(id).ok_or(LienError::Absente)?;
-        if !m.adresses.is_empty()
-            && let Ok(mut s) = joindre(&i.moi, m.cle, &m.adresses, false).await
-        {
-            let o = Ouverture::Flux {
-                corps: ouverture.clone(),
+        let c = i.active(id);
+        // Reliée par son appel, elle n'est peut-être pas joignable : lui
+        // demander de rappeler, sauf si l'appeler a marché la dernière fois.
+        let appelle = c.as_ref().is_some_and(|c| c.par == id);
+        let direct = verrou(&i.directes).get(&m.cle).copied().unwrap_or(!appelle);
+        for direct in [direct, !direct] {
+            let essai = async {
+                match (direct, &c) {
+                    (true, _) if m.adresses.is_empty() => Err(LienError::Absente),
+                    (true, _) => {
+                        let r = timeout(DIRECT, i.ouvrir(&m, &ouverture)).await;
+                        r.unwrap_or(Err(LienError::SansReponse))
+                    }
+                    (false, Some(c)) => self.rappel(id, c, &ouverture).await,
+                    (false, None) => Err(LienError::Absente),
+                }
             };
-            if trame::envoyer(&mut s, &o).await.is_ok() {
-                return Ok(Flux::nouveau(s, i.encore(m.cle)));
+            // Un visiteur attend : l'autre voie a aussi son tour.
+            if let Ok(f) = essai.await {
+                verrou(&i.directes).insert(m.cle, direct);
+                return Ok(f);
             }
         }
-        let c = i.active(id).ok_or(LienError::Absente)?;
+        Err(if c.is_some() {
+            LienError::SansReponse
+        } else {
+            LienError::Absente
+        })
+    }
+
+    /// Demande à la machine `id` d'ouvrir elle-même le flux.
+    async fn rappel(&self, id: u64, c: &Connexion, ouverture: &[u8]) -> Result<Flux, LienError> {
+        let i = &self.0;
         let mut jeton = [0u8; 32];
         SystemRandom::new()
             .fill(&mut jeton)
             .map_err(|_| LienError::Tls("tirage impossible".into()))?;
         let (tx, rx) = oneshot::channel();
         verrou(&i.rappels).insert(jeton, (id, tx));
+        // Retiré aussi quand le visiteur part avant la réponse.
+        let _attendu = Attendu(i, jeton);
         let demande = Trame {
-            corps: [&jeton[..], &ouverture].concat(),
+            corps: [&jeton[..], ouverture].concat(),
             ..Trame::vide(0, Genre::DemandeFlux)
         };
         let r = timeout(RAPPEL, async {
@@ -335,8 +368,16 @@ impl Lien {
             rx.await.ok()
         })
         .await;
-        verrou(&i.rappels).remove(&jeton);
         r.ok().flatten().ok_or(LienError::SansReponse)
+    }
+}
+
+/// Rappel demandé, oublié quand plus personne ne l'attend.
+struct Attendu<'a>(&'a Interieur, [u8; 32]);
+
+impl Drop for Attendu<'_> {
+    fn drop(&mut self) {
+        verrou(&self.0.rappels).remove(&self.1);
     }
 }
 
@@ -352,6 +393,35 @@ impl Interieur {
     /// La machine `id`, si c'est encore elle au bout de cette connexion.
     fn admise_par(&self, id: u64, c: &Connexion) -> Option<Machine> {
         self.machine(id).filter(|m| m.cle == c.cle)
+    }
+
+    /// Ouvre un flux en appelant cette machine.
+    async fn ouvrir(&self, m: &Machine, ouverture: &[u8]) -> Result<Flux, LienError> {
+        let mut s = self.joindre(m, false).await?;
+        let o = Ouverture::Flux {
+            corps: ouverture.to_vec(),
+        };
+        let envoi = trame::envoyer(&mut s, &o).await;
+        envoi.map_err(|_| LienError::Absente)?;
+        Ok(Flux::nouveau(s, self.encore(m.cle)))
+    }
+
+    /// Appelle cette machine, à l'adresse qui a déjà répondu d'abord.
+    async fn joindre(&self, m: &Machine, prioritaire: bool) -> Result<TlsMachine, LienError> {
+        let bonne = verrou(&self.bonnes).get(&m.cle).cloned();
+        let bonne = bonne.filter(|b| m.adresses.contains(b));
+        let r = joindre(&self.moi, m.cle, bonne.as_ref(), &m.adresses, prioritaire).await;
+        let mut bonnes = verrou(&self.bonnes);
+        match r {
+            Ok((s, adresse)) => {
+                bonnes.insert(m.cle, adresse);
+                Ok(s)
+            }
+            Err(e) => {
+                bonnes.remove(&m.cle);
+                Err(e)
+            }
+        }
     }
 
     fn active(&self, id: u64) -> Option<Arc<Connexion>> {
@@ -465,7 +535,7 @@ impl Interieur {
     }
 
     async fn appeler_machine(self: Arc<Self>, moi: u64, m: &Machine) -> Result<(), LienError> {
-        let mut s = joindre(&self.moi, m.cle, &m.adresses, true).await?;
+        let mut s = self.joindre(m, true).await?;
         let o = Ouverture::Controle {
             protocole: PROTOCOLE,
             version: self.version.clone(),
@@ -762,7 +832,7 @@ impl Interieur {
                 };
                 tokio::spawn(async move {
                     let _place = place;
-                    let Ok(mut s) = joindre(&moi.moi, m.cle, &m.adresses, false).await else {
+                    let Ok(mut s) = moi.joindre(&m, false).await else {
                         return;
                     };
                     if trame::envoyer(&mut s, &Ouverture::Rappel { jeton })

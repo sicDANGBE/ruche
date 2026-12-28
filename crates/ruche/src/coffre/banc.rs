@@ -99,6 +99,10 @@ fn appreter(s: &ServiceSpec, secrets: &impl Secrets) -> Result<Apprete, Echec> {
     let secret = |nom: &Name| {
         secrets.resolve(&s.namespace, nom).map_err(|e| match e {
             SecretError::Locked => Echec::new("R1400", "Ruche est verrouillé"),
+            SecretError::Awaited => Echec::new(
+                "R1400",
+                "cette machine attend ses secrets d'une machine déverrouillée",
+            ),
             SecretError::Missing => rate(format!("secret `{nom}` absent")),
         })
     };

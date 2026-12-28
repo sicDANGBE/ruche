@@ -22,6 +22,10 @@ pub(super) struct Offre {
     pub refaire: bool,
     /// Registre que suit le maître.
     pub registre: Registre,
+    /// Dernière entrée du journal du maître : la copie est entière une fois
+    /// qu'elle l'a. Absente d'un maître en 0.4.
+    #[serde(default)]
+    pub derniere: Option<u64>,
 }
 
 /// Réponse de la copie.
@@ -134,6 +138,25 @@ mod tests {
         assert_eq!(vu(&[e(3, 9)], &[e(3, 8)]), [Some(Fausse); 2]);
         assert_eq!(vu(&[e(3, 9)], &[e(3, 9)]), [Some(MaitreSeul); 2]);
         assert_eq!(vu(&[], &[e(3, 9)]), [None, Some(Fausse)]);
+    }
+
+    /// Une 0.4 encore maître donne sa place à une machine déjà à jour.
+    #[test]
+    fn an_offer_from_0_4_is_understood() {
+        let k = ruche_lien::ClePublique::depuis([1; 32]);
+        let offre = Offre {
+            id: 2,
+            version: "0.4.0".into(),
+            niveau: 1,
+            refaire: false,
+            registre: Registre::nouveau("dsm01".parse().unwrap(), k, vec![]),
+            derniere: Some(7),
+        };
+        let mut v = serde_json::to_value(&offre).unwrap();
+        assert_eq!(v["derniere"], 7);
+        v.as_object_mut().unwrap().remove("derniere");
+        let lue: Offre = serde_json::from_value(v).unwrap();
+        assert_eq!(lue.derniere, None);
     }
 
     #[test]

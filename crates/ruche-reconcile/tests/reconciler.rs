@@ -185,6 +185,7 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         load: None,
         genre: None,
         sauvegarde: None,
+        node: None,
         configs: BTreeMap::new(),
         env_from: vec![],
         config_files: BTreeMap::new(),

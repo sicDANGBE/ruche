@@ -241,7 +241,9 @@ fn controle(
         (method, segs),
         (&Method::GET, ["status"]) | (&Method::POST, ["unlock"])
     );
-    if ctx.sealer.is_locked() && !toujours {
+    // Un témoin n'attend pas la clé maître : on y lit, sans plus, car il ne
+    // peut vérifier aucun code.
+    if ctx.sealer.is_locked() && !ctx.sealer.temoin() && !toujours {
         return Err(coded(
             StatusCode::SERVICE_UNAVAILABLE,
             "R1801",

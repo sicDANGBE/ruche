@@ -80,6 +80,8 @@ pub type ProbeFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 pub enum SecretError {
     /// Ruche est verrouillé : les secrets ne sont pas lisibles.
     Locked,
+    /// Cette machine n'a pas la clé maître : une autre doit le lui donner.
+    Awaited,
     /// Secret absent.
     Missing,
 }
@@ -502,6 +504,10 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             .map_err(|e| match e {
                 SecretError::Locked => Unresolved {
                     message: "en attente : ruche verrouillé (lancez `ruche unlock`)".into(),
+                    problem: false,
+                },
+                SecretError::Awaited => Unresolved {
+                    message: "en attente de ses secrets : aucune machine de confiance déverrouillée ne les a encore donnés".into(),
                     problem: false,
                 },
                 SecretError::Missing => Unresolved {

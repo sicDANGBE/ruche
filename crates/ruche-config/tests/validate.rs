@@ -419,6 +419,24 @@ fn doc(kind: &str, ns: &str, extra: &str) -> String {
     )
 }
 
+/// La machine se lit sans vérifier qu'elle existe : seul le cluster le sait.
+#[test]
+fn a_service_and_a_person_may_name_their_machine() {
+    let lire = |src: &str| match load_str(src).unwrap().object {
+        Object::Service(s) => s.node,
+        Object::Personne(p) => p.node,
+        _ => panic!(),
+    };
+    let a_part = |src: String| src.replace("namespace = ", "node = \"pc\"\nnamespace = ");
+    let alice = doc("personne", "plateforme", "uid = 1001\n");
+    for src in [service(PROBE), alice] {
+        assert_eq!(lire(&src), None);
+        assert_eq!(lire(&a_part(src.clone())), Some("pc".parse().unwrap()));
+        let faux = a_part(src).replace("\"pc\"", "\"Mon PC\"");
+        assert_eq!(codes(&load_str(&faux).unwrap_err()), ["R0111"]);
+    }
+}
+
 #[test]
 fn people_live_in_the_platform_and_are_not_root() {
     let Object::Personne(p) = load_str(&doc("personne", "plateforme", "uid = 1001\n"))
