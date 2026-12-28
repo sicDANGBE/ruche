@@ -41,6 +41,7 @@ pub fn machine(r: Option<&Registre>, node: Option<&Name>) -> Result<Option<u64>,
 pub(crate) fn placer(
     etat: &Store,
     p: &Placement,
+    kind: Kind,
     offres: Option<&[Offre]>,
     s: &mut ServiceSpec,
 ) -> Result<Vec<Command>, Box<Diagnostic>> {
@@ -55,17 +56,16 @@ pub(crate) fn placer(
         }
     };
     let cle = ObjectKey {
-        kind: Kind::Service,
+        kind,
         namespace: s.namespace.clone(),
         name: s.name.clone(),
     };
-    let avant = match etat.get(&cle).map(|v| &v.value) {
-        Some(Object::Service(a)) => Some(a),
-        _ => None,
-    };
+    // Une tâche garde ses résultats sur sa machine : Ruche ne l'en change pas.
+    let fixe = kind == Kind::Tache || s.attache();
+    let avant = etat.get(&cle).and_then(|v| v.value.programme());
     let place = avant.and_then(|a| p.de(etat, a));
     let de = place.and_then(|p| p.machine);
-    if s.attache()
+    if fixe
         && let (Some(a), Some(la)) = (avant, place)
         && let (Some(sert), Some(machine)) = (la.quitte, la.machine)
         && !a.attache()
@@ -92,7 +92,7 @@ pub(crate) fn placer(
             return Err(Box::new(Diagnostic::error("R1536", msg).help(aide)));
         }
     }
-    if s.node.is_none() && s.attache() {
+    if s.node.is_none() && fixe {
         s.node = match (avant, de) {
             // Sa machine est sortie du cluster : il attend qu'on en choisisse une.
             (Some(a), None) => {
@@ -106,7 +106,7 @@ pub(crate) fn placer(
         .and_then(|i| Some(r.numero(i)?.nom.clone()));
     }
     let nommee = machine(Some(r), s.node.as_ref())?;
-    let vers = match (s.se_place(), offres) {
+    let vers = match (!fixe && s.se_place(), offres) {
         (true, Some(offres)) => choix(etat, p, offres, s, avant, de)?,
         _ => nommee,
     };
@@ -115,7 +115,7 @@ pub(crate) fn placer(
     };
     let (ns, nom) = (&s.namespace, &s.name);
     let mut ecrire = Vec::new();
-    let voulu = (s.se_place() && Some(vers) != nommee).then_some(vers);
+    let voulu = (!fixe && s.se_place() && Some(vers) != nommee).then_some(vers);
     if ruche_state::choisie(etat, r, s) != voulu {
         ecrire.push(Command::choisir(ns, nom, voulu));
     }
@@ -125,7 +125,7 @@ pub(crate) fn placer(
         // ancien, ou volume ajouté en route.
         let sert = place.and_then(|p| p.quitte);
         let interdit = sert.is_some_and(|id| interdite(r, s, id));
-        if en_trajet && (avant.is_none() || s.attache() || interdit) {
+        if en_trajet && (avant.is_none() || fixe || interdit) {
             ecrire.push(Command::arrive(ns, nom));
         }
         return Ok(ecrire);
@@ -139,6 +139,13 @@ pub(crate) fn placer(
             "gardez `node = \"{la}\"`. Pour changer de machine : copiez ses données, supprimez le service, déclarez-le ailleurs, puis rechargez-les (`ruche load`)"
         );
         return Err(Box::new(Diagnostic::error("R1527", msg).help(aide)));
+    }
+    // Rien ne sert pendant qu'une autre démarre : elle change d'un coup.
+    if kind == Kind::Tache {
+        if en_trajet {
+            ecrire.push(Command::arrive(ns, nom));
+        }
+        return Ok(ecrire);
     }
     // Celle qui sert encore, si un premier changement n'est pas fini.
     let sert = place.and_then(|p| p.sert()).unwrap_or(de);
@@ -198,6 +205,28 @@ fn choix(
             )),
         )),
     }
+}
+
+/// Une tâche et un service du même nom : `ruche logs` ou `ruche stop` ne
+/// sauraient pas lequel choisir.
+pub(crate) fn homonyme(etat: &Store, o: &Object) -> Option<Diagnostic> {
+    let cle = o.key();
+    let (autre, dit) = match cle.kind {
+        Kind::Service => (Kind::Tache, "une tâche"),
+        Kind::Tache => (Kind::Service, "un service"),
+        _ => return None,
+    };
+    let autre = ObjectKey { kind: autre, ..cle };
+    etat.get(&autre)?;
+    let msg = format!(
+        "{dit} de `{}` s'appelle déjà `{}`",
+        autre.namespace, autre.name
+    );
+    let aide = format!(
+        "choisissez un autre nom, ou supprimez l'autre d'abord : `ruche delete {} {} -n {}`",
+        autre.kind, autre.name, autre.namespace
+    );
+    Some(Diagnostic::error("R0833", msg).help(aide))
 }
 
 /// Avertit que personne ne fera tourner ce service.
@@ -301,7 +330,7 @@ mod tests {
             moi: 1,
             registre: r.clone(),
         };
-        let c = placer(etat, &p, Some(&[]), &mut s)?;
+        let c = placer(etat, &p, Kind::Service, Some(&[]), &mut s)?;
         for c in &c {
             etat.apply(c.clone());
         }
@@ -323,15 +352,21 @@ mod tests {
             Some("machines du cluster : dsm01, pc, ionos")
         );
         let mut s = service(Some("pc"), "");
-        let e = placer(&etat, &Placement::Seule, None, &mut s).unwrap_err();
+        let e = placer(&etat, &Placement::Seule, Kind::Service, None, &mut s).unwrap_err();
         assert!(e.code == "R1526" && e.message.contains("pas dans un cluster"));
         assert_eq!(
-            placer(&etat, &Placement::Seule, None, &mut service(None, "")),
+            placer(
+                &etat,
+                &Placement::Seule,
+                Kind::Service,
+                None,
+                &mut service(None, "")
+            ),
             Ok(vec![])
         );
         // Son état n'est pas encore là : ni « seule », ni écrit sans machine.
         for mut s in [s, service(None, VOLUME)] {
-            let e = placer(&etat, &Placement::Inconnu, None, &mut s).unwrap_err();
+            let e = placer(&etat, &Placement::Inconnu, Kind::Service, None, &mut s).unwrap_err();
             assert_eq!(e.code, "R1535");
         }
     }
@@ -359,7 +394,10 @@ mod tests {
             moi: 1,
             registre: r,
         };
-        assert_eq!(placer(&neuf, &p(r.clone()), Some(&[]), &mut s), Ok(vec![]));
+        assert_eq!(
+            placer(&neuf, &p(r.clone()), Kind::Service, Some(&[]), &mut s),
+            Ok(vec![])
+        );
         assert_eq!(s.node, Some("pc".parse().unwrap()));
     }
 
@@ -457,7 +495,7 @@ mod tests {
             moi: 1,
             registre: r.clone(),
         };
-        for c in placer(etat, &p, Some(&offres(la)), &mut s).unwrap() {
+        for c in placer(etat, &p, Kind::Service, Some(&offres(la)), &mut s).unwrap() {
             etat.apply(c);
         }
         etat.apply(Command::Put(Box::new(Object::Service(s.clone()))));
@@ -495,6 +533,48 @@ mod tests {
         assert_eq!(p.machine, Some(3), "fermée et témoin, mais nommée");
     }
 
+    /// Ses résultats sont sur sa machine : Ruche ne la choisit pas, et elle en
+    /// change d'un coup, sans que deux la lancent.
+    #[test]
+    fn a_task_is_never_placed_by_ruche() {
+        let r = registre();
+        let p = Placement::Cluster {
+            moi: 1,
+            registre: r.clone(),
+        };
+        let mut etat = Store::new(Bus::new(4));
+        // Reste d'un service supprimé, du même nom.
+        let web = service(None, "");
+        etat.apply(Command::choisir(&web.namespace, &web.name, Some(2)));
+        let mut poser = |node: Option<&str>| {
+            let mut s = service(node, "");
+            let ordres = placer(&etat, &p, Kind::Tache, Some(&offres(&[2])), &mut s).unwrap();
+            for c in ordres {
+                etat.apply(c);
+            }
+            let horaire = ruche_config::Horaire {
+                quand: ruche_config::Quand::ToutesLes(std::time::Duration::from_secs(60)),
+                rattrapage: std::time::Duration::ZERO,
+                duree_max: std::time::Duration::from_secs(60),
+            };
+            etat.apply(Command::Put(Box::new(Object::Tache(
+                ruche_config::TacheSpec {
+                    horaire,
+                    programme: s.clone(),
+                },
+            ))));
+            p.de(&etat, &s).unwrap()
+        };
+        let sur = |machine| Place {
+            machine: Some(machine),
+            quitte: None,
+        };
+        assert_eq!(poser(None), sur(1));
+        assert_eq!(poser(Some("pc")), sur(2));
+        assert_eq!(poser(None), sur(2), "`node` oublié : elle reste");
+        assert_eq!(poser(Some("dsm01")), sur(1));
+    }
+
     /// Ses copies sont sur les disques de sa machine : il y reste désormais.
     #[test]
     fn a_saved_service_stays_with_its_backups() {
@@ -528,7 +608,14 @@ mod tests {
             moi: 1,
             registre: r.clone(),
         };
-        let e = placer(&etat, &p, Some(&offres(&[1])), &mut service(None, VOLUME)).unwrap_err();
+        let e = placer(
+            &etat,
+            &p,
+            Kind::Service,
+            Some(&offres(&[1])),
+            &mut service(None, VOLUME),
+        )
+        .unwrap_err();
         assert!(e.code == "R1536" && e.message.contains("« dsm01 » en attendant « pc »"));
         let p = redeclarer(&mut etat, &r, &[1], service(Some("dsm01"), VOLUME));
         assert_eq!((p.machine, p.quitte), (Some(1), None));

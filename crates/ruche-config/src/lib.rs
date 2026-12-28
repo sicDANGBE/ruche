@@ -4,6 +4,7 @@
 
 mod depuis;
 mod diag;
+mod horaire;
 pub mod matrice;
 mod migrate;
 pub mod niveau;
@@ -14,6 +15,7 @@ mod validate;
 
 pub use depuis::inline_files;
 pub use diag::{Diagnostic, Severity, SourceMap};
+pub use horaire::{Horaire, Jour, Quand, fuseau_connu};
 pub use migrate::{Migration, migrations};
 pub use objects::*;
 pub use parse::{MAX_DEPTH, RawDocument, SUPPORTED_APIS, parse_document};

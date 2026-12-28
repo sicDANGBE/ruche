@@ -16,7 +16,7 @@ use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{
     ConfigSpec, Diagnostic, Kind, NamespaceSpec, Object, ObjectKey, SecretSource, ServiceSpec,
-    Severity, SourceMap, load,
+    Severity, SourceMap, TacheSpec, load,
 };
 use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode, Store, ensemble};
@@ -545,12 +545,13 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             crate::acces::dehors(ctx, id, req).await
         }
         (Method::GET, ["status"]) => {
-            let services = crate::services::overview(ctx, id).await;
+            let (services, taches) = crate::services::overview(ctx, id).await;
             json_body(
                 StatusCode::OK,
                 json!({
                     "revision": ctx.state.read().revision(),
                     "services": services,
+                    "taches": taches,
                     "verrouille": ctx.sealer.is_locked() && !ctx.sealer.temoin(),
                     "temoin": ctx.sealer.temoin(),
                     "manque": ctx.sealer.manque(),
@@ -633,7 +634,8 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (
             method,
             [
-                action @ ("logs" | "restart" | "stop" | "start" | "historique" | "revenir"),
+                action @ ("logs" | "restart" | "lancer" | "stop" | "start" | "historique"
+                | "revenir"),
                 ns @ ..,
                 name,
             ],
@@ -647,7 +649,12 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 (Method::POST, "revenir") => {
                     crate::historique::back(ctx, id, &ns, &name, req).await
                 }
-                (Method::POST, "restart") => crate::services::restart(ctx, id, &ns, &name).await,
+                (Method::POST, "restart") => {
+                    crate::services::restart(ctx, id, Kind::Service, &ns, &name).await
+                }
+                (Method::POST, "lancer") => {
+                    crate::services::restart(ctx, id, Kind::Tache, &ns, &name).await
+                }
                 (Method::POST, a @ ("stop" | "start")) => {
                     crate::services::stop_or_start(ctx, id, a == "stop", &ns, &name).await
                 }
@@ -716,7 +723,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/apply, /v1/ensemble, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
+                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/apply, /v1/ensemble, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/lancer/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sante|/sauver|/<nom>[/auto|/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
             ),
         ),
     }
@@ -794,7 +801,9 @@ pub(crate) async fn record_change(
             json!({ "uid": p.uid, "cles": cles, "robot": p.robot })
         }
         // Ce que le profil d'image a laissé passer, à la demande du service.
-        Some(Object::Service(_)) if !exceptions.is_empty() => json!({ "exceptions": exceptions }),
+        Some(Object::Service(_) | Object::Tache(_)) if !exceptions.is_empty() => {
+            json!({ "exceptions": exceptions })
+        }
         Some(Object::Namespace(n)) => match level_change(ctx, key, n) {
             Some(d) => d,
             None => return record(ctx, id, action, &key.to_string(), Outcome::Ok).await,
@@ -1031,15 +1040,12 @@ pub(crate) async fn declare(
     let levels = |ctx: &ApiContext| ctx.state.read().chain(&key.namespace).len();
     let declared = levels(ctx);
     let mut refused = (ctx.validate)(&ctx.state.read(), &object);
-    if let Object::Service(s) = &object {
+    refused.extend(crate::placer::homonyme(&ctx.state.read(), &object));
+    if object.programme().is_some() {
         // Avant l'image : inutile de la tirer pour une machine inconnue.
-        let mut s = s.clone();
         let offres = offres(ctx).await;
-        refused.extend(
-            placement(ctx, id, offres.as_deref(), &mut s)
-                .err()
-                .map(|d| *d),
-        );
+        let placee = placement(ctx, id, offres.as_deref(), &mut object.clone());
+        refused.extend(placee.err().map(|d| *d));
     }
     let mut exceptions = vec![];
     match &mut object {
@@ -1056,7 +1062,7 @@ pub(crate) async fn declare(
                 Err(d) => refused.push(*d),
             }
         }
-        Object::Service(s) => {
+        Object::Service(s) | Object::Tache(TacheSpec { programme: s, .. }) => {
             let chain = ctx.state.read().chain(&s.namespace);
             match ctx.images.admit(s, &chain).await {
                 Ok(a) => {
@@ -1116,6 +1122,11 @@ pub(crate) async fn declare(
             None,
         );
     }
+    let homonyme = crate::placer::homonyme(&ctx.state.read(), &object);
+    if let Some(d) = homonyme {
+        note(ctx, id, action, &target, Outcome::Refus).await;
+        return conflict(&d);
+    }
     // La section a pu changer depuis : ne pas la défaire.
     if let Some(d) = backup_check(id, &object, stored(ctx, &key).as_ref()) {
         note(ctx, id, action, &target, Outcome::Refus).await;
@@ -1132,10 +1143,10 @@ pub(crate) async fn declare(
             return refuse(shown(refused)).await;
         }
     }
-    if let Object::Service(s) = &object {
+    if object.programme().is_some() {
         let offres = offres(ctx).await;
-        let mut s = s.clone();
-        let essai = match placement(ctx, id, offres.as_deref(), &mut s) {
+        let mut objet = object.clone();
+        let essai = match placement(ctx, id, offres.as_deref(), &mut objet) {
             Ok(essai) => essai,
             // Le cluster a changé depuis le premier contrôle.
             Err(d) => return conflict(&d),
@@ -1145,16 +1156,14 @@ pub(crate) async fn declare(
         for c in essai.avant {
             etat.essayer(c);
         }
-        etat.essayer(Command::Put(Box::new(Object::Service(s.clone()))));
-        warnings.extend(crate::services::overpromised(
-            ctx,
-            &ctx.state.read(),
-            &etat,
-            &s,
-        ));
-        warnings.extend(crate::placer::sans_machine(&etat, &s));
-        warnings.extend(crate::placer::nom_coupe(&etat, &s));
-        warnings.extend(crate::restaurer::unsaved(ctx, &etat, &s));
+        etat.essayer(Command::Put(Box::new(objet.clone())));
+        if let Some(s) = objet.programme() {
+            let avant = ctx.state.read();
+            warnings.extend(crate::services::overpromised(ctx, &avant, &etat, s));
+            warnings.extend(crate::placer::sans_machine(&etat, s));
+            warnings.extend(crate::placer::nom_coupe(&etat, s));
+            warnings.extend(crate::restaurer::unsaved(ctx, &etat, s));
+        }
     }
     if owner.is_some() {
         let (key, value) = ensemble::liberer(&key);
@@ -1216,13 +1225,21 @@ fn placement(
     ctx: &ApiContext,
     id: &Identity,
     offres: Option<&[crate::Offre]>,
-    s: &mut ruche_config::ServiceSpec,
+    objet: &mut Object,
 ) -> Result<Essai, Box<ruche_config::Diagnostic>> {
     let etat = ctx.state.read();
-    let avant = crate::placer::placer(&etat, &ctx.state.placement(&etat), offres, s)?;
+    let kind = objet.key().kind;
+    let avant = match objet.programme_mut() {
+        Some(s) => crate::placer::placer(&etat, &ctx.state.placement(&etat), kind, offres, s)?,
+        None => vec![],
+    };
+    let version = match objet {
+        Object::Service(s) => crate::historique::noter(&etat, s, id),
+        _ => None,
+    };
     Ok(Essai {
         revision: etat.revision(),
-        version: crate::historique::noter(&etat, s, id),
+        version,
         avant,
     })
 }
@@ -1230,23 +1247,22 @@ fn placement(
 /// Essais d'une écriture que d'autres devancent.
 const REPRISES: usize = 20;
 
-/// Écrit un objet. Un service s'écrit d'un coup avec la machine choisie, sur
+/// Écrit un objet. Un service ou une tâche s'écrit d'un coup avec la machine choisie, sur
 /// l'état où elle l'a été : deux machines ne choisissent pas chacune la leur.
 async fn ecrire(ctx: &ApiContext, id: &Identity, object: Object) -> Result<u64, Response<Body>> {
     let cle = object.key();
-    let Object::Service(voulu) = object else {
+    if object.programme().is_none() {
         return match ctx.state.write(Command::Put(Box::new(object))).await {
             Ok(Applied::Put { revision }) => Ok(revision),
             Ok(other) => Err(inattendue(&other)),
             Err(e) => Err(crate::noeud::ecriture_refusee(&e)),
         };
-    };
+    }
     let offres = offres(ctx).await;
     for _ in 0..REPRISES {
-        let mut s = voulu.clone();
-        let essai = placement(ctx, id, offres.as_deref(), &mut s)
+        let mut objet = object.clone();
+        let essai = placement(ctx, id, offres.as_deref(), &mut objet)
             .map_err(|d| coded(StatusCode::CONFLICT, d.code, d.message, d.help.as_deref()))?;
-        let objet = Object::Service(s);
         let (cmd, a_noter) = match essai.avant.is_empty() {
             true => (Command::Put(Box::new(objet)), essai.version),
             false => {
@@ -1487,14 +1503,9 @@ fn list(ctx: &ApiContext, id: &Identity, kind: &str, query: &str) -> Response<Bo
 /// plus redémarrer.
 pub(crate) fn config_users(state: &Store, c: &ConfigSpec) -> Option<Diagnostic> {
     let users: Vec<String> = state
-        .list(Kind::Service, Some(&c.namespace))
-        .into_iter()
-        .filter_map(|v| match &v.value {
-            Object::Service(s) if s.config_names().any(|n| *n == c.name) => {
-                Some(s.name.to_string())
-            }
-            _ => None,
-        })
+        .programmes(Some(&c.namespace))
+        .filter(|s| s.config_names().any(|n| *n == c.name))
+        .map(|s| s.name.to_string())
         .collect();
     if users.is_empty() {
         return None;
@@ -1502,7 +1513,7 @@ pub(crate) fn config_users(state: &Store, c: &ConfigSpec) -> Option<Diagnostic> 
     let msg = format!("`{}` sert à : {}", c.name, users.join(", "));
     Some(
         Diagnostic::error("R0825", msg)
-            .help("retirez-la d'abord de `[configs]` et de `env_de` dans ces services"),
+            .help("retirez-la d'abord de `[configs]` et de `env_de` dans ces objets"),
     )
 }
 

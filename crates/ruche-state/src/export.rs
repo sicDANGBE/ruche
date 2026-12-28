@@ -234,10 +234,10 @@ impl Snapshot {
         };
     }
 
-    /// Nomme `machine` dans chaque service qui y tient et ne la nomme pas.
+    /// Nomme `machine` dans chaque programme qui y tient et ne la nomme pas.
     pub fn nommer_machine(&mut self, machine: &Name) {
         for v in self.objects.values_mut() {
-            if let Object::Service(s) = &mut v.value
+            if let Some(s) = v.value.programme_mut()
                 && s.attache()
             {
                 s.node.get_or_insert_with(|| machine.clone());

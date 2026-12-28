@@ -47,11 +47,11 @@ const ESSAIS: usize = 5;
 pub(super) struct Inventaire {
     /// Ce qu'elle sait lire.
     pub annonce: Option<Annonce>,
-    /// Namespaces, services, secrets, portes et envols.
+    /// Namespaces, services, tâches, secrets, réglages, portes et envols.
     pub objets: Vec<Object>,
     /// Valeur de chaque secret, par clé d'objet.
     pub valeurs: BTreeMap<String, Vec<u8>>,
-    /// Services arrêtés, et par qui.
+    /// Services et tâches arrêtés, et par qui.
     pub arretes: Vec<(NamespacePath, Name, String)>,
     /// Clé des volumes de chaque namespace.
     pub volumes: BTreeMap<String, Vec<u8>>,
@@ -141,11 +141,12 @@ fn conflit(quoi: String, remede: impl Into<String>) -> Conflit {
 
 /// Types d'objets qui suivent une machine. Les autres (personnes, droits,
 /// socle) sont ceux du cluster.
-const REPRIS: [Kind; 6] = [
+const REPRIS: [Kind; 7] = [
     Kind::Namespace,
     Kind::Secret,
     Kind::Config,
     Kind::Service,
+    Kind::Tache,
     Kind::Envol,
     Kind::Porte,
 ];
@@ -190,7 +191,12 @@ fn verifier(inv: &Inventaire) -> Result<(), String> {
     if !inv.valeurs.keys().eq(&secrets) {
         return faux("un secret sans sa valeur");
     }
-    if !(inv.arretes.iter()).all(|(ns, nom, _)| apporte(Kind::Service, ns, nom)) {
+    let programme = |ns: &_, nom: &_| {
+        [Kind::Service, Kind::Tache]
+            .iter()
+            .any(|k| apporte(*k, ns, nom))
+    };
+    if !(inv.arretes.iter()).all(|(ns, nom, _)| programme(ns, nom)) {
         return faux("l'arrêt d'un service qu'elle n'apporte pas");
     }
     if !(inv.exposes.iter()).all(|k| k.kind == Kind::Secret && cles.contains(k)) {
@@ -259,16 +265,29 @@ fn conflits(etat: &Store, de: &Machine, inv: &Inventaire, connus: &PortRange) ->
             ));
             continue;
         }
-        if let Object::Service(s) = o {
+        if let Some(s) = o.programme() {
+            // Un autre type : le même est dit plus haut.
+            if let Some(autre) = etat.cle_programme(&cle.namespace, &cle.name) {
+                out.push(conflit(
+                    format!(
+                        "{} {quoi} s'appelle déjà comme {} du cluster",
+                        article(cle.kind),
+                        article(autre.kind)
+                    ),
+                    "renommez l'un des deux : un service et une tâche ne portent pas le même nom",
+                ));
+                continue;
+            }
             let absent = |c: &ObjectKey| !apportes.contains_key(c) && etat.get(c).is_some();
             if let Some(c) = lus(s).into_iter().find(absent) {
                 out.push(conflit(
                     format!(
-                        "le service {quoi} se sert d'un objet du cluster : {} `{}`",
+                        "{} {quoi} se sert d'un objet du cluster : {} `{}`",
+                        article(cle.kind),
                         article(c.kind),
                         c.name
                     ),
-                    "déclarez cet objet ici sous un autre nom, ou retirez-le du service",
+                    "déclarez cet objet ici sous un autre nom, ou retirez-le de ce qui s'en sert",
                 ));
             }
             // Oubliée après son service : elle enverrait ses visiteurs, et la
@@ -287,15 +306,13 @@ fn conflits(etat: &Store, de: &Machine, inv: &Inventaire, connus: &PortRange) ->
             }
         }
         if matches!(cle.kind, Kind::Secret | Kind::Config) {
-            let services = etat.list(Kind::Service, Some(&cle.namespace)).into_iter();
-            let mut lecteurs = services.filter_map(|v| match &v.value {
-                Object::Service(s) if s.namespace == cle.namespace => Some(s),
-                _ => None,
-            });
+            let mut lecteurs = etat.programmes(Some(&cle.namespace));
             if let Some(s) = lecteurs.find(|s| lus(s).contains(cle)) {
+                let lecteur = etat.cle_programme(&s.namespace, &s.name);
                 out.push(conflit(
                     format!(
-                        "le service `{}` du cluster se servirait de ce qui arrive : {} {quoi}",
+                        "{} `{}` du cluster se servirait de ce qui arrive : {} {quoi}",
+                        article(lecteur.map_or(Kind::Service, |k| k.kind)),
                         s.name,
                         article(cle.kind)
                     ),
@@ -355,7 +372,7 @@ fn conflits(etat: &Store, de: &Machine, inv: &Inventaire, connus: &PortRange) ->
     out
 }
 
-/// Secrets et réglages dont se sert ce service.
+/// Secrets et réglages dont se sert ce service ou cette tâche.
 fn lus(s: &ServiceSpec) -> Vec<ObjectKey> {
     let cle = |kind, n: &Name| ObjectKey {
         kind,
@@ -371,7 +388,7 @@ fn lus(s: &ServiceSpec) -> Vec<ObjectKey> {
 /// Le même objet, sur la machine qui l'apporte.
 fn chez(o: &Object, de: &Machine) -> Object {
     let mut o = o.clone();
-    if let Object::Service(s) = &mut o {
+    if let Some(s) = o.programme_mut() {
         s.node = Some(de.nom.clone());
     }
     o
@@ -380,6 +397,7 @@ fn chez(o: &Object, de: &Machine) -> Object {
 fn article(k: Kind) -> &'static str {
     match k {
         Kind::Service => "le service",
+        Kind::Tache => "la tâche",
         Kind::Secret => "le secret",
         Kind::Config => "la config",
         Kind::Porte => "la porte",
@@ -478,6 +496,10 @@ impl Cluster {
         let (objets, mut laisses) = trier(&self.state.read());
         let service = |o: &Object| match o {
             Object::Service(s) => Some(format!("{}/{}", s.namespace, s.name)),
+            Object::Tache(t) => {
+                let s = &t.programme;
+                Some(format!("{}/{} (tâche)", s.namespace, s.name))
+            }
             _ => None,
         };
         let namespaces = objets.iter().filter(|o| o.key().kind == Kind::Namespace);
@@ -666,7 +688,7 @@ impl Cluster {
             inv.objets = trier(&etat).0;
             for o in &inv.objets {
                 let cle = o.key();
-                if let Object::Service(s) = o
+                if let Some(s) = o.programme()
                     && let Some(par) = etat.stopped(&s.namespace, &s.name)
                 {
                     let arret = (s.namespace.clone(), s.name.clone(), par.to_owned());
@@ -1316,6 +1338,65 @@ mod tests {
     }
 
     /// Une machine piratée n'agit que sur ce qu'elle apporte.
+    #[test]
+    fn a_task_follows_its_machine_like_a_service() {
+        let maison = ns("maison", "");
+        let menage = |fin: &str| {
+            objet(&format!(
+                "kind = \"tache\"\nname = \"menage\"\nnamespace = \"maison\"\n[horaire]\ntoutes_les = \"1h\"\n[image]\nref = \"docker.io/x/y@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n{fin}",
+                "0".repeat(64)
+            ))
+        };
+        let (mut etat, pc) = cluster(&[]);
+        assert!(!sert(&etat, None));
+        etat.apply(Command::Put(Box::new(maison.clone())));
+        etat.apply(Command::Put(Box::new(menage(""))));
+        assert!(sert(&etat, None));
+        let (repris, laisses) = trier(&etat);
+        assert_eq!((repris.len(), laisses.len()), (2, 0), "{laisses:?}");
+        let ici = chez(&menage(""), &pc);
+        let node = ici.programme().and_then(|s| s.node.as_ref());
+        assert_eq!(node, Some(&pc.nom));
+        let arret = ("maison".parse().unwrap(), "menage".parse().unwrap());
+        let inv = Inventaire {
+            annonce: Some(Annonce::ici()),
+            objets: repris,
+            arretes: vec![(arret.0, arret.1, "x".into())],
+            ..Inventaire::default()
+        };
+        verifier(&inv).unwrap();
+
+        assert_eq!(vus(&[], &[maison.clone(), menage("")]), []);
+        let m = maison.clone();
+        un(
+            &[m.clone(), menage("")],
+            &[m.clone(), menage("")],
+            "la tâche `menage` de `maison` existe déjà dans le cluster",
+            "ruche delete tache menage -n maison",
+        );
+        // Un service et une tâche ne portent pas le même nom.
+        let service = service("maison", "menage", "");
+        for (la, ici) in [(&service, &menage("")), (&menage(""), &service)] {
+            let c = vus(&[m.clone(), la.clone()], &[m.clone(), ici.clone()]);
+            assert_eq!(c.len(), 1, "{c:#?}");
+            assert!(c[0].quoi.contains("s'appelle déjà comme"), "{c:#?}");
+        }
+        let lit = menage("[env]\nMDP = { secret = \"mdp\" }\n");
+        let mdp = secret("maison", "mdp");
+        un(
+            &[m.clone(), mdp.clone()],
+            &[m.clone(), lit.clone()],
+            "la tâche `menage` de `maison` se sert d'un objet du cluster : le secret `mdp`",
+            "retirez",
+        );
+        un(
+            &[m.clone(), lit],
+            &[m, mdp],
+            "la tâche `menage` du cluster se servirait de ce qui arrive : le secret `mdp`",
+            "autre nom",
+        );
+    }
+
     #[test]
     fn an_inventory_names_only_what_it_brings() {
         let bon = || {

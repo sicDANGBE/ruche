@@ -231,6 +231,10 @@ mod tests {
             objet(
                 "kind = \"config\"\nnamespace = \"a/x\"\n[fichiers]\n\"a.conf\" = \"x\"\n[valeurs]\nA = \"1\"\n",
             ),
+            objet(&format!(
+                "kind = \"tache\"\nnamespace = \"a/y\"\n[horaire]\nheure = \"03:00\"\nfuseau = \"UTC\"\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n",
+                "0".repeat(64)
+            )),
             // En dernier : ensuite, un ordre sans signature est écarté.
             r.fondation(),
         ];
@@ -254,8 +258,8 @@ mod tests {
             Command::Delete(o.key()),
             Command::Delete(o.key()),
             annonce(1).ecriture(2),
-            lot(8),
             lot(9),
+            lot(10),
             Command::Controle { numero: 1 },
         ];
         let mut s = Store::new(Bus::new(16));

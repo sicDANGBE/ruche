@@ -6,7 +6,7 @@
 //! temps : la nouvelle le lance pendant que l'ancienne sert encore, puis le
 //! maître écrit que c'est fait.
 
-use ruche_config::{Kind, Object, ServiceSpec};
+use ruche_config::{Kind, Object, ServiceSpec, TacheSpec};
 use ruche_core::{Name, NamespacePath};
 use serde::{Deserialize, Serialize};
 
@@ -180,6 +180,24 @@ impl Placement {
         autres.cloned().collect()
     }
 
+    /// Services et tâches de cette machine ; rien si elle ne le sait pas encore.
+    pub fn programmes(&self, etat: &Store) -> Vec<ServiceSpec> {
+        let tous = etat.programmes(None);
+        tous.filter(|s| self.lance(etat, s)).cloned().collect()
+    }
+
+    /// Tâches que lance cette machine ; `None` : elle ne le sait pas encore.
+    /// Une tâche n'a jamais deux machines : [`Command::quitter`] ne vaut que
+    /// pour un service.
+    pub fn taches(&self, etat: &Store) -> Option<Vec<TacheSpec>> {
+        let toutes = etat.list(Kind::Tache, None).into_iter();
+        let miennes = toutes.filter_map(|v| match &v.value {
+            Object::Tache(t) if self.repond(etat, &t.programme) => Some(t.clone()),
+            _ => None,
+        });
+        (!matches!(self, Placement::Inconnu)).then(|| miennes.collect())
+    }
+
     /// Services en cours de déménagement, avec leur nouvelle machine.
     pub fn en_route(&self, etat: &Store) -> Vec<(ServiceSpec, u64)> {
         let en_route = |s: &ServiceSpec| {
@@ -281,6 +299,32 @@ mod tests {
         assert!(!Placement::Inconnu.lance(&etat, &service(None)));
         assert_eq!(Placement::Inconnu.services(&etat), None);
         assert_eq!(Placement::Seule.services(&etat), Some(vec![]));
+    }
+
+    /// Une tâche n'a jamais deux machines, même quand un service du même
+    /// namespace en change.
+    #[test]
+    fn a_task_runs_on_one_machine() {
+        let mut etat = Store::new(Bus::new(4));
+        let t = TacheSpec {
+            horaire: ruche_config::Horaire {
+                quand: ruche_config::Quand::ToutesLes(std::time::Duration::from_secs(60)),
+                rattrapage: std::time::Duration::ZERO,
+                duree_max: std::time::Duration::from_secs(60),
+            },
+            programme: service(Some("pc")),
+        };
+        etat.apply(Command::Put(Box::new(Object::Tache(t.clone()))));
+        let toutes = [1, 2, 3].map(|m| cluster(m).taches(&etat).unwrap().len());
+        assert_eq!(toutes, [0, 1, 0]);
+        assert_eq!(
+            cluster(2).programmes(&etat),
+            std::slice::from_ref(&t.programme)
+        );
+        assert_eq!(cluster(2).services(&etat), Some(vec![]));
+        assert_eq!(Placement::Inconnu.taches(&etat), None);
+        let cle = etat.cle_programme(&t.programme.namespace, &t.programme.name);
+        assert_eq!(cle.unwrap().kind, Kind::Tache);
     }
 
     #[test]

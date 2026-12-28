@@ -70,6 +70,7 @@ impl Cluster {
                 .ok()
                 .and_then(|n| u32::try_from(n.get()).ok()),
             sorte: std::env::consts::ARCH.into(),
+            taches: o.taches(),
             caa: verrou(&self.caa).clone(),
         })
     }

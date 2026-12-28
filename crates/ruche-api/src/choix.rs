@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-use ruche_config::{Kind, Object, ServiceSpec};
+use ruche_config::ServiceSpec;
 use ruche_core::human;
 use ruche_lien::Role;
 use ruche_state::{Placement, Registre, Store};
@@ -30,13 +30,10 @@ pub type Refus = Vec<String>;
 fn autres<'a>(etat: &'a Store, groupe: &[&ServiceSpec]) -> Vec<&'a ServiceSpec> {
     let du_groupe =
         |s: &ServiceSpec| (groupe.iter()).any(|g| g.namespace == s.namespace && g.name == s.name);
-    let tous = etat.list(Kind::Service, None).into_iter();
-    tous.filter_map(|v| match &v.value {
-        Object::Service(s) if !du_groupe(s) => Some(s),
-        _ => None,
-    })
-    .filter(|s| etat.stopped(&s.namespace, &s.name).is_none())
-    .collect()
+    // Les tâches prennent aussi leur place.
+    let tous = etat.programmes(None).filter(|s| !du_groupe(s));
+    tous.filter(|s| etat.stopped(&s.namespace, &s.name).is_none())
+        .collect()
 }
 
 /// Vrai si ce service, qui lit un secret, ne peut pas rester sur ce témoin : il
@@ -144,6 +141,7 @@ pub fn choisir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruche_config::Object;
     use ruche_lien::ClePublique;
     use ruche_state::{Bus, Command};
 

@@ -74,8 +74,10 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
         let here = text(&s["namespace"]);
         ns.is_none_or(|n| here == n || here.starts_with(&format!("{n}/")))
     };
-    if let Some(all) = v["services"].as_array_mut() {
-        all.retain(within);
+    for quoi in ["services", "taches"] {
+        if let Some(all) = v[quoi].as_array_mut() {
+            all.retain(within);
+        }
     }
     if as_json {
         return json(&v);
@@ -120,11 +122,23 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
             s.command()
         );
     }
-    let all = v["services"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    if all.is_empty() {
+    let liste = |quoi: &str| v[quoi].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let (services, taches) = (liste("services"), liste("taches"));
+    if services.is_empty() && taches.is_empty() {
         println!("\nAucun service déclaré.");
-        return ExitCode::SUCCESS;
     }
+    if !services.is_empty() {
+        tableau(services);
+    }
+    if !taches.is_empty() {
+        println!();
+        let lignes = crate::tache::tableau(taches, crate::tache::maintenant());
+        lignes.iter().for_each(|l| println!("{l}"));
+    }
+    ExitCode::SUCCESS
+}
+
+fn tableau(all: &[Value]) {
     let name = |s: &Value| format!("{}/{}", text(&s["namespace"]), text(&s["nom"]));
     let width = all.iter().map(|s| name(s).len()).max().unwrap_or(0).max(7);
     // Hors d'un cluster, aucun service ne nomme de machine.
@@ -207,7 +221,6 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
             println!("  ⚠ {}", printable(text(w)));
         }
     }
-    ExitCode::SUCCESS
 }
 
 pub(crate) async fn restart(api: &ApiClient, service: &str, ns: &str) -> ExitCode {
@@ -222,6 +235,14 @@ pub(crate) async fn restart(api: &ApiClient, service: &str, ns: &str) -> ExitCod
     }
 }
 
+/// Clé de ce qui a été arrêté ou relancé, et si c'est une tâche.
+fn vise(v: &Value, service: &str, ns: &str) -> (String, bool) {
+    let cle = v["key"].as_str();
+    let cle = cle.map_or_else(|| format!("service/{ns}/{service}"), str::to_owned);
+    let tache = cle.starts_with("tache/");
+    (cle, tache)
+}
+
 fn retenu(v: &Value) {
     if v["ici"] == true {
         println!("  en sauvegarde : les autres machines l'apprendront à leur retour");
@@ -232,13 +253,17 @@ pub(crate) async fn stop(api: &ApiClient, service: &str, ns: &str) -> ExitCode {
     let path = format!("/v1/stop/{ns}/{service}");
     match call(api, "POST", &path, Value::Null).await {
         Ok(v) => {
-            match v["change"].as_bool() {
-                Some(false) => println!("service/{ns}/{service} est déjà arrêté"),
-                _ => println!("✓ arrêt de service/{ns}/{service} demandé"),
+            let (cle, tache) = vise(&v, service, ns);
+            match (v["change"].as_bool(), tache) {
+                (Some(false), false) => println!("{cle} est déjà arrêté"),
+                (Some(false), true) => println!("{cle} est déjà suspendue"),
+                (_, false) => println!("✓ arrêt de {cle} demandé"),
+                (_, true) => println!("✓ {cle} suspendue"),
             }
             println!("  sa déclaration, ses volumes et ses secrets sont gardés");
             retenu(&v);
-            println!("  relancez-le avec `ruche start {service} -n {ns}`");
+            let dit = if tache { "reprenez-la" } else { "relancez-le" };
+            println!("  {dit} avec `ruche start {service} -n {ns}`");
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
@@ -249,12 +274,16 @@ pub(crate) async fn start(api: &ApiClient, service: &str, ns: &str) -> ExitCode 
     let path = format!("/v1/start/{ns}/{service}");
     match call(api, "POST", &path, Value::Null).await {
         Ok(v) => {
-            match v["change"].as_bool() {
-                Some(false) => println!("service/{ns}/{service} n'était pas arrêté"),
-                _ => println!("✓ service/{ns}/{service} relancé"),
+            let (cle, tache) = vise(&v, service, ns);
+            match (v["change"].as_bool(), tache) {
+                (Some(false), false) => println!("{cle} n'était pas arrêté"),
+                (Some(false), true) => println!("{cle} n'était pas suspendue"),
+                (_, false) => println!("✓ {cle} relancé"),
+                (_, true) => println!("✓ {cle} reprise"),
             }
             retenu(&v);
-            println!("  suivez-le avec `ruche status -n {ns}`");
+            let le = if tache { "la" } else { "le" };
+            println!("  suivez-{le} avec `ruche status -n {ns}`");
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
@@ -287,9 +316,13 @@ pub(crate) async fn get(
             println!("ensemble : {}", text(&v["ensemble"]));
         }
         // L'objet est rangé sous le nom de son type.
-        let inner = v["objet"].as_object().and_then(|o| o.values().next());
+        let objet = v["objet"].as_object().and_then(|o| o.iter().next());
         let mut out = Vec::new();
-        flatten("", inner.unwrap_or(&Value::Null), &mut out);
+        match objet {
+            Some((_, o)) if kind == "tache" => flatten("", &en_tache(o), &mut out),
+            Some((_, o)) => flatten("", o, &mut out),
+            None => {}
+        }
         let width = out.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
         for (k, v) in out {
             println!("  {k:<width$} = {v}");
@@ -305,6 +338,29 @@ pub(crate) async fn get(
         println!("{ns:<24} {n:<20} {:>8}", it["revision"]);
     }
     ExitCode::SUCCESS
+}
+
+/// Une tâche comme elle s'écrit : son programme n'a ni port ni sonde.
+fn en_tache(objet: &Value) -> Value {
+    let mut out = objet["programme"].clone();
+    let Some(o) = out.as_object_mut() else {
+        return objet.clone();
+    };
+    o.retain(|k, _| !k.starts_with("probe") && k != "ports" && k != "copies");
+    let mut h = objet["horaire"].clone();
+    let quand = h.as_object_mut().and_then(|h| h.remove("quand"));
+    let quand = quand.unwrap_or_default();
+    let a = &quand["Heure"];
+    if a.is_object() {
+        let n = |k: &str| a[k].as_u64().unwrap_or(0);
+        h["heure"] = format!("{:02}:{:02}", n("heure"), n("minute")).into();
+        h["jours"] = a["jours"].clone();
+        h["fuseau"] = a["fuseau"].clone();
+    } else {
+        h["toutes_les"] = quand["ToutesLes"].clone();
+    }
+    out["horaire"] = h;
+    out
 }
 
 /// Une ligne par réglage, `a.b = valeur` ; les réglages absents ne sont pas montrés.
@@ -343,6 +399,23 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_task_is_shown_as_it_is_written() {
+        let toml = "api = \"ruche/v1\"\nkind = \"tache\"\nname = \"nuit\"\nnamespace = \"a\"\n[image]\nref = \"docker.io/x/y@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[horaire]\nheure = \"03:05\"\njours = [\"lundi\"]\nfuseau = \"Europe/Paris\"\n";
+        let o = ruche_config::load(std::path::Path::new("t.toml"), toml).unwrap();
+        let o = serde_json::to_value(&o.object).unwrap();
+        let mut out = Vec::new();
+        flatten("", &en_tache(&o["Tache"]), &mut out);
+        let dit = |k: &str| out.iter().find(|(c, _)| c == k).map(|(_, v)| v.as_str());
+        assert_eq!(dit("horaire.heure"), Some("\"03:05\""), "{out:?}");
+        assert_eq!(dit("horaire.jours"), Some("[\"lundi\"]"), "{out:?}");
+        assert_eq!(dit("resources.memory"), Some("\"64Mi\""));
+        assert!(
+            !out.iter()
+                .any(|(k, _)| k.contains("quand") || k.contains("probe"))
+        );
+    }
 
     #[test]
     fn only_broken_services_count() {

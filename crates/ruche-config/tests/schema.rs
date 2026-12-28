@@ -132,6 +132,34 @@ debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] 
         Kind::Droit => {
             vec!["namespace = \"a\"\npersonne = \"b\"\ndroits = [\"admin\"]\n".to_owned()]
         }
+        Kind::Tache => {
+            let reste = format!(
+                r#"node = "h"
+command = ["/a"]
+args = ["b"]
+env_de = ["y"]
+tmpfs = [{{ path = "/c", size = "1Mi" }}]
+image = {{ ref = "{IMAGE}", exceptions = ["P1:/d"] }}
+resources = {{ cpu = "1", memory = "2Gi" }}
+secrets = {{ x = "/run/secrets/x" }}
+configs = {{ x = "/i" }}
+[env]
+X = {{ secret = "f" }}
+[volumes]
+x = {{ path = "/g", size = "1Gi" }}
+"#
+            );
+            let quand = [
+                r#"heure = "01:00", fuseau = "UTC", jours = ["lundi"]"#,
+                r#"toutes_les = "1m""#,
+            ];
+            let tache = |q: &str| {
+                format!(
+                    "namespace = \"a/b\"\nhoraire = {{ {q}, rattrapage = \"1s\", duree_max = \"1s\" }}\n{reste}"
+                )
+            };
+            quand.map(tache).to_vec()
+        }
         Kind::Disque => vec![
             r#"namespace = "plateforme"
 type = "vm"
@@ -277,7 +305,7 @@ fn defaults_are_those_of_the_parser() {
     each(|kind, path, f, name| {
         let Need::Default(d) = f.need else { return };
         // Celui-ci est appliqué au montage : voir `ruche-runtime`.
-        if name == "service.tmpfs.size" {
+        if name.ends_with(".tmpfs.size") {
             return;
         }
         let without = changed(kind, path, f, remove);
@@ -376,6 +404,7 @@ fn kubernetes_words_lead_somewhere() {
     assert_eq!(from_kube("livenessProbe"), Some("service.probe"));
     assert_eq!(from_kube("startupProbe"), Some("service.demarrage"));
     assert_eq!(from_kube("sidecar"), Some("service.containers"));
+    assert_eq!(from_kube("CronJob"), Some("tache"));
     assert_eq!(from_kube("autre"), None);
 }
 
@@ -532,8 +561,13 @@ fn row(prefix: &str, f: &Field) -> String {
     };
     let mut help = f.help.to_owned();
     if !f.values.is_empty() {
-        let values = f.values.iter().map(|(v, h)| format!("`{v}` : {h}"));
-        help += &format!(". {}", values.collect::<Vec<_>>().join(". "));
+        let values = f.values.iter().map(|(v, h)| match h.is_empty() {
+            true => format!("`{v}`"),
+            false => format!("`{v}` : {h}"),
+        });
+        let muettes = f.values.iter().all(|(_, h)| h.is_empty());
+        let entre = if muettes { ", " } else { ". " };
+        help += &format!(". {}", values.collect::<Vec<_>>().join(entre));
     }
     let name = format!("`{prefix}{}`", f.name);
     format!("| {name} | {} | {need} | {} |\n", f.ty.label(), cell(&help))

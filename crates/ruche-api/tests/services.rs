@@ -209,6 +209,83 @@ async fn daemon_journal_is_for_the_platform_admin() {
     assert!(trail.contains("\"journal\""), "refus non inscrit");
 }
 
+/// Une tâche se lance, s'arrête et se lit comme un service, sans en être un.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_is_launched_suspended_and_shown_apart() {
+    let (env, c) = with_web().await;
+    let post = async |c: &ApiClient, action: &str, name: &str| {
+        let path = format!("/v1/{action}/a/x/{name}");
+        let (s, b) = c.request("POST", &path, None, &[]).await.unwrap();
+        (s, serde_json::from_slice::<Value>(&b).unwrap())
+    };
+    let (s, b) = apply(&c, "nuit.toml", &tache_toml("nuit")).await;
+    assert_eq!(s, 200, "{b}");
+    let etat = ruche_core::EtatTache {
+        prochain: Some(60),
+        ..Default::default()
+    };
+    let nuit = || "a/x/nuit".to_owned();
+    env.operator
+        .taches
+        .lock()
+        .unwrap()
+        .insert(nuit(), etat.clone());
+    let statut = async |c: &ApiClient| {
+        let v: Value = serde_json::from_str(&get(c, "/v1/status").await.1).unwrap();
+        v
+    };
+    let v = statut(&c).await;
+    assert_eq!(v["services"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["taches"][0]["nom"], "nuit");
+    assert_eq!(v["taches"][0]["etat"]["prochain"], 60);
+
+    let stranger = ApiClient::new(&env.as_identity(member("b/y")).await);
+    assert_eq!(post(&stranger, "lancer", "nuit").await.0, 403);
+    assert_eq!(statut(&stranger).await["taches"], serde_json::json!([]));
+    assert_eq!(post(&c, "lancer", "web").await.0, 404, "un service");
+    let (s, b) = post(&c, "restart", "nuit").await;
+    assert!(
+        s == 404
+            && b["aide"]
+                .as_str()
+                .unwrap()
+                .contains("ruche tache nuit -n a/x")
+    );
+    assert_eq!(post(&c, "lancer", "nuit").await.0, 200);
+    assert_eq!(*env.operator.lancees.lock().unwrap(), [nuit()]);
+    assert!(env.operator.restarted.lock().unwrap().is_empty());
+
+    let en_cours = ruche_core::EnCours {
+        instance: "x".into(),
+        debut: 0,
+    };
+    let etat = ruche_core::EtatTache {
+        en_cours: Some(en_cours),
+        ..etat
+    };
+    env.operator.taches.lock().unwrap().insert(nuit(), etat);
+    let (s, b) = post(&c, "lancer", "nuit").await;
+    assert_eq!((s, &b["code"]), (409, &Value::from("R1311")), "{b}");
+
+    let (s, b) = post(&c, "stop", "nuit").await;
+    assert_eq!((s, &b["key"]), (200, &Value::from("tache/a/x/nuit")), "{b}");
+    assert!(statut(&c).await["taches"][0]["arrete"].is_string());
+    assert_eq!(post(&c, "lancer", "nuit").await.1["code"], "R1310");
+    assert_eq!(post(&c, "start", "nuit").await.1["change"], true);
+}
+
+/// `ruche logs x` ne doit jamais avoir deux réponses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_and_a_service_never_share_a_name() {
+    let (_env, c) = with_web().await;
+    let (s, b) = apply(&c, "web.toml", &tache_toml("web")).await;
+    assert_eq!(
+        (s, &b["diagnostics"][0]["code"]),
+        (422, &Value::from("R0833")),
+        "{b}"
+    );
+}
+
 /// Arrêt et relance : droits, audit, et ce que deviennent `apply` et `restart`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_lasts_until_start() {

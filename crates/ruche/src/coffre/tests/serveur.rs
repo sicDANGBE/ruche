@@ -12,7 +12,7 @@ use super::restaurer::suite;
 use super::*;
 use crate::coffre::serveur::{
     Avancement, Contenu, Etape, PAR, Place, Suite, Volumes, attendus, cluster_refuse, d_un_cluster,
-    trouver,
+    magasin, trouver,
 };
 use crate::keyring::Keyring;
 
@@ -599,9 +599,18 @@ fn a_service_placed_by_ruche_comes_to_the_new_server() {
         );
         ruche_config::load(Path::new("t"), &t).unwrap().object
     };
+    let tache = |nom: &str, fin: &str| {
+        let t = format!(
+            "api = \"ruche/v1\"\nkind = \"tache\"\nname = \"{nom}\"\nnamespace = \"a/x\"\n[image]\nref = \"docker.io/x/y@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[horaire]\ntoutes_les = \"1h\"\n{fin}",
+            "0".repeat(64)
+        );
+        ruche_config::load(Path::new("t"), &t).unwrap().object
+    };
     for o in [
         lire("web", ""),
         lire("base", "[volumes.d]\npath = \"/d\"\n"),
+        tache("menage", ""),
+        tache("copie", "[volumes.d]\npath = \"/d\"\n"),
     ] {
         s.apply(Command::Put(Box::new(o)));
     }
@@ -619,6 +628,14 @@ fn a_service_placed_by_ruche_comes_to_the_new_server() {
         s.node.as_ref().map(ToString::to_string)
     };
     assert_eq!((node("web"), node("base")), (None, Some("pc".into())));
+    // Une tâche sans volume tourne ici ; les données de l'autre sont restées là-bas.
+    let machine = |nom: &str| {
+        let m = magasin(&etat);
+        let t = m.programmes(None).find(|s| s.name.as_str() == nom);
+        t.unwrap().node.as_ref().map(ToString::to_string)
+    };
+    assert_eq!(machine("menage"), None);
+    assert_eq!(machine("copie"), Some("pc".into()));
 }
 
 /// Le cluster a gardé son état : il n'est pas touché, seuls les volumes perdus

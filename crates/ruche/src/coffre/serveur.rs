@@ -792,7 +792,7 @@ pub(super) fn services(etat: &Snapshot) -> impl Iterator<Item = &ServiceSpec> {
 }
 
 /// Magasin à part, pour lire un instantané comme l'état.
-fn magasin(etat: &Snapshot) -> Store {
+pub(super) fn magasin(etat: &Snapshot) -> Store {
     let mut s = Store::new(ruche_state::Bus::new(1));
     s.restore(etat.clone());
     s

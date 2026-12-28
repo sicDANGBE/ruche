@@ -299,7 +299,7 @@ async fn planifier(
     ordre.sort_by_key(|i| match &objets[*i] {
         Object::Namespace(n) => (0, n.path.segments().len() as u64),
         Object::Service(s) if s.se_place() => (3, u64::MAX - crate::services::promised_to(s)),
-        Object::Service(_) => (2, 0),
+        Object::Service(_) | Object::Tache(_) => (2, 0),
         _ => (1, 0),
     });
     for i in ordre {
@@ -330,6 +330,7 @@ async fn planifier(
     let mut effets = vec![];
     for (o, l) in objets.into_iter().zip(lus) {
         refus.extend((ctx.validate)(&apres, &o).into_iter().map(|e| l.montrer(e)));
+        refus.extend(crate::placer::homonyme(&apres, &o).map(|e| l.montrer(e)));
         let cle = o.key();
         let ancien = avant.get(&cle).map(|v| &v.value);
         let action = match ancien {
@@ -352,7 +353,7 @@ async fn planifier(
             avertis.extend(w.into_iter().map(|w| l.montrer(w)));
         }
         let mut exceptions = vec![];
-        if let Object::Service(s) = &o
+        if let Some(s) = o.programme()
             && action != Action::Inchange
             && refus.is_empty()
         {
@@ -437,9 +438,12 @@ async fn regler(
             }
             Ok((w, vec![]))
         }
-        (Object::Service(s), _) => {
+        (o @ (Object::Service(_) | Object::Tache(_)), _) => {
             let place = ctx.state.placement(apres);
-            let ordres = crate::placer::placer(apres, &place, offres, s)?;
+            let Some(s) = o.programme_mut() else {
+                return Ok(Reglage::default());
+            };
+            let ordres = crate::placer::placer(apres, &place, cle.kind, offres, s)?;
             Ok((vec![], crate::placer::blobs(ordres)))
         }
         (Object::Secret(s), Some(Object::Secret(vieux))) => {
