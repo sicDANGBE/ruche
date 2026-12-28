@@ -46,7 +46,28 @@ pub fn examiner(m: &Machine, noyau: Option<&Noyau>, b: &mut Bilan) {
             b.constats.push(c.remede("arrêtez un service (`ruche stop`), réduisez leur `memory`, ou ajoutez de la mémoire"));
         }
     }
-    let horloge = m.lancer("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]);
+    let kube = m.lancer("systemctl", &["is-active", "k3s", "k3s-agent", "kubelet"]);
+    let fige = kube.is_err() && m.chemin("/run/systemd/system").exists();
+    if fige {
+        b.constats.push(
+            Constat::new("R1650", Systeme, "systemd ne répond plus")
+                .detail("C'est lui qui lance et relance Ruche. Ce qui tourne déjà continue, mais plus rien ne sera relancé, et `systemctl` n'obtient pas de réponse.")
+                .remede("redémarrez la machine : `sudo sync && sudo systemctl --force --force reboot`, qui se passe de systemd, puis `sudo ruche unlock`"),
+        );
+    }
+    if kube.is_ok_and(|s| s.texte.lines().any(|l| l == "active")) {
+        b.constats.push(
+            Constat::new("W0015", Systeme, "Kubernetes tourne à côté de Ruche")
+                .detail("Ses règles réseau et ses ports 30000 à 30299 peuvent gêner Ruche.")
+                .remede("voir « À côté d'un Kubernetes » dans deploy/ansible/README.md"),
+        );
+    }
+    // `timedatectl` attendrait systemd à son tour.
+    let args = ["show", "-p", "NTPSynchronized", "--value"];
+    let horloge = match fige {
+        true => Err(String::new()),
+        false => m.lancer("timedatectl", &args),
+    };
     match horloge.map(|s| s.texte.trim().to_owned()).as_deref() {
         Ok("yes") => {}
         Ok("no") => b.constats.push(
@@ -58,13 +79,15 @@ pub fn examiner(m: &Machine, noyau: Option<&Noyau>, b: &mut Bilan) {
         ),
         _ => b.non_vu(Systeme, "horloge : `timedatectl` ne répond pas"),
     }
-    let kube = m.lancer("systemctl", &["is-active", "k3s", "k3s-agent", "kubelet"]);
-    if kube.is_ok_and(|s| s.texte.lines().any(|l| l == "active")) {
-        b.constats.push(
-            Constat::new("W0015", Systeme, "Kubernetes tourne à côté de Ruche")
-                .detail("Ses règles réseau et ses ports 30000 à 30299 peuvent gêner Ruche.")
-                .remede("voir « À côté d'un Kubernetes » dans deploy/ansible/README.md"),
-        );
+    if let Some(l) = m.lire("/sys/fs/cgroup/cgroup.controllers") {
+        let offre = |c: &str| l.split_whitespace().any(|a| a == c);
+        for c in ["cpu", "memory", "pids"].into_iter().filter(|c| !offre(c)) {
+            b.constats.push(
+                Constat::new("R1651", Systeme, format!("le noyau n'offre pas le contrôleur `{c}`"))
+                    .detail("Ruche ne peut pas limiter les services, et ne démarre pas.")
+                    .remede(format!("retirez `cgroup_disable={c}` de la ligne de commande du noyau (`cat /proc/cmdline`) ; sur un Raspberry Pi, ajoutez `cgroup_enable={c}` à /boot/firmware/cmdline.txt ; puis redémarrez")),
+            );
+        }
     }
     if let Some(n) = noyau {
         tues(m, n, b);
@@ -153,9 +176,31 @@ mod tests {
         assert_eq!(codes(&bilan(4_000_000, "31.40", Ok("yes"), "")), ["W1650"]);
         assert_eq!(
             codes(&bilan(4_000_000, "0.00", Ok("no\n"), "active\n")),
-            ["W1651", "W0015"]
+            ["W0015", "W1651"]
         );
         assert_eq!(bilan(4_000_000, "0.00", Err("x"), "").non_vus.len(), 1);
+    }
+
+    #[test]
+    fn frozen_systemd_and_missing_controller() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("run/systemd/system")).unwrap();
+        std::fs::create_dir_all(d.path().join("sys/fs/cgroup")).unwrap();
+        std::fs::write(
+            d.path().join("sys/fs/cgroup/cgroup.controllers"),
+            "cpu io pids\n",
+        )
+        .unwrap();
+        let mut m = Machine::fausse(d.path());
+        m.repond(
+            "systemctl is-active k3s k3s-agent kubelet",
+            Err("`systemctl` ne répond pas"),
+        );
+        let mut b = Bilan::default();
+        examiner(&m, None, &mut b);
+        let codes: Vec<_> = b.constats.iter().map(|c| c.code).collect();
+        assert_eq!(codes, ["R1650", "R1651"]);
+        assert!(b.constats[1].titre.contains("`memory`"), "{b:?}");
     }
 
     #[test]

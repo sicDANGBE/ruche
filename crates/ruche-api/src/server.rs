@@ -536,6 +536,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 }),
             )
         }
+        (Method::GET, ["mesures"]) => crate::mesures::read(ctx, id, &query).await,
         (Method::GET, ["sante"]) => crate::services::health(ctx, id),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["ensemble"]) => crate::ensemble::apply(ctx, id, req).await,

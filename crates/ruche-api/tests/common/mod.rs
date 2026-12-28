@@ -35,6 +35,17 @@ pub fn service_toml(ns: &str, name: &str) -> String {
 pub struct FakeSealer {
     pub locked: bool,
     pub temoin: bool,
+    /// Le vrai coffre lit l'état pour répondre : l'interroger pendant une
+    /// lecture panique dans les essais, et peut figer Ruche.
+    pub state: Option<Arc<StateNode>>,
+}
+
+impl FakeSealer {
+    fn lire_l_etat(&self) {
+        if let Some(s) = &self.state {
+            drop(s.read());
+        }
+    }
 }
 
 impl Sealer for FakeSealer {
@@ -48,9 +59,11 @@ impl Sealer for FakeSealer {
         })
     }
     fn is_locked(&self) -> bool {
+        self.lire_l_etat();
         self.locked
     }
     fn temoin(&self) -> bool {
+        self.lire_l_etat();
         self.temoin
     }
     fn seal_label(
@@ -443,6 +456,7 @@ impl Env {
 
     pub fn context(&self, identity: Identity, locked: bool) -> ApiContext {
         let sealer = Arc::new(FakeSealer {
+            state: Some(self.state.clone()),
             locked,
             temoin: self.temoin.load(SeqCst),
         });
