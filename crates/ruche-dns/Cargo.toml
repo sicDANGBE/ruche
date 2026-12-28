@@ -12,6 +12,7 @@ ruche-config.workspace = true
 ruche-state.workspace = true
 ruche-authz.workspace = true
 ruche-reprise.workspace = true
+serde.workspace = true
 hickory-proto.workspace = true
 tokio = { workspace = true, features = ["net", "time", "sync", "macros", "rt"] }
 thiserror.workspace = true

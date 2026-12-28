@@ -71,7 +71,7 @@ fn firewall_with(nets: &[&ProjectNet]) {
         bridge_prefix: "rb-".into(),
         bridges: nets.iter().map(|n| n.bridge.clone()).collect(),
         bridge_tcp_ports: vec![3128],
-        daemon_uid: 0,
+        uids: vec![0],
         range: (30000, 30299),
         open_ports: vec![],
     })
@@ -265,7 +265,7 @@ fn cluster_range_closed_unless_assigned() {
         bridge_prefix: "rz-".into(),
         bridges: vec![],
         bridge_tcp_ports: vec![],
-        daemon_uid: 0,
+        uids: vec![0],
         range: (30000, 30299),
         open_ports: vec![30010],
     })
