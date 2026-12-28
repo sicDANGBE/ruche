@@ -20,7 +20,7 @@ use tokio::time::{Instant, timeout};
 
 use super::{APPEL, Cluster, VERSION, interne, options, suit, verrou};
 use crate::install::ordre::{self, Phase, Suivi};
-use crate::install::update::{MAX, Paquet, ecrite};
+use crate::install::update::{self, MAX, Paquet, ecrite};
 
 /// Appel du maître : où en es-tu ? Corps : sa [`Consigne`]. Appels et flux ont
 /// chacun leurs numéros : le flux 12 est `ADMIN`. De 21 à 24, réservés dans les
@@ -232,6 +232,27 @@ pub(super) struct Conduite {
     pub(super) dits: BTreeMap<u64, String>,
 }
 
+fn impossible(e: String) -> NoeudError {
+    NoeudError::new("R1815", e, "rien n'a changé sur la machine")
+}
+
+/// Dernière version publiée, cherchée par cette machine.
+pub(super) async fn publiee() -> Result<ruche_api::Publiee, NoeudError> {
+    let web = Puller::new().map_err(|e| impossible(e.to_string()))?;
+    let p = update::publiee(&web).await.map_err(impossible)?;
+    Ok(ruche_api::Publiee {
+        ici: VERSION.into(),
+        publiee: ecrite(p),
+        plus_recente: version(VERSION).is_some_and(|v| v < p),
+    })
+}
+
+async fn installer(programme: Vec<u8>, v: Version) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || ordre::lancer(&programme, v))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn confiance(de: &Machine) -> Result<(), String> {
     match de.role {
         Role::Confiance => Ok(()),
@@ -325,6 +346,24 @@ impl Cluster {
         Ok(Vec::new())
     }
 
+    /// Où en est la mise à jour de cette machine.
+    pub(super) fn dire_version(&self) -> ruche_api::Version {
+        let (version, etat, raison) = match Suivi::actuel() {
+            None => (None, None, None),
+            Some(s) => match s.phase {
+                Phase::Telechargement | Phase::EnCours => (Some(s.version), Some("en_cours"), None),
+                Phase::Faite => (Some(s.version), Some("faite"), None),
+                Phase::Echec(e) => (Some(s.version), Some("echec"), Some(e)),
+            },
+        };
+        ruche_api::Version {
+            ici: VERSION.into(),
+            version: version.map(ecrite),
+            etat,
+            raison,
+        }
+    }
+
     /// Réserve cette machine pour une mise à jour. Un échec ne se retente que si
     /// une personne le demande.
     fn occuper(&self, v: Version, retenter: bool) -> Result<(), String> {
@@ -339,6 +378,40 @@ impl Cluster {
         }
         Suivi::commencer(v)?;
         c.occupee = true;
+        Ok(())
+    }
+
+    /// Demandée par une personne : vérifie tout, puis télécharge et installe
+    /// après avoir répondu. Un échec passé n'empêche pas de réessayer.
+    pub(super) async fn demander_maj(&self, vers: String) -> Result<(), NoeudError> {
+        let v = version(&vers).filter(|v| ecrite(*v) == vers);
+        let v = v.ok_or_else(|| {
+            impossible(format!(
+                "« {vers} » n'est pas un numéro de version, comme 0.5.1"
+            ))
+        })?;
+        ordre::prete().await.map_err(|e| {
+            NoeudError::new(
+                "R1815",
+                format!("cette machine ne peut pas se mettre à jour d'ici : {e}"),
+                "sur la machine : `sudo ruche update`",
+            )
+        })?;
+        let web = Puller::new().map_err(|e| impossible(e.to_string()))?;
+        let p = Paquet::trouver(&web, v).await.map_err(impossible)?;
+        p.convient().map_err(impossible)?;
+        let moi = self.moi.upgrade();
+        let moi = moi.ok_or_else(|| impossible("arrêt en cours".into()))?;
+        // L'issue de la précédente ne doit pas manquer à l'audit.
+        self.inscrire_fin().await.map_err(impossible)?;
+        self.occuper(v, true).map_err(impossible)?;
+        tokio::spawn(async move {
+            let r = async {
+                let programme = p.telecharger(&web).await?;
+                installer(programme, v).await
+            };
+            moi.finir_maj(v, r.await);
+        });
         Ok(())
     }
 
@@ -364,10 +437,7 @@ impl Cluster {
                 p.verifier(&Paquet::nom(), b).await?
             }
         };
-        let v = p.version;
-        tokio::task::spawn_blocking(move || ordre::lancer(&programme, v))
-            .await
-            .map_err(|e| e.to_string())?
+        installer(programme, p.version).await
     }
 
     async fn demander_programme(&self, id: u64) -> Result<Vec<u8>, String> {

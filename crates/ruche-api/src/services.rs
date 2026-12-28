@@ -227,6 +227,7 @@ pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> (Vec<Value>, Ve
                 "avertissements": vues.avertissements,
                 "machine": machine,
                 "quitte": quitte,
+                "secours": vues.secours,
                 "vu_il_y_a": vues.il_y_a,
                 "invisible": vues.invisible,
             })
@@ -254,6 +255,8 @@ struct Vues {
     il_y_a: Option<u64>,
     /// Sa machine n'a rien dit : elle n'a pas répondu, ou n'a pas à le faire.
     invisible: bool,
+    /// Machine qui le fait tourner à la place de la sienne, perdue.
+    secours: Option<String>,
 }
 
 impl Vues {
@@ -269,6 +272,15 @@ impl Vues {
             v.ajouter(ici.and_then(|s| s.get(nom)), None);
             return v;
         }
+        // Sa machine ne répond plus, une autre a pris le relais : elle seule compte.
+        let perdue = |m: &String| ailleurs.get(m).is_none_or(|r| r.il_y_a.is_some());
+        let machines = match machines[..] {
+            [m, relais] if perdue(m) && !perdue(relais) => {
+                v.secours = Some(relais.clone());
+                vec![relais]
+            }
+            _ => machines,
+        };
         v.invisible = !ailleurs.contains_key(machines[0]);
         for (i, m) in machines.into_iter().enumerate() {
             let Some(recu) = ailleurs.get(m) else {
@@ -492,7 +504,8 @@ fn sur(ctx: &ApiContext, key: &ObjectKey) -> Result<Option<String>, Box<Response
     let Some(s) = etat.get(key).and_then(|v| v.value.programme()) else {
         return Ok(None);
     };
-    let Some(m) = registre.place(s.node.as_ref()) else {
+    // Pendant un déménagement ou un secours, celle qui sert.
+    let Some(m) = ctx.state.placement(&etat).sert(&etat, Some(s)) else {
         let msg = format!("la machine de `{key}` n'est plus dans le cluster");
         let aide = "choisissez-lui une machine avec `node`, puis `ruche apply`";
         return Err(Box::new(coded(
@@ -553,7 +566,7 @@ pub(crate) fn still_stopped(
 }
 
 /// Un dixième de la machine, entre 256 Mio et 1 Gio, pour le système et Ruche.
-fn system_share(total: u64) -> u64 {
+pub(crate) fn system_share(total: u64) -> u64 {
     (total / 10).clamp(256 << 20, 1 << 30)
 }
 
@@ -570,8 +583,8 @@ pub(crate) fn promised_to(s: &ServiceSpec) -> u64 {
 }
 
 /// Les services lancés peuvent-ils demander ensemble plus que la machine n'a ?
-/// Dit seulement quand cette déclaration en promet davantage qu'`avant`. Un avertissement
-/// et non un refus : une limite n'est pas toujours atteinte.
+/// `state` a déjà la nouvelle déclaration ; dit seulement quand elle en promet davantage
+/// qu'`avant`. Un avertissement et non un refus : une limite n'est pas toujours atteinte.
 pub(crate) fn overpromised(
     ctx: &ApiContext,
     avant: &Store,
@@ -1124,10 +1137,19 @@ mod tests {
         // En déménagement : les deux machines comptent.
         let tous = BTreeMap::from([
             ("dsm01".to_owned(), sur(vue("web-1", "prête", 1), None)),
-            ("pc".to_owned(), sur(vue("web-2", "démarrage", 0), Some(40))),
+            ("pc".to_owned(), sur(vue("web-2", "démarrage", 0), None)),
         ]);
         let v = Vues::de("a/web", None, &tous, [&nom("pc"), &nom("dsm01")]);
-        assert_eq!((v.pretes, v.instances.len(), v.il_y_a), (1, 2, Some(40)));
+        assert_eq!((v.pretes, v.instances.len(), v.secours), (1, 2, None));
+        // pc perdue, dsm01 a pris le relais : pc ne compte plus.
+        let mut tous = tous;
+        tous.insert("pc".into(), sur(vue("web-2", "prête", 1), Some(40)));
+        let v = Vues::de("a/web", None, &tous, [&nom("pc"), &nom("dsm01")]);
+        assert_eq!((v.pretes, v.instances.len(), v.il_y_a), (1, 1, None));
+        assert_eq!(v.secours, nom("dsm01"));
+        // Sans relais : son dernier état, avec son âge.
+        let v = Vues::de("a/web", None, &tous, [&nom("pc"), &None]);
+        assert_eq!((v.pretes, v.il_y_a), (1, Some(40)));
         // Rien de reçu : on ne dit pas qu'il est à l'arrêt.
         let v = Vues::de("a/web", None, &tous, [&nom("ionos"), &None]);
         assert!(v.invisible && !v.connu);

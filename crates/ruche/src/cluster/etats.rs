@@ -1,12 +1,12 @@
 //! Ce que chaque machine fait tourner, demandé par le lien ; et la fin des
 //! changements de machine, écrite par le maître.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
 use std::time::Duration;
 
-use ruche_api::{CaaVu, EtatMachine, EtatRecu};
-use ruche_config::ServiceSpec;
+use ruche_api::{CaaVu, EtatMachine, EtatRecu, Offre};
+use ruche_config::{Object, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_lien::{Machine, Role};
 use ruche_state::{Command, Store};
@@ -27,15 +27,34 @@ pub(super) struct Releve {
     pub etat: EtatMachine,
 }
 
+/// `RUCHE_TEST_MEMOIRE` : octets proposés par une machine sans conteneurs.
+fn memoire_d_essai() -> Option<u64> {
+    std::env::var("RUCHE_TEST_MEMOIRE").ok()?.parse().ok()
+}
+
+/// Vrai si le service y est prêt, ou si elle ne lance aucun conteneur.
+pub(super) fn prete(s: &ServiceSpec, la_bas: &EtatMachine) -> bool {
+    pretes(s, la_bas, 1)
+}
+
+/// Vrai si ce nombre d'instances y sont prêtes, ou si elle ne lance aucun
+/// conteneur.
+fn pretes(s: &ServiceSpec, la_bas: &EtatMachine, combien: usize) -> bool {
+    let nom = format!("{}/{}", s.namespace, s.name);
+    let services = la_bas.services.as_ref();
+    services.is_none_or(|l| l.get(&nom).is_some_and(|v| v.ready >= combien))
+}
+
 /// Vrai si la nouvelle machine a pris la suite, ou n'a rien à lancer.
 fn arrive(etat: &Store, s: &ServiceSpec, la_bas: &EtatMachine) -> bool {
-    let nom = format!("{}/{}", s.namespace, s.name);
-    let prete = match &la_bas.services {
-        Some(services) => services.get(&nom).is_some_and(|v| v.ready > 0),
-        // Elle ne lance aucun conteneur.
-        None => true,
-    };
-    prete || etat.stopped(&s.namespace, &s.name).is_some()
+    // Revenue d'une coupure, elle fait peut-être tourner une version d'avant.
+    let ecrit = etat
+        .get(&Object::Service(s.clone()).key())
+        .map(|v| v.revision);
+    if la_bas.revision.is_some_and(|r| Some(r) < ecrit) {
+        return false;
+    }
+    pretes(s, la_bas, s.copies.max(1) as usize) || etat.stopped(&s.namespace, &s.name).is_some()
 }
 
 impl Cluster {
@@ -44,8 +63,14 @@ impl Cluster {
         let o = self.operateur.get().ok_or("démarrage en cours")?;
         Ok(EtatMachine {
             services: o.services(),
+            revision: Some(self.state.read().revision()),
+            // Sans conteneurs, une machine n'en a aucune à proposer.
+            memoire: (o.memory()).or_else(memoire_d_essai),
+            processeurs: std::thread::available_parallelism()
+                .ok()
+                .and_then(|n| u32::try_from(n.get()).ok()),
+            sorte: std::env::consts::ARCH.into(),
             taches: o.taches(),
-            memoire: o.memory(),
             caa: verrou(&self.caa).clone(),
         })
     }
@@ -133,6 +158,31 @@ impl Cluster {
         verrou(&self.releves).get(&id)?.etat.memoire
     }
 
+    /// Ce que chaque machine peut recevoir.
+    pub(super) fn offres(&self) -> Vec<Offre> {
+        let (Ok(vue), Some(r)) = (self.state.vue(), self.registre.lire()) else {
+            return vec![];
+        };
+        let reliees = self.reliees();
+        let mut offres = Vec::new();
+        for m in &r.machines {
+            let ici = m.id == vue.id;
+            let etat = match ici {
+                true => self.etat_ici().ok(),
+                false => verrou(&self.releves).get(&m.id).map(|r| r.etat.clone()),
+            };
+            let etat = etat.unwrap_or_default();
+            offres.push(Offre {
+                id: m.id,
+                presente: ici || reliees.contains(&m.id),
+                memoire: etat.memoire,
+                processeurs: etat.processeurs,
+                sorte: etat.sorte,
+            });
+        }
+        offres
+    }
+
     /// Chez le maître : les services déménagés dont la nouvelle machine a pris
     /// la suite quittent l'ancienne.
     async fn finir_trajets(&self) -> Result<(), String> {
@@ -183,7 +233,9 @@ pub(super) async fn suivre(cluster: Weak<Cluster>) {
     let mut horloge = tokio::time::interval(Duration::from_secs(1).min(options().election / 5));
     horloge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut releve: Option<Instant> = None;
+    let mut vues = BTreeSet::new();
     let mut dite = None;
+    let mut seuls = Vec::new();
     loop {
         horloge.tick().await;
         let Some(c) = cluster.upgrade() else { return };
@@ -194,12 +246,27 @@ pub(super) async fn suivre(cluster: Weak<Cluster>) {
                 .map_err(|e| format!("ports : {e}")),
             Err(e) => Err(format!("changement de machine : {e}")),
         };
+        let r = match (r, c.secourir().await) {
+            (Ok(()), Ok(sans)) => {
+                for s in sans.iter().filter(|s| !seuls.contains(*s)) {
+                    ruche_journal::error!("{s}. Il attend le retour de sa machine");
+                }
+                seuls = sans;
+                Ok(())
+            }
+            (Ok(()), Err(e)) => Err(format!("copies de secours : {e}")),
+            (r, _) => r,
+        };
         let r = r.err();
         if let Some(e) = r.as_ref().filter(|e| dite.as_ref() != Some(*e)) {
             ruche_journal::error!("{e}");
         }
         dite = r;
-        if releve.is_none_or(|t| t.elapsed() >= RELEVE) {
+        // Une machine qui arrive dit tout de suite ce qu'elle peut recevoir.
+        let reliees = c.reliees();
+        let nouvelle = !reliees.is_subset(&vues);
+        vues = reliees;
+        if nouvelle || releve.is_none_or(|t| t.elapsed() >= RELEVE) {
             c.relever_tout().await;
             releve = Some(Instant::now());
         }
@@ -236,13 +303,17 @@ mod tests {
                     .into_iter()
                     .collect(),
             ),
-            taches: BTreeMap::new(),
-            memoire: None,
-            caa: BTreeMap::new(),
+            ..EtatMachine::default()
         };
         assert!(!arrive(&etat, &s, &la_bas(None)), "pas encore vu");
         assert!(!arrive(&etat, &s, &la_bas(Some(0))), "démarre");
         assert!(arrive(&etat, &s, &la_bas(Some(1))));
+        let trois = ServiceSpec {
+            copies: 3,
+            ..s.clone()
+        };
+        assert!(!arrive(&etat, &trois, &la_bas(Some(2))), "il en manque une");
+        assert!(arrive(&etat, &trois, &la_bas(Some(3))));
         etat.apply(Command::stop(&s.namespace, &s.name, "alice"));
         assert!(arrive(&etat, &s, &la_bas(None)), "arrêté : rien à attendre");
     }

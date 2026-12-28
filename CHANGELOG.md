@@ -26,6 +26,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Un service survit à la perte de sa machine.** Dans un cluster, un service sans volume et sans
+  `node` va seul là où il y a de la place. Sa machine ne répond plus : il repart ailleurs en une
+  demi-minute, et y revient sans coupure à son retour. `ailleurs = true` le permet à un service qui
+  nomme sa machine, et `ruche node auto pc non` empêche Ruche de placer quoi que ce soit sur pc.
+  [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
 - **`ruche sauvegarde lancer`** copie les données de vos services sur un disque, chiffrées et
   au format de restic. La copie tourne dans un processus enfermé, qui ne voit que le dépôt et,
   en lecture seule, les volumes à copier. Bases de données par `export`, ou service arrêté le
@@ -132,6 +137,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Administrer depuis l'extérieur de chez vous, par le 443, si vous l'ouvrez :
   `ruche --sur dsm01 admin exterieur oui`. Fermé par défaut.
   [Guide](docs/guide-acces-distant.md#depuis-lextérieur-de-chez-vous).
+- Mettre Ruche à jour depuis votre poste : `ruche --sur dsm01 update`. La machine vérifie la
+  signature, garde sa clé, et revient seule à l'ancienne version si la nouvelle ne va pas.
+  [Guide](docs/guide-acces-distant.md#mettre-ruche-à-jour).
 - Déployer depuis un dépôt git : une `personne` avec `robot = true` applique ses fichiers sans code
   du téléphone, avec le seul droit `membre`.
   [Guide](docs/guide-acces-distant.md#un-robot-qui-déploie-gitops).
@@ -225,7 +233,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
-  déclaration, le premier `disque`, le premier service avec `[sauvegarde]`, `type`, `ephemere`,
+  déclaration, la première machine choisie par Ruche, le premier `disque`, le premier service avec `[sauvegarde]`, `type`, `ephemere`,
   `[demarrage]`, `relance_apres`, `[containers.x]` ou `copies`, la première `tache`, ou le premier `--ensemble`, l'état ne
   se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**, même
   après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas

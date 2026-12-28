@@ -2,6 +2,7 @@
 //! démon lancé et arrêté, image de test servie par un registre local.
 #![allow(dead_code)]
 
+pub mod deux;
 #[path = "../../../ruche-image/tests/support/mod.rs"]
 pub mod image;
 #[path = "../../../ruche-proxy/tests/support/mod.rs"]

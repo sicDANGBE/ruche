@@ -94,6 +94,9 @@ arret = true
                 "[volumes]\nx = { path = \"/g\" }\n[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\n",
             ),
             probe("exec = [\"/h\"]", ""),
+            format!(
+                "namespace = \"a/b\"\nnode = \"h\"\nailleurs = true\nimage = {{ ref = \"{IMAGE}\" }}\nresources = {{ cpu = \"1\", memory = \"64Mi\" }}\nprobe = {{ tcp = true, port = 80 }}\n"
+            ),
         ],
         Kind::Porte => [
             r#"type = "https", chemin = "/a", http = "clair""#,

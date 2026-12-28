@@ -137,7 +137,8 @@ impl Machine {
             .arg("--data")
             .arg(&data)
             // Dix fois plus vite : élection 1,5 s, retour du maître 30 s.
-            .env("RUCHE_TEST_ELECTION", "1500");
+            .env("RUCHE_TEST_ELECTION", "1500")
+            .env("RUCHE_TEST_MEMOIRE", (8u64 << 30).to_string());
         // Une seule fois : voir [`Machine::couper_a`].
         let coupure = data.with_extension("coupure");
         if let Ok(etape) = std::fs::read_to_string(&coupure) {

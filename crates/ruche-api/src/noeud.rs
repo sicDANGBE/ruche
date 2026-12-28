@@ -15,9 +15,11 @@ use ruche_state::{Command, StateError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::audit::Verifie;
+use crate::audit::{Verifie, unavailable};
 use crate::client::Tuyau;
-use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json, shares};
+use crate::server::{
+    ApiContext, Body, coded, commit, error, json_body, note, platform, read_json, shares,
+};
 use crate::services::{Journal, ServiceView};
 
 /// Refus d'une opération sur le cluster.
@@ -41,6 +43,30 @@ impl NoeudError {
             aide: aide.into(),
         }
     }
+}
+
+/// Version de Ruche ici, et dernière mise à jour lancée d'ailleurs.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Version {
+    /// Celle qui tourne.
+    pub ici: String,
+    /// Celle qui était demandée.
+    pub version: Option<String>,
+    /// `en_cours`, `faite` ou `echec`.
+    pub etat: Option<&'static str>,
+    /// Pourquoi elle a échoué ; l'ancienne version est alors remise.
+    pub raison: Option<String>,
+}
+
+/// Dernière version publiée.
+#[derive(Debug, Clone, Serialize)]
+pub struct Publiee {
+    /// Celle qui tourne ici.
+    pub ici: String,
+    /// La dernière.
+    pub publiee: String,
+    /// Vrai s'il y a de quoi se mettre à jour.
+    pub plus_recente: bool,
 }
 
 /// Carte d'une machine : publique, sans secret.
@@ -68,6 +94,9 @@ pub struct Inscription {
     /// Exposée sur Internet ou cachée ; absent : inchangé.
     #[serde(default)]
     pub entree: Option<Exposition>,
+    /// Ruche peut y placer des services de lui-même ; absent : inchangé.
+    #[serde(default)]
+    pub auto: Option<bool>,
 }
 
 /// Ce qu'une machine reçoit d'Internet.
@@ -125,6 +154,8 @@ pub struct Bilan {
     pub changees: Vec<String>,
     /// Exposées ou cachées autrement.
     pub entrees: Vec<String>,
+    /// Ouvertes ou fermées au placement.
+    pub autos: Vec<String>,
     /// Déjà comme demandé.
     pub inchangees: Vec<String>,
     /// Retirées.
@@ -199,11 +230,20 @@ pub struct Exclusion {
 pub struct EtatMachine {
     /// État par `namespace/nom` ; `None` : elle ne lance aucun conteneur.
     pub services: Option<BTreeMap<String, ServiceView>>,
+    /// Révision de sa copie de l'état.
+    #[serde(default)]
+    pub revision: Option<u64>,
     /// Ses tâches, par `namespace/nom`.
     #[serde(default)]
     pub taches: BTreeMap<String, EtatTache>,
     /// Sa mémoire, en octets.
     pub memoire: Option<u64>,
+    /// Ses processeurs.
+    #[serde(default)]
+    pub processeurs: Option<u32>,
+    /// Leur sorte : `x86_64`, `aarch64`.
+    #[serde(default)]
+    pub sorte: String,
     /// Ses sites mal protégés par le DNS.
     #[serde(default)]
     pub caa: BTreeMap<String, CaaVu>,
@@ -288,6 +328,8 @@ pub struct NoeudVu {
     pub entree: bool,
     /// Répartiteurs de charge devant elle.
     pub repartiteurs: Vec<IpAddr>,
+    /// Ruche peut y placer des services de lui-même.
+    pub auto: bool,
 }
 
 /// Ce qu'on demande aux autres machines sur leur santé.
@@ -346,6 +388,8 @@ pub trait Noeuds: Send + Sync {
     fn port(&self, nom: String, port: u16) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Expose une machine sur Internet, ou la cache.
     fn entree(&self, nom: String, e: Exposition) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Laisse Ruche placer des services sur une machine, ou non.
+    fn auto(&self, nom: String, oui: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Change l'ordre de reprise : le premier nom est le maître.
     fn ordre(&self, noms: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Change le rôle d'une machine.
@@ -382,6 +426,13 @@ pub trait Noeuds: Send + Sync {
     fn retenir(&self, ordre: &Command) -> Result<(), String>;
     /// Suspend ou reprend les mises à jour ordonnées par le maître.
     fn maj(&self, suspendre: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
+    /// Où en est la mise à jour de cette machine.
+    fn version(&self) -> Version;
+    /// Dernière version publiée.
+    fn publiee(&self) -> BoxFuture<'_, Result<Publiee, NoeudError>>;
+    /// Met cette machine à jour, une fois la signature vérifiée. Rend la main
+    /// avant le téléchargement : le démon va redémarrer.
+    fn mettre_a_jour(&self, vers: String) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Refait le cluster à partir de cette seule machine.
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>>;
     /// Ouvre un tuyau vers le port d'administration d'une autre machine.
@@ -405,6 +456,10 @@ pub trait Noeuds: Send + Sync {
     /// Mémoire d'une machine, si elle l'a déjà dite.
     fn memoire(&self, _nom: &str) -> Option<u64> {
         None
+    }
+    /// Ce que chaque machine peut recevoir ; vide hors d'un cluster.
+    fn offres(&self) -> Vec<crate::Offre> {
+        vec![]
     }
 }
 
@@ -435,6 +490,9 @@ impl Noeuds for SansNoeuds {
         Box::pin(async { Err(absent()) })
     }
     fn entree(&self, _: String, _: Exposition) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn auto(&self, _: String, _: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
     fn ordre(&self, _: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>> {
@@ -480,6 +538,15 @@ impl Noeuds for SansNoeuds {
         Err(absent().to_string())
     }
     fn maj(&self, _: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn version(&self) -> Version {
+        Version::default()
+    }
+    fn publiee(&self) -> BoxFuture<'_, Result<Publiee, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn mettre_a_jour(&self, _: String) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
@@ -821,6 +888,34 @@ struct ChangeRole {
     temoin: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Auto {
+    auto: bool,
+}
+
+/// `PUT /v1/noeuds/<nom>/auto`
+pub(crate) async fn auto(
+    ctx: &ApiContext,
+    id: &Identity,
+    nom: &str,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-auto";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: Auto = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let (cible, nom) = (format!("noeud/{nom}"), nom.to_owned());
+    mener(ctx, id, ACTION, cible, move |n| async move {
+        n.auto(nom, d.auto).await
+    })
+    .await
+}
+
 /// `PUT /v1/noeuds/ordre`
 pub(crate) async fn order(
     ctx: &ApiContext,
@@ -875,6 +970,54 @@ pub(crate) async fn updates(
         n.maj(d.suspendre).await
     })
     .await
+}
+
+/// `GET /v1/maj` et `/v1/maj/publiee`
+pub(crate) async fn versions(ctx: &ApiContext, id: &Identity, publiee: bool) -> Response<Body> {
+    if let Err(r) = admin(ctx, id, "update").await {
+        return r;
+    }
+    if !publiee {
+        return json_body(StatusCode::OK, json!(ctx.noeuds.version()));
+    }
+    match ctx.noeuds.publiee().await {
+        Ok(p) => json_body(StatusCode::OK, json!(p)),
+        Err(e) => refus(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vers {
+    version: String,
+}
+
+/// `POST /v1/maj`
+pub(crate) async fn update(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "update";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: Vers = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    // Écrit avant d'agir : la suite se passe hors de ce démon.
+    let cible = format!("ruche/{}", d.version.chars().take(40).collect::<String>());
+    if let Err(e) = commit(ctx, id, ACTION, &cible, Outcome::Ok, None).await {
+        return unavailable(&e);
+    }
+    match ctx.noeuds.mettre_a_jour(d.version).await {
+        Ok(()) => json_body(StatusCode::OK, json!({})),
+        Err(e) => {
+            note(ctx, id, ACTION, &cible, Outcome::Refus).await;
+            refus(&e)
+        }
+    }
 }
 
 /// `PUT /v1/noeuds/<nom>/role`
