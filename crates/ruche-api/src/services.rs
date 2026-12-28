@@ -25,6 +25,7 @@ use ruche_state::{Command, Placement, StateError, Store};
 use serde_json::{Value, json};
 
 use crate::audit::unavailable;
+use crate::mesures::{Historique, MesureMachine, MesureService};
 use crate::noeud::EtatRecu;
 use crate::sauvegarde::sans_copie;
 use crate::server::{
@@ -92,6 +93,18 @@ pub trait Operator: Send + Sync {
     /// Certificats des portes.
     fn certificats(&self) -> Vec<Certificat> {
         vec![]
+    }
+    /// Ce que consomme la machine ; lit les disques.
+    fn machine(&self) -> Option<MesureMachine> {
+        None
+    }
+    /// Ce que consomme un service ; lit les disques.
+    fn mesures(&self, _service: &ServiceSpec) -> MesureService {
+        MesureService::default()
+    }
+    /// 24 h d'un service (`namespace/nom`), ou de la machine (chaîne vide).
+    fn historique(&self, _cle: &str) -> Option<Historique> {
+        None
     }
     /// Journaux des instances présentes d'un service.
     fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile>;

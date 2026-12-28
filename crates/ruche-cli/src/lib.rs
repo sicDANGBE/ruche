@@ -1,6 +1,7 @@
 //! Ligne de commande de Ruche : définition des commandes et commandes clientes.
 #![forbid(unsafe_code)]
 
+mod admin;
 mod aide;
 mod cible;
 mod cle;
@@ -17,6 +18,7 @@ mod load;
 mod logs;
 mod master;
 mod mfa;
+mod monitor;
 mod noeud;
 mod plan;
 mod rendu;
@@ -41,6 +43,7 @@ pub(crate) use ruche_core::utc;
 use ruche_journal::Level;
 use serde_json::{Value, json};
 
+pub use admin::AdminAction;
 pub use aide::parse;
 pub use cible::CibleAction;
 pub use cle::CleAction;
@@ -50,6 +53,7 @@ pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{line as saisir, read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
+pub use noeud::{regler_maj, rejoindre};
 pub use rendu::{Couleur, jour};
 pub use sauvegarde::montrer as montrer_cle_copies;
 pub use serveur::{montrer as montrer_serveur, suivre as suivre_serveur};
@@ -100,12 +104,15 @@ pub enum Commande {
     /// install` : les données, les réglages et les conteneurs restent. Les
     /// sites sont coupés quelques secondes.
     ///
-    /// Les autres machines d'un cluster ne sont pas touchées : `ruche node
-    /// plan` dit dans quel ordre les mettre à jour.
+    /// Dans un cluster, commencez par le maître : 10 minutes après, il fait
+    /// suivre les autres, une par une, et s'arrête si l'une échoue. `ruche node`
+    /// montre l'avancement.
     #[command(after_help = "Exemples :
   sudo ruche update                        passe à la dernière version
   ruche update --verifier                  dit s'il y en a une plus récente
-  sudo ruche update 0.4.1                  passe à cette version")]
+  sudo ruche update 0.4.1                  passe à cette version
+  sudo ruche update --suspendre            garde les autres machines où elles en sont
+  sudo ruche update --reprendre            les fait suivre à nouveau")]
     Update(UpdateArgs),
     /// Arrête Ruche et ses conteneurs, et le retire de cette machine.
     ///
@@ -123,9 +130,13 @@ pub enum Commande {
     },
     /// Crée un cluster à un membre et sa clé maître (affiche 3 parts, 2 suffisent).
     Init {
-        /// Dossier de données.
-        #[arg(long, default_value = "/var/lib/ruche")]
-        data: PathBuf,
+        /// Dossier de données (/var/lib/ruche par défaut).
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Avec `--sur` : votre nom sur la machine neuve (celui de votre compte
+        /// par défaut).
+        #[arg(long, value_name = "NOM")]
+        personne: Option<String>,
     },
     /// Démarre le démon.
     Server {
@@ -335,6 +346,34 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
         #[arg(long)]
         json: bool,
     },
+    /// Ce que consomment la machine et chaque service, en direct.
+    ///
+    /// Se rafraîchit toutes les 2 secondes. Avec un nom de service : ses
+    /// courbes des dernières 24 h, que Ruche garde en mémoire et perd quand il
+    /// redémarre. 100 % de CPU, c'est un cœur entier. Dans un tube : un seul
+    /// relevé.
+    #[command(after_help = "Exemples :
+  ruche monitor                              tout, en continu
+  ruche monitor postgres -n maison/site      un service et ses 24 h
+  ruche monitor --une-fois                   un relevé, puis finit
+  ruche monitor --json | jq '.services[] | select(.memoire > 1e9) | .nom'
+
+Touches : q quitter, c trier par CPU, m par mémoire, n par nom, flèches et
+Entrée pour ouvrir un service, Échap pour revenir.")]
+    Monitor {
+        /// Service.
+        #[arg(requires = "namespace", add = Noms::new(complete::services))]
+        service: Option<String>,
+        /// Namespace, projets compris.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+        /// Un seul relevé.
+        #[arg(long)]
+        une_fois: bool,
+        /// Un seul relevé, en JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Cherche ce qui ne va pas sur cette machine, et dit quoi faire.
     ///
     /// Examine le disque jusqu'au matériel, Ruche, les services, le réseau, les
@@ -501,6 +540,16 @@ puis, dans le fichier du service :
         #[command(subcommand)]
         action: MfaAction,
     },
+    /// Par où cette machine s'administre à distance.
+    #[command(after_help = "Exemples :
+  ruche admin                              dit si l'accès de l'extérieur est ouvert
+  ruche --sur dsm01 admin exterieur oui    l'ouvre, par le 443
+  ruche --sur dsm01 admin exterieur non    le ferme, et coupe ce qui y passait")]
+    Admin {
+        /// Action ; sans elle, montre le réglage.
+        #[command(subcommand)]
+        action: Option<AdminAction>,
+    },
     /// Écrit, installe ou met à jour l'autocomplétion de votre shell.
     #[command(after_help = "Pour l'activer, puis ouvrir un nouveau terminal :
   sudo ruche completion bash --installer      pour tous les comptes (ou zsh, fish)
@@ -619,7 +668,7 @@ impl Commande {
                 | Commande::Test { .. }
                 | Commande::Uninstall(_)
                 | Commande::Check { .. }
-                | Commande::Init { .. }
+                | Commande::Init { data: Some(_), .. }
                 | Commande::Server { .. }
                 | Commande::Completion { .. }
                 | Commande::Cle { .. }
@@ -1121,6 +1170,11 @@ pub enum NodeAction {
 pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     let api = match &cli.sur {
         Some(nom) if !cli.command.seule() => {
+            if matches!(cli.command, Commande::Unlock | Commande::Rekey)
+                && let Err(e) = cible::garder_les_parts(nom, cli.cle.as_deref()).await
+            {
+                return Some(e.dire());
+            }
             match cible::client(nom, cli.cle.as_deref(), false).await {
                 Ok(api) => api,
                 Err(e) => return Some(e.dire()),
@@ -1135,7 +1189,6 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Check { .. }
         | Commande::Doctor(_)
         | Commande::Test { .. }
-        | Commande::Init { .. }
         | Commande::Server { .. }
         | Commande::Sauvegarde {
             action: Some(SauvegardeAction::Cle {
@@ -1144,6 +1197,11 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             ..
         }
         | Commande::Restaurer { machine: true, .. } => return None,
+        Commande::Init { .. } if cli.sur.is_none() => return None,
+        Commande::Init { personne, .. } => {
+            let nom = cli.sur.as_deref().unwrap_or_default();
+            master::init(&api, nom, personne.as_deref()).await
+        }
         Commande::Sauvegarde { action: None, json } => sauvegarde::table(&api, *json).await,
         Commande::Sauvegarde {
             action:
@@ -1200,7 +1258,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             ..
         } => sauvegarde::cle(&api, machine.as_ref()).await,
         Commande::Cle { action } => cle::run(cli.cle.as_deref(), action.as_ref()).await,
-        Commande::Cible { action } => cible::run(action.as_ref()),
+        Commande::Cible { action } => cible::run(cli.cle.as_deref(), action.as_ref()).await,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
         Commande::Join { annuler: true, .. } => noeud::cancel(&api).await,
@@ -1310,6 +1368,21 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         Commande::Status { namespace, json } => {
             status::status(&api, namespace.as_deref(), *json).await
         }
+        Commande::Monitor {
+            service,
+            namespace,
+            une_fois,
+            json,
+        } => {
+            monitor::run(
+                &api,
+                service.as_deref(),
+                namespace.as_deref(),
+                *une_fois,
+                *json,
+            )
+            .await
+        }
         Commande::Debug(a) => debug::run(&api, a).await,
         Commande::Secret { action } => secret::run(&api, action).await,
         Commande::Harden {
@@ -1328,6 +1401,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         }
         Commande::Image { action } => image::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
+        Commande::Admin { action } => admin::run(&api, action.as_ref()).await,
         Commande::Audit {
             action: AuditAction::Verify { file: Some(f), .. },
         } => audit_verify_file(f),

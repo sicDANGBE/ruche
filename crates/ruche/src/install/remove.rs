@@ -154,6 +154,8 @@ pub fn uninstall(a: &UninstallArgs) -> Result<(), String> {
     {
         gone(std::fs::remove_file(&f), &f)?;
     }
+    let avant = Path::new(super::ordre::AVANT);
+    gone(std::fs::remove_dir_all(avant), avant)?;
     run("systemctl", &["daemon-reload"])?;
     if nix::unistd::User::from_name(COMPTE).is_ok_and(|u| u.is_some()) {
         run("userdel", &[COMPTE])?;

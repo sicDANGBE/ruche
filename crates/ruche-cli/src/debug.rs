@@ -147,10 +147,10 @@ fn variable(s: &str) -> Result<(String, String), String> {
 }
 
 /// Terminal du poste en mode brut, rétabli à la destruction.
-struct Raw(Termios);
+pub(crate) struct Raw(Termios);
 
 impl Raw {
-    fn enter() -> Option<Self> {
+    pub(crate) fn enter() -> Option<Self> {
         let stdin = std::io::stdin();
         let before = tcgetattr(&stdin).ok()?;
         let mut t = before.clone();
@@ -423,6 +423,9 @@ async fn session(api: &ApiClient, a: &DebugArgs) -> ExitCode {
         }
     }
     if a.tracer {
+        if let Err(code) = crate::mfa::pas_a_travers(api) {
+            return code;
+        }
         let code = crate::mfa::read_hidden("Code affiché par l'application : ").await;
         let mut ask = json!({ "code": code });
         if let Some(i) = &a.instance {

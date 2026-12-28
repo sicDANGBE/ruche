@@ -26,6 +26,27 @@ verrouillé ou ne répond plus.
 `doctor` ne fait passer aucun trafic d'essai et ne relit pas tout le disque : il ne voit que ce
 qui a déjà laissé une trace.
 
+## Suivre la consommation
+
+```sh
+sudo ruche monitor
+```
+
+L'écran montre, toutes les 2 secondes, la machine puis chaque service : CPU (100 % vaut un cœur),
+mémoire et volumes avec leur limite, trafic, et relances subies depuis 24 h. Un problème vu par les
+[contrôles réguliers](#contrôles-réguliers) y est rappelé en haut.
+
+- `c`, `m`, `n` trient par CPU, mémoire ou nom. Les flèches et Entrée ouvrent un service et ses
+  courbes de 24 h ; Échap revient, `q` quitte.
+- `ruche monitor postgres -n perso` ouvre un service directement.
+- `--une-fois` affiche une fois et s'arrête, `--json` sert aux scripts.
+- Quelqu'un qui n'est pas administrateur ne voit que les services de ses namespaces.
+
+Ruche garde un point par minute, en mémoire seulement : les courbes repartent de zéro quand il
+redémarre. Un blanc dans une courbe est un moment où le service ne tournait pas. La colonne DISQUE
+reste vide si la [taille des volumes](guide-installation.md#limiter-la-taille-des-volumes) n'est pas
+imposée. Pour garder des mois de mesures, `--json` peut alimenter un autre outil.
+
 ## Disque en panne
 
 Codes `R1601`, `W1601` (erreurs vieilles de plus d'un jour), `R1606` et `W1606` (le disque annonce
@@ -178,6 +199,10 @@ partout : seulement ce que cette machine voit.
 ## Machine
 
 - `W1650` : mémoire presque pleine. `W1651` : horloge non synchronisée.
+- `R1650` : systemd, qui lance tout sur la machine, s'est arrêté après une erreur interne. Seul un
+  redémarrage le remet en marche.
+- `R1651` : le noyau démarre sans le contrôleur `cpu`, `memory` ou `pids`. C'est le réglage d'origine
+  de certains Raspberry Pi pour `memory`.
 - `R0001`, `R0002`, `R0003` : le noyau n'offre plus ce que Ruche exige, par exemple après un
   changement de noyau.
 - `W0015` : Kubernetes tourne à côté.

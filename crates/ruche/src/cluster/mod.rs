@@ -4,7 +4,9 @@ mod audit;
 pub mod carte;
 mod etats;
 mod exploiter;
+mod maj;
 mod pairs;
+mod passage;
 mod rattacher;
 mod remise;
 mod veille;
@@ -17,10 +19,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
+use crate::install::ordre::Suivi;
 use futures::future::BoxFuture;
 use ruche_api::{
     Arrivee, Bilan, CaaVu, CarteVue, EtatRecu, Exclusion, Exposition, Inscriptions, Journal,
-    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Sealer, Trail, Verifie,
+    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Sealer, Trail, Tuyau, Verifie,
 };
 use ruche_audit::{AuditEntry, AuditError, Outcome};
 use ruche_config::{Kind, Object, ServiceSpec};
@@ -38,6 +41,7 @@ use tokio::time::Instant;
 use crate::keyring::Keyring;
 use carte::{cartes, devinees};
 use pairs::{ParLien, RAFT};
+pub use passage::Guichet;
 use veille::{Delais, Geste, Regard};
 use versions::{Offre, Prise, Verdict, juger, separees};
 
@@ -64,6 +68,8 @@ const RELANCE: u8 = 9;
 const JOURNAL: u8 = 10;
 /// Flux : journal d'audit de l'autre machine, précédé de sa taille.
 const AUDIT: u8 = 11;
+/// Flux : connexion d'administration, portée jusqu'ici par l'autre machine.
+const ADMIN: u8 = 12;
 /// Appel : une machine apporte ses services au cluster.
 const RATTACHER: u8 = 15;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
@@ -235,6 +241,13 @@ pub struct Cluster {
     demandes: Mutex<BTreeMap<u64, remise::Credit>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
+    /// Mises à jour des autres machines, ou de celle-ci sur ordre.
+    conduite: Mutex<maj::Conduite>,
+    /// Un seul envoi du programme à la fois.
+    envoi: tokio::sync::Semaphore,
+    demarre: Instant,
+    /// Qui sert les passages d'administration menés ici.
+    guichet: Mutex<Option<Weak<dyn Guichet>>>,
     /// Moment du démarrage, en nanosecondes : le distingue des précédents.
     demarrage: u64,
     moi: Weak<Cluster>,
@@ -267,7 +280,7 @@ fn abimee(quoi: &str) -> NoeudError {
 }
 
 /// Nom de cette machine dans le cluster, tiré de son nom d'hôte.
-fn mon_nom(hote: &str) -> Option<Name> {
+pub fn mon_nom(hote: &str) -> Option<Name> {
     let court = hote.split('.').next()?.to_ascii_lowercase();
     let sain: String = court
         .chars()
@@ -286,6 +299,7 @@ impl Cluster {
         local: Arc<Local>,
         audit: Arc<dyn Trail>,
     ) -> Result<Arc<Self>, String> {
+        Suivi::demarrer();
         let registre = au_demarrage(&state, &local).map_err(|e| e.to_string())?;
         let retenus = local.lire(ARRETS).map_err(|e| e.to_string())?;
         let retenus = retenus.and_then(|b| serde_json::from_slice(&b).ok());
@@ -323,6 +337,10 @@ impl Cluster {
             refusee: Mutex::default(),
             demandes: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
+            conduite: Mutex::default(),
+            envoi: tokio::sync::Semaphore::new(1),
+            demarre: Instant::now(),
+            guichet: Mutex::default(),
             demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
                 .map_or(0, |d| d.as_nanos() as u64),
             moi: moi.clone(),
@@ -1510,6 +1528,7 @@ impl Cluster {
         {
             soucis.insert(moi.id, INCOMPRIS.into());
         }
+        let maj = verrou(&self.conduite).dits.clone();
         let annonces = Annonce::toutes(&self.state.read());
         let machines = r.ordre.iter().filter_map(|id| r.numero(*id));
         machines
@@ -1532,6 +1551,7 @@ impl Cluster {
                     souci: soucis.get(&n.id).cloned(),
                     ici,
                     empreinte: n.cle.empreinte(),
+                    carte: passage::carte(n),
                     presente: ici || p.is_some_and(|p| p.reliee),
                     vue_il_y_a: p.and_then(|p| p.vu).map(|v| v.elapsed().as_secs()),
                     aller_retour_ms: p
@@ -1546,6 +1566,7 @@ impl Cluster {
                         }
                     },
                     refus: p.and_then(|p| p.refus.clone()),
+                    maj: maj.get(&n.id).cloned(),
                     adresses: n.adresses.clone(),
                     entree: r.entree(n.id).is_some(),
                     repartiteurs: r.entree(n.id).unwrap_or_default(),
@@ -1693,6 +1714,7 @@ impl Cluster {
         } else {
             m.controles = Controles::default();
         }
+        self.suivre_maj(chef == Some(v.id) && confiance);
         let regard = Regard {
             registre: &r,
             moi: v.id,
@@ -2247,7 +2269,8 @@ impl Cluster {
 }
 
 /// Sans conteneurs, donc sans entrée : ouvre le 443 et le port réservé aux
-/// seules machines, dès qu'il y a un cluster.
+/// seules machines, dès qu'il y a un cluster, et le 443 à qui administre de
+/// l'extérieur.
 pub async fn ecouter_seul(
     ecoute: SocketAddr,
     mut noeuds: watch::Receiver<Option<EntreeNoeuds>>,
@@ -2400,6 +2423,8 @@ impl Service for Portier {
                 ETATS => c.dire_etat(&de),
                 REMISE => c.remettre(&de, &corps).await,
                 DEPOT => c.ranger(&de, &corps).await,
+                maj::ETAT => c.dire_maj(&de, &corps).await,
+                maj::ORDRE => c.obeir(&de, &corps).await,
                 RELANCE => c.relancer_ici(&de, &corps).await,
                 RATTACHER => c.rattacher(&de, corps).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
@@ -2416,12 +2441,19 @@ impl Service for Portier {
                 return;
             }
             let de = c.selon_etat(de);
-            if let Some((&VISITE, tete)) = ouverture.split_first() {
+            if let [maj::PROGRAMME, nom @ ..] = &ouverture[..]
+                && let nom @ ("ruche-x86_64" | "ruche-aarch64") =
+                    std::str::from_utf8(nom).unwrap_or_default()
+            {
+                c.envoyer_programme(nom, flux).await;
+            } else if let Some((&VISITE, tete)) = ouverture.split_first() {
                 c.visiteur(&de, tete, flux).await;
             } else if let Some((&JOURNAL, demande)) = ouverture.split_first() {
                 c.journal_ici(&de, demande, flux).await;
             } else if ouverture == [AUDIT] {
                 c.audit_ici(&de, flux).await;
+            } else if ouverture == [ADMIN] {
+                c.passage_ici(&de, flux).await;
             }
         })
     }
@@ -2499,8 +2531,26 @@ impl Noeuds for Cluster {
     fn retenir(&self, ordre: &Command) -> Result<(), String> {
         self.retenir(ordre)
     }
+    fn maj(&self, suspendre: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(self.regler_maj(suspendre))
+    }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(self.sauver())
+    }
+    fn passage<'a>(
+        &'a self,
+        machine: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn Tuyau>, NoeudError>> {
+        Box::pin(self.passage_vers(machine))
+    }
+    fn signer(&self, message: &[u8]) -> Result<(String, Vec<u8>), NoeudError> {
+        self.signer(message)
+    }
+    fn signe(&self, par: &str, message: &[u8], signature: &[u8]) -> bool {
+        self.signe(par, message, signature)
+    }
+    fn nom(&self) -> Option<String> {
+        self.nom()
     }
     fn etats(&self) -> BoxFuture<'_, BTreeMap<String, EtatRecu>> {
         Box::pin(self.etats_connus())

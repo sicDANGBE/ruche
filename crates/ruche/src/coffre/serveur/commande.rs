@@ -202,6 +202,13 @@ async fn relancer(api: &ApiClient, systemd: bool) -> Result<(), Arret> {
 async fn mener(o: &Options<'_>) -> Result<ExitCode, Arret> {
     install::need_root("restaurer --machine")?;
     if !crate::daemon::initialised(o.data) {
+        // `ruche install` seul continuerait d'attendre le poste.
+        if crate::premier::attendue(o.data).is_some() {
+            return Err(Arret::Texte(
+                "cette machine attend sa clé maître : créez-la depuis votre poste, avec `ruche --sur <machine> init`, puis relancez ici"
+                    .into(),
+            ));
+        }
         return Err(Arret::Texte(
             "Ruche n'est pas installé ici : `sudo ruche install` d'abord, puis relancez".into(),
         ));

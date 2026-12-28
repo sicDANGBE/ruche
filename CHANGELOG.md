@@ -84,6 +84,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   machine du cluster. [Guide](docs/guide-sauvegarde.md).
 - Une machine seule qui a déjà un disque de sauvegarde ne peut pas rejoindre un cluster : ses
   copies n'y seraient plus lisibles (`R1503`).
+- **Le maître met les autres machines à jour** : 10 minutes après lui, une par une. Chacune vérifie
+  la signature, reçoit le programme du maître si elle ne peut pas le télécharger, et revient seule à
+  l'ancienne version si la nouvelle ne marche pas ; tout s'arrête alors. `ruche update --suspendre`
+  et `--reprendre`. Une machine en 0.4 ou avant ne suit pas : passez-y à la 0.5.0 à la main, une
+  dernière fois. [Guide](docs/guide-cluster.md#mettre-à-jour).
 - **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
   visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
   arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
@@ -116,6 +121,20 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   le réseau local, et seulement si une clé est déclarée. Lancer une copie ou restaurer un service
   marche aussi à distance ; `ruche sauvegarde cle` et `ruche restaurer --machine`, non :
   [guide](docs/guide-acces-distant.md).
+- Administrer un serveur loué à travers une machine de la maison, sans rien y ouvrir :
+  `ruche cible add ionos --par dsm01`, puis `ruche --sur ionos status`. La machine du milieu ne
+  peut ni lire ni changer ce qui passe.
+  [Guide](docs/guide-acces-distant.md#un-serveur-loué-à-travers-une-machine-de-la-maison).
+- Installer une machine sans SSH : `ruche install --rejoindre <carte>` la relie au cluster,
+  `ruche install --admin <clé>` laisse créer sa clé maître depuis votre poste, avec
+  `ruche --sur <machine> init`.
+  [Guide](docs/guide-acces-distant.md#installer-une-machine-sans-ssh).
+- Administrer depuis l'extérieur de chez vous, par le 443, si vous l'ouvrez :
+  `ruche --sur dsm01 admin exterieur oui`. Fermé par défaut.
+  [Guide](docs/guide-acces-distant.md#depuis-lextérieur-de-chez-vous).
+- Déployer depuis un dépôt git : une `personne` avec `robot = true` applique ses fichiers sans code
+  du téléphone, avec le seul droit `membre`.
+  [Guide](docs/guide-acces-distant.md#un-robot-qui-déploie-gitops).
 - **Réglages** : un objet `config` garde des fichiers et des valeurs, comme un ConfigMap de
   Kubernetes. Un service les reçoit par `[configs]` (des fichiers dans un dossier) ou `env_de`
   (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient
@@ -130,6 +149,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-sante.md#essayer-le-réseau).
 - Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
   5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
+- `sudo ruche monitor` montre en direct ce que consomment la machine et chaque service (CPU,
+  mémoire, volumes, trafic, relances), avec leurs courbes sur 24 h.
+  [Guide](docs/guide-sante.md#suivre-la-consommation).
 - **Envoyer tout un dossier d'un coup, ou rien** : `ruche apply -f maison --ensemble maison`.
   Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
   `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est

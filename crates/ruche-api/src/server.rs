@@ -541,6 +541,9 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
     }
     match (req.method().clone(), segs.as_slice()) {
         (Method::POST, ["acces"]) => crate::acces::ouvrir(ctx, id, req).await,
+        (Method::GET | Method::PUT, ["acces", "exterieur"]) => {
+            crate::acces::dehors(ctx, id, req).await
+        }
         (Method::GET, ["status"]) => {
             let services = crate::services::overview(ctx, id).await;
             json_body(
@@ -549,6 +552,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                     "revision": ctx.state.read().revision(),
                     "services": services,
                     "verrouille": ctx.sealer.is_locked() && !ctx.sealer.temoin(),
+                    "temoin": ctx.sealer.temoin(),
                     "manque": ctx.sealer.manque(),
                     "reprise": ctx.sealer.reprise(),
                     "entree": ctx.operator.entree(),
@@ -559,6 +563,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 }),
             )
         }
+        (Method::GET, ["mesures"]) => crate::mesures::read(ctx, id, &query).await,
         (Method::GET, ["sante"]) => crate::services::health(ctx, id),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["ensemble"]) => crate::ensemble::apply(ctx, id, req).await,
@@ -594,7 +599,12 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["noeuds"]) => crate::noeud::add(ctx, id, req).await,
         (Method::POST, ["noeuds", "sauver"]) => crate::noeud::rescue(ctx, id, req).await,
         (Method::POST, ["noeuds", "carte"]) => crate::noeud::card(ctx, id, req).await,
+        (Method::POST, ["noeuds", n, "passage"]) => crate::passage::ouvrir(ctx, id, n, req).await,
+        (Method::POST, ["noeuds", n, "attestation"]) => {
+            crate::acces::attester(ctx, id, n, req).await
+        }
         (Method::DELETE, ["noeuds", n]) => crate::noeud::evict(ctx, id, n).await,
+        (Method::PUT, ["noeuds", "maj"]) => crate::noeud::updates(ctx, id, req).await,
         (Method::PUT, ["noeuds", "ordre"]) => crate::noeud::order(ctx, id, req).await,
         (Method::PUT, ["noeuds", n, "role"]) => crate::noeud::role(ctx, id, n, req).await,
         (Method::PUT, ["noeuds", n, "entree"]) => crate::noeud::entrance(ctx, id, n, req).await,
@@ -700,7 +710,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/ensemble, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/entree|/port|/role]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/sante, /v1/mesures, /v1/apply, /v1/ensemble, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/maj|/sauver|/<nom>[/entree|/port|/role|/passage|/attestation]], /v1/rejoindre, /v1/acces[/exterieur]",
             ),
         ),
     }
@@ -775,7 +785,7 @@ pub(crate) async fn record_change(
         Some(Object::Droit(d)) => json!({ "personne": d.person, "droits": d.rights }),
         Some(Object::Personne(p)) => {
             let cles: Vec<String> = p.cles.iter().map(|c| c.empreinte()).collect();
-            json!({ "uid": p.uid, "cles": cles })
+            json!({ "uid": p.uid, "cles": cles, "robot": p.robot })
         }
         // Ce que le profil d'image a laissé passer, à la demande du service.
         Some(Object::Service(_)) if !exceptions.is_empty() => json!({ "exceptions": exceptions }),

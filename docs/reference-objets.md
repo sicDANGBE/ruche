@@ -427,6 +427,7 @@ Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d
 | `uid` | entier | obligatoire sans `cles` | numéro du compte Linux (`id -u alice`), unique sur sa machine, différent de 0 |
 | `node` | nom | aucun | machine du cluster où est ce compte. Sans lui : celle qui a créé le cluster. |
 | `cles` | liste de textes | obligatoire sans `uid` | clés publiques données par `ruche cle` sur ses postes, 8 au plus, pour administrer à distance ; une clé n'appartient qu'à une personne |
+| `robot` | `true` ou `false` | `false` | programme qui déploie seul (GitOps) : aucun code du téléphone, mais une clé sans `uid`, et le seul droit `membre` |
 
 ## `droit`
 

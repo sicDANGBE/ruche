@@ -4,7 +4,10 @@
     maison : dsm01 et pc, derrière une box qui n'ouvre AUCUN port
     ailleurs : ionos, un serveur loué avec une adresse publique
 
-    sudo python3 it-cluster.py CHEMIN/ruche
+    sudo python3 it-cluster.py CHEMIN/ruche [CHEMIN/ruche-plus-recent]
+
+Le second programme, même code et numéro plus grand, sert à l'essai de mise à jour du
+cluster ; sans lui, cette partie est sautée.
 
 Cinq espaces réseau, sans conteneurs ; tout est retiré à la fin.
 Demande iproute2, nftables, et ansible-playbook pour la dernière partie (sautée s'il manque).
@@ -137,8 +140,10 @@ def demarrer(m):
     if os.path.exists(f"{d}/api.sock"):
         os.unlink(f"{d}/api.sock")
     # Son propre nom d'hôte, comme sur une vraie machine.
-    lancer = f"hostname {m}; exec {' '.join(commande(m))} server --sans-conteneurs --https 0.0.0.0:443 --acme-annuaire https://127.0.0.1:9/dir --data {d}"
-    env = dict(os.environ)
+    programme = VERSIONS.get(m, RUCHE)
+    ordre = ' '.join([programme, *commande(m)[1:]])
+    lancer = f"hostname {m}; exec {ordre} server --sans-conteneurs --https 0.0.0.0:443 --acme-annuaire https://127.0.0.1:9/dir --data {d}"
+    env = {**os.environ, "RUCHE_TEST_MAJ": f"{DOSSIER}/{m}-maj.sh"}
     if m in ENTREES:
         env["RUCHE_ENTREE"] = f"{DOSSIER}/entree-{m}.sock"
     with open(f"{d}.log", "a", encoding="utf-8") as journal:
@@ -328,6 +333,40 @@ def sites():
     dire("une machine cachée ne sert plus Internet ; un répartiteur déclaré donne le visiteur")
 
 
+def administrer():
+    """De l'extérieur, par le 443 : l'entrée d'ionos, à part, passe la personne à `ruche`."""
+    env = {**os.environ, "HOME": DOSSIER, "XDG_RUNTIME_DIR": f"{DOSSIER}/run"}
+    env.pop("XDG_CONFIG_HOME", None)
+    os.mkdir(f"{DOSSIER}/run", 0o700)
+
+    def poste(*args, code=0):
+        cmd = ["ip", "netns", "exec", P + "net", RUCHE, *args]
+        r = subprocess.run(cmd, env=env, input="quatre mots sans rapport", capture_output=True, text=True, check=False)
+        assert code is None or r.returncode == code, f"ruche {' '.join(args)}\n{r.stdout}{r.stderr}"
+        return r.stdout + r.stderr
+
+    cle = poste("cle", "creer").splitlines()
+    cle = next(c for c in cle if c.startswith("ruche-cle1."))
+    poste("cle", "ouvrir")
+    tete = 'api = "ruche/v1"\nkind = "{}"\nname = "romeo"\nnamespace = "plateforme"\n'
+    for o in [tete.format("personne") + f'cles = ["{cle}"]\n',
+              tete.format("droit") + 'personne = "romeo"\ndroits = ["admin"]\n']:
+        with open(f"{DOSSIER}/objet.toml", "w", encoding="utf-8") as f:
+            f.write(o)
+        ruche("dsm01", "apply", "-f", f"{DOSSIER}/objet.toml")
+    carte = ruche("ionos", "node", "carte").strip()
+    poste("cible", "add", "ionos", carte, "--adresse", "203.0.113.10:443")
+    dehors = lambda: poste("--sur", "ionos", "status", code=None)
+    assert "R1821" in dehors(), dehors()
+    ruche("ionos", "admin", "exterieur", "oui")
+    attendre("443 administré", lambda: "error" not in dehors())
+    voit("ionos", *ADRESSES)
+    assert demander("net", ADRESSES["ionos"], "vitrine").endswith("200")
+    ruche("ionos", "admin", "exterieur", "non")
+    attendre("443 refermé", lambda: "R1821" in dehors())
+    dire("administrée de l'extérieur par le 443 seulement quand c'est demandé, à côté des sites")
+
+
 def coupure():
     dans("box", "ip link set wan down")
     voit("ionos", "ionos")
@@ -413,6 +452,106 @@ def ansible():
     dire("Ansible relie les trois machines ; relancé, il ne change rien")
 
 
+VERSIONS = {}  # machine : programme qui y tourne
+
+
+def publier(neuf, version, *, abime=False):
+    """Une version signée par une clé d'essai, servie à la maison seulement."""
+    d = f"{DOSSIER}/publie/download/v{version}"
+    os.makedirs(d, exist_ok=True)
+    cle = f"{DOSSIER}/cle"
+    if not os.path.exists(cle):
+        sh(f"ssh-keygen -q -t ed25519 -N '' -f {cle}")
+    nom = f"ruche-{os.uname().machine}"
+    shutil.copy(neuf, f"{d}/{nom}")
+    ici = ".".join(sh(f"{RUCHE} --version").split()[1].split(".")[:2])
+    sh(f"cd {d} && rm -f FICHE.sig && printf 'version {version}\\ndepuis {ici}\\n' > FICHE"
+       f" && sha256sum {nom} >> FICHE && ssh-keygen -q -Y sign -f {cle} -n ruche-version FICHE")
+    if abime:
+        with open(f"{d}/{nom}", "ab") as f:
+            f.write(b"x")
+
+
+def installeur(m, *, casse=False):
+    """À la place de systemd : remplace le programme, relance, ou revient en arrière."""
+    with open(f"{DOSSIER}/{m}-maj.sh", "w", encoding="utf-8") as f:
+        f.write(f"#!/bin/sh\necho {'casse' if casse else 'installe'} > {DOSSIER}/{m}-maj.fait\n")
+    os.chmod(f"{DOSSIER}/{m}-maj.sh", 0o755)
+
+
+def installe(m, version):
+    """Ce que ferait le programme de surveillance, une fois l'ordre reçu."""
+    fait, suivi = f"{DOSSIER}/{m}-maj.fait", f"{DOSSIER}/{m}-maj.json"
+    attendre(f"{m} reçoit l'ordre", lambda: os.path.exists(fait), 60)
+    with open(fait, encoding="utf-8") as f:
+        casse = "casse" in f.read()
+    os.unlink(fait)
+    if not casse:
+        VERSIONS[m] = f"{DOSSIER}/{m}-maj.neuf.{version}"
+        os.replace(f"{DOSSIER}/{m}-maj.neuf", VERSIONS[m])
+    tuer(m)
+    demarrer(m)
+    phase = {"echec": "essai de panne"} if casse else "faite"
+    with open(suivi, "w", encoding="utf-8") as f:
+        json.dump({"version": [int(x) for x in version.split(".")], "phase": phase}, f)
+
+
+def versions():
+    return {n["nom"]: n["version"] for n in json.loads(ruche("dsm01", "node", "--json"))["noeuds"]}
+
+
+def mise_a_jour(neuf):
+    ancienne, version = (sh(f"{p} --version").split()[1] for p in (RUCHE, neuf))
+    publier(neuf, version)
+    serveur = subprocess.Popen(
+        ["ip", "netns", "exec", f"{P}dsm01", sys.executable, "-m", "http.server", "-b", "127.0.0.1", "8099",
+         "-d", f"{DOSSIER}/publie"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        os.environ["RUCHE_URL"] = "http://127.0.0.1:8099"  # joignable de dsm01 seulement
+        os.environ["RUCHE_CLES"] = f"{DOSSIER}/cle.pub"
+        for m in ADRESSES:
+            installeur(m, casse=m == "pc")
+            tuer(m)
+        VERSIONS["dsm01"] = neuf
+        for m in ADRESSES:
+            demarrer(m)
+        mene("dsm01", delai=90)
+        attendre("annonce", lambda: "ionos : passera à la" in ruche("dsm01", "node"), 60)
+        ruche("dsm01", "update", "--suspendre")
+        attendre("suspension", lambda: "ionos : mises à jour suspendues" in ruche("dsm01", "node"), 60)
+        ruche("pc", "update", "--reprendre")
+        assert versions()["ionos"] == ancienne
+        dire("mise à jour annoncée, suspendue, puis reprise d'une autre machine")
+
+        attendre("recul de 2 min", lambda: os.path.exists(f"{DOSSIER}/ionos-maj.fait"), 180)
+        assert not os.path.exists(f"{DOSSIER}/pc-maj.neuf"), "deux machines à la fois"
+        with open(f"{DOSSIER}/ionos.log", encoding="utf-8") as f:
+            assert "le programme est demandé à dsm01" in f.read()
+        installe("ionos", version)
+        dire("le témoin, qui ne joint pas la publication, a reçu le programme du maître, signé")
+
+        installe("pc", version)
+        assert versions()["ionos"] == version
+        attendre("arrêt", lambda: "mise à jour vers la" in (t := ruche("dsm01", "node")) and "essai de panne" in t, 90)
+        time.sleep(8)
+        assert not os.path.exists(f"{DOSSIER}/pc-maj.fait") and versions()["pc"] == ancienne
+        dire("pc échoue : tout s'arrête, et rien ne lui est redemandé")
+
+        installeur("pc")
+        ruche("dsm01", "update", "--reprendre")
+        installe("pc", version)
+        attendre("tout à jour", lambda: set(versions().values()) == {version}, 60)
+        for m in ADRESSES:
+            voit(m, *ADRESSES, delai=70)
+        attendre("plus rien à dire", lambda: "passe" not in ruche("dsm01", "node"), 60)
+        sh_audit = ruche("pc", "audit", "list")
+        assert "maj-ordre" in sh_audit and "maj-fin" in sh_audit, sh_audit
+        print(ruche("dsm01", "node"))
+        dire("après --reprendre, pc suit aussi ; tout est dans l'audit")
+    finally:
+        serveur.kill()
+
+
 def ranger():
     for d in [*demons.values(), *serveurs]:
         d.kill()
@@ -432,9 +571,12 @@ try:
     relier()
     sites()
     inconnu_dehors()
+    administrer()
     coupure()
     arret_brutal()
     port_reserve()
+    if len(sys.argv) > 2:
+        mise_a_jour(os.path.abspath(sys.argv[2]))
     ansible()
     print("Tout est bon.")
 except BaseException:

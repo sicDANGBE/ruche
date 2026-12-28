@@ -18,10 +18,12 @@ mod images;
 mod install;
 mod journal;
 mod keyring;
+mod mesures;
 mod node;
 mod operate;
 mod pauses;
 mod people;
+mod premier;
 mod remise;
 mod routes;
 mod sante;
@@ -110,6 +112,9 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+    if let Some("__maj") = args.get(1).map(String::as_str) {
+        return install::ordre::surveiller();
+    }
     let reserve = ruche_reprise::Reserve::recevoir();
     if args.get(1).is_some_and(|a| a == "__entree") {
         return entree::programme(&args[2..], reserve);
@@ -146,9 +151,12 @@ fn main() -> ExitCode {
         }
         let r = match &cli.command {
             Commande::Install(a) => install::install(a, &cli.socket).await,
-            Commande::Update(a) => install::update::update(a).await,
+            Commande::Update(a) => install::update::update(a, &cli.socket).await,
             Commande::Uninstall(a) => install::remove::uninstall(a),
-            Commande::Init { data } => daemon::init(data).await,
+            Commande::Init { data, .. } => {
+                let ici = std::path::Path::new("/var/lib/ruche");
+                daemon::init(data.as_deref().unwrap_or(ici)).await
+            }
             Commande::Server {
                 data,
                 sans_conteneurs,

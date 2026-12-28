@@ -13,6 +13,7 @@ import base64
 import glob
 import gzip
 import hashlib
+import hmac
 import http.client
 import http.server
 import io
@@ -34,6 +35,7 @@ IMG = "/var/lib/ruche.img"
 BASH = "/etc/bash_completion.d/ruche"
 ZSH = "/usr/local/share/zsh/site-functions/_ruche"
 CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
+UNITE_ENTREE = "/etc/systemd/system/ruche-entree.service"
 PORT, REGISTRE = 8099, 8098
 # La version que `ruche update` trouve, et ses fichiers.
 DERNIERE, SUIVANTE = "v99.0.0", "/root/ruche-suivante"
@@ -497,6 +499,45 @@ def survie(parts):
     assert "a planté" not in sh("ruche status")
 
 
+def ordonner(neuf):
+    """Ce que fait le démon à qui le maître ordonne une mise à jour, une fois le programme reçu."""
+    d = "/usr/local/bin/.ruche-avant"
+    sh(f"rm -rf {d}; install -d -m 700 {d}; cp {BIN} {d}/ruche; cp /etc/systemd/system/ruche.service {UNITE_ENTREE} {d}/")
+    sh(f"cp {CONF} {d}/reglages.conf; install -m 755 {neuf} {d}/neuf")
+    with open("/var/lib/ruche/maj.json", "w", encoding="utf-8") as f:
+        json.dump({"version": [99, 0, 0], "phase": "en_cours"}, f)
+    sh(f"systemd-run --unit=ruche-maj --collect --quiet {d}/ruche __maj")
+
+    def phase():
+        with open("/var/lib/ruche/maj.json", encoding="utf-8") as f:
+            return json.load(f)["phase"]
+
+    attendre("fin de la mise à jour", lambda: phase() != "en_cours", 200)
+    return phase()
+
+
+def sur_ordre():
+    print("== mise à jour ordonnée par le maître : un programme cassé est remplacé par l'ancien")
+    poses = f"sha256sum {BIN} {CONF} {UNITE_ENTREE}"
+    avant, empreinte = pid(), sh(poses)
+    with open("/root/casse", "w", encoding="utf-8") as f:
+        f.write(
+            '#!/bin/sh\n[ "$1" = server ] && exec sleep 1000\n[ "$1" = install ] || exit 0\n'
+            f"cp $0 {BIN}.n; mv {BIN}.n {BIN}; echo >> {CONF}; echo >> {UNITE_ENTREE}; systemctl daemon-reload; systemctl restart ruche ruche-entree; exit 1\n"
+        )
+    phase = ordonner("/root/casse")
+    assert phase == {"echec": "le nouveau Ruche ne s'est pas installé"}, phase
+    attendre("Ruche déverrouillé", ouvert, 30)
+    attendre("entrée reliée", lambda: json.loads(sh("ruche status --json"))["entree"], 30)
+    assert sh(poses) == empreinte and pid() == avant
+    assert not sh("pgrep -fx 'sleep 1000'", None)
+
+    print("== mise à jour ordonnée par le maître : réussie, sans parts")
+    publier()
+    assert ordonner(f"{SUIVANTE}/vrai") == "faite"
+    assert ouvert() and sh(poses) != empreinte and pid() == avant
+
+
 def doctor(*attendus):
     """`ruche doctor` annonce ces problèmes et aucun autre, sans jamais traîner."""
     debut = time.time()
@@ -532,11 +573,32 @@ def essais():
     assert not [c for c, _ in tour["constats"] if c.startswith("R")], tour
 
 
+def moniteur():
+    """`ruche monitor` mesure la machine et le service, et rend le terminal."""
+    v = json.loads(sh("ruche monitor --json"))
+    s = next(s for s in v["services"] if s["nom"] == "temoin")
+    assert s["etat"] == "prêt" and s["memoire"] > 0 and s["cpu"] is not None, s
+    assert 0 < v["machine"]["memoire"] < v["machine"]["memoire_max"], v["machine"]
+    assert "a/b/temoin" in sh("ruche monitor --une-fois")
+    t = terminal("ruche monitor; stty -a")
+    t.setwinsize(20, 90)
+    t.expect("a/b/temoin")
+    t.send("\r")
+    t.expect("mémoire")
+    t.send("\x1b")
+    t.expect("SERVICE")
+    t.send("q")
+    # Écran d'origine et saisie normale.
+    t.expect_exact("\x1b[?1049l")
+    assert " icanon" in fin(t)
+
+
 def diagnostic(parts):
     """Chaque panne est nommée, et une machine saine n'en a aucune."""
     avant = pid()
     print("-- saine")
     doctor()
+    moniteur()
     essais()
     print("-- démon figé")
     fige = demon()
@@ -571,6 +633,14 @@ def diagnostic(parts):
     assert pid() == avant
 
 
+def effacer():
+    t = terminal("ruche uninstall --effacer-donnees")
+    t.expect("Tapez")
+    t.sendline("effacer")
+    fin(t)
+    assert not os.path.exists(IMG) and not os.path.exists(BIN)
+
+
 def remonter(ligne, parts):
     print("== serveur perdu, remonté depuis son disque de sauvegarde")
     sh("mkdir -p /mnt/coffre; mount -t tmpfs tmpfs /mnt/coffre")
@@ -579,10 +649,7 @@ def remonter(ligne, parts):
     sh("ruche apply -f /tmp/disque.toml")
     n = lancements()
     print(sh("ruche sauvegarde lancer"))
-    t = terminal("ruche uninstall --effacer-donnees")
-    t.expect("Tapez")
-    t.sendline("effacer")
-    fin(t)
+    effacer()
     t = terminal(f"{ligne} {HTTPS} --http 127.0.0.1:8999 --taille 2G --allow-unencrypted-disk")
     neuves = []
     for i in (1, 2, 3):
@@ -599,9 +666,14 @@ def remonter(ligne, parts):
         t.expect("part 2 sur 2")
         t.sendline(deux[1])
     t.expect("tapez son nom")
+    for nom in ("site", "voisin"):
+        assert re.search(rf"a/b/{nom} +aucune donnée à garder", t.before), t.before
     t.sendline(os.uname().nodename)
     dit = fin(t)
-    assert "est remonté, avec 1 service" in dit, dit
+    assert "est remonté, avec 3 service(s)" in dit, dit
+    # Seul `temoin` a un volume : lui seul revient à une copie.
+    rendues = dit.replace("\r", "").split("Données revenues à leur copie du :\n")[1].split("\n\n")[0]
+    assert re.fullmatch(r"  a/b/temoin : \d{4}-\d\d-\d\d [^\n]*\n?", rendues), dit
     assert not any(p in dit + sh("journalctl -u ruche; cat /var/lib/ruche/audit.log") for p in parts + neuves)
     attendre("service remonté sur son volume", lambda: pret() and lancements() == n + 1)
     conf = open(CONF, encoding="utf-8").read()
@@ -610,6 +682,88 @@ def remonter(ligne, parts):
     sh("ruche unlock", 1, "\n".join(neuves[:2]))
     sh("ruche unlock", 0, "\n".join(parts[:2]))
     assert "R1711" in sh("ruche restaurer --machine --depuis /mnt/coffre", 1, "")
+
+
+def code_du_telephone(secret):
+    compteur = (int(time.time()) // 30).to_bytes(8, "big")
+    h = hmac.new(base64.b32decode(secret + "=" * (-len(secret) % 8)), compteur, "sha1").digest()
+    n = int.from_bytes(h[h[-1] & 15 :][:4], "big") & 0x7FFFFFFF
+    return f"{n % 10**6:06}"
+
+
+def sans_ssh(ligne, dossier):
+    """Le poste est ici un simple dossier personnel, avec sa clé."""
+    poste = "/tmp/poste"
+    os.makedirs(f"{poste}/run", mode=0o700)
+    ruche = f"{dossier}/ruche-{platform.machine()}"
+    env = f"env -u SUDO_USER HOME={poste} XDG_CONFIG_HOME={poste}/config XDG_RUNTIME_DIR={poste}/run {ruche}"
+    phrase = "quatre mots sans rapport\n"
+    cle = re.search(r"ruche-cle1\.\S+", sh(f"{env} cle creer", 0, phrase))[0]
+    sh(f"{env} cle ouvrir", 0, phrase)
+
+    print("== machine neuve mise en route depuis le poste")
+    base = f"{ligne} {HTTPS} --taille 2G --allow-unencrypted-disk"
+    assert "carte d'une machine" in sh(f"{base} --admin ruche1.abc", 2)
+    r = sh(f"{base} --admin {cle}")
+    print(r)
+    assert "part " not in r
+    ajout = re.search(r"ruche (cible add (\S+) \S+)", r)
+    nom = ajout[2]
+    empreinte = re.search(r"cette empreinte : (\S+)", r)[1]
+    assert empreinte in sh(f"{env} {ajout[1]}")
+    r = sh(f"{env} --sur {nom} status 2>&1", 1)
+    assert "R1807" in r, r
+    assert "attend sa clé" in sh("ruche doctor", 2)
+    t = terminal("ruche install")
+    assert ajout[1] in fin(t).replace("\r\n", "\n"), "relancer sur place continue d'attendre"
+    t = terminal(f"{env} --sur {nom} init --personne alice")
+    parts = []
+    for i in (1, 2, 3):
+        t.expect(rf"part {i} : (\S+)")
+        parts.append(t.match[1])
+    t.expect("rangées")
+    t.sendline("")
+    t.expect(r"secret  : (\S+)")
+    secret = t.match[1]
+    t.expect("Code affiché")
+    t.sendline(code_du_telephone(secret))
+    assert "est prête" in fin(t)
+    assert "verrouillé" not in sh(f"{env} --sur {nom} status")
+    assert "alice" in sh("ruche get personne")
+    assert not any(p in sh("cat /var/lib/ruche/audit.log; journalctl -u ruche") for p in [*parts, secret])
+    assert "a déjà sa clé maître" in sh(f"{base} --admin {cle}", 1)
+    attendre("entrée à part reliée", lambda: "R1615" not in sh("ruche doctor", None))
+    assert demon("ruche-entree")
+    effacer()
+
+    print("== machine neuve qui rejoint un cluster, sans terminal")
+    ip = sh("hostname -I").split()[0]
+    maitre = f"{ruche} --socket /tmp/maitre.sock"
+    parts = re.findall(r"part \d : (\S+)", sh(f"{ruche} init --data /tmp/maitre"))
+    p = subprocess.Popen(
+        f"exec {maitre} server --data /tmp/maitre --sans-conteneurs --admin non --https {ip}:8443 --http 127.0.0.1:8088",
+        shell=True,
+    )
+    try:
+        attendre("maître démarré", lambda: "révision" in sh(f"{maitre} status", None))
+        sh(f"{maitre} unlock", 0, "\n".join(parts[:2]))
+        carte = sh(f"{maitre} node carte --adresse {ip}:8443").split()[0]
+        assert "abîmée" in sh(f"{base} --rejoindre ruche1.abc", 1) and not os.path.exists(IMG)
+        ouverte = base.replace(HTTPS, f"--https {ip}:443")
+        r = sh(f"{ouverte} --rejoindre {carte}")
+        print(r)
+        assert "part " not in r
+        sienne = re.search(r"node add <nom> (\S+)", r)[1]
+        sh(f"{maitre} node add vps {sienne} --temoin")
+        attendre("relié", lambda: "vps" in sh("ruche node", None))
+        assert demon("ruche-entree")
+        assert "vps" in sh(f"{ouverte} --rejoindre {carte}"), "relancer ne change rien"
+        r = sh(f"ruche install {HTTPS.replace('127.0.0.1', ip).replace(':443', ':444')}", 0, "")
+        assert "à jour" in r and "unlock" not in r, r
+    finally:
+        p.terminate()
+        p.wait()
+    effacer()
 
 
 def main():
@@ -718,6 +872,7 @@ def main():
     sh("ruche unlock", 0, "\n".join(parts[:2]))
     assert "déverrouillé" in sh("ruche install --http 0.0.0.0:81", 0, "\n".join(parts[:2]))
 
+    sur_ordre()
     survie(parts)
 
     print("== disque disparu : refus, rien n'est créé à la place")
@@ -735,7 +890,7 @@ def main():
     print("== retrait, données gardées")
     assert "--oui" in sh("ruche uninstall", 1)
     print(sh("ruche uninstall --oui"))
-    reste = sh(f"ls -d /sys/fs/cgroup/ruche /sys/class/net/r[bv]-* /etc/systemd/system/*ruche* /usr/local/bin/*ruche* {BASH} {ZSH} 2>/dev/null; grep /var/lib/ruche /proc/mounts", None)
+    reste = sh(f"ls -d /sys/fs/cgroup/ruche /sys/class/net/r[bv]-* /etc/systemd/system/*ruche* /usr/local/bin/*ruche* /usr/local/bin/.ruche* {BASH} {ZSH} 2>/dev/null; grep /var/lib/ruche /proc/mounts", None)
     assert reste == "" and os.path.exists(IMG), reste
     sh("id ruche-entree", 1)
     assert "ruche" not in sh("ss -Hltnup")
@@ -753,11 +908,9 @@ def main():
     remonter(ligne, parts)
 
     print("== retrait complet")
-    t = terminal("ruche uninstall --effacer-donnees")
-    t.expect("Tapez")
-    t.sendline("effacer")
-    fin(t)
-    assert not os.path.exists(IMG) and not os.path.exists(BIN)
+    effacer()
+
+    sans_ssh(ligne, dossier)
     print("\n✓ tout est passé")
 
 

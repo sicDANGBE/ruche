@@ -277,6 +277,17 @@ async fn watch_volumes(operator: Arc<NodeOperator>, state: Arc<StateNode>) {
     }
 }
 
+/// Garde un point par minute de ce que chaque service consomme.
+async fn retenir_mesures(operator: Arc<NodeOperator>) {
+    let mut interval = tokio::time::interval(crate::mesures::PAS);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let o = operator.clone();
+        let _ = tokio::task::spawn_blocking(move || o.retenir()).await;
+    }
+}
+
 /// Efface les images inutilisées, à part de la réconciliation.
 async fn clean_images(driver: RuntimeDriver) {
     let start = tokio::time::Instant::now() + IMAGES_FIRST;
@@ -373,20 +384,21 @@ impl ruche_api::Operator for OperateurEssai {
 
 /// L'entrée et les certificats, vers des services lancés à la main.
 pub fn entree_seule(
-    o: &crate::edge::EdgeOptions,
+    o: &ServerOptions,
     amonts: &str,
     state: &Arc<StateNode>,
     keyring: &Arc<Keyring>,
     cluster: &Cluster,
+    noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
     local: &Arc<Local>,
-    reserve: Arc<ruche_reprise::Reserve>,
 ) -> Result<impl Future<Output = ()> + Send + use<>, String> {
     let edge = Arc::new(Edge::start(
-        o,
+        &o.edge,
         state.clone(),
         keyring.clone(),
         cluster,
-        reserve,
+        noeuds,
+        o.reserve.clone(),
     )?);
     let ici: BTreeMap<String, Vec<String>> = amonts
         .split(',')
@@ -420,6 +432,14 @@ pub fn entree_seule(
     })
 }
 
+/// Par où l'administration à distance arrive.
+pub struct Administration {
+    /// Port réservé, ouvert dans le pare-feu.
+    pub port: watch::Receiver<Option<u16>>,
+    /// Entrée par le 443, de l'extérieur, avec celle des autres machines.
+    pub noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
+}
+
 /// Démarre les sous-systèmes du nœud. `bloques` : services à ne pas lancer, et
 /// pourquoi.
 pub async fn start(
@@ -428,10 +448,10 @@ pub async fn start(
     local: Arc<Local>,
     keyring: Arc<Keyring>,
     images: NodeImages,
-    (cluster, port_admin): (&Cluster, watch::Receiver<Option<u16>>),
+    (cluster, admin): (&Cluster, Administration),
     bloques: Vec<(ObjectKey, String)>,
 ) -> Result<Node, String> {
-    let ports = [cluster.port(), port_admin];
+    let ports = [cluster.port(), admin.port];
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
         o.cgroup.clone(),
@@ -474,6 +494,7 @@ pub async fn start(
         state.clone(),
         keyring_for_edge,
         cluster,
+        admin.noeuds,
         o.reserve.clone(),
     )?;
     let entree = edge.entree();
@@ -493,6 +514,7 @@ pub async fn start(
     let shared = operator.clone();
     let conteneurs = driver.clone();
     let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
+    let mesures = tokio::spawn(retenir_mesures(operator.clone()));
     let images = tokio::spawn(clean_images(driver.clone()));
     let firewall = tokio::spawn(hold_firewall(
         guard,
@@ -579,6 +601,6 @@ pub async fn start(
         driver: conteneurs,
         operator,
         entree,
-        tasks: vec![task, logs, volumes, firewall, images],
+        tasks: vec![task, logs, volumes, firewall, images, mesures],
     })
 }

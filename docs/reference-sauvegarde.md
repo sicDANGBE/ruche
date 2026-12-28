@@ -314,6 +314,8 @@ est éteint. Après seulement :
   `--admin`, l'administration à distance reste fermée, jamais plus ouverte qu'avant.
 - Les clés déclarées dans `personne` reviennent, et l'identité du serveur aussi : votre poste le reconnaît.
   Si son adresse a changé, [mettez votre cible à jour](guide-acces-distant.md#5-réglages-et-pannes).
+- L'accès [de l'extérieur, par le 443](guide-acces-distant.md#depuis-lextérieur-de-chez-vous), n'est pas
+  repris : il reste comme sur ce serveur-ci, donc fermé s'il est neuf. `ruche admin exterieur oui` l'ouvre.
 - Sans systemd, Ruche ne change pas vos options : la commande affiche celles de l'ancien, à donner à
   `ruche server`.
 - **Copie d'avant un `ruche sauvegarde cle --renouveler`** : si le dépôt neuf n'a pas encore de copie de

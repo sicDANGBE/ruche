@@ -101,7 +101,7 @@ debug = {{ outils = "{IMAGE}", outils_trace = "{IMAGE}", depots = ["a.example"] 
         Kind::Personne => vec![
             "namespace = \"plateforme\"\nnode = \"h\"\nuid = 1\n".to_owned(),
             "namespace = \"plateforme\"\nuid = 1\ncles = [\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]\n".to_owned(),
-            "namespace = \"plateforme\"\ncles = [\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]\n".to_owned(),
+            "namespace = \"plateforme\"\nrobot = true\ncles = [\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]\n".to_owned(),
         ],
         Kind::Droit => {
             vec!["namespace = \"a\"\npersonne = \"b\"\ndroits = [\"admin\"]\n".to_owned()]

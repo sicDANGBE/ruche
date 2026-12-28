@@ -93,7 +93,7 @@ pub fn human(bytes: u64) -> String {
         .into_iter()
         .find(|(_, n)| bytes >= *n)
         .unwrap_or(("Kio", 1 << 10));
-    let tenths = bytes / (n / 10).max(1);
+    let tenths = u128::from(bytes) * 10 / u128::from(n);
     match tenths % 10 {
         0 => format!("{} {unit}", tenths / 10),
         d => format!("{},{d} {unit}", tenths / 10),
@@ -109,5 +109,6 @@ mod tests {
         assert_eq!(human(1536), "1,5 Kio");
         assert_eq!(human(0), "0 Kio");
         assert_eq!(human(4 << 30), "4 Gio");
+        assert_eq!(human(1000 << 10), "1000 Kio");
     }
 }

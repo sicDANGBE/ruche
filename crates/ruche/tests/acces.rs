@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,9 +22,17 @@ fn bin() -> Command {
     c
 }
 
+/// Hors des ports que le système prête aux connexions sortantes (32768 et
+/// plus) : un autre essai pourrait prendre celui-ci avant que Ruche n'y écoute.
 fn port_libre() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    static SUIVANT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = std::process::id() * 64 + SUIVANT.fetch_add(1, SeqCst);
+        let p = 10_000 + (n % 19_000) as u16;
+        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
 }
 
 fn err(o: &Output) -> String {
@@ -58,11 +67,8 @@ fn avec(mut c: Command, entree: &str) -> Output {
     c.stdin(Stdio::piped());
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut e = c.spawn().unwrap();
-    e.stdin
-        .take()
-        .unwrap()
-        .write_all(entree.as_bytes())
-        .unwrap();
+    // Une commande qui refuse tôt ne lit pas son entrée.
+    let _ = e.stdin.take().unwrap().write_all(entree.as_bytes());
     e.wait_with_output().unwrap()
 }
 
@@ -343,6 +349,229 @@ fn one_key_and_one_phone_for_the_whole_cluster() {
     jusqua("port de b fermé", || !b.ecoute());
 }
 
+/// Registre d'un témoin piraté : lui, et la machine qu'il vise.
+#[derive(Debug)]
+struct Registre(Vec<ruche_lien::Machine>);
+
+impl ruche_lien::Annuaire for Registre {
+    fn par_cle(&self, cle: &ruche_lien::ClePublique) -> Option<ruche_lien::Machine> {
+        self.0.iter().find(|m| m.cle == *cle).cloned()
+    }
+    fn toutes(&self) -> Vec<ruche_lien::Machine> {
+        self.0.clone()
+    }
+}
+
+#[derive(Debug)]
+struct Muet;
+
+impl ruche_lien::Service for Muet {
+    fn appel(
+        &self,
+        _: ruche_lien::Machine,
+        _: u8,
+        _: Vec<u8>,
+    ) -> ruche_lien::Attente<'_, Result<Vec<u8>, String>> {
+        Box::pin(async { Err("non".into()) })
+    }
+    fn flux(
+        &self,
+        _: ruche_lien::Machine,
+        _: Vec<u8>,
+        _: ruche_lien::Flux,
+    ) -> ruche_lien::Attente<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Un serveur loué, témoin, administré à travers la machine de la maison.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_witness_is_administered_through_a_trusted_machine() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, p) = tokio::task::block_in_place(|| traverser(d.path()));
+
+    // Piraté, le témoin ne remonte pas vers la maison, même avec la clé d'une
+    // personne. La même demande passe quand la machine est de confiance.
+    let cle_de = |s: &Serveur| Identite::ouvrir(&s.data).unwrap().cle();
+    let machine = |id, nom: &str, s: &Serveur, adresses| ruche_lien::Machine {
+        id,
+        nom: nom.parse().unwrap(),
+        cle: cle_de(s),
+        role: ruche_lien::Role::Confiance,
+        adresses,
+    };
+    let coffre = p.maison.join("run/ruche");
+    let moi = std::fs::read_dir(coffre).unwrap().next().unwrap().unwrap();
+    let moi = Identite::depuis_pkcs8(std::fs::read(moi.path()).unwrap()[8..].to_vec()).unwrap();
+    for (de, vers, passe) in [(&b, &a, false), (&a, &b, true)] {
+        let vise = machine(1, "vise", vers, vec![format!("127.0.0.1:{}", vers.https)]);
+        let r = Registre(vec![vise, machine(2, "pirate", de, vec![])]);
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let qui = Identite::ouvrir(&de.data).unwrap();
+        let lien =
+            ruche_lien::Lien::demarrer(qui, Arc::new(r), rx, Arc::new(Muet), "0.5.0").unwrap();
+        let flux = lien.flux(1, vec![12]).await.unwrap();
+        let cfg = tls::client_admin(&moi, cle_de(vers)).unwrap();
+        let s = TlsConnector::from(cfg).connect(tls::nom(), flux).await;
+        assert_eq!(s.is_ok(), passe, "{s:?}");
+    }
+}
+
+fn traverser(d: &Path) -> (Serveur, Serveur, Poste) {
+    let (a, p) = duo(d);
+    let (_, secret) = enroler(&a, &p);
+    let b = d.join("b");
+    std::fs::create_dir(&b).unwrap();
+    let mut b = Serveur::neuf(&b);
+    let ok = |s: &Serveur, args: &[&str]| sortie(s.ici(args).output().unwrap());
+    let ajout = ["node", "add", "ionos", &b.carte_vers(b.https), "--temoin"];
+    ok(&a, &ajout);
+    ok(&b, &["join", &a.carte_vers(a.https)]);
+    jusqua("copié", || {
+        let o = b.ici(&["get", "personne"]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).contains("romeo")
+    });
+    let nom_de_a = ok(&a, &["node", "--json"]);
+    let nom_de_a: serde_json::Value = serde_json::from_str(&nom_de_a).unwrap();
+    let nom_de_a = nom_de_a["noeuds"].as_array().unwrap().iter();
+    let nom_de_a = nom_de_a.clone().find(|n| n["ici"] == true).unwrap()["nom"].as_str();
+    let nom_de_a = nom_de_a.unwrap().to_owned();
+
+    // Sans carte : celle du registre de la machine du milieu.
+    sortie(
+        p.ruche(&["cible", "add", "ionos", "--par", "dsm01"])
+            .output()
+            .unwrap(),
+    );
+    let empreinte = Identite::ouvrir(&b.data).unwrap().cle().empreinte();
+    let l = sortie(p.ruche(&["cible"]).output().unwrap());
+    assert!(l.contains(&format!("ionos  par dsm01  {empreinte}")), "{l}");
+    let ionos = |args: &[&str]| p.ruche(&[&["--sur", "ionos"], args].concat());
+    let essai = |args: &[&str]| ionos(args).output().unwrap();
+
+    // Lire : la clé suffit, même si un témoin n'a jamais la clé maître.
+    jusqua("ionos répond", || essai(&["status"]).status.success());
+    assert!(sortie(essai(&["get", "personne"])).contains("romeo"));
+    // Le reste demande le code, que seule la machine de confiance vérifie.
+    refuse(&essai(&["node", "carte"]), "R1800");
+    let code = code(&secret, 30);
+    let o = avec(ionos(&["mfa", "code"]), &code);
+    refuse(&o, "R1804");
+    assert!(err(&o).contains("--sur dsm01 mfa code"), "{}", err(&o));
+    let parts = avec(ionos(&["unlock"]), &a.deux_parts());
+    refuse(&parts, "R1804");
+    sortie(avec(p.sur(&["mfa", "code"]), &code));
+    let carte = sortie(essai(&["node", "carte"]));
+    assert_eq!(
+        ruche_lien::Carte::lire(carte.trim())
+            .unwrap()
+            .cle
+            .empreinte(),
+        empreinte
+    );
+    // Une action grave aussi, tant que le code a moins de 5 minutes.
+    let ici = format!("127.0.0.1:{}", b.https);
+    sortie(essai(&["node", "carte", "--adresse", &ici]));
+    // Un témoin ne commande toujours pas le cluster.
+    let ns = d.join("ns.toml");
+    std::fs::write(
+        &ns,
+        "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\n",
+    )
+    .unwrap();
+    refuse(&essai(&["apply", "-f", ns.to_str().unwrap()]), "R1522");
+
+    // L'audit du témoin dit par où l'on est venu, et qui a vérifié le code.
+    let ecrits = b.ecrits();
+    let par = format!("\"adresse\":\"par {nom_de_a}\"");
+    let atteste = format!("\"atteste\":\"{nom_de_a}\"");
+    for x in [&par, &atteste] {
+        assert!(contient(&ecrits, x), "{x}");
+    }
+    for x in [&secret, code.trim()] {
+        assert!(!contient(&ecrits, x), "{x}");
+    }
+
+    // La machine du milieu n'a pas la clé attendue : refusée avant tout envoi.
+    let faux = ruche_lien::Carte {
+        cle: Identite::neuve().unwrap().cle(),
+        adresses: vec![],
+    };
+    let ajouter = |args: &[&str]| {
+        p.ruche(&[&["cible", "add"], args].concat())
+            .output()
+            .unwrap()
+    };
+    sortie(ajouter(&[
+        "ionos",
+        &faux.texte().unwrap(),
+        "--par",
+        "dsm01",
+        "--remplacer",
+    ]));
+    refuse(&essai(&["status"]), "R1822");
+    refuse(&ajouter(&["absente", "--par", "dsm01"]), "R1820");
+    refuse(&ajouter(&["autre", "--par", "ionos"]), "R1820");
+    sortie(ajouter(&["ionos", "--par", "dsm01", "--remplacer"]));
+
+    // Par le témoin, on ne va nulle part.
+    let direct = format!("127.0.0.1:{}", b.admin);
+    let carte_b = b.carte_vers(b.https);
+    sortie(ajouter(&["vps", &carte_b, "--adresse", &direct]));
+    let carte_a = a.carte_vers(a.https);
+    sortie(ajouter(&[&nom_de_a, &carte_a, "--par", "vps"]));
+    let o = p.ruche(&["--sur", &nom_de_a, "status"]).output().unwrap();
+    refuse(&o, "R1806");
+    assert!(err(&o).contains("un témoin ne mène pas"), "{}", err(&o));
+
+    // Devenue de confiance, elle reçoit les parts, mais toujours pas le code :
+    // la machine du milieu l'atteste.
+    ok(&a, &["node", "role", "ionos", "confiance"]);
+    b.redemarrer();
+    jusqua("ionos déverrouillé", || {
+        avec(ionos(&["unlock"]), &a.deux_parts()).status.success()
+    });
+    refuse(&avec(ionos(&["mfa", "code"]), "123456\n"), "R1804");
+    sortie(essai(&["apply", "-f", ns.to_str().unwrap()]));
+    ok(&a, &["node", "role", "ionos", "temoin"]);
+    jusqua("ionos témoin", || {
+        let o = essai(&["apply", "-f", ns.to_str().unwrap()]);
+        err(&o).contains("R1522")
+    });
+
+    // Clé retirée : coupé aussi à travers la machine du milieu.
+    let secours = Poste::neuf(d, "secours");
+    a.declarer(&[&p.cle, &secours.cle]);
+    secours.viser(&a, a.admin);
+    let args = ["cible", "add", "ionos", "--par", "dsm01"];
+    jusqua("clé copiée", || {
+        secours.ruche(&args).output().unwrap().status.success()
+            && secours
+                .ruche(&["--sur", "ionos", "status"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+    });
+    // Atteint directement, un témoin ne se fait pas donner de code non plus.
+    secours.viser(&b, b.admin);
+    let o = avec(secours.sur(&["node", "carte"]), "123456\n");
+    refuse(&o, "R1800");
+    assert!(err(&o).contains("--par <machine>"), "{}", err(&o));
+    secours.viser(&a, a.admin);
+    let mut suivi = secours.ruche(&["--sur", "ionos", "logs", "-f"]);
+    let mut suivi = suivi
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(suivi.try_wait().unwrap().is_none());
+    a.declarer(&[&p.cle]);
+    jusqua("suivi coupé", || suivi.try_wait().unwrap().is_some());
+    (a, b, p)
+}
+
 #[test]
 fn a_whole_life_without_ssh() {
     let d = tempfile::tempdir().unwrap();
@@ -402,6 +631,147 @@ fn a_whole_life_without_ssh() {
     for x in [&s.parts[0], &s.parts[2], &secret, PHRASE, invitation.trim()] {
         assert!(!contient(&ecrits, x), "{x}");
     }
+}
+
+#[test]
+fn a_robot_deploys_without_a_phone_and_nothing_more() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, p) = duo(d.path());
+    let robot = Poste::neuf(d.path(), "robot");
+    robot.viser(&s, s.admin);
+    let doc = |kind: &str, name: &str, ns: &str, reste: &str| {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"{kind}\"\nname = \"{name}\"\nnamespace = \"{ns}\"\n{reste}"
+        )
+    };
+    let droit = "personne = \"robot\"\ndroits = [\"membre\"]\n";
+    let cles = format!("robot = true\ncles = [\"{}\"]\n", robot.cle);
+    s.appliquer(&doc("namespace", "maison", "plateforme", ""));
+    s.appliquer(&doc("namespace", "autre", "plateforme", ""));
+    s.appliquer(&doc("personne", "robot", "plateforme", &cles));
+    s.appliquer(&doc("droit", "robot", "maison", droit));
+
+    let essai = |p: &Poste, toml: String| {
+        let f = d.path().join("essai.toml");
+        std::fs::write(&f, toml).unwrap();
+        p.essai(&["apply", "-f", f.to_str().unwrap()])
+    };
+    let secret = |ns: &str| doc("secret", "jeton", ns, "generer = 16\n");
+    sortie(essai(&robot, secret("maison")));
+    let o = essai(&robot, secret("autre"));
+    assert!(err(&o).contains("n'a pas le droit"), "{}", err(&o));
+    // Un dossier entier de même, mais jamais avec un droit dedans.
+    let dossier = d.path().join("depot");
+    std::fs::create_dir(&dossier).unwrap();
+    let ensemble = |p: &Poste| {
+        let f = dossier.to_str().unwrap();
+        p.essai(&["apply", "-f", f, "--ensemble", "depot"])
+    };
+    let depose = |nom: &str, toml: String| std::fs::write(dossier.join(nom), toml).unwrap();
+    depose("a.toml", doc("secret", "cle", "maison", "generer = 16\n"));
+    let o = ensemble(&p);
+    assert!(err(&o).contains("code du téléphone"), "{}", err(&o));
+    sortie(ensemble(&robot));
+    depose("a.toml", doc("secret", "cle", "maison", "generer = 32\n"));
+    depose("b.toml", doc("droit", "plus", "maison", droit));
+    let o = ensemble(&robot);
+    assert!(!o.status.success());
+    let o = s.ici(&["get", "droit"]).output().unwrap();
+    assert!(!sortie(o).contains("plus"));
+    // Une personne, elle, doit encore donner son code.
+    let o = essai(&p, secret("maison"));
+    assert!(err(&o).contains("code du téléphone"), "{}", err(&o));
+    for o in [
+        essai(&robot, doc("droit", "plus", "maison", droit)),
+        essai(&robot, doc("personne", "robot", "plateforme", &cles)),
+        robot.essai(&["mfa", "inviter", "robot"]),
+        robot.essai(&["admin", "exterieur", "oui"]),
+    ] {
+        assert!(!o.status.success());
+        assert!(err(&o).contains("un robot ne touche"), "{}", err(&o));
+    }
+    // Ni aux copies.
+    let restaurer = ["restaurer", "site", "-n", "maison"];
+    for c in [
+        &["sauvegarde", "lancer"][..],
+        &["sauvegarde", "lancer", "site", "-n", "maison"],
+        &["sauvegarde", "lister", "site", "-n", "maison"],
+        &["disque", "accepter", "coffre"],
+        &restaurer,
+    ] {
+        let o = robot.essai(c);
+        assert!(!o.status.success());
+        assert!(err(&o).contains("n'a pas le droit"), "{c:?} : {}", err(&o));
+    }
+    refuse(&robot.essai(&["sauvegarde", "cle"]), "R1824");
+}
+
+#[test]
+fn port_443_administers_only_when_asked() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, p) = duo(d.path());
+    let (_, secret) = enroler(&s, &p);
+    let dehors = |s: &Serveur, p: &Poste| {
+        let (carte, a) = (s.carte(), format!("127.0.0.1:{}", s.https));
+        let args = [
+            "cible",
+            "add",
+            "dehors",
+            &carte,
+            "--adresse",
+            &a,
+            "--remplacer",
+        ];
+        sortie(p.ruche(&args).output().unwrap());
+    };
+    let essai =
+        |p: &Poste, args: &[&str]| p.ruche(&["--sur", "dehors"]).args(args).output().unwrap();
+    dehors(&s, &p);
+    refuse(&essai(&p, &["status"]), "R1821");
+    assert!(sortie(p.essai(&["admin"])).contains("fermée"));
+    refuse(&p.essai(&["admin", "exterieur", "oui"]), "R1800");
+    sortie(avec(p.sur(&["mfa", "code"]), &code(&secret, 30)));
+    sortie(p.essai(&["admin", "exterieur", "oui"]));
+    jusqua("443 ouvert", || essai(&p, &["status"]).status.success());
+
+    // Mêmes clés que sur le réseau local, et rien pour les autres.
+    let inconnu = Poste::neuf(d.path(), "inconnu");
+    dehors(&s, &inconnu);
+    refuse(&essai(&inconnu, &["status"]), "R1823");
+    assert!(contient(&s.ecrits(), "\"ouvert\":true"));
+    jusqua("refus signalé", || {
+        contient(&s.ecrits(), "refusée à 127.0.0.1 (443)")
+    });
+
+    // Il le reste après un redémarrage.
+    s.redemarrer();
+    jusqua("443 ouvert", || essai(&p, &["status"]).status.success());
+    sortie(avec(
+        {
+            let mut c = p.ruche(&["--sur", "dehors"]);
+            c.arg("unlock");
+            c
+        },
+        &s.deux_parts(),
+    ));
+
+    // Fermé : ce qui y passait est coupé, le réseau local continue.
+    jusqua("port ouvert", || s.ecoute());
+    p.viser(&s, s.admin);
+    let suivi = |mut c: Command| {
+        let c = c.args(["logs", "-f"]).stdout(Stdio::null());
+        c.stderr(Stdio::null()).spawn().unwrap()
+    };
+    let mut loin = suivi(p.ruche(&["--sur", "dehors"]));
+    let mut pres = suivi(p.sur(&[]));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(loin.try_wait().unwrap().is_none());
+    sortie(s.ici(&["admin", "exterieur", "non"]).output().unwrap());
+    jusqua("suivi coupé", || loin.try_wait().unwrap().is_some());
+    refuse(&essai(&p, &["status"]), "R1821");
+    assert!(pres.try_wait().unwrap().is_none());
+    let _ = pres.kill();
+    let _ = pres.wait();
 }
 
 #[test]
@@ -628,4 +998,189 @@ fn the_key_stays_closed_without_its_passphrase() {
     // Démon arrêté : pas de repli sur le journal de cette machine-ci.
     drop(s);
     refuse(&p.essai(&["logs"]), "R1821");
+}
+
+/// Machine installée avec `--admin`, jamais mise en route.
+fn neuve(d: &Path, cle: &str) -> Serveur {
+    let data = d.join("neuve");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("premier-admin"), cle).unwrap();
+    let https = port_libre();
+    let (child, admin) = Serveur::lancer(&data, https);
+    let s = Serveur {
+        child,
+        data,
+        admin,
+        https,
+        parts: vec![],
+    };
+    jusqua("machine neuve à l'écoute", || s.ecoute());
+    s
+}
+
+#[test]
+fn a_new_machine_is_set_up_from_the_desk() {
+    let d = tempfile::tempdir().unwrap();
+    let (p, voleur) = (Poste::neuf(d.path(), "pc"), Poste::neuf(d.path(), "voleur"));
+    let mut s = neuve(d.path(), &p.cle);
+    let carte = ruche_lien::Carte {
+        cle: Identite::ouvrir(&s.data).unwrap().cle(),
+        adresses: vec![],
+    };
+    let carte = carte.texte().unwrap();
+    let a = format!("127.0.0.1:{}", s.admin);
+    for poste in [&p, &voleur] {
+        let args = ["cible", "add", "dsm01", &carte, "--adresse", &a];
+        sortie(poste.ruche(&args).output().unwrap());
+    }
+
+    // Une seule clé entre, pour une seule action.
+    let init = ["init", "--personne", "romeo"];
+    refuse(&voleur.essai(&init), "R1823");
+    refuse(&p.essai(&["status"]), "R1807");
+    refuse(&p.essai(&["get", "personne"]), "R1807");
+    // Remonter un serveur ici demande d'abord la clé maître, et dit où la créer.
+    let mut c = s.ici(&[
+        "restaurer",
+        "--machine",
+        "--depuis",
+        "/nulle-part",
+        "--data",
+    ]);
+    let o = c.arg(&s.data).stdin(Stdio::null()).output().unwrap();
+    assert!(!o.status.success());
+    if nix::unistd::geteuid().is_root() {
+        assert!(err(&o).contains("--sur <machine> init"), "{}", err(&o));
+    }
+    assert!(!s.data.join("master.check").exists());
+
+    // Interrompue avant que les parts soient rangées : elles n'ouvrent rien.
+    let abandon = {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        let maitre = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&maitre).unwrap();
+        unlockpt(&maitre).unwrap();
+        let chemin = ptsname(&maitre, vec![]).unwrap().into_string().unwrap();
+        let tty = || {
+            let mut o = std::fs::File::options();
+            Stdio::from(o.read(true).write(true).open(&chemin).unwrap())
+        };
+        let mut c = p.sur(&init);
+        c.stdin(tty()).stdout(tty()).stderr(tty());
+        let mut c = c.spawn().unwrap();
+        let mut vu = Vec::new();
+        let mut maitre = std::fs::File::from(maitre);
+        while !contient(&vu, "Ctrl-C pour renoncer") {
+            let mut b = [0; 4096];
+            let n = maitre.read(&mut b).unwrap();
+            vu.extend(&b[..n]);
+        }
+        c.kill().unwrap();
+        c.wait().unwrap();
+        let vu = String::from_utf8(vu).unwrap();
+        let l = vu.lines().find(|l| l.contains("part 1")).unwrap();
+        l.trim().to_owned()
+    };
+    assert!(!s.data.join("master.check").exists());
+    s.child.kill().unwrap();
+    s.child.wait().unwrap();
+    (s.child, s.admin) = Serveur::lancer(&s.data, s.https);
+    jusqua("machine neuve relancée", || s.ecoute());
+    let a = format!("127.0.0.1:{}", s.admin);
+    for poste in [&p, &voleur] {
+        let args = [
+            "cible",
+            "add",
+            "dsm01",
+            &carte,
+            "--adresse",
+            &a,
+            "--remplacer",
+        ];
+        sortie(poste.ruche(&args).output().unwrap());
+    }
+
+    let mut c = p.sur(&init);
+    let mut c = c
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut entree = c.stdin.take().unwrap();
+    let mut lignes = BufReader::new(c.stdout.take().unwrap()).lines();
+    let mut vues = vec![];
+    let secret = lignes
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|l| {
+            let s = l.split_once("secret  : ").map(|s| s.1.to_owned());
+            vues.push(l);
+            s
+        })
+        .unwrap();
+    entree.write_all(code(&secret, 0).as_bytes()).unwrap();
+    drop(entree);
+    assert!(c.wait().unwrap().success(), "{vues:?}");
+    let parts = vues.iter().filter_map(|l| l.trim().strip_prefix("part "));
+    s.parts = parts.map(|l| l[4..].to_owned()).collect();
+    assert_eq!(s.parts.len(), 3);
+    assert!(
+        !vues.iter().any(|l| l.trim() == abandon),
+        "les parts abandonnées reviennent"
+    );
+    for f in ["premier-admin", "neuf"] {
+        assert!(!s.data.join(f).exists(), "{f}");
+    }
+
+    // Déverrouillée, administrée, et fermée aux autres.
+    assert!(!sortie(p.essai(&["status"])).contains("verrouillé"));
+    refuse(&voleur.essai(&["status"]), "R1823");
+    refuse(&p.essai(&init), "R1808");
+    sortie(avec(p.sur(&["mfa", "code"]), &code(&secret, 30)));
+    refuse(&avec(p.sur(&["mfa", "code"]), &code(&secret, 30)), "R1113");
+    sortie(p.essai(&["mfa", "reinitialiser", "romeo"]));
+    // Les parts n'ont jamais été écrites sur la machine.
+    let ecrits = s.ecrits();
+    for x in s.parts.iter().chain([&secret]) {
+        assert!(!contient(&ecrits, x));
+    }
+    // Un redémarrage ne rouvre pas la première mise en route.
+    s.redemarrer();
+    refuse(&p.sur(&init).output().unwrap(), "R1821");
+}
+
+#[test]
+fn a_new_machine_set_up_on_the_spot_keeps_its_own_state() {
+    let d = tempfile::tempdir().unwrap();
+    let p = Poste::neuf(d.path(), "pc");
+    let mut s = neuve(d.path(), &p.cle);
+    let carte = ruche_lien::Carte {
+        cle: Identite::ouvrir(&s.data).unwrap().cle(),
+        adresses: vec![],
+    };
+    let a = format!("127.0.0.1:{}", s.admin);
+    let args = [
+        "cible",
+        "add",
+        "dsm01",
+        &carte.texte().unwrap(),
+        "--adresse",
+        &a,
+    ];
+    sortie(p.ruche(&args).output().unwrap());
+    let o = bin()
+        .args(["init", "--data"])
+        .arg(&s.data)
+        .output()
+        .unwrap();
+    s.parts = sortie(o)
+        .lines()
+        .filter_map(|l| Some(l.trim().strip_prefix("part ")?[4..].to_owned()))
+        .collect();
+    let o = p.essai(&["init", "--personne", "romeo"]);
+    refuse(&o, "R1808");
+    assert!(err(&o).contains("sur place"), "{}", err(&o));
+    s.redemarrer();
+    sortie(avec(s.ici(&["unlock"]), &s.deux_parts()));
+    assert!(!s.data.join("premier-admin").exists());
 }

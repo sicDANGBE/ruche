@@ -4,7 +4,9 @@ mod common;
 
 use std::sync::atomic::Ordering::SeqCst;
 
-use common::{ALICE, NOW, admin, alice, apply, call, code_of, droit, enrol, service_toml, start};
+use common::{
+    ALICE, NOW, admin, alice, apply, call, code_of, droit, enrol, member, service_toml, start,
+};
 use ruche_api::ApiClient;
 use ruche_authz::Identity;
 use serde_json::{Value, json};
@@ -254,7 +256,13 @@ async fn backup_routes_follow_the_same_rule_remotely() {
         (s, v["code"].as_str().unwrap_or("").to_owned())
     };
     // Lire : la clé suffit.
-    for p in ["sauvegarde", "sauvegarde/copies/a/x/web", "disques"] {
+    for p in [
+        "sauvegarde",
+        "sauvegarde/copies/a/x/web",
+        "disques",
+        "mesures",
+        "acces/exterieur",
+    ] {
         let (s, code) = demander("GET", &format!("/v1/{p}")).await;
         assert!(!code.starts_with("R180"), "{p} : {s} {code}");
     }
@@ -293,11 +301,76 @@ async fn backup_routes_follow_the_same_rule_remotely() {
         ("GET", "debug/a/x/web/inconnue"),
     ] {
         let r = demander(m, &format!("/v1/{p}")).await;
-        assert_eq!(r, (403, "R1804".into()), "{m} {p}");
+        assert_eq!(r, (403, "R1814".into()), "{m} {p}");
     }
     let (_, v) = call(&c, "POST", "/v1/sauvegarde/cle", json!({})).await;
     assert!(v.to_string().contains("ne se fait pas à distance"), "{v}");
     // Sur la machine même, elles répondent.
     let (s, v) = call(&local, "POST", "/v1/sauvegarde/cle", json!({})).await;
-    assert_ne!((s, &v["code"]), (403, &json!("R1804")));
+    assert_ne!((s, &v["code"]), (403, &json!("R1814")));
+}
+
+/// Un robot n'a jamais de code à donner, et un membre en a un tout frais : ni l'un
+/// ni l'autre ne touche aux copies, par aucune route.
+#[tokio::test]
+async fn robots_and_members_never_reach_the_backups() {
+    let env = start(admin(), false).await;
+    let local = ApiClient::new(&env.socket);
+    assert_eq!(apply(&local, "a", ALICE).await.0, 200);
+    let sans = service_toml("a/x", "web");
+    let avec = |disque: &str| {
+        format!("{sans}\n[sauvegarde]\nvers = [\"{disque}\"]\nexport = [\"/bin/export\"]\n")
+    };
+    let membre = Identity {
+        roles: member("a/x").roles,
+        ..alice()
+    };
+    let robot = Identity {
+        robot: true,
+        ..membre.clone()
+    };
+    let robot = env.listen_remote("robot", robot, false);
+    let membre = env.listen_remote("membre", membre, false);
+    let secret = enrol(&local, &membre).await;
+    let t = NOW + 30;
+    env.clock.store(t, SeqCst);
+    assert_eq!(donner(&membre, &code_of(&secret, t)).await.0, 200);
+
+    for (qui, c) in [("robot", &robot), ("membre", &membre)] {
+        // Son projet lui reste ouvert : les refus ne viennent pas d'une clé inconnue.
+        assert_eq!(apply(c, "web", &sans).await.0, 200, "{qui}");
+        for (m, p) in [
+            ("POST", "sauvegarde/lancer"),
+            ("GET", "sauvegarde/copies/a/x/web"),
+            ("POST", "restaurer/a/x/web"),
+            ("POST", "disques/coffre/accepter"),
+            ("POST", "disques/coffre/mesurer"),
+            ("GET", "disques"),
+            ("POST", "sauvegarde/cle"),
+            ("POST", "sauvegarde/cle?machine=pc"),
+            ("POST", "sauvegarde/cle/renouveler"),
+            ("GET", "restaurer-machine"),
+            ("POST", "restaurer-machine"),
+            ("PUT", "acces/exterieur"),
+        ] {
+            let corps = json!({ "namespace": "a/x", "service": "web", "parts": ["a", "b"] });
+            let (s, v) = call(c, m, &format!("/v1/{p}"), corps).await;
+            assert_eq!(s, 403, "{qui} {m} {p} : {v}");
+        }
+        // Ni par la section du service, seul ou dans un ensemble.
+        let refuse = async |toml: &str, cas: &str| {
+            let (s, v) = apply(c, "web", toml).await;
+            assert_eq!((s, &v["code"]), (403, &json!("R1709")), "{qui} {cas}");
+            let lot = json!({ "nom": "depot", "fichiers": [{ "nom": "web.toml", "texte": toml }] });
+            let (s, v) = call(c, "POST", "/v1/ensemble", lot).await;
+            assert_eq!((s, &v["code"]), (403, &json!("R1709")), "{qui} {cas} : {v}");
+        };
+        refuse(&avec("coffre"), "ajout").await;
+        assert_eq!(apply(&local, "web", &avec("coffre")).await.0, 200);
+        refuse(&avec("autre"), "changement").await;
+        refuse(&sans, "retrait").await;
+        assert_eq!(apply(&local, "web", &sans).await.0, 200);
+    }
+    let demandes = env.copies.0.lock().unwrap().clone();
+    assert!(demandes.is_empty(), "{demandes:?}");
 }
