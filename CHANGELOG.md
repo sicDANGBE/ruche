@@ -94,6 +94,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   plus dans le dossier, sans toucher aux données. Un objet n'a qu'un ensemble : le changer
   d'ailleurs est refusé, sauf avec `--prendre`.
   [Guide](docs/guide-demarrage.md#envoyer-tout-un-dossier).
+- **Déployer en poussant un commit** : un objet `depot` nomme un dépôt Git, et Ruche le lit chaque
+  minute, sans port à ouvrir. Un commit signé par une clé que vous avez déclarée passe seul, tout
+  ou rien ; un autre attend `ruche depot accepter`. `ruche depot` montre ce qui est en service et
+  ce qui bloque. [Guide](docs/guide-depot-git.md).
 
 ### Changé
 
@@ -118,7 +122,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
-  déclaration ou le premier `--ensemble`, l'état ne se relit plus avec une version plus
+  déclaration, le premier `depot` ou le premier `--ensemble`, l'état ne se relit plus avec une version plus
   ancienne. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
 
 ### Limites
