@@ -66,11 +66,14 @@ pc$ sudo ruche join ruche1.9sX…Qk
   arrêté. Ses déclarations reçoivent `node = "pc"` : ajoutez-le à vos fichiers. Pendant quelques
   secondes, elle refuse les changements (`R1533`).
 - Ne sont pas repris, et sont affichés : personnes, droits, seconds facteurs et `policy`. Ce sont
-  ceux du cluster.
+  ceux du cluster. Une machine sans aucun service ni donnée ne garde pas non plus ses namespaces.
 - **Si quelque chose ne va pas ensemble, rien ne change d'aucun côté**, et `join` affiche tout d'un
   coup avec le remède (`R1532`) : même service, même secret ou même nom de site des deux côtés,
-  namespace réglé autrement, port déjà pris. Corrigez et relancez la même commande. Le plus simple
-  est de donner à chaque machine ses propres namespaces.
+  namespace réglé autrement, port déjà pris, porte ou service oublié qui se mêlerait à ceux qui
+  arrivent. Corrigez et relancez la même commande. Le plus simple est de donner à chaque machine ses
+  propres namespaces.
+- **Pour faire revenir une machine sortie du cluster**, supprimez d'abord d'un côté ce que les deux
+  déclarent : ses services y sont encore, en attente d'elle.
 - Une coupure de courant au milieu ne casse rien : la machine est seule comme avant, ou reliée. Si
   `ruche node` dit qu'elle a été coupée, déverrouillez-la.
 - Ensuite, elle s'ouvre avec **les parts du cluster**. Gardez quand même les siennes : elles seules
