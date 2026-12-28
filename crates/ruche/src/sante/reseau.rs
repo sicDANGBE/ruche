@@ -7,10 +7,10 @@ use super::machine::Machine;
 use super::{Bilan, Constat};
 use crate::install::{Settings, host};
 
-const PLAGE: &str = "10.88.0.0/16";
+pub const PLAGE: &str = "10.88.0.0/16";
 
 /// Constat d'une installation, repris tel quel.
-fn repris(f: Finding) -> Constat {
+pub fn repris(f: Finding) -> Constat {
     let mut c = Constat::new(f.code, Reseau, f.message).detail(format!("{}.", f.note));
     c.remede = f
         .help
