@@ -560,6 +560,7 @@ impl Coffre {
 pub(super) fn vue(node: &StateNode, local: &Local) -> Value {
     let avancement = Avancement::lire(local);
     let ici = node.vue().map_or(0, |v| v.id);
+    let sert = node.sert();
     let state = node.read();
     let objets = Kind::ALL.iter().filter(|k| **k != Kind::Service);
     let objets = objets.flat_map(|k| state.list(*k, None));
@@ -567,7 +568,7 @@ pub(super) fn vue(node: &StateNode, local: &Local) -> Value {
     json!({
         "nom": nom_machine(&state, ici),
         "cluster": node.en_cluster(),
-        "sert": node.sert(),
+        "sert": sert,
         "services": specs(&state).into_iter().map(nom).collect::<Vec<_>>(),
         "objets": objets.collect::<Vec<_>>(),
         "generation": nombre(state.blob(BLOB_GENERATION).unwrap_or_default()),

@@ -620,10 +620,11 @@ impl Keyring {
         self.ensure(|s| copie_en_service(s, machine)).await?;
         let masters = self.masters();
         // La clé et son numéro dans la même lecture : ils changent ensemble.
+        let temoin = self.state.est_temoin();
         let state = self.state.read();
         let numero = numero(&state, machine);
         let cle = posee(&state, &copie_blob(machine, numero));
-        let cle = cle.filter(|_| !self.state.est_temoin());
+        let cle = cle.filter(|_| !temoin);
         let cle = cle.ok_or(Locked)?;
         let mut ouvre = masters.iter().filter(|m| ruche_secrets::opens(m, &cle));
         Ok(CleCopie {

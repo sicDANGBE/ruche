@@ -252,10 +252,10 @@ impl Coffre {
         }
         let _tour = self.file(&format!("service {nom}")).lock_owned().await;
         let (spec, disques) = {
-            let state = self.state.read();
             if !self.state.sert() {
                 return Err(rien("les services ne tournent pas sur cette machine"));
             }
+            let state = self.state.read();
             self.suivis.garder(|s| existe(&state, s));
             let Some(Object::Service(s)) = state.get(service).map(|v| &v.value) else {
                 return Err(rien(format!("aucun service `{nom}`")));
