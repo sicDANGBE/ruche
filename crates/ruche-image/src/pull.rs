@@ -813,7 +813,22 @@ pub async fn garder_archives(
     tirer_archives(&rec, origin.as_ref().unwrap_or(image), store, puller).await
 }
 
-/// Tire de `origin` les archives qui manquent, sauf celles des couches faites ici.
+/// Vrai si l'archive gardée est encore celle de `digest`. Sa taille ne suffit pas : un
+/// disque abîmé ne la change pas.
+async fn intacte(kept: &Path, size: u64, digest: &str) -> bool {
+    if !std::fs::metadata(kept).is_ok_and(|m| m.len() == size) {
+        return false;
+    }
+    let (kept, digest) = (kept.to_owned(), digest.to_owned());
+    let lire = move || {
+        let mut somme = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(kept)?, &mut somme)?;
+        Ok::<_, std::io::Error>(format!("sha256:{}", hex::encode(somme.finalize())) == digest)
+    };
+    matches!(tokio::task::spawn_blocking(lire).await, Ok(Ok(true)))
+}
+
+/// Tire de `origin` les archives qui manquent ou sont abîmées, sauf celles des couches faites ici.
 pub(crate) async fn tirer_archives(
     rec: &ImageRecord,
     origin: &ImageRef,
@@ -829,8 +844,7 @@ pub(crate) async fn tirer_archives(
     for (digest, size) in &sizes {
         let absent = || ImageError::InvalidReference(digest.clone());
         let kept = store.blob_path(digest).ok_or_else(absent)?;
-        let entiere = std::fs::metadata(&kept).is_ok_and(|m| m.len() == *size);
-        if entiere || faites.contains(digest) {
+        if faites.contains(digest) || intacte(&kept, *size, digest).await {
             continue;
         }
         let tmp = tempfile_in(&store.tmp_dir());

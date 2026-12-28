@@ -27,6 +27,7 @@ fn une(ecriture: u64, a: SystemTime) -> Mesure {
         libre: Some(1 << 30),
         occupe: Some(1 << 20),
         cle: None,
+        generation: None,
         a,
     }
 }
@@ -379,6 +380,40 @@ async fn declared_disks_are_listed_and_only_measured_where_they_are() {
         d["remarques"][0].as_str().unwrap().contains("accepté"),
         "{v}"
     );
+}
+
+/// Remonté ailleurs, l'ancien serveur l'apprend à sa première mesure, sans rien copier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_server_learns_it_from_a_measure() {
+    let e = Env::new().await;
+    let disque = tempfile::tempdir().unwrap();
+    let depot = disque.path().join("machine-1-1");
+    std::fs::create_dir(&depot).unwrap();
+    std::fs::write(depot.join("config"), "x").unwrap();
+    let numero = |n: &str| std::fs::write(depot.join("ruche.generation"), n).unwrap();
+    let m = Mesureur::new(e.state.clone(), disque.path().into(), sonde_ici());
+    let l = Ligne {
+        nom: "coffre".into(),
+        machine: "ici".into(),
+        travail: false,
+        ici: true,
+        cible: Some(Cible {
+            dossier: disque.path().into(),
+            depot: Some("machine-1-1".into()),
+        }),
+    };
+    // Le nôtre, un numéro abîmé, impossible, puis le suivant.
+    for (n, voulu) in [
+        ("0", false),
+        ("x", false),
+        ("9999999999", false),
+        ("1", true),
+        ("0", false),
+    ] {
+        numero(n);
+        m.sonder(&l, true).await;
+        assert_eq!(m.remplacee(), voulu, "{n}");
+    }
 }
 
 /// Un disque supprimé est oublié, sauf si sa mesure figée vit encore : déclaré de

@@ -18,6 +18,10 @@ pub trait Disques: Send + Sync {
     /// Mesure un disque tout de suite, et rend le même document pour lui seul ;
     /// `None` s'il n'existe pas.
     fn mesurer<'a>(&'a self, nom: &'a Name) -> BoxFuture<'a, Option<Value>>;
+    /// Vrai si un disque mesuré dit que ce serveur a été remonté ailleurs.
+    fn remplacee(&self) -> bool {
+        false
+    }
 }
 
 /// Serveur qui ne mesure rien.

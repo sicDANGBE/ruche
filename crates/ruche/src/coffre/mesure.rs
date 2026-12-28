@@ -6,7 +6,7 @@
 //! Sur un disque de sauvegarde, il n'écrit que dans un dépôt déjà là : un
 //! disque débranché laisse un dossier vide, sur le disque du serveur.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{
@@ -32,6 +32,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use super::generation::{self, Lue};
 use super::processus::disque_present;
 use super::{cle, service};
 use crate::keyring;
@@ -89,6 +90,8 @@ pub struct Mesure {
     pub occupe: Option<u64>,
     /// `ruche.cle` du dépôt mesuré.
     pub cle: Option<String>,
+    /// Son numéro de génération.
+    pub generation: Option<u64>,
     /// Quand.
     pub a: SystemTime,
 }
@@ -359,7 +362,7 @@ pub fn mesurer(dossier: &Path, depot: Option<&str>) -> Result<Mesure, String> {
     let rate = |e: io::Error| format!("{} : {e}", dossier.display());
     let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC;
     let mut ici = rustix::fs::open(dossier, flags, Mode::empty()).map_err(|e| rate(e.into()))?;
-    let mut cle = None;
+    let (mut cle, mut generation) = (None, None);
     if let Some(d) = depot {
         if !disque_present(&ici, d).map_err(|e| rate(e.into()))? {
             return Err(format!(
@@ -370,6 +373,9 @@ pub fn mesurer(dossier: &Path, depot: Option<&str>) -> Result<Mesure, String> {
         ici = rustix::fs::openat(&ici, d, flags | OFlags::NOFOLLOW, Mode::empty())
             .map_err(|e| rate(e.into()))?;
         cle = lire_cle(ici.as_fd());
+        if let Ok(Lue::Numero(n)) = generation::lire(ici.as_fd()) {
+            generation = Some(n);
+        }
     }
     let libre = || {
         let place = rustix::fs::fstatvfs(&ici).ok();
@@ -405,18 +411,14 @@ pub fn mesurer(dossier: &Path, depot: Option<&str>) -> Result<Mesure, String> {
             .as_ref()
             .map(|s| s.f_blocks.saturating_sub(s.f_bfree) * s.f_frsize),
         cle,
+        generation,
         a: SystemTime::now(),
     })
 }
 
 /// `ruche.cle` du dépôt. Il n'a rien de secret : la clé y est chiffrée.
 fn lire_cle(depot: BorrowedFd<'_>) -> Option<String> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let f = rustix::fs::openat(depot, cle::FICHIER, flags, Mode::empty()).ok()?;
-    let mut texte = String::new();
-    let mut f = io::Read::take(File::from(f), BLOC as u64);
-    io::Read::read_to_string(&mut f, &mut texte).ok()?;
-    Some(texte)
+    String::from_utf8(generation::petit(depot, cle::FICHIER).ok()?).ok()
 }
 
 /// Point d'entrée de `ruche __mesure <dossier> [<dépôt>]` : une ligne JSON.
@@ -616,6 +618,9 @@ pub struct Mesureur {
     sonde: Sonde,
     abandon: Duration,
     suivis: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Un>>>>,
+    /// Disques dont le numéro de génération dépasse celui de cette machine : elle a été
+    /// remontée ailleurs, et l'apprend sans attendre sa prochaine copie.
+    depasses: Mutex<BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for Mesureur {
@@ -633,6 +638,7 @@ impl Mesureur {
             sonde,
             abandon: ABANDON,
             suivis: Mutex::default(),
+            depasses: Mutex::default(),
         }
     }
 
@@ -708,6 +714,8 @@ impl Mesureur {
         };
         let mut tous = self.suivis.lock().unwrap_or_else(|e| e.into_inner());
         tous.retain(|nom, u| lignes.iter().any(|l| l.nom == *nom) || en_cours(u));
+        let mut depasses = self.depasses.lock().unwrap_or_else(|e| e.into_inner());
+        depasses.retain(|nom| lignes.iter().any(|l| l.nom == *nom));
     }
 
     /// Le suivi d'un disque, neuf si le disque a changé de place.
@@ -752,7 +760,10 @@ impl Mesureur {
             Ok(r) => {
                 un.cours = None;
                 match r.unwrap_or_else(|e| Err(e.to_string())) {
-                    Ok(m) => un.suivi.reussie(m),
+                    Ok(m) => {
+                        self.comparer(&l.nom, m.generation);
+                        un.suivi.reussie(m);
+                    }
                     Err(e) => un.suivi.ratee(SystemTime::now(), Rate::Autre(e)),
                 }
             }
@@ -764,6 +775,24 @@ impl Mesureur {
             }
         }
         un.dernier = Some(Instant::now());
+    }
+
+    fn comparer(&self, disque: &str, sur_disque: Option<u64>) {
+        let ici = service::generation(&self.state.read());
+        let depasse = sur_disque.is_some_and(|n| n > ici);
+        let mut tous = self.depasses.lock().unwrap_or_else(|e| e.into_inner());
+        let neuf = match depasse {
+            true => tous.insert(disque.to_owned()),
+            false => {
+                tous.remove(disque);
+                false
+            }
+        };
+        if neuf {
+            ruche_journal::warn!(
+                "disque « {disque} » : ses copies ont été remontées ailleurs, sur un autre serveur ; éteignez celui-ci"
+            );
+        }
     }
 
     /// Tous les disques. Sans mesures régulières, ou avant la première, mesure.
@@ -939,6 +968,11 @@ impl Disques for Mesureur {
 
     fn mesurer<'a>(&'a self, nom: &'a Name) -> BoxFuture<'a, Option<Value>> {
         Box::pin(self.mesurer_un(nom.as_str()))
+    }
+
+    fn remplacee(&self) -> bool {
+        let depasses = self.depasses.lock().unwrap_or_else(|e| e.into_inner());
+        !depasses.is_empty()
     }
 }
 

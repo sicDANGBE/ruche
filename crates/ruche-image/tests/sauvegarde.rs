@@ -185,6 +185,12 @@ async fn archives_live_as_long_as_the_hardened_image() {
     std::fs::write(&une, &bon[..bon.len() / 2]).unwrap();
     garder_les_archives(&p).await;
     assert_eq!(std::fs::read(&une).unwrap(), bon);
+    // De la bonne taille, mais abîmée.
+    let mut faux = bon.clone();
+    faux[bon.len() / 2] ^= 0xff;
+    std::fs::write(&une, faux).unwrap();
+    garder_les_archives(&p).await;
+    assert_eq!(std::fs::read(&une).unwrap(), bon);
 
     let a = durcie(&p, 1000).await;
     for _ in 0..2 {

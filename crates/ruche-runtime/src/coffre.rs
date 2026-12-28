@@ -43,6 +43,9 @@ pub const VOLUMES: &str = "/volumes";
 /// Mémoire d'une copie. La table des morceaux d'un gros dépôt en prend
 /// l'essentiel ; au-delà, le noyau l'arrête plutôt que les services.
 const MEMOIRE: u64 = 384 << 20;
+/// La même, quand aucun cgroup ne la borne : un serveur qui se remonte n'en a pas encore.
+/// Ce que le processus demande compte, et pas seulement ce dont il se sert.
+const SANS_CGROUP: u64 = 256 << 20;
 /// P0, P1 et ses quelques fils.
 const FILS: u64 = 32;
 /// Début du nom de ces cgroups : un projet ne peut pas s'appeler ainsi.
@@ -96,16 +99,19 @@ impl Enclos {
 }
 
 /// Première étape, avant de toucher à un disque : meurt avec le démon, ne
-/// laisse aucun vidage mémoire, rejoint `cgroup` et passe après tout le monde.
+/// laisse aucun vidage mémoire, rejoint `cgroup`, ou borne sa mémoire sans lui, et passe après tout le monde.
 pub fn preparer(cgroup: Option<&Path>) -> Result<(), String> {
     lier_au_parent()?;
     limiter(Resource::Core, |_| Some(0))?;
     limiter(Resource::Nofile, |max| max)?;
-    if let Some(dir) = cgroup {
+    match cgroup {
         // 0 : le processus qui écrit.
-        Cgroup::new(dir.to_owned())
+        Some(dir) => Cgroup::new(dir.to_owned())
             .add_process(0)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?,
+        None => limiter(Resource::Data, |max| {
+            Some(max.unwrap_or(SANS_CGROUP).min(SANS_CGROUP))
+        })?,
     }
     ctx(rustix::process::nice(19).map(drop), || "priorité".into())?;
     ctx(disque_en_dernier(), || "priorité du disque".into())

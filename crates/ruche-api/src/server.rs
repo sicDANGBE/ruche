@@ -526,7 +526,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 "verrouille": ctx.sealer.is_locked(),
                 "reprise": ctx.sealer.reprise(),
                 "sauvegarde": ctx.noeuds.sauvegarde(),
-                "remplacee": ctx.sauvegardes.remplacee(),
+                "remplacee": ctx.sauvegardes.remplacee() || ctx.disques.remplacee(),
                 "exposes": crate::secret::exposed(ctx, id),
                 "traces_effacables": crate::debug::erasable(ctx, id),
             }),
