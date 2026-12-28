@@ -753,6 +753,49 @@ impl RuntimeDriver {
         .map_err(|e| err("R0901", e))?
     }
 
+    /// Consommation d'une instance depuis son lancement.
+    pub fn mesure(&self, id: &str) -> Option<ruche_api::MesureInstance> {
+        let (cpu_us, memoire) = self.0.rt.consomme(id)?;
+        // Vu de l'hôte : ce qu'il reçoit de la paire est ce que l'instance envoie.
+        let octets = |sens: &str| {
+            let v = ruche_net::link::host_veth(id);
+            let t = std::fs::read_to_string(format!("/sys/class/net/{v}/statistics/{sens}_bytes"));
+            t.ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+        };
+        Some(ruche_api::MesureInstance {
+            cpu_us,
+            memoire,
+            recu: octets("tx"),
+            envoye: octets("rx"),
+        })
+    }
+
+    /// Place prise par les volumes d'un service, et leur taille promise.
+    pub fn place(&self, spec: &ServiceSpec) -> Option<[u64; 2]> {
+        if !self.0.quotas {
+            return None;
+        }
+        let owner = format!("{}/{}", spec.namespace, spec.name);
+        let mut total = None;
+        for (name, v) in &spec.volumes {
+            let dir = volume::volume_dir(&self.0.paths.volumes, &owner, name.as_str());
+            let (Some(size), Ok(Some(u))) = (v.size, quota::usage(&dir)) else {
+                continue;
+            };
+            let t = total.get_or_insert([0, 0]);
+            t[0] += u.used;
+            t[1] += size.0;
+        }
+        total
+    }
+
+    /// Occupation du disque de Ruche.
+    pub fn disque(&self) -> Option<[u64; 2]> {
+        let v = rustix::fs::statvfs(&self.0.paths.volumes).ok()?;
+        let total = v.f_blocks * v.f_frsize;
+        Some([total.saturating_sub(v.f_bavail * v.f_frsize), total])
+    }
+
     /// Ce qu'il faut savoir de la place des volumes d'un service.
     pub fn volume_warnings(&self, spec: &ServiceSpec) -> Vec<String> {
         let owner = format!("{}/{}", spec.namespace, spec.name);

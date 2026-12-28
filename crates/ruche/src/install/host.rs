@@ -181,6 +181,13 @@ pub fn overlap(routes: &str) -> Option<String> {
     })
 }
 
+/// systemd planté ne répondrait jamais.
+fn firewalld() -> bool {
+    let mut c = std::process::Command::new("systemctl");
+    c.args(["is-active", "firewalld"]);
+    crate::sante::machine::borne(c, crate::sante::machine::DELAI).is_ok_and(|s| s.code == 0)
+}
+
 /// Règles qui manquent à un pare-feu actif.
 pub fn firewall(s: &Settings, ufw_dir: &Path) -> Option<Finding> {
     let port = s
@@ -198,7 +205,7 @@ pub fn firewall(s: &Settings, ufw_dir: &Path) -> Option<Finding> {
             return None;
         }
         ("ufw", missing.join(" ; "))
-    } else if run("systemctl", &["is-active", "firewalld"]).is_ok() {
+    } else if firewalld() {
         (
             "firewalld",
             format!(

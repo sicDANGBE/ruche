@@ -15,6 +15,7 @@ mod load;
 mod logs;
 mod master;
 mod mfa;
+mod monitor;
 mod noeud;
 mod plan;
 mod rendu;
@@ -215,6 +216,34 @@ pub enum Commande {
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
         /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ce que consomment la machine et chaque service, en direct.
+    ///
+    /// Se rafraîchit toutes les 2 secondes. Avec un nom de service : ses
+    /// courbes des dernières 24 h, que Ruche garde en mémoire et perd quand il
+    /// redémarre. 100 % de CPU, c'est un cœur entier. Dans un tube : un seul
+    /// relevé.
+    #[command(after_help = "Exemples :
+  ruche monitor                              tout, en continu
+  ruche monitor postgres -n maison/site      un service et ses 24 h
+  ruche monitor --une-fois                   un relevé, puis finit
+  ruche monitor --json | jq '.services[] | select(.memoire > 1e9) | .nom'
+
+Touches : q quitter, c trier par CPU, m par mémoire, n par nom, flèches et
+Entrée pour ouvrir un service, Échap pour revenir.")]
+    Monitor {
+        /// Service.
+        #[arg(requires = "namespace", add = Noms::new(complete::services))]
+        service: Option<String>,
+        /// Namespace, projets compris.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+        /// Un seul relevé.
+        #[arg(long)]
+        une_fois: bool,
+        /// Un seul relevé, en JSON.
         #[arg(long)]
         json: bool,
     },
@@ -985,6 +1014,21 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         } => delete(&api, kind, name, namespace).await,
         Commande::Status { namespace, json } => {
             status::status(&api, namespace.as_deref(), *json).await
+        }
+        Commande::Monitor {
+            service,
+            namespace,
+            une_fois,
+            json,
+        } => {
+            monitor::run(
+                &api,
+                service.as_deref(),
+                namespace.as_deref(),
+                *une_fois,
+                *json,
+            )
+            .await
         }
         Commande::Debug(a) => debug::run(&api, a).await,
         Commande::Secret { action } => secret::run(&api, action).await,
