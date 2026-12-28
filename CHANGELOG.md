@@ -58,9 +58,6 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 - `ruche update` et `ruche install` mettent aussi à jour l'autocomplétion de zsh et de fish si
   elle est installée, et `ruche uninstall` la retire. Avant, seul bash était traité.
-
-### Changé
-
 - Un `envol` vers un site que Ruche sert lui-même y va directement, sans passer par Internet.
 - Un témoin oublie la clé maître dès que son rôle change.
 
