@@ -5,6 +5,7 @@ pub mod carte;
 mod etats;
 mod exploiter;
 mod pairs;
+mod rattacher;
 mod remise;
 mod veille;
 mod versions;
@@ -19,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use futures::future::BoxFuture;
 use ruche_api::{
     Arrivee, Bilan, CaaVu, CarteVue, EtatRecu, Exclusion, Exposition, Inscriptions, Journal,
-    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Trail, Verifie,
+    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Sealer, Trail, Verifie,
 };
 use ruche_audit::{AuditEntry, AuditError, Outcome};
 use ruche_config::{Kind, Object, ServiceSpec};
@@ -63,6 +64,8 @@ const RELANCE: u8 = 9;
 const JOURNAL: u8 = 10;
 /// Flux : journal d'audit de l'autre machine, précédé de sa taille.
 const AUDIT: u8 = 11;
+/// Appel : une machine apporte ses services au cluster.
+const RATTACHER: u8 = 15;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -91,10 +94,11 @@ const MAITRE_SEUL: &str = "sa copie et une autre s'accordent contre celle du ma�
 const EMPREINTES: usize = 64;
 /// Attente du remplaçant, à l'arrêt du maître.
 const RELEVE: Duration = Duration::from_secs(3);
-const SERVICES: &str = "elle a déjà ses propres services";
 const COPIES: &str = "elle a déjà ses propres sauvegardes";
 /// Attente de la marraine par `ruche join`, avant de rendre la main.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// Attente du passage des services d'une machine au cluster.
+const RATTACHEMENT: Duration = Duration::from_secs(20);
 
 /// Registre du moment, relu par le lien à chaque connexion.
 #[derive(Debug, Default)]
@@ -223,6 +227,12 @@ pub struct Cluster {
     /// Dernière entrée du maître quand il a donné sa place à cette copie, s'il
     /// la dit, et l'édition de son registre.
     a_copier: Mutex<Option<(Option<u64>, Edition)>>,
+    /// Où en est le passage de ses services au cluster.
+    issue: Mutex<Option<rattacher::Issue>>,
+    /// Dernier inventaire refusé.
+    refusee: Mutex<Option<rattacher::Refusee>>,
+    /// Ce que chaque machine peut encore proposer.
+    demandes: Mutex<BTreeMap<u64, remise::Credit>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
     /// Moment du démarrage, en nanosecondes : le distingue des précédents.
@@ -269,7 +279,7 @@ fn mon_nom(hote: &str) -> Option<Name> {
 impl Cluster {
     /// Ouvre le cluster de `state`, et relie cette machine si elle en a un.
     /// `ecoute` : adresse du 443.
-    pub fn ouvrir(
+    pub async fn ouvrir(
         data: PathBuf,
         ecoute: SocketAddr,
         state: Arc<StateNode>,
@@ -309,11 +319,15 @@ impl Cluster {
             exposition: watch::Sender::default(),
             visiteurs: Arc::new(tokio::sync::Semaphore::new(visites::VISITEURS)),
             a_copier: Mutex::default(),
+            issue: Mutex::default(),
+            refusee: Mutex::default(),
+            demandes: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
             demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
                 .map_or(0, |d| d.as_nanos() as u64),
             moi: moi.clone(),
         });
+        c.retrouver().await?;
         if registre.is_some() {
             c.registre.poser(registre);
             // Les services de cette machine ne dépendent pas de son lien.
@@ -562,6 +576,9 @@ impl Cluster {
     /// le cluster ; la dernière machine garde celui du cluster.
     async fn oublier(&self) -> Result<(), String> {
         let texte = |e: &dyn std::fmt::Display| e.to_string();
+        self.degeler().await.map_err(|e| texte(&e))?;
+        *verrou(&self.issue) = None;
+        *verrou(&self.refusee) = None;
         self.rendre_copie().await?;
         self.local.ecrire(RETENU, b"").map_err(|e| texte(&e))?;
         verrou(&self.soucis).clear();
@@ -1003,11 +1020,12 @@ impl Cluster {
                 "voyez lequel : `ruche node`. Pour en sortir : `ruche node evict <son nom>`",
             ));
         }
-        if self.a_des_services() {
+        let ouvert = self.coffre.get().is_some_and(|c| !c.is_locked());
+        if self.a_des_services() && !ouvert {
             return Err(NoeudError::new(
                 "R1503",
-                "cette machine a déjà des services : la rattacher n'est pas encore possible",
-                "rien n'a changé ; une prochaine version de Ruche saura les garder",
+                "cette machine a déjà des services ou des données, et elle est verrouillée",
+                "rien n'a changé ; lancez-y `ruche unlock`, puis recommencez : ses secrets passeront au cluster",
             ));
         }
         if let Some(quoi) = self.a_des_copies() {
@@ -1059,6 +1077,9 @@ impl Cluster {
         let moi = self.ma_carte(adresses).await?;
         {
             let _tour = self.tour.lock().await;
+            // Un ancien refus ne compte plus : la suite dira ce qu'il en est.
+            *verrou(&self.issue) = None;
+            *verrou(&self.refusee) = None;
             let ici = Identite::ouvrir(&self.data).map_err(interne)?.cle();
             if c.cle == ici {
                 return Err(NoeudError::new(
@@ -1097,13 +1118,48 @@ impl Cluster {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
+        let issue = match reliee {
+            Some(_) => self.suivre_rattachement().await,
+            None => None,
+        };
+        let (mut rattachee, mut souci, mut conflits) = (None, None, Vec::new());
+        match issue {
+            Some(rattacher::Issue::Fait(r)) => rattachee = Some(r),
+            Some(rattacher::Issue::Conflits(c)) => conflits = c,
+            Some(rattacher::Issue::Attente(e)) => souci = Some(e),
+            None => {}
+        }
         let (nom, par) = reliee.unzip();
         Ok(Arrivee {
+            rattachee,
+            souci,
+            conflits,
             nom,
             par,
             empreinte: c.cle.empreinte(),
             carte: moi.carte,
         })
+    }
+
+    /// Attend que les services de cette machine soient dans le cluster ; `None` :
+    /// elle n'en a pas, ou ils y étaient déjà.
+    async fn suivre_rattachement(&self) -> Option<rattacher::Issue> {
+        use rattacher::Issue;
+        let debut = Instant::now();
+        loop {
+            let issue = verrou(&self.issue).clone();
+            let seule = self.state.vue().is_ok_and(|v| v.forme == Forme::Seule);
+            match issue {
+                Some(Issue::Fait(_)) if !seule => return issue,
+                Some(Issue::Conflits(_)) => return issue,
+                _ if !seule || self.vierge() => return None,
+                _ if debut.elapsed() < RATTACHEMENT => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Some(Issue::Attente(_)) => return issue,
+                _ => return Some(Issue::Attente("le maître n'a pas encore répondu".into())),
+            }
+        }
     }
 
     /// Mon nom et celui de la marraine, une fois inscrite et reliée.
@@ -1338,10 +1394,21 @@ impl Cluster {
             Forme::Seule if r.fondateur == id => {
                 return Err("cette machine a créé le cluster".into());
             }
-            Forme::Seule if self.a_des_services() => return Err(SERVICES.into()),
             Forme::Seule if self.a_des_copies().is_some() => return Err(COPIES.into()),
             forme => {
+                let apportee = match forme {
+                    Forme::Seule => {
+                        let r = self.apporter(de, offre.rattachee).await;
+                        self.noter_souci(id, r.as_ref().err().cloned(), &[]);
+                        Some(r?)
+                    }
+                    _ => None,
+                };
+                // Lue seulement une fois la copie en place.
+                *verrou(&self.issue) = apportee.map(rattacher::Issue::Fait);
                 self.state.copie_neuve(id, temoin).await.map_err(texte)?;
+                rattacher::coupure("copie");
+                self.copie_prise().await.map_err(|e| e.to_string())?;
                 match forme {
                     Forme::Seule => ruche_journal::info!(
                         "cette machine tient maintenant une copie de l'état du cluster ; \
@@ -1365,9 +1432,12 @@ impl Cluster {
     }
 
     fn a_des_services(&self) -> bool {
-        let objets = [Kind::Service, Kind::Secret, Kind::Porte, Kind::Envol];
         let etat = self.state.read();
-        objets.iter().any(|k| !etat.list(*k, None).is_empty())
+        // Des volumes gardés, dont le service n'est plus déclaré.
+        if crate::keyring::a_des_cles(&etat) {
+            return true;
+        }
+        rattacher::sert(&etat, None)
     }
 
     /// Ce qui serait perdu en prenant l'état du cluster : sa clé de copie reste
@@ -1942,6 +2012,7 @@ impl Cluster {
                 self.state.completer(d).map_err(texte)?;
             }
         }
+        self.copie_entiere().await?;
         // Le maître a changé le rôle de cette machine.
         let role = (ecrit.as_ref()).and_then(|e| Some(e.numero(v.id)?.role == Role::Temoin));
         if let Some(neuf) = role.filter(|t| *t != temoin) {
@@ -2092,6 +2163,7 @@ impl Cluster {
                         m.controles.dernier = None;
                     }
                     self.noter_annonce(id, p.annonce);
+                    self.sans_suite(id);
                 }
                 Err(e) => {
                     m.placees.remove(&id);
@@ -2135,6 +2207,7 @@ impl Cluster {
                 version: VERSION.into(),
                 niveau,
                 refaire,
+                rattachee: rattacher::rattachee(&self.state.read(), id),
                 registre: r.clone(),
                 derniere: Some(v.derniere),
             };
@@ -2328,6 +2401,7 @@ impl Service for Portier {
                 REMISE => c.remettre(&de, &corps).await,
                 DEPOT => c.ranger(&de, &corps).await,
                 RELANCE => c.relancer_ici(&de, &corps).await,
+                RATTACHER => c.rattacher(&de, corps).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
             }
         })

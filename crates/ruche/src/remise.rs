@@ -55,6 +55,8 @@ impl Lot {
 pub(crate) struct Besoins {
     pub valeurs: BTreeMap<String, String>,
     pub volumes: BTreeSet<NamespacePath>,
+    /// Son numéro : ses volumes d'avant le cluster ont leurs propres clés.
+    pub machine: Option<u64>,
 }
 
 impl Besoins {
@@ -134,9 +136,21 @@ pub(crate) fn a_elle(etat: &Store, p: &Placement, label: &str) -> bool {
     }
 }
 
+/// Où est rangée la clé des volumes qu'une machine avait dans `ns` avant
+/// d'entrer dans le cluster.
+pub(crate) fn cle_confiee(machine: u64, ns: &NamespacePath) -> String {
+    format!("cluster/volume/{machine}/{ns}")
+}
+
 /// Ce que doit connaître la machine de `p`, et rien d'autre.
 pub(crate) fn besoins(etat: &Store, p: &Placement) -> Besoins {
-    let mut b = Besoins::default();
+    let mut b = Besoins {
+        machine: match p {
+            Placement::Cluster { moi, .. } => Some(*moi),
+            _ => None,
+        },
+        ..Besoins::default()
+    };
     for s in p.services(etat).unwrap_or_default() {
         for nom in s.secrets() {
             let cle = cle_secret(&s.namespace, nom);
@@ -153,6 +167,7 @@ pub(crate) fn besoins(etat: &Store, p: &Placement) -> Besoins {
     for label in certificats.chain([compte(p)]) {
         let cle = format!("{PROXY}{label}");
         if let Some(v) = etat.blob(&cle)
+            && !v.is_empty()
             && !hotes.is_empty()
         {
             b.valeurs.insert(cle, empreinte(&[v]));

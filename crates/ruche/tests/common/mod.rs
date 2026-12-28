@@ -148,8 +148,9 @@ impl Ext4 {
             .arg(self.mnt.path()));
     }
 
-    /// Démonte et remonte : le noyau oublie les clés des volumes.
-    pub fn remonter(&self) {
+    /// Démonte et remonte, comme un redémarrage : les clés des volumes chiffrés
+    /// ne sont plus dans le noyau.
+    pub fn remount(&self) {
         ok(Command::new("umount").arg("-R").arg(self.mnt.path()));
         self.mount();
     }

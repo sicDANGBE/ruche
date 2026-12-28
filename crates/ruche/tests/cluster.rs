@@ -154,12 +154,14 @@ fn bad_cards_change_nothing() {
 }
 
 #[test]
-fn join_refused_when_services_exist() {
+fn join_needs_unlock_when_services_exist() {
     let d = tempfile::tempdir().unwrap();
     let (a, b) = duo(d.path());
     b.appliquer("api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"docker.io\"]\n[images]\nniveau = \"compat\"\n");
     b.appliquer("api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"maison\"\n[image]\nref = \"docker.io/x/y@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n");
-    refuse(&b.ruche(&["join", &a.carte(&[])]), "R1503");
+    let o = b.ruche(&["join", &a.carte(&[])]);
+    refuse(&o, "R1503");
+    assert!(err(&o).contains("ruche unlock"), "{}", err(&o));
     assert!(b.ok(&["node"]).contains("seule"));
 }
 

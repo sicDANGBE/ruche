@@ -116,6 +116,13 @@ fn nskey_blob(ns: &NamespacePath) -> String {
     format!("{NSKEY}{ns}")
 }
 
+/// Vrai si d'autres namespaces que celui de la plateforme ont une clé : ils
+/// ont, ou ont eu, des secrets ou des volumes.
+pub(crate) fn a_des_cles(etat: &ruche_state::Store) -> bool {
+    let plateforme = nskey_blob(&platform_ns());
+    etat.blob_keys(NSKEY).any(|k| k != plateforme)
+}
+
 fn platform_ns() -> NamespacePath {
     PLATFORM.parse().expect("nom valide")
 }
@@ -784,9 +791,75 @@ impl Keyring {
             let k = <[u8; 64]>::try_from(&k.clair[..]).map_err(|_| Locked)?;
             return Ok(Zeroizing::new(k));
         }
+        self.cle_volume(self.state.vue().ok().map(|v| v.id), ns, label)
+            .await
+    }
+
+    /// Clé des volumes de `machine` : celle qu'elle avait avant d'entrer dans
+    /// le cluster, sinon celle dérivée de la clé du namespace.
+    async fn cle_volume(
+        &self,
+        machine: Option<u64>,
+        ns: &NamespacePath,
+        label: &str,
+    ) -> Result<Zeroizing<[u8; 64]>, Locked> {
+        if let Some(k) = self.cle_confiee(machine, ns)? {
+            return Ok(k);
+        }
         self.ensure_ns_key(ns).await?;
         let (master, k) = self.keys(ns).ok_or(Locked)?;
         ruche_secrets::derive_key(&master, &k, label).map_err(|_| Locked)
+    }
+
+    /// Illisible n'est pas absente : une autre clé rendrait les volumes
+    /// illisibles.
+    fn cle_confiee(
+        &self,
+        machine: Option<u64>,
+        ns: &NamespacePath,
+    ) -> Result<Option<Zeroizing<[u8; 64]>>, Locked> {
+        let Some(label) = machine.map(|id| remise::cle_confiee(id, ns)) else {
+            return Ok(None);
+        };
+        let Some(scelle) = self.state.read().blob(&label).map(<[u8]>::to_vec) else {
+            return Ok(None);
+        };
+        let (m, k) = self.platform().map_err(|_| Locked)?;
+        let clair = ruche_secrets::open_labeled(&m, &k, &scelle, &label).map_err(|_| Locked)?;
+        let clair = <[u8; 64]>::try_from(&clair[..]).map_err(|_| Locked)?;
+        Ok(Some(Zeroizing::new(clair)))
+    }
+
+    /// Clé des volumes de chaque namespace de cette machine, pour les confier
+    /// au cluster où elle entre. N'écrit rien.
+    pub(crate) fn cles_de_volumes(&self) -> Result<BTreeMap<String, Vec<u8>>, Locked> {
+        let noms: Vec<String> = {
+            let etat = self.state.read();
+            let cles = etat.blob_keys(NSKEY);
+            cles.map(|k| k[NSKEY.len()..].to_owned()).collect()
+        };
+        let moi = self.state.vue().ok().map(|v| v.id);
+        let une = |nom: String| {
+            let ns: NamespacePath = nom.parse().map_err(|_| Locked)?;
+            let cle = match self.cle_confiee(moi, &ns)? {
+                Some(k) => k,
+                None => {
+                    let (master, k) = self.keys(&ns).ok_or(Locked)?;
+                    let label = crate::driver::VOLUME_LABEL;
+                    ruche_secrets::derive_key(&master, &k, label).map_err(|_| Locked)?
+                }
+            };
+            Ok((nom, cle.to_vec()))
+        };
+        noms.into_iter().map(une).collect()
+    }
+
+    /// Certificat ou compte rangé dans l'état, en clair.
+    pub(crate) fn ouvrir_proxy(&self, label: &str) -> Option<Zeroizing<Vec<u8>>> {
+        let cle = format!("{PROXY}{label}");
+        let scelle = self.state.read().blob(&cle).map(<[u8]>::to_vec)?;
+        let (m, k) = self.platform().ok()?;
+        ruche_secrets::open_labeled(&m, &k, &scelle, label).ok()
     }
 
     /// Scelle une donnée du proxy avec la clé du namespace plateforme.
@@ -843,11 +916,7 @@ impl Keyring {
         let mut lot = Lot::default();
         for (cle, empreinte) in &b.valeurs {
             let clair = match cle.strip_prefix(PROXY) {
-                Some(label) => {
-                    let scelle = self.state.read().blob(cle).map(<[u8]>::to_vec);
-                    let (m, k) = self.platform().map_err(|_| Locked)?;
-                    scelle.and_then(|s| ruche_secrets::open_labeled(&m, &k, &s, label).ok())
-                }
+                Some(label) => self.ouvrir_proxy(label),
                 None => {
                     let (ns, nom) = cle
                         .strip_prefix("secret/")
@@ -868,7 +937,8 @@ impl Keyring {
             }
         }
         for ns in &b.volumes {
-            let k = self.volume_key(ns, crate::driver::VOLUME_LABEL).await?;
+            let label = crate::driver::VOLUME_LABEL;
+            let k = self.cle_volume(b.machine, ns, label).await?;
             let valeur = Valeur {
                 empreinte: String::new(),
                 clair: k.to_vec(),
@@ -879,7 +949,7 @@ impl Keyring {
     }
 
     /// Secret en clair, avec la clé maître.
-    fn lire_secret(
+    pub(crate) fn lire_secret(
         &self,
         ns: &NamespacePath,
         nom: &Name,

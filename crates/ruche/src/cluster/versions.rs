@@ -20,6 +20,9 @@ pub(super) struct Offre {
     /// Sa copie est fausse : l'effacer et la refaire.
     #[serde(default)]
     pub refaire: bool,
+    /// Ses services sont déjà dans l'état du cluster.
+    #[serde(default)]
+    pub rattachee: bool,
     /// Registre que suit le maître.
     pub registre: Registre,
     /// Dernière entrée du journal du maître : la copie est entière une fois
@@ -149,6 +152,7 @@ mod tests {
             version: "0.4.0".into(),
             niveau: 1,
             refaire: false,
+            rattachee: false,
             registre: Registre::nouveau("dsm01".parse().unwrap(), k, vec![]),
             derniere: Some(7),
         };

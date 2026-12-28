@@ -399,6 +399,15 @@ pub fn ports_communs(store: &Store) -> Option<PortRange> {
     serde_json::from_slice(store.blob(PORTS)?).ok()
 }
 
+/// Ports déjà pris dans le cluster où cette machine n'a pas pu entrer : ses
+/// prochaines portes `tls` en reçoivent d'autres.
+pub const EVITES: &str = "ports-evites";
+
+fn evites(store: &Store) -> Vec<u16> {
+    let b = store.blob(EVITES).unwrap_or_default();
+    serde_json::from_slice(b).unwrap_or_default()
+}
+
 fn quota(store: &Store, ns: &NamespacePath) -> usize {
     let chaine = store.chain(ns);
     let ici = chaine.iter().find(|n| n.path == *ns);
@@ -481,7 +490,7 @@ pub fn table(
                 let key = Object::Porte(p.clone()).key();
                 let quota = quota(store, &p.namespace);
                 let port = match place {
-                    Placement::Seule => ports.allocate(&key, quota),
+                    Placement::Seule => ports.allocate_sauf(&key, quota, &evites(store)),
                     _ => match (ports.port(&key), ports.clone().allocate(&key, quota)) {
                         (Some(p), _) => Ok(p),
                         (None, Err(e)) => Err(e),
@@ -809,6 +818,14 @@ mod tests {
             vec!["porte porte/maison/site/pg : port 30010".to_string()]
         );
         assert_eq!(t.egress.len(), 1);
+        // Refusée par un cluster qui a déjà ce port, elle en prend un autre.
+        let mut evite = store(&[NS, SITE, POLICY, &web(), &tls("pg")]);
+        evite.apply(Command::PutBlob {
+            key: EVITES.into(),
+            value: b"[30010,30011]".to_vec(),
+        });
+        let (t, _) = table(&evite, &Placement::Seule, &live, &mut PortRange::default());
+        assert!(t.tls_route(30012).is_some());
         // Stable au tour suivant, sans nouveau message ; libéré à la suppression.
         let (_, log) = table(&s, &Placement::Seule, &live, &mut ports);
         assert!(log.is_empty(), "{log:?}");

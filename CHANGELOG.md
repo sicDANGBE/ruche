@@ -107,6 +107,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   vos sites.
 - `ruche audit verify --node <nom>` vérifie d'ici le journal d'audit d'une autre machine.
 - `ruche apply` prévient (`W0246`) quand un nom d'hôte est servi par deux machines.
+- **Une machine qui a déjà des services peut entrer dans un cluster**, sans relancer ses conteneurs
+  ni toucher à ses données. Si quelque chose ne va pas avec ceux du cluster, rien ne change et tout
+  s'affiche avec le remède. [Guide](docs/guide-cluster.md#relier-une-machine-qui-a-déjà-des-services).
 - Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
   personne a sa clé (`ruche cle`, champ `cles` de `personne`), modifier demande un code du
   téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur

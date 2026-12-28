@@ -256,7 +256,7 @@ async fn real_service_is_copied_stopped_and_restarted() {
     assert!(bien, "{dit}");
     attendre("arrêt", || instances(&e.data()).is_empty());
     e.demon.take().unwrap().stop();
-    e.donnees.remonter();
+    e.donnees.remount();
     e.demarrer();
     assert!(!e.volume().join("x").exists(), "encore chiffré");
     let (bien, dit) = e.lancer();
