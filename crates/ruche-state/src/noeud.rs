@@ -1507,9 +1507,11 @@ mod tests {
             .unwrap();
         let temoin = machine(3, Role::Temoin);
         let tete = |seq| enc(&Appel::Ecrire(Command::AuditHead { seq, hash: [0; 32] })).unwrap();
-        n.recevoir(&temoin, &tete(1)).await.unwrap();
-        let e = n.recevoir(&temoin, &tete(2)).await.unwrap_err();
-        assert_eq!(e, "trop d'inscriptions à la fois");
+        // En même temps : sur un disque lent, la première dure plus que l'attente.
+        let (un, deux) = (tete(1), tete(2));
+        let (un, deux) = tokio::join!(n.recevoir(&temoin, &un), n.recevoir(&temoin, &deux));
+        un.unwrap();
+        assert_eq!(deux.unwrap_err(), "trop d'inscriptions à la fois");
         tokio::time::sleep(RYTHME_AUDIT).await;
         n.recevoir(&temoin, &tete(2)).await.unwrap();
     }

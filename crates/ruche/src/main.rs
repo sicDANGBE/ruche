@@ -3,6 +3,7 @@
 
 use std::process::ExitCode;
 
+mod acces;
 mod admission;
 mod alloc;
 mod capture;
@@ -142,6 +143,7 @@ fn main() -> ExitCode {
                 acme_annuaire,
                 acme_contact,
                 acme_racine,
+                admin,
             } => {
                 daemon::server(daemon::ServerOptions {
                     data: data.clone(),
@@ -149,6 +151,7 @@ fn main() -> ExitCode {
                     containers: !sans_conteneurs,
                     mirrors: miroirs.clone(),
                     cgroup: cgroup.clone(),
+                    admin: *admin,
                     edge: edge::EdgeOptions {
                         https: *https,
                         http: *http,

@@ -1,6 +1,6 @@
 //! Cette machine dans le cluster : registre, inscriptions, lien.
 
-mod carte;
+pub mod carte;
 mod pairs;
 mod veille;
 mod versions;
@@ -20,7 +20,8 @@ use ruche_audit::{AuditEntry, Outcome};
 use ruche_config::Kind;
 use ruche_core::Name;
 use ruche_lien::{
-    Annuaire, Attente, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service, tls,
+    Annuaire, Attente, Carte, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service,
+    completer, tls,
 };
 use ruche_proxy::EntreeNoeuds;
 use ruche_state::{Annonce, Command, Forme, Local, Options, Registre, StateNode, Vue};
@@ -28,7 +29,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use carte::{Carte, cartes, completer, devinees};
+use carte::{cartes, devinees};
 use pairs::{ParLien, RAFT};
 use veille::{Delais, Geste, Regard};
 use versions::{Offre, Prise, Verdict, juger, separees};

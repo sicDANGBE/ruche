@@ -62,6 +62,9 @@ sudo ruche update
 1. Elle télécharge le programme et vérifie qu'il est signé par une clé que Ruche connaît déjà.
 2. Elle remplace le binaire et la complétion, et redémarre Ruche, qui revient déverrouillé.
 
+La complétion suit pour bash, et pour zsh ou fish si vous l'y avez installée. Pour ne mettre à
+jour qu'elle : `sudo ruche completion --mettre-a-jour`, puis ouvrez un nouveau terminal.
+
 Si Ruche était verrouillé, ou plus ancien que cette possibilité, elle demande 2 parts de la clé
 **avant** de toucher à quoi que ce soit, et les vérifie.
 

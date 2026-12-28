@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use ruche_core::CleAdmin;
 use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
@@ -18,6 +19,9 @@ use crate::{Annuaire, ClePublique, Identite, LienError};
 
 /// Protocole annoncé par les machines (ALPN).
 pub const ALPN: &[u8] = b"ruche-noeud/1";
+
+/// Protocole annoncé pour administrer à distance.
+pub const ALPN_ADMIN: &[u8] = b"ruche-admin/1";
 
 /// Nom présenté dans le certificat ; il n'est jamais vérifié.
 const NOM: &str = "noeud.ruche.internal";
@@ -52,11 +56,19 @@ fn refus() -> Error {
     Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
 }
 
+/// Clés des personnes admises. Relu à chaque connexion.
+pub trait Personnes: Send + Sync + std::fmt::Debug {
+    /// Vrai si une personne déclarée a cette clé.
+    fn admise(&self, cle: &CleAdmin) -> bool;
+}
+
 /// Qui est admis de l'autre côté.
 #[derive(Debug)]
 enum Admis {
     /// Les machines du registre.
     Registre(Arc<dyn Annuaire>),
+    /// Les personnes déclarées.
+    Personnes(Arc<dyn Personnes>),
     /// Une machine précise.
     Seule(ClePublique),
 }
@@ -79,6 +91,7 @@ impl Verificateur {
         let cle = cle_de(cert)?;
         let ok = match &self.admis {
             Admis::Registre(a) => a.par_cle(&cle).is_some(),
+            Admis::Personnes(p) => p.admise(&CleAdmin::depuis(*cle.octets())),
             Admis::Seule(attendue) => *attendue == cle,
         };
         if ok { Ok(()) } else { Err(refus()) }
@@ -188,15 +201,27 @@ pub fn serveur(
     moi: &Identite,
     annuaire: Arc<dyn Annuaire>,
 ) -> Result<Arc<ServerConfig>, LienError> {
+    recevoir(moi, Admis::Registre(annuaire), ALPN)
+}
+
+/// Côté qui reçoit : seules les personnes déclarées passent.
+pub fn serveur_admin(
+    moi: &Identite,
+    personnes: Arc<dyn Personnes>,
+) -> Result<Arc<ServerConfig>, LienError> {
+    recevoir(moi, Admis::Personnes(personnes), ALPN_ADMIN)
+}
+
+fn recevoir(moi: &Identite, admis: Admis, alpn: &[u8]) -> Result<Arc<ServerConfig>, LienError> {
     let (cert, cle) = certificat(moi)?;
     let mut cfg = ServerConfig::builder_with_provider(fournisseur())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .and_then(|b| {
-            b.with_client_cert_verifier(Verificateur::nouveau(Admis::Registre(annuaire)))
+            b.with_client_cert_verifier(Verificateur::nouveau(admis))
                 .with_single_cert(vec![cert], cle)
         })
         .map_err(|e| LienError::Tls(e.to_string()))?;
-    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    cfg.alpn_protocols = vec![alpn.to_vec()];
     // Reprendre une session sauterait la lecture du registre : une machine
     // exclue pourrait revenir.
     cfg.session_storage = Arc::new(NoServerSessionStorage {});
@@ -206,6 +231,19 @@ pub fn serveur(
 
 /// Côté qui appelle : l'autre doit avoir la clé `attendue`.
 pub fn client(moi: &Identite, attendue: ClePublique) -> Result<Arc<ClientConfig>, LienError> {
+    appeler(moi, attendue, ALPN)
+}
+
+/// Une personne qui appelle la machine `attendue`.
+pub fn client_admin(moi: &Identite, attendue: ClePublique) -> Result<Arc<ClientConfig>, LienError> {
+    appeler(moi, attendue, ALPN_ADMIN)
+}
+
+fn appeler(
+    moi: &Identite,
+    attendue: ClePublique,
+    alpn: &[u8],
+) -> Result<Arc<ClientConfig>, LienError> {
     let (cert, cle) = certificat(moi)?;
     let mut cfg = ClientConfig::builder_with_provider(fournisseur())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -215,7 +253,7 @@ pub fn client(moi: &Identite, attendue: ClePublique) -> Result<Arc<ClientConfig>
                 .with_client_auth_cert(vec![cert], cle)
         })
         .map_err(|e| LienError::Tls(e.to_string()))?;
-    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    cfg.alpn_protocols = vec![alpn.to_vec()];
     cfg.resumption = Resumption::disabled();
     // Le nom est ignoré par l'autre côté ; inutile de le montrer en clair.
     cfg.enable_sni = false;

@@ -96,9 +96,10 @@ impl Fencer for LocalFencer {
     }
 }
 
-/// Règles voulues : ponts des projets, port réservé au cluster, et ports des
-/// portes `tls`, dont le proxy filtre les sources.
-fn firewall(bridges: Vec<String>, reserve: Option<u16>, table: &RouteTable) -> FirewallSpec {
+/// Règles voulues : ponts des projets, ports réservés au cluster et à
+/// l'administration, et ports des portes `tls`, dont le proxy filtre les
+/// sources.
+fn firewall(bridges: Vec<String>, reserve: [Option<u16>; 2], table: &RouteTable) -> FirewallSpec {
     let portes = table.tls.iter().map(|r| r.port);
     let range = PortRange::default();
     FirewallSpec {
@@ -107,7 +108,7 @@ fn firewall(bridges: Vec<String>, reserve: Option<u16>, table: &RouteTable) -> F
         bridge_tcp_ports: vec![EGRESS_PORT],
         daemon_uid: rustix::process::geteuid().as_raw(),
         range: (range.start, range.end()),
-        open_ports: reserve.into_iter().chain(portes).collect(),
+        open_ports: reserve.into_iter().flatten().chain(portes).collect(),
     }
 }
 
@@ -120,7 +121,7 @@ fn firewall_err(e: ruche_net::NetError) -> String {
 async fn hold_firewall(
     mut guard: Guard,
     driver: RuntimeDriver,
-    port: watch::Receiver<Option<u16>>,
+    ports: [watch::Receiver<Option<u16>>; 2],
     table: watch::Receiver<Arc<RouteTable>>,
 ) {
     let mut failed: Option<String> = None;
@@ -130,7 +131,7 @@ async fn hold_firewall(
     loop {
         interval.tick().await;
         let bridges = driver.bridges().await;
-        let voulu = *port.borrow();
+        let voulu = ports.each_ref().map(|p| *p.borrow());
         let rules = firewall(bridges, voulu, &table.borrow());
         match guard.ensure(&rules) {
             Ok(done) => {
@@ -387,7 +388,7 @@ pub async fn start(
     keyring: Arc<Keyring>,
     images: NodeImages,
     noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
-    port: watch::Receiver<Option<u16>>,
+    ports: [watch::Receiver<Option<u16>>; 2],
 ) -> Result<Node, String> {
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
@@ -400,7 +401,7 @@ pub async fn start(
     let mut guard = Guard::default();
     let rules = firewall(
         driver.bridges().await,
-        *port.borrow(),
+        ports.each_ref().map(|p| *p.borrow()),
         &RouteTable::default(),
     );
     guard.ensure(&rules).map_err(firewall_err)?;
@@ -444,7 +445,7 @@ pub async fn start(
     let firewall = tokio::spawn(hold_firewall(
         guard,
         driver.clone(),
-        port,
+        ports,
         edge.table.subscribe(),
     ));
     let task = tokio::spawn(async move {

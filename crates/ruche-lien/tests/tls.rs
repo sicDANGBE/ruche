@@ -259,3 +259,49 @@ async fn tls12_is_refused() {
     let e = echange(srv, Arc::new(cli)).await.unwrap_err();
     assert!(e.contains("ersion"), "{e}");
 }
+
+#[derive(Debug)]
+struct Cles(Mutex<Vec<ruche_core::CleAdmin>>);
+
+impl tls::Personnes for Cles {
+    fn admise(&self, cle: &ruche_core::CleAdmin) -> bool {
+        self.0.lock().unwrap().contains(cle)
+    }
+}
+
+/// Une clé de personne n'ouvre pas le cluster, une clé de machine n'administre rien.
+#[tokio::test]
+async fn people_and_machines_never_mix() {
+    let (moi, personne, machine) = (id(), id(), id());
+    let cles = Arc::new(Cles(Mutex::new(vec![ruche_core::CleAdmin::depuis(
+        *personne.cle().octets(),
+    )])));
+    let admin = tls::serveur_admin(&moi, cles.clone()).unwrap();
+    let noeuds = tls::serveur(&moi, Liste::avec(&[&machine])).unwrap();
+    let poignee = |srv: Arc<rustls::ServerConfig>, cli: Arc<rustls::ClientConfig>| async {
+        let (a, b) = tokio::io::duplex(65536);
+        let (s, c) = tokio::join!(
+            TlsAcceptor::from(srv).accept(a),
+            TlsConnector::from(cli).connect(tls::nom(), b)
+        );
+        drop(c);
+        s.is_ok()
+    };
+    let cle = moi.cle();
+    let ok = tls::client_admin(&personne, cle).unwrap();
+    assert!(poignee(admin.clone(), ok.clone()).await);
+    // Bonne clé, mauvaise porte.
+    assert!(!poignee(noeuds.clone(), ok.clone()).await);
+    let c = tls::client(&personne, cle).unwrap();
+    assert!(!poignee(noeuds.clone(), c.clone()).await);
+    assert!(!poignee(admin.clone(), c).await);
+    for c in [tls::client_admin(&machine, cle), tls::client(&machine, cle)] {
+        assert!(!poignee(admin.clone(), c.unwrap()).await);
+    }
+    // Un intermédiaire n'a pas la clé de la machine attendue.
+    let faux = tls::serveur_admin(&machine, cles.clone()).unwrap();
+    assert!(!poignee(faux, ok.clone()).await);
+    // Retirée : refusée dès la connexion suivante.
+    cles.0.lock().unwrap().clear();
+    assert!(!poignee(admin, ok).await);
+}

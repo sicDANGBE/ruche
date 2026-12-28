@@ -1,0 +1,528 @@
+//! Port d'administration à distance : n'existe que sur les adresses privées
+//! de la machine, et seulement si une personne a déclaré une clé.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use ruche_api::{ApiContext, serve_remote};
+use ruche_cli::{EcouteAdmin, privee};
+use ruche_config::{Kind, Object};
+use ruche_core::CleAdmin;
+use ruche_lien::{Identite, tls};
+use ruche_proxy::accueil::{Attentes, Place, accepter};
+use ruche_state::{Event, NamespaceFilter, StateNode, Store};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::server::Acceptor;
+
+/// Relecture des adresses de la machine.
+const RELECTURE: Duration = Duration::from_secs(10);
+/// Temps laissé à la poignée de main.
+const POIGNEE: Duration = Duration::from_secs(10);
+/// Une annonce TLS tient dans un seul enregistrement, ou presque.
+const ANNONCE_MAX: usize = 32 * 1024;
+/// Connexions ouvertes en même temps, au plus, par clé et en tout.
+const PAR_CLE: usize = 32;
+const EN_TOUT: usize = 128;
+/// Au plus un avertissement de refus par minute.
+const RAPPEL: Duration = Duration::from_secs(60);
+/// Envoyé dès que la clé est acceptée : sans lui, le poste ne distinguerait
+/// pas un refus d'une panne.
+const BIENVENUE: &[u8] = b"\n";
+
+fn verrou<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn cles(store: &Store) -> HashSet<CleAdmin> {
+    let personnes = store.list(Kind::Personne, None).into_iter();
+    personnes
+        .filter_map(|v| match &v.value {
+            Object::Personne(p) => Some(p.cles.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Clés déclarées, relues dans l'état à chaque connexion.
+struct Declarees(Arc<StateNode>);
+
+impl std::fmt::Debug for Declarees {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Declarees")
+    }
+}
+
+impl tls::Personnes for Declarees {
+    fn admise(&self, cle: &CleAdmin) -> bool {
+        cles(&self.0.read()).contains(cle)
+    }
+}
+
+/// Une carte réseau et ce qu'il faut en savoir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Carte {
+    ip: IpAddr,
+    masque: Option<IpAddr>,
+    conteneurs: bool,
+}
+
+/// Cartes de la machine ; `None` si le système ne les donne pas.
+fn cartes() -> Option<Vec<Carte>> {
+    let ip = |a: Option<nix::sys::socket::SockaddrStorage>| -> Option<IpAddr> {
+        let a = a?;
+        let v4 = a.as_sockaddr_in().map(|a| a.ip().into());
+        v4.or_else(|| a.as_sockaddr_in6().map(|a| a.ip().into()))
+    };
+    let toutes = nix::ifaddrs::getifaddrs().ok()?.filter_map(|i| {
+        Some(Carte {
+            ip: ip(i.address)?,
+            masque: ip(i.netmask),
+            conteneurs: crate::cluster::carte::pont(&i.interface_name),
+        })
+    });
+    Some(toutes.collect())
+}
+
+/// Adresses où écouter.
+fn adresses(cartes: &[Carte], port: u16) -> HashSet<SocketAddr> {
+    cartes
+        .iter()
+        .filter(|c| !c.conteneurs && privee(c.ip))
+        .map(|c| SocketAddr::new(c.ip, port))
+        .collect()
+}
+
+fn meme_reseau(ip: IpAddr, c: &Carte) -> bool {
+    match (ip, c.ip, c.masque) {
+        (IpAddr::V4(a), IpAddr::V4(b), Some(IpAddr::V4(m))) => {
+            u32::from(a) & u32::from(m) == u32::from(b) & u32::from(m)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b), Some(IpAddr::V6(m))) => {
+            u128::from(a) & u128::from(m) == u128::from(b) & u128::from(m)
+        }
+        _ => ip == c.ip,
+    }
+}
+
+/// Origine acceptée : privée, et qui n'est pas un conteneur. La boucle locale
+/// ne passe que si l'on écoute sur elle.
+fn admise(ip: IpAddr, ici: IpAddr, cartes: &[Carte]) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return ici.is_loopback();
+    }
+    privee(ip) && !cartes.iter().any(|c| c.conteneurs && meme_reseau(ip, c))
+}
+
+/// Connexions admises : de quoi les couper quand leur clé est retirée.
+#[derive(Default)]
+struct Ouvertes {
+    suivant: u64,
+    /// Double du descripteur : le fermer des deux côtés réveille tout ce qui
+    /// attend sur la connexion, session de débogage comprise.
+    toutes: HashMap<u64, (CleAdmin, std::net::TcpStream)>,
+}
+
+type Registre = Arc<Mutex<Ouvertes>>;
+
+/// Place d'une connexion admise, rendue quand elle se ferme.
+struct Siege(Registre, u64);
+
+impl Drop for Siege {
+    fn drop(&mut self) {
+        verrou(&self.0).toutes.remove(&self.1);
+    }
+}
+
+fn asseoir(r: &Registre, cle: CleAdmin, double: std::net::TcpStream) -> Option<Siege> {
+    let mut o = verrou(r);
+    let siennes = o.toutes.values().filter(|(c, _)| *c == cle).count();
+    if o.toutes.len() >= EN_TOUT || siennes >= PAR_CLE {
+        return None;
+    }
+    o.suivant += 1;
+    let n = o.suivant;
+    o.toutes.insert(n, (cle, double));
+    Some(Siege(r.clone(), n))
+}
+
+fn couper(r: &Registre, gardees: &HashSet<CleAdmin>) {
+    for (_, s) in verrou(r)
+        .toutes
+        .values()
+        .filter(|(c, _)| !gardees.contains(c))
+    {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Connexion dont le début a déjà été lu, et rejoué ensuite.
+struct Relue {
+    tcp: TcpStream,
+    debut: Vec<u8>,
+    lu: usize,
+}
+
+impl AsyncRead for Relue {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = &mut *self;
+        let reste = &me.debut[me.lu..];
+        if !reste.is_empty() {
+            let n = reste.len().min(buf.remaining());
+            buf.put_slice(&reste[..n]);
+            me.lu += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut me.tcp).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Relue {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.tcp).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
+/// Connexion chiffrée qui garde sa place jusqu'à sa fermeture, y compris
+/// quand elle devient une session de débogage.
+struct Assise<S> {
+    flux: S,
+    _siege: Siege,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Assise<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.flux).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Assise<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.flux).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.flux).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.flux).poll_shutdown(cx)
+    }
+}
+
+/// Lit l'annonce TLS ; `None` si ce n'est pas le protocole d'administration.
+/// Rien n'a encore été répondu.
+async fn trier(mut tcp: TcpStream) -> Option<Relue> {
+    let mut debut = Vec::with_capacity(2048);
+    let mut a = Acceptor::default();
+    loop {
+        let avant = debut.len();
+        if avant >= ANNONCE_MAX || tcp.read_buf(&mut debut).await.ok()? == 0 {
+            return None;
+        }
+        let mut neuf = &debut[avant..];
+        while !neuf.is_empty() {
+            a.read_tls(&mut neuf).ok()?;
+            match a.accept() {
+                Ok(Some(annonce)) => {
+                    let voulu = annonce
+                        .client_hello()
+                        .alpn()
+                        .is_some_and(|mut p| p.any(|p| p == tls::ALPN_ADMIN));
+                    return voulu.then_some(Relue { tcp, debut, lu: 0 });
+                }
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// Coupe une connexion dont le poste a disparu sans prévenir.
+fn garder_en_vie(tcp: &TcpStream) -> io::Result<()> {
+    use rustix::net::sockopt;
+    sockopt::set_socket_keepalive(tcp, true)?;
+    sockopt::set_tcp_keepidle(tcp, Duration::from_secs(60))?;
+    sockopt::set_tcp_keepintvl(tcp, Duration::from_secs(15))?;
+    sockopt::set_tcp_keepcnt(tcp, 4)?;
+    Ok(())
+}
+
+struct Port {
+    ctx: ApiContext,
+    tls: Arc<ServerConfig>,
+    attentes: Arc<Attentes>,
+    ouvertes: Registre,
+    cartes: Mutex<Vec<Carte>>,
+    dit: Mutex<Option<Instant>>,
+}
+
+impl Port {
+    fn refuser(&self, ip: IpAddr, pourquoi: &str) {
+        let mut dit = verrou(&self.dit);
+        if dit.is_none_or(|t| t.elapsed() >= RAPPEL) {
+            *dit = Some(Instant::now());
+            ruche_journal::warn!("administration à distance refusée à {ip} : {pourquoi}");
+        }
+    }
+
+    async fn recevoir(self: Arc<Self>, tcp: TcpStream, ip: IpAddr, place: Place) {
+        let debut = Instant::now() + POIGNEE;
+        let Ok(Some(tcp)) = tokio::time::timeout_at(debut, trier(tcp)).await else {
+            return;
+        };
+        let _ = garder_en_vie(&tcp.tcp);
+        let Ok(double) =
+            rustix::io::fcntl_dupfd_cloexec(&tcp.tcp, 0).map(std::net::TcpStream::from)
+        else {
+            return;
+        };
+        let poignee = TlsAcceptor::from(self.tls.clone()).accept(tcp);
+        let mut flux = match tokio::time::timeout_at(debut, poignee).await {
+            Ok(Ok(f)) => f,
+            Ok(Err(_)) => return self.refuser(ip, "clé inconnue, ou poignée de main ratée"),
+            Err(_) => return,
+        };
+        let Some(cle) = tls::cle_du_pair(flux.get_ref().1.peer_certificates()) else {
+            return;
+        };
+        let cle = CleAdmin::depuis(*cle.octets());
+        let Some(siege) = asseoir(&self.ouvertes, cle, double) else {
+            return self.refuser(ip, "trop de connexions ouvertes");
+        };
+        // Retirée entre la poignée de main et l'inscription ci-dessus.
+        if !cles(&self.ctx.state.read()).contains(&cle) {
+            return;
+        }
+        let accueil = async {
+            flux.write_all(BIENVENUE).await?;
+            flux.flush().await
+        };
+        if !matches!(tokio::time::timeout_at(debut, accueil).await, Ok(Ok(()))) {
+            return;
+        }
+        drop(place);
+        let state = self.ctx.state.clone();
+        let who = Arc::new(move || crate::people::remote_identity(&state.read(), &cle, ip));
+        let flux = Assise {
+            flux,
+            _siege: siege,
+        };
+        serve_remote(self.ctx.clone(), flux, who).await;
+    }
+
+    async fn accueillir(self: Arc<Self>, l: TcpListener, ici: IpAddr) {
+        loop {
+            let (tcp, de) = accepter(&l).await;
+            let ip = de.ip().to_canonical();
+            if !admise(ip, ici, &verrou(&self.cartes)) {
+                continue;
+            }
+            if let Some(place) = self.attentes.entrer(ip) {
+                tokio::spawn(self.clone().recevoir(tcp, ip, place));
+            }
+        }
+    }
+}
+
+/// Écoutes en cours ; elles s'arrêtent avec elle.
+#[derive(Default)]
+struct Ecoutes(HashMap<SocketAddr, JoinHandle<()>>);
+
+impl Drop for Ecoutes {
+    fn drop(&mut self) {
+        self.0.values().for_each(JoinHandle::abort);
+    }
+}
+
+fn preparer(data: &Path, ctx: &ApiContext) -> Result<Arc<Port>, String> {
+    let moi = Identite::ouvrir(data).map_err(|e| e.to_string())?;
+    let tls = tls::serveur_admin(&moi, Arc::new(Declarees(ctx.state.clone())))
+        .map_err(|e| e.to_string())?;
+    Ok(Arc::new(Port {
+        ctx: ctx.clone(),
+        tls,
+        attentes: Arc::default(),
+        ouvertes: Arc::default(),
+        cartes: Mutex::default(),
+        dit: Mutex::default(),
+    }))
+}
+
+/// Tient le port d'administration ouvert tant qu'une clé est déclarée.
+/// `ouvert` reçoit le port à laisser passer dans le pare-feu.
+pub async fn ecouter(
+    reglage: EcouteAdmin,
+    data: PathBuf,
+    ctx: ApiContext,
+    ouvert: watch::Sender<Option<u16>>,
+) {
+    if reglage == EcouteAdmin::Non {
+        return;
+    }
+    let mut sub = ctx.state.bus().subscribe(NamespaceFilter::All);
+    let mut port: Option<Arc<Port>> = None;
+    let mut ecoutes = Ecoutes::default();
+    let mut dits: HashSet<SocketAddr> = HashSet::new();
+    let mut connues: Vec<Carte> = vec![];
+    loop {
+        let declarees = cles(&ctx.state.read());
+        // Clé retirée, peut-être depuis une autre machine du cluster.
+        ctx.acces.garder(&declarees);
+        if let Some(p) = &port {
+            couper(&p.ouvertes, &declarees);
+        }
+        if !declarees.is_empty()
+            && let Some(c) = cartes()
+        {
+            connues = c;
+        }
+        let mut cartes = connues.clone();
+        // Choisir une adresse à la main, c'est se fier à son réseau.
+        if let EcouteAdmin::Fixe(a) = reglage {
+            for c in cartes.iter_mut().filter(|c| c.ip == a.ip()) {
+                c.conteneurs = false;
+            }
+        }
+        let voulues = match reglage {
+            _ if declarees.is_empty() => HashSet::new(),
+            // Sans la liste des cartes, impossible de reconnaître un conteneur.
+            _ if cartes.is_empty() => HashSet::new(),
+            EcouteAdmin::Fixe(a) => HashSet::from([a]),
+            EcouteAdmin::Privees(p) => adresses(&cartes, p),
+            EcouteAdmin::Non => return,
+        };
+        if port.is_none() && !voulues.is_empty() {
+            match preparer(&data, &ctx) {
+                Ok(p) => port = Some(p),
+                Err(e) => ruche_journal::error!("administration à distance impossible : {e}"),
+            }
+        }
+        ecoutes.0.retain(|a, t| {
+            let garde = voulues.contains(a);
+            if !garde {
+                t.abort();
+                ruche_journal::info!("administration à distance fermée sur {a}");
+            }
+            garde
+        });
+        if let Some(p) = &port {
+            *verrou(&p.cartes) = cartes;
+            for a in voulues {
+                if ecoutes.0.contains_key(&a) {
+                    continue;
+                }
+                match TcpListener::bind(a).await {
+                    Ok(l) => {
+                        dits.remove(&a);
+                        ruche_journal::info!("administration à distance ouverte sur {a}");
+                        let t = tokio::spawn(p.clone().accueillir(l, a.ip()));
+                        ecoutes.0.insert(a, t);
+                    }
+                    // Une adresse IPv6 neuve n'est pas utilisable tout de suite.
+                    Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {}
+                    Err(e) => {
+                        if dits.insert(a) {
+                            ruche_journal::error!(
+                                "administration à distance impossible sur {a} : {e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let n = ecoutes.0.keys().next().map(SocketAddr::port);
+        ouvert.send_if_modified(|p| std::mem::replace(p, n) != n);
+        // Une clé retirée coupe ses connexions tout de suite.
+        let suite = async {
+            loop {
+                match sub.recv().await {
+                    Event::Changed { key, .. } | Event::Deleted { key, .. }
+                        if key.kind != Kind::Personne => {}
+                    _ => return,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(RELECTURE, suite).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn carte(ip: &str, masque: &str, conteneurs: bool) -> Carte {
+        Carte {
+            ip: ip.parse().unwrap(),
+            masque: Some(masque.parse().unwrap()),
+            conteneurs,
+        }
+    }
+
+    #[test]
+    fn listens_on_private_addresses_and_refuses_other_origins() {
+        let c = [
+            carte("127.0.0.1", "255.0.0.0", false),
+            carte("192.168.1.4", "255.255.255.0", false),
+            carte("203.0.113.7", "255.255.255.0", false),
+            carte("fd00::4", "ffff:ffff:ffff:ffff::", false),
+            carte("2001:db8::4", "ffff:ffff:ffff:ffff::", false),
+            carte("fe80::4", "ffff:ffff:ffff:ffff::", false),
+            carte("10.88.3.1", "255.255.255.0", true),
+            carte("fd01::1", "ffff:ffff:ffff:ffff::", true),
+        ];
+        let voulues = ["192.168.1.4:30000", "[fd00::4]:30000"];
+        let voulues: HashSet<SocketAddr> = voulues.iter().map(|a| a.parse().unwrap()).collect();
+        assert_eq!(adresses(&c, 30000), voulues);
+        let ici = "192.168.1.4".parse().unwrap();
+        for (ip, ok) in [
+            ("192.168.1.9", true),
+            ("10.0.0.3", true),
+            ("::ffff:192.168.1.9", true),
+            ("fd00::9", true),
+            ("8.8.8.8", false),
+            ("::ffff:8.8.8.8", false),
+            ("2001:db8::9", false),
+            ("10.88.3.200", false),
+            ("::ffff:10.88.3.200", false),
+            ("fd01::9", false),
+            ("127.0.0.1", false),
+        ] {
+            assert_eq!(admise(ip.parse().unwrap(), ici, &c), ok, "{ip}");
+        }
+        assert!(admise(c[0].ip, c[0].ip, &c));
+    }
+}
