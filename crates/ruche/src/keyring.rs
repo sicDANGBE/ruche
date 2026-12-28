@@ -521,6 +521,18 @@ impl ruche_reconcile::Secrets for SecretReader {
             .map_err(|_| SecretError::Missing)?;
         String::from_utf8(plain.to_vec()).map_err(|_| SecretError::Missing)
     }
+
+    fn config(&self, ns: &NamespacePath, name: &Name) -> Option<ruche_config::ConfigSpec> {
+        let key = ObjectKey {
+            kind: Kind::Config,
+            namespace: ns.clone(),
+            name: name.clone(),
+        };
+        match self.0.state.read().get(&key).map(|v| &v.value) {
+            Some(Object::Config(c)) => Some(c.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// Coffre des certificats (clé du namespace plateforme).

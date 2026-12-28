@@ -948,8 +948,9 @@ impl RuntimeDriver {
                 .collect::<Vec<_>>(),
         );
         let d2 = dir.to_path_buf();
+        let configs = spec.config_files.clone();
         let rootfs = tokio::task::spawn_blocking(move || {
-            rootfs::mount_rootfs(&helper, &d2, &lowers, range, &mountpoints)
+            rootfs::mount_rootfs(&helper, &d2, &lowers, range, &mountpoints, &configs)
         })
         .await
         .map_err(|e| err("R0901", e))?
@@ -1086,6 +1087,11 @@ impl Driver for RuntimeDriver {
                     .unwrap_or_else(|e| e.into_inner())
                     .contains(id) =>
             {
+                RuntimeState::Exited
+            }
+            // Le réconciliateur ne demande jamais l'état pendant une création.
+            InstanceStatus::Unknown if self.0.rt.never_launched(id) => {
+                ruche_journal::warn!("{id} : création interrompue, l'instance sera refaite");
                 RuntimeState::Exited
             }
             InstanceStatus::Unknown => RuntimeState::Unknown,

@@ -242,6 +242,7 @@ mod tests {
     fn both_units_name_the_same_socket() {
         let conf = format!("{UNITS}/{SETTINGS}");
         assert!(ENTREE.contains(&format!("{BIN} __entree {SOCKET} {conf}\n")));
+        assert!(ENTREE.contains(&format!("grep -q ^Environment={VARIABLE}= {conf}\n")));
         assert!(ENTREE.contains(&format!("User={}\n", crate::entree::COMPTE)));
         let r = Settings::default().render();
         assert!(r.contains(&format!("\nEnvironment={VARIABLE}={SOCKET}\n")));

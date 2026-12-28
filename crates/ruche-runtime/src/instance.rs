@@ -71,16 +71,24 @@ impl Runtime {
 
     /// Crée le cgroup parent et y délègue cpu, memory et pids.
     pub fn prepare_cgroups(&self) -> Result<(), RuntimeError> {
-        let cg = Cgroup::new(self.cgroup_root.clone());
-        cg.create()?;
-        fs::write(
-            self.cgroup_root.join("cgroup.subtree_control"),
-            "+cpu +memory +pids",
-        )
-        .map_err(|e| RuntimeError::Cgroup {
-            path: self.cgroup_root.clone(),
-            message: format!("délégation des contrôleurs : {e}"),
-        })
+        let root = &self.cgroup_root;
+        Cgroup::new(root.clone()).create()?;
+        let deleguer = |dir: &Path| {
+            let file = dir.join("cgroup.subtree_control");
+            fs::write(file, "+cpu +memory +pids").map_err(|e| RuntimeError::Cgroup {
+                path: dir.to_owned(),
+                message: format!("délégation des contrôleurs : {e}"),
+            })
+        };
+        // Sur Debian 13, systemd n'active `cpu` qu'à la première session ouverte.
+        let actifs = fs::read_to_string(root.join("cgroup.controllers")).unwrap_or_default();
+        let manque = ["cpu", "memory", "pids"]
+            .iter()
+            .any(|c| !actifs.split_whitespace().any(|a| a == *c));
+        if let (true, Some(parent)) = (manque, root.parent()) {
+            deleguer(parent)?;
+        }
+        deleguer(root)
     }
 
     pub(crate) fn instance_dir(&self, id: &str) -> PathBuf {
@@ -243,6 +251,20 @@ impl Runtime {
             }
             Err(_) => InstanceStatus::Unknown,
         }
+    }
+
+    /// Vrai si Ruche a été coupé pendant qu'il créait l'instance : son dossier
+    /// existe, mais rien n'y a démarré et plus aucun assistant ne s'en charge.
+    /// À ne pas demander pendant une création en cours, qui y ressemble.
+    pub fn never_launched(&self, id: &str) -> bool {
+        let dir = self.instance_dir(id);
+        let ne = |p: PathBuf| matches!(p.try_exists(), Ok(false));
+        of_this_boot(&dir)
+            && read_pid(&dir).is_none()
+            && !helper_alive(&dir)
+            // Après l'assistant : il a pu créer le cgroup juste avant de finir.
+            && ne(self.cgroup(id).dir().to_path_buf())
+            && ne(dir.join(PID_FILE))
     }
 
     /// Arrêt propre : SIGTERM à l'init (relayé à la charge), puis
@@ -495,6 +517,26 @@ fn of_earlier_boot(dir: &Path) -> bool {
     !created.is_empty() && boot_id().is_ok_and(|now| now != created)
 }
 
+/// Vrai si le dossier a été préparé depuis le démarrage de la machine.
+fn of_this_boot(dir: &Path) -> bool {
+    fs::read_to_string(dir.join(BOOT_FILE))
+        .is_ok_and(|created| boot_id().is_ok_and(|now| now == created.trim()))
+}
+
+/// Vrai si un assistant (`ruche __run <dossier>`) prépare encore cette
+/// instance, ou si l'on ne peut pas le savoir.
+fn helper_alive(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(procs) = fs::read_dir("/proc") else {
+        return true;
+    };
+    procs.flatten().any(|p| {
+        let line = fs::read(p.path().join("cmdline")).unwrap_or_default();
+        let mut args = line.split(|b| *b == 0).skip(1);
+        args.next() == Some(b"__run") && args.next() == Some(dir.as_os_str().as_bytes())
+    })
+}
+
 /// Vrai si l'init de l'instance n'existe plus : le noyau tue alors tout ce qui
 /// restait dans son espace de pid. Sans pid noté, on ne sait pas.
 fn init_gone(dir: &Path, id: &str) -> bool {
@@ -522,4 +564,31 @@ fn read_exit(dir: &Path) -> Option<i32> {
         .trim()
         .parse()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Debian 13 au démarrage : `cpu` n'est pas encore actif à la racine.
+    #[test]
+    fn a_missing_controller_is_enabled_in_the_parent_first() {
+        let d = tempfile::tempdir().unwrap();
+        let racine = d.path().join("cgroup");
+        let ruche = racine.join("ruche");
+        fs::create_dir_all(&ruche).unwrap();
+        let rt = Runtime::new(d.path().join("etat"), &ruche, "/bin/true").unwrap();
+        let parent = racine.join("cgroup.subtree_control");
+
+        fs::write(ruche.join("cgroup.controllers"), "cpu memory pids").unwrap();
+        rt.prepare_cgroups().unwrap();
+        assert!(
+            !parent.exists(),
+            "rien à activer : le parent reste tel quel"
+        );
+
+        fs::write(ruche.join("cgroup.controllers"), "memory pids").unwrap();
+        rt.prepare_cgroups().unwrap();
+        assert_eq!(fs::read_to_string(parent).unwrap(), "+cpu +memory +pids");
+    }
 }

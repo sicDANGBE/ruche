@@ -14,6 +14,8 @@ User=ruche-entree
 # certificats, en mémoire seulement. `systemctl stop ruche-entree` la vide.
 NotifyAccess=main
 FileDescriptorStoreMax=512
+# Une version plus ancienne de Ruche sert elle-même les visiteurs, et efface cette ligne.
+ExecCondition=/usr/bin/grep -q ^Environment=RUCHE_ENTREE= /etc/systemd/system/ruche.service.d/reglages.conf
 # Le second chemin dit si l'installation veut toujours d'une entrée à part. Sinon elle
 # s'arrête, et `ruche` reprend le 443.
 ExecStart=/usr/local/bin/ruche __entree /run/ruche/entree.sock /etc/systemd/system/ruche.service.d/reglages.conf

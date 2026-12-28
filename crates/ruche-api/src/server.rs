@@ -15,7 +15,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{
-    Kind, NamespaceSpec, Object, ObjectKey, SecretSource, Severity, SourceMap, load,
+    ConfigSpec, Kind, NamespaceSpec, Object, ObjectKey, SecretSource, Severity, SourceMap, load,
 };
 use ruche_core::{Name, NamespacePath};
 use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode};
@@ -1048,6 +1048,31 @@ fn list(ctx: &ApiContext, id: &Identity, kind: &str, query: &str) -> Response<Bo
     json_body(StatusCode::OK, Value::Array(items))
 }
 
+/// Refus de supprimer une `config` dont un service se sert : il ne pourrait
+/// plus redémarrer.
+fn config_users(ctx: &ApiContext, c: &ConfigSpec) -> Option<Response<Body>> {
+    let state = ctx.state.read();
+    let users: Vec<String> = state
+        .list(Kind::Service, Some(&c.namespace))
+        .into_iter()
+        .filter_map(|v| match &v.value {
+            Object::Service(s) if s.config_names().any(|n| *n == c.name) => {
+                Some(s.name.to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    if users.is_empty() {
+        return None;
+    }
+    Some(coded(
+        StatusCode::CONFLICT,
+        "R0825",
+        format!("`{}` sert à : {}", c.name, users.join(", ")),
+        Some("retirez-la d'abord de `[configs]` et de `env_de` dans ces services"),
+    ))
+}
+
 async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Body> {
     let target = key.to_string();
     let _guard = match key.kind {
@@ -1070,6 +1095,12 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
     };
     if let Object::Namespace(n) = &object
         && let Some(refused) = content(ctx, id, n)
+    {
+        note(ctx, id, "delete", &target, Outcome::Refus).await;
+        return refused;
+    }
+    if let Object::Config(c) = &object
+        && let Some(refused) = config_users(ctx, c)
     {
         note(ctx, id, "delete", &target, Outcome::Refus).await;
         return refused;
