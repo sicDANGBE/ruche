@@ -88,7 +88,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
   arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
   [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
-- `ruche doctor` signale une entrée arrêtée (`R1614`).
+- `ruche doctor` signale une entrée arrêtée (`R1615`), et `ruche status` montre les deux services.
+- Si une instance d'un service ne répond pas, la visite va aussitôt à la suivante du même service.
+- **Une mise à jour ne coupe plus les longs téléchargements** si `ruche-entree` n'a pas changé d'une
+  version à l'autre : il n'est alors pas relancé. Cela vaut à partir de la mise à jour suivante.
 - **Chaque service sur la machine de votre choix** : `node = "ionos"` dans sa déclaration. Sans
   volume, il change de machine sans coupure ; avec un volume, Ruche refuse plutôt que de le séparer
   de ses données. [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
@@ -124,6 +127,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-sante.md#essayer-le-réseau).
 - Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
   5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
+- **Envoyer tout un dossier d'un coup, ou rien** : `ruche apply -f maison --ensemble maison`.
+  Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
+  `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est
+  plus dans le dossier, sans toucher aux données. Un objet n'a qu'un ensemble : le changer
+  d'ailleurs est refusé, sauf avec `--prendre`.
+  [Guide](docs/guide-demarrage.md#envoyer-tout-un-dossier).
 
 ### Changé
 
@@ -150,10 +159,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
-  déclaration, le premier `disque`, ou le premier service avec `[sauvegarde]`, `type` ou `ephemere`,
-  l'état ne se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**,
-  même après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`)
-  tant qu'une machine n'est pas en 0.5.0.
+  déclaration, le premier `disque`, le premier service avec `[sauvegarde]`, `type` ou `ephemere`, ou
+  le premier `--ensemble`, l'état ne se relit plus avec une version plus ancienne : **revenir à la
+  0.4.0 devient impossible**, même après les avoir retirés. Dans un cluster, Ruche les refuse
+  (`R1523`) tant qu'une machine n'est pas en 0.5.0.
 
 ### Limites
 

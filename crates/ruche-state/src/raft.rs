@@ -35,6 +35,9 @@ impl fmt::Display for Command {
             Command::AuditHead { seq, .. } => write!(f, "audit-head {seq}"),
             Command::PutBlob { key, .. } => write!(f, "blob {key}"),
             Command::PutBlobs(all) => write!(f, "blobs {}", all.len()),
+            Command::Lot {
+                objets, retires, ..
+            } => write!(f, "lot +{} -{}", objets.len(), retires.len()),
             Command::Controle { numero } => write!(f, "controle {numero}"),
             Command::Signee { par, suite, .. } => write!(f, "ordre {suite} de {par}"),
         }

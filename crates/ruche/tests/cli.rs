@@ -945,3 +945,71 @@ fn stop_then_start_a_service() {
     assert!(api(&["start"]).contains("service/a/x/api relancé"));
     assert!(api(&["start"]).contains("n'était pas arrêté"));
 }
+
+/// Un dossier passe en entier ou pas du tout, et `--dry-run` dit ce qui
+/// changerait.
+#[test]
+fn a_set_is_shown_then_sent_whole() {
+    let s = server();
+    let objs = s.dir.path().join("objets");
+    std::fs::create_dir(&objs).unwrap();
+    let poser = |f: &str, t: String| std::fs::write(objs.join(f), t).unwrap();
+    let config = "api = \"ruche/v1\"\nkind = \"config\"\nname = \"reglages\"\nnamespace = \"a/x\"\n[fichiers]\n\"app.toml\" = { depuis = \"app.toml\" }\n";
+    poser("a.toml", config.into());
+    poser("app.toml", "port = 1\n".into());
+    poser("b.toml", service("a/x", "web"));
+    poser("c.toml", service("a/x", "api").replace("memory", "memroy"));
+    let envoyer = |options: &[&str]| {
+        let mut c = ruche(&s.socket);
+        c.args(["apply", "--ensemble", "maison", "-f"]).arg(&objs);
+        let o = c.args(options).output().unwrap();
+        let texte = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (o.status.success(), texte(&o.stdout), texte(&o.stderr))
+    };
+    let (ok, dit, erreur) = envoyer(&[]);
+    assert!(!ok && dit.is_empty(), "{dit}");
+    assert!(
+        erreur.contains("error[R0104]")
+            && erreur.contains("c.toml:9:1")
+            && erreur.ends_with("Rien n'a été changé.\n"),
+        "{erreur}"
+    );
+
+    poser("c.toml", service("a/x", "api"));
+    let (ok, dit, erreur) = envoyer(&["--dry-run"]);
+    assert!(ok, "{erreur}");
+    let attendu = "+ config/a/x/reglages\n+ service/a/x/web\n+ service/a/x/api\n";
+    assert_eq!(
+        dit,
+        format!("{attendu}maison : 3 créés. Rien n'a été changé (`--dry-run`).\n")
+    );
+    let (_, dit, _) = envoyer(&[]);
+    assert_eq!(dit, format!("{attendu}✓ maison : 3 créés (révision 1)\n"));
+
+    poser("app.toml", "port = 2\n".into());
+    std::fs::remove_file(objs.join("c.toml")).unwrap();
+    let (_, dit, erreur) = envoyer(&[]);
+    assert_eq!(
+        dit,
+        "~ config/a/x/reglages\n! service/a/x/api\n✓ maison : 1 changé, 1 inchangé (révision 2)\n"
+    );
+    assert!(erreur.contains("--retirer"), "{erreur}");
+    let (_, dit, _) = envoyer(&["--retirer"]);
+    assert_eq!(
+        dit,
+        "- service/a/x/api\n✓ maison : 1 retiré, 2 inchangés (révision 3)\n"
+    );
+
+    let seul = |options: &[&str]| {
+        let mut c = ruche(&s.socket);
+        c.args(["apply", "-f"]).arg(objs.join("b.toml"));
+        c.args(options).output().unwrap()
+    };
+    let o = seul(&[]);
+    let erreur = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        erreur.contains("error[R0826]") && erreur.contains("« maison »"),
+        "{erreur}"
+    );
+    assert!(seul(&["--prendre"]).status.success());
+}

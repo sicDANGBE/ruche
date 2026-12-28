@@ -9,6 +9,7 @@ mod audit;
 mod client;
 mod debug;
 mod disque;
+mod ensemble;
 mod images;
 mod inspect;
 mod journal;

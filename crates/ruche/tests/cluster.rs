@@ -5,6 +5,7 @@ mod noeuds;
 #[path = "restaurer_cluster/mod.rs"]
 mod restaurer;
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -1340,7 +1341,8 @@ fn a_witness_gets_its_secrets_without_shares() {
     let d = tempfile::tempdir().unwrap();
     let (a, b, c, parts) = avec_secrets(d.path());
     jusqua("copie", || est_sur(&c, "api", "c"));
-    jusqua("remise", || attend(&c) == 0);
+    // Juste après la copie, c n'a pas encore compté ce qui lui manque.
+    jusqua("remise", || !remises(&a).is_empty() && attend(&c) == 0);
     let vues = remises(&a);
     assert_eq!(vues.len(), 1, "{vues:?}");
     let dit = vues[0].to_string();
@@ -1467,4 +1469,72 @@ async fn a_stolen_witness_gets_nothing_more() {
         "{refus} refus, {neuves} lignes"
     );
     drop(b);
+}
+
+/// Envoie tout un dossier. Une écriture sans réponse se renvoie : le même
+/// dossier ne change rien de plus.
+fn envoyer_ensemble(m: &Machine, dossier: &Path) -> String {
+    let debut = Instant::now();
+    loop {
+        let mut c = m.commande();
+        c.args(["apply", "--ensemble", "maison", "-f"]).arg(dossier);
+        let o = c.output().unwrap();
+        if o.status.success() {
+            return String::from_utf8(o.stdout).unwrap();
+        }
+        let encore = err(&o).contains("R1521") && debut.elapsed() < Duration::from_secs(15);
+        assert!(encore, "{}", err(&o));
+    }
+}
+
+/// Deux machines envoient chacune leur version du même dossier, en même temps :
+/// l'une passe après l'autre, entière.
+#[test]
+fn folders_sent_from_two_machines_do_not_mix() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, _b, c) = trio_votant(d.path());
+    // L'ordre des fichiers ne compte pas : l'entrée avant le service, et le
+    // service avant son namespace.
+    let dossier = |version: &str, memoire: &str| {
+        let f = d.path().join(version);
+        std::fs::create_dir(&f).unwrap();
+        for nom in ["web", "api", "neuf"] {
+            let s = service(nom, Some("b"), "[env]\n")
+                .replace("64Mi", memoire)
+                .replace("[image]", "ports = [80]\n[image]")
+                + &format!("VERSION = \"{version}\"\n");
+            std::fs::write(f.join(format!("2-{nom}.toml")), s).unwrap();
+        }
+        std::fs::write(f.join("1-porte.toml"), porte("web")).unwrap();
+        std::fs::write(f.join("3-maison.toml"), domaine()).unwrap();
+        f
+    };
+    let (un, deux) = (dossier("un", "64Mi"), dossier("deux", "96Mi"));
+    let versions = |m: &Machine| -> BTreeSet<(String, String)> {
+        let v: Value = serde_json::from_str(&m.ok(&["get", "service", "--json"])).unwrap();
+        let v = v.as_array().unwrap().iter();
+        let v = v.map(|s| &s["objet"]["Service"]);
+        v.map(|s| (s["env"].to_string(), s["resources"].to_string()))
+            .collect()
+    };
+    for _ in 0..5 {
+        std::thread::scope(|s| {
+            s.spawn(|| envoyer_ensemble(&a, &un));
+            s.spawn(|| envoyer_ensemble(&c, &deux));
+        });
+        let fin = a.ok(&["get", "service", "--json"]);
+        jusqua("même état partout", || {
+            c.ok(&["get", "service", "--json"]) == fin
+        });
+        assert_eq!(versions(&a).len(), 1, "mélangés : {:?}", versions(&a));
+    }
+    jusqua("placés", || {
+        est_sur(&a, "web", "b") && est_sur(&a, "neuf", "b")
+    });
+    let o = c.ruche(&["delete", "service", "neuf", "-n", "maison"]);
+    assert!(o.status.success(), "{}", err(&o));
+    jusqua("supprimé partout", || {
+        a.ok(&["get", "service"]).lines().count() == 3
+    });
+    assert!(envoyer_ensemble(&a, &un).contains("+ service/maison/neuf"));
 }

@@ -115,6 +115,50 @@ async fn changing_remotely_needs_a_phone_code_reading_does_not() {
     assert_eq!(donner(&local, "123456").await.0, 400);
 }
 
+/// Un dossier entier ne contourne pas ce que `apply` et `delete` demandent.
+#[tokio::test]
+async fn a_whole_folder_needs_the_same_fresh_code() {
+    let env = start(admin(), false).await;
+    let local = ApiClient::new(&env.socket);
+    assert_eq!(apply(&local, "a", ALICE).await.0, 200);
+    let c = env.listen_remote("k1", chef(), false);
+    let envoyer = async |textes: &[&str], option: &str| {
+        let fichiers = textes.iter().enumerate();
+        let fichiers = fichiers.map(|(i, t)| json!({ "nom": format!("{i}.toml"), "texte": t }));
+        let mut v = json!({ "nom": "essai", "fichiers": fichiers.collect::<Vec<_>>() });
+        v[option] = json!(true);
+        call(&c, "POST", "/v1/ensemble", v).await
+    };
+    let (svc, dr) = (service_toml("a/x", "web"), droit("a/x", "\"debug\""));
+    assert_eq!(envoyer(&[&svc], "essai").await.0, 401);
+    let secret = enrol(&local, &c).await;
+    let t = NOW + 30;
+    env.clock.store(t, SeqCst);
+    assert_eq!(donner(&c, &code_of(&secret, t)).await.0, 200);
+    assert_eq!(envoyer(&[&svc, &dr], "retirer").await.0, 200);
+
+    env.clock.store(t + 300, SeqCst);
+    let refuse = |r: (u16, Value)| assert_eq!((r.0, &r.1["code"]), (401, &json!("R1800")));
+    let autre = droit("a/x", "\"membre\"");
+    refuse(envoyer(&[&svc, &autre], "retirer").await);
+    refuse(envoyer(&[&svc], "retirer").await);
+    let (s, v) = envoyer(&[&svc, &dr], "retirer").await;
+    assert_eq!(s, 200, "rien de grave ne change : {v}");
+    let plus = service_toml("a/x", "api");
+    let (s, v) = envoyer(&[&svc, &dr, &plus], "retirer").await;
+    assert_eq!(s, 200, "{v}");
+    let journal = std::fs::read_to_string(&env.audit).unwrap();
+    assert!(journal.contains("ensemble droit"), "{journal}");
+
+    // Clé retirée de la personne : le code donné avec elle ne vaut plus rien.
+    env.clock.store(t + 200, SeqCst);
+    let corps = json!({ "nom": "gens", "prendre": true,
+        "fichiers": [{ "nom": "a.toml", "texte": ALICE.replace("1001", "1002") }] });
+    let (s, v) = call(&local, "POST", "/v1/ensemble", corps).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(apply(&c, "s", &svc).await.0, 401);
+}
+
 #[tokio::test]
 async fn locked_node_answers_only_status_and_unlock_remotely() {
     let env = start(admin(), true).await;

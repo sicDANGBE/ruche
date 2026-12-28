@@ -181,10 +181,11 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             let grave = Kind::parse(kind).is_some_and(grave);
             Exige::Code(if grave { GRAVE } else { SESSION })
         }
-        // Modifier. `apply` d'une personne ou d'un droit : voir `garde_objet`.
+        // Modifier. `apply` ou ensemble avec une personne ou un droit : voir
+        // `garde_objet`.
         (
             "POST",
-            ["apply"]
+            ["apply" | "ensemble"]
             | ["restart" | "stop" | "start" | "load" | "secrets" | "restaurer", ..]
             | ["images", "harden"]
             | ["debug", .., "signal" | "session" | "capture" | "revocation"]
@@ -270,12 +271,13 @@ fn controle(
 pub(crate) async fn garde_objet(
     ctx: &ApiContext,
     id: &Identity,
+    action: &str,
     kind: Kind,
 ) -> Result<(), Response<Body>> {
     if !grave(kind) {
         return Ok(());
     }
-    garde_grave(ctx, id, &format!("apply {}", kind.as_str())).await
+    garde_grave(ctx, id, &format!("{action} {}", kind.as_str())).await
 }
 
 /// Exige un code tout récent, quand seule la demande lue dit qu'il en faut un.

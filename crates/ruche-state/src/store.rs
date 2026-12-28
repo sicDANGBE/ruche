@@ -5,6 +5,7 @@ use ruche_core::{Name, NamespacePath};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::{Bus, Event};
+use crate::ensemble;
 use crate::niveau;
 use crate::noeud;
 use crate::signe::{self, Controle, Refus};
@@ -69,6 +70,19 @@ pub enum Command {
         /// Propre à ce contrôle.
         numero: u64,
     },
+    /// Écrit et supprime plusieurs objets d'un coup, ou ne fait rien si l'état
+    /// a changé depuis qu'ils ont été contrôlés.
+    Lot {
+        /// Révision sur laquelle ils ont été contrôlés.
+        attendu: u64,
+        /// Objets créés ou remplacés.
+        #[serde(with = "json")]
+        objets: Vec<Object>,
+        /// Objets supprimés.
+        retires: Vec<ObjectKey>,
+        /// Données opaques, écrites après eux.
+        blobs: Vec<(String, Vec<u8>)>,
+    },
 }
 
 /// Données que le cluster écrit de lui-même : têtes d'audit, attentes, derniers
@@ -131,6 +145,16 @@ pub enum Applied {
     Blob,
     /// Ordre ignoré par toutes les machines du cluster.
     Refusee(Refus),
+    /// Lot écrit ; tous ses objets ont cette révision.
+    Lot {
+        /// Révision.
+        revision: u64,
+    },
+    /// Lot sans effet : l'état n'est plus celui attendu.
+    Perime {
+        /// Révision actuelle.
+        revision: u64,
+    },
 }
 
 /// Valeur accompagnée de la révision qui l'a écrite.
@@ -307,28 +331,38 @@ impl Store {
         match cmd {
             Command::Signee { .. } => Applied::Refusee(Refus::Signature),
             Command::Put(o) => {
-                let o = *o;
                 let revision = self.bump();
-                let key = o.key();
-                let old = self
-                    .data
-                    .objects
-                    .insert(key.clone(), Versioned { revision, value: o });
-                // Un service recréé démarre, même si l'ancien était arrêté.
-                if old.is_none() && key.kind == Kind::Service {
-                    let blob = stopped_blob(&key.namespace, &key.name);
-                    self.data.blobs.remove(&blob);
-                }
-                self.bus.publish(Event::Changed { key, revision });
+                self.poser(*o, revision);
                 Applied::Put { revision }
             }
             Command::Delete(key) => {
-                if self.data.objects.remove(&key).is_none() {
+                if !self.data.objects.contains_key(&key) {
                     return Applied::NotFound;
                 }
                 let revision = self.bump();
-                self.bus.publish(Event::Deleted { key, revision });
+                self.retirer(key, revision);
                 Applied::Deleted { revision }
+            }
+            Command::Lot {
+                attendu,
+                objets,
+                retires,
+                blobs,
+            } => {
+                if attendu != self.data.revision {
+                    return Applied::Perime {
+                        revision: self.data.revision,
+                    };
+                }
+                let revision = self.bump();
+                for k in retires {
+                    self.retirer(k, revision);
+                }
+                for o in objets {
+                    self.poser(o, revision);
+                }
+                self.data.blobs.extend(blobs);
+                Applied::Lot { revision }
             }
             Command::BumpFence { volume } => {
                 let e = self.data.fences.entry(volume).or_insert(0);
@@ -360,6 +394,40 @@ impl Store {
                 Applied::Blob
             }
         }
+    }
+
+    fn poser(&mut self, value: Object, revision: u64) {
+        let key = value.key();
+        let v = Versioned { revision, value };
+        let old = self.data.objects.insert(key.clone(), v);
+        // Un service recréé démarre, même si l'ancien était arrêté.
+        if old.is_none() && key.kind == Kind::Service {
+            let blob = stopped_blob(&key.namespace, &key.name);
+            self.data.blobs.remove(&blob);
+        }
+        self.bus.publish(Event::Changed { key, revision });
+    }
+
+    fn retirer(&mut self, key: ObjectKey, revision: u64) {
+        if self.data.objects.remove(&key).is_some() {
+            self.data.blobs.remove(&ensemble::blob(&key));
+            self.bus.publish(Event::Deleted { key, revision });
+        }
+    }
+
+    /// Copie sans abonnés, pour voir ce que donnerait une écriture.
+    pub fn copie(&self) -> Store {
+        Store {
+            data: self.data.clone(),
+            empreintes: VecDeque::new(),
+            ici: self.ici.clone(),
+            bus: Bus::new(1),
+        }
+    }
+
+    /// Applique sur une [copie](Store::copie) une commande qui ne sera pas signée.
+    pub fn essayer(&mut self, cmd: Command) -> Applied {
+        self.appliquer(cmd)
     }
 
     /// Empreinte du contenu actuel.

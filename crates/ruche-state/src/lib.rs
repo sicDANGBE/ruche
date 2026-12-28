@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod bus;
+pub mod ensemble;
 mod export;
 mod local;
 mod niveau;

@@ -133,7 +133,11 @@ impl Images for FakeImages {
         Box::pin(async { Err(Box::new(Diagnostic::error("R0304", "non simulé"))) })
     }
 
-    fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
+    fn admit<'a>(
+        &'a self,
+        s: &'a ServiceSpec,
+        _: &'a [NamespaceSpec],
+    ) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
         Box::pin(async move {
             self.submitted.lock().unwrap().push(s.name.to_string());
             drop(self.gate.lock().await);
