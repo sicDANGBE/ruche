@@ -205,6 +205,13 @@ mod tests {
             objet(envol),
             objet("kind = \"personne\"\nnamespace = \"plateforme\"\nnode = \"b\"\nuid = 1001\n"),
             r.fondation(),
+            objet(
+                "kind = \"config\"\nnamespace = \"a/x\"\n[fichiers]\n\"a.conf\" = \"x\"\n[valeurs]\nA = \"1\"\n",
+            ),
+            objet(&format!(
+                "kind = \"service\"\nnamespace = \"a/x\"\nports = [80]\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\nimage = {{ ref = \"r.test/a@sha256:{}\" }}\nresources = {{ cpu = \"1\", memory = \"64Mi\" }}\nprobe = {{ tcp = true, port = 80 }}\n",
+                "0".repeat(64)
+            )),
         ];
         let porte = ruche_config::ObjectKey {
             kind: ruche_config::Kind::Porte,

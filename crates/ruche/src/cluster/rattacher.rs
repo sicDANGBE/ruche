@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use ruche_api::{Conflit, Rattachee, Sealer};
 use ruche_audit::{AuditEntry, Outcome};
-use ruche_config::{Kind, NamespaceSpec, Object, ObjectKey, PorteSpec};
+use ruche_config::{Kind, NamespaceSpec, Object, ObjectKey, PorteSpec, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_lien::{LienError, Machine};
 use ruche_net::PortRange;
@@ -141,9 +141,10 @@ fn conflit(quoi: String, remede: impl Into<String>) -> Conflit {
 
 /// Types d'objets qui suivent une machine. Les autres (personnes, droits,
 /// socle) sont ceux du cluster.
-const REPRIS: [Kind; 5] = [
+const REPRIS: [Kind; 6] = [
     Kind::Namespace,
     Kind::Secret,
+    Kind::Config,
     Kind::Service,
     Kind::Envol,
     Kind::Porte,
@@ -259,14 +260,15 @@ fn conflits(etat: &Store, de: &Machine, inv: &Inventaire, connus: &PortRange) ->
             continue;
         }
         if let Object::Service(s) = o {
-            let absent = |n: &&Name| {
-                let c = cle_secret(&s.namespace, n);
-                !apportes.contains_key(&c) && etat.get(&c).is_some()
-            };
-            if let Some(n) = s.secrets().find(absent) {
+            let absent = |c: &ObjectKey| !apportes.contains_key(c) && etat.get(c).is_some();
+            if let Some(c) = lus(s).into_iter().find(absent) {
                 out.push(conflit(
-                    format!("le service {quoi} se sert du secret `{n}`, qui est celui du cluster"),
-                    "déclarez ce secret ici sous un autre nom, ou retirez-le du service",
+                    format!(
+                        "le service {quoi} se sert d'un objet du cluster : {} `{}`",
+                        article(c.kind),
+                        c.name
+                    ),
+                    "déclarez cet objet ici sous un autre nom, ou retirez-le du service",
                 ));
             }
             // Oubliée après son service : elle enverrait ses visiteurs, et la
@@ -284,19 +286,20 @@ fn conflits(etat: &Store, de: &Machine, inv: &Inventaire, connus: &PortRange) ->
                 ));
             }
         }
-        if cle.kind == Kind::Secret {
+        if matches!(cle.kind, Kind::Secret | Kind::Config) {
             let services = etat.list(Kind::Service, Some(&cle.namespace)).into_iter();
             let mut lecteurs = services.filter_map(|v| match &v.value {
                 Object::Service(s) if s.namespace == cle.namespace => Some(s),
                 _ => None,
             });
-            if let Some(s) = lecteurs.find(|s| s.secrets().any(|n| *n == cle.name)) {
+            if let Some(s) = lecteurs.find(|s| lus(s).contains(cle)) {
                 out.push(conflit(
                     format!(
-                        "le service `{}` du cluster se servirait du secret {quoi}",
-                        s.name
+                        "le service `{}` du cluster se servirait de ce qui arrive : {} {quoi}",
+                        s.name,
+                        article(cle.kind)
                     ),
-                    "donnez un autre nom à ce secret ici",
+                    "donnez-lui un autre nom ici",
                 ));
             }
         }
@@ -352,6 +355,19 @@ fn conflits(etat: &Store, de: &Machine, inv: &Inventaire, connus: &PortRange) ->
     out
 }
 
+/// Secrets et réglages dont se sert ce service.
+fn lus(s: &ServiceSpec) -> Vec<ObjectKey> {
+    let cle = |kind, n: &Name| ObjectKey {
+        kind,
+        namespace: s.namespace.clone(),
+        name: n.clone(),
+    };
+    let secrets = s.secrets().map(|n| cle(Kind::Secret, n));
+    secrets
+        .chain(s.config_names().map(|n| cle(Kind::Config, n)))
+        .collect()
+}
+
 /// Le même objet, sur la machine qui l'apporte.
 fn chez(o: &Object, de: &Machine) -> Object {
     let mut o = o.clone();
@@ -365,19 +381,18 @@ fn article(k: Kind) -> &'static str {
     match k {
         Kind::Service => "le service",
         Kind::Secret => "le secret",
+        Kind::Config => "la config",
         Kind::Porte => "la porte",
         Kind::Envol => "l'envol",
         _ => "l'objet",
     }
 }
 
-/// Vrai si le cluster a un service, un secret, une porte ou un envol dans `ns`
-/// ou plus bas.
-fn sert(etat: &Store, ns: &NamespacePath) -> bool {
+/// Vrai si cet état a autre chose que des namespaces dans `ns` ou plus bas ;
+/// `None` : partout.
+pub(super) fn sert(etat: &Store, ns: Option<&NamespacePath>) -> bool {
     let dedans = REPRIS.iter().filter(|k| **k != Kind::Namespace);
-    dedans
-        .into_iter()
-        .any(|k| !etat.list(*k, Some(ns)).is_empty())
+    dedans.into_iter().any(|k| !etat.list(*k, ns).is_empty())
 }
 
 /// Namespaces dont les réglages ne sont pas les mêmes des deux côtés, alors
@@ -396,7 +411,7 @@ fn namespaces_differents(etat: &Store, objets: &[Object]) -> BTreeSet<NamespaceP
         let pareil = match &la {
             Some(la) => la == *n,
             // Des services du cluster en dépendraient tout à coup.
-            None => !sert(etat, path),
+            None => !sert(etat, Some(path)),
         };
         if !pareil {
             out.insert((*path).clone());
@@ -418,8 +433,9 @@ fn sorties_differentes(etat: &Store, apportes: &BTreeMap<ObjectKey, &Object>) ->
         cles.any(|k| k.namespace.is_within(ns))
     };
     let siens = apportes.iter().filter(|(k, _)| k.kind == Kind::Envol);
-    let siens = siens
-        .filter(|(k, o)| sert(etat, &k.namespace) && etat.get(k).is_none_or(|v| v.value != ***o));
+    let siens = siens.filter(|(k, o)| {
+        sert(etat, Some(&k.namespace)) && etat.get(k).is_none_or(|v| v.value != ***o)
+    });
     let mut cles: BTreeSet<ObjectKey> = siens.map(|(k, _)| k.clone()).collect();
     let leurs = etat
         .list(Kind::Envol, None)
@@ -1154,7 +1170,7 @@ mod tests {
         un(
             &[maison.clone(), secret("maison", "mdp")],
             &[maison.clone(), voleur.clone()],
-            "se sert du secret `mdp`, qui est celui du cluster",
+            "se sert d'un objet du cluster : le secret `mdp`",
             "retirez",
         );
         assert_eq!(vus(&[], &[maison, voleur, secret("maison", "mdp")]), []);
@@ -1263,6 +1279,40 @@ mod tests {
         let c = vus(&la, &[ns("maison", ""), secret("maison", "mdp")]);
         assert_eq!(c.len(), 1, "{c:#?}");
         assert!(c[0].quoi.contains("`web`"), "{c:#?}");
+    }
+
+    #[test]
+    fn settings_follow_their_service_and_nobody_elses() {
+        let config = objet(
+            "kind = \"config\"\nname = \"reglages\"\nnamespace = \"maison\"\n[valeurs]\nA = \"1\"\n",
+        );
+        let maison = ns("maison", "");
+        let lit = |nom| {
+            let Object::Service(mut s) = service("maison", nom, "") else {
+                unreachable!()
+            };
+            s.env_from = vec!["reglages".parse().unwrap()];
+            Object::Service(s)
+        };
+        let tout = [maison.clone(), config.clone(), lit("web")];
+        assert_eq!(vus(&[], &tout), []);
+        let mut etat = Store::new(Bus::new(16));
+        for o in &tout {
+            etat.apply(Command::Put(Box::new(o.clone())));
+        }
+        assert_eq!(trier(&etat), (tout.to_vec(), vec![]));
+        un(
+            &[maison.clone(), config.clone()],
+            &[maison.clone(), lit("web")],
+            "la config `reglages`",
+            "retirez-le",
+        );
+        un(
+            &[maison.clone(), lit("web")],
+            &[maison, config],
+            "`web` du cluster se servirait",
+            "autre nom",
+        );
     }
 
     /// Une machine piratée n'agit que sur ce qu'elle apporte.

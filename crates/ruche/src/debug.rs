@@ -104,6 +104,9 @@ impl NodeDebugger {
         net: (&Path, &Twin),
     ) -> Result<(DebugTarget, Garde), String> {
         let svc = &s.service;
+        let svc = &svc
+            .with_configs(|n| self.secrets.config(&svc.namespace, n))
+            .map_err(|e| e.to_string())?;
         let value = |real: &Name| {
             let name = replaced
                 .get(real)

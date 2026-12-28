@@ -1416,13 +1416,12 @@ impl Cluster {
     }
 
     fn a_des_services(&self) -> bool {
-        let objets = [Kind::Service, Kind::Secret, Kind::Porte, Kind::Envol];
         let etat = self.state.read();
         // Des volumes gardés, dont le service n'est plus déclaré.
         if crate::keyring::a_des_cles(&etat) {
             return true;
         }
-        objets.iter().any(|k| !etat.list(*k, None).is_empty())
+        rattacher::sert(&etat, None)
     }
 
     async fn changer_ordre(&self, noms: &[String]) -> Result<(), NoeudError> {
