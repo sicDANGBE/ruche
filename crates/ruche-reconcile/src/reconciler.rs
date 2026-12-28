@@ -47,19 +47,24 @@ pub trait Driver {
     /// Identifiants des instances présentes sur le nœud.
     fn list(&self) -> impl Future<Output = Result<Vec<String>, String>> + Send;
     /// Crée et démarre une instance. `files` : secrets à monter (chemin,
-    /// valeur) ; `epoch` : jeton d'isolement des volumes.
+    /// valeur) ; `added` : conteneurs à lancer avant le principal ; `epoch` :
+    /// jeton d'isolement des volumes.
     fn create(
         &self,
         id: &str,
         spec: &ServiceSpec,
         env: &[(String, String)],
         files: &[(String, String)],
+        added: &[Added],
         epoch: Option<u64>,
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// État d'une instance.
     fn status(&self, id: &str) -> impl Future<Output = RuntimeState> + Send;
     /// Demande l'arrêt.
     fn stop(&self, id: &str, grace: Duration) -> impl Future<Output = Result<(), String>> + Send;
+    /// Relance les conteneurs ajoutés d'une instance en marche qui se sont
+    /// arrêtés. L'erreur dit lequel ne tourne pas.
+    fn tend(&self, id: &str, added: &[Added]) -> impl Future<Output = Result<(), String>> + Send;
     /// Redimensionne à chaud.
     fn resize(
         &self,
@@ -72,6 +77,28 @@ pub trait Driver {
     /// Exécute une sonde, en échec au-delà de `timeout`. L'erreur dit pourquoi en
     /// clair ; elle est journalisée : ni secret ni contenu renvoyé par le service.
     fn probe(&self, id: &str, probe: &Probe, timeout: Duration) -> ProbeFuture;
+}
+
+/// Conteneur ajouté à une instance, prêt à être lancé.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Added {
+    /// Son nom dans le service.
+    pub name: Name,
+    /// Ce qu'il est, sous la forme d'un service ([`ServiceSpec::container`]).
+    pub spec: ServiceSpec,
+    /// Environnement, secrets résolus.
+    pub env: Vec<(String, String)>,
+    /// Secrets à monter (chemin, valeur).
+    pub files: Vec<(String, String)>,
+}
+
+// Sans les valeurs : elles peuvent être des secrets.
+impl std::fmt::Debug for Added {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Added")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Sonde en cours : elle vit à côté de la boucle, qui ne l'attend pas.
@@ -194,6 +221,7 @@ struct Svc {
 struct Resolved {
     env: Vec<(String, String)>,
     files: Vec<(String, String)>,
+    added: Vec<Added>,
 }
 
 impl Svc {
@@ -268,6 +296,22 @@ pub fn config_hash(
     if spec.command.is_some() || spec.args.is_some() {
         v["start"] = serde_json::json!([spec.command, spec.args]);
     }
+    blake3::hash(v.to_string().as_bytes()).to_hex()[..8].to_string()
+}
+
+/// Empreinte d'une instance entière. Celle d'un service sans conteneur ajouté
+/// reste [`config_hash`]. Les ressources d'un conteneur ajouté y entrent : elles
+/// ne se changent pas à chaud.
+fn pod_hash(spec: &ServiceSpec, values: &Resolved) -> String {
+    let main = config_hash(spec, &values.env, &values.files);
+    if values.added.is_empty() {
+        return main;
+    }
+    let added = values.added.iter().map(|a| {
+        let own = config_hash(&a.spec, &a.env, &a.files);
+        serde_json::json!([a.name, own, a.spec.resources, a.spec.tmpfs])
+    });
+    let v = serde_json::json!([main, added.collect::<Vec<_>>()]);
     blake3::hash(v.to_string().as_bytes()).to_hex()[..8].to_string()
 }
 
@@ -548,7 +592,9 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                         let patient = start.is_none();
                         let due = t.last_probe.is_none_or(|p| now >= p + interval);
                         let mut wait = Duration::ZERO;
-                        if t.state != InstanceState::Unhealthy && due && t.probe.is_empty() {
+                        // Muette, mais en attente de son tour : elle peut encore revenir.
+                        let judged = t.state == InstanceState::Unhealthy && t.cut.is_none();
+                        if !judged && due && t.probe.is_empty() {
                             t.last_probe = Some(now);
                             // Instance reprise : elle servait, et sort du proxy tant
                             // que sa première sonde n'a pas répondu.
@@ -595,7 +641,8 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                                 svc.failures = 0;
                                 svc.last_failure = None;
                                 svc.trial = None;
-                                svc.last_good = Some((t.config.clone(), probed.clone()));
+                                svc.last_good
+                                    .get_or_insert_with(|| (t.config.clone(), probed.clone()));
                             }
                         } else {
                             t.probe_failures += 1;
@@ -670,7 +717,20 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             .iter()
             .map(|(name, path)| Ok((path.clone(), self.resolve_secret(spec, name)?)))
             .collect::<Result<_, Unresolved>>()?;
-        Ok(Resolved { env, files })
+        let mut added = Vec::with_capacity(spec.containers.len());
+        for name in spec.containers.keys() {
+            let Some(own) = spec.container(name) else {
+                continue;
+            };
+            let r = self.resolve(&own)?;
+            added.push(Added {
+                name: name.clone(),
+                spec: own,
+                env: r.env,
+                files: r.files,
+            });
+        }
+        Ok(Resolved { env, files, added })
     }
 
     async fn reconcile(&mut self, prefix: &str, spec: &ServiceSpec, now: Duration) {
@@ -694,7 +754,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             }
         };
         let spec = &spec;
-        let wanted = config_hash(spec, &values.env, &values.files);
+        let wanted = pod_hash(spec, &values);
         let svc = self.services.get_mut(prefix).expect("service connu");
         if svc.failed_config.as_ref().is_some_and(|f| *f != wanted) {
             svc.failed_config = None;
@@ -723,6 +783,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             cpu: spec.resources.cpu,
             memory: spec.resources.memory,
             stateful: spec.is_stateful(),
+            copies: spec.copies,
             grace: STOP_GRACE,
             has_rollback: svc
                 .last_good
@@ -741,6 +802,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                     t.config.clone()
                 },
                 state: t.state,
+                draining: t.drain.is_some(),
                 cpu: t.cpu,
                 memory: t.memory,
             })
@@ -760,8 +822,25 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             self.execute(prefix, a, &target_spec, &target_values, now)
                 .await;
         }
+        let fallen = self
+            .tend(prefix, &target_config, &target_values.added)
+            .await;
         let svc = self.services.get_mut(prefix).expect("service connu");
+        if svc.status.message.is_none()
+            && let Some(e) = fallen
+        {
+            svc.status.failed(e);
+        }
         svc.status.ready = serving(svc);
+        let current = |t: &Tracked| t.config == target_config && !t.replace;
+        let live = || {
+            let all = svc.instances.values();
+            all.filter(|t| t.state != InstanceState::Stopped)
+        };
+        // Une version n'est bonne qu'avec toutes ses copies, et elles seules.
+        if svc.status.ready.len() >= spec.copies as usize && live().all(current) {
+            svc.last_good = Some((target_config, target_spec));
+        }
         let cut = |t: &&Tracked| t.state == InstanceState::Cut && !t.replace;
         if svc.status.message.is_none()
             && svc.status.ready.is_empty()
@@ -770,6 +849,34 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             let msg = format!("ne répond plus, visiteurs écartés : {}", probe_failure(t));
             svc.status.failed(msg);
         }
+    }
+
+    /// Veille sur les conteneurs ajoutés des instances de cette version. Ceux
+    /// d'une autre version partiront avec elle.
+    async fn tend(&mut self, prefix: &str, config: &str, added: &[Added]) -> Option<String> {
+        if added.is_empty() {
+            return None;
+        }
+        let up = |t: &Tracked| {
+            let gone = [
+                InstanceState::Stopped,
+                InstanceState::Stopping,
+                InstanceState::Unknown,
+            ];
+            t.config == config && !t.stop_requested && !gone.contains(&t.state)
+        };
+        let all = self.services.get(prefix)?.instances.iter();
+        let ids: Vec<String> = all
+            .filter(|(_, t)| up(t))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut fallen = None;
+        for id in ids {
+            if let Err(e) = self.driver.tend(&id, added).await {
+                fallen = Some(e);
+            }
+        }
+        fallen
     }
 
     async fn execute(
@@ -800,7 +907,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
                 svc.next_n += 1;
                 match self
                     .driver
-                    .create(&id, spec, &values.env, &values.files, epoch)
+                    .create(&id, spec, &values.env, &values.files, &values.added, epoch)
                     .await
                 {
                     Ok(()) => {

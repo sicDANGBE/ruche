@@ -362,7 +362,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["audit"]
             | ["audit", "verify"]
             | ["sauvegarde", "copies", ..]
-            | ["logs" | "objects", ..]
+            | ["logs" | "historique" | "objects", ..]
             | ["debug", "sessions"]
             | ["debug", .., "env" | "ps"],
         )
@@ -389,7 +389,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         (
             "POST",
             ["apply" | "ensemble"]
-            | ["restart" | "stop" | "start" | "load" | "secrets" | "restaurer", ..]
+            | ["restart" | "stop" | "start" | "revenir" | "load" | "secrets" | "restaurer", ..]
             | ["images", "harden"]
             | ["debug", .., "signal" | "session" | "capture" | "revocation"]
             | ["sauvegarde", "lancer"]

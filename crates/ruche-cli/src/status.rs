@@ -144,8 +144,11 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
             None if s["invisible"] == true => "inconnu",
             Some(_) if present => "arrêt en cours",
             Some(_) => "arrêté",
-            None if s["pretes"].as_u64().unwrap_or(0) > 0 => "prêt",
-            None => "en attente",
+            None => &match (s["pretes"].as_u64().unwrap_or(0), s["copies"].as_u64()) {
+                (0, _) => "en attente".to_owned(),
+                (n, Some(c)) if n < c => format!("prêt ({n} sur {c})"),
+                _ => "prêt".to_owned(),
+            },
         };
         let instances: Vec<String> = s["instances"]
             .as_array()

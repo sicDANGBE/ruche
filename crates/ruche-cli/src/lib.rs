@@ -11,6 +11,7 @@ mod disque;
 mod ecoute;
 mod ensemble;
 mod explain;
+mod historique;
 mod image;
 mod install;
 mod journal;
@@ -456,6 +457,39 @@ tube ou un fichier, chaque message garde sa ligne, sans couleur.")]
         /// Namespace.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
+    },
+    /// Montre les 5 dernières versions d'un service.
+    Historique {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+    },
+    /// Remet la version précédente d'un service.
+    ///
+    /// C'est une nouvelle déclaration : elle passe les mêmes contrôles que
+    /// `ruche apply`, et la version quittée reste dans l'historique. Les
+    /// secrets et les objets `config` gardent leur valeur du moment.
+    #[command(after_help = "Exemples :
+  ruche revenir blog -n maison/site                la version d'avant
+  ruche revenir blog -n maison/site --version 7    celle-là, vue dans `ruche historique`
+
+Pensez à corriger aussi le fichier : le prochain `ruche apply` remet ce qu'il contient.")]
+    Revenir {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+        /// Numéro donné par `ruche historique`.
+        #[arg(long)]
+        version: Option<u64>,
+        /// Le sort de son ensemble, s'il est dans un.
+        #[arg(long)]
+        prendre: bool,
     },
     /// Envoie des données (une sauvegarde) à un service.
     ///
@@ -1329,6 +1363,15 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         Commande::Restart { service, namespace } => status::restart(&api, service, namespace).await,
         Commande::Stop { service, namespace } => status::stop(&api, service, namespace).await,
         Commande::Start { service, namespace } => status::start(&api, service, namespace).await,
+        Commande::Historique { service, namespace } => {
+            historique::list(&api, service, namespace).await
+        }
+        Commande::Revenir {
+            service,
+            namespace,
+            version,
+            prendre,
+        } => historique::back(&api, service, namespace, *version, *prendre).await,
         Commande::Load {
             service,
             namespace,

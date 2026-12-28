@@ -171,6 +171,16 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-depuis-kubernetes.md#les-sondes).
 - `[demarrage]` dans un service : une sonde à part pour savoir quand l'application est prête, avec
   sa durée `max`. Au lancement, la sonde est essayée chaque seconde : un service prêt sert plus tôt.
+- **Plusieurs copies d'un service** : `copies = 2` partage les visites entre deux instances, et une
+  mise à jour les remplace une par une. Si une copie tombe, le proxy passe à l'autre. Pas pour un
+  service à volume. Elles sont toutes sur la même machine pour l'instant.
+  [Guide](docs/guide-demarrage.md#7-plusieurs-copies-et-retour-en-arrière).
+- **Revenir en arrière** : `ruche historique` montre les 5 dernières versions d'un service, et
+  `ruche revenir` remet la précédente.
+- **Plusieurs conteneurs dans un service** : `[containers.<nom>]` place un cache ou un envoi de
+  journaux à côté de l'application, joignable par `localhost`. Il démarre avant elle, s'arrête
+  après elle, et est relancé seul s'il tombe. Il garde son image, ses limites et ses secrets.
+  [Guide](docs/guide-depuis-kubernetes.md#plusieurs-conteneurs).
 
 ### Changé
 
@@ -207,9 +217,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
   déclaration, le premier `disque`, le premier service avec `[sauvegarde]`, `type`, `ephemere`,
-  `[demarrage]` ou `relance_apres`, ou le premier `--ensemble`, l'état ne se relit plus avec une
-  version plus ancienne : **revenir à la 0.4.0 devient impossible**, même après les avoir retirés.
-  Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
+  `[demarrage]`, `relance_apres`, `[containers.x]` ou `copies`, ou le premier `--ensemble`, l'état ne
+  se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**, même
+  après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas
+  en 0.5.0.
 - Une application figée, qui était relancée après 30 secondes environ, l'est maintenant après
   5 minutes. Pour l'ancien comportement : `relance_apres = "0s"` dans `[probe]`.
 

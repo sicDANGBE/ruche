@@ -752,7 +752,7 @@ async fn images(c: &Contenu) -> Vec<String> {
     let e = &c.relue.entete;
     let r = registre(c.relue.etat());
     let siens = services(c.relue.etat()).filter(|s| ailleurs(r.as_ref(), s, e.machine).is_none());
-    let mut toutes: Vec<&ImageRef> = siens.map(|s| &s.image).collect();
+    let mut toutes: Vec<&ImageRef> = siens.flat_map(ServiceSpec::images).collect();
     toutes.sort_by(|a, b| a.reference.cmp(&b.reference));
     toutes.dedup_by(|a, b| a.reference == b.reference);
     let (locales, autres): (Vec<_>, Vec<_>) = toutes.into_iter().partition(|i| i.registry == LOCAL);

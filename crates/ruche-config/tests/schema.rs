@@ -17,9 +17,18 @@ const IMAGE: &str =
 /// Des fichiers valides qui, à eux tous, écrivent chaque champ.
 fn complete(kind: Kind) -> Vec<DocumentMut> {
     let probe = |p: &str, donnees: &str| {
+        // Plusieurs copies seulement sans volume.
+        let copies = if donnees.is_empty() { 2 } else { 1 };
+        // Un seul fichier le fait voir au conteneur ajouté : `[volumes]` doit
+        // pouvoir manquer dans un autre.
+        let vus = match donnees.contains("ephemere") {
+            true => "volumes = { x = \"/g\" }\n",
+            false => "",
+        };
         format!(
             r#"namespace = "a/b"
 node = "h"
+copies = {copies}
 ports = [80]
 type = "stateful"
 command = ["/a"]
@@ -37,7 +46,19 @@ env_de = ["y"]
 configs = {{ x = "/n" }}
 [env]
 X = {{ secret = "f" }}
-{donnees}"#
+[containers.x]
+image = "{IMAGE}"
+exceptions = ["P1:/d"]
+cpu = "1"
+memory = "1Gi"
+probe_tcp = 81
+command = ["/a"]
+args = ["b"]
+tmpfs = ["/c"]
+env = {{ X = {{ secret = "f" }} }}
+secrets = {{ x = "/run/secrets/x" }}
+configs = {{ x = "/i" }}
+{vus}{donnees}"#
         )
     };
     let bodies = match kind {
@@ -72,6 +93,7 @@ arret = true
                 "exec = [\"/h\"]",
                 "[volumes]\nx = { path = \"/g\" }\n[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\n",
             ),
+            probe("exec = [\"/h\"]", ""),
         ],
         Kind::Porte => [
             r#"type = "https", chemin = "/a", http = "clair""#,
@@ -350,6 +372,7 @@ fn kubernetes_words_lead_somewhere() {
     assert_eq!(from_kube("ConfigMap"), Some("config"));
     assert_eq!(from_kube("livenessProbe"), Some("service.probe"));
     assert_eq!(from_kube("startupProbe"), Some("service.demarrage"));
+    assert_eq!(from_kube("sidecar"), Some("service.containers"));
     assert_eq!(from_kube("autre"), None);
 }
 
@@ -368,7 +391,13 @@ fn unknown_field_message_points_to_a_real_help_page() {
                 assert!(
                     path.iter().any(|p| matches!(
                         *p,
-                        "env" | "secrets" | "volumes" | "configs" | "fichiers" | "valeurs"
+                        "env"
+                            | "secrets"
+                            | "volumes"
+                            | "containers"
+                            | "configs"
+                            | "fichiers"
+                            | "valeurs"
                     )),
                     "{text}"
                 );
@@ -476,7 +505,12 @@ fn fields(at: &str, all: &[Field]) -> String {
             && inner.ty == Type::Table
         {
             out += &format!("### `[{path}.{}]`\n\n{}\n\n", inner.name, f.help);
-            out += &fields("", inner.fields);
+            if inner.fields.iter().any(|f| f.ty == Type::Table) {
+                out += &paragraphs(f.notes);
+                out += &fields(&format!("{path}.{}.", inner.name), inner.fields);
+                continue;
+            }
+            out += &fields(&format!("{path}.{}.", inner.name), inner.fields);
         } else {
             out += &format!("### `[{path}]`\n\n{}{need}\n\n", f.help);
             out += &fields(&format!("{path}."), f.fields);

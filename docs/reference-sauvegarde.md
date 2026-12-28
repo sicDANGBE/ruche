@@ -104,8 +104,11 @@ Il faut une instance prête : un service qui tourne mais ne répond plus à sa s
 Ce que la commande écrit sur sa sortie d'erreur ne s'affiche que chez celui qui lance la copie :
 ni le journal ni l'état ne le gardent.
 
-Sans export, `arret = true` arrête le service le temps de copier ses fichiers, puis le relance,
-même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. **Il reste arrêté 1 h au
+Avec plusieurs `copies`, une seule instance prête fait l'export. Un service à volume n'en a qu'une
+(`R0217`). `export` se lance dans le conteneur principal, jamais dans un conteneur ajouté.
+
+Sans export, `arret = true` arrête le service, conteneurs ajoutés compris, le temps de copier ses
+fichiers, puis le relance, même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. **Il reste arrêté 1 h au
 plus, tous disques compris** : au-delà, il repart et la copie échoue (`R1723`). C'est le cas d'un volume trop gros, ou
 d'un disque des données qui se fige : employez alors `export`, ou une copie sans arrêt.
 
@@ -263,6 +266,8 @@ gardés a disparu.
 command = ["psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"]
 ```
 
+L'instance à part n'a pas les conteneurs ajoutés du service : la base doit démarrer sans eux.
+
 Sans `[load]`, une copie par `export` ne se restaure pas (`R1729`). Si le nouvel export n'est pas
 identique à la copie, Ruche le dit avant l'accord : la base peut dater ou trier autrement ses
 exports, contrôlez-la après la restauration.
@@ -290,6 +295,9 @@ est éteint. Après seulement :
 2. les bases de données, l'une après l'autre ;
 3. les autres services, du plus petit au plus gros. Chacun repart dès que ses données sont là.
 
+- **L'historique des services revient aussi** (`ruche historique`). Il date de la copie. `ruche revenir`
+  suit les règles d'un `ruche apply` : seul un administrateur change `[sauvegarde]`, et une version
+  dont l'image `local/…` n'était plus gardée est refusée. Il ne rend jamais de données.
 - **Un service en échec n'arrête pas les autres.** Il reste arrêté, plutôt que de repartir vide, et le
   bilan le nomme avec la raison. Relancer la même commande ne réessaie que ceux-là.
 - **Le bilan commence par `✓` seulement si tout est revenu.** Copie incomplète, volume absent de la copie,

@@ -31,6 +31,7 @@ pub fn load(path: &Path, source: &str) -> Result<Loaded, Vec<Diagnostic>> {
         kind: raw.kind(),
         errors: Vec::new(),
         warnings: Vec::new(),
+        within: String::new(),
     };
     let object = build(&mut cx, &raw);
     match object {
@@ -47,6 +48,9 @@ struct Cx<'a> {
     kind: &'a str,
     errors: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
+    /// Table où sont prises les sections : vide à la racine, sinon son nom et
+    /// un point.
+    within: String,
 }
 
 /// Nom de la table principale dans les messages.
@@ -323,7 +327,7 @@ impl Cx<'_> {
         match item.as_table_like() {
             Some(t) => Some(Sec {
                 t,
-                label: format!("[{key}]"),
+                label: format!("[{}{key}]", self.within),
                 span: root
                     .key(key)
                     .and_then(|k| k.span())
@@ -334,7 +338,7 @@ impl Cx<'_> {
                 let span = item.span().unwrap_or(0..0);
                 self.err(
                     "R0107",
-                    format!("`{key}` doit être une table `[{key}]`"),
+                    format!("`{key}` doit être une table `[{}{key}]`", self.within),
                     span,
                 );
                 None
@@ -647,6 +651,7 @@ fn service_obj(
     let r = root.t;
     cx.unknown_root(root, schema::SERVICE);
     let ports = cx.port_list(root, "ports").unwrap_or_default();
+    let copies = copies(cx, root);
     let export = cx.opt_bool(root, "export").unwrap_or(false);
     let trace = match cx.opt_str(root, "trace").as_deref() {
         None | Some("refuse") => false,
@@ -718,56 +723,7 @@ fn service_obj(
 
     let start = cx.section(r, "demarrage").and_then(|s| start(cx, r, &s));
 
-    let mut env = BTreeMap::new();
-    if let Some(s) = cx.section(r, "env") {
-        for (k, item) in s.t.iter() {
-            let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
-            if let Some(v) = item.as_str() {
-                if ruche_core::looks_secret(k, v) {
-                    cx.warnings.push(
-                        Diagnostic::warning(
-                            "W0201",
-                            format!("`{k}` ressemble à un secret écrit en clair"),
-                        )
-                        .at(cx.map, span)
-                        .label("valeur en clair")
-                        .help(format!(
-                            "créez un objet `secret` et écrivez `{k} = {{ secret = \"nom\" }}`"
-                        )),
-                    );
-                }
-                env.insert(k.to_owned(), EnvValue::Plain(v.to_owned()));
-            } else if let Some(t) = item.as_table_like() {
-                let sub = Sec {
-                    t,
-                    label: format!("[env] {k}"),
-                    span: span.clone(),
-                };
-                cx.unknown_keys(&sub, schema::SERVICE_ENV_SECRET);
-                if let Some(n) = cx.parsed::<Name>(&sub, "secret", "{ secret = \"nom\" }", true) {
-                    cx.warnings.push(
-                        Diagnostic::warning(
-                            "W0202",
-                            format!("le secret `{n}` passe par une variable d'environnement"),
-                        )
-                        .at(cx.map, span)
-                        .label("visible de tout le processus et de ses enfants")
-                        .help(format!(
-                            "si l'application sait lire un fichier, ajoutez `[secrets]` avec `{n} = \"/run/secrets/{n}\"` et donnez-lui ce chemin"
-                        )),
-                    );
-                    env.insert(k.to_owned(), EnvValue::Secret(n));
-                }
-            } else {
-                cx.err(
-                    "R0107",
-                    format!("`{k}` dans [env] doit être une chaîne ou `{{ secret = \"nom\" }}`"),
-                    span,
-                );
-            }
-        }
-    }
-
+    let env = env(cx, r);
     let secret_files = secret_files(cx, r);
 
     let (tmpfs, tmpfs_sizes) = tmpfs(cx, root, resources.as_ref().map(|r| r.memory));
@@ -852,6 +808,7 @@ fn service_obj(
         .collect();
     let configs = config_dirs(cx, r, &hidden);
     let env_from = env_from(cx, root);
+    let containers = containers(cx, r, &volumes, &ports);
 
     Some(Object::Service(ServiceSpec {
         name: name?,
@@ -878,6 +835,8 @@ fn service_obj(
         configs,
         env_from,
         start,
+        copies,
+        containers,
         config_files: BTreeMap::new(),
     }))
 }
@@ -1068,6 +1027,178 @@ fn vrai_nom(n: &str) -> bool {
     !matches!(n, "" | "." | "..")
 }
 
+/// Section `[env]`.
+fn env(cx: &mut Cx<'_>, r: &dyn TableLike) -> BTreeMap<String, EnvValue> {
+    let mut env = BTreeMap::new();
+    if let Some(s) = cx.section(r, "env") {
+        for (k, item) in s.t.iter() {
+            let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
+            if let Some(v) = item.as_str() {
+                if ruche_core::looks_secret(k, v) {
+                    cx.warnings.push(
+                        Diagnostic::warning(
+                            "W0201",
+                            format!("`{k}` ressemble à un secret écrit en clair"),
+                        )
+                        .at(cx.map, span)
+                        .label("valeur en clair")
+                        .help(format!(
+                            "créez un objet `secret` et écrivez `{k} = {{ secret = \"nom\" }}`"
+                        )),
+                    );
+                }
+                env.insert(k.to_owned(), EnvValue::Plain(v.to_owned()));
+            } else if let Some(t) = item.as_table_like() {
+                let sub = Sec {
+                    t,
+                    label: format!("{} {k}", s.label),
+                    span: span.clone(),
+                };
+                cx.unknown_keys(&sub, schema::SERVICE_ENV_SECRET);
+                if let Some(n) = cx.parsed::<Name>(&sub, "secret", "{ secret = \"nom\" }", true) {
+                    cx.warnings.push(
+                        Diagnostic::warning(
+                            "W0202",
+                            format!("le secret `{n}` passe par une variable d'environnement"),
+                        )
+                        .at(cx.map, span)
+                        .label("visible de tout le processus et de ses enfants")
+                        .help(format!(
+                            "si l'application sait lire un fichier, ajoutez `[secrets]` avec `{n} = \"/run/secrets/{n}\"` et donnez-lui ce chemin"
+                        )),
+                    );
+                    env.insert(k.to_owned(), EnvValue::Secret(n));
+                }
+            } else {
+                cx.err(
+                    "R0107",
+                    format!(
+                        "`{k}` dans {} doit être une chaîne ou `{{ secret = \"nom\" }}`",
+                        s.label
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+    env
+}
+
+/// Conteneurs ajoutés, sections `[containers.<nom>]`.
+fn containers(
+    cx: &mut Cx<'_>,
+    r: &dyn TableLike,
+    volumes: &BTreeMap<Name, VolumeSpec>,
+    ports: &[u16],
+) -> BTreeMap<Name, SideSpec> {
+    const MAX: usize = 5;
+    let mut out: BTreeMap<Name, SideSpec> = BTreeMap::new();
+    let Some(all) = cx.section(r, "containers") else {
+        return out;
+    };
+    if all.t.len() > MAX {
+        let msg = format!("{} conteneurs ajoutés, {MAX} au plus", all.t.len());
+        cx.err("R0107", msg, all.span.clone()).help = Some(
+            "un pod sert à ce qui ne vit pas séparément : faites des autres des `service`".into(),
+        );
+    }
+    let mut taken = ports.to_vec();
+    for (k, _) in all.t.iter() {
+        cx.within = "containers.".into();
+        let Some(s) = cx.section(all.t, k) else {
+            continue;
+        };
+        cx.within = format!("containers.{k}.");
+        cx.unknown_keys(&s, schema::SERVICE_CONTAINER);
+        let name = match k.parse::<Name>() {
+            Ok(n) => Some(n),
+            Err(e) => {
+                cx.err("R0111", format!("{e}"), s.span.clone());
+                None
+            }
+        };
+        let image = cx.parsed::<ImageRef>(
+            &s,
+            "image",
+            "docker.io/library/redis@sha256:<empreinte>",
+            true,
+        );
+        let image_exceptions = image_exceptions(cx, &s);
+        let cpu = cx.parsed(&s, "cpu", "cpu = \"200m\"", true);
+        let memory = cx.parsed(&s, "memory", "memory = \"64Mi\"", true);
+        let probe_tcp = cx.port(&s, "probe_tcp", false);
+        if let Some(p) = probe_tcp {
+            if taken.contains(&p) {
+                let span = Cx::item_span(&s, "probe_tcp");
+                cx.err("R0218", format!("le port {p} est déjà pris dans ce pod"), span)
+                    .help = Some(
+                    "les conteneurs d'un pod partagent leur adresse : chacun écoute sur ses propres ports".into(),
+                );
+            }
+            taken.push(p);
+        }
+        let mut seen = BTreeMap::new();
+        if let Some(v) = cx.section(s.t, "volumes") {
+            for (k, _) in v.t.iter() {
+                let Some(path) = cx.opt_str(&v, k) else {
+                    continue;
+                };
+                let span = Cx::item_span(&v, k);
+                let known = volumes.keys().find(|n| n.as_str() == k);
+                match known {
+                    None => {
+                        cx.err("R0219", format!("ce service n'a pas de volume `{k}`"), span)
+                            .help = Some(format!("déclarez-le d'abord par `[volumes.{k}]`"));
+                    }
+                    Some(_) if !tmpfs_path(&path) => {
+                        cx.err("R0211", format!("chemin de volume `{path}` invalide"), span)
+                            .help = Some(format!(
+                            "utilisez un chemin absolu, sans `..`, par exemple `{k} = \"/data\"`"
+                        ));
+                    }
+                    Some(n) => {
+                        seen.insert(n.clone(), path);
+                    }
+                }
+            }
+        }
+        let mut tmpfs = cx.str_list(&s, "tmpfs").unwrap_or_default();
+        if let Some(bad) = tmpfs.iter().find(|p| !tmpfs_path(p)) {
+            let span = Cx::item_span(&s, "tmpfs");
+            cx.err("R0212", format!("chemin tmpfs `{bad}` invalide"), span)
+                .help =
+                Some("utilisez un chemin absolu, sans `..`, par exemple `/var/cache/nginx`".into());
+            tmpfs.clear();
+        }
+        let hidden: Vec<&str> = seen.values().chain(&tmpfs).map(String::as_str).collect();
+        let configs = config_dirs(cx, s.t, &hidden);
+        let (command, args) = (cx.program(&s, "command"), cx.words(&s, "args"));
+        let (env, secret_files) = (env(cx, s.t), secret_files(cx, s.t));
+        let (Some(name), Some(image), Some(cpu), Some(memory)) = (name, image, cpu, memory) else {
+            continue;
+        };
+        out.insert(
+            name,
+            SideSpec {
+                image,
+                resources: Resources { cpu, memory },
+                image_exceptions,
+                probe_tcp,
+                command,
+                args,
+                tmpfs,
+                env,
+                secret_files,
+                volumes: seen,
+                configs,
+                config_files: BTreeMap::new(),
+            },
+        );
+    }
+    cx.within.clear();
+    out
+}
+
 /// `tmpfs = ["/chemin", { path = "/chemin", size = "256Mi" }]`. Une taille
 /// au-delà de la mémoire du service ne servirait à rien : le noyau tuerait
 /// l'application avant qu'elle soit atteinte.
@@ -1246,6 +1377,28 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
     };
     let help = "par exemple `http = \"/healthz\"` avec `port = 8080`";
     (probe_test(cx, s, help), timing)
+}
+
+/// Instances à lancer. Un volume n'en admet qu'une.
+fn copies(cx: &mut Cx<'_>, root: &Sec<'_>) -> u32 {
+    let Some(n) = cx.opt_int(root, "copies", 20) else {
+        return 1;
+    };
+    let span = Cx::item_span(root, "copies");
+    if n == 0 {
+        cx.err("R0107", "`copies` doit valoir au moins 1", span)
+            .help = Some("pour arrêter un service sans l'effacer : `ruche stop <nom>`".into());
+        return 1;
+    }
+    let volumes = root.t.get("volumes").and_then(|v| v.as_table_like());
+    if n > 1 && volumes.is_some_and(|v| !v.is_empty()) {
+        cx.err("R0217", "plusieurs `copies` d'un service qui a un volume", span)
+            .help = Some(
+            "deux instances sur les mêmes fichiers les abîmeraient : retirez `copies`. Une base se copie avec sa propre réplication, un service par copie".into(),
+        );
+        return 1;
+    }
+    u32::try_from(n).unwrap_or(1)
 }
 
 /// Sonde de démarrage. Sans section, c'est `[probe]` qui sert.

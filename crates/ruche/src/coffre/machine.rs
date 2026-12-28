@@ -173,7 +173,12 @@ impl Ici {
         for o in etat.objets() {
             if let Object::Service(s) = o {
                 let siens = services.entry(moi.autres.get(&o.key())).or_default();
-                siens.insert(service_prefix(&s.namespace, &s.name), s.image.clone());
+                let service = service_prefix(&s.namespace, &s.name);
+                // Mêmes noms que dans les versions gardées : voir `launch_added`.
+                for (nom, c) in &s.containers {
+                    siens.insert(format!("{service}/{nom}"), c.image.clone());
+                }
+                siens.insert(service, s.image.clone());
             }
         }
         let mut images = BTreeSet::new();

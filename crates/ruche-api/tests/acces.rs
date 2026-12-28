@@ -262,6 +262,7 @@ async fn backup_routes_follow_the_same_rule_remotely() {
         "disques",
         "mesures",
         "acces/exterieur",
+        "historique/a/x/web",
     ] {
         let (s, code) = demander("GET", &format!("/v1/{p}")).await;
         assert!(!code.starts_with("R180"), "{p} : {s} {code}");
@@ -272,6 +273,7 @@ async fn backup_routes_follow_the_same_rule_remotely() {
         "restaurer/a/x/web",
         "disques/usb/mesurer",
         "disques/usb/accepter",
+        "revenir/a/x/web",
     ];
     for p in modifier {
         let r = demander("POST", &format!("/v1/{p}")).await;
@@ -369,7 +371,15 @@ async fn robots_and_members_never_reach_the_backups() {
         assert_eq!(apply(&local, "web", &avec("coffre")).await.0, 200);
         refuse(&avec("autre"), "changement").await;
         refuse(&sans, "retrait").await;
+        // Ni en revenant à la version d'avant : elle retirerait la section, puis
+        // la remettrait.
+        let revenir = async |cas: &str| {
+            let (s, v) = call(c, "POST", "/v1/revenir/a/x/web", json!({})).await;
+            assert_eq!((s, &v["code"]), (403, &json!("R1709")), "{qui} {cas} : {v}");
+        };
+        revenir("retour sans").await;
         assert_eq!(apply(&local, "web", &sans).await.0, 200);
+        revenir("retour avec").await;
     }
     let demandes = env.copies.0.lock().unwrap().clone();
     assert!(demandes.is_empty(), "{demandes:?}");

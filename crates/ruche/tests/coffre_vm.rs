@@ -267,6 +267,43 @@ async fn real_service_is_copied_stopped_and_restarted() {
     e.restic(&["check", "--read-data", "--no-lock"]);
 }
 
+/// Un conteneur ajouté s'arrête après le principal, et écrit dans le même volume :
+/// `arret` les attend tous, puis tous reviennent.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn added_containers_stop_for_the_copy_and_come_back() {
+    let reg = TestRegistry::start().await;
+    let e = Essai::new(&reg).await;
+    let ajoute = format!(
+        "{ARRET}[containers.cache]\nimage = \"{}\"\ncpu = \"100m\"\nmemory = \"32Mi\"\nargs = [\"/probe\", \"__probe\", \"sleep\", \"600\"]\n[containers.cache.volumes]\ndata = \"/partage\"\n",
+        e.image
+    );
+    let (_, addr) = e.service(&ajoute);
+    assert_eq!(get(addr, "/write/data/x").unwrap().0, 200);
+    let annexes = || {
+        let la = std::fs::read_dir(e.data().join("annexes")).into_iter();
+        let ids = la.flatten().flatten().map(|d| d.file_name());
+        let tournent = ids.filter(|id| !procs(&PathBuf::from(CGROUP).join(id)).is_empty());
+        tournent.collect::<Vec<_>>()
+    };
+    let avant = annexes();
+    assert_eq!(avant.len(), 1);
+    // Une copie assez longue pour regarder.
+    let gros = std::fs::File::create(e.volume().join("gros")).unwrap();
+    gros.set_len(1 << 40).unwrap();
+    let mut client = e.lancer_a_part();
+    attendre("arrêt", || instances(&e.data()).is_empty());
+    assert!(annexes().is_empty(), "le conteneur ajouté tourne encore");
+    gros.set_len(0).unwrap();
+    let _ = client.wait().unwrap();
+    e.prete();
+    let apres = annexes();
+    assert!(apres.len() == 1 && apres != avant, "{avant:?} {apres:?}");
+    std::fs::remove_file(e.volume().join("gros")).unwrap();
+    let (bien, dit) = e.lancer();
+    assert!(bien, "{dit}");
+}
+
 /// Une commande sortie n'a pas toujours fini d'écrire : `cmd > >(gzip -c)`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]

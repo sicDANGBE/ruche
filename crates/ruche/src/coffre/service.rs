@@ -1228,8 +1228,11 @@ fn hors_copie(s: &ServiceSpec) -> Option<String> {
 }
 
 pub(super) fn est_une_base(s: &ServiceSpec) -> bool {
-    let nom = s.image.repository.rsplit('/').next().unwrap_or_default();
-    BASES.contains(&nom)
+    // Un conteneur ajouté ne compte que s'il écrit dans un volume.
+    let ajoutes = s.containers.values().filter(|c| !c.volumes.is_empty());
+    let images = std::iter::once(&s.image).chain(ajoutes.map(|c| &c.image));
+    let noms = images.map(|i| i.repository.rsplit('/').next().unwrap_or_default());
+    noms.into_iter().any(|n| BASES.contains(&n))
 }
 
 impl Lanceur {

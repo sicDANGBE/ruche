@@ -10,6 +10,7 @@ mod client;
 mod debug;
 mod disque;
 mod ensemble;
+mod historique;
 mod images;
 mod inspect;
 mod journal;

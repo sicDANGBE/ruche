@@ -346,3 +346,28 @@ doit être juste (NTP).
 
 Pour ouvrir une session, tracer un service ou vérifier qui l'a fait :
 [Déboguer un service](guide-debogage.md).
+
+## 7. Plusieurs copies, et retour en arrière
+
+`copies = 2` en tête d'un `service` garde deux instances en marche. Les visites se
+partagent entre elles. Si l'une tombe, les suivantes passent par l'autre pendant que Ruche
+la refait. Une mise à jour ou un `ruche restart` les remplace une par une.
+
+- Un service à volume n'a qu'une copie (`R0217`) : deux bases sur les mêmes fichiers les
+  abîmeraient.
+- Laissez une seule copie à une application qui garde ses sessions en mémoire, ou qui
+  lance elle-même des tâches à heure fixe : chaque copie les lancerait.
+- Chaque copie prend sa mémoire : deux copies à 512 Mio en demandent 1 Gio.
+- Elles sont toutes sur la même machine : elles protègent d'une application qui tombe, pas
+  d'une machine qui s'arrête.
+
+Ruche garde les 5 dernières versions de chaque service :
+
+```sh
+ruche historique blog -n maison/site              # numéro, date, auteur, ce qui a changé
+ruche revenir blog -n maison/site                 # la version d'avant
+ruche revenir blog -n maison/site --version 7     # une version précise
+```
+
+`revenir` ne touche ni aux données d'un volume, ni aux secrets, ni aux objets `config`.
+Corrigez aussi le fichier du service : le prochain `ruche apply` remet ce qu'il contient.

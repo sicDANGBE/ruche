@@ -4,12 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ruche_config::{
-    ConfigSpec, EnvValue, ImageRef, Probe, ProbeTiming, Resources, ServiceSpec, VolumeSpec,
+    ConfigSpec, EnvValue, ImageRef, Probe, ProbeTiming, Resources, ServiceSpec, SideSpec,
+    VolumeSpec,
 };
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_reconcile::{
-    DRAIN_PAUSE, Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, SecretError, Secrets,
-    service_prefix,
+    Added, DRAIN_PAUSE, Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, SecretError,
+    Secrets, service_prefix,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -25,6 +26,8 @@ struct World {
     created: Vec<(String, String)>,
     resized: Vec<(String, Cpu, Memory)>,
     epoch: u64,
+    /// Conteneurs ajoutés tombés, par morceau d'identifiant d'instance.
+    fallen: BTreeMap<String, String>,
     /// Panne à l'arrêt.
     stuck: bool,
 }
@@ -62,6 +65,7 @@ impl Driver for Fake {
         spec: &ServiceSpec,
         env: &[(String, String)],
         files: &[(String, String)],
+        added: &[Added],
         epoch: Option<u64>,
     ) -> Result<(), String> {
         let mut w = self.w();
@@ -70,6 +74,12 @@ impl Driver for Fake {
             .push(format!("create {id} epoch={epoch:?} env={env:?}"));
         if !files.is_empty() {
             w.log.push(format!("files {files:?}"));
+        }
+        for a in added {
+            w.log.push(format!(
+                "avec {} env={:?} files={:?}",
+                a.name, a.env, a.files
+            ));
         }
         w.running.insert(id.into(), RuntimeState::Running);
         Ok(())
@@ -89,6 +99,14 @@ impl Driver for Fake {
         w.log.push(format!("stop {id} grace={}", grace.as_secs()));
         w.running.insert(id.into(), RuntimeState::Exited);
         Ok(())
+    }
+    async fn tend(&self, id: &str, added: &[Added]) -> Result<(), String> {
+        let mut w = self.w();
+        w.log.push(format!("veille {id} {}", added.len()));
+        let hit = w.fallen.iter().find(|(k, _)| id.contains(k.as_str()));
+        hit.map_or(Ok(()), |(_, name)| {
+            Err(format!("conteneur `{name}` arrêté"))
+        })
     }
     async fn resize(&self, id: &str, cpu: Cpu, memory: Memory) -> Result<(), String> {
         self.w().resized.push((id.into(), cpu, memory));
@@ -190,6 +208,8 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         configs: BTreeMap::new(),
         env_from: vec![],
         start: None,
+        copies: 1,
+        containers: BTreeMap::new(),
         config_files: BTreeMap::new(),
     }
 }
@@ -1389,4 +1409,197 @@ fn the_start_probe_is_part_of_the_config_only_when_used() {
     let mut other = base.clone();
     other.probe_timing.restart_after = Duration::from_secs(5);
     assert_ne!(hash(&base), hash(&other));
+}
+
+fn many(tag: &str, copies: u32) -> [ServiceSpec; 1] {
+    let mut web = svc("web", tag);
+    web.copies = copies;
+    [web]
+}
+
+fn images(f: &Fake) -> Vec<String> {
+    let made: BTreeMap<_, _> = f.w().created.iter().cloned().collect();
+    f.running().iter().map(|i| made[i].clone()).collect()
+}
+
+/// Toujours autant d'instances annoncées que demandé, jamais plus d'une de trop.
+#[tokio::test]
+async fn an_update_replaces_copies_one_by_one() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let eps = r.endpoints();
+    run(&mut r, &many("a", 3), 0, 3).await;
+    assert_eq!(eps.borrow()["equipe/web"].len(), 3);
+    for t in 3..60 {
+        r.tick(&many("b", 3), s(t)).await;
+        assert!(eps.borrow()["equipe/web"].len() >= 3, "à {t} s");
+        assert!(f.running().len() <= 4, "à {t} s : {:?}", f.running());
+    }
+    assert_eq!(images(&f), ["sha256:b"; 3]);
+}
+
+#[tokio::test]
+async fn changing_copies_replaces_nothing() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    run(&mut r, &many("a", 2), 0, 3).await;
+    let two = f.running();
+    run(&mut r, &many("a", 3), 3, 6).await;
+    let three = f.running();
+    assert_eq!(three.len(), 3);
+    assert!(two.iter().all(|i| three.contains(i)));
+    run(&mut r, &many("a", 1), 6, 20).await;
+    assert_eq!(f.running(), three[..1]);
+    assert_eq!(r.status()["equipe/web"].ready, three[..1]);
+}
+
+/// La version n'est bonne qu'une fois toutes ses copies prêtes : la deuxième
+/// échoue, et la première ne reste pas.
+#[tokio::test]
+async fn a_copy_that_fails_brings_every_copy_back() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    run(&mut r, &many("a", 2), 0, 3).await;
+    let mut bad = many("b", 2);
+    bad[0].probe_timing.start_period = Duration::ZERO;
+    let eps = r.endpoints();
+    for t in 3..60 {
+        r.tick(&bad, s(t)).await;
+        let made = f.w().created.clone();
+        let b: Vec<_> = made.iter().filter(|c| c.1 == "sha256:b").collect();
+        if let Some((second, _)) = b.get(1) {
+            f.w().unhealthy.insert(second.clone());
+        }
+        assert!(eps.borrow()["equipe/web"].len() >= 2, "à {t} s");
+    }
+    assert_eq!(images(&f), ["sha256:a"; 2]);
+    assert!(r.status()["equipe/web"].problem);
+}
+
+/// Toutes muettes depuis trop longtemps : une seule est relancée. Les autres
+/// restent sondées, et reviennent seules.
+#[tokio::test]
+async fn silent_copies_keep_their_chance_while_one_restarts() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let mut specs = many("a", 3);
+    specs[0].probe_timing.restart_after = Duration::from_secs(20);
+    run(&mut r, &specs, 0, 3).await;
+    let before = f.running();
+    f.w().unhealthy.insert("web".into());
+    run(&mut r, &specs, 3, 60).await;
+    let kept = |f: &Fake| before.iter().filter(|i| f.running().contains(i)).count();
+    assert_eq!(kept(&f), 2, "une seule relancée");
+    f.w().unhealthy.clear();
+    run(&mut r, &specs, 60, 63).await;
+    assert_eq!(kept(&f), 2);
+    assert_eq!(r.status()["equipe/web"].ready.len(), 3);
+}
+
+#[tokio::test]
+async fn a_crashed_copy_is_made_again_while_others_serve() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = many("a", 2);
+    run(&mut r, &specs, 0, 3).await;
+    let first = f.running()[0].clone();
+    f.crash(&first);
+    r.tick(&specs, s(3)).await;
+    assert_eq!(r.endpoints().borrow()["equipe/web"].len(), 1);
+    run(&mut r, &specs, 4, 8).await;
+    assert_eq!(r.endpoints().borrow()["equipe/web"].len(), 2);
+}
+
+#[tokio::test]
+async fn a_restart_goes_through_copies_one_by_one() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = many("a", 2);
+    run(&mut r, &specs, 0, 3).await;
+    let before = f.running();
+    let (ns, name) = web();
+    r.restart(&ns, &name);
+    for t in 3..40 {
+        r.tick(&specs, s(t)).await;
+        assert!(r.endpoints().borrow()["equipe/web"].len() >= 2, "à {t} s");
+    }
+    assert_eq!(f.running().len(), 2);
+    assert!(f.running().iter().all(|i| !before.contains(i)));
+}
+
+fn unlock(v: &Vault) {
+    *v.0.lock().unwrap() = Some([("cle".to_owned(), "42".to_owned())].into());
+}
+
+fn with_cache(name: &str, tag: &str) -> ServiceSpec {
+    let mut s = svc(name, tag);
+    let cache = SideSpec {
+        image: s.image.clone(),
+        resources: s.resources,
+        image_exceptions: vec![],
+        probe_tcp: Some(6379),
+        command: None,
+        args: None,
+        tmpfs: vec![],
+        env: [("CLE".to_owned(), EnvValue::Secret("cle".parse().unwrap()))].into(),
+        secret_files: BTreeMap::new(),
+        volumes: BTreeMap::new(),
+        configs: BTreeMap::new(),
+        config_files: BTreeMap::new(),
+    };
+    s.containers.insert("cache".parse().unwrap(), cache);
+    s
+}
+
+#[tokio::test]
+async fn an_added_container_gets_its_own_secrets_and_only_them() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [with_cache("web", "a")];
+    r.tick(&specs, s(0)).await;
+    assert!(f.running().is_empty(), "verrouillé : rien ne part");
+    unlock(&v);
+    r.tick(&specs, s(1)).await;
+    let log = f.log();
+    assert!(
+        log[0].starts_with("create ") && log[0].ends_with("env=[]"),
+        "{log:?}"
+    );
+    assert_eq!(log[1], "avec cache env=[(\"CLE\", \"42\")] files=[]");
+}
+
+#[tokio::test]
+async fn changing_an_added_container_replaces_the_instance() {
+    let (f, v) = (Fake::default(), Vault::default());
+    unlock(&v);
+    let mut r = new(&f, &v);
+    let mut web = with_cache("web", "a");
+    r.tick(&[web.clone()], s(0)).await;
+    r.tick(&[web.clone()], s(1)).await;
+    assert_eq!(f.w().created.len(), 1);
+    let cache = web.containers.values_mut().next().unwrap();
+    cache.resources.memory = Memory(99 * MIB);
+    r.tick(&[web.clone()], s(2)).await;
+    assert_eq!(f.w().created.len(), 2);
+}
+
+#[tokio::test]
+async fn a_fallen_container_is_reported_while_the_service_goes_on() {
+    let (f, v) = (Fake::default(), Vault::default());
+    unlock(&v);
+    let mut r = new(&f, &v);
+    let specs = [with_cache("web", "a"), svc("seul", "a")];
+    for t in 0..3 {
+        r.tick(&specs, s(t)).await;
+    }
+    assert!(f.log().iter().any(|l| l.starts_with("veille web-")));
+    f.w().fallen.insert("web-".into(), "cache".into());
+    r.tick(&specs, s(3)).await;
+    let st = &r.status()["equipe/web"];
+    assert_eq!(st.message.as_deref(), Some("conteneur `cache` arrêté"));
+    assert!(st.problem && st.ready.len() == 1);
+    f.w().fallen.clear();
+    r.tick(&specs, s(4)).await;
+    assert_eq!(r.status()["equipe/web"].message, None);
+    assert!(!f.log().iter().any(|l| l.starts_with("veille seul-")));
 }

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::server::{ApiContext, Body, coded, error, json_body, platform, verb_check};
+use crate::services::{cpu_promised_to, promised_to};
 
 /// Un disque en panne ne retient pas l'appelant plus longtemps.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -111,7 +112,8 @@ pub(crate) async fn read(ctx: &ApiContext, id: &Identity, query: &str) -> Respon
         );
     }
     let vues = ctx.operator.services().unwrap_or_default();
-    let limites: Vec<_> = specs.iter().map(|s| s.resources).collect();
+    let limite = |s| (cpu_promised_to(s), promised_to(s));
+    let limites: Vec<_> = specs.iter().map(limite).collect();
     let noms: Vec<_> = specs
         .iter()
         .map(|s| (s.namespace.clone(), s.name.clone()))
@@ -135,7 +137,7 @@ pub(crate) async fn read(ctx: &ApiContext, id: &Identity, query: &str) -> Respon
         .iter()
         .zip(limites)
         .zip(mesures)
-        .map(|(((ns, nom), r), m)| {
+        .map(|(((ns, nom), (cpu, memoire)), m)| {
             let vue = vues.get(&format!("{ns}/{nom}"));
             json!({
                 "namespace": ns,
@@ -143,8 +145,8 @@ pub(crate) async fn read(ctx: &ApiContext, id: &Identity, query: &str) -> Respon
                 "pretes": vue.map_or(0, |v| v.ready),
                 "attend": vue.is_some_and(|v| v.message.is_some()),
                 "arrete": state.stopped(ns, nom).is_some(),
-                "cpu_max": r.cpu.0,
-                "memoire_max": r.memory.0,
+                "cpu_max": cpu,
+                "memoire_max": memoire,
                 "mesure": m,
             })
         })
