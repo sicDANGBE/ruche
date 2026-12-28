@@ -3,6 +3,7 @@
 
 mod admin;
 mod aide;
+mod alerte;
 mod cible;
 mod cle;
 mod complete;
@@ -346,6 +347,26 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
         /// Namespace, projets compris.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prévient votre téléphone quand quelque chose ne va pas.
+    ///
+    /// Ruche se contrôle toutes les 5 minutes : disque, câble, mémoire, services,
+    /// certificats, verrou, machines absentes. Il envoie ce qui apparaît et ce
+    /// qui est réglé à une adresse HTTPS : ntfy, Discord, Slack, ou tout outil
+    /// qui reçoit du JSON (n8n). Le message ne porte que la machine, le code et
+    /// le titre du problème. Sans action : ce qui est réglé.
+    #[command(after_help = "Exemples :
+  sudo ruche alerte set                      demande l'adresse, sans l'afficher
+  sudo ruche alerte set --sans W1660         sauf les machines absentes, si l'une s'éteint le soir
+  sudo ruche alerte essai                    envoie un message tout de suite
+  sudo ruche alerte retirer")]
+    Alerte {
+        /// Que faire.
+        #[command(subcommand)]
+        action: Option<AlerteAction>,
         /// Sortie JSON.
         #[arg(long)]
         json: bool,
@@ -972,6 +993,24 @@ pub enum SecretAction {
     },
 }
 
+/// Actions de `ruche alerte`.
+#[derive(Debug, Subcommand)]
+pub enum AlerteAction {
+    /// Règle l'adresse à prévenir, lue sans l'afficher ou sur l'entrée standard.
+    Set {
+        /// Forme des messages ; sans elle, devinée d'après l'adresse.
+        #[arg(long, value_name = "FORME", value_parser = ["ntfy", "discord", "slack", "json"])]
+        forme: Option<String>,
+        /// Code à taire ; à répéter pour plusieurs.
+        #[arg(long, value_name = "CODE")]
+        sans: Vec<String>,
+    },
+    /// Envoie un message d'essai.
+    Essai,
+    /// Oublie l'adresse : plus aucun message.
+    Retirer,
+}
+
 /// Actions sur les images.
 #[derive(Debug, Subcommand)]
 pub enum ImageAction {
@@ -1480,6 +1519,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         Commande::Status { namespace, json } => {
             status::status(&api, namespace.as_deref(), *json).await
         }
+        Commande::Alerte { action, json } => alerte::run(&api, action.as_ref(), *json).await,
         Commande::Monitor {
             service,
             namespace,

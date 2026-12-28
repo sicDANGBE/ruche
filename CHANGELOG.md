@@ -166,6 +166,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `sudo ruche doctor --cluster` examine toutes les machines reliées depuis une seule, et
   `sudo ruche test reseau --cluster` fait joindre vos sites par les autres, comme un visiteur.
   [Guide](docs/guide-sante.md#toutes-les-machines-à-la-fois).
+- `sudo ruche alerte set` prévient votre téléphone (ntfy, Discord, Slack, ou tout outil qui reçoit
+  du JSON) quand un problème apparaît ou est réglé, quand Ruche attend `ruche unlock` et quand une
+  autre machine ne répond plus. [Guide](docs/guide-sante.md#être-prévenu-sur-son-téléphone).
 - **Envoyer tout un dossier d'un coup, ou rien** : `ruche apply -f maison --ensemble maison`.
   Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
   `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est

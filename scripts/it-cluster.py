@@ -51,6 +51,25 @@ os.environ["RUCHE_TEST_ELECTION"] = "3000"
 SITES = {"photos": "dsm01", "blog": "pc", "vitrine": "ionos"}
 os.environ["RUCHE_TEST_AMONTS"] = ",".join(
     [*(f"maison/{s}=127.0.0.1" for s in SITES), "atelier/forge=127.0.0.1"])
+# Un tour de contrôle toutes les 3 s au lieu de 5 min.
+os.environ["RUCHE_TEST_RONDE"] = "3"
+# Ce que reçoit le téléphone : l'adresse demandée, puis le message.
+TELEPHONE = """
+import http.server, json, ssl, sys
+class R(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        corps = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        print(json.dumps({"chemin": self.path, "priorite": self.headers["Priority"], "corps": corps}), flush=True)
+        self.send_response(204 if self.path == "/jeton-secret" else 404)
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+s = http.server.ThreadingHTTPServer(("0.0.0.0", 8443), R)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+c.load_cert_chain(sys.argv[1], sys.argv[2])
+s.socket = c.wrap_socket(s.socket, server_side=True)
+s.serve_forever()
+"""
 SERVEUR = """
 import http.server, sys
 class R(http.server.BaseHTTPRequestHandler):
@@ -81,7 +100,7 @@ def nommer(adresse):
     for m in ADRESSES:
         os.makedirs(f"/etc/netns/{P}{m}", exist_ok=True)
         with open(f"/etc/netns/{P}{m}/hosts", "w", encoding="utf-8") as f:
-            f.write("127.0.0.1 localhost\n" + "".join(f"{adresse} {s}.example.org\n" for s in [*SITES, "photos-tls"]))
+            f.write("127.0.0.1 localhost\n203.0.113.20 ntfy.example.org\n" + "".join(f"{adresse} {s}.example.org\n" for s in [*SITES, "photos-tls"]))
 
 
 def reseau():
@@ -385,6 +404,78 @@ def sante():
     dire("doctor, test reseau et monitor voient les trois machines ; le témoin n'apprend qu'un mot")
 
 
+def telephone():
+    """Une autorité d'essai, que les démons acceptent en plus de celles du système."""
+    d = f"{DOSSIER}/telephone"
+    os.makedirs(d)
+    sh(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=essai "
+       f"-addext basicConstraints=critical,CA:TRUE -keyout {d}/ca.key -out {d}/ca.pem")
+    sh(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=ntfy "
+       f"-CA {d}/ca.pem -CAkey {d}/ca.key -addext basicConstraints=critical,CA:FALSE "
+       f"-addext subjectAltName=DNS:ntfy.example.org -keyout {d}/cle.pem -out {d}/cert.pem")
+    sh(f"cat /etc/ssl/certs/ca-certificates.crt {d}/ca.pem > {d}/toutes.pem")
+    os.environ["SSL_CERT_FILE"] = f"{d}/toutes.pem"
+
+
+def alerte():
+    d = f"{DOSSIER}/telephone"
+    dans("net", "ip addr add 203.0.113.20/24 dev internet")
+    with open(f"{d}/recu", "w", encoding="utf-8") as f:
+        serveurs.append(subprocess.Popen(
+            ["ip", "netns", "exec", P + "net", "python3", "-c", TELEPHONE, f"{d}/cert.pem", f"{d}/cle.pem"], stdout=f))
+
+    def recus():
+        with open(f"{d}/recu", encoding="utf-8") as f:
+            return [json.loads(l) for l in f]
+
+    def regler(adresse, *args):
+        return sh(f"{' '.join(commande('dsm01'))} alerte set {' '.join(args)}", entree=adresse, code=None)
+
+    def recu(*mots):
+        return any(all(m in r["corps"] for m in mots) for r in recus())
+
+    dit = regler("http://ntfy.example.org/x")
+    assert "commencer par https://" in dit, dit
+    regler("https://ntfy.example.org:8443/mauvais")
+    essai = lambda: sh(f"{' '.join(commande('dsm01'))} alerte essai", code=None)
+    attendre("le téléphone refuse", lambda: "ntfy.example.org refuse cette adresse (404)" in essai())
+    assert "mauvais" not in essai()
+    dit = regler("https://ntfy.example.org:8443/jeton-secret")
+    assert "ntfy.example.org (ntfy)" in dit and "jeton" not in dit, dit
+    assert "✓" in essai()
+    assert recu("dsm01", "essai de `ruche alerte`"), recus()
+
+    tuer("pc")
+    t = attendre("pc absent est annoncé", lambda: recu("pc est absent", "W1660"), 90)
+    # Le téléphone est injoignable : le message attend.
+    dans("net", "ip addr del 203.0.113.20/24 dev internet")
+    demarrer("pc")
+    voit("dsm01", *ADRESSES, delai=70)
+    attendre("un message attend", lambda: "en attente" in ruche("dsm01", "alerte"), 60)
+    dans("net", "ip addr add 203.0.113.20/24 dev internet")
+    attendre("son retour est annoncé", lambda: recu("✓ réglé : pc est absent"), 60)
+
+    # Verrouillé, l'alerte part quand même.
+    tuer("dsm01")
+    demarrer("dsm01")
+    attendre("le verrou est annoncé", lambda: recu("✗ Ruche est verrouillé (R1611)"), 60)
+    assert any(r["priorite"] == "high" for r in recus()), recus()
+    sh(f"{' '.join(commande('dsm01'))} unlock", entree="\n".join(parts["dsm01"][:2]))
+    attendre("le déverrouillage aussi", lambda: recu("✓ réglé : Ruche est verrouillé"), 60)
+
+    ruche("dsm01", "alerte", "retirer")
+    assert "Aucune alerte" in ruche("dsm01", "alerte")
+    for ou in [f"{DOSSIER}/dsm01.log", *[os.path.join(a, x) for a, _, l in os.walk(f"{DOSSIER}/dsm01") for x in l if not x.endswith(".sock")]]:
+        with open(ou, "rb") as f:
+            assert b"jeton-secret" not in f.read(), f"l'adresse est dans {ou}"
+    for m in ADRESSES:
+        voit(m, *ADRESSES, delai=70)
+    mene("dsm01", delai=90)
+    for r in recus():
+        print("--", r["corps"].replace("\n", "\n   "), flush=True)
+    dire(f"alertes : pc absent annoncé en {t:.0f} s, son retour, le verrou ; l'adresse n'est écrite nulle part ailleurs")
+
+
 def administrer():
     """De l'extérieur, par le 443 : l'entrée d'ionos, à part, passe la personne à `ruche`."""
     env = {**os.environ, "HOME": DOSSIER, "XDG_RUNTIME_DIR": f"{DOSSIER}/run"}
@@ -619,12 +710,14 @@ def ranger():
 try:
     reseau()
     separer()
+    telephone()
     for machine in ADRESSES:
         demarrer(machine)
     relier()
     sites()
     inconnu_dehors()
     sante()
+    alerte()
     administrer()
     coupure()
     arret_brutal()

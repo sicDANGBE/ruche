@@ -356,7 +356,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         // Lire.
         (
             "GET",
-            ["status" | "sante" | "mesures" | "journal" | "watch"]
+            ["status" | "sante" | "mesures" | "alerte" | "journal" | "watch"]
             | ["sauvegarde" | "disques" | "noeuds"]
             | ["acces", "exterieur"]
             | ["audit"]
@@ -398,8 +398,11 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["images", "harden"]
             | ["debug", .., "signal" | "session" | "capture" | "revocation"]
             | ["sauvegarde", "lancer"]
-            | ["disques", _, "mesurer" | "accepter"],
-        ) => Exige::Code(SESSION),
+            | ["disques", _, "mesurer" | "accepter"]
+            | ["alerte", "essai"],
+        )
+        // Où partent les alertes de cette machine.
+        | ("PUT" | "DELETE", ["alerte"]) => Exige::Code(SESSION),
         _ => Exige::Inconnue,
     }
 }
