@@ -29,7 +29,7 @@ use ruche_api::{
     Trail, Tuyau, Verifie,
 };
 use ruche_audit::{AuditEntry, AuditError, Outcome};
-use ruche_config::{Kind, Object, ServiceSpec};
+use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath};
 use ruche_lien::{
     Annuaire, Attente, Carte, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service,
@@ -1479,7 +1479,7 @@ impl Cluster {
     /// dans l'état d'avant, et le cluster lui en donnerait une autre.
     fn a_des_copies(&self) -> Option<&'static str> {
         let etat = self.state.read();
-        if !etat.list(Kind::Disque, None).is_empty() {
+        if !etat.list(ruche_config::Kind::Disque, None).is_empty() {
             return Some("un disque de sauvegarde");
         }
         crate::keyring::a_une_copie(&etat).then_some("une clé de copie")
@@ -1863,13 +1863,9 @@ impl Cluster {
         perdu: impl Fn(&ServiceSpec) -> bool,
     ) -> (Vec<Command>, Vec<String>) {
         let etat = self.state.read();
-        let services = etat.list(Kind::Service, None);
         let mut out = (Vec::new(), Vec::new());
-        for v in services {
-            if let Object::Service(s) = &v.value
-                && s.is_stateful()
-                && perdu(s)
-            {
+        for s in etat.programmes(None) {
+            if s.is_stateful() && perdu(s) {
                 out.0.push(Command::stop(&s.namespace, &s.name, par));
                 out.1.push(format!("{}/{}", s.namespace, s.name));
             }
@@ -1880,14 +1876,9 @@ impl Cluster {
     /// Services dont la machine n'est pas dans ce registre.
     fn absents(&self, r: &Registre) -> Vec<String> {
         let etat = self.state.read();
-        let services = etat.list(Kind::Service, None).into_iter();
-        services
-            .filter_map(|v| match &v.value {
-                Object::Service(s) if r.place(s.node.as_ref()).is_none() => {
-                    Some(format!("{}/{}", s.namespace, s.name))
-                }
-                _ => None,
-            })
+        let tous = etat.programmes(None);
+        tous.filter(|s| r.place(s.node.as_ref()).is_none())
+            .map(|s| format!("{}/{}", s.namespace, s.name))
             .collect()
     }
 

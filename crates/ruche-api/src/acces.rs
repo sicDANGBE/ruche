@@ -389,7 +389,8 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         (
             "POST",
             ["apply" | "ensemble"]
-            | ["restart" | "stop" | "start" | "revenir" | "load" | "secrets" | "restaurer", ..]
+            | ["restart" | "stop" | "start" | "lancer" | "revenir", ..]
+            | ["load" | "secrets" | "restaurer", ..]
             | ["images", "harden"]
             | ["debug", .., "signal" | "session" | "capture" | "revocation"]
             | ["sauvegarde", "lancer"]

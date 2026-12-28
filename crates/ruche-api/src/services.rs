@@ -20,7 +20,7 @@ use hyper::{Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
-use ruche_core::{Name, NamespacePath, human};
+use ruche_core::{EtatTache, Name, NamespacePath, human};
 use ruche_journal::Level;
 use ruche_state::{Command, Placement, StateError, Store};
 use serde_json::{Value, json};
@@ -117,6 +117,12 @@ pub trait Operator: Send + Sync {
     fn previous_log(&self, ns: &NamespacePath, service: &Name) -> Option<LogFile>;
     /// Demande des instances neuves.
     fn restart(&self, ns: &NamespacePath, service: &Name);
+    /// Tâches de cette machine, par `namespace/nom`.
+    fn taches(&self) -> BTreeMap<String, EtatTache> {
+        BTreeMap::new()
+    }
+    /// Demande l'exécution immédiate d'une tâche.
+    fn lancer(&self, _ns: &NamespacePath, _tache: &Name) {}
     /// Instances prêtes d'un service.
     fn ready(&self, _ns: &NamespacePath, _service: &Name) -> Vec<String> {
         vec![]
@@ -164,17 +170,42 @@ impl Operator for NoOperator {
     fn restart(&self, _ns: &NamespacePath, _service: &Name) {}
 }
 
-/// Services que l'appelant peut lire, avec leur état.
-pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
+/// Services que l'appelant peut lire, puis tâches, avec leur état.
+pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> (Vec<Value>, Vec<Value>) {
     let views = ctx.operator.services();
     // Avant l'état : elles le lisent aussi.
     let mut alertes = ctx.sauvegardes.alertes();
     let ailleurs = ctx.noeuds.etats().await;
     let state = ctx.state.read();
     let placement = ctx.state.placement(&state);
-    let keys = state.list(Kind::Service, None).into_iter();
-    keys.map(|v| (v.value.key(), &v.value))
-        .filter(|(k, _)| verb_check(id, Verb::Read, k).is_ok())
+    let lisibles = |kind| {
+        let keys = state.list(kind, None).into_iter();
+        keys.map(|v| (v.value.key(), &v.value))
+            .filter(|(k, _)| verb_check(id, Verb::Read, k).is_ok())
+    };
+    let ici = ctx.operator.taches();
+    let taches = lisibles(Kind::Tache).map(|(k, o)| {
+        let (machine, _) = machines(&placement, &state, o);
+        let nom = format!("{}/{}", k.namespace, k.name);
+        // Seule, ou avant le premier relevé : ce que cette machine en sait.
+        let recu = machine.as_ref().and_then(|m| ailleurs.get(m));
+        let seule = machine.is_none() || ailleurs.is_empty();
+        let etat = match seule {
+            true => ici.get(&nom),
+            false => recu.and_then(|r| r.etat.taches.get(&nom)),
+        };
+        json!({
+            "namespace": k.namespace,
+            "nom": k.name,
+            "machine": machine,
+            "arrete": state.stopped(&k.namespace, &k.name),
+            "etat": etat,
+            "vu_il_y_a": recu.and_then(|r| r.il_y_a),
+            "invisible": !seule && recu.is_none(),
+        })
+    });
+    let taches = taches.collect();
+    let services = lisibles(Kind::Service)
         .map(|(k, o)| {
             let (machine, quitte) = machines(&placement, &state, o);
             let nom = format!("{}/{}", k.namespace, k.name);
@@ -200,7 +231,8 @@ pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
                 "invisible": vues.invisible,
             })
         })
-        .collect()
+        .collect();
+    (services, taches)
 }
 
 fn copies(o: &Object) -> u32 {
@@ -272,7 +304,7 @@ impl Vues {
 /// Machine d'un service, et celle qu'il quitte s'il est en train d'en changer.
 /// Rien hors d'un cluster.
 fn machines(p: &Placement, etat: &Store, o: &Object) -> (Option<String>, Option<String>) {
-    let (Placement::Cluster { registre, .. }, Object::Service(s)) = (p, o) else {
+    let (Placement::Cluster { registre, .. }, Some(s)) = (p, o.programme()) else {
         return (None, None);
     };
     let nom = |id| registre.numero(id).map(|m| m.nom.to_string());
@@ -318,25 +350,45 @@ pub(crate) async fn allowed(
         return Err(crate::server::error(StatusCode::FORBIDDEN, r, None));
     }
     if stored(ctx, key).is_none() {
+        let homonyme = ctx.state.read().cle_programme(&key.namespace, &key.name);
+        let (n, ns) = (&key.name, &key.namespace);
+        let aide = match homonyme.map(|k| k.kind) {
+            Some(Kind::Tache) => format!("c'est une tâche : `ruche tache {n} -n {ns}`"),
+            Some(k) => format!("c'est un {k} : `ruche status -n {ns}`"),
+            None => format!("ceux qui sont déclarés : `ruche get {}`", key.kind),
+        };
         return Err(coded(
             StatusCode::NOT_FOUND,
             "R1301",
             format!("`{key}` n'existe pas"),
-            Some("services déclarés : `ruche get service`"),
+            Some(&aide),
         ));
     }
     Ok(())
 }
 
-/// `POST /v1/restart/<namespace>/<service>`
+/// Clé du service ou de la tâche de ce nom.
+fn programme(ctx: &ApiContext, ns: &NamespacePath, name: &Name) -> ObjectKey {
+    let connue = ctx.state.read().cle_programme(ns, name);
+    connue.unwrap_or_else(|| key(ns, name))
+}
+
+/// `POST /v1/restart/<namespace>/<service>`, et `POST /v1/lancer/…` pour une
+/// tâche.
 pub(crate) async fn restart(
     ctx: &ApiContext,
     id: &Identity,
+    kind: Kind,
     ns: &NamespacePath,
     name: &Name,
 ) -> Response<Body> {
-    let key = key(ns, name);
-    if let Err(r) = allowed(ctx, id, Verb::Write, "restart", &key).await {
+    let key = ObjectKey {
+        kind,
+        ..key(ns, name)
+    };
+    let tache = kind == Kind::Tache;
+    let action = if tache { "lancer" } else { "restart" };
+    if let Err(r) = allowed(ctx, id, Verb::Write, action, &key).await {
         return r;
     }
     if ctx.state.read().stopped(ns, name).is_some() {
@@ -351,20 +403,33 @@ pub(crate) async fn restart(
         Ok(m) => m,
         Err(r) => return *r,
     };
-    if let Err(e) = record(ctx, id, "restart", &key.to_string(), Outcome::Ok).await {
+    let etats = ctx.operator.taches();
+    let etat = etats.get(&format!("{ns}/{name}")).filter(|_| tache);
+    if la_bas.is_none() && etat.is_some_and(|e| e.en_cours.is_some()) {
+        return coded(
+            StatusCode::CONFLICT,
+            "R1311",
+            format!("`{key}` tourne déjà"),
+            Some(&format!(
+                "attendez sa fin, ou arrêtez-la : `ruche stop {name} -n {ns}`, puis `ruche start`"
+            )),
+        );
+    }
+    if let Err(e) = record(ctx, id, action, &key.to_string(), Outcome::Ok).await {
         return unavailable(&e);
     }
     match &la_bas {
+        None if tache => ctx.operator.lancer(ns, name),
         None => ctx.operator.restart(ns, name),
         Some(machine) => {
             let par = id.person.as_ref().map_or(id.name.as_str(), Name::as_str);
             if let Err(e) = ctx.noeuds.relancer(machine, ns, name, par).await {
-                note(ctx, id, "restart", &key.to_string(), Outcome::Erreur).await;
+                note(ctx, id, action, &key.to_string(), Outcome::Erreur).await;
                 return crate::noeud::refus(&e);
             }
         }
     }
-    ruche_journal::info!("{key} : relance demandée par {}", id.name);
+    ruche_journal::info!("{key} : lancement demandé par {}", id.name);
     json_body(
         StatusCode::OK,
         json!({ "key": key.to_string(), "machine": la_bas }),
@@ -380,7 +445,7 @@ pub(crate) async fn stop_or_start(
     ns: &NamespacePath,
     name: &Name,
 ) -> Response<Body> {
-    let key = key(ns, name);
+    let key = programme(ctx, ns, name);
     let (action, done) = match stop {
         true => ("stop", "arrêté"),
         false => ("start", "relancé"),
@@ -424,7 +489,7 @@ fn sur(ctx: &ApiContext, key: &ObjectKey) -> Result<Option<String>, Box<Response
     let Placement::Cluster { moi, registre } = ctx.state.placement(&etat) else {
         return Ok(None);
     };
-    let Some(Object::Service(s)) = etat.get(key).map(|v| &v.value) else {
+    let Some(s) = etat.get(key).and_then(|v| v.value.programme()) else {
         return Ok(None);
     };
     let Some(m) = registre.place(s.node.as_ref()) else {
@@ -469,10 +534,8 @@ pub(crate) fn ailleurs(
 /// Vrai si cette machine fait tourner ce service.
 fn lance_ici(ctx: &ApiContext, key: &ObjectKey) -> bool {
     let etat = ctx.state.read();
-    match etat.get(key).map(|v| &v.value) {
-        Some(Object::Service(s)) => ctx.state.placement(&etat).lance(&etat, s),
-        _ => false,
-    }
+    let s = etat.get(key).and_then(|v| v.value.programme());
+    s.is_some_and(|s| ctx.state.placement(&etat).lance(&etat, s))
 }
 
 /// Rappel à qui redéclare un service arrêté.
@@ -482,8 +545,7 @@ pub(crate) fn still_stopped(
     name: &Name,
 ) -> Option<Diagnostic> {
     ctx.state.read().stopped(ns, name)?;
-    let msg =
-        format!("le service `{name}` est arrêté : cette déclaration est gardée sans le lancer");
+    let msg = format!("`{name}` est arrêté : cette déclaration est gardée sans le lancer");
     Some(
         Diagnostic::warning("W0243", msg)
             .help(format!("pour le lancer : `ruche start {name} -n {ns}`")),
@@ -527,15 +589,11 @@ pub(crate) fn overpromised(
         }
         _ => ctx.operator.memory()?,
     };
-    let before = match avant.get(&key(&new.namespace, &new.name)).map(|v| &v.value) {
-        Some(Object::Service(s)) => promised_to(s),
-        _ => 0,
-    };
+    let before = avant.cle_programme(&new.namespace, &new.name);
+    let before = before.and_then(|k| avant.get(&k)?.value.programme());
+    let before = before.map_or(0, promised_to);
     let mut others = 0u64;
-    for v in state.list(Kind::Service, None) {
-        let Object::Service(s) = &v.value else {
-            continue;
-        };
+    for s in state.programmes(None) {
         let autre = s.namespace != new.namespace || s.name != new.name;
         if autre
             && places.de(state, s).and_then(|p| p.machine) == sur
@@ -862,7 +920,7 @@ pub(crate) async fn logs(
     name: &Name,
     brute: &str,
 ) -> Response<Body> {
-    let key = key(ns, name);
+    let key = programme(ctx, ns, name);
     if let Err(r) = allowed(ctx, &who(), Verb::Read, "logs", &key).await {
         return r;
     }

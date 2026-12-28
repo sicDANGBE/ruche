@@ -8,7 +8,7 @@ use ruche_api::{
     Historique, Live, LogFile, MesureMachine, MesureService, OpenError, Operator, ServiceView,
 };
 use ruche_config::ServiceSpec;
-use ruche_core::{Name, NamespacePath};
+use ruche_core::{EtatTache, Name, NamespacePath};
 use ruche_debug::trame::Trame;
 use ruche_reconcile::{InstanceState, ServiceStatus};
 use ruche_runtime::{Input, Program};
@@ -26,6 +26,9 @@ pub struct NodeOperator {
     driver: RuntimeDriver,
     status: Mutex<BTreeMap<String, ServiceStatus>>,
     restarts: Mutex<BTreeSet<(NamespacePath, Name)>>,
+    taches: Mutex<BTreeMap<String, EtatTache>>,
+    /// Tâches à lancer tout de suite.
+    lancements: Mutex<BTreeSet<(NamespacePath, Name)>>,
     /// Avertissements sur les volumes, par service.
     volumes: Mutex<BTreeMap<String, Vec<String>>>,
     loads: Loads,
@@ -69,6 +72,8 @@ impl NodeOperator {
             entree,
             status: Mutex::default(),
             restarts: Mutex::default(),
+            taches: Mutex::default(),
+            lancements: Mutex::default(),
             volumes: Mutex::default(),
             loads: Loads::default(),
             certificats,
@@ -85,6 +90,16 @@ impl NodeOperator {
         }
         drop(m);
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    }
+
+    /// Publie l'état des tâches.
+    pub fn publier_taches(&self, etats: BTreeMap<String, EtatTache>) {
+        *self.taches.lock().unwrap_or_else(|e| e.into_inner()) = etats;
+    }
+
+    /// Tâches à lancer, demandées depuis le dernier tour.
+    pub fn take_lancements(&self) -> BTreeSet<(NamespacePath, Name)> {
+        std::mem::take(&mut *self.lancements.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Regarde la place des volumes ; renvoie les avertissements nouveaux.
@@ -233,6 +248,16 @@ impl Operator for NodeOperator {
     fn restart(&self, ns: &NamespacePath, service: &Name) {
         let mut r = self.restarts.lock().unwrap_or_else(|e| e.into_inner());
         r.insert((ns.clone(), service.clone()));
+    }
+
+    fn taches(&self) -> BTreeMap<String, EtatTache> {
+        let taches = self.taches.lock().unwrap_or_else(|e| e.into_inner());
+        taches.clone()
+    }
+
+    fn lancer(&self, ns: &NamespacePath, tache: &Name) {
+        let mut l = self.lancements.lock().unwrap_or_else(|e| e.into_inner());
+        l.insert((ns.clone(), tache.clone()));
     }
 
     fn ready(&self, ns: &NamespacePath, service: &Name) -> Vec<String> {

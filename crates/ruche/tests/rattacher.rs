@@ -78,11 +78,6 @@ fn ensemble(a: &Machine, b: &Machine) {
     }
 }
 
-fn nom(a: &Machine) -> String {
-    let n = a.noeuds().into_iter().find(|n| n["ici"] == true).unwrap();
-    n["nom"].as_str().unwrap().to_owned()
-}
-
 fn souci(m: &Machine, de: &str) -> Option<String> {
     let n = m.noeuds().into_iter().find(|n| n["nom"] == de)?;
     n["souci"].as_str().map(str::to_owned)

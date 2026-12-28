@@ -10,7 +10,7 @@ use hyper::{Request, Response, StatusCode};
 use ruche_audit::{AuditError, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::Kind;
-use ruche_core::{Name, NamespacePath};
+use ruche_core::{EtatTache, Name, NamespacePath};
 use ruche_state::{Command, StateError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -199,6 +199,9 @@ pub struct Exclusion {
 pub struct EtatMachine {
     /// État par `namespace/nom` ; `None` : elle ne lance aucun conteneur.
     pub services: Option<BTreeMap<String, ServiceView>>,
+    /// Ses tâches, par `namespace/nom`.
+    #[serde(default)]
+    pub taches: BTreeMap<String, EtatTache>,
     /// Sa mémoire, en octets.
     pub memoire: Option<u64>,
     /// Ses sites mal protégés par le DNS.

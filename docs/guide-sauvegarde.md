@@ -286,6 +286,7 @@ copies et les essais de restauration automatiques. Donc :
   [quoi faire](reference-sauvegarde.md#des-parts-ont-été-volées).
 - Sans la clé, on voit le nombre, la taille et la date des fichiers du dépôt, et le nom de la machine.
 - Un dossier de plus de 200 000 fichiers n'est pas copié ; la copie est alors marquée incomplète.
+- Les volumes d'une `tache` ne sont pas copiés : gardez dans un service ce qui doit revenir.
 - Tubes et sockets ne sont pas copiés : les applications les recréent.
 
 **La latence** : `sudo ruche disque` montre le temps d'une écriture confirmée. Au-delà de 10 ms sur
