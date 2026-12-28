@@ -201,7 +201,6 @@ fn cles_enveloppees(etat: &Snapshot) -> Vec<String> {
 /// Rend à la clé maître l'état d'une copie, fait par [`Keyring::pour_copie`].
 /// `cle` est la clé de copie de `machine`, tirée du `ruche.cle` du dépôt ; `maitre`
 /// vient de 2 parts. Une clé qui ne s'ouvre pas arrête tout.
-#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
 pub fn depuis_copie(
     mut etat: Snapshot,
     machine: u64,

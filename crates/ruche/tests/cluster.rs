@@ -1,5 +1,8 @@
 //! `ruche node` et `ruche join` entre vrais démons, sans conteneurs.
 
+#[path = "restaurer_cluster/mod.rs"]
+mod restaurer;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};

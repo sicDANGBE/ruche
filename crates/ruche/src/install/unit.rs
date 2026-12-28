@@ -4,6 +4,8 @@ use std::path::Path;
 
 use ruche_cli::InstallArgs;
 
+use crate::coffre::machine::Reglages;
+
 /// Unité livrée avec le binaire.
 pub const SERVICE: &str = include_str!("../../../../packaging/ruche.service");
 pub const UNITS: &str = "/etc/systemd/system";
@@ -117,6 +119,33 @@ impl Settings {
         self.set("--miroir", &a.miroirs)
     }
 
+    /// Reprend les options d'un autre serveur, sauf une adresse qui n'est pas d'ici.
+    /// Rend ce qui n'est pas repris.
+    pub fn reprendre(
+        &mut self,
+        r: &Reglages,
+        racine: Option<String>,
+    ) -> Result<Vec<String>, String> {
+        let mut dits = vec![];
+        for (option, voulue) in [("--https", &r.https), ("--http", &r.http)] {
+            let ici = voulue
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| std::net::TcpListener::bind((a.ip(), 0)).is_ok());
+            match ici {
+                true => self.set(option, std::slice::from_ref(voulue))?,
+                false => dits.push(format!(
+                    "l'ancien serveur écoutait sur `{option} {voulue}`, une adresse que celui-ci n'a pas : `ruche install {option} …` en donne une autre"
+                )),
+            }
+        }
+        let un = |v: &Option<String>| v.iter().cloned().collect::<Vec<_>>();
+        self.set("--acme-contact", &un(&r.acme_contact))?;
+        self.set("--acme-annuaire", std::slice::from_ref(&r.acme_annuaire))?;
+        self.set("--acme-racine", &un(&racine))?;
+        self.set("--miroir", &r.miroirs)?;
+        Ok(dits)
+    }
+
     /// Le complément d'unité qui porte ces réglages.
     pub fn render(&self) -> String {
         let args = self.0.iter().map(|(k, v)| format!(" {k} {v}"));
@@ -227,6 +256,35 @@ mod tests {
         assert_eq!(again.get("--http"), Some("0.0.0.0:8880"));
         let text = again.render();
         assert!(text.contains("--miroir n=https://m") && !text.contains("5000"));
+    }
+
+    #[test]
+    fn settings_of_a_lost_server_come_back() {
+        let r = Reglages {
+            https: "0.0.0.0:8443".into(),
+            http: "192.0.2.7:80".into(),
+            miroirs: vec!["x=https://m".into()],
+            acme_annuaire: "https://ca/dir".into(),
+            acme_contact: None,
+            acme_racine: Some("PEM".into()),
+            cgroup: "/ailleurs".into(),
+        };
+        let mut s = Settings::default();
+        let dits = s.reprendre(&r, Some("/var/lib/ruche/acme-racine.pem".into()));
+        let dits = dits.unwrap();
+        assert!(
+            dits.len() == 1 && dits[0].contains("192.0.2.7:80"),
+            "{dits:?}"
+        );
+        assert_eq!(s.get("--https"), Some("0.0.0.0:8443"));
+        assert_eq!(s.get("--http"), Some("0.0.0.0:80"));
+        assert_eq!(s.get("--miroir"), Some("x=https://m"));
+        assert_eq!(
+            s.get("--acme-racine"),
+            Some("/var/lib/ruche/acme-racine.pem")
+        );
+        assert_eq!(s.get("--data"), Some("/var/lib/ruche"));
+        assert!(!s.render().contains("ailleurs"));
     }
 
     #[test]

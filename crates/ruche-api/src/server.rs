@@ -526,6 +526,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                 "verrouille": ctx.sealer.is_locked(),
                 "reprise": ctx.sealer.reprise(),
                 "sauvegarde": ctx.noeuds.sauvegarde(),
+                "remplacee": ctx.sauvegardes.remplacee(),
                 "exposes": crate::secret::exposed(ctx, id),
                 "traces_effacables": crate::debug::erasable(ctx, id),
             }),
@@ -553,6 +554,8 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             };
             crate::restaurer::open(ctx, who, &ns, &name, req).await
         }
+        (Method::GET, ["restaurer-machine"]) => crate::serveur::state(ctx, id).await,
+        (Method::POST, ["restaurer-machine"]) => crate::serveur::open(ctx, who, req).await,
         (Method::GET, ["disques"]) => crate::disque::list(ctx, id).await,
         (Method::POST, ["disques", nom, "mesurer"]) => crate::disque::measure(ctx, id, nom).await,
         (Method::POST, ["disques", nom, "accepter"]) => {
@@ -661,7 +664,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/sauvegarde[/copies/<namespace>/<nom>], /v1/sauvegarde/cle[/renouveler], /v1/sauvegarde/lancer, /v1/restaurer/…, /v1/restaurer-machine, /v1/disques[/<nom>/accepter|mesurer], /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
             ),
         ),
     }

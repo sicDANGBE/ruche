@@ -1,6 +1,8 @@
 //! Restaurations d'un service réel : instance, volume chiffré, quotas, vraie base,
 //! démon tué en route. Lancé dans la VM avec `coffre_vm`.
 
+mod serveur;
+
 use std::io::{BufRead, BufReader, Write};
 
 use super::*;

@@ -10,6 +10,7 @@ pub mod mesure;
 pub mod processus;
 pub mod reprise;
 mod restaurer;
+pub mod serveur;
 pub mod service;
 #[cfg(test)]
 mod tests;
@@ -63,8 +64,17 @@ impl Echec {
     pub fn aide(&self) -> &'static str {
         match self.code.as_str() {
             "R1400" => "déverrouillez avec `ruche unlock` (2 parts sur 3), puis relancez",
+            "R1401" => {
+                "donnez 2 parts différentes de l'ancien serveur, une par ligne ; après un `ruche rekey`, seules les nouvelles servent"
+            }
             "R1703" => {
                 "branchez et montez le bon disque ; si vous l'avez remplacé : `ruche disque accepter <nom>`"
+            }
+            "R1711" => {
+                "remontez-le sur un Ruche neuf, sans service ; pour un seul service : `ruche restaurer <service> -n <namespace>`"
+            }
+            "R1712" => {
+                "éteignez-le pour de bon, puis relancez : deux serveurs avec la même identité se disputeraient tout"
             }
             "R1713" => {
                 "une restauration a déjà repris ces copies ailleurs : n'y écrivez plus depuis cette machine"
@@ -92,6 +102,12 @@ impl Echec {
             "R1731" => "voyez `ruche sauvegarde`",
             "R1732" => {
                 "l'ancien volume est revenu ; voyez `ruche logs`, puis essayez une copie plus ancienne (`--copie`)"
+            }
+            "R1733" => {
+                "si une autre machine de ce cluster marche encore : reliez celle-ci avec `ruche join`, puis relancez, et seuls les volumes reviendront ; si toutes sont perdues : ajoutez `--cluster-perdu`"
+            }
+            "R1734" => {
+                "ce qui est déjà fait ne sera pas refait ; corrigez la cause, puis relancez la même commande"
             }
             _ => "relancez : `ruche sauvegarde lancer`",
         }

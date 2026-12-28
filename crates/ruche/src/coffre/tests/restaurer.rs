@@ -70,7 +70,7 @@ fn demande(service: &str) -> Restauration {
 }
 
 /// Attend une proposition, ou la fin. Rend aussi la clôture.
-async fn suite(l: &mut Live) -> (Value, Option<i32>) {
+pub(super) async fn suite(l: &mut Live) -> (Value, Option<i32>) {
     let mut dit = Value::Null;
     loop {
         match l.output.recv().await.expect("une clôture d'abord") {

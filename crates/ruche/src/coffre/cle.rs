@@ -46,7 +46,7 @@ const ABIME: &str = "essayez l'autre disque de sauvegarde, ou `ruche sauvegarde 
 
 impl FichierError {
     /// Comme une erreur de l'API : code, message et aide.
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         match self {
             FichierError::Illisible => json!({
                 "code": "R1715",

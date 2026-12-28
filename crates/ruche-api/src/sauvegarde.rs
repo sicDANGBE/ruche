@@ -26,7 +26,7 @@ use crate::server::{
 };
 use crate::session::Live;
 
-const TARGET: &str = "plateforme";
+pub(crate) const TARGET: &str = "plateforme";
 
 /// Mot de passe des copies d'une machine : effacé de la mémoire après usage,
 /// jamais montré par `{:?}`.
@@ -197,6 +197,30 @@ pub trait Sauvegardes: Send + Sync {
     ///   l'accord n'est pas donné ;
     /// - [`Trame::Cloture`] vient toujours, en dernier.
     fn restaurer(self: Arc<Self>, r: Restauration) -> Live;
+    /// Vrai si un disque de sauvegarde dit que ce serveur a été remonté ailleurs.
+    fn remplacee(&self) -> bool {
+        false
+    }
+    /// Ce que `ruche restaurer --machine` doit savoir de ce serveur.
+    fn serveur(&self) -> Value {
+        Value::Null
+    }
+    /// Rend leurs volumes aux services d'un serveur remonté d'une copie. Mêmes trames
+    /// que [`Sauvegardes::restaurer`], sans accord : il a été donné avant.
+    fn remonter(self: Arc<Self>, _demande: Value) -> Live {
+        sans_copies()
+    }
+}
+
+fn sans_copies() -> Live {
+    let (input, _) = mpsc::channel(1);
+    let (tx, output) = mpsc::channel(1);
+    let fin = Trame::Cloture {
+        raison: "pas de copies sur ce serveur".into(),
+        code: 1,
+    };
+    let _ = tx.try_send(fin);
+    Live { input, output }
 }
 
 /// Ce qu'on demande à `ruche restaurer`.
@@ -252,14 +276,7 @@ impl Sauvegardes for SansSauvegardes {
         Box::pin(async { vec![] })
     }
     fn restaurer(self: Arc<Self>, _: Restauration) -> Live {
-        let (input, _) = mpsc::channel(1);
-        let (tx, output) = mpsc::channel(1);
-        let fin = Trame::Cloture {
-            raison: "pas de copies sur ce serveur".into(),
-            code: 1,
-        };
-        let _ = tx.try_send(fin);
-        Live { input, output }
+        sans_copies()
     }
 }
 
@@ -316,7 +333,11 @@ impl Demandees {
 }
 
 /// Seuls les administrateurs de la plateforme touchent aux copies.
-async fn admin(ctx: &ApiContext, id: &Identity, action: &str) -> Result<(), Response<Body>> {
+pub(crate) async fn admin(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+) -> Result<(), Response<Body>> {
     match authorize(id, Verb::Write, Kind::Disque, &platform()) {
         Decision::Allow => Ok(()),
         Decision::Deny(r) => {

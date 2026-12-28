@@ -1,6 +1,9 @@
 //! `ruche __coffre`, le vrai : enfermement, mort du démon, disque muet. En root
 //! (la CI l'est) ; les conteneurs sont essayés en VM, dans `coffre_vm.rs`.
 
+#[path = "restaurer_serveur/mod.rs"]
+mod serveur;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -78,6 +81,25 @@ struct Serveur {
     parts: Vec<String>,
 }
 
+/// `ruche init`, et les parts qu'il donne.
+fn initialiser(data: &Path) -> Vec<String> {
+    let o = ok(ruche(&["init", "--data"]).arg(data));
+    let texte = String::from_utf8(o.stdout).unwrap();
+    let parts = texte
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("part ")?.split_once(" : "));
+    parts.map(|(_, p)| p.to_owned()).collect()
+}
+
+fn demon(data: &Path) -> Child {
+    let mut c = ruche(&["server", "--sans-conteneurs", "--socket"]);
+    c.arg(data.join("api.sock")).arg("--data").arg(data);
+    c.stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
 const SERVICE: &str = r#"api = "ruche/v1"
 kind = "service"
 name = "site"
@@ -100,22 +122,9 @@ impl Serveur {
     fn new() -> Serveur {
         let (donnees, disque) = (Disque::new(), Disque::new());
         let data = donnees.mnt.join("ruche");
-        let o = ok(ruche(&["init", "--data"]).arg(&data));
-        let texte = String::from_utf8(o.stdout).unwrap();
-        let parts: Vec<String> = texte
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("part ")?.split_once(" : "))
-            .map(|(_, p)| p.to_owned())
-            .collect();
+        let parts = initialiser(&data);
         let socket = data.join("api.sock");
-        let demon = ruche(&["server", "--sans-conteneurs", "--socket"])
-            .arg(&socket)
-            .arg("--data")
-            .arg(&data)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let demon = demon(&data);
         let s = Serveur {
             donnees,
             disque,

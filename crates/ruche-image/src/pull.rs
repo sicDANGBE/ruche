@@ -599,23 +599,8 @@ pub async fn ensure(
     let mut m: Manifest =
         serde_json::from_slice(&bytes).map_err(|e| s.err(format!("manifeste illisible : {e}")))?;
     let media = m.media_type.clone().or(ct).unwrap_or_default();
-    if media.starts_with(MT_OCI_INDEX)
-        || media.starts_with(MT_DOCKER_LIST)
-        || (!m.manifests.is_empty() && m.config.is_none())
-    {
-        let arch = current_arch();
-        let pick = m
-            .manifests
-            .iter()
-            .find(|d| {
-                d.platform
-                    .as_ref()
-                    .is_some_and(|p| p.os == "linux" && p.architecture == arch)
-            })
-            .ok_or_else(|| ImageError::NoPlatform {
-                digest: image.digest.clone(),
-                arch: arch.into(),
-            })?;
+    if est_un_index(&m, &media) {
+        let pick = plateforme(&m, &image.digest)?;
         manifest_digest = pick.digest.clone();
         if digest_hex(&manifest_digest).is_none() {
             return Err(ImageError::Unsupported(format!(
@@ -693,6 +678,45 @@ pub async fn ensure(
         lower_dirs,
         config: cfg,
     })
+}
+
+fn est_un_index(m: &Manifest, media: &str) -> bool {
+    media.starts_with(MT_OCI_INDEX)
+        || media.starts_with(MT_DOCKER_LIST)
+        || (!m.manifests.is_empty() && m.config.is_none())
+}
+
+/// La variante d'un index faite pour cette machine.
+fn plateforme<'a>(m: &'a Manifest, digest: &str) -> Result<&'a Descriptor, ImageError> {
+    let arch = current_arch();
+    let pour_ici = |d: &&Descriptor| {
+        let p = d.platform.as_ref();
+        p.is_some_and(|p| p.os == "linux" && p.architecture == arch)
+    };
+    m.manifests
+        .iter()
+        .find(pour_ici)
+        .ok_or_else(|| ImageError::NoPlatform {
+            digest: digest.to_owned(),
+            arch: arch.into(),
+        })
+}
+
+/// Demande au registre s'il a encore cette image, et pour cette machine, sans la
+/// tirer.
+pub async fn presente(image: &ImageRef, puller: &Puller) -> Result<(), ImageError> {
+    if image.registry == LOCAL {
+        return Err(ImageError::LocalMissing(image.reference.clone()));
+    }
+    let mut s = puller.session(image);
+    let (octets, ct) = s.fetch_manifest(&image.digest).await?;
+    let m: Manifest =
+        serde_json::from_slice(&octets).map_err(|e| s.err(format!("manifeste illisible : {e}")))?;
+    let media = m.media_type.clone().or(ct).unwrap_or_default();
+    match est_un_index(&m, &media) {
+        true => plateforme(&m, &image.digest).map(drop),
+        false => Ok(()),
+    }
 }
 
 /// Faits de chaque couche, dans l'ordre de [`RootfsLayers::lower_dirs`].

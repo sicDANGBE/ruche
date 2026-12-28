@@ -170,6 +170,22 @@ fn main() -> ExitCode {
                     }),
                 ..
             } => return coffre::cle::hors_ligne(depot).await,
+            Commande::Restaurer {
+                copie,
+                depuis,
+                cluster_perdu,
+                data,
+                ..
+            } => {
+                let o = coffre::serveur::commande::Options {
+                    depuis: depuis.as_deref().map(std::path::Path::new),
+                    copie: copie.as_deref(),
+                    cluster_perdu: *cluster_perdu,
+                    data,
+                    socket: &cli.socket,
+                };
+                return coffre::serveur::commande::commande(o).await;
+            }
             _ => Err("commande inattendue".into()),
         };
         match r {

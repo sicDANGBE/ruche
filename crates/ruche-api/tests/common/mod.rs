@@ -247,6 +247,16 @@ impl ruche_api::Sauvegardes for FakeCopies {
         Box::pin(async { vec![serde_json::json!({ "disque": "coffre" })] })
     }
 
+    /// Finit bien, sans rien demander.
+    fn remonter(self: Arc<Self>, demande: Value) -> Live {
+        self.noter(format!("remonter {demande}"));
+        let (input, _) = tokio::sync::mpsc::channel(1);
+        let (tx, output) = tokio::sync::mpsc::channel(1);
+        let raison = "fini".into();
+        let _ = tx.try_send(Trame::Cloture { raison, code: 0 });
+        Live { input, output }
+    }
+
     /// Propose, attend l'accord, puis dit ce qui a été reçu.
     fn restaurer(self: Arc<Self>, r: ruche_api::Restauration) -> Live {
         self.noter(format!(

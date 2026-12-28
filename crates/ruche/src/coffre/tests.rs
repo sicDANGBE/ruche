@@ -2,6 +2,7 @@
 
 mod etat;
 mod restaurer;
+mod serveur;
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
@@ -250,6 +251,18 @@ fn cle_de(service: &str) -> ObjectKey {
     }
 }
 
+fn reglages() -> Reglages {
+    Reglages {
+        https: "0.0.0.0:443".into(),
+        http: "0.0.0.0:80".into(),
+        miroirs: vec![],
+        acme_annuaire: "https://exemple.org/annuaire".into(),
+        acme_contact: None,
+        acme_racine: None,
+        cgroup: "/sys/fs/cgroup/ruche".into(),
+    }
+}
+
 /// Ce que la machine de test garde hors de l'état.
 fn ici(env: &Env, local: &Arc<Local>, audit: &Arc<FileTrail>) -> Ici {
     let d = env.dir.path();
@@ -259,15 +272,7 @@ fn ici(env: &Env, local: &Arc<Local>, audit: &Arc<FileTrail>) -> Ici {
         local: local.clone(),
         images: ruche_image::ImageStore::open(images).unwrap(),
         audit: audit.clone(),
-        reglages: Reglages {
-            https: "0.0.0.0:443".into(),
-            http: "0.0.0.0:80".into(),
-            miroirs: vec![],
-            acme_annuaire: "https://exemple.org/annuaire".into(),
-            acme_contact: None,
-            acme_racine: None,
-            cgroup: "/sys/fs/cgroup/ruche".into(),
-        },
+        reglages: reglages(),
         acme_racine: Some(d.join("racine.pem")),
     }
 }

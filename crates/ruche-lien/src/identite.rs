@@ -136,6 +136,28 @@ impl Identite {
         Some(Self { paire, pkcs8 }.cle())
     }
 
+    /// Remet dans `dossier` une identité sauvegardée, à la place de la sienne.
+    pub fn remettre(dossier: &Path, octets: &[u8]) -> Result<Self, LienError> {
+        let chemin = dossier.join(FICHIER);
+        let err = |cause: String| LienError::Identite {
+            chemin: chemin.display().to_string(),
+            cause,
+        };
+        if Self::exportee(octets).is_none() {
+            return Err(err("clé illisible".into()));
+        }
+        ecrire(dossier, &chemin, octets).map_err(|e| err(e.to_string()))?;
+        Self::ouvrir(dossier)
+    }
+
+    /// Une identité qui ne sert qu'une fois, écrite nulle part.
+    pub(crate) fn passagere() -> Option<Self> {
+        let neuve = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).ok()?;
+        let paire = Ed25519KeyPair::from_pkcs8(neuve.as_ref()).ok()?;
+        let pkcs8 = neuve.as_ref().to_vec();
+        Some(Self { paire, pkcs8 })
+    }
+
     /// Clé publique, à inscrire au registre.
     pub fn cle(&self) -> ClePublique {
         let mut k = [0; 32];

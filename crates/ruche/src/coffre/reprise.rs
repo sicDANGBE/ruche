@@ -32,7 +32,7 @@ use super::etat::secondes;
 
 /// Ce que dure la garde d'un volume remplacé.
 pub const GARDE: Duration = Duration::from_secs(7 * 24 * 3600);
-const PREFIXE: &str = "coffre/reprise/";
+pub(super) const PREFIXE: &str = "coffre/reprise/";
 /// Attente d'une écriture de l'état au démarrage : un cluster sans majorité ne
 /// doit pas empêcher les services de partir.
 const ECRITURE: Duration = Duration::from_secs(10);

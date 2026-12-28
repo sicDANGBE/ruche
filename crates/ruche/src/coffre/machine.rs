@@ -243,7 +243,6 @@ impl Paquet {
 }
 
 /// Copie d'une machine qui ne se relit pas.
-#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
 #[derive(Debug)]
 pub enum CopieError {
     /// Abîmée, incomplète, ou d'autre chose.
@@ -271,7 +270,6 @@ impl std::fmt::Display for CopieError {
 
 /// Copie d'une machine, relue et vérifiée. L'état est encore sous la clé de
 /// copie.
-#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
 #[derive(Debug)]
 pub struct Relue<R> {
     /// La machine, hors de l'état.
@@ -284,12 +282,10 @@ pub struct Relue<R> {
     images: R,
 }
 
-#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
 fn illisible(e: impl std::fmt::Display) -> CopieError {
     CopieError::Illisible(e.to_string())
 }
 
-#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
 fn ligne(de: &mut impl BufRead) -> Result<Zeroizing<Vec<u8>>, CopieError> {
     let mut l = Zeroizing::new(Vec::new());
     de.take(LIGNE)
@@ -302,7 +298,6 @@ fn ligne(de: &mut impl BufRead) -> Result<Zeroizing<Vec<u8>>, CopieError> {
 }
 
 /// Relit une copie jusqu'à ses images, sans rien écrire.
-#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
 pub fn relire<R: Read>(de: R) -> Result<Relue<BufReader<R>>, CopieError> {
     /// Lue d'abord, seule : le reste d'un format futur a le droit d'être autre.
     #[derive(Deserialize)]
@@ -342,8 +337,7 @@ pub fn relire<R: Read>(de: R) -> Result<Relue<BufReader<R>>, CopieError> {
     })
 }
 
-#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
-impl<R: Read> Relue<R> {
+impl<R> Relue<R> {
     /// L'état, pour montrer ce que contient la copie.
     pub fn etat(&self) -> &Snapshot {
         &self.etat
@@ -380,6 +374,19 @@ impl<R: Read> Relue<R> {
         }
     }
 
+    /// Sans les images : ce qu'il faut pour montrer la copie et rouvrir l'état.
+    pub fn sans_images(self) -> Relue<()> {
+        Relue {
+            entete: self.entete,
+            identite: self.identite,
+            alloc: self.alloc,
+            etat: self.etat,
+            images: (),
+        }
+    }
+}
+
+impl<R: Read> Relue<R> {
     /// Remet les images dans `magasin`, et dit lesquelles sont incomplètes ou
     /// refusées. Pour les premières : [`ruche_image::completer`].
     pub fn images(self, magasin: &ImageStore) -> Result<Reprises, ImageError> {

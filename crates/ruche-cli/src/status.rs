@@ -68,6 +68,12 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
     if as_json {
         return json(&v);
     }
+    if v["remplacee"] == true {
+        println!("⚠ ce serveur a été remonté ailleurs : il ne copie plus rien. Éteignez-le");
+        println!(
+            "  ses services et ceux de son remplaçant se gêneraient ; `ruche sauvegarde` dit quel disque"
+        );
+    }
     println!("Ruche : état à la révision {}", v["revision"]);
     if v["verrouille"].as_bool() == Some(true) {
         println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");

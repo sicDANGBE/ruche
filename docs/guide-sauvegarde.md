@@ -1,7 +1,8 @@
 # Sauvegarder
 
 **Ruche copie quand vous le lui demandez.** Il ne le fait pas encore de lui-même chaque nuit.
-Pour remettre un service comme il était : [Restaurer](#restaurer).
+Pour remettre un service comme il était : [Restaurer](#restaurer). Pour un serveur perdu :
+[Remonter un serveur entier](#remonter-un-serveur-entier).
 
 ## Faire une copie
 
@@ -184,8 +185,8 @@ autre terminal, arrête aussi une restauration qui attend l'accord.
   recrée.
 - Si Ruche s'arrête en route, le service retrouve au démarrage un volume entier : l'ancien tant que
   l'échange n'est pas fini, le restauré ensuite.
-- Le service doit encore être déclaré, avec les mêmes volumes. L'état de Ruche (`ruche/machine`) ne
-  se restaure pas encore ainsi.
+- Le service doit encore être déclaré, avec les mêmes volumes. L'état de Ruche (`ruche/machine`)
+  revient avec [le serveur entier](#remonter-un-serveur-entier).
 
 ### Recharger une base
 
@@ -199,6 +200,60 @@ command = ["psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"]
 Sans `[load]`, une copie par `export` ne se restaure pas (`R1729`). Si le nouvel export n'est pas
 identique à la copie, Ruche le dit avant l'accord : la base peut dater ou trier autrement ses
 exports, contrôlez-la après la restauration.
+
+## Remonter un serveur entier
+
+Le serveur a brûlé, il reste son disque de sauvegarde et 2 de ses 3 parts. Sur une machine neuve :
+
+1. Éteignez l'ancien serveur **pour de bon**, s'il existe encore.
+2. [Installez Ruche](guide-installation.md), sans rien déclarer. Laissez de côté les 3 parts qu'il
+   donne : elles ne serviront plus.
+3. Montez le disque de sauvegarde, puis :
+
+```sh
+sudo ruche restaurer --machine --depuis /mnt/coffre
+```
+
+La commande demande **2 parts de l'ancien serveur**, puis montre ce que contient la copie, sans rien
+changer : sa date, chaque service et la date de sa dernière copie, les images que leur registre n'a
+plus, un processeur différent. Elle demande ensuite le nom de l'ancien serveur, pour confirmer qu'il
+est éteint. Après seulement :
+
+1. l'état revient : objets, secrets, certificats, identité, options de `ruche server`, images
+   `local/…` ; Ruche redémarre et se déverrouille ;
+2. les bases de données, l'une après l'autre ;
+3. les autres services, du plus petit au plus gros. Chacun repart dès que ses données sont là.
+
+- **Un service en échec n'arrête pas les autres.** Il reste arrêté, plutôt que de repartir vide, et le
+  bilan le nomme avec la raison. Relancer la même commande ne réessaie que ceux-là.
+- **Coupée, la commande reprend où elle en était** : relancez-la. Elle redemande 2 parts si Ruche est
+  verrouillé ou si l'état n'était pas encore en place.
+- **Les parts de l'ancien serveur restent les bonnes.** Détruisez celles de `ruche install`.
+- Un service arrêté avant la copie retrouve ses données et reste arrêté.
+- Une adresse d'écoute que ce serveur n'a pas n'est pas reprise ; la commande le dit.
+- `--copie <numéro>` : une copie plus ancienne de `ruche/machine`. Les services reviennent alors à leur
+  copie de la même époque.
+- `--depuis` accepte aussi le dossier du dépôt, `/mnt/coffre/machine-1-1` : il le faut si le disque a
+  les copies de plusieurs machines.
+- Refusé si ce serveur a déjà un service (`R1711`).
+
+**Si l'ancien serveur se rallume**, il ne copie plus : chaque restauration marque les disques branchés,
+et il refuse d'y écrire (`R1713`). `ruche status` le dit en première ligne. Ses services tournent quand
+même, et se disputeraient les mêmes noms et adresses : éteignez-le. Un disque qui n'était pas branché
+pendant la restauration est marqué à la première copie du serveur neuf.
+
+### Quand il était dans un cluster
+
+- **Le cluster marche encore** (la machine qui portait les services est perdue, une autre les a repris) :
+  montez le disque sur celle-ci et lancez la même commande. L'état du cluster, plus récent que la copie,
+  ne change pas ; seuls reviennent les volumes des services arrêtés faute de données. Ceux qui tournent
+  ne sont pas touchés. Si un `ruche rekey` a eu lieu depuis la dernière copie sur ce disque, il ne
+  s'ouvre plus ainsi : relisez-le avec `restic` et les parts d'avant.
+- **Toutes les machines sont perdues** : ajoutez `--cluster-perdu`. Ce serveur repart seul avec l'état
+  copié ; les autres sortent du cluster et devront y être inscrites de nouveau. Sans cette option, la
+  commande refuse (`R1733`).
+- Si l'ancien serveur, ou une machine dite perdue, répond encore sur le réseau, elle refuse (`R1712`).
+  Une machine qui était seule n'a pas d'adresse connue : Ruche ne peut pas vérifier, et le dit.
 
 ## Voir les disques
 
@@ -368,7 +423,9 @@ de passe que ces copies contiennent.
 | `R1719` | nom inconnu, ou machine sans clé de copie | voir `ruche node` ; machine sortie du cluster : son numéro |
 | `R1400` | Ruche est verrouillé | `ruche unlock`, puis relancer |
 | `R1703` | ce n'est pas le bon disque, ou il n'est pas monté | le monter ; s'il a été remplacé : [`ruche disque accepter`](#le-bon-disque) |
-| `R1713` | ces copies ont été restaurées sur une autre machine | ne plus copier depuis celle-ci |
+| `R1711` | ce serveur a déjà un service | remonter l'ancien sur un Ruche neuf, voir [Remonter un serveur entier](#remonter-un-serveur-entier) |
+| `R1712` | l'ancien serveur, ou une machine de son cluster, répond encore | l'éteindre pour de bon, puis relancer |
+| `R1713` | ces copies ont été restaurées sur une autre machine | éteindre celle-ci : une autre l'a remplacée |
 | `R1720` | disque introuvable, ou qui ne répond pas ou plus | le brancher et le monter, puis relancer |
 | `R1721` | le dossier est sur le disque du système ou des données | y monter le disque, ou [accepter ce dossier](#le-bon-disque) |
 | `R1722` | l'export a échoué, n'a rien écrit ou n'a pas fini, ou aucune instance n'est prête | essayer la commande dans le service ; `ruche logs <service>` |
@@ -382,3 +439,5 @@ de passe que ces copies contiennent.
 | `R1730` | restauration arrêtée avant l'accord | rien n'a changé |
 | `R1731` | une restauration de ce service est déjà en cours, ou il n'y a rien à annuler | attendre, ou `--annuler` |
 | `R1732` | le service ne repartait pas avec la copie : l'ancien volume est revenu | `ruche logs`, puis une copie plus ancienne |
+| `R1733` | la copie vient d'un cluster | voir [Quand il était dans un cluster](#quand-il-était-dans-un-cluster) |
+| `R1734` | la restauration du serveur s'est arrêtée en route | corriger la cause, relancer la même commande : elle reprend |

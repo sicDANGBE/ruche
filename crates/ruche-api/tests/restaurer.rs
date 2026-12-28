@@ -246,3 +246,45 @@ async fn service_with_data_and_no_copy_is_told() {
     env.state.write(put).await.unwrap();
     assert_eq!(etat().await, [false, false]);
 }
+
+/// `ruche restaurer --machine` : l'administrateur seul, inscrit avant d'agir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whole_server_is_for_the_administrator_and_written_first() {
+    const MACHINE: &str = "/v1/restaurer-machine";
+    let (env, c) = setup().await;
+    let casse = env.listen("casse", Arc::new(Broken(env.trail.clone())), admin(), false);
+    let lecteur = env.as_identity(Identity::default()).await;
+    let membre = env.as_identity(member("maison")).await;
+    for (socket, statut) in [(&lecteur, 403), (&membre, 403), (&casse, 503)] {
+        let c = ApiClient::new(socket);
+        let r = c.session(MACHINE, &json!({})).await.unwrap();
+        assert_eq!(r.err().unwrap().0, statut);
+        let (s, _) = c.request("GET", MACHINE, None, &[]).await.unwrap();
+        assert!(s == statut || s == 200 && statut == 503, "{s}");
+    }
+    assert!(demandes(&env).is_empty(), "{:?}", demandes(&env));
+    let refus = audit(&env).len();
+
+    let mut io = c.session(MACHINE, &json!({})).await.unwrap().unwrap();
+    let fin = trame(&mut io, &mut Decodeur::default()).await;
+    assert!(matches!(fin, Trame::Cloture { code: 0, .. }), "{fin:?}");
+    assert_eq!(demandes(&env), ["remonter {}"]);
+    for _ in 0..500 {
+        if audit(&env).len() == refus + 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let vues = audit(&env);
+    let faites: Vec<_> = vues[refus..]
+        .iter()
+        .map(|v| {
+            (
+                v["action"].as_str().unwrap(),
+                v["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let voulues = [("restaurer-machine", "ok"), ("restaurer-machine-fin", "ok")];
+    assert_eq!(faites, voulues);
+}

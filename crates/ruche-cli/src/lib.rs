@@ -19,6 +19,7 @@ mod rendu;
 mod restaurer;
 mod sauvegarde;
 mod secret;
+mod serveur;
 mod status;
 
 use std::path::{Path, PathBuf};
@@ -39,10 +40,11 @@ pub use complete::install_bash;
 pub use complete::{Shell, complete_from_env};
 pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
-pub use master::{read_shares, send as send_shares, show as show_shares};
+pub use master::{line as saisir, read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
 pub use rendu::Couleur;
 pub use sauvegarde::montrer as montrer_cle_copies;
+pub use serveur::{montrer as montrer_serveur, suivre as suivre_serveur};
 
 /// Socket de l'API locale par défaut.
 pub const DEFAULT_SOCKET: &str = "/run/ruche/api.sock";
@@ -179,30 +181,49 @@ Pour remettre un service comme il était : `ruche restaurer`.")]
     ///
     /// Le service s'arrête le temps d'échanger les volumes. S'il ne repart pas,
     /// l'ancien volume revient tout seul. Sinon il est gardé 7 jours.
+    ///
+    /// Avec `--machine`, remonte un serveur perdu, sur un Ruche installé et encore sans
+    /// service : état, secrets, certificats, images, puis chaque service et ses volumes.
+    /// Il faut 2 parts de la clé maître de l'ancien serveur, et il doit être éteint pour
+    /// de bon. Coupée, la même commande reprend où elle en était. Dans un cluster qui
+    /// marche encore, seuls les volumes perdus reviennent.
     #[command(after_help = "Exemples :
   sudo ruche restaurer base -n maison/site                  la dernière copie
   sudo ruche restaurer base -n maison/site --copie 1f3a9c2e  une plus ancienne
   sudo ruche restaurer base -n maison/site --depuis usb     d'un disque précis
   sudo ruche restaurer base -n maison/site --annuler        revient au volume d'avant
+  sudo ruche restaurer --machine --depuis /mnt/coffre       remonte un serveur entier
 
 Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md.")]
     Restaurer {
         /// Service.
-        #[arg(add = Noms::new(complete::services))]
-        service: String,
+        #[arg(required_unless_present = "machine", requires = "namespace", add = Noms::new(complete::services))]
+        service: Option<String>,
         /// Namespace.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
-        namespace: String,
-        /// Numéro d'une copie, ou son début ; sans lui, la dernière.
+        namespace: Option<String>,
+        /// Remonte le serveur entier.
+        #[arg(long, conflicts_with_all = ["service", "namespace", "annuler"])]
+        machine: bool,
+        /// Numéro d'une copie, ou son début ; sans lui, la dernière. Avec `--machine` :
+        /// une copie de l'état, et les services reviennent à la même époque.
         #[arg(long, value_name = "NUMÉRO")]
         copie: Option<String>,
-        /// Disque à lire ; sans lui, celui de la machine, puis les autres.
+        /// Disque à lire, par son nom ; sans lui, celui de la machine, puis les autres.
+        /// Avec `--machine` : le dossier où il est monté.
         #[arg(long, value_name = "DISQUE", add = Noms::new(complete::disques))]
-        depuis: Option<ruche_core::Name>,
+        depuis: Option<String>,
         /// Remet le volume d'avant la dernière restauration, ou arrête celle qui
         /// attend l'accord.
         #[arg(long, conflicts_with_all = ["copie", "depuis"])]
         annuler: bool,
+        /// Avec `--machine` : toutes les machines de l'ancien cluster sont perdues,
+        /// celle-ci repart seule.
+        #[arg(long, requires = "machine")]
+        cluster_perdu: bool,
+        /// Dossier de données de Ruche.
+        #[arg(long, default_value = "/var/lib/ruche", hide = true)]
+        data: PathBuf,
     },
     /// Montre les disques et leur latence mesurée.
     ///
@@ -926,7 +947,8 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
                 depuis: Some(_), ..
             }),
             ..
-        } => return None,
+        }
+        | Commande::Restaurer { machine: true, .. } => return None,
         Commande::Sauvegarde { action: None, json } => sauvegarde::table(&api, *json).await,
         Commande::Sauvegarde {
             action:
@@ -943,10 +965,16 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             copie,
             depuis,
             annuler,
+            ..
         } => {
+            let depuis = depuis.as_deref().map(str::parse::<ruche_core::Name>);
+            let depuis = match depuis.transpose() {
+                Ok(d) => d,
+                Err(e) => return Some(fail(format!("--depuis : {e}"))),
+            };
             let d = restaurer::Demande {
-                service,
-                namespace,
+                service: service.as_deref().unwrap_or_default(),
+                namespace: namespace.as_deref().unwrap_or_default(),
                 copie: copie.as_deref(),
                 depuis: depuis.as_ref(),
                 annuler: *annuler,

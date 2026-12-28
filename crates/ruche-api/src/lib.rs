@@ -19,6 +19,7 @@ mod restaurer;
 mod sauvegarde;
 mod secret;
 mod server;
+mod serveur;
 mod services;
 mod session;
 

@@ -40,18 +40,25 @@ fn unknown_namespace(ns: &NamespacePath) -> Diagnostic {
     d
 }
 
+/// Client de registre ; `mirrors` : `registre=url`.
+pub fn tireur(mirrors: &[String]) -> Result<Puller, String> {
+    let text = |e: ImageError| format!("error[{}]: {e}", e.code());
+    let mut puller = Puller::new().map_err(text)?;
+    for m in mirrors {
+        let (registry, base) = m.split_once('=').ok_or_else(|| {
+            format!("error[R0902]: miroir « {m} » : forme attendue registre=https://adresse")
+        })?;
+        puller = puller.with_endpoint(registry, base).map_err(text)?;
+    }
+    Ok(puller)
+}
+
 impl NodeImages {
     /// Ouvre le magasin ; `mirrors` : `registre=url`.
     pub fn open(dir: &Path, mirrors: &[String], state: Arc<StateNode>) -> Result<Self, String> {
         let text = |e: ImageError| format!("error[{}]: {e}", e.code());
         let store = ImageStore::open(dir).map_err(text)?;
-        let mut puller = Puller::new().map_err(text)?;
-        for m in mirrors {
-            let (registry, base) = m.split_once('=').ok_or_else(|| {
-                format!("error[R0902]: miroir « {m} » : forme attendue registre=https://adresse")
-            })?;
-            puller = puller.with_endpoint(registry, base).map_err(text)?;
-        }
+        let puller = tireur(mirrors)?;
         Ok(NodeImages {
             store,
             puller,

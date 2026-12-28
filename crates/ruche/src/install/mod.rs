@@ -20,6 +20,7 @@ use ruche_cli::InstallArgs;
 use ruche_runtime::prereq::{Finding, Severity};
 pub use unit::Settings;
 
+use crate::coffre::machine::Reglages;
 use crate::daemon;
 
 /// Dossier de données ; l'unité et le montage portent ce nom.
@@ -117,7 +118,7 @@ fn same(p: &Path, bytes: &[u8]) -> bool {
     std::fs::read(p).is_ok_and(|b| b == bytes)
 }
 
-fn need_root(command: &str) -> Result<(), String> {
+pub fn need_root(command: &str) -> Result<(), String> {
     if nix::unistd::geteuid().is_root() {
         return Ok(());
     }
@@ -150,7 +151,7 @@ fn active() -> bool {
 }
 
 /// Ce que Ruche répond : verrouillé ou non, ou rien.
-async fn locked(api: &ApiClient) -> Option<bool> {
+pub async fn locked(api: &ApiClient) -> Option<bool> {
     status(api).await?["verrouille"].as_bool()
 }
 
@@ -187,7 +188,7 @@ async fn wait_ready(api: &ApiClient) -> Result<(), String> {
 }
 
 /// Déverrouille. `Err` si les parts sont refusées ou Ruche absent.
-async fn unlock(api: &ApiClient, shares: &[String]) -> Result<(), String> {
+pub async fn unlock(api: &ApiClient, shares: &[String]) -> Result<(), String> {
     match ruche_cli::send_shares(api, "/v1/unlock", shares).await? {
         (200, _) => Ok(()),
         (_, v) => {
@@ -220,6 +221,41 @@ async fn shares_first(api: &ApiClient) -> Result<Vec<String>, String> {
             Err(e) => return Err(format!("{e} : rien n'a été modifié")),
         }
     }
+}
+
+/// Vrai si l'unité installée ici sert ces données.
+pub fn par_systemd(data: &Path) -> Result<bool, String> {
+    let ici = Settings::read(Path::new(unit::UNITS))?;
+    Ok(data == Path::new(DATA) && ici.is_some_and(|s| s.get("--data") == Some(DATA)))
+}
+
+/// Arrête Ruche ; sa clé en réserve est oubliée avec lui.
+pub fn arreter() -> Result<(), String> {
+    run("systemctl", &["stop", "ruche.service"]).map(drop)
+}
+
+/// Démarre Ruche et attend qu'il réponde.
+pub async fn demarrer(api: &ApiClient) -> Result<(), String> {
+    run("systemctl", &["start", "ruche.service"])?;
+    wait_ready(api).await
+}
+
+/// Reprend les options d'un serveur remonté ici ; rend ce qui n'a pas pu l'être.
+pub fn reprendre(r: &Reglages) -> Result<Vec<String>, String> {
+    let units = Path::new(unit::UNITS);
+    let mut s = Settings::read(units)?.unwrap_or_default();
+    let racine = match &r.acme_racine {
+        None => None,
+        Some(pem) => {
+            let f = Path::new(DATA).join("acme-racine.pem");
+            put(&f, pem.as_bytes(), 0o600)?;
+            Some(f.display().to_string())
+        }
+    };
+    let dits = s.reprendre(r, racine)?;
+    put(&units.join(unit::SETTINGS), s.render().as_bytes(), 0o644)?;
+    run("systemctl", &["daemon-reload"])?;
+    Ok(dits)
 }
 
 const INTRO: &str = "Voici les 3 parts de la clé maître. 2 suffisent pour déverrouiller Ruche, ce
@@ -399,6 +435,9 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
             "Premier service : https://github.com/sicDANGBE/ruche/blob/main/docs/guide-demarrage.md"
         );
         println!("État de Ruche   : sudo ruche status");
+        println!(
+            "Remonter un serveur perdu : sudo ruche restaurer --machine --depuis <dossier du disque>"
+        );
     }
     Ok(())
 }

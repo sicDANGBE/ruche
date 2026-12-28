@@ -189,7 +189,11 @@ async fn run(
     match upgrade.await {
         Ok(io) => {
             let live = ctx.sauvegardes.clone().restaurer(r);
-            relay(TokioIo::new(io), live, &ctx, &who, &id, &k, &mut fin).await;
+            let encore = || {
+                let now = who();
+                now.name == id.name && permis(&now, &k).is_ok()
+            };
+            relay(TokioIo::new(io), live, &ctx, &id, &cible, &encore, &mut fin).await;
         }
         Err(_) => fin.code = Some("R1730".into()),
     }
@@ -205,12 +209,12 @@ async fn run(
 
 /// Ce qu'il reste d'une restauration.
 #[derive(Default)]
-struct Fin {
+pub(crate) struct Fin {
     /// Ce qui est demandé en ce moment à la personne, pour l'audit.
     proposition: Option<Value>,
     /// Code de l'erreur.
-    code: Option<String>,
-    reussie: bool,
+    pub(crate) code: Option<String>,
+    pub(crate) reussie: bool,
 }
 
 impl Fin {
@@ -235,13 +239,13 @@ impl Fin {
 
 /// Relaie jusqu'à la clôture. Un poste perdu ou un droit retiré arrête tout avant
 /// l'accord ; après, la restauration va au bout, et sa fin s'inscrit quand même.
-async fn relay(
+pub(crate) async fn relay(
     io: impl AsyncRead + AsyncWrite,
     live: Live,
     ctx: &ApiContext,
-    who: &Who,
     id: &Identity,
-    k: &ObjectKey,
+    cible: &str,
+    encore: &(impl Fn() -> bool + Sync),
     fin: &mut Fin,
 ) {
     let Live { input, mut output } = live;
@@ -250,10 +254,6 @@ async fn relay(
     let (mut d, mut buf) = (Decodeur::default(), vec![0u8; 4096]);
     let mut check = tokio::time::interval(CHECK);
     let mut parti = false;
-    let encore = || {
-        let now = who();
-        now.name == id.name && permis(&now, k).is_ok()
-    };
     loop {
         // Une trame à envoyer au poste, ou rien. Vers la restauration, jamais
         // d'attente : occupée à échanger, elle ne lit plus.
@@ -304,9 +304,8 @@ async fn relay(
                     let Some(p) = fin.proposition.take() else {
                         continue;
                     };
-                    let cible = k.to_string();
                     let inscrit = match encore() {
-                        true => commit(ctx, id, "restaurer-accord", &cible, Outcome::Ok, Some(p))
+                        true => commit(ctx, id, "restaurer-accord", cible, Outcome::Ok, Some(p))
                             .await
                             .is_ok(),
                         false => false,

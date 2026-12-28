@@ -158,12 +158,12 @@ async fn suivre(io: SessionStream, annuler: &str) -> std::io::Result<ExitCode> {
 
 /// Ce qui avance ; sur un terminal, un pourcentage remplace le précédent.
 #[derive(Default)]
-struct Ecran {
+pub(crate) struct Ecran {
     en_cours: bool,
 }
 
 impl Ecran {
-    fn avis(&mut self, a: &str) {
+    pub(crate) fn avis(&mut self, a: &str) {
         let a = printable(a);
         if a.contains(" % (") && std::io::stderr().is_terminal() {
             eprint!("\r\x1b[K  {a}");
@@ -174,7 +174,7 @@ impl Ecran {
         eprintln!("  {a}");
     }
 
-    fn finir(&mut self) {
+    pub(crate) fn finir(&mut self) {
         if std::mem::take(&mut self.en_cours) {
             eprintln!();
         }

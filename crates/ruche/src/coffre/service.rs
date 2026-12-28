@@ -173,7 +173,7 @@ pub struct Fait {
 pub struct Coffre {
     pub(super) state: Arc<StateNode>,
     pub(super) keyring: Arc<Keyring>,
-    ici: Arc<Ici>,
+    pub(super) ici: Arc<Ici>,
     pub(super) hote: Box<dyn Hote>,
     pub(super) lanceur: Lanceur,
     pub(super) delais: Delais,
@@ -799,6 +799,18 @@ impl Sauvegardes for Coffre {
 
     fn restaurer(self: Arc<Self>, r: Restauration) -> Live {
         Coffre::restaurer(self, r)
+    }
+
+    fn remplacee(&self) -> bool {
+        Coffre::remplacee(self)
+    }
+
+    fn serveur(&self) -> Value {
+        Coffre::serveur(self)
+    }
+
+    fn remonter(self: Arc<Self>, demande: Value) -> Live {
+        Coffre::remonter(self, demande)
     }
 }
 

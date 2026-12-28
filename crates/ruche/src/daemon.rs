@@ -21,7 +21,7 @@ use crate::coffre::service::{Coffre, Delais, Lanceur};
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, Trouve, init_keys};
 
-const CHECK_FILE: &str = "master.check";
+pub(crate) const CHECK_FILE: &str = "master.check";
 
 /// Droits du dossier de données : traversable (0711) pour que les uid des
 /// conteneurs atteignent leur racine et leurs volumes, mais rien de listable ;
