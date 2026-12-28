@@ -25,6 +25,15 @@ fn rejects_depth_three() {
 }
 
 #[test]
+fn containers_have_one_more_level() {
+    let head = "api = \"ruche/v1\"\nkind = \"service\"\n";
+    let parse = |t: &str| parse_document(Path::new("t.toml"), &format!("{head}{t}"));
+    parse("[containers.a.env]\nx = { secret = \"b\" }\n").unwrap();
+    parse("[containers.a.env]\nx = { a = { b = 1 } }\n").unwrap_err();
+    parse("[autre.containers.a]\nx = 1\n").unwrap_err();
+}
+
+#[test]
 fn rejects_inline_table_too_deep() {
     let d = errs("api = \"ruche/v1\"\nkind = \"service\"\n[env]\nX = { a = { b = 1 } }\n");
     assert!(d.iter().any(|d| d.code == "R0102" && d.line == 4));

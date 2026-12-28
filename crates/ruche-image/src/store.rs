@@ -1,7 +1,8 @@
 //! Magasin d'images adressé par empreinte.
 //!
 //! ```text
-//! <dir>/blobs/sha256/<hex>          manifestes, index, configurations
+//! <dir>/blobs/sha256/<hex>          manifestes, index, configurations ; archives des
+//!                                   couches des images faites ici
 //! <dir>/images/sha256/<hex>.json    image demandée → manifeste, config, couches
 //! <dir>/layers/sha256/<hex>/        couche décompressée (une seule fois)
 //! <dir>/layers/sha256/<hex>.faits.json  ce que la couche contenait avant nettoyage
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::extract::{OPAQUE_XATTR, extract_layer};
+use crate::harden::HISTOIRE;
 use crate::{ImageError, LayerFacts, digest_hex, sbom};
 
 /// Configuration d'exécution tirée de l'image.
@@ -196,7 +198,7 @@ fn is_opaque(dir: &Path) -> bool {
 const FACTS_SUFFIX: &str = ".faits.json";
 
 /// Enregistrement d'une image tirée.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ImageRecord {
     pub manifest: String,
     pub config: String,
@@ -207,6 +209,10 @@ pub(crate) struct ImageRecord {
     /// Image faite sur ce nœud : namespaces qui peuvent s'en servir.
     #[serde(default)]
     pub local: Option<BTreeSet<String>>,
+    /// Couches faites sur un nœud, qu'aucun registre n'a. Vide aussi pour une image
+    /// faite avant que Ruche les note : voir [`ImageRecord::faites_ici`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faites: Vec<String>,
 }
 
 /// Un seul enregistrement est modifié à la fois : on relit avant d'écrire.
@@ -453,7 +459,7 @@ impl ImageStore {
 
     /// Images des dernières versions de chaque service ; `None` si rien n'a
     /// jamais été noté.
-    fn versions(&self) -> Result<Option<BTreeMap<String, Vec<String>>>, ImageError> {
+    pub(crate) fn versions(&self) -> Result<Option<BTreeMap<String, Vec<String>>>, ImageError> {
         let path = self.dir.join(SERVICES);
         match fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b)
@@ -604,8 +610,22 @@ impl ImageStore {
 }
 
 impl ImageRecord {
-    /// Blobs et couches de l'image, en hexadécimal. Une couche faite ici garde
-    /// aussi son archive, sous le même nom.
+    /// Couches ajoutées par `ruche harden`. `config` : celle de l'image.
+    pub(crate) fn faites_ici(&self, config: &serde_json::Value) -> Vec<String> {
+        if !self.faites.is_empty() || self.local.is_none() {
+            return self.faites.clone();
+        }
+        let histoire = config["history"].as_array().into_iter().flatten();
+        let ajouts = histoire
+            .rev()
+            .take_while(|h| h["created_by"] == HISTOIRE)
+            .count();
+        let avant = self.layers.len().saturating_sub(ajouts);
+        self.layers[avant..].to_vec()
+    }
+
+    /// Blobs et couches de l'image, en hexadécimal. L'archive d'une couche, si elle
+    /// est gardée, a le même nom que son dossier.
     fn names(&self, digest: &str) -> Vec<String> {
         let sbom = self.sbom.iter().map(|(_, d)| d.as_str());
         [digest, &self.manifest, &self.config]
@@ -652,4 +672,28 @@ pub(crate) fn tempfile_in(dir: &Path) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     dir.join(format!("{}-{n}", std::process::id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Une image durcie avant que Ruche note ses couches : son historique les donne.
+    #[test]
+    fn layers_made_here_are_known_for_older_images_too() {
+        let couches = ["a", "b", "c", "d"].map(String::from);
+        let config = serde_json::json!({ "history": [
+            { "created_by": "RUN x" },
+            { "created_by": "ruche harden" },
+            { "created_by": "ruche harden" },
+        ] });
+        let mut rec: ImageRecord = serde_json::from_value(serde_json::json!({
+            "manifest": "m", "config": "c", "layers": couches, "local": ["maison"],
+        }))
+        .unwrap();
+        assert_eq!(rec.faites_ici(&config), couches[2..]);
+        assert!(rec.faites_ici(&serde_json::json!({})).is_empty());
+        rec.faites = vec!["d".into()];
+        assert_eq!(rec.faites_ici(&config), ["d"]);
+    }
 }

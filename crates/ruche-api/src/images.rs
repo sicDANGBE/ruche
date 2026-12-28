@@ -82,6 +82,8 @@ pub struct Hardened {
     pub changes: Vec<Change>,
     /// Avis sur l'image obtenue.
     pub verdicts: Vec<Verdict>,
+    /// Ce qui empêchera de la copier entière, s'il y a.
+    pub alerte: Option<String>,
 }
 
 /// Serveur sans magasin d'images.
@@ -412,6 +414,7 @@ pub(crate) async fn harden(
             "corrections": changes.map(Change::to_string).collect::<Vec<_>>(),
             "utilisateur_change": done.changes.iter().any(|c| matches!(c, Change::User { .. })),
             "regles": done.verdicts.iter().map(verdict_json).collect::<Vec<_>>(),
+            "alerte": done.alerte,
         }),
     )
 }

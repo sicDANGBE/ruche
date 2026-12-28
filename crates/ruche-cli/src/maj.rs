@@ -106,7 +106,7 @@ async fn suivre(api: &ApiClient, sur: &str, vers: &str) -> ExitCode {
             Some("echec") => {
                 eprintln!();
                 eprintln!(
-                    "error[R1814]: mise à jour échouée : {}",
+                    "error[R1815]: mise à jour échouée : {}",
                     texte(&v["raison"])
                 );
                 eprintln!("   = aide : « {sur} » tourne en Ruche {}", texte(&v["ici"]));
@@ -116,7 +116,7 @@ async fn suivre(api: &ApiClient, sur: &str, vers: &str) -> ExitCode {
         }
     }
     eprintln!();
-    eprintln!("error[R1814]: « {sur} » n'a pas dit si la mise à jour est finie");
+    eprintln!("error[R1815]: « {sur} » n'a pas dit si la mise à jour est finie");
     eprintln!(
         "   = aide : `ruche --sur {sur} status` ; sinon, à l'écran : `journalctl -u ruche-maj`"
     );

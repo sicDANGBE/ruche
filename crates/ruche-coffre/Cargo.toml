@@ -1,0 +1,25 @@
+[package]
+name = "ruche-coffre"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes.workspace = true
+ctr.workspace = true
+data-encoding.workspace = true
+jiff.workspace = true
+poly1305.workspace = true
+ring.workspace = true
+rustix = { workspace = true, features = ["time"] }
+scrypt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

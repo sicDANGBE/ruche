@@ -826,7 +826,7 @@ pub(crate) fn drop_privileges(spec: &ContainerSpec) -> Res<()> {
     Ok(())
 }
 
-fn mkdir(p: &Path) -> Res<()> {
+pub(crate) fn mkdir(p: &Path) -> Res<()> {
     match fs::create_dir(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -834,7 +834,7 @@ fn mkdir(p: &Path) -> Res<()> {
     }
 }
 
-fn mount_fs(
+pub(crate) fn mount_fs(
     source: &str,
     target: &Path,
     fstype: &str,
@@ -858,7 +858,7 @@ fn mount_fs(
 }
 
 /// Remontage en gardant les drapeaux verrouillés du montage d'origine.
-fn remount(target: &Path, flags: MountFlags) -> Res<()> {
+pub(crate) fn remount(target: &Path, flags: MountFlags) -> Res<()> {
     let st = ctx(rustix::fs::statvfs(target), || {
         format!("statvfs {}", target.display())
     })?;

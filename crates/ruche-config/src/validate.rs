@@ -31,6 +31,7 @@ pub fn load(path: &Path, source: &str) -> Result<Loaded, Vec<Diagnostic>> {
         kind: raw.kind(),
         errors: Vec::new(),
         warnings: Vec::new(),
+        within: String::new(),
     };
     let object = build(&mut cx, &raw);
     match object {
@@ -47,6 +48,9 @@ struct Cx<'a> {
     kind: &'a str,
     errors: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
+    /// Table où sont prises les sections : vide à la racine, sinon son nom et
+    /// un point.
+    within: String,
 }
 
 /// Nom de la table principale dans les messages.
@@ -323,7 +327,7 @@ impl Cx<'_> {
         match item.as_table_like() {
             Some(t) => Some(Sec {
                 t,
-                label: format!("[{key}]"),
+                label: format!("[{}{key}]", self.within),
                 span: root
                     .key(key)
                     .and_then(|k| k.span())
@@ -334,7 +338,7 @@ impl Cx<'_> {
                 let span = item.span().unwrap_or(0..0);
                 self.err(
                     "R0107",
-                    format!("`{key}` doit être une table `[{key}]`"),
+                    format!("`{key}` doit être une table `[{}{key}]`", self.within),
                     span,
                 );
                 None
@@ -476,6 +480,7 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
         Kind::Policy => policy_obj(cx, &root, name, namespace),
         Kind::Personne => personne_obj(cx, &root, name, namespace),
         Kind::Droit => droit_obj(cx, &root, name, namespace),
+        Kind::Disque => disque_obj(cx, &root, name, namespace),
         Kind::Config => config_obj(cx, &root, name, namespace),
     }
 }
@@ -718,63 +723,17 @@ fn service_obj(
 
     let start = cx.section(r, "demarrage").and_then(|s| start(cx, r, &s));
 
-    let mut env = BTreeMap::new();
-    if let Some(s) = cx.section(r, "env") {
-        for (k, item) in s.t.iter() {
-            let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
-            if let Some(v) = item.as_str() {
-                if ruche_core::looks_secret(k, v) {
-                    cx.warnings.push(
-                        Diagnostic::warning(
-                            "W0201",
-                            format!("`{k}` ressemble à un secret écrit en clair"),
-                        )
-                        .at(cx.map, span)
-                        .label("valeur en clair")
-                        .help(format!(
-                            "créez un objet `secret` et écrivez `{k} = {{ secret = \"nom\" }}`"
-                        )),
-                    );
-                }
-                env.insert(k.to_owned(), EnvValue::Plain(v.to_owned()));
-            } else if let Some(t) = item.as_table_like() {
-                let sub = Sec {
-                    t,
-                    label: format!("[env] {k}"),
-                    span: span.clone(),
-                };
-                cx.unknown_keys(&sub, schema::SERVICE_ENV_SECRET);
-                if let Some(n) = cx.parsed::<Name>(&sub, "secret", "{ secret = \"nom\" }", true) {
-                    cx.warnings.push(
-                        Diagnostic::warning(
-                            "W0202",
-                            format!("le secret `{n}` passe par une variable d'environnement"),
-                        )
-                        .at(cx.map, span)
-                        .label("visible de tout le processus et de ses enfants")
-                        .help(format!(
-                            "si l'application sait lire un fichier, ajoutez `[secrets]` avec `{n} = \"/run/secrets/{n}\"` et donnez-lui ce chemin"
-                        )),
-                    );
-                    env.insert(k.to_owned(), EnvValue::Secret(n));
-                }
-            } else {
-                cx.err(
-                    "R0107",
-                    format!("`{k}` dans [env] doit être une chaîne ou `{{ secret = \"nom\" }}`"),
-                    span,
-                );
-            }
-        }
-    }
-
+    let env = env(cx, r);
     let secret_files = secret_files(cx, r);
 
     let (tmpfs, tmpfs_sizes) = tmpfs(cx, root, resources.as_ref().map(|r| r.memory));
 
     let mut volumes = BTreeMap::new();
+    // Tous les volumes écrits, même ceux refusés plus bas.
+    let mut ecrits = Volumes::new();
     if let Some(s) = cx.section(r, "volumes") {
         for (k, item) in s.t.iter() {
+            ecrits.insert(k.to_owned(), false);
             let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
             let Some(t) = item.as_table_like() else {
                 cx.err(
@@ -789,7 +748,18 @@ fn service_obj(
                 label: format!("[volumes.{k}]"),
                 span: span.clone(),
             };
-            cx.unknown_keys(&sub, schema::SERVICE_VOLUME);
+            if t.contains_key("disque") {
+                let span = Cx::item_span(&sub, "disque");
+                cx.err(
+                    "R1704",
+                    format!("choisir le disque du volume `{k}` n'est pas encore possible"),
+                    span,
+                )
+                .help = Some(
+                    "retirez `disque` : un volume reste sur le disque de sa machine. Pour ses copies, écrivez `[sauvegarde]` avec `vers`".into(),
+                );
+            }
+            cx.keys_outside(&sub, volume_keys());
             let vname: Option<Name> = match k.parse() {
                 Ok(n) => Some(n),
                 Err(e) => {
@@ -814,12 +784,23 @@ fn service_obj(
                 cx.err("R0214", format!("volume `{k}` de {} octets", s.0), span)
                     .help = Some("ajoutez l'unité, par exemple `size = \"5Gi\"`".into());
             }
+            let ephemere = cx.opt_bool(&sub, "ephemere").unwrap_or(false);
+            ecrits.insert(k.to_owned(), ephemere);
             if let (Some(n), Some(path)) = (vname, path) {
-                volumes.insert(n, VolumeSpec { path, size });
+                let v = VolumeSpec {
+                    path,
+                    size,
+                    ephemere,
+                };
+                volumes.insert(n, v);
             }
         }
     }
 
+    let genre = genre(cx, root, &ecrits);
+    let sauvegarde = cx
+        .section(r, "sauvegarde")
+        .and_then(|s| sauvegarde(cx, &s, &ecrits));
     let hidden: Vec<&str> = volumes
         .values()
         .map(|v| v.path.as_str())
@@ -827,6 +808,7 @@ fn service_obj(
         .collect();
     let configs = config_dirs(cx, r, &hidden);
     let env_from = env_from(cx, root);
+    let containers = containers(cx, r, &volumes, &ports);
 
     Some(Object::Service(ServiceSpec {
         name: name?,
@@ -847,13 +829,374 @@ fn service_obj(
         command,
         args,
         load,
+        genre,
+        sauvegarde,
         node: node(cx, root),
         configs,
         env_from,
         start,
         copies,
+        containers,
         config_files: BTreeMap::new(),
     }))
+}
+
+/// Champs lus dans un volume, et `disque`, refusé avec sa propre phrase.
+fn volume_keys() -> Vec<&'static str> {
+    let lus = schema::SERVICE_VOLUME.iter().map(|f| f.name);
+    lus.chain(["disque"]).collect()
+}
+
+/// Volumes écrits dans le fichier ; vrai pour un volume éphémère.
+type Volumes = BTreeMap<String, bool>;
+
+fn gardes(volumes: &Volumes) -> impl Iterator<Item = &str> {
+    let gardes = volumes.iter().filter(|(_, ephemere)| !**ephemere);
+    gardes.map(|(nom, _)| nom.as_str())
+}
+
+/// `type = "stateless"` ou `"stateful"`. Écrit, il doit dire vrai : un volume
+/// oublié là perdrait ses données.
+fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &Volumes) -> Option<Genre> {
+    let ecrit = cx.opt_str(root, "type")?;
+    let span = Cx::item_span(root, "type");
+    match ecrit.as_str() {
+        "stateful" => return Some(Genre::Stateful),
+        "stateless" => {}
+        autre => {
+            cx.err("R1701", format!("type de service inconnu `{autre}`"), span)
+                .help = Some("valeurs permises : \"stateless\", \"stateful\"".into());
+            return None;
+        }
+    }
+    if let Some(nom) = gardes(volumes).next() {
+        cx.err(
+            "R1701",
+            format!("un service `stateless` ne garde rien, or le volume `{nom}` est à garder"),
+            span,
+        )
+        .help = Some(format!(
+            "écrivez `type = \"stateful\"`, ou `ephemere = true` dans `[volumes.{nom}]` si son contenu peut se perdre"
+        ));
+    } else if root.t.contains_key("sauvegarde") {
+        cx.err(
+            "R1701",
+            "un service `stateless` n'a rien à copier, or il a une section [sauvegarde]",
+            span,
+        )
+        .help = Some("retirez `[sauvegarde]`, ou écrivez `type = \"stateful\"`".into());
+    }
+    Some(Genre::Stateless)
+}
+
+fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<SauvegardeSpec> {
+    cx.unknown_keys(s, schema::SERVICE_SAUVEGARDE);
+    let vers = disques(cx, s);
+    let export = cx.program(s, "export");
+    let exclure = dossiers(cx, s, "exclure", volumes);
+    let dossiers = dossiers(cx, s, "dossiers", volumes);
+    let arret = cx.opt_bool(s, "arret").unwrap_or(false);
+    // Un `stateless` ou un dossier nommé ont déjà leur propre message.
+    let muette =
+        dossiers.is_empty() && exclure.is_empty() && !cx.errors.iter().any(|e| e.code == "R1701");
+    if muette && !s.t.contains_key("export") && gardes(volumes).next().is_none() {
+        cx.err(
+            "R1702",
+            "[sauvegarde] ne copie rien : ce service n'a aucun volume à garder",
+            s.span.clone(),
+        )
+        .help = Some(
+            "retirez `ephemere = true` du volume à copier, ajoutez un volume, ou écrivez `export`"
+                .into(),
+        );
+    }
+    if s.t.contains_key("export") {
+        let en_trop = [
+            ("dossiers", s.t.contains_key("dossiers")),
+            ("exclure", s.t.contains_key("exclure")),
+            ("arret", arret),
+        ];
+        for (cle, _) in en_trop.into_iter().filter(|(_, ecrit)| *ecrit) {
+            let span = Cx::item_span(s, cle);
+            cx.err("R1702", format!("`{cle}` ne va pas avec `export`"), span)
+                .help = Some(
+                "avec `export`, la copie est la sortie de la commande, lancée dans le service en marche : gardez l'un ou l'autre"
+                    .into(),
+            );
+        }
+    }
+    let regle = SauvegardeSpec {
+        vers: vers?,
+        export,
+        dossiers,
+        exclure,
+        arret,
+    };
+    let dehors = regle.hors_copie(gardes(volumes));
+    if !dehors.is_empty() {
+        let noms: Vec<String> = dehors.iter().map(|n| format!("`{n}`")).collect();
+        let noms = noms.join(", ");
+        let (cle, texte, aide) = match regle.export {
+            Some(_) => (
+                "export",
+                format!(
+                    "`export` ne copie que la base, et ce service garde plusieurs volumes : {noms}"
+                ),
+                "mettez ce qui n'est pas la base dans un autre service",
+            ),
+            None => (
+                "dossiers",
+                format!("volume {noms} hors des copies : `dossiers` ne le nomme pas"),
+                "ajoutez-le à `dossiers`",
+            ),
+        };
+        cx.warnings.push(
+            Diagnostic::warning("W0249", texte)
+                .at(cx.map, Cx::item_span(s, cle))
+                .label("le reste ne reviendra pas avec le serveur")
+                .help(format!(
+                    "{aide}, ou écrivez `ephemere = true` dans un volume dont le contenu peut se perdre"
+                )),
+        );
+    }
+    Some(regle)
+}
+
+/// `vers = ["coffre", "pc"]`
+fn disques(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Vec<Name>> {
+    let exemple = "vers = [\"coffre\"]";
+    if !s.t.contains_key("vers") {
+        cx.missing(s, "vers", exemple);
+        return None;
+    }
+    let liste = cx.str_list(s, "vers")?;
+    let span = Cx::item_span(s, "vers");
+    if liste.is_empty() {
+        cx.err("R1702", "`vers` ne nomme aucun disque", span).help =
+            Some(format!("par exemple `{exemple}`"));
+        return None;
+    }
+    let mut out: Vec<Name> = Vec::new();
+    for l in &liste {
+        match l.parse::<Name>() {
+            Ok(n) if out.contains(&n) => {
+                let msg = format!("le disque `{n}` est deux fois dans `vers`");
+                cx.err("R1702", msg, span.clone()).help =
+                    Some("une seconde copie va sur un autre disque".into());
+            }
+            Ok(n) => out.push(n),
+            Err(e) => {
+                cx.err(e.code(), e.to_string(), span.clone()).help =
+                    Some(format!("par exemple `{exemple}`"));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Liste de `volume/chemin`, chacun dans un volume gardé.
+fn dossiers(cx: &mut Cx<'_>, s: &Sec<'_>, cle: &str, volumes: &Volumes) -> Vec<String> {
+    let liste = cx.str_list(s, cle).unwrap_or_default();
+    let gardes: Vec<&str> = gardes(volumes).collect();
+    for d in &liste {
+        let volume = d.split('/').next().unwrap_or_default();
+        let ephemere = volumes.get(volume) == Some(&true);
+        let msg = if ephemere {
+            format!("`{d}` dans `{cle}` : le volume `{volume}` est éphémère, donc jamais copié")
+        } else if !gardes.contains(&volume) {
+            format!("`{d}` dans `{cle}` ne commence pas par le nom d'un volume du service")
+        } else if !d.split('/').all(vrai_nom) || d.contains('\0') {
+            format!("chemin `{d}` impossible dans `{cle}`")
+        } else {
+            continue;
+        };
+        let span = Cx::item_span(s, cle);
+        cx.err("R1702", msg, span).help = Some(match gardes.first() {
+            Some(v) => format!(
+                "écrivez le volume puis le chemin, sans `..`, par exemple `{v}/config` ; volumes gardés : {}",
+                gardes.join(", ")
+            ),
+            None => "ce service n'a aucun volume à garder : ajoutez `[volumes.data]`".into(),
+        });
+    }
+    liste
+}
+
+/// Nom de fichier ou de dossier dans un chemin.
+fn vrai_nom(n: &str) -> bool {
+    !matches!(n, "" | "." | "..")
+}
+
+/// Section `[env]`.
+fn env(cx: &mut Cx<'_>, r: &dyn TableLike) -> BTreeMap<String, EnvValue> {
+    let mut env = BTreeMap::new();
+    if let Some(s) = cx.section(r, "env") {
+        for (k, item) in s.t.iter() {
+            let span = s.t.key(k).and_then(|k| k.span()).unwrap_or(0..0);
+            if let Some(v) = item.as_str() {
+                if ruche_core::looks_secret(k, v) {
+                    cx.warnings.push(
+                        Diagnostic::warning(
+                            "W0201",
+                            format!("`{k}` ressemble à un secret écrit en clair"),
+                        )
+                        .at(cx.map, span)
+                        .label("valeur en clair")
+                        .help(format!(
+                            "créez un objet `secret` et écrivez `{k} = {{ secret = \"nom\" }}`"
+                        )),
+                    );
+                }
+                env.insert(k.to_owned(), EnvValue::Plain(v.to_owned()));
+            } else if let Some(t) = item.as_table_like() {
+                let sub = Sec {
+                    t,
+                    label: format!("{} {k}", s.label),
+                    span: span.clone(),
+                };
+                cx.unknown_keys(&sub, schema::SERVICE_ENV_SECRET);
+                if let Some(n) = cx.parsed::<Name>(&sub, "secret", "{ secret = \"nom\" }", true) {
+                    cx.warnings.push(
+                        Diagnostic::warning(
+                            "W0202",
+                            format!("le secret `{n}` passe par une variable d'environnement"),
+                        )
+                        .at(cx.map, span)
+                        .label("visible de tout le processus et de ses enfants")
+                        .help(format!(
+                            "si l'application sait lire un fichier, ajoutez `[secrets]` avec `{n} = \"/run/secrets/{n}\"` et donnez-lui ce chemin"
+                        )),
+                    );
+                    env.insert(k.to_owned(), EnvValue::Secret(n));
+                }
+            } else {
+                cx.err(
+                    "R0107",
+                    format!(
+                        "`{k}` dans {} doit être une chaîne ou `{{ secret = \"nom\" }}`",
+                        s.label
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+    env
+}
+
+/// Conteneurs ajoutés, sections `[containers.<nom>]`.
+fn containers(
+    cx: &mut Cx<'_>,
+    r: &dyn TableLike,
+    volumes: &BTreeMap<Name, VolumeSpec>,
+    ports: &[u16],
+) -> BTreeMap<Name, SideSpec> {
+    const MAX: usize = 5;
+    let mut out: BTreeMap<Name, SideSpec> = BTreeMap::new();
+    let Some(all) = cx.section(r, "containers") else {
+        return out;
+    };
+    if all.t.len() > MAX {
+        let msg = format!("{} conteneurs ajoutés, {MAX} au plus", all.t.len());
+        cx.err("R0107", msg, all.span.clone()).help = Some(
+            "un pod sert à ce qui ne vit pas séparément : faites des autres des `service`".into(),
+        );
+    }
+    let mut taken = ports.to_vec();
+    for (k, _) in all.t.iter() {
+        cx.within = "containers.".into();
+        let Some(s) = cx.section(all.t, k) else {
+            continue;
+        };
+        cx.within = format!("containers.{k}.");
+        cx.unknown_keys(&s, schema::SERVICE_CONTAINER);
+        let name = match k.parse::<Name>() {
+            Ok(n) => Some(n),
+            Err(e) => {
+                cx.err("R0111", format!("{e}"), s.span.clone());
+                None
+            }
+        };
+        let image = cx.parsed::<ImageRef>(
+            &s,
+            "image",
+            "docker.io/library/redis@sha256:<empreinte>",
+            true,
+        );
+        let image_exceptions = image_exceptions(cx, &s);
+        let cpu = cx.parsed(&s, "cpu", "cpu = \"200m\"", true);
+        let memory = cx.parsed(&s, "memory", "memory = \"64Mi\"", true);
+        let probe_tcp = cx.port(&s, "probe_tcp", false);
+        if let Some(p) = probe_tcp {
+            if taken.contains(&p) {
+                let span = Cx::item_span(&s, "probe_tcp");
+                cx.err("R0218", format!("le port {p} est déjà pris dans ce pod"), span)
+                    .help = Some(
+                    "les conteneurs d'un pod partagent leur adresse : chacun écoute sur ses propres ports".into(),
+                );
+            }
+            taken.push(p);
+        }
+        let mut seen = BTreeMap::new();
+        if let Some(v) = cx.section(s.t, "volumes") {
+            for (k, _) in v.t.iter() {
+                let Some(path) = cx.opt_str(&v, k) else {
+                    continue;
+                };
+                let span = Cx::item_span(&v, k);
+                let known = volumes.keys().find(|n| n.as_str() == k);
+                match known {
+                    None => {
+                        cx.err("R0219", format!("ce service n'a pas de volume `{k}`"), span)
+                            .help = Some(format!("déclarez-le d'abord par `[volumes.{k}]`"));
+                    }
+                    Some(_) if !tmpfs_path(&path) => {
+                        cx.err("R0211", format!("chemin de volume `{path}` invalide"), span)
+                            .help = Some(format!(
+                            "utilisez un chemin absolu, sans `..`, par exemple `{k} = \"/data\"`"
+                        ));
+                    }
+                    Some(n) => {
+                        seen.insert(n.clone(), path);
+                    }
+                }
+            }
+        }
+        let mut tmpfs = cx.str_list(&s, "tmpfs").unwrap_or_default();
+        if let Some(bad) = tmpfs.iter().find(|p| !tmpfs_path(p)) {
+            let span = Cx::item_span(&s, "tmpfs");
+            cx.err("R0212", format!("chemin tmpfs `{bad}` invalide"), span)
+                .help =
+                Some("utilisez un chemin absolu, sans `..`, par exemple `/var/cache/nginx`".into());
+            tmpfs.clear();
+        }
+        let hidden: Vec<&str> = seen.values().chain(&tmpfs).map(String::as_str).collect();
+        let configs = config_dirs(cx, s.t, &hidden);
+        let (command, args) = (cx.program(&s, "command"), cx.words(&s, "args"));
+        let (env, secret_files) = (env(cx, s.t), secret_files(cx, s.t));
+        let (Some(name), Some(image), Some(cpu), Some(memory)) = (name, image, cpu, memory) else {
+            continue;
+        };
+        out.insert(
+            name,
+            SideSpec {
+                image,
+                resources: Resources { cpu, memory },
+                image_exceptions,
+                probe_tcp,
+                command,
+                args,
+                tmpfs,
+                env,
+                secret_files,
+                volumes: seen,
+                configs,
+                config_files: BTreeMap::new(),
+            },
+        );
+    }
+    cx.within.clear();
+    out
 }
 
 /// `tmpfs = ["/chemin", { path = "/chemin", size = "256Mi" }]`. Une taille
@@ -1618,4 +1961,115 @@ fn droit_obj(
         granted_by: None,
         granted_at: None,
     }))
+}
+
+/// Où Ruche garde ses données : une copie rangée là partirait avec elles.
+const DONNEES: &str = "/var/lib/ruche";
+
+/// Son disque, dans `ruche disque`.
+const DISQUE_DE_RUCHE: &str = "interne";
+
+fn disque_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_root(root, schema::DISQUE);
+    if namespace.as_ref().is_some_and(|n| !n.is_platform()) {
+        let span = Cx::item_span(root, "namespace");
+        cx.err(
+            "R1705",
+            "les disques vivent dans le namespace `plateforme`",
+            span,
+        )
+        .help = Some("les services de tous les projets les nomment dans `[sauvegarde]`".into());
+    }
+    if name.as_ref().is_some_and(|n| n.as_str() == DISQUE_DE_RUCHE) {
+        let span = Cx::item_span(root, "name");
+        let msg = format!("`{DISQUE_DE_RUCHE}` est le nom du disque de Ruche");
+        cx.err("R1705", msg, span).help =
+            Some("prenez un autre nom : `ruche disque` les confondrait".into());
+    }
+    let vm = match cx.req_str(root, "type", "type = \"vm\"").as_deref() {
+        None => false,
+        Some("vm") => true,
+        Some(autre) => {
+            let msg = match autre {
+                "nfs" | "s3" => format!("les disques `{autre}` ne sont pas encore disponibles"),
+                _ => format!("type de disque inconnu `{autre}`"),
+            };
+            let span = Cx::item_span(root, "type");
+            cx.err("R1705", msg, span).help =
+                Some("écrivez `type = \"vm\"` : un dossier d'une machine".into());
+            false
+        }
+    };
+    let usage = match cx
+        .req_str(root, "usage", "usage = \"sauvegarde\"")
+        .as_deref()
+    {
+        None => None,
+        Some("sauvegarde") => Some(UsageDisque::Sauvegarde),
+        Some("travail") => {
+            let span = Cx::item_span(root, "usage");
+            cx.err(
+                "R1704",
+                "un disque de travail ne peut pas encore se déclarer",
+                span,
+            )
+            .help = Some(
+                "les volumes restent sur le disque de leur machine ; écrivez `usage = \"sauvegarde\"` pour un disque de copies".into(),
+            );
+            None
+        }
+        Some(autre) => {
+            let span = Cx::item_span(root, "usage");
+            cx.err(
+                "R1705",
+                format!("valeur `{autre}` inconnue pour `usage`"),
+                span,
+            )
+            .help = Some("valeur permise : \"sauvegarde\"".into());
+            None
+        }
+    };
+    let machine: Option<Name> = cx.parsed(root, "machine", "machine = \"dsm01\"", true);
+    let dossier = cx.req_str(root, "dossier", "dossier = \"/mnt/disque2\"");
+    let dossier = dossier.and_then(|d| dossier_de_disque(cx, root, &d));
+    let defaut = cx.opt_bool(root, "defaut").unwrap_or(false);
+    let lieu = Lieu::Vm {
+        machine: machine?,
+        dossier: dossier?,
+    };
+    Some(Object::Disque(DisqueSpec {
+        name: name?,
+        namespace: namespace?,
+        usage: usage?,
+        lieu: vm.then_some(lieu)?,
+        defaut,
+    }))
+}
+
+/// Chemin absolu, sans `/` final, hors des données de Ruche.
+fn dossier_de_disque(cx: &mut Cx<'_>, root: &Sec<'_>, ecrit: &str) -> Option<String> {
+    let d = ecrit.strip_suffix('/').unwrap_or(ecrit);
+    let droit = ecrit == "/"
+        || d.strip_prefix('/')
+            .is_some_and(|r| r.split('/').all(vrai_nom) && !r.contains('\0'));
+    let msg = if !droit {
+        format!("dossier `{ecrit}` impossible : un chemin absolu est attendu, sans `..` ni `//`")
+    } else if Path::new(d).starts_with(DONNEES) {
+        format!("le dossier `{ecrit}` est dans les données de Ruche ({DONNEES})")
+    } else if ecrit == "/" || Path::new(DONNEES).starts_with(d) {
+        format!("le dossier `{ecrit}` contient les données de Ruche ({DONNEES})")
+    } else {
+        return Some(d.to_owned());
+    };
+    let span = Cx::item_span(root, "dossier");
+    cx.err("R1705", msg, span).help = Some(
+        "prenez un dossier d'un autre disque, par exemple `/mnt/disque2` : une copie doit survivre à la perte de l'original"
+            .into(),
+    );
+    None
 }

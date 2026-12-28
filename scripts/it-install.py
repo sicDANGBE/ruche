@@ -641,6 +641,49 @@ def effacer():
     assert not os.path.exists(IMG) and not os.path.exists(BIN)
 
 
+def remonter(ligne, parts):
+    print("== serveur perdu, remonté depuis son disque de sauvegarde")
+    sh("mkdir -p /mnt/coffre; mount -t tmpfs tmpfs /mnt/coffre")
+    with open("/tmp/disque.toml", "w", encoding="utf-8") as f:
+        f.write('api = "ruche/v1"\nkind = "disque"\nname = "coffre"\nnamespace = "plateforme"\ntype = "vm"\nmachine = "ici"\ndossier = "/mnt/coffre"\nusage = "sauvegarde"\ndefaut = true\n')
+    sh("ruche apply -f /tmp/disque.toml")
+    n = lancements()
+    print(sh("ruche sauvegarde lancer"))
+    effacer()
+    t = terminal(f"{ligne} {HTTPS} --http 127.0.0.1:8999 --taille 2G --allow-unencrypted-disk")
+    neuves = []
+    for i in (1, 2, 3):
+        t.expect(rf"part {i} : (\S+)")
+        neuves.append(t.match[1])
+    t.expect("rangées")
+    t.sendline("")
+    fin(t)
+    t = terminal("ruche restaurer --machine --depuis /mnt/coffre")
+    # Celles d'ici sont refusées, et redemandées.
+    for deux in (neuves[:2], parts[1:]):
+        t.expect("part 1 sur 2")
+        t.sendline(deux[0])
+        t.expect("part 2 sur 2")
+        t.sendline(deux[1])
+    t.expect("tapez son nom")
+    for nom in ("site", "voisin"):
+        assert re.search(rf"a/b/{nom} +aucune donnée à garder", t.before), t.before
+    t.sendline(os.uname().nodename)
+    dit = fin(t)
+    assert "est remonté, avec 3 service(s)" in dit, dit
+    # Seul `temoin` a un volume : lui seul revient à une copie.
+    rendues = dit.replace("\r", "").split("Données revenues à leur copie du :\n")[1].split("\n\n")[0]
+    assert re.fullmatch(r"  a/b/temoin : \d{4}-\d\d-\d\d [^\n]*\n?", rendues), dit
+    assert not any(p in dit + sh("journalctl -u ruche; cat /var/lib/ruche/audit.log") for p in parts + neuves)
+    attendre("service remonté sur son volume", lambda: pret() and lancements() == n + 1)
+    conf = open(CONF, encoding="utf-8").read()
+    assert "8999" not in conf and "--miroir essai.local" in conf, conf
+    arret_voulu()
+    sh("ruche unlock", 1, "\n".join(neuves[:2]))
+    sh("ruche unlock", 0, "\n".join(parts[:2]))
+    assert "R1711" in sh("ruche restaurer --machine --depuis /mnt/coffre", 1, "")
+
+
 def code_du_telephone(secret):
     compteur = (int(time.time()) // 30).to_bytes(8, "big")
     h = hmac.new(base64.b32decode(secret + "=" * (-len(secret) % 8)), compteur, "sha1").digest()
@@ -896,6 +939,8 @@ def main():
     sh("ruche unlock", 0, "\n".join(parts[1:]))
     attendre("service relancé sur son volume", lambda: pret() and lancements() == 3)
     taille_imposee()
+
+    remonter(ligne, parts)
 
     print("== retrait complet")
     effacer()

@@ -110,9 +110,10 @@ ruche --sur dsm01 apply -f site.toml
 | Pour | Il faut |
 |---|---|
 | lire | votre clé ; sa phrase de passe est demandée toutes les 8 heures |
-| modifier | en plus, un code du téléphone, valable 8 heures pour cette clé |
+| modifier, lancer une copie, restaurer un service | en plus, un code du téléphone, valable 8 heures pour cette clé |
 | personnes, droits, second facteur, machines, `rekey`, `update` | un code de moins de 5 minutes |
 | `unlock` | votre clé et 2 parts, sans code : verrouillé, Ruche ne peut pas le vérifier |
+| `ruche sauvegarde cle`, `ruche restaurer --machine` | être sur la machine : ils ouvrent ou remplacent tout, et sont refusés à distance |
 
 Tant que Ruche est verrouillé, seuls `status` et `unlock` répondent à distance :
 
@@ -206,6 +207,7 @@ ruche --sur dehors status
 
 Un robot a sa propre clé, et ne donne pas de code du téléphone. En échange, il n'a que le droit
 `membre`, dans les namespaces que vous nommez : il ne crée ni personne, ni droit, ni accès (`R1809`).
+Il ne lance pas de copie, ne restaure rien, et ne change pas `[sauvegarde]` (`R1709`).
 
 Créez sa clé sur votre poste, avec une phrase de passe tirée au hasard :
 
@@ -295,8 +297,9 @@ Puis `sudo systemctl daemon-reload && sudo systemctl restart ruche`, et `sudo ru
 | `R1821` ne répond pas | pas sur le même réseau, pare-feu de la machine, ou aucune clé déclarée |
 | `R1822` ce n'est pas la bonne machine | adresse reprise par une autre, ou Ruche réinstallé : comparez les empreintes |
 | `R1823` refuse cette clé | clé absente de `cles` ; `ruche cle` affiche la vôtre |
+| `R1814`, `R1824` ne se fait pas à distance | lancez la commande sur la machine même ; ou Ruche y est plus ancien que sur votre poste |
 | `R1809` un robot ne touche ni… | ce changement se fait avec votre propre clé |
-| `R1814` mise à jour impossible ou échouée | le message dit pourquoi ; l'ancienne version tourne toujours |
+| `R1815` mise à jour impossible ou échouée | le message dit pourquoi ; l'ancienne version tourne toujours |
 | `R1813` administration fermée ici | la machine est réglée avec `--admin non` |
 | `R1804` un témoin ne vérifie pas le code | passez par une machine de confiance : `--par` |
 | `R1806` pas joignable d'ici | la machine du milieu n'est pas reliée à l'autre : `ruche --sur dsm01 node` |

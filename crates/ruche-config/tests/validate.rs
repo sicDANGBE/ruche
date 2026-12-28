@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use ruche_config::{Diagnostic, EnvValue, HttpMode, Kind, Listen, Object, Probe, Severity, load};
+use ruche_config::{
+    ConfigSpec, Diagnostic, EnvValue, Genre, HttpMode, Kind, Lieu, Listen, Object, Probe, Severity,
+    UsageDisque, load,
+};
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(
@@ -649,6 +653,306 @@ fn secrets_written_in_a_command_are_reported() {
     assert!(l.warnings.is_empty(), "{:?}", l.warnings);
 }
 
+fn disque(extra: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"coffre\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"dsm01\"\ndossier = \"/mnt/disque2\"\nusage = \"sauvegarde\"\n{extra}"
+    )
+}
+
+/// Le service de base, avec un `type`, un volume gardé `data` et le reste.
+fn a_donnees(genre: &str, reste: &str) -> String {
+    let tete = format!("namespace = \"a/b\"\n{genre}");
+    service(&format!(
+        "{PROBE}\n[volumes.data]\npath = \"/data\"\n{reste}"
+    ))
+    .replace("namespace = \"a/b\"\n", &tete)
+}
+
+fn refuse(src: &str, code: &str, mot: &str) {
+    let d = load_str(src).expect_err(src);
+    assert_eq!(codes(&d), [code], "{src}\n{d:#?}");
+    assert!(d[0].message.contains(mot), "{mot} : {:#?}", d[0]);
+    assert!(d[0].help.is_some(), "aide absente : {:#?}", d[0]);
+}
+
+#[test]
+fn volume_makes_a_service_stateful() {
+    assert_eq!(spec(&service(PROBE)).genre(), Genre::Stateless);
+    let s = spec(&a_donnees("", ""));
+    assert_eq!((s.genre, s.genre()), (None, Genre::Stateful));
+    // Écrit, le type l'emporte.
+    let sans_volume = service(PROBE).replace(
+        "namespace = \"a/b\"\n",
+        "namespace = \"a/b\"\ntype = \"stateful\"\n",
+    );
+    assert_eq!(spec(&sans_volume).genre(), Genre::Stateful);
+    refuse(&a_donnees("type = \"autre\"\n", ""), "R1701", "autre");
+}
+
+#[test]
+fn stateless_with_a_kept_volume_is_refused() {
+    refuse(&a_donnees("type = \"stateless\"\n", ""), "R1701", "`data`");
+}
+
+#[test]
+fn stateless_with_an_ephemeral_volume_is_fine() {
+    for genre in ["", "type = \"stateless\"\n"] {
+        let s = spec(&a_donnees(genre, "ephemere = true\n"));
+        assert_eq!(s.genre(), Genre::Stateless);
+        assert!(s.volumes.values().all(|v| v.ephemere));
+    }
+}
+
+#[test]
+fn stateless_with_a_backup_is_refused() {
+    let src = a_donnees(
+        "type = \"stateless\"\n",
+        "ephemere = true\n[sauvegarde]\nvers = [\"coffre\"]\n",
+    );
+    refuse(&src, "R1701", "[sauvegarde]");
+}
+
+fn sauve(reste: &str) -> String {
+    a_donnees(
+        "",
+        &format!("[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\n{reste}"),
+    )
+}
+
+#[test]
+fn backup_section_is_read() {
+    let s = spec(&sauve(
+        "vers = [\"coffre\", \"pc\"]\ndossiers = [\"data/config\", \"data\"]\nexclure = [\"data/tmp\"]\narret = true\n",
+    ));
+    let b = s.sauvegarde.unwrap();
+    let vers: Vec<_> = b.vers.iter().map(|n| n.as_str()).collect();
+    assert_eq!(vers, ["coffre", "pc"]);
+    assert_eq!(b.dossiers, ["data/config", "data"]);
+    assert_eq!(b.exclure, ["data/tmp"]);
+    assert!(b.arret && b.export.is_none());
+    let s = spec(&sauve("vers = [\"coffre\"]\nexport = [\"pg_dumpall\"]\n"));
+    assert_eq!(s.sauvegarde.unwrap().export.unwrap(), ["pg_dumpall"]);
+}
+
+#[test]
+fn backup_needs_at_least_one_disk() {
+    let d = load_str(&sauve("arret = true\n")).unwrap_err();
+    assert_eq!(codes(&d), ["R0106"]);
+    refuse(&sauve("vers = []\n"), "R1702", "vers");
+    refuse(&sauve("vers = [\"c\", \"c\"]\n"), "R1702", "deux fois");
+    let d = load_str(&sauve("vers = [\"Pas Un Nom\"]\n")).unwrap_err();
+    assert_eq!(codes(&d), ["R0111"]);
+}
+
+#[test]
+fn backup_that_copies_nothing_is_refused() {
+    let ephemere = a_donnees("", "ephemere = true\n[sauvegarde]\nvers = [\"coffre\"]\n");
+    refuse(&ephemere, "R1702", "ne copie rien");
+    let sans_volume = service(&format!("{PROBE}\n[sauvegarde]\nvers = [\"coffre\"]\n"));
+    refuse(&sans_volume, "R1702", "ne copie rien");
+    let arret = format!("{sans_volume}dossiers = []\narret = true\n");
+    refuse(&arret, "R1702", "ne copie rien");
+    // La sortie d'une commande se passe de volume.
+    for src in [&ephemere, &sans_volume] {
+        assert!(
+            load_str(&format!("{src}export = [\"/e\"]\n")).is_ok(),
+            "{src}"
+        );
+    }
+}
+
+/// Une seule faute, un seul message : le volume existe, il lui manque `path`.
+#[test]
+fn volume_without_a_path_is_still_a_volume() {
+    for reste in ["", "dossiers = [\"data/x\"]\n", "exclure = [\"data/x\"]\n"] {
+        let src = a_donnees("", &format!("[sauvegarde]\nvers = [\"coffre\"]\n{reste}"))
+            .replace("path = \"/data\"\n", "");
+        let d = load_str(&src).unwrap_err();
+        assert_eq!(codes(&d), ["R0106"], "{src}\n{d:#?}");
+    }
+}
+
+const EXPORT: &str = "vers = [\"coffre\"]\nexport = [\"pg_dumpall\"]\n";
+
+#[test]
+fn export_with_dossiers_is_refused() {
+    let src = sauve(&format!("{EXPORT}dossiers = [\"data\"]\n"));
+    refuse(&src, "R1702", "`dossiers`");
+    let src = sauve(&format!("{EXPORT}exclure = [\"data/tmp\"]\n"));
+    refuse(&src, "R1702", "`exclure`");
+}
+
+#[test]
+fn export_with_arret_is_refused() {
+    refuse(
+        &sauve(&format!("{EXPORT}arret = true\n")),
+        "R1702",
+        "`arret`",
+    );
+    assert!(load_str(&sauve(&format!("{EXPORT}arret = false\n"))).is_ok());
+}
+
+#[test]
+fn dossier_must_start_with_a_volume_name() {
+    let avec = |champ: &str, d: &str| sauve(&format!("vers = [\"coffre\"]\n{champ} = [\"{d}\"]\n"));
+    for champ in ["dossiers", "exclure"] {
+        for bon in ["data", "data/config", "data/a b/é"] {
+            assert!(load_str(&avec(champ, bon)).is_ok(), "{champ} {bon}");
+        }
+        for faux in [
+            "../x",
+            "autre/x",
+            "/data/x",
+            "data/../x",
+            "data/./x",
+            "data//x",
+            "data/",
+            "database",
+            "",
+            // Jamais copié.
+            "cache/x",
+        ] {
+            refuse(&avec(champ, faux), "R1702", &format!("`{faux}`"));
+        }
+    }
+}
+
+#[test]
+fn working_disks_are_not_available_yet() {
+    refuse(&a_donnees("", "disque = \"nas\"\n"), "R1704", "pas encore");
+    let travail = disque("").replace("\"sauvegarde\"", "\"travail\"");
+    refuse(&travail, "R1704", "pas encore");
+}
+
+#[test]
+fn disk_is_read() {
+    let Object::Disque(d) = load_str(&disque("")).unwrap().object else {
+        panic!()
+    };
+    assert_eq!(d.usage, UsageDisque::Sauvegarde);
+    assert!(!d.defaut);
+    let Lieu::Vm { machine, dossier } = &d.lieu;
+    assert_eq!(
+        (machine.as_str(), dossier.as_str()),
+        ("dsm01", "/mnt/disque2")
+    );
+    let o = load_str(&disque("defaut = true\n")).unwrap().object;
+    assert_eq!(o.key().to_string(), "disque/plateforme/coffre");
+    assert!(matches!(o, Object::Disque(d) if d.defaut));
+    let ecrit = |de: &str, a: &str| disque("").replace(de, a);
+    refuse(&ecrit("\"vm\"", "\"nfs\""), "R1705", "pas encore");
+    refuse(&ecrit("\"vm\"", "\"s3\""), "R1705", "pas encore");
+    refuse(&ecrit("\"vm\"", "\"zfs\""), "R1705", "zfs");
+    refuse(&ecrit("\"sauvegarde\"", "\"autre\""), "R1705", "autre");
+}
+
+#[test]
+fn disk_inside_ruche_data_is_refused() {
+    let vers = |d: &str| disque("").replace("/mnt/disque2", d);
+    for faux in [
+        "/var/lib/ruche",
+        "/var/lib/ruche/",
+        "/var/lib/ruche/copies",
+        "/var/lib//ruche/copies",
+        "/var/./lib/ruche/copies",
+        "/mnt/../var/lib/ruche/copies",
+        "mnt/disque2",
+        "",
+    ] {
+        refuse(&vers(faux), "R1705", "dossier");
+    }
+    // Un parent les contient.
+    for faux in ["/var/lib", "/var/lib/", "/var", "/"] {
+        refuse(&vers(faux), "R1705", "contient les données de Ruche");
+    }
+    // Même début de nom : ce n'est pas dedans.
+    for bon in ["/var/lib/ruche-copies", "/var/lib/autre", "/mnt/ruche/"] {
+        assert!(load_str(&vers(bon)).is_ok(), "{bon}");
+    }
+}
+
+#[test]
+fn disk_belongs_to_plateforme() {
+    let src = disque("").replace("\"plateforme\"", "\"a\"");
+    refuse(&src, "R1705", "`plateforme`");
+}
+
+/// `ruche disque` nomme ainsi le disque de Ruche.
+#[test]
+fn disk_cannot_be_named_like_the_one_of_ruche() {
+    let src = disque("").replace("\"coffre\"", "\"interne\"");
+    refuse(&src, "R1705", "`interne`");
+}
+
+/// Ce qui existait avant ces champs s'écrit toujours sans eux.
+#[test]
+fn old_files_parse_unchanged() {
+    for f in ["n8n.toml", "postgres.toml", "web.toml"] {
+        let o = load_str(&fixture(f)).unwrap().object;
+        assert_eq!(ruche_config::niveau::requis(&o), None, "{f}");
+        let json = serde_json::to_string(&o).unwrap();
+        for neuf in ["\"genre\"", "\"ephemere\"", "\"sauvegarde\""] {
+            assert!(!json.contains(neuf), "{f} : {json}");
+        }
+    }
+}
+
+/// Un cluster dont une machine en est au niveau 1 ne reçoit rien de cela.
+#[test]
+fn old_level_refuses_the_new_fields() {
+    let requis = |src: &str| {
+        let o = load_str(src).unwrap_or_else(|d| panic!("{src}\n{d:#?}"));
+        ruche_config::niveau::requis(&o.object).map(|n| (n.champ, n.niveau))
+    };
+    assert_eq!(requis(&disque("")), Some(("disque", 2)));
+    assert_eq!(requis(&a_donnees("", "")), None);
+    assert_eq!(requis(&a_donnees("", "ephemere = false\n")), None);
+    assert_eq!(
+        requis(&a_donnees("", "ephemere = true\n")),
+        Some(("ephemere", 2))
+    );
+    assert_eq!(
+        requis(&a_donnees("type = \"stateful\"\n", "")),
+        Some(("type", 2))
+    );
+    assert_eq!(
+        requis(&a_donnees("", "[sauvegarde]\nvers = [\"coffre\"]\n")),
+        Some(("sauvegarde", 2))
+    );
+}
+
+/// Le volume oublié ne reviendrait pas avec le serveur : le dire avant.
+#[test]
+fn kept_volume_left_out_of_the_copies_is_told() {
+    let deux = |ephemere: &str, regle: &str| {
+        a_donnees(
+            "",
+            &format!(
+                "[volumes.media]\npath = \"/media\"\n{ephemere}[sauvegarde]\nvers = [\"coffre\"]\n{regle}"
+            ),
+        )
+    };
+    for (regle, mot) in [
+        ("dossiers = [\"data\"]\n", "`media`"),
+        ("export = [\"pg_dumpall\"]\n", "`data`, `media`"),
+    ] {
+        let l = load_str(&deux("", regle)).unwrap();
+        let w = l.warnings.iter().find(|w| w.code == "W0249");
+        let w = w.unwrap_or_else(|| panic!("{regle} : {:#?}", l.warnings));
+        assert!(w.message.contains(mot), "{w:#?}");
+        assert!(w.help.as_deref().unwrap().contains("ephemere = true"));
+    }
+    for (ephemere, regle) in [
+        ("", ""),
+        ("", "dossiers = [\"data/x\", \"media\"]\n"),
+        ("ephemere = true\n", "dossiers = [\"data\"]\n"),
+        ("ephemere = true\n", "export = [\"pg_dumpall\"]\n"),
+    ] {
+        let l = load_str(&deux(ephemere, regle)).unwrap();
+        assert!(!codes(&l.warnings).contains(&"W0249"), "{ephemere}{regle}");
+    }
+}
+
 fn service_of(src: &str) -> (ruche_config::ServiceSpec, Vec<&'static str>) {
     let l = load_str(src).unwrap_or_else(|d| panic!("{src}\n{d:#?}"));
     let warnings = codes(&l.warnings);
@@ -725,4 +1029,67 @@ fn a_service_with_a_volume_has_one_copy() {
     let e = load_str(&src).unwrap_err();
     assert_eq!(codes(&e), ["R0217"], "{e:#?}");
     load_str(&(service_top("copies = 1") + volume)).unwrap();
+}
+
+const SIDE: &str = "[containers.cache]\nimage = \"docker.io/library/redis@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\ncpu = \"200m\"\nmemory = \"64Mi\"\n";
+
+#[test]
+fn added_containers_are_read_and_seen_as_small_services() {
+    let src = service_top("")
+        + "[volumes.data]\npath = \"/var/lib/app\"\nsize = \"1Gi\"\n"
+        + SIDE
+        + "probe_tcp = 6379\n[containers.cache.env]\nMODE = \"cache\"\nCLE = { secret = \"cle\" }\n[containers.cache.volumes]\ndata = \"/data\"\n[containers.cache.configs]\nreglages = \"/etc/redis\"\n";
+    let l = load_str(&src).unwrap();
+    let Object::Service(s) = &l.object else {
+        panic!()
+    };
+    let name = "cache".parse().unwrap();
+    let c = s.container(&name).unwrap();
+    assert_eq!((&c.name, &c.namespace), (&s.name, &s.namespace));
+    assert_eq!(c.volumes.values().next().unwrap().path, "/data");
+    assert_eq!(s.volumes.values().next().unwrap().path, "/var/lib/app");
+    assert_eq!(c.env.len(), 2);
+    assert!(s.secrets().any(|n| n.as_str() == "cle"));
+    assert!(s.config_names().any(|n| n.as_str() == "reglages"));
+    assert_eq!(s.images().count(), 2);
+    assert_eq!(s.pod_memory().0, s.resources.memory.0 + (64 << 20));
+
+    let config = ConfigSpec {
+        name: "reglages".parse().unwrap(),
+        namespace: s.namespace.clone(),
+        files: [("redis.conf".to_owned(), "x".to_owned())].into(),
+        values: BTreeMap::new(),
+    };
+    let full = s.with_configs(|_| Some(config.clone())).unwrap();
+    assert!(full.config_files.is_empty());
+    let c = full.container(&name).unwrap();
+    assert!(c.config_files.contains_key("/etc/redis/redis.conf"));
+}
+
+#[test]
+fn a_container_cannot_take_a_port_or_a_volume_that_is_not_its_own() {
+    let refused = |more: &str| {
+        let e = load_str(&(service_top("ports = [80]") + SIDE + more)).unwrap_err();
+        assert!(e.iter().all(|e| e.help.is_some()), "{e:#?}");
+        codes(&e).join(" ")
+    };
+    assert_eq!(refused("probe_tcp = 80\n"), "R0218");
+    let second = SIDE.replace("cache", "autre") + "probe_tcp = 81\n";
+    assert_eq!(refused(&format!("probe_tcp = 81\n{second}")), "R0218");
+    assert_eq!(refused("volumes = { data = \"/data\" }\n"), "R0219");
+    assert_eq!(refused("tmpfs = [\"data\"]\n"), "R0212");
+    let many: String = (0..5)
+        .map(|n| SIDE.replace("cache", &format!("c{n}")))
+        .collect();
+    assert_eq!(refused(&many), "R0107");
+}
+
+#[test]
+fn an_unknown_field_of_a_container_names_its_page() {
+    let e = load_str(&(service_top("") + SIDE + "zzzzzzz = 1\n")).unwrap_err();
+    let help = e[0].help.as_deref().unwrap();
+    assert!(
+        help.contains("`ruche explain service.containers.cache`"),
+        "{help}"
+    );
 }

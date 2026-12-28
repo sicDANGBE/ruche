@@ -24,8 +24,8 @@ jobs:
           components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl
       # Un dépôt tiers de l'image du runner peut refuser la mise à jour (403),
-      # sans effet sur musl-tools qui vient des dépôts Ubuntu.
-      - run: (sudo apt-get update || true) && sudo apt-get install -y musl-tools
+      # sans effet sur musl-tools et restic, qui viennent des dépôts Ubuntu.
+      - run: (sudo apt-get update || true) && sudo apt-get install -y musl-tools restic
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Ruche tourne en root : l'extraction d'images pose des whiteouts
@@ -52,6 +52,13 @@ jobs:
           sed -i 's/^version = "\(.*\)\.[0-9]*"$/version = "\1.999"/' Cargo.toml
           cargo build --release --target x86_64-unknown-linux-musl -p ruche
           sudo env "PATH=$PATH" python3 scripts/it-cluster.py "$RUNNER_TEMP/ruche" target/x86_64-unknown-linux-musl/release/ruche
+      # Un serveur détruit, puis remonté sur un neuf depuis son disque de sauvegarde.
+      # En root : /dev/kvm, et les propriétaires dans les images de disque.
+      - name: serveur perdu, puis remonté
+        timeout-minutes: 45
+        run: |
+          sudo apt-get install -y qemu-system-x86 qemu-utils genisoimage
+          sudo scripts/it-sauvegarde.sh "$RUNNER_TEMP/ruche"
       # Le port d'administration, vu du réseau local, d'Internet et d'un conteneur.
       - run: sudo python3 scripts/it-acces.py target/x86_64-unknown-linux-musl/release/ruche
 

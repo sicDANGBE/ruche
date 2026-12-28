@@ -283,6 +283,10 @@ pub fn services(statut: &Value, b: &mut Bilan) {
                 }
                 continue;
             }
+            // Un choix, pas une panne : `ruche status` et `ruche sauvegarde` le disent.
+            if a.starts_with("aucune sauvegarde") {
+                continue;
+            }
             b.constats.push(
                 Constat::new("W1620", Services, format!("{nom} : {a}")).remede(
                     "augmentez `size` dans son fichier, puis `ruche apply` ; le service est relancé",
@@ -664,7 +668,8 @@ mod tests {
         let mut sans = service("q", 1, None);
         sans["avertissements"] = json!([
             "volume `a` : taille non imposée, le disque de Ruche n'a pas de quotas",
-            "volume `b` : taille non imposée, le disque de Ruche n'a pas de quotas"
+            "volume `b` : taille non imposée, le disque de Ruche n'a pas de quotas",
+            "aucune sauvegarde : ses données ne sont copiées nulle part"
         ]);
         let v = json!({ "services": [
             arrete, plein, sans, service("n", 0, None), service("v", 1, Some("échec")),

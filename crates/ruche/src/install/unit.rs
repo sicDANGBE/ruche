@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use ruche_cli::InstallArgs;
+use ruche_cli::{EcouteAdmin, InstallArgs};
+
+use crate::coffre::machine::Reglages;
 
 use crate::entree::VARIABLE;
 
@@ -144,9 +146,61 @@ impl Settings {
         self.set("--miroir", &a.miroirs)
     }
 
-    /// Le complément d'unité qui porte ces réglages.
+    /// Reprend les options d'un autre serveur, sauf une adresse qui n'est pas d'ici.
+    /// Rend ce qui n'est pas repris.
+    pub fn reprendre(
+        &mut self,
+        r: &Reglages,
+        racine: Option<String>,
+    ) -> Result<Vec<String>, String> {
+        let mut dits = vec![];
+        for (option, voulue) in [("--https", &r.https), ("--http", &r.http)] {
+            match voulue.parse().is_ok_and(d_ici) {
+                true => self.set(option, std::slice::from_ref(voulue))?,
+                false => dits.push(format!(
+                    "l'ancien serveur écoutait sur `{option} {voulue}`, une adresse que celui-ci n'a pas : `ruche install {option} …` en donne une autre"
+                )),
+            }
+        }
+        // Jamais plus ouvert qu'avant : une adresse perdue ferme l'administration.
+        let admin = match r.admin.parse() {
+            Ok(EcouteAdmin::Fixe(a)) if !d_ici(a) => None,
+            Ok(a) => Some(a),
+            Err(_) => None,
+        };
+        if admin.is_none() {
+            dits.push(format!(
+                "l'administration à distance (`--admin {}`) est fermée : cette adresse n'est pas d'ici ; docs/guide-acces-distant.md dit comment la rouvrir",
+                r.admin
+            ));
+        }
+        let admin = admin.unwrap_or(EcouteAdmin::Non).to_string();
+        self.set("--admin", &[admin])?;
+        let un = |v: &Option<String>| v.iter().cloned().collect::<Vec<_>>();
+        self.set("--acme-contact", &un(&r.acme_contact))?;
+        self.set("--acme-annuaire", std::slice::from_ref(&r.acme_annuaire))?;
+        self.set("--acme-racine", &un(&racine))?;
+        self.set("--miroir", &r.miroirs)?;
+        Ok(dits)
+    }
+
+    /// Le complément d'unité qui porte ces réglages, avec l'entrée dans son service.
     pub fn render(&self) -> String {
+        self.rendre(true)
+    }
+
+    /// `entree` : les visiteurs sont servis par `ruche-entree.service`. Faux, `ruche`
+    /// les sert lui-même : une installation sans ce service ne démarrerait pas.
+    pub fn rendre(&self, entree: bool) -> String {
         let args = self.0.iter().map(|(k, v)| format!(" {k} {v}"));
+        let entree = match entree {
+            true => format!(
+                "# Les visiteurs sont servis par ruche-entree.service, qui lit cette ligne.
+Environment={VARIABLE}={SOCKET}
+"
+            ),
+            false => String::new(),
+        };
         format!(
             "# Écrit par `ruche install`, qui garde ces réglages. Pour en changer un :
 # `ruche install --https …`, par exemple.
@@ -158,15 +212,24 @@ ConditionPathExists=|{data}/master.check
 ConditionPathExists=|{data}/premier-admin
 
 [Service]
-# Les visiteurs sont servis par ruche-entree.service, qui lit cette ligne.
-Environment={VARIABLE}={SOCKET}
-ExecStart=
+{entree}ExecStart=
 ExecStart={BIN} server{args}
 ",
             data = super::DATA,
             args = args.collect::<String>(),
         )
     }
+}
+
+/// Vrai si l'installation faite ici sert les visiteurs par `ruche-entree.service`.
+pub fn entree_a_part(units: &Path) -> bool {
+    let conf = std::fs::read_to_string(units.join(SETTINGS)).unwrap_or_default();
+    conf.contains(&format!("\nEnvironment={VARIABLE}="))
+}
+
+/// Vrai si cette machine a l'adresse.
+fn d_ici(a: std::net::SocketAddr) -> bool {
+    std::net::TcpListener::bind((a.ip(), 0)).is_ok()
 }
 
 /// Sans rien que systemd interpréterait (espaces, guillemets, `%`, `$`).
@@ -279,6 +342,84 @@ mod tests {
         assert!(ENTREE.contains(&format!("User={}\n", crate::entree::COMPTE)));
         let r = Settings::default().render();
         assert!(r.contains(&format!("\nEnvironment={VARIABLE}={SOCKET}\n")));
+    }
+
+    #[test]
+    fn settings_of_a_lost_server_come_back() {
+        let r = Reglages {
+            https: "0.0.0.0:8443".into(),
+            http: "192.0.2.7:80".into(),
+            miroirs: vec!["x=https://m".into()],
+            acme_annuaire: "https://ca/dir".into(),
+            acme_contact: None,
+            acme_racine: Some("PEM".into()),
+            cgroup: "/ailleurs".into(),
+            admin: "30005".into(),
+        };
+        let mut s = Settings::default();
+        let dits = s.reprendre(&r, Some("/var/lib/ruche/acme-racine.pem".into()));
+        let dits = dits.unwrap();
+        assert!(
+            dits.len() == 1 && dits[0].contains("192.0.2.7:80"),
+            "{dits:?}"
+        );
+        assert_eq!(s.get("--https"), Some("0.0.0.0:8443"));
+        assert_eq!(s.get("--http"), Some("0.0.0.0:80"));
+        assert_eq!(s.get("--miroir"), Some("x=https://m"));
+        assert_eq!(
+            s.get("--acme-racine"),
+            Some("/var/lib/ruche/acme-racine.pem")
+        );
+        assert_eq!(s.get("--data"), Some("/var/lib/ruche"));
+        assert_eq!(s.get("--admin"), Some("30005"));
+        assert!(!s.render().contains("ailleurs"));
+
+        // Fermé reste fermé. Une adresse d'ailleurs ferme, au lieu d'ouvrir partout.
+        let avec = |admin: &str| {
+            let r = Reglages {
+                http: "0.0.0.0:80".into(),
+                admin: admin.into(),
+                ..r.clone()
+            };
+            let mut s = Settings::default();
+            let dits = s.reprendre(&r, None).unwrap();
+            (s.get("--admin").map(ToOwned::to_owned), dits)
+        };
+        assert_eq!(avec("non"), (Some("non".into()), vec![]));
+        assert_eq!(
+            avec("127.0.0.1:30000"),
+            (Some("127.0.0.1:30000".into()), vec![])
+        );
+        for a in ["10.255.255.254:30000", "0.0.0.0:30000", "n'importe quoi"] {
+            let (s, dits) = avec(a);
+            assert_eq!(s.as_deref(), Some("non"), "{a}");
+            assert!(dits.len() == 1 && dits[0].contains("--admin"), "{dits:?}");
+        }
+    }
+
+    /// Le playbook n'installe que `ruche` : lui dire d'attendre l'entrée l'empêcherait
+    /// de démarrer.
+    #[test]
+    fn the_entry_is_asked_only_where_it_is_installed() {
+        let d = tempfile::tempdir().unwrap();
+        let conf = d.path().join(SETTINGS);
+        std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        assert!(!entree_a_part(d.path()));
+        let s = Settings::default();
+        for entree in [true, false] {
+            std::fs::write(&conf, s.rendre(entree)).unwrap();
+            assert_eq!(entree_a_part(d.path()), entree);
+            assert_eq!(
+                Settings::parse(&exec(&s.rendre(entree)).unwrap())
+                    .unwrap()
+                    .0,
+                s.0
+            );
+        }
+        assert!(
+            s.rendre(false)
+                .contains("[Service]\nExecStart=\nExecStart=")
+        );
     }
 
     #[test]

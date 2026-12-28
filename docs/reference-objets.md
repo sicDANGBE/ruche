@@ -131,6 +131,10 @@ db-password = "/run/secrets/db"
 [volumes.data]
 path = "/var/lib/app"
 size = "5Gi"
+
+[sauvegarde]
+vers = ["coffre"]
+dossiers = ["data"]
 ```
 
 Les services d'un même projet se joignent par leur nom. Pour être visible de l'extérieur, il faut une `porte` ; pour joindre Internet, un `envol`.
@@ -142,6 +146,7 @@ La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 | `node` | nom | aucun | machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md). |
 | `copies` | entier | `1` | instances en marche ensemble, de 1 à 20. Les visites se partagent entre elles, et une mise à jour les remplace une par une. À laisser à 1 pour une application qui garde des sessions en mémoire ou lance ses propres tâches ; toujours 1 avec un volume. |
 | `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste, et un service d'une autre machine ou d'un autre projet n'en joint pas d'autre. |
+| `type` | choix | aucun | le service a-t-il des données à garder ? Sans ce champ, un service avec un volume à garder est `stateful`, les autres `stateless`. `"stateless"` : rien à garder ; refusé avec un volume qui n'est pas `ephemere`, ou avec `[sauvegarde]`. `"stateful"` : des données à garder |
 | `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. Sans lui, l'image décide. Le changer relance l'instance. |
 | `args` | commande | aucun | remplace le `CMD` de l'image. Sans lui, l'image décide. Le changer relance l'instance. |
 | `export` | `true` ou `false` | `false` | service placé dans une équipe : le rend joignable depuis ses projets, sous le nom `<service>.<equipe>.ruche.internal` |
@@ -242,6 +247,7 @@ Dossiers dont le contenu est gardé.
 |---|---|---|---|
 | `path` | texte | obligatoire | dossier dans le conteneur, en chemin absolu |
 | `size` | taille | aucun | taille maximale, au moins `1Mi`. Sans elle, le volume peut remplir tout l'espace de Ruche. |
+| `ephemere` | `true` ou `false` | `false` | espace de travail, dont le contenu peut se perdre : il n'est jamais copié |
 
 Un volume appartient à son service, il ne se partage pas. Il est chiffré et reste sur le disque quand le service est supprimé.
 
@@ -252,6 +258,77 @@ Changer `size` relance l'instance. `size` compte les octets, pas le nombre de fi
 Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la place puis lancez `ruche restart`.
 
 Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » : [les activer](guide-installation.md#limiter-la-taille-des-volumes).
+
+### `[sauvegarde]`
+
+Ce que Ruche copie de ce service, et sur quels disques.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `vers` | liste de textes | obligatoire | noms des `disque` qui reçoivent une copie. Ils doivent être sur la machine du service : copier vers une autre n'est pas encore possible. Deux valent mieux ; débranchez-en un de temps en temps, et gardez-le ailleurs. |
+| `export` | commande | aucun | commande lancée dans l'instance ; ce qu'elle écrit sur sa sortie est la copie |
+| `dossiers` | liste de textes | aucun | seuls dossiers à copier, rendus dans cet ordre : le nom d'un volume gardé, puis un chemin |
+| `exclure` | liste de textes | aucun | dossiers à laisser de côté, écrits de même |
+| `arret` | `true` ou `false` | `false` | arrête le service pendant la copie, puis le relance |
+
+Seul un administrateur de la plateforme ajoute, change ou retire cette section. Les autres renvoient le service avec la section telle quelle.
+
+Sans `export`, il faut au moins un volume gardé. Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.
+
+`export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`.
+
+### `[containers.<nom>]`
+
+Conteneurs ajoutés à côté du principal, 5 au plus. Ils tournent sur la même machine, et chacun joint les autres par `localhost`. Ils servent à ce qui ne vit pas séparément : un cache local, un envoi de journaux. Une application et sa base restent deux services.
+
+Les conteneurs ajoutés démarrent avant le principal et s'arrêtent après lui. L'un d'eux tombe : il est relancé seul. Le changer remplace l'instance entière.
+
+Chacun garde son image, ses limites, sa racine en lecture seule et ses secrets. Il ne voit un volume du service que s'il le demande. Leur mémoire s'ajoute à celle du service.
+
+Les `porte`, les sondes et `ruche debug` ne s'adressent qu'au conteneur principal. `ruche logs` les montre tous.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `image` | image | obligatoire | image et son empreinte, soumise aux mêmes contrôles que celle du service |
+| `exceptions` | liste de textes | aucun | manques acceptés de cette image, comme dans `[image]` |
+| `cpu` | CPU | obligatoire | temps de processeur au plus |
+| `memory` | taille | obligatoire | mémoire au plus. S'il la dépasse, lui seul est arrêté, puis relancé. |
+| `probe_tcp` | port | aucun | port qui répond quand il est prêt : le principal l'attend pour démarrer. Sans lui, le principal part dès que ce conteneur tourne. |
+| `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image |
+| `args` | commande | aucun | remplace le `CMD` de l'image |
+| `tmpfs` | liste de textes | aucun | dossiers en mémoire où il peut écrire, 64 Mio au plus chacun |
+
+### `[containers.<nom>.env]`
+
+Ses variables d'environnement. Celles du principal ne lui sont pas données.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<NOM>` | texte ou secret | aucun | valeur de la variable `NOM`. `NOM = { secret = "db-password" }` y place un secret, avec un avertissement, car l'environnement d'un processus se lit plus facilement qu'un fichier. |
+
+### `[containers.<nom>.secrets]`
+
+Ses secrets, en fichiers.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | fichier où l'application lit ce `secret` du même namespace, directement dans `/run/secrets/` |
+
+### `[containers.<nom>.volumes]`
+
+Volumes du service qu'il voit aussi.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | chemin où il voit ce volume, déclaré par `[volumes.<nom>]` |
+
+### `[containers.<nom>.configs]`
+
+Ses fichiers de réglages, pris dans des objets `config`.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | dossier où poser les fichiers de cette `config`, hors des volumes, des `tmpfs` et de `/tmp`, `/run`, `/dev`, `/proc`, `/sys` |
 
 ### `[load]`
 
@@ -489,5 +566,36 @@ Variables à donner aux services, par `env_de`.
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
 | `<NOM>` | texte | aucun | valeur de la variable de ce nom, entre guillemets même pour un nombre |
+
+## `disque`
+
+Un endroit où Ruche range les copies des services.
+
+- Vit dans : `plateforme` seulement
+
+```toml
+api = "ruche/v1"
+kind = "disque"
+name = "coffre"
+namespace = "plateforme"
+type = "vm"
+machine = "dsm01"
+dossier = "/mnt/disque2"
+usage = "sauvegarde"
+```
+
+Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Tant qu'un service le nomme, il ne se supprime pas.
+
+Un disque de la même machine ne protège pas de la perte de cette machine.
+
+Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine |
+| `machine` | nom | obligatoire | machine où se trouve ce dossier |
+| `dossier` | texte | obligatoire | chemin absolu du dossier, hors de `/var/lib/ruche` |
+| `usage` | choix | obligatoire | à quoi sert ce disque. `"sauvegarde"` : il reçoit des copies |
+| `defaut` | `true` ou `false` | `false` | reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine |
 
 <!-- fin : objets -->

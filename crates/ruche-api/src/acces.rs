@@ -334,25 +334,72 @@ pub(crate) fn origine(id: &Identity, details: Option<Value>) -> Option<Value> {
     Some(v)
 }
 
-/// Âge maximal du code pour cette demande ; `None` : la clé suffit.
-fn exige(method: &Method, segs: &[&str]) -> Option<u64> {
-    match (method, segs) {
-        (&Method::GET, _)
+/// Ce qu'une demande à distance exige.
+#[derive(Clone, Copy)]
+enum Exige {
+    /// La clé suffit.
+    Cle,
+    /// Aussi un code du téléphone, de moins de tant de secondes.
+    Code(u64),
+    /// Ne se fait que sur la machine même.
+    SurPlace,
+    /// Route que cette liste ne connaît pas.
+    Inconnue,
+}
+
+/// Toute route s'inscrit ici : une route oubliée est refusée à distance.
+fn exige(method: &Method, segs: &[&str]) -> Exige {
+    match (method.as_str(), segs) {
+        // 2 parts tapées sur un autre poste, un mot de passe qui ouvre toutes les
+        // copies, un serveur entier remplacé : jamais par le réseau.
+        (_, ["restaurer-machine"] | ["sauvegarde", "cle", ..]) => Exige::SurPlace,
+        // Lire.
+        (
+            "GET",
+            ["status" | "sante" | "mesures" | "journal" | "watch"]
+            | ["sauvegarde" | "disques" | "noeuds"]
+            | ["acces", "exterieur"]
+            | ["audit"]
+            | ["audit", "verify"]
+            | ["sauvegarde", "copies", ..]
+            | ["logs" | "historique" | "objects", ..]
+            | ["debug", "sessions"]
+            | ["maj"]
+            | ["maj", "publiee"]
+            | ["debug", .., "env" | "ps"],
+        )
         // Preuves à part : 2 parts, une invitation, ou un code du téléphone.
-        | (_, ["unlock" | "acces"] | ["mfa", "enrolement" | "confirmation"])
-        | (_, ["debug", .., "cle"])
+        | ("POST", ["unlock" | "acces"] | ["mfa", "enrolement" | "confirmation"])
+        | ("POST", ["debug", .., "cle"])
         // Ne changent rien.
-        | (_, ["images", "check" | "sbom"] | ["noeuds", "sante"])
+        | ("POST", ["images", "check" | "sbom"] | ["noeuds", "sante"])
         // Porte des octets, sans donner aucun droit : l'autre bout contrôle.
-        | (_, ["noeuds", _, "passage"]) => None,
+        | ("POST", ["noeuds", _, "passage"]) => Exige::Cle,
         // Selon ce que l'autre machine demande : voir `attester`.
-        (_, ["noeuds", _, "attestation"]) => Some(SESSION),
+        ("POST", ["noeuds", _, "attestation"])
         // Donner une adresse à la carte demande plus : voir `noeud::card`.
-        (_, ["noeuds", "carte"]) => Some(SESSION),
-        (_, ["acces", ..]) => Some(GRAVE),
-        (_, ["rekey" | "mfa" | "maj" | "noeuds" | "rejoindre", ..]) => Some(GRAVE),
-        (_, ["objects", kind, ..]) if Kind::parse(kind).is_some_and(grave) => Some(GRAVE),
-        _ => Some(SESSION),
+        | ("POST", ["noeuds", "carte"]) => Exige::Code(SESSION),
+        // Clés, parts, machines, et l'accès par le 443.
+        ("POST" | "PUT" | "DELETE", ["rekey" | "mfa" | "noeuds" | "rejoindre", ..])
+        | ("PUT", ["acces", "exterieur"])
+        // Remplacer Ruche lui-même.
+        | ("POST", ["maj"]) => Exige::Code(GRAVE),
+        ("DELETE", ["objects", kind, ..]) => {
+            let grave = Kind::parse(kind).is_some_and(grave);
+            Exige::Code(if grave { GRAVE } else { SESSION })
+        }
+        // Modifier. `apply` ou ensemble avec une personne ou un droit : voir
+        // `garde_objet`.
+        (
+            "POST",
+            ["apply" | "ensemble"]
+            | ["restart" | "stop" | "start" | "revenir" | "load" | "secrets" | "restaurer", ..]
+            | ["images", "harden"]
+            | ["debug", .., "signal" | "session" | "capture" | "revocation"]
+            | ["sauvegarde", "lancer"]
+            | ["disques", _, "mesurer" | "accepter"],
+        ) => Exige::Code(SESSION),
+        _ => Exige::Inconnue,
     }
 }
 
@@ -411,9 +458,18 @@ fn controle(
             Some("déverrouillez avec `ruche --sur <machine> unlock` (2 parts sur 3)"),
         ));
     }
+    let refus = |msg, aide| Err(coded(StatusCode::FORBIDDEN, "R1814", msg, Some(aide)));
     match exige(method, segs) {
-        Some(max) => code_recent(ctx, id, max),
-        None => Ok(()),
+        Exige::Cle => Ok(()),
+        Exige::Code(max) => code_recent(ctx, id, max),
+        Exige::SurPlace => refus(
+            "cette demande ne se fait pas à distance",
+            "connectez-vous à la machine, et lancez la commande sans `--sur`",
+        ),
+        Exige::Inconnue => refus(
+            "ce Ruche ne connaît pas cette demande à distance",
+            "mettez Ruche à jour sur la machine, ou lancez-y la commande sans `--sur`",
+        ),
     }
 }
 

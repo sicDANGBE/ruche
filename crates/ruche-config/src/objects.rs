@@ -29,11 +29,13 @@ pub enum Kind {
     Droit,
     /// `config` : réglages remis aux services.
     Config,
+    /// `disque` : où vont les copies (admin plateforme).
+    Disque,
 }
 
 impl Kind {
     /// Tous les types, dans l'ordre d'affichage.
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Namespace,
         Kind::Service,
         Kind::Porte,
@@ -43,6 +45,7 @@ impl Kind {
         Kind::Personne,
         Kind::Droit,
         Kind::Config,
+        Kind::Disque,
     ];
 
     /// Nom TOML du type.
@@ -56,6 +59,7 @@ impl Kind {
             Kind::Policy => "policy",
             Kind::Personne => "personne",
             Kind::Droit => "droit",
+            Kind::Disque => "disque",
             Kind::Config => "config",
         }
     }
@@ -115,6 +119,8 @@ pub enum Object {
     Droit(DroitSpec),
     /// Réglages.
     Config(ConfigSpec),
+    /// Disque.
+    Disque(DisqueSpec),
 }
 
 impl Object {
@@ -129,6 +135,7 @@ impl Object {
             Object::Policy(o) => (Kind::Policy, o.namespace.clone(), o.name.clone()),
             Object::Personne(o) => (Kind::Personne, o.namespace.clone(), o.name.clone()),
             Object::Droit(o) => (Kind::Droit, o.namespace.clone(), o.name.clone()),
+            Object::Disque(o) => (Kind::Disque, o.namespace.clone(), o.name.clone()),
             Object::Config(o) => (Kind::Config, o.namespace.clone(), o.name.clone()),
         };
         ObjectKey {
@@ -320,6 +327,51 @@ pub struct VolumeSpec {
     pub path: String,
     /// Taille maximale.
     pub size: Option<Memory>,
+    /// Espace de travail, sans rien à garder : jamais copié.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemere: bool,
+}
+
+/// Un service a-t-il des données à garder ?
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Genre {
+    /// Non.
+    Stateless,
+    /// Oui.
+    Stateful,
+}
+
+/// Ce qu'il faut copier d'un service, et où.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SauvegardeSpec {
+    /// Disques de sauvegarde, au moins un.
+    pub vers: Vec<Name>,
+    /// Commande dont la sortie est la copie, à la place des fichiers.
+    pub export: Option<Vec<String>>,
+    /// Dossiers à copier, `volume/chemin`, dans l'ordre où ils sont rendus
+    /// (vide = tous les volumes gardés).
+    pub dossiers: Vec<String>,
+    /// Dossiers laissés de côté, `volume/chemin`.
+    pub exclure: Vec<String>,
+    /// Arrête le service pendant la copie.
+    pub arret: bool,
+}
+
+impl SauvegardeSpec {
+    /// Parmi ces volumes à garder, ceux que les copies n'auront pas en entier : `dossiers`
+    /// ne les nomme pas, ou `export` ne prend que la base et il y en a plusieurs.
+    pub fn hors_copie<'a>(&self, gardes: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let gardes: Vec<&str> = gardes.collect();
+        let nomme = |v: &str| self.dossiers.iter().any(|d| d.split('/').next() == Some(v));
+        match (&self.export, self.dossiers.is_empty()) {
+            (Some(_), _) if gardes.len() < 2 => vec![],
+            (Some(_), _) => gardes,
+            (None, true) => vec![],
+            (None, false) => gardes.into_iter().filter(|v| !nomme(v)).collect(),
+        }
+    }
 }
 
 fn one() -> u32 {
@@ -381,6 +433,12 @@ pub struct ServiceSpec {
     /// Commande qui reçoit les données de `ruche load` sur son entrée.
     #[serde(default)]
     pub load: Option<Vec<String>>,
+    /// Type écrit dans le fichier ; [`ServiceSpec::genre`] le déduit sinon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<Genre>,
+    /// Copies à faire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sauvegarde: Option<SauvegardeSpec>,
     /// Machine du cluster où il tourne ; `None` : celle qui a créé le cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<Name>,
@@ -397,8 +455,43 @@ pub struct ServiceSpec {
     /// Instances à garder en marche ensemble ; 1 avec un volume.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub copies: u32,
+    /// Conteneurs ajoutés à côté du principal, par nom.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub containers: BTreeMap<Name, SideSpec>,
     /// Fichiers des `configs`, chemin complet → contenu. Remplis par
     /// [`ServiceSpec::with_configs`], jamais écrits dans l'état.
+    #[serde(skip)]
+    pub config_files: BTreeMap<String, String>,
+}
+
+/// Conteneur ajouté à un service : même adresse, même machine, le reste à lui.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SideSpec {
+    /// Image.
+    pub image: ImageRef,
+    /// Ressources.
+    pub resources: Resources,
+    /// Comme [`ServiceSpec::image_exceptions`].
+    pub image_exceptions: Vec<String>,
+    /// Port qui répond quand il est prêt ; `None` : prêt dès qu'il tourne.
+    pub probe_tcp: Option<u16>,
+    /// Remplace l'`ENTRYPOINT` de l'image ; son `CMD` est alors ignoré.
+    pub command: Option<Vec<String>>,
+    /// Remplace le `CMD` de l'image.
+    pub args: Option<Vec<String>>,
+    /// Dossiers inscriptibles éphémères.
+    pub tmpfs: Vec<String>,
+    /// Environnement.
+    pub env: BTreeMap<String, EnvValue>,
+    /// Secrets montés en fichiers : secret du namespace → chemin sous
+    /// `/run/secrets/`.
+    pub secret_files: BTreeMap<Name, String>,
+    /// Volumes du service qu'il voit, et où.
+    pub volumes: BTreeMap<Name, String>,
+    /// Objets `config` dont les fichiers sont posés dans un dossier.
+    pub configs: BTreeMap<Name, String>,
+    /// Comme [`ServiceSpec::config_files`].
     #[serde(skip)]
     pub config_files: BTreeMap<String, String>,
 }
@@ -439,18 +532,78 @@ impl fmt::Display for ConfigError {
 }
 
 impl ServiceSpec {
-    /// Secrets utilisés, par l'environnement ou par un fichier.
+    /// Secrets utilisés par le service et ses conteneurs ajoutés, par
+    /// l'environnement ou par un fichier.
     pub fn secrets(&self) -> impl Iterator<Item = &Name> {
-        let env = self.env.values().filter_map(|v| match v {
+        let added = self.containers.values().flat_map(|c| c.env.values());
+        let env = self.env.values().chain(added).filter_map(|v| match v {
             EnvValue::Secret(n) => Some(n),
             EnvValue::Plain(_) => None,
         });
+        let added = self.containers.values();
         env.chain(self.secret_files.keys())
+            .chain(added.flat_map(|c| c.secret_files.keys()))
     }
 
-    /// Objets `config` dont il se sert.
+    /// Objets `config` dont lui et ses conteneurs ajoutés se servent.
     pub fn config_names(&self) -> impl Iterator<Item = &Name> {
-        self.configs.keys().chain(&self.env_from)
+        let added = self.containers.values().flat_map(|c| c.configs.keys());
+        self.configs.keys().chain(&self.env_from).chain(added)
+    }
+
+    /// Ses images : la sienne, puis celles de ses conteneurs ajoutés.
+    pub fn images(&self) -> impl Iterator<Item = &ImageRef> {
+        std::iter::once(&self.image).chain(self.containers.values().map(|c| &c.image))
+    }
+
+    /// Mémoire d'une instance, tous conteneurs compris.
+    pub fn pod_memory(&self) -> Memory {
+        let added = self.containers.values().map(|c| c.resources.memory.0);
+        Memory(added.fold(self.resources.memory.0, u64::saturating_add))
+    }
+
+    /// Un conteneur ajouté, sous la forme d'un service : réglages, secrets,
+    /// montage et durcissement suivent ainsi le même chemin.
+    pub fn container(&self, name: &Name) -> Option<ServiceSpec> {
+        let c = self.containers.get(name)?;
+        let volumes = c.volumes.iter().filter_map(|(n, path)| {
+            let volume = VolumeSpec {
+                path: path.clone(),
+                ..self.volumes.get(n)?.clone()
+            };
+            Some((n.clone(), volume))
+        });
+        Some(ServiceSpec {
+            name: self.name.clone(),
+            namespace: self.namespace.clone(),
+            image: c.image.clone(),
+            resources: c.resources,
+            probe: Probe::Tcp {
+                port: c.probe_tcp.unwrap_or_default(),
+            },
+            probe_timing: ProbeTiming::default(),
+            env: c.env.clone(),
+            volumes: volumes.collect(),
+            tmpfs: c.tmpfs.clone(),
+            tmpfs_sizes: BTreeMap::new(),
+            ports: c.probe_tcp.into_iter().collect(),
+            export: false,
+            secret_files: c.secret_files.clone(),
+            trace: false,
+            image_exceptions: c.image_exceptions.clone(),
+            command: c.command.clone(),
+            args: c.args.clone(),
+            load: None,
+            genre: None,
+            sauvegarde: None,
+            node: self.node.clone(),
+            configs: c.configs.clone(),
+            env_from: Vec::new(),
+            start: None,
+            copies: 1,
+            containers: BTreeMap::new(),
+            config_files: c.config_files.clone(),
+        })
     }
 
     /// Ce service avec le contenu de ses `config`, lues par `get`.
@@ -459,18 +612,26 @@ impl ServiceSpec {
         get: impl Fn(&Name) -> Option<ConfigSpec>,
     ) -> Result<ServiceSpec, ConfigError> {
         let read = |n: &Name| get(n).ok_or_else(|| ConfigError::Missing(n.clone()));
-        let mut out = self.clone();
-        out.config_files.clear();
-        for (name, dir) in &self.configs {
-            for (file, text) in read(name)?.files {
-                let path = format!("{}/{file}", dir.trim_end_matches('/'));
-                if ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"].contains(&path.as_str()) {
-                    return Err(ConfigError::Reserved(path));
-                }
-                if out.config_files.insert(path.clone(), text).is_some() {
-                    return Err(ConfigError::Twice(path));
+        let files = |configs: &BTreeMap<Name, String>| {
+            let mut out = BTreeMap::new();
+            for (name, dir) in configs {
+                for (file, text) in read(name)?.files {
+                    let path = format!("{}/{file}", dir.trim_end_matches('/'));
+                    if ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"].contains(&path.as_str())
+                    {
+                        return Err(ConfigError::Reserved(path));
+                    }
+                    if out.insert(path.clone(), text).is_some() {
+                        return Err(ConfigError::Twice(path));
+                    }
                 }
             }
+            Ok(out)
+        };
+        let mut out = self.clone();
+        out.config_files = files(&self.configs)?;
+        for c in out.containers.values_mut() {
+            c.config_files = files(&c.configs)?;
         }
         for name in &self.env_from {
             for (k, v) in read(name)?.values {
@@ -482,7 +643,25 @@ impl ServiceSpec {
         Ok(out)
     }
 
-    /// Un service avec au moins un volume est un service avec état.
+    /// Le type écrit ; sinon, un volume à garder rend le service `stateful`.
+    pub fn genre(&self) -> Genre {
+        let garde = self.volumes.values().any(|v| !v.ephemere);
+        self.genre.unwrap_or(match garde {
+            true => Genre::Stateful,
+            false => Genre::Stateless,
+        })
+    }
+
+    /// Volumes à garder que ses copies n'auront pas en entier.
+    pub fn hors_copie(&self) -> Vec<&str> {
+        let gardes = self.volumes.iter().filter(|(_, v)| !v.ephemere);
+        let gardes = gardes.map(|(n, _)| n.as_str());
+        let regle = self.sauvegarde.as_ref();
+        regle.map_or(vec![], |r| r.hors_copie(gardes))
+    }
+
+    /// Vrai avec au moins un volume, même éphémère : deux instances ne
+    /// l'ouvrent jamais ensemble. Ce qu'il faut garder : [`ServiceSpec::genre`].
     pub fn is_stateful(&self) -> bool {
         !self.volumes.is_empty()
     }
@@ -742,4 +921,41 @@ pub struct DroitSpec {
     pub granted_by: Option<String>,
     /// Quand (rempli par le serveur).
     pub granted_at: Option<SystemTime>,
+}
+
+/// À quoi sert un disque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum UsageDisque {
+    /// Copies.
+    Sauvegarde,
+}
+
+/// Où se trouve un disque.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Lieu {
+    /// Un dossier d'une machine.
+    Vm {
+        /// Nom de la machine.
+        machine: Name,
+        /// Chemin absolu, hors des données de Ruche.
+        dossier: String,
+    },
+}
+
+/// Disque : un endroit où Ruche range des copies.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisqueSpec {
+    /// Nom.
+    pub name: Name,
+    /// Toujours `plateforme`.
+    pub namespace: NamespacePath,
+    /// Usage.
+    pub usage: UsageDisque,
+    /// Emplacement.
+    pub lieu: Lieu,
+    /// Reçoit les copies des services `stateful` sans `[sauvegarde]`.
+    pub defaut: bool,
 }

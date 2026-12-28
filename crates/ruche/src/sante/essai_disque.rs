@@ -126,27 +126,36 @@ struct Images {
     partiel: bool,
 }
 
-/// Compare chaque description d'image à son nom, qui est son empreinte, et
-/// relit les fichiers des couches, dont l'empreinte n'est pas gardée.
+/// Compare chaque description d'image et chaque archive de couche à son nom, qui
+/// est son empreinte, puis relit les fichiers des couches, dont l'empreinte n'est
+/// pas gardée. Les archives ne prennent pas plus de la moitié du temps.
 fn images(dir: &Path, temps: Duration) -> std::io::Result<Images> {
     let mut vu = Images::default();
-    let fin = Instant::now() + temps;
+    let debut = Instant::now();
+    let fin = debut + temps;
+    let mut tampon = vec![0; BLOC];
     let liste = |d: &Path| match std::fs::read_dir(d) {
         Ok(l) => l.collect::<Result<Vec<_>, _>>(),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
         Err(e) => Err(e),
     };
-    for e in liste(&dir.join("blobs/sha256"))? {
+    // Les plus petits d'abord : les descriptions passent toutes.
+    let mut blobs = liste(&dir.join("blobs/sha256"))?;
+    blobs.sort_by_key(|e| e.metadata().map_or(0, |m| m.len()));
+    for e in blobs {
         let nom = e.file_name().to_string_lossy().into_owned();
-        match std::fs::read(e.path()) {
-            Ok(b) if data_encoding::HEXLOWER.encode(&Sha256::digest(&b)) == nom => vu.exactes += 1,
+        match empreinte(&e.path(), &mut tampon, debut + temps / 2) {
+            Ok(None) => {
+                vu.partiel = true;
+                break;
+            }
+            Ok(Some(h)) if h == nom => vu.exactes += 1,
             // Effacée entre-temps par le nettoyage.
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             _ => vu.abimes.push(e.path().display().to_string()),
         }
     }
     let mut dossiers = vec![dir.join("layers/sha256")];
-    let mut tampon = vec![0; BLOC];
     while let Some(d) = dossiers.pop() {
         for e in liste(&d)? {
             if Instant::now() > fin {
@@ -166,6 +175,23 @@ fn images(dir: &Path, temps: Duration) -> std::io::Result<Images> {
         }
     }
     Ok(vu)
+}
+
+/// Empreinte d'un fichier, lu bloc par bloc : une archive pèse parfois des
+/// gigaoctets. `None` si le temps manque.
+fn empreinte(p: &Path, tampon: &mut [u8], fin: Instant) -> std::io::Result<Option<String>> {
+    let mut f = File::open(p)?;
+    oublier(&f);
+    let mut h = Sha256::new();
+    loop {
+        if Instant::now() > fin {
+            return Ok(None);
+        }
+        match f.read(tampon)? {
+            0 => return Ok(Some(data_encoding::HEXLOWER.encode(&h.finalize()))),
+            n => h.update(&tampon[..n]),
+        }
+    }
 }
 
 fn relire(p: &Path, tampon: &mut [u8]) -> std::io::Result<()> {
@@ -534,12 +560,48 @@ mod tests {
         std::fs::write(blobs.join(&nom), "abc").unwrap();
         let i = images(d.path(), RELECTURE).unwrap();
         assert_eq!((i.exactes, i.fichiers, i.abimes.len()), (1, 1, 0));
+        // Sans le temps de tout lire, rien n'est dit abîmé.
+        let i = images(d.path(), Duration::ZERO).unwrap();
+        assert!(i.partiel && i.exactes == 0 && i.abimes.is_empty(), "{i:?}");
         std::fs::write(blobs.join(&nom), "abd").unwrap();
         let i = images(d.path(), RELECTURE).unwrap();
         assert!(i.abimes[0].ends_with(&nom));
         let mut b = Bilan::default();
         dire_images(Ok(i), &mut b);
         assert_eq!(b.constats[0].code, "R1624");
+    }
+
+    /// Une copie peut durer pendant l'essai, ou vivre dans un dossier voisin.
+    #[test]
+    fn a_backup_repository_is_neither_read_nor_changed() {
+        let d = tempfile::tempdir().unwrap();
+        let depot = d.path().join("coffre/machine-1-1");
+        std::fs::create_dir_all(depot.join("data")).unwrap();
+        // Un nom d'empreinte que son contenu dément : lu, il serait dit abîmé.
+        std::fs::write(depot.join("data").join("0".repeat(64)), "paquet").unwrap();
+        std::fs::write(depot.join("config"), "c").unwrap();
+        let vu = || {
+            let l = |p: &Path| {
+                let l = std::fs::read_dir(p).unwrap().map(|e| {
+                    let e = e.unwrap();
+                    (e.path(), e.metadata().unwrap().modified().unwrap())
+                });
+                let mut l: Vec<_> = l.collect();
+                l.sort();
+                l
+            };
+            (l(&depot), l(&depot.join("data")))
+        };
+        let avant = vu();
+        assert!(
+            ecrire(d.path(), None, BLOC as u64)
+                .unwrap()
+                .differents
+                .is_empty()
+        );
+        let i = images(&d.path().join("images"), RELECTURE).unwrap();
+        assert_eq!((i.exactes, i.fichiers, i.abimes.len()), (0, 0, 0));
+        assert_eq!(vu(), avant);
     }
 
     #[test]
