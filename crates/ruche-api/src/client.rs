@@ -42,6 +42,9 @@ pub type SessionStream = TokioIo<hyper::upgrade::Upgraded>;
 /// Lignes JSON reçues au fil de l'eau.
 pub type EventLines = Lines<BufReader<DuplexStream>>;
 
+/// Code HTTP et corps d'une réponse.
+pub type Brute = Result<(u16, Vec<u8>), ClientError>;
+
 /// Connexion vers une machine distante, déjà chiffrée et authentifiée.
 pub trait Tuyau: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Tuyau for T {}
@@ -53,6 +56,14 @@ pub trait Distant: Send + Sync + std::fmt::Debug {
     /// Demande un code du téléphone à la personne, après avoir montré
     /// pourquoi le précédent est refusé ; `None` si elle renonce.
     fn code(&self, refus: Option<&str>) -> BoxFuture<'_, Option<String>>;
+    /// Machine de confiance par où l'on passe. Elle seule reçoit alors le code.
+    fn relais(&self) -> Option<&str> {
+        None
+    }
+    /// Fait signer un défi par cette machine de confiance, code compris.
+    fn attester<'a>(&'a self, _defi: &'a str, _grave: bool) -> BoxFuture<'a, Brute> {
+        Box::pin(async { Err(ClientError::Distant("aucune machine n'atteste".into())) })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +92,15 @@ impl ApiClient {
     pub fn distant(d: Arc<dyn Distant>) -> Self {
         ApiClient {
             vers: Vers::Distant(d),
+        }
+    }
+
+    /// Machine de confiance par où passe ce client. L'autre bout ne doit alors
+    /// recevoir ni code du téléphone, ni invitation.
+    pub fn relais(&self) -> Option<&str> {
+        match &self.vers {
+            Vers::Ici(_) => None,
+            Vers::Distant(d) => d.relais(),
         }
     }
 
@@ -113,7 +133,27 @@ impl ApiClient {
         if r.status() != hyper::StatusCode::UNAUTHORIZED {
             return Ok(r);
         }
+        if d.relais().is_some() {
+            let r = self.par_attestation(d.as_ref(), r).await?;
+            let r = match r {
+                Ok(()) => self.une_fois(method, path, body.clone(), headers).await?,
+                Err(refus) => return Ok(refus),
+            };
+            if r.status() != hyper::StatusCode::UNAUTHORIZED {
+                return Ok(r);
+            }
+            // La demande, une fois lue, peut exiger un code plus récent.
+            return match self.par_attestation(d.as_ref(), r).await? {
+                Ok(()) => self.une_fois(method, path, body, headers).await,
+                Err(refus) => Ok(refus),
+            };
+        }
         let (parts, demande) = lire(r).await?;
+        let v: serde_json::Value = serde_json::from_slice(&demande).unwrap_or_default();
+        // Un témoin ne sait pas vérifier un code : ne pas le lui donner.
+        if v["temoin"] == true {
+            return Ok(rendre(parts, demande));
+        }
         let mut refus = None;
         loop {
             let Some(code) = d.code(refus.as_deref()).await else {
@@ -132,8 +172,40 @@ impl ApiClient {
         }
     }
 
+    /// Répond à un `401` venu à travers une machine de confiance : elle seule
+    /// reçoit le code, même si l'autre bout, piraté, le demande pour lui.
+    async fn par_attestation(
+        &self,
+        d: &dyn Distant,
+        r: Reponse,
+    ) -> Result<Result<(), Reponse>, ClientError> {
+        let (parts, demande) = lire(r).await?;
+        let v: serde_json::Value = serde_json::from_slice(&demande).unwrap_or_default();
+        let Some(defi) = v["defi"].as_str() else {
+            return Ok(Err(rendre(parts, demande)));
+        };
+        let (status, b) = d.attester(defi, v["grave"] == true).await?;
+        if status != 200 {
+            return Ok(Err(rendre(parts, b.into())));
+        }
+        let mut v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+        v["defi"] = defi.into();
+        let (parts, b) = self
+            .acceder(&serde_json::json!({ "attestation": v }))
+            .await?;
+        Ok(if parts.status.is_success() {
+            Ok(())
+        } else {
+            Err(rendre(parts, b))
+        })
+    }
+
     async fn donner(&self, code: &str) -> Result<(Parts, Bytes), ClientError> {
-        let body = serde_json::json!({ "code": code }).to_string();
+        self.acceder(&serde_json::json!({ "code": code })).await
+    }
+
+    async fn acceder(&self, preuve: &serde_json::Value) -> Result<(Parts, Bytes), ClientError> {
+        let body = preuve.to_string();
         let r = self.une_fois("POST", "/v1/acces", Some(body.into_bytes()), &[]);
         lire(r.await?).await
     }
@@ -244,4 +316,45 @@ fn event_lines(resp: Reponse) -> EventLines {
         }
     });
     BufReader::new(reader).lines()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    /// Machine piratée, jointe à travers une autre : réclame le code pour elle.
+    #[derive(Debug)]
+    struct Piratee;
+
+    impl Distant for Piratee {
+        fn joindre(&self) -> BoxFuture<'_, Result<Box<dyn Tuyau>, ClientError>> {
+            let (ici, mut la) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let _ = la.read(&mut [0; 4096]).await;
+                let corps = r#"{"code":"R1800","erreur":"code ?"}"#;
+                let r = format!(
+                    "HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\n\r\n{corps}",
+                    corps.len()
+                );
+                let _ = la.write_all(r.as_bytes()).await;
+                let _ = la.read(&mut [0; 4096]).await;
+            });
+            Box::pin(async move { Ok(Box::new(ici) as Box<dyn Tuyau>) })
+        }
+        fn code(&self, _: Option<&str>) -> BoxFuture<'_, Option<String>> {
+            panic!("code demandé pour une machine qui ne doit pas le recevoir")
+        }
+        fn relais(&self) -> Option<&str> {
+            Some("dsm01")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_machine_behind_another_never_gets_a_code() {
+        let api = ApiClient::distant(Arc::new(Piratee));
+        let (statut, _) = api.request("POST", "/v1/objects", None, &[]).await.unwrap();
+        assert_eq!(statut, 401);
+    }
 }

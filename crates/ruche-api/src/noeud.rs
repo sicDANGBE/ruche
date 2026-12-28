@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::audit::Verifie;
+use crate::client::Tuyau;
 use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json, shares};
 use crate::services::{Journal, ServiceView};
 
@@ -277,6 +278,8 @@ pub struct NoeudVu {
     pub ici: bool,
     /// Forme courte de sa clé.
     pub empreinte: String,
+    /// Sa carte, pour l'administrer à travers le cluster.
+    pub carte: String,
     /// Reliée en ce moment.
     pub presente: bool,
     /// Secondes depuis le dernier signe de vie ; absent : jamais vue depuis
@@ -358,6 +361,15 @@ pub trait Noeuds: Send + Sync {
     fn retenir(&self, ordre: &Command) -> Result<(), String>;
     /// Refait le cluster à partir de cette seule machine.
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>>;
+    /// Ouvre un tuyau vers le port d'administration d'une autre machine.
+    fn passage<'a>(&'a self, machine: &'a str)
+    -> BoxFuture<'a, Result<Box<dyn Tuyau>, NoeudError>>;
+    /// Nom de cette machine, et ce message signé avec sa clé.
+    fn signer(&self, message: &[u8]) -> Result<(String, Vec<u8>), NoeudError>;
+    /// Vrai si la machine de confiance `par` a signé ce message.
+    fn signe(&self, par: &str, message: &[u8], signature: &[u8]) -> bool;
+    /// Nom de cette machine dans le cluster ; `None` si elle est seule.
+    fn nom(&self) -> Option<String>;
     /// Ce que fait tourner chaque machine connue, par nom. Un témoin n'y voit
     /// que lui ; vide hors d'un cluster.
     fn etats(&self) -> BoxFuture<'_, BTreeMap<String, EtatRecu>> {
@@ -449,6 +461,18 @@ impl Noeuds for SansNoeuds {
     }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(async { Err(absent()) })
+    }
+    fn passage<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Box<dyn Tuyau>, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn signer(&self, _: &[u8]) -> Result<(String, Vec<u8>), NoeudError> {
+        Err(absent())
+    }
+    fn signe(&self, _: &str, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+    fn nom(&self) -> Option<String> {
+        None
     }
 }
 

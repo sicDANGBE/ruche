@@ -42,10 +42,13 @@ Avec le script, elles se placent après `-s --` : `… | sudo sh -s -- --taille 
 | `--https`, `--http` | adresses d'écoute, `0.0.0.0:443` et `0.0.0.0:80` sinon |
 | `--acme-contact mailto:…` | adresse prévenue par Let's Encrypt |
 | `--miroir registre=url` | miroir de registre, répétable |
+| `--rejoindre CARTE` | relie la machine à un cluster, sans rien afficher de secret |
+| `--admin CLÉ` | machine neuve : sa clé maître se crée ensuite depuis votre poste |
 
 Sans terminal (cloud-init, script), tout est installé sauf la clé maître : ses parts
 finiraient dans un journal, sur le disque qu'elles protègent. Terminez par
-`sudo ruche install` dans un terminal.
+`sudo ruche install` dans un terminal, ou donnez dès le départ `--admin` ou `--rejoindre` :
+[installer sans SSH](guide-acces-distant.md#installer-une-machine-sans-ssh).
 
 ## Mettre à jour
 

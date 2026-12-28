@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use ruche_config::{
     Diagnostic, DroitSpec, EnvolSpec, Kind, Listen, NamespaceSpec, Object, ObjectKey, PersonneSpec,
-    PolicySpec, PorteSpec, SecretSpec, ServiceSpec, TlsVersion, Usage,
+    PolicySpec, PorteSpec, RightName, SecretSpec, ServiceSpec, TlsVersion, Usage,
 };
 use ruche_core::NamespacePath;
 use ruche_net::PortRange;
@@ -190,12 +190,35 @@ fn same_person(store: &Store, p: &PersonneSpec) -> Vec<Diagnostic> {
             out.push(d);
         }
     }
+    if p.robot {
+        let droits = store.list(Kind::Droit, None).into_iter();
+        out.extend(droits.filter_map(|v| match &v.value {
+            Object::Droit(d) if d.person == p.name => trop_pour_un_robot(d),
+            _ => None,
+        }));
+    }
     out
 }
 
+/// Sans code du téléphone, une clé volée ne doit pas pouvoir créer d'accès.
+fn trop_pour_un_robot(d: &DroitSpec) -> Option<Diagnostic> {
+    let r = d.rights.iter().find(|r| **r != RightName::Membre)?;
+    let m = format!(
+        "`{}` est un robot : le droit `{}` de `{}/{}` lui est interdit",
+        d.person,
+        r.as_str(),
+        d.namespace,
+        d.name
+    );
+    let mut diag = Diagnostic::error("R1106", m);
+    diag.help = Some("un robot n'a que `membre`, dans les namespaces qu'il déploie".into());
+    Some(diag)
+}
+
 fn unknown_person(store: &Store, d: &DroitSpec) -> Vec<Diagnostic> {
-    if people(store).iter().any(|p| p.name == d.person) {
-        return vec![];
+    if let Some(p) = people(store).iter().find(|p| p.name == d.person) {
+        let trop = p.robot.then(|| trop_pour_un_robot(d)).flatten();
+        return trop.into_iter().collect();
     }
     let mut diag = Diagnostic::error("R1104", format!("personne inconnue : `{}`", d.person));
     diag.help = Some("créez d'abord l'objet `personne` dans le namespace `plateforme`".into());
@@ -553,6 +576,26 @@ mod tests {
     }
 
     const ALICE: &str = "api = \"ruche/v1\"\nkind = \"personne\"\nname = \"alice\"\nnamespace = \"plateforme\"\nuid = 1001\n";
+
+    #[test]
+    fn a_robot_is_refused_any_right_but_member() {
+        let cle = ruche_core::CleAdmin::depuis([1; 32]);
+        let personne = ALICE.replace("uid = 1001", &format!("cles = [\"{cle}\"]"));
+        let robot = format!("{personne}robot = true\n");
+        let droit = |l: &str| {
+            format!(
+                "api = \"ruche/v1\"\nkind = \"droit\"\nname = \"d\"\nnamespace = \"maison\"\npersonne = \"alice\"\ndroits = [{l}]\n"
+            )
+        };
+        let s = store(&[NS, &robot]);
+        assert!(check(&s, &obj(&droit("\"membre\""))).is_empty());
+        for l in ["\"admin\"", "\"membre\", \"debug\"", "\"debug-tracer\""] {
+            assert_eq!(codes(&check(&s, &obj(&droit(l)))), ["R1106"], "{l}");
+        }
+        // Dans l'autre ordre non plus.
+        let s = store(&[NS, &personne, &droit("\"admin\"")]);
+        assert_eq!(codes(&check(&s, &obj(&robot))), ["R1106"]);
+    }
 
     #[test]
     fn duplicate_uid_refused() {

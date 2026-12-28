@@ -1,6 +1,7 @@
 //! Ligne de commande de Ruche : définition des commandes et commandes clientes.
 #![forbid(unsafe_code)]
 
+mod admin;
 mod aide;
 mod cible;
 mod cle;
@@ -37,6 +38,7 @@ pub(crate) use ruche_core::utc;
 use ruche_journal::Level;
 use serde_json::{Value, json};
 
+pub use admin::AdminAction;
 pub use aide::parse;
 pub use cible::CibleAction;
 pub use cle::CleAction;
@@ -46,6 +48,7 @@ pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
+pub use noeud::rejoindre;
 pub use rendu::Couleur;
 
 /// Socket de l'API locale par défaut.
@@ -117,9 +120,13 @@ pub enum Commande {
     },
     /// Crée un cluster à un membre et sa clé maître (affiche 3 parts, 2 suffisent).
     Init {
-        /// Dossier de données.
-        #[arg(long, default_value = "/var/lib/ruche")]
-        data: PathBuf,
+        /// Dossier de données (/var/lib/ruche par défaut).
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Avec `--sur` : votre nom sur la machine neuve (celui de votre compte
+        /// par défaut).
+        #[arg(long, value_name = "NOM")]
+        personne: Option<String>,
     },
     /// Démarre le démon.
     Server {
@@ -401,6 +408,16 @@ puis, dans le fichier du service :
         #[command(subcommand)]
         action: MfaAction,
     },
+    /// Par où cette machine s'administre à distance.
+    #[command(after_help = "Exemples :
+  ruche admin                              dit si l'accès de l'extérieur est ouvert
+  ruche --sur dsm01 admin exterieur oui    l'ouvre, par le 443
+  ruche --sur dsm01 admin exterieur non    le ferme, et coupe ce qui y passait")]
+    Admin {
+        /// Action ; sans elle, montre le réglage.
+        #[command(subcommand)]
+        action: Option<AdminAction>,
+    },
     /// Écrit, installe ou met à jour l'autocomplétion de votre shell.
     #[command(after_help = "Pour l'activer, puis ouvrir un nouveau terminal :
   sudo ruche completion bash --installer      pour tous les comptes (ou zsh, fish)
@@ -519,7 +536,7 @@ impl Commande {
                 | Commande::Test { .. }
                 | Commande::Uninstall(_)
                 | Commande::Check { .. }
-                | Commande::Init { .. }
+                | Commande::Init { data: Some(_), .. }
                 | Commande::Server { .. }
                 | Commande::Completion { .. }
                 | Commande::Cle { .. }
@@ -935,6 +952,11 @@ pub enum NodeAction {
 pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     let api = match &cli.sur {
         Some(nom) if !cli.command.seule() => {
+            if matches!(cli.command, Commande::Unlock | Commande::Rekey)
+                && let Err(e) = cible::garder_les_parts(nom, cli.cle.as_deref()).await
+            {
+                return Some(e.dire());
+            }
             match cible::client(nom, cli.cle.as_deref(), false).await {
                 Ok(api) => api,
                 Err(e) => return Some(e.dire()),
@@ -949,10 +971,14 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Check { .. }
         | Commande::Doctor(_)
         | Commande::Test { .. }
-        | Commande::Init { .. }
         | Commande::Server { .. } => return None,
+        Commande::Init { .. } if cli.sur.is_none() => return None,
+        Commande::Init { personne, .. } => {
+            let nom = cli.sur.as_deref().unwrap_or_default();
+            master::init(&api, nom, personne.as_deref()).await
+        }
         Commande::Cle { action } => cle::run(cli.cle.as_deref(), action.as_ref()).await,
-        Commande::Cible { action } => cible::run(action.as_ref()),
+        Commande::Cible { action } => cible::run(cli.cle.as_deref(), action.as_ref()).await,
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
         Commande::Join { annuler: true, .. } => noeud::cancel(&api).await,
@@ -1084,6 +1110,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         }
         Commande::Image { action } => image::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
+        Commande::Admin { action } => admin::run(&api, action.as_ref()).await,
         Commande::Audit {
             action: AuditAction::Verify { file: Some(f), .. },
         } => audit_verify_file(f),

@@ -900,6 +900,13 @@ pub(crate) const PERSONNE: &[Field] = &[
         "[\"ruche-cle1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFEHwov\"]",
         "clés publiques données par `ruche cle` sur ses postes, 8 au plus, pour administrer à distance ; une clé n'appartient qu'à une personne",
     ),
+    field(
+        "robot",
+        Type::Bool,
+        Or("false"),
+        "false",
+        "programme qui déploie seul (GitOps) : aucun code du téléphone, mais une clé sans `uid`, et le seul droit `membre`",
+    ),
 ];
 
 pub(crate) const DROIT: &[Field] = &[

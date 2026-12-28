@@ -1455,12 +1455,19 @@ fn personne_obj(
         cx.err("R1102", "root n'est pas une personne", span).help =
             Some("donnez à chacun son propre compte Unix (`id -u alice`)".into());
     }
+    let robot = cx.opt_bool(root, "robot").unwrap_or(false);
+    if robot && (root.t.contains_key("uid") || !root.t.contains_key("cles")) {
+        let span = Cx::item_span(root, "robot");
+        cx.err("R1106", "un robot a une clé, et pas de compte Unix", span)
+            .help = Some("donnez `cles`, et retirez `uid`".into());
+    }
     Some(Object::Personne(PersonneSpec {
         name: name?,
         namespace: namespace?,
         uid: uid.and_then(|u| u32::try_from(u).ok()),
         node: node(cx, root),
         cles: cles_de(cx, root),
+        robot,
     }))
 }
 

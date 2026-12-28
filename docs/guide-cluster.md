@@ -33,6 +33,9 @@ ionos$ sudo ruche join ruche1.9sX…Qk
 dsm01$ sudo ruche node add ionos ruche1.bT4…zA --temoin
 ```
 
+Sur une machine où Ruche n'est pas encore installé, `ruche install --rejoindre ruche1.9sX…Qk` fait
+les deux d'un coup.
+
 De même pour pc, sans `--temoin`. Le lien se fait ensuite seul, en une minute au plus :
 
 ```console
@@ -276,7 +279,8 @@ elles vont au maître toutes seules. Seules celles qui changent les machines (`n
 
 **Au retour de la machine**, un service parti ailleurs y revient dès qu'il y est de nouveau prêt, sans
 coupure. Après 10 minutes d'absence il reste où il est, sauf s'il la nomme avec `node` et
-`ailleurs` : il y revient quand elle est là depuis 10 minutes. Si aucune machine n'a la place, il part
+`ailleurs` : il y revient quand elle est là depuis 10 minutes. Les services qui partagent un nom d'hôte ne se
+séparent pas : si l'un d'eux attend cette machine, les autres y reviennent aussi. Si aucune machine n'a la place, il part
 quand même là où il en manque le moins. Pendant une coupure de réseau, il peut tourner des deux côtés
 à la fois : sans volume, chacun sert les siens.
 
