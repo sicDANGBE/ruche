@@ -3,14 +3,14 @@
 
 mod commun;
 mod incidents;
+mod volume;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, chown, lchown, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,68 +18,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use commun::{Essai, MOT_DE_PASSE};
 use ruche_coffre::{
-    Choix, CoffreError, Copie, Depot, Dossier, Empreinte, Instantane, Origine, Sorte, Support,
+    CoffreError, Copie, Depot, Dossier, Empreinte, Instantane, Origine, Sorte, Support,
 };
-use rustix::fs::XattrFlags;
-
-const BASE: u32 = 300_000;
-
-/// Octets sans motif, toujours les mêmes pour une graine.
-struct Hasard(u64);
-
-impl Read for Hasard {
-    fn read(&mut self, tampon: &mut [u8]) -> io::Result<usize> {
-        for morceau in tampon.chunks_mut(8) {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            morceau.copy_from_slice(&self.0.to_le_bytes()[..morceau.len()]);
-        }
-        Ok(tampon.len())
-    }
-}
-
-fn hasard(taille: usize, graine: u64) -> Vec<u8> {
-    let mut octets = vec![0; taille];
-    Hasard(graine).read_exact(&mut octets).unwrap();
-    octets
-}
-
-fn volume(essai: &Essai) -> PathBuf {
-    let v = essai.0.join("volume");
-    fs::create_dir(&v).unwrap();
-    v
-}
-
-fn ouvrir(dossier: &Path) -> OwnedFd {
-    File::open(dossier).unwrap().into()
-}
-
-fn origine() -> Origine {
-    Origine {
-        machine: "dsm01".into(),
-        service: "essai/web".into(),
-        // Les fichiers d'essai viennent d'être écrits : sans cette avance,
-        // la copie suivante les relirait par prudence.
-        date: SystemTime::now() + Duration::from_secs(5),
-    }
-}
-
-fn choix(dossiers: &[&str], exclure: &[&str]) -> Choix {
-    let liste = |l: &[&str]| l.iter().map(|d| (*d).to_owned()).collect();
-    Choix {
-        dossiers: liste(dossiers),
-        exclure: liste(exclure),
-        base_uid: 0,
-    }
-}
-
-/// Copie `volume` sous le nom `data`.
-fn copier(depot: &mut Depot, volume: &Path, choix: &Choix) -> Result<Instantane, CoffreError> {
-    let mut copie = Copie::commencer(depot, origine())?;
-    copie.dossier(ouvrir(volume), "data", choix)?;
-    copie.finir()
-}
+use volume::*;
 
 fn verifier(essai: &Essai) {
     let sortie = essai.restic_ok(&["check", "--read-data"]);
@@ -92,64 +33,6 @@ fn liste(essai: &Essai) -> Vec<String> {
     let sortie = String::from_utf8(essai.restic_ok(&["ls", "-q", "latest"])).unwrap();
     let lignes = sortie.lines().filter(|l| l.starts_with('/'));
     lignes.map(str::to_owned).collect()
-}
-
-fn attribut(chemin: &Path, nom: &str, valeur: &[u8]) {
-    rustix::fs::lsetxattr(chemin, nom, valeur, XattrFlags::empty()).unwrap();
-}
-
-fn attribut_lu(chemin: &Path, nom: &str) -> Option<Vec<u8>> {
-    let mut valeur = vec![0; 65536];
-    let n = rustix::fs::lgetxattr(chemin, nom, &mut valeur).ok()?;
-    valeur.truncate(n);
-    Some(valeur)
-}
-
-/// Tout ce qu'une restauration doit rendre, une ligne par fichier.
-fn etat(dossier: &Path, base: u32) -> Vec<String> {
-    fn suivre(d: &Path, racine: &Path, base: u32, lignes: &mut Vec<String>) {
-        let m = fs::symlink_metadata(d).unwrap();
-        let contenu = if m.is_file() {
-            Empreinte::de(&fs::read(d).unwrap()).to_string()
-        } else if m.is_symlink() {
-            format!("{:?}", fs::read_link(d).unwrap())
-        } else {
-            String::new()
-        };
-        lignes.push(format!(
-            "{:?} {:o} {}:{} {}.{} {:x} {:?} {contenu}",
-            d.strip_prefix(racine).unwrap(),
-            m.mode(),
-            m.uid() - base,
-            m.gid() - base,
-            m.mtime(),
-            m.mtime_nsec(),
-            m.rdev(),
-            attribut_lu(d, "user.essai"),
-        ));
-        if m.is_dir() {
-            for e in fs::read_dir(d).unwrap() {
-                suivre(&e.unwrap().path(), racine, base, lignes);
-            }
-        }
-    }
-    let mut lignes = Vec::new();
-    suivre(dossier, dossier, base, &mut lignes);
-    lignes.sort();
-    lignes
-}
-
-fn donner(d: &Path) {
-    let m = fs::symlink_metadata(d).unwrap();
-    lchown(d, Some(BASE + m.uid()), Some(BASE + m.gid())).unwrap();
-    if m.is_dir() {
-        for e in fs::read_dir(d).unwrap() {
-            donner(&e.unwrap().path());
-        }
-    }
-    if !m.is_symlink() {
-        fs::set_permissions(d, m.permissions()).unwrap();
-    }
 }
 
 #[test]
@@ -622,20 +505,10 @@ fn file_growing_while_read_is_reported() {
 
 #[test]
 fn full_disk_keeps_the_previous_copy() {
-    struct Monte(PathBuf);
-    impl Drop for Monte {
-        fn drop(&mut self) {
-            let _ = Command::new("umount").arg(&self.0).status();
-        }
-    }
     let essai = Essai::new();
     let v = volume(&essai);
-    let s = Command::new("mount")
-        .args(["-t", "tmpfs", "-o", "size=24m", "essai"])
-        .arg(essai.depot())
-        .status();
-    assert!(s.unwrap().success(), "mount demande root");
-    let _monte = Monte(essai.depot());
+    let petit = ["-t", "tmpfs", "-o", "size=24m", "essai"];
+    let _monte = Monte::new(&petit, &essai.depot());
     fs::write(v.join("a"), hasard(5_000_000, 9)).unwrap();
     let mut depot = essai.creer();
     let premier = copier(&mut depot, &v, &choix(&[], &[])).unwrap();

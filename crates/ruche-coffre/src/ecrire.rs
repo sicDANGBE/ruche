@@ -143,14 +143,14 @@ struct Compte {
 }
 
 /// Liste bornée, et son vrai nombre.
-struct Noms<T> {
-    total: u64,
+pub(crate) struct Noms<T> {
+    pub(crate) total: u64,
     place: usize,
-    noms: Vec<T>,
+    pub(crate) noms: Vec<T>,
 }
 
 impl<T> Noms<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Noms {
             total: 0,
             place: PLACE_NOMS,
@@ -158,7 +158,7 @@ impl<T> Noms<T> {
         }
     }
 
-    fn ajouter(&mut self, nom: T, taille: usize) {
+    pub(crate) fn ajouter(&mut self, nom: T, taille: usize) {
         self.total += 1;
         if let Some(reste) = self.place.checked_sub(taille) {
             self.place = reste;
@@ -1097,7 +1097,7 @@ fn date_sure(stat: &Stat) -> Date {
     if recent { (0, -1) } else { (s, n) }
 }
 
-fn vrai_nom(nom: &str) -> bool {
+pub(crate) fn vrai_nom(nom: &str) -> bool {
     !matches!(nom, "" | "." | "..") && !nom.contains(['/', '\0'])
 }
 
@@ -1114,7 +1114,7 @@ fn refus(chemin: &str, raison: &'static str) -> CoffreError {
     }
 }
 
-fn texte(chemin: &[u8]) -> String {
+pub(crate) fn texte(chemin: &[u8]) -> String {
     String::from_utf8_lossy(chemin).into_owned()
 }
 

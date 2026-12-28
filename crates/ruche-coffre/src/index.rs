@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::chiffre::Cles;
+use crate::chiffre::{Cles, SURPOIDS};
 use crate::fichier::{noms, ranger, relire, sur};
 use crate::paquet;
 use crate::{CoffreError, Empreinte, Sorte, Support};
@@ -192,6 +192,18 @@ impl Index {
             .into_iter()
             .filter_map(move |s| Some((s, *self.neufs.get(&(id, s))?)));
         ranges.chain(neufs)
+    }
+
+    /// Rang d'un morceau parmi ceux des fichiers d'index, et sa taille en clair.
+    pub(crate) fn rang(&self, id: &Empreinte, sorte: Sorte) -> Option<(usize, u64)> {
+        let debut = self.tries.partition_point(|m| m.id < *id);
+        let suite = self.tries[debut..].iter().take_while(|m| m.id == *id);
+        let (i, m) = suite.enumerate().find(|(_, m)| m.sorte() == sorte)?;
+        let clair = match m.clair {
+            0 => u64::from(m.taille).saturating_sub(SURPOIDS as u64),
+            clair => clair.into(),
+        };
+        Some((debut + i, clair))
     }
 
     /// Vrai si le dépôt a déjà ce morceau dans un paquet entier. Une même suite d'octets peut être

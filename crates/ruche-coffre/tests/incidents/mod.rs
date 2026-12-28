@@ -7,27 +7,6 @@ use std::sync::Mutex;
 
 use super::*;
 
-/// Dossier où monter quelque chose, démonté à la fin.
-struct Monte(PathBuf);
-
-impl Monte {
-    fn tmpfs(ici: &Path) -> Self {
-        fs::create_dir_all(ici).unwrap();
-        let s = Command::new("mount")
-            .args(["-t", "tmpfs", "essai"])
-            .arg(ici)
-            .status();
-        assert!(s.unwrap().success(), "mount demande root");
-        Monte(ici.to_owned())
-    }
-}
-
-impl Drop for Monte {
-    fn drop(&mut self) {
-        let _ = Command::new("umount").arg(&self.0).status();
-    }
-}
-
 /// Petit programme Python qui fait ce que Rust ne fait pas sans `unsafe`. Il
 /// avance d'une étape à chaque ligne reçue, et répond quand elle est faite.
 struct Python(Child, ChildStdin, BufReader<ChildStdout>);

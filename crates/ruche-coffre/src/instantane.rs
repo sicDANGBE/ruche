@@ -54,7 +54,7 @@ pub struct Instantane {
     pub alertes: Vec<String>,
 }
 
-/// Fichier ou dossier absent d'une copie.
+/// Fichier ou dossier absent d'une copie, ou d'une restauration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NonCopie {
     /// `volume/chemin`.
@@ -208,6 +208,16 @@ impl Instantane {
 }
 
 impl Depot {
+    /// La copie `id`, et l'arbre de sa racine.
+    pub(crate) fn instantane(&self, id: &str) -> Result<(Instantane, Empreinte), CoffreError> {
+        let absente = || CoffreError::CopieAbsente(id.to_owned());
+        let nom = Empreinte::lire(id).ok_or_else(absente)?;
+        let json = self.instantane_json(&nom)?.ok_or_else(absente)?;
+        let (instantane, precedent) = Instantane::lire(nom, &json)
+            .ok_or_else(|| CoffreError::Altere(format!("snapshots/{nom}")))?;
+        Ok((instantane, precedent.arbre))
+    }
+
     /// Toutes les copies du dépôt. Un instantané abîmé est ignoré, et nommé à
     /// part.
     pub fn instantanes(&self) -> Result<Copies, CoffreError> {
