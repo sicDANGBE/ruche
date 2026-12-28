@@ -139,6 +139,12 @@ fn a_deleted_repository_forgets_its_commits() {
     };
     s.apply(suivi.ecriture(&n));
     s.apply(accepte.ecriture(&n));
+    for key in ["depot/maison/futur", "depot/maison-2/suivi"] {
+        s.apply(Command::PutBlob {
+            key: key.into(),
+            value: vec![1],
+        });
+    }
     s.apply(Command::Put(Box::new(o.clone())));
     assert_eq!(depot::applique(&s, &n), Some(applique));
     assert_eq!(depot::suivi(&s, &n), Some(suivi));
@@ -148,4 +154,6 @@ fn a_deleted_repository_forgets_its_commits() {
     assert_eq!(depot::applique(&s, &n), None);
     assert_eq!(depot::suivi(&s, &n), None);
     assert_eq!(depot::accepte(&s, &n), None);
+    assert_eq!(s.blob("depot/maison/futur"), None);
+    assert!(s.blob("depot/maison-2/suivi").is_some());
 }

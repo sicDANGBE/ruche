@@ -78,12 +78,14 @@ const APPLIQUE: &str = "applique";
 const SUIVI: &str = "suivi";
 const ACCEPTE: &str = "accepte";
 
-fn blob(nom: &Name, quoi: &str) -> String {
-    format!("depot/{nom}/{quoi}")
+/// Début de ce qui est à ce dépôt. Tout part avec lui, même ce qu'une version
+/// plus récente y a écrit : deux machines n'en gardent pas un état différent.
+pub(crate) fn prefixe(nom: &Name) -> String {
+    format!("depot/{nom}/")
 }
 
-pub(crate) fn blobs(nom: &Name) -> [String; 3] {
-    [APPLIQUE, SUIVI, ACCEPTE].map(|q| blob(nom, q))
+fn blob(nom: &Name, quoi: &str) -> String {
+    prefixe(nom) + quoi
 }
 
 fn lire<T: DeserializeOwned>(s: &Store, nom: &Name, quoi: &str) -> Option<T> {
