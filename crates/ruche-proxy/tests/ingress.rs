@@ -2,6 +2,7 @@ mod support;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ruche_config::{HttpMode, TlsVersion};
@@ -112,6 +113,62 @@ async fn a_dead_copy_is_skipped() {
         assert_eq!((r.status, r.body.as_str()), (200, "A"), "visite {i}");
     }
     assert_eq!(c.get(p.addr, "b.test", "/").await.unwrap().status, 502);
+}
+
+/// Tuée après avoir pris la demande : une lecture va à une autre copie, une
+/// seule fois ; un envoi, qui a pu agir, n'est jamais refait.
+#[tokio::test]
+async fn a_read_cut_by_a_dying_copy_goes_to_another() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mourante = l.local_addr().unwrap();
+    let prises = Arc::new(AtomicUsize::new(0));
+    let compte = prises.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.read(&mut [0; 2048]).await;
+            compte.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let pki = Pki::new();
+    let a = backend("A", Duration::ZERO).await;
+    let vers = |host, upstreams| {
+        let mut r = route(host, "/", HttpMode::Refuse, a);
+        r.upstreams = upstreams;
+        r
+    };
+    let table = RouteTable {
+        https: vec![
+            vers("a.test", vec![mourante, a]),
+            vers("b.test", vec![mourante; 3]),
+            vers("c.test", vec![mourante]),
+        ],
+        ..RouteTable::default()
+    };
+    let p = start(&pki, &["a.test", "b.test", "c.test"], table).await;
+    let c = Client::new(&pki);
+    let r = c.get(p.addr, "a.test", "/").await.unwrap();
+    assert_eq!((r.status, r.body.as_str()), (200, "A"));
+    assert_eq!(
+        prises.swap(0, Ordering::Relaxed),
+        1,
+        "prise par la mourante"
+    );
+
+    // Une demande qui tue l'application n'est pas donnée à toutes les copies.
+    assert_eq!(c.get(p.addr, "b.test", "/").await.unwrap().status, 502);
+    assert_eq!(prises.swap(0, Ordering::Relaxed), 2);
+    assert_eq!(c.get(p.addr, "c.test", "/").await.unwrap().status, 502);
+    assert_eq!(prises.swap(0, Ordering::Relaxed), 1);
+
+    let mut s = c.connect(p.addr, "b.test").await.unwrap();
+    let envoi =
+        "POST / HTTP/1.1\r\nHost: b.test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    s.write_all(envoi.as_bytes()).await.unwrap();
+    let mut rendu = Vec::new();
+    let _ = s.read_to_end(&mut rendu).await;
+    assert!(rendu.starts_with(b"HTTP/1.1 502"), "{rendu:?}");
+    assert_eq!(prises.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

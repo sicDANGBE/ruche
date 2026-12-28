@@ -50,7 +50,7 @@ async fn site() -> Site {
     );
     unlock(&d.socket, &shares);
     let web = format!(
-        "ports = [8080]\n[image]\nref = \"{image}\"\n[resources]\ncpu = \"200m\"\nmemory = \"64Mi\"\n[probe]\nhttp = \"/\"\nport = 8080\n[env]\nMODE = \"test\"\nTOKEN = {{ secret = \"jeton\" }}\n[secrets]\ndb = \"/run/secrets/db\"\n[volumes.data]\npath = \"/data\"\n"
+        "ports = [8080]\n[image]\nref = \"{image}\"\n[resources]\ncpu = \"200m\"\nmemory = \"64Mi\"\n[probe]\nhttp = \"/\"\nport = 8080\nrelance_apres = \"0s\"\n[env]\nMODE = \"test\"\nTOKEN = {{ secret = \"jeton\" }}\n[secrets]\ndb = \"/run/secrets/db\"\n[volumes.data]\npath = \"/data\"\n"
     );
     let files = [
         (
