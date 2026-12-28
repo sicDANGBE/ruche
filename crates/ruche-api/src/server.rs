@@ -852,7 +852,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     let mut object = loaded.object;
     let key = object.key();
     let target = key.to_string();
-    if let Err(r) = crate::acces::garde_objet(ctx, id, key.kind).await {
+    if let Err(r) = crate::acces::garde_objet(ctx, id, "apply", key.kind).await {
         return r;
     }
 

@@ -177,6 +177,12 @@ pub(crate) async fn apply(
         if d.essai || (plan.faits().next().is_none() && plan.blobs.is_empty()) {
             return plan.reponse(&d.nom, avant.revision());
         }
+        // À distance, comme `apply` et `delete` d'une personne ou d'un droit.
+        for e in plan.faits() {
+            if let Err(r) = crate::acces::garde_objet(ctx, id, "ensemble", e.cle.kind).await {
+                return r;
+            }
+        }
         match ecrire(ctx, id, &d.nom, plan, &avant, &mut inscrits).await {
             Ok(r) => return r,
             Err(revision) => attendre(ctx, revision).await,
@@ -523,6 +529,16 @@ async fn ecrire(
     };
     match ctx.state.write(lot).await {
         Ok(Applied::Lot { revision }) => {
+            // Une clé retirée puis remise redemande un code.
+            for e in plan.faits() {
+                let cles = match &e.objet {
+                    Some(Object::Personne(p)) if e.action != Action::Retire => &p.cles[..],
+                    _ => &[],
+                };
+                if e.cle.kind == Kind::Personne {
+                    ctx.acces.oublier(&e.cle.name, cles);
+                }
+            }
             for k in gardes {
                 let vieux = avant.get(&k).map_or(0, |v| v.revision);
                 let suivi = crate::secret::still_exposed(ctx, &k, vieux, revision).await;
