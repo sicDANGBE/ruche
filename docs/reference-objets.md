@@ -138,7 +138,7 @@ La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
 | `node` | nom | aucun | machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md). |
-| `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste. |
+| `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste, et un service d'une autre machine ou d'un autre projet n'en joint pas d'autre. |
 | `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. Sans lui, l'image décide. Le changer relance l'instance. |
 | `args` | commande | aucun | remplace le `CMD` de l'image. Sans lui, l'image décide. Le changer relance l'instance. |
 | `export` | `true` ou `false` | `false` | service placé dans une équipe : le rend joignable depuis ses projets, sous le nom `<service>.<equipe>.ruche.internal` |

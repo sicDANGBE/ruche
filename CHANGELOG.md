@@ -63,6 +63,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-sante.md#essayer-le-réseau).
 - Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
   5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
+- Les services se parlent d'une machine à l'autre par leur nom, comme sur une seule : `postgres:5432`
+  marche où que tourne `postgres`, et continue s'il change de machine. Il doit déclarer ses `ports`.
+  [Guide](docs/guide-cluster.md#un-service-en-appelle-un-autre).
 
 ### Changé
 
@@ -73,6 +76,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Corrigé
 
+- Un service `export` d'une équipe se joint depuis ses projets. Avant, son nom répondait mais la
+  connexion était bloquée. Il doit déclarer ses `ports`.
+- Le départ d'une instance ne gêne plus, quelques secondes, l'accès des autres au DNS et à Internet.
 - Un ordre donné en sauvegarde, puis annulé par un autre, ne revient plus après coup.
 - `ruche doctor`, sur une machine reliée, annonçait en panne les services qui tournent sur une autre.
   Il ne parle plus que des siens, et dit de quelle machine sont les parts à donner à `ruche unlock`.
