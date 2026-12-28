@@ -27,6 +27,11 @@ pub(super) struct Releve {
     pub etat: EtatMachine,
 }
 
+/// `RUCHE_TEST_MEMOIRE` : octets proposés par une machine sans conteneurs.
+fn memoire_d_essai() -> Option<u64> {
+    std::env::var("RUCHE_TEST_MEMOIRE").ok()?.parse().ok()
+}
+
 /// Vrai si la nouvelle machine a pris la suite, ou n'a rien à lancer.
 fn arrive(etat: &Store, s: &ServiceSpec, la_bas: &EtatMachine) -> bool {
     let nom = format!("{}/{}", s.namespace, s.name);
@@ -44,7 +49,8 @@ impl Cluster {
         let o = self.operateur.get().ok_or("démarrage en cours")?;
         Ok(EtatMachine {
             services: o.services(),
-            memoire: o.memory(),
+            // Sans conteneurs, une machine n'en a aucune à proposer.
+            memoire: (o.memory()).or_else(memoire_d_essai),
             processeurs: std::thread::available_parallelism()
                 .ok()
                 .and_then(|n| u32::try_from(n.get()).ok()),
@@ -212,6 +218,7 @@ pub(super) async fn suivre(cluster: Weak<Cluster>) {
     horloge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut releve: Option<Instant> = None;
     let mut dite = None;
+    let mut seuls = Vec::new();
     loop {
         horloge.tick().await;
         let Some(c) = cluster.upgrade() else { return };
@@ -221,6 +228,17 @@ pub(super) async fn suivre(cluster: Weak<Cluster>) {
                 .await
                 .map_err(|e| format!("ports : {e}")),
             Err(e) => Err(format!("changement de machine : {e}")),
+        };
+        let r = match (r, c.secourir().await) {
+            (Ok(()), Ok(sans)) => {
+                for s in sans.iter().filter(|s| !seuls.contains(*s)) {
+                    ruche_journal::error!("{s}. Il attend le retour de sa machine");
+                }
+                seuls = sans;
+                Ok(())
+            }
+            (Ok(()), Err(e)) => Err(format!("copies de secours : {e}")),
+            (r, _) => r,
         };
         let r = r.err();
         if let Some(e) = r.as_ref().filter(|e| dite.as_ref() != Some(*e)) {

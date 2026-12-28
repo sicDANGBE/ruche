@@ -1145,6 +1145,9 @@ fn services_are_placed_on_a_chosen_machine() {
             .all(|m| m.noeuds().iter().all(|n| n["copie"] != "attente"))
     });
     a.appliquer(MAISON);
+    for m in ["b", "c"] {
+        a.ok(&["node", "auto", m, "non"]);
+    }
     a.appliquer(&service("web", None, ""));
     a.appliquer(&service("base", Some("b"), VOLUME));
     // Une machine reliée donne les ordres comme le maître.
@@ -1157,9 +1160,11 @@ fn services_are_placed_on_a_chosen_machine() {
             est_sur(m, "web", &nom) && est_sur(m, "base", "b") && est_sur(m, "api", "c")
         });
     }
-    // Un autre maître ne déplace rien, mais reçoit les nouveaux services.
+    // Un autre maître ne déplace rien.
     a.ok(&["node", "ordre", "b", &nom, "c"]);
     jusqua("b maître", || maitre(&a).as_deref() == Some("b"));
+    b.ok(&["node", "auto", "b", "oui"]);
+    b.ok(&["node", "auto", &nom, "non"]);
     b.appliquer(&service("neuf", None, ""));
     b.appliquer(&service("web", None, ""));
     jusqua("neuf", || est_sur(&a, "neuf", "b"));
@@ -1180,6 +1185,109 @@ fn services_are_placed_on_a_chosen_machine() {
         a.ok(&["status"])
             .contains("c ne répond pas : c'est son état")
     });
+}
+
+/// Comme `jusqua`, pour ce qui attend les délais longs d'un déménagement.
+fn patiemment(quoi: &str, mut f: impl FnMut() -> bool) {
+    let debut = Instant::now();
+    while !f() {
+        assert!(
+            debut.elapsed() < Duration::from_secs(120),
+            "jamais : {quoi}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn aide(m: &Machine, nom: &str, machine: &str, secours: &str) -> bool {
+    place(m, nom) == Some((machine.into(), Some(secours.into())))
+}
+
+#[test]
+fn services_without_data_survive_the_loss_of_their_machine() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c) = trio_votant(d.path());
+    let nom = mon_nom(&a);
+    a.appliquer(MAISON);
+    a.ok(&["node", "auto", &nom, "non"]);
+    a.ok(&["node", "auto", "b", "non"]);
+    assert!(a.ok(&["node"]).contains("ne place rien de lui-même"));
+    // c vient d'entrer : elle n'a pas forcément déjà dit sa mémoire.
+    let f = d.path().join("web.toml");
+    std::fs::write(&f, service("web", None, "")).unwrap();
+    let f = f.to_str().unwrap();
+    jusqua("web placé", || {
+        a.ruche(&["apply", "-f", f]).status.success()
+    });
+    jusqua("web sur c, seule ouverte", || est_sur(&a, "web", "c"));
+    a.appliquer(&service("carte", Some("c"), "").replace("[image]", "ailleurs = true\n[image]"));
+    a.appliquer(&service("fixe", Some("c"), ""));
+    a.appliquer(&service("base", Some("c"), VOLUME));
+    jusqua("placés", || {
+        ["carte", "fixe", "base"]
+            .iter()
+            .all(|s| est_sur(&b, s, "c"))
+    });
+    a.ok(&["node", "auto", "b", "oui"]);
+
+    // Coupée net : b prend le relais, sans toucher à ce qui a des données ou
+    // tient à sa machine.
+    let (data, port) = (c.data.clone(), c.port);
+    drop(c);
+    jusqua("secours", || {
+        aide(&a, "web", "c", "b") && aide(&a, "carte", "c", "b")
+    });
+    assert!(est_sur(&a, "fixe", "c") && est_sur(&a, "base", "c"));
+    let c = Machine::demarrer(data.clone(), port);
+    jusqua("retour", || {
+        est_sur(&a, "web", "c") && est_sur(&a, "carte", "c")
+    });
+
+    // Longtemps absente : b les garde ; seul celui qui la nomme y revient.
+    drop(c);
+    patiemment("définitif", || {
+        est_sur(&a, "web", "b") && est_sur(&a, "carte", "b")
+    });
+    let c = Machine::demarrer(data, port);
+    patiemment("carte revient", || est_sur(&a, "carte", "c"));
+    assert!(est_sur(&a, "web", "b"));
+    assert!(est_sur(&a, "base", "c") && est_sur(&a, "fixe", "c"));
+    let journal = std::fs::read_to_string(a.data.join("audit.log")).unwrap();
+    for action in [
+        "node-auto",
+        "service-secours",
+        "service-deplace",
+        "service-retour",
+    ] {
+        assert!(journal.contains(action), "{action} absent de l'audit");
+    }
+    drop(c);
+}
+
+#[test]
+fn the_same_file_sent_twice_at_once_has_one_place() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b, c) = trio_votant(d.path());
+    a.appliquer(MAISON);
+    jusqua("maison", || connait(&b, "maison") && connait(&c, "maison"));
+    std::thread::scope(|s| {
+        for m in [&a, &b, &c] {
+            s.spawn(move || {
+                for n in 0..5 {
+                    m.appliquer(&service(&format!("w{n}"), None, ""));
+                }
+            });
+        }
+    });
+    for n in 0..5 {
+        let nom = format!("w{n}");
+        jusqua("même place partout", || {
+            let p = place(&a, &nom);
+            p.as_ref().is_some_and(|p| p.1.is_none())
+                && p == place(&b, &nom)
+                && p == place(&c, &nom)
+        });
+    }
 }
 
 #[test]

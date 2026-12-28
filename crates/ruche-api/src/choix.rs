@@ -88,11 +88,14 @@ pub fn choisir(
         }
         let total = o.memoire.unwrap_or(0);
         let ici: Vec<&ServiceSpec> = (autres.iter().copied())
-            .filter(|s| ruche_state::machine(etat, r, s) == Some(*id))
+            .filter(|s| {
+                let p = place.de(etat, s);
+                p.is_some_and(|p| p.machine == Some(*id) || p.quitte == Some(*id))
+            })
             .collect();
         let (promis, promis_cpu) = somme(&ici);
-        let place = total.saturating_sub(system_share(total));
-        let reste = place.saturating_sub(promis);
+        let utile = total.saturating_sub(system_share(total));
+        let reste = utile.saturating_sub(promis);
         if reste < veut {
             refus.push(format!(
                 "{} : {} demandés, {} libres",
@@ -112,7 +115,7 @@ pub fn choisir(
         };
         let cpu = u64::from(o.processeurs.unwrap_or(1)) * 1000;
         let libre = (
-            part(place, promis.saturating_add(veut)),
+            part(utile, promis.saturating_add(veut)),
             part(cpu, promis_cpu.saturating_add(veut_cpu)),
         );
         let tient = reste >= veut;

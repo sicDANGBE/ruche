@@ -75,6 +75,7 @@ async fn bilan(api: &ApiClient, v: &Value) -> ExitCode {
         ("remplacees", "remplacée : l'ancienne clé n'ouvre plus rien"),
         ("changees", "nouvelles adresses"),
         ("entrees", "entrée changée"),
+        ("autos", "placement changé"),
         ("retirees", "retirée"),
         ("inchangees", "déjà inscrite"),
     ] {
@@ -135,10 +136,10 @@ fn machines(source: &str) -> Result<Vec<Value>, String> {
     for (nom, m) in tables.iter() {
         let t = m.as_table_like();
         let t = t.ok_or_else(|| format!("`machines.{nom}` doit être une table"))?;
-        const CLES: [&str; 4] = ["carte", "temoin", "entree", "repartiteurs"];
+        const CLES: [&str; 5] = ["carte", "temoin", "entree", "repartiteurs", "auto"];
         if let Some((k, _)) = t.iter().find(|(k, _)| !CLES.contains(k)) {
             return Err(format!(
-                "`machines.{nom}.{k}` inconnu : `carte`, `temoin`, `entree` ou `repartiteurs`"
+                "`machines.{nom}.{k}` inconnu : `carte`, `temoin`, `entree`, `repartiteurs` ou `auto`"
             ));
         }
         let booleen = |cle: &str| match t.get(cle) {
@@ -163,6 +164,9 @@ fn machines(source: &str) -> Result<Vec<Value>, String> {
                 })?
             }
         };
+        if let Some(a) = booleen("auto")? {
+            m["auto"] = json!(a);
+        }
         match booleen("entree")? {
             Some(e) => m["entree"] = json!({ "exposee": e, "repartiteurs": repartiteurs }),
             None if repartiteurs.is_empty() => {}
@@ -361,6 +365,21 @@ pub(crate) async fn port(api: &ApiClient, nom: &str, port: u16) -> ExitCode {
         }
         Err((_, code)) => code,
     }
+}
+
+pub(crate) async fn auto(api: &ApiClient, nom: &str, oui: bool) -> ExitCode {
+    let path = format!("/v1/noeuds/{nom}/auto");
+    if let Err((_, code)) = call(api, "PUT", &path, json!({ "auto": oui })).await {
+        return code;
+    }
+    match oui {
+        true => println!("✓ Ruche peut placer des services sur {nom}"),
+        false => {
+            println!("✓ Ruche ne placera plus rien sur {nom} de lui-même");
+            println!("  Ce qui y tourne y reste ; un service peut encore la nommer avec `node`");
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 pub(crate) async fn entrance(
@@ -581,6 +600,15 @@ fn tableau(noeuds: &Value) -> String {
                 _ => format!("{nom} n'a pas de copie de l'état : {raison}\n"),
             };
         }
+    }
+    let fermees: Vec<String> = (noeuds.iter().filter(|n| n["auto"] == false))
+        .map(|n| texte(&n["nom"]))
+        .collect();
+    if !fermees.is_empty() {
+        t += &format!(
+            "Ruche ne place rien de lui-même sur {}\n",
+            fermees.join(", ")
+        );
     }
     t += &crate::plan::avancement(&json!(noeuds)).unwrap_or_default();
     if noeuds.iter().all(|n| n["maitre"] != true) {

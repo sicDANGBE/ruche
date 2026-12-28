@@ -871,6 +871,19 @@ pub enum NodeAction {
         #[arg(value_parser = ["confiance", "temoin"])]
         role: String,
     },
+    /// Laisse Ruche placer des services sur une machine, ou non.
+    ///
+    /// Ruche choisit la machine des services sans volume qui n'en nomment pas,
+    /// et y démarre une copie de secours quand une autre ne répond plus. `non`
+    /// convient à une machine souvent éteinte.
+    Auto {
+        /// Machine.
+        #[arg(add = Noms::new(complete::nodes))]
+        nom: String,
+        /// `oui` ou `non`.
+        #[arg(value_parser = ["oui", "non"])]
+        auto: String,
+    },
     /// Expose une machine sur Internet, ou la cache.
     ///
     /// Une machine exposée reçoit les visiteurs de tous les sites du cluster,
@@ -950,6 +963,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(NodeAction::Role { nom, role }),
             ..
         } => noeud::role(&api, nom, role == "temoin").await,
+        Commande::Node {
+            action: Some(NodeAction::Auto { nom, auto }),
+            ..
+        } => noeud::auto(&api, nom, auto == "oui").await,
         Commande::Node {
             action:
                 Some(NodeAction::Entree {
