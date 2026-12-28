@@ -119,11 +119,11 @@ un site web, leurs entrées HTTPS (`porte`) et les sorties permises à n8n
 
 ```sh
 ruche apply -f examples/maison --dry-run   # vérification locale, rien n'est envoyé
-ruche apply -f examples/maison/1-namespaces
+ruche apply -f examples/maison/1-namespaces --ensemble maison
 # L'image officielle de PostgreSQL démarre en root : la corriger d'abord.
 ruche harden docker.io/library/postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 \
   -t postgres -n maison/automatisation
-ruche apply -f examples/maison
+ruche apply -f examples/maison --ensemble maison
 ruche status                               # chaque service, et ce qui bloque
 ruche logs -f                              # ce que fait Ruche, en continu
 ```
@@ -132,6 +132,38 @@ La référence affichée par `ruche harden` est celle du fichier
 `4-services/postgres.toml` sur une machine x86-64 ; sur une machine ARM, recopiez
 la vôtre. Le [guide des images](guide-images.md) explique ce que Ruche refuse et
 pourquoi.
+
+### Envoyer tout un dossier
+
+`--ensemble` donne un nom au dossier et l'envoie d'un coup :
+
+```sh
+ruche apply -f maison --ensemble maison --dry-run   # ce qui changerait, sans rien changer
+ruche apply -f maison --ensemble maison             # tout, ou rien
+ruche apply -f maison --ensemble maison --retirer   # et supprime ce qui n'y est plus
+```
+
+```text
+~ service/maison/site/web
+! porte/maison/site/ancienne
+✓ maison : 1 changé, 9 inchangés (révision 42)
+```
+
+- `+` créé, `~` changé, `-` retiré, `!` absent du dossier mais gardé.
+- Une erreur dans un seul fichier, et rien ne change. Toutes les erreurs de tous les
+  fichiers s'affichent d'un coup.
+- `--dry-run` passe les mêmes contrôles que l'envoi, sur l'état réel de Ruche.
+- Un objet inchangé n'est pas touché, et son service ne redémarre pas. Un secret écrit
+  avec `valeur` compte toujours comme changé : Ruche ne compare pas les secrets.
+- `--retirer` ne supprime que des objets de cet ensemble. Les données des volumes restent
+  sur le disque. Un dossier vide est refusé : c'est le plus souvent un mauvais chemin.
+- Un objet n'a qu'un ensemble. Le changer par `ruche apply` seul, ou depuis un autre
+  dossier, est refusé (`R0826`), sauf avec `--prendre`. `ruche get` dit où il est.
+- Si deux personnes envoient en même temps, même depuis deux machines du cluster, un
+  dossier passe après l'autre, entier.
+- Pour des objets déjà en place : ceux qui sont identiques au dossier entrent dans
+  l'ensemble au premier envoi ; pour ceux qui diffèrent, ajoutez `--prendre`.
+- Un envoi fait 1 Mio au plus, tous fichiers compris.
 
 ### Suivre et dépanner un service
 

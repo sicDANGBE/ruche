@@ -8,6 +8,7 @@ mod acces;
 mod audit;
 mod client;
 mod debug;
+mod ensemble;
 mod images;
 mod inspect;
 mod journal;

@@ -252,6 +252,9 @@ pub(crate) async fn get(
     }
     if name.is_some() {
         println!("{} (révision {})", text(&v["key"]), v["revision"]);
+        if v["ensemble"].is_string() {
+            println!("ensemble : {}", text(&v["ensemble"]));
+        }
         // L'objet est rangé sous le nom de son type.
         let inner = v["objet"].as_object().and_then(|o| o.values().next());
         let mut out = Vec::new();
