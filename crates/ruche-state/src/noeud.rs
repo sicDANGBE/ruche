@@ -1454,6 +1454,8 @@ mod tests {
         n.changer_forme(Forme::Cluster { temoin: false })
             .await
             .unwrap();
+        // La vue de départ tient compte de la dernière entrée.
+        n.wait_applied(Duration::from_secs(5)).await.unwrap();
         let v = n.vue().unwrap();
         let heure = maintenant();
         let t = heure + 10;

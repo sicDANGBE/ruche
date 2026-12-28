@@ -40,6 +40,7 @@ fn entree(noms: &[&str], acme: Option<(&str, &Path)>) -> Entree {
         // Personne à cette adresse : aucune vraie autorité n'est appelée.
         annuaire: acme.map_or("https://127.0.0.1:9/dir".into(), |a| a.0.into()),
         racine: acme.map(|a| a.1.to_owned()),
+        passages: String::new(),
     }
 }
 

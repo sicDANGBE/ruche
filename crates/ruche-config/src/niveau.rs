@@ -30,6 +30,11 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Service.env_from", neuf("env_de", 2)),
     // Sans `uid`, une personne a toujours des `cles`.
     ("Personne.cles", neuf("cles", 2)),
+    ("Service.start", neuf("demarrage", 2)),
+    (
+        "Service.probe_timing.restart_after",
+        neuf("relance_apres", 2),
+    ),
     ("Personne.robot", neuf("robot", 2)),
 ];
 

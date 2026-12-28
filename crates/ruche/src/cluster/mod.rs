@@ -7,6 +7,7 @@ mod exploiter;
 mod maj;
 mod pairs;
 mod passage;
+mod passages;
 mod rattacher;
 mod remise;
 mod sante;
@@ -76,6 +77,8 @@ const ADMIN: u8 = 12;
 const RATTACHER: u8 = 15;
 /// Appel : comment vas-tu ?
 const SANTE: u8 = 16;
+/// Flux : un service en appelle un autre, sur une autre machine.
+const PASSAGE: u8 = 20;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -231,6 +234,10 @@ pub struct Cluster {
     exposition: watch::Sender<Entree>,
     /// Places des visiteurs transmis aux autres.
     visiteurs: Arc<tokio::sync::Semaphore>,
+    /// Places des connexions entre services de deux machines.
+    passages: Arc<tokio::sync::Semaphore>,
+    /// Services dont il a été dit qu'ils ne se joignent pas.
+    injoignables: Mutex<BTreeMap<(crate::passages::Cible, u16), std::time::Instant>>,
     /// Dernier état connu de chaque autre machine.
     releves: Mutex<BTreeMap<u64, etats::Releve>>,
     /// Sites de cette machine que le DNS protège mal.
@@ -338,6 +345,8 @@ impl Cluster {
             accueil: watch::Sender::new(None),
             exposition: watch::Sender::default(),
             visiteurs: Arc::new(tokio::sync::Semaphore::new(visites::VISITEURS)),
+            passages: Arc::new(tokio::sync::Semaphore::new(passages::PASSAGES)),
+            injoignables: Mutex::default(),
             a_copier: Mutex::default(),
             issue: Mutex::default(),
             refusee: Mutex::default(),
@@ -2438,6 +2447,8 @@ impl Service for Portier {
                 c.visiteur(&de, tete, flux).await;
             } else if let Some((&JOURNAL, demande)) = ouverture.split_first() {
                 c.journal_ici(&de, demande, flux).await;
+            } else if let Some((&PASSAGE, demande)) = ouverture.split_first() {
+                c.service_ici(&de, demande, flux).await;
             } else if ouverture == [AUDIT] {
                 c.audit_ici(&de, flux).await;
             } else if ouverture == [ADMIN] {

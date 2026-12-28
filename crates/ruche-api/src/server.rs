@@ -885,6 +885,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         return error(StatusCode::FORBIDDEN, reason, None);
     }
 
+    etat_recu(ctx).await;
     // Tenu jusqu'à l'écriture : un renouvellement simultané n'est pas défait.
     let _guard = match &object {
         Object::Secret(_) => Some(crate::secret::CHANGES.lock().await),
@@ -994,6 +995,20 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         }
     }
     put(ctx, id, "apply", object, exceptions, shown(warnings)).await
+}
+
+/// Attend, un instant au plus, qu'une machine qui vient d'entrer dans un
+/// cluster en ait reçu l'état : contrôler un objet demande de le lire entier.
+pub(crate) async fn etat_recu(ctx: &ApiContext) {
+    let recu = async {
+        while matches!(
+            ctx.state.placement(&ctx.state.read()),
+            ruche_state::Placement::Inconnu
+        ) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), recu).await;
 }
 
 fn placement(
