@@ -3944,6 +3944,7 @@ dependencies = [
  "ring",
  "ruche-core",
  "ruche-journal",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

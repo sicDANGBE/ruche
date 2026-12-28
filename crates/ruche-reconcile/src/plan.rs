@@ -17,7 +17,9 @@ pub enum InstanceState {
     Starting,
     /// Sonde réussie.
     Ready,
-    /// Sonde en échec au-delà du seuil, ou démarrage trop long.
+    /// Ne répond plus : plus de visiteurs, mais pas de relance pour autant.
+    Cut,
+    /// À remplacer : démarrage trop long, ou sans réponse depuis trop longtemps.
     Unhealthy,
     /// Arrêt demandé.
     Stopping,

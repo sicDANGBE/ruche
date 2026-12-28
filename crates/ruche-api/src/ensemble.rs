@@ -207,6 +207,7 @@ pub(crate) async fn envoyer(
     // Un nouvel essai ne réécrit pas la même ligne à l'audit.
     let mut inscrits = BTreeSet::new();
     for _ in 0..ESSAIS {
+        crate::server::etat_recu(ctx).await;
         let avant = ctx.state.read().copie();
         if commit.is_some_and(|c| !c.tient(&avant)) {
             return error(

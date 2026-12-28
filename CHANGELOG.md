@@ -106,6 +106,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   minute, sans port à ouvrir. Un commit signé par une clé que vous avez déclarée passe seul, tout
   ou rien ; un autre attend `ruche depot accepter`. `ruche depot` montre ce qui est en service et
   ce qui bloque. [Guide](docs/guide-depot-git.md).
+- **Une panne ne relance plus tout le monde** : une application qui ne répond plus à sa sonde ne
+  reçoit plus de visiteurs, et ils reviennent dès qu'elle répond. Elle n'est relancée qu'après
+  5 minutes de silence ; `relance_apres` dans `[probe]` change ce délai.
+  [Guide](docs/guide-depuis-kubernetes.md#les-sondes).
+- `[demarrage]` dans un service : une sonde à part pour savoir quand l'application est prête, avec
+  sa durée `max`. Au lancement, la sonde est essayée chaque seconde : un service prêt sert plus tôt.
 
 ### Changé
 
@@ -126,12 +132,21 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Un service coupé pendant sa création (plantage ou arrêt de `ruche` à cet instant) restait
   « en attente », état inconnu, jusqu'au redémarrage de la machine. Il est maintenant refait.
 - `ruche doctor` ne se plaint plus d'un programme qui tient le même port à une autre adresse.
+- Une nouvelle version qui s'arrête à chaque lancement est abandonnée, et l'ancienne reprend. Un
+  service à volume restait alors éteint.
+- `ruche install --admin` pouvait s'arrêter sur « identité de la machine », quand le démon créait
+  cette identité au même instant.
+- `ruche apply` sur une machine qui reçoit encore l'état du cluster attend 5 secondes au plus, puis
+  demande de relancer (`R1535`). Il pouvait placer un service sans savoir où il tourne déjà.
 
 ### À faire en mettant à jour
 
-- Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
-  déclaration, le premier `depot` ou le premier `--ensemble`, l'état ne se relit plus avec une version plus
-  ancienne. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
+- Dès que vous vous servez d'une nouveauté de cette liste, l'état ne se relit plus avec une version
+  plus ancienne. Dans un cluster, Ruche la refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
+  `config`, `cles` d'une `personne`, `node` dans une déclaration, `--ensemble`,
+  `depot`, `[demarrage]`, `relance_apres`.
+- Une application figée, qui était relancée après 30 secondes environ, l'est maintenant après
+  5 minutes. Pour l'ancien comportement : `relance_apres = "0s"` dans `[probe]`.
 
 ### Limites
 
