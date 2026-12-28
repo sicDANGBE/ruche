@@ -1,5 +1,6 @@
-//! Remonter un serveur depuis un stockage S3 : la clé d'accès est donnée à la commande,
-//! l'ancien état n'étant pas encore là pour la dire.
+//! Remonter un serveur depuis un disque du réseau : export NFS, ou stockage S3. La clé
+//! d'accès du second est donnée à la commande, l'ancien état n'étant pas encore là pour la
+//! dire.
 
 use std::path::{Path, PathBuf};
 
@@ -9,13 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use super::super::generation::Lue;
 use super::super::loin::Porte;
+use super::super::nfs::{CheminNfs, Distant};
 use super::super::processus::{Marque, Mission, Nouvelle, Usage, Vu};
 use super::super::s3::{self, CheminS3, CleS3};
 use super::super::service::{Delais, Lanceur, disques, interne, refus};
 use super::super::{Echec, service};
 use super::{Depot, Source, choisir_machine, declare};
 
-/// Où est un disque : un dossier d'ici, ou un stockage.
+/// Où est un disque : un dossier d'ici, ou une place sur le réseau.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Endroit {
@@ -23,6 +25,8 @@ pub enum Endroit {
     Dossier(PathBuf),
     /// Stockage S3.
     S3(CheminS3),
+    /// Export NFS.
+    Nfs(CheminNfs),
 }
 
 impl std::fmt::Display for Endroit {
@@ -30,6 +34,7 @@ impl std::fmt::Display for Endroit {
         match self {
             Endroit::Dossier(d) => write!(f, "{}", d.display()),
             Endroit::S3(c) => write!(f, "{c}"),
+            Endroit::Nfs(c) => write!(f, "{c}"),
         }
     }
 }
@@ -38,7 +43,8 @@ impl Endroit {
     /// Celui d'un disque déclaré.
     pub(in crate::coffre) fn de(d: &DisqueSpec) -> Endroit {
         match service::lieu(d) {
-            (_, Some(c)) => Endroit::S3(c),
+            (_, Some(Distant::S3(c))) => Endroit::S3(c),
+            (_, Some(Distant::Nfs(c))) => Endroit::Nfs(c),
             (dossier, None) => Endroit::Dossier(dossier),
         }
     }
@@ -47,24 +53,43 @@ impl Endroit {
     pub(in crate::coffre) fn dossier(&self) -> Option<&Path> {
         match self {
             Endroit::Dossier(d) => Some(d),
-            Endroit::S3(_) => None,
+            Endroit::S3(_) | Endroit::Nfs(_) => None,
         }
     }
 
     /// Comme [`service::lieu`].
-    pub(in crate::coffre) fn lieu(&self) -> (PathBuf, Option<CheminS3>) {
-        match self {
-            Endroit::Dossier(d) => (d.clone(), None),
-            Endroit::S3(c) => (PathBuf::new(), Some(c.clone())),
-        }
+    pub(in crate::coffre) fn lieu(&self) -> (PathBuf, Option<Distant>) {
+        let distant = match self {
+            Endroit::Dossier(d) => return (d.clone(), None),
+            Endroit::S3(c) => Distant::S3(c.clone()),
+            Endroit::Nfs(c) => Distant::Nfs(c.clone()),
+        };
+        (PathBuf::new(), Some(distant))
     }
 
     /// Dossier d'un dépôt, tel qu'il se montre.
     pub(super) fn chemin(&self, depot: &str) -> PathBuf {
         match self {
             Endroit::Dossier(d) => d.join(depot),
-            Endroit::S3(c) => format!("{c}/{depot}").into(),
+            _ => format!("{self}/{depot}").into(),
         }
+    }
+
+    /// Ne garde que le disque si c'est l'endroit d'un dépôt, et rend la machine et le numéro
+    /// de celui-ci.
+    fn sans_depot(&mut self) -> Option<(u64, u64)> {
+        let chemin = match self {
+            Endroit::Dossier(_) => return None,
+            Endroit::S3(c) => &mut c.prefixe,
+            Endroit::Nfs(c) => &mut c.export,
+        };
+        let (parent, nom) = chemin.rsplit_once('/').unwrap_or(("", chemin));
+        let depot = super::nomme(nom)?;
+        *chemin = match (parent, chemin.starts_with('/')) {
+            ("", true) => "/".to_owned(),
+            (p, _) => p.to_owned(),
+        };
+        Some(depot)
     }
 
     /// Fait pointer un disque ici. Faux s'il y était déjà, ou s'il n'est pas de cette sorte.
@@ -91,6 +116,10 @@ impl Endroit {
                 prefixe.clone_from(&c.prefixe);
                 *reseau_local = c.reseau_local;
             }
+            (Endroit::Nfs(c), Lieu::Nfs { serveur, export }) => {
+                serveur.clone_from(&c.serveur);
+                export.clone_from(&c.export);
+            }
             _ => {}
         }
         d.lieu != avant
@@ -100,27 +129,31 @@ impl Endroit {
 /// Ce que la commande sait d'un dépôt qui n'est pas dans un dossier d'ici.
 #[derive(Debug, Clone)]
 pub struct Lointain {
-    pub(super) cle: CleS3,
+    pub(super) cle: Option<CleS3>,
     pub(super) servait: Option<u64>,
     pub(super) generation: Lue,
 }
 
-/// De quoi joindre un stockage.
-pub(super) fn porte(c: &CheminS3, cle: &CleS3) -> Result<Porte, Echec> {
-    s3::porte(&c.to_string(), c, cle.clone())
+/// De quoi joindre un stockage S3. Rien pour le reste.
+pub(super) fn porte(ou: &Endroit, cle: Option<&CleS3>) -> Result<Option<Porte>, Echec> {
+    match (ou, cle) {
+        (Endroit::S3(c), Some(cle)) => s3::porte(&c.to_string(), c, cle.clone()).map(Some),
+        (Endroit::S3(c), None) => Err(interne(format!("{c} : clé d'accès absente"))),
+        _ => Ok(None),
+    }
 }
 
 async fn demander(
     lanceur: &Lanceur,
-    c: &CheminS3,
-    cle: &CleS3,
+    ou: &Endroit,
+    cle: Option<&CleS3>,
     usage: Usage,
 ) -> Result<Nouvelle, Echec> {
-    let nom = c.to_string();
-    let mission = Mission::seule(usage, &nom, PathBuf::new(), Some(c.clone()), String::new());
+    let (dossier, distant) = ou.lieu();
+    let mission = Mission::seule(usage, &ou.to_string(), dossier, distant, String::new());
     let tour = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let tour = tour.lock_owned().await;
-    let porte = Some(porte(c, cle)?);
+    let porte = porte(ou, cle)?;
     let e = lanceur.relier(porte, mission, None, tour, Delais::default().reponse);
     let mut e = e.await?;
     let r = e.lire().await;
@@ -128,16 +161,25 @@ async fn demander(
     r
 }
 
-/// Comprend `--depuis https://hôte/seau[/préfixe]`. Rien si c'est un dossier.
+/// Comprend `--depuis https://hôte/seau[/préfixe]`, ou `nfs://serveur/export`. Rien si c'est
+/// un dossier.
 pub fn comprendre(
     depuis: &str,
     region: Option<&str>,
     reseau_local: bool,
-) -> Option<Result<CheminS3, String>> {
+) -> Option<Result<Endroit, String>> {
     let (sorte, reste) = depuis.split_once("://")?;
+    if sorte == "nfs" {
+        let lu = CheminNfs::comprendre(reste).map(Endroit::Nfs);
+        return Some(match (region.is_some() || reseau_local, lu) {
+            (false, Some(c)) => Ok(c),
+            (true, _) => Err("`--region` et `--reseau-local` ne vont pas avec `nfs://`".into()),
+            (_, None) => Err("`--depuis` : attendu `nfs://serveur/export`".into()),
+        });
+    }
     if sorte != "https" && sorte != "http" {
         return Some(Err(
-            "attendu un dossier, ou `https://hôte/seau/préfixe`".into()
+            "`--depuis` : attendu un dossier, `https://hôte/seau/préfixe` ou `nfs://serveur/export`".into(),
         ));
     }
     let lire = || {
@@ -168,18 +210,18 @@ pub fn comprendre(
             "`http://` n'est accepté que sur votre réseau : ajoutez `--reseau-local`".into(),
         ));
     }
-    Some(Ok(c))
+    Some(Ok(Endroit::S3(c)))
 }
 
-/// Comme [`super::trouver`], dans un stockage S3. Le dernier dossier peut être celui d'un
-/// dépôt.
-pub async fn trouver(lanceur: &Lanceur, c: &CheminS3, cle: &CleS3) -> Result<Vec<Depot>, Echec> {
-    let (mut c, mut voulu) = (c.clone(), None);
-    let (parent, nom) = c.prefixe.rsplit_once('/').unwrap_or(("", &c.prefixe));
-    if let Some(v) = super::nomme(nom) {
-        voulu = Some(v);
-        c.prefixe = parent.to_owned();
-    }
+/// Comme [`super::trouver`], sur un disque du réseau. Le dernier dossier peut être celui d'un
+/// dépôt. `cle` : pour un stockage S3.
+pub async fn trouver(
+    lanceur: &Lanceur,
+    c: &Endroit,
+    cle: Option<&CleS3>,
+) -> Result<Vec<Depot>, Echec> {
+    let mut c = c.clone();
+    let voulu = c.sans_depot();
     let vus = match demander(lanceur, &c, cle, Usage::Voir).await {
         Ok(Nouvelle::Vus(v)) => v,
         r => return Err(refus(r)),
@@ -187,9 +229,9 @@ pub async fn trouver(lanceur: &Lanceur, c: &CheminS3, cle: &CleS3) -> Result<Vec
     let depot = |v: Vu| Depot {
         machine: v.machine,
         numero: v.numero,
-        dossier: Endroit::S3(c.clone()),
+        dossier: c.clone(),
         loin: Some(Lointain {
-            cle: cle.clone(),
+            cle: cle.cloned(),
             servait: v.servait,
             generation: v.generation,
         }),
@@ -205,11 +247,11 @@ pub async fn trouver(lanceur: &Lanceur, c: &CheminS3, cle: &CleS3) -> Result<Vec
     choisir_machine(&c.to_string(), tous)
 }
 
-/// Rend à l'ancien serveur le droit d'écrire dans ce stockage.
+/// Rend à l'ancien serveur le droit d'écrire sur ce disque du réseau.
 pub async fn rendre(
     lanceur: &Lanceur,
-    c: &CheminS3,
-    cle: &CleS3,
+    c: &Endroit,
+    cle: Option<&CleS3>,
     machine: u64,
     generation: u64,
 ) -> Result<(), Echec> {
@@ -226,10 +268,11 @@ pub async fn rendre(
 }
 
 /// Le disque déclaré où est cette source : celui qui la porte, ou un autre nom du même
-/// stockage.
+/// endroit.
 pub(super) fn disque_de(state: &Store, s: &Source) -> Option<DisqueSpec> {
     let meme = |d: &&DisqueSpec| match (&s.dossier, Endroit::de(d)) {
         (Endroit::S3(a), Endroit::S3(b)) => a.meme(&b),
+        (Endroit::Nfs(a), Endroit::Nfs(b)) => *a == b,
         _ => false,
     };
     declare(state, s).or_else(|| disques(state).find(meme).cloned())
@@ -244,8 +287,10 @@ mod tests {
         let lire = |t: &str| comprendre(t, Some("r"), false).unwrap();
         let c = lire("https://s3.example.org/copies/a/b/").unwrap();
         assert_eq!(c.to_string(), "https://s3.example.org/copies/a/b");
+        let Endroit::S3(c) = c else { panic!() };
         assert_eq!((&*c.seau, &*c.prefixe), ("copies", "a/b"));
-        assert_eq!(lire("https://h:9000/copies").unwrap().prefixe, "");
+        let c = lire("https://h:9000/copies").unwrap();
+        assert!(matches!(c, Endroit::S3(c) if c.prefixe.is_empty()));
         assert!(comprendre("/mnt/coffre", None, false).is_none());
         assert!(
             comprendre("https://h/copies", None, false)
@@ -263,9 +308,26 @@ mod tests {
             "https://h",
             "https://h/",
             "https://AKIA:secret@h/copies",
+            // La région n'y va pas.
+            "nfs://nas/copies",
         ] {
             let e = lire(faux).unwrap_err();
             assert!(!e.contains("secret"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_folder_of_one_repository_leads_to_its_disk() {
+        for (ecrit, disque) in [
+            ("nfs://nas/copies/machine-3-2", "nfs://nas/copies"),
+            ("nfs://nas/machine-3-2", "nfs://nas/"),
+            ("https://h/seau/a/machine-3-2", "https://h/seau/a"),
+            ("https://h/seau/machine-3-2", "https://h/seau"),
+        ] {
+            let region = ecrit.starts_with("https").then_some("r");
+            let mut c = comprendre(ecrit, region, false).unwrap().unwrap();
+            assert_eq!(c.sans_depot(), Some((3, 2)), "{ecrit}");
+            assert_eq!((c.to_string(), c.sans_depot()), (disque.to_owned(), None));
         }
     }
 
@@ -277,7 +339,10 @@ mod tests {
         let c = comprendre("https://h/copies", Some("r"), false)
             .unwrap()
             .unwrap();
-        for e in [d, Endroit::S3(c)] {
+        let n = comprendre("nfs://nas/copies", None, false)
+            .unwrap()
+            .unwrap();
+        for e in [d, c, n] {
             let lu = serde_json::from_slice(&serde_json::to_vec(&e).unwrap());
             assert_eq!(lu.ok(), Some(e));
         }

@@ -43,7 +43,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ruche_coffre::{
     Choix, CoffreError, Copie, Depot, Instantane, Jeton, NonCopie, Origine, Support,
 };
-use ruche_runtime::coffre::{CACHE, DEPOT, VOLUMES, Vue, enfermer, preparer, tube};
+use ruche_runtime::coffre::{CACHE, DEPOT, VOLUMES, Vue, enfermer, filtrer, preparer, tube};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::net::{
@@ -55,7 +55,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::generation::{self, Lue};
-use super::s3::{Attente, CheminS3, Ouvert};
+use super::nfs::{self, Distant};
+use super::s3::{Attente, Ouvert};
 use super::service::nom_depot;
 use super::veille::{Battement, Surveille};
 use super::{Echec, cle, lecture, menage, mesure, recevoir};
@@ -84,11 +85,11 @@ pub enum Usage {
     Rendre,
     /// Dire quels dépôts de cette machine sont sur le disque, sans en ouvrir un.
     Chercher(u64),
-    /// Mesurer un stockage S3, et dire ce qu'il garantit.
+    /// Mesurer un disque du réseau, et dire ce qu'il garantit.
     Sonder,
-    /// Dire quels dépôts sont dans un stockage S3, toutes machines ensemble.
+    /// Dire quels dépôts sont sur un disque du réseau, toutes machines ensemble.
     Voir,
-    /// Écrire ce numéro de génération dans les dépôts d'une machine, sur un stockage S3.
+    /// Écrire ce numéro de génération dans les dépôts d'une machine, sur un disque du réseau.
     Marquer(Marque),
     /// Tenir le dépôt d'une autre machine, qui y vient pour cela.
     Recevoir(But),
@@ -105,7 +106,20 @@ pub struct Marque {
     pub vers: u64,
 }
 
-/// Un dépôt vu dans un stockage S3.
+impl Marque {
+    /// S'il faut l'écrire dans un dépôt qui porte celui-ci ; rien si un autre serveur l'a
+    /// repris.
+    pub(super) fn ecrire(&self, ici: Lue) -> Option<bool> {
+        match (ici, self.de) {
+            (Lue::Numero(n), de) if n > de.unwrap_or(self.vers) => None,
+            (Lue::Numero(n), Some(de)) => Some(n == de),
+            (Lue::Numero(n), None) => Some(n != self.vers),
+            (_, de) => Some(de.is_none()),
+        }
+    }
+}
+
+/// Un dépôt vu sur un disque du réseau.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vu {
     /// Machine qui l'a écrit.
@@ -182,7 +196,7 @@ impl Mission {
         usage: Usage,
         nom: &str,
         dossier: PathBuf,
-        s3: Option<CheminS3>,
+        distant: Option<Distant>,
         depot: String,
     ) -> Mission {
         Mission {
@@ -191,7 +205,7 @@ impl Mission {
             disque: Disque {
                 nom: nom.to_owned(),
                 dossier,
-                s3,
+                distant,
                 depot,
                 connu: true,
                 precedent: None,
@@ -236,8 +250,8 @@ pub struct Disque {
     pub nom: String,
     /// Son dossier.
     pub dossier: PathBuf,
-    /// Il est dans ce stockage, et pas dans un dossier.
-    pub s3: Option<CheminS3>,
+    /// Il est là, et pas dans un dossier d'ici.
+    pub distant: Option<Distant>,
     /// Dépôt voulu, dans ce dossier.
     pub depot: String,
     /// Un dépôt y a déjà été écrit : il doit y être.
@@ -484,9 +498,20 @@ pub fn coffre_main() -> ExitCode {
 }
 
 fn mener(canal: &UnixStream) -> Result<(), Echec> {
-    let m: Mission = lire(canal).map_err(interne)?;
+    let mut m: Mission = lire(canal).map_err(interne)?;
     preparer(m.cgroup.as_deref()).map_err(interne)?;
-    let s3 = m.disque.s3.clone();
+    let s3 = m.disque.distant.as_ref().and_then(Distant::s3).cloned();
+    let monte = matches!(m.disque.distant, Some(Distant::Nfs(_)));
+    if let Some(Distant::Nfs(c)) = &m.disque.distant {
+        m.disque.dossier = nfs::monter(&m.disque.nom, c)?;
+        let question = matches!(m.usage, Usage::Sonder | Usage::Voir | Usage::Marquer(_));
+        if question {
+            filtrer().map_err(interne)?;
+        }
+        if nfs::repondre(canal, &m)? {
+            return Ok(());
+        }
+    }
     if let (Usage::Chercher(machine), None) = (m.usage, &s3) {
         return chercher(canal, &m, machine);
     }
@@ -530,6 +555,7 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
     };
     let vue = Vue {
         depot,
+        distant: monte,
         cache: m.cache,
         volumes: m.volumes,
         rendre: m.usage == Usage::Rendre,
@@ -632,11 +658,18 @@ impl Disque {
     }
 
     pub(super) fn injoignable(&self, e: rustix::io::Errno) -> Echec {
-        let ou = self.dossier.display();
         Echec::new(
             "R1720",
-            format!("disque « {} » introuvable : {ou} : {e}", self.nom),
+            format!("disque « {} » introuvable : {} : {e}", self.nom, self.ou()),
         )
+    }
+
+    /// Son endroit, tel qu'il se montre.
+    pub(super) fn ou(&self) -> String {
+        match &self.distant {
+            Some(d) => d.to_string(),
+            None => self.dossier.display().to_string(),
+        }
     }
 
     /// Machine à qui est le dépôt voulu.
@@ -697,7 +730,7 @@ impl Disque {
                     "R1721",
                     format!(
                         "{} est sur le même système de fichiers que le système ou les données : le disque « {} » n'est sans doute pas monté",
-                        self.dossier.display(),
+                        self.ou(),
                         self.nom
                     ),
                 ));
@@ -737,7 +770,7 @@ impl Disque {
     fn dans(&self, racine: &OwnedFd) -> Result<OwnedFd, Echec> {
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
         rustix::fs::openat(racine, &self.depot, flags, Mode::empty())
-            .map_err(|e| Echec::new("R1720", format!("{} : {e}", self.dossier.display())))
+            .map_err(|e| Echec::new("R1720", format!("{} : {e}", self.ou())))
     }
 
     pub(super) fn mauvais(&self) -> Echec {
@@ -908,23 +941,29 @@ pub(super) fn ouvrir_depot(
 
 /// Un de nos fichiers ne se lit ou ne s'écrit pas.
 pub(super) fn rate(disque: &str, e: io::Error) -> Echec {
-    match e.kind() {
-        io::ErrorKind::NotConnected => coupe(&e),
-        _ => Echec::new("R1723", format!("disque « {disque} » : {e}")),
+    match coupe(&e) {
+        Some(c) => c,
+        None => Echec::new("R1723", format!("disque « {disque} » : {e}")),
     }
 }
 
-/// Le lien avec la machine qui tient le dépôt n'est pas revenu à temps.
-fn coupe(e: &io::Error) -> Echec {
-    Echec::new("R1742", e.to_string())
+/// Le lien avec la machine qui tient le dépôt n'est pas revenu à temps, ou un disque du
+/// réseau ne répond plus.
+fn coupe(e: &io::Error) -> Option<Echec> {
+    match e.kind() {
+        io::ErrorKind::NotConnected => Some(Echec::new("R1742", e.to_string())),
+        io::ErrorKind::TimedOut | io::ErrorKind::StaleNetworkFileHandle => Some(Echec::new(
+            "R1720",
+            format!("le disque ne répond plus ({e})"),
+        )),
+        _ => None,
+    }
 }
 
 /// De même, si c'est la cause de cette erreur.
 pub(super) fn coupure(e: &CoffreError) -> Option<Echec> {
     match e {
-        CoffreError::Support { cause, .. } if cause.kind() == io::ErrorKind::NotConnected => {
-            Some(coupe(cause))
-        }
+        CoffreError::Support { cause, .. } => coupe(cause),
         CoffreError::Contenu { cause, .. } => coupure(cause),
         _ => None,
     }

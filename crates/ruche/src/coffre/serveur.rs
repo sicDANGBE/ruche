@@ -388,18 +388,18 @@ async fn ouvrir(
     tube: Option<OwnedFd>,
 ) -> Result<Ouvert, Echec> {
     let delais = Delais::default();
-    let (dossier, s3) = depot.dossier.lieu();
-    let porte = match (&s3, &depot.loin) {
-        (Some(c), Some(l)) => Some(lointain::porte(c, &l.cle)?),
-        _ => None,
-    };
+    let (dossier, distant) = depot.dossier.lieu();
+    let porte = lointain::porte(
+        &depot.dossier,
+        depot.loin.as_ref().and_then(|l| l.cle.as_ref()),
+    )?;
     let mission = Mission {
         usage: Usage::Lire,
         cgroup: None,
         disque: Disque {
             nom: depot.dossier.to_string(),
             dossier,
-            s3,
+            distant,
             depot: nom_depot(depot.machine, depot.numero),
             connu: true,
             precedent: None,

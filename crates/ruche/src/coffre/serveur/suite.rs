@@ -366,9 +366,9 @@ impl Coffre {
             let source = disque_de(&state, &a.source);
             if source.is_none() && a.source.dossier.dossier().is_none() {
                 return Err(Echec::new(
-                    "R1743",
+                    "R1706",
                     format!(
-                        "aucun disque déclaré ici ne mène à {} : créez-le avec sa clé, puis relancez",
+                        "aucun disque déclaré ici ne mène à {} : créez-le, puis relancez",
                         a.source.dossier
                     ),
                 ));
@@ -386,7 +386,7 @@ impl Coffre {
                 de: None,
                 vers: a.generation,
             };
-            if let Err(e) = self.marquer_s3(&d, m).await {
+            if let Err(e) = self.marquer_distant(&d, m).await {
                 let dit = format!(
                     "non marqué, l'ancien serveur pourrait encore y écrire : {}",
                     e.texte

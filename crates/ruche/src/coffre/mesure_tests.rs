@@ -402,7 +402,7 @@ async fn a_restored_server_learns_it_from_a_measure() {
         cible: Some(Cible {
             dossier: disque.path().into(),
             depot: Some("machine-1-1".into()),
-            s3: None,
+            distant: None,
         }),
     };
     // Le nôtre, un numéro abîmé, impossible, puis le suivant.
@@ -440,7 +440,7 @@ async fn removed_disk_is_forgotten() {
         cible: Some(Cible {
             dossier: "/nulle-part".into(),
             depot: None,
-            s3: None,
+            distant: None,
         }),
     };
     m.sonder(&l("parti"), true).await;

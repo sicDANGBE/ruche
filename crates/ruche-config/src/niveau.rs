@@ -41,6 +41,7 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Disque.debit_max", nouveau("debit_max", 3)),
     ("Disque.part_max", nouveau("part_max", 3)),
     ("Disque.lieu.S3", nouveau("type = \"s3\"", 3)),
+    ("Disque.lieu.Nfs", nouveau("type = \"nfs\"", 3)),
     ("Service.volumes.*.ephemere", nouveau("ephemere", 2)),
     ("Service.start", nouveau("demarrage", 2)),
     ("Service.copies", nouveau("copies", 2)),

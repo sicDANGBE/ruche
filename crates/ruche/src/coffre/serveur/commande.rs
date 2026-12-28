@@ -38,7 +38,7 @@ const REGISTRE: Duration = Duration::from_secs(20);
 /// Options de la commande.
 #[derive(Debug)]
 pub struct Options<'a> {
-    /// Dossier du disque, ou du dépôt ; ou l'adresse d'un stockage S3.
+    /// Dossier du disque, ou du dépôt ; ou l'adresse d'un export NFS ou d'un stockage S3.
     pub depuis: Option<&'a str>,
     /// Région de ce stockage.
     pub region: Option<&'a str>,
@@ -482,13 +482,14 @@ async fn abandonner(
 
 /// Rend à l'ancien serveur le stockage d'où venait la copie. Rend ce qui n'a pas pu l'être.
 async fn rendre_loin(o: &Options<'_>, a: &Avancement) -> Option<String> {
-    let Endroit::S3(c) = &a.source.dossier else {
+    let c = &a.source.dossier;
+    if c.dossier().is_some() {
         return None;
-    };
+    }
     let fait = async {
-        let cle = cle_s3(o, c).await?;
+        let cle = cle(o, c).await?;
         let (machine, n) = (a.source.machine, a.generation);
-        lointain::rendre(&lanceur()?, c, &cle, machine, n).await?;
+        lointain::rendre(&lanceur()?, c, cle.as_ref(), machine, n).await?;
         Ok::<_, Arret>(())
     };
     match fait.await {
@@ -505,11 +506,19 @@ fn endroit(o: &Options<'_>) -> Result<Option<Endroit>, Arret> {
         return Ok(None);
     };
     match lointain::comprendre(d, o.region, o.reseau_local) {
-        Some(c) => Ok(Some(Endroit::S3(c?))),
+        Some(c) => Ok(Some(c?)),
         None if o.region.is_some() || o.reseau_local => Err(Arret::Texte(
             "`--region` et `--reseau-local` vont avec un stockage S3 : `--depuis https://hôte/seau/préfixe`".into(),
         )),
         None => Ok(Some(Endroit::Dossier(d.into()))),
+    }
+}
+
+/// De quoi ouvrir cet endroit, s'il le faut.
+async fn cle(o: &Options<'_>, ou: &Endroit) -> Result<Option<CleS3>, Arret> {
+    match ou {
+        Endroit::S3(c) => cle_s3(o, c).await.map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -537,16 +546,16 @@ async fn depots(
 ) -> Result<Vec<Depot>, Arret> {
     let Some(d) = endroit(o)?.or(a.map(|a| a.source.dossier.clone())) else {
         return Err(Arret::Texte(
-            "dites où sont les copies : `--depuis /mnt/coffre`, le dossier où le disque est monté, ou `--depuis https://hôte/seau/préfixe`"
+            "dites où sont les copies : `--depuis /mnt/coffre`, le dossier où le disque est monté, `--depuis nfs://serveur/export` ou `--depuis https://hôte/seau/préfixe`"
                 .into(),
         ));
     };
     let mut depots = match &d {
         Endroit::Dossier(d) => trouver(d)?,
-        Endroit::S3(c) => {
-            let cle = cle_s3(o, c).await?;
+        c => {
+            let cle = cle(o, c).await?;
             eprintln!("Recherche des copies dans {c}…");
-            lointain::trouver(lanceur, c, &cle).await?
+            lointain::trouver(lanceur, c, cle.as_ref()).await?
         }
     };
     if let Some(a) = a {
@@ -678,7 +687,7 @@ async fn deverrouiller(api: &ApiClient, nom: &str, parts: Option<&Parts>) -> Res
 async fn suivre(o: &Options<'_>, api: &ApiClient, a: &Avancement) -> Result<ExitCode, Arret> {
     let dossier = match endroit(o)? {
         // Le démon a la clé : il verra lui-même si les copies y sont.
-        Some(c @ Endroit::S3(_)) => Some(c),
+        Some(c) if c.dossier().is_none() => Some(c),
         Some(_) => {
             let siens = depots(o, &lanceur()?, Some(a)).await?;
             siens.into_iter().next_back().map(|d| d.dossier)

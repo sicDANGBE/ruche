@@ -842,7 +842,6 @@ fn disk_is_read() {
     assert_eq!(o.key().to_string(), "disque/plateforme/coffre");
     assert!(matches!(o, Object::Disque(d) if d.defaut));
     let ecrit = |de: &str, a: &str| disque("").replace(de, a);
-    refuse(&ecrit("\"vm\"", "\"nfs\""), "R1705", "pas encore");
     refuse(&ecrit("\"vm\"", "\"zfs\""), "R1705", "zfs");
     refuse(&ecrit("\"sauvegarde\"", "\"autre\""), "R1705", "autre");
 }
@@ -924,6 +923,44 @@ fn s3_disk_is_read() {
         refuse(&disque_s3(&format!("{vm}\n")), "R1705", &format!("`{nom}`"));
     }
     refuse(&disque("seau = \"copies\"\n"), "R1705", "`seau`");
+}
+
+#[test]
+fn nfs_disk_is_read() {
+    let ecrit = |serveur: &str, export: &str, fin: &str| {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"nas\"\nnamespace = \"plateforme\"\ntype = \"nfs\"\nserveur = \"{serveur}\"\nexport = \"{export}\"\nusage = \"sauvegarde\"\n{fin}"
+        )
+    };
+    for (serveur, export, lu) in [
+        ("nas.maison", "/volume1/copies/", "/volume1/copies"),
+        ("192.168.1.9", "/", "/"),
+        ("fd00::9", "/copies à moi", "/copies à moi"),
+    ] {
+        let Object::Disque(d) = load_str(&ecrit(serveur, export, "")).unwrap().object else {
+            panic!()
+        };
+        let voulu = Lieu::Nfs {
+            serveur: serveur.into(),
+            export: lu.into(),
+        };
+        assert_eq!(d.lieu, voulu);
+        assert_eq!((d.lieu.sorte(), d.lieu.machine()), ("nfs", None));
+    }
+    for faux in ["", "nas:/copies", "nas maison", "a,b", "[fd00::9]"] {
+        refuse(&ecrit(faux, "/a", ""), "R1705", "`serveur`");
+    }
+    for faux in ["", "copies", "/a/../b", "/a//b", "/a\\nb"] {
+        refuse(&ecrit("nas", faux, ""), "R1705", "`export`");
+    }
+    for autre in ["part_max = 20", "seau = \"copies\"", "dossier = \"/a\""] {
+        let nom = autre.split(' ').next().unwrap();
+        let src = ecrit("nas", "/a", &format!("{autre}\n"));
+        refuse(&src, "R1705", &format!("`{nom}`"));
+    }
+    let o = load_str(&ecrit("nas", "/a", "")).unwrap().object;
+    let requis = ruche_config::niveau::requis(&o).map(|n| (n.champ, n.niveau));
+    assert_eq!(requis, Some(("type = \"nfs\"", 3)));
 }
 
 /// Une clé collée au mauvais endroit ne ressort pas dans l'erreur.

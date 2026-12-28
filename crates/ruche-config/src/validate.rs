@@ -2215,14 +2215,13 @@ fn disque_obj(
     let sorte = sorte.and_then(|s| match s.as_str() {
         "vm" => Some(Sorte::Vm),
         "s3" => Some(Sorte::S3),
+        "nfs" => Some(Sorte::Nfs),
         autre => {
-            let msg = match autre {
-                "nfs" => format!("les disques `{autre}` ne sont pas encore disponibles"),
-                _ => format!("type de disque inconnu `{autre}`"),
-            };
+            let msg = format!("type de disque inconnu `{autre}`");
             let span = Cx::item_span(root, "type");
             cx.err("R1705", msg, span).help = Some(
-                "`type = \"vm\"` : un dossier d'une machine ; `type = \"s3\"` : un seau".into(),
+                "`\"vm\"` : un dossier d'une machine ; `\"nfs\"` : un export d'un serveur ; `\"s3\"` : un seau"
+                    .into(),
             );
             None
         }
@@ -2261,6 +2260,7 @@ fn disque_obj(
         match s {
             Sorte::Vm => lieu_vm(cx, root),
             Sorte::S3 => lieu_s3(cx, root),
+            Sorte::Nfs => lieu_nfs(cx, root),
         }
     });
     let defaut = cx.opt_bool(root, "defaut").unwrap_or(false);
@@ -2297,9 +2297,10 @@ fn disque_obj(
 enum Sorte {
     Vm,
     S3,
+    Nfs,
 }
 
-const SORTES: [(Sorte, &str, &[&str]); 2] = [
+const SORTES: [(Sorte, &str, &[&str]); 3] = [
     (
         Sorte::Vm,
         "vm",
@@ -2317,6 +2318,7 @@ const SORTES: [(Sorte, &str, &[&str]); 2] = [
             "reseau_local",
         ],
     ),
+    (Sorte::Nfs, "nfs", &["serveur", "export"]),
 ];
 
 impl Sorte {
@@ -2399,6 +2401,46 @@ fn lieu_s3(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
         secret: secret?,
         reseau_local,
     })
+}
+
+fn lieu_nfs(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
+    let serveur = cx.req_str(root, "serveur", "serveur = \"nas.maison\"");
+    let serveur = serveur.and_then(|s| {
+        if mot(&s) || s.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Some(s);
+        }
+        let span = Cx::item_span(root, "serveur");
+        cx.err("R1705", "`serveur` : nom ou adresse attendu", span)
+            .help = Some("le chemin va dans `export`".into());
+        None
+    });
+    let export = cx.req_str(root, "export", "export = \"/volume1/copies\"");
+    let export = export.and_then(|e| {
+        if let Some(d) = chemin_absolu(&e).filter(|d| d.len() < 1000) {
+            return Some(d.to_owned());
+        }
+        let msg = format!("`export` : `{}` impossible", e.escape_debug());
+        let span = Cx::item_span(root, "export");
+        cx.err("R1705", msg, span).help = Some(
+            "le chemin absolu que le serveur exporte, sans `..` ni `//`, par exemple `/volume1/copies`"
+                .into(),
+        );
+        None
+    });
+    Some(Lieu::Nfs {
+        serveur: serveur?,
+        export: export?,
+    })
+}
+
+/// Ce chemin sans `/` final, s'il est absolu et sans détour.
+fn chemin_absolu(ecrit: &str) -> Option<&str> {
+    let d = ecrit.strip_suffix('/').unwrap_or(ecrit);
+    let droit = |r: &str| r.split('/').all(vrai_nom) && !r.contains(char::is_control);
+    match ecrit {
+        "/" => Some(ecrit),
+        _ => d.strip_prefix('/').is_some_and(droit).then_some(d),
+    }
 }
 
 /// `hôte` ou `hôte:port` ; une adresse IPv6 est entre crochets.

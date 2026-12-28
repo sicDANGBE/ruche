@@ -1363,6 +1363,10 @@ pub(crate) const DISQUE: &[Field] = &[
             "\"s3\"",
             "un seau d'un stockage compatible S3, que chaque machine joint elle-même",
         ),
+        (
+            "\"nfs\"",
+            "un export d'un serveur NFS 4.2, que Ruche monte lui-même, le temps de copier",
+        ),
     ]),
     field(
         "machine",
@@ -1421,6 +1425,20 @@ pub(crate) const DISQUE: &[Field] = &[
         "avec `type = \"s3\"` : accepte que l'adresse soit celle d'une machine du réseau local, comme un MinIO à la maison. Sans lui, une adresse privée est refusée",
     ),
     field(
+        "serveur",
+        Type::Text,
+        Depends("obligatoire avec `type = \"nfs\"`"),
+        "\"nas.maison\"",
+        "nom ou adresse du serveur NFS",
+    ),
+    field(
+        "export",
+        Type::Text,
+        Depends("obligatoire avec `type = \"nfs\"`"),
+        "\"/volume1/copies\"",
+        "chemin absolu que ce serveur exporte ; ne le montez pas vous-même",
+    ),
+    field(
         "usage",
         Type::Choice,
         Required,
@@ -1433,7 +1451,7 @@ pub(crate) const DISQUE: &[Field] = &[
         Type::Bool,
         Or("false"),
         "true",
-        "reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine, et un `s3` vaut pour toutes",
+        "reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine, et un `s3` ou un `nfs` vaut pour toutes",
     ),
     HEURE,
     FUSEAU,
@@ -1695,6 +1713,7 @@ memory = "256Mi"
             "Un disque de la même machine ne protège pas de la perte de cette machine.",
             "Avec `heure` et `fuseau`, ou `toutes_les`, Ruche y copie de lui-même son état et les services qui y vont. Un service qui a son propre horaire dans `[sauvegarde]` suit le sien. Sans aucun horaire, rien ne part seul : `ruche sauvegarde lancer`.",
             "Un `s3` se joint de chaque machine. La clé d'accès va dans un `secret` de `plateforme`, `identifiant:clé`. Le seau garde ses anciennes versions, et la clé ne peut pas les effacer : `ruche disque` signale l'inverse. Droits à donner : guide de la sauvegarde.",
+            "Un `nfs` se joint aussi de chaque machine. Il ne reçoit que des données chiffrées, mais n'a pas d'effacement différé : un pirate qui tient la machine peut y détruire les copies.",
             "Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.",
         ],
         example: r#"api = "ruche/v1"

@@ -158,9 +158,11 @@ impl Coffre {
         CleS3::comprendre(&lu).map_err(|e| non(&format!("secret `{secret}` illisible : {e}")))
     }
 
-    /// Dossier où garder ce que chaque copie vers ce dépôt relit. Rien si la place manque :
+    /// Dossier où garder ce que chaque copie vers ce dépôt relit. Rien si ce n'est pas un
+    /// stockage S3, ou si la place manque :
     /// les copies marchent sans lui.
     pub(super) fn cache_s3(&self, d: &DisqueSpec, depot: &str) -> Option<PathBuf> {
+        CheminS3::de(&d.lieu)?;
         let racine = self.ici.data.join("cache-copies");
         let siens = racine.join(d.name.as_str());
         let dossier = siens.join(depot);
@@ -489,18 +491,11 @@ impl Racine<'_> {
         let mut pris = Vec::new();
         for n in self.presents(m.machine)? {
             let nom = nom_depot(m.machine, n);
-            let ici = self.generation(&nom)?;
-            let plus_loin = |n: u64| n > m.de.unwrap_or(m.vers);
-            let ecrire = match (ici, m.de) {
-                (generation::Lue::Numero(n2), _) if plus_loin(n2) => {
-                    pris.push(n);
-                    false
-                }
-                (generation::Lue::Numero(n), Some(de)) => n == de,
-                (generation::Lue::Numero(n), None) => n != m.vers,
-                (_, de) => de.is_none(),
-            };
-            if ecrire {
+            let ecrire = m.ecrire(self.generation(&nom)?);
+            if ecrire.is_none() {
+                pris.push(n);
+            }
+            if ecrire == Some(true) {
                 let texte = format!("{}\n", m.vers);
                 let fait = self
                     .s3
@@ -560,7 +555,7 @@ impl Racine<'_> {
 
 impl Coffre {
     /// Une mission sans suite sur ce disque : tout est dans la réponse.
-    async fn demander_s3(&self, d: &DisqueSpec, usage: Usage) -> Result<Nouvelle, Echec> {
+    async fn questionner(&self, d: &DisqueSpec, usage: Usage) -> Result<Nouvelle, Echec> {
         let porte = self.porte(d, 0, But::Lire, self.delais.muet).await?;
         let depot = match usage {
             Usage::Sonder => {
@@ -569,8 +564,8 @@ impl Coffre {
             }
             _ => String::new(),
         };
-        let (dossier, s3) = super::service::lieu(d);
-        let mission = Mission::seule(usage, d.name.as_str(), dossier, s3, depot);
+        let (dossier, distant) = super::service::lieu(d);
+        let mission = Mission::seule(usage, d.name.as_str(), dossier, distant, depot);
         let file = self.file(&format!("question {}", d.name));
         let tour = file.lock_owned().await;
         let mut e = self.lancer_vers(porte, mission, None, tour).await?;
@@ -579,8 +574,8 @@ impl Coffre {
         r
     }
 
-    /// Mesure un stockage S3.
-    pub async fn sonder_s3(&self, nom: &Name) -> Result<Mesure, Echec> {
+    /// Mesure un disque du réseau.
+    pub async fn sonder_distant(&self, nom: &Name) -> Result<Mesure, Echec> {
         let d = {
             let state = self.state.read();
             super::service::disques(&state)
@@ -588,15 +583,15 @@ impl Coffre {
                 .cloned()
         };
         let d = d.ok_or_else(|| Echec::new("R1720", "il n'est plus déclaré"))?;
-        match self.demander_s3(&d, Usage::Sonder).await {
+        match self.questionner(&d, Usage::Sonder).await {
             Ok(Nouvelle::Mesure(m)) => Ok(*m),
             r => Err(refus(r)),
         }
     }
 
-    /// Dit à l'ancien serveur, par ses dépôts sur ce stockage, qu'il a été remonté.
-    pub(super) async fn marquer_s3(&self, d: &DisqueSpec, m: Marque) -> Result<(), Echec> {
-        match self.demander_s3(d, Usage::Marquer(m)).await {
+    /// Dit à l'ancien serveur, par ses dépôts sur ce disque du réseau, qu'il a été remonté.
+    pub(super) async fn marquer_distant(&self, d: &DisqueSpec, m: Marque) -> Result<(), Echec> {
+        match self.questionner(d, Usage::Marquer(m)).await {
             Ok(Nouvelle::Marques(pris)) if pris.is_empty() => Ok(()),
             Ok(Nouvelle::Marques(_)) => Err(Echec::new(
                 "R1713",

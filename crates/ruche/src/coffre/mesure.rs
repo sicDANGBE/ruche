@@ -553,8 +553,8 @@ pub struct Cible {
     pub dossier: PathBuf,
     /// Dépôt qui doit y être ; `None` : le disque de Ruche.
     pub depot: Option<String>,
-    /// C'est ce stockage S3, et pas un dossier.
-    pub s3: Option<Name>,
+    /// C'est ce disque du réseau, et pas un dossier.
+    pub distant: Option<Name>,
 }
 
 /// Lance une mesure. Le futur ne finit qu'une fois le processus mort ; le
@@ -565,22 +565,22 @@ pub type Sonde = Box<
         + Sync,
 >;
 
-/// `ruche __mesure`, par ce programme ; un stockage S3, par `coffre`.
+/// `ruche __mesure`, par ce programme ; un disque du réseau, par `coffre`.
 pub fn sonde_processus(programme: PathBuf, coffre: Weak<service::Coffre>) -> Sonde {
-    Box::new(move |cible, tuer| match cible.s3.clone() {
+    Box::new(move |cible, tuer| match cible.distant.clone() {
         None => Box::pin(lancer(programme.clone(), cible, tuer)),
-        Some(nom) => Box::pin(sonder_s3(coffre.clone(), nom, tuer)),
+        Some(nom) => Box::pin(sonder_distant(coffre.clone(), nom, tuer)),
     })
 }
 
-pub(super) async fn sonder_s3(
+pub(super) async fn sonder_distant(
     coffre: Weak<service::Coffre>,
     nom: Name,
     tuer: oneshot::Receiver<()>,
 ) -> Result<Mesure, String> {
     let c = coffre.upgrade().ok_or("Ruche s'arrête")?;
     tokio::select! {
-        r = c.sonder_s3(&nom) => r.map_err(|e| e.texte),
+        r = c.sonder_distant(&nom) => r.map_err(|e| e.texte),
         // L'abandonner tue son processus.
         _ = tuer => Err("mesure abandonnée".into()),
     }
@@ -747,7 +747,7 @@ impl Mesureur {
             cible: Some(Cible {
                 dossier: self.donnees.clone(),
                 depot: None,
-                s3: None,
+                distant: None,
             }),
         }];
         for v in state.list(Kind::Disque, None) {
@@ -768,7 +768,7 @@ impl Mesureur {
                 cible: depot.map(|depot| Cible {
                     dossier: service::lieu(d).0,
                     depot: Some(depot),
-                    s3: (d.lieu.sorte() == "s3").then(|| d.name.clone()),
+                    distant: d.lieu.machine().is_none().then(|| d.name.clone()),
                 }),
             });
         }
@@ -926,7 +926,7 @@ impl Mesureur {
             "depuis_s": null,
         });
         let meme = l.meme();
-        let (etat, signe, remarques) = match &l.cible {
+        let (etat, signe, mut remarques) = match &l.cible {
             None if !l.ici => ("distant", "-", vec![format!("mesuré sur {}", l.machine)]),
             None => {
                 let quoi = "pas encore de copie ici (disque neuf, ou accepté depuis la dernière) : mesuré après la prochaine";
@@ -959,6 +959,12 @@ impl Mesureur {
                 (etat, signe, remarques)
             }
         };
+        if l.sorte == "nfs" {
+            remarques.push(
+                "pas d'effacement différé : un pirate qui tient cette machine peut y détruire les copies"
+                    .to_owned(),
+            );
+        }
         v["etat"] = json!(etat);
         v["signe"] = json!(signe);
         v["remarques"] = json!(remarques);

@@ -719,11 +719,13 @@ Avec `heure` et `fuseau`, ou `toutes_les`, Ruche y copie de lui-même son état 
 
 Un `s3` se joint de chaque machine. La clé d'accès va dans un `secret` de `plateforme`, `identifiant:clé`. Le seau garde ses anciennes versions, et la clé ne peut pas les effacer : `ruche disque` signale l'inverse. Droits à donner : guide de la sauvegarde.
 
+Un `nfs` se joint aussi de chaque machine. Il ne reçoit que des données chiffrées, mais n'a pas d'effacement différé : un pirate qui tient la machine peut y détruire les copies.
+
 Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
-| `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine. `"s3"` : un seau d'un stockage compatible S3, que chaque machine joint elle-même |
+| `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine. `"s3"` : un seau d'un stockage compatible S3, que chaque machine joint elle-même. `"nfs"` : un export d'un serveur NFS 4.2, que Ruche monte lui-même, le temps de copier |
 | `machine` | nom | obligatoire avec `type = "vm"` | machine où se trouve ce dossier |
 | `dossier` | texte | obligatoire avec `type = "vm"` | chemin absolu du dossier, hors de `/var/lib/ruche` |
 | `adresse` | texte | obligatoire avec `type = "s3"` | adresse du stockage, `https://hôte` ou `https://hôte:port`. `http://` demande `reseau_local = true` |
@@ -732,8 +734,10 @@ Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
 | `prefixe` | texte | aucun | avec `type = "s3"` : dossier dans le seau ; sans lui, sa racine |
 | `secret` | nom | obligatoire avec `type = "s3"` | `secret` de `plateforme` qui contient la clé d'accès, sur une ligne : `identifiant:clé` |
 | `reseau_local` | `true` ou `false` | `false` | avec `type = "s3"` : accepte que l'adresse soit celle d'une machine du réseau local, comme un MinIO à la maison. Sans lui, une adresse privée est refusée |
+| `serveur` | texte | obligatoire avec `type = "nfs"` | nom ou adresse du serveur NFS |
+| `export` | texte | obligatoire avec `type = "nfs"` | chemin absolu que ce serveur exporte ; ne le montez pas vous-même |
 | `usage` | choix | obligatoire | à quoi sert ce disque. `"sauvegarde"` : il reçoit des copies |
-| `defaut` | `true` ou `false` | `false` | reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine, et un `s3` vaut pour toutes |
+| `defaut` | `true` ou `false` | `false` | reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine, et un `s3` ou un `nfs` vaut pour toutes |
 | `heure` | texte | avec `fuseau` ; jamais avec `toutes_les` | heure de la copie automatique, de `"00:00"` à `"23:59"`, dans le fuseau `fuseau`. Dans un cluster, chaque machine y ajoute un décalage qui ne change pas, 10 minutes au plus |
 | `fuseau` | texte | obligatoire avec `heure` | fuseau horaire de `heure`, par son nom IANA |
 | `jours` | liste de textes | aucun | jours de copie, de `"lundi"` à `"dimanche"`, avec `heure`. Sans lui, tous les jours |

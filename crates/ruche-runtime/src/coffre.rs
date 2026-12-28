@@ -18,6 +18,7 @@
 //! Tous deux meurent avec le démon : l'unité systemd (`KillMode=process`) les
 //! laisserait sinon vivre après lui.
 
+use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -157,6 +158,9 @@ pub struct Vue {
     /// Dossier du dépôt, déjà ouvert : c'est lui qui a été vérifié, et pas ce
     /// qu'un lien mettrait à sa place. Rien s'il n'est pas dans un dossier d'ici.
     pub depot: Option<OwnedFd>,
+    /// Son serveur décide de qui peut quoi : ce processus reste root, comme il l'était en
+    /// créant le dépôt, et le serveur en fait qui il veut.
+    pub distant: bool,
     /// Dossier de Ruche monté sur [`CACHE`], en écriture.
     pub cache: Option<PathBuf>,
     /// Nom et dossier des volumes.
@@ -166,14 +170,39 @@ pub struct Vue {
     pub rendre: bool,
 }
 
+/// Monte un export NFS 4.2 dans un espace à part, que ce processus et ses enfants sont seuls
+/// à voir, et rend le dossier où il est. À faire avec un seul fil. Rien n'est à démonter :
+/// il part avec le dernier d'entre eux.
+///
+/// Un serveur muet rend une erreur après une demi-minute environ (`softerr`), au lieu
+/// de bloquer sans fin.
+pub fn monter_nfs(serveur: IpAddr, export: &str) -> std::io::Result<PathBuf> {
+    let source = match serveur {
+        IpAddr::V4(ip) => format!("{ip}:{export}"),
+        IpAddr::V6(ip) => format!("[{ip}]:{export}"),
+    };
+    let options = format!("vers=4.2,proto=tcp,sec=sys,softerr,timeo=50,retrans=2,addr={serveur}");
+    let options = std::ffi::CString::new(options)?;
+    nix::sched::unshare(CloneFlags::CLONE_NEWNS)?;
+    let prive = MountPropagationFlags::PRIVATE | MountPropagationFlags::REC;
+    rustix::mount::mount_change("/", prive)?;
+    // Il existe partout, et l'enfermement le recouvre.
+    let ici = PathBuf::from("/proc");
+    let sobre = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+    rustix::mount::mount(source, &ici, "nfs4", sobre, Some(options.as_c_str()))?;
+    Ok(ici)
+}
+
 /// Enferme ce processus, qui doit n'avoir qu'un fil. Ne rend la main que dans
 /// l'enfermé ; en cas d'erreur, dans l'un ou l'autre : l'appelant la dit et sort.
 pub fn enfermer(vue: Vue) -> Result<(), String> {
     let (mut uid, mut gid) = (0, 0);
     let mut arbres = vec![];
     if let Some(depot) = &vue.depot {
-        let proprio = ctx(rustix::fs::fstat(depot), || "dépôt".into())?;
-        (uid, gid) = (proprio.st_uid, proprio.st_gid);
+        if !vue.distant {
+            let proprio = ctx(rustix::fs::fstat(depot), || "dépôt".into())?;
+            (uid, gid) = (proprio.st_uid, proprio.st_gid);
+        }
         arbres.push((PathBuf::from(DEPOT), cloner(depot)?));
     }
     for (nom, chemin) in &vue.volumes {

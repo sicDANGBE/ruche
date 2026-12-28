@@ -1,6 +1,7 @@
 //! Restaurations d'un service réel : instance, volume chiffré, quotas, vraie base,
 //! démon tué en route. Lancé dans la VM avec `coffre_vm`.
 
+mod nfs;
 mod s3;
 mod serveur;
 

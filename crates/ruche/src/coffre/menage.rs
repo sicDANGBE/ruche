@@ -624,16 +624,16 @@ impl Coffre {
         }
         let porte = self.porte(d, acces.numero, But::Menage, self.delais.muet);
         let porte = porte.await?;
-        let (dossier, s3) = lieu(d);
+        let (dossier, distant) = lieu(d);
         let depot = nom_depot(ici, acces.numero);
-        let cache = s3.as_ref().and_then(|_| self.cache_s3(d, &depot));
+        let cache = self.cache_s3(d, &depot);
         let mission = Mission {
             usage: Usage::Menage,
             cgroup: None,
             disque: Disque {
                 nom: d.name.to_string(),
                 dossier,
-                s3,
+                distant,
                 depot,
                 connu: true,
                 precedent: None,

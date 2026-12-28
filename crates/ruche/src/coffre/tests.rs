@@ -6,6 +6,7 @@ mod horaire;
 mod loin;
 mod machines;
 mod menage;
+mod nas;
 mod pertes;
 mod restaurer;
 mod s3;
@@ -33,6 +34,7 @@ use super::etat::{Essai, Suivi, Suivis};
 use super::hote::{Export, Garde, Hote, Volumes};
 use super::machine::{Ici, Reglages};
 use super::mesure::{Mesureur, Sonde, mesurer};
+use super::nfs::{self, Distant};
 use super::processus::{
     GENERATION, Lieu, Mission, Nouvelle, Place, Usage, chercher, servir, trame,
 };
@@ -42,10 +44,17 @@ use super::{Echec, cle};
 use crate::keyring::tests::Env;
 
 /// `ruche __coffre` dans un fil : tout, sauf l'enfermement.
-pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>, prise: Option<UnixStream>) {
+pub fn fil(canal: UnixStream, mut m: Mission, tube: Option<OwnedFd>, prise: Option<UnixStream>) {
     std::thread::spawn(move || {
         let mener = || {
-            let s3 = m.disque.s3.clone();
+            let s3 = m.disque.distant.as_ref().and_then(Distant::s3).cloned();
+            // Pas de vrai montage ici : l'export est un dossier de cette machine.
+            if let Some(Distant::Nfs(c)) = &m.disque.distant {
+                m.disque.dossier = c.export.clone().into();
+                if nfs::repondre(&canal, &m)? {
+                    return Ok(());
+                }
+            }
             if let (Usage::Chercher(machine), None) = (m.usage, &s3) {
                 return chercher(&canal, &m, machine);
             }

@@ -930,14 +930,14 @@ impl Coffre {
             }
         };
         let ailleurs = porte.as_ref().is_some_and(|p| p.loin.is_some());
-        let (dossier, s3) = source.dossier.lieu();
+        let (dossier, distant) = source.dossier.lieu();
         let mission = Mission {
             usage,
             cgroup: None,
             disque: Disque {
                 nom: d.name.to_string(),
                 dossier,
-                s3,
+                distant,
                 depot: nom_depot(source.machine, source.numero),
                 connu: true,
                 precedent: None,

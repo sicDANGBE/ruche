@@ -222,6 +222,41 @@ pas les trois autres droits du point 3, ni la règle du point 4.
 - `--avant` ne montre pas ici ce qui a été effacé, et se fie à la date écrite par la machine. Après un piratage,
   remettez d'abord les anciennes versions avec les outils du stockage.
 
+### Sur un serveur NFS
+
+Un NAS qui exporte un dossier en NFS 4.2 : toutes les machines le joignent.
+
+```toml
+api = "ruche/v1"
+kind = "disque"
+name = "nas"
+namespace = "plateforme"
+type = "nfs"
+serveur = "nas.maison"                # nom ou adresse
+export = "/volume1/copies"            # le chemin que le NAS exporte
+usage = "sauvegarde"
+```
+
+**Ne le montez pas vous-même** : Ruche le monte pour le seul processus qui copie, le temps de la copie.
+Rien d'autre sur la machine ne le voit, et il n'y a aucun paquet à installer. Il faut le NFS 4.2 dans le noyau
+de la machine (module `nfsv4`) et sur le serveur.
+
+**Pas d'effacement différé.** Un pirate qui tient une machine peut détruire ses copies, et celles des autres
+machines dans le même export. La [corbeille](#la-corbeille) ne l'arrête pas. `ruche disque` le rappelle.
+Faites sur le NAS des instantanés (« snapshots ») que ces machines ne peuvent pas effacer, ou copiez aussi
+[sur une autre machine](#sur-le-disque-dune-autre-machine) ou [dans un S3](#dans-un-stockage-s3).
+
+- **Droits** : n'exportez ce dossier qu'à vos machines Ruche. La plupart des serveurs ramènent `root` à
+  `nobody` (`root_squash`) : gardez ce réglage, et donnez le dossier à `nobody`, fermé aux autres
+  (`chown nobody`, `chmod 700`).
+- **Ce que voit le serveur** : des fichiers chiffrés, leur taille et leur date. Le NFS lui-même n'est ni
+  chiffré ni protégé par un mot de passe : gardez-le sur votre réseau.
+- **Le serveur ne répond plus** : la copie en cours est abandonnée (`R1720`), en quelques minutes. Les services,
+  les autres disques et l'arrêt de Ruche n'attendent pas. À son retour, il n'y a rien à réparer.
+- Avec `defaut = true`, il sert à toutes les machines : aucune autre ne peut alors avoir de disque par
+  défaut (`R1707`). Chacune écrit dans son dossier, `machine-<numéro>-…`.
+- `--avant` se fie à la date écrite par la machine, et ne montre pas ce qui a été effacé.
+
 ### Bases de données
 
 Les fichiers d'une base qui écrit ne se relisent pas toujours. Donnez-lui une commande
@@ -321,7 +356,7 @@ maison/site/web    -                              -
 ```
 
 - « Locale » : sur un disque de cette machine. « Ailleurs » : sur celui d'une autre machine, ou dans
-  un stockage S3. Les disques ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
+  un stockage S3 ou un serveur NFS. Les disques ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
 - `⚠ incomplète`, `⚠ échec` : la dernière copie n'est pas sûre ; la ligne dit de quand date la
   dernière bonne, et la suite dit pourquoi.
 - **`⚠ aucune sauvegarde`** : ce service a des données, et rien ne les copie. `ruche apply`
@@ -630,6 +665,16 @@ commande. Stockage chez vous : ajoutez `--reseau-local`. `--abandonner` la deman
 
 Gardez cette clé **hors du serveur**, avec vos parts : elle est dans les copies, mais il la faut pour les lire.
 
+### Depuis un serveur NFS
+
+Rien à monter ni à déclarer non plus. Donnez le serveur et l'export :
+
+```sh
+sudo ruche restaurer --machine --depuis nfs://nas.maison/volume1/copies
+```
+
+Le serveur neuf doit avoir le droit de joindre cet export : ajoutez son adresse sur le NAS si elle a changé.
+
 ## Voir les disques
 
 ```console
@@ -671,6 +716,7 @@ mémoire, elle est alors bien trop belle.
 - Un stockage S3 est mesuré toutes les heures, et abandonné après 20 s : chaque requête est facturée, et passe
   par Internet. « Écriture » est l'envoi d'un petit fichier, réseau compris. Sa machine est `-`, et sa
   place « sans limite ».
+- Un serveur NFS est mesuré comme un disque d'ici, réseau compris. Sa machine est `-`.
 
 | À l'écran | Que faire |
 |---|---|
@@ -680,6 +726,7 @@ mémoire, elle est alors bien trop belle.
 | n'a pas répondu à une mesure … | il est revenu ; si cela se répète, mêmes vérifications |
 | le disque n'est pas monté, depuis … | montez-le, voir [Le bon disque](#le-bon-disque) |
 | plein à plus de 90 % | faites de la place, ou changez de disque |
+| pas d'effacement différé | c'est un NFS : [ce qu'il faut faire](#sur-un-serveur-nfs) |
 | versionnage absent du seau | [l'activer](#dans-un-stockage-s3) |
 | la clé peut effacer aussi les anciennes versions | [lui retirer ce droit](#dans-un-stockage-s3) |
 | `ruche.cle` pas à jour | après un `ruche rekey` : gardez les anciennes parts jusqu'à la prochaine copie |
@@ -823,14 +870,14 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1704` | choisir le disque d'un volume n'est pas encore possible | retirer `disque`, ou écrire `usage = "sauvegarde"` |
 | `R1705` | objet `disque` impossible | suivre l'aide du message ; `ruche explain disque` |
 | `R1706` | `vers` nomme un disque qui n'existe pas | déclarer le disque d'abord |
-| `R1707` | cette machine a déjà un disque par défaut ; un stockage S3 compte pour toutes | retirer `defaut = true` de l'un des deux |
+| `R1707` | cette machine a déjà un disque par défaut ; un stockage S3 ou un NFS compte pour toutes | retirer `defaut = true` de l'un des deux |
 | `R1708` | ce disque reçoit encore des copies | le retirer d'abord de `vers` |
 | `R1709` | changer `[sauvegarde]` demande d'administrer la plateforme | remettre la section, ou demander à un administrateur |
-| `R1710` | deux disques d'une machine ont le même dossier, ou l'un dans l'autre ; de même deux préfixes d'un seau | donner à chacun le sien |
+| `R1710` | deux disques d'une machine ont le même dossier, ou l'un dans l'autre ; de même deux préfixes d'un seau, ou deux exports d'un serveur NFS | donner à chacun le sien |
 | `R1711` | ce serveur a déjà un service | remonter l'ancien sur un Ruche neuf, voir [Remonter un serveur entier](#remonter-un-serveur-entier) |
 | `R1712` | l'ancien serveur, ou une machine de son cluster, répond encore | l'éteindre pour de bon, puis relancer |
 | `R1713` | ces copies ont été restaurées sur une autre machine | éteindre celle-ci : une autre l'a remplacée |
-| `R1720` | disque introuvable, ou qui ne répond pas ou plus | le brancher et le monter, puis relancer ; un S3 : son adresse, son seau, sa clé, `reseau_local` |
+| `R1720` | disque introuvable, ou qui ne répond pas ou plus | le brancher et le monter, puis relancer ; un S3 : son adresse, son seau, sa clé, `reseau_local` ; un NFS : son adresse, l'export et ses droits |
 | `R1721` | le dossier est sur le même système de fichiers que le système ou les données | y monter le disque, ou [accepter ce dossier](#le-bon-disque) |
 | `R1722` | l'export a échoué, n'a rien écrit ou n'a pas fini, ou aucune instance n'est prête | essayer la commande dans le service ; `ruche logs <service>` |
 | `R1723` | la copie n'a pas pu s'écrire | la suite du message dit pourquoi ; les copies d'avant sont intactes |

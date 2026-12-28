@@ -34,11 +34,11 @@ use super::hote::{Export, Garde, Hote};
 use super::jetons::Jetons;
 use super::loin::{Porte, Porteur as PorteurLoin, Route};
 use super::machine::{Ici, MACHINE, Moi};
+use super::nfs::Distant;
 use super::processus::{
     But, Copier, Disque, Mission, Nouvelle, Ordre, Ouvrir, Tenir, Usage, decoder, longueur,
     passer_prise, trame,
 };
-use super::s3::CheminS3;
 use super::serveur::BLOB_GENERATION;
 use crate::keyring::Keyring;
 
@@ -622,12 +622,12 @@ impl Coffre {
     pub(super) async fn presents_ici(&self, d: &DisqueSpec, de: u64) -> Result<Vec<u64>, Echec> {
         // Demandé à une autre machine, `But` ne sert pas : elle n'a pas ce disque.
         let porte = self.porte(d, 0, But::Lire, self.delais.muet).await?;
-        let (dossier, s3) = lieu(d);
+        let (dossier, distant) = lieu(d);
         let file = self.file(&format!("cherche {} {de}", d.name));
         let tour = file.lock_owned().await;
         // Il ne lit que des noms de dossiers : un ménage ne le gêne pas.
         let usage = Usage::Chercher(de);
-        let mission = Mission::seule(usage, d.name.as_str(), dossier, s3, String::new());
+        let mission = Mission::seule(usage, d.name.as_str(), dossier, distant, String::new());
         let mut e = self.lancer_vers(porte, mission, None, tour).await?;
         match e.lire().await {
             Ok(Nouvelle::Depots(n)) => {
@@ -815,16 +815,16 @@ impl Coffre {
         let courante = connue && fiche.numero == acces.numero;
         let porte = self.porte(q.disque, acces.numero, But::Copier, q.muet);
         let porte = porte.await?;
-        let (dossier, s3) = lieu(q.disque);
+        let (dossier, distant) = lieu(q.disque);
         let depot = nom_depot(q.ici, acces.numero);
-        let cache = s3.as_ref().and_then(|_| self.cache_s3(q.disque, &depot));
+        let cache = self.cache_s3(q.disque, &depot);
         let mission = Mission {
             usage: Usage::Copier,
             cgroup: None,
             disque: Disque {
                 nom: disque.to_string(),
                 dossier,
-                s3,
+                distant,
                 depot,
                 connu: courante,
                 precedent: (connue && !courante).then(|| nom_depot(q.ici, fiche.numero)),
@@ -1190,12 +1190,13 @@ pub(super) fn nom_depot(machine: u64, numero: u64) -> String {
     format!("machine-{machine}-{numero}")
 }
 
-/// Dossier d'un disque, ou son stockage : le dossier est alors vide.
-pub(super) fn lieu(d: &DisqueSpec) -> (PathBuf, Option<CheminS3>) {
-    match &d.lieu {
-        Lieu::Vm { dossier, .. } => (dossier.into(), None),
-        l => (PathBuf::new(), CheminS3::de(l).map(|(c, _)| c)),
-    }
+/// Dossier d'un disque, ou sa place sur le réseau : le dossier est alors vide.
+pub(super) fn lieu(d: &DisqueSpec) -> (PathBuf, Option<Distant>) {
+    let dossier = match &d.lieu {
+        Lieu::Vm { dossier, .. } => dossier.into(),
+        _ => PathBuf::new(),
+    };
+    (dossier, Distant::de(&d.lieu))
 }
 
 /// Dernier dépôt que la machine `ici` a écrit sur ce disque.

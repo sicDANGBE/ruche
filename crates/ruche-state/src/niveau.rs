@@ -211,6 +211,9 @@ mod tests {
                 "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"s3\"\nadresse = \"https://s3.example\"\nregion = \"r\"\nseau = \"copies\"\nprefixe = \"p\"\nsecret = \"web\"\nreseau_local = true\nusage = \"sauvegarde\"\n",
             ),
             objet(
+                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"nfs\"\nserveur = \"nas.example\"\nexport = \"/copies\"\nusage = \"sauvegarde\"\n",
+            ),
+            objet(
                 "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"a\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\ndefaut = true\ntoutes_les = \"6h\"\ndebit_max = \"5Mi\"\npart_max = 20\n",
             ),
             objet(&format!(

@@ -324,6 +324,17 @@ fn meeting(a: &Lieu, b: &Lieu) -> Option<String> {
             let meets = a == adresse && s == seau && (x.starts_with(y) || y.starts_with(x));
             meets.then(|| format!("`{other}`) dans le seau `{seau}`"))
         }
+        (
+            Lieu::Nfs { serveur, export },
+            Lieu::Nfs {
+                serveur: s,
+                export: other,
+            },
+        ) => {
+            let (x, y) = (Path::new(export), Path::new(other));
+            let meets = s == serveur && (x.starts_with(y) || y.starts_with(x));
+            meets.then(|| format!("`{other}`) sur `{serveur}`"))
+        }
         _ => None,
     }
 }
@@ -337,6 +348,7 @@ fn shared_folder(store: &Store, d: &DisqueSpec) -> Vec<Diagnostic> {
             let ici = match &d.lieu {
                 Lieu::Vm { dossier, .. } => dossier,
                 Lieu::S3 { prefixe, .. } => prefixe,
+                Lieu::Nfs { export, .. } => export,
             };
             let mut diag = Diagnostic::error(
                 "R1710",
@@ -851,6 +863,26 @@ mod tests {
             s3("autre", "ruche/ab", false),
             s3("autre", "ruche", false).replace("\"copies\"", "\"copies2\""),
             s3("loin", "ruche/a/b", false),
+        ] {
+            assert!(check(&s, &obj(&permis)).is_empty(), "{permis}");
+        }
+    }
+
+    #[test]
+    fn two_nfs_disks_never_share_an_export() {
+        let nfs = |name: &str, serveur: &str, export: &str| {
+            format!(
+                "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{name}\"\nnamespace = \"plateforme\"\ntype = \"nfs\"\nserveur = \"{serveur}\"\nexport = \"{export}\"\nusage = \"sauvegarde\"\n"
+            )
+        };
+        let s = store(&[&nfs("nas", "nas", "/copies/a")]);
+        for refuse in ["/copies/a", "/copies/a/b", "/copies", "/"] {
+            let d = check(&s, &obj(&nfs("autre", "nas", refuse)));
+            assert_eq!(codes(&d), ["R1710"], "{refuse}");
+        }
+        for permis in [
+            nfs("autre", "nas", "/copies/b"),
+            nfs("autre", "nas2", "/copies/a"),
         ] {
             assert!(check(&s, &obj(&permis)).is_empty(), "{permis}");
         }

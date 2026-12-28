@@ -7,7 +7,7 @@ mod faux_s3;
 use faux_s3::{CLE, SECRET};
 use ruche_config::{Object, SecretSource};
 
-use super::super::mesure::sonder_s3;
+use super::super::mesure::sonder_distant;
 use super::super::s3::CleS3;
 use super::super::serveur::choix::lire;
 use super::super::serveur::lointain::{comprendre, rendre, trouver};
@@ -95,8 +95,8 @@ impl Loin {
         let coffre = Arc::downgrade(&self.e.coffre);
         let sonde: Sonde = Box::new(move |c, tuer| {
             let coffre = coffre.clone();
-            match c.s3.clone() {
-                Some(nom) => Box::pin(sonder_s3(coffre, nom, tuer)),
+            match c.distant.clone() {
+                Some(nom) => Box::pin(sonder_distant(coffre, nom, tuer)),
                 None => Box::pin(async move { mesurer(&c.dossier, None) }),
             }
         });
@@ -119,7 +119,7 @@ impl Loin {
             true,
         );
         let cle = CleS3::comprendre(format!("{CLE}:{SECRET}\n").as_bytes()).unwrap();
-        let depots = trouver(&Lanceur::Fil, &ou.unwrap().unwrap(), &cle).await;
+        let depots = trouver(&Lanceur::Fil, &ou.unwrap().unwrap(), Some(&cle)).await;
         let parts = crate::keyring::parse(&self.e.env.shares[..2]).unwrap();
         lire(&Lanceur::Fil, &depots.unwrap(), &parts, None)
             .await
@@ -281,10 +281,8 @@ async fn new_server_gets_everything_back() {
     assert_eq!(e.code, "R1713", "{e}");
 
     // Abandonnée, l'ancien retrouve ses copies.
-    let Endroit::S3(ou) = &c.source.dossier else {
-        panic!()
-    };
+    let ou = &c.source.dossier;
     let cle = CleS3::comprendre(format!("{CLE}:{SECRET}").as_bytes()).unwrap();
-    rendre(&Lanceur::Fil, ou, &cle, 1, 1).await.unwrap();
+    rendre(&Lanceur::Fil, ou, Some(&cle), 1, 1).await.unwrap();
     l.e.copier("site").await.unwrap();
 }

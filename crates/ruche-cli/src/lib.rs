@@ -231,6 +231,8 @@ Pour remettre un service comme il était : `ruche restaurer`.")]
   sudo ruche restaurer --machine --depuis /mnt/coffre       remonte un serveur entier
   sudo ruche restaurer --machine --depuis https://s3.example.org/copies/ruche --region eu-west-3
                                                             depuis un stockage S3
+  sudo ruche restaurer --machine --depuis nfs://nas.maison/volume1/copies
+                                                            depuis un serveur NFS
   sudo ruche restaurer --machine --abandonner               y renonce, avant ses services
 
 Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md.")]
@@ -249,8 +251,8 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
         #[arg(long, value_name = "NUMÉRO")]
         copie: Option<String>,
         /// Disque à lire, par son nom ; sans lui, celui de la machine, puis les autres.
-        /// Avec `--machine` : le dossier où il est monté, ou l'adresse d'un stockage S3,
-        /// `https://hôte/seau/préfixe`.
+        /// Avec `--machine` : le dossier où il est monté, l'adresse d'un stockage S3,
+        /// `https://hôte/seau/préfixe`, ou un serveur NFS, `nfs://serveur/export`.
         #[arg(long, value_name = "DISQUE", add = Noms::new(complete::disques))]
         depuis: Option<String>,
         /// Avec un stockage S3 : sa région.

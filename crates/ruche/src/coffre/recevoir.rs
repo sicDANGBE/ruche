@@ -223,7 +223,7 @@ impl Coffre {
         prise: UnixStream,
         tour: Tour,
     ) -> Result<Enfant, Echec> {
-        let (dossier, s3) = lieu(d);
+        let (dossier, distant) = lieu(d);
         let (fiche, generation) = {
             let state = self.state.read();
             (Fiche::de(&state, d, de.id), generation(&state))
@@ -241,7 +241,7 @@ impl Coffre {
             disque: Disque {
                 nom: d.name.to_string(),
                 dossier,
-                s3,
+                distant,
                 depot: depot.clone(),
                 connu: courante,
                 precedent: (connue && !courante).then(|| nom_depot(de.id, fiche.numero)),

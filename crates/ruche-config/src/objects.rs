@@ -1004,6 +1004,13 @@ pub enum Lieu {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reseau_local: bool,
     },
+    /// Un export NFS, que chaque machine monte elle-même le temps de copier.
+    Nfs {
+        /// Nom ou adresse du serveur.
+        serveur: String,
+        /// Chemin absolu qu'il exporte.
+        export: String,
+    },
 }
 
 impl Lieu {
@@ -1011,7 +1018,7 @@ impl Lieu {
     pub fn machine(&self) -> Option<&Name> {
         match self {
             Lieu::Vm { machine, .. } => Some(machine),
-            Lieu::S3 { .. } => None,
+            Lieu::S3 { .. } | Lieu::Nfs { .. } => None,
         }
     }
 
@@ -1020,6 +1027,7 @@ impl Lieu {
         match self {
             Lieu::Vm { .. } => "vm",
             Lieu::S3 { .. } => "s3",
+            Lieu::Nfs { .. } => "nfs",
         }
     }
 
