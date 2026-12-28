@@ -6,6 +6,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use assert_cmd::cargo::CommandCargoExt;
@@ -64,9 +65,17 @@ pub fn bin_de(ancien: Option<&Path>) -> Command {
     ancien.map_or_else(bin, Command::new)
 }
 
+/// Hors des ports que le système prête aux connexions sortantes (32768 et
+/// plus) : un autre essai pourrait prendre celui-ci avant que Ruche n'y écoute.
 pub fn port_libre() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    static SUIVANT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = std::process::id() * 64 + SUIVANT.fetch_add(1, SeqCst);
+        let p = 10_000 + (n % 19_000) as u16;
+        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
 }
 
 pub struct Machine {

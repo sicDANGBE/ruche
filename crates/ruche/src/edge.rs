@@ -539,7 +539,8 @@ impl Compositeur {
     }
 }
 
-/// Passe au cluster les machines arrivées par l'entrée.
+/// Passe à Ruche les machines, et les personnes qui administrent, arrivées par
+/// l'entrée.
 async fn aiguiller(
     mut arrivees: mpsc::Receiver<Arrivee>,
     noeuds: watch::Receiver<Option<EntreeNoeuds>>,
@@ -580,6 +581,7 @@ impl Edge {
         state: Arc<StateNode>,
         keyring: Arc<Keyring>,
         cluster: &Cluster,
+        noeuds: watch::Receiver<Option<EntreeNoeuds>>,
         reserve: Arc<Reserve>,
     ) -> Result<Self, String> {
         let cfg = acme_config(o)?;
@@ -590,7 +592,7 @@ impl Edge {
         let vues = watch::Sender::new(None);
         let charges = watch::Sender::new(false);
         let machines = Machines {
-            noeuds: cluster.entree(),
+            noeuds,
             port: cluster.port(),
             exposition: cluster.exposition(),
         };

@@ -328,6 +328,40 @@ def sites():
     dire("une machine cachée ne sert plus Internet ; un répartiteur déclaré donne le visiteur")
 
 
+def administrer():
+    """De l'extérieur, par le 443 : l'entrée d'ionos, à part, passe la personne à `ruche`."""
+    env = {**os.environ, "HOME": DOSSIER, "XDG_RUNTIME_DIR": f"{DOSSIER}/run"}
+    env.pop("XDG_CONFIG_HOME", None)
+    os.mkdir(f"{DOSSIER}/run", 0o700)
+
+    def poste(*args, code=0):
+        cmd = ["ip", "netns", "exec", P + "net", RUCHE, *args]
+        r = subprocess.run(cmd, env=env, input="quatre mots sans rapport", capture_output=True, text=True, check=False)
+        assert code is None or r.returncode == code, f"ruche {' '.join(args)}\n{r.stdout}{r.stderr}"
+        return r.stdout + r.stderr
+
+    cle = poste("cle", "creer").splitlines()
+    cle = next(c for c in cle if c.startswith("ruche-cle1."))
+    poste("cle", "ouvrir")
+    tete = 'api = "ruche/v1"\nkind = "{}"\nname = "romeo"\nnamespace = "plateforme"\n'
+    for o in [tete.format("personne") + f'cles = ["{cle}"]\n',
+              tete.format("droit") + 'personne = "romeo"\ndroits = ["admin"]\n']:
+        with open(f"{DOSSIER}/objet.toml", "w", encoding="utf-8") as f:
+            f.write(o)
+        ruche("dsm01", "apply", "-f", f"{DOSSIER}/objet.toml")
+    carte = ruche("ionos", "node", "carte").strip()
+    poste("cible", "add", "ionos", carte, "--adresse", "203.0.113.10:443")
+    dehors = lambda: poste("--sur", "ionos", "status", code=None)
+    assert "R1821" in dehors(), dehors()
+    ruche("ionos", "admin", "exterieur", "oui")
+    attendre("443 administré", lambda: "error" not in dehors())
+    voit("ionos", *ADRESSES)
+    assert demander("net", ADRESSES["ionos"], "vitrine").endswith("200")
+    ruche("ionos", "admin", "exterieur", "non")
+    attendre("443 refermé", lambda: "R1821" in dehors())
+    dire("administrée de l'extérieur par le 443 seulement quand c'est demandé, à côté des sites")
+
+
 def coupure():
     dans("box", "ip link set wan down")
     voit("ionos", "ionos")
@@ -432,6 +466,7 @@ try:
     relier()
     sites()
     inconnu_dehors()
+    administrer()
     coupure()
     arret_brutal()
     port_reserve()
