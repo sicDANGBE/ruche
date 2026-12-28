@@ -130,9 +130,40 @@ impl NodeImages {
         chain: &[NamespaceSpec],
     ) -> Result<Admitted, Vec<Diagnostic>> {
         let allowed = registries(chain, &s.namespace);
-        match self.inspect(allowed, &s.image).await {
-            Ok((config, verdicts)) => admission::judge(s, &config, &verdicts),
+        let judged = match self.inspect(allowed.clone(), &s.image).await {
+            Ok((config, verdicts)) => admission::judge(s, None, &config, &verdicts),
             Err(e) => Err(vec![admission::unreadable(&e)]),
+        };
+        let (mut admitted, mut refused) = match judged {
+            Ok(a) => (a, vec![]),
+            Err(why) => (Admitted::default(), why),
+        };
+        for name in s.containers.keys() {
+            let Some(own) = s.container(name) else {
+                continue;
+            };
+            let judged = match self.inspect(allowed.clone(), &own.image).await {
+                Ok((config, verdicts)) => admission::judge(&own, Some(name), &config, &verdicts),
+                Err(e) => Err(vec![admission::unreadable(&e)]),
+            };
+            let named = |mut d: Diagnostic| {
+                d.message = format!("conteneur `{name}` : {}", d.message);
+                d
+            };
+            match judged {
+                Ok(a) => {
+                    let used = a.exceptions.into_iter();
+                    admitted
+                        .exceptions
+                        .extend(used.map(|e| format!("{name}:{e}")));
+                    admitted.warnings.extend(a.warnings.into_iter().map(named));
+                }
+                Err(why) => refused.extend(why.into_iter().map(named)),
+            }
+        }
+        match refused.is_empty() {
+            true => Ok(admitted),
+            false => Err(refused),
         }
     }
 }
