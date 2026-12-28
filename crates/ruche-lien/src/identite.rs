@@ -108,10 +108,7 @@ impl Identite {
         let pkcs8 = match std::fs::read(&chemin) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let neuve = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-                    .map_err(|_| err("tirage de la clé impossible".into()))?;
-                ecrire(dossier, &chemin, neuve.as_ref()).map_err(|e| err(e.to_string()))?;
-                neuve.as_ref().to_vec()
+                creer(dossier, &chemin).map_err(|e| err(e.to_string()))?
             }
             Err(e) => return Err(err(e.to_string())),
         };
@@ -148,6 +145,21 @@ impl Identite {
     pub fn pkcs8(&self) -> &[u8] {
         &self.pkcs8
     }
+}
+
+/// Tire la clé, ou rend celle qu'un autre vient de créer : `ruche install` et
+/// le démon la demandent en même temps.
+fn creer(dossier: &Path, chemin: &Path) -> std::io::Result<Vec<u8>> {
+    let verrou = std::fs::File::open(dossier)?;
+    rustix::fs::flock(&verrou, rustix::fs::FlockOperation::LockExclusive)?;
+    match std::fs::read(chemin) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        lue => return lue,
+    }
+    let neuve = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| std::io::Error::other("tirage de la clé impossible"))?;
+    ecrire(dossier, chemin, neuve.as_ref())?;
+    Ok(neuve.as_ref().to_vec())
 }
 
 /// Écrit la clé en 0600, entière ou pas du tout.

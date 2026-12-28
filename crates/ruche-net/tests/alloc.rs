@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
 use ruche_config::{Kind, ObjectKey};
@@ -138,4 +139,25 @@ fn a_door_never_takes_a_reserved_or_avoided_port() {
         p.allocate_sauf(&cle("b"), 2, &[30010, 30011]).unwrap(),
         30012
     );
+}
+
+#[test]
+fn passages_are_taken_from_the_top() {
+    let web = ns("equipe/web");
+    let mut ipam = Ipam::default();
+    let i = ipam.instance(&web, "web-1").unwrap();
+    let a = ipam.passage(&web, "base").unwrap();
+    let b = ipam.passage(&web, "cache").unwrap();
+    assert_eq!(
+        [i, a, b].map(|a| a.octets()[3]),
+        [2, 254, 253],
+        "loin des instances"
+    );
+    assert_eq!(ipam.passage(&web, "base").unwrap(), a, "stable");
+    let lus = [("base".to_owned(), a), ("cache".to_owned(), b)];
+    assert_eq!(ipam.passages(&web), BTreeMap::from(lus));
+    ipam.release_passage(&web, "base");
+    assert_eq!(ipam.passages(&web).len(), 1);
+    // Une instance du même nom est autre chose.
+    assert_ne!(ipam.instance(&web, "cache").unwrap(), b);
 }

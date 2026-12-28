@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ruche_core::NamespacePath;
-use ruche_net::link::{attach, create_netns, delete_link, delete_netns, ensure_bridge, host_veth};
+use ruche_net::link::{
+    add_extra, attach, create_netns, del_extra, delete_link, delete_netns, ensure_bridge, host_veth,
+};
 use ruche_net::nft::{self, FirewallSpec};
 use ruche_net::{Ipam, ProjectNet};
 
@@ -304,4 +306,45 @@ fn replaced_instance_is_reachable_at_once_by_peers_that_knew_the_old_one() {
     let _l = listen_inside(&b2, 5432);
     connect_from(&a, SocketAddr::from((addr, 5432)))
         .expect("nouvelle instance joignable tout de suite à la même adresse");
+}
+
+/// Une adresse de plus se joint comme la première, et disparaît quand on la
+/// retire.
+#[test]
+#[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
+fn an_extra_address_is_reached_by_its_project_only() {
+    let mut ipam = Ipam::default();
+    let net = project(&mut ipam, "e/pas");
+    let other = project(&mut ipam, "e/pas2");
+    firewall_with(&[&net, &other]);
+    let a = instance(&mut ipam, "e/pas", &net, "pas-a");
+    let p = instance(&mut ipam, "e/pas", &net, "pas-p");
+    let c = instance(&mut ipam, "e/pas2", &other, "pas-c");
+    let addr = ipam.passage(&"e/pas".parse().unwrap(), "base").unwrap();
+    add_extra(&p.netns, addr).unwrap();
+    add_extra(&p.netns, addr).unwrap(); // idempotent
+    let to = SocketAddr::from((addr, 5432));
+    let _l = inside(&p, move || TcpListener::bind(to).unwrap());
+    connect_from(&a, to).expect("son projet");
+    connect_from(&c, to).expect_err("autre projet");
+    del_extra(&p.netns, addr).unwrap();
+    del_extra(&p.netns, addr).unwrap(); // idempotent
+    connect_from(&a, to).expect_err("retirée");
+}
+
+/// Sans adresse matérielle fixe, le pont prend la plus petite de ses cartes :
+/// elle change quand une instance part, et les autres écrivent à l'ancienne.
+#[test]
+#[ignore = "root + réseau : lancé dans la VM (RUCHE_IT=1)"]
+fn a_bridge_keeps_its_hardware_address() {
+    let mut ipam = Ipam::default();
+    let net = project(&mut ipam, "e/mac");
+    let lue = || std::fs::read_to_string(format!("/sys/class/net/{}/address", net.bridge));
+    let avant = lue().unwrap();
+    assert_eq!(avant.trim(), "02:52:0a:58:01:01");
+    for i in 0..6 {
+        let _i = instance(&mut ipam, "e/mac", &net, &format!("mac-{i}"));
+        assert_eq!(lue().unwrap(), avant);
+    }
+    assert_eq!(lue().unwrap(), avant);
 }

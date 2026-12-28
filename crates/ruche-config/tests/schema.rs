@@ -20,6 +20,7 @@ fn complete(kind: Kind) -> Vec<DocumentMut> {
         format!(
             r#"namespace = "a/b"
 node = "h"
+copies = 1
 ports = [80]
 command = ["/a"]
 args = ["b"]
@@ -28,7 +29,8 @@ trace = "autorise"
 tmpfs = [{{ path = "/c", size = "1Mi" }}]
 image = {{ ref = "{IMAGE}", exceptions = ["P1:/d"] }}
 resources = {{ cpu = "1", memory = "2Gi" }}
-probe = {{ {p}, interval = "1s", timeout = "1s", failures = 1, start_period = "1s" }}
+probe = {{ {p}, interval = "1s", timeout = "1s", failures = 1, start_period = "1s", relance_apres = "1s" }}
+demarrage = {{ {p}, timeout = "1s", max = "1s" }}
 secrets = {{ x = "/run/secrets/x" }}
 load = {{ command = ["/e"] }}
 env_de = ["y"]
@@ -54,7 +56,9 @@ trace = { url = "https://s3.example/c", region = "d", identifiant = "e", secret 
         Kind::Service => vec![
             probe("http = \"/\", port = 80"),
             probe("tcp = true, port = 80"),
-            probe("exec = [\"/h\"]"),
+            probe("exec = [\"/h\"]")
+                .replace("copies = 1", "copies = 2")
+                .replace("[volumes]\nx = { path = \"/g\", size = \"1Gi\" }\n", ""),
         ],
         Kind::Porte => [
             r#"type = "https", chemin = "/a", http = "clair""#,
@@ -131,16 +135,16 @@ fn key(f: &str) -> &str {
 }
 
 /// Table qui contient un champ, dans un fichier complet.
-fn table<'a>(doc: &'a mut DocumentMut, path: &[&str]) -> &'a mut dyn TableLike {
+fn table<'a>(doc: &'a mut DocumentMut, path: &[&str]) -> Option<&'a mut dyn TableLike> {
     let mut at: &mut dyn TableLike = doc.as_table_mut();
     for p in path {
-        let item = at.get_mut(key(p)).unwrap_or_else(|| panic!("{path:?}"));
+        let item = at.get_mut(key(p))?;
         at = match item {
             Item::Value(Value::Array(a)) => a.get_mut(0).unwrap().as_inline_table_mut().unwrap(),
             i => i.as_table_like_mut().unwrap(),
         };
     }
-    at
+    Some(at)
 }
 
 /// Les fichiers complets qui écrivent ce champ, après `change`.
@@ -151,7 +155,7 @@ fn changed(
     change: impl Fn(&mut dyn TableLike, &str),
 ) -> Vec<(DocumentMut, Result<Object, Vec<Diagnostic>>)> {
     let all = complete(kind).into_iter().filter_map(|mut d| {
-        let t = table(&mut d, path);
+        let t = table(&mut d, path)?;
         t.contains_key(key(f.name))
             .then(|| change(t, key(f.name)))?;
         let r = read(&d);
@@ -322,6 +326,7 @@ fn kubernetes_words_lead_somewhere() {
     assert_eq!(from_kube("ingress"), Some("porte"));
     assert_eq!(from_kube("ConfigMap"), Some("config"));
     assert_eq!(from_kube("livenessProbe"), Some("service.probe"));
+    assert_eq!(from_kube("startupProbe"), Some("service.demarrage"));
     assert_eq!(from_kube("autre"), None);
 }
 
@@ -330,7 +335,10 @@ fn unknown_field_message_points_to_a_real_help_page() {
     let mut pages = 0;
     each(|kind, path, _, name| {
         for mut d in complete(kind) {
-            table(&mut d, path).insert("champ_inconnu", Item::Value(1.into()));
+            let Some(t) = table(&mut d, path) else {
+                continue;
+            };
+            t.insert("champ_inconnu", Item::Value(1.into()));
             let text = format!("{:?}", read(&d).expect_err(&name));
             let Some((_, rest)) = text.split_once("`ruche explain ") else {
                 // `[env]` et `[secrets]` acceptent tout nom.

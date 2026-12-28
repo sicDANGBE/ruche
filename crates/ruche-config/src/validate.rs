@@ -646,6 +646,7 @@ fn service_obj(
     let r = root.t;
     cx.unknown_root(root, schema::SERVICE);
     let ports = cx.port_list(root, "ports").unwrap_or_default();
+    let copies = copies(cx, root);
     let export = cx.opt_bool(root, "export").unwrap_or(false);
     let trace = match cx.opt_str(root, "trace").as_deref() {
         None | Some("refuse") => false,
@@ -714,6 +715,8 @@ fn service_obj(
             (None, ProbeTiming::default())
         }
     };
+
+    let start = cx.section(r, "demarrage").and_then(|s| start(cx, r, &s));
 
     let mut env = BTreeMap::new();
     if let Some(s) = cx.section(r, "env") {
@@ -847,6 +850,8 @@ fn service_obj(
         node: node(cx, root),
         configs,
         env_from,
+        start,
+        copies,
         config_files: BTreeMap::new(),
     }))
 }
@@ -1025,7 +1030,60 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
             .opt_int(s, "failures", 100)
             .map_or(d.failures, |n| u32::try_from(n).unwrap_or(d.failures)),
         start_period: cx.duration(s, "start_period", d.start_period),
+        restart_after: cx.duration(s, "relance_apres", d.restart_after),
     };
+    let help = "par exemple `http = \"/healthz\"` avec `port = 8080`";
+    (probe_test(cx, s, help), timing)
+}
+
+/// Instances à lancer. Un volume n'en admet qu'une.
+fn copies(cx: &mut Cx<'_>, root: &Sec<'_>) -> u32 {
+    let Some(n) = cx.opt_int(root, "copies", 20) else {
+        return 1;
+    };
+    let span = Cx::item_span(root, "copies");
+    if n == 0 {
+        cx.err("R0107", "`copies` doit valoir au moins 1", span)
+            .help = Some("pour arrêter un service sans l'effacer : `ruche stop <nom>`".into());
+        return 1;
+    }
+    let volumes = root.t.get("volumes").and_then(|v| v.as_table_like());
+    if n > 1 && volumes.is_some_and(|v| !v.is_empty()) {
+        cx.err("R0217", "plusieurs `copies` d'un service qui a un volume", span)
+            .help = Some(
+            "deux instances sur les mêmes fichiers les abîmeraient : retirez `copies`. Une base se copie avec sa propre réplication, un service par copie".into(),
+        );
+        return 1;
+    }
+    u32::try_from(n).unwrap_or(1)
+}
+
+/// Sonde de démarrage. Sans section, c'est `[probe]` qui sert.
+fn start(cx: &mut Cx<'_>, r: &dyn TableLike, s: &Sec<'_>) -> Option<StartProbe> {
+    cx.unknown_keys(s, schema::SERVICE_DEMARRAGE);
+    let timeout = cx.duration(s, "timeout", ProbeTiming::default().timeout);
+    let max = cx.duration(s, "max", Duration::from_secs(60));
+    if let Some(p) = r.get("probe").and_then(|p| p.as_table_like())
+        && p.contains_key("start_period")
+    {
+        let span = p.key("start_period").and_then(|k| k.span());
+        cx.warnings.push(
+            Diagnostic::warning("W0204", "`start_period` ne sert plus avec `[demarrage]`")
+                .at(cx.map, span.unwrap_or(0..0))
+                .help("écrivez cette durée dans `max`, sous `[demarrage]`"),
+        );
+    }
+    let help = "écrivez `http`, `tcp` ou `exec`. Pour garder la même sonde avec plus de temps, retirez `[demarrage]` et écrivez `start_period` dans `[probe]`";
+    let probe = probe_test(cx, s, help)?;
+    Some(StartProbe {
+        probe,
+        timeout,
+        max,
+    })
+}
+
+/// Ce qu'une sonde vérifie : `http`, `tcp` ou `exec`.
+fn probe_test(cx: &mut Cx<'_>, s: &Sec<'_>, help: &str) -> Option<Probe> {
     let present: Vec<&str> = ["http", "tcp", "exec"]
         .into_iter()
         .filter(|k| s.t.contains_key(k))
@@ -1033,13 +1091,16 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
     if present.len() != 1 {
         cx.err(
             "R0202",
-            "la sonde doit avoir exactement un type parmi `http`, `tcp` et `exec`",
+            format!(
+                "la sonde {} doit avoir exactement un type parmi `http`, `tcp` et `exec`",
+                s.label
+            ),
             s.span.clone(),
         )
-        .help = Some("par exemple `http = \"/healthz\"` avec `port = 8080`".into());
-        return (None, timing);
+        .help = Some(help.into());
+        return None;
     }
-    let probe = match present[0] {
+    match present[0] {
         "http" => {
             let path = cx.opt_str(s, "http");
             let port = cx.port(s, "port", true);
@@ -1051,8 +1112,7 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
             cx.port(s, "port", true).map(|port| Probe::Tcp { port })
         }
         _ => cx.program(s, "exec").map(|cmd| Probe::Exec { cmd }),
-    };
-    (probe, timing)
+    }
 }
 
 fn porte_obj(

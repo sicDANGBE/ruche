@@ -93,6 +93,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-sante.md#essayer-le-réseau).
 - Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
   5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
+- Les services se parlent d'une machine à l'autre par leur nom, comme sur une seule : `postgres:5432`
+  marche où que tourne `postgres`, et continue s'il change de machine. Il doit déclarer ses `ports`.
+  [Guide](docs/guide-cluster.md#un-service-en-appelle-un-autre).
 - `sudo ruche monitor` montre en direct ce que consomment la machine et chaque service (CPU,
   mémoire, volumes, trafic, relances), avec leurs courbes sur 24 h.
   [Guide](docs/guide-sante.md#suivre-la-consommation).
@@ -105,6 +108,18 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   plus dans le dossier, sans toucher aux données. Un objet n'a qu'un ensemble : le changer
   d'ailleurs est refusé, sauf avec `--prendre`.
   [Guide](docs/guide-demarrage.md#envoyer-tout-un-dossier).
+- **Une panne ne relance plus tout le monde** : une application qui ne répond plus à sa sonde ne
+  reçoit plus de visiteurs, et ils reviennent dès qu'elle répond. Elle n'est relancée qu'après
+  5 minutes de silence ; `relance_apres` dans `[probe]` change ce délai.
+  [Guide](docs/guide-depuis-kubernetes.md#les-sondes).
+- `[demarrage]` dans un service : une sonde à part pour savoir quand l'application est prête, avec
+  sa durée `max`. Au lancement, la sonde est essayée chaque seconde : un service prêt sert plus tôt.
+- **Plusieurs copies d'un service** : `copies = 2` partage les visites entre deux instances, et une
+  mise à jour les remplace une par une. Si une copie tombe, le proxy passe à l'autre. Pas pour un
+  service à volume. Elles sont toutes sur la même machine pour l'instant.
+  [Guide](docs/guide-demarrage.md#7-plusieurs-copies-et-retour-en-arrière).
+- **Revenir en arrière** : `ruche historique` montre les 5 dernières versions d'un service, et
+  `ruche revenir` remet la précédente.
 
 ### Changé
 
@@ -117,6 +132,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Corrigé
 
+- Un service `export` d'une équipe se joint depuis ses projets. Avant, son nom répondait mais la
+  connexion était bloquée. Il doit déclarer ses `ports`.
+- Le départ d'une instance ne gêne plus, quelques secondes, l'accès des autres au DNS et à Internet.
 - Un ordre donné en sauvegarde, puis annulé par un autre, ne revient plus après coup.
 - `ruche doctor`, sur une machine reliée, annonçait en panne les services qui tournent sur une autre.
   Il ne parle plus que des siens, et dit de quelle machine sont les parts à donner à `ruche unlock`.
@@ -125,12 +143,21 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Un service coupé pendant sa création (plantage ou arrêt de `ruche` à cet instant) restait
   « en attente », état inconnu, jusqu'au redémarrage de la machine. Il est maintenant refait.
 - `ruche doctor` ne se plaint plus d'un programme qui tient le même port à une autre adresse.
+- Une nouvelle version qui s'arrête à chaque lancement est abandonnée, et l'ancienne reprend. Un
+  service à volume restait alors éteint.
+- `ruche install --admin` pouvait s'arrêter sur « identité de la machine », quand le démon créait
+  cette identité au même instant.
+- `ruche apply` sur une machine qui reçoit encore l'état du cluster attend 5 secondes au plus, puis
+  demande de relancer (`R1535`). Il pouvait placer un service sans savoir où il tourne déjà.
 
 ### À faire en mettant à jour
 
-- Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
-  déclaration ou le premier `--ensemble`, l'état ne se relit plus avec une version plus
-  ancienne. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
+- Dès que vous vous servez d'une nouveauté de cette liste, l'état ne se relit plus avec une version
+  plus ancienne. Dans un cluster, Ruche la refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
+  `config`, `cles` d'une `personne`, `node` dans une déclaration, `--ensemble`,
+  `[demarrage]`, `relance_apres`, `copies`.
+- Une application figée, qui était relancée après 30 secondes environ, l'est maintenant après
+  5 minutes. Pour l'ancien comportement : `relance_apres = "0s"` dans `[probe]`.
 
 ### Limites
 

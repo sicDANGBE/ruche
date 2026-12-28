@@ -648,3 +648,81 @@ fn secrets_written_in_a_command_are_reported() {
     let l = load_str(&service_top("args = [\"-c\", \"shared_buffers=256MB\"]")).unwrap();
     assert!(l.warnings.is_empty(), "{:?}", l.warnings);
 }
+
+fn service_of(src: &str) -> (ruche_config::ServiceSpec, Vec<&'static str>) {
+    let l = load_str(src).unwrap_or_else(|d| panic!("{src}\n{d:#?}"));
+    let warnings = codes(&l.warnings);
+    match l.object {
+        Object::Service(s) => (s, warnings),
+        o => panic!("{o:?}"),
+    }
+}
+
+/// Sans rien de neuf, un service s'écrit dans l'état comme avant : son
+/// empreinte ne change pas, et une machine plus ancienne le lit.
+#[test]
+fn the_two_probes_are_written_only_when_used() {
+    let (s, _) = service_of(&service(PROBE));
+    assert_eq!(s.start, None);
+    assert_eq!(s.probe_timing.restart_after.as_secs(), 300);
+    let text = serde_json::to_string(&s).unwrap();
+    assert!(!text.contains("restart_after") && !text.contains("\"start\""));
+    assert_eq!(
+        serde_json::from_str::<ruche_config::ServiceSpec>(&text).unwrap(),
+        s
+    );
+}
+
+#[test]
+fn a_start_probe_has_its_own_time_limit() {
+    let (s, w) = service_of(&service(&format!(
+        "{PROBE}relance_apres = \"0s\"\n[demarrage]\nexec = [\"/app/pret\"]\nmax = \"5m\"\n"
+    )));
+    assert_eq!(s.probe_timing.restart_after.as_secs(), 0);
+    let start = s.start.clone().unwrap();
+    assert!(matches!(&start.probe, Probe::Exec { cmd } if cmd == &["/app/pret"]));
+    assert_eq!((start.max.as_secs(), start.timeout.as_secs()), (300, 2));
+    assert!(w.is_empty(), "{w:?}");
+    let used = ruche_config::niveau::requis(&Object::Service(s)).unwrap();
+    assert_eq!(used.niveau, 2);
+}
+
+#[test]
+fn a_start_probe_without_a_test_is_refused() {
+    let e = load_str(&service(&format!("{PROBE}[demarrage]\nmax = \"5m\"\n"))).unwrap_err();
+    assert_eq!(codes(&e), ["R0202"]);
+    assert!(e[0].message.contains("[demarrage]"), "{e:#?}");
+    let help = e[0].help.as_deref().unwrap();
+    assert!(help.contains("start_period"), "{help}");
+}
+
+#[test]
+fn start_period_is_useless_next_to_a_start_probe() {
+    let (_, w) = service_of(&service(&format!(
+        "{PROBE}start_period = \"5m\"\n[demarrage]\ntcp = true\nport = 80\n"
+    )));
+    assert_eq!(w, ["W0204"]);
+}
+
+#[test]
+fn copies_are_one_unless_said() {
+    let with = |c: &str| service_of(&service_top(c)).0;
+    let one = with("");
+    assert_eq!(one.copies, 1);
+    assert_eq!(with("copies = 1"), one);
+    assert!(!serde_json::to_string(&one).unwrap().contains("copies"));
+    assert_eq!(with("copies = 3").copies, 3);
+    let refused = |src: &str| codes(&load_str(src).unwrap_err());
+    assert_eq!(refused(&service_top("copies = 0")), ["R0107"]);
+    assert_eq!(refused(&service_top("copies = 21")), ["R0107"]);
+}
+
+/// Deux bases sur les mêmes fichiers les abîment.
+#[test]
+fn a_service_with_a_volume_has_one_copy() {
+    let volume = "[volumes.data]\npath = \"/data\"\n";
+    let src = service_top("copies = 2") + volume;
+    let e = load_str(&src).unwrap_err();
+    assert_eq!(codes(&e), ["R0217"], "{e:#?}");
+    load_str(&(service_top("copies = 1") + volume)).unwrap();
+}
