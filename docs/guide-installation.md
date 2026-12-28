@@ -62,6 +62,9 @@ sudo ruche update
 1. Elle télécharge le programme et vérifie qu'il est signé par une clé que Ruche connaît déjà.
 2. Elle remplace le binaire et la complétion, et redémarre Ruche, qui revient déverrouillé.
 
+La complétion suit pour bash, et pour zsh ou fish si vous l'y avez installée. Pour ne mettre à
+jour qu'elle : `sudo ruche completion --mettre-a-jour`, puis ouvrez un nouveau terminal.
+
 Si Ruche était verrouillé, ou plus ancien que cette possibilité, elle demande 2 parts de la clé
 **avant** de toucher à quoi que ce soit, et les vérifie.
 
@@ -99,6 +102,8 @@ protège d'un téléchargement abîmé, pas d'un compte piraté.
 - Journal de l'entrée : `ruche logs`, avec celui de Ruche. Si `ruche` est arrêté :
   `sudo journalctl -u ruche-entree`.
 - Couper les sites aussi : `sudo systemctl stop ruche ruche-entree`.
+- Machines reliées : passer un visiteur d'une machine à l'autre demande `ruche` sur les deux. S'il est
+  arrêté sur l'une, chacune sert encore ses propres sites à ceux qui arrivent chez elle.
 - Un certificat ne se renouvelle que si `ruche` tourne et est déverrouillé.
 - Le compte Linux `ruche-entree` n'a ni mot de passe ni dossier. `ruche uninstall` le retire.
 - Une installation par le playbook Ansible, ou `ruche server` lancé à la main, garde un seul

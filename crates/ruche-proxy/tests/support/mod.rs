@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod pebble;
+pub mod visites;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -93,6 +94,15 @@ impl Client {
         addr: SocketAddr,
         sni: &str,
     ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        self.sur(TcpStream::connect(addr).await?, sni).await
+    }
+
+    /// Poignée de main sur une connexion déjà ouverte.
+    pub async fn sur<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: S,
+        sni: &str,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<S>> {
         let versions: &[&rustls::SupportedProtocolVersion] = if self.tls12_only {
             &[&rustls::version::TLS12]
         } else {
@@ -107,9 +117,8 @@ impl Client {
             None => b.with_no_client_auth(),
         };
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let tcp = TcpStream::connect(addr).await?;
         let mut s = TlsConnector::from(Arc::new(cfg))
-            .connect(ServerName::try_from(sni.to_string()).unwrap(), tcp)
+            .connect(ServerName::try_from(sni.to_string()).unwrap(), io)
             .await?;
         // Avec TLS 1.3, un refus du certificat client arrive après la poignée de main.
         s.flush().await?;

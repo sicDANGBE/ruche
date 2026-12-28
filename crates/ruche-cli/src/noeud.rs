@@ -1,6 +1,7 @@
 //! `ruche node` et `ruche join` : machines du cluster.
 
 use std::io::IsTerminal;
+use std::net::IpAddr;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -48,6 +49,14 @@ fn noms(v: &Value) -> Vec<String> {
 
 /// Services arrêtés parce que la machine qui avait leurs données est partie.
 fn dire_arretes(v: &Value) {
+    let absents = noms(&v["absents"]);
+    if !absents.is_empty() {
+        println!("  Ne tournent plus nulle part, leur machine n'étant plus là :");
+        for s in absents {
+            println!("    {s}");
+        }
+        println!("  Choisissez-leur une machine avec `node`, puis `ruche apply`");
+    }
     let arretes = noms(&v["arretes"]);
     if arretes.is_empty() {
         return;
@@ -65,6 +74,7 @@ async fn bilan(api: &ApiClient, v: &Value) -> ExitCode {
         ("ajoutees", "inscrite"),
         ("remplacees", "remplacée : l'ancienne clé n'ouvre plus rien"),
         ("changees", "nouvelles adresses"),
+        ("entrees", "entrée changée"),
         ("retirees", "retirée"),
         ("inchangees", "déjà inscrite"),
     ] {
@@ -125,20 +135,44 @@ fn machines(source: &str) -> Result<Vec<Value>, String> {
     for (nom, m) in tables.iter() {
         let t = m.as_table_like();
         let t = t.ok_or_else(|| format!("`machines.{nom}` doit être une table"))?;
-        if let Some((k, _)) = t.iter().find(|(k, _)| !["carte", "temoin"].contains(k)) {
+        const CLES: [&str; 4] = ["carte", "temoin", "entree", "repartiteurs"];
+        if let Some((k, _)) = t.iter().find(|(k, _)| !CLES.contains(k)) {
             return Err(format!(
-                "`machines.{nom}.{k}` inconnu : `carte` ou `temoin`"
+                "`machines.{nom}.{k}` inconnu : `carte`, `temoin`, `entree` ou `repartiteurs`"
             ));
         }
+        let booleen = |cle: &str| match t.get(cle) {
+            None => Ok(None),
+            Some(v) => (v.as_bool().map(Some))
+                .ok_or_else(|| format!("`machines.{nom}.{cle}` : true ou false")),
+        };
         let carte = t.get("carte").and_then(|c| c.as_str());
         let carte = carte.ok_or_else(|| format!("`machines.{nom}.carte` manque"))?;
-        let temoin = match t.get("temoin") {
-            None => false,
-            Some(v) => v
-                .as_bool()
-                .ok_or_else(|| format!("`machines.{nom}.temoin` : true ou false"))?,
+        let mut m = json!({
+            "nom": nom, "carte": carte, "temoin": booleen("temoin")?.unwrap_or(false),
+        });
+        let repartiteurs = match t.get("repartiteurs") {
+            None => Vec::new(),
+            Some(v) => {
+                let ip = |a: &toml_edit::Value| a.as_str()?.parse::<IpAddr>().ok();
+                let ips = v
+                    .as_array()
+                    .map(|l| l.iter().map(ip).collect::<Option<_>>());
+                ips.flatten().ok_or_else(|| {
+                    format!("`machines.{nom}.repartiteurs` : liste d'adresses IP entre guillemets")
+                })?
+            }
         };
-        out.push(json!({ "nom": nom, "carte": carte, "temoin": temoin }));
+        match booleen("entree")? {
+            Some(e) => m["entree"] = json!({ "exposee": e, "repartiteurs": repartiteurs }),
+            None if repartiteurs.is_empty() => {}
+            None => {
+                return Err(format!(
+                    "`machines.{nom}.repartiteurs` demande `entree = true`"
+                ));
+            }
+        }
+        out.push(m);
     }
     if out.is_empty() {
         return Err("aucune table `[machines.<nom>]`".into());
@@ -210,7 +244,7 @@ pub(crate) async fn list(api: &ApiClient, en_json: bool) -> ExitCode {
                     "Cette machine attend d'être inscrite par celle d'empreinte {}",
                     printable(e)
                 ),
-                None => print!("{}", tableau(&v["noeuds"])),
+                None => print!("{}{}", tableau(&v["noeuds"]), dns(&v["caa"])),
             }
             ExitCode::SUCCESS
         }
@@ -232,6 +266,17 @@ pub(crate) async fn evict(api: &ApiClient, nom: &str) -> ExitCode {
             } else {
                 println!("✓ {nom} est retiré du cluster : sa clé n'ouvre plus rien ici");
                 dire_arretes(&v);
+                let recus = noms(&v["recus"]);
+                if v["confiance"] == true {
+                    println!(
+                        "  Machine de confiance : si elle a été volée ou piratée, changez la clé maître (`ruche rekey`), puis tous les secrets"
+                    );
+                } else if !recus.is_empty() {
+                    println!("  Elle connaissait, à changer si elle a été volée ou piratée :");
+                    for n in recus {
+                        println!("    {n}");
+                    }
+                }
                 if !prevenue {
                     println!(
                         "  Il était absent : ses services tournent peut-être encore. Pour qu'il oublie le cluster : `ruche node evict {nom}` sur lui"
@@ -258,6 +303,44 @@ pub(crate) async fn port(api: &ApiClient, nom: &str, port: u16) -> ExitCode {
         }
         Err((_, code)) => code,
     }
+}
+
+pub(crate) async fn entrance(
+    api: &ApiClient,
+    nom: &str,
+    exposee: bool,
+    repartiteurs: &[IpAddr],
+) -> ExitCode {
+    let path = format!("/v1/noeuds/{nom}/entree");
+    let body = json!({ "exposee": exposee, "repartiteurs": repartiteurs });
+    if let Err((_, code)) = call(api, "PUT", &path, body).await {
+        return code;
+    }
+    if exposee {
+        println!("✓ {nom} reçoit les visiteurs d'Internet, pour tous les sites du cluster");
+        if !repartiteurs.is_empty() {
+            println!(
+                "  Réglez le répartiteur en TCP, sans déchiffrer, avec le protocole PROXY version 2"
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+    println!("✓ {nom} est cachée : elle ne sert plus que son réseau privé et les autres machines");
+    if let Ok(v) = call(api, "GET", "/v1/noeuds", Value::Null).await {
+        let toutes = v["noeuds"].as_array().into_iter().flatten();
+        let reste: Vec<String> = toutes
+            .filter(|n| n["entree"] == true)
+            .map(|n| texte(&n["nom"]))
+            .collect();
+        match &reste[..] {
+            [] => println!("  Plus aucune machine ne reçoit les visiteurs d'Internet"),
+            r => println!(
+                "  Le DNS des sites doit mener à {} : `ruche node`",
+                r.join(" ou ")
+            ),
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 pub(crate) async fn order(api: &ApiClient, noms: &[String]) -> ExitCode {
@@ -355,7 +438,7 @@ pub(crate) async fn rescue(api: &ApiClient) -> ExitCode {
     }
 }
 
-fn duree(s: u64) -> String {
+pub(crate) fn duree(s: u64) -> String {
     match s {
         0..60 => format!("{s} s"),
         60..3600 => format!("{} min", s / 60),
@@ -389,7 +472,7 @@ fn tableau(noeuds: &Value) -> String {
     if noeuds.is_empty() {
         return "Cette machine est seule. En ajouter une : `ruche node add <nom> <carte>`\n".into();
     }
-    let mut lignes = vec![["NOM", "RÔLE", "ÉTAT", "COPIE", "VERSION"].map(String::from)];
+    let mut lignes = vec![["NOM", "RÔLE", "ÉTAT", "COPIE", "ENTRÉE", "VERSION"].map(String::from)];
     lignes.extend(noeuds.iter().map(|n| {
         let role = match n["role"].as_str() {
             _ if n["maitre"] == true && n["role"] != "maitre" => "maître (intérim)",
@@ -408,6 +491,11 @@ fn tableau(noeuds: &Value) -> String {
                 _ => "en attente",
             }
             .into(),
+            match (n["entree"] == true, &noms(&n["repartiteurs"])[..]) {
+                (false, _) => "cachée".into(),
+                (true, []) => "Internet".into(),
+                (true, r) => format!("répartiteur {}", r.join(", ")),
+            },
             n["version"]
                 .as_str()
                 .map_or("-".into(), |v| printable(v).to_string()),
@@ -420,10 +508,12 @@ fn tableau(noeuds: &Value) -> String {
             .max()
             .unwrap_or(0)
     };
-    let (a, b, c, d) = (large(0), large(1), large(2), large(3));
+    let (a, b, c, d, e) = (large(0), large(1), large(2), large(3), large(4));
     let mut t: String = lignes
         .iter()
-        .map(|[n, r, e, k, v]| format!("{n:<a$}  {r:<b$}  {e:<c$}  {k:<d$}  {v}\n"))
+        .map(|[nom, r, etat, k, i, v]| {
+            format!("{nom:<a$}  {r:<b$}  {etat:<c$}  {k:<d$}  {i:<e$}  {v}\n")
+        })
         .collect();
     for n in noeuds {
         if let Some(raison) = n["souci"].as_str() {
@@ -438,12 +528,67 @@ fn tableau(noeuds: &Value) -> String {
     if noeuds.iter().all(|n| n["maitre"] != true) {
         t += "Aucun maître en ce moment : les services continuent, rien ne peut changer.\n";
     }
-    t + "Dans cette version, les services tournent sur la machine qui a créé le cluster.\n"
+    t
+}
+
+/// Enregistrements DNS à mettre pour que personne d'autre ne fasse certifier
+/// les sites.
+fn dns(caa: &Value) -> String {
+    let caa = caa.as_object();
+    let tous: Vec<(&String, &Value)> = caa.into_iter().flatten().collect();
+    let lignes = |choix: &dyn Fn(&Value) -> bool| -> String {
+        let choisis = tous.iter().filter(|(_, v)| choix(v));
+        choisis
+            .map(|(_, v)| format!("  {}\n", texte(&v["ligne"])))
+            .collect()
+    };
+    let mut t = String::new();
+    for (titre, l) in [
+        (
+            "Le DNS (CAA) interdit à Ruche de renouveler ces certificats. Remplacez par :",
+            lignes(&|v| v["bloque"] == true),
+        ),
+        (
+            "Une machine exposée, si elle était piratée, pourrait faire certifier vos sites à \
+             son nom. Pour l'empêcher, remplacez leurs enregistrements DNS CAA par :",
+            lignes(&|v| v["bloque"] != true && v["remplace"] == true),
+        ),
+        (
+            "Une machine exposée, si elle était piratée, pourrait faire certifier vos sites à \
+             son nom. Pour l'empêcher, ajoutez à votre DNS :",
+            lignes(&|v| v["remplace"] != true),
+        ),
+    ] {
+        if !l.is_empty() {
+            t += &format!("\n{titre}\n{l}");
+        }
+    }
+    t
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_caa_is_reported() {
+        assert_eq!(dns(&Value::Null), "");
+        assert_eq!(dns(&json!({})), "");
+        let site =
+            |remplace, bloque| json!({ "ligne": "L", "remplace": remplace, "bloque": bloque });
+        for (v, dit) in [
+            (site(false, false), "ajoutez à votre DNS :\n  L\n"),
+            (
+                site(true, false),
+                "remplacez leurs enregistrements DNS CAA par :\n  L\n",
+            ),
+            (site(true, true), "interdit à Ruche"),
+        ] {
+            let t = dns(&json!({ "site.test": v }));
+            assert!(t.contains(dit), "{t}");
+            assert_eq!(t.matches("  L\n").count(), 1, "{t}");
+        }
+    }
 
     #[test]
     fn machine_file_is_read_strictly() {
@@ -457,7 +602,26 @@ mod tests {
                 json!({ "nom": "ionos", "carte": "y", "temoin": true }),
             ]
         );
+        let m = machines(
+            "[machines.a]\ncarte = \"x\"\nentree = true\nrepartiteurs = [\"10.0.0.5\"]\n[machines.b]\ncarte = \"y\"\nentree = false\n",
+        );
+        let e: Vec<Value> = m.unwrap().iter().map(|m| m["entree"].clone()).collect();
+        assert_eq!(
+            e,
+            [
+                json!({ "exposee": true, "repartiteurs": ["10.0.0.5"] }),
+                json!({ "exposee": false, "repartiteurs": [] }),
+            ]
+        );
         for (source, dit) in [
+            (
+                "[machines.a]\ncarte = \"x\"\nrepartiteurs = [\"10.0.0.5\"]\n",
+                "entree = true",
+            ),
+            (
+                "[machines.a]\ncarte = \"x\"\nentree = true\nrepartiteurs = [\"lb\"]\n",
+                "adresses IP",
+            ),
             ("", "aucune table"),
             ("[machines]\n", "aucune table"),
             ("machine = 1\n", "`machine` inconnu"),
@@ -480,17 +644,17 @@ mod tests {
     #[test]
     fn table_shows_role_and_state() {
         let v = json!([
-            { "nom": "dsm01", "role": "maitre", "maitre": true, "copie": "vote", "ici": true, "presente": true, "version": "0.2.0" },
+            { "nom": "dsm01", "role": "maitre", "maitre": true, "copie": "vote", "ici": true, "presente": true, "entree": false, "version": "0.2.0" },
             { "nom": "pc", "role": "second", "copie": "vote", "presente": false, "vue_il_y_a": 10_900, "version": "0.2.0" },
-            { "nom": "ionos", "role": "temoin", "copie": "copie", "presente": true, "aller_retour_ms": 24, "version": "0.2.0" },
-            { "nom": "neuf", "role": "second", "copie": "attente", "souci": "elle a des services", "presente": false },
+            { "nom": "ionos", "role": "temoin", "copie": "copie", "presente": true, "aller_retour_ms": 24, "entree": true, "version": "0.2.0" },
+            { "nom": "neuf", "role": "second", "copie": "attente", "souci": "elle a des services", "presente": false, "entree": true, "repartiteurs": ["10.0.0.5"] },
         ]);
         let attendu = "\
-NOM    RÔLE    ÉTAT               COPIE       VERSION
-dsm01  maître  présent (ici)      vote        0.2.0
-pc     second  absent depuis 3 h  vote        0.2.0
-ionos  témoin  présent (24 ms)    sans voix   0.2.0
-neuf   second  absent             en attente  -
+NOM    RÔLE    ÉTAT               COPIE       ENTRÉE                VERSION
+dsm01  maître  présent (ici)      vote        cachée                0.2.0
+pc     second  absent depuis 3 h  vote        cachée                0.2.0
+ionos  témoin  présent (24 ms)    sans voix   Internet              0.2.0
+neuf   second  absent             en attente  répartiteur 10.0.0.5  -
 neuf n'a pas de copie de l'état : elle a des services
 ";
         assert!(tableau(&v).starts_with(attendu), "{}", tableau(&v));

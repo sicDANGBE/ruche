@@ -49,6 +49,15 @@ pub trait Sealer: Send + Sync {
     fn seal(&self, key: &ObjectKey, plaintext: &[u8]) -> Result<SecretSource, Locked>;
     /// Vrai tant que la clé maître est absente.
     fn is_locked(&self) -> bool;
+    /// Vrai si cette machine n'aura jamais la clé maître.
+    fn temoin(&self) -> bool {
+        false
+    }
+    /// Secrets, volumes et certificats que ses services attendent d'une autre
+    /// machine : des noms.
+    fn manque(&self) -> Vec<String> {
+        vec![]
+    }
     /// Prépare (et enregistre dans l'état) la clé du namespace avant un
     /// premier `seal`. Par défaut : rien à faire.
     fn prepare<'a>(
@@ -147,12 +156,15 @@ impl Refusals {
 
     /// Vrai si ce refus s'inscrit seul. Sinon il est compté, et le compte
     /// s'inscrit à la fin de la fenêtre : rien ne se perd en silence.
-    pub(crate) fn admit(ctx: &ApiContext, actor: &str) -> bool {
+    pub(crate) fn admit(ctx: &ApiContext, id: &Identity) -> bool {
         let me = &ctx.refusals;
         let mut seen = me.seen();
-        let e = seen
-            .entry(actor.to_owned())
-            .or_insert((Instant::now(), 0, 0));
+        // À part pour chaque origine : le compte dit d'où il vient.
+        let who = match &id.distance {
+            Some(d) => format!("{} {} {}", id.name, d.cle, d.adresse),
+            None => id.name.clone(),
+        };
+        let e = seen.entry(who.clone()).or_insert((Instant::now(), 0, 0));
         if e.2 == 0 && e.0.elapsed() >= me.window {
             *e = (Instant::now(), 0, 0);
         }
@@ -162,17 +174,17 @@ impl Refusals {
         }
         e.2 += 1;
         if e.2 == 1 {
-            let (ctx, actor, end) = (ctx.clone(), actor.to_owned(), e.0 + me.window);
+            let (ctx, id, end) = (ctx.clone(), id.clone(), e.0 + me.window);
             tokio::spawn(async move {
                 tokio::time::sleep_until(end.into()).await;
-                let omitted = ctx.refusals.seen().remove(&actor).map_or(0, |e| e.2);
+                let omitted = ctx.refusals.seen().remove(&who).map_or(0, |e| e.2);
                 let entry = AuditEntry {
                     at: std::time::SystemTime::now(),
-                    actor,
+                    actor: id.name.clone(),
                     action: "refus-omis".into(),
                     target: "plateforme".into(),
                     outcome: Outcome::Refus,
-                    details: Some(json!({ "omis": omitted })),
+                    details: crate::acces::origine(&id, Some(json!({ "omis": omitted }))),
                 };
                 if let Err(e) = ctx.audit.record(entry).await {
                     ruche_journal::error!("{e} (refus-omis : {omitted})");
@@ -194,6 +206,8 @@ pub struct ApiContext {
     pub sealer: Arc<dyn Sealer>,
     /// Seconds facteurs.
     pub mfa: Arc<crate::mfa::Mfa>,
+    /// Codes donnés à distance.
+    pub acces: Arc<crate::acces::Acces>,
     /// Clés de traçage.
     pub keys: Arc<crate::debug::TraceKeys>,
     /// Instances et sessions de débogage du nœud.
@@ -226,7 +240,7 @@ impl std::fmt::Debug for ApiContext {
 const PER_UID: u32 = 32;
 const TOTAL: u32 = 256;
 /// Temps laissé à un poste pour envoyer sa requête.
-const HEADERS: Duration = Duration::from_secs(10);
+pub(crate) const HEADERS: Duration = Duration::from_secs(10);
 /// Pause quand le système refuse une connexion (plus de descripteurs).
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// Réponse à une connexion de trop, sans même la lire.
@@ -402,7 +416,7 @@ pub(crate) async fn commit(
             action: action.to_owned(),
             target: target.to_owned(),
             outcome,
-            details,
+            details: crate::acces::origine(id, details),
         })
         .await
 }
@@ -426,7 +440,7 @@ pub(crate) async fn record(
             action: action.to_owned(),
             target: target.to_owned(),
             outcome,
-            details: None,
+            details: crate::acces::origine(id, None),
         })
         .await
 }
@@ -439,7 +453,7 @@ pub(crate) async fn note(
     target: &str,
     outcome: Outcome,
 ) {
-    if outcome == Outcome::Refus && !Refusals::admit(ctx, &id.name) {
+    if outcome == Outcome::Refus && !Refusals::admit(ctx, id) {
         return;
     }
     if let Err(e) = record(ctx, id, action, target, outcome).await {
@@ -468,7 +482,7 @@ fn object_json(key: &ObjectKey, revision: u64, o: &Object) -> Value {
 }
 
 /// Sert une requête et en garde trace dans les détails du journal.
-async fn logged(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<Body> {
+pub(crate) async fn logged(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<Body> {
     // Sans les paramètres. Lire le journal ne le remplit pas.
     let call = (req.uri().path() != "/v1/journal")
         .then(|| (format!("{} {}", req.method(), req.uri().path()), who().name));
@@ -491,20 +505,28 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         );
     };
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if let Err(r) = crate::acces::garde(ctx, id, req.method(), &segs).await {
+        return r;
+    }
     match (req.method().clone(), segs.as_slice()) {
-        (Method::GET, ["status"]) => json_body(
-            StatusCode::OK,
-            json!({
-                "revision": ctx.state.read().revision(),
-                "services": crate::services::overview(ctx, id),
-                "verrouille": ctx.sealer.is_locked(),
-                "reprise": ctx.sealer.reprise(),
-                "entree": ctx.operator.entree(),
-                "sauvegarde": ctx.noeuds.sauvegarde(),
-                "exposes": crate::secret::exposed(ctx, id),
-                "traces_effacables": crate::debug::erasable(ctx, id),
-            }),
-        ),
+        (Method::POST, ["acces"]) => crate::acces::ouvrir(ctx, id, req).await,
+        (Method::GET, ["status"]) => {
+            let services = crate::services::overview(ctx, id).await;
+            json_body(
+                StatusCode::OK,
+                json!({
+                    "revision": ctx.state.read().revision(),
+                    "services": services,
+                    "verrouille": ctx.sealer.is_locked() && !ctx.sealer.temoin(),
+                    "manque": ctx.sealer.manque(),
+                    "reprise": ctx.sealer.reprise(),
+                    "entree": ctx.operator.entree(),
+                    "sauvegarde": ctx.noeuds.sauvegarde(),
+                    "exposes": crate::secret::exposed(ctx, id),
+                    "traces_effacables": crate::debug::erasable(ctx, id),
+                }),
+            )
+        }
         (Method::GET, ["sante"]) => crate::services::health(ctx, id),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
@@ -517,11 +539,12 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::DELETE, ["noeuds", n]) => crate::noeud::evict(ctx, id, n).await,
         (Method::PUT, ["noeuds", "ordre"]) => crate::noeud::order(ctx, id, req).await,
         (Method::PUT, ["noeuds", n, "role"]) => crate::noeud::role(ctx, id, n, req).await,
+        (Method::PUT, ["noeuds", n, "entree"]) => crate::noeud::entrance(ctx, id, n, req).await,
         (Method::PUT, ["noeuds", n, "port"]) => crate::noeud::port(ctx, id, n, req).await,
         (Method::DELETE, ["rejoindre"]) => crate::noeud::cancel(ctx, id).await,
         (Method::POST, ["rejoindre"]) => crate::noeud::join(ctx, id, req).await,
         (Method::GET, ["audit"]) => crate::audit::list(ctx, id, &query).await,
-        (Method::GET, ["audit", "verify"]) => crate::audit::verify(ctx, id).await,
+        (Method::GET, ["audit", "verify"]) => crate::audit::verify(ctx, id, &query).await,
         (Method::POST, ["mfa", "enrolement"]) => crate::mfa::own(ctx, id, req, false).await,
         (Method::POST, ["mfa", "confirmation"]) => crate::mfa::own(ctx, id, req, true).await,
         (Method::POST, ["mfa", p, "invitation"]) => crate::mfa::admin(ctx, id, p, true).await,
@@ -572,6 +595,12 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
                 return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
             };
+            let key = crate::services::key(&ns, &name);
+            if verb_check(id, Verb::Read, &key).is_ok()
+                && let Some(r) = crate::services::ailleurs(ctx, &key, "ruche debug")
+            {
+                return r;
+            }
             match (method, *action) {
                 (Method::GET, "env") => crate::inspect::env(ctx, id, &ns, &name).await,
                 (Method::GET, "ps") => crate::inspect::ps(ctx, id, &ns, &name).await,
@@ -613,7 +642,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/port|/role]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/entree|/port|/role]], /v1/rejoindre",
             ),
         ),
     }
@@ -686,7 +715,10 @@ async fn record_change(
 ) -> Result<u64, TrailError> {
     let details = match object {
         Some(Object::Droit(d)) => json!({ "personne": d.person, "droits": d.rights }),
-        Some(Object::Personne(p)) => json!({ "uid": p.uid }),
+        Some(Object::Personne(p)) => {
+            let cles: Vec<String> = p.cles.iter().map(|c| c.empreinte()).collect();
+            json!({ "uid": p.uid, "cles": cles })
+        }
         // Ce que le profil d'image a laissé passer, à la demande du service.
         Some(Object::Service(_)) if !exceptions.is_empty() => json!({ "exceptions": exceptions }),
         Some(Object::Namespace(n)) => match level_change(ctx, key, n) {
@@ -802,6 +834,9 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     let mut object = loaded.object;
     let key = object.key();
     let target = key.to_string();
+    if let Err(r) = crate::acces::garde_objet(ctx, id, key.kind).await {
+        return r;
+    }
 
     let mut check = verb_check(id, Verb::Write, &key);
     if check.is_ok()
@@ -826,6 +861,10 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     let levels = |ctx: &ApiContext| ctx.state.read().chain(&key.namespace).len();
     let declared = levels(ctx);
     let mut refused = (ctx.validate)(&ctx.state.read(), &object);
+    if let Object::Service(s) = &object {
+        // Avant l'image : inutile de la tirer pour une machine inconnue.
+        refused.extend(placement(ctx, &mut s.clone()).err().map(|d| *d));
+    }
     let mut exceptions = vec![];
     match &mut object {
         _ if !refused.is_empty() => {}
@@ -883,7 +922,30 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             None,
         );
     }
+    if let Object::Service(s) = &mut object {
+        let avant = match placement(ctx, s) {
+            Ok(c) => c,
+            // Le cluster a changé depuis le premier contrôle.
+            Err(d) => return coded(StatusCode::CONFLICT, d.code, d.message, d.help.as_deref()),
+        };
+        warnings.extend(crate::placer::sans_machine(&ctx.state.read(), s));
+        warnings.extend(crate::placer::nom_coupe(&ctx.state.read(), s));
+        // Sans effet tant que la déclaration n'est pas écrite.
+        if let Some(c) = avant
+            && let Err(e) = ctx.state.write(c).await
+        {
+            return crate::noeud::ecriture_refusee(&e);
+        }
+    }
     put(ctx, id, "apply", object, exceptions, shown(warnings)).await
+}
+
+fn placement(
+    ctx: &ApiContext,
+    s: &mut ruche_config::ServiceSpec,
+) -> Result<Option<Command>, Box<ruche_config::Diagnostic>> {
+    let etat = ctx.state.read();
+    crate::placer::placer(&etat, &ctx.state.placement(&etat), s)
 }
 
 /// Écrit un objet déjà contrôlé : secrets chiffrés, trace, puis état.
@@ -934,6 +996,10 @@ pub(crate) async fn put(
     if let Err(e) = record_change(ctx, id, action, &key, Some(&object), &exceptions).await {
         return unavailable(&e);
     }
+    let cles = match &object {
+        Object::Personne(p) => Some((p.name.clone(), p.cles.clone())),
+        _ => None,
+    };
     let before = kept.then(|| ctx.state.read().get(&key).cloned()).flatten();
     if let Some(old) = &before
         && old.value == object
@@ -945,6 +1011,10 @@ pub(crate) async fn put(
     }
     match ctx.state.write(Command::Put(Box::new(object))).await {
         Ok(Applied::Put { revision }) => {
+            // Une clé retirée puis remise redemande un code.
+            if let Some((p, cles)) = &cles {
+                ctx.acces.oublier(p, cles);
+            }
             if let Some(old) = before
                 && let Err(e) =
                     crate::secret::still_exposed(ctx, &key, old.revision, revision).await
@@ -1132,6 +1202,9 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
         }
         last = match ctx.state.write(Command::Delete(key.clone())).await {
             Ok(Applied::Deleted { revision }) => {
+                if let Object::Personne(p) = &o {
+                    ctx.acces.oublier(&p.name, &[]);
+                }
                 ruche_journal::info!("{key} supprimé par {}", id.name);
                 json_body(
                     StatusCode::OK,

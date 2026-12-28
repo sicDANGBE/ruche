@@ -177,7 +177,8 @@ pub fn overlap(routes: &str) -> Option<String> {
         let (dev, dst) = (f.next()?, f.next()?);
         // Octets dans l'ordre du réseau, lus comme un entier petit-boutiste.
         let dst = u32::from_str_radix(dst, 16).ok()?.to_le_bytes();
-        (dst[..2] == [10, 88] && !dev.starts_with("rb-")).then(|| dev.to_owned())
+        (dst[..2] == [10, 88] && !dev.starts_with("rb-") && dev != "rt-essai")
+            .then(|| dev.to_owned())
     })
 }
 

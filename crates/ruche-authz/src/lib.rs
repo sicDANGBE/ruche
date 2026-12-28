@@ -65,6 +65,17 @@ pub struct Identity {
     pub grants: Vec<Grant>,
     /// Compte Unix d'où vient la demande.
     pub uid: Option<u32>,
+    /// D'où vient une demande à distance ; `None` : depuis la machine même.
+    pub distance: Option<Distance>,
+}
+
+/// Origine d'une demande à distance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Distance {
+    /// Empreinte de la clé utilisée.
+    pub cle: String,
+    /// Adresse d'où elle vient.
+    pub adresse: std::net::IpAddr,
 }
 
 /// Action demandée.

@@ -85,6 +85,7 @@ async fn banc_limite(rate_limit_per_ip: u32) -> Banc {
             path: "/".into(),
             http: HttpMode::Refuse,
             upstreams: vec![backend("A", Duration::ZERO).await],
+            machines: vec![],
         }],
         ..RouteTable::default()
     }));

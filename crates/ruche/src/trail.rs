@@ -73,6 +73,7 @@ impl CopiedTrail {
         let secret = self.secrets.resolve(ns, &t.secret).map_err(|e| {
             let why = match e {
                 SecretError::Missing => "absent",
+                SecretError::Awaited => "réservé aux machines de confiance",
                 SecretError::Locked => "illisible tant que Ruche est verrouillé",
             };
             format!("secret `{}` de `{ns}` {why}", t.secret)
@@ -145,6 +146,10 @@ impl Trail for CopiedTrail {
             },
             _ => Kept::Configuree,
         }
+    }
+
+    fn fichier(&self) -> Option<(std::path::PathBuf, u64)> {
+        self.file.fichier()
     }
 
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError> {

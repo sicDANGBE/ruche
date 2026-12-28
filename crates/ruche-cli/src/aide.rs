@@ -21,7 +21,7 @@ const GROUPS: [(&str, &[&str]); 6] = [
     ),
     (
         "Observer et dépanner",
-        &["status", "doctor", "logs", "debug"],
+        &["status", "doctor", "test", "logs", "debug"],
     ),
     (
         "Installer et démarrer",
@@ -36,7 +36,7 @@ const GROUPS: [(&str, &[&str]); 6] = [
         ],
     ),
     ("Sécurité", &["image", "harden", "audit", "mfa", "rekey"]),
-    ("Plusieurs machines", &["node", "join"]),
+    ("Plusieurs machines", &["cible", "cle", "node", "join"]),
     ("Aide", &["explain", "help", "completion"]),
 ];
 
@@ -148,6 +148,12 @@ pub fn parse() -> Cli {
         .try_get_matches()
         .and_then(|m| Cli::from_arg_matches(&m));
     match r {
+        Ok(c) if c.sur.is_some() && c.command.locale() => {
+            eprintln!(
+                "error[R1824]: cette commande ne s'emploie que sur la machine même\n   = aide : retirez `--sur`, ou connectez-vous à la machine"
+            );
+            std::process::exit(2);
+        }
         Ok(c) => c,
         Err(e) => match explain(&e) {
             Some(text) => {

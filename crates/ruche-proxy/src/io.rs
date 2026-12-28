@@ -2,7 +2,8 @@
 //! au type de transport attendu par Pingora.
 
 use std::fmt;
-use std::os::fd::{AsRawFd, RawFd};
+use std::net::SocketAddr;
+use std::os::fd::RawFd;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,55 +14,6 @@ use pingora_core::protocols::{
     TimingDigest, UniqueID, UniqueIDType,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
-
-/// Socket qui retient ce qu'on y lit, le temps de savoir à qui la confier.
-#[derive(Debug)]
-pub(crate) struct Ecoutee {
-    pub(crate) tcp: TcpStream,
-    pub(crate) lu: Option<Vec<u8>>,
-}
-
-impl AsyncRead for Ecoutee {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let avant = buf.filled().len();
-        let r = Pin::new(&mut self.tcp).poll_read(cx, buf);
-        if let Some(lu) = &mut self.lu {
-            lu.extend_from_slice(&buf.filled()[avant..]);
-        }
-        r
-    }
-}
-
-impl AsyncWrite for Ecoutee {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.tcp).poll_write(cx, buf)
-    }
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.tcp).poll_write_vectored(cx, bufs)
-    }
-    fn is_write_vectored(&self) -> bool {
-        self.tcp.is_write_vectored()
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.tcp).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.tcp).poll_shutdown(cx)
-    }
-}
 
 /// Flux accepté, avec l'empreinte de sa socket (adresse du client).
 pub(crate) struct Accepted<S> {
@@ -70,21 +22,17 @@ pub(crate) struct Accepted<S> {
     socket: Arc<SocketDigest>,
 }
 
-impl Accepted<()> {
-    /// Descripteur de la socket TCP, relevé avant que TLS ne l'enveloppe.
-    pub(crate) fn fd_of(tcp: &impl AsRawFd) -> RawFd {
-        tcp.as_raw_fd()
-    }
-}
-
 impl<S> Accepted<S> {
     /// `fd` : descripteur de la socket TCP sous-jacente, toujours ouverte
-    /// tant que `inner` vit (le flux TLS la possède).
-    pub(crate) fn with_fd(inner: S, fd: RawFd) -> Self {
+    /// tant que `inner` vit (le flux TLS la possède). `visiteur` : son adresse,
+    /// qui n'est pas celle de la socket après un relais.
+    pub(crate) fn new(inner: S, fd: RawFd, visiteur: SocketAddr) -> Self {
+        let socket = SocketDigest::from_raw_fd(fd);
+        let _ = socket.peer_addr.set(Some(visiteur.into()));
         Accepted {
             inner,
             id: fd,
-            socket: Arc::new(SocketDigest::from_raw_fd(fd)),
+            socket: Arc::new(socket),
         }
     }
 }

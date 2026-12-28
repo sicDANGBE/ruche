@@ -353,7 +353,7 @@ pub(crate) async fn refused(
     target: &str,
     details: Value,
 ) {
-    if !Refusals::admit(ctx, &id.name) {
+    if !Refusals::admit(ctx, id) {
         return;
     }
     let e = AuditEntry {
@@ -362,7 +362,7 @@ pub(crate) async fn refused(
         action: action.to_owned(),
         target: target.to_owned(),
         outcome: Outcome::Refus,
-        details: Some(details),
+        details: crate::acces::origine(id, Some(details)),
     };
     let done = if e.details.as_ref().is_some_and(|d| d["raison"] == "R1210") {
         ctx.audit.record(e).await
@@ -410,13 +410,18 @@ async fn request_key(
     let svc = service(ctx, ns, name)?;
     let instance = pick(ctx, &svc, body["instance"].as_str())?;
     traceable(&svc, &instance)?;
-    ctx.mfa
+    let telephone = ctx
+        .mfa
         .verify(person, body["code"].as_str().unwrap_or(""))
         .await
         .map_err(|e| Refusal {
             code: e.code(),
             response: e.response(),
         })?;
+    // À distance, ouvrir la session demanderait sinon un second code.
+    if let Some(d) = &id.distance {
+        ctx.acces.ouvrir(person, &d.cle, telephone);
+    }
     let failed = |e: String| refuse(StatusCode::SERVICE_UNAVAILABLE, "R1020", e, None);
     let (text, claims) = ctx
         .keys
