@@ -7,6 +7,7 @@ mod cle;
 mod complete;
 mod debug;
 mod ecoute;
+mod ensemble;
 mod explain;
 mod image;
 mod install;
@@ -34,7 +35,7 @@ use ruche_api::ApiClient;
 use ruche_config::{Kind, Severity, SourceMap};
 pub(crate) use ruche_core::utc;
 use ruche_journal::Level;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub use aide::parse;
 pub use cible::CibleAction;
@@ -169,15 +170,30 @@ pub enum Commande {
     Rekey,
     /// Envoie des fichiers d'objets (un fichier ou un dossier de *.toml).
     #[command(after_help = "Exemples :
-  ruche apply -f objets/ --dry-run   vérifie tout, n'envoie rien
-  ruche apply -f objets/web.toml")]
+  ruche apply -f objets/ --dry-run   vérifie les fichiers, n'envoie rien
+  ruche apply -f objets/web.toml
+  ruche apply -f objets/ --ensemble maison --dry-run   montre ce qui changerait
+  ruche apply -f objets/ --ensemble maison             tout, ou rien")]
     Apply {
         /// Fichier ou dossier.
         #[arg(short = 'f', long = "file", value_name = "FICHIER", value_hint = clap::ValueHint::AnyPath)]
         file: PathBuf,
-        /// Valide localement sans rien envoyer.
+        /// Valide localement sans rien envoyer. Avec `--ensemble`, demande à
+        /// Ruche ce qui serait créé, changé ou retiré, sans rien changer.
         #[arg(long)]
         dry_run: bool,
+        /// Envoie tout le dossier d'un coup, sous ce nom : à la moindre erreur,
+        /// rien ne change.
+        #[arg(long, value_name = "NOM")]
+        ensemble: Option<String>,
+        /// Supprime les objets de l'ensemble absents du dossier. Sans elle, ils
+        /// sont seulement signalés. Les données des volumes restent.
+        #[arg(long, requires = "ensemble")]
+        retirer: bool,
+        /// Prend les objets d'un autre ensemble. Sans `--ensemble`, les sort du
+        /// leur.
+        #[arg(long)]
+        prendre: bool,
     },
     /// Liste des objets, ou affiche le contenu d'un seul.
     #[command(after_help = "Exemples :
@@ -1020,7 +1036,22 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             exemple,
         } => explain::run(sujet.as_deref(), *tout, *exemple),
         Commande::Help { commande } => aide::print(commande),
-        Commande::Apply { file, dry_run } => apply(&api, file, *dry_run).await,
+        Commande::Apply {
+            file,
+            dry_run,
+            ensemble: Some(nom),
+            retirer,
+            prendre,
+        } => {
+            let options = json!({ "essai": dry_run, "retirer": retirer, "prendre": prendre });
+            ensemble::apply(&api, file, nom, options).await
+        }
+        Commande::Apply {
+            file,
+            dry_run,
+            prendre,
+            ..
+        } => apply(&api, file, *dry_run, *prendre).await,
         Commande::Get {
             kind,
             name,
@@ -1123,11 +1154,10 @@ fn fail(e: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
-    let list = match files(path) {
-        Ok(l) => l,
-        Err(e) => return fail(format!("{} : {e}", path.display())),
-    };
+/// Objets d'un fichier ou d'un dossier, avec ce que `depuis` y prend ailleurs.
+/// Faux si l'un d'eux n'a pas pu être lu : l'erreur est affichée.
+fn objects(path: &Path) -> Result<(Vec<(PathBuf, String)>, bool), ExitCode> {
+    let list = files(path).map_err(|e| fail(format!("{} : {e}", path.display())))?;
     let mut ok = true;
     let (mut ready, mut used) = (Vec::new(), std::collections::BTreeSet::new());
     for f in list {
@@ -1156,8 +1186,38 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
         ready.push((f, source));
     }
     // Un réglage pris par `depuis` peut finir par `.toml` : ce n'est pas un objet.
-    let object = |f: &Path| !f.canonicalize().is_ok_and(|f| used.contains(&f));
-    for (f, source) in ready.into_iter().filter(|(f, _)| object(f)) {
+    ready.retain(|(f, _)| !f.canonicalize().is_ok_and(|f| used.contains(&f)));
+    Ok((ready, ok))
+}
+
+/// Objet refusé par Ruche : diagnostics, ou code, erreur et aide.
+fn print_refusal(name: &str, body: &[u8]) {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    if v.get("diagnostics").is_some() {
+        print_diags(v.get("diagnostics"));
+        return;
+    }
+    let quoi = match v["code"].as_str() {
+        Some(c) => format!("error[{c}]"),
+        None => "erreur ".into(),
+    };
+    let dit = debug::printable(v["erreur"].as_str().unwrap_or("refusé"));
+    eprintln!("{quoi}: {name} : {dit}");
+    if let Some(h) = v["aide"].as_str() {
+        eprintln!("   = aide : {}", debug::printable(h));
+    }
+}
+
+async fn apply(api: &ApiClient, path: &Path, dry_run: bool, prendre: bool) -> ExitCode {
+    let (ready, mut ok) = match objects(path) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let url = match prendre {
+        true => "/v1/apply?prendre=1",
+        false => "/v1/apply",
+    };
+    for (f, source) in ready {
         if dry_run {
             let map = SourceMap::new(&f, &source);
             match ruche_config::load(&f, &source) {
@@ -1178,7 +1238,7 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
         }
         let name = f.display().to_string();
         let headers = [("x-ruche-file", name.as_str())];
-        let sent = api.request("POST", "/v1/apply", Some(source.into_bytes()), &headers);
+        let sent = api.request("POST", url, Some(source.into_bytes()), &headers);
         match patient(sent).await {
             Ok((200, body)) => {
                 let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -1191,20 +1251,7 @@ async fn apply(api: &ApiClient, path: &Path, dry_run: bool) -> ExitCode {
             }
             Ok((_, body)) => {
                 ok = false;
-                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                if v.get("diagnostics").is_some() {
-                    print_diags(v.get("diagnostics"));
-                } else {
-                    let quoi = match v["code"].as_str() {
-                        Some(c) => format!("error[{c}]"),
-                        None => "erreur ".into(),
-                    };
-                    let dit = debug::printable(v["erreur"].as_str().unwrap_or("refusé"));
-                    eprintln!("{quoi}: {name} : {dit}");
-                    if let Some(h) = v["aide"].as_str() {
-                        eprintln!("   = aide : {}", debug::printable(h));
-                    }
-                }
+                print_refusal(&name, &body);
             }
             Err(e) => return fail(e),
         }

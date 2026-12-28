@@ -1,7 +1,7 @@
 //! Ce que chaque machine fait tourner, demandé par le lien ; et la fin des
 //! changements de machine, écrite par le maître.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
 use std::time::Duration;
 
@@ -217,6 +217,7 @@ pub(super) async fn suivre(cluster: Weak<Cluster>) {
     let mut horloge = tokio::time::interval(Duration::from_secs(1).min(options().election / 5));
     horloge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut releve: Option<Instant> = None;
+    let mut vues = BTreeSet::new();
     let mut dite = None;
     let mut seuls = Vec::new();
     loop {
@@ -245,7 +246,11 @@ pub(super) async fn suivre(cluster: Weak<Cluster>) {
             ruche_journal::error!("{e}");
         }
         dite = r;
-        if releve.is_none_or(|t| t.elapsed() >= RELEVE) {
+        // Une machine qui arrive dit tout de suite ce qu'elle peut recevoir.
+        let reliees = c.reliees();
+        let nouvelle = !reliees.is_subset(&vues);
+        vues = reliees;
+        if nouvelle || releve.is_none_or(|t| t.elapsed() >= RELEVE) {
             c.relever_tout().await;
             releve = Some(Instant::now());
         }

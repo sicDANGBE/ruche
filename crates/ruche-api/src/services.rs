@@ -463,11 +463,11 @@ pub(crate) fn system_share(total: u64) -> u64 {
 }
 
 /// Les services lancés peuvent-ils demander ensemble plus que la machine n'a ?
-/// `state` a déjà la nouvelle déclaration. Dit seulement quand elle en promet
-/// davantage. Un avertissement
-/// et non un refus : une limite n'est pas toujours atteinte.
+/// `state` a déjà la nouvelle déclaration ; dit seulement quand elle en promet davantage
+/// qu'`avant`. Un avertissement et non un refus : une limite n'est pas toujours atteinte.
 pub(crate) fn overpromised(
     ctx: &ApiContext,
+    avant: &Store,
     state: &Store,
     new: &ServiceSpec,
 ) -> Option<Diagnostic> {
@@ -482,7 +482,7 @@ pub(crate) fn overpromised(
         }
         _ => ctx.operator.memory()?,
     };
-    let before = match stored(ctx, &key(&new.namespace, &new.name)) {
+    let before = match avant.get(&key(&new.namespace, &new.name)).map(|v| &v.value) {
         Some(Object::Service(s)) => s.resources.memory.0,
         _ => 0,
     };
@@ -491,10 +491,9 @@ pub(crate) fn overpromised(
         let Object::Service(s) = &v.value else {
             continue;
         };
-        if s.namespace == new.namespace && s.name == new.name {
-            continue;
-        }
-        if places.de(state, s).and_then(|p| p.machine) == sur
+        let autre = s.namespace != new.namespace || s.name != new.name;
+        if autre
+            && places.de(state, s).and_then(|p| p.machine) == sur
             && state.stopped(&s.namespace, &s.name).is_none()
         {
             others = others.saturating_add(s.resources.memory.0);

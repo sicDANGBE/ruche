@@ -112,6 +112,15 @@ pub(crate) fn placer(
     Ok(ecrire)
 }
 
+/// Ces ordres, à joindre à un envoi de plusieurs objets.
+pub(crate) fn blobs(ordres: Vec<Command>) -> Vec<(String, Vec<u8>)> {
+    let blobs = ordres.into_iter().filter_map(|c| match c {
+        Command::PutBlob { key, value } => Some((key, value)),
+        _ => None,
+    });
+    blobs.collect()
+}
+
 /// Machine d'un service que Ruche place.
 fn choix(
     etat: &Store,
