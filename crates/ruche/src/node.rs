@@ -343,7 +343,7 @@ pub const AMONTS: &str = "RUCHE_TEST_AMONTS";
 /// Dans les essais, sans conteneurs : le journal d'un service est le fichier
 /// `<données>/essai/<service>.log`, et une relance s'y écrit.
 #[derive(Debug)]
-pub struct OperateurEssai(pub std::path::PathBuf, pub String);
+pub struct OperateurEssai(pub std::path::PathBuf, pub String, pub Arc<StateNode>);
 
 /// Ce que dit [`AMONTS`] : où répond chaque service.
 fn amonts(liste: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -410,6 +410,18 @@ impl ruche_api::Operator for OperateurEssai {
         let nom = format!("{ns}/{service}");
         let a = amonts(&self.1).filter(|(n, _)| *n == nom);
         a.filter_map(|(_, a)| a.parse().ok()).collect()
+    }
+    fn certificats(&self) -> Vec<ruche_api::Certificat> {
+        let etat = self.2.read();
+        let noms = crate::edge::hosts(&etat, &self.2.placement(&etat));
+        let actifs = noms.into_iter().filter(|(_, marche)| *marche);
+        let sans = |(hote, _)| ruche_api::Certificat {
+            hote,
+            expire: None,
+            erreur: None,
+            prochain_essai: None,
+        };
+        actifs.map(sans).collect()
     }
     fn restart(&self, _: &NamespacePath, service: &Name) {
         let f = std::fs::OpenOptions::new()

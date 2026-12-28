@@ -6,6 +6,7 @@
 mod affichage;
 mod demon;
 mod disque;
+pub mod distant;
 mod essai_disque;
 mod essai_reseau;
 pub mod machine;
@@ -13,16 +14,18 @@ mod reseau;
 pub mod ronde;
 mod systeme;
 
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
 use ruche_cli::{DoctorArgs, TestAction};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use affichage::Ecran;
 use disque::Noyau;
+use distant::{Etat, Mot};
 use machine::Machine;
 
 /// Où chaque code est expliqué.
@@ -40,7 +43,7 @@ pub enum Gravite {
 
 /// Partie examinée. L'ordre est celui des causes : un disque en panne fait
 /// tomber le démon, puis les services.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
     Disque,
@@ -234,7 +237,11 @@ pub fn doctor(a: &DoctorArgs, socket: &Path) -> ExitCode {
         }
     };
     let mut b = examiner(&m, &a.data, &r, &noyau);
-    b.ranger(a.theme.as_deref().and_then(theme));
+    let garder = a.theme.as_deref().and_then(theme);
+    b.ranger(garder);
+    let autres = a.cluster.then(|| Autres::demander(socket, garder, &b));
+    let sortie = b.sortie(m.root);
+    let sortie = autres.as_ref().map_or(sortie, |a| a.sortie(sortie));
 
     let titre = titre();
     if let Some(p) = &a.rapport {
@@ -242,7 +249,11 @@ pub fn doctor(a: &DoctorArgs, socket: &Path) -> ExitCode {
             couleur: false,
             largeur: None,
         };
-        let texte = affichage::masquer(&format!("{titre}\n\n{}", nu.rendre(&b, true)));
+        let mut texte = format!("{titre}\n\n{}", nu.rendre(&b, true));
+        if let Some(a) = &autres {
+            texte += &a.rendre(nu, true);
+        }
+        let texte = affichage::masquer(&texte);
         // Jamais par-dessus un fichier existant.
         let f = std::fs::OpenOptions::new()
             .write(true)
@@ -257,10 +268,118 @@ pub fn doctor(a: &DoctorArgs, socket: &Path) -> ExitCode {
         println!(
             "  Domaines et adresses IP en sont retirés, pas les noms de vos services : relisez-le avant de l'envoyer."
         );
-        return ExitCode::from(b.sortie(m.root));
+        return ExitCode::from(sortie);
+    }
+    if let (true, Some(autres)) = (a.json, &autres) {
+        let tout = serde_json::json!({ "ici": b, "machines": autres.json() });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&tout).unwrap_or_default()
+        );
+        return ExitCode::from(sortie);
     }
     montrer(&b, &titre, a.json, a.detail, m.root);
-    ExitCode::from(b.sortie(m.root))
+    if let Some(autres) = &autres {
+        let texte = autres.rendre(ecran(), a.detail);
+        let _ = std::io::stdout().write_all(texte.as_bytes());
+    }
+    ExitCode::from(sortie)
+}
+
+/// Les autres machines, ou pourquoi on n'en sait rien.
+struct Autres(Result<Vec<(String, Etat)>, String>);
+
+impl Autres {
+    fn demander(socket: &Path, garder: Option<Theme>, ici: &Bilan) -> Self {
+        let mut r = distant::doctor(socket);
+        // Chaque machine connaît les services de toutes : une fois suffit.
+        let service = |c: &Constat| c.theme == Theme::Services;
+        let titres = ici.constats.iter().filter(|c| service(c));
+        let mut dits: BTreeSet<String> = titres.map(|c| c.titre.clone()).collect();
+        for (_, e) in r.iter_mut().flatten() {
+            if let Etat::Bilan(b) = e {
+                b.constats
+                    .retain(|c| !service(c) || dits.insert(c.titre.clone()));
+                b.ranger(garder);
+            }
+        }
+        Autres(r)
+    }
+
+    /// Le pire de toutes ; une machine qu'on n'a pas pu voir n'est pas saine.
+    fn sortie(&self, ici: u8) -> u8 {
+        let une = |e: &Etat| match e {
+            Etat::Bilan(b) => b.sortie(true),
+            Etat::Mot(Mot::Bien) => 0,
+            Etat::Mot(Mot::Avertissement) | Etat::Rien(_) => 1,
+            Etat::Mot(Mot::Probleme) => 2,
+        };
+        let pire = match &self.0 {
+            Ok(l) => l.iter().map(|(_, e)| une(e)).max().unwrap_or(0),
+            Err(_) => 1,
+        };
+        // 3 dit que rien n'a pu être vu ici : un problème ailleurs prime.
+        if pire == 0 || ici == 2 {
+            ici
+        } else {
+            pire.max(ici % 3)
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let l = match &self.0 {
+            Ok(l) => l,
+            Err(e) => return json!({ "erreur": e }),
+        };
+        let une = |(nom, e): &(String, Etat)| {
+            let v = match e {
+                Etat::Bilan(b) => json!({ "bilan": b }),
+                Etat::Mot(m) => json!({ "etat": m }),
+                Etat::Rien(e) => json!({ "erreur": e }),
+            };
+            (nom.clone(), v)
+        };
+        l.iter().map(une).collect::<serde_json::Map<_, _>>().into()
+    }
+
+    fn rendre(&self, e: Ecran, detail: bool) -> String {
+        let l = match &self.0 {
+            Ok(l) if l.is_empty() => return "\nAucune autre machine reliée.\n".into(),
+            Ok(l) => l,
+            Err(e) => return format!("\n? autres machines : {e}\n"),
+        };
+        let mut out = String::new();
+        for (nom, etat) in l {
+            out += &format!("\n{}\n\n", e.titre(nom));
+            match etat {
+                Etat::Bilan(b) => {
+                    out += &e.rendre(b, detail);
+                    if !b.constats.is_empty() {
+                        out += &format!("Que faire : `sudo ruche doctor`, sur {nom}.\n");
+                    }
+                }
+                Etat::Mot(m) => {
+                    out += &format!(
+                        "{} ; cette machine-ci est un témoin, le détail se lit sur {nom}.\n",
+                        m.texte()
+                    );
+                }
+                Etat::Rien(e) => out += &format!("? {e}\n"),
+            }
+        }
+        out
+    }
+}
+
+fn ecran() -> Ecran {
+    let out = std::io::stdout();
+    let sans = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let largeur = rustix::termios::tcgetwinsize(&out).ok();
+    Ecran {
+        couleur: out.is_terminal() && !sans,
+        largeur: largeur.map(|w| w.ws_col.into()).filter(|w| *w >= 40),
+    }
 }
 
 /// Écrit le bilan, pour un humain ou un script.
@@ -269,14 +388,7 @@ fn montrer(b: &Bilan, titre: &str, json: bool, detail: bool, root: bool) {
     let texte = if json {
         serde_json::to_string_pretty(b).unwrap_or_default() + "\n"
     } else {
-        let terminal = out.is_terminal();
-        let sans = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-        let largeur = rustix::termios::tcgetwinsize(&out).ok();
-        let e = Ecran {
-            couleur: terminal && !sans,
-            largeur: largeur.map(|w| w.ws_col.into()).filter(|w| *w >= 40),
-        };
-        let mut t = format!("{titre}\n\n{}", e.rendre(b, detail));
+        let mut t = format!("{titre}\n\n{}", ecran().rendre(b, detail));
         if !root {
             t += "Lancé sans root, ce contrôle ne voit pas tout : `sudo ruche doctor`\n";
         }
@@ -303,7 +415,9 @@ pub fn essayer(a: &TestAction, socket: &Path) -> ExitCode {
         return ExitCode::from(3);
     }
     let (complet, quand_meme, json, data) = match a {
-        TestAction::Reseau { json } => return essayer_reseau(&m, socket, *json),
+        TestAction::Reseau { json, cluster } => {
+            return essayer_reseau(&m, socket, *cluster, *json);
+        }
         TestAction::Disque {
             complet,
             quand_meme,
@@ -331,7 +445,7 @@ pub fn essayer(a: &TestAction, socket: &Path) -> ExitCode {
     }
 }
 
-fn essayer_reseau(m: &Machine, socket: &Path, json: bool) -> ExitCode {
+fn essayer_reseau(m: &Machine, socket: &Path, cluster: bool, json: bool) -> ExitCode {
     let r = match demander(socket) {
         Ok(r) => r,
         Err(e) => {
@@ -340,7 +454,9 @@ fn essayer_reseau(m: &Machine, socket: &Path, json: bool) -> ExitCode {
         }
     };
     let mut b = Bilan::default();
-    essai_reseau::examiner(m, &r, &mut b);
+    let autres = |l| distant::sites(socket, l);
+    let autres: essai_reseau::Autres<'_> = &autres;
+    essai_reseau::examiner(m, &r, cluster.then_some(autres), &mut b);
     b.ranger(None);
     montrer(&b, &format!("Réseau de {}", titre()), json, true, m.root);
     ExitCode::from(b.sortie(m.root))
@@ -370,6 +486,28 @@ mod tests {
         assert_eq!((b.constats.len(), b.non_vus.len()), (1, 0));
     }
 
+    #[test]
+    fn worst_machine_decides() {
+        let a = |l: Vec<Etat>| Autres(Ok(l.into_iter().map(|e| ("pc".to_owned(), e)).collect()));
+        assert_eq!(a(vec![]).sortie(1), 1);
+        assert_eq!(a(vec![Etat::Mot(Mot::Bien)]).sortie(3), 3);
+        assert_eq!(a(vec![Etat::Mot(Mot::Probleme)]).sortie(3), 2);
+        assert_eq!(a(vec![Etat::Rien("x".into())]).sortie(0), 1);
+        assert_eq!(a(vec![Etat::Rien("x".into())]).sortie(2), 2);
+        let mut b = Bilan::default();
+        b.constats
+            .push(Constat::new("R1601", Theme::Disque, "sdb").remede("local"));
+        let nu = Ecran {
+            couleur: false,
+            largeur: None,
+        };
+        let t = a(vec![Etat::Bilan(b)]).rendre(nu, false);
+        assert!(
+            t.contains("── pc") && t.contains("Que faire : `sudo ruche doctor`, sur pc"),
+            "{t}"
+        );
+    }
+
     /// Chaque code que `doctor` peut afficher a sa section dans le guide.
     #[test]
     fn every_code_is_in_the_guide() {
@@ -377,6 +515,7 @@ mod tests {
         let source = [
             include_str!("disque.rs"),
             include_str!("demon.rs"),
+            include_str!("distant.rs"),
             include_str!("essai_disque.rs"),
             include_str!("essai_reseau.rs"),
             include_str!("reseau.rs"),

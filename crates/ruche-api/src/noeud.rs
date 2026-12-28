@@ -287,6 +287,40 @@ pub struct NoeudVu {
     pub repartiteurs: Vec<IpAddr>,
 }
 
+/// Ce qu'on demande aux autres machines sur leur santé.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DemandeSante {
+    /// Le bilan de `ruche doctor`.
+    Doctor,
+    /// CPU, mémoire et problèmes en cours.
+    Mesure,
+    /// Joindre ces sites, comme un visiteur.
+    Sites(Vec<SiteAttendu>),
+}
+
+/// Site à joindre d'ailleurs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteAttendu {
+    /// Son nom.
+    pub hote: String,
+    /// SHA-256 du certificat servi, en hexadécimal ; `None` : aucun encore.
+    pub empreinte: Option<String>,
+}
+
+/// Réponse d'une autre machine. Son contenu n'a pas été vérifié.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SanteRecue {
+    /// La machine.
+    pub nom: String,
+    /// Elle a une adresse publique : elle voit les sites comme un visiteur.
+    pub dehors: bool,
+    /// Ce qu'elle a dit.
+    pub reponse: Option<Value>,
+    /// Pourquoi elle n'a rien dit.
+    pub erreur: Option<String>,
+}
+
 /// Le cluster, vu par l'API.
 pub trait Noeuds: Send + Sync {
     /// Carte de cette machine ; des adresses données sont retenues.
@@ -360,6 +394,10 @@ pub trait Noeuds: Send + Sync {
     /// que lui ; vide hors d'un cluster.
     fn etats(&self) -> BoxFuture<'_, BTreeMap<String, EtatRecu>> {
         Box::pin(async { BTreeMap::new() })
+    }
+    /// Demande leur santé à toutes les autres machines, en même temps.
+    fn sante(&self, _d: DemandeSante) -> BoxFuture<'_, Vec<SanteRecue>> {
+        Box::pin(async { Vec::new() })
     }
     /// Mémoire d'une machine, si elle l'a déjà dite.
     fn memoire(&self, _nom: &str) -> Option<u64> {
@@ -722,6 +760,28 @@ pub(crate) async fn port(
         n.port(nom, port).await
     })
     .await
+}
+
+/// `POST /v1/noeuds/sante` : ne change rien, mais fait travailler les autres.
+pub(crate) async fn health(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform()) {
+        return error(StatusCode::FORBIDDEN, r, None);
+    }
+    let d = match read_json(req).await {
+        Ok(v) => serde_json::from_value::<DemandeSante>(v),
+        Err(r) => return r,
+    };
+    let Ok(d) = d else {
+        return error(StatusCode::BAD_REQUEST, "demande illisible", None);
+    };
+    json_body(
+        StatusCode::OK,
+        json!({ "machines": ctx.noeuds.sante(d).await }),
+    )
 }
 
 /// `PUT /v1/noeuds/<nom>/entree`
