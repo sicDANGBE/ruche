@@ -85,6 +85,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-sante.md#essayer-le-réseau).
 - Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
   5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
+- `sudo ruche monitor` montre en direct ce que consomment la machine et chaque service (CPU,
+  mémoire, volumes, trafic, relances), avec leurs courbes sur 24 h.
+  [Guide](docs/guide-sante.md#suivre-la-consommation).
 - **Envoyer tout un dossier d'un coup, ou rien** : `ruche apply -f maison --ensemble maison`.
   Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
   `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est
