@@ -427,7 +427,7 @@ impl Env {
         let id = Identity {
             distance: Some(ruche_authz::Distance {
                 cle: name.into(),
-                adresse: "192.168.1.9".parse().unwrap(),
+                adresse: "192.168.1.9".into(),
             }),
             ..id
         };

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use ruche_api::{ApiClient, ClientError, Distant, Tuyau};
+use ruche_api::{ApiClient, Brute, ClientError, Distant, Tuyau};
 use ruche_core::Name;
 use ruche_lien::{Carte, Identite, completer_port, tls};
 use tokio::io::AsyncReadExt;
@@ -22,6 +22,8 @@ use crate::mfa::saisir;
 
 /// Attente d'une adresse avant d'essayer la suivante.
 const ESSAI: Duration = Duration::from_secs(4);
+/// Poignée de main à travers une autre machine.
+const TRAVERSEE: Duration = Duration::from_secs(10);
 
 /// Actions sur les cibles.
 #[derive(Debug, clap::Subcommand)]
@@ -33,12 +35,20 @@ pub enum CibleAction {
     Add {
         /// Nom à lui donner ici.
         nom: String,
-        /// Sa carte (`ruche1.…`).
-        carte: String,
+        /// Sa carte (`ruche1.…`). Avec `--par`, celle que l'autre machine
+        /// connaît suffit.
+        #[arg(required_unless_present = "par")]
+        carte: Option<String>,
         /// Où la joindre, `hôte:port` (30000 par défaut) ; répétable. Sans
         /// elle : les adresses privées de la carte.
         #[arg(long, value_name = "HÔTE:PORT")]
         adresse: Vec<String>,
+        /// Y aller à travers cette machine déjà retenue, reliée à elle dans le
+        /// cluster. `nom` est alors son nom dans le cluster. La machine du milieu ne
+        /// peut ni lire ni changer ce qui passe.
+        #[arg(long, value_name = "MACHINE", conflicts_with = "adresse",
+              add = clap_complete::ArgValueCandidates::new(crate::complete::cibles))]
+        par: Option<String>,
         /// Remplace la cible de ce nom.
         #[arg(long)]
         remplacer: bool,
@@ -56,6 +66,17 @@ struct Cible {
     nom: String,
     carte: Carte,
     adresses: Vec<String>,
+    /// Machine à traverser.
+    par: Option<String>,
+}
+
+impl Cible {
+    fn ou(&self) -> String {
+        match &self.par {
+            Some(p) => format!("par {p}"),
+            None => self.adresses.join(", "),
+        }
+    }
 }
 
 fn abime(e: impl std::fmt::Display) -> Refus {
@@ -97,6 +118,7 @@ fn cibles() -> Result<Vec<Cible>, Refus> {
                 nom: nom.to_owned(),
                 carte: carte.ok_or_else(|| abime(format!("carte de « {nom} » abîmée")))?,
                 adresses: a.map(str::to_owned).collect(),
+                par: texte("par").map(str::to_owned),
             })
         })
         .collect()
@@ -125,15 +147,19 @@ pub(crate) fn noms() -> Vec<String> {
     c.into_iter().map(|c| c.nom).collect()
 }
 
-pub(crate) fn run(action: Option<&CibleAction>) -> ExitCode {
+pub(crate) async fn run(cle: Option<&Path>, action: Option<&CibleAction>) -> ExitCode {
     let r = match action {
         None => lister(),
         Some(CibleAction::Add {
             nom,
             carte,
             adresse,
+            par,
             remplacer,
-        }) => ajouter(nom, carte, adresse, *remplacer),
+        }) => match par {
+            None => ajouter(nom, carte.as_deref().unwrap_or(""), adresse, *remplacer),
+            Some(par) => ajouter_par(nom, carte.as_deref(), par, cle, *remplacer).await,
+        },
         Some(CibleAction::Retirer { nom }) => retirer(nom),
     };
     match r {
@@ -148,12 +174,7 @@ fn lister() -> Result<(), Refus> {
         eprintln!("(aucune machine ; `ruche cible add <nom> <carte>` en retient une)");
     }
     for c in c {
-        println!(
-            "{}  {}  {}",
-            c.nom,
-            c.adresses.join(", "),
-            c.carte.cle.empreinte()
-        );
+        println!("{}  {}  {}", c.nom, c.ou(), c.carte.cle.empreinte());
     }
     Ok(())
 }
@@ -173,20 +194,8 @@ fn privees(c: &Carte) -> Vec<String> {
 }
 
 fn ajouter(nom: &str, carte: &str, adresses: &[String], remplacer: bool) -> Result<(), Refus> {
-    nom.parse::<Name>().map_err(|e| {
-        Refus::new(
-            "R1820",
-            format!("nom invalide : {e}"),
-            "par exemple `dsm01`",
-        )
-    })?;
-    let c = Carte::lire(carte).ok_or_else(|| {
-        Refus::new(
-            "R1820",
-            "carte abîmée ou incomplète",
-            "recopiez-la en entier : `ruche node carte` la donne sur la machine",
-        )
-    })?;
+    nommer(nom)?;
+    let c = lire_carte(carte)?;
     let mut a = Vec::new();
     for x in adresses {
         a.push(
@@ -204,11 +213,109 @@ fn ajouter(nom: &str, carte: &str, adresses: &[String], remplacer: bool) -> Resu
             "donnez-la : `--adresse 192.168.…`",
         ));
     }
+    let neuve = Cible {
+        nom: nom.to_owned(),
+        carte: c,
+        adresses: a,
+        par: None,
+    };
+    retenir(&neuve, carte, remplacer)
+}
+
+fn nommer(nom: &str) -> Result<(), Refus> {
+    let r = nom.parse::<Name>().map(drop);
+    r.map_err(|e| {
+        Refus::new(
+            "R1820",
+            format!("nom invalide : {e}"),
+            "par exemple `dsm01`",
+        )
+    })
+}
+
+fn lire_carte(carte: &str) -> Result<Carte, Refus> {
+    Carte::lire(carte).ok_or_else(|| {
+        Refus::new(
+            "R1820",
+            "carte abîmée ou incomplète",
+            "recopiez-la en entier : `ruche node carte` la donne sur la machine",
+        )
+    })
+}
+
+/// Machine du cluster, administrée à travers `par`.
+async fn ajouter_par(
+    nom: &str,
+    carte: Option<&str>,
+    par: &str,
+    cle: Option<&Path>,
+    remplacer: bool,
+) -> Result<(), Refus> {
+    nommer(nom)?;
+    let texte = match carte {
+        Some(c) => c.to_owned(),
+        None => carte_par(nom, &client(par, cle, false).await?, par).await?,
+    };
+    let neuve = Cible {
+        nom: nom.to_owned(),
+        carte: lire_carte(&texte)?,
+        adresses: vec![],
+        par: Some(directe(par)?.nom),
+    };
+    retenir(&neuve, &texte, remplacer)
+}
+
+/// Carte de `nom` selon le registre de la machine `par`.
+async fn carte_par(nom: &str, api: &ApiClient, par: &str) -> Result<String, Refus> {
+    let r = api.request("GET", "/v1/noeuds", None, &[]).await;
+    let (statut, corps) =
+        r.map_err(|e| Refus::new("R1820", e.to_string(), "donnez sa carte à la main"))?;
+    let v: serde_json::Value = serde_json::from_slice(&corps).unwrap_or_default();
+    if statut != 200 {
+        let dit = v["erreur"].as_str().unwrap_or("refus");
+        return Err(Refus::new(
+            "R1820",
+            format!(
+                "« {par} » ne donne pas la liste des machines : {}",
+                crate::debug::printable(dit)
+            ),
+            format!("donnez la carte à la main : `ruche cible add {nom} <carte> --par {par}`"),
+        ));
+    }
+    let noeuds = v["noeuds"].as_array().into_iter().flatten();
+    let trouvee = noeuds
+        .filter(|n| n["nom"] == nom)
+        .find_map(|n| n["carte"].as_str());
+    trouvee.map(str::to_owned).ok_or_else(|| {
+        Refus::new(
+            "R1820",
+            format!("« {par} » ne connaît pas de machine « {nom} »"),
+            format!("les noms du cluster : `ruche --sur {par} node`"),
+        )
+    })
+}
+
+/// Une cible jointe sans intermédiaire.
+fn directe(nom: &str) -> Result<Cible, Refus> {
+    let c = cibles()?.into_iter().find(|c| c.nom == nom);
+    let c = c.ok_or_else(|| inconnue(nom))?;
+    if let Some(p) = &c.par {
+        return Err(Refus::new(
+            "R1820",
+            format!("« {nom} » passe déjà par « {p} » : un seul intermédiaire à la fois"),
+            format!("donnez `--par {p}`"),
+        ));
+    }
+    Ok(c)
+}
+
+fn retenir(neuve: &Cible, carte: &str, remplacer: bool) -> Result<(), Refus> {
+    let nom = &neuve.nom;
     let mut doc = document()?;
-    let deja = cibles()?.into_iter().find(|x| x.nom == nom);
+    let deja = cibles()?.into_iter().find(|x| x.nom == *nom);
     if let Some(d) = deja
         && !remplacer
-        && (d.carte.cle != c.cle || d.adresses != a)
+        && (d.carte.cle != neuve.carte.cle || d.adresses != neuve.adresses || d.par != neuve.par)
     {
         return Err(Refus::new(
             "R1820",
@@ -219,7 +326,12 @@ fn ajouter(nom: &str, carte: &str, adresses: &[String], remplacer: bool) -> Resu
     let mut t = toml_edit::Table::new();
     let texte: String = carte.split_whitespace().collect();
     t["carte"] = toml_edit::value(texte);
-    t["adresses"] = toml_edit::value(a.iter().collect::<toml_edit::Array>());
+    match &neuve.par {
+        Some(p) => t["par"] = toml_edit::value(p),
+        None => {
+            t["adresses"] = toml_edit::value(neuve.adresses.iter().collect::<toml_edit::Array>())
+        }
+    }
     let tous = doc.entry("cibles").or_insert_with(|| {
         let mut t = toml_edit::Table::new();
         t.set_implicit(true);
@@ -227,8 +339,8 @@ fn ajouter(nom: &str, carte: &str, adresses: &[String], remplacer: bool) -> Resu
     });
     tous[nom] = t.into();
     ranger(&doc)?;
-    println!("✓ {nom} : {}", a.join(", "));
-    eprintln!("Empreinte : {}", c.cle.empreinte());
+    println!("✓ {nom} : {}", neuve.ou());
+    eprintln!("Empreinte : {}", neuve.carte.cle.empreinte());
     eprintln!("Essayez : ruche --sur {nom} status");
     Ok(())
 }
@@ -266,8 +378,49 @@ pub(crate) async fn client(
     let c = cibles()?.into_iter().find(|c| c.nom == nom);
     let cible = c.ok_or_else(|| inconnue(nom))?;
     let moi = cle::prete(choisie, muet).await?;
+    let par = match &cible.par {
+        Some(p) => {
+            let p = directe(p)?;
+            let tls = config(&moi, &p)?;
+            let p = Lointaine {
+                cible: p,
+                tls,
+                par: None,
+            };
+            Some(ApiClient::distant(Arc::new(p)))
+        }
+        None => None,
+    };
     let tls = config(&moi, &cible)?;
-    Ok(ApiClient::distant(Arc::new(Lointaine { cible, tls })))
+    Ok(ApiClient::distant(Arc::new(Lointaine { cible, tls, par })))
+}
+
+/// Rôle de `nom` d'après `par`, où elle doit avoir cette clé.
+async fn temoin(par: &ApiClient, c: &Cible) -> Option<bool> {
+    let (_, b) = par.request("GET", "/v1/noeuds", None, &[]).await.ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
+    let mut n = v["noeuds"].as_array()?.iter();
+    let n = n.find(|n| n["nom"] == c.nom.as_str())?;
+    (n["empreinte"] == c.carte.cle.empreinte()).then(|| n["role"] == "temoin")
+}
+
+/// Refuse d'envoyer des parts de la clé maître à une machine qui n'en a pas
+/// l'usage : piratée, elle peut se dire verrouillée pour les obtenir.
+pub(crate) async fn garder_les_parts(nom: &str, choisie: Option<&Path>) -> Result<(), Refus> {
+    let c = cibles()?.into_iter().find(|c| c.nom == nom);
+    let cible = c.ok_or_else(|| inconnue(nom))?;
+    let Some(milieu) = &cible.par else {
+        return Ok(());
+    };
+    let par = client(milieu, choisie, false).await?;
+    if temoin(&par, &cible).await == Some(false) {
+        return Ok(());
+    }
+    Err(Refus::new(
+        "R1804",
+        format!("« {milieu} » ne connaît pas « {nom} » comme machine de confiance"),
+        "un témoin n'a jamais besoin des parts de la clé maître. S'il les demande, méfiez-vous-en",
+    ))
 }
 
 fn config(moi: &Identite, c: &Cible) -> Result<TlsConnector, Refus> {
@@ -284,6 +437,8 @@ fn config(moi: &Identite, c: &Cible) -> Result<TlsConnector, Refus> {
 struct Lointaine {
     cible: Cible,
     tls: TlsConnector,
+    /// Machine à traverser.
+    par: Option<ApiClient>,
 }
 
 impl std::fmt::Debug for Lointaine {
@@ -311,7 +466,12 @@ impl Lointaine {
         let muette = |e: std::io::Error| Echec::Muette(format!("{a} : {e}"));
         let tcp = TcpStream::connect(a).await.map_err(muette)?;
         let _ = tcp.set_nodelay(true);
-        let mut s = self.tls.connect(tls::nom(), tcp).await.map_err(|e| {
+        self.entrer(tcp, a).await
+    }
+
+    /// Poignée de main avec la machine de la carte, et personne d'autre.
+    async fn entrer<S: Tuyau + 'static>(&self, s: S, a: &str) -> Result<Box<dyn Tuyau>, Echec> {
+        let mut s = self.tls.connect(tls::nom(), s).await.map_err(|e| {
             if autre_machine(&e) {
                 Echec::Autre
             } else {
@@ -323,6 +483,45 @@ impl Lointaine {
         match s.read_exact(&mut b).await {
             Ok(_) => Ok(Box::new(s)),
             Err(_) => Err(Echec::Refusee),
+        }
+    }
+
+    /// À travers une autre machine, qui ne voit passer que des octets chiffrés.
+    async fn traverser(&self, par: &ApiClient) -> Result<Box<dyn Tuyau>, ClientError> {
+        let nom = &self.cible.nom;
+        let milieu = self.cible.par.as_deref().unwrap_or_default();
+        let chemin = format!("/v1/noeuds/{nom}/passage");
+        let tuyau = match par.session(&chemin, &serde_json::Value::Null).await? {
+            Ok(t) => t,
+            Err((_, v)) => {
+                let dit = |k: &str| crate::debug::printable(v[k].as_str().unwrap_or(""));
+                let r = Refus::new(
+                    if v["code"] == "R1806" {
+                        "R1806"
+                    } else {
+                        "R1821"
+                    },
+                    format!("« {milieu} » ne mène pas à « {nom} » : {}", dit("erreur")),
+                    match dit("aide") {
+                        a if a.is_empty() => format!("mettez Ruche à jour sur « {milieu} »"),
+                        a => a,
+                    },
+                );
+                return Err(ClientError::Distant(r.to_string()));
+            }
+        };
+        let r = tokio::time::timeout(TRAVERSEE, self.entrer(tuyau, milieu)).await;
+        match r.unwrap_or_else(|_| Err(Echec::Muette("sans réponse".into()))) {
+            Ok(s) => Ok(s),
+            Err(Echec::Muette(e)) => Err(ClientError::Distant(
+                Refus::new(
+                    "R1821",
+                    format!("« {nom} » n'a pas répondu à travers « {milieu} » ({e})"),
+                    "sa version de Ruche est trop ancienne, son administration à distance est fermée (`--admin non`), ou elle ne connaît encore aucune clé",
+                )
+                .to_string(),
+            )),
+            Err(e) => Err(self.dire(e)),
         }
     }
 
@@ -354,6 +553,9 @@ impl Lointaine {
 impl Distant for Lointaine {
     fn joindre(&self) -> BoxFuture<'_, Result<Box<dyn Tuyau>, ClientError>> {
         Box::pin(async {
+            if let Some(par) = &self.par {
+                return self.traverser(par).await;
+            }
             let mut pire = Echec::Muette("aucune adresse".into());
             for a in &self.cible.adresses {
                 let r = tokio::time::timeout(ESSAI, self.essayer(a)).await;
@@ -377,6 +579,22 @@ impl Distant for Lointaine {
         Box::pin(async {
             let demande = format!("Code du téléphone pour « {} » : ", self.cible.nom);
             saisir(&demande).await.filter(|c| !c.is_empty())
+        })
+    }
+
+    fn relais(&self) -> Option<&str> {
+        self.cible.par.as_deref()
+    }
+
+    fn attester<'a>(&'a self, defi: &'a str, grave: bool) -> BoxFuture<'a, Brute> {
+        Box::pin(async move {
+            let chemin = format!("/v1/noeuds/{}/attestation", self.cible.nom);
+            let corps = serde_json::json!({ "defi": defi, "grave": grave }).to_string();
+            let Some(par) = &self.par else {
+                return Err(ClientError::Distant("aucune machine n'atteste".into()));
+            };
+            par.request("POST", &chemin, Some(corps.into_bytes()), &[])
+                .await
         })
     }
 }

@@ -470,6 +470,14 @@ fn a_person_may_have_keys_instead_of_an_account() {
         assert_eq!(codes(&d), ["R1105"], "{l}");
     }
     assert!(load(String::new()).is_err(), "ni compte ni clé");
+    load(format!("robot = true\ncles = [\"{a}\"]\n")).unwrap();
+    for l in [
+        "uid = 1001\n".into(),
+        format!("uid = 1001\ncles = [\"{a}\"]\n"),
+    ] {
+        let d = load(format!("robot = true\n{l}")).unwrap_err();
+        assert_eq!(codes(&d), ["R1106"], "{l}");
+    }
 }
 
 #[test]

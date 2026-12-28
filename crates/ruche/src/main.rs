@@ -20,6 +20,7 @@ mod keyring;
 mod node;
 mod operate;
 mod people;
+mod premier;
 mod remise;
 mod routes;
 mod sante;
@@ -98,6 +99,11 @@ fn main() -> ExitCode {
         // Lancée par l'unité avant `server` : un binaire qui ne la connaît pas ne
         // sait pas non plus protéger la clé que systemd lui rendrait.
         Some("__reprise") => return ExitCode::SUCCESS,
+        // Lancée par `ruche install` sur le programme de l'entrée en marche.
+        Some("__empreinte") => {
+            println!("{}", entree::EMPREINTE);
+            return ExitCode::SUCCESS;
+        }
         _ => {}
     }
     let reserve = ruche_reprise::Reserve::recevoir();
@@ -138,7 +144,10 @@ fn main() -> ExitCode {
             Commande::Install(a) => install::install(a, &cli.socket).await,
             Commande::Update(a) => install::update::update(a).await,
             Commande::Uninstall(a) => install::remove::uninstall(a),
-            Commande::Init { data } => daemon::init(data).await,
+            Commande::Init { data, .. } => {
+                let ici = std::path::Path::new("/var/lib/ruche");
+                daemon::init(data.as_deref().unwrap_or(ici)).await
+            }
             Commande::Server {
                 data,
                 sans_conteneurs,

@@ -25,6 +25,8 @@ use vue::Vue;
 pub const COMPTE: &str = "ruche-entree";
 /// Réglage de `ruche` qui met l'entrée à part : chemin du socket.
 pub const VARIABLE: &str = "RUCHE_ENTREE";
+/// Ce dont cette entrée est faite : code, bibliothèques et unité. Voir `build.rs`.
+pub const EMPREINTE: &str = env!("RUCHE_EMPREINTE_ENTREE");
 /// Début du nom des vues dans la réserve.
 const VUE: &str = "vue-";
 

@@ -32,6 +32,18 @@ fn problems(v: &Value) -> usize {
     }
 }
 
+/// Les deux services de la machine ; rien si `ruche` sert lui-même les visiteurs.
+fn deux(v: &Value) -> Option<&'static str> {
+    match v["entree"].as_bool()? {
+        true => Some("ruche        : en marche\nruche-entree : en marche, reçoit les visiteurs"),
+        false => Some(
+            "ruche        : en marche\n\
+             ⚠ ruche-entree : ne répond pas, les visiteurs risquent de ne pas entrer\n  \
+             voir `sudo ruche doctor`",
+        ),
+    }
+}
+
 /// Plantages passés, et ce qu'il faudra faire au prochain.
 fn reprise(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -69,6 +81,9 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
         return json(&v);
     }
     println!("Ruche : état à la révision {}", v["revision"]);
+    if let Some(l) = deux(&v) {
+        println!("{l}");
+    }
     if v["verrouille"].as_bool() == Some(true) {
         println!("⚠ verrouillé : les secrets sont inaccessibles, lancez `ruche unlock`");
     }

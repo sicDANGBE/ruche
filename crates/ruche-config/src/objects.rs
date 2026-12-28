@@ -674,6 +674,9 @@ pub struct PersonneSpec {
     /// Clés publiques pour administrer à distance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cles: Vec<CleAdmin>,
+    /// Programme : modifie sans code du téléphone, avec `membre` seulement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub robot: bool,
 }
 
 /// Droit accordable.

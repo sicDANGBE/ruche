@@ -35,6 +35,7 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
         "Service.probe_timing.restart_after",
         neuf("relance_apres", 2),
     ),
+    ("Personne.robot", neuf("robot", 2)),
 ];
 
 const fn neuf(champ: &'static str, niveau: u32) -> Nouveaute {

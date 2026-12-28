@@ -4,8 +4,6 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use ruche_reprise::Reserve;
 use tokio::net::{TcpListener, TcpStream};
@@ -16,10 +14,9 @@ use crate::accueil::accepter;
 use crate::certs::tls_port_config;
 use crate::cidr::Cidr;
 use crate::https::directe;
+use crate::instances::delai;
 use crate::porche::{HANDSHAKE_TIMEOUT, Octets, Origine, Porche, Visite};
 use crate::table::TlsRoute;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Écoutes des portes TLS dédiées, alignées sur la table.
 #[derive(Debug)]
@@ -145,16 +142,14 @@ impl Porche {
             .await
             .map_err(|_| "poignée de main trop longue")?
             .map_err(|e| e.to_string())?;
-        let n = route.upstreams.len();
-        let start = self.tour.fetch_add(1, Ordering::Relaxed);
-        for i in 0..n {
-            let addr = route.upstreams[(start + i) % n];
-            if let Ok(Ok(mut up)) =
-                tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
-            {
+        let essais = self.instances.ordre(&route.upstreams);
+        for (i, &addr) in essais.iter().enumerate() {
+            let attente = delai(essais.len() - i);
+            if let Ok(Ok(mut up)) = tokio::time::timeout(attente, TcpStream::connect(addr)).await {
                 let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
                 return Ok(());
             }
+            self.instances.muette(addr);
         }
         Err("aucune instance joignable".into())
     }

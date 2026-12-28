@@ -42,10 +42,13 @@ Avec le script, elles se placent après `-s --` : `… | sudo sh -s -- --taille 
 | `--https`, `--http` | adresses d'écoute, `0.0.0.0:443` et `0.0.0.0:80` sinon |
 | `--acme-contact mailto:…` | adresse prévenue par Let's Encrypt |
 | `--miroir registre=url` | miroir de registre, répétable |
+| `--rejoindre CARTE` | relie la machine à un cluster, sans rien afficher de secret |
+| `--admin CLÉ` | machine neuve : sa clé maître se crée ensuite depuis votre poste |
 
 Sans terminal (cloud-init, script), tout est installé sauf la clé maître : ses parts
 finiraient dans un journal, sur le disque qu'elles protègent. Terminez par
-`sudo ruche install` dans un terminal.
+`sudo ruche install` dans un terminal, ou donnez dès le départ `--admin` ou `--rejoindre` :
+[installer sans SSH](guide-acces-distant.md#installer-une-machine-sans-ssh).
 
 ## Mettre à jour
 
@@ -68,9 +71,10 @@ jour qu'elle : `sudo ruche completion --mettre-a-jour`, puis ouvrez un nouveau t
 Si Ruche était verrouillé, ou plus ancien que cette possibilité, elle demande 2 parts de la clé
 **avant** de toucher à quoi que ce soit, et les vérifie.
 
-Les données, les réglages et les conteneurs restent. Les ports restent ouverts : les visiteurs
-qui arrivent pendant le redémarrage attendent un instant, et une réponse de plus d'une seconde
-peut être coupée. `ruche update` ne revient jamais à une version plus ancienne.
+Les données, les réglages et les conteneurs restent. Les sites restent ouverts. Si
+[l'entrée des visiteurs](#deux-services-sur-la-machine) a changé, elle redémarre aussi : les visiteurs
+attendent un instant, et une réponse de plus d'une seconde peut être coupée. `ruche update` ne
+revient jamais à une version plus ancienne.
 
 - **Jusqu'à la 0.3.0, `ruche update` n'existe pas** : relancez la commande d'installation, elle
   fait la même mise à jour. Elle marche toujours.

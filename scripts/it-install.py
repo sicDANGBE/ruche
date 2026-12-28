@@ -13,6 +13,7 @@ import base64
 import glob
 import gzip
 import hashlib
+import hmac
 import http.client
 import http.server
 import io
@@ -391,6 +392,17 @@ def entree(parts):
     print(f"-- mémoire propre : {etat['RssAnon'].strip()}")
 
 
+def telecharger(port):
+    """Commence une réponse de `ABSENCE` + 8 secondes."""
+    c = ["curl", "-sS", "-H", "Host: essai.test", "-o", "/dev/null", "-w", "%{http_code} %{size_download}"]
+    return subprocess.Popen([*c, f"http://127.0.0.1:{port}/cgi-bin/long"], stdout=subprocess.PIPE, text=True)
+
+
+def entier(long):
+    recu = long.communicate(timeout=ABSENCE + 60)[0]
+    assert recu == f"200 {(ABSENCE + 8) * 65536}", recu
+
+
 def sans_ruche(port):
     print("== `ruche` arrêté : les sites, les noms et un long téléchargement continuent")
     vu = glob.glob("/proc/[0-9]*/root/tmp/vu")[0]
@@ -399,9 +411,7 @@ def sans_ruche(port):
         with open(vu, encoding="utf-8") as f:
             return f.read().split()
 
-    long = subprocess.Popen(
-        ["curl", "-sS", "-H", "Host: essai.test", "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
-         f"http://127.0.0.1:{port}/cgi-bin/long"], stdout=subprocess.PIPE, text=True)  # fmt: skip
+    long = telecharger(port)
 
     def arret():
         sh("systemctl stop ruche")
@@ -412,7 +422,7 @@ def sans_ruche(port):
         assert len(noms) > ABSENCE / 3 and set(noms) == {"ok"}, noms
 
     assert visiter(port, arret) == []
-    assert long.communicate(timeout=60)[0] == f"200 {(ABSENCE + 8) * 65536}"
+    entier(long)
 
     print("== l'entrée plante aussi, `ruche` toujours arrêté : elle retrouve ses réglages")
     planter_entree()
@@ -429,6 +439,7 @@ def survie(parts):
     assert visiter(port, relancer) == []
     attendre("Ruche déverrouillé", ouvert, 30)
     entree(parts)
+    assert "ruche-entree : en marche" in sh("ruche status")
     gardes = sh("systemd-analyze fdstore ruche-entree")
     assert "tcp-127.0.0.1_443" in gardes and f"tcp-0.0.0.0_{port}" in gardes and "udp-" in gardes, gardes
 
@@ -550,7 +561,7 @@ def diagnostic(parts):
     print("-- entrée arrêtée")
     sh("systemctl stop ruche-entree; systemctl start ruche")
     attendre("le démon répond", repond)
-    doctor("R1611", "R1614")
+    doctor("R1611", "R1615")
     sh("systemctl stop ruche; systemctl start ruche-entree")
     sh("systemctl start ruche")
     attendre("le démon répond", repond)
@@ -559,6 +570,96 @@ def diagnostic(parts):
     sh("rm -f /tmp/sante.txt; ruche doctor --rapport /tmp/sante.txt", None)
     assert os.stat("/tmp/sante.txt").st_mode & 0o777 == 0o600
     assert pid() == avant
+
+
+def effacer():
+    t = terminal("ruche uninstall --effacer-donnees")
+    t.expect("Tapez")
+    t.sendline("effacer")
+    fin(t)
+    assert not os.path.exists(IMG) and not os.path.exists(BIN)
+
+
+def code_du_telephone(secret):
+    compteur = (int(time.time()) // 30).to_bytes(8, "big")
+    h = hmac.new(base64.b32decode(secret + "=" * (-len(secret) % 8)), compteur, "sha1").digest()
+    n = int.from_bytes(h[h[-1] & 15 :][:4], "big") & 0x7FFFFFFF
+    return f"{n % 10**6:06}"
+
+
+def sans_ssh(ligne, dossier):
+    """Le poste est ici un simple dossier personnel, avec sa clé."""
+    poste = "/tmp/poste"
+    os.makedirs(f"{poste}/run", mode=0o700)
+    ruche = f"{dossier}/ruche-{platform.machine()}"
+    env = f"env -u SUDO_USER HOME={poste} XDG_CONFIG_HOME={poste}/config XDG_RUNTIME_DIR={poste}/run {ruche}"
+    phrase = "quatre mots sans rapport\n"
+    cle = re.search(r"ruche-cle1\.\S+", sh(f"{env} cle creer", 0, phrase))[0]
+    sh(f"{env} cle ouvrir", 0, phrase)
+
+    print("== machine neuve mise en route depuis le poste")
+    base = f"{ligne} {HTTPS} --taille 2G --allow-unencrypted-disk"
+    assert "carte d'une machine" in sh(f"{base} --admin ruche1.abc", 2)
+    r = sh(f"{base} --admin {cle}")
+    print(r)
+    assert "part " not in r
+    ajout = re.search(r"ruche (cible add (\S+) \S+)", r)
+    nom = ajout[2]
+    empreinte = re.search(r"cette empreinte : (\S+)", r)[1]
+    assert empreinte in sh(f"{env} {ajout[1]}")
+    r = sh(f"{env} --sur {nom} status 2>&1", 1)
+    assert "R1807" in r, r
+    assert "attend sa clé" in sh("ruche doctor", 2)
+    t = terminal("ruche install")
+    assert ajout[1] in fin(t).replace("\r\n", "\n"), "relancer sur place continue d'attendre"
+    t = terminal(f"{env} --sur {nom} init --personne alice")
+    parts = []
+    for i in (1, 2, 3):
+        t.expect(rf"part {i} : (\S+)")
+        parts.append(t.match[1])
+    t.expect("rangées")
+    t.sendline("")
+    t.expect(r"secret  : (\S+)")
+    secret = t.match[1]
+    t.expect("Code affiché")
+    t.sendline(code_du_telephone(secret))
+    assert "est prête" in fin(t)
+    assert "verrouillé" not in sh(f"{env} --sur {nom} status")
+    assert "alice" in sh("ruche get personne")
+    assert not any(p in sh("cat /var/lib/ruche/audit.log; journalctl -u ruche") for p in [*parts, secret])
+    assert "a déjà sa clé maître" in sh(f"{base} --admin {cle}", 1)
+    attendre("entrée à part reliée", lambda: "R1615" not in sh("ruche doctor", None))
+    assert demon("ruche-entree")
+    effacer()
+
+    print("== machine neuve qui rejoint un cluster, sans terminal")
+    ip = sh("hostname -I").split()[0]
+    maitre = f"{ruche} --socket /tmp/maitre.sock"
+    parts = re.findall(r"part \d : (\S+)", sh(f"{ruche} init --data /tmp/maitre"))
+    p = subprocess.Popen(
+        f"exec {maitre} server --data /tmp/maitre --sans-conteneurs --admin non --https {ip}:8443 --http 127.0.0.1:8088",
+        shell=True,
+    )
+    try:
+        attendre("maître démarré", lambda: "révision" in sh(f"{maitre} status", None))
+        sh(f"{maitre} unlock", 0, "\n".join(parts[:2]))
+        carte = sh(f"{maitre} node carte --adresse {ip}:8443").split()[0]
+        assert "abîmée" in sh(f"{base} --rejoindre ruche1.abc", 1) and not os.path.exists(IMG)
+        ouverte = base.replace(HTTPS, f"--https {ip}:443")
+        r = sh(f"{ouverte} --rejoindre {carte}")
+        print(r)
+        assert "part " not in r
+        sienne = re.search(r"node add <nom> (\S+)", r)[1]
+        sh(f"{maitre} node add vps {sienne} --temoin")
+        attendre("relié", lambda: "vps" in sh("ruche node", None))
+        assert demon("ruche-entree")
+        assert "vps" in sh(f"{ouverte} --rejoindre {carte}"), "relancer ne change rien"
+        r = sh(f"ruche install {HTTPS.replace('127.0.0.1', ip).replace(':443', ':444')}", 0, "")
+        assert "à jour" in r and "unlock" not in r, r
+    finally:
+        p.terminate()
+        p.wait()
+    effacer()
 
 
 def main():
@@ -639,10 +740,19 @@ def main():
     assert "ne revient pas en arrière" in sh(f"{url} ruche update 0.0.1", 1)
     assert sh(f"sha256sum {BIN}") == empreinte and pid() == avant
     publier()
-    assert "déverrouillé" in sh(f"{url} ruche update", 0, "")
+    portier, long = demon("ruche-entree"), telecharger(8880)
+    maj = lambda: sh(f"{url} ruche update", 0, "")
+    assert visiter(8880, maj) == []
+    assert demon("ruche-entree") == portier, "entrée relancée alors qu'elle n'a pas changé"
+    entier(long)
     assert sh(f"sha256sum {BIN}") != empreinte and not verrouille() and pid() == avant
     assert not os.path.exists("/usr/local/bin/.ruche-update")
     assert open(CONF, encoding="utf-8").read() == conf
+
+    print("== une unité modifiée relance l'entrée")
+    sh("echo '# autre' >> /etc/systemd/system/ruche-entree.service")
+    assert "déverrouillé" in sh("ruche install", 0, "")
+    assert demon("ruche-entree") not in (0, portier)
 
     print("== agrandir sans redémarrer")
     depuis = sh("systemctl show -p ActiveEnterTimestamp ruche")
@@ -691,11 +801,9 @@ def main():
     taille_imposee()
 
     print("== retrait complet")
-    t = terminal("ruche uninstall --effacer-donnees")
-    t.expect("Tapez")
-    t.sendline("effacer")
-    fin(t)
-    assert not os.path.exists(IMG) and not os.path.exists(BIN)
+    effacer()
+
+    sans_ssh(ligne, dossier)
     print("\n✓ tout est passé")
 
 
