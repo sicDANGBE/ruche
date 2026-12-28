@@ -1,6 +1,6 @@
-# Ruche nœud unique, sous systemd avec l'unité livrée. Certificat obtenu par
+# Ruche nœud unique, sous systemd avec ses deux unités livrées, comme `ruche install`. Certificat obtenu par
 # ACME auprès de Pebble (serveur de test, arrêté avant les mesures).
-# Chargé par run.sh ; attend /usr/local/bin/ruche et $BENCH/ruche.service.
+# Chargé par run.sh ; attend /usr/local/bin/ruche et $BENCH/ruche{,-entree}.service.
 
 PEBBLE_VERSION=v2.10.3
 PEBBLE_SHA256=8578a9b335afb8ead81b2b536116010b65f27fee2fb32dbf5288aa7e91e2d203
@@ -32,9 +32,13 @@ platform_install() {
 JSON
 
   install -m 0644 "$BENCH/ruche.service" /etc/systemd/system/ruche.service
+  install -m 0644 "$BENCH/ruche-entree.service" /etc/systemd/system/ruche-entree.service
+  useradd --system --user-group --no-create-home --home-dir / --shell /usr/sbin/nologin ruche-entree
   mkdir -p /etc/systemd/system/ruche.service.d
-  cat > /etc/systemd/system/ruche.service.d/banc.conf <<CONF
+  # L'entrée ne démarre que si ce fichier la demande.
+  cat > /etc/systemd/system/ruche.service.d/reglages.conf <<CONF
 [Service]
+Environment=RUCHE_ENTREE=/run/ruche/entree.sock
 ExecStart=
 ExecStart=/usr/local/bin/ruche server --data $DATA --acme-annuaire https://localhost:14000/dir --acme-racine /opt/pebble/minica.pem
 CONF
@@ -45,14 +49,14 @@ CONF
 
 # Démarrage complet, déverrouillage compris (2 parts gardées pour le banc seulement).
 platform_start() {
-  systemctl start ruche
+  systemctl start ruche ruche-entree
   wait_until 120 ruche status
   head -n 2 "$SHARES" | ruche unlock >/dev/null
 }
 
 # Arrêt complet : le démon et tous les conteneurs.
 platform_stop() {
-  systemctl stop ruche
+  systemctl stop ruche ruche-entree
   for cg in /sys/fs/cgroup/ruche/*/; do
     [ -d "$cg" ] && echo 1 > "$cg/cgroup.kill"
   done

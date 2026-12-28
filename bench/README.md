@@ -74,7 +74,7 @@ Variables utiles :
   le réseau passe par un proxy qui intercepte TLS.
 
 `qemu.sh` compile `ruche` et `measure` en statique, démarre la VM, y copie
-`bench/`, le binaire et `packaging/ruche.service`, lance `run.sh` dans la VM et
+`bench/`, le binaire et les deux unités de `packaging/`, lance `run.sh` dans la VM et
 rapatrie les CSV dans `bench/results/<date>/` :
 
 - `<plateforme>-platform-<n>.csv`, `<plateforme>-services-<n>.csv` :
