@@ -59,7 +59,7 @@ sudo ruche update
 | `ruche update --verifier` | dit s'il y en a une plus récente, sans rien modifier |
 | `sudo ruche update 0.4.1` | passe à cette version |
 
-1. Elle télécharge le programme et compare son empreinte SHA-256.
+1. Elle télécharge le programme et vérifie qu'il est signé par une clé que Ruche connaît déjà.
 2. Elle remplace le binaire et la complétion, et redémarre Ruche, qui revient déverrouillé.
 
 La complétion suit pour bash, et pour zsh ou fish si vous l'y avez installée. Pour ne mettre à
@@ -81,13 +81,16 @@ ancienne.
 - Depuis un script, si des parts sont nécessaires : envoyez-en 2 sur l'entrée de
   `ruche update`, une par ligne.
 - `--rester-verrouille` fait oublier la clé : les sites sont coupés jusqu'à `ruche unlock`.
-- Revenir à une version plus ancienne : lancez son `ruche install`. Remplacer le seul
+- Revenir à une version plus ancienne : `sudo systemctl stop ruche`, puis son `ruche install`, puis
+  `sudo ruche unlock`. Sans l'arrêt, revenir à la 0.3.0 fait planter systemd, et il faut éteindre la
+  machine. Remplacer le seul
   binaire ne suffit pas, Ruche refuserait de démarrer.
 - Une installation faite par le playbook Ansible ou à la main se met à jour de la même façon.
 - Le téléchargement ne passe pas par un proxy HTTP.
 
-L'empreinte protège d'un téléchargement abîmé, pas d'un compte GitHub piraté : les
-versions ne sont pas encore signées.
+`ruche update` refuse donc un programme déposé par un compte GitHub piraté. **La première
+installation**, par `curl`, compare seulement une empreinte prise au même endroit : elle
+protège d'un téléchargement abîmé, pas d'un compte piraté.
 
 ## Sur un PC ou chez un hébergeur
 
