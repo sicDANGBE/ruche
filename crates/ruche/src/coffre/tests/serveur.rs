@@ -534,11 +534,26 @@ async fn lost_cluster_comes_back_on_one_machine() {
 /// reviennent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cluster_state_wins() {
+    volumes_d_un_cluster(false).await;
+}
+
+/// Un `ruche rekey` depuis la dernière copie : le `ruche.cle` du disque ne s'ouvre plus
+/// avec la clé maître en service, l'état du cluster a la bonne enveloppe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volumes_come_back_after_a_later_rekey() {
+    volumes_d_un_cluster(true).await;
+}
+
+async fn volumes_d_un_cluster(rekey: bool) {
     let e = Essais::new().await;
     e.garni("site", "bonjour").await;
     e.garni("vivant", "vieux").await;
     e.etat_copie().await;
     let c = e.contenu(None).await;
+    if rekey {
+        let neuves = e.env.ring.rekey_begin(&e.env.shares[..2]).unwrap();
+        e.env.ring.rekey_confirm(&neuves[..2]).await.unwrap();
+    }
 
     // Depuis la copie : le cluster a repris les services, l'un sans ses volumes.
     e.en_cluster().await;

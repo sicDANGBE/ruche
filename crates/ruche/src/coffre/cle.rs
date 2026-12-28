@@ -1,11 +1,12 @@
 //! Clé de copie : le mot de passe des dépôts de sauvegarde d'une machine.
 //!
 //! Une clé au hasard par machine, enveloppée par la clé maître dans l'état
-//! (`coffre/cle/<machine>`, puis `coffre/cle/<machine>/<n>` pour son dépôt n). Le mot de passe en est dérivé et n'est écrit nulle
-//! part. L'enveloppe est aussi posée dans chaque dépôt, dans `ruche.cle` : si
-//! tout a brûlé sauf le disque, 2 parts suffisent.
+//! (`coffre/cle/<machine>`, puis `coffre/cle/<machine>/<n>` pour son dépôt n). Le mot
+//! de passe en est dérivé et n'est écrit nulle part. L'enveloppe est aussi posée dans
+//! chaque dépôt, dans `ruche.cle` : si tout a brûlé sauf le disque, 2 parts suffisent.
 //!
-//! `ruche rekey` change l'enveloppe, jamais la clé : le mot de passe reste.
+//! `ruche rekey` change l'enveloppe, jamais la clé : le mot de passe reste. Une clé
+//! remplacée reste dans l'état : elle rouvre les copies d'avant.
 
 use std::io;
 use std::path::Path;

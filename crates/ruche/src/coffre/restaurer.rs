@@ -20,10 +20,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ruche_api::{Live, Restauration, sans_copie};
+use ruche_api::{Live, MotDePasse, Restauration, sans_copie};
 use ruche_coffre::{Instantane, NonCopie};
 use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec};
-use ruche_core::human;
+use ruche_core::{Name, human};
 use ruche_debug::trame::Trame;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -38,6 +38,7 @@ use super::service::{
     nom_depot, nom_machine, refus, refusee, rien, tube,
 };
 use super::{Echec, cle};
+use crate::keyring;
 
 /// Retard d'un disque au-delà duquel il passe après les autres.
 const RETARD: u64 = 6 * 3600;
@@ -274,8 +275,18 @@ impl Coupure {
 pub(super) struct Depuis {
     /// Son disque.
     pub(super) disque: DisqueSpec,
-    /// Le dépôt d'où un serveur entier revient ; sinon, celui de cette machine.
-    pub(super) source: Option<Source>,
+    pub(super) depot: Ou,
+}
+
+/// Quel dépôt de ce disque.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Ou {
+    /// Celui où cette machine copie.
+    Ici,
+    /// Un d'avant `ruche sauvegarde cle --renouveler`, par son numéro.
+    Ancien(u64),
+    /// Celui d'où un serveur entier revient.
+    Serveur(Source),
 }
 
 /// Une copie choisie.
@@ -317,6 +328,18 @@ impl Prete {
 /// Vrai si l'erreur vient de l'arrêt, et non de la copie ou du disque.
 pub(super) fn coupee(e: &Echec) -> bool {
     matches!(e.code.as_str(), "R1725" | "R1730")
+}
+
+fn cle_fermee() -> Echec {
+    Echec::new(
+        "R1728",
+        "la clé de ce dépôt ne s'ouvre pas avec les parts d'aujourd'hui",
+    )
+}
+
+/// Vrai si c'est tout le disque qui ne se lit pas, et pas seulement ce dépôt.
+fn illisible(e: &Echec) -> bool {
+    !matches!(e.code.as_str(), "R1703" | "R1726" | "R1728")
 }
 
 /// Vrai si une autre copie ne ferait pas mieux.
@@ -591,12 +614,14 @@ impl Coffre {
         if r.annuler {
             return self.revenir(&s, poste, &mut coupure, &place).await;
         }
-        let candidats = self.candidats(&s, r)?.into_iter();
-        let ici_meme = |disque| Depuis {
-            disque,
-            source: None,
+        let disques = self.candidats(&s, r)?;
+        // Les anciens dépôts après tous les autres : leurs copies sont plus vieilles.
+        let anciens = disques.iter().flat_map(|d| self.anciens(d));
+        let ici = |disque: &DisqueSpec| Depuis {
+            disque: disque.clone(),
+            depot: Ou::Ici,
         };
-        let candidats = candidats.map(ici_meme).collect();
+        let candidats = disques.iter().map(ici).chain(anciens).collect();
         let prete = self.preparer(&s, r, candidats, None, poste, &mut coupure);
         let prete = prete.await?;
         self.accorder(&s, prete, poste, &mut coupure, &place).await
@@ -691,6 +716,53 @@ impl Coffre {
         }
     }
 
+    /// Les anciens dépôts à chercher sur ce disque : ceux dont l'état a la clé. Le
+    /// processus dira lesquels y sont.
+    fn anciens(&self, d: &DisqueSpec) -> Vec<Depuis> {
+        let Ok(ici) = self.ici_id() else {
+            return vec![];
+        };
+        let state = self.state.read();
+        let fiche = Fiche::lire(&state, &d.name);
+        // Pas encore de copie sous la clé neuve : c'est encore lui, `Ou::Ici`.
+        let dernier = |n: &u64| fiche.id.is_some() && fiche.machine == ici && fiche.numero == *n;
+        let anciens = keyring::anciens_depots(&state, ici).into_iter();
+        let anciens = anciens.filter(|n| !dernier(n)).map(|n| Depuis {
+            disque: d.clone(),
+            depot: Ou::Ancien(n),
+        });
+        anciens.collect()
+    }
+
+    /// Le mot de passe d'un dépôt, d'après l'état et le `ruche.cle` qu'il porte. Faux
+    /// si ce n'est qu'un essai : le dépôt est peut-être celui d'une autre machine.
+    async fn mot_du_depot(
+        &self,
+        ou: &Ou,
+        source: &Source,
+        sur_disque: &[u8],
+    ) -> Result<(MotDePasse, bool), Echec> {
+        let verrou = |_| Echec::new("R1400", "Ruche est verrouillé");
+        let c = self.keyring.copie(self.ici_id()?).await.map_err(verrou)?;
+        let etat = || {
+            let a = self.keyring.copie_ancienne(source.machine, source.numero)?;
+            cle::deriver(&a.maitre, &a.cle).ok()
+        };
+        let disque = || {
+            let (_, k) = cle::lire(sur_disque).ok()?;
+            cle::deriver(&c.maitre, &k).ok()
+        };
+        // Le numéro d'une machine d'ailleurs peut être celui d'une autre d'ici : son
+        // disque d'abord. Il ne suit pas un `ruche rekey` fait depuis ; l'état, si.
+        let mot = match ou {
+            Ou::Serveur(_) => disque()
+                .map(|m| (m, true))
+                .or_else(|| Some((etat()?, false))),
+            Ou::Ici | Ou::Ancien(_) => etat().or_else(disque).map(|m| (m, true)),
+        };
+        mot.ok_or_else(cle_fermee)
+    }
+
     /// Ouvre un dépôt pour le relire, sans attendre la fin d'une copie.
     async fn relire(
         &self,
@@ -701,9 +773,18 @@ impl Coffre {
     ) -> Result<Enfant, Echec> {
         let ici = self.ici_id()?;
         let d = &depuis.disque;
-        let source = match &depuis.source {
-            Some(s) => s.clone(),
-            None => self.depot_d_ici(d, ici)?,
+        let source = match &depuis.depot {
+            Ou::Serveur(s) => s.clone(),
+            Ou::Ici => self.depot_d_ici(d, ici)?,
+            Ou::Ancien(numero) => {
+                let Lieu::Vm { dossier, .. } = &d.lieu;
+                Source {
+                    dossier: dossier.into(),
+                    machine: ici,
+                    numero: *numero,
+                    id: String::new(),
+                }
+            }
         };
         let tour = self.file(&format!("lecture {}", d.name)).lock_owned().await;
         let mission = Mission {
@@ -731,41 +812,65 @@ impl Coffre {
             Ok(Nouvelle::Cle(c)) => c,
             r => return Err(refus(r)),
         };
-        let verrou = |_| Echec::new("R1400", "Ruche est verrouillé");
-        let c = self.keyring.copie(ici).await.map_err(verrou)?;
-        // Clé renouvelée, sans copie depuis : ce dépôt garde la sienne.
-        let courante = source.machine == ici && c.numero == source.numero;
-        let enveloppe = match courante && depuis.source.is_none() {
-            true => Ok(c.cle),
-            false => cle::lire(&sur_disque).map(|(_, cle)| cle).map_err(|_| ()),
-        };
-        let mot = enveloppe.and_then(|k| cle::deriver(&c.maitre, &k).map_err(|_| ()));
-        let mot = mot.map_err(|()| {
-            Echec::new(
-                "R1728",
-                format!(
-                    "disque « {} » : la clé de ce dépôt ne s'ouvre pas avec les parts d'aujourd'hui",
-                    d.name
-                ),
-            )
-        })?;
+        let (mot, sur) = self
+            .mot_du_depot(&depuis.depot, &source, &sur_disque)
+            .await?;
         let ouvrir = Ordre::Ouvrir(Ouvrir {
             mot_de_passe: mot.to_string(),
             cle: vec![],
             generation: 0,
-            attendu: Some(source.id),
+            // D'un ancien, l'état n'a que la clé : elle suffit à le reconnaître.
+            attendu: Some(source.id).filter(|id| !id.is_empty()),
         });
         e.dire(&ouvrir).await?;
         drop(ouvrir);
         match e.lire().await {
             Ok(Nouvelle::Pret(_)) => Ok(e),
-            r => Err(refus(r)),
+            r => match refus(r) {
+                x if x.code == "R1703" && !sur => Err(cle_fermee()),
+                x => Err(x),
+            },
         }
     }
 
     async fn copies(&self, d: &Depuis, service: &str) -> Result<(Vec<Instantane>, u64), Echec> {
         let mut e = self.relire(d, Usage::Lire, vec![], None).await?;
         lister(&mut e, service).await
+    }
+
+    /// Les copies d'un service sur ce disque, anciens dépôts compris, de la plus
+    /// ancienne à la plus récente.
+    async fn toutes(&self, d: &DisqueSpec, service: &str) -> Result<Lues, Echec> {
+        let ici = Depuis {
+            disque: d.clone(),
+            depot: Ou::Ici,
+        };
+        let (mut l, mut manque) = (Lues::default(), None);
+        match self.copies(&ici, service).await {
+            Ok(lues) => (l.copies, l.abimees) = lues,
+            Err(e) if illisible(&e) => return Err(e),
+            Err(e) => manque = Some(e),
+        }
+        for a in self.anciens(d) {
+            match self.copies(&a, service).await {
+                Ok((copies, abimees)) => {
+                    l.copies.extend(copies);
+                    l.abimees += abimees;
+                }
+                // Il n'est pas sur ce disque.
+                Err(e) if e.code == "R1703" => {}
+                Err(e) => l.pannes.push(format!("un ancien dépôt : {}", e.texte)),
+            }
+        }
+        match manque {
+            Some(e) if l.copies.is_empty() => return Err(e),
+            // Rien copié depuis `cle --renouveler`, ou jamais.
+            Some(e) if e.code == "R1726" => {}
+            Some(e) => l.pannes.push(format!("le dépôt en service : {}", e.texte)),
+            None => {}
+        }
+        l.copies.sort_by_key(|i| (i.date, i.id));
+        Ok(l)
     }
 
     /// Les copies de ces services dans ce dépôt, ouvert une seule fois.
@@ -832,15 +937,30 @@ impl Coffre {
         coupure: &mut Coupure,
     ) -> Result<Prete, Echec> {
         let service = nom(&r.service);
-        let mut alertes = vec![];
+        // Avec le disque où une copie n'était pas, si c'est tout ce qu'il y a à en dire.
+        let mut alertes: Vec<(Option<Name>, String)> = vec![];
+        let garder = |p: &mut Prete, dites: Vec<(Option<Name>, String)>| {
+            // Trouvée dans un autre dépôt du même disque : elle y est donc.
+            let ici = Some(p.choisie.depuis.disque.name.clone());
+            let dites = dites.into_iter().filter(|(d, _)| *d != ici);
+            p.alertes.extend(dites.map(|(_, t)| t));
+        };
+        // Disques dont rien ne se lit : leurs anciens dépôts non plus.
+        let mut muets = vec![];
         // La meilleure à défaut : quelque chose y manque.
         let mut partielle: Option<Prete> = None;
         let mut derniere: Option<Echec> = None;
         for depuis in candidats {
             let d = &depuis.disque;
-            poste
-                .avis(format!("lecture du disque « {} »", d.name))
-                .await;
+            let ancien = matches!(depuis.depot, Ou::Ancien(_));
+            if ancien && muets.contains(&d.name) {
+                continue;
+            }
+            let quoi = match ancien {
+                true => "lecture d'un ancien dépôt du disque",
+                false => "lecture du disque",
+            };
+            poste.avis(format!("{quoi} « {} »", d.name)).await;
             let essai = async {
                 let (copies, abimees) = coupure.sous(self.copies(&depuis, &service)).await?;
                 let copies = jusque(copies, avant);
@@ -873,7 +993,7 @@ impl Coffre {
                         d.name, p.revenu.manquants_total
                     );
                     poste.avis(&texte).await;
-                    alertes.push(texte);
+                    alertes.push((None, texte));
                     if partielle.as_ref().is_none_or(|a| p.trous() < a.trous()) {
                         partielle = Some(p);
                     }
@@ -882,16 +1002,22 @@ impl Coffre {
                     }
                 }
                 Ok(mut p) => {
-                    p.alertes.extend(alertes);
+                    garder(&mut p, alertes);
                     self.retard(&mut p, &service);
                     return Ok(p);
                 }
                 // Ce qui est prêt l'emporte sur toute autre panne.
                 Err(e) if coupee(&e) || partielle.is_none() && definitive(&e) => return Err(e),
+                // Pas sur ce disque, ou pas cette copie : rien à en dire.
+                Err(e) if ancien && matches!(&*e.code, "R1703" | "R1726") => {}
                 Err(e) => {
+                    if illisible(&e) {
+                        muets.push(d.name.clone());
+                    }
                     let texte = format!("disque « {} » : {}", d.name, e.texte);
                     poste.avis(&texte).await;
-                    alertes.push(texte);
+                    let absente = (e.code == "R1726").then(|| d.name.clone());
+                    alertes.push((absente, texte));
                     // « Aucune copie ici » ne cache pas une vraie panne.
                     if derniere.as_ref().is_none_or(|a| a.code == "R1726") {
                         derniere = Some(e);
@@ -901,7 +1027,7 @@ impl Coffre {
         }
         match partielle {
             Some(mut p) => {
-                p.alertes.extend(alertes);
+                garder(&mut p, alertes);
                 self.retard(&mut p, &service);
                 Ok(p)
             }
@@ -909,7 +1035,10 @@ impl Coffre {
                 let e = derniere.unwrap_or_else(|| Echec::new("R1726", "aucune copie"));
                 match alertes.len() {
                     0 | 1 => Err(e),
-                    _ => Err(Echec::new(&e.code, alertes.join(" ; "))),
+                    _ => {
+                        let tout: Vec<_> = alertes.into_iter().map(|(_, t)| t).collect();
+                        Err(Echec::new(&e.code, tout.join(" ; ")))
+                    }
                 }
             }
         }
@@ -1709,14 +1838,11 @@ impl Coffre {
         };
         let mut lus = vec![];
         for d in disques {
-            let depuis = Depuis {
-                disque: d.clone(),
-                source: None,
-            };
-            let mut v = match self.copies(&depuis, &service).await {
-                Ok((copies, abimees)) => json!({
-                    "copies": copies.iter().rev().map(|i| montrer(i, 0)).collect::<Vec<_>>(),
-                    "abimees": abimees,
+            let mut v = match self.toutes(&d, &service).await {
+                Ok(l) => json!({
+                    "copies": l.copies.iter().rev().map(|i| montrer(i, 0)).collect::<Vec<_>>(),
+                    "abimees": l.abimees,
+                    "pannes": l.pannes,
                 }),
                 Err(e) => refusee(&e),
             };
@@ -1739,6 +1865,16 @@ pub(super) async fn lister(e: &mut Enfant, service: &str) -> Result<(Vec<Instant
             r => return Err(refus(r)),
         }
     }
+}
+
+/// Ce qu'un disque a d'un service, tous dépôts confondus.
+#[derive(Default)]
+struct Lues {
+    copies: Vec<Instantane>,
+    /// Copies illisibles, tous services confondus.
+    abimees: u64,
+    /// Dépôts qui ne se lisent pas.
+    pannes: Vec<String>,
 }
 
 /// Les copies commencées avant cette heure ; toutes sans elle.

@@ -407,11 +407,20 @@ async fn a_rekey_on_its_way_does_not_bring_back_a_renewed_copy_key() {
     d.un.unlock(&neuves[..2]).unwrap();
     assert_eq!(cle::tests::mot_de_passe(&d.un, 1).await.unwrap(), mot);
     tient(&d, 1, &mot, &neuves).await;
-    // L'ancienne, remise sous son ancien nom, n'entre pas dans une copie de l'état.
+    // L'ancienne ne sert plus, mais rouvre toujours l'ancien dépôt.
+    assert_eq!(anciens_depots(&d.un.state.read(), 1), [1]);
+    let ancien = |ring: &Keyring| {
+        let c = ring.copie_ancienne(1, 1).unwrap();
+        cle::deriver(&c.maitre, &c.cle).unwrap()
+    };
+    assert!(ancien(&d.un) == vieux && ancien(&d.deux) == vieux);
+    // Dans une copie de l'état, celle en service n'entre pas.
     let c = d.un.copie(1).await.unwrap();
     assert_eq!(c.numero, 2);
     let etat = d.un.pour_copie(1, 2).unwrap();
-    assert_eq!(etat.cles(COPIE), Vec::<String>::new());
+    assert_eq!(etat.cles(COPIE), ["coffre/cle/1"]);
     let etat = depuis_copie(etat, 1, &c.maitre, &c.cle).unwrap();
-    assert_eq!(etat.cles(COPIE), ["coffre/cle/1/2"]);
+    assert_eq!(etat.cles(COPIE), ["coffre/cle/1", "coffre/cle/1/2"]);
+    let ancienne = WrappedKey::from_bytes(etat.blob("coffre/cle/1").unwrap()).unwrap();
+    assert_eq!(cle::deriver(&c.maitre, &ancienne).unwrap(), vieux);
 }

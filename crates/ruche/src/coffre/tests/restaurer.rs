@@ -779,3 +779,41 @@ async fn service_changed_after_the_agreement_is_refused() {
     assert_eq!(e.lu("page").as_deref(), Some("apres"));
     assert!(e.hote.arrets.lock().unwrap().is_empty() && e.sans_trace());
 }
+
+/// Un dépôt d'avant `cle --renouveler`, alors que le neuf a déjà des copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_repository_restores_after_a_renewal() {
+    let e = Essais::new().await;
+    let vieille = e.site().await.id.to_string();
+    e.coffre.renouveler().await.unwrap();
+    e.ecrire("page", "apres");
+    let neuve = e.copier("site").await.unwrap().id.to_string();
+    let lues = e.coffre.lister(&cle_de("site")).await;
+    let lues: Vec<_> = lues[0]["copies"].as_array().unwrap().iter().collect();
+    let ids: Vec<_> = lues.iter().map(|c| c["copie"].as_str().unwrap()).collect();
+    assert_eq!(ids, [&neuve, &vieille]);
+    let mut l = e.restaurer(Restauration {
+        copie: Some(vieille[..12].into()),
+        ..demande("site")
+    });
+    let (p, _) = suite(&mut l).await;
+    assert_eq!(p["copie"], vieille, "{p}");
+    assert_eq!(p["avertissements"], json!([]), "elle est bien là : {p}");
+    assert_eq!(accepter(&mut l).await.1, 0);
+    assert_eq!(e.lu("page").as_deref(), Some("bonjour"));
+    // Ni l'ancien `ruche.cle`, ni les parts qui l'ouvrent, ne servent encore.
+    let neuves = e.env.ring.rekey_begin(&e.env.shares[..2]).unwrap();
+    e.env.ring.rekey_confirm(&neuves[..2]).await.unwrap();
+    std::fs::remove_file(e.disque.path().join("machine-1-1/ruche.cle")).unwrap();
+    // Le dépôt neuf perdu, l'ancien reste.
+    std::fs::rename(
+        e.disque.path().join("machine-1-2"),
+        e.disque.path().join("perdu"),
+    )
+    .unwrap();
+    let lues = e.coffre.lister(&cle_de("site")).await;
+    assert_eq!(lues[0]["copies"][0]["copie"], vieille, "{lues:?}");
+    assert!(lues[0]["pannes"][0].is_string(), "{lues:?}");
+    let (p, _) = suite(&mut e.restaurer(demande("site"))).await;
+    assert_eq!(p["copie"], vieille, "{p}");
+}

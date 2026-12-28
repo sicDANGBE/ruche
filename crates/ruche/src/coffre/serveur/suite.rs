@@ -22,7 +22,7 @@ use super::super::Echec;
 use super::super::etat::{Essai, secondes};
 use super::super::machine::MACHINE;
 use super::super::reprise::cle;
-use super::super::restaurer::{Coupure, Depuis, Poste, coupee, jusque, ranger};
+use super::super::restaurer::{Coupure, Depuis, Ou, Poste, coupee, jusque, ranger};
 use super::super::service::{
     Coffre, disques, est_une_base, interne, nom_depot, nom_machine, refusee,
 };
@@ -460,7 +460,7 @@ impl Coffre {
         let connu = declare(&state, &a.source);
         let source = Depuis {
             disque: connu.clone().unwrap_or_else(|| sans_nom(&a.source)),
-            source: Some(a.source.clone()),
+            depot: Ou::Serveur(a.source.clone()),
         };
         let mut tous = vec![source];
         if !a.volumes_seuls {
@@ -468,7 +468,7 @@ impl Coffre {
                 disques(&state).filter(|d| connu.as_ref().is_none_or(|c| c.name != d.name));
             tous.extend(autres.map(|d| Depuis {
                 disque: d.clone(),
-                source: None,
+                depot: Ou::Ici,
             }));
         }
         tous

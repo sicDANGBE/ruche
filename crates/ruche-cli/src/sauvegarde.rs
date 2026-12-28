@@ -211,6 +211,9 @@ fn copies(v: &Value) -> (String, bool) {
             }
             t.push('\n');
         }
+        for p in d["pannes"].as_array().into_iter().flatten() {
+            t.push_str(&format!("  ⚠ {}\n", printable(text(p))));
+        }
         match d["abimees"].as_u64().unwrap_or_default() {
             0 => {}
             n => t.push_str(&format!("  ⚠ {n} copie(s) illisible(s), non montrée(s)\n")),
@@ -459,7 +462,7 @@ mod tests {
     #[test]
     fn copies_are_listed_disk_by_disk() {
         let v = json!({ "disques": [
-            { "disque": "coffre", "abimees": 1, "copies": [
+            { "disque": "coffre", "abimees": 1, "pannes": ["un ancien dépôt : abîmé"], "copies": [
                 { "copie": "0123456789", "date": 1_800_000_000, "octets": 2048, "complet": true, "alertes": [] },
                 { "copie": "ffffffffff", "date": 1_700_000_000, "octets": 0, "complet": false, "non_copies_total": 3 },
             ] },
@@ -474,6 +477,7 @@ mod tests {
             t.contains("manque 3 fichier(s)") && t.contains("1 copie(s) illisible(s)"),
             "{t}"
         );
+        assert!(t.contains("⚠ un ancien dépôt : abîmé"), "{t}");
         assert!(
             t.contains("Disque « usb »\n  ✗ R1720 : absent\n   = aide : branchez-le"),
             "{t}"
