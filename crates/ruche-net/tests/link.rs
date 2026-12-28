@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ruche_core::NamespacePath;
 use ruche_net::link::{
-    add_local, attach, create_netns, del_local, delete_link, delete_netns, ensure_bridge, host_veth,
+    add_extra, attach, create_netns, del_extra, delete_link, delete_netns, ensure_bridge, host_veth,
 };
 use ruche_net::nft::{self, FirewallSpec};
 use ruche_net::{Ipam, ProjectNet};
