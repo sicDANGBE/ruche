@@ -29,6 +29,10 @@ chmod +x ruche-x86_64 && sudo ./ruche-x86_64 install
 Il ne touche ni au pare-feu, ni aux partitions existantes, ni à un Kubernetes en
 place. Si un pare-feu est actif, il écrit les règles à ajouter.
 
+Ensuite, déclarez un [disque de sauvegarde](guide-sauvegarde.md#1-le-premier-disque) : sans lui, un
+disque en panne emporte vos données. Pour remplacer un serveur, perdu ou non, installez Ruche sur le
+neuf sans rien déclarer, puis [restaurez l'ancien](guide-sauvegarde.md#5-déménager-sur-un-serveur-neuf).
+
 ### Options
 
 Avec le script, elles se placent après `-s --` : `… | sudo sh -s -- --taille 40G`.
@@ -116,7 +120,8 @@ Pendant que Ruche tourne, sans arrêt ni `ruche unlock`. L'espace ne se réduit 
 
 ## Changer de disque
 
-Demande un arrêt des services.
+Demande un arrêt des services. Pour changer de **serveur**, prenez plutôt
+[une sauvegarde](guide-sauvegarde.md#5-déménager-sur-un-serveur-neuf).
 
 1. `sudo ruche uninstall` : arrête tout, garde les données.
 2. Copiez-les, en root :
@@ -145,7 +150,7 @@ l'indique par « taille non imposée ». Mettre à jour n'arrête aucun service 
 rien, car les quotas ne s'ajoutent que disque démonté. Pour les activer, les services
 s'arrêtent un moment :
 
-1. sauvegardez vos données ;
+1. [sauvegardez vos données](guide-sauvegarde.md#3-copier) ;
 2. `sudo ruche uninstall` : arrête tout, garde les données ;
 3. relancez la commande d'installation, avec vos options, puis `sudo ruche unlock`.
 
@@ -162,7 +167,7 @@ le disque ne se monte plus. Pour revenir en arrière, disque démonté :
 
 ```sh
 sudo ruche uninstall                      # garde les données, `ruche install` les reprend
-sudo ruche uninstall --effacer-donnees    # efface tout, sans retour
+sudo ruche uninstall --effacer-donnees    # efface tout, sans retour ; pas les disques de sauvegarde
 ```
 
 ## Et avec Kubernetes ?

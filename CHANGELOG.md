@@ -35,13 +35,17 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   autre (`--copie`, `--depuis`). La copie est vérifiée dans un volume neuf pendant que le service
   continue ; une base est rechargée à part et comparée. Vous donnez l'accord en voyant ce qui sera
   perdu. Si le service ne repart pas, l'ancien volume revient ; sinon il est gardé 7 jours, et
-  `--annuler` y revient. [Guide](docs/guide-sauvegarde.md#restaurer).
+  `--annuler` y revient. [Guide](docs/guide-sauvegarde.md#4-restaurer-un-service).
 - **`ruche restaurer --machine --depuis <dossier du disque>`** remonte un serveur perdu sur un Ruche
   neuf, avec 2 parts de l'ancien : état, secrets, certificats, images, puis chaque service et ses
   volumes. Coupée, elle reprend ; un service en échec n'arrête pas les autres et le bilan le nomme.
   L'ancien serveur, s'il se rallume, n'écrit plus sur ces copies et `ruche status` le dit. Dans un
   cluster qui marche encore, seuls les volumes perdus reviennent.
-  [Guide](docs/guide-sauvegarde.md#remonter-un-serveur-entier).
+  [Guide](docs/guide-sauvegarde.md#5-déménager-sur-un-serveur-neuf).
+- Le [guide des sauvegardes](docs/guide-sauvegarde.md) suit l'ordre où on s'en sert : premier disque,
+  PostgreSQL, PeerTube, Redis, restaurer un service, déménager avec un disque USB, tout perdu sauf le
+  disque. Les détails et les messages sont dans [un second fichier](docs/reference-sauvegarde.md).
+  À chaque changement de Ruche, une machine est détruite puis remontée depuis son disque.
 - `ruche sauvegarde` montre où en sont les copies de chaque service, et `ruche sauvegarde lister`
   celles d'un service. `ruche apply` (`W0245`) et `ruche status` préviennent quand un service a des
   données et aucune sauvegarde.
@@ -96,8 +100,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Nouvel objet `disque` : un endroit où ranger des copies. Un service dit ce qu'il faut copier
   dans `[sauvegarde]`, s'il a des données à garder avec `type`, et quels volumes peuvent se
   perdre avec `ephemere = true`. Seul un administrateur de la plateforme change `[sauvegarde]`.
-  Vos fichiers actuels restent valables. **Aucune copie n'est encore faite.** [Référence](docs/reference-objets.md#disque).
-- `ruche sauvegarde cle` donne, contre 2 parts de la clé maître, le mot de passe qui ouvrira les
+  Vos fichiers actuels restent valables. [Référence](docs/reference-objets.md#disque).
+- `ruche sauvegarde cle` donne, contre 2 parts de la clé maître, le mot de passe qui ouvre les
   copies avec le programme `restic`, même sans serveur. `--machine <nom>` donne celui d'une autre
   machine du cluster. [Guide](docs/guide-sauvegarde.md).
 - Une machine seule qui a déjà un disque de sauvegarde ne peut pas rejoindre un cluster : ses

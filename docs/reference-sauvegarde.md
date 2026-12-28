@@ -1,0 +1,451 @@
+# Sauvegardes : tous les détails
+
+Pour commencer, et pour chaque cas pas à pas : le [guide des sauvegardes](guide-sauvegarde.md).
+Ici, ce que fait chaque commande, ses limites, et [tous les messages](#messages).
+
+## Faire une copie
+
+1. Branchez et montez le disque, puis déclarez-le avec un objet
+   [`disque`](reference-objets.md#disque). Avec `defaut = true`, il reçoit tous les services qui
+   ont des données à garder ; sinon, nommez-le dans `[sauvegarde]` de chaque service.
+2. Lancez la copie, en administrateur de la plateforme :
+
+```sh
+sudo ruche sauvegarde lancer                        # l'état de Ruche, puis tous les services
+sudo ruche sauvegarde lancer -n maison/site         # les services d'un projet
+sudo ruche sauvegarde lancer base -n maison/site    # un seul service
+```
+
+- `✓` : tout y est. `⚠` : la copie est écrite, mais **ne comptez pas dessus** ; la suite dit ce
+  qui manque. `✗` : rien n'a été écrit, les copies d'avant sont intactes. Dans les deux derniers
+  cas, la commande échoue.
+- Un disque absent n'empêche pas de copier sur les autres.
+- Des fichiers modifiés pendant la copie sont comptés à la fin de la ligne. La copie reste bonne ;
+  s'ils doivent aller ensemble (une base, un index), voyez [Bases de données](#bases-de-données).
+- Couper la commande n'arrête pas la copie. Arrêter Ruche, si : relancez-la ensuite.
+- Relancer la même commande pendant qu'une copie tourne en prépare une seule de plus, quel que
+  soit le nombre de fois.
+- Une copie après l'autre sur un même disque. La première est longue, les suivantes n'ajoutent
+  que ce qui a changé.
+- Pendant une copie, les services passent d'abord. Elle prend 384 Mio de mémoire au plus.
+
+### L'état de Ruche
+
+Sans rien nommer, `ruche sauvegarde lancer` copie aussi, sous le nom `ruche/machine`, de quoi
+remonter ce serveur ailleurs. Il va sur **chaque** disque de sauvegarde de cette machine, avant
+les services (bases de données d'abord), et encore après eux si un objet, un certificat ou une clé a
+changé entre-temps.
+
+| Dans la copie | Pas dans la copie |
+|---|---|
+| tous vos objets, les secrets, les certificats HTTPS, le registre du cluster | la clé maître : gardez vos parts |
+| l'identité de cette machine, les plages d'uid de vos projets | les données des services : elles ont leurs propres copies |
+| les options de `ruche server` (ports, miroirs, ACME, cgroup) | les journaux des services, les sessions de débogage |
+| la fin du journal d'audit : 1000 lignes, 1 Mio au plus | le journal d'audit entier |
+| vos images `local/…` déclarées ou employées, et leur version précédente | les autres images : le registre les redonne |
+
+- Les secrets y restent chiffrés, sous une clé que 2 parts et le `ruche.cle` du disque ouvrent.
+  Une copie d'avant un [`ruche rekey`](#après-un-ruche-rekey) s'ouvre avec les parts du
+  `ruche.cle` d'aujourd'hui.
+- Ruche doit être déverrouillé (`R1400`).
+- Une machine témoin ne copie pas l'état : elle n'ouvre aucun secret. Déclarez un disque sur une
+  machine de confiance.
+- Un service `machine` d'un projet `ruche` n'est pas copié (`R1724`) : ce nom est pris.
+- **Image `local/…` incomplète** (`⚠`) : l'archive d'une de ses couches n'est pas sur cette
+  machine. `ruche harden` garde ces archives, sauf si le registre ne répondait pas, ou si l'image a
+  été faite par un Ruche plus ancien. Relancez le même `ruche harden` : il les tire de nouveau, et
+  l'image garde son empreinte. Si le registre ne donne plus l'image d'origine, elle ne reviendra pas.
+- **Couche `perdue`** : `ruche harden` l'avait faite ici, et aucun registre ne l'a. Relancez aussi le
+  même `ruche harden`.
+- Une image abîmée sur cette machine est écartée et nommée ; le reste de la copie est bon.
+- Dans un cluster, lancez la copie sur la machine qui porte les services : les autres n'ont pas
+  les images `local/…`. Elles le disent (`↳`), et leur copie reste bonne. « État peut-être
+  ancien » (`⚠`) : cette machine ne joint plus les autres, elle copie ce qu'elle sait.
+
+### Bases de données
+
+Les fichiers d'une base qui écrit ne se relisent pas toujours. Donnez-lui une commande
+d'export, lancée dans son conteneur : ce qu'elle écrit sur sa sortie est la copie.
+
+```toml
+[sauvegarde]
+vers = ["coffre"]
+export = ["bash", "-o", "pipefail", "-c",
+  "pg_dumpall -U postgres --clean --if-exists --restrict-key=ruche | grep -vE '^(CREATE|ALTER|DROP) ROLE (IF EXISTS )?postgres( |;)'"]
+```
+
+**Si la commande contient un tube (`|`), gardez `bash -o pipefail`** : sans lui, seul le dernier
+programme compte, et l'échec de `pg_dumpall` passerait pour une réussite.
+
+Il faut une instance prête. Rien n'est gardé si :
+
+- la commande échoue, ou le conteneur s'arrête en route ;
+- elle réussit sans rien écrire ;
+- un programme qu'elle a lancé écrit encore 30 s après elle ;
+- le tout dure plus de 6 h.
+
+Ce que la commande écrit sur sa sortie d'erreur ne s'affiche que chez celui qui lance la copie :
+ni le journal ni l'état ne le gardent.
+
+Sans export, `arret = true` arrête le service le temps de copier ses fichiers, puis le relance,
+même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. **Il reste arrêté 1 h au
+plus** : au-delà, il repart et la copie échoue (`R1723`). C'est le cas d'un volume trop gros, ou
+d'un disque des données qui se fige : employez alors `export`, ou une copie sans arrêt.
+
+Si vous arrêtez Ruche pendant ce temps, il relance d'abord le service, et attend 10 s au plus
+qu'il tourne. **Au-delà, après `systemctl stop ruche`, le service reste arrêté jusqu'à
+`ruche unlock`** : cet arrêt fait oublier la clé maître à la machine. Après un plantage ou un
+`systemctl restart ruche`, il repart tout seul.
+
+Ruche signale une base PostgreSQL, MySQL ou MariaDB copiée en marche, sans `export` ni `arret`.
+
+### Un disque qui ne répond plus
+
+La copie est abandonnée (`R1720`) si le disque ne répond pas en 60 s au début, puis s'il n'avance
+plus pendant 10 min ; 2 min si le service est arrêté (`arret = true`). Un disque lent n'est pas
+abandonné : il suffit qu'il avance de 4 Mio dans ce délai. Le service repart, et les copies
+suivantes ont leur tour. Tant que l'abandonnée n'a pas lâché ce disque, elles échouent
+aussitôt.
+
+### Le bon disque
+
+Un disque débranché laisse un dossier vide : y copier remplirait le disque du serveur en
+faisant croire que tout va bien. Ruche refuse donc :
+
+- un dossier où il ne retrouve pas ses copies (`R1703`) ;
+- pour la première copie, un dossier du même disque que le système ou les données (`R1721`).
+
+Vérifiez avec `findmnt <dossier>`. Si le disque est neuf, ou si ce dossier est vraiment celui que
+vous voulez :
+
+```sh
+sudo ruche disque accepter coffre
+```
+
+Sur le disque, chaque machine a son dossier, `machine-<numéro>-<numéro de clé>` : c'est lui, le
+« dossier du dépôt » dans la suite.
+
+## Où en sont les copies
+
+```console
+$ sudo ruche sauvegarde
+SERVICE            COPIE LOCALE                   COPIE AILLEURS
+ruche/machine      2026-12-28 à 03:00 (coffre)    -
+maison/site/base   2026-12-28 à 03:01 (coffre)    2026-12-28 à 03:09 (pc)
+maison/site/web    -                              -
+  ⚠ aucune sauvegarde : ses données ne sont copiées nulle part
+```
+
+- « Locale » : sur un disque de cette machine. « Ailleurs » : sur celui d'une autre. Les disques
+  ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
+- `⚠ incomplète`, `⚠ échec` : la dernière copie n'est pas sûre ; la ligne dit de quand date la
+  dernière bonne, et la suite dit pourquoi.
+- **`⚠ aucune sauvegarde`** : ce service a des données, et rien ne les copie. `ruche apply`
+  (`W0245`) et `ruche status` le disent aussi. Déclarez un disque avec `defaut = true`, ou
+  `[sauvegarde]` dans le service ; si ces données ne comptent pas, `ephemere = true` sur le volume.
+- Chacun voit les services qu'il peut lire ; l'état de Ruche, l'administrateur seulement.
+  `--json` pour un script.
+
+`sudo ruche sauvegarde lister base -n maison/site` relit les disques et donne le numéro, la date et
+la taille de chaque copie du service.
+
+## Restaurer
+
+```sh
+sudo ruche restaurer base -n maison/site
+```
+
+Réservé aux administrateurs de la plateforme, et inscrit dans l'audit avant de commencer, puis avant
+l'échange. Dans l'ordre :
+
+1. Ruche prend la dernière copie, sur le disque de la machine d'abord. Si elle manque ou si elle est
+   abîmée, il essaie les autres disques.
+2. Il la relit et la vérifie dans un **volume neuf**, à côté de l'ancien. Le service continue. Il
+   faut donc la place d'un second volume : sinon, `R1727` avant de commencer.
+3. Une copie par `export` est rechargée dans une instance à part, sans réseau, par la commande
+   [`[load]`](reference-objets.md#load) du service. Ruche refait l'export et le compare à la copie.
+4. **Il demande l'accord** : date et taille de la copie, et ce qui sera perdu (« tout ce qui a été
+   écrit depuis 03:00 »). Jusque-là, Ctrl-C ou toute autre réponse ne change rien.
+5. Le service s'arrête, les volumes sont échangés, il redémarre. **S'il ne redevient pas prêt,
+   l'ancien volume revient tout seul** (`R1732`).
+
+L'ancien volume est gardé 7 jours, et prend de la place pendant ce temps. Pour y revenir :
+
+```sh
+sudo ruche restaurer base -n maison/site --annuler
+```
+
+Ce qui a été écrit depuis la restauration est alors gardé 7 jours à son tour. `--annuler`, dans un
+autre terminal, arrête aussi une restauration qui attend l'accord.
+
+| Option | Effet |
+|---|---|
+| `--copie 1f3a9c2e` | une copie plus ancienne ; les numéros : `ruche sauvegarde lister` |
+| `--depuis usb` | ce disque, et lui seul |
+
+- **Copie incomplète** : la commande liste ce qui manque, donne la dernière copie complète s'il y en
+  a une, et demande de taper « restaurer quand même ».
+- **Disque de sauvegarde plein ou en lecture seule** : la restauration marche, sans verrou, et le
+  dit. N'effacez pas de copies avec `restic` pendant ce temps.
+- Un volume que la copie ne contient pas reste comme il est ; c'est dit avant l'accord.
+- Les fichiers reviennent avec propriétaires, droits, dates et attributs. Un attribut `trusted.*`
+  ne revient pas, et c'est signalé. Les tubes et sockets ne sont pas copiés : l'application les
+  recrée.
+- Si Ruche s'arrête en route, le service retrouve au démarrage un volume entier : l'ancien tant que
+  l'échange n'est pas fini, le restauré ensuite.
+- Le service doit encore être déclaré, avec les mêmes volumes. L'état de Ruche (`ruche/machine`)
+  revient avec [le serveur entier](#remonter-un-serveur-entier).
+
+### Recharger une base
+
+`[load]` doit accepter ce que `export` écrit. Avec l'export [ci-dessus](#bases-de-données) :
+
+```toml
+[load]
+command = ["psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"]
+```
+
+Sans `[load]`, une copie par `export` ne se restaure pas (`R1729`). Si le nouvel export n'est pas
+identique à la copie, Ruche le dit avant l'accord : la base peut dater ou trier autrement ses
+exports, contrôlez-la après la restauration.
+
+## Remonter un serveur entier
+
+Le serveur a brûlé, il reste son disque de sauvegarde et 2 de ses 3 parts. Sur une machine neuve :
+
+1. Éteignez l'ancien serveur **pour de bon**, s'il existe encore.
+2. [Installez Ruche](guide-installation.md), sans rien déclarer. Laissez de côté les 3 parts qu'il
+   donne : elles ne serviront plus.
+3. Montez le disque de sauvegarde, puis :
+
+```sh
+sudo ruche restaurer --machine --depuis /mnt/coffre
+```
+
+La commande demande **2 parts de l'ancien serveur**, puis montre ce que contient la copie, sans rien
+changer : sa date, chaque service et la date de sa dernière copie, les images que leur registre n'a
+plus, un processeur différent. Elle demande ensuite le nom de l'ancien serveur, pour confirmer qu'il
+est éteint. Après seulement :
+
+1. l'état revient : objets, secrets, certificats, identité, options de `ruche server`, images
+   `local/…` ; Ruche redémarre et se déverrouille ;
+2. les bases de données, l'une après l'autre ;
+3. les autres services, du plus petit au plus gros. Chacun repart dès que ses données sont là.
+
+- **Un service en échec n'arrête pas les autres.** Il reste arrêté, plutôt que de repartir vide, et le
+  bilan le nomme avec la raison. Relancer la même commande ne réessaie que ceux-là.
+- **Coupée, la commande reprend où elle en était** : relancez-la. Elle redemande 2 parts si Ruche est
+  verrouillé ou si l'état n'était pas encore en place.
+- **Les parts de l'ancien serveur restent les bonnes.** Détruisez celles de `ruche install`.
+- Un service arrêté avant la copie retrouve ses données et reste arrêté.
+- Une adresse d'écoute que ce serveur n'a pas n'est pas reprise ; la commande le dit.
+- `--copie <numéro>` : une copie plus ancienne de `ruche/machine`. Les services reviennent alors à leur
+  copie de la même époque.
+- `--depuis` accepte aussi le dossier du dépôt, `/mnt/coffre/machine-1-1` : il le faut si le disque a
+  les copies de plusieurs machines.
+- Refusé si ce serveur a déjà un service (`R1711`).
+
+**Si l'ancien serveur se rallume**, il ne copie plus : chaque restauration marque les disques branchés,
+et il refuse d'y écrire (`R1713`). `ruche status` le dit en première ligne. Ses services tournent quand
+même, et se disputeraient les mêmes noms et adresses : éteignez-le. Un disque qui n'était pas branché
+pendant la restauration est marqué à la première copie du serveur neuf.
+
+### Quand il était dans un cluster
+
+- **Le cluster marche encore** (la machine qui portait les services est perdue, une autre les a repris) :
+  montez le disque sur celle-ci et lancez la même commande. L'état du cluster, plus récent que la copie,
+  ne change pas ; seuls reviennent les volumes des services arrêtés faute de données. Ceux qui tournent
+  ne sont pas touchés. Si un `ruche rekey` a eu lieu depuis la dernière copie sur ce disque, il ne
+  s'ouvre plus ainsi : relisez-le avec `restic` et les parts d'avant.
+- **Toutes les machines sont perdues** : ajoutez `--cluster-perdu`. Ce serveur repart seul avec l'état
+  copié ; les autres sortent du cluster et devront y être inscrites de nouveau. Sans cette option, la
+  commande refuse (`R1733`).
+- Si l'ancien serveur, ou une machine dite perdue, répond encore sur le réseau, elle refuse (`R1712`).
+  Une machine qui était seule n'a pas d'adresse connue : Ruche ne peut pas vérifier, et le dit.
+
+## Voir les disques
+
+```console
+$ sudo ruche disque
+NOM      TYPE  MACHINE  ÉCRITURE        LECTURE  LIBRE    USAGE       ÉTAT
+interne  vm    dsm01    4 ms (pire 38)  0,3 ms   34 Gio   travail     ⚠
+  ↳ lent par moments pour une base
+coffre   vm    dsm01    6 ms (pire 9)   0,4 ms   410 Gio  sauvegarde  ✓
+  ↳ même machine que les données
+Écriture : médiane et pire des dernières 24 h.
+```
+
+`interne` est le disque où Ruche et vos services travaillent ; il est toujours là. « Écriture »
+est le temps d'écrire 4 Kio et que le disque le **confirme** : c'est ce qui compte pour une base.
+Chaque mesure en fait cinq. Ruche donne la médiane des 24 dernières heures, et la pire : la plus
+longue de toutes ces écritures, une par une. Un disque qui n'a pas répondu compte pour 5 s, et
+reste signalé 24 h. Ruche garde ces mesures en mémoire : après un redémarrage, ou pour un disque
+neuf, la sortie dit depuis quand elles durent.
+
+« Lecture » est le temps de lire 4 Kio pris au hasard, sans passer par la mémoire du système :
+
+- sur `interne`, dans `/var/lib/ruche/ruche.lecture`, un fichier de 64 Mio au plus que Ruche garde
+  pour cela. Il grandit par morceaux de 8 Mio, et seulement s'il reste plus de 1 Gio libre ;
+- sur un disque de sauvegarde, dans les copies écrites depuis plus d'une heure. Rien n'y est ajouté.
+
+Un `~` devant : au moins une lecture des 24 dernières heures n'a pas pu se faire ainsi (pas encore
+de copie assez ancienne, pas de place, disque qui le refuse). La valeur vient peut-être de la
+mémoire, elle est alors bien trop belle.
+
+- Dès qu'un disque est déclaré, Ruche mesure toutes les 5 minutes. Sans disque, seulement quand
+  vous consultez : rien ne tourne au repos.
+- `sudo ruche disque mesurer coffre` mesure tout de suite. Administrateur de la plateforme
+  seulement, et inscrit dans l'audit. `--json` pour un script.
+- Un disque de sauvegarde n'est mesuré qu'après sa première copie, et seulement si ses copies y
+  sont : un disque débranché n'est jamais écrit.
+- La mesure tourne à part et s'abandonne après 5 s. Un disque figé ne bloque pas Ruche. Le fichier
+  `ruche.mesure` qu'elle peut y laisser est effacé par la mesure suivante.
+- Un disque d'une autre machine est affiché sans mesure.
+
+| À l'écran | Que faire |
+|---|---|
+| lent pour une base | plus de 10 ms par écriture : une base y sera lente |
+| même machine que les données | si la machine brûle, ces copies aussi : ajoutez un disque ailleurs |
+| ne répond plus depuis … | vérifiez le disque, son câble ou le réseau |
+| n'a pas répondu à une mesure … | il est revenu ; si cela se répète, mêmes vérifications |
+| le disque n'est pas monté, depuis … | montez-le, voir [Le bon disque](#le-bon-disque) |
+| plein à plus de 90 % | faites de la place, ou changez de disque |
+| `ruche.cle` pas à jour | après un `ruche rekey` : gardez les anciennes parts jusqu'à la prochaine copie |
+
+## La clé des copies
+
+Tout est chiffré avant d'arriver sur le disque de sauvegarde. Qui trouve ce disque n'y voit
+que des tailles et des dates.
+
+- Chaque machine a sa clé, créée au hasard. Il n'y a rien de plus à garder : **2 des 3 parts
+  de la clé maître l'ouvrent**.
+- **Perdre 2 parts, c'est perdre les copies**, comme le reste. Personne ne peut les rouvrir.
+- Une copie de cette clé, chiffrée par la clé maître, est posée à côté des copies, dans le
+  fichier `ruche.cle`. Sans parts, elle ne sert à rien. Avec 2 parts, elle suffit même si le
+  serveur a brûlé.
+- Une machine témoin n'a pas de clé de copie et n'en ouvre aucune. Une machine de confiance
+  déverrouillée connaît la clé maître : elle peut ouvrir celles de toutes les machines.
+
+## Lire les copies sans Ruche
+
+Les copies sont au format de [restic](https://restic.net), un programme très répandu. Il lui
+faut un mot de passe, que Ruche donne contre 2 parts :
+
+```sh
+sudo ruche sauvegarde cle
+```
+
+Dans un terminal, il s'affiche sur un écran à part, effacé quand vous validez. Vers un fichier
+ou un tube, la sortie standard ne reçoit que lui.
+
+Pour les copies d'une autre machine du cluster, même perdue, depuis une machine de confiance :
+
+```sh
+sudo ruche sauvegarde cle --machine pc
+```
+
+Si elle est sortie du cluster, donnez son numéro à la place de son nom : il est affiché avec
+le mot de passe, et écrit dans `ruche.cle`.
+
+Tout a brûlé sauf le disque ? Sur n'importe quelle machine Linux, avec le programme `ruche`,
+sans l'installer, et le dossier du dépôt :
+
+```sh
+sudo ./ruche sauvegarde cle --depuis /mnt/usb/machine-1-1
+```
+
+Ensuite, dans un terminal root (`sudo -s`) :
+
+```sh
+read -rs RESTIC_PASSWORD
+```
+
+Collez le mot de passe et validez : rien ne s'affiche, et il n'entre pas dans l'historique du
+terminal. Puis :
+
+```sh
+export RESTIC_PASSWORD
+restic -r /mnt/usb/machine-1-1 snapshots
+unset RESTIC_PASSWORD
+```
+
+L'état de Ruche est un seul fichier : deux lignes de JSON, puis un tar des images. Il contient la
+clé d'identité de la machine : ne le laissez pas traîner. Pour revoir vos objets :
+
+```sh
+restic -r /mnt/usb/machine-1-1 dump --tag service=ruche/machine latest /export \
+  | sed -n 2p | jq .objets
+```
+
+Disque monté en lecture seule : ajoutez `--no-lock` à la commande `restic`.
+
+Ce mot de passe ouvre à lui seul toutes les copies du dépôt, et il ne change pas. Ne le
+gardez pas : 2 parts le redonnent. La commande est réservée aux administrateurs de la
+plateforme, et chaque demande est inscrite dans l'audit, sans le mot de passe.
+
+## Après un `ruche rekey`
+
+Les nouvelles parts ouvrent aussi les anciennes copies : la clé des copies reste la même,
+seule sa protection change. La copie suivante réécrit `ruche.cle` sur chaque disque. **Tant qu'un
+disque débranché n'a pas été réécrit, il s'ouvre avec les parts d'avant** : gardez-les jusqu'à la
+prochaine copie sur chacun. À la fin, `ruche rekey` donne le nom des disques déclarés.
+
+### Des parts ont été volées
+
+`ruche rekey` ne suffit pas pour les copies. Le voleur a pu copier l'ancien `ruche.cle` avant :
+avec 2 anciennes parts, il en tire le mot de passe, qui n'a pas changé. S'il a pu lire un
+disque de sauvegarde :
+
+1. `sudo ruche rekey` : les parts volées n'ouvrent plus Ruche ;
+2. `sudo ruche sauvegarde cle --renouveler`, sur chaque machine qui a des copies, **dans cet
+   ordre** : la prochaine copie va dans un dépôt neuf, avec une clé neuve. Elle reprend tout :
+   il faut autant de place que la première fois ;
+3. vérifiez la nouvelle copie, puis effacez l'ancien dossier. D'ici là, il se lit avec
+   `ruche sauvegarde cle --depuis <ancien dossier>` et **les parts d'avant le `rekey`** : gardez-les
+   tant que vous le gardez.
+
+Ce que le voleur a déjà recopié reste lisible pour lui : changez aussi les secrets et les mots
+de passe que ces copies contiennent.
+
+## Entrer dans un cluster, en sortir
+
+- **Entrer** : une machine seule qui a un disque de sauvegarde déclaré, ou une clé de copie, est
+  refusée par `ruche join` (`R1503`). Elle prendrait les réglages du cluster et y recevrait une
+  autre clé : ses copies ne s'ouvriraient plus avec son nouveau mot de passe. Reliez d'abord les
+  machines, déclarez les disques ensuite. La machine qui crée le cluster, elle, garde tout.
+- **Sortir** : sa clé de copie reste dans l'état du cluster (`--machine <son numéro>`) et dans
+  `ruche.cle`. De nouveau seule, elle en crée une autre : donnez-lui un dossier de sauvegarde
+  neuf, et gardez l'ancien avec les parts du cluster.
+
+## Messages
+
+| Code | Ce qui se passe | Que faire |
+|---|---|---|
+| `R1401` | les parts ne vont pas | 2 parts différentes ; pour un disque débranché lors du dernier `ruche rekey`, celles d'avant |
+| `R1503` | une machine qui a des sauvegardes veut rejoindre un cluster | voir [plus haut](#entrer-dans-un-cluster-en-sortir) |
+| `R1714` | aucun disque de sauvegarde déclaré | déclarer un objet [`disque`](reference-objets.md#disque) |
+| `R1715` | `ruche.cle` absent ou abîmé | vérifier le dossier, ou prendre un autre disque |
+| `R1716` | `ruche.cle` écrit par un Ruche plus récent | prendre la dernière version du programme |
+| `R1717` | la machine est témoin | `ruche sauvegarde cle --machine <nom>`, sur une machine de confiance |
+| `R1718` | la clé n'a pas pu être lue ou créée | relancer, puis essayer `--depuis` |
+| `R1719` | nom inconnu, ou machine sans clé de copie | voir `ruche node` ; machine sortie du cluster : son numéro |
+| `R1400` | Ruche est verrouillé | `ruche unlock`, puis relancer |
+| `R1703` | ce n'est pas le bon disque, ou il n'est pas monté | le monter ; s'il a été remplacé : [`ruche disque accepter`](#le-bon-disque) |
+| `R1711` | ce serveur a déjà un service | remonter l'ancien sur un Ruche neuf, voir [Remonter un serveur entier](#remonter-un-serveur-entier) |
+| `R1712` | l'ancien serveur, ou une machine de son cluster, répond encore | l'éteindre pour de bon, puis relancer |
+| `R1713` | ces copies ont été restaurées sur une autre machine | éteindre celle-ci : une autre l'a remplacée |
+| `R1720` | disque introuvable, ou qui ne répond pas ou plus | le brancher et le monter, puis relancer |
+| `R1721` | le dossier est sur le disque du système ou des données | y monter le disque, ou [accepter ce dossier](#le-bon-disque) |
+| `R1722` | l'export a échoué, n'a rien écrit ou n'a pas fini, ou aucune instance n'est prête | essayer la commande dans le service ; `ruche logs <service>` |
+| `R1723` | la copie n'a pas pu s'écrire | la suite du message dit pourquoi ; les copies d'avant sont intactes |
+| `R1724` | rien à copier | déclarer un disque, ou `[sauvegarde]` dans le service |
+| `R1725` | copie interrompue | la relancer |
+| `R1726` | aucune copie, ou ce numéro n'existe pas | `ruche sauvegarde lister <service>` |
+| `R1727` | pas assez de place pour un volume neuf | en libérer, ou augmenter `size` ; rien n'a changé |
+| `R1728` | la restauration a échoué ; le service garde ses données | essayer `--copie` ou `--depuis` |
+| `R1729` | la base n'a pas pu être rechargée ; le service garde ses données | corriger `[load]`, voir [Recharger une base](#recharger-une-base) |
+| `R1730` | restauration arrêtée avant l'accord | rien n'a changé |
+| `R1731` | une restauration de ce service est déjà en cours, ou il n'y a rien à annuler | attendre, ou `--annuler` |
+| `R1732` | le service ne repartait pas avec la copie : l'ancien volume est revenu | `ruche logs`, puis une copie plus ancienne |
+| `R1733` | la copie vient d'un cluster | voir [Quand il était dans un cluster](#quand-il-était-dans-un-cluster) |
+| `R1734` | la restauration du serveur s'est arrêtée en route | corriger la cause, relancer la même commande : elle reprend |

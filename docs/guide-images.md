@@ -71,7 +71,7 @@ partagées sur le disque.
 - L'image reste **sur ce nœud** et ne sert qu'au **namespace donné** (`R0830` pour
   un autre). Sur un autre nœud, la même commande redonne la même référence. Si le
   magasin d'images est perdu, relancez-la (`R0831`). Elle est aussi dans les
-  [copies de l'état de Ruche](guide-sauvegarde.md#létat-de-ruche), sauf ses couches d'origine.
+  [copies de l'état de Ruche](reference-sauvegarde.md#létat-de-ruche), sauf ses couches d'origine.
 - **Essayez l'image avant la mise en service** quand son utilisateur a changé :
   l'application n'a plus les droits de root. Sans `--user`, Ruche prend le
   propriétaire des dossiers de données de l'image (`postgres` pour PostgreSQL), ou
@@ -112,5 +112,5 @@ fichiers d'essai des bibliothèques publiées (`node_modules/…/test/…`,
   de sa version précédente, et les images faites par `ruche harden`, qu'aucun registre ne
   rendrait.
 - `ruche harden` garde aussi les archives des couches d'origine, pour que l'image entre entière
-  dans une [sauvegarde](guide-sauvegarde.md#létat-de-ruche) : comptez en plus la taille de l'image
+  dans une [sauvegarde](reference-sauvegarde.md#létat-de-ruche) : comptez en plus la taille de l'image
   compressée.
