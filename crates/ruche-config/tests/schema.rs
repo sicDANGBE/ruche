@@ -20,6 +20,7 @@ fn complete(kind: Kind) -> Vec<DocumentMut> {
         format!(
             r#"namespace = "a/b"
 node = "h"
+copies = 1
 ports = [80]
 command = ["/a"]
 args = ["b"]
@@ -55,7 +56,9 @@ trace = { url = "https://s3.example/c", region = "d", identifiant = "e", secret 
         Kind::Service => vec![
             probe("http = \"/\", port = 80"),
             probe("tcp = true, port = 80"),
-            probe("exec = [\"/h\"]"),
+            probe("exec = [\"/h\"]")
+                .replace("copies = 1", "copies = 2")
+                .replace("[volumes]\nx = { path = \"/g\", size = \"1Gi\" }\n", ""),
         ],
         Kind::Porte => [
             r#"type = "https", chemin = "/a", http = "clair""#,
@@ -132,16 +135,16 @@ fn key(f: &str) -> &str {
 }
 
 /// Table qui contient un champ, dans un fichier complet.
-fn table<'a>(doc: &'a mut DocumentMut, path: &[&str]) -> &'a mut dyn TableLike {
+fn table<'a>(doc: &'a mut DocumentMut, path: &[&str]) -> Option<&'a mut dyn TableLike> {
     let mut at: &mut dyn TableLike = doc.as_table_mut();
     for p in path {
-        let item = at.get_mut(key(p)).unwrap_or_else(|| panic!("{path:?}"));
+        let item = at.get_mut(key(p))?;
         at = match item {
             Item::Value(Value::Array(a)) => a.get_mut(0).unwrap().as_inline_table_mut().unwrap(),
             i => i.as_table_like_mut().unwrap(),
         };
     }
-    at
+    Some(at)
 }
 
 /// Les fichiers complets qui écrivent ce champ, après `change`.
@@ -152,7 +155,7 @@ fn changed(
     change: impl Fn(&mut dyn TableLike, &str),
 ) -> Vec<(DocumentMut, Result<Object, Vec<Diagnostic>>)> {
     let all = complete(kind).into_iter().filter_map(|mut d| {
-        let t = table(&mut d, path);
+        let t = table(&mut d, path)?;
         t.contains_key(key(f.name))
             .then(|| change(t, key(f.name)))?;
         let r = read(&d);
@@ -332,7 +335,10 @@ fn unknown_field_message_points_to_a_real_help_page() {
     let mut pages = 0;
     each(|kind, path, _, name| {
         for mut d in complete(kind) {
-            table(&mut d, path).insert("champ_inconnu", Item::Value(1.into()));
+            let Some(t) = table(&mut d, path) else {
+                continue;
+            };
+            t.insert("champ_inconnu", Item::Value(1.into()));
             let text = format!("{:?}", read(&d).expect_err(&name));
             let Some((_, rest)) = text.split_once("`ruche explain ") else {
                 // `[env]` et `[secrets]` acceptent tout nom.

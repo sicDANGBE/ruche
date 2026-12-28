@@ -16,7 +16,16 @@ const GROUPS: [(&str, &[&str]); 6] = [
     (
         "Déployer",
         &[
-            "apply", "get", "delete", "stop", "start", "restart", "load", "secret",
+            "apply",
+            "get",
+            "delete",
+            "historique",
+            "revenir",
+            "stop",
+            "start",
+            "restart",
+            "load",
+            "secret",
         ],
     ),
     (
