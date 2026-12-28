@@ -617,6 +617,24 @@ async fn hot_resize_emits_resize_not_restart() {
     assert_eq!(f.running(), vec![id]);
 }
 
+/// Un service servi maintenant par une autre machine : le DNS et le proxy
+/// l'apprennent avant que son instance s'arrête.
+#[tokio::test]
+async fn service_gone_elsewhere_stops_once_the_dns_has_forgotten_it() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    r.tick(&[svc("web", "a")], s(0)).await;
+    r.tick(&[svc("web", "a")], s(1)).await;
+    let w = svc("web", "a");
+    r.set_partis(&BTreeSet::from([(w.namespace, w.name)]));
+    for t in [2, 3, 8] {
+        r.tick(&[], s(t)).await;
+        assert_eq!(f.running().len(), 1, "{t} s");
+    }
+    r.tick(&[], s(9)).await;
+    assert!(f.running().is_empty());
+}
+
 #[tokio::test]
 async fn removed_service_is_stopped() {
     let (f, v) = (Fake::default(), Vault::default());

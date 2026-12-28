@@ -292,6 +292,9 @@ pub struct Reconciler<D, S, F> {
     events: Vec<String>,
     /// Services à garder arrêtés.
     stopped: BTreeSet<String>,
+    /// Services qu'une autre machine sert maintenant.
+    partis: BTreeSet<String>,
+    departs: BTreeMap<String, Drain>,
     endpoints: watch::Sender<BTreeMap<String, Vec<String>>>,
 }
 
@@ -314,6 +317,8 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             names: BTreeMap::new(),
             events: Vec::new(),
             stopped: BTreeSet::new(),
+            partis: BTreeSet::new(),
+            departs: BTreeMap::new(),
             endpoints: watch::Sender::new(BTreeMap::new()),
         }
     }
@@ -367,6 +372,31 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             .iter()
             .map(|(ns, name)| service_prefix(ns, name))
             .collect();
+    }
+
+    /// Services qu'une autre machine sert maintenant, à la place des
+    /// précédents. Leurs instances d'ici répondent encore le temps que le DNS
+    /// et le proxy les oublient.
+    pub fn set_partis(&mut self, services: &BTreeSet<(NamespacePath, Name)>) {
+        let prefixes = services.iter().map(|(ns, n)| service_prefix(ns, n));
+        self.partis = prefixes.collect();
+    }
+
+    /// Vrai si ce service, parti ailleurs, doit encore répondre ici.
+    fn sursis(&mut self, prefix: &str, now: Duration) -> bool {
+        if !self.partis.contains(prefix) {
+            return false;
+        }
+        match self.departs.get(prefix) {
+            None => {
+                self.departs.insert(prefix.to_owned(), Drain::Asked);
+            }
+            Some(Drain::Asked) => {
+                self.departs.insert(prefix.to_owned(), Drain::Since(now));
+            }
+            Some(Drain::Since(t)) => return now < *t + DRAIN_PAUSE,
+        }
+        true
     }
 
     /// Reprend les instances qui tournent déjà (redémarrage de Ruche) : elles
@@ -455,6 +485,7 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             match by_prefix.get(&prefix) {
                 Some(_) if self.stopped.contains(&prefix) => self.halt(&prefix).await,
                 Some(spec) => self.reconcile(&prefix, spec, now).await,
+                None if self.sursis(&prefix, now) => {}
                 None => {
                     self.retire(&prefix).await;
                 }
@@ -463,6 +494,8 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         self.services
             .retain(|p, s| by_prefix.contains_key(p) || !s.instances.is_empty());
         self.names.retain(|p, _| by_prefix.contains_key(p));
+        self.departs
+            .retain(|p, _| self.partis.contains(p) && self.services.contains_key(p));
         self.publier();
     }
 

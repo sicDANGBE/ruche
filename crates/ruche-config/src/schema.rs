@@ -343,7 +343,7 @@ pub(crate) const SERVICE: &[Field] = &[
         Type::PortList,
         Optional,
         "[8080]",
-        "ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste.",
+        "ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste, et un service d'une autre machine ou d'un autre projet n'en joint pas d'autre.",
     ),
     field(
         "command",
