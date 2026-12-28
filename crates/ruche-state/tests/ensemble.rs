@@ -8,7 +8,7 @@ use ruche_state::{Applied, Bus, Command, Store, ensemble};
 
 fn objet(nom: &str, valeur: &str) -> Object {
     let t = format!(
-        "api = \"ruche/v1\"\nkind = \"envol\"\nname = \"{nom}\"\nnamespace = \"a/x\"\n[vers]\ndomaines = [\"v{valeur}.example\"]\nports = [443]\n"
+        "api = \"ruche/v1\"\nkind = \"config\"\nname = \"{nom}\"\nnamespace = \"a/x\"\n[valeurs]\nA = \"{valeur}\"\n"
     );
     ruche_config::load(Path::new("t.toml"), &t).unwrap().object
 }

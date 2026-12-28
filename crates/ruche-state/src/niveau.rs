@@ -237,8 +237,8 @@ mod tests {
             Command::Delete(o.key()),
             Command::Delete(o.key()),
             annonce(1).ecriture(2),
-            lot(4),
-            lot(5),
+            lot(7),
+            lot(8),
             Command::Controle { numero: 1 },
         ];
         let mut s = Store::new(Bus::new(16));
