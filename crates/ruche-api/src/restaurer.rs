@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 
 use crate::audit::unavailable;
 use crate::load::switch;
-use crate::sauvegarde::{Restauration, sans_copie};
+use crate::sauvegarde::{Porteur, Restauration, pas_ici, sans_copie, vers_ailleurs};
 use crate::server::{
     ApiContext, Body, Who, coded, commit, error, json_body, note, platform, read_json, verb_check,
 };
@@ -90,6 +90,9 @@ pub(crate) async fn copies(
     if let Err(r) = admis(ctx, id, "sauvegarde-lister", &k).await {
         return r;
     }
+    if let Some(r) = pas_ici(ctx, &k, "ruche sauvegarde lister") {
+        return r;
+    }
     let disques = ctx.sauvegardes.lister(&k).await;
     json_body(StatusCode::OK, json!({ "disques": disques }))
 }
@@ -134,6 +137,10 @@ pub(crate) async fn open(
     let id = who();
     let k = key(ns, name);
     if let Err(r) = admis(ctx, &id, ACTION, &k).await {
+        return r;
+    }
+    if let Some(r) = pas_ici(ctx, &k, "ruche restaurer") {
+        note(ctx, &id, ACTION, &k.to_string(), Outcome::Refus).await;
         return r;
     }
     if req.headers().get(UPGRADE).map(HeaderValue::as_bytes) != Some(PROTOCOL.as_bytes()) {
@@ -332,18 +339,35 @@ pub(crate) async fn relay(
     }
 }
 
-/// Prévient pour un service qui a des données et aucun disque où les copier.
-pub(crate) fn unsaved(ctx: &ApiContext, s: &ServiceSpec) -> Option<Diagnostic> {
-    sans_copie(&ctx.state.read(), s).then(|| {
-        let msg = format!("aucune sauvegarde : rien ne copie les données de `{}`", s.name);
-        Diagnostic::warning("W0245", msg).help(
-            "déclarez un disque de sauvegarde (`ruche explain disque`), avec `defaut = true` ou cité dans `[sauvegarde] vers`",
-        )
-    })
+/// Prévient pour un service dont les données n'ont aucun disque où aller, ou pas
+/// celui qu'il nomme. Sa machine doit déjà être choisie.
+pub(crate) fn unsaved(ctx: &ApiContext, s: &ServiceSpec) -> Vec<Diagnostic> {
+    let state = ctx.state.read();
+    let placement = ctx.state.placement(&state);
+    let mut dits = vec![];
+    if let Some(e) = sans_copie(&state, &placement, s) {
+        let aide = match Porteur::de(&placement, s).temoin {
+            true => {
+                "gardez les services à données sur une machine de confiance ; `ruche node` les montre"
+            }
+            false => {
+                "déclarez un disque de sauvegarde sur la machine du service (`ruche explain disque`), avec `defaut = true` ou cité dans `[sauvegarde] vers`"
+            }
+        };
+        dits.push(Diagnostic::warning("W0245", format!("`{}` : {e}", s.name)).help(aide));
+    }
+    if let Some((machine, loin)) = vers_ailleurs(&state, &placement, s) {
+        dits.extend(loin.into_iter().map(|(disque, la)| {
+            let msg = format!(
+                "`vers` : le disque « {disque} » est sur « {la} », et `{}` tourne sur « {machine} » : rien n'y sera copié",
+                s.name
+            );
+            let aide = format!("citez un disque de « {machine} » ; `ruche disque` les montre");
+            Diagnostic::warning("W0248", msg).help(aide)
+        }));
+    }
+    dits
 }
-
-/// La même chose, en une ligne de `ruche status`.
-pub(crate) const UNSAVED: &str = "aucune sauvegarde : ses données ne sont copiées nulle part";
 
 #[cfg(test)]
 mod tests {

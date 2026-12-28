@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ruche_api::{Live, MotDePasse, Restauration, sans_copie};
+use ruche_api::{Live, MotDePasse, Porteur, Restauration, sans_copie};
 use ruche_coffre::{Instantane, NonCopie};
 use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, human};
@@ -667,11 +667,12 @@ impl Coffre {
                 false => Ok(trouve),
             };
         }
-        let siens = destinations(&state, s).unwrap_or_default();
+        let porteur = Porteur::de(&self.state.placement(&state), s);
+        let siens = destinations(&state, &porteur, s).unwrap_or_default();
         let siens: Vec<DisqueSpec> = siens.into_iter().filter_map(|(_, d)| d).collect();
         let autres = tous
             .into_iter()
-            .filter(|d| !siens.iter().any(|m| m.name == d.name));
+            .filter(|d| porteur.a(d) && !siens.iter().any(|m| m.name == d.name));
         let voulus: Vec<DisqueSpec> = siens.iter().cloned().chain(autres).collect();
         let suivi = self.suivis.lire();
         let suivi = suivi.get(&nom(&r.service));
@@ -1871,6 +1872,7 @@ impl Coffre {
                 seule || ici.as_ref().is_ok_and(|i| machine.as_str() == i)
             })
         };
+        let placement = self.state.placement(&state);
         let mut lignes = vec![];
         if let Some(copies) = suivi.get(super::machine::MACHINE) {
             let voulus = copies.keys().cloned().collect();
@@ -1883,15 +1885,21 @@ impl Coffre {
             let nom = format!("{}/{}", s.namespace, s.name);
             let vide = BTreeMap::new();
             let copies = suivi.get(&nom).unwrap_or(&vide);
-            let voulus: Vec<String> = match destinations(&state, s) {
-                Ok(d) => d.into_iter().map(|(n, _)| n.to_string()).collect(),
-                Err(_) => vec![],
+            let porteur = Porteur::de(&placement, s);
+            let voulus: Vec<String> = match destinations(&state, &porteur, s) {
+                Ok(d) if porteur.ici => d.into_iter().map(|(n, _)| n.to_string()).collect(),
+                _ => vec![],
             };
             if voulus.is_empty() && copies.is_empty() && s.genre() == Genre::Stateless {
                 continue;
             }
             let mut l = ligne(&nom, voulus, copies, &local);
-            l["sans_copie"] = json!(sans_copie(&state, s));
+            let avis = sans_copie(&state, &placement, s);
+            l["sans_copie"] = json!(avis.is_some());
+            l["avis"] = json!(avis);
+            // Seule sa machine sait où en sont ses copies.
+            l["sur"] = json!(porteur.nom.filter(|_| !porteur.ici));
+            l["perdue"] = json!(porteur.perdue);
             l["restaurable"] = json!(self.annulable(&nom));
             lignes.push(l);
         }

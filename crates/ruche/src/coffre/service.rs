@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use ruche_api::{Live, Restauration, Sauvegardes};
+use ruche_api::{Live, Porteur, Restauration, Sauvegardes};
 use ruche_coffre::Instantane;
 use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec, UsageDisque};
 use ruche_core::{Name, NamespacePath};
@@ -261,7 +261,8 @@ impl Coffre {
                 return Err(rien(format!("aucun service `{nom}`")));
             };
             self.d_ici(&state, s)?;
-            (s.clone(), destinations(&state, s)?)
+            let porteur = Porteur::de(&self.state.placement(&state), s);
+            (s.clone(), destinations(&state, &porteur, s)?)
         };
         self.sans_suspens(&spec).await?;
         Ok(self.essayer(Quoi::Service(&spec), &nom, disques).await)
@@ -382,14 +383,20 @@ impl Coffre {
     }
 
     /// Services à copier, les bases de données d'abord : ce qui en dépend est
-    /// alors toujours plus récent que ce qu'elles contiennent. `projet` : ceux de ce projet.
+    /// alors toujours plus récent que ce qu'elles contiennent. Ceux de cette machine :
+    /// chacune copie les siens. `projet` : ceux de ce projet.
     pub fn a_copier(&self, projet: Option<&NamespacePath>) -> Vec<ObjectKey> {
         let state = self.state.read();
+        let placement = self.state.placement(&state);
+        let copie = |s: &ServiceSpec| {
+            placement.lance(&state, s)
+                && destinations(&state, &Porteur::de(&placement, s), s).is_ok()
+        };
         let mut specs: Vec<&ServiceSpec> = state
             .list(Kind::Service, projet)
             .into_iter()
             .filter_map(|v| match &v.value {
-                Object::Service(s) if destinations(&state, s).is_ok() => Some(s),
+                Object::Service(s) if copie(s) => Some(s),
                 _ => None,
             })
             .collect();
@@ -529,7 +536,7 @@ impl Coffre {
             machine: q.ici,
             nom: q.machine.clone(),
             forme: self.state.vue().map_err(interne)?.forme,
-            porteuse: self.porteuse(),
+            autres: self.autres(),
             depot: acces.numero,
         };
         let (ici, ring) = (self.ici.clone(), self.keyring.clone());
@@ -575,14 +582,19 @@ impl Coffre {
         }
     }
 
-    /// Nom de la machine qui porte les services, si ce n'est pas celle-ci.
-    fn porteuse(&self) -> Option<String> {
+    /// Services qui ne tournent pas ici, et leur machine.
+    fn autres(&self) -> BTreeMap<ObjectKey, String> {
         let state = self.state.read();
-        if self.state.placement(&state).ici(None) {
-            return None;
-        }
-        let fondateur = Registre::lire(&state).map(|r| r.fondateur);
-        Some(fondateur.map_or("?".into(), |id| nom_machine(&state, id)))
+        let placement = self.state.placement(&state);
+        let tous = state.list(Kind::Service, None).into_iter();
+        let autres = tous.filter_map(|v| match &v.value {
+            Object::Service(s) if !placement.lance(&state, s) => {
+                let nom = Porteur::de(&placement, s).nom;
+                Some((cle_objet(s), nom.unwrap_or_else(|| "?".into())))
+            }
+            _ => None,
+        });
+        autres.collect()
     }
 
     /// Lance le processus et lui fait ouvrir le dépôt, créé au besoin.
@@ -1086,12 +1098,18 @@ pub(super) fn disques(state: &Store) -> impl Iterator<Item = &DisqueSpec> {
     })
 }
 
-/// Disques où va un service : les siens, ou ceux par défaut s'il a des données
-/// à garder.
+/// Disques où va un service : ceux qu'il nomme, ou ceux par défaut de la machine qui
+/// a ses volumes, s'il a des données à garder.
 pub(super) fn destinations(
     state: &Store,
+    porteur: &Porteur,
     s: &ServiceSpec,
 ) -> Result<Vec<(Name, Option<DisqueSpec>)>, Echec> {
+    if porteur.temoin {
+        return Err(rien(
+            "sa machine est un témoin, sans clé de copie : il n'est pas sauvegardé",
+        ));
+    }
     let v: Vec<_> = match &s.sauvegarde {
         Some(r) => r
             .vers
@@ -1099,14 +1117,14 @@ pub(super) fn destinations(
             .map(|n| (n.clone(), disque(state, n)))
             .collect(),
         None if s.genre() == Genre::Stateful => disques(state)
-            .filter(|d| d.defaut)
+            .filter(|d| d.defaut && porteur.a(d))
             .map(|d| (d.name.clone(), Some(d.clone())))
             .collect(),
         None => return Err(rien("ce service n'a rien à garder")),
     };
     match v.is_empty() {
         true => Err(rien(
-            "aucun disque de sauvegarde : ni `[sauvegarde]` dans le service, ni disque `defaut = true`",
+            "aucun disque de sauvegarde : ni `[sauvegarde]` dans le service, ni disque `defaut = true` sur cette machine",
         )),
         false => Ok(v),
     }

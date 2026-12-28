@@ -1,0 +1,164 @@
+//! Deux machines, chacune avec ses services et son disque par défaut.
+
+use super::*;
+
+fn disque(m: &Machine, nom: &str, dossier: &Path) {
+    disque_sur(m, nom, &mon_nom(m), dossier);
+}
+
+/// Refusé tant que la version des autres n'est pas connue.
+fn disque_sur(m: &Machine, nom: &str, machine: &str, dossier: &Path) {
+    let f = m.data.with_extension("toml");
+    let toml = format!(
+        "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{nom}\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"{machine}\"\ndossier = \"{}\"\nusage = \"sauvegarde\"\ndefaut = true\n",
+        dossier.display()
+    );
+    std::fs::write(&f, toml).unwrap();
+    jusqua("disque déclaré", || {
+        let o = m.commande().args(["apply", "-f"]).arg(&f).output();
+        o.unwrap().status.success()
+    });
+}
+
+/// Écrit un fichier dans le volume `donnees` de ce service, sur cette machine.
+fn garnir(m: &Machine, service: &str, texte: &str) {
+    let v = m.data.join(format!("volumes/maison_{service}/donnees"));
+    std::fs::create_dir_all(&v).unwrap();
+    std::fs::write(v.join("page"), texte).unwrap();
+}
+
+fn avis(m: &Machine, service: &str) -> String {
+    let e = etat(m);
+    let s = e["services"].as_array().unwrap().iter();
+    let s = s.clone().find(|s| s["nom"] == service).unwrap();
+    s["avertissements"].to_string()
+}
+
+/// Déclare, et rend ce que Ruche en dit.
+fn declarer(m: &Machine, toml: &str) -> String {
+    let f = m.data.with_extension("toml");
+    std::fs::write(&f, toml).unwrap();
+    let o = m.commande().args(["apply", "-f"]).arg(&f).output().unwrap();
+    bon(&o) + &err(&o)
+}
+
+const DONNEES: &str = "[volumes.donnees]\npath = \"/d\"\n";
+
+#[test]
+fn each_machine_copies_its_own_services_to_its_own_disk() {
+    if sans_root() {
+        return;
+    }
+    let d = Ext4::new();
+    let [da, db] = [(); 2].map(|()| tempfile::tempdir_in("/dev/shm").unwrap());
+    let (a, b) = duo(&d.path());
+    relier(&[&a, &b], &["b"]);
+    let nom = mon_nom(&a);
+    a.appliquer(MAISON);
+    disque(&a, "chez-a", da.path());
+    // Seul disque pour l'instant : il ne garde rien de ce qui tourne sur « b ».
+    let dit = declarer(&a, &service("base", Some("b"), DONNEES));
+    assert!(dit.contains("aucune sauvegarde"), "{dit}");
+    assert!(avis(&a, "base").contains("aucune sauvegarde"));
+    jusqua("b l'apprend", || est_sur(&b, "base", "b"));
+    disque(&b, "chez-b", db.path());
+    jusqua("a l'apprend", || !avis(&a, "base").contains("aucune"));
+    let dit = declarer(&a, &service("web", None, DONNEES));
+    assert!(!dit.contains("aucune sauvegarde"), "{dit}");
+    garnir(&a, "web", "de a");
+    garnir(&b, "base", "de b");
+    bon(&avec_parts(&a, &["unlock"], &a));
+    bon(&avec_parts(&b, &["unlock"], &a));
+
+    // Chacune les siens ; ceux de l'autre sont nommés, sans que ce soit un échec.
+    let copies = |d: &Path, n: u32| d.join(format!("machine-{n}-1/snapshots"));
+    let combien = |d: &Path, n: u32| std::fs::read_dir(copies(d, n)).unwrap().count();
+    let dit = a.ok(&["sauvegarde", "lancer"]);
+    assert!(dit.contains("✓ maison/web → chez-a"), "{dit}");
+    assert!(!dit.contains("✗") && !dit.contains("base →"), "{dit}");
+    assert!(dit.contains("↳ sur « b » : maison/base"), "{dit}");
+    assert!(combien(da.path(), 1) >= 2 && !copies(db.path(), 1).exists());
+    let dit = b.ok(&["sauvegarde", "lancer", "-n", "maison"]);
+    assert!(dit.contains("✓ maison/base → chez-b"), "{dit}");
+    assert!(
+        dit.contains(&format!("↳ sur « {nom} » : maison/web")),
+        "{dit}"
+    );
+    assert_eq!(combien(db.path(), 2), 1);
+    let t = a.ok(&["sauvegarde"]);
+    assert!(t.contains("↳ sur « b »") && !t.contains("⚠"), "{t}");
+
+    // Rien à copier ici, mais tout l'est ailleurs : pas un échec.
+    a.appliquer(&MAISON.replace("\"maison\"", "\"cave\""));
+    let cave = service("seul", Some("b"), DONNEES).replace("\"maison\"", "\"cave\"");
+    a.appliquer(&cave);
+    let dit = a.ok(&["sauvegarde", "lancer", "-n", "cave"]);
+    assert!(dit.contains("↳ sur « b » : cave/seul"), "{dit}");
+
+    // Où lancer ce qui ne se fait que là-bas.
+    for args in [
+        &["restaurer", "base", "-n", "maison"][..],
+        &["sauvegarde", "lister", "base", "-n", "maison"],
+        &["sauvegarde", "lancer", "base", "-n", "maison"],
+    ] {
+        let o = a.ruche(args);
+        refuse(&o, "R1529");
+        assert!(err(&o).contains("tourne sur b"), "{}", err(&o));
+    }
+    let dit = b.ok(&["sauvegarde", "lister", "base", "-n", "maison"]);
+    assert!(dit.contains("chez-b") && !dit.contains("chez-a"), "{dit}");
+
+    // Un disque d'une autre machine, nommé exprès : dit à la déclaration.
+    let fin = format!("{DONNEES}[sauvegarde]\nvers = [\"chez-a\"]\n");
+    let dit = declarer(&a, &service("base", Some("b"), &fin));
+    assert!(dit.contains("W0248") && dit.contains("chez-a"), "{dit}");
+    let dit = declarer(&a, &service("web", None, &fin));
+    assert!(!dit.contains("W0248"), "{dit}");
+}
+
+/// Un témoin n'a aucune clé de copie : ce qu'il porte n'est pas sauvegardé, et
+/// Ruche le dit partout.
+#[test]
+fn what_a_witness_carries_is_said_not_saved() {
+    let d = tempfile::tempdir().unwrap();
+    let dd = tempfile::tempdir_in("/dev/shm").unwrap();
+    let (a, b) = duo(d.path());
+    a.ok(&["node", "add", "ionos", &b.carte(&[]), "--temoin"]);
+    b.ok(&["join", &a.carte(&[])]);
+    jusqua("cluster relié", || {
+        a.presentes() == 2 && b.presentes() == 2
+    });
+    a.appliquer(MAISON);
+    disque(&a, "chez-a", dd.path());
+    disque_sur(&a, "chez-lui", "ionos", dd.path());
+    let dit = declarer(&a, &service("cache", Some("ionos"), DONNEES));
+    assert!(dit.contains("W0245") && dit.contains("témoin"), "{dit}");
+    let dit = avis(&a, "cache");
+    assert!(
+        dit.contains("pas sauvegardé") && dit.contains("témoin"),
+        "{dit}"
+    );
+    bon(&avec_parts(&a, &["unlock"], &a));
+    let dit = a.ok(&["sauvegarde", "lancer"]);
+    assert!(
+        dit.contains("↳ sur « ionos » : maison/cache") && dit.contains("témoin"),
+        "{dit}"
+    );
+    for args in [
+        &["restaurer", "cache", "-n", "maison"][..],
+        &["sauvegarde", "lancer", "cache", "-n", "maison"],
+    ] {
+        let o = a.ruche(args);
+        refuse(&o, "R1724");
+        assert!(err(&o).contains("témoin"), "{}", err(&o));
+    }
+    // Aucune clé de copie n'est faite pour lui, ni remise.
+    refuse(
+        &avec_parts(&a, &["sauvegarde", "cle", "--machine", "ionos"], &a),
+        "R1719",
+    );
+    let o = b.ruche(&["sauvegarde", "lancer"]);
+    refuse(&o, "R1724");
+    assert!(err(&o).contains("témoin"), "{}", err(&o));
+    assert!(!dd.path().join("machine-2-1").exists());
+}

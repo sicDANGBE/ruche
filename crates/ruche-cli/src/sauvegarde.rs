@@ -117,7 +117,10 @@ fn tableau(v: &Value) -> String {
         }
         let fin = notes.last_mut().expect("une ligne au moins");
         if l["sans_copie"] == true {
-            fin.push("⚠ aucune sauvegarde : ses données ne sont copiées nulle part".to_owned());
+            fin.push(format!("⚠ {}", printable(text(&l["avis"]))));
+        }
+        if let Some(m) = l["sur"].as_str() {
+            fin.push(sur(&printable(m), l, copies.is_empty()));
         }
         for c in copies {
             if let Some(r) = c["raison"].as_str() {
@@ -151,6 +154,21 @@ fn tableau(v: &Value) -> String {
         }
     }
     t
+}
+
+/// Un service dont les volumes sont sur une autre machine. `copies` d'ici : il y est
+/// parti depuis.
+fn sur(machine: &str, l: &Value, jamais_ici: bool) -> String {
+    let ou = match l["perdue"] == true {
+        true => format!("↳ sa machine, « {machine} », n'est plus dans le cluster"),
+        false => format!("↳ sur « {machine} » : `ruche sauvegarde` y montre ses copies"),
+    };
+    match jamais_ici {
+        true => ou,
+        false => {
+            format!("{ou} ; celles d'ici, et ses volumes d'avant, restent mais ne sont plus copiés")
+        }
+    }
 }
 
 /// `ruche sauvegarde lister <service>`
@@ -234,16 +252,37 @@ pub(crate) async fn lancer(
         Err((_, code)) => return code,
     };
     let copies = v["copies"].as_array().cloned().unwrap_or_default();
-    let mut bonnes = !copies.is_empty();
+    let ailleurs = v["ailleurs"].as_array().cloned().unwrap_or_default();
+    // Rien à copier ici, mais une autre machine a les siens : rien n'a échoué.
+    let mut bonnes = !copies.is_empty() || !ailleurs.is_empty();
     for c in &copies {
         let (texte, bonne) = une_copie(c);
         print!("{texte}");
         bonnes &= bonne;
     }
+    for a in &ailleurs {
+        println!("{}", d_ailleurs(a));
+    }
     match bonnes {
         true => ExitCode::SUCCESS,
         false => ExitCode::FAILURE,
     }
+}
+
+/// Services qu'une autre machine copie, ou que rien ne copie.
+fn d_ailleurs(a: &Value) -> String {
+    let services = a["services"].as_array().into_iter().flatten();
+    let services: Vec<String> = services.map(|s| printable(text(s))).collect();
+    let quoi = match (a["temoin"] == true, a["perdue"] == true) {
+        (true, _) => "pas sauvegardé : c'est un témoin, sans clé de copie",
+        (_, true) => "pas copié : elle n'est plus dans le cluster",
+        _ => "à copier là-bas, avec `ruche sauvegarde lancer`",
+    };
+    format!(
+        "↳ sur « {} » : {} ({quoi})",
+        printable(text(&a["machine"])),
+        services.join(", ")
+    )
 }
 
 /// Ce qu'une copie a donné, et si on peut compter dessus.
@@ -439,7 +478,8 @@ mod tests {
                 { "disque": "usb", "local": true, "etat": "jamais" },
                 { "disque": "nas", "local": false, "etat": "manquee", "raison": "R1720 : absent" },
             ] },
-            { "service": "m/site", "sans_copie": true, "copies": [] },
+            { "service": "m/site", "sans_copie": true, "avis": "aucune sauvegarde : ses données ne sont copiées nulle part", "copies": [] },
+            { "service": "m/loin", "sans_copie": false, "sur": "b", "copies": [] },
         ] });
         let t = tableau(&v);
         let l: Vec<&str> = t.lines().collect();
@@ -455,6 +495,11 @@ mod tests {
         assert!(
             l[5].starts_with("m/site") && l[6].contains("⚠ aucune sauvegarde"),
             "{t}"
+        );
+        assert!(l[7].starts_with("m/loin   -"), "{t}");
+        assert_eq!(
+            l[8],
+            "  ↳ sur « b » : `ruche sauvegarde` y montre ses copies"
         );
         assert!(tableau(&json!({ "services": [] })).contains("Rien à copier"));
     }

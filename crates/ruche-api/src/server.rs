@@ -998,7 +998,6 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
                 warnings.extend(a.warnings);
                 warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
                 warnings.extend(crate::services::overpromised(ctx, s));
-                warnings.extend(crate::restaurer::unsaved(ctx, s));
             }
             Err(d) => refused = d,
         },
@@ -1061,6 +1060,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         };
         warnings.extend(crate::placer::sans_machine(&ctx.state.read(), s));
         warnings.extend(crate::placer::nom_coupe(&ctx.state.read(), s));
+        warnings.extend(crate::restaurer::unsaved(ctx, s));
         // Sans effet tant que la déclaration n'est pas écrite.
         if let Some(c) = avant
             && let Err(e) = ctx.state.write(c).await

@@ -103,10 +103,12 @@ pub fn montrer(v: &Value) -> String {
             printable(p)
         ));
     }
-    if let Some(p) = v["porteuse"].as_str() {
+    for (machine, siens) in v["ailleurs"].as_object().into_iter().flatten() {
         t.push_str(&format!(
-            "\n⚠ Copie faite sur « {nom} », mais les services tournaient sur « {} » : ses copies à elle ont leurs données.\n",
-            printable(p)
+            "\n⚠ Pas remontés, ils étaient sur « {} » : {}.\n  \
+             Leurs données sont dans ses copies à elle ; ils ne tournent pas sans elle.\n",
+            printable(machine),
+            mots(siens)
         ));
     }
     if !liste(&v["perdues"]).is_empty() {

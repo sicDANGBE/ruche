@@ -2,6 +2,7 @@
 
 mod echange;
 mod etat;
+mod machines;
 mod restaurer;
 mod serveur;
 

@@ -26,7 +26,6 @@ use serde_json::{Value, json};
 
 use crate::audit::unavailable;
 use crate::noeud::EtatRecu;
-use crate::restaurer::UNSAVED;
 use crate::sauvegarde::sans_copie;
 use crate::server::{
     ApiContext, Body, Who, coded, error, json_body, note, platform, raw_json, record, stored,
@@ -156,8 +155,8 @@ pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
             let mut vues = Vues::de(&nom, views.as_ref(), &ailleurs, [&machine, &quitte]);
             let avertissements = &mut vues.avertissements;
             avertissements.extend(alertes.remove(&nom).unwrap_or_default());
-            if matches!(o, Object::Service(s) if sans_copie(&state, s)) {
-                avertissements.push(UNSAVED.into());
+            if let Object::Service(s) = o {
+                avertissements.extend(sans_copie(&state, &placement, s));
             }
             json!({
                 "namespace": k.namespace,

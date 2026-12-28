@@ -153,7 +153,10 @@ async fn copies_need_an_admin_and_a_written_trace() {
     let (s, b) = demander_a(&env.socket, LANCER, r#"{"namespace":"maison"}"#).await;
     assert_eq!(
         (s, b.as_str()),
-        (200, r#"{"copies":[{"service":"base"},{"service":"site"}]}"#)
+        (
+            200,
+            r#"{"ailleurs":[],"copies":[{"service":"base"},{"service":"site"}]}"#
+        )
     );
     let un = r#"{"namespace":"maison","service":"site"}"#;
     assert_eq!(demander_a(&env.socket, LANCER, un).await.0, 200);

@@ -234,6 +234,15 @@ impl Snapshot {
         };
     }
 
+    /// Nomme `machine` dans chaque service qui n'en nomme aucune.
+    pub fn nommer_machine(&mut self, machine: &Name) {
+        for v in self.objects.values_mut() {
+            if let Object::Service(s) = &mut v.value {
+                s.node.get_or_insert_with(|| machine.clone());
+            }
+        }
+    }
+
     /// Oublie où en était le journal d'audit de la machine `id` : un serveur neuf
     /// n'a pas ce journal, et le croirait tronqué.
     pub fn oublier_audit(&mut self, id: u64) {

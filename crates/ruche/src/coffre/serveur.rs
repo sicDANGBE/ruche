@@ -837,7 +837,7 @@ impl Place {
             _ if self.en_cluster() => return Err(rate("cette machine est dans un cluster")),
             _ => {}
         }
-        a.services = attendus(c.relue.etat());
+        a.services = attendus(c.relue.etat(), entete.machine);
         let identite = match &c.relue.identite {
             Some(i) => {
                 let i = Identite::relire(i);
@@ -1103,10 +1103,23 @@ fn court(copie: &str) -> &str {
     copie.get(..8).unwrap_or(copie)
 }
 
-/// Services à remonter, d'après la copie.
-fn attendus(etat: &Snapshot) -> BTreeMap<String, Attendu> {
+/// Machine qui a les volumes de ce service, d'après la copie ; `None` : `moi`.
+fn ailleurs(registre: Option<&Registre>, s: &ServiceSpec, moi: u64) -> Option<String> {
+    let r = registre?;
+    match r.place(s.node.as_ref()) {
+        Some(i) if i == moi => None,
+        Some(i) => r.numero(i).map(|m| m.nom.to_string()),
+        None => s.node.as_ref().map(ToString::to_string),
+    }
+}
+
+/// Services à remonter, d'après la copie : ceux de la machine `moi`. Les données des
+/// autres sont dans les copies de leur machine.
+fn attendus(etat: &Snapshot, moi: u64) -> BTreeMap<String, Attendu> {
     let m = magasin(etat);
-    let tous = services(etat).map(|s| {
+    let r = registre_de(&m);
+    let siens = services(etat).filter(|s| ailleurs(r.as_ref(), s, moi).is_none());
+    let tous = siens.map(|s| {
         // Copié pendant qu'un serveur se remontait : il attendait ses volumes.
         let par = m.stopped(&s.namespace, &s.name);
         let a = Attendu {
@@ -1128,6 +1141,12 @@ fn preparer(mut etat: Snapshot, a: &Avancement, moi: u64) -> Snapshot {
         .filter(|s| a.services.get(&nom(s)).is_some_and(|x| x.relancer))
         .map(|s| Command::stop(&s.namespace, &s.name, PAR))
         .collect();
+    // Ceux d'une autre ne viennent pas ici, sans leurs données, avec sa place.
+    if let Some(m) = registre(&etat).and_then(|r| r.numero(r.fondateur).cloned())
+        && m.id != moi
+    {
+        etat.nommer_machine(&m.nom);
+    }
     // Les autres machines sont perdues : leur clé ne doit plus rien ouvrir ici.
     let seul = registre(&etat)
         .filter(|r| r.machines.len() > 1)

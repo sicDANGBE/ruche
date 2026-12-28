@@ -26,7 +26,7 @@ use std::time::SystemTime;
 use data_encoding::BASE64;
 use ruche_api::FileTrail;
 use ruche_audit::{AuditEntry, Fin, Outcome};
-use ruche_config::Object;
+use ruche_config::{Object, ObjectKey};
 use ruche_image::{ImageError, ImageStore, Reprises};
 use ruche_lien::Identite;
 use ruche_reconcile::service_prefix;
@@ -134,8 +134,8 @@ pub struct Moi {
     pub nom: String,
     /// Seule ou en cluster.
     pub forme: Forme,
-    /// Machine qui porte les services, si ce n'est pas elle.
-    pub porteuse: Option<String>,
+    /// Services qui tournent sur une autre machine, et laquelle.
+    pub autres: BTreeMap<ObjectKey, String>,
     /// Numéro du dépôt.
     pub depot: u64,
 }
@@ -168,22 +168,28 @@ impl Ici {
             Err(e) => return Err(rate(e)),
         }
         let mut infos = Vec::new();
-        let services = etat.objets().filter_map(|o| match o {
-            Object::Service(s) => Some((service_prefix(&s.namespace, &s.name), s.image.clone())),
-            _ => None,
-        });
-        let images = self.images.locales(&services.collect()).map_err(rate)?;
-        match &moi.porteuse {
-            None => {
-                let dit =
-                    |i| format!("image `{i}` déclarée mais absente d'ici : elle n'est pas copiée");
-                alertes.extend(images.absentes.into_iter().map(dit));
+        // Par machine ; `None` : celle-ci.
+        let mut services: BTreeMap<Option<&String>, BTreeMap<_, _>> = BTreeMap::new();
+        for o in etat.objets() {
+            if let Object::Service(s) = o {
+                let siens = services.entry(moi.autres.get(&o.key())).or_default();
+                siens.insert(service_prefix(&s.namespace, &s.name), s.image.clone());
             }
-            Some(_) if images.absentes.is_empty() => {}
-            Some(p) => infos.push(format!(
-                "images `local/…` pas copiées : elles sont sur « {p} », qui porte les services ; copiez aussi l'état depuis cette machine ({})",
-                images.absentes.join(", ")
-            )),
+        }
+        let mut images = BTreeSet::new();
+        for (machine, siens) in services {
+            let l = self.images.locales(&siens).map_err(rate)?;
+            images.extend(l.presentes);
+            match machine {
+                None => alertes.extend(l.absentes.into_iter().map(|i| {
+                    format!("image `{i}` déclarée mais absente d'ici : elle n'est pas copiée")
+                })),
+                Some(_) if l.absentes.is_empty() => {}
+                Some(m) => infos.push(format!(
+                    "images `local/…` pas copiées : leurs services sont sur « {m} » ; copiez aussi l'état depuis cette machine ({})",
+                    l.absentes.join(", ")
+                )),
+            }
         }
         let audit = self.audit.fin().unwrap_or_else(|e| {
             alertes.push(format!("fin de l'audit non copiée : {e}"));
@@ -224,7 +230,7 @@ impl Ici {
             epoques: self.local.epoques().map_err(rate)?,
             reglages,
             audit,
-            images: images.presentes.clone(),
+            images: images.clone(),
         };
         let entete = serde_json::to_vec(&entete).expect("sérialisation sans échec");
         for l in [&entete, &octets] {
@@ -235,7 +241,7 @@ impl Ici {
         Ok(Paquet {
             entete: entete.into(),
             etat: octets,
-            images: images.presentes,
+            images,
             magasin: self.images.clone(),
             alertes,
             infos,

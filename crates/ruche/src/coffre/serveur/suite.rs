@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use ruche_api::{Live, Restauration};
+use ruche_api::{Live, Porteur, Restauration};
 use ruche_coffre::Instantane;
 use ruche_config::{DisqueSpec, Kind, Lieu, Object, ServiceSpec, UsageDisque};
 use ruche_debug::trame::Trame;
@@ -92,7 +92,14 @@ impl Coffre {
     pub(in crate::coffre) fn serveur(&self) -> Value {
         let mut v = vue(&self.state, &self.ici.local);
         let state = self.state.read();
-        let vides = specs(&state).into_iter().filter(|s| self.vide(&state, s));
+        let placement = self.state.placement(&state);
+        // Celle d'un service arrêté faute de volumes est souvent sortie du cluster.
+        let perdus = specs(&state)
+            .into_iter()
+            .filter(|s| Porteur::de(&placement, s).perdue && self.vide(&state, s));
+        v["sans_machine"] = json!(perdus.map(nom).collect::<Vec<_>>());
+        let vides = specs(&state).into_iter();
+        let vides = vides.filter(|s| placement.lance(&state, s) && self.vide(&state, s));
         v["sans_volumes"] = json!(vides.map(nom).collect::<Vec<_>>());
         v
     }
@@ -261,7 +268,9 @@ impl Coffre {
         }
         let services = {
             let state = self.state.read();
-            let vides = specs(&state).into_iter().filter(|s| self.vide(&state, s));
+            let placement = self.state.placement(&state);
+            let vides = specs(&state).into_iter();
+            let vides = vides.filter(|s| placement.lance(&state, s) && self.vide(&state, s));
             let vides = vides.map(|s| {
                 let par = state.stopped(&s.namespace, &s.name);
                 let a = Attendu {

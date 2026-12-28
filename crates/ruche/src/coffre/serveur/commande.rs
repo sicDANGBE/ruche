@@ -3,6 +3,7 @@
 //!
 //! Les parts ne sortent de ce processus que vers `/v1/unlock`.
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
@@ -21,7 +22,7 @@ use super::super::etat::secondes;
 use super::super::service::Lanceur;
 use super::suite::a_garder;
 use super::{
-    Avancement, Contenu, Demande, Depot, Etape, Place, Reglages, Volumes, abandonnee,
+    Avancement, Contenu, Demande, Depot, Etape, Place, Reglages, Volumes, abandonnee, ailleurs,
     cluster_refuse, court, d_un_cluster, deja_servi, encore_la, nom, registre, services, trouver,
     vivantes,
 };
@@ -504,7 +505,16 @@ async fn poser(
         if !la.is_empty() {
             return Err(encore_la(&la).into());
         }
-        let mut v = resume(&c, |_| true);
+        let moi = c.relue.entete.machine;
+        let r = registre(c.relue.etat());
+        let mut autres: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for s in services(c.relue.etat()) {
+            if let Some(m) = ailleurs(r.as_ref(), s, moi) {
+                autres.entry(m).or_default().push(nom(s));
+            }
+        }
+        let mut v = resume(&c, |s| !autres.values().any(|l| l.contains(s)));
+        v["ailleurs"] = json!(autres);
         v["verifie"] =
             json!(!eteintes.is_empty() && eteintes.iter().all(|m| !m.adresses.is_empty()));
         v["objets"] = vu["objets"].clone();
@@ -622,10 +632,19 @@ async fn volumes_seuls(o: &Options<'_>, api: &ApiClient, vu: &Value) -> Result<E
     }
     if vu["sert"] != true {
         return Err(Arret::Texte(
-            "les services ne tournent pas sur cette machine : lancez la commande sur celle qui les porte (`ruche node`)".into(),
+            "cette machine n'a pas encore reçu tout l'état du cluster : attendez, puis relancez"
+                .into(),
         ));
     }
     let vides = liste(&vu["sans_volumes"]);
+    let perdus = liste(&vu["sans_machine"]);
+    if vides.is_empty() && !perdus.is_empty() {
+        return Err(Arret::Texte(format!(
+            "ces services attendent leurs volumes, mais leur machine n'est plus dans le cluster : {} ; donnez-leur celle-ci (`node = {}`, puis `ruche apply`), et relancez",
+            perdus.join(", "),
+            vu["nom"]
+        )));
+    }
     if vides.is_empty() {
         return Err(Arret::Texte(
             "ce cluster a encore son état, et aucun service n'y attend ses volumes : rien à restaurer ; pour un seul service : `ruche restaurer <service>`".into(),
@@ -698,8 +717,6 @@ fn resume(c: &Contenu, voulu: impl Fn(&String) -> bool) -> Value {
     let siens: Vec<&ServiceSpec> = services(c.relue.etat())
         .filter(|s| voulu(&nom(s)))
         .collect();
-    let porteuse = registre(c.relue.etat()).filter(|r| r.fondateur != e.machine);
-    let porteuse = porteuse.and_then(|r| Some(r.numero(r.fondateur)?.nom.to_string()));
     let depot = Depot {
         machine: c.source.machine,
         numero: c.source.numero,
@@ -712,7 +729,6 @@ fn resume(c: &Contenu, voulu: impl Fn(&String) -> bool) -> Value {
         "ruche": e.ruche,
         "depot": depot.chemin(),
         "architecture": (e.architecture != std::env::consts::ARCH).then_some(&e.architecture),
-        "porteuse": porteuse,
         "services": siens.iter().map(|s| ligne(s)).collect::<Vec<_>>(),
         "noms": siens.iter().map(|s| nom(s)).collect::<Vec<_>>(),
     })
@@ -721,7 +737,9 @@ fn resume(c: &Contenu, voulu: impl Fn(&String) -> bool) -> Value {
 /// Images que ce serveur n'aura pas, et pourquoi.
 async fn images(c: &Contenu) -> Vec<String> {
     let e = &c.relue.entete;
-    let mut toutes: Vec<&ImageRef> = services(c.relue.etat()).map(|s| &s.image).collect();
+    let r = registre(c.relue.etat());
+    let siens = services(c.relue.etat()).filter(|s| ailleurs(r.as_ref(), s, e.machine).is_none());
+    let mut toutes: Vec<&ImageRef> = siens.map(|s| &s.image).collect();
     toutes.sort_by(|a, b| a.reference.cmp(&b.reference));
     toutes.dedup_by(|a, b| a.reference == b.reference);
     let (locales, autres): (Vec<_>, Vec<_>) = toutes.into_iter().partition(|i| i.registry == LOCAL);

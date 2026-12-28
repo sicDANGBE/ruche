@@ -40,7 +40,7 @@ pub use noeud::{
 pub use placer::{machine, nom_partage};
 pub use rekey::RekeyError;
 pub use sauvegarde::{
-    CleCopieError, MotDePasse, Restauration, SansSauvegardes, Sauvegardes, sans_copie,
+    CleCopieError, MotDePasse, Porteur, Restauration, SansSauvegardes, Sauvegardes, sans_copie,
 };
 pub use server::{
     ApiContext, CopyPassword, EtatReprise, Locked, Refusals, Resolver, Sealer, Validator, serve,

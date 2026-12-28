@@ -11,10 +11,10 @@ use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Decision, Identity, Verb, authorize};
-use ruche_config::{Genre, Kind, Object, ObjectKey, ServiceSpec, UsageDisque};
+use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec, UsageDisque};
 use ruche_core::{Name, NameError, NamespacePath};
 use ruche_debug::trame::Trame;
-use ruche_state::Store;
+use ruche_state::{Placement, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -24,6 +24,7 @@ use crate::audit::unavailable;
 use crate::server::{
     ApiContext, Body, coded, commit, error, json_body, note, platform, read_json, shares,
 };
+use crate::services::ailleurs;
 use crate::session::Live;
 
 pub(crate) const TARGET: &str = "plateforme";
@@ -241,13 +242,166 @@ pub struct Restauration {
     pub annuler: bool,
 }
 
-/// Vrai pour un service qui a des données, et aucun disque où les copier.
-pub fn sans_copie(state: &Store, s: &ServiceSpec) -> bool {
-    s.sauvegarde.is_none()
-        && s.genre() == Genre::Stateful
-        && !state.list(Kind::Disque, None).iter().any(|v| {
-            matches!(&v.value, Object::Disque(d) if d.defaut && d.usage == UsageDisque::Sauvegarde)
+/// La machine qui a les volumes d'un service, et donc le copie.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Porteur {
+    /// Son nom ; `None` hors d'un cluster, ou si on ne le sait pas encore.
+    pub nom: Option<String>,
+    /// C'est cette machine.
+    pub ici: bool,
+    /// Un témoin n'a pas de clé de copie.
+    pub temoin: bool,
+    /// Elle n'est plus dans le cluster.
+    pub perdue: bool,
+}
+
+impl Porteur {
+    /// Celle de ce service.
+    pub fn de(p: &Placement, s: &ServiceSpec) -> Porteur {
+        let Placement::Cluster { moi, registre } = p else {
+            return Porteur {
+                ici: matches!(p, Placement::Seule),
+                ..Porteur::default()
+            };
+        };
+        let id = registre.place(s.node.as_ref());
+        match id.and_then(|i| registre.numero(i)) {
+            Some(m) => Porteur {
+                nom: Some(m.nom.to_string()),
+                ici: m.id == *moi,
+                temoin: registre.temoin(m.id),
+                perdue: false,
+            },
+            None => Porteur {
+                nom: s.node.as_ref().map(ToString::to_string),
+                perdue: true,
+                ..Porteur::default()
+            },
+        }
+    }
+
+    /// Vrai si ce disque est branché sur elle. Seule, une machine peut avoir changé
+    /// de nom : le disque est le sien.
+    pub fn a(&self, d: &DisqueSpec) -> bool {
+        let Lieu::Vm { machine, .. } = &d.lieu;
+        !self.perdue && self.nom.as_ref().is_none_or(|n| machine.as_str() == n)
+    }
+}
+
+fn disques(state: &Store) -> impl Iterator<Item = &DisqueSpec> {
+    let tous = state.list(Kind::Disque, None).into_iter();
+    tous.filter_map(|v| match &v.value {
+        Object::Disque(d) if d.usage == UsageDisque::Sauvegarde => Some(d),
+        _ => None,
+    })
+}
+
+fn a_garder(s: &ServiceSpec) -> bool {
+    s.sauvegarde.is_some() || s.genre() == Genre::Stateful
+}
+
+/// Pourquoi les données d'un service ne sont copiées nulle part ; `None` si elles
+/// ont un disque où aller, sur la machine qui les a, ou s'il n'y en a pas.
+pub fn sans_copie(state: &Store, p: &Placement, s: &ServiceSpec) -> Option<String> {
+    let porteur = Porteur::de(p, s);
+    // Sa machine est perdue : c'est dit autrement.
+    if !a_garder(s) || porteur.perdue {
+        return None;
+    }
+    if porteur.temoin {
+        return Some(format!(
+            "pas sauvegardé : « {} » est un témoin, sans clé de copie ; ses données ne sont copiées nulle part",
+            porteur.nom.unwrap_or_default()
+        ));
+    }
+    let choisi = |d: &DisqueSpec| match &s.sauvegarde {
+        Some(r) => r.vers.contains(&d.name),
+        None => d.defaut,
+    };
+    let un = disques(state).any(|d| choisi(d) && porteur.a(d));
+    (!un).then(|| "aucune sauvegarde : ses données ne sont copiées nulle part".into())
+}
+
+/// Disques que `vers` nomme et qui sont sur une autre machine que le service, avec
+/// leur machine ; et celle du service.
+pub(crate) fn vers_ailleurs(
+    state: &Store,
+    p: &Placement,
+    s: &ServiceSpec,
+) -> Option<(String, Vec<(Name, Name)>)> {
+    let porteur = Porteur::de(p, s);
+    let r = s.sauvegarde.as_ref()?;
+    if porteur.temoin || porteur.perdue {
+        return None;
+    }
+    let loin = disques(state).filter(|d| r.vers.contains(&d.name) && !porteur.a(d));
+    let loin = loin.map(|d| {
+        let Lieu::Vm { machine, .. } = &d.lieu;
+        (d.name.clone(), machine.clone())
+    });
+    let loin: Vec<_> = loin.collect();
+    (!loin.is_empty()).then(|| (porteur.nom.unwrap_or_default(), loin))
+}
+
+/// Ce qui ne se copie pas d'ici, par machine : `machine`, `services`, et `temoin` ou
+/// `perdue` si rien ne le copie.
+fn pas_d_ici(ctx: &ApiContext, projet: Option<&NamespacePath>) -> Vec<Value> {
+    let state = ctx.state.read();
+    let placement = ctx.state.placement(&state);
+    let mut par: BTreeMap<String, (Porteur, Vec<String>)> = BTreeMap::new();
+    for v in state.list(Kind::Service, projet) {
+        let Object::Service(s) = &v.value else {
+            continue;
+        };
+        let p = Porteur::de(&placement, s);
+        if let Some(nom) = p
+            .nom
+            .clone()
+            .filter(|_| a_garder(s) && (!p.ici || p.temoin))
+        {
+            let siens = &mut par.entry(nom).or_insert((p, vec![])).1;
+            siens.push(format!("{}/{}", s.namespace, s.name));
+        }
+    }
+    let ligne = |(machine, (p, services)): (String, (Porteur, Vec<String>))| {
+        json!({
+            "machine": machine,
+            "services": services,
+            "temoin": p.temoin,
+            "perdue": p.perdue,
         })
+    };
+    par.into_iter().map(ligne).collect()
+}
+
+/// Refus de ce qui touche aux copies d'un service d'une autre machine : elles sont
+/// sur ses disques, sous sa clé. `commande` est à y lancer.
+pub(crate) fn pas_ici(ctx: &ApiContext, k: &ObjectKey, commande: &str) -> Option<Response<Body>> {
+    let porteur = {
+        let state = ctx.state.read();
+        match state.get(k).map(|v| &v.value) {
+            Some(Object::Service(s)) => Porteur::de(&ctx.state.placement(&state), s),
+            _ => return None,
+        }
+    };
+    match porteur.temoin {
+        true => Some(sans_cle(
+            format!("`{k}` n'est pas sauvegardé"),
+            &porteur.nom.unwrap_or_default(),
+        )),
+        false => ailleurs(ctx, k, commande),
+    }
+}
+
+fn sans_cle(quoi: String, machine: &str) -> Response<Body> {
+    coded(
+        StatusCode::CONFLICT,
+        "R1724",
+        format!("{quoi} : « {machine} » est un témoin, sans clé de copie"),
+        Some(
+            "gardez les services à données sur une machine de confiance ; `ruche node` les montre",
+        ),
+    )
 }
 
 /// Serveur sans copies.
@@ -378,16 +532,38 @@ pub(crate) async fn run(ctx: &ApiContext, id: &Identity, req: Request<Incoming>)
         },
     };
     let etat = d.namespace.is_none() && d.service.is_none() && ctx.sauvegardes.etat_a_copier();
+    let mut autres = vec![];
     let services = match (d.namespace, d.service) {
-        (Some(namespace), Some(name)) => vec![ObjectKey {
-            kind: Kind::Service,
-            namespace,
-            name,
-        }],
+        (Some(namespace), Some(name)) => {
+            let k = ObjectKey {
+                kind: Kind::Service,
+                namespace,
+                name,
+            };
+            if let Some(r) = pas_ici(ctx, &k, "ruche sauvegarde lancer") {
+                note(ctx, id, ACTION, &k.to_string(), Outcome::Refus).await;
+                return r;
+            }
+            vec![k]
+        }
         (None, Some(_)) => return invalide("`service` demande `namespace`".into()),
-        (ns, None) => ctx.sauvegardes.a_copier(ns.as_ref()),
+        (ns, None) => {
+            autres = pas_d_ici(ctx, ns.as_ref());
+            ctx.sauvegardes.a_copier(ns.as_ref())
+        }
     };
     if services.is_empty() && !etat {
+        // Rien ici, mais une autre machine copie les siens : ce n'est pas un échec.
+        if autres
+            .iter()
+            .any(|a| a["temoin"] == false && a["perdue"] == false)
+        {
+            return json_body(StatusCode::OK, json!({ "copies": [], "ailleurs": autres }));
+        }
+        if let Some(t) = autres.iter().find(|a| a["temoin"] == true) {
+            let nom = t["machine"].as_str().unwrap_or_default();
+            return sans_cle("rien à copier".into(), nom);
+        }
         return coded(
             StatusCode::CONFLICT,
             "R1724",
@@ -417,7 +593,10 @@ pub(crate) async fn run(ctx: &ApiContext, id: &Identity, req: Request<Incoming>)
         faits
     });
     match fait.await {
-        Ok(faits) => json_body(StatusCode::OK, json!({ "copies": faits })),
+        Ok(faits) => json_body(
+            StatusCode::OK,
+            json!({ "copies": faits, "ailleurs": autres }),
+        ),
         Err(e) => echec(format!("copie interrompue : {e}")),
     }
 }
