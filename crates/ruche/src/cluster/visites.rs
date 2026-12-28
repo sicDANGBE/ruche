@@ -8,14 +8,15 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ruche_lien::{Annuaire, Flux, Lien, Machine, Role};
-use ruche_proxy::{Entree, Octets, Origine, Ouverture, Porche, Relais, Tete, Visite};
+use ruche_proxy::{Entree, Octets, Ouverture, Relais, Tete};
 use ruche_state::Command;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::net::UnixStream;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 use super::{Cluster, VISITE, verrou};
 use crate::alloc::Alloc;
-use crate::edge::ROUTES_WAIT;
+use crate::entree::moteur::Relayee;
 
 /// Visiteurs transmis en même temps. En dessous de ce que le lien accepte
 /// d'une machine : il reste de la place pour les échanges du cluster.
@@ -23,6 +24,8 @@ pub(super) const VISITEURS: usize = 7000;
 /// Une machine partie depuis moins longtemps redémarre peut-être : ses
 /// visiteurs l'attendent.
 const RELANCE: Duration = Duration::from_secs(10);
+/// Attente de l'entrée, au plus, au démarrage.
+const ENTREE_PRETE: Duration = Duration::from_secs(10);
 /// Ouverture d'un flux, rappel d'une machine cachée compris.
 const OUVERTURE: Duration = Duration::from_secs(10);
 
@@ -80,11 +83,6 @@ impl Relais for Passeur {
             c.transmettre(machine, tete).await
         })
     }
-
-    fn entree(&self) -> Entree {
-        let cluster = self.0.upgrade();
-        cluster.map(|c| c.entree_ici()).unwrap_or_default()
-    }
 }
 
 impl Cluster {
@@ -95,7 +93,7 @@ impl Cluster {
 
     /// Ce que cette machine accepte d'Internet. Seule, ou pas encore inscrite :
     /// tout.
-    fn entree_ici(&self) -> Entree {
+    pub(super) fn entree_ici(&self) -> Entree {
         let choix = || {
             let r = self.registre.lire().filter(|r| !r.attend())?;
             Some(r.entree(r.par_cle(&verrou(&self.marche).as_ref()?.cle)?.id))
@@ -109,10 +107,9 @@ impl Cluster {
         }
     }
 
-    /// Donne l'entrée où servir les visiteurs que les autres transmettent, une
-    /// fois les routes connues.
-    pub fn accueillir(&self, porche: Arc<Porche>) {
-        self.porche.send_replace(Some(porche));
+    /// Dit où passer les visiteurs que les autres machines transmettent.
+    pub fn accueillir(&self, entree: mpsc::Sender<Relayee>) {
+        self.accueil.send_replace(Some(entree));
     }
 
     async fn transmettre(&self, machine: u64, tete: Tete) -> Result<Box<dyn Octets>> {
@@ -144,25 +141,28 @@ impl Cluster {
         Ok(lien)
     }
 
-    /// Sert un visiteur arrivé par la machine `de`.
-    pub(super) async fn visiteur(&self, de: &Machine, tete: &[u8], flux: Flux) {
+    /// Remet à l'entrée un visiteur arrivé par la machine `de`, sans le
+    /// déchiffrer.
+    pub(super) async fn visiteur(&self, de: &Machine, tete: &[u8], mut flux: Flux) {
         let Ok(tete) = serde_json::from_slice::<Tete>(tete) else {
             return;
         };
-        // Au démarrage, il patiente comme ceux qui entrent par ici.
-        let mut porche = self.porche.subscribe();
-        let porche = tokio::time::timeout(ROUTES_WAIT, porche.wait_for(Option::is_some)).await;
-        let Some(porche) = porche.ok().and_then(|p| p.ok()?.clone()) else {
-            return;
-        };
-        let visite = Visite {
-            visiteur: tete.visiteur,
-            fd: flux.descripteur(),
-            origine: Origine::Relayee {
+        let remettre = async {
+            let mut entree = self.accueil.subscribe();
+            let entree = entree.wait_for(Option::is_some).await.ok()?.clone()?;
+            let (ici, la) = UnixStream::pair().ok()?;
+            let relayee = Relayee {
+                tete,
                 sure: de.role == Role::Confiance,
-            },
+                fil: la.into_std().ok()?,
+            };
+            entree.send(relayee).await.ok()?;
+            Some(ici)
         };
-        porche.recevoir(tete.port, flux, visite).await;
+        let remis = tokio::time::timeout(ENTREE_PRETE, remettre).await;
+        if let Ok(Some(mut fil)) = remis {
+            let _ = tokio::io::copy_bidirectional(&mut flux, &mut fil).await;
+        }
     }
 
     /// Chez le maître : donne aux portes `tls` leur port, le même sur toutes

@@ -7,6 +7,7 @@
 
 mod appel;
 mod carte;
+mod fil;
 mod identite;
 mod lien;
 pub mod tls;
@@ -14,8 +15,9 @@ mod trame;
 
 pub use appel::{Attente, Flux, Service, TlsMachine, surveiller};
 pub use carte::{Carte, completer, completer_port};
+pub use fil::Fil;
 pub use identite::{Annuaire, ClePublique, Identite, Machine, Role};
-pub use lien::{Lien, Presence};
+pub use lien::{Arrivee, Lien, Presence};
 pub use trame::MAX_CORPS;
 
 /// Erreur du lien entre machines.

@@ -68,9 +68,9 @@ jour qu'elle : `sudo ruche completion --mettre-a-jour`, puis ouvrez un nouveau t
 Si Ruche était verrouillé, ou plus ancien que cette possibilité, elle demande 2 parts de la clé
 **avant** de toucher à quoi que ce soit, et les vérifie.
 
-Les données, les réglages et les conteneurs restent. Les sites ne répondent pas en HTTPS le
-temps du redémarrage, environ 3 secondes. `ruche update` ne revient jamais à une version plus
-ancienne.
+Les données, les réglages et les conteneurs restent. Les ports restent ouverts : les visiteurs
+qui arrivent pendant le redémarrage attendent un instant, et une réponse de plus d'une seconde
+peut être coupée. `ruche update` ne revient jamais à une version plus ancienne.
 
 - **Jusqu'à la 0.3.0, `ruche update` n'existe pas** : relancez la commande d'installation, elle
   fait la même mise à jour. Elle marche toujours.
@@ -80,17 +80,34 @@ ancienne.
   repart jamais d'un disque vide à la place du vôtre.
 - Depuis un script, si des parts sont nécessaires : envoyez-en 2 sur l'entrée de
   `ruche update`, une par ligne.
-- `--rester-verrouille` fait oublier la clé : les sites sont coupés jusqu'à `ruche unlock`.
+- `--rester-verrouille` fait oublier la clé. Les sites déjà servis restent ouverts, mais rien
+  d'autre ne marche jusqu'à `ruche unlock`.
 - Revenir à une version plus ancienne : `sudo systemctl stop ruche`, puis son `ruche install`, puis
   `sudo ruche unlock`. Sans l'arrêt, revenir à la 0.3.0 fait planter systemd, et il faut éteindre la
-  machine. Remplacer le seul
-  binaire ne suffit pas, Ruche refuserait de démarrer.
+  machine. Remplacer le seul binaire ne suffit pas, Ruche refuserait de démarrer.
 - Une installation faite par le playbook Ansible ou à la main se met à jour de la même façon.
 - Le téléchargement ne passe pas par un proxy HTTP.
 
 `ruche update` refuse donc un programme déposé par un compte GitHub piraté. **La première
 installation**, par `curl`, compare seulement une empreinte prise au même endroit : elle
 protège d'un téléchargement abîmé, pas d'un compte piraté.
+
+## Deux services sur la machine
+
+| Service | Rôle | S'il s'arrête |
+|---|---|---|
+| `ruche` | reçoit les ordres, garde la clé maître et les données, lance les conteneurs | les sites continuent, rien ne change et un conteneur qui tombe n'est pas relancé |
+| `ruche-entree` | reçoit les visiteurs, sans root, sans la clé maître ni les données | il revient en moins d'une seconde avec ses derniers réglages ; seules les visites en cours sont perdues |
+
+- Journal de l'entrée : `ruche logs`, avec celui de Ruche. Si `ruche` est arrêté :
+  `sudo journalctl -u ruche-entree`.
+- Couper les sites aussi : `sudo systemctl stop ruche ruche-entree`.
+- Machines reliées : passer un visiteur d'une machine à l'autre demande `ruche` sur les deux. S'il est
+  arrêté sur l'une, chacune sert encore ses propres sites à ceux qui arrivent chez elle.
+- Un certificat ne se renouvelle que si `ruche` tourne et est déverrouillé.
+- Le compte Linux `ruche-entree` n'a ni mot de passe ni dossier. `ruche uninstall` le retire.
+- Une installation par le playbook Ansible, ou `ruche server` lancé à la main, garde un seul
+  programme.
 
 ## Sur un PC ou chez un hébergeur
 
