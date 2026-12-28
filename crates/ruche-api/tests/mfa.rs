@@ -47,6 +47,7 @@ async fn wrong_first_code_does_not_enrol() {
     let mfa = Mfa::new(
         env.state.clone(),
         Arc::new(FakeSealer {
+            state: None,
             locked: false,
             temoin: false,
         }),
@@ -67,6 +68,7 @@ async fn lock_survives_restart() {
     // Une instance neuve n'a en mémoire rien de la précédente.
     let mfa = || {
         let sealer = Arc::new(FakeSealer {
+            state: None,
             locked: false,
             temoin: false,
         });
@@ -98,6 +100,7 @@ async fn used_code_is_remembered_across_restart() {
     let good = code_of(&secret, later);
     let mfa = || {
         let sealer = Arc::new(FakeSealer {
+            state: None,
             locked: false,
             temoin: false,
         });
@@ -171,6 +174,7 @@ async fn deleting_a_person_forgets_their_second_factor() {
     let mfa = Mfa::new(
         env.state.clone(),
         Arc::new(FakeSealer {
+            state: None,
             locked: false,
             temoin: false,
         }),

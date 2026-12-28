@@ -128,6 +128,8 @@ pub(crate) async fn read(ctx: &ApiContext, id: &Identity, query: &str) -> Respon
             Some("`sudo ruche doctor`"),
         );
     };
+    // Le coffre lit l'état : l'interroger avant de tenir la lecture.
+    let verrouille = ctx.sealer.is_locked();
     let state = ctx.state.read();
     let services: Vec<_> = noms
         .iter()
@@ -152,7 +154,7 @@ pub(crate) async fn read(ctx: &ApiContext, id: &Identity, query: &str) -> Respon
         StatusCode::OK,
         json!({
             "a_ms": a.as_millis() as u64,
-            "verrouille": ctx.sealer.is_locked(),
+            "verrouille": verrouille,
             "machine": machine,
             "services": services,
         }),
