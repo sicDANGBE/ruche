@@ -754,6 +754,39 @@ async fn export_needs_a_ready_instance() {
     assert!(vide(e.disque.path()));
 }
 
+/// Un long `[demarrage]` n'est pas une panne : les volumes rendus restent.
+#[tokio::test]
+async fn a_restored_service_gets_the_time_of_its_start_probe() {
+    let e = Essais::new().await;
+    e.fichiers("site", "").await;
+    let mut s = e.coffre.service(&cle_de("site")).unwrap();
+    let c = Coffre::new(
+        e.env.state.clone(),
+        e.env.ring.clone(),
+        ici(&e.env, &e.local, &e.audit),
+        Box::new(e.hote.clone()),
+        Lanceur::Fil,
+        Delais {
+            reprise: Duration::from_millis(20),
+            regard: Duration::from_millis(5),
+            ..delais()
+        },
+    );
+    s.probe_timing.start_period = Duration::ZERO;
+    e.hote.prete.store(false, SeqCst);
+    assert!(c.repart(&s).await.unwrap_err().contains("pas prêt"));
+    s.start = Some(ruche_config::StartProbe {
+        probe: s.probe.clone(),
+        timeout: Duration::from_secs(1),
+        max: Duration::from_secs(60),
+    });
+    let bientot = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        e.hote.prete.store(true, SeqCst);
+    };
+    assert_eq!(tokio::join!(c.repart(&s), bientot).0, Ok(true));
+}
+
 /// Un export muet attend sans limite, mais s'arrête quand on le demande.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_export_stops_with_the_service_or_ruche() {

@@ -151,6 +151,7 @@ fn word(s: InstanceState) -> &'static str {
         InstanceState::Creating => "création",
         InstanceState::Starting => "démarrage",
         InstanceState::Ready => "prête",
+        InstanceState::Cut => "ne répond plus",
         InstanceState::Unhealthy => "malsaine",
         InstanceState::Stopping => "arrêt en cours",
         InstanceState::Stopped => "arrêtée",
@@ -233,6 +234,11 @@ impl Operator for NodeOperator {
         let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         let s = status.get(&format!("{ns}/{service}"));
         s.map(|s| s.ready.clone()).unwrap_or_default()
+    }
+
+    fn adresses(&self, ns: &NamespacePath, service: &Name) -> Vec<std::net::Ipv4Addr> {
+        let pretes = self.ready(ns, service).into_iter();
+        pretes.filter_map(|id| self.driver.addr(&id)).collect()
     }
 
     fn memory(&self) -> Option<u64> {

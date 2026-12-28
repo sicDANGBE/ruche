@@ -111,6 +111,29 @@ depuis n'importe quelle machine de confiance. `debug`, `load` et `restaurer` se 
 service ; sinon Ruche dit laquelle (`R1529`). Les copies aussi se font sur chaque machine, vers ses
 propres disques : [sauvegarder un cluster](reference-sauvegarde.md#dans-un-cluster). Un témoin ne commande que ses propres services.
 
+### Un service en appelle un autre
+
+Rien à changer : `postgres:5432` marche depuis un site du même projet, où que tourne `postgres`, et
+continue de marcher s'il change de machine. Deux conditions :
+
+- le service appelé déclare ses `ports`. Sans eux, il ne se joint que depuis sa propre machine ;
+  `ruche logs` le signale ;
+- la connexion est en TCP. Rien ne passe en UDP d'une machine à l'autre.
+
+Un service `export` d'une équipe se joint aussi depuis ses projets, sur toutes les machines, sous le
+nom `cache.maison.ruche.internal`.
+
+La connexion passe par le lien, donc chiffrée. La machine de `postgres` vérifie à chaque fois que
+l'autre fait tourner un service de ce projet, que ce projet y a droit et que le port est déclaré :
+les autres projets n'y accèdent pas.
+
+- Ouvrir une connexion coûte quelques allers-retours entre les machines, et chaque requête en coûte
+  un. Gardez ensemble une application bavarde et sa base.
+- Machine du service débranchée : ses connexions sont coupées en 40 secondes au plus. Pendant un
+  redémarrage du service, une nouvelle connexion l'attend 5 secondes.
+- Redémarrer Ruche sur une des deux machines coupe ces connexions ; l'application se reconnecte.
+- 250 connexions à la fois par projet et par machine, et 1000 en tout vers les autres machines.
+
 ## Choisir les machines exposées sur Internet
 
 Une requête peut arriver par n'importe quelle machine : elle est passée, **encore chiffrée**, à celle

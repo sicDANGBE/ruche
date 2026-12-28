@@ -21,6 +21,7 @@ mod keyring;
 mod mesures;
 mod node;
 mod operate;
+mod passages;
 mod pauses;
 mod people;
 mod premier;

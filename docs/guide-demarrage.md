@@ -280,6 +280,10 @@ le port 443) dès que le nom DNS pointe vers la VM ; `ruche logs` affiche
   proxy et le DNS dès que la nouvelle est prête, puis s'arrête 6 s plus tard au moins.
 - Les conteneurs n'ont pas droit à `io_uring`, comme sous Docker. PostgreSQL 18 marche avec
   son réglage d'origine, pas avec `io_method = io_uring`.
+- Une application qui ne répond plus à sa sonde ne reçoit plus de visiteurs, mais n'est pas
+  relancée tout de suite : ils reviennent dès qu'elle répond. Au bout de 5 minutes de
+  silence, Ruche la relance ; `relance_apres` dans `[probe]` change ce délai. Une
+  application qui s'arrête d'elle-même est relancée aussitôt.
 - Une sonde attend 2 s. Pour un service plus lent, écrivez `timeout = "10s"` dans
   `[probe]`.
 - Un service qui a un volume n'a jamais deux instances actives à la fois.

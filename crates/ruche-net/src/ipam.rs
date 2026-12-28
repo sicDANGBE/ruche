@@ -26,6 +26,25 @@ struct Project {
     octet: u8,
     /// instance → dernier octet
     instances: BTreeMap<String, u8>,
+    /// passage vers un service → dernier octet
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    passages: BTreeMap<String, u8>,
+}
+
+impl Project {
+    /// Première adresse libre de `octets`.
+    fn libre(&self, mut octets: impl Iterator<Item = u8>) -> Result<u8, NetError> {
+        let pris = |o: &u8| {
+            self.instances
+                .values()
+                .chain(self.passages.values())
+                .any(|p| p == o)
+        };
+        octets.find(|o| !pris(o)).ok_or_else(|| {
+            let net = Ipv4Addr::new(10, 88, self.octet, 0);
+            NetError::Exhausted(format!("adresse dans {net}/24"))
+        })
+    }
 }
 
 /// Allocation des sous-réseaux et adresses ; sérialisable pour être gardée dans l'état.
@@ -65,18 +84,20 @@ impl Ipam {
             Project {
                 octet,
                 instances: BTreeMap::new(),
+                passages: BTreeMap::new(),
             },
         );
         Ok(net_of(ns, octet))
     }
 
-    /// Vrai si chaque projet a son réseau, et chaque instance son adresse.
+    /// Vrai si chaque projet a son réseau, et chaque instance ou passage son
+    /// adresse.
     pub fn coherent(&self) -> bool {
         let uniques = |o: Vec<u8>| o.iter().collect::<BTreeSet<_>>().len() == o.len();
         let projets = self.projects.values();
         uniques(projets.clone().map(|p| p.octet).collect())
             && projets.clone().all(|p| {
-                let ici = p.instances.values();
+                let ici = p.instances.values().chain(p.passages.values());
                 p.octet > 0
                     && uniques(ici.clone().copied().collect())
                     && ici.clone().all(|o| (2..=254).contains(o))
@@ -88,6 +109,14 @@ impl Ipam {
         self.projects
             .get(&ns.to_string())
             .map(|p| net_of(ns, p.octet))
+    }
+
+    /// Projets connus.
+    pub fn projets(&self) -> Vec<NamespacePath> {
+        self.projects
+            .keys()
+            .filter_map(|k| k.parse().ok())
+            .collect()
     }
 
     /// Ponts de tous les projets connus.
@@ -105,7 +134,7 @@ impl Ipam {
 
     /// Adresse d'une instance (`.2` à `.254`), attribuée au premier appel.
     pub fn instance(&mut self, ns: &NamespacePath, id: &str) -> Result<Ipv4Addr, NetError> {
-        let net = self.project(ns)?;
+        self.project(ns)?;
         let p = self
             .projects
             .get_mut(&ns.to_string())
@@ -113,10 +142,7 @@ impl Ipam {
         if let Some(o) = p.instances.get(id) {
             return Ok(Ipv4Addr::new(10, 88, p.octet, *o));
         }
-        let used: Vec<u8> = p.instances.values().copied().collect();
-        let o = (2..=254u8)
-            .find(|o| !used.contains(o))
-            .ok_or_else(|| NetError::Exhausted(format!("adresse dans {}/24", net.subnet)))?;
+        let o = p.libre(2..=254)?;
         p.instances.insert(id.to_string(), o);
         Ok(Ipv4Addr::new(10, 88, p.octet, o))
     }
@@ -132,6 +158,42 @@ impl Ipam {
     pub fn release_instance(&mut self, ns: &NamespacePath, id: &str) {
         if let Some(p) = self.projects.get_mut(&ns.to_string()) {
             p.instances.remove(id);
+        }
+    }
+
+    /// Adresse par laquelle ce projet joint un service qui n'est pas sur son
+    /// pont : un passage. Prise par le haut : celle d'une instance partie, que ses voisines
+    /// cherchent encore à son ancienne carte, ne sert pas aussitôt.
+    pub fn passage(&mut self, ns: &NamespacePath, id: &str) -> Result<Ipv4Addr, NetError> {
+        self.project(ns)?;
+        let p = self
+            .projects
+            .get_mut(&ns.to_string())
+            .expect("créé ci-dessus");
+        let o = match p.passages.get(id) {
+            Some(o) => *o,
+            None => p.libre((2..=254).rev())?,
+        };
+        p.passages.insert(id.to_string(), o);
+        Ok(Ipv4Addr::new(10, 88, p.octet, o))
+    }
+
+    /// Passages d'un projet.
+    pub fn passages(&self, ns: &NamespacePath) -> BTreeMap<String, Ipv4Addr> {
+        let p = self.projects.get(&ns.to_string());
+        let tous = p.into_iter().flat_map(|p| {
+            let adresse = |o: &u8| Ipv4Addr::new(10, 88, p.octet, *o);
+            p.passages
+                .iter()
+                .map(move |(id, o)| (id.clone(), adresse(o)))
+        });
+        tous.collect()
+    }
+
+    /// Rend l'adresse d'un passage.
+    pub fn release_passage(&mut self, ns: &NamespacePath, id: &str) {
+        if let Some(p) = self.projects.get_mut(&ns.to_string()) {
+            p.passages.remove(id);
         }
     }
 }

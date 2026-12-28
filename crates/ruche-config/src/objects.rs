@@ -266,8 +266,23 @@ pub struct ProbeTiming {
     pub timeout: Duration,
     /// Échecs consécutifs avant « malade » (3).
     pub failures: u32,
-    /// Grâce au démarrage (60 s).
+    /// Grâce au démarrage (60 s), sans sonde de démarrage.
     pub start_period: Duration,
+    /// Temps sans réponse, trafic coupé, avant de relancer l'instance.
+    #[serde(
+        default = "restart_after",
+        skip_serializing_if = "is_default_restart_after"
+    )]
+    pub restart_after: Duration,
+}
+
+fn restart_after() -> Duration {
+    Duration::from_secs(300)
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // imposé par serde
+fn is_default_restart_after(d: &Duration) -> bool {
+    *d == restart_after()
 }
 
 impl Default for ProbeTiming {
@@ -277,8 +292,21 @@ impl Default for ProbeTiming {
             timeout: Duration::from_secs(2),
             failures: 3,
             start_period: Duration::from_secs(60),
+            restart_after: restart_after(),
         }
     }
+}
+
+/// Sonde de démarrage : quand envoyer les premiers visiteurs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartProbe {
+    /// Ce qui est vérifié, chaque seconde.
+    pub probe: Probe,
+    /// Attente d'une réponse (2 s).
+    pub timeout: Duration,
+    /// Temps au plus avant de renoncer à cette version (60 s).
+    pub max: Duration,
 }
 
 /// Valeur d'une variable d'environnement.
@@ -412,6 +440,9 @@ pub struct ServiceSpec {
     /// doublon, le dernier l'emporte, et `env` sur tous.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_from: Vec<Name>,
+    /// Sonde de démarrage ; `None` : la même que `probe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<StartProbe>,
     /// Fichiers des `configs`, chemin complet → contenu. Remplis par
     /// [`ServiceSpec::with_configs`], jamais écrits dans l'état.
     #[serde(skip)]

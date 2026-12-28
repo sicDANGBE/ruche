@@ -36,6 +36,11 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Service.genre", nouveau("type", 2)),
     ("Service.sauvegarde", nouveau("sauvegarde", 2)),
     ("Service.volumes.*.ephemere", nouveau("ephemere", 2)),
+    ("Service.start", nouveau("demarrage", 2)),
+    (
+        "Service.probe_timing.restart_after",
+        nouveau("relance_apres", 2),
+    ),
 ];
 
 const fn nouveau(champ: &'static str, niveau: u32) -> Nouveaute {

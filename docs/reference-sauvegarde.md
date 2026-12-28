@@ -93,7 +93,8 @@ export = ["bash", "-o", "pipefail", "-c",
 **Si la commande contient un tube (`|`), gardez `bash -o pipefail`** : sans lui, seul le dernier
 programme compte, et l'échec de `pg_dumpall` passerait pour une réussite.
 
-Il faut une instance prête. Rien n'est gardé si :
+Il faut une instance prête : un service qui tourne mais ne répond plus à sa sonde n'est pas exporté
+(`R1722`). Rien n'est gardé si :
 
 - la commande échoue, ou le conteneur s'arrête en route ;
 - elle réussit sans rien écrire ;
@@ -202,7 +203,8 @@ l'échange. Dans l'ordre :
 4. **Il demande l'accord** : date et taille de la copie, et ce qui sera perdu (« tout ce qui a été
    écrit depuis 03:00 »). Jusque-là, Ctrl-C ou toute autre réponse ne change rien.
 5. Le service s'arrête, les volumes sont échangés, il redémarre. **S'il ne redevient pas prêt,
-   l'ancien volume revient tout seul** (`R1732`).
+   l'ancien volume revient tout seul** (`R1732`). Il a 5 minutes pour l'être, plus son `start_period`
+   ou le `max` de son `[demarrage]`.
 
 L'ancien volume est gardé 7 jours, et prend de la place pendant ce temps. Ces jours se comptent Ruche
 en marche : machine éteinte, ils n'avancent pas. Après un échec (`R1732`), c'est le volume restauré qui

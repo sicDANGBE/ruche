@@ -23,7 +23,7 @@ use crate::install::ordre::{self, Phase, Suivi};
 use crate::install::update::{MAX, Paquet, ecrite};
 
 /// Appel du maître : où en es-tu ? Corps : sa [`Consigne`]. Appels et flux ont
-/// chacun leurs numéros : le flux 12 est `ADMIN`. De 16 à 19, réservés dans les
+/// chacun leurs numéros : le flux 12 est `ADMIN`. De 21 à 24, réservés dans les
 /// deux aux sauvegardes d'une machine à l'autre.
 pub(super) const ETAT: u8 = 12;
 /// Appel du maître : passe à cette version. Corps : un [`Paquet`].

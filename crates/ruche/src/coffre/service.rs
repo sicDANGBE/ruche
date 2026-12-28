@@ -859,9 +859,13 @@ impl Coffre {
 
     fn prete(&self, s: &ServiceSpec) -> Result<String, Echec> {
         self.hote.prete(&s.namespace, &s.name).ok_or_else(|| {
+            let suite = match self.hote.en_marche(&s.namespace, &s.name) {
+                true => " ; il tourne, mais sa sonde échoue ou n'a pas encore réussi",
+                false => "",
+            };
             Echec::new(
                 "R1722",
-                "export impossible : aucune instance du service n'est prête",
+                format!("export impossible : aucune instance du service n'est prête{suite}"),
             )
         })
     }

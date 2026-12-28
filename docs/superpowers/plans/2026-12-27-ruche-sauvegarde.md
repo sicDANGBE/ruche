@@ -235,7 +235,7 @@ Déroulé : préparer (volume neuf à côté) ; pour une base, instance à part 
 
 **Fichiers :** `ruche-coffre/src/distant.rs`, `ruche/src/coffre/recevoir.rs`, `ruche/src/cluster/mod.rs`.
 
-**Produit :** genres d'appel **16 à 19** du lien (`DEPOSER`, `LIRE`, `LISTER`, `EFFACER` ; 1 à 9 sont au cluster), flux pour les paquets ; `Distant: Support`. Chez celui qui reçoit : `<dossier>/<machine>/`, `corbeille/<date>/`, vidée après 30 jours **à son horloge**.
+**Produit :** genres d'appel **21 à 24** du lien (`DEPOSER`, `LIRE`, `LISTER`, `EFFACER` ; 1 à 16 et 20 sont au cluster), flux pour les paquets ; `Distant: Support`. Chez celui qui reçoit : `<dossier>/<machine>/`, `corbeille/<date>/`, vidée après 30 jours **à son horloge**.
 
 - [ ] Tests (3M) : `hacked_source_cannot_erase` (efface tout, puis restauration depuis `--avant <date>`) ; `overwrite_is_refused` ; `machine_sees_only_its_own_folder` ; `receiver_learns_only_sizes_and_dates` ; `receiver_checks_each_name_against_its_hash` ; `cut_link_resumes_without_resending` ; `receiver_keeps_5_percent_free` ; `source_clock_does_not_matter` ; `sites_stay_fast_during_a_copy` (débit borné par `debit_max`, défaut : la moitié mesurée).
 - [ ] Code. Commit `store backups on another machine`.
@@ -326,7 +326,7 @@ Demande l'étape 5 du cluster (trafic entre machines) ; sinon, attendre et livre
 ## À coordonner
 
 - **Survivre à un plantage** (PR 33) : `__coffre` est un enfant du processus des ordres. S'il est coupé en deux avant la tâche 7, seule la place de `Coffre` change.
-- **Cluster**, étape 3 : `ServiceSpec::genre()` sert au placement. Genres 16 à 19 du lien réservés ici.
+- **Cluster**, étape 3 : `ServiceSpec::genre()` sert au placement. Genres 21 à 24 du lien réservés ici.
 - **Pods, sondes, tâches planifiées** : `[sauvegarde]` appartient au pod, `export` vise le conteneur principal ; `Horaire` est commun.
 
 ## Couverture de la spec
