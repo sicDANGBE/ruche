@@ -362,7 +362,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["audit"]
             | ["audit", "verify"]
             | ["sauvegarde", "copies", ..]
-            | ["logs" | "historique" | "objects", ..]
+            | ["logs" | "historique" | "objects" | "quota", ..]
             | ["debug", "sessions"]
             | ["maj"]
             | ["maj", "publiee"]
@@ -372,7 +372,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         | ("POST", ["unlock" | "acces"] | ["mfa", "enrolement" | "confirmation"])
         | ("POST", ["debug", .., "cle"])
         // Ne changent rien.
-        | ("POST", ["images", "check" | "sbom"] | ["noeuds", "sante"])
+        | ("POST", ["images", "check" | "sbom" | "empreinte"] | ["noeuds", "sante"])
         // Porte des octets, sans donner aucun droit : l'autre bout contrôle.
         | ("POST", ["noeuds", _, "passage"]) => Exige::Cle,
         // Selon ce que l'autre machine demande : voir `attester`.
@@ -400,6 +400,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["debug", .., "signal" | "session" | "capture" | "revocation"]
             | ["sauvegarde", "lancer"]
             | ["disques", _, "mesurer" | "accepter"]
+            | ["depots", _, "pause" | "reprendre"]
             | ["alerte", "essai"],
         )
         // Où partent les alertes de cette machine.
@@ -772,6 +773,13 @@ mod tests {
     /// La machine de confiance « dsm01 », dont la signature est le message.
     fn dsm01(par: &str, message: &[u8], signature: &[u8]) -> bool {
         par == "dsm01" && message == signature
+    }
+
+    #[test]
+    fn quotas_are_read_from_afar_with_the_key_alone() {
+        for segs in [&["quota"][..], &["quota", "boutique", "site"]] {
+            assert!(matches!(exige(&Method::GET, segs), Exige::Cle), "{segs:?}");
+        }
     }
 
     #[test]

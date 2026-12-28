@@ -156,11 +156,15 @@ impl Puller {
     }
 
     fn session<'a>(&'a self, image: &'a ImageRef) -> Session<'a> {
+        self.depot(&image.registry, &image.repository)
+    }
+
+    fn depot<'a>(&'a self, registry: &'a str, repository: &'a str) -> Session<'a> {
         Session {
             puller: self,
-            registry: &image.registry,
-            repository: &image.repository,
-            base: self.base(&image.registry),
+            registry,
+            repository,
+            base: self.base(registry),
             token: None,
         }
     }
@@ -333,9 +337,16 @@ impl Session<'_> {
         &mut self,
         digest: &str,
     ) -> Result<(Vec<u8>, Option<String>), ImageError> {
+        let (body, ct) = self.fetch_named(digest).await?;
+        verify(digest, &body, &format!("manifeste {digest}"))?;
+        Ok((body, ct))
+    }
+
+    /// Manifeste ou index sous ce nom : une étiquette n'en garantit rien.
+    async fn fetch_named(&mut self, nom: &str) -> Result<(Vec<u8>, Option<String>), ImageError> {
         let resp = self
             .get(
-                &format!("manifests/{digest}"),
+                &format!("manifests/{nom}"),
                 &[
                     MT_OCI_MANIFEST,
                     MT_OCI_INDEX,
@@ -349,9 +360,7 @@ impl Session<'_> {
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let body = read_small(resp, "manifeste").await?;
-        verify(digest, &body, &format!("manifeste {digest}"))?;
-        Ok((body, ct))
+        Ok((read_small(resp, "manifeste").await?, ct))
     }
 
     async fn fetch_small_blob(&mut self, digest: &str, what: &str) -> Result<Vec<u8>, ImageError> {
@@ -525,8 +534,8 @@ fn current_arch() -> &'static str {
 const LOCAL_OF: &str = "local/";
 
 /// Registre permis et image référencée par empreinte.
-fn check_reference(image: &ImageRef, allowed: &[String]) -> Result<(), ImageError> {
-    if !registry_allowed(&image.registry, allowed) {
+fn check_registry(registry: &str, allowed: &[String]) -> Result<(), ImageError> {
+    if !registry_allowed(registry, allowed) {
         let shown = allowed.iter().map(String::as_str);
         let shown: Vec<&str> = shown.filter(|a| !a.starts_with(LOCAL_OF)).collect();
         let list = match shown.is_empty() {
@@ -534,10 +543,15 @@ fn check_reference(image: &ImageRef, allowed: &[String]) -> Result<(), ImageErro
             false => shown.join(", "),
         };
         return Err(ImageError::RegistryNotAllowed {
-            registry: image.registry.clone(),
+            registry: registry.to_owned(),
             allowed: list,
         });
     }
+    Ok(())
+}
+
+fn check_reference(image: &ImageRef, allowed: &[String]) -> Result<(), ImageError> {
+    check_registry(&image.registry, allowed)?;
     if digest_hex(&image.digest).is_none() {
         return Err(ImageError::InvalidReference(format!(
             "{} : empreinte sha256 attendue",
@@ -711,13 +725,83 @@ pub async fn presente(image: &ImageRef, puller: &Puller) -> Result<(), ImageErro
     }
     let mut s = puller.session(image);
     let (octets, ct) = s.fetch_manifest(&image.digest).await?;
+    pour_ici(&s, &octets, ct, &image.digest)
+}
+
+/// Ce manifeste convient-il à cette machine ?
+fn pour_ici(
+    s: &Session<'_>,
+    octets: &[u8],
+    ct: Option<String>,
+    digest: &str,
+) -> Result<(), ImageError> {
     let m: Manifest =
-        serde_json::from_slice(&octets).map_err(|e| s.err(format!("manifeste illisible : {e}")))?;
+        serde_json::from_slice(octets).map_err(|e| s.err(format!("manifeste illisible : {e}")))?;
     let media = m.media_type.clone().or(ct).unwrap_or_default();
     match est_un_index(&m, &media) {
-        true => plateforme(&m, &image.digest).map(drop),
+        true => plateforme(&m, digest).map(drop),
         false => Ok(()),
     }
+}
+
+/// Image nommée par une étiquette (`docker.io/library/nginx:1.29`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Etiquette {
+    /// Nom sans l'étiquette, tel qu'écrit.
+    pub nom: String,
+    /// Registre (`docker.io` si absent).
+    pub registry: String,
+    repository: String,
+    etiquette: String,
+}
+
+impl std::str::FromStr for Etiquette {
+    type Err = ImageError;
+
+    fn from_str(s: &str) -> Result<Self, ImageError> {
+        let refus = |m: &str| ImageError::InvalidReference(format!("{s} : {m}"));
+        if s.contains('@') {
+            return Err(refus("cette image a déjà son empreinte"));
+        }
+        let coupe = s.rsplit_once(':').filter(|(_, e)| !e.contains('/'));
+        let (nom, etiquette) = coupe
+            .ok_or_else(|| refus("étiquette attendue, par exemple `docker.io/n8nio/n8n:1.99.0`"))?;
+        let permis = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+        if etiquette.is_empty() || etiquette.len() > 128 || !etiquette.bytes().all(permis) {
+            return Err(refus("étiquette impossible"));
+        }
+        // Les mêmes règles que pour une image déclarée.
+        let r: ImageRef = format!("{nom}@sha256:{}", "0".repeat(64))
+            .parse()
+            .map_err(|_| refus("nom d'image impossible"))?;
+        Ok(Etiquette {
+            nom: nom.to_owned(),
+            registry: r.registry,
+            repository: r.repository,
+            etiquette: etiquette.to_owned(),
+        })
+    }
+}
+
+/// Référence par empreinte de l'image que cette étiquette désigne en ce moment,
+/// sans la tirer. Refuse une image qui n'est pas pour cette machine.
+pub async fn empreinte(
+    e: &Etiquette,
+    allowed: &[String],
+    puller: &Puller,
+) -> Result<String, ImageError> {
+    if e.registry == LOCAL {
+        return Err(ImageError::InvalidReference(format!(
+            "{} : une image faite ici n'a pas d'étiquette, `ruche harden` a donné sa référence",
+            e.nom
+        )));
+    }
+    check_registry(&e.registry, allowed)?;
+    let mut s = puller.depot(&e.registry, &e.repository);
+    let (octets, ct) = s.fetch_named(&e.etiquette).await?;
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&octets)));
+    pour_ici(&s, &octets, ct, &digest)?;
+    Ok(format!("{}@{digest}", e.nom))
 }
 
 /// Faits de chaque couche, dans l'ordre de [`RootfsLayers::lower_dirs`].

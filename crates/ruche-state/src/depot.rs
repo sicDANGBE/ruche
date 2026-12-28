@@ -60,9 +60,25 @@ pub struct Suivi {
     pub vu: Option<Vu>,
     /// Pourquoi il attend, est refusé ou n'est pas lu.
     pub raison: Option<String>,
-    /// Ce qu'un commit en attente changerait : signe et objet.
+    /// Ce qu'un commit en attente changerait : signe et objet. S'il est en
+    /// service, ce que Ruche a remis comme lui en dernier.
     #[serde(default)]
     pub objets: Vec<String>,
+    /// Quand ces objets ont été remis comme dans le commit, en secondes Unix.
+    #[serde(default)]
+    pub corrige: Option<u64>,
+    /// Objets que le dépôt n'a plus, laissés en place.
+    #[serde(default)]
+    pub en_trop: Vec<String>,
+}
+
+/// Suivi suspendu par une personne : rien n'est appliqué ni corrigé.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pause {
+    /// Qui.
+    pub par: String,
+    /// Depuis quand, en secondes Unix.
+    pub le: u64,
 }
 
 /// Commit accepté par une personne.
@@ -77,6 +93,7 @@ pub struct Accepte {
 const APPLIQUE: &str = "applique";
 const SUIVI: &str = "suivi";
 const ACCEPTE: &str = "accepte";
+const PAUSE: &str = "pause";
 
 /// Début de ce qui est à ce dépôt. Tout part avec lui, même ce qu'une version
 /// plus récente y a écrit : deux machines n'en gardent pas un état différent.
@@ -105,6 +122,19 @@ pub fn suivi(s: &Store, nom: &Name) -> Option<Suivi> {
 /// Dernier commit accepté.
 pub fn accepte(s: &Store, nom: &Name) -> Option<Accepte> {
     lire(s, nom, ACCEPTE)
+}
+
+/// Suivi suspendu.
+pub fn pause(s: &Store, nom: &Name) -> Option<Pause> {
+    lire(s, nom, PAUSE)
+}
+
+/// Suspend le suivi, ou le reprend.
+pub fn suspendre(nom: &Name, p: Option<&Pause>) -> Command {
+    Command::PutBlob {
+        key: blob(nom, PAUSE),
+        value: p.map_or(vec![], |p| serde_json::to_vec(p).unwrap_or_default()),
+    }
 }
 
 /// Ce qui note le commit en service, à écrire avec ses objets. L'accord donné

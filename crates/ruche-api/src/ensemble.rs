@@ -56,11 +56,19 @@ pub(crate) struct Commit {
 
 impl Commit {
     /// Rien n'a changé depuis la décision d'appliquer ce commit.
-    fn tient(&self, etat: &Store) -> bool {
+    fn tient(&self, etat: &Store, essai: bool) -> bool {
         let cle = Object::Depot(self.depot.clone()).key();
         let declare = etat.get(&cle).map(|v| &v.value);
         matches!(declare, Some(Object::Depot(d)) if *d == self.depot)
             && depot::applique(etat, &self.depot.name) == self.avant
+            && (essai || depot::pause(etat, &self.depot.name).is_none())
+    }
+
+    /// Ce commit est déjà en service : ses objets sont remis comme lui, même si
+    /// quelqu'un les a pris. Sauf à un autre dépôt : ils se les reprendraient
+    /// sans fin.
+    fn corrige(&self) -> bool {
+        self.avant.as_ref() == Some(&self.nouveau)
     }
 }
 
@@ -209,16 +217,17 @@ pub(crate) async fn envoyer(
     for _ in 0..ESSAIS {
         crate::server::etat_recu(ctx).await;
         let avant = ctx.state.read().copie();
-        if commit.is_some_and(|c| !c.tient(&avant)) {
+        if commit.is_some_and(|c| !c.tient(&avant, d.essai)) {
             return error(
                 StatusCode::CONFLICT,
                 "le dépôt a changé pendant l'envoi : rien n'a été changé",
                 None,
             );
         }
-        let plan = match planifier(ctx, id, d, &lus, &avant).await {
+        let corrige = commit.is_some_and(Commit::corrige);
+        let plan = match planifier(ctx, id, d, corrige, &lus, &avant).await {
             Ok(mut p) => {
-                if let Some(c) = commit {
+                if let Some(c) = commit.filter(|_| !corrige) {
                     p.blobs.extend(depot::noter_applique(&d.nom, &c.nouveau));
                 }
                 p
@@ -321,6 +330,7 @@ async fn planifier(
     ctx: &ApiContext,
     id: &Identity,
     d: &Demande,
+    corrige: bool,
     lus: &[Lu],
     avant: &Store,
 ) -> Result<Plan, Response<Body>> {
@@ -402,12 +412,15 @@ async fn planifier(
         let action = match ancien {
             None => Action::Cree,
             Some(a) if *a == o => Action::Inchange,
+            Some(a) if corrige && valeur_donnee(a, &o) => Action::Inchange,
             Some(_) => Action::Change,
         };
         let proprietaire = ensemble::de(avant, &cle);
         let pris = proprietaire.clone().filter(|p| *p != d.nom);
         let etranger = pris.is_some() || (proprietaire.is_none() && action == Action::Change);
-        if etranger && !d.prendre {
+        let a_un_depot = |n: &Name| avant.get(&crate::depot::cle(n)).is_some();
+        let rendre = corrige && !pris.as_ref().is_some_and(a_un_depot);
+        if etranger && !d.prendre && !rendre {
             refus.push(l.montrer(pas_a_vous(&cle, pris.as_ref())));
         }
         if proprietaire.as_ref() != Some(&d.nom) {
@@ -473,6 +486,17 @@ async fn planifier(
         blobs,
         avertissements: avertis,
     })
+}
+
+/// Le dépôt demande une valeur tirée au hasard, et `ruche secret set` en a donné
+/// une autre : elle reste, ce n'est pas un écart.
+fn valeur_donnee(ancien: &Object, nouveau: &Object) -> bool {
+    let (Object::Secret(a), Object::Secret(n)) = (ancien, nouveau) else {
+        return false;
+    };
+    let mut a = a.clone();
+    a.generated = n.generated;
+    a == *n
 }
 
 fn pas_a_vous(cle: &ObjectKey, a: Option<&Name>) -> Diagnostic {
@@ -587,7 +611,11 @@ async fn ecrire(
         let n = &c.nouveau;
         let details = json!({ "commit": n.commit, "titre": n.titre, "par": n.par });
         let cible = format!("depot/{nom}");
-        let trace = crate::server::commit(ctx, id, "commit", &cible, Outcome::Ok, Some(details));
+        let action = match c.corrige() {
+            true => "ecart",
+            false => "commit",
+        };
+        let trace = crate::server::commit(ctx, id, action, &cible, Outcome::Ok, Some(details));
         if let Err(e) = trace.await {
             return Ok(unavailable(&e));
         }

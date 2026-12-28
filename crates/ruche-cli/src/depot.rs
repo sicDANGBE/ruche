@@ -26,6 +26,23 @@ pub enum DepotAction {
         /// Commit attendu : ses 7 premiers caractères au moins.
         commit: Option<String>,
     },
+    /// Suspend le suivi : rien n'est appliqué ni corrigé, le temps d'un incident.
+    ///
+    /// Ruche continue de lire le dépôt et de montrer ce qui changerait.
+    Pause {
+        /// Dépôt.
+        #[arg(add = Noms::new(complete::depots))]
+        nom: String,
+    },
+    /// Reprend le suivi : le dépôt fait foi de nouveau.
+    ///
+    /// Ce qui a été changé à la main pendant la pause est remis comme dans le
+    /// dernier commit.
+    Reprendre {
+        /// Dépôt.
+        #[arg(add = Noms::new(complete::depots))]
+        nom: String,
+    },
 }
 
 pub(crate) async fn run(api: &ApiClient, action: Option<&DepotAction>) -> ExitCode {
@@ -53,6 +70,27 @@ pub(crate) async fn run(api: &ApiClient, action: Option<&DepotAction>) -> ExitCo
             };
             accepter(api, nom, d, commit.as_deref()).await
         }
+        Some(DepotAction::Pause { nom }) => {
+            let fait = format!(
+                "✓ `{nom}` en pause : rien n'est appliqué ni corrigé jusqu'à `ruche depot reprendre {nom}`"
+            );
+            suspendre(api, nom, "pause", &fait).await
+        }
+        Some(DepotAction::Reprendre { nom }) => {
+            let fait = format!("✓ suivi de `{nom}` repris : où il en est, `ruche depot`");
+            suspendre(api, nom, "reprendre", &fait).await
+        }
+    }
+}
+
+async fn suspendre(api: &ApiClient, nom: &str, action: &str, fait: &str) -> ExitCode {
+    let chemin = format!("/v1/depots/{nom}/{action}");
+    match call(api, "POST", &chemin, Value::Null).await {
+        Ok(_) => {
+            println!("{fait}");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
     }
 }
 
@@ -67,7 +105,9 @@ fn court(v: &Value) -> String {
 /// Un dépôt, en quelques lignes ; la suite à donner en dernier.
 fn montrer(d: &Value) -> String {
     let (s, nom) = (&d["suivi"], texte(&d["nom"]));
+    let pause = &d["pause"];
     let etat = match s["etat"].as_str() {
+        Some("a-jour" | "attente") if pause.is_object() => "⏸ en pause",
         Some("a-jour") => "✓ appliqué",
         Some("attente") => "⏸ attend votre accord",
         Some("echec") => "✗ refusé",
@@ -114,15 +154,40 @@ fn montrer(d: &Value) -> String {
         let r = r.lines().map(plain).collect::<Vec<_>>();
         ligne("raison", r.join("\n             "));
     }
+    let quand = |v: &Value| date(v.as_u64().unwrap_or_default().saturating_mul(1000));
+    let liste = |v: &Value| -> Vec<String> {
+        let noms = v.as_array().into_iter().flatten();
+        noms.map(texte).collect()
+    };
+    let objets = liste(&s["objets"]);
+    if s["corrige"].is_u64() && s["etat"] != "attente" {
+        let titre = format!("le {}, remis comme dans le dépôt :", quand(&s["corrige"]));
+        let lignes = [vec![titre], objets.clone()].concat();
+        ligne("écart", lignes.join("\n             "));
+    }
+    let en_trop = liste(&s["en_trop"]);
+    if !en_trop.is_empty() {
+        let lignes = [
+            vec!["plus dans le dépôt, laissé en place :".into()],
+            en_trop,
+        ]
+        .concat();
+        ligne("en trop", lignes.join("\n             "));
+    }
     if s["etat"] == "attente" {
-        let objets = s["objets"].as_array().into_iter().flatten().map(texte);
-        let objets: Vec<String> = objets.collect();
         let v = match objets.is_empty() {
             true => "aucun objet".into(),
             false => objets.join("\n             "),
         };
         ligne("changerait", v);
-        ligne("accepter", format!("ruche depot accepter {nom}"));
+        if !pause.is_object() {
+            ligne("accepter", format!("ruche depot accepter {nom}"));
+        }
+    }
+    if pause.is_object() {
+        let (le, par) = (quand(&pause["le"]), texte(&pause["par"]));
+        ligne("en pause", format!("depuis le {le}, par {par}"));
+        ligne("reprendre", format!("ruche depot reprendre {nom}"));
     }
     out
 }
@@ -192,5 +257,27 @@ mod tests {
              \x20            - config/a/x/deux\n\
              \x20 accepter   ruche depot accepter maison\n"
         );
+    }
+
+    #[test]
+    fn a_pause_and_a_corrected_change_are_shown() {
+        let d = json!({
+            "nom": "maison", "url": "https://git.exemple.fr/a.git", "branche": "main", "dossier": "",
+            "applique": { "commit": "a".repeat(40), "titre": "Un", "par": "clé x", "le": 0 },
+            "suivi": {
+                "etat": "a-jour", "vu": { "commit": "a".repeat(40) }, "raison": null,
+                "objets": ["~ config/a/x/un"], "corrige": 0, "en_trop": ["config/a/x/deux"],
+            },
+            "pause": { "par": "alice", "le": 0 },
+        });
+        let t = montrer(&d);
+        assert!(t.starts_with("maison  ⏸ en pause\n"), "{t}");
+        for attendu in [
+            ", remis comme dans le dépôt :\n             ~ config/a/x/un\n",
+            "  en trop    plus dans le dépôt, laissé en place :\n             config/a/x/deux\n",
+            ", par alice\n  reprendre  ruche depot reprendre maison\n",
+        ] {
+            assert!(t.contains(attendu), "{attendu}\n{t}");
+        }
     }
 }

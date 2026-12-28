@@ -1,8 +1,8 @@
 # Ruche : suivre un dépôt Git
 
 Conception validée par romeo le 2026-12-28 (issue 48). Ce document fixe l'étape 1.
-Les étapes 2 (écarts, pause, image tirée avant l'arrêt) et 3 (nouvelles images
-proposées, attente du résultat) n'ont pas de code ici.
+L'étape 2 (écarts, pause, image tirée avant l'arrêt) est décrite à la fin. L'étape 3
+(nouvelles images proposées, attente du résultat) n'a pas de code ici.
 
 ## Pour l'utilisateur
 
@@ -72,3 +72,18 @@ Les signatures sont celles de `ssh-keygen` (`gpg.format = ssh`), `ssh-ed25519` e
 
 R1900 dépôt mal déclaré ; R1901 lecture impossible ; R1902 aucun commit à
 accepter, ou pas celui-là ; R1903 mot de passe en clair ; R1904 fichier illisible.
+
+## Étape 2
+
+- **Écarts.** Quand le dernier commit de la branche est en service, il est renvoyé dès que la
+  révision de l'état change. S'il n'y a rien à remettre, rien n'est écrit. Un objet pris par un autre
+  ensemble est repris, sauf si cet ensemble est un autre dépôt déclaré : ils se le reprendraient sans
+  fin. Changé avec `--prendre`, un objet encore dans le dépôt lui reste.
+- **Après un démarrage**, le dépôt est relu en entier une fois : son contenu n'est pas dans l'état.
+- **Pause** : blob `depot/<nom>/pause`, contrôlé au moment d'écrire. Rien n'est appliqué ni corrigé ;
+  la lecture continue. Aucun champ nouveau dans `depot` : le niveau de l'état ne change pas.
+- **Image d'abord.** Le réconciliateur demande l'image au nœud avant de créer une instance, ou
+  d'arrêter celle qui tient un volume. Le téléchargement se fait à côté : les autres services ne
+  l'attendent pas. En échec, rien ne s'arrête, et il est réessayé après 1, 2, 4 s… jusqu'à 5 min.
+- **`ruche image empreinte`** demande au registre ce que désigne une étiquette, sans tirer l'image.
+- L'option `ecarts = "signaler"` de la conception n'est pas faite : la pause couvre ce besoin.

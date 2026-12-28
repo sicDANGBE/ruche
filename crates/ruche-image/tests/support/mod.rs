@@ -76,6 +76,13 @@ impl TestRegistry {
         self.inner.lock().unwrap().token = Some(token.to_string());
     }
 
+    /// Fait désigner ce manifeste par une étiquette.
+    pub fn tag(&self, name: &str, digest: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let o = inner.objects[digest].clone();
+        inner.objects.insert(name.into(), o);
+    }
+
     pub fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }
