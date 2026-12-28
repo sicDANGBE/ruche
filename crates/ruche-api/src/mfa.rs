@@ -131,6 +131,12 @@ fn blob(person: &Name) -> String {
     format!("mfa/{person}")
 }
 
+/// Ce qui oublie le second facteur d'une personne, à écrire dans l'état.
+pub(crate) fn forget(person: &Name) -> (String, Vec<u8>) {
+    let vide = serde_json::to_vec(&MfaState::default());
+    (blob(person), vide.unwrap_or_default())
+}
+
 impl Mfa {
     /// Avec l'horloge du système.
     pub fn new(state: Arc<StateNode>, sealer: Arc<dyn Sealer>) -> Arc<Self> {
@@ -156,11 +162,9 @@ impl Mfa {
 
     async fn save(&self, person: &Name, s: &MfaState) -> Result<(), MfaRefusal> {
         let value = serde_json::to_vec(s).map_err(|e| MfaRefusal::State(e.to_string()))?;
+        let key = blob(person);
         self.state
-            .write(Command::PutBlob {
-                key: blob(person),
-                value,
-            })
+            .write(Command::PutBlob { key, value })
             .await
             .map(|_| ())
             .map_err(|e| MfaRefusal::State(e.to_string()))

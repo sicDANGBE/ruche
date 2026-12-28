@@ -219,12 +219,13 @@ fn controle(
 pub(crate) async fn garde_objet(
     ctx: &ApiContext,
     id: &Identity,
+    action: &str,
     kind: Kind,
 ) -> Result<(), Response<Body>> {
     if !grave(kind) {
         return Ok(());
     }
-    garde_grave(ctx, id, &format!("apply {}", kind.as_str())).await
+    garde_grave(ctx, id, &format!("{action} {}", kind.as_str())).await
 }
 
 /// Exige un code tout récent, quand seule la demande lue dit qu'il en faut un.

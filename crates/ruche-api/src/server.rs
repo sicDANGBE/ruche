@@ -15,10 +15,11 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_authz::{Decision, Identity, Verb, authorize, may_grant};
 use ruche_config::{
-    ConfigSpec, Kind, NamespaceSpec, Object, ObjectKey, SecretSource, Severity, SourceMap, load,
+    ConfigSpec, Diagnostic, Kind, NamespaceSpec, Object, ObjectKey, SecretSource, Severity,
+    SourceMap, load,
 };
 use ruche_core::{Name, NamespacePath};
-use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode};
+use ruche_state::{Applied, Command, Event, NamespaceFilter, StateNode, Store, ensemble};
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
 
@@ -461,7 +462,7 @@ pub(crate) async fn note(
     }
 }
 
-fn diag_json(d: &ruche_config::Diagnostic, map: &SourceMap) -> Value {
+pub(crate) fn diag_json(d: &ruche_config::Diagnostic, map: &SourceMap) -> Value {
     json!({
         "code": d.code,
         "gravite": if d.severity == Severity::Error { "erreur" } else { "avertissement" },
@@ -473,12 +474,16 @@ fn diag_json(d: &ruche_config::Diagnostic, map: &SourceMap) -> Value {
     })
 }
 
-fn object_json(key: &ObjectKey, revision: u64, o: &Object) -> Value {
+fn object_json(state: &Store, key: &ObjectKey, revision: u64, o: &Object) -> Value {
     let mut v = serde_json::to_value(o).unwrap_or(Value::Null);
     if let Some(s) = v.get_mut("Secret") {
         s["source"] = json!("***");
     }
-    json!({ "key": key.to_string(), "revision": revision, "objet": v })
+    let mut out = json!({ "key": key.to_string(), "revision": revision, "objet": v });
+    if let Some(n) = ensemble::de(state, key) {
+        out["ensemble"] = json!(n);
+    }
+    out
 }
 
 /// Sert une requête et en garde trace dans les détails du journal.
@@ -529,6 +534,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         }
         (Method::GET, ["sante"]) => crate::services::health(ctx, id),
         (Method::POST, ["apply"]) => apply(ctx, id, req).await,
+        (Method::POST, ["ensemble"]) => crate::ensemble::apply(ctx, id, req).await,
         (Method::POST, ["unlock"]) => unlock(ctx, id, req).await,
         (Method::POST, ["rekey"]) => crate::rekey::begin(ctx, id, req).await,
         (Method::POST, ["rekey", "confirmation"]) => crate::rekey::confirm(ctx, id, req).await,
@@ -642,7 +648,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/entree|/port|/role]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/ensemble, /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sauver|/<nom>[/entree|/port|/role]], /v1/rejoindre",
             ),
         ),
     }
@@ -705,7 +711,7 @@ pub(crate) async fn read_json(req: Request<Incoming>) -> Result<Value, Response<
 }
 
 /// Droits, personnes et exceptions d'image : trace validée dans l'état avant d'agir.
-async fn record_change(
+pub(crate) async fn record_change(
     ctx: &ApiContext,
     id: &Identity,
     action: &str,
@@ -744,8 +750,25 @@ fn level_change(
         .then(|| json!({ "niveau": { "avant": old.image_level, "apres": n.image_level } }))
 }
 
+/// L'appelant peut-il écrire `object` à la place de `old` ?
+pub(crate) fn may_write(
+    id: &Identity,
+    object: &Object,
+    old: Option<&Object>,
+) -> Result<(), String> {
+    let key = object.key();
+    verb_check(id, Verb::Write, &key)?;
+    if let Object::Service(s) = object
+        && s.export
+    {
+        verb_check(id, Verb::Export, &key)?;
+    }
+    grant_check(id, Some(object))?;
+    grant_check(id, old)
+}
+
 /// Refuse de toucher à un droit que l'appelant ne pourrait pas accorder.
-fn grant_check(id: &Identity, o: Option<&Object>) -> Result<(), String> {
+pub(crate) fn grant_check(id: &Identity, o: Option<&Object>) -> Result<(), String> {
     match o {
         Some(Object::Droit(d)) => match may_grant(id, d) {
             Decision::Allow => Ok(()),
@@ -761,12 +784,11 @@ pub(crate) fn stored(ctx: &ApiContext, key: &ObjectKey) -> Option<Object> {
 
 /// Tenu pour supprimer un namespace, et pour y écrire : il ne disparaît pas
 /// sous un objet accepté juste avant.
-static NAMESPACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static NAMESPACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Ce qui empêche de supprimer un namespace : tout ce qu'il contient, ses
 /// projets compris. Seuls les noms que l'appelant peut lire sont donnés.
-fn content(ctx: &ApiContext, id: &Identity, n: &NamespaceSpec) -> Option<Response<Body>> {
-    let state = ctx.state.read();
+pub(crate) fn content(state: &Store, id: &Identity, n: &NamespaceSpec) -> Option<Diagnostic> {
     let inside: Vec<ObjectKey> = Kind::ALL
         .into_iter()
         .flat_map(|k| state.list(k, Some(&n.path)))
@@ -789,19 +811,16 @@ fn content(ctx: &ApiContext, id: &Identity, n: &NamespaceSpec) -> Option<Respons
         ),
         None => "demandez à un administrateur de supprimer d'abord ce contenu".into(),
     };
-    Some(coded(
-        StatusCode::CONFLICT,
-        "R0824",
-        format!(
-            "le namespace `{}` n'est pas vide : {}",
-            n.path,
-            names.join(", ")
-        ),
-        Some(&help),
-    ))
+    let msg = format!(
+        "le namespace `{}` n'est pas vide : {}",
+        n.path,
+        names.join(", ")
+    );
+    Some(Diagnostic::error("R0824", msg).help(help))
 }
 
 async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
+    let prendre = req.uri().query() == Some("prendre=1");
     let file = req
         .headers()
         .get("x-ruche-file")
@@ -834,21 +853,11 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     let mut object = loaded.object;
     let key = object.key();
     let target = key.to_string();
-    if let Err(r) = crate::acces::garde_objet(ctx, id, key.kind).await {
+    if let Err(r) = crate::acces::garde_objet(ctx, id, "apply", key.kind).await {
         return r;
     }
 
-    let mut check = verb_check(id, Verb::Write, &key);
-    if check.is_ok()
-        && let Object::Service(s) = &object
-        && s.export
-    {
-        check = verb_check(id, Verb::Export, &key);
-    }
-    check = check
-        .and_then(|()| grant_check(id, Some(&object)))
-        .and_then(|()| grant_check(id, stored(ctx, &key).as_ref()));
-    if let Err(reason) = check {
+    if let Err(reason) = may_write(id, &object, stored(ctx, &key).as_ref()) {
         note(ctx, id, "apply", &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, reason, None);
     }
@@ -880,15 +889,19 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
                 Err(d) => refused.push(*d),
             }
         }
-        Object::Service(s) => match ctx.images.admit(s).await {
-            Ok(a) => {
-                exceptions = a.exceptions;
-                warnings.extend(a.warnings);
-                warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
-                warnings.extend(crate::services::overpromised(ctx, s));
+        Object::Service(s) => {
+            let chain = ctx.state.read().chain(&s.namespace);
+            match ctx.images.admit(s, &chain).await {
+                Ok(a) => {
+                    exceptions = a.exceptions;
+                    warnings.extend(a.warnings);
+                    warnings.extend(crate::services::still_stopped(ctx, &s.namespace, &s.name));
+                    let etat = ctx.state.read();
+                    warnings.extend(crate::services::overpromised(ctx, &etat, &etat, s));
+                }
+                Err(d) => refused = d,
             }
-            Err(d) => refused = d,
-        },
+        }
         Object::Secret(s) => {
             if let Some(Object::Secret(old)) = stored(ctx, &key) {
                 warnings.extend(crate::secret::keep_value(s, old));
@@ -913,6 +926,20 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     }
 
     let _namespaces = NAMESPACES.lock().await;
+    let owner = ensemble::de(&ctx.state.read(), &key);
+    if let Some(n) = &owner
+        && !prendre
+    {
+        note(ctx, id, "apply", &target, Outcome::Refus).await;
+        return coded(
+            StatusCode::CONFLICT,
+            "R0826",
+            format!("`{target}` est dans l'ensemble « {n} »"),
+            Some(&format!(
+                "changez-le dans son dossier, puis `ruche apply --ensemble {n}` ; pour l'en sortir : `--prendre`"
+            )),
+        );
+    }
     if levels(ctx) < declared {
         note(ctx, id, "apply", &target, Outcome::Refus).await;
         return coded(
@@ -926,7 +953,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         let avant = match placement(ctx, s) {
             Ok(c) => c,
             // Le cluster a changé depuis le premier contrôle.
-            Err(d) => return coded(StatusCode::CONFLICT, d.code, d.message, d.help.as_deref()),
+            Err(d) => return conflict(&d),
         };
         warnings.extend(crate::placer::sans_machine(&ctx.state.read(), s));
         warnings.extend(crate::placer::nom_coupe(&ctx.state.read(), s));
@@ -934,6 +961,12 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         if let Some(c) = avant
             && let Err(e) = ctx.state.write(c).await
         {
+            return crate::noeud::ecriture_refusee(&e);
+        }
+    }
+    if owner.is_some() {
+        let (key, value) = ensemble::liberer(&key);
+        if let Err(e) = ctx.state.write(Command::PutBlob { key, value }).await {
             return crate::noeud::ecriture_refusee(&e);
         }
     }
@@ -948,21 +981,21 @@ fn placement(
     crate::placer::placer(&etat, &ctx.state.placement(&etat), s)
 }
 
-/// Écrit un objet déjà contrôlé : secrets chiffrés, trace, puis état.
-pub(crate) async fn put(
+/// Vrai si ce secret garde la valeur déjà chiffrée.
+pub(crate) fn kept_secret(o: &Object) -> bool {
+    matches!(o, Object::Secret(s) if matches!(s.source, SecretSource::Sealed { .. }))
+}
+
+/// Ce que Ruche ajoute à un objet contrôlé, juste avant de l'écrire : valeur
+/// chiffrée d'un secret, auteur et date d'un droit.
+pub(crate) async fn complete(
     ctx: &ApiContext,
     id: &Identity,
-    action: &str,
-    mut object: Object,
-    exceptions: Vec<String>,
-    warnings: Vec<Value>,
-) -> Response<Body> {
+    object: &mut Object,
+) -> Result<(), Response<Body>> {
     let key = object.key();
-    let target = key.to_string();
-    let kept =
-        matches!(&object, Object::Secret(s) if matches!(s.source, SecretSource::Sealed { .. }));
-    if let Object::Secret(s) = &mut object
-        && !kept
+    if let Object::Secret(s) = object
+        && !matches!(s.source, SecretSource::Sealed { .. })
     {
         let (generated, plain) = match &s.source {
             SecretSource::Generate(n) => (Some(*n), random_text(*n)),
@@ -978,18 +1011,36 @@ pub(crate) async fn put(
         match sealed {
             Ok(src) => s.source = src,
             Err(Locked) => {
-                return error(
+                return Err(error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Ruche est verrouillé : impossible de chiffrer ce secret",
                     Some("déverrouillez avec `ruche unlock` (2 parts sur 3), puis relancez"),
-                );
+                ));
             }
         }
     }
 
-    if let Object::Droit(d) = &mut object {
+    if let Object::Droit(d) = object {
         d.granted_by = Some(id.name.clone());
         d.granted_at = Some(std::time::SystemTime::now());
+    }
+    Ok(())
+}
+
+/// Écrit un objet déjà contrôlé : secrets chiffrés, trace, puis état.
+pub(crate) async fn put(
+    ctx: &ApiContext,
+    id: &Identity,
+    action: &str,
+    mut object: Object,
+    exceptions: Vec<String>,
+    warnings: Vec<Value>,
+) -> Response<Body> {
+    let key = object.key();
+    let target = key.to_string();
+    let kept = kept_secret(&object);
+    if let Err(r) = complete(ctx, id, &mut object).await {
+        return r;
     }
 
     // L'entrée d'abord : sans trace possible, pas d'action.
@@ -1085,8 +1136,12 @@ fn get(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Body> {
     if let Err(r) = verb_check(id, Verb::Read, key) {
         return error(StatusCode::FORBIDDEN, r, None);
     }
-    match ctx.state.read().get(key) {
-        Some(v) => json_body(StatusCode::OK, object_json(key, v.revision, &v.value)),
+    let state = ctx.state.read();
+    match state.get(key) {
+        Some(v) => json_body(
+            StatusCode::OK,
+            object_json(&state, key, v.revision, &v.value),
+        ),
         None => error(StatusCode::NOT_FOUND, format!("`{key}` n'existe pas"), None),
     }
 }
@@ -1112,7 +1167,7 @@ fn list(ctx: &ApiContext, id: &Identity, kind: &str, query: &str) -> Response<Bo
             let key = v.value.key();
             verb_check(id, Verb::Read, &key)
                 .ok()
-                .map(|()| object_json(&key, v.revision, &v.value))
+                .map(|()| object_json(&state, &key, v.revision, &v.value))
         })
         .collect();
     json_body(StatusCode::OK, Value::Array(items))
@@ -1120,8 +1175,7 @@ fn list(ctx: &ApiContext, id: &Identity, kind: &str, query: &str) -> Response<Bo
 
 /// Refus de supprimer une `config` dont un service se sert : il ne pourrait
 /// plus redémarrer.
-fn config_users(ctx: &ApiContext, c: &ConfigSpec) -> Option<Response<Body>> {
-    let state = ctx.state.read();
+pub(crate) fn config_users(state: &Store, c: &ConfigSpec) -> Option<Diagnostic> {
     let users: Vec<String> = state
         .list(Kind::Service, Some(&c.namespace))
         .into_iter()
@@ -1135,12 +1189,25 @@ fn config_users(ctx: &ApiContext, c: &ConfigSpec) -> Option<Response<Body>> {
     if users.is_empty() {
         return None;
     }
-    Some(coded(
-        StatusCode::CONFLICT,
-        "R0825",
-        format!("`{}` sert à : {}", c.name, users.join(", ")),
-        Some("retirez-la d'abord de `[configs]` et de `env_de` dans ces services"),
-    ))
+    let msg = format!("`{}` sert à : {}", c.name, users.join(", "));
+    Some(
+        Diagnostic::error("R0825", msg)
+            .help("retirez-la d'abord de `[configs]` et de `env_de` dans ces services"),
+    )
+}
+
+/// Refus dû à l'état, sans fichier à montrer.
+pub(crate) fn conflict(d: &Diagnostic) -> Response<Body> {
+    coded(StatusCode::CONFLICT, d.code, &d.message, d.help.as_deref())
+}
+
+/// Ce qui empêche de supprimer cet objet.
+pub(crate) fn still_needed(state: &Store, id: &Identity, o: &Object) -> Option<Diagnostic> {
+    match o {
+        Object::Namespace(n) => content(state, id, n),
+        Object::Config(c) => config_users(state, c),
+        _ => None,
+    }
 }
 
 async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Body> {
@@ -1163,17 +1230,10 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
         Object::Namespace(_) => Some(NAMESPACES.lock().await),
         _ => None,
     };
-    if let Object::Namespace(n) = &object
-        && let Some(refused) = content(ctx, id, n)
-    {
+    let refused = still_needed(&ctx.state.read(), id, &object);
+    if let Some(d) = refused {
         note(ctx, id, "delete", &target, Outcome::Refus).await;
-        return refused;
-    }
-    if let Object::Config(c) = &object
-        && let Some(refused) = config_users(ctx, c)
-    {
-        note(ctx, id, "delete", &target, Outcome::Refus).await;
-        return refused;
+        return conflict(&d);
     }
     // Les droits d'une personne partent avant elle : une autre personne du
     // même nom n'en hérite pas.
