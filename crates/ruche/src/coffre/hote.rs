@@ -15,7 +15,8 @@ use super::Echec;
 use crate::alloc::Alloc;
 use crate::driver::{RuntimeDriver, VOLUME_LABEL};
 use crate::keyring::Keyring;
-use crate::operate::{NodeOperator, Pause};
+use crate::operate::NodeOperator;
+use crate::pauses::Pause;
 
 /// Temps laissé à un service pour s'arrêter avant sa copie.
 const ARRET: Duration = Duration::from_secs(60);
@@ -128,7 +129,8 @@ impl Hote for Machine {
                 return Ok(Box::new(()) as Garde);
             };
             let attendre = async {
-                let pause: Pause = operator.clone().pause(&s.namespace, &s.name).await;
+                let pauses = operator.pauses.clone();
+                let pause: Pause = pauses.demander(&s.namespace, &s.name).await;
                 while self.en_marche(&s.namespace, &s.name) {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }

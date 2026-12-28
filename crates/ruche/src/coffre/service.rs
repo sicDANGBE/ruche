@@ -34,12 +34,13 @@ use super::processus::{
 };
 use crate::keyring::Keyring;
 
-/// Temps laissé à un disque pour répondre, une fois son tour venu.
-const REPONSE: Duration = Duration::from_secs(60);
 /// Temps laissé au processus pour sortir après sa réponse.
 const SORTIE: Duration = Duration::from_secs(5);
 /// Fin de sa sortie d'erreur lue s'il meurt.
 const DERNIERS_MOTS: u64 = 8 << 10;
+/// Rythme auquel on vérifie qu'un service arrêté pour sa copie le reste.
+const REGARD: Duration = Duration::from_secs(1);
+const BASE_EN_MARCHE: &str = "base de données copiée pendant qu'elle écrivait : ces fichiers ne se relisent pas toujours ; donnez `export` dans `[sauvegarde]`, ou `arret = true`";
 /// Numéro de génération des copies ; absent : 0.
 const GENERATION: &str = "coffre/generation";
 /// Images qui sont des bases de données : leurs fichiers, copiés pendant
@@ -52,6 +53,37 @@ const BASES: [&str; 6] = [
     "mysql",
     "mariadb",
 ];
+
+/// Combien de temps une copie peut attendre. Une copie bloquée retient son
+/// disque, et les services suivants avec.
+#[derive(Debug, Clone)]
+pub struct Delais {
+    /// Première réponse d'un disque, une fois son tour venu.
+    pub reponse: Duration,
+    /// Disque qui n'avance plus, de l'ouverture du dépôt à sa clôture.
+    pub muet: Duration,
+    /// Le même, quand le service est arrêté le temps de sa copie.
+    pub muet_arret: Duration,
+    /// Un export, du début à la fin.
+    pub export: Duration,
+    /// Ce qui tient encore la sortie d'un export après sa commande.
+    pub reste: Duration,
+}
+
+impl Default for Delais {
+    fn default() -> Self {
+        Delais {
+            reponse: Duration::from_secs(60),
+            muet: Duration::from_secs(10 * 60),
+            muet_arret: Duration::from_secs(2 * 60),
+            export: Duration::from_secs(6 * 3600),
+            reste: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Entre deux signes de vie du processus, au plus.
+const BATTEMENT: Duration = Duration::from_secs(5);
 
 /// Ce que Ruche sait d'un disque de sauvegarde.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +145,8 @@ struct Demande<'a> {
     /// Cette machine : numéro et nom.
     ici: u64,
     machine: String,
+    /// Silence toléré de ce disque.
+    muet: Duration,
 }
 
 /// Résultat d'une copie sur un disque.
@@ -133,6 +167,7 @@ pub struct Coffre {
     ici: Arc<Ici>,
     hote: Box<dyn Hote>,
     lanceur: Lanceur,
+    delais: Delais,
     /// Une copie à la fois par service et par disque.
     files: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     suivis: Suivis,
@@ -156,6 +191,7 @@ impl Coffre {
         ici: Ici,
         hote: Box<dyn Hote>,
         lanceur: Lanceur,
+        delais: Delais,
     ) -> Arc<Self> {
         Arc::new(Coffre {
             state,
@@ -164,6 +200,7 @@ impl Coffre {
             ici: Arc::new(ici),
             hote,
             lanceur,
+            delais,
             files: Mutex::default(),
             arret: watch::Sender::new(false),
             en_cours: tokio::sync::RwLock::default(),
@@ -291,10 +328,7 @@ impl Coffre {
                     };
                     match &r {
                         Ok(_) => ruche_journal::info!("{nom} : copié sur « {nom_disque} »"),
-                        // Ce qu'un export a dit peut contenir des données.
-                        Err(e) if e.code == "R1722" => ruche_journal::warn!(
-                            "{nom} : pas copié sur « {nom_disque} » : R1722 : l'export a échoué"
-                        ),
+                        // Sans son détail, qui peut contenir des données.
                         Err(e) => {
                             ruche_journal::warn!("{nom} : pas copié sur « {nom_disque} » : {e}");
                         }
@@ -404,11 +438,19 @@ impl Coffre {
                 ),
             ));
         }
+        let arret = match quoi {
+            Quoi::Service(s) => s.sauvegarde.as_ref().is_some_and(|r| r.arret),
+            Quoi::Etat => false,
+        };
         let demande = Demande {
             disque: d,
             dossier,
             ici,
             machine,
+            muet: match arret {
+                true => self.delais.muet_arret,
+                false => self.delais.muet,
+            },
         };
         let tour = self.file(&format!("disque {}", d.name)).lock_owned().await;
         let acces = cle::acces(&self.keyring, ici).await;
@@ -443,6 +485,7 @@ impl Coffre {
             dossiers: vec![],
             exclure: vec![],
             base_uid: 0,
+            reste: self.delais.reste,
         });
         enfant.dire(&copier).await?;
         let fin: Export = Box::pin(async move {
@@ -451,15 +494,15 @@ impl Coffre {
             let fait = ecrire.await.map_err(|e| e.to_string())?;
             fait.map(|()| (0, String::new()))
         });
-        let fini = enfant
-            .suivre(fin)
-            .await
-            .map_err(|e| match e.code.as_str() {
-                // Ce n'est pas la commande de quelqu'un.
-                "R1722" => Echec::new("R1723", format!("état de Ruche : {}", e.texte)),
-                _ => e,
-            })?;
-        finir(enfant, fini, &mut alertes).await
+        let fait = match enfant.suivre(fin, self.delais.export).await {
+            Ok(fini) => finir(enfant, fini, &mut alertes).await,
+            Err(e) => Err(e),
+        };
+        fait.map_err(|e| match e.code.as_str() {
+            // Ce n'est pas la commande de quelqu'un.
+            "R1722" => Echec::new("R1723", format!("état de Ruche : {}", e.complet())),
+            _ => e,
+        })
     }
 
     /// Lance le processus et lui fait ouvrir le dépôt, créé au besoin.
@@ -491,21 +534,20 @@ impl Coffre {
                 accepte: fiche.accepte,
             },
             volumes,
+            donnees: vec![
+                self.ici.data.clone(),
+                crate::driver::Paths::under(&self.ici.data).volumes,
+            ],
+            battement: BATTEMENT.min(q.muet / 5),
         };
-        let mut enfant = self.lanceur.lancer(mission, tube, tour).await?;
-        match tokio::time::timeout(REPONSE, enfant.lire()).await {
-            Ok(Ok(Nouvelle::Disque)) => {}
-            Ok(r) => return Err(refus(r)),
-            Err(_) => {
-                return Err(Echec::new(
-                    "R1720",
-                    format!(
-                        "le disque « {disque} » ne répond pas depuis {} s",
-                        REPONSE.as_secs()
-                    ),
-                ));
-            }
+        let reponse = self.delais.reponse;
+        let mut enfant = self.lanceur.lancer(mission, tube, tour, reponse).await?;
+        match enfant.lire().await {
+            Ok(Nouvelle::Disque) => {}
+            r => return Err(refus(r)),
         }
+        // Il donne maintenant des signes de vie.
+        enfant.muet = q.muet;
         let ouvrir = Ordre::Ouvrir(Ouvrir {
             mot_de_passe: acces.mot_de_passe.to_string(),
             cle: acces.fichier.clone(),
@@ -571,12 +613,8 @@ impl Coffre {
             true => Some(self.hote.arreter(s).await?),
             false => None,
         };
-        if export.is_none() && self.hote.en_marche(&s.namespace, &s.name) && est_une_base(s) {
-            alertes.push(
-                "base de données copiée pendant qu'elle écrivait : ces fichiers ne se relisent pas toujours ; donnez `export` dans `[sauvegarde]`, ou `arret = true`"
-                    .into(),
-            );
-        }
+        let en_marche = || self.hote.en_marche(&s.namespace, &s.name);
+        let avant = export.is_none() && en_marche();
         let copier = Ordre::Copier(Copier {
             machine: q.machine.clone(),
             service: format!("{}/{}", s.namespace, s.name),
@@ -584,6 +622,7 @@ impl Coffre {
             dossiers: regle.map_or(vec![], |r| r.dossiers.clone()),
             exclure: regle.map_or(vec![], |r| r.exclure.clone()),
             base_uid,
+            reste: self.delais.reste,
         });
         let fini = match (export, sortie) {
             (Some(commande), Some(sortie)) => {
@@ -592,10 +631,41 @@ impl Coffre {
                 let fin = self.hote.exporter(&id, commande, sortie);
                 let fin = fin.map_err(|e| Echec::new("R1722", format!("export : {e}")))?;
                 enfant.dire(&copier).await?;
-                enfant.suivre(fin).await?
+                enfant.suivre(fin, self.delais.export).await?
             }
             _ => {
                 enfant.dire(&copier).await?;
+                let relance = async {
+                    loop {
+                        tokio::time::sleep(REGARD).await;
+                        if arret && en_marche() {
+                            return;
+                        }
+                    }
+                };
+                let lu = tokio::select! {
+                    biased;
+                    n = enfant.lire() => n?,
+                    () = relance => return Err(a_tourne()),
+                };
+                if !matches!(lu, Nouvelle::Lu) {
+                    return Err(refus(Ok(lu)));
+                }
+                // Tout est lu, rien n'est encore gardé.
+                let apres = en_marche();
+                if arret && apres {
+                    let e = a_tourne();
+                    let non = Ordre::Verdict(Err(e.texte.clone()));
+                    // Laissé finir : il rend le verrou du dépôt.
+                    if enfant.dire(&non).await.is_ok() {
+                        let _ = enfant.lire().await;
+                    }
+                    return Err(e);
+                }
+                if (avant || apres) && est_une_base(s) {
+                    alertes.push(BASE_EN_MARCHE.into());
+                }
+                enfant.dire(&Ordre::Verdict(Ok(()))).await?;
                 enfant.lire().await?
             }
         };
@@ -613,7 +683,7 @@ impl Coffre {
 }
 
 impl Fait {
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         let mut v = match &self.resultat {
             Ok(i) => json!({
                 "instantane": i.id.to_string(),
@@ -622,6 +692,7 @@ impl Fait {
                 "complet": i.complet,
                 "manquants": i.non_copies_total,
                 "non_copies": i.non_copies,
+                "changes": i.changes,
                 "alertes": i.alertes,
             }),
             Err(e) => refusee(e),
@@ -633,7 +704,7 @@ impl Fait {
 }
 
 fn refusee(e: &Echec) -> Value {
-    json!({ "code": e.code, "erreur": e.texte, "aide": e.aide() })
+    json!({ "code": e.code, "erreur": e.complet(), "aide": e.aide() })
 }
 
 fn en_json(r: Result<Vec<Fait>, Echec>, nom: &str) -> Vec<Value> {
@@ -678,6 +749,22 @@ impl Sauvegardes for Coffre {
 
 fn interne(e: impl std::fmt::Display) -> Echec {
     Echec::new("R1723", format!("processus de sauvegarde : {e}"))
+}
+
+fn a_tourne() -> Echec {
+    Echec::new(
+        "R1723",
+        "le service a tourné pendant sa copie, alors qu'il devait rester arrêté : rien n'a été gardé",
+    )
+}
+
+/// « 45 s », « 10 min », « 6 h ».
+fn duree(d: Duration) -> String {
+    match d.as_secs() {
+        s @ 0..120 => format!("{s} s"),
+        s @ 120..7200 => format!("{} min", s / 60),
+        s => format!("{} h", s / 3600),
+    }
 }
 
 fn rien(texte: impl Into<String>) -> Echec {
@@ -819,7 +906,9 @@ impl Lanceur {
         mut m: Mission,
         tube: Option<OwnedFd>,
         tour: Tour,
+        muet: Duration,
     ) -> Result<Enfant, Echec> {
+        let disque = m.disque.nom.clone();
         let (nous, lui) = std::os::unix::net::UnixStream::pair().map_err(interne)?;
         nous.set_nonblocking(true).map_err(interne)?;
         let canal = UnixStream::from_std(nous).map_err(interne)?;
@@ -830,6 +919,8 @@ impl Lanceur {
                 super::tests::fil(lui, m, tube);
                 return Ok(Enfant {
                     canal,
+                    disque,
+                    muet,
                     processus: None,
                     enclos: None,
                     tour: Some(tour),
@@ -854,6 +945,8 @@ impl Lanceur {
             .map_err(interne)?;
         let mut enfant = Enfant {
             canal,
+            disque,
+            muet,
             processus: Some(processus),
             enclos,
             tour: Some(tour),
@@ -880,6 +973,10 @@ impl Lanceur {
 /// Copie en cours. L'abandonner l'arrête.
 struct Enfant {
     canal: UnixStream,
+    /// Disque de destination.
+    disque: String,
+    /// Silence au bout duquel ce disque ne répond plus.
+    muet: Duration,
     /// `None` dans un fil de test.
     processus: Option<tokio::process::Child>,
     enclos: Option<Enclos>,
@@ -901,39 +998,88 @@ impl Drop for Enfant {
     }
 }
 
-/// Lit une réponse. Abandonnée en route, le reste de la trame est perdu.
-async fn recevoir(canal: &mut (impl AsyncReadExt + Unpin)) -> io::Result<Nouvelle> {
-    let mut t = [0u8; 4];
-    canal.read_exact(&mut t).await?;
-    let mut corps = vec![0u8; longueur(t)?];
-    canal.read_exact(&mut corps).await?;
-    decoder(&corps)
+/// Pourquoi il n'y a pas de réponse.
+enum Silence {
+    /// Le processus est parti.
+    Parti,
+    /// Son disque ne répond plus.
+    Muet,
+}
+
+/// Lit la prochaine réponse ; chaque signe de vie redonne `muet` de patience.
+/// Abandonnée en route, le reste de la trame est perdu.
+async fn recevoir(
+    canal: &mut (impl AsyncReadExt + Unpin),
+    muet: Duration,
+) -> Result<Nouvelle, Silence> {
+    let trame = async |canal: &mut _| -> io::Result<Nouvelle> {
+        let mut t = [0u8; 4];
+        AsyncReadExt::read_exact(canal, &mut t).await?;
+        let mut corps = vec![0u8; longueur(t)?];
+        AsyncReadExt::read_exact(canal, &mut corps).await?;
+        decoder(&corps)
+    };
+    loop {
+        match tokio::time::timeout(muet, trame(canal)).await {
+            Ok(Ok(Nouvelle::Avance)) => {}
+            Ok(Ok(n)) => return Ok(n),
+            Ok(Err(_)) => return Err(Silence::Parti),
+            Err(_) => return Err(Silence::Muet),
+        }
+    }
 }
 
 impl Enfant {
     async fn dire<T: Serialize>(&mut self, v: &T) -> Result<(), Echec> {
         let t = trame(v).map_err(interne)?;
-        match self.canal.write_all(&t).await {
-            Ok(()) => Ok(()),
+        match tokio::time::timeout(self.muet, self.canal.write_all(&t)).await {
+            Ok(Ok(())) => Ok(()),
             // Il a pu dire pourquoi avant de partir.
-            Err(_) => Err(refus(self.lire().await)),
+            Ok(Err(_)) => Err(refus(self.lire().await)),
+            Err(_) => Err(self.silence(Silence::Muet).await),
         }
     }
 
     async fn lire(&mut self) -> Result<Nouvelle, Echec> {
-        match recevoir(&mut self.canal).await {
+        match recevoir(&mut self.canal, self.muet).await {
             Ok(n) => Ok(n),
-            Err(_) => Err(self.mort().await),
+            Err(s) => Err(self.silence(s).await),
+        }
+    }
+
+    async fn silence(&mut self, s: Silence) -> Echec {
+        match s {
+            Silence::Parti => self.mort().await,
+            Silence::Muet => Echec::new(
+                "R1720",
+                format!(
+                    "le disque « {} » ne répond plus depuis {}",
+                    self.disque,
+                    duree(self.muet)
+                ),
+            ),
         }
     }
 
     /// Attend la copie et l'export. Le résultat de l'export est transmis avant
     /// que la copie puisse s'écrire ; raté, c'est lui l'erreur à montrer.
-    async fn suivre(&mut self, fin: super::hote::Export) -> Result<Nouvelle, Echec> {
+    /// `max` : ce que tout cela peut durer.
+    async fn suivre(&mut self, fin: super::hote::Export, max: Duration) -> Result<Nouvelle, Echec> {
+        match tokio::time::timeout(max, self.suivre_sans_fin(fin)).await {
+            Ok(r) => r,
+            Err(_) => Err(Echec::new(
+                "R1722",
+                format!("l'export a échoué : il durait depuis {}", duree(max)),
+            )),
+        }
+    }
+
+    async fn suivre_sans_fin(&mut self, fin: super::hote::Export) -> Result<Nouvelle, Echec> {
+        let muet = self.muet;
         let (reponse, rate) = {
             let mut fin = std::pin::pin!(fin);
             let (mut lu, mut ecrit) = self.canal.split();
-            let mut lecture = std::pin::pin!(recevoir(&mut lu));
+            let mut lecture = std::pin::pin!(recevoir(&mut lu, muet));
             let export = tokio::select! {
                 // D'abord : un disque plein ferme le tube, et l'export échoue aussi.
                 biased;
@@ -945,28 +1091,26 @@ impl Enfant {
                 Ok(r) => {
                     let rate = match r {
                         Ok((0, _)) => None,
-                        Ok((code, dit)) if dit.is_empty() => {
-                            Some(format!("code {code}, sans message"))
-                        }
-                        Ok((code, dit)) => Some(format!("code {code} : {dit}")),
-                        Err(e) => Some(e),
+                        Ok((code, dit)) => Some((format!("code {code}"), dit)),
+                        Err(e) => Some((e, String::new())),
                     };
                     let verdict = rate
                         .as_ref()
                         .map_or(Ok(()), |_| Err("export raté".to_owned()));
-                    let t = trame(&Ordre::Export(verdict)).map_err(interne)?;
+                    let t = trame(&Ordre::Verdict(verdict)).map_err(interne)?;
                     // S'il est déjà parti, sa réponse le dira.
                     let _ = ecrit.write_all(&t).await;
                     (lecture.await, rate)
                 }
             }
         };
-        if let Some(e) = rate {
-            return Err(Echec::new("R1722", format!("l'export a échoué : {e}")));
+        if let Some((e, dit)) = rate {
+            let e = Echec::new("R1722", format!("l'export a échoué : {e}"));
+            return Err(e.avec(dit.trim()));
         }
         match reponse {
             Ok(n) => Ok(n),
-            Err(_) => Err(self.mort().await),
+            Err(s) => Err(self.silence(s).await),
         }
     }
 

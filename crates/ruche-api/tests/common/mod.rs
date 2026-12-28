@@ -184,11 +184,13 @@ pub struct Env {
     pub copies: Arc<FakeCopies>,
 }
 
-/// Ce qui a été demandé aux copies, dans l'ordre ; vrai si l'état se copie.
+/// Ce qui a été demandé aux copies, dans l'ordre ; vrai si l'état se copie ; tant
+/// que le verrou est tenu, aucune copie ne finit.
 #[derive(Default)]
 pub struct FakeCopies(
     pub std::sync::Mutex<Vec<String>>,
     pub std::sync::atomic::AtomicBool,
+    pub tokio::sync::Mutex<()>,
 );
 
 impl FakeCopies {
@@ -209,7 +211,10 @@ impl ruche_api::Sauvegardes for FakeCopies {
 
     fn copier<'a>(&'a self, s: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
         self.noter(format!("copier {s}"));
-        Box::pin(async move { vec![serde_json::json!({ "service": s.name })] })
+        Box::pin(async move {
+            let _ = self.2.lock().await;
+            vec![serde_json::json!({ "service": s.name })]
+        })
     }
 
     fn etat_a_copier(&self) -> bool {
@@ -488,6 +493,7 @@ impl Env {
             operator: self.operator.clone(),
             noeuds: Arc::new(ruche_api::SansNoeuds),
             sauvegardes: self.copies.clone(),
+            copies: Arc::default(),
             disques: Arc::new(ruche_api::SansDisques),
             images: self.images.clone(),
             journal: self.dir.path().to_owned(),

@@ -75,11 +75,16 @@ fn une_copie(c: &Value) -> (String, bool) {
         );
     }
     let taille = |n: &str| human(c[n].as_u64().unwrap_or_default());
-    let fait = format!(
+    let mut fait = format!(
         "{} copiés, {} ajoutés",
         taille("octets"),
         taille("nouveaux")
     );
+    match c["changes"].as_u64().unwrap_or_default() {
+        0 => {}
+        1 => fait.push_str(", 1 fichier modifié pendant la copie"),
+        n => fait.push_str(&format!(", {n} fichiers modifiés pendant la copie")),
+    }
     let liste = |n: &str| c[n].as_array().cloned().unwrap_or_default();
     let alertes = liste("alertes");
     let complet = c["complet"] == true;
@@ -196,6 +201,10 @@ mod tests {
         let (t, ok) = une_copie(&bonne);
         assert_eq!(t, "✓ m/site → coffre : 2 Kio copiés, 1 Kio ajoutés\n");
         assert!(ok);
+        let mut v = bonne.clone();
+        v["changes"] = json!(2);
+        let (t, ok) = une_copie(&v);
+        assert!(t.contains(", 2 fichiers modifiés pendant") && ok, "{t}");
         let mut v = bonne.clone();
         v["alertes"] = json!(["attention"]);
         let (t, ok) = une_copie(&v);

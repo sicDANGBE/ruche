@@ -2,17 +2,18 @@
 
 mod etat;
 
+use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use ruche_api::FileTrail;
-use ruche_api::{Disques, Sealer};
+use ruche_api::{Disques, Sauvegardes, Sealer};
 use ruche_coffre::Instantane;
 use ruche_config::{Kind, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
@@ -24,7 +25,7 @@ use super::hote::{Export, Garde, Hote, Volumes};
 use super::machine::{Ici, Reglages};
 use super::mesure::{Mesureur, Sonde, mesurer};
 use super::processus::{GENERATION, Mission, Nouvelle, Place, servir, trame};
-use super::service::{Coffre, Lanceur};
+use super::service::{Coffre, Delais, Fait, Lanceur};
 use super::{Echec, cle};
 use crate::keyring::tests::Env;
 
@@ -32,13 +33,13 @@ use crate::keyring::tests::Env;
 pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>) {
     std::thread::spawn(move || {
         let mener = || {
-            let a_part: Vec<_> = m.volumes.iter().map(|(_, p)| p.clone()).collect();
-            let _depot = m.disque.ouvrir(&a_part)?;
+            let _depot = m.disque.ouvrir(&m.a_part())?;
             let place = Place {
                 nom: m.disque.nom.clone(),
                 depot: m.disque.dossier.join(&m.disque.depot),
                 volumes: m.volumes.clone(),
                 tube,
+                battement: m.battement,
                 coupe: || (),
             };
             servir(&canal, place)
@@ -52,23 +53,48 @@ pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>) {
     });
 }
 
+/// Un dossier `gel` à côté du dépôt : le disque ne répond plus.
+pub fn attendre_le_disque(depot: &Path) {
+    while depot.with_file_name("gel").exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Plus courts que les vrais, mais assez longs pour une machine chargée.
+fn delais() -> Delais {
+    Delais {
+        muet: Duration::from_secs(3),
+        muet_arret: Duration::from_secs(1),
+        reste: Duration::from_secs(2),
+        export: Duration::from_secs(8),
+        ..Delais::default()
+    }
+}
+
 /// Une machine en dossiers : les exports sont des commandes d'ici.
 #[derive(Default)]
 struct Faux {
     volumes: PathBuf,
     prete: AtomicBool,
-    marche: AtomicBool,
+    marche: Arc<AtomicBool>,
+    /// Relancé par quelqu'un d'autre pendant sa copie.
+    tetu: AtomicBool,
+    /// Premières réponses à « tourne-t-il ? » ; `marche` ensuite.
+    reponses: Mutex<VecDeque<bool>>,
     /// Arrêts et relances, dans l'ordre.
     arrets: Arc<Mutex<Vec<&'static str>>>,
+    /// Dossier créé une fois le service arrêté.
+    gele: Mutex<Option<PathBuf>>,
     /// Exports lancés.
     exports: AtomicUsize,
 }
 
 #[derive(Debug)]
-struct Relance(Arc<Mutex<Vec<&'static str>>>);
+struct Relance(Arc<Mutex<Vec<&'static str>>>, Arc<AtomicBool>);
 
 impl Drop for Relance {
     fn drop(&mut self) {
+        self.1.store(true, SeqCst);
         self.0.lock().unwrap().push("relancé");
     }
 }
@@ -95,7 +121,8 @@ impl Hote for Arc<Faux> {
     }
 
     fn en_marche(&self, _: &NamespacePath, _: &Name) -> bool {
-        self.marche.load(SeqCst)
+        let prevue = self.reponses.lock().unwrap().pop_front();
+        prevue.unwrap_or_else(|| self.marche.load(SeqCst))
     }
 
     fn exporter(&self, _: &str, commande: &[String], sortie: OwnedFd) -> Result<Export, String> {
@@ -116,7 +143,12 @@ impl Hote for Arc<Faux> {
 
     fn arreter<'a>(&'a self, _: &'a ServiceSpec) -> BoxFuture<'a, Result<Garde, Echec>> {
         self.arrets.lock().unwrap().push("arrêté");
-        Box::pin(async { Ok(Box::new(Relance(self.arrets.clone())) as Garde) })
+        self.marche.store(self.tetu.load(SeqCst), SeqCst);
+        if let Some(d) = self.gele.lock().unwrap().take() {
+            std::fs::create_dir(d).unwrap();
+        }
+        let relance = Relance(self.arrets.clone(), self.marche.clone());
+        Box::pin(async { Ok(Box::new(relance) as Garde) })
     }
 }
 
@@ -167,7 +199,7 @@ impl Essais {
         let hote = Arc::new(Faux {
             volumes: env.dir.path().join("volumes"),
             prete: true.into(),
-            marche: true.into(),
+            marche: Arc::new(true.into()),
             ..Faux::default()
         });
         std::fs::create_dir_all(hote.volumes.join("v")).unwrap();
@@ -184,6 +216,7 @@ impl Essais {
             ici(&env, &local, &audit),
             Box::new(hote.clone()),
             Lanceur::Fil,
+            delais(),
         );
         let e = Essais {
             env,
@@ -195,6 +228,18 @@ impl Essais {
         };
         e.declarer_disque("coffre", e.disque.path()).await;
         e
+    }
+
+    /// Un autre coffre, sur le même état et la même machine.
+    fn avec(&self, ici: Ici, ring: Arc<crate::keyring::Keyring>) -> Arc<Coffre> {
+        Coffre::new(
+            self.env.state.clone(),
+            ring,
+            ici,
+            Box::new(self.hote.clone()),
+            Lanceur::Fil,
+            delais(),
+        )
     }
 
     async fn poser(&self, toml: &str) {
@@ -331,10 +376,14 @@ async fn failed_export_leaves_no_copy() {
     .await;
     let r = e.copier("base").await.unwrap_err();
     assert_eq!(r.code, "R1722");
-    assert!(r.texte.contains("code 1 : pas de base"), "{r}");
+    assert!(r.texte.contains("code 1"), "{r}");
+    assert_eq!(r.detail.as_deref(), Some("pas de base"));
     assert_eq!(e.relire().await.len(), 1, "la bonne copie seulement");
     let s = e.essai("base");
-    assert!(matches!(&s.essai, Essai::Manquee(_, x) if *x == r), "{s:?}");
+    assert!(
+        matches!(&s.essai, Essai::Manquee(_, x) if x.texte == r.texte),
+        "{s:?}"
+    );
     assert_eq!(s.bonne.unwrap().instantane, bonne.id.to_string());
 }
 
@@ -358,6 +407,155 @@ async fn export_that_leaves_a_program_behind_is_not_a_copy() {
     let r = e.copier("base").await.unwrap_err();
     assert!(r.texte.contains("tient encore sa sortie"), "{r}");
     assert!(e.relire().await.is_empty());
+}
+
+/// Un export vide est une erreur de commande, pas une base vide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_export_is_not_a_copy() {
+    let e = Essais::new().await;
+    e.export("base", "echo rien >&2").await;
+    let r = e.copier("base").await.unwrap_err();
+    assert_eq!(r.code, "R1722", "{r}");
+    assert!(r.texte.contains("n'a rien écrit"), "{r}");
+    assert!(e.relire().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_that_runs_during_its_stopped_copy_is_not_copied() {
+    let e = Essais::new().await;
+    e.hote.tetu.store(true, SeqCst);
+    e.fichiers("site", "arret = true\n").await;
+    let r = e.copier("site").await.unwrap_err();
+    assert_eq!(r.code, "R1723");
+    assert!(r.texte.contains("a tourné pendant sa copie"), "{r}");
+    assert!(e.relire().await.is_empty(), "rien n'est gardé");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn database_started_during_its_copy_is_reported() {
+    let e = Essais::new().await;
+    let s = "[sauvegarde]\nvers = [\"coffre\"]\n";
+    e.service("base", "exemple.org/postgres", s).await;
+    e.hote.reponses.lock().unwrap().push_back(false);
+    let i = e.copier("base").await.unwrap();
+    assert!(i.alertes[0].contains("export"), "{i:?}");
+    assert_eq!(e.essai("base").bonne, None);
+}
+
+/// Le disque se fige : à l'ouverture, en pleine copie, ou à la clôture. Le
+/// service arrêté repart, et la copie suivante passe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_disk_is_given_up_and_the_service_restarts() {
+    let e = Essais::new().await;
+    e.fichiers("site", "arret = true\n").await;
+    e.copier("site").await.unwrap();
+    let gel = e.disque.path().join("gel");
+    std::fs::create_dir(&gel).unwrap();
+    let debut = Instant::now();
+    let r = e.copier("site").await.unwrap_err();
+    assert_eq!(r.code, "R1720");
+    assert!(r.texte.contains("ne répond plus depuis 1 s"), "{r}");
+    assert!(debut.elapsed() < Duration::from_secs(5), "{debut:?}");
+
+    // Pendant l'export. Un autre service attend son tour, puis échoue de même.
+    std::fs::remove_dir(&gel).unwrap();
+    let script = format!("mkdir {}; head -c 40000000 /dev/urandom", gel.display());
+    e.export("base", &script).await;
+    let (base, site) = tokio::join!(e.copier("base"), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        e.copier("site").await
+    });
+    let r = base.unwrap_err();
+    assert!(r.texte.contains("ne répond plus depuis 3 s"), "{r}");
+    assert_eq!(code(site), "R1720");
+    std::fs::remove_dir(&gel).unwrap();
+    // Figé une fois le service arrêté.
+    std::fs::write(e.hote.volumes.join("v/neuf"), "neuf").unwrap();
+    *e.hote.gele.lock().unwrap() = Some(gel.clone());
+    assert_eq!(code(e.copier("site").await), "R1720");
+    let cycle = ["arrêté", "relancé"];
+    assert_eq!(*e.hote.arrets.lock().unwrap(), cycle.repeat(2));
+    std::fs::remove_dir(&gel).unwrap();
+    e.copier("site").await.unwrap();
+    assert_eq!(e.relire().await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endless_export_is_stopped() {
+    let e = Essais::new().await;
+    // Il écrit : le disque avance, seule la durée totale le borne.
+    e.export("base", "while :; do echo x; sleep 0.1; done")
+        .await;
+    let r = e.copier("base").await.unwrap_err();
+    assert_eq!(r.code, "R1722");
+    assert!(r.texte.contains("durait depuis 8 s"), "{r}");
+}
+
+/// Un enfant qui écrit toujours ne repousse pas l'échéance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chatty_program_left_behind_does_not_hold_the_disk() {
+    let e = Essais::new().await;
+    let script = "(for i in $(seq 200); do echo x; sleep 0.1; done) 2>/dev/null & exit 0";
+    e.export("base", script).await;
+    let debut = Instant::now();
+    let r = e.copier("base").await.unwrap_err();
+    assert_eq!(r.code, "R1722");
+    assert!(r.texte.contains("tient encore sa sortie"), "{r}");
+    assert!(debut.elapsed() < Duration::from_secs(8), "{debut:?}");
+    assert!(e.relire().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_changed_during_their_copy_are_counted() {
+    let e = Essais::new().await;
+    e.fichiers("site", "").await;
+    let mut i = e.copier("site").await.unwrap();
+    i.changes = 3;
+    e.coffre.suivis().finit("m/site", "coffre", &Ok(i.clone()));
+    let Essai::Faite(c) = e.essai("site").essai else {
+        panic!("faite")
+    };
+    assert_eq!(c.changes, 3);
+    let fait = Fait {
+        service: "m/site".into(),
+        disque: "coffre".into(),
+        resultat: Ok(i),
+    };
+    assert_eq!(fait.json()["changes"], 3);
+}
+
+/// Un export n'a pas de volume à comparer : les données de Ruche en tiennent lieu.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_to_the_data_disk_needs_a_yes() {
+    let e = Essais::new().await;
+    let donnees = tempfile::tempdir_in("/dev/shm").unwrap();
+    let mut ici = ici(&e.env, &e.local, &e.audit);
+    ici.data = donnees.path().to_owned();
+    let coffre = e.avec(ici, e.env.ring.clone());
+    e.export("base", "echo bon").await;
+    let faits = coffre.copier(&cle_de("base")).await.unwrap();
+    assert_eq!(code(faits[0].resultat.clone()), "R1721");
+    assert!(vide(e.disque.path()));
+}
+
+/// Ce qu'une commande dit, ou le nom d'un fichier, n'est montré qu'à celui qui
+/// lance la copie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_words_are_shown_but_never_kept() {
+    let e = Essais::new().await;
+    e.export("base", "echo mdp=tres-prive >&2; exit 7").await;
+    e.fichiers("site", "dossiers = [\"v/tres-prive\"]\n").await;
+    for (service, garde) in [("base", "code 7"), ("site", "dossier")] {
+        let faits = Sauvegardes::copier(&*e.coffre, &cle_de(service)).await;
+        assert!(faits[0].to_string().contains("tres-prive"), "{faits:?}");
+        let Essai::Manquee(_, r) = e.essai(service).essai else {
+            panic!("manquée")
+        };
+        assert!(r.to_string().contains(garde), "{r}");
+    }
+    let local = e.local.lire("coffre/copies").unwrap().unwrap();
+    let local = String::from_utf8(local).unwrap();
+    assert!(!local.contains("tres-prive"), "{local}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -632,13 +830,7 @@ async fn stopped_service_is_copied_and_missing_volume_is_told() {
 async fn locked_ruche_does_not_copy() {
     let e = Essais::new().await;
     e.fichiers("site", "").await;
-    let ferme = Coffre::new(
-        e.env.state.clone(),
-        e.env.restarted(),
-        ici(&e.env, &e.local, &e.audit),
-        Box::new(e.hote.clone()),
-        Lanceur::Fil,
-    );
+    let ferme = e.avec(ici(&e.env, &e.local, &e.audit), e.env.restarted());
     let faits = ferme.copier(&cle_de("site")).await.unwrap();
     assert_eq!(code(faits[0].resultat.clone()), "R1400");
 }

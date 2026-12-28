@@ -261,6 +261,61 @@ async fn real_service_is_copied_stopped_and_restarted() {
     e.restic(&["check", "--read-data", "--no-lock"]);
 }
 
+/// Une commande sortie n'a pas toujours fini d'écrire : `cmd > >(gzip -c)`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn export_waits_for_what_the_command_left_behind() {
+    let reg = TestRegistry::start().await;
+    let e = Essai::new(&reg).await;
+    // Il finit d'écrire après elle : tout y est.
+    e.export(&["trainer", "groupe", "5"]);
+    let (bien, dit) = e.lancer();
+    assert!(bien, "{dit}");
+    let lu = String::from_utf8(e.restic(&["dump", "latest", "/export"])).unwrap();
+    assert!(lu.starts_with("debut\n"), "{lu}");
+    assert!(lu.ends_with("goutte\nfin\n"), "copie coupée : {lu}");
+
+    // Un enfant détaché, bavard sur la sortie d'erreur, ne retient rien.
+    e.export(&["trainer", "detache", "120"]);
+    let debut = Instant::now();
+    let (bien, dit) = e.lancer();
+    assert!(bien, "{dit}");
+    assert!(debut.elapsed() < Duration::from_secs(60), "{debut:?}");
+    let lu = e.restic(&["dump", "latest", "/export"]);
+    assert_eq!(String::from_utf8_lossy(&lu), "debut\n");
+
+    // Il ne finit pas : rien n'est gardé.
+    e.export(&["trainer", "groupe", "600"]);
+    let debut = Instant::now();
+    let (bien, dit) = e.lancer();
+    assert!(!bien && dit.contains("R1722"), "{dit}");
+    assert!(dit.contains("30 s après"), "{dit}");
+    assert!(debut.elapsed() < Duration::from_secs(90), "{debut:?}");
+    assert_eq!(e.copies(), 2);
+}
+
+/// Un arrêt propre de Ruche pendant une copie `arret = true` ne laisse pas le
+/// service arrêté.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn clean_stop_restarts_the_paused_service() {
+    let reg = TestRegistry::start().await;
+    let mut e = Essai::new(&reg).await;
+    e.service(ARRET);
+    let gros = std::fs::File::create(e.volume().join("gros")).unwrap();
+    gros.set_len(1 << 40).unwrap();
+    drop(gros);
+    let mut client = e.lancer_a_part();
+    attendre("arrêt", || instances(&e.data()).is_empty());
+    e.demon.take().unwrap().stop();
+    assert!(!client.wait().unwrap().success());
+    let restees = instances(&e.data());
+    assert_eq!(restees.len(), 1, "{}", log_of(&e.data()));
+    // Ruche la retrouve, sans la remplacer.
+    e.demarrer();
+    assert_eq!(e.prete().0, restees[0].0);
+}
+
 /// Une page servie pendant une copie ne ralentit pas de plus de 10 %.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]

@@ -135,6 +135,7 @@ fn server() -> Server {
             debugger: Arc::new(NoDebugger),
             operator: Arc::new(OneInstance(d.join("web.log"))),
             sauvegardes: Arc::new(ruche_api::SansSauvegardes),
+            copies: Arc::default(),
             disques: Arc::new(ruche_api::SansDisques),
             images: Arc::new(ruche_api::NoImages),
             noeuds: Arc::new(ruche_api::SansNoeuds),

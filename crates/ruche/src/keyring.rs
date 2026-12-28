@@ -621,7 +621,18 @@ impl Keyring {
         let _writing = self.writing.lock().await;
         (self.state.barriere().await).map_err(|e| e.to_string())?;
         let master = self.master().ok_or_else(verrouille)?;
-        let suivant = numero(&self.state.read(), machine) + 1;
+        let suivant = {
+            let state = self.state.read();
+            // Sa fin peut réécrire la clé qu'il a lue avant : l'ancienne ouvrirait
+            // alors le dépôt neuf.
+            if plein(&state, EN_COURS) {
+                return Err(
+                    "un `ruche rekey` n'est pas fini : rien n'a changé, relancez dans une minute"
+                        .into(),
+                );
+            }
+            numero(&state, machine) + 1
+        };
         let cle = ruche_secrets::new_namespace_key(&master).map_err(|e| e.to_string())?;
         let blob = copie_blob(machine);
         let mut ordre = vec![
@@ -1226,6 +1237,23 @@ pub(crate) mod tests {
         }
         assert!(clean());
         assert!(!e.on_disk(&old));
+    }
+
+    /// Un changement de clé maître pas fini remettrait l'ancienne clé de copie sur
+    /// le dépôt neuf.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_key_is_not_renewed_during_a_rekey() {
+        let e = Env::new().await;
+        let marque = |v: Vec<u8>| Command::PutBlob {
+            key: EN_COURS.into(),
+            value: v,
+        };
+        e.state.write(marque(vec![2])).await.unwrap();
+        let r = e.ring.renouveler_copie(1).await;
+        assert!(r.unwrap_err().contains("ruche rekey"));
+        assert_eq!(numero_copie(&e.state, 1), 1);
+        e.state.write(marque(vec![])).await.unwrap();
+        assert_eq!(e.ring.renouveler_copie(1).await, Ok(2));
     }
 
     /// Lire, sceller et créer des namespaces pendant des changements de clé :

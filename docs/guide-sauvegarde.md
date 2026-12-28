@@ -21,7 +21,11 @@ sudo ruche sauvegarde lancer base -n maison/site    # un seul service
   qui manque. `✗` : rien n'a été écrit, les copies d'avant sont intactes. Dans les deux derniers
   cas, la commande échoue.
 - Un disque absent n'empêche pas de copier sur les autres.
+- Des fichiers modifiés pendant la copie sont comptés à la fin de la ligne. La copie reste bonne ;
+  s'ils doivent aller ensemble (une base, un index), voyez [Bases de données](#bases-de-données).
 - Couper la commande n'arrête pas la copie. Arrêter Ruche, si : relancez-la ensuite.
+- Relancer la même commande pendant qu'une copie tourne en prépare une seule de plus, quel que
+  soit le nombre de fois.
 - Une copie après l'autre sur un même disque. La première est longue, les suivantes n'ajoutent
   que ce qui a changé.
 - Pendant une copie, les services passent d'abord. Elle prend 384 Mio de mémoire au plus.
@@ -57,13 +61,35 @@ d'export, lancée dans son conteneur : ce qu'elle écrit sur sa sortie est la co
 ```toml
 [sauvegarde]
 vers = ["coffre"]
-export = ["pg_dumpall", "--clean", "--if-exists", "-U", "postgres"]
+export = ["bash", "-o", "pipefail", "-c",
+  "pg_dumpall -U postgres --clean --if-exists --restrict-key=ruche | grep -vE '^(CREATE|ALTER|DROP) ROLE (IF EXISTS )?postgres( |;)'"]
 ```
 
-Il faut une instance prête. Si la commande échoue, ou si le conteneur s'arrête en route, rien
-n'est gardé. Sans export, `arret = true` arrête le service le temps de copier ses fichiers, puis
-le relance, même si la copie échoue ou si Ruche plante. Ruche signale une base PostgreSQL, MySQL
-ou MariaDB copiée sans l'un ni l'autre.
+**Si la commande contient un tube (`|`), gardez `bash -o pipefail`** : sans lui, seul le dernier
+programme compte, et l'échec de `pg_dumpall` passerait pour une réussite.
+
+Il faut une instance prête. Rien n'est gardé si :
+
+- la commande échoue, ou le conteneur s'arrête en route ;
+- elle réussit sans rien écrire ;
+- un programme qu'elle a lancé écrit encore 30 s après elle ;
+- le tout dure plus de 6 h.
+
+Ce que la commande écrit sur sa sortie d'erreur ne s'affiche que chez celui qui lance la copie :
+ni le journal ni l'état ne le gardent.
+
+Sans export, `arret = true` arrête le service le temps de copier ses fichiers, puis le relance,
+même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. Si vous arrêtez Ruche
+pendant ce temps, il relance d'abord le service, en 10 s au plus ; au-delà, ou s'il plante, le
+service repart quand Ruche redémarre. Ruche signale une base PostgreSQL, MySQL ou MariaDB copiée
+en marche, sans l'un ni l'autre.
+
+### Un disque qui ne répond plus
+
+La copie est abandonnée (`R1720`) si le disque ne répond pas en 60 s au début, puis s'il n'avance
+plus pendant 10 min ; 2 min si le service est arrêté (`arret = true`). Le service repart, et les
+copies suivantes ont leur tour. Tant que l'abandonnée n'a pas lâché ce disque, elles échouent
+aussitôt.
 
 ### Le bon disque
 
@@ -238,9 +264,9 @@ de passe que ces copies contiennent.
 | `R1400` | Ruche est verrouillé | `ruche unlock`, puis relancer |
 | `R1703` | ce n'est pas le bon disque, ou il n'est pas monté | le monter ; s'il a été remplacé : [`ruche disque accepter`](#le-bon-disque) |
 | `R1713` | ces copies ont été restaurées sur une autre machine | ne plus copier depuis celle-ci |
-| `R1720` | disque introuvable, ou qui ne répond pas | le brancher et le monter, puis relancer |
+| `R1720` | disque introuvable, ou qui ne répond pas ou plus | le brancher et le monter, puis relancer |
 | `R1721` | le dossier est sur le disque du système ou des données | y monter le disque, ou [accepter ce dossier](#le-bon-disque) |
-| `R1722` | l'export a échoué, ou aucune instance n'est prête | essayer la commande dans le service ; `ruche logs <service>` |
+| `R1722` | l'export a échoué, n'a rien écrit ou n'a pas fini, ou aucune instance n'est prête | essayer la commande dans le service ; `ruche logs <service>` |
 | `R1723` | la copie n'a pas pu s'écrire | la suite du message dit pourquoi ; les copies d'avant sont intactes |
 | `R1724` | rien à copier | déclarer un disque, ou `[sauvegarde]` dans le service |
 | `R1725` | copie interrompue | la relancer |

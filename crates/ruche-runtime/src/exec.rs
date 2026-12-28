@@ -16,10 +16,12 @@
 //!
 //! Pour un export ([`Runtime::exec_flux`], `ruche __flux`), la sortie normale va
 //! droit dans un tube donné par l'appelant, et la sortie d'erreur reste à part :
-//! un avertissement n'entre pas dans la copie.
+//! un avertissement n'entre pas dans la copie. Ce que la commande a lancé et
+//! laissé dans son groupe a 30 s pour finir après elle : le tuer couperait la
+//! copie sans que rien ne le dise.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -50,6 +52,10 @@ const FAILED: u8 = 125;
 const ERREURS: usize = 8 * 1024;
 /// Temps laissé pour lire ce qu'un programme sorti a écrit.
 const LAST_WORDS: Duration = Duration::from_secs(1);
+/// Temps laissé à ce que la commande d'un export a lancé pour finir après elle.
+const RESTE: Duration = Duration::from_secs(30);
+/// Rythme auquel on regarde s'il en reste.
+const REGARD: Duration = Duration::from_millis(50);
 
 /// Entrée du programme. La détruire avant sa sortie le tue.
 #[derive(Debug)]
@@ -144,17 +150,25 @@ impl Export {
         let mut dit = Vec::new();
         if let Some(mut e) = self.child.stderr.take() {
             let mut buf = [0u8; 4096];
+            // Un enfant qui a changé de session la garde ouverte, et peut y
+            // écrire sans fin : une seule échéance, posée dès la sortie.
+            let mut jusqua = None;
             loop {
-                let n = tokio::select! {
-                    biased;
-                    n = e.read(&mut buf) => n,
-                    _ = self.child.wait() => {
-                        // Un enfant qui a changé de session la garde ouverte.
-                        tokio::time::timeout(LAST_WORDS, e.read(&mut buf)).await.unwrap_or(Ok(0))
-                    }
+                let lu = match jusqua {
+                    Some(t) => tokio::time::timeout_at(t, e.read(&mut buf)).await,
+                    None => tokio::select! {
+                        biased;
+                        _ = self.child.wait() => {
+                            jusqua = Some(Instant::now() + LAST_WORDS);
+                            continue;
+                        }
+                        n = e.read(&mut buf) => Ok(n),
+                    },
                 };
-                match n {
-                    Ok(n @ 1..) => garder_la_fin(&mut dit, &buf[..n]),
+                match lu {
+                    Ok(Ok(n @ 1..)) if jusqua.is_none_or(|t| Instant::now() < t) => {
+                        garder_la_fin(&mut dit, &buf[..n]);
+                    }
                     _ => break,
                 }
             }
@@ -293,6 +307,12 @@ fn run(instance: &Path, join: &Join, program: &[String], flux: bool) -> Res<i32>
     let procs = ctx(OpenOptions::new().write(true).open(&procs), || {
         procs.display().to_string()
     })?;
+    // Ouvert ici : après, l'instance a ses propres montages.
+    let membres = join.cgroup.join("cgroup.procs");
+    let mut membres = match flux {
+        true => Some(ctx(File::open(&membres), || membres.display().to_string())?),
+        false => None,
+    };
     // L'arrêt du démon ferme l'entrée, ce qui tue le programme : ces signaux
     // ne doivent pas faire partir l'assistant avant.
     let mut held = SigSet::empty();
@@ -338,7 +358,10 @@ fn run(instance: &Path, join: &Join, program: &[String], flux: bool) -> Res<i32>
                 let _ = nix::sys::wait::waitpid(child, None);
                 return Err(why);
             }
-            let r = feed(child, data_w);
+            let r = feed(child, data_w).and_then(|()| match &mut membres {
+                Some(m) => laisser_finir(child, m),
+                None => Ok(()),
+            });
             end(child, r)
         }
     }
@@ -394,6 +417,54 @@ fn enter(
         .envs(env.map(|e| e.split_once('=').unwrap_or((e, ""))))
         .exec();
     format!("exécution de {} : {err}", program[0])
+}
+
+/// Après une commande réussie, attend que son groupe se vide. Une erreur : il
+/// ne l'a pas fait à temps, ou le démon a renoncé.
+fn laisser_finir(child: Pid, membres: &mut File) -> Res<()> {
+    use nix::sys::wait::{Id, WaitPidFlag, waitid};
+    // Sans le ramasser : son numéro est aussi celui du groupe.
+    let sans_ramasser = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+    let fin = ctx(waitid(Id::Pid(child), sans_ramasser), || "attente".into())?;
+    if !matches!(fin, WaitStatus::Exited(_, 0)) {
+        return Ok(());
+    }
+    let input = std::io::stdin();
+    let debut = std::time::Instant::now();
+    let regard = rustix::event::Timespec {
+        tv_sec: 0,
+        tv_nsec: REGARD.as_nanos() as i64,
+    };
+    while il_en_reste(child, membres)? {
+        if debut.elapsed() >= RESTE {
+            return Err(format!(
+                "un programme lancé par la commande tourne encore {} s après elle",
+                RESTE.as_secs()
+            ));
+        }
+        // Rien à lire : seule sa fermeture compte.
+        let mut fds = [PollFd::new(&input, PollFlags::empty())];
+        match poll(&mut fds, Some(&regard)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
+            Ok(_) => return Err("interrompu avant la fin".into()),
+            Err(e) => return Err(format!("attente : {e}")),
+        }
+    }
+    Ok(())
+}
+
+/// Vrai si un processus de l'instance est encore dans ce groupe. Le noyau ne
+/// liste pas les morts qui attendent d'être ramassés.
+fn il_en_reste(groupe: Pid, membres: &mut File) -> Res<bool> {
+    let quoi = || "processus de l'instance".to_string();
+    let mut pids = String::new();
+    ctx(membres.rewind(), quoi)?;
+    ctx(membres.read_to_string(&mut pids), quoi)?;
+    let mut pids = pids.lines().filter_map(|l| l.parse().ok());
+    Ok(pids.any(|p| {
+        let p = Pid::from_raw(p);
+        p != groupe && nix::unistd::getpgid(Some(p)) == Ok(groupe)
+    }))
 }
 
 /// Tue tout ce que le programme a lancé, puis rend son code.
@@ -540,6 +611,27 @@ mod tests {
         garder_la_fin(&mut dit, b"fin");
         assert_eq!(dit.len(), ERREURS);
         assert!(dit.starts_with(b"xx") && dit.ends_with(b"xfin"));
+    }
+
+    /// Un enfant détaché garde la sortie d'erreur et y écrit sans arrêt.
+    #[tokio::test]
+    async fn a_chatty_detached_child_does_not_hold_the_export() {
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "setsid sh -c 'for i in $(seq 400); do echo x >&2; sleep 0.02; done' & echo raison >&2; exit 3"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let export = Export {
+            id: "x".into(),
+            entree: Input(child.stdin.take().unwrap()),
+            child,
+        };
+        let fin = tokio::time::timeout(Duration::from_secs(4), export.fin());
+        let (code, dit) = fin.await.expect("retenu par l'enfant").unwrap();
+        assert_eq!(code, 3);
+        assert!(dit.contains("raison"), "{dit}");
     }
 
     #[test]

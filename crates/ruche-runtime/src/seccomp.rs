@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::execwatch::{RET_ERRNO_EPERM, X32_BIT};
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule, TargetArch,
@@ -235,5 +236,31 @@ pub fn build_filter(profile: Profile) -> Result<Vec<BpfProgram>, String> {
     let pre: BpfProgram = pre
         .try_into()
         .map_err(|e: seccompiler::BackendError| e.to_string())?;
-    Ok(vec![main, pre])
+    let mut tous = vec![main, pre];
+    if cfg!(target_arch = "x86_64") {
+        tous.push(sans_x32());
+    }
+    Ok(tous)
+}
+
+/// Refuse les appels x32 : le même noyau, sous d'autres numéros, que les deux
+/// autres filtres ne connaissent pas. −1, qui n'est aucun appel, passe : le
+/// noyau y répond `ENOSYS`.
+fn sans_x32() -> BpfProgram {
+    let ligne = |code: u32, jt, jf, k| seccompiler::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let saut = |op| libc::BPF_JMP | op | libc::BPF_K;
+    let rendre = libc::BPF_RET | libc::BPF_K;
+    vec![
+        // `seccomp_data.nr` ; l'architecture est déjà vérifiée par les autres.
+        ligne(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        ligne(saut(libc::BPF_JGE), 0, 2, X32_BIT),
+        ligne(saut(libc::BPF_JEQ), 1, 0, u32::MAX),
+        ligne(rendre, 0, 0, RET_ERRNO_EPERM),
+        ligne(rendre, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ]
 }

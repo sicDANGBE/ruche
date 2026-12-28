@@ -16,7 +16,7 @@ use crate::cluster::Cluster;
 use crate::coffre::hote::Machine;
 use crate::coffre::machine::{Ici, Reglages};
 use crate::coffre::mesure::{Mesureur, sonde_processus};
-use crate::coffre::service::{Coffre, Lanceur};
+use crate::coffre::service::{Coffre, Delais, Lanceur};
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, Trouve, init_keys};
 
@@ -336,6 +336,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             programme: std::env::current_exe().map_err(|e| e.to_string())?,
             cgroup: o.containers.then(|| o.cgroup.clone()),
         },
+        Delais::default(),
     );
     if o.containers {
         ruche_runtime::coffre::Enclos::balayer(&o.cgroup).await;
@@ -369,6 +370,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             None => Arc::new(NoDebugger),
         },
         sauvegardes: coffre.clone(),
+        copies: Arc::default(),
         disques,
         images: Arc::new(images),
         journal: o.data.clone(),
@@ -410,7 +412,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     if let Some(m) = machines {
         m.abort();
     }
-    // Avant la boucle : un service arrêté pour sa copie doit pouvoir repartir.
+    // Avant la boucle : elle relance les services arrêtés pour leur copie.
     coffre.arreter().await;
     mesures.abort();
     if let Some(s) = subsystems {

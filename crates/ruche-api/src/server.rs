@@ -224,6 +224,8 @@ pub struct ApiContext {
     pub noeuds: Arc<dyn crate::noeud::Noeuds>,
     /// Copies des services.
     pub sauvegardes: Arc<dyn crate::sauvegarde::Sauvegardes>,
+    /// Copies demandées, en attente ou en cours.
+    pub copies: Arc<crate::sauvegarde::Demandees>,
     /// Disques et leurs mesures.
     pub disques: Arc<dyn crate::disque::Disques>,
     /// Magasin et contrôle des images.

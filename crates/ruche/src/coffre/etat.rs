@@ -35,6 +35,9 @@ pub struct Compte {
     pub complet: bool,
     /// Fichiers et dossiers qui manquent.
     pub manquants: u64,
+    /// Fichiers modifiés ou effacés pendant leur copie.
+    #[serde(default)]
+    pub changes: u64,
     /// Ce qui n'allait pas.
     pub alertes: Vec<String>,
 }
@@ -49,6 +52,7 @@ impl Compte {
             nouveaux: i.nouveaux,
             complet: i.complet,
             manquants: i.non_copies_total,
+            changes: i.changes,
             alertes: i.alertes.iter().take(ALERTES).map(court).collect(),
         }
     }
@@ -65,7 +69,7 @@ pub enum Essai {
     EnCours(u64),
     /// Copie écrite, complète ou non.
     Faite(Compte),
-    /// Rien n'a été écrit : heure, et raison.
+    /// Rien n'a été écrit : heure, et raison, sans son détail.
     Manquee(u64, Echec),
 }
 
@@ -131,7 +135,7 @@ impl Suivis {
     pub fn finit(&self, service: &str, disque: &str, r: &Result<Instantane, Echec>) {
         let essai = match r {
             Ok(i) => Essai::Faite(Compte::de(i)),
-            Err(e) => Essai::Manquee(secondes(SystemTime::now()), e.clone()),
+            Err(e) => Essai::Manquee(secondes(SystemTime::now()), e.sans_detail()),
         };
         self.noter(service, disque, essai);
     }

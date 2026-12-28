@@ -9,6 +9,7 @@ pub mod processus;
 pub mod service;
 #[cfg(test)]
 mod tests;
+mod veille;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,10 @@ pub struct Echec {
     pub code: String,
     /// En clair, sans secret ni donnée.
     pub texte: String,
+    /// Suite qui peut contenir une donnée ou un nom de fichier : montrée à celui
+    /// qui lance la copie, jamais gardée ni écrite dans un journal.
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 impl Echec {
@@ -27,6 +32,26 @@ impl Echec {
         Echec {
             code: code.into(),
             texte: texte.into(),
+            detail: None,
+        }
+    }
+
+    /// Ajoute de quoi comprendre, pour celui qui a lancé la copie.
+    fn avec(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into()).filter(|d| !d.is_empty());
+        self
+    }
+
+    /// Ce qui peut se garder.
+    fn sans_detail(&self) -> Self {
+        Echec::new(&self.code, self.texte.clone())
+    }
+
+    /// Tout, pour celui qui a lancé la copie.
+    fn complet(&self) -> String {
+        match &self.detail {
+            Some(d) => format!("{} : {d}", self.texte),
+            None => self.texte.clone(),
         }
     }
 

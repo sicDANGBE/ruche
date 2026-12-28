@@ -10,10 +10,14 @@
 //!                         ←   Disque, puis il s'enferme
 //!  Ouvrir (mot de passe)  →   ouvre ou crée le dépôt
 //!                         ←   Pret
-//!  Copier                 →   copie
-//!  Export (son résultat)  →   avant l'instantané : raté, rien n'est gardé
+//!  Copier                 →   copie ; volumes : Lu une fois tout lu
+//!  Verdict                →   avant l'instantané : refusé, rien n'est gardé
 //!                         ←   Fini ou Echec
 //! ```
+//!
+//! Le verdict dit comment la commande d'export a fini, ou si le service est
+//! resté arrêté comme prévu. Dès Disque, des Avance disent que le disque de
+//! destination répond ([`super::veille`]).
 //!
 //! Le mot de passe n'arrive qu'une fois le processus enfermé. Si la paire se
 //! ferme, le démon est mort ou n'en veut plus : le processus s'arrête.
@@ -24,11 +28,11 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use ruche_coffre::{Choix, CoffreError, Copie, Depot, Dossier, Instantane, Origine, Support};
+use ruche_coffre::{Choix, CoffreError, Copie, Depot, Instantane, Origine, Support};
 use ruche_runtime::coffre::{DEPOT, VOLUMES, Vue, enfermer, preparer, tube};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
@@ -36,6 +40,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::veille::{Battement, Surveille};
 use super::{Echec, cle};
 
 /// Numéro de génération, à la racine du dépôt.
@@ -44,8 +49,6 @@ pub const GENERATION: &str = "ruche.generation";
 const EXPORT: &str = "export";
 /// Trame la plus longue : un instantané et ses listes bornées.
 const TRAME: usize = 4 << 20;
-/// Un export fini rend le tube : au-delà, un de ses programmes le garde.
-const TUBE_RENDU: Duration = Duration::from_secs(10);
 /// Rythme auquel un export muet est surveillé.
 const VEILLE: Duration = Duration::from_millis(250);
 
@@ -58,6 +61,18 @@ pub struct Mission {
     pub disque: Disque,
     /// Nom et dossier des volumes à montrer.
     pub volumes: Vec<(String, PathBuf)>,
+    /// Dossiers de Ruche, dont la copie ne doit pas partager le disque.
+    pub donnees: Vec<PathBuf>,
+    /// Entre deux Avance.
+    pub battement: Duration,
+}
+
+impl Mission {
+    /// Tout ce dont la copie doit être séparée.
+    pub fn a_part(&self) -> Vec<PathBuf> {
+        let volumes = self.volumes.iter().map(|(_, p)| p);
+        volumes.chain(&self.donnees).cloned().collect()
+    }
 }
 
 /// Où écrire, et à quoi reconnaître que c'est le bon disque.
@@ -84,8 +99,9 @@ pub enum Ordre {
     Ouvrir(Ouvrir),
     /// Copier un service.
     Copier(Copier),
-    /// L'export est fini ; l'erreur dit pourquoi il ne vaut rien.
-    Export(Result<(), String>),
+    /// L'export est fini, ou les volumes sont lus ; l'erreur dit pourquoi cela ne
+    /// vaut rien.
+    Verdict(Result<(), String>),
 }
 
 /// De quoi ouvrir le dépôt.
@@ -130,6 +146,8 @@ pub struct Copier {
     pub exclure: Vec<String>,
     /// Début de la plage d'uid du projet.
     pub base_uid: u32,
+    /// Temps laissé, après la commande d'export, à ce qui tient encore sa sortie.
+    pub reste: Duration,
 }
 
 /// Réponses du processus.
@@ -137,6 +155,10 @@ pub struct Copier {
 pub enum Nouvelle {
     /// Le disque est là et répond.
     Disque,
+    /// Le disque répond encore, ou rien ne lui est demandé.
+    Avance,
+    /// Tous les volumes sont lus : reste à dire s'ils valent quelque chose.
+    Lu,
     /// Le dépôt est ouvert ; son identité.
     Pret(String),
     /// La copie est écrite.
@@ -183,6 +205,15 @@ fn lire<T: DeserializeOwned>(mut canal: &UnixStream) -> io::Result<T> {
     decoder(&corps)
 }
 
+/// Écriture partagée avec le fil des Avance : une trame à la fois.
+struct Voix(Mutex<UnixStream>);
+
+impl Voix {
+    fn dire(&self, n: &Nouvelle) -> Result<(), Echec> {
+        dire(&self.0.lock().unwrap_or_else(|e| e.into_inner()), n)
+    }
+}
+
 fn dire(mut canal: &UnixStream, n: &Nouvelle) -> Result<(), Echec> {
     let t = trame(n).and_then(|t| canal.write_all(&t));
     t.map_err(interne)
@@ -210,8 +241,7 @@ pub fn coffre_main() -> ExitCode {
 fn mener(canal: &UnixStream) -> Result<(), Echec> {
     let m: Mission = lire(canal).map_err(interne)?;
     preparer(m.cgroup.as_deref()).map_err(interne)?;
-    let a_part: Vec<PathBuf> = m.volumes.iter().map(|(_, p)| p.clone()).collect();
-    let depot = m.disque.ouvrir(&a_part)?;
+    let depot = m.disque.ouvrir(&m.a_part())?;
     let noms = m.volumes.iter();
     let place = Place {
         nom: m.disque.nom.clone(),
@@ -220,6 +250,7 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
             .map(|(n, _)| (n.clone(), Path::new(VOLUMES).join(n)))
             .collect(),
         tube: tube().ok(),
+        battement: m.battement,
         coupe: || std::process::exit(1),
     };
     let vue = Vue {
@@ -317,19 +348,26 @@ pub struct Place {
     pub volumes: Vec<(String, PathBuf)>,
     /// Bout de lecture du tube de l'export.
     pub tube: Option<OwnedFd>,
+    /// Entre deux Avance.
+    pub battement: Duration,
     /// Le démon ne répond plus.
     pub coupe: fn(),
 }
 
 /// Ouvre le dépôt, copie, et rend compte.
 pub fn servir(canal: &UnixStream, mut place: Place) -> Result<(), Echec> {
-    dire(canal, &Nouvelle::Disque)?;
+    let voix = Arc::new(Voix(Mutex::new(canal.try_clone().map_err(interne)?)));
+    voix.dire(&Nouvelle::Disque)?;
+    let pouls = voix.clone();
+    let battement = Battement::lancer(place.battement, move || {
+        pouls.dire(&Nouvelle::Avance).is_ok()
+    });
     let Ordre::Ouvrir(ouvrir) = lire(canal).map_err(interne)? else {
         return Err(interne("ordre inattendu"));
     };
-    let mut depot = ouvrir_depot(&place, &ouvrir)?;
+    let mut depot = ouvrir_depot(&place, &ouvrir, &battement)?;
     drop(ouvrir);
-    dire(canal, &Nouvelle::Pret(depot.id().to_owned()))?;
+    voix.dire(&Nouvelle::Pret(depot.id().to_owned()))?;
     let Ordre::Copier(c) = lire(canal).map_err(interne)? else {
         return Err(interne("ordre inattendu"));
     };
@@ -337,20 +375,23 @@ pub fn servir(canal: &UnixStream, mut place: Place) -> Result<(), Echec> {
     let coupe = place.coupe;
     let (tx, verdict) = channel();
     std::thread::spawn(move || {
-        while let Ok(Ordre::Export(v)) = lire(&ecoute) {
-            let _ = tx.send(v);
+        while let Ok(Ordre::Verdict(v)) = lire(&ecoute) {
+            let _ = tx.send((v, Instant::now()));
         }
         coupe();
     });
-    let fini = copier(&mut depot, &mut place, &c, verdict)?;
-    dire(canal, &Nouvelle::Fini(Box::new(fini)))
+    let fini = copier(&mut depot, &mut place, &c, verdict, &voix)?;
+    voix.dire(&Nouvelle::Fini(Box::new(fini)))
 }
+
+/// Un verdict, et l'heure où il est arrivé.
+type Verdicts = Receiver<(Result<(), String>, Instant)>;
 
 /// Ouvre le dépôt ou le crée, puis met à jour nos deux fichiers. Rien n'est
 /// écrit dans un dépôt qui n'est pas le nôtre.
-fn ouvrir_depot(place: &Place, o: &Ouvrir) -> Result<Depot, Echec> {
+fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<Depot, Echec> {
     let rate = |e: io::Error| Echec::new("R1723", format!("disque « {} » : {e}", place.nom));
-    let support = Arc::new(Dossier::ouvrir(&place.depot).map_err(rate)?);
+    let support = Arc::new(Surveille::ouvrir(&place.depot, b).map_err(rate)?);
     let ouvert = match Depot::ouvrir(support.clone(), &o.mot_de_passe) {
         Err(CoffreError::Absent) if o.attendu.is_none() => {
             Depot::creer(support.clone(), &o.mot_de_passe)
@@ -399,7 +440,7 @@ fn ouvrir_depot(place: &Place, o: &Ouvrir) -> Result<Depot, Echec> {
 }
 
 /// Un de nos fichiers ; trop long, il n'est pas de nous.
-fn lire_petit(s: &Dossier, nom: &str) -> io::Result<Option<Vec<u8>>> {
+fn lire_petit(s: &Surveille, nom: &str) -> io::Result<Option<Vec<u8>>> {
     match s.lire_tout(nom, 4 << 10) {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -409,14 +450,23 @@ fn lire_petit(s: &Dossier, nom: &str) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn echec_depot(e: &CoffreError) -> Echec {
-    Echec::new("R1723", e.to_string())
+    let texte = match e {
+        CoffreError::Lecture { cause, .. } => format!("un volume ne se lit pas ({cause})"),
+        CoffreError::DossierAbsent(_)
+        | CoffreError::Chemin { .. }
+        | CoffreError::Contenu { .. } => "un dossier à copier manque, ou est refusé".into(),
+        // Rien d'autre ne nomme un fichier d'un volume.
+        _ => return Echec::new("R1723", e.to_string()),
+    };
+    Echec::new("R1723", texte).avec(e.to_string())
 }
 
 fn copier(
     depot: &mut Depot,
     place: &mut Place,
     c: &Copier,
-    verdict: Receiver<Result<(), String>>,
+    verdict: Verdicts,
+    voix: &Voix,
 ) -> Result<Instantane, Echec> {
     let rate = |e: CoffreError| echec_depot(&e);
     let origine = Origine {
@@ -427,17 +477,32 @@ fn copier(
     let mut copie = Copie::commencer(depot, origine).map_err(rate)?;
     let fait = if c.export {
         match place.tube.take() {
-            Some(t) => copie.flux(EXPORT, Flux::new(t, verdict)).map(drop),
+            Some(t) => {
+                let mut flux = Flux::new(t, verdict, c.reste);
+                let lu = copie.flux(EXPORT, &mut flux).map(drop);
+                lu.map_err(|e| match flux.faute {
+                    Some(f) => Echec::new("R1722", format!("l'export a échoué : {f}")),
+                    None => rate(e),
+                })
+            }
             None => return Err(interne("tube de l'export absent")),
         }
     } else {
         copier_volumes(&mut copie, place, c)
+            .map_err(rate)
+            .and_then(|()| {
+                voix.dire(&Nouvelle::Lu)?;
+                match verdict.recv() {
+                    Ok((v, _)) => v.map_err(|e| Echec::new("R1723", e)),
+                    Err(_) => Err(interne("copie interrompue")),
+                }
+            })
     };
     match fait {
         Ok(()) => copie.finir().map_err(rate),
         Err(e) => {
             copie.abandonner();
-            Err(rate(e))
+            Err(e)
         }
     }
 }
@@ -462,23 +527,38 @@ fn copier_volumes(copie: &mut Copie<'_>, place: &Place, c: &Copier) -> Result<()
 /// fin de tube ne suffit pas, un programme tué en laisse une aussi.
 struct Flux {
     tube: File,
-    verdict: Receiver<Result<(), String>>,
-    /// La commande a réussi : le tube doit se fermer avant cette heure.
+    verdict: Verdicts,
+    /// Temps laissé, après la commande, à ce qui tient encore le tube.
+    reste: Duration,
+    /// La commande a réussi : le tube doit se fermer avant cette heure, même si
+    /// quelqu'un y écrit encore.
     jusqua: Option<Instant>,
+    /// Rien n'est encore arrivé.
+    vide: bool,
+    /// Ce que l'export a fait de travers.
+    faute: Option<String>,
 }
 
 impl Flux {
-    fn new(tube: OwnedFd, verdict: Receiver<Result<(), String>>) -> Self {
+    fn new(tube: OwnedFd, verdict: Verdicts, reste: Duration) -> Self {
         Flux {
             tube: tube.into(),
             verdict,
+            reste,
             jusqua: None,
+            vide: true,
+            faute: None,
         }
     }
 
-    fn juger(&mut self, v: Result<(), String>) -> io::Result<()> {
-        self.jusqua = Some(Instant::now() + TUBE_RENDU);
+    fn juger(&mut self, (v, recu): (Result<(), String>, Instant)) -> io::Result<()> {
+        self.jusqua = Some(recu + self.reste);
         v.map_err(io::Error::other)
+    }
+
+    fn fauter<T>(&mut self, quoi: &str) -> io::Result<T> {
+        self.faute = Some(quoi.to_owned());
+        Err(io::Error::other(quoi.to_owned()))
     }
 }
 
@@ -498,27 +578,33 @@ impl Read for Flux {
                 tv_sec: 0,
                 tv_nsec: VEILLE.as_nanos() as i64,
             };
-            match poll(&mut fds, Some(&veille)) {
-                Ok(0) if self.jusqua.is_some_and(|t| Instant::now() >= t) => {
-                    return Err(io::Error::other(
-                        "la commande d'export a fini, mais un programme qu'elle a lancé tient encore sa sortie",
-                    ));
-                }
-                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
-                Ok(_) => {}
+            let prets = match poll(&mut fds, Some(&veille)) {
+                Ok(n) => n,
+                Err(rustix::io::Errno::INTR) => continue,
                 Err(e) => return Err(e.into()),
+            };
+            // Rendu par tous : ce qui reste dedans est à lire, sans se presser.
+            let rendu = fds[0].revents().contains(PollFlags::HUP);
+            if !rendu && self.jusqua.is_some_and(|t| Instant::now() >= t) {
+                return self.fauter(
+                    "la commande a fini, mais un programme qu'elle a lancé tient encore sa sortie",
+                );
+            }
+            if prets == 0 {
+                continue;
             }
             let n = self.tube.read(buf)?;
             if n > 0 {
-                if self.jusqua.is_some() {
-                    self.jusqua = Some(Instant::now() + TUBE_RENDU);
-                }
+                self.vide = false;
                 return Ok(n);
             }
             // Le tube est fermé ; reste à savoir comment la commande a fini.
             if self.jusqua.is_none() {
                 let v = self.verdict.recv().map_err(|_| coupe())?;
                 self.juger(v)?;
+            }
+            if self.vide {
+                return self.fauter("la commande a réussi, mais n'a rien écrit");
             }
             return Ok(0);
         }

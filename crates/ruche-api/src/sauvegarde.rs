@@ -1,14 +1,17 @@
 //! Sauvegardes : clé des copies, donnée contre 2 parts de la clé maître, et
 //! ordres d'administrateur (copier, reconnaître un disque, changer de clé).
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use futures::future::BoxFuture;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Decision, Identity, Verb, authorize};
-use ruche_config::{Kind, ObjectKey};
+use ruche_config::{Kind, Object, ObjectKey, UsageDisque};
 use ruche_core::{Name, NameError, NamespacePath};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -204,6 +207,58 @@ impl Sauvegardes for SansSauvegardes {
     }
 }
 
+/// Copies demandées, par contenu. Une demande identique à une qui attend encore
+/// prend son résultat : répéter la commande n'empile pas les copies. Celle qui
+/// tourne déjà ne compte pas, elle a pu lire avant le dernier changement.
+#[derive(Debug, Default)]
+pub struct Demandees(Mutex<BTreeMap<String, Place>>);
+
+#[derive(Debug, Default)]
+struct Place {
+    /// Tenu par celle qui tourne.
+    tour: Arc<tokio::sync::Mutex<()>>,
+    attente: Option<Resultat>,
+}
+
+type Resultat = Shared<BoxFuture<'static, Result<Vec<Value>, String>>>;
+
+impl Demandees {
+    fn places(&self) -> MutexGuard<'_, BTreeMap<String, Place>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lance `copie` dans sa propre tâche, qu'un client qui coupe n'arrête pas,
+    /// ou rejoint la demande `quoi` qui attend.
+    fn lancer(
+        self: &Arc<Self>,
+        quoi: String,
+        copie: impl Future<Output = Vec<Value>> + Send + 'static,
+    ) -> Resultat {
+        let mut places = self.places();
+        let place = places.entry(quoi.clone()).or_default();
+        if let Some(a) = &place.attente {
+            return a.clone();
+        }
+        let (moi, tour) = (self.clone(), place.tour.clone());
+        let tache = tokio::spawn(async move {
+            let _tour = tour.lock_owned().await;
+            if let Some(p) = moi.places().get_mut(&quoi) {
+                p.attente = None;
+            }
+            let faits = copie.await;
+            let mut places = moi.places();
+            if places.get(&quoi).is_some_and(|p| p.attente.is_none()) {
+                places.remove(&quoi);
+            }
+            faits
+        });
+        let r = async move { tache.await.map_err(|e| e.to_string()) };
+        let r = r.boxed().shared();
+        place.attente = Some(r.clone());
+        r
+    }
+}
+
 /// Seuls les administrateurs de la plateforme touchent aux copies.
 async fn admin(ctx: &ApiContext, id: &Identity, action: &str) -> Result<(), Response<Body>> {
     match authorize(id, Verb::Write, Kind::Disque, &platform()) {
@@ -267,9 +322,10 @@ pub(crate) async fn run(ctx: &ApiContext, id: &Identity, req: Request<Incoming>)
     if let Err(e) = commit(ctx, id, ACTION, &cible, Outcome::Ok, Some(details)).await {
         return unavailable(&e);
     }
-    // Dans sa propre tâche : un client qui coupe n'arrête pas la copie.
     let copies = ctx.sauvegardes.clone();
-    let fait = tokio::spawn(async move {
+    let noms = services.iter().map(|s| format!(" {s}"));
+    let quoi = format!("{etat}{}", noms.collect::<String>());
+    let fait = ctx.copies.lancer(quoi, async move {
         if etat {
             return copies.tout(&services).await;
         }
@@ -329,6 +385,17 @@ pub(crate) async fn renew(ctx: &ApiContext, id: &Identity) -> Response<Body> {
         note(ctx, id, ACTION, TARGET, Outcome::Refus).await;
         return CleCopieError::Verrouille.response();
     }
+    let sans_disque = {
+        let state = ctx.state.read();
+        let disques = state.list(Kind::Disque, None);
+        !disques
+            .iter()
+            .any(|v| matches!(&v.value, Object::Disque(d) if d.usage == UsageDisque::Sauvegarde))
+    };
+    if sans_disque {
+        note(ctx, id, ACTION, TARGET, Outcome::Refus).await;
+        return CleCopieError::SansDisque.response();
+    }
     if let Err(e) = commit(ctx, id, ACTION, TARGET, Outcome::Ok, None).await {
         return unavailable(&e);
     }
@@ -336,7 +403,10 @@ pub(crate) async fn renew(ctx: &ApiContext, id: &Identity) -> Response<Body> {
     let fait = tokio::spawn(async move { copies.renouveler().await }).await;
     match fait.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(depot) => json_body(StatusCode::OK, json!({ "depot": depot })),
-        Err(e) => CleCopieError::Echec(e).response(),
+        Err(e) => {
+            note(ctx, id, ACTION, TARGET, Outcome::Erreur).await;
+            CleCopieError::Echec(e).response()
+        }
     }
 }
 

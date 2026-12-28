@@ -18,6 +18,7 @@ mod journal;
 mod keyring;
 mod node;
 mod operate;
+mod pauses;
 mod people;
 mod routes;
 mod sante;

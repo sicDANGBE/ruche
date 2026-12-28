@@ -250,8 +250,12 @@ fn coffre_sees_nothing_else() {
     let mut c = ruche(&["__probe", "coffre"]);
     let o = ok(c.arg(d.path().join("depot")).arg(d.path().join("volume")));
     let (perm, absent, seule) = (1, 2, 30);
+    let x32 = match cfg!(target_arch = "x86_64") {
+        true => format!("x32 {perm}\n"),
+        false => String::new(),
+    };
     let voulu = format!(
-        "lire 0\necrire-volume {seule}\necrire-depot 0\necrire-racine {seule}\nsortir {absent}\nremonter {absent}\nreseau {perm}\nprogramme {perm}\nioctl {perm}\nmonter {perm}\nfil 0\nvu /depot /volumes /volumes/v\n"
+        "lire 0\necrire-volume {seule}\necrire-depot 0\necrire-racine {seule}\nsortir {absent}\nremonter {absent}\nreseau {perm}\nprogramme {perm}\nioctl {perm}\nmonter {perm}\npoignee {perm}\n{x32}fil 0\nvu /depot /volumes /volumes/v\n"
     );
     assert_eq!(String::from_utf8(o.stdout).unwrap(), voulu);
     assert_eq!(

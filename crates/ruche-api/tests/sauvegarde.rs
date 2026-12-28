@@ -69,6 +69,55 @@ async fn password_needs_an_admin_two_shares_and_a_written_trace() {
     assert_eq!(*DONNES.lock().unwrap(), [3, 4]);
 }
 
+async fn declarer_disque(state: &ruche_state::StateNode) {
+    let toml = "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"coffre\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"ici\"\ndossier = \"/mnt/coffre\"\nusage = \"sauvegarde\"\n";
+    let o = ruche_config::load(Path::new("x.toml"), toml);
+    let put = ruche_state::Command::Put(Box::new(o.unwrap().object));
+    state.write(put).await.unwrap();
+}
+
+/// La même demande, répétée pendant qu'une copie tourne, n'en lance qu'une de
+/// plus : elle prendra tout ce qui a changé depuis le début de la première.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_waiting_requests_make_one_copy() {
+    let env = start(admin(), false).await;
+    let copie = env.copies.2.lock().await;
+    let lancer = |nom: &str| {
+        let socket = env.socket.clone();
+        let corps = format!(r#"{{"namespace":"maison","service":"{nom}"}}"#);
+        tokio::spawn(async move { demander_a(&socket, "/v1/sauvegarde/lancer", &corps).await })
+    };
+    let fait = || env.copies.0.lock().unwrap().clone();
+    let inscrites = || {
+        let audit = std::fs::read_to_string(&env.audit).unwrap();
+        audit.matches("sauvegarde-lancer").count()
+    };
+    let attendre = async |f: &dyn Fn() -> bool| {
+        for _ in 0..100 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("rien au bout de 5 s");
+    };
+    let mut demandes = vec![lancer("site")];
+    attendre(&|| fait().len() == 1).await;
+    demandes.extend((0..4).map(|_| lancer("site")));
+    demandes.push(lancer("base"));
+    attendre(&|| inscrites() == 6).await;
+    // Inscrites, elles ont encore un pas à faire.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(copie);
+    for d in demandes {
+        assert_eq!(d.await.unwrap().0, 200);
+    }
+    let mut fait = fait();
+    fait.sort();
+    let copier = |n: &str| format!("copier service/maison/{n}");
+    assert_eq!(fait, [copier("base"), copier("site"), copier("site")]);
+}
+
 /// Un administrateur seulement, et jamais sans trace écrite avant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copies_need_an_admin_and_a_written_trace() {
@@ -78,6 +127,13 @@ async fn copies_need_an_admin_and_a_written_trace() {
     let env = start(admin(), false).await;
     let fait = || std::mem::take(&mut *env.copies.0.lock().unwrap());
     let membre = env.as_identity(member("maison")).await;
+    // Sans disque déclaré, il n'y a pas de copies : rien ne change.
+    let (s, b) = demander_a(&env.socket, RENOUVELER, "").await;
+    assert!(s == 409 && b.contains("R1714"), "{b}");
+    let audit = std::fs::read_to_string(&env.audit).unwrap();
+    let ligne = audit.lines().rfind(|l| l.contains("cle-renouveler"));
+    assert!(ligne.unwrap().contains("refus"), "{ligne:?}");
+    declarer_disque(&env.state).await;
     let casse = env.listen("casse", Arc::new(Broken(env.trail.clone())), admin(), false);
     for (socket, statut) in [(&membre, 403), (&casse, 503)] {
         for (chemin, corps) in [

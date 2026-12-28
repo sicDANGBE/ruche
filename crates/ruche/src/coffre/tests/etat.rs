@@ -399,13 +399,7 @@ async fn damaged_or_future_machine_copy_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn locked_ruche_does_not_copy_its_state() {
     let e = Essais::new().await;
-    let ferme = Coffre::new(
-        e.env.state.clone(),
-        e.env.restarted(),
-        ici(&e.env, &e.local, &e.audit),
-        Box::new(e.hote.clone()),
-        Lanceur::Fil,
-    );
+    let ferme = e.avec(ici(&e.env, &e.local, &e.audit), e.env.restarted());
     let faits = ferme.copier_etat().await.unwrap();
     assert_eq!(code(faits[0].resultat.clone()), "R1400");
     assert!(vide(e.disque.path()));

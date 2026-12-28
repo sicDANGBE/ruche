@@ -29,6 +29,9 @@ use crate::operate::NodeOperator;
 const TICK: Duration = Duration::from_secs(1);
 // Une instance retirée du DNS ne s'arrête qu'une fois les réponses périmées.
 const _: () = assert!(ruche_reconcile::DRAIN_PAUSE.as_secs() > ruche_dns::TTL as u64);
+/// Temps laissé, à l'arrêt de Ruche, pour relancer un service arrêté le temps
+/// de sa copie.
+const RELANCE: Duration = Duration::from_secs(10);
 /// Silence après avoir dit que le pare-feu a été remis.
 const FIREWALL_QUIET: Duration = Duration::from_secs(60);
 /// Une image qui ne sert plus reste encore ce temps-là.
@@ -61,8 +64,15 @@ pub struct Node {
 }
 
 impl Node {
-    /// Arrête l'entrée, puis les boucles (les conteneurs restent en marche).
+    /// Arrête l'entrée, puis les boucles (les conteneurs restent en marche). Un
+    /// service arrêté le temps d'une copie est d'abord relancé.
     pub async fn stop(self) {
+        let relances = self.operator.pauses.relances();
+        if tokio::time::timeout(RELANCE, relances).await.is_err() {
+            ruche_journal::warn!(
+                "un service arrêté pour sa copie n'a pas été relancé à temps : il le sera au prochain démarrage"
+            );
+        }
         if let Some(e) = self.entree {
             e.arreter().await;
         }
@@ -465,7 +475,7 @@ pub async fn start(
             for (ns, name) in shared.take_restarts() {
                 rec.restart(&ns, &name);
             }
-            let pauses = shared.pauses();
+            let (numero, pauses) = shared.pauses.commencer();
             let mut arrets = stopped(&state, &specs);
             arrets.extend(pauses.iter().cloned());
             rec.set_stopped(&arrets);
@@ -485,7 +495,7 @@ pub async fn start(
                     }
                 }
                 shared.publish(status.clone());
-                shared.tenir(pauses);
+                shared.pauses.finir(numero, pauses);
                 // Un service supprimé puis recréé ne montre pas les anciens journaux.
                 let now: Vec<String> = status.keys().cloned().collect();
                 if names.as_ref() != Some(&now) {
