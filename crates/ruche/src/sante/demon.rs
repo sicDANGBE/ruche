@@ -138,7 +138,7 @@ pub fn examiner(m: &Machine, r: &Reponses, erreurs: &[Entry], b: &mut Bilan) -> 
     }
     if statut["entree"] == false {
         b.constats.push(
-            Constat::new("R1614", Demon, "l'entrée des visiteurs ne répond pas")
+            Constat::new("R1615", Demon, "l'entrée des visiteurs ne répond pas")
                 .detail("Ruche fonctionne, mais le service `ruche-entree`, qui reçoit les visiteurs, n'est pas relié à lui.")
                 .remede("`sudo systemctl restart ruche-entree` ; la raison est dans `sudo journalctl -u ruche-entree`"),
         );
@@ -580,7 +580,7 @@ mod tests {
         let ok = || Ok(json!({ "verrouille": false }));
         assert_eq!(codes(&demon("MainPID=12", ok(), &[])), ["W1612"]);
         let seul = Ok(json!({ "verrouille": false, "entree": false }));
-        assert_eq!(codes(&demon("MainPID=9", seul, &[])), ["R1614"]);
+        assert_eq!(codes(&demon("MainPID=9", seul, &[])), ["R1615"]);
         let u = "MainPID=9\nNRestarts=4\nActiveEnterTimestampMonotonic=4900000000";
         assert_eq!(codes(&demon(u, ok(), &[])), ["W1613"]);
         // Il tient depuis plus d'une heure : de l'histoire ancienne.

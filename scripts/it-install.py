@@ -560,7 +560,7 @@ def diagnostic(parts):
     print("-- entrée arrêtée")
     sh("systemctl stop ruche-entree; systemctl start ruche")
     attendre("le démon répond", repond)
-    doctor("R1611", "R1614")
+    doctor("R1611", "R1615")
     sh("systemctl stop ruche; systemctl start ruche-entree")
     sh("systemctl start ruche")
     attendre("le démon répond", repond)

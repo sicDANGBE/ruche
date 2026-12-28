@@ -46,6 +46,7 @@
 | W1612 | le binaire a changé depuis le démarrage |
 | W1613 | redémarrages répétés du démon |
 | R1614 | données non montées |
+| R1615 | entrée des visiteurs arrêtée |
 | R1620 / W1620 | service en panne / avertissement d'un service |
 | W1621 | service tué par manque de mémoire |
 | R1630 | règles de pare-feu de Ruche absentes |
