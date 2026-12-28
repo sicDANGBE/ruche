@@ -145,6 +145,20 @@ pub(crate) fn date(ms: u64) -> String {
     local(ms).strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+/// Date en secondes, à la minute, dite d'après aujourd'hui : `demain 03:00`.
+pub(crate) fn proche(s: i64, t0: i64) -> String {
+    let au = |s: i64| local(u64::try_from(s).unwrap_or(0).saturating_mul(1000));
+    let (d, t0) = (au(s), au(t0));
+    let jours = (d.date() - t0.date()).get_days();
+    let jour = match jours {
+        -1 => "hier".to_owned(),
+        0 => "aujourd'hui".to_owned(),
+        1 => "demain".to_owned(),
+        _ => d.strftime("%Y-%m-%d").to_string(),
+    };
+    format!("{jour} {}", d.strftime("%H:%M"))
+}
+
 /// Décalage de l'heure affichée, par exemple `UTC+01:00`.
 pub(crate) fn zone() -> String {
     Zoned::now().strftime("UTC%:z").to_string()
@@ -566,6 +580,15 @@ mod tests {
         assert!(out.contains("é·[2Jx"), "{out:?}");
         let e = [at(0, Level::Error, text), at(1, Level::Detail, "x")];
         assert!(!show(PLAIN, &e).contains('\x1b'));
+    }
+
+    #[test]
+    fn a_near_date_is_told_from_today() {
+        let t0 = 1_800_000_000 / 86_400 * 86_400 + 43_200;
+        let (j, h) = (86_400, |s: &str| s.split(' ').next().unwrap().to_owned());
+        let dits = [-1, 0, 1].map(|n| h(&proche(t0 + n * j, t0)));
+        assert_eq!(dits, ["hier", "aujourd'hui", "demain"]);
+        assert_eq!(h(&proche(t0 + 2 * j, t0)).len(), 10);
     }
 
     #[test]

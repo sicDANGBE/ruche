@@ -24,6 +24,7 @@ mod plan;
 mod rendu;
 mod secret;
 mod status;
+mod tache;
 
 pub use ecoute::{EcouteAdmin, PORT_ADMIN, privee};
 use std::net::IpAddr;
@@ -275,6 +276,33 @@ Entrée pour ouvrir un service, Échap pour revenir.")]
         #[arg(long)]
         json: bool,
     },
+    /// Montre les tâches planifiées, ou en lance une.
+    ///
+    /// Sans nom : chaque tâche, son prochain passage et son dernier résultat.
+    /// Avec un nom : ses 10 derniers résultats.
+    #[command(
+        args_conflicts_with_subcommands = true,
+        after_help = "Exemples :
+  ruche tache                                  toutes les tâches
+  ruche tache nettoyage -n maison/site         ses 10 derniers résultats
+  ruche tache lancer nettoyage -n maison/site  sans attendre son heure
+  ruche logs nettoyage -n maison/site          ce qu'elle a écrit
+  ruche stop nettoyage -n maison/site          la suspendre, jusqu'à `ruche start`"
+    )]
+    Tache {
+        /// Action ; sans elle, l'état des tâches.
+        #[command(subcommand)]
+        action: Option<TacheAction>,
+        /// Tâche.
+        #[arg(requires = "namespace", add = Noms::new(complete::taches))]
+        nom: Option<String>,
+        /// Namespace, projets compris sans nom de tâche.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Cherche ce qui ne va pas sur cette machine, et dit quoi faire.
     ///
     /// Examine le disque jusqu'au matériel, Ruche, les services, le réseau, les
@@ -330,7 +358,7 @@ tube ou un fichier, chaque message garde sa ligne, sans couleur.")]
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
     },
-    /// Arrête un service, sans rien effacer.
+    /// Arrête un service ou suspend une tâche, sans rien effacer.
     ///
     /// Sa déclaration, ses volumes et ses secrets restent en place. Il reste
     /// arrêté jusqu'à `ruche start`, même après un `ruche apply`, un
@@ -340,19 +368,20 @@ tube ou un fichier, chaque message garde sa ligne, sans couleur.")]
   ruche stop peertube -n perso/videotheque
   ruche start peertube -n perso/videotheque")]
     Stop {
-        /// Service.
-        #[arg(add = Noms::new(complete::services))]
+        /// Service ou tâche.
+        #[arg(add = Noms::new(complete::programmes))]
         service: String,
         /// Namespace.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: String,
     },
-    /// Relance un service arrêté par `ruche stop`.
+    /// Relance un service ou reprend une tâche arrêtés par `ruche stop`.
     ///
-    /// Il repart avec sa dernière déclaration, même modifiée pendant l'arrêt.
+    /// Il repart avec sa dernière déclaration, même modifiée pendant l'arrêt. Une
+    /// tâche attend son prochain passage, sans rattraper les autres.
     Start {
-        /// Service.
-        #[arg(add = Noms::new(complete::services))]
+        /// Service ou tâche.
+        #[arg(add = Noms::new(complete::programmes))]
         service: String,
         /// Namespace.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
@@ -718,8 +747,8 @@ pub struct DoctorArgs {
 /// Arguments de `ruche logs`.
 #[derive(Debug, clap::Args)]
 pub struct LogsArgs {
-    /// Service ; sans lui, le journal de Ruche.
-    #[arg(requires = "namespace", add = Noms::new(complete::services))]
+    /// Service ou tâche ; sans lui, le journal de Ruche.
+    #[arg(requires = "namespace", add = Noms::new(complete::programmes))]
     pub service: Option<String>,
     /// Namespace du service.
     #[arg(short = 'n', long, requires = "service", add = Noms::new(complete::namespaces))]
@@ -894,6 +923,20 @@ pub enum MfaAction {
         /// Personne.
         #[arg(add = Noms::new(complete::people))]
         personne: String,
+    },
+}
+
+/// Actions sur les tâches planifiées.
+#[derive(Debug, Subcommand)]
+pub enum TacheAction {
+    /// Lance une tâche tout de suite, sans changer son horaire.
+    Lancer {
+        /// Tâche.
+        #[arg(add = Noms::new(complete::taches))]
+        nom: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
     },
 }
 
@@ -1173,6 +1216,16 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             )
             .await
         }
+        Commande::Tache {
+            action: Some(TacheAction::Lancer { nom, namespace }),
+            ..
+        } => tache::launch(&api, nom, namespace).await,
+        Commande::Tache {
+            action: None,
+            nom,
+            namespace,
+            json,
+        } => tache::show(&api, nom.as_deref(), namespace.as_deref(), *json).await,
         Commande::Debug(a) => debug::run(&api, a).await,
         Commande::Secret { action } => secret::run(&api, action).await,
         Commande::Harden {
