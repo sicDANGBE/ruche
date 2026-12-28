@@ -82,7 +82,14 @@ impl StateCerts {
                             p.remove(&key);
                         }
                     }
-                    Err(e) => ruche_journal::error!("enregistrement de {key} : {e}"),
+                    Err(e) => {
+                        ruche_journal::error!("enregistrement de {key} : {e}");
+                        // Scellé par une clé qui ne servira plus dans le
+                        // cluster : celui de l'état compte.
+                        if matches!(e, ruche_state::StateError::Gelee) {
+                            p.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                        }
+                    }
                 }
             }
         });
@@ -112,6 +119,7 @@ impl CertStorage for StateCerts {
         self.state
             .read()
             .blob(&format!("{PROXY}{key}"))
+            .filter(|b| !b.is_empty())
             .map(<[u8]>::to_vec)
     }
 

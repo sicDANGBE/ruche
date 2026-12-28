@@ -256,8 +256,12 @@ fn rattachee(v: &Value) {
         return;
     }
     let services = noms(&r["services"]);
+    let laisses = noms(&r["laisses"]);
+    if services.is_empty() && laisses.is_empty() {
+        return;
+    }
     let combien = match services.len() {
-        0 => "ce qu'elle avait est repris".into(),
+        0 => "aucun service à reprendre".into(),
         1 => "1 service repris, toujours sur elle".into(),
         n => format!("{n} services repris, toujours sur elle"),
     };
@@ -265,7 +269,6 @@ fn rattachee(v: &Value) {
     for s in &services {
         println!("    {}", printable(s));
     }
-    let laisses = noms(&r["laisses"]);
     if !laisses.is_empty() {
         println!("\nNon repris, le cluster a les siens :");
         for l in &laisses {

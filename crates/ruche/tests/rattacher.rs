@@ -248,3 +248,54 @@ fn power_cut_before_the_copy() {
 fn power_cut_after_the_copy() {
     coupee("copie", false, false);
 }
+
+/// Coupée juste après avoir pris une copie encore vide, et le maître avec elle :
+/// ses services repartent de son état d'avant, avec ses propres parts.
+#[test]
+fn power_cut_of_both_machines() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut a, mut b) = deux(d.path());
+    let carte = inscrire(&a, &b);
+    b = b.couper_a("copie");
+    assert!(deverrouiller(&b, &parts(&b)).status.success());
+    let mut join = b.commande().args(["join", &carte]).spawn().unwrap();
+    jusqua("coupure", || b.child.try_wait().unwrap().is_some());
+    a.child.kill().unwrap();
+    a.child.wait().unwrap();
+    let _ = join.wait();
+    let b = b.redemarrer();
+    assert_eq!(services(&b), ["api", "base"]);
+    assert!(deverrouiller(&b, &parts(&b)).status.success());
+    let a = a.redemarrer();
+    ensemble(&a, &b);
+}
+
+/// Un maître qui ne peut encore rien écrire le dit, avec quoi faire.
+#[test]
+fn a_machine_never_seen_is_named_and_nothing_is_audited() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = deux(d.path());
+    let c = Machine::neuve(d.path(), "c");
+    a.ok(&["node", "add", "ionos", &c.carte(&[]), "--temoin"]);
+    let carte = inscrire(&a, &b);
+    b.ok(&["join", &carte]);
+    jusqua("raison affichée", || {
+        souci(&b, "pc").is_some_and(|s| s.contains("ionos") && s.contains("node evict"))
+    });
+    let audit = std::fs::read(a.data.join("audit.log")).unwrap();
+    assert!(!contient(&audit, "node-rattacher"));
+    c.ok(&["join", &carte]);
+    b.ok(&["join", &carte]);
+    ensemble(&a, &b);
+}
+
+/// Sans service, il n'y a rien à reprendre : ce qu'elle laisse est dit.
+#[test]
+fn what_an_empty_machine_leaves_is_listed() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (Machine::neuve(d.path(), "a"), Machine::neuve(d.path(), "b"));
+    b.appliquer(&espace("jardin"));
+    let carte = inscrire(&a, &b);
+    let dit = b.ok(&["join", &carte]);
+    assert!(dit.contains("namespace jardin"), "{dit}");
+}

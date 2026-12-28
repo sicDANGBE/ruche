@@ -462,7 +462,7 @@ pub(crate) fn ecriture_refusee(e: &StateError) -> Response<Body> {
         StateError::Gelee => (
             S::SERVICE_UNAVAILABLE,
             "R1533",
-            "réessayez dans une minute ; où elle en est : `ruche node`",
+            "réessayez dans une minute ; si `ruche node` montre toujours la même raison, `ruche node evict <son nom>` sur elle la rend seule",
         ),
         _ => return error(S::SERVICE_UNAVAILABLE, e.to_string(), None),
     };

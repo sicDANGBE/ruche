@@ -42,6 +42,16 @@ impl PortRange {
     /// Port d'une porte `tls`, attribué au premier appel, dans la limite du
     /// quota du namespace de la porte.
     pub fn allocate(&mut self, porte: &ObjectKey, quota: usize) -> Result<u16, NetError> {
+        self.allocate_sauf(porte, quota, &[])
+    }
+
+    /// Comme [`PortRange::allocate`], sans donner un de ces ports-là.
+    pub fn allocate_sauf(
+        &mut self,
+        porte: &ObjectKey,
+        quota: usize,
+        evites: &[u16],
+    ) -> Result<u16, NetError> {
         let key = porte.to_string();
         if let Some(p) = self.assigned.get(&key) {
             return Ok(*p);
@@ -60,7 +70,7 @@ impl PortRange {
         }
         let used: Vec<u16> = self.assigned.values().copied().collect();
         let port = (self.start + CLUSTER_PORTS..=self.end())
-            .find(|p| !used.contains(p))
+            .find(|p| !used.contains(p) && !evites.contains(p))
             .ok_or_else(|| {
                 NetError::Exhausted(format!("port dans {}–{}", self.start, self.end()))
             })?;
@@ -74,9 +84,12 @@ impl PortRange {
     }
 
     /// Donne ce port à cette porte ; faux, sans rien changer, s'il est à une
-    /// autre.
+    /// autre, ou réservé.
     pub fn fixer(&mut self, porte: &ObjectKey, port: u16) -> bool {
         let cle = porte.to_string();
+        if !(self.start + CLUSTER_PORTS..=self.end()).contains(&port) {
+            return false;
+        }
         let libre = self.assigned.iter().all(|(k, p)| *p != port || *k == cle);
         if libre {
             self.assigned.insert(cle, port);

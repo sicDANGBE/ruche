@@ -156,6 +156,10 @@ impl Cluster {
         if !self.mene() {
             return Ok(());
         }
+        // Des services arrivent avec leurs ports : au prochain tour.
+        let Ok(_tour) = self.tour.try_lock() else {
+            return Ok(());
+        };
         let nouveaux = {
             let etat = self.state.read();
             let connus = match crate::routes::ports_communs(&etat) {

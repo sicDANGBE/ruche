@@ -167,6 +167,7 @@ pub(crate) fn besoins(etat: &Store, p: &Placement) -> Besoins {
     for label in certificats.chain([compte(p)]) {
         let cle = format!("{PROXY}{label}");
         if let Some(v) = etat.blob(&cle)
+            && !v.is_empty()
             && !hotes.is_empty()
         {
             b.valeurs.insert(cle, empreinte(&[v]));

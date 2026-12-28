@@ -110,6 +110,13 @@ fn nskey_blob(ns: &NamespacePath) -> String {
     format!("{NSKEY}{ns}")
 }
 
+/// Vrai si d'autres namespaces que celui de la plateforme ont une clé : ils
+/// ont, ou ont eu, des secrets ou des volumes.
+pub(crate) fn a_des_cles(etat: &ruche_state::Store) -> bool {
+    let plateforme = nskey_blob(&platform_ns());
+    etat.blob_keys(NSKEY).any(|k| k != plateforme)
+}
+
 fn platform_ns() -> NamespacePath {
     PLATFORM.parse().expect("nom valide")
 }

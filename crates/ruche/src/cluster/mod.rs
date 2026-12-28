@@ -229,6 +229,8 @@ pub struct Cluster {
     issue: Mutex<Option<rattacher::Issue>>,
     /// Dernier inventaire refusé.
     refusee: Mutex<Option<rattacher::Refusee>>,
+    /// Ce que chaque machine peut encore proposer.
+    demandes: Mutex<BTreeMap<u64, remise::Credit>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
     /// Moment du démarrage, en nanosecondes : le distingue des précédents.
@@ -316,12 +318,13 @@ impl Cluster {
             a_copier: Mutex::default(),
             issue: Mutex::default(),
             refusee: Mutex::default(),
+            demandes: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
             demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
                 .map_or(0, |d| d.as_nanos() as u64),
             moi: moi.clone(),
         });
-        c.retrouver().await.map_err(|e| e.to_string())?;
+        c.retrouver().await?;
         if registre.is_some() {
             c.registre.poser(registre);
             // Les services de cette machine ne dépendent pas de son lien.
@@ -1014,7 +1017,7 @@ impl Cluster {
         if self.a_des_services() && !ouvert {
             return Err(NoeudError::new(
                 "R1503",
-                "cette machine a déjà des services, et elle est verrouillée",
+                "cette machine a déjà des services ou des données, et elle est verrouillée",
                 "rien n'a changé ; lancez-y `ruche unlock`, puis recommencez : ses secrets passeront au cluster",
             ));
         }
@@ -1133,7 +1136,7 @@ impl Cluster {
             match issue {
                 Some(Issue::Fait(_)) if !seule => return issue,
                 Some(Issue::Conflits(_)) => return issue,
-                _ if !seule || !self.a_des_services() => return None,
+                _ if !seule || self.vierge() => return None,
                 _ if debut.elapsed() < RATTACHEMENT => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
@@ -1377,7 +1380,7 @@ impl Cluster {
             }
             forme => {
                 let apportee = match forme {
-                    Forme::Seule if self.a_des_services() => {
+                    Forme::Seule => {
                         let r = self.apporter(de, offre.rattachee).await;
                         self.noter_souci(id, r.as_ref().err().cloned(), &[]);
                         Some(r?)
@@ -1388,7 +1391,7 @@ impl Cluster {
                 *verrou(&self.issue) = apportee.map(rattacher::Issue::Fait);
                 self.state.copie_neuve(id, temoin).await.map_err(texte)?;
                 rattacher::coupure("copie");
-                self.degeler().await.map_err(|e| e.to_string())?;
+                self.copie_prise().await.map_err(|e| e.to_string())?;
                 match forme {
                     Forme::Seule => ruche_journal::info!(
                         "cette machine tient maintenant une copie de l'état du cluster ; \
@@ -1414,6 +1417,10 @@ impl Cluster {
     fn a_des_services(&self) -> bool {
         let objets = [Kind::Service, Kind::Secret, Kind::Porte, Kind::Envol];
         let etat = self.state.read();
+        // Des volumes gardés, dont le service n'est plus déclaré.
+        if crate::keyring::a_des_cles(&etat) {
+            return true;
+        }
         objets.iter().any(|k| !etat.list(*k, None).is_empty())
     }
 
@@ -1958,6 +1965,7 @@ impl Cluster {
         if let Some(derniere) = *verrou(&self.a_copier) {
             self.state.completer(derniere).map_err(texte)?;
         }
+        self.copie_entiere().await?;
         let ecrit = Registre::lire(&self.state.read());
         let suivi = self.registre.lire();
         let edition = |r: &Registre| (r.generation, r.revision);

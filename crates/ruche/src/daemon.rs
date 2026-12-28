@@ -304,6 +304,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             &state,
             &keyring,
             &cluster,
+            &local,
             o.reserve.clone(),
         )?;
         machines = Some(tokio::spawn(essai));
