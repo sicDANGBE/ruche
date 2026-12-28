@@ -22,7 +22,7 @@ const ELOOP: i32 = 40;
 
 /// Où un fichier s'écrit avant d'avoir son nom. Prévu par le format : restic
 /// n'y lit rien.
-const ATTENTE: &str = "tmp";
+pub(crate) const ATTENTE: &str = "tmp";
 /// Âge auquel un fichier de `tmp` n'est plus à personne.
 const OUBLIE: Duration = Duration::from_secs(24 * 3600);
 
@@ -56,6 +56,10 @@ pub trait Support: Send + Sync {
     /// durable ; après une coupure il porte l'ancien nom ou le nouveau. Remplace ce
     /// qui portait le nouveau.
     fn deplacer(&self, de: &str, vers: &str) -> io::Result<()>;
+    /// Vrai si ce qu'on efface va de lui-même dans une corbeille que nous ne tenons pas.
+    fn garde(&self) -> bool {
+        false
+    }
     /// Efface les dossiers vides sous `dossier`, et lui-même s'il l'est. Rien à faire
     /// pour un support sans dossiers.
     fn effacer_vides(&self, _dossier: &str) -> io::Result<()> {
@@ -71,8 +75,8 @@ pub trait Support: Send + Sync {
 /// Dépôt rangé dans un dossier de cette machine.
 #[derive(Debug)]
 pub struct Dossier {
-    racine: PathBuf,
-    avance: Avance,
+    pub(crate) racine: PathBuf,
+    pub(crate) avance: Avance,
 }
 
 /// Compte les pas du disque, même au milieu d'un appel : tranche écrite et
@@ -111,7 +115,7 @@ impl Dossier {
 
     /// Chemin de `nom`, qui ne peut pas sortir du dépôt : ni par son nom, ni
     /// par un dossier remplacé par un lien.
-    fn chemin(&self, nom: &str) -> io::Result<PathBuf> {
+    pub(crate) fn chemin(&self, nom: &str) -> io::Result<PathBuf> {
         let simple = |c| matches!(c, Component::Normal(_));
         if nom.is_empty() || !Path::new(nom).components().all(simple) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -131,7 +135,7 @@ impl Dossier {
     }
 
     /// Crée les dossiers manquants jusqu'à `dossier`, chacun durable.
-    fn creer_dossier(&self, dossier: &Path) -> io::Result<()> {
+    pub(crate) fn creer_dossier(&self, dossier: &Path) -> io::Result<()> {
         if dossier == self.racine || vrai_dossier(dossier)? {
             return Ok(());
         }
@@ -144,7 +148,7 @@ impl Dossier {
         self.synchroniser(parent)
     }
 
-    fn synchroniser(&self, dossier: &Path) -> io::Result<()> {
+    pub(crate) fn synchroniser(&self, dossier: &Path) -> io::Result<()> {
         File::open(dossier)?.sync_all()?;
         self.avance.pas();
         Ok(())
@@ -159,6 +163,32 @@ impl Dossier {
         Ok(())
     }
 
+    /// Nom neuf où écrire un fichier qui n'a pas encore le sien.
+    pub(crate) fn a_l_ecart(&self) -> io::Result<PathBuf> {
+        let attente = self.racine.join(ATTENTE);
+        self.creer_dossier(&attente)?;
+        // Au hasard : un numéro de processus se répète d'une machine ou d'un
+        // espace de processus à l'autre.
+        let mut hasard = [0; 16];
+        SystemRandom::new()
+            .fill(&mut hasard)
+            .map_err(|_| io::Error::other("aléa du noyau indisponible"))?;
+        Ok(attente.join(data_encoding::HEXLOWER.encode(&hasard)))
+    }
+
+    /// Montre à `vu` chaque fichier sous `dossier`, avec son chemin depuis la racine. Vide :
+    /// tout le dépôt.
+    pub(crate) fn parcourir(&self, dossier: &str, vu: &mut Vu<'_>) -> io::Result<()> {
+        let (chemin, avant) = match dossier {
+            "" => (self.racine.clone(), String::new()),
+            d => (self.chemin(d)?, format!("{d}/")),
+        };
+        match vrai_dossier(&chemin)? {
+            true => parcourir(&chemin, &avant, vu, &self.avance),
+            false => Ok(()),
+        }
+    }
+
     /// Écrit `octets` à l'écart, puis `poser(écart, cible)` leur donne leur
     /// nom. Rien ne reste à l'écart, même si une étape échoue.
     fn passer_par_tmp(
@@ -169,16 +199,8 @@ impl Dossier {
     ) -> io::Result<()> {
         let cible = self.chemin(nom)?;
         let dossier = cible.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let attente = self.racine.join(ATTENTE);
-        self.creer_dossier(&attente)?;
         self.creer_dossier(dossier)?;
-        // Au hasard : un numéro de processus se répète d'une machine ou d'un
-        // espace de processus à l'autre.
-        let mut hasard = [0; 16];
-        SystemRandom::new()
-            .fill(&mut hasard)
-            .map_err(|_| io::Error::other("aléa du noyau indisponible"))?;
-        let neuf = attente.join(data_encoding::HEXLOWER.encode(&hasard));
+        let neuf = self.a_l_ecart()?;
         let fait = ecrire_ici(&neuf, octets, &self.avance).and_then(|()| poser(&neuf, &cible));
         // Déjà parti s'il a été renommé, ou jamais fini. Sinon, rendre la place.
         let _ = fs::remove_file(&neuf);
@@ -188,7 +210,7 @@ impl Dossier {
 
     /// Ouvre un fichier ordinaire et rend sa taille. Le disque peut être
     /// hostile : ni lien, ni tube, ni périphérique.
-    fn ouvrir_fichier(&self, nom: &str) -> io::Result<(File, u64)> {
+    pub(crate) fn ouvrir_fichier(&self, nom: &str) -> io::Result<(File, u64)> {
         let faux = || io::Error::new(io::ErrorKind::InvalidData, "pas un fichier ordinaire");
         let f = OpenOptions::new()
             .read(true)
@@ -258,12 +280,10 @@ fn lier(neuf: &Path, cible: &Path, octets: &[u8], avance: &Avance) -> io::Result
     }
 }
 
-fn parcourir(
-    dossier: &Path,
-    avant: &str,
-    liste: &mut Vec<(String, u64)>,
-    avance: &Avance,
-) -> io::Result<()> {
+/// Reçoit le nom et l'état d'un fichier.
+pub(crate) type Vu<'a> = dyn FnMut(&str, &fs::Metadata) -> io::Result<()> + 'a;
+
+fn parcourir(dossier: &Path, avant: &str, vu: &mut Vu<'_>, avance: &Avance) -> io::Result<()> {
     let entrees = match fs::read_dir(dossier) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         autre => autre?,
@@ -281,9 +301,9 @@ fn parcourir(
         };
         avance.pas();
         if meta.is_dir() {
-            parcourir(&entree.path(), &format!("{avant}{nom}/"), liste, avance)?;
+            parcourir(&entree.path(), &format!("{avant}{nom}/"), vu, avance)?;
         } else if meta.is_file() {
-            liste.push((format!("{avant}{nom}"), meta.len()));
+            vu(&format!("{avant}{nom}"), &meta)?;
         }
     }
     Ok(())
@@ -350,7 +370,11 @@ impl Support for Dossier {
         let chemin = self.chemin(dossier)?;
         let mut liste = Vec::new();
         if vrai_dossier(&chemin)? {
-            parcourir(&chemin, "", &mut liste, &self.avance)?;
+            let vu = &mut |nom: &str, m: &fs::Metadata| {
+                liste.push((nom.to_owned(), m.len()));
+                Ok(())
+            };
+            parcourir(&chemin, "", vu, &self.avance)?;
         }
         Ok(liste)
     }

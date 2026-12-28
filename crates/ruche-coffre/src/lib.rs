@@ -12,6 +12,7 @@ mod cible;
 mod corbeille;
 mod decoupe;
 mod depot;
+pub mod distant;
 mod ecrire;
 mod fichier;
 mod index;
@@ -21,6 +22,7 @@ mod lire;
 mod menage;
 mod paquet;
 mod polynome;
+mod recevoir;
 mod source;
 mod support;
 mod verrou;
@@ -32,10 +34,12 @@ use serde::{Deserialize, Serialize};
 
 pub use corbeille::Calendrier;
 pub use depot::Depot;
+pub use distant::Distant;
 pub use ecrire::{Choix, Copie, Origine};
 pub use instantane::{Copies, Instantane, NonCopie};
 pub use lire::Rendu;
 pub use menage::{Abime, Bilan, Bornes, Regle, Retire, Retreci, Tri};
+pub use recevoir::{Depositaire, Droit, Horloge, Recu, Regles, Vue, occupe};
 pub use support::{Avance, Dossier, Support};
 pub use verrou::Jeton;
 

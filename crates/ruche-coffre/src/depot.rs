@@ -17,8 +17,8 @@ use crate::paquet::{Paquet, TAILLE, chemin};
 use crate::verrou::{Jeton, Rythme, Verrou, date_ecrite, machine};
 use crate::{CoffreError, Empreinte, Sorte, Support, polynome};
 
-const CONFIG: &str = "config";
-const CLES: &str = "keys";
+pub(crate) const CONFIG: &str = "config";
+pub(crate) const CLES: &str = "keys";
 pub(crate) const INSTANTANES: &str = "snapshots";
 /// Plus gros instantané lu. Les nôtres ont une liste de fichiers changés, dont
 /// la taille est bornée.

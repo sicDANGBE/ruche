@@ -130,6 +130,18 @@ impl Calendrier {
         Ok(sert.to_string())
     }
 
+    /// Dossier où ranger sans compter de jours : le premier, en reculant, qui ne vieillit
+    /// pas déjà.
+    pub(crate) fn a_part(&self, jour: Date) -> String {
+        let mut sert = jour;
+        while self.dossiers.contains_key(&sert.to_string())
+            && let Ok(veille) = sert.yesterday()
+        {
+            sert = veille;
+        }
+        sert.to_string()
+    }
+
     /// Dossiers de la corbeille dont le délai est passé.
     pub(crate) fn perimes(&self, abime: bool) -> BTreeSet<String> {
         // Des données abîmées : les vieilles copies sont peut-être les dernières
