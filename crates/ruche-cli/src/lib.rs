@@ -49,7 +49,7 @@ pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
-pub use noeud::rejoindre;
+pub use noeud::{regler_maj, rejoindre};
 pub use rendu::Couleur;
 
 /// Socket de l'API locale par défaut.
@@ -98,12 +98,15 @@ pub enum Commande {
     /// install` : les données, les réglages et les conteneurs restent. Les
     /// sites sont coupés quelques secondes.
     ///
-    /// Les autres machines d'un cluster ne sont pas touchées : `ruche node
-    /// plan` dit dans quel ordre les mettre à jour.
+    /// Dans un cluster, commencez par le maître : 10 minutes après, il fait
+    /// suivre les autres, une par une, et s'arrête si l'une échoue. `ruche node`
+    /// montre l'avancement.
     #[command(after_help = "Exemples :
   sudo ruche update                        passe à la dernière version
   ruche update --verifier                  dit s'il y en a une plus récente
-  sudo ruche update 0.4.1                  passe à cette version")]
+  sudo ruche update 0.4.1                  passe à cette version
+  sudo ruche update --suspendre            garde les autres machines où elles en sont
+  sudo ruche update --reprendre            les fait suivre à nouveau")]
     Update(UpdateArgs),
     /// Arrête Ruche et ses conteneurs, et le retire de cette machine.
     ///
