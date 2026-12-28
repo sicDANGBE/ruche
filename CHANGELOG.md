@@ -29,17 +29,22 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - **`ruche sauvegarde lancer`** copie les données de vos services sur un disque, chiffrées et
   au format de restic. La copie tourne dans un processus enfermé, qui ne voit que le dépôt et,
   en lecture seule, les volumes à copier. Bases de données par `export`, ou service arrêté le
-  temps de la copie avec `arret = true`. Pas encore d'horaire.
+  temps de la copie avec `arret = true`. 384 Mio de mémoire au plus, pour copier comme pour restaurer.
+  Pas encore d'horaire.
   [Guide](docs/guide-sauvegarde.md).
 - **`ruche restaurer <service>`** remet un service comme il était à sa dernière copie, ou à une
   autre (`--copie`, `--depuis`). La copie est vérifiée dans un volume neuf pendant que le service
   continue ; une base est rechargée à part et comparée. Vous donnez l'accord en voyant ce qui sera
   perdu. Si le service ne repart pas, l'ancien volume revient ; sinon il est gardé 7 jours, et
-  `--annuler` y revient. [Guide](docs/guide-sauvegarde.md#4-restaurer-un-service).
+  `--annuler` alterne entre les deux derniers. Un volume gardé que Ruche ne connaît plus est signalé,
+  jamais effacé. Un verrou abîmé ou un disque plein n'empêche pas de restaurer.
+  [Guide](docs/guide-sauvegarde.md#4-restaurer-un-service).
 - **`ruche restaurer --machine --depuis <dossier du disque>`** remonte un serveur perdu sur un Ruche
   neuf, avec 2 parts de l'ancien : état, secrets, certificats, images, puis chaque service et ses
   volumes. Coupée, elle reprend ; un service en échec n'arrête pas les autres et le bilan le nomme.
   `--abandonner` y renonce tant qu'aucun service n'est revenu, et rend ses disques à l'ancien.
+  Le bilan donne la date de la copie rendue à chaque service, et commence par `⚠` si un volume manque ou
+  si une copie abîmée a été remplacée par une plus ancienne.
   L'ancien serveur, s'il se rallume, n'écrit plus sur ces copies et `ruche status` le dit. Dans un
   cluster qui marche encore, seuls les volumes perdus reviennent.
   [Guide](docs/guide-sauvegarde.md#5-déménager-sur-un-serveur-neuf).
@@ -49,7 +54,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   À chaque changement de Ruche, une machine est détruite puis remontée depuis son disque.
 - `ruche sauvegarde` montre où en sont les copies de chaque service, et `ruche sauvegarde lister`
   celles d'un service. `ruche apply` (`W0245`) et `ruche status` préviennent quand un service a des
-  données et aucune sauvegarde.
+  données et aucune sauvegarde. `ruche apply` prévient aussi quand `dossiers` ou `export` laisse un
+  volume hors des copies (`W0247`).
 - Sans service nommé, `ruche sauvegarde lancer` copie aussi l'état de Ruche : objets, secrets,
   certificats, identité de la machine et images `local/…`. Une copie d'avant un `ruche rekey`
   s'ouvre avec les parts d'aujourd'hui. La clé maître n'y est jamais. Une image

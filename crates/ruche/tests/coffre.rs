@@ -384,7 +384,42 @@ fn coffre_dies_with_the_daemon() {
     }
 }
 
-/// Un volume réel, lu avec la seule `CAP_DAC_READ_SEARCH`, puis relu par restic.
+/// Une copie tuée laisse son verrou, et rien d'autre : ce que dit le guide l'enlève, et
+/// les copies d'avant sont entières.
+#[test]
+fn killed_copy_leaves_a_sound_repository() {
+    if sans_root() {
+        return;
+    }
+    let mut s = Serveur::new();
+    ok(&mut s.lancer());
+    let mot = s.avec_parts(&["sauvegarde", "cle"]);
+    let depot = s.disque.mnt.join("machine-1-1");
+    let (mut client, pids) = s.copie_longue();
+    let verrous = || std::fs::read_dir(depot.join("locks")).unwrap().count();
+    attendre("verrou", || verrous() > 0);
+    ok(Command::new("kill").args(["-KILL", &s.demon.id().to_string()]));
+    s.demon.wait().unwrap();
+    let parti = |p: &u32| statut(*p).get("State").is_none_or(|e| e.starts_with('Z'));
+    attendre("fin de la copie", || pids.iter().all(parti));
+    let _ = client.wait();
+    assert_eq!(verrous(), 1);
+
+    let mut c = Command::new("restic");
+    c.args(["--no-cache", "-r"]).arg(&depot).arg("check");
+    let o = c.env("RESTIC_PASSWORD", mot.trim()).output().unwrap();
+    let dit = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && dit.contains("locked"), "{dit}");
+    // Le verrou porte un autre nom de machine : récent, `unlock` seul le respecte.
+    restic(&depot, mot.trim(), &["unlock"]);
+    assert_eq!(verrous(), 1);
+    restic(&depot, mot.trim(), &["unlock", "--remove-all"]);
+    assert_eq!(verrous(), 0);
+    restic(&depot, mot.trim(), &["check", "--read-data"]);
+    let page = restic(&depot, mot.trim(), &["dump", "latest", "/v/page"]);
+    assert_eq!(page, b"bonjour");
+}
+
 /// Pendant que le disque ne répond pas, tout le reste répond.
 #[test]
 fn unreachable_disk_never_blocks_the_api() {

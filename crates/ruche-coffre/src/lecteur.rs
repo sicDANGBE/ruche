@@ -31,10 +31,10 @@ pub(crate) struct Lecteur<'d> {
 }
 
 impl<'d> Lecteur<'d> {
-    /// Pose un verrou, sauf si le dépôt en a déjà un, ou si son disque est
-    /// plein ou en lecture seule : ce jour-là surtout, il faut pouvoir lire.
+    /// Pose un verrou, sauf si le dépôt en a déjà un. Ne pas y arriver n'arrête
+    /// jamais une lecture (disque plein ou en lecture seule, dépôt réservé par
+    /// un autre, verrou abîmé) : ce jour-là surtout, il faut pouvoir lire.
     pub(crate) fn new(depot: &'d Depot) -> Result<Self, CoffreError> {
-        use io::ErrorKind::{QuotaExceeded, ReadOnlyFilesystem, StorageFull};
         if depot.casse {
             return Err(CoffreError::Interrompu);
         }
@@ -50,15 +50,7 @@ impl<'d> Lecteur<'d> {
         if depot.verrou.is_none() {
             match Verrou::poser(depot.support.clone(), depot.cles.clone(), depot.rythme) {
                 Ok(verrou) => lecteur.verrou = Some(verrou),
-                Err(CoffreError::Support { cause, .. })
-                    if matches!(
-                        cause.kind(),
-                        ReadOnlyFilesystem | StorageFull | QuotaExceeded
-                    ) =>
-                {
-                    lecteur.perdre_verrou();
-                }
-                Err(e) => return Err(e),
+                Err(_) => lecteur.perdre_verrou(),
             }
             // Un autre programme a pu ranger ou effacer des paquets depuis
             // l'ouverture du dépôt.
@@ -246,13 +238,27 @@ mod tests {
         assert_eq!(lecteur.morceau(&id).unwrap(), b"x");
     }
 
+    /// Pris par un autre programme, ou avec un verrou qui ne se lit pas : une
+    /// restauration passe quand même, et le dit.
     #[test]
-    fn exclusive_lock_refuses_the_reading() {
+    fn no_lock_ever_stops_a_reading() {
         let support = Arc::new(Memoire::default());
-        let depot = Depot::creer(support.clone(), "secret").unwrap();
+        let mut depot = Depot::creer(support.clone(), "secret").unwrap();
+        let id = depot.deposer(Sorte::Donnees, b"x").unwrap();
+        depot.cloturer().unwrap();
+        let lire = |cas: &str| {
+            let mut lecteur = Lecteur::new(&depot).expect(cas);
+            assert!(lecteur.sans_verrou() && depot.lu_sans_verrou(), "{cas}");
+            assert_eq!(lecteur.morceau(&id).unwrap(), b"x", "{cas}");
+        };
         let json = r#"{"time":"2999-01-01T00:00:00Z","exclusive":true,"hostname":"pc","pid":1}"#;
-        ranger(&*support, &depot.cles, "locks", json.as_bytes()).unwrap();
-        let r = Lecteur::new(&depot).map(|_| ());
-        assert!(matches!(r, Err(CoffreError::Verrouille { .. })), "{r:?}");
+        let nom = ranger(&*support, &depot.cles, "locks", json.as_bytes()).unwrap();
+        lire("exclusif");
+        support.effacer(&format!("locks/{nom}")).unwrap();
+        let abime = format!("locks/{}", Empreinte::de(b"y"));
+        support.ecrire(&abime, b"y").unwrap();
+        lire("abîmé");
+        support.effacer(&abime).unwrap();
+        assert!(!Lecteur::new(&depot).unwrap().sans_verrou());
     }
 }

@@ -26,6 +26,7 @@
 //! recopié sur chaque disque de sauvegarde ([`super::generation`]) : qui en lit un plus
 //! grand que le sien a été remplacé et n'écrit plus (`R1713`).
 
+pub mod choix;
 pub mod commande;
 pub(super) mod suite;
 
@@ -38,6 +39,7 @@ use std::time::{Duration, SystemTime};
 
 use ruche_api::{FileTrail, Trail};
 use ruche_audit::{AuditEntry, Outcome};
+use ruche_cli::jour;
 use ruche_coffre::Instantane;
 use ruche_config::{Kind, Lieu, Object, ServiceSpec};
 use ruche_image::{ImageStore, Reprises};
@@ -50,8 +52,8 @@ use serde_json::json;
 use super::etat::secondes;
 use super::generation::{self, Lue};
 use super::machine::{MACHINE, Reglages, Relue, relire};
-use super::processus::{Disque, GENERATION, Mission, Nouvelle, Ordre, Ouvrir, Usage};
-use super::restaurer::{choisir, jusque, lister};
+use super::processus::{Disque, GENERATION, Illisibles, Mission, Nouvelle, Ordre, Ouvrir, Usage};
+use super::restaurer::{SANS_VERROU, choisir, du_futur, jusque, lister};
 use super::service::{
     BATTEMENT, Delais, Enfant, Lanceur, disques, interne, nom_depot, refus, tube,
 };
@@ -128,6 +130,9 @@ pub struct Attendu {
     pub relancer: bool,
     /// Où il en est.
     pub suite: Suite,
+    /// Date de la copie qu'il a retrouvée.
+    #[serde(default)]
+    pub copie: Option<u64>,
 }
 
 /// Une restauration de serveur commencée.
@@ -236,6 +241,13 @@ impl Depot {
         Ok(rustix::fs::FileType::from_raw_mode(s.st_mode).is_file())
     }
 
+    /// Quand son `ruche.cle` a été écrit : les parts qui l'ouvrent servaient ce jour-là.
+    fn servait(&self) -> Option<u64> {
+        let d = generation::depot(&self.dossier, &self.nom()).ok()?;
+        let s = rustix::fs::statat(&d, cle::FICHIER, rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
+        u64::try_from(s.ok()?.st_mtime).ok()
+    }
+
     fn generation(&self) -> io::Result<Lue> {
         generation::lire_dans(&self.dossier, &self.nom())
     }
@@ -300,14 +312,16 @@ pub fn trouver(dossier: &Path) -> Result<Vec<Depot>, Echec> {
     }
 }
 
+/// Celles qu'il faut.
+const LESQUELLES: &str =
+    "il faut celles de l'ancien serveur, pas celles que `ruche install` a données ici";
+
 /// Pourquoi 2 parts n'ouvrent pas ce dépôt.
 fn parts(e: cle::FichierError) -> Echec {
     match e {
         cle::FichierError::Parts(e) => Echec::new(
             "R1401",
-            format!(
-                "ces parts n'ouvrent pas cette copie : {e} ; il faut celles de l'ancien serveur, pas celles que `ruche install` a données ici"
-            ),
+            format!("ces parts n'ouvrent pas cette copie : {e} ; {LESQUELLES}"),
         ),
         e => illisible(
             e.json()["erreur"]
@@ -342,6 +356,7 @@ async fn ouvrir(
             connu: true,
             precedent: None,
             accepte: true,
+            generation: 0,
         },
         volumes: vec![],
         donnees: vec![],
@@ -358,6 +373,11 @@ async fn ouvrir(
         Ok(Nouvelle::Cle(c)) => c,
         r => return Err(refus(r)),
     };
+    if contenu.is_empty() {
+        return Err(illisible(
+            "`ruche.cle` n'y est pas : le dépôt n'a jamais été fini, ou ce fichier a été effacé",
+        ));
+    }
     let (machine, enveloppe) = cle::lire(&contenu).map_err(parts)?;
     if machine != depot.machine {
         return Err(illisible(format!(
@@ -385,20 +405,37 @@ async fn ouvrir(
 }
 
 /// Fait passer la copie `id` par le tube, jusqu'à `f`, qui peut s'arrêter avant la fin.
+/// Vrai si elle a été lue sans verrou.
 async fn verser<T: Send + 'static>(
     e: &mut Enfant,
     id: String,
     tube: OwnedFd,
     f: impl FnOnce(std::fs::File) -> Result<T, String> + Send + 'static,
-) -> Result<T, Echec> {
+) -> Result<(T, bool), Echec> {
     e.dire(&Ordre::Extraire(id)).await?;
     let mut lecture = tokio::task::spawn_blocking(move || f(tube.into()));
-    let mut tout_dit = false;
+    let (mut tout_dit, mut sans_verrou) = (false, false);
     loop {
         tokio::select! {
             lu = &mut lecture => {
                 let texte = match lu.map_err(interne)? {
-                    Ok(v) => return Ok(v),
+                    Ok(v) => {
+                        // Dit avant le premier octet, mais peut-être pas encore entendu.
+                        let reste = async {
+                            if tout_dit {
+                                return;
+                            }
+                            loop {
+                                match e.lire().await {
+                                    Ok(Nouvelle::SansVerrou) => sans_verrou = true,
+                                    Ok(Nouvelle::Avancement(..)) => {}
+                                    _ => break,
+                                }
+                            }
+                        };
+                        let _ = tokio::time::timeout(Duration::from_secs(2), reste).await;
+                        return Ok((v, sans_verrou));
+                    }
                     Err(t) => t,
                 };
                 // Un disque muet ou débranché explique mieux un flux coupé.
@@ -410,6 +447,7 @@ async fn verser<T: Send + 'static>(
             }
             n = e.lire(), if !tout_dit => match n {
                 Ok(Nouvelle::Avancement(..)) => {}
+                Ok(Nouvelle::SansVerrou) => sans_verrou = true,
                 Ok(Nouvelle::Extrait { .. }) => tout_dit = true,
                 r => return Err(refus(r)),
             },
@@ -431,6 +469,10 @@ pub struct Contenu {
     pub relue: Relue<()>,
     /// Dernière copie de chaque service dans ce dépôt.
     pub copies: BTreeMap<String, Instantane>,
+    /// Ce qu'il faut en savoir avant de donner l'accord.
+    pub alertes: Vec<String>,
+    /// Un dépôt plus récent, qui n'a pas de copie de l'état.
+    pub plus_recent: Option<PathBuf>,
     maitre: MasterKey,
     enveloppe: WrappedKey,
 }
@@ -440,25 +482,47 @@ pub(super) fn nom(s: &ServiceSpec) -> String {
     format!("{}/{}", s.namespace, s.name)
 }
 
-/// La copie `voulue` de l'état, ou la dernière ; et l'heure de la suivante, si elle est
-/// ancienne.
+/// Une copie de l'état, relue.
+struct Etat {
+    copie: Instantane,
+    /// L'heure de la suivante, si une ancienne a été demandée.
+    limite: Option<u64>,
+    relue: Relue<()>,
+    sans_verrou: bool,
+    abimees: Illisibles,
+}
+
+/// Une copie de l'état qui ne se relit pas.
+type Ecartee = (Instantane, Echec);
+
+/// La copie `voulue` de l'état, ou la dernière qui n'est pas dans `ecartees`. Abîmée, elle
+/// y est ajoutée, et `None` est rendu : la précédente reste à essayer.
 async fn lire_etat(
     enfant: &mut Enfant,
     depot: &Depot,
     voulue: Option<&str>,
+    ecartees: &mut Vec<Ecartee>,
     lecture: OwnedFd,
-) -> Result<(Instantane, Option<u64>, Relue<()>), Echec> {
-    let (copies, _) = lister(enfant, MACHINE).await?;
-    if copies.is_empty() {
-        return Err(Echec::new(
-            "R1726",
-            format!(
-                "{} : aucune copie de l'état de Ruche, seulement de services ; `ruche sauvegarde lancer`, sans service nommé, la fait",
-                depot.chemin().display()
-            ),
-        ));
-    }
+) -> Result<Option<Etat>, Echec> {
+    let (mut copies, abimees) = lister(enfant, MACHINE).await?;
     let dates: Vec<u64> = copies.iter().map(|i| secondes(i.date)).collect();
+    copies.retain(|i| ecartees.iter().all(|(e, _)| e.id != i.id));
+    if copies.is_empty() {
+        return Err(match ecartees.first() {
+            Some((_, e)) => e.clone(),
+            None if abimees.nombre > 0 => illisible(format!(
+                "{} copie(s) illisible(s), et aucune copie de l'état de Ruche parmi les autres",
+                abimees.nombre
+            )),
+            None => Echec::new(
+                "R1726",
+                format!(
+                    "{} : aucune copie de l'état de Ruche, seulement de services ; `ruche sauvegarde lancer`, sans service nommé, la fait",
+                    depot.chemin().display()
+                ),
+            ),
+        });
+    }
     let (copie, _) = choisir(copies, voulue)?;
     let prise = secondes(copie.date);
     let limite = voulue.and_then(|_| dates.into_iter().filter(|d| *d > prise).min());
@@ -466,26 +530,81 @@ async fn lire_etat(
         let r = relire(f).map_err(|e| e.to_string());
         r.map(Relue::sans_images)
     });
-    let relue = relue.await?;
-    match relue.entete.machine == depot.machine {
-        true => Ok((copie, limite, relue)),
-        false => Err(illisible("la copie est celle d'une autre machine")),
+    let relue = relue
+        .await
+        .and_then(|(r, sans_verrou)| match r.entete.machine == depot.machine {
+            true => Ok((r, sans_verrou)),
+            false => Err(illisible("la copie est celle d'une autre machine")),
+        });
+    match relue {
+        Ok((relue, sans_verrou)) => Ok(Some(Etat {
+            copie,
+            limite,
+            relue,
+            sans_verrou,
+            abimees,
+        })),
+        Err(e) if voulue.is_none() && e.code == "R1728" => {
+            ecartees.push((copie, e));
+            Ok(None)
+        }
+        Err(e) => Err(e),
     }
 }
 
+/// Ce qu'il faut savoir d'une copie de l'état avant de la poser.
+fn a_dire(e: &Etat, ecartees: &[Ecartee]) -> Vec<String> {
+    let prise = jour(secondes(e.copie.date));
+    let mut dits: Vec<String> = vec![];
+    if let [(derniere, pourquoi), ..] = ecartees {
+        dits.push(format!(
+            "la dernière copie de l'état, du {}, est abîmée ({}) : c'est celle du {prise} qui sera posée ; ce que Ruche a appris entre les deux manquera",
+            jour(secondes(derniere.date)),
+            pourquoi.texte
+        ));
+    }
+    if e.abimees.apres(secondes(e.copie.date)) {
+        dits.push(format!(
+            "{} copie(s) illisible(s) dans ce dépôt, de l'état ou d'un service : une plus récente que celle du {prise} en est peut-être",
+            e.abimees.nombre
+        ));
+    }
+    dits.extend(du_futur(e.copie.date, SystemTime::now()));
+    if e.sans_verrou {
+        dits.push(SANS_VERROU.into());
+    }
+    dits
+}
+
+/// Copies de l'état essayées, de la dernière à la plus ancienne.
+const ESSAIS: usize = 10;
+
 impl Contenu {
-    /// Relit la copie `voulue` de l'état, ou la dernière, et liste celles des services.
+    /// Relit la copie `voulue` de l'état, ou la dernière qui se lit, et liste celles des
+    /// services.
     pub async fn lire(
         lanceur: &Lanceur,
         depot: &Depot,
         parts: &[Share],
         voulue: Option<&str>,
     ) -> Result<Contenu, Echec> {
-        let (lecture, ecriture) = tube()?;
-        let mut o = ouvrir(lanceur, depot, parts, Some(ecriture)).await?;
-        let lu = lire_etat(&mut o.enfant, depot, voulue, lecture).await;
-        o.enfant.sortir().await;
-        let (copie, limite, relue) = lu?;
+        let mut ecartees = vec![];
+        let (o, etat) = loop {
+            // Extraire finit le processus : un autre à chaque essai.
+            let (lecture, ecriture) = tube()?;
+            let mut o = ouvrir(lanceur, depot, parts, Some(ecriture)).await?;
+            let lu = lire_etat(&mut o.enfant, depot, voulue, &mut ecartees, lecture).await;
+            o.enfant.sortir().await;
+            match lu? {
+                Some(etat) => break (o, etat),
+                None if ecartees.len() == ESSAIS => {
+                    return Err(illisible(format!(
+                        "les {ESSAIS} dernières copies de l'état sont abîmées ; `--copie` en choisit une plus ancienne"
+                    )));
+                }
+                None => {}
+            }
+        };
         let mut c = Contenu {
             source: Source {
                 dossier: depot.dossier.clone(),
@@ -493,14 +612,15 @@ impl Contenu {
                 numero: depot.numero,
                 id: o.id,
             },
-            copie,
-            limite,
-            relue,
+            alertes: a_dire(&etat, &ecartees),
+            copie: etat.copie,
+            limite: etat.limite,
+            relue: etat.relue,
             copies: BTreeMap::new(),
+            plus_recent: None,
             maitre: o.maitre,
             enveloppe: o.enveloppe,
         };
-        // Extraire finit le processus : un autre, pour les services.
         c.completer(lanceur, depot, parts).await?;
         Ok(c)
     }
@@ -581,6 +701,12 @@ impl Contenu {
         }
     }
 
+    /// Disques à brancher avant de continuer, s'ils ont servi.
+    pub fn a_brancher(&self) -> Vec<String> {
+        let etat = magasin(self.relue.etat());
+        inconnus(&etat, &self.source, &self.relue.entete.nom)
+    }
+
     /// Ce que les disques branchés ici, ou pas, laissent craindre.
     pub fn a_savoir(&self) -> Vec<String> {
         let etat = magasin(self.relue.etat());
@@ -595,6 +721,31 @@ impl Contenu {
         }
         dits
     }
+}
+
+/// Disques de cette machine où l'état ne connaît aucune copie, et qui n'en montrent pas.
+/// Leur fiche a pu être écrite après la copie de l'état.
+fn inconnus(etat: &Store, source: &Source, machine: &str) -> Vec<String> {
+    let seule = registre_de(etat).is_none_or(|r| r.machines.len() < 2);
+    let siens = disques(etat).filter_map(|d| {
+        let Lieu::Vm {
+            machine: porteuse,
+            dossier,
+        } = &d.lieu;
+        let connue = super::service::Fiche::lire(etat, &d.name).id.is_some();
+        if connue || !(seule || porteuse.as_str() == machine) {
+            return None;
+        }
+        let la = depots(Path::new(dossier)).unwrap_or_default();
+        let la = la.iter().any(|x| x.machine == source.machine) || *dossier == source.dossier.to_string_lossy();
+        (!la).then(|| {
+            format!(
+                "disque « {} » : aucune copie dans {dossier}, et cette copie de l'état n'en connaît pas ; s'il a servi, branchez-le avant de continuer, il a peut-être les plus récentes",
+                d.name
+            )
+        })
+    });
+    siens.collect()
 }
 
 /// Dépôts de l'ancien serveur branchés ici, celui de la copie compris.
@@ -970,7 +1121,7 @@ impl Place {
         });
         let faites = importer.await;
         o.enfant.sortir().await;
-        faites
+        faites.map(|(f, _)| f)
     }
 
     /// Une fois les options du démon reprises : écrit le numéro sur les disques branchés,
@@ -1112,6 +1263,7 @@ fn attendus(etat: &Snapshot) -> BTreeMap<String, Attendu> {
         let a = Attendu {
             relancer: par.is_none_or(|p| p == PAR),
             suite: Suite::Attend,
+            copie: None,
         };
         (nom(s), a)
     });

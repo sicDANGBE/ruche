@@ -16,39 +16,44 @@ use crate::coffre::serveur::{
 use crate::keyring::Keyring;
 
 /// Un Ruche installé, encore sans service.
-struct Neuf {
+pub(super) struct Neuf {
     dir: tempfile::TempDir,
     /// Parts données par `ruche install`.
-    parts: Vec<String>,
+    pub(super) parts: Vec<String>,
 }
 
 /// Le même, démarré.
-struct Marche {
-    state: Arc<StateNode>,
-    ring: Arc<Keyring>,
+pub(super) struct Marche {
+    pub(super) state: Arc<StateNode>,
+    pub(super) ring: Arc<Keyring>,
     local: Arc<Local>,
-    hote: Arc<Faux>,
-    coffre: Arc<Coffre>,
+    pub(super) hote: Arc<Faux>,
+    pub(super) coffre: Arc<Coffre>,
 }
 
 impl Neuf {
-    async fn new() -> Neuf {
+    pub(super) async fn new() -> Neuf {
         let dir = tempfile::tempdir().unwrap();
         let parts = crate::daemon::create(dir.path()).await.unwrap();
         Neuf { dir, parts }
     }
 
-    async fn place(&self) -> Place {
+    pub(super) async fn place(&self) -> Place {
         Place::ouvrir(self.dir.path()).await.unwrap()
     }
 
     /// Pose l'état de l'ancien, comme la commande.
-    async fn poser(&self, e: &Essais, c: &Contenu, perdu: bool) -> Result<Vec<String>, Echec> {
+    pub(super) async fn poser(
+        &self,
+        e: &Essais,
+        c: &Contenu,
+        perdu: bool,
+    ) -> Result<Vec<String>, Echec> {
         self.poser_coupee(e, c, perdu, 0).await
     }
 
     /// De même, tué juste avant sa `coupure`-ième écriture.
-    async fn poser_coupee(
+    pub(super) async fn poser_coupee(
         &self,
         e: &Essais,
         c: &Contenu,
@@ -68,7 +73,7 @@ impl Neuf {
         fait
     }
 
-    async fn demarrer(&self) -> Marche {
+    pub(super) async fn demarrer(&self) -> Marche {
         let d = self.dir.path();
         let dossier = d.join("state");
         let state = StateNode::open(&dossier, 1, crate::cluster::options());
@@ -120,7 +125,7 @@ impl Neuf {
 }
 
 impl Marche {
-    async fn eteindre(self) {
+    pub(super) async fn eteindre(self) {
         let Marche {
             state,
             ring,
@@ -133,31 +138,31 @@ impl Marche {
         crate::coffre::serveur::fermer(state).await;
     }
 
-    async fn suite(&self, demande: Value) -> (Value, i32) {
+    pub(super) async fn suite(&self, demande: Value) -> (Value, i32) {
         let mut l = self.coffre.clone().remonter(demande);
         let (v, code) = suite(&mut l).await;
         (v, code.expect("sans question"))
     }
 
-    fn lu(&self, service: &str) -> Option<String> {
+    pub(super) fn lu(&self, service: &str) -> Option<String> {
         let f = self.hote.volumes.join(format!("m_{service}/v/page"));
         std::fs::read_to_string(f).ok()
     }
 
-    fn arrete(&self, service: &str) -> Option<String> {
+    pub(super) fn arrete(&self, service: &str) -> Option<String> {
         let state = self.state.read();
         let par = state.stopped(&"m".parse().unwrap(), &service.parse().unwrap());
         par.map(ToOwned::to_owned)
     }
 
-    async fn ordre(&self, c: Command) {
+    pub(super) async fn ordre(&self, c: Command) {
         self.state.write(c).await.unwrap();
     }
 }
 
 impl Essais {
     /// Un service `m/<nom>`, avec ses propres fichiers, copié.
-    async fn garni(&self, nom: &str, texte: &str) {
+    pub(super) async fn garni(&self, nom: &str, texte: &str) {
         self.fichiers(nom, "").await;
         let v = self.hote.volumes.join(format!("m_{nom}/v"));
         std::fs::create_dir_all(&v).unwrap();
@@ -165,29 +170,33 @@ impl Essais {
         self.copier(nom).await.unwrap();
     }
 
-    async fn etat_copie(&self) -> Instantane {
+    pub(super) async fn etat_copie(&self) -> Instantane {
         let faits = self.coffre.copier_etat().await.unwrap();
         faits.into_iter().next().unwrap().resultat.unwrap()
     }
 
     /// La copie, lue avec 2 parts de cet ancien serveur.
-    async fn contenu(&self, copie: Option<&str>) -> Contenu {
+    pub(super) async fn contenu(&self, copie: Option<&str>) -> Contenu {
         let r = self.contenu_avec(&self.env.shares[..2], copie).await;
         r.unwrap()
     }
 
-    async fn contenu_avec(&self, p: &[String], copie: Option<&str>) -> Result<Contenu, Echec> {
+    pub(super) async fn contenu_avec(
+        &self,
+        p: &[String],
+        copie: Option<&str>,
+    ) -> Result<Contenu, Echec> {
         let parts = crate::keyring::parse(p).unwrap();
         let depots = trouver(self.disque.path()).unwrap();
         Contenu::lire(&Lanceur::Fil, &depots[0], &parts, copie).await
     }
 
-    fn generation(&self) -> String {
+    pub(super) fn generation(&self) -> String {
         std::fs::read_to_string(self.depot().join(GENERATION)).unwrap()
     }
 }
 
-fn noms(v: &Value) -> Vec<&str> {
+pub(super) fn noms(v: &Value) -> Vec<&str> {
     let v = v.as_array().unwrap().iter();
     v.map(|m| m["service"].as_str().unwrap()).collect()
 }
@@ -534,7 +543,7 @@ async fn disk_mounted_elsewhere_is_followed() {
 
 impl Essais {
     /// Entre dans un cluster avec « dsm01 », qui n'existe pas.
-    async fn en_cluster(&self) -> Registre {
+    pub(super) async fn en_cluster(&self) -> Registre {
         let moi = Identite::ouvrir(self.env.dir.path()).unwrap();
         let mut r = Registre::nouveau("ici".parse().unwrap(), moi.cle(), vec![]);
         let mut dsm = r.machines[0].clone();
@@ -640,14 +649,14 @@ async fn volumes_d_un_cluster(rekey: bool) {
 }
 
 impl Essais {
-    fn volume(&self, service: &str) -> PathBuf {
+    pub(super) fn volume(&self, service: &str) -> PathBuf {
         self.hote.volumes.join(format!("m_{service}/v"))
     }
 }
 
 impl Essais {
     /// Un service sans volume, d'une image faite ici, avec une grosse couche.
-    async fn image_locale(&self) -> String {
+    pub(super) async fn image_locale(&self) -> String {
         let images = crate::driver::Paths::under(self.env.dir.path()).images;
         let poser = |octets: &[u8]| {
             use sha2::Digest;
@@ -676,7 +685,7 @@ impl Essais {
     }
 
     /// Abîme la fin des gros paquets : celle des images, qui suivent l'état.
-    fn abimer_images(&self) {
+    pub(super) fn abimer_images(&self) {
         let mut n = 0;
         for d in std::fs::read_dir(self.depot().join("data")).unwrap() {
             for f in std::fs::read_dir(d.unwrap().path()).unwrap() {
@@ -834,7 +843,7 @@ async fn killed_at_any_write_it_finishes_or_gives_up() {
 }
 
 impl Essais {
-    fn regler_generation(&self, n: u64) {
+    pub(super) fn regler_generation(&self, n: u64) {
         std::fs::write(self.depot().join(GENERATION), format!("{n}\n")).unwrap();
     }
 }

@@ -893,3 +893,35 @@ fn old_level_refuses_the_new_fields() {
         Some(("sauvegarde", 2))
     );
 }
+
+/// Le volume oublié ne reviendrait pas avec le serveur : le dire avant.
+#[test]
+fn kept_volume_left_out_of_the_copies_is_told() {
+    let deux = |ephemere: &str, regle: &str| {
+        a_donnees(
+            "",
+            &format!(
+                "[volumes.media]\npath = \"/media\"\n{ephemere}[sauvegarde]\nvers = [\"coffre\"]\n{regle}"
+            ),
+        )
+    };
+    for (regle, mot) in [
+        ("dossiers = [\"data\"]\n", "`media`"),
+        ("export = [\"pg_dumpall\"]\n", "`data`, `media`"),
+    ] {
+        let l = load_str(&deux("", regle)).unwrap();
+        let w = l.warnings.iter().find(|w| w.code == "W0247");
+        let w = w.unwrap_or_else(|| panic!("{regle} : {:#?}", l.warnings));
+        assert!(w.message.contains(mot), "{w:#?}");
+        assert!(w.help.as_deref().unwrap().contains("ephemere = true"));
+    }
+    for (ephemere, regle) in [
+        ("", ""),
+        ("", "dossiers = [\"data/x\", \"media\"]\n"),
+        ("ephemere = true\n", "dossiers = [\"data\"]\n"),
+        ("ephemere = true\n", "export = [\"pg_dumpall\"]\n"),
+    ] {
+        let l = load_str(&deux(ephemere, regle)).unwrap();
+        assert!(!codes(&l.warnings).contains(&"W0247"), "{ephemere}{regle}");
+    }
+}

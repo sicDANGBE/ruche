@@ -5,6 +5,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::arbre::au_plus;
+use crate::depot::INSTANTANES;
 use crate::verrou::{date_ecrite, date_lue};
 use crate::{CoffreError, Depot, Empreinte};
 
@@ -81,6 +82,8 @@ pub struct Copies {
     pub instantanes: Vec<Instantane>,
     /// Instantanés illisibles, à signaler : leurs copies sont perdues.
     pub abimes: Vec<Empreinte>,
+    /// Quand le dernier de ces illisibles a été écrit, si le support le dit.
+    pub abimes_le: Option<SystemTime>,
 }
 
 /// Fichier de `snapshots/`. `summary` suit restic 0.17 ; `ruche` est à nous, et
@@ -240,9 +243,14 @@ impl Depot {
         let mut abimes = self.chaque_instantane(|i, _| instantanes.push(i))?;
         instantanes.sort_by_key(|i| (i.date, i.id));
         abimes.sort_unstable();
+        let dates = abimes
+            .iter()
+            .map(|id| self.support.date(&format!("{INSTANTANES}/{id}")));
+        let abimes_le = dates.filter_map(Result::ok).max();
         Ok(Copies {
             instantanes,
             abimes,
+            abimes_le,
         })
     }
 

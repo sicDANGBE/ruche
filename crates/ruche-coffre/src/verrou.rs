@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::chiffre::Cles;
-use crate::fichier::{MAX_PETIT, noms, ranger, relire};
+use crate::fichier::{MAX_PETIT, ranger, relire, sur};
 use crate::{CoffreError, Empreinte, Support};
 
 const DOSSIER: &str = "locks";
@@ -215,33 +215,45 @@ fn ecrire(
     ranger(support, cles, DOSSIER, &json)
 }
 
-/// Erreur s'il y a un verrou exclusif de moins de 30 minutes. Comme restic, un
-/// verrou illisible fait refuser : on ne sait pas ce qu'il protège.
+/// Erreur s'il y a un verrou exclusif de moins de 30 minutes. Un verrou
+/// illisible fait refuser aussi, on ne sait pas ce qu'il protège, mais pas plus
+/// longtemps : restic récrit le sien toutes les 5 minutes. Vide, il ne compte
+/// pas : restic n'en laisse que quand il est tué en l'écrivant.
 fn refuser_exclusif(
     support: &dyn Support,
     cles: &Cles,
     maintenant: SystemTime,
 ) -> Result<(), CoffreError> {
-    for nom in noms(support, DOSSIER)? {
-        let json = match relire(support, cles, DOSSIER, &nom, MAX_PETIT) {
+    let recent = |pose: SystemTime| {
+        maintenant
+            .duration_since(pose)
+            .map_or(true, |age| age <= PERIME)
+    };
+    for (nom, taille) in support.lister(DOSSIER).map_err(sur(DOSSIER))? {
+        let Some(nom) = Empreinte::lire(&nom).filter(|_| taille > 0) else {
+            continue;
+        };
+        let chemin = format!("{DOSSIER}/{nom}");
+        let lu = match relire(support, cles, DOSSIER, &nom, MAX_PETIT) {
             // Enlevé entre la liste et la lecture.
             Err(CoffreError::Support { cause, .. }) if cause.kind() == ErrorKind::NotFound => {
                 continue;
             }
-            autre => autre?,
+            Err(_) => None,
+            Ok(json) => serde_json::from_slice::<FichierVerrou>(&json)
+                .ok()
+                .and_then(|v| Some((date_lue(&v.time)?, v))),
         };
-        let chemin = format!("{DOSSIER}/{nom}");
-        let altere = || CoffreError::Altere(chemin.clone());
-        let v: FichierVerrou = serde_json::from_slice(&json).map_err(|_| altere())?;
-        let pose = date_lue(&v.time).ok_or_else(altere)?;
-        let recent = maintenant
-            .duration_since(pose)
-            .map_or(true, |age| age <= PERIME);
-        if v.exclusive && recent {
-            return Err(CoffreError::Verrouille {
-                par: format!("{}, processus {}", v.hostname, v.pid),
-                depuis: v.time,
-            });
+        match lu {
+            Some((pose, v)) if v.exclusive && recent(pose) => {
+                return Err(CoffreError::Verrouille {
+                    par: format!("{}, processus {}", v.hostname, v.pid),
+                    depuis: v.time,
+                });
+            }
+            Some(_) => {}
+            None if support.date(&chemin).is_ok_and(|d| !recent(d)) => {}
+            None => return Err(CoffreError::VerrouAbime(chemin)),
         }
     }
     Ok(())
@@ -283,17 +295,20 @@ mod tests {
         }
     }
 
+    /// Illisible, il compte tant qu'il est récent ; vide, jamais, comme pour restic.
     #[test]
-    fn unreadable_lock_refuses() {
-        let support = Arc::new(Memoire::default());
+    fn unreadable_lock_refuses_for_30_minutes_only() {
+        let (support, cles) = (Memoire::default(), Cles::neuves().unwrap());
         let nom = format!("{DOSSIER}/{}", Empreinte::de(b""));
         support.ecrire(&nom, b"").unwrap();
-        let r = Verrou::poser(
-            support,
-            Arc::new(Cles::neuves().unwrap()),
-            Rythme::default(),
-        );
-        assert!(matches!(r, Err(CoffreError::Altere(_))));
+        let maintenant = SystemTime::now();
+        refuser_exclusif(&support, &cles, maintenant).unwrap();
+        support.ecrire(&nom, b"abime").unwrap();
+        let r = refuser_exclusif(&support, &cles, maintenant);
+        let dit = r.unwrap_err().to_string();
+        assert!(dit.contains("restic unlock --remove-all"), "{dit}");
+        let plus_tard = maintenant + PERIME + Duration::from_secs(5);
+        refuser_exclusif(&support, &cles, plus_tard).unwrap();
     }
 
     #[test]

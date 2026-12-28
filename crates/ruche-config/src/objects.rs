@@ -331,6 +331,21 @@ pub struct SauvegardeSpec {
     pub arret: bool,
 }
 
+impl SauvegardeSpec {
+    /// Parmi ces volumes à garder, ceux que les copies n'auront pas en entier : `dossiers`
+    /// ne les nomme pas, ou `export` ne prend que la base et il y en a plusieurs.
+    pub fn hors_copie<'a>(&self, gardes: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let gardes: Vec<&str> = gardes.collect();
+        let nomme = |v: &str| self.dossiers.iter().any(|d| d.split('/').next() == Some(v));
+        match (&self.export, self.dossiers.is_empty()) {
+            (Some(_), _) if gardes.len() < 2 => vec![],
+            (Some(_), _) => gardes,
+            (None, true) => vec![],
+            (None, false) => gardes.into_iter().filter(|v| !nomme(v)).collect(),
+        }
+    }
+}
+
 /// Service : l'unique objet de charge de Ruche.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -486,6 +501,14 @@ impl ServiceSpec {
             true => Genre::Stateful,
             false => Genre::Stateless,
         })
+    }
+
+    /// Volumes à garder que ses copies n'auront pas en entier.
+    pub fn hors_copie(&self) -> Vec<&str> {
+        let gardes = self.volumes.iter().filter(|(_, v)| !v.ephemere);
+        let gardes = gardes.map(|(n, _)| n.as_str());
+        let regle = self.sauvegarde.as_ref();
+        regle.map_or(vec![], |r| r.hors_copie(gardes))
     }
 
     /// Vrai avec au moins un volume, même éphémère : deux instances ne

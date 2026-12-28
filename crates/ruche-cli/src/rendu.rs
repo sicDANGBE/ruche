@@ -146,7 +146,7 @@ pub(crate) fn date(ms: u64) -> String {
 }
 
 /// Jour et minute, d'une heure en secondes.
-pub(crate) fn jour(secs: u64) -> String {
+pub fn jour(secs: u64) -> String {
     let t = local(secs.saturating_mul(1000));
     t.strftime("%Y-%m-%d à %H:%M").to_string()
 }

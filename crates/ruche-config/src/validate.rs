@@ -962,13 +962,41 @@ fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<Sauvega
             );
         }
     }
-    Some(SauvegardeSpec {
+    let regle = SauvegardeSpec {
         vers: vers?,
         export,
         dossiers,
         exclure,
         arret,
-    })
+    };
+    let dehors = regle.hors_copie(gardes(volumes));
+    if !dehors.is_empty() {
+        let noms: Vec<String> = dehors.iter().map(|n| format!("`{n}`")).collect();
+        let noms = noms.join(", ");
+        let (cle, texte, aide) = match regle.export {
+            Some(_) => (
+                "export",
+                format!(
+                    "`export` ne copie que la base, et ce service garde plusieurs volumes : {noms}"
+                ),
+                "mettez ce qui n'est pas la base dans un autre service",
+            ),
+            None => (
+                "dossiers",
+                format!("volume {noms} hors des copies : `dossiers` ne le nomme pas"),
+                "ajoutez-le à `dossiers`",
+            ),
+        };
+        cx.warnings.push(
+            Diagnostic::warning("W0247", texte)
+                .at(cx.map, Cx::item_span(s, cle))
+                .label("le reste ne reviendra pas avec le serveur")
+                .help(format!(
+                    "{aide}, ou écrivez `ephemere = true` dans un volume dont le contenu peut se perdre"
+                )),
+        );
+    }
+    Some(regle)
 }
 
 /// `vers = ["coffre", "pc"]`

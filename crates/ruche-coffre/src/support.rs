@@ -48,6 +48,8 @@ pub trait Support: Send + Sync {
     /// Fichiers sous `dossier`, sous-dossiers compris : nom relatif à
     /// `dossier`, et taille. Un dossier absent est vide.
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>>;
+    /// Quand ce fichier a été écrit, à l'horloge du support.
+    fn date(&self, nom: &str) -> io::Result<SystemTime>;
     /// Efface un fichier.
     fn effacer(&self, nom: &str) -> io::Result<()>;
     /// Efface ce que des écritures coupées ont laissé depuis plus de 24 h.
@@ -329,6 +331,10 @@ impl Support for Dossier {
         Ok(liste)
     }
 
+    fn date(&self, nom: &str) -> io::Result<SystemTime> {
+        fs::symlink_metadata(self.chemin(nom)?)?.modified()
+    }
+
     fn effacer(&self, nom: &str) -> io::Result<()> {
         let chemin = self.chemin(nom)?;
         fs::remove_file(&chemin)?;
@@ -406,6 +412,10 @@ impl Support for Memoire {
                 Some((court.to_owned(), o.len() as u64))
             })
             .collect())
+    }
+
+    fn date(&self, _: &str) -> io::Result<SystemTime> {
+        Ok(SystemTime::now())
     }
 
     fn effacer(&self, nom: &str) -> io::Result<()> {

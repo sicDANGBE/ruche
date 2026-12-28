@@ -27,7 +27,8 @@ sudo ruche sauvegarde lancer base -n maison/site    # un seul service
   soit le nombre de fois.
 - Une copie après l'autre sur un même disque. La première est longue, les suivantes n'ajoutent
   que ce qui a changé.
-- Pendant une copie, les services passent d'abord. Elle prend 384 Mio de mémoire au plus.
+- Pendant une copie, les services passent d'abord. Elle prend 384 Mio de mémoire au plus,
+  comme une restauration.
 
 ### L'état de Ruche
 
@@ -99,6 +100,22 @@ qu'il tourne. **Au-delà, après `systemctl stop ruche`, le service reste arrêt
 
 Ruche signale une base PostgreSQL, MySQL ou MariaDB copiée en marche, sans `export` ni `arret`.
 
+### Un volume hors des copies
+
+`dossiers` ne copie que ce qu'il nomme, et `export` que la base. Si un volume à garder reste dehors,
+`ruche apply` le dit (`W0247`), puis chaque copie (`↳`). Ajoutez-le à `dossiers`, mettez-le dans un
+autre service, ou écrivez `ephemere = true` si son contenu peut se perdre.
+
+### Un verrou ou un index abîmé
+
+- Un verrou illisible arrête les copies 30 min au plus : ensuite, Ruche l'ignore, comme un verrou
+  périmé. Pour ne pas attendre, si rien ne copie sur ce disque : `restic unlock --remove-all`. Un
+  verrou vide ne compte pas.
+- Un index illisible arrête les copies et les restaurations de ce dépôt : `restic repair index` le
+  refait à partir des données.
+
+Le mot de passe à donner à `restic` : [Lire les copies sans Ruche](#lire-les-copies-sans-ruche).
+
 ### Un disque qui ne répond plus
 
 La copie est abandonnée (`R1720`) si le disque ne répond pas en 60 s au début, puis s'il n'avance
@@ -159,7 +176,9 @@ Réservé aux administrateurs de la plateforme, et inscrit dans l'audit avant de
 l'échange. Dans l'ordre :
 
 1. Ruche prend la dernière copie, sur le disque de la machine d'abord. Si elle manque ou si elle est
-   abîmée, il essaie les autres disques.
+   abîmée, il essaie les autres disques ; si leur copie est plus ancienne, il le dit.
+   S'il ne sait pas de quand datent les copies d'un disque, comme sur un serveur remonté, il les
+   regarde et prend la plus récente.
 2. Il la relit et la vérifie dans un **volume neuf**, à côté de l'ancien. Le service continue. Il
    faut donc la place d'un second volume : sinon, `R1727` avant de commencer.
 3. Une copie par `export` est rechargée dans une instance à part, sans réseau, par la commande
@@ -181,6 +200,13 @@ Ce qui a été écrit depuis la restauration est alors gardé 7 jours à son tou
 autre terminal, arrête aussi une restauration qui attend l'accord. Il refuse (`R1731`) si un des volumes
 gardés a disparu.
 
+- `--annuler` alterne entre les deux derniers volumes. Les plus anciens sont dans `_gardes`, au chemin
+  affiché.
+- Un service sans ancien volume : `--annuler` le remet sans ce volume, il en recréera un vide.
+- Un volume gardé que Ruche ne connaît plus est signalé par `ruche status`, et jamais effacé.
+- Si la liste de ce que Ruche a gardé ne se lit plus, les services à volumes restent arrêtés jusqu'au
+  redémarrage de Ruche ; c'est dit.
+
 | Option | Effet |
 |---|---|
 | `--copie 1f3a9c2e` | une copie plus ancienne ; les numéros : `ruche sauvegarde lister` |
@@ -188,9 +214,14 @@ gardés a disparu.
 
 - **Copie incomplète** : la commande liste ce qui manque, donne la dernière copie complète s'il y en
   a une, et demande de taper « restaurer quand même ».
-- **Disque de sauvegarde plein ou en lecture seule** : la restauration marche, sans verrou, et le
-  dit. N'effacez pas de copies avec `restic` pendant ce temps.
+- **Disque de sauvegarde plein ou en lecture seule, verrou abîmé, ou autre programme qui s'est réservé
+  le dépôt** : la restauration marche, sans verrou, et le dit. N'effacez pas de copies avec `restic`
+  pendant ce temps.
 - Un volume que la copie ne contient pas reste comme il est ; c'est dit avant l'accord.
+- **Copie abîmée** : si une plus ancienne la remplace, ou si une copie illisible était peut-être la
+  dernière, c'est dit avant l'accord, avec les dates.
+- **Copie datée du futur** : l'horloge d'ici ou celle d'alors est fausse. Regardez les autres copies avec
+  `ruche sauvegarde lister` avant de dire oui.
 - Les fichiers reviennent avec propriétaires, droits, dates et attributs. Un attribut `trusted.*`
   ne revient pas, et c'est signalé. Les tubes et sockets ne sont pas copiés : l'application les
   recrée.
@@ -243,8 +274,17 @@ est éteint. Après seulement :
 
 - **Un service en échec n'arrête pas les autres.** Il reste arrêté, plutôt que de repartir vide, et le
   bilan le nomme avec la raison. Relancer la même commande ne réessaie que ceux-là.
-- **Le bilan commence par `✓` seulement si tout est revenu.** Copie incomplète, volume sans copie,
-  image perdue : il commence par `⚠`, dit quoi, et la commande finit avec le code 1.
+- **Le bilan commence par `✓` seulement si tout est revenu.** Copie incomplète, volume absent de la copie,
+  copie abîmée remplacée par une plus ancienne, image perdue : il commence par `⚠`, dit quoi, et la
+  commande finit avec le code 1. Il donne aussi la date de la copie rendue à chaque service.
+- **Dernière copie de l'état abîmée** : la précédente est prise, et c'est dit avant l'accord, avec sa
+  date. Ruche en essaie 10 ; au-delà, choisissez avec `--copie`.
+- **Plusieurs disques** : branchez-les tous. Si la copie de l'état n'en connaît pas un, la commande le
+  nomme avant l'accord. Ruche regarde les dépôts vraiment présents, et prend pour chaque service la
+  copie la plus récente.
+- **Plusieurs dépôts sur le disque** (après `ruche sauvegarde cle --renouveler`) : vos parts sont essayées
+  sur tous. Si aucun ne s'ouvre, la commande dit de quand date `ruche.cle` dans chacun : les parts qui
+  l'ouvrent sont celles de ce jour-là.
 - **Image `local/…` perdue** (abîmée sur le disque, ou absente de la copie) : les autres reviennent. Le
   bilan la nomme ; refaites-la ici avant de relancer ses services.
 - **Un service relancé à la main pendant la restauration** garde les volumes qu'il a, et n'est pas remis
@@ -262,7 +302,8 @@ est éteint. Après seulement :
   `ruche server`.
 - **Copie d'avant un `ruche sauvegarde cle --renouveler`** : si le dépôt neuf n'a pas encore de copie de
   l'état, tout revient depuis l'ancien. La commande le dit, et nomme le dépôt plus récent : ses copies se
-  lisent avec `restic`.
+  lisent avec `restic`. Le serveur remonté reprend alors une clé remplacée : relancez `ruche sauvegarde cle
+  --renouveler`, la commande le rappelle.
 - `--copie <numéro>` : une copie plus ancienne de `ruche/machine`. Les services reviennent alors à leur
   copie de la même époque.
 - `--depuis` accepte aussi le dossier du dépôt, `/mnt/coffre/machine-1-1` : il le faut si le disque a
@@ -270,7 +311,8 @@ est éteint. Après seulement :
 - Refusé si ce serveur a déjà un service (`R1711`).
 
 **Si l'ancien serveur se rallume**, il ne copie plus : chaque restauration marque les disques branchés,
-et il refuse d'y écrire (`R1713`). `ruche status` le dit en première ligne, dès la première mesure du
+et il refuse d'y écrire (`R1713`), même dans un dépôt neuf.
+`ruche status` le dit en première ligne, dès la première mesure du
 disque ou la première copie. Ses services tournent quand
 même, et se disputeraient les mêmes noms et adresses : éteignez-le. Un disque qui n'était pas branché
 pendant la restauration est marqué à la première copie du serveur neuf.
@@ -417,7 +459,8 @@ restic -r /mnt/usb/machine-1-1 dump --tag service=ruche/machine latest /export \
   | sed -n 2p | jq .objets
 ```
 
-Disque monté en lecture seule : ajoutez `--no-lock` à la commande `restic`.
+Disque monté en lecture seule : ajoutez `--no-lock` à la commande `restic`. `repository is already locked`
+après une copie coupée net : `restic unlock --remove-all`, si aucune copie ne tourne sur ce disque.
 
 Ce mot de passe ouvre à lui seul toutes les copies du dépôt, et il ne change pas. Ne le
 gardez pas : 2 parts le redonnent. La commande est réservée aux administrateurs de la
@@ -461,7 +504,8 @@ de passe que ces copies contiennent.
 
 | Code | Ce qui se passe | Que faire |
 |---|---|---|
-| `R1401` | les parts ne vont pas | 2 parts différentes ; pour un disque débranché lors du dernier `ruche rekey`, celles d'avant |
+| `W0247` | un volume à garder n'est pas dans les copies | voir [Un volume hors des copies](#un-volume-hors-des-copies) |
+| `R1401` | les parts ne vont pas | 2 parts différentes de l'ancien serveur ; après un `ruche rekey`, les nouvelles, mais **celles d'avant** si le disque n'a reçu aucune copie depuis |
 | `R1503` | une machine qui a des sauvegardes veut rejoindre un cluster | voir [plus haut](#entrer-dans-un-cluster-en-sortir) |
 | `R1714` | aucun disque de sauvegarde déclaré | déclarer un objet [`disque`](reference-objets.md#disque) |
 | `R1715` | `ruche.cle` absent ou abîmé | vérifier le dossier, ou prendre un autre disque |

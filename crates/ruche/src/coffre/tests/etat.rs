@@ -181,7 +181,9 @@ async fn changed_certificate_is_copied_again() {
     e.fichiers("appli", "").await;
     // La toute première crée la clé de copie et la fiche du disque.
     e.coffre.tout(&e.coffre.a_copier(None)).await;
-    assert_eq!(copies(&e.relire().await), [MACHINE, "m/appli"]);
+    // Notée après la copie de l'état : il se copie encore, avec elle.
+    let noms = copies(&e.relire().await);
+    assert_eq!(noms, [MACHINE, "m/appli", MACHINE]);
 
     let (la, va) = (e.env.dir.path().join("la"), e.env.dir.path().join("va"));
     let script = format!(
@@ -201,7 +203,7 @@ async fn changed_certificate_is_copied_again() {
     std::fs::write(&va, "").unwrap();
     let faits = tout.await.unwrap();
     let instantanes = e.relire().await;
-    assert_eq!(copies(&instantanes)[2..], [MACHINE, "m/base", MACHINE]);
+    assert_eq!(copies(&instantanes)[3..], [MACHINE, "m/base", MACHINE]);
     let flux = e.flux(faits[0]["instantane"].as_str().unwrap()).await;
     let relue = lue(&flux);
     let certificat = relue.etat().blob("proxy/acme/exemple.org");

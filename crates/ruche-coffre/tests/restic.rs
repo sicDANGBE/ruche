@@ -184,7 +184,8 @@ fn altered_byte_is_an_error_not_garbage() {
         abime[place] ^= 1;
         fs::write(&fichier, &abime).unwrap();
         match relire() {
-            Err(CoffreError::Altere(_)) => {}
+            Err(CoffreError::IndexAbime(_)) if quoi == "index" => {}
+            Err(CoffreError::Altere(_)) if quoi != "index" => {}
             autre => panic!("{quoi} : {:?}", autre.map(|o| o.len())),
         }
         fs::write(&fichier, &sain[..sain.len() / 8]).unwrap();
@@ -216,6 +217,45 @@ fn wrong_password_is_refused() {
     let vide = Essai::new();
     let e = vide.ouvrir().unwrap_err();
     assert!(matches!(e, CoffreError::Absent), "{e}");
+}
+
+/// Les remèdes que donnent nos messages sont essayés avec le vrai restic.
+#[test]
+fn advice_for_a_damaged_index_or_lock_works() {
+    let essai = Essai::new();
+    let mut depot = essai.creer();
+    let id = depot.deposer(Sorte::Donnees, b"precieux").unwrap();
+    depot.cloturer().unwrap();
+    drop(depot);
+    let index = essai
+        .depot()
+        .join("index")
+        .join(&essai.fichiers("index")[0]);
+    let mut octets = fs::read(&index).unwrap();
+    octets[40] ^= 1;
+    fs::remove_file(&index).unwrap();
+    fs::write(&index, octets).unwrap();
+    let e = essai.ouvrir().unwrap_err().to_string();
+    assert!(e.contains("restic repair index"), "{e}");
+    essai.restic_ok(&["repair", "index"]);
+    assert_eq!(essai.ouvrir().unwrap().prendre(&id).unwrap(), b"precieux");
+    fs::write(essai.depot().join("locks").join("a".repeat(64)), b"abime").unwrap();
+    let e = essai
+        .ouvrir()
+        .unwrap()
+        .deposer(Sorte::Donnees, b"suite")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("restic unlock --remove-all"), "{e}");
+    // `unlock` seul ne suffit pas.
+    essai.restic(&["unlock"]);
+    assert_eq!(essai.fichiers("locks").len(), 1);
+    essai.restic_ok(&["unlock", "--remove-all"]);
+    let mut depot = essai.ouvrir().unwrap();
+    depot.deposer(Sorte::Donnees, b"suite").unwrap();
+    depot.cloturer().unwrap();
+    drop(depot);
+    essai.restic_ok(&["check", "--read-data"]);
 }
 
 #[test]

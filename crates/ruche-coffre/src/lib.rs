@@ -71,13 +71,25 @@ pub enum CoffreError {
     #[error("dépôt au format restic {0} : seul le format 2 est accepté")]
     Version(u32),
     /// Un autre programme s'est réservé le dépôt.
-    #[error("dépôt réservé par {par} depuis {depuis} : attendre sa fin et recommencer")]
+    #[error(
+        "dépôt réservé par {par} depuis {depuis} : attendre sa fin et recommencer ; si ce programme ne tourne plus, `restic unlock --remove-all`"
+    )]
     Verrouille {
         /// Machine et processus qui tiennent le verrou.
         par: String,
         /// Date du verrou, telle qu'écrite.
         depuis: String,
     },
+    /// Verrou récent qui ne se lit pas : on ne sait pas ce qu'il protège.
+    #[error(
+        "{0} : verrou abîmé, il compte encore 30 minutes ; si aucun autre programme ne se sert de ce dépôt, `restic unlock --remove-all` l'enlève"
+    )]
+    VerrouAbime(String),
+    /// Fichier d'index qui ne se lit pas. Les données, elles, sont peut-être bonnes.
+    #[error(
+        "{0} : index abîmé, rien n'en a été tiré ; `restic repair index` le refait à partir des données"
+    )]
+    IndexAbime(String),
     /// Notre verrou n'a pas été prolongé à temps : un autre programme a pu
     /// effacer des morceaux entre-temps.
     #[error("verrou du dépôt expiré pendant le travail : rouvrir le dépôt et recommencer")]

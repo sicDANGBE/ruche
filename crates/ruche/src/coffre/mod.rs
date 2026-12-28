@@ -66,7 +66,7 @@ impl Echec {
         match self.code.as_str() {
             "R1400" => "déverrouillez avec `ruche unlock` (2 parts sur 3), puis relancez",
             "R1401" => {
-                "donnez 2 parts différentes de l'ancien serveur, une par ligne ; après un `ruche rekey`, seules les nouvelles servent"
+                "donnez 2 parts différentes de l'ancien serveur, une par ligne ; après un `ruche rekey`, les nouvelles ; mais si le disque n'a reçu aucune copie depuis, il veut encore celles d'avant"
             }
             "R1703" => {
                 "branchez et montez le bon disque ; si vous l'avez remplacé : `ruche disque accepter <nom>`"

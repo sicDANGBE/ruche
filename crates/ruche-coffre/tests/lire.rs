@@ -780,6 +780,9 @@ impl Support for Compteur {
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
         self.0.lister(dossier)
     }
+    fn date(&self, nom: &str) -> io::Result<SystemTime> {
+        self.0.date(nom)
+    }
     fn effacer(&self, nom: &str) -> io::Result<()> {
         self.0.effacer(nom)
     }
