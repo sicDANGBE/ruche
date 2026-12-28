@@ -2,8 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use ruche_api::{Live, LogFile, OpenError, Operator, ServiceView};
+use ruche_api::{
+    Historique, Live, LogFile, MesureMachine, MesureService, OpenError, Operator, ServiceView,
+};
 use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::trame::Trame;
@@ -13,6 +16,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::driver::RuntimeDriver;
 use crate::edge::Certificats;
+use crate::mesures::{self, Memoire};
 
 /// Partagé entre l'API et la boucle de réconciliation.
 #[derive(Debug)]
@@ -25,6 +29,7 @@ pub struct NodeOperator {
     volumes: Mutex<BTreeMap<String, Vec<String>>>,
     loads: Loads,
     certificats: Certificats,
+    mesures: Mutex<Memoire>,
 }
 
 /// Instances qui reçoivent des données.
@@ -64,11 +69,17 @@ impl NodeOperator {
             volumes: Mutex::default(),
             loads: Loads::default(),
             certificats,
+            mesures: Mutex::default(),
         }
     }
 
     /// Publie l'état des services.
     pub fn publish(&self, status: BTreeMap<String, ServiceStatus>) {
+        let mut m = self.mesures.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, s) in &status {
+            m.echecs(k, s.echecs, Instant::now());
+        }
+        drop(m);
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
@@ -96,6 +107,33 @@ impl NodeOperator {
             .collect();
         *old = now;
         new
+    }
+
+    fn instances(&self, cle: &str) -> Vec<String> {
+        let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let s = status.get(cle);
+        s.map(|s| s.instances.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Un point de plus dans la mémoire des mesures.
+    pub fn retenir(&self) {
+        let noms: Vec<String> = {
+            let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            status.keys().cloned().collect()
+        };
+        let releve = noms
+            .into_iter()
+            .map(|k| {
+                let ids = self.instances(&k).into_iter();
+                let vues = ids.filter_map(|id| Some((self.driver.mesure(&id)?, id)));
+                let vues = vues.map(|(m, id)| (id, m)).collect();
+                (k, vues)
+            })
+            .collect();
+        let machine = mesures::machine();
+        let mut m = self.mesures.lock().unwrap_or_else(|e| e.into_inner());
+        m.retenir(releve, &machine, Instant::now());
     }
 
     /// Relances demandées depuis le dernier tour.
@@ -144,6 +182,34 @@ impl Operator for NodeOperator {
 
     fn certificats(&self) -> Vec<ruche_api::Certificat> {
         self.certificats.lister()
+    }
+
+    fn machine(&self) -> Option<MesureMachine> {
+        Some(MesureMachine {
+            disque: self.driver.disque(),
+            soucis: crate::sante::ronde::soucis(),
+            ..mesures::machine()
+        })
+    }
+
+    fn mesures(&self, s: &ServiceSpec) -> MesureService {
+        let cle = format!("{}/{}", s.namespace, s.name);
+        let ids = self.instances(&cle).into_iter();
+        let instances = ids
+            .filter_map(|id| Some((self.driver.mesure(&id)?, id)))
+            .map(|(m, id)| (id, m))
+            .collect();
+        let m = self.mesures.lock().unwrap_or_else(|e| e.into_inner());
+        MesureService {
+            instances,
+            relances: m.relances(&cle, Instant::now()),
+            disque: self.driver.place(s),
+        }
+    }
+
+    fn historique(&self, cle: &str) -> Option<Historique> {
+        let m = self.mesures.lock().unwrap_or_else(|e| e.into_inner());
+        m.historique(cle)
     }
 
     fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile> {

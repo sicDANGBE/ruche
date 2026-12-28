@@ -36,6 +36,8 @@ async fn a_service_is_called_by_its_name_wherever_it_runs() {
     };
     let objs = fs.mnt.path().join("objs");
     let base = |plus| service(&image, "maison/web/base", plus);
+    // Sans `node`, tout va sur `a`.
+    dit(ruche(&a.socket, &["node", "auto", "b", "non"]));
     apply(
         &a.socket,
         &objs,

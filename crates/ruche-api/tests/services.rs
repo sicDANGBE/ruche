@@ -317,3 +317,14 @@ async fn more_memory_promised_than_the_machine_has_is_said() {
     let m = warned(toml("gros", "8Gi")).await.expect("averti");
     assert!(m.contains("10 Gio promis"), "{m}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_measures_of_a_service_say_whether_ruche_is_locked() {
+    let (_env, c) = with_web().await;
+    let (s, body) = get(&c, "/v1/mesures").await;
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["verrouille"], false);
+    assert_eq!(v["services"][0]["nom"], "web");
+    assert_eq!(v["services"][0]["memoire_max"], 64 << 20);
+}

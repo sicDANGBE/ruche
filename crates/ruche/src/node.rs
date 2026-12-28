@@ -269,6 +269,17 @@ async fn watch_volumes(operator: Arc<NodeOperator>, state: Arc<StateNode>) {
     }
 }
 
+/// Garde un point par minute de ce que chaque service consomme.
+async fn retenir_mesures(operator: Arc<NodeOperator>) {
+    let mut interval = tokio::time::interval(crate::mesures::PAS);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let o = operator.clone();
+        let _ = tokio::task::spawn_blocking(move || o.retenir()).await;
+    }
+}
+
 /// Efface les images inutilisées, à part de la réconciliation.
 async fn clean_images(driver: RuntimeDriver) {
     let start = tokio::time::Instant::now() + IMAGES_FIRST;
@@ -535,6 +546,7 @@ pub async fn start(
     let operator = Arc::new(operator);
     let shared = operator.clone();
     let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
+    let mesures = tokio::spawn(retenir_mesures(operator.clone()));
     let images = tokio::spawn(clean_images(driver.clone()));
     let firewall = tokio::spawn(hold_firewall(
         guard,
@@ -606,6 +618,6 @@ pub async fn start(
         debugger,
         operator,
         entree,
-        tasks: vec![task, logs, volumes, firewall, images],
+        tasks: vec![task, logs, volumes, firewall, images, mesures],
     })
 }
