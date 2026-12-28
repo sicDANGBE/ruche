@@ -76,7 +76,9 @@ while [ "$run" -le "$LAST" ]; do
   fi
   tar -C "$ROOT" -c bench/lib.sh bench/run.sh bench/k3s bench/ruche bench/services \
     | ssh_vm 'mkdir -p /opt && tar -x -C /opt'
-  ssh_vm 'install -m 0644 /dev/stdin /opt/bench/ruche.service' < "$ROOT/packaging/ruche.service"
+  for u in ruche ruche-entree; do
+    ssh_vm "install -m 0644 /dev/stdin /opt/bench/$u.service" < "$ROOT/packaging/$u.service"
+  done
   ssh_vm 'install -m 0755 /dev/stdin /usr/local/bin/ruche' < "$ROOT/target/$TARGET/release/ruche"
   ssh_vm 'install -m 0755 /dev/stdin /usr/local/bin/measure' < "$ROOT/target/$TARGET/release/measure"
   # Détaché de la session ssh : une coupure côté hôte n'interrompt pas le passage.
