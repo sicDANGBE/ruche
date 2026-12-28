@@ -359,8 +359,11 @@ sudo ruche restaurer --machine --abandonner
 - **Toutes les machines sont perdues** : ajoutez `--cluster-perdu`. Ce serveur repart seul avec l'état
   copié ; les autres sortent du cluster et devront y être inscrites de nouveau. Sans cette option, la
   commande refuse (`R1733`). Seuls les services de l'ancien serveur reviennent. Ceux des autres machines
-  ne sont ni arrêtés, ni remis : ils gardent leur `node`, ne tournent nulle part, et leurs données sont
-  dans les copies de leur machine.
+  gardent leur `node` et ne tournent nulle part. Ceux qui ont des volumes à garder sont arrêtés, et
+  nommés à la fin de la commande. Pour chacun, donnez-lui ce serveur (`node`, puis `ruche apply`), puis :
+  - pour retrouver ses données, montez le disque qui a les copies de sa machine et lancez
+    `sudo ruche restaurer --machine` ;
+  - pour repartir à vide : `ruche start <service>`.
 - Si l'ancien serveur, ou une machine dite perdue, répond encore sur le réseau, elle refuse (`R1712`).
   Une machine qui était seule n'a pas d'adresse connue : Ruche ne peut pas vérifier, et le dit.
 

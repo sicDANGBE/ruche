@@ -997,7 +997,7 @@ impl Place {
             None => None,
         };
         let etat = c.relue.rouvrir(&c.maitre, &c.enveloppe);
-        let etat = preparer(etat.map_err(illisible)?, &a, entete.machine);
+        let etat = preparer(etat.map_err(illisible)?, &a, entete.machine, cluster_perdu);
 
         // Inscrit avant d'agir.
         let details = json!({
@@ -1284,13 +1284,24 @@ fn attendus(etat: &Snapshot, moi: u64) -> BTreeMap<String, Attendu> {
 }
 
 /// L'état tel que le serveur neuf le prend : services arrêtés tant qu'ils n'ont pas leurs
-/// volumes, et plus rien de ce que l'ancien avait en cours.
-fn preparer(mut etat: Snapshot, a: &Avancement, moi: u64) -> Snapshot {
+/// volumes, et plus rien de ce que l'ancien avait en cours. `perdu` : les autres machines
+/// du cluster le sont.
+fn preparer(mut etat: Snapshot, a: &Avancement, moi: u64, perdu: bool) -> Snapshot {
     let g = a.generation.to_string().into_bytes();
     etat.poser(BLOB_GENERATION, Some(g.clone()));
     etat.poser(MARQUE, Some(g));
+    let r = registre(&etat);
+    let m = magasin(&etat);
+    // Les volumes d'une machine perdue ne sont pas ici : changé de machine, le service
+    // démarrerait vide. L'arrêt de quelqu'un reste le sien.
+    let vide = |s: &ServiceSpec| {
+        perdu
+            && suite::a_garder(s)
+            && ailleurs(r.as_ref(), s, moi).is_some()
+            && m.stopped(&s.namespace, &s.name).is_none()
+    };
     let arrets: Vec<Command> = services(&etat)
-        .filter(|s| a.services.get(&nom(s)).is_some_and(|x| x.relancer))
+        .filter(|s| a.services.get(&nom(s)).is_some_and(|x| x.relancer) || vide(s))
         .map(|s| Command::stop(&s.namespace, &s.name, PAR))
         .collect();
     // Ceux d'une autre ne viennent pas ici, sans leurs données, avec sa place.

@@ -654,6 +654,15 @@ impl Coffre {
             let x = a.services.get(&nom(s));
             x.is_some_and(|x| x.suite.faite()) && state.stopped(&s.namespace, &s.name).is_some()
         });
+        // Arrêtés faute de volumes, et leur machine n'est plus là.
+        let placement = self.state.placement(&state);
+        let perdus = specs(&state).into_iter().filter(|s| {
+            let par = state.stopped(&s.namespace, &s.name);
+            !a.volumes_seuls
+                && a_garder(s)
+                && Porteur::de(&placement, s).perdue
+                && par.is_some_and(|p| SANS_VOLUMES.contains(&p))
+        });
         ruche_journal::info!(
             "serveur « {} » remonté : {rendus} service(s), {} pas remis",
             a.nom,
@@ -669,6 +678,7 @@ impl Coffre {
             "manques": manques,
             "pas_prets": pas_prets,
             "arretes": arretes.map(nom).collect::<Vec<_>>(),
+            "perdus": perdus.map(nom).collect::<Vec<_>>(),
             "images": a.images,
             "perdues": a.perdues,
             "pannes": pannes,

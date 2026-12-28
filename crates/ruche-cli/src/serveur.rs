@@ -261,6 +261,12 @@ fn bilan(v: &Value) -> String {
             mots(&v["arretes"])
         ));
     }
+    if !liste(&v["perdus"]).is_empty() {
+        t.push_str(&format!(
+            "\nArrêtés, les volumes de leur machine perdue ne sont pas ici : {}\nDonnez-leur ce serveur (`node`, puis `ruche apply`), puis rendez leurs données depuis le disque de\nleur machine (`ruche restaurer --machine`), ou repartez à vide : `ruche start`.\n",
+            mots(&v["perdus"])
+        ));
+    }
     if !liste(&v["images"]).is_empty() {
         t.push_str(&format!(
             "\nImages pas complétées : {}\n",
@@ -373,13 +379,15 @@ mod tests {
         let v = json!({ "fait": "« vieux »", "rendus": 2,
             "manques": [{ "service": "m/a", "code": "R1726", "raison": "aucune copie" }],
             "pas_prets": [{ "service": "m/b", "raison": "pas prêt après 5 min" }],
-            "reserves": [], "arretes": ["m/c"], "images": [] });
+            "reserves": [], "arretes": ["m/c"], "images": [], "perdus": ["m/d"] });
         let t = bilan(&v);
         for m in [
             "2 service(s) sur 3",
             "m/a : aucune copie (R1726)",
             "m/b : pas prêt",
             "m/c",
+            "m/d",
+            "`ruche start`",
         ] {
             assert!(t.contains(m), "{m} : {t}");
         }

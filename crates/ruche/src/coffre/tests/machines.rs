@@ -117,8 +117,8 @@ async fn moved_service_keeps_its_old_copies_in_view() {
     assert!(e.hote.volumes.join("v/page").exists());
 }
 
-/// Un serveur remonté ne reprend que ses services : ceux des autres machines ne sont
-/// ni arrêtés, ni lancés ici sans leurs données.
+/// Un serveur remonté seul ne reprend que ses services : ceux des machines perdues qui
+/// ont des volumes sont arrêtés et nommés, pour ne pas démarrer vides sans le dire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remounted_server_leaves_the_services_of_others_alone() {
     for fondateur in [1, 2] {
@@ -142,12 +142,19 @@ async fn remounted_server_leaves_the_services_of_others_alone() {
         neuf.poser(&e, &c, true).await.unwrap();
         let m = neuf.demarrer().await;
         m.ring.unlock(&e.env.shares[..2]).unwrap();
-        assert_eq!(m.arrete("base"), None);
-        let libre = m.arrete("libre").is_some();
-        assert_eq!(libre, fondateur == 1, "fondateur {fondateur}");
+        let par = Some("ruche restaurer --machine");
+        assert_eq!(m.arrete("base").as_deref(), par);
+        // D'ici, il attend sa copie ; chez le fondateur perdu, il est perdu avec lui.
+        assert_eq!(m.arrete("libre").as_deref(), par, "fondateur {fondateur}");
         let (v, code) = m.suite(Value::Null).await;
         let seul = fondateur == 2;
         assert_eq!((code == 0, &v["rendus"]), (seul, &json!(1)), "{v}");
+        // Sans `node`, il était chez le fondateur : perdu avec lui.
+        let perdus = match seul {
+            true => json!(["m/base", "m/libre"]),
+            false => json!(["m/base"]),
+        };
+        assert_eq!(v["perdus"], perdus, "{v}");
         assert_eq!(m.lu("site").as_deref(), Some("bonjour"));
         // Le neuf a pris la place de celle qui a créé le cluster, pas ses services.
         let state = m.state.read();
@@ -159,6 +166,21 @@ async fn remounted_server_leaves_the_services_of_others_alone() {
         assert_eq!(
             [ici("site"), ici("base"), ici("libre")],
             [true, false, fondateur == 1]
+        );
+        drop(state);
+        // Sa nouvelle machine ne le lance pas vide : il attend ses volumes.
+        let o = m.state.read().get(&cle_de("base")).unwrap().value.clone();
+        let Object::Service(mut s) = o else {
+            unreachable!()
+        };
+        s.node = Some("ici".parse().unwrap());
+        m.ordre(Command::Put(Box::new(Object::Service(s)))).await;
+        let vu = m.coffre.serveur();
+        // La même commande lui rendra ses volumes, depuis le disque de sa machine.
+        let attend = vu["sans_volumes"].as_array().unwrap();
+        assert!(
+            vu["cluster"] == true && attend.contains(&json!("m/base")),
+            "{vu}"
         );
     }
 }
