@@ -618,6 +618,8 @@ def sans_ssh(ligne, dossier):
     assert "alice" in sh("ruche get personne")
     assert not any(p in sh("cat /var/lib/ruche/audit.log; journalctl -u ruche") for p in [*parts, secret])
     assert "a déjà sa clé maître" in sh(f"{base} --admin {cle}", 1)
+    attendre("entrée à part reliée", lambda: "R1614" not in sh("ruche doctor", None))
+    assert demon("ruche-entree")
     effacer()
 
     print("== machine neuve qui rejoint un cluster, sans terminal")
@@ -640,6 +642,7 @@ def sans_ssh(ligne, dossier):
         sienne = re.search(r"node add <nom> (\S+)", r)[1]
         sh(f"{maitre} node add vps {sienne} --temoin")
         attendre("relié", lambda: "vps" in sh("ruche node", None))
+        assert demon("ruche-entree")
         assert "vps" in sh(f"{ouverte} --rejoindre {carte}"), "relancer ne change rien"
         r = sh(f"ruche install {HTTPS.replace('127.0.0.1', ip).replace(':443', ':444')}", 0, "")
         assert "à jour" in r and "unlock" not in r, r
