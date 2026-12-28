@@ -51,7 +51,7 @@ pub use depot::DepotAction;
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
-pub use noeud::rejoindre;
+pub use noeud::{regler_maj, rejoindre};
 pub use rendu::Couleur;
 
 /// Socket de l'API locale par défaut.
@@ -100,12 +100,15 @@ pub enum Commande {
     /// install` : les données, les réglages et les conteneurs restent. Les
     /// sites sont coupés quelques secondes.
     ///
-    /// Les autres machines d'un cluster ne sont pas touchées : `ruche node
-    /// plan` dit dans quel ordre les mettre à jour.
+    /// Dans un cluster, commencez par le maître : 10 minutes après, il fait
+    /// suivre les autres, une par une, et s'arrête si l'une échoue. `ruche node`
+    /// montre l'avancement.
     #[command(after_help = "Exemples :
   sudo ruche update                        passe à la dernière version
   ruche update --verifier                  dit s'il y en a une plus récente
-  sudo ruche update 0.4.1                  passe à cette version")]
+  sudo ruche update 0.4.1                  passe à cette version
+  sudo ruche update --suspendre            garde les autres machines où elles en sont
+  sudo ruche update --reprendre            les fait suivre à nouveau")]
     Update(UpdateArgs),
     /// Arrête Ruche et ses conteneurs, et le retire de cette machine.
     ///
@@ -283,6 +286,7 @@ Entrée pour ouvrir un service, Échap pour revenir.")]
   sudo ruche doctor                      tout examiner
   sudo ruche doctor disque               un seul thème
   sudo ruche doctor --detail             avec chaque contrôle réussi
+  sudo ruche doctor --cluster            avec les autres machines reliées
   sudo ruche doctor --rapport sante.txt  à joindre à une demande d'aide")]
     Doctor(DoctorArgs),
     /// Essaie le disque pour de vrai, au lieu de seulement l'examiner.
@@ -654,8 +658,12 @@ pub enum TestAction {
     /// certificat. Une dizaine de secondes, sans toucher à vos services.
     #[command(after_help = "Exemples :
   sudo ruche test reseau
+  sudo ruche test reseau --cluster         vos sites, essayés aussi depuis les autres machines
   sudo ruche test reseau --json | jq .constats")]
     Reseau {
+        /// Demande aux autres machines du cluster de joindre vos sites, comme un visiteur.
+        #[arg(long)]
+        cluster: bool,
         /// Sortie JSON.
         #[arg(long)]
         json: bool,
@@ -670,6 +678,9 @@ pub struct DoctorArgs {
         "disque", "demon", "systeme", "reseau", "services", "certificats", "machines",
     ])]
     pub theme: Option<String>,
+    /// Examine aussi les autres machines du cluster.
+    #[arg(long)]
+    pub cluster: bool,
     /// Montre aussi chaque contrôle réussi.
     #[arg(long)]
     pub detail: bool,

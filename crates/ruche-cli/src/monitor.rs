@@ -78,10 +78,7 @@ fn vue(avant: Option<&Value>, v: &Value) -> Vue {
     let cpu = avant
         .and_then(lire)
         .zip(machine.as_ref())
-        .and_then(|(a, m)| {
-            let [occupe, total] = [0, 1].map(|i| m.cpu[i].saturating_sub(a.cpu[i]));
-            (total > 0).then(|| occupe as f64 / total as f64)
-        });
+        .and_then(|(a, m)| occupe(a.cpu, m.cpu));
     let mesure = |s: &Value| -> MesureService {
         serde_json::from_value(s["mesure"].clone()).unwrap_or_default()
     };
@@ -276,20 +273,8 @@ fn entete(v: &Vue, a: &Autour<'_>) -> Vec<Ligne> {
     });
     let mut out = Vec::new();
     if let Some(m) = &v.machine {
-        let graves = m.soucis.iter().filter(|s| s.0.starts_with('R')).count();
-        let n = m.soucis.len();
-        if let Some((code, titre)) = m.soucis.iter().max_by_key(|s| s.0.starts_with('R')) {
-            let suite = match n {
-                1 => String::new(),
-                n => format!(" et {} autre{}", n - 1, if n > 2 { "s" } else { "" }),
-            };
-            out.push(vec![(
-                format!(
-                    "  ⚠ {} ({code}){suite} : `sudo ruche doctor`",
-                    printable(titre)
-                ),
-                if graves > 0 { ROUGE } else { JAUNE },
-            )]);
+        if let Some((t, style)) = soucis(m) {
+            out.push(vec![(format!("  ⚠ {t} : `sudo ruche doctor`"), style)]);
         }
         let mut l = vec![mot("  CPU "), (v.cpu.map_or("-".into(), pour_cent), BOLD)];
         if let Some(h) = a.machine {
@@ -317,7 +302,7 @@ fn entete(v: &Vue, a: &Autour<'_>) -> Vec<Ligne> {
     }
     un.push((format!("   {heure}"), DIM));
     out.insert(0, un);
-    for n in a.noeuds.iter().filter(|n| n["ici"] != true) {
+    for n in a.noeuds {
         let nom = printable(text(&n["nom"]));
         let mut l = vec![(nom, BOLD), mot("   ")];
         l.push(match (n["presente"] == true, n["vue_il_y_a"].as_u64()) {
@@ -328,6 +313,7 @@ fn entete(v: &Vue, a: &Autour<'_>) -> Vec<Ligne> {
             (false, Some(s)) => (format!("absente depuis {}", duree(s)), JAUNE),
             (false, None) => ("absente".into(), JAUNE),
         });
+        l.extend(la_bas(n));
         out.push(l);
     }
     out
@@ -512,10 +498,76 @@ async fn historique(api: &ApiClient, cle: &str) -> Option<Historique> {
     serde_json::from_value(v.ok()?).ok()
 }
 
-/// Les autres machines, pour l'administrateur.
-async fn noeuds(api: &ApiClient) -> Vec<Value> {
+/// Les autres machines, pour l'administrateur. `avant` : la lecture d'avant,
+/// d'où vient leur CPU.
+async fn noeuds(api: &ApiClient, avant: &[Value]) -> Vec<Value> {
     let v = lire(api, "/v1/noeuds").await.unwrap_or_default();
-    v["noeuds"].as_array().cloned().unwrap_or_default()
+    let mut l = v["noeuds"].as_array().cloned().unwrap_or_default();
+    l.retain(|n| n["ici"] != true);
+    if l.is_empty() {
+        return l;
+    }
+    let corps = Some(b"\"mesure\"".to_vec());
+    let r = api.request("POST", "/v1/noeuds/sante", corps, &[]);
+    let v = match tokio::time::timeout(PATIENCE, r).await {
+        Ok(Ok((200, b))) => serde_json::from_slice(&b).unwrap_or_default(),
+        // Ruche plus ancien, ou droits insuffisants : leur présence suffit.
+        _ => Value::Null,
+    };
+    for r in v["machines"].as_array().into_iter().flatten() {
+        if let Some(n) = l.iter_mut().find(|n| n["nom"] == r["nom"]) {
+            n["sante"] = r["reponse"].clone();
+        }
+    }
+    let cpu = |v: &Value| Some([v["cpu"][0].as_u64()?, v["cpu"][1].as_u64()?]);
+    for n in &mut l {
+        let vieux = avant.iter().find(|a| a["nom"] == n["nom"]);
+        let deux = vieux.and_then(|a| cpu(&a["sante"])).zip(cpu(&n["sante"]));
+        n["cpu"] = json!(deux.and_then(|(a, b)| occupe(a, b)));
+    }
+    l
+}
+
+/// Part occupée des processeurs entre deux relevés, de 0 à 1.
+fn occupe(avant: [u64; 2], apres: [u64; 2]) -> Option<f64> {
+    let [occupe, total] = [0, 1].map(|i| apres[i].saturating_sub(avant[i]));
+    (total > 0).then(|| occupe as f64 / total as f64)
+}
+
+/// CPU, mémoire et problèmes d'une autre machine. Un témoin n'en reçoit qu'un
+/// mot.
+fn la_bas(n: &Value) -> Ligne {
+    let s = &n["sante"];
+    let mut l = Vec::new();
+    if let Ok(m) = serde_json::from_value::<MesureMachine>(s.clone()) {
+        if let Some(c) = n["cpu"].as_f64() {
+            l.push(mot(format!("   CPU {}", pour_cent(c))));
+        }
+        let [n, max] = m.memoire;
+        l.push(mot("   mémoire "));
+        l.push((sur(n, max), plein(n, max)));
+        if let Some((t, style)) = soucis(&m) {
+            l.push((format!("   ⚠ {t}"), style));
+        }
+    }
+    match s["etat"].as_str() {
+        Some("probleme") => l.push(("   ⚠ un problème".into(), ROUGE)),
+        Some("avertissement") => l.push(("   ⚠ un avertissement".into(), JAUNE)),
+        _ => {}
+    }
+    l
+}
+
+/// Le plus grave des problèmes en cours, et combien d'autres.
+fn soucis(m: &MesureMachine) -> Option<(String, Style)> {
+    let (code, titre) = m.soucis.iter().max_by_key(|s| s.0.starts_with('R'))?;
+    let suite = match m.soucis.len() {
+        1 => String::new(),
+        n => format!(" et {} autre{}", n - 1, if n > 2 { "s" } else { "" }),
+    };
+    let style = if code.starts_with('R') { ROUGE } else { JAUNE };
+    let t = format!("{} ({}){suite}", printable(titre), printable(code));
+    Some((t, style))
 }
 
 pub(crate) async fn run(
@@ -541,15 +593,17 @@ pub(crate) async fn run(
     if !une_fois && !as_json && terminal {
         return suivre(api, ns, cle, premier).await;
     }
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (_, premiers) = tokio::join!(tokio::time::sleep(Duration::from_secs(1)), noeuds(api, &[]));
     let v = match mesures(api, ns).await {
         Ok(v) => v,
         Err(e) => return fail(e),
     };
     let mut v = vue(Some(&premier), &v);
     trier(&mut v, Tri::Nom);
-    let (noeuds, courbes) =
-        tokio::join!(noeuds(api), historique(api, cle.as_deref().unwrap_or("")));
+    let (noeuds, courbes) = tokio::join!(
+        noeuds(api, &premiers),
+        historique(api, cle.as_deref().unwrap_or(""))
+    );
     if let Some(c) = &cle {
         v.services.retain(|s| s.cle() == *c);
     }
@@ -769,7 +823,7 @@ async fn suivre(
     let mut avant = Some(premier);
     let mut s = Suivi {
         vue: vue(None, avant.as_ref().unwrap_or(&Value::Null)),
-        noeuds: noeuds(api).await,
+        noeuds: noeuds(api, &[]).await,
         courbes: None,
         ouvert,
         choisi: None,
@@ -809,7 +863,7 @@ async fn suivre(
                     }
                 }
                 if tour.is_multiple_of(5) && s.vue.machine.is_some() {
-                    s.noeuds = noeuds(api).await;
+                    s.noeuds = noeuds(api, &s.noeuds).await;
                 }
             }
             t = clavier.recv() => {
@@ -887,7 +941,11 @@ mod tests {
         let a = releve(10_000, "w1", 1_000_000);
         let mut v = vue(Some(&a), &releve(12_000, "w1", 2_000_000));
         let noeuds = [
-            json!({ "nom": "dsm01", "ici": true }),
+            json!({ "nom": "ionos", "presente": true, "aller_retour_ms": 24, "cpu": 0.03, "sante": {
+                "nom": "ionos", "coeurs": 2, "cpu": [1, 2], "memoire": [1u64 << 29, 2u64 << 30],
+                "disque": null, "charge": 0.1, "soucis": [["W1650", "mémoire pleine\u{1b}"]],
+            }}),
+            json!({ "nom": "vps", "presente": true, "sante": { "etat": "probleme" } }),
             json!({ "nom": "pc\x1b[2J", "presente": false, "vue_il_y_a": 10_800 }),
         ];
         let autour = Autour {
@@ -907,6 +965,11 @@ mod tests {
             t.contains("absente depuis 3 h") && !t.contains('\x1b'),
             "{t}"
         );
+        assert!(
+            t.contains("présente, 24 ms   CPU 3,0 %   mémoire 512 Mio/2 Gio   ⚠ mémoire"),
+            "{t}"
+        );
+        assert!(t.contains("vps   présente   ⚠ un problème"), "{t}");
         trier(&mut v, Tri::Nom);
         let t = texte(&tableau(&v, &autour));
         let l: Vec<&str> = t.lines().collect();
