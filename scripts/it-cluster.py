@@ -12,6 +12,7 @@ Demande iproute2, nftables, et ansible-playbook pour la dernière partie (sauté
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -35,12 +36,14 @@ tete, _, corps = r.partition("\r\n\r\n")
 print(corps, tete.split()[1] if tete else "000", end="")
 """
 demons = {}
+parts = {}
 serveurs = []
 # Élection en 3 s au lieu de 15, retour du maître en 1 min au lieu de 5.
 os.environ["RUCHE_TEST_ELECTION"] = "3000"
 # Sans conteneurs, ce qui répond à la place de chaque service : voir `sites`.
 SITES = {"photos": "dsm01", "blog": "pc", "vitrine": "ionos"}
-os.environ["RUCHE_TEST_AMONTS"] = ",".join(f"maison/{s}=127.0.0.1" for s in SITES)
+os.environ["RUCHE_TEST_AMONTS"] = ",".join(
+    [*(f"maison/{s}=127.0.0.1" for s in SITES), "atelier/forge=127.0.0.1"])
 SERVEUR = """
 import http.server, sys
 class R(http.server.BaseHTTPRequestHandler):
@@ -109,7 +112,7 @@ def ruche(m, *args, code=0):
 def demarrer(m):
     d = f"{DOSSIER}/{m}"
     if not os.path.exists(d):
-        sh(f"{RUCHE} init --data {d}")
+        parts[m] = re.findall(r"RUCHE1-\S+", sh(f"{RUCHE} init --data {d}"))
     if os.path.exists(f"{d}/api.sock"):
         os.unlink(f"{d}/api.sock")
     # Son propre nom d'hôte, comme sur une vraie machine.
@@ -163,12 +166,76 @@ def dire(x):
     print(f"✓ {x}", flush=True)
 
 
+TETE = 'api = "ruche/v1"\nkind = "{}"\nname = "{}"\nnamespace = "{}"\n'
+
+
+def espace(nom):
+    return (TETE.format("namespace", nom, "plateforme")
+            + 'registres = ["docker.io"]\ndomaines = ["example.org"]\nports_tcp = 2\n[images]\nniveau = "compat"\n')
+
+
+def service(nom, ou, m=None):
+    return TETE.format("service", nom, ou) + (f'node = "{m}"\n' if m else "") + f"""ports = [8080]
+[image]
+ref = "docker.io/x/y@sha256:{"0" * 64}"
+[resources]
+cpu = "1"
+memory = "64Mi"
+[probe]
+tcp = true
+port = 8080
+"""
+
+
+def porte(nom, ou, vers=None):
+    """Un site en clair, ou un port `tls` vers le service `vers`."""
+    ecoute = 'type = "tls"\nsources = ["10.0.0.0/8"]' if vers else 'type = "https"\nchemin = "/"\nhttp = "clair"'
+    return TETE.format("porte", nom, ou) + f"""[ecoute]
+{ecoute}
+hote = "{nom}.example.org"
+[vers]
+service = "{vers or nom}"
+port = 8080
+"""
+
+
+def appliquer(m, *objets):
+    for o in objets:
+        with open(f"{DOSSIER}/objet.toml", "w", encoding="utf-8") as f:
+            f.write(o)
+        ruche(m, "apply", "-f", f"{DOSSIER}/objet.toml")
+
+
+def ouvert(m, port):
+    return f":{port} " in dans(m, "ss -Hltn")
+
+
+def chacune_les_siens():
+    """dsm01 et le PC ont déjà leurs services, et le même port pour l'un d'eux."""
+    for m, ou, nom in [("dsm01", "maison", "photos"), ("pc", "atelier", "forge")]:
+        sh(" ".join([*commande(m), "unlock"]), entree=f"{parts[m][0]}\n{parts[m][2]}\n")
+        socle = TETE.format("policy", "socle", "plateforme") + "hsts = false\n"
+        appliquer(m, socle, espace(ou), service(nom, ou), porte(nom, ou), porte(f"{nom}-tls", ou, nom))
+        attendre(f"30010 ouvert sur {m}", lambda: ouvert(m, 30010))
+
+
 def relier():
+    chacune_les_siens()
     carte = ruche("dsm01", "node", "carte").strip()
     for m in ["pc", "ionos"]:
         temoin = ["--temoin"] if m == "ionos" else []
         ruche("dsm01", "node", "add", m, ruche(m, "node", "carte").strip(), *temoin)
-        ruche(m, "join", carte)
+        if m == "pc":
+            refus = subprocess.run([*commande(m), "join", carte], capture_output=True, text=True, check=False)
+            assert refus.returncode and "30010" in refus.stderr, refus
+            # Le remède affiché ; en attendant, rien n'a changé.
+            assert ouvert(m, 30010)
+            ruche(m, "delete", "porte", "forge-tls", "-n", "atelier")
+            appliquer(m, porte("forge-prive", "atelier", "forge"))
+            attendre("un autre port", lambda: ouvert("pc", 30011))
+        dit = ruche(m, "join", carte)
+        assert m != "pc" or "1 service" in dit, dit
+    dire("le PC arrive avec son service ; un port pris des deux côtés est refusé, puis changé")
     for m in ADRESSES:
         voit(m, *ADRESSES)
     # Les liens se rouvrent une fois, une seconde environ, juste après l'inscription.
@@ -207,43 +274,19 @@ def sites():
     """Un site par machine, demandé par chacune des trois entrées."""
     for m in ADRESSES:
         serveurs.append(subprocess.Popen(["ip", "netns", "exec", P + m, sys.executable, "-c", SERVEUR, m]))
-    tete = 'api = "ruche/v1"\nkind = "{}"\nname = "{}"\nnamespace = "{}"\n'
-    objets = [tete.format("policy", "socle", "plateforme") + "hsts = false\n",
-              tete.format("namespace", "maison", "plateforme")
-              + 'registres = ["docker.io"]\ndomaines = ["example.org"]\n[images]\nniveau = "compat"\n']
     for site, m in SITES.items():
-        objets.append(tete.format("service", site, "maison") + f"""node = "{m}"
-ports = [8080]
-[image]
-ref = "docker.io/x/y@sha256:{"0" * 64}"
-[resources]
-cpu = "1"
-memory = "64Mi"
-[probe]
-tcp = true
-port = 8080
-""")
-        objets.append(tete.format("porte", site, "maison") + f"""[ecoute]
-type = "https"
-hote = "{site}.example.org"
-chemin = "/"
-http = "clair"
-[vers]
-service = "{site}"
-port = 8080
-""")
-    for o in objets:
-        with open(f"{DOSSIER}/objet.toml", "w", encoding="utf-8") as f:
-            f.write(o)
-        ruche("dsm01", "apply", "-f", f"{DOSSIER}/objet.toml")
+        appliquer("dsm01", service(site, "maison", m), porte(site, "maison"))
     # De dehors, seule ionos est joignable ; à la maison, les trois.
     dans("net", "ip addr add 203.0.113.66/24 dev internet")
     for ns, entrees, visiteur in [("net", ["ionos"], "203.0.113.66"), ("box", ADRESSES, None)]:
         for e in entrees:
-            for site, m in SITES.items():
+            for site, m in [*SITES.items(), ("forge", "pc")]:
                 ici = visiteur or ("203.0.113.2" if e == "ionos" else "192.168.50.1")
                 attendu = f"{m} pour {ici} 200"
                 attendre(f"{site} par {e}", lambda: demander(ns, ADRESSES[e], site) == attendu)
+    # Une porte `tls` garde son port, ouvert partout.
+    for m in ADRESSES:
+        attendre(f"ports des deux portes sur {m}", lambda m=m: ouvert(m, 30010) and ouvert(m, 30011))
     dire("chaque site répond par chaque entrée, dsm01 et le PC restant cachés derrière la box")
     # Cachée, ionos ne sert plus Internet, mais reste reliée.
     ruche("dsm01", "node", "entree", "ionos", "non")
@@ -319,6 +362,10 @@ def ansible():
     for m in ["pc", "ionos"]:
         ruche("dsm01", "node", "evict", m)
         attendre(f"{m} seule", lambda m=m: "seule" in ruche(m, "node"))
+    # Sorti, le PC a retrouvé ses services ; le cluster garde les siens.
+    assert "forge" in ruche("pc", "status")
+    for quoi, nom in [("porte", "forge"), ("porte", "forge-prive"), ("service", "forge")]:
+        ruche("pc", "delete", quoi, nom, "-n", "atelier")
     inventaire = {"ruche": {"vars": {"ruche_maitre": "dsm01", "ansible_connection": "local", "ansible_become": False},
                             "hosts": {m: {"ruche_commande": " ".join(commande(m))} for m in ADRESSES}}}
     inventaire["ruche"]["hosts"]["ionos"]["ruche_temoin"] = True

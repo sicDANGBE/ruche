@@ -277,7 +277,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         state.clone(),
         local.clone(),
         audit.clone(),
-    )?;
+    )
+    .await?;
 
     let port_admin = tokio::sync::watch::Sender::new(None);
     let mut subsystems = None;
@@ -302,6 +303,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             &state,
             &keyring,
             &cluster,
+            &local,
             o.reserve.clone(),
         )?;
         machines = Some(tokio::spawn(essai));
