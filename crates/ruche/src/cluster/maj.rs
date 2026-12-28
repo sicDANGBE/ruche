@@ -22,7 +22,8 @@ use super::{APPEL, Cluster, VERSION, interne, options, suit, verrou};
 use crate::install::ordre::{self, Phase, Suivi};
 use crate::install::update::{MAX, Paquet, ecrite};
 
-/// Appel du maître : où en es-tu ? Corps : sa [`Consigne`].
+/// Appel du maître : où en es-tu ? Corps : sa [`Consigne`]. Appels et flux ont
+/// chacun leurs numéros : le flux 12 est `ADMIN`.
 pub(super) const ETAT: u8 = 12;
 /// Appel du maître : passe à cette version. Corps : un [`Paquet`].
 pub(super) const ORDRE: u8 = 13;
