@@ -48,7 +48,12 @@ impl<'d> Lecteur<'d> {
         };
         depot.sans_verrou.store(false, Ordering::Relaxed);
         if depot.verrou.is_none() {
-            match Verrou::poser(depot.support.clone(), depot.cles.clone(), depot.rythme) {
+            match Verrou::poser(
+                depot.support.clone(),
+                depot.cles.clone(),
+                depot.rythme,
+                depot.jeton.as_ref(),
+            ) {
                 Ok(verrou) => lecteur.verrou = Some(verrou),
                 Err(_) => lecteur.perdre_verrou(),
             }

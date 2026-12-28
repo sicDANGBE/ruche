@@ -59,8 +59,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - **Les vieilles copies partent seules** : Ruche garde 7 jours, 4 semaines et 6 mois de copies pour
   chaque service, et toujours la dernière complète. Ce qu'il retire reste 30 jours dans la `corbeille`
   du dépôt et peut être remis. Si une copie rétrécit de plus de moitié, plus rien n'est retiré pour ce
-  service jusqu'à `ruche sauvegarde accepter <service>`. Au premier ménage, les copies déjà
-  accumulées suivent la même règle.
+  service jusqu'à `ruche sauvegarde accepter <service>`, qui montre d'abord ce que vous acceptez ; de
+  même si ses données sont abîmées. Une horloge qui saute ne vide pas la corbeille. `ruche status` dit
+  quand le ménage n'y arrive plus. Au premier ménage, les copies déjà accumulées suivent la même règle.
   [Référence](docs/reference-sauvegarde.md#le-ménage-des-vieilles-copies).
 - `ruche sauvegarde` montre où en sont les copies de chaque service, et `ruche sauvegarde lister`
   celles d'un service. `ruche apply` (`W0245`) et `ruche status` préviennent quand un service a des

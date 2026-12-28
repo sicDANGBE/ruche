@@ -440,7 +440,9 @@ fn cleanup_runs_under_the_same_filter() {
         assert!(debut.elapsed() < Duration::from_secs(120), "pas de ménage");
         std::thread::sleep(Duration::from_millis(500));
     }
-    assert_eq!(compter("corbeille"), 1);
+    // Un dossier, et ce que le ménage note pour le suivant.
+    assert_eq!(compter("corbeille"), 2);
+    assert_eq!(compter("corbeille/.etat"), 1);
     let mot = s.avec_parts(&["sauvegarde", "cle"]);
     restic(&depot, mot.trim(), &["check", "--read-data"]);
     let lu = restic(&depot, mot.trim(), &["dump", "latest", "/v/page"]);

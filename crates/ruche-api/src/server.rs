@@ -543,6 +543,10 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (Method::POST, ["acces"]) => crate::acces::ouvrir(ctx, id, req).await,
         (Method::GET, ["status"]) => {
             let services = crate::services::overview(ctx, id).await;
+            let menage = match authorize(id, Verb::Read, Kind::Disque, &platform()) {
+                Decision::Allow => ctx.sauvegardes.menage(),
+                Decision::Deny(_) => vec![],
+            };
             json_body(
                 StatusCode::OK,
                 json!({
@@ -553,6 +557,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                     "reprise": ctx.sealer.reprise(),
                     "entree": ctx.operator.entree(),
                     "sauvegarde": ctx.noeuds.sauvegarde(),
+                    "menage": menage,
                     "remplacee": ctx.sauvegardes.remplacee() || ctx.disques.remplacee(),
                     "exposes": crate::secret::exposed(ctx, id),
                     "traces_effacables": crate::debug::erasable(ctx, id),
@@ -574,7 +579,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             let (Ok(ns), Ok(name)) = (ns.join("/").parse(), name.parse()) else {
                 return error(StatusCode::BAD_REQUEST, "namespace ou nom invalide", None);
             };
-            crate::sauvegarde::accept_smaller(ctx, id, ns, name).await
+            crate::sauvegarde::accept_smaller(ctx, id, ns, name, req).await
         }
         (Method::GET, ["sauvegarde"]) => crate::restaurer::table(ctx, id),
         (Method::GET, ["sauvegarde", "copies", ns @ .., name]) if !ns.is_empty() => {

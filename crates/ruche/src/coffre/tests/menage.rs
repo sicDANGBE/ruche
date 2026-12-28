@@ -199,7 +199,11 @@ async fn shrunk_by_half_waits_for_someone_to_accept() {
     let site = cle_de("site");
     e.fichiers("site", "").await;
     e.fichiers("autre", "").await;
-    assert_eq!(e.coffre.accepter_petite(&site).unwrap_err().code, "R1724");
+    let refus = |s: &str, vues: &[String]| {
+        let r = e.coffre.accepter_petite(&cle_de(s), vues);
+        assert_eq!(r.unwrap_err().code, "R1724");
+    };
+    refus("site", &[]);
     let appel = e.coffre.menages.appeler("coffre");
     e.copier("site").await.unwrap();
     e.copier("autre").await.unwrap();
@@ -222,14 +226,36 @@ async fn shrunk_by_half_waits_for_someone_to_accept() {
     assert!(e.dit().contains("accepter site -n m"));
     // Gardé malgré un redémarrage.
     assert_eq!(e.presse().alertes(), alertes);
-    assert_eq!(
-        e.coffre.accepter_petite(&cle_de("autre")).unwrap_err().code,
-        "R1724"
-    );
-    Sauvegardes::accepter_petite(&*e.coffre, &site).unwrap();
+    refus("autre", &[]);
+    // Rien n'est accepté sans avoir été montré.
+    refus("site", &[]);
+    refus("site", &[dite.replace("0,9", "0,8")]);
+    let lignes = e.coffre.tableau();
+    let vues = lignes.iter().find_map(|l| l["copies"][0].get("a_accepter"));
+    let vues: Vec<String> = serde_json::from_value(vues.unwrap().clone()).unwrap();
+    Sauvegardes::accepter_petite(&*e.coffre, &site, &vues).unwrap();
     assert!(e.coffre.alertes().is_empty());
     e.attendre_combien(2 + 2).await;
     e.relire().await;
+
+    // Un ménage commencé avant l'accord finit après : l'alerte ne revient pas.
+    let appel = e.coffre.menages.appeler("coffre");
+    let petite = |apres| super::super::menage::Range {
+        petites: vec![super::super::menage::Petite {
+            service: "m/site".into(),
+            avant: (1, 5000),
+            apres: (apres, 100),
+        }],
+        ..Default::default()
+    };
+    e.coffre.menage_fini("coffre", Ok(petite(2)));
+    assert!(e.coffre.alertes().is_empty());
+    let bientot = SystemTime::now() + JOUR;
+    let bientot = bientot.duration_since(std::time::UNIX_EPOCH).unwrap();
+    e.coffre
+        .menage_fini("coffre", Ok(petite(bientot.as_secs())));
+    assert_eq!(e.coffre.alertes().len(), 1);
+    drop(appel);
 }
 
 /// Remonté ailleurs, ce serveur ne touche plus à ces copies.
@@ -250,4 +276,150 @@ async fn copies_taken_over_elsewhere_are_not_cleaned() {
     }
     assert!(e.dit().contains("R1713"), "{}", e.dit());
     assert_eq!(e.combien().await, 11);
+}
+
+impl Essais {
+    async fn attendre_note(&self, quoi: &str) -> String {
+        for _ in 0..200 {
+            let dit = self.dit();
+            if dit.contains(quoi) {
+                return dit;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("pas de {quoi} : {}", self.dit());
+    }
+}
+
+/// Un ménage tué laisse un verrou exclusif : la copie suivante ne l'attend pas, même
+/// après un redémarrage. Celui d'une autre machine compte toujours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_cleanup_never_blocks_the_next_copy() {
+    let mut e = Essais::avec_menage().await;
+    e.fichiers("site", "").await;
+    e.copier("site").await.unwrap();
+    let locks = e.depot().join("locks");
+    let voler = async |e: &Essais, jeton: Option<ruche_coffre::Jeton>| {
+        // Le verrou d'un ménage en cours, gardé comme s'il avait été tué.
+        let mut depot = e.ouvrir().await;
+        jeton.into_iter().for_each(|j| depot.signer(j));
+        let regle = ruche_coffre::Regle::new("personne");
+        let tri = depot.a_garder(regle, SystemTime::now()).unwrap();
+        let bornes = ruche_coffre::Bornes {
+            temps: JOUR,
+            recrits: 0,
+        };
+        let mut vole = None;
+        // Le ménage du démon a pu commencer : attendre qu'il finisse.
+        while vole.is_none() {
+            let _ = depot.menage(&tri, bornes, &mut || {
+                let f = std::fs::read_dir(&locks).unwrap().next().unwrap().unwrap();
+                vole.get_or_insert((f.path(), std::fs::read(f.path()).unwrap()));
+                std::ops::ControlFlow::Break(())
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (ou, quoi) = vole.unwrap();
+        std::fs::write(ou, quoi).unwrap();
+    };
+    let (jeton, tenu) = e.coffre.jetons.donner().unwrap();
+    voler(&e, Some(jeton.clone())).await;
+    // Tant qu'il tourne, il compte.
+    let r = e.copier("site").await.unwrap_err();
+    assert!(r.texte.contains("réservé"), "{r}");
+    drop(tenu);
+    e.copier("site").await.unwrap();
+    assert_eq!(std::fs::read_dir(&locks).unwrap().count(), 0);
+    // Le démon aussi a été tué.
+    voler(&e, Some(e.coffre.jetons.donner().unwrap().0)).await;
+    e.coffre = e.presse();
+    e.copier("site").await.unwrap();
+    let ailleurs = ruche_coffre::Jeton {
+        installation: "ailleurs".into(),
+        ..jeton
+    };
+    for jeton in [Some(ailleurs), None] {
+        voler(&e, jeton).await;
+        assert!(e.copier("site").await.is_err());
+        let f = std::fs::read_dir(&locks).unwrap().next().unwrap().unwrap();
+        std::fs::remove_file(f.path()).unwrap();
+    }
+}
+
+/// Un bloc abîmé : le service est nommé, et le remède du guide lève l'alerte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_data_is_told_until_a_copy_heals_it() {
+    let e = Essais::avec_menage().await;
+    e.fichiers("site", "").await;
+    let appel = e.coffre.menages.appeler("coffre");
+    let page = e.hote.volumes.join("v/page");
+    let motif = |n: u32| {
+        (0..n)
+            .flat_map(|i| (i * n).to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    std::fs::write(e.hote.volumes.join("v/garde"), motif(20_000)).unwrap();
+    std::fs::write(&page, motif(60_000)).unwrap();
+    e.copier("site").await.unwrap();
+    let data = walk(&e.depot().join("data"));
+    let gros = data.iter().max_by_key(|f| f.metadata().unwrap().len());
+    let gros = gros.unwrap().clone();
+    std::fs::write(&page, motif(50_000)).unwrap();
+    e.copier("site").await.unwrap();
+    let mut octets = std::fs::read(&gros).unwrap();
+    octets.iter_mut().step_by(100).for_each(|o| *o ^= 1);
+    std::fs::write(&gros, octets).unwrap();
+    drop(appel);
+    let dit = e.attendre_note("R1741").await;
+    assert!(dit.contains("lancer site -n m"), "{dit}");
+    assert!(e.coffre.alertes()["m/site"][0].contains("abîmées"));
+    assert_eq!(e.combien().await, 2);
+    // Le ménage refait après cette copie voit qu'elle a tout renvoyé.
+    e.copier("site").await.unwrap();
+    e.attendre_combien(1).await;
+    for _ in 0..100 {
+        if e.dit() == "null" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(e.dit(), "null");
+    e.relire().await;
+}
+
+fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let entrees = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path());
+    entrees
+        .flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] })
+        .collect()
+}
+
+/// Ce que `ruche status` dit : une panne, un dépôt occupé depuis longtemps, l'état de
+/// Ruche. Un disque qui n'est plus déclaré se tait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_tells_what_lasts() {
+    let mut e = Essais::avec_menage().await;
+    let hier = SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let maintenant = hier.unwrap().as_secs();
+    let mut pannes = |disque: &str, note: serde_json::Value| {
+        let notes = serde_json::json!({ disque: note });
+        let octets = serde_json::to_vec(&notes).unwrap();
+        e.local.ecrire("coffre/menage", &octets).unwrap();
+        e.coffre = e.presse();
+        Sauvegardes::menage(&*e.coffre)
+    };
+    let panne = |code: &str, il_y_a: u64| serde_json::json!({ "dit": "la cause", "code": code, "depuis": maintenant - il_y_a });
+    assert_eq!(pannes("coffre", panne("R1741", 0)).len(), 1);
+    assert!(pannes("coffre", panne("R1740", 3600)).is_empty());
+    let dit = pannes("coffre", panne("R1740", 25 * 3600));
+    assert_eq!(dit, ["ménage des copies sur « coffre » : la cause"]);
+    assert!(pannes("parti", panne("R1741", 0)).is_empty());
+    let petite = |s: &str| {
+        serde_json::json!({ "petites": [
+            { "service": s, "avant": [1, 5000], "apres": [2, 100] },
+        ] })
+    };
+    assert!(pannes("coffre", petite("m/site")).is_empty());
+    let dit = pannes("coffre", petite("ruche/machine"));
+    assert!(dit[0].contains("accepter machine -n ruche"), "{dit:?}");
 }

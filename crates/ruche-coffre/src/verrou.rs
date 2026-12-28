@@ -2,6 +2,7 @@
 //! d'effacer pendant que nous écrivons. Copies et lectures en posent un partagé ; le
 //! ménage, un exclusif.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::ErrorKind;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -12,10 +13,13 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::chiffre::Cles;
-use crate::fichier::{MAX_PETIT, ranger, relire, sur};
+use crate::fichier::{MAX_PETIT, noms, ranger, relire, sur};
 use crate::{CoffreError, Empreinte, Support};
 
 const DOSSIER: &str = "locks";
+/// Verrous datés du futur : quand nous les avons vus pour la première fois. Loin des
+/// dossiers que restic lit.
+const VUS: &str = "corbeille/.verrous";
 /// Passé cet âge, un verrou ne compte plus, pour restic comme pour nous.
 const PERIME: Duration = Duration::from_secs(30 * 60);
 /// Nous renouvelons le nôtre à cet âge.
@@ -34,6 +38,52 @@ struct FichierVerrou {
     username: String,
     #[serde(default)]
     pid: i64,
+    /// Le nôtre dit qui l'a posé. restic n'y regarde pas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ruche: Option<Marque>,
+}
+
+/// Processus qui a posé un verrou.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Marque {
+    installation: String,
+    lancement: String,
+    numero: u64,
+}
+
+/// Ce qui permet de reconnaître un verrou laissé par un des nôtres, tué.
+///
+/// Un numéro de processus ne le dirait pas : il se répète d'un espace de processus à
+/// l'autre, et après un redémarrage. Celui qui lance les processus les numérote donc
+/// lui-même, et dit lesquels tournent encore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Jeton {
+    /// Tirée au hasard une fois pour toutes : aucune autre machine ne l'a.
+    pub installation: String,
+    /// Tiré au hasard à chaque démarrage de celui qui lance. Aucun processus ne survit
+    /// au sien.
+    pub lancement: String,
+    /// Numéro de ce processus. Ils se suivent.
+    pub numero: u64,
+    /// Ceux d'avant qui tournaient encore quand celui-ci a été lancé.
+    pub vivants: BTreeSet<u64>,
+}
+
+impl Jeton {
+    fn marque(&self) -> Marque {
+        Marque {
+            installation: self.installation.clone(),
+            lancement: self.lancement.clone(),
+            numero: self.numero,
+        }
+    }
+
+    /// Vrai si ce verrou est d'un des nôtres, qui ne tourne plus.
+    fn sait_mort(&self, m: &Marque) -> bool {
+        m.installation == self.installation
+            && (m.lancement != self.lancement
+                || (m.numero < self.numero && !self.vivants.contains(&m.numero)))
+    }
 }
 
 /// Nom de cette machine, pour l'information.
@@ -88,11 +138,23 @@ struct Tenue {
     cles: Arc<Cles>,
     rythme: Rythme,
     exclusif: bool,
+    marque: Option<Marque>,
     /// Nom du verrou, et quand il a été posé.
     pose: Mutex<(Empreinte, Duration)>,
 }
 
 impl Tenue {
+    fn ecrire(&self) -> Result<Empreinte, CoffreError> {
+        let (support, marque) = (&*self.support, self.marque.clone());
+        ecrire(
+            support,
+            &self.cles,
+            SystemTime::now(),
+            self.exclusif,
+            marque,
+        )
+    }
+
     fn lire(&self) -> (Empreinte, Duration) {
         *self.pose.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -113,7 +175,7 @@ impl Tenue {
         if maintenant.saturating_sub(pose) < self.rythme.renouveler {
             return Ok(());
         }
-        let nom = ecrire(&*self.support, &self.cles, SystemTime::now(), self.exclusif)?;
+        let nom = self.ecrire()?;
         *self.pose.lock().unwrap_or_else(PoisonError::into_inner) = (nom, maintenant);
         // Au pire l'ancien se périme tout seul.
         let _ = self.support.effacer(&format!("{DOSSIER}/{ancien}"));
@@ -142,8 +204,9 @@ impl Verrou {
         support: Arc<dyn Support>,
         cles: Arc<Cles>,
         rythme: Rythme,
+        jeton: Option<&Jeton>,
     ) -> Result<Self, CoffreError> {
-        Self::poser_ainsi(support, cles, rythme, false)
+        Self::poser_ainsi(support, cles, rythme, jeton, false)
     }
 
     /// Pose un verrou exclusif, sauf si un autre programme se sert du dépôt, ne
@@ -152,28 +215,34 @@ impl Verrou {
         support: Arc<dyn Support>,
         cles: Arc<Cles>,
         rythme: Rythme,
+        jeton: Option<&Jeton>,
     ) -> Result<Self, CoffreError> {
-        Self::poser_ainsi(support, cles, rythme, true)
+        Self::poser_ainsi(support, cles, rythme, jeton, true)
     }
 
     fn poser_ainsi(
         support: Arc<dyn Support>,
         cles: Arc<Cles>,
         rythme: Rythme,
+        jeton: Option<&Jeton>,
         exclusif: bool,
     ) -> Result<Self, CoffreError> {
         let controler = |notre: Option<Empreinte>| match exclusif {
             true => refuser_tout(&*support, &cles, SystemTime::now(), notre),
             false => refuser_exclusif(&*support, &cles, SystemTime::now()),
         };
+        enlever_morts(&*support, &cles, jeton)?;
         controler(None)?;
         let debut = horloge();
-        let nom = ecrire(&*support, &cles, SystemTime::now(), exclusif)?;
+        let marque = jeton.map(Jeton::marque);
+        let (maintenant, signe) = (SystemTime::now(), marque.clone());
+        let nom = ecrire(&*support, &cles, maintenant, exclusif, signe)?;
         let tenue = Arc::new(Tenue {
             support: support.clone(),
             cles: cles.clone(),
             rythme,
             exclusif,
+            marque,
             pose: Mutex::new((nom, debut)),
         });
         // Dès maintenant : une erreur plus bas doit enlever le fichier.
@@ -226,6 +295,7 @@ fn ecrire(
     cles: &Cles,
     maintenant: SystemTime,
     exclusif: bool,
+    ruche: Option<Marque>,
 ) -> Result<Empreinte, CoffreError> {
     let verrou = FichierVerrou {
         time: date_ecrite(maintenant)?,
@@ -237,6 +307,7 @@ fn ecrire(
         hostname: format!("{} (ruche-coffre)", machine()),
         username: "ruche-coffre".into(),
         pid: std::process::id().into(),
+        ruche,
     };
     let json = serde_json::to_vec(&verrou)
         .map_err(|_| CoffreError::Interne("verrou impossible à écrire"))?;
@@ -279,11 +350,54 @@ fn poses(support: &dyn Support, cles: &Cles) -> Result<Vec<Pose>, CoffreError> {
     Ok(poses)
 }
 
-/// Vrai si un verrou de cette date compte encore. Du futur, il compte.
-fn recent(pose: SystemTime, maintenant: SystemTime) -> bool {
-    maintenant
-        .duration_since(pose)
-        .map_or(true, |age| age <= PERIME)
+/// Enlève les verrous laissés par nos processus morts, et oublie ceux du futur qui sont
+/// partis. Ne pas y arriver n'arrête rien : ils comptent alors comme les autres.
+fn enlever_morts(
+    support: &dyn Support,
+    cles: &Cles,
+    jeton: Option<&Jeton>,
+) -> Result<(), CoffreError> {
+    let mut restent = Vec::new();
+    for p in poses(support, cles)? {
+        let marque = p.lu.as_ref().and_then(|(_, v)| v.ruche.as_ref());
+        let mort = jeton
+            .zip(marque)
+            .is_some_and(|(jeton, m)| jeton.sait_mort(m));
+        if !mort || support.effacer(&p.chemin).is_err() {
+            restent.push(p.nom);
+        }
+    }
+    for nom in noms(support, VUS).unwrap_or_default() {
+        if !restent.contains(&nom) {
+            let _ = support.effacer(&format!("{VUS}/{nom}"));
+        }
+    }
+    Ok(())
+}
+
+fn age_compte(pose: SystemTime, maintenant: SystemTime) -> Option<bool> {
+    let age = maintenant.duration_since(pose).ok()?;
+    Some(age <= PERIME)
+}
+
+/// Vrai si le fichier de ce verrou a moins de 30 minutes. S'il est du futur lui aussi,
+/// l'horloge a reculé : il compte 30 minutes à partir du moment où nous le voyons.
+/// Celui d'un programme vivant change de nom toutes les 5 minutes.
+fn fichier_recent(
+    support: &dyn Support,
+    p: &Pose,
+    maintenant: SystemTime,
+) -> std::io::Result<bool> {
+    if let Some(compte) = age_compte(support.date(&p.chemin)?, maintenant) {
+        return Ok(compte);
+    }
+    let vu = format!("{VUS}/{}", p.nom);
+    let depuis = support.date(&vu).ok();
+    if let Some(compte) = depuis.and_then(|d| age_compte(d, maintenant)) {
+        return Ok(compte);
+    }
+    let _ = support.ecrire(&vu, b"");
+    Ok(true)
 }
 
 /// Erreur s'il y a un verrou exclusif de moins de 30 minutes. Un verrou
@@ -296,17 +410,24 @@ fn refuser_exclusif(
     maintenant: SystemTime,
 ) -> Result<(), CoffreError> {
     for p in poses(support, cles)?.into_iter().filter(|p| !p.vide) {
+        let ecrite = match &p.lu {
+            Some((_, v)) if !v.exclusive => continue,
+            Some((pose, _)) => age_compte(*pose, maintenant),
+            None => None,
+        };
+        // Enlevé entre-temps, il ne compte plus ; sans date, il compte.
+        let compte = ecrite.unwrap_or_else(|| match fichier_recent(support, &p, maintenant) {
+            Err(e) => e.kind() != ErrorKind::NotFound,
+            Ok(recent) => recent,
+        });
         match p.lu {
-            Some((pose, v)) if v.exclusive && recent(pose, maintenant) => {
+            _ if !compte => {}
+            Some((_, v)) => {
                 return Err(CoffreError::Verrouille {
                     par: v.qui(),
                     depuis: v.time,
                 });
             }
-            Some(_) => {}
-            None if support
-                .date(&p.chemin)
-                .is_ok_and(|d| !recent(d, maintenant)) => {}
             None => return Err(CoffreError::VerrouAbime(p.chemin)),
         }
     }
@@ -327,13 +448,13 @@ fn refuser_tout(
         if Some(p.nom) == notre {
             continue;
         }
-        let vivant = match support.date(&p.chemin) {
+        let vivant = match fichier_recent(support, &p, maintenant) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(_) => true,
-            Ok(d) => recent(d, maintenant),
+            Ok(recent) => recent,
         };
         match p.lu {
-            Some((pose, v)) if vivant || recent(pose, maintenant) => {
+            Some((pose, v)) if vivant || age_compte(pose, maintenant) == Some(true) => {
                 return Err(CoffreError::Occupe {
                     par: v.qui(),
                     depuis: v.time,
@@ -384,7 +505,7 @@ mod tests {
                 }
                 autre => assert!(!refus && autre.is_ok(), "{date}"),
             }
-            assert_eq!(verrous(&support).len(), 1, "{date}");
+            assert_eq!(noms(&*support, DOSSIER).unwrap().len(), 1, "{date}");
         }
     }
 
@@ -412,7 +533,7 @@ mod tests {
             renouveler: Duration::from_millis(100),
             perime: Duration::from_millis(500),
         };
-        let v = Verrou::poser(support.clone(), Arc::new(cles), rythme).unwrap();
+        let v = Verrou::poser(support.clone(), Arc::new(cles), rythme, None).unwrap();
         let premier = verrous(&support);
         std::thread::sleep(Duration::from_millis(700));
         v.verifier().unwrap();
@@ -428,5 +549,80 @@ mod tests {
         assert!(matches!(v.verifier(), Err(CoffreError::VerrouPerdu)));
         drop(v);
         assert!(verrous(&support).is_empty());
+    }
+
+    fn jeton(lancement: &str, numero: u64, vivants: &[u64]) -> Jeton {
+        Jeton {
+            installation: "ici".into(),
+            lancement: lancement.into(),
+            numero,
+            vivants: vivants.iter().copied().collect(),
+        }
+    }
+
+    /// Un des nôtres, tué, ne bloque personne ; tout autre verrou reste.
+    #[test]
+    fn lock_of_our_dead_process_is_removed_at_once() {
+        let nous = jeton("b", 5, &[3]);
+        let ailleurs = Jeton {
+            installation: "ailleurs".into(),
+            ..jeton("a", 1, &[])
+        };
+        for (qui, part) in [
+            (Some(jeton("a", 9, &[])), true),
+            (Some(jeton("b", 4, &[])), true),
+            // Encore en cours, ou lancé après nous.
+            (Some(jeton("b", 3, &[])), false),
+            (Some(jeton("b", 6, &[])), false),
+            (Some(ailleurs), false),
+            (None, false),
+        ] {
+            for exclusif in [true, false] {
+                let (support, cles) = (Arc::new(Memoire::default()), Cles::neuves().unwrap());
+                let marque = qui.as_ref().map(Jeton::marque);
+                ecrire(&*support, &cles, SystemTime::now(), exclusif, marque).unwrap();
+                let cles = Arc::new(cles);
+                let r = Verrou::poser_exclusif(
+                    support.clone(),
+                    cles.clone(),
+                    Rythme::default(),
+                    Some(&nous),
+                );
+                assert_eq!(r.is_ok(), part, "{qui:?} {exclusif}");
+                drop(r);
+                assert_eq!(verrous(&support).is_empty(), part, "{qui:?} {exclusif}");
+                // Sans jeton, personne n'y touche.
+                let r = Verrou::poser(support.clone(), cles, Rythme::default(), None);
+                assert_eq!(r.is_ok(), part || !exclusif);
+            }
+        }
+    }
+
+    /// Du futur, il compte 30 minutes à partir du moment où il est vu ; renouvelé, il
+    /// compte toujours.
+    #[test]
+    fn future_lock_counts_for_30_minutes_only() {
+        let (support, cles) = (Memoire::default(), Cles::neuves().unwrap());
+        // Pour ce support, tout vient d'être écrit : posé dans un an, vu depuis hier.
+        let hier = SystemTime::now() - Duration::from_secs(24 * 3600);
+        let an = Duration::from_secs(365 * 24 * 3600);
+        let premier = ecrire(&support, &cles, hier + an, true, None).unwrap();
+        for prudent in [false, true] {
+            let refuse = |maintenant| match prudent {
+                true => refuser_tout(&support, &cles, maintenant, None).is_err(),
+                false => refuser_exclusif(&support, &cles, maintenant).is_err(),
+            };
+            assert!(refuse(hier), "horloge revenue en arrière");
+            assert!(support.date("").unwrap() > hier);
+            assert_eq!(noms(&support, VUS).unwrap(), [premier]);
+            // Son fichier, ou la note, a plus de 30 minutes.
+            let plus_tard = SystemTime::now() + PERIME + Duration::from_secs(5);
+            assert!(!refuse(plus_tard));
+        }
+        support.effacer(&format!("{DOSSIER}/{premier}")).unwrap();
+        ecrire(&support, &cles, hier + an, true, None).unwrap();
+        enlever_morts(&support, &cles, None).unwrap();
+        assert!(noms(&support, VUS).unwrap().is_empty());
+        assert!(refuser_exclusif(&support, &cles, hier).is_err());
     }
 }

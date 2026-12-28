@@ -4,8 +4,11 @@
 //! les mêmes noms que dans le dépôt, et y reste 30 jours. Remettre une copie, c'est
 //! recopier là-dessus le contenu de la corbeille.
 //!
-//! À chaque étape, les copies gardées se lisent : les paquets partent en dernier,
-//! quand plus aucun index ne les cite. Coupé n'importe où, le ménage suivant reprend.
+//! Tout ce qui peut refuser vient d'abord : contrôles, lecture de ce qui sera récrit,
+//! puis paquets et index neufs, qui ne font qu'ajouter. Alors seulement la vieille
+//! corbeille se vide, les instantanés partent, puis les index, puis les paquets,
+//! quand plus aucun index ne les cite. À chaque étape, les copies gardées se lisent.
+//! Coupé n'importe où, le ménage suivant reprend.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -14,9 +17,9 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant, SystemTime};
 
 use jiff::civil::Date;
-use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
+use crate::corbeille::{CORBEILLE, Etat, Jete, contenu, jour, vider};
 use crate::depot::INSTANTANES;
 use crate::fichier::{NIVEAU, noms, sur};
 use crate::index::{self, FichierIndex, MorceauEcrit, PAR_FICHIER, PaquetEcrit, Place, presents};
@@ -24,12 +27,8 @@ use crate::instantane::Vue;
 use crate::lecteur::Lecteur;
 use crate::lire::Vus;
 use crate::paquet::{Paquet, TAILLE, chemin, part};
-use crate::{CoffreError, Depot, Empreinte, Sorte, Support};
+use crate::{CoffreError, Depot, Empreinte, Sorte};
 
-/// Où va ce qui est retiré : hors des dossiers que restic lit.
-const CORBEILLE: &str = "corbeille";
-/// Jours entiers qu'une copie retirée y reste.
-const JOURS: i32 = 30;
 /// Morceaux rangés deux fois relus avant de se passer d'un des deux. Au-delà, les
 /// deux restent.
 const RELUS: u64 = 8 << 30;
@@ -49,6 +48,8 @@ pub struct Regle {
     pub mois: usize,
     /// Services dont une copie bien plus petite a été acceptée : sa date.
     pub acceptes: BTreeMap<String, SystemTime>,
+    /// Services dont on renonce aux données abîmées de ce paquet : [`Abime`].
+    pub renonces: BTreeSet<(String, String)>,
 }
 
 impl Regle {
@@ -60,6 +61,7 @@ impl Regle {
             semaines: 4,
             mois: 6,
             acceptes: BTreeMap::new(),
+            renonces: BTreeSet::new(),
         }
     }
 }
@@ -91,6 +93,17 @@ pub struct Retreci {
     pub octets: u64,
 }
 
+/// Paquet entier, mais dont des données utiles ne se lisent plus. Les services qui s'en
+/// servent gardent toutes leurs copies : les vieilles sont peut-être les seules bonnes.
+/// La prochaine copie renvoie ce que le service a encore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Abime {
+    /// Fichier du dépôt.
+    pub paquet: String,
+    /// Services touchés ; vide, seules des copies d'une autre origine le sont.
+    pub services: Vec<String>,
+}
+
 /// Ce que la règle dit des copies du dépôt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tri {
@@ -119,6 +132,8 @@ pub struct Bilan {
     pub retires: Vec<Retire>,
     /// Services laissés tels quels.
     pub retrecis: Vec<Retreci>,
+    /// Données utiles qui ne se lisent plus.
+    pub abimes: Vec<Abime>,
     /// Paquets rangés dans la corbeille.
     pub paquets: u64,
     /// Leur taille.
@@ -149,8 +164,9 @@ impl Depot {
     }
 
     /// Retire les copies de `tri`, et range dans la corbeille ce qui ne sert plus à
-    /// aucune autre. Refuse si quelqu'un se sert du dépôt, ou si quoi que ce soit
-    /// d'utile ne se lit pas.
+    /// aucune autre. Refuse, avant de rien retirer, si quelqu'un se sert du dépôt, si
+    /// l'horloge a sauté, si un index, un instantané ou un dossier utile ne se lit
+    /// pas, ou si un paquet manque. Des données abîmées n'arrêtent que leurs services.
     pub fn menage(
         &mut self,
         tri: &Tri,
@@ -159,29 +175,28 @@ impl Depot {
     ) -> Result<Bilan, CoffreError> {
         let jour = jour(tri.maintenant)?;
         let mut bilan = Bilan::default();
+        let debut = Instant::now();
+        let index_abime = |e| match e {
+            CoffreError::IndexAbime(_) => impossible(e),
+            e => e,
+        };
         match self.reserver() {
-            // Même un verrou ne s'écrit plus : ce qui devait partir fait de la place.
+            // Même un verrou ne s'écrit plus : ce qui devait partir fait de la place,
+            // si tout le reste se lit.
             Err(CoffreError::Support { cause, .. }) if est_plein(&cause) => {
-                self.vues().map_err(impossible)?;
-                bilan.vides = vider(&*self.support, jour, &mut || Ok(()))?;
+                self.relire_index().map_err(index_abime)?;
+                let mut menage = Menage::new(self, jour, bornes, debut, suivi);
+                let examen = menage.examiner(tri, false)?;
+                menage.purger(&examen)?;
+                bilan.vides = menage.bilan.vides;
                 self.reserver()
             }
             r => r,
         }
-        .map_err(|e| match e {
-            CoffreError::IndexAbime(_) => impossible(e),
-            e => e,
-        })?;
-        let fait = Menage {
-            depot: self,
-            jour,
-            bornes,
-            debut: Instant::now(),
-            suivi,
-            bilan,
-            index_neufs: HashSet::new(),
-        }
-        .faire(tri);
+        .map_err(index_abime)?;
+        let mut menage = Menage::new(self, jour, bornes, debut, suivi);
+        menage.bilan = bilan;
+        let fait = menage.faire(tri);
         // Le ménage est fait, même si l'index ne se relit pas : seul ce dépôt ouvert
         // ne sert plus.
         if self.rendre_reserve().is_err() {
@@ -208,11 +223,16 @@ fn sauf_plein<T>(r: Result<T, CoffreError>) -> Result<Option<T>, CoffreError> {
     }
 }
 
-/// Jour de cette date, en UTC comme tout le dépôt.
-fn jour(date: SystemTime) -> Result<Date, CoffreError> {
-    jiff::Timestamp::try_from(date)
-        .map(|t| t.to_zoned(TimeZone::UTC).date())
-        .map_err(|_| CoffreError::Interne("horloge de la machine hors limites"))
+/// Vrai si ce morceau est abîmé : il ne se lira pas mieux demain.
+fn est_abime(e: &CoffreError) -> bool {
+    match e {
+        CoffreError::Altere(_) => true,
+        // Secteur mort.
+        CoffreError::Support { cause, .. } => {
+            cause.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())
+        }
+        _ => false,
+    }
 }
 
 fn trier(vues: &[Vue], regle: Regle, maintenant: SystemTime) -> Result<Tri, CoffreError> {
@@ -234,7 +254,9 @@ fn trier(vues: &[Vue], regle: Regle, maintenant: SystemTime) -> Result<Tri, Coff
     let (mut retires, mut retrecis) = (Vec::new(), Vec::new());
     for (service, mut copies) in services {
         copies.sort_by_key(|v| Reverse((v.date, v.id)));
-        if let Some(r) = retreci(&copies, regle.acceptes.get(service)) {
+        // Un accord daté du futur cacherait tout ce qui rétrécit d'ici là.
+        let accepte = regle.acceptes.get(service).filter(|a| **a <= maintenant);
+        if let Some(r) = retreci(&copies, accepte) {
             retrecis.push(r);
             continue;
         }
@@ -314,66 +336,6 @@ fn gardees(copies: &[&Vue], regle: &Regle) -> Result<HashSet<Empreinte>, CoffreE
     Ok(garder)
 }
 
-/// Lit une place dans un paquet déjà rangé par un ménage, s'il est encore là.
-pub(crate) fn dans_la_corbeille(
-    support: &dyn Support,
-    nom: &str,
-    place: &Place,
-) -> Option<Vec<u8>> {
-    let demain = jour(SystemTime::now()).ok()?.tomorrow().ok()?;
-    (0..=i64::from(JOURS) + 2).find_map(|n| {
-        let jour = demain.checked_sub(jiff::Span::new().days(n)).ok()?;
-        let nom = format!("{CORBEILLE}/{jour}/{nom}");
-        let taille = place.taille as usize;
-        support.lire(&nom, place.debut.into(), taille).ok()
-    })
-}
-
-/// Efface de la corbeille ce qui y est depuis plus de 30 jours, et rend sa taille.
-/// Un fichier qui n'a pas un nom du dépôt n'est pas à nous.
-fn vider(
-    support: &dyn Support,
-    aujourdhui: Date,
-    pas: &mut dyn FnMut() -> Result<(), CoffreError>,
-) -> Result<u64, CoffreError> {
-    let mut vieux = BTreeSet::new();
-    for (nom, taille) in support.lister(CORBEILLE).map_err(sur(CORBEILLE))? {
-        let Some((date, reste)) = nom.split_once('/') else {
-            continue;
-        };
-        let perimee = date.parse::<Date>().is_ok_and(|d| {
-            let age = aujourdhui.since(d).map(|s| s.get_days());
-            d.to_string() == date && age.is_ok_and(|j| j > JOURS)
-        });
-        // Ce qui cite part avant ce qui est cité.
-        let ordre = match *reste.split('/').collect::<Vec<_>>() {
-            [index::DOSSIER, id] if Empreinte::lire(id).is_some() => 0,
-            [INSTANTANES, id] if Empreinte::lire(id).is_some() => 1,
-            ["data", _, id] if Empreinte::lire(id).is_some() => 2,
-            _ => continue,
-        };
-        if perimee {
-            vieux.insert((date.to_owned(), ordre, nom, taille));
-        }
-    }
-    let mut vides = 0;
-    for (_, _, nom, taille) in &vieux {
-        pas()?;
-        let nom = format!("{CORBEILLE}/{nom}");
-        match support.effacer(&nom) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            r => r.map_err(sur(&nom))?,
-        }
-        vides += taille;
-    }
-    let dates: BTreeSet<_> = vieux.iter().map(|v| &v.0).collect();
-    for date in dates {
-        let dossier = format!("{CORBEILLE}/{date}");
-        support.effacer_vides(&dossier).map_err(sur(&dossier))?;
-    }
-    Ok(vides)
-}
-
 /// Ménage en cours, sous le verrou exclusif.
 struct Menage<'a> {
     depot: &'a mut Depot,
@@ -392,9 +354,37 @@ struct Sorts {
     choisies: Vus,
     /// Paquets sans rien d'utile.
     inutiles: Vec<u32>,
-    /// Paquets utiles à moins de la moitié, le plus gros gâchis d'abord, et ce
-    /// qu'ils ont d'utile.
+    /// Paquets utiles à moins de la moitié, ou abîmés là où rien n'est utile, et ce
+    /// qu'ils ont d'utile. Les abîmés d'abord, puis le plus gros gâchis.
     a_recrire: Vec<(u32, u64)>,
+    /// Morceaux utiles qui ne se lisent nulle part, et leurs paquets.
+    malades: BTreeMap<(Empreinte, Sorte), Vec<u32>>,
+}
+
+/// Ce qu'il faut savoir avant le premier geste.
+struct Examen {
+    utiles: Vus,
+    /// Paquets sans rien d'utile.
+    inutiles: Vec<u32>,
+    a_recrire: Vec<Source>,
+    /// Paquets présents, et leur taille.
+    presents: Vec<(Empreinte, u64)>,
+    /// Ceux que rien ne cite.
+    orphelins: Vec<Empreinte>,
+    corbeille: Vec<Jete>,
+    /// Dossiers de la corbeille à vider.
+    perimes: BTreeSet<String>,
+    etat: Etat,
+    /// Tel qu'il était, et ses fichiers.
+    avant: (Etat, Vec<Empreinte>),
+}
+
+/// Paquet à récrire, dont tout ce qui est utile vient d'être lu.
+struct Source {
+    paquet: u32,
+    utile: u64,
+    /// Ses morceaux utiles, par rang dans l'index, dans l'ordre du paquet.
+    rangs: Vec<usize>,
 }
 
 /// Paquets neufs, pas encore dans un index.
@@ -407,44 +397,44 @@ struct Lot {
     octets: u64,
 }
 
-impl Menage<'_> {
+impl<'a> Menage<'a> {
+    fn new(
+        depot: &'a mut Depot,
+        jour: Date,
+        bornes: Bornes,
+        debut: Instant,
+        suivi: Suivi<'a>,
+    ) -> Self {
+        Menage {
+            depot,
+            jour,
+            bornes,
+            debut,
+            suivi,
+            bilan: Bilan::default(),
+            index_neufs: HashSet::new(),
+        }
+    }
+
     fn faire(mut self, tri: &Tri) -> Result<Bilan, CoffreError> {
         // Tout ce qui peut faire refuser vient avant le premier geste.
         let support = self.depot.support.clone();
-        self.depot.index.controler(&*support)?;
-        let vues = self.depot.vues().map_err(impossible)?;
-        let neuf = trier(&vues, tri.regle.clone(), tri.maintenant)?;
-        self.bilan.retrecis = neuf.retrecis;
-        self.bilan.retires = neuf.retires;
-        // Le dépôt a pu changer depuis le tri : ne part que ce qui était annoncé.
-        let annonces: HashSet<_> = tri.retires.iter().map(|r| r.id).collect();
-        self.bilan.retires.retain(|r| annonces.contains(&r.id));
-        let partent: HashSet<_> = self.bilan.retires.iter().map(|r| r.id).collect();
-        let restent = vues.iter().filter(|v| !partent.contains(&v.id));
-        let utiles = self.marquer(restent.map(|v| v.arbre).collect())?;
-        let sorts = self.choisir(&utiles)?;
-        // L'index en mémoire date peut-être d'hier : ses fichiers doivent encore se
-        // lire.
-        self.couvert(&utiles, &HashSet::new())?;
-        let connus: HashSet<_> = self.depot.index.paquets().iter().flatten().collect();
-        let presents = presents(&*support)?;
-        let orphelins = presents.iter().filter(|(nom, _)| !connus.contains(nom));
-        let orphelins: Vec<Empreinte> = orphelins.map(|(nom, _)| *nom).collect();
+        let mut examen = self.examiner(tri, true)?;
+        let utiles = std::mem::take(&mut examen.utiles);
+        self.noter(&mut examen)?;
+        // N'ajoute que des fichiers neufs.
+        let nom = |n: &u32| self.depot.index.paquet(*n).copied();
+        let mut perdus: HashSet<Empreinte> = examen.inutiles.iter().filter_map(nom).collect();
+        self.recrire(std::mem::take(&mut examen.a_recrire), &mut perdus)?;
+        self.couvert(&utiles, &perdus)?;
 
-        let jour = self.jour;
-        self.bilan.vides += vider(&*support, jour, &mut || self.pas())?;
+        // À partir d'ici, plus rien n'est à lire que ce qui vient de l'être.
+        self.purger(&examen)?;
         for r in 0..self.bilan.retires.len() {
             self.pas()?;
             let nom = format!("{INSTANTANES}/{}", self.bilan.retires[r].id);
             self.ranger(&nom)?;
         }
-
-        let nom = |n: u32| self.depot.index.paquet(n).copied();
-        let mut perdus: HashSet<Empreinte> =
-            sorts.inutiles.iter().copied().filter_map(nom).collect();
-        self.recrire(&sorts, &mut perdus)?;
-        drop(sorts);
-        self.couvert(&utiles, &perdus)?;
         let touches = self.oublier(&mut perdus)?;
         if let Err(e) = self.couvert(&utiles, &perdus) {
             // Ne devrait jamais arriver. Les paquets sont encore tous là : les
@@ -459,18 +449,258 @@ impl Menage<'_> {
         // Seulement maintenant, les données.
         let mut perdus: Vec<_> = perdus.into_iter().collect();
         perdus.sort_unstable();
-        for paquet in perdus.iter().chain(&orphelins) {
+        for paquet in perdus.iter().chain(&examen.orphelins) {
             self.pas()?;
             let nom = chemin(paquet);
             if self.ranger(&nom)? {
                 self.bilan.paquets += 1;
+                let presents = &examen.presents;
                 let la = presents.binary_search_by_key(paquet, |(nom, _)| *nom);
                 self.bilan.octets += la.map_or(0, |i| presents[i].1);
             }
         }
-        let reste = support.lister(CORBEILLE).map_err(sur(CORBEILLE))?;
-        self.bilan.corbeille = reste.iter().map(|(_, taille)| taille).sum();
+        self.bilan.corbeille = contenu(&*support)?.iter().map(|j| j.taille).sum();
         Ok(self.bilan)
+    }
+
+    /// Contrôle tout, choisit ce qui part, et lit ce qui sera récrit. N'écrit rien, à
+    /// part la date qui reste à confirmer.
+    fn examiner(&mut self, tri: &Tri, recrire: bool) -> Result<Examen, CoffreError> {
+        let support = self.depot.support.clone();
+        self.depot.index.controler(&*support)?;
+        let vues = self.depot.vues().map_err(impossible)?;
+        let neuf = trier(&vues, tri.regle.clone(), tri.maintenant)?;
+        self.bilan.retrecis = neuf.retrecis;
+        self.bilan.retires = neuf.retires;
+        // Le dépôt a pu changer depuis le tri : ne part que ce qui était annoncé.
+        let annonces: HashSet<_> = tri.retires.iter().map(|r| r.id).collect();
+        self.bilan.retires.retain(|r| annonces.contains(&r.id));
+
+        let avant = Etat::lire(&*support, &self.depot.cles)?;
+        let mut etat = avant.0.clone();
+        if let Err(e) = etat.avancer(self.jour) {
+            if recrire && etat != avant.0 {
+                sauf_plein(etat.ecrire(&*support, &self.depot.cles, &avant.1))?;
+            }
+            return Err(e);
+        }
+        self.reprendre_mauvais(&etat)?;
+        let mut lus = HashSet::new();
+        let (utiles, inutiles, a_recrire) = loop {
+            self.bilan.reste = false;
+            let partent: HashSet<_> = self.bilan.retires.iter().map(|r| r.id).collect();
+            let restent = || vues.iter().filter(|v| !partent.contains(&v.id));
+            let utiles = self.marquer(restent().map(|v| v.arbre).collect())?;
+            let sorts = self.choisir(&utiles)?;
+            let connus = self.depot.index.mauvais().len();
+            let sources = match recrire {
+                true => self.lire_avant(&sorts, &mut lus)?,
+                false => Vec::new(),
+            };
+            if self.depot.index.mauvais().len() > connus {
+                // D'autres places à prendre, ou d'autres services à laisser.
+                continue;
+            }
+            let retires = self.bilan.retires.len();
+            self.epargner(&sorts, restent(), &tri.regle)?;
+            if self.bilan.retires.len() == retires {
+                break (utiles, sorts.inutiles, sources);
+            }
+        };
+        etat.mauvais = self.depot.index.mauvais();
+        // L'index en mémoire date peut-être d'hier : ses fichiers doivent encore se
+        // lire.
+        self.couvert(&utiles, &HashSet::new())?;
+        let connus: HashSet<_> = self.depot.index.paquets().iter().flatten().collect();
+        let presents = presents(&*support)?;
+        let orphelins = presents.iter().filter(|(nom, _)| !connus.contains(nom));
+        let orphelins = orphelins.map(|(nom, _)| *nom).collect();
+        let corbeille = contenu(&*support)?;
+        let dates = corbeille.iter().map(|j| j.date.clone()).collect();
+        let perimes = etat.perimes(self.jour, &dates, !self.bilan.abimes.is_empty());
+        Ok(Examen {
+            utiles,
+            inutiles,
+            a_recrire,
+            presents,
+            orphelins,
+            corbeille,
+            perimes,
+            etat,
+            avant,
+        })
+    }
+
+    /// Écrit ce que le ménage et les copies suivantes doivent savoir. Le disque plein
+    /// n'y perd que du temps : ces jours-ci seront comptés plus tard.
+    fn noter(&mut self, examen: &mut Examen) -> Result<(), CoffreError> {
+        let (avant, fichiers) = &examen.avant;
+        if examen.etat == *avant {
+            return Ok(());
+        }
+        self.pas()?;
+        let depot = &*self.depot;
+        let ecrit = examen.etat.ecrire(&*depot.support, &depot.cles, fichiers);
+        self.bilan.plein |= sauf_plein(ecrit)?.is_none();
+        Ok(())
+    }
+
+    fn purger(&mut self, examen: &Examen) -> Result<(), CoffreError> {
+        let support = self.depot.support.clone();
+        let (corbeille, perimes) = (&examen.corbeille, &examen.perimes);
+        self.bilan.vides += vider(&*support, corbeille, perimes, &mut || self.pas())?;
+        Ok(())
+    }
+
+    /// Relit les morceaux trouvés abîmés les autres fois, et note ceux qui le sont
+    /// encore.
+    fn reprendre_mauvais(&mut self, etat: &Etat) -> Result<(), CoffreError> {
+        for (id, sorte, place) in self.depot.index.retrouver(&etat.mauvais) {
+            if (self.suivi)().is_break() {
+                return Err(CoffreError::Annule);
+            }
+            if !self.depot.index.est_douteux(place.paquet) {
+                self.essayer(id, sorte, place)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Vrai si ce morceau se lit à cette place. Sinon, le note.
+    fn essayer(&mut self, id: Empreinte, sorte: Sorte, place: Place) -> Result<bool, CoffreError> {
+        let depot = &mut *self.depot;
+        let support = depot.support.clone();
+        let lu = depot.lire(&depot.index, &id, (sorte, place), &mut |nom, p| {
+            support.lire(nom, p.debut.into(), p.taille as usize)
+        });
+        match lu {
+            Ok(_) => Ok(true),
+            Err(e) if est_abime(&e) => {
+                depot.index.noter_mauvais(id, sorte, place.paquet);
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Lit tout ce qui sera récrit. Un paquet dont un morceau utile est abîmé n'y est
+    /// pas. `lus` : paquets déjà lus en entier, et ce qu'ils avaient d'utile.
+    fn lire_avant(
+        &mut self,
+        sorts: &Sorts,
+        lus: &mut HashSet<(u32, u64)>,
+    ) -> Result<Vec<Source>, CoffreError> {
+        let mut sources: Vec<Source> = Vec::new();
+        let mut total = 0;
+        for (paquet, utile) in &sorts.a_recrire {
+            // Un plus petit rentrera peut-être.
+            if total + utile > self.bornes.recrits {
+                self.bilan.reste = true;
+                continue;
+            }
+            total += utile;
+            sources.push(Source {
+                paquet: *paquet,
+                utile: *utile,
+                rangs: Vec::new(),
+            });
+        }
+        if sources.is_empty() {
+            return Ok(sources);
+        }
+        let index = &self.depot.index;
+        let mut ordre = vec![u32::MAX; index.paquets().len()];
+        for (i, s) in (0..).zip(&sources) {
+            ordre[s.paquet as usize] = i;
+        }
+        for rang in 0..index.nombre() {
+            let i = ordre[index.entree(rang).2.paquet as usize];
+            if i != u32::MAX && sorts.choisies.deja(rang) {
+                sources[i as usize].rangs.push(rang);
+            }
+        }
+        let mut bonnes = Vec::with_capacity(sources.len());
+        for mut source in sources {
+            // L'autre moitié du temps est pour écrire.
+            if self.debut.elapsed() >= self.bornes.temps / 2 {
+                self.bilan.reste = true;
+                break;
+            }
+            let index = &self.depot.index;
+            source
+                .rangs
+                .sort_unstable_by_key(|r| index.entree(*r).2.debut);
+            let cle = (source.paquet, source.utile);
+            let mut bonne = true;
+            if !lus.contains(&cle) {
+                for rang in &source.rangs {
+                    if (self.suivi)().is_break() {
+                        return Err(CoffreError::Annule);
+                    }
+                    let (id, sorte, place) = self.depot.index.entree(*rang);
+                    bonne &= self.essayer(id, sorte, place)?;
+                }
+            }
+            if bonne {
+                lus.insert(cle);
+                bonnes.push(source);
+            }
+        }
+        Ok(bonnes)
+    }
+
+    /// Les services dont une copie gardée a des données illisibles gardent toutes leurs
+    /// copies, sauf si on y a renoncé.
+    fn epargner<'v>(
+        &mut self,
+        sorts: &Sorts,
+        restent: impl Iterator<Item = &'v Vue>,
+        regle: &Regle,
+    ) -> Result<(), CoffreError> {
+        self.bilan.abimes.clear();
+        if sorts.malades.is_empty() {
+            return Ok(());
+        }
+        let mut arbres: BTreeMap<&str, Vec<Empreinte>> = BTreeMap::new();
+        for v in restent {
+            // Une copie d'ailleurs n'a pas de vieilles copies à garder.
+            let sienne = v.a_nous && v.machine == regle.machine;
+            let service = if sienne { &v.service[..] } else { "" };
+            arbres.entry(service).or_default().push(v.arbre);
+        }
+        let mut touches: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (service, pile) in arbres {
+            let mut vus = Vus::default();
+            let mut atteints: BTreeSet<u32> = BTreeSet::new();
+            self.suivre(pile, |index, id, sorte| {
+                if let Some(paquets) = sorts.malades.get(&(*id, sorte)) {
+                    atteints.extend(paquets);
+                }
+                let rang = index.rang(id, sorte).map(|(rang, _)| rang);
+                let neuf = rang.is_some_and(|r| !vus.deja(r));
+                rang.into_iter().for_each(|r| vus.noter(r));
+                neuf
+            })?;
+            for n in atteints {
+                let nom = self.depot.index.paquet(n).map(chemin);
+                let nom = nom.unwrap_or_default();
+                if !regle.renonces.contains(&(service.to_owned(), nom.clone())) {
+                    let siens = touches.entry(nom).or_default();
+                    siens.insert(service.to_owned());
+                }
+            }
+        }
+        for (paquet, mut services) in touches {
+            services.remove("");
+            self.bilan
+                .retires
+                .retain(|r| !services.contains(&r.service));
+            self.bilan.abimes.push(Abime {
+                paquet,
+                services: services.into_iter().collect(),
+            });
+        }
+        Ok(())
     }
 
     /// Avant chaque geste : le verrou tient, et personne ne demande l'arrêt.
@@ -495,12 +725,10 @@ impl Menage<'_> {
 
     /// Suit les arbres des copies gardées, et note le premier rang de chaque morceau
     /// dont elles ont besoin.
-    fn marquer(&mut self, mut pile: Vec<Empreinte>) -> Result<Vus, CoffreError> {
+    fn marquer(&mut self, pile: Vec<Empreinte>) -> Result<Vus, CoffreError> {
         let mut utiles = Vus::default();
         let mut absent = None;
-        let depot = &*self.depot;
-        let mut lecteur = Lecteur::new(depot)?;
-        let mut noter = |id: &Empreinte, sorte| match depot.index.rang(id, sorte) {
+        self.suivre(pile, |index, id, sorte| match index.rang(id, sorte) {
             None => {
                 absent = Some(*id);
                 false
@@ -510,7 +738,23 @@ impl Menage<'_> {
                 utiles.noter(rang);
                 true
             }
-        };
+        })?;
+        match absent {
+            Some(id) => Err(impossible(CoffreError::Inconnu(id))),
+            None => Ok(utiles),
+        }
+    }
+
+    /// Passe à `noter` chaque morceau de ces arbres, et suit les arbres pour lesquels il
+    /// répond vrai.
+    fn suivre(
+        &mut self,
+        mut pile: Vec<Empreinte>,
+        mut noter: impl FnMut(&index::Index, &Empreinte, Sorte) -> bool,
+    ) -> Result<(), CoffreError> {
+        let depot = &*self.depot;
+        let mut lecteur = Lecteur::new(depot)?;
+        let mut noter = |id: &Empreinte, sorte| noter(&depot.index, id, sorte);
         pile.retain(|arbre| noter(arbre, Sorte::Arbre));
         while let Some(id) = pile.pop() {
             if (self.suivi)().is_break() {
@@ -529,10 +773,7 @@ impl Menage<'_> {
                 }
             }
         }
-        match absent {
-            Some(id) => Err(impossible(CoffreError::Inconnu(id))),
-            None => Ok(utiles),
-        }
+        Ok(())
     }
 
     /// Choisit une place pour chaque morceau utile, et trie les paquets.
@@ -559,16 +800,30 @@ impl Menage<'_> {
         })?;
         let mut lecteur = Lecteur::new(depot)?;
         let mut relus = 0;
+        let mut malades: BTreeMap<(Empreinte, Sorte), Vec<u32>> = BTreeMap::new();
+        let mut mauvais = Vec::new();
         chaque_utile(index, utiles, |rangs| {
             let plusieurs = rangs.len() > 1;
-            let mut sains: Vec<usize> = rangs
+            let entiers: Vec<usize> = rangs
                 .filter(|r| !index.est_douteux(index.entree(*r).2.paquet))
                 .collect();
+            let bon = |r: &usize| {
+                let (id, sorte, place) = index.entree(*r);
+                !index.est_mauvais(&id, sorte, place.paquet)
+            };
+            let mut sains: Vec<usize> = entiers.iter().copied().filter(bon).collect();
             let mut garder = |rang: usize| {
                 let place = index.entree(rang).2;
                 choisies.noter(rang);
                 choisi[place.paquet as usize] += part(&place);
             };
+            let (id, sorte, _) = index.entree(entiers[0]);
+            let paquet = |r: &usize| index.entree(*r).2.paquet;
+            if sains.is_empty() {
+                malades.insert((id, sorte), entiers.iter().map(paquet).collect());
+                entiers.into_iter().for_each(garder);
+                return Ok(());
+            }
             if !plusieurs {
                 sains.into_iter().for_each(garder);
                 return Ok(());
@@ -589,7 +844,6 @@ impl Menage<'_> {
                 return Ok(());
             }
             // Les autres vont partir : celui-ci doit être bon.
-            let mut echec = CoffreError::Interne("morceau sans place");
             for rang in sains {
                 relus += u64::from(taille);
                 let (id, sorte, place) = index.entree(rang);
@@ -598,27 +852,47 @@ impl Menage<'_> {
                         garder(rang);
                         return Ok(());
                     }
-                    Err(e) => echec = e,
+                    Err(e) if est_abime(&e) => mauvais.push((id, sorte, place.paquet)),
+                    Err(e) => return Err(e),
                 }
             }
-            Err(impossible(echec))
+            malades.insert((id, sorte), entiers.iter().map(paquet).collect());
+            entiers.into_iter().for_each(garder);
+            Ok(())
         })?;
+        drop(lecteur);
         let paquets = (0..).zip(tailles.iter().zip(&choisi));
         // Zéro : dans aucun index.
         let paquets = paquets.filter(|(_, (taille, _))| **taille != 0);
+        let pris: HashSet<u32> = malades.values().flatten().copied().collect();
+        let connus = index.mauvais();
+        let connus = index
+            .retrouver(&connus)
+            .into_iter()
+            .map(|(_, _, p)| p.paquet);
+        let abimes: HashSet<u32> = connus.chain(mauvais.iter().map(|m| m.2)).collect();
         let (mut inutiles, mut a_recrire) = (Vec::new(), Vec::new());
         for (n, (taille, utile)) in paquets {
             if *utile == 0 {
                 inutiles.push(n);
-            } else if *utile < taille.div_ceil(2) {
+            } else if pris.contains(&n) {
+                // Seule trace de ce qui ne se lit plus : il reste tel quel.
+            } else if *utile < taille.div_ceil(2) || abimes.contains(&n) {
                 a_recrire.push((n, *utile));
             }
         }
-        a_recrire.sort_by_key(|(n, utile)| Reverse((tailles[*n as usize] - utile, *n)));
+        a_recrire.sort_by_key(|(n, utile)| {
+            let gachis = tailles[*n as usize] - utile;
+            Reverse((abimes.contains(n), gachis, *n))
+        });
+        for (id, sorte, paquet) in mauvais {
+            self.depot.index.noter_mauvais(id, sorte, paquet);
+        }
         Ok(Sorts {
             choisies,
             inutiles,
             a_recrire,
+            malades,
         })
     }
 
@@ -626,57 +900,31 @@ impl Menage<'_> {
     /// ceux-ci à `perdus` une fois les neufs relus et dans un index.
     fn recrire(
         &mut self,
-        sorts: &Sorts,
+        sources: Vec<Source>,
         perdus: &mut HashSet<Empreinte>,
     ) -> Result<(), CoffreError> {
-        let mut a_faire: Vec<(u32, u64)> = Vec::new();
-        let mut total = 0;
-        for (n, utile) in &sorts.a_recrire {
-            // Un plus petit rentrera peut-être.
-            if total + utile > self.bornes.recrits {
-                self.bilan.reste = true;
-                continue;
-            }
-            total += utile;
-            a_faire.push((*n, *utile));
-        }
-        if a_faire.is_empty() {
+        if sources.is_empty() {
             return Ok(());
         }
-        // Morceaux de ces paquets, dans l'ordre où ils y sont.
-        let mut ordre = vec![u32::MAX; self.depot.index.paquets().len()];
-        for (i, (n, _)) in (0..).zip(&a_faire) {
-            ordre[*n as usize] = i;
-        }
-        let mut morceaux = Vec::new();
-        for rang in 0..self.depot.index.nombre() {
-            let place = self.depot.index.entree(rang).2;
-            let i = ordre[place.paquet as usize];
-            if i != u32::MAX && sorts.choisies.deja(rang) {
-                morceaux.push((i, place.debut, rang));
-            }
-        }
-        morceaux.sort_unstable();
         let mut zstd = zstd::bulk::Compressor::new(NIVEAU)
             .map_err(|_| CoffreError::Interne("compression impossible"))?;
         let mut lot = Lot::default();
         let mut fait = Ok(());
-        for source in morceaux.chunk_by(|a, b| a.0 == b.0) {
+        for source in sources {
             if self.debut.elapsed() >= self.bornes.temps {
                 self.bilan.reste = true;
                 break;
             }
-            let (n, utile) = a_faire[source[0].0 as usize];
-            if lot.morceaux + source.len() > PAR_FICHIER || lot.octets >= LOT {
+            if lot.morceaux + source.rangs.len() > PAR_FICHIER || lot.octets >= LOT {
                 fait = self.finir(&mut lot, perdus);
             }
-            fait = fait.and_then(|()| self.reprendre(&mut lot, source, &mut zstd));
+            fait = fait.and_then(|()| self.reprendre(&mut lot, &source.rangs, &mut zstd));
             if fait.is_err() {
                 break;
             }
-            lot.sources.extend(self.depot.index.paquet(n));
-            lot.morceaux += source.len();
-            lot.octets += utile;
+            lot.sources.extend(self.depot.index.paquet(source.paquet));
+            lot.morceaux += source.rangs.len();
+            lot.octets += source.utile;
         }
         let fait = fait.and_then(|()| self.finir(&mut lot, perdus));
         if fait.is_err() && self.aucun_index_inconnu() {
@@ -695,11 +943,11 @@ impl Menage<'_> {
     fn reprendre(
         &mut self,
         lot: &mut Lot,
-        source: &[(u32, u32, usize)],
+        rangs: &[usize],
         zstd: &mut zstd::bulk::Compressor<'static>,
     ) -> Result<(), CoffreError> {
         let support = self.depot.support.clone();
-        for (_, _, rang) in source {
+        for rang in rangs {
             self.pas()?;
             let depot = &*self.depot;
             let (id, sorte, place) = depot.index.entree(*rang);
@@ -1090,6 +1338,11 @@ mod tests {
             assert_eq!(t.retrecis, []);
             assert!(t.retires.iter().any(|r| r.service == "essai/web"));
         }
+        // Un accord daté du futur ne cache rien.
+        let mut futur = regle.clone();
+        let an = Duration::from_secs(365 * 24 * 3600);
+        futur.acceptes.insert("essai/web".into(), maintenant + an);
+        assert_eq!(trier(&vues, futur, maintenant).unwrap().retrecis.len(), 1);
         // Mais pas si elle rétrécit encore.
         vues[1].octets = 1000;
         assert_eq!(trier(&vues, regle, maintenant).unwrap().retrecis.len(), 1);

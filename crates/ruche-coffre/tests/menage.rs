@@ -422,10 +422,41 @@ impl Contenus {
     }
 }
 
+/// Met un paquet dans la corbeille d'il y a tant de jours ; `tout` : un index et un
+/// instantané aussi.
+fn jeter(essai: &Essai, jours: u32, tout: bool) {
+    let date = jiff::Timestamp::try_from(il_y_a(jours)).unwrap();
+    let date = &date.to_string()[..10];
+    let x = Empreinte::de(b"x").to_string();
+    let data = format!("data/{}", &x[..2]);
+    for d in [&data[..], "index", "snapshots"] {
+        if tout || d == data {
+            let nom = format!("corbeille/{date}/{d}/{x}");
+            essai.support().ecrire(&nom, b"x").unwrap();
+        }
+    }
+}
+
+/// Un ménage à la date d'il y a tant de jours.
+fn menage_d_il_y_a(depot: &mut Depot, jours: u32) -> Result<Bilan, CoffreError> {
+    let tri = depot.a_garder(regle(), il_y_a(jours))?;
+    depot.menage(&tri, BORNES, &mut || ControlFlow::Continue(()))
+}
+
+/// Un ménage par semaine depuis 32 jours : ce qui est déjà dans la corbeille vieillit.
+fn vieillir(depot: &mut Depot) {
+    for jours in [32, 25, 18, 11, 4] {
+        menage_d_il_y_a(depot, jours).unwrap();
+    }
+}
+
 /// Dépôt où le ménage a de tout à faire. Rend les copies à garder, puis celles à
 /// retirer.
 fn difficile(essai: &Essai, c: &Contenus) -> ([Empreinte; 3], [Empreinte; 3]) {
     let mut depot = essai.creer();
+    jeter(essai, 32, true);
+    jeter(essai, 31, true);
+    vieillir(&mut depot);
     // Un paquet surtout inutile.
     let a = Faite::new("essai/web", 9, &c.ancienne()).poser(&mut depot);
     let seule = Faite::new("essai/seul", 700, &c.seule()).poser(&mut depot);
@@ -447,22 +478,8 @@ fn difficile(essai: &Essai, c: &Contenus) -> ([Empreinte; 3], [Empreinte; 3]) {
     support
         .ecrire(&format!("data/{}/{nom}", &nom[..2]), &orphelin)
         .unwrap();
-    // Une corbeille à vider, une à garder.
-    for jours in [31, 32, 3] {
-        let date = jiff::Timestamp::try_from(il_y_a(jours))
-            .unwrap()
-            .to_string();
-        let x = Empreinte::de(b"x").to_string();
-        let data = format!("data/{}", &x[..2]);
-        for d in ["index", "snapshots", &data] {
-            // Celle qui reste sera remise en place, et relue par restic.
-            if jours == 3 && d != data {
-                continue;
-            }
-            let nom = format!("corbeille/{}/{d}/{x}", &date[..10]);
-            support.ecrire(&nom, b"x").unwrap();
-        }
-    }
+    // Une corbeille à garder. Elle sera remise en place, et relue par restic.
+    jeter(essai, 3, false);
     ([seule, n, y], [a, m, x])
 }
 
@@ -546,6 +563,48 @@ fn cut_at_every_step_loses_nothing() {
     }
 }
 
+/// Le même dépôt, avec un bloc abîmé : où que l'on coupe, les copies de son service
+/// restent toutes, et le reste avance.
+#[test]
+fn cut_with_a_damaged_block_keeps_its_service() {
+    let modele = Essai::new();
+    let c = Contenus::new();
+    let (gardees, retirees) = difficile(&modele, &c);
+    // `commun` ouvre son paquet, où sont aussi `vieux` et `seul`.
+    let mut data = modele.fichiers("data");
+    data.sort_by_key(|f| fs::metadata(f).unwrap().len());
+    let paquet = data.pop().unwrap();
+    let mut octets = fs::read(&paquet).unwrap();
+    octets[100] ^= 1;
+    fs::write(&paquet, octets).unwrap();
+    let verifier = |essai: &Essai, ou: usize| {
+        essai.restic_ok(&["unlock", "--remove-all"]);
+        let depot = essai.ouvrir().unwrap();
+        assert!(depot.prendre(&Empreinte::de(&c.commun)).is_err());
+        assert_eq!(depot.prendre(&Empreinte::de(&c.vieux)).unwrap(), c.vieux);
+        for id in [retirees[0], retirees[1], gardees[1]] {
+            let la = essai.depot().join(format!("snapshots/{id}"));
+            assert!(la.exists(), "{ou}");
+        }
+        restaurer(essai, &gardees[0], &c.seule());
+        restaurer(essai, &gardees[2], &c.apres());
+    };
+    let etapes = epuiser(|n, essai| {
+        cp(&modele.depot(), &essai.depot());
+        let support = Arc::new(Coupe::new(&essai.depot(), n));
+        let mut depot = Depot::ouvrir(support.clone(), MOT_DE_PASSE).unwrap();
+        let _ = menage(&mut depot);
+        drop(depot);
+        verifier(essai, n);
+        let bilan = menage(&mut essai.ouvrir().unwrap()).unwrap();
+        assert_eq!(bilan.abimes.len(), 1, "{n} : {bilan:?}");
+        verifier(essai, n);
+        assert!(jete(essai, &retirees[2]), "{n}");
+        support.mort.load(Ordering::SeqCst)
+    });
+    assert!(etapes > 7, "{etapes}");
+}
+
 /// Le disque se remplit à chaque écriture possible : ce qui ne demande pas de place
 /// se fait quand même.
 #[test]
@@ -582,17 +641,18 @@ fn cleanup_works_on_a_full_disk() {
     let essai = Essai::new();
     let _disque = Monte::new(&["-t", "tmpfs", "-o", "size=6m", "essai"], &essai.depot());
     let mut depot = essai.creer();
+    let vieille = il_y_a(40);
+    let date = jiff::Timestamp::try_from(vieille).unwrap().to_string();
+    let nom = Empreinte::de(b"y").to_string();
+    let nom = format!("corbeille/{}/data/{}/{nom}", &date[..10], &nom[..2]);
+    essai.support().ecrire(&nom, &hasard(500_000, 3)).unwrap();
+    vieillir(&mut depot);
     let (gros, petit) = (hasard(3_000_000, 1), hasard(10_000, 2));
     Faite::new("a/b", 9, &[("gros", &gros), ("petit", &petit)]).poser(&mut depot);
     Faite::new("a/c", 9, &[("x", b"x")]).poser(&mut depot);
     depot.cloturer().unwrap();
     let garde = Faite::new("a/b", 1, &[("petit", &petit)]).poser(&mut depot);
     depot.cloturer().unwrap();
-    let vieille = il_y_a(40);
-    let date = jiff::Timestamp::try_from(vieille).unwrap().to_string();
-    let nom = Empreinte::de(b"y").to_string();
-    let nom = format!("corbeille/{}/data/{}/{nom}", &date[..10], &nom[..2]);
-    essai.support().ecrire(&nom, &hasard(500_000, 3)).unwrap();
     // Le reste du disque, jusqu'au dernier octet.
     let mut f = fs::File::create(essai.depot().join("bouchon")).unwrap();
     assert!(io::copy(&mut volume::Hasard(9), &mut f).is_err());
@@ -648,18 +708,7 @@ fn anything_unreadable_stops_everything() {
             Err(CoffreError::MenageImpossible(_)) => {
                 refus += 1;
                 let apres = photo(&essai.depot());
-                if ou.starts_with("data") && mal == "abîmé" {
-                    // Vu seulement en le récrivant : les instantanés sont déjà dans la
-                    // corbeille, mais aucune donnée ni aucun index n'a bougé.
-                    let a_part = |p: &BTreeMap<String, Vec<u8>>| {
-                        let mut p = p.clone();
-                        p.retain(|n, _| n.starts_with("data") || n.starts_with("index"));
-                        p
-                    };
-                    assert!(a_part(&apres) == a_part(&avant), "{ou} {mal}");
-                } else {
-                    assert!(apres == avant, "{ou} {mal}");
-                }
+                assert!(apres == avant, "{ou} {mal}");
             }
             Err(e) => panic!("{ou} {mal} : {e}"),
             // Un paquet de données abîmé sans changer de taille ne se voit qu'en le
@@ -822,37 +871,163 @@ fn stopped_cleanup_loses_nothing() {
     assert!(arrets > 5, "{arrets}");
 }
 
+/// Vrai si ce fichier est encore dans la corbeille.
+fn jete(essai: &Essai, id: &Empreinte) -> bool {
+    let nom = id.to_string();
+    let la = essai.fichiers("corbeille");
+    la.iter()
+        .any(|f| f.file_name().unwrap().to_str() == Some(&nom))
+}
+
+fn menage_dans(depot: &mut Depot, jours: u32) -> Result<Bilan, CoffreError> {
+    let tri = depot.a_garder(regle(), SystemTime::now() + JOUR * jours)?;
+    depot.menage(&tri, BORNES, &mut || ControlFlow::Continue(()))
+}
+
 #[test]
 fn trash_is_emptied_after_30_days() {
     let essai = Essai::new();
     let c = Contenus::new();
     let (_, retirees) = difficile(&essai, &c);
     let mut depot = essai.ouvrir().unwrap();
-    let suivi = &mut || ControlFlow::Continue(());
-    let bilan = menage(&mut depot).unwrap();
-    assert_eq!(bilan.vides, 6);
-    let dates = |essai: &Essai| {
-        let dates = fs::read_dir(essai.depot().join("corbeille")).unwrap();
-        dates.count()
-    };
-    assert_eq!(dates(&essai), 2);
+    assert_eq!(menage(&mut depot).unwrap().vides, 6);
     // Un fichier qui n'est pas à nous reste là où il est.
     let jour = jiff::Timestamp::now().to_string()[..10].to_owned();
     let intrus = essai.depot().join(format!("corbeille/{jour}/note.txt"));
     fs::write(&intrus, "à moi").unwrap();
-    for (jours, reste) in [(30, true), (31, false)] {
-        let maintenant = SystemTime::now() + JOUR * jours;
-        let tri = depot.a_garder(regle(), maintenant).unwrap();
-        depot.menage(&tri, BORNES, suivi).unwrap();
-        let la = essai
-            .fichiers("corbeille")
-            .iter()
-            .any(|f| f.file_name().unwrap().to_str().unwrap() == retirees[0].to_string());
-        assert_eq!(la, reste, "{jours}");
+    for jours in 1..=31 {
+        assert!(jete(&essai, &retirees[0]), "{jours}");
+        menage_dans(&mut depot, jours).unwrap();
+        assert_eq!(depot.instantanes().unwrap().instantanes.len(), 3);
     }
+    assert!(!jete(&essai, &retirees[0]));
     assert!(intrus.exists());
-    assert_eq!(essai.fichiers("corbeille").len(), 1);
     verifier(&essai);
+}
+
+/// L'horloge part en 2030, un jour ou pour de bon : la corbeille ne se vide pas
+/// d'un coup, et rien n'est retiré tant que la date n'est pas confirmée.
+#[test]
+fn a_clock_jump_empties_nothing() {
+    let essai = Essai::new();
+    let c = Contenus::new();
+    let (_, retirees) = difficile(&essai, &c);
+    let mut depot = essai.ouvrir().unwrap();
+    menage(&mut depot).unwrap();
+    let vieille = Faite::new("essai/web", 2, &c.milieu()).poser(&mut depot);
+    depot.cloturer().unwrap();
+    let restent = || essai.fichiers("snapshots").len();
+    // Aller et retour, plusieurs fois.
+    for n in 0..8 {
+        let r = menage_dans(&mut depot, 1400 + 40 * n);
+        assert!(r.is_err(), "{n} : {r:?}");
+        assert_eq!(restent(), 4, "{n}");
+        assert!(jete(&essai, &retirees[0]), "{n}");
+        // Le même jour ne confirme rien.
+        assert!(menage_dans(&mut depot, 1400 + 40 * n).is_err());
+        assert_eq!(restent(), 4, "{n}");
+    }
+    // Confirmée le lendemain : le ménage reprend, la corbeille attend encore.
+    let bilan = menage_dans(&mut depot, 1400 + 40 * 7 + 1).unwrap();
+    assert_eq!(bilan.retires.len(), 1);
+    assert!(jete(&essai, &retirees[0]) && jete(&essai, &vieille));
+    for n in 2..20 {
+        menage_dans(&mut depot, 1400 + 40 * 7 + n).unwrap();
+        assert!(jete(&essai, &retirees[0]), "{n}");
+    }
+    // L'heure revenue, tout continue.
+    menage(&mut depot).unwrap();
+    assert!(jete(&essai, &retirees[0]));
+    verifier(&essai);
+}
+
+/// Un bloc abîmé sans changer de taille : son service garde tout, les autres
+/// avancent, et une copie le renvoie.
+#[test]
+fn damaged_block_stops_its_service_only_and_can_be_sent_again() {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    let commun = hasard(300_000, 1);
+    let mut depot = essai.creer();
+    fs::write(v.join("commun"), &commun).unwrap();
+    fs::write(v.join("change"), hasard(900_000, 2)).unwrap();
+    let a = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
+    let mut data = essai.fichiers("data");
+    data.sort_by_key(|f| fs::metadata(f).unwrap().len());
+    let abime = data.pop().unwrap();
+    fs::write(v.join("change"), hasard(400_000, 3)).unwrap();
+    let b = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
+    // Un autre service, dont tout un paquet ne sert plus.
+    let x = Faite::new("a/x", 9, &[("x", &hasard(50_000, 4))]).poser(&mut depot);
+    depot.cloturer().unwrap();
+    Faite::new("a/x", 1, &[("x", b"neuf")]).poser(&mut depot);
+    depot.cloturer().unwrap();
+    let mut octets = fs::read(&abime).unwrap();
+    octets.iter_mut().step_by(1000).for_each(|o| *o ^= 1);
+    fs::write(&abime, octets).unwrap();
+
+    let dans_une_heure = SystemTime::now() + Duration::from_secs(3600);
+    let ranger = |depot: &mut Depot, jours: u32| {
+        let tri = depot
+            .a_garder(regle(), dans_une_heure + JOUR * jours)
+            .unwrap();
+        let bilan = depot.menage(&tri, BORNES, &mut || ControlFlow::Continue(()));
+        bilan.unwrap()
+    };
+    let la = |id: &Empreinte| essai.depot().join(format!("snapshots/{id}")).exists();
+    // Chaque jour, longtemps : rien du service touché ne part.
+    for jours in 0..40 {
+        let bilan = ranger(&mut depot, jours);
+        assert!(la(&a.id) && la(&b.id) && !la(&x), "{jours}");
+        assert!(abime.exists());
+        assert_eq!(bilan.paquets > 0, jours == 0, "{jours} : {bilan:?}");
+        assert_eq!(bilan.abimes.len(), 1, "{jours} : {bilan:?}");
+        assert_eq!(bilan.abimes[0].services, ["essai/web"]);
+        assert!(jete(&essai, &x), "{jours}");
+    }
+    // Y renoncer : le ménage de ce service reprend, sur une copie du dépôt.
+    let autre = Essai::new();
+    cp(&essai.depot(), &autre.depot());
+    let paquet = abime.strip_prefix(essai.depot()).unwrap();
+    let mut sans = regle();
+    let paquet = paquet.to_str().unwrap().to_owned();
+    sans.renonces.insert(("essai/web".into(), paquet));
+    let mut second = autre.ouvrir().unwrap();
+    let tri = second.a_garder(sans, dans_une_heure + JOUR * 40).unwrap();
+    let bilan = second.menage(&tri, BORNES, &mut || ControlFlow::Continue(()));
+    let bilan = bilan.unwrap();
+    assert_eq!((bilan.retires.len(), bilan.abimes.len()), (1, 0));
+    assert_eq!(bilan.retires[0].id, a.id);
+    // Le remède du guide : une copie de plus.
+    let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
+    assert!(i.nouveaux > 300_000, "{i:?}");
+    // Une seule fois.
+    let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
+    assert!(i.nouveaux < 10_000, "{i:?}");
+    let bilan = ranger(&mut depot, 41);
+    assert!(bilan.retires.len() == 3 && !abime.exists(), "{bilan:?}");
+    verifier(&essai);
+    assert!(essai.restic_ok(&["dump", "latest", "/data/commun"]) == commun);
+}
+
+/// Disque trop plein même pour le verrou : la vieille corbeille n'est vidée que si
+/// tout le reste se lit.
+#[test]
+fn full_disk_does_not_skip_the_checks() {
+    let modele = Essai::new();
+    let c = Contenus::new();
+    difficile(&modele, &c);
+    let essai = Essai::new();
+    for dossier in ["index", "snapshots"] {
+        cp(&modele.depot(), &essai.depot());
+        let mut support = Coupe::new(&essai.depot(), 0);
+        support.seule = Some(io::ErrorKind::StorageFull);
+        let mut depot = Depot::ouvrir(Arc::new(support), MOT_DE_PASSE).unwrap();
+        fs::write(&essai.fichiers(dossier)[0], "?").unwrap();
+        let avant = photo(&essai.depot());
+        assert!(menage(&mut depot).is_err());
+        assert!(photo(&essai.depot()) == avant, "{dossier}");
+    }
 }
 
 #[test]

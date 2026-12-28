@@ -156,7 +156,9 @@ reste 30 jours dans la `corbeille` du dépôt : [comment le remettre](reference-
 La place n'est rendue qu'après : surveillez-la avec `sudo ruche disque`.
 
 Si une copie fait moins de la moitié de la précédente, Ruche ne retire plus rien pour ce service et
-le dit. Vérifiez ses données, puis, si c'est voulu : `sudo ruche sauvegarde accepter base -n maison/site`.
+le dit dans `ruche status`. Vérifiez ses données, puis, si c'est voulu :
+`sudo ruche sauvegarde accepter base -n maison/site`. Même chose si des données sont abîmées :
+[que faire](reference-sauvegarde.md#quand-le-ménage-refuse).
 
 ## 4. Restaurer un service
 

@@ -390,6 +390,7 @@ async fn ouvrir(
         cle: vec![],
         generation: 0,
         attendu: None,
+        jeton: None,
     });
     e.dire(&ordre).await?;
     drop(ordre);

@@ -10,6 +10,7 @@ use std::io::ErrorKind;
 use serde::{Deserialize, Serialize};
 
 use crate::chiffre::{Cles, SURPOIDS};
+use crate::corbeille::{self, Mauvais};
 use crate::fichier::{noms, ranger, relire, sur};
 use crate::paquet;
 use crate::{CoffreError, Empreinte, Sorte, Support};
@@ -97,6 +98,8 @@ pub(crate) struct Index {
     en_attente: usize,
     /// Arbres trouvés abîmés : à réécrire s'ils reviennent.
     abimes: HashSet<Empreinte>,
+    /// Morceaux qui ne se lisent pas dans ce paquet, pourtant entier.
+    mauvais: HashSet<(Empreinte, Sorte, u32)>,
     /// Paquets absents ou coupés : leurs morceaux sont à renvoyer, mais se
     /// lisent peut-être encore.
     douteux: HashSet<u32>,
@@ -213,9 +216,12 @@ impl Index {
     /// plusieurs fois. Celles d'un paquet absent ou coupé viennent en dernier.
     pub(crate) fn places(&self, id: &Empreinte) -> impl Iterator<Item = (Sorte, Place)> {
         let (saines, douteuses) = (self.rangees(id), self.rangees(id));
+        let sain = move |(s, p): &(Sorte, Place)| {
+            !self.douteux.contains(&p.paquet) && !self.est_mauvais(id, *s, p.paquet)
+        };
         saines
-            .filter(|(_, p)| !self.douteux.contains(&p.paquet))
-            .chain(douteuses.filter(|(_, p)| self.douteux.contains(&p.paquet)))
+            .filter(sain)
+            .chain(douteuses.filter(move |sp| !sain(sp)))
     }
 
     fn rangees(&self, id: &Empreinte) -> impl Iterator<Item = (Sorte, Place)> {
@@ -246,9 +252,44 @@ impl Index {
     /// Vrai si le dépôt a déjà ce morceau dans un paquet entier. Une même suite d'octets peut être
     /// à la fois un fichier et un dossier : restic les cherche séparément.
     pub(crate) fn contient(&self, id: &Empreinte, sorte: Sorte) -> bool {
-        self.rangees(id)
-            .any(|(s, p)| s == sorte && !self.douteux.contains(&p.paquet))
-            && !(sorte == Sorte::Arbre && self.abimes.contains(id))
+        self.rangees(id).any(|(s, p)| {
+            s == sorte && !self.douteux.contains(&p.paquet) && !self.est_mauvais(id, s, p.paquet)
+        }) && !(sorte == Sorte::Arbre && self.abimes.contains(id))
+    }
+
+    /// Vrai si ce morceau ne se lit pas dans ce paquet, d'après `noter_mauvais`.
+    pub(crate) fn est_mauvais(&self, id: &Empreinte, sorte: Sorte, paquet: u32) -> bool {
+        self.mauvais.contains(&(*id, sorte, paquet))
+    }
+
+    /// Note qu'un morceau ne se lit pas dans ce paquet : le déposer encore l'écrira
+    /// ailleurs.
+    pub(crate) fn noter_mauvais(&mut self, id: Empreinte, sorte: Sorte, paquet: u32) {
+        self.mauvais.insert((id, sorte, paquet));
+    }
+
+    /// Ceux de `connus` qui sont encore dans l'index, et leur place.
+    pub(crate) fn retrouver(&self, connus: &BTreeSet<Mauvais>) -> Vec<(Empreinte, Sorte, Place)> {
+        let voulus = corbeille::paquets(connus);
+        let numeros: HashMap<u32, Empreinte> = (0..)
+            .zip(&self.paquets)
+            .filter_map(|(n, nom)| Some((n, (*nom)?)))
+            .filter(|(_, nom)| voulus.contains(nom))
+            .collect();
+        let mut trouves = Vec::new();
+        for (id, sorte, paquet) in connus {
+            let ici = self.rangees(id);
+            let ici = ici.filter(|(s, p)| s == sorte && numeros.get(&p.paquet) == Some(paquet));
+            trouves.extend(ici.map(|(s, p)| (*id, s, p)));
+        }
+        trouves
+    }
+
+    /// Morceaux notés illisibles, par paquet nommé.
+    pub(crate) fn mauvais(&self) -> BTreeSet<Mauvais> {
+        let tous = self.mauvais.iter();
+        tous.filter_map(|(id, sorte, n)| Some((*id, *sorte, *self.paquet(*n)?)))
+            .collect()
     }
 
     /// Note un arbre illisible : le déposer encore l'écrira de nouveau.

@@ -5,6 +5,7 @@ pub mod cle;
 mod etat;
 pub mod generation;
 pub mod hote;
+mod jetons;
 mod lecture;
 pub mod machine;
 mod menage;
@@ -134,7 +135,7 @@ impl Echec {
                 "rien n'a changé ; Ruche réessaie, et le ménage se fera quand le dépôt sera libre"
             }
             "R1741" => {
-                "aucune donnée n'a été effacée, et rien ne le sera tant que cela dure ; `restic check` dit ce qui ne va pas : voir « Quand le ménage refuse » dans docs/reference-sauvegarde.md"
+                "rien n'a été effacé, et rien ne le sera tant que cela dure ; si quelque chose ne se lit pas, `restic check` dit quoi : voir « Quand le ménage refuse » dans docs/reference-sauvegarde.md"
             }
             _ => "relancez : `ruche sauvegarde lancer`",
         }

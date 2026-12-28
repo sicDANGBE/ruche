@@ -938,10 +938,11 @@ pub enum SauvegardeAction {
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
     },
-    /// Accepte que la copie d'un service ait rétréci de plus de moitié.
+    /// Accepte que la copie d'un service ait rétréci de plus de moitié, ou soit abîmée.
     ///
-    /// Tant que ce n'est pas fait, ses vieilles copies ne sont plus effacées : les
-    /// données ont peut-être été perdues, et la bonne copie est alors une ancienne.
+    /// Tant que ce n'est pas fait, ses vieilles copies ne sont plus effacées : la bonne
+    /// est peut-être l'une d'elles. Montre d'abord de quoi il s'agit, et demande de
+    /// taper « accepter ».
     #[command(after_help = "Exemples :
   sudo ruche sauvegarde accepter base -n maison/site
   sudo ruche sauvegarde accepter machine -n ruche     l'état de Ruche")]

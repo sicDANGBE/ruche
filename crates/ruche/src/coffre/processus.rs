@@ -37,7 +37,9 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use ruche_coffre::{Choix, CoffreError, Copie, Depot, Instantane, NonCopie, Origine, Support};
+use ruche_coffre::{
+    Choix, CoffreError, Copie, Depot, Instantane, Jeton, NonCopie, Origine, Support,
+};
 use ruche_runtime::coffre::{DEPOT, VOLUMES, Vue, enfermer, preparer, tube};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
@@ -170,6 +172,8 @@ pub struct Ouvrir {
     pub generation: u64,
     /// Identité du dépôt déjà écrit sur ce disque.
     pub attendu: Option<String>,
+    /// Signe les verrous, et reconnaît ceux de nos morts.
+    pub jeton: Option<Jeton>,
 }
 
 impl Drop for Ouvrir {
@@ -618,7 +622,7 @@ pub(super) fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<D
         }
         r => r,
     };
-    let depot = match ouvert {
+    let mut depot = match ouvert {
         Ok(d) => d,
         Err(CoffreError::Absent | CoffreError::MotDePasse) => {
             return Err(mauvais_disque(&place.nom));
@@ -628,6 +632,7 @@ pub(super) fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<D
     if o.attendu.as_ref().is_some_and(|id| id != depot.id()) {
         return Err(mauvais_disque(&place.nom));
     }
+    o.jeton.iter().for_each(|j| depot.signer(j.clone()));
     let lue = match support.lire_tout(GENERATION, 4 << 10) {
         Ok(b) => generation::comprendre(&b),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Lue::Absente,

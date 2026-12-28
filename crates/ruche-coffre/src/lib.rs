@@ -9,6 +9,7 @@
 mod arbre;
 mod chiffre;
 mod cible;
+mod corbeille;
 mod decoupe;
 mod depot;
 mod ecrire;
@@ -33,8 +34,9 @@ pub use depot::Depot;
 pub use ecrire::{Choix, Copie, Origine};
 pub use instantane::{Copies, Instantane, NonCopie};
 pub use lire::Rendu;
-pub use menage::{Bilan, Bornes, Regle, Retire, Retreci, Tri};
+pub use menage::{Abime, Bilan, Bornes, Regle, Retire, Retreci, Tri};
 pub use support::{Avance, Dossier, Support};
+pub use verrou::Jeton;
 
 /// Plus gros morceau de fichier : 8 Mio, comme la découpe de restic.
 pub const MAX_MORCEAU: usize = 8 << 20;
@@ -101,6 +103,16 @@ pub enum CoffreError {
     /// La plupart des copies sont datées du futur.
     #[error("la plupart des copies sont datées du futur : l'horloge de la machine retarde")]
     Horloge,
+    /// La date a bondi depuis le dernier ménage : elle est peut-être fausse.
+    #[error(
+        "la date est passée de {avant} à {apres} depuis le dernier ménage : si elle est bonne, il reprend à son prochain passage, un autre jour ; sinon, remettre la machine à l'heure"
+    )]
+    HorlogeSautee {
+        /// Jour du dernier ménage.
+        avant: String,
+        /// Jour de celui-ci.
+        apres: String,
+    },
     /// Verrou récent qui ne se lit pas : on ne sait pas ce qu'il protège.
     #[error(
         "{0} : verrou abîmé, il compte encore 30 minutes ; si aucun autre programme ne se sert de ce dépôt, `restic unlock --remove-all` l'enlève"

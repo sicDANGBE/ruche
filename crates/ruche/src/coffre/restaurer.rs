@@ -967,6 +967,7 @@ impl Coffre {
             generation: 0,
             // D'un ancien, l'état n'a que la clé : elle suffit à le reconnaître.
             attendu: Some(source.id.clone()).filter(|id| !id.is_empty()),
+            jeton: e.tenir(&self.jetons),
         });
         e.dire(&ouvrir).await?;
         drop(ouvrir);
@@ -2079,7 +2080,7 @@ impl Coffre {
     /// Ce que `ruche status` doit dire de chaque service.
     pub fn alertes(&self) -> BTreeMap<String, Vec<String>> {
         let mut alertes = self.perdus();
-        for (service, dite) in self.menages.alertes() {
+        for (service, dite) in self.menages.alertes(&self.noms_ici()) {
             alertes.entry(service).or_default().push(dite);
         }
         alertes

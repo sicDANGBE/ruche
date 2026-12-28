@@ -226,25 +226,41 @@ async fn accepting_a_smaller_copy_needs_an_admin_and_a_written_trace() {
     let fait = || std::mem::take(&mut *env.copies.0.lock().unwrap());
     let membre = env.as_identity(member("maison")).await;
     let casse = env.listen("casse", Arc::new(Broken(env.trail.clone())), admin(), false);
-    assert_eq!(demander_a(&membre, SITE, "").await.0, 403);
-    assert_eq!(demander_a(&casse, SITE, "").await.0, 503);
+    const VUES: &str = r#"{"vues":["petite"]}"#;
+    assert_eq!(demander_a(&membre, SITE, VUES).await.0, 403);
+    assert_eq!(demander_a(&casse, SITE, VUES).await.0, 503);
+    // Sans dire ce qu'on a vu, rien n'est accepté.
+    assert_eq!(demander_a(&env.socket, SITE, "").await.0, 400);
     assert!(fait().is_empty());
-    assert_eq!(demander_a(&env.socket, SITE, "").await.0, 200);
+    assert_eq!(demander_a(&env.socket, SITE, VUES).await.0, 200);
     let etat = "/v1/sauvegarde/accepter/ruche/machine";
-    let (s, b) = demander_a(&env.socket, etat, "").await;
+    let (s, b) = demander_a(&env.socket, etat, VUES).await;
     assert!(s == 409 && b.contains("R1724"), "{b}");
     let sans_projet = "/v1/sauvegarde/accepter/site";
     assert_eq!(demander_a(&env.socket, sans_projet, "").await.0, 404);
     assert_eq!(
         fait(),
         [
-            "accepter service/maison/site",
-            "accepter service/ruche/machine"
+            r#"accepter service/maison/site ["petite"]"#,
+            r#"accepter service/ruche/machine ["petite"]"#
         ]
     );
     let audit = std::fs::read_to_string(&env.audit).unwrap();
     let ligne = audit.lines().find(|l| l.contains("sauvegarde-accepter"));
     assert!(ligne.unwrap().contains("refus"), "{ligne:?}");
+}
+
+/// Une panne du ménage est dans `ruche status`, pour qui peut lire les disques.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_tells_that_cleanup_fails() {
+    let env = start(admin(), false).await;
+    let membre = env.as_identity(member("maison")).await;
+    for (socket, dit) in [(&env.socket, 1), (&membre, 0)] {
+        let c = ApiClient::new(socket);
+        let (s, b) = c.request("GET", "/v1/status", None, &[]).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!((s, v["menage"].as_array().unwrap().len()), (200, dit));
+    }
 }
 
 /// Lire les disques suit les droits ; mesurer : administrateur, avec trace.

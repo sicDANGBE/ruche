@@ -106,7 +106,7 @@ pub(super) fn servir(
 /// Ouvre un dépôt tel qu'il est : ni créé, ni mis à jour. Une génération plus
 /// récente que la nôtre n'empêche pas de lire.
 fn ouvrir_depot(support: Arc<Surveille>, o: &Ouvrir, nom: &str) -> Result<Depot, Echec> {
-    let depot = match Depot::ouvrir(support, &o.mot_de_passe) {
+    let mut depot = match Depot::ouvrir(support, &o.mot_de_passe) {
         Ok(d) => d,
         Err(CoffreError::Absent) => return Err(mauvais_disque(nom)),
         Err(CoffreError::MotDePasse) => {
@@ -116,6 +116,7 @@ fn ouvrir_depot(support: Arc<Surveille>, o: &Ouvrir, nom: &str) -> Result<Depot,
         }
         Err(e) => return Err(echec(&e)),
     };
+    o.jeton.iter().for_each(|j| depot.signer(j.clone()));
     match o.attendu.as_ref().is_some_and(|id| id != depot.id()) {
         true => Err(mauvais_disque(nom)),
         false => Ok(depot),
