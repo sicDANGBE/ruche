@@ -27,7 +27,13 @@ fn reste(data: &Path) -> Vec<String> {
 #[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
 async fn tasks_run_on_time_one_at_a_time_and_leave_nothing() {
     let reg = TestRegistry::start().await;
-    let outils = ["/bin/sh", "/bin/sleep", "/bin/date", "/bin/cat"];
+    let outils = [
+        "/bin/sh",
+        "/bin/sleep",
+        "/bin/date",
+        "/bin/cat",
+        "/usr/bin/getent",
+    ];
     let image = tools_image(&reg, "outils", &outils);
     let registry = reg.registry();
     let mirror = format!("{registry}=http://{registry}");

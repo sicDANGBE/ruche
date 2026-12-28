@@ -124,3 +124,25 @@ fn services_call_each_other_across_machines() {
     drop(b);
     assert_eq!(s.read(&mut nom).unwrap(), 0);
 }
+
+#[test]
+fn a_task_calls_a_service_of_another_machine() {
+    let d = tempfile::tempdir().unwrap();
+    let (base, vers_base) = (echo("base "), port_libre());
+    let ea = entree("maison/base=127.0.0.1", &[]);
+    let eb = entree("", &[("maison>maison/base", base, vers_base)]);
+    let a = Machine::neuve_avec(d.path(), "a", ea);
+    let b = Machine::neuve_avec(d.path(), "b", eb);
+    relier(&[&a, &b], &["b"]);
+    a.appliquer(MAISON);
+    let ports = format!("ports = [{base}]\n[image]");
+    a.appliquer(&service("base", None, "").replace("[image]", &ports));
+    jusqua("base connue de b", || {
+        b.ok(&["get", "service"]).contains("base")
+    });
+    // `b` ne fait tourner que la tâche.
+    let tache = service("copie", Some("b"), "").replace("\"service\"", "\"tache\"");
+    let tache = tache.split("[probe]").next().unwrap().to_owned();
+    a.appliquer(&(tache + "[horaire]\ntoutes_les = \"1h\"\n"));
+    jusqua("copie vers base", || demander(vers_base, b"?") == b"base ?");
+}
