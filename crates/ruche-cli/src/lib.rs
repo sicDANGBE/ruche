@@ -17,6 +17,7 @@ mod load;
 mod logs;
 mod master;
 mod mfa;
+mod monitor;
 mod noeud;
 mod plan;
 mod rendu;
@@ -48,7 +49,7 @@ pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
-pub use noeud::rejoindre;
+pub use noeud::{regler_maj, rejoindre};
 pub use rendu::Couleur;
 
 /// Socket de l'API locale par défaut.
@@ -97,12 +98,15 @@ pub enum Commande {
     /// install` : les données, les réglages et les conteneurs restent. Les
     /// sites sont coupés quelques secondes.
     ///
-    /// Les autres machines d'un cluster ne sont pas touchées : `ruche node
-    /// plan` dit dans quel ordre les mettre à jour.
+    /// Dans un cluster, commencez par le maître : 10 minutes après, il fait
+    /// suivre les autres, une par une, et s'arrête si l'une échoue. `ruche node`
+    /// montre l'avancement.
     #[command(after_help = "Exemples :
   sudo ruche update                        passe à la dernière version
   ruche update --verifier                  dit s'il y en a une plus récente
-  sudo ruche update 0.4.1                  passe à cette version")]
+  sudo ruche update 0.4.1                  passe à cette version
+  sudo ruche update --suspendre            garde les autres machines où elles en sont
+  sudo ruche update --reprendre            les fait suivre à nouveau")]
     Update(UpdateArgs),
     /// Arrête Ruche et ses conteneurs, et le retire de cette machine.
     ///
@@ -239,6 +243,34 @@ pub enum Commande {
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
         /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ce que consomment la machine et chaque service, en direct.
+    ///
+    /// Se rafraîchit toutes les 2 secondes. Avec un nom de service : ses
+    /// courbes des dernières 24 h, que Ruche garde en mémoire et perd quand il
+    /// redémarre. 100 % de CPU, c'est un cœur entier. Dans un tube : un seul
+    /// relevé.
+    #[command(after_help = "Exemples :
+  ruche monitor                              tout, en continu
+  ruche monitor postgres -n maison/site      un service et ses 24 h
+  ruche monitor --une-fois                   un relevé, puis finit
+  ruche monitor --json | jq '.services[] | select(.memoire > 1e9) | .nom'
+
+Touches : q quitter, c trier par CPU, m par mémoire, n par nom, flèches et
+Entrée pour ouvrir un service, Échap pour revenir.")]
+    Monitor {
+        /// Service.
+        #[arg(requires = "namespace", add = Noms::new(complete::services))]
+        service: Option<String>,
+        /// Namespace, projets compris.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+        /// Un seul relevé.
+        #[arg(long)]
+        une_fois: bool,
+        /// Un seul relevé, en JSON.
         #[arg(long)]
         json: bool,
     },
@@ -1074,6 +1106,21 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         } => delete(&api, kind, name, namespace).await,
         Commande::Status { namespace, json } => {
             status::status(&api, namespace.as_deref(), *json).await
+        }
+        Commande::Monitor {
+            service,
+            namespace,
+            une_fois,
+            json,
+        } => {
+            monitor::run(
+                &api,
+                service.as_deref(),
+                namespace.as_deref(),
+                *une_fois,
+                *json,
+            )
+            .await
         }
         Commande::Debug(a) => debug::run(&api, a).await,
         Commande::Secret { action } => secret::run(&api, action).await,

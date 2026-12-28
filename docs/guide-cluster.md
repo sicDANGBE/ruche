@@ -286,22 +286,38 @@ ailleurs, ceux qui ont des volumes restent **à l'arrêt** : rétablissez leurs 
 si elles sont plusieurs, elles continuent l'ancien de leur côté. Sur chacune, lancez
 `ruche node evict <son nom>`, puis inscrivez-la à nouveau.
 
-## Mettre à jour, une machine à la fois
+## Mettre à jour
+
+Sur le maître :
 
 ```console
-$ ./ruche-x86_64 node plan          # le binaire de la nouvelle version, sans l'installer
-Mettre à jour vers la 0.4.1, une machine à la fois :
-
-  1. ionos  témoin  aucun effet sur les services
-  2. pc     second  ses services continuent
-            les visiteurs attendent quelques secondes
-  3. dsm01  maître  pc devient maître, puis dsm01 le redevient seul
-            les visiteurs attendent quelques secondes
+$ sudo ruche update
+Ruche 0.5.0 → 0.5.1   notes : https://github.com/sicDANGBE/ruche/releases/tag/v0.5.1
+✓ téléchargé, signature vérifiée
+✓ Ruche 0.5.1 installé
+Les autres suivront dans 10 minutes, une par une : pc, ionos.
 ```
 
-Ruche ne lance rien sur les autres machines : lancez
-[`sudo ruche update`](guide-installation.md#mettre-à-jour) sur chacune, dans cet ordre. Entre deux,
-`ruche node` montre l'avancement.
+Dix minutes plus tard, le maître fait suivre les autres : le témoin d'abord.
+`ruche node` dit où en est chacune.
+
+- **Une à la fois.** Le maître attend que la précédente soit revenue, à jour, avec sa copie et ses
+  services prêts. Il n'en arrête jamais une si les restantes ne suffisent plus à élire un maître :
+  une machine éteinte peut donc faire attendre les autres.
+- **Chacune vérifie elle-même la signature** et refuse une version plus ancienne. L'ordre du maître
+  dit seulement quand. Un témoin ne peut rien ordonner.
+- **Sans accès à GitHub**, une machine reçoit le programme du maître, par le lien du cluster.
+- **Si l'une échoue, tout s'arrête.** Elle remet seule sa version précédente si la nouvelle n'est
+  pas saine en 5 minutes. `ruche node` dit laquelle et pourquoi. Une fois corrigé :
+  `sudo ruche update --reprendre`.
+- **Garder les autres dans leur version** : `sudo ruche update --suspendre`, sur n'importe quelle
+  machine de confiance, jusqu'à `--reprendre`.
+- **Ce qui ne suit pas tout seul** : une machine verrouillée, une dont le noyau est antérieur à
+  Linux 6.5, ou un Ruche en 0.4 ou avant (une dernière fois). `ruche node` le dit : lancez-y
+  `sudo ruche update`.
+
+`ruche node plan` montre l'ordre et ses effets, sans rien lancer. Ordres, réussites et échecs sont
+dans l'audit de chaque machine.
 
 - **Quelles versions vont ensemble** : [`compatibilite.toml`](../compatibilite.toml), aussi inclus
   dans Ruche. Une version trop éloignée reste reliée, sans copie des réglages, et `ruche node` dit

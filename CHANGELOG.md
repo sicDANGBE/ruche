@@ -26,6 +26,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Le maître met les autres machines à jour** : 10 minutes après lui, une par une. Chacune vérifie
+  la signature, reçoit le programme du maître si elle ne peut pas le télécharger, et revient seule à
+  l'ancienne version si la nouvelle ne marche pas ; tout s'arrête alors. `ruche update --suspendre`
+  et `--reprendre`. Une machine en 0.4 ou avant ne suit pas : passez-y à la 0.5.0 à la main, une
+  dernière fois. [Guide](docs/guide-cluster.md#mettre-à-jour).
 - **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
   visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
   arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
@@ -85,6 +90,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-sante.md#essayer-le-réseau).
 - Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
   5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
+- `sudo ruche monitor` montre en direct ce que consomment la machine et chaque service (CPU,
+  mémoire, volumes, trafic, relances), avec leurs courbes sur 24 h.
+  [Guide](docs/guide-sante.md#suivre-la-consommation).
 - **Envoyer tout un dossier d'un coup, ou rien** : `ruche apply -f maison --ensemble maison`.
   Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
   `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est

@@ -1,6 +1,6 @@
 # `ruche update` : mettre à jour une machine, puis tout le cluster
 
-Date : 2026-12-27. Statut : **validée par romeo le 2026-12-27 ; étape 1 codée, étape 2 en cours**.
+Date : 2026-12-27. Statut : **validée par romeo le 2026-12-27 ; les trois étapes sont codées**.
 Complète le plan de mise à jour de [deux versions ensemble](2026-12-27-ruche-versions-melangees-design.md) (4.7).
 
 ## 1. La demande

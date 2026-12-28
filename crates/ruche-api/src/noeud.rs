@@ -277,6 +277,8 @@ pub struct NoeudVu {
     pub version: Option<String>,
     /// Pourquoi elle refuse le lien.
     pub refus: Option<String>,
+    /// Ce que le maître prévoit pour la mettre à jour, ou ce qui l'arrête.
+    pub maj: Option<String>,
     /// Adresses connues.
     pub adresses: Vec<String>,
     /// Exposée sur Internet.
@@ -341,6 +343,8 @@ pub trait Noeuds: Send + Sync {
     /// En sauvegarde : retient ici un ordre de [`Command::stop`] ou
     /// [`Command::start`], à donner aux autres à leur retour.
     fn retenir(&self, ordre: &Command) -> Result<(), String>;
+    /// Suspend ou reprend les mises à jour ordonnées par le maître.
+    fn maj(&self, suspendre: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Refait le cluster à partir de cette seule machine.
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>>;
     /// Ouvre un tuyau vers le port d'administration d'une autre machine.
@@ -433,6 +437,9 @@ impl Noeuds for SansNoeuds {
     }
     fn retenir(&self, _: &Command) -> Result<(), String> {
         Err(absent().to_string())
+    }
+    fn maj(&self, _: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
     }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(async { Err(absent()) })
@@ -773,6 +780,37 @@ pub(crate) async fn order(
         cible,
         |n| async move { n.ordre(d.ordre).await },
     )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Suspendre {
+    suspendre: bool,
+}
+
+/// `PUT /v1/noeuds/maj`
+pub(crate) async fn updates(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-maj";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: Suspendre = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let cible = if d.suspendre {
+        "suspendre"
+    } else {
+        "reprendre"
+    };
+    mener(ctx, id, ACTION, cible.into(), move |n| async move {
+        n.maj(d.suspendre).await
+    })
     .await
 }
 

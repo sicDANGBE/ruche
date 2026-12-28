@@ -1153,6 +1153,7 @@ async fn a_dependency_down_two_minutes_restarts_nothing() {
     f.w().unhealthy.clear();
     run(&mut r, &specs, 140, 152).await;
     assert_eq!(f.log(), Vec::<String>::new(), "rien n'est relancé");
+    assert_eq!(r.status()["equipe/web"].echecs, 0);
     assert_eq!(f.running(), before);
     assert!(eps.borrow().values().all(|i| i.len() == 1), "trafic revenu");
     let ev = r.take_events();
@@ -1191,6 +1192,7 @@ async fn an_instance_silent_for_too_long_is_restarted() {
     assert_eq!(f.running().len(), 1);
     assert_ne!(f.running()[0], id, "remplacée");
     assert_eq!(r.status()["equipe/web"].ready.len(), 1);
+    assert_eq!(r.status()["equipe/web"].echecs, 1);
 }
 
 fn started(max: u64) -> ServiceSpec {
