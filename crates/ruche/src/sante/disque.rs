@@ -1,18 +1,18 @@
 //! Du dossier de données jusqu'au disque physique.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Theme::Disque;
 use super::machine::{Machine, Quoi, Sonde, Sortie};
-use super::{Bilan, Constat, duree, nombre, taille};
+use super::{Bilan, Constat, GUIDE, duree, nombre, taille};
 
-const JOUR: u64 = 86_400;
+pub const JOUR: u64 = 86_400;
 /// En dessous, une écriture de Ruche peut échouer d'un instant à l'autre.
 const VIDE: u64 = 64 << 20;
-const GUIDE: &str = "docs/guide-sante.md";
 
 /// Une ligne du journal du noyau.
 #[derive(Debug, Clone)]
@@ -112,6 +112,12 @@ impl Noyau {
             true => self.quand(dit),
             false => directes,
         }
+    }
+
+    /// Dernier montage du périphérique `nom`, s'il est encore au journal.
+    fn monte(&self, nom: &str) -> Option<u64> {
+        let dit = format!("({nom}): mounted filesystem");
+        self.quand(|t| t.contains(&dit)).into_iter().max()
     }
 
     /// Erreurs de transmission du port `ata3`.
@@ -297,6 +303,57 @@ fn chaine(m: &Machine, infos: &str, data: &Path) -> Result<Chaine, String> {
     Ok(c)
 }
 
+/// Ce qui tient les données de Ruche, à relire d'un bout à l'autre : un fichier,
+/// ou un disque.
+pub fn support(m: &Machine, data: &Path) -> Option<PathBuf> {
+    let c = chaine(m, &m.lire("/proc/self/mountinfo")?, data).ok()?;
+    match c.fichier {
+        Some((f, _)) => Some(f),
+        None if c.dev.is_empty() => None,
+        None => Some(Path::new("/dev").join(c.dev)),
+    }
+}
+
+/// Le compteur d'erreurs de câble d'un disque. Il ne redescend jamais : seule
+/// sa hausse dit que le câble est mauvais aujourd'hui.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Crc {
+    pub valeur: u64,
+    /// Avant la dernière hausse, et quand elle a été vue.
+    avant: u64,
+    hausse: u64,
+}
+
+impl Crc {
+    pub fn suivre(ancien: Option<&Crc>, valeur: u64, maintenant: u64) -> Self {
+        match ancien {
+            Some(a) if valeur > a.valeur => Crc {
+                valeur,
+                avant: if a.nouvelles(maintenant) > 0 {
+                    a.avant
+                } else {
+                    a.valeur
+                },
+                hausse: maintenant,
+            },
+            Some(a) if valeur == a.valeur => a.clone(),
+            _ => Crc {
+                valeur,
+                avant: valeur,
+                hausse: 0,
+            },
+        }
+    }
+
+    /// Erreurs comptées depuis un jour.
+    fn nouvelles(&self, maintenant: u64) -> u64 {
+        match maintenant.saturating_sub(self.hausse) < JOUR {
+            true => self.valeur - self.avant,
+            false => 0,
+        }
+    }
+}
+
 /// Ce que les disques ont répondu, demandé à tous à la fois : l'un d'eux peut
 /// ne jamais répondre.
 struct Lectures {
@@ -314,7 +371,7 @@ fn lectures(m: &Machine, data: &Path, c: &Chaine, disques: &BTreeSet<Physique>) 
         let smart: Vec<_> = disques
             .iter()
             .map(|d| {
-                (m.root && !d.virtuel()).then(|| {
+                (m.root && m.smart && !d.virtuel()).then(|| {
                     s.spawn(|| {
                         let dev = format!("/dev/{}", d.nom);
                         m.lancer("smartctl", &["--json=c", "-i", "-H", "-A", &dev])
@@ -392,8 +449,10 @@ pub fn examiner(
         .any(|c| ["R1601", "R1607"].contains(&c.code));
     place(m, data, &c, &lu, noyau.as_ref().ok(), cause, b);
     systeme_de_fichiers(m, &c, b);
+    let vide = BTreeMap::new();
+    let crc = lu.dossier.as_ref().map_or(&vide, |s| &s.crc);
     for (d, r) in disques.iter().zip(lu.smart) {
-        smart(m, d, r, noyau.as_ref().ok(), b);
+        smart(m, d, r, noyau.as_ref().ok(), crc, b);
     }
     let noms: Vec<_> = disques.iter().map(|d| d.nom.as_str()).collect();
     if b.constats.len() == depart && noyau.is_ok() {
@@ -499,16 +558,39 @@ fn place(
         return b.non_vu(Disque, "lecture des données : réservée à root");
     }
     let boucle = n.map(|n| n.erreurs(&c.dev)).unwrap_or_default();
-    let recentes = boucle
-        .iter()
-        .any(|a| m.maintenant().saturating_sub(*a) < JOUR);
-    if !cause && !plein && (s.illisible.is_some() || recentes) {
+    let il_y_a = |a: u64| m.maintenant().saturating_sub(a);
+    // `loop0` est un nom qui resert : avant le dernier montage, c'était
+    // peut-être un autre fichier, sur un autre disque.
+    let monte = n.and_then(|n| n.monte(&c.dev)).unwrap_or(0);
+    let (avant, boucle): (Vec<u64>, Vec<u64>) = boucle.into_iter().partition(|a| *a < monte);
+    let derniere = |l: &[u64]| l.iter().max().map(|a| il_y_a(*a)).filter(|a| *a < JOUR);
+    let recentes = derniere(&boucle);
+    if let (Some(age), None, None) = (derniere(&avant), recentes, &s.illisible)
+        && !cause
+        && !plein
+    {
+        b.constats.push(
+            Constat::new("W1601", Disque, "erreurs de lecture avant le dernier montage du disque de Ruche")
+                .detail(format!(
+                    "{} sur {}, la dernière il y a {} ; aucune depuis le montage, il y a {}.",
+                    nombre(avant.len(), "erreur", "erreurs"),
+                    c.dev,
+                    duree(age),
+                    duree(il_y_a(monte))
+                ))
+                .detail("Si Ruche était alors sur un autre disque, elles viennent de lui, et celui-ci n'est pas en cause.")
+                .remede("si vous n'avez pas changé de disque, copiez les données : ".to_owned() + GUIDE + "#disque-en-panne")
+                .remede("pour en avoir le cœur net : `sudo ruche test disque --complet` relit tout"),
+        );
+    }
+    if !cause && !plein && (s.illisible.is_some() || recentes.is_some()) {
         let vu = match &s.illisible {
             Some(e) => format!("Lecture refusée : {e}."),
             None => format!(
-                "{} sur {} dans le journal du noyau.",
+                "{} sur {} dans le journal du noyau, la dernière il y a {}.",
                 nombre(boucle.len(), "erreur", "erreurs"),
-                c.dev
+                c.dev,
+                duree(recentes.unwrap_or(0))
             ),
         };
         b.constats.push(
@@ -579,6 +661,7 @@ fn smart(
     d: &Physique,
     r: Option<Result<Sortie, String>>,
     n: Option<&Noyau>,
+    connus: &BTreeMap<String, Crc>,
     b: &mut Bilan,
 ) {
     if d.virtuel() {
@@ -593,7 +676,10 @@ fn smart(
         _ => vec![],
     };
     let mut crc = None;
+    let mut nouvelles = 0;
     match r {
+        // Contrôle régulier entre deux lectures de SMART.
+        None if m.root => {}
         None => b.non_vu(Disque, format!("SMART de {} : réservé à root", d.nom)),
         Some(Err(e)) if e.contains("pas installé") => b.non_vu(
             Disque,
@@ -603,20 +689,34 @@ fn smart(
         Some(Ok(s)) => {
             let v: Value = serde_json::from_str(&s.texte).unwrap_or_default();
             crc = lire_smart(&v, d, b);
+            if let (Some(n), Some(serie)) = (crc, v["serial_number"].as_str()) {
+                let c = Crc::suivre(connus.get(serie), n, m.maintenant());
+                nouvelles = c.nouvelles(m.maintenant());
+                b.crc.insert(serie.into(), c);
+            }
         }
     }
     let ancien = crc.filter(|n| *n > 0);
-    if let Some(derniere) = recentes.iter().max() {
+    let derniere = recentes.iter().max();
+    if derniere.is_some() || nouvelles > 0 {
         let mut constat = Constat::new(
             "W1602",
             Disque,
             format!("le câble du {} perd des données en route", d.dit()),
-        )
-        .detail(format!(
-            "{} de transmission cette semaine, la dernière il y a {}.",
-            nombre(recentes.len(), "erreur", "erreurs"),
-            duree(m.maintenant().saturating_sub(*derniere))
-        ));
+        );
+        if let Some(derniere) = derniere {
+            constat = constat.detail(format!(
+                "{} de transmission cette semaine, la dernière il y a {}.",
+                nombre(recentes.len(), "erreur", "erreurs"),
+                duree(m.maintenant().saturating_sub(*derniere))
+            ));
+        }
+        if nouvelles > 0 {
+            constat = constat.detail(format!(
+                "{} depuis hier, d'après le disque.",
+                nombre(nouvelles as usize, "erreur nouvelle", "erreurs nouvelles")
+            ));
+        }
         if let Some(n) = ancien {
             constat = constat.detail(format!("{n} erreurs CRC en tout, d'après le disque."));
         }
@@ -869,6 +969,27 @@ mod tests {
         assert_eq!(codes(&t.bilan()), ["W1603"]);
     }
 
+    /// Vu sur dsm01 : Ruche a quitté un SSD en panne, `loop0` a resservi.
+    #[test]
+    fn errors_from_before_the_mount_do_not_blame_this_disk() {
+        let monte = "EXT4-fs (loop0): mounted filesystem 1a-2b r/w with ordered data mode.";
+        let mut t = Dsm01::new();
+        t.dit(9000, "I/O error, dev loop0, sector 5 op 0x0:(READ)");
+        t.dit(8000, monte);
+        let b = t.bilan();
+        assert_eq!(codes(&b), ["W1601"], "{b:?}");
+        assert!(
+            b.constats[0].details[0].contains("il y a 2 h ; aucune"),
+            "{b:?}"
+        );
+        assert!(!format!("{b:?}").contains("uninstall"), "{b:?}");
+        // Une seule depuis : c'est bien lui.
+        t.dit(60, "I/O error, dev loop0, sector 5 op 0x0:(READ)");
+        let b = t.bilan();
+        assert_eq!(codes(&b), ["R1601"], "{b:?}");
+        assert!(b.constats[0].details[0].starts_with("1 erreur "), "{b:?}");
+    }
+
     #[test]
     fn recent_crc_errors_name_the_cable() {
         let mut t = Dsm01::new();
@@ -878,6 +999,38 @@ mod tests {
         assert_eq!(codes(&b), ["W1602"], "{b:?}");
         assert!(b.constats[0].titre.contains("sda"), "{b:?}");
         assert!(b.constats[0].details[0].starts_with("1 erreur "), "{b:?}");
+    }
+
+    /// Le journal du noyau a tourné, ou la machine n'a pas journald.
+    #[test]
+    fn a_rising_counter_names_the_cable_for_a_day() {
+        let mut t = Dsm01::new();
+        let avec = |n: u64| {
+            SAIN.replace("20", &n.to_string())
+                .replacen('{', r#"{"serial_number":"S1","#, 1)
+        };
+        t.m.repond(&format!("{SMART}sda"), Ok(&avec(20)));
+        let b = t.bilan();
+        assert!(b.constats.is_empty(), "{b:?}");
+        let garde = |b: &Bilan| serde_json::json!({"libre":50,"total":100,"crc":b.crc}).to_string();
+        t.sonde("dossier", DATA, &garde(&b));
+        t.m.repond(&format!("{SMART}sda"), Ok(&avec(25)));
+        let b = t.bilan();
+        assert_eq!(codes(&b), ["W1602"], "{b:?}");
+        assert!(
+            b.constats[0].details[0].starts_with("5 erreurs nouvelles"),
+            "{b:?}"
+        );
+        // Stable depuis, mais c'était il y a moins d'un jour.
+        t.sonde("dossier", DATA, &garde(&b));
+        assert_eq!(codes(&t.bilan()), ["W1602"]);
+
+        let c = Crc::suivre(None, 20, 1000);
+        let c = Crc::suivre(Some(&c), 25, 2000);
+        let c = Crc::suivre(Some(&c), 27, 3000);
+        assert_eq!((c.nouvelles(4000), c.nouvelles(3000 + JOUR)), (7, 0));
+        let c = Crc::suivre(Some(&c), 28, 3000 + JOUR);
+        assert_eq!(c.nouvelles(3000 + JOUR), 1);
     }
 
     #[test]

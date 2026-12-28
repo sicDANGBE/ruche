@@ -111,6 +111,9 @@ fn main() -> ExitCode {
     if let Commande::Doctor(a) = &cli.command {
         return sante::doctor(a, &cli.socket);
     }
+    if let Commande::Test { action } = &cli.command {
+        return sante::essayer(action, &cli.socket);
+    }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
