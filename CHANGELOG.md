@@ -38,6 +38,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Un service à volume s'arrêtait avant que sa nouvelle image soit téléchargée, si elle n'était pas déjà
   sur la machine : la coupure durait autant que le téléchargement. L'image arrive maintenant d'abord,
   et une image introuvable n'arrête plus rien. Un téléchargement ne retient plus les autres services.
+- `ruche restart` ou `ruche tache lancer`, juste après `ruche apply`, pouvait être refusé (`R1531`) par
+  l'autre machine du cluster, qui n'avait pas encore reçu la déclaration. Elle l'attend maintenant.
 
 ## [0.5.0] - 2026-12-28
 
