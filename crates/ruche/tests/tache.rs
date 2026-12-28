@@ -214,30 +214,28 @@ async fn a_task_alone_in_its_project_finds_the_team_at_once() {
             ),
         ],
     );
-    let lancee = ruche(&d.socket, &["tache", "lancer", "copie", "-n", "maison/web"]);
-    assert!(lancee.status.success(), "{lancee:?}");
-    let start = Instant::now();
-    let e = loop {
-        let o = ruche(&d.socket, &["tache", "copie", "-n", "maison/web", "--json"]);
-        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-        if v["etat"]["resultats"][0].is_object() {
-            break v["etat"].clone();
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(120),
-            "{}",
-            log_of(&data)
-        );
-        std::thread::sleep(Duration::from_millis(300));
-    };
-    let l = ruche(&d.socket, &["logs", "copie", "-n", "maison/web"]);
-    let l = String::from_utf8_lossy(&l.stdout).into_owned();
-    println!("{l}{e}");
-    assert_eq!(
-        e["resultats"][0]["issue"],
-        "reussie",
-        "{l}\n{e}\n{}",
-        log_of(&data)
-    );
+    // Entre deux lancements, le projet n'a plus rien sur la machine.
+    for n in 1..=4 {
+        let lancee = ruche(&d.socket, &["tache", "lancer", "copie", "-n", "maison/web"]);
+        assert!(lancee.status.success(), "{lancee:?}");
+        let start = Instant::now();
+        let e = loop {
+            let o = ruche(&d.socket, &["tache", "copie", "-n", "maison/web", "--json"]);
+            let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+            let finies = v["etat"]["resultats"].as_array().map_or(0, Vec::len);
+            if finies == n {
+                break v["etat"].clone();
+            }
+            let tard = start.elapsed() > Duration::from_secs(120);
+            assert!(!tard, "{}", log_of(&data));
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        let l = ruche(&d.socket, &["logs", "copie", "-n", "maison/web"]);
+        let l = String::from_utf8_lossy(&l.stdout).into_owned();
+        let tous = e["resultats"].as_array().unwrap();
+        println!("{:?} {l}{e}", start.elapsed());
+        let bon = tous.iter().all(|r| r["issue"] == "reussie");
+        assert!(bon, "{l}\n{e}\n{}", log_of(&data));
+    }
     d.stop();
 }
