@@ -26,6 +26,7 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Service.node", neuf("node", 2)),
     ("Personne.node", neuf("node", 2)),
     ("Config", neuf("config", 2)),
+    ("Tache", neuf("tache", 2)),
     ("Service.configs", neuf("configs", 2)),
     ("Service.env_from", neuf("env_de", 2)),
     // Sans `uid`, une personne a toujours des `cles`.

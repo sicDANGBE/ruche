@@ -10,6 +10,7 @@ use ruche_core::{CleAdmin, Memory, Name, NamespacePath, PLATFORM};
 use toml_edit::{Item, TableLike};
 
 use crate::diag::{Diagnostic, SourceMap};
+use crate::horaire::{Horaire, Jour, Quand, fuseau_connu};
 use crate::objects::*;
 use crate::parse::{RawDocument, parse_document};
 use crate::schema::{self, Field};
@@ -481,6 +482,7 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
         Kind::Personne => personne_obj(cx, &root, name, namespace),
         Kind::Droit => droit_obj(cx, &root, name, namespace),
         Kind::Config => config_obj(cx, &root, name, namespace),
+        Kind::Tache => tache_obj(cx, &root, name, namespace),
     }
 }
 
@@ -667,8 +669,6 @@ fn service_obj(
         }
     };
 
-    let command = cx.program(root, "command");
-    let args = cx.words(root, "args");
     let load = cx.section(r, "load").and_then(|s| {
         cx.unknown_keys(&s, schema::SERVICE_LOAD);
         if !s.t.contains_key("command") {
@@ -677,6 +677,92 @@ fn service_obj(
         cx.program(&s, "command")
     });
 
+    let (probe, timing) = match cx.section(r, "probe") {
+        Some(s) => probe(cx, &s),
+        None => {
+            cx.err("R0201", "sonde de vie manquante", 0..0).help =
+                Some("chaque service doit avoir une section [probe], par exemple `[probe]` `http = \"/\"` `port = 8080`".into());
+            (None, ProbeTiming::default())
+        }
+    };
+
+    let start = cx.section(r, "demarrage").and_then(|s| start(cx, r, &s));
+
+    let p = programme(cx, root);
+    let containers = containers(cx, r, &p.volumes, &ports);
+
+    Some(Object::Service(ServiceSpec {
+        ports,
+        export,
+        trace,
+        load,
+        probe_timing: timing,
+        start,
+        copies,
+        containers,
+        ..p.service(name, namespace, probe)?
+    }))
+}
+
+/// Ce qu'un service et une tâche écrivent de la même façon.
+struct Programme {
+    image: Option<ImageRef>,
+    exceptions: Vec<String>,
+    resources: Option<Resources>,
+    command: Option<Vec<String>>,
+    args: Option<Vec<String>>,
+    env: BTreeMap<String, EnvValue>,
+    env_from: Vec<Name>,
+    secret_files: BTreeMap<Name, String>,
+    configs: BTreeMap<Name, String>,
+    volumes: BTreeMap<Name, VolumeSpec>,
+    tmpfs: Vec<String>,
+    tmpfs_sizes: BTreeMap<String, Memory>,
+    node: Option<Name>,
+}
+
+impl Programme {
+    /// Rien s'il manque un champ, déjà signalé.
+    fn service(
+        self,
+        name: Option<Name>,
+        namespace: Option<NamespacePath>,
+        probe: Option<Probe>,
+    ) -> Option<ServiceSpec> {
+        Some(ServiceSpec {
+            name: name?,
+            namespace: namespace?,
+            image: self.image?,
+            resources: self.resources?,
+            probe: probe?,
+            probe_timing: ProbeTiming::default(),
+            env: self.env,
+            volumes: self.volumes,
+            tmpfs: self.tmpfs,
+            tmpfs_sizes: self.tmpfs_sizes,
+            ports: vec![],
+            export: false,
+            secret_files: self.secret_files,
+            trace: false,
+            image_exceptions: self.exceptions,
+            command: self.command,
+            args: self.args,
+            load: None,
+            node: self.node,
+            configs: self.configs,
+            env_from: self.env_from,
+            start: None,
+            copies: 1,
+            containers: BTreeMap::new(),
+            config_files: BTreeMap::new(),
+        })
+    }
+}
+
+fn programme(cx: &mut Cx<'_>, root: &Sec<'_>) -> Programme {
+    let r = root.t;
+    let command = cx.program(root, "command");
+    let args = cx.words(root, "args");
     let mut exceptions = Vec::new();
     let image = match cx.section(r, "image") {
         Some(s) => {
@@ -710,17 +796,6 @@ fn service_obj(
             None
         }
     };
-
-    let (probe, timing) = match cx.section(r, "probe") {
-        Some(s) => probe(cx, &s),
-        None => {
-            cx.err("R0201", "sonde de vie manquante", 0..0).help =
-                Some("chaque service doit avoir une section [probe], par exemple `[probe]` `http = \"/\"` `port = 8080`".into());
-            (None, ProbeTiming::default())
-        }
-    };
-
-    let start = cx.section(r, "demarrage").and_then(|s| start(cx, r, &s));
 
     let env = env(cx, r);
     let secret_files = secret_files(cx, r);
@@ -782,35 +857,145 @@ fn service_obj(
         .collect();
     let configs = config_dirs(cx, r, &hidden);
     let env_from = env_from(cx, root);
-    let containers = containers(cx, r, &volumes, &ports);
-
-    Some(Object::Service(ServiceSpec {
-        name: name?,
-        namespace: namespace?,
-        image: image?,
-        resources: resources?,
-        probe: probe?,
-        probe_timing: timing,
+    Programme {
+        image,
+        exceptions,
+        resources,
+        command,
+        args,
         env,
+        env_from,
+        secret_files,
+        configs,
         volumes,
         tmpfs,
         tmpfs_sizes,
-        ports,
-        export,
-        secret_files,
-        trace,
-        image_exceptions: exceptions,
-        command,
-        args,
-        load,
         node: node(cx, root),
-        configs,
-        env_from,
-        start,
-        copies,
-        containers,
-        config_files: BTreeMap::new(),
+    }
+}
+
+fn tache_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    cx.unknown_root(root, schema::TACHE);
+    let horaire = match cx.section(root.t, "horaire") {
+        Some(s) => horaire(cx, &s),
+        None => {
+            cx.err("R0106", "section [horaire] manquante", 0..0).help = Some(
+                "ajoutez `[horaire]` avec `toutes_les = \"1h\"`, ou `heure = \"03:00\"` et `fuseau = \"Europe/Paris\"`".into(),
+            );
+            None
+        }
+    };
+    // Jamais essayée : une tâche finit, elle ne répond à personne.
+    let probe = Probe::Exec { cmd: vec![] };
+    let programme = programme(cx, root).service(name, namespace, Some(probe));
+    Some(Object::Tache(TacheSpec {
+        horaire: horaire?,
+        programme: programme?,
     }))
+}
+
+/// Section `[horaire]`.
+fn horaire(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Horaire> {
+    const SEMAINE: Duration = Duration::from_secs(7 * 24 * 3600);
+    let before = cx.errors.len();
+    cx.unknown_keys(s, schema::TACHE_HORAIRE);
+    let a = |k: &str| s.t.contains_key(k);
+    let msg = match (a("heure"), a("toutes_les")) {
+        (true, true) => Some("`heure` et `toutes_les` ensemble"),
+        (false, false) => Some("ni `heure` ni `toutes_les` dans [horaire]"),
+        (false, true) if a("jours") || a("fuseau") => {
+            Some("`jours` et `fuseau` ne vont qu'avec `heure`")
+        }
+        _ => None,
+    };
+    if let Some(m) = msg {
+        cx.err("R0270", m, s.span.clone()).help = Some(
+            "soit `heure = \"03:00\"` avec `fuseau`, et `jours` au besoin ; soit `toutes_les = \"15m\"`".into(),
+        );
+    }
+    let quand = match a("heure") {
+        true => heure(cx, s),
+        false => {
+            let p = cx.duration(s, "toutes_les", Duration::from_secs(3600));
+            if !(Duration::from_secs(60)..=SEMAINE).contains(&p) {
+                let span = Cx::item_span(s, "toutes_les");
+                cx.err("R0274", "`toutes_les` : de `1m` à `168h`", span).help =
+                    Some("plus souvent, faites-en un `service` ; plus rarement, écrivez `heure` et `jours`".into());
+            }
+            Some(Quand::ToutesLes(p))
+        }
+    };
+    let rattrapage = cx.duration(s, "rattrapage", Duration::ZERO);
+    let duree_max = cx.duration(s, "duree_max", Duration::from_secs(3600));
+    for (k, d, min) in [("rattrapage", rattrapage, 0), ("duree_max", duree_max, 1)] {
+        if !(Duration::from_secs(min)..=SEMAINE).contains(&d) {
+            let span = Cx::item_span(s, k);
+            cx.err("R0274", format!("`{k}` : de `{min}s` à `168h`"), span)
+                .help = Some(format!("par exemple `{k} = \"1h\"`"));
+        }
+    }
+    let quand = quand.filter(|_| cx.errors.len() == before)?;
+    Some(Horaire {
+        quand,
+        rattrapage,
+        duree_max,
+    })
+}
+
+/// `heure`, `jours` et `fuseau`.
+fn heure(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Quand> {
+    let h = cx.opt_str(s, "heure").and_then(|h| {
+        let lue = h.split_once(':').and_then(|(a, b)| {
+            let n = |t: &str, max: u8| {
+                let deux = t.len() == 2 && t.bytes().all(|c| c.is_ascii_digit());
+                deux.then(|| t.parse::<u8>().ok())?.filter(|n| *n < max)
+            };
+            Some((n(a, 24)?, n(b, 60)?))
+        });
+        if lue.is_none() {
+            let span = Cx::item_span(s, "heure");
+            cx.err("R0271", format!("heure `{h}` invalide"), span).help =
+                Some("deux chiffres pour l'heure et pour les minutes, de `00:00` à `23:59`".into());
+        }
+        lue
+    });
+    let fuseau = cx.req_str(s, "fuseau", "fuseau = \"Europe/Paris\"");
+    let connu = |f: &String| fuseau_connu(f);
+    if let Some(f) = fuseau.as_ref().filter(|f| !connu(f)) {
+        let span = Cx::item_span(s, "fuseau");
+        cx.err("R0272", format!("fuseau `{f}` inconnu"), span).help =
+            Some("un nom de la base IANA : `Europe/Paris`, `Africa/Porto-Novo`, `UTC`…".into());
+    }
+    let mut jours = vec![];
+    if let Some(noms) = cx.str_list(s, "jours") {
+        let inconnu = noms.iter().find(|n| Jour::parse(n).is_none());
+        let msg = match inconnu {
+            Some(n) => Some(format!("jour `{n}` inconnu")),
+            None => noms.is_empty().then(|| "`jours` est vide".to_owned()),
+        };
+        if let Some(m) = msg {
+            let span = Cx::item_span(s, "jours");
+            let tous = Jour::ALL.map(Jour::as_str).join(", ");
+            cx.err("R0273", m, span).help = Some(format!(
+                "jours : {tous} ; tous les jours : retirez ce champ"
+            ));
+        }
+        jours = noms.iter().filter_map(|n| Jour::parse(n)).collect();
+        jours.sort_unstable();
+        jours.dedup();
+    }
+    let (heure, minute) = h?;
+    Some(Quand::Heure {
+        heure,
+        minute,
+        jours,
+        fuseau: fuseau?,
+    })
 }
 
 /// Section `[env]`.
