@@ -452,6 +452,8 @@ Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Ta
 
 Un disque de la même machine ne protège pas de la perte de cette machine.
 
+Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
+
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
 | `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine |

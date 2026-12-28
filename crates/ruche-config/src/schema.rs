@@ -1133,6 +1133,7 @@ droits = ["membre", "debug"]
         notes: &[
             "Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Tant qu'un service le nomme, il ne se supprime pas.",
             "Un disque de la même machine ne protège pas de la perte de cette machine.",
+            "Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.",
         ],
         example: r#"api = "ruche/v1"
 kind = "disque"

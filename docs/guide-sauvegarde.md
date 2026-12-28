@@ -126,13 +126,25 @@ interne  vm    dsm01    4 ms (pire 38)  0,3 ms   34 Gio   travail     ⚠
   ↳ lent par moments pour une base
 coffre   vm    dsm01    6 ms (pire 9)   0,4 ms   410 Gio  sauvegarde  ✓
   ↳ même machine que les données
+Écriture : médiane et pire des dernières 24 h.
 ```
 
 `interne` est le disque où Ruche et vos services travaillent ; il est toujours là. « Écriture »
 est le temps d'écrire 4 Kio et que le disque le **confirme** : c'est ce qui compte pour une base.
-Ruche en donne la valeur médiane et la pire des 24 dernières heures (moins juste après un
-redémarrage : la sortie le dit). Un `~` devant la lecture : le disque ne permet pas de la
-mesurer sans la mémoire, la valeur est approchée.
+Chaque mesure en fait cinq. Ruche donne la médiane des 24 dernières heures, et la pire : la plus
+longue de toutes ces écritures, une par une. Un disque qui n'a pas répondu compte pour 5 s, et
+reste signalé 24 h. Ruche garde ces mesures en mémoire : après un redémarrage, ou pour un disque
+neuf, la sortie dit depuis quand elles durent.
+
+« Lecture » est le temps de lire 4 Kio pris au hasard, sans passer par la mémoire du système :
+
+- sur `interne`, dans `/var/lib/ruche/ruche.lecture`, un fichier de 64 Mio au plus que Ruche garde
+  pour cela. Il grandit par morceaux de 8 Mio, et seulement s'il reste plus de 1 Gio libre ;
+- sur un disque de sauvegarde, dans les copies écrites depuis plus d'une heure. Rien n'y est ajouté.
+
+Un `~` devant : au moins une lecture des 24 dernières heures n'a pas pu se faire ainsi (pas encore
+de copie assez ancienne, pas de place, disque qui le refuse). La valeur vient peut-être de la
+mémoire, elle est alors bien trop belle.
 
 - Dès qu'un disque est déclaré, Ruche mesure toutes les 5 minutes. Sans disque, seulement quand
   vous consultez : rien ne tourne au repos.
@@ -140,7 +152,8 @@ mesurer sans la mémoire, la valeur est approchée.
   seulement, et inscrit dans l'audit. `--json` pour un script.
 - Un disque de sauvegarde n'est mesuré qu'après sa première copie, et seulement si ses copies y
   sont : un disque débranché n'est jamais écrit.
-- La mesure tourne à part et s'abandonne après 5 s. Un disque figé ne bloque pas Ruche.
+- La mesure tourne à part et s'abandonne après 5 s. Un disque figé ne bloque pas Ruche. Le fichier
+  `ruche.mesure` qu'elle peut y laisser est effacé par la mesure suivante.
 - Un disque d'une autre machine est affiché sans mesure.
 
 | À l'écran | Que faire |
@@ -148,7 +161,8 @@ mesurer sans la mémoire, la valeur est approchée.
 | lent pour une base | plus de 10 ms par écriture : une base y sera lente |
 | même machine que les données | si la machine brûle, ces copies aussi : ajoutez un disque ailleurs |
 | ne répond plus depuis … | vérifiez le disque, son câble ou le réseau |
-| le disque n'est pas monté | montez-le, voir [Le bon disque](#le-bon-disque) |
+| n'a pas répondu à une mesure … | il est revenu ; si cela se répète, mêmes vérifications |
+| le disque n'est pas monté, depuis … | montez-le, voir [Le bon disque](#le-bon-disque) |
 | plein à plus de 90 % | faites de la place, ou changez de disque |
 | `ruche.cle` pas à jour | après un `ruche rekey` : gardez les anciennes parts jusqu'à la prochaine copie |
 
