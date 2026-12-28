@@ -26,6 +26,35 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Chaque service sur la machine de votre choix** : `node = "ionos"` dans sa déclaration. Sans
+  volume, il change de machine sans coupure ; avec un volume, Ruche refuse plutôt que de le séparer
+  de ses données. [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
+- **Un site répond par n'importe quelle machine du cluster** : la requête est passée, encore
+  chiffrée, à celle qui a le service. `ruche node entree` choisit les machines exposées sur Internet,
+  avec ou sans répartiteur de charge devant elles, une fois toutes les machines en 0.5.
+  [Guide](docs/guide-cluster.md#choisir-les-machines-exposées-sur-internet).
+- Une machine verrouillée ou témoin fait tourner ses services : une machine déverrouillée lui remet
+  leurs secrets, en mémoire seulement et inscrits dans l'audit.
+- `logs`, `restart`, `stop` et `start` marchent depuis n'importe quelle machine de confiance, et
+  `ruche status` montre où est chaque service.
+- `ruche node` donne la ligne DNS (CAA) qui empêche une machine piratée d'obtenir un certificat pour
+  vos sites.
+- `ruche audit verify --node <nom>` vérifie d'ici le journal d'audit d'une autre machine.
+- `ruche apply` prévient (`W0246`) quand un nom d'hôte est servi par deux machines.
+
+### Changé
+
+- Un `envol` vers un site que Ruche sert lui-même y va directement, sans passer par Internet.
+- Un témoin oublie la clé maître dès que son rôle change.
+
+### Corrigé
+
+- Un ordre donné en sauvegarde, puis annulé par un autre, ne revient plus après coup.
+
+## [0.4.0] - 2026-12-27
+
+### Ajouté
+
 - **`sudo ruche update`** met la machine à jour depuis la dernière version publiée, et
   `ruche update --verifier` dit s'il y en a une. Cette version-ci s'installe encore avec la
   commande d'installation ; les suivantes se prendront avec `ruche update`.
@@ -46,21 +75,6 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   machines pour cela. `ruche node ordre` choisit le maître, `ruche node role` change le rôle d'une
   machine. [Guide](docs/guide-cluster.md#le-maître-et-ce-qui-se-passe-en-cas-de-panne).
 - `apply`, `delete` et les autres commandes se lancent sur n'importe quelle machine de confiance.
-- **Chaque service sur la machine de votre choix** : `node = "ionos"` dans sa déclaration. Sans
-  volume, il change de machine sans coupure ; avec un volume, Ruche refuse plutôt que de le séparer
-  de ses données. [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
-- **Un site répond par n'importe quelle machine du cluster** : la requête est passée, encore
-  chiffrée, à celle qui a le service. `ruche node entree` choisit les machines exposées sur Internet,
-  avec ou sans répartiteur de charge devant elles, une fois toutes les machines en 0.5.
-  [Guide](docs/guide-cluster.md#choisir-les-machines-exposées-sur-internet).
-- Une machine verrouillée ou témoin fait tourner ses services : une machine déverrouillée lui remet
-  leurs secrets, en mémoire seulement et inscrits dans l'audit.
-- `logs`, `restart`, `stop` et `start` marchent depuis n'importe quelle machine de confiance, et
-  `ruche status` montre où est chaque service.
-- `ruche node` donne la ligne DNS (CAA) qui empêche une machine piratée d'obtenir un certificat pour
-  vos sites.
-- `ruche audit verify --node <nom>` vérifie d'ici le journal d'audit d'une autre machine.
-- `ruche apply` prévient (`W0246`) quand un nom d'hôte est servi par deux machines.
 - **Mode sauvegarde** : une machine qui ne joint plus les autres garde ses services en marche et
   refuse les changements ; `ruche status` le dit.
 - Si la machine qui fait tourner les services est perdue, `ruche node evict <son nom>` sur le maître
@@ -90,8 +104,6 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - L'hibernation (mise en veille sur le disque) est refusée par Linux tant que Ruche est
   déverrouillé. La veille simple marche toujours.
 - Un champ inconnu est aussi refusé quand il arrive par l'API ou d'une autre machine.
-- Un `envol` vers un site que Ruche sert lui-même y va directement, sans passer par Internet.
-- Un témoin oublie la clé maître dès que son rôle change.
 - `ruche node` montre l'état de chaque copie, et pourquoi il en manque une.
 - Un namespace qui contient encore des services, des volumes ou d'autres objets ne se
   supprime plus : Ruche refuse (`R0824`) et liste ce qu'il reste. Avant, ses services
@@ -103,7 +115,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Corrigé
 
-- Un ordre donné en sauvegarde, puis annulé par un autre, ne revient plus après coup.
+- Sur une Debian 13 neuve, Ruche ne démarrait pas tant que personne n'avait ouvert de session
+  (`délégation des contrôleurs`).
 - Si les vidages mémoire étaient activés, un plantage de Ruche écrivait la clé maître sur
   le disque.
 - Les `porte` de type `tls` (30010 à 30299) sont joignables de l'extérieur : le pare-feu de
@@ -120,8 +133,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Cette mise à jour demande encore 2 parts ; les suivantes, non.
-- Pour revenir à une version plus ancienne, lancez son `ruche install`. Remplacer le seul
-  binaire ne suffit pas : Ruche refuserait de démarrer.
+- **Pour revenir à la 0.3.0, lancez d'abord `sudo systemctl stop ruche`**, puis son
+  `ruche install`, puis `sudo ruche unlock`. Sans cet arrêt, systemd plante et il faut éteindre la
+  machine. Remplacer le seul binaire ne suffit pas : Ruche refuserait de démarrer.
 - **Machines déjà reliées en 0.3.0** : mettez-les à jour une par une. Celles sans service prennent
   alors les réglages du maître ; déverrouillez-les ensuite avec **ses** parts. Une machine qui a déjà
   ses services les garde, sans copie.
@@ -232,7 +246,8 @@ Première version publiée, pour x86_64 et ARM 64 bits, sur une seule machine.
 - **Débogage** : `ruche debug` ouvre des outils à côté d'un service, sans y toucher.
 - **Depuis Kubernetes** : un guide et un inventaire pour recréer ses services.
 
-[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...main
+[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.4.0...main
+[0.4.0]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sicDANGBE/ruche/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sicDANGBE/ruche/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sicDANGBE/ruche/releases/tag/v0.1.0
