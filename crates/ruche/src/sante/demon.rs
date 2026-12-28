@@ -290,9 +290,27 @@ pub fn services(statut: &Value, b: &mut Bilan) {
             );
         }
         let message = s["message"].as_str();
-        let pret = s["pretes"].as_u64().unwrap_or(0) > 0;
+        let pretes = s["pretes"].as_u64().unwrap_or(0);
+        let pret = pretes > 0;
         if pret && message.is_none() {
-            prets += 1;
+            let copies = s["copies"].as_u64().unwrap_or(1);
+            if pretes >= copies {
+                prets += 1;
+                continue;
+            }
+            // Le compte change : il reste hors du titre, qui nomme l'alerte.
+            let sur = nombre(pretes as usize, "copie prête", "copies prêtes");
+            b.constats.push(
+                Constat::new(
+                    "W1620",
+                    Services,
+                    format!("{nom} marche, mais pas avec toutes ses copies"),
+                )
+                .detail(format!("{sur} sur {copies}."))
+                .remede(format!(
+                    "pendant une mise à jour, attendez une minute ; sinon : `ruche logs {n} -n {ns}`"
+                )),
+            );
             continue;
         }
         // Une cause déjà trouvée l'explique : la dire une fois.
@@ -603,6 +621,22 @@ mod tests {
         );
         assert_eq!(codes(&b), ["R1611"]);
         assert_eq!(b.constats[0].suites, ["perso/web ne démarre pas"]);
+    }
+
+    #[test]
+    fn a_missing_copy_is_said() {
+        let vu = |pretes: u64| {
+            let mut b = Bilan::default();
+            let mut s = service("web", pretes, None);
+            s["copies"] = json!(2);
+            services(&json!({ "services": [s] }), &mut b);
+            b
+        };
+        assert!(codes(&vu(2)).is_empty());
+        let b = vu(1);
+        assert_eq!(codes(&b), ["W1620"]);
+        assert_eq!(b.constats[0].details, ["1 copie prête sur 2."]);
+        assert!(b.constats[0].titre.contains("ses copies"), "{b:?}");
     }
 
     #[test]

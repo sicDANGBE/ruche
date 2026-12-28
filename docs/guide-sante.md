@@ -230,7 +230,8 @@ partout : seulement ce que cette machine voit. Avec `--cluster`, vos autres mach
 
 ## Services
 
-- `R1620` : un service ne marche pas. `W1620` : il marche, avec une réserve.
+- `R1620` : un service ne marche pas. `W1620` : il marche, avec une réserve : ancienne version, volume
+  presque plein, ou une de ses copies qui ne répond pas.
 - `W1621` : le noyau l'a tué parce qu'il dépassait son `memory`.
 
 ## Réseau
