@@ -11,6 +11,15 @@ use crate::{CoffreError, Empreinte, MAX_MORCEAU, Sorte};
 /// Un paquet se ferme dès qu'il atteint 16 Mio.
 pub(crate) const TAILLE: usize = 16 << 20;
 
+/// Fin d'un paquet : le surpoids de sa liste chiffrée, et la taille de celle-ci.
+pub(crate) const FIN: u64 = SURPOIDS as u64 + 4;
+
+/// Octets qu'un morceau prend dans son paquet, avec sa ligne dans la liste.
+pub(crate) fn part(place: &Place) -> u64 {
+    let ligne = if place.clair == 0 { 37 } else { 41 };
+    u64::from(place.taille) + ligne
+}
+
 /// Paquet en cours de remplissage, en mémoire.
 #[derive(Debug)]
 pub(crate) struct Paquet {

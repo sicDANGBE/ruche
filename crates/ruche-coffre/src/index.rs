@@ -4,12 +4,13 @@
 //! tableau trié de 72 Mio ; une table de hachage en prendrait le double. Seuls
 //! les morceaux neufs, pas encore dans un fichier d'index, sont dans une table.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::chiffre::Cles;
-use crate::fichier::{noms, ranger, relire};
+use crate::fichier::{noms, ranger, relire, sur};
+use crate::paquet;
 use crate::{CoffreError, Empreinte, Sorte, Support};
 
 /// Morceaux par fichier d'index, au plus.
@@ -91,6 +92,8 @@ pub(crate) struct Index {
     /// Paquets écrits, absents de tout fichier d'index.
     a_ecrire: Vec<(u32, Sorte, Contenu)>,
     en_attente: usize,
+    /// Arbres trouvés abîmés : à réécrire s'ils reviennent.
+    abimes: HashSet<Empreinte>,
     /// Fichiers d'index lus ou écrits.
     fichiers: BTreeSet<Empreinte>,
 }
@@ -161,6 +164,9 @@ impl Index {
     /// Note un morceau posé dans un paquet ouvert.
     pub(crate) fn noter(&mut self, id: Empreinte, sorte: Sorte, place: Place) {
         self.neufs.insert((id, sorte), place);
+        if sorte == Sorte::Arbre {
+            self.abimes.remove(&id);
+        }
     }
 
     /// Places connues d'un morceau, la même donnée pouvant être rangée
@@ -181,6 +187,79 @@ impl Index {
     /// à la fois un fichier et un dossier : restic les cherche séparément.
     pub(crate) fn contient(&self, id: &Empreinte, sorte: Sorte) -> bool {
         self.places(id).any(|(s, _)| s == sorte)
+            && !(sorte == Sorte::Arbre && self.abimes.contains(id))
+    }
+
+    /// Note un arbre illisible : le déposer encore l'écrira de nouveau.
+    pub(crate) fn noter_abime(&mut self, id: Empreinte) {
+        self.abimes.insert(id);
+    }
+
+    /// Compare l'index aux paquets présents, par leur nom et leur taille.
+    /// Oublie ceux qui manquent ou sont coupés, dans les fichiers d'index
+    /// aussi, et rend leur nombre. Leurs morceaux seront renvoyés s'ils
+    /// existent encore.
+    pub(crate) fn controler(
+        &mut self,
+        support: &dyn Support,
+        cles: &Cles,
+    ) -> Result<usize, CoffreError> {
+        let mut tailles = vec![0u64; self.paquets.len()];
+        for m in &self.tries {
+            let place = m.place();
+            tailles[place.paquet as usize] += paquet::part(&place);
+        }
+        let liste = support.lister("data").map_err(sur("data"))?;
+        let mut presents: Vec<(Empreinte, u64)> = liste
+            .iter()
+            .filter_map(|(nom, taille)| {
+                let (debut, nom) = nom.split_once('/')?;
+                let id = Empreinte::lire(nom)?;
+                (nom.get(..2)? == debut).then_some((id, *taille))
+            })
+            .collect();
+        drop(liste);
+        presents.sort_unstable();
+        let perdu = |numero: usize| {
+            // Zéro : écrit par nous, pas encore dans un fichier d'index.
+            let attendu = tailles[numero];
+            attendu != 0
+                && self.paquets[numero].is_some_and(|nom| {
+                    let entier = (nom, attendu + paquet::FIN);
+                    presents.binary_search(&entier).is_err()
+                })
+        };
+        let perdus: HashMap<u32, Empreinte> = (0..self.paquets.len())
+            .filter(|n| perdu(*n))
+            .filter_map(|n| Some((n as u32, self.paquets[n]?)))
+            .collect();
+        if perdus.is_empty() {
+            return Ok(0);
+        }
+        self.tries
+            .retain(|m| !perdus.contains_key(&m.place().paquet));
+        let perdus: HashSet<Empreinte> = perdus.into_values().collect();
+        for nom in self.fichiers.clone() {
+            let chemin = format!("{DOSSIER}/{nom}");
+            let json = relire(support, cles, DOSSIER, &nom, MAX_FICHIER)?;
+            let mut lu: FichierIndex =
+                serde_json::from_slice(&json).map_err(|_| CoffreError::Altere(chemin.clone()))?;
+            let paquets = lu.packs.get_or_insert_default();
+            let avant = paquets.len();
+            paquets.retain(|p| !perdus.contains(&p.id));
+            if paquets.len() == avant {
+                continue;
+            }
+            // Le nouveau d'abord : coupé ici, le dépôt garde au pire les deux.
+            if !paquets.is_empty() {
+                let json = serde_json::to_vec(&lu)
+                    .map_err(|_| CoffreError::Interne("index impossible à écrire"))?;
+                self.fichiers.insert(ranger(support, cles, DOSSIER, &json)?);
+            }
+            support.effacer(&chemin).map_err(sur(&chemin))?;
+            self.fichiers.remove(&nom);
+        }
+        Ok(perdus.len())
     }
 
     /// Note qu'un paquet est écrit, sous ce nom. Écrit un fichier d'index

@@ -6,12 +6,17 @@
 //! Ce crate ne sait rien de Ruche.
 #![forbid(unsafe_code)]
 
+mod arbre;
 mod chiffre;
+mod decoupe;
 mod depot;
+mod ecrire;
 mod fichier;
 mod index;
+mod instantane;
 mod paquet;
 mod polynome;
+mod source;
 mod support;
 mod verrou;
 
@@ -21,6 +26,8 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 pub use depot::Depot;
+pub use ecrire::{Choix, Copie, Origine};
+pub use instantane::{Copies, Instantane, NonCopie};
 pub use support::{Dossier, Support};
 
 /// Plus gros morceau de fichier : 8 Mio, comme la découpe de restic.
@@ -80,6 +87,31 @@ pub enum CoffreError {
     /// Morceau trop gros : sa taille, puis la limite de sa sorte.
     #[error("morceau de {0} octets : {1} au plus")]
     TropGros(usize, usize),
+    /// Dossier demandé que le noyau refuse de lire, ou flux qui s'arrête.
+    #[error("{fichier} : lecture impossible, copie abandonnée : {cause}")]
+    Lecture {
+        /// Volume et chemin, ou nom du flux.
+        fichier: String,
+        /// Cause.
+        #[source]
+        cause: io::Error,
+    },
+    /// Un dossier demandé manque : ne pas le taire, la copie paraîtrait bonne.
+    #[error(
+        "{0} : aucun dossier de ce nom dans le volume, corriger la liste des dossiers à copier"
+    )]
+    DossierAbsent(String),
+    /// Nom ou chemin demandé qui ne peut pas être copié.
+    #[error("`{chemin}` : {raison}")]
+    Chemin {
+        /// Tel que demandé.
+        chemin: String,
+        /// Ce qui ne va pas.
+        raison: &'static str,
+    },
+    /// Une copie sans rien dedans ferait croire que tout va bien.
+    #[error("rien à copier : aucun fichier ni flux, vérifier les volumes et la liste des dossiers")]
+    Vide,
     /// Aléa du noyau indisponible.
     #[error("aléa du noyau indisponible")]
     Alea,
