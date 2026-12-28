@@ -2,10 +2,11 @@
 //! état, relié en mémoire ; la machine 1 est le maître.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use futures::future::BoxFuture;
 use ruche_lien::{Identite, Machine, Role};
+use ruche_reprise::essai::Systemd;
 use ruche_state::{Forme, Options, Pairs, Registre};
 
 use super::*;
@@ -21,6 +22,8 @@ struct Reseau {
     /// Les messages de 2 qui contiennent ce texte attendent.
     retenu: Mutex<Option<&'static str>>,
     en_attente: AtomicBool,
+    /// Durée du trajet de 2 vers 1, en millisecondes.
+    trajet: AtomicU64,
 }
 
 impl Reseau {
@@ -52,6 +55,10 @@ impl Pairs for Depuis {
             if *moi == 1 && r.sourde.load(SeqCst) {
                 return Err("coupé".into());
             }
+            if *moi == 2 {
+                let trajet = r.trajet.load(SeqCst);
+                tokio::time::sleep(Duration::from_millis(trajet)).await;
+            }
             while *moi == 2 && r.retient(&corps) {
                 r.en_attente.store(true, SeqCst);
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -65,6 +72,7 @@ impl Pairs for Depuis {
 
 struct Duo {
     reseau: Arc<Reseau>,
+    systemd: Systemd,
     un: Arc<Keyring>,
     deux: Arc<Keyring>,
     parts: Vec<String>,
@@ -118,15 +126,18 @@ impl Duo {
         attendre("copie", || Registre::lire(&n[1].read()).is_some()).await;
 
         let parts: Vec<String> = parts.iter().map(Share::to_text).collect();
+        let systemd = Systemd::new();
         let ring = |i: usize| {
             let check = dossiers[i].path().join("master.check");
-            let ring = Keyring::new(n[i].clone(), check, Reserve::aucune().into());
+            let reserve = [Reserve::aucune(), systemd.reserve()].into_iter().nth(i);
+            let ring = Keyring::new(n[i].clone(), check, reserve.unwrap().into());
             ring.unlock(&parts[..2]).unwrap();
             ring
         };
         Duo {
             un: ring(0),
             deux: ring(1),
+            systemd,
             reseau,
             parts,
             _dossiers: dossiers,
@@ -217,6 +228,88 @@ async fn key_made_while_a_rekey_is_on_its_way_is_kept() {
     tient(&d, 1, &mot, &neuves).await;
 }
 
+/// 2 change la clé maître et plante entre son écriture et le rattrapage. Rend
+/// les nouvelles parts, et le mot de passe que 1 a donné entre-temps.
+async fn plante(d: &Duo) -> (Vec<String>, ruche_api::MotDePasse) {
+    let neuves = d.deux.rekey_begin(&d.parts[..2]).unwrap();
+    d.reseau.retenir(Some("nskey/plateforme"));
+    let (deux, p) = (d.deux.clone(), neuves.clone());
+    let change = tokio::spawn(async move { deux.rekey_confirm(&p[..2]).await });
+    attendre("écriture retenue", || d.reseau.en_attente.load(SeqCst)).await;
+    let mot = cle::tests::mot_de_passe(&d.un, 1).await.unwrap();
+    d.reseau.retenir(Some("cluster/barriere/2"));
+    attendre("rattrapage retenu", || d.reseau.en_attente.load(SeqCst)).await;
+    change.abort();
+    assert!(change.await.unwrap_err().is_cancelled());
+    d.reseau.retenir(None);
+    d.un.unlock(&neuves[..2]).unwrap();
+    assert!(
+        cle::tests::mot_de_passe(&d.un, 1).await.is_err(),
+        "en arrière"
+    );
+    (neuves, mot)
+}
+
+impl Duo {
+    /// Un Ruche neuf sur la machine 2.
+    fn relancer(&mut self, reserve: Reserve) {
+        let n = self.reseau.noeuds.lock().unwrap()[1].clone();
+        let check = self._dossiers[1].path().join("master.check");
+        self.deux = Keyring::new(n, check, reserve.into());
+    }
+
+    async fn fini(&self) {
+        let n = self.reseau.noeuds.lock().unwrap().clone();
+        for n in n {
+            attendre("changement fini", || !plein(&n.read(), EN_COURS)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rekey_cut_by_a_crash_is_finished_at_restart() {
+    let mut d = Duo::new().await;
+    let (neuves, mot) = plante(&d).await;
+    assert_eq!(d.systemd.noms().len(), 2);
+    d.relancer(d.systemd.reserve());
+    let Trouve::Cle(r) = d.deux.trouver() else {
+        panic!("clé en réserve");
+    };
+    d.deux.reprendre(r);
+    d.fini().await;
+    attendre("ancienne jetée", || d.systemd.noms().len() == 1).await;
+    tient(&d, 1, &mot, &neuves).await;
+}
+
+/// Pas de plantage, seulement un échec : l'ancienne clé est encore en mémoire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_rekey_is_finished_at_unlock() {
+    let d = Duo::new().await;
+    let (neuves, mot) = plante(&d).await;
+    d.deux.unlock(&neuves[..2]).unwrap();
+    d.fini().await;
+    tient(&d, 1, &mot, &neuves).await;
+}
+
+/// La réserve est perdue avec la machine éteinte : la clé restée en arrière
+/// n'est pas remplacée, et le changement suivant la nomme.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_the_old_key_nothing_is_replaced() {
+    let mut d = Duo::new().await;
+    let (neuves, _) = plante(&d).await;
+    let avant = copie_enveloppee(&d.deux.state, 1).unwrap();
+    d.relancer(Reserve::aucune());
+    d.deux.unlock(&neuves[..2]).unwrap();
+    let encore = d.deux.rekey_begin(&neuves[..2]).unwrap();
+    let r = d.deux.rekey_confirm(&encore[..2]).await;
+    let Err(RekeyError::Unchanged(e)) = r else {
+        panic!("{r:?}");
+    };
+    assert!(e.contains("coffre/cle/1"), "{e}");
+    cle::tests::mot_de_passe(&d.un, 1).await.unwrap_err();
+    assert_eq!(copie_enveloppee(&d.deux.state, 1).unwrap(), avant);
+}
+
 /// L'état de 2 est en retard : la clé existe, 2 ne le sait pas.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_machine_never_replaces_a_key() {
@@ -251,36 +344,42 @@ async fn a_late_machine_does_not_forget_a_key_in_a_rekey() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_password_given_is_ever_lost() {
     let d = Duo::new().await;
+    // Un vrai réseau : l'ordre de 2 peut arriver après l'écriture de 1.
+    d.reseau.trajet.store(10, SeqCst);
     let fini = Arc::new(AtomicBool::new(false));
-    let (deux, f) = (d.deux.clone(), fini.clone());
+    let donnes = Arc::new(Mutex::new(Vec::new()));
+    let (deux, f, dn) = (d.deux.clone(), fini.clone(), donnes.clone());
     let cree = tokio::spawn(async move {
-        let mut donnes = Vec::new();
-        for machine in 10.. {
-            if f.load(SeqCst) {
-                break;
-            }
+        let mut machine = 10;
+        while !f.load(SeqCst) {
             match cle::tests::mot_de_passe(&deux, machine).await {
-                Ok(mot) => donnes.push((machine, mot)),
+                Ok(mot) => {
+                    dn.lock().unwrap().push((machine, mot));
+                    machine += 1;
+                }
+                // La même est redemandée : sa clé est peut-être à refaire.
                 Err(Locked) => tokio::time::sleep(Duration::from_millis(5)).await,
             }
         }
-        donnes
     });
     let mut parts = d.parts.clone();
-    for _ in 0..8 {
+    for tour in 0..8 {
         parts = changer(&d.un, &parts).await;
         d.rattrapee(&parts).await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Une création prend plusieurs écritures, plus lentes sur une machine
+        // chargée : attendre qu'une aboutisse, pas un temps fixe. Puis couper
+        // les suivantes à des moments différents.
+        let deja = donnes.lock().unwrap().len();
+        attendre("une clé de plus", || donnes.lock().unwrap().len() > deja).await;
+        tokio::time::sleep(Duration::from_millis(tour * 4)).await;
     }
     fini.store(true, SeqCst);
-    let donnes = cree.await.unwrap();
-    assert!(donnes.len() > 5, "{} clés", donnes.len());
+    cree.await.unwrap();
     changer(&d.un, &parts).await;
+    let donnes = std::mem::take(&mut *donnes.lock().unwrap());
+    assert!(donnes.len() >= 8, "{} clés", donnes.len());
     for (machine, mot) in donnes {
-        assert_eq!(
-            cle::tests::mot_de_passe(&d.un, machine).await.unwrap(),
-            mot,
-            "{machine}"
-        );
+        let relu = cle::tests::mot_de_passe(&d.un, machine).await;
+        assert_eq!(relu.unwrap(), mot, "{machine}");
     }
 }
