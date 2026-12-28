@@ -88,5 +88,5 @@ fn a_namespace_without_quota_serializes_as_before() {
 fn quota_needs_the_new_level() {
     let o = Object::Namespace(equipe("[quota]\nmemory = \"8Gi\"\n").unwrap());
     let r = requis(&o).unwrap();
-    assert_eq!((r.champ, r.niveau), ("quota", 2));
+    assert_eq!((r.champ, r.niveau), ("quota", 3));
 }

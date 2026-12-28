@@ -13,7 +13,7 @@ use crate::registre::Registre;
 use crate::store::{Command, Store};
 
 /// Plus haut niveau que cette version sait lire.
-pub const NIVEAU: u32 = 2;
+pub const NIVEAU: u32 = 3;
 /// Plus bas niveau que cette version sait lire.
 pub const PLANCHER: u32 = 1;
 
@@ -238,6 +238,9 @@ mod tests {
             objet(
                 "kind = \"depot\"\nnamespace = \"plateforme\"\nurl = \"https://h.test/a.git\"\nnamespaces = [\"a/x\"]\n",
             ),
+            objet(
+                "kind = \"namespace\"\nnamespace = \"plateforme\"\n[quota]\nmemory = \"1Gi\"\nprojets = 2\n",
+            ),
             // En dernier : ensuite, un ordre sans signature est écarté.
             r.fondation(),
         ];
@@ -266,8 +269,8 @@ mod tests {
             Command::Delete(o.key()),
             Command::Delete(o.key()),
             annonce(1).ecriture(2),
-            lot(10),
             lot(11),
+            lot(12),
             Command::PutBlob {
                 key: "depot/web/suivi".into(),
                 value: b"{}".to_vec(),

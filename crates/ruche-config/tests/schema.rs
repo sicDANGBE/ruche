@@ -579,9 +579,10 @@ fn row(prefix: &str, f: &Field) -> String {
 
 /// Objets de chaque niveau : par ligne, le fichier TOML et ce que l'état en
 /// garde, en JSON.
-const LEVELS: [&str; 2] = [
+const LEVELS: [&str; 3] = [
     include_str!("niveaux/1.jsonl"),
     include_str!("niveaux/2.jsonl"),
+    include_str!("niveaux/3.jsonl"),
 ];
 
 fn level(n: usize) -> Vec<(String, String)> {
@@ -627,7 +628,7 @@ fn every_later_field_states_its_level() {
     }
 }
 
-/// A écrit `niveaux/2.jsonl` ; sert de modèle pour le prochain niveau.
+/// A écrit `niveaux/3.jsonl` ; sert de modèle pour le prochain niveau.
 #[test]
 #[ignore = "écrit les objets de référence d'un niveau"]
 fn write_the_reference_objects() {
@@ -639,6 +640,6 @@ fn write_the_reference_objects() {
             texte.push('\n');
         }
     }
-    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/2.jsonl");
+    let f = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/niveaux/3.jsonl");
     std::fs::write(f, texte).unwrap();
 }
