@@ -646,6 +646,7 @@ fn service_obj(
     let r = root.t;
     cx.unknown_root(root, schema::SERVICE);
     let ports = cx.port_list(root, "ports").unwrap_or_default();
+    let copies = copies(cx, root);
     let export = cx.opt_bool(root, "export").unwrap_or(false);
     let trace = match cx.opt_str(root, "trace").as_deref() {
         None | Some("refuse") => false,
@@ -850,6 +851,7 @@ fn service_obj(
         configs,
         env_from,
         start,
+        copies,
         config_files: BTreeMap::new(),
     }))
 }
@@ -1032,6 +1034,28 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
     };
     let help = "par exemple `http = \"/healthz\"` avec `port = 8080`";
     (probe_test(cx, s, help), timing)
+}
+
+/// Instances à lancer. Un volume n'en admet qu'une.
+fn copies(cx: &mut Cx<'_>, root: &Sec<'_>) -> u32 {
+    let Some(n) = cx.opt_int(root, "copies", 20) else {
+        return 1;
+    };
+    let span = Cx::item_span(root, "copies");
+    if n == 0 {
+        cx.err("R0107", "`copies` doit valoir au moins 1", span)
+            .help = Some("pour arrêter un service sans l'effacer : `ruche stop <nom>`".into());
+        return 1;
+    }
+    let volumes = root.t.get("volumes").and_then(|v| v.as_table_like());
+    if n > 1 && volumes.is_some_and(|v| !v.is_empty()) {
+        cx.err("R0217", "plusieurs `copies` d'un service qui a un volume", span)
+            .help = Some(
+            "deux instances sur les mêmes fichiers les abîmeraient : retirez `copies`. Une base se copie avec sa propre réplication, un service par copie".into(),
+        );
+        return 1;
+    }
+    u32::try_from(n).unwrap_or(1)
 }
 
 /// Sonde de démarrage. Sans section, c'est `[probe]` qui sert.

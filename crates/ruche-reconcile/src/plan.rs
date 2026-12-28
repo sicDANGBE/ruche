@@ -44,6 +44,8 @@ pub struct Instance {
     pub config: String,
     /// État.
     pub state: InstanceState,
+    /// Déjà retirée du proxy et du DNS, pas encore arrêtée.
+    pub draining: bool,
     /// CPU appliqué.
     pub cpu: Cpu,
     /// Mémoire appliquée.
@@ -61,6 +63,8 @@ pub struct Desired {
     pub memory: Memory,
     /// Service avec volumes : jamais deux instances à la fois.
     pub stateful: bool,
+    /// Instances à garder en marche ; une seule avec des volumes.
+    pub copies: u32,
     /// Délai d'arrêt propre.
     pub grace: Duration,
     /// Une version antérieure saine est connue : un échec de la nouvelle
@@ -163,7 +167,12 @@ pub fn plan(
     };
 
     if failed_config == Some(d.config.as_str()) {
-        for c in cur.iter().filter(|c| c.state != InstanceState::Stopping) {
+        // Celles qui servent restent : rien ne les remplacerait.
+        let useless = |c: &&&Instance| {
+            use InstanceState::{Creating, Starting, Unhealthy};
+            matches!(c.state, Creating | Starting | Unhealthy)
+        };
+        for c in cur.iter().filter(useless) {
             out.push(stop(c, d.grace));
         }
         out.push(Action::Wait {
@@ -172,66 +181,106 @@ pub fn plan(
         return out;
     }
 
-    let Some(c) = cur.first() else {
-        if d.stateful && !old.is_empty() {
-            for o in old.iter().filter(|o| o.state != InstanceState::Stopping) {
-                out.push(stop(o, d.grace));
-            }
-            out.push(Action::Wait {
-                reason: "arrêt de l'ancienne instance avant de reprendre le volume".into(),
-            });
-            return out;
+    if d.stateful && cur.is_empty() && !old.is_empty() {
+        for o in old.iter().filter(|o| o.state != InstanceState::Stopping) {
+            out.push(stop(o, d.grace));
         }
-        if !backoff_left.is_zero() {
-            out.push(Action::Wait {
-                reason: format!("redémarrage dans {} s", backoff_left.as_secs().max(1)),
-            });
-            return out;
-        }
-        out.push(Action::Create {
-            config: d.config.clone(),
+        out.push(Action::Wait {
+            reason: "arrêt de l'ancienne instance avant de reprendre le volume".into(),
         });
         return out;
-    };
-
-    // Une seule instance par service au jalon 1 : les surnuméraires s'arrêtent.
-    for extra in cur
-        .iter()
-        .skip(1)
-        .filter(|e| e.state != InstanceState::Stopping)
-    {
-        out.push(stop(extra, d.grace));
     }
-    match c.state {
-        InstanceState::Unhealthy => {
-            if !old.is_empty() || d.has_rollback {
-                out.push(Action::RolloutFailed {
-                    config: d.config.clone(),
-                });
-            }
-            out.push(stop(c, d.grace));
+
+    let copies = match d.stateful {
+        true => 1,
+        false => d.copies.max(1) as usize,
+    };
+    let retire = |i: &Instance| Action::Retire {
+        id: i.id.clone(),
+        grace: ROLLOUT_DRAIN,
+    };
+    let serves = |i: &&&Instance| i.state == InstanceState::Ready && !i.draining;
+
+    let sick = || cur.iter().filter(|c| c.state == InstanceState::Unhealthy);
+    if let Some(first) = sick().next() {
+        if !old.is_empty() || d.has_rollback {
+            out.push(Action::RolloutFailed {
+                config: d.config.clone(),
+            });
+            out.extend(sick().map(|c| stop(c, d.grace)));
             return out;
         }
-        InstanceState::Ready => {
-            for o in old.iter().filter(|o| o.state != InstanceState::Stopping) {
-                out.push(match o.state {
-                    InstanceState::Ready => Action::Retire {
-                        id: o.id.clone(),
-                        grace: ROLLOUT_DRAIN,
-                    },
-                    // Personne ne l'atteint : rien à attendre.
-                    _ => stop(o, ROLLOUT_DRAIN),
-                });
-            }
+        // Si toutes sont muettes, la cause est ailleurs : une à la fois.
+        let busy = cur.iter().any(|c| {
+            use InstanceState::{Creating, Starting, Stopping};
+            matches!(c.state, Creating | Starting | Stopping)
+        });
+        if !busy && cur.len() >= copies {
+            out.push(stop(first, d.grace));
+            return out;
         }
-        _ => {}
     }
-    if c.state != InstanceState::Stopping && (c.cpu != d.cpu || c.memory != d.memory) {
-        out.push(Action::Resize {
-            id: c.id.clone(),
-            cpu: d.cpu,
-            memory: d.memory,
+
+    // En trop : d'abord celles qui partent déjà, puis celles qui ne servent pas.
+    let mut extra: Vec<(usize, &&Instance)> = cur
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.state != InstanceState::Stopping)
+        .collect();
+    let excess = extra.len().saturating_sub(copies);
+    extra.sort_by_key(|(n, c)| (serves(&c), !c.draining, std::cmp::Reverse(*n)));
+    extra.truncate(excess);
+    extra.sort_by_key(|(n, _)| *n);
+    for (_, c) in &extra {
+        out.push(match c.state {
+            InstanceState::Ready if !d.stateful => retire(c),
+            _ => stop(c, d.grace),
         });
     }
+
+    let new = cur.iter().filter(serves).count();
+    if new > 0 {
+        let mut more = (new + old.iter().filter(serves).count()).saturating_sub(copies);
+        for o in old.iter().filter(|o| o.state != InstanceState::Stopping) {
+            match o.state {
+                InstanceState::Ready if o.draining => out.push(retire(o)),
+                InstanceState::Ready if more > 0 => {
+                    more -= 1;
+                    out.push(retire(o));
+                }
+                InstanceState::Ready => {}
+                // Personne ne l'atteint : rien à attendre.
+                _ => out.push(stop(o, ROLLOUT_DRAIN)),
+            }
+        }
+    }
+
+    for c in cur.iter().filter(|c| c.state != InstanceState::Stopping) {
+        if c.cpu != d.cpu || c.memory != d.memory {
+            out.push(Action::Resize {
+                id: c.id.clone(),
+                cpu: d.cpu,
+                memory: d.memory,
+            });
+        }
+    }
+
+    // Pendant une mise à jour, une à la fois, et au plus une de plus que voulu.
+    let all = copies.saturating_sub(cur.len());
+    let missing = match () {
+        () if old.is_empty() => all,
+        () if cur.is_empty() => 1,
+        () if live.len() > copies || new < cur.len() => 0,
+        () => all.min(1),
+    };
+    if missing > 0 && !backoff_left.is_zero() {
+        out.push(Action::Wait {
+            reason: format!("redémarrage dans {} s", backoff_left.as_secs().max(1)),
+        });
+        return out;
+    }
+    out.extend((0..missing).map(|_| Action::Create {
+        config: d.config.clone(),
+    }));
     out
 }

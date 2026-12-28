@@ -322,6 +322,15 @@ pub struct VolumeSpec {
     pub size: Option<Memory>,
 }
 
+fn one() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // imposé par serde
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
 /// Service : l'unique objet de charge de Ruche.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -385,6 +394,9 @@ pub struct ServiceSpec {
     /// Sonde de démarrage ; `None` : la même que `probe`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<StartProbe>,
+    /// Instances à garder en marche ensemble ; 1 avec un volume.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub copies: u32,
     /// Fichiers des `configs`, chemin complet → contenu. Remplis par
     /// [`ServiceSpec::with_configs`], jamais écrits dans l'état.
     #[serde(skip)]
