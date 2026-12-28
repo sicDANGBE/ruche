@@ -51,6 +51,13 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient
   avec ses anciens réglages. `{ depuis = "nginx.conf" }` prend un fichier à côté du TOML.
   [Guide](docs/guide-depuis-kubernetes.md#les-réglages), `ruche explain config`.
+- `sudo ruche completion --mettre-a-jour` remet à jour l'autocomplétion seule, et
+  `ruche help completion` explique comment elle suit la version installée.
+
+### Changé
+
+- `ruche update` et `ruche install` mettent aussi à jour l'autocomplétion de zsh et de fish si
+  elle est installée, et `ruche uninstall` la retire. Avant, seul bash était traité.
 
 ### Changé
 

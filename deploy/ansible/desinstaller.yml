@@ -63,6 +63,8 @@
         - /etc/systemd/system/var-lib-ruche.mount
         - /usr/local/bin/ruche
         - /etc/bash_completion.d/ruche
+        - /usr/local/share/zsh/site-functions/_ruche
+        - /etc/fish/completions/ruche.fish
 
     - name: Recharger systemd
       ansible.builtin.systemd_service:

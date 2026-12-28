@@ -39,8 +39,8 @@ use serde_json::Value;
 pub use aide::parse;
 pub use cible::CibleAction;
 pub use cle::CleAction;
-pub use complete::install_bash;
 pub use complete::{Shell, complete_from_env};
+pub use complete::{files as completion_files, refresh as refresh_completion};
 pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{read_shares, send as send_shares, show as show_shares};
@@ -379,20 +379,31 @@ puis, dans le fichier du service :
         #[command(subcommand)]
         action: MfaAction,
     },
-    /// Écrit le script d'autocomplétion pour votre shell.
+    /// Écrit, installe ou met à jour l'autocomplétion de votre shell.
     #[command(after_help = "Pour l'activer, puis ouvrir un nouveau terminal :
   sudo ruche completion bash --installer      pour tous les comptes (ou zsh, fish)
   source <(ruche completion bash)             pour ce terminal, ou dans ~/.bashrc
+
+Mise à jour : rien à faire. Les commandes et les options proposées sont celles
+du programme installé, et `ruche update` remet aussi le script à jour. Pour ne
+mettre à jour que lui, puis ouvrir un nouveau terminal :
+  sudo ruche completion --mettre-a-jour       bash, et zsh ou fish si installés
+Une copie faite ailleurs, par exemple dans votre dossier personnel, reste à
+refaire à la main.
 
 Les noms de services, d'objets et de namespaces viennent du démon : ils sont
 proposés si votre compte a le droit de les lire. Après `sudo ruche`, en bash et
 zsh, ils sont demandés avec sudo, s'il n'a pas de mot de passe à redemander.")]
     Completion {
         /// Shell.
-        shell: Shell,
+        #[arg(required_unless_present = "mettre_a_jour")]
+        shell: Option<Shell>,
         /// L'installe pour tous les comptes au lieu de l'afficher (root).
         #[arg(long)]
         installer: bool,
+        /// Remet à jour les scripts déjà installés sur la machine (root).
+        #[arg(long, conflicts_with_all = ["shell", "installer"])]
+        mettre_a_jour: bool,
     },
     /// Liste les types d'objets et explique chaque champ de leurs fichiers.
     ///
@@ -931,7 +942,12 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             namespace,
             file,
         } => load::run(&api, service, namespace, file.as_deref()).await,
-        Commande::Completion { shell, installer } => complete::script(*shell, *installer),
+        Commande::Completion {
+            shell: Some(shell),
+            installer,
+            ..
+        } => complete::script(*shell, *installer),
+        Commande::Completion { shell: None, .. } => complete::update(),
         Commande::Explain {
             sujet,
             tout,
