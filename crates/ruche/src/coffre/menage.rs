@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ruche_coffre::{Abime, Bilan, Bornes, Calendrier, CoffreError, Empreinte, Regle};
-use ruche_config::{DisqueSpec, Lieu, ObjectKey};
+use ruche_config::{DisqueSpec, ObjectKey};
 use ruche_core::{Name, human};
 use ruche_state::Local;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,8 @@ use super::processus::{
     lire, ouvrir_depot,
 };
 use super::service::{
-    BATTEMENT, Coffre, Enfant, Fiche, generation, nom_depot, nom_machine, refus, refusee, rien,
+    BATTEMENT, Coffre, Enfant, Fiche, generation, lieu, nom_depot, nom_machine, refus, refusee,
+    rien,
 };
 use super::veille::Battement;
 
@@ -618,25 +619,22 @@ impl Coffre {
             let fiche = Fiche::de(&state, d, ici);
             (fiche, generation(&state), nom_machine(&state, ici))
         };
-        let voisine = self.voisine(&self.state.read(), d)?;
         if fiche.id.is_none() || (fiche.machine, fiche.numero) != (ici, acces.numero) {
             return Ok(None);
         }
-        let porte = match &voisine {
-            Some(h) => {
-                let vers = self.ouvrir_loin(h, d, acces.numero, But::Menage, self.delais.muet);
-                Some(vers.await?)
-            }
-            None => None,
-        };
-        let Lieu::Vm { dossier, .. } = &d.lieu;
+        let porte = self.porte(d, acces.numero, But::Menage, self.delais.muet);
+        let porte = porte.await?;
+        let (dossier, s3) = lieu(d);
+        let depot = nom_depot(ici, acces.numero);
+        let cache = s3.as_ref().and_then(|_| self.cache_s3(d, &depot));
         let mission = Mission {
             usage: Usage::Menage,
             cgroup: None,
             disque: Disque {
                 nom: d.name.to_string(),
-                dossier: dossier.into(),
-                depot: nom_depot(ici, acces.numero),
+                dossier,
+                s3,
+                depot,
                 connu: true,
                 precedent: None,
                 accepte: true,
@@ -647,6 +645,7 @@ impl Coffre {
             battement: BATTEMENT.min(self.delais.muet / 5),
             loin: None,
             tenir: Tenir::default(),
+            cache,
         };
         let mut e = self.lancer_vers(porte, mission, None, tour).await?;
         match e.lire().await {

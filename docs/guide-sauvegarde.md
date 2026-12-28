@@ -66,7 +66,8 @@ sudo ruche apply -f coffre.toml
 Un disque branché au serveur ne protège ni du feu, ni du vol, ni d'un pirate devenu root. Ayez-en
 deux, et gardez-en toujours un ailleurs. Avec une seconde machine reliée, copiez aussi
 [sur son disque](reference-sauvegarde.md#sur-le-disque-dune-autre-machine) : la première, même piratée,
-ne peut pas y détruire ses anciennes copies.
+ne peut pas y détruire ses anciennes copies. Sans seconde machine, [un stockage S3](reference-sauvegarde.md#dans-un-stockage-s3)
+fait le même travail.
 
 ## 2. Dire quoi copier
 
@@ -272,6 +273,10 @@ Avec un disque USB, préparé [comme le premier](#1-le-premier-disque), et vos p
 Il vous faut ce disque et 2 parts. Sur une machine neuve, faites les étapes 4 à 8 ci-dessus : ce sont
 les mêmes. Vous retrouvez l'état de la dernière copie.
 
+**Le disque a brûlé aussi, mais vous copiez dans un stockage S3** : à l'étape 5, rien à monter. Il faut
+2 parts et la clé d'accès du stockage, qu'on vous demande :
+[la commande](reference-sauvegarde.md#depuis-un-stockage-s3).
+
 **Sans Ruche**, sur n'importe quelle machine Linux : les copies sont au format de
 [restic](https://restic.net). Avec le programme `ruche`, sans l'installer, et le dossier
 `machine-…` du disque :
@@ -308,7 +313,7 @@ n'abîme pas celles d'avant.
 
 ## 7. Limites
 
-**Pas encore là** : les copies sur NFS ou S3, et les essais de restauration automatiques.
+**Pas encore là** : les copies sur NFS, et les essais de restauration automatiques.
 
 **Un pirate devenu root efface aussi le disque branché** : gardez-en un débranché, ou copiez aussi
 [sur une autre machine](reference-sauvegarde.md#sur-le-disque-dune-autre-machine).

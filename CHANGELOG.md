@@ -39,6 +39,12 @@ Rien de ceci n'est dans la 0.5.0. Quand elle sera sortie, cette partie prendra l
   n'en lit rien. Le débit laisse la moitié du lien aux sites (`debit_max`), et une machine prend au plus
   la moitié du disque (`part_max`). `ruche disque rendre` rend les copies d'une machine perdue.
   [Référence](docs/reference-sauvegarde.md#sur-le-disque-dune-autre-machine).
+- **Copier dans un stockage S3**, AWS ou compatible (`type = "s3"`) : chiffré avant de partir, avec une clé d'accès
+  gardée dans un `secret`. `ruche disque` signale un seau sans versions, ou une clé qui peut effacer les
+  anciennes. Un cache sur la machine tient le coût : 20 requêtes au plus pour une copie sans rien de neuf.
+  `ruche restaurer --machine --depuis https://…` remonte un serveur neuf sans rien y déclarer ; la clé est
+  tapée, ou lue dans un fichier (`--cle-s3`). Essayé avec MinIO, pas avec AWS.
+  [Référence](docs/reference-sauvegarde.md#dans-un-stockage-s3).
 - **Les vieilles copies partent seules** : Ruche garde 7 jours, 4 semaines et 6 mois de copies pour
   chaque service, et toujours la dernière complète. Ce qu'il retire reste 30 jours dans la `corbeille`
   du dépôt et peut être remis. Si une copie rétrécit de plus de moitié, plus rien n'est retiré pour ce
@@ -54,7 +60,7 @@ Rien de ceci n'est dans la 0.5.0. Quand elle sera sortie, cette partie prendra l
 
 ### À faire en mettant à jour
 
-- Dès le premier `heure`, `toutes_les`, `debit_max` ou `part_max` d'un `disque`, ou le premier horaire dans
+- Dès le premier `disque` de type `s3`, le premier `heure`, `toutes_les`, `debit_max` ou `part_max` d'un `disque`, ou le premier horaire dans
   `[sauvegarde]`, l'état ne se relit plus avec une 0.5 : **y revenir devient impossible**, même après les
   avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.6.0.
 - Une 0.3 ou une 0.4 passe d'abord par la 0.5.

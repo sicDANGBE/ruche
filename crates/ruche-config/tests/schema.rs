@@ -175,7 +175,12 @@ defaut = true
 {quand}"#
             )
         })
-        .to_vec(),
+        .into_iter()
+        .chain([
+            "namespace = \"plateforme\"\ntype = \"s3\"\nadresse = \"https://a.example\"\nregion = \"b\"\nseau = \"c\"\nprefixe = \"d\"\nsecret = \"e\"\nreseau_local = true\nusage = \"sauvegarde\"\n"
+                .to_owned(),
+        ])
+        .collect(),
         Kind::Config => vec![
             "namespace = \"a\"\n[fichiers]\nx = \"b\"\n[valeurs]\nX = \"b\"\n".to_owned(),
         ],

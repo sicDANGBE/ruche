@@ -19,7 +19,7 @@ pub const MAX: u64 = 1_000_000;
 const PETIT: u64 = 4 << 10;
 
 /// Ce qu'un dépôt en dit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Lue {
     /// Aucun numéro : un dépôt d'avant, ou tout neuf.
     Absente,

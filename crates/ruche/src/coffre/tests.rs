@@ -8,6 +8,7 @@ mod machines;
 mod menage;
 mod pertes;
 mod restaurer;
+mod s3;
 mod serveur;
 
 use std::collections::VecDeque;
@@ -32,7 +33,10 @@ use super::etat::{Essai, Suivi, Suivis};
 use super::hote::{Export, Garde, Hote, Volumes};
 use super::machine::{Ici, Reglages};
 use super::mesure::{Mesureur, Sonde, mesurer};
-use super::processus::{GENERATION, Mission, Nouvelle, Place, Usage, chercher, servir, trame};
+use super::processus::{
+    GENERATION, Lieu, Mission, Nouvelle, Place, Usage, chercher, servir, trame,
+};
+use super::s3::Attente;
 use super::service::{Coffre, Delais, Fait, Lanceur};
 use super::{Echec, cle};
 use crate::keyring::tests::Env;
@@ -41,10 +45,18 @@ use crate::keyring::tests::Env;
 pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>, prise: Option<UnixStream>) {
     std::thread::spawn(move || {
         let mener = || {
-            if let Usage::Chercher(machine) = m.usage {
+            let s3 = m.disque.s3.clone();
+            if let (Usage::Chercher(machine), None) = (m.usage, &s3) {
                 return chercher(&canal, &m, machine);
             }
-            if m.loin.is_none() {
+            let (prise, lieu) = match (s3, prise) {
+                (Some(c), Some(p)) => {
+                    let a = Attente::preparer(&m, c, p, m.cache.clone())?;
+                    (None, Lieu::Attendu(Box::new(a)))
+                }
+                (_, prise) => (prise, Lieu::Dossier),
+            };
+            if m.loin.is_none() && matches!(lieu, Lieu::Dossier) {
                 m.ouvrir()?;
             }
             let tenu = match m.usage {
@@ -61,6 +73,7 @@ pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>, prise: Option<U
                 coupe: || (),
                 loin: prise.map(|p| (p, m.loin.unwrap_or_default())),
                 tenu,
+                lieu,
             };
             servir(&canal, place)
         };

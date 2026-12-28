@@ -56,6 +56,7 @@ jiff.workspace = true
 nix = { workspace = true, features = ["term"] }
 assert_cmd.workspace = true
 ruche-reprise = { workspace = true, features = ["test-util"] }
+ruche-sigv4.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 rustix = { workspace = true, features = ["pty", "termios"] }

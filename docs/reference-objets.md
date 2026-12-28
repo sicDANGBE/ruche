@@ -717,20 +717,28 @@ Un disque de la même machine ne protège pas de la perte de cette machine.
 
 Avec `heure` et `fuseau`, ou `toutes_les`, Ruche y copie de lui-même son état et les services qui y vont. Un service qui a son propre horaire dans `[sauvegarde]` suit le sien. Sans aucun horaire, rien ne part seul : `ruche sauvegarde lancer`.
 
+Un `s3` se joint de chaque machine. La clé d'accès va dans un `secret` de `plateforme`, `identifiant:clé`. Le seau garde ses anciennes versions, et la clé ne peut pas les effacer : `ruche disque` signale l'inverse. Droits à donner : guide de la sauvegarde.
+
 Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
-| `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine |
-| `machine` | nom | obligatoire | machine où se trouve ce dossier |
-| `dossier` | texte | obligatoire | chemin absolu du dossier, hors de `/var/lib/ruche` |
+| `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine. `"s3"` : un seau d'un stockage compatible S3, que chaque machine joint elle-même |
+| `machine` | nom | obligatoire avec `type = "vm"` | machine où se trouve ce dossier |
+| `dossier` | texte | obligatoire avec `type = "vm"` | chemin absolu du dossier, hors de `/var/lib/ruche` |
+| `adresse` | texte | obligatoire avec `type = "s3"` | adresse du stockage, `https://hôte` ou `https://hôte:port`. `http://` demande `reseau_local = true` |
+| `region` | texte | obligatoire avec `type = "s3"` | région du seau ; pour MinIO, `"us-east-1"` sauf réglage |
+| `seau` | texte | obligatoire avec `type = "s3"` | nom du seau (`bucket`), déjà créé, avec ses versions gardées |
+| `prefixe` | texte | aucun | avec `type = "s3"` : dossier dans le seau ; sans lui, sa racine |
+| `secret` | nom | obligatoire avec `type = "s3"` | `secret` de `plateforme` qui contient la clé d'accès, sur une ligne : `identifiant:clé` |
+| `reseau_local` | `true` ou `false` | `false` | avec `type = "s3"` : accepte que l'adresse soit celle d'une machine du réseau local, comme un MinIO à la maison. Sans lui, une adresse privée est refusée |
 | `usage` | choix | obligatoire | à quoi sert ce disque. `"sauvegarde"` : il reçoit des copies |
-| `defaut` | `true` ou `false` | `false` | reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine |
+| `defaut` | `true` ou `false` | `false` | reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine, et un `s3` vaut pour toutes |
 | `heure` | texte | avec `fuseau` ; jamais avec `toutes_les` | heure de la copie automatique, de `"00:00"` à `"23:59"`, dans le fuseau `fuseau`. Dans un cluster, chaque machine y ajoute un décalage qui ne change pas, 10 minutes au plus |
 | `fuseau` | texte | obligatoire avec `heure` | fuseau horaire de `heure`, par son nom IANA |
 | `jours` | liste de textes | aucun | jours de copie, de `"lundi"` à `"dimanche"`, avec `heure`. Sans lui, tous les jours |
 | `toutes_les` | durée | aucun | à la place de `heure` : intervalle entre deux copies, de `"1m"` à `"168h"`, compté depuis minuit UTC |
-| `debit_max` | taille | aucun | octets par seconde, au plus, que chaque autre machine du cluster envoie sur ce disque, `"64Ki"` au moins ; sans lui, la moitié de ce que le lien sait porter ; les copies de cette machine et les restaurations ne sont pas bridées |
-| `part_max` | entier | aucun | part du disque que chaque autre machine du cluster peut occuper, corbeille comprise, de 1 à 95 centièmes ; sans elle, 50 |
+| `debit_max` | taille | aucun | avec `type = "vm"` : octets par seconde, au plus, que chaque autre machine du cluster envoie sur ce disque, `"64Ki"` au moins ; sans lui, la moitié de ce que le lien sait porter ; les copies de cette machine et les restaurations ne sont pas bridées |
+| `part_max` | entier | aucun | avec `type = "vm"` : part du disque que chaque autre machine du cluster peut occuper, corbeille comprise, de 1 à 95 centièmes ; sans elle, 50 |
 
 <!-- fin : objets -->

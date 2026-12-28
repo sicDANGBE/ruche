@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ruche_api::Tuyau;
 use ruche_coffre::{Calendrier, Depositaire, Dossier, Droit, Recu, Regles, occupe};
-use ruche_config::{DisqueSpec, Lieu};
+use ruche_config::DisqueSpec;
 use ruche_core::{Name, human};
 use ruche_lien::{Machine, Role};
 use tokio::io::AsyncWriteExt;
@@ -31,7 +31,7 @@ use super::processus::{
     But, Disque, GENERATION, Mission, Nouvelle, Place, Tenir, Usage, Voix, dire, interne,
 };
 use super::service::{
-    BATTEMENT, Coffre, Enfant, Fiche, Tour, generation, nom_depot, nom_machine, refus,
+    BATTEMENT, Coffre, Enfant, Fiche, Tour, generation, lieu, nom_depot, nom_machine, refus,
 };
 use super::veille::Battement;
 
@@ -187,17 +187,15 @@ impl Coffre {
         let state = self.state.read();
         let d = super::service::disques(&state).find(|d| d.name == *nom);
         let machine = nom_machine(&state, ici);
-        d.filter(|d| {
-            let Lieu::Vm { machine: m, .. } = &d.lieu;
-            m.as_str() == machine
-        })
-        .cloned()
-        .ok_or_else(|| {
-            Echec::new(
-                "R1720",
-                format!("« {machine} » n'a pas de disque de sauvegarde « {nom} »"),
-            )
-        })
+        // Un stockage que toutes joignent n'est à personne.
+        d.filter(|d| d.lieu.machine().is_some_and(|m| m.as_str() == machine))
+            .cloned()
+            .ok_or_else(|| {
+                Echec::new(
+                    "R1720",
+                    format!("« {machine} » n'a pas de disque de sauvegarde « {nom} »"),
+                )
+            })
     }
 
     fn jours_recus(&self) -> BTreeMap<String, Calendrier> {
@@ -225,7 +223,7 @@ impl Coffre {
         prise: UnixStream,
         tour: Tour,
     ) -> Result<Enfant, Echec> {
-        let Lieu::Vm { dossier, .. } = &d.lieu;
+        let (dossier, s3) = lieu(d);
         let (fiche, generation) = {
             let state = self.state.read();
             (Fiche::de(&state, d, de.id), generation(&state))
@@ -242,7 +240,8 @@ impl Coffre {
             cgroup: None,
             disque: Disque {
                 nom: d.name.to_string(),
-                dossier: dossier.into(),
+                dossier,
+                s3,
                 depot: depot.clone(),
                 connu: courante,
                 precedent: (connue && !courante).then(|| nom_depot(de.id, fiche.numero)),
@@ -265,6 +264,7 @@ impl Coffre {
                 // Ce que quelqu'un relit ne disparaît pas sous lui.
                 vider: libres,
             },
+            cache: None,
         };
         let reponse = self.delais.reponse;
         let lance = self

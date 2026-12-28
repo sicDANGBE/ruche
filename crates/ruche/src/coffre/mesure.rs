@@ -5,6 +5,9 @@
 //! tant qu'il vit encore, bloqué dans le noyau, ce disque n'est plus mesuré.
 //! Sur un disque de sauvegarde, il n'écrit que dans un dépôt déjà là : un
 //! disque débranché laisse un dossier vide, sur le disque du serveur.
+//!
+//! Un stockage S3 se mesure par `ruche __coffre` ([`super::s3`]), qui a sa clé, et une
+//! fois par heure : chaque requête est facturée.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
@@ -17,12 +20,12 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::{BoxFuture, join_all};
 use ruche_api::Disques;
-use ruche_config::{Kind, Lieu, Object};
+use ruche_config::{Kind, Object};
 use ruche_core::Name;
 use ruche_state::StateNode;
 use rustix::fs::{Mode, OFlags};
@@ -44,6 +47,9 @@ pub const INTERNE: &str = "interne";
 const ABANDON: Duration = Duration::from_secs(5);
 /// Rythme des mesures, dès qu'un disque est déclaré.
 const RYTHME: Duration = Duration::from_secs(300);
+/// Les mêmes, pour un stockage S3.
+const RYTHME_S3: Duration = Duration::from_secs(3600);
+const ABANDON_S3: Duration = Duration::from_secs(20);
 /// Ce qui est gardé en mémoire.
 const HISTOIRE: Duration = Duration::from_secs(24 * 3600);
 /// Et au plus : 24 h de mesures, plus celles demandées.
@@ -55,7 +61,7 @@ const ESSAIS: usize = 5;
 /// Paquets tirés au hasard avant de conclure qu'aucun n'est ancien.
 const TIRAGES: usize = 16;
 /// Taille écrite, et alignement voulu par `O_DIRECT`.
-const BLOC: usize = 4096;
+pub(super) const BLOC: usize = 4096;
 /// Fichier écrit puis effacé par une mesure. Un seul nom : celui qu'une mesure
 /// tuée a laissé sert à la suivante, qui l'efface.
 const ESSAI: &str = "ruche.mesure";
@@ -93,8 +99,20 @@ pub struct Mesure {
     pub cle: Option<String>,
     /// Son numéro de génération.
     pub generation: Option<u64>,
+    /// Pour un stockage S3.
+    #[serde(default)]
+    pub garanties: Option<Garanties>,
     /// Quand.
     pub a: SystemTime,
+}
+
+/// Ce qu'un stockage S3 dit de lui. `None` : il ne répond pas à la question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Garanties {
+    /// Il garde ce qui est effacé ou remplacé.
+    pub versions: Option<bool>,
+    /// La clé d'accès peut effacer aussi ce qu'il garde.
+    pub efface: Option<bool>,
 }
 
 /// État d'un disque.
@@ -166,7 +184,7 @@ pub enum Rate {
 }
 
 /// Médiane d'une liste non vide.
-fn milieu(mut v: Vec<Duration>) -> Duration {
+pub(super) fn milieu(mut v: Vec<Duration>) -> Duration {
     v.sort_unstable();
     v[v.len() / 2]
 }
@@ -413,6 +431,7 @@ pub fn mesurer(dossier: &Path, depot: Option<&str>) -> Result<Mesure, String> {
             .map(|s| s.f_blocks.saturating_sub(s.f_bfree) * s.f_frsize),
         cle,
         generation,
+        garanties: None,
         a: SystemTime::now(),
     })
 }
@@ -534,6 +553,8 @@ pub struct Cible {
     pub dossier: PathBuf,
     /// Dépôt qui doit y être ; `None` : le disque de Ruche.
     pub depot: Option<String>,
+    /// C'est ce stockage S3, et pas un dossier.
+    pub s3: Option<Name>,
 }
 
 /// Lance une mesure. Le futur ne finit qu'une fois le processus mort ; le
@@ -544,9 +565,25 @@ pub type Sonde = Box<
         + Sync,
 >;
 
-/// `ruche __mesure`, par ce programme.
-pub fn sonde_processus(programme: PathBuf) -> Sonde {
-    Box::new(move |cible, tuer| Box::pin(lancer(programme.clone(), cible, tuer)))
+/// `ruche __mesure`, par ce programme ; un stockage S3, par `coffre`.
+pub fn sonde_processus(programme: PathBuf, coffre: Weak<service::Coffre>) -> Sonde {
+    Box::new(move |cible, tuer| match cible.s3.clone() {
+        None => Box::pin(lancer(programme.clone(), cible, tuer)),
+        Some(nom) => Box::pin(sonder_s3(coffre.clone(), nom, tuer)),
+    })
+}
+
+pub(super) async fn sonder_s3(
+    coffre: Weak<service::Coffre>,
+    nom: Name,
+    tuer: oneshot::Receiver<()>,
+) -> Result<Mesure, String> {
+    let c = coffre.upgrade().ok_or("Ruche s'arrête")?;
+    tokio::select! {
+        r = c.sonder_s3(&nom) => r.map_err(|e| e.texte),
+        // L'abandonner tue son processus.
+        _ = tuer => Err("mesure abandonnée".into()),
+    }
 }
 
 async fn lancer(
@@ -605,8 +642,12 @@ struct Un {
 /// Un disque à montrer.
 struct Ligne {
     nom: String,
+    /// `vm`, ou la sorte du lieu.
+    sorte: &'static str,
+    /// Vide si toutes le joignent.
     machine: String,
     travail: bool,
+    /// Cette machine y copie sans passer par une autre.
     ici: bool,
     /// `None` : rien à mesurer d'ici.
     cible: Option<Cible>,
@@ -631,6 +672,17 @@ impl std::fmt::Debug for Mesureur {
     }
 }
 
+impl Ligne {
+    /// Vrai si les copies sont sur la machine qui porte les données.
+    fn meme(&self) -> bool {
+        !self.travail && self.ici && self.sorte == "vm"
+    }
+
+    fn s3(&self) -> bool {
+        self.sorte == "s3"
+    }
+}
+
 impl Mesureur {
     /// Prêt à mesurer ; rien ne tourne avant.
     pub fn new(state: Arc<StateNode>, donnees: PathBuf, sonde: Sonde) -> Self {
@@ -649,16 +701,35 @@ impl Mesureur {
         !self.state.read().list(Kind::Disque, None).is_empty()
     }
 
-    /// Mesure toutes les 5 minutes, tant qu'un disque est déclaré.
+    /// Mesure toutes les 5 minutes, tant qu'un disque est déclaré ; un stockage S3, toutes
+    /// les heures.
     pub async fn tourner(&self) {
         let mut rythme = tokio::time::interval(RYTHME);
         rythme.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             rythme.tick().await;
             if self.periodique() {
-                join_all(self.lignes().iter().map(|l| self.sonder(l, true))).await;
+                let lignes = self.lignes();
+                let dues = lignes.iter().map(async |l| {
+                    if !l.s3() || self.passe(l, RYTHME_S3).await {
+                        self.sonder(l, true).await;
+                    }
+                });
+                join_all(dues).await;
             }
         }
+    }
+
+    /// Vrai si la dernière mesure est plus vieille que cela, ou s'il n'y en a pas.
+    async fn passe(&self, l: &Ligne, rythme: Duration) -> bool {
+        let Some(c) = &l.cible else {
+            return false;
+        };
+        let un = self.suivi(l, c);
+        let un = un.lock().await;
+        // Un peu avant : les deux rythmes ne tombent pas juste ensemble.
+        let assez = |t: Instant| t.elapsed() + RYTHME / 2 >= rythme;
+        un.cible != *c || un.dernier.is_none_or(assez)
     }
 
     /// Le disque de Ruche, puis les disques déclarés. Les autres sont oubliés.
@@ -669,35 +740,35 @@ impl Mesureur {
         let machine = service::nom_machine(&state, id.unwrap_or_default());
         let mut lignes = vec![Ligne {
             nom: INTERNE.into(),
+            sorte: "vm",
             machine: machine.clone(),
             travail: true,
             ici: true,
             cible: Some(Cible {
                 dossier: self.donnees.clone(),
                 depot: None,
+                s3: None,
             }),
         }];
         for v in state.list(Kind::Disque, None) {
             let Object::Disque(d) = &v.value else {
                 continue;
             };
-            let Lieu::Vm {
-                machine: porteuse,
-                dossier,
-            } = &d.lieu;
             // Seule, la machine peut avoir changé de nom : le disque est ici.
-            let ici = !cluster || porteuse.as_str() == machine;
+            let ici = !cluster || d.lieu.joint_de(&machine);
             let depot = id
                 .filter(|_| ici)
-                .and_then(|id| service::depot_ecrit(&state, &d.name, id));
+                .and_then(|id| service::depot_ecrit(&state, d, id));
             lignes.push(Ligne {
                 nom: d.name.to_string(),
-                machine: porteuse.to_string(),
+                sorte: d.lieu.sorte(),
+                machine: d.lieu.machine().map(Name::to_string).unwrap_or_default(),
                 travail: false,
                 ici,
                 cible: depot.map(|depot| Cible {
-                    dossier: dossier.into(),
+                    dossier: service::lieu(d).0,
                     depot: Some(depot),
+                    s3: (d.lieu.sorte() == "s3").then(|| d.name.clone()),
                 }),
             });
         }
@@ -724,7 +795,7 @@ impl Mesureur {
     fn suivi(&self, l: &Ligne, cible: &Cible) -> Arc<tokio::sync::Mutex<Un>> {
         let neuf = || Un {
             cible: cible.clone(),
-            suivi: Suivi::new(l.travail, l.ici),
+            suivi: Suivi::new(l.travail, l.meme()),
             cours: None,
             dernier: None,
         };
@@ -748,7 +819,7 @@ impl Mesureur {
         }
         if un.cible != *cible {
             un.cible = cible.clone();
-            un.suivi = Suivi::new(l.travail, l.ici);
+            un.suivi = Suivi::new(l.travail, l.meme());
             un.dernier = None;
         }
         if !force && un.dernier.is_some_and(|t| t.elapsed() < FRAICHE) {
@@ -758,7 +829,11 @@ impl Mesureur {
         let tache = tokio::spawn((self.sonde)(cible.clone(), ordre));
         // Gardée avant d'attendre : un appel abandonné ne l'oublie pas.
         let (tache, _) = un.cours.insert((tache, Some(tuer)));
-        match tokio::time::timeout(self.abandon, tache).await {
+        let abandon = match l.s3() {
+            true => self.abandon.max(ABANDON_S3),
+            false => self.abandon,
+        };
+        match tokio::time::timeout(abandon, tache).await {
             Ok(r) => {
                 un.cours = None;
                 match r.unwrap_or_else(|e| Err(e.to_string())) {
@@ -839,7 +914,7 @@ impl Mesureur {
     async fn montrer(&self, l: &Ligne) -> Value {
         let mut v = json!({
             "nom": l.nom,
-            "type": "vm",
+            "type": l.sorte,
             "machine": l.machine,
             "usage": if l.travail { "travail" } else { "sauvegarde" },
             "ecriture_ms": null,
@@ -850,7 +925,7 @@ impl Mesureur {
             "mesure_a": null,
             "depuis_s": null,
         });
-        let meme = !l.travail && l.ici;
+        let meme = l.meme();
         let (etat, signe, remarques) = match &l.cible {
             None if !l.ici => ("distant", "-", vec![format!("mesuré sur {}", l.machine)]),
             None => {
@@ -898,6 +973,9 @@ impl Mesureur {
         {
             alertes.push("plein à plus de 90 %".to_owned());
         }
+        if let Some(g) = &m.garanties {
+            alertes.extend(peser(g));
+        }
         if self.cle_ancienne(c, m) {
             alertes.push(
                 "`ruche.cle` pas à jour : gardez les anciennes parts jusqu'à la prochaine copie"
@@ -921,6 +999,23 @@ impl Mesureur {
         keyring::copie_enveloppee(&self.state, vue.id)
             .is_some_and(|k| cle::fichier(&k, vue.id) != lue.as_bytes())
     }
+}
+
+/// Ce qui laisserait un pirate effacer les copies d'un stockage S3.
+fn peser(g: &Garanties) -> Option<String> {
+    let quoi = match (g.versions, g.efface) {
+        (Some(false), _) => {
+            "versionnage absent du seau : qui a la clé peut effacer les copies pour de bon"
+        }
+        (_, Some(true)) => {
+            "la clé peut effacer aussi les anciennes versions : retirez-lui `s3:DeleteObjectVersion`"
+        }
+        (None, _) => {
+            "versionnage du seau inconnu : donnez à la clé `s3:GetBucketVersioning`, ou regardez-le vous-même"
+        }
+        (Some(true), _) => return None,
+    };
+    Some(quoi.to_owned())
 }
 
 fn en_ms(d: Option<Duration>) -> Value {

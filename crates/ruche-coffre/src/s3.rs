@@ -10,14 +10,13 @@ mod echange;
 
 use std::fmt;
 use std::io::{self, ErrorKind};
-use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use data_encoding::{BASE64, HEXLOWER};
-use http::{HeaderValue, Method, Request, Uri};
+use http::{HeaderValue, Method, Request};
 use ring::digest::{SHA256, digest};
 use ruche_sigv4::{sign_v4, stamp};
 use tokio_rustls::rustls::ClientConfig;
@@ -28,6 +27,7 @@ use crate::chiffre::hasard;
 use crate::{Avance, Support};
 use cache::Cache;
 use echange::{Echange, Reponse, Serveur};
+pub use echange::{Hote, Reseau};
 
 /// Envois d'une même requête, au plus. La pause double de l'un à l'autre.
 const ESSAIS: u32 = 6;
@@ -73,8 +73,8 @@ impl fmt::Debug for Seau {
 pub struct Acces {
     /// Autorités de certification acceptées.
     pub tls: Arc<ClientConfig>,
-    /// Adresses acceptées. Un nom public peut mener au réseau interne.
-    pub joignable: fn(IpAddr) -> bool,
+    /// Qui ouvre les connexions.
+    pub reseau: Reseau,
     /// Accepte `http://`, et seulement vers une adresse locale. Les données restent
     /// chiffrées et la clé d'accès ne passe pas, mais rien n'empêche plus une machine du
     /// réseau de se faire passer pour le stockage.
@@ -119,7 +119,7 @@ pub struct S3 {
     seau: Seau,
     /// Valeur de l'en-tête `host`.
     hote: String,
-    echange: Echange,
+    echange: Arc<Echange>,
     pause: Duration,
     /// Le serveur a prouvé qu'il sait refuser de remplacer.
     exclusif: AtomicBool,
@@ -179,19 +179,9 @@ fn inattendue(quoi: &str) -> io::Error {
 impl S3 {
     /// Prépare l'accès, sans rien demander encore au stockage.
     pub fn ouvrir(seau: Seau, acces: Acces, avance: Avance) -> io::Result<S3> {
-        // Jamais répétée dans l'erreur : une clé a pu y être collée.
-        let mauvaise = || invalide("adresse impossible, attendu `https://hôte[:port]`");
-        let uri: Uri = seau.adresse.parse().map_err(|_| mauvaise())?;
-        let autorite = uri.authority().ok_or_else(mauvaise)?;
-        let en_clair = match uri.scheme_str() {
-            Some("https") => false,
-            Some("http") if acces.en_clair => true,
-            Some("http") => return Err(invalide("http:// refusé, la connexion serait en clair")),
-            _ => return Err(mauvaise()),
-        };
-        let nu = matches!(uri.path(), "" | "/") && uri.query().is_none();
-        if autorite.as_str().contains('@') || autorite.host().is_empty() || !nu {
-            return Err(mauvaise());
+        let hote = Hote::lire(&seau.adresse)?;
+        if hote.en_clair && !acces.en_clair {
+            return Err(invalide("http:// refusé, la connexion serait en clair"));
         }
         let simple = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic());
         if !simple(&seau.cle) || !simple(&seau.region) || seau.secret.is_empty() {
@@ -204,26 +194,43 @@ impl S3 {
         if !prefixe.is_empty() && !nom_simple(&prefixe) {
             return Err(invalide("préfixe impossible"));
         }
-        let hote = autorite.host().trim_matches(['[', ']']).to_owned();
-        let tls = match en_clair {
+        let tls = match hote.en_clair {
             true => None,
             false => {
-                let nom = ServerName::try_from(hote.clone()).map_err(|_| mauvaise())?;
+                let nom = ServerName::try_from(hote.nom.clone());
+                let nom = nom.map_err(|_| invalide("nom de serveur impossible"))?;
                 Some((acces.tls.into(), nom))
             }
         };
+        let entete = hote.entete.clone();
         let serveur = Serveur {
-            port: uri.port_u16().unwrap_or(if en_clair { 80 } else { 443 }),
             hote,
             tls,
-            joignable: acces.joignable,
+            reseau: acces.reseau,
             silence: acces.delais.silence,
         };
         Ok(S3 {
-            hote: autorite.to_string(),
+            hote: entete,
             seau: Seau { prefixe, ..seau },
-            echange: Echange::new(serveur, avance)?,
+            echange: Arc::new(Echange::new(serveur, avance)?),
             pause: acces.delais.pause,
+            exclusif: AtomicBool::new(false),
+            cache: None,
+        })
+    }
+
+    /// Le même stockage, vu depuis un de ses dossiers. Les connexions sont partagées, le
+    /// cache non.
+    pub fn sous(&self, dossier: &str) -> io::Result<S3> {
+        let prefixe = self.cle(dossier)?;
+        Ok(S3 {
+            hote: self.hote.clone(),
+            seau: Seau {
+                prefixe,
+                ..self.seau.clone()
+            },
+            echange: self.echange.clone(),
+            pause: self.pause,
             exclusif: AtomicBool::new(false),
             cache: None,
         })
@@ -257,6 +264,41 @@ impl S3 {
             Some("Enabled") if !partiel => Versions::Gardees,
             _ => Versions::Absentes,
         })
+    }
+
+    /// Vrai si la clé d'accès peut effacer une ancienne version pour de bon. Un essai sur
+    /// un objet qui n'existe pas : rien n'est effacé, et seul le droit décide de la réponse.
+    pub fn efface_les_versions(&self) -> io::Result<bool> {
+        let nom = format!("tmp/droits-{}", HEXLOWER.encode(&tirer::<16>()?));
+        let mut d = Demande::new(Method::DELETE, self.cle(&nom)?);
+        d.recherche = "versionId=null".into();
+        let r = self.demander(&d, b"", PETITE)?.reponse;
+        match r.statut.as_u16() {
+            401 | 403 if code(&r) == "AccessDenied" => Ok(false),
+            // L'objet manque, et c'est tout ce qui gêne.
+            404 => Ok(true),
+            _ => reussie(r).map(|_| true),
+        }
+    }
+
+    /// Dossiers dont le nom commence par `debut`, sans ce qu'ils contiennent.
+    pub fn dossiers(&self, debut: &str) -> io::Result<Vec<String>> {
+        let racine = match self.seau.prefixe.as_str() {
+            "" => String::new(),
+            p => format!("{p}/"),
+        };
+        let prefixe = format!("{racine}{debut}");
+        let mut noms = Vec::new();
+        self.pages(&prefixe, true, &mut |page| {
+            for d in page.split("<CommonPrefixes>").skip(1) {
+                let nom = balise(d, "Prefix").and_then(clair);
+                let nom = nom.ok_or_else(|| inattendue("liste illisible"))?;
+                let nom = nom.strip_prefix(&racine).and_then(|n| n.strip_suffix('/'));
+                noms.extend(nom.filter(|n| nom_simple(n)).map(str::to_owned));
+            }
+            Ok(())
+        })?;
+        Ok(noms)
     }
 
     /// Clé d'un fichier du dépôt.
@@ -376,11 +418,14 @@ impl S3 {
         Ok(r.entetes.get(MARQUE).is_some_and(|m| m == marque))
     }
 
-    /// Une page de liste.
-    fn page(&self, prefixe: &str, jeton: Option<&str>) -> io::Result<String> {
+    /// Une page de liste. `dossiers` : ce qui est plus bas n'y est que par son dossier.
+    fn page(&self, prefixe: &str, dossiers: bool, jeton: Option<&str>) -> io::Result<String> {
         let mut d = Demande::new(Method::GET, String::new());
         if let Some(j) = jeton {
             d.recherche = format!("continuation-token={}&", encoder(j, b""));
+        }
+        if dossiers {
+            d.recherche += "delimiter=%2F&";
         }
         d.recherche += &format!("list-type=2&prefix={}", encoder(prefixe, b""));
         let texte = texte(reussie(self.demander(&d, b"", PAGE_MAX)?.reponse)?)?;
@@ -388,6 +433,29 @@ impl S3 {
         match texte.contains("<ListBucketResult") {
             true => Ok(texte),
             false => Err(inattendue("pas une liste")),
+        }
+    }
+
+    /// Montre à `vu` chaque page d'une liste.
+    fn pages(
+        &self,
+        prefixe: &str,
+        dossiers: bool,
+        vu: &mut dyn FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut jeton: Option<String> = None;
+        loop {
+            let page = self.page(prefixe, dossiers, jeton.as_deref())?;
+            vu(&page)?;
+            if balise(&page, "IsTruncated") != Some("true") {
+                return Ok(());
+            }
+            let suite = balise(&page, "NextContinuationToken").and_then(clair);
+            // Une liste incomplète ferait croire des paquets perdus.
+            if suite.is_none() || suite == jeton {
+                return Err(inattendue("liste sans suite"));
+            }
+            jeton = suite;
         }
     }
 }
@@ -483,9 +551,7 @@ impl Support for S3 {
     fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
         let prefixe = self.cle(dossier)? + "/";
         let mut liste = Vec::new();
-        let mut jeton: Option<String> = None;
-        loop {
-            let page = self.page(&prefixe, jeton.as_deref())?;
+        self.pages(&prefixe, false, &mut |page| {
             for objet in page.split("<Contents>").skip(1) {
                 let cle = balise(objet, "Key").and_then(clair);
                 let taille = balise(objet, "Size").and_then(|t| t.parse().ok());
@@ -497,16 +563,8 @@ impl Support for S3 {
                     liste.push((nom.to_owned(), taille));
                 }
             }
-            if balise(&page, "IsTruncated") != Some("true") {
-                break;
-            }
-            let suite = balise(&page, "NextContinuationToken").and_then(clair);
-            // Une liste incomplète ferait croire des paquets perdus.
-            if suite.is_none() || suite == jeton {
-                return Err(inattendue("liste sans suite"));
-            }
-            jeton = suite;
-        }
+            Ok(())
+        })?;
         if let Some(c) = &self.cache {
             c.lister(dossier, &liste);
         }

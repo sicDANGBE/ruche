@@ -1357,21 +1357,68 @@ pub(crate) const DROIT: &[Field] = &[
 ];
 
 pub(crate) const DISQUE: &[Field] = &[
-    field("type", Type::Choice, Required, "\"vm\"", "sorte de disque")
-        .values(&[("\"vm\"", "un dossier d'une machine")]),
+    field("type", Type::Choice, Required, "\"vm\"", "sorte de disque").values(&[
+        ("\"vm\"", "un dossier d'une machine"),
+        (
+            "\"s3\"",
+            "un seau d'un stockage compatible S3, que chaque machine joint elle-même",
+        ),
+    ]),
     field(
         "machine",
         Type::Name,
-        Required,
+        Depends("obligatoire avec `type = \"vm\"`"),
         "\"dsm01\"",
         "machine où se trouve ce dossier",
     ),
     field(
         "dossier",
         Type::Text,
-        Required,
+        Depends("obligatoire avec `type = \"vm\"`"),
         "\"/mnt/disque2\"",
         "chemin absolu du dossier, hors de `/var/lib/ruche`",
+    ),
+    field(
+        "adresse",
+        Type::Text,
+        Depends("obligatoire avec `type = \"s3\"`"),
+        "\"https://s3.eu-west-3.amazonaws.com\"",
+        "adresse du stockage, `https://hôte` ou `https://hôte:port`. `http://` demande `reseau_local = true`",
+    ),
+    field(
+        "region",
+        Type::Text,
+        Depends("obligatoire avec `type = \"s3\"`"),
+        "\"eu-west-3\"",
+        "région du seau ; pour MinIO, `\"us-east-1\"` sauf réglage",
+    ),
+    field(
+        "seau",
+        Type::Text,
+        Depends("obligatoire avec `type = \"s3\"`"),
+        "\"copies\"",
+        "nom du seau (`bucket`), déjà créé, avec ses versions gardées",
+    ),
+    field(
+        "prefixe",
+        Type::Text,
+        Optional,
+        "\"ruche\"",
+        "avec `type = \"s3\"` : dossier dans le seau ; sans lui, sa racine",
+    ),
+    field(
+        "secret",
+        Type::Name,
+        Depends("obligatoire avec `type = \"s3\"`"),
+        "\"cle-s3\"",
+        "`secret` de `plateforme` qui contient la clé d'accès, sur une ligne : `identifiant:clé`",
+    ),
+    field(
+        "reseau_local",
+        Type::Bool,
+        Or("false"),
+        "true",
+        "avec `type = \"s3\"` : accepte que l'adresse soit celle d'une machine du réseau local, comme un MinIO à la maison. Sans lui, une adresse privée est refusée",
     ),
     field(
         "usage",
@@ -1386,7 +1433,7 @@ pub(crate) const DISQUE: &[Field] = &[
         Type::Bool,
         Or("false"),
         "true",
-        "reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine",
+        "reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine, et un `s3` vaut pour toutes",
     ),
     HEURE,
     FUSEAU,
@@ -1397,14 +1444,14 @@ pub(crate) const DISQUE: &[Field] = &[
         Type::Size,
         Optional,
         "\"5Mi\"",
-        "octets par seconde, au plus, que chaque autre machine du cluster envoie sur ce disque, `\"64Ki\"` au moins ; sans lui, la moitié de ce que le lien sait porter ; les copies de cette machine et les restaurations ne sont pas bridées",
+        "avec `type = \"vm\"` : octets par seconde, au plus, que chaque autre machine du cluster envoie sur ce disque, `\"64Ki\"` au moins ; sans lui, la moitié de ce que le lien sait porter ; les copies de cette machine et les restaurations ne sont pas bridées",
     ),
     field(
         "part_max",
         Type::Int,
         Optional,
         "50",
-        "part du disque que chaque autre machine du cluster peut occuper, corbeille comprise, de 1 à 95 centièmes ; sans elle, 50",
+        "avec `type = \"vm\"` : part du disque que chaque autre machine du cluster peut occuper, corbeille comprise, de 1 à 95 centièmes ; sans elle, 50",
     ),
 ];
 
@@ -1647,6 +1694,7 @@ memory = "256Mi"
             "Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Tant qu'un service le nomme, il ne se supprime pas.",
             "Un disque de la même machine ne protège pas de la perte de cette machine.",
             "Avec `heure` et `fuseau`, ou `toutes_les`, Ruche y copie de lui-même son état et les services qui y vont. Un service qui a son propre horaire dans `[sauvegarde]` suit le sien. Sans aucun horaire, rien ne part seul : `ruche sauvegarde lancer`.",
+            "Un `s3` se joint de chaque machine. La clé d'accès va dans un `secret` de `plateforme`, `identifiant:clé`. Le seau garde ses anciennes versions, et la clé ne peut pas les effacer : `ruche disque` signale l'inverse. Droits à donner : guide de la sauvegarde.",
             "Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.",
         ],
         example: r#"api = "ruche/v1"

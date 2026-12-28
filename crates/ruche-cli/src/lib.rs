@@ -55,6 +55,7 @@ pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{line as saisir, read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
+pub use mfa::{lire_prive, read_hidden as demander_cache};
 pub use noeud::{regler_maj, rejoindre};
 pub use rendu::{Couleur, jour};
 pub use sauvegarde::montrer as montrer_cle_copies;
@@ -228,6 +229,8 @@ Pour remettre un service comme il était : `ruche restaurer`.")]
   sudo ruche restaurer base -n maison/site --avant 2026-12-20  comme il était ce jour-là
   sudo ruche restaurer base -n maison/site --annuler        revient au volume d'avant
   sudo ruche restaurer --machine --depuis /mnt/coffre       remonte un serveur entier
+  sudo ruche restaurer --machine --depuis https://s3.example.org/copies/ruche --region eu-west-3
+                                                            depuis un stockage S3
   sudo ruche restaurer --machine --abandonner               y renonce, avant ses services
 
 Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md.")]
@@ -246,9 +249,20 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
         #[arg(long, value_name = "NUMÉRO")]
         copie: Option<String>,
         /// Disque à lire, par son nom ; sans lui, celui de la machine, puis les autres.
-        /// Avec `--machine` : le dossier où il est monté.
+        /// Avec `--machine` : le dossier où il est monté, ou l'adresse d'un stockage S3,
+        /// `https://hôte/seau/préfixe`.
         #[arg(long, value_name = "DISQUE", add = Noms::new(complete::disques))]
         depuis: Option<String>,
+        /// Avec un stockage S3 : sa région.
+        #[arg(long, requires_all = ["machine", "depuis"])]
+        region: Option<String>,
+        /// Avec un stockage S3 : il est sur votre réseau. Permet aussi `http://`.
+        #[arg(long, requires_all = ["machine", "depuis"])]
+        reseau_local: bool,
+        /// Avec un stockage S3 : fichier où est sa clé d'accès, `identifiant:clé`. Sans
+        /// lui, elle est demandée, sans s'afficher.
+        #[arg(long, value_name = "FICHIER", requires = "machine")]
+        cle_s3: Option<PathBuf>,
         /// Rien de plus récent que cette date, à l'heure d'ici. Sur le disque d'une autre
         /// machine : tout ce qui y était arrivé avant, même effacé depuis moins de 30
         /// jours ; c'est le recours après un piratage.

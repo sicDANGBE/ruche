@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, Request, StatusCode};
+use http::{HeaderMap, Request, StatusCode, Uri};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::client::conn::http1::{SendRequest, handshake};
@@ -58,12 +58,119 @@ pub(super) struct Rate {
 
 /// Ce qu'il faut savoir du serveur pour le joindre.
 pub(super) struct Serveur {
-    pub(super) hote: String,
-    pub(super) port: u16,
+    pub(super) hote: Hote,
     /// Rien pour du HTTP en clair.
     pub(super) tls: Option<(TlsConnector, ServerName<'static>)>,
-    pub(super) joignable: fn(IpAddr) -> bool,
+    pub(super) reseau: Reseau,
     pub(super) silence: Duration,
+}
+
+/// Qui ouvre les connexions vers le stockage.
+#[derive(Clone)]
+pub enum Reseau {
+    /// Ce programme, vers ces seules adresses : un nom public peut mener au réseau interne.
+    Ici(fn(IpAddr) -> bool),
+    /// Un autre, qui donne une connexion à chaque appel. `PermissionDenied` : inutile de
+    /// redemander.
+    Donne(Arc<dyn Fn() -> io::Result<std::net::TcpStream> + Send + Sync>),
+}
+
+impl std::fmt::Debug for Reseau {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Reseau::Ici(_) => "Ici",
+            Reseau::Donne(_) => "Donne",
+        })
+    }
+}
+
+/// Le serveur d'une adresse comme `https://hôte[:port]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hote {
+    /// Nom, ou adresse IP sans crochets.
+    pub nom: String,
+    /// Port.
+    pub port: u16,
+    /// Vrai pour `http://`.
+    pub en_clair: bool,
+    /// Valeur de l'en-tête `host`.
+    pub(super) entete: String,
+}
+
+impl Hote {
+    /// Le lit. L'erreur ne répète pas l'adresse : une clé a pu y être collée.
+    pub fn lire(adresse: &str) -> io::Result<Hote> {
+        let mauvaise = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "S3 : adresse impossible, attendu `https://hôte[:port]`",
+            )
+        };
+        let uri: Uri = adresse.parse().map_err(|_| mauvaise())?;
+        let autorite = uri.authority().ok_or_else(mauvaise)?;
+        let en_clair = match uri.scheme_str() {
+            Some("https") => false,
+            Some("http") => true,
+            _ => return Err(mauvaise()),
+        };
+        let nu = matches!(uri.path(), "" | "/") && uri.query().is_none();
+        if autorite.as_str().contains('@') || autorite.host().is_empty() || !nu {
+            return Err(mauvaise());
+        }
+        Ok(Hote {
+            nom: autorite.host().trim_matches(['[', ']']).to_owned(),
+            port: uri.port_u16().unwrap_or(if en_clair { 80 } else { 443 }),
+            en_clair,
+            entete: autorite.to_string(),
+        })
+    }
+
+    /// Se connecte à la première adresse de ce nom que `joignable` accepte et qui répond.
+    /// `PermissionDenied` : il n'en a aucune. En clair, elle doit être locale.
+    pub async fn joindre(&self, joignable: fn(IpAddr) -> bool) -> io::Result<TcpStream> {
+        let noms = tokio::net::lookup_host((self.nom.as_str(), self.port));
+        let noms = tokio::time::timeout(JOINDRE, noms).await;
+        let adresses = noms
+            .map_err(|_| muet())?
+            .map_err(|e| coupure(&format!("nom introuvable ({e})")))?;
+        let adresses: Vec<SocketAddr> = adresses.collect();
+        let permises = adresses.iter().filter(|a| joignable(a.ip()));
+        let permises: Vec<_> = permises
+            .filter(|a| !self.en_clair || locale(a.ip()))
+            .collect();
+        if permises.is_empty() && !adresses.is_empty() {
+            return Err(match self.en_clair {
+                true => pas_en_clair(),
+                false => interdite("ce nom ne mène qu'à des adresses interdites"),
+            });
+        }
+        let mut echec = coupure("ce nom n'a pas d'adresse");
+        // Adresses déjà résolues et jugées : pas de second passage par le DNS.
+        for a in permises {
+            match tokio::time::timeout(JOINDRE, TcpStream::connect(a)).await {
+                Ok(Ok(tcp)) => return Ok(tcp),
+                Ok(Err(e)) => echec = coupure(&e.to_string()),
+                Err(_) => echec = muet(),
+            }
+        }
+        Err(echec)
+    }
+}
+
+fn interdite(raison: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, format!("S3 : {raison}"))
+}
+
+fn pas_en_clair() -> io::Error {
+    interdite("http:// n'est accepté que vers une adresse locale")
+}
+
+fn coupure(raison: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, format!("S3 : {raison}"))
+}
+
+fn muet() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "S3 : le stockage ne répond plus")
 }
 
 /// Connexions au serveur, gardées d'une requête à l'autre. Un fil à part les tient :
@@ -116,7 +223,7 @@ impl Echange {
             let vie = lien.vie.clone();
             let (r, reste_bonne) = tokio::select! {
                 r = lien.echanger(requete, octets, max) => r?,
-                () = vie.muette(self.serveur.silence) => return Err(muet()),
+                () = vie.muette(self.serveur.silence) => return Err(muet().into()),
             };
             if reste_bonne {
                 self.libres().push((lien, Instant::now()));
@@ -158,48 +265,36 @@ impl Drop for Echange {
 }
 
 fn passager(e: impl std::fmt::Display) -> Rate {
-    Rate {
-        cause: io::Error::new(io::ErrorKind::ConnectionAborted, format!("S3 : {e}")),
-        passager: true,
-    }
+    coupure(&e.to_string()).into()
 }
 
-fn muet() -> Rate {
-    Rate {
-        cause: io::Error::new(io::ErrorKind::TimedOut, "S3 : le stockage ne répond plus"),
-        passager: true,
+impl From<io::Error> for Rate {
+    fn from(cause: io::Error) -> Self {
+        Rate {
+            passager: cause.kind() != io::ErrorKind::PermissionDenied,
+            cause,
+        }
     }
 }
 
 impl Serveur {
     async fn joindre(&self, avance: &Avance) -> Result<Lien, Rate> {
-        let noms = tokio::net::lookup_host((self.hote.as_str(), self.port));
-        let noms = tokio::time::timeout(JOINDRE, noms).await;
-        let adresses = noms.map_err(|_| muet())?.map_err(passager)?;
-        let adresses: Vec<SocketAddr> = adresses.collect();
-        let permises = adresses.iter().filter(|a| (self.joignable)(a.ip()));
-        let en_clair = self.tls.is_none();
-        let permises: Vec<_> = permises.filter(|a| !en_clair || locale(a.ip())).collect();
-        if permises.is_empty() && !adresses.is_empty() {
-            let raison = match en_clair {
-                true => "http:// n'est accepté que vers une adresse locale",
-                false => "ce nom ne mène qu'à des adresses interdites",
-            };
-            return Err(Rate {
-                cause: io::Error::new(io::ErrorKind::PermissionDenied, format!("S3 : {raison}")),
-                passager: false,
-            });
-        }
-        let mut echec = passager("ce nom n'a pas d'adresse");
-        // Adresses déjà résolues et jugées : pas de second passage par le DNS.
-        for a in permises {
-            match tokio::time::timeout(JOINDRE, TcpStream::connect(a)).await {
-                Ok(Ok(tcp)) => return self.saluer(tcp, avance).await,
-                Ok(Err(e)) => echec = passager(e),
-                Err(_) => echec = muet(),
+        let tcp = match &self.reseau {
+            Reseau::Ici(joignable) => self.hote.joindre(*joignable).await?,
+            Reseau::Donne(donner) => {
+                let donner = donner.clone();
+                let tcp = tokio::task::spawn_blocking(move || donner()).await;
+                let tcp = tcp.map_err(passager)??;
+                tcp.set_nonblocking(true).map_err(passager)?;
+                let tcp = TcpStream::from_std(tcp).map_err(passager)?;
+                // Jugée par un autre, mais ceci ne coûte rien à revoir.
+                if self.tls.is_none() && !tcp.peer_addr().is_ok_and(|a| locale(a.ip())) {
+                    return Err(pas_en_clair().into());
+                }
+                tcp
             }
-        }
-        Err(echec)
+        };
+        self.saluer(tcp, avance).await
     }
 
     async fn saluer(&self, tcp: TcpStream, avance: &Avance) -> Result<Lien, Rate> {
@@ -218,7 +313,7 @@ impl Serveur {
         };
         let io = tokio::select! {
             io = tls.connect(nom.clone(), io) => io,
-            () = vie.muette(self.silence) => return Err(muet()),
+            () = vie.muette(self.silence) => return Err(muet().into()),
         };
         let io = io.map_err(|e| Rate {
             // Un certificat refusé le sera encore.

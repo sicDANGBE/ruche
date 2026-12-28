@@ -12,11 +12,12 @@ use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use commun::{Essai, MOT_DE_PASSE};
 use faux_s3::{CLE, Condition, Faux, Panne, SECRET};
-use ruche_coffre::s3::{Acces, S3, Seau, Versions};
+use ruche_coffre::s3::{Acces, Reseau, S3, Seau, Versions};
 use ruche_coffre::{Avance, Bornes, Calendrier, CoffreError, Copie, Depot, Regle, Sorte, Support};
 use volume::{choix, copier, hasard, origine, ouvrir, volume};
 
@@ -319,7 +320,7 @@ fn key_is_never_logged() {
 fn private_address_needs_an_explicit_yes() {
     let faux = Faux::lancer();
     let mut acces = faux.acces();
-    acces.joignable = |ip| !ip.is_loopback();
+    acces.reseau = Reseau::Ici(|ip| !ip.is_loopback());
     let s = S3::ouvrir(faux.seau(), acces, Avance::default()).unwrap();
     let e = s.lister("data").unwrap_err();
     assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
@@ -368,6 +369,67 @@ fn clear_text_needs_an_explicit_yes_and_a_local_address() {
         let e = ouvrir(faux, true).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{faux}");
     }
+}
+
+/// Le processus qui copie n'a pas de réseau : ses connexions lui sont données.
+#[test]
+fn connections_can_be_given() {
+    let faux = Faux::lancer();
+    let port = faux.seau().adresse.rsplit_once(':').unwrap().1.to_owned();
+    let donnees = Arc::new(AtomicUsize::new(0));
+    let compte = donnees.clone();
+    let mut acces = faux.acces();
+    acces.reseau = Reseau::Donne(Arc::new(move || {
+        compte.fetch_add(1, Ordering::SeqCst);
+        std::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+    }));
+    let s = S3::ouvrir(faux.seau(), acces, Avance::default()).unwrap();
+    s.ecrire("config", b"x").unwrap();
+    assert_eq!(s.lire_tout("config", 1).unwrap(), b"x");
+    assert_eq!(donnees.load(Ordering::SeqCst), 1);
+    // Un refus n'est pas redemandé ; une coupure, si.
+    for (genre, fois) in [(ErrorKind::PermissionDenied, 1), (ErrorKind::TimedOut, 2)] {
+        let essais = Arc::new(AtomicUsize::new(0));
+        let compte = essais.clone();
+        let mut acces = faux.acces();
+        acces.reseau = Reseau::Donne(Arc::new(move || {
+            compte.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::new(genre, "non"))
+        }));
+        let s = S3::ouvrir(faux.seau(), acces, Avance::default()).unwrap();
+        assert_eq!(s.lister("data").unwrap_err().kind(), genre);
+        assert!(essais.load(Ordering::SeqCst) >= fois);
+        assert!(fois > 1 || essais.load(Ordering::SeqCst) == 1);
+    }
+}
+
+#[test]
+fn folders_are_listed_and_entered() {
+    let faux = Faux::lancer();
+    faux.etat().page = 2;
+    let racine = faux.support();
+    for d in ["machine-a", "machine-b", "machine-c", "autre"] {
+        let s = racine.sous(d).unwrap();
+        s.ecrire("config", d.as_bytes()).unwrap();
+        s.ecrire("data/x", b"x").unwrap();
+        assert_eq!(s.lire_tout("config", 99).unwrap(), d.as_bytes());
+    }
+    let vus = racine.dossiers("machine-").unwrap();
+    assert_eq!(vus, ["machine-a", "machine-b", "machine-c"]);
+    assert_eq!(racine.dossiers("rien").unwrap(), Vec::<String>::new());
+    assert!(racine.sous("../ailleurs").is_err());
+}
+
+#[test]
+fn too_wide_a_key_is_seen() {
+    let faux = Faux::lancer();
+    let s = faux.support();
+    s.ecrire("config", b"x").unwrap();
+    assert!(!s.efface_les_versions().unwrap());
+    faux.etat().efface_versions = true;
+    assert!(s.efface_les_versions().unwrap());
+    // L'essai n'efface rien.
+    assert_eq!(s.lire_tout("config", 1).unwrap(), b"x");
 }
 
 /// Un serveur piraté n'envoie pas un nom qui sort du dépôt.
@@ -504,7 +566,7 @@ fn real_server() {
         };
         let acces = Acces {
             tls: faux_s3::client(cert.as_ref()),
-            joignable: |_| true,
+            reseau: Reseau::Ici(|_| true),
             en_clair: cert.is_none(),
             delais: Default::default(),
         };

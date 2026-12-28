@@ -12,12 +12,12 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use http::{HeaderMap, Method, Request, Response};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
+use hyper::{HeaderMap, Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use ruche_coffre::Avance;
-use ruche_coffre::s3::{Acces, Delais, S3, Seau};
+use ruche_coffre::s3::{Acces, Delais, Reseau, S3, Seau};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -85,6 +85,8 @@ pub struct Etat {
     pub versions: Option<&'static str>,
     /// Statut de la réponse sur les versions, s'il n'est pas 200.
     pub versions_refusees: Option<u16>,
+    /// La clé a le droit d'effacer une version.
+    pub efface_versions: bool,
     pub condition: Condition,
     pub plages: bool,
     /// Pannes à venir : méthode, morceau de clé, panne, et combien de fois.
@@ -165,6 +167,7 @@ impl Faux {
             objets: BTreeMap::new(),
             versions: Some("Enabled"),
             versions_refusees: None,
+            efface_versions: false,
             condition: Condition::Connue,
             plages: true,
             pannes: Vec::new(),
@@ -235,7 +238,7 @@ impl Faux {
     pub fn acces(&self) -> Acces {
         Acces {
             tls: client(self.cert.as_ref()),
-            joignable: |_| true,
+            reseau: Reseau::Ici(|_| true),
             en_clair: self.cert.is_none(),
             delais: Delais {
                 silence: Duration::from_secs(5),
@@ -250,13 +253,19 @@ impl Faux {
 
     /// Recopie le dépôt dans un dossier, pour le vrai `restic`.
     pub fn verser(&self, dossier: &Path) {
+        self.verser_de("ruche/dsm 01+é", dossier);
+    }
+
+    /// De même, pour le dépôt de ce préfixe.
+    pub fn verser_de(&self, prefixe: &str, dossier: &Path) {
         for d in ["data", "index", "keys", "locks", "snapshots"] {
             fs::create_dir_all(dossier.join(d)).unwrap();
         }
         let etat = self.etat();
         for cle in etat.objets.keys() {
             let Some(v) = etat.actuel(cle) else { continue };
-            let nom = cle.strip_prefix("ruche/dsm 01+é/").expect(cle);
+            let nom = cle.strip_prefix(prefixe).and_then(|c| c.strip_prefix('/'));
+            let Some(nom) = nom else { continue };
             let ici = dossier.join(nom);
             fs::create_dir_all(ici.parent().unwrap()).unwrap();
             fs::write(ici, v.octets.as_ref().unwrap()).unwrap();
@@ -381,7 +390,7 @@ fn encoder(texte: &str) -> String {
 }
 
 /// Ce que la requête a de faux.
-fn juger(p: &http::request::Parts, corps: &[u8]) -> Result<(), String> {
+fn juger(p: &hyper::http::request::Parts, corps: &[u8]) -> Result<(), String> {
     let lire = |n: &str| p.headers.get(n).map_or("", |v| v.to_str().unwrap());
     let empreinte = ruche_coffre::Empreinte::de(corps).to_string();
     if lire("x-amz-content-sha256") != empreinte {
@@ -418,7 +427,7 @@ fn juger(p: &http::request::Parts, corps: &[u8]) -> Result<(), String> {
     *r.method_mut() = p.method.clone();
     *r.uri_mut() = p.uri.clone();
     for nom in &signes {
-        let nom = http::HeaderName::try_from(*nom).unwrap();
+        let nom = hyper::http::HeaderName::try_from(*nom).unwrap();
         let v = p.headers.get(&nom).ok_or("en-tête signé absent")?;
         r.headers_mut().insert(nom, v.clone());
     }
@@ -480,7 +489,7 @@ async fn repondre(
     Ok(r)
 }
 
-fn lue(p: &http::request::Parts) -> Recue {
+fn lue(p: &hyper::http::request::Parts) -> Recue {
     let chemin = decoder(p.uri.path());
     let cle = chemin.strip_prefix("/seau").expect("autre seau");
     let recherche = p.uri.query().unwrap_or("").split('&');
@@ -505,7 +514,7 @@ fn metas(h: &HeaderMap) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn servir(p: &http::request::Parts, corps: Vec<u8>, e: &mut Etat) -> Response<Corps> {
+fn servir(p: &hyper::http::request::Parts, corps: Vec<u8>, e: &mut Etat) -> Response<Corps> {
     let r = lue(p);
     let cle = r.cle.as_str();
     let maintenant = SystemTime::now();
@@ -566,6 +575,10 @@ fn servir(p: &http::request::Parts, corps: Vec<u8>, e: &mut Etat) -> Response<Co
             e.poser(cle, v);
             reponse(200, Vec::new())
         }
+        (&Method::DELETE, _) if r.recherche.contains_key("versionId") => match e.efface_versions {
+            true => reponse(204, Vec::new()),
+            false => erreur(403, "AccessDenied"),
+        },
         (&Method::DELETE, _) => {
             let marque = Version {
                 octets: None,
@@ -601,7 +614,7 @@ fn servir(p: &http::request::Parts, corps: Vec<u8>, e: &mut Etat) -> Response<Co
             let h = rep.headers_mut();
             h.insert("last-modified", date.parse().unwrap());
             for (n, v) in &v.meta {
-                let n = http::HeaderName::try_from(n.as_str()).unwrap();
+                let n = hyper::http::HeaderName::try_from(n.as_str()).unwrap();
                 h.insert(n, v.parse().unwrap());
             }
             rep
@@ -624,7 +637,16 @@ fn lister(r: &Recue, e: &Etat) -> Response<Corps> {
         .filter_map(|c| Some((c.clone(), e.actuel(c)?.octets.as_ref()?.len())))
         .collect();
     cles.extend(e.intrus.iter().map(|c| (c.clone(), 1)));
+    if r.recherche.contains_key("delimiter") {
+        cles.retain(|(c, _)| c.starts_with(prefixe));
+        for (c, _) in &mut cles {
+            if let Some((debut, _)) = c[prefixe.len()..].split_once('/') {
+                *c = format!("{prefixe}{debut}/");
+            }
+        }
+    }
     cles.sort();
+    cles.dedup_by(|a, b| a.0 == b.0);
     cles.retain(|(c, _)| c.starts_with(prefixe) && apres.as_ref().is_none_or(|a| c > a));
     let suite = cles.len() > e.page;
     cles.truncate(e.page);
@@ -639,6 +661,10 @@ fn lister(r: &Recue, e: &Etat) -> Response<Corps> {
     }
     for (cle, taille) in cles {
         let cle = xml(&cle);
+        if cle.ends_with('/') {
+            corps += &format!("<CommonPrefixes><Prefix>{cle}</Prefix></CommonPrefixes>");
+            continue;
+        }
         corps += &format!(
             "<Contents><Key>{cle}</Key><ETag>&quot;x&quot;</ETag><Size>{taille}</Size></Contents>"
         );

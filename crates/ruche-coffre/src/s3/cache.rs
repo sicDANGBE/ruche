@@ -21,11 +21,12 @@ const ARBRE: usize = 256 << 10;
 const LEGER: u64 = 1 << 20;
 /// Un paquet plus gros n'est jamais gardé.
 const LOURD: u64 = 32 << 20;
-/// Place que prennent les paquets, au plus.
+/// Place que prennent les paquets, au plus ; et autant pour les dossiers entiers.
 const PLACE: u64 = 512 << 20;
 
 pub(super) struct Cache {
     dossier: Dossier,
+    place: u64,
     etat: Mutex<Etat>,
 }
 
@@ -41,6 +42,8 @@ struct Etat {
     surs: BTreeSet<String>,
     /// Place prise par les paquets gardés.
     pris: u64,
+    /// Place prise par chacun des dossiers entiers.
+    entiers: [u64; ENTIERS.len()],
 }
 
 impl Cache {
@@ -50,6 +53,7 @@ impl Cache {
         let _ = dossier.nettoyer();
         Ok(Cache {
             dossier,
+            place: PLACE,
             etat: Mutex::default(),
         })
     }
@@ -74,9 +78,19 @@ impl Cache {
     /// Garde ce qui vient d'être lu. Ne pas y arriver ne coûte qu'une requête de plus la
     /// prochaine fois.
     pub(super) fn poser(&self, nom: &str, octets: &[u8]) {
-        if entier(nom).is_some_and(|e| e == Empreinte::de(octets)) {
-            let _ = self.dossier.ecrire(nom, octets);
+        if entier(nom).is_none_or(|e| e != Empreinte::de(octets)) {
+            return;
         }
+        {
+            let mut e = self.etat();
+            let taille = octets.len() as u64;
+            if e.entiers.iter().sum::<u64>() + taille > self.place {
+                return;
+            }
+            let rang = ENTIERS.iter().position(|d| nom.starts_with(d));
+            e.entiers[rang.unwrap_or_default()] += taille;
+        }
+        let _ = self.dossier.ecrire(nom, octets);
     }
 
     /// Garde ce qui vient d'être écrit, pour la prochaine copie.
@@ -117,7 +131,7 @@ impl Cache {
                 {
                     let mut e = self.etat();
                     let premiere = e.vus.insert(nom.to_owned());
-                    if (premiere && total > LEGER) || e.pris + total > PLACE {
+                    if (premiere && total > LEGER) || e.pris + total > self.place {
                         return None;
                     }
                 }
@@ -166,8 +180,9 @@ impl Cache {
                 let _ = self.dossier.effacer(&nom);
             }
         }
-        if dossier == PAQUETS {
-            e.pris = pris;
+        match ENTIERS.iter().position(|d| *d == dossier) {
+            Some(rang) => e.entiers[rang] = pris,
+            None => e.pris = pris,
         }
     }
 }
@@ -182,4 +197,29 @@ fn entier(nom: &str) -> Option<Empreinte> {
 fn paquet(nom: &str) -> Option<Empreinte> {
     let (debut, id) = nom.strip_prefix("data/")?.split_once('/')?;
     Empreinte::lire(id).filter(|_| id.get(..2) == Some(debut))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_folders_are_bounded_too() {
+        let dossier = std::env::temp_dir().join(format!("cache-s3-{}", std::process::id()));
+        std::fs::create_dir_all(&dossier).unwrap();
+        let mut c = Cache::ouvrir(&dossier).unwrap();
+        c.place = 100;
+        let nom = |d: &str, o: &[u8]| format!("{d}/{}", Empreinte::de(o));
+        let (a, b, d) = ([1; 60], [2; 60], [3; 40]);
+        c.poser(&nom("index", &a), &a);
+        c.poser(&nom("snapshots", &b), &b);
+        c.poser(&nom("snapshots", &d), &d);
+        assert_eq!(c.dossier.lister("index").unwrap().len(), 1);
+        assert_eq!(c.dossier.lister("snapshots").unwrap().len(), 1);
+        // Le stockage n'a plus l'index : sa place se libère.
+        c.lister("index", &[]);
+        c.poser(&nom("snapshots", &b), &b);
+        assert_eq!(c.dossier.lister("snapshots").unwrap().len(), 2);
+        std::fs::remove_dir_all(&dossier).unwrap();
+    }
 }

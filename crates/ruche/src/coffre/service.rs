@@ -32,12 +32,13 @@ use super::etat::{Suivis, interrompue};
 use super::horaire::Dus;
 use super::hote::{Export, Garde, Hote};
 use super::jetons::Jetons;
-use super::loin::{Porte, Porteur as PorteurLoin, Route, Voisine};
+use super::loin::{Porte, Porteur as PorteurLoin, Route};
 use super::machine::{Ici, MACHINE, Moi};
 use super::processus::{
     But, Copier, Disque, Mission, Nouvelle, Ordre, Ouvrir, Tenir, Usage, decoder, longueur,
     passer_prise, trame,
 };
+use super::s3::CheminS3;
 use super::serveur::BLOB_GENERATION;
 use crate::keyring::Keyring;
 
@@ -137,9 +138,12 @@ fn blob_loin(nom: &Name, machine: u64) -> String {
 }
 
 impl Fiche {
-    /// Celle de la machine qui a ce disque.
-    pub(super) fn lire(state: &Store, nom: &Name) -> Fiche {
-        Fiche::sous(state, &blob_disque(nom))
+    /// Celle de la machine qui a ce disque ; si toutes l'ont, celle de `de`.
+    pub(super) fn lire(state: &Store, d: &DisqueSpec, de: u64) -> Fiche {
+        match d.lieu.machine() {
+            Some(_) => Fiche::sous(state, &blob_disque(&d.name)),
+            None => Fiche::de(state, d, de),
+        }
     }
 
     /// Celle de la machine `de` sur ce disque, où qu'il soit.
@@ -152,7 +156,10 @@ impl Fiche {
     }
 
     fn cle(state: &Store, d: &DisqueSpec, de: u64) -> String {
-        let Lieu::Vm { machine, .. } = &d.lieu;
+        // Toutes les machines y ont leur dépôt, et le cluster peut s'agrandir.
+        let Some(machine) = d.lieu.machine() else {
+            return blob_loin(&d.name, de);
+        };
         let r = Registre::lire(state).filter(|r| r.machines.len() > 1);
         // Seule, une machine a tous les disques.
         match r.and_then(|r| Some(r.numero(de)?.nom.as_str() == machine.as_str())) {
@@ -195,12 +202,9 @@ enum Quoi<'a> {
 /// Copie demandée, vers un disque.
 struct Demande<'a> {
     disque: &'a DisqueSpec,
-    dossier: &'a str,
     /// Cette machine : numéro et nom.
     ici: u64,
     machine: String,
-    /// Celle qui a le disque, si c'en est une autre.
-    voisine: Option<Voisine>,
     /// Silence toléré de ce disque.
     muet: Duration,
 }
@@ -463,10 +467,7 @@ impl Coffre {
         let seule = !self.state.en_cluster();
         let state = self.state.read();
         let machine = nom_machine(&state, vue.id);
-        let ici = disques(&state).filter(|d| {
-            let Lieu::Vm { machine: m, .. } = &d.lieu;
-            seule || m.as_str() == machine
-        });
+        let ici = disques(&state).filter(|d| seule || d.lieu.joint_de(&machine));
         ici.map(|d| (d.name.clone(), Some(d.clone()))).collect()
     }
 
@@ -617,33 +618,17 @@ impl Coffre {
         }
     }
 
-    /// De même, sur un disque de cette machine.
+    /// De même, sur un disque que cette machine joint seule.
     pub(super) async fn presents_ici(&self, d: &DisqueSpec, de: u64) -> Result<Vec<u64>, Echec> {
-        let Lieu::Vm { dossier, .. } = &d.lieu;
+        // Demandé à une autre machine, `But` ne sert pas : elle n'a pas ce disque.
+        let porte = self.porte(d, 0, But::Lire, self.delais.muet).await?;
+        let (dossier, s3) = lieu(d);
         let file = self.file(&format!("cherche {} {de}", d.name));
         let tour = file.lock_owned().await;
         // Il ne lit que des noms de dossiers : un ménage ne le gêne pas.
-        let mission = Mission {
-            usage: Usage::Chercher(de),
-            cgroup: None,
-            disque: Disque {
-                nom: d.name.to_string(),
-                dossier: dossier.into(),
-                depot: String::new(),
-                connu: true,
-                precedent: None,
-                accepte: true,
-                generation: 0,
-            },
-            volumes: vec![],
-            donnees: vec![],
-            battement: BATTEMENT,
-            loin: None,
-            tenir: Tenir::default(),
-        };
-        let reponse = self.delais.reponse;
-        let lance = self.lanceur.lancer(mission, None, None, tour, reponse);
-        let mut e = lance.await?;
+        let usage = Usage::Chercher(de);
+        let mission = Mission::seule(usage, d.name.as_str(), dossier, s3, String::new());
+        let mut e = self.lancer_vers(porte, mission, None, tour).await?;
         match e.lire().await {
             Ok(Nouvelle::Depots(n)) => {
                 e.sortir().await;
@@ -700,18 +685,14 @@ impl Coffre {
         super::serveur::copies_permises(&self.ici.local)?;
         let ici = self.state.vue().map_err(|e| interne(e.to_string()))?.id;
         let machine = nom_machine(&self.state.read(), ici);
-        let voisine = self.voisine(&self.state.read(), d)?;
-        let Lieu::Vm { dossier, .. } = &d.lieu;
         let arret = match quoi {
             Quoi::Service(s) => s.sauvegarde.as_ref().is_some_and(|r| r.arret),
             Quoi::Etat => false,
         };
         let demande = Demande {
             disque: d,
-            dossier,
             ici,
             machine,
-            voisine,
             muet: match arret {
                 true => self.delais.muet_arret,
                 false => self.delais.muet,
@@ -832,20 +813,19 @@ impl Coffre {
         };
         let connue = fiche.id.is_some() && fiche.machine == q.ici;
         let courante = connue && fiche.numero == acces.numero;
-        let porte = match &q.voisine {
-            Some(h) => {
-                let vers = self.ouvrir_loin(h, q.disque, acces.numero, But::Copier, q.muet);
-                Some(vers.await?)
-            }
-            None => None,
-        };
+        let porte = self.porte(q.disque, acces.numero, But::Copier, q.muet);
+        let porte = porte.await?;
+        let (dossier, s3) = lieu(q.disque);
+        let depot = nom_depot(q.ici, acces.numero);
+        let cache = s3.as_ref().and_then(|_| self.cache_s3(q.disque, &depot));
         let mission = Mission {
             usage: Usage::Copier,
             cgroup: None,
             disque: Disque {
                 nom: disque.to_string(),
-                dossier: q.dossier.into(),
-                depot: nom_depot(q.ici, acces.numero),
+                dossier,
+                s3,
+                depot,
                 connu: courante,
                 precedent: (connue && !courante).then(|| nom_depot(q.ici, fiche.numero)),
                 accepte: fiche.accepte,
@@ -859,6 +839,7 @@ impl Coffre {
             battement: BATTEMENT.min(q.muet / 5),
             loin: None,
             tenir: Tenir::default(),
+            cache,
         };
         let mut enfant = self.lancer_vers(porte, mission, tube, tour).await?;
         match enfant.lire().await {
@@ -892,26 +873,18 @@ impl Coffre {
         Ok(enfant)
     }
 
-    /// Lance le processus, relié à l'autre machine si le dépôt y est.
+    /// Lance le processus, relié à l'autre machine ou au stockage si le dépôt y est.
     pub(super) async fn lancer_vers(
         &self,
         porte: Option<Porte>,
-        mut mission: Mission,
+        mission: Mission,
         tube: Option<OwnedFd>,
         tour: Tour,
     ) -> Result<Enfant, Echec> {
-        let (prise, porteur) = match porte {
-            Some(p) => {
-                mission.loin = Some(p.loin);
-                (Some(p.prise), Some(p.porteur))
-            }
-            None => (None, None),
-        };
         let reponse = self.delais.reponse;
-        let lance = self.lanceur.lancer(mission, tube, prise, tour, reponse);
-        let mut enfant = lance.await?;
-        enfant.porteur = porteur;
-        Ok(enfant)
+        self.lanceur
+            .relier(porte, mission, tube, tour, reponse)
+            .await
     }
 
     async fn mener(
@@ -1217,9 +1190,17 @@ pub(super) fn nom_depot(machine: u64, numero: u64) -> String {
     format!("machine-{machine}-{numero}")
 }
 
+/// Dossier d'un disque, ou son stockage : le dossier est alors vide.
+pub(super) fn lieu(d: &DisqueSpec) -> (PathBuf, Option<CheminS3>) {
+    match &d.lieu {
+        Lieu::Vm { dossier, .. } => (dossier.into(), None),
+        l => (PathBuf::new(), CheminS3::de(l).map(|(c, _)| c)),
+    }
+}
+
 /// Dernier dépôt que la machine `ici` a écrit sur ce disque.
-pub(super) fn depot_ecrit(state: &Store, disque: &Name, ici: u64) -> Option<String> {
-    let f = Fiche::lire(state, disque);
+pub(super) fn depot_ecrit(state: &Store, d: &DisqueSpec, ici: u64) -> Option<String> {
+    let f = Fiche::lire(state, d, ici);
     (f.id.is_some() && f.machine == ici).then(|| nom_depot(ici, f.numero))
 }
 
@@ -1444,6 +1425,30 @@ pub(super) fn est_une_base(s: &ServiceSpec) -> bool {
 }
 
 impl Lanceur {
+    /// Lance le processus, et lui donne de quoi joindre un dépôt qui n'est pas ici.
+    pub(super) async fn relier(
+        &self,
+        porte: Option<Porte>,
+        mut mission: Mission,
+        tube: Option<OwnedFd>,
+        tour: Tour,
+        muet: Duration,
+    ) -> Result<Enfant, Echec> {
+        let (prise, porteur, cle) = match porte {
+            Some(p) => {
+                mission.loin = p.loin;
+                (Some(p.prise), Some(p.porteur), p.cle)
+            }
+            None => (None, None, None),
+        };
+        let mut enfant = self.lancer(mission, tube, prise, tour, muet).await?;
+        enfant.porteur = porteur;
+        if let Some(c) = cle {
+            enfant.dire(&c).await?;
+        }
+        Ok(enfant)
+    }
+
     pub(super) async fn lancer(
         &self,
         mut m: Mission,
@@ -1484,6 +1489,10 @@ impl Lanceur {
             Usage::Copier | Usage::Menage => m.disque.nom.clone(),
             Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
             Usage::Chercher(de) => format!("cherche.{}.{de}", m.disque.nom),
+            // Une question à la fois.
+            Usage::Sonder | Usage::Voir | Usage::Marquer(_) => {
+                format!("question.{}", m.disque.nom)
+            }
             // Plusieurs machines à la fois.
             Usage::Recevoir(_) => format!("recu.{}.{}", m.disque.nom, m.tenir.numero),
         };

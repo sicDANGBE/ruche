@@ -47,7 +47,7 @@ impl Drop for Echo {
 }
 
 /// Lit une ligne sans l'afficher. Ctrl-C rétablit le terminal puis quitte.
-pub(crate) async fn read_hidden(prompt: &str) -> String {
+pub async fn read_hidden(prompt: &str) -> String {
     // L'écho est coupé avant l'invite : ce qui est tapé aussitôt reste caché.
     let echo = Echo::off();
     eprint!("{prompt}");
@@ -64,6 +64,23 @@ pub(crate) async fn read_hidden(prompt: &str) -> String {
             std::process::exit(130);
         }
     }
+}
+
+/// Lit un petit fichier qui contient un secret. Refusé si d'autres peuvent le lire.
+pub fn lire_prive(chemin: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let f = std::fs::File::open(chemin).map_err(|e| e.to_string())?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    // Un tube (`<(…)`) n'a pas de droits qui comptent.
+    if m.is_file() && m.mode() & 0o077 != 0 {
+        return Err("d'autres peuvent lire ce secret : `chmod 600` d'abord".into());
+    }
+    let mut texte = String::new();
+    f.take(4 << 10)
+        .read_to_string(&mut texte)
+        .map_err(|e| e.to_string())?;
+    Ok(texte.trim().to_owned())
 }
 
 /// Pose une question en cours de commande. L'entrée standard peut porter des
@@ -205,5 +222,23 @@ pub(crate) async fn inscrire(api: &ApiClient, invitation: &str) -> Result<(), (V
                 if v["code"].as_str() == Some("R1113") && std::io::stdin().is_terminal() => {}
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn secret_file_others_can_read_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("cle");
+        std::fs::write(&f, "id:secret\n").unwrap();
+        let droits = |m| std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap();
+        droits(0o640);
+        let e = super::lire_prive(&f).unwrap_err();
+        assert!(e.contains("chmod 600") && !e.contains("secret\n"), "{e}");
+        droits(0o600);
+        assert_eq!(super::lire_prive(&f).unwrap(), "id:secret");
     }
 }

@@ -2211,20 +2211,22 @@ fn disque_obj(
         cx.err("R1705", msg, span).help =
             Some("prenez un autre nom : `ruche disque` les confondrait".into());
     }
-    let vm = match cx.req_str(root, "type", "type = \"vm\"").as_deref() {
-        None => false,
-        Some("vm") => true,
-        Some(autre) => {
+    let sorte = cx.req_str(root, "type", "type = \"vm\"");
+    let sorte = sorte.and_then(|s| match s.as_str() {
+        "vm" => Some(Sorte::Vm),
+        "s3" => Some(Sorte::S3),
+        autre => {
             let msg = match autre {
-                "nfs" | "s3" => format!("les disques `{autre}` ne sont pas encore disponibles"),
+                "nfs" => format!("les disques `{autre}` ne sont pas encore disponibles"),
                 _ => format!("type de disque inconnu `{autre}`"),
             };
             let span = Cx::item_span(root, "type");
-            cx.err("R1705", msg, span).help =
-                Some("écrivez `type = \"vm\"` : un dossier d'une machine".into());
-            false
+            cx.err("R1705", msg, span).help = Some(
+                "`type = \"vm\"` : un dossier d'une machine ; `type = \"s3\"` : un seau".into(),
+            );
+            None
         }
-    };
+    });
     let usage = match cx
         .req_str(root, "usage", "usage = \"sauvegarde\"")
         .as_deref()
@@ -2254,9 +2256,13 @@ fn disque_obj(
             None
         }
     };
-    let machine: Option<Name> = cx.parsed(root, "machine", "machine = \"dsm01\"", true);
-    let dossier = cx.req_str(root, "dossier", "dossier = \"/mnt/disque2\"");
-    let dossier = dossier.and_then(|d| dossier_de_disque(cx, root, &d));
+    let lieu = sorte.and_then(|s| {
+        s.seule(cx, root);
+        match s {
+            Sorte::Vm => lieu_vm(cx, root),
+            Sorte::S3 => lieu_s3(cx, root),
+        }
+    });
     let defaut = cx.opt_bool(root, "defaut").unwrap_or(false);
     let quand = quand(cx, root);
     let debit_max: Option<Memory> = cx.parsed(root, "debit_max", "debit_max = \"5Mi\"", false);
@@ -2274,20 +2280,138 @@ fn disque_obj(
                 .into(),
         );
     }
-    let lieu = Lieu::Vm {
-        machine: machine?,
-        dossier: dossier?,
-    };
     Some(Object::Disque(DisqueSpec {
         name: name?,
         namespace: namespace?,
         usage: usage?,
-        lieu: vm.then_some(lieu)?,
+        lieu: lieu?,
         defaut,
         quand,
         debit_max,
         part_max: part_max.and_then(|p| u8::try_from(p).ok()),
     }))
+}
+
+/// Sorte de disque : chacune a ses champs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sorte {
+    Vm,
+    S3,
+}
+
+const SORTES: [(Sorte, &str, &[&str]); 2] = [
+    (
+        Sorte::Vm,
+        "vm",
+        &["machine", "dossier", "debit_max", "part_max"],
+    ),
+    (
+        Sorte::S3,
+        "s3",
+        &[
+            "adresse",
+            "region",
+            "seau",
+            "prefixe",
+            "secret",
+            "reseau_local",
+        ],
+    ),
+];
+
+impl Sorte {
+    /// Refuse les champs d'une autre sorte : ignorés, ils tromperaient.
+    fn seule(self, cx: &mut Cx<'_>, root: &Sec<'_>) {
+        for (_, nom, champs) in SORTES.iter().filter(|(s, ..)| *s != self) {
+            for c in champs.iter().filter(|c| root.t.contains_key(c)) {
+                let msg = format!("`{c}` ne va qu'avec `type = \"{nom}\"`");
+                let span = Cx::item_span(root, c);
+                cx.err("R1705", msg, span).help = Some(format!("retirez `{c}`, ou changez `type`"));
+            }
+        }
+    }
+}
+
+fn lieu_vm(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
+    let machine: Option<Name> = cx.parsed(root, "machine", "machine = \"dsm01\"", true);
+    let dossier = cx.req_str(root, "dossier", "dossier = \"/mnt/disque2\"");
+    let dossier = dossier.and_then(|d| dossier_de_disque(cx, root, &d));
+    Some(Lieu::Vm {
+        machine: machine?,
+        dossier: dossier?,
+    })
+}
+
+/// Lettres, chiffres, `-`, `_` et `.` : rien à échapper dans une requête signée.
+fn mot(t: &str) -> bool {
+    let bon = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+    !matches!(t, "" | "." | "..") && t.bytes().all(bon)
+}
+
+fn lieu_s3(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
+    let reseau_local = cx.opt_bool(root, "reseau_local").unwrap_or(false);
+    let exemple = "adresse = \"https://s3.eu-west-3.amazonaws.com\"";
+    let adresse = cx.req_str(root, "adresse", exemple);
+    let adresse = adresse.and_then(|a| {
+        let msg = match (a.split_once("://"), reseau_local) {
+            (Some(("https", h)), _) | (Some(("http", h)), true) if hote_et_port(h) => {
+                return Some(a);
+            }
+            (Some(("http", h)), false) if hote_et_port(h) => {
+                "`adresse` : `http://` ne protège rien en route, sauf sur votre réseau"
+            }
+            // Jamais répétée : une clé a pu y être collée.
+            _ => "`adresse` attendue : `https://hôte` ou `https://hôte:port`, sans rien après",
+        };
+        let span = Cx::item_span(root, "adresse");
+        cx.err("R1705", msg, span).help = Some(
+            "le seau va dans `seau` ; `http://` demande `reseau_local = true`, vers une machine de votre réseau"
+                .into(),
+        );
+        None
+    });
+    let mut simple = |champ: &str, exemple: &str| {
+        let v = cx.req_str(root, champ, exemple)?;
+        if mot(&v) {
+            return Some(v);
+        }
+        let span = Cx::item_span(root, champ);
+        cx.err("R1705", format!("`{champ}` : valeur impossible"), span)
+            .help = Some("lettres, chiffres, `-`, `_` et `.` seulement".into());
+        None
+    };
+    let region = simple("region", "region = \"eu-west-3\"");
+    let seau = simple("seau", "seau = \"copies\"");
+    let prefixe = cx.opt_str(root, "prefixe").unwrap_or_default();
+    if !prefixe.is_empty() && !prefixe.split('/').all(mot) {
+        let span = Cx::item_span(root, "prefixe");
+        cx.err("R1705", "`prefixe` : dossier impossible", span).help = Some(
+            "par exemple `\"ruche/copies\"` : lettres, chiffres, `-`, `_` et `.`, sans `/` au début"
+                .into(),
+        );
+    }
+    let secret = cx.parsed(root, "secret", "secret = \"cle-s3\"", true);
+    Some(Lieu::S3 {
+        adresse: adresse?,
+        region: region?,
+        seau: seau?,
+        prefixe,
+        secret: secret?,
+        reseau_local,
+    })
+}
+
+/// `hôte` ou `hôte:port` ; une adresse IPv6 est entre crochets.
+fn hote_et_port(h: &str) -> bool {
+    let (nom, reste) = match h.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        Some((ip, reste)) => (ip.parse::<std::net::Ipv6Addr>().is_ok(), reste),
+        None => match h.split_once(':') {
+            Some((n, _)) => (mot(n), &h[n.len()..]),
+            None => (mot(h), ""),
+        },
+    };
+    let port = |p: &str| p.parse::<u16>().is_ok_and(|p| p > 0);
+    nom && (reste.is_empty() || reste.strip_prefix(':').is_some_and(port))
 }
 
 /// Chemin absolu, sans `/` final, hors des données de Ruche.

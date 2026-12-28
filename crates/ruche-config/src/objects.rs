@@ -987,6 +987,46 @@ pub enum Lieu {
         /// Chemin absolu, hors des données de Ruche.
         dossier: String,
     },
+    /// Un stockage compatible S3, que chaque machine joint elle-même.
+    S3 {
+        /// `https://hôte[:port]`, ou `http://` avec `reseau_local`.
+        adresse: String,
+        /// Région, comme l'attend la signature.
+        region: String,
+        /// Nom du seau.
+        seau: String,
+        /// Dossier dans le seau ; vide : sa racine.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        prefixe: String,
+        /// Secret de `plateforme` qui contient `identifiant:clé`.
+        secret: Name,
+        /// Accepte une adresse du réseau local.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reseau_local: bool,
+    },
+}
+
+impl Lieu {
+    /// La machine qui a ce disque ; `None` : toutes le joignent.
+    pub fn machine(&self) -> Option<&Name> {
+        match self {
+            Lieu::Vm { machine, .. } => Some(machine),
+            Lieu::S3 { .. } => None,
+        }
+    }
+
+    /// Valeur de `type`.
+    pub fn sorte(&self) -> &'static str {
+        match self {
+            Lieu::Vm { .. } => "vm",
+            Lieu::S3 { .. } => "s3",
+        }
+    }
+
+    /// Vrai si la machine de ce nom y copie sans passer par une autre.
+    pub fn joint_de(&self, machine: &str) -> bool {
+        self.machine().is_none_or(|m| m.as_str() == machine)
+    }
 }
 
 /// Disque : un endroit où Ruche range des copies.

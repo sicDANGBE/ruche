@@ -28,6 +28,7 @@ fn une(ecriture: u64, a: SystemTime) -> Mesure {
         occupe: Some(1 << 20),
         cle: None,
         generation: None,
+        garanties: None,
         a,
     }
 }
@@ -394,12 +395,14 @@ async fn a_restored_server_learns_it_from_a_measure() {
     let m = Mesureur::new(e.state.clone(), disque.path().into(), sonde_ici());
     let l = Ligne {
         nom: "coffre".into(),
+        sorte: "vm",
         machine: "ici".into(),
         travail: false,
         ici: true,
         cible: Some(Cible {
             dossier: disque.path().into(),
             depot: Some("machine-1-1".into()),
+            s3: None,
         }),
     };
     // Le nôtre, un numéro abîmé, impossible, puis le suivant.
@@ -430,12 +433,14 @@ async fn removed_disk_is_forgotten() {
     m.abandon = ms(50);
     let l = |nom: &str| Ligne {
         nom: nom.into(),
+        sorte: "vm",
         machine: "ici".into(),
         travail: false,
         ici: true,
         cible: Some(Cible {
             dossier: "/nulle-part".into(),
             depot: None,
+            s3: None,
         }),
     };
     m.sonder(&l("parti"), true).await;

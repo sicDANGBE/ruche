@@ -135,6 +135,10 @@ impl Essai {
     }
 
     fn restic(&self, args: &[&str]) -> Vec<u8> {
+        self.restic_de(&self.disque.mnt.path().join("machine-1-1"), args)
+    }
+
+    fn restic_de(&self, depot: &Path, args: &[&str]) -> Vec<u8> {
         let mut cle = Command::new(bin());
         cle.arg("--socket")
             .arg(&self.demon.as_ref().unwrap().socket);
@@ -149,7 +153,7 @@ impl Essai {
         let mot = String::from_utf8(cle.wait_with_output().unwrap().stdout).unwrap();
         let o = Command::new("restic")
             .args(["--no-cache", "-r"])
-            .arg(self.disque.mnt.path().join("machine-1-1"))
+            .arg(depot)
             .args(args)
             .env("RESTIC_PASSWORD", mot.trim())
             .output()

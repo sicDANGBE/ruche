@@ -18,6 +18,7 @@ pub mod recevoir;
 pub mod rendre;
 pub mod reprise;
 mod restaurer;
+pub mod s3;
 pub mod serveur;
 pub mod service;
 #[cfg(test)]
@@ -144,6 +145,9 @@ impl Echec {
             }
             "R1742" => {
                 "rien n'est perdu : ce qui est arrivé ne sera pas renvoyé ; voyez `ruche node`, puis relancez, ou attendez la prochaine copie"
+            }
+            "R1743" => {
+                "le secret doit être dans `plateforme` et tenir en une ligne, `identifiant:clé` : `ruche secret set <nom> -n plateforme`"
             }
             _ => "relancez : `ruche sauvegarde lancer`",
         }

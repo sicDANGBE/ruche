@@ -11,7 +11,7 @@ use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use ruche_audit::Outcome;
 use ruche_authz::{Decision, Identity, Verb, authorize};
-use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec, UsageDisque};
+use ruche_config::{DisqueSpec, Genre, Kind, Object, ObjectKey, ServiceSpec, UsageDisque};
 use ruche_core::{Name, NameError, NamespacePath};
 use ruche_debug::trame::Trame;
 use ruche_state::{Placement, Store};
@@ -283,11 +283,10 @@ impl Porteur {
         }
     }
 
-    /// Vrai si ce disque est branché sur elle. Seule, une machine peut avoir changé
-    /// de nom : le disque est le sien.
+    /// Vrai si elle copie sur ce disque sans passer par une autre. Seule, une machine peut
+    /// avoir changé de nom : le disque est le sien.
     pub fn a(&self, d: &DisqueSpec) -> bool {
-        let Lieu::Vm { machine, .. } = &d.lieu;
-        !self.perdue && self.nom.as_ref().is_none_or(|n| machine.as_str() == n)
+        !self.perdue && self.nom.as_ref().is_none_or(|n| d.lieu.joint_de(n))
     }
 }
 
@@ -328,7 +327,9 @@ pub fn sans_copie(state: &Store, p: &Placement, s: &ServiceSpec) -> Option<Strin
 
 /// Vrai si la machine de ce disque se joint d'ici.
 fn dans_le_cluster(p: &Placement, d: &DisqueSpec) -> bool {
-    let Lieu::Vm { machine, .. } = &d.lieu;
+    let Some(machine) = d.lieu.machine() else {
+        return true;
+    };
     matches!(p, Placement::Cluster { registre, .. } if registre.nommee(machine.as_str()).is_some())
 }
 
@@ -346,10 +347,7 @@ pub(crate) fn vers_ailleurs(
     }
     let loin = disques(state)
         .filter(|d| r.vers.contains(&d.name) && !porteur.a(d) && !dans_le_cluster(p, d));
-    let loin = loin.map(|d| {
-        let Lieu::Vm { machine, .. } = &d.lieu;
-        (d.name.clone(), machine.clone())
-    });
+    let loin = loin.filter_map(|d| Some((d.name.clone(), d.lieu.machine()?.clone())));
     let loin: Vec<_> = loin.collect();
     (!loin.is_empty()).then(|| (porteur.nom.unwrap_or_default(), loin))
 }

@@ -136,6 +136,7 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
         Object::Disque(d) => {
             let mut out = other_default(store, d);
             out.extend(shared_folder(store, d));
+            out.extend(debug_key(store, d));
             return out;
         }
         Object::Policy(_) | Object::Config(_) => Ok(()),
@@ -262,23 +263,28 @@ fn unknown_disks(store: &Store, s: &ServiceSpec) -> Vec<Diagnostic> {
         .collect()
 }
 
-/// Un seul disque par défaut sur chaque machine : sinon, lequel prendre ?
+/// Un seul disque par défaut sur chaque machine : sinon, lequel prendre ? Un disque que
+/// toutes joignent compte pour chacune.
 fn other_default(store: &Store, d: &DisqueSpec) -> Vec<Diagnostic> {
-    let Lieu::Vm { machine, .. } = &d.lieu;
+    let machine = d.lieu.machine();
     let same = |o: &&DisqueSpec| {
-        let Lieu::Vm { machine: m, .. } = &o.lieu;
-        o.defaut && o.name != d.name && m == machine
+        let m = o.lieu.machine();
+        o.defaut && o.name != d.name && (m.is_none() || machine.is_none() || m == machine)
     };
     let Some(other) = disks(store).find(same).filter(|_| d.defaut) else {
         return vec![];
     };
-    let mut diag = Diagnostic::error(
-        "R1707",
-        format!(
-            "`{}` est déjà le disque par défaut de la machine `{machine}`",
+    let message = match machine.or(other.lieu.machine()) {
+        Some(m) => format!(
+            "`{}` est déjà le disque par défaut de la machine `{m}`",
             other.name
         ),
-    );
+        None => format!(
+            "`{}` est déjà le disque par défaut de toutes les machines",
+            other.name
+        ),
+    };
+    let mut diag = Diagnostic::error("R1707", message);
     diag.help = Some(format!(
         "retirez `defaut = true` ici, ou d'abord sur `{}`",
         other.name
@@ -286,38 +292,88 @@ fn other_default(store: &Store, d: &DisqueSpec) -> Vec<Diagnostic> {
     vec![diag]
 }
 
-/// Deux disques d'une machine ont chacun leur dossier, l'un hors de l'autre.
+/// Où deux disques se rencontrent : l'un est dans le dossier de l'autre.
+fn meeting(a: &Lieu, b: &Lieu) -> Option<String> {
+    match (a, b) {
+        (
+            Lieu::Vm { machine, dossier },
+            Lieu::Vm {
+                machine: m,
+                dossier: other,
+            },
+        ) => {
+            let (x, y) = (Path::new(dossier), Path::new(other));
+            let meets = m == machine && (x.starts_with(y) || y.starts_with(x));
+            meets.then(|| format!("`{other}`) sur `{machine}`"))
+        }
+        (
+            Lieu::S3 {
+                adresse,
+                seau,
+                prefixe,
+                ..
+            },
+            Lieu::S3 {
+                adresse: a,
+                seau: s,
+                prefixe: other,
+                ..
+            },
+        ) => {
+            let (x, y) = (Path::new(prefixe), Path::new(other));
+            let meets = a == adresse && s == seau && (x.starts_with(y) || y.starts_with(x));
+            meets.then(|| format!("`{other}`) dans le seau `{seau}`"))
+        }
+        _ => None,
+    }
+}
+
+/// Deux disques au même endroit ont chacun leur dossier, l'un hors de l'autre.
 fn shared_folder(store: &Store, d: &DisqueSpec) -> Vec<Diagnostic> {
-    let Lieu::Vm { machine, dossier } = &d.lieu;
-    let meets = |o: &&DisqueSpec| {
-        let Lieu::Vm {
-            machine: m,
-            dossier: other,
-        } = &o.lieu;
-        let (a, b) = (Path::new(dossier), Path::new(other));
-        o.name != d.name && m == machine && (a.starts_with(b) || b.starts_with(a))
-    };
-    let clashes = disks(store).filter(meets);
+    let others = disks(store).filter(|o| o.name != d.name);
+    let clashes = others.filter_map(|o| Some((o, meeting(&d.lieu, &o.lieu)?)));
     clashes
-        .map(|o| {
-            let Lieu::Vm { dossier: other, .. } = &o.lieu;
+        .map(|(o, ou)| {
+            let ici = match &d.lieu {
+                Lieu::Vm { dossier, .. } => dossier,
+                Lieu::S3 { prefixe, .. } => prefixe,
+            };
             let mut diag = Diagnostic::error(
                 "R1710",
                 format!(
-                    "le dossier `{dossier}` rencontre celui du disque `{}` (`{other}`) sur `{machine}`",
+                    "le dossier `{ici}` rencontre celui du disque `{}` ({ou}",
                     o.name
                 ),
             );
-            diag.help = Some("donnez à chaque disque son propre dossier, l'un hors de l'autre".into());
+            diag.help =
+                Some("donnez à chaque disque son propre dossier, l'un hors de l'autre".into());
             diag
         })
         .collect()
 }
 
+/// La clé d'un stockage n'est pas remise aux sessions de débogage.
+fn debug_key(store: &Store, d: &DisqueSpec) -> Vec<Diagnostic> {
+    let Lieu::S3 { secret, .. } = &d.lieu else {
+        return vec![];
+    };
+    let secrets = store.list(Kind::Secret, Some(&d.namespace));
+    let debug = secrets.iter().any(|v| match &v.value {
+        Object::Secret(x) => {
+            x.namespace == d.namespace && x.name == *secret && x.usage == Usage::Debug
+        }
+        _ => false,
+    });
+    match debug {
+        true => debug_only(format!("le secret `{secret}` est réservé au débogage")),
+        false => vec![],
+    }
+}
+
 fn debug_only(message: String) -> Vec<Diagnostic> {
     let mut d = Diagnostic::error("R0205", message);
     d.help = Some(
-        "un secret `usage = \"debug\"` est remis aux sessions de débogage : créez un secret distinct pour le service".into(),
+        "un secret `usage = \"debug\"` est remis aux sessions de débogage : créez un secret distinct".into(),
     );
     vec![d]
 }
@@ -344,6 +400,16 @@ fn debug_secrets(store: &Store, s: &ServiceSpec) -> Vec<Diagnostic> {
 fn used_secret(store: &Store, s: &SecretSpec) -> Vec<Diagnostic> {
     if s.usage != Usage::Debug {
         return vec![];
+    }
+    let cle = |d: &&DisqueSpec| {
+        d.namespace == s.namespace
+            && matches!(&d.lieu, Lieu::S3 { secret, .. } if *secret == s.name)
+    };
+    if let Some(d) = disks(store).find(cle) {
+        return debug_only(format!(
+            "le disque `{}` se sert du secret `{}`",
+            d.name, s.name
+        ));
     }
     let mut tous = store.programmes(Some(&s.namespace));
     let sien = tous.find(|x| x.namespace == s.namespace && x.secrets().any(|n| *n == s.name));
@@ -754,6 +820,55 @@ mod tests {
         ] {
             assert!(check(&s, &obj(&permis)).is_empty(), "{permis}");
         }
+    }
+
+    fn s3(name: &str, prefixe: &str, defaut: bool) -> String {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{name}\"\nnamespace = \"plateforme\"\ntype = \"s3\"\nadresse = \"https://s3.example.org\"\nregion = \"r\"\nseau = \"copies\"\nprefixe = \"{prefixe}\"\nsecret = \"cle-s3\"\nusage = \"sauvegarde\"\ndefaut = {defaut}\n"
+        )
+    }
+
+    /// Toutes les machines joignent un S3 : par défaut, il l'est pour chacune.
+    #[test]
+    fn a_shared_default_disk_is_the_only_one() {
+        let (vm, loin) = (disque("coffre", "dsm01", true), s3("loin", "a", true));
+        for (la, neuf) in [(&vm, &loin), (&loin, &vm), (&loin, &s3("b", "b", true))] {
+            let d = check(&store(&[la]), &obj(neuf));
+            assert_eq!(codes(&d), ["R1707"], "{neuf}");
+        }
+        let d = check(&store(&[&vm]), &obj(&s3("loin", "a", false)));
+        assert!(d.is_empty(), "{d:?}");
+    }
+
+    #[test]
+    fn two_s3_disks_never_share_a_prefix() {
+        let s = store(&[&s3("loin", "ruche/a", false)]);
+        for refuse in ["ruche/a", "ruche/a/b", "ruche"] {
+            let d = check(&s, &obj(&s3("autre", refuse, false)));
+            assert_eq!(codes(&d), ["R1710"], "{refuse}");
+        }
+        for permis in [
+            s3("autre", "ruche/ab", false),
+            s3("autre", "ruche", false).replace("\"copies\"", "\"copies2\""),
+            s3("loin", "ruche/a/b", false),
+        ] {
+            assert!(check(&s, &obj(&permis)).is_empty(), "{permis}");
+        }
+    }
+
+    /// La clé du stockage n'est jamais remise à une session de débogage.
+    #[test]
+    fn storage_key_is_never_a_debug_secret() {
+        let cle = |usage: &str| {
+            format!(
+                "api = \"ruche/v1\"\nkind = \"secret\"\nname = \"cle-s3\"\nnamespace = \"plateforme\"\nvaleur = \"a:b\"\nusage = \"{usage}\"\n"
+            )
+        };
+        let d = check(&store(&[&cle("debug")]), &obj(&s3("loin", "a", false)));
+        assert_eq!(codes(&d), ["R0205"]);
+        let s = store(&[&cle("service"), &s3("loin", "a", false)]);
+        assert_eq!(codes(&check(&s, &obj(&cle("debug")))), ["R0205"]);
+        assert!(check(&s, &obj(&cle("service"))).is_empty());
     }
 
     #[test]

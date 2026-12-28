@@ -162,6 +162,66 @@ fixe la limite, sans mesure. Une restauration n'est pas freinée.
 (`R1742`) et n'est jamais dite faite. La suivante ne renvoie pas ce qui est arrivé, à 5 minutes de
 travail près. Les deux machines doivent avoir un Ruche qui sait faire : sinon `R1742` le dit.
 
+### Dans un stockage S3
+
+AWS, ou un service compatible comme MinIO : toutes les machines le joignent, et rien n'est à monter.
+
+```toml
+api = "ruche/v1"
+kind = "disque"
+name = "archive"
+namespace = "plateforme"
+type = "s3"
+adresse = "https://s3.eu-west-3.amazonaws.com"
+region = "eu-west-3"
+seau = "mes-copies"                   # déjà créé
+prefixe = "ruche"                     # facultatif : un dossier dans le seau
+secret = "cle-s3"
+usage = "sauvegarde"
+```
+
+La clé d'accès est un `secret` de `plateforme`, sur une seule ligne, `identifiant:clé` :
+
+```sh
+sudo ruche secret set cle-s3 -n plateforme     # tapée, jamais écrite dans la commande
+```
+
+**Préparez le seau pour qu'un pirate ne puisse pas y détruire vos copies.** Ruche ne le fait pas pour vous :
+
+1. Activez le versionnage : un fichier effacé garde son ancienne version.
+2. Faites une clé pour Ruche, avec ces droits et rien d'autre : `s3:ListBucket` et
+   `s3:GetBucketVersioning` sur le seau ; `s3:GetObject`, `s3:PutObject` et `s3:DeleteObject` sur ses
+   objets.
+3. Refusez en plus, en toutes lettres (`"Effect": "Deny"`) : `s3:DeleteObjectVersion`,
+   `s3:BypassGovernanceRetention`, `s3:PutBucketVersioning` et `s3:PutLifecycleConfiguration`. **Sur MinIO, c'est
+   obligatoire** : sans ce refus, `s3:DeleteObject` efface aussi les anciennes versions.
+4. Posez une règle qui efface les anciennes versions après 30 jours au moins
+   (`NoncurrentVersionExpiration`). Sans elle, la place n'est jamais rendue. Ces jours s'ajoutent aux
+   30 jours de la [corbeille](#la-corbeille).
+
+`ruche disque` signale un seau sans versions, et une clé qui peut effacer les anciennes. Il ne vérifie
+pas les trois autres droits du point 3, ni la règle du point 4.
+
+- **Stockage chez vous** : `reseau_local = true`. Sans lui, une adresse privée est refusée, même si le nom
+  en change plus tard. Il permet aussi `http://`, vers une adresse locale seulement : les copies restent chiffrées,
+  et la clé d'accès ne circule pas, mais rien ne prouve que c'est le bon serveur.
+- **Certificat de votre propre autorité** : ajoutez-la à celles du système
+  (`/usr/local/share/ca-certificates/`, puis `update-ca-certificates`) de chaque machine.
+- Le stockage doit savoir refuser de remplacer un fichier (`If-None-Match`). Sinon, Ruche s'arrête avant
+  la première copie.
+- Le processus qui copie n'a pas de réseau : Ruche lui ouvre des connexions vers cette adresse, et vers
+  aucune autre.
+- **Coût** : une copie de service sans rien de neuf fait 20 requêtes au plus jusque vers 60 Go de copies,
+  puis une de plus par 16 Go. La mesure en fait une quinzaine par heure et par machine. Pour cela, Ruche garde ce
+  que chaque copie relit, chiffré, dans `/var/lib/ruche/cache-copies` : 1 Gio environ par stockage,
+  rien s'il reste moins de 2 Gio. Effacer ce dossier est sans danger.
+- Avec `defaut = true`, il sert à toutes les machines : aucune autre ne peut alors avoir de disque par
+  défaut (`R1707`).
+- Chaque machine n'écrit que dans son dossier, `machine-<numéro>-…`, mais **la clé ouvre tout le seau** : une
+  machine piratée peut effacer les copies des autres. Le versionnage permet de les remettre.
+- `--avant` ne montre pas ici ce qui a été effacé, et se fie à la date écrite par la machine. Après un piratage,
+  remettez d'abord les anciennes versions avec les outils du stockage.
+
 ### Bases de données
 
 Les fichiers d'une base qui écrit ne se relisent pas toujours. Donnez-lui une commande
@@ -260,8 +320,8 @@ maison/site/web    -                              -
   ⚠ aucune sauvegarde : ses données ne sont copiées nulle part
 ```
 
-- « Locale » : sur un disque de cette machine. « Ailleurs » : sur celui d'une autre, ce qui n'est pas
-  encore possible. Les disques ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
+- « Locale » : sur un disque de cette machine. « Ailleurs » : sur celui d'une autre machine, ou dans
+  un stockage S3. Les disques ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
 - `⚠ incomplète`, `⚠ échec` : la dernière copie n'est pas sûre ; la ligne dit de quand date la
   dernière bonne, et la suite dit pourquoi.
 - **`⚠ aucune sauvegarde`** : ce service a des données, et rien ne les copie. `ruche apply`
@@ -556,6 +616,20 @@ sudo ruche restaurer --machine --abandonner
 - Si l'ancien serveur, ou une machine dite perdue, répond encore sur le réseau, elle refuse (`R1712`).
   Une machine qui était seule n'a pas d'adresse connue : Ruche ne peut pas vérifier, et le dit.
 
+### Depuis un stockage S3
+
+Rien à monter ni à déclarer sur le serveur neuf. Donnez l'adresse, le seau et le préfixe :
+
+```sh
+sudo ruche restaurer --machine --depuis https://s3.eu-west-3.amazonaws.com/mes-copies/ruche --region eu-west-3
+```
+
+La clé d'accès est demandée, sans s'afficher. Pour un script, `--cle-s3 FICHIER` la lit dans un fichier que
+vous seul pouvez lire (`chmod 600`), sur une ligne : `identifiant:clé`. Elle ne se donne jamais dans la
+commande. Stockage chez vous : ajoutez `--reseau-local`. `--abandonner` la demande de nouveau.
+
+Gardez cette clé **hors du serveur**, avec vos parts : elle est dans les copies, mais il la faut pour les lire.
+
 ## Voir les disques
 
 ```console
@@ -594,6 +668,9 @@ mémoire, elle est alors bien trop belle.
 - La mesure tourne à part et s'abandonne après 5 s. Un disque figé ne bloque pas Ruche. Le fichier
   `ruche.mesure` qu'elle peut y laisser est effacé par la mesure suivante.
 - Un disque d'une autre machine est affiché sans mesure.
+- Un stockage S3 est mesuré toutes les heures, et abandonné après 20 s : chaque requête est facturée, et passe
+  par Internet. « Écriture » est l'envoi d'un petit fichier, réseau compris. Sa machine est `-`, et sa
+  place « sans limite ».
 
 | À l'écran | Que faire |
 |---|---|
@@ -603,6 +680,8 @@ mémoire, elle est alors bien trop belle.
 | n'a pas répondu à une mesure … | il est revenu ; si cela se répète, mêmes vérifications |
 | le disque n'est pas monté, depuis … | montez-le, voir [Le bon disque](#le-bon-disque) |
 | plein à plus de 90 % | faites de la place, ou changez de disque |
+| versionnage absent du seau | [l'activer](#dans-un-stockage-s3) |
+| la clé peut effacer aussi les anciennes versions | [lui retirer ce droit](#dans-un-stockage-s3) |
 | `ruche.cle` pas à jour | après un `ruche rekey` : gardez les anciennes parts jusqu'à la prochaine copie |
 
 ## La clé des copies
@@ -660,6 +739,14 @@ terminal. Puis :
 export RESTIC_PASSWORD
 restic -r /mnt/usb/machine-1-1 snapshots
 unset RESTIC_PASSWORD
+```
+
+Dans un stockage S3, prenez d'abord `ruche.cle` dans le dossier `machine-…` avec l'outil de votre
+stockage, et donnez à `--depuis` le dossier où vous l'avez mis. Puis `restic` lit le stockage lui-même, avec
+la clé d'accès dans `AWS_ACCESS_KEY_ID` et `AWS_SECRET_ACCESS_KEY` :
+
+```sh
+restic -r s3:https://s3.eu-west-3.amazonaws.com/mes-copies/ruche/machine-1-1 snapshots
 ```
 
 L'état de Ruche est un seul fichier : deux lignes de JSON, puis un tar des images. Il contient la
@@ -736,14 +823,14 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1704` | choisir le disque d'un volume n'est pas encore possible | retirer `disque`, ou écrire `usage = "sauvegarde"` |
 | `R1705` | objet `disque` impossible | suivre l'aide du message ; `ruche explain disque` |
 | `R1706` | `vers` nomme un disque qui n'existe pas | déclarer le disque d'abord |
-| `R1707` | cette machine a déjà un disque par défaut | retirer `defaut = true` de l'un des deux |
+| `R1707` | cette machine a déjà un disque par défaut ; un stockage S3 compte pour toutes | retirer `defaut = true` de l'un des deux |
 | `R1708` | ce disque reçoit encore des copies | le retirer d'abord de `vers` |
 | `R1709` | changer `[sauvegarde]` demande d'administrer la plateforme | remettre la section, ou demander à un administrateur |
-| `R1710` | deux disques d'une machine ont le même dossier, ou l'un dans l'autre | donner à chacun son dossier |
+| `R1710` | deux disques d'une machine ont le même dossier, ou l'un dans l'autre ; de même deux préfixes d'un seau | donner à chacun le sien |
 | `R1711` | ce serveur a déjà un service | remonter l'ancien sur un Ruche neuf, voir [Remonter un serveur entier](#remonter-un-serveur-entier) |
 | `R1712` | l'ancien serveur, ou une machine de son cluster, répond encore | l'éteindre pour de bon, puis relancer |
 | `R1713` | ces copies ont été restaurées sur une autre machine | éteindre celle-ci : une autre l'a remplacée |
-| `R1720` | disque introuvable, ou qui ne répond pas ou plus | le brancher et le monter, puis relancer |
+| `R1720` | disque introuvable, ou qui ne répond pas ou plus | le brancher et le monter, puis relancer ; un S3 : son adresse, son seau, sa clé, `reseau_local` |
 | `R1721` | le dossier est sur le même système de fichiers que le système ou les données | y monter le disque, ou [accepter ce dossier](#le-bon-disque) |
 | `R1722` | l'export a échoué, n'a rien écrit ou n'a pas fini, ou aucune instance n'est prête | essayer la commande dans le service ; `ruche logs <service>` |
 | `R1723` | la copie n'a pas pu s'écrire | la suite du message dit pourquoi ; les copies d'avant sont intactes |
@@ -766,3 +853,4 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1740` | le ménage attend : quelqu'un se sert du dépôt | rien : il réessaie |
 | `R1741` | le ménage refuse : quelque chose ne se lit pas, ou la date a sauté | voir [Quand le ménage refuse](#quand-le-ménage-refuse) |
 | `R1742` | l'autre machine, qui a le disque ou qui copie sur celui d'ici, ne répond pas ou plus | `ruche node` ; relancer, ou attendre la copie suivante : ce qui est arrivé ne sera pas renvoyé |
+| `R1743` | la clé d'accès du stockage S3 manque ou ne se lit pas | `ruche secret set <nom> -n plateforme`, sur une ligne : `identifiant:clé` |
