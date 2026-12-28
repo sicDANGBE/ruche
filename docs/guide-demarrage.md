@@ -416,5 +416,7 @@ boutique
   l'équipe est pleine, ses mises à jour passent l'une après l'autre.
 - `ruche apply` prévient si un quota est plus petit que ce qui est déjà promis (`W0834`), ou si les
   quotas réunis dépassent la mémoire des machines (`W0835`).
+- Une machine qui rejoint le cluster y entre avec ses services, même si l'équipe dépasse alors son
+  quota : ils tournaient déjà. L'équipe ne peut plus rien ajouter tant qu'elle dépasse.
 - Sans `[quota]`, rien ne change : l'équipe n'a pas de limite.
 - Le processeur et le disque ne sont pas encore limités par équipe.

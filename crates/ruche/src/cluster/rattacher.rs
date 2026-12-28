@@ -1183,6 +1183,14 @@ mod tests {
         assert_eq!(conflits(&etat, &pc, &inv, &connus(&etat)), []);
     }
 
+    /// Ses services tournent déjà : l'équipe dépasse, et n'ajoute plus rien.
+    #[test]
+    fn a_machine_enters_with_more_than_the_quota() {
+        let maison = ns("maison", "[quota]\nmemory = \"64Mi\"\n");
+        let (a, b) = (service("maison", "a", ""), service("maison", "b", ""));
+        assert_eq!(vus(&[maison.clone(), a], &[maison, b]), []);
+    }
+
     /// Une machine louée obtiendrait sinon les secrets des autres.
     #[test]
     fn a_machine_only_uses_secrets_it_brings() {
