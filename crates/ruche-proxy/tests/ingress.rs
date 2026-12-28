@@ -168,6 +168,29 @@ async fn unknown_host_or_no_instance() {
     );
 }
 
+/// Une instance tombée, encore dans la table : la suivante répond, même à un
+/// envoi, et la connexion gardée ouverte ne ramène pas à la mauvaise.
+#[tokio::test]
+async fn next_instance_answers_for_a_dead_one() {
+    let pki = Pki::new();
+    let morte: SocketAddr = format!("127.0.0.1:{}", free_port().await).parse().unwrap();
+    let mut r = route("a.test", "/", HttpMode::Refuse, morte);
+    r.upstreams.push(backend("vivante", Duration::ZERO).await);
+    let mut seule = route("b.test", "/", HttpMode::Refuse, morte);
+    seule.upstreams.push(morte);
+    let table = RouteTable {
+        https: vec![r, seule],
+        ..RouteTable::default()
+    };
+    let p = start(&pki, &["a.test", "b.test"], table).await;
+    let c = Client::new(&pki);
+    for _ in 0..6 {
+        let r = c.get(p.addr, "a.test", "/").await.unwrap();
+        assert_eq!((r.status, r.body.as_str()), (200, "vivante"));
+    }
+    assert_eq!(c.get(p.addr, "b.test", "/").await.unwrap().status, 502);
+}
+
 #[tokio::test]
 async fn rate_limit_returns_429() {
     let pki = Pki::new();
@@ -364,6 +387,16 @@ async fn tls_entree_relays_and_filters_sources() {
     tx.send_modify(|t| Arc::make_mut(t).tls[0].sources = vec!["10.0.0.0/8".parse().unwrap()]);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(ping(&c, port).await.is_err(), "source hors liste refusée");
+    let morte = format!("127.0.0.1:{}", free_port().await).parse().unwrap();
+    tx.send_modify(|t| {
+        let r = &mut Arc::make_mut(t).tls[0];
+        r.sources = vec!["127.0.0.1/32".parse().unwrap()];
+        r.upstreams.insert(0, morte);
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..3 {
+        assert_eq!(ping(&c, port).await.unwrap(), "ping", "instance suivante");
+    }
     tx.send_modify(|t| Arc::make_mut(t).tls.clear());
     wait_port(format!("127.0.0.1:{port}").parse().unwrap(), false).await;
 }

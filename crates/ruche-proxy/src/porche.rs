@@ -30,6 +30,7 @@ use tokio_rustls::server::StartHandshake;
 use crate::accueil::{Attentes, REPONSES, arret};
 use crate::certs::{ACME_TLS_ALPN, CertSource, https_config};
 use crate::https::{Gateway, gateway, serve_stream};
+use crate::instances::Instances;
 use crate::io::Accepted;
 use crate::ratelimit::RateLimiter;
 use crate::table::RouteTable;
@@ -103,6 +104,8 @@ pub struct Porche {
     /// Moteurs HTTP, par `[chiffré][relayé]`.
     moteurs: [[Moteur; 2]; 2],
     pub(crate) tour: AtomicUsize,
+    /// Une seule mémoire, par où que passe le visiteur.
+    pub(crate) instances: Arc<Instances>,
     pub(crate) shutdown: ShutdownWatch,
 }
 
@@ -124,9 +127,16 @@ impl Porche {
         let sites = https_config(certs.clone(), min).map_err(Error::other)?;
         // Une seule limite de débit, par où que passe le visiteur.
         let limite = Arc::new(RateLimiter::default());
+        let instances = Arc::new(Instances::default());
         let moteur = |tls, relayee: bool| {
             let relais = relais.clone().filter(|_| !relayee);
-            gateway(table.clone(), tls, relais, limite.clone())
+            gateway(
+                table.clone(),
+                tls,
+                relais,
+                limite.clone(),
+                instances.clone(),
+            )
         };
         let moteurs = [false, true].map(|tls| [false, true].map(|r| moteur(tls, r)));
         Ok(Arc::new(Porche {
@@ -137,6 +147,7 @@ impl Porche {
             attentes: Arc::default(),
             sites: Mutex::new((min, sites)),
             tour: AtomicUsize::new(0),
+            instances,
             shutdown,
         }))
     }

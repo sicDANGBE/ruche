@@ -170,7 +170,7 @@ partout : seulement ce que cette machine voit.
   `sudo ruche unlock`. Une machine reliée à d'autres demande les parts de celle qui a créé le cluster.
 - `W1612` : le binaire a été remplacé, mais l'ancien tourne encore.
 - `W1613` : il redémarre souvent.
-- `R1614` : le service `ruche-entree`, qui reçoit les visiteurs, n'est pas relié à Ruche.
+- `R1615` : le service `ruche-entree`, qui reçoit les visiteurs, n'est pas relié à Ruche.
   `sudo journalctl -u ruche-entree` dit pourquoi.
 
 ## Services

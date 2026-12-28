@@ -30,7 +30,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
   arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
   [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
-- `ruche doctor` signale une entrée arrêtée (`R1614`).
+- `ruche doctor` signale une entrée arrêtée (`R1615`), et `ruche status` montre les deux services.
+- Si une instance d'un service ne répond pas, la visite va aussitôt à la suivante du même service.
+- **Une mise à jour ne coupe plus les longs téléchargements** si `ruche-entree` n'a pas changé d'une
+  version à l'autre : il n'est alors pas relancé. Cela vaut à partir de la mise à jour suivante.
 - **Chaque service sur la machine de votre choix** : `node = "ionos"` dans sa déclaration. Sans
   volume, il change de machine sans coupure ; avec un volume, Ruche refuse plutôt que de le séparer
   de ses données. [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
