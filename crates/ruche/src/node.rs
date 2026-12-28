@@ -378,6 +378,15 @@ fn services(state: &StateNode) -> Option<Vec<ServiceSpec>> {
     state.placement(&etat).services(&etat)
 }
 
+/// Ceux qu'une autre machine fait tourner, et que personne n'a arrêtés.
+fn partis(state: &StateNode) -> BTreeSet<(NamespacePath, Name)> {
+    let etat = state.read();
+    let tous = state.placement(&etat).partis(&etat).into_iter();
+    tous.filter(|s| etat.stopped(&s.namespace, &s.name).is_none())
+        .map(|s| (s.namespace, s.name))
+        .collect()
+}
+
 /// Ceux que quelqu'un a arrêtés.
 fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath, Name)> {
     let state = state.read();
@@ -611,6 +620,7 @@ pub async fn start(
                 rec.restart(&ns, &name);
             }
             rec.set_stopped(&stopped(&state, &specs));
+            rec.set_partis(&partis(&state));
             if tour == 0 {
                 // Les visiteurs attendent : d'abord ce qui marche déjà.
                 rec.retrouver(&specs, start.elapsed()).await;

@@ -166,10 +166,10 @@ pub(crate) fn prioriser(tcp: &TcpStream) {
     let _ = setsockopt(&tcp.as_fd(), Priority, &6);
 }
 
-/// Un flux peut rester des heures sans un octet (une base de données) : TCP
+/// Une connexion peut rester des heures sans un octet (une base de données) : TCP
 /// vérifie que l'autre bout est là, ce qui empêche aussi une box de l'oublier,
-/// et le dit mort au bout de 30 s.
-fn surveiller(tcp: &TcpStream) {
+/// et la dit morte au bout de 30 s.
+pub fn surveiller(tcp: &TcpStream) {
     let s = tcp.as_fd();
     let _ = setsockopt(&s, TcpKeepIdle, &15);
     let _ = setsockopt(&s, TcpKeepInterval, &5);

@@ -97,6 +97,14 @@ impl Ipam {
             .map(|p| net_of(ns, p.octet))
     }
 
+    /// Projets connus.
+    pub fn projets(&self) -> Vec<NamespacePath> {
+        self.projects
+            .keys()
+            .filter_map(|k| k.parse().ok())
+            .collect()
+    }
+
     /// Ponts de tous les projets connus.
     pub fn bridges(&self) -> Vec<String> {
         let names = self.projects.keys();

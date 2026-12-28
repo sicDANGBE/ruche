@@ -30,8 +30,8 @@ use crate::driver::RuntimeDriver;
 const SURSIS: Duration = Duration::from_secs(10);
 const _: () = assert!(SURSIS.as_secs() > ruche_dns::TTL as u64);
 /// Connexions servies en même temps pour un projet ; les suivantes attendent.
-/// Un conteneur ne prend pas toutes celles que Ruche peut ouvrir.
-const PAR_PROJET: usize = 1000;
+/// Un seul ne prend pas toutes celles qui vont vers les autres machines.
+const PAR_PROJET: usize = 250;
 
 /// Service vu d'un projet.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -141,6 +141,9 @@ impl Drop for Ecoute {
 #[derive(Debug)]
 struct Passage {
     addr: Ipv4Addr,
+    /// Un exemplaire par connexion ouverte. Retirer l'adresse avant leur fin
+    /// les figerait : plus aucun paquet, pas même la coupure.
+    connexions: Arc<()>,
     ecoutes: BTreeMap<u16, Ecoute>,
     /// Depuis quand il ne sert plus.
     retire: Option<Instant>,
@@ -193,10 +196,9 @@ impl Passages {
         };
         let Some(voulus) = voulus else { return };
         if std::mem::take(&mut self.neuf) {
-            for ns in &noms {
-                let voulu = |id: &str| voulus.keys().any(|c| c.pour == *ns && c.id() == id);
-                self.driver.garder_passages(ns, voulu).await;
-            }
+            let voulu =
+                |ns: &NamespacePath, id: &str| voulus.keys().any(|c| c.pour == *ns && c.id() == id);
+            self.driver.garder_passages(voulu).await;
         }
         let mut dits = BTreeSet::new();
         for (c, ports) in &voulus {
@@ -240,6 +242,7 @@ impl Passages {
             let addr = self.driver.ouvrir_passage(&c.pour, &projet.netns, &id);
             let neuf = Passage {
                 addr: addr.await?,
+                connexions: Arc::new(()),
                 ecoutes: BTreeMap::new(),
                 retire: None,
             };
@@ -256,6 +259,7 @@ impl Passages {
                 let servir = Servir {
                     port: *port,
                     cible: c.clone(),
+                    connexions: Arc::downgrade(&p.connexions),
                     cluster: self.cluster.clone(),
                     places: projet.places.clone(),
                     fin: self.fin.subscribe(),
@@ -274,7 +278,10 @@ impl Passages {
                 if voulus.get(c).is_none_or(BTreeSet::is_empty)
                     && p.retire.get_or_insert_with(Instant::now).elapsed() >= SURSIS
                 {
-                    finis.push(c.clone());
+                    p.ecoutes.clear();
+                    if Arc::strong_count(&p.connexions) == 1 {
+                        finis.push(c.clone());
+                    }
                 }
             }
             for c in finis {
@@ -321,6 +328,7 @@ async fn ecouter(netns: &Path, addr: Ipv4Addr, port: u16) -> Result<TcpListener,
 struct Servir {
     port: u16,
     cible: Cible,
+    connexions: Weak<()>,
     cluster: Weak<Cluster>,
     places: Arc<Semaphore>,
     fin: watch::Receiver<()>,
@@ -333,12 +341,14 @@ impl Servir {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            let Some(cluster) = self.cluster.upgrade() else {
+            let (Some(cluster), Some(ouverte)) =
+                (self.cluster.upgrade(), self.connexions.upgrade())
+            else {
                 return;
             };
             let (c, port, mut fin) = (self.cible.clone(), self.port, self.fin.clone());
             tokio::spawn(async move {
-                let _place = place;
+                let _tient = (place, ouverte);
                 tokio::select! {
                     () = cluster.passer(&c, port, client) => {}
                     _ = fin.changed() => {}

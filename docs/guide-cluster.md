@@ -128,7 +128,7 @@ les autres projets n'y accèdent pas.
 - Machine du service débranchée : ses connexions sont coupées en 40 secondes au plus. Pendant un
   redémarrage du service, une nouvelle connexion l'attend 5 secondes.
 - Redémarrer Ruche sur une des deux machines coupe ces connexions ; l'application se reconnecte.
-- 1000 connexions à la fois par projet et par machine, et 1000 en tout vers les autres machines.
+- 250 connexions à la fois par projet et par machine, et 1000 en tout vers les autres machines.
 
 ## Choisir les machines exposées sur Internet
 

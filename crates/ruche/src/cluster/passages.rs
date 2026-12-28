@@ -1,7 +1,7 @@
 //! Un service en appelle un autre, sur une autre machine : la connexion passe
 //! par le lien, et la machine du service vérifie qui demande.
 
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ const INSTANCE: Duration = Duration::from_secs(3);
 const OUVERTURE: Duration = Duration::from_secs(10);
 /// Un service qui redémarre ou change de machine est attendu ce temps-là.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// Entre deux essais.
+/// Avant le deuxième essai ; doublé à chaque fois.
 const REPRISE: Duration = Duration::from_millis(250);
 /// Un droit retiré coupe les connexions ouvertes dans ce délai.
 const REGARD: Duration = Duration::from_secs(10);
@@ -70,15 +70,21 @@ async fn instance(adresses: Vec<Ipv4Addr>, port: u16) -> Result<TcpStream> {
 impl Cluster {
     /// Relie `client`, un conteneur de cette machine, au service `c`.
     pub async fn passer(&self, c: &Cible, port: u16, mut client: TcpStream) {
-        let debut = Instant::now();
+        ruche_lien::surveiller(&client);
+        let (debut, mut reprise) = (Instant::now(), REPRISE);
         let (la_bas, mut service) = loop {
             match self.ouvrir_passage(c, port).await {
                 Ok(s) => break s,
-                Err(e) if debut.elapsed() >= PATIENCE => {
+                Err(e)
+                    if e.kind() == ErrorKind::PermissionDenied || debut.elapsed() >= PATIENCE =>
+                {
                     self.dire_passage(c, port, &e);
                     return;
                 }
-                Err(_) => tokio::time::sleep(REPRISE).await,
+                Err(_) => {
+                    tokio::time::sleep(reprise).await;
+                    reprise *= 2;
+                }
             }
         };
         let _ = client.set_nodelay(true);
@@ -101,7 +107,8 @@ impl Cluster {
         let machine = {
             let etat = self.state.read();
             let place = self.state.placement(&etat);
-            let s = permis(&etat, &place, None, c, port).map_err(Error::other)?;
+            let s = permis(&etat, &place, None, c, port);
+            let s = s.map_err(|e| Error::new(ErrorKind::PermissionDenied, e))?;
             match place.repond(&etat, s) {
                 true => None,
                 false => {
@@ -125,10 +132,17 @@ impl Cluster {
         let ouvrir = async {
             let mut flux = self.lien_vers(machine).await?.flux(machine, corps).await;
             let flux_ouvert = flux.as_mut().map_err(|e| Error::other(e.to_string()))?;
-            if flux_ouvert.read_u8().await? != PRIS {
+            let reponse = flux_ouvert.read_u8().await.map_err(|e| match e.kind() {
+                ErrorKind::UnexpectedEof => {
+                    Error::other("sa machine a coupé sans répondre : est-elle à jour ?")
+                }
+                _ => e,
+            });
+            if reponse? != PRIS {
                 let mut raison = String::new();
                 flux_ouvert.take(REFUS).read_to_string(&mut raison).await?;
-                return Err(Error::other(raison));
+                // Venu d'une autre machine : rien qui fausse le journal.
+                return Err(Error::other(raison.escape_debug().to_string()));
             }
             flux.map_err(Error::other)
         };

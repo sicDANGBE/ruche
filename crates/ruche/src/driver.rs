@@ -156,8 +156,9 @@ fn runtime_err(e: ruche_runtime::RuntimeError) -> String {
     err(e.code(), e)
 }
 
-/// Préfixe des espaces réseau où Ruche écoute pour un projet.
-const PASSAGES: &str = "passages-";
+/// Préfixe des espaces réseau où Ruche écoute pour un projet. `!` n'est permis
+/// dans aucun nom de service, donc dans aucune instance.
+const PASSAGES: &str = "!passages-";
 /// Première adresse de cet espace réseau, qui ne mène à aucun service.
 const PORTEUR: &str = "";
 
@@ -651,6 +652,8 @@ impl RuntimeDriver {
         let path = link::netns_path(&self.0.paths.netns, &id);
         let (p, net) = (path.clone(), net.clone());
         tokio::task::spawn_blocking(move || {
+            // Reste d'un essai manqué : un montage empêcherait de le refaire.
+            link::delete_netns(&p)?;
             link::create_netns(&p)?;
             link::ensure_bridge(&net)?;
             link::attach(&id, &p, &net, addr)
@@ -697,16 +700,18 @@ impl RuntimeDriver {
                 ruche_journal::warn!("passage vers {id} : {}", net_err(e));
             }
         }
-        self.garder_passages(ns, |i| i != id).await;
+        self.garder_passages(|n, i| n != ns || i != id).await;
     }
 
-    /// Rend les adresses de passage du projet que `garder` ne retient pas.
-    pub async fn garder_passages(&self, ns: &NamespacePath, garder: impl Fn(&str) -> bool) {
+    /// Rend les adresses de passage que `garder` ne retient pas.
+    pub async fn garder_passages(&self, garder: impl Fn(&NamespacePath, &str) -> bool) {
         let mut alloc = self.0.alloc.lock().await;
         let avant = alloc.clone();
-        for id in alloc.ipam.passages(ns).into_keys() {
-            if id != PORTEUR && !garder(&id) {
-                alloc.ipam.release_passage(ns, &id);
+        for ns in alloc.ipam.projets() {
+            for id in alloc.ipam.passages(&ns).into_keys() {
+                if id != PORTEUR && !garder(&ns, &id) {
+                    alloc.ipam.release_passage(&ns, &id);
+                }
             }
         }
         if *alloc != avant
@@ -734,9 +739,13 @@ impl RuntimeDriver {
             };
             for id in ids {
                 let netns = link::netns_path(&dossier, &id);
-                let fait = link::delete_link(&link::host_veth(&id));
-                if let Err(e) = fait.and_then(|()| link::delete_netns(&netns)) {
-                    ruche_journal::warn!("{id} : {}", net_err(e));
+                for r in [
+                    link::delete_link(&link::host_veth(&id)),
+                    link::delete_netns(&netns),
+                ] {
+                    if let Err(e) = r {
+                        ruche_journal::warn!("{id} : {}", net_err(e));
+                    }
                 }
             }
         });

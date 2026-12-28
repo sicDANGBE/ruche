@@ -133,9 +133,12 @@ async fn a_service_is_called_by_its_name_wherever_it_runs() {
             ("e.toml", service(&image, "maison/web/site", "node = \"b\"")),
             ("f.toml", service(&image, "maison/cache", "export = true")),
             ("g.toml", service(&image, "maison/autre/intrus", "")),
+            // Son nom ressemble à ceux que Ruche donne à ses propres écoutes.
+            ("h.toml", service(&image, "maison/web/passages", "")),
         ],
     );
-    let [sa, cache, intrus] = ["base", "cache", "intrus"].map(|n| adresse(&da, n));
+    let [sa, cache, intrus, reste] =
+        ["base", "cache", "intrus", "passages"].map(|n| adresse(&da, n));
     let sb = adresse(&db, "site");
     let attendre = |quoi: &str, f: &dyn Fn() -> Option<(u16, String)>, veut: &str| {
         let debut = Instant::now();
@@ -181,16 +184,40 @@ async fn a_service_is_called_by_its_name_wherever_it_runs() {
         Some(200)
     );
 
-    // `base` déménage sur `b` : `site` ne voit pas de coupure.
+    // `base` déménage sur `b` : ni `site`, sur `b`, ni `passages`, resté sur
+    // `a`, ne voient de coupure. Une connexion gardée ouverte n'est pas figée.
     let debut = Instant::now();
     apply(&a.socket, &objs, &[("d.toml", base("node = \"b\""))]);
     let (mut rates, mut total) = (vec![], 0);
     let mut arrive = None;
+    let mut tenues = vec![];
     while arrive.is_none_or(|t: Instant| t.elapsed() < Duration::from_secs(25)) {
         let r = chez_b(sb, &vers("base:8080"));
         total += 1;
         if r != Some((200, "base".into())) {
             rates.push((debut.elapsed(), r));
+        }
+        let r = get(reste, &vers("base:8080"));
+        total += 1;
+        if r != Some((200, "base".into())) {
+            rates.push((debut.elapsed(), r));
+        }
+        if arrive.is_none() && debut.elapsed().as_secs() / 4 >= tenues.len() as u64 {
+            tenues.push(std::thread::spawn(move || {
+                ruche_net::link::in_netns(Path::new(VOISINE), move || {
+                    let mut s = std::net::TcpStream::connect((sb, 8080)).unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+                    let mut t = String::new();
+                    std::io::Write::write_all(
+                        &mut s,
+                        b"GET /tenir/base:8080/env/MODE HTTP/1.0\r\n\r\n",
+                    )
+                    .unwrap();
+                    std::io::Read::read_to_string(&mut s, &mut t).unwrap();
+                    Ok(t)
+                })
+                .unwrap()
+            }));
         }
         if arrive.is_none() && !instances(&da).iter().any(|(id, _)| id.starts_with("base-")) {
             arrive = Some(Instant::now());
@@ -209,6 +236,11 @@ async fn a_service_is_called_by_its_name_wherever_it_runs() {
         log_of(&da),
         log_of(&db)
     );
+    let tenues: Vec<String> = tenues.into_iter().map(|t| t.join().unwrap()).collect();
+    println!("connexions gardées 20 s : {tenues:?}");
+    // EAGAIN : rien reçu en 10 s, pas même la coupure.
+    assert!(tenues.iter().all(|t| !t.contains("os error 11")));
+
     // Le passage de `site` vers `base` est rendu : plus que l'équipe.
     let ici = chez_b(sb, "/resolve/base").unwrap().1;
     assert_eq!(ici, adresse(&db, "base").to_string());
@@ -222,6 +254,15 @@ async fn a_service_is_called_by_its_name_wherever_it_runs() {
         chez_b(sb, "/resolve/cache.maison.ruche.internal").unwrap(),
         avant
     );
+    // Et sans toucher aux services, quel que soit leur nom.
+    a.stop();
+    let a = Daemon::start(&da, &["--miroir", &miroir]);
+    attendre(
+        "passages après redémarrage",
+        &|| get(reste, &vers("site:8080")),
+        "site",
+    );
+    assert_eq!(adresse(&da, "passages"), reste);
     a.stop();
     b.stop();
 }
