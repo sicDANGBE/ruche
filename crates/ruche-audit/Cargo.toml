@@ -14,6 +14,7 @@ serde_json.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 ruche-core.workspace = true
+ruche-sigv4.workspace = true
 bytes.workspace = true
 data-encoding.workspace = true
 http.workspace = true

@@ -1,0 +1,460 @@
+//! Un aller et retour HTTP. Le délai se compte depuis le dernier octet passé dans un
+//! sens ou dans l'autre, jamais sur la requête entière : un lien lent n'est pas muet.
+
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, ready};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{HeaderMap, Request, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::{Body, Frame, SizeHint};
+use hyper::client::conn::http1::{SendRequest, handshake};
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::runtime::{Builder, Handle};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::ServerName;
+
+use crate::Avance;
+
+/// Ce qui est recopié à la fois d'un corps à envoyer : un paquet n'est donc pas deux
+/// fois en mémoire.
+const TRANCHE: usize = 256 << 10;
+/// Réponse d'erreur lue au plus.
+const ERREUR_MAX: usize = 64 << 10;
+/// Pour joindre une adresse. Au-delà, la suivante.
+const JOINDRE: Duration = Duration::from_secs(10);
+/// Une connexion inoccupée plus longtemps ne sert plus : le serveur l'a peut-être
+/// fermée.
+const REPOS: Duration = Duration::from_secs(10);
+
+/// Réponse complète, sauf si `trop_long`.
+#[derive(Debug)]
+pub(super) struct Reponse {
+    pub(super) statut: StatusCode,
+    pub(super) entetes: HeaderMap,
+    pub(super) corps: Vec<u8>,
+    /// Succès dont le corps dépasse ce qui était permis : il n'est pas rendu.
+    pub(super) trop_long: bool,
+}
+
+/// Pas de réponse complète.
+#[derive(Debug)]
+pub(super) struct Rate {
+    pub(super) cause: io::Error,
+    /// Recommencer peut suffire.
+    pub(super) passager: bool,
+}
+
+/// Ce qu'il faut savoir du serveur pour le joindre.
+pub(super) struct Serveur {
+    pub(super) hote: String,
+    pub(super) port: u16,
+    /// Rien pour du HTTP en clair.
+    pub(super) tls: Option<(TlsConnector, ServerName<'static>)>,
+    pub(super) joignable: fn(IpAddr) -> bool,
+    pub(super) silence: Duration,
+}
+
+/// Connexions au serveur, gardées d'une requête à l'autre. Un fil à part les tient :
+/// chaque requête, elle, se fait dans le fil qui la demande.
+pub(super) struct Echange {
+    serveur: Serveur,
+    avance: Avance,
+    libres: Mutex<Vec<(Lien, Instant)>>,
+    poignee: Handle,
+    /// Le fermer arrête le fil.
+    arret: Option<oneshot::Sender<()>>,
+    fil: Option<JoinHandle<()>>,
+}
+
+impl Echange {
+    pub(super) fn new(serveur: Serveur, avance: Avance) -> io::Result<Self> {
+        let rt = Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
+        let poignee = rt.handle().clone();
+        let (arret, fin) = oneshot::channel::<()>();
+        let fil = std::thread::Builder::new()
+            .name("s3".into())
+            .spawn(move || {
+                let _ = rt.block_on(fin);
+                // Sans attendre une résolution de nom qui ne finit pas.
+                rt.shutdown_background();
+            })?;
+        Ok(Echange {
+            serveur,
+            avance,
+            libres: Mutex::default(),
+            poignee,
+            arret: Some(arret),
+            fil: Some(fil),
+        })
+    }
+
+    /// Envoie une requête et attend sa réponse, dont le corps fait `max` octets au plus.
+    pub(super) fn envoyer(
+        &self,
+        requete: Request<()>,
+        octets: &[u8],
+        max: usize,
+    ) -> Result<Reponse, Rate> {
+        self.poignee.block_on(async {
+            let mut lien = self.lien().await?;
+            lien.vie.toucher();
+            let vie = lien.vie.clone();
+            let (r, reste_bonne) = tokio::select! {
+                r = lien.echanger(requete, octets, max) => r?,
+                () = vie.muette(self.serveur.silence) => return Err(muet()),
+            };
+            if reste_bonne {
+                self.libres().push((lien, Instant::now()));
+            }
+            Ok(r)
+        })
+    }
+
+    fn libres(&self) -> MutexGuard<'_, Vec<(Lien, Instant)>> {
+        self.libres.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Une connexion gardée, ou une neuve.
+    async fn lien(&self) -> Result<Lien, Rate> {
+        loop {
+            let garde = {
+                let mut libres = self.libres();
+                libres.retain(|(_, depuis)| depuis.elapsed() < REPOS);
+                libres.pop()
+            };
+            let Some((mut lien, _)) = garde else {
+                return self.serveur.joindre(&self.avance).await;
+            };
+            if lien.tx.ready().await.is_ok() {
+                return Ok(lien);
+            }
+        }
+    }
+}
+
+impl Drop for Echange {
+    fn drop(&mut self) {
+        self.libres().clear();
+        self.arret = None;
+        if let Some(fil) = self.fil.take() {
+            let _ = fil.join();
+        }
+    }
+}
+
+fn passager(e: impl std::fmt::Display) -> Rate {
+    Rate {
+        cause: io::Error::new(io::ErrorKind::ConnectionAborted, format!("S3 : {e}")),
+        passager: true,
+    }
+}
+
+fn muet() -> Rate {
+    Rate {
+        cause: io::Error::new(io::ErrorKind::TimedOut, "S3 : le stockage ne répond plus"),
+        passager: true,
+    }
+}
+
+impl Serveur {
+    async fn joindre(&self, avance: &Avance) -> Result<Lien, Rate> {
+        let noms = tokio::net::lookup_host((self.hote.as_str(), self.port));
+        let noms = tokio::time::timeout(JOINDRE, noms).await;
+        let adresses = noms.map_err(|_| muet())?.map_err(passager)?;
+        let adresses: Vec<SocketAddr> = adresses.collect();
+        let permises = adresses.iter().filter(|a| (self.joignable)(a.ip()));
+        let en_clair = self.tls.is_none();
+        let permises: Vec<_> = permises.filter(|a| !en_clair || locale(a.ip())).collect();
+        if permises.is_empty() && !adresses.is_empty() {
+            let raison = match en_clair {
+                true => "http:// n'est accepté que vers une adresse locale",
+                false => "ce nom ne mène qu'à des adresses interdites",
+            };
+            return Err(Rate {
+                cause: io::Error::new(io::ErrorKind::PermissionDenied, format!("S3 : {raison}")),
+                passager: false,
+            });
+        }
+        let mut echec = passager("ce nom n'a pas d'adresse");
+        // Adresses déjà résolues et jugées : pas de second passage par le DNS.
+        for a in permises {
+            match tokio::time::timeout(JOINDRE, TcpStream::connect(a)).await {
+                Ok(Ok(tcp)) => return self.saluer(tcp, avance).await,
+                Ok(Err(e)) => echec = passager(e),
+                Err(_) => echec = muet(),
+            }
+        }
+        Err(echec)
+    }
+
+    async fn saluer(&self, tcp: TcpStream, avance: &Avance) -> Result<Lien, Rate> {
+        // Un corps suit ses en-têtes : ne pas attendre leur accusé de réception.
+        tcp.set_nodelay(true).map_err(passager)?;
+        let vie = Arc::new(Vie {
+            dernier: Mutex::new(Instant::now()),
+            avance: avance.clone(),
+        });
+        let io = Suivi {
+            io: tcp,
+            vie: vie.clone(),
+        };
+        let Some((tls, nom)) = &self.tls else {
+            return Lien::new(io, vie).await;
+        };
+        let io = tokio::select! {
+            io = tls.connect(nom.clone(), io) => io,
+            () = vie.muette(self.silence) => return Err(muet()),
+        };
+        let io = io.map_err(|e| Rate {
+            // Un certificat refusé le sera encore.
+            passager: e.kind() != io::ErrorKind::InvalidData,
+            cause: io::Error::new(e.kind(), format!("S3 : TLS : {e}")),
+        })?;
+        Lien::new(io, vie).await
+    }
+}
+
+/// Vrai pour cette machine et son réseau : les seules adresses où parler en clair.
+fn locale(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+/// Une connexion ouverte. La détruire la ferme, même au milieu d'une requête.
+struct Lien {
+    tx: SendRequest<Corps>,
+    tache: AbortHandle,
+    vie: Arc<Vie>,
+}
+
+impl Drop for Lien {
+    fn drop(&mut self) {
+        self.tache.abort();
+    }
+}
+
+impl Lien {
+    async fn new<T>(io: T, vie: Arc<Vie>) -> Result<Lien, Rate>
+    where
+        T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let (tx, connexion) = handshake(TokioIo::new(io)).await.map_err(passager)?;
+        let tache = tokio::spawn(connexion).abort_handle();
+        Ok(Lien { tx, tache, vie })
+    }
+
+    /// Rend la réponse, et vrai si la connexion peut resservir.
+    async fn echanger(
+        &mut self,
+        requete: Request<()>,
+        octets: &[u8],
+        max: usize,
+    ) -> Result<(Reponse, bool), Rate> {
+        let (donner, recevoir) = mpsc::channel(1);
+        let corps = Corps {
+            tranches: recevoir,
+            reste: octets.len() as u64,
+        };
+        let mut tranches = octets.chunks(TRANCHE);
+        let nourrir = async {
+            for t in tranches.by_ref() {
+                if donner.send(Bytes::copy_from_slice(t)).await.is_err() {
+                    break;
+                }
+            }
+            // La réponse décide de la fin.
+            std::future::pending::<()>().await;
+        };
+        let reponse = self.tx.send_request(requete.map(|()| corps));
+        let (r, entiere) = tokio::select! {
+            r = lire(reponse, max) => r?,
+            () = nourrir => unreachable!("n'en finit jamais"),
+        };
+        Ok((r, entiere && tranches.len() == 0))
+    }
+}
+
+/// Lit une réponse, et dit si elle l'a été jusqu'au bout.
+async fn lire(
+    reponse: impl Future<Output = hyper::Result<http::Response<hyper::body::Incoming>>>,
+    max: usize,
+) -> Result<(Reponse, bool), Rate> {
+    let (p, mut corps) = reponse.await.map_err(passager)?.into_parts();
+    let bonne = p.status.is_success();
+    let max = if bonne { max } else { ERREUR_MAX };
+    let mut r = Reponse {
+        statut: p.status,
+        entetes: p.headers,
+        corps: Vec::new(),
+        trop_long: false,
+    };
+    let annonce = corps.size_hint().lower();
+    if annonce > max as u64 {
+        r.trop_long = bonne;
+        return Ok((r, false));
+    }
+    r.corps.reserve_exact(annonce as usize);
+    while let Some(t) = corps.frame().await {
+        let Ok(t) = t.map_err(passager)?.into_data() else {
+            continue;
+        };
+        if r.corps.len() + t.len() > max {
+            r.trop_long = bonne;
+            return Ok((r, false));
+        }
+        r.corps.extend_from_slice(&t);
+    }
+    Ok((r, true))
+}
+
+/// Corps d'une requête, donné tranche par tranche.
+struct Corps {
+    tranches: mpsc::Receiver<Bytes>,
+    reste: u64,
+}
+
+impl Body for Corps {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.reste == 0 {
+            return Poll::Ready(None);
+        }
+        let t = ready!(self.tranches.poll_recv(cx)).ok_or(io::ErrorKind::UnexpectedEof);
+        Poll::Ready(Some(match t {
+            Ok(t) => {
+                self.reste = self.reste.saturating_sub(t.len() as u64);
+                Ok(Frame::data(t))
+            }
+            Err(e) => Err(e.into()),
+        }))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.reste == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.reste)
+    }
+}
+
+/// Quand un octet est passé pour la dernière fois.
+struct Vie {
+    dernier: Mutex<Instant>,
+    avance: Avance,
+}
+
+impl Vie {
+    fn toucher(&self) {
+        *self.dernier.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    fn pas(&self) {
+        self.toucher();
+        self.avance.pas();
+    }
+
+    /// Finit quand rien n'est passé depuis `silence`.
+    async fn muette(&self, silence: Duration) {
+        loop {
+            let dernier = *self.dernier.lock().unwrap_or_else(PoisonError::into_inner);
+            if dernier.elapsed() >= silence {
+                return;
+            }
+            tokio::time::sleep_until(dernier + silence).await;
+        }
+    }
+}
+
+/// Connexion dont chaque octet compte.
+struct Suivi {
+    io: TcpStream,
+    vie: Arc<Vie>,
+}
+
+impl AsyncRead for Suivi {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        tampon: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let avant = tampon.filled().len();
+        let r = ready!(Pin::new(&mut self.io).poll_read(cx, tampon));
+        if tampon.filled().len() > avant {
+            self.vie.pas();
+        }
+        Poll::Ready(r)
+    }
+}
+
+impl AsyncWrite for Suivi {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        octets: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let r = ready!(Pin::new(&mut self.io).poll_write(cx, octets));
+        if matches!(r, Ok(n) if n > 0) {
+            self.vie.pas();
+        }
+        Poll::Ready(r)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_local_addresses_are_local() {
+        for ip in [
+            "127.0.0.1",
+            "192.168.1.9",
+            "10.0.0.1",
+            "::1",
+            "fd00::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(locale(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "8.8.8.8",
+            "0.0.0.0",
+            "2001:db8::1",
+            "::ffff:8.8.8.8",
+            "172.32.0.1",
+        ] {
+            assert!(!locale(ip.parse().unwrap()), "{ip}");
+        }
+    }
+}

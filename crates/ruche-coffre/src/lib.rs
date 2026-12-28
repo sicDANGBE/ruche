@@ -21,6 +21,7 @@ mod lire;
 mod menage;
 mod paquet;
 mod polynome;
+pub mod s3;
 mod source;
 mod support;
 mod verrou;
