@@ -158,7 +158,9 @@ fn namespace_typed(words: &[String]) -> Option<String> {
 /// Réponse du démon ; rien s'il est absent, lent, ou refuse. `command` donne la
 /// même réponse en ligne de commande.
 fn ask(path: &str, command: &[&str]) -> Value {
-    let socket = option(&words(), &["--socket"])
+    let words = words();
+    let sur = option(&words, &["--sur"]);
+    let socket = option(&words, &["--socket"])
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("RUCHE_SOCKET").map(PathBuf::from))
         .unwrap_or_else(|| DEFAULT_SOCKET.into());
@@ -169,7 +171,17 @@ fn ask(path: &str, command: &[&str]) -> Value {
         return Value::Null;
     };
     let r = rt.block_on(async {
-        let api = ApiClient::new(&socket);
+        let api = match &sur {
+            // Une clé fermée le reste : Tab ne pose pas de question.
+            Some(nom) => {
+                let cle = option(&words, &["--cle"]).map(PathBuf::from);
+                match crate::cible::client(nom, cle.as_deref(), true).await {
+                    Ok(api) => api,
+                    Err(_) => return vec![],
+                }
+            }
+            None => ApiClient::new(&socket),
+        };
         let r = tokio::time::timeout(TIMEOUT, api.request("GET", path, None, &[])).await;
         match r {
             Ok(Ok((200, b))) => b,
@@ -244,6 +256,12 @@ pub(crate) fn secrets() -> Vec<CompletionCandidate> {
 
 pub(crate) fn people() -> Vec<CompletionCandidate> {
     names_of(Kind::Personne)
+}
+
+/// Machines retenues pour `--sur`.
+pub(crate) fn cibles() -> Vec<CompletionCandidate> {
+    let noms = crate::cible::noms().into_iter();
+    noms.map(CompletionCandidate::new).collect()
 }
 
 /// Machines du cluster.
