@@ -175,9 +175,9 @@ pub struct FirewallSpec {
     pub bridges: Vec<String>,
     /// Ports TCP de l'hôte joignables depuis les conteneurs (proxy de sortie) ; DNS toujours permis.
     pub bridge_tcp_ports: Vec<u16>,
-    /// Seul compte de l'hôte qui peut ouvrir une connexion vers les
-    /// conteneurs : celui du démon (proxy, sondes).
-    pub daemon_uid: u32,
+    /// Seuls comptes de l'hôte qui peuvent ouvrir une connexion vers les
+    /// conteneurs : ceux du démon (sondes) et de l'entrée (visiteurs).
+    pub uids: Vec<u32>,
     /// Plage du cluster (fermée par défaut).
     pub range: (u16, u16),
     /// Ports de la plage ouverts (attribués à une porte `tls`).
@@ -245,18 +245,21 @@ pub fn rules(spec: &FirewallSpec) -> Vec<Rule> {
         vec![OifPrefix(spec.bridge_prefix.clone())],
         Verdict::Drop,
     ));
-    // Depuis l'hôte : les réponses (DNS, proxy de sortie) et le démon.
+    // Depuis l'hôte : les réponses (DNS, proxy de sortie) et les deux
+    // programmes de Ruche.
     let to_br = || OifPrefix(spec.bridge_prefix.clone());
     out.push(r(
         Chain::Output,
         vec![to_br(), CtEstablished],
         Verdict::Accept,
     ));
-    out.push(r(
-        Chain::Output,
-        vec![to_br(), SkUid(spec.daemon_uid)],
-        Verdict::Accept,
-    ));
+    for uid in &spec.uids {
+        out.push(r(
+            Chain::Output,
+            vec![to_br(), SkUid(*uid)],
+            Verdict::Accept,
+        ));
+    }
     out.push(r(Chain::Output, vec![to_br()], Verdict::Drop));
     out
 }

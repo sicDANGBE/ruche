@@ -10,7 +10,7 @@ use ruche_lien::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsConnector;
 
 const DELAI: Duration = Duration::from_secs(5);
 
@@ -133,19 +133,13 @@ impl Banc {
 }
 
 fn demarrer(id: Identite, l: TcpListener, r: &Arc<Registre>) -> Arc<Lien> {
-    let acc = TlsAcceptor::from(tls::serveur(&id, r.clone()).unwrap());
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
         while let Ok((t, a)) = l.accept().await {
-            let (acc, tx) = (acc.clone(), tx.clone());
-            tokio::spawn(async move {
-                if let Ok(s) = acc.accept(t).await {
-                    let _ = tx.send((s, a)).await;
-                }
-            });
+            let _ = tx.send((t.into_std().unwrap(), Vec::new(), a)).await;
         }
     });
-    Lien::demarrer(id, r.clone(), rx, Arc::new(Echo), "0.2.0")
+    Lien::demarrer(id, r.clone(), rx, Arc::new(Echo), "0.2.0").unwrap()
 }
 
 /// Registre : numéros 1, 2, 3… dans l'ordre donné.

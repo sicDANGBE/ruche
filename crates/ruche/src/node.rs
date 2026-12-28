@@ -1,19 +1,17 @@
 //! Sous-systèmes du nœud : pare-feu, pilote de conteneurs, réconciliateur,
-//! DNS des projets, proxy d'entrée et de sortie, certificats.
+//! certificats, et ce que l'entrée doit servir.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ruche_config::ServiceSpec;
 use ruche_core::{Name, NamespacePath, human};
-use ruche_dns::{DnsServer, Zone};
 use ruche_journal::Level;
 use ruche_net::PortRange;
 use ruche_net::nft::{Check, FirewallSpec, Guard};
 use ruche_reconcile::{Fencer, Reconciler};
-use ruche_reprise::Reserve;
 use ruche_state::{Local, StateNode, VolumeKey};
 use tokio::sync::watch;
 
@@ -22,6 +20,7 @@ use crate::daemon::ServerOptions;
 use crate::debug::NodeDebugger;
 use crate::driver::{Paths, RuntimeDriver};
 use crate::edge::{Edge, Entree};
+use crate::entree::vue::Projet;
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, SecretReader};
 use crate::operate::NodeOperator;
@@ -42,9 +41,6 @@ const IMAGES_FIRST: Duration = Duration::from_secs(600);
 const VOLUMES_TICK: Duration = Duration::from_secs(5);
 use ruche_proxy::RouteTable;
 use ruche_proxy::egress::EGRESS_PORT;
-/// Au tour qui suit, l'entrée a repris ses ports, même après [`Edge::ouvrir`]
-/// ou son attente maximale.
-const PORTS_REPRIS: u64 = 15;
 /// Préfixe des ponts des projets.
 const BRIDGE_PREFIX: &str = "rb-";
 
@@ -100,14 +96,19 @@ impl Fencer for LocalFencer {
 /// Règles voulues : ponts des projets, ports réservés au cluster et à
 /// l'administration, et ports des portes `tls`, dont le proxy filtre les
 /// sources.
-fn firewall(bridges: Vec<String>, reserve: [Option<u16>; 2], table: &RouteTable) -> FirewallSpec {
+fn firewall(
+    bridges: Vec<String>,
+    reserve: [Option<u16>; 2],
+    table: &RouteTable,
+    comptes: &[u32],
+) -> FirewallSpec {
     let portes = table.tls.iter().map(|r| r.port);
     let range = PortRange::default();
     FirewallSpec {
         bridge_prefix: BRIDGE_PREFIX.into(),
         bridges,
         bridge_tcp_ports: vec![EGRESS_PORT],
-        daemon_uid: rustix::process::geteuid().as_raw(),
+        uids: comptes.to_vec(),
         range: (range.start, range.end()),
         open_ports: reserve.into_iter().flatten().chain(portes).collect(),
     }
@@ -122,6 +123,7 @@ fn firewall_err(e: ruche_net::NetError) -> String {
 async fn hold_firewall(
     mut guard: Guard,
     driver: RuntimeDriver,
+    comptes: Vec<u32>,
     ports: [watch::Receiver<Option<u16>>; 2],
     table: watch::Receiver<Arc<RouteTable>>,
 ) {
@@ -133,7 +135,7 @@ async fn hold_firewall(
         interval.tick().await;
         let bridges = driver.bridges().await;
         let voulu = ports.each_ref().map(|p| *p.borrow());
-        let rules = firewall(bridges, voulu, &table.borrow());
+        let rules = firewall(bridges, voulu, &table.borrow(), &comptes);
         match guard.ensure(&rules) {
             Ok(done) => {
                 failed = None;
@@ -166,98 +168,26 @@ fn reserve_ports() {
     }
 }
 
-/// Premier serveur DNS de l'hôte (relais des domaines permis par une `envol`).
-pub(crate) fn upstream_dns() -> SocketAddr {
-    std::fs::read_to_string("/etc/resolv.conf")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                let mut w = l.split_whitespace();
-                (w.next() == Some("nameserver"))
-                    .then(|| w.next()?.parse::<std::net::IpAddr>().ok())
-                    .flatten()
-            })
-        })
-        .map(|ip| SocketAddr::new(ip, 53))
-        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 53], 53)))
-}
-
-/// DNS d'un projet en marche.
-struct ProjectDns {
-    addr: SocketAddr,
-    zone: watch::Sender<Arc<Zone>>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for ProjectDns {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// Met les zones à jour ; démarre le DNS des nouveaux projets et arrête celui
-/// des projets qui n'existent plus.
-async fn sync_dns(
+/// Projets de cette machine et ce que leur DNS répond.
+async fn projets(
     driver: &RuntimeDriver,
     state: &StateNode,
     endpoints: &BTreeMap<String, Vec<String>>,
-    dns: &mut BTreeMap<NamespacePath, ProjectDns>,
-    failed: &mut BTreeMap<NamespacePath, String>,
-    upstream: SocketAddr,
-    reserve: &Reserve,
-) {
+) -> Vec<Projet> {
     let addrs = |svc: &ServiceSpec| -> Vec<Ipv4Addr> {
         endpoints
             .get(&format!("{}/{}", svc.namespace, svc.name))
             .map(|ids| ids.iter().filter_map(|id| driver.addr(id)).collect())
             .unwrap_or_default()
     };
-    let projects = driver.projects().await;
-    dns.retain(|ns, d| {
-        let garde = projects
-            .iter()
-            .any(|(n, net)| n == ns && net.gateway == d.addr.ip());
-        if !garde {
-            reserve.fermer_udp(d.addr);
-            reserve.fermer_tcp(d.addr);
-        }
-        garde
-    });
-    for (ns, net) in projects {
-        let zone = Arc::new(ruche_dns::zone_for(&ns, &state.read(), &addrs));
-        if let Some(p) = dns.get(&ns) {
-            p.zone.send_if_modified(|z| {
-                let changed = **z != *zone;
-                if changed {
-                    *z = zone.clone();
-                }
-                changed
-            });
-            continue;
-        }
-        let (tx, rx) = watch::channel(zone);
-        let addr = SocketAddr::from((net.gateway, 53));
-        match DnsServer::bind(addr, rx, upstream, reserve).await {
-            Ok(server) => {
-                failed.remove(&ns);
-                dns.insert(
-                    ns,
-                    ProjectDns {
-                        addr,
-                        zone: tx,
-                        task: tokio::spawn(server.run()),
-                    },
-                );
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if failed.get(&ns) != Some(&msg) {
-                    ruche_journal::error!("DNS du projet {ns} : {msg}");
-                    failed.insert(ns, msg);
-                }
-            }
-        }
-    }
+    let reseaux = driver.projects().await;
+    let etat = state.read();
+    let projet = |(ns, net): (NamespacePath, ruche_net::ProjectNet)| Projet {
+        zone: ruche_dns::zone_for(&ns, &etat, &addrs),
+        nom: ns.to_string(),
+        passerelle: net.gateway,
+    };
+    reseaux.into_iter().map(projet).collect()
 }
 
 /// Journalise les changements d'état des services.
@@ -424,7 +354,7 @@ pub fn entree_seule(
     state: &Arc<StateNode>,
     keyring: &Arc<Keyring>,
     cluster: &Cluster,
-    reserve: Arc<Reserve>,
+    reserve: Arc<ruche_reprise::Reserve>,
 ) -> Result<impl Future<Output = ()> + Send + use<>, String> {
     let edge = Arc::new(Edge::start(
         o,
@@ -451,10 +381,9 @@ pub fn entree_seule(
             let table = {
                 let etat = state.read();
                 let place = state.placement(&etat);
-                Arc::new(crate::routes::table(&etat, &place, &live, &mut ports).0)
+                crate::routes::table(&etat, &place, &live, &mut ports).0
             };
-            edge.table.send_replace(table);
-            edge.ouvrir();
+            edge.publier(table, Vec::new());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
@@ -479,11 +408,17 @@ pub async fn start(
         local.clone(),
         keyring.clone(),
     )?;
+    // `ruche` sonde les services, l'entrée y mène les visiteurs.
+    let mut comptes = vec![rustix::process::geteuid().as_raw()];
+    if o.edge.entree.is_some() {
+        comptes.push(o.edge.compte_entree()?);
+    }
     let mut guard = Guard::default();
     let rules = firewall(
         driver.bridges().await,
         ports.each_ref().map(|p| *p.borrow()),
         &RouteTable::default(),
+        &comptes,
     );
     guard.ensure(&rules).map_err(firewall_err)?;
     reserve_ports();
@@ -502,14 +437,12 @@ pub async fn start(
         ruche_journal::info!("{adopted} instance(s) reprise(s)");
     }
     let endpoints = rec.endpoints();
-    let upstream = upstream_dns();
-    let reserve = o.reserve.clone();
     let mut edge = Edge::start(
         &o.edge,
         state.clone(),
         keyring_for_edge,
         cluster,
-        reserve.clone(),
+        o.reserve.clone(),
     )?;
     let entree = edge.entree();
     let debugger = NodeDebugger::start(
@@ -519,20 +452,20 @@ pub async fn start(
         &o.cgroup,
     )
     .await?;
-    let operator = Arc::new(NodeOperator::new(driver.clone(), edge.certificats.clone()));
+    let operator = NodeOperator::new(driver.clone(), edge.certificats.clone(), edge.reliee());
+    let operator = Arc::new(operator);
     let shared = operator.clone();
     let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
     let images = tokio::spawn(clean_images(driver.clone()));
     let firewall = tokio::spawn(hold_firewall(
         guard,
         driver.clone(),
+        comptes,
         ports,
         edge.table.subscribe(),
     ));
     let task = tokio::spawn(async move {
         let start = Instant::now();
-        let mut dns = BTreeMap::new();
-        let mut failed = BTreeMap::new();
         let mut last = BTreeMap::new();
         let mut told: Vec<String> = Vec::new();
         let mut names = None;
@@ -567,16 +500,7 @@ pub async fn start(
                 last = status;
             }
             let eps = endpoints.borrow().clone();
-            sync_dns(
-                &driver,
-                &state,
-                &eps,
-                &mut dns,
-                &mut failed,
-                upstream,
-                &reserve,
-            )
-            .await;
+            let projets = projets(&driver, &state, &eps).await;
             let (table, log) = driver.route_table(&eps).await;
             // La table est refaite à chaque tour : ne dire que le nouveau.
             for l in log.iter().filter(|l| !told.contains(l)) {
@@ -587,29 +511,9 @@ pub async fn start(
                 ruche_journal::emit(level, l);
             }
             told = log;
-            let table = Arc::new(table);
-            edge.table.send_if_modified(|t| {
-                let changed = **t != *table;
-                if changed {
-                    *t = table.clone();
-                }
-                changed
-            });
-            let gws: Vec<(NamespacePath, Ipv4Addr)> = driver
-                .projects()
-                .await
-                .into_iter()
-                .map(|(ns, net)| (ns, net.gateway))
-                .collect();
-            edge.sync_egress(&gws).await;
-            match tour {
-                0 => {
-                    edge.ouvrir();
-                    interval.reset_immediately();
-                }
-                // Chacun a repris ses ports : les autres ne servent plus.
-                PORTS_REPRIS => reserve.fermer_le_reste(),
-                _ => {}
+            edge.publier(table, projets);
+            if tour == 0 {
+                interval.reset_immediately();
             }
         }
     });

@@ -5,7 +5,7 @@ fn spec(open: &[u16]) -> FirewallSpec {
         bridge_prefix: "rb-".into(),
         bridges: vec![],
         bridge_tcp_ports: vec![3128],
-        daemon_uid: 0,
+        uids: vec![0],
         range: (30000, 30299),
         open_ports: open.to_vec(),
     }
@@ -97,11 +97,12 @@ fn a_bridge_reaches_itself_and_nothing_else() {
 #[test]
 fn host_reaches_containers_only_from_the_daemon_account() {
     let mut s = spec(&[]);
-    s.daemon_uid = 990;
+    s.uids = vec![0, 990];
     assert_eq!(
         text(&s, Chain::Output),
         [
             "oifname \"rb-*\" ct state established,related accept",
+            "oifname \"rb-*\" meta skuid 0 accept",
             "oifname \"rb-*\" meta skuid 990 accept",
             "oifname \"rb-*\" drop",
         ]
