@@ -9,6 +9,9 @@
 //! un tar               les images (`ImageStore::exporter`)
 //! ```
 //!
+//! Pour la remonter : [`relire`], [`Relue::rouvrir`], `StateNode::installer` (numéro
+//! et forme de l'en-tête), `Local::relever_epoques`, `Alloc::save`, [`Relue::images`].
+//!
 //! Avec restic seul : `dump latest /export | head -n 1`, ou `| tail -n +3 | tar t`.
 //!
 //! La clé maître n'y est jamais. Pour tout rouvrir : 2 parts et le `ruche.cle` du
@@ -24,11 +27,11 @@ use data_encoding::BASE64;
 use ruche_api::FileTrail;
 use ruche_audit::{AuditEntry, Fin, Outcome};
 use ruche_config::Object;
-use ruche_image::{ImageError, ImageStore};
+use ruche_image::{ImageError, ImageStore, Reprises};
 use ruche_lien::Identite;
 use ruche_reconcile::service_prefix;
 use ruche_secrets::{MasterKey, WrappedKey};
-use ruche_state::{Local, Snapshot};
+use ruche_state::{Forme, Local, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -60,6 +63,8 @@ pub struct Reglages {
     pub acme_contact: Option<String>,
     /// Contenu du fichier de `--acme-racine`.
     pub acme_racine: Option<String>,
+    /// `--cgroup`
+    pub cgroup: String,
 }
 
 /// Première ligne.
@@ -71,6 +76,8 @@ pub struct Entete {
     pub ruche: String,
     /// Numéro de la machine, celui de son dépôt.
     pub machine: u64,
+    /// Seule, ou dans un cluster : l'état contient alors ses autres machines.
+    pub forme: Forme,
     /// Son nom.
     pub nom: String,
     /// Son processeur, comme `std::env::consts::ARCH`.
@@ -94,6 +101,7 @@ impl std::fmt::Debug for Entete {
         f.debug_struct("Entete")
             .field("machine", &self.machine)
             .field("nom", &self.nom)
+            .field("forme", &self.forme)
             .finish_non_exhaustive()
     }
 }
@@ -115,6 +123,21 @@ pub struct Ici {
     pub acme_racine: Option<PathBuf>,
 }
 
+/// La machine qui se copie, et où.
+#[derive(Debug, Clone)]
+pub struct Moi {
+    /// Son numéro.
+    pub machine: u64,
+    /// Son nom.
+    pub nom: String,
+    /// Seule ou en cluster.
+    pub forme: Forme,
+    /// Machine qui porte les services, si ce n'est pas elle.
+    pub porteuse: Option<String>,
+    /// Numéro du dépôt.
+    pub depot: u64,
+}
+
 /// De quoi écrire une copie de la machine.
 pub struct Paquet {
     entete: Zeroizing<Vec<u8>>,
@@ -130,17 +153,9 @@ fn rate(e: impl std::fmt::Display) -> Echec {
 }
 
 impl Ici {
-    /// Rassemble la copie. `depot` : numéro du dépôt où elle ira. `sert` : les
-    /// services tournent ici, leurs images doivent donc y être.
-    pub fn preparer(
-        &self,
-        ring: &Keyring,
-        machine: u64,
-        nom: &str,
-        depot: u64,
-        sert: bool,
-    ) -> Result<Paquet, Echec> {
-        let etat = ring.pour_copie(machine, depot).map_err(rate)?;
+    /// Rassemble la copie.
+    pub fn preparer(&self, ring: &Keyring, moi: Moi) -> Result<Paquet, Echec> {
+        let etat = ring.pour_copie(moi.machine, moi.depot).map_err(rate)?;
         let octets = etat.exporter();
         // Une copie que rien ne relirait ne vaut pas mieux que pas de copie.
         match Snapshot::importer(&octets) {
@@ -154,10 +169,17 @@ impl Ici {
             _ => None,
         });
         let images = self.images.locales(&services.collect()).map_err(rate)?;
-        if sert {
-            let dit =
-                |i| format!("image `{i}` déclarée mais absente d'ici : elle n'est pas copiée");
-            alertes.extend(images.absentes.into_iter().map(dit));
+        match &moi.porteuse {
+            None => {
+                let dit =
+                    |i| format!("image `{i}` déclarée mais absente d'ici : elle n'est pas copiée");
+                alertes.extend(images.absentes.into_iter().map(dit));
+            }
+            Some(_) if images.absentes.is_empty() => {}
+            Some(p) => alertes.push(format!(
+                "images `local/…` pas copiées : elles sont sur « {p} », qui porte les services ; copiez aussi l'état depuis cette machine ({})",
+                images.absentes.join(", ")
+            )),
         }
         let audit = self.audit.fin().unwrap_or_else(|e| {
             alertes.push(format!("fin de l'audit non copiée : {e}"));
@@ -174,11 +196,15 @@ impl Ici {
         // Relue ici aussi : abîmée, elle ne servirait pas ailleurs.
         let alloc = Alloc::load(&self.local).map_err(rate)?;
         let alloc = (alloc != Alloc::default()).then(|| json!(alloc));
+        if let Some(a) = &alloc {
+            Alloc::relire(a).map_err(rate)?;
+        }
         let entete = Entete {
             version: VERSION,
             ruche: env!("CARGO_PKG_VERSION").into(),
-            machine,
-            nom: nom.to_owned(),
+            machine: moi.machine,
+            forme: moi.forme,
+            nom: moi.nom,
             architecture: std::env::consts::ARCH.into(),
             identite: identite.map(|i| BASE64.encode(&i)),
             alloc,
@@ -204,8 +230,9 @@ impl Ici {
 }
 
 impl Paquet {
-    /// Écrit la copie. Après une erreur, ce qui est déjà écrit ne vaut rien.
-    pub fn ecrire(self, mut vers: impl Write) -> Result<(), String> {
+    /// Écrit la copie, et rend ce qui n'allait pas dans les images. Après une
+    /// erreur, ce qui est déjà écrit ne vaut rien.
+    pub fn ecrire(self, mut vers: impl Write) -> Result<Vec<String>, String> {
         for l in [&self.entete[..], &self.etat] {
             let r = vers.write_all(l).and_then(|()| vers.write_all(b"\n"));
             r.map_err(|e| e.to_string())?;
@@ -303,7 +330,7 @@ pub fn relire<R: Read>(de: R) -> Result<Relue<BufReader<R>>, CopieError> {
             Some(i.ok_or_else(|| illisible("clé d'identité abîmée"))?)
         }
     };
-    let alloc = entete.alloc.clone().map(serde_json::from_value);
+    let alloc = entete.alloc.as_ref().map(Alloc::relire);
     let alloc = alloc.transpose().map_err(illisible)?;
     let etat = Snapshot::importer(&ligne(&mut de)?).map_err(illisible)?;
     Ok(Relue {
@@ -353,9 +380,9 @@ impl<R: Read> Relue<R> {
         }
     }
 
-    /// Remet les images dans `magasin`, sans leurs couches d'origine :
-    /// voir [`ruche_image::completer`].
-    pub fn images(self, magasin: &ImageStore) -> Result<(), ImageError> {
+    /// Remet les images dans `magasin`, et dit lesquelles sont incomplètes ou
+    /// refusées. Pour les premières : [`ruche_image::completer`].
+    pub fn images(self, magasin: &ImageStore) -> Result<Reprises, ImageError> {
         magasin.importer(self.images, &self.entete.images)
     }
 }

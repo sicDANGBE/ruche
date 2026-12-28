@@ -502,11 +502,19 @@ fn a_silent_disk_is_abandoned_and_the_rest_is_still_measured() {
     assert_eq!(d["etat"], "meme-machine", "{d}");
     assert!(d["ecriture_ms"].is_number(), "{d}");
     let depot = s.disque.mnt.join("machine-1-1");
-    let restes = std::fs::read_dir(&depot).unwrap().flatten();
-    let restes: Vec<_> = restes
-        .filter(|e| e.file_name().to_string_lossy().starts_with("ruche.mesure"))
-        .collect();
-    assert!(restes.is_empty(), "{restes:?}");
+    let fichiers = || {
+        let noms = std::fs::read_dir(&depot).unwrap().flatten();
+        let mut noms: Vec<_> = noms.map(|e| e.file_name()).collect();
+        noms.sort();
+        noms
+    };
+    let avant = fichiers();
+
+    // Une mesure tuée pendant un gel peut laisser son fichier.
+    s.disque.geler(true);
+    assert_eq!(coffre()["etat"], "muet");
+    s.disque.geler(false);
+    attendre("reprise", || coffre()["etat"] == "meme-machine");
 
     s.disque.geler(true);
     let debut = Instant::now();
@@ -521,6 +529,11 @@ fn a_silent_disk_is_abandoned_and_the_rest_is_still_measured() {
     assert_eq!(tous["disques"][0]["etat"], "bon", "{tous}");
     s.disque.geler(false);
     attendre("reprise", || coffre()["etat"] == "meme-machine");
+    // Rien ne reste des mesures tuées, et le disque garde la trace de son silence.
+    assert_eq!(fichiers(), avant);
+    let d = coffre();
+    assert!(d["pire_ms"].as_f64().unwrap() >= 5000.0, "{d}");
+    assert_eq!(d["signe"], "⚠", "{d}");
 }
 
 /// Les fichiers reviennent comme ils étaient, l'accord dit ce qui sera perdu, et

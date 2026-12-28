@@ -1541,6 +1541,9 @@ fn droit_obj(
 /// Où Ruche garde ses données : une copie rangée là partirait avec elles.
 const DONNEES: &str = "/var/lib/ruche";
 
+/// Son disque, dans `ruche disque`.
+const DISQUE_DE_RUCHE: &str = "interne";
+
 fn disque_obj(
     cx: &mut Cx<'_>,
     root: &Sec<'_>,
@@ -1556,6 +1559,12 @@ fn disque_obj(
             span,
         )
         .help = Some("les services de tous les projets les nomment dans `[sauvegarde]`".into());
+    }
+    if name.as_ref().is_some_and(|n| n.as_str() == DISQUE_DE_RUCHE) {
+        let span = Cx::item_span(root, "name");
+        let msg = format!("`{DISQUE_DE_RUCHE}` est le nom du disque de Ruche");
+        cx.err("R1705", msg, span).help =
+            Some("prenez un autre nom : `ruche disque` les confondrait".into());
     }
     let vm = match cx.req_str(root, "type", "type = \"vm\"").as_deref() {
         None => false,

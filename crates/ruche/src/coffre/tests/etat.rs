@@ -76,14 +76,10 @@ async fn remonter(flux: &[u8], ruche_cle: &[u8], textes: &[String]) -> Neuf {
     let dossier = dir.path().join("state");
     let state = StateNode::open(&dossier, 1, Options::default());
     let state = Arc::new(state.await.unwrap());
-    for o in etat.objets() {
-        let put = Command::Put(Box::new(o.clone()));
-        state.write(put).await.unwrap();
-    }
-    for key in etat.cles("") {
-        let value = etat.blob(&key).unwrap().to_vec();
-        state.write(Command::PutBlob { key, value }).await.unwrap();
-    }
+    let e = lue(flux).entete;
+    let fait = state.installer(e.machine, e.forme, etat.clone()).await;
+    fait.unwrap();
+    assert_eq!(state.read().snapshot(), etat, "révisions comprises");
     let temoin = dir.path().join("master.check");
     MasterCheck::of(&maitre).save(&temoin).unwrap();
     let ring = Keyring::new(
@@ -177,6 +173,41 @@ async fn state_is_taken_before_services() {
     assert!(e.coffre.suivis().lire()[MACHINE]["coffre"].bonne.is_some());
 }
 
+/// Un certificat renouvelé pendant la copie compte autant qu'un objet ; ce que la
+/// copie écrit elle-même ne compte pas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_certificate_is_copied_again() {
+    let e = Essais::new().await;
+    e.fichiers("appli", "").await;
+    // La toute première crée la clé de copie et la fiche du disque.
+    e.coffre.tout(&e.coffre.a_copier(None)).await;
+    assert_eq!(copies(&e.relire().await), [MACHINE, "m/appli"]);
+
+    let (la, va) = (e.env.dir.path().join("la"), e.env.dir.path().join("va"));
+    let script = format!(
+        "touch {}; while ! test -e {}; do sleep 0.05; done; echo donnees",
+        la.display(),
+        va.display()
+    );
+    e.export("base", &script).await;
+    let coffre = e.coffre.clone();
+    let tout = tokio::spawn(async move { coffre.tout(&[cle_de("base")]).await });
+    attendre(|| la.exists()).await;
+    let certificat = Command::PutBlob {
+        key: "proxy/acme/exemple.org".into(),
+        value: b"neuf".to_vec(),
+    };
+    e.env.state.write(certificat).await.unwrap();
+    std::fs::write(&va, "").unwrap();
+    let faits = tout.await.unwrap();
+    let instantanes = e.relire().await;
+    assert_eq!(copies(&instantanes)[2..], [MACHINE, "m/base", MACHINE]);
+    let flux = e.flux(faits[0]["instantane"].as_str().unwrap()).await;
+    let relue = lue(&flux);
+    let certificat = relue.etat().blob("proxy/acme/exemple.org");
+    assert_eq!(certificat, Some(&b"neuf"[..]));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_keys_open_after_a_rekey() {
     let e = Essais::new().await;
@@ -267,6 +298,8 @@ async fn machine_comes_back_whole() {
         (r.https.as_str(), r.acme_racine.as_deref()),
         ("0.0.0.0:443", Some("PEM"))
     );
+    assert_eq!(r.cgroup, "/sys/fs/cgroup/ruche");
+    assert_eq!(relue.entete.forme, Forme::Seule);
     assert_eq!(
         relue.etat().blob("proxy/acme/exemple.org"),
         Some(&b"scelle"[..])
@@ -338,14 +371,25 @@ async fn local_image_travels_with_the_state() {
         .unwrap();
     assert!(d.path().join("blobs/sha256").join(&config).is_file());
 
-    // Abîmée ici, elle arrête la copie en route : rien n'est gardé.
-    std::fs::remove_file(images.join("blobs/sha256").join(&config)).unwrap();
-    let r = e.etat().await.unwrap_err();
+    // Abîmée ici : elle seule est écartée, et la copie le dit.
+    std::fs::write(images.join("blobs/sha256").join(&config), "{}").unwrap();
+    let i = e.etat().await.unwrap();
+    assert_eq!(i.alertes.len(), 1, "{i:?}");
     assert!(
-        r.code == "R1723" && r.texte.contains("état de Ruche"),
-        "{r}"
+        i.alertes[0].contains("abîmée") && i.alertes[0].contains(&h[..12]),
+        "{i:?}"
     );
-    assert_eq!(e.relire().await.len(), 1);
+    assert_eq!(e.coffre.suivis().lire()[MACHINE]["coffre"].essai, {
+        let s = e.coffre.suivis().lire()[MACHINE]["coffre"].clone();
+        assert_ne!(Some(i.id.to_string()), s.bonne.map(|b| b.instantane));
+        s.essai
+    });
+    let relue_abimee = e.flux(&i.id.to_string()).await;
+    let r = lue(&relue_abimee)
+        .images(&ruche_image::ImageStore::open(d.path().join("b")).unwrap())
+        .unwrap();
+    assert!(r.refusees.keys().eq([&format!("sha256:{h}")]), "{r:?}");
+    assert_eq!(e.relire().await.len(), 2);
 
     // Déclarée mais perdue : la copie s'écrit, sans passer pour bonne.
     std::fs::remove_file(images.join("images/sha256").join(format!("{h}.json"))).unwrap();
@@ -353,11 +397,55 @@ async fn local_image_travels_with_the_state() {
     assert!(i.alertes[0].contains("absente d'ici"), "{i:?}");
 }
 
+/// Copier depuis une machine qui ne porte pas les services, ou qui ne joint plus
+/// les autres : la copie s'écrit, et dit ce qu'elle vaut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secondary_or_isolated_machine_says_so() {
+    let e = Essais::new().await;
+    for (n, projet) in [(1, "m"), (2, "autre")] {
+        let zeros = n.to_string().repeat(64);
+        e.poser(&format!(
+            "api = \"ruche/v1\"\nkind = \"service\"\nname = \"web\"\nnamespace = \"{projet}\"\n[image]\nref = \"local/{projet}@sha256:{zeros}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n",
+        ))
+        .await;
+    }
+    // Celle-ci n'est pas la fondatrice.
+    let k = |b| ClePublique::depuis([b; 32]);
+    let mut r = Registre::nouveau("ici".parse().unwrap(), k(1), vec![]);
+    let mut dsm = r.machines[0].clone();
+    (dsm.id, dsm.nom) = (2, "dsm01".parse().unwrap());
+    r.machines.push(dsm);
+    r.fondateur = 2;
+    e.env.state.write(r.ecriture()).await.unwrap();
+    let forme = Forme::Cluster { temoin: false };
+    e.env.state.changer_forme(forme).await.unwrap();
+    let i = e.etat().await.unwrap();
+    assert_eq!(i.alertes.len(), 1, "{i:?}");
+    let a = &i.alertes[0];
+    assert!(a.contains("« dsm01 »"), "{a}");
+    assert!(a.contains("local/m@") && a.contains("local/autre@"), "{a}");
+    let flux = e.flux(&i.id.to_string()).await;
+    assert_eq!(lue(&flux).entete.forme, forme);
+
+    // Plus aucun ordre ne passe : l'état d'ici est peut-être en retard.
+    let signe = Command::PutBlob {
+        key: "cluster/signe".into(),
+        value: vec![1],
+    };
+    e.env.state.write(signe).await.unwrap();
+    let i = e.etat().await.unwrap();
+    assert!(i.alertes[0].contains("état peut-être ancien"), "{i:?}");
+    assert_eq!(i.alertes.len(), 2, "{i:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn damaged_or_future_machine_copy_is_refused() {
     let e = Essais::new().await;
     Identite::ouvrir(e.env.dir.path()).unwrap();
     e.audit.commit(entree(0)).await.unwrap();
+    let mut alloc = Alloc::default();
+    alloc.ipam.project(&projet()).unwrap();
+    alloc.save(&e.local).unwrap();
     let id = e.etat().await.unwrap().id.to_string();
     e.relire().await;
     let flux = e.flux(&id).await;
@@ -377,6 +465,8 @@ async fn damaged_or_future_machine_copy_is_refused() {
         ("\"identite\":\"M", "\"identite\":\"N"),
         ("action-0", "action-1"),
         ("\"empreinte\":\"", "\"empreinte\":\"0"),
+        ("\"octet\":1", "\"octet\":1,\"inconnu\":0"),
+        ("\"octet\":1", "\"octet\":0"),
     ] {
         assert!(texte.contains(avant), "{avant}");
         let r = refus(texte.replacen(avant, apres, 1).as_bytes());

@@ -827,6 +827,13 @@ fn disk_belongs_to_plateforme() {
     refuse(&src, "R1705", "`plateforme`");
 }
 
+/// `ruche disque` nomme ainsi le disque de Ruche.
+#[test]
+fn disk_cannot_be_named_like_the_one_of_ruche() {
+    let src = disque("").replace("\"coffre\"", "\"interne\"");
+    refuse(&src, "R1705", "`interne`");
+}
+
 /// Ce qui existait avant ces champs s'écrit toujours sans eux.
 #[test]
 fn old_files_parse_unchanged() {

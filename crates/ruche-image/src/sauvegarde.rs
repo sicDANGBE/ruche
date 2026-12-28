@@ -1,13 +1,14 @@
-//! Images faites ici, dans une sauvegarde : un tar qui ne contient que ce
-//! qu'aucun registre ne redonnerait.
+//! Images faites ici, dans une sauvegarde : un tar.
 //!
 //! ```text
-//! images/<hex>.json   projets qui peuvent s'en servir, et couches jointes
-//! blobs/<hex>         manifeste, configuration, couches ajoutées ici
+//! blobs/<hex>         manifeste, configuration, couches
+//! images/<hex>.json   projets qui peuvent s'en servir, couches, ce qui manque
 //! ```
 //!
-//! Les couches de l'image d'origine n'y sont pas : [`completer`] les tire de
-//! nouveau, sous la même empreinte.
+//! Ruche ne garde pas l'archive des couches qu'il tire d'un registre, et ne peut
+//! pas la refaire : le dossier décompressé a perdu dates, droits spéciaux et
+//! compression, son empreinte serait autre. La fiche nomme donc ces couches et
+//! l'image d'origine ; [`completer`] les tire de nouveau.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -36,12 +37,111 @@ pub struct Locales {
     pub absentes: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// Ce qu'une sauvegarde a rendu, par empreinte d'image.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reprises {
+    /// Prêtes à servir.
+    pub rendues: BTreeSet<String>,
+    /// En magasin, mais des couches manquent : voir [`completer`].
+    pub incompletes: BTreeMap<String, Incomplete>,
+    /// Pas reprises, et pourquoi.
+    pub refusees: BTreeMap<String, String>,
+}
+
+/// Image dont l'archive de certaines couches n'était pas sur la machine copiée.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incomplete {
+    /// Empreintes de ces couches.
+    pub manquantes: Vec<String>,
+    /// Image d'origine, dont le registre peut les redonner.
+    pub origine: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fiche {
     namespaces: BTreeSet<String>,
-    /// Couches jointes : les autres viennent du registre.
+    /// Toutes celles du manifeste, dans son ordre.
     couches: Vec<String>,
+    /// Celles qui ne sont pas jointes : l'image n'est pas rendable telle quelle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    manquantes: Vec<String>,
+    /// Image d'origine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origine: Option<String>,
+    /// Image abîmée sur la machine copiée : pourquoi elle est écartée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ecartee: Option<String>,
+}
+
+/// Début d'une empreinte, assez long pour la reconnaître.
+fn court(digest: &str) -> &str {
+    digest.get(..19).unwrap_or(digest)
+}
+
+fn empreinte(somme: Sha256) -> String {
+    format!("sha256:{}", hex::encode(somme.finalize()))
+}
+
+/// Un fichier du magasin en route vers la sauvegarde, dont l'empreinte se calcule
+/// au passage. L'archive annonce sa taille d'avance : ce qu'il ne donne pas est
+/// remplacé par des zéros, pour que la suite reste lisible.
+struct Passage {
+    f: File,
+    reste: u64,
+    somme: Sha256,
+    erreur: Option<io::Error>,
+}
+
+impl Read for Passage {
+    fn read(&mut self, tampon: &mut [u8]) -> io::Result<usize> {
+        let max = usize::try_from(self.reste).map_or(tampon.len(), |r| r.min(tampon.len()));
+        let tampon = &mut tampon[..max];
+        let mut n = 0;
+        if self.erreur.is_none() && max > 0 {
+            n = match self.f.read(tampon) {
+                Ok(0) => {
+                    self.erreur = Some(io::ErrorKind::UnexpectedEof.into());
+                    0
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                Err(e) => {
+                    self.erreur = Some(e);
+                    0
+                }
+            };
+            self.somme.update(&tampon[..n]);
+        }
+        if n == 0 {
+            tampon.fill(0);
+            n = max;
+        }
+        self.reste -= n as u64;
+        Ok(n)
+    }
+}
+
+/// La sauvegarde en cours d'écriture.
+struct Envoi<W: Write> {
+    tar: tar::Builder<W>,
+    /// Contenus déjà écrits ; faux s'ils étaient abîmés.
+    faits: BTreeMap<String, bool>,
+}
+
+impl<W: Write> Envoi<W> {
+    fn entree(&mut self, nom: String, taille: u64, contenu: impl Read) -> Result<(), ImageError> {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(taille);
+        h.set_mode(0o600);
+        h.set_mtime(0);
+        self.tar.append_data(&mut h, nom, contenu).map_err(sortie)
+    }
+
+    fn blob(&mut self, digest: &str, taille: u64, contenu: impl Read) -> Result<(), ImageError> {
+        let hex = digest_hex(digest).unwrap_or_default();
+        self.entree(format!("{BLOBS}{hex}"), taille, contenu)
+    }
 }
 
 fn refus(quoi: impl std::fmt::Display) -> ImageError {
@@ -64,35 +164,31 @@ fn lire_manifeste(octets: &[u8]) -> Option<(Vec<String>, String)> {
     Some((couches.collect::<Option<_>>()?, nom(&m["config"])?))
 }
 
-/// Fichiers en attente, effacés s'ils n'ont pas trouvé leur place.
+/// Contenu reçu, dans un fichier provisoire.
+struct Recu {
+    fichier: PathBuf,
+    /// Son empreinte est la bonne.
+    bon: bool,
+}
+
+/// Contenus en attente, effacés s'ils n'ont pas trouvé leur place, et empreintes
+/// de ceux qui l'ont trouvée.
 #[derive(Default)]
-struct Attente(BTreeMap<String, PathBuf>);
+struct Attente(BTreeMap<String, Recu>, BTreeSet<String>);
 
 impl Drop for Attente {
     fn drop(&mut self) {
-        for p in self.0.values() {
-            let _ = fs::remove_file(p);
+        for r in self.0.values() {
+            let _ = fs::remove_file(&r.fichier);
         }
     }
 }
 
-impl Attente {
-    fn texte(&self, digest: &str) -> Result<Vec<u8>, ImageError> {
-        let absent = || refus(format!("{digest} n'y est pas"));
-        let p = self.0.get(digest).ok_or_else(absent)?;
-        let io = |e| ImageError::io(p, e);
-        if fs::metadata(p).map_err(io)?.len() > MAX_TEXTE {
-            return Err(refus(format!("{digest} est trop gros")));
-        }
-        fs::read(p).map_err(io)
-    }
-}
-
-/// Une image de la sauvegarde, vérifiée.
-struct Reprise {
-    fiche: Fiche,
-    couches: Vec<String>,
-    config: String,
+/// Image dont celle-ci est tirée, d'après sa configuration.
+fn origine(config: &[u8]) -> Option<String> {
+    let config: Value = serde_json::from_slice(config).ok()?;
+    let origine = config["config"]["Labels"][LABEL_SOURCE].as_str();
+    origine.map(str::to_owned)
 }
 
 impl ImageStore {
@@ -108,64 +204,162 @@ impl ImageStore {
             } else if image.registry == LOCAL {
                 l.absentes.push(image.reference.clone());
             }
-            let derniere = versions.get(service).and_then(|v| v.first());
-            l.presentes.extend(derniere.filter(|d| ici(d)).cloned());
+            let gardees = versions.get(service).into_iter().flatten();
+            l.presentes.extend(gardees.filter(|d| ici(d)).cloned());
         }
         Ok(l)
     }
 
-    /// Écrit ces images faites ici dans `vers`. Le même contenu donne toujours
-    /// les mêmes octets.
-    pub fn exporter(&self, images: &BTreeSet<String>, vers: impl Write) -> Result<(), ImageError> {
+    /// Écrit ces images faites ici dans `vers`, et rend ce qui n'allait pas. Une
+    /// image abîmée est écartée, sans toucher aux autres. Le même contenu donne
+    /// toujours les mêmes octets.
+    pub fn exporter(
+        &self,
+        images: &BTreeSet<String>,
+        vers: impl Write,
+    ) -> Result<Vec<String>, ImageError> {
         let _busy = self.busy();
-        let mut tar = tar::Builder::new(vers);
-        let mut entree = |nom: String, taille: u64, contenu: &mut dyn Read| {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(taille);
-            h.set_mode(0o600);
-            h.set_mtime(0);
-            tar.append_data(&mut h, nom, contenu).map_err(sortie)
+        let mut envoi = Envoi {
+            tar: tar::Builder::new(vers),
+            faits: BTreeMap::new(),
         };
-        let mut faits = BTreeSet::new();
+        let mut alertes = Vec::new();
         for digest in images {
-            let absente = || ImageError::LocalMissing(digest.clone());
-            let chemin = |d: &str| self.blob_path(d).ok_or_else(absente);
-            let rec = self.load_record(digest).ok_or_else(absente)?;
-            let namespaces = rec.local.ok_or_else(absente)?;
-            let mut couches = Vec::new();
-            for c in rec.layers {
-                // Seule une couche faite ici garde son archive.
-                if chemin(&c)?.is_file() {
-                    couches.push(c);
-                }
+            let fiche = self.joindre(digest, &mut envoi)?;
+            let nom = court(digest);
+            if let Some(raison) = &fiche.ecartee {
+                alertes.push(format!("image `{nom}` abîmée, pas copiée : {raison}"));
+            } else if !fiche.manquantes.is_empty() {
+                let couches: Vec<&str> = fiche.manquantes.iter().map(|c| court(c)).collect();
+                let ou = match &fiche.origine {
+                    Some(o) => format!("sans le registre de `{o}`"),
+                    None => "de cette copie".into(),
+                };
+                alertes.push(format!(
+                    "image `{nom}` non rendable {ou} : l'archive de ces couches n'est pas sur cette machine : {}",
+                    couches.join(", ")
+                ));
             }
-            for d in [&rec.manifest, &rec.config].into_iter().chain(&couches) {
-                if !faits.insert(d.clone()) {
-                    continue;
-                }
-                let p = chemin(d)?;
-                let io = |e| ImageError::io(&p, e);
-                let mut f = File::open(&p).map_err(io)?;
-                let taille = f.metadata().map_err(io)?.len();
-                let hex = digest_hex(d).ok_or_else(absente)?;
-                entree(format!("{BLOBS}{hex}"), taille, &mut f)?;
-            }
-            let fiche = Fiche {
-                namespaces,
-                couches,
-            };
             let fiche = serde_json::to_vec(&fiche).expect("sérialisable");
-            let hex = digest_hex(digest).ok_or_else(absente)?;
-            let nom = format!("{IMAGES}{hex}.json");
-            entree(nom, fiche.len() as u64, &mut &fiche[..])?;
+            let hex = digest_hex(digest).unwrap_or_default();
+            envoi.entree(
+                format!("{IMAGES}{hex}.json"),
+                fiche.len() as u64,
+                &fiche[..],
+            )?;
         }
-        tar.into_inner().and_then(|mut v| v.flush()).map_err(sortie)
+        let fini = envoi.tar.into_inner().and_then(|mut v| v.flush());
+        fini.map_err(sortie)?;
+        Ok(alertes)
     }
 
-    /// Remet en magasin les images d'une sauvegarde, qui doit contenir celles-ci
-    /// et pas d'autres. Tout est lu et vérifié avant que la première ne soit
-    /// posée. Il leur manque encore les couches d'origine : voir [`completer`].
-    pub fn importer(&self, de: impl Read, attendues: &BTreeSet<String>) -> Result<(), ImageError> {
+    /// Envoie ce qu'une image a dans le magasin. L'erreur : la sauvegarde ne
+    /// s'écrit plus.
+    fn joindre<W: Write>(&self, digest: &str, envoi: &mut Envoi<W>) -> Result<Fiche, ImageError> {
+        let ecartee = |raison: String| Fiche {
+            ecartee: Some(raison),
+            ..Fiche::default()
+        };
+        let Some(namespaces) = self.load_record(digest).and_then(|r| r.local) else {
+            return Ok(ecartee("elle n'est plus dans le magasin".into()));
+        };
+        let lus = self.texte(digest).and_then(|manifeste| {
+            let illisible = || format!("{} : manifeste illisible", court(digest));
+            let (couches, config) = lire_manifeste(&manifeste).ok_or_else(illisible)?;
+            let contenu = self.texte(&config)?;
+            Ok((manifeste, couches, config, contenu))
+        });
+        let (manifeste, couches, config, contenu) = match lus {
+            Ok(l) => l,
+            Err(e) => return Ok(ecartee(e)),
+        };
+        let mut manquantes: Vec<String> = Vec::new();
+        for c in &couches {
+            match self.couche(c, envoi)? {
+                Ok(true) => {}
+                Ok(false) if manquantes.contains(c) => {}
+                Ok(false) => manquantes.push(c.clone()),
+                Err(e) => return Ok(ecartee(e)),
+            }
+        }
+        let origine = origine(&contenu);
+        for (d, octets) in [(digest, manifeste), (&config, contenu)] {
+            if envoi.faits.insert(d.to_owned(), true).is_none() {
+                envoi.blob(d, octets.len() as u64, &octets[..])?;
+            }
+        }
+        Ok(Fiche {
+            namespaces,
+            couches,
+            manquantes,
+            origine,
+            ecartee: None,
+        })
+    }
+
+    /// Manifeste ou configuration, vérifié.
+    fn texte(&self, digest: &str) -> Result<Vec<u8>, String> {
+        let rate = |e: &dyn std::fmt::Display| format!("{} : {e}", court(digest));
+        let p = self.blob_path(digest).ok_or_else(|| rate(&"empreinte"))?;
+        let mut octets = Vec::new();
+        File::open(p)
+            .and_then(|f| f.take(MAX_TEXTE + 1).read_to_end(&mut octets))
+            .map_err(|e| rate(&e))?;
+        if octets.len() as u64 > MAX_TEXTE {
+            return Err(rate(&"trop gros"));
+        }
+        match empreinte(Sha256::new_with_prefix(&octets)) == digest {
+            true => Ok(octets),
+            false => Err(rate(&"contenu changé")),
+        }
+    }
+
+    /// Envoie l'archive d'une couche ; faux si elle n'est pas ici. L'erreur du
+    /// dedans : elle est abîmée.
+    fn couche<W: Write>(
+        &self,
+        digest: &str,
+        envoi: &mut Envoi<W>,
+    ) -> Result<Result<bool, String>, ImageError> {
+        let rate = |e: &dyn std::fmt::Display| Ok(Err(format!("couche {} : {e}", court(digest))));
+        match envoi.faits.get(digest) {
+            Some(true) => return Ok(Ok(true)),
+            Some(false) => return rate(&"contenu changé"),
+            None => {}
+        }
+        let Some(p) = self.blob_path(digest) else {
+            return rate(&"empreinte");
+        };
+        let ouvert = File::open(p).and_then(|f| Ok((f.metadata()?.len(), f)));
+        let (taille, f) = match ouvert {
+            Ok(o) => o,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Ok(false)),
+            Err(e) => return rate(&e),
+        };
+        let mut passage = Passage {
+            f,
+            reste: taille,
+            somme: Sha256::new(),
+            erreur: None,
+        };
+        envoi.blob(digest, taille, &mut passage)?;
+        let bonne = passage.erreur.is_none() && empreinte(passage.somme) == digest;
+        envoi.faits.insert(digest.to_owned(), bonne);
+        match (bonne, passage.erreur) {
+            (true, _) => Ok(Ok(true)),
+            (_, Some(e)) => rate(&e),
+            _ => rate(&"contenu changé"),
+        }
+    }
+
+    /// Remet en magasin les images d'une sauvegarde, qui annonce celles-ci et pas
+    /// d'autres. Une image abîmée est refusée, les autres sont reprises. L'erreur :
+    /// l'archive elle-même ne se lit pas, et rien n'est écrit.
+    pub fn importer(
+        &self,
+        de: impl Read,
+        attendues: &BTreeSet<String>,
+    ) -> Result<Reprises, ImageError> {
         let _busy = self.busy();
         let (mut blobs, mut fiches) = (Attente::default(), BTreeMap::new());
         let mut tar = tar::Archive::new(de);
@@ -187,7 +381,8 @@ impl ImageStore {
                 let mut texte = Vec::new();
                 let lu = (&mut e).take(MAX_TEXTE + 1).read_to_end(&mut texte);
                 lu.map_err(refus)?;
-                let fiche: Fiche = serde_json::from_slice(&texte).map_err(refus)?;
+                let fiche = serde_json::from_slice::<Fiche>(&texte);
+                let fiche = fiche.map_err(|e| format!("fiche illisible : {e}"));
                 if fiches.insert(digest, fiche).is_some() {
                     return Err(inattendu());
                 }
@@ -200,30 +395,26 @@ impl ImageStore {
         }
         // Ce qui l'envoie peut encore échouer après la dernière image.
         io::copy(&mut tar.into_inner(), &mut io::sink()).map_err(refus)?;
-        if !fiches.keys().eq(attendues) {
+        if !fiches.keys().all(|d| attendues.contains(d)) {
             return Err(refus("ce ne sont pas celles que la copie annonce"));
         }
-        let mut images = BTreeMap::new();
-        for (digest, fiche) in fiches {
-            let bancale = || refus(format!("{digest} : manifeste illisible"));
-            let (couches, config) = lire_manifeste(&blobs.texte(&digest)?).ok_or_else(bancale)?;
-            blobs.texte(&config)?;
-            for c in &fiche.couches {
-                if !couches.contains(c) || !blobs.0.contains_key(c) {
-                    return Err(refus(format!("{digest} : couche {c} absente")));
+        let mut r = Reprises::default();
+        for digest in attendues {
+            let fiche = fiches.remove(digest);
+            let fiche = fiche.unwrap_or_else(|| Err("annoncée, mais absente".into()));
+            let posee = fiche.and_then(|f| self.reprendre(digest, f, &mut blobs));
+            match posee {
+                Err(e) => drop(r.refusees.insert(digest.clone(), e)),
+                Ok(_) if self.cached(digest).is_some() => {
+                    r.rendues.insert(digest.clone());
                 }
+                Ok(i) => drop(r.incompletes.insert(digest.clone(), i)),
             }
-            let r = Reprise {
-                fiche,
-                couches,
-                config,
-            };
-            images.insert(digest, r);
         }
-        self.poser(images, blobs)
+        Ok(r)
     }
 
-    /// Range un contenu en attente, si c'est bien celui de `digest`.
+    /// Range un contenu en attente, et note si ce n'est pas celui de `digest`.
     fn recevoir(
         &self,
         de: &mut impl Read,
@@ -231,7 +422,10 @@ impl ImageStore {
         blobs: &mut Attente,
     ) -> Result<(), ImageError> {
         let tmp = tempfile_in(&self.tmp_dir());
-        blobs.0.insert(digest.clone(), tmp.clone());
+        let recu = blobs.0.entry(digest.clone()).or_insert(Recu {
+            fichier: tmp.clone(),
+            bon: false,
+        });
         let io = |e| ImageError::io(&tmp, e);
         let mut f = File::create(&tmp).map_err(io)?;
         let mut somme = Sha256::new();
@@ -247,42 +441,89 @@ impl ImageStore {
             f.write_all(&tampon[..n]).map_err(io)?;
         }
         f.sync_all().map_err(io)?;
-        match format!("sha256:{}", hex::encode(somme.finalize())) == digest {
-            true => Ok(()),
-            false => Err(refus(format!("{digest} est abîmé"))),
+        recu.bon = empreinte(somme) == digest;
+        Ok(())
+    }
+
+    /// Vérifie une image de la sauvegarde, puis la pose.
+    fn reprendre(
+        &self,
+        digest: &str,
+        fiche: Fiche,
+        blobs: &mut Attente,
+    ) -> Result<Incomplete, String> {
+        if let Some(raison) = fiche.ecartee {
+            return Err(format!("déjà abîmée sur la machine copiée : {raison}"));
+        }
+        let manifeste = lire_manifeste(&self.attendu(digest, blobs)?);
+        let (couches, config) = manifeste.ok_or("manifeste illisible")?;
+        self.attendu(&config, blobs)?;
+        if fiche.couches != couches {
+            return Err("ses couches ne sont pas celles du manifeste".into());
+        }
+        let jointes = || couches.iter().filter(|c| !fiche.manquantes.contains(c));
+        for c in jointes() {
+            self.lieu(c, blobs)?;
+        }
+        for c in jointes() {
+            let pose = self.install_layer(&self.lieu(c, blobs)?, c);
+            pose.map_err(|e| e.to_string())?;
+        }
+        for d in [digest, &config]
+            .into_iter()
+            .chain(jointes().map(String::as_str))
+        {
+            if let Some(recu) = blobs.0.get(d) {
+                let place = self.blob_path(d).ok_or("empreinte")?;
+                fs::rename(&recu.fichier, &place)
+                    .map_err(|e| ImageError::io(&place, e).to_string())?;
+                blobs.0.remove(d);
+                blobs.1.insert(d.to_owned());
+            }
+        }
+        // L'enregistrement en dernier : sans lui, le reste ne sert à rien.
+        let note = self.update_record(digest, |avant| {
+            let mut rec = avant.unwrap_or(ImageRecord {
+                manifest: digest.to_owned(),
+                config,
+                layers: couches,
+                sbom: None,
+                local: None,
+            });
+            let droits = rec.local.get_or_insert_default();
+            droits.extend(fiche.namespaces);
+            rec
+        });
+        note.map_err(|e| e.to_string())?;
+        Ok(Incomplete {
+            manquantes: fiche.manquantes,
+            origine: fiche.origine,
+        })
+    }
+
+    /// Où est ce contenu : en attente, ou déjà posé avec une image précédente.
+    fn lieu(&self, digest: &str, blobs: &Attente) -> Result<PathBuf, String> {
+        match blobs.0.get(digest) {
+            Some(r) if r.bon => Ok(r.fichier.clone()),
+            Some(_) => Err(format!("{} est abîmé", court(digest))),
+            None if blobs.1.contains(digest) => {
+                self.blob_path(digest).ok_or_else(|| "empreinte".into())
+            }
+            None => Err(format!("{} n'y est pas", court(digest))),
         }
     }
 
-    fn poser(
-        &self,
-        images: BTreeMap<String, Reprise>,
-        mut blobs: Attente,
-    ) -> Result<(), ImageError> {
-        for r in images.values() {
-            for c in &r.fiche.couches {
-                self.install_layer(&blobs.0[c], c)?;
-            }
+    /// Texte de la sauvegarde : manifeste ou configuration.
+    fn attendu(&self, digest: &str, blobs: &Attente) -> Result<Vec<u8>, String> {
+        let p = self.lieu(digest, blobs)?;
+        let mut octets = Vec::new();
+        File::open(&p)
+            .and_then(|f| f.take(MAX_TEXTE + 1).read_to_end(&mut octets))
+            .map_err(|e| ImageError::io(&p, e).to_string())?;
+        match octets.len() as u64 > MAX_TEXTE {
+            true => Err(format!("{} est trop gros", court(digest))),
+            false => Ok(octets),
         }
-        while let Some((digest, tmp)) = blobs.0.pop_first() {
-            let place = self.blob_path(&digest).expect("vérifiée");
-            fs::rename(&tmp, &place).map_err(|e| ImageError::io(&place, e))?;
-        }
-        // L'enregistrement en dernier : sans lui, le reste ne sert à rien.
-        for (digest, r) in &images {
-            self.update_record(digest, |avant| {
-                let mut rec = avant.unwrap_or(ImageRecord {
-                    manifest: digest.clone(),
-                    config: r.config.clone(),
-                    layers: r.couches.clone(),
-                    sbom: None,
-                    local: None,
-                });
-                let droits = rec.local.get_or_insert_default();
-                droits.extend(r.fiche.namespaces.iter().cloned());
-                rec
-            })?;
-        }
-        Ok(())
     }
 }
 
@@ -299,9 +540,8 @@ pub async fn completer(
     let rec = store.load_record(digest).ok_or_else(absente)?;
     let config = store.blob_path(&rec.config).ok_or_else(absente)?;
     let config = fs::read(&config).map_err(|e| ImageError::io(&config, e))?;
-    let config: Value = serde_json::from_slice(&config).unwrap_or_default();
-    let origine = config["config"]["Labels"][LABEL_SOURCE].as_str();
-    let origine: ImageRef = (origine.and_then(|o| o.parse().ok())).ok_or_else(absente)?;
+    let origine = origine(&config).and_then(|o| o.parse().ok());
+    let origine: ImageRef = origine.ok_or_else(absente)?;
     ensure(
         &origine,
         std::slice::from_ref(&origine.registry),

@@ -9,6 +9,7 @@ use ruche_net::{Ipam, NetError, PortRange, ProjectNet};
 use ruche_runtime::spec::UidRange;
 use ruche_state::Local;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 /// Clé dans l'état local.
 const CLE: &str = "alloc";
@@ -28,6 +29,16 @@ pub struct Alloc {
     pub ports: PortRange,
 }
 
+/// Vrai si `grand` a tout ce que `petit` contient, aux mêmes valeurs.
+fn contenu(petit: &Value, grand: &Value) -> bool {
+    match (petit, grand) {
+        (Value::Object(p), Value::Object(g)) => p
+            .iter()
+            .all(|(k, v)| g.get(k).is_some_and(|w| contenu(v, w))),
+        _ => petit == grand,
+    }
+}
+
 impl Alloc {
     /// Lit les attributions enregistrées ; vides si absentes.
     pub fn load(local: &Local) -> std::io::Result<Self> {
@@ -36,6 +47,27 @@ impl Alloc {
             Some(b) => Ok(serde_json::from_slice(&b)?),
             None => Ok(Self::default()),
         }
+    }
+
+    /// Relit celles d'une copie. Plus strict que [`Alloc::load`] : un champ inconnu
+    /// ou deux projets au même endroit, et rien n'est repris.
+    pub fn relire(v: &Value) -> Result<Self, String> {
+        let lu: Alloc = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+        // Un champ que cette version ne connaît pas a disparu ; un champ absent, d'une
+        // copie plus ancienne, a pris sa valeur par défaut.
+        if !contenu(v, &json!(lu)) {
+            return Err("attributions : champ inconnu".into());
+        }
+        let mut slots: Vec<u32> = lu.slots.values().copied().collect();
+        slots.sort_unstable();
+        let uniques = slots.windows(2).all(|p| p[0] != p[1]);
+        if !uniques || slots.first() == Some(&0) {
+            return Err("attributions : plages d'uid impossibles".into());
+        }
+        if !lu.ipam.coherent() || !lu.ports.coherent() {
+            return Err("attributions : adresses ou ports impossibles".into());
+        }
+        Ok(lu)
     }
 
     /// Les enregistre.
@@ -149,5 +181,62 @@ mod tests {
         let ip = a.ipam.instance(&ns("maison/site"), "web-1").unwrap();
         let mut back: Alloc = serde_json::from_slice(&a.to_bytes()).unwrap();
         assert_eq!(back.ipam.instance(&ns("maison/site"), "web-1").unwrap(), ip);
+    }
+
+    /// Une copie se relit sans rien deviner ; l'état en place, lui, se lit même
+    /// s'il vient d'une autre version.
+    #[test]
+    fn copied_ranges_are_read_strictly() {
+        let mut a = Alloc::default();
+        a.uid_range(&ns("maison/site"));
+        a.uid_range(&ns("maison/base"));
+        a.ipam.instance(&ns("maison/site"), "web-1").unwrap();
+        a.ipam.instance(&ns("maison/site"), "web-2").unwrap();
+        a.ipam.project(&ns("maison/base")).unwrap();
+        let porte = |n: &str| ruche_config::ObjectKey {
+            kind: ruche_config::Kind::Service,
+            namespace: ns("maison"),
+            name: n.parse().unwrap(),
+        };
+        a.ports.allocate(&porte("a"), 9).unwrap();
+        a.ports.allocate(&porte("b"), 9).unwrap();
+        let b = format!("/ports/assigned/{}", porte("b")).replace("n/b", "n~1b");
+        let b = b.replace("service/", "service~1");
+        let bon = serde_json::json!(a);
+        assert_eq!(Alloc::relire(&bon), Ok(a.clone()));
+        // Écrite avant les ports.
+        let mut vieille = bon.clone();
+        vieille.as_object_mut().unwrap().remove("ports");
+        assert!(Alloc::relire(&vieille).is_ok());
+
+        let site = "/ipam/projects/maison~1site";
+        let base = "/ipam/projects/maison~1base";
+        for (ou, quoi) in [
+            (String::new(), serde_json::json!(1)),
+            ("/ipam".into(), serde_json::json!(1)),
+            (site.into(), serde_json::json!(1)),
+            ("/ports".into(), serde_json::json!(1)),
+        ] {
+            let mut v = bon.clone();
+            v.pointer_mut(&ou).unwrap()["inconnu"] = quoi;
+            assert!(Alloc::relire(&v).is_err(), "{ou}");
+            assert!(serde_json::from_value::<Alloc>(v).is_ok(), "{ou}");
+        }
+        for (ou, quoi) in [
+            ("/slots/maison~1base".into(), 1),
+            ("/slots/maison~1base".into(), 0),
+            (format!("{base}/octet"), 1),
+            (format!("{base}/octet"), 0),
+            (format!("{site}/instances/web-2"), 2),
+            (format!("{site}/instances/web-2"), 1),
+            (format!("{site}/instances/web-2"), 255),
+            (b.clone(), a.ports.assigned_ports()[0]),
+            (b, 1),
+        ] {
+            let mut v = bon.clone();
+            *v.pointer_mut(&ou).unwrap() = serde_json::json!(quoi);
+            assert_ne!(v, bon, "{ou} {quoi}");
+            assert!(Alloc::relire(&v).is_err(), "{ou} {quoi}");
+        }
     }
 }

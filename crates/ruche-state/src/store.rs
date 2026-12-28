@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bus::{Bus, Event};
 use crate::niveau;
+use crate::noeud;
 use crate::signe::{self, Controle, Refus};
 
 /// Volume d'un service avec état, pour le jeton d'isolement.
@@ -69,6 +70,10 @@ pub enum Command {
         numero: u64,
     },
 }
+
+/// Données que le cluster écrit de lui-même : têtes d'audit, attentes, derniers
+/// ordres signés.
+const SEULS: [&str; 3] = [noeud::AUDIT, noeud::BARRIERE, signe::SUITE];
 
 /// Contrôles gardés en mémoire.
 const CONTROLES: usize = 4;
@@ -219,6 +224,12 @@ impl Snapshot {
     /// La même sur toutes les machines qui ont le même contenu, quelle que soit
     /// leur version : un champ inutilisé ne s'écrit pas.
     pub(crate) fn empreinte(&self) -> [u8; 32] {
+        self.hacher(true, |_| true)
+    }
+
+    /// `audit` : avec la tête du journal d'audit. `garder` : données opaques qui
+    /// comptent, d'après leur clé.
+    fn hacher(&self, audit: bool, garder: impl Fn(&str) -> bool) -> [u8; 32] {
         let mut h = Hache(blake3::Hasher::new());
         // Écrire dans un hachage n'échoue pas.
         let _ = serde_json::to_writer(&mut h, &self.revision);
@@ -228,8 +239,10 @@ impl Snapshot {
         for (k, n) in &self.fences {
             let _ = serde_json::to_writer(&mut h, &(k, n));
         }
-        let _ = serde_json::to_writer(&mut h, &self.audit_head);
-        for (k, v) in &self.blobs {
+        if audit {
+            let _ = serde_json::to_writer(&mut h, &self.audit_head);
+        }
+        for (k, v) in self.blobs.iter().filter(|(k, _)| garder(k)) {
             // Longueurs d'abord : deux contenus différents ne se confondent pas.
             for part in [k.as_bytes(), v] {
                 h.0.update(&(part.len() as u64).to_be_bytes());
@@ -352,6 +365,13 @@ impl Store {
     /// Empreinte du contenu actuel.
     pub fn empreinte(&self) -> [u8; 32] {
         self.data.empreinte()
+    }
+
+    /// Change dès que l'état change, hors ce qui bouge tout seul : suivi de
+    /// l'audit et des ordres, et les données que `ignorer` désigne par leur clé.
+    pub fn marque(&self, ignorer: impl Fn(&str) -> bool) -> [u8; 32] {
+        let seul = |k: &str| SEULS.iter().any(|p| k.starts_with(p));
+        self.data.hacher(false, |k| !seul(k) && !ignorer(k))
     }
 
     /// Empreintes des derniers contrôles : numéro et valeur.

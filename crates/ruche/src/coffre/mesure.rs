@@ -7,8 +7,12 @@
 //! disque débranché laisse un dossier vide, sur le disque du serveur.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::CString;
 use std::fs::File;
-use std::io;
+use std::io::{
+    self,
+    ErrorKind::{QuotaExceeded, StorageFull},
+};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -46,8 +50,25 @@ const ENTREES: usize = 400;
 const FRAICHE: Duration = Duration::from_secs(10);
 /// Écritures et lectures par mesure.
 const ESSAIS: usize = 5;
+/// Paquets tirés au hasard avant de conclure qu'aucun n'est ancien.
+const TIRAGES: usize = 16;
 /// Taille écrite, et alignement voulu par `O_DIRECT`.
 const BLOC: usize = 4096;
+/// Fichier écrit puis effacé par une mesure. Un seul nom : celui qu'une mesure
+/// tuée a laissé sert à la suivante, qui l'efface.
+const ESSAI: &str = "ruche.mesure";
+/// Fichier gardé sur le disque de Ruche, où les lectures se font.
+const LECTURE: &str = "ruche.lecture";
+/// Sa taille, atteinte en plusieurs mesures : ce qu'une seule y ajoute, au plus.
+const TAILLE: u64 = 64 << 20;
+const PAS: u64 = 8 << 20;
+/// Place libre sans laquelle il ne grandit pas.
+const ASSEZ: u64 = 1 << 30;
+/// Temps qu'une mesure passe à l'agrandir. Un disque dont les écritures en
+/// prennent déjà autant n'en reçoit pas plus.
+const AGRANDIR: Duration = Duration::from_secs(1);
+/// Un paquet de copies plus jeune est peut-être encore dans la mémoire du disque.
+const ANCIEN: Duration = Duration::from_secs(3600);
 /// Au-delà, un disque de travail est lent pour une base.
 const LENT: Duration = Duration::from_millis(10);
 
@@ -56,9 +77,11 @@ const LENT: Duration = Duration::from_millis(10);
 pub struct Mesure {
     /// Écriture de 4 Kio confirmée par le disque : médiane des essais.
     pub ecriture: Duration,
-    /// Lecture de ces 4 Kio : médiane des essais.
+    /// La plus longue de ces écritures.
+    pub pire: Duration,
+    /// Lecture de 4 Kio au hasard : médiane des essais.
     pub lecture: Duration,
-    /// Lue sur le disque (`O_DIRECT`), et pas peut-être en mémoire.
+    /// Lue sur le disque, et pas peut-être en mémoire.
     pub directe: bool,
     /// Octets libres et occupés.
     pub libre: Option<u64>,
@@ -84,8 +107,13 @@ pub enum EtatDisque {
         /// Depuis.
         depuis: SystemTime,
     },
-    /// La mesure échoue : pourquoi.
-    Autre(String),
+    /// La mesure échoue.
+    Autre {
+        /// Depuis.
+        depuis: SystemTime,
+        /// Pourquoi.
+        quoi: String,
+    },
 }
 
 /// Ce qu'on sait d'un disque.
@@ -93,11 +121,16 @@ pub enum EtatDisque {
 pub struct Resume {
     /// Écriture médiane.
     pub mediane: Option<Duration>,
-    /// Pire écriture.
+    /// La plus longue des écritures, prises une à une. Un abandon compte pour
+    /// [`ABANDON`], même s'il a duré plus.
     pub pire: Option<Duration>,
     /// Lecture médiane.
     pub lecture: Option<Duration>,
-    /// Durée couverte, tant que 24 h ne sont pas passées.
+    /// Toutes les lectures retenues viennent du disque.
+    pub directe: bool,
+    /// Mesures abandonnées, et la dernière.
+    pub silences: Option<(usize, SystemTime)>,
+    /// Temps passé depuis la première mesure, tant que 24 h n'y sont pas.
     pub depuis: Option<Duration>,
     /// État.
     pub etat: EtatDisque,
@@ -106,13 +139,15 @@ pub struct Resume {
 /// Mesures d'un disque sur 24 h, en mémoire.
 #[derive(Debug)]
 pub struct Suivi {
-    /// Début du suivi.
-    debut: SystemTime,
+    /// Première mesure, réussie ou abandonnée.
+    debut: Option<SystemTime>,
     /// Disque de travail.
     travail: bool,
     /// Sur cette machine.
     ici: bool,
     mesures: VecDeque<Mesure>,
+    /// Mesures abandonnées.
+    silences: VecDeque<SystemTime>,
     /// Depuis quand la mesure échoue, et comment.
     rate: Option<(SystemTime, Rate)>,
 }
@@ -144,53 +179,179 @@ fn chronometrer_ecriture(
     Ok(debut.elapsed())
 }
 
-fn ouvrir_direct(dossier: BorrowedFd<'_>, nom: &str) -> rustix::io::Result<OwnedFd> {
+fn ouvrir_direct(
+    dossier: BorrowedFd<'_>,
+    nom: impl rustix::path::Arg,
+) -> rustix::io::Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECT;
     rustix::fs::openat(dossier, nom, flags, Mode::empty())
 }
 
-/// Temps de lecture du fichier `nom`, et s'il vient bien du disque.
-fn chronometrer_lecture(dossier: BorrowedFd<'_>, nom: &str) -> io::Result<(Duration, bool)> {
+/// Un nombre au hasard sous `n`, qui n'est pas nul.
+fn au_hasard(n: u64) -> io::Result<u64> {
+    let mut o = [0u8; 8];
+    hasard(&mut o)?;
+    Ok(u64::from_ne_bytes(o) % n)
+}
+
+fn hasard(octets: &mut [u8]) -> io::Result<()> {
+    let source = ring::rand::SystemRandom::new();
+    let r = ring::rand::SecureRandom::fill(&source, octets);
+    r.map_err(|_| io::Error::other("pas de hasard"))
+}
+
+/// Temps de lecture du bloc qui commence à `debut`.
+fn chronometrer_lecture(f: &OwnedFd, debut: u64) -> rustix::io::Result<Duration> {
     // `O_DIRECT` veut un tampon aligné.
     let mut memoire = vec![0u8; 2 * BLOC];
-    let debut_bloc = memoire.as_ptr().align_offset(BLOC);
-    let tampon = &mut memoire[debut_bloc..debut_bloc + BLOC];
-    if let Ok(f) = ouvrir_direct(dossier, nom) {
-        let debut = Instant::now();
-        if rustix::io::pread(&f, &mut *tampon, 0).is_ok() {
-            return Ok((debut.elapsed(), true));
+    let aligne = memoire.as_ptr().align_offset(BLOC);
+    let depart = Instant::now();
+    rustix::io::pread(f, &mut memoire[aligne..aligne + BLOC], debut)?;
+    Ok(depart.elapsed())
+}
+
+/// Lit des blocs au hasard, sans la mémoire du système, dans ce que rend `ouvrir`.
+/// `None` : rien d'assez long, ou le disque ne le permet pas.
+fn lire_au_hasard(
+    ouvrir: impl Fn() -> rustix::io::Result<Option<OwnedFd>>,
+) -> io::Result<Option<Vec<Duration>>> {
+    use rustix::io::Errno;
+    let mut temps = Vec::new();
+    for _ in 0..ESSAIS {
+        let f = match ouvrir() {
+            Ok(Some(f)) => f,
+            Ok(None) | Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let taille = u64::try_from(rustix::fs::fstat(&f)?.st_size).unwrap_or(0);
+        let blocs = taille / BLOC as u64;
+        if blocs == 0 {
+            return Ok(None);
+        }
+        match chronometrer_lecture(&f, au_hasard(blocs)? * BLOC as u64) {
+            Ok(t) => temps.push(t),
+            Err(Errno::INVAL | Errno::OPNOTSUPP) => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
     }
-    // Refusé : au moins demander que la mémoire soit oubliée.
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let f = rustix::fs::openat(dossier, nom, flags, Mode::empty())?;
-    let _ = rustix::fs::fadvise(&f, 0, None, rustix::fs::Advice::DontNeed);
+    Ok(Some(temps))
+}
+
+/// Agrandit d'un pas le fichier où se font les lectures. Son contenu est au
+/// hasard : des zéros, un disque peut ne pas les écrire.
+fn grandir(dossier: BorrowedFd<'_>, libre: u64) -> io::Result<()> {
+    if libre < ASSEZ {
+        return Ok(());
+    }
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let f = rustix::fs::openat(dossier, LECTURE, flags, Mode::RUSR | Mode::WUSR)?;
+    let f = File::from(f);
     let debut = Instant::now();
-    rustix::io::pread(&f, tampon, 0)?;
-    Ok((debut.elapsed(), false))
+    let depart = f.metadata()?.len();
+    let mut morceau = vec![0u8; 1 << 20];
+    let mut fin = depart;
+    while fin < TAILLE.min(depart + PAS) && debut.elapsed() < AGRANDIR {
+        hasard(&mut morceau)?;
+        let n = morceau.len().min((TAILLE - fin) as usize);
+        f.write_all_at(&morceau[..n], fin)?;
+        f.sync_data()?;
+        fin += n as u64;
+    }
+    Ok(())
 }
 
-/// Écritures puis lectures dans un fichier d'essai déjà créé.
-fn essayer(dossier: BorrowedFd<'_>, nom: &str, f: &File) -> io::Result<(Duration, Duration, bool)> {
-    let mut ecritures = Vec::new();
-    for _ in 0..ESSAIS {
-        ecritures.push(chronometrer_ecriture(f, File::sync_data)?);
+/// Noms d'un dossier.
+fn lister(dossier: BorrowedFd<'_>) -> rustix::io::Result<Vec<CString>> {
+    let mut noms = Vec::new();
+    for e in rustix::fs::Dir::read_from(dossier)? {
+        let e = e?;
+        if !e.file_name().to_bytes().starts_with(b".") {
+            noms.push(e.file_name().to_owned());
+        }
     }
-    let (mut lectures, mut directe) = (Vec::new(), true);
-    for _ in 0..ESSAIS {
-        let (t, d) = chronometrer_lecture(dossier, nom)?;
-        lectures.push(t);
-        directe &= d;
-    }
-    Ok((milieu(ecritures), milieu(lectures), directe))
+    Ok(noms)
 }
 
-/// Un nom que personne n'a.
-fn nom_au_hasard() -> Result<String, String> {
-    let mut n = [0u8; 8];
-    let hasard = ring::rand::SystemRandom::new();
-    ring::rand::SecureRandom::fill(&hasard, &mut n).map_err(|_| "pas de hasard".to_owned())?;
-    Ok(format!("ruche.mesure-{:016x}", u64::from_ne_bytes(n)))
+/// Un paquet du dépôt pris au hasard, écrit il y a assez longtemps. `sortes` : les
+/// dossiers de `data`.
+fn ancien_paquet(data: BorrowedFd<'_>, sortes: &[CString]) -> rustix::io::Result<Option<OwnedFd>> {
+    let tirer = |noms: &[CString]| -> Option<CString> {
+        let n = au_hasard(noms.len().max(1) as u64).ok()?;
+        noms.get(n as usize).cloned()
+    };
+    let essayer = || -> rustix::io::Result<Option<OwnedFd>> {
+        let Some(sorte) = tirer(sortes) else {
+            return Ok(None);
+        };
+        let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let sorte = rustix::fs::openat(data, sorte, flags, Mode::empty())?;
+        let Some(nom) = tirer(&lister(sorte.as_fd())?) else {
+            return Ok(None);
+        };
+        let s = rustix::fs::statat(&sorte, &nom, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        let ecrit = u64::try_from(s.st_mtime).unwrap_or(0);
+        let ecrit = SystemTime::UNIX_EPOCH + Duration::from_secs(ecrit);
+        let vieux = ecrit.elapsed().is_ok_and(|a| a >= ANCIEN);
+        let fichier = rustix::fs::FileType::from_raw_mode(s.st_mode).is_file();
+        if !vieux || !fichier || s.st_size < BLOC as i64 {
+            return Ok(None);
+        }
+        ouvrir_direct(sorte.as_fd(), &nom).map(Some)
+    };
+    for _ in 0..TIRAGES {
+        match essayer() {
+            // Le ménage a pu l'effacer entre-temps.
+            Ok(None) | Err(rustix::io::Errno::NOENT) => {}
+            r => return r,
+        }
+    }
+    Ok(None)
+}
+
+/// Écritures dans un fichier d'essai déjà créé.
+fn ecritures(f: &File) -> io::Result<Vec<Duration>> {
+    (0..ESSAIS)
+        .map(|_| chronometrer_ecriture(f, File::sync_data))
+        .collect()
+}
+
+/// Lectures dans `dossier`, et si elles viennent bien du disque. Dans un dépôt :
+/// ses paquets ; sinon, le fichier gardé pour cela ; à défaut, ce qui vient d'être
+/// écrit.
+fn lectures(dossier: BorrowedFd<'_>, depot: bool) -> io::Result<(Vec<Duration>, bool)> {
+    let directes = if depot {
+        let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match rustix::fs::openat(dossier, "data", flags, Mode::empty()) {
+            Ok(data) => {
+                let sortes = lister(data.as_fd())?;
+                lire_au_hasard(|| ancien_paquet(data.as_fd(), &sortes))?
+            }
+            Err(rustix::io::Errno::NOENT) => None,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        lire_au_hasard(|| ouvrir_direct(dossier, LECTURE).map(Some))?
+    };
+    if let Some(d) = directes {
+        return Ok((d, true));
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let f = rustix::fs::openat(dossier, ESSAI, flags, Mode::empty())?;
+    let mut temps = Vec::new();
+    for _ in 0..ESSAIS {
+        // Au moins demander que la mémoire soit oubliée.
+        let _ = rustix::fs::fadvise(&f, 0, None, rustix::fs::Advice::DontNeed);
+        temps.push(chronometrer_lecture(&f, 0)?);
+    }
+    Ok((temps, false))
+}
+
+/// Efface le fichier d'essai, s'il est là.
+fn effacer(dossier: BorrowedFd<'_>) -> rustix::io::Result<()> {
+    match rustix::fs::unlinkat(dossier, ESSAI, rustix::fs::AtFlags::empty()) {
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        r => r,
+    }
 }
 
 /// Mesure le disque de `dossier`, ou celui du dépôt `depot` qui y est déjà.
@@ -210,17 +371,34 @@ pub fn mesurer(dossier: &Path, depot: Option<&str>) -> Result<Mesure, String> {
             .map_err(|e| rate(e.into()))?;
         cle = lire_cle(ici.as_fd());
     }
-    let nom = nom_au_hasard()?;
+    let libre = || {
+        let place = rustix::fs::fstatvfs(&ici).ok();
+        place.map(|s| s.f_bavail * s.f_frsize)
+    };
+    // Celui d'une mesure tuée, que le disque a fini par écrire.
+    effacer(ici.as_fd()).map_err(|e| rate(e.into()))?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let f = rustix::fs::openat(&ici, &nom, flags, Mode::RUSR | Mode::WUSR)
-        .map_err(|e| rate(e.into()))?;
-    let fait = essayer(ici.as_fd(), &nom, &File::from(f));
-    let _ = rustix::fs::unlinkat(&ici, &nom, rustix::fs::AtFlags::empty());
-    let (ecriture, lecture, directe) = fait.map_err(rate)?;
+    let f = rustix::fs::openat(&ici, ESSAI, flags, Mode::RUSR | Mode::WUSR);
+    let f = File::from(f.map_err(|e| rate(e.into()))?);
+    let essayer = || {
+        let ecrits = ecritures(&f)?;
+        if depot.is_none() && ecrits.iter().sum::<Duration>() < AGRANDIR {
+            // Plein entre-temps : les lectures se feront dans ce qu'il y a.
+            match grandir(ici.as_fd(), libre().unwrap_or(0)) {
+                Err(e) if !matches!(e.kind(), StorageFull | QuotaExceeded) => return Err(e),
+                _ => {}
+            }
+        }
+        Ok((ecrits, lectures(ici.as_fd(), depot.is_some())?))
+    };
+    let fait = essayer();
+    let _ = effacer(ici.as_fd());
+    let (ecrits, (lus, directe)) = fait.map_err(rate)?;
     let place = rustix::fs::fstatvfs(&ici).ok();
     Ok(Mesure {
-        ecriture,
-        lecture,
+        pire: ecrits.iter().max().copied().unwrap_or_default(),
+        ecriture: milieu(ecrits),
+        lecture: milieu(lus),
         directe,
         libre: place.as_ref().map(|s| s.f_bavail * s.f_frsize),
         occupe: place
@@ -259,12 +437,13 @@ pub fn mesure_main(args: &[String]) -> ExitCode {
 
 impl Suivi {
     /// Suivi neuf.
-    pub fn new(debut: SystemTime, travail: bool, ici: bool) -> Self {
+    pub fn new(travail: bool, ici: bool) -> Self {
         Suivi {
-            debut,
+            debut: None,
             travail,
             ici,
             mesures: VecDeque::new(),
+            silences: VecDeque::new(),
             rate: None,
         }
     }
@@ -272,6 +451,7 @@ impl Suivi {
     /// Ajoute une mesure.
     pub fn reussie(&mut self, m: Mesure) {
         let maintenant = m.a;
+        self.debut.get_or_insert(maintenant);
         self.mesures.retain(|x| recente(x.a, maintenant));
         if self.mesures.len() >= ENTREES {
             self.mesures.pop_front();
@@ -282,6 +462,14 @@ impl Suivi {
 
     /// Note un échec ; sa date reste celle du premier.
     pub fn ratee(&mut self, a: SystemTime, r: Rate) {
+        if r == Rate::Muet {
+            self.debut.get_or_insert(a);
+            self.silences.retain(|x| recente(*x, a));
+            if self.silences.len() >= ENTREES {
+                self.silences.pop_front();
+            }
+            self.silences.push_back(a);
+        }
         let depuis = match &self.rate {
             Some((d, avant)) if *avant == r => *d,
             _ => a,
@@ -301,21 +489,31 @@ impl Suivi {
         };
         let ecritures: Vec<_> = gardees().map(|m| m.ecriture).collect();
         let lectures: Vec<_> = gardees().map(|m| m.lecture).collect();
-        let pire = ecritures.iter().max().copied();
+        let silences = self.silences.iter();
+        let silences: Vec<_> = silences.filter(|a| recente(**a, maintenant)).collect();
+        let abandon = (!silences.is_empty()).then_some(ABANDON);
+        let pire = gardees().map(|m| m.pire).chain(abandon).max();
         let mediane = (!ecritures.is_empty()).then(|| milieu(ecritures));
         let etat = match &self.rate {
             Some((depuis, Rate::Muet)) => EtatDisque::Muet { depuis: *depuis },
-            Some((_, Rate::Autre(e))) => EtatDisque::Autre(e.clone()),
+            Some((depuis, Rate::Autre(e))) => EtatDisque::Autre {
+                depuis: *depuis,
+                quoi: e.clone(),
+            },
             None if self.travail && pire.is_some_and(|p| p > LENT) => EtatDisque::Lent,
             None if !self.travail && self.ici => EtatDisque::MemeMachine,
             None => EtatDisque::Bon,
         };
-        let couvert = maintenant.duration_since(self.debut).unwrap_or_default();
+        let couvert = self
+            .debut
+            .map(|d| maintenant.duration_since(d).unwrap_or_default());
         Resume {
             mediane,
             pire,
             lecture: (!lectures.is_empty()).then(|| milieu(lectures)),
-            depuis: (couvert < HISTOIRE).then_some(couvert),
+            directe: gardees().all(|m| m.directe),
+            silences: silences.last().map(|a| (silences.len(), **a)),
+            depuis: couvert.filter(|c| *c < HISTOIRE),
             etat,
         }
     }
@@ -417,7 +615,6 @@ pub struct Mesureur {
     donnees: PathBuf,
     sonde: Sonde,
     abandon: Duration,
-    debut: SystemTime,
     suivis: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Un>>>>,
 }
 
@@ -435,7 +632,6 @@ impl Mesureur {
             donnees,
             sonde,
             abandon: ABANDON,
-            debut: SystemTime::now(),
             suivis: Mutex::default(),
         }
     }
@@ -457,7 +653,7 @@ impl Mesureur {
         }
     }
 
-    /// Le disque de Ruche, puis les disques déclarés.
+    /// Le disque de Ruche, puis les disques déclarés. Les autres sont oubliés.
     fn lignes(&self) -> Vec<Ligne> {
         let id = self.state.vue().ok().map(|v| v.id);
         let cluster = self.state.en_cluster();
@@ -497,14 +693,28 @@ impl Mesureur {
                 }),
             });
         }
+        drop(state);
+        self.oublier(&lignes);
         lignes
+    }
+
+    /// Oublie les disques qui ne sont plus là, sauf ceux dont une mesure vit encore :
+    /// déclarés de nouveau, ils en recevraient une seconde.
+    fn oublier(&self, lignes: &[Ligne]) {
+        let en_cours = |u: &tokio::sync::Mutex<Un>| {
+            u.try_lock().map_or(true, |u| {
+                u.cours.as_ref().is_some_and(|(t, _)| !t.is_finished())
+            })
+        };
+        let mut tous = self.suivis.lock().unwrap_or_else(|e| e.into_inner());
+        tous.retain(|nom, u| lignes.iter().any(|l| l.nom == *nom) || en_cours(u));
     }
 
     /// Le suivi d'un disque, neuf si le disque a changé de place.
     fn suivi(&self, l: &Ligne, cible: &Cible) -> Arc<tokio::sync::Mutex<Un>> {
         let neuf = || Un {
             cible: cible.clone(),
-            suivi: Suivi::new(self.debut, l.travail, l.ici),
+            suivi: Suivi::new(l.travail, l.ici),
             cours: None,
             dernier: None,
         };
@@ -528,7 +738,7 @@ impl Mesureur {
         }
         if un.cible != *cible {
             un.cible = cible.clone();
-            un.suivi = Suivi::new(self.debut, l.travail, l.ici);
+            un.suivi = Suivi::new(l.travail, l.ici);
             un.dernier = None;
         }
         if !force && un.dernier.is_some_and(|t| t.elapsed() < FRAICHE) {
@@ -588,11 +798,9 @@ impl Mesureur {
         for l in lignes {
             disques.push(self.montrer(l).await);
         }
-        let couvert = self.debut.elapsed().unwrap_or_default();
         json!({
             "disques": disques,
             "periodique": self.periodique(),
-            "depuis_s": (couvert < HISTOIRE).then_some(couvert.as_secs()),
         })
     }
 
@@ -609,12 +817,13 @@ impl Mesureur {
             "lecture_directe": null,
             "libre": null,
             "mesure_a": null,
+            "depuis_s": null,
         });
         let meme = !l.travail && l.ici;
         let (etat, signe, remarques) = match &l.cible {
             None if !l.ici => ("distant", "-", vec![format!("mesuré sur {}", l.machine)]),
             None => {
-                let quoi = "pas encore de copie : mesuré après la première";
+                let quoi = "pas encore de copie ici (disque neuf, ou accepté depuis la dernière) : mesuré après la prochaine";
                 ("attente", "-", vec![quoi.to_owned()])
             }
             Some(c) => {
@@ -622,12 +831,13 @@ impl Mesureur {
                 let un = un.lock().await;
                 let r = un.suivi.resume();
                 let dernier = un.suivi.mesures.back();
-                let repond = !matches!(r.etat, EtatDisque::Muet { .. } | EtatDisque::Autre(_));
+                v["depuis_s"] = json!(r.depuis.map(|d| d.as_secs()));
+                let repond = !matches!(r.etat, EtatDisque::Muet { .. } | EtatDisque::Autre { .. });
                 if let Some(m) = dernier.filter(|_| repond) {
                     v["ecriture_ms"] = en_ms(r.mediane);
                     v["pire_ms"] = en_ms(r.pire);
                     v["lecture_ms"] = en_ms(r.lecture);
-                    v["lecture_directe"] = json!(m.directe);
+                    v["lecture_directe"] = json!(r.directe);
                     v["libre"] = json!(m.libre);
                     let a = m.a.duration_since(SystemTime::UNIX_EPOCH);
                     v["mesure_a"] = json!(a.unwrap_or_default().as_secs());
@@ -684,6 +894,14 @@ fn en_ms(d: Option<Duration>) -> Value {
     json!(d.map(|d| (d.as_secs_f64() * 1e5).round() / 100.0))
 }
 
+/// Temps passé : « 12 min », « 5 h ».
+fn age(a: SystemTime) -> String {
+    match a.elapsed().unwrap_or_default().as_secs() / 60 {
+        min @ 0..120 => format!("{min} min"),
+        min => format!("{} h", min / 60),
+    }
+}
+
 /// L'état en mots : son code, son signe et ce qu'il faut dire.
 fn dire(r: &Resume, meme: bool) -> (&'static str, &'static str, Vec<String>) {
     let (etat, signe, mut remarques) = match &r.etat {
@@ -698,12 +916,23 @@ fn dire(r: &Resume, meme: bool) -> (&'static str, &'static str, Vec<String>) {
             ("lent", "⚠", vec![quoi.to_owned()])
         }
         EtatDisque::Muet { depuis } => {
-            let min = depuis.elapsed().unwrap_or_default().as_secs() / 60;
-            let quoi = format!("ne répond plus depuis {min} min");
+            let quoi = format!("ne répond plus depuis {}", age(*depuis));
             ("muet", "✗", vec![quoi])
         }
-        EtatDisque::Autre(e) => ("erreur", "✗", vec![e.clone()]),
+        EtatDisque::Autre { depuis, quoi } => {
+            let quoi = format!("{quoi}, depuis {}", age(*depuis));
+            ("erreur", "✗", vec![quoi])
+        }
     };
+    let mut signe = signe;
+    if let Some((n, dernier)) = r.silences.filter(|_| signe != "✗") {
+        signe = "⚠";
+        let quoi = match n {
+            1 => "n'a pas répondu à une mesure".to_owned(),
+            n => format!("n'a pas répondu à {n} mesures en 24 h, la dernière"),
+        };
+        remarques.push(format!("{quoi} il y a {}", age(dernier)));
+    }
     if meme && signe != "✗" {
         remarques.push("même machine que les données".to_owned());
     }

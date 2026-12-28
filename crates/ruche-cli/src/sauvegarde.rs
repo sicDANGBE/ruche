@@ -299,6 +299,7 @@ pub(crate) async fn accepter(api: &ApiClient, nom: &Name) -> ExitCode {
     match call(api, "POST", &chemin, Value::Null).await {
         Ok(_) => {
             println!("✓ disque « {nom} » accepté : la prochaine copie y crée son dépôt");
+            println!("  `ruche disque` le mesurera après cette copie");
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,

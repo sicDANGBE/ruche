@@ -118,6 +118,23 @@ fn replier(s: &str, largeur: usize) -> Vec<String> {
     lignes
 }
 
+/// Ce que couvrent la médiane et la pire écriture.
+fn couverture(disques: &[Value]) -> String {
+    let jeunes = disques.iter().filter_map(|d| {
+        let temps = match d["depuis_s"].as_u64()? {
+            s @ ..3600 => format!("{} min", s / 60),
+            s => format!("{} h", s / 3600),
+        };
+        Some(format!("{} {temps}", coupe(text(&d["nom"]), NOM)))
+    });
+    let jeunes: Vec<String> = jeunes.collect();
+    let suite = match jeunes.is_empty() {
+        true => String::new(),
+        false => format!(", ou depuis la première mesure : {}", jeunes.join(", ")),
+    };
+    format!("Écriture : médiane et pire des dernières 24 h{suite}.")
+}
+
 fn tableau(v: &Value) -> String {
     let disques = v["disques"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let cases: Vec<[String; 7]> = disques
@@ -170,12 +187,11 @@ fn tableau(v: &Value) -> String {
             }
         }
     }
-    let depuis = match v["depuis_s"].as_u64() {
-        Some(s @ ..3600) => format!("depuis {} min, redémarrage de Ruche", s / 60),
-        Some(s) => format!("depuis {} h, redémarrage de Ruche", s / 3600),
-        None => "des dernières 24 h".into(),
-    };
-    t.push_str(&format!("\nÉcriture : médiane et pire {depuis}.\n"));
+    t.push('\n');
+    for l in replier(&couverture(disques), LARGEUR) {
+        t.push_str(&l);
+        t.push('\n');
+    }
     if v["periodique"] == false {
         t.push_str("Aucun disque déclaré : la mesure ne se fait qu'à la consultation.\n");
     }
@@ -199,22 +215,29 @@ mod tests {
     #[test]
     fn table_fits_in_80_columns() {
         let long = "x".repeat(63);
+        let mut neuf = disque("neuf", "dsm01", "✓", &[]);
+        neuf["depuis_s"] = json!(7300);
         let mut lent = disque(&long, &long, "⚠", &["lent par moments pour une base"]);
         lent["ecriture_ms"] = json!(12_345.0);
         lent["pire_ms"] = json!(99_999.0);
         lent["lecture_directe"] = json!(false);
         lent["libre"] = json!(1023u64 << 30);
+        lent["depuis_s"] = json!(90);
         let erreur = format!("/mnt/{long}/{long} : introuvable");
         let v = json!({ "disques": [
             disque("coffre", "dsm01", "✓", &["même machine que les données"]),
             lent,
             disque("nas", "pc", "✗", &[&erreur]),
-        ], "periodique": false, "depuis_s": 7300 });
+            neuf,
+        ], "periodique": false });
         let t = tableau(&v);
         for l in t.lines() {
             assert!(l.chars().count() <= 80, "{} : {l}\n{t}", l.chars().count());
         }
-        assert!(t.contains("depuis 2 h, redémarrage"), "{t}");
+        let phrase = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(phrase.contains("ou depuis la première mesure : "), "{t}");
+        assert!(phrase.contains("xxx… 1 min, neuf 2 h."), "{t}");
+        assert!(!phrase.contains("coffre 2"), "{t}");
         assert!(t.contains("~0,4 ms"), "{t}");
         assert!(t.contains("12 s (pire 100)"), "{t}");
     }

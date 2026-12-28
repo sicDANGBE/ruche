@@ -134,9 +134,14 @@ pub enum StateError {
     FormatRecent(u32),
 }
 
+/// Têtes des journaux d'audit, par machine.
+pub(crate) const AUDIT: &str = "cluster/audit/";
+/// Dernière [`StateNode::barriere`] de chaque machine.
+pub(crate) const BARRIERE: &str = "cluster/barriere/";
+
 /// Dernière entrée du journal d'audit d'une machine du cluster.
 pub(crate) fn cle_audit(id: u64) -> String {
-    format!("cluster/audit/{id}")
+    format!("{AUDIT}{id}")
 }
 
 fn lire_tete(etat: &Store, id: u64) -> Option<(u64, [u8; 32])> {
@@ -657,6 +662,36 @@ impl StateNode {
         self.rouvrir(place.id, fait).await
     }
 
+    /// Remplace tout l'état de cette machine seule par `etat`, lu dans une copie,
+    /// d'un seul geste : une coupure laisse l'ancien ou le neuf. Révisions et
+    /// jetons sont repris tels quels. La machine prend le numéro `id` et la forme
+    /// de celle qui a fait la copie ; dans un cluster, elle y vote seule, et
+    /// [`StateNode::repartir`] retire ensuite les machines perdues.
+    ///
+    /// Les jetons propres à la machine sont à part : [`crate::Local::relever_epoques`].
+    pub async fn installer(&self, id: u64, forme: Forme, etat: Snapshot) -> Result<(), StateError> {
+        let _seul = self.bascule.write().await;
+        let avant = self.moteur()?.place;
+        if avant.forme != Forme::Seule {
+            return Err(raft_err(
+                "cette machine est dans un cluster : elle garde son état",
+            ));
+        }
+        drop(self.arreter().await?);
+        let fait = {
+            // À part : l'état en mémoire reste visible pendant ce temps.
+            let vide = Arc::new(RwLock::new(Store::new(Bus::new(1))));
+            ouvrir_disque(&self.dossier)
+                .and_then(|disk| charger(disk, vide))
+                .and_then(|sm| {
+                    let ecrire = enc(&Place { id, forme })
+                        .and_then(|p| sm.installer(id, &[(PLACE, p)], &etat));
+                    ecrire.map_err(|e| storage(&self.dossier, e))
+                })
+        };
+        self.rouvrir(avant.id, fait).await
+    }
+
     /// Redémarre sur le dossier en place, même si le remplacer a échoué.
     async fn rouvrir(&self, id: u64, fait: Result<(), StateError>) -> Result<(), StateError> {
         if fait.is_err() {
@@ -938,7 +973,7 @@ impl StateNode {
             return Ok(());
         }
         let _seule = self.barriere.lock().await;
-        let cle = format!("cluster/barriere/{}", self.vue()?.id);
+        let cle = format!("{BARRIERE}{}", self.vue()?.id);
         let maintenant = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());

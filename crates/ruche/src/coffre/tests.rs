@@ -266,6 +266,7 @@ fn ici(env: &Env, local: &Arc<Local>, audit: &Arc<FileTrail>) -> Ici {
             acme_annuaire: "https://exemple.org/annuaire".into(),
             acme_contact: None,
             acme_racine: None,
+            cgroup: "/sys/fs/cgroup/ruche".into(),
         },
         acme_racine: Some(d.join("racine.pem")),
     }

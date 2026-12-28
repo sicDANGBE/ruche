@@ -21,6 +21,7 @@ fn ms(n: u64) -> Duration {
 fn une(ecriture: u64, a: SystemTime) -> Mesure {
     Mesure {
         ecriture: ms(ecriture),
+        pire: ms(ecriture),
         lecture: ms(1),
         directe: true,
         libre: Some(1 << 30),
@@ -41,27 +42,92 @@ fn write_time_includes_fsync() {
     assert_eq!(f.metadata().unwrap().len(), 4096);
 }
 
-#[test]
-fn read_bypasses_the_cache() {
-    // Sous `target` : un vrai disque, qui accepte `O_DIRECT`.
-    let d = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    std::fs::write(d.path().join("f"), [1u8; 4096]).unwrap();
-    let ouvrir = |p: &Path| rustix::fs::open(p, OFlags::DIRECTORY, Mode::empty()).unwrap();
-    let dossier = ouvrir(d.path());
-    let direct = ouvrir_direct(dossier.as_fd(), "f").unwrap();
-    assert!(fcntl_getfl(&direct).unwrap().contains(OFlags::DIRECT));
-    assert!(chronometrer_lecture(dossier.as_fd(), "f").unwrap().1);
-    // `/proc` refuse `O_DIRECT` : la valeur n'est qu'approchée.
-    let proc = ouvrir(Path::new("/proc/self"));
-    assert!(!chronometrer_lecture(proc.as_fd(), "status").unwrap().1);
+fn dossier(p: &Path) -> OwnedFd {
+    rustix::fs::open(p, OFlags::DIRECTORY, Mode::empty()).unwrap()
+}
+
+/// Sous `target` : un vrai disque, qui accepte `O_DIRECT`.
+fn vrai_disque() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()
+}
+
+fn noms(d: &Path) -> Vec<String> {
+    let noms = std::fs::read_dir(d).unwrap().flatten();
+    let mut noms: Vec<_> = noms.map(|e| e.file_name().into_string().unwrap()).collect();
+    noms.sort();
+    noms
 }
 
 #[test]
-fn measure_leaves_nothing_behind() {
-    let d = tempfile::tempdir().unwrap();
+fn read_bypasses_the_cache() {
+    let d = vrai_disque();
+    std::fs::write(d.path().join("f"), [1u8; 3 * BLOC]).unwrap();
+    let ici = dossier(d.path());
+    let direct = ouvrir_direct(ici.as_fd(), "f").unwrap();
+    assert!(fcntl_getfl(&direct).unwrap().contains(OFlags::DIRECT));
+    let lus = lire_au_hasard(|| ouvrir_direct(ici.as_fd(), "f").map(Some));
+    assert_eq!(lus.unwrap().unwrap().len(), ESSAIS);
+    // Trop court, absent, ou refusé comme par `/proc` : rien de mesuré.
+    std::fs::write(d.path().join("court"), "x").unwrap();
+    let proc = dossier(Path::new("/proc/self"));
+    for (ou, nom) in [(&ici, "court"), (&ici, "absent"), (&proc, "status")] {
+        let lus = lire_au_hasard(|| ouvrir_direct(ou.as_fd(), nom).map(Some));
+        assert_eq!(lus.unwrap(), None, "{nom}");
+    }
+}
+
+/// Le fichier lu grandit peu à peu, jusqu'à sa taille, et seulement s'il reste
+/// de la place.
+#[test]
+fn read_file_is_kept_bounded_and_needs_room() {
+    let d = vrai_disque();
+    let ici = dossier(d.path());
+    let taille = || std::fs::metadata(d.path().join(LECTURE)).map_or(0, |m| m.len());
+    grandir(ici.as_fd(), ASSEZ - 1).unwrap();
+    assert!(noms(d.path()).is_empty());
+    grandir(ici.as_fd(), ASSEZ).unwrap();
+    let un = taille();
+    assert!((1..=PAS).contains(&un), "{un}");
+    for _ in 0..200 {
+        grandir(ici.as_fd(), ASSEZ).unwrap();
+    }
+    assert_eq!(taille(), 64 << 20);
+}
+
+#[test]
+fn measure_leaves_nothing_but_the_file_it_reads() {
+    let d = vrai_disque();
+    // Reste d'une mesure tuée.
+    std::fs::write(d.path().join(ESSAI), "reste").unwrap();
     let m = mesurer(d.path(), None).unwrap();
     assert!(m.ecriture > Duration::ZERO && m.libre.unwrap() > 0);
-    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+    assert!(m.pire >= m.ecriture);
+    let garde: &[&str] = match m.libre.unwrap() > 2 * ASSEZ {
+        true => &[LECTURE],
+        false => &[],
+    };
+    assert_eq!(noms(d.path()), garde);
+    assert_eq!(m.directe, !garde.is_empty());
+}
+
+/// Dans un dépôt, ce sont les paquets anciens qui sont lus : aucun fichier de
+/// plus. Un paquet tout juste écrit est peut-être encore en mémoire.
+#[test]
+fn old_packs_are_read_in_a_repository() {
+    let d = vrai_disque();
+    let depot = d.path().join("machine-1-1");
+    std::fs::create_dir_all(depot.join("data/ab")).unwrap();
+    std::fs::create_dir_all(depot.join("data/cd")).unwrap();
+    std::fs::write(depot.join("config"), "x").unwrap();
+    let mesurer = || mesurer(d.path(), Some("machine-1-1")).unwrap();
+    assert!(!mesurer().directe, "aucun paquet");
+    let paquet = depot.join("data/ab/abab");
+    std::fs::write(&paquet, vec![7u8; 5 * BLOC + 12]).unwrap();
+    assert!(!mesurer().directe, "trop récent");
+    let f = File::options().write(true).open(&paquet).unwrap();
+    f.set_modified(SystemTime::now() - 2 * ANCIEN).unwrap();
+    assert!(mesurer().directe);
+    assert_eq!(noms(&depot), ["config", "data"]);
 }
 
 #[test]
@@ -84,13 +150,20 @@ fn never_writes_on_an_absent_disk() {
 fn median_and_worst_over_24_hours() {
     let t = SystemTime::now();
     let h = |n: u64| t - Duration::from_secs(n * 3600);
-    let mut s = Suivi::new(h(48), false, false);
+    let mut s = Suivi::new(false, false);
     for (age, v) in [(30, 500), (3, 4), (2, 6), (1, 38)] {
         s.reussie(une(v, h(age)));
     }
     let r = s.resume_a(t);
     assert_eq!((r.mediane, r.pire), (Some(ms(6)), Some(ms(38))));
     assert_eq!((r.depuis, r.etat), (None, EtatDisque::Bon));
+    // Une seule écriture lente, dans une mesure par ailleurs rapide.
+    s.reussie(Mesure {
+        pire: ms(700),
+        ..une(5, t)
+    });
+    let r = s.resume_a(t);
+    assert_eq!((r.mediane, r.pire), (Some(ms(6)), Some(ms(700))));
     assert_eq!(r.lecture, Some(ms(1)));
     // Borné, même avec des mesures demandées sans arrêt.
     for _ in 0..1000 {
@@ -100,21 +173,65 @@ fn median_and_worst_over_24_hours() {
 }
 
 #[test]
-fn since_restart_is_said() {
+fn coverage_starts_at_the_first_measure_of_the_disk() {
     let t = SystemTime::now();
     let debut = t - Duration::from_secs(2 * 3600);
-    let mut s = Suivi::new(debut, false, false);
-    assert_eq!(s.resume_a(t).mediane, None);
+    let mut s = Suivi::new(false, false);
+    let r = s.resume_a(t);
+    assert_eq!((r.mediane, r.depuis), (None, None));
+    s.ratee(debut - HISTOIRE, Rate::Autre("pas monté".into()));
+    s.reussie(une(3, debut));
     s.reussie(une(3, t));
     assert_eq!(s.resume_a(t).depuis, Some(Duration::from_secs(2 * 3600)));
     assert_eq!(s.resume_a(debut + HISTOIRE).depuis, None);
+}
+
+/// Un abandon compte pour 5 s, et se voit encore quand le disque est revenu.
+#[test]
+fn silence_is_remembered_for_24_hours() {
+    let t = SystemTime::now();
+    let mut s = Suivi::new(false, true);
+    s.ratee(t, Rate::Muet);
+    s.reussie(une(2, t + ms(1)));
+    let r = s.resume_a(t + ms(2));
+    assert_eq!(r.etat, EtatDisque::MemeMachine);
+    assert_eq!((r.mediane, r.pire), (Some(ms(2)), Some(ABANDON)));
+    assert_eq!(r.silences, Some((1, t)));
+    let (_, signe, dit) = dire(&r, true);
+    assert_eq!(signe, "⚠");
+    assert!(
+        dit[0].starts_with("n'a pas répondu à une mesure"),
+        "{dit:?}"
+    );
+    let apres = t + HISTOIRE;
+    s.reussie(une(2, apres));
+    let r = s.resume_a(apres);
+    assert_eq!((r.pire, r.silences), (Some(ms(2)), None));
+    for n in 0..1000 {
+        s.ratee(apres + ms(n), Rate::Muet);
+    }
+    assert_eq!(s.silences.len(), ENTREES);
+}
+
+/// Une seule lecture passée peut-être par la mémoire suffit à le dire.
+#[test]
+fn one_indirect_read_makes_the_value_approximate() {
+    let t = SystemTime::now();
+    let mut s = Suivi::new(false, false);
+    s.reussie(Mesure {
+        directe: false,
+        ..une(1, t)
+    });
+    s.reussie(une(1, t + ms(1)));
+    assert!(!s.resume_a(t + ms(1)).directe);
+    assert!(s.resume_a(t + HISTOIRE).directe, "elle n'est plus retenue");
 }
 
 #[test]
 fn slow_work_disk_is_flagged_above_10_ms() {
     let t = SystemTime::now();
     let etat = |travail, ici, v: u64| {
-        let mut s = Suivi::new(t, travail, ici);
+        let mut s = Suivi::new(travail, ici);
         s.reussie(une(v, t));
         s.resume_a(t).etat
     };
@@ -127,12 +244,22 @@ fn slow_work_disk_is_flagged_above_10_ms() {
 #[test]
 fn failure_keeps_the_time_it_started() {
     let t = SystemTime::now();
-    let mut s = Suivi::new(t, false, true);
+    let mut s = Suivi::new(false, true);
     s.ratee(t, Rate::Muet);
     s.ratee(t + ms(9), Rate::Muet);
     assert_eq!(s.resume_a(t).etat, EtatDisque::Muet { depuis: t });
-    s.ratee(t, Rate::Autre("parti".into()));
-    assert_eq!(s.resume_a(t).etat, EtatDisque::Autre("parti".into()));
+    let parti = |a| {
+        s.ratee(a, Rate::Autre("parti".into()));
+        s.resume_a(t).etat
+    };
+    let [un, deux] = [t - ms(180_000), t].map(parti);
+    let voulu = EtatDisque::Autre {
+        depuis: t - ms(180_000),
+        quoi: "parti".into(),
+    };
+    assert_eq!((&un, &deux), (&voulu, &voulu));
+    let (_, signe, dit) = dire(&s.resume_a(t), false);
+    assert_eq!((signe, &dit[0][..]), ("✗", "parti, depuis 3 min"));
     s.reussie(une(1, t));
     assert_eq!(s.resume_a(t).etat, EtatDisque::MemeMachine);
 }
@@ -174,6 +301,7 @@ async fn stuck_disk_is_abandoned_after_5_s_and_not_probed_twice() {
         "{v}"
     );
     assert_eq!(d["ecriture_ms"], Value::Null);
+    assert_eq!(d["depuis_s"], 0, "{v}");
     m.mesurer_un(INTERNE).await.unwrap();
     assert_eq!(lancees.load(SeqCst), 1, "le processus vit encore");
     liberer.notify_one();
@@ -231,4 +359,41 @@ async fn declared_disks_are_listed_and_only_measured_where_they_are() {
         "{v}"
     );
     assert_eq!(std::fs::read_dir(dossier.path()).unwrap().count(), 0);
+    // Accepté de nouveau après des copies, il n'est pas « sans copie » pour autant.
+    assert!(
+        d["remarques"][0].as_str().unwrap().contains("accepté"),
+        "{v}"
+    );
+}
+
+/// Un disque supprimé est oublié, sauf si sa mesure figée vit encore : déclaré de
+/// nouveau, il en recevrait une seconde.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_disk_is_forgotten() {
+    let e = Env::new().await;
+    let liberer = Arc::new(tokio::sync::Notify::new());
+    let mut m = Mesureur::new(
+        e.state.clone(),
+        e.dir.path().into(),
+        figee(Arc::default(), liberer.clone()),
+    );
+    m.abandon = ms(50);
+    let l = |nom: &str| Ligne {
+        nom: nom.into(),
+        machine: "ici".into(),
+        travail: false,
+        ici: true,
+        cible: Some(Cible {
+            dossier: "/nulle-part".into(),
+            depot: None,
+        }),
+    };
+    m.sonder(&l("parti"), true).await;
+    let suivis = || m.suivis.lock().unwrap().keys().cloned().collect::<Vec<_>>();
+    m.liste().await;
+    assert_eq!(suivis(), [INTERNE, "parti"]);
+    liberer.notify_waiters();
+    tokio::time::sleep(ms(50)).await;
+    m.liste().await;
+    assert_eq!(suivis(), [INTERNE]);
 }

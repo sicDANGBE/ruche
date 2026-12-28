@@ -8,6 +8,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec
 use ruche_core::{Name, NamespacePath};
 use ruche_runtime::coffre::Enclos;
 use ruche_state::{Command, Registre, StateNode, Store};
+use rustix::event::{PollFd, PollFlags, poll};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,7 +30,7 @@ use super::Echec;
 use super::cle::{self, Acces};
 use super::etat::{Suivis, interrompue};
 use super::hote::{Export, Garde, Hote};
-use super::machine::{Ici, MACHINE};
+use super::machine::{Ici, MACHINE, Moi};
 use super::processus::{
     Copier, Disque, Mission, Nouvelle, Ordre, Ouvrir, Usage, decoder, longueur, trame,
 };
@@ -101,8 +103,11 @@ pub(super) struct Fiche {
     accepte: bool,
 }
 
+/// Où sont rangées ces fiches.
+const FICHES: &str = "coffre/disque/";
+
 fn blob_disque(nom: &Name) -> String {
-    format!("coffre/disque/{nom}")
+    format!("{FICHES}{nom}")
 }
 
 impl Fiche {
@@ -276,18 +281,26 @@ impl Coffre {
     /// s'il a changé : remonté, il connaît alors tout ce que les services copiés
     /// connaissaient.
     pub async fn tout(&self, services: &[ObjectKey]) -> Vec<Value> {
-        let avant = self.state.read().revision();
+        let avant = self.marque();
         let mut etat = self.copier_etat().await;
         let mut faits = Vec::new();
         for s in services {
             faits.extend(Sauvegardes::copier(self, s).await);
         }
-        if self.state.read().revision() != avant {
+        if self.marque() != avant {
             etat = self.copier_etat().await;
         }
         let mut tous = en_json(etat, MACHINE);
         tous.append(&mut faits);
         tous
+    }
+
+    /// Change avec tout ce qu'une copie de l'état reprendrait : objets, certificats,
+    /// seconds facteurs, clés… Pas avec ce que les copies y notent elles-mêmes.
+    fn marque(&self) -> [u8; 32] {
+        let ici = self.state.vue().map_or(0, |v| v.id);
+        let state = self.state.read();
+        state.marque(|k| k.starts_with(FICHES) || crate::keyring::hors_copie(k, ici))
     }
 
     /// Disques de sauvegarde branchés sur cette machine.
@@ -479,12 +492,21 @@ impl Coffre {
         let (tube, sortie) = tube()?;
         let mut enfant = self.ouvrir(q, acces, vec![], Some(tube), tour).await?;
         // Pris une fois le disque prêt : le plus tard possible.
+        let mut alertes = Vec::new();
+        if let Err(e) = self.state.barriere().await {
+            alertes.push(format!("état peut-être ancien : {e}"));
+        }
+        let moi = Moi {
+            machine: q.ici,
+            nom: q.machine.clone(),
+            forme: self.state.vue().map_err(interne)?.forme,
+            porteuse: self.porteuse(),
+            depot: acces.numero,
+        };
         let (ici, ring) = (self.ici.clone(), self.keyring.clone());
-        let (n, nom, depot) = (q.ici, q.machine.clone(), acces.numero);
-        let sert = self.state.sert();
-        let paquet = tokio::task::spawn_blocking(move || ici.preparer(&ring, n, &nom, depot, sert));
+        let paquet = tokio::task::spawn_blocking(move || ici.preparer(&ring, moi));
         let mut paquet = paquet.await.map_err(interne)??;
-        let mut alertes = std::mem::take(&mut paquet.alertes);
+        alertes.append(&mut paquet.alertes);
         let copier = Ordre::Copier(Copier {
             machine: q.machine.clone(),
             service: MACHINE.into(),
@@ -495,14 +517,17 @@ impl Coffre {
             reste: self.delais.reste,
         });
         enfant.dire(&copier).await?;
+        let (dire, dites) = std::sync::mpsc::channel();
         let fin: Export = Box::pin(async move {
-            let ecrire =
-                tokio::task::spawn_blocking(move || paquet.ecrire(std::fs::File::from(sortie)));
-            let fait = ecrire.await.map_err(|e| e.to_string())?;
-            fait.map(|()| (0, String::new()))
+            let ecrire = ecrire_a_part(sortie, move |vers| paquet.ecrire(vers));
+            let _ = dire.send(ecrire.await?);
+            Ok((0, String::new()))
         });
         let fait = match enfant.suivre(fin, self.delais.export).await {
-            Ok(fini) => finir(enfant, fini, &mut alertes).await,
+            Ok(fini) => {
+                alertes.extend(dites.try_iter().flatten());
+                finir(enfant, fini, &mut alertes).await
+            }
             Err(e) => Err(e),
         };
         fait.map_err(|e| match e.code.as_str() {
@@ -510,6 +535,16 @@ impl Coffre {
             "R1722" => Echec::new("R1723", format!("état de Ruche : {}", e.complet())),
             _ => e,
         })
+    }
+
+    /// Nom de la machine qui porte les services, si ce n'est pas celle-ci.
+    fn porteuse(&self) -> Option<String> {
+        if self.state.sert() {
+            return None;
+        }
+        let state = self.state.read();
+        let fondateur = Registre::lire(&state).map(|r| r.fondateur);
+        Some(fondateur.map_or("?".into(), |id| nom_machine(&state, id)))
     }
 
     /// Lance le processus et lui fait ouvrir le dépôt, créé au besoin.
@@ -829,6 +864,68 @@ fn cle_objet(s: &ServiceSpec) -> ObjectKey {
 /// Lecture et écriture.
 pub(super) fn tube() -> Result<(OwnedFd, OwnedFd), Echec> {
     rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(interne)
+}
+
+/// Entre deux regards d'un fil qui attend la place d'écrire.
+const PATIENCE: rustix::event::Timespec = rustix::event::Timespec {
+    tv_sec: 0,
+    tv_nsec: 200_000_000,
+};
+
+/// Entrée d'un tube. Bloquée sur un tube plein, elle échoue si plus personne
+/// n'attend la suite.
+struct Entree {
+    f: std::fs::File,
+    abandon: Arc<AtomicBool>,
+}
+
+impl io::Write for Entree {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.f.write(b) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                r => return r,
+            }
+            if self.abandon.load(Ordering::Relaxed) {
+                return Err(io::Error::other("copie abandonnée"));
+            }
+            let mut p = [PollFd::new(&self.f, PollFlags::OUT)];
+            match poll(&mut p, Some(&PATIENCE)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Fait écrire `f` dans `sortie` par un fil à lui, que l'arrêt du démon n'attend
+/// pas : celui qui lit peut être figé avec son disque. Abandonner le futur arrête
+/// l'écriture.
+async fn ecrire_a_part<T: Send + 'static>(
+    sortie: OwnedFd,
+    f: impl FnOnce(Entree) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct Abandon(Arc<AtomicBool>);
+    impl Drop for Abandon {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    rustix::io::ioctl_fionbio(&sortie, true).map_err(|e| e.to_string())?;
+    let abandon = Abandon(Arc::default());
+    let entree = Entree {
+        f: sortie.into(),
+        abandon: abandon.0.clone(),
+    };
+    let (rendre, rendu) = tokio::sync::oneshot::channel();
+    let fil = std::thread::Builder::new().name("copie-etat".into());
+    fil.spawn(move || drop(rendre.send(f(entree))))
+        .map_err(|e| e.to_string())?;
+    rendu.await.unwrap_or_else(|e| Err(e.to_string()))
 }
 
 /// Laisse sortir le processus ; `alertes` passe avant les siennes.
@@ -1169,5 +1266,58 @@ impl Enfant {
         if let Some(p) = &mut self.processus {
             let _ = tokio::time::timeout(SORTIE, p.wait()).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// Le lecteur ne lit plus, comme un `__coffre` pris dans un disque figé :
+    /// abandonner la copie libère le fil, et l'arrêt du démon ne l'attend pas.
+    #[test]
+    fn stuck_reader_does_not_hold_the_daemon() {
+        let (lecteur, sortie) = tube().unwrap();
+        let (dit, entendu) = mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let fil = dit.clone();
+            let ecriture = ecrire_a_part(sortie, move |mut vers| {
+                let r = vers.write_all(&vec![0; 1 << 20]);
+                fil.send("fil").unwrap();
+                r.map_err(|e| e.to_string())
+            });
+            let court = Duration::from_millis(300);
+            let r = rt.block_on(async { tokio::time::timeout(court, ecriture).await });
+            assert!(r.is_err(), "le tube est plein");
+            drop(rt);
+            dit.send("démon").unwrap();
+        });
+        let mut finis = [(); 2].map(|()| entendu.recv_timeout(Duration::from_secs(5)).unwrap());
+        finis.sort_unstable();
+        assert_eq!(finis, ["démon", "fil"]);
+        drop(lecteur);
+    }
+
+    #[test]
+    fn slow_reader_gets_everything() {
+        let (lecteur, sortie) = tube().unwrap();
+        let lire = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let mut lu = Vec::new();
+            io::Read::read_to_end(&mut std::fs::File::from(lecteur), &mut lu).unwrap();
+            lu
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let voulu: Vec<u8> = (0..1 << 20).map(|i: u32| i as u8).collect();
+        let octets = voulu.clone();
+        let r = rt.block_on(ecrire_a_part(sortie, move |mut vers| {
+            vers.write_all(&octets).map_err(|e| e.to_string())
+        }));
+        assert_eq!(r, Ok(()));
+        assert_eq!(lire.join().unwrap(), voulu);
     }
 }
