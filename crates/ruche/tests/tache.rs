@@ -170,3 +170,74 @@ async fn tasks_run_on_time_one_at_a_time_and_leave_nothing() {
     assert!(run(&d, &["status"]).contains("Aucun service déclaré"));
     d.stop();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root, cgroup v2, ext4 encrypt : lancé dans la VM (RUCHE_IT=1)"]
+async fn a_task_alone_in_its_project_finds_the_team_at_once() {
+    let reg = TestRegistry::start().await;
+    let outils = ["/bin/sh", "/bin/sleep", "/bin/date", "/usr/bin/getent"];
+    let image = tools_image(&reg, "outils", &outils);
+    let registry = reg.registry();
+    let mirror = format!("{registry}=http://{registry}");
+    let fs = ext4();
+    Purge::now();
+    let _purge = Purge;
+    let data = fs.mnt.path().join("data");
+    let shares = init(&data);
+    let d = Daemon::start(&data, &["--miroir", &mirror]);
+    unlock(&d.socket, &shares);
+    let projet = |nom: &str, dans: &str| {
+        format!(
+            "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"{nom}\"\nnamespace = \"{dans}\"\nregistres = [\"{registry}\"]\n[images]\nniveau = \"compat\"\n"
+        )
+    };
+    let fin =
+        format!("[image]\nref = \"{image}\"\n[resources]\ncpu = \"200m\"\nmemory = \"64Mi\"\n");
+    apply(
+        &d.socket,
+        &fs.mnt.path().join("objs"),
+        &[
+            ("a.toml", projet("maison", "plateforme")),
+            ("b.toml", projet("web", "maison")),
+            (
+                "c.toml",
+                format!(
+                    "api = \"ruche/v1\"\nkind = \"service\"\nname = \"cache\"\nnamespace = \"maison\"\nexport = true\nports = [8080]\ncommand = [\"/bin/sleep\", \"3600\"]\n{fin}[probe]\nexec = [\"/bin/date\"]\n"
+                ),
+            ),
+            // Pas de deuxième chance : une tâche ratée n'est pas relancée.
+            (
+                "d.toml",
+                format!(
+                    "api = \"ruche/v1\"\nkind = \"tache\"\nname = \"copie\"\nnamespace = \"maison/web\"\ncommand = [\"/usr/bin/getent\", \"ahostsv4\", \"cache.maison.ruche.internal\"]\n{fin}[horaire]\nheure = \"03:00\"\nfuseau = \"Europe/Paris\"\njours = [\"lundi\"]\n"
+                ),
+            ),
+        ],
+    );
+    let lancee = ruche(&d.socket, &["tache", "lancer", "copie", "-n", "maison/web"]);
+    assert!(lancee.status.success(), "{lancee:?}");
+    let start = Instant::now();
+    let e = loop {
+        let o = ruche(&d.socket, &["tache", "copie", "-n", "maison/web", "--json"]);
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        if v["etat"]["resultats"][0].is_object() {
+            break v["etat"].clone();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "{}",
+            log_of(&data)
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let l = ruche(&d.socket, &["logs", "copie", "-n", "maison/web"]);
+    let l = String::from_utf8_lossy(&l.stdout).into_owned();
+    println!("{l}{e}");
+    assert_eq!(
+        e["resultats"][0]["issue"],
+        "reussie",
+        "{l}\n{e}\n{}",
+        log_of(&data)
+    );
+    d.stop();
+}
