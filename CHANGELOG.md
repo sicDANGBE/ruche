@@ -88,6 +88,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Les services se parlent d'une machine à l'autre par leur nom, comme sur une seule : `postgres:5432`
   marche où que tourne `postgres`, et continue s'il change de machine. Il doit déclarer ses `ports`.
   [Guide](docs/guide-cluster.md#un-service-en-appelle-un-autre).
+- `sudo ruche monitor` montre en direct ce que consomment la machine et chaque service (CPU,
+  mémoire, volumes, trafic, relances), avec leurs courbes sur 24 h.
+  [Guide](docs/guide-sante.md#suivre-la-consommation).
 - **Envoyer tout un dossier d'un coup, ou rien** : `ruche apply -f maison --ensemble maison`.
   Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
   `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est

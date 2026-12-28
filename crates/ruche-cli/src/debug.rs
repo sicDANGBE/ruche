@@ -147,10 +147,10 @@ fn variable(s: &str) -> Result<(String, String), String> {
 }
 
 /// Terminal du poste en mode brut, rétabli à la destruction.
-struct Raw(Termios);
+pub(crate) struct Raw(Termios);
 
 impl Raw {
-    fn enter() -> Option<Self> {
+    pub(crate) fn enter() -> Option<Self> {
         let stdin = std::io::stdin();
         let before = tcgetattr(&stdin).ok()?;
         let mut t = before.clone();

@@ -13,6 +13,7 @@ mod images;
 mod inspect;
 mod journal;
 mod load;
+mod mesures;
 mod mfa;
 mod noeud;
 mod passage;
@@ -30,6 +31,7 @@ pub use client::{ApiClient, Brute, ClientError, Distant, SessionStream, Tuyau};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use images::{Admitted, Harden, Hardened, Images, NoImages};
 pub use inspect::SignalError;
+pub use mesures::{Historique, MesureInstance, MesureMachine, MesureService, TROU};
 pub use mfa::{Clock, Mfa, MfaRefusal, inviter_premier};
 pub use noeud::{
     Arrivee, Bilan, CaaVu, CarteVue, Conflit, EtatMachine, EtatRecu, Exclusion, Exposition,

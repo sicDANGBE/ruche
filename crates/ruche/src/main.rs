@@ -17,6 +17,7 @@ mod images;
 mod install;
 mod journal;
 mod keyring;
+mod mesures;
 mod node;
 mod operate;
 mod passages;
