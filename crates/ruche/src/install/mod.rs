@@ -167,6 +167,19 @@ fn compte() -> Result<(), String> {
     run("useradd", &args).map(drop)
 }
 
+/// L'entrée en marche est faite comme celle-ci : inutile de la relancer, et de
+/// couper ses longs téléchargements. Son propre programme le dit, même effacé du
+/// disque ; une version qui ne sait pas répondre est relancée.
+fn entree_pareille() -> bool {
+    let pid = run("systemctl", &["show", "-p", "MainPID", "--value", ENTREE]);
+    let Some(pid) = pid.ok().and_then(|p| p.trim().parse::<u32>().ok()) else {
+        return false;
+    };
+    pid != 0
+        && run(&format!("/proc/{pid}/exe"), &["__empreinte"])
+            .is_ok_and(|e| e.trim() == crate::entree::EMPREINTE)
+}
+
 /// Attend que l'entrée ait rejoint `ruche`.
 async fn entree_reliee(api: &ApiClient) -> Result<(), String> {
     let start = Instant::now();
@@ -362,6 +375,9 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         ),
     ];
     let stale: Vec<_> = files.iter().filter(|(p, b, _)| !same(p, b)).collect();
+    // Avant de remplacer quoi que ce soit : l'unité compte aussi.
+    let unite = units.join(ENTREE);
+    let garder = entree && !stale.iter().any(|(p, ..)| *p == unite) && entree_pareille();
     let changed = !stale.is_empty() || units.join(unit::ANSIBLE).exists();
 
     if a.verifier {
@@ -442,7 +458,10 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
             // Un redémarrage rendrait la clé ; un arrêt la fait oublier.
             run("systemctl", &["stop", "ruche.service"])?;
         }
-        run("systemctl", &["restart", "ruche.service", ENTREE])?;
+        match garder {
+            true => run("systemctl", &["restart", "ruche.service"])?,
+            false => run("systemctl", &["restart", "ruche.service", ENTREE])?,
+        };
         wait_ready(&api).await?;
         entree_reliee(&api).await?;
         println!("✓ Ruche est démarré");
