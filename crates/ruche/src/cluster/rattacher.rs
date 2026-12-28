@@ -568,6 +568,13 @@ impl Cluster {
         match r {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| (e.to_string(), false)),
             Err(e @ LienError::SansReponse) => Err((e.to_string(), false)),
+            Err(LienError::Refus(e)) if e.starts_with("demande inconnue") => Err((
+                format!(
+                    "{} est trop ancien pour prendre ses services : mettez-le d'abord à jour",
+                    de.nom
+                ),
+                true,
+            )),
             Err(e) => Err((format!("{} ne prend pas ses services : {e}", de.nom), true)),
         }
     }

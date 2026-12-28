@@ -299,3 +299,24 @@ fn what_an_empty_machine_leaves_is_listed() {
     let dit = b.ok(&["join", &carte]);
     assert!(dit.contains("namespace jardin"), "{dit}");
 }
+
+/// Un maître en 0.4 ne sait pas reprendre des services : rien ne change.
+#[test]
+#[ignore = "demande le binaire publié : RUCHE_ANCIEN=… cargo test -- --ignored"]
+fn an_older_master_takes_nothing() {
+    let ancien = std::path::PathBuf::from(std::env::var("RUCHE_ANCIEN").unwrap());
+    let d = tempfile::tempdir().unwrap();
+    let a = Machine::neuve_de(d.path(), "a", Some(&ancien));
+    a.appliquer(&espace("maison"));
+    let b = Machine::neuve(d.path(), "b");
+    assert!(deverrouiller(&b, &parts(&b)).status.success());
+    b.appliquer(&espace("jardin"));
+    b.appliquer(&jardin(&service("api", None, "")));
+    let carte = inscrire(&a, &b);
+    b.ruche(&["join", &carte]);
+    jusqua("raison affichée", || {
+        souci(&b, "pc").is_some_and(|s| s.contains("mettez-le d'abord à jour"))
+    });
+    assert_eq!(services(&b), ["api"]);
+    b.appliquer(&jardin(&service("autre", None, "")));
+}
