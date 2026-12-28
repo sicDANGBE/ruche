@@ -217,8 +217,9 @@ pub(crate) async fn envoyer(
         }
         let plan = match planifier(ctx, id, d, &lus, &avant).await {
             Ok(mut p) => {
-                p.blobs
-                    .extend(commit.map(|c| depot::noter_applique(&d.nom, &c.nouveau)));
+                if let Some(c) = commit {
+                    p.blobs.extend(depot::noter_applique(&d.nom, &c.nouveau));
+                }
                 p
             }
             Err(r) => {

@@ -221,8 +221,16 @@ async fn anything_doubtful_waits_for_one_precise_commit() {
     assert_eq!(v["applique"]["par"], "uid:0");
     assert_eq!(e.audit("accepter").len(), 3, "deux accords et un refus");
 
+    // L'accord a servi : revenir à ce commit plus tard en demande un autre.
+    e.pousser(commit("c", valide(), &f));
+    assert_eq!(e.apres(60).await["applique"]["commit"], "c".repeat(40));
+    e.pousser(commit("b", Signature::Absente, &f));
+    let v = e.apres(60).await;
+    assert_eq!(v["suivi"]["etat"], "attente", "{v}");
+    assert_eq!(v["applique"]["commit"], "c".repeat(40));
+
     // Bien signé, mais ramené en arrière.
-    let mut vieux = commit("c", valide(), &f);
+    let mut vieux = commit("d", valide(), &f);
     vieux.suit = false;
     e.pousser(vieux);
     let v = e.apres(60).await;

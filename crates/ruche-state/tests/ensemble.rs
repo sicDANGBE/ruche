@@ -124,7 +124,7 @@ fn a_deleted_repository_forgets_its_commits() {
         attendu: 1,
         objets: vec![],
         retires: vec![],
-        blobs: vec![depot::noter_applique(&n, &applique)],
+        blobs: depot::noter_applique(&n, &applique).into(),
     });
     assert_eq!(r, Applied::Lot { revision: 2 });
     let suivi = Suivi {

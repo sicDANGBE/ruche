@@ -105,10 +105,11 @@ pub fn accepte(s: &Store, nom: &Name) -> Option<Accepte> {
     lire(s, nom, ACCEPTE)
 }
 
-/// Ce qui note le commit en service, à écrire avec ses objets.
-pub fn noter_applique(nom: &Name, a: &Applique) -> (String, Vec<u8>) {
+/// Ce qui note le commit en service, à écrire avec ses objets. L'accord donné
+/// est consommé : revenir plus tard à ce commit en demandera un autre.
+pub fn noter_applique(nom: &Name, a: &Applique) -> [(String, Vec<u8>); 2] {
     let v = serde_json::to_vec(a).unwrap_or_default();
-    (blob(nom, APPLIQUE), v)
+    [(blob(nom, APPLIQUE), v), (blob(nom, ACCEPTE), vec![])]
 }
 
 impl Suivi {

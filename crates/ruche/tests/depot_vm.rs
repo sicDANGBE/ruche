@@ -86,12 +86,20 @@ async fn a_service_follows_the_commits() {
     wait("deuxième version", &|| served("2"));
     let avant = instances(&data);
 
-    // Une image qui n'existe pas : le commit est refusé, la version 2 reste.
+    // Une image qui n'existe pas : la version 2 continue de servir.
     let (nom, _) = image.split_once("@sha256:").unwrap();
     let absente = format!("{nom}@sha256:{}", "0".repeat(64));
     s.ecrire("web.toml", &service("3", &absente));
     s.commit("version 3", Some("alice"));
-    wait("refus", &|| status(&["depot"]).contains("✗ refusé"));
+    wait("échec montré", &|| {
+        status(&["status"]).contains("introuvable")
+    });
     assert_eq!(instances(&data), avant);
     assert!(served("2"));
+    // On revient en arrière par un commit de plus.
+    s.git(&["revert", "--no-edit", "--no-commit", "HEAD"]);
+    s.commit("retour à la version 2", Some("alice"));
+    wait("retour", &|| {
+        served("2") && !status(&["status"]).contains("introuvable")
+    });
 }

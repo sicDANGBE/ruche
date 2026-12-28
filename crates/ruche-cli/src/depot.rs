@@ -68,7 +68,7 @@ fn court(v: &Value) -> String {
 fn montrer(d: &Value) -> String {
     let (s, nom) = (&d["suivi"], texte(&d["nom"]));
     let etat = match s["etat"].as_str() {
-        Some("a-jour") => "✓ à jour",
+        Some("a-jour") => "✓ appliqué",
         Some("attente") => "⏸ attend votre accord",
         Some("echec") => "✗ refusé",
         Some("injoignable") => "✗ dépôt non lu",

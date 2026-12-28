@@ -136,7 +136,7 @@ fn a_push_is_applied_if_signed_and_waits_if_not() {
     r.depot("ruche secret set oublie");
     // Une autre déclaration est lue tout de suite.
     objet("depot.toml", depot("jeton"));
-    let v = r.depot("✓ à jour");
+    let v = r.depot("✓ appliqué");
     assert!(v.contains(&un[..12]) && v.contains("clé SHA256:"), "{v}");
     let lire = |r: &Ruche| r.ok(&["get", "config", "reglages", "-n", "maison"], "");
     assert!(lire(&r).contains("un"));
@@ -165,7 +165,7 @@ fn a_push_is_applied_if_signed_and_waits_if_not() {
         dit(&o)
     );
     r.ok(&["depot", "accepter", "maison", &deux[..12]], "");
-    r.depot("✓ à jour");
+    r.depot("✓ appliqué");
     assert!(lire(&r).contains("deux"));
     let audit = r.ok(&["audit", "list"], "");
     assert!(audit.contains("accepter") && audit.contains(&format!("depot/maison@{}", &deux[..12])));

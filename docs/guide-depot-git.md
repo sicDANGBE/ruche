@@ -108,8 +108,8 @@ maison  ⏸ attend votre accord
   accepter   ruche depot accepter maison
 ```
 
-- **À jour** : les fichiers sont enregistrés dans Ruche. La santé des services se lit dans
-  `ruche status`.
+- **Appliqué** : le dernier commit est enregistré dans Ruche. Si la nouvelle version d'un service ne
+  démarre pas, l'ancienne continue de servir, et `ruche status` dit pourquoi.
 - **Attend votre accord** : `ruche depot accepter maison` montre le commit, puis demande. L'accord ne
   vaut que pour ce commit. À distance, il demande un code du téléphone de moins de 5 minutes.
 - **Refusé** : rien n'a changé, et la raison s'affiche comme avec `ruche apply`. Corrigez par un
