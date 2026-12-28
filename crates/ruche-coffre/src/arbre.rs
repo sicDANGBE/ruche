@@ -2,6 +2,7 @@
 //! fichier, triés par nom, octet par octet.
 
 use std::fmt::Write;
+use std::ops::Range;
 
 use data_encoding::BASE64;
 use jiff::Timestamp;
@@ -88,6 +89,15 @@ fn est_nul(n: &u64) -> bool {
 }
 
 impl Noeud {
+    /// Dossier dont on ne connaît que le contenu.
+    pub(crate) fn dossier(arbre: Empreinte) -> Self {
+        Noeud {
+            genre: Genre::Dossier,
+            subtree: Some(arbre),
+            ..Noeud::default()
+        }
+    }
+
     #[inline(never)]
     pub(crate) fn json(&self) -> Result<Vec<u8>, CoffreError> {
         serde_json::to_vec(self).map_err(|_| CoffreError::Interne("arbre impossible à écrire"))
@@ -115,6 +125,12 @@ pub(crate) fn mode(unix: u32, genre: Genre) -> u32 {
     genre | unix & 0o777 | bit(0o4000, 23) | bit(0o2000, 22) | bit(0o1000, 20)
 }
 
+/// L'inverse de `mode`, sans le genre.
+pub(crate) fn mode_unix(go: u32) -> u32 {
+    let bit = |de: u32, vers: u32| if go & 1 << de == 0 { 0 } else { vers };
+    go & 0o777 | bit(23, 0o4000) | bit(22, 0o2000) | bit(20, 0o1000)
+}
+
 /// Date d'un fichier. Hors des années 0 à 9999, que Go refuse, la plus proche.
 pub(crate) fn date(secondes: i64, nanos: i32) -> String {
     const AN_0: i64 = -62_167_219_200;
@@ -122,6 +138,14 @@ pub(crate) fn date(secondes: i64, nanos: i32) -> String {
     let lue =
         Timestamp::new(secondes, nanos).unwrap_or(if secondes < 0 { min } else { Timestamp::MAX });
     lue.max(min).to_string()
+}
+
+/// Lit une date écrite par `date` ou par restic, en secondes et nanosecondes.
+/// Ces dernières ne sont jamais négatives.
+pub(crate) fn instant(texte: &str) -> Option<(i64, i64)> {
+    let nanos = texte.parse::<Timestamp>().ok()?.as_nanosecond();
+    let secondes = i64::try_from(nanos.div_euclid(1_000_000_000)).ok()?;
+    Some((secondes, nanos.rem_euclid(1_000_000_000) as i64))
 }
 
 /// Nom de fichier tel que restic l'écrit : entre guillemets à la mode de Go,
@@ -220,10 +244,16 @@ impl Ecriture {
     }
 }
 
+/// La suite d'un arbre ne se lit pas.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Illisible;
+
 /// Arbre lu nœud par nœud, sans le décoder en entier.
 pub(crate) struct Lecture {
     json: Vec<u8>,
     place: usize,
+    /// Où est écrit le dernier nœud lu.
+    dernier: Range<usize>,
     /// Nœud lu en avance, et son nom.
     tete: Option<(Vec<u8>, Box<Noeud>)>,
 }
@@ -233,6 +263,7 @@ impl Lecture {
         let mut lecture = Lecture {
             json,
             place: 0,
+            dernier: 0..0,
             tete: None,
         };
         lecture.rembobiner();
@@ -253,23 +284,40 @@ impl Lecture {
         };
     }
 
-    /// Nœud suivant. Rien à la fin, ou si la suite est illisible.
-    fn suivant(&mut self) -> Option<(Vec<u8>, Box<Noeud>)> {
-        let reste = self.json.get(self.place..)?;
+    /// Nœud suivant, ou rien à la fin.
+    pub(crate) fn suivant(&mut self) -> Result<Option<Box<Noeud>>, Illisible> {
+        let reste = self.json.get(self.place..).unwrap_or_default();
+        match reste.first() {
+            Some(b']') => return Ok(None),
+            // restic écrit ainsi un dossier vide, selon sa version.
+            None if self.json.starts_with(b"{\"nodes\":null") => return Ok(None),
+            _ => {}
+        }
         let mut lus = serde_json::Deserializer::from_slice(reste).into_iter::<Box<Noeud>>();
-        let noeud = lus.next()?.ok()?;
-        // Le nœud, puis une virgule ou la fin de l'arbre.
-        self.place += lus.byte_offset() + 1;
-        Some((nom_lu(&noeud.name)?, noeud))
+        let noeud = lus.next().and_then(Result::ok).ok_or(Illisible)?;
+        let taille = lus.byte_offset();
+        self.dernier = self.place..self.place + taille;
+        self.place += match reste.get(taille) {
+            Some(b',') => taille + 1,
+            Some(b']') => taille,
+            _ => return Err(Illisible),
+        };
+        Ok(Some(noeud))
     }
 
-    /// Nœud de ce nom. Les noms se demandent dans l'ordre : ceux d'avant sont
-    /// passés.
+    /// JSON du dernier nœud rendu par `suivant`.
+    pub(crate) fn dernier(&self) -> &[u8] {
+        &self.json[self.dernier.clone()]
+    }
+
+    /// Nœud de ce nom. Rien aussi si la suite est illisible. Les noms se
+    /// demandent dans l'ordre : ceux d'avant sont passés.
     #[inline(never)]
     pub(crate) fn chercher(&mut self, nom: &[u8]) -> Option<Box<Noeud>> {
         loop {
             if self.tete.is_none() {
-                self.tete = self.suivant();
+                let noeud = self.suivant().ok().flatten()?;
+                self.tete = Some((nom_lu(&noeud.name)?, noeud));
             }
             match self.tete.as_ref()?.0.as_slice().cmp(nom) {
                 std::cmp::Ordering::Less => self.tete = None,
@@ -319,6 +367,24 @@ mod tests {
     }
 
     #[test]
+    fn dates_and_modes_are_read_back() {
+        for (s, n) in [(0, 0), (1_798_000_000, 5), (-1, 0), (-86_401, 999_999_999)] {
+            assert_eq!(instant(&date(s, n)), Some((s, n.into())));
+        }
+        // Écrite par restic, à l'heure locale.
+        assert_eq!(
+            instant("1970-01-01T01:00:00.5+01:00"),
+            Some((0, 500_000_000))
+        );
+        assert_eq!(instant("hier"), None);
+        for unix in [0o644, 0o7777, 0o4711, 0o2750, 0o1777] {
+            for genre in [Genre::Fichier, Genre::Dossier, Genre::Caractere] {
+                assert_eq!(mode_unix(mode(unix, genre)), unix);
+            }
+        }
+    }
+
+    #[test]
     fn tree_is_read_node_by_node() {
         let mut arbre = Ecriture::new();
         for nom in ["a", "b\n", "d"] {
@@ -344,8 +410,17 @@ mod tests {
         // Illisible en route : on ne reconnaît plus rien, sans boucler.
         let mut lu = Lecture::new(json[..json.len() - 20].to_vec());
         assert!(lu.chercher(b"d").is_none());
-        for vide in [&b"{\"nodes\":[]}\n"[..], b"{\"nodes\":null}", b""] {
-            assert!(Lecture::new(vide.to_vec()).chercher(b"a").is_none());
+        while let Ok(noeud) = lu.suivant() {
+            assert!(noeud.is_some(), "une coupure n'est pas la fin");
+        }
+        for vide in [&b"{\"nodes\":[]}\n"[..], b"{\"nodes\":null}"] {
+            let mut lu = Lecture::new(vide.to_vec());
+            assert!(lu.chercher(b"a").is_none());
+            assert!(matches!(lu.suivant(), Ok(None)));
+        }
+        for faux in [&b""[..], b"{}", b"{\"nodes\":[", b"{\"nodes\":[3]}"] {
+            let mut lu = Lecture::new(faux.to_vec());
+            assert!(lu.suivant().is_err());
         }
     }
 }

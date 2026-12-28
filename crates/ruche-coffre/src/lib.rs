@@ -8,12 +8,15 @@
 
 mod arbre;
 mod chiffre;
+mod cible;
 mod decoupe;
 mod depot;
 mod ecrire;
 mod fichier;
 mod index;
 mod instantane;
+mod lecteur;
+mod lire;
 mod paquet;
 mod polynome;
 mod source;
@@ -28,6 +31,7 @@ use serde::{Deserialize, Serialize};
 pub use depot::Depot;
 pub use ecrire::{Choix, Copie, Origine};
 pub use instantane::{Copies, Instantane, NonCopie};
+pub use lire::Rendu;
 pub use support::{Dossier, Support};
 
 /// Plus gros morceau de fichier : 8 Mio, comme la découpe de restic.
@@ -108,6 +112,28 @@ pub enum CoffreError {
         chemin: String,
         /// Ce qui ne va pas.
         raison: &'static str,
+    },
+    /// Aucune copie de ce nom.
+    #[error("aucune copie `{0}` dans ce dépôt")]
+    CopieAbsente(String),
+    /// Fichier d'une copie qui ne se relit pas.
+    #[error("{fichier} : {cause}")]
+    Contenu {
+        /// `volume/chemin`, ou nom du flux.
+        fichier: String,
+        /// Cause.
+        #[source]
+        cause: Box<CoffreError>,
+    },
+    /// Le disque où l'on restaure ne prend plus rien, ou celui qui reçoit un
+    /// flux s'est arrêté.
+    #[error("{fichier} : écriture impossible, restauration arrêtée : {cause}")]
+    Ecriture {
+        /// `volume/chemin`, ou nom du flux.
+        fichier: String,
+        /// Cause.
+        #[source]
+        cause: io::Error,
     },
     /// Une copie sans rien dedans ferait croire que tout va bien.
     #[error("rien à copier : aucun fichier ni flux, vérifier les volumes et la liste des dossiers")]

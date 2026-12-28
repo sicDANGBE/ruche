@@ -1,8 +1,9 @@
 //! Un dépôt ouvert : déposer des morceaux, les reprendre.
 
 use std::fmt;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -36,24 +37,29 @@ struct Config {
 /// Dépôt ouvert. Les écritures suivent l'ordre du format : paquets, index,
 /// puis instantanés. Une coupure laisse au pire des paquets inutiles.
 pub struct Depot {
-    support: Arc<dyn Support>,
-    cles: Arc<Cles>,
+    pub(crate) support: Arc<dyn Support>,
+    pub(crate) cles: Arc<Cles>,
     id: String,
     polynome: u64,
-    index: Index,
+    pub(crate) index: Index,
     /// Paquets ouverts : un pour les données, un pour les arbres.
     ouverts: [Option<Paquet>; 2],
     /// Taille à laquelle un paquet s'écrit. Réduite dans les tests.
     taille_paquet: usize,
     zstd: zstd::bulk::Compressor<'static>,
-    verrou: Option<Verrou>,
+    pub(crate) verrou: Option<Verrou>,
     /// Délais du verrou. Réduits dans les tests.
-    rythme: Rythme,
+    pub(crate) rythme: Rythme,
     /// Octets chiffrés ajoutés par `deposer` depuis l'ouverture.
     ajoutes: u64,
     /// Une écriture a échoué : l'index en mémoire ne dit plus la vérité.
-    casse: bool,
+    pub(crate) casse: bool,
+    /// La dernière longue lecture a dû se passer de verrou.
+    pub(crate) sans_verrou: AtomicBool,
 }
+
+/// Lit la place d'un morceau dans un paquet, du disque ou de la mémoire.
+pub(crate) type Source<'a> = &'a mut dyn FnMut(&str, &Place) -> io::Result<Vec<u8>>;
 
 impl fmt::Debug for Depot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -169,6 +175,7 @@ impl Depot {
             rythme: Rythme::default(),
             ajoutes: 0,
             casse: false,
+            sans_verrou: AtomicBool::new(false),
         })
     }
 
@@ -221,10 +228,11 @@ impl Depot {
         Ok(id)
     }
 
-    /// Oublie les paquets disparus ou coupés, et rend leur nombre.
+    /// Cherche les paquets disparus ou coupés, et rend leur nombre. Leurs
+    /// morceaux seront acceptés de nouveau par `deposer`.
     pub(crate) fn controler_paquets(&mut self) -> Result<usize, CoffreError> {
         self.verrouiller()?;
-        self.ecrire(|d| d.index.controler(&*d.support, &d.cles))
+        self.index.controler(&*self.support)
     }
 
     /// Note un arbre illisible, pour que `deposer_arbre` l'écrive de nouveau.
@@ -264,16 +272,22 @@ impl Depot {
         &self,
     ) -> Result<impl Iterator<Item = (Empreinte, Result<Vec<u8>, CoffreError>)>, CoffreError> {
         let noms = noms(&*self.support, INSTANTANES)?;
+        // Il peut avoir été effacé depuis la liste, par `restic forget`.
         Ok(noms.into_iter().filter_map(|nom| {
-            let max = MAX_INSTANTANE;
-            match relire(&*self.support, &self.cles, INSTANTANES, &nom, max) {
-                // Effacé depuis la liste, par `restic forget` par exemple.
-                Err(CoffreError::Support { cause, .. }) if cause.kind() == ErrorKind::NotFound => {
-                    None
-                }
-                lu => Some((nom, lu)),
-            }
+            let lu = self.instantane_json(&nom).transpose()?;
+            Some((nom, lu))
         }))
+    }
+
+    /// Contenu d'un instantané, en JSON. Rien s'il n'existe pas.
+    pub(crate) fn instantane_json(&self, nom: &Empreinte) -> Result<Option<Vec<u8>>, CoffreError> {
+        let max = MAX_INSTANTANE;
+        match relire(&*self.support, &self.cles, INSTANTANES, nom, max) {
+            Err(CoffreError::Support { cause, .. }) if cause.kind() == ErrorKind::NotFound => {
+                Ok(None)
+            }
+            lu => lu.map(Some),
+        }
     }
 
     /// Écrit un instantané, en JSON. Tout ce qui a été déposé est d'abord
@@ -304,6 +318,20 @@ impl Depot {
     /// `verrouiller`, sinon `restic prune` peut effacer des paquets entre deux
     /// morceaux.
     pub fn prendre(&self, id: &Empreinte) -> Result<Vec<u8>, CoffreError> {
+        self.prendre_dans(&self.index, id, &mut |nom, place| {
+            let taille = place.taille as usize;
+            self.support.lire(nom, place.debut.into(), taille)
+        })
+    }
+
+    /// Comme `prendre`, avec cet index. `source` lit la place d'un morceau dans
+    /// le paquet de ce nom.
+    pub(crate) fn prendre_dans(
+        &self,
+        index: &Index,
+        id: &Empreinte,
+        source: Source<'_>,
+    ) -> Result<Vec<u8>, CoffreError> {
         // Après une erreur, l'index en mémoire est incomplet : ne pas en
         // conclure que le morceau manque.
         let mut echec = if self.casse {
@@ -311,9 +339,10 @@ impl Depot {
         } else {
             CoffreError::Inconnu(*id)
         };
-        // Rangé deux fois, il se lit encore si un des paquets est abîmé.
-        for (sorte, place) in self.index.places(id) {
-            match self.lire(id, sorte, &place) {
+        // Rangé deux fois, il se lit encore si un des paquets est abîmé. Et un
+        // paquet coupé a encore son début.
+        for (sorte, place) in index.places(id) {
+            match self.lire(index, id, (sorte, place), source) {
                 Err(e) => echec = e,
                 lu => return lu,
             }
@@ -321,8 +350,15 @@ impl Depot {
         Err(echec)
     }
 
-    fn lire(&self, id: &Empreinte, sorte: Sorte, place: &Place) -> Result<Vec<u8>, CoffreError> {
-        let Some(paquet) = self.index.paquet(place.paquet) else {
+    fn lire(
+        &self,
+        index: &Index,
+        id: &Empreinte,
+        (sorte, place): (Sorte, Place),
+        source: Source<'_>,
+    ) -> Result<Vec<u8>, CoffreError> {
+        let place = &place;
+        let Some(paquet) = index.paquet(place.paquet) else {
             // Encore en mémoire, sauf si son écriture a échoué.
             let mut ouverts = self.ouverts.iter().flatten();
             let bloc = ouverts
@@ -340,10 +376,7 @@ impl Depot {
         if !(SURPOIDS..=max).contains(&taille) || clair > sorte.max() {
             return Err(CoffreError::Altere(nom));
         }
-        let bloc = self
-            .support
-            .lire(&nom, place.debut.into(), taille)
-            .map_err(lu(&nom))?;
+        let bloc = source(&nom, place).map_err(lu(&nom))?;
         self.ouvrir_bloc(id, bloc, place)
             .ok_or(CoffreError::Altere(nom))
     }
@@ -483,15 +516,15 @@ mod tests {
         let b = depot.deposer(Sorte::Donnees, b"contenu b").unwrap();
         depot.cloturer().unwrap();
         // Index qui échange deux morceaux : les sceaux sont bons, pas les noms.
-        let (_, place) = depot.index.places(&b).next().unwrap();
-        assert!(matches!(
-            depot.lire(&a, Sorte::Donnees, &place),
-            Err(CoffreError::Altere(_))
-        ));
-        assert_eq!(
-            depot.lire(&b, Sorte::Donnees, &place).unwrap(),
-            b"contenu b"
-        );
+        let ici = depot.index.places(&b).next().unwrap();
+        let lire = |id| {
+            depot.lire(&depot.index, id, ici, &mut |nom, p| {
+                let taille = p.taille as usize;
+                depot.support.lire(nom, p.debut.into(), taille)
+            })
+        };
+        assert!(matches!(lire(&a), Err(CoffreError::Altere(_))));
+        assert_eq!(lire(&b).unwrap(), b"contenu b");
     }
 
     #[test]

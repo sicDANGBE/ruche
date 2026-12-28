@@ -11,9 +11,9 @@ use rustix::io::{Errno, Result};
 use crate::arbre::{Attribut, Genre, Noeud, citer, date, mode};
 
 /// Ce que l'instance voit d'un propriétaire hors de sa plage : personne.
-const PERSONNE: u32 = 65_534;
+pub(crate) const PERSONNE: u32 = 65_534;
 /// Identifiants d'une instance.
-const PLAGE: u32 = 65_536;
+pub(crate) const PLAGE: u32 = 65_536;
 /// Plus grande liste d'attributs, et plus grande valeur, pour le noyau.
 const MAX_ATTRIBUT: usize = 64 << 10;
 /// Ce qu'on garde des attributs d'un fichier, toutes valeurs ensemble.
@@ -157,7 +157,7 @@ pub(crate) fn attributs(fichier: impl AsFd, base: u32, noeud: &mut Noeud) -> Res
     let mut valeur = vec![0; MAX_ATTRIBUT];
     let (mut liste, mut total) = (Vec::new(), 0);
     for nom in noms[..taille].split(|o| *o == 0) {
-        if nom.is_empty() || !utile(nom) {
+        if nom.is_empty() || !attribut_utile(nom) {
             continue;
         }
         let taille = match rustix::fs::fgetxattr(&fichier, nom, &mut valeur) {
@@ -171,7 +171,8 @@ pub(crate) fn attributs(fichier: impl AsFd, base: u32, noeud: &mut Noeud) -> Res
             noeud.coupe = true;
             break;
         }
-        deplacer(nom, valeur, base, &mut noeud.remplaces);
+        // Relatifs : la plage de l'instance aura changé à la restauration.
+        deplacer(nom, valeur, |id| relatif(id, base, &mut noeud.remplaces));
         liste.push(Attribut {
             name: String::from_utf8_lossy(nom).into_owned(),
             value: BASE64.encode(valeur),
@@ -193,7 +194,7 @@ pub(crate) fn depend_de_la_plage(attribut: &Attribut) -> bool {
 
 /// Faux pour ce que le noyau pose pour lui-même : étiquettes SELinux, sceaux
 /// IMA, notes d'overlayfs. Ailleurs, cela n'a pas de sens ou est refusé.
-fn utile(nom: &[u8]) -> bool {
+pub(crate) fn attribut_utile(nom: &[u8]) -> bool {
     nom == CAPACITES
         || DROITS.contains(&nom)
         || ![&b"security."[..], b"system.", b"trusted.overlay."]
@@ -201,12 +202,11 @@ fn utile(nom: &[u8]) -> bool {
             .any(|p| nom.starts_with(p))
 }
 
-/// Rend relatifs les propriétaires écrits dans la valeur : la plage de
-/// l'instance aura changé à la restauration.
-fn deplacer(nom: &[u8], valeur: &mut [u8], base: u32, remplaces: &mut u64) {
+/// Change les propriétaires écrits dans la valeur d'un attribut.
+fn deplacer(nom: &[u8], valeur: &mut [u8], mut changer: impl FnMut(u32) -> u32) {
     let mut changer = |id: &mut [u8]| {
         if let Ok(lu) = <[u8; 4]>::try_from(&*id) {
-            id.copy_from_slice(&relatif(u32::from_le_bytes(lu), base, remplaces).to_le_bytes());
+            id.copy_from_slice(&changer(u32::from_le_bytes(lu)).to_le_bytes());
         }
     };
     if DROITS.contains(&nom) {
@@ -221,4 +221,15 @@ fn deplacer(nom: &[u8], valeur: &mut [u8], base: u32, remplaces: &mut u64) {
         // Version 3 : le root pour qui la capacité vaut est à la fin.
         changer(&mut valeur[20..]);
     }
+}
+
+/// Remet les propriétaires d'un attribut dans une plage : `id` traduit chacun.
+pub(crate) fn vers_la_plage(nom: &[u8], valeur: &mut Vec<u8>, id: impl Fn(u32) -> u32) {
+    // Version 2 : la capacité vaudrait pour le root de l'hôte. Celui de
+    // l'instance se nomme en version 3.
+    if nom == CAPACITES && valeur.len() == 20 && valeur[3] == 2 && id(0) != 0 {
+        valeur[3] = 3;
+        valeur.extend([0; 4]);
+    }
+    deplacer(nom, valeur, id);
 }

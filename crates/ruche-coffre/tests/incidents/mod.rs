@@ -7,27 +7,6 @@ use std::sync::Mutex;
 
 use super::*;
 
-/// Dossier où monter quelque chose, démonté à la fin.
-struct Monte(PathBuf);
-
-impl Monte {
-    fn tmpfs(ici: &Path) -> Self {
-        fs::create_dir_all(ici).unwrap();
-        let s = Command::new("mount")
-            .args(["-t", "tmpfs", "essai"])
-            .arg(ici)
-            .status();
-        assert!(s.unwrap().success(), "mount demande root");
-        Monte(ici.to_owned())
-    }
-}
-
-impl Drop for Monte {
-    fn drop(&mut self) {
-        let _ = Command::new("umount").arg(&self.0).status();
-    }
-}
-
 /// Petit programme Python qui fait ce que Rust ne fait pas sans `unsafe`. Il
 /// avance d'une étape à chaque ligne reçue, et répond quand elle est faite.
 struct Python(Child, ChildStdin, BufReader<ChildStdout>);
@@ -370,36 +349,85 @@ fn hard_links_come_back_linked() {
     );
 }
 
-#[test]
-fn lost_or_cut_packs_are_sent_again() {
-    let essai = Essai::new();
-    let v = volume(&essai);
+/// Copie 40 Mo sans motif, puis perd un paquet de données et en coupe un autre
+/// à `reste` octets.
+fn abimer(essai: &Essai, v: &Path, reste: u64) -> Instantane {
     fs::write(v.join("a"), hasard(40_000_000, 23)).unwrap();
     let mut depot = essai.creer();
-    let premier = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
+    let i = copier(&mut depot, v, &choix(&[], &[])).unwrap();
     drop(depot);
-    // Un paquet perdu, un coupé. Restent un de données et celui des arbres.
+    // Restent un paquet de données et celui des arbres.
     let mut paquets = essai.fichiers("data");
     paquets.sort_by_key(|p| fs::metadata(p).unwrap().len());
     assert_eq!(paquets.len(), 4);
     fs::remove_file(&paquets[3]).unwrap();
     let f = File::options().write(true).open(&paquets[2]).unwrap();
-    f.set_len(1000).unwrap();
+    f.set_len(reste).unwrap();
     assert!(!essai.restic(&["check"]).status.success());
+    i
+}
+
+#[test]
+fn lost_or_cut_packs_are_sent_again() {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    let premier = abimer(&essai, &v, 1000);
     let mut depot = essai.ouvrir().unwrap();
     let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
-    drop(depot);
     assert!(i.complet && i.nouveaux > 30_000_000, "{i:?}");
     assert!(i.alertes[0].contains("2 paquets"), "{i:?}");
+    // La suivante n'a rien à renvoyer, mais le dit encore : rien n'est réparé.
+    let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
+    assert!(i.alertes[0].contains("2 paquets"), "{i:?}");
+    assert_eq!(i.nouveaux, 0);
+    drop(depot);
+    assert!(!essai.restic(&["check"]).status.success());
+    essai.restic_ok(&["repair", "index"]);
     // L'ancienne copie est réparée aussi : ses fichiers sont encore là.
     verifier(&essai);
     let a = fs::read(v.join("a")).unwrap();
     for id in [premier.id, i.id] {
         assert!(essai.restic_ok(&["dump", &id.to_string(), "/data/a"]) == a);
     }
-    // Et la suivante n'a plus rien à signaler.
     let i = copier(&mut essai.ouvrir().unwrap(), &v, &choix(&[], &[])).unwrap();
     assert_eq!((i.alertes.len(), i.nouveaux), (0, 0));
+}
+
+/// Le fichier a disparu du service : le début du paquet coupé est tout ce qui
+/// en reste, une copie ne doit pas le faire oublier.
+#[test]
+fn whole_blobs_of_a_cut_pack_are_never_dropped() {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    abimer(&essai, &v, 10_000_000);
+    fs::remove_file(v.join("a")).unwrap();
+    fs::write(v.join("b"), "autre").unwrap();
+    let liste = String::from_utf8(essai.restic_ok(&["list", "blobs"])).unwrap();
+    let ids: Vec<Empreinte> = liste
+        .lines()
+        .filter_map(|l| Empreinte::lire(l.strip_prefix("data ")?))
+        .collect();
+    let lisibles = |depot: &Depot| -> Vec<Empreinte> {
+        let bons = ids.iter().filter(|id| depot.prendre(id).is_ok());
+        bons.copied().collect()
+    };
+    let mut depot = essai.ouvrir().unwrap();
+    let avant = lisibles(&depot);
+    assert!(avant.len() > 3 && avant.len() < ids.len());
+    let index = essai.fichiers("index");
+    Copie::commencer(&mut depot, origine())
+        .unwrap()
+        .abandonner();
+    assert_eq!(lisibles(&depot), avant);
+    drop(depot);
+    let mut depot = essai.ouvrir().unwrap();
+    assert_eq!(lisibles(&depot), avant);
+    assert_eq!(essai.fichiers("index"), index);
+    // La copie abandonnée n'a prévenu personne : la suivante le fait.
+    let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
+    assert!(i.alertes[0].contains("2 paquets"), "{i:?}");
+    drop(depot);
+    assert_eq!(lisibles(&essai.ouvrir().unwrap()), avant);
 }
 
 #[test]

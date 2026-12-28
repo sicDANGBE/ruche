@@ -38,7 +38,9 @@ pub struct Instantane {
     /// Leurs noms, `volume/chemin`, et ceux des dossiers dont la liste bougeait
     /// encore au second passage. Les premiers seulement s'il y en a trop.
     pub changes_pendant: Vec<String>,
-    /// Faux s'il manque quelque chose : voir `non_copies`.
+    /// Faux si quelque chose n'a pas pu être lu : voir `non_copies`. Un fichier
+    /// déplacé pendant les deux passages peut manquer aussi : cela, seul
+    /// `changes_pendant` le dit, par le nom du dossier.
     pub complet: bool,
     /// Nombre de fichiers et de dossiers qui n'ont pas pu être copiés. Un
     /// dossier compte pour un, avec tout son contenu.
@@ -47,11 +49,12 @@ pub struct Instantane {
     pub non_copies: Vec<NonCopie>,
     /// Propriétaires hors de la plage de l'instance, rangés comme « personne ».
     pub remplaces: u64,
-    /// Ce qui n'allait pas dans le dépôt, et ce qui a été fait : à montrer.
+    /// Ce qui n'allait pas dans le dépôt ou pendant la copie, et ce qui a été
+    /// fait : à montrer.
     pub alertes: Vec<String>,
 }
 
-/// Fichier ou dossier absent d'une copie.
+/// Fichier ou dossier absent d'une copie, ou d'une restauration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NonCopie {
     /// `volume/chemin`.
@@ -205,6 +208,16 @@ impl Instantane {
 }
 
 impl Depot {
+    /// La copie `id`, et l'arbre de sa racine.
+    pub(crate) fn instantane(&self, id: &str) -> Result<(Instantane, Empreinte), CoffreError> {
+        let absente = || CoffreError::CopieAbsente(id.to_owned());
+        let nom = Empreinte::lire(id).ok_or_else(absente)?;
+        let json = self.instantane_json(&nom)?.ok_or_else(absente)?;
+        let (instantane, precedent) = Instantane::lire(nom, &json)
+            .ok_or_else(|| CoffreError::Altere(format!("snapshots/{nom}")))?;
+        Ok((instantane, precedent.arbre))
+    }
+
     /// Toutes les copies du dépôt. Un instantané abîmé est ignoré, et nommé à
     /// part.
     pub fn instantanes(&self) -> Result<Copies, CoffreError> {

@@ -48,6 +48,8 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// Les dates du noyau avancent par pas de quelques millisecondes : un dossier
 /// changé depuis moins que cela peut encore changer sans que sa date bouge.
 const PAS_DU_NOYAU: Duration = Duration::from_millis(20);
+/// Dossiers d'un volume dont on garde la date, au plus : 50 Mio.
+const MAX_DOSSIERS: usize = 1_000_000;
 
 /// D'où vient une copie.
 #[derive(Debug, Clone)]
@@ -95,9 +97,9 @@ pub struct Copie<'d> {
     chemins: Vec<String>,
     exclus: Vec<String>,
     base_uid: u32,
-    /// Dates des dossiers copiés du volume courant, par inode, prises avant de
+    /// Date des dossiers copiés du volume courant, par inode, prise avant de
     /// les lister.
-    dossiers: HashMap<u64, Dates>,
+    dossiers: HashMap<u64, Date>,
     compte: Compte,
     flux: u64,
     /// `ajoutes` du dépôt au départ.
@@ -112,6 +114,7 @@ pub struct Copie<'d> {
     /// Octets gardés par les dossiers ouverts, du volume au dossier courant.
     retenus: usize,
     max_arbre: usize,
+    max_dossiers: usize,
     /// Une étape a échoué : finir donnerait une copie incomplète.
     ratee: bool,
 }
@@ -125,7 +128,8 @@ impl fmt::Debug for Copie<'_> {
     }
 }
 
-type Dates = [(i64, i32); 2];
+/// `ctime` : elle change avec la liste d'un dossier, et personne ne la choisit.
+type Date = (i64, i32);
 
 /// Compteurs qui reviennent en arrière quand un dossier est abandonné ou relu.
 #[derive(Debug, Clone, Copy, Default)]
@@ -134,17 +138,19 @@ struct Compte {
     octets: u64,
     sautes: u64,
     remplaces: u64,
+    /// Dossiers de trop pour `dossiers`.
+    non_suivis: u64,
 }
 
 /// Liste bornée, et son vrai nombre.
-struct Noms<T> {
-    total: u64,
+pub(crate) struct Noms<T> {
+    pub(crate) total: u64,
     place: usize,
-    noms: Vec<T>,
+    pub(crate) noms: Vec<T>,
 }
 
 impl<T> Noms<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Noms {
             total: 0,
             place: PLACE_NOMS,
@@ -152,7 +158,7 @@ impl<T> Noms<T> {
         }
     }
 
-    fn ajouter(&mut self, nom: T, taille: usize) {
+    pub(crate) fn ajouter(&mut self, nom: T, taille: usize) {
         self.total += 1;
         if let Some(reste) = self.place.checked_sub(taille) {
             self.place = reste;
@@ -208,6 +214,7 @@ impl<'d> Copie<'d> {
             abimes,
             retenus: 0,
             max_arbre: MAX_ARBRE,
+            max_dossiers: MAX_DOSSIERS,
             ratee: false,
         })
     }
@@ -314,7 +321,8 @@ impl<'d> Copie<'d> {
         if self.paquets > 0 {
             alertes.push(format!(
                 "{} paquets perdus ou coupés sur le disque de sauvegarde : ce qui est encore dans \
-                 le service a été renvoyé, d'anciennes copies peuvent rester abîmées",
+                 le service a été renvoyé, d'anciennes copies peuvent rester abîmées ; cette \
+                 alerte revient tant que le dépôt n'est pas réparé",
                 self.paquets
             ));
         }
@@ -322,6 +330,13 @@ impl<'d> Copie<'d> {
             alertes.push(format!(
                 "{} arbres abîmés ou absents du dépôt : tout a été relu dessous, puis réécrit",
                 self.arbres
+            ));
+        }
+        if self.compte.non_suivis > 0 {
+            alertes.push(format!(
+                "plus de {} dossiers dans un volume : {} n'ont pas été contrôlés après leur \
+                 copie, un fichier déplacé pendant ce temps peut manquer sans être signalé",
+                self.max_dossiers, self.compte.non_suivis
             ));
         }
         if let Some(premier) = self.abimes.first() {
@@ -501,7 +516,7 @@ impl<'d> Copie<'d> {
         };
         match self.dossiers.remove(&inode(&stat)) {
             None => return,
-            Some(avant) if avant != dates(&stat) => noter(&mut self.changes, chemin),
+            Some(avant) if avant != dates(&stat)[1] => noter(&mut self.changes, chemin),
             Some(_) => {}
         }
         let mut noms = lister(fd).unwrap_or_default();
@@ -602,9 +617,19 @@ impl<'d> Copie<'d> {
     ) -> Result<Box<Noeud>, CoffreError> {
         let illisible = |e: Errno| illisible(chemin)(e.into());
         let (mut noeud, stat) = self.description(fd, nom, Genre::Dossier, illisible)?;
-        self.dossiers.insert(inode(&stat), dates_sures(&stat));
+        self.suivre_dossier(&stat);
         noeud.subtree = Some(self.arbre(fd, chemin, ancien, niveau)?);
         Ok(noeud)
+    }
+
+    /// Garde la date d'un dossier, pour savoir à la fin si sa liste a bougé.
+    fn suivre_dossier(&mut self, stat: &Stat) {
+        let (cle, date) = (inode(stat), date_sure(stat));
+        if self.dossiers.len() < self.max_dossiers || self.dossiers.contains_key(&cle) {
+            self.dossiers.insert(cle, date);
+        } else {
+            self.compte.non_suivis += 1;
+        }
     }
 
     /// Copie le contenu d'un dossier et rend son arbre.
@@ -1059,21 +1084,20 @@ fn inode(stat: &Stat) -> u64 {
     stat.st_ino as u64
 }
 
-/// Dates d'un dossier, ou des dates impossibles s'il vient de changer : une
-/// autre modification dans le même pas de l'horloge ne se verrait pas.
-fn dates_sures(stat: &Stat) -> Dates {
-    let lues = dates(stat);
-    let (s, n) = lues[1];
+/// Date d'un dossier, ou une date impossible s'il vient de changer : une autre
+/// modification dans le même pas de l'horloge ne se verrait pas.
+fn date_sure(stat: &Stat) -> Date {
+    let (s, n) = dates(stat)[1];
     let change = Timestamp::new(s, n).map(SystemTime::from);
     let recent = change.is_ok_and(|c| {
         SystemTime::now()
             .duration_since(c)
             .map_or(true, |age| age < PAS_DU_NOYAU)
     });
-    if recent { [(0, -1); 2] } else { lues }
+    if recent { (0, -1) } else { (s, n) }
 }
 
-fn vrai_nom(nom: &str) -> bool {
+pub(crate) fn vrai_nom(nom: &str) -> bool {
     !matches!(nom, "" | "." | "..") && !nom.contains(['/', '\0'])
 }
 
@@ -1090,7 +1114,7 @@ fn refus(chemin: &str, raison: &'static str) -> CoffreError {
     }
 }
 
-fn texte(chemin: &[u8]) -> String {
+pub(crate) fn texte(chemin: &[u8]) -> String {
     String::from_utf8_lossy(chemin).into_owned()
 }
 
@@ -1138,6 +1162,31 @@ mod tests {
                 if cause.kind() == io::ErrorKind::NotFound),
             "{r:?}"
         );
+    }
+
+    #[test]
+    fn too_many_folders_to_follow_are_reported() {
+        let v = std::env::temp_dir().join(format!("ruche-coffre-table-{}", std::process::id()));
+        for n in 0..10 {
+            fs::create_dir_all(v.join(n.to_string())).unwrap();
+        }
+        fs::write(v.join("9/f"), "x").unwrap();
+        std::thread::sleep(PAS_DU_NOYAU * 2);
+        let mut depot = Depot::creer(Arc::new(Memoire::default()), "secret").unwrap();
+        // Onze dossiers avec le volume, tous copiés dans les deux cas.
+        for (max, alertes) in [(11, 0), (4, 1)] {
+            let mut copie = Copie::commencer(&mut depot, origine()).unwrap();
+            copie.max_dossiers = max;
+            let racine = File::open(&v).unwrap().into();
+            copie.dossier(racine, "data", &Choix::default()).unwrap();
+            let i = copie.finir().unwrap();
+            assert!(i.complet && i.octets == 1, "{i:?}");
+            assert_eq!(i.alertes.len(), alertes, "{i:?}");
+            if let Some(a) = i.alertes.first() {
+                assert!(a.contains("4 dossiers") && a.contains(": 7 n'ont"), "{a}");
+            }
+        }
+        fs::remove_dir_all(&v).unwrap();
     }
 
     #[test]
