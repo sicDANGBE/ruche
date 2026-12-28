@@ -14,9 +14,10 @@ use openraft::storage::{
     RaftStateMachine,
 };
 use openraft::{BasicNode, EntryPayload, OptionalSend};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 
+use crate::niveau;
 use crate::store::{Applied, Command, Snapshot, Store};
 
 impl fmt::Display for Command {
@@ -356,6 +357,45 @@ pub struct StateMachine {
     pub(crate) disk: Arc<Disk>,
 }
 
+/// Vide le journal et met `contenu` à sa place, comme un instantané pris à
+/// `dernier` dans un cluster dont `id` est le seul votant.
+fn remplacer(
+    tx: &WriteTransaction,
+    id: u64,
+    dernier: LogIdOf<TypeConfig>,
+    contenu: &Snapshot,
+    plus: &[(&str, Vec<u8>)],
+) -> io::Result<()> {
+    let moi = BTreeMap::from([(id, BasicNode::default())]);
+    let seul = openraft::Membership::new(vec![BTreeSet::from([id])], moi);
+    let seul = seul.map_err(io_err)?;
+    let meta = SnapshotMetaOf::<TypeConfig> {
+        last_log_id: Some(dernier),
+        last_membership: StoredMembershipOf::<TypeConfig>::new(Some(dernier), seul),
+    };
+    let instantane = StoredSnapshot {
+        meta,
+        data: enc(contenu)?,
+    };
+    let mut log = tx.open_table(LOG).map_err(io_err)?;
+    log.retain(|_, _| false).map_err(io_err)?;
+    let mut t = tx.open_table(META).map_err(io_err)?;
+    let niveau = niveau::lire(contenu.blob(niveau::BLOB));
+    // Celui d'avant a pu être poussé au plus haut.
+    let mandat = VoteOf::<TypeConfig>::new(dernier.leader_id.term, id);
+    let ecrits = [
+        ("snapshot", enc(&instantane)?),
+        ("last_purged", enc(&dernier)?),
+        ("committed", enc(&Some(dernier))?),
+        (META_NIVEAU, enc(&niveau)?),
+        ("vote", enc(&mandat)?),
+    ];
+    for (cle, v) in ecrits.iter().chain(plus) {
+        t.insert(*cle, v.as_slice()).map_err(io_err)?;
+    }
+    Ok(())
+}
+
 impl StateMachine {
     fn niveau(&self) -> io::Result<u32> {
         let s = self.store.read();
@@ -407,7 +447,7 @@ impl StateMachine {
         let db = self.disk.db();
         let tx = db.begin_write().map_err(io_err)?;
         {
-            let mut log = tx.open_table(LOG).map_err(io_err)?;
+            let log = tx.open_table(LOG).map_err(io_err)?;
             let suite = avant.map_or(0, |l| l.index + 1);
             for row in log.range(suite..).map_err(io_err)? {
                 let (_, v) = row.map_err(io_err)?;
@@ -420,31 +460,35 @@ impl StateMachine {
             for c in cmds {
                 contenu.appliquer(c);
             }
-            let moi = BTreeMap::from([(id, BasicNode::default())]);
-            let seul = openraft::Membership::new(vec![BTreeSet::from([id])], moi);
-            let seul = seul.map_err(io_err)?;
-            let meta = SnapshotMetaOf::<TypeConfig> {
-                last_log_id: dernier,
-                last_membership: StoredMembershipOf::<TypeConfig>::new(dernier, seul),
-            };
-            let instantane = StoredSnapshot {
-                meta,
-                data: enc(&contenu.snapshot())?,
-            };
-            let mandat = dernier.map_or(0, |l| l.leader_id.term);
-            log.retain(|_, _| false).map_err(io_err)?;
-            let mut t = tx.open_table(META).map_err(io_err)?;
-            for (cle, v) in [
-                ("snapshot", enc(&instantane)?),
-                ("last_purged", enc(&dernier.ok_or_else(vide)?)?),
-                ("committed", enc(&dernier)?),
-                (META_NIVEAU, enc(&contenu.niveau())?),
-                // Celui du cluster perdu a pu être poussé au plus haut.
-                ("vote", enc(&VoteOf::<TypeConfig>::new(mandat, id))?),
-            ] {
-                t.insert(cle, v.as_slice()).map_err(io_err)?;
+        }
+        remplacer(&tx, id, dernier.ok_or_else(vide)?, &contenu.snapshot(), &[])?;
+        tx.commit().map_err(io_err)?;
+        self.disk.commits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Remplace l'état sur disque par `contenu`, avec `id` pour seul votant ;
+    /// `plus` va dans `meta`. Une seule transaction, comme [`StateMachine::repartir`].
+    pub(crate) fn installer(
+        &self,
+        id: u64,
+        plus: &[(&str, Vec<u8>)],
+        contenu: &Snapshot,
+    ) -> io::Result<()> {
+        let meta = self.meta.read();
+        let mut dernier = meta
+            .map_err(|_| io::Error::other("verrou empoisonné"))?
+            .last_applied;
+        let db = self.disk.db();
+        let tx = db.begin_write().map_err(io_err)?;
+        {
+            let log = tx.open_table(LOG).map_err(io_err)?;
+            if let Some((_, v)) = log.last().map_err(io_err)? {
+                dernier = Some(dec::<EntryOf<TypeConfig>>(v.value())?.log_id);
             }
         }
+        let dernier = dernier.ok_or_else(|| io::Error::other("ce nœud n'a jamais démarré"))?;
+        remplacer(&tx, id, dernier, contenu, plus)?;
         tx.commit().map_err(io_err)?;
         self.disk.commits.fetch_add(1, Ordering::Relaxed);
         Ok(())

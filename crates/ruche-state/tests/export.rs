@@ -1,6 +1,9 @@
 //! État exporté pour une sauvegarde : il revient identique, ou pas du tout.
 
-use ruche_state::{Bus, Command, NIVEAU, Options, Snapshot, StateError, StateNode, Store};
+use ruche_state::{
+    Applied, Bus, Command, Forme, Local, NIVEAU, Options, Snapshot, StateError, StateNode, Store,
+    VolumeKey,
+};
 use serde_json::{Value, json};
 
 fn octets(h: &str) -> Vec<u8> {
@@ -172,4 +175,125 @@ fn audit_heads_of_one_machine_can_be_forgotten() {
     s.restore(e);
     assert_eq!(s.audit_head(), None);
     assert!(s.blob("cluster/audit/1").is_none() && s.blob("cluster/audit/2").is_some());
+}
+
+/// L'état de référence, qui accepte encore des ordres non signés.
+fn sans_signature() -> Store {
+    let mut s = rejouer(JOURNAUX[1]).0;
+    let mut e = s.snapshot();
+    e.poser("cluster/signe", None);
+    s.restore(e);
+    s
+}
+
+async fn ouvrir(d: &std::path::Path) -> StateNode {
+    let dossier = d.join("state");
+    let n = StateNode::open(&dossier, 1, Options::default());
+    n.await.unwrap()
+}
+
+/// Un état lu dans une copie remplace celui d'un serveur neuf : révisions, jetons
+/// et données tels quels, avant et après un redémarrage.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_node_takes_over_an_exported_state() {
+    let v = VolumeKey {
+        namespace: "m".parse().unwrap(),
+        service: "base".parse().unwrap(),
+        volume: "v".parse().unwrap(),
+    };
+    let mut s = sans_signature();
+    for _ in 0..3 {
+        s.apply(Command::BumpFence { volume: v.clone() });
+    }
+    let copie = s.snapshot().exporter();
+    for (id, forme) in [
+        (1, Forme::Seule),
+        (3, Forme::Seule),
+        (3, Forme::Cluster { temoin: false }),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let n = ouvrir(d.path()).await;
+        let reste = Command::PutBlob {
+            key: "du-serveur-neuf".into(),
+            value: vec![1],
+        };
+        n.write(reste).await.unwrap();
+        let etat = Snapshot::importer(&copie).unwrap();
+        n.installer(id, forme, etat).await.unwrap();
+        assert_eq!(n.exporter(), copie, "{id} {forme:?}");
+        let vue = n.vue().unwrap();
+        assert_eq!((vue.id, vue.forme), (id, forme));
+        n.shutdown().await;
+
+        let n = ouvrir(d.path()).await;
+        n.wait_applied(std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(n.exporter(), copie, "{id} {forme:?} : relancé");
+        let vue = n.vue().unwrap();
+        assert_eq!((vue.id, vue.forme), (id, forme));
+        // La suite continue celle de l'ancien serveur.
+        let r = n.write(Command::BumpFence { volume: v.clone() }).await;
+        assert_eq!(r.unwrap(), Applied::Fence { epoch: 4 });
+        let avant = s.snapshot();
+        let objet = avant.objets().next().unwrap().clone();
+        let r = n.write(Command::Put(Box::new(objet))).await.unwrap();
+        let revision = s.revision() + 1;
+        assert_eq!(r, Applied::Put { revision });
+        // Une machine déjà dans un cluster garde son état.
+        if forme != Forme::Seule {
+            let avant = n.exporter();
+            let r = n.installer(1, Forme::Seule, Snapshot::default()).await;
+            assert!(r.is_err());
+            assert_eq!(n.exporter(), avant);
+        }
+        n.shutdown().await;
+    }
+}
+
+/// Les jetons propres à la machine suivent aussi, sans jamais reculer.
+#[test]
+fn volume_epochs_are_raised_never_lowered() {
+    let d = tempfile::tempdir().unwrap();
+    let v = |nom: &str| VolumeKey {
+        namespace: "m".parse().unwrap(),
+        service: nom.parse().unwrap(),
+        volume: "v".parse().unwrap(),
+    };
+    let l = Local::ouvrir(d.path(), &Store::new(Bus::new(1))).unwrap();
+    for _ in 0..5 {
+        l.epoque_suivante(&v("ici")).unwrap();
+    }
+    let copie = [("m/ici/v".to_owned(), 2), ("m/base/v".to_owned(), 7)];
+    l.relever_epoques(&copie.into()).unwrap();
+    assert_eq!(l.epoque(&v("ici")).unwrap(), 5);
+    assert_eq!(l.epoque_suivante(&v("base")).unwrap(), 8);
+}
+
+/// Change avec tout ce qu'une copie de l'état devrait reprendre, et seulement
+/// avec cela.
+#[test]
+fn the_mark_ignores_what_moves_by_itself() {
+    let blob = |k: &str| Command::PutBlob {
+        key: k.into(),
+        value: vec![1],
+    };
+    let mut s = sans_signature();
+    let marque = |s: &Store| s.marque(|k| k.starts_with("a-part/"));
+    let avant = marque(&s);
+    for k in [
+        "cluster/audit/1",
+        "cluster/barriere/1",
+        "cluster/suite/1",
+        "a-part/x",
+    ] {
+        s.apply(blob(k));
+    }
+    s.apply(Command::AuditHead {
+        seq: 9,
+        hash: [9; 32],
+    });
+    assert_eq!(marque(&s), avant);
+    s.apply(blob("proxy/acme/exemple.org"));
+    assert_ne!(marque(&s), avant);
 }

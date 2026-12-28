@@ -105,6 +105,20 @@ impl Local {
         .collect()
     }
 
+    /// Reprend les jetons d'une autre machine ([`Local::epoques`]) : le prochain
+    /// de chaque volume dépassera les siens. Aucun ne recule.
+    pub fn relever_epoques(&self, epoques: &BTreeMap<String, u64>) -> io::Result<()> {
+        let tx = self.0.begin_write().map_err(io_err)?;
+        {
+            let mut t = tx.open_table(EPOQUES).map_err(io_err)?;
+            for (k, n) in epoques {
+                let ici = t.get(k.as_str()).map_err(io_err)?.map_or(0, |n| n.value());
+                t.insert(k.as_str(), ici.max(*n)).map_err(io_err)?;
+            }
+        }
+        tx.commit().map_err(io_err)
+    }
+
     /// Jeton d'isolement neuf : les instances d'avant n'écrivent plus.
     pub fn epoque_suivante(&self, v: &VolumeKey) -> io::Result<u64> {
         let tx = self.0.begin_write().map_err(io_err)?;

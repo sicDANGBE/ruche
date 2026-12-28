@@ -185,6 +185,13 @@ pub fn a_une_copie(state: &Store) -> bool {
 }
 
 /// Clés de projet et de copie de cet état.
+/// Vrai si la donnée `blob` est la clé de copie de `machine`, ou sa marque : elle
+/// n'entre pas dans les copies de l'état.
+pub fn hors_copie(blob: &str, machine: u64) -> bool {
+    let propre = copie_blob(machine);
+    blob == propre || blob == neuve(&propre)
+}
+
 fn cles_enveloppees(etat: &Snapshot) -> Vec<String> {
     let mut cles = [etat.cles(NSKEY), etat.cles(COPIE)].concat();
     cles.retain(|k| etat.blob(k).is_some_and(|b| !b.is_empty()));
@@ -574,14 +581,15 @@ impl Keyring {
     /// même après un `ruche rekey`. La clé de copie elle-même n'y est pas, elle est
     /// dans `ruche.cle`. [`depuis_copie`] fait l'inverse.
     pub fn pour_copie(&self, machine: u64, depot: u64) -> Result<Snapshot, String> {
-        // Avant l'état : le prendre d'abord bloquerait un lecteur.
-        let masters = self.masters().clone();
-        let mut etat = {
+        let (masters, mut etat) = {
+            // Avant l'état : le prendre d'abord bloquerait un lecteur. Gardé jusqu'au
+            // bout : un `ruche rekey` ne passe pas entre les clés et l'état.
+            let masters = self.masters();
             let state = self.state.read();
             if numero(&state, machine) != depot {
                 return Err("la clé des copies vient d'être renouvelée".into());
             }
-            state.snapshot()
+            (masters.clone(), state.snapshot())
         };
         let ouvre = |k: &str, w: &WrappedKey| {
             let m = masters.iter().find(|m| ruche_secrets::opens(m, w));
@@ -1299,6 +1307,36 @@ pub(crate) mod tests {
             let name = ns(&format!("n{n}"));
             assert!(e.ring.keys(&name).is_some(), "clé de {name} perdue");
         }
+    }
+
+    /// Les clés et l'état d'une copie sont du même instant : personne ne change la
+    /// liste des clés tant que l'état n'est pas pris.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copied_state_and_its_keys_are_read_together() {
+        let e = Env::new().await;
+        let depot = e.ring.copie(1).await.unwrap().numero;
+        let attendre = || std::thread::sleep(std::time::Duration::from_millis(200));
+        let copie = {
+            // Une écriture qui attend ce lecteur fait attendre les suivants.
+            let _lecteur = e.state.read();
+            let state = e.state.clone();
+            tokio::spawn(async move {
+                let ordre = Command::PutBlob {
+                    key: "x".into(),
+                    value: vec![1],
+                };
+                state.write(ordre).await.unwrap();
+            });
+            attendre();
+            let ring = e.ring.clone();
+            let copie = std::thread::spawn(move || ring.pour_copie(1, depot));
+            attendre();
+            assert!(!copie.is_finished(), "l'état n'est pas encore pris");
+            assert!(e.ring.masters.try_write().is_err());
+            copie
+        };
+        copie.join().unwrap().unwrap();
+        assert!(e.ring.masters.try_write().is_ok());
     }
 
     fn plantages(ring: &Keyring) -> (bool, u32) {

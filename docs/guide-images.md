@@ -70,8 +70,8 @@ partagées sur le disque.
 
 - L'image reste **sur ce nœud** et ne sert qu'au **namespace donné** (`R0830` pour
   un autre). Sur un autre nœud, la même commande redonne la même référence. Si le
-  magasin d'images est perdu, relancez-la (`R0831`). Ses corrections sont aussi dans les
-  [copies de l'état de Ruche](guide-sauvegarde.md#létat-de-ruche).
+  magasin d'images est perdu, relancez-la (`R0831`). Elle est aussi dans les
+  [copies de l'état de Ruche](guide-sauvegarde.md#létat-de-ruche), sauf ses couches d'origine.
 - **Essayez l'image avant la mise en service** quand son utilisateur a changé :
   l'application n'a plus les droits de root. Sans `--user`, Ruche prend le
   propriétaire des dossiers de données de l'image (`postgres` pour PostgreSQL), ou

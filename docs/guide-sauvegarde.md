@@ -34,15 +34,16 @@ sudo ruche sauvegarde lancer base -n maison/site    # un seul service
 
 Sans rien nommer, `ruche sauvegarde lancer` copie aussi, sous le nom `ruche/machine`, de quoi
 remonter ce serveur ailleurs. Il va sur **chaque** disque de sauvegarde de cette machine, avant
-les services (bases de données d'abord), et encore après eux si un objet a changé entre-temps.
+les services (bases de données d'abord), et encore après eux si un objet, un certificat ou une clé a
+changé entre-temps.
 
 | Dans la copie | Pas dans la copie |
 |---|---|
 | tous vos objets, les secrets, les certificats HTTPS, le registre du cluster | la clé maître : gardez vos parts |
 | l'identité de cette machine, les plages d'uid de vos projets | les données des services : elles ont leurs propres copies |
-| les options de `ruche server` (ports, miroirs, ACME) | les journaux des services, les sessions de débogage |
+| les options de `ruche server` (ports, miroirs, ACME, cgroup) | les journaux des services, les sessions de débogage |
 | la fin du journal d'audit : 1000 lignes, 1 Mio au plus | le journal d'audit entier |
-| les corrections de vos images `local/…` employées ou déclarées | leurs couches d'origine et les autres images : le registre les redonne |
+| vos images `local/…` déclarées ou employées, et leur version précédente | les autres images : le registre les redonne |
 
 - Les secrets y restent chiffrés, sous une clé que 2 parts et le `ruche.cle` du disque ouvrent.
   Une copie d'avant un [`ruche rekey`](#après-un-ruche-rekey) s'ouvre avec les parts du
@@ -51,7 +52,14 @@ les services (bases de données d'abord), et encore après eux si un objet a cha
 - Une machine témoin ne copie pas l'état : elle n'ouvre aucun secret. Déclarez un disque sur une
   machine de confiance.
 - Un service `machine` d'un projet `ruche` n'est pas copié (`R1724`) : ce nom est pris.
-- Une image `local/…` tirée d'une image que son registre a supprimée ne reviendra pas.
+- **`image … non rendable sans le registre de …`** : Ruche ne garde pas l'archive des couches
+  qu'il tire d'un registre. Une image `local/…` part donc sans celles de son image d'origine, et
+  la copie le signale (`⚠`) avec leurs noms. Tant que ce registre donne encore l'image d'origine,
+  elles pourront être tirées de nouveau ; sinon, l'image ne reviendra pas.
+- Une image abîmée sur cette machine est écartée et nommée ; le reste de la copie est bon.
+- Dans un cluster, lancez la copie sur la machine qui porte les services : les autres n'ont pas
+  les images `local/…`, et le disent. « État peut-être ancien » : cette machine ne joint plus les
+  autres, elle copie ce qu'elle sait.
 
 ### Bases de données
 
