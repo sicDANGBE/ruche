@@ -97,7 +97,7 @@ Copie des traces de débogage vers un stockage S3, pour ce namespace et ses proj
 
 ## `service`
 
-Une application : une image, une seule instance.
+Une application : une image, en une ou plusieurs copies.
 
 - Vit dans : un projet, ou une équipe pour servir à tous ses projets
 - Dans Kubernetes : Deployment, StatefulSet, Service
@@ -141,6 +141,7 @@ La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 |---|---|---|---|
 | `node` | nom | aucun | machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, Ruche choisit celle qui a le plus de place, et en change si elle ne répond plus. Un service avec des volumes, lui, va sur le maître choisi et n'en bouge jamais seul : [guide du cluster](guide-cluster.md). |
 | `ailleurs` | `true` ou `false` | `false` | avec `node` : le service peut tourner sur une autre machine quand la sienne ne répond plus, ou n'a pas la place quand il est déclaré ; il y revient ensuite. Refusé avec des volumes. |
+| `copies` | entier | `1` | instances en marche ensemble, de 1 à 20. Les visites se partagent entre elles, et une mise à jour les remplace une par une. À laisser à 1 pour une application qui garde des sessions en mémoire ou lance ses propres tâches ; toujours 1 avec un volume. |
 | `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste, et un service d'une autre machine ou d'un autre projet n'en joint pas d'autre. |
 | `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. Sans lui, l'image décide. Le changer relance l'instance. |
 | `args` | commande | aucun | remplace le `CMD` de l'image. Sans lui, l'image décide. Le changer relance l'instance. |

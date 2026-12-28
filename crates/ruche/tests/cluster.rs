@@ -1175,6 +1175,9 @@ fn services_are_placed_on_a_chosen_machine() {
     for m in [&a, &b, &c] {
         jusqua("web sur c", || est_sur(m, "web", "c"));
     }
+    // Écrit avec le choix de sa machine, il garde ses versions.
+    let t = a.ok(&["historique", "web", "-n", "maison"]);
+    assert!(t.lines().count() >= 3, "{t}");
     let t = a.ok(&["status"]);
     assert!(t.contains("MACHINE") && !t.contains("ne répond pas"), "{t}");
     // Un témoin ne voit pas ce que font les autres.

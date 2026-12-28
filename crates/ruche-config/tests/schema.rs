@@ -20,6 +20,7 @@ fn complete(kind: Kind) -> Vec<DocumentMut> {
         format!(
             r#"namespace = "a/b"
 node = "h"
+copies = 1
 ports = [80]
 command = ["/a"]
 args = ["b"]
@@ -55,7 +56,9 @@ trace = { url = "https://s3.example/c", region = "d", identifiant = "e", secret 
         Kind::Service => vec![
             probe("http = \"/\", port = 80"),
             probe("tcp = true, port = 80"),
-            probe("exec = [\"/h\"]"),
+            probe("exec = [\"/h\"]")
+                .replace("copies = 1", "copies = 2")
+                .replace("[volumes]\nx = { path = \"/g\", size = \"1Gi\" }\n", ""),
             format!(
                 "namespace = \"a/b\"\nnode = \"h\"\nailleurs = true\nimage = {{ ref = \"{IMAGE}\" }}\nresources = {{ cpu = \"1\", memory = \"64Mi\" }}\nprobe = {{ tcp = true, port = 80 }}\n"
             ),

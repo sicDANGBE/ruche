@@ -116,6 +116,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-depuis-kubernetes.md#les-sondes).
 - `[demarrage]` dans un service : une sonde à part pour savoir quand l'application est prête, avec
   sa durée `max`. Au lancement, la sonde est essayée chaque seconde : un service prêt sert plus tôt.
+- **Plusieurs copies d'un service** : `copies = 2` partage les visites entre deux instances, et une
+  mise à jour les remplace une par une. Si une copie tombe, le proxy passe à l'autre. Pas pour un
+  service à volume. Elles sont toutes sur la même machine pour l'instant.
+  [Guide](docs/guide-demarrage.md#7-plusieurs-copies-et-retour-en-arrière).
+- **Revenir en arrière** : `ruche historique` montre les 5 dernières versions d'un service, et
+  `ruche revenir` remet la précédente.
 
 ### Changé
 
@@ -152,7 +158,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   plus ancienne. Dans un cluster, Ruche la refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
   `config`, `cles` d'une `personne`, `node` dans une déclaration, machine choisie par
   Ruche, `--ensemble`,
-  `[demarrage]`, `relance_apres`.
+  `[demarrage]`, `relance_apres`, `copies`.
 - Une application figée, qui était relancée après 30 secondes environ, l'est maintenant après
   5 minutes. Pour l'ancien comportement : `relance_apres = "0s"` dans `[probe]`.
 

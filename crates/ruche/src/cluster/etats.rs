@@ -34,9 +34,15 @@ fn memoire_d_essai() -> Option<u64> {
 
 /// Vrai si le service y est prêt, ou si elle ne lance aucun conteneur.
 pub(super) fn prete(s: &ServiceSpec, la_bas: &EtatMachine) -> bool {
+    pretes(s, la_bas, 1)
+}
+
+/// Vrai si ce nombre d'instances y sont prêtes, ou si elle ne lance aucun
+/// conteneur.
+fn pretes(s: &ServiceSpec, la_bas: &EtatMachine, combien: usize) -> bool {
     let nom = format!("{}/{}", s.namespace, s.name);
     let services = la_bas.services.as_ref();
-    services.is_none_or(|l| l.get(&nom).is_some_and(|v| v.ready > 0))
+    services.is_none_or(|l| l.get(&nom).is_some_and(|v| v.ready >= combien))
 }
 
 /// Vrai si la nouvelle machine a pris la suite, ou n'a rien à lancer.
@@ -48,7 +54,7 @@ fn arrive(etat: &Store, s: &ServiceSpec, la_bas: &EtatMachine) -> bool {
     if la_bas.revision.is_some_and(|r| Some(r) < ecrit) {
         return false;
     }
-    prete(s, la_bas) || etat.stopped(&s.namespace, &s.name).is_some()
+    pretes(s, la_bas, s.copies.max(1) as usize) || etat.stopped(&s.namespace, &s.name).is_some()
 }
 
 impl Cluster {
@@ -301,6 +307,12 @@ mod tests {
         assert!(!arrive(&etat, &s, &la_bas(None)), "pas encore vu");
         assert!(!arrive(&etat, &s, &la_bas(Some(0))), "démarre");
         assert!(arrive(&etat, &s, &la_bas(Some(1))));
+        let trois = ServiceSpec {
+            copies: 3,
+            ..s.clone()
+        };
+        assert!(!arrive(&etat, &trois, &la_bas(Some(2))), "il en manque une");
+        assert!(arrive(&etat, &trois, &la_bas(Some(3))));
         etat.apply(Command::stop(&s.namespace, &s.name, "alice"));
         assert!(arrive(&etat, &s, &la_bas(None)), "arrêté : rien à attendre");
     }

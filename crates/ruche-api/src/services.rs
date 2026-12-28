@@ -177,6 +177,7 @@ pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
                 "nom": k.name,
                 "connu": vues.connu,
                 "pretes": vues.pretes,
+                "copies": copies(o),
                 "instances": vues.instances,
                 "message": vues.message,
                 "arrete": state.stopped(&k.namespace, &k.name),
@@ -189,6 +190,13 @@ pub(crate) async fn overview(ctx: &ApiContext, id: &Identity) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn copies(o: &Object) -> u32 {
+    match o {
+        Object::Service(s) => s.copies,
+        _ => 1,
+    }
 }
 
 /// Un service, tel que le disent les machines qui le font tourner.
@@ -488,6 +496,16 @@ pub(crate) fn system_share(total: u64) -> u64 {
     (total / 10).clamp(256 << 20, 1 << 30)
 }
 
+/// Processeur que ce service peut demander, toutes copies comprises.
+pub(crate) fn cpu_promised_to(s: &ServiceSpec) -> u64 {
+    u64::from(s.resources.cpu.0).saturating_mul(s.copies.into())
+}
+
+/// Mémoire que ce service peut demander, toutes copies comprises.
+pub(crate) fn promised_to(s: &ServiceSpec) -> u64 {
+    s.resources.memory.0.saturating_mul(s.copies.into())
+}
+
 /// Les services lancés peuvent-ils demander ensemble plus que la machine n'a ?
 /// `state` a déjà la nouvelle déclaration ; dit seulement quand elle en promet davantage
 /// qu'`avant`. Un avertissement et non un refus : une limite n'est pas toujours atteinte.
@@ -509,7 +527,7 @@ pub(crate) fn overpromised(
         _ => ctx.operator.memory()?,
     };
     let before = match avant.get(&key(&new.namespace, &new.name)).map(|v| &v.value) {
-        Some(Object::Service(s)) => s.resources.memory.0,
+        Some(Object::Service(s)) => promised_to(s),
         _ => 0,
     };
     let mut others = 0u64;
@@ -522,10 +540,10 @@ pub(crate) fn overpromised(
             && places.de(state, s).and_then(|p| p.machine) == sur
             && state.stopped(&s.namespace, &s.name).is_none()
         {
-            others = others.saturating_add(s.resources.memory.0);
+            others = others.saturating_add(promised_to(s));
         }
     }
-    let wanted = new.resources.memory.0;
+    let wanted = promised_to(new);
     let promised = others.saturating_add(wanted);
     let share = system_share(total);
     let room = total.saturating_sub(share);

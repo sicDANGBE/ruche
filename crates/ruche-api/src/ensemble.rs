@@ -292,7 +292,7 @@ async fn planifier(
     let mut ordre: Vec<usize> = (0..lus.len()).collect();
     ordre.sort_by_key(|i| match &objets[*i] {
         Object::Namespace(n) => (0, n.path.segments().len() as u64),
-        Object::Service(s) if s.se_place() => (3, u64::MAX - s.resources.memory.0),
+        Object::Service(s) if s.se_place() => (3, u64::MAX - crate::services::promised_to(s)),
         Object::Service(_) => (2, 0),
         _ => (1, 0),
     });
@@ -534,11 +534,18 @@ async fn ecrire(
     let ecrits = de(&[Action::Cree, Action::Change]);
     let retires = de(&[Action::Retire]);
     let bilan = format!("{} écrits, {} retirés", ecrits.len(), retires.len());
+    let services = ecrits.iter().filter_map(|e| match &e.objet {
+        Some(Object::Service(s)) => crate::historique::noter(avant, s, id),
+        _ => None,
+    });
+    let oublies = retires.iter().filter(|e| e.cle.kind == Kind::Service);
+    let oublies = oublies.map(|e| ruche_state::historique::oublier(&e.cle));
+    let blobs = plan.blobs.iter().cloned().chain(services).chain(oublies);
     let lot = Command::Lot {
         attendu: avant.revision(),
         objets: ecrits.iter().filter_map(|e| e.objet.clone()).collect(),
         retires: retires.iter().map(|e| e.cle.clone()).collect(),
-        blobs: plan.blobs.clone(),
+        blobs: blobs.collect(),
     };
     match ctx.state.write(lot).await {
         Ok(Applied::Lot { revision }) => {

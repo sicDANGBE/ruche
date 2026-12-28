@@ -91,6 +91,29 @@ async fn https_routes_by_host() {
     );
 }
 
+/// Une copie vient de tomber, et la table l'annonce encore : personne ne le voit.
+#[tokio::test]
+async fn a_dead_copy_is_skipped() {
+    let pki = Pki::new();
+    let a = backend("A", Duration::ZERO).await;
+    let dead = SocketAddr::from(([127, 0, 0, 1], free_port().await));
+    let mut r = route("a.test", "/", HttpMode::Refuse, a);
+    r.upstreams = vec![dead, a, dead];
+    let mut lost = route("b.test", "/", HttpMode::Refuse, dead);
+    lost.upstreams = vec![dead, dead];
+    let table = RouteTable {
+        https: vec![r, lost],
+        ..RouteTable::default()
+    };
+    let p = start(&pki, &["a.test", "b.test"], table).await;
+    let c = Client::new(&pki);
+    for i in 0..9 {
+        let r = c.get(p.addr, "a.test", "/").await.unwrap();
+        assert_eq!((r.status, r.body.as_str()), (200, "A"), "visite {i}");
+    }
+    assert_eq!(c.get(p.addr, "b.test", "/").await.unwrap().status, 502);
+}
+
 #[tokio::test]
 async fn tls_below_minimum_refused() {
     let pki = Pki::new();

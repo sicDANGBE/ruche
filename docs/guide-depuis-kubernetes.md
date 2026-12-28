@@ -8,7 +8,7 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 | Kubernetes | Ruche |
 |---|---|
 | Namespace | `namespace` : une équipe (`maison`), puis un projet (`maison/site`) |
-| Deployment, StatefulSet, Service | `service` : une seule instance, joignable par son nom |
+| Deployment, StatefulSet, Service | `service`, joignable par son nom. `replicas` s'écrit `copies`, sans volume seulement |
 | Ingress, IngressRoute | `porte`, une par nom et par chemin |
 | Certificat, cert-manager | automatique avec la `porte` |
 | NetworkPolicy de sortie | `envol` : tout est fermé par défaut |
@@ -23,6 +23,7 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 | Role, RoleBinding | `personne` et `droit` |
 | `kubectl api-resources`, `kubectl explain` | `ruche explain`, qui comprend aussi les noms de Kubernetes : `ruche explain pod` |
 | `kubectl logs`, `rollout restart`, `exec` | `ruche logs`, `ruche restart`, `ruche debug` |
+| `kubectl rollout history`, `rollout undo` | `ruche historique`, `ruche revenir` |
 | `kubectl scale --replicas=0`, puis `1` | `ruche stop`, puis `ruche start` |
 | `kubectl exec -i … < sauvegarde` | `ruche load`, voir [Recharger une base](#recharger-une-base) |
 

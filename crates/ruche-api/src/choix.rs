@@ -7,7 +7,7 @@ use ruche_core::human;
 use ruche_lien::Role;
 use ruche_state::{Placement, Registre, Store};
 
-use crate::services::system_share;
+use crate::services::{cpu_promised_to, promised_to, system_share};
 
 /// Ce qu'une machine peut recevoir.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub fn choisir(
     let secrets = groupe.iter().any(|s| s.secrets().next().is_some());
     let somme = |l: &[&ServiceSpec]| -> (u64, u64) {
         l.iter().fold((0, 0), |(m, c), s| {
-            let (memoire, cpu) = (s.resources.memory.0, u64::from(s.resources.cpu.0));
+            let (memoire, cpu) = (promised_to(s), cpu_promised_to(s));
             (m.saturating_add(memoire), c.saturating_add(cpu))
         })
     };
@@ -211,6 +211,24 @@ mod tests {
                 faute_de_mieux,
             )
         }
+    }
+
+    /// Toutes les copies tournent sur la même machine : elles y comptent toutes.
+    #[test]
+    fn every_copy_takes_its_room() {
+        let mut c = Cas::neuf();
+        c.r.ordre = vec![DSM, PC, VPS];
+        c.offres[0].memoire = Some(40 << 30);
+        let mut s = service("a/x/web", "4Gi", "");
+        assert_eq!(c.choix(&s, false), Ok(DSM));
+        s.copies = 9;
+        assert_eq!(c.choix(&s, false), Ok(DSM));
+        c.offres[0].memoire = Some(32 << 30);
+        assert!(c.choix(&s, false).is_err(), "36 Gio ne tiennent nulle part");
+        // Celles d'un service déjà placé aussi.
+        s.copies = 7;
+        c.met(s, DSM);
+        assert_eq!(c.choix(&service("b/y/api", "4Gi", ""), false), Ok(PC));
     }
 
     #[test]
