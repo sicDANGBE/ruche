@@ -622,6 +622,8 @@ fn copier_volumes(copie: &mut Copie<'_>, place: &Place, c: &Copier) -> Result<()
         base_uid: c.base_uid,
     };
     for (nom, chemin) in &place.volumes {
+        #[cfg(test)]
+        super::tests::attendre_la_source(chemin);
         let racine = File::open(chemin).map_err(|cause| CoffreError::Lecture {
             fichier: nom.clone(),
             cause,

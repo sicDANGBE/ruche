@@ -86,16 +86,23 @@ Ce que la commande écrit sur sa sortie d'erreur ne s'affiche que chez celui qui
 ni le journal ni l'état ne le gardent.
 
 Sans export, `arret = true` arrête le service le temps de copier ses fichiers, puis le relance,
-même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. Si vous arrêtez Ruche
-pendant ce temps, il relance d'abord le service, en 10 s au plus ; au-delà, ou s'il plante, le
-service repart quand Ruche redémarre. Ruche signale une base PostgreSQL, MySQL ou MariaDB copiée
-en marche, sans l'un ni l'autre.
+même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. **Il reste arrêté 1 h au
+plus** : au-delà, il repart et la copie échoue (`R1723`). C'est le cas d'un volume trop gros, ou
+d'un disque des données qui se fige : employez alors `export`, ou une copie sans arrêt.
+
+Si vous arrêtez Ruche pendant ce temps, il relance d'abord le service, et attend 10 s au plus
+qu'il tourne. **Au-delà, après `systemctl stop ruche`, le service reste arrêté jusqu'à
+`ruche unlock`** : cet arrêt fait oublier la clé maître à la machine. Après un plantage ou un
+`systemctl restart ruche`, il repart tout seul.
+
+Ruche signale une base PostgreSQL, MySQL ou MariaDB copiée en marche, sans `export` ni `arret`.
 
 ### Un disque qui ne répond plus
 
 La copie est abandonnée (`R1720`) si le disque ne répond pas en 60 s au début, puis s'il n'avance
-plus pendant 10 min ; 2 min si le service est arrêté (`arret = true`). Le service repart, et les
-copies suivantes ont leur tour. Tant que l'abandonnée n'a pas lâché ce disque, elles échouent
+plus pendant 10 min ; 2 min si le service est arrêté (`arret = true`). Un disque lent n'est pas
+abandonné : il suffit qu'il avance de 4 Mio dans ce délai. Le service repart, et les copies
+suivantes ont leur tour. Tant que l'abandonnée n'a pas lâché ce disque, elles échouent
 aussitôt.
 
 ### Le bon disque

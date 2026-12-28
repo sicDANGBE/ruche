@@ -26,7 +26,8 @@ ExecStart=/usr/local/bin/ruche server --data /var/lib/ruche
 KillMode=process
 Restart=on-failure
 RestartSec=500ms
-TimeoutStopSec=20s
+# 10 s pour relancer un service arrêté le temps de sa copie, puis le reste.
+TimeoutStopSec=30s
 LimitNOFILE=1048576
 TasksMax=infinity
 # Pas de bac à sable systemd : Ruche monte des systèmes de fichiers, crée

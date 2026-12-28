@@ -7,12 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use ruche_core::{Name, NamespacePath};
 use tokio::sync::watch;
 
-/// Services, par projet et nom.
-pub type Arrets = BTreeSet<(NamespacePath, Name)>;
+/// Projet et nom.
+type Service = (NamespacePath, Name);
 
-/// Tours laissés à la boucle pour relancer un service : le premier ramasse
-/// parfois l'instance qui vient de s'arrêter, le suivant en crée une.
-const RELANCE: u64 = 2;
+/// Services, par projet et nom.
+pub type Arrets = BTreeSet<Service>;
 
 /// Partagé entre les copies et la boucle. En mémoire seulement : si Ruche
 /// plante, les services repartent avec lui.
@@ -25,18 +24,19 @@ pub struct Pauses {
 
 #[derive(Debug, Default)]
 struct Registre {
-    services: BTreeMap<(NamespacePath, Name), usize>,
+    services: BTreeMap<Service, usize>,
     /// Numéro du dernier tour commencé.
     tour: u64,
-    /// Dernier tour commencé quand une pause a été rendue.
-    rendue: Option<u64>,
+    /// Services rendus et pas encore revus en marche, avec le dernier tour
+    /// commencé quand ils l'ont été.
+    rendus: BTreeMap<Service, u64>,
 }
 
 /// Tient un service arrêté ; la rendre le relance.
 #[derive(Debug)]
 pub struct Pause {
     pauses: Arc<Pauses>,
-    service: (NamespacePath, Name),
+    service: Service,
 }
 
 impl Drop for Pause {
@@ -46,7 +46,8 @@ impl Drop for Pause {
             *n -= 1;
             if *n == 0 {
                 r.services.remove(&self.service);
-                r.rendue = Some(r.tour);
+                let tour = r.tour;
+                r.rendus.insert(self.service.clone(), tour);
             }
         }
     }
@@ -64,6 +65,7 @@ impl Pauses {
         let mut fini = self.fini.subscribe();
         let demande = {
             let mut r = self.registre();
+            r.rendus.remove(&service);
             *r.services.entry(service.clone()).or_default() += 1;
             r.tour
         };
@@ -87,18 +89,24 @@ impl Pauses {
         (r.tour, r.services.keys().cloned().collect())
     }
 
-    /// Ce tour vient de finir en tenant ceux-ci arrêtés.
-    pub fn finir(&self, tour: u64, tenus: Arrets) {
+    /// Ce tour vient de finir en tenant ceux-ci arrêtés. `revenu` : ce service
+    /// tourne, ou n'a plus à tourner.
+    pub fn finir(&self, tour: u64, tenus: Arrets, revenu: impl Fn(&Service) -> bool) {
+        // Un tour commencé avant que la pause soit rendue la tenait encore.
+        (self.registre().rendus).retain(|s, rendu| tour <= *rendu || !revenu(s));
         self.fini.send_replace((tour, tenus));
     }
 
-    /// Attend que la boucle ait relancé les services dont la pause est rendue.
+    /// Attend que les services dont la pause est rendue tournent de nouveau.
     pub async fn relances(&self) {
-        let Some(rendue) = self.registre().rendue else {
-            return;
-        };
         let mut fini = self.fini.subscribe();
-        let _ = fini.wait_for(|(t, _)| *t >= rendue + RELANCE).await;
+        let _ = fini.wait_for(|_| self.registre().rendus.is_empty()).await;
+    }
+
+    /// Ceux que [`Pauses::relances`] attend encore.
+    pub fn a_relancer(&self) -> Vec<String> {
+        let r = self.registre();
+        r.rendus.keys().map(|(ns, n)| format!("{ns}/{n}")).collect()
     }
 }
 
@@ -122,7 +130,7 @@ mod tests {
         let mut une = Box::pin(p.clone().demander(&ns, &nom));
         assert!(finit(&mut une).await.is_none());
         let (n, tenus) = p.commencer();
-        p.finir(n, tenus);
+        p.finir(n, tenus, |_| true);
         drop(finit(&mut une).await.expect("tenue"));
 
         // Le dernier tour fini la tenait encore, mais pour la copie d'avant.
@@ -131,7 +139,7 @@ mod tests {
         let (n, tenus) = p.commencer();
         assert_eq!(tenus.len(), 1);
         assert!(finit(&mut deux).await.is_none(), "tour pas fini");
-        p.finir(n, tenus);
+        p.finir(n, tenus, |_| true);
         finit(&mut deux).await.expect("tenue");
     }
 
@@ -143,13 +151,13 @@ mod tests {
             let mut a = Box::pin(p.clone().demander(&ns, &nom));
             assert!(finit(&mut a).await.is_none());
             let (n, tenus) = p.commencer();
-            p.finir(n, tenus);
+            p.finir(n, tenus, |_| true);
             finit(&mut a).await.unwrap()
         };
         let (n, tenus) = p.commencer();
         drop(ancienne);
         let mut neuve = Box::pin(p.clone().demander(&ns, &nom));
-        p.finir(n, tenus);
+        p.finir(n, tenus, |_| true);
         assert!(finit(&mut neuve).await.is_none());
     }
 
@@ -160,16 +168,25 @@ mod tests {
         let (ns, nom) = ("m".parse().unwrap(), "site".parse().unwrap());
         let mut une = Box::pin(p.clone().demander(&ns, &nom));
         assert!(finit(&mut une).await.is_none());
-        let tour = || {
+        let tour = |tourne: bool| {
             let (n, tenus) = p.commencer();
-            p.finir(n, tenus);
+            p.finir(n, tenus, |_| tourne);
         };
-        tour();
-        drop(finit(&mut une).await.unwrap());
+        tour(false);
+        let pause = finit(&mut une).await.unwrap();
+        // Rendue pendant un tour qui la tenait : ce qu'il a vu ne compte pas.
+        let (n, tenus) = p.commencer();
+        drop(pause);
+        p.finir(n, tenus, |_| true);
         let mut fin = Box::pin(p.relances());
-        tour();
         assert!(finit(&mut fin).await.is_none());
-        tour();
+        // La boucle tourne, mais le service ne repart pas : verrouillé, par exemple.
+        for _ in 0..5 {
+            tour(false);
+        }
+        assert!(finit(&mut fin).await.is_none());
+        assert_eq!(p.a_relancer(), ["m/site"]);
+        tour(true);
         finit(&mut fin).await.expect("relancé");
         // Sans pause récente, rien à attendre.
         p.relances().await;
