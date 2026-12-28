@@ -37,6 +37,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `systemctl stop ruche` ne coupe plus les sites. Pour les couper aussi :
   `systemctl stop ruche ruche-entree`.
 
+### Corrigé
+
+- Un service coupé pendant sa création (plantage ou arrêt de `ruche` à cet instant) restait
+  « en attente », état inconnu, jusqu'au redémarrage de la machine. Il est maintenant refait.
+
 ## [0.4.0] - 2026-12-27
 
 ### Ajouté
