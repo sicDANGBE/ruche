@@ -15,7 +15,9 @@ mod journal;
 mod load;
 mod mfa;
 mod noeud;
+mod passage;
 mod placer;
+mod premier;
 mod rekey;
 mod secret;
 mod server;
@@ -24,16 +26,18 @@ mod session;
 
 pub use acces::{Acces, serve_remote};
 pub use audit::{FileTrail, Kept, Trail, TrailError, Verifie, scope};
-pub use client::{ApiClient, ClientError, Distant, SessionStream, Tuyau};
+pub use client::{ApiClient, Brute, ClientError, Distant, SessionStream, Tuyau};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
 pub use images::{Admitted, Harden, Hardened, Images, NoImages};
 pub use inspect::SignalError;
-pub use mfa::{Clock, Mfa, MfaRefusal};
+pub use mfa::{Clock, Mfa, MfaRefusal, inviter_premier};
 pub use noeud::{
-    Arrivee, Bilan, CaaVu, CarteVue, EtatMachine, EtatRecu, Exclusion, Exposition, Inscription,
-    Inscriptions, NoeudError, NoeudVu, Noeuds, SansNoeuds, Sauvegarde, Sauvetage,
+    Arrivee, Bilan, CaaVu, CarteVue, Conflit, EtatMachine, EtatRecu, Exclusion, Exposition,
+    Inscription, Inscriptions, NoeudError, NoeudVu, Noeuds, Rattachee, SansNoeuds, Sauvegarde,
+    Sauvetage,
 };
 pub use placer::{machine, nom_partage};
+pub use premier::{Neuve, servir_neuve};
 pub use rekey::RekeyError;
 pub use server::{ApiContext, EtatReprise, Locked, Refusals, Resolver, Sealer, Validator, serve};
 pub use services::{

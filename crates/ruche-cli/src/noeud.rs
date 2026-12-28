@@ -199,6 +199,7 @@ pub(crate) async fn apply(api: &ApiClient, fichier: &Path, retirer: bool) -> Exi
 pub(crate) async fn join(api: &ApiClient, carte: &str, adresses: &[String]) -> ExitCode {
     let body = json!({ "carte": carte, "adresses": adresses });
     match call(api, "POST", "/v1/rejoindre", body).await {
+        Ok(v) if v["conflits"].as_array().is_some_and(|c| !c.is_empty()) => conflits(&v),
         Ok(v) => {
             let empreinte = texte(&v["empreinte"]);
             if let (Some(nom), Some(par)) = (v["nom"].as_str(), v["par"].as_str()) {
@@ -210,16 +211,81 @@ pub(crate) async fn join(api: &ApiClient, carte: &str, adresses: &[String]) -> E
                     "✓ cette machine s'appelle « {} » dans le cluster",
                     printable(nom)
                 );
+                rattachee(&v);
             } else {
                 println!("✓ en attente de la machine d'empreinte {empreinte}, seule acceptée");
                 println!("\nSur elle, si ce n'est pas déjà fait :\n");
                 println!("  sudo ruche node add <nom> {}", texte(&v["carte"]));
+                println!(
+                    "\n(avec `--temoin` pour un serveur loué ; depuis votre poste : `ruche --sur <elle> node add …`)"
+                );
                 println!("\nLe lien se fait ensuite seul, en une minute au plus : `ruche node`");
             }
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
     }
+}
+
+/// Relie cette machine-ci ; vrai si la demande est prise.
+pub async fn rejoindre(api: &ApiClient, carte: &str) -> bool {
+    join(api, carte, &[]).await == ExitCode::SUCCESS
+}
+
+/// Ses services et ceux du cluster ne vont pas ensemble : tous les refus à la
+/// fois, avec leur remède.
+fn conflits(v: &Value) -> ExitCode {
+    eprintln!("error[R1532]: ses services ne vont pas avec ceux du cluster");
+    for c in v["conflits"].as_array().into_iter().flatten() {
+        eprintln!("\n  - {}", printable(&texte(&c["quoi"])));
+        eprintln!("    {}", printable(&texte(&c["remede"])));
+    }
+    let nom = texte(&v["nom"]);
+    eprintln!("\nRien n'a changé, ni ici ni là-bas : cette machine continue seule.");
+    eprintln!(
+        "Corrigez puis relancez la même commande, ou renoncez : `ruche node evict {}`",
+        printable(&nom)
+    );
+    ExitCode::FAILURE
+}
+
+/// Ce que sont devenus les services de la machine qui arrive.
+fn rattachee(v: &Value) {
+    if let Some(s) = v["souci"].as_str() {
+        println!(
+            "\nSes services ne sont pas encore dans le cluster : {}",
+            printable(s)
+        );
+        println!("Ils tournent toujours ; nouvel essai toutes les 10 secondes : `ruche node`");
+        return;
+    }
+    let r = &v["rattachee"];
+    if r.is_null() {
+        return;
+    }
+    let services = noms(&r["services"]);
+    let laisses = noms(&r["laisses"]);
+    if services.is_empty() && laisses.is_empty() {
+        return;
+    }
+    let combien = match services.len() {
+        0 => "aucun service à reprendre".into(),
+        1 => "1 service repris, toujours sur elle".into(),
+        n => format!("{n} services repris, toujours sur elle"),
+    };
+    println!("✓ {combien}");
+    for s in &services {
+        println!("    {}", printable(s));
+    }
+    if !laisses.is_empty() {
+        println!("\nNon repris, le cluster a les siens :");
+        for l in &laisses {
+            println!("    {}", printable(l));
+        }
+    }
+    println!("\nCette machine s'ouvre maintenant avec les parts du cluster. Gardez les siennes :");
+    println!("elles seules ouvrent son état d'avant, qui revient si elle sort du cluster :");
+    println!("  {}", texte(&r["ancien"]));
 }
 
 pub(crate) async fn cancel(api: &ApiClient) -> ExitCode {

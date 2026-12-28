@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::audit::Verifie;
+use crate::client::Tuyau;
 use crate::server::{ApiContext, Body, coded, error, json_body, note, platform, read_json, shares};
 use crate::services::{Journal, ServiceView};
 
@@ -148,6 +149,32 @@ pub struct Arrivee {
     pub empreinte: String,
     /// Carte de cette machine, à inscrire sur l'autre.
     pub carte: String,
+    /// Ses services ont rejoint le cluster.
+    pub rattachee: Option<Rattachee>,
+    /// Pourquoi ses services n'y sont pas encore.
+    pub souci: Option<String>,
+    /// Ce qui empêche ses services d'y entrer : elle continue seule.
+    pub conflits: Vec<Conflit>,
+}
+
+/// Une raison de ne pas prendre les services d'une machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conflit {
+    /// Ce qui ne va pas.
+    pub quoi: String,
+    /// Quoi faire.
+    pub remede: String,
+}
+
+/// Ce qu'une machine a apporté au cluster.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Rattachee {
+    /// Services repris, toujours sur elle.
+    pub services: Vec<String>,
+    /// Ce qui n'est pas repris : le cluster a les siens.
+    pub laisses: Vec<String>,
+    /// Où est gardé son état d'avant.
+    pub ancien: String,
 }
 
 /// Machine retirée du cluster.
@@ -237,6 +264,8 @@ pub struct NoeudVu {
     pub ici: bool,
     /// Forme courte de sa clé.
     pub empreinte: String,
+    /// Sa carte, pour l'administrer à travers le cluster.
+    pub carte: String,
     /// Reliée en ce moment.
     pub presente: bool,
     /// Secondes depuis le dernier signe de vie ; absent : jamais vue depuis
@@ -318,6 +347,15 @@ pub trait Noeuds: Send + Sync {
     fn maj(&self, suspendre: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Refait le cluster à partir de cette seule machine.
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>>;
+    /// Ouvre un tuyau vers le port d'administration d'une autre machine.
+    fn passage<'a>(&'a self, machine: &'a str)
+    -> BoxFuture<'a, Result<Box<dyn Tuyau>, NoeudError>>;
+    /// Nom de cette machine, et ce message signé avec sa clé.
+    fn signer(&self, message: &[u8]) -> Result<(String, Vec<u8>), NoeudError>;
+    /// Vrai si la machine de confiance `par` a signé ce message.
+    fn signe(&self, par: &str, message: &[u8], signature: &[u8]) -> bool;
+    /// Nom de cette machine dans le cluster ; `None` si elle est seule.
+    fn nom(&self) -> Option<String>;
     /// Ce que fait tourner chaque machine connue, par nom. Un témoin n'y voit
     /// que lui ; vide hors d'un cluster.
     fn etats(&self) -> BoxFuture<'_, BTreeMap<String, EtatRecu>> {
@@ -406,6 +444,18 @@ impl Noeuds for SansNoeuds {
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(async { Err(absent()) })
     }
+    fn passage<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Box<dyn Tuyau>, NoeudError>> {
+        Box::pin(async { Err(absent()) })
+    }
+    fn signer(&self, _: &[u8]) -> Result<(String, Vec<u8>), NoeudError> {
+        Err(absent())
+    }
+    fn signe(&self, _: &str, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+    fn nom(&self) -> Option<String> {
+        None
+    }
 }
 
 fn absent() -> NoeudError {
@@ -439,6 +489,11 @@ pub(crate) fn ecriture_refusee(e: &StateError) -> Response<Body> {
             S::CONFLICT,
             "R1523",
             "rien n'a été changé ; mettez ces machines à jour (`ruche node plan`), ou retirez-les : `ruche node evict <nom>`",
+        ),
+        StateError::Gelee => (
+            S::SERVICE_UNAVAILABLE,
+            "R1533",
+            "réessayez dans une minute ; si `ruche node` montre toujours la même raison, `ruche node evict <son nom>` sur elle la rend seule",
         ),
         _ => return error(S::SERVICE_UNAVAILABLE, e.to_string(), None),
     };

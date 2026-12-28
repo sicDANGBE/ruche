@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use ruche_config::{
     Diagnostic, DroitSpec, EnvolSpec, Kind, Listen, NamespaceSpec, Object, ObjectKey, PersonneSpec,
-    PolicySpec, PorteSpec, SecretSpec, ServiceSpec, TlsVersion, Usage,
+    PolicySpec, PorteSpec, RightName, SecretSpec, ServiceSpec, TlsVersion, Usage,
 };
 use ruche_core::NamespacePath;
 use ruche_net::PortRange;
@@ -190,12 +190,35 @@ fn same_person(store: &Store, p: &PersonneSpec) -> Vec<Diagnostic> {
             out.push(d);
         }
     }
+    if p.robot {
+        let droits = store.list(Kind::Droit, None).into_iter();
+        out.extend(droits.filter_map(|v| match &v.value {
+            Object::Droit(d) if d.person == p.name => trop_pour_un_robot(d),
+            _ => None,
+        }));
+    }
     out
 }
 
+/// Sans code du téléphone, une clé volée ne doit pas pouvoir créer d'accès.
+fn trop_pour_un_robot(d: &DroitSpec) -> Option<Diagnostic> {
+    let r = d.rights.iter().find(|r| **r != RightName::Membre)?;
+    let m = format!(
+        "`{}` est un robot : le droit `{}` de `{}/{}` lui est interdit",
+        d.person,
+        r.as_str(),
+        d.namespace,
+        d.name
+    );
+    let mut diag = Diagnostic::error("R1106", m);
+    diag.help = Some("un robot n'a que `membre`, dans les namespaces qu'il déploie".into());
+    Some(diag)
+}
+
 fn unknown_person(store: &Store, d: &DroitSpec) -> Vec<Diagnostic> {
-    if people(store).iter().any(|p| p.name == d.person) {
-        return vec![];
+    if let Some(p) = people(store).iter().find(|p| p.name == d.person) {
+        let trop = p.robot.then(|| trop_pour_un_robot(d)).flatten();
+        return trop.into_iter().collect();
     }
     let mut diag = Diagnostic::error("R1104", format!("personne inconnue : `{}`", d.person));
     diag.help = Some("créez d'abord l'objet `personne` dans le namespace `plateforme`".into());
@@ -312,6 +335,15 @@ pub fn ports_communs(store: &Store) -> Option<PortRange> {
     serde_json::from_slice(store.blob(PORTS)?).ok()
 }
 
+/// Ports déjà pris dans le cluster où cette machine n'a pas pu entrer : ses
+/// prochaines portes `tls` en reçoivent d'autres.
+pub const EVITES: &str = "ports-evites";
+
+fn evites(store: &Store) -> Vec<u16> {
+    let b = store.blob(EVITES).unwrap_or_default();
+    serde_json::from_slice(b).unwrap_or_default()
+}
+
 fn quota(store: &Store, ns: &NamespacePath) -> usize {
     let chaine = store.chain(ns);
     let ici = chaine.iter().find(|n| n.path == *ns);
@@ -394,7 +426,7 @@ pub fn table(
                 let key = Object::Porte(p.clone()).key();
                 let quota = quota(store, &p.namespace);
                 let port = match place {
-                    Placement::Seule => ports.allocate(&key, quota),
+                    Placement::Seule => ports.allocate_sauf(&key, quota, &evites(store)),
                     _ => match (ports.port(&key), ports.clone().allocate(&key, quota)) {
                         (Some(p), _) => Ok(p),
                         (None, Err(e)) => Err(e),
@@ -546,6 +578,26 @@ mod tests {
     const ALICE: &str = "api = \"ruche/v1\"\nkind = \"personne\"\nname = \"alice\"\nnamespace = \"plateforme\"\nuid = 1001\n";
 
     #[test]
+    fn a_robot_is_refused_any_right_but_member() {
+        let cle = ruche_core::CleAdmin::depuis([1; 32]);
+        let personne = ALICE.replace("uid = 1001", &format!("cles = [\"{cle}\"]"));
+        let robot = format!("{personne}robot = true\n");
+        let droit = |l: &str| {
+            format!(
+                "api = \"ruche/v1\"\nkind = \"droit\"\nname = \"d\"\nnamespace = \"maison\"\npersonne = \"alice\"\ndroits = [{l}]\n"
+            )
+        };
+        let s = store(&[NS, &robot]);
+        assert!(check(&s, &obj(&droit("\"membre\""))).is_empty());
+        for l in ["\"admin\"", "\"membre\", \"debug\"", "\"debug-tracer\""] {
+            assert_eq!(codes(&check(&s, &obj(&droit(l)))), ["R1106"], "{l}");
+        }
+        // Dans l'autre ordre non plus.
+        let s = store(&[NS, &personne, &droit("\"admin\"")]);
+        assert_eq!(codes(&check(&s, &obj(&robot))), ["R1106"]);
+    }
+
+    #[test]
     fn duplicate_uid_refused() {
         let s = store(&[ALICE]);
         assert!(check(&s, &obj(ALICE)).is_empty(), "réappliquer la même");
@@ -657,6 +709,14 @@ mod tests {
             vec!["porte porte/maison/site/pg : port 30010".to_string()]
         );
         assert_eq!(t.egress.len(), 1);
+        // Refusée par un cluster qui a déjà ce port, elle en prend un autre.
+        let mut evite = store(&[NS, SITE, POLICY, &web(), &tls("pg")]);
+        evite.apply(Command::PutBlob {
+            key: EVITES.into(),
+            value: b"[30010,30011]".to_vec(),
+        });
+        let (t, _) = table(&evite, &Placement::Seule, &live, &mut PortRange::default());
+        assert!(t.tls_route(30012).is_some());
         // Stable au tour suivant, sans nouveau message ; libéré à la suppression.
         let (_, log) = table(&s, &Placement::Seule, &live, &mut ports);
         assert!(log.is_empty(), "{log:?}");

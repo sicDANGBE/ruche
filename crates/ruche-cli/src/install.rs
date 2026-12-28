@@ -4,6 +4,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use ruche_core::CleAdmin;
+
 /// Taille en octets, écrite `20G`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Taille(pub u64);
@@ -57,6 +59,14 @@ pub struct InstallArgs {
     /// Miroir de registre, `registre=https://adresse`. Répétable ; remplace les précédents.
     #[arg(long = "miroir", value_name = "REGISTRE=URL")]
     pub miroirs: Vec<String>,
+    /// Machine neuve : sa clé maître se crée ensuite depuis votre poste, avec
+    /// cette clé (`ruche cle` l'affiche) et `ruche --sur <machine> init`.
+    #[arg(long, value_name = "CLÉ", conflicts_with = "rejoindre")]
+    pub admin: Option<CleAdmin>,
+    /// Relie la machine à un cluster, avec la carte de celle qui l'a créé
+    /// (`ruche node carte`). Rien de secret n'est affiché ni demandé.
+    #[arg(long, value_name = "CARTE")]
+    pub rejoindre: Option<String>,
     /// Met à jour sans demander les parts : Ruche redémarre verrouillé, et ses
     /// sites ne répondent plus en HTTPS jusqu'à `ruche unlock`.
     #[arg(long)]

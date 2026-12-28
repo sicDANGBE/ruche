@@ -246,7 +246,8 @@
       ansible.builtin.debug:
         msg: >-
           {{ 'Ruche est installé mais pas initialisé. Sur le serveur, en root :
-          `ruche init` (notez les 3 parts), `systemctl start ruche`, puis `ruche unlock`.'
+          `ruche init` (notez les 3 parts), `systemctl start ruche`, puis `ruche unlock`. S''il attend
+          votre poste (`ruche install --admin`), lancez-y plutôt `ruche --sur <machine> init`.'
           if not ruche_init.stat.exists else
           'Ruche est verrouillé : ses sites ne répondent plus en HTTPS. Sur le serveur, en root :
           `ruche unlock` avec 2 parts. Les conteneurs déjà lancés continuent.'

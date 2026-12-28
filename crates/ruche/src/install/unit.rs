@@ -152,8 +152,10 @@ impl Settings {
 # `ruche install --https …`, par exemple.
 [Unit]
 RequiresMountsFor={data}
-# Pas de démarrage en boucle avant la création de la clé maître.
-ConditionPathExists={data}/master.check
+# Pas de démarrage en boucle avant la création de la clé maître, sauf si elle
+# est attendue à distance.
+ConditionPathExists=|{data}/master.check
+ConditionPathExists=|{data}/premier-admin
 
 [Service]
 # Les visiteurs sont servis par ruche-entree.service, qui lit cette ligne.

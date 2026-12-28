@@ -17,12 +17,12 @@ use std::time::{Duration, Instant};
 
 pub use disk::readable;
 use ruche_api::ApiClient;
-use ruche_cli::InstallArgs;
+use ruche_cli::{EcouteAdmin, InstallArgs, PORT_ADMIN};
 use ruche_runtime::prereq::{Finding, Severity};
 pub use unit::Settings;
 
-use crate::daemon;
 use crate::entree::COMPTE;
+use crate::{daemon, premier};
 
 /// Dossier de données ; l'unité et le montage portent ce nom.
 const DATA: &str = "/var/lib/ruche";
@@ -96,7 +96,7 @@ fn beside(p: &Path, suffix: &str) -> PathBuf {
 
 /// Remplace un fichier d'un coup : une coupure laisse l'ancien ou le nouveau.
 /// Marche aussi pour un binaire en cours d'exécution.
-fn put(to: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+pub fn put(to: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let tmp = beside(to, "nouveau");
     let write = || {
         if let Some(d) = to.parent() {
@@ -203,17 +203,7 @@ async fn locked(api: &ApiClient) -> Option<bool> {
 /// la 0.4.0), ou il n'en a pas.
 async fn key_kept(api: &ApiClient) -> bool {
     let v = status(api).await.unwrap_or_default();
-    v["verrouille"] == false && v["reprise"]["reserve"] == true || temoin(api).await
-}
-
-/// Un témoin n'a jamais la clé maître. Jusqu'à la 0.4.0, seule la liste des
-/// machines le dit : `/v1/status` le donne verrouillé.
-async fn temoin(api: &ApiClient) -> bool {
-    let r = api.request("GET", "/v1/noeuds", None, &[]);
-    match tokio::time::timeout(Duration::from_secs(5), r).await {
-        Ok(Ok((200, b))) => serde_json::from_slice(&b).is_ok_and(|v| temoin_ici(&v)),
-        _ => false,
-    }
+    v["verrouille"] == false && v["reprise"]["reserve"] == true || sans_parts(api).await
 }
 
 fn temoin_ici(noeuds: &serde_json::Value) -> bool {
@@ -320,6 +310,100 @@ fn unencrypted(a: &InstallArgs, findings: &mut Vec<Finding>) {
     }
 }
 
+/// Relie cette machine à celle de la carte donnée.
+async fn arriver(api: &ApiClient, a: &InstallArgs) -> Result<(), String> {
+    let carte = a.rejoindre.as_deref().unwrap_or_default();
+    if ruche_cli::rejoindre(api, carte).await {
+        return Ok(());
+    }
+    Err("Ruche est installé, mais cette machine n'est pas reliée : voir ci-dessus".into())
+}
+
+/// Vrai si personne n'a de parts à donner ici : un témoin n'ouvre rien, et une
+/// machine qui attend d'être reliée recevra la clé maître du cluster. Jusqu'à la
+/// 0.4.0, `/v1/status` donne un témoin pour verrouillé : seule cette liste le dit.
+async fn sans_parts(api: &ApiClient) -> bool {
+    let r = api.request("GET", "/v1/noeuds", None, &[]);
+    let Ok(Ok((200, b))) = tokio::time::timeout(Duration::from_secs(5), r).await else {
+        return false;
+    };
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+    v["attend"].is_string() || temoin_ici(&v)
+}
+
+/// Attend que Ruche réponde au poste : systemd rend la main avant.
+async fn attendre_ecoute(a: std::net::SocketAddr) -> Result<(), String> {
+    let debut = Instant::now();
+    while tokio::net::TcpStream::connect(a).await.is_err() {
+        if debut.elapsed() > Duration::from_secs(60) {
+            return Err(format!(
+                "Ruche est installé mais n'écoute pas sur {a} : voir `journalctl -u ruche -n 50`"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+/// Dit comment créer la clé maître depuis le poste.
+async fn attendre_init(data: &Path, ecoute: EcouteAdmin) -> Result<(), String> {
+    let cle = ruche_lien::Identite::ouvrir(data)
+        .map_err(|e| e.to_string())?
+        .cle();
+    let locales = crate::cluster::carte::cartes();
+    let privees = locales.iter().filter(|a| ruche_cli::privee((**a).into()));
+    let mut adresses: Vec<String> = privees.map(|a| format!("{a}:443")).collect();
+    let (port, option) = match ecoute {
+        EcouteAdmin::Fixe(a) => {
+            adresses = vec![format!("{}:443", a.ip())];
+            (a.port(), format!(" --adresse {a}"))
+        }
+        EcouteAdmin::Privees(p) if p != PORT_ADMIN => {
+            let ou = locales.iter().filter(|a| ruche_cli::privee((**a).into()));
+            (p, ou.map(|a| format!(" --adresse {a}:{p}")).collect())
+        }
+        _ => (PORT_ADMIN, String::new()),
+    };
+    if adresses.is_empty() {
+        premier::renoncer(data)?;
+        run("systemctl", &["stop", "ruche.service"])?;
+        return Err(
+            "cette machine n'a pas d'adresse de réseau local : votre poste ne pourrait pas la joindre.
+Reliez-la plutôt à une machine de chez vous : `--rejoindre <sa carte>`"
+                .into(),
+        );
+    }
+    let ici = match ecoute {
+        EcouteAdmin::Fixe(a) => Some(a),
+        _ => (locales.iter().find(|a| ruche_cli::privee((**a).into())))
+            .map(|a| std::net::SocketAddr::new((*a).into(), port)),
+    };
+    if let Some(a) = ici {
+        attendre_ecoute(a).await?;
+    }
+    let empreinte = cle.empreinte();
+    let carte = ruche_lien::Carte { cle, adresses };
+    let carte = carte.texte().map_err(|e| e.to_string())?;
+    let hote = nix::unistd::gethostname().ok();
+    let hote = hote.and_then(|h| crate::cluster::mon_nom(&h.to_string_lossy()));
+    let nom = hote.map_or_else(|| "serveur".into(), |n| n.to_string());
+    println!();
+    println!("Il reste à créer sa clé maître, depuis votre poste :");
+    println!();
+    println!("  ruche cible add {nom} {carte}{option}");
+    println!("  ruche --sur {nom} init");
+    println!();
+    println!("La première commande doit afficher cette empreinte : {empreinte}");
+    if std::fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|c| c.contains("ENABLED=yes")) {
+        println!("Le pare-feu ufw est actif. Ouvrez-lui ce port, avec votre réseau local :");
+        println!("  sudo ufw allow from 192.168.1.0/24 to any port {port} proto tcp");
+    }
+    println!(
+        "Pour la créer plutôt ici : `sudo rm {DATA}/premier-admin`, puis `sudo ruche install`"
+    );
+    Ok(())
+}
+
 /// `ruche install`
 pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     need_root("install")?;
@@ -333,8 +417,31 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         ));
     }
 
+    if let Some(c) = &a.rejoindre
+        && ruche_lien::Carte::lire(c).is_none()
+    {
+        return Err(
+            "`--rejoindre` : carte abîmée ou incomplète. Recopiez-la en entier : `ruche node carte` la donne, elle commence par `ruche1.`"
+                .into(),
+        );
+    }
+
+    let ecoute = match settings.get("--admin") {
+        Some(e) => e.parse()?,
+        None => EcouteAdmin::Privees(PORT_ADMIN),
+    };
+    if a.admin.is_some() && ecoute == EcouteAdmin::Non {
+        return Err(
+            "l'administration à distance est fermée sur cette machine (`--admin non` dans ses réglages)"
+                .into(),
+        );
+    }
+
     let running = active("ruche.service");
     let entree = active(ENTREE);
+    let data = Path::new(DATA);
+    // Une machine neuve en attente de son `init` n'a rien à rouvrir.
+    let en_attente = premier::attendue(data).is_some() && !daemon::initialised(data);
     // L'un ou l'autre tient déjà le 443.
     let mut findings = host::check(&settings, current.as_ref().filter(|_| running || entree));
     let place = disk::find(a.disque.as_deref(), a.taille);
@@ -396,8 +503,9 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     };
     let vider = running && baisse("ruche.service", unit::SERVICE);
     let vider_entree = entree && baisse(ENTREE, unit::ENTREE);
+    let demander = running && !en_attente && changed && !a.rester_verrouille;
     let garde = !vider && key_kept(&api).await;
-    let shares = if running && changed && !a.rester_verrouille && !garde {
+    let shares = if demander && !garde && !sans_parts(&api).await {
         shares_first(&api).await?
     } else {
         vec![]
@@ -406,6 +514,12 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     place.prepare()?;
     // Un disque qui vient d'être monté peut être en panne : avant de changer le reste.
     disk::readable(Path::new(DATA)).map_err(|e| format!("les données ne se lisent pas : {e}"))?;
+    if a.admin.is_some() && daemon::initialised(data) {
+        return Err(
+            "ce Ruche a déjà sa clé maître : `--admin` ne sert qu'à une machine neuve. Ajoutez plutôt la clé à `cles` dans votre `personne`"
+                .into(),
+        );
+    }
     println!("✓ {}", place.describe());
     if let (Some(t), None) = (a.taille, place.fresh())
         && let Some(done) = place.grow(t)?
@@ -433,9 +547,26 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     run("systemctl", &["enable", "ruche.service", ENTREE])?;
     println!("✓ Ruche {} installé", env!("CARGO_PKG_VERSION"));
 
-    let data = Path::new(DATA);
     let mut fresh = None;
     if !daemon::initialised(data) {
+        // Arrêté d'abord : une création depuis le poste ne se croise pas.
+        run("systemctl", &["stop", "ruche.service"])?;
+        // Une mise à jour continue d'attendre.
+        let admin = a.admin.or_else(|| premier::attendue(data));
+        if let (Some(cle), None) = (admin, &a.rejoindre) {
+            premier::attendre_cle(data, &cle)?;
+            run("systemctl", &["restart", "ruche.service", ENTREE])?;
+            return attendre_init(data, ecoute).await;
+        }
+        premier::renoncer(data)?;
+        if a.rejoindre.is_some() {
+            // Ces parts ne serviront à personne : le cluster a déjà les siennes.
+            drop(daemon::create(data).await?);
+            run("systemctl", &["restart", "ruche.service", ENTREE])?;
+            wait_ready(&api).await?;
+            entree_reliee(&api).await?;
+            return arriver(&api, a).await;
+        }
         // Les parts iraient dans un fichier de journal, à côté des données.
         if !std::io::stdout().is_terminal() {
             println!("Il reste à créer la clé maître. Dans un terminal, sur cette machine :");
@@ -466,12 +597,16 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         entree_reliee(&api).await?;
         println!("✓ Ruche est démarré");
     }
+    if a.rejoindre.is_some() {
+        arriver(&api, a).await?;
+    }
     match fresh.or((!shares.is_empty()).then_some(shares)) {
         Some(s) => {
             unlock(&api, &s).await?;
             println!("✓ Ruche est déverrouillé");
         }
         None if locked(&api).await == Some(false) => println!("✓ Ruche est à jour et déverrouillé"),
+        None if sans_parts(&api).await => println!("✓ Ruche est à jour"),
         None => {
             println!("⚠ Ruche est verrouillé : ses sites ne répondent pas en HTTPS.");
             println!("  Déverrouillez-le : sudo ruche unlock");

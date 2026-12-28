@@ -6,6 +6,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use assert_cmd::cargo::CommandCargoExt;
@@ -64,9 +65,17 @@ pub fn bin_de(ancien: Option<&Path>) -> Command {
     ancien.map_or_else(bin, Command::new)
 }
 
+/// Hors des ports que le système prête aux connexions sortantes (32768 et
+/// plus) : un autre essai pourrait prendre celui-ci avant que Ruche n'y écoute.
 pub fn port_libre() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    static SUIVANT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = std::process::id() * 64 + SUIVANT.fetch_add(1, SeqCst);
+        let p = 10_000 + (n % 19_000) as u16;
+        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
 }
 
 pub struct Machine {
@@ -126,6 +135,12 @@ impl Machine {
             .arg(&data)
             // Dix fois plus vite : élection 1,5 s, retour du maître 30 s.
             .env("RUCHE_TEST_ELECTION", "1500");
+        // Une seule fois : voir [`Machine::couper_a`].
+        let coupure = data.with_extension("coupure");
+        if let Ok(etape) = std::fs::read_to_string(&coupure) {
+            c.env("RUCHE_TEST_COUPURE", etape);
+            std::fs::remove_file(coupure).unwrap();
+        }
         if let Some(e) = &entree {
             e.ajouter(&mut c);
         }
@@ -151,6 +166,12 @@ impl Machine {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
         Machine::demarrer_avec(self.data.clone(), self.port, None, self.entree.clone())
+    }
+
+    /// Redémarre une machine qui se coupera net à cette étape du rattachement.
+    pub fn couper_a(self, etape: &str) -> Machine {
+        std::fs::write(self.data.with_extension("coupure"), etape).unwrap();
+        self.redemarrer()
     }
 
     pub fn commande(&self) -> Command {

@@ -293,14 +293,27 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.2).
   et de visiteurs annoncés.
 - Placement automatique et copies d'un service : demandés depuis par romeo, conception à part.
 
+**Écarts de l'étape 4.**
+
+- Pas de fichier `rattachement.json` ni de `rejoindre.rs` : un drapeau dans l'état local de
+  l'invitée, qui refuse alors tout changement ; tout est dans `cluster/rattacher.rs`.
+- C'est l'invitée qui appelle le maître, au moment où il lui propose sa copie. Le registre est déjà
+  écrit : la machine est inscrite, et reste seule tant que ses services ne sont pas pris.
+- Refus : `R1503` si l'invitée est verrouillée (et non `R1502`), `R1532` pour les conflits, `R1533`
+  pour un changement pendant le passage.
+- Conflits ajoutés : même secret, port d'une porte `tls`, envol d'un namespace commun, et service qui
+  se sert d'un secret du cluster sans l'apporter (une machine louée l'obtiendrait ainsi).
+- `postgres_data_readable_after_reboot` : essayé avec un fichier dans un volume chiffré, système de
+  fichiers démonté puis remonté, et non avec PostgreSQL.
+
 ### Tâche 16 : inventaire et conflits
 
 **Fichiers :** créer `ruche/src/cluster/rattacher.rs` ; `ruche/src/routes.rs` ; tests `ruche/tests/rattacher.rs`.
 
 **Interfaces, produit :** `struct Inventaire { objets: Vec<Object>, volumes: Vec<NamespacePath>, arretes: Vec<…>, certificats: Vec<String> }` ; `fn conflits(&Store, &Inventaire) -> Vec<Conflit>`, `Conflit { quoi: String, remede: String }`.
 
-- [ ] **Étape 1 : tests qui échouent** — un test par conflit de la spec §6 (même service, même hôte, namespace réglé autrement, porte contraire au socle) avec son remède exact ; `all_conflicts_are_listed_at_once` ; `same_namespace_different_services_is_fine` ; `skipped_objects_are_listed` (personnes, droits, second facteur, socle).
-- [ ] **Étapes 2 à 4 :** Tests verts. Commit `detect conflicts before adopting a machine`.
+- [x] **Étape 1 : tests qui échouent** — un test par conflit de la spec §6 (même service, même hôte, namespace réglé autrement, porte contraire au socle) avec son remède exact ; `all_conflicts_are_listed_at_once` ; `same_namespace_different_services_is_fine` ; `skipped_objects_are_listed` (personnes, droits, second facteur, socle).
+- [x] **Étapes 2 à 4 :** Tests verts. Commit `detect conflicts before adopting a machine`.
 
 ### Tâche 17 : rejoindre avec ses services
 
@@ -308,9 +321,9 @@ Ajoutée le 2026-12-27 à la demande de romeo (spec §8.2).
 
 **Interfaces, produit :** blobs `cluster/volume/<id>/<namespace>` = clé de volume d'origine, scellée ; `Coffre::cle_volume` la rend avant toute clé dérivée. Fichier `rattachement.json` sur l'invité : `prepare` puis `valide`.
 
-- [ ] **Étape 1 : tests qui échouent** — `join_needs_unlock_when_services_exist` (`R1502`, sur les deux machines) ; VM : `containers_keep_running` (mêmes identifiants et heures de démarrage), `postgres_data_readable_after_reboot`, `new_volume_in_old_namespace_works` ; `stopped_service_stays_stopped` ; `power_cut_at_each_step` (arrêt net après chaque écriture : la machine est seule ou rattachée, jamais entre les deux) ; `old_state_kept_and_path_shown` ; `conflict_changes_nothing_on_either_side`.
-- [ ] **Étapes 2 et 3 :** ordre : l'invité écrit `prepare` ; le cluster écrit objets, secrets rescellés, clés de volume et registre en **une seule** commande ; l'invité écrit `valide`, puis change de dossier d'état. Au redémarrage avec `prepare` seul, il demande au cluster s'il est au registre, et ne décide rien tant qu'il n'a pas la réponse.
-- [ ] **Étape 4 :** Tests verts. Commit `adopt a machine with running services`.
+- [x] **Étape 1 : tests qui échouent** — `join_needs_unlock_when_services_exist` (`R1502`, sur les deux machines) ; VM : `containers_keep_running` (mêmes identifiants et heures de démarrage), `postgres_data_readable_after_reboot`, `new_volume_in_old_namespace_works` ; `stopped_service_stays_stopped` ; `power_cut_at_each_step` (arrêt net après chaque écriture : la machine est seule ou rattachée, jamais entre les deux) ; `old_state_kept_and_path_shown` ; `conflict_changes_nothing_on_either_side`.
+- [x] **Étapes 2 et 3 :** ordre : l'invité écrit `prepare` ; le cluster écrit objets, secrets rescellés, clés de volume et registre en **une seule** commande ; l'invité écrit `valide`, puis change de dossier d'état. Au redémarrage avec `prepare` seul, il demande au cluster s'il est au registre, et ne décide rien tant qu'il n'a pas la réponse.
+- [x] **Étape 4 :** Tests verts. Commit `adopt a machine with running services`.
 
 ### Tâche 18 : essai sur les vraies machines
 
