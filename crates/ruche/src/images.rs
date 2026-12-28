@@ -43,18 +43,25 @@ fn unknown_namespace(ns: &NamespacePath) -> Diagnostic {
     d
 }
 
+/// Client de registre ; `mirrors` : `registre=url`.
+pub fn tireur(mirrors: &[String]) -> Result<Puller, String> {
+    let text = |e: ImageError| format!("error[{}]: {e}", e.code());
+    let mut puller = Puller::new().map_err(text)?;
+    for m in mirrors {
+        let (registry, base) = m.split_once('=').ok_or_else(|| {
+            format!("error[R0902]: miroir « {m} » : forme attendue registre=https://adresse")
+        })?;
+        puller = puller.with_endpoint(registry, base).map_err(text)?;
+    }
+    Ok(puller)
+}
+
 impl NodeImages {
     /// Ouvre le magasin ; `mirrors` : `registre=url`.
     pub fn open(dir: &Path, mirrors: &[String], state: Arc<StateNode>) -> Result<Self, String> {
         let text = |e: ImageError| format!("error[{}]: {e}", e.code());
         let store = ImageStore::open(dir).map_err(text)?;
-        let mut puller = Puller::new().map_err(text)?;
-        for m in mirrors {
-            let (registry, base) = m.split_once('=').ok_or_else(|| {
-                format!("error[R0902]: miroir « {m} » : forme attendue registre=https://adresse")
-            })?;
-            puller = puller.with_endpoint(registry, base).map_err(text)?;
-        }
+        let puller = tireur(mirrors)?;
         Ok(NodeImages {
             store,
             puller,
@@ -106,20 +113,33 @@ impl NodeImages {
         ns: &NamespacePath,
         image: &ImageRef,
         ask: &Harden,
-    ) -> Result<(String, Vec<Change>), ImageError> {
+    ) -> Result<(String, Vec<Change>, Option<String>), ImageError> {
         let allowed = self.allowed(Some(ns), image);
         let layers = ruche_image::ensure(image, &allowed, &self.store, &self.puller).await?;
         let facts = ruche_image::ensure_facts(image, &allowed, &self.store, &self.puller).await?;
-        let (store, image, options) = (self.store.clone(), image.clone(), ask.options.clone());
+        let options = ask.options.clone();
+        let prevoir = move || Ok(ruche_image::plan(&layers, &facts, &options));
+        let changes = blocking(prevoir).await?;
+        if changes.is_empty() {
+            return Ok((image.reference.clone(), changes, None));
+        }
+        let gardees = ruche_image::garder_archives(image, &allowed, &self.store, &self.puller);
+        // L'image marche sans : seule sa copie en a besoin.
+        let alerte = gardees.await.err().map(|e| {
+            format!(
+                "le registre n'a pas redonné les couches de {} ({e}) : l'image durcie marche, mais les sauvegardes ne l'auront pas entière ; relancez le même `ruche harden` quand il répondra",
+                image.reference
+            )
+        });
+        if let Some(a) = &alerte {
+            ruche_journal::warn!("{a}");
+        }
+        let (store, image) = (self.store.clone(), image.clone());
         let (name, ns) = (ask.name.clone(), ns.to_string());
         blocking(move || {
-            let changes = ruche_image::plan(&layers, &facts, &options);
-            if changes.is_empty() {
-                return Ok((image.reference, changes));
-            }
             let digest = ruche_image::harden(&store, &image, &changes)?;
             store.grant(&digest, &ns)?;
-            Ok((format!("{LOCAL}/{name}@{digest}"), changes))
+            Ok((format!("{LOCAL}/{name}@{digest}"), changes, alerte))
         })
         .await
     }
@@ -210,7 +230,7 @@ impl Images for NodeImages {
             if let Some(d) = admission::secrets(&before, &ask.exceptions) {
                 return Err(Box::new(d));
             }
-            let (reference, changes) = self.fix(ns, image, ask).await.map_err(failed)?;
+            let (reference, changes, alerte) = self.fix(ns, image, ask).await.map_err(failed)?;
             let made: ImageRef = reference.parse().expect("référence bien formée");
             let allowed = self.allowed(Some(ns), &made);
             let (_, mut verdicts) = self.inspect(allowed, &made).await.map_err(failed)?;
@@ -219,6 +239,7 @@ impl Images for NodeImages {
                 reference,
                 changes,
                 verdicts,
+                alerte,
             })
         })
     }

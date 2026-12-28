@@ -87,6 +87,8 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             println!("suite");
             ExitCode::SUCCESS
         }
+        ["trainer", mode, secs] => trainer(mode, secs),
+        ["goutter", secs] => goutter(secs.parse().unwrap_or(1)),
         ["shell"] => shell(),
         ["get", port, path] => get(port, path),
         ["fetch", host, port, path] => fetch(host, port, path),
@@ -171,16 +173,120 @@ pub fn probe_main(args: &[String]) -> ExitCode {
             }
             Err(e) => code(e.into()),
         },
+        ["coffre", depot, volume] => coffre(depot, volume, false),
+        ["coffre", depot, volume, "rendre"] => coffre(depot, volume, true),
         ["exec", path, args @ ..] => {
             use std::os::unix::process::CommandExt;
             code(std::process::Command::new(path).args(args).exec())
         }
         _ => {
             eprintln!(
-                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | recevoir CHEMIN | octets CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | fetch HÔTE PORT CHEMIN | ip VERS | tunnel PROXY CIBLE | pids | kill PID | env NOM | caps | ptrace PID | landlock ACTION… | int80 | taille | exec CHEMIN [ARG…]"
+                "usage : ruche __probe exit N | uid | sleep S | write CHEMIN | read CHEMIN | cat CHEMIN | recevoir CHEMIN | octets CHEMIN | secret CHEMIN VALEUR | core | keyctl | alloc MIO S | http PORT | http-quit PORT | shell | get PORT CHEMIN | fetch HÔTE PORT CHEMIN | ip VERS | tunnel PROXY CIBLE | pids | kill PID | env NOM | caps | ptrace PID | landlock ACTION… | int80 | taille | trainer groupe|detache S | goutter S | coffre DÉPÔT VOLUME | exec CHEMIN [ARG…]"
             );
             ExitCode::from(2)
         }
+    }
+}
+
+/// Écrit `debut` et sort aussitôt, en laissant [`goutter`] derrière elle.
+/// `groupe` : dans son groupe, sur sa sortie, comme `cmd > >(gzip -c)`.
+/// `detache` : dans sa propre session, sur sa sortie d'erreur seulement.
+fn trainer(mode: &str, secs: &str) -> ExitCode {
+    use std::os::unix::process::CommandExt;
+    println!("debut");
+    let mut c = std::process::Command::new("/proc/self/exe");
+    c.args(["__probe", "goutter", secs]);
+    if mode == "detache" {
+        c.stdout(std::process::Stdio::null());
+        // SAFETY: `setsid` est permis entre `fork` et `exec`.
+        #[allow(unsafe_code)]
+        unsafe {
+            c.pre_exec(|| Ok(rustix::process::setsid().map(drop)?));
+        }
+    }
+    match c.spawn() {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => code(e),
+    }
+}
+
+/// Écrit sur ses deux sorties pendant `secs` secondes, puis `fin`.
+fn goutter(secs: u64) -> ExitCode {
+    let debut = std::time::Instant::now();
+    while debut.elapsed().as_secs() < secs {
+        println!("goutte");
+        eprintln!("goutte");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    println!("fin");
+    ExitCode::SUCCESS
+}
+
+/// S'enferme comme une copie, puis essaie d'en sortir. Une ligne par essai :
+/// son nom, et l'errno obtenu.
+fn coffre(depot: &str, volume: &str, rendre: bool) -> ExitCode {
+    use crate::coffre::{DEPOT, VOLUMES, Vue, enfermer, preparer};
+    use std::os::unix::process::CommandExt;
+    let mener = || -> Result<(), String> {
+        preparer(None)?;
+        let depot = std::fs::File::open(depot).map_err(|e| e.to_string())?;
+        enfermer(Vue {
+            depot: depot.into(),
+            volumes: vec![("v".into(), volume.into())],
+            rendre,
+        })
+    };
+    if let Err(e) = mener() {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let dire = |quoi: &str, r: std::io::Result<()>| {
+        let e = r.map_or_else(|e| e.raw_os_error().unwrap_or(-1), |()| 0);
+        println!("{quoi} {e}");
+    };
+    let page = format!("{VOLUMES}/v/page");
+    dire("lire", std::fs::read(&page).map(drop));
+    dire("ecrire-volume", std::fs::write(&page, "x"));
+    dire("ecrire-depot", std::fs::write(format!("{DEPOT}/a"), "x"));
+    dire("ecrire-racine", std::fs::write("/a", "x"));
+    dire("sortir", std::fs::read("/etc/passwd").map(drop));
+    dire(
+        "remonter",
+        std::fs::read("/volumes/../../etc/passwd").map(drop),
+    );
+    dire("reseau", std::net::UdpSocket::bind("127.0.0.1:0").map(drop));
+    dire("programme", Err(std::process::Command::new("/a").exec()));
+    let volume = std::fs::File::open(format!("{VOLUMES}/v"));
+    let ioctl = volume.and_then(|f| Ok(rustix::fs::ioctl_getflags(&f).map(drop)?));
+    dire("ioctl", ioctl);
+    let monter = rustix::mount::mount_bind(DEPOT, VOLUMES);
+    dire("monter", monter.map_err(Into::into));
+    dire("poignee", appeler(libc::SYS_open_by_handle_at));
+    #[cfg(target_arch = "x86_64")]
+    dire("x32", appeler(0x4000_0000 + libc::SYS_getpid));
+    let ouvert = std::thread::Builder::new().spawn(|| ());
+    dire("fil", ouvert.map(|t| t.join().unwrap_or_default()));
+    let mut noms: Vec<String> = Vec::new();
+    for d in ["/", VOLUMES] {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            noms.push(e.path().display().to_string());
+        }
+    }
+    noms.sort();
+    println!("vu {}", noms.join(" "));
+    ExitCode::SUCCESS
+}
+
+/// L'appel système `n`, avec des arguments nuls : seul le refus du filtre rend
+/// `EPERM`.
+fn appeler(n: libc::c_long) -> std::io::Result<()> {
+    // SAFETY: `getpid` ne lit aucun argument, et le noyau refuse le pointeur
+    // nul de `open_by_handle_at`.
+    #[allow(unsafe_code)]
+    let r = unsafe { libc::syscall(n, 0, 0, 0) };
+    match r {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
     }
 }
 

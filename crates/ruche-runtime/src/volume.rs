@@ -11,6 +11,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::RenameFlags;
+
 use crate::RuntimeError;
 use crate::spec::UidRange;
 
@@ -197,5 +199,121 @@ pub fn check_fence(vol: &Path, epoch: u64) -> Result<(), Stale> {
         })
     } else {
         Ok(())
+    }
+}
+
+/// Inode d'un dossier : il le suit d'un endroit à l'autre. `None` s'il n'est
+/// pas là.
+pub fn numero(dir: &Path) -> Result<Option<u64>, RuntimeError> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(dir) {
+        Ok(m) => Ok(Some(m.ino())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(RuntimeError::io(dir, e)),
+    }
+}
+
+fn renommer(de: &Path, vers: &Path, flags: RenameFlags) -> Result<(), RuntimeError> {
+    let ici = rustix::fs::CWD;
+    rustix::fs::renameat_with(ici, de, ici, vers, flags)
+        .map_err(|e| RuntimeError::io(vers, e.into()))?;
+    // Sur le disque avant la suite : une coupure de courant ne doit pas rendre
+    // l'ordre des étapes.
+    for d in [vers.parent(), de.parent()].into_iter().flatten() {
+        let ouvert = File::open(d).and_then(|f| f.sync_all());
+        ouvert.map_err(|e| RuntimeError::io(d, e))?;
+    }
+    Ok(())
+}
+
+/// Déplace un dossier d'un coup. `vers` ne doit pas exister ; son parent est créé.
+pub fn deplacer(de: &Path, vers: &Path) -> Result<(), RuntimeError> {
+    if let Some(d) = vers.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o711)
+            .create(d)
+            .map_err(|e| RuntimeError::io(d, e))?;
+    }
+    renommer(de, vers, RenameFlags::NOREPLACE)
+}
+
+/// Échange ce qu'il y a à deux endroits, d'un coup. L'un des deux peut être vide :
+/// l'autre y va. Le refaire remet tout comme avant.
+///
+/// Le service doit être arrêté.
+pub fn echanger(a: &Path, b: &Path) -> Result<(), RuntimeError> {
+    match (numero(a)?, numero(b)?) {
+        (Some(_), Some(_)) => renommer(b, a, RenameFlags::EXCHANGE),
+        (None, Some(_)) => deplacer(b, a),
+        (Some(_), None) => deplacer(a, b),
+        (None, None) => Ok(()),
+    }
+}
+
+/// Attend que tout ce qui est écrit sur le système de fichiers de `dir` soit sur le
+/// disque.
+pub fn confirmer(dir: &Path) -> Result<(), RuntimeError> {
+    let f = File::open(dir).map_err(|e| RuntimeError::io(dir, e))?;
+    rustix::fs::syncfs(&f).map_err(|e| RuntimeError::io(dir, e.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn poser(d: &Path, quoi: &str) {
+        fs::create_dir_all(d).unwrap();
+        fs::write(d.join("quoi"), quoi).unwrap();
+    }
+
+    fn lu(d: &Path) -> Option<String> {
+        fs::read_to_string(d.join("quoi")).ok()
+    }
+
+    #[test]
+    fn swapping_twice_changes_nothing() {
+        for (en_place, garde) in [(true, true), (true, false), (false, true), (false, false)] {
+            let t = tempfile::tempdir().unwrap();
+            let (a, b) = (t.path().join("a/data"), t.path().join("b/data"));
+            for (d, oui, quoi) in [(&a, en_place, "a"), (&b, garde, "b")] {
+                if oui {
+                    poser(d, quoi);
+                }
+            }
+            let avant = [lu(&a), lu(&b)];
+            echanger(&a, &b).unwrap();
+            assert_eq!([lu(&b), lu(&a)], avant);
+            echanger(&a, &b).unwrap();
+            assert_eq!([lu(&a), lu(&b)], avant);
+        }
+    }
+
+    /// Un volume déjà là n'est jamais écrasé.
+    #[test]
+    fn moving_never_overwrites() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        poser(&a, "a");
+        poser(&b, "b");
+        deplacer(&a, &b).unwrap_err();
+        assert_eq!(
+            [lu(&a).as_deref(), lu(&b).as_deref()],
+            [Some("a"), Some("b")]
+        );
+    }
+
+    /// L'époque reste à côté du volume en place : une instance d'avant l'échange
+    /// n'écrit pas dans le neuf.
+    #[test]
+    fn epoch_stays_with_the_place() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a/data"), t.path().join("b/data"));
+        poser(&a, "ancien");
+        poser(&b, "neuf");
+        write_fence(&a, 7).unwrap();
+        echanger(&a, &b).unwrap();
+        assert_eq!(lu(&a).as_deref(), Some("neuf"));
+        assert_eq!(check_fence(&a, 6).unwrap_err().current, 7);
     }
 }

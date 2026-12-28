@@ -24,6 +24,8 @@ use crate::{
 
 /// Étiquette : image d'origine d'une image durcie.
 pub const LABEL_SOURCE: &str = "io.ruche.source";
+/// Ce que l'historique de l'image dit d'une couche ajoutée ici.
+pub(crate) const HISTOIRE: &str = "ruche harden";
 /// Utilisateur donné à une image qui tournait en root (celui de distroless).
 const UID: u32 = 65532;
 
@@ -332,13 +334,12 @@ pub fn harden(
     let (layer, size) = added?;
 
     let mut config = read(&base.config)?;
+    let mut faites = base.faites_ici(&config);
+    faites.push(layer.clone());
     settings(&mut config, source, &layers, changes);
     push(&mut config["rootfs"]["diff_ids"], json!(layer));
     if config["history"].is_array() {
-        push(
-            &mut config["history"],
-            json!({"created_by": "ruche harden"}),
-        );
+        push(&mut config["history"], json!({"created_by": HISTOIRE}));
     }
     let config = serde_json::to_vec(&config).expect("sérialisable");
 
@@ -361,13 +362,16 @@ pub fn harden(
     all.push(layer);
     store.update_record(&digest, |old| {
         // Déjà fabriquée : ses namespaces et sa liste de paquets restent.
-        old.unwrap_or(ImageRecord {
+        let mut rec = old.unwrap_or(ImageRecord {
             manifest: digest.clone(),
             config,
             layers: all,
             sbom: None,
             local: Some(Default::default()),
-        })
+            faites: vec![],
+        });
+        rec.faites = faites;
+        rec
     })?;
     Ok(digest)
 }

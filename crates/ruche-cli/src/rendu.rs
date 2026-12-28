@@ -159,6 +159,23 @@ pub(crate) fn proche(s: i64, t0: i64) -> String {
     format!("{jour} {}", d.strftime("%H:%M"))
 }
 
+/// Jour et minute, d'une heure en secondes.
+pub fn jour(secs: u64) -> String {
+    let t = local(secs.saturating_mul(1000));
+    t.strftime("%Y-%m-%d à %H:%M").to_string()
+}
+
+/// Le même moment, vu de `now` : `03:00`, `hier 03:00`, ou la date.
+pub(crate) fn moment(secs: u64, now: &Zoned) -> String {
+    let t = local(secs.saturating_mul(1000));
+    let heure = t.strftime("%H:%M").to_string();
+    match now.date().yesterday() {
+        _ if t.date() == now.date() => heure,
+        Ok(h) if t.date() == h => format!("hier {heure}"),
+        _ => format!("le {}", jour(secs)),
+    }
+}
+
 /// Décalage de l'heure affichée, par exemple `UTC+01:00`.
 pub(crate) fn zone() -> String {
     Zoned::now().strftime("UTC%:z").to_string()

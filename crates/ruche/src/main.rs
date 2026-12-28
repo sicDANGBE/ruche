@@ -8,6 +8,7 @@ mod admission;
 mod alloc;
 mod capture;
 mod cluster;
+mod coffre;
 mod daemon;
 mod debug;
 mod driver;
@@ -21,6 +22,7 @@ mod mesures;
 mod node;
 mod operate;
 mod passages;
+mod pauses;
 mod people;
 mod premier;
 mod remise;
@@ -28,7 +30,7 @@ mod routes;
 mod sante;
 mod trail;
 
-use ruche_cli::Commande;
+use ruche_cli::{Commande, SauvegardeAction};
 use ruche_runtime::prereq::{CheckOptions, RealHost, Severity, check, erasable_trace};
 
 /// Services traçables sans copie protégée, si un démon répond.
@@ -84,7 +86,7 @@ fn run_check(
 
 fn main() -> ExitCode {
     // Sous-commandes internes, avant clap et avant tout runtime asynchrone :
-    // `__run` et `__exec` doivent rester à un seul fil (ils appellent fork).
+    // `__run`, `__exec` et `__coffre` doivent rester à un seul fil (ils appellent fork).
     let args: Vec<String> = std::env::args().collect();
     // Rien de ce que ce processus a reçu ne doit passer à un conteneur.
     if let Err(e) = ruche_runtime::descripteurs_prives() {
@@ -93,7 +95,10 @@ fn main() -> ExitCode {
     }
     match args.get(1).map(String::as_str) {
         Some("__run") => return ruche_runtime::run_main(&args[2..]),
-        Some("__exec") => return ruche_runtime::exec_main(&args[2..]),
+        Some("__exec") => return ruche_runtime::exec_main(&args[2..], false),
+        Some("__flux") => return ruche_runtime::exec_main(&args[2..], true),
+        Some("__coffre") => return coffre::processus::coffre_main(),
+        Some("__mesure") => return coffre::mesure::mesure_main(&args[2..]),
         Some("__userns") => return ruche_runtime::rootfs::userns_main(),
         Some("__garde") => return ruche_runtime::garde_main(&args[2..]),
         Some("__sante") => return sante::machine::sonde_main(&args[2..]),
@@ -183,6 +188,32 @@ fn main() -> ExitCode {
                     reserve,
                 })
                 .await
+            }
+            Commande::Sauvegarde {
+                action:
+                    Some(SauvegardeAction::Cle {
+                        depuis: Some(depot),
+                        ..
+                    }),
+                ..
+            } => return coffre::cle::hors_ligne(depot).await,
+            Commande::Restaurer {
+                copie,
+                depuis,
+                cluster_perdu,
+                abandonner,
+                data,
+                ..
+            } => {
+                let o = coffre::serveur::commande::Options {
+                    depuis: depuis.as_deref().map(std::path::Path::new),
+                    copie: copie.as_deref(),
+                    cluster_perdu: *cluster_perdu,
+                    abandonner: *abandonner,
+                    data,
+                    socket: &cli.socket,
+                };
+                return coffre::serveur::commande::commande(o).await;
             }
             _ => Err("commande inattendue".into()),
         };

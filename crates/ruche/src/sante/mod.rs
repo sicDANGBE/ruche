@@ -14,6 +14,8 @@ mod reseau;
 pub mod ronde;
 mod systeme;
 
+pub use disque::pris_a_plus_de;
+
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::os::unix::fs::OpenOptionsExt;

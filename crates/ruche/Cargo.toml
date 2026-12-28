@@ -30,10 +30,11 @@ ruche-reconcile.workspace = true
 ruche-api.workspace = true
 ruche-debug.workspace = true
 ruche-cli.workspace = true
+ruche-coffre.workspace = true
 
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 nix = { workspace = true, features = ["process", "user", "hostname", "net"] }
-rustix = { workspace = true, features = ["process", "net", "termios"] }
+rustix = { workspace = true, features = ["process", "net", "termios", "fs", "event", "pipe", "stdio"] }
 futures.workspace = true
 zeroize.workspace = true
 serde_json.workspace = true

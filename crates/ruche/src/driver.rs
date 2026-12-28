@@ -363,6 +363,25 @@ impl RuntimeDriver {
             .collect()
     }
 
+    /// Vrai tant qu'un conteneur de ce service tourne ou va partir. Un conteneur
+    /// ajouté s'arrête après le principal, et écrit peut-être encore dans un
+    /// volume.
+    pub fn occupe(&self, ns: &NamespacePath, service: &Name) -> bool {
+        let prefix = service_prefix(ns, service);
+        let ids: Vec<String> = {
+            let nets = self.0.nets.lock().unwrap_or_else(|e| e.into_inner());
+            let siens = nets.keys();
+            let siens = siens.filter(|id| instance_prefix(id) == Some(prefix.as_str()));
+            siens.cloned().collect()
+        };
+        let tourne = |rt: &Runtime, id: &str| matches!(rt.status(id), InstanceStatus::Running(_));
+        ids.iter().any(|id| {
+            let ajoutes = self.added(id).into_iter();
+            let mut ajoutes = ajoutes.map(|n| pod::added_id(id, &n));
+            self.busy(id) || tourne(&self.0.rt, id) || ajoutes.any(|a| tourne(&self.0.annexes, &a))
+        })
+    }
+
     /// Journaux des instances présentes d'un service, en marche ou non.
     pub fn logs(&self, ns: &NamespacePath, service: &Name) -> Vec<LogFile> {
         let prefix = service_prefix(ns, service);
@@ -459,6 +478,17 @@ impl RuntimeDriver {
         cmd: &[String],
     ) -> Result<(ruche_runtime::Input, ruche_runtime::Program), String> {
         self.0.rt.exec(id, cmd, true).map_err(runtime_err)
+    }
+
+    /// Lance un export dans une instance : sa sortie normale va dans `sortie`.
+    pub fn exporter(
+        &self,
+        id: &str,
+        cmd: &[String],
+        sortie: std::os::fd::OwnedFd,
+    ) -> Result<ruche_runtime::Export, String> {
+        let e = self.0.rt.exec_flux(id, cmd, sortie);
+        e.map_err(runtime_err)
     }
 
     /// Plage d'uid d'une instance.
@@ -584,6 +614,17 @@ impl RuntimeDriver {
         }
         let config = config.ok_or_else(|| err("R1002", "aucune image d'outils"))?;
         Ok((config, dirs))
+    }
+
+    /// Plage d'uid d'un projet, enregistrée avant usage.
+    pub async fn project_range(&self, ns: &NamespacePath) -> Result<UidRange, String> {
+        let mut alloc = self.0.alloc.lock().await;
+        let avant = alloc.clone();
+        let plage = alloc.uid_range(ns);
+        if *alloc != avant {
+            self.save_alloc(&alloc)?;
+        }
+        Ok(plage)
     }
 
     /// Plage d'uid d'une session, enregistrée avant usage.
@@ -1118,6 +1159,47 @@ impl RuntimeDriver {
             files,
         })
         .await
+    }
+
+    /// Instance d'un service à part, sur les volumes donnés et sans réseau : `netns`
+    /// n'a que lui-même. Inconnue du réconciliateur, du DNS et du proxy.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apart(
+        &self,
+        id: &str,
+        dir: &Path,
+        spec: &ServiceSpec,
+        range: UidRange,
+        volumes: Vec<VolumeMount>,
+        netns: &Path,
+        env: &[(String, String)],
+        files: &[(String, String)],
+    ) -> Result<(ContainerSpec, Confidentiel), String> {
+        let allowed = allowed_registries(&self.0.state, &spec.namespace);
+        let images = &self.0.images;
+        let layers = ruche_image::ensure(&spec.image, &allowed, &images.store, &images.puller);
+        let layers = layers.await.map_err(|e| err(e.code(), e))?;
+        std::fs::create_dir_all(dir).map_err(|e| err("R0901", e))?;
+        self.assemble(Build {
+            id,
+            dir,
+            spec,
+            layers,
+            range,
+            volumes,
+            owns: true,
+            netns,
+            addr: Ipv4Addr::LOCALHOST,
+            gateway: Ipv4Addr::LOCALHOST,
+            env,
+            files,
+        })
+        .await
+    }
+
+    /// Espace réseau d'une instance de ce nœud.
+    pub fn netns(&self, id: &str) -> PathBuf {
+        link::netns_path(&self.0.paths.netns, id)
     }
 
     /// Racine, fichiers de noms, volumes et spécification d'une instance dont

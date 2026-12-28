@@ -338,11 +338,14 @@ pub fn config_hash(
     env: &[(String, String)],
     files: &[(String, String)],
 ) -> String {
+    // `ephemere` ne règle que les copies : rien ne change dans le conteneur.
+    let mut volumes = spec.volumes.clone();
+    volumes.values_mut().for_each(|v| v.ephemere = false);
     let mut v = serde_json::json!({
         "image": spec.image,
         "probe": spec.probe,
         "probe_timing": spec.probe_timing,
-        "volumes": spec.volumes,
+        "volumes": volumes,
         "ports": spec.ports,
         "env": env,
     });

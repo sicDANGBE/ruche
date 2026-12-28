@@ -1,0 +1,539 @@
+//! `ruche sauvegarde` et `ruche disque` : copies, leurs disques et leur clé.
+
+use std::io::IsTerminal;
+use std::path::Path;
+use std::process::ExitCode;
+
+use ruche_api::ApiClient;
+use ruche_core::{Name, human};
+use serde_json::{Value, json};
+
+use crate::debug::printable;
+use crate::fail;
+use crate::master::{Screen, give_up, line, read_shares, send};
+use crate::mfa::{Echo, call, refused};
+use crate::rendu::jour;
+use crate::restaurer::reste;
+use crate::status::{json as brut, text};
+
+pub(crate) async fn cle(api: &ApiClient, machine: Option<&Name>) -> ExitCode {
+    let what = "Collez 2 parts de la clé maître, une par ligne";
+    let Some(shares) = read_shares(what, true).await else {
+        give_up("Rien n'a été affiché.");
+    };
+    let mut chemin = "/v1/sauvegarde/cle".to_owned();
+    if let Some(nom) = machine {
+        chemin = format!("{chemin}?machine={nom}");
+    }
+    match send(api, &chemin, &shares).await {
+        Ok((200, v)) => {
+            let Some(mot) = v["mot_de_passe"].as_str() else {
+                return fail("réponse du démon illisible");
+            };
+            montrer(mot, v["machine"].as_u64().unwrap_or_default(), None).await;
+            ExitCode::SUCCESS
+        }
+        Ok((_, v)) => refused(&v),
+        Err(e) => fail(e),
+    }
+}
+
+/// Le début d'un numéro de copie, comme restic les montre.
+pub(crate) fn numero(v: &Value) -> String {
+    printable(text(v)).chars().take(8).collect()
+}
+
+/// Des fichiers et pourquoi, un par ligne.
+pub(crate) fn fichiers(liste: &[Value], total: u64) -> String {
+    let un = |f: &Value| {
+        let mot = |n: &str| printable(text(&f[n]));
+        format!("    {} : {}\n", mot("chemin"), mot("raison"))
+    };
+    liste.iter().map(un).collect::<String>() + &reste(total, liste.len())
+}
+
+/// `ruche sauvegarde`
+pub(crate) async fn table(api: &ApiClient, en_json: bool) -> ExitCode {
+    match call(api, "GET", "/v1/sauvegarde", Value::Null).await {
+        Ok(v) if en_json => brut(&v),
+        Ok(v) => {
+            print!("{}", tableau(&v));
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// Une copie dans sa case : sa date et son disque.
+fn case(c: &Value) -> String {
+    let date = |n: &str| c[n].as_u64().map(jour);
+    let quoi = match text(&c["etat"]) {
+        "jamais" => "pas encore".to_owned(),
+        "en-cours" => "en cours".to_owned(),
+        "incomplete" => format!("⚠ incomplète, {}", date("date").unwrap_or_default()),
+        "manquee" => match date("bonne") {
+            Some(b) => format!("⚠ échec, bonne : {b}"),
+            None => "⚠ échec, aucune bonne".to_owned(),
+        },
+        _ => date("date").unwrap_or_default(),
+    };
+    format!("{quoi} ({})", printable(text(&c["disque"])))
+}
+
+fn tableau(v: &Value) -> String {
+    let lignes = v["services"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if lignes.is_empty() {
+        return "Rien à copier : aucun service n'a de données à garder.\n".into();
+    }
+    // Un service peut aller sur plusieurs disques : une ligne chacun.
+    let mut cases = vec![[
+        "SERVICE".into(),
+        "COPIE LOCALE".into(),
+        "COPIE AILLEURS".into(),
+    ]];
+    let mut notes = vec![vec![]];
+    for l in lignes {
+        let copies = l["copies"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let cote = |local: bool| {
+            let c = copies.iter().filter(move |c| (c["local"] == true) == local);
+            c.map(case).collect::<Vec<String>>()
+        };
+        let (ici, ailleurs) = (cote(true), cote(false));
+        let service = printable(text(&l["service"]));
+        for i in 0..ici.len().max(ailleurs.len()).max(1) {
+            let mot = |v: &[String]| v.get(i).cloned();
+            let vide = |v: &[String]| if v.is_empty() { "-" } else { "" }.to_owned();
+            let nom = if i == 0 {
+                service.clone()
+            } else {
+                String::new()
+            };
+            cases.push([
+                nom,
+                mot(&ici).unwrap_or_else(|| vide(&ici)),
+                mot(&ailleurs).unwrap_or_else(|| vide(&ailleurs)),
+            ]);
+            notes.push(vec![]);
+        }
+        let fin = notes.last_mut().expect("une ligne au moins");
+        if l["sans_copie"] == true {
+            fin.push(format!("⚠ {}", printable(text(&l["avis"]))));
+        }
+        if let Some(m) = l["sur"].as_str() {
+            fin.push(sur(&printable(m), l, copies.is_empty()));
+        }
+        for c in copies {
+            if let Some(r) = c["raison"].as_str() {
+                fin.push(format!(
+                    "↳ {} : {}",
+                    printable(text(&c["disque"])),
+                    printable(r)
+                ));
+            }
+        }
+        if let Some(d) = l["restaurable"].as_u64() {
+            let (ns, n) = service.rsplit_once('/').unwrap_or_default();
+            fin.push(format!(
+                "↳ restauré le {} : `ruche restaurer {n} -n {ns} --annuler` remet le volume d'avant",
+                jour(d)
+            ));
+        }
+    }
+    let large = |i: usize| {
+        let l = cases.iter().map(|c| c[i].chars().count());
+        l.max().unwrap_or(0)
+    };
+    let (a, b) = (large(0), large(1));
+    let mut t = String::new();
+    for (c, notes) in cases.iter().zip(&notes) {
+        let ligne = format!("{:<a$}  {:<b$}  {}", c[0], c[1], c[2]);
+        t.push_str(ligne.trim_end());
+        t.push('\n');
+        for n in notes {
+            t.push_str(&format!("  {n}\n"));
+        }
+    }
+    t
+}
+
+/// Un service dont les volumes sont sur une autre machine. `copies` d'ici : il y est
+/// parti depuis.
+fn sur(machine: &str, l: &Value, jamais_ici: bool) -> String {
+    let ou = match l["perdue"] == true {
+        true => format!("↳ sa machine, « {machine} », n'est plus dans le cluster"),
+        false => format!("↳ sur « {machine} » : `ruche sauvegarde` y montre ses copies"),
+    };
+    match jamais_ici {
+        true => ou,
+        false => {
+            format!("{ou} ; celles d'ici, et ses volumes d'avant, restent mais ne sont plus copiés")
+        }
+    }
+}
+
+/// `ruche sauvegarde lister <service>`
+pub(crate) async fn lister(
+    api: &ApiClient,
+    service: &str,
+    namespace: &str,
+    en_json: bool,
+) -> ExitCode {
+    let chemin = format!("/v1/sauvegarde/copies/{namespace}/{service}");
+    match call(api, "GET", &chemin, Value::Null).await {
+        Ok(v) if en_json => brut(&v),
+        Ok(v) => {
+            let (texte, lu) = copies(&v);
+            print!("{texte}");
+            match lu {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::FAILURE,
+            }
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// Les copies de chaque disque, et si l'un d'eux au moins s'est lu.
+fn copies(v: &Value) -> (String, bool) {
+    let mut t = String::new();
+    let mut lu = false;
+    for d in v["disques"].as_array().into_iter().flatten() {
+        if let Some(nom) = d["disque"].as_str() {
+            t.push_str(&format!("Disque « {} »\n", printable(nom)));
+        }
+        if let Some(code) = d["code"].as_str() {
+            t.push_str(&format!(
+                "  ✗ {} : {}\n   = aide : {}\n",
+                printable(code),
+                printable(text(&d["erreur"])),
+                printable(text(&d["aide"]))
+            ));
+            continue;
+        }
+        lu = true;
+        let copies = d["copies"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if copies.is_empty() {
+            t.push_str("  aucune copie\n");
+        }
+        for c in copies {
+            let date = jour(c["date"].as_u64().unwrap_or_default());
+            let taille = human(c["octets"].as_u64().unwrap_or_default());
+            t.push_str(&format!("  {}  {date}  {taille:>9}", numero(&c["copie"])));
+            if c["complet"] != true {
+                let n = c["non_copies_total"].as_u64().unwrap_or_default();
+                t.push_str(&format!("  ⚠ incomplète, il y manque {n} fichier(s)"));
+            }
+            let alertes = c["alertes"].as_array().map_or(0, Vec::len);
+            if alertes > 0 {
+                t.push_str("  ⚠ copie pas sûre");
+            }
+            t.push('\n');
+        }
+        for p in d["pannes"].as_array().into_iter().flatten() {
+            t.push_str(&format!("  ⚠ {}\n", printable(text(p))));
+        }
+        match d["abimees"].as_u64().unwrap_or_default() {
+            0 => {}
+            n => t.push_str(&format!("  ⚠ {n} copie(s) illisible(s), non montrée(s)\n")),
+        }
+    }
+    (t, lu)
+}
+
+/// `ruche sauvegarde lancer`
+pub(crate) async fn lancer(
+    api: &ApiClient,
+    service: Option<&str>,
+    namespace: Option<&str>,
+) -> ExitCode {
+    let demande = json!({ "service": service, "namespace": namespace });
+    let v = match call(api, "POST", "/v1/sauvegarde/lancer", demande).await {
+        Ok(v) => v,
+        Err((_, code)) => return code,
+    };
+    let copies = v["copies"].as_array().cloned().unwrap_or_default();
+    let ailleurs = v["ailleurs"].as_array().cloned().unwrap_or_default();
+    // Rien à copier ici, mais une autre machine a les siens : rien n'a échoué.
+    let mut bonnes = !copies.is_empty() || !ailleurs.is_empty();
+    for c in &copies {
+        let (texte, bonne) = une_copie(c);
+        print!("{texte}");
+        bonnes &= bonne;
+    }
+    for a in &ailleurs {
+        println!("{}", d_ailleurs(a));
+    }
+    match bonnes {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
+    }
+}
+
+/// Services qu'une autre machine copie, ou que rien ne copie.
+fn d_ailleurs(a: &Value) -> String {
+    let services = a["services"].as_array().into_iter().flatten();
+    let services: Vec<String> = services.map(|s| printable(text(s))).collect();
+    let quoi = match (a["temoin"] == true, a["perdue"] == true) {
+        (true, _) => "pas sauvegardé : c'est un témoin, sans clé de copie",
+        (_, true) => "pas copié : elle n'est plus dans le cluster",
+        _ => "à copier là-bas, avec `ruche sauvegarde lancer`",
+    };
+    format!(
+        "↳ sur « {} » : {} ({quoi})",
+        printable(text(&a["machine"])),
+        services.join(", ")
+    )
+}
+
+/// Ce qu'une copie a donné, et si on peut compter dessus.
+fn une_copie(c: &Value) -> (String, bool) {
+    let (mut t, bonne) = resultat(c);
+    for i in c["infos"].as_array().into_iter().flatten() {
+        t.push_str(&format!("  ↳ {}\n", printable(text(i))));
+    }
+    (t, bonne)
+}
+
+fn resultat(c: &Value) -> (String, bool) {
+    let mot = |v: &Value| printable(v.as_str().unwrap_or_default());
+    let mut ou = mot(&c["service"]);
+    if let Some(d) = c["disque"].as_str() {
+        ou = format!("{ou} → {}", printable(d));
+    }
+    if let Some(code) = c["code"].as_str() {
+        let (e, aide) = (mot(&c["erreur"]), mot(&c["aide"]));
+        let code = printable(code);
+        return (
+            format!("✗ {ou} : {code} : {e}\n   = aide : {aide}\n"),
+            false,
+        );
+    }
+    let taille = |n: &str| human(c[n].as_u64().unwrap_or_default());
+    let mut fait = format!(
+        "{} copiés, {} ajoutés",
+        taille("octets"),
+        taille("nouveaux")
+    );
+    match c["changes"].as_u64().unwrap_or_default() {
+        0 => {}
+        1 => fait.push_str(", 1 fichier modifié pendant la copie"),
+        n => fait.push_str(&format!(", {n} fichiers modifiés pendant la copie")),
+    }
+    let liste = |n: &str| c[n].as_array().cloned().unwrap_or_default();
+    let alertes = liste("alertes");
+    let complet = c["complet"] == true;
+    if complet && alertes.is_empty() {
+        return (format!("✓ {ou} : {fait}\n"), true);
+    }
+    let mut t = format!("⚠ {ou} : {fait}, mais la copie n'est pas sûre\n");
+    if !complet {
+        let n = c["manquants"].as_u64().unwrap_or_default();
+        t.push_str(&format!("  il y manque {n} fichier(s) ou dossier(s) :\n"));
+        for f in liste("non_copies") {
+            t.push_str(&format!(
+                "    {} : {}\n",
+                mot(&f["chemin"]),
+                mot(&f["raison"])
+            ));
+        }
+    }
+    for a in &alertes {
+        t.push_str(&format!("  {}\n", mot(a)));
+    }
+    (t, false)
+}
+
+/// `ruche disque accepter <nom>`
+pub(crate) async fn accepter(api: &ApiClient, nom: &Name) -> ExitCode {
+    let chemin = format!("/v1/disques/{nom}/accepter");
+    match call(api, "POST", &chemin, Value::Null).await {
+        Ok(_) => {
+            println!("✓ disque « {nom} » accepté : la prochaine copie y crée son dépôt");
+            println!("  `ruche disque` le mesurera après cette copie");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// `ruche sauvegarde cle --renouveler`
+pub(crate) async fn renouveler(api: &ApiClient) -> ExitCode {
+    eprintln!(
+        "Les prochaines copies de cette machine iront dans un dépôt neuf, sous une clé neuve :"
+    );
+    eprintln!("  - la première reprend tout : il faut autant de place que la première fois ;");
+    eprintln!("  - l'ancien dépôt reste, et se lit avec `ruche sauvegarde cle --depuis` et les");
+    eprintln!("    parts d'au moment de sa dernière copie : gardez-les tant que vous le gardez.");
+    eprintln!("Si des parts ont été volées, faites d'abord `ruche rekey`.\n");
+    if std::io::stdin().is_terminal() {
+        eprint!("Pour continuer, tapez « renouveler » : ");
+    }
+    if line().await.as_deref() != Some("renouveler") {
+        eprintln!("Rien n'a changé.");
+        return ExitCode::FAILURE;
+    }
+    match call(api, "POST", "/v1/sauvegarde/cle/renouveler", Value::Null).await {
+        Ok(v) => {
+            let depot = printable(v["depot"].as_str().unwrap_or_default());
+            println!("✓ clé renouvelée : la prochaine copie crée le dépôt `{depot}`");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
+/// Affiche le mot de passe des copies d'une machine, puis comment s'en servir :
+/// sur le second écran dans un terminal, seul sur la sortie standard sinon.
+pub async fn montrer(mot_de_passe: &str, machine: u64, depot: Option<&Path>) {
+    let depot = depot.map_or("<dossier du dépôt>".into(), |d| {
+        citer(&printable(&d.display().to_string()))
+    });
+    let screen = Screen::open();
+    eprintln!("Mot de passe des copies de la machine numéro {machine} :");
+    eprintln!();
+    println!("{mot_de_passe}");
+    eprintln!();
+    if screen.0 {
+        let _echo = Echo::off();
+        eprint!("Entrée quand il est copié (il disparaîtra de l'écran) : ");
+        if line().await.is_none() {
+            drop((_echo, screen));
+            give_up("Le mot de passe est effacé de l'écran.");
+        }
+    }
+    drop(screen);
+    eprintln!("⚠ Il ouvre à lui seul toutes les copies de cette machine, même après un");
+    eprintln!("  `ruche rekey`. Ne le gardez pas et ne l'envoyez pas : 2 parts le redonnent.");
+    eprintln!();
+    eprintln!("Pour lire les copies avec restic, dans un terminal root (`sudo -s`) :");
+    eprintln!("  read -rs RESTIC_PASSWORD");
+    eprintln!("puis collez le mot de passe et validez : rien ne s'affiche, et il n'entre pas");
+    eprintln!("dans l'historique du terminal. Ensuite :");
+    eprintln!("  export RESTIC_PASSWORD");
+    eprintln!("  restic -r {depot} snapshots");
+    eprintln!("  unset RESTIC_PASSWORD");
+}
+
+/// Chemin à recopier dans un shell.
+fn citer(chemin: &str) -> String {
+    let simple = |c: char| c.is_alphanumeric() || "/._-+,:@%=".contains(c);
+    match !chemin.is_empty() && chemin.chars().all(simple) {
+        true => chemin.to_owned(),
+        false => format!("'{}'", chemin.replace('\'', r"'\''")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsafe_copy_is_never_shown_as_good() {
+        let bonne = json!({
+            "service": "m/site", "disque": "coffre", "octets": 2048, "nouveaux": 1024,
+            "complet": true, "manquants": 0, "non_copies": [], "alertes": [],
+        });
+        let (t, ok) = une_copie(&bonne);
+        assert_eq!(t, "✓ m/site → coffre : 2 Kio copiés, 1 Kio ajoutés\n");
+        assert!(ok);
+        let mut v = bonne.clone();
+        v["changes"] = json!(2);
+        let (t, ok) = une_copie(&v);
+        assert!(t.contains(", 2 fichiers modifiés pendant") && ok, "{t}");
+        let mut v = bonne.clone();
+        v["alertes"] = json!(["attention"]);
+        let (t, ok) = une_copie(&v);
+        assert!(
+            t.starts_with("⚠") && t.contains("  attention\n") && !ok,
+            "{t}"
+        );
+        let mut v = bonne.clone();
+        v["infos"] = json!(["images ailleurs"]);
+        let (t, ok) = une_copie(&v);
+        assert!(
+            t.starts_with("✓") && t.ends_with("  ↳ images ailleurs\n"),
+            "{t}"
+        );
+        assert!(ok);
+        let mut v = bonne;
+        v["complet"] = json!(false);
+        v["manquants"] = json!(1);
+        v["non_copies"] = json!([{ "chemin": "v/a", "raison": "illisible" }]);
+        let (t, ok) = une_copie(&v);
+        assert!(
+            t.contains("manque 1") && t.contains("v/a : illisible") && !ok,
+            "{t}"
+        );
+        let v = json!({ "service": "m/site", "code": "R1720", "erreur": "x", "aide": "y" });
+        let (t, ok) = une_copie(&v);
+        assert_eq!(t, "✗ m/site : R1720 : x\n   = aide : y\n");
+        assert!(!ok);
+    }
+
+    #[test]
+    fn table_tells_each_disk_and_who_has_none() {
+        let v = json!({ "services": [
+            { "service": "m/base", "sans_copie": false, "restaurable": 1_700_000_000, "copies": [
+                { "disque": "coffre", "local": true, "etat": "bonne", "date": 1_800_000_000 },
+                { "disque": "usb", "local": true, "etat": "jamais" },
+                { "disque": "nas", "local": false, "etat": "manquee", "raison": "R1720 : absent" },
+            ] },
+            { "service": "m/site", "sans_copie": true, "avis": "aucune sauvegarde : ses données ne sont copiées nulle part", "copies": [] },
+            { "service": "m/loin", "sans_copie": false, "sur": "b", "copies": [] },
+        ] });
+        let t = tableau(&v);
+        let l: Vec<&str> = t.lines().collect();
+        assert!(l[0].starts_with("SERVICE  COPIE LOCALE"), "{t}");
+        assert!(
+            l[1].contains(&jour(1_800_000_000)) && l[1].contains("(coffre)"),
+            "{t}"
+        );
+        assert!(l[1].ends_with("⚠ échec, aucune bonne (nas)"), "{t}");
+        assert_eq!(l[2].trim(), "pas encore (usb)");
+        assert_eq!(l[3], "  ↳ nas : R1720 : absent");
+        assert!(l[4].contains("ruche restaurer base -n m --annuler"), "{t}");
+        assert!(
+            l[5].starts_with("m/site") && l[6].contains("⚠ aucune sauvegarde"),
+            "{t}"
+        );
+        assert!(l[7].starts_with("m/loin   -"), "{t}");
+        assert_eq!(
+            l[8],
+            "  ↳ sur « b » : `ruche sauvegarde` y montre ses copies"
+        );
+        assert!(tableau(&json!({ "services": [] })).contains("Rien à copier"));
+    }
+
+    #[test]
+    fn copies_are_listed_disk_by_disk() {
+        let v = json!({ "disques": [
+            { "disque": "coffre", "abimees": 1, "pannes": ["un ancien dépôt : abîmé"], "copies": [
+                { "copie": "0123456789", "date": 1_800_000_000, "octets": 2048, "complet": true, "alertes": [] },
+                { "copie": "ffffffffff", "date": 1_700_000_000, "octets": 0, "complet": false, "non_copies_total": 3 },
+            ] },
+            { "disque": "usb", "code": "R1720", "erreur": "absent", "aide": "branchez-le" },
+        ] });
+        let (t, lu) = copies(&v);
+        assert!(
+            t.contains("  01234567  ") && t.contains("2 Kio\n") && lu,
+            "{t}"
+        );
+        assert!(
+            t.contains("manque 3 fichier(s)") && t.contains("1 copie(s) illisible(s)"),
+            "{t}"
+        );
+        assert!(t.contains("⚠ un ancien dépôt : abîmé"), "{t}");
+        assert!(
+            t.contains("Disque « usb »\n  ✗ R1720 : absent\n   = aide : branchez-le"),
+            "{t}"
+        );
+        assert!(!copies(&json!({ "disques": [{ "code": "R1724" }] })).1);
+    }
+
+    #[test]
+    fn printed_path_is_safe_to_paste() {
+        assert_eq!(citer("/mnt/disque2/ruche"), "/mnt/disque2/ruche");
+        assert_eq!(citer("/mnt/mon disque"), "'/mnt/mon disque'");
+        assert_eq!(citer("/mnt/$(id)'x"), r"'/mnt/$(id)'\''x'");
+    }
+}

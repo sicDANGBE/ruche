@@ -107,8 +107,9 @@ node = "ionos"
   machine (`R1528`).
 
 `ruche status` montre la machine de chaque service. `logs`, `restart`, `stop` et `start` marchent
-depuis n'importe quelle machine de confiance. `debug` et `load` se lancent sur celle du service ;
-sinon Ruche dit laquelle (`R1529`). Un témoin ne commande que ses propres services.
+depuis n'importe quelle machine de confiance. `debug`, `load` et `restaurer` se lancent sur celle du
+service ; sinon Ruche dit laquelle (`R1529`). Les copies aussi se font sur chaque machine, vers ses
+propres disques : [sauvegarder un cluster](reference-sauvegarde.md#dans-un-cluster). Un témoin ne commande que ses propres services.
 
 ### Un service en appelle un autre
 
@@ -363,7 +364,8 @@ dans l'audit de chaque machine.
   machine déchiffre. N'y placez que des services dont les secrets peuvent y vivre.
 
 La clé d'une machine est dans `/var/lib/ruche/noeud.cle`, lisible par root seul. Ne la copiez pas :
-deux machines avec la même clé se gênent, et Ruche le signale (`R1504`).
+deux machines avec la même clé se gênent, et Ruche le signale (`R1504`). Elle est déjà, chiffrée,
+dans les [copies de l'état de Ruche](reference-sauvegarde.md#létat-de-ruche).
 
 ### Vérifier l'audit d'une autre machine
 
@@ -395,6 +397,7 @@ machines inscrites **depuis** la sauvegarde sont à inscrire à nouveau, et cell
 | `ruche node` montre | À vérifier |
 |---|---|
 | `attend d'être inscrite` | `ruche node add` n'a pas été lancé sur la machine maître, ou avec une autre carte |
+| `n'a pas de copie de l'état : elle a déjà ses propres sauvegardes` | ses copies ne s'ouvriraient plus : voir le [guide des sauvegardes](reference-sauvegarde.md#entrer-dans-un-cluster-en-sortir) |
 | `elle a des services : déverrouillez-la` | `ruche unlock` sur elle, avec ses propres parts |
 | `ses services restent chez elle : …` | [ce qui ne va pas ensemble](#relier-une-machine-qui-a-déjà-des-services) ; `ruche join` sur elle, avec la même carte, donne les remèdes |
 | `sa copie ne suit plus` | version trop ancienne : mettez-la à jour |

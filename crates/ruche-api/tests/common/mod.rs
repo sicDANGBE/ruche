@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use futures::future::BoxFuture;
 use ruche_api::{
-    Admitted, ApiClient, ApiContext, Debugger, FileTrail, Harden, Hardened, Images, Live, Locked,
-    LogFile, Mfa, OpenError, Operator, Refusals, Running, Sealer, ServiceView, SessionSpec,
-    Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
+    Admitted, ApiClient, ApiContext, CleCopieError, CopyPassword, Debugger, FileTrail, Harden,
+    Hardened, Images, Live, Locked, LogFile, Mfa, OpenError, Operator, Refusals, Running, Sealer,
+    ServiceView, SessionSpec, Sessions, SignalError, TraceKeys, Trail, TrailError, serve,
 };
 use ruche_audit::{AuditEntry, AuditError, LoggedEntry, VerifyReport};
 use ruche_authz::{Identity, Role, RoleBinding};
@@ -31,6 +31,12 @@ pub fn service_toml(ns: &str, name: &str) -> String {
         "api = \"ruche/v1\"\nkind = \"service\"\nname = \"{name}\"\nnamespace = \"{ns}\"\n[image]\nref = \"docker.io/x/y@sha256:{PIN}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n"
     )
 }
+
+/// Mot de passe des copies donné par [`FakeSealer`].
+pub const COPIES: &str = "mot-de-passe-des-copies";
+
+/// Machines dont la clé a été demandée, donc créée au besoin.
+pub static DONNES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
 pub struct FakeSealer {
     pub locked: bool,
@@ -61,6 +67,20 @@ impl Sealer for FakeSealer {
     fn is_locked(&self) -> bool {
         self.lire_l_etat();
         self.locked
+    }
+    /// Accepte les parts `a` et `b`.
+    fn copy_machine(&self, shares: &[String], autre: Option<&Name>) -> Result<u64, CleCopieError> {
+        match (shares, autre.map(Name::as_str)) {
+            _ if self.locked => Err(CleCopieError::Verrouille),
+            ([a, b], None) if a == "a" && b == "b" => Ok(3),
+            ([a, b], Some("pc")) if a == "a" && b == "b" => Ok(4),
+            ([a, b], Some(n)) if a == "a" && b == "b" => Err(CleCopieError::Machine(n.into())),
+            _ => Err(CleCopieError::Parts("parts fausses".into())),
+        }
+    }
+    fn copy_password<'a>(&'a self, _: &'a [String], machine: u64) -> CopyPassword<'a> {
+        DONNES.lock().unwrap().push(machine);
+        Box::pin(async { Ok(COPIES.to_owned().into()) })
     }
     fn temoin(&self) -> bool {
         self.lire_l_etat();
@@ -185,6 +205,135 @@ pub struct Env {
     pub operator: Arc<FakeOperator>,
     pub images: Arc<FakeImages>,
     pub acces: Arc<ruche_api::Acces>,
+    pub copies: Arc<FakeCopies>,
+}
+
+/// Ce qui a été demandé aux copies, dans l'ordre ; vrai si l'état se copie ; tant
+/// que le verrou est tenu, aucune copie ne finit.
+#[derive(Default)]
+pub struct FakeCopies(
+    pub std::sync::Mutex<Vec<String>>,
+    pub std::sync::atomic::AtomicBool,
+    pub tokio::sync::Mutex<()>,
+);
+
+impl FakeCopies {
+    fn noter(&self, quoi: String) {
+        self.0.lock().unwrap().push(quoi);
+    }
+}
+
+impl ruche_api::Sauvegardes for FakeCopies {
+    fn a_copier(&self, projet: Option<&NamespacePath>) -> Vec<ObjectKey> {
+        let cle = |ns: &NamespacePath, nom: &str| ObjectKey {
+            kind: ruche_config::Kind::Service,
+            namespace: ns.clone(),
+            name: nom.parse().unwrap(),
+        };
+        projet.map_or(vec![], |p| vec![cle(p, "base"), cle(p, "site")])
+    }
+
+    fn copier<'a>(&'a self, s: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
+        self.noter(format!("copier {s}"));
+        Box::pin(async move {
+            let _ = self.2.lock().await;
+            vec![serde_json::json!({ "service": s.name })]
+        })
+    }
+
+    fn etat_a_copier(&self) -> bool {
+        self.1.load(SeqCst)
+    }
+
+    fn tout<'a>(&'a self, s: &'a [ObjectKey]) -> BoxFuture<'a, Vec<Value>> {
+        self.noter(format!("tout {}", s.len()));
+        Box::pin(async { vec![serde_json::json!({ "service": "ruche/machine" })] })
+    }
+
+    fn accepter<'a>(&'a self, d: &'a Name) -> BoxFuture<'a, Result<bool, Value>> {
+        self.noter(format!("accepter {d}"));
+        Box::pin(async move {
+            match d.as_str() {
+                "casse" => Err(serde_json::json!({
+                    "code": "R1799", "erreur": "raison", "aide": "quoi faire",
+                })),
+                d => Ok(d == "coffre"),
+            }
+        })
+    }
+
+    fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
+        self.noter("renouveler".into());
+        Box::pin(async { Ok("machine-1-2".into()) })
+    }
+
+    fn tableau(&self) -> Vec<Value> {
+        ["ruche/machine", "maison/site", "voisin/site"]
+            .map(|s| serde_json::json!({ "service": s }))
+            .into()
+    }
+
+    fn lister<'a>(&'a self, s: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
+        self.noter(format!("lister {s}"));
+        Box::pin(async { vec![serde_json::json!({ "disque": "coffre" })] })
+    }
+
+    fn alertes(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        Default::default()
+    }
+
+    fn remplacee(&self) -> bool {
+        false
+    }
+
+    fn serveur(&self) -> Value {
+        Value::Null
+    }
+
+    /// Finit bien, sans rien demander.
+    fn remonter(self: Arc<Self>, demande: Value) -> Live {
+        self.noter(format!("remonter {demande}"));
+        let (input, _) = tokio::sync::mpsc::channel(1);
+        let (tx, output) = tokio::sync::mpsc::channel(1);
+        let raison = "fini".into();
+        let _ = tx.try_send(Trame::Cloture { raison, code: 0 });
+        Live { input, output }
+    }
+
+    /// Propose, attend l'accord, puis dit ce qui a été reçu.
+    fn restaurer(self: Arc<Self>, r: ruche_api::Restauration) -> Live {
+        self.noter(format!(
+            "restaurer {} {:?} {:?} {}",
+            r.service,
+            r.copie.as_deref(),
+            r.depuis.as_ref().map(Name::as_str),
+            r.annuler
+        ));
+        let (input, mut rx) = tokio::sync::mpsc::channel(4);
+        let (tx, output) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let json = |v: Value| Trame::Donnees(v.to_string().into_bytes());
+            let p = serde_json::json!({
+                "proposition": "restaurer", "copie": "abcd", "disque": "coffre",
+                "complet": false, "manquants_total": 2, "manquants": ["nom-confidentiel"],
+            });
+            let _ = tx.send(json(p)).await;
+            let recu = rx.recv().await;
+            self.noter(format!("reçu {recu:?}"));
+            let ok = recu == Some(Trame::Ligne("oui".into()));
+            let v = match ok {
+                true => serde_json::json!({ "fait": "restauré" }),
+                false => serde_json::json!({ "code": "R1730", "erreur": "mot-confidentiel" }),
+            };
+            let _ = tx.send(json(v)).await;
+            let fin = Trame::Cloture {
+                raison: "fini".into(),
+                code: i32::from(!ok),
+            };
+            let _ = tx.send(fin).await;
+        });
+        Live { input, output }
+    }
 }
 
 /// Instances en marche, choisies par le test, sessions demandées et signaux envoyés.
@@ -479,6 +628,9 @@ impl Env {
             debugger: self.debugger.clone(),
             operator: self.operator.clone(),
             noeuds: Arc::new(ruche_api::SansNoeuds),
+            sauvegardes: self.copies.clone(),
+            copies: Arc::default(),
+            disques: Arc::new(ruche_api::SansDisques),
             images: self.images.clone(),
             journal: self.dir.path().to_owned(),
             sessions: self.sessions.clone(),
@@ -542,6 +694,7 @@ pub async fn start_with(
         sessions: Arc::default(),
         operator: Arc::default(),
         images: Arc::default(),
+        copies: Arc::default(),
     };
     env.socket = env.listen("api", env.trail.clone(), identity, locked);
     env
@@ -642,10 +795,10 @@ pub const ALICE: &str = "api = \"ruche/v1\"\nkind = \"personne\"\nname = \"alice
 pub struct Broken(pub Arc<dyn Trail>);
 
 impl Trail for Broken {
-    fn record(&self, _: AuditEntry) -> futures::future::BoxFuture<'_, Result<u64, TrailError>> {
+    fn record(&self, _: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>> {
         Box::pin(async { Err(TrailError::Write("disque plein".into())) })
     }
-    fn commit(&self, e: AuditEntry) -> futures::future::BoxFuture<'_, Result<u64, TrailError>> {
+    fn commit(&self, e: AuditEntry) -> BoxFuture<'_, Result<u64, TrailError>> {
         self.record(e)
     }
     fn visit(&self, f: &mut dyn FnMut(LoggedEntry)) -> Result<VerifyReport, AuditError> {

@@ -320,6 +320,13 @@ pub(crate) fn people() -> Vec<CompletionCandidate> {
     names_of(Kind::Personne)
 }
 
+/// Disques déclarés, et celui de Ruche.
+pub(crate) fn disques() -> Vec<CompletionCandidate> {
+    let mut noms = named(list(Kind::Disque.as_str()), None);
+    noms.push(CompletionCandidate::new("interne"));
+    noms
+}
+
 /// Machines retenues pour `--sur`.
 pub(crate) fn cibles() -> Vec<CompletionCandidate> {
     let noms = crate::cible::noms().into_iter();

@@ -298,3 +298,168 @@ async fn a_task_may_replace_a_service_but_not_stand_beside_it() {
     assert_eq!(lu(&c, "service/a/x/nuit").await.0, 404);
     assert_eq!(lu(&c, "tache/a/x/nuit").await.0, 200);
 }
+
+fn disque(nom: &str) -> String {
+    format!(
+        "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"{nom}\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"dsm01\"\ndossier = \"/mnt/{nom}\"\nusage = \"sauvegarde\"\n"
+    )
+}
+
+/// Un service copié vers `vers`.
+fn copie(nom: &str, vers: &str) -> String {
+    format!(
+        "{}[sauvegarde]\nvers = [\"{vers}\"]\nexport = [\"/bin/export\"]\n",
+        service_toml("a/x", nom)
+    )
+}
+
+/// Un dossier ne contourne pas ce que `apply` refuse à un membre.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_changes_no_backup_section_without_a_platform_admin() {
+    let env = start(admin(), false).await;
+    let root = ApiClient::new(&env.socket);
+    let c = ApiClient::new(&env.as_identity(member("a/x")).await);
+    let sans = service_toml("a/x", "web");
+    let refuse = async |web: &str, cas: &str| {
+        let avant = env.state.read().empreinte();
+        for options in [&[][..], &["essai"], &["prendre"], &["retirer", "prendre"]] {
+            // Le service en cause n'est pas le premier fichier.
+            let f = [config("a/x", "un", "1"), web.to_owned()];
+            let (s, v) = envoyer(&c, "maison", &f, options).await;
+            assert_eq!((s, &v["code"]), (403, &json!("R1709")), "{cas} : {v}");
+            assert!(v["aide"].is_string(), "{v}");
+        }
+        // Sous un autre nom d'ensemble non plus.
+        let (s, v) = envoyer(&c, "autre", &[web.to_owned()], &["prendre"]).await;
+        assert_eq!((s, &v["code"]), (403, &json!("R1709")), "{cas} : {v}");
+        assert_eq!(env.state.read().empreinte(), avant, "{cas}");
+    };
+    refuse(&copie("web", "coffre"), "neuf").await;
+    let un = config("a/x", "un", "1");
+    let dossier = |web: &str| [un.clone(), web.to_owned()];
+    assert_eq!(envoyer(&c, "maison", &dossier(&sans), &[]).await.0, 200);
+    refuse(&copie("web", "coffre"), "ajout").await;
+    let avec = copie("web", "coffre");
+    assert_eq!(envoyer(&root, "maison", &dossier(&avec), &[]).await.0, 200);
+    refuse(&copie("web", "pc"), "changement").await;
+    refuse(&sans, "retrait").await;
+    let journal = std::fs::read_to_string(&env.audit).unwrap();
+    let refus = journal.lines().filter(|l| l.contains("\"refus\""));
+    assert_eq!(refus.count(), 4 * 5, "{journal}");
+
+    // Le reste du service lui appartient toujours.
+    let plus = dossier(&avec.replace("64Mi", "128Mi"));
+    let (s, v) = envoyer(&c, "maison", &plus, &[]).await;
+    assert_eq!(
+        (s, effets(&v)),
+        (200, vec!["inchange un".into(), "change web".into()])
+    );
+    // Supprimer le service entier reste permis, comme avec `ruche delete`.
+    let (s, v) = envoyer(&c, "maison", &[un], &["retirer"]).await;
+    assert_eq!(
+        (s, effets(&v)),
+        (200, vec!["inchange un".into(), "retire web".into()])
+    );
+}
+
+/// La section était la bonne quand le dossier est parti.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_folder_does_not_undo_a_backup_change() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.as_identity(member("a/x")).await);
+    let sans = service_toml("a/x", "web");
+    assert_eq!(
+        envoyer(&c, "maison", std::slice::from_ref(&sans), &[])
+            .await
+            .0,
+        200
+    );
+    let gate = env.images.gate.clone().lock_owned().await;
+    env.images.submitted.lock().unwrap().clear();
+    let plus = [sans.replace("64Mi", "128Mi")];
+    let tard = envoyer(&c, "maison", &plus, &[]);
+    let change = async {
+        while env.images.submitted.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let t = copie("web", "coffre");
+        let o = ruche_config::load(std::path::Path::new("t.toml"), &t).unwrap();
+        let put = ruche_state::Command::Put(Box::new(o.object));
+        env.state.write(put).await.unwrap();
+        drop(gate);
+    };
+    let ((s, v), ()) = tokio::join!(tard, change);
+    assert_eq!((s, &v["code"]), (403, &json!("R1709")), "{v}");
+    let (_, v) = lu(&c, "service/a/x/web").await;
+    assert!(v.to_string().contains("coffre"), "{v}");
+}
+
+/// Un disque ne part pas sous un service qui s'y copie, sauf si le même dossier
+/// retire aussi la citation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disk_in_use_is_not_removed_with_a_folder() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let un = config("a/x", "un", "1");
+    let tout = [un.clone(), disque("coffre"), copie("web", "coffre")];
+    assert_eq!(envoyer(&c, "maison", &tout, &[]).await.0, 200);
+    // Un service d'un autre dossier compte aussi.
+    let ailleurs = [copie("api", "coffre")];
+    assert_eq!(envoyer(&c, "jardin", &ailleurs, &[]).await.0, 200);
+
+    let (s, v) = envoyer(&c, "maison", std::slice::from_ref(&un), &["retirer"]).await;
+    assert_eq!((s, &v["code"]), (409, &json!("R1708")), "{v}");
+    let dit = v.to_string();
+    assert!(dit.contains("a/x/api") && !dit.contains("a/x/web"), "{dit}");
+    assert_eq!(lu(&c, "service/a/x/web").await.0, 200, "rien n'a changé");
+
+    let ailleurs = [service_toml("a/x", "api")];
+    assert_eq!(envoyer(&c, "jardin", &ailleurs, &[]).await.0, 200);
+    // La citation part avec le disque.
+    let sans = [un.clone(), service_toml("a/x", "web")];
+    let (s, v) = envoyer(&c, "maison", &sans, &["retirer"]).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(effets(&v), ["inchange un", "change web", "retire coffre"]);
+    // Ou le service entier.
+    assert_eq!(envoyer(&c, "maison", &tout, &[]).await.0, 200);
+    let (s, v) = envoyer(&c, "maison", &[un], &["retirer"]).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(lu(&c, "disque/plateforme/coffre").await.0, 404);
+}
+
+/// Ce que `apply` dit des copies, un dossier le dit aussi, sur l'état final.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_warns_about_data_without_a_copy() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let dits = |v: &Value| -> Vec<String> {
+        let l = v["avertissements"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"));
+        let un = |w: &Value| format!("{} {}", w["code"].as_str().unwrap(), w["fichier"]);
+        l.iter().map(un).collect()
+    };
+    let base = format!(
+        "{}[volumes.data]\npath = \"/data\"\n",
+        service_toml("a/x", "base")
+    );
+    let defaut = disque("coffre") + "defaut = true\n";
+    let sans = [base.clone()];
+    for options in [&["essai"][..], &[]] {
+        let (s, v) = envoyer(&c, "maison", &sans, options).await;
+        assert_eq!((s, dits(&v)), (200, vec!["W0245 \"1.toml\"".into()]), "{v}");
+    }
+    // Le disque arrive avec, après le service.
+    let avec = [base.clone(), defaut];
+    let (s, v) = envoyer(&c, "maison", &avec, &[]).await;
+    assert_eq!((s, dits(&v)), (200, vec![]), "{v}");
+    // Le service ne change pas, mais ses données n'ont plus où aller.
+    let (s, v) = envoyer(&c, "maison", &sans, &["retirer"]).await;
+    assert_eq!((s, dits(&v)), (200, vec!["W0245 \"1.toml\"".into()]), "{v}");
+
+    let oubli = format!(
+        "{base}[volumes.reste]\npath = \"/reste\"\n[sauvegarde]\nvers = [\"coffre\"]\ndossiers = [\"data\"]\n"
+    );
+    let (s, v) = envoyer(&c, "maison", &[oubli, disque("coffre")], &[]).await;
+    assert_eq!((s, dits(&v)), (200, vec!["W0249 \"1.toml\"".into()]), "{v}");
+}

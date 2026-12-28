@@ -132,7 +132,7 @@ pub(crate) fn sans_machine(etat: &Store, s: &ServiceSpec) -> Option<Diagnostic> 
     let n = s.node.as_ref().filter(|n| r.place(Some(n)).is_none())?;
     let msg = format!("« {n} » n'est plus dans le cluster : le service ne tourne nulle part");
     let aide = "choisissez une autre machine avec `node` ; ses données, s'il en a, sont restées sur l'ancienne";
-    Some(Diagnostic::warning("W0245", msg).help(aide))
+    Some(Diagnostic::warning("W0247", msg).help(aide))
 }
 
 /// Une autre porte au même nom, dont le service est sur une autre machine que
