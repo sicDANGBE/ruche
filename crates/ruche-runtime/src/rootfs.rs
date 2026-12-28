@@ -7,6 +7,7 @@
 //! points de montage (`/proc`, `/dev`, `/tmp`, volumes…) qui manquent à
 //! certaines images.
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -189,15 +190,17 @@ pub fn image_dir_owner(lower_dirs: &[PathBuf], path: &str) -> Option<(u32, u32, 
 /// Monte la racine de l'instance dans `dir/rootfs` et la renvoie.
 ///
 /// `lower_dirs` : couches de l'image, du haut vers le bas ; `mountpoints` :
-/// chemins absolus supplémentaires à garantir (volumes).
+/// chemins absolus supplémentaires à garantir (volumes) ; `files` : fichiers à
+/// poser par-dessus ceux de l'image, chemin absolu → contenu.
 pub fn mount_rootfs(
     helper: &Path,
     dir: &Path,
     lower_dirs: &[PathBuf],
     range: UidRange,
     mountpoints: &[String],
+    files: &BTreeMap<String, String>,
 ) -> Result<PathBuf, RuntimeError> {
-    let lowers = lower_mounts(helper, dir, lower_dirs, range, mountpoints)?;
+    let lowers = lower_mounts(helper, dir, lower_dirs, range, mountpoints, files)?;
     overlay(dir, &format!("lowerdir={lowers}"), MountFlags::RDONLY)
 }
 
@@ -212,7 +215,14 @@ pub fn mount_debug_rootfs(
     size: u64,
 ) -> Result<PathBuf, RuntimeError> {
     let mountpoints = [crate::debug::CIBLE.to_string()];
-    let lowers = lower_mounts(helper, dir, lower_dirs, range, &mountpoints)?;
+    let lowers = lower_mounts(
+        helper,
+        dir,
+        lower_dirs,
+        range,
+        &mountpoints,
+        &BTreeMap::new(),
+    )?;
     let up = dir.join(UPPER);
     mkdir_all(&up, 0o711)?;
     let opts = CString::new(format!("mode=711,size={size}")).expect("sans octet nul");
@@ -252,6 +262,64 @@ fn overlay(dir: &Path, opts: &str, flags: MountFlags) -> Result<PathBuf, Runtime
     Ok(rootfs)
 }
 
+/// Ce que l'image a de plus haut à `path`, sans suivre de lien.
+fn in_image(lower_dirs: &[PathBuf], path: &Path) -> Option<fs::Metadata> {
+    let mut found = lower_dirs.iter();
+    found.find_map(|l| fs::symlink_metadata(l.join(path)).ok())
+}
+
+/// Pose un fichier dans le squelette, au-dessus des couches de l'image. Un
+/// dossier de l'image garde son propriétaire, son mode et ses autres fichiers.
+fn put_file(
+    skel: &Path,
+    lower_dirs: &[PathBuf],
+    range: UidRange,
+    path: &str,
+    text: &str,
+) -> Result<(), RuntimeError> {
+    let rel = Path::new(path.trim_start_matches('/'));
+    let refuse = |what: &Path, why: &str| {
+        let what = Path::new("/").join(what);
+        Err(RuntimeError::io(
+            what,
+            std::io::Error::other(why.to_owned()),
+        ))
+    };
+    let mut dir = PathBuf::new();
+    for part in rel.parent().into_iter().flat_map(Path::components) {
+        dir.push(part);
+        let p = skel.join(&dir);
+        if p.is_dir() {
+            continue;
+        }
+        // Un dossier posé ici masquerait le lien, et tout ce qu'il désigne.
+        if in_image(lower_dirs, &dir).is_some_and(|m| m.is_symlink()) {
+            return refuse(
+                &dir,
+                "c'est un lien dans l'image : donnez dans [configs] le dossier qu'il désigne",
+            );
+        }
+        let (uid, gid, mode) =
+            image_dir_owner(lower_dirs, &dir.to_string_lossy()).unwrap_or((0, 0, 0o755));
+        // Hors de la plage, l'identifiant serait celui d'un compte de l'hôte.
+        let inside = |id: u32| Some(range.start + if id < range.len { id } else { 0 });
+        fs::create_dir(&p).map_err(|e| RuntimeError::io(&p, e))?;
+        std::os::unix::fs::chown(&p, inside(uid), inside(gid))
+            .map_err(|e| RuntimeError::io(&p, e))?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode))
+            .map_err(|e| RuntimeError::io(&p, e))?;
+    }
+    if in_image(lower_dirs, rel).is_some_and(|m| m.is_dir()) {
+        return refuse(rel, "c'est un dossier dans l'image, pas un fichier");
+    }
+    let p = skel.join(rel);
+    fs::write(&p, text).map_err(|e| RuntimeError::io(&p, e))?;
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o644))
+        .map_err(|e| RuntimeError::io(&p, e))?;
+    std::os::unix::fs::chown(&p, Some(range.start), Some(range.start))
+        .map_err(|e| RuntimeError::io(&p, e))
+}
+
 /// Prépare le squelette et monte les couches ; renvoie la valeur de `lowerdir`.
 /// Une seule couche basse est refusée par overlay : le squelette en fait
 /// toujours une deuxième.
@@ -261,6 +329,7 @@ fn lower_mounts(
     lower_dirs: &[PathBuf],
     range: UidRange,
     mountpoints: &[String],
+    files: &BTreeMap<String, String>,
 ) -> Result<String, RuntimeError> {
     let skel = dir.join("skel");
     let layers = dir.join("l");
@@ -288,6 +357,9 @@ fn lower_mounts(
     let tmp = skel.join("tmp");
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o1777))
         .map_err(|e| RuntimeError::io(&tmp, e))?;
+    for (path, text) in files {
+        put_file(&skel, lower_dirs, range, path, text)?;
+    }
 
     let (holder, userns) = UsernsHolder::spawn(helper, range)?;
     let mut lowers = vec![skel.display().to_string()];

@@ -23,6 +23,9 @@ pub struct Nouveaute {
 /// Chemin dans l'objet (`Service.probe.Http.port`, `Service.trace=Autorise`
 /// pour une valeur) et nouveauté qu'il emploie.
 const NOUVEAUTES: &[(&str, Nouveaute)] = &[
+    ("Config", neuf("config", 2)),
+    ("Service.configs", neuf("configs", 2)),
+    ("Service.env_from", neuf("env_de", 2)),
     // Sans `uid`, une personne a toujours des `cles`.
     ("Personne.cles", neuf("cles", 2)),
     ("Personne.robot", neuf("robot", 2)),

@@ -177,6 +177,13 @@ mod tests {
                 "kind = \"personne\"\nnamespace = \"plateforme\"\ncles = [\"{}\"]\n",
                 ruche_core::CleAdmin::depuis([1; 32])
             )),
+            objet(
+                "kind = \"config\"\nnamespace = \"a/x\"\n[fichiers]\n\"a.conf\" = \"x\"\n[valeurs]\nA = \"1\"\n",
+            ),
+            objet(&format!(
+                "kind = \"service\"\nnamespace = \"a/x\"\nports = [80]\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\nimage = {{ ref = \"r.test/a@sha256:{}\" }}\nresources = {{ cpu = \"1\", memory = \"64Mi\" }}\nprobe = {{ tcp = true, port = 80 }}\n",
+                "0".repeat(64)
+            )),
         ];
         let Command::Put(o) = objet(envol) else {
             unreachable!()

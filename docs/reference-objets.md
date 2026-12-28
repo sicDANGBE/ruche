@@ -142,6 +142,7 @@ La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 | `args` | commande | aucun | remplace le `CMD` de l'image. Sans lui, l'image décide. Le changer relance l'instance. |
 | `export` | `true` ou `false` | `false` | service placé dans une équipe : le rend joignable depuis ses projets, sous le nom `<service>.<equipe>.ruche.internal` |
 | `trace` | choix | `"refuse"` | traçage de l'instance réelle : [guide de débogage](guide-debogage.md). `"refuse"` : personne ne peut tracer ce service. `"autorise"` : permet `ruche debug --tracer`, avec le droit `debug-tracer` |
+| `env_de` | liste de noms | aucun | objets `config` du même namespace dont les `[valeurs]` deviennent des variables. Si deux donnent la même, la dernière l'emporte ; `[env]` l'emporte sur toutes. |
 | `tmpfs` | liste de dossiers | aucun | dossiers en mémoire où l'application peut écrire. Ce qui y est écrit compte dans `memory` et disparaît avec l'instance. |
 | `tmpfs.path` | texte | obligatoire | chemin absolu dans le conteneur. Écrit seul, sans `size`, il n'a pas besoin des accolades. |
 | `tmpfs.size` | taille | `"64Mi"` | taille maximale, au plus la mémoire du service |
@@ -198,6 +199,18 @@ Secrets remis à l'application sous forme de fichiers. C'est la voie conseillée
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
 | `<nom>` | texte | aucun | fichier où l'application lit ce `secret` du même namespace, directement dans `/run/secrets/` |
+
+### `[configs]`
+
+Fichiers de réglages, pris dans des objets `config` du même namespace.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | dossier où poser les fichiers de cette `config`, hors des volumes, des `tmpfs` et de `/tmp`, `/run`, `/dev`, `/proc`, `/sys` |
+
+Les fichiers s'ajoutent à ceux que l'image a déjà dans ce dossier, et remplacent ceux du même nom. L'application les lit sans pouvoir les modifier.
+
+Changer une `config` remplace l'instance, comme changer le service. Si la nouvelle échoue à sa sonde, l'ancienne version revient, avec ses anciens réglages.
 
 ### `[volumes.<nom>]`
 
@@ -407,6 +420,51 @@ droits = ["membre", "debug"]
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
 | `personne` | nom | obligatoire | nom de la `personne` |
-| `droits` | liste de choix | obligatoire | ce que cette personne peut faire dans ce namespace et ses projets. `"membre"` : gérer services, portes, envols et secrets ; jamais sur `plateforme`. `"admin"` : gérer aussi les droits ; seulement sur une équipe ou `plateforme`. `"debug"` : ouvrir un conteneur de débogage. `"debug-tracer"` : tracer l'instance réelle, avec un second facteur |
+| `droits` | liste de choix | obligatoire | ce que cette personne peut faire dans ce namespace et ses projets. `"membre"` : gérer services, portes, envols, secrets et configs ; jamais sur `plateforme`. `"admin"` : gérer aussi les droits ; seulement sur une équipe ou `plateforme`. `"debug"` : ouvrir un conteneur de débogage. `"debug-tracer"` : tracer l'instance réelle, avec un second facteur |
+
+## `config`
+
+Des réglages, en fichiers ou en variables, remis à des services.
+
+- Vit dans : le namespace des services qui l'utilisent
+- Dans Kubernetes : ConfigMap
+
+```toml
+api = "ruche/v1"
+kind = "config"
+name = "reglages"
+namespace = "maison/site"
+
+[fichiers]
+"app.conf" = """
+port = 8080
+langue = fr
+"""
+
+[valeurs]
+LANGUE = "fr"
+```
+
+Une `config` n'est **pas chiffrée**, et tout membre du namespace peut la lire. Un fichier qui contient un mot de passe est un `secret`, remis par `[secrets]`.
+
+Un service la reçoit par `[configs]` (fichiers) ou `env_de` (variables). La changer remplace ses instances. Tant qu'un service s'en sert, elle ne se supprime pas.
+
+`[fichiers]`, `[valeurs]` ou les deux. 256 Kio au plus, en texte UTF-8.
+
+### `[fichiers]`
+
+Fichiers à donner aux services, par `[configs]`.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | contenu du fichier de ce nom, en texte. `{ depuis = "app.conf" }` le lit à côté de ce fichier TOML, ou dans un sous-dossier, au moment de `ruche apply`. |
+
+### `[valeurs]`
+
+Variables à donner aux services, par `env_de`.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<NOM>` | texte | aucun | valeur de la variable de ce nom, entre guillemets même pour un nombre |
 
 <!-- fin : objets -->
