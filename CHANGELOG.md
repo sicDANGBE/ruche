@@ -53,6 +53,13 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-depuis-kubernetes.md#les-réglages), `ruche explain config`.
 - `sudo ruche completion --mettre-a-jour` remet à jour l'autocomplétion seule, et
   `ruche help completion` explique comment elle suit la version installée.
+- `sudo ruche test disque` écrit et relit pour vérifier que le disque rend bien ce qu'on lui
+  confie, puis relit les images et le journal d'audit. `--complet` relit tout le disque.
+- `sudo ruche test reseau` ouvre de vraies connexions : entre deux conteneurs d'essai, vers
+  chaque site par son nom, vers les registres et Let's Encrypt.
+  [Guide](docs/guide-sante.md#essayer-le-réseau).
+- Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
+  5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
 
 ### Changé
 
@@ -64,6 +71,13 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### Corrigé
 
 - Un ordre donné en sauvegarde, puis annulé par un autre, ne revient plus après coup.
+
+### Corrigé
+
+- `ruche doctor`, sur une machine reliée, annonçait en panne les services qui tournent sur une autre.
+  Il ne parle plus que des siens, et dit de quelle machine sont les parts à donner à `ruche unlock`.
+- `ruche doctor` ne met plus sur le compte du disque actuel des erreurs d'avant son montage, donc
+  parfois celles d'un ancien disque.
 
 ### À faire en mettant à jour
 

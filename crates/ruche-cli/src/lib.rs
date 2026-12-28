@@ -231,6 +231,12 @@ pub enum Commande {
   sudo ruche doctor --detail             avec chaque contrôle réussi
   sudo ruche doctor --rapport sante.txt  à joindre à une demande d'aide")]
     Doctor(DoctorArgs),
+    /// Essaie le disque pour de vrai, au lieu de seulement l'examiner.
+    Test {
+        /// Ce qu'il faut essayer.
+        #[command(subcommand)]
+        action: TestAction,
+    },
     /// Journal de Ruche, ou d'un service.
     ///
     /// Sans nom de service : ce que fait Ruche lui-même, classé par niveau et
@@ -494,6 +500,7 @@ impl Commande {
             Commande::Install(_)
                 | Commande::Update(_)
                 | Commande::Doctor(_)
+                | Commande::Test { .. }
                 | Commande::Uninstall(_)
                 | Commande::Check { .. }
                 | Commande::Init { .. }
@@ -536,6 +543,47 @@ fn age(s: &str) -> Result<Duration, String> {
     days.and_then(|n| n.checked_mul(86_400).map(Duration::from_secs))
         .or_else(|| ruche_config::parse_duration(s))
         .ok_or_else(|| "attendu `30m`, `2h` ou `7j`".into())
+}
+
+/// Essais de `ruche test`.
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum TestAction {
+    /// Le disque rend-il bien ce qu'on lui a confié ?
+    ///
+    /// Écrit puis relit 64 Mio, mesure le temps d'une confirmation, relit les
+    /// images et le journal d'audit. Moins d'une minute, sans toucher à vos
+    /// services. Refusé si `ruche doctor` voit déjà le disque en panne.
+    /// Ne dit rien du contenu de vos bases : elles ont leurs propres outils.
+    #[command(after_help = "Exemples :
+  sudo ruche test disque             essai court
+  sudo ruche test disque --complet   relit aussi tout le disque, en laissant passer les services")]
+    Disque {
+        /// Relit tout le disque de Ruche, pour trouver les secteurs morts. Peut durer des heures ; Ctrl-C l'arrête sans risque.
+        #[arg(long)]
+        complet: bool,
+        /// Essaie même un disque en panne ou presque plein : il peut s'arrêter pour de bon.
+        #[arg(long)]
+        quand_meme: bool,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+        /// Dossier de données de Ruche.
+        #[arg(long, default_value = "/var/lib/ruche", hide = true)]
+        data: PathBuf,
+    },
+    /// Services, sites et sorties se joignent-ils ?
+    ///
+    /// Relie deux conteneurs d'essai, ouvre chaque site par son nom comme un
+    /// visiteur, et joint les registres et Let's Encrypt, sans demander de
+    /// certificat. Une dizaine de secondes, sans toucher à vos services.
+    #[command(after_help = "Exemples :
+  sudo ruche test reseau
+  sudo ruche test reseau --json | jq .constats")]
+    Reseau {
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Arguments de `ruche doctor`.
@@ -871,6 +919,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Uninstall(_)
         | Commande::Check { .. }
         | Commande::Doctor(_)
+        | Commande::Test { .. }
         | Commande::Init { .. }
         | Commande::Server { .. } => return None,
         Commande::Cle { action } => cle::run(cli.cle.as_deref(), action.as_ref()).await,
