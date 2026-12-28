@@ -192,6 +192,8 @@ pub struct Coffre {
     en_cours: tokio::sync::RwLock<()>,
     /// Restaurations en cours.
     pub(super) reprises: super::restaurer::EnCours,
+    /// Volumes échangés et gardés.
+    pub(super) notes: super::reprise::Notes,
 }
 
 impl std::fmt::Debug for Coffre {
@@ -214,6 +216,7 @@ impl Coffre {
             state,
             keyring,
             suivis: Suivis::ouvrir(ici.local.clone()),
+            notes: super::reprise::Notes::new(ici.local.clone()),
             ici: Arc::new(ici),
             hote,
             lanceur,
@@ -259,6 +262,7 @@ impl Coffre {
             };
             (s.clone(), destinations(&state, s)?)
         };
+        self.sans_suspens(&spec).await?;
         Ok(self.essayer(Quoi::Service(&spec), &nom, disques).await)
     }
 
@@ -910,7 +914,7 @@ pub(super) fn nom_machine(state: &Store, id: u64) -> String {
     })
 }
 
-fn cle_objet(s: &ServiceSpec) -> ObjectKey {
+pub(super) fn cle_objet(s: &ServiceSpec) -> ObjectKey {
     ObjectKey {
         kind: Kind::Service,
         namespace: s.namespace.clone(),

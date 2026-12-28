@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ruche_config::{Kind, Object, ServiceSpec};
+use ruche_config::{Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath, human};
 use ruche_dns::{DnsServer, Zone};
 use ruche_journal::Level;
@@ -403,15 +403,22 @@ fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath,
         .collect()
 }
 
-/// Démarre les sous-systèmes du nœud.
+/// Entrée et port que le cluster partage avec le reste.
+pub type DuCluster = (
+    watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
+    watch::Receiver<Option<u16>>,
+);
+
+/// Démarre les sous-systèmes du nœud. `bloques` : services à ne pas lancer, et
+/// pourquoi.
 pub async fn start(
     o: &ServerOptions,
     state: Arc<StateNode>,
     local: Arc<Local>,
     keyring: Arc<Keyring>,
     images: NodeImages,
-    noeuds: watch::Receiver<Option<ruche_proxy::EntreeNoeuds>>,
-    port: watch::Receiver<Option<u16>>,
+    (noeuds, port): DuCluster,
+    bloques: Vec<(ObjectKey, String)>,
 ) -> Result<Node, String> {
     let driver = RuntimeDriver::new(
         Paths::under(&o.data),
@@ -462,6 +469,10 @@ pub async fn start(
     )
     .await?;
     let operator = Arc::new(NodeOperator::new(driver.clone(), edge.certificats.clone()));
+    // Avant le premier tour de la boucle.
+    for (k, raison) in bloques {
+        operator.pauses.bloquer(&k.namespace, &k.name, Some(raison));
+    }
     let shared = operator.clone();
     let conteneurs = driver.clone();
     let volumes = tokio::spawn(watch_volumes(operator.clone(), state.clone()));
@@ -502,6 +513,10 @@ pub async fn start(
                 let mut status = rec.status();
                 for (ns, name) in &pauses {
                     if let Some(s) = status.get_mut(&format!("{ns}/{name}")) {
+                        if let Some(r) = shared.pauses.raison(ns, name) {
+                            s.message = Some(r);
+                            continue;
+                        }
                         let texte = || "arrêté le temps de sa copie, ou de sa restauration".into();
                         s.message.get_or_insert_with(texte);
                     }

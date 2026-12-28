@@ -237,6 +237,14 @@ fn slow_work_disk_is_flagged_above_10_ms() {
     };
     assert_eq!(etat(true, true, 10), EtatDisque::Bon);
     assert_eq!(etat(true, true, 11), EtatDisque::Lent);
+    // Une seule longue écriture se montre, sans changer l'état.
+    let mut s = Suivi::new(true, true);
+    s.reussie(Mesure {
+        pire: ms(700),
+        ..une(2, t)
+    });
+    let r = s.resume_a(t);
+    assert_eq!((r.etat, r.pire), (EtatDisque::Bon, Some(ms(700))));
     assert_eq!(etat(false, false, 500), EtatDisque::Bon);
     assert_eq!(etat(false, true, 500), EtatDisque::MemeMachine);
 }
@@ -258,6 +266,13 @@ fn failure_keeps_the_time_it_started() {
         quoi: "parti".into(),
     };
     assert_eq!((&un, &deux), (&voulu, &voulu));
+    // Le texte suit la dernière panne, pas la date.
+    s.ratee(t, Rate::Autre("autre".into()));
+    let EtatDisque::Autre { depuis, quoi } = s.resume_a(t).etat else {
+        panic!("en erreur");
+    };
+    assert_eq!((depuis, &quoi[..]), (t - ms(180_000), "autre"));
+    s.ratee(t, Rate::Autre("parti".into()));
     let (_, signe, dit) = dire(&s.resume_a(t), false);
     assert_eq!((signe, &dit[0][..]), ("✗", "parti, depuis 3 min"));
     s.reussie(une(1, t));

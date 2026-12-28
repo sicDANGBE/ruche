@@ -226,7 +226,8 @@ fn renommer(de: &Path, vers: &Path, flags: RenameFlags) -> Result<(), RuntimeErr
     Ok(())
 }
 
-fn deplacer(de: &Path, vers: &Path) -> Result<(), RuntimeError> {
+/// Déplace un dossier d'un coup. `vers` ne doit pas exister ; son parent est créé.
+pub fn deplacer(de: &Path, vers: &Path) -> Result<(), RuntimeError> {
     if let Some(d) = vers.parent() {
         fs::DirBuilder::new()
             .recursive(true)
@@ -237,143 +238,82 @@ fn deplacer(de: &Path, vers: &Path) -> Result<(), RuntimeError> {
     renommer(de, vers, RenameFlags::NOREPLACE)
 }
 
-/// Met le volume `neuf` à la place d'`actuel`, qui va dans `garde`. L'un des
-/// deux peut manquer. `garde` ne doit pas exister ; son dossier est créé.
+/// Échange ce qu'il y a à deux endroits, d'un coup. L'un des deux peut être vide :
+/// l'autre y va. Le refaire remet tout comme avant.
 ///
-/// Le service doit être arrêté. Il a toujours un volume entier à sa place : le
-/// neuf passe d'abord par `garde`, puis les deux s'échangent d'un coup. L'ancien
-/// n'est donc jamais dans `neuf`, qu'une reprise efface. Une coupure se défait
-/// avec [`defaire`].
-pub fn echanger(actuel: &Path, neuf: &Path, garde: &Path) -> Result<(), RuntimeError> {
-    match (numero(actuel)?, numero(neuf)?) {
-        (Some(_), Some(_)) => {
-            deplacer(neuf, garde)?;
-            renommer(garde, actuel, RenameFlags::EXCHANGE)
-        }
-        (None, Some(_)) => deplacer(neuf, actuel),
-        (Some(_), None) => deplacer(actuel, garde),
+/// Le service doit être arrêté.
+pub fn echanger(a: &Path, b: &Path) -> Result<(), RuntimeError> {
+    match (numero(a)?, numero(b)?) {
+        (Some(_), Some(_)) => renommer(b, a, RenameFlags::EXCHANGE),
+        (None, Some(_)) => deplacer(b, a),
+        (Some(_), None) => deplacer(a, b),
         (None, None) => Ok(()),
     }
 }
 
-/// Défait [`echanger`], même coupé en route : l'ancien volume revient, et le neuf
-/// retourne dans `neuf`. `numero_neuf` : son [`numero`] d'avant l'échange. Le
-/// refaire ne change rien.
-pub fn defaire(
-    actuel: &Path,
-    neuf: &Path,
-    garde: &Path,
-    numero_neuf: Option<u64>,
-) -> Result<(), RuntimeError> {
-    let Some(n) = numero_neuf else {
-        return match (numero(actuel)?, numero(garde)?) {
-            (None, Some(_)) => deplacer(garde, actuel),
-            _ => Ok(()),
-        };
-    };
-    if numero(actuel)? == Some(n) {
-        if numero(garde)?.is_none() {
-            return deplacer(actuel, neuf);
-        }
-        renommer(garde, actuel, RenameFlags::EXCHANGE)?;
-    }
-    match numero(garde)? == Some(n) {
-        true => deplacer(garde, neuf),
-        false => Ok(()),
-    }
+/// Attend que tout ce qui est écrit sur le système de fichiers de `dir` soit sur le
+/// disque.
+pub fn confirmer(dir: &Path) -> Result<(), RuntimeError> {
+    let f = File::open(dir).map_err(|e| RuntimeError::io(dir, e))?;
+    rustix::fs::syncfs(&f).map_err(|e| RuntimeError::io(dir, e.into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `actuel`, `neuf` et `garde`, dans trois dossiers à part.
-    struct Lieux(tempfile::TempDir);
+    fn poser(d: &Path, quoi: &str) {
+        fs::create_dir_all(d).unwrap();
+        fs::write(d.join("quoi"), quoi).unwrap();
+    }
 
-    impl Lieux {
-        fn new(presents: &[&str]) -> Self {
-            let l = Lieux(tempfile::tempdir().unwrap());
-            for n in presents {
-                fs::create_dir_all(l.chemin(n)).unwrap();
-                fs::write(l.chemin(n).join("quoi"), n).unwrap();
+    fn lu(d: &Path) -> Option<String> {
+        fs::read_to_string(d.join("quoi")).ok()
+    }
+
+    #[test]
+    fn swapping_twice_changes_nothing() {
+        for (en_place, garde) in [(true, true), (true, false), (false, true), (false, false)] {
+            let t = tempfile::tempdir().unwrap();
+            let (a, b) = (t.path().join("a/data"), t.path().join("b/data"));
+            for (d, oui, quoi) in [(&a, en_place, "a"), (&b, garde, "b")] {
+                if oui {
+                    poser(d, quoi);
+                }
             }
-            l
-        }
-
-        fn chemin(&self, n: &str) -> PathBuf {
-            self.0.path().join(n).join("data")
-        }
-
-        fn trois(&self) -> [PathBuf; 3] {
-            ["actuel", "neuf", "garde"].map(|n| self.chemin(n))
-        }
-
-        /// Ce qu'il y a aux trois endroits.
-        fn vu(&self) -> [Option<String>; 3] {
-            self.trois()
-                .map(|p| fs::read_to_string(p.join("quoi")).ok())
+            let avant = [lu(&a), lu(&b)];
+            echanger(&a, &b).unwrap();
+            assert_eq!([lu(&b), lu(&a)], avant);
+            echanger(&a, &b).unwrap();
+            assert_eq!([lu(&a), lu(&b)], avant);
         }
     }
 
-    fn mots(m: [&str; 3]) -> [Option<String>; 3] {
-        m.map(|m| (!m.is_empty()).then(|| m.to_owned()))
-    }
-
+    /// Un volume déjà là n'est jamais écrasé.
     #[test]
-    fn swap_puts_the_new_volume_in_place_and_keeps_the_old_one() {
-        let cas: [(&[&str], [&str; 3]); 3] = [
-            (&["actuel", "neuf"], ["neuf", "", "actuel"]),
-            // Le volume n'avait jamais été créé.
-            (&["neuf"], ["neuf", "", ""]),
-            // Rien ne le remplace : il est seulement mis de côté.
-            (&["actuel"], ["", "", "actuel"]),
-        ];
-        for (presents, voulu) in cas {
-            let l = Lieux::new(presents);
-            let [a, n, g] = l.trois();
-            let ino = numero(&n).unwrap();
-            echanger(&a, &n, &g).unwrap();
-            assert_eq!(l.vu(), mots(voulu), "{presents:?}");
-            defaire(&a, &n, &g, ino).unwrap();
-            let avant = ["actuel", "neuf", ""].map(|m| if presents.contains(&m) { m } else { "" });
-            assert_eq!(l.vu(), mots(avant), "{presents:?} défait");
-            // Le refaire ne change rien.
-            defaire(&a, &n, &g, ino).unwrap();
-            assert_eq!(l.vu(), mots(avant), "{presents:?} défait deux fois");
-        }
-    }
-
-    /// Coupé entre ses deux étapes, l'échange n'a encore rien changé pour le
-    /// service, et se défait.
-    #[test]
-    fn swap_cut_halfway_is_undone() {
-        let l = Lieux::new(&["actuel", "neuf"]);
-        let [a, n, g] = l.trois();
-        let ino = numero(&n).unwrap();
-        fs::create_dir_all(g.parent().unwrap()).unwrap();
-        fs::rename(&n, &g).unwrap();
-        defaire(&a, &n, &g, ino).unwrap();
-        assert_eq!(l.vu(), mots(["actuel", "neuf", ""]));
-    }
-
-    /// Un volume déjà gardé là n'est jamais écrasé.
-    #[test]
-    fn swap_never_overwrites_a_kept_volume() {
-        let l = Lieux::new(&["actuel", "neuf", "garde"]);
-        let [a, n, g] = l.trois();
-        echanger(&a, &n, &g).unwrap_err();
-        assert_eq!(l.vu(), mots(["actuel", "neuf", "garde"]));
+    fn moving_never_overwrites() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        poser(&a, "a");
+        poser(&b, "b");
+        deplacer(&a, &b).unwrap_err();
+        assert_eq!(
+            [lu(&a).as_deref(), lu(&b).as_deref()],
+            [Some("a"), Some("b")]
+        );
     }
 
     /// L'époque reste à côté du volume en place : une instance d'avant l'échange
     /// n'écrit pas dans le neuf.
     #[test]
     fn epoch_stays_with_the_place() {
-        let l = Lieux::new(&["actuel", "neuf"]);
-        let [a, n, g] = l.trois();
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a/data"), t.path().join("b/data"));
+        poser(&a, "ancien");
+        poser(&b, "neuf");
         write_fence(&a, 7).unwrap();
-        echanger(&a, &n, &g).unwrap();
-        assert_eq!(l.vu()[0].as_deref(), Some("neuf"));
+        echanger(&a, &b).unwrap();
+        assert_eq!(lu(&a).as_deref(), Some("neuf"));
         assert_eq!(check_fence(&a, 6).unwrap_err().current, 7);
     }
 }

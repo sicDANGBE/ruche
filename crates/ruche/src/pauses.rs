@@ -30,6 +30,9 @@ struct Registre {
     /// Services rendus et pas encore revus en marche, avec le dernier tour
     /// commencé quand ils l'ont été.
     rendus: BTreeMap<Service, u64>,
+    /// Services qui ne doivent pas tourner tant que leurs volumes ne sont pas
+    /// remis, et pourquoi.
+    bloques: BTreeMap<Service, String>,
 }
 
 /// Tient un service arrêté ; la rendre le relance.
@@ -86,7 +89,25 @@ impl Pauses {
     pub fn commencer(&self) -> (u64, Arrets) {
         let mut r = self.registre();
         r.tour += 1;
-        (r.tour, r.services.keys().cloned().collect())
+        let tenus = r.services.keys().chain(r.bloques.keys());
+        (r.tour, tenus.cloned().collect())
+    }
+
+    /// Tient un service arrêté jusqu'à nouvel ordre, avec la raison à montrer ;
+    /// `None` le laisse repartir.
+    pub fn bloquer(&self, ns: &NamespacePath, service: &Name, raison: Option<String>) {
+        let service = (ns.clone(), service.clone());
+        let mut r = self.registre();
+        match raison {
+            Some(t) => r.bloques.insert(service, t),
+            None => r.bloques.remove(&service),
+        };
+    }
+
+    /// Pourquoi ce service est bloqué.
+    pub fn raison(&self, ns: &NamespacePath, service: &Name) -> Option<String> {
+        let service = (ns.clone(), service.clone());
+        self.registre().bloques.get(&service).cloned()
     }
 
     /// Ce tour vient de finir en tenant ceux-ci arrêtés. `revenu` : ce service
@@ -141,6 +162,23 @@ mod tests {
         assert!(finit(&mut deux).await.is_none(), "tour pas fini");
         p.finir(n, tenus, |_| true);
         finit(&mut deux).await.expect("tenue");
+    }
+
+    /// Une pause rendue ne relance pas un service bloqué.
+    #[tokio::test]
+    async fn a_blocked_service_stays_stopped_after_its_pause() {
+        let p = Arc::new(Pauses::default());
+        let (ns, nom) = ("m".parse().unwrap(), "site".parse().unwrap());
+        p.bloquer(&ns, &nom, Some("volume à remettre".into()));
+        let mut une = Box::pin(p.clone().demander(&ns, &nom));
+        assert!(finit(&mut une).await.is_none());
+        let (n, tenus) = p.commencer();
+        p.finir(n, tenus, |_| true);
+        drop(finit(&mut une).await.expect("tenue"));
+        assert_eq!(p.commencer().1.len(), 1);
+        assert_eq!(p.raison(&ns, &nom).as_deref(), Some("volume à remettre"));
+        p.bloquer(&ns, &nom, None);
+        assert!(p.commencer().1.is_empty() && p.raison(&ns, &nom).is_none());
     }
 
     #[tokio::test]

@@ -34,6 +34,11 @@ pub struct Instantane {
     pub chemins: Vec<String>,
     /// Taille des fichiers et des flux.
     pub octets: u64,
+    /// Place qu'ils prennent sur un disque : un fichier creux en prend moins que sa
+    /// taille, un lien dur n'en reprend pas. `None` : une copie de restic, ou d'avant
+    /// ce compte.
+    #[serde(default)]
+    pub occupe: Option<u64>,
     /// Octets ajoutés au dépôt, compressés et chiffrés.
     pub nouveaux: u64,
     /// Tubes et prises laissés de côté : ils n'ont de sens que tant que le
@@ -119,6 +124,8 @@ struct Suite {
     remplaces: u64,
     alertes: Vec<String>,
     memoire: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    occupe: Option<u64>,
 }
 
 /// Ce que l'instantané garde sans que `Instantane` le montre.
@@ -173,6 +180,7 @@ impl Instantane {
                 remplaces: self.remplaces,
                 alertes: self.alertes.clone(),
                 memoire: interne.memoire,
+                occupe: self.occupe,
             },
         };
         let json = serde_json::to_vec(&fichier)
@@ -193,6 +201,7 @@ impl Instantane {
             date,
             chemins: f.paths,
             octets: f.summary.total_bytes_processed,
+            occupe: f.ruche.occupe,
             nouveaux: f.summary.data_added_packed,
             sautes: f.ruche.sautes,
             changes: f.ruche.changes,

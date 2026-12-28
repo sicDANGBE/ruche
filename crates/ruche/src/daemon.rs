@@ -3,7 +3,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ruche_api::{ApiContext, FileTrail, Mfa, NoDebugger, NoOperator, TraceKeys, Trail, serve};
 use ruche_audit::{AuditEntry, Outcome};
@@ -17,6 +17,7 @@ use crate::coffre::banc::Bancs;
 use crate::coffre::hote::Machine;
 use crate::coffre::machine::{Ici, Reglages};
 use crate::coffre::mesure::{Mesureur, sonde_processus};
+use crate::coffre::reprise::Notes;
 use crate::coffre::service::{Coffre, Delais, Lanceur};
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, Trouve, init_keys};
@@ -288,10 +289,10 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     )?;
 
     // Avant de lancer un service : chacun doit trouver un volume entier.
-    if let Ok(vue) = state.vue() {
+    let bloques = {
         let volumes = crate::driver::Paths::under(&o.data).volumes;
-        crate::coffre::reprise::reprendre(&state, &volumes, vue.id).await;
-    }
+        crate::coffre::reprise::reprendre(&Notes::new(local.clone()), &volumes)
+    };
 
     let mut subsystems = None;
     let mut machines = None;
@@ -303,8 +304,8 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 local.clone(),
                 keyring.clone(),
                 images.clone(),
-                cluster.entree(),
-                cluster.port(),
+                (cluster.entree(), cluster.port()),
+                bloques,
             )
             .await?,
         );
@@ -371,8 +372,12 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let gardes = tokio::spawn({
         let coffre = Arc::downgrade(&coffre);
         async move {
+            // Compté ici, et non d'après l'heure : elle peut sauter.
+            let mut vu = Instant::now();
             while let Some(c) = coffre.upgrade() {
-                c.balayer_gardes(SystemTime::now()).await;
+                let maintenant = Instant::now();
+                c.balayer_gardes(maintenant - vu).await;
+                vu = maintenant;
                 drop(c);
                 tokio::time::sleep(Duration::from_secs(3600)).await;
             }

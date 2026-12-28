@@ -85,6 +85,21 @@ impl Local {
         tx.commit().map_err(io_err)
     }
 
+    /// Clés qui commencent par `prefixe`.
+    pub fn cles(&self, prefixe: &str) -> io::Result<Vec<String>> {
+        let tx = self.0.begin_read().map_err(io_err)?;
+        let t = tx.open_table(VALEURS).map_err(io_err)?;
+        let mut cles = vec![];
+        for e in t.range(prefixe..).map_err(io_err)? {
+            let (k, _) = e.map_err(io_err)?;
+            if !k.value().starts_with(prefixe) {
+                break;
+            }
+            cles.push(k.value().to_owned());
+        }
+        Ok(cles)
+    }
+
     /// Jeton d'isolement en cours d'un volume ; 0 s'il n'a jamais servi.
     pub fn epoque(&self, v: &VolumeKey) -> io::Result<u64> {
         let tx = self.0.begin_read().map_err(io_err)?;

@@ -109,6 +109,12 @@ impl Echec {
             "R1734" => {
                 "ce qui est déjà fait ne sera pas refait ; corrigez la cause, puis relancez la même commande"
             }
+            "R1735" => {
+                "rien n'est effacé ; `ruche restaurer <service> --annuler` réessaie, un redémarrage de Ruche aussi"
+            }
+            "R1736" => {
+                "rien n'a changé pour ses données ; relancez : la restauration suivra les réglages d'aujourd'hui"
+            }
             _ => "relancez : `ruche sauvegarde lancer`",
         }
     }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use ruche_config::ServiceSpec;
+use ruche_config::{ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_runtime::spec::UidRange;
 use ruche_runtime::{quota, volume};
@@ -15,7 +15,6 @@ use ruche_state::{Local, VolumeKey};
 
 use super::Echec;
 use super::banc::{Banc, Bancs};
-use super::reprise::Lieux;
 use crate::alloc::Alloc;
 use crate::driver::{RuntimeDriver, VOLUME_LABEL};
 use crate::keyring::Keyring;
@@ -65,12 +64,15 @@ pub trait Hote: Send + Sync {
     fn lance(&self) -> bool;
     /// Instances du service qui tournent, prêtes ou non.
     fn instances(&self, ns: &NamespacePath, service: &Name) -> Vec<String>;
-    /// Crée ces volumes, vides, avec leur clé et leur taille, à côté de ceux du
-    /// service.
+    /// Tient le service arrêté tant que ses volumes ne sont pas les bons, avec la
+    /// raison à montrer ; `None` le laisse repartir.
+    fn bloquer(&self, s: &ObjectKey, raison: Option<String>);
+    /// Crée ces volumes, vides, avec leur clé et leur taille, dans `vers`.
     fn neufs<'a>(
         &'a self,
         s: &'a ServiceSpec,
         noms: Vec<String>,
+        vers: &'a Path,
     ) -> BoxFuture<'a, Result<Volumes, Echec>>;
     /// Place libre pour les volumes, en octets.
     fn libre(&self) -> Result<u64, Echec>;
@@ -231,18 +233,24 @@ impl Hote for Machine {
         ids.collect()
     }
 
+    fn bloquer(&self, s: &ObjectKey, raison: Option<String>) {
+        if let Some((_, operator)) = &self.conteneurs {
+            operator.pauses.bloquer(&s.namespace, &s.name, raison);
+        }
+    }
+
     fn neufs<'a>(
         &'a self,
         s: &'a ServiceSpec,
         noms: Vec<String>,
+        vers: &'a Path,
     ) -> BoxFuture<'a, Result<Volumes, Echec>> {
         Box::pin(async move {
             let rate = |e: String| Echec::new("R1728", format!("volume neuf : {e}"));
             let cle = self.keyring.volume_key(&s.namespace, VOLUME_LABEL).await;
             let cle = cle.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
             let plage = self.plage(&s.namespace).await.map_err(rate)?;
-            let nom = format!("{}/{}", s.namespace, s.name);
-            let racine = self.volumes.clone();
+            let (racine, vers) = (self.volumes.clone(), vers.to_owned());
             let voulus: Vec<_> = noms
                 .into_iter()
                 .map(|n| {
@@ -255,10 +263,13 @@ impl Hote for Machine {
                 std::fs::create_dir_all(&racine).map_err(|e| e.to_string())?;
                 let id = volume::add_key(&racine, &cle).map_err(|e| e.to_string())?;
                 let quotas = quota::enable(&racine).is_ok();
-                let neufs = Lieux::neufs(&racine);
+                let (parent, essai) = (vers.parent(), vers.file_name());
+                let (Some(parent), Some(essai)) = (parent, essai.and_then(|e| e.to_str())) else {
+                    return Err("dossier impossible".to_owned());
+                };
                 let mut dossiers = vec![];
                 for (n, taille) in voulus {
-                    let d = volume::ensure_volume(&neufs, &nom, &n, &id, plage);
+                    let d = volume::ensure_volume(parent, essai, &n, &id, plage);
                     let d = d.map_err(|e| e.to_string())?;
                     if quotas {
                         quota::prepare(&d, taille).map_err(|e| e.to_string())?;
@@ -276,8 +287,10 @@ impl Hote for Machine {
     }
 
     fn libre(&self) -> Result<u64, Echec> {
-        let s = rustix::fs::statvfs(&self.volumes)
-            .map_err(|e| Echec::new("R1728", format!("place libre inconnue : {e}")))?;
+        let inconnue = |e| Echec::new("R1728", format!("place libre inconnue : {e}"));
+        // Absent tant que cette machine n'a lancé aucun service.
+        std::fs::create_dir_all(&self.volumes).map_err(inconnue)?;
+        let s = rustix::fs::statvfs(&self.volumes).map_err(|e| inconnue(e.into()))?;
         Ok(s.f_bavail * s.f_frsize)
     }
 

@@ -85,6 +85,29 @@ fn capacite(root: Option<u32>) -> Vec<u8> {
     c
 }
 
+/// Un trou, et un second nom du même fichier, ne prennent pas de place ; la copie
+/// suivante, qui ne relit rien, le sait aussi.
+#[test]
+fn real_size_ignores_holes_and_second_names() {
+    let essai = Essai::new();
+    let v = volume(&essai);
+    fs::write(v.join("grand"), hasard(1 << 20, 1)).unwrap();
+    fs::hard_link(v.join("grand"), v.join("meme")).unwrap();
+    let creux = File::create(v.join("creux")).unwrap();
+    creux.write_all_at(b"fin", 50 << 20).unwrap();
+    let mut depot = essai.creer();
+    // Écrit à l'instant, un fichier se relit toujours.
+    std::thread::sleep(Duration::from_secs(2));
+    for _ in 0..2 {
+        let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
+        assert!(i.octets > 52 << 20, "{i:?}");
+        let occupe = i.occupe.unwrap();
+        assert!((1 << 20..2 << 20).contains(&occupe), "{occupe}");
+        let lues = depot.instantanes().unwrap().instantanes;
+        assert_eq!(lues.last().unwrap().occupe, Some(occupe));
+    }
+}
+
 #[test]
 fn round_trip_keeps_everything() {
     let essai = Essai::new();

@@ -217,7 +217,7 @@ mod tests {
         let long = "x".repeat(63);
         let mut neuf = disque("neuf", "dsm01", "✓", &[]);
         neuf["depuis_s"] = json!(7300);
-        let mut lent = disque(&long, &long, "⚠", &["lent par moments pour une base"]);
+        let mut lent = disque(&long, &long, "⚠", &["lent pour une base"]);
         lent["ecriture_ms"] = json!(12_345.0);
         lent["pire_ms"] = json!(99_999.0);
         lent["lecture_directe"] = json!(false);

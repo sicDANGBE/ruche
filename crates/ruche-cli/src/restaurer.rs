@@ -187,12 +187,15 @@ fn proposition(v: &Value, annuler: &str, now: &Zoned) -> (String, &'static str) 
     let date = v["date"].as_u64().unwrap_or_default();
     let depuis = moment(date, now);
     if v["proposition"] == "annuler" {
-        let t = format!(
+        let mut t = format!(
             "\nRemet {service} comme il était avant sa restauration du {}.\n\
              Quitte le service : tout ce qui a été écrit depuis {depuis}, gardé 7 jours.\n\
              Le service s'arrête le temps de l'échange.\n",
             jour(date)
         );
+        for a in v["avertissements"].as_array().into_iter().flatten() {
+            t.push_str(&format!("\n⚠ {}\n", printable(text(a))));
+        }
         return (t, "annuler");
     }
     let taille = human(v["octets"].as_u64().unwrap_or_default());

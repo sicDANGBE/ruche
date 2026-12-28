@@ -195,12 +195,21 @@ impl Ici {
             }
         }
         let identite = Identite::exporter(&self.data).map_err(rate)?;
-        // Relue ici aussi : abîmée, elle ne servirait pas ailleurs.
-        let alloc = Alloc::load(&self.local).map_err(rate)?;
-        let alloc = (alloc != Alloc::default()).then(|| json!(alloc));
-        if let Some(a) = &alloc {
-            Alloc::relire(a).map_err(rate)?;
-        }
+        // Abîmées, les attributions ne serviraient pas ailleurs ; le reste, si.
+        let alloc = Alloc::load(&self.local).map_err(|e| e.to_string());
+        let alloc = alloc.and_then(|a| {
+            let v = (a != Alloc::default()).then(|| json!(a));
+            match v.as_ref().map(Alloc::relire) {
+                Some(Err(e)) => Err(e.to_string()),
+                _ => Ok(v),
+            }
+        });
+        let alloc = alloc.unwrap_or_else(|e| {
+            alertes.push(format!(
+                "attributions d'adresses et d'uid incohérentes, pas copiées : un serveur remonté en refera ({e})"
+            ));
+            None
+        });
         let entete = Entete {
             version: VERSION,
             ruche: env!("CARGO_PKG_VERSION").into(),

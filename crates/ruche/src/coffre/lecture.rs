@@ -120,6 +120,13 @@ fn echec(e: &CoffreError) -> Echec {
         CoffreError::Contenu { .. } | CoffreError::Altere(_) | CoffreError::Inconnu(_) => {
             "la copie est abîmée"
         }
+        CoffreError::Ecriture { cause, .. } if plein(cause) => {
+            return Echec::new(
+                "R1727",
+                format!("la copie n'a pas tenu dans le volume neuf : {cause}"),
+            )
+            .avec(e.to_string());
+        }
         CoffreError::Ecriture { cause, .. } => {
             return Echec::new("R1728", format!("écriture impossible : {cause}"))
                 .avec(e.to_string());
@@ -127,6 +134,12 @@ fn echec(e: &CoffreError) -> Echec {
         _ => "la copie ne se lit pas",
     };
     Echec::new("R1728", texte).avec(e.to_string())
+}
+
+/// Le disque, ou le quota du volume.
+fn plein(e: &io::Error) -> bool {
+    use io::ErrorKind::{QuotaExceeded, StorageFull};
+    matches!(e.kind(), StorageFull | QuotaExceeded)
 }
 
 /// Dit au plus une fois par seconde où en est un travail, et s'il faut l'arrêter.
@@ -234,4 +247,22 @@ fn ouvrir_volume(chemin: &Path) -> Result<OwnedFd, Echec> {
     ouvert
         .map(OwnedFd::from)
         .map_err(|e| Echec::new("R1728", format!("volume neuf : {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Le disque plein et le quota du volume demandent de la place, pas une autre
+    /// copie.
+    #[test]
+    fn full_disk_and_quota_ask_for_space() {
+        let code = |errno| {
+            let cause = io::Error::from_raw_os_error(errno);
+            let fichier = "v/f".into();
+            echec(&CoffreError::Ecriture { fichier, cause }).code
+        };
+        // ENOSPC, EDQUOT, EIO.
+        assert_eq!([28, 122, 5].map(code), ["R1727", "R1727", "R1728"]);
+    }
 }

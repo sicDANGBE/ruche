@@ -797,10 +797,6 @@ fn preparer(mut etat: Snapshot, a: &Avancement, moi: u64) -> Snapshot {
     let g = a.generation.to_string().into_bytes();
     etat.poser(BLOB_GENERATION, Some(g.clone()));
     etat.poser(MARQUE, Some(g));
-    // Des volumes gardés ou à moitié échangés, sur des disques d'avant.
-    for k in etat.cles(super::reprise::PREFIXE) {
-        etat.poser(&k, None);
-    }
     let arrets: Vec<Command> = services(&etat)
         .filter(|s| a.services.get(&nom(s)).is_some_and(|x| x.relancer))
         .map(|s| Command::stop(&s.namespace, &s.name, PAR))

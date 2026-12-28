@@ -136,6 +136,8 @@ type Date = (i64, i32);
 struct Compte {
     fichiers: u64,
     octets: u64,
+    /// Place prise, sans les trous.
+    occupe: u64,
     sautes: u64,
     remplaces: u64,
     /// Dossiers de trop pour `dossiers`.
@@ -248,6 +250,7 @@ impl<'d> Copie<'d> {
                 .map_err(|_| CoffreError::Interne("horloge de la machine hors limites"))?;
             c.flux += 1;
             c.compte.octets += size;
+            c.compte.occupe += size;
             c.chemins.push(format!("/{nom}"));
             let noeud = Noeud {
                 name: citer(nom.as_bytes()),
@@ -287,6 +290,7 @@ impl<'d> Copie<'d> {
                 date: c.origine.date,
                 chemins: std::mem::take(&mut c.chemins),
                 octets: c.compte.octets,
+                occupe: Some(c.compte.occupe),
                 nouveaux: c.depot.ajoutes() - c.ajoutes,
                 sautes: c.compte.sautes,
                 changes: c.changes.total,
@@ -862,6 +866,7 @@ impl<'d> Copie<'d> {
                 if let Some(noeud) = self.inchange(dossier, nom, &stat, ancien) {
                     self.compte.fichiers += 1;
                     self.compte.octets += noeud.size;
+                    self.compte.occupe += place(&stat);
                     return Ok(Regard::Copie(noeud));
                 }
                 let fd = suivre!(ouvrir(dossier, nom, Genre::Fichier));
@@ -974,6 +979,7 @@ impl<'d> Copie<'d> {
         noeud.content = Some(contenu);
         self.compte.fichiers += 1;
         self.compte.octets += lus;
+        self.compte.occupe += place(&stat);
         Ok(noeud)
     }
 
@@ -1092,6 +1098,14 @@ fn contenu_ailleurs(demande: &str, dossiers: &[String]) -> bool {
 #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
 fn inode(stat: &Stat) -> u64 {
     stat.st_ino as u64
+}
+
+/// Ce qu'un fichier prend sur le disque, réparti entre ses liens durs : ni les trous,
+/// ni la place réservée d'avance au-delà de sa fin, que rien ne copie.
+#[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+fn place(stat: &Stat) -> u64 {
+    let entiere = (stat.st_size as u64).next_multiple_of(4096);
+    (stat.st_blocks as u64 * 512).min(entiere) / (stat.st_nlink as u64).max(1)
 }
 
 /// Date d'un dossier, ou une date impossible s'il vient de changer : une autre

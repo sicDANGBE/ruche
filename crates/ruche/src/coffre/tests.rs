@@ -103,6 +103,11 @@ struct Faux {
     libre: AtomicU64,
     /// Fichier sans lequel `v` ne permet pas d'être prêt.
     exige: Mutex<Option<&'static str>>,
+    /// Volumes neufs créés, et le numéro de celui qui échoue.
+    neufs: AtomicUsize,
+    neufs_rate: AtomicUsize,
+    /// Pourquoi le service doit rester arrêté.
+    bloque: Mutex<Option<String>>,
 }
 
 impl Faux {
@@ -194,15 +199,21 @@ impl Hote for Arc<Faux> {
         vec![]
     }
 
+    fn bloquer(&self, _: &ObjectKey, raison: Option<String>) {
+        *self.bloque.lock().unwrap() = raison;
+    }
+
     fn neufs<'a>(
         &'a self,
-        s: &'a ServiceSpec,
+        _: &'a ServiceSpec,
         noms: Vec<String>,
+        vers: &'a Path,
     ) -> BoxFuture<'a, Result<Volumes, Echec>> {
-        let neufs = super::reprise::Lieux::neufs(&self.volumes);
-        let qui = format!("{}/{}", s.namespace, s.name);
+        if self.neufs.fetch_add(1, SeqCst) + 1 == self.neufs_rate.load(SeqCst) {
+            return Box::pin(async { Err(Echec::new("R1727", "plus de place")) });
+        }
         let dossiers = noms.into_iter().map(|n| {
-            let d = ruche_runtime::volume::volume_dir(&neufs, &qui, &n);
+            let d = vers.join(&n);
             std::fs::create_dir_all(&d).unwrap();
             (n, d)
         });

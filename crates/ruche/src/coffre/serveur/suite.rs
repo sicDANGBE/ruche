@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use ruche_api::{Live, Restauration};
 use ruche_coffre::Instantane;
-use ruche_config::{DisqueSpec, Kind, Lieu, Object, ObjectKey, ServiceSpec, UsageDisque};
+use ruche_config::{DisqueSpec, Kind, Lieu, Object, ServiceSpec, UsageDisque};
 use ruche_debug::trame::Trame;
 use ruche_runtime::volume::volume_dir;
 use ruche_state::{Command, Local, StateNode, Store};
@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use super::super::Echec;
 use super::super::etat::{Essai, secondes};
 use super::super::machine::MACHINE;
+use super::super::reprise::cle;
 use super::super::restaurer::{Coupure, Depuis, Poste, coupee, jusque, ranger};
 use super::super::service::{
     Coffre, disques, est_une_base, interne, nom_depot, nom_machine, refusee,
@@ -65,15 +66,6 @@ pub struct Volumes {
 struct Rendu {
     spec: ServiceSpec,
     relancer: bool,
-}
-
-fn cle(service: &str) -> Option<ObjectKey> {
-    let (ns, nom) = service.rsplit_once('/')?;
-    Some(ObjectKey {
-        kind: Kind::Service,
-        namespace: ns.parse().ok()?,
-        name: nom.parse().ok()?,
-    })
 }
 
 pub(super) fn a_garder(s: &ServiceSpec) -> bool {
@@ -184,7 +176,7 @@ impl Coffre {
                 .avis(format!("{service} ({} sur {total})", i + 1))
                 .await;
             let suite = match self
-                .rendre_un(&spec, &a, candidats, ici, poste, &mut coupure)
+                .rendre_un(&spec, &a, candidats, poste, &mut coupure)
                 .await
             {
                 Ok(reserve) => Suite::Rendu(reserve),
@@ -488,7 +480,6 @@ impl Coffre {
         s: &ServiceSpec,
         a: &Avancement,
         candidats: Vec<Depuis>,
-        ici: u64,
         poste: &Poste,
         coupure: &mut Coupure,
     ) -> Result<Option<String>, Echec> {
@@ -513,23 +504,13 @@ impl Coffre {
             depuis: None,
             annuler: false,
         };
-        let prete = self
-            .preparer(s, &r, candidats, a.limite, poste, coupure)
-            .await;
-        let fait = match prete {
-            Ok(p) => {
-                place.lancer();
-                let dit = p.manque().into_iter().chain(p.alertes.iter().cloned());
-                let dit: Vec<String> = dit.collect();
-                let echange = self
-                    .echanger(s, ici, &p.volumes, None, poste, coupure)
-                    .await;
-                echange.map(|_| (!dit.is_empty()).then(|| dit.join(" ; ")))
-            }
-            Err(e) => Err(e),
-        };
-        self.jeter_neufs(&service);
-        fait
+        let prete = self.preparer(s, &r, candidats, a.limite, poste, coupure);
+        let p = prete.await?;
+        place.lancer()?;
+        let dit = p.manque().into_iter().chain(p.alertes.iter().cloned());
+        let dit: Vec<String> = dit.collect();
+        self.mettre(s, &p, poste, coupure).await?;
+        Ok((!dit.is_empty()).then(|| dit.join(" ; ")))
     }
 
     fn bilan(&self, a: &Avancement, pas_prets: Vec<Value>) -> Result<Value, Echec> {

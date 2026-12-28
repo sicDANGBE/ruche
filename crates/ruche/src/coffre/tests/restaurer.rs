@@ -8,6 +8,7 @@ use ruche_debug::trame::Trame;
 use tokio::io::AsyncWriteExt;
 
 use super::super::banc::{Banc, Entree};
+use super::super::reprise::{GARDE, Notes, reprendre};
 use super::*;
 
 /// Une base à part : ses commandes tournent ici, dans son volume.
@@ -86,6 +87,17 @@ pub(super) async fn suite(l: &mut Live) -> (Value, Option<i32>) {
     }
 }
 
+/// Attend cet avis.
+async fn avis(l: &mut Live, voulu: &str) {
+    loop {
+        match l.output.recv().await.expect("un avis d'abord") {
+            Trame::Avis(a) if a.contains(voulu) => return,
+            Trame::Cloture { raison, .. } => panic!("{voulu} : {raison}"),
+            _ => {}
+        }
+    }
+}
+
 async fn accepter(l: &mut Live) -> (Value, i32) {
     l.input.send(Trame::Ligne("oui".into())).await.unwrap();
     let (v, code) = suite(l).await;
@@ -123,11 +135,26 @@ impl Essais {
 
     /// Ni volume neuf ni volume gardé.
     fn sans_trace(&self) -> bool {
-        let reste = |n: &str| {
-            let d = self.hote.volumes.join(n).join("m_site");
-            d.is_dir() && !vide(&d)
-        };
-        !reste("_neufs") && !reste("_gardes")
+        self.sans_neufs() && self.gardes().is_empty()
+    }
+
+    fn sans_neufs(&self) -> bool {
+        let d = self.hote.volumes.join("_neufs/m_site");
+        !d.is_dir() || vide(&d)
+    }
+
+    /// Dossiers de chaque garde.
+    fn gardes(&self) -> Vec<PathBuf> {
+        let d = std::fs::read_dir(self.hote.volumes.join("_gardes/m_site"));
+        let d = d.into_iter().flatten().flatten();
+        d.map(|e| e.path()).collect()
+    }
+
+    /// Ce que fait le démarrage suivant, avant de lancer un service.
+    fn redemarrer(&self) -> Vec<String> {
+        let notes = Notes::new(self.local.clone());
+        let bloques = reprendre(&notes, &self.hote.volumes);
+        bloques.into_iter().map(|(_, r)| r).collect()
     }
 
     /// Second disque, sur un autre tmpfs.
@@ -264,7 +291,12 @@ async fn failing_probe_rolls_back() {
     use std::os::unix::fs::MetadataExt;
     let apres = std::fs::metadata(e.volume_de("site")).unwrap();
     assert_eq!(apres.ino(), neuf.ino(), "le même volume");
-    assert!(e.sans_trace());
+    // Ce qui a servi, même peu, ne s'efface pas tout de suite.
+    assert!(e.sans_neufs());
+    let [garde] = &e.gardes()[..] else {
+        panic!("une garde");
+    };
+    assert!(garde.join("v/page").exists() && !garde.join("v/schema").exists());
     let r = Restauration {
         annuler: true,
         ..demande("site")
@@ -305,13 +337,9 @@ async fn damaged_copy_falls_back_to_the_other_disk() {
     assert_eq!(e.lu("page").as_deref(), Some("apres"));
 }
 
-/// Un seul disque, un fichier perdu : l'accord dit lequel, et le reste revient.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_is_missing_is_named_before_the_agreement() {
-    let e = Essais::new().await;
-    e.site().await;
+/// Abîme les paquets de contenu seulement : les dossiers se lisent encore.
+async fn abimer_contenu(e: &Essais) {
     let mot = e.mot().await;
-    // Les paquets de contenu seulement : les dossiers se lisent encore.
     let index = e.restic(&e.depot(), &mot, &["list", "index"]);
     for id in String::from_utf8(index).unwrap().split_whitespace() {
         let v = e.restic(&e.depot(), &mot, &["cat", "index", id]);
@@ -323,6 +351,37 @@ async fn what_is_missing_is_named_before_the_agreement() {
             }
         }
     }
+}
+
+/// Le premier disque ne donne qu'une partie, le second échoue : ce que l'accord
+/// montre est ce qui est mis en place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_copy_survives_a_failed_second_disk() {
+    let e = Essais::new().await;
+    e.site().await;
+    // Rien d'autre qu'un fichier vide ne se relira sur le premier.
+    e.ecrire("vide", "");
+    let _usb = e.second_disque().await;
+    let faits = e.coffre.copier(&cle_de("site")).await.unwrap();
+    assert!(faits.iter().all(|f| f.resultat.is_ok()), "{faits:?}");
+    abimer_contenu(&e).await;
+    e.ecrire("page", "apres");
+    e.hote.neufs_rate.store(2, SeqCst);
+    let mut l = e.restaurer(demande("site"));
+    let (p, fin) = suite(&mut l).await;
+    assert_eq!((fin, &p["disque"]), (None, &json!("coffre")), "{p}");
+    assert_eq!(p["complet"], false, "{p}");
+    let (v, code) = accepter(&mut l).await;
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(e.lu("vide").as_deref(), Some(""), "volume vide");
+}
+
+/// Un seul disque, un fichier perdu : l'accord dit lequel, et le reste revient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_missing_is_named_before_the_agreement() {
+    let e = Essais::new().await;
+    e.site().await;
+    abimer_contenu(&e).await;
     let mut l = e.restaurer(demande("site"));
     let (v, code) = suite(&mut l).await;
     assert_eq!((code, &v["complet"]), (None, &json!(false)), "{v}");
@@ -506,4 +565,217 @@ async fn table_shows_each_disk_and_who_has_no_copy() {
         (&json!("usb"), &json!("jamais"))
     );
     drop(usb);
+}
+
+fn annuler() -> Restauration {
+    Restauration {
+        annuler: true,
+        ..demande("site")
+    }
+}
+
+/// Le volume gardé a disparu : le service garde celui qu'il a.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_is_refused_without_the_kept_volume() {
+    let e = Essais::new().await;
+    e.site().await;
+    e.ecrire("page", "apres");
+    let mut l = e.restaurer(demande("site"));
+    suite(&mut l).await;
+    assert_eq!(accepter(&mut l).await.1, 0);
+    std::fs::remove_dir_all(e.hote.volumes.join("_gardes/m_site")).unwrap();
+    let mut l = e.restaurer(annuler());
+    let (mut v, mut code) = suite(&mut l).await;
+    if code.is_none() {
+        let (w, c) = accepter(&mut l).await;
+        (v, code) = (w, Some(c));
+    }
+    assert_eq!((v["code"].as_str(), code), (Some("R1731"), Some(1)), "{v}");
+    assert_eq!(e.lu("page").as_deref(), Some("bonjour"));
+    assert_eq!(e.hote.arrets.lock().unwrap().len(), 2, "jamais arrêté");
+}
+
+/// Chaque écriture de l'échange échoue, faite ou non, que le service reparte ou pas,
+/// puis Ruche redémarre deux fois : le service a toujours un volume entier, celui
+/// qu'il avait en dernier, et l'autre est gardé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_failed_write_loses_a_volume() {
+    // Avant l'échange, le retour s'il a lieu, et la fin.
+    for (repart, ecritures) in [(true, 2), (false, 3)] {
+        for n in 0..ecritures {
+            for ecrite in [false, true] {
+                let cas = format!("repart {repart}, écriture {n}, faite {ecrite}");
+                let e = Essais::new().await;
+                e.site().await;
+                e.ecrire("page", "apres");
+                e.ecrire("schema", "neuf");
+                if !repart {
+                    *e.hote.exige.lock().unwrap() = Some("schema");
+                }
+                let mut l = e.restaurer(demande("site"));
+                suite(&mut l).await;
+                let mut pannes = vec![None; n];
+                pannes.push(Some(ecrite));
+                *e.coffre.notes.pannes.lock().unwrap() = pannes.into();
+                let (v, code) = accepter(&mut l).await;
+                let restaure = repart && n > 0;
+                assert_eq!(code, i32::from(!restaure), "{cas} : {v}");
+                let voulu = if restaure { "bonjour" } else { "apres" };
+                assert_eq!(e.lu("page").as_deref(), Some(voulu), "{cas}");
+                // Il sert, et tout ce qui suit doit lui rester.
+                e.ecrire("servi", "oui");
+                for _ in 0..2 {
+                    assert!(e.redemarrer().is_empty(), "{cas}");
+                    assert_eq!(e.lu("page").as_deref(), Some(voulu), "{cas}");
+                    assert_eq!(e.lu("servi").as_deref(), Some("oui"), "{cas}");
+                }
+                assert!(e.sans_neufs(), "{cas}");
+                assert_eq!(e.gardes().len(), usize::from(n > 0), "{cas}");
+                if restaure {
+                    let mut l = e.restaurer(annuler());
+                    suite(&mut l).await;
+                    assert_eq!(accepter(&mut l).await.1, 0, "{cas}");
+                    assert_eq!(e.lu("page").as_deref(), Some("apres"), "{cas}");
+                }
+            }
+        }
+    }
+}
+
+/// L'ancien volume ne revient pas : le service reste arrêté, et `--annuler` le remet
+/// une fois la cause levée.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_stays_stopped_until_its_volume_is_back() {
+    let e = Essais::new().await;
+    e.site().await;
+    e.ecrire("schema", "neuf");
+    *e.hote.exige.lock().unwrap() = Some("schema");
+    let mut l = e.restaurer(demande("site"));
+    suite(&mut l).await;
+    l.input.send(Trame::Ligne("oui".into())).await.unwrap();
+    avis(&mut l, "volumes échangés").await;
+    let garde = e.gardes()[0].join("v");
+    let ailleurs = e.hote.volumes.join("ailleurs");
+    std::fs::rename(&garde, &ailleurs).unwrap();
+    let (v, _) = suite(&mut l).await;
+    assert_eq!(v["code"], "R1735", "{v}");
+    assert!(e.hote.bloque.lock().unwrap().is_some());
+    assert!(e.coffre.copier(&cle_de("site")).await.is_err(), "pas à lui");
+    let (v, _) = suite(&mut e.restaurer(annuler())).await;
+    assert_eq!(v["code"], "R1735", "{v}");
+    // Un redémarrage n'y change rien.
+    let bloques = e.redemarrer();
+    assert!(bloques[0].contains("R1735"), "{bloques:?}");
+    std::fs::rename(&ailleurs, &garde).unwrap();
+    let (v, code) = suite(&mut e.restaurer(annuler())).await;
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(e.lu("schema").as_deref(), Some("neuf"));
+    assert!(e.hote.bloque.lock().unwrap().is_none());
+    e.copier("site").await.unwrap();
+}
+
+/// Ruche s'arrête pendant l'essai : personne n'a vu le service repartir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_during_the_probe_is_not_called_a_success() {
+    let e = Essais::new().await;
+    e.site().await;
+    e.ecrire("page", "apres");
+    *e.hote.exige.lock().unwrap() = Some("jamais");
+    let mut l = e.restaurer(demande("site"));
+    suite(&mut l).await;
+    l.input.send(Trame::Ligne("oui".into())).await.unwrap();
+    avis(&mut l, "volumes échangés").await;
+    e.coffre.arreter().await;
+    let (v, _) = suite(&mut l).await;
+    assert!(
+        v["fait"].to_string().contains("avant que le service"),
+        "{v}"
+    );
+    assert!(e.redemarrer().is_empty());
+    assert_eq!(e.lu("page").as_deref(), Some("bonjour"));
+    assert_eq!(e.gardes().len(), 1);
+}
+
+/// Les gardes ne vieillissent pas pendant qu'on touche au service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_volumes_wait_for_the_service() {
+    let e = Essais::new().await;
+    e.site().await;
+    let mut l = e.restaurer(demande("site"));
+    suite(&mut l).await;
+    assert_eq!(accepter(&mut l).await.1, 0);
+    let mut l = e.restaurer(annuler());
+    suite(&mut l).await;
+    e.coffre.balayer_gardes(GARDE).await;
+    assert_eq!(e.gardes().len(), 1, "l'accord les montre");
+    l.input.send(Trame::Interruption).await.unwrap();
+    suite(&mut l).await;
+    {
+        let file = e.coffre.file("service m/site");
+        let _tour = file.lock().await;
+        e.coffre.balayer_gardes(GARDE).await;
+        assert_eq!(e.gardes().len(), 1);
+    }
+    e.coffre.balayer_gardes(GARDE).await;
+    assert!(e.gardes().is_empty());
+}
+
+/// Une copie de `v/sous` remplace tout `v`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_folders_say_what_is_lost() {
+    let e = Essais::new().await;
+    e.site().await;
+    let s = "[sauvegarde]\nvers = [\"coffre\"]\ndossiers = [\"v/sous\"]\n";
+    e.service("site", "exemple.org/site", s).await;
+    e.copier("site").await.unwrap();
+    // Le réglage d'aujourd'hui ne dit plus rien de cette copie.
+    let s = "[sauvegarde]\nvers = [\"coffre\"]\n";
+    e.service("site", "exemple.org/site", s).await;
+    let (p, _) = suite(&mut e.restaurer(demande("site"))).await;
+    let dit = p["avertissements"][0].as_str().unwrap();
+    assert!(dit.contains("sera perdu") && dit.contains("v/sous"), "{p}");
+}
+
+/// Une taille annoncée, sans place réelle, ne refuse rien.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apparent_size_warns_and_real_size_refuses() {
+    let e = Essais::new().await;
+    let mut i = e.site().await;
+    assert!(i.occupe.is_some_and(|n| n >= i.octets), "{i:?}");
+    let s = e.coffre.service(&cle_de("site")).unwrap();
+    e.hote.libre.store(1 << 30, SeqCst);
+    i.octets = 1 << 40;
+    let mut dit = vec![];
+    let volumes = ["v".to_owned()];
+    let place = |i: Instantane, dit: &mut Vec<String>| {
+        let (c, s, v) = (e.coffre.clone(), s.clone(), volumes.clone());
+        let mut d = std::mem::take(dit);
+        async move {
+            let r = c.assez_de_place(&s, &i, false, &v, &mut d).await;
+            (r.map(|_| ()).map_err(|e| e.code), d)
+        }
+    };
+    let (r, d) = place(i.clone(), &mut dit).await;
+    assert_eq!((r, d.len()), (Ok(()), 0), "un fichier creux");
+    i.occupe = None;
+    let (r, d) = place(i.clone(), &mut dit).await;
+    assert_eq!((r, d.len()), (Ok(()), 1), "{d:?}");
+    i.occupe = Some(i.octets);
+    assert_eq!(place(i, &mut dit).await.0, Err("R1727".into()));
+}
+
+/// L'accord valait pour le service montré, pas pour celui d'après.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_changed_after_the_agreement_is_refused() {
+    let e = Essais::new().await;
+    e.site().await;
+    e.ecrire("page", "apres");
+    let mut l = e.restaurer(demande("site"));
+    suite(&mut l).await;
+    let s = "[sauvegarde]\nvers = [\"coffre\"]\n";
+    e.service("site", "exemple.org/autre", s).await;
+    let (v, code) = accepter(&mut l).await;
+    assert_eq!((v["code"].as_str(), code), (Some("R1736"), 1), "{v}");
+    assert_eq!(e.lu("page").as_deref(), Some("apres"));
+    assert!(e.hote.arrets.lock().unwrap().is_empty() && e.sans_trace());
 }

@@ -98,7 +98,7 @@ pub struct Mesure {
 pub enum EtatDisque {
     /// Rien à signaler.
     Bon,
-    /// Plus de 10 ms pour écrire, sur un disque de travail.
+    /// Plus de 10 ms pour écrire d'ordinaire, sur un disque de travail.
     Lent,
     /// Copies sur la machine qui porte les données.
     MemeMachine,
@@ -460,7 +460,7 @@ impl Suivi {
         self.rate = None;
     }
 
-    /// Note un échec ; sa date reste celle du premier.
+    /// Note un échec ; sa date reste celle du premier, même si le texte change.
     pub fn ratee(&mut self, a: SystemTime, r: Rate) {
         if r == Rate::Muet {
             self.debut.get_or_insert(a);
@@ -471,7 +471,7 @@ impl Suivi {
             self.silences.push_back(a);
         }
         let depuis = match &self.rate {
-            Some((d, avant)) if *avant == r => *d,
+            Some((d, avant)) if std::mem::discriminant(avant) == std::mem::discriminant(&r) => *d,
             _ => a,
         };
         self.rate = Some((depuis, r));
@@ -500,7 +500,7 @@ impl Suivi {
                 depuis: *depuis,
                 quoi: e.clone(),
             },
-            None if self.travail && pire.is_some_and(|p| p > LENT) => EtatDisque::Lent,
+            None if self.travail && mediane.is_some_and(|m| m > LENT) => EtatDisque::Lent,
             None if !self.travail && self.ici => EtatDisque::MemeMachine,
             None => EtatDisque::Bon,
         };
@@ -907,14 +907,7 @@ fn dire(r: &Resume, meme: bool) -> (&'static str, &'static str, Vec<String>) {
     let (etat, signe, mut remarques) = match &r.etat {
         EtatDisque::Bon => ("bon", "✓", vec![]),
         EtatDisque::MemeMachine => ("meme-machine", "✓", vec![]),
-        EtatDisque::Lent => {
-            let toujours = r.mediane.is_some_and(|m| m > LENT);
-            let quoi = match toujours {
-                true => "lent pour une base",
-                false => "lent par moments pour une base",
-            };
-            ("lent", "⚠", vec![quoi.to_owned()])
-        }
+        EtatDisque::Lent => ("lent", "⚠", vec!["lent pour une base".to_owned()]),
         EtatDisque::Muet { depuis } => {
             let quoi = format!("ne répond plus depuis {}", age(*depuis));
             ("muet", "✗", vec![quoi])
