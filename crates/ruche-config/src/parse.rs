@@ -7,8 +7,14 @@ use crate::diag::{Diagnostic, SourceMap};
 /// Versions d'API connues de ce binaire.
 pub const SUPPORTED_APIS: &[&str] = &["ruche/v1"];
 
-/// Niveaux de tables imbriquées permis (`[a]` = 1, `[a.b]` = 2).
+/// Niveaux de tables imbriquées permis (`[a]` = 1, `[a.b]` = 2), sauf sous
+/// [`DEEPER`].
 pub const MAX_DEPTH: usize = 2;
+
+/// Un fichier par conteneur permettrait d'envoyer une moitié de pod :
+/// `[containers.cache.env]` reste donc dans celui du service. Deux niveaux de plus : cette table, et
+/// `NOM = { secret = "…" }`.
+const DEEPER: &str = "containers";
 
 /// Un fichier TOML syntaxiquement valide, de profondeur permise, avec `api`
 /// et `kind` présents.
@@ -63,7 +69,7 @@ pub fn parse_document(path: &Path, source: &str) -> Result<RawDocument, Vec<Diag
     };
 
     let mut diags = Vec::new();
-    check_table(&map, doc.as_table(), 0, &mut diags);
+    check_table(&map, doc.as_table(), 0, MAX_DEPTH, &mut diags);
 
     let api = required_str(
         &map,
@@ -142,14 +148,21 @@ fn too_deep(map: &SourceMap, span: std::ops::Range<usize>, name: &str) -> Diagno
         .help("un fichier par objet, deux niveaux au plus : déplacez ce bloc dans un objet séparé ou aplatissez-le")
 }
 
-fn check_table(map: &SourceMap, table: &Table, depth: usize, diags: &mut Vec<Diagnostic>) {
+fn check_table(
+    map: &SourceMap,
+    table: &Table,
+    depth: usize,
+    max: usize,
+    diags: &mut Vec<Diagnostic>,
+) {
     for (key, item) in table.iter() {
+        let max = max + 2 * usize::from(depth == 0 && key == DEEPER);
         let span = table
             .key(key)
             .and_then(|k| k.span())
             .or_else(|| item.span())
             .unwrap_or(0..0);
-        check_item(map, key, item, span, depth, diags);
+        check_item(map, key, item, span, (depth, max), diags);
     }
 }
 
@@ -158,28 +171,28 @@ fn check_item(
     name: &str,
     item: &Item,
     span: std::ops::Range<usize>,
-    depth: usize,
+    (depth, max): (usize, usize),
     diags: &mut Vec<Diagnostic>,
 ) {
     match item {
         Item::Table(t) => {
-            if depth + 1 > MAX_DEPTH {
+            if depth + 1 > max {
                 let span = t.span().unwrap_or(span);
                 diags.push(too_deep(map, span, name));
             } else {
-                check_table(map, t, depth + 1, diags);
+                check_table(map, t, depth + 1, max, diags);
             }
         }
         Item::ArrayOfTables(a) => {
             for t in a.iter() {
-                if depth + 1 > MAX_DEPTH {
+                if depth + 1 > max {
                     diags.push(too_deep(map, t.span().unwrap_or(span.clone()), name));
                     break;
                 }
-                check_table(map, t, depth + 1, diags);
+                check_table(map, t, depth + 1, max, diags);
             }
         }
-        Item::Value(v) => check_value(map, name, v, span, depth, diags),
+        Item::Value(v) => check_value(map, name, v, span, (depth, max), diags),
         Item::None => {}
     }
 }
@@ -189,23 +202,30 @@ fn check_value(
     name: &str,
     value: &Value,
     span: std::ops::Range<usize>,
-    depth: usize,
+    (depth, max): (usize, usize),
     diags: &mut Vec<Diagnostic>,
 ) {
     match value {
         Value::InlineTable(t) => {
-            if depth + 1 > MAX_DEPTH {
+            if depth + 1 > max {
                 diags.push(too_deep(map, value.span().unwrap_or(span), name));
                 return;
             }
             for (k, v) in t.iter() {
                 let s = t.key(k).and_then(|k| k.span()).unwrap_or(span.clone());
-                check_value(map, k, v, s, depth + 1, diags);
+                check_value(map, k, v, s, (depth + 1, max), diags);
             }
         }
         Value::Array(a) => {
             for v in a.iter() {
-                check_value(map, name, v, v.span().unwrap_or(span.clone()), depth, diags);
+                check_value(
+                    map,
+                    name,
+                    v,
+                    v.span().unwrap_or(span.clone()),
+                    (depth, max),
+                    diags,
+                );
             }
         }
         _ => {}

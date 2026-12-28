@@ -582,7 +582,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         (
             method,
             [
-                action @ ("logs" | "restart" | "stop" | "start"),
+                action @ ("logs" | "restart" | "stop" | "start" | "historique" | "revenir"),
                 ns @ ..,
                 name,
             ],
@@ -592,6 +592,10 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             };
             match (method, *action) {
                 (Method::GET, "logs") => crate::services::logs(ctx, who, &ns, &name, &query).await,
+                (Method::GET, "historique") => crate::historique::list(ctx, id, &ns, &name).await,
+                (Method::POST, "revenir") => {
+                    crate::historique::back(ctx, id, &ns, &name, req).await
+                }
                 (Method::POST, "restart") => crate::services::restart(ctx, id, &ns, &name).await,
                 (Method::POST, a @ ("stop" | "start")) => {
                     crate::services::stop_or_start(ctx, id, a == "stop", &ns, &name).await
@@ -661,7 +665,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
             StatusCode::NOT_FOUND,
             format!("chemin inconnu `{path}`"),
             Some(
-                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sante|/sauver|/<nom>[/entree|/port|/role|/passage|/attestation]], /v1/rejoindre",
+                "chemins : /v1/status, /v1/sante, /v1/apply, /v1/ensemble, /v1/depots[/<nom>/accepter], /v1/objects/<type>[/<namespace>/<nom>], /v1/watch, /v1/audit[/verify], /v1/logs/…, /v1/restart/…, /v1/stop/…, /v1/start/…, /v1/historique/…, /v1/revenir/…, /v1/load/…, /v1/mfa/…, /v1/secrets/…, /v1/images/check|sbom|harden, /v1/debug/…, /v1/noeuds[/carte|/ordre|/sante|/sauver|/<nom>[/entree|/port|/role|/passage|/attestation]], /v1/rejoindre",
             ),
         ),
     }
@@ -862,16 +866,50 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             );
         }
     };
-    let mut warnings = loaded.warnings;
-    let mut object = loaded.object;
+    let d = Declaration {
+        action: "apply",
+        file,
+        map,
+        warnings: loaded.warnings,
+        prendre,
+    };
+    declare(ctx, id, loaded.object, d).await
+}
+
+/// Ce qui accompagne un objet à enregistrer.
+pub(crate) struct Declaration {
+    /// Verbe inscrit dans l'audit.
+    pub action: &'static str,
+    /// Nommé dans les messages, avec le texte qu'ils montrent.
+    pub file: String,
+    pub map: SourceMap,
+    pub warnings: Vec<ruche_config::Diagnostic>,
+    /// Le sortir de son ensemble s'il est dans un.
+    pub prendre: bool,
+}
+
+/// Contrôle un objet, puis l'enregistre.
+pub(crate) async fn declare(
+    ctx: &ApiContext,
+    id: &Identity,
+    mut object: Object,
+    d: Declaration,
+) -> Response<Body> {
+    let Declaration {
+        action,
+        file,
+        map,
+        mut warnings,
+        prendre,
+    } = d;
     let key = object.key();
     let target = key.to_string();
-    if let Err(r) = crate::acces::garde_objet(ctx, id, "apply", key.kind).await {
+    if let Err(r) = crate::acces::garde_objet(ctx, id, action, key.kind).await {
         return r;
     }
 
     if let Err(reason) = may_write(id, &object, stored(ctx, &key).as_ref()) {
-        note(ctx, id, "apply", &target, Outcome::Refus).await;
+        note(ctx, id, action, &target, Outcome::Refus).await;
         return error(StatusCode::FORBIDDEN, reason, None);
     }
 
@@ -931,7 +969,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         named.collect()
     };
     if !refused.is_empty() {
-        note(ctx, id, "apply", &target, Outcome::Refus).await;
+        note(ctx, id, action, &target, Outcome::Refus).await;
         let list = shown(refused);
         return json_body(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -944,7 +982,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
     if let Some(n) = &owner
         && !prendre
     {
-        note(ctx, id, "apply", &target, Outcome::Refus).await;
+        note(ctx, id, action, &target, Outcome::Refus).await;
         return coded(
             StatusCode::CONFLICT,
             "R0826",
@@ -955,7 +993,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
         );
     }
     if levels(ctx) < declared {
-        note(ctx, id, "apply", &target, Outcome::Refus).await;
+        note(ctx, id, action, &target, Outcome::Refus).await;
         return coded(
             StatusCode::CONFLICT,
             "R0823",
@@ -984,7 +1022,7 @@ async fn apply(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Respo
             return crate::noeud::ecriture_refusee(&e);
         }
     }
-    put(ctx, id, "apply", object, exceptions, shown(warnings)).await
+    put(ctx, id, action, object, exceptions, shown(warnings)).await
 }
 
 /// Attend, un instant au plus, qu'une machine qui vient d'entrer dans un
@@ -1088,11 +1126,22 @@ pub(crate) async fn put(
             json!({ "key": target, "revision": old.revision, "avertissements": warnings }),
         );
     }
+    let versions = match &object {
+        Object::Service(s) => crate::historique::noter(&ctx.state.read(), s, id),
+        _ => None,
+    };
     match ctx.state.write(Command::Put(Box::new(object))).await {
         Ok(Applied::Put { revision }) => {
             // Une clé retirée puis remise redemande un code.
             if let Some((p, cles)) = &cles {
                 ctx.acces.oublier(p, cles);
+            }
+            // Le service est déjà en place : une version non notée se retrouve
+            // au changement suivant.
+            if let Some((key, value)) = versions
+                && let Err(e) = ctx.state.write(Command::PutBlob { key, value }).await
+            {
+                ruche_journal::warn!("{target} : version non gardée : {e}");
             }
             if let Some(old) = before
                 && let Err(e) =
@@ -1292,6 +1341,12 @@ async fn delete(ctx: &ApiContext, id: &Identity, key: &ObjectKey) -> Response<Bo
             Ok(Applied::Deleted { revision }) => {
                 if let Object::Personne(p) = &o {
                     ctx.acces.oublier(&p.name, &[]);
+                }
+                if key.kind == Kind::Service {
+                    let (cle, value) = ruche_state::historique::oublier(&key);
+                    if let Err(e) = ctx.state.write(Command::PutBlob { key: cle, value }).await {
+                        ruche_journal::warn!("{key} : anciennes versions gardées : {e}");
+                    }
                 }
                 ruche_journal::info!("{key} supprimé par {}", id.name);
                 json_body(

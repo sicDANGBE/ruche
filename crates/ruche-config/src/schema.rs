@@ -339,11 +339,18 @@ pub(crate) const SERVICE: &[Field] = &[
         "machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md).",
     ),
     field(
+        "copies",
+        Type::Int,
+        Or("1"),
+        "2",
+        "instances en marche ensemble, de 1 à 20. Les visites se partagent entre elles, et une mise à jour les remplace une par une. À laisser à 1 pour une application qui garde des sessions en mémoire ou lance ses propres tâches ; toujours 1 avec un volume.",
+    ),
+    field(
         "ports",
         Type::PortList,
         Optional,
         "[8080]",
-        "ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste.",
+        "ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste, et un service d'une autre machine ou d'un autre projet n'en joint pas d'autre.",
     ),
     field(
         "command",
@@ -458,6 +465,17 @@ pub(crate) const SERVICE: &[Field] = &[
         "Changer `size` relance l'instance. `size` compte les octets, pas le nombre de fichiers.",
         "Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la place puis lancez `ruche restart`.",
         "Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » : [les activer](guide-installation.md#limiter-la-taille-des-volumes).",
+    ]),
+    section(
+        "containers",
+        Optional,
+        "Conteneurs ajoutés à côté du principal, 5 au plus. Ils tournent sur la même machine, et chacun joint les autres par `localhost`. Ils servent à ce qui ne vit pas séparément : un cache local, un envoi de journaux. Une application et sa base restent deux services.",
+        &[section("<nom>", Optional, "Un conteneur ajouté, sous le nom de votre choix.", SERVICE_CONTAINER)],
+    )
+    .notes(&[
+        "Les conteneurs ajoutés démarrent avant le principal et s'arrêtent après lui. L'un d'eux tombe : il est relancé seul. Le changer remplace l'instance entière.",
+        "Chacun garde son image, ses limites, sa racine en lecture seule et ses secrets. Il ne voit un volume du service que s'il le demande. Leur mémoire s'ajoute à celle du service.",
+        "Les `porte`, les sondes et `ruche debug` ne s'adressent qu'au conteneur principal. `ruche logs` les montre tous.",
     ]),
     section(
         "load",
@@ -680,6 +698,95 @@ pub(crate) const SERVICE_VOLUME: &[Field] = &[
         Optional,
         "\"5Gi\"",
         "taille maximale, au moins `1Mi`. Sans elle, le volume peut remplir tout l'espace de Ruche.",
+    ),
+];
+
+pub(crate) const SERVICE_CONTAINER: &[Field] = &[
+    field(
+        "image",
+        Type::Image,
+        Required,
+        "\"docker.io/library/redis@sha256:0000000000000000000000000000000000000000000000000000000000000000\"",
+        "image et son empreinte, soumise aux mêmes contrôles que celle du service",
+    ),
+    field(
+        "exceptions",
+        Type::TextList,
+        Optional,
+        "[\"P10:/chemin/exact\"]",
+        "manques acceptés de cette image, comme dans `[image]`",
+    ),
+    field(
+        "cpu",
+        Type::Cpu,
+        Required,
+        "\"200m\"",
+        "temps de processeur au plus",
+    ),
+    field(
+        "memory",
+        Type::Size,
+        Required,
+        "\"64Mi\"",
+        "mémoire au plus. S'il la dépasse, lui seul est arrêté, puis relancé.",
+    ),
+    field(
+        "probe_tcp",
+        Type::Port,
+        Optional,
+        "6379",
+        "port qui répond quand il est prêt : le principal l'attend pour démarrer. Sans lui, le principal part dès que ce conteneur tourne.",
+    ),
+    field(
+        "command",
+        Type::Command,
+        Optional,
+        "[\"/usr/bin/envoi\"]",
+        "programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image",
+    ),
+    field(
+        "args",
+        Type::Command,
+        Optional,
+        "[\"redis-server\", \"--save\", \"\"]",
+        "remplace le `CMD` de l'image",
+    ),
+    field(
+        "tmpfs",
+        Type::TextList,
+        Optional,
+        "[\"/data\"]",
+        "dossiers en mémoire où il peut écrire, 64 Mio au plus chacun",
+    ),
+    section(
+        "env",
+        Optional,
+        "Ses variables d'environnement. Celles du principal ne lui sont pas données.",
+        SERVICE_ENV,
+    ),
+    section(
+        "secrets",
+        Optional,
+        "Ses secrets, en fichiers.",
+        SERVICE_SECRETS,
+    ),
+    section(
+        "volumes",
+        Optional,
+        "Volumes du service qu'il voit aussi.",
+        &[field(
+            "<nom>",
+            Type::Text,
+            Optional,
+            "\"/data\"",
+            "chemin où il voit ce volume, déclaré par `[volumes.<nom>]`",
+        )],
+    ),
+    section(
+        "configs",
+        Optional,
+        "Ses fichiers de réglages, pris dans des objets `config`.",
+        SERVICE_CONFIGS,
     ),
 ];
 
@@ -1074,7 +1181,7 @@ niveau = "durci"
     },
     Resource {
         kind: Kind::Service,
-        summary: "une application : une image, une seule instance",
+        summary: "une application : une image, en une ou plusieurs copies",
         place: "un projet, ou une équipe pour servir à tous ses projets",
         kube: &["Deployment", "StatefulSet", "Service"],
         notes: &[
@@ -1320,13 +1427,15 @@ pub static NOTIONS: [Notion; 3] = [
 ];
 
 /// Autres mots de Kubernetes, et où en lire l'équivalent.
-const FROM_KUBE: [(&str, &str); 8] = [
+const FROM_KUBE: [(&str, &str); 10] = [
     ("emptyDir", "service.tmpfs"),
     ("livenessProbe", "service.probe"),
     ("readinessProbe", "service.probe"),
     ("startupProbe", "service.demarrage"),
     ("limits", "service.resources"),
     ("container", "instance"),
+    ("sidecar", "service.containers"),
+    ("initContainer", "service.containers"),
     ("PVC", "volume"),
     ("PV", "volume"),
 ];

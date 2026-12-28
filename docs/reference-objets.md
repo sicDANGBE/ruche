@@ -97,7 +97,7 @@ Copie des traces de débogage vers un stockage S3, pour ce namespace et ses proj
 
 ## `service`
 
-Une application : une image, une seule instance.
+Une application : une image, en une ou plusieurs copies.
 
 - Vit dans : un projet, ou une équipe pour servir à tous ses projets
 - Dans Kubernetes : Deployment, StatefulSet, Service
@@ -140,7 +140,8 @@ La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
 | `node` | nom | aucun | machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md). |
-| `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste. |
+| `copies` | entier | `1` | instances en marche ensemble, de 1 à 20. Les visites se partagent entre elles, et une mise à jour les remplace une par une. À laisser à 1 pour une application qui garde des sessions en mémoire ou lance ses propres tâches ; toujours 1 avec un volume. |
+| `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste, et un service d'une autre machine ou d'un autre projet n'en joint pas d'autre. |
 | `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image. Son `CMD` est alors ignoré, comme dans Kubernetes. Sans lui, l'image décide. Le changer relance l'instance. |
 | `args` | commande | aucun | remplace le `CMD` de l'image. Sans lui, l'image décide. Le changer relance l'instance. |
 | `export` | `true` ou `false` | `false` | service placé dans une équipe : le rend joignable depuis ses projets, sous le nom `<service>.<equipe>.ruche.internal` |
@@ -251,6 +252,59 @@ Changer `size` relance l'instance. `size` compte les octets, pas le nombre de fi
 Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour ne pas bloquer l'application. `ruche status` le signale : augmentez `size`, ou libérez de la place puis lancez `ruche restart`.
 
 Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » : [les activer](guide-installation.md#limiter-la-taille-des-volumes).
+
+### `[containers.<nom>]`
+
+Conteneurs ajoutés à côté du principal, 5 au plus. Ils tournent sur la même machine, et chacun joint les autres par `localhost`. Ils servent à ce qui ne vit pas séparément : un cache local, un envoi de journaux. Une application et sa base restent deux services.
+
+Les conteneurs ajoutés démarrent avant le principal et s'arrêtent après lui. L'un d'eux tombe : il est relancé seul. Le changer remplace l'instance entière.
+
+Chacun garde son image, ses limites, sa racine en lecture seule et ses secrets. Il ne voit un volume du service que s'il le demande. Leur mémoire s'ajoute à celle du service.
+
+Les `porte`, les sondes et `ruche debug` ne s'adressent qu'au conteneur principal. `ruche logs` les montre tous.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `image` | image | obligatoire | image et son empreinte, soumise aux mêmes contrôles que celle du service |
+| `exceptions` | liste de textes | aucun | manques acceptés de cette image, comme dans `[image]` |
+| `cpu` | CPU | obligatoire | temps de processeur au plus |
+| `memory` | taille | obligatoire | mémoire au plus. S'il la dépasse, lui seul est arrêté, puis relancé. |
+| `probe_tcp` | port | aucun | port qui répond quand il est prêt : le principal l'attend pour démarrer. Sans lui, le principal part dès que ce conteneur tourne. |
+| `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image |
+| `args` | commande | aucun | remplace le `CMD` de l'image |
+| `tmpfs` | liste de textes | aucun | dossiers en mémoire où il peut écrire, 64 Mio au plus chacun |
+
+### `[containers.<nom>.env]`
+
+Ses variables d'environnement. Celles du principal ne lui sont pas données.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<NOM>` | texte ou secret | aucun | valeur de la variable `NOM`. `NOM = { secret = "db-password" }` y place un secret, avec un avertissement, car l'environnement d'un processus se lit plus facilement qu'un fichier. |
+
+### `[containers.<nom>.secrets]`
+
+Ses secrets, en fichiers.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | fichier où l'application lit ce `secret` du même namespace, directement dans `/run/secrets/` |
+
+### `[containers.<nom>.volumes]`
+
+Volumes du service qu'il voit aussi.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | chemin où il voit ce volume, déclaré par `[volumes.<nom>]` |
+
+### `[containers.<nom>.configs]`
+
+Ses fichiers de réglages, pris dans des objets `config`.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | dossier où poser les fichiers de cette `config`, hors des volumes, des `tmpfs` et de `/tmp`, `/run`, `/dev`, `/proc`, `/sys` |
 
 ### `[load]`
 

@@ -7,6 +7,7 @@
 mod bus;
 pub mod depot;
 pub mod ensemble;
+pub mod historique;
 mod local;
 mod niveau;
 mod noeud;

@@ -22,11 +22,14 @@ pub struct Entree {
     pub http: u16,
     pub annuaire: String,
     pub racine: Option<PathBuf>,
+    /// Passages ouverts d'ici : `RUCHE_TEST_PASSAGES`.
+    pub passages: String,
 }
 
 impl Entree {
     fn ajouter(&self, c: &mut Command) {
         c.env("RUCHE_TEST_AMONTS", &self.amonts)
+            .env("RUCHE_TEST_PASSAGES", &self.passages)
             .arg("--http")
             .arg(format!("127.0.0.1:{}", self.http))
             .args(["--acme-annuaire", &self.annuaire]);

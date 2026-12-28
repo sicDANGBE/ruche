@@ -24,6 +24,7 @@ use crate::entree::vue::Projet;
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, SecretReader};
 use crate::operate::NodeOperator;
+use crate::passages::Passages;
 
 /// Rythme de la boucle de réconciliation.
 const TICK: Duration = Duration::from_secs(1);
@@ -171,10 +172,18 @@ fn reserve_ports() {
 /// Projets de cette machine et ce que leur DNS répond.
 async fn projets(
     driver: &RuntimeDriver,
+    passages: &Passages,
     state: &StateNode,
     endpoints: &BTreeMap<String, Vec<String>>,
 ) -> Vec<Projet> {
-    let addrs = |svc: &ServiceSpec| -> Vec<Ipv4Addr> {
+    let addrs = |ns: &NamespacePath, svc: &ServiceSpec| -> Vec<Ipv4Addr> {
+        if let Some(a) = passages.adresse(ns, svc) {
+            return vec![a];
+        }
+        if svc.namespace != *ns {
+            // Le pont d'un autre projet ne se joint pas.
+            return vec![];
+        }
         endpoints
             .get(&format!("{}/{}", svc.namespace, svc.name))
             .map(|ids| ids.iter().filter_map(|id| driver.addr(id)).collect())
@@ -183,7 +192,7 @@ async fn projets(
     let reseaux = driver.projects().await;
     let etat = state.read();
     let projet = |(ns, net): (NamespacePath, ruche_net::ProjectNet)| Projet {
-        zone: ruche_dns::zone_for(&ns, &etat, &addrs),
+        zone: ruche_dns::zone_for(&ns, &etat, &|s| addrs(&ns, s)),
         nom: ns.to_string(),
         passerelle: net.gateway,
     };
@@ -308,6 +317,15 @@ fn services(state: &StateNode) -> Option<Vec<ServiceSpec>> {
     state.placement(&etat).services(&etat)
 }
 
+/// Ceux qu'une autre machine fait tourner, et que personne n'a arrêtés.
+fn partis(state: &StateNode) -> BTreeSet<(NamespacePath, Name)> {
+    let etat = state.read();
+    let tous = state.placement(&etat).partis(&etat).into_iter();
+    tous.filter(|s| etat.stopped(&s.namespace, &s.name).is_none())
+        .map(|s| (s.namespace, s.name))
+        .collect()
+}
+
 /// Ceux que quelqu'un a arrêtés.
 fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath, Name)> {
     let state = state.read();
@@ -325,7 +343,47 @@ pub const AMONTS: &str = "RUCHE_TEST_AMONTS";
 /// Dans les essais, sans conteneurs : le journal d'un service est le fichier
 /// `<données>/essai/<service>.log`, et une relance s'y écrit.
 #[derive(Debug)]
-pub struct OperateurEssai(pub std::path::PathBuf, pub Arc<StateNode>);
+pub struct OperateurEssai(pub std::path::PathBuf, pub String, pub Arc<StateNode>);
+
+/// Ce que dit [`AMONTS`] : où répond chaque service.
+fn amonts(liste: &str) -> impl Iterator<Item = (&str, &str)> {
+    liste.split(',').filter_map(|a| a.split_once('='))
+}
+
+/// Passages ouverts sans conteneurs, `projet>service:port=port d'ici`, séparés
+/// par des virgules.
+const PASSAGES: &str = "RUCHE_TEST_PASSAGES";
+
+fn passages_essai(cluster: &std::sync::Weak<Cluster>) -> Option<()> {
+    for p in std::env::var(PASSAGES).ok()?.split(',') {
+        let (pour, reste) = p.split_once('>')?;
+        let (service, ports) = reste.split_once(':')?;
+        let (ns, nom) = service.rsplit_once('/')?;
+        let (port, ici) = ports.split_once('=')?;
+        let (port, ici): (u16, u16) = (port.parse().ok()?, ici.parse().ok()?);
+        let c = crate::passages::Cible {
+            pour: pour.parse().ok()?,
+            ns: ns.parse().ok()?,
+            nom: nom.parse().ok()?,
+        };
+        let cluster = cluster.clone();
+        tokio::spawn(async move {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", ici)).await?;
+            loop {
+                let (s, _) = l.accept().await?;
+                let (cluster, c) = (cluster.clone(), c.clone());
+                tokio::spawn(async move {
+                    if let Some(cluster) = cluster.upgrade() {
+                        cluster.passer(&c, port, s).await;
+                    }
+                });
+            }
+            #[allow(unreachable_code)]
+            std::io::Result::Ok(())
+        });
+    }
+    Some(())
+}
 
 impl OperateurEssai {
     fn fichier(&self, service: &Name) -> std::path::PathBuf {
@@ -348,9 +406,14 @@ impl ruche_api::Operator for OperateurEssai {
     fn previous_log(&self, _: &NamespacePath, _: &Name) -> Option<ruche_api::LogFile> {
         None
     }
+    fn adresses(&self, ns: &NamespacePath, service: &Name) -> Vec<Ipv4Addr> {
+        let nom = format!("{ns}/{service}");
+        let a = amonts(&self.1).filter(|(n, _)| *n == nom);
+        a.filter_map(|(_, a)| a.parse().ok()).collect()
+    }
     fn certificats(&self) -> Vec<ruche_api::Certificat> {
-        let etat = self.1.read();
-        let noms = crate::edge::hosts(&etat, &self.1.placement(&etat));
+        let etat = self.2.read();
+        let noms = crate::edge::hosts(&etat, &self.2.placement(&etat));
         let actifs = noms.into_iter().filter(|(_, marche)| *marche);
         let sans = |(hote, _)| ruche_api::Certificat {
             hote,
@@ -388,9 +451,8 @@ pub fn entree_seule(
         noeuds,
         o.reserve.clone(),
     )?);
-    let ici: BTreeMap<String, Vec<String>> = amonts
-        .split(',')
-        .filter_map(|a| a.split_once('='))
+    let _ = passages_essai(&cluster.faible());
+    let ici: BTreeMap<String, Vec<String>> = self::amonts(amonts)
         .map(|(nom, a)| (nom.to_owned(), vec![a.to_owned()]))
         .collect();
     let (state, local) = (state.clone(), local.clone());
@@ -505,8 +567,10 @@ pub async fn start(
         ports,
         edge.table.subscribe(),
     ));
+    let faible = cluster.faible();
     let task = tokio::spawn(async move {
         let start = Instant::now();
+        let mut passages = Passages::new(driver.clone(), faible).await;
         let mut last = BTreeMap::new();
         let mut told: Vec<String> = Vec::new();
         let mut names = None;
@@ -521,6 +585,7 @@ pub async fn start(
                 rec.restart(&ns, &name);
             }
             rec.set_stopped(&stopped(&state, &specs));
+            rec.set_partis(&partis(&state));
             if tour == 0 {
                 // Les visiteurs attendent : d'abord ce qui marche déjà.
                 rec.retrouver(&specs, start.elapsed()).await;
@@ -541,7 +606,9 @@ pub async fn start(
                 last = status;
             }
             let eps = endpoints.borrow().clone();
-            let projets = projets(&driver, &state, &eps).await;
+            // Avant le DNS, qui donne leurs adresses.
+            passages.regler(&state).await;
+            let projets = projets(&driver, &passages, &state, &eps).await;
             let (table, log) = driver.route_table(&eps).await;
             // La table est refaite à chaque tour : ne dire que le nouveau.
             for l in log.iter().filter(|l| !told.contains(l)) {
