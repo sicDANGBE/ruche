@@ -145,7 +145,7 @@ partout : seulement ce que cette machine voit.
 
 - `R1610` : arrêté, planté, figé ou absent. Les conteneurs déjà lancés continuent.
 - `R1611` : verrouillé, comme après un démarrage de la machine ou un arrêt de Ruche :
-  `sudo ruche unlock`.
+  `sudo ruche unlock`. Une machine reliée à d'autres demande les parts de celle qui a créé le cluster.
 - `W1612` : le binaire a été remplacé, mais l'ancien tourne encore.
 - `W1613` : il redémarre souvent.
 

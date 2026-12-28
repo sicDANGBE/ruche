@@ -34,6 +34,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
   5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
 
+### Corrigé
+
+- `ruche doctor`, sur une machine reliée, annonçait en panne les services qui tournent sur une autre.
+  Il ne parle plus que des siens, et dit de quelle machine sont les parts à donner à `ruche unlock`.
+
 ## [0.4.0] - 2026-12-27
 
 ### Ajouté
