@@ -289,6 +289,12 @@ pub fn relier(m: &[&Machine], noms: &[&str]) {
     }
 }
 
+/// Nom de cette machine dans le cluster : celui de l'hôte, pour la première.
+pub fn nom(a: &Machine) -> String {
+    let n = a.noeuds().into_iter().find(|n| n["ici"] == true).unwrap();
+    n["nom"].as_str().unwrap().to_owned()
+}
+
 pub fn etat(m: &Machine) -> Value {
     serde_json::from_str(&m.ok(&["status", "--json"])).unwrap()
 }
