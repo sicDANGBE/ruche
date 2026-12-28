@@ -221,10 +221,11 @@ impl Depot {
         Ok(id)
     }
 
-    /// Oublie les paquets disparus ou coupés, et rend leur nombre.
+    /// Cherche les paquets disparus ou coupés, et rend leur nombre. Leurs
+    /// morceaux seront acceptés de nouveau par `deposer`.
     pub(crate) fn controler_paquets(&mut self) -> Result<usize, CoffreError> {
         self.verrouiller()?;
-        self.ecrire(|d| d.index.controler(&*d.support, &d.cles))
+        self.index.controler(&*self.support)
     }
 
     /// Note un arbre illisible, pour que `deposer_arbre` l'écrive de nouveau.
@@ -311,7 +312,8 @@ impl Depot {
         } else {
             CoffreError::Inconnu(*id)
         };
-        // Rangé deux fois, il se lit encore si un des paquets est abîmé.
+        // Rangé deux fois, il se lit encore si un des paquets est abîmé. Et un
+        // paquet coupé a encore son début.
         for (sorte, place) in self.index.places(id) {
             match self.lire(id, sorte, &place) {
                 Err(e) => echec = e,

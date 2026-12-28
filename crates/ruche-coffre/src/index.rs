@@ -94,6 +94,9 @@ pub(crate) struct Index {
     en_attente: usize,
     /// Arbres trouvés abîmés : à réécrire s'ils reviennent.
     abimes: HashSet<Empreinte>,
+    /// Paquets absents ou coupés : leurs morceaux sont à renvoyer, mais se
+    /// lisent peut-être encore.
+    douteux: HashSet<u32>,
     /// Fichiers d'index lus ou écrits.
     fichiers: BTreeSet<Empreinte>,
 }
@@ -170,23 +173,32 @@ impl Index {
     }
 
     /// Places connues d'un morceau, la même donnée pouvant être rangée
-    /// plusieurs fois.
+    /// plusieurs fois. Celles d'un paquet absent ou coupé viennent en dernier.
     pub(crate) fn places(&self, id: &Empreinte) -> impl Iterator<Item = (Sorte, Place)> {
+        let (saines, douteuses) = (self.rangees(id), self.rangees(id));
+        saines
+            .filter(|(_, p)| !self.douteux.contains(&p.paquet))
+            .chain(douteuses.filter(|(_, p)| self.douteux.contains(&p.paquet)))
+    }
+
+    fn rangees(&self, id: &Empreinte) -> impl Iterator<Item = (Sorte, Place)> {
         let debut = self.tries.partition_point(|m| m.id < *id);
         let ranges = self.tries[debut..]
             .iter()
             .take_while(move |m| m.id == *id)
             .map(|m| (m.sorte(), m.place()));
+        let id = *id;
         let neufs = [Sorte::Donnees, Sorte::Arbre]
             .into_iter()
-            .filter_map(|s| Some((s, *self.neufs.get(&(*id, s))?)));
+            .filter_map(move |s| Some((s, *self.neufs.get(&(id, s))?)));
         ranges.chain(neufs)
     }
 
-    /// Vrai si le dépôt a déjà ce morceau. Une même suite d'octets peut être
+    /// Vrai si le dépôt a déjà ce morceau dans un paquet entier. Une même suite d'octets peut être
     /// à la fois un fichier et un dossier : restic les cherche séparément.
     pub(crate) fn contient(&self, id: &Empreinte, sorte: Sorte) -> bool {
-        self.places(id).any(|(s, _)| s == sorte)
+        self.rangees(id)
+            .any(|(s, p)| s == sorte && !self.douteux.contains(&p.paquet))
             && !(sorte == Sorte::Arbre && self.abimes.contains(id))
     }
 
@@ -195,20 +207,28 @@ impl Index {
         self.abimes.insert(id);
     }
 
-    /// Compare l'index aux paquets présents, par leur nom et leur taille.
-    /// Oublie ceux qui manquent ou sont coupés, dans les fichiers d'index
-    /// aussi, et rend leur nombre. Leurs morceaux seront renvoyés s'ils
-    /// existent encore.
-    pub(crate) fn controler(
-        &mut self,
-        support: &dyn Support,
-        cles: &Cles,
-    ) -> Result<usize, CoffreError> {
+    /// Taille de chaque paquet d'après les fichiers d'index, par numéro. Zéro :
+    /// encore dans aucun.
+    pub(crate) fn tailles(&self) -> Vec<u64> {
         let mut tailles = vec![0u64; self.paquets.len()];
         for m in &self.tries {
             let place = m.place();
             tailles[place.paquet as usize] += paquet::part(&place);
         }
+        for t in tailles.iter_mut().filter(|t| **t != 0) {
+            *t += paquet::FIN;
+        }
+        tailles
+    }
+
+    /// Compare l'index aux paquets présents, par leur nom et leur taille, et
+    /// rend le nombre de ceux qui manquent ou sont coupés. Leurs morceaux
+    /// seront renvoyés s'ils existent encore dans le service.
+    ///
+    /// Rien n'est retiré, ni ici ni des fichiers d'index : un paquet coupé a
+    /// encore de bons morceaux, peut-être les derniers.
+    pub(crate) fn controler(&mut self, support: &dyn Support) -> Result<usize, CoffreError> {
+        let tailles = self.tailles();
         let liste = support.lister("data").map_err(sur("data"))?;
         let mut presents: Vec<(Empreinte, u64)> = liste
             .iter()
@@ -220,46 +240,15 @@ impl Index {
             .collect();
         drop(liste);
         presents.sort_unstable();
-        let perdu = |numero: usize| {
-            // Zéro : écrit par nous, pas encore dans un fichier d'index.
-            let attendu = tailles[numero];
-            attendu != 0
-                && self.paquets[numero].is_some_and(|nom| {
-                    let entier = (nom, attendu + paquet::FIN);
-                    presents.binary_search(&entier).is_err()
-                })
-        };
-        let perdus: HashMap<u32, Empreinte> = (0..self.paquets.len())
-            .filter(|n| perdu(*n))
-            .filter_map(|n| Some((n as u32, self.paquets[n]?)))
+        self.douteux = (0..self.paquets.len())
+            .filter(|n| {
+                tailles[*n] != 0
+                    && self.paquets[*n]
+                        .is_some_and(|nom| presents.binary_search(&(nom, tailles[*n])).is_err())
+            })
+            .map(|n| n as u32)
             .collect();
-        if perdus.is_empty() {
-            return Ok(0);
-        }
-        self.tries
-            .retain(|m| !perdus.contains_key(&m.place().paquet));
-        let perdus: HashSet<Empreinte> = perdus.into_values().collect();
-        for nom in self.fichiers.clone() {
-            let chemin = format!("{DOSSIER}/{nom}");
-            let json = relire(support, cles, DOSSIER, &nom, MAX_FICHIER)?;
-            let mut lu: FichierIndex =
-                serde_json::from_slice(&json).map_err(|_| CoffreError::Altere(chemin.clone()))?;
-            let paquets = lu.packs.get_or_insert_default();
-            let avant = paquets.len();
-            paquets.retain(|p| !perdus.contains(&p.id));
-            if paquets.len() == avant {
-                continue;
-            }
-            // Le nouveau d'abord : coupé ici, le dépôt garde au pire les deux.
-            if !paquets.is_empty() {
-                let json = serde_json::to_vec(&lu)
-                    .map_err(|_| CoffreError::Interne("index impossible à écrire"))?;
-                self.fichiers.insert(ranger(support, cles, DOSSIER, &json)?);
-            }
-            support.effacer(&chemin).map_err(sur(&chemin))?;
-            self.fichiers.remove(&nom);
-        }
-        Ok(perdus.len())
+        Ok(self.douteux.len())
     }
 
     /// Note qu'un paquet est écrit, sous ce nom. Écrit un fichier d'index
