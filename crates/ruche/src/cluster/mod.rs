@@ -219,8 +219,9 @@ pub struct Cluster {
     releves: Mutex<BTreeMap<u64, etats::Releve>>,
     /// Sites de cette machine que le DNS protège mal.
     caa: Mutex<BTreeMap<String, CaaVu>>,
-    /// Dernière entrée du maître quand il a donné sa place à cette copie.
-    a_copier: Mutex<Option<u64>>,
+    /// Dernière entrée du maître quand il a donné sa place à cette copie, s'il
+    /// la dit, et l'édition de son registre.
+    a_copier: Mutex<Option<(Option<u64>, Edition)>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
     /// Moment du démarrage, en nanosecondes : le distingue des précédents.
@@ -1336,7 +1337,7 @@ impl Cluster {
                 }
             }
         }
-        *verrou(&self.a_copier) = Some(offre.derniere);
+        *verrou(&self.a_copier) = Some((offre.derniere, sien));
         let prise = Prise {
             demarrage: self.demarrage,
             annonce,
@@ -1903,12 +1904,18 @@ impl Cluster {
             );
             return self.state.copie_neuve(v.id, temoin).await.map_err(texte);
         }
-        if let Some(derniere) = *verrou(&self.a_copier) {
-            self.state.completer(derniere).map_err(texte)?;
-        }
         let ecrit = Registre::lire(&self.state.read());
         let suivi = self.registre.lire();
         let edition = |r: &Registre| (r.generation, r.revision);
+        let a_copier = *verrou(&self.a_copier);
+        if let Some((derniere, registre)) = a_copier {
+            // Sous une 0.4, aucun service ne choisit sa machine : l'ordre du
+            // registre suffit à les placer.
+            let atteint = ecrit.as_ref().is_some_and(|e| edition(e) >= registre);
+            if let Some(d) = derniere.or(atteint.then_some(0)) {
+                self.state.completer(d).map_err(texte)?;
+            }
+        }
         // Le maître a changé le rôle de cette machine.
         let role = (ecrit.as_ref()).and_then(|e| Some(e.numero(v.id)?.role == Role::Temoin));
         if let Some(neuf) = role.filter(|t| *t != temoin) {
@@ -2103,7 +2110,7 @@ impl Cluster {
                 niveau,
                 refaire,
                 registre: r.clone(),
-                derniere: v.derniere,
+                derniere: Some(v.derniere),
             };
             let corps = serde_json::to_vec(&offre).unwrap_or_default();
             m.offres.spawn(async move {
