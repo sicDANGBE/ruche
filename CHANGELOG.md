@@ -68,6 +68,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-sante.md#essayer-le-réseau).
 - Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
   5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
+- **Envoyer tout un dossier d'un coup, ou rien** : `ruche apply -f maison --ensemble maison`.
+  Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
+  `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est
+  plus dans le dossier, sans toucher aux données. Un objet n'a qu'un ensemble : le changer
+  d'ailleurs est refusé, sauf avec `--prendre`.
+  [Guide](docs/guide-demarrage.md#envoyer-tout-un-dossier).
 
 ### Changé
 
@@ -91,9 +97,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### À faire en mettant à jour
 
-- Dès la première `config`, la première `personne` avec des `cles`, ou le premier `node` dans une
-  déclaration, l'état ne se relit plus avec une version plus ancienne. Dans un cluster, Ruche les
-  refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
+- Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
+  déclaration ou le premier `--ensemble`, l'état ne se relit plus avec une version plus
+  ancienne. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
 
 ### Limites
 

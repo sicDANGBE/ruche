@@ -25,7 +25,10 @@ pub struct NodeImages {
 
 /// Registres permis à un namespace.
 pub fn allowed_registries(state: &StateNode, ns: &NamespacePath) -> Vec<String> {
-    let chain = state.read().chain(ns);
+    registries(&state.read().chain(ns), ns)
+}
+
+fn registries(chain: &[NamespaceSpec], ns: &NamespacePath) -> Vec<String> {
     let refs: Vec<&NamespaceSpec> = chain.iter().collect();
     let mut list = ruche_authz::effective_registries(&refs);
     // Écrire `local` dans `registres` n'ouvre pas les images des autres.
@@ -83,10 +86,9 @@ impl NodeImages {
     /// Tire l'image au besoin et la compare au profil.
     async fn inspect(
         &self,
-        ns: Option<&NamespacePath>,
+        allowed: Vec<String>,
         image: &ImageRef,
     ) -> Result<(ImageConfig, Vec<Verdict>), ImageError> {
-        let allowed = self.allowed(ns, image);
         let layers = ruche_image::ensure(image, &allowed, &self.store, &self.puller).await?;
         let facts = ruche_image::ensure_facts(image, &allowed, &self.store, &self.puller).await?;
         let (store, digest) = (self.store.clone(), image.digest.clone());
@@ -122,8 +124,13 @@ impl NodeImages {
         .await
     }
 
-    async fn judge(&self, s: &ServiceSpec) -> Result<Admitted, Vec<Diagnostic>> {
-        match self.inspect(Some(&s.namespace), &s.image).await {
+    async fn judge(
+        &self,
+        s: &ServiceSpec,
+        chain: &[NamespaceSpec],
+    ) -> Result<Admitted, Vec<Diagnostic>> {
+        let allowed = registries(chain, &s.namespace);
+        match self.inspect(allowed, &s.image).await {
             Ok((config, verdicts)) => admission::judge(s, &config, &verdicts),
             Err(e) => Err(vec![admission::unreadable(&e)]),
         }
@@ -136,7 +143,7 @@ impl Images for NodeImages {
         ns: Option<&'a NamespacePath>,
         image: &'a ImageRef,
     ) -> BoxFuture<'a, Result<Vec<Verdict>, ImageError>> {
-        Box::pin(async move { Ok(self.inspect(ns, image).await?.1) })
+        Box::pin(async move { Ok(self.inspect(self.allowed(ns, image), image).await?.1) })
     }
 
     fn sbom<'a>(
@@ -167,13 +174,15 @@ impl Images for NodeImages {
             if self.state.read().chain(ns).is_empty() {
                 return Err(Box::new(unknown_namespace(ns)));
             }
-            let (_, before) = self.inspect(Some(ns), image).await.map_err(failed)?;
+            let allowed = self.allowed(Some(ns), image);
+            let (_, before) = self.inspect(allowed, image).await.map_err(failed)?;
             if let Some(d) = admission::secrets(&before, &ask.exceptions) {
                 return Err(Box::new(d));
             }
             let (reference, changes) = self.fix(ns, image, ask).await.map_err(failed)?;
             let made: ImageRef = reference.parse().expect("référence bien formée");
-            let (_, mut verdicts) = self.inspect(Some(ns), &made).await.map_err(failed)?;
+            let allowed = self.allowed(Some(ns), &made);
+            let (_, mut verdicts) = self.inspect(allowed, &made).await.map_err(failed)?;
             admission::excuse(&mut verdicts, &ask.exceptions);
             Ok(Hardened {
                 reference,
@@ -183,16 +192,19 @@ impl Images for NodeImages {
         })
     }
 
-    fn admit<'a>(&'a self, s: &'a ServiceSpec) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
+    fn admit<'a>(
+        &'a self,
+        s: &'a ServiceSpec,
+        chain: &'a [NamespaceSpec],
+    ) -> BoxFuture<'a, Result<Admitted, Vec<Diagnostic>>> {
         Box::pin(async move {
-            let chain = self.state.read().chain(&s.namespace);
             if chain.is_empty() {
                 return Err(vec![unknown_namespace(&s.namespace)]);
             }
             if effective_level(&chain.iter().collect::<Vec<_>>()) == Level::Compat {
                 return Ok(Admitted::default());
             }
-            self.judge(s).await
+            self.judge(s, chain).await
         })
     }
 
@@ -209,7 +221,8 @@ impl Images for NodeImages {
             };
             let mut out = Vec::new();
             for s in services {
-                let Err(why) = self.judge(&s).await else {
+                let chain = self.state.read().chain(&s.namespace);
+                let Err(why) = self.judge(&s, &chain).await else {
                     continue;
                 };
                 let why: Vec<String> = why.into_iter().map(|d| d.message).collect();

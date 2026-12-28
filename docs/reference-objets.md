@@ -19,11 +19,13 @@ namespace = "maison/site"             # où il vit
 - Un fichier TOML décrit **un seul objet**. Ces quatre champs sont obligatoires.
 - Un champ inconnu est une erreur, avec sa ligne et une proposition. Contrôlez
   avant d'envoyer : `ruche apply -f dossier/ --dry-run`.
-- `--dry-run` ne vérifie que les fichiers : l'existence du namespace, d'un secret
-  ou d'un parent, et le contenu des images, sont contrôlés à l'envoi.
-- `ruche apply -f dossier/` lit les fichiers `.toml` dans l'ordre alphabétique,
-  sous-dossiers compris. Un objet ne peut citer que ce qui existe déjà :
-  numérotez vos dossiers comme dans `examples/maison`.
+- Seul, `--dry-run` ne vérifie que les fichiers. Avec `--ensemble`, Ruche contrôle
+  aussi ce qui dépend de lui : namespaces, parents, images, noms déjà pris.
+- `ruche apply -f dossier/` envoie les fichiers `.toml` un par un, dans l'ordre
+  alphabétique, sous-dossiers compris. Un objet ne peut alors citer que ce qui
+  existe déjà : numérotez vos dossiers comme dans `examples/maison`.
+- `ruche apply -f dossier/ --ensemble maison` envoie tout d'un coup, ou rien, et
+  l'ordre ne compte plus. [Guide](guide-demarrage.md#envoyer-tout-un-dossier).
 
 <!-- début : écritures (tiré de crates/ruche-config/src/schema.rs, ne pas modifier ici) -->
 
