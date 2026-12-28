@@ -6,17 +6,18 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
-use ruche_coffre::{Dossier, Support};
+use ruche_coffre::{Avance, Dossier, Support};
 
 /// Où en sont les appels au disque.
 #[derive(Debug, Default)]
 struct Appels {
     en_cours: AtomicUsize,
-    finis: AtomicU64,
+    /// Avancé aussi au milieu d'un appel : un disque lent n'est pas muet.
+    avance: Avance,
 }
 
 /// Le dépôt, et le compte de ce qu'on lui demande.
@@ -33,7 +34,7 @@ impl Surveille {
     /// le disque.
     pub fn ouvrir(racine: &Path, b: &Battement) -> io::Result<Self> {
         let appels = b.appels.clone();
-        let dossier = appels.compter(|| Dossier::ouvrir(racine))?;
+        let dossier = appels.compter(|| Dossier::suivi(racine, appels.avance.clone()))?;
         Ok(Surveille {
             dossier,
             appels,
@@ -55,7 +56,7 @@ impl Appels {
     fn compter<T>(&self, f: impl FnOnce() -> T) -> T {
         self.en_cours.fetch_add(1, SeqCst);
         let r = f();
-        self.finis.fetch_add(1, SeqCst);
+        self.avance.pas();
         self.en_cours.fetch_sub(1, SeqCst);
         r
     }
@@ -94,8 +95,8 @@ pub struct Battement {
 }
 
 impl Battement {
-    /// Appelle `dire` tous les `rythme`, sauf si un appel au disque dure sans
-    /// qu'aucun autre finisse. S'arrête quand `dire` échoue.
+    /// Appelle `dire` tous les `rythme`, sauf si un appel au disque dure sans que
+    /// rien n'avance, ni dans cet appel ni dans un autre. S'arrête quand `dire` échoue.
     pub fn lancer(rythme: Duration, dire: impl Fn() -> bool + Send + 'static) -> Self {
         let appels = Arc::new(Appels::default());
         let (arret, fin) = channel();
@@ -103,9 +104,9 @@ impl Battement {
         let fil = std::thread::spawn(move || {
             let mut avant = 0;
             while let Err(RecvTimeoutError::Timeout) = fin.recv_timeout(rythme) {
-                let finis = vus.finis.load(SeqCst);
-                let avance = finis != avant || vus.en_cours.load(SeqCst) == 0;
-                avant = finis;
+                let pas = vus.avance.lire();
+                let avance = pas != avant || vus.en_cours.load(SeqCst) == 0;
+                avant = pas;
                 if avance && !dire() {
                     return;
                 }
@@ -125,5 +126,36 @@ impl Drop for Battement {
         if let Some(f) = self.fil.take() {
             let _ = f.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Un seul appel, plus long que la patience du démon : tant que le disque avance
+    /// dedans, il n'est pas muet ; dès qu'il n'avance plus, il l'est.
+    #[test]
+    fn slow_call_is_alive_and_stuck_call_is_silent() {
+        let rythme = Duration::from_millis(50);
+        let (dire, dits) = channel();
+        let b = Battement::lancer(rythme, move || dire.send(()).is_ok());
+        let appels = b.appels.clone();
+        let vus = || {
+            std::thread::sleep(rythme * 2);
+            dits.try_iter().count()
+        };
+        appels.compter(|| {
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(20));
+                appels.avance.pas();
+            }
+            let vivant = dits.try_iter().count();
+            assert!(vivant >= 3, "{vivant}");
+            // Le dernier pas se voit peut-être encore une fois.
+            vus();
+            assert_eq!(vus(), 0, "figé");
+        });
+        assert!(vus() > 0);
     }
 }

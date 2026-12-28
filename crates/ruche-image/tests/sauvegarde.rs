@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use pulled::{Pulled, pull_with};
 use ruche_config::ImageRef;
 use ruche_image::{
-    HardenOptions, ImageError, ImageStore, completer, ensure, ensure_facts, harden, plan,
+    HardenOptions, ImageError, ImageStore, completer, ensure, ensure_facts, garder_archives,
+    harden, plan,
 };
 use serde_json::json;
 use support::{E, layer, sha256};
@@ -27,16 +28,13 @@ fn blob(d: &std::path::Path, digest: &str) -> std::path::PathBuf {
     d.join("blobs/sha256").join(hex)
 }
 
-/// Archives des couches d'origine, posées dans le magasin : Ruche ne garde pas
-/// de lui-même celles qu'il tire.
-fn garder_les_archives(p: &Pulled) -> Vec<String> {
-    let poser = |c: &&[E]| {
-        let octets = layer(c);
-        let d = sha256(&octets);
-        std::fs::write(blob(p.dir.path(), &d), octets).unwrap();
-        d
-    };
-    COUCHES.iter().map(poser).collect()
+/// Garde les archives des couches d'origine, comme `ruche harden`, et rend leurs
+/// empreintes.
+async fn garder_les_archives(p: &Pulled) -> Vec<String> {
+    let permis = [p.reg.registry()];
+    let fait = garder_archives(&p.image, &permis, &p.store, &p.puller).await;
+    fait.unwrap();
+    COUCHES.iter().map(|c| sha256(&layer(c))).collect()
 }
 
 async fn durcie(p: &Pulled, user: u32) -> ImageRef {
@@ -76,7 +74,7 @@ fn fichiers(d: &std::path::Path) -> usize {
 #[tokio::test]
 async fn hardened_image_comes_back() {
     let p = sale().await;
-    garder_les_archives(&p);
+    garder_les_archives(&p).await;
     let (a, b) = (durcie(&p, 1000).await, durcie(&p, 2000).await);
     p.store.grant(&b.digest, "bureau").unwrap();
     // Durcie deux fois : deux couches d'ici.
@@ -139,7 +137,7 @@ async fn hardened_image_comes_back() {
 #[tokio::test]
 async fn missing_archive_is_named_and_the_image_marked() {
     let p = sale().await;
-    let couches = garder_les_archives(&p);
+    let couches = garder_les_archives(&p).await;
     let a = durcie(&p, 1000).await;
     std::fs::remove_file(blob(p.dir.path(), &couches[1])).unwrap();
     let (octets, alertes) = copie(&p.store, &[&a]);
@@ -160,16 +158,81 @@ async fn missing_archive_is_named_and_the_image_marked() {
     let r = ensure(&a, &tout, &s, &p.puller).await;
     assert!(matches!(r, Err(ImageError::LocalMissing(_))), "{r:?}");
     // Le registre peut encore la redonner.
+    assert_eq!(i.perdues, Vec::<String>::new());
     completer(&a.digest, &s, &p.puller).await.unwrap();
+    // Elle se copie alors en entier.
+    assert_eq!(copie(&s, &[&a]).1, Vec::<String>::new());
     let l = ensure(&a, &tout, &s, &p.puller).await.unwrap();
     assert_eq!(l.read("srv").unwrap(), b"x");
+}
+
+/// Les archives ne se tirent qu'une fois, restent tant que l'image durcie existe, et
+/// partent avec l'image d'origine si aucune ne l'emploie.
+#[tokio::test]
+async fn archives_live_as_long_as_the_hardened_image() {
+    let p = sale().await;
+    let permis = [p.reg.registry()];
+    let (avant, couches) = (p.reg.hits(), garder_les_archives(&p).await);
+    assert!(p.reg.hits() > avant);
+    let requetes = p.reg.hits();
+    garder_archives(&p.image, &permis, &p.store, &p.puller)
+        .await
+        .unwrap();
+    assert_eq!(p.reg.hits(), requetes, "déjà là");
+    // Coupée en deux par une panne : tirée de nouveau.
+    let une = blob(p.dir.path(), &couches[0]);
+    let bon = std::fs::read(&une).unwrap();
+    std::fs::write(&une, &bon[..bon.len() / 2]).unwrap();
+    garder_les_archives(&p).await;
+    assert_eq!(std::fs::read(&une).unwrap(), bon);
+
+    let a = durcie(&p, 1000).await;
+    for _ in 0..2 {
+        support::sweep(&p.store, &[]);
+    }
+    let r = ensure(&p.image, &[], &p.store, &p.puller).await;
+    assert!(r.is_err(), "l'image d'origine n'est plus là");
+    assert_eq!(copie(&p.store, &[&a]).1, Vec::<String>::new());
+
+    let p = sale().await;
+    let couches = garder_les_archives(&p).await;
+    for _ in 0..2 {
+        support::sweep(&p.store, &[]);
+    }
+    assert!(!blob(p.dir.path(), &couches[0]).exists());
+}
+
+/// Une couche faite ici et perdue : aucun registre ne la redonnera.
+#[tokio::test]
+async fn lost_local_layer_is_not_blamed_on_the_registry() {
+    let p = sale().await;
+    garder_les_archives(&p).await;
+    let a = durcie(&p, 1000).await;
+    let m = std::fs::read(blob(p.dir.path(), &a.digest)).unwrap();
+    let m: serde_json::Value = serde_json::from_slice(&m).unwrap();
+    let ajoutee = m["layers"][2]["digest"].as_str().unwrap().to_owned();
+    std::fs::remove_file(blob(p.dir.path(), &ajoutee)).unwrap();
+    let (octets, alertes) = copie(&p.store, &[&a]);
+    assert_eq!(alertes.len(), 1, "{alertes:?}");
+    for dit in ["perdue", "ruche harden", &ajoutee[..19]] {
+        assert!(alertes[0].contains(dit), "{dit} : {alertes:?}");
+    }
+    assert!(!alertes[0].contains("registre de"), "{alertes:?}");
+    let (_d, s) = neuf();
+    let r = s.importer(&octets[..], &[a.digest.clone()].into()).unwrap();
+    assert_eq!(r.incompletes[&a.digest].perdues, [ajoutee]);
+    let r = completer(&a.digest, &s, &p.puller).await;
+    assert!(matches!(r, Err(ImageError::LocalMissing(_))), "{r:?}");
+    // Le même `ruche harden` la refait.
+    assert_eq!(durcie(&p, 1000).await, a);
+    assert_eq!(copie(&p.store, &[&a]).1, Vec::<String>::new());
 }
 
 /// Abîmée dans le magasin : elle seule est écartée.
 #[tokio::test]
 async fn damaged_image_is_left_out_and_the_others_stay() {
     let p = sale().await;
-    garder_les_archives(&p);
+    garder_les_archives(&p).await;
     let (a, b) = (durcie(&p, 1000).await, durcie(&p, 2000).await);
     let attendues = BTreeSet::from([a.digest.clone(), b.digest.clone()]);
     let m = std::fs::read(blob(p.dir.path(), &a.digest)).unwrap();
@@ -258,7 +321,7 @@ fn noms(archive: &[u8]) -> Vec<String> {
 #[tokio::test]
 async fn foreign_archive_is_refused_and_nothing_is_written() {
     let p = sale().await;
-    garder_les_archives(&p);
+    garder_les_archives(&p).await;
     let a = durcie(&p, 1000).await;
     let bon = copie(&p.store, &[&a]).0;
     let attendue = BTreeSet::from([a.digest.clone()]);
@@ -280,7 +343,7 @@ async fn foreign_archive_is_refused_and_nothing_is_written() {
 #[tokio::test]
 async fn refused_image_does_not_stop_the_others() {
     let p = sale().await;
-    garder_les_archives(&p);
+    garder_les_archives(&p).await;
     let (a, b) = (durcie(&p, 1000).await, durcie(&p, 2000).await);
     let seule = noms(&copie(&p.store, &[&b]).0);
     let (bon, _) = copie(&p.store, &[&a, &b]);

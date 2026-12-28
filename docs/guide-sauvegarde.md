@@ -52,14 +52,16 @@ changé entre-temps.
 - Une machine témoin ne copie pas l'état : elle n'ouvre aucun secret. Déclarez un disque sur une
   machine de confiance.
 - Un service `machine` d'un projet `ruche` n'est pas copié (`R1724`) : ce nom est pris.
-- **`image … non rendable sans le registre de …`** : Ruche ne garde pas l'archive des couches
-  qu'il tire d'un registre. Une image `local/…` part donc sans celles de son image d'origine, et
-  la copie le signale (`⚠`) avec leurs noms. Tant que ce registre donne encore l'image d'origine,
-  elles pourront être tirées de nouveau ; sinon, l'image ne reviendra pas.
+- **Image `local/…` incomplète** (`⚠`) : l'archive d'une de ses couches n'est pas sur cette
+  machine. `ruche harden` garde ces archives, sauf si le registre ne répondait pas, ou si l'image a
+  été faite par un Ruche plus ancien. Relancez le même `ruche harden` : il les tire de nouveau, et
+  l'image garde son empreinte. Si le registre ne donne plus l'image d'origine, elle ne reviendra pas.
+- **Couche `perdue`** : `ruche harden` l'avait faite ici, et aucun registre ne l'a. Relancez aussi le
+  même `ruche harden`.
 - Une image abîmée sur cette machine est écartée et nommée ; le reste de la copie est bon.
 - Dans un cluster, lancez la copie sur la machine qui porte les services : les autres n'ont pas
-  les images `local/…`, et le disent. « État peut-être ancien » : cette machine ne joint plus les
-  autres, elle copie ce qu'elle sait.
+  les images `local/…`. Elles le disent (`↳`), et leur copie reste bonne. « État peut-être
+  ancien » (`⚠`) : cette machine ne joint plus les autres, elle copie ce qu'elle sait.
 
 ### Bases de données
 
@@ -87,16 +89,23 @@ Ce que la commande écrit sur sa sortie d'erreur ne s'affiche que chez celui qui
 ni le journal ni l'état ne le gardent.
 
 Sans export, `arret = true` arrête le service le temps de copier ses fichiers, puis le relance,
-même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. Si vous arrêtez Ruche
-pendant ce temps, il relance d'abord le service, en 10 s au plus ; au-delà, ou s'il plante, le
-service repart quand Ruche redémarre. Ruche signale une base PostgreSQL, MySQL ou MariaDB copiée
-en marche, sans l'un ni l'autre.
+même si la copie échoue. S'il a tourné pendant la copie, rien n'est gardé. **Il reste arrêté 1 h au
+plus** : au-delà, il repart et la copie échoue (`R1723`). C'est le cas d'un volume trop gros, ou
+d'un disque des données qui se fige : employez alors `export`, ou une copie sans arrêt.
+
+Si vous arrêtez Ruche pendant ce temps, il relance d'abord le service, et attend 10 s au plus
+qu'il tourne. **Au-delà, après `systemctl stop ruche`, le service reste arrêté jusqu'à
+`ruche unlock`** : cet arrêt fait oublier la clé maître à la machine. Après un plantage ou un
+`systemctl restart ruche`, il repart tout seul.
+
+Ruche signale une base PostgreSQL, MySQL ou MariaDB copiée en marche, sans `export` ni `arret`.
 
 ### Un disque qui ne répond plus
 
 La copie est abandonnée (`R1720`) si le disque ne répond pas en 60 s au début, puis s'il n'avance
-plus pendant 10 min ; 2 min si le service est arrêté (`arret = true`). Le service repart, et les
-copies suivantes ont leur tour. Tant que l'abandonnée n'a pas lâché ce disque, elles échouent
+plus pendant 10 min ; 2 min si le service est arrêté (`arret = true`). Un disque lent n'est pas
+abandonné : il suffit qu'il avance de 4 Mio dans ce délai. Le service repart, et les copies
+suivantes ont leur tour. Tant que l'abandonnée n'a pas lâché ce disque, elles échouent
 aussitôt.
 
 ### Le bon disque

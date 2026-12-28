@@ -4,6 +4,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -23,6 +25,10 @@ const ELOOP: i32 = 40;
 const ATTENTE: &str = "tmp";
 /// Âge auquel un fichier de `tmp` n'est plus à personne.
 const OUBLIE: Duration = Duration::from_secs(24 * 3600);
+
+/// Ce qui passe d'un coup entre deux signes que le disque avance : assez peu pour
+/// qu'un disque lent en donne, assez pour ne pas ralentir les autres.
+const TRANCHE: usize = 4 << 20;
 
 /// Rangement d'un dépôt : un dossier, et plus tard une autre machine ou S3.
 /// Les noms sont relatifs au dépôt, comme `data/ab/abcd…`.
@@ -55,16 +61,40 @@ pub trait Support: Send + Sync {
 #[derive(Debug)]
 pub struct Dossier {
     racine: PathBuf,
+    avance: Avance,
+}
+
+/// Compte les pas du disque, même au milieu d'un appel : tranche écrite et
+/// confirmée, tranche lue, entrée listée, dossier synchronisé.
+#[derive(Debug, Clone, Default)]
+pub struct Avance(Arc<AtomicU64>);
+
+impl Avance {
+    /// Un pas de plus.
+    pub fn pas(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Pas faits jusqu'ici. Seul le changement compte.
+    pub fn lire(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 impl Dossier {
     /// Prend un dossier qui existe déjà : le créer cacherait un disque absent.
     pub fn ouvrir(racine: &Path) -> io::Result<Dossier> {
+        Dossier::suivi(racine, Avance::default())
+    }
+
+    /// Comme [`Dossier::ouvrir`], et chaque pas du disque se voit dans `avance`.
+    pub fn suivi(racine: &Path, avance: Avance) -> io::Result<Dossier> {
         if !fs::metadata(racine)?.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
         Ok(Dossier {
             racine: racine.canonicalize()?,
+            avance,
         })
     }
 
@@ -100,7 +130,22 @@ impl Dossier {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
-        synchroniser(parent)
+        self.synchroniser(parent)
+    }
+
+    fn synchroniser(&self, dossier: &Path) -> io::Result<()> {
+        File::open(dossier)?.sync_all()?;
+        self.avance.pas();
+        Ok(())
+    }
+
+    /// Remplit `octets`, tranche par tranche.
+    fn remplir(&self, f: &mut File, octets: &mut [u8]) -> io::Result<()> {
+        for t in octets.chunks_mut(TRANCHE) {
+            f.read_exact(t)?;
+            self.avance.pas();
+        }
+        Ok(())
     }
 
     /// Écrit `octets` à l'écart, puis `poser(écart, cible)` leur donne leur
@@ -123,11 +168,11 @@ impl Dossier {
             .fill(&mut hasard)
             .map_err(|_| io::Error::other("aléa du noyau indisponible"))?;
         let neuf = attente.join(data_encoding::HEXLOWER.encode(&hasard));
-        let fait = ecrire_ici(&neuf, octets).and_then(|()| poser(&neuf, &cible));
+        let fait = ecrire_ici(&neuf, octets, &self.avance).and_then(|()| poser(&neuf, &cible));
         // Déjà parti s'il a été renommé, ou jamais fini. Sinon, rendre la place.
         let _ = fs::remove_file(&neuf);
         fait?;
-        synchroniser(dossier)
+        self.synchroniser(dossier)
     }
 
     /// Ouvre un fichier ordinaire et rend sa taille. Le disque peut être
@@ -161,37 +206,53 @@ fn vrai_dossier(chemin: &Path) -> io::Result<bool> {
     }
 }
 
-fn synchroniser(dossier: &Path) -> io::Result<()> {
-    File::open(dossier)?.sync_all()
-}
-
 /// Crée `chemin`, qui ne doit pas exister, et rend son contenu durable. En cas
-/// d'échec, n'efface que ce qu'elle a créé elle-même.
-fn ecrire_ici(chemin: &Path, octets: &[u8]) -> io::Result<()> {
+/// d'échec, n'efface que ce qu'elle a créé elle-même. Chaque tranche est poussée au
+/// disque : sans cela, tout attendrait le dernier appel, muet le temps de l'écrire.
+fn ecrire_ici(chemin: &Path, octets: &[u8], avance: &Avance) -> io::Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(chemin)?;
-    f.write_all(octets)
-        .and_then(|()| f.sync_all())
-        .inspect_err(|_| {
-            let _ = fs::remove_file(chemin);
-        })
+    let mut ecrire = || {
+        let mut tranches = octets.chunks(TRANCHE).peekable();
+        while let Some(t) = tranches.next() {
+            f.write_all(t)?;
+            // La dernière part avec le `fsync` final.
+            if tranches.peek().is_some() {
+                f.sync_data()?;
+                avance.pas();
+            }
+        }
+        f.sync_all()?;
+        avance.pas();
+        Ok(())
+    };
+    ecrire().inspect_err(|_| {
+        let _ = fs::remove_file(chemin);
+    })
 }
 
 /// Donne à `neuf` le nom `cible`, sans jamais remplacer.
-fn lier(neuf: &Path, cible: &Path, octets: &[u8]) -> io::Result<()> {
+fn lier(neuf: &Path, cible: &Path, octets: &[u8], avance: &Avance) -> io::Result<()> {
     use io::ErrorKind::{PermissionDenied, Unsupported};
     match fs::hard_link(neuf, cible) {
         // Pas de liens durs sur ce disque (FAT, exFAT) : écrire à la place
         // définitive. Une coupure laisserait un fichier incomplet.
-        Err(e) if matches!(e.kind(), PermissionDenied | Unsupported) => ecrire_ici(cible, octets),
+        Err(e) if matches!(e.kind(), PermissionDenied | Unsupported) => {
+            ecrire_ici(cible, octets, avance)
+        }
         fait => fait,
     }
 }
 
-fn parcourir(dossier: &Path, avant: &str, liste: &mut Vec<(String, u64)>) -> io::Result<()> {
+fn parcourir(
+    dossier: &Path,
+    avant: &str,
+    liste: &mut Vec<(String, u64)>,
+    avance: &Avance,
+) -> io::Result<()> {
     let entrees = match fs::read_dir(dossier) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         autre => autre?,
@@ -207,8 +268,9 @@ fn parcourir(dossier: &Path, avant: &str, liste: &mut Vec<(String, u64)>) -> io:
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             autre => autre?,
         };
+        avance.pas();
         if meta.is_dir() {
-            parcourir(&entree.path(), &format!("{avant}{nom}/"), liste)?;
+            parcourir(&entree.path(), &format!("{avant}{nom}/"), liste, avance)?;
         } else if meta.is_file() {
             liste.push((format!("{avant}{nom}"), meta.len()));
         }
@@ -222,7 +284,9 @@ impl Support for Dossier {
     }
 
     fn ecrire_neuf(&self, nom: &str, octets: &[u8]) -> io::Result<()> {
-        self.passer_par_tmp(nom, octets, |neuf, cible| lier(neuf, cible, octets))
+        self.passer_par_tmp(nom, octets, |neuf, cible| {
+            lier(neuf, cible, octets, &self.avance)
+        })
     }
 
     fn lire(&self, nom: &str, debut: u64, taille: usize) -> io::Result<Vec<u8>> {
@@ -235,7 +299,7 @@ impl Support for Dossier {
         }
         f.seek(SeekFrom::Start(debut))?;
         let mut octets = vec![0; taille];
-        f.read_exact(&mut octets)?;
+        self.remplir(&mut f, &mut octets)?;
         Ok(octets)
     }
 
@@ -246,7 +310,10 @@ impl Support for Dossier {
         }
         let mut octets = Vec::with_capacity(total as usize);
         // Il a pu grandir depuis.
-        f.take(max as u64 + 1).read_to_end(&mut octets)?;
+        let mut f = f.take(max as u64 + 1);
+        while f.by_ref().take(TRANCHE as u64).read_to_end(&mut octets)? > 0 {
+            self.avance.pas();
+        }
         if octets.len() > max {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
@@ -257,7 +324,7 @@ impl Support for Dossier {
         let chemin = self.chemin(dossier)?;
         let mut liste = Vec::new();
         if vrai_dossier(&chemin)? {
-            parcourir(&chemin, "", &mut liste)?;
+            parcourir(&chemin, "", &mut liste, &self.avance)?;
         }
         Ok(liste)
     }
@@ -265,7 +332,7 @@ impl Support for Dossier {
     fn effacer(&self, nom: &str) -> io::Result<()> {
         let chemin = self.chemin(nom)?;
         fs::remove_file(&chemin)?;
-        synchroniser(chemin.parent().ok_or(io::ErrorKind::InvalidInput)?)
+        self.synchroniser(chemin.parent().ok_or(io::ErrorKind::InvalidInput)?)
     }
 
     fn nettoyer(&self) -> io::Result<()> {
@@ -280,6 +347,7 @@ impl Support for Dossier {
             };
             if a_nous && fs::symlink_metadata(&chemin).ok().and_then(vieux) == Some(true) {
                 fs::remove_file(&chemin)?;
+                self.avance.pas();
             }
         }
         Ok(())
@@ -382,14 +450,44 @@ mod tests {
         assert!(Dossier::ouvrir(&racine).is_err());
     }
 
+    /// Un appel long se voit avancer : par tranche écrite ou lue, par entrée listée.
+    #[test]
+    fn long_calls_are_seen_moving() {
+        let racine =
+            std::env::temp_dir().join(format!("ruche-coffre-avance-{}", std::process::id()));
+        fs::create_dir_all(&racine).unwrap();
+        let avance = Avance::default();
+        let d = Dossier::suivi(&racine, avance.clone()).unwrap();
+        // Les dossiers d'abord : les créer compte aussi.
+        d.ecrire("data/ab/petit", b"x").unwrap();
+        let pas = |f: &dyn Fn()| {
+            let avant = avance.lire();
+            f();
+            avance.lire() - avant
+        };
+        let gros: Vec<u8> = (0..4 * TRANCHE + 1).map(|i| (i / 7) as u8).collect();
+        // Cinq tranches, puis le dossier.
+        assert_eq!(pas(&|| d.ecrire("data/ab/gros", &gros).unwrap()), 6);
+        assert_eq!(pas(&|| d.ecrire("data/ab/petit", b"y").unwrap()), 2);
+        let lire = || assert!(d.lire("data/ab/gros", 0, gros.len()).unwrap() == gros);
+        assert_eq!(pas(&lire), 5);
+        let lire = || assert!(d.lire_tout("data/ab/gros", gros.len()).unwrap() == gros);
+        assert_eq!(pas(&lire), 5);
+        // `ab`, et ses deux fichiers.
+        let lister = || assert_eq!(d.lister("data").unwrap().len(), 2);
+        assert_eq!(pas(&lister), 3);
+        fs::remove_dir_all(&racine).unwrap();
+    }
+
     #[test]
     fn disk_without_hard_links_still_refuses_to_replace() {
         let racine = std::env::temp_dir().join(format!("ruche-coffre-fat-{}", std::process::id()));
         fs::create_dir_all(&racine).unwrap();
         // Lier un dossier rend la même erreur (EPERM) qu'un disque FAT.
         let cible = racine.join("config");
-        lier(&racine, &cible, b"premier").unwrap();
-        let e = lier(&racine, &cible, b"second").unwrap_err();
+        let avance = Avance::default();
+        lier(&racine, &cible, b"premier", &avance).unwrap();
+        let e = lier(&racine, &cible, b"second", &avance).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&cible).unwrap(), b"premier");
         fs::remove_dir_all(&racine).unwrap();
@@ -402,7 +500,7 @@ mod tests {
         if let Ok(racine) = std::env::var("COFFRE_BRIDE") {
             let racine = Path::new(&racine);
             let _ouverts: Vec<File> = (0..).map_while(|_| File::open("/dev/null").ok()).collect();
-            assert!(ecrire_ici(&racine.join("config"), b"second").is_err());
+            assert!(ecrire_ici(&racine.join("config"), b"second", &Avance::default()).is_err());
             return;
         }
         let racine =

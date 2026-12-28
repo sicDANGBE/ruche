@@ -245,6 +245,14 @@ pub(crate) async fn lancer(
 
 /// Ce qu'une copie a donné, et si on peut compter dessus.
 fn une_copie(c: &Value) -> (String, bool) {
+    let (mut t, bonne) = resultat(c);
+    for i in c["infos"].as_array().into_iter().flatten() {
+        t.push_str(&format!("  ↳ {}\n", printable(text(i))));
+    }
+    (t, bonne)
+}
+
+fn resultat(c: &Value) -> (String, bool) {
     let mot = |v: &Value| printable(v.as_str().unwrap_or_default());
     let mut ou = mot(&c["service"]);
     if let Some(d) = c["disque"].as_str() {
@@ -397,6 +405,14 @@ mod tests {
             t.starts_with("⚠") && t.contains("  attention\n") && !ok,
             "{t}"
         );
+        let mut v = bonne.clone();
+        v["infos"] = json!(["images ailleurs"]);
+        let (t, ok) = une_copie(&v);
+        assert!(
+            t.starts_with("✓") && t.ends_with("  ↳ images ailleurs\n"),
+            "{t}"
+        );
+        assert!(ok);
         let mut v = bonne;
         v["complet"] = json!(false);
         v["manquants"] = json!(1);

@@ -109,12 +109,22 @@ fn platform_ns() -> NamespacePath {
     PLATFORM.parse().expect("nom valide")
 }
 
-/// Préfixe des clés de copie enveloppées, une par machine : le numéro de la
-/// machine suit.
+/// Préfixe des clés de copie enveloppées : `<machine>` pour son premier dépôt,
+/// puis `<machine>/<numéro du dépôt>`. Une écriture en retard qui porte une clé
+/// remplacée ne touche donc jamais la clé en service.
 const COPIE: &str = "coffre/cle/";
 
-fn copie_blob(machine: u64) -> String {
-    format!("{COPIE}{machine}")
+fn copie_blob(machine: u64, numero: u64) -> String {
+    match numero {
+        1 => format!("{COPIE}{machine}"),
+        n => format!("{COPIE}{machine}/{n}"),
+    }
+}
+
+/// Vrai si `blob` est une clé de copie de `machine`, quel que soit son dépôt.
+fn copie_de(blob: &str, machine: u64) -> bool {
+    let m = blob.strip_prefix(COPIE).and_then(|b| b.split('/').next());
+    m.is_some_and(|m| m == machine.to_string())
 }
 
 /// Préfixe du numéro de dépôt d'une machine : 1 tant que sa clé de copie n'a pas
@@ -122,11 +132,17 @@ fn copie_blob(machine: u64) -> String {
 const NUMERO: &str = "coffre/numero/";
 
 fn numero(state: &Store, machine: u64) -> u64 {
-    let b = state
-        .blob(&format!("{NUMERO}{machine}"))
-        .unwrap_or_default();
-    let n = std::str::from_utf8(b).ok().and_then(|t| t.parse().ok());
-    n.unwrap_or(1)
+    lire_numero(state.blob(&format!("{NUMERO}{machine}")))
+}
+
+fn lire_numero(b: Option<&[u8]>) -> u64 {
+    let n = std::str::from_utf8(b.unwrap_or_default()).ok();
+    n.and_then(|t| t.parse().ok()).unwrap_or(1)
+}
+
+/// Nom de la clé de copie en service d'une machine, d'après cet état.
+fn copie_en_service(state: &Store, machine: u64) -> String {
+    copie_blob(machine, numero(state, machine))
 }
 
 /// Clé de copie d'une machine, telle qu'elle est dans l'état.
@@ -151,9 +167,12 @@ const ESSAIS: usize = 4;
 /// Entre deux essais de finir un changement de clé maître coupé.
 const REPRISE: Duration = Duration::from_secs(5);
 
+/// Préfixe de la marque d'une clé neuve.
+const NEUVE: &str = "neuve/";
+
 /// Marque d'une clé créée en cluster, tant qu'elle n'a pas servi.
 fn neuve(blob: &str) -> String {
-    format!("neuve/{blob}")
+    format!("{NEUVE}{blob}")
 }
 
 fn plein(state: &Store, blob: &str) -> bool {
@@ -176,7 +195,8 @@ pub fn numero_copie(state: &StateNode, machine: u64) -> u64 {
 
 /// Clé de copie enveloppée d'une machine ; `None` si l'état lu ici n'en a pas.
 pub fn copie_enveloppee(state: &StateNode, machine: u64) -> Option<WrappedKey> {
-    posee(&state.read(), &copie_blob(machine))
+    let state = state.read();
+    posee(&state, &copie_en_service(&state, machine))
 }
 
 /// Vrai si l'état garde la clé de copie d'une machine.
@@ -184,14 +204,13 @@ pub fn a_une_copie(state: &Store) -> bool {
     state.blob_keys(COPIE).any(|k| plein(state, k))
 }
 
-/// Clés de projet et de copie de cet état.
-/// Vrai si la donnée `blob` est la clé de copie de `machine`, ou sa marque : elle
-/// n'entre pas dans les copies de l'état.
+/// Vrai si la donnée `blob` est une clé de copie de `machine`, ou sa marque :
+/// aucune n'entre dans les copies de l'état.
 pub fn hors_copie(blob: &str, machine: u64) -> bool {
-    let propre = copie_blob(machine);
-    blob == propre || blob == neuve(&propre)
+    copie_de(blob.strip_prefix(NEUVE).unwrap_or(blob), machine)
 }
 
+/// Clés de projet et de copie de cet état.
 fn cles_enveloppees(etat: &Snapshot) -> Vec<String> {
     let mut cles = [etat.cles(NSKEY), etat.cles(COPIE)].concat();
     cles.retain(|k| etat.blob(k).is_some_and(|b| !b.is_empty()));
@@ -208,11 +227,10 @@ pub fn depuis_copie(
     cle: &WrappedKey,
 ) -> Result<Snapshot, String> {
     let copie = ruche_secrets::cle_de_copie(maitre, cle).map_err(|e| e.to_string())?;
-    let propre = copie_blob(machine);
-    if etat.blob(&propre).is_some() {
-        return Err(format!("{propre} ne devrait pas être dans une copie"));
-    }
     let cles = cles_enveloppees(&etat);
+    if let Some(k) = cles.iter().find(|k| copie_de(k, machine)) {
+        return Err(format!("{k} ne devrait pas être dans une copie"));
+    }
     if !cles.contains(&nskey_blob(&platform_ns())) {
         return Err("la clé du namespace plateforme manque".into());
     }
@@ -222,7 +240,8 @@ pub fn depuis_copie(
         let w = w.map_err(|e| format!("{k} : {e}"))?;
         etat.poser(&k, Some(w.to_bytes()));
     }
-    etat.poser(&propre, Some(cle.to_bytes()));
+    let numero = lire_numero(etat.blob(&format!("{NUMERO}{machine}")));
+    etat.poser(&copie_blob(machine, numero), Some(cle.to_bytes()));
     Ok(etat)
 }
 
@@ -501,15 +520,20 @@ impl Keyring {
 
     /// Clé du namespace, créée et enregistrée au besoin (déverrouillé seulement).
     pub async fn ensure_ns_key(&self, ns: &NamespacePath) -> Result<WrappedKey, Locked> {
-        self.ensure(nskey_blob(ns)).await
+        let blob = nskey_blob(ns);
+        self.ensure(|_| blob.clone()).await
     }
 
     /// En cluster, une autre machine change peut-être la clé maître pendant
     /// cette création : la clé naît marquée « neuve », et ne sert qu'une fois
-    /// relue sous la clé maître en service. Sinon elle est refaite.
-    async fn ensure(&self, blob: String) -> Result<WrappedKey, Locked> {
-        if let Some(k) = posee(&self.state.read(), &blob) {
-            return Ok(k);
+    /// relue sous la clé maître en service. Sinon elle est refaite. `nom` la
+    /// désigne, dans la même lecture de l'état qu'elle.
+    async fn ensure(&self, nom: impl Fn(&Store) -> String) -> Result<WrappedKey, Locked> {
+        {
+            let state = self.state.read();
+            if let Some(k) = posee(&state, &nom(&state)) {
+                return Ok(k);
+            }
         }
         // Une clé enveloppée par l'ancienne clé maître pendant qu'on en change
         // serait perdue.
@@ -520,15 +544,17 @@ impl Keyring {
             self.state.barriere().await.map_err(|_| Locked)?;
             // Avant l'état : le prendre d'abord bloquerait un lecteur.
             let masters = self.masters().clone();
-            let (master, marquee, en_cours) = {
+            let (blob, master, marquee, en_cours) = {
                 let state = self.state.read();
+                let blob = nom(&state);
                 if let Some(k) = posee(&state, &blob) {
                     return Ok(k);
                 }
                 let preuve = lue(&state, &nskey_blob(&platform_ns())).ok_or(Locked)?;
                 let mut ouvre = masters.iter().filter(|m| ruche_secrets::opens(m, &preuve));
                 let master = ouvre.next().cloned().ok_or(Locked)?;
-                (master, lue(&state, &blob), plein(&state, EN_COURS))
+                let marquee = lue(&state, &blob);
+                (blob, master, marquee, plein(&state, EN_COURS))
             };
             match marquee {
                 Some(k) if ruche_secrets::opens(&master, &k) => {
@@ -561,16 +587,18 @@ impl Keyring {
     /// Clé de copie d'une machine, créée et enregistrée au besoin. Un témoin n'en
     /// a jamais.
     pub async fn copie(&self, machine: u64) -> Result<CleCopie, Locked> {
-        self.ensure(copie_blob(machine)).await?;
+        self.ensure(|s| copie_en_service(s, machine)).await?;
         let masters = self.masters();
         // La clé et son numéro dans la même lecture : ils changent ensemble.
         let state = self.state.read();
-        let cle = posee(&state, &copie_blob(machine)).filter(|_| !self.state.est_temoin());
+        let numero = numero(&state, machine);
+        let cle = posee(&state, &copie_blob(machine, numero));
+        let cle = cle.filter(|_| !self.state.est_temoin());
         let cle = cle.ok_or(Locked)?;
         let mut ouvre = masters.iter().filter(|m| ruche_secrets::opens(m, &cle));
         Ok(CleCopie {
             maitre: ouvre.next().cloned().ok_or(Locked)?,
-            numero: numero(&state, machine),
+            numero,
             cle,
         })
     }
@@ -595,16 +623,21 @@ impl Keyring {
             m.ok_or_else(|| format!("{k} : la clé maître en service ne l'ouvre pas"))
         };
         let lire = |k: &str, b: &[u8]| WrappedKey::from_bytes(b).map_err(|e| format!("{k} : {e}"));
-        let propre = copie_blob(machine);
+        let propre = copie_blob(machine, depot);
         let copie = lire(&propre, etat.blob(&propre).unwrap_or_default())?;
         let copie = ruche_secrets::cle_de_copie(ouvre(&propre, &copie)?, &copie);
         let copie = copie.map_err(|e| e.to_string())?;
+        let siennes = etat.cles(COPIE).into_iter();
+        for k in siennes.filter(|k| copie_de(k, machine)) {
+            etat.poser(&neuve(&k), None);
+            etat.poser(&k, None);
+        }
         for k in cles_enveloppees(&etat) {
             let marque = neuve(&k);
             // Une clé neuve n'a jamais servi : elle sera refaite.
             let jamais = etat.blob(&marque).is_some_and(|b| !b.is_empty());
             etat.poser(&marque, None);
-            if jamais || k == propre {
+            if jamais {
                 etat.poser(&k, None);
                 continue;
             }
@@ -622,28 +655,30 @@ impl Keyring {
     /// `ruche.cle`.
     pub async fn renouveler_copie(&self, machine: u64) -> Result<u64, String> {
         let verrouille = || "Ruche est verrouillé".to_owned();
-        self.ensure(copie_blob(machine))
+        self.ensure(|s| copie_en_service(s, machine))
             .await
             .map_err(|_| verrouille())?;
         let _writing = self.writing.lock().await;
         (self.state.barriere().await).map_err(|e| e.to_string())?;
         let master = self.master().ok_or_else(verrouille)?;
-        let suivant = {
+        let (ancien, suivant) = {
             let state = self.state.read();
-            // Sa fin peut réécrire la clé qu'il a lue avant : l'ancienne ouvrirait
-            // alors le dépôt neuf.
             if plein(&state, EN_COURS) {
                 return Err(
                     "un `ruche rekey` n'est pas fini : rien n'a changé, relancez dans une minute"
                         .into(),
                 );
             }
-            numero(&state, machine) + 1
+            let n = numero(&state, machine);
+            (copie_blob(machine, n), n + 1)
         };
         let cle = ruche_secrets::new_namespace_key(&master).map_err(|e| e.to_string())?;
-        let blob = copie_blob(machine);
+        let blob = copie_blob(machine, suivant);
+        // Un changement de clé maître en route peut remettre l'ancienne clé sous
+        // l'ancien nom : plus rien ne l'y lit.
         let mut ordre = vec![
             (blob.clone(), cle.to_bytes()),
+            (ancien, Vec::new()),
             (
                 format!("{NUMERO}{machine}"),
                 suivant.to_string().into_bytes(),
@@ -1246,8 +1281,8 @@ pub(crate) mod tests {
         assert!(!e.on_disk(&old));
     }
 
-    /// Un changement de clé maître pas fini remettrait l'ancienne clé de copie sur
-    /// le dépôt neuf.
+    /// Pendant un changement de clé maître, une clé neuve naîtrait peut-être sous
+    /// l'ancienne.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn copy_key_is_not_renewed_during_a_rekey() {
         let e = Env::new().await;

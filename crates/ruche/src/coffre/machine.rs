@@ -146,6 +146,8 @@ pub struct Paquet {
     magasin: ImageStore,
     /// Ce qui n'y est pas et devrait y être.
     pub alertes: Vec<String>,
+    /// Bon à savoir : la copie n'en vaut pas moins.
+    pub infos: Vec<String>,
 }
 
 fn rate(e: impl std::fmt::Display) -> Echec {
@@ -163,7 +165,7 @@ impl Ici {
             Ok(_) => return Err(rate("il ne se relit pas à l'identique")),
             Err(e) => return Err(rate(e)),
         }
-        let mut alertes = Vec::new();
+        let (mut alertes, mut infos) = (Vec::new(), Vec::new());
         let services = etat.objets().filter_map(|o| match o {
             Object::Service(s) => Some((service_prefix(&s.namespace, &s.name), s.image.clone())),
             _ => None,
@@ -176,7 +178,7 @@ impl Ici {
                 alertes.extend(images.absentes.into_iter().map(dit));
             }
             Some(_) if images.absentes.is_empty() => {}
-            Some(p) => alertes.push(format!(
+            Some(p) => infos.push(format!(
                 "images `local/…` pas copiées : elles sont sur « {p} », qui porte les services ; copiez aussi l'état depuis cette machine ({})",
                 images.absentes.join(", ")
             )),
@@ -225,6 +227,7 @@ impl Ici {
             images: images.presentes,
             magasin: self.images.clone(),
             alertes,
+            infos,
         })
     }
 }

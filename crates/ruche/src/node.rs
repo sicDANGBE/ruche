@@ -12,7 +12,7 @@ use ruche_dns::{DnsServer, Zone};
 use ruche_journal::Level;
 use ruche_net::PortRange;
 use ruche_net::nft::{Check, FirewallSpec, Guard};
-use ruche_reconcile::{Fencer, Reconciler};
+use ruche_reconcile::{Fencer, InstanceState, Reconciler, ServiceStatus};
 use ruche_reprise::Reserve;
 use ruche_state::{Local, StateNode, VolumeKey};
 use tokio::sync::watch;
@@ -67,10 +67,15 @@ impl Node {
     /// Arrête l'entrée, puis les boucles (les conteneurs restent en marche). Un
     /// service arrêté le temps d'une copie est d'abord relancé.
     pub async fn stop(self) {
-        let relances = self.operator.pauses.relances();
-        if tokio::time::timeout(RELANCE, relances).await.is_err() {
+        let pauses = &self.operator.pauses;
+        if tokio::time::timeout(RELANCE, pauses.relances())
+            .await
+            .is_err()
+        {
             ruche_journal::warn!(
-                "un service arrêté pour sa copie n'a pas été relancé à temps : il le sera au prochain démarrage"
+                "{} : arrêté pour sa copie, pas relancé en {} s ; après `systemctl stop ruche`, il reste arrêté jusqu'à `ruche unlock`, sinon il repart avec Ruche",
+                pauses.a_relancer().join(", "),
+                RELANCE.as_secs()
             );
         }
         if let Some(e) = self.entree {
@@ -382,6 +387,13 @@ fn services(state: &StateNode) -> Vec<ServiceSpec> {
         .collect()
 }
 
+/// Vrai si une instance tourne et n'est pas en train de s'arrêter.
+fn tourne(s: &ServiceStatus) -> bool {
+    use InstanceState::{Ready, Starting, Unhealthy};
+    let mut etats = s.instances.values();
+    etats.any(|e| matches!(e, Starting | Ready | Unhealthy))
+}
+
 /// Ceux que quelqu'un a arrêtés.
 fn stopped(state: &StateNode, specs: &[ServiceSpec]) -> BTreeSet<(NamespacePath, Name)> {
     let state = state.read();
@@ -495,7 +507,12 @@ pub async fn start(
                     }
                 }
                 shared.publish(status.clone());
-                shared.pauses.finir(numero, pauses);
+                shared.pauses.finir(numero, pauses, |(ns, name)| {
+                    let voulu = specs.iter().any(|s| s.namespace == *ns && s.name == *name)
+                        && !arrets.contains(&(ns.clone(), name.clone()));
+                    let instances = status.get(&format!("{ns}/{name}"));
+                    !voulu || instances.is_some_and(tourne) && !driver.running(ns, name).is_empty()
+                });
                 // Un service supprimé puis recréé ne montre pas les anciens journaux.
                 let now: Vec<String> = status.keys().cloned().collect();
                 if names.as_ref() != Some(&now) {

@@ -63,11 +63,19 @@ pub fn attendre_le_disque(depot: &Path) {
     }
 }
 
+/// Un fichier `gel` à côté d'un volume : le disque des données ne répond plus.
+pub fn attendre_la_source(volume: &Path) {
+    while volume.with_file_name("gel").exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Plus courts que les vrais, mais assez longs pour une machine chargée.
 fn delais() -> Delais {
     Delais {
         muet: Duration::from_secs(3),
         muet_arret: Duration::from_secs(1),
+        arret: Duration::from_secs(5),
         reste: Duration::from_secs(2),
         export: Duration::from_secs(8),
         reprise: Duration::from_secs(1),
@@ -565,6 +573,24 @@ async fn frozen_disk_is_given_up_and_the_service_restarts() {
     assert_eq!(e.relire().await.len(), 2);
 }
 
+/// Le disque des données se fige, pas celui des copies : le service ne reste pas
+/// arrêté sans fin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_source_does_not_keep_the_service_stopped() {
+    let e = Essais::new().await;
+    e.fichiers("site", "arret = true\n").await;
+    let gel = e.hote.volumes.join("gel");
+    std::fs::write(&gel, "").unwrap();
+    let copie = tokio::time::timeout(Duration::from_secs(20), e.copier("site"));
+    let r = copie.await.expect("arrêté sans fin").unwrap_err();
+    assert_eq!(r.code, "R1723");
+    assert!(r.texte.contains("arrêté depuis 5 s"), "{r}");
+    assert_eq!(*e.hote.arrets.lock().unwrap(), ["arrêté", "relancé"]);
+    std::fs::remove_file(&gel).unwrap();
+    e.copier("site").await.unwrap();
+    assert_eq!(e.relire().await.len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn endless_export_is_stopped() {
     let e = Essais::new().await;
@@ -605,6 +631,7 @@ async fn files_changed_during_their_copy_are_counted() {
         service: "m/site".into(),
         disque: "coffre".into(),
         resultat: Ok(i),
+        infos: vec![],
     };
     assert_eq!(fait.json()["changes"], 3);
 }

@@ -111,3 +111,6 @@ fichiers d'essai des bibliothèques publiées (`node_modules/…/test/…`,
   `ruche logs`. Restent toujours : l'image de chaque service déclaré, même arrêté, celle
   de sa version précédente, et les images faites par `ruche harden`, qu'aucun registre ne
   rendrait.
+- `ruche harden` garde aussi les archives des couches d'origine, pour que l'image entre entière
+  dans une [sauvegarde](guide-sauvegarde.md#létat-de-ruche) : comptez en plus la taille de l'image
+  compressée.

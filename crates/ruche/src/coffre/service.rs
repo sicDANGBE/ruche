@@ -66,6 +66,9 @@ pub struct Delais {
     pub muet: Duration,
     /// Le même, quand le service est arrêté le temps de sa copie.
     pub muet_arret: Duration,
+    /// Tout ce qu'un service reste arrêté pour sa copie, même si le disque avance :
+    /// rien d'autre ne borne un volume figé, ou trop gros.
+    pub arret: Duration,
     /// Un export, du début à la fin.
     pub export: Duration,
     /// Ce qui tient encore la sortie d'un export après sa commande.
@@ -81,6 +84,7 @@ impl Default for Delais {
             reponse: Duration::from_secs(60),
             muet: Duration::from_secs(10 * 60),
             muet_arret: Duration::from_secs(2 * 60),
+            arret: Duration::from_secs(3600),
             export: Duration::from_secs(6 * 3600),
             reste: Duration::from_secs(30),
             reprise: Duration::from_secs(5 * 60),
@@ -167,6 +171,8 @@ pub struct Fait {
     pub disque: String,
     /// Copie, ou raison.
     pub resultat: Result<Instantane, Echec>,
+    /// Bon à savoir, sans que la copie en vaille moins.
+    pub infos: Vec<String>,
 }
 
 /// Les copies de cette machine.
@@ -335,6 +341,7 @@ impl Coffre {
     ) -> Vec<Fait> {
         let mut faits = Vec::new();
         for (nom_disque, d) in disques {
+            let mut infos = Vec::new();
             let resultat = match d {
                 None => Err(Echec::new(
                     "R1720",
@@ -343,7 +350,7 @@ impl Coffre {
                 Some(d) => {
                     self.suivis.commence(nom, nom_disque.as_str());
                     let r = tokio::select! {
-                        r = self.vers(quoi, &d) => r,
+                        r = self.vers(quoi, &d, &mut infos) => r,
                         () = self.coupee(quoi) => Err(interrompue()),
                     };
                     match &r {
@@ -361,6 +368,7 @@ impl Coffre {
                 service: nom.to_owned(),
                 disque: nom_disque.to_string(),
                 resultat,
+                infos,
             });
         }
         faits
@@ -441,7 +449,12 @@ impl Coffre {
 
     /// Attend son tour sur ce disque, puis copie. Tout abandon, ici ou plus bas,
     /// tue le processus et relance le service arrêté.
-    async fn vers(&self, quoi: Quoi<'_>, d: &DisqueSpec) -> Result<Instantane, Echec> {
+    async fn vers(
+        &self,
+        quoi: Quoi<'_>,
+        d: &DisqueSpec,
+        infos: &mut Vec<String>,
+    ) -> Result<Instantane, Echec> {
         let ici = self.state.vue().map_err(|e| interne(e.to_string()))?.id;
         let machine = nom_machine(&self.state.read(), ici);
         let Lieu::Vm {
@@ -477,7 +490,7 @@ impl Coffre {
         let acces = acces.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
         match quoi {
             Quoi::Service(s) => self.mener(s, &demande, &acces, tour).await,
-            Quoi::Etat => self.mener_etat(&demande, &acces, tour).await,
+            Quoi::Etat => self.mener_etat(&demande, &acces, tour, infos).await,
         }
     }
 
@@ -488,6 +501,7 @@ impl Coffre {
         q: &Demande<'_>,
         acces: &Acces,
         tour: Tour,
+        infos: &mut Vec<String>,
     ) -> Result<Instantane, Echec> {
         let (tube, sortie) = tube()?;
         let mut enfant = self.ouvrir(q, acces, vec![], Some(tube), tour).await?;
@@ -507,6 +521,7 @@ impl Coffre {
         let paquet = tokio::task::spawn_blocking(move || ici.preparer(&ring, moi));
         let mut paquet = paquet.await.map_err(interne)??;
         alertes.append(&mut paquet.alertes);
+        infos.append(&mut paquet.infos);
         let copier = Ordre::Copier(Copier {
             machine: q.machine.clone(),
             service: MACHINE.into(),
@@ -650,8 +665,37 @@ impl Coffre {
             None => (None, None),
         };
         let base_uid = volumes.base_uid;
-        let mut enfant = self.ouvrir(q, acces, volumes.dossiers, tube, tour).await?;
+        let enfant = self.ouvrir(q, acces, volumes.dossiers, tube, tour).await?;
+        let copie = self.copier_service(s, q, enfant, sortie, base_uid, alertes);
+        if !arret {
+            return copie.await;
+        }
+        // L'abandonner tue le processus et relance le service.
+        match tokio::time::timeout(self.delais.arret, copie).await {
+            Ok(r) => r,
+            Err(_) => Err(Echec::new(
+                "R1723",
+                format!(
+                    "le service était arrêté depuis {} pour sa copie, qui n'a pas fini : il est relancé, et cette copie abandonnée",
+                    duree(self.delais.arret)
+                ),
+            )),
+        }
+    }
 
+    /// Arrête le service si sa règle le veut, le copie, et le relance.
+    async fn copier_service(
+        &self,
+        s: &ServiceSpec,
+        q: &Demande<'_>,
+        mut enfant: Enfant,
+        sortie: Option<OwnedFd>,
+        base_uid: u32,
+        mut alertes: Vec<String>,
+    ) -> Result<Instantane, Echec> {
+        let regle = s.sauvegarde.as_ref();
+        let export = regle.and_then(|r| r.export.as_ref());
+        let arret = regle.is_some_and(|r| r.arret);
         let _pause: Option<Garde> = match arret {
             true => Some(self.hote.arreter(s).await?),
             false => None,
@@ -740,6 +784,7 @@ impl Fait {
             }),
             Err(e) => refusee(e),
         };
+        v["infos"] = json!(self.infos);
         v["service"] = json!(self.service);
         v["disque"] = json!(self.disque);
         v

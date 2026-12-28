@@ -32,7 +32,7 @@ pub use depot::Depot;
 pub use ecrire::{Choix, Copie, Origine};
 pub use instantane::{Copies, Instantane, NonCopie};
 pub use lire::Rendu;
-pub use support::{Dossier, Support};
+pub use support::{Avance, Dossier, Support};
 
 /// Plus gros morceau de fichier : 8 Mio, comme la découpe de restic.
 pub const MAX_MORCEAU: usize = 8 << 20;
