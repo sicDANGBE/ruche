@@ -121,6 +121,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   journaux à côté de l'application, joignable par `localhost`. Il démarre avant elle, s'arrête
   après elle, et est relancé seul s'il tombe. Il garde son image, ses limites et ses secrets.
   [Guide](docs/guide-depuis-kubernetes.md#plusieurs-conteneurs).
+- **Tâches planifiées** : un objet `tache` lance un programme à heure dite (`heure = "03:00"` et
+  un fuseau) ou toutes les tant de minutes, comme un CronJob de Kubernetes. Jamais deux fois en
+  même temps, arrêtée après `duree_max`, rattrapée au retour de la machine avec `rattrapage`.
+  `ruche tache` montre les 10 derniers résultats, `ruche tache lancer` la lance tout de suite.
+  Une tâche et un service d'un même projet ne peuvent pas porter le même nom (`R0833`).
+  [Guide](docs/guide-depuis-kubernetes.md#les-tâches-planifiées).
 
 ### Changé
 
@@ -156,7 +162,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Dès que vous vous servez d'une nouveauté de cette liste, l'état ne se relit plus avec une version
   plus ancienne. Dans un cluster, Ruche la refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
   `config`, `cles` d'une `personne`, `node` dans une déclaration, `--ensemble`,
-  `[demarrage]`, `relance_apres`, `[containers.x]`, `copies`.
+  `[demarrage]`, `relance_apres`, `tache`, `[containers.x]`, `copies`.
 - Une application figée, qui était relancée après 30 secondes environ, l'est maintenant après
   5 minutes. Pour l'ancien comportement : `relance_apres = "0s"` dans `[probe]`.
 
