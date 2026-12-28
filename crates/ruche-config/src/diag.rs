@@ -181,7 +181,10 @@ impl Diagnostic {
                 self.column
             );
             let _ = writeln!(out, "{pad} |");
-            let _ = writeln!(out, "{} | {}", self.line, map.line_text(self.line));
+            // Un fichier pris par `depuis` tient sur une seule ligne, sans limite.
+            let shown = self.column as usize + self.span_len as usize + 200;
+            let text: String = map.line_text(self.line).chars().take(shown).collect();
+            let _ = writeln!(out, "{} | {text}", self.line);
             let carets = "^".repeat(self.span_len.max(1) as usize);
             let indent = " ".repeat(self.column.saturating_sub(1) as usize);
             match &self.label {

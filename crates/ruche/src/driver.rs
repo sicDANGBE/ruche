@@ -948,8 +948,9 @@ impl RuntimeDriver {
                 .collect::<Vec<_>>(),
         );
         let d2 = dir.to_path_buf();
+        let configs = spec.config_files.clone();
         let rootfs = tokio::task::spawn_blocking(move || {
-            rootfs::mount_rootfs(&helper, &d2, &lowers, range, &mountpoints)
+            rootfs::mount_rootfs(&helper, &d2, &lowers, range, &mountpoints, &configs)
         })
         .await
         .map_err(|e| err("R0901", e))?

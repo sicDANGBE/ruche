@@ -31,6 +31,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
   [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
 - `ruche doctor` signale une entrée arrêtée (`R1614`).
+- **Réglages** : un objet `config` garde des fichiers et des valeurs, comme un ConfigMap de
+  Kubernetes. Un service les reçoit par `[configs]` (des fichiers dans un dossier) ou `env_de`
+  (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient
+  avec ses anciens réglages. `{ depuis = "nginx.conf" }` prend un fichier à côté du TOML.
+  [Guide](docs/guide-depuis-kubernetes.md#les-réglages), `ruche explain config`.
 
 ### Changé
 
@@ -41,6 +46,18 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 - Un service coupé pendant sa création (plantage ou arrêt de `ruche` à cet instant) restait
   « en attente », état inconnu, jusqu'au redémarrage de la machine. Il est maintenant refait.
+- `ruche doctor` ne se plaint plus d'un programme qui tient le même port à une autre adresse.
+
+### À faire en mettant à jour
+
+- Dès la première `config`, l'état ne se relit plus avec une version plus ancienne. Dans un cluster,
+  Ruche refuse la première tant qu'une machine n'est pas en 0.5.0.
+
+### Limites
+
+- Une `config` n'est pas chiffrée : un mot de passe reste un `secret`.
+- La première mise à jour vers cette version refuse les visites pendant une seconde au plus, le
+  temps que `ruche-entree` prenne les ports. Les suivantes ne refusent plus rien.
 
 ## [0.4.0] - 2026-12-27
 

@@ -311,6 +311,13 @@ async fn image_layers_idmapped_and_shared() {
     )
     .unwrap();
     std::fs::write(bottom.join("etc/gone"), "g").unwrap();
+    let app = bottom.join("etc/app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(app.join("un.conf"), "image").unwrap();
+    std::fs::write(app.join("deux.conf"), "image").unwrap();
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o750)).unwrap();
+    std::os::unix::fs::chown(&app, Some(7), Some(7)).unwrap();
+    std::os::unix::fs::symlink("app", bottom.join("etc/lien")).unwrap();
     // Marqueur de suppression overlay dans la couche du haut.
     let st = std::process::Command::new("mknod")
         .arg(top.join("etc/gone"))
@@ -327,8 +334,23 @@ async fn image_layers_idmapped_and_shared() {
         &[top.clone(), bottom.clone()],
         e.range,
         &["/data".into()],
+        &[
+            ("/etc/app/un.conf".into(), "ruche".into()),
+            ("/etc/neuf/x".into(), "y".into()),
+        ]
+        .into(),
     )
     .unwrap();
+    // Un réglage remplace le fichier du même nom ; ses voisins, le
+    // propriétaire et le mode du dossier restent ceux de l'image.
+    let read = |p: &str| std::fs::read_to_string(rootfs.join(p)).unwrap();
+    assert_eq!(read("etc/app/un.conf"), "ruche");
+    assert_eq!(read("etc/app/deux.conf"), "image");
+    assert_eq!(read("etc/neuf/x"), "y");
+    let app = std::fs::metadata(rootfs.join("etc/app")).unwrap();
+    assert_eq!((app.uid(), app.mode() & 0o777), (e.range.start + 7, 0o750));
+    let un = std::fs::metadata(rootfs.join("etc/app/un.conf")).unwrap();
+    assert_eq!((un.uid(), un.mode() & 0o777), (e.range.start, 0o644));
     let meta = std::fs::metadata(rootfs.join("etc/secret")).unwrap();
     assert_eq!(
         meta.uid(),
@@ -375,6 +397,22 @@ async fn image_layers_idmapped_and_shared() {
         "le root du conteneur lit son fichier 0600"
     );
     ruche_runtime::rootfs::unmount_rootfs(inst.path()).unwrap();
+
+    // Un lien ou un dossier de l'image n'est jamais masqué.
+    for (bad, why) in [("/etc/lien/x", "/etc/lien"), ("/etc/app", "/etc/app")] {
+        let inst = tempfile::tempdir().unwrap();
+        let files = [(bad.to_owned(), String::new())].into();
+        let r = ruche_runtime::rootfs::mount_rootfs(
+            &bin(),
+            inst.path(),
+            std::slice::from_ref(&bottom),
+            e.range,
+            &[],
+            &files,
+        );
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
 }
 
 /// Système de fichiers ext4 jetable avec la fonction `encrypt`.
