@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,8 @@ pub(crate) const PAR_FICHIER: usize = 50_000;
 /// Paquets par fichier d'index, au plus : 1 Gio. Une copie coupée reprend au
 /// dernier index écrit.
 const PAQUETS_PAR_FICHIER: usize = 64;
+/// Travail perdu au plus par une copie coupée : sur un lien lent, 1 Gio prend des heures.
+const PERTE: Duration = Duration::from_secs(5 * 60);
 /// Plus gros fichier d'index lu. Celui de 50 000 morceaux fait 9 Mio en clair.
 const MAX_FICHIER: usize = 64 << 20;
 pub(crate) const DOSSIER: &str = "index";
@@ -96,6 +99,8 @@ pub(crate) struct Index {
     /// Paquets écrits, absents de tout fichier d'index.
     a_ecrire: Vec<(u32, Sorte, Contenu)>,
     en_attente: usize,
+    /// Arrivée du premier.
+    depuis: Option<Instant>,
     /// Arbres trouvés abîmés : à réécrire s'ils reviennent.
     abimes: HashSet<Empreinte>,
     /// Morceaux qui ne se lisent pas dans ce paquet, pourtant entier.
@@ -346,7 +351,8 @@ impl Index {
         }
         self.en_attente += contenu.len();
         self.a_ecrire.push((numero, sorte, contenu));
-        if self.a_ecrire.len() >= PAQUETS_PAR_FICHIER {
+        let depuis = *self.depuis.get_or_insert_with(Instant::now);
+        if self.a_ecrire.len() >= PAQUETS_PAR_FICHIER || depuis.elapsed() >= PERTE {
             self.ecrire(support, cles)?;
         }
         Ok(())
@@ -386,6 +392,7 @@ impl Index {
             }
         }
         self.en_attente = 0;
+        self.depuis = None;
         ajouts.sort_unstable();
         let Some(bouche_trou) = ajouts.last().copied() else {
             return;
@@ -562,6 +569,36 @@ mod tests {
             }
         }
         assert_eq!(relu.places(&id(500)).count(), 0);
+    }
+
+    /// Sur un lien lent, un index n'attend pas d'être plein.
+    #[test]
+    fn slow_copy_writes_its_index_in_time() {
+        let (support, cles) = (Memoire::default(), Cles::neuves().unwrap());
+        let mut index = Index::default();
+        let combien = || noms(&support, DOSSIER).unwrap().len();
+        for n in 0..3u32 {
+            let paquet = index.numero();
+            let place = Place {
+                paquet,
+                debut: 0,
+                taille: 40,
+                clair: 1,
+            };
+            let id = Empreinte::de(&n.to_le_bytes());
+            index.noter(id, Sorte::Donnees, place);
+            if n == 2 {
+                index.depuis = index.depuis.map(|d| d.checked_sub(PERTE).unwrap());
+            }
+            let contenu = vec![(id, place)];
+            index
+                .paquet_ecrit(&support, &cles, id, (paquet, Sorte::Donnees, contenu))
+                .unwrap();
+            assert_eq!(combien(), usize::from(n == 2));
+        }
+        assert!(index.a_ecrire.is_empty() && index.depuis.is_none());
+        let relu = Index::charger(&support, &cles).unwrap();
+        assert_eq!(relu.tries.len(), 3);
     }
 
     #[test]

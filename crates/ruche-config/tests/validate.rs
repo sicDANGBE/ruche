@@ -848,6 +848,19 @@ fn disk_is_read() {
 
 #[test]
 fn disk_inside_ruche_data_is_refused() {
+    let Object::Disque(d) = load_str(&disque("debit_max = \"5Mi\"\npart_max = 20\n"))
+        .unwrap()
+        .object
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (d.debit_max, d.part_max),
+        (Some(ruche_core::Memory(5 << 20)), Some(20))
+    );
+    refuse(&disque("debit_max = \"1Ki\"\n"), "R1705", "trop bas");
+    refuse(&disque("part_max = 0\n"), "R1705", "1 à 95");
+    refuse(&disque("part_max = 96\n"), "R1705", "1 à 95");
     let vers = |d: &str| disque("").replace("/mnt/disque2", d);
     for faux in [
         "/var/lib/ruche",

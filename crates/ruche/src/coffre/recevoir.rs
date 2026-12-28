@@ -36,11 +36,11 @@ use super::service::{
 use super::veille::Battement;
 
 /// Nos deux fichiers, à la racine d'un dépôt : les seuls qui changent.
-const A_NOUS: &[&str] = &[cle::FICHIER, GENERATION];
+pub(super) const A_NOUS: &[&str] = &[cle::FICHIER, GENERATION];
 /// Clé dans l'état local.
 const CLE: &str = "coffre/recu";
-/// Part d'un disque laissée à une autre machine, en centièmes, si le disque n'en dit rien.
-pub(super) const PART: u64 = 50;
+/// Part d'un disque laissée à une autre machine, en centièmes, sans `part_max`.
+const PART: u64 = 50;
 /// Dépôts d'une machine sur un disque : chaque `cle --renouveler` en ajoute un.
 const DEPOTS: usize = 1000;
 /// Lectures d'une machine à la fois.
@@ -258,7 +258,7 @@ impl Coffre {
             loin: None,
             tenir: Tenir {
                 numero: self.visites.suivante.fetch_add(1, SeqCst),
-                part: PART,
+                part: d.part_max.map_or(PART, u64::from),
                 jours: jours
                     .remove(&format!("{}/{depot}", d.name))
                     .unwrap_or_default(),

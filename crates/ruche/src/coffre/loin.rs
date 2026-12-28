@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use ruche_api::Tuyau;
@@ -27,6 +27,7 @@ use tokio::net::UnixStream;
 use tokio::task::AbortHandle;
 
 use super::Echec;
+use super::debit::Debit;
 use super::processus::{But, Loin};
 use super::service::{Coffre, nom_machine};
 
@@ -126,6 +127,9 @@ pub(super) struct Voie {
     voisine: Voisine,
     demande: Vec<u8>,
     reponse: Duration,
+    debit: Arc<Debit>,
+    /// Écrit dans le disque.
+    debit_max: Option<u64>,
 }
 
 /// Pourquoi une demande n'a pas eu toute sa réponse.
@@ -219,6 +223,9 @@ impl Voie {
             None => flux.insert(self.ouvrir().await.map_err(|e| Rate::Coupe(e.texte))?),
         };
         let mut bloc = vec![0; MORCEAU];
+        // Seul un envoi a une suite.
+        let (envoi, depart) = (*reste, Instant::now());
+        let mesurer = self.debit.a_mesurer(envoi, self.debit_max);
         self.garder(flux.write_all(debut)).await.map_err(coupe)?;
         while *reste > 0 {
             let place = (*reste).min(MORCEAU as u64) as usize;
@@ -227,12 +234,18 @@ impl Voie {
                 return Err(Rate::Fini);
             }
             *reste -= n as u64;
+            if !mesurer {
+                self.debit.passer(n as u64, self.debit_max).await;
+            }
             self.garder(flux.write_all(&bloc[..n]))
                 .await
                 .map_err(coupe)?;
         }
         self.garder(flux.flush()).await.map_err(coupe)?;
         let (dit, r) = self.garder(tete::<Reponse>(flux)).await.map_err(coupe)?;
+        if mesurer {
+            self.debit.mesure(envoi, depart.elapsed());
+        }
         let ecrire = async |enfant: &mut UnixStream, b: &[u8]| {
             enfant.write_all(b).await.map_err(|_| Rate::Fini)
         };
@@ -329,13 +342,13 @@ impl Coffre {
     pub(super) async fn ouvrir_loin(
         &self,
         voisine: &Voisine,
-        disque: &Name,
+        d: &DisqueSpec,
         numero: u64,
         but: But,
         muet: Duration,
     ) -> Result<Porte, Echec> {
         let demande = Demande {
-            disque: disque.clone(),
+            disque: d.name.clone(),
             numero,
             but,
         };
@@ -344,6 +357,8 @@ impl Coffre {
             voisine: voisine.clone(),
             demande: serde_json::to_vec(&demande).map_err(super::service::interne)?,
             reponse: self.delais.reponse,
+            debit: self.debit(voisine.id),
+            debit_max: d.debit_max.map(|m| m.0),
         };
         let flux = voie.ouvrir().await?;
         let (nous, prise) =

@@ -35,7 +35,7 @@ fn avis(m: &Machine, service: &str) -> String {
 }
 
 /// Déclare, et rend ce que Ruche en dit.
-fn declarer(m: &Machine, toml: &str) -> String {
+pub(super) fn declarer(m: &Machine, toml: &str) -> String {
     let f = m.data.with_extension("toml");
     std::fs::write(&f, toml).unwrap();
     let o = m.commande().args(["apply", "-f"]).arg(&f).output().unwrap();

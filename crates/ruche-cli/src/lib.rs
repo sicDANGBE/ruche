@@ -278,7 +278,9 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
     #[command(after_help = "Exemples :
   sudo ruche disque                    tous les disques
   sudo ruche disque --json             pour un script
-  sudo ruche disque mesurer coffre     mesure tout de suite")]
+  sudo ruche disque mesurer coffre     mesure tout de suite
+  sudo ruche disque rendre /mnt/disque2/machine-2-1 --vers /mnt/usb/perdu
+                                       les copies d'une autre machine, perdue")]
     Disque {
         /// Action ; sans elle, la liste des disques.
         #[command(subcommand)]
@@ -721,6 +723,10 @@ impl Commande {
                 // Un serveur entier remplacé, 2 parts contre toutes les copies :
                 // le démon les refuse aussi à distance.
                 | Commande::Restaurer { machine: true, .. }
+                | Commande::Disque {
+                    action: Some(DisqueAction::Rendre { .. }),
+                    ..
+                }
                 | Commande::Sauvegarde {
                     action: Some(SauvegardeAction::Cle { .. }),
                     ..
@@ -1011,6 +1017,28 @@ pub enum DisqueAction {
         #[arg(value_name = "NOM")]
         nom: ruche_core::Name,
     },
+    /// Rend le dépôt qu'une autre machine a rempli ici, tel qu'il était à une date.
+    ///
+    /// Pour quand cette autre machine est perdue, ou piratée. Se lance sur celle qui a le
+    /// disque, même si Ruche n'y tourne pas. Rien ne change dans le dépôt : tout ce qui
+    /// était arrivé avant la date est recopié dans un dossier vide, même ce qui a été
+    /// effacé depuis moins de 30 jours. Le contenu reste chiffré.
+    #[command(after_help = "Exemples :
+  sudo ruche disque rendre /mnt/disque2/machine-2-1 --vers /mnt/usb/perdu
+  sudo ruche disque rendre /mnt/disque2/machine-2-1 --vers /mnt/usb/perdu --avant 2026-12-20
+
+Ensuite, sur le serveur neuf : `sudo ruche restaurer --machine --depuis /mnt/usb/perdu`.")]
+    Rendre {
+        /// Dossier du dépôt : `machine-<numéro>-<n>`, dans le dossier du disque.
+        #[arg(value_name = "DÉPÔT", value_hint = clap::ValueHint::DirPath)]
+        depot: PathBuf,
+        /// Dossier d'arrivée, vide ou à créer.
+        #[arg(long, value_name = "DOSSIER", value_hint = clap::ValueHint::DirPath)]
+        vers: PathBuf,
+        /// Rien de ce qui est arrivé après cette date, à l'heure d'ici.
+        #[arg(long, value_name = "DATE", value_parser = rendu::lire_date)]
+        avant: Option<u64>,
+    },
 }
 
 /// Actions sur les sauvegardes.
@@ -1259,6 +1287,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(SauvegardeAction::Cle {
                 depuis: Some(_), ..
             }),
+            ..
+        }
+        | Commande::Disque {
+            action: Some(DisqueAction::Rendre { .. }),
             ..
         }
         | Commande::Restaurer { machine: true, .. } => return None,

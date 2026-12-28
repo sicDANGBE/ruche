@@ -932,7 +932,7 @@ impl Coffre {
             Some(h) => {
                 let but = depuis.avant.map_or(But::Lire, But::Avant);
                 let muet = self.delais.muet;
-                let vers = self.ouvrir_loin(h, &d.name, source.numero, but, muet);
+                let vers = self.ouvrir_loin(h, d, source.numero, but, muet);
                 Some(vers.await?)
             }
             None => None,

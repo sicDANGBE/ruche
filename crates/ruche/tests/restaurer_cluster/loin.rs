@@ -1,6 +1,6 @@
 //! De vraies machines copient sur le disque d'une autre, par le vrai lien.
 
-use super::deux::{DONNEES, disque_sur, garnir};
+use super::deux::{DONNEES, declarer, disque_sur, garnir};
 use super::*;
 
 const VERS: &str = "[sauvegarde]\nvers = [\"loin\"]\n";
@@ -128,4 +128,51 @@ fn a_service_comes_back_from_another_machine() {
         bon(&o);
         assert_eq!(std::fs::read_to_string(&page).unwrap(), "bonjour");
     }
+    // Sans aucun démon, la machine qui a le disque rend le dépôt.
+    let vers = d.path().join("rendu");
+    let rendre = |avant: &[&str]| {
+        let mut c = bin();
+        c.args(["disque", "rendre"])
+            .arg(dd.path().join("machine-1-1"));
+        c.arg("--vers").arg(&vers).args(avant).output().unwrap()
+    };
+    let o = rendre(&["--avant", "2020-01-01"]);
+    assert!(
+        !o.status.success() && err(&o).contains("à cette date"),
+        "{}",
+        err(&o)
+    );
+    assert!(bon(&rendre(&[])).contains("✓"));
+    assert!(vers.join("config").exists() && vers.join("ruche.cle").exists());
+    assert!(!rendre(&[]).status.success(), "par-dessus un autre");
+}
+
+/// Un témoin porte le disque : il range, il rend, et n'a toujours aucune clé.
+#[test]
+fn a_witness_holds_copies_it_cannot_read() {
+    if sans_root() {
+        return;
+    }
+    let d = Ext4::new();
+    let dd = tempfile::tempdir_in("/dev/shm").unwrap();
+    let (a, b) = duo(&d.path());
+    a.ok(&["node", "add", "ionos", &b.carte(&[]), "--temoin"]);
+    b.ok(&["join", &a.carte(&[])]);
+    jusqua("cluster relié", || {
+        a.presentes() == 2 && b.presentes() == 2
+    });
+    a.appliquer(MAISON);
+    disque_sur(&a, "loin", "ionos", dd.path());
+    let dit = declarer(&a, &service("web", None, &format!("{DONNEES}{VERS}")));
+    assert!(!dit.contains("W024"), "{dit}");
+    garnir(&a, "web", "bonjour");
+    bon(&avec_parts(&a, &["unlock"], &a));
+    let dit = a.ok(&["sauvegarde", "lancer"]);
+    assert!(dit.contains("✓ maison/web → loin"), "{dit}");
+    assert_eq!(depots(dd.path()), ["machine-1-1"]);
+    let page = a.data.join("volumes/maison_web/donnees/page");
+    std::fs::write(&page, "gribouillis").unwrap();
+    bon(&restaurer(&a, &["web", "-n", "maison"]));
+    assert_eq!(std::fs::read_to_string(&page).unwrap(), "bonjour");
+    refuse(&avec_parts(&b, &["sauvegarde", "cle"], &a), "R1717");
 }

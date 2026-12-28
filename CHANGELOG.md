@@ -58,8 +58,14 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   À chaque changement de Ruche, une machine est détruite puis remontée depuis son disque.
 - Dans un cluster, chaque machine copie ses services vers ses propres disques, et nomme ceux des
   autres. Ce qu'un témoin porte n'est pas sauvegardé, et `ruche status` le dit. `ruche apply` prévient
-  (`W0248`) si `vers` nomme un disque d'une autre machine.
+  (`W0248`) si `vers` nomme le disque d'une machine absente du cluster.
   [Référence](docs/reference-sauvegarde.md#dans-un-cluster).
+- **Copier sur le disque d'une autre machine du cluster** : nommez-le dans `vers`. Une machine piratée ne
+  peut pas y détruire ses anciennes copies : ce qu'elle efface reste 30 jours chez l'autre, et
+  `ruche restaurer --avant <date>` retrouve tout ce qui y était arrivé. Un témoin peut porter le disque, et
+  n'en lit rien. Le débit laisse la moitié du lien aux sites (`debit_max`), et une machine prend au plus
+  la moitié du disque (`part_max`). `ruche disque rendre` rend les copies d'une machine perdue.
+  [Référence](docs/reference-sauvegarde.md#sur-le-disque-dune-autre-machine).
 - **Les vieilles copies partent seules** : Ruche garde 7 jours, 4 semaines et 6 mois de copies pour
   chaque service, et toujours la dernière complète. Ce qu'il retire reste 30 jours dans la `corbeille`
   du dépôt et peut être remis. Si une copie rétrécit de plus de moitié, plus rien n'est retiré pour ce

@@ -3,13 +3,15 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU64};
 use std::task::{Context, Poll};
 
 use ruche_api::Tuyau;
 use ruche_lien::{ClePublique, Identite, Machine, Role};
 use ruche_state::{Forme, Registre};
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
+};
 
 use super::super::loin::{Receveur, Route};
 use super::restaurer::{accepter, demande, suite};
@@ -27,7 +29,26 @@ struct Lien {
     reste: Arc<AtomicI64>,
     absente: AtomicBool,
     ouverts: AtomicUsize,
+    /// Le fil, qui ne porte qu'une chose à la fois, et ses octets par seconde ; 0 : sans
+    /// limite.
+    fil: Arc<tokio::sync::Mutex<()>>,
+    porte: AtomicU64,
 }
+
+/// Fait passer par le fil ce qui va de `ici` à `la`.
+async fn fil(mut ici: impl AsyncRead + Unpin, mut la: impl AsyncWrite + Unpin, l: Fil) {
+    let mut b = vec![0; 64 << 10];
+    while let Ok(n @ 1..) = ici.read(&mut b).await {
+        let _tour = l.0.lock().await;
+        tokio::time::sleep(Duration::from_secs_f64(n as f64 / l.1 as f64)).await;
+        if la.write_all(&b[..n]).await.is_err() {
+            return;
+        }
+    }
+    let _ = la.shutdown().await;
+}
+
+struct Fil(Arc<tokio::sync::Mutex<()>>, u64);
 
 struct Bout(DuplexStream, Arc<AtomicI64>);
 
@@ -86,6 +107,18 @@ impl Route for Lien {
             self.ouverts.fetch_add(1, SeqCst);
             let (ici, la) = duplex(64 << 10);
             let de = self.de.lock().unwrap().clone();
+            let porte = self.porte.load(SeqCst);
+            let la = match porte {
+                0 => la,
+                _ => {
+                    let (nous, bout) = duplex(64 << 10);
+                    let ((r1, w1), (r2, w2)) = (tokio::io::split(la), tokio::io::split(nous));
+                    let l = || Fil(self.fil.clone(), porte);
+                    tokio::spawn(fil(r1, w2, l()));
+                    tokio::spawn(fil(r2, w1, l()));
+                    bout
+                }
+            };
             tokio::spawn(self.la_bas.clone().tenir(de, demande, Box::new(la)));
             Ok(Box::new(Bout(ici, self.reste.clone())) as Box<dyn Tuyau>)
         })
@@ -111,6 +144,14 @@ struct Deux {
     lien: Arc<Lien>,
 }
 
+async fn declarer(e: &Essais, dossier: &Path, fin: &str) {
+    let dossier = dossier.display();
+    e.poser(&format!(
+        "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"loin\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"pc\"\ndossier = \"{dossier}\"\nusage = \"sauvegarde\"\n{fin}",
+    ))
+    .await;
+}
+
 /// Met cette machine, qui a le numéro 1, dans un cluster avec une autre.
 async fn relier(e: &Essais, moi: &str, autre: &str) -> Registre {
     let cle = Identite::ouvrir(e.env.dir.path()).unwrap().cle();
@@ -125,16 +166,19 @@ async fn relier(e: &Essais, moi: &str, autre: &str) -> Registre {
 }
 
 impl Deux {
+    /// Déclare le disque sur les deux, avec ces lignes de plus.
+    async fn disque(&self, fin: &str) {
+        for e in [&self.a, &self.b] {
+            declarer(e, self.b.disque.path(), fin).await;
+        }
+    }
+
     async fn new() -> Deux {
         let (a, b) = (Essais::new().await, Essais::new().await);
         relier(&a, "ici", "pc").await;
         let r = relier(&b, "pc", "ici").await;
         for e in [&a, &b] {
-            let dossier = b.disque.path().display();
-            e.poser(&format!(
-                "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"loin\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"pc\"\ndossier = \"{dossier}\"\nusage = \"sauvegarde\"\n",
-            ))
-            .await;
+            declarer(e, b.disque.path(), "").await;
         }
         let lien = Arc::new(Lien {
             la_bas: b.coffre.clone(),
@@ -142,6 +186,8 @@ impl Deux {
             reste: Arc::new(AtomicI64::new(TOUJOURS)),
             absente: false.into(),
             ouverts: 0.into(),
+            fil: Arc::default(),
+            porte: 0.into(),
         });
         let route: std::sync::Weak<Lien> = Arc::downgrade(&lien);
         a.coffre.relier(route);
@@ -315,7 +361,6 @@ impl Deux {
     /// Ce que ferait une source piratée, par le lien.
     async fn jeter_tout(&self) {
         use ruche_coffre::distant::Requete;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let q = json!({ "disque": "loin", "numero": 1, "but": "Copier" });
         let mut flux = self.lien.ouvrir(2, q.to_string().into()).await.unwrap();
         let mut noms = vec![];
@@ -352,4 +397,99 @@ fn walk(d: &Path) -> Vec<PathBuf> {
         }
     }
     v
+}
+
+/// Pendant une longue copie, le fil est libre au moins la moitié du temps, une fois mesuré.
+/// Avec `debit_max`, dès le premier octet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sites_stay_fast_during_a_copy() {
+    let d = Deux::new().await;
+    let porte = 20 << 20;
+    d.lien.porte.store(porte, SeqCst);
+    // Un site qui veut passer trouve-t-il le fil libre ? À compter de `apres` octets.
+    let regarder = async |apres: u64| {
+        let (mut libre, mut vus) = (0, 0);
+        loop {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            if arrives(&d.depot()) >= apres {
+                vus += 1;
+                libre += u32::from(d.lien.fil.try_lock().is_ok());
+            }
+            if arrives(&d.depot()) >= apres + (40 << 20) {
+                return f64::from(libre) / f64::from(vus);
+            }
+        }
+    };
+    std::fs::write(d.page(), hasard(80 << 20)).unwrap();
+    let (fait, libre) = tokio::join!(d.a.copier("site"), regarder(17 << 20));
+    fait.unwrap();
+    assert!(libre > 0.4, "sans réglage : {libre}");
+
+    d.disque("debit_max = \"5Mi\"\npart_max = 95\n").await;
+    let la = arrives(&d.depot());
+    std::fs::write(d.page(), hasard(20 << 20)).unwrap();
+    let debut = std::time::Instant::now();
+    d.a.copier("site").await.unwrap();
+    let dure = debut.elapsed().as_secs_f64();
+    assert!(
+        dure > 3.5 && arrives(&d.depot()) > la + (19 << 20),
+        "{dure}"
+    );
+
+    // Restaurer n'attend pas.
+    d.lien.porte.store(0, SeqCst);
+    let debut = std::time::Instant::now();
+    assert_eq!(d.restaurer(None).await.1, 0);
+    assert!(debut.elapsed().as_secs_f64() < dure);
+}
+
+/// Octets des paquets déjà rangés.
+fn arrives(depot: &Path) -> u64 {
+    let Ok(dossiers) = std::fs::read_dir(depot.join("data")) else {
+        return 0;
+    };
+    let fichiers = dossiers.flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap());
+    fichiers
+        .map(|f| f.unwrap().metadata().map_or(0, |m| m.len()))
+        .sum()
+}
+
+/// La source est perdue : la machine qui a le disque rend son dépôt, d'aujourd'hui ou
+/// d'avant, et restic le lit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receiver_gives_the_repository_back_without_the_source() {
+    use super::super::rendre::commande;
+    let d = Deux::new().await;
+    d.a.copier("site").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let avant = maintenant();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    d.jeter_tout().await;
+    let vers = tempfile::tempdir().unwrap();
+    let mot = d.a.mot().await;
+    let bien = |c: std::process::ExitCode| {
+        format!("{c:?}") == format!("{:?}", std::process::ExitCode::SUCCESS)
+    };
+    let perdu = vers.path().join("perdu");
+    assert!(bien(commande(&d.depot(), &perdu, Some(avant))));
+    d.a.restic(&perdu, &mot, &["check", "--read-data"]);
+    let rendu = tempfile::tempdir().unwrap();
+    let la = rendu.path().to_str().unwrap();
+    d.a.restic(&perdu, &mot, &["restore", "latest", "--target", la]);
+    let page = walk(rendu.path()).into_iter().find(|p| p.ends_with("page"));
+    assert_eq!(std::fs::read(page.unwrap()).unwrap(), b"bonjour");
+    // Jamais par-dessus autre chose, ni dans le dépôt, ni un dépôt vide.
+    assert!(!bien(commande(&d.depot(), &perdu, Some(avant))));
+    assert!(!bien(commande(&d.depot(), &d.depot().join("ici"), None)));
+    assert!(!bien(commande(
+        &d.depot(),
+        &vers.path().join("rien"),
+        Some(1_000_000)
+    )));
+    assert!(!vers.path().join("rien").exists());
+    assert!(!bien(commande(
+        d.b.disque.path(),
+        &vers.path().join("rien"),
+        None
+    )));
 }

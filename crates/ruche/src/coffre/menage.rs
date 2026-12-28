@@ -624,8 +624,7 @@ impl Coffre {
         }
         let porte = match &voisine {
             Some(h) => {
-                let vers =
-                    self.ouvrir_loin(h, &d.name, acces.numero, But::Menage, self.delais.muet);
+                let vers = self.ouvrir_loin(h, d, acces.numero, But::Menage, self.delais.muet);
                 Some(vers.await?)
             }
             None => None,

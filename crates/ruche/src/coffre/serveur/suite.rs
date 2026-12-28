@@ -763,5 +763,7 @@ fn sans_nom(s: &Source) -> DisqueSpec {
         },
         defaut: false,
         quand: None,
+        debit_max: None,
+        part_max: None,
     }
 }

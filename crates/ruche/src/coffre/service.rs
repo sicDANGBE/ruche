@@ -249,6 +249,8 @@ pub struct Coffre {
     pub(super) route: OnceLock<Weak<dyn Route>>,
     /// Ce que les autres font sur les disques d'ici.
     pub(super) visites: super::recevoir::Visites,
+    /// Débit vers chaque autre machine.
+    debits: Mutex<BTreeMap<u64, Arc<super::debit::Debit>>>,
 }
 
 impl std::fmt::Debug for Coffre {
@@ -286,6 +288,7 @@ impl Coffre {
             horaires: super::horaire::Horaires::default(),
             route: OnceLock::new(),
             visites: super::recevoir::Visites::default(),
+            debits: Mutex::default(),
         })
     }
 
@@ -656,6 +659,12 @@ impl Coffre {
             .map_err(|e| Echec::new("R1723", format!("disque « {nom} » non enregistré : {e}")))
     }
 
+    /// Débit vers cette machine : tous ses disques sont au bout du même lien.
+    pub(super) fn debit(&self, machine: u64) -> Arc<super::debit::Debit> {
+        let mut d = self.debits.lock().unwrap_or_else(|e| e.into_inner());
+        d.entry(machine).or_default().clone()
+    }
+
     pub(super) fn file(&self, nom: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut f = self.files.lock().unwrap_or_else(|e| e.into_inner());
         f.entry(nom.to_owned()).or_default().clone()
@@ -825,7 +834,7 @@ impl Coffre {
         let courante = connue && fiche.numero == acces.numero;
         let porte = match &q.voisine {
             Some(h) => {
-                let vers = self.ouvrir_loin(h, disque, acces.numero, But::Copier, q.muet);
+                let vers = self.ouvrir_loin(h, q.disque, acces.numero, But::Copier, q.muet);
                 Some(vers.await?)
             }
             None => None,

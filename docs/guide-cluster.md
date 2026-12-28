@@ -109,7 +109,7 @@ node = "ionos"
 `ruche status` montre la machine de chaque service. `logs`, `restart`, `stop` et `start` marchent
 depuis n'importe quelle machine de confiance. `debug`, `load` et `restaurer` se lancent sur celle du
 service ; sinon Ruche dit laquelle (`R1529`). Les copies aussi se font sur chaque machine, vers ses
-propres disques : [sauvegarder un cluster](reference-sauvegarde.md#dans-un-cluster). Un témoin ne commande que ses propres services.
+propres disques ou ceux d'une autre : [sauvegarder un cluster](reference-sauvegarde.md#dans-un-cluster). Un témoin ne commande que ses propres services.
 
 ### Un service en appelle un autre
 

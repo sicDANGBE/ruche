@@ -89,10 +89,12 @@ changé entre-temps.
 
 ### Dans un cluster
 
-Chaque machine copie **ses** services, ceux qui y ont leurs volumes, vers **ses** disques :
+Chaque machine copie **ses** services, ceux qui y ont leurs volumes, vers **ses** disques, et vers
+[ceux d'une autre machine](#sur-le-disque-dune-autre-machine) que leur `vers` nomme :
 
-- déclarez un disque par machine, avec `defaut = true` sur chacun. Celui d'une autre machine ne
-  compte pas ; le nommer dans `vers` est signalé (`W0248`), et ses copies échouent (`R1720`) ;
+- déclarez un disque par machine, avec `defaut = true` sur chacun : un disque par défaut ne sert
+  qu'à la sienne. `vers` peut nommer celui de n'importe quelle machine du cluster ; si elle n'y est
+  pas, c'est signalé (`W0248`) et ces copies échouent (`R1720`) ;
 - écrivez l'horaire dans chacun de ces disques, ou lancez `sudo ruche sauvegarde lancer` sur chaque machine. Les services des autres sont nommés
   (`↳`), sans que ce soit un échec ;
 - `ruche restaurer`, `ruche sauvegarde lister` et `ruche sauvegarde lancer <service>` se lancent sur
@@ -101,6 +103,64 @@ Chaque machine copie **ses** services, ceux qui y ont leurs volumes, vers **ses*
   (`W0245`) et `ruche status` le disent. Gardez les services à données sur une machine de confiance ;
 - un service supprimé puis déclaré sur une autre machine y repart avec des volumes vides. Les anciens
   volumes et les copies restent sur l'ancienne machine, et plus rien ne les y copie.
+
+### Sur le disque d'une autre machine
+
+Nommez ce disque dans `vers`, en plus de celui d'ici :
+
+```toml
+[sauvegarde]
+vers = ["coffre", "chez-pc"]          # « chez-pc » : un disque de la machine « pc »
+```
+
+Rien d'autre à régler. Les octets passent par le lien du cluster, l'état de Ruche suit le même chemin,
+et `lancer`, `lister`, `restaurer` et le ménage s'emploient comme avec un disque d'ici. Un témoin peut
+porter le disque, mais n'y copie rien.
+
+**Ce qu'une machine piratée ne peut pas faire à ses anciennes copies.** Celle qui a le disque ne la
+croit pas :
+
+- elle ne voit que son dossier, `machine-<son numéro>-…`, jamais celui d'une autre ;
+- ce qu'elle efface va dans une corbeille que tient la machine qui a le disque, 30 jours comptés à
+  l'horloge de celle-ci. Elle ne peut ni la vider, ni remplacer un fichier ;
+- chaque fichier est comparé à l'empreinte qu'il annonce avant d'être rangé ;
+- elle occupe au plus la moitié du disque, corbeille comprise (`part_max`), et 5 % restent libres.
+
+**Ce que peut la machine qui a le disque.** Elle reçoit des fichiers chiffrés, et voit leur
+nombre, leur taille et leur date. Un témoin n'en a jamais la clé ; une machine de confiance déverrouillée
+peut la demander (`ruche sauvegarde cle --machine`). Elle peut aussi tout effacer, ou prétendre avoir gardé
+ce qu'elle a perdu : seule une relecture le montre. **Un pirate qui tient les deux machines efface tout**, et
+celui qui commande le cluster peut changer les réglages de ses disques : gardez aussi un disque débranché.
+
+**Revenir après un piratage**, avec une date d'avant :
+
+```sh
+sudo ruche restaurer base -n maison/site --depuis chez-pc --avant 2026-12-20
+```
+
+Compte tout ce qui était **arrivé** chez « pc » avant ce jour à 0 h, même effacé depuis ; rien de ce qui est
+arrivé après. L'heure de la machine piratée ne compte pas. Écrivez `"2026-12-20 14:30"` pour une heure.
+Vous avez 30 jours.
+
+**La machine des services est perdue**, ou sortie du cluster. Sur celle qui a le disque :
+
+```sh
+sudo ruche disque rendre /mnt/disque2/machine-2-1 --vers /mnt/usb/perdu     # --avant, au besoin
+```
+
+Le dossier rendu est un dépôt ordinaire : portez-le sur le serveur neuf et
+[remontez-le](#remonter-un-serveur-entier) avec `--depuis /mnt/usb/perdu`, ou lisez-le avec `restic`.
+`ruche restaurer --machine --depuis` prend un dossier, pas le nom d'une autre machine. Il faut la place
+d'une seconde copie, et le dépôt d'origine ne change pas. Les fichiers portent leur date d'arrivée,
+dont `--avant` se sert : si vous déplacez un dépôt vous-même, employez `cp -a`.
+
+**Le débit.** Sans réglage, Ruche mesure ce que le lien porte, puis envoie à la moitié. Pour mesurer, un
+paquet de 16 Mio part à pleine vitesse, toutes les 10 minutes au plus. `debit_max = "5Mi"` dans le disque
+fixe la limite, sans mesure. Une restauration n'est pas freinée.
+
+**Le lien se coupe.** Ruche le rouvre et continue pendant quelques minutes. Au-delà, la copie échoue
+(`R1742`) et n'est jamais dite faite. La suivante ne renvoie pas ce qui est arrivé, à 5 minutes de
+travail près. Les deux machines doivent avoir un Ruche qui sait faire : sinon `R1742` le dit.
 
 ### Bases de données
 
@@ -348,6 +408,7 @@ gardés a disparu.
 |---|---|
 | `--copie 1f3a9c2e` | une copie plus ancienne ; les numéros : `ruche sauvegarde lister` |
 | `--depuis usb` | ce disque, et lui seul |
+| `--avant 2026-12-20` | rien de plus récent ; sur [le disque d'une autre machine](#sur-le-disque-dune-autre-machine), même ce qui a été effacé depuis |
 
 - **Copie incomplète** : la commande liste ce qui manque, donne la dernière copie complète s'il y en
   a une, et demande de taper « restaurer quand même ».
@@ -537,7 +598,7 @@ mémoire, elle est alors bien trop belle.
 | À l'écran | Que faire |
 |---|---|
 | lent pour une base | plus de 10 ms par écriture, en médiane : une base y sera lente |
-| même machine que les données | si la machine brûle, ces copies aussi : ayez deux disques, et gardez-en un débranché, ailleurs. Copier vers une autre machine n'est pas encore possible |
+| même machine que les données | si la machine brûle, ces copies aussi : ayez deux disques, et gardez-en un débranché, ailleurs ; ou copiez aussi [sur une autre machine](#sur-le-disque-dune-autre-machine) |
 | ne répond plus depuis … | vérifiez le disque, son câble ou le réseau |
 | n'a pas répondu à une mesure … | il est revenu ; si cela se répète, mêmes vérifications |
 | le disque n'est pas monté, depuis … | montez-le, voir [Le bon disque](#le-bon-disque) |
@@ -657,6 +718,7 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 
 | Code | Ce qui se passe | Que faire |
 |---|---|---|
+| `W0248` | `vers` nomme le disque d'une machine absente du cluster | l'y inscrire, ou citer un autre disque |
 | `W0249` | un volume à garder n'est pas dans les copies | voir [Un volume hors des copies](#un-volume-hors-des-copies) |
 | `R1401` | les parts ne vont pas | 2 parts différentes de l'ancien serveur ; après un `ruche rekey`, les nouvelles, mais **celles d'avant** si le disque n'a reçu aucune copie depuis |
 | `R1529` | ce service est sur une autre machine | lancer la même commande sur celle que nomme le message |
@@ -703,3 +765,4 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1739` | ce serveur porte une restauration abandonnée | `sudo ruche uninstall --effacer-donnees`, puis `sudo ruche install` |
 | `R1740` | le ménage attend : quelqu'un se sert du dépôt | rien : il réessaie |
 | `R1741` | le ménage refuse : quelque chose ne se lit pas, ou la date a sauté | voir [Quand le ménage refuse](#quand-le-ménage-refuse) |
+| `R1742` | l'autre machine, qui a le disque ou qui copie sur celui d'ici, ne répond pas ou plus | `ruche node` ; relancer, ou attendre la copie suivante : ce qui est arrivé ne sera pas renvoyé |

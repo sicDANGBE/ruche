@@ -2,6 +2,7 @@
 
 pub mod banc;
 pub mod cle;
+mod debit;
 mod etat;
 pub mod generation;
 pub mod horaire;
@@ -14,6 +15,7 @@ mod menage;
 pub mod mesure;
 pub mod processus;
 pub mod recevoir;
+pub mod rendre;
 pub mod reprise;
 mod restaurer;
 pub mod serveur;
