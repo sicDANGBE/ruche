@@ -467,6 +467,17 @@ pub(crate) const SERVICE: &[Field] = &[
         "Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » : [les activer](guide-installation.md#limiter-la-taille-des-volumes).",
     ]),
     section(
+        "containers",
+        Optional,
+        "Conteneurs ajoutés à côté du principal, 5 au plus. Ils tournent sur la même machine, et chacun joint les autres par `localhost`. Ils servent à ce qui ne vit pas séparément : un cache local, un envoi de journaux. Une application et sa base restent deux services.",
+        &[section("<nom>", Optional, "Un conteneur ajouté, sous le nom de votre choix.", SERVICE_CONTAINER)],
+    )
+    .notes(&[
+        "Les conteneurs ajoutés démarrent avant le principal et s'arrêtent après lui. L'un d'eux tombe : il est relancé seul. Le changer remplace l'instance entière.",
+        "Chacun garde son image, ses limites, sa racine en lecture seule et ses secrets. Il ne voit un volume du service que s'il le demande. Leur mémoire s'ajoute à celle du service.",
+        "Les `porte`, les sondes, `ruche exec` et `ruche debug` ne s'adressent qu'au conteneur principal. `ruche logs` les montre tous.",
+    ]),
+    section(
         "load",
         Optional,
         "La commande qui reçoit, sur son entrée standard, ce qu'envoie `ruche load <service>`.",
@@ -687,6 +698,88 @@ pub(crate) const SERVICE_VOLUME: &[Field] = &[
         Optional,
         "\"5Gi\"",
         "taille maximale, au moins `1Mi`. Sans elle, le volume peut remplir tout l'espace de Ruche.",
+    ),
+];
+
+pub(crate) const SERVICE_CONTAINER: &[Field] = &[
+    field(
+        "image",
+        Type::Image,
+        Required,
+        "\"docker.io/library/redis@sha256:0000000000000000000000000000000000000000000000000000000000000000\"",
+        "image et son empreinte, soumise aux mêmes contrôles que celle du service",
+    ),
+    field(
+        "cpu",
+        Type::Cpu,
+        Required,
+        "\"200m\"",
+        "temps de processeur au plus",
+    ),
+    field(
+        "memory",
+        Type::Size,
+        Required,
+        "\"64Mi\"",
+        "mémoire au plus. S'il la dépasse, lui seul est arrêté, puis relancé.",
+    ),
+    field(
+        "probe_tcp",
+        Type::Port,
+        Optional,
+        "6379",
+        "port qui répond quand il est prêt : le principal l'attend pour démarrer. Sans lui, le principal part dès que ce conteneur tourne.",
+    ),
+    field(
+        "command",
+        Type::Command,
+        Optional,
+        "[\"/usr/bin/envoi\"]",
+        "programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image",
+    ),
+    field(
+        "args",
+        Type::Command,
+        Optional,
+        "[\"redis-server\", \"--save\", \"\"]",
+        "remplace le `CMD` de l'image",
+    ),
+    field(
+        "tmpfs",
+        Type::TextList,
+        Optional,
+        "[\"/data\"]",
+        "dossiers en mémoire où il peut écrire, 64 Mio au plus chacun",
+    ),
+    section(
+        "env",
+        Optional,
+        "Ses variables d'environnement. Celles du principal ne lui sont pas données.",
+        SERVICE_ENV,
+    ),
+    section(
+        "secrets",
+        Optional,
+        "Ses secrets, en fichiers.",
+        SERVICE_SECRETS,
+    ),
+    section(
+        "volumes",
+        Optional,
+        "Volumes du service qu'il voit aussi.",
+        &[field(
+            "<nom>",
+            Type::Text,
+            Optional,
+            "\"/data\"",
+            "chemin où il voit ce volume, déclaré par `[volumes.<nom>]`",
+        )],
+    ),
+    section(
+        "configs",
+        Optional,
+        "Ses fichiers de réglages, pris dans des objets `config`.",
+        SERVICE_CONFIGS,
     ),
 ];
 
@@ -1247,13 +1340,15 @@ pub static NOTIONS: [Notion; 3] = [
 ];
 
 /// Autres mots de Kubernetes, et où en lire l'équivalent.
-const FROM_KUBE: [(&str, &str); 8] = [
+const FROM_KUBE: [(&str, &str); 10] = [
     ("emptyDir", "service.tmpfs"),
     ("livenessProbe", "service.probe"),
     ("readinessProbe", "service.probe"),
     ("startupProbe", "service.demarrage"),
     ("limits", "service.resources"),
     ("container", "instance"),
+    ("sidecar", "service.containers"),
+    ("initContainer", "service.containers"),
     ("PVC", "volume"),
     ("PV", "volume"),
 ];

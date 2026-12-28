@@ -253,6 +253,58 @@ Un volume qui dépasse déjà la taille demandée reste **sans plafond**, pour n
 
 Il faut un disque avec quotas. Sinon `ruche status` affiche « taille non imposée » : [les activer](guide-installation.md#limiter-la-taille-des-volumes).
 
+### `[containers.<nom>]`
+
+Conteneurs ajoutés à côté du principal, 5 au plus. Ils tournent sur la même machine, et chacun joint les autres par `localhost`. Ils servent à ce qui ne vit pas séparément : un cache local, un envoi de journaux. Une application et sa base restent deux services.
+
+Les conteneurs ajoutés démarrent avant le principal et s'arrêtent après lui. L'un d'eux tombe : il est relancé seul. Le changer remplace l'instance entière.
+
+Chacun garde son image, ses limites, sa racine en lecture seule et ses secrets. Il ne voit un volume du service que s'il le demande. Leur mémoire s'ajoute à celle du service.
+
+Les `porte`, les sondes, `ruche exec` et `ruche debug` ne s'adressent qu'au conteneur principal. `ruche logs` les montre tous.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `image` | image | obligatoire | image et son empreinte, soumise aux mêmes contrôles que celle du service |
+| `cpu` | CPU | obligatoire | temps de processeur au plus |
+| `memory` | taille | obligatoire | mémoire au plus. S'il la dépasse, lui seul est arrêté, puis relancé. |
+| `probe_tcp` | port | aucun | port qui répond quand il est prêt : le principal l'attend pour démarrer. Sans lui, le principal part dès que ce conteneur tourne. |
+| `command` | commande | aucun | programme et arguments lancés à la place de l'`ENTRYPOINT` de l'image |
+| `args` | commande | aucun | remplace le `CMD` de l'image |
+| `tmpfs` | liste de textes | aucun | dossiers en mémoire où il peut écrire, 64 Mio au plus chacun |
+
+### `[containers.<nom>.env]`
+
+Ses variables d'environnement. Celles du principal ne lui sont pas données.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<NOM>` | texte ou secret | aucun | valeur de la variable `NOM`. `NOM = { secret = "db-password" }` y place un secret, avec un avertissement, car l'environnement d'un processus se lit plus facilement qu'un fichier. |
+
+### `[containers.<nom>.secrets]`
+
+Ses secrets, en fichiers.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | fichier où l'application lit ce `secret` du même namespace, directement dans `/run/secrets/` |
+
+### `[containers.<nom>.volumes]`
+
+Volumes du service qu'il voit aussi.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | chemin où il voit ce volume, déclaré par `[volumes.<nom>]` |
+
+### `[containers.<nom>.configs]`
+
+Ses fichiers de réglages, pris dans des objets `config`.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `<nom>` | texte | aucun | dossier où poser les fichiers de cette `config`, hors des volumes, des `tmpfs` et de `/tmp`, `/run`, `/dev`, `/proc`, `/sys` |
+
 ### `[load]`
 
 La commande qui reçoit, sur son entrée standard, ce qu'envoie `ruche load <service>`.
