@@ -47,6 +47,21 @@ redémarre. Un blanc dans une courbe est un moment où le service ne tournait pa
 reste vide si la [taille des volumes](guide-installation.md#limiter-la-taille-des-volumes) n'est pas
 imposée. Pour garder des mois de mesures, `--json` peut alimenter un autre outil.
 
+## Toutes les machines à la fois
+
+Quand des machines sont [reliées](guide-cluster.md), une seule suffit pour les voir toutes :
+
+- `sudo ruche doctor --cluster` examine celle-ci, puis demande à chacune son propre examen. Ce
+  qu'une autre machine dit est affiché, jamais ses remèdes : piratée, elle pourrait vous dicter une
+  commande. Lancez `sudo ruche doctor` sur la machine en cause.
+- `sudo ruche test reseau --cluster` fait joindre les sites de cette machine par les autres, comme
+  un visiteur. Une machine placée ailleurs, par exemple un VPS, dit ce que votre box cache.
+- `sudo ruche monitor` montre aussi le CPU, la mémoire et les problèmes en cours des autres.
+
+Un témoin répond aux autres machines, mais n'apprend d'elles qu'un mot : rien à signaler,
+avertissement ou problème. Une machine absente est dite absente, sans attente. Une machine qui a une
+version plus ancienne de Ruche ne sait pas répondre.
+
 ## Disque en panne
 
 Codes `R1601`, `W1601` (erreurs vieilles de plus d'un jour), `R1606` et `W1606` (le disque annonce
@@ -152,7 +167,7 @@ services :
 3. vers les registres d'images de vos namespaces et vers Let's Encrypt, sans rien leur demander.
 
 Aucun autre service d'Internet n'est interrogé. Il ne peut donc pas dire si un site est joignable de
-partout : seulement ce que cette machine voit.
+partout : seulement ce que cette machine voit. Avec `--cluster`, vos autres machines essaient aussi.
 
 - `R1622` : deux conteneurs d'un même projet ne se joignent pas. Un pare-feu les coupe, et l'essai
   dit lequel quand il le reconnaît.
@@ -161,6 +176,8 @@ partout : seulement ce que cette machine voit.
 - `R1627` : l'adresse est la bonne, mais la réponse n'est pas celle de Ruche.
 - `W1622` : le site ne répond pas depuis cette machine. Beaucoup de box refusent qu'une machine passe
   par sa propre adresse publique : essayez depuis un téléphone en 4G avant de chercher plus loin.
+- `R1629` : le site ne répond ni d'ici, ni depuis une machine du cluster placée ailleurs. Vos
+  visiteurs n'y arrivent donc pas non plus : renvoyez le port 443 vers la bonne machine.
 - `W1624` : un registre ou Let's Encrypt ne répond pas. `R1628` : la machine ne traduit plus aucun nom.
 
 ## Ruche lui-même

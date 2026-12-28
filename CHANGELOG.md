@@ -88,6 +88,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `sudo ruche monitor` montre en direct ce que consomment la machine et chaque service (CPU,
   mémoire, volumes, trafic, relances), avec leurs courbes sur 24 h.
   [Guide](docs/guide-sante.md#suivre-la-consommation).
+- `sudo ruche doctor --cluster` examine toutes les machines reliées depuis une seule, et
+  `sudo ruche test reseau --cluster` fait joindre vos sites par les autres, comme un visiteur.
+  [Guide](docs/guide-sante.md#toutes-les-machines-à-la-fois).
 - **Envoyer tout un dossier d'un coup, ou rien** : `ruche apply -f maison --ensemble maison`.
   Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
   `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est
