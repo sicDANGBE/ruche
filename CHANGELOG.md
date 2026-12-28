@@ -141,6 +141,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `ruche doctor` ne se plaint plus d'un programme qui tient le même port à une autre adresse.
 - Une nouvelle version qui s'arrête à chaque lancement est abandonnée, et l'ancienne reprend. Un
   service à volume restait alors éteint.
+- `ruche install --admin` pouvait s'arrêter sur « identité de la machine », quand le démon créait
+  cette identité au même instant.
 - `ruche apply` sur une machine qui reçoit encore l'état du cluster attend 5 secondes au plus, puis
   demande de relancer (`R1535`). Il pouvait placer un service sans savoir où il tourne déjà.
 
