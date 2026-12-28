@@ -547,6 +547,7 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                     "verrouille": ctx.sealer.is_locked() && !ctx.sealer.temoin(),
                     "manque": ctx.sealer.manque(),
                     "reprise": ctx.sealer.reprise(),
+                    "entree": ctx.operator.entree(),
                     "sauvegarde": ctx.noeuds.sauvegarde(),
                     "remplacee": ctx.sauvegardes.remplacee() || ctx.disques.remplacee(),
                     "exposes": crate::secret::exposed(ctx, id),

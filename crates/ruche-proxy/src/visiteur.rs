@@ -14,7 +14,7 @@ const SIGNATURE: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
 const TAILLE: usize = 536;
 
 /// Ce qu'une machine accepte de l'extérieur.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entree {
     /// Faux : cachée, elle ne sert que le réseau privé et les autres machines.
     pub exposee: bool,

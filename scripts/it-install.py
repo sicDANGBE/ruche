@@ -9,7 +9,7 @@ réinstalle puis efface, avec un service qui tourne et un volume chiffré.
 Demande python3-pexpect, busybox et systemd.
 """
 
-import functools
+import base64
 import glob
 import gzip
 import hashlib
@@ -37,6 +37,8 @@ CONF = "/etc/systemd/system/ruche.service.d/reglages.conf"
 PORT, REGISTRE = 8099, 8098
 # La version que `ruche update` trouve, et ses fichiers.
 DERNIERE, SUIVANTE = "v99.0.0", "/root/ruche-suivante"
+# Secondes passées sans `ruche` ; 60 pour un essai plus long.
+ABSENCE = int(os.environ.get("ABSENCE", "15"))
 # Des runners de GitHub tiennent déjà 127.0.0.2:443 : écouter partout y est impossible.
 HTTPS = "--https 127.0.0.1:443"
 UNE_LIGNE = (
@@ -118,7 +120,7 @@ def servir(dossier):
 
 def registre():
     """Registre d'une seule image : busybox et ses bibliothèques."""
-    busybox = next(p for p in ("/usr/lib/initramfs-tools/bin/busybox", "/bin/busybox") if os.path.exists(p))
+    busybox = next(p for p in ("/bin/busybox", "/usr/lib/initramfs-tools/bin/busybox") if os.path.exists(p))
     fichiers = {"bin/busybox": busybox}
     ldd = subprocess.run(["ldd", busybox], capture_output=True, text=True, check=False).stdout
     for lib in re.findall(r"(/\S+) \(0x", ldd):
@@ -178,31 +180,46 @@ def verrouille():
     return json.loads(sh("ruche status --json"))["verrouille"]
 
 
-def objets(image):
-    os.makedirs("/tmp/objets", exist_ok=True)
-    tete = 'api = "ruche/v1"\n'
-    for nom, texte in {
-        "1.toml": 'kind = "namespace"\nname = "a"\nnamespace = "plateforme"\nregistres = ["essai.local"]\ndomaines = ["essai.test"]\n[images]\nniveau = "compat"\n',
-        "2.toml": 'kind = "namespace"\nname = "b"\nnamespace = "a"\n',
-        "3.toml": f'''kind = "service"
-name = "temoin"
+# Un site, avec une réponse qui dure plus longtemps que l'absence de `ruche`.
+SITE = f"""cd /tmp; /bin/busybox mkdir -p w/cgi-bin; echo ok > w/f
+{{
+  echo '#!/bin/busybox sh'
+  echo 'printf "Content-Type: text/plain\\r\\n\\r\\n"'
+  echo 'for i in $(/bin/busybox seq {ABSENCE + 8}); do /bin/busybox dd if=/dev/zero bs=64k count=1 2>/dev/null; /bin/busybox sleep 1; done'
+}} > w/cgi-bin/long
+/bin/busybox chmod 755 w/cgi-bin/long
+exec /bin/busybox httpd -f -p 8080 -h /tmp/w"""
+# Joint le site par son nom, sans cesse, et note ce qu'il obtient.
+VOISIN = "while :; do /bin/busybox wget -T 3 -qO- http://site:8080/f || echo perdu; /bin/busybox sleep 1; done > /tmp/vu 2>/dev/null"
+
+
+def service(nom, image, script, suite):
+    return f'''kind = "service"
+name = "{nom}"
 namespace = "a/b"
-ports = [8000]
-args = ["sh", "-c", "echo lancement >> /data/f; while read l; do echo $l; done < /data/f; exec /bin/busybox sleep 100000"]
+args = {json.dumps(["sh", "-c", script])}
 [image]
 ref = "{image}"
 [resources]
 cpu = "100m"
 memory = "32Mi"
-[probe]
-exec = ["/bin/busybox", "true"]
-interval = "1s"
-[volumes.data]
-path = "/data"
-size = "64Mi"
-''',
-        # Sans certificat dans cet essai, seule la redirection répond, si la route est connue.
-        "4.toml": 'kind = "porte"\nname = "site"\nnamespace = "a/b"\n[ecoute]\ntype = "https"\nhote = "essai.test"\nchemin = "/"\nhttp = "redirection"\n[vers]\nservice = "temoin"\nport = 8000\n',
+{suite}'''
+
+
+def objets(image):
+    os.makedirs("/tmp/objets", exist_ok=True)
+    tete = 'api = "ruche/v1"\n'
+    sonde = '[probe]\nexec = ["/bin/busybox", "true"]\ninterval = "1s"\n'
+    temoin = "echo lancement >> /data/f; while read l; do echo $l; done < /data/f; exec /bin/busybox sleep 100000"
+    for nom, texte in {
+        # Pas de certificat dans cet essai : le site répond aussi sans chiffrer.
+        "0.toml": 'kind = "policy"\nname = "serveur"\nnamespace = "plateforme"\nhsts = false\n',
+        "1.toml": 'kind = "namespace"\nname = "a"\nnamespace = "plateforme"\nregistres = ["essai.local"]\ndomaines = ["essai.test"]\n[images]\nniveau = "compat"\n',
+        "2.toml": 'kind = "namespace"\nname = "b"\nnamespace = "a"\n',
+        "3.toml": service("temoin", image, temoin, sonde + '[volumes.data]\npath = "/data"\nsize = "64Mi"\n'),
+        "4.toml": service("site", image, SITE, '[probe]\nhttp = "/f"\nport = 8080\n').replace("args", "ports = [8080]\nargs", 1),
+        "5.toml": service("voisin", image, VOISIN, sonde),
+        "6.toml": 'kind = "porte"\nname = "site"\nnamespace = "a/b"\n[ecoute]\ntype = "https"\nhote = "essai.test"\nchemin = "/"\nhttp = "clair"\n[vers]\nservice = "site"\nport = 8080\n',
     }.items():
         with open(f"/tmp/objets/{nom}", "w", encoding="utf-8") as f:
             f.write(tete + texte)
@@ -215,7 +232,7 @@ def lancements():
 
 def pret():
     s = json.loads(sh("ruche status --json"))["services"]
-    return any(i["etat"] == "prête" for x in s for i in x["instances"])
+    return all(any(i["etat"] == "prête" for i in x["instances"]) for x in s)
 
 
 def taille_imposee():
@@ -258,8 +275,14 @@ def ouvert(voulu=True):
     return r.returncode == 0 and json.loads(r.stdout)["verrouille"] != voulu
 
 
-def demon():
-    return int(sh("systemctl show -p MainPID --value ruche"))
+def demon(service="ruche"):
+    return int(sh(f"systemctl show -p MainPID --value {service}"))
+
+
+def planter_entree():
+    avant = demon("ruche-entree")
+    sh(f"kill -KILL {avant}")
+    attendre("entrée relancée", lambda: demon("ruche-entree") not in (0, avant), 30)
 
 
 def planter(signal="KILL"):
@@ -284,7 +307,8 @@ def visiter(port, geste):
             c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
             c.request("GET", "/f", headers={"Host": "essai.test"})
             r = c.getresponse()
-            quoi = "" if r.status == 301 else f"code {r.status}"
+            lu = r.read()
+            quoi = "" if r.status == 200 and lu == b"ok\n" else f"code {r.status}"
         except (OSError, http.client.HTTPException) as e:
             quoi = repr(e)
         vus.append((debut, time.time() - debut, quoi))
@@ -310,19 +334,111 @@ def visiter(port, geste):
     return rates
 
 
+def lire_part(texte):
+    brut = texte.removeprefix("RUCHE1-").replace("-", "")
+    return base64.b32decode(brut + "=" * (-len(brut) % 8))[:-4]
+
+
+def cle_maitre(parts):
+    """Refait la clé, comme Ruche avec 2 parts (Shamir dans GF(256))."""
+
+    def fois(a, b):
+        r = 0
+        while b:
+            r, a, b = r ^ (a if b & 1 else 0), (a << 1) ^ (0x11B if a & 0x80 else 0), b >> 1
+        return r
+
+    def avec(p, q):
+        inverse = next(i for i in range(1, 256) if fois(i, p[0] ^ q[0]) == 1)
+        a, b = fois(q[0], inverse), fois(p[0], inverse)
+        return bytes(fois(x, a) ^ fois(y, b) for x, y in zip(p[1:], q[1:], strict=True))
+
+    a, b, c = map(lire_part, parts)
+    cle = avec(a, b)
+    assert len(cle) == 32 and cle == avec(b, c), "clé mal refaite : essai sans valeur"
+    return cle
+
+
+def memoire(pid):
+    """Toute la mémoire lisible d'un processus."""
+    lu = b""
+    with open(f"/proc/{pid}/maps", encoding="utf-8") as m, open(f"/proc/{pid}/mem", "rb", 0) as f:
+        for zone in m:
+            plage, droits = zone.split()[:2]
+            debut, fin_z = (int(x, 16) for x in plage.split("-"))
+            if "r" in droits:
+                try:
+                    f.seek(debut)
+                    lu += f.read(fin_z - debut)
+                except (OSError, OverflowError):
+                    pass
+    return lu
+
+
+def entree(parts):
+    print("== l'entrée : sans root, sans la clé maître, sans les données")
+    p = demon("ruche-entree")
+    etat = dict(x.split(":\t", 1) for x in open(f"/proc/{p}/status", encoding="utf-8").read().splitlines() if ":\t" in x)
+    assert etat["Uid"].split()[0] != "0" and int(etat["CapEff"], 16) == 1 << 10 == int(etat["CapBnd"], 16), etat
+    assert etat["Seccomp"] == "2" and etat["NoNewPrivs"] == "1", etat
+    lue = memoire(p)
+    assert b"essai.test" in lue, "mémoire mal lue : essai sans valeur"
+    assert cle_maitre(parts) not in lue
+    assert "ermission" in sh(f"nsenter -t {p} -m -S $(id -u ruche-entree) ls /var/lib/ruche", None)
+    # Elle rend ce fichier au seul compte de l'entrée.
+    assert sh("stat -c '%a %U' /run/ruche/entree.sock") == "600 ruche-entree\n"
+    assert int(etat["RssAnon"].split()[0]) < 6 << 10, etat["RssAnon"]
+    print(f"-- mémoire propre : {etat['RssAnon'].strip()}")
+
+
+def sans_ruche(port):
+    print("== `ruche` arrêté : les sites, les noms et un long téléchargement continuent")
+    vu = glob.glob("/proc/[0-9]*/root/tmp/vu")[0]
+
+    def vus():
+        with open(vu, encoding="utf-8") as f:
+            return f.read().split()
+
+    long = subprocess.Popen(
+        ["curl", "-sS", "-H", "Host: essai.test", "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
+         f"http://127.0.0.1:{port}/cgi-bin/long"], stdout=subprocess.PIPE, text=True)  # fmt: skip
+
+    def arret():
+        sh("systemctl stop ruche")
+        avant = len(vus())
+        time.sleep(ABSENCE)
+        assert demon() == 0
+        noms = vus()[avant:]
+        assert len(noms) > ABSENCE / 3 and set(noms) == {"ok"}, noms
+
+    assert visiter(port, arret) == []
+    assert long.communicate(timeout=60)[0] == f"200 {(ABSENCE + 8) * 65536}"
+
+    print("== l'entrée plante aussi, `ruche` toujours arrêté : elle retrouve ses réglages")
+    planter_entree()
+    assert visiter(port, lambda: time.sleep(2)) == []
+
+    print("== `ruche` revient verrouillé : les sites tiennent")
+    assert visiter(port, lambda: (sh("systemctl start ruche"), attendre("Ruche verrouillé", lambda: ouvert(False), 30))) == []
+
+
 def survie(parts):
     print("== mise à jour pendant des visites : aucune n'est refusée")
     port = int(re.search(r"--http 0\.0\.0\.0:(\d+)", open(CONF, encoding="utf-8").read())[1])
     relancer = lambda: subprocess.Popen(["systemctl", "restart", "ruche"])
     assert visiter(port, relancer) == []
     attendre("Ruche déverrouillé", ouvert, 30)
-    gardes = sh("systemd-analyze fdstore ruche")
+    entree(parts)
+    gardes = sh("systemd-analyze fdstore ruche-entree")
     assert "tcp-127.0.0.1_443" in gardes and f"tcp-0.0.0.0_{port}" in gardes and "udp-" in gardes, gardes
 
-    print("== plantage pendant des visites : au plus celles en cours sont perdues")
+    print("== plantage pendant des visites : aucune n'est perdue")
     tuer = lambda: sh(f"kill -KILL {demon()}")
-    assert all(-0.5 < quand < 0.1 for quand, _ in visiter(port, tuer))
+    assert visiter(port, tuer) == []
     attendre("Ruche déverrouillé", ouvert, 30)
+
+    print("== plantage de l'entrée : au plus les visites en cours sont perdues")
+    assert all(-0.5 < quand < 0.1 for quand, _ in visiter(port, planter_entree))
     assert "a planté une fois" in sh("ruche status")
 
     print("== plantages : déverrouillé sans aide, conteneur intact")
@@ -362,7 +478,11 @@ def survie(parts):
     sh(f"systemctl stop ruche; mv {BIN}.vrai {BIN}")
 
     print("== un arrêt voulu fait oublier la clé")
-    arret_voulu()
+    sh("systemctl start ruche")
+    attendre("Ruche verrouillé", lambda: ouvert(False), 30)
+    sh("ruche unlock", 0, "\n".join(parts[:2]))
+    attendre("entrée reliée", lambda: json.loads(sh("ruche status --json"))["entree"], 30)
+    sans_ruche(port)
     sh("ruche unlock", 0, "\n".join(parts[:2]))
     assert "a planté" not in sh("ruche status")
 
@@ -427,6 +547,11 @@ def diagnostic(parts):
     print("-- arrêté")
     sh("systemctl stop ruche")
     doctor("R1610")
+    print("-- entrée arrêtée")
+    sh("systemctl stop ruche-entree; systemctl start ruche")
+    attendre("le démon répond", repond)
+    doctor("R1611", "R1614")
+    sh("systemctl stop ruche; systemctl start ruche-entree")
     sh("systemctl start ruche")
     attendre("le démon répond", repond)
     sh("ruche unlock", 0, "\n".join(parts[:2]))
@@ -593,6 +718,8 @@ def main():
     print(sh("ruche uninstall --oui"))
     reste = sh(f"ls -d /sys/fs/cgroup/ruche /sys/class/net/r[bv]-* /etc/systemd/system/*ruche* /usr/local/bin/*ruche* {BASH} {ZSH} 2>/dev/null; grep /var/lib/ruche /proc/mounts", None)
     assert reste == "" and os.path.exists(IMG), reste
+    sh("id ruche-entree", 1)
+    assert "ruche" not in sh("ss -Hltnup")
     if os.path.exists("/usr/sbin/nft"):
         assert "table inet ruche" not in sh("nft list tables")
 

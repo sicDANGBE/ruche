@@ -103,6 +103,10 @@ pub trait Operator: Send + Sync {
     fn ready(&self, _ns: &NamespacePath, _service: &Name) -> Vec<String> {
         vec![]
     }
+    /// Contact avec `ruche-entree` ; `None` si ce serveur s'en passe.
+    fn entree(&self) -> Option<bool> {
+        None
+    }
     /// Mémoire de la machine, en octets ; `None` si elle n'est pas connue.
     fn memory(&self) -> Option<u64> {
         None

@@ -324,6 +324,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
         machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
             o.edge.https,
             cluster.entree(),
+            cluster.port(),
         )));
     }
 
