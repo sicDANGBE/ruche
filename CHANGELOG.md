@@ -251,6 +251,9 @@ Lisez **À faire en mettant à jour**, plus bas, avant d'installer.
 
 ### Corrigé
 
+- **Arrêter le maître ne laisse plus le cluster sans maître.** Dans de rares cas, la machine qui
+  prenait la suite rendait aussitôt le rôle à celle qui s'éteignait, et il fallait quelques secondes
+  aux autres pour en choisir une. Une mise à jour du maître pouvait aussi le montrer.
 - Un service `export` d'une équipe se joint depuis ses projets. Avant, son nom répondait mais la
   connexion était bloquée. Il doit déclarer ses `ports`.
 - Le départ d'une instance ne gêne plus, quelques secondes, l'accès des autres au DNS et à Internet.

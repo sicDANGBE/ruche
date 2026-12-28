@@ -233,3 +233,31 @@ async fn zone_updates_on_event() {
         vec![Ipv4Addr::new(10, 88, 1, 7)]
     );
 }
+
+/// Sur une adresse à part : aucun autre essai n'y prend un port.
+fn sonde() -> std::net::UdpSocket {
+    std::net::UdpSocket::bind("127.0.0.77:0").unwrap()
+}
+
+#[tokio::test]
+async fn waiting_ends_when_the_server_opens() {
+    // Un port libre, où personne n'écoute encore.
+    let addr = sonde().local_addr().unwrap();
+    let attente = tokio::spawn(ruche_dns::attendre(sonde(), addr, Duration::from_secs(20)));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!attente.is_finished(), "personne ne répond encore");
+    let (_tx, rx) = tokio::sync::watch::channel(Arc::new(Zone::default()));
+    let s = DnsServer::bind(addr, rx, addr, &Reserve::aucune())
+        .await
+        .unwrap();
+    tokio::spawn(s.run());
+    assert!(attente.await.unwrap());
+}
+
+#[tokio::test]
+async fn waiting_for_a_silent_server_gives_up() {
+    let muet = sonde();
+    let addr = muet.local_addr().unwrap();
+    let delai = Duration::from_millis(600);
+    assert!(!ruche_dns::attendre(sonde(), addr, delai).await);
+}
