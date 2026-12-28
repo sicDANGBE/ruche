@@ -113,9 +113,21 @@ Nommez ce disque dans `vers`, en plus de celui d'ici :
 vers = ["coffre", "chez-pc"]          # « chez-pc » : un disque de la machine « pc »
 ```
 
+Puis, **sur la machine qui a le disque**, une fois :
+
+```sh
+sudo ruche disque accepter chez-pc
+```
+
+Elle montre le dossier et la part ouverts aux autres machines, et les retient chez elle. Sans cela, ou s'ils
+changent dans la déclaration, elle refuse (`R1743`) : une machine piratée qui sait écrire l'état du cluster
+ne choisit donc pas où copier, ni combien. Cette commande ne se lance pas à distance. Relancez-la aussi si
+cette machine a été réinstallée.
+
 Rien d'autre à régler. Les octets passent par le lien du cluster, l'état de Ruche suit le même chemin,
 et `lancer`, `lister`, `restaurer` et le ménage s'emploient comme avec un disque d'ici. Un témoin peut
-porter le disque, mais n'y copie rien.
+porter le disque, mais n'y copie rien. C'est même le meilleur choix, si vous en avez un : il
+n'ouvre aucun secret, et piraté, il ne lit pas ces copies.
 
 **Ce qu'une machine piratée ne peut pas faire à ses anciennes copies.** Celle qui a le disque ne la
 croit pas :
@@ -124,13 +136,14 @@ croit pas :
 - ce qu'elle efface va dans une corbeille que tient la machine qui a le disque, 30 jours comptés à
   l'horloge de celle-ci. Elle ne peut ni la vider, ni remplacer un fichier ;
 - chaque fichier est comparé à l'empreinte qu'il annonce avant d'être rangé ;
-- elle occupe au plus la moitié du disque, corbeille comprise (`part_max`), et 5 % restent libres.
+- elle occupe au plus la moitié du disque, corbeille comprise (`part_max`), et 5 % restent libres. Seuls ses
+  verrous peuvent dépasser, de 1 Mio : sans eux, un dépôt plein ne pourrait plus faire son ménage.
 
 **Ce que peut la machine qui a le disque.** Elle reçoit des fichiers chiffrés, et voit leur
 nombre, leur taille et leur date. Un témoin n'en a jamais la clé ; une machine de confiance déverrouillée
 peut la demander (`ruche sauvegarde cle --machine`). Elle peut aussi tout effacer, ou prétendre avoir gardé
-ce qu'elle a perdu : seule une relecture le montre. **Un pirate qui tient les deux machines efface tout**, et
-celui qui commande le cluster peut changer les réglages de ses disques : gardez aussi un disque débranché.
+ce qu'elle a perdu : seule une relecture le montre. **Un pirate qui tient les deux machines efface tout** :
+gardez aussi un disque débranché.
 
 **Revenir après un piratage**, avec une date d'avant :
 
@@ -142,17 +155,36 @@ Compte tout ce qui était **arrivé** chez « pc » avant ce jour à 0 h, même 
 arrivé après. L'heure de la machine piratée ne compte pas. Écrivez `"2026-12-20 14:30"` pour une heure.
 Vous avez 30 jours.
 
+Restaurez d'abord. Ensuite, si la machine assainie ne peut plus copier (dépôt plein de parasites, ou `R1713`
+alors qu'aucun autre serveur n'a repris ces copies), faites-la repartir dans un dépôt neuf. Sur celle qui a
+le disque :
+
+```sh
+sudo ruche disque mettre-de-cote /mnt/disque2/machine-2-*
+sudo ruche disque accepter chez-pc            # ici, puis sur la machine assainie
+```
+
+Rien n'est effacé : le dépôt devient `machine-2-1.de-cote-<date>`. Il ne compte plus dans la part, plus rien
+n'y vide la corbeille, et `ruche disque rendre` le lit toujours. Effacez-le à la main quand il ne sert plus.
+La commande refuse tant qu'une machine s'en sert.
+
 **La machine des services est perdue**, ou sortie du cluster. Sur celle qui a le disque :
 
 ```sh
 sudo ruche disque rendre /mnt/disque2/machine-2-1 --vers /mnt/usb/perdu     # --avant, au besoin
 ```
 
-Le dossier rendu est un dépôt ordinaire : portez-le sur le serveur neuf et
+Le dépôt rendu, `/mnt/usb/perdu/machine-2-1`, est ordinaire : portez le dossier sur le serveur neuf et
 [remontez-le](#remonter-un-serveur-entier) avec `--depuis /mnt/usb/perdu`, ou lisez-le avec `restic`.
 `ruche restaurer --machine --depuis` prend un dossier, pas le nom d'une autre machine. Il faut la place
 d'une seconde copie, et le dépôt d'origine ne change pas. Les fichiers portent leur date d'arrivée,
 dont `--avant` se sert : si vous déplacez un dépôt vous-même, employez `cp -a`.
+
+- **Remonté ainsi**, le serveur neuf ne marque que la copie rendue, pas le dépôt d'origine : l'ancien, s'il se
+  rallume, y copie encore. Éteignez-le pour de bon.
+- **Exclue du cluster**, une machine ne vient plus : son dossier et sa corbeille restent sur ce disque sans
+  fin, à effacer à la main. Admise à nouveau, elle reçoit un autre numéro et ne voit plus ses anciennes
+  copies : seul `ruche disque rendre` les donne.
 
 **Le débit.** Sans réglage, Ruche mesure ce que le lien porte, puis envoie à la moitié. Pour mesurer, un
 paquet de 16 Mio part à pleine vitesse, toutes les 10 minutes au plus. `debit_max = "5Mi"` dans le disque
@@ -516,7 +548,8 @@ est éteint. Après seulement :
 - Refusé si ce serveur a déjà un service (`R1711`).
 
 **Si l'ancien serveur se rallume**, il ne copie plus : chaque restauration marque les disques branchés,
-et il refuse d'y écrire (`R1713`), même dans un dépôt neuf.
+et il refuse d'y écrire (`R1713`), même dans un dépôt neuf. Sur le disque d'une autre machine, seul le dépôt
+marqué le refuse.
 `ruche status` le dit en première ligne, dès la première mesure du
 disque ou la première copie. Ses services tournent quand
 même, et se disputeraient les mêmes noms et adresses : éteignez-le. Un disque qui n'était pas branché
@@ -742,7 +775,7 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1710` | deux disques d'une machine ont le même dossier, ou l'un dans l'autre | donner à chacun son dossier |
 | `R1711` | ce serveur a déjà un service | remonter l'ancien sur un Ruche neuf, voir [Remonter un serveur entier](#remonter-un-serveur-entier) |
 | `R1712` | l'ancien serveur, ou une machine de son cluster, répond encore | l'éteindre pour de bon, puis relancer |
-| `R1713` | ces copies ont été restaurées sur une autre machine | éteindre celle-ci : une autre l'a remplacée |
+| `R1713` | ces copies ont été restaurées ailleurs, ou quelqu'un a changé le numéro du dépôt | si un autre serveur a remplacé celui-ci, l'éteindre ; sinon, voir [Revenir après un piratage](#sur-le-disque-dune-autre-machine) |
 | `R1720` | disque introuvable, ou qui ne répond pas ou plus | le brancher et le monter, puis relancer |
 | `R1721` | le dossier est sur le même système de fichiers que le système ou les données | y monter le disque, ou [accepter ce dossier](#le-bon-disque) |
 | `R1722` | l'export a échoué, n'a rien écrit ou n'a pas fini, ou aucune instance n'est prête | essayer la commande dans le service ; `ruche logs <service>` |
@@ -766,3 +799,4 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1740` | le ménage attend : quelqu'un se sert du dépôt | rien : il réessaie |
 | `R1741` | le ménage refuse : quelque chose ne se lit pas, ou la date a sauté | voir [Quand le ménage refuse](#quand-le-ménage-refuse) |
 | `R1742` | l'autre machine, qui a le disque ou qui copie sur celui d'ici, ne répond pas ou plus | `ruche node` ; relancer, ou attendre la copie suivante : ce qui est arrivé ne sera pas renvoyé |
+| `R1743` | personne n'a confirmé ce disque, ou son nouveau dossier ou sa nouvelle part, sur la machine qui l'a | y lancer [`sudo ruche disque accepter <nom>`](#sur-le-disque-dune-autre-machine) |

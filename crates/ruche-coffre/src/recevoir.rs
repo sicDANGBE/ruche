@@ -10,6 +10,7 @@
 //!   la prudence de [`Calendrier`] ;
 //! - un verrou s'efface pour de bon : il ne garde rien. Il y en a peu, et ils tombent au
 //!   bout d'un jour ;
+//! - tout ce qui arrive compte dans sa part du disque, notes et verrous compris ;
 //! - [`Vue`] rend le dépôt tel qu'il était à une date, corbeille comprise.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,15 +18,15 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ring::digest::{Context, SHA256};
-use rustix::fs::{RenameFlags, renameat_with};
+use rustix::fs::{FlockOperation, RenameFlags, flock, renameat_with};
 use serde::{Deserialize, Serialize};
 
-use crate::corbeille::{CORBEILLE, Calendrier, jour};
+use crate::corbeille::{ABIMES, CORBEILLE, Calendrier, jour};
 use crate::depot::{CLES, CONFIG, INSTANTANES};
 use crate::distant::{MAX_FICHIER, MORCEAU, Reponse, Requete, entete, faux, lire_entete};
 use crate::fichier::MAX_PETIT;
@@ -41,6 +42,9 @@ const AU_MOINS: u64 = 16 << 10;
 const LIBRE: u64 = 5;
 /// Verrous, et autres petites notes, gardés par dossier.
 const NOTES: usize = 64;
+/// Ce que des verrous peuvent prendre au-delà de la part et de la place libre, tous dépôts
+/// de la machine ensemble : sans verrou, son ménage ne pourrait plus rien jeter.
+const RESERVE: u64 = 1 << 20;
 /// Âge auquel ils ne servent plus à personne.
 const VIEUX: Duration = Duration::from_secs(24 * 3600);
 /// Clés d'un dépôt. Il n'en faut qu'une ; chacune coûte cher à essayer.
@@ -81,6 +85,8 @@ pub struct Regles {
     pub vider: bool,
     /// L'heure d'ici.
     pub horloge: Horloge,
+    /// Entre deux signes que le disque avance, pendant ce qui est long.
+    pub signe: Duration,
 }
 
 impl fmt::Debug for Regles {
@@ -177,7 +183,7 @@ const LISTES: [&str; 7] = [
     INSTANTANES,
     verrou::DOSSIER,
     "corbeille/.verrous",
-    "corbeille/.abimes",
+    ABIMES,
 ];
 
 fn non(quoi: &str) -> io::Error {
@@ -188,16 +194,42 @@ fn cout(taille: u64) -> u64 {
     taille.max(AU_MOINS)
 }
 
+/// Appelé à chaque fichier vu. Son erreur arrête tout.
+pub type Pas<'a> = dyn FnMut() -> io::Result<()> + 'a;
+
 /// Place que prend un dépôt, corbeille comprise, comme la compte [`Regles::part`]. `pas`
 /// est appelé à chaque fichier.
-pub fn occupe(dossier: &Dossier, pas: &mut dyn FnMut()) -> io::Result<u64> {
+pub fn occupe(dossier: &Dossier, pas: &mut Pas<'_>) -> io::Result<u64> {
     let mut total = 0;
     dossier.parcourir("", &mut |_, m| {
-        pas();
+        pas()?;
         total += cout(m.len());
         Ok(())
     })?;
     Ok(total)
+}
+
+/// Suit le nom d'un dépôt mis de côté. Une date vient après.
+pub const DE_COTE: &str = ".de-cote-";
+
+/// Change le nom de ce dépôt, sans rien effacer, pour que sa source reparte dans un neuf.
+/// Rend le nouveau. [`ErrorKind::WouldBlock`] : une visite est en cours.
+pub fn mettre_de_cote(depot: &Path) -> io::Result<PathBuf> {
+    let tenu = File::open(depot)?;
+    flock(&tenu, FlockOperation::NonBlockingLockExclusive)?;
+    let nom = depot.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let nom = nom.to_str().ok_or(ErrorKind::InvalidInput)?;
+    let jour = jour(SystemTime::now()).map_err(io::Error::other)?;
+    let mut la = depot.with_file_name(format!("{nom}{DE_COTE}{jour}"));
+    let mut n = 1;
+    while la.symlink_metadata().is_ok() {
+        n += 1;
+        la.set_file_name(format!("{nom}{DE_COTE}{jour}-{n}"));
+    }
+    // Un dossier plein ne se fait jamais remplacer par un autre.
+    fs::rename(depot, &la)?;
+    File::open(la.parent().ok_or(ErrorKind::InvalidInput)?)?.sync_all()?;
+    Ok(la)
 }
 
 /// Le dépôt tel qu'il était à une date : ce qui était arrivé, même jeté depuis, et rien
@@ -217,14 +249,17 @@ struct Fiche {
 }
 
 impl Vue {
-    /// `date` : `None` pour le dépôt d'aujourd'hui, sans sa corbeille.
+    /// `date` : `None` pour le dépôt d'aujourd'hui, sans sa corbeille. `pas` : appelé à
+    /// chaque fichier vu.
     pub fn new(
         dossier: &Dossier,
         date: Option<SystemTime>,
         remplacables: &[&str],
+        pas: &mut Pas<'_>,
     ) -> io::Result<Vue> {
         let mut fichiers: BTreeMap<String, Fiche> = BTreeMap::new();
         dossier.parcourir("", &mut |chemin, m| {
+            pas()?;
             let jete = jete(chemin);
             let nom = jete.unwrap_or(chemin);
             let nom = version(nom, remplacables)
@@ -324,8 +359,11 @@ fn version<'a>(nom: &'a str, remplacables: &[&str]) -> Option<&'a str> {
 pub struct Depositaire {
     dossier: Dossier,
     regles: Regles,
+    /// Avec [`Droit::Avant`], faite avant la première réponse.
     vue: Option<Vue>,
-    /// Ce que ce dépôt occupe ; compté à la première écriture.
+    /// Personne ne met ce dépôt de côté tant que nous l'avons.
+    _tenu: File,
+    /// Ce que ce dépôt occupe ; compté avant la première écriture.
     occupe: Option<u64>,
     /// Jour, et dossier de la corbeille qui sert ce jour-là.
     corbeille: Option<(jiff::civil::Date, String)>,
@@ -346,15 +384,14 @@ impl Depositaire {
     /// `racine` : le dossier de ce dépôt, qui existe déjà.
     pub fn ouvrir(racine: &Path, avance: Avance, regles: Regles) -> io::Result<Self> {
         let dossier = Dossier::suivi(racine, avance)?;
-        let vue = match regles.droit {
-            Droit::Avant(date) => Some(Vue::new(&dossier, Some(date), regles.remplacables)?),
-            Droit::Copier | Droit::Lire => None,
-        };
+        let tenu = File::open(&dossier.racine)?;
+        flock(&tenu, FlockOperation::NonBlockingLockShared)?;
         let mut d = Depositaire {
             dates: BTreeSet::new(),
             dossier,
             regles,
-            vue,
+            vue: None,
+            _tenu: tenu,
             occupe: None,
             corbeille: None,
             recu: Recu::default(),
@@ -370,7 +407,17 @@ impl Depositaire {
     /// temps. Une erreur : elle ne parle plus notre langue, ou elle est partie au milieu
     /// d'un envoi ; rien de ce qui est arrivé entier n'est perdu.
     pub fn servir(&mut self, canal: &mut (impl Read + Write)) -> io::Result<Recu> {
+        if let Droit::Avant(date) = self.regles.droit {
+            let (dossier, noms) = (&self.dossier, self.regles.remplacables);
+            let signe = &mut signes(canal, self.regles.signe);
+            self.vue = Some(Vue::new(dossier, Some(date), noms, signe)?);
+        }
         while let Some(q) = lire_entete::<Requete>(canal)? {
+            let ecrit = matches!(q, Requete::Deposer { .. } | Requete::Place);
+            if ecrit && self.occupe.is_none() && self.regles.droit == Droit::Copier {
+                let signe = &mut signes(canal, self.regles.signe);
+                self.occupe = Some(occupe(&self.dossier, signe)?);
+            }
             let mut suite = canal.take(q.suite());
             let fait = self.repondre(&q, &mut suite);
             // Refusé, son contenu arrive quand même : le passer.
@@ -422,7 +469,7 @@ impl Depositaire {
                 _ => Err(non("ce fichier ne se reprend pas")),
             },
             Requete::Place => {
-                let (libre, total) = self.place()?;
+                let (libre, total) = self.place(0)?;
                 Ok((Reponse::Place { libre, total }, vec![]))
             }
         }
@@ -486,13 +533,13 @@ impl Depositaire {
                 return Ok(());
             }
             Nom::Config if deja => {
-                let petit = lire_petit(suite)?;
+                let petit = lire_petit(suite, octets)?;
                 return match self.dossier.lire_tout(nom, MAX_PETIT)? == petit {
                     true => Ok(()),
                     false => Err(ErrorKind::AlreadyExists.into()),
                 };
             }
-            Nom::Version => return self.changer(nom, &lire_petit(suite)?),
+            Nom::Version => return self.changer(nom, &lire_petit(suite, octets)?),
             Nom::Cle(_) if self.dossier.lister(CLES)?.len() >= CLES_MAX => {
                 return Err(non("trop de clés dans ce dépôt"));
             }
@@ -503,15 +550,20 @@ impl Depositaire {
             if !deja && self.dossier.lister(dossier)?.len() >= NOTES {
                 return Err(non("trop de verrous dans ce dépôt"));
             }
+            let verrou = matches!(genre, Nom::Verrou(_) | Nom::Vu);
+            self.compter(octets, if verrou { RESERVE } else { 0 })?;
         } else {
             // Jeté puis renvoyé : il garde sa date d'arrivée, sans quoi il manquerait à la
             // vue d'avant.
             if matches!(genre, Nom::Contenu(_)) && self.reprendre(nom)? {
                 return Ok(());
             }
-            self.compter(octets)?;
+            self.compter(octets, 0)?;
         }
-        self.ranger(nom, genre.empreinte(), suite)?;
+        if let Err(e) = self.ranger(nom, genre.empreinte(), octets, suite) {
+            self.decompter(octets);
+            return Err(e);
+        }
         self.recu.fichiers += 1;
         self.recu.octets += octets;
         Ok(())
@@ -522,13 +574,14 @@ impl Depositaire {
         &self,
         nom: &str,
         voulue: Option<Empreinte>,
+        octets: u64,
         suite: &mut impl Read,
     ) -> io::Result<()> {
         let cible = self.dossier.chemin(nom)?;
         let parent = cible.parent().ok_or(ErrorKind::InvalidInput)?;
         self.dossier.creer_dossier(parent)?;
         let neuf = self.dossier.a_l_ecart()?;
-        let fait = self.ecrire(&neuf, voulue, suite).and_then(|()| {
+        let fait = self.ecrire(&neuf, voulue, octets, suite).and_then(|()| {
             match renameat_with(
                 rustix::fs::CWD,
                 &neuf,
@@ -555,6 +608,7 @@ impl Depositaire {
         &self,
         neuf: &Path,
         voulue: Option<Empreinte>,
+        octets: u64,
         suite: &mut impl Read,
     ) -> io::Result<()> {
         let mut f = OpenOptions::new()
@@ -562,7 +616,7 @@ impl Depositaire {
             .create_new(true)
             .mode(0o600)
             .open(neuf)?;
-        let (mut empreinte, mut depuis) = (Context::new(&SHA256), 0);
+        let (mut empreinte, mut depuis, mut lus) = (Context::new(&SHA256), 0, 0);
         let mut bloc = vec![0; 256 << 10];
         loop {
             let n = suite.read(&mut bloc)?;
@@ -572,11 +626,16 @@ impl Depositaire {
             empreinte.update(&bloc[..n]);
             f.write_all(&bloc[..n])?;
             depuis += n;
+            lus += n as u64;
             if depuis >= TRANCHE {
                 f.sync_data()?;
                 depuis = 0;
             }
             self.dossier.avance.pas();
+        }
+        // Certains n'ont pas d'empreinte : une fin de lien passerait pour la fin du fichier.
+        if lus != octets {
+            return Err(ErrorKind::UnexpectedEof.into());
         }
         let lue = empreinte.finish();
         if voulue.is_some_and(|v| lue.as_ref() != v.octets()) {
@@ -599,14 +658,14 @@ impl Depositaire {
             if ancien == neuf {
                 return Ok(());
             }
-            self.compter(ancien.len() as u64)?;
+            self.compter(ancien.len() as u64, 0)?;
             let quand = arrive.duration_since(UNIX_EPOCH).unwrap_or_default();
             let garde = format!("{}/{nom}@{}", self.corbeille()?, quand.as_nanos());
             self.dossier.ecrire(&garde, &ancien)?;
             self.dater(&garde, arrive)?;
             self.recu.jetes += 1;
         } else {
-            self.compter(neuf.len() as u64)?;
+            self.compter(neuf.len() as u64, 0)?;
         }
         self.dossier.ecrire(nom, neuf)?;
         self.dater(nom, (self.regles.horloge)())
@@ -622,7 +681,10 @@ impl Depositaire {
 
     fn jeter(&mut self, nom: &str) -> io::Result<()> {
         if self.permis(nom, false)?.passager() {
-            return self.dossier.effacer(nom);
+            let taille = self.dossier.ouvrir_fichier(nom).map(|(_, t)| t);
+            self.dossier.effacer(nom)?;
+            self.decompter(taille.unwrap_or(0));
+            return Ok(());
         }
         if !self.la(nom)? {
             return Err(ErrorKind::NotFound.into());
@@ -701,11 +763,8 @@ impl Depositaire {
         }
         for date in self.regles.jours.perimes(false) {
             let dossier = format!("{CORBEILLE}/{date}");
-            self.dossier.parcourir(&dossier, &mut |_, m| {
-                self.recu.rendus += m.len();
-                Ok(())
-            })?;
-            match fs::remove_dir_all(self.dossier.chemin(&dossier)?) {
+            let chemin = self.dossier.chemin(&dossier)?;
+            match enlever(&chemin, &self.dossier.avance, &mut self.recu.rendus) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
                 _ => {}
             }
@@ -730,9 +789,18 @@ impl Depositaire {
                 self.dossier.effacer(&nom)?;
             }
         }
-        for dossier in [verrou::DOSSIER, "corbeille/.verrous"] {
+        for dossier in [verrou::DOSSIER, "corbeille/.verrous", ABIMES] {
+            let mut notes = vec![];
             for (nom, _) in self.dossier.lister(dossier)? {
                 let nom = format!("{dossier}/{nom}");
+                notes.push((self.dossier.date(&nom)?, nom));
+            }
+            // Une seule liste d'abîmés sert : la dernière, si vieille soit-elle.
+            if dossier == ABIMES {
+                notes.sort();
+                notes.pop();
+            }
+            for (_, nom) in notes {
                 if vieux(&nom)? {
                     self.dossier.effacer(&nom)?;
                 }
@@ -741,45 +809,44 @@ impl Depositaire {
         Ok(())
     }
 
-    /// Octets que la source peut encore déposer, et taille du disque.
-    fn place(&mut self) -> io::Result<(u64, u64)> {
+    /// Octets que la source peut encore déposer, et taille du disque. `marge` : ce qu'elle
+    /// peut prendre de plus.
+    fn place(&self, marge: u64) -> io::Result<(u64, u64)> {
         let (libre, total) = self.dossier.libre()?;
         let s = rustix::fs::statvfs(&self.dossier.racine)?;
-        let part = total / 100 * self.regles.part;
-        let reste = part.saturating_sub(self.occupe()? + self.regles.autres);
+        let mut libre = libre.saturating_sub((total / 100 * LIBRE).saturating_sub(marge));
         // Le disque, puis ses numéros de fichiers : btrfs n'en compte pas.
-        let mut libre = libre.saturating_sub(total / 100 * LIBRE);
-        if s.f_files > 0 && s.f_favail <= s.f_files / 100 * LIBRE {
+        if s.f_files > 0 && s.f_favail + marge / AU_MOINS <= s.f_files / 100 * LIBRE {
             libre = 0;
         }
+        // Qui vient lire n'a rien compté : ses verrous le seront à sa prochaine copie.
+        let reste = self.occupe.map_or(u64::MAX, |o| {
+            let part = total / 100 * self.regles.part + marge;
+            part.saturating_sub(o + self.regles.autres)
+        });
         Ok((libre.min(reste), total))
-    }
-
-    fn occupe(&mut self) -> io::Result<u64> {
-        if let Some(o) = self.occupe {
-            return Ok(o);
-        }
-        let o = occupe(&self.dossier, &mut || ())?;
-        self.occupe = Some(o);
-        Ok(o)
     }
 
     /// Refuse ce qui ne tient plus dans la part de cette machine, ou ne laisserait pas
     /// assez de place aux autres.
-    fn compter(&mut self, octets: u64) -> io::Result<()> {
-        let (libre, total) = self.place()?;
-        let pris = self.occupe()?;
+    fn compter(&mut self, octets: u64, marge: u64) -> io::Result<()> {
+        let (libre, total) = self.place(marge)?;
         if cout(octets) > libre {
             let quoi = format!(
                 "plus de place pour cette machine : elle occupe {} Mio, et ne peut dépasser {} % d'un disque de {} Mio, dont {LIBRE} % restent libres",
-                (pris + self.regles.autres) >> 20,
+                (self.occupe.unwrap_or(0) + self.regles.autres) >> 20,
                 self.regles.part,
                 total >> 20
             );
             return Err(io::Error::new(ErrorKind::StorageFull, quoi));
         }
-        self.occupe = Some(pris + cout(octets));
+        self.occupe = self.occupe.map(|o| o + cout(octets));
         Ok(())
+    }
+
+    /// Ces octets ne sont plus là.
+    fn decompter(&mut self, octets: u64) {
+        self.occupe = self.occupe.map(|o| o.saturating_sub(cout(octets)));
     }
 }
 
@@ -788,8 +855,39 @@ fn contenu(octets: Vec<u8>) -> io::Result<(Reponse, Vec<u8>)> {
 }
 
 /// Un contenu dont la taille a déjà été contrôlée.
-fn lire_petit(suite: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut octets = Vec::new();
-    suite.take(MAX_PETIT as u64).read_to_end(&mut octets)?;
-    Ok(octets)
+fn lire_petit(suite: &mut impl Read, octets: u64) -> io::Result<Vec<u8>> {
+    let mut lus = Vec::new();
+    suite.take(MAX_PETIT as u64).read_to_end(&mut lus)?;
+    match lus.len() as u64 == octets {
+        true => Ok(lus),
+        false => Err(ErrorKind::UnexpectedEof.into()),
+    }
+}
+
+/// Dit à la source que le disque avance, tous les `rythme` au plus.
+fn signes(canal: &mut impl Write, rythme: Duration) -> impl FnMut() -> io::Result<()> {
+    let mut dernier = Instant::now();
+    move || {
+        if dernier.elapsed() >= rythme {
+            canal.write_all(&entete(&Reponse::Attends)?)?;
+            dernier = Instant::now();
+        }
+        Ok(())
+    }
+}
+
+/// Efface un dossier et ce qu'il contient, sans suivre de lien, en disant que cela avance.
+fn enlever(dossier: &Path, avance: &Avance, rendus: &mut u64) -> io::Result<()> {
+    for e in fs::read_dir(dossier)? {
+        let e = e?;
+        let m = e.metadata()?;
+        if m.is_dir() {
+            enlever(&e.path(), avance, rendus)?;
+        } else {
+            fs::remove_file(e.path())?;
+            *rendus += m.len();
+        }
+        avance.pas();
+    }
+    fs::remove_dir(dossier)
 }

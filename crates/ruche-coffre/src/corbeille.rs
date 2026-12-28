@@ -22,7 +22,7 @@ use crate::{CoffreError, Empreinte, Sorte, Support};
 pub(crate) const CORBEILLE: &str = "corbeille";
 /// Morceaux abîmés connus. Son nom commence par un point : `corbeille/*` ne le prend pas
 /// quand on remet tout en place.
-const ABIMES: &str = "corbeille/.abimes";
+pub(crate) const ABIMES: &str = "corbeille/.abimes";
 /// Jours entiers et confirmés qu'une copie retirée y reste.
 const JOURS: u32 = 30;
 /// Jours comptés au plus entre deux ménages.

@@ -39,7 +39,9 @@ pub use ecrire::{Choix, Copie, Origine};
 pub use instantane::{Copies, Instantane, NonCopie};
 pub use lire::Rendu;
 pub use menage::{Abime, Bilan, Bornes, Regle, Retire, Retreci, Tri};
-pub use recevoir::{Depositaire, Droit, Horloge, Recu, Regles, Vue, occupe};
+pub use recevoir::{
+    DE_COTE, Depositaire, Droit, Horloge, Pas, Recu, Regles, Vue, mettre_de_cote, occupe,
+};
 pub use support::{Avance, Dossier, Support};
 pub use verrou::Jeton;
 

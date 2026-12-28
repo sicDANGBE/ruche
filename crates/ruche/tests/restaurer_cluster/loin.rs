@@ -13,6 +13,15 @@ fn depots(d: &Path) -> Vec<String> {
     noms
 }
 
+/// Quelqu'un ouvre ce disque aux autres, sur la machine qui l'a.
+fn confirmer(m: &Machine, dossier: &Path) {
+    jusqua("elle connaît le disque", || {
+        let o = m.ruche(&["disque", "accepter", "loin"]);
+        let dit = String::from_utf8_lossy(&o.stdout).into_owned();
+        o.status.success() && dit.contains(dossier.to_str().unwrap()) && dit.contains("50 %")
+    });
+}
+
 /// `ruche restaurer`, avec l'accord en entrée.
 fn restaurer(m: &Machine, args: &[&str]) -> Output {
     let mut c = m.commande();
@@ -47,6 +56,12 @@ fn machine_sees_only_its_own_folder() {
         bon(&avec_parts(m, &["unlock"], &a));
     }
 
+    // L'état du cluster ne suffit pas à ouvrir le disque de c.
+    let o = a.ruche(&["sauvegarde", "lancer"]);
+    let dit = String::from_utf8_lossy(&o.stdout).into_owned() + &err(&o);
+    assert!(!o.status.success() && dit.contains("R1743"), "{dit}");
+    assert!(depots(dd.path()).is_empty());
+    confirmer(&c, dd.path());
     let dit = a.ok(&["sauvegarde", "lancer"]);
     assert!(dit.contains("✓ maison/web → loin"), "{dit}");
     assert_eq!(depots(dd.path()), ["machine-1-1"]);
@@ -106,6 +121,7 @@ fn a_service_comes_back_from_another_machine() {
     relier(&[&a, &b], &["b"]);
     a.appliquer(MAISON);
     disque_sur(&a, "loin", "b", dd.path());
+    confirmer(&b, dd.path());
     a.appliquer(&service("web", None, &format!("{DONNEES}{VERS}")));
     garnir(&a, "web", "bonjour");
     for m in [&a, &b] {
@@ -143,7 +159,8 @@ fn a_service_comes_back_from_another_machine() {
         err(&o)
     );
     assert!(bon(&rendre(&[])).contains("✓"));
-    assert!(vers.join("config").exists() && vers.join("ruche.cle").exists());
+    let la = vers.join("machine-1-1");
+    assert!(la.join("config").exists() && la.join("ruche.cle").exists());
     assert!(!rendre(&[]).status.success(), "par-dessus un autre");
 }
 
@@ -163,6 +180,7 @@ fn a_witness_holds_copies_it_cannot_read() {
     });
     a.appliquer(MAISON);
     disque_sur(&a, "loin", "ionos", dd.path());
+    confirmer(&b, dd.path());
     let dit = declarer(&a, &service("web", None, &format!("{DONNEES}{VERS}")));
     assert!(!dit.contains("W024"), "{dit}");
     garnir(&a, "web", "bonjour");
@@ -175,4 +193,48 @@ fn a_witness_holds_copies_it_cannot_read() {
     bon(&restaurer(&a, &["web", "-n", "maison"]));
     assert_eq!(std::fs::read_to_string(&page).unwrap(), "bonjour");
     refuse(&avec_parts(&b, &["sauvegarde", "cle"], &a), "R1717");
+}
+
+/// Tout le cluster est perdu, il reste le disque d'une machine : ce que `disque rendre` en
+/// tire remonte le serveur, services compris.
+#[test]
+fn given_back_repository_rebuilds_the_lost_server() {
+    if sans_root() {
+        return;
+    }
+    let d = Ext4::new();
+    let dd = tempfile::tempdir_in("/dev/shm").unwrap();
+    let (mut a, mut b) = duo(&d.path());
+    relier(&[&a, &b], &["b"]);
+    a.appliquer(MAISON);
+    disque_sur(&a, "loin", "b", dd.path());
+    confirmer(&b, dd.path());
+    a.appliquer(&service("web", None, &format!("{DONNEES}{VERS}")));
+    garnir(&a, "web", "bonjour");
+    bon(&avec_parts(&a, &["unlock"], &a));
+    a.ok(&["sauvegarde", "lancer"]);
+    let (nom, vraies) = (mon_nom(&a), parts(&a));
+    tuer(&mut a);
+    tuer(&mut b);
+
+    let vers = d.path().join("rendu");
+    let mut c = bin();
+    c.args(["disque", "rendre"])
+        .arg(dd.path().join("machine-1-1"));
+    let dit = bon(&c.arg("--vers").arg(&vers).output().unwrap());
+    let vers = vers.to_str().unwrap();
+    assert!(dit.contains(&format!("--depuis {vers}`")), "{dit}");
+
+    let mut neuf = Machine::neuve(&d.path(), "neuf");
+    tuer(&mut neuf);
+    let lignes = [&*vraies[0], &vraies[2], &nom];
+    let depuis = ["--depuis", vers, "--cluster-perdu"];
+    let o = remonter(&neuf, &depuis, &lignes);
+    assert!(bon(&o).contains("Démarrez maintenant"));
+    let neuf = Machine::demarrer(neuf.data.clone(), neuf.port);
+    let dit = bon(&remonter(&neuf, &[], &lignes[..2]));
+    assert!(dit.contains("est remonté"), "{dit}");
+    assert_eq!(mon_nom(&neuf), nom);
+    let page = neuf.data.join("volumes/maison_web/donnees/page");
+    assert_eq!(std::fs::read_to_string(page).unwrap(), "bonjour");
 }

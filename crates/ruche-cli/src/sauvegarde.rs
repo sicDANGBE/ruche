@@ -383,8 +383,18 @@ fn resultat(c: &Value) -> (String, bool) {
 pub(crate) async fn accepter(api: &ApiClient, nom: &Name) -> ExitCode {
     let chemin = format!("/v1/disques/{nom}/accepter");
     match call(api, "POST", &chemin, Value::Null).await {
-        Ok(_) => {
+        Ok(v) => {
             println!("✓ disque « {nom} » accepté : la prochaine copie y crée son dépôt");
+            match v["dossier"].as_str() {
+                Some(d) => println!(
+                    "  les autres machines du cluster peuvent y copier : dossier {}, {} % au plus chacune",
+                    crate::debug::printable(d),
+                    v["part"]
+                ),
+                None => println!(
+                    "  lancez aussi cette commande sur la machine qui a ce disque : elle seule l'ouvre aux autres"
+                ),
+            }
             println!("  `ruche disque` le mesurera après cette copie");
             ExitCode::SUCCESS
         }

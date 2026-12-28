@@ -181,9 +181,9 @@ pub trait Sauvegardes: Send + Sync {
     fn etat_a_copier(&self) -> bool;
     /// Copie l'état de Ruche, ces services, puis l'état encore s'il a changé.
     fn tout<'a>(&'a self, services: &'a [ObjectKey]) -> BoxFuture<'a, Vec<Value>>;
-    /// Reconnaît un disque neuf ; faux s'il n'est pas déclaré. L'erreur : `code`,
-    /// `erreur` et `aide`.
-    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, Value>>;
+    /// Reconnaît un disque neuf ; rien s'il n'est pas déclaré. S'il est ici : `dossier` et
+    /// `part`, ouverts aux autres machines. L'erreur : `code`, `erreur` et `aide`.
+    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<Option<Value>, Value>>;
     /// Accepte que la copie d'un service ait rétréci de plus de moitié, ou renonce à ses
     /// données abîmées : le ménage de ses vieilles copies reprend. `vues` : les
     /// `a_accepter` du tableau, tels que montrés ; autre chose est refusé. L'erreur :
@@ -432,8 +432,8 @@ impl Sauvegardes for SansSauvegardes {
     fn tout<'a>(&'a self, _: &'a [ObjectKey]) -> BoxFuture<'a, Vec<Value>> {
         Box::pin(async { vec![] })
     }
-    fn accepter<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<bool, Value>> {
-        Box::pin(async { Ok(false) })
+    fn accepter<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<Option<Value>, Value>> {
+        Box::pin(async { Ok(None) })
     }
     fn accepter_petite(&self, _: &ObjectKey, _: &[String]) -> Result<(), Value> {
         Err(json!({ "code": "R1724", "erreur": "pas de copies sur ce serveur" }))
@@ -654,8 +654,11 @@ pub(crate) async fn accept(ctx: &ApiContext, id: &Identity, nom: &str) -> Respon
         return unavailable(&e);
     }
     match ctx.sauvegardes.accepter(&nom).await {
-        Ok(true) => json_body(StatusCode::OK, json!({ "disque": nom })),
-        Ok(false) => error(
+        Ok(Some(mut v)) => {
+            v["disque"] = json!(nom);
+            json_body(StatusCode::OK, v)
+        }
+        Ok(None) => error(
             StatusCode::NOT_FOUND,
             format!("aucun disque de sauvegarde « {nom} »"),
             Some("les disques déclarés : `ruche get disque`"),

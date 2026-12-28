@@ -150,8 +150,17 @@ impl Mission {
     /// Ouvre le dossier du dépôt, créé au besoin si on vient y copier.
     pub fn ouvrir(&self) -> Result<OwnedFd, Echec> {
         match self.usage {
-            Usage::Copier | Usage::Recevoir(But::Copier) => self.disque.ouvrir(&self.a_part()),
-            Usage::Menage | Usage::Recevoir(But::Menage) => self.disque.nettoyer(),
+            Usage::Copier => {
+                self.disque.a_nous()?;
+                self.disque.ouvrir(&self.a_part())
+            }
+            Usage::Menage => {
+                self.disque.a_nous()?;
+                self.disque.relire()
+            }
+            // Un dépôt de trop, déposé un jour par cette autre machine, ne la bloque pas.
+            // Celui où elle va dit encore, une fois ouvert, s'il a été repris ailleurs.
+            Usage::Recevoir(But::Copier) => self.disque.ouvrir(&self.a_part()),
             Usage::Lire | Usage::Rendre | Usage::Chercher(_) | Usage::Recevoir(_) => {
                 self.disque.relire()
             }
@@ -512,7 +521,7 @@ fn remplacee(disque: &str, n: u64, ici: u64) -> Echec {
     Echec::new(
         "R1713",
         format!(
-            "les copies du disque « {disque} » sont à la génération {n}, cette machine à la {ici} : elles ont été restaurées ailleurs"
+            "les copies du disque « {disque} » sont à la génération {n}, cette machine à la {ici} : elles ont été restaurées ailleurs, ou quelqu'un a changé ce numéro"
         ),
     )
 }
@@ -532,14 +541,16 @@ impl Disque {
     }
 
     /// Refuse si un autre dépôt de cette machine, ici, a été repris ailleurs : celui où
-    /// l'on va écrire est peut-être neuf, et n'en sait rien.
-    fn a_nous(&self, racine: &OwnedFd) -> Result<(), Echec> {
+    /// l'on va écrire est peut-être neuf, et n'en sait rien. Un ménage aussi : ces copies
+    /// ne sont plus à lui.
+    fn a_nous(&self) -> Result<(), Echec> {
         let machine = self.depot.strip_prefix("machine-");
         let machine = machine.and_then(|d| d.split_once('-')?.0.parse().ok());
         let Some(machine) = machine else {
             return Ok(());
         };
-        let siens = presents(racine, machine).map_err(|e| self.injoignable(e))?;
+        let siens = self.racine().and_then(|r| presents(&r, machine));
+        let siens = siens.map_err(|e| self.injoignable(e))?;
         for n in siens {
             // Celui-ci est contrôlé une fois ouvert.
             let nom = nom_depot(machine, n);
@@ -559,7 +570,6 @@ impl Disque {
     pub fn ouvrir(&self, donnees: &[PathBuf]) -> Result<OwnedFd, Echec> {
         let injoignable = |e| self.injoignable(e);
         let racine = self.racine().map_err(injoignable)?;
-        self.a_nous(&racine)?;
         if disque_present(&racine, &self.depot).map_err(injoignable)? {
             return self.dans(&racine);
         }
@@ -570,22 +580,18 @@ impl Disque {
         if self.connu || (self.precedent.is_some() && !precedent) {
             return Err(self.mauvais());
         }
-        if !precedent && !self.accepte {
-            let ici = rustix::fs::fstat(&racine).map_err(injoignable)?.st_dev;
-            let autres = donnees.iter().map(PathBuf::as_path);
-            let meme = std::iter::once(Path::new("/"))
-                .chain(autres)
-                .any(|p| rustix::fs::stat(p).is_ok_and(|s| s.st_dev == ici));
-            if meme {
-                return Err(Echec::new(
-                    "R1721",
-                    format!(
-                        "{} est sur le même système de fichiers que le système ou les données : le disque « {} » n'est sans doute pas monté",
-                        self.dossier.display(),
-                        self.nom
-                    ),
-                ));
-            }
+        if !precedent
+            && !self.accepte
+            && sur_le_systeme(&self.dossier, donnees).map_err(injoignable)?
+        {
+            return Err(Echec::new(
+                "R1721",
+                format!(
+                    "{} est sur le même système de fichiers que le système ou les données : le disque « {} » n'est sans doute pas monté",
+                    self.dossier.display(),
+                    self.nom
+                ),
+            ));
         }
         match rustix::fs::mkdirat(&racine, &self.depot, Mode::RWXU) {
             Ok(()) => {
@@ -610,14 +616,6 @@ impl Disque {
         }
     }
 
-    /// Comme `relire`, et refuse comme une copie si ce serveur a été remonté ailleurs :
-    /// ces copies ne sont plus à lui.
-    fn nettoyer(&self) -> Result<OwnedFd, Echec> {
-        let racine = self.racine().map_err(|e| self.injoignable(e))?;
-        self.a_nous(&racine)?;
-        self.relire()
-    }
-
     fn dans(&self, racine: &OwnedFd) -> Result<OwnedFd, Echec> {
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
         rustix::fs::openat(racine, &self.depot, flags, Mode::empty())
@@ -627,6 +625,14 @@ impl Disque {
     fn mauvais(&self) -> Echec {
         mauvais_disque(&self.nom)
     }
+}
+
+/// Vrai si ce dossier est sur le même système de fichiers que le système ou `donnees`.
+pub(super) fn sur_le_systeme(dossier: &Path, donnees: &[PathBuf]) -> rustix::io::Result<bool> {
+    let ici = rustix::fs::stat(dossier)?.st_dev;
+    let autres = donnees.iter().map(PathBuf::as_path);
+    let mut tous = std::iter::once(Path::new("/")).chain(autres);
+    Ok(tous.any(|p| rustix::fs::stat(p).is_ok_and(|s| s.st_dev == ici)))
 }
 
 pub(super) fn mauvais_disque(nom: &str) -> Echec {

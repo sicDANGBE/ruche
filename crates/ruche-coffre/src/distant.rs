@@ -4,7 +4,8 @@
 //! s'il y en a un. Une réponse pareil, mais son contenu vient en morceaux de
 //! [`MORCEAU`] octets au plus, chacun après sa taille. Qui porte ces octets entre les deux
 //! peut répondre [`Reponse::Coupe`] à la place de l'autre bout, ou finir un contenu par un
-//! morceau vide : la demande est alors refaite. Toutes se refont sans risque.
+//! morceau vide : la demande est alors refaite. Toutes se refont sans risque. Avant une
+//! réponse longue à préparer, des [`Reponse::Attends`] disent que le disque avance.
 
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Write};
@@ -87,6 +88,8 @@ pub enum Reponse {
     },
     /// Non.
     Refus(Motif, String),
+    /// Pas encore : le disque travaille. La vraie réponse suit.
+    Attends,
     /// Celui qui porte les octets a perdu l'autre bout : on ne sait pas si c'est fait.
     Coupe(String),
 }
@@ -269,9 +272,14 @@ impl<C: Read + Write + Send> Distant<C> {
             self.avance.pas();
         }
         canal.flush()?;
-        let r: Reponse =
-            lire_entete(&mut canal)?.ok_or_else(|| io::Error::from(ErrorKind::BrokenPipe))?;
-        self.avance.pas();
+        let r = loop {
+            let r: Reponse =
+                lire_entete(&mut canal)?.ok_or_else(|| io::Error::from(ErrorKind::BrokenPipe))?;
+            self.avance.pas();
+            if r != Reponse::Attends {
+                break r;
+            }
+        };
         if r.suite() > max {
             return Err(faux("réponse plus longue que demandé"));
         }

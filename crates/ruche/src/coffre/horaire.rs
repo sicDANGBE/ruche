@@ -432,7 +432,8 @@ impl Coffre {
         self.enchainer(&services, Some(dus), &mut fini).await;
     }
 
-    /// Disques de cette machine, et ceux que ses services nomment, où l'état part avec ce passage : ceux où va quelque chose.
+    /// Disques où l'état de Ruche part avec ce passage : parmi ceux d'ici et ceux que nos
+    /// services nomment, ceux qui reçoivent déjà quelque chose.
     pub(super) fn vers_l_etat(&self, dus: &Dus) -> BTreeSet<String> {
         if self.state.est_temoin() {
             return BTreeSet::new();

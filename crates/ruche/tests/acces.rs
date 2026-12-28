@@ -696,7 +696,7 @@ fn a_robot_deploys_without_a_phone_and_nothing_more() {
         &["sauvegarde", "lancer"][..],
         &["sauvegarde", "lancer", "site", "-n", "maison"],
         &["sauvegarde", "lister", "site", "-n", "maison"],
-        &["disque", "accepter", "coffre"],
+        &["disque", "mesurer", "coffre"],
         &restaurer,
     ] {
         let o = robot.essai(c);
@@ -704,6 +704,7 @@ fn a_robot_deploys_without_a_phone_and_nothing_more() {
         assert!(err(&o).contains("n'a pas le droit"), "{c:?} : {}", err(&o));
     }
     refuse(&robot.essai(&["sauvegarde", "cle"]), "R1824");
+    refuse(&robot.essai(&["disque", "accepter", "coffre"]), "R1814");
 }
 
 #[test]

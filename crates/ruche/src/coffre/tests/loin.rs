@@ -13,7 +13,8 @@ use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
 };
 
-use super::super::loin::{Receveur, Route};
+use super::super::loin::{Accueil, Receveur, Route};
+use super::super::rendre;
 use super::restaurer::{accepter, demande, suite};
 use super::*;
 
@@ -33,6 +34,8 @@ struct Lien {
     /// limite.
     fil: Arc<tokio::sync::Mutex<()>>,
     porte: AtomicU64,
+    /// Temps pendant lequel l'autre dit d'attendre avant de répondre, en millisecondes.
+    attente: AtomicU64,
 }
 
 /// Fait passer par le fil ce qui va de `ici` à `la`.
@@ -119,7 +122,16 @@ impl Route for Lien {
                     bout
                 }
             };
-            tokio::spawn(self.la_bas.clone().tenir(de, demande, Box::new(la)));
+            let (la_bas, attente) = (self.la_bas.clone(), self.attente.load(SeqCst));
+            tokio::spawn(async move {
+                let mut la = la;
+                for _ in 0..attente / 50 {
+                    let dit = ruche_coffre::distant::entete(&Accueil::Attends).unwrap();
+                    la.write_all(&dit).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                la_bas.tenir(de, demande, Box::new(la)).await;
+            });
             Ok(Box::new(Bout(ici, self.reste.clone())) as Box<dyn Tuyau>)
         })
     }
@@ -171,10 +183,32 @@ impl Deux {
         for e in [&self.a, &self.b] {
             declarer(e, self.b.disque.path(), fin).await;
         }
+        self.oui().await;
+    }
+
+    /// Quelqu'un confirme le disque, sur la machine qui l'a.
+    async fn oui(&self) {
+        let fait = self.b.coffre.accepter(&"loin".parse().unwrap()).await;
+        assert!(fait.unwrap().is_some());
     }
 
     async fn new() -> Deux {
-        let (a, b) = (Essais::new().await, Essais::new().await);
+        Deux::avec(delais(), delais()).await
+    }
+
+    /// Avec ces délais chez la source, et chez celui qui reçoit.
+    async fn avec(source: Delais, recoit: Delais) -> Deux {
+        let (mut a, mut b) = (Essais::new().await, Essais::new().await);
+        for (e, delais) in [(&mut a, source), (&mut b, recoit)] {
+            e.coffre = Coffre::new(
+                e.env.state.clone(),
+                e.env.ring.clone(),
+                ici(&e.env, &e.local, &e.audit),
+                Box::new(e.hote.clone()),
+                Lanceur::Fil,
+                delais,
+            );
+        }
         relier(&a, "ici", "pc").await;
         let r = relier(&b, "pc", "ici").await;
         for e in [&a, &b] {
@@ -188,6 +222,7 @@ impl Deux {
             ouverts: 0.into(),
             fil: Arc::default(),
             porte: 0.into(),
+            attente: 0.into(),
         });
         let route: std::sync::Weak<Lien> = Arc::downgrade(&lien);
         a.coffre.relier(route);
@@ -195,7 +230,9 @@ impl Deux {
         let v = a.hote.volumes.join("m_site/v");
         std::fs::create_dir_all(&v).unwrap();
         std::fs::write(v.join("page"), "bonjour").unwrap();
-        Deux { a, b, lien }
+        let d = Deux { a, b, lien };
+        d.oui().await;
+        d
     }
 
     fn page(&self) -> PathBuf {
@@ -357,24 +394,30 @@ async fn everything_thrown_away_comes_back_with_a_date() {
     assert_eq!(e["code"], "R1726", "{e}");
 }
 
+async fn lire(flux: &mut Box<dyn Tuyau>) -> String {
+    let n = flux.read_u32().await.unwrap();
+    let mut t = vec![0; n as usize];
+    flux.read_exact(&mut t).await.unwrap();
+    String::from_utf8(t).unwrap()
+}
+
 impl Deux {
+    /// Une visite de la source, sans rien dire encore.
+    async fn visite(&self) -> Box<dyn Tuyau> {
+        let q = json!({ "disque": "loin", "numero": 1, "but": "Copier" });
+        self.lien.ouvrir(2, q.to_string().into()).await.unwrap()
+    }
+
     /// Ce que ferait une source piratée, par le lien.
     async fn jeter_tout(&self) {
         use ruche_coffre::distant::Requete;
-        let q = json!({ "disque": "loin", "numero": 1, "but": "Copier" });
-        let mut flux = self.lien.ouvrir(2, q.to_string().into()).await.unwrap();
+        let mut flux = self.visite().await;
         let mut noms = vec![];
         for x in walk(&self.depot()) {
             let nom = x.strip_prefix(self.depot()).unwrap().to_str().unwrap();
             noms.push(nom.to_owned());
         }
-        let lire = async |flux: &mut Box<dyn Tuyau>| {
-            let n = flux.read_u32().await.unwrap();
-            let mut t = vec![0; n as usize];
-            flux.read_exact(&mut t).await.unwrap();
-            String::from_utf8(t).unwrap()
-        };
-        assert_eq!(lire(&mut flux).await, r#"{"Ok":null}"#);
+        assert_eq!(lire(&mut flux).await, "\"Ouvert\"");
         for nom in noms {
             let q = ruche_coffre::distant::entete(&Requete::Jeter(nom)).unwrap();
             flux.write_all(&q).await.unwrap();
@@ -458,7 +501,7 @@ fn arrives(depot: &Path) -> u64 {
 /// d'avant, et restic le lit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn receiver_gives_the_repository_back_without_the_source() {
-    use super::super::rendre::commande;
+    use rendre::commande;
     let d = Deux::new().await;
     d.a.copier("site").await.unwrap();
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -467,11 +510,10 @@ async fn receiver_gives_the_repository_back_without_the_source() {
     d.jeter_tout().await;
     let vers = tempfile::tempdir().unwrap();
     let mot = d.a.mot().await;
-    let bien = |c: std::process::ExitCode| {
-        format!("{c:?}") == format!("{:?}", std::process::ExitCode::SUCCESS)
-    };
-    let perdu = vers.path().join("perdu");
-    assert!(bien(commande(&d.depot(), &perdu, Some(avant))));
+    let cles = vers.path().join("perdu");
+    assert!(bien(commande(&d.depot(), &cles, Some(avant))));
+    // `ruche restaurer --machine --depuis` cherche ce nom.
+    let perdu = cles.join("machine-2-1");
     d.a.restic(&perdu, &mot, &["check", "--read-data"]);
     let rendu = tempfile::tempdir().unwrap();
     let la = rendu.path().to_str().unwrap();
@@ -479,7 +521,7 @@ async fn receiver_gives_the_repository_back_without_the_source() {
     let page = walk(rendu.path()).into_iter().find(|p| p.ends_with("page"));
     assert_eq!(std::fs::read(page.unwrap()).unwrap(), b"bonjour");
     // Jamais par-dessus autre chose, ni dans le dépôt, ni un dépôt vide.
-    assert!(!bien(commande(&d.depot(), &perdu, Some(avant))));
+    assert!(!bien(commande(&d.depot(), &cles, Some(avant))));
     assert!(!bien(commande(&d.depot(), &d.depot().join("ici"), None)));
     assert!(!bien(commande(
         &d.depot(),
@@ -492,4 +534,188 @@ async fn receiver_gives_the_repository_back_without_the_source() {
         &vers.path().join("rien"),
         None
     )));
+}
+
+fn bien(c: std::process::ExitCode) -> bool {
+    c == std::process::ExitCode::SUCCESS
+}
+
+/// L'état du cluster vient peut-être d'une machine piratée : il ne suffit pas à ouvrir un
+/// dossier d'ici aux autres, ni à leur donner plus de place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn place_must_be_confirmed_on_the_machine_that_has_the_disk() {
+    let d = Deux::new().await;
+    let ailleurs = tempfile::tempdir_in("/dev/shm").unwrap();
+    for e in [&d.a, &d.b] {
+        declarer(e, ailleurs.path(), "").await;
+    }
+    let e = d.a.copier("site").await.unwrap_err();
+    assert!(
+        e.code == "R1743" && e.texte.contains("50 %") && e.texte.contains("/dev/shm"),
+        "{e}"
+    );
+    assert!(vide(ailleurs.path()));
+    d.oui().await;
+    d.a.copier("site").await.unwrap();
+    assert!(ailleurs.path().join("machine-2-1/config").exists());
+    for e in [&d.a, &d.b] {
+        declarer(e, ailleurs.path(), "part_max = 95\n").await;
+    }
+    assert_eq!(code(d.a.copier("site").await), "R1743");
+    // Accepter sur la source n'y fait rien.
+    let nom = "loin".parse().unwrap();
+    assert_eq!(d.a.coffre.accepter(&nom).await.unwrap(), Some(json!({})));
+    assert_eq!(code(d.a.copier("site").await), "R1743");
+    let dit = d.b.coffre.accepter(&nom).await.unwrap().unwrap();
+    assert_eq!(dit["part"], 95);
+    d.a.coffre.accepter(&nom).await.unwrap();
+    d.a.copier("site").await.unwrap();
+}
+
+/// La source piratée a faussé son dépôt et semé des parasites. Assainie, elle repart, et
+/// l'ancien dépôt se rend encore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spoiled_repository_is_set_aside_and_copies_go_on() {
+    let d = Deux::new().await;
+    d.a.copier("site").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let avant = maintenant();
+    let parasite = d.b.disque.path().join("machine-2-7");
+    std::fs::create_dir(&parasite).unwrap();
+    for f in ["config", GENERATION] {
+        std::fs::write(parasite.join(f), "1000000\n").unwrap();
+    }
+    d.a.copier("site").await.unwrap();
+
+    let mut flux = d.visite().await;
+    assert_eq!(lire(&mut flux).await, "\"Ouvert\"");
+    let q = ruche_coffre::distant::Requete::Deposer {
+        nom: GENERATION.into(),
+        octets: 8,
+    };
+    let q = ruche_coffre::distant::entete(&q).unwrap();
+    flux.write_all(&q).await.unwrap();
+    flux.write_all(b"1000000\n").await.unwrap();
+    assert_eq!(lire(&mut flux).await, "\"Fait\"");
+    drop(flux);
+    let e = d.a.copier("site").await.unwrap_err();
+    assert!(
+        e.code == "R1713" && e.texte.contains("ou quelqu'un a changé ce numéro"),
+        "{e}"
+    );
+    assert!(e.aide().contains("mettre-de-cote"));
+
+    // Jamais sous une visite.
+    let mut flux = d.visite().await;
+    assert_eq!(lire(&mut flux).await, "\"Ouvert\"");
+    // Il tient le dépôt une fois sa première réponse faite.
+    let q = ruche_coffre::distant::Requete::Date("config".into());
+    let q = ruche_coffre::distant::entete(&q).unwrap();
+    flux.write_all(&q).await.unwrap();
+    lire(&mut flux).await;
+    assert!(!bien(rendre::mettre_de_cote(&[d.depot()])));
+    drop(flux);
+    jusqua(|| bien(rendre::mettre_de_cote(&[d.depot()]))).await;
+    assert!(bien(rendre::mettre_de_cote(std::slice::from_ref(
+        &parasite
+    ))));
+    assert!(!d.depot().exists() && !parasite.exists());
+    // Ni deux fois, ni autre chose qu'un dépôt.
+    assert!(!bien(rendre::mettre_de_cote(&[d.depot()])));
+    assert!(!bien(rendre::mettre_de_cote(&[d.b.disque.path().into()])));
+
+    for e in [&d.a, &d.b] {
+        e.coffre.accepter(&"loin".parse().unwrap()).await.unwrap();
+    }
+    d.a.copier("site").await.unwrap();
+    assert_eq!(d.relu().await, 1);
+    let garde = std::fs::read_dir(d.b.disque.path()).unwrap();
+    let garde = garde
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_str().unwrap().contains("machine-2-1.de-cote-"));
+    let garde = garde.unwrap();
+    // `machine-2-*` le nomme encore : il ne bouge plus.
+    assert!(bien(rendre::mettre_de_cote(std::slice::from_ref(&garde))));
+    assert!(garde.exists());
+    let vers = tempfile::tempdir().unwrap();
+    assert!(bien(rendre::commande(&garde, vers.path(), Some(avant))));
+    let rendu = vers.path().join("machine-2-1");
+    let mot = d.a.mot().await;
+    d.a.restic(&rendu, &mot, &["check", "--read-data"]);
+    let generation = std::fs::read_to_string(rendu.join(GENERATION)).unwrap();
+    assert_ne!(generation, "1000000\n");
+}
+
+async fn jusqua(mut fait: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if fait() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("trop long");
+}
+
+/// Compter un gros dépôt est long : tant que l'autre machine dit d'attendre, la source
+/// attend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_waits_while_the_receiver_says_so() {
+    let court = Delais {
+        reponse: Duration::from_millis(500),
+        ..delais()
+    };
+    let d = Deux::avec(court, delais()).await;
+    d.lien.attente.store(2500, SeqCst);
+    d.a.copier("site").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receiver_says_when_its_disk_is_slow() {
+    let court = Delais {
+        reponse: Duration::from_secs(4),
+        ..delais()
+    };
+    let d = Deux::avec(delais(), court).await;
+    let gel = d.b.disque.path().join("gel");
+    std::fs::create_dir(&gel).unwrap();
+    let mut flux = d.visite().await;
+    assert_eq!(lire(&mut flux).await, "\"Attends\"");
+    std::fs::remove_dir(&gel).unwrap();
+    while lire(&mut flux).await != "\"Ouvert\"" {}
+}
+
+/// Une visite où rien ne passe se ferme, même si l'on regarde souvent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_visit_is_closed() {
+    let court = Delais {
+        oisive: Duration::from_millis(800),
+        ..delais()
+    };
+    let d = Deux::avec(delais(), court).await;
+    let mut flux = d.visite().await;
+    assert_eq!(lire(&mut flux).await, "\"Ouvert\"");
+    let fin = tokio::time::timeout(Duration::from_secs(10), flux.read_u8()).await;
+    assert!(fin.expect("toujours ouverte").is_err());
+}
+
+/// Une rafale de demandes ne lance qu'un processus.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burst_of_visits_starts_one_process() {
+    let d = Deux::new().await;
+    let tour = d.b.coffre.file("recu loin 2").lock_owned().await;
+    let mut visites = vec![];
+    for _ in 0..20 {
+        visites.push(d.visite().await);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(tour);
+    let (mut ouvertes, mut refusees) = (0, 0);
+    for v in &mut visites {
+        match lire(v).await.as_str() {
+            "\"Ouvert\"" => ouvertes += 1,
+            _ => refusees += 1,
+        }
+    }
+    assert_eq!((ouvertes, refusees), (1, 19));
+    assert_eq!(d.b.coffre.visites.lances(), 1);
 }

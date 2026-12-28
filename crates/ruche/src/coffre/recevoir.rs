@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,6 +22,8 @@ use ruche_coffre::{Calendrier, Depositaire, Dossier, Droit, Recu, Regles, occupe
 use ruche_config::{DisqueSpec, Lieu};
 use ruche_core::{Name, human};
 use ruche_lien::{Machine, Role};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Semaphore, watch};
 
@@ -29,6 +32,7 @@ use super::cle;
 use super::loin::{Accueil, Compte, Demande, Receveur, entete};
 use super::processus::{
     But, Disque, GENERATION, Mission, Nouvelle, Place, Tenir, Usage, Voix, dire, interne,
+    sur_le_systeme,
 };
 use super::service::{
     BATTEMENT, Coffre, Enfant, Fiche, Tour, generation, nom_depot, nom_machine, refus,
@@ -37,6 +41,8 @@ use super::veille::Battement;
 
 /// Nos deux fichiers, à la racine d'un dépôt : les seuls qui changent.
 pub(super) const A_NOUS: &[&str] = &[cle::FICHIER, GENERATION];
+/// Clé de l'état local : la place confirmée pour chaque disque d'ici.
+const PLACES: &str = "coffre/places";
 /// Clé dans l'état local.
 const CLE: &str = "coffre/recu";
 /// Part d'un disque laissée à une autre machine, en centièmes, sans `part_max`.
@@ -45,8 +51,6 @@ const PART: u64 = 50;
 const DEPOTS: usize = 1000;
 /// Lectures d'une machine à la fois.
 const LECTURES: usize = 2;
-/// Silence au bout duquel une visite est close. La machine revient quand elle veut.
-const OISIVE: Duration = Duration::from_secs(30 * 60);
 /// Entre deux regards à une visite.
 const REGARD: Duration = Duration::from_secs(5);
 
@@ -63,7 +67,7 @@ pub struct Tenu {
 /// verra plus qu'un dépôt.
 pub(super) fn avant(canal: &UnixStream, m: &Mission, but: But) -> Result<Tenu, Echec> {
     let mut autres = 0;
-    if but == But::Copier {
+    if matches!(but, But::Copier | But::Menage) {
         let (debut, _) = m.disque.depot.rsplit_once('-').unwrap_or_default();
         let mut vivant = Instant::now();
         let mut pas = || {
@@ -71,6 +75,7 @@ pub(super) fn avant(canal: &UnixStream, m: &Mission, but: But) -> Result<Tenu, E
                 let _ = dire(canal, &Nouvelle::Avance);
                 vivant = Instant::now();
             }
+            Ok(())
         };
         let mut combien = 0;
         let mut compter = || -> io::Result<()> {
@@ -88,7 +93,10 @@ pub(super) fn avant(canal: &UnixStream, m: &Mission, but: But) -> Result<Tenu, E
         if combien >= DEPOTS {
             return Err(Echec::new(
                 "R1723",
-                format!("trop de dépôts de cette machine sur « {} »", m.disque.nom),
+                format!(
+                    "{combien} dépôts de cette machine sur « {} » : c'est trop ; mettez-les de côté là-bas (`sudo ruche disque mettre-de-cote`)",
+                    m.disque.nom
+                ),
             ));
         }
     }
@@ -132,6 +140,7 @@ pub(super) fn servir(
         garder: Box::new(move |c| drop(dire.dire(&Nouvelle::Jours(c.clone())))),
         vider: tenu.regles.vider,
         horloge: Arc::new(SystemTime::now),
+        signe: place.battement,
     };
     let mut client = battement.client(&prise);
     let recu = Depositaire::ouvrir(&place.depot, battement.avance(), regles)
@@ -144,6 +153,21 @@ pub(super) fn servir(
         }
         Err(e) => Err(super::processus::rate(&place.nom, e)),
     }
+}
+
+/// Ce que quelqu'un a confirmé sur cette machine pour un de ses disques. L'état du cluster
+/// peut dire autre chose : une autre machine, piratée, sait l'écrire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Confirmee {
+    dossier: String,
+    /// Part laissée à chaque autre machine, en centièmes.
+    part: u64,
+    /// Le dossier était, ce jour-là, sur le disque du système ou des données.
+    systeme: bool,
+}
+
+fn part(d: &DisqueSpec) -> u64 {
+    d.part_max.map_or(PART, u64::from)
 }
 
 /// Visites en cours.
@@ -162,6 +186,12 @@ fn tenir<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Visites {
+    /// Processus lancés pour des visites.
+    #[cfg(test)]
+    pub(super) fn lances(&self) -> u64 {
+        self.suivante.load(SeqCst)
+    }
+
     fn lecteurs(&self, de: u64) -> Arc<Semaphore> {
         let mut l = tenir(&self.lisent);
         l.entry(de)
@@ -200,6 +230,57 @@ impl Coffre {
         })
     }
 
+    fn places(&self) -> BTreeMap<Name, Confirmee> {
+        let lu = self.ici.local.lire(PLACES).ok().flatten();
+        lu.and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Retient le dossier et la part de ce disque d'ici, tels que quelqu'un les accepte.
+    pub(super) async fn confirmer(&self, d: &DisqueSpec) -> Result<Value, Echec> {
+        let Lieu::Vm { dossier, .. } = &d.lieu;
+        let (la, donnees) = (PathBuf::from(dossier), self.donnees());
+        // Un disque figé ne retient pas la commande.
+        let vu = tokio::task::spawn_blocking(move || sur_le_systeme(&la, &donnees));
+        let vu = tokio::time::timeout(self.delais.reponse, vu).await;
+        let systeme = matches!(vu, Ok(Ok(Ok(true))));
+        let c = Confirmee {
+            dossier: dossier.clone(),
+            part: part(d),
+            systeme,
+        };
+        let dit = json!({ "dossier": c.dossier, "part": c.part });
+        let _seul = tenir(&self.visites.jours);
+        let mut toutes = self.places();
+        toutes.insert(d.name.clone(), c);
+        let octets = serde_json::to_vec(&toutes).map_err(interne)?;
+        self.ici.local.ecrire(PLACES, &octets).map_err(interne)?;
+        Ok(dit)
+    }
+
+    /// Ce que l'autre machine doit garder à part de ses copies.
+    fn donnees(&self) -> Vec<PathBuf> {
+        let volumes = crate::driver::Paths::under(&self.ici.data).volumes;
+        vec![self.ici.data.clone(), volumes]
+    }
+
+    /// Ce disque, si quelqu'un a confirmé ici sa place telle que l'état la dit.
+    fn confirme(&self, nom: &Name) -> Result<(DisqueSpec, Confirmee), Echec> {
+        let d = self.a_moi(nom)?;
+        let Lieu::Vm { dossier, machine } = &d.lieu;
+        let c = self.places().remove(nom);
+        match c.filter(|c| c.dossier == *dossier && c.part == part(&d)) {
+            Some(c) => Ok((d, c)),
+            None => Err(Echec::new(
+                "R1743",
+                format!(
+                    "personne n'a confirmé sur « {machine} » le disque « {nom} » : dossier {dossier}, {} % au plus pour chaque autre machine",
+                    part(&d)
+                ),
+            )),
+        }
+    }
+
     fn jours_recus(&self) -> BTreeMap<String, Calendrier> {
         let lu = self.ici.local.lire(CLE).ok().flatten();
         lu.and_then(|b| serde_json::from_slice(&b).ok())
@@ -221,7 +302,7 @@ impl Coffre {
         &self,
         de: &Machine,
         q: &Demande,
-        d: &DisqueSpec,
+        (d, confirmee): &(DisqueSpec, Confirmee),
         prise: UnixStream,
         tour: Tour,
     ) -> Result<Enfant, Echec> {
@@ -246,19 +327,16 @@ impl Coffre {
                 depot: depot.clone(),
                 connu: courante,
                 precedent: (connue && !courante).then(|| nom_depot(de.id, fiche.numero)),
-                accepte: fiche.accepte,
+                accepte: confirmee.systeme,
                 generation,
             },
             volumes: vec![],
-            donnees: vec![
-                self.ici.data.clone(),
-                crate::driver::Paths::under(&self.ici.data).volumes,
-            ],
+            donnees: self.donnees(),
             battement: BATTEMENT.min(self.delais.muet / 5),
             loin: None,
             tenir: Tenir {
                 numero: self.visites.suivante.fetch_add(1, SeqCst),
-                part: d.part_max.map_or(PART, u64::from),
+                part: confirmee.part,
                 jours: jours
                     .remove(&format!("{}/{depot}", d.name))
                     .unwrap_or_default(),
@@ -289,7 +367,8 @@ impl Coffre {
         admise: &mut bool,
     ) -> Result<Recu, Echec> {
         let _en_cours = self.entrer().await?;
-        let d = self.a_moi(&q.disque)?;
+        let place = self.confirme(&q.disque)?;
+        let d = &place.0;
         let ecrit = matches!(q.but, But::Copier | But::Menage);
         let (_place, mut chasse, file) = if ecrit {
             let file = self.file(&format!("recu {} {}", d.name, de.id));
@@ -303,11 +382,36 @@ impl Coffre {
             (Some(place), watch::channel(false).1, Arc::default())
         };
         let tour = file.lock_owned().await;
+        let coupee = |quoi: &str| Err(Echec::new("R1742", quoi));
+        const REVENUE: &str = "elle est revenue par ailleurs";
+        // Une rafale de demandes ne lance qu'un processus : celui de la dernière.
+        if *chasse.borrow() {
+            return coupee(REVENUE);
+        }
         let (nous, lui) = UnixStream::pair().map_err(interne)?;
         nous.set_nonblocking(true).map_err(interne)?;
         let mut nous = tokio::net::UnixStream::from_std(nous).map_err(interne)?;
-        let mut enfant = self.tenir_depot(de, q, &d, lui, tour).await?;
-        let bienvenue = entete(&Accueil::Ok(())).map_err(interne)?;
+        let mut enfant = {
+            let ouvrir = self.tenir_depot(de, q, &place, lui, tour);
+            tokio::pin!(ouvrir);
+            // Compter ce qu'elle occupe déjà peut être long : elle doit le savoir.
+            let mut signe = tokio::time::interval(self.delais.reponse / 4);
+            signe.tick().await;
+            loop {
+                tokio::select! {
+                    e = &mut ouvrir => break e?,
+                    _ = signe.tick() => {
+                        let attends = entete(&Accueil::Attends).map_err(interne)?;
+                        flux.write_all(&attends).await.map_err(interne)?;
+                        flux.flush().await.map_err(interne)?;
+                    }
+                    true = async { chasse.wait_for(|c| *c).await.is_ok() } => {
+                        return coupee(REVENUE);
+                    }
+                }
+            }
+        };
+        let bienvenue = entete(&Accueil::Ouvert).map_err(interne)?;
         flux.write_all(&bienvenue).await.map_err(interne)?;
         flux.flush().await.map_err(interne)?;
         *admise = true;
@@ -334,23 +438,22 @@ impl Coffre {
         let partie = async {
             let (mut vu, mut quand) = (0, Instant::now());
             loop {
-                tokio::time::sleep(REGARD).await;
+                tokio::time::sleep(REGARD.min(self.delais.oisive / 4)).await;
                 let n = passes.load(SeqCst);
                 if n != vu {
                     (vu, quand) = (n, Instant::now());
                 }
-                if quand.elapsed() >= OISIVE || self.partie(de.id) {
+                if quand.elapsed() >= self.delais.oisive || self.partie(de.id) {
                     return;
                 }
             }
         };
         let mut arret = self.arret.subscribe();
-        let coupee = |quoi: &str| Err(Echec::new("R1742", quoi));
         let fait = tokio::select! {
             r = nouvelles => r,
             () = porter => coupee("lien coupé"),
             () = partie => coupee("elle ne donne plus signe de vie"),
-            Ok(_) = chasse.wait_for(|c| *c) => coupee("elle est revenue par ailleurs"),
+            Ok(_) = chasse.wait_for(|c| *c) => coupee(REVENUE),
             _ = arret.wait_for(|a| *a) => Err(super::etat::interrompue()),
         };
         if fait.is_ok() {
@@ -389,7 +492,7 @@ impl Receveur for Coffre {
                 Ok(_) => {}
                 Err(e) => {
                     ruche_journal::warn!("« {} » sur « {} » : {e}", de.nom, q.disque);
-                    if !admise && let Ok(t) = entete(&Accueil::Err((e.code, e.texte))) {
+                    if !admise && let Ok(t) = entete(&Accueil::Refus(e.code, e.texte)) {
                         let _ = flux.write_all(&t).await;
                     }
                 }
@@ -411,7 +514,7 @@ impl Receveur for Coffre {
             let nom: Name = nom.parse().map_err(|_| "nom de disque refusé")?;
             let siens = async {
                 let _en_cours = self.entrer().await?;
-                let d = self.a_moi(&nom)?;
+                let (d, _) = self.confirme(&nom)?;
                 Coffre::presents_ici(&self, &d, de.id).await
             };
             let siens: Result<Vec<u64>, (String, String)> =

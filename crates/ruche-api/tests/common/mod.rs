@@ -250,14 +250,14 @@ impl ruche_api::Sauvegardes for FakeCopies {
         Box::pin(async { vec![serde_json::json!({ "service": "ruche/machine" })] })
     }
 
-    fn accepter<'a>(&'a self, d: &'a Name) -> BoxFuture<'a, Result<bool, Value>> {
+    fn accepter<'a>(&'a self, d: &'a Name) -> BoxFuture<'a, Result<Option<Value>, Value>> {
         self.noter(format!("accepter {d}"));
         Box::pin(async move {
             match d.as_str() {
                 "casse" => Err(serde_json::json!({
                     "code": "R1799", "erreur": "raison", "aide": "quoi faire",
                 })),
-                d => Ok(d == "coffre"),
+                d => Ok((d == "coffre").then(|| serde_json::json!({}))),
             }
         })
     }

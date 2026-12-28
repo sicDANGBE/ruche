@@ -89,7 +89,7 @@ impl Echec {
                 "éteignez-le pour de bon, puis relancez : deux serveurs avec la même identité se disputeraient tout"
             }
             "R1713" => {
-                "une restauration a déjà repris ces copies ailleurs : n'y écrivez plus depuis cette machine"
+                "si un autre serveur les a reprises, n'y écrivez plus depuis celui-ci ; sinon, ce serveur a peut-être été piraté : `sudo ruche disque mettre-de-cote <dépôt>` sur la machine du disque garde ces copies et laisse la place à un dépôt neuf"
             }
             "R1720" => "vérifiez que le disque est branché et monté, puis relancez",
             "R1721" => {
@@ -144,6 +144,9 @@ impl Echec {
             }
             "R1742" => {
                 "rien n'est perdu : ce qui est arrivé ne sera pas renvoyé ; voyez `ruche node`, puis relancez, ou attendez la prochaine copie"
+            }
+            "R1743" => {
+                "sur la machine qui a ce disque : vérifiez le dossier (`findmnt <dossier>`), puis `sudo ruche disque accepter <nom>`"
             }
             _ => "relancez : `ruche sauvegarde lancer`",
         }

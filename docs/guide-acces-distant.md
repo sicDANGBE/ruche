@@ -115,6 +115,7 @@ ruche --sur dsm01 apply -f site.toml
 | personnes, droits, second facteur, machines, `rekey` | un code de moins de 5 minutes |
 | `unlock` | votre clé et 2 parts, sans code : verrouillé, Ruche ne peut pas le vérifier |
 | `ruche sauvegarde cle`, `ruche restaurer --machine` | être sur la machine : ils ouvrent ou remplacent tout, et sont refusés à distance |
+| `ruche disque accepter` | être sur la machine : elle ouvre un de ses dossiers aux copies des autres |
 
 Tant que Ruche est verrouillé, seuls `status` et `unlock` répondent à distance :
 

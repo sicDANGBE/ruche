@@ -44,6 +44,9 @@ pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>, prise: Option<U
             if let Usage::Chercher(machine) = m.usage {
                 return chercher(&canal, &m, machine);
             }
+            if let Usage::Recevoir(_) = m.usage {
+                attendre_le_disque(&m.disque.dossier.join(&m.disque.depot));
+            }
             if m.loin.is_none() {
                 m.ouvrir()?;
             }
@@ -952,8 +955,9 @@ async fn empty_mount_point_is_refused() {
     assert!(!e.depot().exists());
     // Un disque de remplacement, confirmé, repart de zéro.
     std::fs::remove_dir_all(&ailleurs).unwrap();
-    assert!(e.coffre.accepter(&"coffre".parse().unwrap()).await.unwrap());
-    assert!(!e.coffre.accepter(&"autre".parse().unwrap()).await.unwrap());
+    let accepter = async |nom: &str| e.coffre.accepter(&nom.parse().unwrap()).await.unwrap();
+    assert!(accepter("coffre").await.is_some());
+    assert!(accepter("autre").await.is_none());
     e.copier("site").await.unwrap();
     assert_eq!(e.relire().await.len(), 1);
 }

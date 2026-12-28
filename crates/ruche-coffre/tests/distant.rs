@@ -31,6 +31,8 @@ struct Chez {
     jours: Arc<Mutex<Calendrier>>,
     part: u64,
     autres: u64,
+    /// Entre deux signes que le disque avance.
+    signe: Duration,
 }
 
 /// Une visite de la source, et ce que celui qui reçoit en dit à la fin.
@@ -55,6 +57,7 @@ impl Chez {
             jours: Arc::default(),
             part: 95,
             autres: 0,
+            signe: Duration::from_secs(5),
         }
     }
 
@@ -77,6 +80,7 @@ impl Chez {
             garder: Box::new(move |c| *jours.lock().unwrap() = c.clone()),
             vider: true,
             horloge: Arc::new(move || UNIX_EPOCH + Duration::from_secs(heure.load(SeqCst))),
+            signe: self.signe,
         }
     }
 
@@ -149,7 +153,7 @@ fn rendre(chez: &Chez, avant: Option<SystemTime>, vers: &str) -> Essai {
     let vers = Essai(chez.essai.0.join(vers));
     fs::create_dir_all(vers.depot()).unwrap();
     let d = chez.essai.support();
-    let vue = Vue::new(&d, avant, A_NOUS).unwrap();
+    let vue = Vue::new(&d, avant, A_NOUS, &mut || Ok(())).unwrap();
     assert!(!vue.vide());
     vue.rendre(&d, &vers.depot(), &mut |_| ()).unwrap();
     vers
@@ -451,6 +455,118 @@ fn locks_are_few_and_short_lived() {
     chez.passer(2);
     chez.visite(Droit::Copier).finir();
     assert!(chez.essai.fichiers("locks").is_empty());
+}
+
+/// Listes d'abîmés et verrous comptent dans la part, et les vieux restes s'en vont.
+#[test]
+fn small_notes_count_in_the_share() {
+    let mut chez = Chez::new();
+    let liste = |n: u8| {
+        let o = vec![n; 8 << 20];
+        (format!("corbeille/.abimes/{}", Empreinte::de(&o)), o)
+    };
+    chez.part = 0;
+    let v = chez.visite(Droit::Copier);
+    for n in 0..3 {
+        let e = v.support.ecrire(&liste(n).0, &liste(n).1).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::StorageFull);
+    }
+    // Sans verrou, le ménage d'un dépôt plein ne rendrait rien. Mais pas sans fin.
+    let mut n = 0u8;
+    let e = loop {
+        let o = vec![n; 60 << 10];
+        let nom = format!("locks/{}", Empreinte::de(&o));
+        match v.support.ecrire(&nom, &o) {
+            Ok(()) => n += 1,
+            Err(e) => break e,
+        }
+    };
+    assert!(e.kind() == ErrorKind::StorageFull && n == 17, "{n} : {e}");
+    v.finir();
+
+    chez.part = 95;
+    for n in 0..3 {
+        let v = chez.visite(Droit::Copier);
+        v.support.ecrire(&liste(n).0, &liste(n).1).unwrap();
+        v.finir();
+        chez.heure.fetch_add(60, SeqCst);
+    }
+    chez.passer(2);
+    chez.visite(Droit::Copier).finir();
+    assert!(chez.la(&liste(2).0), "le ménage relit la dernière");
+    assert!(!chez.la(&liste(0).0) && !chez.la(&liste(1).0));
+    assert!(chez.essai.fichiers("locks").is_empty());
+}
+
+/// Un lien coupé juste après l'annonce, ou au milieu : rien n'est visible, quel que soit
+/// le fichier, et le même envoi passe ensuite.
+#[test]
+fn a_cut_file_is_never_visible() {
+    let octets = hasard(50_000, 3);
+    let e = Empreinte::de(&octets).to_string();
+    let noms = [
+        "config".to_owned(),
+        "ruche.cle".into(),
+        "ruche.generation".into(),
+        format!("keys/{e}"),
+        format!("data/{}/{e}", &e[..2]),
+        format!("index/{e}"),
+        format!("snapshots/{e}"),
+        format!("locks/{e}"),
+        format!("corbeille/.abimes/{e}"),
+    ];
+    let chez = Chez::new();
+    for nom in &noms {
+        for arrive in [0, 20_000, 49_999] {
+            let (mut canal, fin) = chez.servir(Droit::Copier);
+            let q = Requete::Deposer {
+                nom: nom.clone(),
+                octets: octets.len() as u64,
+            };
+            canal.write_all(&entete(&q).unwrap()).unwrap();
+            canal.write_all(&octets[..arrive]).unwrap();
+            drop(canal);
+            assert!(fin.join().unwrap().is_err());
+            assert!(!chez.la(nom), "{nom}, {arrive}");
+        }
+        let v = chez.visite(Droit::Copier);
+        v.support.ecrire(nom, &octets).unwrap();
+        v.finir();
+        assert_eq!(fs::read(chez.essai.depot().join(nom)).unwrap(), octets);
+    }
+    // Celui qui change garde sa version entière.
+    let (mut canal, fin) = chez.servir(Droit::Copier);
+    let q = Requete::Deposer {
+        nom: "ruche.generation".into(),
+        octets: 2,
+    };
+    canal.write_all(&entete(&q).unwrap()).unwrap();
+    drop(canal);
+    assert!(fin.join().unwrap().is_err());
+    let reste = fs::read(chez.essai.depot().join("ruche.generation")).unwrap();
+    assert_eq!(reste, octets);
+}
+
+/// Tout relire pour la vue d'avant, ou pour compter, est parfois long : la source le sait.
+#[test]
+fn long_work_gives_signs_of_life() {
+    let mut chez = Chez::new();
+    chez.signe = Duration::ZERO;
+    let v = un_volume(&chez.essai);
+    let copie = chez.copier(&v);
+    chez.heure.fetch_add(60, SeqCst);
+    let (mut canal, fin) = chez.servir(Droit::Avant(chez.date()));
+    let q = Requete::Lister("snapshots".into());
+    canal.write_all(&entete(&q).unwrap()).unwrap();
+    let premiere: Reponse = recevoir(&mut canal);
+    assert_eq!(premiere, Reponse::Attends);
+    drop(canal);
+    let _ = fin.join();
+    let v = chez.visite(Droit::Avant(chez.date()));
+    let depot = Depot::ouvrir(v.support.clone(), MOT_DE_PASSE).unwrap();
+    assert_eq!(depot.instantanes().unwrap().instantanes[0].id, copie);
+    drop(depot);
+    v.finir();
 }
 
 /// Jeter puis renvoyer ne rajeunit pas un fichier : la vue d'avant l'a toujours.

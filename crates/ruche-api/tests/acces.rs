@@ -273,7 +273,6 @@ async fn backup_routes_follow_the_same_rule_remotely() {
         "sauvegarde/accepter/a/x/web",
         "restaurer/a/x/web",
         "disques/usb/mesurer",
-        "disques/usb/accepter",
         "revenir/a/x/web",
     ];
     for p in modifier {
@@ -301,6 +300,7 @@ async fn backup_routes_follow_the_same_rule_remotely() {
         ("POST", "inconnue"),
         ("POST", "sauvegarde/inconnue"),
         ("DELETE", "disques/usb"),
+        ("POST", "disques/usb/accepter"),
         ("GET", "debug/a/x/web/inconnue"),
     ] {
         let r = demander(m, &format!("/v1/{p}")).await;

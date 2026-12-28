@@ -77,8 +77,18 @@ pub(super) struct Demande {
     pub(super) but: But,
 }
 
-/// Première réponse : c'est ouvert, ou un code et une raison.
-pub(super) type Accueil = Result<(), (String, String)>;
+/// Première réponse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Accueil {
+    Ouvert,
+    /// Le disque travaille. La vraie réponse suit.
+    Attends,
+    /// Un code et une raison.
+    Refus(String, String),
+}
+
+/// Temps donné en tout à une machine qui dit d'attendre.
+const ACCUEIL: Duration = Duration::from_secs(30 * 60);
 
 /// Une autre machine du cluster, qui a le disque.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,24 +154,40 @@ enum Rate {
 
 impl Voie {
     /// Ouvre le dépôt là-bas. L'erreur est celle de l'autre machine, si elle en dit une.
-    pub(super) async fn ouvrir(&self) -> Result<Box<dyn Tuyau>, Echec> {
+    /// `enfant` : le processus qui attend, à prévenir si c'est long.
+    async fn ouvrir(&self, mut enfant: Option<&mut UnixStream>) -> Result<Box<dyn Tuyau>, Echec> {
         let non = |r: &str| injoignable(&self.voisine, r);
         let flux = self.route.ouvrir(self.voisine.id, self.demande.clone());
         let flux = tokio::time::timeout(FLUX, flux).await;
         let mut flux = flux
             .map_err(|_| non("délai dépassé"))?
             .map_err(|e| non(&e))?;
-        let accueil = self.garder(tete::<Accueil>(&mut flux));
-        // Son disque a le temps de se réveiller, et une visite d'avant, de finir.
-        match tokio::time::timeout(self.reponse * 2, accueil).await {
-            Ok(Ok((_, Ok(())))) => Ok(flux),
-            Ok(Ok((_, Err((code, texte))))) => Err(refusee(&self.voisine, &code, &texte)),
-            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Err(non(
-                "elle a coupé sans rien dire ; sa version de Ruche est peut-être trop ancienne",
-            )),
-            Ok(Err(e)) => Err(non(&e.to_string())),
-            Err(_) => Err(non("son disque ne répond pas")),
+        let debut = Instant::now();
+        while debut.elapsed() < ACCUEIL {
+            let accueil = self.garder(tete::<Accueil>(&mut flux));
+            // Son disque a le temps de se réveiller, et une visite d'avant, de finir.
+            match tokio::time::timeout(self.reponse * 2, accueil).await {
+                Ok(Ok((_, Accueil::Ouvert))) => return Ok(flux),
+                Ok(Ok((_, Accueil::Attends))) => {
+                    if let Some(e) = &mut enfant {
+                        let dit = entete(&Reponse::Attends).unwrap_or_default();
+                        // Parti, cela se verra à la prochaine réponse.
+                        let _ = e.write_all(&dit).await;
+                    }
+                }
+                Ok(Ok((_, Accueil::Refus(code, texte)))) => {
+                    return Err(refusee(&self.voisine, &code, &texte));
+                }
+                Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(non(
+                        "elle a coupé sans rien dire ; sa version de Ruche est peut-être trop ancienne",
+                    ));
+                }
+                Ok(Err(e)) => return Err(non(&e.to_string())),
+                Err(_) => break,
+            }
         }
+        Err(non("son disque ne répond pas"))
     }
 
     /// Attend l'autre machine tant qu'elle donne signe de vie.
@@ -220,7 +246,10 @@ impl Voie {
         let coupe = |e: io::Error| Rate::Coupe(injoignable(&self.voisine, &e.to_string()).texte);
         let flux = match flux {
             Some(f) => f,
-            None => flux.insert(self.ouvrir().await.map_err(|e| Rate::Coupe(e.texte))?),
+            None => {
+                let ouvert = self.ouvrir(Some(&mut *enfant)).await;
+                flux.insert(ouvert.map_err(|e| Rate::Coupe(e.texte))?)
+            }
         };
         let mut bloc = vec![0; MORCEAU];
         // Seul un envoi a une suite.
@@ -242,13 +271,19 @@ impl Voie {
                 .map_err(coupe)?;
         }
         self.garder(flux.flush()).await.map_err(coupe)?;
-        let (dit, r) = self.garder(tete::<Reponse>(flux)).await.map_err(coupe)?;
-        if mesurer {
-            self.debit.mesure(envoi, depart.elapsed());
-        }
         let ecrire = async |enfant: &mut UnixStream, b: &[u8]| {
             enfant.write_all(b).await.map_err(|_| Rate::Fini)
         };
+        let (dit, r) = loop {
+            let (dit, r) = self.garder(tete::<Reponse>(flux)).await.map_err(coupe)?;
+            if r != Reponse::Attends {
+                break (dit, r);
+            }
+            ecrire(enfant, &dit).await?;
+        };
+        if mesurer {
+            self.debit.mesure(envoi, depart.elapsed());
+        }
         ecrire(enfant, &dit).await?;
         let mut attendu = r.suite();
         while attendu > 0 {
@@ -360,7 +395,7 @@ impl Coffre {
             debit: self.debit(voisine.id),
             debit_max: d.debit_max.map(|m| m.0),
         };
-        let flux = voie.ouvrir().await?;
+        let flux = voie.ouvrir(None).await?;
         let (nous, prise) =
             std::os::unix::net::UnixStream::pair().map_err(super::service::interne)?;
         nous.set_nonblocking(true)
@@ -392,7 +427,7 @@ impl Coffre {
     }
 }
 
-/// Compte ce qui passe par un flux, dans les deux sens.
+/// Compte les octets qui passent par un flux, dans les deux sens.
 pub(super) struct Compte<'a> {
     flux: &'a mut dyn Tuyau,
     passes: &'a AtomicU64,
@@ -410,8 +445,12 @@ impl AsyncRead for Compte<'_> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.passes.fetch_add(1, SeqCst);
-        Pin::new(&mut *self.flux).poll_read(cx, buf)
+        // Un simple regard ne compte pas : une machine muette resterait sans fin.
+        let avant = buf.filled().len();
+        let r = Pin::new(&mut *self.flux).poll_read(cx, buf);
+        let lus = buf.filled().len() - avant;
+        self.passes.fetch_add(lus as u64, SeqCst);
+        r
     }
 }
 
@@ -421,8 +460,11 @@ impl AsyncWrite for Compte<'_> {
         cx: &mut Context<'_>,
         b: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.passes.fetch_add(1, SeqCst);
-        Pin::new(&mut *self.flux).poll_write(cx, b)
+        let r = Pin::new(&mut *self.flux).poll_write(cx, b);
+        if let Poll::Ready(Ok(n)) = r {
+            self.passes.fetch_add(n as u64, SeqCst);
+        }
+        r
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.flux).poll_flush(cx)

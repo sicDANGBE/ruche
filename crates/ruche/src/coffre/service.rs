@@ -86,6 +86,8 @@ pub struct Delais {
     pub menage: Duration,
     /// Calme voulu avant d'en commencer un.
     pub menage_apres: Duration,
+    /// Visite d'une autre machine où plus un octet ne passe. Elle revient quand elle veut.
+    pub oisive: Duration,
     /// Passé ce temps, un ménage ne récrit plus rien ; au triple, il s'arrête.
     pub menage_temps: Duration,
 }
@@ -105,6 +107,7 @@ impl Default for Delais {
             menage: Duration::from_secs(20 * 3600),
             menage_apres: Duration::from_secs(30),
             menage_temps: Duration::from_secs(30 * 60),
+            oisive: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -559,27 +562,48 @@ impl Coffre {
     }
 
     /// Reconnaît un disque neuf, ou le dossier où il est monté : la prochaine
-    /// copie y créera son dépôt. Faux si ce disque n'est pas déclaré.
-    pub async fn accepter(&self, nom: &Name) -> Result<bool, Echec> {
-        // Chaque machine a sa fiche : le disque est neuf pour toutes.
-        let cles: Option<BTreeSet<String>> = {
+    /// copie y créera son dépôt. S'il est sur cette machine, les autres peuvent y copier à
+    /// partir de là, dans le dossier et avec la part rendus. Rien si ce disque n'est pas
+    /// déclaré.
+    pub async fn accepter(&self, nom: &Name) -> Result<Option<Value>, Echec> {
+        let lu = {
             let state = self.state.read();
-            disque(&state, nom).map(|d| {
+            disque(&state, nom)
+        };
+        let Some(d) = lu else {
+            return Ok(None);
+        };
+        let ici = {
+            let state = self.state.read();
+            matches!(self.voisine(&state, &d), Ok(None))
+        };
+        let dit = match ici {
+            true => self.confirmer(&d).await?,
+            false => json!({}),
+        };
+        // Un témoin n'écrit rien pour les autres.
+        if self.state.est_temoin() {
+            return Ok(Some(dit));
+        }
+        // Chaque machine a sa fiche : le disque est neuf pour toutes.
+        let cles: BTreeSet<String> = {
+            let state = self.state.read();
+            {
                 let r = Registre::lire(&state);
                 let machines = r.iter().flat_map(|r| &r.machines);
                 let machines = machines.filter(|m| m.role == ruche_lien::Role::Confiance);
                 let loin = machines.map(|m| Fiche::cle(&state, &d, m.id));
                 loin.chain([blob_disque(nom)]).collect()
-            })
+            }
         };
         let fiche = Fiche {
             accepte: true,
             ..Fiche::default()
         };
-        for cle in cles.iter().flatten() {
-            self.enregistrer(&fiche, nom, cle.clone()).await?;
+        for cle in cles {
+            self.enregistrer(&fiche, nom, cle).await?;
         }
-        Ok(cles.is_some())
+        Ok(Some(dit))
     }
 
     /// Change la clé des copies de cette machine : la prochaine ira dans un
@@ -1128,7 +1152,7 @@ impl Sauvegardes for Coffre {
         Box::pin(Coffre::tout(self, services))
     }
 
-    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, Value>> {
+    fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<Option<Value>, Value>> {
         Box::pin(async move {
             Coffre::accepter(self, disque)
                 .await

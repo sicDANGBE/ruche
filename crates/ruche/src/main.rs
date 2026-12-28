@@ -201,6 +201,10 @@ fn main() -> ExitCode {
                 action: Some(DisqueAction::Rendre { depot, vers, avant }),
                 ..
             } => return coffre::rendre::commande(depot, vers, *avant),
+            Commande::Disque {
+                action: Some(DisqueAction::MettreDeCote { depots }),
+                ..
+            } => return coffre::rendre::mettre_de_cote(depots),
             Commande::Restaurer {
                 copie,
                 depuis,

@@ -724,7 +724,7 @@ impl Commande {
                 // le démon les refuse aussi à distance.
                 | Commande::Restaurer { machine: true, .. }
                 | Commande::Disque {
-                    action: Some(DisqueAction::Rendre { .. }),
+                    action: Some(DisqueAction::Rendre { .. } | DisqueAction::MettreDeCote { .. }),
                     ..
                 }
                 | Commande::Sauvegarde {
@@ -1010,6 +1010,9 @@ pub enum DisqueAction {
     /// Ruche refuse d'écrire dans un dossier où il ne retrouve pas ses copies,
     /// ou qui est sur le disque du système : le disque n'y est sans doute pas
     /// monté. Vérifiez-le (`findmnt <dossier>`), puis confirmez.
+    ///
+    /// Lancée sur la machine qui a le disque, elle l'ouvre aux autres machines du cluster,
+    /// dans ce dossier et avec cette part (`part_max`). S'ils changent, confirmez encore.
     #[command(after_help = "Exemple :
   sudo ruche disque accepter coffre")]
     Accepter {
@@ -1021,7 +1024,7 @@ pub enum DisqueAction {
     ///
     /// Pour quand cette autre machine est perdue, ou piratée. Se lance sur celle qui a le
     /// disque, même si Ruche n'y tourne pas. Rien ne change dans le dépôt : tout ce qui
-    /// était arrivé avant la date est recopié dans un dossier vide, même ce qui a été
+    /// était arrivé avant la date est recopié dans un autre dossier, même ce qui a été
     /// effacé depuis moins de 30 jours. Le contenu reste chiffré.
     #[command(after_help = "Exemples :
   sudo ruche disque rendre /mnt/disque2/machine-2-1 --vers /mnt/usb/perdu
@@ -1032,12 +1035,26 @@ Ensuite, sur le serveur neuf : `sudo ruche restaurer --machine --depuis /mnt/usb
         /// Dossier du dépôt : `machine-<numéro>-<n>`, dans le dossier du disque.
         #[arg(value_name = "DÉPÔT", value_hint = clap::ValueHint::DirPath)]
         depot: PathBuf,
-        /// Dossier d'arrivée, vide ou à créer.
+        /// Dossier d'arrivée, à créer au besoin. Le dépôt y garde son nom.
         #[arg(long, value_name = "DOSSIER", value_hint = clap::ValueHint::DirPath)]
         vers: PathBuf,
         /// Rien de ce qui est arrivé après cette date, à l'heure d'ici.
         #[arg(long, value_name = "DATE", value_parser = rendu::lire_date)]
         avant: Option<u64>,
+    },
+    /// Met de côté le dépôt d'une autre machine, pour qu'elle reparte dans un neuf.
+    ///
+    /// Pour après un piratage : cette autre machine a pu rendre son dépôt inutilisable. Se
+    /// lance sur celle qui a le disque. Rien n'est effacé : le dossier change de nom, et
+    /// `ruche disque rendre` le lit toujours.
+    #[command(after_help = "Exemple :
+  sudo ruche disque mettre-de-cote /mnt/disque2/machine-2-1
+
+Ensuite, ici et sur l'autre machine : `sudo ruche disque accepter <nom du disque>`.")]
+    MettreDeCote {
+        /// Dossiers des dépôts : `machine-<numéro>-<n>`, dans le dossier du disque.
+        #[arg(value_name = "DÉPÔT", required = true, value_hint = clap::ValueHint::DirPath)]
+        depots: Vec<PathBuf>,
     },
 }
 
@@ -1290,7 +1307,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             ..
         }
         | Commande::Disque {
-            action: Some(DisqueAction::Rendre { .. }),
+            action: Some(DisqueAction::Rendre { .. } | DisqueAction::MettreDeCote { .. }),
             ..
         }
         | Commande::Restaurer { machine: true, .. } => return None,
