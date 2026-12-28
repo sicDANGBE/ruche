@@ -833,13 +833,18 @@ fn publier(d: &Path, version: &str, programme: &str) -> String {
 #[test]
 fn a_machine_is_updated_from_the_desk() {
     let d = tempfile::tempdir().unwrap();
-    let neuf = "#!/bin/sh\necho ruche 0.4.999\n";
-    let url = publier(d.path(), "0.4.999", neuf);
+    let mineure = concat!(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR")
+    );
+    let neuve = &format!("{mineure}.999");
+    let url = publier(d.path(), neuve, &format!("#!/bin/sh\necho ruche {neuve}\n"));
     // À la place de systemd : installe, ou échoue la première fois.
     let maj = d.path().join("maj.sh");
     let script = "#!/bin/sh\nd=$(dirname \"$0\")\ntest -e $d/bien && s='\"faite\"' || s='{\"echec\":\"le service a/web n est plus pret\"}'\n\
-                  echo $1 >> $d/lances\nsleep 1\necho \"{\\\"version\\\":[0,4,999],\\\"phase\\\":$s}\" > $2.neuf && mv $2.neuf $2\n";
-    std::fs::write(&maj, script).unwrap();
+                  echo $1 >> $d/lances\nsleep 1\necho \"{\\\"version\\\":[NEUVE],\\\"phase\\\":$s}\" > $2.neuf && mv $2.neuf $2\n";
+    std::fs::write(&maj, script.replace("NEUVE", &neuve.replace('.', ","))).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&maj, std::fs::Permissions::from_mode(0o755)).unwrap();
     let env = [
@@ -854,13 +859,13 @@ fn a_machine_is_updated_from_the_desk() {
     p.viser(&s, s.admin);
 
     let vu = sortie(p.essai(&["update", "--verifier"]));
-    assert!(vu.contains("→ 0.4.999"), "{vu}");
+    assert!(vu.contains(&format!("→ {neuve}")), "{vu}");
     refuse(&p.essai(&["update"]), "R1800");
     let (_, secret) = enroler(&s, &p);
     sortie(avec(p.sur(&["mfa", "code"]), &code(&secret, 30)));
     assert!(sortie(p.essai(&["update", "0.0.1"])).contains("pas en arrière"));
-    for v in ["0.4.999-rc1", "0.4.998"] {
-        refuse(&p.essai(&["update", v]), "R1815");
+    for v in [format!("{neuve}-rc1"), format!("{mineure}.998")] {
+        refuse(&p.essai(&["update", &v]), "R1815");
     }
     let lances = || std::fs::read_to_string(d.path().join("lances")).unwrap_or_default();
     assert_eq!(lances(), "", "refusée avant de rien lancer");
@@ -871,7 +876,7 @@ fn a_machine_is_updated_from_the_desk() {
     // Demandée à nouveau, elle repart.
     std::fs::write(d.path().join("bien"), "").unwrap();
     let vu = sortie(p.essai(&["update"]));
-    assert!(vu.contains("est en Ruche 0.4.999"), "{vu}");
+    assert!(vu.contains(&format!("est en Ruche {neuve}")), "{vu}");
     assert_eq!(lances().lines().count(), 2);
 
     // Un programme changé après la signature n'est jamais lancé.
@@ -881,7 +886,9 @@ fn a_machine_is_updated_from_the_desk() {
     assert!(err(&o).contains("l'empreinte du programme"), "{}", err(&o));
     assert_eq!(lances().lines().count(), 2);
     let ecrits = s.ecrits();
-    assert!(contient(&ecrits, "\"action\":\"update\"") && contient(&ecrits, "ruche/0.4.999"));
+    assert!(
+        contient(&ecrits, "\"action\":\"update\"") && contient(&ecrits, &format!("ruche/{neuve}"))
+    );
     // Chaque issue est à l'audit, échecs d'avant compris.
     jusqua("fins inscrites", || {
         let t = String::from_utf8_lossy(&s.ecrits()).into_owned();

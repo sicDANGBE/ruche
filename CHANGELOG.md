@@ -32,11 +32,32 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   <nom>` le reprend. [Guide](docs/guide-depot-git.md#changer-quelque-chose-à-la-main).
 - `ruche image empreinte <image:étiquette>` donne la ligne à recopier dans un service, sans télécharger
   l'image.
-- **Un service survit à la perte de sa machine.** Dans un cluster, un service sans volume et sans
-  `node` va seul là où il y a de la place. Sa machine ne répond plus : il repart ailleurs en une
-  demi-minute, et y revient sans coupure à son retour. `ailleurs = true` le permet à un service qui
-  nomme sa machine, et `ruche node auto pc non` empêche Ruche de placer quoi que ce soit sur pc.
-  [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
+
+### Corrigé
+
+- Un service à volume s'arrêtait avant que sa nouvelle image soit téléchargée, si elle n'était pas déjà
+  sur la machine : la coupure durait autant que le téléchargement. L'image arrive maintenant d'abord,
+  et une image introuvable n'arrête plus rien. Un téléchargement ne retient plus les autres services.
+
+## [0.5.0] - 2026-12-28
+
+En bref :
+
+- **Vos données se sauvegardent** sur un disque, chiffrées, et un serveur perdu se remonte depuis ce
+  disque. L'horaire automatique viendra ; d'ici là, lancez `ruche sauvegarde lancer`.
+- **Le cluster fait vivre vos services** : ils se parlent d'une machine à l'autre, et un service sans
+  données repart ailleurs si sa machine tombe.
+- **Plus besoin de SSH** : `ruche --sur dsm01 …` administre une machine depuis votre poste.
+- **Les sites restent en ligne** même quand `ruche` est arrêté, verrouillé ou se met à jour.
+- **Déployer en poussant un commit**, plusieurs copies d'un service, tâches planifiées, réglages.
+- **Suivre la santé** : consommation en direct, essais du disque et du réseau, alertes au téléphone.
+
+Lisez **À faire en mettant à jour**, plus bas, avant d'installer.
+
+### Ajouté
+
+#### Sauvegarder et restaurer
+
 - **`ruche sauvegarde lancer`** copie les données de vos services sur un disque, chiffrées et
   au format de restic. La copie tourne dans un processus enfermé, qui ne voit que le dépôt et,
   en lecture seule, les volumes à copier. Bases de données par `export`, ou service arrêté le
@@ -95,86 +116,15 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   machine du cluster. [Guide](docs/guide-sauvegarde.md).
 - Une machine seule qui a déjà un disque de sauvegarde ne peut pas rejoindre un cluster : ses
   copies n'y seraient plus lisibles (`R1503`).
-- **Le maître met les autres machines à jour** : 10 minutes après lui, une par une. Chacune vérifie
-  la signature, reçoit le programme du maître si elle ne peut pas le télécharger, et revient seule à
-  l'ancienne version si la nouvelle ne marche pas ; tout s'arrête alors. `ruche update --suspendre`
-  et `--reprendre`. Une machine en 0.4 ou avant ne suit pas : passez-y à la 0.5.0 à la main, une
-  dernière fois. [Guide](docs/guide-cluster.md#mettre-à-jour).
-- **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
-  visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
-  arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
-  [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
-- `ruche doctor` signale une entrée arrêtée (`R1615`), et `ruche status` montre les deux services.
-- Si une instance d'un service ne répond pas, la visite va aussitôt à la suivante du même service.
-- **Une mise à jour ne coupe plus les longs téléchargements** si `ruche-entree` n'a pas changé d'une
-  version à l'autre : il n'est alors pas relancé. Cela vaut à partir de la mise à jour suivante.
-- **Chaque service sur la machine de votre choix** : `node = "ionos"` dans sa déclaration. Sans
-  volume, il change de machine sans coupure ; avec un volume, Ruche refuse plutôt que de le séparer
-  de ses données. [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
-- **Un site répond par n'importe quelle machine du cluster** : la requête est passée, encore
-  chiffrée, à celle qui a le service. `ruche node entree` choisit les machines exposées sur Internet,
-  avec ou sans répartiteur de charge devant elles, une fois toutes les machines en 0.5.
-  [Guide](docs/guide-cluster.md#choisir-les-machines-exposées-sur-internet).
-- Une machine verrouillée ou témoin fait tourner ses services : une machine déverrouillée lui remet
-  leurs secrets, en mémoire seulement et inscrits dans l'audit.
-- `logs`, `restart`, `stop` et `start` marchent depuis n'importe quelle machine de confiance, et
-  `ruche status` montre où est chaque service.
-- `ruche node` donne la ligne DNS (CAA) qui empêche une machine piratée d'obtenir un certificat pour
-  vos sites.
-- `ruche audit verify --node <nom>` vérifie d'ici le journal d'audit d'une autre machine.
+
+#### Décrire et déployer ses services
+
 - `ruche apply` prévient (`W0246`) quand un nom d'hôte est servi par deux machines.
-- **Une machine qui a déjà des services peut entrer dans un cluster**, sans relancer ses conteneurs
-  ni toucher à ses données. Si quelque chose ne va pas avec ceux du cluster, rien ne change et tout
-  s'affiche avec le remède. [Guide](docs/guide-cluster.md#relier-une-machine-qui-a-déjà-des-services).
-- Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
-  personne a sa clé (`ruche cle`, champ `cles` de `personne`), modifier demande un code du
-  téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
-  le réseau local, et seulement si une clé est déclarée. Lancer une copie ou restaurer un service
-  marche aussi à distance ; `ruche sauvegarde cle` et `ruche restaurer --machine`, non :
-  [guide](docs/guide-acces-distant.md).
-- Administrer un serveur loué à travers une machine de la maison, sans rien y ouvrir :
-  `ruche cible add ionos --par dsm01`, puis `ruche --sur ionos status`. La machine du milieu ne
-  peut ni lire ni changer ce qui passe.
-  [Guide](docs/guide-acces-distant.md#un-serveur-loué-à-travers-une-machine-de-la-maison).
-- Installer une machine sans SSH : `ruche install --rejoindre <carte>` la relie au cluster,
-  `ruche install --admin <clé>` laisse créer sa clé maître depuis votre poste, avec
-  `ruche --sur <machine> init`.
-  [Guide](docs/guide-acces-distant.md#installer-une-machine-sans-ssh).
-- Administrer depuis l'extérieur de chez vous, par le 443, si vous l'ouvrez :
-  `ruche --sur dsm01 admin exterieur oui`. Fermé par défaut.
-  [Guide](docs/guide-acces-distant.md#depuis-lextérieur-de-chez-vous).
-- Mettre Ruche à jour depuis votre poste : `ruche --sur dsm01 update`. La machine vérifie la
-  signature, garde sa clé, et revient seule à l'ancienne version si la nouvelle ne va pas.
-  [Guide](docs/guide-acces-distant.md#mettre-ruche-à-jour).
-- Déployer depuis un dépôt git : une `personne` avec `robot = true` applique ses fichiers sans code
-  du téléphone, avec le seul droit `membre`.
-  [Guide](docs/guide-acces-distant.md#un-robot-qui-déploie-gitops).
 - **Réglages** : un objet `config` garde des fichiers et des valeurs, comme un ConfigMap de
   Kubernetes. Un service les reçoit par `[configs]` (des fichiers dans un dossier) ou `env_de`
   (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient
   avec ses anciens réglages. `{ depuis = "nginx.conf" }` prend un fichier à côté du TOML.
   [Guide](docs/guide-depuis-kubernetes.md#les-réglages), `ruche explain config`.
-- `sudo ruche completion --mettre-a-jour` remet à jour l'autocomplétion seule, et
-  `ruche help completion` explique comment elle suit la version installée.
-- `sudo ruche test disque` écrit et relit pour vérifier que le disque rend bien ce qu'on lui
-  confie, puis relit les images et le journal d'audit. `--complet` relit tout le disque.
-- `sudo ruche test reseau` ouvre de vraies connexions : entre deux conteneurs d'essai, vers
-  chaque site par son nom, vers les registres et Let's Encrypt.
-  [Guide](docs/guide-sante.md#essayer-le-réseau).
-- Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
-  5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
-- Les services se parlent d'une machine à l'autre par leur nom, comme sur une seule : `postgres:5432`
-  marche où que tourne `postgres`, et continue s'il change de machine. Il doit déclarer ses `ports`.
-  [Guide](docs/guide-cluster.md#un-service-en-appelle-un-autre).
-- `sudo ruche monitor` montre en direct ce que consomment la machine et chaque service (CPU,
-  mémoire, volumes, trafic, relances), avec leurs courbes sur 24 h.
-  [Guide](docs/guide-sante.md#suivre-la-consommation).
-- `sudo ruche doctor --cluster` examine toutes les machines reliées depuis une seule, et
-  `sudo ruche test reseau --cluster` fait joindre vos sites par les autres, comme un visiteur.
-  [Guide](docs/guide-sante.md#toutes-les-machines-à-la-fois).
-- `sudo ruche alerte set` prévient votre téléphone (ntfy, Discord, Slack, ou tout outil qui reçoit
-  du JSON) quand un problème apparaît ou est réglé, quand Ruche attend `ruche unlock` et quand une
-  autre machine ne répond plus. [Guide](docs/guide-sante.md#être-prévenu-sur-son-téléphone).
 - **Envoyer tout un dossier d'un coup, ou rien** : `ruche apply -f maison --ensemble maison`.
   Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
   `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est
@@ -209,6 +159,100 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   Une tâche et un service d'un même projet ne peuvent pas porter le même nom (`R0833`).
   [Guide](docs/guide-depuis-kubernetes.md#les-tâches-planifiées).
 
+#### Cluster
+
+- **Un service survit à la perte de sa machine.** Dans un cluster, un service sans volume et sans
+  `node` va seul là où il y a de la place. Sa machine ne répond plus : il repart ailleurs en une
+  demi-minute, et y revient sans coupure à son retour. `ailleurs = true` le permet à un service qui
+  nomme sa machine, et `ruche node auto pc non` empêche Ruche de placer quoi que ce soit sur pc.
+  [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
+- **Le maître met les autres machines à jour** : 10 minutes après lui, une par une. Chacune vérifie
+  la signature, reçoit le programme du maître si elle ne peut pas le télécharger, et revient seule à
+  l'ancienne version si la nouvelle ne marche pas ; tout s'arrête alors. `ruche update --suspendre`
+  et `--reprendre`. Une machine en 0.4 ou avant ne suit pas : passez-y à la 0.5.0 à la main, une
+  dernière fois. [Guide](docs/guide-cluster.md#mettre-à-jour).
+- **Chaque service sur la machine de votre choix** : `node = "ionos"` dans sa déclaration. Sans
+  volume, il change de machine sans coupure ; avec un volume, Ruche refuse plutôt que de le séparer
+  de ses données. [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
+- **Un site répond par n'importe quelle machine du cluster** : la requête est passée, encore
+  chiffrée, à celle qui a le service. `ruche node entree` choisit les machines exposées sur Internet,
+  avec ou sans répartiteur de charge devant elles, une fois toutes les machines en 0.5.
+  [Guide](docs/guide-cluster.md#choisir-les-machines-exposées-sur-internet).
+- Une machine verrouillée ou témoin fait tourner ses services : une machine déverrouillée lui remet
+  leurs secrets, en mémoire seulement et inscrits dans l'audit.
+- `logs`, `restart`, `stop` et `start` marchent depuis n'importe quelle machine de confiance, et
+  `ruche status` montre où est chaque service.
+- `ruche node` donne la ligne DNS (CAA) qui empêche une machine piratée d'obtenir un certificat pour
+  vos sites.
+- `ruche audit verify --node <nom>` vérifie d'ici le journal d'audit d'une autre machine.
+- **Une machine qui a déjà des services peut entrer dans un cluster**, sans relancer ses conteneurs
+  ni toucher à ses données. Si quelque chose ne va pas avec ceux du cluster, rien ne change et tout
+  s'affiche avec le remède. [Guide](docs/guide-cluster.md#relier-une-machine-qui-a-déjà-des-services).
+- Les services se parlent d'une machine à l'autre par leur nom, comme sur une seule : `postgres:5432`
+  marche où que tourne `postgres`, et continue s'il change de machine. Il doit déclarer ses `ports`.
+  [Guide](docs/guide-cluster.md#un-service-en-appelle-un-autre).
+
+#### Administrer sans SSH
+
+- Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
+  personne a sa clé (`ruche cle`, champ `cles` de `personne`), modifier demande un code du
+  téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
+  le réseau local, et seulement si une clé est déclarée. Lancer une copie ou restaurer un service
+  marche aussi à distance ; `ruche sauvegarde cle` et `ruche restaurer --machine`, non :
+  [guide](docs/guide-acces-distant.md).
+- Administrer un serveur loué à travers une machine de la maison, sans rien y ouvrir :
+  `ruche cible add ionos --par dsm01`, puis `ruche --sur ionos status`. La machine du milieu ne
+  peut ni lire ni changer ce qui passe.
+  [Guide](docs/guide-acces-distant.md#un-serveur-loué-à-travers-une-machine-de-la-maison).
+- Installer une machine sans SSH : `ruche install --rejoindre <carte>` la relie au cluster,
+  `ruche install --admin <clé>` laisse créer sa clé maître depuis votre poste, avec
+  `ruche --sur <machine> init`.
+  [Guide](docs/guide-acces-distant.md#installer-une-machine-sans-ssh).
+- Administrer depuis l'extérieur de chez vous, par le 443, si vous l'ouvrez :
+  `ruche --sur dsm01 admin exterieur oui`. Fermé par défaut.
+  [Guide](docs/guide-acces-distant.md#depuis-lextérieur-de-chez-vous).
+- Mettre Ruche à jour depuis votre poste : `ruche --sur dsm01 update`. La machine vérifie la
+  signature, garde sa clé, et revient seule à l'ancienne version si la nouvelle ne va pas.
+  [Guide](docs/guide-acces-distant.md#mettre-ruche-à-jour).
+- Déployer depuis un dépôt git : une `personne` avec `robot = true` applique ses fichiers sans code
+  du téléphone, avec le seul droit `membre`.
+  [Guide](docs/guide-acces-distant.md#un-robot-qui-déploie-gitops).
+
+#### Rester en ligne
+
+- **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
+  visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
+  arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
+  [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
+- `ruche doctor` signale une entrée arrêtée (`R1615`), et `ruche status` montre les deux services.
+- Si une instance d'un service ne répond pas, la visite va aussitôt à la suivante du même service.
+- **Une mise à jour ne coupe plus les longs téléchargements** si `ruche-entree` n'a pas changé d'une
+  version à l'autre : il n'est alors pas relancé. Cela vaut à partir de la mise à jour suivante.
+
+#### Surveiller
+
+- `sudo ruche test disque` écrit et relit pour vérifier que le disque rend bien ce qu'on lui
+  confie, puis relit les images et le journal d'audit. `--complet` relit tout le disque.
+- `sudo ruche test reseau` ouvre de vraies connexions : entre deux conteneurs d'essai, vers
+  chaque site par son nom, vers les registres et Let's Encrypt.
+  [Guide](docs/guide-sante.md#essayer-le-réseau).
+- Ruche surveille seul le disque, le câble, la mémoire, l'horloge et les pare-feu, toutes les
+  5 minutes, et écrit dans `ruche logs` ce qui apparaît ou disparaît.
+- `sudo ruche monitor` montre en direct ce que consomment la machine et chaque service (CPU,
+  mémoire, volumes, trafic, relances), avec leurs courbes sur 24 h.
+  [Guide](docs/guide-sante.md#suivre-la-consommation).
+- `sudo ruche doctor --cluster` examine toutes les machines reliées depuis une seule, et
+  `sudo ruche test reseau --cluster` fait joindre vos sites par les autres, comme un visiteur.
+  [Guide](docs/guide-sante.md#toutes-les-machines-à-la-fois).
+- `sudo ruche alerte set` prévient votre téléphone (ntfy, Discord, Slack, ou tout outil qui reçoit
+  du JSON) quand un problème apparaît ou est réglé, quand Ruche attend `ruche unlock` et quand une
+  autre machine ne répond plus. [Guide](docs/guide-sante.md#être-prévenu-sur-son-téléphone).
+
+#### Le reste
+
+- `sudo ruche completion --mettre-a-jour` remet à jour l'autocomplétion seule, et
+  `ruche help completion` explique comment elle suit la version installée.
+
 ### Changé
 
 - `ruche update` et `ruche install` mettent aussi à jour l'autocomplétion de zsh et de fish si
@@ -222,9 +266,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Corrigé
 
-- Un service à volume s'arrêtait avant que sa nouvelle image soit téléchargée, si elle n'était pas déjà
-  sur la machine : la coupure durait autant que le téléchargement. L'image arrive maintenant d'abord,
-  et une image introuvable n'arrête plus rien. Un téléchargement ne retient plus les autres services.
+- **Arrêter le maître ne laisse plus le cluster sans maître.** Dans de rares cas, la machine qui
+  prenait la suite rendait aussitôt le rôle à celle qui s'éteignait, et il fallait quelques secondes
+  aux autres pour en choisir une. Une mise à jour du maître pouvait aussi le montrer.
 - Un service `export` d'une équipe se joint depuis ses projets. Avant, son nom répondait mais la
   connexion était bloquée. Il doit déclarer ses `ports`.
 - Le départ d'une instance ne gêne plus, quelques secondes, l'accès des autres au DNS et à Internet.
@@ -245,6 +289,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### À faire en mettant à jour
 
+- Lancez `sudo ruche update` sur **chaque** machine : une machine en 0.4.0 ne suit pas encore le
+  maître. Aucune part n'est demandée si Ruche est déverrouillé. À partir de la version suivante,
+  le maître seul suffira.
+- Pour revenir à la 0.4.0 : `sudo systemctl stop ruche ruche-entree`, puis l'ancien `ruche install`,
+  puis `sudo ruche unlock`. Ce n'est plus possible dans le cas suivant.
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
   déclaration, la première machine choisie par Ruche, le premier `disque`, le premier `depot`, le
   premier service avec `[sauvegarde]`, `type`, `ephemere`, `[demarrage]`, `relance_apres`,
@@ -258,6 +307,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### Limites
 
 - Une `config` n'est pas chiffrée : un mot de passe reste un `secret`.
+- Pas encore essayés : `ruche alerte` avec les vrais ntfy, Discord et Slack ; le suivi d'un dépôt Git
+  privé de GitLab.com, ou dans un cluster ; l'ensemble du cluster sur de vraies machines éloignées.
 - La première mise à jour vers cette version refuse les visites pendant une seconde au plus, le
   temps que `ruche-entree` prenne les ports. Les suivantes ne refusent plus rien.
 
@@ -456,7 +507,8 @@ Première version publiée, pour x86_64 et ARM 64 bits, sur une seule machine.
 - **Débogage** : `ruche debug` ouvre des outils à côté d'un service, sans y toucher.
 - **Depuis Kubernetes** : un guide et un inventaire pour recréer ses services.
 
-[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.4.0...main
+[Non publié]: https://github.com/sicDANGBE/ruche/compare/v0.5.0...main
+[0.5.0]: https://github.com/sicDANGBE/ruche/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sicDANGBE/ruche/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sicDANGBE/ruche/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sicDANGBE/ruche/compare/v0.1.0...v0.2.0

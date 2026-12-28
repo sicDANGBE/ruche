@@ -168,7 +168,19 @@ const IMAGE_PRETE: Duration = Duration::from_millis(200);
 
 /// Pilote partagé (clonable : réconciliateur, DNS, proxy).
 #[derive(Debug, Clone)]
-pub struct RuntimeDriver(Arc<Inner>);
+pub struct RuntimeDriver(Arc<Inner>, Depart);
+
+/// Quand le programme d'une instance démarre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Depart {
+    Aussitot,
+    /// Une fois que le DNS de son projet lui répond. Jamais pour un service :
+    /// la boucle qui ouvre ce DNS attend la création des services.
+    DnsPret,
+}
+
+/// Attente au plus du DNS d'un projet ; ensuite la tâche démarre quand même.
+const DNS_PRET: Duration = Duration::from_secs(60);
 
 fn err(code: &str, e: impl std::fmt::Display) -> String {
     format!("error[{code}]: {e}")
@@ -321,7 +333,7 @@ impl RuntimeDriver {
         }
         let archive = Archive::new(paths.journaux.clone());
         archive.trim();
-        Ok(Self(Arc::new(Inner {
+        let inner = Arc::new(Inner {
             rt,
             annexes,
             pods: Mutex::new(BTreeMap::new()),
@@ -340,7 +352,8 @@ impl RuntimeDriver {
             probes: Mutex::new(BTreeMap::new()),
             quotas: quotas.is_ok(),
             arrivees: Mutex::new(BTreeMap::new()),
-        })))
+        });
+        Ok(Self(inner, Depart::Aussitot))
     }
 
     /// Retire les secrets des spécifications écrites par une version antérieure.
@@ -1089,6 +1102,30 @@ impl RuntimeDriver {
         Ok((net, addr, range))
     }
 
+    /// Le même, pour les tâches : une tâche ratée n'est pas relancée, elle doit
+    /// donc trouver ses services dès sa première question.
+    pub fn pour_taches(&self) -> Self {
+        RuntimeDriver(self.0.clone(), Depart::DnsPret)
+    }
+
+    /// Demande depuis le réseau de l'instance : le pare-feu doit la laisser
+    /// passer aussi.
+    async fn attendre_dns(&self, id: &str, netns: &Path, passerelle: Ipv4Addr) {
+        let netns = netns.to_owned();
+        let sock = tokio::task::spawn_blocking(move || {
+            link::in_netns(&netns, || {
+                Ok(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)))
+            })
+        });
+        let pret = match sock.await {
+            Ok(Ok(Ok(s))) => ruche_dns::attendre(s, (passerelle, 53).into(), DNS_PRET).await,
+            _ => false,
+        };
+        if !pret {
+            ruche_journal::warn!("{id} : le DNS de son projet ne répond pas, elle démarre sans");
+        }
+    }
+
     async fn create_inner(
         &self,
         id: &str,
@@ -1131,6 +1168,9 @@ impl RuntimeDriver {
         .await
         .map_err(|e| err("R0901", e))?
         .map_err(net_err)?;
+        if self.1 == Depart::DnsPret {
+            self.attendre_dns(id, &netns, gateway).await;
+        }
         let (cs, secret) = self
             .assemble(Build {
                 id,

@@ -82,6 +82,7 @@ jobs:
           for f in scripts/install.sh scripts/notes.sh CHANGELOG.md; do
             gh api "repos/$GH_REPO/contents/$f?ref=$GITHUB_REF_NAME" -H "Accept: application/vnd.github.raw" > "${f##*/}"
           done
-          sh notes.sh "${GITHUB_REF_NAME#v}" > notes.md
+          # Les liens vers docs/ ne mènent nulle part depuis la page d'une version.
+          sh notes.sh "${GITHUB_REF_NAME#v}" | sed "s|](docs/|](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/docs/|g" > notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "Ruche $GITHUB_REF_NAME" --notes-file notes.md \
             ruche-x86_64 ruche-aarch64 SHA256SUMS install.sh
