@@ -453,7 +453,7 @@ impl ImageStore {
 
     /// Images des dernières versions de chaque service ; `None` si rien n'a
     /// jamais été noté.
-    fn versions(&self) -> Result<Option<BTreeMap<String, Vec<String>>>, ImageError> {
+    pub(crate) fn versions(&self) -> Result<Option<BTreeMap<String, Vec<String>>>, ImageError> {
         let path = self.dir.join(SERVICES);
         match fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b)

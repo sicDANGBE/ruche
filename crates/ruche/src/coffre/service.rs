@@ -1,4 +1,4 @@
-//! Copie d'un service vers ses disques, côté démon.
+//! Copie d'un service, ou de l'état de Ruche, vers ses disques, côté démon.
 //!
 //! Le démon ne touche jamais au disque de sauvegarde : débranché en pleine
 //! écriture, il figerait l'API. Tout passe par `ruche __coffre`.
@@ -17,7 +17,7 @@ use ruche_coffre::Instantane;
 use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec, UsageDisque};
 use ruche_core::{Name, NamespacePath};
 use ruche_runtime::coffre::Enclos;
-use ruche_state::{Command, Local, Registre, StateNode, Store};
+use ruche_state::{Command, Registre, StateNode, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,7 +27,8 @@ use tokio::sync::watch;
 use super::Echec;
 use super::cle::{self, Acces};
 use super::etat::{Suivis, interrompue};
-use super::hote::{Garde, Hote};
+use super::hote::{Export, Garde, Hote};
+use super::machine::{Ici, MACHINE};
 use super::processus::{
     Copier, Disque, Mission, Nouvelle, Ordre, Ouvrir, decoder, longueur, trame,
 };
@@ -97,17 +98,27 @@ pub enum Lanceur {
     Fil,
 }
 
-/// Copie demandée, d'un service vers un disque.
+/// Ce qu'une copie contient.
+#[derive(Clone, Copy)]
+enum Quoi<'a> {
+    Service(&'a ServiceSpec),
+    /// L'état de Ruche.
+    Etat,
+}
+
+/// Copie demandée, vers un disque.
 struct Demande<'a> {
-    service: &'a ServiceSpec,
     disque: &'a DisqueSpec,
     dossier: &'a str,
+    /// Cette machine : numéro et nom.
+    ici: u64,
+    machine: String,
 }
 
 /// Résultat d'une copie sur un disque.
 #[derive(Debug, Clone)]
 pub struct Fait {
-    /// `projet/service`.
+    /// `projet/service`, ou [`MACHINE`].
     pub service: String,
     /// Disque.
     pub disque: String,
@@ -119,6 +130,7 @@ pub struct Fait {
 pub struct Coffre {
     state: Arc<StateNode>,
     keyring: Arc<Keyring>,
+    ici: Arc<Ici>,
     hote: Box<dyn Hote>,
     lanceur: Lanceur,
     /// Une copie à la fois par service et par disque.
@@ -140,18 +152,19 @@ impl Coffre {
     /// Prêt à copier ; rien ne tourne avant.
     pub fn new(
         state: Arc<StateNode>,
-        local: Arc<Local>,
         keyring: Arc<Keyring>,
+        ici: Ici,
         hote: Box<dyn Hote>,
         lanceur: Lanceur,
     ) -> Arc<Self> {
         Arc::new(Coffre {
             state,
             keyring,
+            suivis: Suivis::ouvrir(ici.local.clone()),
+            ici: Arc::new(ici),
             hote,
             lanceur,
             files: Mutex::default(),
-            suivis: Suivis::ouvrir(local),
             arret: watch::Sender::new(false),
             en_cours: tokio::sync::RwLock::default(),
         })
@@ -172,11 +185,13 @@ impl Coffre {
     /// Copie un service vers chacun de ses disques. L'échec de l'un n'arrête
     /// pas les autres. L'erreur : rien n'a pu être essayé.
     pub async fn copier(&self, service: &ObjectKey) -> Result<Vec<Fait>, Echec> {
-        let _en_cours = self.en_cours.read().await;
-        if *self.arret.borrow() {
-            return Err(interrompue());
-        }
+        let _en_cours = self.entrer().await?;
         let nom = format!("{}/{}", service.namespace, service.name);
+        if nom == MACHINE {
+            return Err(rien(format!(
+                "`{nom}` est le nom des copies de l'état de Ruche : renommez ce service pour le copier"
+            )));
+        }
         let _tour = self.file(&format!("service {nom}")).lock_owned().await;
         let (spec, disques) = {
             let state = self.state.read();
@@ -189,6 +204,78 @@ impl Coffre {
             };
             (s.clone(), destinations(&state, s)?)
         };
+        Ok(self.essayer(Quoi::Service(&spec), &nom, disques).await)
+    }
+
+    /// Copie l'état de Ruche vers chaque disque de sauvegarde de cette machine.
+    pub async fn copier_etat(&self) -> Result<Vec<Fait>, Echec> {
+        let _en_cours = self.entrer().await?;
+        let _tour = self.file("etat").lock_owned().await;
+        if self.state.est_temoin() {
+            return Err(rien(
+                "cette machine est témoin, elle n'ouvre aucun secret : l'état se copie depuis une machine de confiance",
+            ));
+        }
+        let disques = self.disques_ici();
+        if disques.is_empty() {
+            return Err(rien("aucun disque de sauvegarde sur cette machine"));
+        }
+        Ok(self.essayer(Quoi::Etat, MACHINE, disques).await)
+    }
+
+    /// Vrai si l'état a un disque où aller, et si cette machine peut l'ouvrir.
+    pub fn etat_a_copier(&self) -> bool {
+        !self.state.est_temoin() && !self.disques_ici().is_empty()
+    }
+
+    /// Copie l'état de Ruche, ces services dans cet ordre, puis l'état encore
+    /// s'il a changé : remonté, il connaît alors tout ce que les services copiés
+    /// connaissaient.
+    pub async fn tout(&self, services: &[ObjectKey]) -> Vec<Value> {
+        let avant = self.state.read().revision();
+        let mut etat = self.copier_etat().await;
+        let mut faits = Vec::new();
+        for s in services {
+            faits.extend(Sauvegardes::copier(self, s).await);
+        }
+        if self.state.read().revision() != avant {
+            etat = self.copier_etat().await;
+        }
+        let mut tous = en_json(etat, MACHINE);
+        tous.append(&mut faits);
+        tous
+    }
+
+    /// Disques de sauvegarde branchés sur cette machine.
+    fn disques_ici(&self) -> Vec<(Name, Option<DisqueSpec>)> {
+        let Ok(vue) = self.state.vue() else {
+            return vec![];
+        };
+        let seule = !self.state.en_cluster();
+        let state = self.state.read();
+        let machine = nom_machine(&state, vue.id);
+        let ici = disques(&state).filter(|d| {
+            let Lieu::Vm { machine: m, .. } = &d.lieu;
+            seule || m.as_str() == machine
+        });
+        ici.map(|d| (d.name.clone(), Some(d.clone()))).collect()
+    }
+
+    /// Compte une copie de plus, sauf si Ruche s'arrête.
+    async fn entrer(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, Echec> {
+        let garde = self.en_cours.read().await;
+        match *self.arret.borrow() {
+            true => Err(interrompue()),
+            false => Ok(garde),
+        }
+    }
+
+    async fn essayer(
+        &self,
+        quoi: Quoi<'_>,
+        nom: &str,
+        disques: Vec<(Name, Option<DisqueSpec>)>,
+    ) -> Vec<Fait> {
         let mut faits = Vec::new();
         for (nom_disque, d) in disques {
             let resultat = match d {
@@ -197,10 +284,10 @@ impl Coffre {
                     format!("disque « {nom_disque} » : il n'est plus déclaré"),
                 )),
                 Some(d) => {
-                    self.suivis.commence(&nom, nom_disque.as_str());
+                    self.suivis.commence(nom, nom_disque.as_str());
                     let r = tokio::select! {
-                        r = self.vers(&spec, &d) => r,
-                        () = self.coupee(service) => Err(interrompue()),
+                        r = self.vers(quoi, &d) => r,
+                        () = self.coupee(quoi) => Err(interrompue()),
                     };
                     match &r {
                         Ok(_) => ruche_journal::info!("{nom} : copié sur « {nom_disque} »"),
@@ -215,14 +302,14 @@ impl Coffre {
                     r
                 }
             };
-            self.suivis.finit(&nom, nom_disque.as_str(), &resultat);
+            self.suivis.finit(nom, nom_disque.as_str(), &resultat);
             faits.push(Fait {
-                service: nom.clone(),
+                service: nom.to_owned(),
                 disque: nom_disque.to_string(),
                 resultat,
             });
         }
-        Ok(faits)
+        faits
     }
 
     /// Services à copier, les bases de données d'abord : ce qui en dépend est
@@ -241,12 +328,7 @@ impl Coffre {
             let export = s.sauvegarde.as_ref().is_some_and(|b| b.export.is_some());
             (s.namespace.to_string(), !export, s.name.to_string())
         });
-        let cles = specs.into_iter().map(|s| ObjectKey {
-            kind: Kind::Service,
-            namespace: s.namespace.clone(),
-            name: s.name.clone(),
-        });
-        cles.collect()
+        specs.into_iter().map(cle_objet).collect()
     }
 
     /// Reconnaît un disque neuf, ou le dossier où il est monté : la prochaine
@@ -286,10 +368,14 @@ impl Coffre {
     }
 
     /// Rend la main si la copie n'a plus lieu d'être.
-    async fn coupee(&self, service: &ObjectKey) {
+    async fn coupee(&self, quoi: Quoi<'_>) {
         let mut arret = self.arret.subscribe();
         let supprime = async {
-            while self.state.read().get(service).is_some() {
+            let Quoi::Service(s) = quoi else {
+                return std::future::pending().await;
+            };
+            let service = cle_objet(s);
+            while self.state.read().get(&service).is_some() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
@@ -301,7 +387,7 @@ impl Coffre {
 
     /// Attend son tour sur ce disque, puis copie. Tout abandon, ici ou plus bas,
     /// tue le processus et relance le service arrêté.
-    async fn vers(&self, s: &ServiceSpec, d: &DisqueSpec) -> Result<Instantane, Echec> {
+    async fn vers(&self, quoi: Quoi<'_>, d: &DisqueSpec) -> Result<Instantane, Echec> {
         let ici = self.state.vue().map_err(|e| interne(e.to_string()))?.id;
         let machine = nom_machine(&self.state.read(), ici);
         let Lieu::Vm {
@@ -319,75 +405,92 @@ impl Coffre {
             ));
         }
         let demande = Demande {
-            service: s,
             disque: d,
             dossier,
+            ici,
+            machine,
         };
         let tour = self.file(&format!("disque {}", d.name)).lock_owned().await;
         let acces = cle::acces(&self.keyring, ici).await;
         let acces = acces.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
-        self.mener(&demande, &acces, ici, machine, tour).await
+        match quoi {
+            Quoi::Service(s) => self.mener(s, &demande, &acces, tour).await,
+            Quoi::Etat => self.mener_etat(&demande, &acces, tour).await,
+        }
     }
 
-    async fn mener(
+    /// L'état de Ruche passe par le même tube qu'un export : rien n'en est posé en
+    /// clair sur un disque.
+    async fn mener_etat(
         &self,
         q: &Demande<'_>,
         acces: &Acces,
-        ici: u64,
-        machine: String,
         tour: Tour,
     ) -> Result<Instantane, Echec> {
-        let (s, disque) = (q.service, &q.disque.name);
-        let regle = s.sauvegarde.as_ref();
-        let export = regle.and_then(|r| r.export.as_ref());
-        let mut alertes = Vec::new();
-        let mut volumes = super::hote::Volumes::default();
-        if export.is_some() {
-            // Avant de réveiller le disque.
-            self.prete(s)?;
-        } else {
-            let voulus = voulus(s);
-            volumes = self.hote.volumes(s, voulus.clone()).await?;
-            for n in &voulus {
-                if !volumes.dossiers.iter().any(|(v, _)| v == n) {
-                    alertes.push(format!("volume `{n}` absent : il n'a jamais été créé"));
-                }
-            }
-            if volumes.dossiers.is_empty() {
-                return Err(rien(
-                    "aucun volume à copier : le service n'a jamais démarré",
-                ));
-            }
-        }
-        let arret = regle.is_some_and(|r| r.arret);
+        let (tube, sortie) = tube()?;
+        let mut enfant = self.ouvrir(q, acces, vec![], Some(tube), tour).await?;
+        // Pris une fois le disque prêt : le plus tard possible.
+        let (ici, ring) = (self.ici.clone(), self.keyring.clone());
+        let (n, nom, depot) = (q.ici, q.machine.clone(), acces.numero);
+        let sert = self.state.sert();
+        let paquet = tokio::task::spawn_blocking(move || ici.preparer(&ring, n, &nom, depot, sert));
+        let mut paquet = paquet.await.map_err(interne)??;
+        let mut alertes = std::mem::take(&mut paquet.alertes);
+        let copier = Ordre::Copier(Copier {
+            machine: q.machine.clone(),
+            service: MACHINE.into(),
+            export: true,
+            dossiers: vec![],
+            exclure: vec![],
+            base_uid: 0,
+        });
+        enfant.dire(&copier).await?;
+        let fin: Export = Box::pin(async move {
+            let ecrire =
+                tokio::task::spawn_blocking(move || paquet.ecrire(std::fs::File::from(sortie)));
+            let fait = ecrire.await.map_err(|e| e.to_string())?;
+            fait.map(|()| (0, String::new()))
+        });
+        let fini = enfant
+            .suivre(fin)
+            .await
+            .map_err(|e| match e.code.as_str() {
+                // Ce n'est pas la commande de quelqu'un.
+                "R1722" => Echec::new("R1723", format!("état de Ruche : {}", e.texte)),
+                _ => e,
+            })?;
+        finir(enfant, fini, &mut alertes).await
+    }
 
+    /// Lance le processus et lui fait ouvrir le dépôt, créé au besoin.
+    async fn ouvrir(
+        &self,
+        q: &Demande<'_>,
+        acces: &Acces,
+        volumes: Vec<(String, PathBuf)>,
+        tube: Option<OwnedFd>,
+        tour: Tour,
+    ) -> Result<Enfant, Echec> {
+        let disque = &q.disque.name;
         let (fiche, generation) = {
             let state = self.state.read();
             let g = state.blob(GENERATION).unwrap_or_default();
             let g = std::str::from_utf8(g).ok().and_then(|t| t.parse().ok());
             (Fiche::lire(&state, disque), g.unwrap_or(0))
         };
-        let connue = fiche.id.is_some() && fiche.machine == ici;
+        let connue = fiche.id.is_some() && fiche.machine == q.ici;
         let courante = connue && fiche.numero == acces.numero;
         let mission = Mission {
             cgroup: None,
             disque: Disque {
                 nom: disque.to_string(),
                 dossier: q.dossier.into(),
-                depot: nom_depot(ici, acces.numero),
+                depot: nom_depot(q.ici, acces.numero),
                 connu: courante,
-                precedent: (connue && !courante).then(|| nom_depot(ici, fiche.numero)),
+                precedent: (connue && !courante).then(|| nom_depot(q.ici, fiche.numero)),
                 accepte: fiche.accepte,
             },
-            volumes: volumes.dossiers,
-        };
-        let (tube, sortie) = match export {
-            Some(_) => {
-                let p = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC);
-                let (r, w) = p.map_err(|e| interne(e.to_string()))?;
-                (Some(r), Some(w))
-            }
-            None => (None, None),
+            volumes,
         };
         let mut enfant = self.lanceur.lancer(mission, tube, tour).await?;
         match tokio::time::timeout(REPONSE, enfant.lire()).await {
@@ -417,13 +520,52 @@ impl Coffre {
         };
         if !courante {
             let fiche = Fiche {
-                machine: ici,
+                machine: q.ici,
                 numero: acces.numero,
                 id: Some(id),
                 accepte: false,
             };
             self.enregistrer(&fiche, disque).await?;
         }
+        Ok(enfant)
+    }
+
+    async fn mener(
+        &self,
+        s: &ServiceSpec,
+        q: &Demande<'_>,
+        acces: &Acces,
+        tour: Tour,
+    ) -> Result<Instantane, Echec> {
+        let regle = s.sauvegarde.as_ref();
+        let export = regle.and_then(|r| r.export.as_ref());
+        let mut alertes = Vec::new();
+        let mut volumes = super::hote::Volumes::default();
+        if export.is_some() {
+            // Avant de réveiller le disque.
+            self.prete(s)?;
+        } else {
+            let voulus = voulus(s);
+            volumes = self.hote.volumes(s, voulus.clone()).await?;
+            for n in &voulus {
+                if !volumes.dossiers.iter().any(|(v, _)| v == n) {
+                    alertes.push(format!("volume `{n}` absent : il n'a jamais été créé"));
+                }
+            }
+            if volumes.dossiers.is_empty() {
+                return Err(rien(
+                    "aucun volume à copier : le service n'a jamais démarré",
+                ));
+            }
+        }
+        let arret = regle.is_some_and(|r| r.arret);
+
+        let (tube, sortie) = match export {
+            Some(_) => tube().map(|(r, w)| (Some(r), Some(w)))?,
+            None => (None, None),
+        };
+        let base_uid = volumes.base_uid;
+        let mut enfant = self.ouvrir(q, acces, volumes.dossiers, tube, tour).await?;
 
         let _pause: Option<Garde> = match arret {
             true => Some(self.hote.arreter(s).await?),
@@ -436,12 +578,12 @@ impl Coffre {
             );
         }
         let copier = Ordre::Copier(Copier {
-            machine,
+            machine: q.machine.clone(),
             service: format!("{}/{}", s.namespace, s.name),
             export: export.is_some(),
             dossiers: regle.map_or(vec![], |r| r.dossiers.clone()),
             exclure: regle.map_or(vec![], |r| r.exclure.clone()),
-            base_uid: volumes.base_uid,
+            base_uid,
         });
         let fini = match (export, sortie) {
             (Some(commande), Some(sortie)) => {
@@ -457,13 +599,7 @@ impl Coffre {
                 enfant.lire().await?
             }
         };
-        let Nouvelle::Fini(mut fini) = fini else {
-            return Err(refus(Ok(fini)));
-        };
-        enfant.sortir().await;
-        alertes.append(&mut fini.alertes);
-        fini.alertes = alertes;
-        Ok(*fini)
+        finir(enfant, fini, &mut alertes).await
     }
 
     fn prete(&self, s: &ServiceSpec) -> Result<String, Echec> {
@@ -500,6 +636,17 @@ fn refusee(e: &Echec) -> Value {
     json!({ "code": e.code, "erreur": e.texte, "aide": e.aide() })
 }
 
+fn en_json(r: Result<Vec<Fait>, Echec>, nom: &str) -> Vec<Value> {
+    match r {
+        Ok(faits) => faits.iter().map(Fait::json).collect(),
+        Err(e) => {
+            let mut v = refusee(&e);
+            v["service"] = json!(nom);
+            vec![v]
+        }
+    }
+}
+
 impl Sauvegardes for Coffre {
     fn a_copier(&self, projet: Option<&NamespacePath>) -> Vec<ObjectKey> {
         Coffre::a_copier(self, projet)
@@ -507,15 +654,17 @@ impl Sauvegardes for Coffre {
 
     fn copier<'a>(&'a self, service: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
         Box::pin(async move {
-            match Coffre::copier(self, service).await {
-                Ok(faits) => faits.iter().map(Fait::json).collect(),
-                Err(e) => {
-                    let mut v = refusee(&e);
-                    v["service"] = json!(format!("{}/{}", service.namespace, service.name));
-                    vec![v]
-                }
-            }
+            let nom = format!("{}/{}", service.namespace, service.name);
+            en_json(Coffre::copier(self, service).await, &nom)
         })
+    }
+
+    fn etat_a_copier(&self) -> bool {
+        Coffre::etat_a_copier(self)
+    }
+
+    fn tout<'a>(&'a self, services: &'a [ObjectKey]) -> BoxFuture<'a, Vec<Value>> {
+        Box::pin(Coffre::tout(self, services))
     }
 
     fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, String>> {
@@ -556,7 +705,39 @@ fn nom_machine(state: &Store, id: u64) -> String {
     })
 }
 
+fn cle_objet(s: &ServiceSpec) -> ObjectKey {
+    ObjectKey {
+        kind: Kind::Service,
+        namespace: s.namespace.clone(),
+        name: s.name.clone(),
+    }
+}
+
+/// Lecture et écriture.
+fn tube() -> Result<(OwnedFd, OwnedFd), Echec> {
+    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(interne)
+}
+
+/// Laisse sortir le processus ; `alertes` passe avant les siennes.
+async fn finir(
+    mut enfant: Enfant,
+    fini: Nouvelle,
+    alertes: &mut Vec<String>,
+) -> Result<Instantane, Echec> {
+    let Nouvelle::Fini(mut fini) = fini else {
+        return Err(refus(Ok(fini)));
+    };
+    enfant.sortir().await;
+    alertes.append(&mut fini.alertes);
+    fini.alertes = std::mem::take(alertes);
+    Ok(*fini)
+}
+
+/// Vrai si ce suivi sert encore.
 fn existe(state: &Store, service: &str) -> bool {
+    if service == MACHINE {
+        return true;
+    }
     let parse = || {
         let (ns, nom) = service.rsplit_once('/')?;
         Some(ObjectKey {

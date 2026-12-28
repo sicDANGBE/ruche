@@ -669,11 +669,14 @@ pub enum DisqueAction {
 pub enum SauvegardeAction {
     /// Copie maintenant un service, un projet, ou tout.
     ///
+    /// Sans service ni projet, l'état de Ruche est copié aussi : objets, secrets,
+    /// certificats, identité de la machine, images `local/…`.
+    ///
     /// Rend la main à la fin. Couper la commande n'arrête pas la copie. Une
     /// copie où il manque quelque chose est écrite, mais la commande échoue et
     /// dit quoi.
     #[command(after_help = "Exemples :
-  sudo ruche sauvegarde lancer                          tous les services
+  sudo ruche sauvegarde lancer                          l'état de Ruche et tous les services
   sudo ruche sauvegarde lancer -n maison/site           ceux d'un projet
   sudo ruche sauvegarde lancer base -n maison/site      un seul")]
     Lancer {

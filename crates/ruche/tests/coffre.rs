@@ -402,3 +402,35 @@ fn renewed_key_goes_to_a_new_folder() {
     ok(&mut s.client(&["disque", "accepter", "coffre"]));
     ok(&mut s.lancer());
 }
+
+/// Sans service nommé, l'état de Ruche est copié aussi, par le même processus
+/// enfermé.
+#[test]
+fn whole_copy_starts_with_the_state() {
+    if sans_root() {
+        return;
+    }
+    let s = Serveur::new();
+    let o = ok(&mut s.client(&["sauvegarde", "lancer"]));
+    let dit = String::from_utf8_lossy(&o.stdout);
+    let lignes: Vec<&str> = dit.lines().collect();
+    assert_eq!(lignes.len(), 2, "{dit}");
+    assert!(lignes[0].starts_with("✓ ruche/machine → coffre"), "{dit}");
+    assert!(lignes[1].starts_with("✓ m/site → coffre"), "{dit}");
+    let depot = s.disque.mnt.join("machine-1-1");
+    let mot = s.avec_parts(&["sauvegarde", "cle"]);
+    restic(&depot, mot.trim(), &["check", "--read-data"]);
+    let args = [
+        "dump",
+        "--tag",
+        "service=ruche/machine",
+        "latest",
+        "/export",
+    ];
+    let lu = restic(&depot, mot.trim(), &args);
+    let lignes: Vec<&[u8]> = lu.splitn(3, |b| *b == b'\n').collect();
+    let machine: serde_json::Value = serde_json::from_slice(lignes[0]).unwrap();
+    assert_eq!(machine["machine"], 1);
+    let etat: serde_json::Value = serde_json::from_slice(lignes[1]).unwrap();
+    assert!(etat["objets"].to_string().contains("exemple.org/site"));
+}

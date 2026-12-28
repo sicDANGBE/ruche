@@ -207,18 +207,18 @@ pub struct Store {
 /// Contenu sérialisable du magasin (pour les instantanés).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
-    revision: u64,
+    pub(crate) revision: u64,
     #[serde(with = "json_entries")]
-    objects: BTreeMap<ObjectKey, Versioned<Object>>,
-    fences: BTreeMap<VolumeKey, u64>,
-    audit_head: Option<(u64, [u8; 32])>,
-    blobs: BTreeMap<String, Vec<u8>>,
+    pub(crate) objects: BTreeMap<ObjectKey, Versioned<Object>>,
+    pub(crate) fences: BTreeMap<VolumeKey, u64>,
+    pub(crate) audit_head: Option<(u64, [u8; 32])>,
+    pub(crate) blobs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Snapshot {
     /// La même sur toutes les machines qui ont le même contenu, quelle que soit
     /// leur version : un champ inutilisé ne s'écrit pas.
-    fn empreinte(&self) -> [u8; 32] {
+    pub(crate) fn empreinte(&self) -> [u8; 32] {
         let mut h = Hache(blake3::Hasher::new());
         // Écrire dans un hachage n'échoue pas.
         let _ = serde_json::to_writer(&mut h, &self.revision);

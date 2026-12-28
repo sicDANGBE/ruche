@@ -1,5 +1,7 @@
 //! Copies de bout en bout, relues par le vrai `restic`.
 
+mod etat;
+
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -9,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use ruche_api::Sealer;
+use ruche_api::{FileTrail, Sealer};
 use ruche_coffre::Instantane;
 use ruche_config::{Kind, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
@@ -18,6 +20,7 @@ use serde_json::{Value, json};
 
 use super::etat::{Essai, Suivi, Suivis};
 use super::hote::{Export, Garde, Hote, Volumes};
+use super::machine::{Ici, Reglages};
 use super::processus::{GENERATION, Mission, Nouvelle, Place, servir, trame};
 use super::service::{Coffre, Lanceur};
 use super::{Echec, cle};
@@ -122,6 +125,7 @@ struct Essais {
     coffre: Arc<Coffre>,
     hote: Arc<Faux>,
     local: Arc<Local>,
+    audit: Arc<FileTrail>,
     disque: tempfile::TempDir,
 }
 
@@ -130,6 +134,27 @@ fn cle_de(service: &str) -> ObjectKey {
         kind: Kind::Service,
         namespace: "m".parse().unwrap(),
         name: service.parse().unwrap(),
+    }
+}
+
+/// Ce que la machine de test garde hors de l'état.
+fn ici(env: &Env, local: &Arc<Local>, audit: &Arc<FileTrail>) -> Ici {
+    let d = env.dir.path();
+    let images = crate::driver::Paths::under(d).images;
+    Ici {
+        data: d.to_owned(),
+        local: local.clone(),
+        images: ruche_image::ImageStore::open(images).unwrap(),
+        audit: audit.clone(),
+        reglages: Reglages {
+            https: "0.0.0.0:443".into(),
+            http: "0.0.0.0:80".into(),
+            miroirs: vec![],
+            acme_annuaire: "https://exemple.org/annuaire".into(),
+            acme_contact: None,
+            acme_racine: None,
+        },
+        acme_racine: Some(d.join("racine.pem")),
     }
 }
 
@@ -147,10 +172,14 @@ impl Essais {
         std::fs::write(hote.volumes.join("v/page"), "bonjour").unwrap();
         let local = Local::ouvrir(env.dir.path(), &env.state.read()).unwrap();
         let local = Arc::new(local);
+        let journal = env.dir.path().join("audit.log");
+        let audit = FileTrail::open(&journal, env.state.clone(), local.clone());
+        let audit = audit.await.unwrap();
+        std::fs::write(env.dir.path().join("racine.pem"), "PEM").unwrap();
         let coffre = Coffre::new(
             env.state.clone(),
-            local.clone(),
             env.ring.clone(),
+            ici(&env, &local, &audit),
             Box::new(hote.clone()),
             Lanceur::Fil,
         );
@@ -159,6 +188,7 @@ impl Essais {
             coffre,
             hote,
             local,
+            audit,
             disque,
         };
         e.declarer_disque("coffre", e.disque.path()).await;
@@ -602,8 +632,8 @@ async fn locked_ruche_does_not_copy() {
     e.fichiers("site", "").await;
     let ferme = Coffre::new(
         e.env.state.clone(),
-        e.local.clone(),
         e.env.restarted(),
+        ici(&e.env, &e.local, &e.audit),
         Box::new(e.hote.clone()),
         Lanceur::Fil,
     );

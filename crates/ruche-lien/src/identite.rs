@@ -120,6 +120,22 @@ impl Identite {
         Ok(Self { paire, pkcs8 })
     }
 
+    /// Contenu de la clé de `dossier`, pour une sauvegarde chiffrée ; `None` tant
+    /// que cette machine n'en a pas eu besoin.
+    pub fn exporter(dossier: &Path) -> Result<Option<Vec<u8>>, LienError> {
+        match dossier.join(FICHIER).try_exists() {
+            Ok(false) => Ok(None),
+            _ => Self::ouvrir(dossier).map(|i| Some(i.pkcs8)),
+        }
+    }
+
+    /// Clé publique d'une identité sauvegardée ; `None` si elle est abîmée.
+    pub fn exportee(octets: &[u8]) -> Option<ClePublique> {
+        let paire = Ed25519KeyPair::from_pkcs8(octets).ok()?;
+        let pkcs8 = octets.to_vec();
+        Some(Self { paire, pkcs8 }.cle())
+    }
+
     /// Clé publique, à inscrire au registre.
     pub fn cle(&self) -> ClePublique {
         let mut k = [0; 32];

@@ -12,7 +12,7 @@ use ruche_core::{Name, NamespacePath};
 use ruche_reconcile::SecretError;
 use ruche_reprise::{CLE, Coffre, Contenu, Reserve};
 use ruche_secrets::{MasterCheck, MasterKey, Sealed, Share, WrappedKey};
-use ruche_state::{Command, Registre, StateNode, Store};
+use ruche_state::{Command, Registre, Snapshot, StateNode, Store};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -167,6 +167,42 @@ pub fn copie_enveloppee(state: &StateNode, machine: u64) -> Option<WrappedKey> {
 /// Vrai si l'état garde la clé de copie d'une machine.
 pub fn a_une_copie(state: &Store) -> bool {
     state.blob_keys(COPIE).any(|k| plein(state, k))
+}
+
+/// Clés de projet et de copie de cet état.
+fn cles_enveloppees(etat: &Snapshot) -> Vec<String> {
+    let mut cles = [etat.cles(NSKEY), etat.cles(COPIE)].concat();
+    cles.retain(|k| etat.blob(k).is_some_and(|b| !b.is_empty()));
+    cles
+}
+
+/// Rend à la clé maître l'état d'une copie, fait par [`Keyring::pour_copie`].
+/// `cle` est la clé de copie de `machine`, tirée du `ruche.cle` du dépôt ; `maitre`
+/// vient de 2 parts. Une clé qui ne s'ouvre pas arrête tout.
+#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
+pub fn depuis_copie(
+    mut etat: Snapshot,
+    machine: u64,
+    maitre: &MasterKey,
+    cle: &WrappedKey,
+) -> Result<Snapshot, String> {
+    let copie = ruche_secrets::cle_de_copie(maitre, cle).map_err(|e| e.to_string())?;
+    let propre = copie_blob(machine);
+    if etat.blob(&propre).is_some() {
+        return Err(format!("{propre} ne devrait pas être dans une copie"));
+    }
+    let cles = cles_enveloppees(&etat);
+    if !cles.contains(&nskey_blob(&platform_ns())) {
+        return Err("la clé du namespace plateforme manque".into());
+    }
+    for k in cles {
+        let w = WrappedKey::from_bytes(etat.blob(&k).unwrap_or_default());
+        let w = w.and_then(|w| ruche_secrets::rewrap(&copie, maitre, &w));
+        let w = w.map_err(|e| format!("{k} : {e}"))?;
+        etat.poser(&k, Some(w.to_bytes()));
+    }
+    etat.poser(&propre, Some(cle.to_bytes()));
+    Ok(etat)
 }
 
 /// Lit des parts recopiées ; l'erreur dit laquelle est illisible.
@@ -448,6 +484,47 @@ impl Keyring {
             numero: numero(&state, machine),
             cle,
         })
+    }
+
+    /// L'état, prêt à entrer dans le dépôt numéro `depot` de `machine`. Ses clés
+    /// sont remises sous la clé de copie : les parts en vigueur les rouvriront,
+    /// même après un `ruche rekey`. La clé de copie elle-même n'y est pas, elle est
+    /// dans `ruche.cle`. [`depuis_copie`] fait l'inverse.
+    pub fn pour_copie(&self, machine: u64, depot: u64) -> Result<Snapshot, String> {
+        // Avant l'état : le prendre d'abord bloquerait un lecteur.
+        let masters = self.masters().clone();
+        let mut etat = {
+            let state = self.state.read();
+            if numero(&state, machine) != depot {
+                return Err("la clé des copies vient d'être renouvelée".into());
+            }
+            state.snapshot()
+        };
+        let ouvre = |k: &str, w: &WrappedKey| {
+            let m = masters.iter().find(|m| ruche_secrets::opens(m, w));
+            m.ok_or_else(|| format!("{k} : la clé maître en service ne l'ouvre pas"))
+        };
+        let lire = |k: &str, b: &[u8]| WrappedKey::from_bytes(b).map_err(|e| format!("{k} : {e}"));
+        let propre = copie_blob(machine);
+        let copie = lire(&propre, etat.blob(&propre).unwrap_or_default())?;
+        let copie = ruche_secrets::cle_de_copie(ouvre(&propre, &copie)?, &copie);
+        let copie = copie.map_err(|e| e.to_string())?;
+        for k in cles_enveloppees(&etat) {
+            let marque = neuve(&k);
+            // Une clé neuve n'a jamais servi : elle sera refaite.
+            let jamais = etat.blob(&marque).is_some_and(|b| !b.is_empty());
+            etat.poser(&marque, None);
+            if jamais || k == propre {
+                etat.poser(&k, None);
+                continue;
+            }
+            let w = lire(&k, etat.blob(&k).unwrap_or_default())?;
+            let w = ruche_secrets::rewrap(ouvre(&k, &w)?, &copie, &w);
+            let w = w.map_err(|e| format!("{k} : {e}"))?;
+            etat.poser(&k, Some(w.to_bytes()));
+        }
+        etat.poser(EN_COURS, None);
+        Ok(etat)
     }
 
     /// Remplace la clé de copie de cette machine, et rend le numéro du dépôt

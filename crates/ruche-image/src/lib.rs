@@ -13,6 +13,7 @@ mod faits;
 mod harden;
 mod profil;
 mod pull;
+mod sauvegarde;
 mod sbom;
 mod store;
 
@@ -23,6 +24,7 @@ pub use faits::{LayerFacts, SecretHit};
 pub use harden::{Change, HardenOptions, LABEL_SOURCE, harden, plan};
 pub use profil::{Detail, LABEL_TMPFS, LABEL_VOLUMES, Rule, Status, Verdict, check, declared};
 pub use pull::{Puller, ensure, ensure_facts};
+pub use sauvegarde::{Locales, completer};
 pub use sbom::{Sbom, generate};
 pub use store::{ImageConfig, ImageStore, Keep, RootfsLayers, Swept};
 

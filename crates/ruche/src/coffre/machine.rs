@@ -1,0 +1,361 @@
+//! Ce qu'il faut pour remonter cette machine ailleurs : son état, ses clés, son
+//! identité et les images faites ici.
+//!
+//! Un seul flux, dans une copie au nom de [`MACHINE`] :
+//!
+//! ```text
+//! une ligne de JSON    Entete : la machine, hors de l'état
+//! une ligne de JSON    l'état (`Snapshot::exporter`)
+//! un tar               les images (`ImageStore::exporter`)
+//! ```
+//!
+//! Avec restic seul : `dump latest /export | head -n 1`, ou `| tail -n +3 | tar t`.
+//!
+//! La clé maître n'y est jamais. Pour tout rouvrir : 2 parts et le `ruche.cle` du
+//! dépôt la redonnent, elle ouvre la clé de copie, qui ouvre les clés de projet.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use data_encoding::BASE64;
+use ruche_api::FileTrail;
+use ruche_audit::{AuditEntry, Fin, Outcome};
+use ruche_config::Object;
+use ruche_image::{ImageError, ImageStore};
+use ruche_lien::Identite;
+use ruche_reconcile::service_prefix;
+use ruche_secrets::{MasterKey, WrappedKey};
+use ruche_state::{Local, Snapshot};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use super::Echec;
+use crate::alloc::Alloc;
+use crate::keyring::{self, Keyring};
+
+/// Nom de ces copies, à la place de `projet/service`.
+pub const MACHINE: &str = "ruche/machine";
+/// Format de l'en-tête, et le plus récent lu.
+const VERSION: u32 = 1;
+/// Plus longue ligne, écrite ou lue.
+const LIGNE: u64 = 256 << 20;
+
+/// Options de `ruche server` : elles vivent dans l'unité systemd, pas dans l'état.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reglages {
+    /// `--https`
+    pub https: String,
+    /// `--http`
+    pub http: String,
+    /// `--miroir`
+    pub miroirs: Vec<String>,
+    /// `--acme-annuaire`
+    pub acme_annuaire: String,
+    /// `--acme-contact`
+    pub acme_contact: Option<String>,
+    /// Contenu du fichier de `--acme-racine`.
+    pub acme_racine: Option<String>,
+}
+
+/// Première ligne.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entete {
+    version: u32,
+    /// Version de Ruche.
+    pub ruche: String,
+    /// Numéro de la machine, celui de son dépôt.
+    pub machine: u64,
+    /// Son nom.
+    pub nom: String,
+    /// Son processeur, comme `std::env::consts::ARCH`.
+    pub architecture: String,
+    /// Clé d'identité (`noeud.cle`), en base64 ; absente si elle n'a jamais servi.
+    identite: Option<String>,
+    /// Plages d'uid et adresses des projets.
+    alloc: Option<Value>,
+    /// Jetons d'isolement des volumes : ceux du serveur neuf doivent les dépasser.
+    pub epoques: BTreeMap<String, u64>,
+    /// Options du démon.
+    pub reglages: Reglages,
+    /// Fin du journal d'audit ; absente s'il était vide ou altéré.
+    pub audit: Option<Fin>,
+    /// Images qui suivent l'état.
+    pub images: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for Entete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entete")
+            .field("machine", &self.machine)
+            .field("nom", &self.nom)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Ce que la machine garde hors de l'état.
+#[derive(Debug)]
+pub struct Ici {
+    /// Dossier de données.
+    pub data: PathBuf,
+    /// État propre à la machine.
+    pub local: Arc<Local>,
+    /// Images.
+    pub images: ImageStore,
+    /// Journal d'audit.
+    pub audit: Arc<FileTrail>,
+    /// Options du démon ; `acme_racine` y est vide.
+    pub reglages: Reglages,
+    /// Fichier de `--acme-racine`.
+    pub acme_racine: Option<PathBuf>,
+}
+
+/// De quoi écrire une copie de la machine.
+pub struct Paquet {
+    entete: Zeroizing<Vec<u8>>,
+    etat: Vec<u8>,
+    images: BTreeSet<String>,
+    magasin: ImageStore,
+    /// Ce qui n'y est pas et devrait y être.
+    pub alertes: Vec<String>,
+}
+
+fn rate(e: impl std::fmt::Display) -> Echec {
+    Echec::new("R1723", format!("état de Ruche : {e}"))
+}
+
+impl Ici {
+    /// Rassemble la copie. `depot` : numéro du dépôt où elle ira. `sert` : les
+    /// services tournent ici, leurs images doivent donc y être.
+    pub fn preparer(
+        &self,
+        ring: &Keyring,
+        machine: u64,
+        nom: &str,
+        depot: u64,
+        sert: bool,
+    ) -> Result<Paquet, Echec> {
+        let etat = ring.pour_copie(machine, depot).map_err(rate)?;
+        let octets = etat.exporter();
+        // Une copie que rien ne relirait ne vaut pas mieux que pas de copie.
+        match Snapshot::importer(&octets) {
+            Ok(lu) if lu == etat => {}
+            Ok(_) => return Err(rate("il ne se relit pas à l'identique")),
+            Err(e) => return Err(rate(e)),
+        }
+        let mut alertes = Vec::new();
+        let services = etat.objets().filter_map(|o| match o {
+            Object::Service(s) => Some((service_prefix(&s.namespace, &s.name), s.image.clone())),
+            _ => None,
+        });
+        let images = self.images.locales(&services.collect()).map_err(rate)?;
+        if sert {
+            let dit =
+                |i| format!("image `{i}` déclarée mais absente d'ici : elle n'est pas copiée");
+            alertes.extend(images.absentes.into_iter().map(dit));
+        }
+        let audit = self.audit.fin().unwrap_or_else(|e| {
+            alertes.push(format!("fin de l'audit non copiée : {e}"));
+            None
+        });
+        let mut reglages = self.reglages.clone();
+        if let Some(p) = &self.acme_racine {
+            match std::fs::read_to_string(p) {
+                Ok(pem) => reglages.acme_racine = Some(pem),
+                Err(e) => alertes.push(format!("{} non copié : {e}", p.display())),
+            }
+        }
+        let identite = Identite::exporter(&self.data).map_err(rate)?;
+        // Relue ici aussi : abîmée, elle ne servirait pas ailleurs.
+        let alloc = Alloc::load(&self.local).map_err(rate)?;
+        let alloc = (alloc != Alloc::default()).then(|| json!(alloc));
+        let entete = Entete {
+            version: VERSION,
+            ruche: env!("CARGO_PKG_VERSION").into(),
+            machine,
+            nom: nom.to_owned(),
+            architecture: std::env::consts::ARCH.into(),
+            identite: identite.map(|i| BASE64.encode(&i)),
+            alloc,
+            epoques: self.local.epoques().map_err(rate)?,
+            reglages,
+            audit,
+            images: images.presentes.clone(),
+        };
+        let entete = serde_json::to_vec(&entete).expect("sérialisation sans échec");
+        for l in [&entete, &octets] {
+            if l.len() as u64 >= LIGNE {
+                return Err(rate(format!("{} octets, c'est trop", l.len())));
+            }
+        }
+        Ok(Paquet {
+            entete: entete.into(),
+            etat: octets,
+            images: images.presentes,
+            magasin: self.images.clone(),
+            alertes,
+        })
+    }
+}
+
+impl Paquet {
+    /// Écrit la copie. Après une erreur, ce qui est déjà écrit ne vaut rien.
+    pub fn ecrire(self, mut vers: impl Write) -> Result<(), String> {
+        for l in [&self.entete[..], &self.etat] {
+            let r = vers.write_all(l).and_then(|()| vers.write_all(b"\n"));
+            r.map_err(|e| e.to_string())?;
+        }
+        let r = self.magasin.exporter(&self.images, vers);
+        r.map_err(|e| e.to_string())
+    }
+}
+
+/// Copie d'une machine qui ne se relit pas.
+#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
+#[derive(Debug)]
+pub enum CopieError {
+    /// Abîmée, incomplète, ou d'autre chose.
+    Illisible(String),
+    /// Faite par une version plus récente.
+    Version(u32),
+}
+
+impl std::fmt::Display for CopieError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CopieError::Illisible(e) => {
+                write!(
+                    f,
+                    "copie de la machine illisible : {e} ; rien n'a été repris"
+                )
+            }
+            CopieError::Version(v) => write!(
+                f,
+                "copie de la machine au format {v}, plus récent que ce Ruche : prenez la dernière version ; rien n'a été repris"
+            ),
+        }
+    }
+}
+
+/// Copie d'une machine, relue et vérifiée. L'état est encore sous la clé de
+/// copie.
+#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
+#[derive(Debug)]
+pub struct Relue<R> {
+    /// La machine, hors de l'état.
+    pub entete: Entete,
+    /// Clé d'identité.
+    pub identite: Option<Zeroizing<Vec<u8>>>,
+    /// Plages d'uid et adresses.
+    pub alloc: Option<Alloc>,
+    etat: Snapshot,
+    images: R,
+}
+
+#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
+fn illisible(e: impl std::fmt::Display) -> CopieError {
+    CopieError::Illisible(e.to_string())
+}
+
+#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
+fn ligne(de: &mut impl BufRead) -> Result<Zeroizing<Vec<u8>>, CopieError> {
+    let mut l = Zeroizing::new(Vec::new());
+    de.take(LIGNE)
+        .read_until(b'\n', &mut l)
+        .map_err(illisible)?;
+    match l.pop() {
+        Some(b'\n') => Ok(l),
+        _ => Err(illisible("elle s'arrête trop tôt")),
+    }
+}
+
+/// Relit une copie jusqu'à ses images, sans rien écrire.
+#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
+pub fn relire<R: Read>(de: R) -> Result<Relue<BufReader<R>>, CopieError> {
+    /// Lue d'abord, seule : le reste d'un format futur a le droit d'être autre.
+    #[derive(Deserialize)]
+    struct Format {
+        version: u32,
+    }
+    let mut de = BufReader::new(de);
+    let premiere = ligne(&mut de)?;
+    let f: Format = serde_json::from_slice(&premiere).map_err(illisible)?;
+    if f.version > VERSION {
+        return Err(CopieError::Version(f.version));
+    }
+    let entete: Entete = serde_json::from_slice(&premiere).map_err(illisible)?;
+    if entete.version != VERSION || entete.machine == 0 {
+        return Err(illisible("en-tête impossible"));
+    }
+    if entete.audit.as_ref().is_some_and(|a| !a.verifier()) {
+        return Err(illisible("la fin de l'audit ne se suit pas"));
+    }
+    let identite = match &entete.identite {
+        None => None,
+        Some(i) => {
+            let i = BASE64.decode(i.as_bytes()).map(Zeroizing::new);
+            let i = i.ok().filter(|i| Identite::exportee(i).is_some());
+            Some(i.ok_or_else(|| illisible("clé d'identité abîmée"))?)
+        }
+    };
+    let alloc = entete.alloc.clone().map(serde_json::from_value);
+    let alloc = alloc.transpose().map_err(illisible)?;
+    let etat = Snapshot::importer(&ligne(&mut de)?).map_err(illisible)?;
+    Ok(Relue {
+        entete,
+        identite,
+        alloc,
+        etat,
+        images: de,
+    })
+}
+
+#[allow(dead_code)] // branché avec `ruche restaurer` (tâche 11)
+impl<R: Read> Relue<R> {
+    /// L'état, pour montrer ce que contient la copie.
+    pub fn etat(&self) -> &Snapshot {
+        &self.etat
+    }
+
+    /// L'état à donner au serveur neuf : ses clés sont remises sous `maitre`, et il
+    /// ne se croit plus au bout de l'ancien journal d'audit, que
+    /// [`Relue::suite_audit`] raconte. `cle` vient du `ruche.cle` du dépôt.
+    pub fn rouvrir(&self, maitre: &MasterKey, cle: &WrappedKey) -> Result<Snapshot, CopieError> {
+        let n = self.entete.machine;
+        let etat = keyring::depuis_copie(self.etat.clone(), n, maitre, cle);
+        let mut etat = etat.map_err(illisible)?;
+        etat.oublier_audit(n);
+        Ok(etat)
+    }
+
+    /// Première entrée du nouveau journal d'audit. Il ne continue pas la chaîne
+    /// d'avant : il dit où elle s'est arrêtée, d'après la copie.
+    pub fn suite_audit(&self) -> AuditEntry {
+        let a = self.entete.audit.as_ref();
+        AuditEntry {
+            at: SystemTime::now(),
+            actor: "ruche".into(),
+            action: "audit-coupe".into(),
+            target: "plateforme".into(),
+            outcome: Outcome::Ok,
+            details: Some(json!({
+                "raison": "serveur remonté d'une copie : le journal d'avant n'a pas suivi",
+                "machine": self.entete.nom,
+                "derniere": a.map(|a| a.numero),
+                "hachage": a.map(|a| &a.hachage),
+                "lignes_gardees": a.map_or(0, |a| a.lignes.len()),
+            })),
+        }
+    }
+
+    /// Remet les images dans `magasin`, sans leurs couches d'origine :
+    /// voir [`ruche_image::completer`].
+    pub fn images(self, magasin: &ImageStore) -> Result<(), ImageError> {
+        magasin.importer(self.images, &self.entete.images)
+    }
+}

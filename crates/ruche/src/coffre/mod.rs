@@ -1,8 +1,9 @@
-//! Sauvegardes : clé, processus de copie, et copie des services.
+//! Sauvegardes : clé, processus de copie, copie des services et de l'état.
 
 pub mod cle;
 mod etat;
 pub mod hote;
+pub mod machine;
 pub mod processus;
 pub mod service;
 #[cfg(test)]

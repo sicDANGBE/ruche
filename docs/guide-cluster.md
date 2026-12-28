@@ -220,7 +220,8 @@ Ruche ne lance rien sur les autres machines : lancez
   machine déchiffre. N'y placez que des services dont les secrets peuvent y vivre.
 
 La clé d'une machine est dans `/var/lib/ruche/noeud.cle`, lisible par root seul. Ne la copiez pas :
-deux machines avec la même clé se gênent, et Ruche le signale (`R1504`).
+deux machines avec la même clé se gênent, et Ruche le signale (`R1504`). Elle est déjà, chiffrée,
+dans les [copies de l'état de Ruche](guide-sauvegarde.md#létat-de-ruche).
 
 ## Un port réservé, si besoin
 

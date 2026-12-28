@@ -163,12 +163,16 @@ async fn refused(ctx: &ApiContext, id: &Identity, e: CleCopieError) -> Response<
     e.response()
 }
 
-/// Copies des services de cette machine.
+/// Copies des services et de l'état de cette machine.
 pub trait Sauvegardes: Send + Sync {
     /// Services qui ont un disque où aller, dans l'ordre où les copier.
     fn a_copier(&self, projet: Option<&NamespacePath>) -> Vec<ObjectKey>;
     /// Copie un service, et rend un objet JSON par disque.
     fn copier<'a>(&'a self, service: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>>;
+    /// Vrai si l'état de Ruche se copie d'ici.
+    fn etat_a_copier(&self) -> bool;
+    /// Copie l'état de Ruche, ces services, puis l'état encore s'il a changé.
+    fn tout<'a>(&'a self, services: &'a [ObjectKey]) -> BoxFuture<'a, Vec<Value>>;
     /// Reconnaît un disque neuf ; faux s'il n'est pas déclaré.
     fn accepter<'a>(&'a self, disque: &'a Name) -> BoxFuture<'a, Result<bool, String>>;
     /// Change la clé des copies de cette machine ; rend le nom du dépôt neuf.
@@ -184,6 +188,12 @@ impl Sauvegardes for SansSauvegardes {
         vec![]
     }
     fn copier<'a>(&'a self, _: &'a ObjectKey) -> BoxFuture<'a, Vec<Value>> {
+        Box::pin(async { vec![] })
+    }
+    fn etat_a_copier(&self) -> bool {
+        false
+    }
+    fn tout<'a>(&'a self, _: &'a [ObjectKey]) -> BoxFuture<'a, Vec<Value>> {
         Box::pin(async { vec![] })
     }
     fn accepter<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<bool, String>> {
@@ -212,7 +222,8 @@ struct Demande {
     service: Option<Name>,
 }
 
-/// `POST /v1/sauvegarde/lancer` : copie un service, ceux d'un projet, ou tous.
+/// `POST /v1/sauvegarde/lancer` : copie un service, ceux d'un projet, ou
+/// tout, avec l'état de Ruche.
 pub(crate) async fn run(ctx: &ApiContext, id: &Identity, req: Request<Incoming>) -> Response<Body> {
     const ACTION: &str = "sauvegarde-lancer";
     if let Err(r) = admin(ctx, id, ACTION).await {
@@ -230,6 +241,7 @@ pub(crate) async fn run(ctx: &ApiContext, id: &Identity, req: Request<Incoming>)
             Err(e) => return invalide(e.to_string()),
         },
     };
+    let etat = d.namespace.is_none() && d.service.is_none() && ctx.sauvegardes.etat_a_copier();
     let services = match (d.namespace, d.service) {
         (Some(namespace), Some(name)) => vec![ObjectKey {
             kind: Kind::Service,
@@ -239,7 +251,7 @@ pub(crate) async fn run(ctx: &ApiContext, id: &Identity, req: Request<Incoming>)
         (None, Some(_)) => return invalide("`service` demande `namespace`".into()),
         (ns, None) => ctx.sauvegardes.a_copier(ns.as_ref()),
     };
-    if services.is_empty() {
+    if services.is_empty() && !etat {
         return coded(
             StatusCode::CONFLICT,
             "R1724",
@@ -248,16 +260,19 @@ pub(crate) async fn run(ctx: &ApiContext, id: &Identity, req: Request<Incoming>)
         );
     }
     let cible = match &services[..] {
-        [seul] => seul.to_string(),
+        [seul] if !etat => seul.to_string(),
         _ => TARGET.to_owned(),
     };
-    let details = json!({ "services": services.len() });
+    let details = json!({ "services": services.len(), "etat": etat });
     if let Err(e) = commit(ctx, id, ACTION, &cible, Outcome::Ok, Some(details)).await {
         return unavailable(&e);
     }
     // Dans sa propre tâche : un client qui coupe n'arrête pas la copie.
     let copies = ctx.sauvegardes.clone();
     let fait = tokio::spawn(async move {
+        if etat {
+            return copies.tout(&services).await;
+        }
         let mut faits = Vec::new();
         for s in &services {
             faits.extend(copies.copier(s).await);

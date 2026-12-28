@@ -14,6 +14,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cluster::Cluster;
 use crate::coffre::hote::Machine;
+use crate::coffre::machine::{Ici, Reglages};
 use crate::coffre::service::{Coffre, Lanceur};
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, PLATFORM, Trouve, init_keys};
@@ -308,8 +309,22 @@ async fn run(o: ServerOptions) -> Result<(), String> {
 
     let coffre = Coffre::new(
         state.clone(),
-        local.clone(),
         keyring.clone(),
+        Ici {
+            data: o.data.clone(),
+            local: local.clone(),
+            images: images.store.clone(),
+            audit: trail.clone(),
+            reglages: Reglages {
+                https: o.edge.https.to_string(),
+                http: o.edge.http.to_string(),
+                miroirs: o.mirrors.clone(),
+                acme_annuaire: o.edge.acme_directory.clone(),
+                acme_contact: o.edge.acme_contact.clone(),
+                acme_racine: None,
+            },
+            acme_racine: o.edge.acme_roots.clone(),
+        },
         Box::new(Machine {
             volumes: crate::driver::Paths::under(&o.data).volumes,
             keyring: keyring.clone(),

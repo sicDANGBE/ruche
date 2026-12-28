@@ -124,10 +124,18 @@ pub enum StateError {
     /// Ordre refusé par le cluster : rien n'a changé.
     #[error("{0}")]
     Refusee(Refus),
+    /// État exporté incomplet, abîmé ou qui se contredit.
+    #[error("état sauvegardé illisible : {0} ; rien n'a été repris")]
+    Export(String),
+    /// État exporté par une version plus récente.
+    #[error(
+        "état sauvegardé au format {0}, plus récent que ce Ruche : prenez la dernière version ; rien n'a été repris"
+    )]
+    FormatRecent(u32),
 }
 
 /// Dernière entrée du journal d'audit d'une machine du cluster.
-fn cle_audit(id: u64) -> String {
+pub(crate) fn cle_audit(id: u64) -> String {
     format!("cluster/audit/{id}")
 }
 

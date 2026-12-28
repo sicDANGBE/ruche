@@ -12,7 +12,8 @@ ne sait pas encore restaurer : pour relire une copie, voir
 2. Lancez la copie, en administrateur de la plateforme :
 
 ```sh
-sudo ruche sauvegarde lancer                        # tout, bases de données d'abord
+sudo ruche sauvegarde lancer                        # l'état de Ruche, puis tous les services
+sudo ruche sauvegarde lancer -n maison/site         # les services d'un projet
 sudo ruche sauvegarde lancer base -n maison/site    # un seul service
 ```
 
@@ -24,6 +25,29 @@ sudo ruche sauvegarde lancer base -n maison/site    # un seul service
 - Une copie après l'autre sur un même disque. La première est longue, les suivantes n'ajoutent
   que ce qui a changé.
 - Pendant une copie, les services passent d'abord. Elle prend 384 Mio de mémoire au plus.
+
+### L'état de Ruche
+
+Sans rien nommer, `ruche sauvegarde lancer` copie aussi, sous le nom `ruche/machine`, de quoi
+remonter ce serveur ailleurs. Il va sur **chaque** disque de sauvegarde de cette machine, avant
+les services (bases de données d'abord), et encore après eux si un objet a changé entre-temps.
+
+| Dans la copie | Pas dans la copie |
+|---|---|
+| tous vos objets, les secrets, les certificats HTTPS, le registre du cluster | la clé maître : gardez vos parts |
+| l'identité de cette machine, les plages d'uid de vos projets | les données des services : elles ont leurs propres copies |
+| les options de `ruche server` (ports, miroirs, ACME) | les journaux des services, les sessions de débogage |
+| la fin du journal d'audit : 1000 lignes, 1 Mio au plus | le journal d'audit entier |
+| les corrections de vos images `local/…` employées ou déclarées | leurs couches d'origine et les autres images : le registre les redonne |
+
+- Les secrets y restent chiffrés, sous une clé que 2 parts et le `ruche.cle` du disque ouvrent.
+  Une copie d'avant un [`ruche rekey`](#après-un-ruche-rekey) s'ouvre avec les parts du
+  `ruche.cle` d'aujourd'hui.
+- Ruche doit être déverrouillé (`R1400`).
+- Une machine témoin ne copie pas l'état : elle n'ouvre aucun secret. Déclarez un disque sur une
+  machine de confiance.
+- Un service `machine` d'un projet `ruche` n'est pas copié (`R1724`) : ce nom est pris.
+- Une image `local/…` tirée d'une image que son registre a supprimée ne reviendra pas.
 
 ### Bases de données
 
@@ -114,6 +138,14 @@ terminal. Puis :
 export RESTIC_PASSWORD
 restic -r /mnt/usb/machine-1-1 snapshots
 unset RESTIC_PASSWORD
+```
+
+L'état de Ruche est un seul fichier : deux lignes de JSON, puis un tar des images. Il contient la
+clé d'identité de la machine : ne le laissez pas traîner. Pour revoir vos objets :
+
+```sh
+restic -r /mnt/usb/machine-1-1 dump --tag service=ruche/machine latest /export \
+  | sed -n 2p | jq .objets
 ```
 
 Disque monté en lecture seule : ajoutez `--no-lock` à la commande `restic`.

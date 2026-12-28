@@ -9,6 +9,7 @@
 
 pub mod copie;
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -220,7 +221,7 @@ impl AuditLog {
             dirty: false,
         };
         if log.file.metadata().map_err(io)?.is_file() {
-            let w = walk(path, u64::MAX, checkpoint, &mut |_| {})?;
+            let w = walk(path, u64::MAX, checkpoint, &mut |_, _| {})?;
             if w.unfinished {
                 log.file.set_len(w.len).map_err(io)?;
             }
@@ -318,7 +319,7 @@ pub fn visit(
     checkpoint: Option<Checkpoint>,
     f: &mut dyn FnMut(LoggedEntry),
 ) -> Result<VerifyReport, AuditError> {
-    let w = walk(path, limit, checkpoint, f)?;
+    let w = walk(path, limit, checkpoint, &mut |e, _| f(e))?;
     if w.unfinished {
         return Err(AuditError::Tampered {
             path: path.to_owned(),
@@ -327,6 +328,68 @@ pub fn visit(
         });
     }
     Ok(w.report)
+}
+
+/// Lignes gardées au plus par [`fin`], et leur taille.
+pub const FIN_LIGNES: usize = 1000;
+/// Voir [`FIN_LIGNES`].
+pub const FIN_OCTETS: usize = 1 << 20;
+
+/// Fin d'un journal, pour une sauvegarde. Seule, elle ne prouve rien de ce qui
+/// la précède : un journal qui la suit doit dire qu'il a été coupé.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fin {
+    /// Numéro de la dernière entrée.
+    pub numero: u64,
+    /// Son hachage, en hexadécimal.
+    pub hachage: String,
+    /// Dernières lignes, telles qu'écrites, de la plus ancienne à la plus récente.
+    pub lignes: Vec<String>,
+}
+
+impl Fin {
+    /// Vrai si les lignes se suivent jusqu'à la dernière entrée.
+    pub fn verifier(&self) -> bool {
+        let mut avant: Option<(u64, String)> = None;
+        for texte in &self.lignes {
+            let Ok(l) = serde_json::from_str::<Line>(texte) else {
+                return false;
+            };
+            let suit = match &avant {
+                Some((n, h)) => l.entry.seq == n + 1 && l.prev == *h,
+                None => l.entry.seq > 0,
+            };
+            let prev = hex::decode(&l.prev).ok().and_then(|p| p.try_into().ok());
+            if !suit || prev.is_none_or(|p| hex::encode(digest(&p, &l.entry)) != l.hash) {
+                return false;
+            }
+            avant = Some((l.entry.seq, l.hash));
+        }
+        avant.is_none_or(|(n, h)| n == self.numero && h == self.hachage)
+    }
+}
+
+/// Vérifie tout le journal comme [`visit`], et rend sa fin ; `None` s'il est vide.
+pub fn fin(
+    path: &Path,
+    limit: u64,
+    checkpoint: Option<Checkpoint>,
+) -> Result<Option<Fin>, AuditError> {
+    let (mut lignes, mut taille) = (VecDeque::<String>::new(), 0);
+    let w = walk(path, limit, checkpoint, &mut |_, brute| {
+        let ligne = String::from_utf8_lossy(brute).trim_end().to_owned();
+        taille += ligne.len();
+        lignes.push_back(ligne);
+        while lignes.len() > FIN_LIGNES || taille > FIN_OCTETS {
+            taille -= lignes.pop_front().map_or(0, |l| l.len());
+        }
+    })?;
+    Ok((w.report.entries > 0).then(|| Fin {
+        numero: w.report.entries,
+        hachage: hex::encode(w.report.head),
+        lignes: lignes.into(),
+    }))
 }
 
 struct Walk {
@@ -340,7 +403,7 @@ fn walk(
     path: &Path,
     limit: u64,
     checkpoint: Option<Checkpoint>,
-    f: &mut dyn FnMut(LoggedEntry),
+    f: &mut dyn FnMut(LoggedEntry, &[u8]),
 ) -> Result<Walk, AuditError> {
     let io = |source| AuditError::Io {
         path: path.to_owned(),
@@ -386,7 +449,7 @@ fn walk(
         head = h;
         n = line;
         len += read as u64;
-        f(l.entry);
+        f(l.entry, &raw);
     }
     if let Some(c) = checkpoint
         && !checkpoint_seen

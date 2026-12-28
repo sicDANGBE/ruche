@@ -2,6 +2,7 @@
 //! d'uid de ses projets, jetons d'isolement de ses volumes. Il s'écrit sans
 //! majorité : ses services tournent même quand elle est isolée.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -90,6 +91,18 @@ impl Local {
         let t = tx.open_table(EPOQUES).map_err(io_err)?;
         let n = t.get(cle(v).as_str()).map_err(io_err)?;
         Ok(n.map_or(0, |n| n.value()))
+    }
+
+    /// Jetons de tous les volumes, par `projet/service/volume`.
+    pub fn epoques(&self) -> io::Result<BTreeMap<String, u64>> {
+        let tx = self.0.begin_read().map_err(io_err)?;
+        let t = tx.open_table(EPOQUES).map_err(io_err)?;
+        let tous = t.iter().map_err(io_err)?;
+        tous.map(|e| {
+            let (k, n) = e.map_err(io_err)?;
+            Ok((k.value().to_owned(), n.value()))
+        })
+        .collect()
     }
 
     /// Jeton d'isolement neuf : les instances d'avant n'écrivent plus.

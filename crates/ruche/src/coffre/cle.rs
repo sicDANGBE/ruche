@@ -117,7 +117,7 @@ fn fichier(cle: &WrappedKey, machine: u64) -> Vec<u8> {
 
 /// Numéro de la machine et clé enveloppée d'un `ruche.cle`. Le disque a pu
 /// être écrit par n'importe qui : tout écart est refusé.
-fn lire(octets: &[u8]) -> Result<(u64, WrappedKey), FichierError> {
+pub(super) fn lire(octets: &[u8]) -> Result<(u64, WrappedKey), FichierError> {
     /// Lue seule : une version future aura peut-être d'autres champs.
     #[derive(Deserialize)]
     struct Entete {

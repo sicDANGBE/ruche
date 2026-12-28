@@ -114,6 +114,16 @@ async fn copies_need_an_admin_and_a_written_trace() {
             "{corps}"
         );
     }
+    // Sans projet ni service, l'état de Ruche en est, même seul.
+    env.copies
+        .1
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s, b) = demander_a(&env.socket, LANCER, "").await;
+    assert!(s == 200 && b.contains("ruche/machine"), "{b}");
+    assert_eq!(demander_a(&env.socket, LANCER, un).await.0, 200);
+    assert_eq!(demander_a(&casse, LANCER, "").await.0, 503);
+    assert_eq!(demander_a(&membre, LANCER, "").await.0, 403);
+    assert_eq!(fait(), ["tout 0".to_owned(), copier("site")]);
     assert_eq!(demander_a(&env.socket, ACCEPTER, "").await.0, 200);
     assert_eq!(
         demander_a(&env.socket, "/v1/disques/autre/accepter", "")
@@ -124,6 +134,7 @@ async fn copies_need_an_admin_and_a_written_trace() {
     assert_eq!(demander_a(&env.socket, RENOUVELER, "").await.0, 200);
     assert_eq!(fait(), ["accepter coffre", "accepter autre", "renouveler"]);
     let audit = std::fs::read_to_string(&env.audit).unwrap();
+    assert!(audit.contains(r#""etat":true"#), "{audit}");
     for action in [
         "sauvegarde-lancer",
         "disque-accepter",
