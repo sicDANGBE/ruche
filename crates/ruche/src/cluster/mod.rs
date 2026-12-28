@@ -205,6 +205,8 @@ pub struct Cluster {
     sans_maitre: Mutex<Option<Instant>>,
     /// Machines reliées, et depuis quand sans coupure.
     presentes: Mutex<BTreeMap<u64, Instant>>,
+    /// Déplacements inscrits à l'audit, pas encore écrits dans l'état.
+    gestes: Mutex<BTreeSet<(String, &'static str, String)>>,
     /// Démarrage de cette machine.
     ne: Instant,
     /// Arrêts et relances décidés en sauvegarde, sous leur forme dans l'état.
@@ -318,6 +320,7 @@ impl Cluster {
             maitre_vu: Mutex::default(),
             sans_maitre: Mutex::default(),
             presentes: Mutex::default(),
+            gestes: Mutex::default(),
             ne: Instant::now(),
             retenus: Mutex::new(retenus),
             reprise: Mutex::default(),

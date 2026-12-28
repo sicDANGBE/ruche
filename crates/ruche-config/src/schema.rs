@@ -343,7 +343,7 @@ pub(crate) const SERVICE: &[Field] = &[
         Type::Bool,
         Or("false"),
         "true",
-        "avec `node` : le service peut tourner sur une autre machine quand la sienne ne répond plus ou n'a plus la place ; il y revient ensuite. Refusé avec des volumes.",
+        "avec `node` : le service peut tourner sur une autre machine quand la sienne ne répond plus, ou n'a pas la place quand il est déclaré ; il y revient ensuite. Refusé avec des volumes.",
     ),
     field(
         "ports",

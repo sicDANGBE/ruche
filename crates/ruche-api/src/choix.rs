@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use ruche_config::{Kind, Object, ServiceSpec};
 use ruche_core::human;
 use ruche_lien::Role;
-use ruche_state::{Placement, Store};
+use ruche_state::{Placement, Registre, Store};
 
 use crate::services::system_share;
 
@@ -39,6 +39,14 @@ fn autres<'a>(etat: &'a Store, groupe: &[&ServiceSpec]) -> Vec<&'a ServiceSpec> 
     .collect()
 }
 
+/// Vrai si ce service, qui lit un secret, ne peut pas rester sur ce témoin : il
+/// ne la nomme pas.
+pub fn interdite(r: &Registre, s: &ServiceSpec, id: u64) -> bool {
+    let nommee = s.node.is_some() && r.place(s.node.as_ref()) == Some(id);
+    let temoin = r.numero(id).is_some_and(|m| m.role == Role::Temoin);
+    temoin && !nommee && s.secrets().next().is_some()
+}
+
 /// Machine où mettre ensemble ces services, du même projet. `faute_de_mieux` :
 /// là où il manque le moins de place, s'il en manque partout.
 pub fn choisir(
@@ -46,6 +54,7 @@ pub fn choisir(
     place: &Placement,
     offres: &[Offre],
     groupe: &[&ServiceSpec],
+    sorte: &str,
     faute_de_mieux: bool,
 ) -> Result<u64, Refus> {
     let Placement::Cluster { registre: r, .. } = place else {
@@ -66,8 +75,11 @@ pub fn choisir(
         let (Some(m), Some(o)) = (r.numero(*id), offres.iter().find(|o| o.id == *id)) else {
             continue;
         };
+        // Celle que le service nomme lui convient, quelle qu'elle soit.
+        let nommee = matches!(groupe, [s] if s.node.as_ref() == Some(&m.nom));
         let raison = match o.memoire {
             _ if !o.presente => Some("ne répond pas".to_owned()),
+            Some(_) if nommee => None,
             _ if r.sans_auto.contains(id) => Some(format!(
                 "fermée au placement (`ruche node auto {} oui`)",
                 m.nom
@@ -76,7 +88,7 @@ pub fn choisir(
                 Some("témoin : ne reçoit un secret que si vous la nommez".to_owned())
             }
             None => Some("n'a pas encore dit sa mémoire".to_owned()),
-            _ if o.sorte != std::env::consts::ARCH => Some(format!(
+            _ if o.sorte != sorte => Some(format!(
                 "processeur {} : l'image n'y irait peut-être pas",
                 o.sorte
             )),
@@ -133,7 +145,7 @@ pub fn choisir(
 mod tests {
     use super::*;
     use ruche_lien::ClePublique;
-    use ruche_state::{Bus, Command, Registre};
+    use ruche_state::{Bus, Command};
 
     const DSM: u64 = 1;
     const PC: u64 = 2;
@@ -190,7 +202,14 @@ mod tests {
                 moi: 1,
                 registre: self.r.clone(),
             };
-            choisir(&self.etat, &p, &self.offres, &[s], faute_de_mieux)
+            choisir(
+                &self.etat,
+                &p,
+                &self.offres,
+                &[s],
+                std::env::consts::ARCH,
+                faute_de_mieux,
+            )
         }
     }
 

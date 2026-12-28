@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
-use ruche_api::{Offre, choisir};
+use ruche_api::{Offre, choisir, interdite};
 use ruche_audit::{AuditEntry, Outcome};
 use ruche_config::{Kind, Object, ServiceSpec};
 use ruche_core::NamespacePath;
@@ -47,6 +47,8 @@ pub(super) struct Regard<'a> {
     pub silence: &'a (dyn Fn(u64) -> Duration + Sync),
     /// Depuis quand elle répond sans coupure.
     pub presence: &'a (dyn Fn(u64) -> Duration + Sync),
+    /// Vrai si cette machine le fait tourner, prêt.
+    pub prete: &'a (dyn Fn(u64, &ServiceSpec) -> bool + Sync),
 }
 
 /// Un service change de machine.
@@ -58,6 +60,37 @@ pub(super) struct Geste {
     /// Machine qui sert ensuite.
     pub vers: String,
     pub ordres: Vec<Command>,
+}
+
+/// Services qui partagent un nom de site avec celui-ci : une seule machine
+/// répond pour ce nom.
+fn voisins<'a>(etat: &'a Store, s: &ServiceSpec) -> Vec<&'a ServiceSpec> {
+    let portes = etat.list(Kind::Porte, None).into_iter();
+    let portes: Vec<_> = portes
+        .filter_map(|v| match &v.value {
+            Object::Porte(p) => Some((
+                p.listen.host().to_ascii_lowercase(),
+                &p.namespace,
+                &p.target.service,
+            )),
+            _ => None,
+        })
+        .collect();
+    let siens = portes
+        .iter()
+        .filter(|(_, ns, n)| **ns == s.namespace && **n == s.name);
+    let siens: Vec<&String> = siens.map(|(h, ..)| h).collect();
+    let services = etat.list(Kind::Service, None).into_iter();
+    services
+        .filter_map(|v| match &v.value {
+            Object::Service(x) if x.namespace != s.namespace || x.name != s.name => Some(x),
+            _ => None,
+        })
+        .filter(|x| {
+            let mut p = portes.iter();
+            p.any(|(h, ns, n)| siens.contains(&h) && **ns == x.namespace && **n == x.name)
+        })
+        .collect()
 }
 
 /// Ce qu'il faut écrire, et les services que personne ne peut reprendre.
@@ -72,6 +105,12 @@ pub(super) fn decider(r: &Regard, d: &Delais) -> (Vec<Geste>, Vec<String>) {
         registre
             .numero(id)
             .map_or(String::new(), |m| m.nom.to_string())
+    };
+    // Une image va d'une machine à une autre de la même sorte.
+    let sorte = |id| {
+        let o = r.offres.iter().find(|o| o.id == id);
+        let o = o.map(|o| o.sorte.as_str()).filter(|s| !s.is_empty());
+        o.unwrap_or(std::env::consts::ARCH)
     };
     let geste = |s: &ServiceSpec, action, vers, ordres| Geste {
         service: format!("{}/{}", s.namespace, s.name),
@@ -113,20 +152,44 @@ pub(super) fn decider(r: &Regard, d: &Delais) -> (Vec<Geste>, Vec<String>) {
                     vec![Command::arrive(ns, name)],
                 ));
             }
+            // Tant que le secours ne marche pas, ou qu'un service du même site
+            // attend cette machine, il y reviendra lui aussi.
             Some(sert) if (r.silence)(la) >= d.definitif => {
+                let attendue = |x: &ServiceSpec| {
+                    (x.node.is_some() || x.is_stateful())
+                        && registre.place(x.node.as_ref()) == Some(la)
+                };
+                let voisins = voisins(r.etat, s);
+                let retenu =
+                    !voisins.is_empty() && (attendue(s) || voisins.iter().any(|x| attendue(x)));
+                if retenu || !(r.prete)(sert, s) {
+                    continue;
+                }
                 let ordres = vec![fixer(s, sert), Command::arrive(ns, name)];
                 gestes.push(geste(s, "service-deplace", sert, ordres));
             }
             Some(_) => {}
+            // Un témoin depuis peu : il ne doit plus lire de secret.
+            None if interdite(registre, s, la) => {
+                if let Ok(vers) = choisir(r.etat, r.place, r.offres, &[s], sorte(la), false) {
+                    let ordres = vec![fixer(s, vers), Command::quitter(ns, name, la, vers)];
+                    gestes.push(geste(s, "service-deplace", vers, ordres));
+                }
+            }
             None => {
                 let chez = registre.place(s.node.as_ref());
                 let chez = chez.filter(|c| s.node.is_some() && *c != la);
                 let Some(chez) = chez.filter(|c| (r.presence)(*c) >= d.retour) else {
                     continue;
                 };
+                let ailleurs =
+                    |x: &&ServiceSpec| r.place.de(r.etat, x).and_then(|p| p.machine) != Some(chez);
+                if voisins(r.etat, s).iter().any(ailleurs) {
+                    continue;
+                }
                 let seule: Vec<Offre> =
                     (r.offres.iter().filter(|o| o.id == chez).cloned()).collect();
-                if choisir(r.etat, r.place, &seule, &[s], false).is_ok() {
+                if choisir(r.etat, r.place, &seule, &[s], sorte(chez), false).is_ok() {
                     let ordres = vec![fixer(s, chez), Command::quitter(ns, name, la, chez)];
                     gestes.push(geste(s, "service-retour", chez, ordres));
                 }
@@ -140,12 +203,13 @@ pub(super) fn decider(r: &Regard, d: &Delais) -> (Vec<Geste>, Vec<String>) {
     let mut essai = r.etat.copie();
     let mut sans = Vec::new();
     for ((_, perdue), groupe) in seuls {
+        let sorte = perdue.map_or(std::env::consts::ARCH, sorte);
         // Un projet reste ensemble ; sinon, chacun où il peut.
-        let ensemble = choisir(&essai, r.place, r.offres, &groupe, true);
+        let ensemble = choisir(&essai, r.place, r.offres, &groupe, sorte, true);
         for s in &groupe {
             let vers = match &ensemble {
                 Ok(id) => Ok(*id),
-                Err(_) => choisir(&essai, r.place, r.offres, &[s], true),
+                Err(_) => choisir(&essai, r.place, r.offres, &[s], sorte, true),
             };
             let vers = match vers {
                 Ok(id) => id,
@@ -184,6 +248,7 @@ impl Cluster {
                 offres: &offres,
                 silence: &|id| self.silence(id),
                 presence: &|id| self.presence(id),
+                prete: &|id, s| self.prete(id, s),
             };
             let (gestes, sans) = decider(&regard, &delais);
             (etat.revision(), gestes, sans)
@@ -206,11 +271,16 @@ impl Cluster {
         if self.state.admet(&lot).is_err() {
             return Ok(vec![]);
         }
+        // Un ordre devancé se refait au tour suivant, sans autre ligne à l'audit.
         for g in &gestes {
-            self.inscrire_geste(g).await?;
+            let fait = (g.service.clone(), g.action, g.vers.clone());
+            if !verrou(&self.gestes).contains(&fait) {
+                self.inscrire_geste(g).await?;
+                verrou(&self.gestes).insert(fait);
+            }
         }
         match self.state.write(lot).await.map_err(|e| e.to_string())? {
-            Applied::Lot { .. } => {}
+            Applied::Lot { .. } => verrou(&self.gestes).clear(),
             // L'état vient de changer : au prochain tour.
             Applied::Perime { .. } => return Ok(sans),
             autre => return Err(format!("réponse inattendue : {autre:?}")),
@@ -228,6 +298,15 @@ impl Cluster {
             }
         }
         Ok(sans)
+    }
+
+    /// Vrai si cette machine a dit que ce service y est prêt.
+    fn prete(&self, id: u64, s: &ServiceSpec) -> bool {
+        let etat = match self.state.vue().is_ok_and(|v| v.id == id) {
+            true => self.etat_ici().ok(),
+            false => verrou(&self.releves).get(&id).map(|r| r.etat.clone()),
+        };
+        etat.is_some_and(|e| super::etats::prete(s, &e))
     }
 
     /// Depuis quand cette machine répond sans coupure.
@@ -288,6 +367,8 @@ mod tests {
         /// Secondes de silence, ou de présence.
         muettes: BTreeMap<u64, u64>,
         presentes: u64,
+        /// Les copies de secours marchent.
+        prets: bool,
     }
 
     fn service(nom: &str, node: Option<&str>, fin: &str) -> ServiceSpec {
@@ -320,6 +401,7 @@ mod tests {
                 registre,
                 muettes: BTreeMap::new(),
                 presentes: 0,
+                prets: true,
             }
         }
 
@@ -350,6 +432,7 @@ mod tests {
                 etat: &self.etat,
                 place: &self.place(),
                 offres: &[DSM, PC, VPS].map(offre),
+                prete: &|_, _| self.prets,
                 silence: &|id| Duration::from_secs(*self.muettes.get(&id).unwrap_or(&0)),
                 presence: &|_| Duration::from_secs(self.presentes),
             };
@@ -452,5 +535,85 @@ mod tests {
         let dit = c.tour();
         assert!(dit[0].starts_with("service/a/x/jeton : dsm01 : ne répond pas"));
         assert_eq!(dit[1..], ["service-secours a/x/web ionos"]);
+    }
+
+    fn porte(nom: &str, service: &str) -> Command {
+        let t = format!(
+            "api = \"ruche/v1\"\nkind = \"porte\"\nname = \"{nom}\"\nnamespace = \"a/x\"\n[ecoute]\ntype = \"https\"\nhote = \"site.fr\"\nchemin = \"/{nom}\"\n[vers]\nservice = \"{service}\"\nport = 80\n"
+        );
+        let o = ruche_config::load(std::path::Path::new("t"), &t).unwrap();
+        Command::Put(Box::new(o.object))
+    }
+
+    /// `site.fr/` et `site.fr/api` ne se séparent pas : une seule machine
+    /// répond pour ce nom.
+    #[test]
+    fn services_of_one_site_come_back_together() {
+        let mut c = Cas::neuf();
+        let (web, api) = (service("web", None, ""), service("api", Some("pc"), ""));
+        c.met(&web, Some(PC));
+        c.met(&api, None);
+        c.etat.apply(porte("web", "web"));
+        c.etat.apply(porte("api", "api"));
+        c.muettes.insert(PC, 700);
+        assert_eq!(c.tour(), ["service-secours a/x/web dsm01"]);
+        assert!(c.tour().is_empty(), "il reviendra avec `api`");
+        assert_eq!(c.ou(&web), (Some(PC), Some(DSM)));
+        // Placé ailleurs que son voisin, un service ne le quitte pas non plus.
+        let mut c = Cas::neuf();
+        c.met(&web, Some(DSM));
+        c.met(&service("api", Some("pc"), "ailleurs"), Some(DSM));
+        c.etat.apply(porte("web", "web"));
+        c.etat.apply(porte("api", "api"));
+        c.presentes = 9999;
+        assert!(c.tour().is_empty());
+    }
+
+    #[test]
+    fn a_relief_that_does_not_start_is_not_kept() {
+        let mut c = Cas::neuf();
+        let web = service("web", None, "");
+        c.met(&web, Some(PC));
+        c.prets = false;
+        c.muettes.insert(PC, 700);
+        assert_eq!(c.tour(), ["service-secours a/x/web dsm01"]);
+        assert!(c.tour().is_empty());
+        assert_eq!(c.ou(&web), (Some(PC), Some(DSM)), "pc le reprendra");
+    }
+
+    #[test]
+    fn a_new_witness_gives_its_secrets_back() {
+        let mut c = Cas::neuf();
+        let jeton = service("jeton", None, "[env]\nA = { secret = \"jeton\" }\n");
+        c.met(&jeton, Some(VPS));
+        assert_eq!(c.tour(), ["service-deplace a/x/jeton dsm01"]);
+        assert!(c.tour().is_empty());
+        // Nommé, il y reste.
+        let nomme = service(
+            "jeton",
+            Some("ionos"),
+            "[env]\nA = { secret = \"jeton\" }\n",
+        );
+        let mut c = Cas::neuf();
+        c.met(&nomme, None);
+        assert!(c.tour().is_empty());
+    }
+
+    /// La machine perdue est retirée pendant le secours : rien ne s'arrête.
+    #[test]
+    fn evicting_a_lost_machine_keeps_the_relief() {
+        let mut c = Cas::neuf();
+        let web = service("web", None, "");
+        c.met(&web, Some(PC));
+        c.muettes.insert(PC, 60);
+        c.tour();
+        c.registre.retirer(PC);
+        assert_eq!(c.ou(&web), (Some(DSM), Some(DSM)));
+        // Sans secours en cours, le choix est à refaire.
+        let mut c = Cas::neuf();
+        c.met(&web, Some(PC));
+        c.registre.retirer(PC);
+        assert_eq!(c.ou(&web), (None, None));
+        assert_eq!(c.tour(), ["service-secours a/x/web dsm01"]);
     }
 }

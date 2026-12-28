@@ -1,10 +1,12 @@
 //! Machine d'un service, choisie quand il est déclaré.
 
+use std::env::consts::ARCH;
+
 use ruche_config::{Diagnostic, Kind, Object, ObjectKey, PorteSpec, ServiceSpec};
 use ruche_core::Name;
 use ruche_state::{Command, Placement, Registre, Store};
 
-use crate::choix::{Offre, choisir};
+use crate::choix::{Offre, choisir, interdite};
 
 /// Numéro de la machine nommée par `node`. Hors d'un cluster (`r` absent),
 /// aucune ne peut l'être.
@@ -63,6 +65,33 @@ pub(crate) fn placer(
     };
     let place = avant.and_then(|a| p.de(etat, a));
     let de = place.and_then(|p| p.machine);
+    if s.is_stateful()
+        && let (Some(a), Some(la)) = (avant, place)
+        && let (Some(sert), Some(machine)) = (la.quitte, la.machine)
+        && !a.is_stateful()
+    {
+        let nom = |id| r.numero(id).map_or("", |m| m.nom.as_str());
+        if r.place(s.node.as_ref()) == Some(sert) && s.node.is_some() {
+            return Ok(vec![
+                Command::choisir(&s.namespace, &s.name, None),
+                Command::arrive(&s.namespace, &s.name),
+            ]);
+        }
+        if s.node.is_none() {
+            let msg = format!(
+                "`{}` tourne sur « {} » en attendant « {} » : un volume le lierait à une seule des deux",
+                s.name,
+                nom(sert),
+                nom(machine)
+            );
+            let aide = format!(
+                "ajoutez `node = \"{}\"` pour l'y garder, ou attendez qu'il soit sur « {} »",
+                nom(sert),
+                nom(machine)
+            );
+            return Err(Box::new(Diagnostic::error("R1536", msg).help(aide)));
+        }
+    }
     if s.node.is_none() && s.is_stateful() {
         s.node = match (avant, de) {
             // Sa machine est sortie du cluster : il attend qu'on en choisisse une.
@@ -94,7 +123,9 @@ pub(crate) fn placer(
     let Some((avant, de)) = avant.zip(de).filter(|(_, de)| *de != vers) else {
         // Un déménagement qui n'a plus de sens : service neuf au nom d'un
         // ancien, ou volume ajouté en route.
-        if en_trajet && (avant.is_none() || s.is_stateful()) {
+        let sert = place.and_then(|p| p.quitte);
+        let interdit = sert.is_some_and(|id| interdite(r, s, id));
+        if en_trajet && (avant.is_none() || s.is_stateful() || interdit) {
             ecrire.push(Command::arrive(ns, nom));
         }
         return Ok(ecrire);
@@ -111,7 +142,8 @@ pub(crate) fn placer(
     }
     // Celle qui sert encore, si un premier changement n'est pas fini.
     let sert = place.and_then(|p| p.sert()).unwrap_or(de);
-    ecrire.push(match sert == vers {
+    // Un témoin ne reçoit pas un secret, même le temps d'un déménagement.
+    ecrire.push(match sert == vers || interdite(r, s, sert) {
         true => Command::arrive(ns, nom),
         false => Command::quitter(ns, nom, sert, vers),
     });
@@ -140,19 +172,19 @@ fn choix(
         return Ok(None);
     };
     // `node` inchangé : il reste, même parti ailleurs un moment.
-    let pareil = avant.is_some_and(|a| s.node.is_none() || (a.ailleurs && a.node == s.node));
-    if let Some(de) = de.filter(|_| pareil) {
+    let pareil = avant.is_some_and(|a| s.node.is_none() || a.node == s.node);
+    if let Some(de) = de.filter(|de| pareil && !interdite(r, s, *de)) {
         return Ok(Some(de));
     }
     if let Some(n) = &s.node {
         let id = r.place(Some(n));
         let la: Vec<Offre> = (offres.iter().filter(|o| Some(o.id) == id).cloned()).collect();
         // Aucune ne convient : celle qu'il préfère.
-        let mieux = || choisir(etat, p, offres, &[s], false).ok();
-        let choisie = choisir(etat, p, &la, &[s], false).ok().or_else(mieux);
+        let mieux = || choisir(etat, p, offres, &[s], ARCH, false).ok();
+        let choisie = choisir(etat, p, &la, &[s], ARCH, false).ok().or_else(mieux);
         return Ok(choisie.or(id));
     }
-    match choisir(etat, p, offres, &[s], false) {
+    match choisir(etat, p, offres, &[s], ARCH, false) {
         Ok(id) => Ok(Some(id)),
         Err(refus) if refus.is_empty() => Ok(r.ordre.first().copied()),
         Err(refus) => Err(Box::new(
@@ -235,7 +267,7 @@ pub(crate) fn nom_coupe(etat: &Store, s: &ServiceSpec) -> Option<Diagnostic> {
 mod tests {
     use super::*;
     use ruche_lien::{ClePublique, Role};
-    use ruche_state::Bus;
+    use ruche_state::{Bus, Place};
 
     fn service(node: Option<&str>, fin: &str) -> ServiceSpec {
         let node = node.map_or(String::new(), |m| format!("node = \"{m}\"\n"));
@@ -405,5 +437,77 @@ mod tests {
         }));
         let r2 = refaire(&mut etat, &r, service(Some("pc"), "")).unwrap();
         assert_eq!(r2.1, Some(Command::arrive(&ns, &web)));
+    }
+
+    const SECRET: &str = "[env]\nA = { secret = \"jeton\" }\n";
+
+    fn offres(place: &[u64]) -> Vec<Offre> {
+        let offre = |id| Offre {
+            id,
+            presente: place.contains(&id),
+            memoire: Some(8 << 30),
+            processeurs: Some(8),
+            sorte: ARCH.into(),
+        };
+        [1, 2, 3].map(offre).to_vec()
+    }
+
+    fn redeclarer(etat: &mut Store, r: &Registre, la: &[u64], mut s: ServiceSpec) -> Place {
+        let p = Placement::Cluster {
+            moi: 1,
+            registre: r.clone(),
+        };
+        for c in placer(etat, &p, Some(&offres(la)), &mut s).unwrap() {
+            etat.apply(c);
+        }
+        etat.apply(Command::Put(Box::new(Object::Service(s.clone()))));
+        p.de(etat, &s).unwrap()
+    }
+
+    /// Ruche a mis ce service sur un témoin ; il se met à lire un secret.
+    #[test]
+    fn a_new_secret_takes_a_service_off_a_witness() {
+        let (mut etat, r) = (Store::new(Bus::new(4)), registre());
+        let p = redeclarer(&mut etat, &r, &[3], service(None, ""));
+        assert_eq!(p.machine, Some(3));
+        let p = redeclarer(&mut etat, &r, &[1, 2, 3], service(None, SECRET));
+        assert_eq!(
+            (p.machine, p.quitte),
+            (Some(1), None),
+            "ionos ne le lance plus"
+        );
+        // De même quand le témoin n'en a qu'une copie de secours.
+        let mut etat = Store::new(Bus::new(4));
+        redeclarer(&mut etat, &r, &[2], service(None, ""));
+        let (ns, nom) = ("a/x".parse().unwrap(), "web".parse().unwrap());
+        etat.apply(Command::quitter(&ns, &nom, 3, 2));
+        let p = redeclarer(&mut etat, &r, &[1, 3], service(None, SECRET));
+        assert_eq!((p.machine, p.quitte), (Some(2), None));
+    }
+
+    #[test]
+    fn a_named_machine_takes_its_service_whatever_it_is() {
+        let (mut etat, mut r) = (Store::new(Bus::new(4)), registre());
+        assert!(r.laisser_placer(3, false));
+        let mut s = service(Some("ionos"), SECRET);
+        s.ailleurs = true;
+        let p = redeclarer(&mut etat, &r, &[1, 2, 3], s);
+        assert_eq!(p.machine, Some(3), "fermée et témoin, mais nommée");
+    }
+
+    #[test]
+    fn a_volume_waits_for_the_end_of_a_relief() {
+        let (mut etat, r) = (Store::new(Bus::new(4)), registre());
+        redeclarer(&mut etat, &r, &[2], service(None, ""));
+        let (ns, nom) = ("a/x".parse().unwrap(), "web".parse().unwrap());
+        etat.apply(Command::quitter(&ns, &nom, 1, 2));
+        let p = Placement::Cluster {
+            moi: 1,
+            registre: r.clone(),
+        };
+        let e = placer(&etat, &p, Some(&offres(&[1])), &mut service(None, VOLUME)).unwrap_err();
+        assert!(e.code == "R1536" && e.message.contains("« dsm01 » en attendant « pc »"));
+        let p = redeclarer(&mut etat, &r, &[1], service(Some("dsm01"), VOLUME));
+        assert_eq!((p.machine, p.quitte), (Some(1), None));
     }
 }

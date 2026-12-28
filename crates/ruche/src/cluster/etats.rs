@@ -6,7 +6,7 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use ruche_api::{CaaVu, EtatMachine, EtatRecu, Offre};
-use ruche_config::ServiceSpec;
+use ruche_config::{Object, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_lien::{Machine, Role};
 use ruche_state::{Command, Store};
@@ -32,15 +32,23 @@ fn memoire_d_essai() -> Option<u64> {
     std::env::var("RUCHE_TEST_MEMOIRE").ok()?.parse().ok()
 }
 
+/// Vrai si le service y est prêt, ou si elle ne lance aucun conteneur.
+pub(super) fn prete(s: &ServiceSpec, la_bas: &EtatMachine) -> bool {
+    let nom = format!("{}/{}", s.namespace, s.name);
+    let services = la_bas.services.as_ref();
+    services.is_none_or(|l| l.get(&nom).is_some_and(|v| v.ready > 0))
+}
+
 /// Vrai si la nouvelle machine a pris la suite, ou n'a rien à lancer.
 fn arrive(etat: &Store, s: &ServiceSpec, la_bas: &EtatMachine) -> bool {
-    let nom = format!("{}/{}", s.namespace, s.name);
-    let prete = match &la_bas.services {
-        Some(services) => services.get(&nom).is_some_and(|v| v.ready > 0),
-        // Elle ne lance aucun conteneur.
-        None => true,
-    };
-    prete || etat.stopped(&s.namespace, &s.name).is_some()
+    // Revenue d'une coupure, elle fait peut-être tourner une version d'avant.
+    let ecrit = etat
+        .get(&Object::Service(s.clone()).key())
+        .map(|v| v.revision);
+    if la_bas.revision.is_some_and(|r| Some(r) < ecrit) {
+        return false;
+    }
+    prete(s, la_bas) || etat.stopped(&s.namespace, &s.name).is_some()
 }
 
 impl Cluster {
@@ -49,6 +57,7 @@ impl Cluster {
         let o = self.operateur.get().ok_or("démarrage en cours")?;
         Ok(EtatMachine {
             services: o.services(),
+            revision: Some(self.state.read().revision()),
             // Sans conteneurs, une machine n'en a aucune à proposer.
             memoire: (o.memory()).or_else(memoire_d_essai),
             processeurs: std::thread::available_parallelism()

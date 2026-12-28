@@ -162,6 +162,13 @@ pub(crate) async fn status(api: &ApiClient, ns: Option<&str>, as_json: bool) -> 
             name(s),
             machine(text(&s["machine"]))
         );
+        if let Some(relais) = s["secours"].as_str() {
+            println!(
+                "  ↳ {} ne répond pas : {} a pris le relais",
+                text(&s["machine"]),
+                printable(relais)
+            );
+        }
         if let Some(depuis) = s["vu_il_y_a"].as_u64() {
             println!(
                 "  ↳ {} ne répond pas : c'est son état d'il y a {}",

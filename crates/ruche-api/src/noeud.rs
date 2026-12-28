@@ -203,6 +203,9 @@ pub struct Exclusion {
 pub struct EtatMachine {
     /// État par `namespace/nom` ; `None` : elle ne lance aucun conteneur.
     pub services: Option<BTreeMap<String, ServiceView>>,
+    /// Révision de sa copie de l'état.
+    #[serde(default)]
+    pub revision: Option<u64>,
     /// Sa mémoire, en octets.
     pub memoire: Option<u64>,
     /// Ses processeurs.
