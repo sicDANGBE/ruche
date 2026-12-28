@@ -384,7 +384,47 @@ pub const AMONTS: &str = "RUCHE_TEST_AMONTS";
 /// Dans les essais, sans conteneurs : le journal d'un service est le fichier
 /// `<données>/essai/<service>.log`, et une relance s'y écrit.
 #[derive(Debug)]
-pub struct OperateurEssai(pub std::path::PathBuf);
+pub struct OperateurEssai(pub std::path::PathBuf, pub String);
+
+/// Ce que dit [`AMONTS`] : où répond chaque service.
+fn amonts(liste: &str) -> impl Iterator<Item = (&str, &str)> {
+    liste.split(',').filter_map(|a| a.split_once('='))
+}
+
+/// Passages ouverts sans conteneurs, `projet>service:port=port d'ici`, séparés
+/// par des virgules.
+const PASSAGES: &str = "RUCHE_TEST_PASSAGES";
+
+fn passages_essai(cluster: &std::sync::Weak<Cluster>) -> Option<()> {
+    for p in std::env::var(PASSAGES).ok()?.split(',') {
+        let (pour, reste) = p.split_once('>')?;
+        let (service, ports) = reste.split_once(':')?;
+        let (ns, nom) = service.rsplit_once('/')?;
+        let (port, ici) = ports.split_once('=')?;
+        let (port, ici): (u16, u16) = (port.parse().ok()?, ici.parse().ok()?);
+        let c = crate::passages::Cible {
+            pour: pour.parse().ok()?,
+            ns: ns.parse().ok()?,
+            nom: nom.parse().ok()?,
+        };
+        let cluster = cluster.clone();
+        tokio::spawn(async move {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", ici)).await?;
+            loop {
+                let (s, _) = l.accept().await?;
+                let (cluster, c) = (cluster.clone(), c.clone());
+                tokio::spawn(async move {
+                    if let Some(cluster) = cluster.upgrade() {
+                        cluster.passer(&c, port, s).await;
+                    }
+                });
+            }
+            #[allow(unreachable_code)]
+            std::io::Result::Ok(())
+        });
+    }
+    Some(())
+}
 
 impl OperateurEssai {
     fn fichier(&self, service: &Name) -> std::path::PathBuf {
@@ -406,6 +446,11 @@ impl ruche_api::Operator for OperateurEssai {
     }
     fn previous_log(&self, _: &NamespacePath, _: &Name) -> Option<ruche_api::LogFile> {
         None
+    }
+    fn adresses(&self, ns: &NamespacePath, service: &Name) -> Vec<Ipv4Addr> {
+        let nom = format!("{ns}/{service}");
+        let a = amonts(&self.1).filter(|(n, _)| *n == nom);
+        a.filter_map(|(_, a)| a.parse().ok()).collect()
     }
     fn restart(&self, _: &NamespacePath, service: &Name) {
         let f = std::fs::OpenOptions::new()
@@ -434,9 +479,8 @@ pub fn entree_seule(
         cluster,
         reserve,
     )?);
-    let ici: BTreeMap<String, Vec<String>> = amonts
-        .split(',')
-        .filter_map(|a| a.split_once('='))
+    let _ = passages_essai(&cluster.faible());
+    let ici: BTreeMap<String, Vec<String>> = self::amonts(amonts)
         .map(|(nom, a)| (nom.to_owned(), vec![a.to_owned()]))
         .collect();
     let (state, local) = (state.clone(), local.clone());

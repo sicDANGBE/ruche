@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ruche_lien::{Annuaire, Flux, Machine, Role};
+use ruche_lien::{Annuaire, Flux, Lien, Machine, Role};
 use ruche_proxy::{Entree, Octets, Origine, Ouverture, Porche, Relais, Tete, Visite};
 use ruche_state::Command;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -26,11 +26,20 @@ const RELANCE: Duration = Duration::from_secs(10);
 /// Ouverture d'un flux, rappel d'une machine cachée compris.
 const OUVERTURE: Duration = Duration::from_secs(10);
 
-/// Flux qui tient sa place parmi les visiteurs.
+/// Flux qui tient sa place parmi ceux d'une même sorte.
 #[derive(Debug)]
-struct Transmis {
+pub(super) struct Transmis {
     flux: Flux,
     _place: OwnedSemaphorePermit,
+}
+
+impl Transmis {
+    pub(super) fn nouveau(flux: Flux, place: OwnedSemaphorePermit) -> Self {
+        Transmis {
+            flux,
+            _place: place,
+        }
+    }
 }
 
 impl AsyncRead for Transmis {
@@ -109,24 +118,30 @@ impl Cluster {
     async fn transmettre(&self, machine: u64, tete: Tete) -> Result<Box<dyn Octets>> {
         let place = self.visiteurs.clone().try_acquire_owned();
         let place = place.map_err(|_| Error::other("trop de visiteurs transmis"))?;
+        let lien = self.lien_vers(machine).await?;
+        let mut corps = vec![VISITE];
+        corps.extend(serde_json::to_vec(&tete)?);
+        let flux = tokio::time::timeout(OUVERTURE, lien.flux(machine, corps));
+        let flux = flux.await?.map_err(Error::other)?;
+        Ok(Box::new(Transmis::nouveau(flux, place)))
+    }
+
+    /// Le lien, une fois cette machine reliée. Celle partie depuis longtemps
+    /// n'est pas attendue.
+    pub(super) async fn lien_vers(&self, machine: u64) -> Result<Arc<Lien>> {
         let marche = verrou(&self.marche).clone();
-        let marche = marche.ok_or_else(|| Error::other("lien arrêté"))?;
-        // Le visiteur n'attend pas une machine partie depuis longtemps.
-        let mut presences = marche.lien.presences();
+        let lien = marche
+            .ok_or_else(|| Error::other("lien arrêté"))?
+            .lien
+            .clone();
+        let mut presences = lien.presences();
         let vue = presences.borrow().get(&machine).and_then(|p| p.vu);
         let reste = vue.map_or(Duration::ZERO, |v| RELANCE.saturating_sub(v.elapsed()));
         let reliee = presences.wait_for(|p| p.get(&machine).is_some_and(|p| p.reliee));
         if !matches!(tokio::time::timeout(reste, reliee).await, Ok(Ok(_))) {
             return Err(Error::other(format!("machine {machine} injoignable")));
         }
-        let mut corps = vec![VISITE];
-        corps.extend(serde_json::to_vec(&tete)?);
-        let flux = tokio::time::timeout(OUVERTURE, marche.lien.flux(machine, corps));
-        let flux = flux.await?.map_err(Error::other)?;
-        Ok(Box::new(Transmis {
-            flux,
-            _place: place,
-        }))
+        Ok(lien)
     }
 
     /// Sert un visiteur arrivé par la machine `de`.

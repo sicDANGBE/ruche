@@ -18,6 +18,7 @@ mod journal;
 mod keyring;
 mod node;
 mod operate;
+mod passages;
 mod people;
 mod remise;
 mod routes;

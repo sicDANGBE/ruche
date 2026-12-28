@@ -154,6 +154,11 @@ impl Operator for NodeOperator {
         s.map(|s| s.ready.clone()).unwrap_or_default()
     }
 
+    fn adresses(&self, ns: &NamespacePath, service: &Name) -> Vec<std::net::Ipv4Addr> {
+        let pretes = self.ready(ns, service).into_iter();
+        pretes.filter_map(|id| self.driver.addr(&id)).collect()
+    }
+
     fn memory(&self) -> Option<u64> {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
         crate::debug::meminfo(&text, "MemTotal")

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -100,6 +101,10 @@ pub trait Operator: Send + Sync {
     fn restart(&self, ns: &NamespacePath, service: &Name);
     /// Instances prêtes d'un service.
     fn ready(&self, _ns: &NamespacePath, _service: &Name) -> Vec<String> {
+        vec![]
+    }
+    /// Adresses de ces instances.
+    fn adresses(&self, _ns: &NamespacePath, _service: &Name) -> Vec<Ipv4Addr> {
         vec![]
     }
     /// Mémoire de la machine, en octets ; `None` si elle n'est pas connue.
