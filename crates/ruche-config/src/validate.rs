@@ -715,6 +715,8 @@ fn service_obj(
         }
     };
 
+    let start = cx.section(r, "demarrage").and_then(|s| start(cx, r, &s));
+
     let mut env = BTreeMap::new();
     if let Some(s) = cx.section(r, "env") {
         for (k, item) in s.t.iter() {
@@ -850,6 +852,7 @@ fn service_obj(
         ailleurs,
         configs,
         env_from,
+        start,
         config_files: BTreeMap::new(),
     }))
 }
@@ -1028,7 +1031,38 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
             .opt_int(s, "failures", 100)
             .map_or(d.failures, |n| u32::try_from(n).unwrap_or(d.failures)),
         start_period: cx.duration(s, "start_period", d.start_period),
+        restart_after: cx.duration(s, "relance_apres", d.restart_after),
     };
+    let help = "par exemple `http = \"/healthz\"` avec `port = 8080`";
+    (probe_test(cx, s, help), timing)
+}
+
+/// Sonde de démarrage. Sans section, c'est `[probe]` qui sert.
+fn start(cx: &mut Cx<'_>, r: &dyn TableLike, s: &Sec<'_>) -> Option<StartProbe> {
+    cx.unknown_keys(s, schema::SERVICE_DEMARRAGE);
+    let timeout = cx.duration(s, "timeout", ProbeTiming::default().timeout);
+    let max = cx.duration(s, "max", Duration::from_secs(60));
+    if let Some(p) = r.get("probe").and_then(|p| p.as_table_like())
+        && p.contains_key("start_period")
+    {
+        let span = p.key("start_period").and_then(|k| k.span());
+        cx.warnings.push(
+            Diagnostic::warning("W0204", "`start_period` ne sert plus avec `[demarrage]`")
+                .at(cx.map, span.unwrap_or(0..0))
+                .help("écrivez cette durée dans `max`, sous `[demarrage]`"),
+        );
+    }
+    let help = "écrivez `http`, `tcp` ou `exec`. Pour garder la même sonde avec plus de temps, retirez `[demarrage]` et écrivez `start_period` dans `[probe]`";
+    let probe = probe_test(cx, s, help)?;
+    Some(StartProbe {
+        probe,
+        timeout,
+        max,
+    })
+}
+
+/// Ce qu'une sonde vérifie : `http`, `tcp` ou `exec`.
+fn probe_test(cx: &mut Cx<'_>, s: &Sec<'_>, help: &str) -> Option<Probe> {
     let present: Vec<&str> = ["http", "tcp", "exec"]
         .into_iter()
         .filter(|k| s.t.contains_key(k))
@@ -1036,13 +1070,16 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
     if present.len() != 1 {
         cx.err(
             "R0202",
-            "la sonde doit avoir exactement un type parmi `http`, `tcp` et `exec`",
+            format!(
+                "la sonde {} doit avoir exactement un type parmi `http`, `tcp` et `exec`",
+                s.label
+            ),
             s.span.clone(),
         )
-        .help = Some("par exemple `http = \"/healthz\"` avec `port = 8080`".into());
-        return (None, timing);
+        .help = Some(help.into());
+        return None;
     }
-    let probe = match present[0] {
+    match present[0] {
         "http" => {
             let path = cx.opt_str(s, "http");
             let port = cx.port(s, "port", true);
@@ -1054,8 +1091,7 @@ fn probe(cx: &mut Cx<'_>, s: &Sec<'_>) -> (Option<Probe>, ProbeTiming) {
             cx.port(s, "port", true).map(|port| Probe::Tcp { port })
         }
         _ => cx.program(s, "exec").map(|cmd| Probe::Exec { cmd }),
-    };
-    (probe, timing)
+    }
 }
 
 fn porte_obj(

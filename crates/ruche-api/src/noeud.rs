@@ -291,6 +291,8 @@ pub struct NoeudVu {
     pub version: Option<String>,
     /// Pourquoi elle refuse le lien.
     pub refus: Option<String>,
+    /// Ce que le maître prévoit pour la mettre à jour, ou ce qui l'arrête.
+    pub maj: Option<String>,
     /// Adresses connues.
     pub adresses: Vec<String>,
     /// Exposée sur Internet.
@@ -299,6 +301,40 @@ pub struct NoeudVu {
     pub repartiteurs: Vec<IpAddr>,
     /// Ruche peut y placer des services de lui-même.
     pub auto: bool,
+}
+
+/// Ce qu'on demande aux autres machines sur leur santé.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DemandeSante {
+    /// Le bilan de `ruche doctor`.
+    Doctor,
+    /// CPU, mémoire et problèmes en cours.
+    Mesure,
+    /// Joindre ces sites, comme un visiteur.
+    Sites(Vec<SiteAttendu>),
+}
+
+/// Site à joindre d'ailleurs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteAttendu {
+    /// Son nom.
+    pub hote: String,
+    /// SHA-256 du certificat servi, en hexadécimal ; `None` : aucun encore.
+    pub empreinte: Option<String>,
+}
+
+/// Réponse d'une autre machine. Son contenu n'a pas été vérifié.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SanteRecue {
+    /// La machine.
+    pub nom: String,
+    /// Elle a une adresse publique : elle voit les sites comme un visiteur.
+    pub dehors: bool,
+    /// Ce qu'elle a dit.
+    pub reponse: Option<Value>,
+    /// Pourquoi elle n'a rien dit.
+    pub erreur: Option<String>,
 }
 
 /// Le cluster, vu par l'API.
@@ -359,6 +395,8 @@ pub trait Noeuds: Send + Sync {
     /// En sauvegarde : retient ici un ordre de [`Command::stop`] ou
     /// [`Command::start`], à donner aux autres à leur retour.
     fn retenir(&self, ordre: &Command) -> Result<(), String>;
+    /// Suspend ou reprend les mises à jour ordonnées par le maître.
+    fn maj(&self, suspendre: bool) -> BoxFuture<'_, Result<(), NoeudError>>;
     /// Refait le cluster à partir de cette seule machine.
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>>;
     /// Ouvre un tuyau vers le port d'administration d'une autre machine.
@@ -374,6 +412,10 @@ pub trait Noeuds: Send + Sync {
     /// que lui ; vide hors d'un cluster.
     fn etats(&self) -> BoxFuture<'_, BTreeMap<String, EtatRecu>> {
         Box::pin(async { BTreeMap::new() })
+    }
+    /// Demande leur santé à toutes les autres machines, en même temps.
+    fn sante(&self, _d: DemandeSante) -> BoxFuture<'_, Vec<SanteRecue>> {
+        Box::pin(async { Vec::new() })
     }
     /// Mémoire d'une machine, si elle l'a déjà dite.
     fn memoire(&self, _nom: &str) -> Option<u64> {
@@ -458,6 +500,9 @@ impl Noeuds for SansNoeuds {
     }
     fn retenir(&self, _: &Command) -> Result<(), String> {
         Err(absent().to_string())
+    }
+    fn maj(&self, _: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async { Err(absent()) })
     }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(async { Err(absent()) })
@@ -742,6 +787,28 @@ pub(crate) async fn port(
     .await
 }
 
+/// `POST /v1/noeuds/sante` : ne change rien, mais fait travailler les autres.
+pub(crate) async fn health(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    if let Decision::Deny(r) = authorize(id, Verb::Write, Kind::Policy, &platform()) {
+        return error(StatusCode::FORBIDDEN, r, None);
+    }
+    let d = match read_json(req).await {
+        Ok(v) => serde_json::from_value::<DemandeSante>(v),
+        Err(r) => return r,
+    };
+    let Ok(d) = d else {
+        return error(StatusCode::BAD_REQUEST, "demande illisible", None);
+    };
+    json_body(
+        StatusCode::OK,
+        json!({ "machines": ctx.noeuds.sante(d).await }),
+    )
+}
+
 /// `PUT /v1/noeuds/<nom>/entree`
 pub(crate) async fn entrance(
     ctx: &ApiContext,
@@ -826,6 +893,37 @@ pub(crate) async fn order(
         cible,
         |n| async move { n.ordre(d.ordre).await },
     )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Suspendre {
+    suspendre: bool,
+}
+
+/// `PUT /v1/noeuds/maj`
+pub(crate) async fn updates(
+    ctx: &ApiContext,
+    id: &Identity,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    const ACTION: &str = "node-maj";
+    if let Err(r) = admin(ctx, id, ACTION).await {
+        return r;
+    }
+    let d: Suspendre = match lire(req).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let cible = if d.suspendre {
+        "suspendre"
+    } else {
+        "reprendre"
+    };
+    mener(ctx, id, ACTION, cible.into(), move |n| async move {
+        n.maj(d.suspendre).await
+    })
     .await
 }
 

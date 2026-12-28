@@ -342,7 +342,7 @@ fn exige(method: &Method, segs: &[&str]) -> Option<u64> {
         | (_, ["unlock" | "acces"] | ["mfa", "enrolement" | "confirmation"])
         | (_, ["debug", .., "cle"])
         // Ne changent rien.
-        | (_, ["images", "check" | "sbom"])
+        | (_, ["images", "check" | "sbom"] | ["noeuds", "sante"])
         // Porte des octets, sans donner aucun droit : l'autre bout contrôle.
         | (_, ["noeuds", _, "passage"]) => None,
         // Selon ce que l'autre machine demande : voir `attester`.

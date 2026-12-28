@@ -31,6 +31,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   demi-minute, et y revient sans coupure à son retour. `ailleurs = true` le permet à un service qui
   nomme sa machine, et `ruche node auto pc non` empêche Ruche de placer quoi que ce soit sur pc.
   [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
+- **Le maître met les autres machines à jour** : 10 minutes après lui, une par une. Chacune vérifie
+  la signature, reçoit le programme du maître si elle ne peut pas le télécharger, et revient seule à
+  l'ancienne version si la nouvelle ne marche pas ; tout s'arrête alors. `ruche update --suspendre`
+  et `--reprendre`. Une machine en 0.4 ou avant ne suit pas : passez-y à la 0.5.0 à la main, une
+  dernière fois. [Guide](docs/guide-cluster.md#mettre-à-jour).
 - **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
   visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
   arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
@@ -96,12 +101,21 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - `sudo ruche monitor` montre en direct ce que consomment la machine et chaque service (CPU,
   mémoire, volumes, trafic, relances), avec leurs courbes sur 24 h.
   [Guide](docs/guide-sante.md#suivre-la-consommation).
+- `sudo ruche doctor --cluster` examine toutes les machines reliées depuis une seule, et
+  `sudo ruche test reseau --cluster` fait joindre vos sites par les autres, comme un visiteur.
+  [Guide](docs/guide-sante.md#toutes-les-machines-à-la-fois).
 - **Envoyer tout un dossier d'un coup, ou rien** : `ruche apply -f maison --ensemble maison`.
   Une erreur dans un fichier ne change rien, et l'ordre des fichiers ne compte plus.
   `--dry-run` montre ce qui serait créé, changé ou retiré ; `--retirer` supprime ce qui n'est
   plus dans le dossier, sans toucher aux données. Un objet n'a qu'un ensemble : le changer
   d'ailleurs est refusé, sauf avec `--prendre`.
   [Guide](docs/guide-demarrage.md#envoyer-tout-un-dossier).
+- **Une panne ne relance plus tout le monde** : une application qui ne répond plus à sa sonde ne
+  reçoit plus de visiteurs, et ils reviennent dès qu'elle répond. Elle n'est relancée qu'après
+  5 minutes de silence ; `relance_apres` dans `[probe]` change ce délai.
+  [Guide](docs/guide-depuis-kubernetes.md#les-sondes).
+- `[demarrage]` dans un service : une sonde à part pour savoir quand l'application est prête, avec
+  sa durée `max`. Au lancement, la sonde est essayée chaque seconde : un service prêt sert plus tôt.
 
 ### Changé
 
@@ -125,12 +139,20 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 - Un service coupé pendant sa création (plantage ou arrêt de `ruche` à cet instant) restait
   « en attente », état inconnu, jusqu'au redémarrage de la machine. Il est maintenant refait.
 - `ruche doctor` ne se plaint plus d'un programme qui tient le même port à une autre adresse.
+- Une nouvelle version qui s'arrête à chaque lancement est abandonnée, et l'ancienne reprend. Un
+  service à volume restait alors éteint.
+- `ruche apply` sur une machine qui reçoit encore l'état du cluster attend 5 secondes au plus, puis
+  demande de relancer (`R1535`). Il pouvait placer un service sans savoir où il tourne déjà.
 
 ### À faire en mettant à jour
 
-- Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
-  déclaration, la première machine choisie par Ruche ou le premier `--ensemble`, l'état ne se relit plus avec une version plus
-  ancienne. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
+- Dès que vous vous servez d'une nouveauté de cette liste, l'état ne se relit plus avec une version
+  plus ancienne. Dans un cluster, Ruche la refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
+  `config`, `cles` d'une `personne`, `node` dans une déclaration, machine choisie par
+  Ruche, `--ensemble`,
+  `[demarrage]`, `relance_apres`.
+- Une application figée, qui était relancée après 30 secondes environ, l'est maintenant après
+  5 minutes. Pour l'ancien comportement : `relance_apres = "0s"` dans `[probe]`.
 
 ### Limites
 

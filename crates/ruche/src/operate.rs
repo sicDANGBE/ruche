@@ -147,6 +147,7 @@ fn word(s: InstanceState) -> &'static str {
         InstanceState::Creating => "création",
         InstanceState::Starting => "démarrage",
         InstanceState::Ready => "prête",
+        InstanceState::Cut => "ne répond plus",
         InstanceState::Unhealthy => "malsaine",
         InstanceState::Stopping => "arrêt en cours",
         InstanceState::Stopped => "arrêtée",

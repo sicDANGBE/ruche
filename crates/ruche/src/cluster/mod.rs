@@ -4,11 +4,13 @@ mod audit;
 pub mod carte;
 mod etats;
 mod exploiter;
+mod maj;
 mod pairs;
 mod passage;
 mod passages;
 mod rattacher;
 mod remise;
+mod sante;
 mod secours;
 mod veille;
 mod versions;
@@ -20,10 +22,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
+use crate::install::ordre::Suivi;
 use futures::future::BoxFuture;
 use ruche_api::{
-    Arrivee, Bilan, CaaVu, CarteVue, EtatRecu, Exclusion, Exposition, Inscriptions, Journal,
-    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Sealer, Trail, Tuyau, Verifie,
+    Arrivee, Bilan, CaaVu, CarteVue, DemandeSante, EtatRecu, Exclusion, Exposition, Inscriptions,
+    Journal, NoeudError, NoeudVu, Noeuds, Operator, SanteRecue, Sauvegarde, Sauvetage, Sealer,
+    Trail, Tuyau, Verifie,
 };
 use ruche_audit::{AuditEntry, AuditError, Outcome};
 use ruche_config::{Kind, Object, ServiceSpec};
@@ -72,6 +76,8 @@ const AUDIT: u8 = 11;
 const ADMIN: u8 = 12;
 /// Appel : une machine apporte ses services au cluster.
 const RATTACHER: u8 = 15;
+/// Appel : comment vas-tu ?
+const SANTE: u8 = 16;
 /// Flux : un service en appelle un autre, sur une autre machine.
 const PASSAGE: u8 = 20;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
@@ -223,6 +229,8 @@ pub struct Cluster {
     operateur: OnceLock<Arc<dyn Operator>>,
     /// Clés de cette machine ; donné avec l'opérateur.
     coffre: OnceLock<Arc<Keyring>>,
+    /// API de cette machine, pour s'examiner comme le ferait `ruche doctor`.
+    api: OnceLock<PathBuf>,
     /// Dernière remise de secrets inscrite à l'audit, par machine.
     remises: Mutex<BTreeMap<u64, remise::Remis>>,
     /// Ce que chaque témoin peut encore déposer.
@@ -252,6 +260,11 @@ pub struct Cluster {
     demandes: Mutex<BTreeMap<u64, remise::Credit>>,
     /// Une modification du registre à la fois.
     tour: tokio::sync::Mutex<()>,
+    /// Mises à jour des autres machines, ou de celle-ci sur ordre.
+    conduite: Mutex<maj::Conduite>,
+    /// Un seul envoi du programme à la fois.
+    envoi: tokio::sync::Semaphore,
+    demarre: Instant,
     /// Qui sert les passages d'administration menés ici.
     guichet: Mutex<Option<Weak<dyn Guichet>>>,
     /// Moment du démarrage, en nanosecondes : le distingue des précédents.
@@ -305,6 +318,7 @@ impl Cluster {
         local: Arc<Local>,
         audit: Arc<dyn Trail>,
     ) -> Result<Arc<Self>, String> {
+        Suivi::demarrer();
         let registre = au_demarrage(&state, &local).map_err(|e| e.to_string())?;
         let retenus = local.lire(ARRETS).map_err(|e| e.to_string())?;
         let retenus = retenus.and_then(|b| serde_json::from_slice(&b).ok());
@@ -333,6 +347,7 @@ impl Cluster {
             refus: Mutex::default(),
             operateur: OnceLock::new(),
             coffre: OnceLock::new(),
+            api: OnceLock::new(),
             remises: Mutex::default(),
             depots: Mutex::default(),
             releves: Mutex::default(),
@@ -347,6 +362,9 @@ impl Cluster {
             refusee: Mutex::default(),
             demandes: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
+            conduite: Mutex::default(),
+            envoi: tokio::sync::Semaphore::new(1),
+            demarre: Instant::now(),
             guichet: Mutex::default(),
             demarrage: (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
                 .map_or(0, |d| d.as_nanos() as u64),
@@ -373,7 +391,8 @@ impl Cluster {
     }
 
     /// Donne de quoi savoir ce que cette machine fait tourner.
-    pub fn exploiter(&self, o: Arc<dyn Operator>, coffre: Arc<Keyring>) {
+    pub fn exploiter(&self, o: Arc<dyn Operator>, coffre: Arc<Keyring>, api: PathBuf) {
+        let _ = self.api.set(api);
         let _ = self.coffre.set(coffre);
         let _ = self.operateur.set(o);
     }
@@ -1537,6 +1556,7 @@ impl Cluster {
         {
             soucis.insert(moi.id, INCOMPRIS.into());
         }
+        let maj = verrou(&self.conduite).dits.clone();
         let annonces = Annonce::toutes(&self.state.read());
         let machines = r.ordre.iter().filter_map(|id| r.numero(*id));
         machines
@@ -1574,6 +1594,7 @@ impl Cluster {
                         }
                     },
                     refus: p.and_then(|p| p.refus.clone()),
+                    maj: maj.get(&n.id).cloned(),
                     adresses: n.adresses.clone(),
                     entree: r.entree(n.id).is_some(),
                     auto: !r.sans_auto.contains(&n.id),
@@ -1723,6 +1744,7 @@ impl Cluster {
         } else {
             m.controles = Controles::default();
         }
+        self.suivre_maj(chef == Some(v.id) && confiance);
         let regard = Regard {
             registre: &r,
             moi: v.id,
@@ -2431,8 +2453,11 @@ impl Service for Portier {
                 ETATS => c.dire_etat(&de),
                 REMISE => c.remettre(&de, &corps).await,
                 DEPOT => c.ranger(&de, &corps).await,
+                maj::ETAT => c.dire_maj(&de, &corps).await,
+                maj::ORDRE => c.obeir(&de, &corps).await,
                 RELANCE => c.relancer_ici(&de, &corps).await,
                 RATTACHER => c.rattacher(&de, corps).await,
+                SANTE => c.dire_sante(&de, &corps).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
             }
         })
@@ -2447,7 +2472,12 @@ impl Service for Portier {
                 return;
             }
             let de = c.selon_etat(de);
-            if let Some((&VISITE, tete)) = ouverture.split_first() {
+            if let [maj::PROGRAMME, nom @ ..] = &ouverture[..]
+                && let nom @ ("ruche-x86_64" | "ruche-aarch64") =
+                    std::str::from_utf8(nom).unwrap_or_default()
+            {
+                c.envoyer_programme(nom, flux).await;
+            } else if let Some((&VISITE, tete)) = ouverture.split_first() {
                 c.visiteur(&de, tete, flux).await;
             } else if let Some((&JOURNAL, demande)) = ouverture.split_first() {
                 c.journal_ici(&de, demande, flux).await;
@@ -2537,6 +2567,9 @@ impl Noeuds for Cluster {
     fn retenir(&self, ordre: &Command) -> Result<(), String> {
         self.retenir(ordre)
     }
+    fn maj(&self, suspendre: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(self.regler_maj(suspendre))
+    }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(self.sauver())
     }
@@ -2557,6 +2590,9 @@ impl Noeuds for Cluster {
     }
     fn etats(&self) -> BoxFuture<'_, BTreeMap<String, EtatRecu>> {
         Box::pin(self.etats_connus())
+    }
+    fn sante(&self, d: DemandeSante) -> BoxFuture<'_, Vec<SanteRecue>> {
+        Box::pin(self.santes(d))
     }
     fn memoire(&self, nom: &str) -> Option<u64> {
         self.memoire_de(nom)

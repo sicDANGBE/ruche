@@ -84,6 +84,11 @@ impl Ecran {
         out.push('\n');
     }
 
+    /// Nom d'une autre machine, avant son bilan.
+    pub fn titre(self, nom: &str) -> String {
+        self.teinte("1", &format!("── {}", sur(nom)))
+    }
+
     fn constat(self, out: &mut String, c: &Constat) {
         let (signe, teinte) = match c.gravite {
             Gravite::Probleme => ("✗", "1;31"),

@@ -181,12 +181,30 @@ Comment savoir si l'application répond. Tant que la sonde échoue, la `porte` n
 | `port` | port | obligatoire avec `http` et `tcp` | port interrogé |
 | `interval` | durée | `"10s"` | entre deux essais |
 | `timeout` | durée | `"2s"` | attente d'une réponse |
-| `failures` | entier | `3` | échecs de suite avant de remplacer l'instance, 100 au plus |
-| `start_period` | durée | `"60s"` | temps laissé au démarrage. Allongez-le pour une base qui s'initialise. |
+| `failures` | entier | `3` | échecs de suite avant de ne plus envoyer personne à l'instance, 100 au plus |
+| `relance_apres` | durée | `"5m"` | temps sans réponse, une fois les visiteurs écartés, avant de relancer l'instance. `"0s"` : tout de suite. |
+| `start_period` | durée | `"60s"` | temps laissé au démarrage. Allongez-le pour une base qui s'initialise. Sans effet avec `[demarrage]`. |
 
 Écrivez `http`, `tcp` ou `exec`, un seul des trois.
 
 Une commande `exec` a les droits, les limites et les fichiers de l'application, secrets compris, et les textes de `[env]`. Elle ne reçoit pas les secrets placés dans `[env]`. Au bout de `timeout`, elle est tuée et compte comme un échec. Si elle ne peut pas être lancée, `ruche logs` dit pourquoi.
+
+Une instance qui ne répond plus n'est pas relancée aussitôt : Ruche ne lui envoie plus personne, et les visiteurs reviennent dès qu'elle répond. Une base en panne deux minutes ne fait donc relancer aucun de ses clients.
+
+### `[demarrage]`
+
+Comment savoir si l'application est prête, au lancement. Essayée chaque seconde, elle laisse ensuite la place à `[probe]`. Sans cette section, `[probe]` sert aussi au démarrage.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `http` | texte | un seul parmi `http`, `tcp` et `exec` | page qui doit répondre un code 200 à 399. Ruche l'appelle en HTTP/1.0 avec `Host: <adresse>:<port>` : une application qui filtre les noms d'hôte doit l'accepter. |
+| `tcp` | `true` ou `false` | un seul parmi `http`, `tcp` et `exec` | la connexion au port doit s'ouvrir |
+| `exec` | commande | un seul parmi `http`, `tcp` et `exec` | commande lancée dans l'instance, qui doit sortir avec le code 0 |
+| `port` | port | obligatoire avec `http` et `tcp` | port interrogé |
+| `timeout` | durée | `"2s"` | attente d'une réponse |
+| `max` | durée | `"60s"` | temps laissé au démarrage. Au-delà, l'ancienne version reprend ; s'il n'y en a pas, l'instance est relancée. |
+
+Utile quand démarrer prend plus de temps que répondre, ou se vérifie autrement : fin d'une migration, cache rempli.
 
 ### `[env]`
 

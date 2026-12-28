@@ -124,7 +124,8 @@ une session. La session finit avec elle.
 - `strace` et `gdb` peuvent montrer les secrets de l'application. Ruche les note
   comme exposés (voir plus bas).
 - Un programme arrêté par `gdb` ne répond plus à sa sonde : après quelques
-  échecs, Ruche remplace l'instance et ferme la session.
+  échecs, Ruche ne lui envoie plus de visiteurs, et la remplace au bout de 5 minutes, ce
+  qui ferme la session. Pour plus de temps, écrivez `relance_apres` dans `[probe]`.
 - `gdb` s'attache et montre les registres et les fils, mais ne lit pas la mémoire
   et n'y pose pas de point d'arrêt : ce droit ouvrirait aussi les volumes de
   production en écriture. Pour un vrai `gdb`, prenez une copie.
