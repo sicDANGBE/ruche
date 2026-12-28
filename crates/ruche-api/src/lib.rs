@@ -39,9 +39,9 @@ pub use inspect::SignalError;
 pub use mesures::{Historique, MesureInstance, MesureMachine, MesureService, TROU};
 pub use mfa::{Clock, Mfa, MfaRefusal, inviter_premier};
 pub use noeud::{
-    Arrivee, Bilan, CaaVu, CarteVue, Conflit, EtatMachine, EtatRecu, Exclusion, Exposition,
-    Inscription, Inscriptions, NoeudError, NoeudVu, Noeuds, Rattachee, SansNoeuds, Sauvegarde,
-    Sauvetage,
+    Arrivee, Bilan, CaaVu, CarteVue, Conflit, DemandeSante, EtatMachine, EtatRecu, Exclusion,
+    Exposition, Inscription, Inscriptions, NoeudError, NoeudVu, Noeuds, Rattachee, SansNoeuds,
+    SanteRecue, Sauvegarde, Sauvetage, SiteAttendu,
 };
 pub use placer::{machine, nom_partage};
 pub use premier::{Neuve, servir_neuve};

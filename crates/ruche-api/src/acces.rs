@@ -370,7 +370,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         | ("POST", ["unlock" | "acces"] | ["mfa", "enrolement" | "confirmation"])
         | ("POST", ["debug", .., "cle"])
         // Ne changent rien.
-        | ("POST", ["images", "check" | "sbom"])
+        | ("POST", ["images", "check" | "sbom"] | ["noeuds", "sante"])
         // Porte des octets, sans donner aucun droit : l'autre bout contrôle.
         | ("POST", ["noeuds", _, "passage"]) => Exige::Cle,
         // Selon ce que l'autre machine demande : voir `attester`.

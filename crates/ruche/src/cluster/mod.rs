@@ -9,6 +9,7 @@ mod pairs;
 mod passage;
 mod rattacher;
 mod remise;
+mod sante;
 mod veille;
 mod versions;
 mod visites;
@@ -22,8 +23,9 @@ use std::time::{Duration, SystemTime};
 use crate::install::ordre::Suivi;
 use futures::future::BoxFuture;
 use ruche_api::{
-    Arrivee, Bilan, CaaVu, CarteVue, EtatRecu, Exclusion, Exposition, Inscriptions, Journal,
-    NoeudError, NoeudVu, Noeuds, Operator, Sauvegarde, Sauvetage, Sealer, Trail, Tuyau, Verifie,
+    Arrivee, Bilan, CaaVu, CarteVue, DemandeSante, EtatRecu, Exclusion, Exposition, Inscriptions,
+    Journal, NoeudError, NoeudVu, Noeuds, Operator, SanteRecue, Sauvegarde, Sauvetage, Sealer,
+    Trail, Tuyau, Verifie,
 };
 use ruche_audit::{AuditEntry, AuditError, Outcome};
 use ruche_config::{Kind, Object, ServiceSpec};
@@ -72,6 +74,8 @@ const AUDIT: u8 = 11;
 const ADMIN: u8 = 12;
 /// Appel : une machine apporte ses services au cluster.
 const RATTACHER: u8 = 15;
+/// Appel : comment vas-tu ?
+const SANTE: u8 = 16;
 /// Registre du moment, en JSON dans l'état local ; vide : aucun.
 const RETENU: &str = "registre";
 /// Entrées de retard au-delà desquelles une copie n'est pas à jour.
@@ -216,6 +220,8 @@ pub struct Cluster {
     operateur: OnceLock<Arc<dyn Operator>>,
     /// Clés de cette machine ; donné avec l'opérateur.
     coffre: OnceLock<Arc<Keyring>>,
+    /// API de cette machine, pour s'examiner comme le ferait `ruche doctor`.
+    api: OnceLock<PathBuf>,
     /// Dernière remise de secrets inscrite à l'audit, par machine.
     remises: Mutex<BTreeMap<u64, remise::Remis>>,
     /// Ce que chaque témoin peut encore déposer.
@@ -325,6 +331,7 @@ impl Cluster {
             refus: Mutex::default(),
             operateur: OnceLock::new(),
             coffre: OnceLock::new(),
+            api: OnceLock::new(),
             remises: Mutex::default(),
             depots: Mutex::default(),
             releves: Mutex::default(),
@@ -366,7 +373,8 @@ impl Cluster {
     }
 
     /// Donne de quoi savoir ce que cette machine fait tourner.
-    pub fn exploiter(&self, o: Arc<dyn Operator>, coffre: Arc<Keyring>) {
+    pub fn exploiter(&self, o: Arc<dyn Operator>, coffre: Arc<Keyring>, api: PathBuf) {
+        let _ = self.api.set(api);
         let _ = self.coffre.set(coffre);
         let _ = self.operateur.set(o);
     }
@@ -2427,6 +2435,7 @@ impl Service for Portier {
                 maj::ORDRE => c.obeir(&de, &corps).await,
                 RELANCE => c.relancer_ici(&de, &corps).await,
                 RATTACHER => c.rattacher(&de, corps).await,
+                SANTE => c.dire_sante(&de, &corps).await,
                 _ => Err(format!("demande inconnue de {VERSION} : {genre}")),
             }
         })
@@ -2554,6 +2563,9 @@ impl Noeuds for Cluster {
     }
     fn etats(&self) -> BoxFuture<'_, BTreeMap<String, EtatRecu>> {
         Box::pin(self.etats_connus())
+    }
+    fn sante(&self, d: DemandeSante) -> BoxFuture<'_, Vec<SanteRecue>> {
+        Box::pin(self.santes(d))
     }
     fn memoire(&self, nom: &str) -> Option<u64> {
         self.memoire_de(nom)
