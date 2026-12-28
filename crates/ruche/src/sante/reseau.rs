@@ -1,5 +1,7 @@
 //! Pare-feu et ports. Lit les règles ; ne fait passer aucun trafic.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use ruche_runtime::prereq::Finding;
 
 use super::Theme::Reseau;
@@ -65,9 +67,10 @@ pub fn examiner(m: &Machine, demon: bool, regles: Option<bool>, b: &mut Bilan) {
         );
     }
     docker(m, b);
-    let port = reglages.get("--https").and_then(|a| a.rsplit(':').next());
-    let port = port.unwrap_or("443").to_owned();
-    if let Some(p) = autre(m, &port).filter(|_| demon) {
+    let https = reglages.get("--https").and_then(|a| a.parse().ok());
+    let https = https.unwrap_or(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 443)));
+    let port = https.port();
+    if let Some(p) = autre(m, https).filter(|_| demon) {
         b.constats.push(
             Constat::new("R0012", Reseau, format!("le port {port} est tenu par {p}"))
                 .detail("Ruche doit y recevoir le HTTPS de tous les sites.")
@@ -81,20 +84,32 @@ pub fn examiner(m: &Machine, demon: bool, regles: Option<bool>, b: &mut Bilan) {
     }
 }
 
-/// Un autre programme écoute sur ce port, et Ruche non. Si Ruche y écoute aussi,
-/// l'autre tient une autre adresse, par exemple 127.0.0.2 : rien à dire.
-fn autre(m: &Machine, port: &str) -> Option<String> {
-    let s = m.lancer("ss", &["-Htlnp", &format!("sport = :{port}")]);
+/// Un autre programme tient l'adresse de Ruche, et Ruche non. Le même port à
+/// une autre adresse, par exemple 127.0.0.2, ne gêne pas.
+fn autre(m: &Machine, https: SocketAddr) -> Option<String> {
+    let s = m.lancer("ss", &["-Htlnp", &format!("sport = :{}", https.port())]);
     let texte = s.ok()?.texte;
     // `users:(("ruche",pid=7,fd=9),("systemd",pid=1,fd=40))` : systemd garde
     // une copie des ports de Ruche.
     if texte.contains("(\"ruche\",") {
         return None;
     }
-    texte.lines().find_map(|l| {
+    texte.lines().filter(|l| gene(l, https.ip())).find_map(|l| {
         let (_, r) = l.split_once("users:((\"")?;
         Some(r.split_once('"')?.0.to_owned())
     })
+}
+
+/// Cette ligne de `ss` tient l'adresse voulue, ou toutes (`0.0.0.0`, `*`,
+/// `[::]`), ou bien Ruche les veut toutes.
+fn gene(ligne: &str, voulue: IpAddr) -> bool {
+    let locale = ligne.split_whitespace().nth(3).unwrap_or_default();
+    let ip = locale.rsplit_once(':').map_or("", |(ip, _)| ip);
+    let ip = ip.split('%').next().unwrap_or_default();
+    match ip.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => voulue.is_unspecified() || ip.is_unspecified() || ip == voulue,
+        Err(_) => true,
+    }
 }
 
 /// Docker règle le passage de tout l'hôte à « refuser ». Avec `br_netfilter`,
@@ -169,6 +184,19 @@ mod tests {
         // Chacun son adresse.
         let deux = format!("{}\n{RUCHE}", nginx.replace("0.0.0.0:443", "127.0.0.2:443"));
         assert!(bilan("0", "", &deux, Some(true)).is_empty());
+    }
+
+    #[test]
+    fn same_port_on_another_address_is_not_in_the_way() {
+        let ligne = |a: &str| format!("LISTEN 0 1 {a}:443 0.0.0.0:*");
+        let ici = IpAddr::from([127, 0, 0, 1]);
+        for a in ["127.0.0.2", "192.168.1.2%eth0", "[::1]"] {
+            assert!(!gene(&ligne(a), ici), "{a}");
+            assert!(gene(&ligne(a), Ipv4Addr::UNSPECIFIED.into()), "{a}");
+        }
+        for a in ["127.0.0.1", "0.0.0.0", "*", "[::]"] {
+            assert!(gene(&ligne(a), ici), "{a}");
+        }
     }
 
     #[test]

@@ -53,12 +53,13 @@ pub fn check(new: &Settings, current: Option<&Settings>) -> Vec<Finding> {
         ("mkfs.ext4", "e2fsprogs"),
         ("findmnt", "util-linux"),
         ("losetup", "util-linux"),
+        ("useradd", "passwd"),
     ] {
         if !has(tool) {
             out.push(error(
                 "R0011",
                 format!("commande `{tool}` absente"),
-                "elle prépare l'espace disque de Ruche",
+                "`ruche install` s'en sert pour préparer cette machine",
                 format!("installez le paquet `{package}`"),
             ));
         }

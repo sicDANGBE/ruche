@@ -291,7 +291,7 @@ pub(crate) async fn ouvrir(
 /// Une connexion chiffrée dont l'annonce du client est lue, et rien de plus.
 pub(crate) struct Annonce<S> {
     pub(crate) debut: StartHandshake<S>,
-    lus: Vec<u8>,
+    pub(crate) lus: Vec<u8>,
 }
 
 impl<S: Octets> Annonce<S> {

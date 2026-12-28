@@ -26,6 +26,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- **Les sites tiennent quand `ruche` tombe.** Un second service, `ruche-entree`, reçoit les
+  visiteurs : il continue, téléchargements et noms entre services compris, si `ruche` plante, est
+  arrêté ou verrouillé. Il tourne sans root, sans la clé maître ni les données.
+  [Guide](docs/guide-installation.md#deux-services-sur-la-machine).
+- `ruche doctor` signale une entrée arrêtée (`R1614`).
 - **Chaque service sur la machine de votre choix** : `node = "ionos"` dans sa déclaration. Sans
   volume, il change de machine sans coupure ; avec un volume, Ruche refuse plutôt que de le séparer
   de ses données. [Guide](docs/guide-cluster.md#choisir-la-machine-dun-service).
@@ -70,6 +75,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   elle est installée, et `ruche uninstall` la retire. Avant, seul bash était traité.
 - Un `envol` vers un site que Ruche sert lui-même y va directement, sans passer par Internet.
 - Un témoin oublie la clé maître dès que son rôle change.
+- `systemctl stop ruche` ne coupe plus les sites. Pour les couper aussi :
+  `systemctl stop ruche ruche-entree`.
 
 ### Corrigé
 
@@ -78,6 +85,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   Il ne parle plus que des siens, et dit de quelle machine sont les parts à donner à `ruche unlock`.
 - `ruche doctor` ne met plus sur le compte du disque actuel des erreurs d'avant son montage, donc
   parfois celles d'un ancien disque.
+- Un service coupé pendant sa création (plantage ou arrêt de `ruche` à cet instant) restait
+  « en attente », état inconnu, jusqu'au redémarrage de la machine. Il est maintenant refait.
+- `ruche doctor` ne se plaint plus d'un programme qui tient le même port à une autre adresse.
 
 ### À faire en mettant à jour
 
@@ -88,6 +98,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### Limites
 
 - Une `config` n'est pas chiffrée : un mot de passe reste un `secret`.
+- La première mise à jour vers cette version refuse les visites pendant une seconde au plus, le
+  temps que `ruche-entree` prenne les ports. Les suivantes ne refusent plus rien.
 
 ## [0.4.0] - 2026-12-27
 

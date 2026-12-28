@@ -36,6 +36,10 @@ print(corps, tete.split()[1] if tete else "000", end="")
 """
 demons = {}
 serveurs = []
+# Celles dont les visiteurs passent par `ruche-entree`, à part ; le PC sert lui-même.
+ENTREES = ["dsm01", "ionos"]
+COMPTE = "ruche-entree"
+compte_cree = False
 # Élection en 3 s au lieu de 15, retour du maître en 1 min au lieu de 5.
 os.environ["RUCHE_TEST_ELECTION"] = "3000"
 # Sans conteneurs, ce qui répond à la place de chaque service : voir `sites`.
@@ -106,6 +110,23 @@ def ruche(m, *args, code=0):
     return r.stdout
 
 
+def separer():
+    """Lance l'entrée de chaque machine de ENTREES, sous son compte, une fois pour toutes."""
+    global compte_cree
+    if "id=" not in sh(f"id {COMPTE}", code=None):
+        sh(f"useradd --system --no-create-home --shell /usr/sbin/nologin {COMPTE}")
+        compte_cree = True
+    os.chmod(DOSSIER, 0o711)
+    shutil.copy(RUCHE, f"{DOSSIER}/ruche")
+    for m in ENTREES:
+        dans(m, "sysctl -qw net.ipv4.ip_unprivileged_port_start=0")
+        with open(f"{DOSSIER}/entree-{m}.log", "a", encoding="utf-8") as journal:
+            serveurs.append(subprocess.Popen(
+                ["ip", "netns", "exec", P + m, "setpriv", f"--reuid={COMPTE}", f"--regid={COMPTE}", "--clear-groups",
+                 f"{DOSSIER}/ruche", "__entree", f"{DOSSIER}/entree-{m}.sock"],
+                stdout=journal, stderr=journal))
+
+
 def demarrer(m):
     d = f"{DOSSIER}/{m}"
     if not os.path.exists(d):
@@ -114,10 +135,13 @@ def demarrer(m):
         os.unlink(f"{d}/api.sock")
     # Son propre nom d'hôte, comme sur une vraie machine.
     lancer = f"hostname {m}; exec {' '.join(commande(m))} server --sans-conteneurs --https 0.0.0.0:443 --acme-annuaire https://127.0.0.1:9/dir --data {d}"
+    env = dict(os.environ)
+    if m in ENTREES:
+        env["RUCHE_ENTREE"] = f"{DOSSIER}/entree-{m}.sock"
     with open(f"{d}.log", "a", encoding="utf-8") as journal:
         demons[m] = subprocess.Popen(
             ["ip", "netns", "exec", P + m, "unshare", "--uts", "sh", "-c", lancer],
-            stdout=journal, stderr=journal)
+            stdout=journal, stderr=journal, env=env)
     attendre(f"{m} démarre", lambda: ruche(m, "status", code=None))
 
 
@@ -283,10 +307,15 @@ def coupure():
 def arret_brutal():
     tuer("dsm01")
     voit("pc", "ionos", "pc")
+    # Son entrée, à part, sert encore ses sites ; ceux des autres demandent `ruche`.
+    assert demander("box", ADRESSES["dsm01"], "photos").endswith("200")
+    assert demander("box", ADRESSES["pc"], "blog").endswith("200")
     t = mene("pc")
-    dire(f"dsm01 perdu : pc est maître en {t:.0f} s")
+    dire(f"dsm01 perdu : pc est maître en {t:.0f} s, et le site de dsm01 répond toujours chez lui")
     demarrer("dsm01")
     t = max(voit(m, *ADRESSES, delai=70) for m in ADRESSES)
+    for site, m in SITES.items():
+        attendre(f"{site} par dsm01", lambda s=site, m=m: demander("box", ADRESSES["dsm01"], s).startswith(f"{m} pour"))
     dire(f"dsm01 relancé : tout est relié en {t:.0f} s")
     mene("pc")
     mene("dsm01", delai=90)
@@ -343,11 +372,14 @@ def ranger():
         d.wait()
     for ns in ["net", "box", *ADRESSES]:
         subprocess.run(["ip", "netns", "del", P + ns], check=False, capture_output=True)
+    if compte_cree:
+        subprocess.run(["userdel", COMPTE], check=False, capture_output=True)
     shutil.rmtree(DOSSIER, ignore_errors=True)
 
 
 try:
     reseau()
+    separer()
     for machine in ADRESSES:
         demarrer(machine)
     relier()
@@ -362,6 +394,8 @@ except BaseException:
     for machine in ADRESSES:
         if os.path.exists(f"{DOSSIER}/{machine}.log"):
             print(f"--- journal de {machine}\n" + sh(f"tail -n 25 {DOSSIER}/{machine}.log"))
+        if machine in ENTREES:
+            print(sh(f"tail -n 25 {DOSSIER}/entree-{machine}.log", code=None))
     raise
 finally:
     ranger()

@@ -271,6 +271,20 @@ impl Runtime {
         }
     }
 
+    /// Vrai si Ruche a été coupé pendant qu'il créait l'instance : son dossier
+    /// existe, mais rien n'y a démarré et plus aucun assistant ne s'en charge.
+    /// À ne pas demander pendant une création en cours, qui y ressemble.
+    pub fn never_launched(&self, id: &str) -> bool {
+        let dir = self.instance_dir(id);
+        let ne = |p: PathBuf| matches!(p.try_exists(), Ok(false));
+        of_this_boot(&dir)
+            && read_pid(&dir).is_none()
+            && !helper_alive(&dir)
+            // Après l'assistant : il a pu créer le cgroup juste avant de finir.
+            && ne(self.cgroup(id).dir().to_path_buf())
+            && ne(dir.join(PID_FILE))
+    }
+
     /// Arrêt propre : SIGTERM à l'init (relayé à la charge), puis
     /// `cgroup.kill` après `grace`.
     pub async fn stop(&self, id: &str, grace: Duration) -> Result<(), RuntimeError> {
@@ -519,6 +533,26 @@ fn of_earlier_boot(dir: &Path) -> bool {
     let created = fs::read_to_string(dir.join(BOOT_FILE)).unwrap_or_default();
     let created = created.trim();
     !created.is_empty() && boot_id().is_ok_and(|now| now != created)
+}
+
+/// Vrai si le dossier a été préparé depuis le démarrage de la machine.
+fn of_this_boot(dir: &Path) -> bool {
+    fs::read_to_string(dir.join(BOOT_FILE))
+        .is_ok_and(|created| boot_id().is_ok_and(|now| now == created.trim()))
+}
+
+/// Vrai si un assistant (`ruche __run <dossier>`) prépare encore cette
+/// instance, ou si l'on ne peut pas le savoir.
+fn helper_alive(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(procs) = fs::read_dir("/proc") else {
+        return true;
+    };
+    procs.flatten().any(|p| {
+        let line = fs::read(p.path().join("cmdline")).unwrap_or_default();
+        let mut args = line.split(|b| *b == 0).skip(1);
+        args.next() == Some(b"__run") && args.next() == Some(dir.as_os_str().as_bytes())
+    })
 }
 
 /// Vrai si l'init de l'instance n'existe plus : le noyau tue alors tout ce qui

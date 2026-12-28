@@ -2653,6 +2653,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-rustls",
  "zeroize",
@@ -2799,6 +2800,7 @@ dependencies = [
  "ruche-core",
  "ruche-reprise",
  "ruche-state",
+ "serde",
  "thiserror",
  "tokio",
 ]

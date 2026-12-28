@@ -163,6 +163,16 @@ impl Journal {
     }
 }
 
+type Relais = Box<dyn Fn(Level, &str) + Send + Sync>;
+
+static RELAIS: OnceLock<Relais> = OnceLock::new();
+
+/// Passe aussi à `relais` chaque message, sauf les détails : pour un programme qui
+/// n'a pas accès au dossier de données. Le premier appel compte.
+pub fn relayer(relais: impl Fn(Level, &str) + Send + Sync + 'static) {
+    let _ = RELAIS.set(Box::new(relais));
+}
+
 static JOURNAL: OnceLock<Mutex<Journal>> = OnceLock::new();
 
 /// Écrit désormais le journal de ce processus dans `dir`, fins brutales
@@ -207,6 +217,9 @@ pub fn keep(level: Level, text: &str) {
 pub fn emit(level: Level, text: &str) {
     if level != Level::Detail {
         let _ = writeln!(std::io::stderr(), "ruche : {text}");
+        if let Some(r) = RELAIS.get() {
+            r(level, text);
+        }
     }
     keep(level, text);
 }

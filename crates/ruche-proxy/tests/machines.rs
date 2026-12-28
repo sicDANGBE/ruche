@@ -7,15 +7,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ruche_config::HttpMode;
-use ruche_lien::{Annuaire, ClePublique, Identite, Machine, Role, tls};
+use ruche_lien::{Annuaire, ClePublique, Fil, Identite, Machine, Role, tls};
 use ruche_proxy::certs::StaticCerts;
 use ruche_proxy::table::HttpsRoute;
-use ruche_proxy::{EntreeNoeuds, RouteTable, https};
+use ruche_proxy::{Arrivee, EntreeNoeuds, RouteTable, https};
 use support::{Client, Pki, backend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
-use tokio_rustls::TlsConnector;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 #[derive(Debug)]
 struct Liste(Vec<Machine>);
@@ -35,7 +36,7 @@ struct Banc {
     ici: Identite,
     autre: Identite,
     noeuds: watch::Sender<Option<EntreeNoeuds>>,
-    recues: mpsc::Receiver<(tokio_rustls::server::TlsStream<TcpStream>, SocketAddr)>,
+    recues: mpsc::Receiver<(TlsStream<Fil>, SocketAddr)>,
     entree: EntreeNoeuds,
     _garde: (watch::Sender<Arc<RouteTable>>, watch::Sender<bool>),
 }
@@ -56,11 +57,24 @@ async fn banc_limite(rate_limit_per_ip: u32) -> Banc {
         role: Role::Confiance,
         adresses: vec![],
     }]);
-    let (tx, recues) = mpsc::channel(32);
+    let (tx, mut arrivees) = mpsc::channel::<Arrivee>(32);
     let entree = EntreeNoeuds {
-        tls: tls::serveur(&ici, Arc::new(liste)).unwrap(),
+        alpn: vec![tls::ALPN.to_vec()],
         tx,
     };
+    // Ce que fait `ruche` de ce que l'entrée lui passe.
+    let acc = TlsAcceptor::from(tls::serveur(&ici, Arc::new(liste)).unwrap());
+    let (tx, recues) = mpsc::channel(32);
+    tokio::spawn(async move {
+        while let Some((tcp, lu, a)) = arrivees.recv().await {
+            let (acc, tx) = (acc.clone(), tx.clone());
+            tokio::spawn(async move {
+                if let Ok(s) = acc.accept(Fil::nouveau(tcp, lu).unwrap()).await {
+                    let _ = tx.send((s, a)).await;
+                }
+            });
+        }
+    });
     let certs = StaticCerts::default();
     certs.insert("a.test", pki.leaf("a.test"));
     let (table, rx) = watch::channel(Arc::new(RouteTable {

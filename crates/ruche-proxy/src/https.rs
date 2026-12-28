@@ -296,15 +296,16 @@ pub(crate) async fn directe(
     }
 }
 
-/// L'annonce du client dit si c'est une machine du cluster, à qui un
-/// certificat est demandé, ou un visiteur, rendu à l'appelant.
+/// L'annonce du client dit si c'est une machine du cluster : `ruche`, qui a la
+/// clé de cette machine, la reçoit telle quelle. Un visiteur est rendu à
+/// l'appelant.
 async fn accueillir(
     a: Annonce<TcpStream>,
     noeuds: Option<EntreeNoeuds>,
     de: SocketAddr,
 ) -> std::io::Result<Option<Annonce<TcpStream>>> {
     let machine = noeuds.filter(|n| {
-        let connu = |p: &[u8]| n.tls.alpn_protocols.iter().any(|a| a == p);
+        let connu = |p: &[u8]| n.alpn.iter().any(|a| a == p);
         a.debut
             .client_hello()
             .alpn()
@@ -313,8 +314,8 @@ async fn accueillir(
     let Some(m) = machine else {
         return Ok(Some(a));
     };
-    let tls = a.debut.into_stream(m.tls.clone()).await?;
-    let _ = m.tx.try_send((tls, de));
+    let Annonce { debut, lus } = a;
+    let _ = m.tx.try_send((debut.io.into_std()?, lus, de));
     Ok(None)
 }
 
