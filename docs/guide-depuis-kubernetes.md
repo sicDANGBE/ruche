@@ -26,6 +26,8 @@ détail de chaque champ est dans la [référence des objets](reference-objets.md
 | `kubectl logs`, `rollout restart`, `exec` | `ruche logs`, `ruche restart`, `ruche debug` |
 | `kubectl rollout history`, `rollout undo` | `ruche historique`, `ruche revenir` |
 | `kubectl scale --replicas=0`, puis `1` | `ruche stop`, puis `ruche start` |
+| CronJob, Job | `tache`, voir [Les tâches planifiées](#les-tâches-planifiées) |
+| `kubectl create job --from=cronjob/…` | `ruche tache lancer` |
 | `kubectl exec -i … < sauvegarde` | `ruche load`, voir [Recharger une base](#recharger-une-base) |
 
 Noms : entre services d'un même projet, `postgres` suffit, comme avant. Remplacez
@@ -76,14 +78,50 @@ Faites-le écouter sur `127.0.0.1` : sinon, les autres services du projet peuven
 joindre. Une application et sa base restent deux services : on met à jour l'une sans
 arrêter l'autre.
 
+## Les tâches planifiées
+
+```toml
+api = "ruche/v1"
+kind = "tache"
+name = "nettoyage"
+namespace = "maison/site"
+command = ["/app/nettoyer"]
+
+[horaire]
+heure = "03:00"              # ou toutes_les = "15m"
+jours = ["lundi", "jeudi"]   # tous les jours si absent
+fuseau = "Europe/Paris"
+rattrapage = "2h"            # part au retour, si la machine était éteinte
+duree_max = "30m"            # arrêtée au-delà ; 1 h si absent
+
+[image]
+ref = "docker.io/moi/app@sha256:…"
+
+[resources]
+cpu = "500m"
+memory = "256Mi"
+```
+
+Secrets, réglages et volumes s'écrivent comme dans un `service`.
+
+- `ruche status` montre le prochain passage et le dernier résultat, `ruche tache nettoyage -n
+  maison/site` les 10 derniers, `ruche logs` ce qu'elle a écrit.
+- Elle ne tourne jamais deux fois en même temps : si la précédente n'a pas fini, ce passage est
+  sauté, et c'est écrit.
+- Un échec n'est pas relancé tout de suite : elle repart à son heure, ou par `ruche tache lancer`.
+- Le jour du changement d'heure, elle part une fois, ni zéro ni deux.
+- `ruche stop` la suspend, `ruche start` la reprend.
+
+Un Job lancé une seule fois n'a pas d'équivalent : une `tache` a toujours un horaire. Lancez-la par
+`ruche tache lancer`, puis retirez-la avec `ruche delete tache`.
+
 ## Ce que Ruche ne sait pas reprendre
 
 | Besoin | Que faire |
 |---|---|
 | registre privé (`imagePullSecrets`) | [copie dans un registre local](#image-privée-ou-modifiée) |
-| CronJob, Job | un minuteur systemd sur le serveur, ou le planificateur de l'application |
 | conteneur d'initialisation, qui finit avant le principal | le faire dans l'image, ou à la main une fois |
-| plusieurs instances | une seule |
+| plusieurs instances sur plusieurs machines | `copies` les met toutes sur la même machine |
 | volume partagé par plusieurs services | non |
 | dossier de l'hôte, GPU, USB, conteneur privilégié, réseau de l'hôte | non |
 | UDP | non |

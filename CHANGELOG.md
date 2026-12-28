@@ -184,6 +184,12 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   journaux à côté de l'application, joignable par `localhost`. Il démarre avant elle, s'arrête
   après elle, et est relancé seul s'il tombe. Il garde son image, ses limites et ses secrets.
   [Guide](docs/guide-depuis-kubernetes.md#plusieurs-conteneurs).
+- **Tâches planifiées** : un objet `tache` lance un programme à heure dite (`heure = "03:00"` et
+  un fuseau) ou toutes les tant de minutes, comme un CronJob de Kubernetes. Jamais deux fois en
+  même temps, arrêtée après `duree_max`, rattrapée au retour de la machine avec `rattrapage`.
+  `ruche tache` montre les 10 derniers résultats, `ruche tache lancer` la lance tout de suite.
+  Une tâche et un service d'un même projet ne peuvent pas porter le même nom (`R0833`).
+  [Guide](docs/guide-depuis-kubernetes.md#les-tâches-planifiées).
 
 ### Changé
 
@@ -220,7 +226,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
   déclaration, le premier `disque`, le premier service avec `[sauvegarde]`, `type`, `ephemere`,
-  `[demarrage]`, `relance_apres`, `[containers.x]` ou `copies`, ou le premier `--ensemble`, l'état ne
+  `[demarrage]`, `relance_apres`, `[containers.x]` ou `copies`, la première `tache`, ou le premier `--ensemble`, l'état ne
   se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**, même
   après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas
   en 0.5.0.

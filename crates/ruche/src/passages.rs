@@ -94,7 +94,7 @@ pub fn voulus(
 }
 
 /// Le service, si `c` peut le joindre sur ce port. `de` : la machine qui le
-/// demande pour ce projet, dont elle doit faire tourner un service.
+/// demande pour ce projet, dont elle doit faire tourner un service ou une tâche.
 pub fn permis<'a>(
     etat: &'a Store,
     place: &Placement,
@@ -121,7 +121,10 @@ pub fn permis<'a>(
             let p = place.de(etat, s);
             p.is_some_and(|p| p.machine == Some(de) || p.quitte == Some(de))
         };
-        if !services(etat).any(|s| s.namespace == c.pour && la(s)) {
+        if !etat
+            .programmes(Some(&c.pour))
+            .any(|s| s.namespace == c.pour && la(s))
+        {
             return Err("la machine qui demande ne fait rien tourner de ce projet".into());
         }
     }
