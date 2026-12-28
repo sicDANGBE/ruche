@@ -1665,6 +1665,8 @@ struct Memoire {
     sans_chef: Instant,
     /// Depuis quand le maître est le même.
     regne: Instant,
+    /// Dernière autre machine suivie comme maître, et le début de son lien.
+    suivi: Option<(u64, Instant)>,
     /// Maître pour lequel l'ordre ci-dessous a été lu.
     chef: Option<u64>,
     ordre: Vec<u64>,
@@ -1693,6 +1695,7 @@ async fn veiller(cluster: Weak<Cluster>) {
         presentes: BTreeMap::new(),
         sans_chef: Instant::now(),
         regne: Instant::now(),
+        suivi: None,
         chef: None,
         ordre: Vec::new(),
         placees: BTreeMap::new(),
@@ -1768,6 +1771,22 @@ impl Cluster {
             m.controles = Controles::default();
         }
         self.suivre_maj(chef == Some(v.id) && confiance);
+        // Une machine relancée se relie plus vite qu'un tour : son lien est neuf.
+        let lien = |id: u64| {
+            let presences = verrou(&self.marche).as_ref()?.lien.presences();
+            let p = presences.borrow();
+            p.get(&id).filter(|p| p.reliee)?.depuis
+        };
+        if let Some((c, debut)) = chef.and_then(|c| Some((c, lien(c)?))) {
+            // Refait depuis peu, il peut être celui d'un maître relancé, pas
+            // encore remplacé : lui n'a rien cédé.
+            let premier = m.suivi.is_none_or(|(id, _)| id != c);
+            if premier || debut.elapsed() > self.delais.isolement {
+                m.suivi = Some((c, debut));
+            }
+        }
+        let cede = m.suivi.filter(|(id, debut)| lien(*id) == Some(*debut));
+        let cede = cede.map(|(id, _)| id);
         let regard = Regard {
             registre: &r,
             moi: v.id,
@@ -1775,6 +1794,7 @@ impl Cluster {
             votants: &v.votants,
             sans_chef: m.sans_chef.elapsed(),
             regne: m.regne.elapsed(),
+            cede,
             presentes: &|id| m.presentes.get(&id).map(Instant::elapsed),
             a_jour: &a_jour,
             ordre_neuf: m.ordre != r.ordre,

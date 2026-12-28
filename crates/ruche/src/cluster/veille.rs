@@ -50,6 +50,8 @@ pub(super) struct Regard<'a> {
     pub a_jour: &'a (dyn Fn(u64) -> bool + Sync),
     /// Depuis quand cette machine est maître, si elle l'est.
     pub regne: Duration,
+    /// Maître d'avant, si son lien n'a pas été coupé depuis : il a cédé le rôle.
+    pub cede: Option<u64>,
     /// L'ordre a changé depuis que cette machine est maître : c'est voulu,
     /// donc sans attendre.
     pub ordre_neuf: bool,
@@ -74,12 +76,15 @@ pub(super) fn decider(r: &Regard, d: &Delais) -> Option<Geste> {
             .take_while(|i| temoin || **i != r.moi)
             .filter(|i| role(**i) == Some(Role::Confiance) && r.votants.contains(i))
             .find(|i| {
-                let depuis = (r.presentes)(**i);
-                // Déjà là quand le maître a été perdu : elle passait devant.
-                let attente = match temoin || r.ordre_neuf {
-                    true => Duration::ZERO,
-                    false => d.retour.min(r.regne),
+                // Il a peut-être cédé pour s'arrêter, et reste relié un moment :
+                // lui attend en entier.
+                let attente = match r.cede == Some(**i) {
+                    _ if temoin || r.ordre_neuf => Duration::ZERO,
+                    true if r.regne < d.retour => return false,
+                    // Déjà là quand le maître a été perdu : elle passait devant.
+                    _ => d.retour.min(r.regne),
                 };
+                let depuis = (r.presentes)(**i);
                 depuis.is_some_and(|p| p >= attente) && (r.a_jour)(**i)
             });
         return mieux.map(|i| Geste::Ceder(*i));
@@ -152,6 +157,7 @@ mod tests {
 
     struct Cas {
         regne: u64,
+        cede: Option<u64>,
         moi: u64,
         chef: Option<u64>,
         sans_chef: u64,
@@ -168,6 +174,7 @@ mod tests {
             votants: &BTreeSet::from([DSM, PC, VPS]),
             sans_chef: s(c.sans_chef),
             regne: s(c.regne),
+            cede: c.cede,
             presentes: &|i| c.presentes.iter().find(|p| p.0 == i).map(|p| s(p.1)),
             a_jour: &|i| !c.en_retard.contains(&i),
             ordre_neuf: c.ordre_neuf,
@@ -178,6 +185,7 @@ mod tests {
     fn cas(moi: u64, chef: Option<u64>, presentes: Vec<(u64, u64)>) -> Cas {
         Cas {
             regne: 900,
+            cede: None,
             moi,
             chef,
             sans_chef: 0,
@@ -185,6 +193,34 @@ mod tests {
             en_retard: vec![],
             ordre_neuf: false,
         }
+    }
+
+    /// Il s'arrête et vient de céder : encore relié, il ne pourrait que retenir
+    /// le rôle jusqu'à s'éteindre, et le cluster resterait sans maître.
+    #[test]
+    fn stopping_master_does_not_get_its_role_back() {
+        let r = registre();
+        let rendu = |regne, la| Cas {
+            regne,
+            cede: Some(DSM),
+            ..cas(PC, Some(PC), vec![(DSM, la), (VPS, 900)])
+        };
+        assert_eq!(geste(rendu(0, 900), &r), None);
+        assert_eq!(geste(rendu(299, 900), &r), None);
+        assert_eq!(geste(rendu(300, 900), &r), Some(Geste::Ceder(DSM)));
+        assert_eq!(geste(rendu(900, 299), &r), None, "revenu depuis peu");
+        // Une autre, mieux placée, n'attend toujours pas.
+        let autre = Cas {
+            cede: Some(VPS),
+            ..rendu(0, 900)
+        };
+        assert_eq!(geste(autre, &r), Some(Geste::Ceder(DSM)));
+        // Ordre demandé : sans attendre.
+        let demande = Cas {
+            ordre_neuf: true,
+            ..rendu(1, 900)
+        };
+        assert_eq!(geste(demande, &r), Some(Geste::Ceder(DSM)));
     }
 
     #[test]
