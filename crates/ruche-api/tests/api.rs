@@ -490,6 +490,23 @@ async fn namespace_is_not_deleted_with_its_content() {
     }
 }
 
+/// Ni une tâche.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_used_by_a_task_is_not_deleted() {
+    let env = start(admin(), false).await;
+    let c = ApiClient::new(&env.socket);
+    let config = "api = \"ruche/v1\"\nkind = \"config\"\nname = \"reglages\"\nnamespace = \"a/x\"\n[valeurs]\nLANGUE = \"fr\"\n";
+    let nuit = tache_toml("nuit").replacen("[image]", "env_de = [\"reglages\"]\n[image]", 1);
+    for src in [config, &nuit] {
+        let (s, b) = apply(&c, "o.toml", src).await;
+        assert_eq!(s, 200, "{b}");
+    }
+    let path = "/v1/objects/config/a/x/reglages";
+    let (s, b) = c.request("DELETE", path, None, &[]).await.unwrap();
+    let b = String::from_utf8(b.to_vec()).unwrap();
+    assert!(s == 409 && b.contains("R0825") && b.contains("nuit"), "{b}");
+}
+
 /// Un service sans ses réglages ne redémarrerait plus.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_config_in_use_is_not_deleted() {

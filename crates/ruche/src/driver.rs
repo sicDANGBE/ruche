@@ -9,14 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ruche_api::{LogFile, Running, SignalError, Tools};
-use ruche_config::{EnvValue, Kind, Object, Probe, ServiceSpec};
+use ruche_config::{EnvValue, Kind, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath, human};
 use ruche_debug::ps::{self, Proc};
 use ruche_image::{ImageConfig, Keep, LABEL_TMPFS, Swept, declared};
 use ruche_net::ProjectNet;
 use ruche_net::link;
 use ruche_proxy::egress::EGRESS_PORT;
-use ruche_reconcile::{Added, Driver, ProbeFuture, RuntimeState, instance_prefix, service_prefix};
+use ruche_reconcile::{
+    Added, Driver, ProbeFuture, RuntimeState, instance_prefix, service_prefix, task_prefix,
+};
 use ruche_runtime::spec::{
     BindMount, Confidentiel, ContainerConfig, ContainerSpec, Join, UidRange, VolumeMount,
     build_spec,
@@ -402,12 +404,8 @@ impl RuntimeDriver {
     pub async fn clean_images(&self, recent: Duration) -> Result<Option<Swept>, String> {
         let services: BTreeMap<String, String> = {
             let state = self.0.state.read();
-            let all = state.list(Kind::Service, None).into_iter();
-            all.filter_map(|v| match &v.value {
-                Object::Service(s) => Some(s),
-                _ => None,
-            })
-            .flat_map(|s| {
+            let all = state.programmes(None);
+            all.flat_map(|s| {
                 let service = service_prefix(&s.namespace, &s.name);
                 let added = s.containers.iter();
                 let added = added
@@ -442,15 +440,11 @@ impl RuntimeDriver {
             .map_err(|e| err(e.code(), e))
     }
 
-    /// Préfixes d'instance des services déclarés.
+    /// Préfixes d'instance des services et des tâches déclarés.
     fn declared(&self) -> BTreeSet<String> {
         let state = self.0.state.read();
-        let all = state.list(Kind::Service, None).into_iter();
-        all.filter_map(|v| match &v.value {
-            Object::Service(s) => Some(service_prefix(&s.namespace, &s.name)),
-            _ => None,
-        })
-        .collect()
+        let all = state.programmes(None);
+        all.map(|s| service_prefix(&s.namespace, &s.name)).collect()
     }
 
     /// Vrai tant que l'instance tourne.
@@ -1323,6 +1317,13 @@ impl Driver for RuntimeDriver {
         }
     }
 
+    fn exit_code(&self, id: &str) -> Option<i32> {
+        match self.0.rt.status(id) {
+            InstanceStatus::Exited(code) => code,
+            _ => None,
+        }
+    }
+
     async fn stop(&self, id: &str, grace: Duration) -> Result<(), String> {
         ruche_journal::detail!("arrêt de {id} demandé, {} s au plus", grace.as_secs());
         let this = self.clone();
@@ -1467,6 +1468,9 @@ impl RuntimeDriver {
         {
             return;
         }
+        if code == Some(0) && task_prefix(id).is_some() {
+            return;
+        }
         let code = code.map_or("inconnu (tué)".to_string(), |c| c.to_string());
         ruche_journal::warn!("instance {id} terminée, code {code}");
         last_words(&self.0.rt.log_path(id));
@@ -1564,7 +1568,7 @@ mod tests {
         );
         let l = ruche_config::load(Path::new("s"), &src).unwrap();
         match l.object {
-            Object::Service(s) => s,
+            ruche_config::Object::Service(s) => s,
             _ => unreachable!(),
         }
     }

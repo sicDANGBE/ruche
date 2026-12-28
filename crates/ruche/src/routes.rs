@@ -122,6 +122,7 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
             validate_envol(e, refs.as_deref())
         }
         Object::Service(s) => return debug_secrets(store, s),
+        Object::Tache(t) => return debug_secrets(store, &t.programme),
         Object::Secret(s) => return used_secret(store, s),
         Object::Personne(p) => return same_person(store, p),
         Object::Droit(d) => return unknown_person(store, d),
@@ -256,21 +257,17 @@ fn used_secret(store: &Store, s: &SecretSpec) -> Vec<Diagnostic> {
     if s.usage != Usage::Debug {
         return vec![];
     }
-    store
-        .list(Kind::Service, Some(&s.namespace))
-        .into_iter()
-        .find_map(|v| match &v.value {
-            Object::Service(x)
-                if x.namespace == s.namespace && x.secrets().any(|n| *n == s.name) =>
-            {
-                Some(debug_only(format!(
-                    "le service `{}` se sert du secret `{}`",
-                    x.name, s.name
-                )))
-            }
-            _ => None,
-        })
-        .unwrap_or_default()
+    let mut tous = store.programmes(Some(&s.namespace));
+    let sien = tous.find(|x| x.namespace == s.namespace && x.secrets().any(|n| *n == s.name));
+    let Some(x) = sien else { return vec![] };
+    let quoi = match store.cle_programme(&x.namespace, &x.name).map(|k| k.kind) {
+        Some(Kind::Tache) => "la tâche",
+        _ => "le service",
+    };
+    debug_only(format!(
+        "{quoi} `{}` se sert du secret `{}`",
+        x.name, s.name
+    ))
 }
 
 /// Ce qu'il faut, hors état, pour construire la table.

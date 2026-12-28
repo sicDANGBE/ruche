@@ -311,6 +311,7 @@ async fn planifier(
     let mut effets = vec![];
     for (o, l) in objets.into_iter().zip(lus) {
         refus.extend((ctx.validate)(&apres, &o).into_iter().map(|e| l.montrer(e)));
+        refus.extend(crate::placer::homonyme(&apres, &o).map(|e| l.montrer(e)));
         let cle = o.key();
         let ancien = avant.get(&cle).map(|v| &v.value);
         let action = match ancien {
@@ -328,7 +329,7 @@ async fn planifier(
             blobs.push(ensemble::donner(&cle, &d.nom));
         }
         let mut exceptions = vec![];
-        if let Object::Service(s) = &o
+        if let Some(s) = o.programme()
             && action != Action::Inchange
             && refus.is_empty()
         {
@@ -412,9 +413,12 @@ async fn regler(
             }
             Ok((w, vec![]))
         }
-        (Object::Service(s), _) => {
+        (o @ (Object::Service(_) | Object::Tache(_)), _) => {
             let place = ctx.state.placement(avant);
-            Ok(match crate::placer::placer(avant, &place, s)? {
+            let Some(s) = o.programme_mut() else {
+                return Ok(Reglage::default());
+            };
+            Ok(match crate::placer::placer(avant, &place, cle.kind, s)? {
                 Some(Command::PutBlob { key, value }) => (vec![], vec![(key, value)]),
                 _ => Reglage::default(),
             })

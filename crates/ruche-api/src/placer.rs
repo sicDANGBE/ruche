@@ -34,6 +34,7 @@ pub fn machine(r: Option<&Registre>, node: Option<&Name>) -> Result<Option<u64>,
 pub(crate) fn placer(
     etat: &Store,
     p: &Placement,
+    kind: Kind,
     s: &mut ServiceSpec,
 ) -> Result<Option<Command>, Box<Diagnostic>> {
     let r = match p {
@@ -47,14 +48,11 @@ pub(crate) fn placer(
         }
     };
     let cle = ObjectKey {
-        kind: Kind::Service,
+        kind,
         namespace: s.namespace.clone(),
         name: s.name.clone(),
     };
-    let avant = match etat.get(&cle).map(|v| &v.value) {
-        Some(Object::Service(a)) => Some(a),
-        _ => None,
-    };
+    let avant = etat.get(&cle).and_then(|v| v.value.programme());
     if s.node.is_none() {
         s.node = match avant {
             Some(a) => a.node.clone(),
@@ -94,12 +92,38 @@ pub(crate) fn placer(
         );
         return Err(Box::new(Diagnostic::error("R1527", msg).help(aide)));
     }
+    // Rien ne sert pendant qu'une autre démarre : elle change d'un coup.
+    if kind == Kind::Tache {
+        return Ok(sans_trajet());
+    }
     // Celle qui sert encore, si un premier changement n'est pas fini.
     let sert = place.and_then(|p| p.sert()).unwrap_or(de);
     Ok(Some(match sert == vers {
         true => Command::arrive(&s.namespace, &s.name),
         false => Command::quitter(&s.namespace, &s.name, sert, vers),
     }))
+}
+
+/// Une tâche et un service du même nom : `ruche logs` ou `ruche stop` ne
+/// sauraient pas lequel choisir.
+pub(crate) fn homonyme(etat: &Store, o: &Object) -> Option<Diagnostic> {
+    let cle = o.key();
+    let (autre, dit) = match cle.kind {
+        Kind::Service => (Kind::Tache, "une tâche"),
+        Kind::Tache => (Kind::Service, "un service"),
+        _ => return None,
+    };
+    let autre = ObjectKey { kind: autre, ..cle };
+    etat.get(&autre)?;
+    let msg = format!(
+        "{dit} de `{}` s'appelle déjà `{}`",
+        autre.namespace, autre.name
+    );
+    let aide = format!(
+        "choisissez un autre nom, ou supprimez l'autre d'abord : `ruche delete {} {} -n {}`",
+        autre.kind, autre.name, autre.namespace
+    );
+    Some(Diagnostic::error("R0833", msg).help(aide))
 }
 
 /// Avertit que personne ne fera tourner ce service.
@@ -202,7 +226,7 @@ mod tests {
             moi: 1,
             registre: r.clone(),
         };
-        let c = placer(etat, &p, &mut s)?;
+        let c = placer(etat, &p, Kind::Service, &mut s)?;
         let node = s.node.as_ref().map(ToString::to_string);
         if let Some(c) = &c {
             etat.apply(c.clone());
@@ -223,15 +247,20 @@ mod tests {
             Some("machines du cluster : dsm01, pc, ionos")
         );
         let mut s = service(Some("pc"), "");
-        let e = placer(&etat, &Placement::Seule, &mut s).unwrap_err();
+        let e = placer(&etat, &Placement::Seule, Kind::Service, &mut s).unwrap_err();
         assert!(e.code == "R1526" && e.message.contains("pas dans un cluster"));
         assert_eq!(
-            placer(&etat, &Placement::Seule, &mut service(None, "")),
+            placer(
+                &etat,
+                &Placement::Seule,
+                Kind::Service,
+                &mut service(None, "")
+            ),
             Ok(None)
         );
         // Son état n'est pas encore là : ni « seule », ni écrit sans machine.
         for mut s in [s, service(None, VOLUME)] {
-            let e = placer(&etat, &Placement::Inconnu, &mut s).unwrap_err();
+            let e = placer(&etat, &Placement::Inconnu, Kind::Service, &mut s).unwrap_err();
             assert_eq!(e.code, "R1535");
         }
     }
