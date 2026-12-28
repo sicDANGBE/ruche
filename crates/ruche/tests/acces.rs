@@ -660,6 +660,24 @@ fn a_robot_deploys_without_a_phone_and_nothing_more() {
     sortie(essai(&robot, secret("maison")));
     let o = essai(&robot, secret("autre"));
     assert!(err(&o).contains("n'a pas le droit"), "{}", err(&o));
+    // Un dossier entier de même, mais jamais avec un droit dedans.
+    let dossier = d.path().join("depot");
+    std::fs::create_dir(&dossier).unwrap();
+    let ensemble = |p: &Poste| {
+        let f = dossier.to_str().unwrap();
+        p.essai(&["apply", "-f", f, "--ensemble", "depot"])
+    };
+    let depose = |nom: &str, toml: String| std::fs::write(dossier.join(nom), toml).unwrap();
+    depose("a.toml", doc("secret", "cle", "maison", "generer = 16\n"));
+    let o = ensemble(&p);
+    assert!(err(&o).contains("code du téléphone"), "{}", err(&o));
+    sortie(ensemble(&robot));
+    depose("a.toml", doc("secret", "cle", "maison", "generer = 32\n"));
+    depose("b.toml", doc("droit", "plus", "maison", droit));
+    let o = ensemble(&robot);
+    assert!(!o.status.success());
+    let o = s.ici(&["get", "droit"]).output().unwrap();
+    assert!(!sortie(o).contains("plus"));
     // Une personne, elle, doit encore donner son code.
     let o = essai(&p, secret("maison"));
     assert!(err(&o).contains("code du téléphone"), "{}", err(&o));

@@ -141,14 +141,18 @@ fn a_records(m: &Message) -> Vec<Ipv4Addr> {
 
 async fn serve(zone: Zone, up: &Upstream) -> (SocketAddr, tokio::sync::watch::Sender<Arc<Zone>>) {
     let (tx, rx) = tokio::sync::watch::channel(Arc::new(zone));
-    let server = DnsServer::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        rx,
-        up.addr,
-        &Reserve::aucune(),
-    )
-    .await
-    .unwrap();
+    // Le système choisit un port libre en UDP, parfois déjà pris en TCP.
+    let mut essais = 0;
+    let server = loop {
+        let addr = "127.0.0.1:0".parse().unwrap();
+        match DnsServer::bind(addr, rx.clone(), up.addr, &Reserve::aucune()).await {
+            Ok(s) => break s,
+            Err(e) if e.source.kind() == std::io::ErrorKind::AddrInUse && essais < 20 => {
+                essais += 1;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
     let addr = server.local_addr();
     tokio::spawn(server.run());
     (addr, tx)
