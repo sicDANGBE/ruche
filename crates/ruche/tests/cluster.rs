@@ -1249,7 +1249,8 @@ fn a_witness_gets_its_secrets_without_shares() {
     let d = tempfile::tempdir().unwrap();
     let (a, b, c, parts) = avec_secrets(d.path());
     jusqua("copie", || est_sur(&c, "api", "c"));
-    jusqua("remise", || attend(&c) == 0);
+    // Juste après la copie, c n'a pas encore compté ce qui lui manque.
+    jusqua("remise", || !remises(&a).is_empty() && attend(&c) == 0);
     let vues = remises(&a);
     assert_eq!(vues.len(), 1, "{vues:?}");
     let dit = vues[0].to_string();
