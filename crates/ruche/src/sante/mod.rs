@@ -403,5 +403,11 @@ mod tests {
             }
         }
         assert!(n > 25, "{n}");
+        // Un code ne veut dire qu'une chose.
+        let mut decrits = std::collections::BTreeSet::new();
+        for l in guide.lines().filter_map(|l| l.strip_prefix("- `")) {
+            let code = l.split('`').next().unwrap_or("");
+            assert!(decrits.insert(code), "{code} est décrit deux fois");
+        }
     }
 }

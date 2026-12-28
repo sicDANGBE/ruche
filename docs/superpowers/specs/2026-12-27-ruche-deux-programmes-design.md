@@ -112,6 +112,12 @@ signer chaque connexion. Je le déconseille : les sites dépendraient de nouveau
 Limites de mémoire vérifiées par la CI : l'entrée au repos sous 6 Mo, et l'ensemble toujours au
 moins deux fois sous k3s. Le temps ajouté à une visite doit rester nul à la mesure près.
 
+**Étape 3, comment savoir si l'entrée a changé.** Une empreinte est calculée à la compilation : code
+de l'entrée et des crates qu'elle utilise, bibliothèques externes, compilateur, unité systemd.
+`ruche install` la demande au programme en marche et la compare à la sienne. Personne n'a de numéro
+à augmenter : l'oublier aurait laissé tourner une entrée trouée après un correctif de sécurité. En
+contrepartie, une bibliothèque qui change pour `ruche` seul relance aussi l'entrée.
+
 ## 10. Ce qui n'est pas réglé ici
 
 Perdre la machine entière coupe toujours ses sites. La réponse est l'entrée sur plusieurs machines
