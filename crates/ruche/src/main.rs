@@ -12,6 +12,7 @@ mod daemon;
 mod debug;
 mod driver;
 mod edge;
+mod entree;
 mod images;
 mod install;
 mod journal;
@@ -100,7 +101,11 @@ fn main() -> ExitCode {
         Some("__reprise") => return ExitCode::SUCCESS,
         _ => {}
     }
-    let reserve = std::sync::Arc::new(ruche_reprise::Reserve::recevoir());
+    let reserve = ruche_reprise::Reserve::recevoir();
+    if args.get(1).is_some_and(|a| a == "__entree") {
+        return entree::programme(&args[2..], reserve);
+    }
+    let reserve = std::sync::Arc::new(reserve);
     ruche_cli::complete_from_env();
     let cli = ruche_cli::parse();
     if let Commande::Check {
@@ -163,6 +168,7 @@ fn main() -> ExitCode {
                         acme_directory: acme_annuaire.clone(),
                         acme_contact: acme_contact.clone(),
                         acme_roots: acme_racine.clone(),
+                        entree: std::env::var_os(entree::VARIABLE).map(Into::into),
                     },
                     reserve,
                 })

@@ -38,6 +38,8 @@ const UDP: &str = "udp-";
 const FILE: i32 = 4096;
 
 const PAGE: usize = 4096;
+/// Devant ce que garde `confier` : sa taille.
+const ENTETE: usize = 8;
 /// Disposition de la page : version, arrêt propre, plantages, dernier, clé.
 const VERSION: u8 = 1;
 const UTILE: usize = 48;
@@ -66,13 +68,60 @@ impl std::fmt::Debug for Contenu {
     }
 }
 
+/// Mémoire secrète neuve : hors du fichier d'échange et des vidages mémoire.
+fn memoire(taille: usize) -> Result<OwnedFd> {
+    // SAFETY: appel sans pointeur ; un résultat positif est un descripteur
+    // neuf, à nous seuls.
+    #[allow(unsafe_code)]
+    let fd = unsafe {
+        let fd = libc::syscall(libc::SYS_memfd_secret, libc::O_CLOEXEC);
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        OwnedFd::from_raw_fd(fd as RawFd)
+    };
+    rustix::fs::ftruncate(&fd, taille as u64)?;
+    Ok(fd)
+}
+
+/// `taille` octets d'un descripteur, visibles jusqu'au `Drop`.
+#[derive(Debug)]
+struct Projection(NonNull<std::ffi::c_void>, usize);
+
+// SAFETY: la projection n'appartient à aucun fil.
+#[allow(unsafe_code)]
+unsafe impl Send for Projection {}
+
+impl Projection {
+    fn ouvrir(fd: BorrowedFd<'_>, taille: usize) -> Result<Self> {
+        // SAFETY: nouvelle projection, à une adresse choisie par le noyau.
+        #[allow(unsafe_code)]
+        let p = unsafe {
+            rustix::mm::mmap(
+                std::ptr::null_mut(),
+                taille,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED,
+                fd,
+                0,
+            )
+        }?;
+        let p = NonNull::new(p).ok_or_else(|| Error::other("projection nulle"))?;
+        Ok(Projection(p, taille))
+    }
+}
+
+impl Drop for Projection {
+    fn drop(&mut self) {
+        // SAFETY: projection faite par `ouvrir`, que plus personne ne lit.
+        #[allow(unsafe_code)]
+        let _ = unsafe { rustix::mm::munmap(self.0.as_ptr(), self.1) };
+    }
+}
+
 /// Page secrète partagée avec la réserve : ce qu'on y écrit survit à Ruche.
 #[derive(Debug)]
-pub struct Coffre(NonNull<[u8; UTILE]>);
-
-// SAFETY: la page n'appartient à aucun fil et reste projetée jusqu'au `Drop`.
-#[allow(unsafe_code)]
-unsafe impl Send for Coffre {}
+pub struct Coffre(Projection);
 
 impl Coffre {
     fn ouvrir(fd: BorrowedFd<'_>) -> Result<Self> {
@@ -80,35 +129,16 @@ impl Coffre {
         if rustix::fs::fstat(fd)?.st_size < PAGE as _ {
             return Err(Error::other("page trop courte"));
         }
-        // SAFETY: nouvelle projection, à une adresse choisie par le noyau.
-        #[allow(unsafe_code)]
-        let p = unsafe {
-            rustix::mm::mmap(
-                std::ptr::null_mut(),
-                PAGE,
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::SHARED,
-                fd,
-                0,
-            )
-        }?;
-        NonNull::new(p.cast())
-            .map(Coffre)
-            .ok_or_else(|| Error::other("projection nulle"))
+        let p = Projection::ouvrir(fd, PAGE)?;
+        Ok(Coffre(p))
+    }
+
+    fn page(&self) -> *mut [u8; UTILE] {
+        self.0.0.as_ptr().cast()
     }
 
     fn neuf() -> Result<(OwnedFd, Self)> {
-        // SAFETY: appel sans pointeur ; un résultat positif est un descripteur
-        // neuf, à nous seuls.
-        #[allow(unsafe_code)]
-        let fd = unsafe {
-            let fd = libc::syscall(libc::SYS_memfd_secret, libc::O_CLOEXEC);
-            if fd < 0 {
-                return Err(Error::last_os_error());
-            }
-            OwnedFd::from_raw_fd(fd as RawFd)
-        };
-        rustix::fs::ftruncate(&fd, PAGE as u64)?;
+        let fd = memoire(PAGE)?;
         let c = Coffre::ouvrir(fd.as_fd())?;
         Ok((fd, c))
     }
@@ -117,7 +147,7 @@ impl Coffre {
         // SAFETY: projection valide de `PAGE` octets, alignée sur une page.
         // Volatile : la page est partagée.
         #[allow(unsafe_code)]
-        Zeroizing::new(unsafe { self.0.as_ptr().read_volatile() })
+        Zeroizing::new(unsafe { self.page().read_volatile() })
     }
 
     /// Contenu, ou `None` s'il vient d'une version que celle-ci ne connaît pas.
@@ -147,16 +177,8 @@ impl Coffre {
         // SAFETY: comme dans `octets`.
         #[allow(unsafe_code)]
         unsafe {
-            self.0.as_ptr().write_volatile(*b);
+            self.page().write_volatile(*b);
         }
-    }
-}
-
-impl Drop for Coffre {
-    fn drop(&mut self) {
-        // SAFETY: projection faite par `ouvrir`, que plus personne ne lit.
-        #[allow(unsafe_code)]
-        let _ = unsafe { rustix::mm::munmap(self.0.as_ptr().cast(), PAGE) };
     }
 }
 
@@ -267,6 +289,52 @@ impl Reserve {
         self.dire(&texte, Some(fd.as_fd()))?;
         self.attendre()?;
         Ok(coffre)
+    }
+
+    /// Confie `octets` à systemd sous `nom`, dans une mémoire du même genre que
+    /// celle de la clé.
+    pub fn confier(&self, nom: &str, octets: &[u8]) -> Result<()> {
+        let total = ENTETE + octets.len();
+        let fd = memoire(total)?;
+        let p = Projection::ouvrir(fd.as_fd(), total)?;
+        let taille = (octets.len() as u64).to_le_bytes();
+        // SAFETY: projection neuve de `total` octets, que personne d'autre ne
+        // voit ; les deux copies y tiennent.
+        #[allow(unsafe_code)]
+        unsafe {
+            let debut = p.0.cast::<u8>().as_ptr();
+            debut.copy_from_nonoverlapping(taille.as_ptr(), ENTETE);
+            debut
+                .add(ENTETE)
+                .copy_from_nonoverlapping(octets.as_ptr(), octets.len());
+        }
+        let texte = format!("FDSTORE=1\nFDNAME={nom}\nFDPOLL=0");
+        self.dire(&texte, Some(fd.as_fd()))?;
+        self.attendre()
+    }
+
+    /// Ce que [`Reserve::confier`] a gardé sous un nom qui commence par `debut`,
+    /// une seule fois.
+    pub fn confies(&self, debut: &str) -> Vec<(String, Zeroizing<Vec<u8>>)> {
+        let recus = self.extraire(|nom| nom.starts_with(debut));
+        let lire = |fd: &OwnedFd| {
+            let total = usize::try_from(rustix::fs::fstat(fd).ok()?.st_size).ok()?;
+            if total < ENTETE {
+                return None;
+            }
+            let p = Projection::ouvrir(fd.as_fd(), total).ok()?;
+            // SAFETY: projection de `total` octets, au moins l'en-tête. Personne
+            // n'y écrit plus après `confier`.
+            #[allow(unsafe_code)]
+            let tout = unsafe { std::slice::from_raw_parts(p.0.cast::<u8>().as_ptr(), total) };
+            let (taille, reste) = tout.split_first_chunk::<ENTETE>()?;
+            let taille = usize::try_from(u64::from_le_bytes(*taille)).ok()?;
+            Some(Zeroizing::new(reste.get(..taille)?.to_vec()))
+        };
+        let lus = recus
+            .iter()
+            .filter_map(|(n, fd)| Some((n.clone(), lire(fd)?)));
+        lus.collect()
     }
 
     /// Fait oublier `nom` à systemd.
@@ -442,7 +510,7 @@ mod tests {
         // SAFETY: page de ce test.
         #[allow(unsafe_code)]
         unsafe {
-            c.0.as_ptr().cast::<u8>().write_volatile(VERSION + 1);
+            c.page().cast::<u8>().write_volatile(VERSION + 1);
         }
         let court = rustix::fs::memfd_create("court", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
         r.dire("FDSTORE=1\nFDNAME=cle-court", Some(court.as_fd()))
@@ -453,6 +521,24 @@ mod tests {
         assert_eq!(lus.len(), 1);
         assert_eq!(lus[0].1.lire(), None);
         assert_eq!(s.noms(), ["cle-a"], "page trop courte retirée");
+    }
+
+    #[test]
+    fn any_bytes_can_be_kept() {
+        let s = Systemd::new();
+        let r = s.reserve();
+        let gros: Vec<u8> = (0..100_000u32).map(|n| n as u8).collect();
+        r.confier("vue-1", &gros).unwrap();
+        r.confier("vue-2", b"").unwrap();
+        let court = rustix::fs::memfd_create("court", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        r.dire("FDSTORE=1\nFDNAME=vue-court", Some(court.as_fd()))
+            .unwrap();
+        r.attendre().unwrap();
+        let lus = s.reserve().confies("vue-");
+        assert_eq!(lus.len(), 2);
+        assert_eq!(*lus[0].1, gros);
+        assert!(lus[1].1.is_empty());
+        assert!(s.reserve().coffres().is_empty());
     }
 
     #[test]

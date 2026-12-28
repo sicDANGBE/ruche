@@ -16,19 +16,18 @@ use ruche_api::{ApiContext, serve_remote};
 use ruche_cli::{EcouteAdmin, privee};
 use ruche_config::{Kind, Object};
 use ruche_core::CleAdmin;
-use ruche_lien::{Flux, Identite, tls};
-use ruche_proxy::EntreeNoeuds;
+use ruche_lien::{Fil, Flux, Identite, tls};
 use ruche_proxy::accueil::{Attentes, Place, accepter};
+use ruche_proxy::{Arrivee, EntreeNoeuds};
 use ruche_state::{Event, NamespaceFilter, StateNode, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::net::{TcpListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::server::Acceptor;
-use tokio_rustls::server::TlsStream;
 
 use crate::cluster::{Cluster, Guichet};
 
@@ -306,12 +305,12 @@ pub(crate) async fn trier<S: AsyncRead + Unpin>(mut tcp: S) -> Option<Relue<S>> 
 }
 
 /// Coupe une connexion dont le poste a disparu sans prévenir.
-pub(crate) fn garder_en_vie(tcp: &TcpStream) -> io::Result<()> {
+pub(crate) fn garder_en_vie(tcp: impl AsFd) -> io::Result<()> {
     use rustix::net::sockopt;
-    sockopt::set_socket_keepalive(tcp, true)?;
-    sockopt::set_tcp_keepidle(tcp, Duration::from_secs(60))?;
-    sockopt::set_tcp_keepintvl(tcp, Duration::from_secs(15))?;
-    sockopt::set_tcp_keepcnt(tcp, 4)?;
+    sockopt::set_socket_keepalive(&tcp, true)?;
+    sockopt::set_tcp_keepidle(&tcp, Duration::from_secs(60))?;
+    sockopt::set_tcp_keepintvl(&tcp, Duration::from_secs(15))?;
+    sockopt::set_tcp_keepcnt(&tcp, 4)?;
     Ok(())
 }
 
@@ -333,8 +332,9 @@ impl Port {
         }
     }
 
-    /// `de` : d'où vient la connexion, tel qu'inscrit à l'audit.
-    async fn recevoir<S>(self: Arc<Self>, tcp: S, de: String, place: Place)
+    /// `de` : d'où vient la connexion, tel qu'inscrit à l'audit. `dehors` : par
+    /// le 443.
+    async fn recevoir<S>(self: Arc<Self>, tcp: S, de: String, dehors: bool, place: Place)
     where
         S: AsyncRead + AsyncWrite + AsFd + Unpin + Send + 'static,
     {
@@ -346,26 +346,11 @@ impl Port {
             return;
         };
         let poignee = TlsAcceptor::from(self.tls.clone()).accept(tcp);
-        let flux = match tokio::time::timeout_at(debut, poignee).await {
+        let mut flux = match tokio::time::timeout_at(debut, poignee).await {
             Ok(Ok(f)) => f,
             Ok(Err(_)) => return self.refuser(&de, "clé inconnue, ou poignée de main ratée"),
             Err(_) => return,
         };
-        self.servir_a(flux, double, de, false, place, debut).await;
-    }
-
-    /// Sert une personne dont la clé vient d'être prouvée.
-    async fn servir_a<S>(
-        self: Arc<Self>,
-        mut flux: TlsStream<S>,
-        double: OwnedFd,
-        de: String,
-        dehors: bool,
-        place: Place,
-        debut: Instant,
-    ) where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
         let Some(cle) = tls::cle_du_pair(flux.get_ref().1.peer_certificates()) else {
             return;
         };
@@ -380,8 +365,9 @@ impl Port {
         ) else {
             return self.refuser(&de, "trop de connexions ouvertes");
         };
-        // Retirée entre la poignée de main et l'inscription ci-dessus.
-        if !cles(&self.ctx.state.read()).contains(&cle) {
+        // Retirée, ou 443 fermé, entre la poignée de main et l'inscription ci-dessus.
+        let ferme = dehors && !*self.ctx.acces.exterieur().borrow();
+        if ferme || !cles(&self.ctx.state.read()).contains(&cle) {
             return;
         }
         let accueil = async {
@@ -410,37 +396,76 @@ impl Port {
             }
             if let Some(place) = self.attentes.entrer(ip, false) {
                 let _ = garder_en_vie(&tcp);
-                tokio::spawn(self.clone().recevoir(tcp, ip.to_string(), place));
+                tokio::spawn(self.clone().recevoir(tcp, ip.to_string(), false, place));
             }
         }
     }
 }
 
 impl Port {
-    /// Connexions arrivées par le 443, où le proxy a déjà vérifié la clé.
-    async fn du_443(
-        self: Arc<Self>,
-        mut rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
-        mut permis: watch::Receiver<bool>,
-    ) {
-        while let Some((flux, de)) = rx.recv().await {
+    /// Connexions arrivées par le 443, que l'entrée passe sans les déchiffrer.
+    async fn du_443(self: Arc<Self>, mut rx: mpsc::Receiver<Arrivee>) {
+        while let Some((tcp, lu, de)) = rx.recv().await {
             let ip = de.ip().to_canonical();
-            // Fermé pendant la poignée de main.
-            if !*permis.borrow_and_update() || conteneur(ip, &verrou(&self.cartes)) {
+            if conteneur(ip, &verrou(&self.cartes)) {
                 continue;
             }
-            let tcp = flux.get_ref().0;
-            let _ = garder_en_vie(tcp);
-            let Ok(double) = rustix::io::fcntl_dupfd_cloexec(tcp, 0) else {
+            let _ = garder_en_vie(&tcp);
+            let Ok(fil) = Fil::nouveau(tcp, lu) else {
                 continue;
             };
             if let Some(place) = self.attentes.entrer(ip, false) {
-                let debut = Instant::now() + POIGNEE;
                 let de = format!("{ip} (443)");
-                tokio::spawn(self.clone().servir_a(flux, double, de, true, place, debut));
+                tokio::spawn(self.clone().recevoir(fil, de, true, place));
             }
         }
     }
+}
+
+/// Tout ce que l'entrée passe à Ruche sans le déchiffrer : les machines du
+/// cluster et, si c'est permis, les personnes qui administrent. Celles-ci ne
+/// passent que par le port `https`, pas par celui réservé aux machines.
+pub fn reunir(
+    mut noeuds: watch::Receiver<Option<EntreeNoeuds>>,
+    mut admin: watch::Receiver<Option<EntreeNoeuds>>,
+    https: u16,
+) -> watch::Receiver<Option<EntreeNoeuds>> {
+    let (reunies, vue) = watch::channel(None);
+    let (tx, mut rx) = mpsc::channel::<Arrivee>(64);
+    tokio::spawn(async move {
+        loop {
+            let ouvertes = [noeuds.borrow().clone(), admin.borrow().clone()];
+            let alpn: Vec<_> = ouvertes
+                .into_iter()
+                .flatten()
+                .flat_map(|e| e.alpn)
+                .collect();
+            reunies.send_if_modified(|e: &mut Option<EntreeNoeuds>| {
+                let change = e.as_ref().map_or(&[][..], |e| &e.alpn) != alpn;
+                if change {
+                    let tx = tx.clone();
+                    *e = (!alpn.is_empty()).then_some(EntreeNoeuds { alpn, tx });
+                }
+                change
+            });
+            tokio::select! {
+                Ok(()) = noeuds.changed() => {}
+                Ok(()) = admin.changed() => {}
+                Some(a) = rx.recv() => {
+                    let vers = match trier(a.1.as_slice()).await {
+                        Some(_) if a.0.local_addr().is_ok_and(|l| l.port() == https) => &admin,
+                        Some(_) => continue,
+                        None => &noeuds,
+                    };
+                    if let Some(e) = &*vers.borrow() {
+                        let _ = e.tx.try_send(a);
+                    }
+                }
+                () = reunies.closed() => return,
+            }
+        }
+    });
+    vue
 }
 
 impl Guichet for Port {
@@ -454,7 +479,7 @@ impl Guichet for Port {
             let Ok((ici, la_bas)) = UnixStream::pair() else {
                 return;
             };
-            tokio::spawn(self.recevoir(la_bas, format!("par {par}"), place));
+            tokio::spawn(self.recevoir(la_bas, format!("par {par}"), false, place));
             let (mut du_lien, mut au_lien) = tokio::io::split(flux);
             let (mut d_ici, mut vers_ici) = ici.into_split();
             let entrant = async {
@@ -555,9 +580,9 @@ pub async fn ecouter(
                         c.confier(Arc::downgrade(&g));
                     }
                     let (tx, rx) = mpsc::channel(16);
-                    let tls = p.tls.clone();
-                    entree = Some(EntreeNoeuds { tls, tx });
-                    taches.spawn(p.clone().du_443(rx, permis.clone()));
+                    let alpn = vec![tls::ALPN_ADMIN.to_vec()];
+                    entree = Some(EntreeNoeuds { alpn, tx });
+                    taches.spawn(p.clone().du_443(rx));
                     port = Some(p);
                 }
                 Err(e) => ruche_journal::error!("administration à distance impossible : {e}"),
@@ -646,6 +671,78 @@ mod tests {
             masque: Some(masque.parse().unwrap()),
             conteneurs,
         }
+    }
+
+    /// Début d'une connexion TLS qui propose ce protocole.
+    fn annonce(alpn: &[u8]) -> Vec<u8> {
+        let moi = tempfile::tempdir().unwrap();
+        let moi = Identite::ouvrir(moi.path()).unwrap();
+        let mut cfg = (*tls::client_admin(&moi, moi.cle()).unwrap()).clone();
+        cfg.alpn_protocols = vec![alpn.to_vec()];
+        let mut c = tokio_rustls::rustls::ClientConnection::new(Arc::new(cfg), tls::nom()).unwrap();
+        let mut octets = vec![];
+        c.write_tls(&mut octets).unwrap();
+        octets
+    }
+
+    /// Connexion reçue sur l'écoute, comme l'entrée la passe.
+    async fn arrivee(l: &TcpListener, alpn: &[u8]) -> Arrivee {
+        let _c = tokio::net::TcpStream::connect(l.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tcp, de) = l.accept().await.unwrap();
+        (tcp.into_std().unwrap(), annonce(alpn), de)
+    }
+
+    #[tokio::test]
+    async fn people_and_machines_share_443_but_not_the_machines_port() {
+        let entree = |alpn: &[u8]| {
+            let (tx, rx) = mpsc::channel(4);
+            let alpn = vec![alpn.to_vec()];
+            (Some(EntreeNoeuds { alpn, tx }), rx)
+        };
+        let (machines, mut aux_machines) = entree(b"ruche-noeud/1");
+        let (personnes, mut aux_personnes) = entree(tls::ALPN_ADMIN);
+        let (noeuds, admin) = (watch::Sender::new(None), watch::Sender::new(None));
+        let https = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = https.local_addr().unwrap().port();
+        let mut vue = reunir(noeuds.subscribe(), admin.subscribe(), port);
+        assert!(vue.borrow().is_none());
+
+        // Fermée, l'administration n'est pas annoncée à l'entrée.
+        noeuds.send_replace(machines);
+        let e = vue
+            .wait_for(Option::is_some)
+            .await
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(e.alpn, [b"ruche-noeud/1".to_vec()]);
+        admin.send_replace(personnes);
+        let deux = |e: &Option<EntreeNoeuds>| e.as_ref().is_some_and(|e| e.alpn.len() == 2);
+        let e = vue.wait_for(deux).await.unwrap().clone().unwrap();
+
+        e.tx.send(arrivee(&reserve, tls::ALPN_ADMIN).await)
+            .await
+            .unwrap();
+        let personne = arrivee(&https, tls::ALPN_ADMIN).await;
+        let de = personne.2;
+        e.tx.send(personne).await.unwrap();
+        for l in [&https, &reserve] {
+            let m = arrivee(l, b"ruche-noeud/1").await;
+            let de = m.2;
+            e.tx.send(m).await.unwrap();
+            assert_eq!(aux_machines.recv().await.unwrap().2, de);
+        }
+        assert_eq!(aux_personnes.recv().await.unwrap().2, de);
+        assert!(aux_personnes.try_recv().is_err());
+
+        admin.send_replace(None);
+        let une = |e: &Option<EntreeNoeuds>| e.as_ref().is_some_and(|e| e.alpn.len() == 1);
+        vue.wait_for(une).await.unwrap();
+        noeuds.send_replace(None);
+        vue.wait_for(Option::is_none).await.unwrap();
     }
 
     #[test]

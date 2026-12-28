@@ -4,8 +4,14 @@ use std::path::Path;
 
 use ruche_cli::InstallArgs;
 
+use crate::entree::VARIABLE;
+
 /// Unité livrée avec le binaire.
 pub const SERVICE: &str = include_str!("../../../../packaging/ruche.service");
+/// Unité de l'entrée, elle aussi livrée avec le binaire.
+pub const ENTREE: &str = include_str!("../../../../packaging/ruche-entree.service");
+/// Où `ruche` attend l'entrée.
+const SOCKET: &str = "/run/ruche/entree.sock";
 pub const UNITS: &str = "/etc/systemd/system";
 /// Où `ruche install` écrit les réglages.
 pub const SETTINGS: &str = "ruche.service.d/reglages.conf";
@@ -137,6 +143,8 @@ ConditionPathExists=|{data}/master.check
 ConditionPathExists=|{data}/premier-admin
 
 [Service]
+# Les visiteurs sont servis par ruche-entree.service, qui lit cette ligne.
+Environment={VARIABLE}={SOCKET}
 ExecStart=
 ExecStart={BIN} server{args}
 ",
@@ -235,6 +243,17 @@ mod tests {
         assert_eq!(again.get("--http"), Some("0.0.0.0:8880"));
         let text = again.render();
         assert!(text.contains("--miroir n=https://m") && !text.contains("5000"));
+    }
+
+    /// L'entrée et `ruche` se retrouvent au même endroit.
+    #[test]
+    fn both_units_name_the_same_socket() {
+        let conf = format!("{UNITS}/{SETTINGS}");
+        assert!(ENTREE.contains(&format!("{BIN} __entree {SOCKET} {conf}\n")));
+        assert!(ENTREE.contains(&format!("grep -q ^Environment={VARIABLE}= {conf}\n")));
+        assert!(ENTREE.contains(&format!("User={}\n", crate::entree::COMPTE)));
+        let r = Settings::default().render();
+        assert!(r.contains(&format!("\nEnvironment={VARIABLE}={SOCKET}\n")));
     }
 
     #[test]

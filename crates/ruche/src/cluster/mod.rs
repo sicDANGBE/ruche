@@ -29,7 +29,7 @@ use ruche_lien::{
     Annuaire, Attente, Carte, ClePublique, Flux, Identite, Lien, LienError, Machine, Role, Service,
     completer, tls,
 };
-use ruche_proxy::{EntreeNoeuds, Entrees, Porche};
+use ruche_proxy::{Entree, EntreeNoeuds};
 use ruche_state::{Annonce, Command, Forme, Local, Options, Registre, StateError, StateNode, Vue};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
@@ -175,10 +175,7 @@ fn valeurs(retenus: &BTreeMap<String, Retenu>) -> BTreeMap<String, String> {
 struct Marche {
     lien: Arc<Lien>,
     cle: ClePublique,
-    tx: mpsc::Sender<(
-        tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-        SocketAddr,
-    )>,
+    tx: mpsc::Sender<ruche_lien::Arrivee>,
 }
 
 /// Cette machine dans le cluster ; ne fait rien tant qu'elle est seule.
@@ -216,8 +213,10 @@ pub struct Cluster {
     remises: Mutex<BTreeMap<u64, remise::Remis>>,
     /// Ce que chaque témoin peut encore déposer.
     depots: Mutex<BTreeMap<u64, remise::Credit>>,
-    /// Entrée des visiteurs que les autres machines transmettent.
-    porche: watch::Sender<Option<Arc<Porche>>>,
+    /// Où passer les visiteurs que les autres machines transmettent.
+    accueil: watch::Sender<Option<mpsc::Sender<crate::entree::moteur::Relayee>>>,
+    /// Ce que cette machine accepte de l'extérieur.
+    exposition: watch::Sender<Entree>,
     /// Places des visiteurs transmis aux autres.
     visiteurs: Arc<tokio::sync::Semaphore>,
     /// Dernier état connu de chaque autre machine.
@@ -311,7 +310,8 @@ impl Cluster {
             depots: Mutex::default(),
             releves: Mutex::default(),
             caa: Mutex::default(),
-            porche: watch::Sender::new(None),
+            accueil: watch::Sender::new(None),
+            exposition: watch::Sender::default(),
             visiteurs: Arc::new(tokio::sync::Semaphore::new(visites::VISITEURS)),
             a_copier: Mutex::default(),
             tour: tokio::sync::Mutex::default(),
@@ -331,12 +331,11 @@ impl Cluster {
                 ),
                 Ok(_) => {}
             }
-            c.noter_port();
+            c.noter_entree();
         }
         tokio::spawn(veiller(c.moi.clone()));
         tokio::spawn(etats::suivre(c.moi.clone()));
         tokio::spawn(remise::tenir(c.moi.clone()));
-        tokio::spawn(ecouter_reserve(ecoute.ip(), c.port(), c.entree()));
         Ok(c)
     }
 
@@ -361,7 +360,13 @@ impl Cluster {
         self.port.subscribe()
     }
 
-    fn noter_port(&self) {
+    /// Ce que cette machine accepte de l'extérieur.
+    pub fn exposition(&self) -> watch::Receiver<Entree> {
+        self.exposition.subscribe()
+    }
+
+    /// Port réservé et exposition, d'après le registre.
+    fn noter_entree(&self) {
         let marche = verrou(&self.marche);
         let port = self.registre.lire().and_then(|r| {
             let moi = r.par_cle(&marche.as_ref()?.cle)?;
@@ -369,6 +374,13 @@ impl Cluster {
         });
         self.port
             .send_if_modified(|p| std::mem::replace(p, port) != port);
+        drop(marche);
+        let e = self.entree_ici();
+        self.exposition.send_if_modified(|a| {
+            let change = *a != e;
+            *a = e;
+            change
+        });
     }
 
     /// Arrête le lien. Les autres machines voient celle-ci partir aussitôt.
@@ -421,7 +433,7 @@ impl Cluster {
             rx,
             Arc::new(Portier(self.moi.clone())),
             VERSION,
-        );
+        )?;
         self.state
             .signer_avec(Arc::new(Identite::ouvrir(&self.data)?));
         self.state
@@ -429,19 +441,11 @@ impl Cluster {
         tokio::spawn(diffuser(self.moi.clone(), lien.presences()));
         let m = Marche { lien, cle, tx };
         *marche = Some(m.clone());
-        drop(marche);
-        self.publier()?;
+        self.entree.send_replace(Some(EntreeNoeuds {
+            alpn: vec![tls::ALPN.to_vec()],
+            tx: m.tx.clone(),
+        }));
         Ok(m)
-    }
-
-    /// Ouvre l'entrée aux machines du registre, et à elles seules.
-    fn publier(&self) -> Result<(), LienError> {
-        if let Some(m) = verrou(&self.marche).clone() {
-            let tls = tls::serveur(&Identite::ouvrir(&self.data)?, self.registre.clone())?;
-            self.entree
-                .send_replace(Some(EntreeNoeuds { tls, tx: m.tx }));
-        }
-        Ok(())
     }
 
     /// Vrai si cette machine tient une copie de l'état du cluster.
@@ -491,7 +495,7 @@ impl Cluster {
         if let Some(m) = &*verrou(&self.marche) {
             m.lien.revoir();
         }
-        self.noter_port();
+        self.noter_entree();
         Ok(())
     }
 
@@ -568,7 +572,7 @@ impl Cluster {
         self.local.ecrire(RETENU, b"").map_err(|e| texte(&e))?;
         verrou(&self.soucis).clear();
         self.registre.poser(None);
-        self.noter_port();
+        self.noter_entree();
         self.entree.send_replace(None);
         let moi = self.moi.clone();
         tokio::spawn(async move {
@@ -2156,17 +2160,18 @@ impl Cluster {
     }
 }
 
-/// Sans conteneurs, donc sans proxy : ouvre le 443 aux seules machines, dès
-/// qu'il y a un cluster, et à qui administre de l'extérieur.
-pub async fn ecouter_seul(ecoute: SocketAddr, mut entrees: Entrees) {
-    let Entrees { noeuds, admin } = &mut entrees;
-    // Une entrée abandonnée ne fait pas renoncer à l'autre.
-    tokio::select! {
-        Ok(_) = noeuds.wait_for(Option::is_some) => {}
-        Ok(_) = admin.wait_for(Option::is_some) => {}
-        else => return,
+/// Sans conteneurs, donc sans entrée : ouvre le 443 et le port réservé aux
+/// seules machines, dès qu'il y a un cluster, et le 443 à qui administre de
+/// l'extérieur.
+pub async fn ecouter_seul(
+    ecoute: SocketAddr,
+    mut noeuds: watch::Receiver<Option<EntreeNoeuds>>,
+    port: watch::Receiver<Option<u16>>,
+) {
+    if noeuds.wait_for(Option::is_some).await.is_ok() {
+        let reserve = ecouter_reserve(ecoute.ip(), port, noeuds.clone());
+        tokio::join!(servir_machines(ecoute, noeuds), reserve);
     }
-    servir_machines(ecoute, entrees).await;
 }
 
 /// Écoute le port réservé tant que le registre en donne un à cette machine.
@@ -2179,7 +2184,7 @@ async fn ecouter_reserve(
         let p = *port.borrow_and_update();
         let ecouter = async {
             match p {
-                Some(p) => servir_machines(SocketAddr::new(ip, p), noeuds.clone().into()).await,
+                Some(p) => servir_machines(SocketAddr::new(ip, p), noeuds.clone()).await,
                 None => std::future::pending().await,
             }
         };
@@ -2191,7 +2196,7 @@ async fn ecouter_reserve(
 }
 
 /// Entrée réservée aux machines : aucun site n'y répond. Port pris : réessaie.
-async fn servir_machines(ecoute: SocketAddr, entrees: Entrees) {
+async fn servir_machines(ecoute: SocketAddr, noeuds: watch::Receiver<Option<EntreeNoeuds>>) {
     let mut dit = false;
     loop {
         let servir = async {
@@ -2199,7 +2204,7 @@ async fn servir_machines(ecoute: SocketAddr, entrees: Entrees) {
             let (_table, table) = watch::channel(Arc::default());
             let (_arret, arret) = watch::channel(false);
             let certs = Arc::new(ruche_proxy::certs::StaticCerts::default());
-            ruche_proxy::https::serve_https(l, table, certs, entrees.clone(), arret).await
+            ruche_proxy::https::serve_https(l, table, certs, noeuds.clone(), arret).await
         };
         if let Err(e) = servir.await
             && !std::mem::replace(&mut dit, true)

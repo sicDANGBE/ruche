@@ -129,8 +129,15 @@ pub fn examiner(m: &Machine, r: &Reponses, erreurs: &[Entry], b: &mut Bilan) -> 
     if verrou {
         b.constats.push(
             Constat::new("R1611", Demon, "Ruche est verrouillé")
-                .detail("C'est normal après un démarrage de la machine ou un arrêt de Ruche. Ce qui tournait continue, mais les secrets sont fermés et les sites ne répondent pas en HTTPS.")
+                .detail("C'est normal après un démarrage de la machine ou un arrêt de Ruche. Ce qui tournait continue, mais les secrets sont fermés. Après un démarrage de la machine, les sites ne répondent pas en HTTPS.")
                 .remede("`sudo ruche unlock`, avec 2 parts de la clé maître ; si la machine est reliée à d'autres, celles de la machine qui a créé le cluster, ou du dernier `ruche rekey`"),
+        );
+    }
+    if statut["entree"] == false {
+        b.constats.push(
+            Constat::new("R1614", Demon, "l'entrée des visiteurs ne répond pas")
+                .detail("Ruche fonctionne, mais le service `ruche-entree`, qui reçoit les visiteurs, n'est pas relié à lui.")
+                .remede("`sudo systemctl restart ruche-entree` ; la raison est dans `sudo journalctl -u ruche-entree`"),
         );
     }
     let remplace = std::fs::read_link(m.chemin(&format!("/proc/{pid}/exe")))
@@ -569,6 +576,8 @@ mod tests {
     fn replaced_binary_and_restart_loop() {
         let ok = || Ok(json!({ "verrouille": false }));
         assert_eq!(codes(&demon("MainPID=12", ok(), &[])), ["W1612"]);
+        let seul = Ok(json!({ "verrouille": false, "entree": false }));
+        assert_eq!(codes(&demon("MainPID=9", seul, &[])), ["R1614"]);
         let u = "MainPID=9\nNRestarts=4\nActiveEnterTimestampMonotonic=4900000000";
         assert_eq!(codes(&demon(u, ok(), &[])), ["W1613"]);
         // Il tient depuis plus d'une heure : de l'histoire ancienne.

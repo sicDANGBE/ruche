@@ -105,6 +105,15 @@
         state: absent
       notify: Redémarrer Ruche
 
+    - name: Arrêter l'entrée à part de `ruche install`, ici `ruche` sert les visiteurs
+      ansible.builtin.systemd_service:
+        name: ruche-entree
+        state: stopped
+        enabled: false
+      register: ruche_entree
+      failed_when: ruche_entree is failed and 'Could not find' not in ruche_entree.msg
+      notify: Redémarrer Ruche
+
     - name: Régler les ports et le montage
       ansible.builtin.template:
         src: ansible.conf.j2

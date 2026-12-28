@@ -408,7 +408,8 @@ async fn a_witness_is_administered_through_a_trusted_machine() {
         let r = Registre(vec![vise, machine(2, "pirate", de, vec![])]);
         let (_tx, rx) = tokio::sync::mpsc::channel(1);
         let qui = Identite::ouvrir(&de.data).unwrap();
-        let lien = ruche_lien::Lien::demarrer(qui, Arc::new(r), rx, Arc::new(Muet), "0.5.0");
+        let lien =
+            ruche_lien::Lien::demarrer(qui, Arc::new(r), rx, Arc::new(Muet), "0.5.0").unwrap();
         let flux = lien.flux(1, vec![12]).await.unwrap();
         let cfg = tls::client_admin(&moi, cle_de(vers)).unwrap();
         let s = TlsConnector::from(cfg).connect(tls::nom(), flux).await;

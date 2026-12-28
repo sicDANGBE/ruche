@@ -20,10 +20,13 @@ use ruche_cli::{EcouteAdmin, InstallArgs, PORT_ADMIN};
 use ruche_runtime::prereq::{Finding, Severity};
 pub use unit::Settings;
 
+use crate::entree::COMPTE;
 use crate::{daemon, premier};
 
 /// Dossier de données ; l'unité et le montage portent ce nom.
 const DATA: &str = "/var/lib/ruche";
+/// Service qui sert les visiteurs.
+const ENTREE: &str = "ruche-entree.service";
 /// Absents du PATH de certains `sudo` et `su`.
 const SBIN: [&str; 3] = ["/usr/local/sbin", "/usr/sbin", "/sbin"];
 
@@ -145,8 +148,36 @@ fn report(findings: &[Finding]) -> bool {
     findings.iter().all(|f| f.severity != Severity::Error)
 }
 
-fn active() -> bool {
-    run("systemctl", &["is-active", "ruche.service"]).is_ok()
+fn active(service: &str) -> bool {
+    run("systemctl", &["is-active", service]).is_ok()
+}
+
+/// Compte sans droits de l'entrée.
+fn compte() -> Result<(), String> {
+    let connu = nix::unistd::User::from_name(COMPTE).map_err(|e| e.to_string())?;
+    if connu.is_some() {
+        return Ok(());
+    }
+    let args = ["--system", "--user-group", "--no-create-home"];
+    let args = args
+        .into_iter()
+        .chain(["--home-dir", "/", "--shell", "/usr/sbin/nologin"]);
+    let args: Vec<_> = args.chain([COMPTE]).collect();
+    run("useradd", &args).map(drop)
+}
+
+/// Attend que l'entrée ait rejoint `ruche`.
+async fn entree_reliee(api: &ApiClient) -> Result<(), String> {
+    let start = Instant::now();
+    while status(api).await.is_none_or(|v| v["entree"] != true) {
+        if start.elapsed() > Duration::from_secs(30) {
+            return Err(
+                "l'entrée des visiteurs ne répond pas. Voir `journalctl -u ruche-entree`".into(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(())
 }
 
 /// Ce que Ruche répond : verrouillé ou non, ou rien.
@@ -386,11 +417,13 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         );
     }
 
-    let running = active();
+    let running = active("ruche.service");
+    let entree = active(ENTREE);
     let data = Path::new(DATA);
     // Une machine neuve en attente de son `init` n'a rien à rouvrir.
     let en_attente = premier::attendue(data).is_some() && !daemon::initialised(data);
-    let mut findings = host::check(&settings, current.as_ref().filter(|_| running));
+    // L'un ou l'autre tient déjà le 443.
+    let mut findings = host::check(&settings, current.as_ref().filter(|_| running || entree));
     let place = disk::find(a.disque.as_deref(), a.taille);
     match &place {
         Err(f) => findings.push(f.clone()),
@@ -421,6 +454,7 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
             unit::SERVICE.as_bytes().to_vec(),
             0o644,
         ),
+        (units.join(ENTREE), unit::ENTREE.as_bytes().to_vec(), 0o644),
         (
             units.join(unit::SETTINGS),
             settings.render().into_bytes(),
@@ -462,6 +496,7 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
     {
         println!("✓ {done}");
     }
+    compte()?;
     for (p, b, mode) in &stale {
         put(p, b, *mode)?;
     }
@@ -474,7 +509,7 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         eprintln!("   = aide : `sudo ruche completion --mettre-a-jour`");
     }
     run("systemctl", &["daemon-reload"])?;
-    run("systemctl", &["enable", "ruche.service"])?;
+    run("systemctl", &["enable", "ruche.service", ENTREE])?;
     println!("✓ Ruche {} installé", env!("CARGO_PKG_VERSION"));
 
     let mut fresh = None;
@@ -485,15 +520,16 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         let admin = a.admin.or_else(|| premier::attendue(data));
         if let (Some(cle), None) = (admin, &a.rejoindre) {
             premier::attendre_cle(data, &cle)?;
-            run("systemctl", &["start", "ruche.service"])?;
+            run("systemctl", &["start", "ruche.service", ENTREE])?;
             return attendre_init(data, ecoute).await;
         }
         premier::renoncer(data)?;
         if a.rejoindre.is_some() {
             // Ces parts ne serviront à personne : le cluster a déjà les siennes.
             drop(daemon::create(data).await?);
-            run("systemctl", &["restart", "ruche.service"])?;
+            run("systemctl", &["restart", "ruche.service", ENTREE])?;
             wait_ready(&api).await?;
+            entree_reliee(&api).await?;
             return arriver(&api, a).await;
         }
         // Les parts iraient dans un fichier de journal, à côté des données.
@@ -513,13 +549,14 @@ pub async fn install(a: &InstallArgs, socket: &Path) -> Result<(), String> {
         fresh = Some(parts[..2].to_vec());
     }
 
-    if !running || changed {
+    if !running || !entree || changed {
         if a.rester_verrouille {
             // Un redémarrage rendrait la clé ; un arrêt la fait oublier.
             run("systemctl", &["stop", "ruche.service"])?;
         }
-        run("systemctl", &["restart", "ruche.service"])?;
+        run("systemctl", &["restart", "ruche.service", ENTREE])?;
         wait_ready(&api).await?;
+        entree_reliee(&api).await?;
         println!("✓ Ruche est démarré");
     }
     if a.rejoindre.is_some() {

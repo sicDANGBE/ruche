@@ -3,9 +3,8 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use pingora_core::apps::ServerApp;
@@ -19,13 +18,13 @@ use ruche_config::HttpMode;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+use crate::EntreeNoeuds;
 use crate::accueil::{EnCours, accepter, arret};
 use crate::certs::CertSource;
 use crate::patience;
 use crate::porche::{Annonce, HANDSHAKE_TIMEOUT, HTTP, Origine, Porche, Relais, Tete, Visite};
 use crate::ratelimit::RateLimiter;
 use crate::table::RouteTable;
-use crate::{EntreeNoeuds, Entrees};
 
 /// En-têtes de sécurité ajoutés s'ils manquent.
 const SECURITY_HEADERS: [(&str, &str); 3] = [
@@ -230,15 +229,19 @@ pub async fn serve_https(
     listener: TcpListener,
     table: watch::Receiver<Arc<RouteTable>>,
     certs: Arc<dyn CertSource>,
-    entrees: impl Into<Entrees>,
+    noeuds: watch::Receiver<Option<EntreeNoeuds>>,
     shutdown: ShutdownWatch,
 ) -> std::io::Result<()> {
     let porche = Porche::new(table, certs, None, shutdown)?;
-    ecouter_https(listener, porche, entrees.into()).await;
+    ecouter_https(listener, porche, noeuds).await;
     Ok(())
 }
 
-pub(crate) async fn ecouter_https(listener: TcpListener, porche: Arc<Porche>, entrees: Entrees) {
+pub(crate) async fn ecouter_https(
+    listener: TcpListener,
+    porche: Arc<Porche>,
+    noeuds: watch::Receiver<Option<EntreeNoeuds>>,
+) {
     let en_cours = EnCours::new();
     let mut fin = porche.shutdown.clone();
     loop {
@@ -247,7 +250,7 @@ pub(crate) async fn ecouter_https(listener: TcpListener, porche: Arc<Porche>, en
             () = arret(&mut fin) => break,
         };
         let porche = porche.clone();
-        let noeuds = entrees.ouvertes();
+        let noeuds = noeuds.borrow().clone();
         let vivante = en_cours.une();
         tokio::spawn(async move {
             let _vivante = vivante;
@@ -293,43 +296,27 @@ pub(crate) async fn directe(
     }
 }
 
-/// L'annonce du client dit si c'est une machine du cluster ou une
-/// personne qui administre, à qui un certificat est demandé, ou un visiteur,
-/// rendu à l'appelant.
+/// L'annonce du client dit si c'est une machine du cluster : `ruche`, qui a la
+/// clé de cette machine, la reçoit telle quelle. Un visiteur est rendu à
+/// l'appelant.
 async fn accueillir(
     a: Annonce<TcpStream>,
-    noeuds: Vec<(EntreeNoeuds, bool)>,
+    noeuds: Option<EntreeNoeuds>,
     de: SocketAddr,
 ) -> std::io::Result<Option<Annonce<TcpStream>>> {
-    let machine = noeuds.into_iter().find(|(n, _)| {
-        let connu = |p: &[u8]| n.tls.alpn_protocols.iter().any(|a| a == p);
+    let machine = noeuds.filter(|n| {
+        let connu = |p: &[u8]| n.alpn.iter().any(|a| a == p);
         a.debut
             .client_hello()
             .alpn()
             .is_some_and(|mut protos| protos.any(connu))
     });
-    let Some((m, personne)) = machine else {
+    let Some(m) = machine else {
         return Ok(Some(a));
     };
-    let tls = a.debut.into_stream(m.tls.clone()).await;
-    if tls.is_err() && personne {
-        signaler(de);
-    }
-    let _ = m.tx.try_send((tls?, de));
+    let Annonce { debut, lus } = a;
+    let _ = m.tx.try_send((debut.io.into_std()?, lus, de));
     Ok(None)
-}
-
-/// Au plus un avertissement par minute : n'importe qui peut essayer.
-fn signaler(de: SocketAddr) {
-    static DIT: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut dit = DIT.lock().unwrap_or_else(PoisonError::into_inner);
-    if dit.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-        *dit = Some(Instant::now());
-        ruche_journal::warn!(
-            "administration à distance refusée à {} (443) : clé inconnue, ou poignée de main ratée",
-            de.ip().to_canonical()
-        );
-    }
 }
 
 /// Écoute HTTP en clair (port 80) : redirection ou clair selon la porte.

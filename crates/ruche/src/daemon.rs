@@ -340,10 +340,11 @@ async fn run(o: ServerOptions) -> Result<(), String> {
 
     let port_admin = tokio::sync::watch::Sender::new(None);
     let admin_dehors = tokio::sync::watch::Sender::new(None);
-    let entrees = ruche_proxy::Entrees {
-        noeuds: cluster.entree(),
-        admin: admin_dehors.subscribe(),
-    };
+    let noeuds = crate::acces::reunir(
+        cluster.entree(),
+        admin_dehors.subscribe(),
+        o.edge.https.port(),
+    );
     let mut subsystems = None;
     let mut machines = None;
     if o.containers {
@@ -357,7 +358,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
                 &cluster,
                 crate::node::Administration {
                     port: port_admin.subscribe(),
-                    dehors: admin_dehors.subscribe(),
+                    noeuds,
                 },
             )
             .await?,
@@ -369,13 +370,15 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             &state,
             &keyring,
             &cluster,
+            noeuds,
             o.reserve.clone(),
         )?;
         machines = Some(tokio::spawn(essai));
     } else {
         machines = Some(tokio::spawn(crate::cluster::ecouter_seul(
             o.edge.https,
-            entrees,
+            noeuds,
+            cluster.port(),
         )));
     }
 

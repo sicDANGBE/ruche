@@ -6,10 +6,11 @@ use std::sync::{Arc, RwLock};
 
 use ruche_config::TlsVersion;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion};
+use serde::{Deserialize, Serialize};
 
 /// ALPN du défi ACME TLS-ALPN-01 (RFC 8737).
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
@@ -28,7 +29,35 @@ pub trait CertSource: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// Source en mémoire (tests, certificats fournis à la main).
+/// Certificat et clé privée, tels qu'ils voyagent.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Certificat {
+    /// Chaîne, en DER.
+    pub chaine: Vec<Vec<u8>>,
+    /// Clé privée, en DER.
+    pub cle: Vec<u8>,
+}
+
+impl std::fmt::Debug for Certificat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Certificat")
+    }
+}
+
+impl Certificat {
+    /// Forme servie aux visiteurs.
+    pub fn ouvrir(&self) -> Result<Arc<CertifiedKey>, String> {
+        let cle = PrivateKeyDer::try_from(self.cle.clone())?;
+        let cle = provider().key_provider.load_private_key(cle);
+        let chaine = self.chaine.iter().cloned().map(CertificateDer::from);
+        Ok(Arc::new(CertifiedKey::new(
+            chaine.collect(),
+            cle.map_err(|e| e.to_string())?,
+        )))
+    }
+}
+
+/// Source en mémoire : tout est remplacé d'un coup, ou posé un par un (tests).
 #[derive(Debug, Default)]
 pub struct StaticCerts {
     certs: RwLock<HashMap<String, Arc<CertifiedKey>>>,
@@ -49,6 +78,16 @@ fn write<T>(m: &RwLock<HashMap<String, T>>, k: &str, v: Option<T>) {
 }
 
 impl StaticCerts {
+    /// Remplace les certificats et les défis ACME en cours.
+    pub fn remplacer(
+        &self,
+        certs: HashMap<String, Arc<CertifiedKey>>,
+        defis: HashMap<String, Arc<CertifiedKey>>,
+    ) {
+        *self.certs.write().unwrap_or_else(|e| e.into_inner()) = certs;
+        *self.challenges.write().unwrap_or_else(|e| e.into_inner()) = defis;
+    }
+
     /// Ajoute ou remplace le certificat de `host` (`*.exemple.org` accepté).
     pub fn insert(&self, host: &str, key: Arc<CertifiedKey>) {
         write(&self.certs, host, Some(key));
