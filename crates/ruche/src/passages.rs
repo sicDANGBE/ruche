@@ -189,9 +189,8 @@ impl Passages {
         }
     }
 
-    /// Ouvre ce qui manque, ferme ce qui ne sert plus.
-    pub async fn regler(&mut self, etat: &StateNode) {
-        let nets: BTreeMap<_, _> = self.driver.projects().await.into_iter().collect();
+    /// Ouvre ce qui manque, ferme ce qui ne sert plus, pour les projets `nets`.
+    pub async fn regler(&mut self, etat: &StateNode, nets: &BTreeMap<NamespacePath, ProjectNet>) {
         let noms: Vec<NamespacePath> = nets.keys().cloned().collect();
         let voulus = {
             let s = etat.read();

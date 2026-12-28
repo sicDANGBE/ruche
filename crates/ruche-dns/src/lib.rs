@@ -17,7 +17,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::{RData, Record, RecordType};
 use ruche_config::{Kind, Object, ServiceSpec};
 use ruche_core::NamespacePath;
@@ -32,6 +32,8 @@ pub const SUFFIX: &str = "ruche.internal";
 /// Durée de vie d'une réponse interne, en secondes.
 pub const TTL: u32 = 5;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+/// Entre deux questions à un serveur qui ne répond pas encore.
+const REESSAI: Duration = Duration::from_millis(100);
 
 /// Domaine d'un namespace : `equipe/web` → `web.equipe.ruche.internal`.
 pub fn domain_of(ns: &NamespacePath) -> String {
@@ -173,6 +175,34 @@ async fn forward(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
         .ok()?;
     // Même identifiant que la question, sinon on jette.
     (n >= 2 && query.len() >= 2 && buf[..2] == query[..2]).then(|| buf[..n].to_vec())
+}
+
+/// Attend que `serveur` réponde à une question posée depuis `sock`. Faux : rien
+/// en `delai`.
+pub async fn attendre(sock: std::net::UdpSocket, serveur: SocketAddr, delai: Duration) -> bool {
+    let mut q = Message::query();
+    let nom = hickory_proto::rr::Name::from_ascii(format!("pret.{SUFFIX}.")).unwrap_or_default();
+    q.add_query(Query::query(nom, RecordType::A));
+    let sock = sock
+        .set_nonblocking(true)
+        .map(|()| UdpSocket::from_std(sock));
+    let (Ok(q), Ok(Ok(sock))) = (q.to_vec(), sock) else {
+        return false;
+    };
+    let essais = async {
+        let mut buf = [0u8; 512];
+        loop {
+            // Refusée ou perdue tant que le réseau n'est pas prêt : on repose.
+            let _ = sock.send_to(&q, serveur).await;
+            let recu = tokio::time::timeout(REESSAI, sock.recv_from(&mut buf)).await;
+            match recu {
+                Ok(Ok((n, de))) if de == serveur && n >= 2 && buf[..2] == q[..2] => return,
+                Ok(_) => tokio::time::sleep(REESSAI).await,
+                Err(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(delai, essais).await.is_ok()
 }
 
 /// Erreur du serveur DNS.
