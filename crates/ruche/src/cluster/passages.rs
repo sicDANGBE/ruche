@@ -157,7 +157,7 @@ impl Cluster {
     }
 
     /// Vrai si l'autre machine ne donne plus signe de vie.
-    fn partie(&self, machine: u64) -> bool {
+    pub(super) fn partie(&self, machine: u64) -> bool {
         let marche = verrou(&self.marche);
         let Some(m) = marche.as_ref() else {
             return true;

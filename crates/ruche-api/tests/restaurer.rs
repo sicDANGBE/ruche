@@ -89,7 +89,7 @@ fn objet(t: &Trame) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_is_written_before_it_starts_and_before_it_swaps() {
     let (env, c) = setup().await;
-    let corps = json!({ "copie": "ab12", "depuis": "coffre" });
+    let corps = json!({ "copie": "ab12", "depuis": "coffre", "avant": 1_766_000_000 });
     let mut io = c.session(RESTAURER, &corps).await.unwrap().unwrap();
     let mut d = Decodeur::default();
     assert_eq!(
@@ -100,7 +100,7 @@ async fn restore_is_written_before_it_starts_and_before_it_swaps() {
     assert_eq!(debut[0]["target"], "service/maison/site");
     assert_eq!(
         debut[0]["details"],
-        json!({ "copie": "ab12", "depuis": "coffre", "annuler": false })
+        json!({ "copie": "ab12", "depuis": "coffre", "annuler": false, "avant": 1_766_000_000 })
     );
 
     io.write_all(&encode(&Trame::Ligne("oui".into())))

@@ -23,6 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::digest::{Context, SHA256};
 use rustix::fs::{RenameFlags, renameat_with};
+use serde::{Deserialize, Serialize};
 
 use crate::corbeille::{CORBEILLE, Calendrier, jour};
 use crate::depot::{CLES, CONFIG, INSTANTANES};
@@ -92,7 +93,7 @@ impl fmt::Debug for Regles {
 }
 
 /// Ce qui s'est passé pendant une visite de la source.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recu {
     /// Fichiers arrivés, et leur taille.
     pub fichiers: u64,
@@ -187,10 +188,12 @@ fn cout(taille: u64) -> u64 {
     taille.max(AU_MOINS)
 }
 
-/// Place que prend un dépôt, corbeille comprise, comme la compte [`Regles::part`].
-pub fn occupe(dossier: &Dossier) -> io::Result<u64> {
+/// Place que prend un dépôt, corbeille comprise, comme la compte [`Regles::part`]. `pas`
+/// est appelé à chaque fichier.
+pub fn occupe(dossier: &Dossier, pas: &mut dyn FnMut()) -> io::Result<u64> {
     let mut total = 0;
     dossier.parcourir("", &mut |_, m| {
+        pas();
         total += cout(m.len());
         Ok(())
     })?;
@@ -740,9 +743,8 @@ impl Depositaire {
 
     /// Octets que la source peut encore déposer, et taille du disque.
     fn place(&mut self) -> io::Result<(u64, u64)> {
+        let (libre, total) = self.dossier.libre()?;
         let s = rustix::fs::statvfs(&self.dossier.racine)?;
-        let octets = |blocs: u64| blocs.saturating_mul(s.f_frsize);
-        let (libre, total) = (octets(s.f_bavail), octets(s.f_blocks));
         let part = total / 100 * self.regles.part;
         let reste = part.saturating_sub(self.occupe()? + self.regles.autres);
         // Le disque, puis ses numéros de fichiers : btrfs n'en compte pas.
@@ -757,7 +759,7 @@ impl Depositaire {
         if let Some(o) = self.occupe {
             return Ok(o);
         }
-        let o = occupe(&self.dossier)?;
+        let o = occupe(&self.dossier, &mut || ())?;
         self.occupe = Some(o);
         Ok(o)
     }

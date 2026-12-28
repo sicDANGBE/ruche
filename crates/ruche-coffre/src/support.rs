@@ -102,6 +102,13 @@ impl Dossier {
         Dossier::suivi(racine, Avance::default())
     }
 
+    /// Octets libres de ce disque, et sa taille.
+    pub fn libre(&self) -> io::Result<(u64, u64)> {
+        let s = rustix::fs::statvfs(&self.racine)?;
+        let octets = |blocs: u64| blocs.saturating_mul(s.f_frsize);
+        Ok((octets(s.f_bavail), octets(s.f_blocks)))
+    }
+
     /// Comme [`Dossier::ouvrir`], et chaque pas du disque se voit dans `avance`.
     pub fn suivi(racine: &Path, avance: Avance) -> io::Result<Dossier> {
         if !fs::metadata(racine)?.is_dir() {

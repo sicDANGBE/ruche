@@ -3,6 +3,7 @@
 mod echange;
 mod etat;
 mod horaire;
+mod loin;
 mod machines;
 mod menage;
 mod pertes;
@@ -37,13 +38,19 @@ use super::{Echec, cle};
 use crate::keyring::tests::Env;
 
 /// `ruche __coffre` dans un fil : tout, sauf l'enfermement.
-pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>) {
+pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>, prise: Option<UnixStream>) {
     std::thread::spawn(move || {
         let mener = || {
             if let Usage::Chercher(machine) = m.usage {
                 return chercher(&canal, &m, machine);
             }
-            let _depot = m.ouvrir()?;
+            if m.loin.is_none() {
+                m.ouvrir()?;
+            }
+            let tenu = match m.usage {
+                Usage::Recevoir(but) => Some(super::recevoir::avant(&canal, &m, but)?),
+                _ => None,
+            };
             let place = Place {
                 usage: m.usage,
                 nom: m.disque.nom.clone(),
@@ -52,6 +59,8 @@ pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>) {
                 tube,
                 battement: m.battement,
                 coupe: || (),
+                loin: prise.map(|p| (p, m.loin.unwrap_or_default())),
+                tenu,
             };
             servir(&canal, place)
         };

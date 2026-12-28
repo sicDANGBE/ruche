@@ -9,7 +9,7 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -32,9 +32,11 @@ use super::etat::{Suivis, interrompue};
 use super::horaire::Dus;
 use super::hote::{Export, Garde, Hote};
 use super::jetons::Jetons;
+use super::loin::{Porte, Porteur as PorteurLoin, Route, Voisine};
 use super::machine::{Ici, MACHINE, Moi};
 use super::processus::{
-    Copier, Disque, Mission, Nouvelle, Ordre, Ouvrir, Usage, decoder, longueur, trame,
+    But, Copier, Disque, Mission, Nouvelle, Ordre, Ouvrir, Tenir, Usage, decoder, longueur,
+    passer_prise, trame,
 };
 use super::serveur::BLOB_GENERATION;
 use crate::keyring::Keyring;
@@ -119,7 +121,7 @@ pub(super) struct Fiche {
     /// Son identité.
     pub(super) id: Option<String>,
     /// Quelqu'un a confirmé le dossier (`ruche disque accepter`).
-    accepte: bool,
+    pub(super) accepte: bool,
 }
 
 /// Où sont rangées ces fiches.
@@ -129,15 +131,39 @@ fn blob_disque(nom: &Name) -> String {
     format!("{FICHES}{nom}")
 }
 
+/// Fiche d'une machine qui n'a pas ce disque : chacune y a son dépôt.
+fn blob_loin(nom: &Name, machine: u64) -> String {
+    format!("{FICHES}{nom}/{machine}")
+}
+
 impl Fiche {
+    /// Celle de la machine qui a ce disque.
     pub(super) fn lire(state: &Store, nom: &Name) -> Fiche {
-        let b = state.blob(&blob_disque(nom)).unwrap_or_default();
-        serde_json::from_slice(b).unwrap_or_default()
+        Fiche::sous(state, &blob_disque(nom))
     }
 
-    fn ecriture(&self, nom: &Name) -> Command {
+    /// Celle de la machine `de` sur ce disque, où qu'il soit.
+    pub(super) fn de(state: &Store, d: &DisqueSpec, de: u64) -> Fiche {
+        Fiche::sous(state, &Fiche::cle(state, d, de))
+    }
+
+    fn sous(state: &Store, cle: &str) -> Fiche {
+        serde_json::from_slice(state.blob(cle).unwrap_or_default()).unwrap_or_default()
+    }
+
+    fn cle(state: &Store, d: &DisqueSpec, de: u64) -> String {
+        let Lieu::Vm { machine, .. } = &d.lieu;
+        let r = Registre::lire(state).filter(|r| r.machines.len() > 1);
+        // Seule, une machine a tous les disques.
+        match r.and_then(|r| Some(r.numero(de)?.nom.as_str() == machine.as_str())) {
+            Some(false) => blob_loin(&d.name, de),
+            _ => blob_disque(&d.name),
+        }
+    }
+
+    fn ecriture(&self, key: String) -> Command {
         Command::PutBlob {
-            key: blob_disque(nom),
+            key,
             value: serde_json::to_vec(self).expect("sérialisation sans échec"),
         }
     }
@@ -173,6 +199,8 @@ struct Demande<'a> {
     /// Cette machine : numéro et nom.
     ici: u64,
     machine: String,
+    /// Celle qui a le disque, si c'en est une autre.
+    voisine: Option<Voisine>,
     /// Silence toléré de ce disque.
     muet: Duration,
 }
@@ -217,6 +245,10 @@ pub struct Coffre {
     pub(super) jetons: Arc<Jetons>,
     /// Ce coffre, pour ce qui continue après la réponse.
     pub(super) moi: Weak<Coffre>,
+    /// Chemin vers les autres machines, une fois le démon démarré.
+    pub(super) route: OnceLock<Weak<dyn Route>>,
+    /// Ce que les autres font sur les disques d'ici.
+    pub(super) visites: super::recevoir::Visites,
 }
 
 impl std::fmt::Debug for Coffre {
@@ -252,6 +284,8 @@ impl Coffre {
             en_cours: tokio::sync::RwLock::default(),
             reprises: super::restaurer::EnCours::default(),
             horaires: super::horaire::Horaires::default(),
+            route: OnceLock::new(),
+            visites: super::recevoir::Visites::default(),
         })
     }
 
@@ -317,17 +351,17 @@ impl Coffre {
                 "cette machine est témoin, elle n'ouvre aucun secret : l'état se copie depuis une machine de confiance",
             ));
         }
-        let mut disques = self.disques_ici();
+        let mut disques = self.disques_a_nous();
         disques.retain(|(n, _)| garder(n.as_str()));
         if disques.is_empty() {
-            return Err(rien("aucun disque de sauvegarde sur cette machine"));
+            return Err(rien("aucun disque de sauvegarde pour cette machine"));
         }
         Ok(self.essayer(Quoi::Etat, MACHINE, disques).await)
     }
 
     /// Vrai si l'état a un disque où aller, et si cette machine peut l'ouvrir.
     pub fn etat_a_copier(&self) -> bool {
-        !self.state.est_temoin() && !self.disques_ici().is_empty()
+        !self.state.est_temoin() && !self.disques_a_nous().is_empty()
     }
 
     /// Copie l'état de Ruche, ces services dans cet ordre, puis l'état encore
@@ -395,6 +429,29 @@ impl Coffre {
         state.marque(|k| crate::keyring::hors_copie(k, ici))
     }
 
+    /// Disques où cette machine copie : ceux qu'elle a, et ceux d'autres machines que ses
+    /// services nomment. L'état de Ruche suit ses services.
+    pub(super) fn disques_a_nous(&self) -> Vec<(Name, Option<DisqueSpec>)> {
+        let mut siens = self.disques_ici();
+        let state = self.state.read();
+        let placement = self.state.placement(&state);
+        let mut loin: BTreeMap<Name, DisqueSpec> = BTreeMap::new();
+        for v in state.list(Kind::Service, None) {
+            let Object::Service(s) = &v.value else {
+                continue;
+            };
+            if s.sauvegarde.is_none() || !placement.lance(&state, s) {
+                continue;
+            }
+            let vers = destinations(&state, &Porteur::de(&placement, s), s);
+            let vers = vers.unwrap_or_default().into_iter();
+            loin.extend(vers.filter_map(|(n, d)| Some((n, d?))));
+        }
+        loin.retain(|n, _| !siens.iter().any(|(s, _)| s == n));
+        siens.extend(loin.into_iter().map(|(n, d)| (n, Some(d))));
+        siens
+    }
+
     /// Disques de sauvegarde branchés sur cette machine.
     pub(super) fn disques_ici(&self) -> Vec<(Name, Option<DisqueSpec>)> {
         let Ok(vue) = self.state.vue() else {
@@ -410,9 +467,9 @@ impl Coffre {
         ici.map(|d| (d.name.clone(), Some(d.clone()))).collect()
     }
 
-    /// Leurs noms.
+    /// Noms des disques où cette machine copie.
     pub(super) fn noms_ici(&self) -> BTreeSet<String> {
-        let siens = self.disques_ici().into_iter();
+        let siens = self.disques_a_nous().into_iter();
         siens.map(|(nom, _)| nom.to_string()).collect()
     }
 
@@ -501,18 +558,25 @@ impl Coffre {
     /// Reconnaît un disque neuf, ou le dossier où il est monté : la prochaine
     /// copie y créera son dépôt. Faux si ce disque n'est pas déclaré.
     pub async fn accepter(&self, nom: &Name) -> Result<bool, Echec> {
-        let connu = {
+        // Chaque machine a sa fiche : le disque est neuf pour toutes.
+        let cles: Option<BTreeSet<String>> = {
             let state = self.state.read();
-            disque(&state, nom).is_some()
+            disque(&state, nom).map(|d| {
+                let r = Registre::lire(&state);
+                let machines = r.iter().flat_map(|r| &r.machines);
+                let machines = machines.filter(|m| m.role == ruche_lien::Role::Confiance);
+                let loin = machines.map(|m| Fiche::cle(&state, &d, m.id));
+                loin.chain([blob_disque(nom)]).collect()
+            })
         };
-        if connu {
-            let fiche = Fiche {
-                accepte: true,
-                ..Fiche::default()
-            };
-            self.enregistrer(&fiche, nom).await?;
+        let fiche = Fiche {
+            accepte: true,
+            ..Fiche::default()
+        };
+        for cle in cles.iter().flatten() {
+            self.enregistrer(&fiche, nom, cle.clone()).await?;
         }
-        Ok(connu)
+        Ok(cles.is_some())
     }
 
     /// Change la clé des copies de cette machine : la prochaine ira dans un
@@ -526,14 +590,14 @@ impl Coffre {
         Ok(nom_depot(ici, n))
     }
 
-    /// Plus grand numéro des dépôts de cette machine, sur les disques branchés ici ; 0
+    /// Plus grand numéro des dépôts de cette machine, sur les disques où elle copie ; 0
     /// s'il n'y en a pas.
     pub(super) async fn plus_grand(&self) -> u64 {
         let Ok(ici) = self.ici_id() else {
             return 0;
         };
         let mut max = 0;
-        for d in self.disques_ici().into_iter().filter_map(|(_, d)| d) {
+        for d in self.disques_a_nous().into_iter().filter_map(|(_, d)| d) {
             let siens = self.presents(&d, ici).await.unwrap_or_default();
             max = max.max(siens.first().copied().unwrap_or(0));
         }
@@ -543,8 +607,18 @@ impl Coffre {
     /// Dépôts de la machine `de` que ce disque porte vraiment, du plus récent au plus
     /// ancien.
     pub(super) async fn presents(&self, d: &DisqueSpec, de: u64) -> Result<Vec<u64>, Echec> {
+        let voisine = self.voisine(&self.state.read(), d)?;
+        match voisine {
+            Some(h) => self.presents_loin(&h, &d.name).await,
+            None => self.presents_ici(d, de).await,
+        }
+    }
+
+    /// De même, sur un disque de cette machine.
+    pub(super) async fn presents_ici(&self, d: &DisqueSpec, de: u64) -> Result<Vec<u64>, Echec> {
         let Lieu::Vm { dossier, .. } = &d.lieu;
-        let tour = self.file(&format!("lecture {}", d.name)).lock_owned().await;
+        let file = self.file(&format!("cherche {} {de}", d.name));
+        let tour = file.lock_owned().await;
         // Il ne lit que des noms de dossiers : un ménage ne le gêne pas.
         let mission = Mission {
             usage: Usage::Chercher(de),
@@ -561,9 +635,12 @@ impl Coffre {
             volumes: vec![],
             donnees: vec![],
             battement: BATTEMENT,
+            loin: None,
+            tenir: Tenir::default(),
         };
         let reponse = self.delais.reponse;
-        let mut e = self.lanceur.lancer(mission, None, tour, reponse).await?;
+        let lance = self.lanceur.lancer(mission, None, None, tour, reponse);
+        let mut e = lance.await?;
         match e.lire().await {
             Ok(Nouvelle::Depots(n)) => {
                 e.sortir().await;
@@ -573,8 +650,8 @@ impl Coffre {
         }
     }
 
-    async fn enregistrer(&self, f: &Fiche, nom: &Name) -> Result<(), Echec> {
-        let fait = self.state.write(f.ecriture(nom)).await;
+    async fn enregistrer(&self, f: &Fiche, nom: &Name, cle: String) -> Result<(), Echec> {
+        let fait = self.state.write(f.ecriture(cle)).await;
         fait.map(drop)
             .map_err(|e| Echec::new("R1723", format!("disque « {nom} » non enregistré : {e}")))
     }
@@ -614,20 +691,8 @@ impl Coffre {
         super::serveur::copies_permises(&self.ici.local)?;
         let ici = self.state.vue().map_err(|e| interne(e.to_string()))?.id;
         let machine = nom_machine(&self.state.read(), ici);
-        let Lieu::Vm {
-            machine: porteuse,
-            dossier,
-        } = &d.lieu;
-        // Seule, la machine peut avoir changé de nom : le disque est ici.
-        if self.state.en_cluster() && porteuse.as_str() != machine {
-            return Err(Echec::new(
-                "R1720",
-                format!(
-                    "le disque « {} » est sur la machine « {porteuse} » : copier vers une autre machine n'est pas encore possible",
-                    d.name
-                ),
-            ));
-        }
+        let voisine = self.voisine(&self.state.read(), d)?;
+        let Lieu::Vm { dossier, .. } = &d.lieu;
         let arret = match quoi {
             Quoi::Service(s) => s.sauvegarde.as_ref().is_some_and(|r| r.arret),
             Quoi::Etat => false,
@@ -637,6 +702,7 @@ impl Coffre {
             dossier,
             ici,
             machine,
+            voisine,
             muet: match arret {
                 true => self.delais.muet_arret,
                 false => self.delais.muet,
@@ -750,12 +816,20 @@ impl Coffre {
         tour: Tour,
     ) -> Result<Enfant, Echec> {
         let disque = &q.disque.name;
-        let (fiche, generation) = {
+        let (fiche, cle, generation) = {
             let state = self.state.read();
-            (Fiche::lire(&state, disque), generation(&state))
+            let cle = Fiche::cle(&state, q.disque, q.ici);
+            (Fiche::sous(&state, &cle), cle, generation(&state))
         };
         let connue = fiche.id.is_some() && fiche.machine == q.ici;
         let courante = connue && fiche.numero == acces.numero;
+        let porte = match &q.voisine {
+            Some(h) => {
+                let vers = self.ouvrir_loin(h, disque, acces.numero, But::Copier, q.muet);
+                Some(vers.await?)
+            }
+            None => None,
+        };
         let mission = Mission {
             usage: Usage::Copier,
             cgroup: None,
@@ -774,9 +848,10 @@ impl Coffre {
                 crate::driver::Paths::under(&self.ici.data).volumes,
             ],
             battement: BATTEMENT.min(q.muet / 5),
+            loin: None,
+            tenir: Tenir::default(),
         };
-        let reponse = self.delais.reponse;
-        let mut enfant = self.lanceur.lancer(mission, tube, tour, reponse).await?;
+        let mut enfant = self.lancer_vers(porte, mission, tube, tour).await?;
         match enfant.lire().await {
             Ok(Nouvelle::Disque) => {}
             r => return Err(refus(r)),
@@ -803,8 +878,30 @@ impl Coffre {
                 id: Some(id),
                 accepte: false,
             };
-            self.enregistrer(&fiche, disque).await?;
+            self.enregistrer(&fiche, disque, cle).await?;
         }
+        Ok(enfant)
+    }
+
+    /// Lance le processus, relié à l'autre machine si le dépôt y est.
+    pub(super) async fn lancer_vers(
+        &self,
+        porte: Option<Porte>,
+        mut mission: Mission,
+        tube: Option<OwnedFd>,
+        tour: Tour,
+    ) -> Result<Enfant, Echec> {
+        let (prise, porteur) = match porte {
+            Some(p) => {
+                mission.loin = Some(p.loin);
+                (Some(p.prise), Some(p.porteur))
+            }
+            None => (None, None),
+        };
+        let reponse = self.delais.reponse;
+        let lance = self.lanceur.lancer(mission, tube, prise, tour, reponse);
+        let mut enfant = lance.await?;
+        enfant.porteur = porteur;
         Ok(enfant)
     }
 
@@ -1342,6 +1439,7 @@ impl Lanceur {
         &self,
         mut m: Mission,
         tube: Option<OwnedFd>,
+        prise: Option<std::os::unix::net::UnixStream>,
         tour: Tour,
         muet: Duration,
     ) -> Result<Enfant, Echec> {
@@ -1353,8 +1451,8 @@ impl Lanceur {
             Lanceur::Processus { programme, cgroup } => (programme, cgroup),
             #[cfg(test)]
             Lanceur::Fil => {
-                let lecteur = m.usage != Usage::Copier;
-                super::tests::fil(lui, m, tube);
+                let lecteur = lecteur(m.usage);
+                super::tests::fil(lui, m, tube, prise);
                 return Ok(Enfant {
                     lecteur,
                     canal: Some(canal),
@@ -1365,16 +1463,20 @@ impl Lanceur {
                     tour: Some(tour),
                     appel: None,
                     tenu: None,
+                    porteur: None,
                 });
             }
         };
         // Relire n'attend pas la fin d'une copie : deux cgroups. Aucun disque n'a
         // de point dans son nom.
-        let lecteur = m.usage != Usage::Copier;
+        let lecteur = lecteur(m.usage);
         let nom = match m.usage {
             // L'un après l'autre : le même.
             Usage::Copier | Usage::Menage => m.disque.nom.clone(),
-            Usage::Lire | Usage::Rendre | Usage::Chercher(_) => format!("lecture.{}", m.disque.nom),
+            Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
+            Usage::Chercher(de) => format!("cherche.{}.{de}", m.disque.nom),
+            // Plusieurs machines à la fois.
+            Usage::Recevoir(_) => format!("recu.{}.{}", m.disque.nom, m.tenir.numero),
         };
         let enclos = match cgroup {
             Some(racine) => Some(self.enclos(racine, &nom).await?),
@@ -1402,8 +1504,12 @@ impl Lanceur {
             tour: Some(tour),
             appel: None,
             tenu: None,
+            porteur: None,
         };
         enfant.dire(&m).await?;
+        if let Some(p) = prise {
+            enfant.passer(&p).await?;
+        }
         Ok(enfant)
     }
 
@@ -1420,6 +1526,11 @@ impl Lanceur {
         }
         Enclos::creer(racine, disque).map_err(interne)
     }
+}
+
+/// Vrai s'il faut lui demander de sortir : tué, il laisserait un verrou.
+fn lecteur(usage: Usage) -> bool {
+    !matches!(usage, Usage::Copier | Usage::Recevoir(_))
 }
 
 /// Copie en cours. L'abandonner l'arrête.
@@ -1440,6 +1551,8 @@ pub(super) struct Enfant {
     pub(super) appel: Option<super::menage::Appel>,
     /// Son numéro, rendu une fois qu'il est sorti.
     tenu: Option<super::jetons::Tenu>,
+    /// Porte ce qu'il échange avec une autre machine.
+    porteur: Option<PorteurLoin>,
 }
 
 /// Le disque est à nous tant qu'on la garde.
@@ -1454,6 +1567,8 @@ impl Drop for Enfant {
         let canal = self.canal.take().filter(|_| self.lecteur);
         // Une copie abandonnée se tue tout de suite.
         let processus = self.processus.take().filter(|_| self.lecteur);
+        // Un lecteur rend son verrou par là.
+        let porteur = self.porteur.take().filter(|_| self.lecteur);
         if canal.is_none() && enclos.is_none() {
             return;
         }
@@ -1466,7 +1581,7 @@ impl Drop for Enfant {
                 let _ = tokio::time::timeout(SORTIE, renvoyer(&mut c)).await;
             }
             // Tué s'il est encore là.
-            drop(processus);
+            drop((processus, porteur));
             if let Some(e) = enclos {
                 e.fermer().await;
             }
@@ -1521,6 +1636,16 @@ impl Enfant {
         let (jeton, tenu) = jetons.donner()?;
         self.tenu = Some(tenu);
         Some(jeton)
+    }
+
+    /// Lui donne un canal, juste après sa mission.
+    async fn passer(&mut self, prise: &std::os::unix::net::UnixStream) -> Result<(), Echec> {
+        let canal = self.canal.as_ref().ok_or_else(parti)?;
+        let passe = canal.async_io(tokio::io::Interest::WRITABLE, || passer_prise(canal, prise));
+        match tokio::time::timeout(self.muet, passe).await {
+            Ok(r) => r.map_err(interne),
+            Err(_) => Err(self.silence(Silence::Muet).await),
+        }
     }
 
     pub(super) async fn dire<T: Serialize>(&mut self, v: &T) -> Result<(), Echec> {
@@ -1653,6 +1778,9 @@ impl Enfant {
         };
         let _ = tokio::time::timeout(SORTIE, fin).await;
         self.canal = None;
+        if let Some(p) = self.porteur.take() {
+            p.finir().await;
+        }
     }
 }
 

@@ -152,8 +152,8 @@ fn disque_en_dernier() -> std::io::Result<()> {
 #[derive(Debug)]
 pub struct Vue {
     /// Dossier du dépôt, déjà ouvert : c'est lui qui a été vérifié, et pas ce
-    /// qu'un lien mettrait à sa place.
-    pub depot: OwnedFd,
+    /// qu'un lien mettrait à sa place. Rien si une autre machine le tient.
+    pub depot: Option<OwnedFd>,
     /// Nom et dossier des volumes.
     pub volumes: Vec<(String, PathBuf)>,
     /// Les volumes sont neufs, et à remplir : il y écrit, et garde de quoi
@@ -164,8 +164,13 @@ pub struct Vue {
 /// Enferme ce processus, qui doit n'avoir qu'un fil. Ne rend la main que dans
 /// l'enfermé ; en cas d'erreur, dans l'un ou l'autre : l'appelant la dit et sort.
 pub fn enfermer(vue: Vue) -> Result<(), String> {
-    let proprio = ctx(rustix::fs::fstat(&vue.depot), || "dépôt".into())?;
-    let mut arbres = vec![(PathBuf::from(DEPOT), cloner(&vue.depot)?)];
+    let (mut uid, mut gid) = (0, 0);
+    let mut arbres = vec![];
+    if let Some(depot) = &vue.depot {
+        let proprio = ctx(rustix::fs::fstat(depot), || "dépôt".into())?;
+        (uid, gid) = (proprio.st_uid, proprio.st_gid);
+        arbres.push((PathBuf::from(DEPOT), cloner(depot)?));
+    }
     for (nom, chemin) in &vue.volumes {
         let bon = !nom.is_empty() && nom != ".." && nom != "." && !nom.contains('/');
         if !bon {
@@ -202,7 +207,7 @@ pub fn enfermer(vue: Vue) -> Result<(), String> {
     lier_au_parent()?;
     changer_de_racine(&arbres, vue.rendre)?;
     drop(arbres);
-    reduire(proprio.st_uid, proprio.st_gid, droits(vue.rendre))?;
+    reduire(uid, gid, droits(vue.rendre))?;
     lier_au_parent()?;
     poser(&filtres)
 }

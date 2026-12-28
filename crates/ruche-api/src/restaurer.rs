@@ -104,6 +104,7 @@ struct Demande {
     copie: Option<String>,
     depuis: Option<Name>,
     annuler: bool,
+    avant: Option<u64>,
 }
 
 impl Demande {
@@ -120,7 +121,7 @@ impl Demande {
                 "`copie` : le début d'un numéro de copie, en chiffres et lettres de a à f".into(),
             );
         }
-        if d.annuler && (d.copie.is_some() || d.depuis.is_some()) {
+        if d.annuler && (d.copie.is_some() || d.depuis.is_some() || d.avant.is_some()) {
             return Err("`annuler` va seul : il remet le volume d'avant".into());
         }
         Ok(d)
@@ -165,6 +166,7 @@ pub(crate) async fn open(
         copie: d.copie,
         depuis: d.depuis,
         annuler: d.annuler,
+        avant: d.avant,
     };
     let (reply, answer) = oneshot::channel();
     // Hors de cette requête : même si le poste part, la fin est inscrite.
@@ -186,7 +188,8 @@ async fn run(
 ) {
     let k = r.service.clone();
     let cible = k.to_string();
-    let details = json!({ "copie": r.copie, "depuis": r.depuis, "annuler": r.annuler });
+    let details =
+        json!({ "copie": r.copie, "depuis": r.depuis, "annuler": r.annuler, "avant": r.avant });
     if let Err(e) = commit(&ctx, &id, ACTION, &cible, Outcome::Ok, Some(details)).await {
         let _ = reply.send(unavailable(&e));
         return;
@@ -359,10 +362,12 @@ pub(crate) fn unsaved(ctx: &ApiContext, state: &Store, s: &ServiceSpec) -> Vec<D
     if let Some((machine, loin)) = vers_ailleurs(state, &placement, s) {
         dits.extend(loin.into_iter().map(|(disque, la)| {
             let msg = format!(
-                "`vers` : le disque « {disque} » est sur « {la} », et `{}` tourne sur « {machine} » : rien n'y sera copié",
+                "`vers` : le disque « {disque} » est sur « {la} », qui n'est pas dans le cluster : `{}` n'y sera pas copié",
                 s.name
             );
-            let aide = format!("citez un disque de « {machine} » ; `ruche disque` les montre");
+            let aide = format!(
+                "citez un disque de « {machine} » ou d'une machine que `ruche node` montre ; `ruche disque` les montre"
+            );
             Diagnostic::warning("W0248", msg).help(aide)
         }));
     }

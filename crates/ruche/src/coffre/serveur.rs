@@ -52,7 +52,9 @@ use serde_json::json;
 use super::etat::secondes;
 use super::generation::{self, Lue};
 use super::machine::{MACHINE, Reglages, Relue, relire};
-use super::processus::{Disque, GENERATION, Illisibles, Mission, Nouvelle, Ordre, Ouvrir, Usage};
+use super::processus::{
+    Disque, GENERATION, Illisibles, Mission, Nouvelle, Ordre, Ouvrir, Tenir, Usage,
+};
 use super::restaurer::{SANS_VERROU, choisir, du_futur, jusque, lister};
 use super::service::{
     BATTEMENT, Delais, Enfant, Lanceur, disques, interne, nom_depot, refus, tube,
@@ -361,10 +363,14 @@ async fn ouvrir(
         volumes: vec![],
         donnees: vec![],
         battement: BATTEMENT,
+        loin: None,
+        tenir: Tenir::default(),
     };
     // Seul à le lire, ici.
     let tour = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
-    let mut e = lanceur.lancer(mission, tube, tour, delais.reponse).await?;
+    let mut e = lanceur
+        .lancer(mission, tube, None, tour, delais.reponse)
+        .await?;
     match e.lire().await {
         Ok(Nouvelle::Disque) => e.muet = delais.muet,
         r => return Err(refus(r)),

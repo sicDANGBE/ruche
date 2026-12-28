@@ -26,7 +26,6 @@ use ruche_coffre::{Instantane, NonCopie};
 use ruche_config::{DisqueSpec, Genre, Kind, Lieu, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, human};
 use ruche_debug::trame::Trame;
-use ruche_state::Store;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
@@ -34,7 +33,9 @@ use tokio::sync::{mpsc, watch};
 use super::etat::{Compte, Essai, Suivi, interrompue, secondes};
 use super::horaire::Prevue;
 use super::machine::MACHINE;
-use super::processus::{Disque, Illisibles, Mission, Nouvelle, Ordre, Ouvrir, Revenu, Usage};
+use super::processus::{
+    But, Disque, Illisibles, Mission, Nouvelle, Ordre, Ouvrir, Revenu, Tenir, Usage,
+};
 use super::reprise::{self, Echange, Garde, Gardee, Issue, Lieux, Neufs, Reprise, nom};
 use super::serveur::Source;
 use super::service::{
@@ -286,6 +287,8 @@ pub(super) struct Depuis {
     /// Son disque.
     pub(super) disque: DisqueSpec,
     pub(super) depot: Ou,
+    /// Sur le disque d'une autre machine : tel qu'il était à cette heure, en secondes Unix.
+    pub(super) avant: Option<u64>,
 }
 
 /// Quel dépôt de ce disque.
@@ -680,7 +683,7 @@ impl Coffre {
             return self.revenir(&s, poste, &mut coupure, &place).await;
         }
         let (candidats, pannes) = self.candidats(&s, r, poste, &mut coupure).await?;
-        let prete = self.preparer(&s, r, candidats, None, poste, &mut coupure);
+        let prete = self.preparer(&s, r, candidats, r.avant, poste, &mut coupure);
         let mut prete = prete.await?;
         prete.alertes.extend(pannes);
         self.accorder(&s, prete, poste, &mut coupure, &place).await
@@ -723,11 +726,13 @@ impl Coffre {
         for (disque, date) in disques {
             let nom_disque = disque.name.clone();
             let autres = async { Ok(self.anciens(&disque).await) };
-            let (autres, panne) = coupure.sous(autres).await?;
+            let (mut autres, panne) = coupure.sous(autres).await?;
+            autres.iter_mut().for_each(|d| d.avant = r.avant);
             pannes.extend(panne.map(|e| format!("disque « {nom_disque} » : {}", e.texte)));
             let ici = Depuis {
                 disque,
                 depot: Ou::Ici,
+                avant: r.avant,
             };
             if simple || date.is_some() {
                 premiers.push((ici, date));
@@ -803,27 +808,10 @@ impl Coffre {
         }
     }
 
-    /// Refuse un disque d'une autre machine du cluster.
-    fn branche_ici(&self, state: &Store, d: &DisqueSpec, ici: u64) -> Result<(), Echec> {
-        let Lieu::Vm { machine, .. } = &d.lieu;
-        match self.state.en_cluster() && machine.as_str() != nom_machine(state, ici) {
-            true => Err(Echec::new(
-                "R1720",
-                format!(
-                    "le disque « {} » est sur la machine « {machine} » : lire celui d'une autre machine n'est pas encore possible",
-                    d.name
-                ),
-            )),
-            false => Ok(()),
-        }
-    }
-
     /// Le dépôt de cette machine sur ce disque, d'après sa fiche.
     fn depot_d_ici(&self, d: &DisqueSpec, ici: u64) -> Result<Source, Echec> {
         let Lieu::Vm { dossier, .. } = &d.lieu;
-        let state = self.state.read();
-        self.branche_ici(&state, d, ici)?;
-        let fiche = Fiche::lire(&state, &d.name);
+        let fiche = Fiche::de(&self.state.read(), d, ici);
         match fiche.id {
             Some(id) if fiche.machine == ici => Ok(Source {
                 dossier: dossier.into(),
@@ -848,20 +836,15 @@ impl Coffre {
         let Ok(ici) = self.ici_id() else {
             return (vec![], None);
         };
-        let (mut numeros, dernier, la) = {
+        let (mut numeros, dernier) = {
             let state = self.state.read();
-            let fiche = Fiche::lire(&state, &d.name);
+            let fiche = Fiche::de(&state, d, ici);
             // Pas encore de copie sous la clé neuve : c'est encore lui, `Ou::Ici`.
             let sien = fiche.id.is_some() && fiche.machine == ici;
-            let la = self.branche_ici(&state, d, ici);
             let connus = keyring::anciens_depots(&state, ici);
-            (connus, sien.then_some(fiche.numero), la)
+            (connus, sien.then_some(fiche.numero))
         };
-        let presents = match la {
-            Ok(()) => self.presents(d, ici).await,
-            Err(e) => Err(e),
-        };
-        let panne = match presents {
+        let panne = match self.presents(d, ici).await {
             Ok(n) => {
                 numeros.extend(n);
                 None
@@ -875,6 +858,7 @@ impl Coffre {
         let anciens = numeros.into_iter().map(|n| Depuis {
             disque: d.clone(),
             depot: Ou::Ancien(n),
+            avant: None,
         });
         (anciens.collect(), panne)
     }
@@ -937,8 +921,22 @@ impl Coffre {
                 }
             }
         };
+        let voisine = match &depuis.depot {
+            // Son dossier est sur cette machine.
+            Ou::Serveur(_) => None,
+            Ou::Ici | Ou::Ancien(_) => self.voisine(&self.state.read(), d)?,
+        };
         let appel = self.menages.ecarter(d.name.as_str()).await;
         let tour = self.file(&format!("lecture {}", d.name)).lock_owned().await;
+        let porte = match &voisine {
+            Some(h) => {
+                let but = depuis.avant.map_or(But::Lire, But::Avant);
+                let muet = self.delais.muet;
+                let vers = self.ouvrir_loin(h, &d.name, source.numero, but, muet);
+                Some(vers.await?)
+            }
+            None => None,
+        };
         let mission = Mission {
             usage,
             cgroup: None,
@@ -954,9 +952,10 @@ impl Coffre {
             volumes,
             donnees: vec![],
             battement: BATTEMENT.min(self.delais.muet / 5),
+            loin: None,
+            tenir: Tenir::default(),
         };
-        let reponse = self.delais.reponse;
-        let mut e = self.lanceur.lancer(mission, tube, tour, reponse).await?;
+        let mut e = self.lancer_vers(porte, mission, tube, tour).await?;
         e.appel = Some(appel);
         match e.lire().await {
             Ok(Nouvelle::Disque) => e.muet = self.delais.muet,
@@ -982,6 +981,12 @@ impl Coffre {
         match e.lire().await {
             Ok(Nouvelle::Pret(_)) => Ok(e),
             r => match refus(r) {
+                x if x.code == "R1703" && voisine.is_some() && depuis.avant.is_some() => {
+                    Err(Echec::new(
+                        "R1726",
+                        format!("rien n'était encore arrivé sur « {} » à cette date", d.name),
+                    ))
+                }
                 x if x.code == "R1703" && !sur => Err(cle_fermee()),
                 // Son dossier est là : ce n'est plus « pas sur ce disque ».
                 x if x.code == "R1703" && depuis.depot.ancien() => Err(Echec::new(
@@ -1013,6 +1018,7 @@ impl Coffre {
         let ici = Depuis {
             disque: d.clone(),
             depot: Ou::Ici,
+            avant: None,
         };
         let (mut l, mut manque) = (Lues::default(), None);
         match self.copies(&ici, service).await {
@@ -1160,7 +1166,10 @@ impl Coffre {
             let essai = async {
                 let (copies, abimees) = coupure.sous(self.copies(&depuis, &service)).await?;
                 illisibles.push((d.name.clone(), abimees));
-                let copies = jusque(copies, avant);
+                // Chez une autre machine, l'heure d'arrivée a déjà trié, à son horloge.
+                let trie = depuis.avant.is_some()
+                    && self.voisine(&self.state.read(), &depuis.disque)?.is_some();
+                let copies = jusque(copies, avant.filter(|_| !trie));
                 let (copie, complete) = choisir(copies, r.copie.as_deref())?;
                 visee = Some(copie.date);
                 let choisie = Choisie {
@@ -2148,6 +2157,7 @@ impl Coffre {
             copie: None,
             depuis: None,
             annuler: false,
+            avant: None,
         };
         let disques = self.service(k).and_then(|s| self.ou_chercher(&s, &r));
         let disques: Vec<DisqueSpec> = match disques {

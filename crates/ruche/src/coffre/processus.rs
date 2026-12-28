@@ -28,7 +28,7 @@
 //! ferme, le démon est mort ou n'en veut plus : le processus s'arrête.
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, IoSliceMut, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,10 @@ use ruche_coffre::{
 use ruche_runtime::coffre::{DEPOT, VOLUMES, Vue, enfermer, preparer, tube};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -50,7 +54,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::generation::{self, Lue};
 use super::service::nom_depot;
 use super::veille::{Battement, Surveille};
-use super::{Echec, cle, lecture, menage};
+use super::{Echec, cle, lecture, menage, recevoir};
 
 /// Numéro de génération, à la racine du dépôt.
 pub const GENERATION: &str = "ruche.generation";
@@ -76,6 +80,43 @@ pub enum Usage {
     Rendre,
     /// Dire quels dépôts de cette machine sont sur le disque, sans en ouvrir un.
     Chercher(u64),
+    /// Tenir le dépôt d'une autre machine, qui y vient pour cela.
+    Recevoir(But),
+}
+
+/// Ce qu'une machine vient faire dans le dépôt qu'une autre tient pour elle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum But {
+    /// Copier.
+    Copier,
+    /// Jeter ses vieilles copies.
+    Menage,
+    /// Relire.
+    Lire,
+    /// Relire le dépôt tel qu'il était à cette heure, en secondes Unix.
+    Avant(u64),
+}
+
+/// Le dépôt est chez une autre machine. Le canal qui y mène suit la mission.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Loin {
+    /// Temps laissé à un lien coupé pour revenir.
+    pub patience: Duration,
+    /// Le dépôt est montré tel qu'il était : rien ne s'y écrit.
+    pub fige: bool,
+}
+
+/// Règles de qui tient le dépôt d'une autre machine.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Tenir {
+    /// Numéro de cette visite, pour ce démon.
+    pub numero: u64,
+    /// Part du disque qu'elle peut occuper, en centièmes.
+    pub part: u64,
+    /// Jours comptés par la corbeille de ce dépôt.
+    pub jours: ruche_coffre::Calendrier,
+    /// Vider ce qui a fait son temps dans la corbeille.
+    pub vider: bool,
 }
 
 /// Première trame : de quoi préparer l'enfermement. Aucun secret.
@@ -93,6 +134,10 @@ pub struct Mission {
     pub donnees: Vec<PathBuf>,
     /// Entre deux Avance.
     pub battement: Duration,
+    /// Le dépôt est chez une autre machine.
+    pub loin: Option<Loin>,
+    /// Pour [`Usage::Recevoir`].
+    pub tenir: Tenir,
 }
 
 impl Mission {
@@ -105,9 +150,11 @@ impl Mission {
     /// Ouvre le dossier du dépôt, créé au besoin si on vient y copier.
     pub fn ouvrir(&self) -> Result<OwnedFd, Echec> {
         match self.usage {
-            Usage::Copier => self.disque.ouvrir(&self.a_part()),
-            Usage::Menage => self.disque.nettoyer(),
-            Usage::Lire | Usage::Rendre | Usage::Chercher(_) => self.disque.relire(),
+            Usage::Copier | Usage::Recevoir(But::Copier) => self.disque.ouvrir(&self.a_part()),
+            Usage::Menage | Usage::Recevoir(But::Menage) => self.disque.nettoyer(),
+            Usage::Lire | Usage::Rendre | Usage::Chercher(_) | Usage::Recevoir(_) => {
+                self.disque.relire()
+            }
         }
     }
 }
@@ -224,8 +271,11 @@ pub enum Nouvelle {
     Pret(String),
     /// La copie est écrite.
     Fini(Box<Instantane>),
-    /// Jours comptés par le ménage, à garder pour le suivant.
+    /// Jours comptés par le ménage, ou par la corbeille d'une autre machine, à garder pour
+    /// le suivant.
     Jours(ruche_coffre::Calendrier),
+    /// L'autre machine s'en est allée ; ce qu'elle a déposé.
+    Recu(ruche_coffre::Recu),
     /// Le ménage est fait.
     Menage(Box<menage::Range>),
     /// Contenu de `ruche.cle`, vide s'il est absent ou trop long.
@@ -331,7 +381,7 @@ impl Voix {
     }
 }
 
-fn dire(mut canal: &UnixStream, n: &Nouvelle) -> Result<(), Echec> {
+pub(super) fn dire(mut canal: &UnixStream, n: &Nouvelle) -> Result<(), Echec> {
     let t = trame(n).and_then(|t| canal.write_all(&t));
     t.map_err(interne)
 }
@@ -361,7 +411,18 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
     if let Usage::Chercher(machine) = m.usage {
         return chercher(canal, &m, machine);
     }
-    let depot = m.ouvrir()?;
+    let prise = match m.loin.is_some() || matches!(m.usage, Usage::Recevoir(_)) {
+        true => Some(recevoir_prise(canal).map_err(interne)?),
+        false => None,
+    };
+    let depot = match m.loin {
+        Some(_) => None,
+        None => Some(m.ouvrir()?),
+    };
+    let tenu = match m.usage {
+        Usage::Recevoir(but) => Some(recevoir::avant(canal, &m, but)?),
+        _ => None,
+    };
     let noms = m.volumes.iter();
     let place = Place {
         usage: m.usage,
@@ -373,6 +434,8 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
         tube: tube().ok(),
         battement: m.battement,
         coupe: || std::process::exit(1),
+        loin: prise.map(|p| (p, m.loin.unwrap_or_default())),
+        tenu,
     };
     let vue = Vue {
         depot,
@@ -383,6 +446,40 @@ fn mener(canal: &UnixStream) -> Result<(), Echec> {
     servir(canal, place)
 }
 
+/// Donne un canal à l'autre bout de `canal`.
+pub(super) fn passer_prise(canal: impl AsFd, prise: impl AsFd) -> io::Result<()> {
+    let mut place = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut avec = SendAncillaryBuffer::new(&mut place);
+    let fds = [prise.as_fd()];
+    avec.push(SendAncillaryMessage::ScmRights(&fds));
+    // Un octet au moins doit partir avec.
+    let n = sendmsg(canal, &[IoSlice::new(&[0])], &mut avec, SendFlags::NOSIGNAL)?;
+    match n {
+        1 => Ok(()),
+        _ => Err(io::ErrorKind::WriteZero.into()),
+    }
+}
+
+/// Le canal que [`passer_prise`] a donné.
+pub(super) fn recevoir_prise(canal: &UnixStream) -> io::Result<UnixStream> {
+    let mut place = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut avec = RecvAncillaryBuffer::new(&mut place);
+    let mut octet = [0];
+    recvmsg(
+        canal,
+        &mut [IoSliceMut::new(&mut octet)],
+        &mut avec,
+        RecvFlags::CMSG_CLOEXEC,
+    )?;
+    let recus = avec.drain().find_map(|m| match m {
+        RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+        _ => None,
+    });
+    recus
+        .map(UnixStream::from)
+        .ok_or_else(|| io::Error::other("canal absent"))
+}
+
 /// Répond à [`Usage::Chercher`] : seuls des noms de dossiers sont lus.
 pub fn chercher(canal: &UnixStream, m: &Mission, machine: u64) -> Result<(), Echec> {
     let siens = m.disque.racine().and_then(|r| presents(&r, machine));
@@ -391,7 +488,7 @@ pub fn chercher(canal: &UnixStream, m: &Mission, machine: u64) -> Result<(), Ech
 }
 
 /// Numéros des dépôts d'une machine sur ce disque, du plus récent au plus ancien.
-fn presents(racine: &OwnedFd, machine: u64) -> rustix::io::Result<Vec<u64>> {
+pub(super) fn presents(racine: &OwnedFd, machine: u64) -> rustix::io::Result<Vec<u64>> {
     let mut siens = vec![];
     for e in rustix::fs::Dir::read_from(racine)? {
         let e = e?;
@@ -421,12 +518,12 @@ fn remplacee(disque: &str, n: u64, ici: u64) -> Echec {
 }
 
 impl Disque {
-    fn racine(&self) -> rustix::io::Result<OwnedFd> {
+    pub(super) fn racine(&self) -> rustix::io::Result<OwnedFd> {
         let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC;
         rustix::fs::open(&self.dossier, flags, Mode::empty())
     }
 
-    fn injoignable(&self, e: rustix::io::Errno) -> Echec {
+    pub(super) fn injoignable(&self, e: rustix::io::Errno) -> Echec {
         let ou = self.dossier.display();
         Echec::new(
             "R1720",
@@ -563,6 +660,10 @@ pub struct Place {
     pub battement: Duration,
     /// Le démon ne répond plus.
     pub coupe: fn(),
+    /// Canal vers l'autre machine : celle qui tient le dépôt, ou celle qui y écrit.
+    pub loin: Option<(UnixStream, Loin)>,
+    /// Pour [`Usage::Recevoir`].
+    pub tenu: Option<recevoir::Tenu>,
 }
 
 /// Ouvre le dépôt, copie ou relit, et rend compte.
@@ -579,6 +680,7 @@ pub fn servir(canal: &UnixStream, place: Place) -> Result<(), Echec> {
         Usage::Lire | Usage::Rendre | Usage::Chercher(_) => {
             lecture::servir(canal, place, &voix, &battement)
         }
+        Usage::Recevoir(_) => recevoir::servir(canal, place, &voix, &battement),
     }
 }
 
@@ -591,7 +693,7 @@ fn servir_copie(
     let Ordre::Ouvrir(ouvrir) = lire(canal).map_err(interne)? else {
         return Err(interne("ordre inattendu"));
     };
-    let mut depot = ouvrir_depot(&place, &ouvrir, battement)?;
+    let (mut depot, _) = ouvrir_depot(&place, &ouvrir, battement)?;
     drop(ouvrir);
     voix.dire(&Nouvelle::Pret(depot.id().to_owned()))?;
     let Ordre::Copier(c) = lire(canal).map_err(interne)? else {
@@ -615,9 +717,13 @@ type Verdicts = Receiver<(Result<(), String>, Instant)>;
 
 /// Ouvre le dépôt ou le crée, puis met à jour nos deux fichiers. Rien n'est
 /// écrit dans un dépôt qui n'est pas le nôtre.
-pub(super) fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<Depot, Echec> {
-    let rate = |e: io::Error| Echec::new("R1723", format!("disque « {} » : {e}", place.nom));
-    let support = Arc::new(Surveille::ouvrir(&place.depot, b).map_err(rate)?);
+pub(super) fn ouvrir_depot(
+    place: &Place,
+    o: &Ouvrir,
+    b: &Battement,
+) -> Result<(Depot, Arc<Surveille>), Echec> {
+    let rate = |e| rate(&place.nom, e);
+    let support = Arc::new(Surveille::ouvrir(place, b).map_err(rate)?);
     let ouvert = match Depot::ouvrir(support.clone(), &o.mot_de_passe) {
         Err(CoffreError::Absent) if o.attendu.is_none() => {
             Depot::creer(support.clone(), &o.mot_de_passe)
@@ -664,7 +770,31 @@ pub(super) fn ouvrir_depot(place: &Place, o: &Ouvrir, b: &Battement) -> Result<D
     if lire_petit(&support, cle::FICHIER).map_err(rate)?.as_deref() != Some(&o.cle[..]) {
         support.ecrire(cle::FICHIER, &o.cle).map_err(rate)?;
     }
-    Ok(depot)
+    Ok((depot, support))
+}
+
+/// Un de nos fichiers ne se lit ou ne s'écrit pas.
+pub(super) fn rate(disque: &str, e: io::Error) -> Echec {
+    match e.kind() {
+        io::ErrorKind::NotConnected => coupe(&e),
+        _ => Echec::new("R1723", format!("disque « {disque} » : {e}")),
+    }
+}
+
+/// Le lien avec la machine qui tient le dépôt n'est pas revenu à temps.
+fn coupe(e: &io::Error) -> Echec {
+    Echec::new("R1742", e.to_string())
+}
+
+/// De même, si c'est la cause de cette erreur.
+pub(super) fn coupure(e: &CoffreError) -> Option<Echec> {
+    match e {
+        CoffreError::Support { cause, .. } if cause.kind() == io::ErrorKind::NotConnected => {
+            Some(coupe(cause))
+        }
+        CoffreError::Contenu { cause, .. } => coupure(cause),
+        _ => None,
+    }
 }
 
 /// `ruche.generation` n'est pas un numéro de Ruche.
@@ -686,6 +816,9 @@ pub(super) fn lire_petit(s: &Surveille, nom: &str) -> io::Result<Option<Vec<u8>>
 }
 
 fn echec_depot(e: &CoffreError) -> Echec {
+    if let Some(c) = coupure(e) {
+        return c;
+    }
     let texte = match e {
         CoffreError::Lecture { cause, .. } => format!("un volume ne se lit pas ({cause})"),
         CoffreError::DossierAbsent(_)

@@ -269,7 +269,7 @@ impl Coffre {
         // Lus avant d'ouvrir l'état : ils le lisent eux-mêmes.
         let siens = match self.state.est_temoin() {
             true => vec![],
-            false => self.disques_ici(),
+            false => self.disques_a_nous(),
         };
         for d in siens.into_iter().filter_map(|(_, d)| d) {
             if let Some(q) = d.quand {
@@ -432,13 +432,16 @@ impl Coffre {
         self.enchainer(&services, Some(dus), &mut fini).await;
     }
 
-    /// Disques de cette machine où l'état part avec ce passage : ceux où va quelque chose.
+    /// Disques de cette machine, et ceux que ses services nomment, où l'état part avec ce passage : ceux où va quelque chose.
     pub(super) fn vers_l_etat(&self, dus: &Dus) -> BTreeSet<String> {
         if self.state.est_temoin() {
             return BTreeSet::new();
         }
         let touches: BTreeSet<&String> = dus.values().flat_map(BTreeMap::keys).collect();
-        let siens = self.disques_ici().into_iter().map(|(n, _)| n.to_string());
+        let siens = self
+            .disques_a_nous()
+            .into_iter()
+            .map(|(n, _)| n.to_string());
         siens.filter(|n| touches.contains(n)).collect()
     }
 

@@ -438,6 +438,11 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     if o.containers {
         ruche_runtime::coffre::Enclos::balayer(&o.cgroup).await;
     }
+    // Les faibles : chacun tient l'autre.
+    let route: std::sync::Weak<crate::cluster::Cluster> = Arc::downgrade(&cluster);
+    coffre.relier(route);
+    let receveur: std::sync::Weak<Coffre> = Arc::downgrade(&coffre);
+    cluster.confier_copies(receveur);
 
     let disques = Arc::new(Mesureur::new(
         state.clone(),

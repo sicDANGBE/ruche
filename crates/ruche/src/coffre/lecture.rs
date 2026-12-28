@@ -22,8 +22,8 @@ use ruche_coffre::{CoffreError, Depot};
 
 use super::etat::secondes;
 use super::processus::{
-    EXPORT, Illisibles, Nouvelle, Ordre, Ouvrir, Place, Revenu, Voix, interne, lire, lire_petit,
-    mauvais_disque,
+    EXPORT, Illisibles, Nouvelle, Ordre, Ouvrir, Place, Revenu, Voix, coupure, interne, lire,
+    lire_petit, mauvais_disque, rate,
 };
 use super::veille::{Battement, Surveille};
 use super::{Echec, cle};
@@ -40,8 +40,8 @@ pub(super) fn servir(
     voix: &Voix,
     battement: &Battement,
 ) -> Result<(), Echec> {
-    let rate = |e: io::Error| Echec::new("R1723", format!("disque « {} » : {e}", place.nom));
-    let support = Arc::new(Surveille::ouvrir(&place.depot, battement).map_err(rate)?);
+    let rate = |e| rate(&place.nom, e);
+    let support = Arc::new(Surveille::ouvrir(&place, battement).map_err(rate)?);
     let cle = lire_petit(&support, cle::FICHIER).map_err(rate)?;
     voix.dire(&Nouvelle::Cle(cle.unwrap_or_default()))?;
     let Ordre::Ouvrir(ouvrir) = lire(canal).map_err(interne)? else {
@@ -125,6 +125,9 @@ fn ouvrir_depot(support: Arc<Surveille>, o: &Ouvrir, nom: &str) -> Result<Depot,
 
 /// Ce qui empêche de relire. Un nom de fichier n'est que dans le détail.
 fn echec(e: &CoffreError) -> Echec {
+    if let Some(c) = coupure(e) {
+        return c;
+    }
     let texte = match e {
         CoffreError::Annule => return super::restaurer::arretee(),
         CoffreError::CopieAbsente(_) => return Echec::new("R1726", e.to_string()),
