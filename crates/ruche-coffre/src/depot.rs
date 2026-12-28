@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use zstd::zstd_safe::compress_bound;
 
 use crate::chiffre::{Cles, SURPOIDS, hasard};
-use crate::corbeille::{self, Etat};
+use crate::corbeille;
 use crate::fichier::{MAX_PETIT, NIVEAU, lu, noms, ranger, relire, sur};
 use crate::index::{Index, Place};
 use crate::paquet::{Paquet, TAILLE, chemin};
@@ -279,8 +279,8 @@ impl Depot {
     pub(crate) fn controler_paquets(&mut self) -> Result<usize, CoffreError> {
         self.verrouiller()?;
         // Ce qu'un ménage n'a pas su lire se renvoie aussi.
-        if let Ok((etat, _)) = Etat::lire(&*self.support, &self.cles) {
-            for (id, sorte, place) in self.index.retrouver(&etat.mauvais) {
+        if let Ok((connus, _)) = corbeille::lire_mauvais(&*self.support, &self.cles) {
+            for (id, sorte, place) in self.index.retrouver(&connus) {
                 self.index.noter_mauvais(id, sorte, place.paquet);
             }
         }

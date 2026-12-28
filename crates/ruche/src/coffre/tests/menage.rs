@@ -312,11 +312,16 @@ async fn killed_cleanup_never_blocks_the_next_copy() {
         let mut vole = None;
         // Le ménage du démon a pu commencer : attendre qu'il finisse.
         while vole.is_none() {
-            let _ = depot.menage(&tri, bornes, &mut || {
-                let f = std::fs::read_dir(&locks).unwrap().next().unwrap().unwrap();
-                vole.get_or_insert((f.path(), std::fs::read(f.path()).unwrap()));
-                std::ops::ControlFlow::Break(())
-            });
+            let _ = depot.menage(
+                &tri,
+                bornes,
+                (&mut Default::default(), &mut |_| ()),
+                &mut || {
+                    let f = std::fs::read_dir(&locks).unwrap().next().unwrap().unwrap();
+                    vole.get_or_insert((f.path(), std::fs::read(f.path()).unwrap()));
+                    std::ops::ControlFlow::Break(())
+                },
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let (ou, quoi) = vole.unwrap();
@@ -372,10 +377,20 @@ async fn damaged_data_is_told_until_a_copy_heals_it() {
     drop(appel);
     let dit = e.attendre_note("R1741").await;
     assert!(dit.contains("lancer site -n m"), "{dit}");
-    assert!(e.coffre.alertes()["m/site"][0].contains("abîmées"));
     assert_eq!(e.combien().await, 2);
-    // Le ménage refait après cette copie voit qu'elle a tout renvoyé.
+    // Ce qu'on accepterait : combien de blocs, et dans quelles copies.
+    let lignes = e.coffre.tableau();
+    let vues = lignes.iter().find_map(|l| l["copies"][0].get("a_accepter"));
+    let vues = vues.unwrap()[0].as_str().unwrap().to_owned();
+    assert!(vues.contains(" bloc(s) abîmé(s) (liste "), "{vues}");
+    for i in &e.ouvrir().await.instantanes().unwrap().instantanes {
+        assert!(vues.contains(&i.id.to_string()[..8]), "{vues}");
+    }
+    // Cette copie renvoie tout. Le ménage d'après, un autre jour, le voit.
     e.copier("site").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(e.combien().await, 3, "pas un ménage par copie");
+    e.coffre.demander_menage(&"coffre".parse().unwrap(), true);
     e.attendre_combien(1).await;
     for _ in 0..100 {
         if e.dit() == "null" {
@@ -422,4 +437,72 @@ async fn status_tells_what_lasts() {
     assert!(pannes("coffre", petite("m/site")).is_empty());
     let dit = pannes("coffre", petite("ruche/machine"));
     assert!(dit[0].contains("accepter machine -n ruche"), "{dit:?}");
+}
+
+/// Renoncer à des blocs abîmés ne vaut que pour eux, et que pour ce qui a été montré.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_blocks_shown_are_given_up() {
+    let mut e = Essais::avec_menage().await;
+    let bloc = |n: u8| ruche_coffre::Empreinte::de(&[n]);
+    let range = |blocs: &[u8]| super::super::menage::Range {
+        abimes: vec![super::super::menage::Abimee {
+            service: "m/site".into(),
+            blocs: blocs.iter().map(|n| bloc(*n)).collect(),
+            copies: vec![("1bac5920".into(), 0)],
+        }],
+        ..Default::default()
+    };
+    let site = cle_de("site");
+    let vues = |e: &Essais| -> Vec<String> {
+        let mut l =
+            [serde_json::json!({ "service": "m/site", "copies": [{ "disque": "coffre" }] })];
+        e.coffre.ajouter_menage(&mut l);
+        serde_json::from_value(l[0]["copies"][0]["a_accepter"].clone()).unwrap_or_default()
+    };
+    e.coffre.menage_fini("coffre", Ok(range(&[1, 2])));
+    let avant = vues(&e);
+    assert!(avant[0].contains("2 bloc") && avant[0].contains("1bac5920 du 1970-01-01"));
+    // Autant de blocs, mais pas les mêmes.
+    e.coffre.menage_fini("coffre", Ok(range(&[1, 3])));
+    assert!(e.coffre.accepter_petite(&site, &avant).is_err());
+    e.coffre.accepter_petite(&site, &vues(&e)).unwrap();
+    assert!(e.coffre.alertes().is_empty());
+    // Le même ménage finit après l'accord ; puis un bloc de plus s'abîme.
+    e.coffre.menage_fini("coffre", Ok(range(&[1, 3])));
+    assert!(e.coffre.alertes().is_empty());
+    e.coffre = e.presse();
+    e.coffre.menage_fini("coffre", Ok(range(&[1, 3, 4])));
+    assert!(vues(&e)[0].contains("1 bloc"), "{:?}", vues(&e));
+
+    // Ceux de copies que Ruche ne trie pas : dit, sans alerte ni rien à accepter.
+    let mut ailleurs = range(&[5]);
+    ailleurs.abimes[0].service.clear();
+    e.coffre.menage_fini("coffre", Ok(ailleurs));
+    assert!(e.coffre.alertes().is_empty() && vues(&e).is_empty());
+    assert!(Sauvegardes::menage(&*e.coffre).is_empty());
+}
+
+/// Accepté pendant que l'horloge avançait, puis l'heure corrigée : l'alerte reste, et
+/// s'accepte de nouveau.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn future_acceptance_can_be_made_again() {
+    let mut e = Essais::avec_menage().await;
+    let demain = SystemTime::now() + JOUR * 400;
+    let demain = demain.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let notes = serde_json::json!({ "coffre": { "acceptes": { "m/site": demain.as_secs() } } });
+    let octets = serde_json::to_vec(&notes).unwrap();
+    e.local.ecrire("coffre/menage", &octets).unwrap();
+    e.coffre = e.presse();
+    e.fichiers("site", "").await;
+    let appel = e.coffre.menages.appeler("coffre");
+    e.copier("site").await.unwrap();
+    e.vieilles("site", &[(3, 1000); 10]).await;
+    drop(appel);
+    e.attendre_note("accepter site -n m").await;
+    assert_eq!(e.combien().await, 11);
+    let lignes = e.coffre.tableau();
+    let vues = lignes.iter().find_map(|l| l["copies"][0].get("a_accepter"));
+    let vues: Vec<String> = serde_json::from_value(vues.unwrap().clone()).unwrap();
+    e.coffre.accepter_petite(&cle_de("site"), &vues).unwrap();
+    e.attendre_combien(2).await;
 }

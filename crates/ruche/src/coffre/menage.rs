@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ruche_coffre::{Bilan, Bornes, CoffreError, Regle};
+use ruche_coffre::{Abime, Bilan, Bornes, Calendrier, CoffreError, Empreinte, Regle};
 use ruche_config::{DisqueSpec, Lieu, ObjectKey};
 use ruche_core::{Name, human};
 use ruche_state::Local;
@@ -39,13 +39,15 @@ const SORTIE: Duration = Duration::from_secs(60);
 /// Un ménage remis attend plus longtemps que le premier, et pas sans fin.
 const PLUS_TARD: u32 = 10;
 const ESSAIS: u32 = 30;
-/// Part de la place libre qu'un ménage peut prendre en récrivant.
-const PART: u64 = 4;
-/// Un ménage ne récrit rien sous cette part libre du disque, en centièmes : les anciens
-/// paquets y restent 30 jours, et il faut de la place pour les copies.
-const RESERVE: u64 = 20;
-/// Services rétrécis, et paquets abîmés, dits par ménage.
-const RETRECIS: usize = 200;
+/// Un ménage ne descend jamais sous cette part libre du disque, en centièmes.
+const PLANCHER: u64 = 5;
+/// Ménages pendant lesquels un paquet récrit garde son ancienne place.
+const MENAGES: u64 = 30;
+/// Services rétrécis, et abîmés, dits par ménage.
+const DITS: usize = 200;
+/// Blocs abîmés dits par ménage, tous services ensemble, et retenus une fois acceptés. Ce
+/// qui dépasse se dira une fois le reste réglé.
+const BLOCS: usize = 20_000;
 
 /// Ce qu'il faut pour un ménage.
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,8 +56,10 @@ pub struct Menager {
     pub machine: String,
     /// Petites copies acceptées : service, et heure en secondes Unix.
     pub acceptes: Vec<(String, u64)>,
-    /// Données abîmées auxquelles on renonce : service et paquet.
-    pub renonces: Vec<(String, String)>,
+    /// Blocs abîmés auxquels on renonce, par service.
+    pub renonces: Vec<(String, Empreinte)>,
+    /// Jours comptés jusqu'au dernier ménage de ce dépôt.
+    pub jours: Calendrier,
     /// Passé ce temps, plus rien n'est récrit.
     pub temps: Duration,
 }
@@ -71,6 +75,30 @@ pub struct Petite {
     pub apres: (u64, u64),
 }
 
+/// Blocs abîmés d'un service, et les copies qui s'en servent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Abimee {
+    /// `projet/service` ; vide, des copies faites par un autre programme.
+    pub service: String,
+    /// Blocs illisibles.
+    pub blocs: Vec<Empreinte>,
+    /// Début du numéro de chaque copie touchée, et son heure en secondes Unix.
+    pub copies: Vec<(String, u64)>,
+}
+
+impl From<Abime> for Abimee {
+    fn from(a: Abime) -> Self {
+        let copies = a.copies.iter();
+        Abimee {
+            service: a.service,
+            blocs: a.blocs,
+            copies: copies
+                .map(|(id, d)| (id.to_string()[..8].to_owned(), secondes(*d)))
+                .collect(),
+        }
+    }
+}
+
 /// Ce qu'un ménage a fait. Sans la liste des copies : elle n'a pas de limite.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Range {
@@ -78,8 +106,8 @@ pub struct Range {
     pub copies: u64,
     /// Services laissés tels quels.
     pub petites: Vec<Petite>,
-    /// Paquets abîmés, et les services laissés tels quels à cause d'eux.
-    pub abimes: Vec<(String, Vec<String>)>,
+    /// Services laissés tels quels à cause de blocs abîmés.
+    pub abimes: Vec<Abimee>,
     /// Octets passés à la corbeille, et octets rendus au disque.
     pub ranges: u64,
     pub rendus: u64,
@@ -91,15 +119,21 @@ pub struct Range {
 
 impl From<Bilan> for Range {
     fn from(b: Bilan) -> Self {
-        let petites = b.retrecis.into_iter().take(RETRECIS).map(|r| Petite {
+        let petites = b.retrecis.into_iter().take(DITS).map(|r| Petite {
             service: r.service,
             avant: (secondes(r.avant), r.avant_octets),
             apres: (secondes(r.date), r.octets),
         });
-        let abimes = b.abimes.into_iter().take(RETRECIS);
+        let mut reste = BLOCS;
+        let abimes = b.abimes.into_iter().take(DITS).map(Abimee::from);
+        let abimes = abimes.filter_map(|mut a| {
+            a.blocs.truncate(reste);
+            reste -= a.blocs.len();
+            (!a.blocs.is_empty()).then_some(a)
+        });
         Range {
             copies: b.retires.len() as u64,
-            abimes: abimes.map(|a| (a.paquet, a.services)).collect(),
+            abimes: abimes.collect(),
             petites: petites.collect(),
             ranges: b.octets,
             rendus: b.vides,
@@ -109,10 +143,10 @@ impl From<Bilan> for Range {
     }
 }
 
-/// Ce qu'un ménage peut récrire sur un disque de `total` octets, dont `libre`.
+/// Ce qu'un ménage peut récrire sur un disque de `total` octets, dont `libre`. Même si
+/// chaque jour en prend autant avant que la corbeille ne le rende, il en reste.
 fn a_recrire(libre: u64, total: u64) -> u64 {
-    let reserve = total / 100 * RESERVE;
-    (libre / PART).min(libre.saturating_sub(reserve))
+    libre.saturating_sub(total / 100 * PLANCHER) / MENAGES
 }
 
 /// Fait le ménage, côté processus. Le dépôt doit exister, et être le nôtre.
@@ -159,12 +193,22 @@ pub(super) fn servir(
         temps: m.temps,
         recrits,
     };
+    let mut jours = m.jours;
+    // Perdu, le compte repart de plus loin : rien à attendre.
+    let garder = &mut |c: &Calendrier| {
+        let _ = voix.dire(&Nouvelle::Jours(c.clone()));
+    };
     let tri = depot.a_garder(regle, SystemTime::now());
     let fait = tri.and_then(|tri| {
-        depot.menage(&tri, bornes, &mut || match arret.load(SeqCst) {
-            true => ControlFlow::Break(()),
-            false => ControlFlow::Continue(()),
-        })
+        depot.menage(
+            &tri,
+            bornes,
+            (&mut jours, garder),
+            &mut || match arret.load(SeqCst) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            },
+        )
     });
     let fait = fait.map_err(|e| echec(&e))?;
     voix.dire(&Nouvelle::Menage(Box::new(fait.into())))
@@ -199,10 +243,11 @@ struct Note {
     code: Option<String>,
     depuis: u64,
     petites: Vec<Petite>,
-    /// Service et paquet abîmé.
-    abimes: Vec<(String, String)>,
-    /// Ceux auxquels on a renoncé.
-    renonces: BTreeSet<(String, String)>,
+    abimes: Vec<Abimee>,
+    /// Blocs abîmés auxquels on a renoncé, par service.
+    renonces: BTreeSet<(String, Empreinte)>,
+    /// Jours comptés, et le dépôt où ils l'ont été.
+    jours: (String, Calendrier),
     /// Petites copies acceptées, par service.
     acceptes: BTreeMap<String, u64>,
     /// Taille de la corbeille.
@@ -210,25 +255,50 @@ struct Note {
 }
 
 impl Note {
-    /// Ce qu'il faut dire de chaque service, et que `accepter` lève.
-    fn dites<'a>(&'a self, disque: &'a str) -> impl Iterator<Item = (&'a str, String)> {
+    /// Ce qu'il faut dire de chaque service, et que `accepter` lève. `copies` : les nommer.
+    fn dites<'a>(
+        &'a self,
+        disque: &'a str,
+        copies: bool,
+    ) -> impl Iterator<Item = (&'a str, String)> {
         let petites = self.petites.iter();
         let petites = petites.map(move |p| (&p.service[..], p.dire(disque)));
         let abimes = self.abimes.iter();
-        petites.chain(abimes.map(move |(s, paquet)| (&s[..], abime(s, paquet, disque))))
+        petites.chain(abimes.map(move |a| (&a.service[..], a.dire(disque, copies))))
+    }
+
+    /// Ce qu'il y a à accepter pour ce service.
+    fn a_accepter(&self, disque: &str, service: &str) -> Vec<String> {
+        let siennes = self.dites(disque, true).filter(|(s, _)| *s == service);
+        siennes.map(|(_, dite)| dite).collect()
     }
 }
 
-/// Ce qu'il faut dire d'un service dont des données sont abîmées.
-fn abime(service: &str, paquet: &str, disque: &str) -> String {
-    let (projet, nom) = service.rsplit_once('/').unwrap_or_default();
-    let lancer = match service {
-        MACHINE => String::new(),
-        _ => format!(" {nom} -n {projet}"),
-    };
-    format!(
-        "R1741 : ses copies sur « {disque} » ont des données abîmées (`{paquet}`), ses vieilles copies ne sont plus effacées ; `ruche sauvegarde lancer{lancer}` renvoie ce qu'il a encore, et le ménage suivant le voit ; si l'alerte reste, `ruche sauvegarde accepter {nom} -n {projet}` y renonce"
-    )
+impl Abimee {
+    fn dire(&self, disque: &str, copies: bool) -> String {
+        let (projet, nom) = self.service.rsplit_once('/').unwrap_or_default();
+        let lancer = match &self.service[..] {
+            MACHINE => String::new(),
+            _ => format!(" {nom} -n {projet}"),
+        };
+        // D'autres blocs, même aussi nombreux, donnent une autre phrase.
+        let tous: String = self.blocs.iter().map(Empreinte::to_string).collect();
+        let liste = Empreinte::de(tous.as_bytes()).to_string();
+        let mut dite = format!(
+            "R1741 : {} bloc(s) abîmé(s) (liste {}) dans {} de ses copies sur « {disque} »",
+            self.blocs.len(),
+            &liste[..8],
+            self.copies.len(),
+        );
+        if copies {
+            let nommer = |(id, d): &(String, u64)| format!("{id} du {}", ruche_core::utc(d * 1000));
+            let noms: Vec<_> = self.copies.iter().map(nommer).collect();
+            dite += &format!(" : {}", noms.join(", "));
+        }
+        dite + &format!(
+            " ; ses vieilles copies ne sont plus effacées ; `ruche sauvegarde lancer{lancer}` renvoie ce qu'il a encore, et l'alerte part au ménage du lendemain ; si elle reste, `ruche sauvegarde accepter {nom} -n {projet}` y renonce"
+        )
+    }
 }
 
 /// Ménages de cette machine, par disque.
@@ -321,7 +391,15 @@ impl Menages {
     }
 
     fn changer(&self, disque: &str, f: impl FnOnce(&mut Note)) -> Result<(), String> {
-        let mut notes = tenir(&self.notes);
+        self.changer_dans(&mut tenir(&self.notes), disque, f)
+    }
+
+    fn changer_dans(
+        &self,
+        notes: &mut BTreeMap<String, Note>,
+        disque: &str,
+        f: impl FnOnce(&mut Note),
+    ) -> Result<(), String> {
         let avant = notes.get(disque).cloned().unwrap_or_default();
         let mut note = avant.clone();
         f(&mut note);
@@ -329,7 +407,7 @@ impl Menages {
             return Ok(());
         }
         notes.insert(disque.to_owned(), note);
-        let octets = serde_json::to_vec(&*notes).expect("sérialisation sans échec");
+        let octets = serde_json::to_vec(notes).expect("sérialisation sans échec");
         let ecrit = self.local.ecrire(CLE, &octets);
         ecrit.map_err(|e| {
             ruche_journal::error!("suivi du ménage non enregistré : {e}");
@@ -337,11 +415,54 @@ impl Menages {
         })
     }
 
+    /// Accepte ce qui a été vu de ce service, et rend ses disques. Une alerte arrivée
+    /// entre-temps fait tout refuser.
+    fn accepter(
+        &self,
+        disques: &BTreeSet<String>,
+        nom: &str,
+        vues: &[String],
+    ) -> Result<Vec<String>, Echec> {
+        let mut notes = tenir(&self.notes);
+        let siennes = notes.iter().filter(|(d, _)| disques.contains(*d));
+        let siennes = siennes.map(|(d, n)| (d.clone(), n.a_accepter(d, nom)));
+        let siennes: Vec<_> = siennes.filter(|(_, dites)| !dites.is_empty()).collect();
+        if siennes.is_empty() {
+            return Err(rien(format!(
+                "`{nom}` n'a rien à accepter : au dernier ménage, aucune copie n'a rétréci de plus de moitié, et rien n'était abîmé"
+            )));
+        }
+        if siennes
+            .iter()
+            .any(|(_, d)| d.iter().any(|d| !vues.contains(d)))
+        {
+            return Err(rien(format!(
+                "ce qui est à accepter pour `{nom}` a changé : relisez `ruche sauvegarde`, puis recommencez"
+            )));
+        }
+        for (d, _) in &siennes {
+            let change = self.changer_dans(&mut notes, d, |n| {
+                let petites = n.petites.iter().filter(|p| p.service == nom);
+                if let Some(quand) = petites.map(|p| p.apres.0).max() {
+                    n.acceptes.insert(nom.to_owned(), quand);
+                }
+                n.petites.retain(|p| p.service != nom);
+                for a in n.abimes.extract_if(.., |a| a.service == nom) {
+                    let blocs = a.blocs.into_iter();
+                    n.renonces.extend(blocs.map(|b| (nom.to_owned(), b)));
+                }
+                n.fini = 0;
+            });
+            change.map_err(interne)?;
+        }
+        Ok(siennes.into_iter().map(|(d, _)| d).collect())
+    }
+
     /// Ce qu'il faut dire du ménage de ce disque : pour tous, et par service.
     fn dites(&self, disque: &str) -> (Option<String>, BTreeMap<String, Vec<String>>) {
         let note = self.note(disque);
         let mut services: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (service, dite) in note.dites(disque) {
+        for (service, dite) in note.dites(disque, false) {
             services.entry(service.to_owned()).or_default().push(dite);
         }
         (note.dit, services)
@@ -351,7 +472,7 @@ impl Menages {
     pub(super) fn alertes(&self, disques: &BTreeSet<String>) -> Vec<(String, String)> {
         let notes = tenir(&self.notes);
         let notes = notes.iter().filter(|(d, _)| disques.contains(*d));
-        let toutes = notes.flat_map(|(d, n)| n.dites(d));
+        let toutes = notes.flat_map(|(d, n)| n.dites(d, false));
         toutes.map(|(s, dite)| (s.to_owned(), dite)).collect()
     }
 
@@ -367,7 +488,7 @@ impl Menages {
             if let Some(dit) = n.dit.as_ref().filter(|_| vaut) {
                 pannes.push(format!("ménage des copies sur « {d} » : {dit}"));
             }
-            let siennes = n.dites(d).filter(|(s, _)| *s == MACHINE);
+            let siennes = n.dites(d, false).filter(|(s, _)| *s == MACHINE);
             pannes.extend(siennes.map(|(_, dite)| format!("état de Ruche : {dite}")));
         }
         pannes
@@ -400,12 +521,11 @@ impl Coffre {
         let Some(moi) = self.moi.upgrade() else {
             return;
         };
-        let Note { fini, abimes, .. } = self.menages.note(disque.as_str());
+        let Note { fini, .. } = self.menages.note(disque.as_str());
         let maintenant = secondes(SystemTime::now());
         // Dans le futur, l'heure a été corrigée : elle ne dit plus rien.
         let recent = fini <= maintenant && maintenant - fini < self.delais.menage.as_secs();
-        // Cette copie a peut-être renvoyé ce qui était abîmé.
-        if recent && !plein && abimes.is_empty() {
+        if recent && !plein {
             return;
         }
         if !tenir(&self.menages.demandes).insert(disque.to_string()) {
@@ -455,11 +575,20 @@ impl Coffre {
             Ok(None) => return Fin::Faite,
             Err(e) => return self.menage_fini(nom, Err(e)),
         };
+        let finir = async {
+            loop {
+                match enfant.lire().await {
+                    Ok(Nouvelle::Jours(jours)) => {
+                        // Déjà dit au journal ; au pire la corbeille attend plus longtemps.
+                        let _ = self.menages.changer(nom, |n| n.jours.1 = jours);
+                    }
+                    Ok(Nouvelle::Menage(r)) => return Ok(*r),
+                    r => return Err(refus(r)),
+                }
+            }
+        };
         let fait = tokio::select! {
-            n = enfant.lire() => Some(match n {
-                Ok(Nouvelle::Menage(r)) => Ok(*r),
-                r => Err(refus(r)),
-            }),
+            r = finir => Some(r),
             _ = veulent.wait_for(|n| *n > 0) => None,
             _ = arret.wait_for(|a| *a) => None,
             () = tokio::time::sleep(max) => None,
@@ -522,7 +651,7 @@ impl Coffre {
             mot_de_passe: acces.mot_de_passe.to_string(),
             cle: acces.fichier.clone(),
             generation,
-            attendu: fiche.id,
+            attendu: fiche.id.clone(),
             jeton: e.tenir(&self.jetons),
         });
         e.dire(&ouvrir).await?;
@@ -531,11 +660,20 @@ impl Coffre {
             Ok(Nouvelle::Pret(_)) => {}
             r => return Err(refus(r)),
         }
+        // Un autre dépôt a une autre corbeille.
+        let depot = fiche.id.unwrap_or_default();
+        let change = self.menages.changer(d.name.as_str(), |n| {
+            if n.jours.0 != depot {
+                n.jours = (depot, Calendrier::default());
+            }
+        });
+        change.map_err(interne)?;
         let note = self.menages.note(d.name.as_str());
         let ordre = Ordre::Menage(Menager {
             machine,
             acceptes: note.acceptes.into_iter().collect(),
-            renonces: note.renonces.into_iter().collect(),
+            renonces: note.renonces.into_iter().take(BLOCS).collect(),
+            jours: note.jours.1,
             temps: self.delais.menage_temps,
         });
         e.dire(&ordre).await?;
@@ -558,24 +696,21 @@ impl Coffre {
                 for p in &r.petites {
                     ruche_journal::warn!("{} : {}", p.service, p.dire(disque));
                 }
-                for (p, services) in &r.abimes {
-                    for s in services {
-                        ruche_journal::warn!("{s} : {}", abime(s, p, disque));
-                    }
+                let (siens, ailleurs): (Vec<_>, _) =
+                    r.abimes.iter().partition(|a| !a.service.is_empty());
+                for a in siens {
+                    ruche_journal::warn!("{} : {}", a.service, a.dire(disque, false));
                 }
                 let plein = "ménage des vieilles copies : le disque est plein, une partie attend ; ce qui est retiré rend sa place après 30 jours";
-                let seuls = r.abimes.iter().filter(|(_, s)| s.is_empty());
-                let seuls: Vec<_> = seuls.map(|(p, _)| format!("`{p}`")).collect();
-                if seuls.is_empty() {
-                    (Fin::Faite, r.plein.then(|| plein.to_owned()), None)
-                } else {
-                    let dit = format!(
-                        "R1741 : {} : données abîmées, dont se servent des copies faites par un autre programme ou une autre machine ; `restic find --pack <nom du paquet>` dit lesquelles",
-                        seuls.join(", ")
-                    );
-                    ruche_journal::warn!("« {disque} » : {dit}");
-                    (Fin::Faite, Some(dit), Some("R1741".to_owned()))
-                }
+                // Ruche ne trie pas ces copies : à dire, mais rien à accepter.
+                let ailleurs = ailleurs.first().map(|a: &&Abimee| {
+                    format!(
+                        "des copies faites par un autre programme, ou sous un autre nom de machine, ont {} bloc(s) abîmé(s) ; `restic check --read-data` en dit plus",
+                        a.blocs.len()
+                    )
+                });
+                let dit = r.plein.then(|| plein.to_owned()).or(ailleurs);
+                (Fin::Faite, dit, None)
             }
             // Le démon s'arrête, ou quelqu'un voulait le disque.
             Err(e) if e.code == "R1725" => return Fin::Remise,
@@ -599,12 +734,19 @@ impl Coffre {
                 (n.code, n.depuis) = (code, maintenant);
             }
             if let Ok(r) = r {
-                // Quelqu'un a pu accepter pendant ce temps.
-                let reste = |p: &Petite| n.acceptes.get(&p.service).is_none_or(|a| *a < p.apres.0);
+                // Quelqu'un a pu accepter pendant ce temps. Du futur, l'accord ne vaut
+                // rien : le ménage ne l'a pas suivi non plus.
+                let vaut = |a: &u64, p: &Petite| (p.apres.0..=maintenant).contains(a);
+                let accord = |p: &Petite| n.acceptes.get(&p.service).is_some_and(|a| vaut(a, p));
+                let reste = |p: &Petite| !accord(p);
                 n.petites = r.petites.into_iter().filter(reste).collect();
-                let abimes = r.abimes.into_iter();
-                let abimes = abimes.flat_map(|(p, s)| s.into_iter().map(move |s| (s, p.clone())));
-                n.abimes = abimes.filter(|a| !n.renonces.contains(a)).collect();
+                n.abimes = r.abimes;
+                n.abimes.retain_mut(|a| {
+                    let renonces = &n.renonces;
+                    a.blocs
+                        .retain(|b| !renonces.contains(&(a.service.clone(), *b)));
+                    !a.service.is_empty() && !a.blocs.is_empty()
+                });
                 n.corbeille = r.corbeille;
             }
         });
@@ -621,8 +763,9 @@ impl Coffre {
                 let disque = c["disque"].as_str().unwrap_or_default().to_owned();
                 let (pour_tous, mut petites) = self.menages.dites(&disque);
                 let mut dites = petites.remove(&service).unwrap_or_default();
-                if !dites.is_empty() {
-                    c["a_accepter"] = dites.clone().into();
+                let a_accepter = self.menages.note(&disque).a_accepter(&disque, &service);
+                if !a_accepter.is_empty() {
+                    c["a_accepter"] = a_accepter.into();
                 }
                 if dits.insert(disque) {
                     dites.extend(pour_tous);
@@ -643,42 +786,9 @@ impl Coffre {
         vues: &[String],
     ) -> Result<(), Echec> {
         let nom = super::reprise::nom(service);
-        let mut dites = Vec::new();
-        let mut disques = Vec::new();
-        for d in self.noms_ici() {
-            let siennes = self.menages.dites(&d).1.remove(&nom).unwrap_or_default();
-            if !siennes.is_empty() {
-                disques.push(d);
-                dites.extend(siennes);
-            }
-        }
-        if disques.is_empty() {
-            return Err(rien(format!(
-                "`{nom}` n'a rien à accepter : au dernier ménage, aucune copie n'a rétréci de plus de moitié, et rien n'était abîmé"
-            )));
-        }
-        if dites.iter().any(|d| !vues.contains(d)) {
-            return Err(rien(format!(
-                "ce qui est à accepter pour `{nom}` a changé : relisez `ruche sauvegarde`, puis recommencez"
-            )));
-        }
-        for d in disques {
-            let change = self.menages.changer(&d, |n| {
-                let siennes = n.petites.iter().filter(|p| p.service == nom);
-                if let Some(quand) = siennes.map(|p| p.apres.0).max() {
-                    n.acceptes.insert(nom.clone(), quand);
-                }
-                n.petites.retain(|p| p.service != nom);
-                let abimes = std::mem::take(&mut n.abimes).into_iter();
-                let (siens, autres) = abimes.partition(|(s, _)| *s == nom);
-                n.abimes = autres;
-                n.renonces.extend::<Vec<_>>(siens);
-                n.fini = 0;
-            });
-            change.map_err(interne)?;
-            if let Ok(d) = d.parse() {
-                self.demander_menage(&d, false);
-            }
+        let disques = self.menages.accepter(&self.noms_ici(), &nom, vues)?;
+        for d in disques.iter().filter_map(|d| d.parse().ok()) {
+            self.demander_menage(&d, false);
         }
         Ok(())
     }
@@ -696,17 +806,25 @@ impl Coffre {
 mod tests {
     use super::*;
 
-    /// Chaque jour un peu moins, puis plus rien : un cinquième du disque reste libre.
+    /// Chaque jour un peu moins : il reste toujours de la place, et même un disque presque
+    /// plein avance.
     #[test]
     fn rewriting_never_fills_the_disk() {
         const TOTAL: u64 = 1000 << 30;
-        assert_eq!(a_recrire(TOTAL, TOTAL), TOTAL / 4);
-        assert_eq!(a_recrire(TOTAL / 100 * 20, TOTAL), 0);
-        assert_eq!(a_recrire(TOTAL / 10, TOTAL), 0);
-        let mut libre = TOTAL / 100 * 80;
-        for _ in 0..60 {
-            libre -= a_recrire(libre, TOTAL);
-            assert!(libre >= TOTAL / 100 * RESERVE);
+        let plancher = TOTAL / 100 * PLANCHER;
+        assert_eq!(a_recrire(plancher, TOTAL), 0);
+        assert_eq!(a_recrire(0, TOTAL), 0);
+        for part in [80, 15, 6] {
+            let debut = TOTAL / 100 * part;
+            let mut libre = debut;
+            for _ in 0..60 {
+                let recrit = a_recrire(libre, TOTAL);
+                assert!(recrit > 0, "{part}");
+                libre -= recrit;
+                assert!(libre > plancher, "{part}");
+            }
         }
+        // Avec 15 % de libre, des Gio par jour.
+        assert!(a_recrire(TOTAL / 100 * 15, TOTAL) > 3 << 30);
     }
 }

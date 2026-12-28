@@ -30,6 +30,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
+pub use corbeille::Calendrier;
 pub use depot::Depot;
 pub use ecrire::{Choix, Copie, Origine};
 pub use instantane::{Copies, Instantane, NonCopie};
@@ -105,7 +106,7 @@ pub enum CoffreError {
     Horloge,
     /// La date a bondi depuis le dernier ménage : elle est peut-être fausse.
     #[error(
-        "la date est passée de {avant} à {apres} depuis le dernier ménage : si elle est bonne, il reprend à son prochain passage, un autre jour ; sinon, remettre la machine à l'heure"
+        "la date est passée de {avant} à {apres} depuis le dernier ménage : si elle est bonne, il reprend à son prochain passage, un jour d'après ; sinon, remettre la machine à l'heure"
     )]
     HorlogeSautee {
         /// Jour du dernier ménage.

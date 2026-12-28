@@ -20,9 +20,9 @@ use crate::{CoffreError, Empreinte, Sorte, Support};
 
 /// Où va ce qui est retiré : hors des dossiers que restic lit.
 pub(crate) const CORBEILLE: &str = "corbeille";
-/// Notre état. Son nom commence par un point : `corbeille/*` ne le prend pas quand
-/// on remet tout en place.
-const ETAT: &str = "corbeille/.etat";
+/// Morceaux abîmés connus. Son nom commence par un point : `corbeille/*` ne le prend pas
+/// quand on remet tout en place.
+const ABIMES: &str = "corbeille/.abimes";
 /// Jours entiers et confirmés qu'une copie retirée y reste.
 const JOURS: u32 = 30;
 /// Jours comptés au plus entre deux ménages.
@@ -31,105 +31,107 @@ const BOND: u32 = 7;
 /// par mois n'en fait pas partie.
 const SAUT: i32 = 31;
 /// Blocs abîmés retenus. Les suivants se retrouvent au ménage d'après.
-const ABIMES: usize = 10_000;
-/// Plus gros état lu.
-const MAX_ETAT: usize = 8 << 20;
+const RETENUS: usize = 10_000;
+/// Plus grosse liste lue.
+const MAX_LISTE: usize = 8 << 20;
 
 /// Un morceau, et le paquet où il ne se lit pas.
 pub(crate) type Mauvais = (Empreinte, Sorte, Empreinte);
 
-/// Ce que le ménage note pour le suivant, et pour les copies.
+/// Morceaux illisibles notés dans le dépôt, à renvoyer par la prochaine copie qui les a,
+/// et les fichiers qui les portent.
+pub(crate) fn lire_mauvais(
+    support: &dyn Support,
+    cles: &Cles,
+) -> Result<(BTreeSet<Mauvais>, Vec<Empreinte>), CoffreError> {
+    let fichiers = noms(support, ABIMES)?;
+    let lus = fichiers.iter().filter_map(|nom| {
+        let json = relire(support, cles, ABIMES, nom, MAX_LISTE).ok()?;
+        serde_json::from_slice::<Vec<Mauvais>>(&json).ok()
+    });
+    Ok((lus.flatten().collect(), fichiers))
+}
+
+/// Remplace les fichiers `anciens` par cette liste.
+pub(crate) fn ecrire_mauvais(
+    support: &dyn Support,
+    cles: &Cles,
+    mauvais: &BTreeSet<Mauvais>,
+    anciens: &[Empreinte],
+) -> Result<(), CoffreError> {
+    if !mauvais.is_empty() {
+        let liste: Vec<_> = mauvais.iter().take(RETENUS).collect();
+        let json = serde_json::to_vec(&liste)
+            .map_err(|_| CoffreError::Interne("liste d'abîmés impossible à écrire"))?;
+        ranger(support, cles, ABIMES, &json)?;
+    }
+    for nom in anciens {
+        // S'il reste, ses morceaux seront relus une fois de plus.
+        let _ = support.effacer(&format!("{ABIMES}/{nom}"));
+    }
+    Ok(())
+}
+
+/// Jours comptés d'un ménage à l'autre. À garder ailleurs que dans le dépôt : un disque
+/// plein doit vieillir aussi. Perdu, il repart de zéro, et la corbeille attend plus
+/// longtemps.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct Etat {
-    /// De deux états, le plus grand est le bon : l'autre n'a pas pu être effacé.
-    version: u64,
+pub struct Calendrier {
     /// Jour du dernier ménage.
     dernier: Option<String>,
-    /// Jour lointain, pas encore confirmé par un second ménage.
+    /// Jour lointain, pas encore confirmé par un autre jour.
     doute: Option<String>,
     /// Jours comptés depuis toujours.
     compte: u32,
-    /// Ce compte, quand chaque dossier de la corbeille a été vu ou servi.
+    /// Ce compte, quand chaque dossier de la corbeille a été vu, ou servi.
     dossiers: BTreeMap<String, u32>,
-    /// Morceaux illisibles, à renvoyer par la prochaine copie qui les a.
-    pub(crate) mauvais: BTreeSet<Mauvais>,
 }
 
-impl Etat {
-    /// Le dernier état, et les fichiers qui le portent. Illisible, il repart de zéro :
-    /// ce qui est dans la corbeille y reste alors plus longtemps.
-    pub(crate) fn lire(
-        support: &dyn Support,
-        cles: &Cles,
-    ) -> Result<(Etat, Vec<Empreinte>), CoffreError> {
-        let fichiers = noms(support, ETAT)?;
-        let lus = fichiers.iter().filter_map(|nom| {
-            let json = relire(support, cles, ETAT, nom, MAX_ETAT).ok()?;
-            serde_json::from_slice::<Etat>(&json).ok()
-        });
-        let etat = lus.max_by_key(|e| e.version).unwrap_or_default();
-        Ok((etat, fichiers))
-    }
-
-    /// Remplace les fichiers `anciens` par cet état.
-    pub(crate) fn ecrire(
+impl Calendrier {
+    /// Compte les jours depuis le dernier ménage. Refuse si l'horloge a sauté, jusqu'à ce
+    /// qu'un jour d'après le confirme, si tard soit-il. `presents` : dossiers de la
+    /// corbeille. Rend celui qui va servir.
+    pub(crate) fn avancer(
         &mut self,
-        support: &dyn Support,
-        cles: &Cles,
-        anciens: &[Empreinte],
-    ) -> Result<(), CoffreError> {
-        self.version += 1;
-        while self.mauvais.len() > ABIMES {
-            self.mauvais.pop_last();
-        }
-        let json = serde_json::to_vec(self)
-            .map_err(|_| CoffreError::Interne("état du ménage impossible à écrire"))?;
-        ranger(support, cles, ETAT, &json)?;
-        for nom in anciens {
-            // Au pire il reste, et sa version le fait ignorer.
-            let _ = support.effacer(&format!("{ETAT}/{nom}"));
-        }
-        Ok(())
-    }
-
-    /// Compte les jours depuis le dernier ménage. Refuse si l'horloge a sauté, jusqu'à
-    /// ce qu'un ménage d'un autre jour confirme la date.
-    pub(crate) fn avancer(&mut self, jour: Date) -> Result<(), CoffreError> {
+        jour: Date,
+        presents: &BTreeSet<String>,
+    ) -> Result<String, CoffreError> {
         let lire = |d: &Option<String>| d.as_ref().and_then(|d| d.parse::<Date>().ok());
-        let depuis = |d: Date| jour.since(d).map_or(0, |s| s.get_days());
-        let ecart = lire(&self.dernier).map_or(0, depuis);
-        if ecart > SAUT {
-            let confirme = lire(&self.doute).map(depuis);
-            if !confirme.is_some_and(|j| (1..=SAUT).contains(&j)) {
-                // Le même jour, il attend toujours sa confirmation.
-                self.doute = Some(jour.to_string());
-                return Err(CoffreError::HorlogeSautee {
-                    avant: self.dernier.clone().unwrap_or_default(),
-                    apres: jour.to_string(),
-                });
-            }
+        let ecart = lire(&self.dernier)
+            .and_then(|d| jour.since(d).ok())
+            .map_or(0, |s| s.get_days());
+        if ecart > SAUT && lire(&self.doute).is_none_or(|d| jour <= d) {
+            self.doute = Some(jour.to_string());
+            return Err(CoffreError::HorlogeSautee {
+                avant: self.dernier.clone().unwrap_or_default(),
+                apres: jour.to_string(),
+            });
         }
         // En arrière, rien n'est compté : le dernier jour est celui d'aujourd'hui.
         self.compte += u32::try_from(ecart).unwrap_or(0).min(BOND);
         self.dernier = Some(jour.to_string());
         self.doute = None;
-        Ok(())
-    }
 
-    /// Dossiers de la corbeille dont le délai est passé. Celui de `jour` va servir : il
-    /// repart de zéro, comme ceux qu'on n'avait jamais vus.
-    pub(crate) fn perimes(
-        &mut self,
-        jour: Date,
-        presents: &BTreeSet<String>,
-        abime: bool,
-    ) -> BTreeSet<String> {
         self.dossiers.retain(|d, _| presents.contains(d));
         for d in presents {
             self.dossiers.entry(d.clone()).or_insert(self.compte);
         }
-        self.dossiers.insert(jour.to_string(), self.compte);
+        // L'horloge a pu reculer : ce qui part aujourd'hui ne va pas dans un dossier plus
+        // vieux, qui se viderait trop tôt.
+        let mut sert = jour;
+        while let Some(vu) = self.dossiers.get(&sert.to_string())
+            && *vu != self.compte
+            && let Ok(veille) = sert.yesterday()
+        {
+            sert = veille;
+        }
+        self.dossiers.insert(sert.to_string(), self.compte);
+        Ok(sert.to_string())
+    }
+
+    /// Dossiers de la corbeille dont le délai est passé.
+    pub(crate) fn perimes(&self, abime: bool) -> BTreeSet<String> {
         // Des données abîmées : les vieilles copies sont peut-être les dernières
         // bonnes. Deux fois plus de temps, mais pas sans fin.
         let delai = if abime { 2 * JOURS } else { JOURS };
@@ -240,10 +242,10 @@ mod tests {
     /// Un bond ne compte que quelques jours, et un retour en arrière aucun.
     #[test]
     fn days_are_counted_run_by_run() {
-        let mut e = Etat::default();
+        let mut c = Calendrier::default();
         let mut passe = |jour, compte| {
-            e.avancer(le(jour)).unwrap();
-            assert_eq!(e.compte, compte, "{jour}");
+            c.avancer(le(jour), &BTreeSet::new()).unwrap();
+            assert_eq!(c.compte, compte, "{jour}");
         };
         passe("2026-12-01", 0);
         passe("2026-12-01", 0);
@@ -255,32 +257,38 @@ mod tests {
     }
 
     #[test]
-    fn far_date_needs_a_second_day() {
-        let mut e = Etat::default();
-        e.avancer(le("2026-12-01")).unwrap();
-        for _ in 0..2 {
-            let r = e.avancer(le("2030-01-01"));
+    fn far_date_needs_a_later_day() {
+        let rien = BTreeSet::new();
+        let mut c = Calendrier::default();
+        c.avancer(le("2026-12-01"), &rien).unwrap();
+        for jour in ["2030-01-01", "2030-01-01", "2028-01-01"] {
+            let r = c.avancer(le(jour), &rien);
             assert!(matches!(r, Err(CoffreError::HorlogeSautee { .. })));
         }
-        // Encore ailleurs : ce n'est pas une confirmation.
-        assert!(e.avancer(le("2034-01-01")).is_err());
-        assert!(e.avancer(le("2030-01-02")).is_err());
-        e.avancer(le("2030-01-03")).unwrap();
-        assert_eq!((e.compte, e.doute), (BOND, None));
+        // Un disque rarement branché : n'importe quel jour d'après suffit.
+        c.avancer(le("2028-06-01"), &rien).unwrap();
+        assert_eq!((c.compte, c.doute), (BOND, None));
     }
 
     #[test]
     fn folder_counts_from_the_day_it_is_seen() {
-        let mut e = Etat {
-            compte: 100,
-            ..Etat::default()
-        };
-        let la = BTreeSet::from(["2020-01-01".to_owned(), "2099-01-01".to_owned()]);
-        assert!(e.perimes(le("2026-12-01"), &la, false).is_empty());
-        e.compte += JOURS;
-        assert!(e.perimes(le("2026-12-31"), &la, false).is_empty());
-        e.compte += 1;
-        assert!(e.perimes(le("2027-01-01"), &la, true).is_empty());
-        assert_eq!(e.perimes(le("2027-01-01"), &la, false), la);
+        let mut c = Calendrier::default();
+        let mut la = BTreeSet::from(["2020-01-01".to_owned(), "2099-01-01".to_owned()]);
+        for n in 1..=31 {
+            let sert = c.avancer(le(&format!("2026-12-{n:02}")), &la).unwrap();
+            assert_eq!(sert, format!("2026-12-{n:02}"));
+            assert!(c.perimes(false).is_empty(), "{n}");
+        }
+        c.avancer(le("2027-01-01"), &la).unwrap();
+        assert!(c.perimes(true).is_empty());
+        assert_eq!(c.perimes(false), la);
+        // L'horloge recule sur un dossier déjà vieux : il ne sert plus.
+        la = ["2026-12-19", "2026-12-20"].map(str::to_owned).into();
+        c.avancer(le("2027-01-02"), &la).unwrap();
+        c.avancer(le("2027-01-03"), &la).unwrap();
+        assert_eq!(c.avancer(le("2026-12-20"), &la).unwrap(), "2026-12-18");
+        // Le même jour, le même dossier.
+        la.insert("2026-12-18".into());
+        assert_eq!(c.avancer(le("2026-12-20"), &la).unwrap(), "2026-12-18");
     }
 }

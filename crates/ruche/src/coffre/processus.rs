@@ -224,6 +224,8 @@ pub enum Nouvelle {
     Pret(String),
     /// La copie est écrite.
     Fini(Box<Instantane>),
+    /// Jours comptés par le ménage, à garder pour le suivant.
+    Jours(ruche_coffre::Calendrier),
     /// Le ménage est fait.
     Menage(Box<menage::Range>),
     /// Contenu de `ruche.cle`, vide s'il est absent ou trop long.

@@ -4,6 +4,7 @@
 mod commun;
 mod volume;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use commun::{Essai, MOT_DE_PASSE};
 use ruche_coffre::{
-    Bilan, Bornes, CoffreError, Depot, Dossier, Empreinte, Regle, Sorte, Support, Tri,
+    Bilan, Bornes, Calendrier, CoffreError, Depot, Dossier, Empreinte, Regle, Sorte, Support, Tri,
 };
 use volume::{Monte, choix, copier, hasard, volume};
 
@@ -99,9 +100,29 @@ fn trier(depot: &Depot) -> Tri {
     depot.a_garder(regle(), SystemTime::now()).unwrap()
 }
 
+thread_local! {
+    /// Jours comptés, par dépôt : le démon les garde hors du disque.
+    static JOURS: RefCell<BTreeMap<String, Calendrier>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Un ménage, comme le démon le demande.
+fn passer(
+    depot: &mut Depot,
+    tri: &Tri,
+    bornes: Bornes,
+    suivi: &mut dyn FnMut() -> ControlFlow<()>,
+) -> Result<Bilan, CoffreError> {
+    let id = depot.id().to_owned();
+    let mut jours = JOURS.with_borrow(|j| j.get(&id).cloned().unwrap_or_default());
+    let garder = &mut |c: &Calendrier| {
+        JOURS.with_borrow_mut(|j| j.insert(id.clone(), c.clone()));
+    };
+    depot.menage(tri, bornes, (&mut jours, garder), suivi)
+}
+
 fn menage(depot: &mut Depot) -> Result<Bilan, CoffreError> {
     let tri = depot.a_garder(regle(), SystemTime::now())?;
-    depot.menage(&tri, BORNES, &mut || ControlFlow::Continue(()))
+    passer(depot, &tri, BORNES, &mut || ControlFlow::Continue(()))
 }
 
 /// Chaque fichier du dépôt et son contenu, sauf le dossier d'attente et les verrous.
@@ -236,7 +257,7 @@ fn restic_agrees_after_cleanup() {
     let maintenant = SystemTime::now();
     let tri = depot.a_garder(Regle::new("dsm01"), maintenant).unwrap();
     assert!(tri.retires.len() > 30, "{}", tri.retires.len());
-    let bilan = depot.menage(&tri, BORNES, suivi).unwrap();
+    let bilan = passer(&mut depot, &tri, BORNES, suivi).unwrap();
     assert_eq!(bilan.retires, tri.retires);
     assert!(bilan.paquets > 0 && bilan.recrits > 0);
     verifier(&essai);
@@ -253,7 +274,7 @@ fn restic_agrees_after_cleanup() {
     let avant = photo(&essai.depot());
     let encore = depot.a_garder(Regle::new("dsm01"), maintenant).unwrap();
     assert_eq!(encore.retires, []);
-    let bilan = depot.menage(&encore, BORNES, suivi).unwrap();
+    let bilan = passer(&mut depot, &encore, BORNES, suivi).unwrap();
     assert_eq!((bilan.paquets, bilan.recrits), (0, 0));
     assert!(photo(&essai.depot()) == avant);
     // Toutes les copies retirées reviennent, sans réparation.
@@ -287,7 +308,7 @@ fn real_copies_survive_cleanup() {
     let maintenant = SystemTime::now() + Duration::from_secs(60);
     let tri = depot.a_garder(regle(), maintenant).unwrap();
     assert_eq!(tri.retires.len(), 3);
-    let bilan = depot.menage(&tri, BORNES, &mut || ControlFlow::Continue(()));
+    let bilan = passer(&mut depot, &tri, BORNES, &mut || ControlFlow::Continue(()));
     assert_eq!(bilan.unwrap().retires.len(), 3);
     verifier(&essai);
     let rendu = essai.0.join("rendu");
@@ -381,6 +402,39 @@ impl Support for Coupe {
     }
 }
 
+/// Support où plus rien ne s'écrit.
+struct Plein(Dossier);
+
+impl Support for Plein {
+    fn ecrire(&self, _: &str, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::StorageFull.into())
+    }
+    fn ecrire_neuf(&self, _: &str, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::StorageFull.into())
+    }
+    fn lire(&self, nom: &str, debut: u64, taille: usize) -> io::Result<Vec<u8>> {
+        self.0.lire(nom, debut, taille)
+    }
+    fn lire_tout(&self, nom: &str, max: usize) -> io::Result<Vec<u8>> {
+        self.0.lire_tout(nom, max)
+    }
+    fn lister(&self, dossier: &str) -> io::Result<Vec<(String, u64)>> {
+        self.0.lister(dossier)
+    }
+    fn date(&self, nom: &str) -> io::Result<SystemTime> {
+        self.0.date(nom)
+    }
+    fn effacer(&self, nom: &str) -> io::Result<()> {
+        self.0.effacer(nom)
+    }
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()> {
+        self.0.deplacer(de, vers)
+    }
+    fn effacer_vides(&self, dossier: &str) -> io::Result<()> {
+        self.0.effacer_vides(dossier)
+    }
+}
+
 /// Contenus des copies de `difficile`.
 struct Contenus {
     commun: Vec<u8>,
@@ -440,7 +494,7 @@ fn jeter(essai: &Essai, jours: u32, tout: bool) {
 /// Un ménage à la date d'il y a tant de jours.
 fn menage_d_il_y_a(depot: &mut Depot, jours: u32) -> Result<Bilan, CoffreError> {
     let tri = depot.a_garder(regle(), il_y_a(jours))?;
-    depot.menage(&tri, BORNES, &mut || ControlFlow::Continue(()))
+    passer(depot, &tri, BORNES, &mut || ControlFlow::Continue(()))
 }
 
 /// Un ménage par semaine depuis 32 jours : ce qui est déjà dans la corbeille vieillit.
@@ -502,6 +556,7 @@ fn rien_de_perdu(essai: &Essai, c: &Contenus, gardees: &[Empreinte; 3]) {
 /// Lance `essayer` pour 0, 1, 2… sur quatre fils, jusqu'à ce qu'il rende faux.
 fn epuiser(essayer: impl Fn(usize, &Essai) -> bool + Sync) -> usize {
     let (suivant, fini) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
+    let jours = JOURS.with_borrow(Clone::clone);
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
@@ -511,6 +566,8 @@ fn epuiser(essayer: impl Fn(usize, &Essai) -> bool + Sync) -> usize {
                     if n >= fini.load(Ordering::SeqCst) {
                         return;
                     }
+                    // Chaque essai part du même dépôt, et des mêmes jours.
+                    JOURS.set(jours.clone());
                     if !essayer(n, &essai) {
                         fini.fetch_min(n, Ordering::SeqCst);
                         return;
@@ -793,22 +850,21 @@ fn someone_else_in_the_repository_stops_cleanup() {
     let mut vus = 0;
     let commun = Empreinte::de(&c.commun);
     let lecteur = essai.ouvrir().unwrap();
-    depot
-        .menage(&tri, BORNES, &mut || {
-            vus += 1;
-            if vus == 1 {
-                let s = essai.restic(&["snapshots", "--no-lock"]);
-                assert!(s.status.success());
-                let s = essai.restic(&["prune"]);
-                let dit = String::from_utf8_lossy(&s.stderr);
-                assert!(!s.status.success() && dit.contains("lock"), "{dit}");
-                let r = essai.ouvrir().unwrap().verrouiller();
-                assert!(matches!(r, Err(CoffreError::Verrouille { .. })), "{r:?}");
-            }
-            assert_eq!(lecteur.prendre(&commun).unwrap(), c.commun);
-            ControlFlow::Continue(())
-        })
-        .unwrap();
+    passer(&mut depot, &tri, BORNES, &mut || {
+        vus += 1;
+        if vus == 1 {
+            let s = essai.restic(&["snapshots", "--no-lock"]);
+            assert!(s.status.success());
+            let s = essai.restic(&["prune"]);
+            let dit = String::from_utf8_lossy(&s.stderr);
+            assert!(!s.status.success() && dit.contains("lock"), "{dit}");
+            let r = essai.ouvrir().unwrap().verrouiller();
+            assert!(matches!(r, Err(CoffreError::Verrouille { .. })), "{r:?}");
+        }
+        assert_eq!(lecteur.prendre(&commun).unwrap(), c.commun);
+        ControlFlow::Continue(())
+    })
+    .unwrap();
     assert!(vus > 5, "{vus}");
     // Ouvert avant : même ce qui vient de partir se lit encore.
     assert_eq!(lecteur.prendre(&commun).unwrap(), c.commun);
@@ -831,7 +887,7 @@ fn copy_made_since_the_sorting_is_not_removed() {
         .support()
         .effacer(&format!("snapshots/{derniere}"))
         .unwrap();
-    let bilan = depot.menage(&tri, BORNES, &mut || ControlFlow::Continue(()));
+    let bilan = passer(&mut depot, &tri, BORNES, &mut || ControlFlow::Continue(()));
     assert_eq!(bilan.unwrap().retires.len(), 1);
     assert_eq!(depot.instantanes().unwrap().instantanes[0].id, b);
     verifier(&essai);
@@ -848,7 +904,7 @@ fn stopped_cleanup_loses_nothing() {
         let mut depot = essai.ouvrir().unwrap();
         let tri = trier(&depot);
         let mut n = 0;
-        let r = depot.menage(&tri, BORNES, &mut || {
+        let r = passer(&mut depot, &tri, BORNES, &mut || {
             n += 1;
             if n > 3 * a {
                 ControlFlow::Break(())
@@ -881,7 +937,7 @@ fn jete(essai: &Essai, id: &Empreinte) -> bool {
 
 fn menage_dans(depot: &mut Depot, jours: u32) -> Result<Bilan, CoffreError> {
     let tri = depot.a_garder(regle(), SystemTime::now() + JOUR * jours)?;
-    depot.menage(&tri, BORNES, &mut || ControlFlow::Continue(()))
+    passer(depot, &tri, BORNES, &mut || ControlFlow::Continue(()))
 }
 
 #[test]
@@ -917,28 +973,78 @@ fn a_clock_jump_empties_nothing() {
     let vieille = Faite::new("essai/web", 2, &c.milieu()).poser(&mut depot);
     depot.cloturer().unwrap();
     let restent = || essai.fichiers("snapshots").len();
-    // Aller et retour, plusieurs fois.
+    // Une date, puis d'autres qui ne sont pas après : aucune ne la confirme.
     for n in 0..8 {
-        let r = menage_dans(&mut depot, 1400 + 40 * n);
-        assert!(r.is_err(), "{n} : {r:?}");
-        assert_eq!(restent(), 4, "{n}");
-        assert!(jete(&essai, &retirees[0]), "{n}");
-        // Le même jour ne confirme rien.
-        assert!(menage_dans(&mut depot, 1400 + 40 * n).is_err());
-        assert_eq!(restent(), 4, "{n}");
+        for _ in 0..2 {
+            let r = menage_dans(&mut depot, 1400 - 40 * n);
+            assert!(r.is_err(), "{n} : {r:?}");
+            assert_eq!(restent(), 4, "{n}");
+            assert!(jete(&essai, &retirees[0]), "{n}");
+        }
     }
-    // Confirmée le lendemain : le ménage reprend, la corbeille attend encore.
-    let bilan = menage_dans(&mut depot, 1400 + 40 * 7 + 1).unwrap();
+    // Confirmée plus tard : le ménage reprend, la corbeille attend encore.
+    let bilan = menage_dans(&mut depot, 1400).unwrap();
     assert_eq!(bilan.retires.len(), 1);
     assert!(jete(&essai, &retirees[0]) && jete(&essai, &vieille));
     for n in 2..20 {
-        menage_dans(&mut depot, 1400 + 40 * 7 + n).unwrap();
+        menage_dans(&mut depot, 1400 + n).unwrap();
         assert!(jete(&essai, &retirees[0]), "{n}");
     }
     // L'heure revenue, tout continue.
     menage(&mut depot).unwrap();
     assert!(jete(&essai, &retirees[0]));
     verifier(&essai);
+}
+
+/// Un disque branché de temps en temps est nettoyé aussi, et sa corbeille finit par se
+/// vider.
+#[test]
+fn rarely_plugged_disk_is_cleaned() {
+    for ecart in [30, 32, 60, 90] {
+        let essai = Essai::new();
+        let mut depot = essai.creer();
+        let mut faits = 0;
+        let mut vides = 0;
+        for n in 0..20 {
+            let maintenant = SystemTime::now() + JOUR * (n * ecart);
+            let mut f = Faite::new("a/b", 0, &[]);
+            let contenu = hasard(1000, u64::from(n) + 1);
+            let fichiers = [("x", &contenu[..])];
+            (f.date, f.fichiers) = (maintenant, &fichiers);
+            f.poser(&mut depot);
+            depot.cloturer().unwrap();
+            if let Ok(b) = menage_dans(&mut depot, n * ecart) {
+                faits += 1;
+                vides += b.vides;
+            }
+        }
+        // Un passage sur deux au moins : le suivant confirme la date.
+        assert!(faits >= 10, "{ecart} : {faits}");
+        assert!(essai.fichiers("snapshots").len() <= 2, "{ecart}");
+        assert!(vides > 0, "{ecart}");
+        verifier(&essai);
+    }
+}
+
+/// Plus un octet de libre, et tout ce qui s'écrit est refusé : la corbeille se vide
+/// quand même au bout de 30 jours, pas avant.
+#[test]
+fn trash_ages_on_a_disk_that_takes_no_write() {
+    let essai = Essai::new();
+    let c = Contenus::new();
+    let (gardees, retirees) = difficile(&essai, &c);
+    menage(&mut essai.ouvrir().unwrap()).unwrap();
+    let mut parti = None;
+    for jour in 1..60 {
+        let support = Arc::new(Plein(Dossier::ouvrir(&essai.depot()).unwrap()));
+        let mut depot = Depot::ouvrir(support, MOT_DE_PASSE).unwrap();
+        let _ = menage_dans(&mut depot, jour);
+        if parti.is_none() && !jete(&essai, &retirees[0]) {
+            parti = Some(jour);
+        }
+    }
+    assert_eq!(parti, Some(31));
+    rien_de_perdu(&essai, &c, &gardees);
 }
 
 /// Un bloc abîmé sans changer de taille : son service garde tout, les autres
@@ -950,6 +1056,7 @@ fn damaged_block_stops_its_service_only_and_can_be_sent_again() {
     let commun = hasard(300_000, 1);
     let mut depot = essai.creer();
     fs::write(v.join("commun"), &commun).unwrap();
+    fs::write(v.join("encore"), hasard(200_000, 5)).unwrap();
     fs::write(v.join("change"), hasard(900_000, 2)).unwrap();
     let a = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
     let mut data = essai.fichiers("data");
@@ -971,10 +1078,11 @@ fn damaged_block_stops_its_service_only_and_can_be_sent_again() {
         let tri = depot
             .a_garder(regle(), dans_une_heure + JOUR * jours)
             .unwrap();
-        let bilan = depot.menage(&tri, BORNES, &mut || ControlFlow::Continue(()));
+        let bilan = passer(depot, &tri, BORNES, &mut || ControlFlow::Continue(()));
         bilan.unwrap()
     };
     let la = |id: &Empreinte| essai.depot().join(format!("snapshots/{id}")).exists();
+    let mut blocs = Vec::new();
     // Chaque jour, longtemps : rien du service touché ne part.
     for jours in 0..40 {
         let bilan = ranger(&mut depot, jours);
@@ -982,25 +1090,38 @@ fn damaged_block_stops_its_service_only_and_can_be_sent_again() {
         assert!(abime.exists());
         assert_eq!(bilan.paquets > 0, jours == 0, "{jours} : {bilan:?}");
         assert_eq!(bilan.abimes.len(), 1, "{jours} : {bilan:?}");
-        assert_eq!(bilan.abimes[0].services, ["essai/web"]);
+        assert_eq!(bilan.abimes[0].service, "essai/web");
+        // Les deux copies, la plus récente d'abord.
+        let copies: Vec<_> = bilan.abimes[0].copies.iter().map(|c| c.0).collect();
+        assert_eq!(copies, [b.id, a.id]);
+        blocs = bilan.abimes[0].blocs.clone();
         assert!(jete(&essai, &x), "{jours}");
     }
     // Y renoncer : le ménage de ce service reprend, sur une copie du dépôt.
     let autre = Essai::new();
     cp(&essai.depot(), &autre.depot());
-    let paquet = abime.strip_prefix(essai.depot()).unwrap();
     let mut sans = regle();
-    let paquet = paquet.to_str().unwrap().to_owned();
-    sans.renonces.insert(("essai/web".into(), paquet));
+    // À tous sauf un : celui-là compte toujours.
+    let dernier = blocs.pop().unwrap();
+    assert!(!blocs.is_empty());
+    let renoncer = |b: Empreinte| ("essai/web".to_owned(), b);
+    sans.renonces.extend(blocs.into_iter().map(renoncer));
     let mut second = autre.ouvrir().unwrap();
+    let tri = second
+        .a_garder(sans.clone(), dans_une_heure + JOUR * 40)
+        .unwrap();
+    let bilan = passer(&mut second, &tri, BORNES, &mut || ControlFlow::Continue(())).unwrap();
+    assert_eq!((bilan.retires.len(), bilan.abimes.len()), (0, 1));
+    assert_eq!(bilan.abimes[0].blocs, [dernier]);
+    sans.renonces.insert(renoncer(dernier));
     let tri = second.a_garder(sans, dans_une_heure + JOUR * 40).unwrap();
-    let bilan = second.menage(&tri, BORNES, &mut || ControlFlow::Continue(()));
+    let bilan = passer(&mut second, &tri, BORNES, &mut || ControlFlow::Continue(()));
     let bilan = bilan.unwrap();
     assert_eq!((bilan.retires.len(), bilan.abimes.len()), (1, 0));
     assert_eq!(bilan.retires[0].id, a.id);
     // Le remède du guide : une copie de plus.
     let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
-    assert!(i.nouveaux > 300_000, "{i:?}");
+    assert!(i.nouveaux > 500_000, "{i:?}");
     // Une seule fois.
     let i = copier(&mut depot, &v, &choix(&[], &[])).unwrap();
     assert!(i.nouveaux < 10_000, "{i:?}");
@@ -1054,7 +1175,7 @@ fn rewriting_stays_within_its_bounds() {
     ] {
         let mut depot = essai.ouvrir().unwrap();
         let tri = trier(&depot);
-        let bilan = depot.menage(&tri, bornes, &mut || ControlFlow::Continue(()));
+        let bilan = passer(&mut depot, &tri, bornes, &mut || ControlFlow::Continue(()));
         let bilan = bilan.unwrap();
         assert_eq!((bilan.reste, bilan.recrits == 0), (reste, reste));
         rien_de_perdu(&essai, &c, &gardees);

@@ -16,10 +16,11 @@ use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant, SystemTime};
 
-use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
-use crate::corbeille::{CORBEILLE, Etat, Jete, contenu, jour, vider};
+use crate::corbeille::{
+    CORBEILLE, Calendrier, Jete, Mauvais, contenu, ecrire_mauvais, jour, lire_mauvais, vider,
+};
 use crate::depot::INSTANTANES;
 use crate::fichier::{NIVEAU, noms, sur};
 use crate::index::{self, FichierIndex, MorceauEcrit, PAR_FICHIER, PaquetEcrit, Place, presents};
@@ -48,8 +49,8 @@ pub struct Regle {
     pub mois: usize,
     /// Services dont une copie bien plus petite a été acceptée : sa date.
     pub acceptes: BTreeMap<String, SystemTime>,
-    /// Services dont on renonce aux données abîmées de ce paquet : [`Abime`].
-    pub renonces: BTreeSet<(String, String)>,
+    /// Blocs abîmés auxquels on renonce, par service : [`Abime`].
+    pub renonces: BTreeSet<(String, Empreinte)>,
 }
 
 impl Regle {
@@ -93,15 +94,17 @@ pub struct Retreci {
     pub octets: u64,
 }
 
-/// Paquet entier, mais dont des données utiles ne se lisent plus. Les services qui s'en
-/// servent gardent toutes leurs copies : les vieilles sont peut-être les seules bonnes.
-/// La prochaine copie renvoie ce que le service a encore.
+/// Service dont des copies gardées ont des blocs qui ne se lisent plus : il garde toutes
+/// ses copies, les vieilles sont peut-être les seules bonnes. La prochaine renvoie ce que
+/// le service a encore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Abime {
-    /// Fichier du dépôt.
-    pub paquet: String,
-    /// Services touchés ; vide, seules des copies d'une autre origine le sont.
-    pub services: Vec<String>,
+    /// Service touché ; vide, ce sont des copies d'une autre origine, et rien ne change.
+    pub service: String,
+    /// Blocs illisibles, sauf ceux auxquels on a renoncé.
+    pub blocs: Vec<Empreinte>,
+    /// Copies qui s'en servent, et leur date, de la plus récente à la plus ancienne.
+    pub copies: Vec<(Empreinte, SystemTime)>,
 }
 
 /// Ce que la règle dit des copies du dépôt.
@@ -150,6 +153,9 @@ pub struct Bilan {
     pub reste: bool,
 }
 
+/// Le compte des jours, et de quoi le garder pour la fois suivante. Il est noté avant le
+/// premier geste.
+type Jours<'a> = (&'a mut Calendrier, &'a mut dyn FnMut(&Calendrier));
 /// Appelé souvent. `Break` arrête le ménage, sans rien perdre.
 type Suivi<'a> = &'a mut dyn FnMut() -> ControlFlow<()>;
 
@@ -167,13 +173,16 @@ impl Depot {
     /// aucune autre. Refuse, avant de rien retirer, si quelqu'un se sert du dépôt, si
     /// l'horloge a sauté, si un index, un instantané ou un dossier utile ne se lit
     /// pas, ou si un paquet manque. Des données abîmées n'arrêtent que leurs services.
+    ///
+    /// `jours` : celui du dernier ménage de ce dépôt, et de quoi le garder. Il est donné
+    /// avant le premier geste, et même si la suite échoue.
     pub fn menage(
         &mut self,
         tri: &Tri,
         bornes: Bornes,
+        jours: Jours<'_>,
         suivi: Suivi<'_>,
     ) -> Result<Bilan, CoffreError> {
-        let jour = jour(tri.maintenant)?;
         let mut bilan = Bilan::default();
         let debut = Instant::now();
         let index_abime = |e| match e {
@@ -185,8 +194,8 @@ impl Depot {
             // si tout le reste se lit.
             Err(CoffreError::Support { cause, .. }) if est_plein(&cause) => {
                 self.relire_index().map_err(index_abime)?;
-                let mut menage = Menage::new(self, jour, bornes, debut, suivi);
-                let examen = menage.examiner(tri, false)?;
+                let mut menage = Menage::new(self, bornes, debut, suivi);
+                let examen = menage.examiner(tri, (&mut *jours.0, &mut *jours.1), false)?;
                 menage.purger(&examen)?;
                 bilan.vides = menage.bilan.vides;
                 self.reserver()
@@ -194,9 +203,9 @@ impl Depot {
             r => r,
         }
         .map_err(index_abime)?;
-        let mut menage = Menage::new(self, jour, bornes, debut, suivi);
+        let mut menage = Menage::new(self, bornes, debut, suivi);
         menage.bilan = bilan;
-        let fait = menage.faire(tri);
+        let fait = menage.faire(tri, jours);
         // Le ménage est fait, même si l'index ne se relit pas : seul ce dépôt ouvert
         // ne sert plus.
         if self.rendre_reserve().is_err() {
@@ -339,7 +348,8 @@ fn gardees(copies: &[&Vue], regle: &Regle) -> Result<HashSet<Empreinte>, CoffreE
 /// Ménage en cours, sous le verrou exclusif.
 struct Menage<'a> {
     depot: &'a mut Depot,
-    jour: Date,
+    /// Dossier de la corbeille qui sert à ce ménage.
+    dossier: String,
     bornes: Bornes,
     debut: Instant,
     suivi: Suivi<'a>,
@@ -374,9 +384,8 @@ struct Examen {
     corbeille: Vec<Jete>,
     /// Dossiers de la corbeille à vider.
     perimes: BTreeSet<String>,
-    etat: Etat,
-    /// Tel qu'il était, et ses fichiers.
-    avant: (Etat, Vec<Empreinte>),
+    /// Morceaux notés illisibles dans le dépôt, et leurs fichiers.
+    connus: (BTreeSet<Mauvais>, Vec<Empreinte>),
 }
 
 /// Paquet à récrire, dont tout ce qui est utile vient d'être lu.
@@ -398,16 +407,10 @@ struct Lot {
 }
 
 impl<'a> Menage<'a> {
-    fn new(
-        depot: &'a mut Depot,
-        jour: Date,
-        bornes: Bornes,
-        debut: Instant,
-        suivi: Suivi<'a>,
-    ) -> Self {
+    fn new(depot: &'a mut Depot, bornes: Bornes, debut: Instant, suivi: Suivi<'a>) -> Self {
         Menage {
             depot,
-            jour,
+            dossier: String::new(),
             bornes,
             debut,
             suivi,
@@ -416,12 +419,12 @@ impl<'a> Menage<'a> {
         }
     }
 
-    fn faire(mut self, tri: &Tri) -> Result<Bilan, CoffreError> {
+    fn faire(mut self, tri: &Tri, jours: Jours<'_>) -> Result<Bilan, CoffreError> {
         // Tout ce qui peut faire refuser vient avant le premier geste.
         let support = self.depot.support.clone();
-        let mut examen = self.examiner(tri, true)?;
+        let mut examen = self.examiner(tri, jours, true)?;
         let utiles = std::mem::take(&mut examen.utiles);
-        self.noter(&mut examen)?;
+        self.noter(&examen)?;
         // N'ajoute que des fichiers neufs.
         let nom = |n: &u32| self.depot.index.paquet(*n).copied();
         let mut perdus: HashSet<Empreinte> = examen.inutiles.iter().filter_map(nom).collect();
@@ -440,7 +443,7 @@ impl<'a> Menage<'a> {
             // Ne devrait jamais arriver. Les paquets sont encore tous là : les
             // anciens index suffisent à tout retrouver.
             for nom in touches {
-                let de = format!("{CORBEILLE}/{}/{nom}", self.jour);
+                let de = format!("{CORBEILLE}/{}/{nom}", self.dossier);
                 let _ = support.deplacer(&de, &nom);
             }
             return Err(e);
@@ -463,9 +466,14 @@ impl<'a> Menage<'a> {
         Ok(self.bilan)
     }
 
-    /// Contrôle tout, choisit ce qui part, et lit ce qui sera récrit. N'écrit rien, à
-    /// part la date qui reste à confirmer.
-    fn examiner(&mut self, tri: &Tri, recrire: bool) -> Result<Examen, CoffreError> {
+    /// Contrôle tout, choisit ce qui part, et lit ce qui sera récrit. N'écrit rien dans le
+    /// dépôt.
+    fn examiner(
+        &mut self,
+        tri: &Tri,
+        (jours, garder): Jours<'_>,
+        recrire: bool,
+    ) -> Result<Examen, CoffreError> {
         let support = self.depot.support.clone();
         self.depot.index.controler(&*support)?;
         let vues = self.depot.vues().map_err(impossible)?;
@@ -476,15 +484,13 @@ impl<'a> Menage<'a> {
         let annonces: HashSet<_> = tri.retires.iter().map(|r| r.id).collect();
         self.bilan.retires.retain(|r| annonces.contains(&r.id));
 
-        let avant = Etat::lire(&*support, &self.depot.cles)?;
-        let mut etat = avant.0.clone();
-        if let Err(e) = etat.avancer(self.jour) {
-            if recrire && etat != avant.0 {
-                sauf_plein(etat.ecrire(&*support, &self.depot.cles, &avant.1))?;
-            }
-            return Err(e);
-        }
-        self.reprendre_mauvais(&etat)?;
+        let corbeille = contenu(&*support)?;
+        let dates = corbeille.iter().map(|j| j.date.clone()).collect();
+        let sert = jours.avancer(jour(tri.maintenant)?, &dates);
+        garder(jours);
+        self.dossier = sert?;
+        let connus = lire_mauvais(&*support, &self.depot.cles)?;
+        self.reprendre_mauvais(&connus.0)?;
         let mut lus = HashSet::new();
         let (utiles, inutiles, a_recrire) = loop {
             self.bilan.reste = false;
@@ -492,12 +498,12 @@ impl<'a> Menage<'a> {
             let restent = || vues.iter().filter(|v| !partent.contains(&v.id));
             let utiles = self.marquer(restent().map(|v| v.arbre).collect())?;
             let sorts = self.choisir(&utiles)?;
-            let connus = self.depot.index.mauvais().len();
+            let mauvais = self.depot.index.mauvais().len();
             let sources = match recrire {
                 true => self.lire_avant(&sorts, &mut lus)?,
                 false => Vec::new(),
             };
-            if self.depot.index.mauvais().len() > connus {
+            if self.depot.index.mauvais().len() > mauvais {
                 // D'autres places à prendre, ou d'autres services à laisser.
                 continue;
             }
@@ -507,17 +513,15 @@ impl<'a> Menage<'a> {
                 break (utiles, sorts.inutiles, sources);
             }
         };
-        etat.mauvais = self.depot.index.mauvais();
         // L'index en mémoire date peut-être d'hier : ses fichiers doivent encore se
         // lire.
         self.couvert(&utiles, &HashSet::new())?;
-        let connus: HashSet<_> = self.depot.index.paquets().iter().flatten().collect();
+        let cites: HashSet<_> = self.depot.index.paquets().iter().flatten().collect();
         let presents = presents(&*support)?;
-        let orphelins = presents.iter().filter(|(nom, _)| !connus.contains(nom));
+        let orphelins = presents.iter().filter(|(nom, _)| !cites.contains(nom));
         let orphelins = orphelins.map(|(nom, _)| *nom).collect();
-        let corbeille = contenu(&*support)?;
-        let dates = corbeille.iter().map(|j| j.date.clone()).collect();
-        let perimes = etat.perimes(self.jour, &dates, !self.bilan.abimes.is_empty());
+        let garde = self.bilan.abimes.iter().any(|a| !a.service.is_empty());
+        let perimes = jours.perimes(garde);
         Ok(Examen {
             utiles,
             inutiles,
@@ -526,21 +530,20 @@ impl<'a> Menage<'a> {
             orphelins,
             corbeille,
             perimes,
-            etat,
-            avant,
+            connus,
         })
     }
 
-    /// Écrit ce que le ménage et les copies suivantes doivent savoir. Le disque plein
-    /// n'y perd que du temps : ces jours-ci seront comptés plus tard.
-    fn noter(&mut self, examen: &mut Examen) -> Result<(), CoffreError> {
-        let (avant, fichiers) = &examen.avant;
-        if examen.etat == *avant {
+    /// Note dans le dépôt ce que la prochaine copie doit renvoyer.
+    fn noter(&mut self, examen: &Examen) -> Result<(), CoffreError> {
+        let (connus, fichiers) = &examen.connus;
+        let mauvais = self.depot.index.mauvais();
+        if mauvais == *connus {
             return Ok(());
         }
         self.pas()?;
         let depot = &*self.depot;
-        let ecrit = examen.etat.ecrire(&*depot.support, &depot.cles, fichiers);
+        let ecrit = ecrire_mauvais(&*depot.support, &depot.cles, &mauvais, fichiers);
         self.bilan.plein |= sauf_plein(ecrit)?.is_none();
         Ok(())
     }
@@ -554,8 +557,8 @@ impl<'a> Menage<'a> {
 
     /// Relit les morceaux trouvés abîmés les autres fois, et note ceux qui le sont
     /// encore.
-    fn reprendre_mauvais(&mut self, etat: &Etat) -> Result<(), CoffreError> {
-        for (id, sorte, place) in self.depot.index.retrouver(&etat.mauvais) {
+    fn reprendre_mauvais(&mut self, connus: &BTreeSet<Mauvais>) -> Result<(), CoffreError> {
+        for (id, sorte, place) in self.depot.index.retrouver(connus) {
             if (self.suivi)().is_break() {
                 return Err(CoffreError::Annule);
             }
@@ -649,8 +652,8 @@ impl<'a> Menage<'a> {
         Ok(bonnes)
     }
 
-    /// Les services dont une copie gardée a des données illisibles gardent toutes leurs
-    /// copies, sauf si on y a renoncé.
+    /// Les services dont une copie gardée a des blocs illisibles gardent toutes leurs
+    /// copies, sauf si on a renoncé à ces blocs.
     fn epargner<'v>(
         &mut self,
         sorts: &Sorts,
@@ -661,43 +664,64 @@ impl<'a> Menage<'a> {
         if sorts.malades.is_empty() {
             return Ok(());
         }
-        let mut arbres: BTreeMap<&str, Vec<Empreinte>> = BTreeMap::new();
-        for v in restent {
-            // Une copie d'ailleurs n'a pas de vieilles copies à garder.
-            let sienne = v.a_nous && v.machine == regle.machine;
-            let service = if sienne { &v.service[..] } else { "" };
-            arbres.entry(service).or_default().push(v.arbre);
+        let restent: Vec<&Vue> = restent.collect();
+        // Qui cite un dossier, ou un bloc illisible : chaque dossier n'est lu qu'une fois.
+        let mut liens: Vec<(usize, usize)> = Vec::new();
+        let mut vus = Vus::default();
+        let pile = restent.iter().map(|v| v.arbre).collect();
+        self.suivre(pile, |index, parent, id, sorte| {
+            let arbre = sorte == Sorte::Arbre;
+            if !arbre && !sorts.malades.contains_key(&(*id, sorte)) {
+                return false;
+            }
+            let Some((rang, _)) = index.rang(id, sorte) else {
+                return false;
+            };
+            let parent = parent.and_then(|p| index.rang(p, Sorte::Arbre));
+            liens.extend(parent.map(|(p, _)| (rang, p)));
+            let neuf = arbre && !vus.deja(rang);
+            vus.noter(rang);
+            neuf
+        })?;
+        liens.sort_unstable();
+        liens.dedup();
+        let index = &self.depot.index;
+        let mut racines: BTreeMap<usize, Vec<&Vue>> = BTreeMap::new();
+        for v in &restent {
+            let rang = index.rang(&v.arbre, Sorte::Arbre);
+            racines.entry(rang.map_or(0, |r| r.0)).or_default().push(v);
         }
-        let mut touches: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (service, pile) in arbres {
-            let mut vus = Vus::default();
-            let mut atteints: BTreeSet<u32> = BTreeSet::new();
-            self.suivre(pile, |index, id, sorte| {
-                if let Some(paquets) = sorts.malades.get(&(*id, sorte)) {
-                    atteints.extend(paquets);
+        let mut touches: BTreeMap<&str, (BTreeSet<Empreinte>, BTreeSet<_>)> = BTreeMap::new();
+        for (id, sorte) in sorts.malades.keys() {
+            // Du bloc vers les copies.
+            let mut pile: Vec<usize> = index.rang(id, *sorte).map(|r| r.0).into_iter().collect();
+            let mut montes: HashSet<usize> = HashSet::new();
+            while let Some(rang) = pile.pop() {
+                if !montes.insert(rang) {
+                    continue;
                 }
-                let rang = index.rang(id, sorte).map(|(rang, _)| rang);
-                let neuf = rang.is_some_and(|r| !vus.deja(r));
-                rang.into_iter().for_each(|r| vus.noter(r));
-                neuf
-            })?;
-            for n in atteints {
-                let nom = self.depot.index.paquet(n).map(chemin);
-                let nom = nom.unwrap_or_default();
-                if !regle.renonces.contains(&(service.to_owned(), nom.clone())) {
-                    let siens = touches.entry(nom).or_default();
-                    siens.insert(service.to_owned());
+                let debut = liens.partition_point(|(enfant, _)| *enfant < rang);
+                let parents = liens[debut..].iter().take_while(|(e, _)| *e == rang);
+                pile.extend(parents.map(|(_, p)| *p));
+                for v in racines.get(&rang).into_iter().flatten() {
+                    // Une copie d'ailleurs n'a pas de vieilles copies à garder.
+                    let sienne = v.a_nous && v.machine == regle.machine;
+                    let service = if sienne { &v.service[..] } else { "" };
+                    if !regle.renonces.contains(&(service.to_owned(), *id)) {
+                        let (blocs, copies) = touches.entry(service).or_default();
+                        blocs.insert(*id);
+                        copies.insert(Reverse((v.date, v.id)));
+                    }
                 }
             }
         }
-        for (paquet, mut services) in touches {
-            services.remove("");
-            self.bilan
-                .retires
-                .retain(|r| !services.contains(&r.service));
+        for (service, (blocs, copies)) in touches {
+            // Vide, il n'est celui d'aucune copie retirée.
+            self.bilan.retires.retain(|r| r.service != service);
             self.bilan.abimes.push(Abime {
-                paquet,
-                services: services.into_iter().collect(),
+                service: service.to_owned(),
+                blocs: blocs.into_iter().collect(),
+                copies: copies.into_iter().map(|Reverse((d, id))| (id, d)).collect(),
             });
         }
         Ok(())
@@ -716,7 +740,7 @@ impl<'a> Menage<'a> {
 
     /// Passe un fichier du dépôt à la corbeille. Faux s'il n'y est plus.
     fn ranger(&mut self, nom: &str) -> Result<bool, CoffreError> {
-        let vers = format!("{CORBEILLE}/{}/{nom}", self.jour);
+        let vers = format!("{CORBEILLE}/{}/{nom}", self.dossier);
         match self.depot.support.deplacer(nom, &vers) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             r => r.map(|()| true).map_err(sur(nom)),
@@ -728,7 +752,7 @@ impl<'a> Menage<'a> {
     fn marquer(&mut self, pile: Vec<Empreinte>) -> Result<Vus, CoffreError> {
         let mut utiles = Vus::default();
         let mut absent = None;
-        self.suivre(pile, |index, id, sorte| match index.rang(id, sorte) {
+        self.suivre(pile, |index, _, id, sorte| match index.rang(id, sorte) {
             None => {
                 absent = Some(*id);
                 false
@@ -745,17 +769,17 @@ impl<'a> Menage<'a> {
         }
     }
 
-    /// Passe à `noter` chaque morceau de ces arbres, et suit les arbres pour lesquels il
+    /// Passe à `noter` chaque morceau de ces arbres, après celui qui le cite, et suit les arbres pour lesquels il
     /// répond vrai.
     fn suivre(
         &mut self,
         mut pile: Vec<Empreinte>,
-        mut noter: impl FnMut(&index::Index, &Empreinte, Sorte) -> bool,
+        mut noter: impl FnMut(&index::Index, Option<&Empreinte>, &Empreinte, Sorte) -> bool,
     ) -> Result<(), CoffreError> {
         let depot = &*self.depot;
         let mut lecteur = Lecteur::new(depot)?;
-        let mut noter = |id: &Empreinte, sorte| noter(&depot.index, id, sorte);
-        pile.retain(|arbre| noter(arbre, Sorte::Arbre));
+        let mut noter = |de: Option<&_>, id: &_, sorte| noter(&depot.index, de, id, sorte);
+        pile.retain(|arbre| noter(None, arbre, Sorte::Arbre));
         while let Some(id) = pile.pop() {
             if (self.suivi)().is_break() {
                 return Err(CoffreError::Annule);
@@ -764,10 +788,10 @@ impl<'a> Menage<'a> {
             let mut arbre = lecteur.arbre(Some(id)).map_err(impossible)?;
             while let Some(noeud) = arbre.suivant().map_err(|_| illisible())? {
                 for morceau in noeud.content.iter().flatten() {
-                    noter(morceau, Sorte::Donnees);
+                    noter(Some(&id), morceau, Sorte::Donnees);
                 }
                 if let Some(sous) = noeud.subtree
-                    && noter(&sous, Sorte::Arbre)
+                    && noter(Some(&id), &sous, Sorte::Arbre)
                 {
                     pile.push(sous);
                 }
@@ -1014,7 +1038,7 @@ impl<'a> Menage<'a> {
     fn oublier(&mut self, perdus: &mut HashSet<Empreinte>) -> Result<Vec<String>, CoffreError> {
         let depot = &*self.depot;
         let anciens: Vec<Empreinte> = depot.index.fichiers().copied().collect();
-        let corbeille = format!("{CORBEILLE}/{}/{}", self.jour, index::DOSSIER);
+        let corbeille = format!("{CORBEILLE}/{}/{}", self.dossier, index::DOSSIER);
         let mut touches = Vec::new();
         let mut epargnes = HashSet::new();
         for ancien in anciens {
@@ -1165,7 +1189,7 @@ mod tests {
 
     /// Une copie par jour, en remontant depuis le 20 décembre 2026, un dimanche.
     fn jours(service: &str, combien: i64) -> Vec<Vue> {
-        let fin: Date = "2026-12-20".parse().unwrap();
+        let fin: jiff::civil::Date = "2026-12-20".parse().unwrap();
         let jour = |n| fin.checked_sub(jiff::Span::new().days(n)).unwrap();
         (0..combien)
             .map(|n| vue(service, &format!("{}T03:00:00Z", jour(n))))

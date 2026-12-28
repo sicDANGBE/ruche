@@ -58,9 +58,10 @@ struct Marque {
 /// lui-même, et dit lesquels tournent encore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Jeton {
-    /// Tirée au hasard une fois pour toutes : aucune autre machine ne l'a.
+    /// Ce qu'un seul lanceur à la fois peut avoir : qui l'avait avant celui-ci est mort. Une
+    /// machine clonée, ou redémarrée, doit en avoir une autre.
     pub installation: String,
-    /// Tiré au hasard à chaque démarrage de celui qui lance. Aucun processus ne survit
+    /// Tiré au hasard à chaque lancement de celui qui lance. Aucun processus ne survit
     /// au sien.
     pub lancement: String,
     /// Numéro de ce processus. Ils se suivent.

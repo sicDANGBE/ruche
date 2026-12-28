@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use ruche_coffre::Jeton;
 use ruche_state::Local;
 
-/// Clé dans l'état local. Elle ne le quitte jamais : aucune autre machine ne l'a.
-const CLE: &str = "coffre/installation";
+/// Change à chaque démarrage de la machine.
+const BOOT: &str = "/proc/sys/kernel/random/boot_id";
 
 /// Processus lancés par ce démon.
 #[derive(Debug)]
 pub(super) struct Jetons {
-    /// Cette installation et ce démarrage ; rien si le hasard ou le disque manquent :
+    /// Cette installation et ce lancement ; rien s'ils ne se lisent pas :
     /// les verrous se périment alors en 30 minutes, comme ceux de restic.
     noms: Option<(String, String)>,
     /// Le dernier numéro donné, et ceux qui tournent.
@@ -37,19 +37,18 @@ fn hasard() -> Result<String, String> {
     Ok(o.iter().map(|o| format!("{o:02x}")).collect())
 }
 
-fn installation(local: &Local) -> Result<String, String> {
-    let lu = local.lire(CLE).map_err(|e| e.to_string())?;
-    if let Some(connue) = lu.and_then(|b| String::from_utf8(b).ok()) {
-        return Ok(connue);
-    }
-    let neuve = hasard()?;
-    let ecrit = local.ecrire(CLE, neuve.as_bytes());
-    ecrit.map(|()| neuve).map_err(|e| e.to_string())
+/// Ce démarrage de cette machine, et cet état local, que seul un démon à la fois peut
+/// ouvrir. Un verrou d'un autre démarrage est peut-être celui d'une machine clonée, encore
+/// vivante : il attend 30 minutes, comme ceux de restic.
+fn installation(boot: &str, local: &Local) -> String {
+    let (disque, fichier) = local.fichier();
+    format!("{}/{disque}/{fichier}", boot.trim())
 }
 
 impl Jetons {
     pub(super) fn ouvrir(local: &Local) -> Arc<Self> {
-        let noms = installation(local).and_then(|i| Ok((i, hasard()?)));
+        let boot = std::fs::read_to_string(BOOT).map_err(|e| e.to_string());
+        let noms = boot.and_then(|b| Ok((installation(&b, local), hasard()?)));
         Arc::new(Jetons {
             noms: noms
                 .inspect_err(|e| ruche_journal::warn!("verrous de sauvegarde sans nom : {e}"))
@@ -78,5 +77,30 @@ impl Jetons {
             vivants,
         };
         Some((jeton, Tenu(self.clone(), numero)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Un disque système cloné, ou un état recopié : ce n'est plus la même machine, et
+    /// ses verrous ne sont pas les nôtres.
+    #[test]
+    fn copied_state_is_another_machine() {
+        let (ici, ailleurs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let vide = ruche_state::Store::new(ruche_state::Bus::new(1));
+        let nom = |d: &std::path::Path| {
+            let local = Local::ouvrir(d, &vide).unwrap();
+            assert_ne!(installation("a\n", &local), installation("b\n", &local));
+            Jetons::ouvrir(&local).donner().unwrap().0.installation
+        };
+        let avant = nom(ici.path());
+        assert_eq!(nom(ici.path()), avant, "relancé");
+        for f in std::fs::read_dir(ici.path()).unwrap() {
+            let f = f.unwrap();
+            std::fs::copy(f.path(), ailleurs.path().join(f.file_name())).unwrap();
+        }
+        assert_ne!(nom(ailleurs.path()), avant, "recopié");
     }
 }
