@@ -279,7 +279,7 @@ l'audit et seulement ses droits :
    droits = ["membre", "debug"]
    ```
 
-Alice se connecte en SSH avec son compte et utilise `ruche` directement. Les
+Alice se connecte en SSH avec son compte (ou se passe de SSH : [guide](guide-acces-distant.md)) et utilise `ruche` directement. Les
 droits valent pour le namespace nommé et ses projets : `membre` gère services,
 portes, envols, secrets et configs ; `admin` (niveau 2 ou `plateforme`) gère aussi les
 droits ; `debug` ouvre un conteneur de débogage ; `debug-tracer` permet de tracer

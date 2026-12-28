@@ -26,6 +26,8 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Config", neuf("config", 2)),
     ("Service.configs", neuf("configs", 2)),
     ("Service.env_from", neuf("env_de", 2)),
+    // Sans `uid`, une personne a toujours des `cles`.
+    ("Personne.cles", neuf("cles", 2)),
 ];
 
 const fn neuf(champ: &'static str, niveau: u32) -> Nouveaute {

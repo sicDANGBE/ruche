@@ -2,8 +2,11 @@
 #![forbid(unsafe_code)]
 
 mod aide;
+mod cible;
+mod cle;
 mod complete;
 mod debug;
+mod ecoute;
 mod explain;
 mod image;
 mod install;
@@ -18,6 +21,7 @@ mod rendu;
 mod secret;
 mod status;
 
+pub use ecoute::{EcouteAdmin, PORT_ADMIN, privee};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -32,6 +36,8 @@ use ruche_journal::Level;
 use serde_json::Value;
 
 pub use aide::parse;
+pub use cible::CibleAction;
+pub use cle::CleAction;
 pub use complete::install_bash;
 pub use complete::{Shell, complete_from_env};
 pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
@@ -50,6 +56,13 @@ pub struct Cli {
     /// Socket de l'API locale.
     #[arg(long, global = true, env = "RUCHE_SOCKET", default_value = DEFAULT_SOCKET)]
     pub socket: PathBuf,
+    /// Machine distante, retenue par `ruche cible add`, au lieu de celle-ci.
+    #[arg(long, global = true, value_name = "MACHINE", add = Noms::new(complete::cibles))]
+    pub sur: Option<String>,
+    /// Fichier de votre clé, pour `--sur` et `ruche cle` ; sans elle :
+    /// `~/.config/ruche/cle.json`.
+    #[arg(long, global = true, value_name = "FICHIER", value_hint = clap::ValueHint::FilePath)]
+    pub cle: Option<PathBuf>,
     /// Commande.
     #[command(subcommand)]
     pub command: Commande,
@@ -135,6 +148,11 @@ pub enum Commande {
         /// Autorités supplémentaires (PEM) pour joindre l'annuaire ACME (serveur de test).
         #[arg(long)]
         acme_racine: Option<PathBuf>,
+        /// Administration à distance : port, ouvert sur les adresses privées
+        /// de la machine dès qu'une personne a une clé ; `adresse:port` pour
+        /// une seule adresse ; `non` pour ne jamais l'ouvrir.
+        #[arg(long, value_name = "PORT", default_value = "30000")]
+        admin: EcouteAdmin,
     },
     /// Déverrouille Ruche avec 2 parts sur 3 (saisie masquée, ou tube).
     Unlock,
@@ -416,6 +434,26 @@ Pour lister les objets qui existent : `ruche get service`.")]
         #[arg(long)]
         json: bool,
     },
+    /// Montre votre clé d'administration à distance, la crée, l'ouvre ou la ferme.
+    #[command(after_help = "Exemples :
+  ruche cle creer                              une fois, sur votre poste
+  ruche cle                                    sa partie publique, à déclarer
+  ruche --cle /media/usb/ruche.cle cle creer   clé de secours, à ranger ailleurs")]
+    Cle {
+        /// Action ; sans elle, affiche la partie publique.
+        #[command(subcommand)]
+        action: Option<CleAction>,
+    },
+    /// Retient les machines à administrer à distance, sans SSH.
+    #[command(after_help = "Exemples :
+  ruche cible add dsm01 ruche1.…     la carte vient de `ruche node carte`, sur dsm01
+  ruche --sur dsm01 status
+  ruche --sur dsm01 apply -f site.toml")]
+    Cible {
+        /// Action ; sans elle, la liste.
+        #[command(subcommand)]
+        action: Option<CibleAction>,
+    },
     /// Relie cette machine à un cluster, avec la carte de celle qui l'a créé.
     ///
     /// Cette machine n'accepte alors plus que celle de la carte. Celle-ci doit
@@ -434,6 +472,39 @@ Pour lister les objets qui existent : `ruche get service`.")]
         #[arg(long, conflicts_with_all = ["carte", "adresse"])]
         annuler: bool,
     },
+}
+
+impl Commande {
+    /// Vrai si la commande n'a de sens que sur cette machine.
+    fn locale(&self) -> bool {
+        matches!(
+            self,
+            Commande::Install(_)
+                | Commande::Update(_)
+                | Commande::Doctor(_)
+                | Commande::Uninstall(_)
+                | Commande::Check { .. }
+                | Commande::Init { .. }
+                | Commande::Server { .. }
+                | Commande::Completion { .. }
+                | Commande::Cle { .. }
+                | Commande::Cible { .. }
+                | Commande::Audit {
+                    action: AuditAction::Verify { file: Some(_) }
+                }
+        )
+    }
+
+    /// Vrai si la commande n'appelle aucun démon.
+    fn seule(&self) -> bool {
+        self.locale()
+            || matches!(
+                self,
+                Commande::Help { .. }
+                    | Commande::Explain { .. }
+                    | Commande::Apply { dry_run: true, .. }
+            )
+    }
 }
 
 fn kinds() -> PossibleValuesParser {
@@ -643,6 +714,11 @@ pub enum MfaAction {
     },
     /// Enregistre votre application, avec le code d'invitation reçu.
     Enroler,
+    /// Donne un code à une machine distante, par exemple avant un script.
+    ///
+    /// Il permet de modifier pendant 8 heures avec la même clé. Sans cette
+    /// commande, le code est demandé quand il manque.
+    Code,
     /// Oublie le second facteur d'une personne (administrateur).
     Reinitialiser {
         /// Personne.
@@ -746,7 +822,15 @@ pub enum NodeAction {
 /// Exécute une commande qui ne demande pas le démon local en processus.
 /// Renvoie `None` pour les commandes gérées par le binaire lui-même.
 pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
-    let api = ApiClient::new(&cli.socket);
+    let api = match &cli.sur {
+        Some(nom) if !cli.command.seule() => {
+            match cible::client(nom, cli.cle.as_deref(), false).await {
+                Ok(api) => api,
+                Err(e) => return Some(e.dire()),
+            }
+        }
+        _ => ApiClient::new(&cli.socket),
+    };
     Some(match &cli.command {
         Commande::Install(_)
         | Commande::Update(_)
@@ -755,6 +839,8 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         | Commande::Doctor(_)
         | Commande::Init { .. }
         | Commande::Server { .. } => return None,
+        Commande::Cle { action } => cle::run(cli.cle.as_deref(), action.as_ref()).await,
+        Commande::Cible { action } => cible::run(action.as_ref()),
         Commande::Unlock => master::unlock(&api).await,
         Commande::Rekey => master::rekey(&api).await,
         Commande::Join { annuler: true, .. } => noeud::cancel(&api).await,

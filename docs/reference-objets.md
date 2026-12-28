@@ -380,7 +380,7 @@ Images et dépôts réservés au débogage, permis dans tous les namespaces : [g
 
 ## `personne`
 
-Un compte de la machine, reconnu par Ruche.
+Un compte de la machine, ou quelqu'un qui administre à distance avec sa clé.
 
 - Vit dans : `plateforme` seulement
 - Dans Kubernetes : User
@@ -393,11 +393,12 @@ namespace = "plateforme"
 uid = 1001
 ```
 
-Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes).
+Sans objet `droit`, une personne ne peut rien faire. Suite : [Donner accès à d'autres personnes](guide-demarrage.md#6-donner-accès-à-dautres-personnes), [Administrer sans SSH](guide-acces-distant.md).
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
-| `uid` | entier | obligatoire | numéro du compte Linux (`id -u alice`), unique, différent de 0 |
+| `uid` | entier | obligatoire sans `cles` | numéro du compte Linux (`id -u alice`), unique, différent de 0 |
+| `cles` | liste de textes | obligatoire sans `uid` | clés publiques données par `ruche cle` sur ses postes, 8 au plus, pour administrer à distance ; une clé n'appartient qu'à une personne |
 
 ## `droit`
 

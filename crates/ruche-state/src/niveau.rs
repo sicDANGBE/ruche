@@ -173,6 +173,10 @@ mod tests {
             },
             objet(envol),
             r.fondation(),
+            objet(&format!(
+                "kind = \"personne\"\nnamespace = \"plateforme\"\ncles = [\"{}\"]\n",
+                ruche_core::CleAdmin::depuis([1; 32])
+            )),
             objet(
                 "kind = \"config\"\nnamespace = \"a/x\"\n[fichiers]\n\"a.conf\" = \"x\"\n[valeurs]\nA = \"1\"\n",
             ),

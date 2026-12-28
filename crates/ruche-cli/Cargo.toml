@@ -12,15 +12,27 @@ ruche-core.workspace = true
 ruche-journal.workspace = true
 ruche-config.workspace = true
 ruche-api.workspace = true
+ruche-lien.workspace = true
 ruche-audit.workspace = true
 jiff.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
-tokio = { workspace = true, features = ["signal", "process"] }
+tokio = { workspace = true, features = ["signal", "process", "net", "time"] }
 nix = { workspace = true, features = ["term"] }
-rustix = { workspace = true, features = ["termios"] }
+rustix = { workspace = true, features = ["termios", "process"] }
 ruche-debug.workspace = true
 serde_json.workspace = true
+argon2.workspace = true
+chacha20poly1305.workspace = true
+data-encoding.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+tokio-rustls.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

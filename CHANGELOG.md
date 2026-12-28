@@ -26,6 +26,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Ajouté
 
+- Administrer une machine depuis votre poste, sans SSH : `ruche --sur dsm01 status`. Chaque
+  personne a sa clé (`ruche cle`, champ `cles` de `personne`), modifier demande un code du
+  téléphone, et `ruche unlock` marche aussi à distance. Le port 30000 n'est ouvert que sur
+  le réseau local, et seulement si une clé est déclarée :
+  [guide](docs/guide-acces-distant.md).
 - **Réglages** : un objet `config` garde des fichiers et des valeurs, comme un ConfigMap de
   Kubernetes. Un service les reçoit par `[configs]` (des fichiers dans un dossier) ou `env_de`
   (des variables). Changer une `config` remplace l'instance ; si sa sonde échoue, l'ancienne revient
@@ -34,6 +39,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### À faire en mettant à jour
 
+- Dès la première `personne` avec des `cles`, l'état ne se relit plus avec une version plus ancienne.
+  Dans un cluster, Ruche refuse la première (`R1523`) tant qu'une machine ne sait pas les lire.
 - Dès la première `config`, l'état ne se relit plus avec une version plus ancienne. Dans un cluster,
   Ruche refuse la première tant qu'une machine n'est pas en 0.5.0.
 
