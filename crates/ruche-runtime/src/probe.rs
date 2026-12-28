@@ -297,9 +297,28 @@ fn fetch(host: &str, port: &str, path: &str) -> ExitCode {
     }
 }
 
+fn demander(url: &str) -> std::io::Result<String> {
+    use std::io::{Error, Read, Write};
+    use std::net::ToSocketAddrs;
+    let (hote, chemin) = url.split_once('/').unwrap_or((url, ""));
+    let adresse = hote.to_socket_addrs()?.next();
+    let adresse = adresse.ok_or_else(|| Error::other("aucune adresse"))?;
+    let delai = std::time::Duration::from_secs(10);
+    let mut s = std::net::TcpStream::connect_timeout(&adresse, delai)?;
+    s.set_read_timeout(Some(delai))?;
+    write!(s, "GET /{chemin} HTTP/1.0\r\n\r\n")?;
+    let mut t = String::new();
+    s.read_to_string(&mut t)?;
+    let (_, corps) = t
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| Error::other("connexion coupée"))?;
+    Ok(corps.to_owned())
+}
+
 /// Petit serveur HTTP/1.0 : `/` → ok, `/env/NOM` → variable, `/resolve/NOM`
 /// → adresse IPv4 résolue, `/read/CHEMIN` → contenu de `/CHEMIN`,
-/// `/write/CHEMIN` → y écrit `x`.
+/// `/write/CHEMIN` → y écrit `x`, `/get/HOTE:PORT/CHEMIN` → ce que répond un
+/// autre serveur de cette sorte.
 fn http(port: &str) -> ExitCode {
     use std::io::{BufRead, BufReader, Write};
     use std::net::ToSocketAddrs;
@@ -331,6 +350,11 @@ fn http(port: &str) -> ExitCode {
                     Some(a) => (200, a.ip().to_string()),
                     None => (502, String::new()),
                 },
+                Err(e) => (502, e.to_string()),
+            }
+        } else if let Some(u) = path.strip_prefix("/get/") {
+            match demander(u) {
+                Ok(t) => (200, t),
                 Err(e) => (502, e.to_string()),
             }
         } else if let Some(p) = path.strip_prefix("/read/") {

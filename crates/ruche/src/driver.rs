@@ -156,6 +156,11 @@ fn runtime_err(e: ruche_runtime::RuntimeError) -> String {
     err(e.code(), e)
 }
 
+/// Préfixe des espaces réseau où Ruche écoute pour un projet.
+const PASSAGES: &str = "passages-";
+/// Première adresse de cet espace réseau, qui ne mène à aucun service.
+const PORTEUR: &str = "";
+
 fn net_err(e: ruche_net::NetError) -> String {
     err(e.code(), e)
 }
@@ -632,6 +637,110 @@ impl RuntimeDriver {
         for s in old {
             self.release_session(&s).await;
         }
+    }
+
+    /// Espace réseau branché sur le pont du projet, où Ruche écoute pour lui.
+    /// Son dossier sert à [`Self::ouvrir_passage`].
+    pub async fn brancher_passages(
+        &self,
+        ns: &NamespacePath,
+        net: &ProjectNet,
+    ) -> Result<PathBuf, String> {
+        let addr = self.adresse_passage(ns, PORTEUR).await?;
+        let id = format!("{PASSAGES}{}", net.bridge);
+        let path = link::netns_path(&self.0.paths.netns, &id);
+        let (p, net) = (path.clone(), net.clone());
+        tokio::task::spawn_blocking(move || {
+            link::create_netns(&p)?;
+            link::ensure_bridge(&net)?;
+            link::attach(&id, &p, &net, addr)
+        })
+        .await
+        .map_err(|e| err("R0901", e))?
+        .map_err(net_err)?;
+        Ok(path)
+    }
+
+    async fn adresse_passage(&self, ns: &NamespacePath, id: &str) -> Result<Ipv4Addr, String> {
+        let mut alloc = self.0.alloc.lock().await;
+        let avant = alloc.clone();
+        let addr = alloc.ipam.passage(ns, id).map_err(net_err)?;
+        if *alloc != avant {
+            self.save_alloc(&alloc)?;
+        }
+        Ok(addr)
+    }
+
+    /// Donne au service `id` son adresse de passage dans le projet `ns`.
+    pub async fn ouvrir_passage(
+        &self,
+        ns: &NamespacePath,
+        netns: &Path,
+        id: &str,
+    ) -> Result<Ipv4Addr, String> {
+        let addr = self.adresse_passage(ns, id).await?;
+        let netns = netns.to_owned();
+        tokio::task::spawn_blocking(move || link::add_extra(&netns, addr))
+            .await
+            .map_err(|e| err("R0901", e))?
+            .map_err(net_err)?;
+        Ok(addr)
+    }
+
+    /// Rend l'adresse d'un passage fermé.
+    pub async fn fermer_passage(&self, ns: &NamespacePath, netns: &Path, id: &str) {
+        let addr = self.0.alloc.lock().await.ipam.passages(ns).remove(id);
+        if let Some(addr) = addr {
+            let netns = netns.to_owned();
+            let retrait = tokio::task::spawn_blocking(move || link::del_extra(&netns, addr));
+            if let Ok(Err(e)) = retrait.await {
+                ruche_journal::warn!("passage vers {id} : {}", net_err(e));
+            }
+        }
+        self.garder_passages(ns, |i| i != id).await;
+    }
+
+    /// Rend les adresses de passage du projet que `garder` ne retient pas.
+    pub async fn garder_passages(&self, ns: &NamespacePath, garder: impl Fn(&str) -> bool) {
+        let mut alloc = self.0.alloc.lock().await;
+        let avant = alloc.clone();
+        for id in alloc.ipam.passages(ns).into_keys() {
+            if id != PORTEUR && !garder(&id) {
+                alloc.ipam.release_passage(ns, &id);
+            }
+        }
+        if *alloc != avant
+            && let Err(e) = self.save_alloc(&alloc)
+        {
+            ruche_journal::error!("{e}");
+        }
+    }
+
+    /// Retire les espaces réseau des passages : un seul, ou tous ceux d'un
+    /// démon précédent.
+    pub async fn debrancher_passages(&self, pont: Option<&str>) {
+        let dossier = self.0.paths.netns.clone();
+        let un = pont.map(|p| format!("{PASSAGES}{p}"));
+        let retrait = tokio::task::spawn_blocking(move || {
+            let ids = match un {
+                Some(id) => vec![id],
+                None => std::fs::read_dir(&dossier)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n.starts_with(PASSAGES))
+                    .collect(),
+            };
+            for id in ids {
+                let netns = link::netns_path(&dossier, &id);
+                let fait = link::delete_link(&link::host_veth(&id));
+                if let Err(e) = fait.and_then(|()| link::delete_netns(&netns)) {
+                    ruche_journal::warn!("{id} : {}", net_err(e));
+                }
+            }
+        });
+        let _ = retrait.await;
     }
 
     /// Ponts de tous les projets connus de ce nœud.

@@ -200,7 +200,7 @@ pub struct Purge;
 
 impl Purge {
     pub fn now() {
-        for root in [CGROUP.to_string(), format!("{CGROUP}-debug")] {
+        for root in ["", "-debug", "-b", "-b-debug"].map(|s| format!("{CGROUP}{s}")) {
             let Ok(dir) = std::fs::read_dir(root) else {
                 continue;
             };
@@ -388,6 +388,53 @@ pub fn instances(data: &Path) -> Vec<(String, Ipv4Addr)> {
         .collect();
     v.sort();
     v
+}
+
+/// Réseau d'une deuxième machine, reliée à la première : `10.99.0.1` et
+/// `10.99.0.2`.
+pub struct Voisine {
+    pub dossier: tempfile::TempDir,
+}
+
+pub const VOISINE: &str = "/run/netns/ruche-it-b";
+
+impl Voisine {
+    pub fn neuve() -> Voisine {
+        Voisine::oublier();
+        let sh = |c: &str| ok(Command::new("sh").args(["-ec", c]));
+        sh("ip netns add ruche-it-b
+            ip link add it-a type veth peer name it-b netns ruche-it-b
+            ip addr add 10.99.0.1/24 dev it-a && ip link set it-a up
+            ip -n ruche-it-b addr add 10.99.0.2/24 dev it-b
+            ip -n ruche-it-b link set it-b up && ip -n ruche-it-b link set lo up");
+        let dossier = tempfile::tempdir().unwrap();
+        let script = format!(
+            "#!/bin/sh\nn=$#\nwhile [ $n -gt 0 ]; do a=$1; shift; [ \"$a\" = {CGROUP} ] && a={CGROUP}-b; \
+             set -- \"$@\" \"$a\"; n=$((n-1)); done\nexec nsenter --net={VOISINE} {} \"$@\"\n",
+            bin().display()
+        );
+        let p = dossier.path().join("ruche-b");
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Voisine { dossier }
+    }
+
+    /// Démon de cette machine : à donner à [`Daemon::start_as`].
+    pub fn bin(&self) -> PathBuf {
+        self.dossier.path().join("ruche-b")
+    }
+
+    fn oublier() {
+        let _ = Command::new("ip").args(["link", "del", "it-a"]).output();
+        let del = ["netns", "del", "ruche-it-b"];
+        let _ = Command::new("ip").args(del).output();
+    }
+}
+
+impl Drop for Voisine {
+    fn drop(&mut self) {
+        Voisine::oublier();
+    }
 }
 
 pub fn wait_ready(data: &Path) -> (String, Ipv4Addr) {

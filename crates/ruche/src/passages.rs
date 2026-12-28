@@ -8,11 +8,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use ruche_config::{Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
-use ruche_state::{Placement, Store};
+use ruche_net::ProjectNet;
+use ruche_state::{Placement, StateNode, Store};
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinHandle;
+
+use crate::cluster::Cluster;
+use crate::driver::RuntimeDriver;
+
+/// Un passage retiré reste ouvert ce temps-là : des conteneurs tiennent encore
+/// son adresse du DNS.
+const SURSIS: Duration = Duration::from_secs(10);
+const _: () = assert!(SURSIS.as_secs() > ruche_dns::TTL as u64);
+/// Connexions servies en même temps pour un projet ; les suivantes attendent.
+/// Un conteneur ne prend pas toutes celles que Ruche peut ouvrir.
+const PAR_PROJET: usize = 1000;
 
 /// Service vu d'un projet.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -107,6 +126,226 @@ pub fn permis<'a>(
         }
     }
     Ok(s)
+}
+
+/// Port ouvert ; se ferme quand on le lâche.
+#[derive(Debug)]
+struct Ecoute(JoinHandle<()>);
+
+impl Drop for Ecoute {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Debug)]
+struct Passage {
+    addr: Ipv4Addr,
+    ecoutes: BTreeMap<u16, Ecoute>,
+    /// Depuis quand il ne sert plus.
+    retire: Option<Instant>,
+}
+
+/// Là où Ruche écoute pour un projet : branché sur son pont comme une instance.
+/// Personne d'autre ne s'y joint, et un programme de la machine garde ses ports.
+#[derive(Debug)]
+struct Projet {
+    net: ProjectNet,
+    netns: PathBuf,
+    places: Arc<Semaphore>,
+    ouverts: BTreeMap<Cible, Passage>,
+}
+
+/// Passages ouverts sur cette machine.
+#[derive(Debug)]
+pub struct Passages {
+    driver: RuntimeDriver,
+    cluster: Weak<Cluster>,
+    projets: BTreeMap<NamespacePath, Projet>,
+    /// Ce qui n'a pas marché ou manque, déjà dit.
+    dits: BTreeSet<String>,
+    neuf: bool,
+    /// Lâché avec le reste : les connexions ouvertes se ferment.
+    fin: watch::Sender<()>,
+}
+
+impl Passages {
+    /// Aucun encore. Ceux d'un démon précédent sont retirés.
+    pub async fn new(driver: RuntimeDriver, cluster: Weak<Cluster>) -> Self {
+        driver.debrancher_passages(None).await;
+        Passages {
+            driver,
+            cluster,
+            projets: BTreeMap::new(),
+            dits: BTreeSet::new(),
+            neuf: true,
+            fin: watch::Sender::new(()),
+        }
+    }
+
+    /// Ouvre ce qui manque, ferme ce qui ne sert plus.
+    pub async fn regler(&mut self, etat: &StateNode) {
+        let nets: BTreeMap<_, _> = self.driver.projects().await.into_iter().collect();
+        let noms: Vec<NamespacePath> = nets.keys().cloned().collect();
+        let voulus = {
+            let s = etat.read();
+            voulus(&s, &etat.placement(&s), &noms)
+        };
+        let Some(voulus) = voulus else { return };
+        if std::mem::take(&mut self.neuf) {
+            for ns in &noms {
+                let voulu = |id: &str| voulus.keys().any(|c| c.pour == *ns && c.id() == id);
+                self.driver.garder_passages(ns, voulu).await;
+            }
+        }
+        let mut dits = BTreeSet::new();
+        for (c, ports) in &voulus {
+            if ports.is_empty() {
+                dits.insert(format!(
+                    "{c} : injoignable, il ne déclare aucun `ports` ; il en faut pour un service \
+                     d'une autre machine ou d'une équipe"
+                ));
+            } else if let Err(e) = self.ouvrir(&nets[&c.pour], c, ports).await {
+                dits.insert(format!("{c} : {e}"));
+            }
+        }
+        for d in dits.difference(&self.dits) {
+            ruche_journal::warn!("{d}");
+        }
+        self.dits = dits;
+        self.fermer(&voulus).await;
+    }
+
+    async fn ouvrir(
+        &mut self,
+        net: &ProjectNet,
+        c: &Cible,
+        ports: &BTreeSet<u16>,
+    ) -> Result<(), String> {
+        let projet = match self.projets.get_mut(&c.pour) {
+            Some(p) => p,
+            None => {
+                let netns = self.driver.brancher_passages(&c.pour, net).await?;
+                let neuf = Projet {
+                    net: net.clone(),
+                    netns,
+                    places: Arc::new(Semaphore::new(PAR_PROJET)),
+                    ouverts: BTreeMap::new(),
+                };
+                self.projets.entry(c.pour.clone()).or_insert(neuf)
+            }
+        };
+        if !projet.ouverts.contains_key(c) {
+            let id = c.id();
+            let addr = self.driver.ouvrir_passage(&c.pour, &projet.netns, &id);
+            let neuf = Passage {
+                addr: addr.await?,
+                ecoutes: BTreeMap::new(),
+                retire: None,
+            };
+            projet.ouverts.insert(c.clone(), neuf);
+        }
+        let Some(p) = projet.ouverts.get_mut(c) else {
+            return Ok(());
+        };
+        p.retire = None;
+        p.ecoutes.retain(|port, _| ports.contains(port));
+        for port in ports {
+            if !p.ecoutes.contains_key(port) {
+                let l = ecouter(&projet.netns, p.addr, *port).await?;
+                let servir = Servir {
+                    port: *port,
+                    cible: c.clone(),
+                    cluster: self.cluster.clone(),
+                    places: projet.places.clone(),
+                    fin: self.fin.subscribe(),
+                };
+                p.ecoutes
+                    .insert(*port, Ecoute(tokio::spawn(servir.servir(l))));
+            }
+        }
+        Ok(())
+    }
+
+    async fn fermer(&mut self, voulus: &BTreeMap<Cible, BTreeSet<u16>>) {
+        for (ns, projet) in &mut self.projets {
+            let mut finis = Vec::new();
+            for (c, p) in &mut projet.ouverts {
+                if voulus.get(c).is_none_or(BTreeSet::is_empty)
+                    && p.retire.get_or_insert_with(Instant::now).elapsed() >= SURSIS
+                {
+                    finis.push(c.clone());
+                }
+            }
+            for c in finis {
+                projet.ouverts.remove(&c);
+                self.driver.fermer_passage(ns, &projet.netns, &c.id()).await;
+            }
+        }
+        let vide = |p: &Projet| p.ouverts.is_empty();
+        for p in self.projets.values().filter(|p| vide(p)) {
+            self.driver.debrancher_passages(Some(&p.net.bridge)).await;
+        }
+        self.projets.retain(|_, p| !vide(p));
+    }
+
+    /// Adresse où ce projet joint ce service, s'il passe par ici.
+    pub fn adresse(&self, pour: &NamespacePath, s: &ServiceSpec) -> Option<Ipv4Addr> {
+        let c = Cible {
+            pour: pour.clone(),
+            ns: s.namespace.clone(),
+            nom: s.name.clone(),
+        };
+        let p = self.projets.get(pour)?.ouverts.get(&c)?;
+        (p.retire.is_none() && !p.ecoutes.is_empty()).then_some(p.addr)
+    }
+}
+
+/// Ouvre un port dans l'espace réseau des passages.
+async fn ecouter(netns: &Path, addr: Ipv4Addr, port: u16) -> Result<TcpListener, String> {
+    let netns = netns.to_owned();
+    let l = tokio::task::spawn_blocking(move || {
+        ruche_net::link::in_netns(&netns, move || {
+            Ok(std::net::TcpListener::bind((addr, port)))
+        })
+    });
+    let l = l.await.map_err(|e| e.to_string())?;
+    let l = l.map_err(|e| format!("error[{}]: {e}", e.code()))?;
+    let l = l.and_then(|l| {
+        l.set_nonblocking(true)?;
+        TcpListener::from_std(l)
+    });
+    l.map_err(|e| format!("port {port} : {e}"))
+}
+
+struct Servir {
+    port: u16,
+    cible: Cible,
+    cluster: Weak<Cluster>,
+    places: Arc<Semaphore>,
+    fin: watch::Receiver<()>,
+}
+
+impl Servir {
+    async fn servir(self, l: TcpListener) {
+        while let Ok(place) = self.places.clone().acquire_owned().await {
+            let Ok((client, _)) = l.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let Some(cluster) = self.cluster.upgrade() else {
+                return;
+            };
+            let (c, port, mut fin) = (self.cible.clone(), self.port, self.fin.clone());
+            tokio::spawn(async move {
+                let _place = place;
+                tokio::select! {
+                    () = cluster.passer(&c, port, client) => {}
+                    _ = fin.changed() => {}
+                }
+            });
+        }
+    }
 }
 
 #[cfg(test)]

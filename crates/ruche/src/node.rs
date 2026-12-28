@@ -25,6 +25,7 @@ use crate::edge::{Edge, Entree};
 use crate::images::NodeImages;
 use crate::keyring::{Keyring, SecretReader};
 use crate::operate::NodeOperator;
+use crate::passages::Passages;
 
 /// Rythme de la boucle de réconciliation.
 const TICK: Duration = Duration::from_secs(1);
@@ -197,8 +198,10 @@ impl Drop for ProjectDns {
 
 /// Met les zones à jour ; démarre le DNS des nouveaux projets et arrête celui
 /// des projets qui n'existent plus.
+#[allow(clippy::too_many_arguments)]
 async fn sync_dns(
     driver: &RuntimeDriver,
+    passages: &Passages,
     state: &StateNode,
     endpoints: &BTreeMap<String, Vec<String>>,
     dns: &mut BTreeMap<NamespacePath, ProjectDns>,
@@ -206,7 +209,14 @@ async fn sync_dns(
     upstream: SocketAddr,
     reserve: &Reserve,
 ) {
-    let addrs = |svc: &ServiceSpec| -> Vec<Ipv4Addr> {
+    let addrs = |ns: &NamespacePath, svc: &ServiceSpec| -> Vec<Ipv4Addr> {
+        if let Some(a) = passages.adresse(ns, svc) {
+            return vec![a];
+        }
+        if svc.namespace != *ns {
+            // Le pont d'un autre projet ne se joint pas.
+            return vec![];
+        }
         endpoints
             .get(&format!("{}/{}", svc.namespace, svc.name))
             .map(|ids| ids.iter().filter_map(|id| driver.addr(id)).collect())
@@ -224,7 +234,8 @@ async fn sync_dns(
         garde
     });
     for (ns, net) in projects {
-        let zone = Arc::new(ruche_dns::zone_for(&ns, &state.read(), &addrs));
+        let zone = ruche_dns::zone_for(&ns, &state.read(), &|s| addrs(&ns, s));
+        let zone = Arc::new(zone);
         if let Some(p) = dns.get(&ns) {
             p.zone.send_if_modified(|z| {
                 let changed = **z != *zone;
@@ -580,8 +591,10 @@ pub async fn start(
         ports,
         edge.table.subscribe(),
     ));
+    let faible = cluster.faible();
     let task = tokio::spawn(async move {
         let start = Instant::now();
+        let mut passages = Passages::new(driver.clone(), faible).await;
         let mut dns = BTreeMap::new();
         let mut failed = BTreeMap::new();
         let mut last = BTreeMap::new();
@@ -618,8 +631,11 @@ pub async fn start(
                 last = status;
             }
             let eps = endpoints.borrow().clone();
+            // Avant le DNS, qui donne leurs adresses.
+            passages.regler(&state).await;
             sync_dns(
                 &driver,
+                &passages,
                 &state,
                 &eps,
                 &mut dns,
