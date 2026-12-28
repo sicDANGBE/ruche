@@ -122,6 +122,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   [Guide](docs/guide-demarrage.md#7-plusieurs-copies-et-retour-en-arrière).
 - **Revenir en arrière** : `ruche historique` montre les 5 dernières versions d'un service, et
   `ruche revenir` remet la précédente.
+- **Plusieurs conteneurs dans un service** : `[containers.<nom>]` place un cache ou un envoi de
+  journaux à côté de l'application, joignable par `localhost`. Il démarre avant elle, s'arrête
+  après elle, et est relancé seul s'il tombe. Il garde son image, ses limites et ses secrets.
+  [Guide](docs/guide-depuis-kubernetes.md#plusieurs-conteneurs).
 
 ### Changé
 
@@ -158,7 +162,7 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   plus ancienne. Dans un cluster, Ruche la refuse (`R1523`) tant qu'une machine n'est pas en 0.5.0.
   `config`, `cles` d'une `personne`, `node` dans une déclaration, machine choisie par
   Ruche, `--ensemble`,
-  `[demarrage]`, `relance_apres`, `copies`.
+  `[demarrage]`, `relance_apres`, `[containers.x]`, `copies`.
 - Une application figée, qui était relancée après 30 secondes environ, l'est maintenant après
   5 minutes. Pour l'ancien comportement : `relance_apres = "0s"` dans `[probe]`.
 

@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use ruche_config::{Diagnostic, EnvValue, HttpMode, Kind, Listen, Object, Probe, Severity, load};
+use ruche_config::{
+    ConfigSpec, Diagnostic, EnvValue, HttpMode, Kind, Listen, Object, Probe, Severity, load,
+};
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(
@@ -743,4 +746,67 @@ fn a_service_with_a_volume_has_one_copy() {
     let e = load_str(&src).unwrap_err();
     assert_eq!(codes(&e), ["R0217"], "{e:#?}");
     load_str(&(service_top("copies = 1") + volume)).unwrap();
+}
+
+const SIDE: &str = "[containers.cache]\nimage = \"docker.io/library/redis@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\ncpu = \"200m\"\nmemory = \"64Mi\"\n";
+
+#[test]
+fn added_containers_are_read_and_seen_as_small_services() {
+    let src = service_top("")
+        + "[volumes.data]\npath = \"/var/lib/app\"\nsize = \"1Gi\"\n"
+        + SIDE
+        + "probe_tcp = 6379\n[containers.cache.env]\nMODE = \"cache\"\nCLE = { secret = \"cle\" }\n[containers.cache.volumes]\ndata = \"/data\"\n[containers.cache.configs]\nreglages = \"/etc/redis\"\n";
+    let l = load_str(&src).unwrap();
+    let Object::Service(s) = &l.object else {
+        panic!()
+    };
+    let name = "cache".parse().unwrap();
+    let c = s.container(&name).unwrap();
+    assert_eq!((&c.name, &c.namespace), (&s.name, &s.namespace));
+    assert_eq!(c.volumes.values().next().unwrap().path, "/data");
+    assert_eq!(s.volumes.values().next().unwrap().path, "/var/lib/app");
+    assert_eq!(c.env.len(), 2);
+    assert!(s.secrets().any(|n| n.as_str() == "cle"));
+    assert!(s.config_names().any(|n| n.as_str() == "reglages"));
+    assert_eq!(s.images().count(), 2);
+    assert_eq!(s.pod_memory().0, s.resources.memory.0 + (64 << 20));
+
+    let config = ConfigSpec {
+        name: "reglages".parse().unwrap(),
+        namespace: s.namespace.clone(),
+        files: [("redis.conf".to_owned(), "x".to_owned())].into(),
+        values: BTreeMap::new(),
+    };
+    let full = s.with_configs(|_| Some(config.clone())).unwrap();
+    assert!(full.config_files.is_empty());
+    let c = full.container(&name).unwrap();
+    assert!(c.config_files.contains_key("/etc/redis/redis.conf"));
+}
+
+#[test]
+fn a_container_cannot_take_a_port_or_a_volume_that_is_not_its_own() {
+    let refused = |more: &str| {
+        let e = load_str(&(service_top("ports = [80]") + SIDE + more)).unwrap_err();
+        assert!(e.iter().all(|e| e.help.is_some()), "{e:#?}");
+        codes(&e).join(" ")
+    };
+    assert_eq!(refused("probe_tcp = 80\n"), "R0218");
+    let second = SIDE.replace("cache", "autre") + "probe_tcp = 81\n";
+    assert_eq!(refused(&format!("probe_tcp = 81\n{second}")), "R0218");
+    assert_eq!(refused("volumes = { data = \"/data\" }\n"), "R0219");
+    assert_eq!(refused("tmpfs = [\"data\"]\n"), "R0212");
+    let many: String = (0..5)
+        .map(|n| SIDE.replace("cache", &format!("c{n}")))
+        .collect();
+    assert_eq!(refused(&many), "R0107");
+}
+
+#[test]
+fn an_unknown_field_of_a_container_names_its_page() {
+    let e = load_str(&(service_top("") + SIDE + "zzzzzzz = 1\n")).unwrap_err();
+    let help = e[0].help.as_deref().unwrap();
+    assert!(
+        help.contains("`ruche explain service.containers.cache`"),
+        "{help}"
+    );
 }

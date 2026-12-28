@@ -4,12 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ruche_config::{
-    ConfigSpec, EnvValue, ImageRef, Probe, ProbeTiming, Resources, ServiceSpec, VolumeSpec,
+    ConfigSpec, EnvValue, ImageRef, Probe, ProbeTiming, Resources, ServiceSpec, SideSpec,
+    VolumeSpec,
 };
 use ruche_core::{Cpu, Memory, Name, NamespacePath};
 use ruche_reconcile::{
-    DRAIN_PAUSE, Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, SecretError, Secrets,
-    service_prefix,
+    Added, DRAIN_PAUSE, Driver, Fencer, ProbeFuture, Reconciler, RuntimeState, SecretError,
+    Secrets, service_prefix,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -25,6 +26,8 @@ struct World {
     created: Vec<(String, String)>,
     resized: Vec<(String, Cpu, Memory)>,
     epoch: u64,
+    /// Conteneurs ajoutés tombés, par morceau d'identifiant d'instance.
+    fallen: BTreeMap<String, String>,
     /// Panne à l'arrêt.
     stuck: bool,
 }
@@ -62,6 +65,7 @@ impl Driver for Fake {
         spec: &ServiceSpec,
         env: &[(String, String)],
         files: &[(String, String)],
+        added: &[Added],
         epoch: Option<u64>,
     ) -> Result<(), String> {
         let mut w = self.w();
@@ -70,6 +74,12 @@ impl Driver for Fake {
             .push(format!("create {id} epoch={epoch:?} env={env:?}"));
         if !files.is_empty() {
             w.log.push(format!("files {files:?}"));
+        }
+        for a in added {
+            w.log.push(format!(
+                "avec {} env={:?} files={:?}",
+                a.name, a.env, a.files
+            ));
         }
         w.running.insert(id.into(), RuntimeState::Running);
         Ok(())
@@ -89,6 +99,14 @@ impl Driver for Fake {
         w.log.push(format!("stop {id} grace={}", grace.as_secs()));
         w.running.insert(id.into(), RuntimeState::Exited);
         Ok(())
+    }
+    async fn tend(&self, id: &str, added: &[Added]) -> Result<(), String> {
+        let mut w = self.w();
+        w.log.push(format!("veille {id} {}", added.len()));
+        let hit = w.fallen.iter().find(|(k, _)| id.contains(k.as_str()));
+        hit.map_or(Ok(()), |(_, name)| {
+            Err(format!("conteneur `{name}` arrêté"))
+        })
     }
     async fn resize(&self, id: &str, cpu: Cpu, memory: Memory) -> Result<(), String> {
         self.w().resized.push((id.into(), cpu, memory));
@@ -190,6 +208,7 @@ fn svc(name: &str, tag: &str) -> ServiceSpec {
         env_from: vec![],
         start: None,
         copies: 1,
+        containers: BTreeMap::new(),
         config_files: BTreeMap::new(),
     }
 }
@@ -1468,4 +1487,81 @@ async fn a_restart_goes_through_copies_one_by_one() {
     }
     assert_eq!(f.running().len(), 2);
     assert!(f.running().iter().all(|i| !before.contains(i)));
+}
+
+fn unlock(v: &Vault) {
+    *v.0.lock().unwrap() = Some([("cle".to_owned(), "42".to_owned())].into());
+}
+
+fn with_cache(name: &str, tag: &str) -> ServiceSpec {
+    let mut s = svc(name, tag);
+    let cache = SideSpec {
+        image: s.image.clone(),
+        resources: s.resources,
+        image_exceptions: vec![],
+        probe_tcp: Some(6379),
+        command: None,
+        args: None,
+        tmpfs: vec![],
+        env: [("CLE".to_owned(), EnvValue::Secret("cle".parse().unwrap()))].into(),
+        secret_files: BTreeMap::new(),
+        volumes: BTreeMap::new(),
+        configs: BTreeMap::new(),
+        config_files: BTreeMap::new(),
+    };
+    s.containers.insert("cache".parse().unwrap(), cache);
+    s
+}
+
+#[tokio::test]
+async fn an_added_container_gets_its_own_secrets_and_only_them() {
+    let (f, v) = (Fake::default(), Vault::default());
+    let mut r = new(&f, &v);
+    let specs = [with_cache("web", "a")];
+    r.tick(&specs, s(0)).await;
+    assert!(f.running().is_empty(), "verrouillé : rien ne part");
+    unlock(&v);
+    r.tick(&specs, s(1)).await;
+    let log = f.log();
+    assert!(
+        log[0].starts_with("create ") && log[0].ends_with("env=[]"),
+        "{log:?}"
+    );
+    assert_eq!(log[1], "avec cache env=[(\"CLE\", \"42\")] files=[]");
+}
+
+#[tokio::test]
+async fn changing_an_added_container_replaces_the_instance() {
+    let (f, v) = (Fake::default(), Vault::default());
+    unlock(&v);
+    let mut r = new(&f, &v);
+    let mut web = with_cache("web", "a");
+    r.tick(&[web.clone()], s(0)).await;
+    r.tick(&[web.clone()], s(1)).await;
+    assert_eq!(f.w().created.len(), 1);
+    let cache = web.containers.values_mut().next().unwrap();
+    cache.resources.memory = Memory(99 * MIB);
+    r.tick(&[web.clone()], s(2)).await;
+    assert_eq!(f.w().created.len(), 2);
+}
+
+#[tokio::test]
+async fn a_fallen_container_is_reported_while_the_service_goes_on() {
+    let (f, v) = (Fake::default(), Vault::default());
+    unlock(&v);
+    let mut r = new(&f, &v);
+    let specs = [with_cache("web", "a"), svc("seul", "a")];
+    for t in 0..3 {
+        r.tick(&specs, s(t)).await;
+    }
+    assert!(f.log().iter().any(|l| l.starts_with("veille web-")));
+    f.w().fallen.insert("web-".into(), "cache".into());
+    r.tick(&specs, s(3)).await;
+    let st = &r.status()["equipe/web"];
+    assert_eq!(st.message.as_deref(), Some("conteneur `cache` arrêté"));
+    assert!(st.problem && st.ready.len() == 1);
+    f.w().fallen.clear();
+    r.tick(&specs, s(4)).await;
+    assert_eq!(r.status()["equipe/web"].message, None);
+    assert!(!f.log().iter().any(|l| l.starts_with("veille seul-")));
 }
