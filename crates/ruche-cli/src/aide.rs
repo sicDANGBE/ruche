@@ -26,6 +26,7 @@ const GROUPS: [(&str, &[&str]); 7] = [
             "restart",
             "load",
             "secret",
+            "depot",
         ],
     ),
     (

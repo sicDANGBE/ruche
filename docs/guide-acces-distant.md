@@ -205,6 +205,9 @@ ruche --sur dehors status
 
 ### Un robot qui déploie (GitOps)
 
+Le plus simple est que Ruche lise lui-même le dépôt, sans robot ni port ouvert :
+[Déployer depuis un dépôt Git](guide-depot-git.md). Un robot sert si votre outil doit agir lui-même.
+
 Un robot a sa propre clé, et ne donne pas de code du téléphone. En échange, il n'a que le droit
 `membre`, dans les namespaces que vous nommez : il ne crée ni personne, ni droit, ni accès (`R1809`).
 Il ne lance pas de copie, ne restaure rien, et ne change pas `[sauvegarde]` (`R1709`).

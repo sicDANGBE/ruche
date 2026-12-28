@@ -235,6 +235,9 @@ mod tests {
                 "kind = \"tache\"\nnamespace = \"a/y\"\n[horaire]\nheure = \"03:00\"\nfuseau = \"UTC\"\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n",
                 "0".repeat(64)
             )),
+            objet(
+                "kind = \"depot\"\nnamespace = \"plateforme\"\nurl = \"https://h.test/a.git\"\nnamespaces = [\"a/x\"]\n",
+            ),
             // En dernier : ensuite, un ordre sans signature est écarté.
             r.fondation(),
         ];
@@ -245,6 +248,11 @@ mod tests {
         };
         let Command::Put(o) = objet(envol) else {
             unreachable!()
+        };
+        let depot = ruche_config::ObjectKey {
+            kind: ruche_config::Kind::Depot,
+            namespace: "plateforme".parse().unwrap(),
+            name: web.clone(),
         };
         // Le premier est périmé : il ne change rien.
         let lot = |attendu| Command::Lot {
@@ -258,8 +266,13 @@ mod tests {
             Command::Delete(o.key()),
             Command::Delete(o.key()),
             annonce(1).ecriture(2),
-            lot(9),
             lot(10),
+            lot(11),
+            Command::PutBlob {
+                key: "depot/web/suivi".into(),
+                value: b"{}".to_vec(),
+            },
+            Command::Delete(depot),
             Command::Controle { numero: 1 },
         ];
         let mut s = Store::new(Bus::new(16));

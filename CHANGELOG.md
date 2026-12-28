@@ -176,6 +176,10 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   d'ailleurs est refusé, sauf avec `--prendre`. Les règles des sauvegardes valent aussi pour un
   dossier, et `ruche restaurer --machine` rend à chaque objet son ensemble.
   [Guide](docs/guide-demarrage.md#envoyer-tout-un-dossier).
+- **Déployer en poussant un commit** : un objet `depot` nomme un dépôt Git, et Ruche le lit chaque
+  minute, sans port à ouvrir. Un commit signé par une clé que vous avez déclarée passe seul, tout
+  ou rien ; un autre attend `ruche depot accepter`. `ruche depot` montre ce qui est en service et
+  ce qui bloque. [Guide](docs/guide-depot-git.md).
 - **Une panne ne relance plus tout le monde** : une application qui ne répond plus à sa sonde ne
   reçoit plus de visiteurs, et ils reviennent dès qu'elle répond. Elle n'est relancée qu'après
   5 minutes de silence ; `relance_apres` dans `[probe]` change ce délai.
@@ -233,8 +237,9 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 ### À faire en mettant à jour
 
 - Dès la première `config`, la première `personne` avec des `cles`, le premier `node` dans une
-  déclaration, la première machine choisie par Ruche, le premier `disque`, le premier service avec `[sauvegarde]`, `type`, `ephemere`,
-  `[demarrage]`, `relance_apres`, `[containers.x]` ou `copies`, la première `tache`, ou le premier `--ensemble`, l'état ne
+  déclaration, la première machine choisie par Ruche, le premier `disque`, le premier `depot`, le
+  premier service avec `[sauvegarde]`, `type`, `ephemere`, `[demarrage]`, `relance_apres`,
+  `[containers.x]` ou `copies`, la première `tache`, ou le premier `--ensemble`, l'état ne
   se relit plus avec une version plus ancienne : **revenir à la 0.4.0 devient impossible**, même
   après les avoir retirés. Dans un cluster, Ruche les refuse (`R1523`) tant qu'une machine n'est pas
   en 0.5.0.

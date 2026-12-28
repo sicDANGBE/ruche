@@ -8,6 +8,7 @@ mod cible;
 mod cle;
 mod complete;
 mod debug;
+mod depot;
 mod disque;
 mod ecoute;
 mod ensemble;
@@ -54,6 +55,7 @@ pub use cle::CleAction;
 pub use complete::{Shell, complete_from_env};
 pub use complete::{files as completion_files, refresh as refresh_completion};
 pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
+pub use depot::DepotAction;
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{line as saisir, read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
@@ -626,6 +628,18 @@ puis, dans le fichier du service :
         /// Action.
         #[command(subcommand)]
         action: MfaAction,
+    },
+    /// Dépôts Git suivis : dernier commit, ce qui est en service, ce qui bloque.
+    #[command(after_help = "Exemples :
+  ruche depot                     où en est chaque dépôt
+  ruche depot accepter maison     montre le commit qui attend, puis l'accepte
+
+Un commit signé par une clé déclarée passe seul. Pour déclarer un dépôt :
+`ruche explain depot`.")]
+    Depot {
+        /// Action ; sans elle, montre les dépôts.
+        #[command(subcommand)]
+        action: Option<DepotAction>,
     },
     /// Par où cette machine s'administre à distance.
     #[command(after_help = "Exemples :
@@ -1563,6 +1577,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         }
         Commande::Image { action } => image::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
+        Commande::Depot { action } => depot::run(&api, action.as_ref()).await,
         Commande::Admin { action } => admin::run(&api, action.as_ref()).await,
         Commande::Audit {
             action: AuditAction::Verify { file: Some(f), .. },

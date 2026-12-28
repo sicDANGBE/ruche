@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use ruche_core::{CleAdmin, Cpu, Memory, Name, NamespacePath};
+use ruche_core::{CleAdmin, CleSsh, Cpu, Memory, Name, NamespacePath};
 
 /// Type d'objet.
 #[derive(
@@ -33,11 +33,13 @@ pub enum Kind {
     Tache,
     /// `disque` : où vont les copies (admin plateforme).
     Disque,
+    /// `depot` : dépôt Git suivi par Ruche (admin plateforme).
+    Depot,
 }
 
 impl Kind {
     /// Tous les types, dans l'ordre d'affichage.
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Namespace,
         Kind::Service,
         Kind::Porte,
@@ -49,6 +51,7 @@ impl Kind {
         Kind::Config,
         Kind::Tache,
         Kind::Disque,
+        Kind::Depot,
     ];
 
     /// Nom TOML du type.
@@ -65,6 +68,7 @@ impl Kind {
             Kind::Disque => "disque",
             Kind::Config => "config",
             Kind::Tache => "tache",
+            Kind::Depot => "depot",
         }
     }
 
@@ -127,6 +131,8 @@ pub enum Object {
     Tache(TacheSpec),
     /// Disque.
     Disque(DisqueSpec),
+    /// Dépôt Git suivi.
+    Depot(DepotSpec),
 }
 
 impl Object {
@@ -147,6 +153,7 @@ impl Object {
                 let p = &o.programme;
                 (Kind::Tache, p.namespace.clone(), p.name.clone())
             }
+            Object::Depot(o) => (Kind::Depot, o.namespace.clone(), o.name.clone()),
         };
         ObjectKey {
             kind,
@@ -1015,4 +1022,28 @@ pub struct DisqueSpec {
     pub lieu: Lieu,
     /// Reçoit les copies des services `stateful` sans `[sauvegarde]`.
     pub defaut: bool,
+}
+
+/// Dépôt Git dont Ruche applique le contenu.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepotSpec {
+    /// Nom, aussi celui de l'ensemble envoyé.
+    pub name: Name,
+    /// Toujours `plateforme`.
+    pub namespace: NamespacePath,
+    /// Adresse HTTPS, sans identifiants.
+    pub url: String,
+    /// Branche suivie.
+    pub branche: String,
+    /// Dossier des objets ; vide : tout le dépôt.
+    pub dossier: String,
+    /// Secret du même namespace qui permet de lire un dépôt privé.
+    pub acces: Option<Name>,
+    /// Namespaces où il peut écrire, projets compris.
+    pub namespaces: Vec<NamespacePath>,
+    /// Clés dont les commits passent sans accord.
+    pub signatures: Vec<CleSsh>,
+    /// Supprimer les objets qui ne sont plus dans le dépôt.
+    pub retirer: bool,
 }

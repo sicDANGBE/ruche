@@ -357,7 +357,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         (
             "GET",
             ["status" | "sante" | "mesures" | "alerte" | "journal" | "watch"]
-            | ["sauvegarde" | "disques" | "noeuds"]
+            | ["sauvegarde" | "disques" | "noeuds" | "depots"]
             | ["acces", "exterieur"]
             | ["audit"]
             | ["audit", "verify"]
@@ -379,8 +379,9 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         ("POST", ["noeuds", _, "attestation"])
         // Donner une adresse à la carte demande plus : voir `noeud::card`.
         | ("POST", ["noeuds", "carte"]) => Exige::Code(SESSION),
-        // Clés, parts, machines, et l'accès par le 443.
-        ("POST" | "PUT" | "DELETE", ["rekey" | "mfa" | "noeuds" | "rejoindre", ..])
+        // Commits, clés, parts, machines, et l'accès par le 443.
+        ("POST", ["depots", _, "accepter"])
+        | ("POST" | "PUT" | "DELETE", ["rekey" | "mfa" | "noeuds" | "rejoindre", ..])
         | ("PUT", ["acces", "exterieur"])
         // Remplacer Ruche lui-même.
         | ("POST", ["maj"]) => Exige::Code(GRAVE),
@@ -408,7 +409,7 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
 }
 
 fn grave(kind: Kind) -> bool {
-    matches!(kind, Kind::Personne | Kind::Droit)
+    matches!(kind, Kind::Personne | Kind::Droit | Kind::Depot)
 }
 
 /// Contrôle une demande avant de la servir. Sans effet sur la machine même.
@@ -523,7 +524,7 @@ fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response
         return Err(coded(
             StatusCode::FORBIDDEN,
             "R1809",
-            "un robot ne touche ni aux personnes, ni aux droits, ni aux machines, ni à Ruche",
+            "un robot ne touche ni aux personnes, ni aux droits, ni aux dépôts, ni aux machines, ni à Ruche",
             Some("faites-le avec votre propre clé"),
         ));
     }

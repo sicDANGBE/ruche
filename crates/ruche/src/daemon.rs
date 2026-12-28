@@ -525,6 +525,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
             dehors: admin_dehors,
         },
     ));
+    let depots = crate::depot::lancer(&o.data, keyring.clone(), ctx.clone());
     let mut api = tokio::spawn(serve(listener, ctx));
     ruche_journal::info!("prêt (API sur {})", o.socket.display());
     if ruche_api::Sealer::is_locked(&*keyring) {
@@ -549,6 +550,7 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     keyring.cloturer();
     cluster.passer_la_main().await;
     distant.abort();
+    depots.abort();
     if let Some(m) = machines {
         m.abort();
     }
