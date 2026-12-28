@@ -92,6 +92,18 @@ impl<'d> Lecteur<'d> {
             .prendre_dans(index, id, &mut |nom, place| cache.lire(support, nom, place))
     }
 
+    /// Relit et contrôle un morceau à cette place, et nulle part ailleurs.
+    pub(crate) fn a_la_place(
+        &mut self,
+        id: &Empreinte,
+        ici: (Sorte, Place),
+    ) -> Result<Vec<u8>, CoffreError> {
+        let index = self.neuf.as_ref().unwrap_or(&self.depot.index);
+        let (support, cache) = (&*self.depot.support, &mut self.cache);
+        self.depot
+            .lire(index, id, ici, &mut |nom, p| cache.lire(support, nom, p))
+    }
+
     /// Un morceau de fichier.
     pub(crate) fn morceau(&mut self, id: &Empreinte) -> Result<&[u8], CoffreError> {
         let octets = match self.dernier.take() {

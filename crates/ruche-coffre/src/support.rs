@@ -52,6 +52,15 @@ pub trait Support: Send + Sync {
     fn date(&self, nom: &str) -> io::Result<SystemTime>;
     /// Efface un fichier.
     fn effacer(&self, nom: &str) -> io::Result<()>;
+    /// Change le nom d'un fichier, sans le lire ni prendre de place. Au retour c'est
+    /// durable ; après une coupure il porte l'ancien nom ou le nouveau. Remplace ce
+    /// qui portait le nouveau.
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()>;
+    /// Efface les dossiers vides sous `dossier`, et lui-même s'il l'est. Rien à faire
+    /// pour un support sans dossiers.
+    fn effacer_vides(&self, _dossier: &str) -> io::Result<()> {
+        Ok(())
+    }
     /// Efface ce que des écritures coupées ont laissé depuis plus de 24 h.
     /// Rien à faire pour un support qui n'en laisse pas.
     fn nettoyer(&self) -> io::Result<()> {
@@ -280,6 +289,21 @@ fn parcourir(
     Ok(())
 }
 
+/// Vrai si `dossier` a pu être effacé : il ne contenait que des dossiers vides.
+fn effacer_vides(dossier: &Path, avance: &Avance) -> io::Result<bool> {
+    let mut vide = true;
+    for entree in fs::read_dir(dossier)? {
+        let entree = entree?;
+        // Un lien n'est pas un dossier : il reste, et n'est pas suivi.
+        vide &= entree.file_type()?.is_dir() && effacer_vides(&entree.path(), avance)?;
+    }
+    avance.pas();
+    if vide {
+        fs::remove_dir(dossier)?;
+    }
+    Ok(vide)
+}
+
 impl Support for Dossier {
     fn ecrire(&self, nom: &str, octets: &[u8]) -> io::Result<()> {
         self.passer_par_tmp(nom, octets, |neuf, cible| fs::rename(neuf, cible))
@@ -339,6 +363,33 @@ impl Support for Dossier {
         let chemin = self.chemin(nom)?;
         fs::remove_file(&chemin)?;
         self.synchroniser(chemin.parent().ok_or(io::ErrorKind::InvalidInput)?)
+    }
+
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()> {
+        let (source, cible) = (self.chemin(de)?, self.chemin(vers)?);
+        if !fs::symlink_metadata(&source)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pas un fichier ordinaire",
+            ));
+        }
+        let parent = |p: &Path| p.parent().map(Path::to_owned);
+        let (d, v) = parent(&source)
+            .zip(parent(&cible))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        self.creer_dossier(&v)?;
+        fs::rename(&source, &cible)?;
+        // L'arrivée d'abord : coupé entre les deux, le fichier a deux noms, pas zéro.
+        self.synchroniser(&v)?;
+        self.synchroniser(&d)
+    }
+
+    fn effacer_vides(&self, dossier: &str) -> io::Result<()> {
+        let chemin = self.chemin(dossier)?;
+        if vrai_dossier(&chemin)? {
+            effacer_vides(&chemin, &self.avance)?;
+        }
+        Ok(())
     }
 
     fn nettoyer(&self) -> io::Result<()> {
@@ -423,6 +474,13 @@ impl Support for Memoire {
         f.remove(nom).ok_or(io::ErrorKind::NotFound)?;
         Ok(())
     }
+
+    fn deplacer(&self, de: &str, vers: &str) -> io::Result<()> {
+        let mut f = self.fichiers.lock().unwrap();
+        let octets = f.remove(de).ok_or(io::ErrorKind::NotFound)?;
+        f.insert(vers.into(), octets);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -454,8 +512,18 @@ mod tests {
         assert_eq!(d.lister("data").unwrap(), [("ab/abcd".to_owned(), 10)]);
         assert_eq!(d.lister("tmp").unwrap(), []);
         assert_eq!(d.lister("absent").unwrap(), []);
-        d.effacer("data/ab/abcd").unwrap();
+        for (de, vers) in [("data/ab/abcd", "../dehors"), ("/etc/passwd", "x")] {
+            let e = d.deplacer(de, vers).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{de} {vers}");
+        }
+        d.deplacer("data/ab/abcd", "corbeille/j/data/ab/abcd")
+            .unwrap();
         assert_eq!(d.lister("data").unwrap(), []);
+        d.effacer_vides("corbeille/j").unwrap();
+        assert_eq!(d.lister("corbeille").unwrap().len(), 1);
+        d.effacer("corbeille/j/data/ab/abcd").unwrap();
+        d.effacer_vides("corbeille/j").unwrap();
+        assert!(!racine.join("corbeille/j").exists() && racine.join("corbeille").exists());
         fs::remove_dir_all(&racine).unwrap();
         assert!(Dossier::ouvrir(&racine).is_err());
     }

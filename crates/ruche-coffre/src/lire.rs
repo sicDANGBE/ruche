@@ -370,16 +370,16 @@ impl Verification<'_> {
 
 /// Morceaux déjà contrôlés, un bit pour chacun : 190 Kio à 1,5 million.
 #[derive(Default)]
-struct Vus(Vec<u64>);
+pub(crate) struct Vus(Vec<u64>);
 
 impl Vus {
-    fn deja(&self, rang: usize) -> bool {
+    pub(crate) fn deja(&self, rang: usize) -> bool {
         self.0
             .get(rang / 64)
             .is_some_and(|m| m >> (rang % 64) & 1 == 1)
     }
 
-    fn noter(&mut self, rang: usize) {
+    pub(crate) fn noter(&mut self, rang: usize) {
         if self.0.len() <= rang / 64 {
             self.0.resize(rang / 64 + 1, 0);
         }

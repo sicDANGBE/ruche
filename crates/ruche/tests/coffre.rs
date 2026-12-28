@@ -420,6 +420,33 @@ fn killed_copy_leaves_a_sound_repository() {
     assert_eq!(page, b"bonjour");
 }
 
+/// Le ménage aussi tourne enfermé : trois copies du même jour, une seule reste.
+#[test]
+fn cleanup_runs_under_the_same_filter() {
+    if sans_root() {
+        return;
+    }
+    let s = Serveur::new();
+    for texte in ["un", "deux", "trois"] {
+        std::fs::write(s.volumes().join("m_site/v/page"), texte).unwrap();
+        ok(&mut s.lancer());
+    }
+    let depot = s.disque.mnt.join("machine-1-1");
+    let compter = |d: &str| std::fs::read_dir(depot.join(d)).map_or(0, Iterator::count);
+    assert_eq!(compter("snapshots"), 3);
+    // Il attend un peu de calme, puis rend le verrou une fois fini.
+    let debut = Instant::now();
+    while compter("snapshots") != 1 || compter("locks") != 0 {
+        assert!(debut.elapsed() < Duration::from_secs(120), "pas de ménage");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(compter("corbeille"), 1);
+    let mot = s.avec_parts(&["sauvegarde", "cle"]);
+    restic(&depot, mot.trim(), &["check", "--read-data"]);
+    let lu = restic(&depot, mot.trim(), &["dump", "latest", "/v/page"]);
+    assert_eq!(lu, b"trois");
+}
+
 /// Pendant que le disque ne répond pas, tout le reste répond.
 #[test]
 fn unreachable_disk_never_blocks_the_api() {

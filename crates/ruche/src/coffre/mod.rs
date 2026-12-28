@@ -7,6 +7,7 @@ pub mod generation;
 pub mod hote;
 mod lecture;
 pub mod machine;
+mod menage;
 pub mod mesure;
 pub mod processus;
 pub mod reprise;
@@ -30,6 +31,9 @@ pub struct Echec {
     /// qui lance la copie, jamais gardée ni écrite dans un journal.
     #[serde(default)]
     pub detail: Option<String>,
+    /// Le disque de sauvegarde n'a plus de place.
+    #[serde(default)]
+    pub plein: bool,
 }
 
 impl Echec {
@@ -39,6 +43,7 @@ impl Echec {
             code: code.into(),
             texte: texte.into(),
             detail: None,
+            plein: false,
         }
     }
 
@@ -124,6 +129,12 @@ impl Echec {
             }
             "R1739" => {
                 "pour resservir de cette machine : `sudo ruche uninstall --effacer-donnees`, puis `sudo ruche install`"
+            }
+            "R1740" => {
+                "rien n'a changé ; Ruche réessaie, et le ménage se fera quand le dépôt sera libre"
+            }
+            "R1741" => {
+                "aucune donnée n'a été effacée, et rien ne le sera tant que cela dure ; `restic check` dit ce qui ne va pas : voir « Quand le ménage refuse » dans docs/reference-sauvegarde.md"
             }
             _ => "relancez : `ruche sauvegarde lancer`",
         }

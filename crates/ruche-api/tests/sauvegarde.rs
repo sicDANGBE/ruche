@@ -218,6 +218,35 @@ async fn copies_need_an_admin_and_a_written_trace() {
     }
 }
 
+/// Laisser effacer les copies d'avant : administrateur, avec trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepting_a_smaller_copy_needs_an_admin_and_a_written_trace() {
+    const SITE: &str = "/v1/sauvegarde/accepter/maison/site";
+    let env = start(admin(), false).await;
+    let fait = || std::mem::take(&mut *env.copies.0.lock().unwrap());
+    let membre = env.as_identity(member("maison")).await;
+    let casse = env.listen("casse", Arc::new(Broken(env.trail.clone())), admin(), false);
+    assert_eq!(demander_a(&membre, SITE, "").await.0, 403);
+    assert_eq!(demander_a(&casse, SITE, "").await.0, 503);
+    assert!(fait().is_empty());
+    assert_eq!(demander_a(&env.socket, SITE, "").await.0, 200);
+    let etat = "/v1/sauvegarde/accepter/ruche/machine";
+    let (s, b) = demander_a(&env.socket, etat, "").await;
+    assert!(s == 409 && b.contains("R1724"), "{b}");
+    let sans_projet = "/v1/sauvegarde/accepter/site";
+    assert_eq!(demander_a(&env.socket, sans_projet, "").await.0, 404);
+    assert_eq!(
+        fait(),
+        [
+            "accepter service/maison/site",
+            "accepter service/ruche/machine"
+        ]
+    );
+    let audit = std::fs::read_to_string(&env.audit).unwrap();
+    let ligne = audit.lines().find(|l| l.contains("sauvegarde-accepter"));
+    assert!(ligne.unwrap().contains("refus"), "{ligne:?}");
+}
+
 /// Lire les disques suit les droits ; mesurer : administrateur, avec trace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn measuring_a_disk_needs_an_admin_and_a_written_trace() {

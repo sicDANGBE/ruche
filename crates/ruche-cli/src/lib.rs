@@ -938,6 +938,21 @@ pub enum SauvegardeAction {
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
     },
+    /// Accepte que la copie d'un service ait rétréci de plus de moitié.
+    ///
+    /// Tant que ce n'est pas fait, ses vieilles copies ne sont plus effacées : les
+    /// données ont peut-être été perdues, et la bonne copie est alors une ancienne.
+    #[command(after_help = "Exemples :
+  sudo ruche sauvegarde accepter base -n maison/site
+  sudo ruche sauvegarde accepter machine -n ruche     l'état de Ruche")]
+    Accepter {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
+    },
     /// Montre les copies d'un service, relues sur chacun de ses disques.
     #[command(after_help = "Exemple :
   sudo ruche sauvegarde lister base -n maison/site
@@ -1180,6 +1195,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(SauvegardeAction::Lancer { service, namespace }),
             ..
         } => sauvegarde::lancer(&api, service.as_deref(), namespace.as_deref()).await,
+        Commande::Sauvegarde {
+            action: Some(SauvegardeAction::Accepter { service, namespace }),
+            ..
+        } => sauvegarde::accepter_petite(&api, service, namespace).await,
         Commande::Disque { action: None, json } => disque::liste(&api, *json).await,
         Commande::Disque {
             action: Some(DisqueAction::Mesurer { nom }),

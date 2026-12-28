@@ -9,7 +9,7 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -78,6 +78,12 @@ pub struct Delais {
     pub reprise: Duration,
     /// Entre deux regards, pendant ce temps.
     pub regard: Duration,
+    /// Entre deux ménages d'un disque.
+    pub menage: Duration,
+    /// Calme voulu avant d'en commencer un.
+    pub menage_apres: Duration,
+    /// Passé ce temps, un ménage ne récrit plus rien ; au triple, il s'arrête.
+    pub menage_temps: Duration,
 }
 
 impl Default for Delais {
@@ -91,6 +97,10 @@ impl Default for Delais {
             reste: Duration::from_secs(30),
             reprise: Duration::from_secs(5 * 60),
             regard: Duration::from_millis(500),
+            // Moins d'un jour : une copie quotidienne n'a pas toujours la même heure.
+            menage: Duration::from_secs(20 * 3600),
+            menage_apres: Duration::from_secs(30),
+            menage_temps: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -197,6 +207,10 @@ pub struct Coffre {
     pub(super) reprises: super::restaurer::EnCours,
     /// Volumes échangés et gardés.
     pub(super) notes: super::reprise::Notes,
+    /// Ménage des vieilles copies.
+    pub(super) menages: super::menage::Menages,
+    /// Ce coffre, pour ce qui continue après la réponse.
+    pub(super) moi: Weak<Coffre>,
 }
 
 impl std::fmt::Debug for Coffre {
@@ -215,11 +229,13 @@ impl Coffre {
         lanceur: Lanceur,
         delais: Delais,
     ) -> Arc<Self> {
-        Arc::new(Coffre {
+        Arc::new_cyclic(|moi| Coffre {
             state,
             keyring,
             suivis: Suivis::ouvrir(ici.local.clone()),
             notes: super::reprise::Notes::new(ici.local.clone()),
+            menages: super::menage::Menages::ouvrir(ici.local.clone()),
+            moi: moi.clone(),
             ici: Arc::new(ici),
             hote,
             lanceur,
@@ -317,7 +333,7 @@ impl Coffre {
     }
 
     /// Disques de sauvegarde branchés sur cette machine.
-    fn disques_ici(&self) -> Vec<(Name, Option<DisqueSpec>)> {
+    pub(super) fn disques_ici(&self) -> Vec<(Name, Option<DisqueSpec>)> {
         let Ok(vue) = self.state.vue() else {
             return vec![];
         };
@@ -373,6 +389,11 @@ impl Coffre {
                 }
             };
             self.suivis.finit(nom, nom_disque.as_str(), &resultat);
+            match &resultat {
+                Ok(_) => self.demander_menage(&nom_disque, false),
+                Err(e) if e.plein => self.demander_menage(&nom_disque, true),
+                Err(_) => {}
+            }
             faits.push(Fait {
                 service: nom.to_owned(),
                 disque: nom_disque.to_string(),
@@ -455,6 +476,7 @@ impl Coffre {
     pub(super) async fn presents(&self, d: &DisqueSpec, de: u64) -> Result<Vec<u64>, Echec> {
         let Lieu::Vm { dossier, .. } = &d.lieu;
         let tour = self.file(&format!("lecture {}", d.name)).lock_owned().await;
+        // Il ne lit que des noms de dossiers : un ménage ne le gêne pas.
         let mission = Mission {
             usage: Usage::Chercher(de),
             cgroup: None,
@@ -551,7 +573,9 @@ impl Coffre {
                 false => self.delais.muet,
             },
         };
+        let appel = self.menages.appeler(d.name.as_str());
         let tour = self.file(&format!("disque {}", d.name)).lock_owned().await;
+        drop(appel);
         if crate::keyring::numero_copie(&self.state, ici).is_none() {
             return Err(Echec::new(
                 "R1723",
@@ -932,6 +956,10 @@ impl Sauvegardes for Coffre {
         })
     }
 
+    fn accepter_petite(&self, service: &ObjectKey) -> Result<(), Value> {
+        self.accepter_petite_json(service)
+    }
+
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(Coffre::renouveler(self))
     }
@@ -1254,6 +1282,7 @@ impl Lanceur {
                     processus: None,
                     enclos: None,
                     tour: Some(tour),
+                    appel: None,
                 });
             }
         };
@@ -1261,7 +1290,8 @@ impl Lanceur {
         // de point dans son nom.
         let lecteur = m.usage != Usage::Copier;
         let nom = match m.usage {
-            Usage::Copier => m.disque.nom.clone(),
+            // L'un après l'autre : le même.
+            Usage::Copier | Usage::Menage => m.disque.nom.clone(),
             Usage::Lire | Usage::Rendre | Usage::Chercher(_) => format!("lecture.{}", m.disque.nom),
         };
         let enclos = match cgroup {
@@ -1288,6 +1318,7 @@ impl Lanceur {
             processus: Some(processus),
             enclos,
             tour: Some(tour),
+            appel: None,
         };
         enfant.dire(&m).await?;
         Ok(enfant)
@@ -1322,6 +1353,8 @@ pub(super) struct Enfant {
     tour: Option<Tour>,
     /// Il relit : à arrêter avant de l'abandonner, pour qu'il rende le verrou.
     lecteur: bool,
+    /// Aucun ménage ne commence pendant une lecture.
+    pub(super) appel: Option<super::menage::Appel>,
 }
 
 /// Le disque est à nous tant qu'on la garde.
@@ -1329,7 +1362,7 @@ pub(super) type Tour = tokio::sync::OwnedMutexGuard<()>;
 
 impl Drop for Enfant {
     fn drop(&mut self) {
-        let (enclos, tour) = (self.enclos.take(), self.tour.take());
+        let (enclos, tour) = (self.enclos.take(), (self.tour.take(), self.appel.take()));
         let canal = self.canal.take().filter(|_| self.lecteur);
         // Une copie abandonnée se tue tout de suite.
         let processus = self.processus.take().filter(|_| self.lecteur);
@@ -1502,6 +1535,13 @@ impl Enfant {
         });
         // Il a pu y nommer un fichier : jamais gardé.
         interne(format!("arrêté sans réponse ({fin})")).avec(dit.trim())
+    }
+
+    /// Lui demande de s'arrêter, et lui laisse ce temps pour rendre le verrou.
+    pub(super) async fn congedier(&mut self, temps: Duration) {
+        if let Some(c) = &mut self.canal {
+            let _ = tokio::time::timeout(temps, renvoyer(c)).await;
+        }
     }
 
     /// Attend sa sortie : une fois la copie écrite, ou en le renvoyant s'il relit.

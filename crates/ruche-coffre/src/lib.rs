@@ -17,6 +17,7 @@ mod index;
 mod instantane;
 mod lecteur;
 mod lire;
+mod menage;
 mod paquet;
 mod polynome;
 mod source;
@@ -32,6 +33,7 @@ pub use depot::Depot;
 pub use ecrire::{Choix, Copie, Origine};
 pub use instantane::{Copies, Instantane, NonCopie};
 pub use lire::Rendu;
+pub use menage::{Bilan, Bornes, Regle, Retire, Retreci, Tri};
 pub use support::{Avance, Dossier, Support};
 
 /// Plus gros morceau de fichier : 8 Mio, comme la découpe de restic.
@@ -80,6 +82,25 @@ pub enum CoffreError {
         /// Date du verrou, telle qu'écrite.
         depuis: String,
     },
+    /// Le ménage veut le dépôt pour lui seul, et quelqu'un s'en sert.
+    #[error("une copie ou une lecture de ce dépôt est en cours ({par}, depuis {depuis})")]
+    Occupe {
+        /// Machine et processus qui tiennent le verrou.
+        par: String,
+        /// Date du verrou, telle qu'écrite.
+        depuis: String,
+    },
+    /// Quelque chose ne se lit pas : on ne sait plus ce qui sert encore.
+    #[error("ménage impossible, aucune donnée n'a été retirée : {0}")]
+    MenageImpossible(#[source] Box<CoffreError>),
+    /// Paquet dont une copie gardée a besoin.
+    #[error(
+        "{0} : paquet absent ou coupé, une copie gardée en a besoin ; `restic check` dit lesquelles"
+    )]
+    PaquetPerdu(String),
+    /// La plupart des copies sont datées du futur.
+    #[error("la plupart des copies sont datées du futur : l'horloge de la machine retarde")]
+    Horloge,
     /// Verrou récent qui ne se lit pas : on ne sait pas ce qu'il protège.
     #[error(
         "{0} : verrou abîmé, il compte encore 30 minutes ; si aucun autre programme ne se sert de ce dépôt, `restic unlock --remove-all` l'enlève"

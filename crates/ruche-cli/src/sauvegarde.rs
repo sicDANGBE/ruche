@@ -130,6 +130,13 @@ fn tableau(v: &Value) -> String {
                     printable(r)
                 ));
             }
+            for m in c["menage"].as_array().into_iter().flatten() {
+                fin.push(format!(
+                    "⚠ {} : {}",
+                    printable(text(&c["disque"])),
+                    printable(text(m))
+                ));
+            }
         }
         if let Some(d) = l["restaurable"].as_u64() {
             let (ns, n) = service.rsplit_once('/').unwrap_or_default();
@@ -356,6 +363,20 @@ pub(crate) async fn accepter(api: &ApiClient, nom: &Name) -> ExitCode {
     }
 }
 
+/// `ruche sauvegarde accepter <service>`
+pub(crate) async fn accepter_petite(api: &ApiClient, service: &str, projet: &str) -> ExitCode {
+    let chemin = format!("/v1/sauvegarde/accepter/{projet}/{service}");
+    match call(api, "POST", &chemin, Value::Null).await {
+        Ok(_) => {
+            println!("✓ la copie plus petite de `{projet}/{service}` est acceptée");
+            println!("  le ménage de ses vieilles copies reprend ; ce qu'il retire reste 30 jours");
+            println!("  dans la corbeille du dépôt");
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
+}
+
 /// `ruche sauvegarde cle --renouveler`
 pub(crate) async fn renouveler(api: &ApiClient) -> ExitCode {
     eprintln!(
@@ -496,6 +517,11 @@ mod tests {
             l[5].starts_with("m/site") && l[6].contains("⚠ aucune sauvegarde"),
             "{t}"
         );
+        let menage = json!({ "services": [{ "service": "m/base", "copies": [
+            { "disque": "usb", "etat": "jamais", "menage": ["la copie a rétréci"] },
+        ] }] });
+        let dit = tableau(&menage);
+        assert!(dit.ends_with("  ⚠ usb : la copie a rétréci\n"), "{dit}");
         assert!(l[7].starts_with("m/loin   -"), "{t}");
         assert_eq!(
             l[8],

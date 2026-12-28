@@ -1,5 +1,6 @@
 //! Verrou au format restic : un fichier de `locks/` qui empêche `restic prune`
-//! d'effacer pendant que nous écrivons. Nous n'en posons que de partagés.
+//! d'effacer pendant que nous écrivons. Copies et lectures en posent un partagé ; le
+//! ménage, un exclusif.
 
 use std::fmt;
 use std::io::ErrorKind;
@@ -86,6 +87,7 @@ struct Tenue {
     support: Arc<dyn Support>,
     cles: Arc<Cles>,
     rythme: Rythme,
+    exclusif: bool,
     /// Nom du verrou, et quand il a été posé.
     pose: Mutex<(Empreinte, Duration)>,
 }
@@ -111,7 +113,7 @@ impl Tenue {
         if maintenant.saturating_sub(pose) < self.rythme.renouveler {
             return Ok(());
         }
-        let nom = ecrire(&*self.support, &self.cles, SystemTime::now())?;
+        let nom = ecrire(&*self.support, &self.cles, SystemTime::now(), self.exclusif)?;
         *self.pose.lock().unwrap_or_else(PoisonError::into_inner) = (nom, maintenant);
         // Au pire l'ancien se périme tout seul.
         let _ = self.support.effacer(&format!("{DOSSIER}/{ancien}"));
@@ -141,13 +143,37 @@ impl Verrou {
         cles: Arc<Cles>,
         rythme: Rythme,
     ) -> Result<Self, CoffreError> {
-        refuser_exclusif(&*support, &cles, SystemTime::now())?;
+        Self::poser_ainsi(support, cles, rythme, false)
+    }
+
+    /// Pose un verrou exclusif, sauf si un autre programme se sert du dépôt, ne
+    /// serait-ce que pour le lire.
+    pub(crate) fn poser_exclusif(
+        support: Arc<dyn Support>,
+        cles: Arc<Cles>,
+        rythme: Rythme,
+    ) -> Result<Self, CoffreError> {
+        Self::poser_ainsi(support, cles, rythme, true)
+    }
+
+    fn poser_ainsi(
+        support: Arc<dyn Support>,
+        cles: Arc<Cles>,
+        rythme: Rythme,
+        exclusif: bool,
+    ) -> Result<Self, CoffreError> {
+        let controler = |notre: Option<Empreinte>| match exclusif {
+            true => refuser_tout(&*support, &cles, SystemTime::now(), notre),
+            false => refuser_exclusif(&*support, &cles, SystemTime::now()),
+        };
+        controler(None)?;
         let debut = horloge();
-        let nom = ecrire(&*support, &cles, SystemTime::now())?;
+        let nom = ecrire(&*support, &cles, SystemTime::now(), exclusif)?;
         let tenue = Arc::new(Tenue {
-            support,
-            cles,
+            support: support.clone(),
+            cles: cles.clone(),
             rythme,
+            exclusif,
             pose: Mutex::new((nom, debut)),
         });
         // Dès maintenant : une erreur plus bas doit enlever le fichier.
@@ -157,7 +183,8 @@ impl Verrou {
             fil: None,
         };
         std::thread::sleep(ATTENTE);
-        refuser_exclusif(&*tenue.support, &tenue.cles, SystemTime::now())?;
+        // Il n'est pas encore renouvelé : il porte toujours ce nom.
+        controler(Some(nom))?;
         let (arret, fin) = mpsc::channel();
         let fil = std::thread::Builder::new()
             .name("verrou".into())
@@ -198,10 +225,11 @@ fn ecrire(
     support: &dyn Support,
     cles: &Cles,
     maintenant: SystemTime,
+    exclusif: bool,
 ) -> Result<Empreinte, CoffreError> {
     let verrou = FichierVerrou {
         time: date_ecrite(maintenant)?,
-        exclusive: false,
+        exclusive: exclusif,
         // restic croit mort un verrou de sa propre machine dont il ne trouve
         // pas le processus. Le nôtre peut avoir un numéro qui n'a de sens que
         // dans son espace de processus : le nom de machine ne doit donc pas
@@ -215,25 +243,22 @@ fn ecrire(
     ranger(support, cles, DOSSIER, &json)
 }
 
-/// Erreur s'il y a un verrou exclusif de moins de 30 minutes. Un verrou
-/// illisible fait refuser aussi, on ne sait pas ce qu'il protège, mais pas plus
-/// longtemps : restic récrit le sien toutes les 5 minutes. Vide, il ne compte
-/// pas : restic n'en laisse que quand il est tué en l'écrivant.
-fn refuser_exclusif(
-    support: &dyn Support,
-    cles: &Cles,
-    maintenant: SystemTime,
-) -> Result<(), CoffreError> {
-    let recent = |pose: SystemTime| {
-        maintenant
-            .duration_since(pose)
-            .map_or(true, |age| age <= PERIME)
-    };
+/// Un verrou du dépôt, tel qu'on peut le lire.
+struct Pose {
+    chemin: String,
+    nom: Empreinte,
+    /// Vide : restic n'en laisse que quand il est tué en l'écrivant.
+    vide: bool,
+    /// Sa date et son contenu ; rien s'il est illisible.
+    lu: Option<(SystemTime, FichierVerrou)>,
+}
+
+fn poses(support: &dyn Support, cles: &Cles) -> Result<Vec<Pose>, CoffreError> {
+    let mut poses = Vec::new();
     for (nom, taille) in support.lister(DOSSIER).map_err(sur(DOSSIER))? {
-        let Some(nom) = Empreinte::lire(&nom).filter(|_| taille > 0) else {
+        let Some(nom) = Empreinte::lire(&nom) else {
             continue;
         };
-        let chemin = format!("{DOSSIER}/{nom}");
         let lu = match relire(support, cles, DOSSIER, &nom, MAX_PETIT) {
             // Enlevé entre la liste et la lecture.
             Err(CoffreError::Support { cause, .. }) if cause.kind() == ErrorKind::NotFound => {
@@ -244,19 +269,87 @@ fn refuser_exclusif(
                 .ok()
                 .and_then(|v| Some((date_lue(&v.time)?, v))),
         };
-        match lu {
-            Some((pose, v)) if v.exclusive && recent(pose) => {
+        poses.push(Pose {
+            chemin: format!("{DOSSIER}/{nom}"),
+            nom,
+            vide: taille == 0,
+            lu,
+        });
+    }
+    Ok(poses)
+}
+
+/// Vrai si un verrou de cette date compte encore. Du futur, il compte.
+fn recent(pose: SystemTime, maintenant: SystemTime) -> bool {
+    maintenant
+        .duration_since(pose)
+        .map_or(true, |age| age <= PERIME)
+}
+
+/// Erreur s'il y a un verrou exclusif de moins de 30 minutes. Un verrou
+/// illisible fait refuser aussi, on ne sait pas ce qu'il protège, mais pas plus
+/// longtemps : restic récrit le sien toutes les 5 minutes. Vide, il ne compte
+/// pas.
+fn refuser_exclusif(
+    support: &dyn Support,
+    cles: &Cles,
+    maintenant: SystemTime,
+) -> Result<(), CoffreError> {
+    for p in poses(support, cles)?.into_iter().filter(|p| !p.vide) {
+        match p.lu {
+            Some((pose, v)) if v.exclusive && recent(pose, maintenant) => {
                 return Err(CoffreError::Verrouille {
-                    par: format!("{}, processus {}", v.hostname, v.pid),
+                    par: v.qui(),
                     depuis: v.time,
                 });
             }
             Some(_) => {}
-            None if support.date(&chemin).is_ok_and(|d| !recent(d)) => {}
-            None => return Err(CoffreError::VerrouAbime(chemin)),
+            None if support
+                .date(&p.chemin)
+                .is_ok_and(|d| !recent(d, maintenant)) => {}
+            None => return Err(CoffreError::VerrouAbime(p.chemin)),
         }
     }
     Ok(())
+}
+
+/// Erreur si quelqu'un d'autre se sert du dépôt. Plus prudent que
+/// `refuser_exclusif`, car ce qui suit efface : un verrou compte tant que sa date
+/// **ou** celle de son fichier est récente (l'horloge de l'autre machine peut
+/// retarder), et même vide.
+fn refuser_tout(
+    support: &dyn Support,
+    cles: &Cles,
+    maintenant: SystemTime,
+    notre: Option<Empreinte>,
+) -> Result<(), CoffreError> {
+    for p in poses(support, cles)? {
+        if Some(p.nom) == notre {
+            continue;
+        }
+        let vivant = match support.date(&p.chemin) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => true,
+            Ok(d) => recent(d, maintenant),
+        };
+        match p.lu {
+            Some((pose, v)) if vivant || recent(pose, maintenant) => {
+                return Err(CoffreError::Occupe {
+                    par: v.qui(),
+                    depuis: v.time,
+                });
+            }
+            None if vivant => return Err(CoffreError::VerrouAbime(p.chemin)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+impl FichierVerrou {
+    fn qui(&self) -> String {
+        format!("{}, processus {}", self.hostname, self.pid)
+    }
 }
 
 #[cfg(test)]

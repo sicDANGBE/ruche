@@ -3,6 +3,7 @@
 mod echange;
 mod etat;
 mod machines;
+mod menage;
 mod pertes;
 mod restaurer;
 mod serveur;
