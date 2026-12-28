@@ -70,7 +70,8 @@ Si Ruche était verrouillé, ou plus ancien que cette possibilité, elle demande
 
 Les données, les réglages et les conteneurs restent. Les sites restent ouverts. Si
 [l'entrée des visiteurs](#deux-services-sur-la-machine) a changé, elle redémarre aussi : les visiteurs
-attendent un instant, et une réponse de plus d'une seconde peut être coupée. `ruche update` ne revient jamais à une version plus ancienne.
+attendent un instant, et une réponse de plus d'une seconde peut être coupée. `ruche update` ne
+revient jamais à une version plus ancienne.
 
 - **Jusqu'à la 0.3.0, `ruche update` n'existe pas** : relancez la commande d'installation, elle
   fait la même mise à jour. Elle marche toujours.
