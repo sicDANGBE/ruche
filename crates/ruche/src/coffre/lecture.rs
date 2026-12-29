@@ -19,11 +19,12 @@ use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use ruche_coffre::{CoffreError, Depot, Progres, Rendu};
+use ruche_runtime::volume::Identite;
 
 use super::etat::secondes;
 use super::processus::{
-    EXPORT, EnDeux, Illisibles, Nouvelle, Ordre, Ouvrir, Place, Restant, Revenu, TOUT, Voix,
-    coupure, interne, lire, lire_petit, mauvais_disque, rate,
+    Attendu, EXPORT, EnDeux, Illisibles, Nouvelle, Ordre, Ouvrir, Place, Restant, Revenu, TOUT,
+    Voix, coupure, interne, lire, lire_petit, mauvais_disque, rate,
 };
 use super::veille::{Battement, Surveille};
 use super::{Echec, cle};
@@ -294,8 +295,8 @@ fn debuter(
 ) -> Result<Nouvelle, Echec> {
     let mut tout = Revenu::default();
     let uid = |id: u32| o.base_uid.saturating_add(id);
-    for (nom, inode) in &o.volumes {
-        let (vers, atelier) = ouvrir_deux(racine, o, nom, *inode)?;
+    for (nom, id) in &o.volumes {
+        let (vers, atelier) = ouvrir_deux(racine, o, nom, *id)?;
         let tot = siens(&o.tot, nom);
         let deja = tout.octets;
         let r = depot.rendre_debut(&o.id, (nom, &tot), (vers, atelier), &uid, &mut |f, t| {
@@ -328,8 +329,8 @@ fn suivre(
     let uid = |id: u32| o.base_uid.saturating_add(id);
     #[cfg(test)]
     super::tests::attendre_la_source(&racine.join(TOUT));
-    for (nom, inode) in &o.volumes {
-        let ou = ouvrir_deux(racine, o, nom, *inode)?;
+    for (nom, id) in &o.volumes {
+        let ou = ouvrir_deux(racine, o, nom, *id)?;
         let tot = siens(&o.tot, nom);
         let (fichiers, octets) = (tout.fichiers, tout.octets);
         let r = depot.rendre_suite(&o.id, (nom, &tot), ou, &uid, &mut |f, t| {
@@ -359,13 +360,13 @@ fn ouvrir_deux(
     racine: &Path,
     o: &EnDeux,
     nom: &str,
-    inode: Option<u64>,
+    id: Attendu,
 ) -> Result<(OwnedFd, OwnedFd), Echec> {
     let atelier = racine.join(&o.ateliers).join(nom);
     let volume = ouvrir_volume(&racine.join(nom))?;
     // Sur ce qui est ouvert, et non sur le chemin : il ne changera plus.
-    let vu = rustix::fs::fstat(&volume).map_err(interne)?.st_ino;
-    if inode.is_some_and(|i| i != vu) {
+    let vu = Identite::de(&volume).map_err(interne)?;
+    if id.is_some_and(|(inode, ne)| !vu.est(Identite { inode, ne })) {
         let texte = format!("le volume `{nom}` a été remplacé : rien n'y est écrit");
         return Err(Echec::new("R1728", texte));
     }
@@ -386,12 +387,11 @@ mod tests {
     /// Un autre volume a pris la place pendant qu'on ouvrait la copie.
     #[test]
     fn replaced_volume_is_never_filled() {
-        use std::os::unix::fs::MetadataExt;
         let d = tempfile::tempdir().unwrap();
         for nom in ["v", "ateliers/v"] {
             std::fs::create_dir_all(d.path().join(nom)).unwrap();
         }
-        let ino = std::fs::metadata(d.path().join("v")).unwrap().ino();
+        let i = Identite::de(File::open(d.path().join("v")).unwrap()).unwrap();
         let o = EnDeux {
             id: "ab".into(),
             base_uid: 0,
@@ -400,9 +400,12 @@ mod tests {
             ateliers: "ateliers".into(),
             suite: true,
         };
-        assert!(ouvrir_deux(d.path(), &o, "v", Some(ino)).is_ok());
-        let e = ouvrir_deux(d.path(), &o, "v", Some(ino + 1)).unwrap_err();
-        assert!(e.texte.contains("remplacé"), "{e}");
+        assert!(ouvrir_deux(d.path(), &o, "v", Some((i.inode, i.ne))).is_ok());
+        // Un autre inode, puis le même rendu à un volume plus récent.
+        for autre in [(i.inode + 1, i.ne), (i.inode, i.ne.map(|n| n - 1))] {
+            let e = ouvrir_deux(d.path(), &o, "v", Some(autre)).unwrap_err();
+            assert!(e.texte.contains("remplacé"), "{e}");
+        }
     }
 
     /// Le disque plein et le quota du volume demandent de la place, pas une autre

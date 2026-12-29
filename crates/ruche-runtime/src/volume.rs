@@ -7,11 +7,11 @@
 //! contenu illisible, noms de fichiers compris.
 
 use std::fs::{self, File};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::RenameFlags;
+use rustix::fs::{AtFlags, RenameFlags, StatxFlags};
 
 use crate::RuntimeError;
 use crate::spec::UidRange;
@@ -202,12 +202,53 @@ pub fn check_fence(vol: &Path, epoch: u64) -> Result<(), Stale> {
     }
 }
 
-/// Inode d'un dossier : il le suit d'un endroit à l'autre. `None` s'il n'est
-/// pas là.
-pub fn numero(dir: &Path) -> Result<Option<u64>, RuntimeError> {
-    use std::os::unix::fs::MetadataExt;
-    match fs::symlink_metadata(dir) {
-        Ok(m) => Ok(Some(m.ino())),
+/// Ce qui reconnaît un dossier d'un endroit à l'autre. L'inode seul ne suffit pas : libéré,
+/// il sert au dossier suivant. L'heure de naissance les distingue.
+#[derive(Debug, Clone, Copy)]
+pub struct Identite {
+    /// Son inode.
+    pub inode: u64,
+    /// Sa naissance, en nanosecondes Unix ; `None` si le système ne la dit pas, ou si
+    /// personne ne l'avait notée.
+    pub ne: Option<u64>,
+}
+
+impl Identite {
+    /// Celle d'un dossier ouvert.
+    pub fn de(dossier: impl AsFd) -> std::io::Result<Self> {
+        Self::lire(dossier.as_fd(), Path::new(""), AtFlags::EMPTY_PATH)
+    }
+
+    fn lire(d: BorrowedFd<'_>, p: &Path, comment: AtFlags) -> std::io::Result<Self> {
+        let s = rustix::fs::statx(d, p, comment, StatxFlags::INO | StatxFlags::BTIME)?;
+        let connue = s.stx_mask & StatxFlags::BTIME.bits() != 0;
+        let ne = u64::try_from(s.stx_btime.tv_sec).ok().filter(|_| connue);
+        let ne = ne.and_then(|t| t.checked_mul(1_000_000_000));
+        Ok(Identite {
+            inode: s.stx_ino,
+            ne: ne.map(|t| t.saturating_add(s.stx_btime.tv_nsec.into())),
+        })
+    }
+
+    /// Vrai si c'est le même dossier. Sans l'une des deux naissances, l'inode décide.
+    pub fn est(self, autre: Self) -> bool {
+        let nes = self.ne.zip(autre.ne);
+        self.inode == autre.inode && nes.is_none_or(|(a, b)| a == b)
+    }
+}
+
+/// Vrai si c'est le même dossier, ou aucun des deux fois.
+pub fn memes(a: Option<Identite>, b: Option<Identite>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.est(b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// Identité d'un dossier : elle le suit d'un endroit à l'autre. `None` s'il n'est pas là.
+pub fn identite(dir: &Path) -> Result<Option<Identite>, RuntimeError> {
+    match Identite::lire(rustix::fs::CWD, dir, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(i) => Ok(Some(i)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(RuntimeError::io(dir, e)),
     }
@@ -243,7 +284,7 @@ pub fn deplacer(de: &Path, vers: &Path) -> Result<(), RuntimeError> {
 ///
 /// Le service doit être arrêté.
 pub fn echanger(a: &Path, b: &Path) -> Result<(), RuntimeError> {
-    match (numero(a)?, numero(b)?) {
+    match (identite(a)?, identite(b)?) {
         (Some(_), Some(_)) => renommer(b, a, RenameFlags::EXCHANGE),
         (None, Some(_)) => deplacer(b, a),
         (Some(_), None) => deplacer(a, b),
@@ -269,6 +310,24 @@ mod tests {
 
     fn lu(d: &Path) -> Option<String> {
         fs::read_to_string(d.join("quoi")).ok()
+    }
+
+    #[test]
+    fn same_inode_is_not_enough() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        fs::create_dir(&a).unwrap();
+        let i = identite(&a).unwrap().unwrap();
+        assert!(i.ne.is_some(), "{i:?}");
+        deplacer(&a, &b).unwrap();
+        // Il se reconnaît ailleurs, même ouvert, ou d'après une note plus ancienne.
+        assert!(memes(identite(&b).unwrap(), Some(i)));
+        assert!(Identite::de(File::open(&b).unwrap()).unwrap().est(i));
+        assert!(i.est(Identite { ne: None, ..i }));
+        let suivant = i.ne.map(|n| n + 1);
+        assert!(!i.est(Identite { ne: suivant, ..i }));
+        assert!(!memes(identite(&a).unwrap(), Some(i)));
+        assert!(memes(identite(&a).unwrap(), None));
     }
 
     #[test]

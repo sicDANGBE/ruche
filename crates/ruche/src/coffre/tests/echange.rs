@@ -223,6 +223,7 @@ impl Monde {
             numero: 0,
             volume: (*v).into(),
             inode: 0,
+            ne: None,
             depuis: Depuis::d_essai(),
             copie: "ab".into(),
             date: 1,
@@ -242,6 +243,17 @@ impl Monde {
         if self.cas.annuler {
             assert!(actifs.is_empty(), "{quand}");
             return;
+        }
+        // Et rien n'attend un volume jeté : son inode servira à un autre.
+        for r in &note.restes {
+            let gardes = note.gardes.iter().filter(|g| !g.ecartee);
+            let dedans = gardes.map(|g| contenus(&lieux.garde(g.numero)));
+            let mut tous = dedans.chain([ici.clone()]);
+            let neuf = format!("neuf-{}", r.volume);
+            assert!(
+                tous.any(|c| c.get(&r.volume) == Some(&neuf)),
+                "{quand} : {r:?} attend un volume jeté, {note:?}"
+            );
         }
         let voulus = self.cas.neufs.iter().filter(restaure).count();
         assert_eq!(actifs.len(), voulus, "{quand} : {ici:?}, {note:?}");

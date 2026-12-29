@@ -13,7 +13,7 @@
 //! `_neufs`, qu'un démarrage efface sans rien lire d'autre.
 //!
 //! Un échange se note une seule fois, **avant** de toucher aux volumes : la garde, et
-//! l'inode de chaque volume avant et après. Ensuite :
+//! l'inode et la naissance de chaque volume avant et après. Ensuite :
 //!
 //! 1. le dossier des neufs devient la garde `n`, d'un seul renommage ;
 //! 2. chaque volume en place s'échange avec celui de la garde, d'un coup aussi.
@@ -38,7 +38,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use ruche_config::{Kind, ObjectKey};
-use ruche_runtime::{RuntimeError, volume};
+use ruche_runtime::RuntimeError;
+use ruche_runtime::volume::{self, Identite, memes};
 use ruche_state::Local;
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +66,25 @@ pub struct Mouvement {
     /// Inode de celui qui le remplace ; `None` : aucun, l'ancien est seulement
     /// retiré.
     pub neuf: Option<u64>,
+    /// Naissance de chacun ([`Identite`]). Absente des notes d'un Ruche plus ancien.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancien_ne: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neuf_ne: Option<u64>,
+}
+
+impl Mouvement {
+    /// Celui d'avant.
+    pub fn ancien(&self) -> Option<Identite> {
+        let ne = self.ancien_ne;
+        self.ancien.map(|inode| Identite { inode, ne })
+    }
+
+    /// Celui qui le remplace.
+    pub fn neuf(&self) -> Option<Identite> {
+        let ne = self.neuf_ne;
+        self.neuf.map(|inode| Identite { inode, ne })
+    }
 }
 
 /// Échange commencé.
@@ -107,9 +127,11 @@ pub struct Gardee {
 /// fin. Elle suit ce volume partout, jusqu'à ce que quelqu'un y renonce.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Perte {
-    /// Volume, et son inode.
+    /// Volume, son inode et sa naissance ([`Identite`]).
     pub volume: String,
     pub inode: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ne: Option<u64>,
     /// Numéro de la copie, et sa date.
     pub copie: String,
     pub date: u64,
@@ -117,6 +139,14 @@ pub struct Perte {
     pub total: u64,
     /// Les premiers.
     pub fichiers: Vec<ruche_coffre::NonCopie>,
+}
+
+impl Perte {
+    /// Le volume qu'elle suit.
+    pub fn id(&self) -> Identite {
+        let (inode, ne) = (self.inode, self.ne);
+        Identite { inode, ne }
+    }
 }
 
 /// Ce qui est noté pour un service.
@@ -457,17 +487,20 @@ impl Lieux {
         let mut mouvements = vec![];
         for v in volumes {
             let en_place = self.en_place(&v.volume);
-            let neuf = volume::numero(&de.join(&v.volume)).map_err(rate)?;
+            let neuf = volume::identite(&de.join(&v.volume)).map_err(rate)?;
             if v.existait != neuf.is_some() {
                 return Err(Echec::new(
                     "R1728",
                     format!("le volume `{}` à remettre a disparu", v.volume),
                 ));
             }
+            let ancien = volume::identite(&en_place).map_err(rate)?;
             mouvements.push(Mouvement {
                 volume: v.volume.clone(),
-                ancien: volume::numero(&en_place).map_err(rate)?,
-                neuf,
+                ancien: ancien.map(|i| i.inode),
+                neuf: neuf.map(|i| i.inode),
+                ancien_ne: ancien.and_then(|i| i.ne),
+                neuf_ne: neuf.and_then(|i| i.ne),
             });
         }
         Ok(Echange {
@@ -521,15 +554,15 @@ impl Lieux {
             return Ok(Some(false));
         }
         let [place, garde] = self.deux(e, &m.volume);
-        let place = volume::numero(&place).map_err(rate)?;
-        let garde = volume::numero(&garde).map_err(rate)?;
-        let connu = |v: Option<u64>| v.is_some() && (v == place || v == garde);
-        if m.ancien.is_some() && !connu(m.ancien) && !connu(m.neuf) {
+        let place = volume::identite(&place).map_err(rate)?;
+        let garde = volume::identite(&garde).map_err(rate)?;
+        let connu = |v: Option<Identite>| v.is_some() && (memes(v, place) || memes(v, garde));
+        if m.ancien.is_some() && !connu(m.ancien()) && !connu(m.neuf()) {
             return Err(introuvable(&m.volume));
         }
         Ok(Some(match m.neuf {
-            Some(_) => garde != m.neuf,
-            None => garde == m.ancien,
+            Some(_) => !memes(garde, m.neuf()),
+            None => memes(garde, m.ancien()),
         }))
     }
 
@@ -585,11 +618,11 @@ impl Lieux {
             if self.echange(e, m)? == Some(true) {
                 let [place, garde] = self.deux(e, &m.volume);
                 // Rien ne quitte la place sans l'ancien pour l'y remplacer.
-                if m.ancien != volume::numero(&garde).map_err(rate)? {
+                if !memes(m.ancien(), volume::identite(&garde).map_err(rate)?) {
                     return Err(introuvable(&m.volume));
                 }
-                let parti = volume::numero(&place).map_err(rate)?;
-                du_service |= parti.is_some() && parti != m.neuf;
+                let parti = volume::identite(&place).map_err(rate)?;
+                du_service |= parti.is_some() && !memes(parti, m.neuf());
                 faits.push((place, garde));
             }
         }
@@ -602,8 +635,8 @@ impl Lieux {
 }
 
 /// Vrai si ce volume en place est celui-là.
-fn la(lieux: &Lieux, volume: &str, inode: u64) -> bool {
-    matches!(volume::numero(&lieux.en_place(volume)), Ok(Some(n)) if n == inode)
+fn la(lieux: &Lieux, volume: &str, id: Identite) -> bool {
+    matches!(volume::identite(&lieux.en_place(volume)), Ok(Some(i)) if i.est(id))
 }
 
 impl Reprise {
@@ -615,21 +648,21 @@ impl Reprise {
     /// Ce qui doit encore arriver dans chaque volume en place. Rien pendant un échange.
     pub fn actifs(&self, lieux: &Lieux) -> Vec<&Reste> {
         let restes = self.restes.iter().filter(|_| self.echange.is_none());
-        restes.filter(|r| la(lieux, &r.volume, r.inode)).collect()
+        restes.filter(|r| la(lieux, &r.volume, r.id())).collect()
     }
 
     /// Ce qui n'est pas arrivé dans les volumes en place.
     pub fn pertes(&self, lieux: &Lieux) -> Vec<&Perte> {
         let pertes = self.pertes.iter();
-        pertes.filter(|p| la(lieux, &p.volume, p.inode)).collect()
+        pertes.filter(|p| la(lieux, &p.volume, p.id())).collect()
     }
 
     /// Vrai si ce volume est encore quelque part. Dans le doute, oui.
-    fn existe(&self, lieux: &Lieux, volume: &str, inode: u64) -> bool {
+    fn existe(&self, lieux: &Lieux, volume: &str, id: Identite) -> bool {
         let gardes = self.gardes.iter();
         let gardes = gardes.map(|g| lieux.garde(g.numero).join(volume));
         let mut tous = gardes.chain([lieux.en_place(volume)]);
-        tous.any(|d| volume::numero(&d).map_or(true, |x| x == Some(inode)))
+        tous.any(|d| volume::identite(&d).map_or(true, |x| memes(x, Some(id))))
     }
 
     /// Un numéro de garde qui n'a jamais servi à ce service.
@@ -726,6 +759,13 @@ impl Reprise {
             self.gardes.retain(|g| g.numero != n);
             self.garder(n, volumes, !du_service);
         }
+        // Les volumes de cet échange sont jetés, ou à part pour toujours : plus rien ne doit
+        // y arriver. Sauf si `--annuler` peut y revenir.
+        let revient = connue || du_service;
+        let restes = std::mem::take(&mut self.restes).into_iter();
+        let restes =
+            restes.filter(|r| r.numero != n || revient && self.existe(lieux, &r.volume, r.id()));
+        self.restes = restes.collect();
         Ok(du_service)
     }
 
@@ -979,11 +1019,11 @@ pub fn vieillir(
     let restes = std::mem::take(&mut r.restes);
     let restes = restes.into_iter();
     r.restes = restes
-        .filter(|x| r.existe(&lieux, &x.volume, x.inode))
+        .filter(|x| r.existe(&lieux, &x.volume, x.id()))
         .collect();
     let pertes = std::mem::take(&mut r.pertes).into_iter();
     r.pertes = pertes
-        .filter(|x| r.existe(&lieux, &x.volume, x.inode))
+        .filter(|x| r.existe(&lieux, &x.volume, x.id()))
         .collect();
     if (r != avant || !ecoule.is_zero())
         && let Err(e) = notes.ecrire(service, &r)
@@ -1074,6 +1114,10 @@ mod tests {
             reprendre(&self.notes, self.d.path(), Vec::new).bloques
         }
 
+        fn id(&self, v: &str) -> Identite {
+            volume::identite(&self.place(v)).unwrap().unwrap()
+        }
+
         fn place(&self, v: &str) -> PathBuf {
             self.d.path().join("m_base").join(v)
         }
@@ -1084,6 +1128,22 @@ mod tests {
 
         fn places(&self) -> [Option<String>; 3] {
             ["a", "b", "c"].map(|v| lu(&self.place(v)))
+        }
+    }
+
+    /// Ce qui manque encore au volume `c` de l'échange 5.
+    fn reste(id: Identite) -> Reste {
+        Reste {
+            numero: 5,
+            volume: "c".into(),
+            inode: id.inode,
+            ne: id.ne,
+            depuis: crate::coffre::restaurer::Depuis::d_essai(),
+            copie: "ab".into(),
+            date: 0,
+            tot: vec![],
+            fichiers: 1,
+            octets: 1,
         }
     }
 
@@ -1198,15 +1258,8 @@ mod tests {
         let e = Essai::new();
         let (_neufs, x) = e.prets();
         let r = Reste {
-            numero: 5,
             volume: "a".into(),
-            inode: volume::numero(&e.place("a")).unwrap().unwrap(),
-            depuis: crate::coffre::restaurer::Depuis::d_essai(),
-            copie: "ab".into(),
-            date: 0,
-            tot: vec![],
-            fichiers: 1,
-            octets: 1,
+            ..reste(e.id("a"))
         };
         let mut note = Reprise {
             restes: vec![r],
@@ -1215,6 +1268,60 @@ mod tests {
         assert_eq!(note.actifs(&e.lieux).len(), 1);
         note.echange = Some(x);
         assert!(note.actifs(&e.lieux).is_empty());
+    }
+
+    /// Un échange défait avant d'avoir bougé : ses volumes sont effacés, et rien ne les attend
+    /// plus. Le service recrée le sien, et il reçoit le même inode.
+    #[test]
+    fn undone_swap_leaves_nothing_to_come() {
+        let e = Essai::new();
+        let (neufs, x) = e.prets();
+        let mut r = e.note();
+        r.restes = vec![reste(x.mouvements[2].neuf().unwrap())];
+        e.notes.ecrire("m/base", &r).unwrap();
+        drop(neufs);
+        assert!(e.reprendre().is_empty());
+        assert_eq!(e.note().echange, None);
+        assert_eq!(e.note().restes, []);
+    }
+
+    /// Même inode, autre naissance : ce n'est pas le volume restauré. Une note d'avant n'a
+    /// que l'inode : il décide seul.
+    #[test]
+    fn volume_with_a_reused_inode_is_another_one() {
+        let e = Essai::new();
+        poser(&e.place("c"), "servi");
+        let id = e.id("c");
+        let perte = |id: Identite| Perte {
+            volume: "c".into(),
+            inode: id.inode,
+            ne: id.ne,
+            copie: "ab".into(),
+            date: 0,
+            total: 1,
+            fichiers: vec![],
+        };
+        let note = |id: Identite| Reprise {
+            restes: vec![reste(id)],
+            pertes: vec![perte(id)],
+            ..Reprise::default()
+        };
+        let combien = |r: &Reprise| (r.actifs(&e.lieux).len(), r.pertes(&e.lieux).len());
+        assert_eq!(combien(&note(id)), (1, 1));
+        let ne = id.ne.map(|n| n - 1);
+        assert!(ne.is_some());
+        let avant = note(Identite { ne, ..id });
+        assert_eq!(combien(&avant), (0, 0));
+        e.notes.ecrire("m/base", &avant).unwrap();
+        vieillir(&e.notes, e.d.path(), "m/base", Duration::ZERO).unwrap();
+        assert_eq!(e.note(), Reprise::default());
+        // Comme un Ruche plus ancien l'aurait écrite.
+        let vieille = serde_json::to_string(&note(Identite { ne: None, ..id })).unwrap();
+        assert!(!vieille.contains("\"ne\""), "{vieille}");
+        assert_eq!(combien(&serde_json::from_str(&vieille).unwrap()), (1, 1));
+        let m = r#"{"volume":"c","ancien":null,"neuf":7}"#;
+        let m: Mouvement = serde_json::from_str(m).unwrap();
+        assert!(m.neuf().is_some_and(|i| i.inode == 7 && i.ne.is_none()));
     }
 
     /// Rien n'a bougé, et le volume que le service a créé a reçu l'inode du neuf effacé :
@@ -1228,7 +1335,9 @@ mod tests {
             mouvements: vec![Mouvement {
                 volume: "c".into(),
                 ancien: None,
-                neuf: volume::numero(&e.place("c")).unwrap(),
+                neuf: Some(e.id("c").inode),
+                ancien_ne: None,
+                neuf_ne: None,
             }],
             retour: true,
         };
@@ -1250,19 +1359,32 @@ mod tests {
         let e = Essai::new();
         let (neufs, mut x) = e.prets();
         e.lieux.echanger(&x, Some(&neufs.dossier)).unwrap();
-        // Ouvert, l'ancien dossier garde son inode : le nouveau en reçoit un autre.
-        let _ouvert = std::fs::File::open(e.place("b")).unwrap();
         std::fs::remove_dir_all(e.place("b")).unwrap();
         poser(&e.place("b"), "servi");
+        // Le pire cas, sans attendre la chance : il a reçu l'inode du volume effacé.
+        x.mouvements[1].neuf = Some(e.id("b").inode);
         x.retour = true;
+        let neuf_b = x.mouvements[1].neuf().unwrap();
         let r = Reprise {
             echange: Some(x),
             gardes: vec![],
-            restes: vec![],
+            restes: vec![
+                Reste {
+                    volume: "a".into(),
+                    ..reste(e.id("a"))
+                },
+                Reste {
+                    volume: "b".into(),
+                    ..reste(neuf_b)
+                },
+            ],
             pertes: vec![],
         };
         e.notes.ecrire("m/base", &r).unwrap();
         let fait = reprendre(&e.notes, e.d.path(), Vec::new);
+        // `--annuler` revient à `a`, encore incomplet ; `b` n'est plus le volume restauré.
+        let suivis: Vec<_> = e.note().restes.into_iter().map(|r| r.volume).collect();
+        assert_eq!(suivis, ["a"]);
         assert!(
             fait.dits[0].contains("que le service avait créés"),
             "{fait:?}"

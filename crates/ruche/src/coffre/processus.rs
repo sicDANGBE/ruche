@@ -313,6 +313,9 @@ pub enum Ordre {
 /// de l'un à l'autre. Aucun volume ne peut s'appeler ainsi.
 pub const TOUT: &str = "_tout";
 
+/// Inode et naissance d'un volume ; `None` : celui qui est là, quel qu'il soit.
+pub type Attendu = Option<(u64, Option<u64>)>;
+
 /// Rendre une copie en deux fois : voir `Depot::rendre_debut`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnDeux {
@@ -322,9 +325,9 @@ pub struct EnDeux {
     pub base_uid: u32,
     /// `demarrer_apres` du service.
     pub tot: Vec<String>,
-    /// Volumes, par leur nom, et l'inode qu'ils doivent avoir : pendant la suite, un
-    /// échange a pu en mettre un autre à leur place.
-    pub volumes: Vec<(String, Option<u64>)>,
+    /// Volumes, par leur nom, avec l'inode et la naissance qu'ils doivent avoir : pendant la
+    /// suite, un échange a pu en mettre un autre à leur place.
+    pub volumes: Vec<(String, Attendu)>,
     /// Dossier des ateliers, sous celui des volumes.
     pub ateliers: PathBuf,
     /// Le début est déjà rendu.

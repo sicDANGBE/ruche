@@ -1449,6 +1449,7 @@ impl Coffre {
                 numero: 0,
                 volume: r.volume.clone(),
                 inode: 0,
+                ne: None,
                 depuis: depuis.clone(),
                 copie: choisie.copie.id.to_string(),
                 date: secondes(choisie.copie.date),

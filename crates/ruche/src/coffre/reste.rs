@@ -25,6 +25,7 @@ use ruche_cli::jour;
 use ruche_coffre::{NonCopie, Progres};
 use ruche_config::ServiceSpec;
 use ruche_core::human;
+use ruche_runtime::volume::Identite;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -58,9 +59,11 @@ const MESURE: std::time::Duration = std::time::Duration::from_secs(5);
 pub struct Reste {
     /// Garde de l'échange qui les a mis en place : elle nomme aussi l'atelier.
     pub numero: u64,
-    /// Volume à finir, et son inode : il le suit partout.
+    /// Volume à finir, son inode et sa naissance ([`Identite`]) : ils le suivent partout.
     pub volume: String,
     pub inode: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ne: Option<u64>,
     /// Dépôt d'où vient la copie.
     pub depuis: Depuis,
     /// Numéro de la copie.
@@ -154,8 +157,15 @@ impl Reste {
         Reste {
             numero: e.garde,
             inode: m.and_then(|m| m.neuf).unwrap_or_default(),
+            ne: m.and_then(|m| m.neuf_ne),
             ..self.clone()
         }
+    }
+
+    /// Le volume à finir.
+    pub(super) fn id(&self) -> Identite {
+        let (inode, ne) = (self.inode, self.ne);
+        Identite { inode, ne }
     }
 
     /// Phrase pour `ruche status`, `ruche restaurer` et une copie refusée. Ce qui précède
@@ -438,7 +448,7 @@ impl Coffre {
             id: reste.copie.clone(),
             base_uid,
             tot: reste.tot.clone(),
-            volumes: vec![(v.clone(), Some(reste.inode))],
+            volumes: vec![(v.clone(), Some((reste.inode, reste.ne)))],
             ateliers: PathBuf::from(ATELIERS).join(n.to_string()),
             suite: true,
         });
@@ -503,6 +513,7 @@ impl Coffre {
             note.pertes.push(Perte {
                 volume: r.volume.clone(),
                 inode: r.inode,
+                ne: r.ne,
                 copie: r.copie.clone(),
                 date: r.date,
                 total,
@@ -710,6 +721,7 @@ mod tests {
             numero: 1,
             volume: "v".into(),
             inode: 0,
+            ne: None,
             depuis: Depuis::d_essai(),
             copie: "ab".into(),
             date: 0,
