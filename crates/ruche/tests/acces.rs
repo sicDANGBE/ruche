@@ -82,13 +82,17 @@ struct Serveur {
 
 impl Serveur {
     fn neuf(d: &Path) -> Serveur {
+        Self::avec(d, &[])
+    }
+
+    fn avec(d: &Path, env: &[(&str, String)]) -> Serveur {
         let data = d.join("dsm01");
         let o = bin().args(["init", "--data"]).arg(&data).output().unwrap();
         let parts = sortie(o);
         let parts = parts.lines().filter_map(|l| l.trim().strip_prefix("part "));
         let parts = parts.map(|l| l[4..].to_owned()).collect();
         let https = port_libre();
-        let (child, admin) = Self::lancer(&data, https);
+        let (child, admin) = Self::lancer(&data, https, env);
         let s = Serveur {
             child,
             data,
@@ -101,7 +105,7 @@ impl Serveur {
         s
     }
 
-    fn lancer(data: &Path, https: u16) -> (Child, u16) {
+    fn lancer(data: &Path, https: u16, env: &[(&str, String)]) -> (Child, u16) {
         let _ = std::fs::remove_file(data.join("api.sock"));
         let admin = port_libre();
         let journal = std::fs::File::options()
@@ -109,6 +113,7 @@ impl Serveur {
             .append(true)
             .open(data.with_extension("log"));
         let child = Command::new(cargo_bin("ruche"))
+            .envs(env.iter().cloned())
             .arg("--socket")
             .arg(data.join("api.sock"))
             .args(["server", "--sans-conteneurs", "--https"])
@@ -133,7 +138,7 @@ impl Serveur {
     fn redemarrer(&mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        (self.child, self.admin) = Self::lancer(&self.data, self.https);
+        (self.child, self.admin) = Self::lancer(&self.data, self.https, &[]);
         self.pret();
     }
 
@@ -775,6 +780,123 @@ fn port_443_administers_only_when_asked() {
     let _ = pres.wait();
 }
 
+/// Site de publication d'une version signée par `cle`. Rend son adresse.
+fn publier(d: &Path, version: &str, programme: &str) -> String {
+    use std::io::Read;
+    let (nom, arch) = (d.join("publie"), std::env::consts::ARCH);
+    std::fs::create_dir(&nom).unwrap();
+    let ici = env!("CARGO_PKG_VERSION").rsplit_once('.').unwrap().0;
+    let faire = format!(
+        "ssh-keygen -q -t ed25519 -N '' -f ../cle && printf %s \"$1\" > ruche-{arch} \
+         && printf 'version {version}\\ndepuis {ici}\\n' > FICHE && sha256sum ruche-{arch} >> FICHE \
+         && ssh-keygen -q -Y sign -f ../cle -n ruche-version FICHE"
+    );
+    let mut c = Command::new("sh");
+    let c = c.args(["-ec", &faire, "sh", programme]).current_dir(&nom);
+    assert!(c.status().unwrap().success());
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let version = version.to_owned();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut lu = Vec::new();
+            let mut b = [0; 1024];
+            while !lu.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => lu.extend(&b[..n]),
+                    _ => break,
+                }
+            }
+            let lu = String::from_utf8_lossy(&lu).into_owned();
+            let chemin = lu.split(' ').nth(1).unwrap_or("");
+            let fin = "connection: close\r\n";
+            if chemin == "/latest" {
+                let r = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: /tag/v{version}\r\ncontent-length: 0\r\n{fin}\r\n"
+                );
+                let _ = s.write_all(r.as_bytes());
+                continue;
+            }
+            let f = nom.join(chemin.rsplit('/').next().unwrap());
+            let (statut, corps) = match std::fs::read(f) {
+                Ok(b) => ("200 OK", b),
+                Err(_) => ("404 Not Found", vec![]),
+            };
+            let n = corps.len();
+            let t = format!("HTTP/1.1 {statut}\r\ncontent-length: {n}\r\n{fin}\r\n");
+            let _ = s.write_all(t.as_bytes()).and_then(|()| s.write_all(&corps));
+        }
+    });
+    url
+}
+
+#[test]
+fn a_machine_is_updated_from_the_desk() {
+    let d = tempfile::tempdir().unwrap();
+    let mineure = concat!(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR")
+    );
+    let neuve = &format!("{mineure}.999");
+    let url = publier(d.path(), neuve, &format!("#!/bin/sh\necho ruche {neuve}\n"));
+    // À la place de systemd : installe, ou échoue la première fois.
+    let maj = d.path().join("maj.sh");
+    let script = "#!/bin/sh\nd=$(dirname \"$0\")\ntest -e $d/bien && s='\"faite\"' || s='{\"echec\":\"le service a/web n est plus pret\"}'\n\
+                  echo $1 >> $d/lances\nsleep 1\necho \"{\\\"version\\\":[NEUVE],\\\"phase\\\":$s}\" > $2.neuf && mv $2.neuf $2\n";
+    std::fs::write(&maj, script.replace("NEUVE", &neuve.replace('.', ","))).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&maj, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [
+        ("RUCHE_TEST_MAJ", maj.to_str().unwrap().to_owned()),
+        ("RUCHE_URL", url),
+        ("RUCHE_CLES", format!("{}/cle.pub", d.path().display())),
+    ];
+    let s = Serveur::avec(d.path(), &env);
+    let p = Poste::neuf(d.path(), "pc");
+    s.declarer(&[&p.cle]);
+    jusqua("port ouvert", || s.ecoute());
+    p.viser(&s, s.admin);
+
+    let vu = sortie(p.essai(&["update", "--verifier"]));
+    assert!(vu.contains(&format!("→ {neuve}")), "{vu}");
+    refuse(&p.essai(&["update"]), "R1800");
+    let (_, secret) = enroler(&s, &p);
+    sortie(avec(p.sur(&["mfa", "code"]), &code(&secret, 30)));
+    assert!(sortie(p.essai(&["update", "0.0.1"])).contains("pas en arrière"));
+    for v in [format!("{neuve}-rc1"), format!("{mineure}.998")] {
+        refuse(&p.essai(&["update", &v]), "R1815");
+    }
+    let lances = || std::fs::read_to_string(d.path().join("lances")).unwrap_or_default();
+    assert_eq!(lances(), "", "refusée avant de rien lancer");
+
+    let o = p.essai(&["update"]);
+    refuse(&o, "R1815");
+    assert!(err(&o).contains("a/web"), "{}", err(&o));
+    // Demandée à nouveau, elle repart.
+    std::fs::write(d.path().join("bien"), "").unwrap();
+    let vu = sortie(p.essai(&["update"]));
+    assert!(vu.contains(&format!("est en Ruche {neuve}")), "{vu}");
+    assert_eq!(lances().lines().count(), 2);
+
+    // Un programme changé après la signature n'est jamais lancé.
+    let publie = format!("publie/ruche-{}", std::env::consts::ARCH);
+    std::fs::write(d.path().join(publie), "#!/bin/sh\necho pirate\n").unwrap();
+    let o = p.essai(&["update"]);
+    assert!(err(&o).contains("l'empreinte du programme"), "{}", err(&o));
+    assert_eq!(lances().lines().count(), 2);
+    let ecrits = s.ecrits();
+    assert!(
+        contient(&ecrits, "\"action\":\"update\"") && contient(&ecrits, &format!("ruche/{neuve}"))
+    );
+    // Chaque issue est à l'audit, échecs d'avant compris.
+    jusqua("fins inscrites", || {
+        let t = String::from_utf8_lossy(&s.ecrits()).into_owned();
+        t.matches("\"maj-fin\"").count() >= 3
+    });
+}
+
 #[test]
 fn a_withdrawn_key_is_cut_at_once() {
     let d = tempfile::tempdir().unwrap();
@@ -961,7 +1083,6 @@ fn the_key_stays_closed_without_its_passphrase() {
         &["init", "--data", data][..],
         &["check"],
         &["uninstall"],
-        &["update"],
         &["doctor"],
         &["test", "disque"],
         &["restaurer", "--machine"],
@@ -1007,7 +1128,7 @@ fn neuve(d: &Path, cle: &str) -> Serveur {
     std::fs::create_dir(&data).unwrap();
     std::fs::write(data.join("premier-admin"), cle).unwrap();
     let https = port_libre();
-    let (child, admin) = Serveur::lancer(&data, https);
+    let (child, admin) = Serveur::lancer(&data, https, &[]);
     let s = Serveur {
         child,
         data,
@@ -1085,7 +1206,7 @@ fn a_new_machine_is_set_up_from_the_desk() {
     assert!(!s.data.join("master.check").exists());
     s.child.kill().unwrap();
     s.child.wait().unwrap();
-    (s.child, s.admin) = Serveur::lancer(&s.data, s.https);
+    (s.child, s.admin) = Serveur::lancer(&s.data, s.https, &[]);
     jusqua("machine neuve relancée", || s.ecoute());
     let a = format!("127.0.0.1:{}", s.admin);
     for poste in [&p, &voleur] {

@@ -143,7 +143,8 @@ La racine du conteneur est en **lecture seule**. L'application n'écrit que dans
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
-| `node` | nom | aucun | machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md). |
+| `node` | nom | aucun | machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, Ruche choisit celle qui a le plus de place, et en change si elle ne répond plus. Un service avec des volumes, une section `[sauvegarde]` ou `type = "stateful"`, lui, va sur le maître choisi et n'en bouge jamais seul : [guide du cluster](guide-cluster.md). |
+| `ailleurs` | `true` ou `false` | `false` | avec `node` : le service peut tourner sur une autre machine quand la sienne ne répond plus, ou n'a pas la place quand il est déclaré ; il y revient ensuite. Refusé avec des volumes, `[sauvegarde]` ou `type = "stateful"`. |
 | `copies` | entier | `1` | instances en marche ensemble, de 1 à 20. Les visites se partagent entre elles, et une mise à jour les remplace une par une. À laisser à 1 pour une application qui garde des sessions en mémoire ou lance ses propres tâches ; toujours 1 avec un volume. |
 | `ports` | liste de ports | aucun | ports où l'application écoute. Une `porte` ne peut viser qu'un port de cette liste, et un service d'une autre machine ou d'un autre projet n'en joint pas d'autre. |
 | `type` | choix | aucun | le service a-t-il des données à garder ? Sans ce champ, un service avec un volume à garder est `stateful`, les autres `stateless`. `"stateless"` : rien à garder ; refusé avec un volume qui n'est pas `ephemere`, ou avec `[sauvegarde]`. `"stateful"` : des données à garder |
@@ -744,5 +745,41 @@ Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
 | `toutes_les` | durée | aucun | à la place de `heure` : intervalle entre deux copies, de `"1m"` à `"168h"`, compté depuis minuit UTC |
 | `debit_max` | taille | aucun | avec `type = "vm"` : octets par seconde, au plus, que chaque autre machine du cluster envoie sur ce disque, `"64Ki"` au moins ; sans lui, la moitié de ce que le lien sait porter ; les copies de cette machine et les restaurations ne sont pas bridées |
 | `part_max` | entier | aucun | avec `type = "vm"` : part du disque que chaque autre machine du cluster peut occuper, corbeille comprise, de 1 à 95 centièmes ; sans elle, 50 |
+
+## `depot`
+
+Un dépôt Git que Ruche lit et applique tout seul.
+
+- Vit dans : `plateforme` seulement
+- Dans Kubernetes : Application, AppProject, GitRepository, Kustomization
+
+```toml
+api = "ruche/v1"
+kind = "depot"
+name = "maison"
+namespace = "plateforme"
+url = "https://gitlab.com/exemple/maison.git"
+branche = "main"
+dossier = "ruche"
+acces = "jeton-depot"
+namespaces = ["maison/site"]
+signatures = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"]
+```
+
+Ruche lit la branche toutes les minutes, sans port à ouvrir, puis applique tout le dossier, ou rien : [guide](guide-depot-git.md).
+
+Le dépôt agit comme un membre des `namespaces` nommés : il y gère services, portes, envols, secrets, configs et tâches, et rien d'autre. N'y mettez ni `namespace`, ni `personne`, ni `droit`.
+
+Un `secret` avec `valeur` est refusé : le mot de passe resterait dans l'historique de Git. Utilisez `generer`, puis `ruche secret set` si besoin.
+
+| Champ | Forme | Défaut | Rôle |
+|---|---|---|---|
+| `url` | texte | obligatoire | adresse HTTPS du dépôt, sans mot de passe |
+| `branche` | texte | `"main"` | branche suivie. Seul son dernier commit compte. |
+| `dossier` | texte | `""` | dossier du dépôt où sont les objets, sous-dossiers compris ; sans lui, tout le dépôt |
+| `acces` | nom | aucun | pour un dépôt privé : `secret` de `plateforme` qui contient un jeton en lecture seule, `jeton` ou `utilisateur:jeton` |
+| `namespaces` | liste de textes | obligatoire | seuls namespaces où le dépôt peut écrire, projets compris ; jamais `plateforme` |
+| `signatures` | liste de textes | aucun | clés publiques SSH `ed25519` dont les commits signés passent seuls. Les autres commits, ou tous sans cette liste, attendent `ruche depot accepter`. |
+| `retirer` | `true` ou `false` | `false` | supprime les objets absents du dépôt ; sinon, ils restent. Les données des volumes restent toujours. |
 
 <!-- fin : objets -->

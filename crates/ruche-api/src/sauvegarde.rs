@@ -260,14 +260,14 @@ pub struct Porteur {
 
 impl Porteur {
     /// Celle de ce service.
-    pub fn de(p: &Placement, s: &ServiceSpec) -> Porteur {
+    pub fn de(state: &Store, p: &Placement, s: &ServiceSpec) -> Porteur {
         let Placement::Cluster { moi, registre } = p else {
             return Porteur {
                 ici: matches!(p, Placement::Seule),
                 ..Porteur::default()
             };
         };
-        let id = registre.place(s.node.as_ref());
+        let id = p.de(state, s).and_then(|p| p.machine);
         match id.and_then(|i| registre.numero(i)) {
             Some(m) => Porteur {
                 nom: Some(m.nom.to_string()),
@@ -306,7 +306,7 @@ fn a_garder(s: &ServiceSpec) -> bool {
 /// ont un disque où aller, ou s'il n'y en a pas. Un disque par défaut ne sert qu'à sa
 /// machine ; un disque nommé, à toutes celles du cluster.
 pub fn sans_copie(state: &Store, p: &Placement, s: &ServiceSpec) -> Option<String> {
-    let porteur = Porteur::de(p, s);
+    let porteur = Porteur::de(state, p, s);
     // Sa machine est perdue : c'est dit autrement.
     if !a_garder(s) || porteur.perdue {
         return None;
@@ -340,7 +340,7 @@ pub(crate) fn vers_ailleurs(
     p: &Placement,
     s: &ServiceSpec,
 ) -> Option<(String, Vec<(Name, Name)>)> {
-    let porteur = Porteur::de(p, s);
+    let porteur = Porteur::de(state, p, s);
     let r = s.sauvegarde.as_ref()?;
     if porteur.temoin || porteur.perdue {
         return None;
@@ -362,7 +362,7 @@ fn pas_d_ici(ctx: &ApiContext, projet: Option<&NamespacePath>) -> Vec<Value> {
         let Object::Service(s) = &v.value else {
             continue;
         };
-        let p = Porteur::de(&placement, s);
+        let p = Porteur::de(&state, &placement, s);
         if let Some(nom) = p
             .nom
             .clone()
@@ -389,7 +389,7 @@ pub(crate) fn pas_ici(ctx: &ApiContext, k: &ObjectKey, commande: &str) -> Option
     let porteur = {
         let state = ctx.state.read();
         match state.get(k).map(|v| &v.value) {
-            Some(Object::Service(s)) => Porteur::de(&ctx.state.placement(&state), s),
+            Some(Object::Service(s)) => Porteur::de(&state, &ctx.state.placement(&state), s),
             _ => return None,
         }
     };

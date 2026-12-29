@@ -97,6 +97,9 @@ jours = ["lundi"]
                 "[volumes]\nx = { path = \"/g\" }\n[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\ntoutes_les = \"6h\"\n",
             ),
             probe("exec = [\"/h\"]", ""),
+            format!(
+                "namespace = \"a/b\"\nnode = \"h\"\nailleurs = true\nimage = {{ ref = \"{IMAGE}\" }}\nresources = {{ cpu = \"1\", memory = \"64Mi\" }}\nprobe = {{ tcp = true, port = 80 }}\n"
+            ),
         ],
         Kind::Porte => [
             r#"type = "https", chemin = "/a", http = "clair""#,
@@ -185,6 +188,9 @@ defaut = true
         .collect(),
         Kind::Config => vec![
             "namespace = \"a\"\n[fichiers]\nx = \"b\"\n[valeurs]\nX = \"b\"\n".to_owned(),
+        ],
+        Kind::Depot => vec![
+            "namespace = \"plateforme\"\nurl = \"https://h.example/a.git\"\nbranche = \"b\"\ndossier = \"c\"\nacces = \"d\"\nnamespaces = [\"e\"]\nsignatures = [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\"]\nretirer = true\n".to_owned(),
         ],
     };
     let doc = |b: &String| format!("{HEAD}kind = \"{kind}\"\n{b}").parse().unwrap();

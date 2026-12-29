@@ -5,9 +5,12 @@
 #![forbid(unsafe_code)]
 
 mod acces;
+mod alerte;
 mod audit;
+mod choix;
 mod client;
 mod debug;
+mod depot;
 mod disque;
 mod ensemble;
 mod historique;
@@ -31,9 +34,12 @@ mod services;
 mod session;
 
 pub use acces::{Acces, serve_remote};
+pub use alerte::{AlerteReglage, AlerteVue, Alertes};
 pub use audit::{FileTrail, Kept, Trail, TrailError, Verifie, scope};
+pub use choix::{Offre, choisir, interdite};
 pub use client::{ApiClient, Brute, ClientError, Distant, SessionStream, Tuyau};
 pub use debug::{Debugger, NoDebugger, Running, TraceKeys};
+pub use depot::{LecteurGit, Suiveur};
 pub use disque::{Disques, SansDisques};
 pub use images::{Admitted, Harden, Hardened, Images, NoImages};
 pub use inspect::SignalError;
@@ -41,8 +47,8 @@ pub use mesures::{Historique, MesureInstance, MesureMachine, MesureService, TROU
 pub use mfa::{Clock, Mfa, MfaRefusal, inviter_premier};
 pub use noeud::{
     Arrivee, Bilan, CaaVu, CarteVue, Conflit, DemandeSante, EtatMachine, EtatRecu, Exclusion,
-    Exposition, Inscription, Inscriptions, NoeudError, NoeudVu, Noeuds, Rattachee, SansNoeuds,
-    SanteRecue, Sauvegarde, Sauvetage, SiteAttendu,
+    Exposition, Inscription, Inscriptions, NoeudError, NoeudVu, Noeuds, Publiee, Rattachee,
+    SansNoeuds, SanteRecue, Sauvegarde, Sauvetage, SiteAttendu, Version,
 };
 pub use placer::{machine, nom_partage};
 pub use premier::{Neuve, servir_neuve};

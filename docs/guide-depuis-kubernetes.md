@@ -108,6 +108,8 @@ Secrets, réglages et volumes s'écrivent comme dans un `service`.
   maison/site` les 10 derniers, `ruche logs` ce qu'elle a écrit.
 - Elle ne tourne jamais deux fois en même temps : si la précédente n'a pas fini, ce passage est
   sauté, et c'est écrit.
+- Elle ne démarre qu'une fois le DNS de son projet prêt, 60 s d'attente au plus : elle peut joindre
+  ses services par leur nom dès sa première ligne.
 - Un échec n'est pas relancé tout de suite : elle repart à son heure, ou par `ruche tache lancer`.
 - Le jour du changement d'heure, elle part une fois, ni zéro ni deux.
 - `ruche stop` la suspend, `ruche start` la reprend.

@@ -291,7 +291,7 @@ impl Coffre {
             if nom == MACHINE || !placement.lance(&state, s) {
                 continue;
             }
-            let Ok(disques) = destinations(&state, &Porteur::de(&placement, s), s) else {
+            let Ok(disques) = destinations(&state, &Porteur::de(&state, &placement, s), s) else {
                 continue;
             };
             let sien = s.sauvegarde.as_ref().and_then(|r| r.quand.as_ref());

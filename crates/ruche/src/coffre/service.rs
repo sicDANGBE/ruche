@@ -338,7 +338,7 @@ impl Coffre {
                 return Err(rien(format!("aucun service `{nom}`")));
             };
             self.d_ici(&state, s)?;
-            let porteur = Porteur::de(&self.state.placement(&state), s);
+            let porteur = Porteur::de(&state, &self.state.placement(&state), s);
             (s.clone(), destinations(&state, &porteur, s)?)
         };
         disques.retain(|(n, _)| garder(n.as_str()));
@@ -453,7 +453,7 @@ impl Coffre {
             if s.sauvegarde.is_none() || !placement.lance(&state, s) {
                 continue;
             }
-            let vers = destinations(&state, &Porteur::de(&placement, s), s);
+            let vers = destinations(&state, &Porteur::de(&state, &placement, s), s);
             let vers = vers.unwrap_or_default().into_iter();
             loin.extend(vers.filter_map(|(n, d)| Some((n, d?))));
         }
@@ -545,7 +545,7 @@ impl Coffre {
         let placement = self.state.placement(&state);
         let copie = |s: &ServiceSpec| {
             placement.lance(&state, s)
-                && destinations(&state, &Porteur::de(&placement, s), s).is_ok()
+                && destinations(&state, &Porteur::de(&state, &placement, s), s).is_ok()
         };
         let mut specs: Vec<&ServiceSpec> = state
             .list(Kind::Service, projet)
@@ -812,7 +812,7 @@ impl Coffre {
         let tous = state.list(Kind::Service, None).into_iter();
         let autres = tous.filter_map(|v| match &v.value {
             Object::Service(s) if !placement.lance(&state, s) => {
-                let nom = Porteur::de(&placement, s).nom;
+                let nom = Porteur::de(&state, &placement, s).nom;
                 Some((cle_objet(s), nom.unwrap_or_else(|| "?".into())))
             }
             _ => None,

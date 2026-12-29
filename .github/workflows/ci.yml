@@ -39,11 +39,11 @@ jobs:
       - run: file target/x86_64-unknown-linux-musl/release/ruche | grep -q "static"
       # Une version publiée passe à celle-ci, une machine à la fois.
       - run: |
-          curl -fsSLo "$RUNNER_TEMP/ancien" https://github.com/sicDANGBE/ruche/releases/download/v0.3.0/ruche-x86_64
+          curl -fsSLo "$RUNNER_TEMP/ancien" https://github.com/sicDANGBE/ruche/releases/download/v0.4.0/ruche-x86_64
           echo "$ANCIEN  $RUNNER_TEMP/ancien" | sha256sum -c && chmod +x "$RUNNER_TEMP/ancien"
           RUCHE_ANCIEN="$RUNNER_TEMP/ancien" cargo test -p ruche --test cluster -- --ignored
         env:
-          ANCIEN: 55c3feaf2ddb00eaeff9c8358eca22458a6cf01e13be13949dcd2b381fbb644e
+          ANCIEN: 25433436d98751ad5882f1dfbf256c9775469348b29093ed3e0134623494a1e7
       # Trois machines derrière une box, reliées à la main puis par Ansible.
       - run: |
           command -v ansible-playbook || pipx install --include-deps ansible-core

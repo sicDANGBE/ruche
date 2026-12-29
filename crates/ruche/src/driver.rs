@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ruche_api::{LogFile, Running, SignalError, Tools};
-use ruche_config::{EnvValue, Kind, Probe, ServiceSpec};
+use ruche_config::{EnvValue, ImageRef, Kind, Probe, ServiceSpec};
 use ruche_core::{Cpu, Memory, Name, NamespacePath, human};
 use ruche_debug::ps::{self, Proc};
 use ruche_image::{ImageConfig, Keep, LABEL_TMPFS, Swept, declared};
@@ -156,11 +156,31 @@ struct Inner {
     probes: Mutex<BTreeMap<String, String>>,
     /// Le disque sait plafonner les volumes.
     quotas: bool,
+    /// Images en train d'arriver.
+    arrivees: Mutex<BTreeMap<(NamespacePath, String), Arrivee>>,
 }
+
+/// Téléchargement en cours, qui se poursuit seul.
+type Arrivee = tokio::task::JoinHandle<Result<(), String>>;
+
+/// Attente d'une image à chaque passage : assez pour une image déjà là.
+const IMAGE_PRETE: Duration = Duration::from_millis(200);
 
 /// Pilote partagé (clonable : réconciliateur, DNS, proxy).
 #[derive(Debug, Clone)]
-pub struct RuntimeDriver(Arc<Inner>);
+pub struct RuntimeDriver(Arc<Inner>, Depart);
+
+/// Quand le programme d'une instance démarre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Depart {
+    Aussitot,
+    /// Une fois que le DNS de son projet lui répond. Jamais pour un service :
+    /// la boucle qui ouvre ce DNS attend la création des services.
+    DnsPret,
+}
+
+/// Attente au plus du DNS d'un projet ; ensuite la tâche démarre quand même.
+const DNS_PRET: Duration = Duration::from_secs(60);
 
 fn err(code: &str, e: impl std::fmt::Display) -> String {
     format!("error[{code}]: {e}")
@@ -313,7 +333,7 @@ impl RuntimeDriver {
         }
         let archive = Archive::new(paths.journaux.clone());
         archive.trim();
-        Ok(Self(Arc::new(Inner {
+        let inner = Arc::new(Inner {
             rt,
             annexes,
             pods: Mutex::new(BTreeMap::new()),
@@ -331,7 +351,9 @@ impl RuntimeDriver {
             reported: Mutex::new(BTreeSet::new()),
             probes: Mutex::new(BTreeMap::new()),
             quotas: quotas.is_ok(),
-        })))
+            arrivees: Mutex::new(BTreeMap::new()),
+        });
+        Ok(Self(inner, Depart::Aussitot))
     }
 
     /// Retire les secrets des spécifications écrites par une version antérieure.
@@ -1027,17 +1049,40 @@ impl RuntimeDriver {
             .collect()
     }
 
+    /// Image présente sur ce nœud ? Sinon, son téléchargement commence ou
+    /// continue, sans retenir les autres services.
+    async fn arrivee(&self, ns: &NamespacePath, image: &ImageRef) -> Result<bool, String> {
+        let arrivees = || self.0.arrivees.lock().unwrap_or_else(|e| e.into_inner());
+        let cle = (ns.clone(), image.reference.clone());
+        let en_cours = arrivees().remove(&cle);
+        let mut tache = en_cours.unwrap_or_else(|| {
+            let (moi, ns, image) = (self.clone(), ns.clone(), image.clone());
+            tokio::spawn(async move { moi.tirer(&ns, &image).await.map(drop) })
+        });
+        let Ok(fin) = tokio::time::timeout(IMAGE_PRETE, &mut tache).await else {
+            let mut a = arrivees();
+            // Une image dont plus personne ne veut a fini d'arriver.
+            a.retain(|_, t| !t.is_finished());
+            a.insert(cle, tache);
+            return Ok(false);
+        };
+        fin.map_err(|e| err("R0901", e))?.map(|()| true)
+    }
+
     /// Couches de l'image d'un service, tirée au besoin.
     async fn layers(&self, spec: &ServiceSpec) -> Result<ruche_image::RootfsLayers, String> {
-        let allowed = allowed_registries(&self.0.state, &spec.namespace);
-        ruche_image::ensure(
-            &spec.image,
-            &allowed,
-            &self.0.images.store,
-            &self.0.images.puller,
-        )
-        .await
-        .map_err(|e| err(e.code(), e))
+        self.tirer(&spec.namespace, &spec.image).await
+    }
+
+    async fn tirer(
+        &self,
+        ns: &NamespacePath,
+        image: &ImageRef,
+    ) -> Result<ruche_image::RootfsLayers, String> {
+        let allowed = allowed_registries(&self.0.state, ns);
+        ruche_image::ensure(image, &allowed, &self.0.images.store, &self.0.images.puller)
+            .await
+            .map_err(|e| err(e.code(), e))
     }
 
     /// Réseau du projet, adresse de l'instance et plage d'uid.
@@ -1055,6 +1100,30 @@ impl RuntimeDriver {
             self.save_alloc(&alloc)?;
         }
         Ok((net, addr, range))
+    }
+
+    /// Le même, pour les tâches : une tâche ratée n'est pas relancée, elle doit
+    /// donc trouver ses services dès sa première question.
+    pub fn pour_taches(&self) -> Self {
+        RuntimeDriver(self.0.clone(), Depart::DnsPret)
+    }
+
+    /// Demande depuis le réseau de l'instance : le pare-feu doit la laisser
+    /// passer aussi.
+    async fn attendre_dns(&self, id: &str, netns: &Path, passerelle: Ipv4Addr) {
+        let netns = netns.to_owned();
+        let sock = tokio::task::spawn_blocking(move || {
+            link::in_netns(&netns, || {
+                Ok(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)))
+            })
+        });
+        let pret = match sock.await {
+            Ok(Ok(Ok(s))) => ruche_dns::attendre(s, (passerelle, 53).into(), DNS_PRET).await,
+            _ => false,
+        };
+        if !pret {
+            ruche_journal::warn!("{id} : le DNS de son projet ne répond pas, elle démarre sans");
+        }
     }
 
     async fn create_inner(
@@ -1099,6 +1168,9 @@ impl RuntimeDriver {
         .await
         .map_err(|e| err("R0901", e))?
         .map_err(net_err)?;
+        if self.1 == Depart::DnsPret {
+            self.attendre_dns(id, &netns, gateway).await;
+        }
         let (cs, secret) = self
             .assemble(Build {
                 id,
@@ -1345,6 +1417,15 @@ impl Driver for RuntimeDriver {
             .filter(|e| e.path().is_dir())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect())
+    }
+
+    async fn prepare(&self, spec: &ServiceSpec, added: &[Added]) -> Result<bool, String> {
+        let images = added.iter().map(|a| &a.spec.image);
+        let mut toutes = true;
+        for image in images.chain([&spec.image]) {
+            toutes &= self.arrivee(&spec.namespace, image).await?;
+        }
+        Ok(toutes)
     }
 
     async fn create(

@@ -852,7 +852,7 @@ fn nombre(b: &[u8]) -> u64 {
     t.trim().parse().unwrap_or(0)
 }
 
-fn services(etat: &Snapshot) -> impl Iterator<Item = &ServiceSpec> {
+pub(super) fn services(etat: &Snapshot) -> impl Iterator<Item = &ServiceSpec> {
     etat.objets().filter_map(|o| match o {
         Object::Service(s) => Some(s),
         _ => None,
@@ -860,7 +860,7 @@ fn services(etat: &Snapshot) -> impl Iterator<Item = &ServiceSpec> {
 }
 
 /// Magasin à part, pour lire un instantané comme l'état.
-fn magasin(etat: &Snapshot) -> Store {
+pub(super) fn magasin(etat: &Snapshot) -> Store {
     let mut s = Store::new(ruche_state::Bus::new(1));
     s.restore(etat.clone());
     s
@@ -1317,9 +1317,10 @@ fn court(copie: &str) -> &str {
     copie.get(..8).unwrap_or(copie)
 }
 
-/// Machine qui a les volumes de ce service, d'après la copie ; `None` : `moi`.
+/// Machine à laquelle ce service tient, d'après la copie ; `None` : `moi`, ou
+/// aucune, et il vient sur le serveur neuf.
 fn ailleurs(registre: Option<&Registre>, s: &ServiceSpec, moi: u64) -> Option<String> {
-    let r = registre?;
+    let r = registre.filter(|_| !s.se_place())?;
     match r.place(s.node.as_ref()) {
         Some(i) if i == moi => None,
         Some(i) => r.numero(i).map(|m| m.nom.to_string()),
@@ -1329,7 +1330,7 @@ fn ailleurs(registre: Option<&Registre>, s: &ServiceSpec, moi: u64) -> Option<St
 
 /// Services à remonter, d'après la copie : ceux de la machine `moi`. Les données des
 /// autres sont dans les copies de leur machine.
-fn attendus(etat: &Snapshot, moi: u64) -> BTreeMap<String, Attendu> {
+pub(super) fn attendus(etat: &Snapshot, moi: u64) -> BTreeMap<String, Attendu> {
     let m = magasin(etat);
     let r = registre_de(&m);
     let siens = services(etat).filter(|s| ailleurs(r.as_ref(), s, moi).is_none());

@@ -104,6 +104,14 @@ async fn image_check_reports_each_rule_and_fails_on_a_missing_one() {
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["regles"].as_array().unwrap().len(), 11);
 
+    // Son étiquette donne la même référence, à recopier.
+    reg.tag("v1", &m);
+    let (nom, _) = image.split_once('@').unwrap();
+    let o = d.run(&["image", "empreinte", &format!("{nom}:v1")]);
+    assert!(o.status.success(), "{}", out(&o));
+    let attendu = format!("# {nom}:v1\nref = \"{image}\"\n");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), attendu);
+
     // Les registres du namespace s'appliquent.
     let ns = "api = \"ruche/v1\"\nkind = \"namespace\"\nname = \"maison\"\nnamespace = \"plateforme\"\nregistres = [\"docker.io\"]\n";
     let o = d.apply("ns.toml", ns);

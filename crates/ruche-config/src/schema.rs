@@ -336,7 +336,14 @@ pub(crate) const SERVICE: &[Field] = &[
         Type::Name,
         Optional,
         "\"pc\"",
-        "machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, un nouveau service va sur le maître choisi et y reste. Ses données restent sur sa machine : [guide du cluster](guide-cluster.md).",
+        "machine du cluster où tourne le service, parmi celles que montre `ruche node`. Sans lui, Ruche choisit celle qui a le plus de place, et en change si elle ne répond plus. Un service avec des volumes, une section `[sauvegarde]` ou `type = \"stateful\"`, lui, va sur le maître choisi et n'en bouge jamais seul : [guide du cluster](guide-cluster.md).",
+    ),
+    field(
+        "ailleurs",
+        Type::Bool,
+        Or("false"),
+        "true",
+        "avec `node` : le service peut tourner sur une autre machine quand la sienne ne répond plus, ou n'a pas la place quand il est déclaré ; il y revient ensuite. Refusé avec des volumes, `[sauvegarde]` ou `type = \"stateful\"`.",
     ),
     field(
         "copies",
@@ -1356,6 +1363,58 @@ pub(crate) const DROIT: &[Field] = &[
     ]),
 ];
 
+pub(crate) const DEPOT: &[Field] = &[
+    field(
+        "url",
+        Type::Text,
+        Required,
+        "\"https://gitlab.com/exemple/maison.git\"",
+        "adresse HTTPS du dépôt, sans mot de passe",
+    ),
+    field(
+        "branche",
+        Type::Text,
+        Or("\"main\""),
+        "\"main\"",
+        "branche suivie. Seul son dernier commit compte.",
+    ),
+    field(
+        "dossier",
+        Type::Text,
+        Or("\"\""),
+        "\"ruche\"",
+        "dossier du dépôt où sont les objets, sous-dossiers compris ; sans lui, tout le dépôt",
+    ),
+    field(
+        "acces",
+        Type::Name,
+        Optional,
+        "\"jeton-depot\"",
+        "pour un dépôt privé : `secret` de `plateforme` qui contient un jeton en lecture seule, `jeton` ou `utilisateur:jeton`",
+    ),
+    field(
+        "namespaces",
+        Type::TextList,
+        Required,
+        "[\"maison/site\"]",
+        "seuls namespaces où le dépôt peut écrire, projets compris ; jamais `plateforme`",
+    ),
+    field(
+        "signatures",
+        Type::TextList,
+        Optional,
+        "[\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\"]",
+        "clés publiques SSH `ed25519` dont les commits signés passent seuls. Les autres commits, ou tous sans cette liste, attendent `ruche depot accepter`.",
+    ),
+    field(
+        "retirer",
+        Type::Bool,
+        Or("false"),
+        "true",
+        "supprime les objets absents du dépôt ; sinon, ils restent. Les données des volumes restent toujours.",
+    ),
+];
+
 pub(crate) const DISQUE: &[Field] = &[
     field("type", Type::Choice, Required, "\"vm\"", "sorte de disque").values(&[
         ("\"vm\"", "un dossier d'une machine"),
@@ -1728,6 +1787,34 @@ heure = "03:00"
 fuseau = "Europe/Paris"
 "#,
         fields: DISQUE,
+    },
+    Resource {
+        kind: Kind::Depot,
+        summary: "un dépôt Git que Ruche lit et applique tout seul",
+        place: "`plateforme` seulement",
+        kube: &[
+            "Application",
+            "AppProject",
+            "GitRepository",
+            "Kustomization",
+        ],
+        notes: &[
+            "Ruche lit la branche toutes les minutes, sans port à ouvrir, puis applique tout le dossier, ou rien : [guide](guide-depot-git.md).",
+            "Le dépôt agit comme un membre des `namespaces` nommés : il y gère services, portes, envols, secrets, configs et tâches, et rien d'autre. N'y mettez ni `namespace`, ni `personne`, ni `droit`.",
+            "Un `secret` avec `valeur` est refusé : le mot de passe resterait dans l'historique de Git. Utilisez `generer`, puis `ruche secret set` si besoin.",
+        ],
+        example: r#"api = "ruche/v1"
+kind = "depot"
+name = "maison"
+namespace = "plateforme"
+url = "https://gitlab.com/exemple/maison.git"
+branche = "main"
+dossier = "ruche"
+acces = "jeton-depot"
+namespaces = ["maison/site"]
+signatures = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"]
+"#,
+        fields: DEPOT,
     },
 ];
 

@@ -105,7 +105,7 @@ impl Coffre {
         // Celle d'un service arrêté faute de volumes est souvent sortie du cluster.
         let perdus = specs(&state)
             .into_iter()
-            .filter(|s| Porteur::de(&placement, s).perdue && self.vide(&state, s));
+            .filter(|s| Porteur::de(&state, &placement, s).perdue && self.vide(&state, s));
         v["sans_machine"] = json!(perdus.map(nom).collect::<Vec<_>>());
         let vides = specs(&state).into_iter();
         let vides = vides.filter(|s| placement.lance(&state, s) && self.vide(&state, s));
@@ -700,7 +700,7 @@ impl Coffre {
             let par = state.stopped(&s.namespace, &s.name);
             !a.volumes_seuls
                 && a_garder(s)
-                && Porteur::de(&placement, s).perdue
+                && Porteur::de(&state, &placement, s).perdue
                 && par.is_some_and(|p| SANS_VOLUMES.contains(&p))
         });
         ruche_journal::info!(

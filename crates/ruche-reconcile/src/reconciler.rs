@@ -46,6 +46,15 @@ pub enum RuntimeState {
 pub trait Driver {
     /// Identifiants des instances présentes sur le nœud.
     fn list(&self) -> impl Future<Output = Result<Vec<String>, String>> + Send;
+    /// Met sur ce nœud les images qu'il faut à une instance. Rend la main vite :
+    /// `Ok(false)` tant qu'elles arrivent.
+    fn prepare(
+        &self,
+        _spec: &ServiceSpec,
+        _added: &[Added],
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        async { Ok(true) }
+    }
     /// Crée et démarre une instance. `files` : secrets à monter (chemin,
     /// valeur) ; `added` : conteneurs à lancer avant le principal ; `epoch` :
     /// jeton d'isolement des volumes.
@@ -217,7 +226,19 @@ struct Svc {
     last_good: Option<(String, ServiceSpec)>,
     /// Version jamais prête encore, et son premier lancement.
     trial: Option<(String, Duration)>,
+    /// Image qui n'a pas pu être téléchargée.
+    image: Option<ImageAbsente>,
     status: ServiceStatus,
+}
+
+/// Téléchargement en échec.
+#[derive(Debug)]
+struct ImageAbsente {
+    /// Version qui en a besoin.
+    config: String,
+    raison: String,
+    essais: u32,
+    dernier: Duration,
 }
 
 /// Valeurs résolues d'un service.
@@ -832,7 +853,16 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
             })
             .collect();
         let failed = svc.failed_config.clone().filter(|f| *f == target_config);
-        let actions = plan(&desired, &actual, svc.backoff_left(now), failed.as_deref());
+        let mut actions = plan(&desired, &actual, svc.backoff_left(now), failed.as_deref());
+        // Avec un volume, l'ancienne instance s'arrête avant que la nouvelle démarre.
+        let live = || {
+            let all = actual.iter();
+            all.filter(|i| i.state != InstanceState::Stopped)
+        };
+        let swap = desired.stateful
+            && failed.is_none()
+            && live().next().is_some()
+            && live().all(|i| i.config != target_config);
         // Tant que la version voulue est celle qui a échoué, on le dit.
         svc.status.message = (svc.failed_config.as_deref() == Some(wanted.as_str()))
             .then(|| "mise à jour en échec : la version précédente reste en service".to_string());
@@ -842,6 +872,25 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         } else {
             resolve(&self.secrets, &target_spec).unwrap_or_default()
         };
+        let create = |a: &Action| matches!(a, Action::Create { .. });
+        let stop = |a: &Action| matches!(a, Action::Stop { .. });
+        if (actions.iter().any(create) || swap && actions.iter().any(stop))
+            && let Err(why) = self
+                .image(prefix, &target_config, &target_spec, &target_values, now)
+                .await
+        {
+            // Rien ne s'arrête pour une image qui n'est pas encore là.
+            actions.retain(|a| match a {
+                Action::Create { .. } => false,
+                Action::Stop { .. } | Action::Wait { .. } => !swap,
+                _ => true,
+            });
+            let svc = self.services.get_mut(prefix).expect("service connu");
+            match why {
+                Some(raison) => svc.status.failed(raison),
+                None => self.message(prefix, "téléchargement de l'image".into()),
+            }
+        }
         for a in actions {
             self.execute(prefix, a, &target_spec, &target_values, now)
                 .await;
@@ -872,6 +921,47 @@ impl<D: Driver, S: Secrets, F: Fencer> Reconciler<D, S, F> {
         {
             let msg = format!("ne répond plus, visiteurs écartés : {}", probe_failure(t));
             svc.status.failed(msg);
+        }
+    }
+
+    /// L'image de cette version est-elle sur ce nœud ? Sinon, pourquoi ; rien
+    /// tant qu'elle arrive.
+    async fn image(
+        &mut self,
+        prefix: &str,
+        config: &str,
+        spec: &ServiceSpec,
+        values: &Resolved,
+        now: Duration,
+    ) -> Result<(), Option<String>> {
+        let svc = self.services.get_mut(prefix).expect("service connu");
+        let avant = svc.image.take().filter(|i| i.config == config);
+        if let Some(i) = &avant
+            && now < i.dernier + restart_delay(i.essais)
+        {
+            let raison = i.raison.clone();
+            svc.image = avant;
+            return Err(Some(raison));
+        }
+        let pret = self.driver.prepare(spec, &values.added).await;
+        let svc = self.services.get_mut(prefix).expect("service connu");
+        match pret {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                svc.image = avant;
+                Err(None)
+            }
+            Err(e) => {
+                let raison = format!("image non téléchargée : {e}");
+                svc.echecs += 1;
+                svc.image = Some(ImageAbsente {
+                    config: config.to_owned(),
+                    raison: raison.clone(),
+                    essais: avant.map_or(1, |i| i.essais.saturating_add(1)),
+                    dernier: now,
+                });
+                Err(Some(raison))
+            }
         }
     }
 

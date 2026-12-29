@@ -25,6 +25,7 @@ pub struct Nouveaute {
 /// pour l'objet entier) et nouveauté qu'il emploie.
 const NOUVEAUTES: &[(&str, Nouveaute)] = &[
     ("Service.node", nouveau("node", 2)),
+    ("Service.ailleurs", nouveau("ailleurs", 2)),
     ("Personne.node", nouveau("node", 2)),
     ("Config", nouveau("config", 2)),
     ("Tache", nouveau("tache", 2)),
@@ -50,6 +51,7 @@ const NOUVEAUTES: &[(&str, Nouveaute)] = &[
         "Service.probe_timing.restart_after",
         nouveau("relance_apres", 2),
     ),
+    ("Depot", nouveau("depot", 2)),
 ];
 
 const fn nouveau(champ: &'static str, niveau: u32) -> Nouveaute {

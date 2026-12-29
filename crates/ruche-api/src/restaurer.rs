@@ -349,7 +349,7 @@ pub(crate) fn unsaved(ctx: &ApiContext, state: &Store, s: &ServiceSpec) -> Vec<D
     let placement = ctx.state.placement(state);
     let mut dits = vec![];
     if let Some(e) = sans_copie(state, &placement, s) {
-        let aide = match Porteur::de(&placement, s).temoin {
+        let aide = match Porteur::de(state, &placement, s).temoin {
             true => {
                 "gardez les services à données sur une machine de confiance ; `ruche node` les montre"
             }

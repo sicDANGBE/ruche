@@ -63,6 +63,7 @@ sudo ruche update
 | Commande | Effet |
 |---|---|
 | `sudo ruche update` | passe à la dernière version publiée |
+| `ruche --sur dsm01 update` | met à jour dsm01 [depuis votre poste](guide-acces-distant.md#mettre-ruche-à-jour) |
 | `ruche update --verifier` | dit s'il y en a une plus récente, sans rien modifier |
 | `sudo ruche update 0.4.1` | passe à cette version |
 
@@ -89,9 +90,9 @@ revient jamais à une version plus ancienne.
   `ruche update`, une par ligne.
 - `--rester-verrouille` fait oublier la clé. Les sites déjà servis restent ouverts, mais rien
   d'autre ne marche jusqu'à `ruche unlock`.
-- Revenir à une version plus ancienne : `sudo systemctl stop ruche`, puis son `ruche install`, puis
-  `sudo ruche unlock`. Sans l'arrêt, revenir à la 0.3.0 fait planter systemd, et il faut éteindre la
-  machine. Remplacer le seul binaire ne suffit pas, Ruche refuserait de démarrer.
+- Revenir à une version plus ancienne : `sudo systemctl stop ruche ruche-entree`, puis son
+  `ruche install`, puis `sudo ruche unlock`. Sans l'arrêt, la 0.4.0 trouve le port 443 déjà pris, et
+  la 0.3.0 fait planter systemd : il faut alors éteindre la machine. Remplacer le seul binaire ne suffit pas, Ruche refuserait de démarrer.
 - **Pas de retour à la 0.4.0** ni avant dès que vous avez déclaré un `disque`, ou un service avec
   `[sauvegarde]`, `type` ou `ephemere` : elle ne sait pas lire cet état, même si vous les retirez
   ensuite. Les autres cas sont dans le [journal des versions](../CHANGELOG.md).

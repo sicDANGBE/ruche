@@ -64,8 +64,10 @@ def telecharger(dossier):
     def objet(depot, sorte, empreinte, cle):
         chemin = os.path.join(dossier, empreinte)
         if not os.path.exists(chemin):
-            entetes = {"Authorization": f"Bearer {cle()}", "Accept": "application/vnd.oci.image.manifest.v1+json"}
+            entetes = {"Accept": "application/vnd.oci.image.manifest.v1+json"}
             r = urllib.request.Request(f"https://registry-1.docker.io/v2/{depot}/{sorte}/{empreinte}", headers=entetes)
+            # Pas renvoyée au stockage vers lequel Docker Hub redirige : S3 la refuse (400).
+            r.add_unredirected_header("Authorization", f"Bearer {cle()}")
             with urllib.request.urlopen(r, timeout=300) as f:
                 b = f.read()
             assert "sha256:" + hashlib.sha256(b).hexdigest() == empreinte, f"{empreinte} abîmé"

@@ -104,3 +104,68 @@ fn every_object_is_announced_but_a_trial_is_silent() {
     }
     assert_eq!(noms, ["un", "deux"]);
 }
+
+#[test]
+fn a_deleted_repository_forgets_its_commits() {
+    use ruche_state::depot::{self, Accepte, Applique, Etat, Pause, Suivi};
+    let t = "api = \"ruche/v1\"\nkind = \"depot\"\nname = \"maison\"\nnamespace = \"plateforme\"\nurl = \"https://h.test/a.git\"\nnamespaces = [\"a/x\"]\n";
+    let o = ruche_config::load(Path::new("t.toml"), t).unwrap().object;
+    let mut s = Store::new(Bus::new(16));
+    let n = nom("maison");
+    s.apply(Command::Put(Box::new(o.clone())));
+    let applique = Applique {
+        commit: "abc".into(),
+        titre: "premier".into(),
+        par: "alice".into(),
+        le: 1,
+        source: "x".into(),
+    };
+    let r = s.apply(Command::Lot {
+        attendu: 1,
+        objets: vec![],
+        retires: vec![],
+        blobs: depot::noter_applique(&n, &applique).into(),
+    });
+    assert_eq!(r, Applied::Lot { revision: 2 });
+    let suivi = Suivi {
+        etat: Etat::AJour,
+        vu: None,
+        raison: None,
+        objets: vec![],
+        corrige: None,
+        en_trop: vec![],
+    };
+    let accepte = Accepte {
+        commit: "abc".into(),
+        par: "alice".into(),
+    };
+    s.apply(suivi.ecriture(&n));
+    s.apply(accepte.ecriture(&n));
+    let pause = Pause {
+        par: "alice".into(),
+        le: 1,
+    };
+    s.apply(depot::suspendre(&n, Some(&pause)));
+    assert_eq!(depot::pause(&s, &n).as_ref(), Some(&pause));
+    s.apply(depot::suspendre(&n, None));
+    assert_eq!(depot::pause(&s, &n), None);
+    s.apply(depot::suspendre(&n, Some(&pause)));
+    for key in ["depot/maison/futur", "depot/maison-2/suivi"] {
+        s.apply(Command::PutBlob {
+            key: key.into(),
+            value: vec![1],
+        });
+    }
+    s.apply(Command::Put(Box::new(o.clone())));
+    assert_eq!(depot::applique(&s, &n), Some(applique));
+    assert_eq!(depot::suivi(&s, &n), Some(suivi));
+    assert_eq!(depot::accepte(&s, &n), Some(accepte));
+
+    s.apply(Command::Delete(o.key()));
+    assert_eq!(depot::applique(&s, &n), None);
+    assert_eq!(depot::suivi(&s, &n), None);
+    assert_eq!(depot::accepte(&s, &n), None);
+    assert_eq!(depot::pause(&s, &n), None);
+    assert_eq!(s.blob("depot/maison/futur"), None);
+    assert!(s.blob("depot/maison-2/suivi").is_some());
+}

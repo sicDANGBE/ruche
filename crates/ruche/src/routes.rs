@@ -139,7 +139,7 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
             out.extend(debug_key(store, d));
             return out;
         }
-        Object::Policy(_) | Object::Config(_) => Ok(()),
+        Object::Policy(_) | Object::Config(_) | Object::Depot(_) => Ok(()),
     };
     let mut d: Vec<Diagnostic> = r.err().unwrap_or_default().into_iter().map(diag).collect();
     if let Object::Porte(p) = obj {
@@ -152,7 +152,7 @@ pub fn check(store: &Store, obj: &Object) -> Vec<Diagnostic> {
 /// lit le nom, pas le chemin.
 fn ailleurs(store: &Store, p: &PorteSpec) -> Option<Diagnostic> {
     let r = Registre::lire(store)?;
-    let ici = r.place(cible(store, p)?.node.as_ref());
+    let ici = ruche_state::machine(store, &r, cible(store, p)?);
     let moi = |o: &PorteSpec| o.namespace == p.namespace && o.name == p.name;
     let hote = p.listen.host();
     let (autre, la) = ruche_api::nom_partage(store, &r, moi, hote, ici)?;

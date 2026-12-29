@@ -187,8 +187,9 @@ fn reserve_ports() {
 }
 
 /// Projets de cette machine et ce que leur DNS répond.
-async fn projets(
+fn projets(
     driver: &RuntimeDriver,
+    reseaux: BTreeMap<NamespacePath, ruche_net::ProjectNet>,
     passages: &Passages,
     state: &StateNode,
     endpoints: &BTreeMap<String, Vec<String>>,
@@ -206,7 +207,6 @@ async fn projets(
             .map(|ids| ids.iter().filter_map(|id| driver.addr(id)).collect())
             .unwrap_or_default()
     };
-    let reseaux = driver.projects().await;
     let etat = state.read();
     let projet = |(ns, net): (NamespacePath, ruche_net::ProjectNet)| Projet {
         zone: ruche_dns::zone_for(&ns, &etat, &|s| addrs(&ns, s)),
@@ -482,6 +482,10 @@ impl ruche_api::Operator for OperateurEssai {
     fn previous_log(&self, _: &NamespacePath, _: &Name) -> Option<ruche_api::LogFile> {
         None
     }
+    fn alertes(&self) -> Option<Arc<dyn ruche_api::Alertes>> {
+        let a = crate::sante::alerte::ici()?;
+        Some(a)
+    }
     fn adresses(&self, ns: &NamespacePath, service: &Name) -> Vec<Ipv4Addr> {
         let nom = format!("{ns}/{service}");
         let a = amonts(&self.1).filter(|(n, _)| *n == nom);
@@ -628,7 +632,7 @@ pub async fn start(
     let keyring_for_edge = keyring.clone();
     let keyring_for_debug = keyring.clone();
     let taches = Taches::new(
-        driver.clone(),
+        driver.pour_taches(),
         SecretReader(keyring.clone()),
         LocalFencer(local.clone()),
         local.clone(),
@@ -733,8 +737,11 @@ pub async fn start(
             }
             let eps = endpoints.borrow().clone();
             // Avant le DNS, qui donne leurs adresses.
-            passages.regler(&state).await;
-            let projets = projets(&driver, &passages, &state, &eps).await;
+            // Les mêmes projets pour les deux : dans le DNS d'un projet arrivé
+            // entre-temps, les noms seraient sans adresse.
+            let reseaux: BTreeMap<_, _> = driver.projects().await.into_iter().collect();
+            passages.regler(&state, &reseaux).await;
+            let projets = projets(&driver, reseaux, &passages, &state, &eps);
             let (table, log) = driver.route_table(&eps).await;
             // La table est refaite à chaque tour : ne dire que le nouveau.
             for l in log.iter().filter(|l| !told.contains(l)) {

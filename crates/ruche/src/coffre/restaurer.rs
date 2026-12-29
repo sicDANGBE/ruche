@@ -785,7 +785,7 @@ impl Coffre {
                 false => Ok(trouve.into_iter().map(|d| (d, None)).collect()),
             };
         }
-        let porteur = Porteur::de(&self.state.placement(&state), s);
+        let porteur = Porteur::de(&state, &self.state.placement(&state), s);
         let siens = destinations(&state, &porteur, s).unwrap_or_default();
         let siens: Vec<DisqueSpec> = siens.into_iter().filter_map(|(_, d)| d).collect();
         let autres = tous
@@ -2082,7 +2082,7 @@ impl Coffre {
             let nom = format!("{}/{}", s.namespace, s.name);
             let vide = BTreeMap::new();
             let copies = suivi.get(&nom).unwrap_or(&vide);
-            let porteur = Porteur::de(&placement, s);
+            let porteur = Porteur::de(&state, &placement, s);
             let voulus: Vec<String> = match destinations(&state, &porteur, s) {
                 Ok(d) if porteur.ici => d.into_iter().map(|(n, _)| n.to_string()).collect(),
                 _ => vec![],

@@ -64,6 +64,8 @@ pub type Arrivee = (TcpStream, Vec<u8>, SocketAddr);
 pub struct Presence {
     /// Reliée en ce moment.
     pub reliee: bool,
+    /// Début du lien ouvert, ou du dernier.
+    pub depuis: Option<Instant>,
     /// Dernier signe de vie.
     pub vu: Option<Instant>,
     /// Dernier aller-retour mesuré.
@@ -720,6 +722,7 @@ impl Interieur {
         self.noter(id, |p| {
             *p = Presence {
                 reliee: true,
+                depuis: Some(Instant::now()),
                 vu: Some(Instant::now()),
                 aller_retour: None,
                 version,

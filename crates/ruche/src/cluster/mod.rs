@@ -12,6 +12,7 @@ mod passages;
 mod rattacher;
 mod remise;
 mod sante;
+mod secours;
 mod veille;
 mod versions;
 mod visites;
@@ -219,6 +220,12 @@ pub struct Cluster {
     soucis: Mutex<BTreeMap<u64, String>>,
     /// Depuis quand cette machine n'a plus de maître.
     sans_maitre: Mutex<Option<Instant>>,
+    /// Machines reliées, et depuis quand sans coupure.
+    presentes: Mutex<BTreeMap<u64, Instant>>,
+    /// Déplacements inscrits à l'audit, pas encore écrits dans l'état.
+    gestes: Mutex<BTreeSet<(String, &'static str, String)>>,
+    /// Démarrage de cette machine.
+    ne: Instant,
     /// Arrêts et relances décidés en sauvegarde, sous leur forme dans l'état.
     retenus: Mutex<BTreeMap<String, Retenu>>,
     /// Dernière reprise de main sur des machines plus à jour.
@@ -341,6 +348,9 @@ impl Cluster {
             voix: Arc::default(),
             maitre_vu: Mutex::default(),
             sans_maitre: Mutex::default(),
+            presentes: Mutex::default(),
+            gestes: Mutex::default(),
+            ne: Instant::now(),
             retenus: Mutex::new(retenus),
             reprise: Mutex::default(),
             refus: Mutex::default(),
@@ -771,6 +781,18 @@ impl Cluster {
         }
     }
 
+    async fn changer_auto(&self, nom: &str, oui: bool) -> Result<(), NoeudError> {
+        let _tour = self.tour.lock().await;
+        self.aligner_maitre().await?;
+        let (mut r, m) = self.trouver(nom)?;
+        self.menee_ici(&r)?;
+        if !r.laisser_placer(m.id, oui) {
+            return Ok(());
+        }
+        self.lisible(&r)?;
+        self.adopter(r).await.map_err(interne)
+    }
+
     /// Refuse un registre que des machines plus anciennes ne sauraient pas lire.
     fn lisible(&self, r: &Registre) -> Result<(), NoeudError> {
         self.state.admet(&r.ecriture()).map_err(|e| match e {
@@ -892,8 +914,10 @@ impl Cluster {
             }
         }
         let mut entrees = Vec::new();
+        let mut autos = Vec::new();
         for (nom, carte, i, entree) in voulues {
             entrees.extend(entree.map(|e| (nom.clone(), e)));
+            autos.extend(i.auto.map(|a| (nom.clone(), a)));
             let role = if i.temoin {
                 Role::Temoin
             } else {
@@ -959,6 +983,14 @@ impl Cluster {
             {
                 b.inchangees.retain(|n| *n != nom.as_str());
                 b.entrees.push(nom.to_string());
+            }
+        }
+        for (nom, auto) in autos {
+            if let Some(m) = r.nommee(nom.as_str()).map(|m| m.id)
+                && r.laisser_placer(m, auto)
+            {
+                b.inchangees.retain(|n| *n != nom.as_str());
+                b.autos.push(nom.to_string());
             }
         }
         self.lisible(&r)?;
@@ -1595,6 +1627,7 @@ impl Cluster {
                     maj: maj.get(&n.id).cloned(),
                     adresses: n.adresses.clone(),
                     entree: r.entree(n.id).is_some(),
+                    auto: !r.sans_auto.contains(&n.id),
                     repartiteurs: r.entree(n.id).unwrap_or_default(),
                 }
             })
@@ -1641,6 +1674,8 @@ struct Memoire {
     sans_chef: Instant,
     /// Depuis quand le maître est le même.
     regne: Instant,
+    /// Dernière autre machine suivie comme maître, et le début de son lien.
+    suivi: Option<(u64, Instant)>,
     /// Maître pour lequel l'ordre ci-dessous a été lu.
     chef: Option<u64>,
     ordre: Vec<u64>,
@@ -1669,6 +1704,7 @@ async fn veiller(cluster: Weak<Cluster>) {
         presentes: BTreeMap::new(),
         sans_chef: Instant::now(),
         regne: Instant::now(),
+        suivi: None,
         chef: None,
         ordre: Vec::new(),
         placees: BTreeMap::new(),
@@ -1696,6 +1732,8 @@ impl Cluster {
     async fn tour_de_veille(&self, m: &mut Memoire) -> Result<(), String> {
         self.suivre_etat().await?;
         let Some(r) = self.registre.lire().filter(|r| !r.attend()) else {
+            // Seule aussi, elle inscrit la fin d'une mise à jour demandée du poste.
+            self.suivre_maj(false);
             return Ok(());
         };
         let v = self.state.vue().map_err(|e| e.to_string())?;
@@ -1708,6 +1746,7 @@ impl Cluster {
         for id in &reliees {
             m.presentes.entry(*id).or_insert(maintenant);
         }
+        verrou(&self.presentes).clone_from(&m.presentes);
         // Un maître que la majorité n'entend plus n'en est plus un.
         let seul = v.votants.iter().eq([&v.id]);
         let sourd = v.chef == Some(v.id) && !seul;
@@ -1741,6 +1780,22 @@ impl Cluster {
             m.controles = Controles::default();
         }
         self.suivre_maj(chef == Some(v.id) && confiance);
+        // Une machine relancée se relie plus vite qu'un tour : son lien est neuf.
+        let lien = |id: u64| {
+            let presences = verrou(&self.marche).as_ref()?.lien.presences();
+            let p = presences.borrow();
+            p.get(&id).filter(|p| p.reliee)?.depuis
+        };
+        if let Some((c, debut)) = chef.and_then(|c| Some((c, lien(c)?))) {
+            // Refait depuis peu, il peut être celui d'un maître relancé, pas
+            // encore remplacé : lui n'a rien cédé.
+            let premier = m.suivi.is_none_or(|(id, _)| id != c);
+            if premier || debut.elapsed() > self.delais.isolement {
+                m.suivi = Some((c, debut));
+            }
+        }
+        let cede = m.suivi.filter(|(id, debut)| lien(*id) == Some(*debut));
+        let cede = cede.map(|(id, _)| id);
         let regard = Regard {
             registre: &r,
             moi: v.id,
@@ -1748,6 +1803,7 @@ impl Cluster {
             votants: &v.votants,
             sans_chef: m.sans_chef.elapsed(),
             regne: m.regne.elapsed(),
+            cede,
             presentes: &|id| m.presentes.get(&id).map(Instant::elapsed),
             a_jour: &a_jour,
             ordre_neuf: m.ordre != r.ordre,
@@ -1886,7 +1942,7 @@ impl Cluster {
     fn absents(&self, r: &Registre) -> Vec<String> {
         let etat = self.state.read();
         let tous = etat.programmes(None);
-        tous.filter(|s| r.place(s.node.as_ref()).is_none())
+        tous.filter(|s| ruche_state::machine(&etat, r, s).is_none())
             .map(|s| format!("{}/{}", s.namespace, s.name))
             .collect()
     }
@@ -2512,6 +2568,9 @@ impl Noeuds for Cluster {
     fn entree(&self, nom: String, e: Exposition) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async move { self.changer_entree(&nom, &e).await })
     }
+    fn auto(&self, nom: String, oui: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(async move { self.changer_auto(&nom, oui).await })
+    }
     fn ordre(&self, noms: Vec<String>) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(async move { self.changer_ordre(&noms).await })
     }
@@ -2557,6 +2616,15 @@ impl Noeuds for Cluster {
     fn maj(&self, suspendre: bool) -> BoxFuture<'_, Result<(), NoeudError>> {
         Box::pin(self.regler_maj(suspendre))
     }
+    fn version(&self) -> ruche_api::Version {
+        self.dire_version()
+    }
+    fn publiee(&self) -> BoxFuture<'_, Result<ruche_api::Publiee, NoeudError>> {
+        Box::pin(maj::publiee())
+    }
+    fn mettre_a_jour(&self, vers: String) -> BoxFuture<'_, Result<(), NoeudError>> {
+        Box::pin(self.demander_maj(vers))
+    }
     fn sauver(&self) -> BoxFuture<'_, Result<Sauvetage, NoeudError>> {
         Box::pin(self.sauver())
     }
@@ -2583,6 +2651,9 @@ impl Noeuds for Cluster {
     }
     fn memoire(&self, nom: &str) -> Option<u64> {
         self.memoire_de(nom)
+    }
+    fn offres(&self) -> Vec<ruche_api::Offre> {
+        self.offres()
     }
 }
 

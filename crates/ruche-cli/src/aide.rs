@@ -26,12 +26,13 @@ const GROUPS: [(&str, &[&str]); 7] = [
             "restart",
             "load",
             "secret",
+            "depot",
         ],
     ),
     (
         "Observer et dépanner",
         &[
-            "status", "monitor", "tache", "doctor", "test", "logs", "debug",
+            "status", "monitor", "tache", "doctor", "alerte", "test", "logs", "debug",
         ],
     ),
     (

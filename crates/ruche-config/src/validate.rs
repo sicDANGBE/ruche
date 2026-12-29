@@ -6,7 +6,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use ruche_core::{CleAdmin, Memory, Name, NamespacePath, PLATFORM};
+use ruche_core::{CleAdmin, CleSsh, Memory, Name, NamespacePath, PLATFORM};
 use toml_edit::{Item, TableLike};
 
 use crate::diag::{Diagnostic, SourceMap};
@@ -484,6 +484,7 @@ fn build(cx: &mut Cx<'_>, raw: &RawDocument) -> Option<Object> {
         Kind::Disque => disque_obj(cx, &root, name, namespace),
         Kind::Config => config_obj(cx, &root, name, namespace),
         Kind::Tache => tache_obj(cx, &root, name, namespace),
+        Kind::Depot => depot_obj(cx, &root, name, namespace),
     }
 }
 
@@ -695,6 +696,13 @@ fn service_obj(
         .section(r, "sauvegarde")
         .and_then(|s| sauvegarde(cx, &s, &p.ecrits));
     let containers = containers(cx, r, &p.volumes, &ports);
+    let attache = match (p.volumes.is_empty(), sauvegarde.is_some(), genre) {
+        (false, ..) => Some("qui a des volumes"),
+        (_, true, _) => Some("qui a une section [sauvegarde]"),
+        (.., Some(Genre::Stateful)) => Some("`stateful`"),
+        _ => None,
+    };
+    let ailleurs = ailleurs(cx, root, p.node.is_some(), attache);
 
     Some(Object::Service(ServiceSpec {
         ports,
@@ -707,6 +715,7 @@ fn service_obj(
         containers,
         genre,
         sauvegarde,
+        ailleurs,
         ..p.service(name, namespace, probe)?
     }))
 }
@@ -757,6 +766,7 @@ impl Programme {
             args: self.args,
             load: None,
             node: self.node,
+            ailleurs: false,
             configs: self.configs,
             env_from: self.env_from,
             start: None,
@@ -2093,6 +2103,25 @@ fn node(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Name> {
     cx.parsed(root, "node", "node = \"pc\"", false)
 }
 
+/// `ailleurs = true` : une autre machine si la sienne manque.
+fn ailleurs(cx: &mut Cx<'_>, root: &Sec<'_>, node: bool, attache: Option<&str>) -> bool {
+    let oui = cx.opt_bool(root, "ailleurs").unwrap_or(false);
+    let span = Cx::item_span(root, "ailleurs");
+    if let Some(pourquoi) = attache.filter(|_| oui) {
+        cx.err(
+            "R0217",
+            format!("`ailleurs` sur un service {pourquoi}"),
+            span,
+        )
+        .help = Some("il partirait sans ses données : retirez `ailleurs`".into());
+    } else if oui && !node {
+        cx.err("R0217", "`ailleurs` sans `node`", span).help = Some(
+            "sans `node`, Ruche choisit déjà la machine : retirez `ailleurs`, ou dites laquelle vous préférez avec `node`".into(),
+        );
+    }
+    oui
+}
+
 /// Clés d'une personne : le PC, une de secours, et de quoi en changer.
 const CLES_MAX: usize = 8;
 
@@ -2477,4 +2506,130 @@ fn dossier_de_disque(cx: &mut Cx<'_>, root: &Sec<'_>, ecrit: &str) -> Option<Str
             .into(),
     );
     None
+}
+
+/// Adresse HTTPS complète, sans identifiants ni paramètres.
+fn https_simple(url: &str) -> bool {
+    let Some((hote, chemin)) = url.strip_prefix("https://").and_then(|r| r.split_once('/')) else {
+        return false;
+    };
+    let permis = |b: u8| b.is_ascii_graphic() && !b"@?#\\\"<>`".contains(&b);
+    !hote.is_empty() && !chemin.is_empty() && url.bytes().all(permis)
+}
+
+/// Nom de branche que Git accepterait.
+fn branche_valide(b: &str) -> bool {
+    let interdit = |c: char| c.is_control() || " ~^:?*[\\".contains(c);
+    let morceau = |m: &str| !m.is_empty() && !m.starts_with('.') && !m.ends_with(".lock");
+    b.split('/').all(morceau)
+        && !b.contains(interdit)
+        && !b.contains("..")
+        && !b.contains("@{")
+        && !b.starts_with('-')
+        && !b.ends_with('.')
+}
+
+fn depot_obj(
+    cx: &mut Cx<'_>,
+    root: &Sec<'_>,
+    name: Option<Name>,
+    namespace: Option<NamespacePath>,
+) -> Option<Object> {
+    const CODE: &str = "R1900";
+    cx.unknown_root(root, schema::DEPOT);
+    let refuser = |cx: &mut Cx<'_>, champ: &str, m: String, aide: &str| {
+        let span = Cx::item_span(root, champ);
+        cx.err(CODE, m, span).help = Some(aide.into());
+    };
+    if namespace.as_ref().is_some_and(|n| !n.is_platform()) {
+        let m = "un dépôt se déclare dans le namespace `plateforme`".into();
+        let aide = "ce qu'il peut changer s'écrit dans `namespaces`";
+        refuser(cx, "namespace", m, aide);
+    }
+    let url = cx.req_str(
+        root,
+        "url",
+        "url = \"https://gitlab.com/exemple/maison.git\"",
+    );
+    if url.as_ref().is_some_and(|u| !https_simple(u)) {
+        let aide = "de la forme `https://hôte/chemin.git` ; un jeton se met dans le secret `acces`, jamais dans l'adresse";
+        refuser(
+            cx,
+            "url",
+            "adresse HTTPS attendue, sans identifiants".into(),
+            aide,
+        );
+    }
+    let branche = cx.opt_str(root, "branche").unwrap_or_else(|| "main".into());
+    if !branche_valide(&branche) {
+        refuser(
+            cx,
+            "branche",
+            format!("branche `{branche}` impossible"),
+            "par exemple `main`",
+        );
+    }
+    let dossier = cx.opt_str(root, "dossier").unwrap_or_default();
+    let dossier = dossier.trim_matches('/').to_owned();
+    let simple = |m: &str| !matches!(m, "" | "." | "..") && !m.contains(['\\', '\0']);
+    if !dossier.is_empty() && !dossier.split('/').all(simple) {
+        let aide = "chemin depuis la racine du dépôt, sans `..`, par exemple `ruche`";
+        refuser(
+            cx,
+            "dossier",
+            format!("dossier `{dossier}` impossible"),
+            aide,
+        );
+    }
+    let acces = cx.parsed(root, "acces", "acces = \"jeton-depot\"", false);
+    if !root.t.contains_key("namespaces") {
+        cx.missing(root, "namespaces", "namespaces = [\"equipe/projet\"]");
+    }
+    let mut namespaces: Vec<NamespacePath> = vec![];
+    let noms = cx.str_list(root, "namespaces");
+    if noms.as_ref().is_some_and(Vec::is_empty) {
+        let aide = "nommez au moins un namespace que ce dépôt peut changer";
+        refuser(cx, "namespaces", "aucun namespace".into(), aide);
+    }
+    for n in noms.into_iter().flatten() {
+        match n.parse::<NamespacePath>() {
+            Ok(n) if n.is_platform() => {
+                let aide = "nommez les équipes ou les projets, par exemple `maison/site`";
+                refuser(
+                    cx,
+                    "namespaces",
+                    "un dépôt n'écrit pas dans `plateforme`".into(),
+                    aide,
+                );
+            }
+            Ok(n) => namespaces.push(n),
+            Err(e) => refuser(
+                cx,
+                "namespaces",
+                format!("`{n}` : {e}"),
+                "attendu `equipe` ou `equipe/projet`",
+            ),
+        }
+    }
+    let mut signatures: Vec<CleSsh> = vec![];
+    for t in cx.str_list(root, "signatures").into_iter().flatten() {
+        match t.parse() {
+            Ok(c) => signatures.push(c),
+            Err(e) => {
+                let aide = "recopiez la ligne de `~/.ssh/id_ed25519.pub` ; pour en créer une : `ssh-keygen -t ed25519`";
+                refuser(cx, "signatures", format!("{e}"), aide);
+            }
+        }
+    }
+    Some(Object::Depot(DepotSpec {
+        name: name?,
+        namespace: namespace?,
+        url: url?,
+        branche,
+        dossier,
+        acces,
+        namespaces,
+        signatures,
+        retirer: cx.opt_bool(root, "retirer").unwrap_or(false),
+    }))
 }

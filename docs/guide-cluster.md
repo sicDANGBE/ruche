@@ -4,9 +4,10 @@ Exemple de bout en bout : **dsm01**, à la maison, sera le maître ; **pc**, à 
 **ionos**, un serveur loué, le seul exposé sur Internet.
 
 > **Ce que fait cette version** : les machines tiennent toutes une copie des réglages, et une autre
-> prend la suite si le maître est perdu. Vous choisissez la machine de chaque service, et un site
-> répond par n'importe laquelle. Un service reste sur **sa** machine : si elle s'arrête, il s'arrête.
-> Rien ne le déplace encore tout seul.
+> prend la suite si le maître est perdu. Un site répond par n'importe laquelle. Un service **sans
+> volume** va seul là où il y a de la place, et repart ailleurs en une demi-minute si sa machine ne
+> répond plus. Un service **avec un volume** reste sur sa machine, avec ses données : si elle
+> s'arrête, il s'arrête.
 
 ## Avant de commencer
 
@@ -98,13 +99,25 @@ name = "blog"
 node = "ionos"
 ```
 
-- Sans `node`, un service déjà déclaré reste où il est ; un nouveau va sur le maître choisi.
+- **Sans `node`, Ruche choisit** : un service sans volume va avec ceux de son projet s'il y a la
+  place, sinon sur la machine qui a le plus de mémoire libre. Déclaré de nouveau, il reste où il est.
+  Avec un volume, il va sur le maître choisi.
+- Avec `node`, il ne tourne que là. Ajoutez `ailleurs = true` s'il préfère cette machine sans en
+  dépendre : il part si elle ne répond plus, et y revient.
 - **Sans volume**, changer `node` le déplace : la nouvelle machine le démarre pendant que l'ancienne
   répond encore, puis prend la suite.
 - **Avec un volume**, Ruche refuse (`R1527`) : ses données ne le suivraient pas. Copiez-les,
   supprimez le service, déclarez-le sur l'autre machine, puis rechargez-les.
 - Les services qui partagent un nom d'hôte (`site.fr/` et `site.fr/api`) doivent être sur la même
   machine (`R1528`).
+
+Aucune machine ne convient : `ruche apply` refuse et dit pourquoi pour chacune (`R1534`). Ruche ne
+met jamais de lui-même un service qui lit un secret sur un témoin, ni un service sur une machine
+d'un autre type de processeur. Pour une machine souvent éteinte :
+
+```sh
+sudo ruche node auto pc non     # Ruche n'y place plus rien ; ce qui y tourne y reste
+```
 
 `ruche status` montre la machine de chaque service. `logs`, `restart`, `stop` et `start` marchent
 depuis n'importe quelle machine de confiance. `debug`, `load` et `restaurer` se lancent sur celle du
@@ -205,6 +218,7 @@ carte = "ruche1.bT4…zA"
 temoin = true
 entree = true
 # repartiteurs = ["10.0.0.5"]     # s'il y en a un devant
+# auto = false                    # Ruche n'y place rien de lui-même
 ```
 
 ```sh
@@ -255,16 +269,23 @@ sudo ruche node ordre dsm01 pc ionos     # sur le maître ; effet immédiat
 
 `apply`, `delete` et les autres commandes se lancent sur n'importe quelle machine de confiance :
 elles vont au maître toutes seules. Seules celles qui changent les machines (`node add`, `evict`,
-`ordre`, `role`, `entree`, `port`) se lancent sur le maître.
+`ordre`, `role`, `entree`, `auto`, `port`) se lancent sur le maître.
 
 | Panne | Effet |
 |---|---|
-| pc ou ionos s'arrête | ses services s'arrêtent ; les deux autres continuent |
-| dsm01 s'arrête | ses services s'arrêtent ; pc devient maître en moins d'une minute. Au retour de dsm01, il reprend son rôle après 5 minutes |
+| pc ou ionos s'arrête | ses services sans volume repartent ailleurs en une demi-minute ; ceux qui ont un volume, ou un `node` sans `ailleurs`, s'arrêtent |
+| dsm01 s'arrête | pc devient maître en moins d'une minute, puis reprend les services de dsm01 comme ci-dessus. Au retour de dsm01, il reprend son rôle après 5 minutes |
 | dsm01 et pc s'arrêtent | ionos, témoin, passe en sauvegarde |
 | une machine ne joint plus personne | elle passe **en sauvegarde** |
 
-Avec deux machines seulement, aucune ne remplace l'autre : il en faut trois pour savoir laquelle
+**Au retour de la machine**, un service parti ailleurs y revient dès qu'il y est de nouveau prêt, sans
+coupure. Après 10 minutes d'absence il reste où il est, sauf s'il la nomme avec `node` et
+`ailleurs` : il y revient quand elle est là depuis 10 minutes. Les services qui partagent un nom d'hôte ne se
+séparent pas : si l'un d'eux attend cette machine, les autres y reviennent aussi. Si aucune machine n'a la place, il part
+quand même là où il en manque le moins. Pendant une coupure de réseau, il peut tourner des deux côtés
+à la fois : sans volume, chacun sert les siens.
+
+Avec deux machines, seul le maître peut reprendre les services de l'autre, et aucune ne remplace l'autre : il en faut trois pour savoir laquelle
 est vraiment en panne.
 
 **En sauvegarde**, les services de la machine continuent, et `logs`, `status`, `restart` et `unlock`
@@ -286,7 +307,7 @@ pc est alors le maître. Sur pc :
 sudo ruche node evict dsm01
 ```
 
-pc reprend les services de dsm01 qui n'ont pas de `node`, sauf ceux qui ont un volume : ils restent
+Les services de dsm01 sans volume et sans `node` sont déjà repartis. Ceux qui ont un volume restent
 **à l'arrêt**, car leurs données sont sur dsm01. Rétablissez-les, puis `ruche start`. Ceux qui nomment
 dsm01 dans `node` attendent que vous choisissiez une autre machine. Si dsm01 a été réinstallée, inscrivez-la avec
 `ruche node add dsm01 <carte> --remplacer` : l'effet est le même. Ruche refuse les deux (`R1511`)

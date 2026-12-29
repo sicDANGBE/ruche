@@ -3,10 +3,12 @@
 
 mod admin;
 mod aide;
+mod alerte;
 mod cible;
 mod cle;
 mod complete;
 mod debug;
+mod depot;
 mod disque;
 mod ecoute;
 mod ensemble;
@@ -17,6 +19,7 @@ mod install;
 mod journal;
 mod load;
 mod logs;
+mod maj;
 mod master;
 mod mfa;
 mod monitor;
@@ -52,6 +55,7 @@ pub use cle::CleAction;
 pub use complete::{Shell, complete_from_env};
 pub use complete::{files as completion_files, refresh as refresh_completion};
 pub use debug::{DebugAction, DebugArgs, DebugCommand, printable};
+pub use depot::DepotAction;
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{line as saisir, read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
@@ -114,6 +118,7 @@ pub enum Commande {
   sudo ruche update                        passe à la dernière version
   ruche update --verifier                  dit s'il y en a une plus récente
   sudo ruche update 0.4.1                  passe à cette version
+  ruche --sur dsm01 update                 met à jour dsm01 depuis votre poste
   sudo ruche update --suspendre            garde les autres machines où elles en sont
   sudo ruche update --reprendre            les fait suivre à nouveau")]
     Update(UpdateArgs),
@@ -369,6 +374,26 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
         /// Namespace, projets compris.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
+        /// Sortie JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prévient votre téléphone quand quelque chose ne va pas.
+    ///
+    /// Ruche se contrôle toutes les 5 minutes : disque, câble, mémoire, services,
+    /// certificats, verrou, machines absentes. Il envoie ce qui apparaît et ce
+    /// qui est réglé à une adresse HTTPS : ntfy, Discord, Slack, ou tout outil
+    /// qui reçoit du JSON (n8n). Le message ne porte que la machine, le code et
+    /// le titre du problème. Sans action : ce qui est réglé.
+    #[command(after_help = "Exemples :
+  sudo ruche alerte set                      demande l'adresse, sans l'afficher
+  sudo ruche alerte set --sans W1660         sauf les machines absentes, si l'une s'éteint le soir
+  sudo ruche alerte essai                    envoie un message tout de suite
+  sudo ruche alerte retirer")]
+    Alerte {
+        /// Que faire.
+        #[command(subcommand)]
+        action: Option<AlerteAction>,
         /// Sortie JSON.
         #[arg(long)]
         json: bool,
@@ -629,6 +654,18 @@ puis, dans le fichier du service :
         #[command(subcommand)]
         action: MfaAction,
     },
+    /// Dépôts Git suivis : dernier commit, ce qui est en service, ce qui bloque.
+    #[command(after_help = "Exemples :
+  ruche depot                     où en est chaque dépôt
+  ruche depot accepter maison     montre le commit qui attend, puis l'accepte
+
+Un commit signé par une clé déclarée passe seul. Pour déclarer un dépôt :
+`ruche explain depot`.")]
+    Depot {
+        /// Action ; sans elle, montre les dépôts.
+        #[command(subcommand)]
+        action: Option<DepotAction>,
+    },
     /// Par où cette machine s'administre à distance.
     #[command(after_help = "Exemples :
   ruche admin                              dit si l'accès de l'extérieur est ouvert
@@ -752,7 +789,6 @@ impl Commande {
         matches!(
             self,
             Commande::Install(_)
-                | Commande::Update(_)
                 | Commande::Doctor(_)
                 | Commande::Test { .. }
                 | Commande::Uninstall(_)
@@ -1000,6 +1036,24 @@ pub enum SecretAction {
     },
 }
 
+/// Actions de `ruche alerte`.
+#[derive(Debug, Subcommand)]
+pub enum AlerteAction {
+    /// Règle l'adresse à prévenir, lue sans l'afficher ou sur l'entrée standard.
+    Set {
+        /// Forme des messages ; sans elle, devinée d'après l'adresse.
+        #[arg(long, value_name = "FORME", value_parser = ["ntfy", "discord", "slack", "json"])]
+        forme: Option<String>,
+        /// Code à taire ; à répéter pour plusieurs.
+        #[arg(long, value_name = "CODE")]
+        sans: Vec<String>,
+    },
+    /// Envoie un message d'essai.
+    Essai,
+    /// Oublie l'adresse : plus aucun message.
+    Retirer,
+}
+
 /// Actions sur les images.
 #[derive(Debug, Subcommand)]
 pub enum ImageAction {
@@ -1031,6 +1085,20 @@ pub enum ImageAction {
   trivy sbom nginx.cdx.json")]
     Sbom {
         /// Image, avec son empreinte.
+        image: String,
+        /// Namespace, comme pour `check`.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: Option<String>,
+    },
+    /// Donne l'empreinte d'une image à partir de son étiquette.
+    ///
+    /// Ruche n'accepte qu'une empreinte : une étiquette peut changer de contenu
+    /// sans prévenir. L'image n'est pas téléchargée. Les deux lignes affichées se
+    /// recopient dans le fichier du service.
+    #[command(after_help = "Exemple :
+  ruche image empreinte docker.io/library/nginx:1.29 -n maison/site")]
+    Empreinte {
+        /// Image, avec son étiquette.
         image: String,
         /// Namespace, comme pour `check`.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
@@ -1304,6 +1372,19 @@ pub enum NodeAction {
         #[arg(value_parser = ["confiance", "temoin"])]
         role: String,
     },
+    /// Laisse Ruche placer des services sur une machine, ou non.
+    ///
+    /// Ruche choisit la machine des services sans volume qui n'en nomment pas,
+    /// et y démarre une copie de secours quand une autre ne répond plus. `non`
+    /// convient à une machine souvent éteinte.
+    Auto {
+        /// Machine.
+        #[arg(add = Noms::new(complete::nodes))]
+        nom: String,
+        /// `oui` ou `non`.
+        #[arg(value_parser = ["oui", "non"])]
+        auto: String,
+    },
     /// Expose une machine sur Internet, ou la cache.
     ///
     /// Une machine exposée reçoit les visiteurs de tous les sites du cluster,
@@ -1353,7 +1434,6 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
     };
     Some(match &cli.command {
         Commande::Install(_)
-        | Commande::Update(_)
         | Commande::Uninstall(_)
         | Commande::Check { .. }
         | Commande::Doctor(_)
@@ -1370,7 +1450,8 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             ..
         }
         | Commande::Restaurer { machine: true, .. } => return None,
-        Commande::Init { .. } if cli.sur.is_none() => return None,
+        Commande::Init { .. } | Commande::Update(_) if cli.sur.is_none() => return None,
+        Commande::Update(a) => maj::run(&api, cli.sur.as_deref().unwrap_or_default(), a).await,
         Commande::Init { personne, .. } => {
             let nom = cli.sur.as_deref().unwrap_or_default();
             master::init(&api, nom, personne.as_deref()).await
@@ -1465,6 +1546,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             ..
         } => noeud::role(&api, nom, role == "temoin").await,
         Commande::Node {
+            action: Some(NodeAction::Auto { nom, auto }),
+            ..
+        } => noeud::auto(&api, nom, auto == "oui").await,
+        Commande::Node {
             action:
                 Some(NodeAction::Entree {
                     nom,
@@ -1556,6 +1641,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         Commande::Status { namespace, json } => {
             status::status(&api, namespace.as_deref(), *json).await
         }
+        Commande::Alerte { action, json } => alerte::run(&api, action.as_ref(), *json).await,
         Commande::Monitor {
             service,
             namespace,
@@ -1599,6 +1685,7 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
         }
         Commande::Image { action } => image::run(&api, action).await,
         Commande::Mfa { action } => mfa::run(&api, action).await,
+        Commande::Depot { action } => depot::run(&api, action.as_ref()).await,
         Commande::Admin { action } => admin::run(&api, action.as_ref()).await,
         Commande::Audit {
             action: AuditAction::Verify { file: Some(f), .. },

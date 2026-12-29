@@ -129,6 +129,14 @@ pub struct FakeImages {
 }
 
 impl Images for FakeImages {
+    fn empreinte<'a>(
+        &'a self,
+        _: Option<&'a NamespacePath>,
+        _: &'a ruche_image::Etiquette,
+    ) -> BoxFuture<'a, Result<String, ImageError>> {
+        Box::pin(async { Ok(format!("docker.io/x/y@sha256:{PIN}")) })
+    }
+
     fn sbom<'a>(
         &'a self,
         _: Option<&'a NamespacePath>,

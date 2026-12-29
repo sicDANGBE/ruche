@@ -21,6 +21,9 @@ pub(crate) async fn run(api: &ApiClient, action: &ImageAction) -> ExitCode {
             namespace,
             json,
         } => check(api, image, namespace.as_deref(), *json).await,
+        ImageAction::Empreinte { image, namespace } => {
+            empreinte(api, image, namespace.as_deref()).await
+        }
         ImageAction::Sbom { image, namespace } => sbom(api, image, namespace.as_deref()).await,
     }
 }
@@ -31,6 +34,17 @@ fn target(image: &str, ns: Option<&str>) -> Value {
         body["namespace"] = json!(ns);
     }
     body
+}
+
+/// Deux lignes à recopier sous `[image]`.
+async fn empreinte(api: &ApiClient, image: &str, ns: Option<&str>) -> ExitCode {
+    match call(api, "POST", "/v1/images/empreinte", target(image, ns)).await {
+        Ok(v) => {
+            println!("# {image}\nref = \"{}\"", printable(text(&v["reference"])));
+            ExitCode::SUCCESS
+        }
+        Err((_, code)) => code,
+    }
 }
 
 /// Rend les octets du nœud tels quels : ils ne changent pas d'un appel à l'autre.

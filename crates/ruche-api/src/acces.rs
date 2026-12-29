@@ -359,30 +359,35 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         // Lire.
         (
             "GET",
-            ["status" | "sante" | "mesures" | "journal" | "watch"]
-            | ["sauvegarde" | "disques" | "noeuds"]
+            ["status" | "sante" | "mesures" | "alerte" | "journal" | "watch"]
+            | ["sauvegarde" | "disques" | "noeuds" | "depots"]
             | ["acces", "exterieur"]
             | ["audit"]
             | ["audit", "verify"]
             | ["sauvegarde", "copies", ..]
             | ["logs" | "historique" | "objects", ..]
             | ["debug", "sessions"]
+            | ["maj"]
+            | ["maj", "publiee"]
             | ["debug", .., "env" | "ps"],
         )
         // Preuves à part : 2 parts, une invitation, ou un code du téléphone.
         | ("POST", ["unlock" | "acces"] | ["mfa", "enrolement" | "confirmation"])
         | ("POST", ["debug", .., "cle"])
         // Ne changent rien.
-        | ("POST", ["images", "check" | "sbom"] | ["noeuds", "sante"])
+        | ("POST", ["images", "check" | "sbom" | "empreinte"] | ["noeuds", "sante"])
         // Porte des octets, sans donner aucun droit : l'autre bout contrôle.
         | ("POST", ["noeuds", _, "passage"]) => Exige::Cle,
         // Selon ce que l'autre machine demande : voir `attester`.
         ("POST", ["noeuds", _, "attestation"])
         // Donner une adresse à la carte demande plus : voir `noeud::card`.
         | ("POST", ["noeuds", "carte"]) => Exige::Code(SESSION),
-        // Clés, parts, machines, et l'accès par le 443.
-        ("POST" | "PUT" | "DELETE", ["rekey" | "mfa" | "noeuds" | "rejoindre", ..])
-        | ("PUT", ["acces", "exterieur"]) => Exige::Code(GRAVE),
+        // Commits, clés, parts, machines, et l'accès par le 443.
+        ("POST", ["depots", _, "accepter"])
+        | ("POST" | "PUT" | "DELETE", ["rekey" | "mfa" | "noeuds" | "rejoindre", ..])
+        | ("PUT", ["acces", "exterieur"])
+        // Remplacer Ruche lui-même.
+        | ("POST", ["maj"]) => Exige::Code(GRAVE),
         ("DELETE", ["objects", kind, ..]) => {
             let grave = Kind::parse(kind).is_some_and(grave);
             Exige::Code(if grave { GRAVE } else { SESSION })
@@ -398,14 +403,18 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["debug", .., "signal" | "session" | "capture" | "revocation"]
             | ["sauvegarde", "lancer"]
             | ["sauvegarde", "accepter", ..]
-            | ["disques", _, "mesurer"],
-        ) => Exige::Code(SESSION),
+            | ["disques", _, "mesurer"]
+            | ["depots", _, "pause" | "reprendre"]
+            | ["alerte", "essai"],
+        )
+        // Où partent les alertes de cette machine.
+        | ("PUT" | "DELETE", ["alerte"]) => Exige::Code(SESSION),
         _ => Exige::Inconnue,
     }
 }
 
 fn grave(kind: Kind) -> bool {
-    matches!(kind, Kind::Personne | Kind::Droit)
+    matches!(kind, Kind::Personne | Kind::Droit | Kind::Depot)
 }
 
 /// Contrôle une demande avant de la servir. Sans effet sur la machine même.
@@ -520,7 +529,7 @@ fn code_recent(ctx: &ApiContext, id: &Identity, max: u64) -> Result<(), Response
         return Err(coded(
             StatusCode::FORBIDDEN,
             "R1809",
-            "un robot ne touche ni aux personnes, ni aux droits, ni aux machines",
+            "un robot ne touche ni aux personnes, ni aux droits, ni aux dépôts, ni aux machines, ni à Ruche",
             Some("faites-le avec votre propre clé"),
         ));
     }
