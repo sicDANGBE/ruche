@@ -274,6 +274,14 @@ impl ruche_api::Sauvegardes for FakeCopies {
         vec!["ménage en panne".into()]
     }
 
+    fn problemes(&self) -> Vec<Value> {
+        vec![serde_json::json!({ "code": "R1670", "titre": "copies manquées" })]
+    }
+
+    fn occupation(&self) -> Option<&'static str> {
+        Some("copie")
+    }
+
     fn accepter_petite(&self, s: &ObjectKey, vues: &[String]) -> Result<(), Value> {
         self.noter(format!("accepter {s} {vues:?}"));
         match s.name.as_str() {

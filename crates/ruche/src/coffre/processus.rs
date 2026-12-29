@@ -364,8 +364,8 @@ pub enum Nouvelle {
     Lu,
     /// Le dépôt est ouvert ; son identité.
     Pret(String),
-    /// La copie est écrite.
-    Fini(Box<Instantane>),
+    /// La copie est écrite. Octets libres ensuite, et taille du disque, s'il les dit.
+    Fini(Box<Instantane>, Option<(u64, u64)>),
     /// Jours comptés par le ménage, ou par la corbeille d'une autre machine, à garder pour
     /// le suivant.
     Jours(ruche_coffre::Calendrier),
@@ -675,6 +675,7 @@ impl Disque {
             "R1720",
             format!("disque « {} » introuvable : {} : {e}", self.nom, self.ou()),
         )
+        .fixe(refuse(e))
     }
 
     /// Son endroit, tel qu'il se montre.
@@ -796,12 +797,18 @@ impl Disque {
     fn dans(&self, racine: &OwnedFd) -> Result<OwnedFd, Echec> {
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
         rustix::fs::openat(racine, &self.depot, flags, Mode::empty())
-            .map_err(|e| Echec::new("R1720", format!("{} : {e}", self.ou())))
+            .map_err(|e| Echec::new("R1720", format!("{} : {e}", self.ou())).fixe(refuse(e)))
     }
 
     pub(super) fn mauvais(&self) -> Echec {
         mauvais_disque(&self.nom)
     }
+}
+
+/// Un droit qui manque : attendre ne le donnera pas.
+pub(super) fn refuse(e: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    [Errno::ACCESS, Errno::PERM, Errno::ROFS].contains(&e)
 }
 
 /// Vrai si ce dossier est sur le même système de fichiers que le système ou `donnees`.
@@ -895,7 +902,7 @@ fn servir_copie(
     let Ordre::Ouvrir(ouvrir) = lire(canal).map_err(interne)? else {
         return Err(interne("ordre inattendu"));
     };
-    let (mut depot, _) = ouvrir_depot(&place, &ouvrir, battement)?;
+    let (mut depot, support) = ouvrir_depot(&place, &ouvrir, battement)?;
     drop(ouvrir);
     voix.dire(&Nouvelle::Pret(depot.id().to_owned()))?;
     let Ordre::Copier(c) = lire(canal).map_err(interne)? else {
@@ -911,7 +918,7 @@ fn servir_copie(
         coupe();
     });
     let fini = copier(&mut depot, &mut place, &c, verdict, voix)?;
-    voix.dire(&Nouvelle::Fini(Box::new(fini)))
+    voix.dire(&Nouvelle::Fini(Box::new(fini), support.libre().ok()))
 }
 
 /// Un verdict, et l'heure où il est arrivé.
@@ -997,7 +1004,9 @@ pub(super) fn rate(disque: &str, e: io::Error) -> Echec {
 fn coupe(e: &io::Error) -> Option<Echec> {
     match e.kind() {
         io::ErrorKind::NotConnected => Some(Echec::new("R1742", e.to_string())),
-        io::ErrorKind::TimedOut | io::ErrorKind::StaleNetworkFileHandle => Some(Echec::new(
+        io::ErrorKind::TimedOut
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::StaleNetworkFileHandle => Some(Echec::new(
             "R1720",
             format!("le disque ne répond plus ({e})"),
         )),
@@ -1041,6 +1050,9 @@ fn echec_depot(e: &CoffreError) -> Echec {
         CoffreError::DossierAbsent(_)
         | CoffreError::Chemin { .. }
         | CoffreError::Contenu { .. } => "un dossier à copier manque, ou est refusé".into(),
+        CoffreError::Occupe { .. }
+        | CoffreError::Verrouille { .. }
+        | CoffreError::VerrouAbime(_) => return Echec::new("R1740", e.to_string()),
         // Rien d'autre ne nomme un fichier d'un volume.
         _ => {
             let mut echec = Echec::new("R1723", e.to_string());

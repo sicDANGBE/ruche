@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, ExitCode};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -100,15 +100,39 @@ fn famille(code: &str) -> &str {
 /// Problèmes en cours, pour `ruche monitor`.
 static SOUCIS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-/// Code et titre de chaque problème que les contrôles réguliers voient encore.
+/// Rend le code et le titre de problèmes.
+type Dire = Box<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
+
+/// Ceux des copies : le démon les connaît sans contrôle.
+static COPIES: OnceLock<Dire> = OnceLock::new();
+
+/// Ajoute aux problèmes en cours ceux des copies.
+pub fn suivre_les_copies(dire: Dire) {
+    let _ = COPIES.set(dire);
+}
+
+/// Code et titre de chaque problème que les contrôles réguliers voient encore, et de ceux
+/// des copies.
 pub fn soucis() -> Vec<(String, String)> {
-    SOUCIS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let mut l = SOUCIS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    l.extend(COPIES.get().into_iter().flat_map(|dire| dire()));
+    l
+}
+
+/// Vrai pour un code des copies.
+pub(super) fn copie(code: &str) -> bool {
+    famille(code).starts_with("167")
 }
 
 /// Le même problème, au même endroit. Un seul disque porte Ruche, mais chaque
 /// service, site ou machine a le sien : le titre commence par son nom.
 fn pareil(a: &(String, String), b: &(String, String)) -> bool {
     let nom = |t: &str| t.split(' ').next().map(str::to_owned);
+    if copie(&a.0) {
+        // Un service, puis d'autres : la même panne du même disque.
+        let fin = |x: &str, y: &str| x.starts_with("copies ") && y.ends_with(x);
+        return a.0 == b.0 && (fin(&a.1, &b.1) || fin(&b.1, &a.1));
+    }
     famille(&a.0) == famille(&b.0)
         && (!["1620", "1640", "1660"].contains(&famille(&a.0)) || nom(&a.1) == nom(&b.1))
 }
@@ -447,6 +471,26 @@ mod tests {
             titre: "a/x ne marche pas".into(),
         };
         assert_eq!(r.comparer(un.entier(), 2), [parti]);
+    }
+
+    #[test]
+    fn one_alert_when_a_disk_misses_more_services() {
+        let releve = |l: &[(&str, &str)]| Releve {
+            demon: l.iter().map(|(c, t)| ((*c).into(), (*t).into())).collect(),
+            smart: true,
+            ..Default::default()
+        };
+        let mut r = Ronde::default();
+        let mut t = |l: &[(&str, &str)]| dits(r.comparer(releve(l).entier(), 0));
+        let un = ("R1670", "m/a : copies prévues manquées sur « usb »");
+        let tous = ("R1670", "copies prévues manquées sur « usb »");
+        let nas = ("R1670", "copies prévues manquées sur « nas »");
+        assert_eq!(t(&[un, nas]), ["+R1670", "+R1670"]);
+        assert_eq!(t(&[tous, nas]), ["+R1670"]);
+        assert!(t(&[tous, nas]).is_empty(), "ni réglé, ni redit");
+        // Un disque revient, pas l'autre.
+        assert!(t(&[tous]).is_empty());
+        assert_eq!(t(&[tous]), ["-R1670"]);
     }
 
     #[test]

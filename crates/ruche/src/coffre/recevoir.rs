@@ -374,6 +374,8 @@ impl Coffre {
         admise: &mut bool,
     ) -> Result<Recu, Echec> {
         let _en_cours = self.entrer().await?;
+        // Un ménage coupé reprendra.
+        let _occupe = (q.but != But::Menage).then(|| self.occuper());
         let place = self.confirme(&q.disque)?;
         let d = &place.0;
         let ecrit = matches!(q.but, But::Copier | But::Menage);
@@ -471,6 +473,10 @@ impl Coffre {
 }
 
 impl Receveur for Coffre {
+    fn occupation(&self) -> Option<&'static str> {
+        Coffre::occupation(self)
+    }
+
     fn tenir(
         self: Arc<Self>,
         de: Machine,

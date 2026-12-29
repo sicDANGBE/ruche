@@ -13,7 +13,7 @@ use hyper::upgrade::OnUpgrade;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ruche_audit::Outcome;
-use ruche_authz::{Identity, Verb};
+use ruche_authz::{Decision, Identity, Verb, authorize};
 use ruche_config::{Diagnostic, Kind, Object, ObjectKey, ServiceSpec};
 use ruche_core::{Name, NamespacePath};
 use ruche_debug::trame::{Decodeur, Trame, encode};
@@ -77,7 +77,14 @@ pub(crate) fn table(ctx: &ApiContext, id: &Identity) -> Response<Body> {
             false => verb_check(id, Verb::Read, &k).is_ok(),
         }
     });
-    json_body(StatusCode::OK, json!({ "services": lignes }))
+    let problemes = match authorize(id, Verb::Read, Kind::Disque, &platform()) {
+        Decision::Allow => ctx.sauvegardes.problemes(),
+        Decision::Deny(_) => vec![],
+    };
+    json_body(
+        StatusCode::OK,
+        json!({ "services": lignes, "problemes": problemes }),
+    )
 }
 
 /// `GET /v1/sauvegarde/copies/<namespace>/<service>`

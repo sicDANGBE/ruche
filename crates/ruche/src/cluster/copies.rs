@@ -24,6 +24,11 @@ impl Cluster {
         self.receveur.get().and_then(Weak::upgrade)
     }
 
+    /// Ce qu'un arrêt de Ruche couperait ici : `copie` ou `restauration`.
+    pub(super) fn occupation(&self) -> Option<&'static str> {
+        self.receveur()?.occupation()
+    }
+
     pub(super) async fn copies_ici(&self, de: Machine, demande: Vec<u8>, flux: Flux) {
         if let Some(r) = self.receveur() {
             r.tenir(de, demande, Box::new(flux)).await;

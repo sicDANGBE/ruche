@@ -123,14 +123,17 @@ pub(super) fn monter(disque: &str, c: &CheminNfs) -> Result<PathBuf, Echec> {
     };
     let adresse = (c.serveur.as_str(), PORT).to_socket_addrs();
     let adresse = adresse.map_err(|e| non(&format!("nom introuvable ({e})")))?;
-    let mut rate = "nom sans adresse".to_owned();
+    let (mut rate, mut fixe) = ("nom sans adresse".to_owned(), false);
     for a in adresse {
         match ruche_runtime::coffre::monter_nfs(a.ip(), &c.export) {
             Ok(ou) => return Ok(ou),
-            Err(e) => rate = pourquoi(&e),
+            Err(e) => {
+                rate = pourquoi(&e);
+                fixe = Errno::from_io_error(&e).is_some_and(super::processus::refuse);
+            }
         }
     }
-    Err(non(&rate))
+    Err(non(&rate).fixe(fixe))
 }
 
 fn pourquoi(e: &io::Error) -> String {

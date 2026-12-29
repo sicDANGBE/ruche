@@ -82,7 +82,8 @@ async fn mettre_a_jour(api: &ApiClient, sur: &str, a: &UpdateArgs) -> Result<Exi
 
 /// Attend la fin. La machine redémarre Ruche : ne pas répondre est normal.
 async fn suivre(api: &ApiClient, sur: &str, vers: &str) -> ExitCode {
-    let debut = Instant::now();
+    let mut debut = Instant::now();
+    let mut dit = false;
     while debut.elapsed() < PATIENCE {
         tokio::time::sleep(TOUR).await;
         eprint!(".");
@@ -92,6 +93,18 @@ async fn suivre(api: &ApiClient, sur: &str, vers: &str) -> ExitCode {
         let v: Value = serde_json::from_slice(&b).unwrap_or_default();
         if v["version"] != vers {
             continue;
+        }
+        // Elle a sa propre limite, une heure : ce temps ne compte pas ici.
+        if let Some(quoi) = v["attend"].as_str() {
+            if !dit {
+                eprintln!();
+                println!(
+                    "  une {} est en cours : la machine attend sa fin, 1 h au plus",
+                    printable(quoi)
+                );
+                dit = true;
+            }
+            debut = Instant::now();
         }
         match v["etat"].as_str() {
             Some("faite") => {

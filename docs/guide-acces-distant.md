@@ -144,6 +144,7 @@ ruche --sur dsm01 update                # l'installe, et attend la fin
   pas de parts à redonner. Sur un noyau qui ne sait pas garder la clé, la commande refuse et rien ne change.
 - Si le nouveau Ruche n'est pas aussi sain que l'ancien au bout de 5 minutes, la machine remet
   l'ancien toute seule. La commande dit pourquoi.
+- Si une copie ou une restauration est en cours, la machine attend sa fin, une heure au plus. La commande le dit.
 - Dans un cluster, visez le maître : les autres machines suivent 10 minutes après
   ([détails](guide-cluster.md#mettre-à-jour)).
 - Mettez aussi à jour le programme de votre poste : `sudo ruche update` s'il y est installé.

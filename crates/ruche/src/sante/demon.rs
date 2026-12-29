@@ -376,6 +376,26 @@ pub fn services(statut: &Value, b: &mut Bilan) {
     }
 }
 
+/// Copies de cette machine, telles que `ruche sauvegarde` les juge.
+pub fn copies(statut: &Value, b: &mut Bilan) {
+    for p in statut["copies"].as_array().into_iter().flatten() {
+        let code = match texte(&p["code"]) {
+            "R1670" => "R1670",
+            "W1671" => "W1671",
+            "W1672" => "W1672",
+            "W1673" => "W1673",
+            "W1674" => "W1674",
+            "W1675" => "W1675",
+            // D'un Ruche plus récent que cette commande : `ruche sauvegarde` le dit aussi.
+            _ => continue,
+        };
+        let c = Constat::new(code, Services, texte(&p["titre"]));
+        let detail = format!("{}.", texte(&p["detail"]));
+        b.constats
+            .push(c.detail(detail).remede(texte(&p["remede"])));
+    }
+}
+
 pub fn certificats(sante: &Value, maintenant: u64, b: &mut Bilan) {
     let tous = sante["certificats"].as_array().map(Vec::as_slice);
     let mut bons: Vec<u64> = Vec::new();
@@ -744,6 +764,20 @@ mod tests {
             assert!(!c.titre.contains(" ; "), "{c:?}");
         }
         assert!(b.constats[0].details[0].contains("accepter db -n perso"));
+    }
+
+    #[test]
+    fn backup_problems_come_from_the_daemon() {
+        let p = |code: &str, dit: bool| json!({ "code": code, "titre": "t", "detail": "d", "remede": "r", "dit": dit });
+        let v = json!({ "copies": [p("R1670", false), p("W1672", true), p("W1699", false)] });
+        let mut b = Bilan::default();
+        copies(&v, &mut b);
+        assert_eq!(codes(&b), ["R1670", "W1672"], "{b:?}");
+        assert_eq!((b.constats[0].details[0].as_str()), "d.");
+        assert_eq!(b.constats[0].remede, ["r"]);
+        // Un Ruche plus ancien n'en dit rien.
+        copies(&json!({}), &mut b);
+        assert_eq!(b.constats.len(), 2);
     }
 
     #[test]

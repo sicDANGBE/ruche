@@ -31,6 +31,14 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   verrouillé à l'heure dite : une seule copie au retour. `ruche sauvegarde` donne la prochaine, et
   l'audit les inscrit au nom de Ruche. Si un `cron` le faisait, retirez-le.
   [Guide](docs/guide-sauvegarde.md#laisser-ruche-copier).
+- **Une copie ratée se réessaie et se dit** : disque débranché, dépôt occupé, autre machine ou serveur
+  absent, Ruche recommence après 15 min, 30 min, 1 h, puis toutes les 2 h, et dès que le disque est
+  remonté. Un service à `arret = true` n'est jamais arrêté pour un disque absent.
+  [Référence](docs/reference-sauvegarde.md#à-heure-fixe).
+- **Les problèmes de copies arrivent sur votre téléphone** si `ruche alerte` est réglé : deux copies
+  prévues manquées, dernière copie complète trop vieille, données copiées nulle part ou seulement sur la
+  même machine, disque bientôt plein, ménage arrêté. `ruche sauvegarde`, `ruche status`, `ruche doctor` et
+  `ruche monitor` disent la même chose. [Codes](docs/guide-sante.md#sauvegardes).
 - **Copier sur le disque d'une autre machine du cluster** : nommez-le dans `vers`, puis lancez
   `ruche disque accepter` sur la machine qui l'a, et de nouveau si son dossier ou sa part change. Une machine piratée ne
   peut pas y détruire ses anciennes copies : ce qu'elle efface reste 30 jours chez l'autre, et
@@ -76,6 +84,8 @@ publiée ne change plus : une erreur se corrige dans la suivante.
 
 ### Changé
 
+- Une mise à jour, demandée ou ordonnée par le maître, laisse finir la copie ou la restauration en cours
+  au lieu de la couper. L'attente est bornée, et dite.
 - `ruche apply` ne prévient plus (`W0248`) quand `vers` nomme le disque d'une autre machine du cluster :
   la copie y va. Il prévient encore si cette machine n'est pas dans le cluster.
 

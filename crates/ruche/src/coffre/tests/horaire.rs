@@ -1,6 +1,9 @@
 //! Copies automatiques, avec une horloge que le test règle.
 
+use std::time::SystemTime;
+
 use ruche_api::Trail;
+use ruche_runtime::montages::Montes;
 use ruche_state::Forme;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -23,7 +26,7 @@ struct Temps {
 
 /// Avancée ou déréglée à la main.
 #[derive(Debug)]
-struct Fausse(watch::Sender<Temps>);
+struct Fausse(watch::Sender<Temps>, watch::Sender<Montes>);
 
 impl Fausse {
     fn new(heure: i64) -> Arc<Self> {
@@ -32,7 +35,7 @@ impl Fausse {
             ecoule: 0,
             sauts: 0,
         };
-        Arc::new(Fausse(watch::Sender::new(t)))
+        Arc::new(Fausse(watch::Sender::new(t), watch::Sender::default()))
     }
 
     /// Le temps passe jusqu'à cette heure.
@@ -40,6 +43,13 @@ impl Fausse {
         self.0.send_modify(|t| {
             t.ecoule += u64::try_from(heure - t.heure).unwrap();
             t.heure = heure;
+        });
+    }
+
+    /// Un disque se monte là.
+    fn monte(&self, dossier: &Path) {
+        self.1.send_modify(|m| {
+            m.insert(m.len() as u64 + 1, dossier.to_owned());
         });
     }
 
@@ -75,6 +85,17 @@ impl Horloge for Fausse {
         let fin = vu.borrow().ecoule + duree.as_secs();
         Box::pin(async move {
             let _ = vu.wait_for(|t| t.ecoule >= fin).await;
+        })
+    }
+
+    fn montes(&self) -> Montes {
+        self.1.borrow().clone()
+    }
+
+    fn montage(&self) -> BoxFuture<'_, ()> {
+        let mut vu = self.1.subscribe();
+        Box::pin(async move {
+            let _ = vu.changed().await;
         })
     }
 }
@@ -402,4 +423,391 @@ async fn failed_run_is_shown_and_the_next_one_stays() {
     assert_eq!(c["etat"], "manquee", "{c}");
     assert!(c["raison"].as_str().unwrap().contains("code 3"), "{c}");
     boucle.abort();
+}
+
+const MINUTE: i64 = 60;
+
+/// Un disque qu'on débranche et rebranche.
+struct Prise(PathBuf);
+
+impl Prise {
+    /// Le débranche.
+    fn tirer(e: &Essais) -> Prise {
+        let ailleurs = e.disque.path().with_extension("debranche");
+        std::fs::rename(e.disque.path(), &ailleurs).unwrap();
+        Prise(ailleurs)
+    }
+
+    fn remettre(self, e: &Essais) {
+        std::fs::rename(self.0, e.disque.path()).unwrap();
+    }
+}
+
+fn arrets(e: &Essais) -> usize {
+    let a = e.hote.arrets.lock().unwrap();
+    a.iter().filter(|a| **a == "arrêté").count()
+}
+
+/// Disque débranché : 15 min, 30 min, 1 h, puis toutes les 2 h, sans dépasser le passage
+/// suivant. Le service n'est jamais arrêté pour rien.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_copy_is_tried_again_less_and_less_often() {
+    let e = Essais::new().await;
+    e.disque_a("toutes_les = \"8h\"\n").await;
+    e.fichiers("site", "arret = true\n").await;
+    let h = Fausse::new(NUIT + MINUTE);
+    let boucle = suivre(&e.coffre, &h, &e.audit);
+    let debut = NUIT + 6 * 3600;
+    prevue(&e, &e.coffre, "m/site", debut).await;
+    let _prise = Prise::tirer(&e);
+    let mut quand = debut;
+    h.passe(quand);
+    for attente in [15, 30, 60, 120, 120, 120] {
+        quand += attente * MINUTE;
+        prevue(&e, &e.coffre, "m/site", quand).await;
+        let c = e.copie_de(&e.coffre, "m/site");
+        assert_eq!(
+            (&c["encore"], &c["etat"]),
+            (&json!(true), &json!("manquee"))
+        );
+        h.passe(quand);
+    }
+    // Le suivant tomberait après l'heure prévue.
+    prevue(&e, &e.coffre, "m/site", debut + 8 * 3600).await;
+    let c = e.copie_de(&e.coffre, "m/site");
+    assert_eq!(c["encore"], Value::Null, "{c}");
+    assert_eq!(arrets(&e), 0, "le disque n'était pas là");
+    // Sept essais, un seul passage manqué.
+    assert_eq!(e.passages().len(), 7);
+    assert_eq!(e.essai("site").manques, 1);
+    boucle.abort();
+}
+
+/// Revenu entre-temps : la copie se fait une fois, l'état la suit, et plus rien jusqu'au
+/// passage suivant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_makes_the_copy_and_the_state_once() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    e.fichiers("site", "").await;
+    e.fichiers("appli", "").await;
+    let h = Fausse::new(NUIT - 3600);
+    let boucle = suivre(&e.coffre, &h, &e.audit);
+    prevue(&e, &e.coffre, "m/site", NUIT).await;
+    let prise = Prise::tirer(&e);
+    h.passe(NUIT);
+    prevue(&e, &e.coffre, "m/site", NUIT + 15 * MINUTE).await;
+    prevue(&e, &e.coffre, MACHINE, NUIT + 15 * MINUTE).await;
+    prise.remettre(&e);
+    // Quelqu'un en refait une à la main : elle n'est plus à réessayer.
+    e.copier("appli").await.unwrap();
+    prevue(&e, &e.coffre, "m/appli", NUIT + JOUR).await;
+    h.passe(NUIT + 15 * MINUTE);
+    prevue(&e, &e.coffre, "m/site", NUIT + JOUR).await;
+    prevue(&e, &e.coffre, MACHINE, NUIT + JOUR).await;
+    h.passe(NUIT + 12 * 3600);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(e.passages().len(), 2);
+    assert_eq!(e.relire().await.len(), 3, "deux services, et l'état");
+    assert_eq!(e.essai("site").manques, 0);
+    boucle.abort();
+}
+
+/// Le noyau annonce le disque : la copie part aussitôt. Un autre disque ne compte pas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugged_disk_starts_the_missed_copy() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    e.fichiers("site", "").await;
+    let h = Fausse::new(NUIT - 3600);
+    let boucle = suivre(&e.coffre, &h, &e.audit);
+    prevue(&e, &e.coffre, "m/site", NUIT).await;
+    let prise = Prise::tirer(&e);
+    h.passe(NUIT);
+    prevue(&e, &e.coffre, "m/site", NUIT + 15 * MINUTE).await;
+    h.monte(Path::new("/mnt/photos"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(e.passages().len(), 1);
+    prise.remettre(&e);
+    h.monte(e.disque.path());
+    prevue(&e, &e.coffre, "m/site", NUIT + JOUR).await;
+    assert!(e.faite("m/site").is_some());
+    assert_eq!(e.passages().len(), 2);
+    boucle.abort();
+}
+
+/// Un service qui s'arrête pour sa copie ne s'arrête qu'une fois de plus en dehors de son
+/// heure, même si le disque lâche encore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_service_is_tried_again_only_once() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    e.fichiers("site", "arret = true\n").await;
+    e.copier("site").await.unwrap();
+    assert_eq!(arrets(&e), 1);
+    let h = Fausse::new(NUIT - 3600);
+    let boucle = suivre(&e.coffre, &h, &e.audit);
+    prevue(&e, &e.coffre, "m/site", NUIT).await;
+    let gel = e.disque.path().join("gel");
+    let geler = |contenu: &str| {
+        let _ = std::fs::remove_dir(&gel);
+        std::fs::write(e.hote.volumes.join("v/neuf"), contenu).unwrap();
+        *e.hote.gele.lock().unwrap() = Some(gel.clone());
+    };
+    geler("un");
+    h.passe(NUIT);
+    prevue(&e, &e.coffre, "m/site", NUIT + 15 * MINUTE).await;
+    assert_eq!(arrets(&e), 2);
+    geler("deux");
+    h.passe(NUIT + 15 * MINUTE);
+    prevue(&e, &e.coffre, "m/site", NUIT + JOUR).await;
+    assert_eq!(arrets(&e), 3);
+    assert_eq!(e.essai("site").echec.unwrap().code, "R1720");
+    std::fs::remove_dir(&gel).unwrap();
+    boucle.abort();
+}
+
+/// Le verrou d'un autre programme, ou celui qu'une coupure a laissé, passe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locked_repository_is_tried_again() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    e.fichiers("site", "").await;
+    e.copier("site").await.unwrap();
+    let h = Fausse::new(NUIT - 3600);
+    let boucle = suivre(&e.coffre, &h, &e.audit);
+    prevue(&e, &e.coffre, "m/site", NUIT).await;
+    // Illisible, il compte comme celui d'un autre tant qu'il est récent.
+    let verrou = e.depot().join("locks").join("a".repeat(64));
+    std::fs::write(&verrou, "abime").unwrap();
+    h.passe(NUIT);
+    prevue(&e, &e.coffre, "m/site", NUIT + 15 * MINUTE).await;
+    assert_eq!(e.essai("site").echec.unwrap().code, "R1740");
+    std::fs::remove_file(&verrou).unwrap();
+    h.passe(NUIT + 15 * MINUTE);
+    prevue(&e, &e.coffre, "m/site", NUIT + JOUR).await;
+    assert_eq!(e.essai("site").echec, None);
+    boucle.abort();
+}
+
+/// Un droit refusé, ou un disque retiré, ne se réessaie pas.
+#[test]
+fn only_what_can_pass_is_tried_again() {
+    for code in ["R1400", "R1720", "R1721", "R1740", "R1742"] {
+        assert!(Echec::new(code, "").passager(), "{code}");
+        assert!(!Echec::new(code, "").fixe(true).passager(), "{code}");
+    }
+    for code in ["R1722", "R1723", "R1726", "R1727"] {
+        assert!(!Echec::new(code, "").passager(), "{code}");
+    }
+}
+
+/// Un essai prévu survit à un redémarrage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planned_retry_survives_a_restart() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    e.fichiers("site", "").await;
+    let h = Fausse::new(NUIT - 3600);
+    let boucle = suivre(&e.coffre, &h, &e.audit);
+    prevue(&e, &e.coffre, "m/site", NUIT).await;
+    let prise = Prise::tirer(&e);
+    h.passe(NUIT);
+    prevue(&e, &e.coffre, "m/site", NUIT + 15 * MINUTE).await;
+    e.coffre.arreter().await;
+    boucle.await.unwrap();
+    prise.remettre(&e);
+    let coffre = e.avec(ici(&e.env, &e.local, &e.audit), e.env.ring.clone());
+    let h = Fausse::new(NUIT + 20 * MINUTE);
+    let boucle = suivre(&coffre, &h, &e.audit);
+    let retour = NUIT + 25 * MINUTE;
+    prevue(&e, &coffre, "m/site", retour).await;
+    h.passe(retour);
+    prevue(&e, &coffre, "m/site", NUIT + JOUR).await;
+    assert!(coffre.suivis().faite("m/site", "coffre"));
+    boucle.abort();
+}
+
+/// Ce que disent `ruche status`, `ruche sauvegarde` et les alertes : code et titre.
+fn dits(e: &Essais) -> Vec<(String, String)> {
+    let p = e.coffre.problemes().into_iter();
+    let texte = |v: &Value| v.as_str().unwrap().to_owned();
+    p.map(|p| (texte(&p["code"]), texte(&p["titre"]))).collect()
+}
+
+/// Une copie manquée peut se rattraper ; deux de suite se disent, une seule fois et sous le
+/// même titre, même pendant un nouvel essai, jusqu'à la suivante qui réussit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alert_after_two_missed_copies() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    e.fichiers("site", "").await;
+    let prise = Prise::tirer(&e);
+    let compter = |jour| {
+        let quand = u64::try_from(NUIT + jour * JOUR).unwrap();
+        e.coffre.suivis().passage("m/site", "coffre", quand);
+    };
+    let manquees = |titre: &str| ("R1670".to_owned(), titre.to_owned());
+    let site = manquees("m/site : copies prévues manquées sur « coffre »");
+    assert!(e.copier("site").await.is_err());
+    compter(20_000);
+    assert!(!dits(&e).contains(&site), "une seule");
+    assert!(e.copier("site").await.is_err());
+    compter(20_001);
+    assert!(dits(&e).contains(&site), "{:?}", dits(&e));
+    let p = e.coffre.problemes();
+    assert!(
+        p[0]["detail"].as_str().unwrap().contains("2 passages"),
+        "{p:?}"
+    );
+    assert!(p[0]["detail"].as_str().unwrap().contains("R1720"), "{p:?}");
+    e.coffre.suivis().commence("m/site", "coffre");
+    assert!(dits(&e).contains(&site), "essayer encore n'est pas réussir");
+
+    // Tous pour la même raison : une ligne pour le disque.
+    e.fichiers("appli", "").await;
+    for s in ["site", "appli"] {
+        assert!(e.copier(s).await.is_err());
+        for jour in 20_002..20_004 {
+            let quand = u64::try_from(NUIT + jour * JOUR).unwrap();
+            e.coffre
+                .suivis()
+                .passage(&format!("m/{s}"), "coffre", quand);
+        }
+    }
+    let r1670: Vec<_> = dits(&e).into_iter().filter(|(c, _)| c == "R1670").collect();
+    assert_eq!(r1670, [manquees("copies prévues manquées sur « coffre »")]);
+
+    prise.remettre(&e);
+    e.copier("site").await.unwrap();
+    e.copier("appli").await.unwrap();
+    assert!(dits(&e).iter().all(|(c, _)| c != "R1670"), "{:?}", dits(&e));
+}
+
+/// Un disque de cette machine ne protège ni du vol ni du feu. Une autre machine, si.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_machine_only_is_flagged() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    e.fichiers("site", "").await;
+    let la = |e: &Essais| dits(e).iter().any(|(c, _)| c == "W1673");
+    assert!(la(&e));
+    e.poser(
+        "api = \"ruche/v1\"\nkind = \"disque\"\nname = \"loin\"\nnamespace = \"plateforme\"\ntype = \"nfs\"\nserveur = \"nas\"\nexport = \"/copies\"\nusage = \"sauvegarde\"\n",
+    )
+    .await;
+    assert!(la(&e), "déclaré, mais rien n'y va");
+    let deux = "[sauvegarde]\nvers = [\"coffre\", \"loin\"]\n";
+    e.service("site", "exemple.org/site", deux).await;
+    assert!(!la(&e), "{:?}", dits(&e));
+}
+
+/// Un service qui garde des données et n'est copié nulle part se dit une fois. Sans disque
+/// de sauvegarde, rien : l'avis déjà sur la ligne du service suffit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_backup_is_flagged() {
+    let e = Essais::new().await;
+    e.service("site", "exemple.org/site", "").await;
+    let p = e.coffre.problemes();
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (&p[0]["code"], &p[0]["dit"]),
+        (&json!("W1672"), &json!(true))
+    );
+    assert!(p[0]["detail"].as_str().unwrap().contains("m/site"));
+    // Un disque, mais ni horaire ni copie.
+    e.fichiers("site", "").await;
+    let jamais = (
+        "W1672".to_owned(),
+        "services jamais copiés, et sans horaire".to_owned(),
+    );
+    assert!(dits(&e).contains(&jamais), "{:?}", dits(&e));
+    e.copier("site").await.unwrap();
+    assert!(!dits(&e).contains(&jamais));
+
+    let disque = ObjectKey {
+        kind: Kind::Disque,
+        namespace: "plateforme".parse().unwrap(),
+        name: "coffre".parse().unwrap(),
+    };
+    let ordre = Command::Delete(disque);
+    e.env.state.write(ordre).await.unwrap();
+    assert_eq!(dits(&e), []);
+}
+
+/// Au démarrage d'un cluster, cette machine ne sait pas encore ce qu'elle fait tourner :
+/// l'horaire n'est pas connu, ce qui n'est pas « pas d'horaire ».
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_placement_is_not_shown_as_no_schedule() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    e.fichiers("site", "").await;
+    e.copier("site").await.unwrap();
+    let forme = Forme::Cluster { temoin: false };
+    e.env.state.changer_forme(forme).await.unwrap();
+    assert_eq!(e.coffre.horaires_voulus().map(|_| ()), None);
+    let c = e.copie_de(&e.coffre, "m/site");
+    assert_eq!(
+        (&c["etat"], &c["horaire"]),
+        (&json!("bonne"), &Value::Null),
+        "{c}"
+    );
+}
+
+/// Une copie écrite mais incomplète, une fois encore ; une vieille copie sans horaire ; un
+/// disque qui se remplit ; un ménage arrêté.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_copies_full_disk_and_stopped_cleanup_are_told() {
+    let e = Essais::new().await;
+    e.disque_a(HEURE).await;
+    let s = "[sauvegarde]\nvers = [\"coffre\"]\n";
+    e.service("base", "exemple.org/postgres", s).await;
+    e.copier("base").await.unwrap();
+    assert_eq!(e.essai("base").bonne, None);
+    let maintenant = SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let maintenant = maintenant.unwrap().as_secs();
+    let la = |code: &str| dits(&e).iter().any(|(c, _)| c == code);
+    for _ in 0..2 {
+        assert!(!la("W1671"));
+        // Une base copiée en marche, sans export : la copie a une alerte.
+        e.coffre.suivis().passage("m/base", "coffre", maintenant);
+    }
+    assert!(la("W1671"), "{:?}", dits(&e));
+    assert!(!la("R1670"), "elle est écrite");
+
+    assert!(!la("W1674"));
+    for j in 0..6 {
+        let quand = maintenant + 1000 + j * 24 * 3600;
+        let place = ((100 - 10 * j) << 30, 1000 << 30);
+        e.coffre.suivis().relever("coffre", quand, place);
+    }
+    assert!(la("W1674"), "{:?}", dits(&e));
+
+    let panne = Echec::new("R1741", "des index manquent");
+    e.coffre.menage_fini("coffre", Err(panne));
+    let titre = "ménage des copies sur « coffre » : les vieilles copies ne partent plus";
+    assert!(
+        dits(&e).contains(&("W1675".into(), titre.into())),
+        "{:?}",
+        dits(&e)
+    );
+}
+
+/// Ce qu'une mise à jour doit laisser finir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_in_progress_is_known_until_its_end() {
+    let e = Essais::new().await;
+    let va = e.env.dir.path().join("va");
+    let script = format!(
+        "while ! test -e {}; do sleep 0.05; done; echo a",
+        va.display()
+    );
+    e.export("base", &script).await;
+    assert_eq!(e.coffre.occupation(), None);
+    let coffre = e.coffre.clone();
+    let copie = tokio::spawn(async move { coffre.copier(&cle_de("base")).await });
+    attendre(|| e.coffre.occupation() == Some("copie")).await;
+    std::fs::write(&va, "").unwrap();
+    copie.await.unwrap().unwrap();
+    assert_eq!(e.coffre.occupation(), None);
 }

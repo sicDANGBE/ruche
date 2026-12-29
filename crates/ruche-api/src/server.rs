@@ -549,9 +549,9 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
         }
         (Method::GET, ["status"]) => {
             let (services, taches) = crate::services::overview(ctx, id).await;
-            let menage = match authorize(id, Verb::Read, Kind::Disque, &platform()) {
-                Decision::Allow => ctx.sauvegardes.menage(),
-                Decision::Deny(_) => vec![],
+            let (menage, copies) = match authorize(id, Verb::Read, Kind::Disque, &platform()) {
+                Decision::Allow => (ctx.sauvegardes.menage(), ctx.sauvegardes.problemes()),
+                Decision::Deny(_) => (vec![], vec![]),
             };
             json_body(
                 StatusCode::OK,
@@ -566,6 +566,8 @@ async fn route(ctx: &ApiContext, who: Who, req: Request<Incoming>) -> Response<B
                     "entree": ctx.operator.entree(),
                     "sauvegarde": ctx.noeuds.sauvegarde(),
                     "menage": menage,
+                    "copies": copies,
+                    "occupation": ctx.sauvegardes.occupation(),
                     "remplacee": ctx.sauvegardes.remplacee() || ctx.disques.remplacee(),
                     "exposes": crate::secret::exposed(ctx, id),
                     "traces_effacables": crate::debug::erasable(ctx, id),

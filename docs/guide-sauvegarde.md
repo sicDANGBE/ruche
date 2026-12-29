@@ -174,8 +174,11 @@ toutes_les = "1h"
 - `sudo ruche sauvegarde` donne la date de la prochaine copie, ou dit qu'il n'y a pas d'horaire.
 - Machine éteinte à l'heure dite : une seule copie, 5 minutes après son retour. Ruche verrouillé :
   elle attend `sudo ruche unlock`, et `ruche sauvegarde` le dit.
-- Une copie ratée (disque débranché, par exemple) n'est pas réessayée avant l'heure suivante. **Rien
-  ne vous prévient** : regardez `sudo ruche sauvegarde` de temps en temps.
+- Disque débranché, dépôt occupé, autre machine ou serveur absent : Ruche réessaie seul après 15 min,
+  30 min, 1 h, puis toutes les 2 h, jusqu'à l'heure suivante ; et dès que le disque est remonté.
+- **Pour être prévenu sur votre téléphone** si deux copies de suite manquent :
+  [`sudo ruche alerte set`](guide-sante.md#être-prévenu-sur-son-téléphone). `ruche status` et
+  `ruche sauvegarde` [le disent aussi](guide-sante.md#sauvegardes).
 - Vous aviez un `cron` pour cela ? Retirez-le : `sudo rm /etc/cron.d/ruche-sauvegarde`.
 
 **Les vieilles copies partent seules.** Ruche garde, pour chaque service, une copie par jour pendant

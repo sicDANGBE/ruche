@@ -18,6 +18,7 @@ mod instance;
 pub mod journal;
 mod landlock;
 pub mod minuterie;
+pub mod montages;
 pub mod prereq;
 pub mod probe;
 pub mod quota;

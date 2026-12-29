@@ -86,7 +86,10 @@ fn each_machine_copies_its_own_services_to_its_own_disk() {
     );
     assert_eq!(combien(db.path(), 2), 1);
     let t = a.ok(&["sauvegarde"]);
-    assert!(t.contains("↳ sur « b »") && !t.contains("⚠"), "{t}");
+    // Rien d'autre à dire que : tout est sur la même machine.
+    let soucis: Vec<_> = t.lines().filter(|l| l.contains('⚠')).collect();
+    assert!(t.contains("↳ sur « b »") && soucis.len() == 1, "{t}");
+    assert!(soucis[0].contains("(W1673) : maison/web :"), "{t}");
 
     // Rien à copier ici, mais tout l'est ailleurs : pas un échec.
     a.appliquer(&MAISON.replace("\"maison\"", "\"cave\""));

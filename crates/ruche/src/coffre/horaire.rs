@@ -6,15 +6,20 @@
 //! Pour chaque service et chaque disque, le dernier passage traité est noté dans
 //! l'état propre à cette machine. Est dû le dernier passage écoulé depuis : un long
 //! arrêt en laisse un seul, et une heure qui recule n'en refait pas.
+//!
+//! Une copie ratée pour une cause qui peut passer seule est réessayée, de moins en moins
+//! souvent, jusqu'au passage suivant ; tout de suite si le noyau annonce son disque.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::BoxFuture;
 use ruche_api::{Porteur, Sealer, Trail};
 use ruche_audit::{AuditEntry, Outcome};
-use ruche_config::{Kind, Object, Quand};
+use ruche_config::{Kind, Lieu, Object, Quand};
+use ruche_runtime::montages::{self, Montes};
 use ruche_state::{Event, Local, NamespaceFilter, Placement, Subscription};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -35,6 +40,8 @@ const RETOUR: Duration = Duration::from_secs(5 * 60);
 /// Dans un cluster, rien n'annonce qu'un service change de machine avec le registre :
 /// l'horaire se relit au moins à ce rythme, en secondes.
 const RELECTURE: i64 = 3600;
+/// Attente avant chaque nouvel essai, en secondes ; la dernière se répète.
+const ESSAIS: [i64; 4] = [15 * 60, 30 * 60, 3600, 2 * 3600];
 
 /// L'heure, et de quoi l'attendre.
 pub trait Horloge: Send + Sync {
@@ -46,6 +53,10 @@ pub trait Horloge: Send + Sync {
     fn jusqu_a(&self, heure: Option<i64>) -> BoxFuture<'_, ()>;
     /// Rend la main après ce temps.
     fn pendant(&self, duree: Duration) -> BoxFuture<'_, ()>;
+    /// Ce qui est monté sur la machine.
+    fn montes(&self) -> Montes;
+    /// Rend la main dès que cela change, compté depuis cet appel et non depuis l'attente.
+    fn montage(&self) -> BoxFuture<'_, ()>;
 }
 
 /// Celle de la machine.
@@ -84,6 +95,25 @@ impl Horloge for Systeme {
     fn pendant(&self, duree: Duration) -> BoxFuture<'_, ()> {
         Box::pin(tokio::time::sleep(duree))
     }
+
+    fn montes(&self) -> Montes {
+        montages::montes().unwrap_or_default()
+    }
+
+    fn montage(&self) -> BoxFuture<'_, ()> {
+        let veille = montages::Veille::ouvrir();
+        Box::pin(async move {
+            let change = match &veille {
+                Ok(v) => v.change().await,
+                Err(e) => Err(std::io::Error::from(e.kind())),
+            };
+            if let Err(e) = change {
+                // Les nouveaux essais suffisent.
+                ruche_journal::detail!("disques branchés pas annoncés : {e}");
+                std::future::pending::<()>().await;
+            }
+        })
+    }
 }
 
 /// Par service (`projet/service`, ou [`MACHINE`]), puis par disque.
@@ -97,8 +127,28 @@ pub(super) type Dus = Par<i64>;
 pub(super) enum Prevue {
     /// Il part à cette heure.
     A(i64),
+    /// Le dernier a manqué : il est réessayé à cette heure.
+    Encore(i64),
     /// Il est dû, et attend `ruche unlock`.
     Verrouille,
+}
+
+/// Pourquoi des copies partent seules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pourquoi {
+    /// Leur heure est venue.
+    Heure,
+    /// Elles ont manqué.
+    Encore,
+}
+
+/// Une copie ratée, à réessayer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Essai {
+    /// Heure du prochain essai.
+    a: i64,
+    /// Essais prévus depuis le passage, celui-ci compris.
+    fois: usize,
 }
 
 /// Dernier passage traité, et l'horaire qui le donnait.
@@ -120,6 +170,9 @@ struct Agenda {
     /// Disques où l'état doit encore partir avec un passage commencé. Vide hors d'un
     /// passage, sauf si un arrêt l'a coupé.
     etat: BTreeSet<String>,
+    /// Copies ratées, à réessayer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    essais: Par<Essai>,
 }
 
 /// Ce que donne un regard sur l'agenda.
@@ -158,6 +211,68 @@ impl Agenda {
         });
         self.etat
             .retain(|d| voulus.values().any(|v| v.contains_key(d)));
+        garder(&mut self.essais, |s, d, _| {
+            !horaires(voulus, s, d).is_empty()
+        });
+    }
+
+    /// Ne garde que les essais encore à faire : ni ceux qu'un passage dû remplace, ni ceux
+    /// qui ne sont plus ratés. Rend ceux dont l'heure est venue.
+    fn essais_prets(
+        &mut self,
+        dus: &Dus,
+        ratee: impl Fn(&str, &str) -> bool,
+        maintenant: i64,
+    ) -> Dus {
+        garder(&mut self.essais, |s, d, e| {
+            // L'heure a reculé : ne pas attendre qu'elle y revienne.
+            e.a = e.a.min(maintenant + ESSAIS[ESSAIS.len() - 1]);
+            dus.get(s).is_none_or(|v| !v.contains_key(d)) && ratee(s, d)
+        });
+        let mut prets = Dus::new();
+        for (s, disques) in &self.essais {
+            let siens = disques.iter().filter(|(_, e)| e.a <= maintenant);
+            let siens: BTreeMap<_, _> = siens.map(|(d, e)| (d.clone(), e.a)).collect();
+            if !siens.is_empty() {
+                prets.insert(s.clone(), siens);
+            }
+        }
+        prets
+    }
+
+    /// Prévoit un nouvel essai de ce qui vient de manquer, avant le passage suivant.
+    /// `echec` : pourquoi une copie a manqué, si elle a manqué.
+    fn reessayer(
+        &mut self,
+        faits: &Dus,
+        pourquoi: Pourquoi,
+        voulus: &Par<Quand>,
+        echec: impl Fn(&str, &str) -> Option<Echec>,
+        (maintenant, decalage): (i64, i64),
+    ) {
+        for (service, disques) in faits {
+            for disque in disques.keys() {
+                let siens = self.essais.entry(service.clone()).or_default();
+                let fois = match siens.remove(disque) {
+                    Some(e) if pourquoi == Pourquoi::Encore => e.fois,
+                    _ => 0,
+                };
+                let Some(e) = echec(service, disque).filter(Echec::passager) else {
+                    continue;
+                };
+                // Un service ne s'arrête qu'une fois de plus en dehors de son heure.
+                if e.arrete && pourquoi == Pourquoi::Encore {
+                    continue;
+                }
+                let a = maintenant + ESSAIS[fois.min(ESSAIS.len() - 1)];
+                let suivants = horaires(voulus, service, disque).into_iter();
+                let suivants = suivants.filter_map(|q| q.prochain(maintenant - decalage));
+                if suivants.min().is_some_and(|p| a < p + decalage) {
+                    siens.insert(disque.clone(), Essai { a, fois: fois + 1 });
+                }
+            }
+        }
+        self.essais.retain(|_, d| !d.is_empty());
     }
 
     /// Compare les horaires voulus à ce qui a été fait. `voulus` est complet : ce qui n'y
@@ -221,6 +336,35 @@ impl Agenda {
     }
 }
 
+fn garder<T>(par: &mut Par<T>, mut f: impl FnMut(&str, &str, &mut T) -> bool) {
+    par.retain(|s, disques| {
+        disques.retain(|d, t| f(s, d, t));
+        !disques.is_empty()
+    });
+}
+
+/// Horaires de cette copie. L'état part aussi avec les services qui vont sur ce disque.
+fn horaires<'a>(voulus: &'a Par<Quand>, service: &str, disque: &str) -> Vec<&'a Quand> {
+    match voulus.get(service).and_then(|d| d.get(disque)) {
+        Some(q) => vec![q],
+        None if service == MACHINE => voulus.values().filter_map(|d| d.get(disque)).collect(),
+        None => vec![],
+    }
+}
+
+/// Ceux de ces disques, avec leur dossier, qui viennent d'être montés.
+fn branches<'a>(avant: &Montes, la: &Montes, disques: &'a [(String, PathBuf)]) -> Vec<&'a str> {
+    let neuf = |dossier: &Path| {
+        let dessous = la
+            .iter()
+            .filter(|(_, p)| p.as_path() != Path::new("/") && dossier.starts_with(p));
+        let sien = dessous.max_by_key(|(id, p)| (p.components().count(), **id));
+        sien.is_some_and(|(id, p)| avant.get(id) != Some(p))
+    };
+    let neufs = disques.iter().filter(|(_, d)| neuf(d));
+    neufs.map(|(n, _)| n.as_str()).collect()
+}
+
 /// Décalage de cette machine, en secondes : toujours le même, et deux machines d'un
 /// cluster n'ont pas le même. Une machine seule n'en a pas.
 fn decalage(machine: u64) -> i64 {
@@ -235,6 +379,8 @@ pub(super) struct Horaires {
     /// Un seul passage à la fois, demandé ou automatique.
     pub(super) passage: tokio::sync::Mutex<()>,
     prevues: Mutex<Par<Prevue>>,
+    /// Une copie a été faite à la main : l'horaire est à relire.
+    pub(super) revoir: tokio::sync::Notify,
 }
 
 impl Horaires {
@@ -247,6 +393,12 @@ impl Horaires {
         let prevues = self.prevues.lock().unwrap_or_else(|e| e.into_inner());
         prevues.get(service)?.get(disque).copied()
     }
+}
+
+/// Chaque service et chaque disque.
+fn couples<T>(par: &Par<T>) -> impl Iterator<Item = (&str, &str)> {
+    par.iter()
+        .flat_map(|(s, disques)| disques.keys().map(move |d| (s.as_str(), d.as_str())))
 }
 
 /// Attend un changement de service ou de disque.
@@ -315,6 +467,9 @@ impl Coffre {
         // Déverrouillé depuis ce moment, compté depuis le départ de Ruche.
         let mut ouvert: Option<Duration> = None;
         let mut dit = false;
+        // Ce qui était monté au dernier essai. Au départ, rien : un disque déjà là a pu être
+        // branché pendant l'arrêt.
+        let mut montes = Montes::new();
         while !*arret.borrow_and_update() {
             cle.borrow_and_update();
             placement.borrow_and_update();
@@ -330,6 +485,14 @@ impl Coffre {
                 }
             }
             let Regard { dus, a_venir } = regard;
+            let ici = decalage(machine);
+            let avant = agenda.essais.clone();
+            // Une copie en cours, lancée à la main, n'a encore rien donné.
+            let ratee = |s: &str, d: &str| !self.suivis.faite(s, d);
+            let prets = agenda.essais_prets(&dus, ratee, maintenant);
+            if agenda.essais != avant {
+                agenda.ecrire(&self.ici.local);
+            }
 
             ouvert = match self.keyring.is_locked() {
                 true => None,
@@ -340,9 +503,18 @@ impl Coffre {
                 Some(r) => Prevue::A(maintenant + i64::try_from(r.as_secs()).unwrap_or(0)),
                 None => Prevue::Verrouille,
             };
-            self.horaires.prevoir(prevues(&dus, attente, &a_venir));
+            let mut dites = prevues(&dus, attente, &a_venir);
+            for (s, disques) in &agenda.essais {
+                let siens = disques.iter().map(|(d, e)| match e.a <= maintenant {
+                    true => (d.clone(), attente),
+                    false => (d.clone(), Prevue::Encore(e.a)),
+                });
+                dites.entry(s.clone()).or_default().extend(siens);
+            }
+            self.horaires.prevoir(dites);
 
-            if dus.is_empty() || reste.is_some() {
+            let rien = dus.is_empty() && prets.is_empty();
+            if rien || reste.is_some() {
                 dit = false;
             } else if !dit {
                 ruche_journal::warn!(
@@ -350,32 +522,83 @@ impl Coffre {
                 );
                 dit = true;
             }
-            if !dus.is_empty() && reste == Some(Duration::ZERO) {
-                self.passer(&dus, &mut agenda, audit).await;
+            if !rien && reste == Some(Duration::ZERO) {
+                // L'heure d'abord ; les nouveaux essais au tour suivant.
+                let (faits, pourquoi) = match dus.is_empty() {
+                    false => (&dus, Pourquoi::Heure),
+                    true => (&prets, Pourquoi::Encore),
+                };
+                montes = horloge.montes();
+                self.passer(faits, pourquoi, &mut agenda, audit).await;
                 // Coupé par l'arrêt : ce qui n'est pas fait partira au retour.
                 if !*arret.borrow() {
-                    agenda.traiter(&dus);
-                    agenda.etat.clear();
+                    let maintenant = horloge.maintenant();
+                    if pourquoi == Pourquoi::Heure {
+                        agenda.traiter(faits);
+                        agenda.etat.clear();
+                        let quand = u64::try_from(maintenant).unwrap_or(0);
+                        for (s, d) in couples(faits) {
+                            self.suivis.passage(s, d, quand);
+                        }
+                    }
+                    let mut faits = faits.clone();
+                    for d in self.vers_l_etat(&faits) {
+                        let etat = faits.entry(MACHINE.into()).or_default();
+                        etat.entry(d).or_insert(maintenant);
+                    }
+                    let voulus = self.horaires_voulus().unwrap_or_default();
+                    let echec = |s: &str, d: &str| self.suivis.ratee(s, d);
+                    agenda.reessayer(&faits, pourquoi, &voulus, echec, (maintenant, ici));
                     agenda.ecrire(&self.ici.local);
                 }
                 continue;
             }
 
-            let mut reveil = a_venir.values().flat_map(BTreeMap::values).min().copied();
+            let essais = agenda.essais.values().flat_map(BTreeMap::values);
+            let passages = a_venir.values().flat_map(BTreeMap::values).copied();
+            let mut reveil = passages.chain(essais.map(|e| e.a)).min();
             if self.state.en_cluster() && self.a_un_disque() {
                 let relire = maintenant + RELECTURE;
                 reveil = Some(reveil.map_or(relire, |r| r.min(relire)));
             }
             let attendre = async {
                 match reste {
-                    _ if dus.is_empty() => horloge.jusqu_a(reveil).await,
+                    _ if rien => horloge.jusqu_a(reveil).await,
                     Some(r) => horloge.pendant(r).await,
                     None => std::future::pending().await,
                 }
             };
+            let debranches = self.debranches(&agenda.essais);
+            let monte = async {
+                // Personne n'attend de disque : rien à surveiller.
+                if debranches.is_empty() {
+                    std::future::pending::<()>().await;
+                }
+                loop {
+                    let change = horloge.montage();
+                    let la = horloge.montes();
+                    let neufs = branches(&montes, &la, &debranches);
+                    montes = la;
+                    if !neufs.is_empty() {
+                        return neufs.into_iter().map(str::to_owned).collect::<Vec<_>>();
+                    }
+                    change.await;
+                }
+            };
             tokio::select! {
                 () = attendre => {}
+                neufs = monte => {
+                    ruche_journal::info!("disque branché : {}, les copies ratées repartent", neufs.join(", "));
+                    garder(&mut agenda.essais, |_, d, e| {
+                        if neufs.iter().any(|n| n == d) {
+                            e.a = maintenant;
+                        }
+                        true
+                    });
+                    agenda.ecrire(&self.ici.local);
+                }
                 () = change(&mut objets) => {}
+                () = self.horaires.revoir.notified() => {}
                 _ = placement.changed() => {}
                 _ = cle.changed() => {}
                 _ = arret.changed() => {}
@@ -383,12 +606,32 @@ impl Coffre {
         }
     }
 
+    /// Disques d'ici qu'un essai attend, et leur dossier : les brancher suffit peut-être.
+    fn debranches(&self, essais: &Par<Essai>) -> Vec<(String, PathBuf)> {
+        if essais.is_empty() {
+            return vec![];
+        }
+        let absent = |d: &str| {
+            let codes = ["R1703", "R1720", "R1721"];
+            let siens = couples(essais).filter(|(_, x)| *x == d);
+            let mut echecs = siens.filter_map(|(s, d)| self.suivis.ratee(s, d));
+            echecs.any(|e| codes.contains(&e.code.as_str()))
+        };
+        let ici = self.disques_ici().into_iter().filter_map(|(_, d)| d);
+        let ici = ici.filter_map(|d| match d.lieu {
+            Lieu::Vm { dossier, .. } => Some((d.name.to_string(), PathBuf::from(dossier))),
+            _ => None,
+        });
+        ici.filter(|(d, _)| absent(d)).collect()
+    }
+
     fn a_un_disque(&self) -> bool {
         !self.state.read().list(Kind::Disque, None).is_empty()
     }
 
     /// Un passage : le même chemin que `ruche sauvegarde lancer`, au nom de Ruche.
-    async fn passer(&self, dus: &Dus, agenda: &mut Agenda, audit: &dyn Trail) {
+    async fn passer(&self, dus: &Dus, pourquoi: Pourquoi, agenda: &mut Agenda, audit: &dyn Trail) {
+        let encore = pourquoi == Pourquoi::Encore;
         let mut services = self.a_copier(None);
         services.retain(|s| dus.contains_key(&nom(s)));
         let vers = self.vers_l_etat(dus);
@@ -397,17 +640,21 @@ impl Coffre {
             [seul] if !etat => seul.to_string(),
             _ => "plateforme".to_owned(),
         };
+        let mut details = json!({
+            "services": services.len(),
+            "etat": etat,
+            "horaire": true,
+        });
+        if encore {
+            details["encore"] = json!(true);
+        }
         let entree = AuditEntry {
             at: SystemTime::now(),
             actor: "ruche".into(),
             action: "sauvegarde-lancer".into(),
             target: cible,
             outcome: Outcome::Ok,
-            details: Some(json!({
-                "services": services.len(),
-                "etat": etat,
-                "horaire": true,
-            })),
+            details: Some(details),
         };
         if let Err(e) = audit.commit(entree).await {
             let e = Echec::new(
@@ -422,6 +669,13 @@ impl Coffre {
             }
             return;
         }
+        if encore {
+            // Coupé, il se refait au retour : il reste noté jusqu'à la fin.
+            let sans_suite = &mut |_: &Dus| {};
+            let dus = Some((dus, pourquoi));
+            self.enchainer(&services, dus, sans_suite).await;
+            return;
+        }
         // Noté d'abord : coupé après le dernier service, l'état part encore au retour.
         agenda.etat = vers;
         agenda.ecrire(&self.ici.local);
@@ -429,7 +683,8 @@ impl Coffre {
             agenda.traiter(faits);
             agenda.ecrire(&self.ici.local);
         };
-        self.enchainer(&services, Some(dus), &mut fini).await;
+        self.enchainer(&services, Some((dus, pourquoi)), &mut fini)
+            .await;
     }
 
     /// Disques où l'état de Ruche part avec ce passage : parmi ceux d'ici et ceux que nos

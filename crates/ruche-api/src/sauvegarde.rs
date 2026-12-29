@@ -191,6 +191,12 @@ pub trait Sauvegardes: Send + Sync {
     fn accepter_petite(&self, service: &ObjectKey, vues: &[String]) -> Result<(), Value>;
     /// Ce que `ruche status` doit dire du ménage : disques en panne, état de Ruche.
     fn menage(&self) -> Vec<String>;
+    /// Ce qui ne va pas dans les copies de cette machine, un objet JSON par problème :
+    /// `code`, `titre`, `detail`, `remede`, et `dit` si la ligne du service le dit déjà. Le
+    /// titre ne change pas tant que le problème est le même.
+    fn problemes(&self) -> Vec<Value>;
+    /// Ce qu'un arrêt de Ruche couperait en ce moment : `copie` ou `restauration`.
+    fn occupation(&self) -> Option<&'static str>;
     /// Change la clé des copies de cette machine ; rend le nom du dépôt neuf.
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>>;
     /// Où en sont les copies de chaque service, sans toucher aux disques.
@@ -438,6 +444,12 @@ impl Sauvegardes for SansSauvegardes {
     }
     fn menage(&self) -> Vec<String> {
         vec![]
+    }
+    fn problemes(&self) -> Vec<Value> {
+        vec![]
+    }
+    fn occupation(&self) -> Option<&'static str> {
+        None
     }
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async { Err("pas de copies sur ce serveur".into()) })

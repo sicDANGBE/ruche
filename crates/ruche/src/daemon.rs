@@ -442,6 +442,10 @@ async fn run(o: ServerOptions) -> Result<(), String> {
     let route: std::sync::Weak<crate::cluster::Cluster> = Arc::downgrade(&cluster);
     coffre.relier(route);
     let receveur: std::sync::Weak<Coffre> = Arc::downgrade(&coffre);
+    let suivi = receveur.clone();
+    crate::sante::ronde::suivre_les_copies(Box::new(move || {
+        suivi.upgrade().map_or(vec![], |c| c.soucis())
+    }));
     cluster.confier_copies(receveur);
 
     let disques = Arc::new(Mesureur::new(

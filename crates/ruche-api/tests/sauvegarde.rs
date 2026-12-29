@@ -250,7 +250,8 @@ async fn accepting_a_smaller_copy_needs_an_admin_and_a_written_trace() {
     assert!(ligne.unwrap().contains("refus"), "{ligne:?}");
 }
 
-/// Une panne du ménage est dans `ruche status`, pour qui peut lire les disques.
+/// Une panne du ménage et les problèmes de copies sont dans `ruche status`, pour qui peut
+/// lire les disques.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_tells_that_cleanup_fails() {
     let env = start(admin(), false).await;
@@ -260,6 +261,11 @@ async fn status_tells_that_cleanup_fails() {
         let (s, b) = c.request("GET", "/v1/status", None, &[]).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
         assert_eq!((s, v["menage"].as_array().unwrap().len()), (200, dit));
+        assert_eq!(v["copies"].as_array().unwrap().len(), dit);
+        assert_eq!(v["occupation"], "copie", "une mise à jour l'attend");
+        let (_, b) = c.request("GET", "/v1/sauvegarde", None, &[]).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["problemes"].as_array().unwrap().len(), dit);
     }
 }
 

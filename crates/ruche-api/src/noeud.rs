@@ -56,6 +56,8 @@ pub struct Version {
     pub etat: Option<&'static str>,
     /// Pourquoi elle a échoué ; l'ancienne version est alors remise.
     pub raison: Option<String>,
+    /// Ce dont elle attend la fin avant de s'installer : `copie` ou `restauration`.
+    pub attend: Option<&'static str>,
 }
 
 /// Dernière version publiée.

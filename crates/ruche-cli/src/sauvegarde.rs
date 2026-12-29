@@ -58,10 +58,37 @@ pub(crate) async fn table(api: &ApiClient, en_json: bool) -> ExitCode {
         Ok(v) if en_json => brut(&v),
         Ok(v) => {
             print!("{}", tableau(&v));
+            let soucis = problemes(&v["problemes"], |_| true);
+            if !soucis.is_empty() {
+                println!();
+            }
+            soucis.iter().for_each(|l| println!("{l}"));
             ExitCode::SUCCESS
         }
         Err((_, code)) => code,
     }
+}
+
+/// Ce qui ne va pas dans les copies : une ligne chacun, et quoi faire en dessous.
+pub(crate) fn problemes(v: &Value, garder: impl Fn(&Value) -> bool) -> Vec<String> {
+    let tous = v.as_array().into_iter().flatten().filter(|p| garder(p));
+    tous.flat_map(|p| {
+        let mot = |n: &str| printable(text(&p[n]));
+        let signe = match text(&p["code"]).starts_with('R') {
+            true => "✗",
+            false => "⚠",
+        };
+        [
+            format!(
+                "{signe} {} ({}) : {}",
+                mot("titre"),
+                mot("code"),
+                mot("detail")
+            ),
+            format!("  = aide : {}", mot("remede")),
+        ]
+    })
+    .collect()
 }
 
 /// Une copie dans sa case : sa date et son disque.
@@ -172,7 +199,12 @@ fn horaire(copies: &[Value]) -> Option<String> {
                 .into(),
         );
     }
-    let mut a_venir: Vec<(u64, String)> = copies
+    let (encore, prevues): (Vec<&Value>, _) = copies.iter().partition(|c| c["encore"] == true);
+    let essais = encore.iter().filter_map(|c| c["prochaine"].as_u64());
+    if let Some(t) = essais.min() {
+        return Some(format!("↳ nouvel essai : {}", jour(t)));
+    }
+    let mut a_venir: Vec<(u64, String)> = prevues
         .iter()
         .filter_map(|c| Some((c["prochaine"].as_u64()?, printable(text(&c["disque"])))))
         .collect();
@@ -633,11 +665,29 @@ mod tests {
         );
         let attend = json!([{ "disque": "a", "horaire": true, "verrouille": true }]);
         assert!(dit(attend).unwrap().contains("`ruche unlock`"));
+        let rate =
+            json!([{ "disque": "a", "horaire": true, "prochaine": t, "encore": true }, c("b", u)]);
+        assert_eq!(dit(rate).unwrap(), format!("↳ nouvel essai : {}", jour(t)));
         let sans = json!([{ "disque": "a", "horaire": false }]);
         assert!(dit(sans).unwrap().contains("pas d'horaire"));
         // Un Ruche plus ancien, ou aucun disque.
         assert_eq!(dit(json!([{ "disque": "a" }])), None);
         assert_eq!(dit(json!([])), None);
+    }
+
+    #[test]
+    fn each_problem_takes_one_line_and_says_what_to_do() {
+        let v = json!([
+            { "code": "R1670", "titre": "a", "detail": "b", "remede": "c", "dit": false },
+            { "code": "W1672", "titre": "d", "detail": "e", "remede": "f", "dit": true },
+        ]);
+        let l = problemes(&v, |p| p["dit"] != true);
+        assert_eq!(l, ["✗ a (R1670) : b", "  = aide : c"]);
+        assert_eq!(problemes(&v, |_| true)[2], "⚠ d (W1672) : e");
+        assert!(
+            problemes(&Value::Null, |_| true).is_empty(),
+            "un Ruche plus ancien"
+        );
     }
 
     #[test]

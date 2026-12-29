@@ -251,7 +251,8 @@ fn dossiers(racine: &Path) -> io::Result<Vec<String>> {
 /// d'autre que l'adresse de ce disque ne lui est ouvert.
 pub(super) fn porte(disque: &str, c: &CheminS3, cle: CleS3) -> Result<Porte, Echec> {
     let hote = Hote::lire(&c.adresse);
-    let hote = hote.map_err(|e| Echec::new("R1720", format!("disque « {disque} » : {e}")))?;
+    let hote =
+        hote.map_err(|e| Echec::new("R1720", format!("disque « {disque} » : {e}")).fixe(true))?;
     let permise = match c.reseau_local {
         true => |_| true,
         false => ruche_proxy::egress::is_public,
@@ -418,6 +419,7 @@ impl Attente {
 
 fn injoignable(disque: &str, e: &io::Error) -> Echec {
     Echec::new("R1720", format!("disque « {disque} » injoignable : {e}"))
+        .fixe(e.kind() == io::ErrorKind::PermissionDenied)
 }
 
 /// Les mêmes contrôles que sur un dossier : voir [`Disque::ouvrir`].

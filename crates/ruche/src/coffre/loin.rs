@@ -67,6 +67,8 @@ pub trait Receveur: Send + Sync {
         de: Machine,
         disque: Vec<u8>,
     ) -> BoxFuture<'static, Result<Vec<u8>, String>>;
+    /// Ce qu'un arrêt de Ruche couperait ici en ce moment : `copie` ou `restauration`.
+    fn occupation(&self) -> Option<&'static str>;
 }
 
 /// Le dépôt où cette machine veut aller.

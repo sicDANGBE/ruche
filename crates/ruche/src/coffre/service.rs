@@ -8,9 +8,9 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::BoxFuture;
 use ruche_api::{Live, Porteur, Restauration, Sauvegardes};
@@ -29,7 +29,7 @@ use tokio::sync::watch;
 use super::Echec;
 use super::cle::{self, Acces};
 use super::etat::{Suivis, interrompue};
-use super::horaire::Dus;
+use super::horaire::{Dus, Pourquoi};
 use super::hote::{Export, Garde, Hote};
 use super::jetons::Jetons;
 use super::loin::{Porte, Porteur as PorteurLoin, Route};
@@ -229,6 +229,15 @@ pub struct Fait {
     pub infos: Vec<String>,
 }
 
+/// Une copie en cours, tant qu'on la garde.
+pub(super) struct Occupe(Arc<AtomicUsize>);
+
+impl Drop for Occupe {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Les copies de cette machine.
 pub struct Coffre {
     pub(super) state: Arc<StateNode>,
@@ -260,6 +269,8 @@ pub struct Coffre {
     pub(super) route: OnceLock<Weak<dyn Route>>,
     /// Ce que les autres font sur les disques d'ici.
     pub(super) visites: super::recevoir::Visites,
+    /// Copies et passages en cours.
+    pub(super) copies: Arc<AtomicUsize>,
     /// Débit vers chaque autre machine.
     debits: Mutex<BTreeMap<u64, Arc<super::debit::Debit>>>,
 }
@@ -299,6 +310,7 @@ impl Coffre {
             horaires: super::horaire::Horaires::default(),
             route: OnceLock::new(),
             visites: super::recevoir::Visites::default(),
+            copies: Arc::default(),
             debits: Mutex::default(),
         })
     }
@@ -315,10 +327,27 @@ impl Coffre {
         let _ = self.en_cours.write().await;
     }
 
+    /// Compte une copie de plus, pour ce qui doit en attendre la fin.
+    pub(super) fn occuper(&self) -> Occupe {
+        self.copies.fetch_add(1, Ordering::SeqCst);
+        Occupe(self.copies.clone())
+    }
+
+    /// Ce qu'un arrêt de Ruche couperait : `copie` ou `restauration`.
+    pub fn occupation(&self) -> Option<&'static str> {
+        if !self.reprises.aucune() {
+            return Some("restauration");
+        }
+        (self.copies.load(Ordering::SeqCst) > 0).then_some("copie")
+    }
+
     /// Copie un service vers chacun de ses disques. L'échec de l'un n'arrête
     /// pas les autres. L'erreur : rien n'a pu être essayé.
     pub async fn copier(&self, service: &ObjectKey) -> Result<Vec<Fait>, Echec> {
-        self.copier_vers(service, |_| true).await
+        let r = self.copier_vers(service, |_| true).await;
+        // Une copie faite à la main n'est plus à réessayer.
+        self.horaires.revoir.notify_one();
+        r
     }
 
     /// De même, vers ceux de ses disques que `garder` retient.
@@ -328,6 +357,7 @@ impl Coffre {
         garder: impl Fn(&str) -> bool,
     ) -> Result<Vec<Fait>, Echec> {
         let _en_cours = self.entrer().await?;
+        let _occupe = self.occuper();
         let nom = format!("{}/{}", service.namespace, service.name);
         if nom == MACHINE {
             return Err(rien(format!(
@@ -359,6 +389,7 @@ impl Coffre {
     /// De même, vers ceux de ces disques que `garder` retient.
     async fn copier_etat_vers(&self, garder: impl Fn(&str) -> bool) -> Result<Vec<Fait>, Echec> {
         let _en_cours = self.entrer().await?;
+        let _occupe = self.occuper();
         let _tour = self.file("etat").lock_owned().await;
         if self.state.est_temoin() {
             return Err(rien(
@@ -382,7 +413,9 @@ impl Coffre {
     /// s'il a changé : remonté, il connaît alors tout ce que les services copiés
     /// connaissaient, et tous les disques où ils sont.
     pub async fn tout(&self, services: &[ObjectKey]) -> Vec<Value> {
-        self.enchainer(services, None, &mut |_| {}).await
+        let faits = self.enchainer(services, None, &mut |_| {}).await;
+        self.horaires.revoir.notify_one();
+        faits
     }
 
     /// [`Coffre::tout`], ou seulement ce que l'horaire demande : chaque service vers ses
@@ -391,10 +424,14 @@ impl Coffre {
     pub(super) async fn enchainer(
         &self,
         services: &[ObjectKey],
-        dus: Option<&Dus>,
+        dus: Option<(&Dus, Pourquoi)>,
         fini: &mut (dyn FnMut(&Dus) + Send),
     ) -> Vec<Value> {
         let _un_seul = self.horaires.passage.lock().await;
+        // D'un service à l'autre aussi.
+        let _occupe = self.occuper();
+        let (dus, pourquoi) = dus.unzip();
+        let encore = pourquoi == Some(Pourquoi::Encore);
         let pour_l_etat = dus.map(|d| self.vers_l_etat(d));
         let avec_etat = pour_l_etat.as_ref().is_none_or(|d| !d.is_empty());
         let garder = |d: &str| pour_l_etat.as_ref().is_none_or(|v| v.contains(d));
@@ -407,7 +444,11 @@ impl Coffre {
         for s in services {
             let nom = super::reprise::nom(s);
             let voulus = dus.map(|d| d.get(&nom));
-            let garder = |d: &str| voulus.is_none_or(|v| v.is_some_and(|v| v.contains_key(d)));
+            let garder = |d: &str| {
+                voulus.is_none_or(|v| v.is_some_and(|v| v.contains_key(d)))
+                    // Quelqu'un a pu la faire entre-temps.
+                    && (!encore || self.suivis.ratee(&nom, d).is_some())
+            };
             let r = self.copier_vers(s, garder).await;
             if let Some(Some(disques)) = voulus {
                 let arret = *self.arret.borrow();
@@ -508,7 +549,8 @@ impl Coffre {
                 None => Err(Echec::new(
                     "R1720",
                     format!("disque « {nom_disque} » : il n'est plus déclaré"),
-                )),
+                )
+                .fixe(true)),
                 Some(d) => {
                     self.suivis.commence(nom, nom_disque.as_str());
                     let r = tokio::select! {
@@ -796,7 +838,7 @@ impl Coffre {
         let fait = match enfant.suivre(fin, self.delais.export).await {
             Ok(fini) => {
                 alertes.extend(dites.try_iter().flatten());
-                finir(enfant, fini, &mut alertes).await
+                self.conclure(q, enfant, fini, &mut alertes).await
             }
             Err(e) => Err(e),
         };
@@ -977,7 +1019,7 @@ impl Coffre {
         let debut = Instant::now();
         let fait = tokio::time::timeout(*pause, copie).await;
         *pause = pause.saturating_sub(debut.elapsed());
-        fait.unwrap_or_else(|_| {
+        let fait = fait.unwrap_or_else(|_| {
             Err(Echec::new(
                 "R1723",
                 format!(
@@ -985,7 +1027,8 @@ impl Coffre {
                     duree(self.delais.arret)
                 ),
             ))
-        })
+        });
+        fait.map_err(|e| Echec { arrete: true, ..e })
     }
 
     /// Arrête le service si sa règle le veut, le copie, et le relance.
@@ -1061,7 +1104,28 @@ impl Coffre {
                 enfant.lire().await?
             }
         };
-        finir(enfant, fini, &mut alertes).await
+        self.conclure(q, enfant, fini, &mut alertes).await
+    }
+
+    /// Laisse sortir le processus ; `alertes` passe avant les siennes.
+    async fn conclure(
+        &self,
+        q: &Demande<'_>,
+        mut enfant: Enfant,
+        fini: Nouvelle,
+        alertes: &mut Vec<String>,
+    ) -> Result<Instantane, Echec> {
+        let Nouvelle::Fini(mut fini, place) = fini else {
+            return Err(refus(Ok(fini)));
+        };
+        enfant.sortir().await;
+        if let Some(place) = place {
+            let quand = super::etat::secondes(SystemTime::now());
+            self.suivis.relever(q.disque.name.as_str(), quand, place);
+        }
+        alertes.append(&mut fini.alertes);
+        fini.alertes = std::mem::take(alertes);
+        Ok(*fini)
     }
 
     fn prete(&self, s: &ServiceSpec) -> Result<String, Echec> {
@@ -1149,6 +1213,14 @@ impl Sauvegardes for Coffre {
 
     fn menage(&self) -> Vec<String> {
         self.menages.pannes(&self.noms_ici(), self.delais.menage)
+    }
+
+    fn problemes(&self) -> Vec<Value> {
+        Coffre::problemes(self)
+    }
+
+    fn occupation(&self) -> Option<&'static str> {
+        Coffre::occupation(self)
     }
 
     fn renouveler(&self) -> BoxFuture<'_, Result<String, String>> {
@@ -1331,21 +1403,6 @@ async fn ecrire_a_part<T: Send + 'static>(
     fil.spawn(move || drop(rendre.send(f(entree))))
         .map_err(|e| e.to_string())?;
     rendu.await.unwrap_or_else(|e| Err(e.to_string()))
-}
-
-/// Laisse sortir le processus ; `alertes` passe avant les siennes.
-async fn finir(
-    mut enfant: Enfant,
-    fini: Nouvelle,
-    alertes: &mut Vec<String>,
-) -> Result<Instantane, Echec> {
-    let Nouvelle::Fini(mut fini) = fini else {
-        return Err(refus(Ok(fini)));
-    };
-    enfant.sortir().await;
-    alertes.append(&mut fini.alertes);
-    fini.alertes = std::mem::take(alertes);
-    Ok(*fini)
 }
 
 /// Vrai si ce suivi sert encore.

@@ -2043,16 +2043,22 @@ impl Coffre {
     /// Où en sont les copies de chaque service qui en a, ou devrait en avoir.
     pub fn tableau(&self) -> Vec<Value> {
         let suivi = self.suivis.lire();
-        let voulues = self.horaires_voulus().unwrap_or_default();
+        let voulues = self.horaires_voulus();
         let quand = |service: &str, l: &mut Value| {
             for c in l["copies"].as_array_mut().into_iter().flatten() {
                 let disque = c["disque"].as_str().unwrap_or_default().to_owned();
-                let a_l_heure = voulues
-                    .get(service)
-                    .is_some_and(|d| d.contains_key(&disque));
+                // Placement pas encore connu : l'horaire ne l'est pas non plus, et rien ne dit
+                // qu'il n'y en a pas.
+                let Some(voulues) = &voulues else { continue };
+                let siens = voulues.get(service);
+                let a_l_heure = siens.is_some_and(|d| d.contains_key(&disque));
                 c["horaire"] = json!(a_l_heure);
                 match self.horaires.prevue(service, &disque).filter(|_| a_l_heure) {
                     Some(Prevue::A(t)) => c["prochaine"] = json!(t),
+                    Some(Prevue::Encore(t)) => {
+                        c["prochaine"] = json!(t);
+                        c["encore"] = json!(true);
+                    }
                     Some(Prevue::Verrouille) => c["verrouille"] = json!(true),
                     None => {}
                 }
@@ -2067,7 +2073,8 @@ impl Coffre {
         };
         let placement = self.state.placement(&state);
         let mut lignes = vec![];
-        let etat = voulues.get(MACHINE).map(|d| d.keys().cloned().collect());
+        let etat = voulues.as_ref().and_then(|v| v.get(MACHINE));
+        let etat = etat.map(|d| d.keys().cloned().collect());
         if suivi.contains_key(MACHINE) || etat.is_some() {
             let vide = BTreeMap::new();
             let copies = suivi.get(MACHINE).unwrap_or(&vide);

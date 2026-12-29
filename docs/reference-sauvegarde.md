@@ -49,6 +49,17 @@ L'horaire s'écrit dans un `disque`, ou dans `[sauvegarde]` d'un service : `heur
 - Écrire, changer ou remettre un horaire ne lance rien pour une heure déjà passée.
 - Changement d'heure : une copie par jour, même si 02:30 n'existe pas cette nuit-là ou existe deux
   fois. `toutes_les` se compte depuis minuit UTC.
+- Copie prévue ratée, et cause qui peut passer seule (disque débranché ou absent, dépôt verrouillé,
+  autre machine absente, réseau ou serveur muet) : nouvel essai après 15 min, 30 min, 1 h, puis toutes
+  les 2 h, jusqu'à l'heure suivante. `ruche sauvegarde` donne l'heure du prochain. Seul ce qui a manqué
+  est refait, et une copie lancée à la main entre-temps annule l'essai.
+- Un disque de cette machine qu'on remonte relance aussitôt les copies qui l'attendaient : le noyau
+  l'annonce. Un NAS ou un S3 qui revient attend le prochain essai.
+- Rien n'est réessayé si attendre n'y change rien : export en échec, droit refusé, clé refusée,
+  réglage à corriger, disque plein.
+- `arret = true` : Ruche ouvre le dépôt avant d'arrêter le service. Disque absent : le service ne s'arrête
+  pas. Si la copie échoue une fois le service arrêté, un seul nouvel essai peut l'arrêter encore avant
+  l'heure suivante.
 - Horloge de la machine corrigée : pas de copie en double si elle recule un peu, et pas d'attente si
   elle revient de loin.
 - Dans un cluster, chaque machine part avec un décalage à elle, 10 minutes au plus, toujours le même.
@@ -413,12 +424,24 @@ maison/site/web    -                              -
 - « Locale » : sur un disque de cette machine. « Ailleurs » : sur celui d'une autre machine, ou dans
   un stockage S3 ou un serveur NFS. Les disques ne sont pas lus : c'est ce que Ruche sait de ses dernières copies.
 - `⚠ incomplète`, `⚠ échec` : la dernière copie n'est pas sûre ; la ligne dit de quand date la
-  dernière bonne, et la suite dit pourquoi.
+  dernière bonne, et la suite dit pourquoi. « Nouvel essai » : Ruche recommencera seul à cette heure.
 - **`⚠ aucune sauvegarde`** : ce service a des données, et rien ne les copie. `ruche apply`
   (`W0245`) et `ruche status` le disent aussi. Déclarez un disque avec `defaut = true`, ou
   `[sauvegarde]` dans le service ; si ces données ne comptent pas, `ephemere = true` sur le volume.
 - Chacun voit les services qu'il peut lire ; l'état de Ruche, l'administrateur seulement.
   `--json` pour un script.
+- Au démarrage d'un cluster, une machine ne sait pas encore ce qu'elle fait tourner : elle ne dit alors
+  rien des horaires.
+
+Sous le tableau vient ce qui ne va pas, une ligne par problème et quoi faire :
+
+```console
+✗ maison/site/base : copies prévues manquées sur « coffre » (R1670) : 2 passages de suite, depuis le …
+  = aide : …
+```
+
+`ruche status`, `ruche doctor`, `ruche monitor` et les [alertes](guide-sante.md#être-prévenu-sur-son-téléphone)
+disent la même chose : [tous les codes](guide-sante.md#sauvegardes). Sans disque de sauvegarde, rien de tout cela.
 
 `sudo ruche sauvegarde lister base -n maison/site` relit les disques et donne le numéro, la date et
 la taille de chaque copie du service.
@@ -458,6 +481,9 @@ acceptez, avec les tailles, et demande de taper « accepter ») :
 sudo ruche sauvegarde accepter base -n maison/site
 sudo ruche sauvegarde accepter machine -n ruche       # l'état de Ruche
 ```
+
+Ce que vous avez accepté est retenu sur cette machine seulement. Après un `ruche restaurer --machine`, le
+serveur neuf l'a oublié : les mêmes alertes peuvent revenir, vérifiez et acceptez de nouveau.
 
 ### La corbeille
 
@@ -963,7 +989,7 @@ place : un disque peut arriver, ou partir, dans le même envoi que le service qu
 | `R1737` | `ruche.generation` est illisible, ou son numéro est absurde | si ce serveur n'a jamais été remonté ailleurs, effacer ce fichier du dépôt ; la copie suivante le refait |
 | `R1738` | le service a été relancé à la main : ses volumes ne sont pas remis | `ruche stop <service>`, puis relancer la même commande |
 | `R1739` | ce serveur porte une restauration abandonnée | `sudo ruche uninstall --effacer-donnees`, puis `sudo ruche install` |
-| `R1740` | le ménage attend : quelqu'un se sert du dépôt | rien : il réessaie |
+| `R1740` | quelque chose se sert du dépôt, ou une coupure y a laissé un verrou | rien : ménage et copies prévues réessaient seuls ; relancer une copie faite à la main ; voir [Un verrou ou un index abîmé](#un-verrou-ou-un-index-abîmé) |
 | `R1741` | le ménage refuse : quelque chose ne se lit pas, ou la date a sauté | voir [Quand le ménage refuse](#quand-le-ménage-refuse) |
 | `R1742` | l'autre machine, qui a le disque ou qui copie sur celui d'ici, ne répond pas ou plus | `ruche node` ; relancer, ou attendre la copie suivante : ce qui est arrivé ne sera pas renvoyé |
 | `R1743` | la clé d'accès du stockage S3 manque ou ne se lit pas | `ruche secret set <nom> -n plateforme`, sur une ligne : `identifiant:clé` |

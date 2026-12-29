@@ -50,6 +50,8 @@ const DITS: usize = 200;
 /// Blocs abîmés dits par ménage, tous services ensemble, et retenus une fois acceptés. Ce
 /// qui dépasse se dira une fois le reste réglé.
 const BLOCS: usize = 20_000;
+/// Dépôts dont les jours sont gardés, par nom de disque.
+const DEPOTS: usize = 8;
 
 /// Ce qu'il faut pour un ménage.
 #[derive(Debug, Serialize, Deserialize)]
@@ -244,15 +246,47 @@ struct Note {
     abimes: Vec<Abimee>,
     /// Blocs abîmés auxquels on a renoncé, par service.
     renonces: BTreeSet<(String, Empreinte)>,
-    /// Jours comptés, et le dépôt où ils l'ont été.
-    jours: (String, Calendrier),
+    /// Jours comptés dans chaque dépôt : deux disques peuvent porter ce nom tour à tour.
+    #[serde(deserialize_with = "relire_jours")]
+    jours: BTreeMap<String, Calendrier>,
     /// Petites copies acceptées, par service.
     acceptes: BTreeMap<String, u64>,
     /// Taille de la corbeille.
     corbeille: u64,
 }
 
+/// Avant, un seul dépôt : son identité, puis ses jours.
+fn relire_jours<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, Calendrier>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lus {
+        Tous(BTreeMap<String, Calendrier>),
+        Un(String, Calendrier),
+    }
+    Ok(match Lus::deserialize(d)? {
+        Lus::Tous(t) => t,
+        Lus::Un(depot, jours) => BTreeMap::from([(depot, jours)]),
+    })
+}
+
 impl Note {
+    /// Blocs auxquels on a renoncé, tels que le ménage les reçoit : ceux en trop seront
+    /// dits de nouveau.
+    fn envoyes(&self) -> BTreeSet<(String, Empreinte)> {
+        self.renonces.iter().take(BLOCS).cloned().collect()
+    }
+
+    /// Retient les jours de ce dépôt, et en oublie un autre s'il y en a trop : sa corbeille
+    /// attendra plus longtemps.
+    fn compter(&mut self, depot: &str, jours: Calendrier) {
+        if !self.jours.contains_key(depot) && self.jours.len() >= DEPOTS {
+            self.jours.pop_first();
+        }
+        self.jours.insert(depot.to_owned(), jours);
+    }
+
     /// Ce qu'il faut dire de chaque service, et que `accepter` lève. `copies` : les nommer.
     fn dites<'a>(
         &'a self,
@@ -474,9 +508,21 @@ impl Menages {
         toutes.map(|(s, dite)| (s.to_owned(), dite)).collect()
     }
 
-    /// Ce que `ruche status` dit de ces disques et de l'état de Ruche. Un dépôt occupé
-    /// l'est souvent un moment : il n'est dit que s'il l'est depuis `longtemps`.
+    /// Ce que `ruche status` dit de ces disques et de l'état de Ruche.
     pub(super) fn pannes(&self, disques: &BTreeSet<String>, longtemps: Duration) -> Vec<String> {
+        let toutes = self.arretes(disques, longtemps).into_iter();
+        toutes
+            .map(|(quoi, dit)| format!("{quoi} : {dit}"))
+            .collect()
+    }
+
+    /// De même : où, et ce qui s'y passe. Un dépôt occupé l'est souvent un moment : il
+    /// n'est dit que s'il l'est depuis `longtemps`.
+    pub(super) fn arretes(
+        &self,
+        disques: &BTreeSet<String>,
+        longtemps: Duration,
+    ) -> Vec<(String, String)> {
         let maintenant = secondes(SystemTime::now());
         let notes = tenir(&self.notes);
         let mut pannes = Vec::new();
@@ -484,10 +530,10 @@ impl Menages {
             let dure = maintenant.saturating_sub(n.depuis) >= longtemps.as_secs();
             let vaut = n.code.as_ref().is_some_and(|c| c != "R1740" || dure);
             if let Some(dit) = n.dit.as_ref().filter(|_| vaut) {
-                pannes.push(format!("ménage des copies sur « {d} » : {dit}"));
+                pannes.push((format!("ménage des copies sur « {d} »"), dit.clone()));
             }
             let siennes = n.dites(d, false).filter(|(s, _)| *s == MACHINE);
-            pannes.extend(siennes.map(|(_, dite)| format!("état de Ruche : {dite}")));
+            pannes.extend(siennes.map(|(_, dite)| ("état de Ruche".into(), dite)));
         }
         pannes
     }
@@ -568,7 +614,7 @@ impl Coffre {
         }
         let mut arret = self.arret.subscribe();
         let max = self.delais.menage_temps * 3;
-        let mut enfant = match self.ouvrir_menage(&d, tour).await {
+        let (mut enfant, depot) = match self.ouvrir_menage(&d, tour).await {
             Ok(Some(e)) => e,
             Ok(None) => return Fin::Faite,
             Err(e) => return self.menage_fini(nom, Err(e)),
@@ -578,7 +624,7 @@ impl Coffre {
                 match enfant.lire().await {
                     Ok(Nouvelle::Jours(jours)) => {
                         // Déjà dit au journal ; au pire la corbeille attend plus longtemps.
-                        let _ = self.menages.changer(nom, |n| n.jours.1 = jours);
+                        let _ = self.menages.changer(nom, |n| n.compter(&depot, jours));
                     }
                     Ok(Nouvelle::Menage(r)) => return Ok(*r),
                     r => return Err(refus(r)),
@@ -604,12 +650,13 @@ impl Coffre {
         }
     }
 
-    /// Ouvre le dépôt en service de cette machine. Rien s'il n'y en a pas encore.
+    /// Ouvre le dépôt en service de cette machine, et rend aussi son identité. Rien s'il
+    /// n'y en a pas encore.
     async fn ouvrir_menage(
         &self,
         d: &DisqueSpec,
         tour: super::service::Tour,
-    ) -> Result<Option<Enfant>, Echec> {
+    ) -> Result<Option<(Enfant, String)>, Echec> {
         super::serveur::copies_permises(&self.ici.local)?;
         let ici = self.ici_id()?;
         let acces = cle::acces(&self.keyring, ici).await;
@@ -667,22 +714,16 @@ impl Coffre {
         }
         // Un autre dépôt a une autre corbeille.
         let depot = fiche.id.unwrap_or_default();
-        let change = self.menages.changer(d.name.as_str(), |n| {
-            if n.jours.0 != depot {
-                n.jours = (depot, Calendrier::default());
-            }
-        });
-        change.map_err(interne)?;
-        let note = self.menages.note(d.name.as_str());
+        let mut note = self.menages.note(d.name.as_str());
         let ordre = Ordre::Menage(Menager {
             machine,
+            renonces: note.envoyes().into_iter().collect(),
             acceptes: note.acceptes.into_iter().collect(),
-            renonces: note.renonces.into_iter().take(BLOCS).collect(),
-            jours: note.jours.1,
+            jours: note.jours.remove(&depot).unwrap_or_default(),
             temps: self.delais.menage_temps,
         });
         e.dire(&ordre).await?;
-        Ok(Some(e))
+        Ok(Some((e, depot)))
     }
 
     /// Note ce qu'un ménage a donné, et le dit.
@@ -745,9 +786,9 @@ impl Coffre {
                 let accord = |p: &Petite| n.acceptes.get(&p.service).is_some_and(|a| vaut(a, p));
                 let reste = |p: &Petite| !accord(p);
                 n.petites = r.petites.into_iter().filter(reste).collect();
+                let renonces = n.envoyes();
                 n.abimes = r.abimes;
                 n.abimes.retain_mut(|a| {
-                    let renonces = &n.renonces;
                     a.blocs
                         .retain(|b| !renonces.contains(&(a.service.clone(), *b)));
                     !a.service.is_empty() && !a.blocs.is_empty()
@@ -809,6 +850,8 @@ impl Coffre {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     /// Chaque jour un peu moins : il reste toujours de la place, et même un disque presque
@@ -831,5 +874,49 @@ mod tests {
         }
         // Avec 15 % de libre, des Gio par jour.
         assert!(a_recrire(TOTAL / 100 * 15, TOTAL) > 3 << 30);
+    }
+
+    fn jours(compte: u32) -> Calendrier {
+        serde_json::from_value(json!({ "compte": compte })).unwrap()
+    }
+
+    /// Deux disques qui portent ce nom tour à tour gardent chacun leur compte. Celui d'avant
+    /// cette version, seul, est relu.
+    #[test]
+    fn each_repository_counts_its_own_days() {
+        let avant = json!({ "fini": 5, "jours": ["depot-a", { "compte": 12 }] });
+        let mut n: Note = serde_json::from_value(avant).unwrap();
+        assert_eq!((n.fini, &n.jours["depot-a"]), (5, &jours(12)));
+        n.compter("depot-b", jours(3));
+        n.compter("depot-a", jours(13));
+        let n: Note = serde_json::from_slice(&serde_json::to_vec(&n).unwrap()).unwrap();
+        assert_eq!(n.jours["depot-a"], jours(13));
+        assert_eq!(n.jours["depot-b"], jours(3));
+        // Jamais plus que quelques dépôts.
+        let mut n = n;
+        (0..20).for_each(|i| n.compter(&format!("neuf-{i}"), jours(i)));
+        assert_eq!(n.jours.len(), DEPOTS);
+        assert!(n.jours.contains_key("neuf-19"));
+        assert_eq!(
+            serde_json::from_value::<Note>(json!({}))
+                .unwrap()
+                .jours
+                .len(),
+            0
+        );
+    }
+
+    /// Au-delà de ce que le ménage reçoit, il ne sait pas qu'on y a renoncé : ce qu'il en
+    /// dit compte.
+    #[test]
+    fn only_what_was_sent_counts_as_given_up() {
+        let bloc = |n: usize| ("m/a".to_owned(), Empreinte::de(&n.to_le_bytes()));
+        let n = Note {
+            renonces: (0..BLOCS + 10).map(bloc).collect(),
+            ..Note::default()
+        };
+        let envoyes = n.envoyes();
+        assert_eq!(envoyes.len(), BLOCS);
+        assert!(envoyes.is_subset(&n.renonces));
     }
 }

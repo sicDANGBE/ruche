@@ -6,6 +6,7 @@
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use ruche_api::ApiClient;
 use ruche_cli::UpdateArgs;
@@ -24,6 +25,9 @@ const SOURCE: &str = "https://github.com/sicDANGBE/ruche/releases";
 const DOSSIER: &str = "/usr/local/bin/.ruche-update";
 /// Bien plus qu'un binaire, bien moins qu'une mémoire.
 pub const MAX: usize = 256 << 20;
+
+/// Attente de la fin d'une copie ou d'une restauration.
+const COPIE: Duration = Duration::from_secs(3600);
 
 /// Dossier provisoire, effacé quoi qu'il arrive.
 struct Provisoire(PathBuf);
@@ -179,6 +183,34 @@ pub fn poser(neuf: &Path, binaire: &[u8], v: Version) -> Result<(), String> {
     Ok(())
 }
 
+/// Laisse finir une copie ou une restauration : installer relance Ruche, et la couperait.
+/// Sans réponse, ou d'un Ruche qui n'en dit rien, il n'y a rien à attendre.
+async fn laisser_finir(api: &ApiClient) {
+    let debut = tokio::time::Instant::now();
+    let mut dit = false;
+    loop {
+        let r = api.request("GET", "/v1/status", None, &[]).await;
+        let Ok((200, b)) = r else { return };
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+        let quoi = match v["occupation"].as_str() {
+            Some("copie") => "une copie",
+            Some("restauration") => "une restauration",
+            _ => return,
+        };
+        if debut.elapsed() >= COPIE {
+            println!("⚠ {quoi} dure encore : elle est coupée. Une copie prévue repartira seule");
+            return;
+        }
+        if !dit {
+            println!(
+                "  {quoi} est en cours : attente de sa fin, 1 h au plus (Ctrl-C : rien n'a changé)"
+            );
+            dit = true;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 /// Ce que feront les autres machines d'un cluster, si celle-ci en est le maître.
 async fn suivantes(api: &ApiClient, v: Version) -> Option<String> {
     let r = api.request("GET", "/v1/noeuds", None, &[]).await;
@@ -258,6 +290,7 @@ pub async fn update(a: &UpdateArgs, socket: &Path) -> Result<(), String> {
     poser(&neuf, &binaire, cible)?;
     drop(binaire);
     println!("✓ téléchargé, signature vérifiée");
+    laisser_finir(&api).await;
 
     let mut install = Command::new(&neuf);
     install.arg("install");
