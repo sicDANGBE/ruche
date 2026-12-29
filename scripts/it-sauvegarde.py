@@ -2,6 +2,7 @@
 """La recette de la sauvegarde, vue de chaque machine. Lancé par it-sauvegarde.sh.
 
     images DOSSIER     sur l'hôte : télécharge les images des services
+    deux RUCHE         sur l'hôte, en root : deux serveurs reliés, l'un piraté puis perdu
     ancien             dans la première VM : services, données, copie
     neuf               dans la seconde : restauration, comparaison, relecture par restic
     registre DOSSIER   dans chaque VM : sert ces images (sans Internet ni limite de tirages)
@@ -14,11 +15,14 @@ import json
 import os
 import random
 import re
+import shlex
+import shutil
 import socket
 import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -114,6 +118,199 @@ def registre(dossier):
             pass
 
     http.server.ThreadingHTTPServer(("127.0.0.1", REGISTRE), R).serve_forever()
+
+
+# --- deux serveurs sur l'hôte, sans VM ni conteneurs ----------------------
+
+
+class Serveur:
+    """Un Ruche avec ses données ; les commandes sont celles du guide."""
+
+    def __init__(self, ruche, racine, nom):
+        self.ruche, self.data = ruche, f"{racine}/{nom}"
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            self.port = s.getsockname()[1]
+        dit = subprocess.run([ruche, "init", "--data", self.data], capture_output=True, text=True, check=True).stdout
+        self.parts = re.findall(r"part \d : (\S+)", dit)
+        self.demon = None
+
+    def allumer(self):
+        with open(f"{self.data}.log", "a", encoding="utf-8") as journal:
+            self.demon = subprocess.Popen(
+                [self.ruche, "--socket", f"{self.data}/api.sock", "server", "--sans-conteneurs", "--data", self.data,
+                 "--https", f"127.0.0.1:{self.port}", "--http", "127.0.0.1:0"],
+                stdout=subprocess.DEVNULL, stderr=journal,
+            )
+        patienter("démarrage", lambda: self.lancer("status").returncode == 0)
+
+    def couper(self):
+        """Coupure de courant."""
+        if self.demon:
+            self.demon.kill()
+            self.demon.wait()
+            self.demon = None
+
+    def lancer(self, commande, *lignes):
+        return subprocess.run(
+            [self.ruche, "--socket", f"{self.data}/api.sock", *shlex.split(commande)],
+            input="".join(f"{x}\n" for x in lignes), capture_output=True, text=True, check=False,
+        )
+
+    def taper(self, commande, *lignes, code=0):
+        """La commande, comme au clavier ; elle doit finir avec ce code."""
+        r = self.lancer(commande, *lignes)
+        print(f"{os.path.basename(self.data)}$ ruche {commande}\n{r.stdout}{r.stderr}", flush=True)
+        assert r.returncode == code, f"code {r.returncode}, attendu {code}"
+        return r.stdout + r.stderr
+
+    def declarer(self, texte):
+        f = f"{self.data}.toml"
+        with open(f, "w", encoding="utf-8") as o:
+            o.write('api = "ruche/v1"\n' + texte)
+        # Refusé tant que les machines ne se sont pas dit leur version.
+        patienter("déclaration", lambda: self.lancer(f"apply -f {f}").returncode == 0)
+
+
+def patienter(quoi, f, delai=60):
+    fin_a = time.time() + delai
+    while not f():
+        assert time.time() < fin_a, f"toujours pas : {quoi}"
+        time.sleep(0.2)
+
+
+def monter(racine, nom, options=()):
+    """Un disque à part, dans un fichier."""
+    image, ou = f"{racine}/{nom}.img", f"{racine}/{nom}"
+    os.mkdir(ou)
+    for c in (["truncate", "-s", "1G", image], ["mkfs.ext4", "-q", *options, image], ["mount", "-o", "loop", image, ou]):
+        subprocess.run(c, check=True)
+    return ou
+
+
+def deux(ruche):
+    """dsm01 copie aussi chez pc. Piraté, il perd tout ici ; puis il brûle."""
+    racine = tempfile.mkdtemp(prefix="ruche-deux.")
+    serveurs = []
+    try:
+        jouer(os.path.realpath(ruche), racine, serveurs)
+    except BaseException:
+        for s in serveurs:
+            print(f"--- journal de {s.data}")
+            print(subprocess.run(["tail", "-n", "40", f"{s.data}.log"], capture_output=True, text=True, check=False).stdout)
+        raise
+    finally:
+        for s in serveurs:
+            s.couper()
+        for nom in ("usb", "disque2", "donnees"):
+            subprocess.run(["umount", "-l", f"{racine}/{nom}"], stderr=subprocess.DEVNULL, check=False)
+        shutil.rmtree(racine)
+
+
+def jouer(ruche, racine, serveurs):
+    donnees = monter(racine, "donnees", ("-O", "encrypt"))
+    usb, disque2 = monter(racine, "usb"), monter(racine, "disque2")
+
+    def neuf_serveur(nom):
+        s = Serveur(ruche, donnees, nom)
+        serveurs.append(s)
+        return s
+
+    dsm01, pc = neuf_serveur("dsm01"), neuf_serveur("pc")
+    for s in (dsm01, pc):
+        s.allumer()
+    dsm01.taper(f"node add pc {pc.taper('node carte').split()[0]}")
+    pc.taper(f"join {dsm01.taper('node carte').split()[0]}")
+    patienter("machines reliées", lambda: pc.lancer("status").returncode == 0 and "pc" in dsm01.lancer("node").stdout)
+    for s in (dsm01, pc):
+        patienter("déverrouillage", lambda s=s: s.lancer("unlock", *dsm01.parts[:2]).returncode == 0)
+    nom = next(n["nom"] for n in json.loads(dsm01.lancer("node --json").stdout)["noeuds"] if n["ici"])
+
+    for disque, machine, dossier in (("coffre", nom, usb), ("chez-pc", "pc", disque2)):
+        dsm01.declarer(f'kind = "disque"\nname = "{disque}"\nnamespace = "plateforme"\ntype = "vm"\nmachine = "{machine}"\ndossier = "{dossier}"\nusage = "sauvegarde"\n')
+    dsm01.declarer('kind = "namespace"\nname = "maison"\nnamespace = "plateforme"\nregistres = ["127.0.0.1:1"]\n[images]\nniveau = "compat"\n')
+    service = f"""kind = "service"
+name = "photos"
+namespace = "maison"
+node = "{nom}"
+[image]
+ref = "127.0.0.1:1/x/y@sha256:{'0' * 64}"
+[resources]
+cpu = "1"
+memory = "64Mi"
+[probe]
+tcp = true
+port = 80
+[volumes.data]
+path = "/data"
+[sauvegarde]
+vers = ["coffre", "chez-pc"]
+"""
+    dsm01.declarer(service)
+    volume = f"{dsm01.data}/volumes/maison_photos/data"
+    os.makedirs(f"{volume}/2026")
+    alea = random.Random(18)
+    for i in range(200):
+        with open(f"{volume}/2026/{i}.jpg", "wb") as f:
+            f.write(alea.randbytes(alea.randrange(100_000)))
+    # Root des conteneurs du premier projet.
+    base = 165536
+    subprocess.run(["chown", "-R", f"{base + 1000}:{base + 1000}", volume], check=True)
+    avant = releve(volume, base)
+
+    print("=== copie sur le disque de pc")
+    assert "R1745" in dsm01.taper("sauvegarde lancer", code=1), "pc n'a encore rien confirmé"
+    patienter("disque connu de pc", lambda: "chez-pc" in pc.lancer("disque").stdout)
+    pc.taper("disque accepter chez-pc")
+    dit = dsm01.taper("sauvegarde lancer")
+    assert "✓ maison/photos → chez-pc" in dit and "✗" not in dit, dit
+    time.sleep(1.1)
+    date = time.strftime("%Y-%m-%d %H:%M:%S")
+    time.sleep(1.1)
+
+    print("=== dsm01 est piraté : tout y est effacé, et une copie du désastre part chez pc")
+    for d in (volume, usb):
+        for n in os.listdir(d):
+            subprocess.run(["rm", "-rf", f"{d}/{n}"], check=True)
+    with open(f"{volume}/RANCON.txt", "w", encoding="utf-8") as f:
+        f.write("payez")
+    dit = dsm01.taper("sauvegarde lancer photos -n maison", code=1)
+    assert "✓ maison/photos → chez-pc" in dit, dit
+    dsm01.taper("sauvegarde lister photos -n maison")
+    dsm01.taper(f'restaurer photos -n maison --depuis chez-pc --avant "{date}"', "restaurer")
+    pareil("photos d'avant le piratage", avant, releve(volume, base))
+
+    print("=== assaini, il repart dans un dépôt neuf")
+    pc.taper(f"disque mettre-de-cote {disque2}/machine-1-1")
+    for s in (pc, dsm01):
+        s.taper("disque accepter chez-pc")
+    dsm01.taper("disque accepter coffre")
+    dit = dsm01.taper("sauvegarde lancer")
+    assert "✗" not in dit, dit
+
+    print("=== dsm01 brûle, avec son disque ; pc rend ses copies")
+    dsm01.couper()
+    subprocess.run(["rm", "-rf", dsm01.data, f"{usb}/machine-1-1"], check=True)
+    rendu = f"{donnees}/rendu"
+    pc.taper(f"disque rendre {disque2}/machine-1-1 --vers {rendu}")
+
+    print("=== pc vit : il garde l'état du cluster, et inscrit le serveur neuf")
+    neuf = neuf_serveur("neuf")
+    commande = f"restaurer --machine --data {neuf.data} --depuis {rendu}"
+    reponses = (dsm01.parts[0], dsm01.parts[2], nom)
+    assert "R1733" in neuf.taper(commande, *reponses, code=1)
+    # Il faut une minute à pc pour être sûr que le maître ne répond plus.
+    patienter("pc maître", lambda: pc.lancer("node sauver", "pc", *dsm01.parts[:2]).returncode == 0, 120)
+    neuf.allumer()
+    pc.taper(f"node add neuf {neuf.taper('node carte').split()[0]}")
+    neuf.taper(f"join {pc.taper('node carte').split()[0]}")
+    patienter("neuf déverrouillé", lambda: neuf.lancer("unlock", *dsm01.parts[:2]).returncode == 0)
+
+    print("=== photos lui est donné, puis ses données reviennent")
+    pc.declarer(service.replace(f'node = "{nom}"', 'node = "neuf"').replace('"coffre", ', ""))
+    neuf.taper(commande, *reponses)
+    pareil("photos sur le serveur neuf", avant, releve(f"{neuf.data}/volumes/maison_photos/data", base))
+    dit = neuf.taper("sauvegarde lancer")
+    assert "✓ maison/photos → chez-pc" in dit and "✗" not in dit, dit
 
 
 # --- dans les VM ----------------------------------------------------------
@@ -284,9 +481,9 @@ def pareil(quoi, avant, apres):
         print(f"✓ {quoi}")
         return
     if isinstance(avant, dict):
-        for k in sorted(set(avant) | set(apres)):
-            if avant.get(k) != apres.get(k):
-                print(f"  {k!r}\n    avant : {avant.get(k)}\n    après : {apres.get(k)}")
+        change = [k for k in sorted(set(avant) | set(apres)) if avant.get(k) != apres.get(k)]
+        for k in change[:10]:
+            print(f"  {k!r}\n    avant : {avant.get(k)}\n    après : {apres.get(k)}")
     raise AssertionError(f"{quoi} : différent\n{str(avant)[:2000]}\n---\n{str(apres)[:2000]}")
 
 
@@ -469,6 +666,8 @@ def neuf():
 if __name__ == "__main__":
     if sys.argv[1] == "images":
         telecharger(sys.argv[2])
+    elif sys.argv[1] == "deux":
+        deux(sys.argv[2])
     elif sys.argv[1] == "registre":
         registre(sys.argv[2])
     else:

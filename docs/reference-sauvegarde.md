@@ -189,7 +189,17 @@ La commande refuse tant qu'une machine s'en sert.
 Une machine qui dit « attendez » sans jamais répondre est abandonnée au bout de 30 minutes (`R1742`) : les
 autres copies passent.
 
-**La machine des services est perdue**, ou sortie du cluster. Sur celle qui a le disque :
+**Le débit.** Sans réglage, Ruche mesure ce que le lien porte, puis envoie à la moitié. Pour mesurer, un
+paquet de 16 Mio part à pleine vitesse, toutes les 10 minutes au plus. `debit_max = "5Mi"` dans le disque
+fixe la limite, sans mesure. Une restauration n'est pas freinée.
+
+**Le lien se coupe.** Ruche le rouvre et continue pendant quelques minutes. Au-delà, la copie échoue
+(`R1742`) et n'est jamais dite faite. La suivante ne renvoie pas ce qui est arrivé, à 5 minutes de
+travail près. Les deux machines doivent avoir un Ruche qui sait faire : sinon `R1742` le dit.
+
+#### La machine des services est perdue
+
+Ou sortie du cluster. Sur celle qui a le disque :
 
 ```sh
 sudo ruche disque rendre /mnt/disque2/machine-2-1 --vers /mnt/usb/perdu     # --avant, au besoin
@@ -201,19 +211,27 @@ Le dépôt rendu, `/mnt/usb/perdu/machine-2-1`, est ordinaire : portez le dossie
 d'une seconde copie, et le dépôt d'origine ne change pas. Les fichiers portent leur date d'arrivée,
 dont `--avant` se sert : si vous déplacez un dépôt vous-même, employez `cp -a`.
 
+**Celle qui a le disque, ou une autre, marche encore ?** Elle garde l'état du cluster : `--cluster-perdu` est
+refusé (`R1712`). Le serveur neuf vient dans ce cluster :
+
+1. Si la machine perdue était le maître et que personne ne l'a remplacé, sur une machine de confiance qui
+   reste : [`sudo ruche node sauver`](guide-cluster.md#les-autres-machines-sont-perdues-pour-de-bon). Il
+   refuse (`R1525`) pendant la première minute. Sinon : `sudo ruche node evict <la perdue>`.
+2. [Inscrivez le serveur neuf](guide-cluster.md#relier-à-la-main), puis déverrouillez-le.
+3. Dans chaque service à reprendre, mettez `node = "<le neuf>"`, retirez de `vers` le disque perdu, puis
+   `ruche apply`.
+4. Sur le neuf, sans autre option : `sudo ruche restaurer --machine --depuis /mnt/usb/perdu`.
+
+**Il ne reste qu'un témoin ?** Il n'ouvre pas les secrets et ne peut pas refaire le cluster. Arrêtez-y Ruche
+(`sudo systemctl stop ruche`), remontez le serveur neuf avec `--cluster-perdu`, puis relancez Ruche sur le
+témoin, [inscrivez-le de nouveau](guide-cluster.md#les-autres-machines-sont-perdues-pour-de-bon), et
+`sudo ruche disque accepter` y rouvre son disque.
+
 - **Remonté ainsi**, le serveur neuf ne marque que la copie rendue, pas le dépôt d'origine : l'ancien, s'il se
   rallume, y copie encore. Éteignez-le pour de bon.
 - **Exclue du cluster**, une machine ne vient plus : son dossier et sa corbeille restent sur ce disque sans
   fin, à effacer à la main. Admise à nouveau, elle reçoit un autre numéro et ne voit plus ses anciennes
   copies : seul `ruche disque rendre` les donne.
-
-**Le débit.** Sans réglage, Ruche mesure ce que le lien porte, puis envoie à la moitié. Pour mesurer, un
-paquet de 16 Mio part à pleine vitesse, toutes les 10 minutes au plus. `debit_max = "5Mi"` dans le disque
-fixe la limite, sans mesure. Une restauration n'est pas freinée.
-
-**Le lien se coupe.** Ruche le rouvre et continue pendant quelques minutes. Au-delà, la copie échoue
-(`R1742`) et n'est jamais dite faite. La suivante ne renvoie pas ce qui est arrivé, à 5 minutes de
-travail près. Les deux machines doivent avoir un Ruche qui sait faire : sinon `R1742` le dit.
 
 ### Dans un stockage S3
 

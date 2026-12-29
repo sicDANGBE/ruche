@@ -175,7 +175,8 @@ vers = ["coffre"]
 toutes_les = "1h"
 ```
 
-- `sudo ruche sauvegarde` donne la date de la prochaine copie, ou dit qu'il n'y a pas d'horaire.
+- `sudo ruche sauvegarde` donne la date de la prochaine copie, au fuseau du serveur, ou
+  dit qu'il n'y a pas d'horaire.
 - Machine éteinte à l'heure dite : une seule copie, 5 minutes après son retour. Ruche verrouillé :
   elle attend `sudo ruche unlock`, et `ruche sauvegarde` le dit.
 - Disque débranché, dépôt occupé, autre machine ou serveur absent : Ruche réessaie seul après 15 min,
@@ -320,6 +321,9 @@ les mêmes. Vous retrouvez l'état de la dernière copie.
 [la commande](reference-sauvegarde.md#depuis-un-stockage-s3). De même avec un NAS en NFS, sans clé d'accès :
 [la commande](reference-sauvegarde.md#depuis-un-serveur-nfs).
 
+**Vos copies sont chez une autre machine reliée** : elle les rend dans un dossier, avec `ruche disque rendre` :
+[la marche à suivre](reference-sauvegarde.md#la-machine-des-services-est-perdue).
+
 **Sans Ruche**, sur n'importe quelle machine Linux : les copies sont au format de
 [restic](https://restic.net). Avec le programme `ruche`, sans l'installer, et le dossier
 `machine-…` du disque :
@@ -378,4 +382,4 @@ mesure ne prouve pas qu'un disque est sain.
 
 **Essayé, et pas essayé** : à chaque changement de Ruche, une machine est détruite puis remontée depuis son
 disque, avec PostgreSQL 18, Redis, des fichiers de toutes sortes et une image `local/…`, et tout est
-comparé. Pas essayés : un vrai PeerTube, `demarrer_apres` avec une vraie application, MySQL et MariaDB, des volumes de plusieurs centaines de Go.
+comparé. Un serveur est aussi effacé par un faux pirate, puis perdu : ses fichiers reviennent de l'autre machine. Pas essayés : un vrai PeerTube, `demarrer_apres` avec une vraie application, MySQL et MariaDB, des volumes de plusieurs centaines de Go.

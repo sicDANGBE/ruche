@@ -2,7 +2,7 @@
 //! il ne parle que par les connexions que Ruche lui donne.
 
 #[path = "../../../ruche-coffre/tests/faux_s3/mod.rs"]
-mod faux_s3;
+pub mod faux_s3;
 
 use faux_s3::{CLE, SECRET};
 

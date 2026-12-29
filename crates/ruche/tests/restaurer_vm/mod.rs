@@ -2,6 +2,7 @@
 //! démon tué en route. Lancé dans la VM avec `coffre_vm`.
 
 mod nfs;
+mod recette;
 mod s3;
 mod serveur;
 
@@ -374,17 +375,22 @@ fn image_postgres(reg: &TestRegistry) -> String {
     format!("{}/test/postgres@{m}", reg.registry())
 }
 
+/// Un service PostgreSQL, réglé comme dans le guide.
+fn postgres(reg: &TestRegistry) -> String {
+    let export = r#"["bash", "-o", "pipefail", "-c", "pg_dumpall -U postgres --clean --if-exists --restrict-key=ruche | grep -vE '^(CREATE|ALTER|DROP) ROLE (IF EXISTS )?postgres( |;)'"]"#;
+    format!(
+        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"base\"\nnamespace = \"maison/site\"\nports = [5432]\n[image]\nref = \"{}\"\n[resources]\ncpu = \"2\"\nmemory = \"512Mi\"\n[probe]\ntcp = true\nport = 5432\nstart_period = \"5m\"\n[env]\nPOSTGRES_HOST_AUTH_METHOD = \"trust\"\nPOSTGRES_DB = \"app\"\nPGDATA = \"/var/lib/postgresql/data/pgdata\"\n[volumes.data]\npath = \"/var/lib/postgresql/data\"\n[load]\ncommand = [\"psql\", \"-U\", \"postgres\", \"-d\", \"postgres\", \"-v\", \"ON_ERROR_STOP=1\"]\n[sauvegarde]\nvers = [\"coffre\"]\nexport = {export}\n",
+        image_postgres(reg)
+    )
+}
+
 /// Une vraie base, créée par `POSTGRES_DB` : rechargée à part, comparée, échangée.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root, cgroup v2, ext4 encrypt, image : lancé dans la VM (RUCHE_IT=1, RUCHE_POSTGRES)"]
 async fn postgres_comes_back_identical() {
     let reg = TestRegistry::start().await;
     let e = Essai::avec(&reg, ext4_de("3G")).await;
-    let export = r#"["bash", "-o", "pipefail", "-c", "pg_dumpall -U postgres --clean --if-exists --restrict-key=ruche | grep -vE '^(CREATE|ALTER|DROP) ROLE (IF EXISTS )?postgres( |;)'"]"#;
-    e.appliquer(&format!(
-        "api = \"ruche/v1\"\nkind = \"service\"\nname = \"base\"\nnamespace = \"maison/site\"\nports = [5432]\n[image]\nref = \"{}\"\n[resources]\ncpu = \"2\"\nmemory = \"512Mi\"\n[probe]\ntcp = true\nport = 5432\nstart_period = \"5m\"\n[env]\nPOSTGRES_HOST_AUTH_METHOD = \"trust\"\nPOSTGRES_DB = \"app\"\nPGDATA = \"/var/lib/postgresql/data/pgdata\"\n[volumes.data]\npath = \"/var/lib/postgresql/data\"\n[load]\ncommand = [\"psql\", \"-U\", \"postgres\", \"-d\", \"postgres\", \"-v\", \"ON_ERROR_STOP=1\"]\n[sauvegarde]\nvers = [\"coffre\"]\nexport = {export}\n",
-        image_postgres(&reg)
-    ));
+    e.appliquer(&postgres(&reg));
     let prete = || {
         let debut = Instant::now();
         loop {
