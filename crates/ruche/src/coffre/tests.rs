@@ -150,6 +150,8 @@ struct Faux {
     exports: AtomicUsize,
     /// Place libre annoncée ; 0 : beaucoup.
     libre: AtomicU64,
+    /// Taille du disque ; 0 : inconnue.
+    taille: AtomicU64,
     /// Mémoire disponible, sur 1000 ; 0 : inconnue.
     memoire: AtomicU64,
     /// Instances lancées à part.
@@ -323,6 +325,11 @@ impl Hote for Arc<Faux> {
             0 => u64::MAX,
             n => n,
         })
+    }
+
+    fn disque(&self) -> Option<(u64, u64)> {
+        let taille = self.taille.load(SeqCst);
+        (taille > 0).then(|| (self.libre().unwrap(), taille))
     }
 
     fn memoire(&self) -> Option<(u64, u64)> {

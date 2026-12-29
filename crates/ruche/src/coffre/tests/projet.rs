@@ -178,6 +178,10 @@ async fn project_trial_needs_room_first() {
     // Assez pour chacun, pas pour les deux.
     e.hote.libre.store(100 << 20, SeqCst);
     reporte(&e.relancer().await, "pas assez de place");
+    // Tout tiendrait, sans rien laisser aux services qui tournent.
+    e.hote.taille.store(100 << 30, SeqCst);
+    e.hote.libre.store((10 << 30) + (100 << 20), SeqCst);
+    reporte(&e.relancer().await, "pas assez de place");
     assert_eq!(e.hote.a_part.load(SeqCst), 0);
     assert!(e.coffre.projets_essayes().is_empty() && e.vus().is_empty());
     e.hote.libre.store(1 << 40, SeqCst);

@@ -89,6 +89,8 @@ pub enum Usage {
     Relire,
     /// Relire un dépôt, sans rien y changer.
     Lire,
+    /// De même, pour un essai de restauration, qui cède à tout le reste.
+    Essayer,
     /// Relire un dépôt, et rendre une copie dans des volumes neufs.
     Rendre,
     /// Relire un dépôt, et finir de rendre une copie à un service qui tourne.
@@ -153,6 +155,8 @@ pub enum But {
     Menage,
     /// Relire.
     Lire,
+    /// Relire pour un essai de restauration : cette lecture ne retient rien.
+    Essayer,
     /// Relire le dépôt tel qu'il était à cette heure, en secondes Unix.
     Avant(u64),
 }
@@ -254,6 +258,7 @@ impl Mission {
             // Celui où elle va dit encore, une fois ouvert, s'il a été repris ailleurs.
             Usage::Recevoir(But::Copier) => self.disque.ouvrir(&self.a_part()),
             Usage::Lire
+            | Usage::Essayer
             | Usage::Relire
             | Usage::Rendre
             | Usage::Suivre

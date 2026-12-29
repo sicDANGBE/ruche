@@ -840,7 +840,7 @@ impl Coffre {
             }
         };
         let mut e = tokio::select! {
-            r = self.relire(&depuis, Usage::Lire, vec![], None) => r?,
+            r = self.relire(&depuis, Usage::Essayer, vec![], None) => r?,
             pourquoi = ceder() => return Err(pourquoi),
         };
         let mener = async {

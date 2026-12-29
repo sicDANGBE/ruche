@@ -59,14 +59,19 @@ const AVANT_COPIE_MAX: i64 = 3600;
 const POLI: usize = 3;
 /// Un dixième de la mémoire de la machine doit rester libre.
 const MEMOIRE: u64 = 10;
-/// Entre deux regards sur la mémoire pendant un essai.
+/// De même pour le disque des volumes, sans dépasser cette taille.
+const DISQUE: u64 = 10;
+const DISQUE_MAX: u64 = 20 << 30;
+/// Entre deux regards sur la mémoire et le disque pendant un essai.
 const REGARD: Duration = Duration::from_secs(2);
-/// Durée au plus : `[load]` ou `export` ne finissent pas.
-const MAX: Duration = Duration::from_secs(24 * 3600);
 /// Temps laissé à un essai coupé pour tout rendre, avant une restauration.
 const RENDRE: Duration = Duration::from_secs(60);
 
 const MEMOIRE_PRISE: &str = "il ne resterait pas 10 % de la mémoire libre";
+const DISQUE_PRIS: &str =
+    "il ne resterait pas assez de place libre sur le disque pour les services";
+const PAS_FINI: &str = "il n'était pas fini après 24 h";
+const TOMBE: &str = "Ruche s'est arrêté pendant l'essai précédent";
 const PASSE_AVANT: &str = "une copie ou une restauration passe avant";
 
 /// Ce qu'un essai a donné.
@@ -76,6 +81,13 @@ pub enum Resultat {
     Identique,
     /// Rechargée, mais son export n'est plus le même. Aucune donnée : des nombres.
     Different {
+        /// Dans la copie.
+        avant: Mesure,
+        /// Une fois rechargée.
+        apres: Mesure,
+    },
+    /// Rechargée, mais son export change à chaque fois : rien à en conclure.
+    Incomparable {
         /// Dans la copie.
         avant: Mesure,
         /// Une fois rechargée.
@@ -110,7 +122,8 @@ pub struct Essai {
 
 impl Resultat {
     fn ecart(&self) -> Option<String> {
-        let Resultat::Different { avant, apres } = self else {
+        let (Resultat::Different { avant, apres } | Resultat::Incomparable { avant, apres }) = self
+        else {
             return None;
         };
         let lignes = match (avant.lignes, apres.lignes) {
@@ -150,7 +163,7 @@ impl Essai {
     /// Vrai si la copie ne vaut peut-être rien.
     fn mauvais(&self) -> bool {
         match self.resultat {
-            Resultat::Identique | Resultat::Reporte(_) => false,
+            Resultat::Identique | Resultat::Incomparable { .. } | Resultat::Reporte(_) => false,
             Resultat::Different { .. } => self.explique.is_none(),
             Resultat::Echec(_) => true,
         }
@@ -164,6 +177,10 @@ impl Essai {
                 Some(e) => Some(e.clone()),
                 None => self.resultat.ecart(),
             },
+            Resultat::Incomparable { .. } => {
+                let dits = [self.explique.clone(), self.resultat.ecart()];
+                Some(dits.into_iter().flatten().collect::<Vec<_>>().join(" ; "))
+            }
             Resultat::Echec(e) | Resultat::Reporte(e) => Some(e.clone()),
         }
     }
@@ -181,6 +198,7 @@ impl Essai {
             "resultat": match self.resultat {
                 Resultat::Identique => "identique",
                 Resultat::Different { .. } => "different",
+                Resultat::Incomparable { .. } => "incomparable",
                 Resultat::Echec(_) => "echec",
                 Resultat::Reporte(_) => "reporte",
             },
@@ -201,6 +219,12 @@ struct Histoire {
     encore: Option<i64>,
     /// Reports de suite.
     fois: usize,
+    /// Un essai du calendrier est en cours. Encore vrai au départ : Ruche est tombé.
+    #[serde(default)]
+    commence: bool,
+    /// Ses fichiers sont réparés : à essayer de nouveau.
+    #[serde(default)]
+    refaire: bool,
     essais: Vec<Essai>,
     /// Ce que ses restaurations et ses essais ont pris de temps.
     #[serde(default)]
@@ -213,13 +237,24 @@ impl Histoire {
         self.compte = maintenant;
         self.encore = None;
         self.fois = 0;
+        self.commence = false;
+        self.refaire = false;
+    }
+
+    /// L'essai du moment que cette heure fixe reste à faire.
+    fn du(&self, maintenant: i64, service: &str) -> bool {
+        self.refaire || self.compte < moment(service, maintenant)
     }
 
     fn noter(&mut self, e: Essai, maintenant: i64) {
         if e.est_reporte() {
-            let attente = ATTENTES[self.fois.min(ATTENTES.len() - 1)];
+            let attente = match &e.resultat {
+                Resultat::Reporte(r) if r == PAS_FINI => JOUR,
+                _ => ATTENTES[self.fois.min(ATTENTES.len() - 1)],
+            };
             self.encore = Some(maintenant + attente);
             self.fois += 1;
+            self.commence = false;
             // Une suite de reports n'en laisse qu'un.
             if self.essais.last().is_some_and(Essai::est_reporte) {
                 self.essais.pop();
@@ -401,13 +436,16 @@ impl Essais {
     fn regarder(&self, service: &str, maintenant: i64) -> Quand {
         self.changer(service, maintenant, |h| {
             // L'heure a reculé : ne pas attendre qu'elle y revienne.
-            if std::mem::take(&mut h.hors) || h.compte > maintenant {
+            if std::mem::take(&mut h.hors) || h.compte > maintenant || h.compte == 0 {
                 h.compte = maintenant;
+            }
+            if h.commence {
+                h.noter(Essai::reporte(service, maintenant, TOMBE), maintenant);
             }
             h.encore = h.encore.map(|e| e.min(maintenant + JOUR));
             let moment = moment(service, maintenant);
             match h.encore {
-                _ if h.compte >= moment => Quand::A(moment + SEMAINE),
+                _ if !h.du(maintenant, service) => Quand::A(moment + SEMAINE),
                 Some(e) if e > maintenant => Quand::A(e),
                 _ => Quand::Du(moment),
             }
@@ -416,7 +454,7 @@ impl Essais {
 
     /// Ses fichiers sont réparés : à essayer de nouveau, sans attendre une semaine.
     pub(super) fn refaire(&self, service: &str) {
-        self.changer(service, 0, |h| h.compte = 0);
+        self.changer(service, 0, |h| h.refaire = true);
         self.revoir.notify_one();
     }
 
@@ -490,12 +528,12 @@ impl Essais {
                     continue;
                 };
                 let raison = e.raison().unwrap_or_default();
-                let prise = ruche_core::utc(e.prise * 1000);
-                let un = (
-                    service.clone(),
-                    d.to_string(),
-                    format!("copie du {prise} : {raison}"),
-                );
+                // Rien n'a pu en être lu : aucune date à donner.
+                let detail = match e.prise {
+                    0 => raison,
+                    t => format!("copie du {} : {raison}", ruche_core::utc(t * 1000)),
+                };
+                let un = (service.clone(), d.to_string(), detail);
                 match e.resultat {
                     Resultat::Echec(_) => s.echecs.push(un),
                     _ => s.differents.push(un),
@@ -565,14 +603,16 @@ fn fichiers_json(disque: &str, e: &EssaiFichiers) -> Value {
 
 /// Vrai si un autre disque peut servir à la place.
 fn absent(e: &Echec) -> bool {
-    let codes = ["R1703", "R1720", "R1721", "R1740", "R1742"];
+    let codes = [
+        "R1703", "R1720", "R1721", "R1740", "R1742", "R1743", "R1745",
+    ];
     codes.contains(&e.code.as_str())
 }
 
 /// Le verdict d'un essai mené au bout.
 fn juger(r: Rechargee) -> (Resultat, Option<String>) {
-    let (apres, change) = match r.controle {
-        Recontrole::Fait { apres, change } => (apres, change),
+    let (apres, encore) = match r.controle {
+        Recontrole::Fait { apres, encore } => (apres, encore),
         Recontrole::Rate(e) => return (Resultat::Echec(e.to_string()), None),
         Recontrole::Sans => {
             return (
@@ -585,14 +625,25 @@ fn juger(r: Rechargee) -> (Resultat, Option<String>) {
     if apres.pareille(&avant) {
         return (Resultat::Identique, None);
     }
-    let explique = if apres.memes_lignes(&avant) {
-        Some("les mêmes lignes, dans un autre ordre".into())
-    } else if change && avant.octets.abs_diff(apres.octets) <= avant.octets / 10 {
-        Some("son export change à chaque fois, même sans rien toucher : la comparaison ne dit rien de plus".into())
-    } else {
-        None
-    };
-    (Resultat::Different { avant, apres }, explique)
+    if apres.memes_lignes(&avant) {
+        let explique = "les mêmes lignes, dans un autre ordre".into();
+        return (Resultat::Different { avant, apres }, Some(explique));
+    }
+    if encore.is_some_and(|e| !e.pareille(&apres) && dans_le_bruit(&avant, &apres, &e)) {
+        let explique = "son export change à chaque fois, même sans rien toucher : impossible de dire si tout y est".into();
+        return (Resultat::Incomparable { avant, apres }, Some(explique));
+    }
+    (Resultat::Different { avant, apres }, None)
+}
+
+/// Vrai si la copie ne s'écarte pas plus de la base rechargée que deux exports de suite de
+/// celle-ci entre eux. Ceux-ci ne montrent qu'un hasard parmi d'autres, d'où le facteur ; et
+/// une date n'a pas toujours la même longueur.
+fn dans_le_bruit(avant: &Mesure, apres: &Mesure, encore: &Mesure) -> bool {
+    let lignes = apres.lignes.abs_diff(encore.lignes);
+    let octets = apres.octets.abs_diff(encore.octets);
+    avant.lignes.abs_diff(apres.lignes) <= 4 * lignes
+        && avant.octets.abs_diff(apres.octets) <= 4 * octets + 64 + avant.octets / 100
 }
 
 impl Coffre {
@@ -722,9 +773,10 @@ impl Coffre {
         }
         let reporter = |raison: String| {
             ruche_journal::info!("{service} : essai de restauration reporté : {raison}");
+            // Il a peut-être duré des heures : l'attente commence maintenant.
+            let fin = horloge.maintenant();
             let e = Essai::reporte(&service, maintenant, raison);
-            let noter = |h: &mut Histoire| h.noter(e, maintenant);
-            self.essais.changer(&service, maintenant, noter);
+            self.essais.changer(&service, fin, |h| h.noter(e, fin));
         };
         let limite = match sujet.base {
             true => self.service(k).map_or(0, |s| s.resources.memory.0),
@@ -744,23 +796,23 @@ impl Coffre {
         if let Err(e) = audit.commit(entree).await {
             return reporter(format!("il n'a pas pu être inscrit dans l'audit : {e}"));
         }
-        if !sujet.base {
+        // S'il fait tomber la machine, il ne recommence pas dès son retour.
+        self.essais
+            .changer(&service, maintenant, |h| h.commence = true);
+        let pourquoi = if sujet.base {
+            let r = self.essayer_base(k, None, maintenant).await;
+            r.map_or_else(|e| Some(e.texte), |e| e.raison())
+        } else {
             // Coupé en route, il ne reprend que ce qui n'a pas été essayé cette semaine.
             let debut = moment(&service, maintenant);
             let r = self.comparer_fichiers(k, None, Some(debut), maintenant);
-            if let Err(e) = r.await {
-                reporter(e.texte);
-            }
-            return;
-        }
-        match self.essayer_base(k, None, maintenant).await {
-            // `essayer_base` ne note que ce qui a été mené au bout.
-            Ok(e) => {
-                if let Resultat::Reporte(r) = e.resultat {
-                    reporter(r);
-                }
-            }
-            Err(e) => reporter(e.texte),
+            r.await.err().map(|e| e.texte)
+        };
+        // Seul ce qui a été mené au bout est déjà noté. Le reste attend, quelle qu'en soit la
+        // raison : sinon, il recommencerait aussitôt, sans fin.
+        let h = self.essais.lire(&service);
+        if h.commence || h.du(maintenant, &service) {
+            reporter(pourquoi.unwrap_or_else(|| "il n'a rien donné".into()));
         }
     }
 
@@ -781,7 +833,23 @@ impl Coffre {
         if self.a_venir() > 0 {
             return Some("une restauration n'a pas fini de rendre ses fichiers");
         }
-        self.memoire_basse(limite).then_some(MEMOIRE_PRISE)
+        self.a_l_etroit(limite)
+    }
+
+    /// Ce qui manquerait aux services, `memoire` prise.
+    fn a_l_etroit(&self, memoire: u64) -> Option<&'static str> {
+        if self.memoire_basse(memoire) {
+            return Some(MEMOIRE_PRISE);
+        }
+        let (libre, _) = self.hote.disque()?;
+        (libre < self.place_gardee()).then_some(DISQUE_PRIS)
+    }
+
+    /// Place qu'un essai laisse libre sur le disque des volumes : une base en service qui ne
+    /// peut plus écrire s'arrête.
+    pub(super) fn place_gardee(&self) -> u64 {
+        let taille = self.hote.disque().map_or(0, |(_, t)| t);
+        (taille / DISQUE).min(DISQUE_MAX)
     }
 
     /// Vrai si, `a_prendre` ôté, il resterait moins de 10 % de la mémoire. Une base prend
@@ -810,14 +878,17 @@ impl Coffre {
     /// Attend une raison de céder.
     pub(super) async fn ceder(&self) -> &'static str {
         let mut appels = self.essais.appels.subscribe();
-        let memoire = async {
-            while !self.memoire_basse(0) {
+        let etroit = async {
+            loop {
+                if let Some(raison) = self.a_l_etroit(0) {
+                    return raison;
+                }
                 tokio::time::sleep(REGARD).await;
             }
         };
         tokio::select! {
             _ = appels.wait_for(|n| *n > 0) => PASSE_AVANT,
-            () = memoire => MEMOIRE_PRISE,
+            raison = etroit => raison,
         }
     }
 
@@ -861,8 +932,11 @@ impl Coffre {
         }
         let _tour = self.essais.prendre()?;
         let h = self.essais.lire(&service);
+        // Le mauvais d'abord : à la demande, quelqu'un vient de le corriger. Au calendrier, une
+        // fois sur deux : il ne doit pas cacher les autres.
+        let presse = !h.commence || h.dernier().is_none_or(|e| !e.mauvais());
         disques.sort_by_key(|(d, _)| match h.sur(d.name.as_str()) {
-            Some(e) => (!e.mauvais(), e.a),
+            Some(e) => (!(presse && e.mauvais()), e.a),
             None => (true, 0),
         });
         let mut report = None;
@@ -875,10 +949,15 @@ impl Coffre {
             let debut = Instant::now();
             let mut vue = None;
             let r = self.essayer_sous(&s, &depuis, &mut vue).await;
-            let suivant = r.as_ref().is_err_and(absent);
+            // Sans avoir vu de copie, c'est le disque qui est en cause, sauf R1728 : elle est là,
+            // et ne se lit pas.
+            let suivant = r.as_ref().is_err_and(|e| {
+                let pas_vue = vue.is_none() && e.code != "R1728" && !reporte(e);
+                absent(e) || e.code == "R1726" || pas_vue
+            });
             let (resultat, explique) = match r {
                 Ok(r) => juger(r),
-                Err(e) if reporte(&e) => (Resultat::Reporte(e.texte), None),
+                Err(e) if suivant || reporte(&e) => (Resultat::Reporte(e.texte), None),
                 Err(e) => (Resultat::Echec(e.to_string()), None),
             };
             let essai = Essai {
@@ -1059,7 +1138,7 @@ impl Coffre {
         fil: &Fil,
         essai: impl Future<Output = Result<T, Echec>>,
     ) -> Result<T, Echec> {
-        let mut essai = std::pin::pin!(tokio::time::timeout(MAX, essai));
+        let mut essai = std::pin::pin!(tokio::time::timeout(self.delais.essai, essai));
         let mut pourquoi = None;
         let r = tokio::select! {
             r = &mut essai => r,
@@ -1070,7 +1149,7 @@ impl Coffre {
             }
         };
         match (r, pourquoi) {
-            (Err(_), _) => Err(Echec::new("R1729", "l'essai n'est pas fini après 24 h")),
+            (Err(_), _) => Err(Echec::new("R1729", PAS_FINI)),
             (Ok(Err(e)), Some(p)) if coupee(&e) => Err(Echec::new(&e.code, p)),
             (Ok(r), _) => r,
         }
@@ -1090,7 +1169,12 @@ impl Coffre {
         let suivi = self.suivis.lire();
         let suivi = suivi.get(&service);
         let attendue = suivi.and_then(|d| derniere(d.get(depuis.disque.name.as_str())?));
-        let (copies, _) = coupure.sous(self.copies(depuis, &service)).await?;
+        let copies = self.copies(depuis, &service, super::processus::Usage::Essayer);
+        let (copies, illisibles) = coupure.sous(copies).await?;
+        if copies.is_empty() && illisibles.nombre > 0 {
+            let dit = format!("{} copie(s), aucune ne se lit", illisibles.nombre);
+            return Err(Echec::new("R1728", dit));
+        }
         let (copie, _) = choisir(copies, None)?;
         if let Some(c) = attendue.filter(|c| c.date > secondes(copie.date)) {
             return Err(Echec::new(
@@ -1123,7 +1207,8 @@ impl Coffre {
         };
         coupure.sous(attendre).await?;
         let mut alertes = vec![];
-        let place = self.assez_de_place(s, &copie, true, &volumes, &mut alertes);
+        let place =
+            self.assez_de_place(s, &copie, true, &volumes, self.place_gardee(), &mut alertes);
         let _reserve = place.await?;
         // Balayés au démarrage, comme l'instance à part, si Ruche est tué.
         let neufs = Lieux::new(&racine, &service).neufs();
@@ -1139,5 +1224,9 @@ impl Coffre {
 
 /// Vrai si la copie n'y est pour rien.
 pub(super) fn reporte(e: &Echec) -> bool {
-    coupee(e) || e.passager() || matches!(&*e.code, "R1726" | "R1727")
+    coupee(e)
+        || absent(e)
+        || e.passager()
+        || matches!(&*e.code, "R1726" | "R1727")
+        || e.texte == PAS_FINI
 }

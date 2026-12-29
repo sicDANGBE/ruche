@@ -459,7 +459,8 @@ Projet maison/site relancé à part : ✓ hier 18:20, 3 service(s) prêts
 - `⚠ incomplète`, `⚠ échec` : la dernière copie n'est pas sûre ; la ligne dit de quand date la
   dernière bonne, et la suite dit pourquoi. « Nouvel essai » : Ruche recommencera seul à cette heure.
 - « Essai » : la dernière fois que la copie d'une base a été [rechargée à part](#lessai-de-chaque-semaine), ou
-  qu'une part des fichiers a été relue et comparée. `✓` seulement si c'est bon, et depuis moins de 8 jours.
+  qu'une part des fichiers a été relue et comparée. `✓` seulement si c'est bon, et depuis moins de 8 jours ;
+  pas non plus si le contenu n'est [pas comparable](#lessai-de-chaque-semaine).
 - « Reprise estimée » : le temps que prendrait `ruche restaurer`, d'après ce qui a été mesuré ici
   ([comment](#la-reprise-estimée)). « Inconnue » tant que rien n'a été mesuré.
 - « Projet … relancé à part » : le dernier [essai d'un projet entier](#essayer-un-projet-entier).
@@ -783,11 +784,13 @@ réparée la nuit suivante, puis essayée de nouveau ; sinon, `W1690`.
   retour, une seule fois. Un service neuf attend son premier moment.
 - **Un service à la fois**, chaque machine pour les siennes. Une copie, une restauration, un arrêt ou une
   mise à jour de Ruche passe devant : l'essai s'arrête et reprend plus tard.
-- **Reporté** s'il ne resterait pas 10 % de la mémoire libre, ou pas assez de disque pour la base une
-  seconde fois ; ou si le disque de sauvegarde n'est pas là. Il est retenté après 1 h, puis de moins en
-  moins souvent, au moins une fois par jour. Deux semaines sans essai : `W1689`.
-- **Une base sur plusieurs disques** : chacun son tour, et d'abord celui dont la copie était mauvaise. Une mauvaise
-  copie reste dite tant qu'une autre du même disque n'est pas passée.
+- **Reporté** s'il ne resterait pas 10 % de la mémoire libre, ou, la base écrite une seconde fois, 10 % du
+  disque des volumes (20 Gio au plus). Si l'une ou l'autre vient à manquer en route, il s'arrête et rend tout.
+  De même si le disque de sauvegarde n'est pas là ou refuse l'accès, ou si l'essai n'a pas fini en 24 h
+  (retenté le lendemain). Sinon, il est retenté après 1 h, puis de moins en moins souvent, au moins une fois par jour. Deux semaines sans essai : `W1689`.
+- **Une base sur plusieurs disques** : chacun son tour. Celui dont la copie était mauvaise passe d'abord, une semaine
+  sur deux, et toujours si vous lancez l'essai à la main. Une mauvaise copie reste dite tant qu'une autre du
+  même disque n'est pas passée.
 - **Le résultat reste sur cette machine**, avec la durée, pour les 10 derniers. Aucune donnée : des
   tailles et des nombres de lignes.
 
@@ -802,8 +805,13 @@ réparée la nuit suivante, puis essayée de nouveau ; sinon, `W1690`.
 rechargée : `[load]` en perd. Plus de lignes : l'export de la copie était coupé, recopiez. Pour voir
 lesquelles, comparez l'export de la copie, tiré par restic
 ([comment](guide-sauvegarde.md#6-tout-est-perdu-sauf-le-disque)), à celui de la base. Ne comptent pas :
-la date et la version que `pg_dump` et `mysqldump` écrivent, les mêmes lignes dans un autre ordre, et un
-export qui change à chaque fois sans que rien n'ait bougé.
+la date et la version que `pg_dump` et `mysqldump` écrivent dans leur en-tête et leur dernière ligne, et les mêmes
+lignes dans un autre ordre. Juste après une mise à jour majeure de la base, l'export peut s'écrire autrement : recopiez,
+puis essayez de nouveau.
+
+**Contenu non comparable** : la copie se recharge, mais votre `export` change à chaque fois, même sans rien toucher (il
+écrit une date, par exemple). Ruche ne peut pas dire si tout y est, et n'affiche pas de `✓`. S'il manque nettement
+plus que ce qui change d'un export à l'autre, c'est `W1688`. Pour être fixé, retirez de l'export ce qui change.
 
 Un `export` qui oublie toujours les mêmes données donne deux fois la même chose : l'essai le dit identique.
 Relisez votre commande, il ne peut pas la juger.
@@ -833,7 +841,8 @@ est effacé.
   dit la sonde.
 - **Vos services et leurs volumes ne sont pas touchés**, et continuent de tourner.
 - **La place et la mémoire sont comptées avant** : ses données une seconde fois, et toutes les limites
-  `memory` du projet, en laissant 10 % de la mémoire libre. Sinon il est refusé, sans rien commencer.
+  `memory` du projet, en laissant 10 % de la mémoire et du disque libres (20 Gio de disque au plus). Sinon il
+  est refusé, sans rien commencer.
 - Une copie, une restauration, une mise à jour ou un arrêt de Ruche l'arrête. Si Ruche est tué, le
   démarrage suivant efface ce qui reste.
 - `⚠` : tout est prêt, mais une restauration perdrait quelque chose ; la ligne dit quoi.

@@ -201,6 +201,7 @@ impl Coffre {
             }
             voulu = voulu.saturating_add(taille + taille / 20 + MARGE);
         }
+        voulu = voulu.saturating_add(self.place_gardee());
         let libre = self.hote.libre()?.saturating_sub(self.a_venir());
         Ok((voulu > libre).then(|| {
             format!(

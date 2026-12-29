@@ -15,7 +15,8 @@ use tokio::io::{
 
 use super::super::loin::{Accueil, Receveur, Route};
 use super::super::rendre;
-use super::restaurer::{accepter, demande, suite};
+use super::horaire::NUIT;
+use super::restaurer::{accepter, base_de, demande, suite};
 use super::*;
 
 const VERS: &str = "[sauvegarde]\nvers = [\"loin\"]\n";
@@ -821,4 +822,68 @@ async fn burst_of_visits_starts_one_process() {
     }
     assert_eq!((ouvertes, refusees), (1, 19));
     assert_eq!(d.b.coffre.visites.lances(), 1);
+}
+
+/// Une base se recharge ici depuis le disque de l'autre : là-bas, rien n'est retenu.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trial_does_not_hold_the_other_machine() {
+    let d = Deux::new().await;
+    let f = ["dedans", "va"].map(|n| d.a.env.dir.path().join(n));
+    let load = format!(
+        "touch {}; while ! test -e {}; do sleep 0.05; done; cat > base",
+        f[0].display(),
+        f[1].display()
+    );
+    let gros: String = hasard(3_000_000).iter().map(|o| format!("{o}\n")).collect();
+    base_de(&d.a, &load, "loin", &gros).await;
+    let (r, ()) = tokio::join!(d.a.mise(NUIT), async {
+        attendre(|| f[0].exists()).await;
+        let occupe = d.b.coffre.occupation();
+        let retenu = d.b.coffre.empechement(0);
+        std::fs::write(&f[1], "").unwrap();
+        assert_eq!((occupe, retenu), (None, None));
+    });
+    assert_eq!(r.resultat, super::super::essai::Resultat::Identique);
+}
+
+/// Un essai de fichiers, puis d'une base : du premier au dernier octet, liste des copies
+/// comprise, l'autre machine n'y voit pas une copie en cours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_trial_never_looks_like_a_copy() {
+    let source = Delais {
+        relecture_debit: 200_000,
+        ..delais()
+    };
+    let d = Deux::avec(source, delais()).await;
+    for n in 0..200 {
+        let f = d.page().with_file_name(format!("f{n}"));
+        std::fs::write(f, hasard(100_000)).unwrap();
+    }
+    d.a.copier("site").await.unwrap();
+    base_de(&d.a, "cat > base", "loin", "bonjour\n").await;
+    let (b, fini) = (d.b.coffre.clone(), Arc::new(AtomicBool::new(false)));
+    let garde = std::thread::spawn({
+        let fini = fini.clone();
+        move || {
+            let (mut vue, mut occupe) = (0, None);
+            while !fini.load(SeqCst) {
+                vue += u32::from(b.visites.chez("loin", 2));
+                occupe = occupe.or(b.occupation());
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            (vue, occupe)
+        }
+    });
+    let cle = cle_de("site");
+    let site = d.a.coffre.essayer_service(&cle, None, NUIT).await.unwrap();
+    let base = d.a.coffre.essayer_base(&cle_de("base"), None, NUIT).await;
+    fini.store(true, SeqCst);
+    let (vue, occupe) = garde.join().unwrap();
+    assert_eq!(
+        (&site["resultat"], &site["mauvais"]),
+        (&json!("fichiers"), &json!(false))
+    );
+    assert_eq!(base.unwrap().json()["resultat"], "identique");
+    assert!(vue > 100, "{vue}");
+    assert_eq!(occupe, None);
 }

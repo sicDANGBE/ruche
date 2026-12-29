@@ -106,6 +106,8 @@ pub struct Delais {
     pub soin: (u64, u64),
     /// Ce qu'une autre machine peut faire attendre par jour à la relecture de ses copies.
     pub visite: Duration,
+    /// Un essai de restauration, du début à la fin.
+    pub essai: Duration,
 }
 
 impl Default for Delais {
@@ -128,6 +130,7 @@ impl Default for Delais {
             relecture_temps: Duration::from_secs(3 * 3600),
             soin: (4 << 30, 256 << 20),
             visite: Duration::from_secs(3600),
+            essai: Duration::from_secs(24 * 3600),
             oisive: Duration::from_secs(30 * 60),
             suite: Duration::from_secs(30),
             suite_fin: Duration::from_secs(60),
@@ -1664,6 +1667,7 @@ impl Lanceur {
             Usage::Relire => format!("relecture.{}", m.disque.nom),
             Usage::Lire | Usage::Rendre => format!("lecture.{}", m.disque.nom),
             // Des heures peut-être : à part, pour ne gêner aucune autre lecture.
+            Usage::Essayer => format!("essai.{}", m.disque.nom),
             Usage::Suivre => format!("suite.{}", m.disque.nom),
             Usage::Chercher(de) => format!("cherche.{}.{de}", m.disque.nom),
             // Une question à la fois.

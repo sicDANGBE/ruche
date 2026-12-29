@@ -409,19 +409,33 @@ async fn not_enough_space_is_said_before_starting() {
 
 /// Une base dont l'export est le contenu de `base`, dans son volume.
 pub(super) async fn base(e: &Essais, load: &str) {
+    base_vers(e, load, "coffre").await;
+}
+
+/// De même, copiée sur ces disques.
+pub(super) async fn base_vers(e: &Essais, load: &str, disques: &str) {
+    let texte = "\\restrict a\n1\n2\n\\unrestrict a\n";
+    base_de(e, load, disques, texte).await;
+}
+
+/// De même, avec ce contenu.
+pub(super) async fn base_de(e: &Essais, load: &str, disques: &str, texte: &str) {
     let v = e.volume_de("base");
     std::fs::create_dir_all(&v).unwrap();
-    std::fs::write(v.join("base"), "\\restrict a\n1\n2\n\\unrestrict a\n").unwrap();
+    std::fs::write(v.join("base"), texte).unwrap();
     let export = format!("cd {}; cat base", v.display());
     let s = |export: &str| {
         let (export, load) = (
             json!(["/bin/sh", "-c", export]),
             json!(["/bin/sh", "-c", load]),
         );
-        format!("[sauvegarde]\nvers = [\"coffre\"]\nexport = {export}\n[load]\ncommand = {load}\n")
+        format!(
+            "[sauvegarde]\nvers = [\"{disques}\"]\nexport = {export}\n[load]\ncommand = {load}\n"
+        )
     };
     e.service("base", "exemple.org/postgres", &s(&export)).await;
-    e.copier("base").await.unwrap();
+    let faits = e.coffre.copier(&cle_de("base")).await.unwrap();
+    assert!(faits.iter().all(|f| f.resultat.is_ok()), "{faits:?}");
     // La même commande, dans l'instance à part.
     e.service("base", "exemple.org/postgres", &s("cat base"))
         .await;
@@ -825,7 +839,7 @@ async fn apparent_size_warns_and_real_size_refuses() {
         let (c, s, v) = (e.coffre.clone(), s.clone(), volumes.clone());
         let mut d = std::mem::take(dit);
         async move {
-            let r = c.assez_de_place(&s, &i, false, &v, &mut d).await;
+            let r = c.assez_de_place(&s, &i, false, &v, 0, &mut d).await;
             (r.map(|_| ()).map_err(|e| e.code), d)
         }
     };
