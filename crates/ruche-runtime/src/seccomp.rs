@@ -72,7 +72,17 @@ const TRACING: &[&str] = &["ptrace", "process_vm_readv", "process_vm_writev"];
 /// personne. `open_by_handle_at`, qui ouvrirait n'importe quel fichier du disque
 /// avec `CAP_DAC_READ_SEARCH`, est déjà dans [`DENIED`]. `ioctl` retirerait les
 /// clés des volumes chiffrés ; seuls les deux de la bibliothèque standard restent.
-const COFFRE: &[&str] = &["execve", "execveat", "socket", "chroot", "pidfd_getfd"];
+/// Il peut avoir reçu des connexions : elles restent où elles mènent.
+const COFFRE: &[&str] = &[
+    "execve",
+    "execveat",
+    "socket",
+    "connect",
+    "bind",
+    "listen",
+    "chroot",
+    "pidfd_getfd",
+];
 
 /// À qui s'applique le filtre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +152,9 @@ fn number(name: &str) -> Option<i64> {
         "execve" => libc::SYS_execve,
         "execveat" => libc::SYS_execveat,
         "socket" => libc::SYS_socket,
+        "connect" => libc::SYS_connect,
+        "bind" => libc::SYS_bind,
+        "listen" => libc::SYS_listen,
         "chroot" => libc::SYS_chroot,
         "pidfd_getfd" => libc::SYS_pidfd_getfd,
         _ => return None,

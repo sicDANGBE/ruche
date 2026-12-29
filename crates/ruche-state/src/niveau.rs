@@ -217,10 +217,16 @@ mod tests {
                 value: postcard::to_stdvec(&NIVEAU).unwrap(),
             },
             objet(
-                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"a\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\ndefaut = true\n",
+                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"s3\"\nadresse = \"https://s3.example\"\nregion = \"r\"\nseau = \"copies\"\nprefixe = \"p\"\nsecret = \"web\"\nreseau_local = true\nusage = \"sauvegarde\"\n",
+            ),
+            objet(
+                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"nfs\"\nserveur = \"nas.example\"\nexport = \"/copies\"\nusage = \"sauvegarde\"\n",
+            ),
+            objet(
+                "kind = \"disque\"\nnamespace = \"plateforme\"\ntype = \"vm\"\nmachine = \"a\"\ndossier = \"/mnt/d\"\nusage = \"sauvegarde\"\ndefaut = true\ntoutes_les = \"6h\"\ndebit_max = \"5Mi\"\npart_max = 20\n",
             ),
             objet(&format!(
-                "kind = \"service\"\nnamespace = \"a/x\"\ntype = \"stateful\"\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\nvers = [\"web\"]\ndossiers = [\"data\"]\n",
+                "kind = \"service\"\nnamespace = \"a/x\"\ntype = \"stateful\"\nenv_de = [\"web\"]\nconfigs = {{ web = \"/etc/a\" }}\n[image]\nref = \"a.example/b@sha256:{}\"\n[resources]\ncpu = \"1\"\nmemory = \"64Mi\"\n[probe]\ntcp = true\nport = 80\n[volumes.data]\npath = \"/data\"\n[volumes.cache]\npath = \"/cache\"\nephemere = true\n[sauvegarde]\nvers = [\"web\"]\ndossiers = [\"data\"]\ndemarrer_apres = \"data/a\"\nheure = \"03:00\"\nfuseau = \"UTC\"\n",
                 "0".repeat(64)
             )),
             objet("kind = \"personne\"\nnamespace = \"plateforme\"\nnode = \"b\"\nuid = 1001\n"),
@@ -332,10 +338,33 @@ mod tests {
             e.to_string(),
             "`disque` demande un Ruche plus récent sur pc (0.1.0)"
         );
-        s.apply(annonce(NIVEAU).ecriture(2));
+        s.apply(annonce(2).ecriture(2));
         s.apply(preparer(&s, 1, &put).unwrap().unwrap());
         assert_eq!(s.niveau(), 2);
         assert_eq!(preparer(&s, 1, &put), Ok(None));
+        // Un champ de plus dans un objet déjà connu : le niveau d'après.
+        for neuf in [
+            "toutes_les = \"6h\"\n",
+            "debit_max = \"5Mi\"\n",
+            "part_max = 20\n",
+        ] {
+            let o = ruche_config::load(std::path::Path::new("t.toml"), &format!("{toml}{neuf}"));
+            let put = Command::Put(Box::new(o.unwrap().object));
+            let e = preparer(&s, 1, &put).unwrap_err();
+            assert_eq!(e.machines, ["pc (0.2.0)"], "{neuf}");
+        }
+        // Une sorte de disque de plus.
+        let vm = "type = \"vm\"\nmachine = \"dsm01\"\ndossier = \"/mnt/d\"\n";
+        for sorte in [
+            "type = \"s3\"\nadresse = \"https://h\"\nregion = \"r\"\nseau = \"s\"\nsecret = \"cle\"\n",
+            "type = \"nfs\"\nserveur = \"nas\"\nexport = \"/a\"\n",
+        ] {
+            let ecrit = toml.replace(vm, sorte);
+            let o = ruche_config::load(std::path::Path::new("t.toml"), &ecrit);
+            let put = Command::Put(Box::new(o.unwrap().object));
+            let e = preparer(&s, 1, &put).unwrap_err();
+            assert_eq!(e.machines, ["pc (0.2.0)"], "{sorte}");
+        }
     }
 
     /// Une nouveauté attend que toutes les machines sachent la lire, éteintes

@@ -89,7 +89,7 @@ fn objet(t: &Trame) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_is_written_before_it_starts_and_before_it_swaps() {
     let (env, c) = setup().await;
-    let corps = json!({ "copie": "ab12", "depuis": "coffre" });
+    let corps = json!({ "copie": "ab12", "depuis": "coffre", "avant": 1_766_000_000 });
     let mut io = c.session(RESTAURER, &corps).await.unwrap().unwrap();
     let mut d = Decodeur::default();
     assert_eq!(
@@ -100,7 +100,7 @@ async fn restore_is_written_before_it_starts_and_before_it_swaps() {
     assert_eq!(debut[0]["target"], "service/maison/site");
     assert_eq!(
         debut[0]["details"],
-        json!({ "copie": "ab12", "depuis": "coffre", "annuler": false })
+        json!({ "copie": "ab12", "depuis": "coffre", "annuler": false, "renoncer": false, "avant": 1_766_000_000 })
     );
 
     io.write_all(&encode(&Trame::Ligne("oui".into())))
@@ -182,6 +182,8 @@ async fn unknown_service_or_field_is_refused() {
         (RESTAURER, json!({ "vers": "ailleurs" }), 400),
         (RESTAURER, json!({ "copie": "pas-un-numero" }), 400),
         (RESTAURER, json!({ "annuler": true, "copie": "ab" }), 400),
+        (RESTAURER, json!({ "renoncer": true, "copie": "ab" }), 400),
+        (RESTAURER, json!({ "renoncer": true, "annuler": true }), 400),
     ] {
         let r = c.session(chemin, &corps).await.unwrap();
         assert_eq!(r.err().unwrap().0, statut, "{chemin} {corps}");
@@ -213,6 +215,13 @@ async fn table_shows_only_what_one_may_read() {
     );
     let membre = ApiClient::new(&env.as_identity(member("maison")).await);
     assert_eq!(lire(&membre).await, ["maison/site"]);
+    // Les noms des fichiers qui manquent : à qui peut lister les copies.
+    for (c, voit) in [(&c, true), (&membre, false)] {
+        let (_, b) = c.request("GET", "/v1/sauvegarde", None, &[]).await.unwrap();
+        let dit = String::from_utf8(b.to_vec()).unwrap();
+        assert!(dit.contains("\"total\":1"), "{dit}");
+        assert_eq!(dit.contains("v/prive"), voit, "{dit}");
+    }
     let (s, b) = c.request("GET", LISTER, None, &[]).await.unwrap();
     assert_eq!(
         (s, &b[..]),

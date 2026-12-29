@@ -5,10 +5,13 @@
 //! les morceaux neufs, pas encore dans un fichier d'index, sont dans une table.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::ErrorKind;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::chiffre::{Cles, SURPOIDS};
+use crate::corbeille::{self, Mauvais};
 use crate::fichier::{noms, ranger, relire, sur};
 use crate::paquet;
 use crate::{CoffreError, Empreinte, Sorte, Support};
@@ -18,9 +21,13 @@ pub(crate) const PAR_FICHIER: usize = 50_000;
 /// Paquets par fichier d'index, au plus : 1 Gio. Une copie coupée reprend au
 /// dernier index écrit.
 const PAQUETS_PAR_FICHIER: usize = 64;
+/// Travail perdu au plus par une copie coupée : sur un lien lent, 1 Gio prend des heures.
+const PERTE: Duration = Duration::from_secs(5 * 60);
 /// Plus gros fichier d'index lu. Celui de 50 000 morceaux fait 9 Mio en clair.
 const MAX_FICHIER: usize = 64 << 20;
-const DOSSIER: &str = "index";
+pub(crate) const DOSSIER: &str = "index";
+/// Lectures de l'index recommencées, si ses fichiers changent pendant ce temps.
+const ESSAIS: usize = 5;
 
 /// Place d'un morceau dans un paquet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,27 +99,54 @@ pub(crate) struct Index {
     /// Paquets écrits, absents de tout fichier d'index.
     a_ecrire: Vec<(u32, Sorte, Contenu)>,
     en_attente: usize,
+    /// Arrivée du premier.
+    depuis: Option<Instant>,
     /// Arbres trouvés abîmés : à réécrire s'ils reviennent.
     abimes: HashSet<Empreinte>,
+    /// Morceaux qui ne se lisent pas dans ce paquet, pourtant entier.
+    mauvais: HashSet<(Empreinte, Sorte, u32)>,
     /// Paquets absents ou coupés : leurs morceaux sont à renvoyer, mais se
     /// lisent peut-être encore.
     douteux: HashSet<u32>,
     /// Fichiers d'index lus ou écrits.
     fichiers: BTreeSet<Empreinte>,
+    /// Lu à travers le cache d'un support.
+    par_cache: bool,
 }
 
 impl Index {
-    /// Lit tous les fichiers d'index du dépôt.
+    /// Lit tous les fichiers d'index du dépôt. Sans verrou, un ménage peut les
+    /// remplacer pendant ce temps : la lecture recommence jusqu'à être stable.
     pub(crate) fn charger(support: &dyn Support, cles: &Cles) -> Result<Self, CoffreError> {
-        let mut index = Index::default();
+        Self::insister(support, cles, true)
+    }
+
+    /// Comme `charger`, sans la dernière liste, qui dit si rien n'a changé : `a_jour` est
+    /// à appeler avant de s'en servir, une fois le verrou posé.
+    pub(crate) fn a_confirmer(support: &dyn Support, cles: &Cles) -> Result<Self, CoffreError> {
+        Self::insister(support, cles, false)
+    }
+
+    fn insister(support: &dyn Support, cles: &Cles, sur: bool) -> Result<Self, CoffreError> {
+        for _ in 1..ESSAIS {
+            match Self::essayer(support, cles) {
+                Ok(index) if !sur || index.a_jour(support)? => return Ok(index),
+                Ok(_) => {}
+                Err(CoffreError::Support { cause, .. }) if cause.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Self::essayer(support, cles)
+    }
+
+    fn essayer(support: &dyn Support, cles: &Cles) -> Result<Self, CoffreError> {
+        let mut index = Index {
+            par_cache: support.cache(),
+            ..Index::default()
+        };
         let mut numeros = HashMap::new();
         for nom in noms(support, DOSSIER)? {
-            let abime = || CoffreError::IndexAbime(format!("{DOSSIER}/{nom}"));
-            let json = relire(support, cles, DOSSIER, &nom, MAX_FICHIER).map_err(|e| match e {
-                CoffreError::Altere(_) => abime(),
-                autre => autre,
-            })?;
-            index.ajouter(&json, &mut numeros).ok_or_else(abime)?;
+            index.ajouter(FichierIndex::lire(support, cles, &nom)?, &mut numeros);
             index.fichiers.insert(nom);
         }
         index.tries.sort_unstable();
@@ -121,8 +155,7 @@ impl Index {
         Ok(index)
     }
 
-    fn ajouter(&mut self, json: &[u8], numeros: &mut HashMap<Empreinte, u32>) -> Option<()> {
-        let lu: FichierIndex = serde_json::from_slice(json).ok()?;
+    fn ajouter(&mut self, lu: FichierIndex, numeros: &mut HashMap<Empreinte, u32>) {
         for paquet in lu.packs.unwrap_or_default() {
             let numero = match numeros.get(&paquet.id) {
                 Some(n) => *n,
@@ -143,11 +176,44 @@ impl Index {
                 Morceau::new(m.id, m.sorte, place)
             }));
         }
-        Some(())
+    }
+
+    /// Nombre de morceaux des fichiers d'index. Leur rang va de 0 à ce nombre.
+    pub(crate) fn nombre(&self) -> usize {
+        self.tries.len()
+    }
+
+    /// Le morceau de ce rang. Les places d'un même morceau se suivent.
+    pub(crate) fn entree(&self, rang: usize) -> (Empreinte, Sorte, Place) {
+        let m = &self.tries[rang];
+        (m.id, m.sorte(), m.place())
+    }
+
+    /// Fichiers d'index lus ou écrits.
+    pub(crate) fn fichiers(&self) -> impl Iterator<Item = &Empreinte> {
+        self.fichiers.iter()
+    }
+
+    /// Nom de chaque paquet, par numéro.
+    pub(crate) fn paquets(&self) -> &[Option<Empreinte>] {
+        &self.paquets
+    }
+
+    /// Vrai si `controler` a trouvé ce paquet absent ou coupé.
+    pub(crate) fn est_douteux(&self, paquet: u32) -> bool {
+        self.douteux.contains(&paquet)
+    }
+
+    /// Vrai si le cache qui a servi à lire l'index n'est plus permis.
+    pub(crate) fn a_relire(&self, support: &dyn Support) -> bool {
+        self.par_cache && !support.cache()
     }
 
     /// Vrai si le dépôt a encore exactement les fichiers d'index déjà lus.
     pub(crate) fn a_jour(&self, support: &dyn Support) -> Result<bool, CoffreError> {
+        if self.a_relire(support) {
+            return Ok(false);
+        }
         let presents: BTreeSet<_> = noms(support, DOSSIER)?.into_iter().collect();
         Ok(presents == self.fichiers)
     }
@@ -178,9 +244,12 @@ impl Index {
     /// plusieurs fois. Celles d'un paquet absent ou coupé viennent en dernier.
     pub(crate) fn places(&self, id: &Empreinte) -> impl Iterator<Item = (Sorte, Place)> {
         let (saines, douteuses) = (self.rangees(id), self.rangees(id));
+        let sain = move |(s, p): &(Sorte, Place)| {
+            !self.douteux.contains(&p.paquet) && !self.est_mauvais(id, *s, p.paquet)
+        };
         saines
-            .filter(|(_, p)| !self.douteux.contains(&p.paquet))
-            .chain(douteuses.filter(|(_, p)| self.douteux.contains(&p.paquet)))
+            .filter(sain)
+            .chain(douteuses.filter(move |sp| !sain(sp)))
     }
 
     fn rangees(&self, id: &Empreinte) -> impl Iterator<Item = (Sorte, Place)> {
@@ -211,9 +280,44 @@ impl Index {
     /// Vrai si le dépôt a déjà ce morceau dans un paquet entier. Une même suite d'octets peut être
     /// à la fois un fichier et un dossier : restic les cherche séparément.
     pub(crate) fn contient(&self, id: &Empreinte, sorte: Sorte) -> bool {
-        self.rangees(id)
-            .any(|(s, p)| s == sorte && !self.douteux.contains(&p.paquet))
-            && !(sorte == Sorte::Arbre && self.abimes.contains(id))
+        self.rangees(id).any(|(s, p)| {
+            s == sorte && !self.douteux.contains(&p.paquet) && !self.est_mauvais(id, s, p.paquet)
+        }) && !(sorte == Sorte::Arbre && self.abimes.contains(id))
+    }
+
+    /// Vrai si ce morceau ne se lit pas dans ce paquet, d'après `noter_mauvais`.
+    pub(crate) fn est_mauvais(&self, id: &Empreinte, sorte: Sorte, paquet: u32) -> bool {
+        self.mauvais.contains(&(*id, sorte, paquet))
+    }
+
+    /// Note qu'un morceau ne se lit pas dans ce paquet : le déposer encore l'écrira
+    /// ailleurs.
+    pub(crate) fn noter_mauvais(&mut self, id: Empreinte, sorte: Sorte, paquet: u32) {
+        self.mauvais.insert((id, sorte, paquet));
+    }
+
+    /// Ceux de `connus` qui sont encore dans l'index, et leur place.
+    pub(crate) fn retrouver(&self, connus: &BTreeSet<Mauvais>) -> Vec<(Empreinte, Sorte, Place)> {
+        let voulus = corbeille::paquets(connus);
+        let numeros: HashMap<u32, Empreinte> = (0..)
+            .zip(&self.paquets)
+            .filter_map(|(n, nom)| Some((n, (*nom)?)))
+            .filter(|(_, nom)| voulus.contains(nom))
+            .collect();
+        let mut trouves = Vec::new();
+        for (id, sorte, paquet) in connus {
+            let ici = self.rangees(id);
+            let ici = ici.filter(|(s, p)| s == sorte && numeros.get(&p.paquet) == Some(paquet));
+            trouves.extend(ici.map(|(s, p)| (*id, s, p)));
+        }
+        trouves
+    }
+
+    /// Morceaux notés illisibles, par paquet nommé.
+    pub(crate) fn mauvais(&self) -> BTreeSet<Mauvais> {
+        let tous = self.mauvais.iter();
+        tous.filter_map(|(id, sorte, n)| Some((*id, *sorte, *self.paquet(*n)?)))
+            .collect()
     }
 
     /// Note un arbre illisible : le déposer encore l'écrira de nouveau.
@@ -243,17 +347,7 @@ impl Index {
     /// encore de bons morceaux, peut-être les derniers.
     pub(crate) fn controler(&mut self, support: &dyn Support) -> Result<usize, CoffreError> {
         let tailles = self.tailles();
-        let liste = support.lister("data").map_err(sur("data"))?;
-        let mut presents: Vec<(Empreinte, u64)> = liste
-            .iter()
-            .filter_map(|(nom, taille)| {
-                let (debut, nom) = nom.split_once('/')?;
-                let id = Empreinte::lire(nom)?;
-                (nom.get(..2)? == debut).then_some((id, *taille))
-            })
-            .collect();
-        drop(liste);
-        presents.sort_unstable();
+        let presents = presents(support)?;
         self.douteux = (0..self.paquets.len())
             .filter(|n| {
                 tailles[*n] != 0
@@ -280,7 +374,8 @@ impl Index {
         }
         self.en_attente += contenu.len();
         self.a_ecrire.push((numero, sorte, contenu));
-        if self.a_ecrire.len() >= PAQUETS_PAR_FICHIER {
+        let depuis = *self.depuis.get_or_insert_with(Instant::now);
+        if self.a_ecrire.len() >= PAQUETS_PAR_FICHIER || depuis.elapsed() >= PERTE {
             self.ecrire(support, cles)?;
         }
         Ok(())
@@ -292,13 +387,8 @@ impl Index {
             return Ok(());
         }
         let packs = self.a_ecrire.iter().map(|(numero, sorte, contenu)| {
-            let blobs = contenu.iter().map(|(id, place)| MorceauEcrit {
-                id: *id,
-                sorte: *sorte,
-                offset: place.debut,
-                length: place.taille,
-                uncompressed_length: place.clair,
-            });
+            let blobs = contenu.iter();
+            let blobs = blobs.map(|(id, place)| MorceauEcrit::new(*id, *sorte, place));
             Ok(PaquetEcrit {
                 id: *self
                     .paquet(*numero)
@@ -309,10 +399,8 @@ impl Index {
         let fichier = FichierIndex {
             packs: Some(packs.collect::<Result<_, CoffreError>>()?),
         };
-        let json = serde_json::to_vec(&fichier)
-            .map_err(|_| CoffreError::Interne("index impossible à écrire"))?;
-        drop(fichier);
-        self.fichiers.insert(ranger(support, cles, DOSSIER, &json)?);
+        self.fichiers
+            .insert(fichier.ecrire(support, cles, DOSSIER)?);
         self.fondre();
         Ok(())
     }
@@ -327,6 +415,7 @@ impl Index {
             }
         }
         self.en_attente = 0;
+        self.depuis = None;
         ajouts.sort_unstable();
         let Some(bouche_trou) = ajouts.last().copied() else {
             return;
@@ -348,29 +437,112 @@ impl Index {
     }
 }
 
+/// Paquets présents dans `data/`, triés, et leur taille.
+pub(crate) fn presents(support: &dyn Support) -> Result<Vec<(Empreinte, u64)>, CoffreError> {
+    let liste = support.lister("data").map_err(sur("data"))?;
+    let presents = liste.iter().filter_map(|(nom, taille)| {
+        let (debut, nom) = nom.split_once('/')?;
+        let id = Empreinte::lire(nom)?;
+        (nom.get(..2)? == debut).then_some((id, *taille))
+    });
+    let mut presents: Vec<_> = presents.collect();
+    presents.sort_unstable();
+    Ok(presents)
+}
+
+/// Un fichier d'index.
 #[derive(Serialize, Deserialize)]
-struct FichierIndex {
+pub(crate) struct FichierIndex {
     /// `null` dans un index vide écrit par restic, mais jamais absent : serde
     /// ne l'exige que si la lecture est nommée.
     #[serde(deserialize_with = "Option::deserialize")]
-    packs: Option<Vec<PaquetEcrit>>,
+    pub(crate) packs: Option<Vec<PaquetEcrit>>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct PaquetEcrit {
-    id: Empreinte,
-    blobs: Vec<MorceauEcrit>,
+impl FichierIndex {
+    /// Relit celui de ce nom.
+    pub(crate) fn lire(
+        support: &dyn Support,
+        cles: &Cles,
+        nom: &Empreinte,
+    ) -> Result<Self, CoffreError> {
+        Self::lire_dans(support, cles, DOSSIER, nom)
+    }
+
+    /// Relit celui de ce nom, rangé dans `dossier`.
+    pub(crate) fn lire_dans(
+        support: &dyn Support,
+        cles: &Cles,
+        dossier: &str,
+        nom: &Empreinte,
+    ) -> Result<Self, CoffreError> {
+        let abime = || CoffreError::IndexAbime(format!("{dossier}/{nom}"));
+        let json = relire(support, cles, dossier, nom, MAX_FICHIER).map_err(|e| match e {
+            CoffreError::Altere(_) => abime(),
+            autre => autre,
+        })?;
+        serde_json::from_slice(&json).map_err(|_| abime())
+    }
+
+    /// L'écrit dans `dossier`, et rend son nom.
+    pub(crate) fn ecrire(
+        self,
+        support: &dyn Support,
+        cles: &Cles,
+        dossier: &str,
+    ) -> Result<Empreinte, CoffreError> {
+        let json = serde_json::to_vec(&self)
+            .map_err(|_| CoffreError::Interne("index impossible à écrire"))?;
+        drop(self);
+        ranger(support, cles, dossier, &json)
+    }
 }
 
-#[derive(Serialize, Deserialize)]
-struct MorceauEcrit {
-    id: Empreinte,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PaquetEcrit {
+    pub(crate) id: Empreinte,
+    pub(crate) blobs: Vec<MorceauEcrit>,
+}
+
+impl PaquetEcrit {
+    /// Taille du paquet, d'après ses morceaux.
+    pub(crate) fn taille(&self) -> u64 {
+        let parts = self.blobs.iter().map(|m| paquet::part(&m.place()));
+        parts.sum::<u64>() + paquet::FIN
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MorceauEcrit {
+    pub(crate) id: Empreinte,
     #[serde(rename = "type")]
-    sorte: Sorte,
+    pub(crate) sorte: Sorte,
     offset: u32,
     length: u32,
     #[serde(default, skip_serializing_if = "est_nul")]
     uncompressed_length: u32,
+}
+
+impl MorceauEcrit {
+    pub(crate) fn new(id: Empreinte, sorte: Sorte, place: &Place) -> Self {
+        MorceauEcrit {
+            id,
+            sorte,
+            offset: place.debut,
+            length: place.taille,
+            uncompressed_length: place.clair,
+        }
+    }
+
+    /// Sa place, sans numéro de paquet.
+    fn place(&self) -> Place {
+        Place {
+            paquet: 0,
+            debut: self.offset,
+            taille: self.length,
+            clair: self.uncompressed_length,
+        }
+    }
 }
 
 fn est_nul(n: &u32) -> bool {
@@ -420,6 +592,36 @@ mod tests {
             }
         }
         assert_eq!(relu.places(&id(500)).count(), 0);
+    }
+
+    /// Sur un lien lent, un index n'attend pas d'être plein.
+    #[test]
+    fn slow_copy_writes_its_index_in_time() {
+        let (support, cles) = (Memoire::default(), Cles::neuves().unwrap());
+        let mut index = Index::default();
+        let combien = || noms(&support, DOSSIER).unwrap().len();
+        for n in 0..3u32 {
+            let paquet = index.numero();
+            let place = Place {
+                paquet,
+                debut: 0,
+                taille: 40,
+                clair: 1,
+            };
+            let id = Empreinte::de(&n.to_le_bytes());
+            index.noter(id, Sorte::Donnees, place);
+            if n == 2 {
+                index.depuis = index.depuis.map(|d| d.checked_sub(PERTE).unwrap());
+            }
+            let contenu = vec![(id, place)];
+            index
+                .paquet_ecrit(&support, &cles, id, (paquet, Sorte::Donnees, contenu))
+                .unwrap();
+            assert_eq!(combien(), usize::from(n == 2));
+        }
+        assert!(index.a_ecrire.is_empty() && index.depuis.is_none());
+        let relu = Index::charger(&support, &cles).unwrap();
+        assert_eq!(relu.tries.len(), 3);
     }
 
     #[test]

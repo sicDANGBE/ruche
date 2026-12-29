@@ -276,17 +276,24 @@ Ce que Ruche copie de ce service, et sur quels disques.
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
-| `vers` | liste de textes | obligatoire | noms des `disque` qui reçoivent une copie. Ils doivent être sur la machine du service : copier vers une autre n'est pas encore possible. Deux valent mieux ; débranchez-en un de temps en temps, et gardez-le ailleurs. |
+| `vers` | liste de textes | obligatoire | noms des `disque` qui reçoivent une copie : de cette machine, d'une autre machine du cluster (`sudo ruche disque accepter <nom>` y est alors à lancer une fois), S3 ou NFS. Deux valent mieux, dont un ailleurs. |
 | `export` | commande | aucun | commande lancée dans l'instance ; ce qu'elle écrit sur sa sortie est la copie |
 | `dossiers` | liste de textes | aucun | seuls dossiers à copier, rendus dans cet ordre : le nom d'un volume gardé, puis un chemin |
 | `exclure` | liste de textes | aucun | dossiers à laisser de côté, écrits de même |
 | `arret` | `true` ou `false` | `false` | arrête le service pendant la copie, puis le relance |
+| `demarrer_apres` | liste de textes | aucun | dossiers qui suffisent au service pour repartir, écrits de même : `ruche restaurer` le relance dès qu'ils sont là, et le reste arrive ensuite. Un seul s'écrit aussi sans crochets |
+| `heure` | texte | avec `fuseau` ; jamais avec `toutes_les` | heure de la copie automatique, de `"00:00"` à `"23:59"`, dans le fuseau `fuseau`. Dans un cluster, chaque machine y ajoute un décalage qui ne change pas, 10 minutes au plus |
+| `fuseau` | texte | obligatoire avec `heure` | fuseau horaire de `heure`, par son nom IANA |
+| `jours` | liste de textes | aucun | jours de copie, de `"lundi"` à `"dimanche"`, avec `heure`. Sans lui, tous les jours |
+| `toutes_les` | durée | aucun | à la place de `heure` : intervalle entre deux copies, de `"1m"` à `"168h"`, compté depuis minuit UTC |
 
 Seul un administrateur de la plateforme ajoute, change ou retire cette section. Les autres renvoient le service avec la section telle quelle.
 
 Sans `export`, il faut au moins un volume gardé. Sans `export` ni `dossiers`, tous les volumes gardés sont copiés, pendant que le service tourne. Une base de données demande `export`, ou `arret = true` : ses fichiers copiés en marche sont inutilisables.
 
-`export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`.
+`export` ne va ni avec `dossiers`, ni avec `exclure`, ni avec `arret = true`, ni avec `demarrer_apres`.
+
+`demarrer_apres` est pour une application qui supporte des fichiers absents, comme des vidéos ; jamais pour une base de données. Ses dossiers doivent être copiés : dans `dossiers` s'il est écrit, et hors d'`exclure`. [Ce qui se passe pendant ce temps](guide-sauvegarde.md#repartir-avant-la-fin).
 
 ### `[containers.<nom>]`
 
@@ -714,21 +721,43 @@ type = "vm"
 machine = "dsm01"
 dossier = "/mnt/disque2"
 usage = "sauvegarde"
+heure = "03:00"
+fuseau = "Europe/Paris"
 ```
 
 Un service le nomme dans `[sauvegarde]` : `ruche explain service.sauvegarde`. Tant qu'un service le nomme, il ne se supprime pas.
 
 Un disque de la même machine ne protège pas de la perte de cette machine.
 
+Avec `heure` et `fuseau`, ou `toutes_les`, Ruche y copie de lui-même son état et les services qui y vont. Un service qui a son propre horaire dans `[sauvegarde]` suit le sien. Sans aucun horaire, rien ne part seul : `ruche sauvegarde lancer`.
+
+Un `s3` se joint de chaque machine. La clé d'accès va dans un `secret` de `plateforme`, `identifiant:clé`. Le seau garde ses anciennes versions, et la clé ne peut pas les effacer : `ruche disque` signale l'inverse. [Droits à donner](reference-sauvegarde.md#dans-un-stockage-s3).
+
+Un `nfs` se joint aussi de chaque machine. Il ne reçoit que des données chiffrées, mais n'a pas d'effacement différé : un pirate qui tient la machine peut y détruire les copies.
+
 Le nom `interne` est pris : c'est le disque de Ruche dans `ruche disque`.
 
 | Champ | Forme | Défaut | Rôle |
 |---|---|---|---|
-| `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine |
-| `machine` | nom | obligatoire | machine où se trouve ce dossier |
-| `dossier` | texte | obligatoire | chemin absolu du dossier, hors de `/var/lib/ruche` |
+| `type` | choix | obligatoire | sorte de disque. `"vm"` : un dossier d'une machine. `"s3"` : un seau d'un stockage compatible S3, que chaque machine joint elle-même. `"nfs"` : un export d'un serveur NFS 4.2 ou 4.1, que Ruche monte lui-même, le temps de copier |
+| `machine` | nom | obligatoire avec `type = "vm"` | machine où se trouve ce dossier |
+| `dossier` | texte | obligatoire avec `type = "vm"` | chemin absolu du dossier, hors de `/var/lib/ruche` |
+| `adresse` | texte | obligatoire avec `type = "s3"` | adresse du stockage, `https://hôte` ou `https://hôte:port`. `http://` demande `reseau_local = true` |
+| `region` | texte | obligatoire avec `type = "s3"` | région du seau ; pour MinIO, `"us-east-1"` sauf réglage |
+| `seau` | texte | obligatoire avec `type = "s3"` | nom du seau (`bucket`), déjà créé, avec ses versions gardées |
+| `prefixe` | texte | aucun | avec `type = "s3"` : dossier dans le seau ; sans lui, sa racine |
+| `secret` | nom | obligatoire avec `type = "s3"` | `secret` de `plateforme` qui contient la clé d'accès, sur une ligne : `identifiant:clé` |
+| `reseau_local` | `true` ou `false` | `false` | avec `type = "s3"` : accepte que l'adresse soit celle d'une machine du réseau local, comme un MinIO à la maison. Sans lui, une adresse privée est refusée |
+| `serveur` | texte | obligatoire avec `type = "nfs"` | nom ou adresse du serveur NFS |
+| `export` | texte | obligatoire avec `type = "nfs"` | chemin absolu que ce serveur exporte ; ne le montez pas vous-même |
 | `usage` | choix | obligatoire | à quoi sert ce disque. `"sauvegarde"` : il reçoit des copies |
-| `defaut` | `true` ou `false` | `false` | reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine |
+| `defaut` | `true` ou `false` | `false` | reçoit les copies des services `stateful` qui n'ont pas de `[sauvegarde]` ; un seul par machine, et un `s3` ou un `nfs` vaut pour toutes |
+| `heure` | texte | avec `fuseau` ; jamais avec `toutes_les` | heure de la copie automatique, de `"00:00"` à `"23:59"`, dans le fuseau `fuseau`. Dans un cluster, chaque machine y ajoute un décalage qui ne change pas, 10 minutes au plus |
+| `fuseau` | texte | obligatoire avec `heure` | fuseau horaire de `heure`, par son nom IANA |
+| `jours` | liste de textes | aucun | jours de copie, de `"lundi"` à `"dimanche"`, avec `heure`. Sans lui, tous les jours |
+| `toutes_les` | durée | aucun | à la place de `heure` : intervalle entre deux copies, de `"1m"` à `"168h"`, compté depuis minuit UTC |
+| `debit_max` | taille | aucun | avec `type = "vm"` : octets par seconde, au plus, que chaque autre machine du cluster envoie sur ce disque, `"64Ki"` au moins ; sans lui, la moitié de ce que le lien sait porter ; les copies de cette machine et les restaurations ne sont pas bridées |
+| `part_max` | entier | aucun | avec `type = "vm"` : part du disque que chaque autre machine du cluster peut occuper, corbeille comprise, de 1 à 95 centièmes ; sans elle, 50 |
 
 ## `depot`
 

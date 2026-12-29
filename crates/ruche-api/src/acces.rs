@@ -353,6 +353,9 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
         // 2 parts tapées sur un autre poste, un mot de passe qui ouvre toutes les
         // copies, un serveur entier remplacé : jamais par le réseau.
         (_, ["restaurer-machine"] | ["sauvegarde", "cle", ..]) => Exige::SurPlace,
+        // Dit où les autres machines peuvent écrire : l'une d'elles, piratée, saurait se
+        // donner une clé d'administration.
+        ("POST", ["disques", _, "accepter"]) => Exige::SurPlace,
         // Lire.
         (
             "GET",
@@ -401,7 +404,8 @@ fn exige(method: &Method, segs: &[&str]) -> Exige {
             | ["images", "harden"]
             | ["debug", .., "signal" | "session" | "capture" | "revocation"]
             | ["sauvegarde", "lancer"]
-            | ["disques", _, "mesurer" | "accepter"]
+            | ["sauvegarde", "accepter", ..]
+            | ["disques", _, "mesurer"]
             | ["depots", _, "pause" | "reprendre"]
             | ["alerte", "essai"],
         )

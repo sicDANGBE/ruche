@@ -23,6 +23,8 @@ struct Essai {
     image: String,
     miroir: String,
     parts: Vec<String>,
+    /// Le programme du démon : un script peut y ajouter son environnement.
+    programme: PathBuf,
     demon: Option<Daemon>,
     _purge: Purge,
 }
@@ -42,6 +44,7 @@ impl Essai {
             image: probe_image(reg, "1000"),
             miroir: format!("{registre}=http://{registre}"),
             parts: init(&data),
+            programme: bin(),
             donnees,
             disque,
             demon: None,
@@ -70,9 +73,14 @@ impl Essai {
     }
 
     fn demarrer(&mut self) {
-        let d = Daemon::start(&self.data(), &["--miroir", &self.miroir]);
-        unlock(&d.socket, &self.parts);
-        self.demon = Some(d);
+        self.allumer();
+        unlock(&self.demon.as_ref().unwrap().socket, &self.parts);
+    }
+
+    /// Démarre, et reste verrouillé.
+    fn allumer(&mut self) {
+        let miroir = ["--miroir", &self.miroir];
+        self.demon = Some(Daemon::start_as(&self.programme, &self.data(), &miroir));
     }
 
     fn ruche(&self, args: &[&str]) -> (bool, String) {
@@ -135,6 +143,10 @@ impl Essai {
     }
 
     fn restic(&self, args: &[&str]) -> Vec<u8> {
+        self.restic_de(&self.disque.mnt.path().join("machine-1-1"), args)
+    }
+
+    fn restic_de(&self, depot: &Path, args: &[&str]) -> Vec<u8> {
         let mut cle = Command::new(bin());
         cle.arg("--socket")
             .arg(&self.demon.as_ref().unwrap().socket);
@@ -149,7 +161,7 @@ impl Essai {
         let mot = String::from_utf8(cle.wait_with_output().unwrap().stdout).unwrap();
         let o = Command::new("restic")
             .args(["--no-cache", "-r"])
-            .arg(self.disque.mnt.path().join("machine-1-1"))
+            .arg(depot)
             .args(args)
             .env("RESTIC_PASSWORD", mot.trim())
             .output()

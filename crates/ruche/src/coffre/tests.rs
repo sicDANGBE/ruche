@@ -2,9 +2,15 @@
 
 mod echange;
 mod etat;
+mod horaire;
+mod loin;
 mod machines;
+mod menage;
+mod nas;
 mod pertes;
 mod restaurer;
+mod reste;
+mod s3;
 mod serveur;
 
 use std::collections::VecDeque;
@@ -29,27 +35,59 @@ use super::etat::{Essai, Suivi, Suivis};
 use super::hote::{Export, Garde, Hote, Volumes};
 use super::machine::{Ici, Reglages};
 use super::mesure::{Mesureur, Sonde, mesurer};
-use super::processus::{GENERATION, Mission, Nouvelle, Place, Usage, chercher, servir, trame};
+use super::nfs::{self, Distant};
+use super::processus::{
+    GENERATION, Lieu, Mission, Nouvelle, Place, Usage, chercher, servir, trame,
+};
+use super::s3::Attente;
 use super::service::{Coffre, Delais, Fait, Lanceur};
 use super::{Echec, cle};
 use crate::keyring::tests::Env;
 
 /// `ruche __coffre` dans un fil : tout, sauf l'enfermement.
-pub fn fil(canal: UnixStream, m: Mission, tube: Option<OwnedFd>) {
+pub fn fil(canal: UnixStream, mut m: Mission, tube: Option<OwnedFd>, prise: Option<UnixStream>) {
     std::thread::spawn(move || {
         let mener = || {
-            if let Usage::Chercher(machine) = m.usage {
+            let s3 = m.disque.distant.as_ref().and_then(Distant::s3).cloned();
+            // Pas de vrai montage ici : l'export est un dossier de cette machine.
+            if let Some(Distant::Nfs(c)) = &m.disque.distant {
+                m.disque.dossier = c.export.clone().into();
+                if nfs::repondre(&canal, &m)? {
+                    return Ok(());
+                }
+            }
+            if let (Usage::Chercher(machine), None) = (m.usage, &s3) {
                 return chercher(&canal, &m, machine);
             }
-            let _depot = m.ouvrir()?;
+            if let Usage::Recevoir(_) = m.usage {
+                attendre_le_disque(&m.disque.dossier.join(&m.disque.depot));
+            }
+            let (prise, lieu) = match (s3, prise) {
+                (Some(c), Some(p)) => {
+                    let a = Attente::preparer(&m, c, p, m.cache.clone())?;
+                    (None, Lieu::Attendu(Box::new(a)))
+                }
+                (_, prise) => (prise, Lieu::Dossier),
+            };
+            if m.loin.is_none() && matches!(lieu, Lieu::Dossier) {
+                m.ouvrir()?;
+            }
+            let tenu = match m.usage {
+                Usage::Recevoir(but) => Some(super::recevoir::avant(&canal, &m, but)?),
+                _ => None,
+            };
             let place = Place {
                 usage: m.usage,
                 nom: m.disque.nom.clone(),
+                distant: m.disque.distant.is_some(),
                 depot: m.disque.dossier.join(&m.disque.depot),
                 volumes: m.volumes.clone(),
                 tube,
                 battement: m.battement,
                 coupe: || (),
+                loin: prise.map(|p| (p, m.loin.unwrap_or_default())),
+                tenu,
+                lieu,
             };
             servir(&canal, place)
         };
@@ -85,6 +123,8 @@ fn delais() -> Delais {
         reste: Duration::from_secs(2),
         export: Duration::from_secs(8),
         reprise: Duration::from_secs(1),
+        suite: Duration::from_millis(50),
+        suite_fin: Duration::from_secs(8),
         ..Delais::default()
     }
 }
@@ -112,6 +152,8 @@ struct Faux {
     /// Volumes neufs créés, et le numéro de celui qui échoue.
     neufs: AtomicUsize,
     neufs_rate: AtomicUsize,
+    /// Aucune suite de restauration ne commence.
+    retenue: AtomicBool,
     /// Pourquoi le service doit rester arrêté.
     bloque: Mutex<Option<String>>,
     /// Ce que fait le service quand il est relancé.
@@ -250,6 +292,21 @@ impl Hote for Arc<Faux> {
                 base_uid: 0,
             })
         })
+    }
+
+    fn ateliers<'a>(
+        &'a self,
+        _: &'a ServiceSpec,
+        volumes: Vec<super::hote::Atelier>,
+    ) -> BoxFuture<'a, Result<u32, Echec>> {
+        if self.retenue.load(SeqCst) {
+            return Box::pin(async { Err(Echec::new("R1728", "suite retenue")) });
+        }
+        for a in volumes {
+            assert!(a.volume.is_dir());
+            std::fs::create_dir_all(a.atelier).unwrap();
+        }
+        Box::pin(async { Ok(0) })
     }
 
     fn libre(&self) -> Result<u64, Echec> {
@@ -941,8 +998,9 @@ async fn empty_mount_point_is_refused() {
     assert!(!e.depot().exists());
     // Un disque de remplacement, confirmé, repart de zéro.
     std::fs::remove_dir_all(&ailleurs).unwrap();
-    assert!(e.coffre.accepter(&"coffre".parse().unwrap()).await.unwrap());
-    assert!(!e.coffre.accepter(&"autre".parse().unwrap()).await.unwrap());
+    let accepter = async |nom: &str| e.coffre.accepter(&nom.parse().unwrap()).await.unwrap();
+    assert!(accepter("coffre").await.is_some());
+    assert!(accepter("autre").await.is_none());
     e.copier("site").await.unwrap();
     assert_eq!(e.relire().await.len(), 1);
 }
@@ -980,6 +1038,37 @@ async fn folder_on_the_system_disk_needs_a_yes() {
     // L'accord n'a servi qu'une fois.
     std::fs::remove_dir_all(d.path().join("machine-1-1")).unwrap();
     assert_eq!(code(e.copier("site").await), "R1703");
+}
+
+/// Accepter un disque déjà en service, pour l'ouvrir aux autres machines, ne laisse pas
+/// les copies d'ici partir sur le disque du système une fois ce disque débranché.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_disk_is_still_missed_once_unplugged() {
+    let e = Essais::new().await;
+    let (disque, systeme) = (
+        tempfile::tempdir_in("/dev/shm").unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let montage = systeme.path().join("mnt");
+    let vers = |cible: &Path| {
+        let _ = std::fs::remove_file(&montage);
+        std::os::unix::fs::symlink(cible, &montage).unwrap();
+    };
+    for d in [disque.path(), systeme.path()] {
+        std::fs::create_dir(d.join("copies")).unwrap();
+    }
+    vers(disque.path());
+    e.declarer_disque("coffre", &montage.join("copies")).await;
+    e.fichiers("site", "").await;
+    e.copier("site").await.unwrap();
+    let dit = e.coffre.accepter(&"coffre".parse().unwrap()).await;
+    assert_eq!(dit.unwrap().unwrap()["systeme"], false);
+    vers(systeme.path());
+    assert_eq!(code(e.copier("site").await), "R1721");
+    assert!(vide(&systeme.path().join("copies")));
+    vers(disque.path());
+    e.copier("site").await.unwrap();
+    assert!(vide(&systeme.path().join("copies")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

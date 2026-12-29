@@ -554,6 +554,8 @@ impl Essais {
         self.env.state.write(r.ecriture()).await.unwrap();
         let forme = Forme::Cluster { temoin: false };
         self.env.state.changer_forme(forme).await.unwrap();
+        let annonce = ruche_state::Annonce::ici().ecriture(2);
+        self.env.state.write(annonce).await.unwrap();
         r
     }
 }
@@ -642,17 +644,23 @@ fn a_service_placed_by_ruche_comes_to_the_new_server() {
 /// reviennent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cluster_state_wins() {
-    volumes_d_un_cluster(false).await;
+    volumes_d_un_cluster(false, false).await;
 }
 
 /// Un `ruche rekey` depuis la dernière copie : le `ruche.cle` du disque ne s'ouvre plus
 /// avec la clé maître en service, l'état du cluster a la bonne enveloppe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volumes_come_back_after_a_later_rekey() {
-    volumes_d_un_cluster(true).await;
+    volumes_d_un_cluster(true, false).await;
 }
 
-async fn volumes_d_un_cluster(rekey: bool) {
+/// Le dossier donné par `--depuis` est ici : le bilan ne le cherche pas ailleurs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn given_folder_is_on_this_machine() {
+    volumes_d_un_cluster(false, true).await;
+}
+
+async fn volumes_d_un_cluster(rekey: bool, inconnu: bool) {
     let e = Essais::new().await;
     e.garni("site", "bonjour").await;
     e.garni("vivant", "vieux").await;
@@ -664,7 +672,11 @@ async fn volumes_d_un_cluster(rekey: bool) {
     }
 
     // Depuis la copie : le cluster a repris les services, l'un sans ses volumes.
-    e.en_cluster().await;
+    let mut r = e.en_cluster().await;
+    if inconnu {
+        r.machines[0].nom = "neuf".parse().unwrap();
+        e.env.state.write(r.ecriture()).await.unwrap();
+    }
     let k: NamespacePath = "m".parse().unwrap();
     for (n, par) in [("site", "node evict"), ("range", "marie")] {
         if n == "range" {
@@ -690,8 +702,19 @@ async fn volumes_d_un_cluster(rekey: bool) {
         epoques,
     };
     let demande = json!({ "volumes": volumes });
+    if inconnu {
+        // Rendu d'ailleurs : aucun disque déclaré ne mène à ce dossier.
+        let k = ObjectKey {
+            kind: Kind::Disque,
+            namespace: "plateforme".parse().unwrap(),
+            name: "coffre".parse().unwrap(),
+        };
+        e.env.state.write(Command::Delete(k)).await.unwrap();
+    }
     let mut l = e.coffre.clone().remonter(demande.clone());
     let (v, code) = suite(&mut l).await;
+    assert!(!v.to_string().contains("pas dans le cluster"), "{v}");
+    assert_eq!(v["pannes"], json!([]), "{v}");
     assert_eq!(noms(&v["manques"]), ["m/range"], "jamais copié : {v}");
     assert_eq!((code, &v["rendus"]), (Some(1), &json!(1)), "{v}");
     let site = std::fs::read_to_string(e.volume("site").join("page"));
@@ -931,7 +954,7 @@ async fn odd_generation_is_not_a_replacement() {
     assert_eq!(code(e.copier("site").await), "R1737");
     assert!(!e.coffre.remplacee());
     let c = e.contenu(None).await;
-    assert_eq!(code(c.generation()), "R1737");
+    assert_eq!(c.generation().unwrap(), 1);
     std::fs::write(&f, "abime").unwrap();
     assert_eq!(code(e.copier("site").await), "R1737");
     assert!(!e.coffre.remplacee());
@@ -942,6 +965,63 @@ async fn odd_generation_is_not_a_replacement() {
 }
 
 /// Un disque de l'ancien serveur, pas branché : dit avant, et à la fin.
+/// Un disque hostile annonce un numéro énorme : il n'est ni suivi, ni gardé, et les
+/// restaurations suivantes marchent encore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn huge_generation_on_a_disk_closes_no_door() {
+    let e = Essais::new().await;
+    e.garni("site", "bonjour").await;
+    e.etat_copie().await;
+    for faux in [999_999, 1_000_000, 1_000_001, 1 << 41] {
+        e.regler_generation(faux);
+        let c = e.contenu(None).await;
+        assert_eq!(c.generation().unwrap(), 1, "{faux}");
+        let dit = c.a_savoir().join(" ; ");
+        assert!(dit.contains(&faux.to_string()) || faux > 1 << 40, "{dit}");
+        assert!(dit.contains("il sera refait"), "{dit}");
+    }
+    // Un peu d'avance : cet état est d'avant une restauration, et le numéro est suivi.
+    e.regler_generation(40);
+    assert_eq!(e.contenu(None).await.generation().unwrap(), 41);
+
+    e.regler_generation(999_999);
+    let neuf = Neuf::new().await;
+    neuf.poser(&e, &e.contenu(None).await, false).await.unwrap();
+    assert_eq!(e.generation(), "1\n");
+    let m = neuf.demarrer().await;
+    m.ring.unlock(&e.env.shares[..2]).unwrap();
+    assert_eq!(m.suite(Value::Null).await.1, 0);
+    m.coffre.copier_etat().await.unwrap()[0]
+        .resultat
+        .as_ref()
+        .unwrap();
+}
+
+/// Un état déjà empoisonné, avec un ancien Ruche, se remonte et copie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poisoned_state_still_comes_back() {
+    let e = Essais::new().await;
+    e.garni("site", "bonjour").await;
+    let put = Command::PutBlob {
+        key: "coffre/generation".into(),
+        value: b"1000000".to_vec(),
+    };
+    e.env.state.write(put).await.unwrap();
+    e.etat_copie().await;
+    assert_eq!(e.generation(), "1000000\n");
+    let neuf = Neuf::new().await;
+    neuf.poser(&e, &e.contenu(None).await, false).await.unwrap();
+    assert_eq!(e.generation(), "1000001\n");
+    // L'ancien n'y écrit plus, le neuf si.
+    assert_eq!(code(e.copier("site").await), "R1713");
+    let m = neuf.demarrer().await;
+    m.ring.unlock(&e.env.shares[..2]).unwrap();
+    assert_eq!(m.suite(Value::Null).await.1, 0);
+    let faits = m.coffre.copier_etat().await.unwrap();
+    faits[0].resultat.as_ref().unwrap();
+    assert_eq!(e.contenu(None).await.generation().unwrap(), 1_000_002);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_disk_is_named() {
     let e = Essais::new().await;

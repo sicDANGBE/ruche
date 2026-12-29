@@ -272,9 +272,9 @@ async fn backup_routes_follow_the_same_rule_remotely() {
     // Modifier : un code, valable 8 heures.
     let modifier = [
         "sauvegarde/lancer",
+        "sauvegarde/accepter/a/x/web",
         "restaurer/a/x/web",
         "disques/usb/mesurer",
-        "disques/usb/accepter",
         "revenir/a/x/web",
         "alerte/essai",
     ];
@@ -307,6 +307,7 @@ async fn backup_routes_follow_the_same_rule_remotely() {
         ("POST", "inconnue"),
         ("POST", "sauvegarde/inconnue"),
         ("DELETE", "disques/usb"),
+        ("POST", "disques/usb/accepter"),
         ("GET", "debug/a/x/web/inconnue"),
     ] {
         let r = demander(m, &format!("/v1/{p}")).await;

@@ -261,6 +261,27 @@ fn plafonner(
     })
 }
 
+/// Compte dans le volume `vol` ce que contient `atelier` : un dossier à côté de lui, d'où
+/// des fichiers y seront renommés. Sans cela, ext4 refuserait ces renommages (`EXDEV`),
+/// et le plafond ne compterait pas ce qui attend.
+///
+/// Le nombre de fichiers n'est plus plafonné jusqu'au prochain lancement : une copie qui
+/// en a beaucoup arrive en entier.
+pub fn joindre(vol: &Path, atelier: &Path) -> Result<(), RuntimeError> {
+    let voulu = project(vol)?;
+    match voulu {
+        // Un volume sans plafond accepte tout.
+        (_, false) => return Ok(()),
+        v if v == project(atelier)? => {}
+        (id, true) => adopt(atelier, id)?,
+    }
+    let mut q = IfDqblk {
+        valid: QIF_ILIMITS,
+        ..IfDqblk::default()
+    };
+    quotactl(&open(vol)?, Q_SETQUOTA, voulu.0, &mut q).map_err(|e| RuntimeError::io(vol, e))
+}
+
 /// Place occupée et plafond en vigueur. `None` : volume absent, ou pas encore
 /// passé par [`prepare`].
 pub fn usage(vol: &Path) -> Result<Option<Usage>, RuntimeError> {

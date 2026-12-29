@@ -34,6 +34,17 @@ pub(super) const PROGRAMME: u8 = 14;
 const CONSIGNE: &str = "maj_consigne";
 /// Dernière mise à jour ordonnée inscrite à l'audit, dans l'état local.
 const INSCRITE: &str = "maj_inscrite";
+/// Une copie en cours retarde l'ordre du maître de ce temps, au plus. Elle peut être
+/// longue ; des copies qui se suivent sans fin ne bloquent pas pour autant les mises à
+/// jour.
+const COPIE: Duration = Duration::from_secs(6 * 3600);
+/// Sans question du maître pendant ce temps, cette attente repart de zéro.
+const OUBLI: Duration = Duration::from_secs(10 * 60);
+/// De même pour une copie commencée pendant le téléchargement. Le maître attend le retour
+/// de la machine 20 minutes, tout compris.
+const COPIE_ORDRE: Duration = Duration::from_secs(5 * 60);
+/// Et pour une mise à jour que quelqu'un demande.
+const COPIE_DEMANDE: Duration = Duration::from_secs(3600);
 /// Attente d'un morceau du programme.
 const MORCEAU: Duration = Duration::from_secs(30);
 
@@ -93,6 +104,10 @@ pub(super) struct Etat {
     occupee: bool,
     /// Pourquoi elle ne peut pas se mettre à jour sans aide.
     empechee: Option<String>,
+    /// Ce qu'elle finit d'abord : « une copie ». Aussi dans `empechee`, le seul des deux
+    /// qu'un maître plus ancien connaît.
+    #[serde(default)]
+    attend: Option<String>,
 }
 
 /// Une autre machine, vue par le maître.
@@ -194,6 +209,8 @@ fn suite(
             .count();
         let t = if !a.reliee {
             format!("passera à la {vers} à son retour")
+        } else if let Some(quoi) = a.etat.as_ref().and_then(|e| e.attend.as_ref()) {
+            format!("passera à la {vers} à la fin d'{quoi} en cours")
         } else if let Some(e) = a.etat.as_ref().map(|e| e.empechee.as_ref()) {
             match e {
                 Some(e) => format!("{e} : lancez-y `sudo ruche update`"),
@@ -228,6 +245,10 @@ pub(super) struct Conduite {
     paquet: Option<Arc<Paquet>>,
     cherche: Option<Instant>,
     ordonnee: Option<(u64, Instant)>,
+    /// Ici, une copie en cours : vue la première fois, et la dernière.
+    copie: Option<(Instant, Instant)>,
+    /// La mise à jour, prête, en attend la fin.
+    attend: Option<&'static str>,
     /// Ce qui est dit de chaque machine par `ruche node`.
     pub(super) dits: BTreeMap<u64, String>,
 }
@@ -245,6 +266,38 @@ pub(super) async fn publiee() -> Result<ruche_api::Publiee, NoeudError> {
         publiee: ecrite(p),
         plus_recente: version(VERSION).is_some_and(|v| v < p),
     })
+}
+
+/// « une copie », « une restauration »
+fn une(quoi: &str) -> String {
+    format!("une {quoi}")
+}
+
+/// Vrai si une copie vue maintenant retarde encore l'ordre du maître.
+fn retarde(copie: &mut Option<(Instant, Instant)>, occupee: bool, ici: Instant) -> bool {
+    if !occupee {
+        *copie = None;
+        return false;
+    }
+    let suite = copie.filter(|(_, vue)| ici - *vue < OUBLI);
+    let debut = suite.map_or(ici, |(debut, _)| debut);
+    *copie = Some((debut, ici));
+    ici - debut < COPIE
+}
+
+/// Attend que `occupee` ne rende plus rien, `max` au plus. Rend ce qui dure encore.
+async fn finir_d_abord(
+    occupee: impl Fn() -> Option<&'static str>,
+    max: Duration,
+) -> Option<&'static str> {
+    let debut = Instant::now();
+    loop {
+        let quoi = occupee()?;
+        if debut.elapsed() >= max {
+            return Some(quoi);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 async fn installer(programme: Vec<u8>, v: Version) -> Result<(), String> {
@@ -314,13 +367,47 @@ impl Cluster {
         let c: Consigne = serde_json::from_slice(corps).map_err(|e| e.to_string())?;
         self.suivre_consigne(&c).await?;
         let occupee = verrou(&self.conduite).occupee;
+        let attend = self.retardee();
         let e = Etat {
             consigne: self.consigne(),
             suivi: Suivi::actuel(),
             occupee,
-            empechee: ordre::prete().await.err(),
+            empechee: (ordre::prete().await.err())
+                .or_else(|| Some(format!("{} est en cours", attend.as_ref()?))),
+            attend,
         };
         serde_json::to_vec(&e).map_err(|e| e.to_string())
+    }
+
+    /// Ce que cette machine finit avant d'obéir au maître.
+    fn retardee(&self) -> Option<String> {
+        let quoi = self.occupation();
+        let mut c = verrou(&self.conduite);
+        let oui = retarde(&mut c.copie, quoi.is_some(), Instant::now());
+        quoi.filter(|_| oui).map(une)
+    }
+
+    /// Laisse finir une copie ou une restauration, `max` au plus, avant d'installer.
+    async fn laisser_finir(&self, v: Version, max: Duration) {
+        let Some(quoi) = self.occupation() else {
+            return;
+        };
+        let vers = ecrite(v);
+        ruche_journal::info!(
+            "mise à jour vers la {vers} : {} est en cours, attente de sa fin, {} min au plus",
+            une(quoi),
+            max.as_secs() / 60
+        );
+        verrou(&self.conduite).attend = Some(quoi);
+        let reste = finir_d_abord(|| self.occupation(), max).await;
+        verrou(&self.conduite).attend = None;
+        if let Some(quoi) = reste {
+            ruche_journal::warn!(
+                "mise à jour vers la {vers} : {} dure encore, elle est coupée ; {}",
+                une(quoi),
+                update::apres_coupure(quoi)
+            );
+        }
     }
 
     /// Réponse à [`ORDRE`] : vérifie tout, puis télécharge et installe après
@@ -336,6 +423,9 @@ impl Cluster {
             return Err("mises à jour suspendues".into());
         }
         ordre::prete().await?;
+        if let Some(quoi) = self.retardee() {
+            return Err(format!("{quoi} est en cours"));
+        }
         let moi = self.moi.upgrade().ok_or("arrêt en cours")?;
         self.occuper(p.version, false)?;
         let de = de.clone();
@@ -361,6 +451,7 @@ impl Cluster {
             version: version.map(ecrite),
             etat,
             raison,
+            attend: verrou(&self.conduite).attend,
         }
     }
 
@@ -408,6 +499,7 @@ impl Cluster {
         tokio::spawn(async move {
             let r = async {
                 let programme = p.telecharger(&web).await?;
+                moi.laisser_finir(v, COPIE_DEMANDE).await;
                 installer(programme, v).await
             };
             moi.finir_maj(v, r.await);
@@ -437,6 +529,7 @@ impl Cluster {
                 p.verifier(&Paquet::nom(), b).await?
             }
         };
+        self.laisser_finir(p.version, COPIE_ORDRE).await;
         installer(programme, p.version).await
     }
 
@@ -867,6 +960,54 @@ mod tests {
         );
         vps.etat = None;
         assert!(faire(&[vps]).1[&VPS].starts_with("trop ancienne"));
+    }
+
+    /// Une copie en cours : son tour attend, les autres passent. Un maître plus ancien ne
+    /// l'ordonne pas non plus.
+    #[test]
+    fn copy_in_progress_is_not_cut() {
+        let mut vps = autre(VPS, VIEILLE);
+        vps.etat = Some(Etat {
+            attend: Some("une copie".into()),
+            empechee: Some("une copie est en cours".into()),
+            ..Etat::default()
+        });
+        let (s, d) = faire(&[autre(PC, VIEILLE), vps.clone()]);
+        assert_eq!(s, Suite::Ordonner(PC));
+        assert_eq!(d[&VPS], "passera à la 0.5.0 à la fin d'une copie en cours");
+        // Ce que lit un maître d'avant, et ce que répond une machine d'avant.
+        let mut ancien = serde_json::to_value(&vps.etat).unwrap();
+        ancien.as_object_mut().unwrap().remove("attend");
+        vps.etat = serde_json::from_value(ancien).unwrap();
+        assert_eq!(faire(&[vps]).0, Suite::Attendre);
+    }
+
+    /// L'attente est bornée, même si des copies se suivent sans fin.
+    #[test]
+    fn endless_copies_delay_an_update_six_hours_at_most() {
+        let t = Instant::now();
+        let min = |n: u64| t + Duration::from_secs(n * 60);
+        let mut c = None;
+        for n in 0..360 {
+            assert!(retarde(&mut c, true, min(n)), "{n}");
+        }
+        assert!(!retarde(&mut c, true, min(360)));
+        // Finie, ou plus personne n'a demandé : le compte repart.
+        assert!(!retarde(&mut c, false, min(361)));
+        assert!(retarde(&mut c, true, min(362)));
+        assert!(retarde(&mut c, true, min(3000)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn install_waits_for_the_copy_but_not_for_ever() {
+        let debut = Instant::now();
+        let fin = Duration::from_secs(60);
+        let copie = || (debut.elapsed() < fin).then_some("copie");
+        assert_eq!(finir_d_abord(copie, COPIE_ORDRE).await, None);
+        assert_eq!(debut.elapsed(), fin);
+        let sans_fin = finir_d_abord(|| Some("copie"), COPIE_ORDRE).await;
+        assert_eq!(sans_fin, Some("copie"));
+        assert_eq!(debut.elapsed(), fin + COPIE_ORDRE);
     }
 
     #[test]

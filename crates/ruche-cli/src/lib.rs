@@ -61,6 +61,7 @@ pub use depot::DepotAction;
 pub use install::{InstallArgs, Taille, UninstallArgs, UpdateArgs};
 pub use master::{line as saisir, read_shares, send as send_shares, show as show_shares};
 pub use mfa::refused;
+pub use mfa::{lire_prive, read_hidden as demander_cache};
 pub use noeud::{regler_maj, rejoindre};
 pub use rendu::{Couleur, jour};
 pub use sauvegarde::montrer as montrer_cle_copies;
@@ -197,7 +198,8 @@ pub enum Commande {
     /// Montre où en sont les copies des services, ou les lance.
     ///
     /// « Copie locale » : sur un disque de cette machine. « Copie ailleurs » : sur
-    /// celui d'une autre. La date est celle de la dernière copie écrite.
+    /// celui d'une autre. La date est celle de la dernière copie écrite. Dessous, celle de
+    /// la prochaine : l'horaire s'écrit dans le `disque` ou dans `[sauvegarde]`.
     #[command(after_help = "Exemples :
   sudo ruche sauvegarde                             où en est chaque service
   sudo ruche sauvegarde lister base -n maison/site  les copies d'un service
@@ -231,8 +233,14 @@ Pour remettre un service comme il était : `ruche restaurer`.")]
   sudo ruche restaurer base -n maison/site                  la dernière copie
   sudo ruche restaurer base -n maison/site --copie 1f3a9c2e  une plus ancienne
   sudo ruche restaurer base -n maison/site --depuis usb     d'un disque précis
+  sudo ruche restaurer base -n maison/site --avant 2026-12-20  comme il était ce jour-là
   sudo ruche restaurer base -n maison/site --annuler        revient au volume d'avant
+  sudo ruche restaurer video -n maison/site --renoncer      n'attend plus le reste des fichiers
   sudo ruche restaurer --machine --depuis /mnt/coffre       remonte un serveur entier
+  sudo ruche restaurer --machine --depuis https://s3.example.org/copies/ruche --region eu-west-3
+                                                            depuis un stockage S3
+  sudo ruche restaurer --machine --depuis nfs://nas.maison/volume1/copies
+                                                            depuis un serveur NFS
   sudo ruche restaurer --machine --abandonner               y renonce, avant ses services
 
 Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md.")]
@@ -244,20 +252,40 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
         /// Remonte le serveur entier.
-        #[arg(long, conflicts_with_all = ["service", "namespace", "annuler"])]
+        #[arg(long, conflicts_with_all = ["service", "namespace", "annuler", "renoncer"])]
         machine: bool,
         /// Numéro d'une copie, ou son début ; sans lui, la dernière. Avec `--machine` :
         /// une copie de l'état, et les services reviennent à la même époque.
         #[arg(long, value_name = "NUMÉRO")]
         copie: Option<String>,
         /// Disque à lire, par son nom ; sans lui, celui de la machine, puis les autres.
-        /// Avec `--machine` : le dossier où il est monté.
+        /// Avec `--machine` : le dossier où il est monté, l'adresse d'un stockage S3,
+        /// `https://hôte/seau/préfixe`, ou un serveur NFS, `nfs://serveur/export`.
         #[arg(long, value_name = "DISQUE", add = Noms::new(complete::disques))]
         depuis: Option<String>,
+        /// Avec un stockage S3 : sa région.
+        #[arg(long, requires_all = ["machine", "depuis"])]
+        region: Option<String>,
+        /// Avec un stockage S3 : il est sur votre réseau. Permet aussi `http://`.
+        #[arg(long, requires_all = ["machine", "depuis"])]
+        reseau_local: bool,
+        /// Avec un stockage S3 : fichier où est sa clé d'accès, `identifiant:clé`. Sans
+        /// lui, elle est demandée, sans s'afficher. Elle remplace celle de la copie.
+        #[arg(long, value_name = "FICHIER", requires = "machine")]
+        cle_s3: Option<PathBuf>,
+        /// Rien de plus récent que cette date, à l'heure d'ici. Sur le disque d'une autre
+        /// machine : tout ce qui y était arrivé avant, même effacé depuis moins de 30
+        /// jours ; c'est le recours après un piratage.
+        #[arg(long, value_name = "DATE", value_parser = rendu::lire_date, conflicts_with = "machine")]
+        avant: Option<u64>,
         /// Remet le volume d'avant la dernière restauration, ou arrête celle qui
         /// attend l'accord.
-        #[arg(long, conflicts_with_all = ["copie", "depuis"])]
+        #[arg(long, conflicts_with_all = ["copie", "depuis", "avant"])]
         annuler: bool,
+        /// N'attend plus les fichiers qui arrivent encore après `demarrer_apres` : le
+        /// service reste comme il est, et ses copies reprennent.
+        #[arg(long, conflicts_with_all = ["copie", "depuis", "avant", "annuler"])]
+        renoncer: bool,
         /// Avec `--machine` : toutes les machines de l'ancien cluster sont perdues,
         /// celle-ci repart seule.
         #[arg(long, requires = "machine")]
@@ -274,12 +302,15 @@ Les numéros de copie : `ruche sauvegarde lister`. Voir docs/guide-sauvegarde.md
     ///
     /// « Écriture » : le temps d'écrire 4 Kio et que le disque le confirme, ce
     /// qui compte pour une base. Médiane et pire des 24 dernières heures.
-    /// Mesure toutes les 5 minutes dès qu'un disque est déclaré, sinon à
+    /// Mesure toutes les 5 minutes dès qu'un disque est déclaré, toutes les
+    /// heures par le réseau (S3, NFS), sinon à
     /// chaque consultation.
     #[command(after_help = "Exemples :
   sudo ruche disque                    tous les disques
   sudo ruche disque --json             pour un script
-  sudo ruche disque mesurer coffre     mesure tout de suite")]
+  sudo ruche disque mesurer coffre     mesure tout de suite
+  sudo ruche disque rendre /mnt/disque2/machine-2-1 --vers /mnt/usb/perdu
+                                       les copies d'une autre machine, perdue")]
     Disque {
         /// Action ; sans elle, la liste des disques.
         #[command(subcommand)]
@@ -813,6 +844,10 @@ impl Commande {
                 // Un serveur entier remplacé, 2 parts contre toutes les copies :
                 // le démon les refuse aussi à distance.
                 | Commande::Restaurer { machine: true, .. }
+                | Commande::Disque {
+                    action: Some(DisqueAction::Rendre { .. } | DisqueAction::MettreDeCote { .. }),
+                    ..
+                }
                 | Commande::Sauvegarde {
                     action: Some(SauvegardeAction::Cle { .. }),
                     ..
@@ -1128,12 +1163,51 @@ pub enum DisqueAction {
     /// Ruche refuse d'écrire dans un dossier où il ne retrouve pas ses copies,
     /// ou qui est sur le disque du système : le disque n'y est sans doute pas
     /// monté. Vérifiez-le (`findmnt <dossier>`), puis confirmez.
+    ///
+    /// Lancée sur la machine qui a le disque, elle l'ouvre aux autres machines du cluster,
+    /// dans ce dossier et avec cette part (`part_max`). S'ils changent, confirmez encore.
     #[command(after_help = "Exemple :
   sudo ruche disque accepter coffre")]
     Accepter {
         /// Disque.
         #[arg(value_name = "NOM")]
         nom: ruche_core::Name,
+    },
+    /// Rend le dépôt qu'une autre machine a rempli ici, tel qu'il était à une date.
+    ///
+    /// Pour quand cette autre machine est perdue, ou piratée. Se lance sur celle qui a le
+    /// disque, même si Ruche n'y tourne pas. Rien ne change dans le dépôt : tout ce qui
+    /// était arrivé avant la date est recopié dans un autre dossier, même ce qui a été
+    /// effacé depuis moins de 30 jours. Le contenu reste chiffré.
+    #[command(after_help = "Exemples :
+  sudo ruche disque rendre /mnt/disque2/machine-2-1 --vers /mnt/usb/perdu
+  sudo ruche disque rendre /mnt/disque2/machine-2-1 --vers /mnt/usb/perdu --avant 2026-12-20
+
+Ensuite, sur le serveur neuf : `sudo ruche restaurer --machine --depuis /mnt/usb/perdu`.")]
+    Rendre {
+        /// Dossier du dépôt : `machine-<numéro>-<n>`, dans le dossier du disque.
+        #[arg(value_name = "DÉPÔT", value_hint = clap::ValueHint::DirPath)]
+        depot: PathBuf,
+        /// Dossier d'arrivée, à créer au besoin. Le dépôt y garde son nom.
+        #[arg(long, value_name = "DOSSIER", value_hint = clap::ValueHint::DirPath)]
+        vers: PathBuf,
+        /// Rien de ce qui est arrivé après cette date, à l'heure d'ici.
+        #[arg(long, value_name = "DATE", value_parser = rendu::lire_date)]
+        avant: Option<u64>,
+    },
+    /// Met de côté le dépôt d'une autre machine, pour qu'elle reparte dans un neuf.
+    ///
+    /// Pour après un piratage : cette autre machine a pu rendre son dépôt inutilisable. Se
+    /// lance sur celle qui a le disque. Rien n'est effacé : le dossier change de nom, et
+    /// `ruche disque rendre` le lit toujours.
+    #[command(after_help = "Exemple :
+  sudo ruche disque mettre-de-cote /mnt/disque2/machine-2-1
+
+Ensuite, ici et sur l'autre machine : `sudo ruche disque accepter <nom du disque>`.")]
+    MettreDeCote {
+        /// Dossiers des dépôts : `machine-<numéro>-<n>`, dans le dossier du disque.
+        #[arg(value_name = "DÉPÔT", required = true, value_hint = clap::ValueHint::DirPath)]
+        depots: Vec<PathBuf>,
     },
 }
 
@@ -1159,6 +1233,22 @@ pub enum SauvegardeAction {
         /// Namespace.
         #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
         namespace: Option<String>,
+    },
+    /// Accepte que la copie d'un service ait rétréci de plus de moitié, ou soit abîmée.
+    ///
+    /// Tant que ce n'est pas fait, ses vieilles copies ne sont plus effacées : la bonne
+    /// est peut-être l'une d'elles. Montre d'abord de quoi il s'agit, et demande de
+    /// taper « accepter ».
+    #[command(after_help = "Exemples :
+  sudo ruche sauvegarde accepter base -n maison/site
+  sudo ruche sauvegarde accepter machine -n ruche     l'état de Ruche")]
+    Accepter {
+        /// Service.
+        #[arg(add = Noms::new(complete::services))]
+        service: String,
+        /// Namespace.
+        #[arg(short = 'n', long, add = Noms::new(complete::namespaces))]
+        namespace: String,
     },
     /// Montre les copies d'un service, relues sur chacun de ses disques.
     #[command(after_help = "Exemple :
@@ -1417,6 +1507,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             }),
             ..
         }
+        | Commande::Disque {
+            action: Some(DisqueAction::Rendre { .. } | DisqueAction::MettreDeCote { .. }),
+            ..
+        }
         | Commande::Restaurer { machine: true, .. } => return None,
         Commande::Init { .. } | Commande::Update(_) if cli.sur.is_none() => return None,
         Commande::Update(a) => maj::run(&api, cli.sur.as_deref().unwrap_or_default(), a).await,
@@ -1440,6 +1534,8 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             copie,
             depuis,
             annuler,
+            renoncer,
+            avant,
             ..
         } => {
             let depuis = depuis.as_deref().map(str::parse::<ruche_core::Name>);
@@ -1453,6 +1549,8 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
                 copie: copie.as_deref(),
                 depuis: depuis.as_ref(),
                 annuler: *annuler,
+                renoncer: *renoncer,
+                avant: *avant,
             };
             restaurer::run(&api, &d).await
         }
@@ -1460,6 +1558,10 @@ pub async fn run_client(cli: &Cli) -> Option<ExitCode> {
             action: Some(SauvegardeAction::Lancer { service, namespace }),
             ..
         } => sauvegarde::lancer(&api, service.as_deref(), namespace.as_deref()).await,
+        Commande::Sauvegarde {
+            action: Some(SauvegardeAction::Accepter { service, namespace }),
+            ..
+        } => sauvegarde::accepter_petite(&api, service, namespace).await,
         Commande::Disque { action: None, json } => disque::liste(&api, *json).await,
         Commande::Disque {
             action: Some(DisqueAction::Mesurer { nom }),

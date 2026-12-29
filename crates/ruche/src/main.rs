@@ -32,7 +32,7 @@ mod routes;
 mod sante;
 mod trail;
 
-use ruche_cli::{Commande, SauvegardeAction};
+use ruche_cli::{Commande, DisqueAction, SauvegardeAction};
 use ruche_runtime::prereq::{CheckOptions, RealHost, Severity, check, erasable_trace};
 
 /// Services traçables sans copie protégée, si un démon répond.
@@ -200,16 +200,30 @@ fn main() -> ExitCode {
                     }),
                 ..
             } => return coffre::cle::hors_ligne(depot).await,
+            Commande::Disque {
+                action: Some(DisqueAction::Rendre { depot, vers, avant }),
+                ..
+            } => return coffre::rendre::commande(depot, vers, *avant),
+            Commande::Disque {
+                action: Some(DisqueAction::MettreDeCote { depots }),
+                ..
+            } => return coffre::rendre::mettre_de_cote(depots),
             Commande::Restaurer {
                 copie,
                 depuis,
+                region,
+                reseau_local,
+                cle_s3,
                 cluster_perdu,
                 abandonner,
                 data,
                 ..
             } => {
                 let o = coffre::serveur::commande::Options {
-                    depuis: depuis.as_deref().map(std::path::Path::new),
+                    depuis: depuis.as_deref(),
+                    region: region.as_deref(),
+                    reseau_local: *reseau_local,
+                    cle_s3: cle_s3.as_deref(),
                     copie: copie.as_deref(),
                     cluster_perdu: *cluster_perdu,
                     abandonner: *abandonner,

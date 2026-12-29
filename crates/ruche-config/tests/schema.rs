@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use ruche_config::niveau::{chemins, connue};
+use ruche_config::niveau::{chemins, niveau_de};
 use ruche_config::schema::{
     COMMON, Field, Found, NOTIONS, Need, RESOURCES, Resource, Type, find, from_kube,
 };
@@ -88,11 +88,15 @@ vers = ["j"]
 dossiers = ["x/k", "data"]
 exclure = ["x/k/l"]
 arret = true
+demarrer_apres = ["data/config"]
+heure = "03:00"
+fuseau = "UTC"
+jours = ["lundi"]
 "#,
             ),
             probe(
                 "exec = [\"/h\"]",
-                "[volumes]\nx = { path = \"/g\" }\n[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\n",
+                "[volumes]\nx = { path = \"/g\" }\n[sauvegarde]\nvers = [\"j\"]\nexport = [\"/m\"]\ntoutes_les = \"6h\"\n",
             ),
             probe("exec = [\"/h\"]", ""),
             format!(
@@ -161,16 +165,29 @@ x = {{ path = "/g", size = "1Gi" }}
             };
             quand.map(tache).to_vec()
         }
-        Kind::Disque => vec![
-            r#"namespace = "plateforme"
+        Kind::Disque => [
+            "debit_max = \"5Mi\"\npart_max = 50\nheure = \"03:00\"\nfuseau = \"UTC\"\njours = [\"lundi\"]\n",
+            "toutes_les = \"6h\"\n",
+        ]
+        .map(|quand| {
+            format!(
+                r#"namespace = "plateforme"
 type = "vm"
 machine = "a"
 dossier = "/b"
 usage = "sauvegarde"
 defaut = true
-"#
-            .to_owned(),
-        ],
+{quand}"#
+            )
+        })
+        .into_iter()
+        .chain([
+            "namespace = \"plateforme\"\ntype = \"s3\"\nadresse = \"https://a.example\"\nregion = \"b\"\nseau = \"c\"\nprefixe = \"d\"\nsecret = \"e\"\nreseau_local = true\nusage = \"sauvegarde\"\n"
+                .to_owned(),
+            "namespace = \"plateforme\"\ntype = \"nfs\"\nserveur = \"a.example\"\nexport = \"/b\"\nusage = \"sauvegarde\"\n"
+                .to_owned(),
+        ])
+        .collect(),
         Kind::Config => vec![
             "namespace = \"a\"\n[fichiers]\nx = \"b\"\n[valeurs]\nX = \"b\"\n".to_owned(),
         ],
@@ -608,13 +625,14 @@ fn objects_of_each_level_are_written_the_same() {
     }
 }
 
-/// Un champ ou une valeur que le premier niveau n'a pas doit dire son niveau,
+/// Un champ ou une valeur que les niveaux d'avant n'ont pas doit dire le sien,
 /// dans `NOUVEAUTES` (`niveau.rs`). Un simple texte changé dans [`complete`]
 /// arrive ici aussi : reprendre celui du fichier.
 #[test]
 fn every_later_field_states_its_level() {
     let lire = |(_, json): (String, String)| chemins(&serde_json::from_str(&json).unwrap());
-    let anciens: BTreeSet<String> = level(1).into_iter().flat_map(lire).collect();
+    let anciens: BTreeSet<String> = (1..LEVELS.len()).flat_map(level).flat_map(lire).collect();
+    let dernier = u32::try_from(LEVELS.len()).unwrap();
     for kind in Kind::ALL {
         for d in complete(kind) {
             for c in chemins(&read(&d).unwrap()) {
@@ -622,7 +640,8 @@ fn every_later_field_states_its_level() {
                 if c.starts_with("Service.volumes.data") {
                     continue;
                 }
-                assert!(anciens.contains(&c) || connue(&c), "{c} n'a pas de niveau");
+                let sait = anciens.contains(&c) || niveau_de(&c) == Some(dernier);
+                assert!(sait, "{c} n'a pas de niveau, ou un trop vieux");
             }
         }
     }

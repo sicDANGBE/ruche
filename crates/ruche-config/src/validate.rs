@@ -1,6 +1,7 @@
 //! Passage d'un document TOML brut à un objet validé.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::ops::Range;
 use std::path::Path;
 use std::str::FromStr;
@@ -1127,6 +1128,32 @@ fn genre(cx: &mut Cx<'_>, root: &Sec<'_>, volumes: &Volumes) -> Option<Genre> {
     Some(Genre::Stateless)
 }
 
+/// `heure`, `jours`, `fuseau` ou `toutes_les`, écrits à même `[sauvegarde]` ou un
+/// disque. Aucun : pas d'horaire.
+fn quand(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Quand> {
+    let mut t = toml_edit::Table::new();
+    for champ in schema::QUAND {
+        if let Some((k, v)) = s.t.get_key_value(champ.name) {
+            t.insert_formatted(k, v.clone());
+        }
+    }
+    let premier = t.iter().next().map(|(k, _)| k.to_owned())?;
+    if !t.contains_key("heure") && !t.contains_key("toutes_les") {
+        let span = Cx::item_span(s, &premier);
+        let msg = format!("`{premier}` sans `heure` dans {}", s.label);
+        cx.err("R0270", msg, span).help =
+            Some("ajoutez `heure = \"03:00\"`, ou écrivez seulement `toutes_les = \"6h\"`".into());
+        return None;
+    }
+    let seule = Sec {
+        t: &t,
+        label: s.label.clone(),
+        span: Cx::item_span(s, &premier),
+    };
+    // Une copie manquée se rattrape toujours, et sa durée a ses propres bornes.
+    horaire(cx, &seule).map(|h| h.quand)
+}
+
 fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<SauvegardeSpec> {
     cx.unknown_keys(s, schema::SERVICE_SAUVEGARDE);
     let vers = disques(cx, s);
@@ -1134,6 +1161,7 @@ fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<Sauvega
     let exclure = dossiers(cx, s, "exclure", volumes);
     let dossiers = dossiers(cx, s, "dossiers", volumes);
     let arret = cx.opt_bool(s, "arret").unwrap_or(false);
+    let demarrer_apres = demarrer_apres(cx, s, volumes, &dossiers, &exclure);
     // Un `stateless` ou un dossier nommé ont déjà leur propre message.
     let muette =
         dossiers.is_empty() && exclure.is_empty() && !cx.errors.iter().any(|e| e.code == "R1701");
@@ -1153,6 +1181,7 @@ fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<Sauvega
             ("dossiers", s.t.contains_key("dossiers")),
             ("exclure", s.t.contains_key("exclure")),
             ("arret", arret),
+            ("demarrer_apres", s.t.contains_key("demarrer_apres")),
         ];
         for (cle, _) in en_trop.into_iter().filter(|(_, ecrit)| *ecrit) {
             let span = Cx::item_span(s, cle);
@@ -1163,12 +1192,15 @@ fn sauvegarde(cx: &mut Cx<'_>, s: &Sec<'_>, volumes: &Volumes) -> Option<Sauvega
             );
         }
     }
+    let quand = quand(cx, s);
     let regle = SauvegardeSpec {
         vers: vers?,
         export,
         dossiers,
         exclure,
         arret,
+        quand,
+        demarrer_apres,
     };
     let dehors = regle.hors_copie(gardes(volumes));
     if !dehors.is_empty() {
@@ -1232,11 +1264,59 @@ fn disques(cx: &mut Cx<'_>, s: &Sec<'_>) -> Option<Vec<Name>> {
     Some(out)
 }
 
+/// `demarrer_apres = "data/config"`, ou une liste : ces dossiers doivent être copiés.
+fn demarrer_apres(
+    cx: &mut Cx<'_>,
+    s: &Sec<'_>,
+    volumes: &Volumes,
+    copies: &[String],
+    exclus: &[String],
+) -> Vec<String> {
+    const CLE: &str = "demarrer_apres";
+    let seul = s.t.get(CLE).and_then(|i| i.as_str());
+    let liste = match seul {
+        Some(d) => vec![d.to_owned()],
+        None => cx.str_list(s, CLE).unwrap_or_default(),
+    };
+    // Avec `export`, un seul message suffit.
+    if s.t.contains_key("export") {
+        return liste;
+    }
+    let bons = verifier_dossiers(cx, s, CLE, volumes, &liste);
+    for d in liste.iter().filter(|_| bons) {
+        let dans = |l: &[String]| l.iter().any(|x| est_dans(d, x));
+        let pourquoi = if dans(exclus) {
+            "`exclure` le laisse hors des copies"
+        } else if !copies.is_empty() && !dans(copies) {
+            "`dossiers` ne le copie pas"
+        } else {
+            continue;
+        };
+        let msg = format!("`{d}` dans `{CLE}` ne reviendrait jamais : {pourquoi}");
+        cx.err("R1702", msg, Cx::item_span(s, CLE)).help =
+            Some("nommez un dossier copié, ou retirez `demarrer_apres`".into());
+    }
+    liste
+}
+
 /// Liste de `volume/chemin`, chacun dans un volume gardé.
 fn dossiers(cx: &mut Cx<'_>, s: &Sec<'_>, cle: &str, volumes: &Volumes) -> Vec<String> {
     let liste = cx.str_list(s, cle).unwrap_or_default();
+    verifier_dossiers(cx, s, cle, volumes, &liste);
+    liste
+}
+
+/// Faux si l'un de ces dossiers n'est pas `volume/chemin`, dans un volume gardé.
+fn verifier_dossiers(
+    cx: &mut Cx<'_>,
+    s: &Sec<'_>,
+    cle: &str,
+    volumes: &Volumes,
+    liste: &[String],
+) -> bool {
+    let mut bons = true;
     let gardes: Vec<&str> = gardes(volumes).collect();
-    for d in &liste {
+    for d in liste {
         let volume = d.split('/').next().unwrap_or_default();
         let ephemere = volumes.get(volume) == Some(&true);
         let msg = if ephemere {
@@ -1248,6 +1328,7 @@ fn dossiers(cx: &mut Cx<'_>, s: &Sec<'_>, cle: &str, volumes: &Volumes) -> Vec<S
         } else {
             continue;
         };
+        bons = false;
         let span = Cx::item_span(s, cle);
         cx.err("R1702", msg, span).help = Some(match gardes.first() {
             Some(v) => format!(
@@ -1257,7 +1338,7 @@ fn dossiers(cx: &mut Cx<'_>, s: &Sec<'_>, cle: &str, volumes: &Volumes) -> Vec<S
             None => "ce service n'a aucun volume à garder : ajoutez `[volumes.data]`".into(),
         });
     }
-    liste
+    bons
 }
 
 /// Nom de fichier ou de dossier dans un chemin.
@@ -2223,6 +2304,9 @@ fn droit_obj(
 /// Où Ruche garde ses données : une copie rangée là partirait avec elles.
 const DONNEES: &str = "/var/lib/ruche";
 
+/// Plus lent, une copie ne finirait pas, et un paquet passerait pour un lien mort.
+const DEBIT_MIN: u64 = 64 << 10;
+
 /// Son disque, dans `ruche disque`.
 const DISQUE_DE_RUCHE: &str = "interne";
 
@@ -2248,20 +2332,21 @@ fn disque_obj(
         cx.err("R1705", msg, span).help =
             Some("prenez un autre nom : `ruche disque` les confondrait".into());
     }
-    let vm = match cx.req_str(root, "type", "type = \"vm\"").as_deref() {
-        None => false,
-        Some("vm") => true,
-        Some(autre) => {
-            let msg = match autre {
-                "nfs" | "s3" => format!("les disques `{autre}` ne sont pas encore disponibles"),
-                _ => format!("type de disque inconnu `{autre}`"),
-            };
+    let sorte = cx.req_str(root, "type", "type = \"vm\"");
+    let sorte = sorte.and_then(|s| match s.as_str() {
+        "vm" => Some(Sorte::Vm),
+        "s3" => Some(Sorte::S3),
+        "nfs" => Some(Sorte::Nfs),
+        autre => {
+            let msg = format!("type de disque inconnu `{autre}`");
             let span = Cx::item_span(root, "type");
-            cx.err("R1705", msg, span).help =
-                Some("écrivez `type = \"vm\"` : un dossier d'une machine".into());
-            false
+            cx.err("R1705", msg, span).help = Some(
+                "`\"vm\"` : un dossier d'une machine ; `\"nfs\"` : un export d'un serveur ; `\"s3\"` : un seau"
+                    .into(),
+            );
+            None
         }
-    };
+    });
     let usage = match cx
         .req_str(root, "usage", "usage = \"sauvegarde\"")
         .as_deref()
@@ -2291,21 +2376,243 @@ fn disque_obj(
             None
         }
     };
-    let machine: Option<Name> = cx.parsed(root, "machine", "machine = \"dsm01\"", true);
-    let dossier = cx.req_str(root, "dossier", "dossier = \"/mnt/disque2\"");
-    let dossier = dossier.and_then(|d| dossier_de_disque(cx, root, &d));
+    let lieu = sorte.and_then(|s| {
+        s.seule(cx, root);
+        match s {
+            Sorte::Vm => lieu_vm(cx, root),
+            Sorte::S3 => lieu_s3(cx, root),
+            Sorte::Nfs => lieu_nfs(cx, root),
+        }
+    });
     let defaut = cx.opt_bool(root, "defaut").unwrap_or(false);
-    let lieu = Lieu::Vm {
-        machine: machine?,
-        dossier: dossier?,
-    };
+    let quand = quand(cx, root);
+    let debit_max: Option<Memory> = cx.parsed(root, "debit_max", "debit_max = \"5Mi\"", false);
+    if debit_max.is_some_and(|d| d.0 < DEBIT_MIN) {
+        let span = Cx::item_span(root, "debit_max");
+        cx.err("R1705", "`debit_max` est trop bas", span).help = Some(
+            "`\"64Ki\"` par seconde au moins, soit 5 Gio par jour ; `\"5Mi\"` pour une ligne à 100 Mbit/s".into(),
+        );
+    }
+    let part_max = cx.opt_int(root, "part_max", i64::MAX);
+    if part_max.is_some_and(|p| !(1..=95).contains(&p)) {
+        let span = Cx::item_span(root, "part_max");
+        cx.err("R1705", "`part_max` va de 1 à 95", span).help = Some(
+            "en centièmes du disque ; pour qu'une machine ne copie rien ici, ne nommez pas ce disque dans ses services"
+                .into(),
+        );
+    }
     Some(Object::Disque(DisqueSpec {
         name: name?,
         namespace: namespace?,
         usage: usage?,
-        lieu: vm.then_some(lieu)?,
+        lieu: lieu?,
         defaut,
+        quand,
+        debit_max,
+        part_max: part_max.and_then(|p| u8::try_from(p).ok()),
     }))
+}
+
+/// Sorte de disque : chacune a ses champs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sorte {
+    Vm,
+    S3,
+    Nfs,
+}
+
+const SORTES: [(Sorte, &str, &[&str]); 3] = [
+    (
+        Sorte::Vm,
+        "vm",
+        &["machine", "dossier", "debit_max", "part_max"],
+    ),
+    (
+        Sorte::S3,
+        "s3",
+        &[
+            "adresse",
+            "region",
+            "seau",
+            "prefixe",
+            "secret",
+            "reseau_local",
+        ],
+    ),
+    (Sorte::Nfs, "nfs", &["serveur", "export"]),
+];
+
+impl Sorte {
+    /// Refuse les champs d'une autre sorte : ignorés, ils tromperaient.
+    fn seule(self, cx: &mut Cx<'_>, root: &Sec<'_>) {
+        for (_, nom, champs) in SORTES.iter().filter(|(s, ..)| *s != self) {
+            for c in champs.iter().filter(|c| root.t.contains_key(c)) {
+                let msg = format!("`{c}` ne va qu'avec `type = \"{nom}\"`");
+                let span = Cx::item_span(root, c);
+                cx.err("R1705", msg, span).help = Some(format!("retirez `{c}`, ou changez `type`"));
+            }
+        }
+    }
+}
+
+fn lieu_vm(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
+    let machine: Option<Name> = cx.parsed(root, "machine", "machine = \"dsm01\"", true);
+    let dossier = cx.req_str(root, "dossier", "dossier = \"/mnt/disque2\"");
+    let dossier = dossier.and_then(|d| dossier_de_disque(cx, root, &d));
+    Some(Lieu::Vm {
+        machine: machine?,
+        dossier: dossier?,
+    })
+}
+
+/// Lettres, chiffres, `-`, `_` et `.` : rien à échapper dans une requête signée.
+fn mot(t: &str) -> bool {
+    let bon = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+    !matches!(t, "" | "." | "..") && t.bytes().all(bon)
+}
+
+fn lieu_s3(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
+    let reseau_local = cx.opt_bool(root, "reseau_local").unwrap_or(false);
+    let exemple = "adresse = \"https://s3.eu-west-3.amazonaws.com\"";
+    let adresse = cx.req_str(root, "adresse", exemple);
+    let adresse = adresse.and_then(|a| {
+        let msg = match (a.split_once("://"), reseau_local) {
+            (Some((_, h)), _) if hote_et_port(h) && lien_local(h) => {
+                "`adresse` : 169.254.0.0/16 et fe80::/10 sont refusés, ce ne sont pas des adresses de stockage"
+            }
+            (Some(("https", h)), _) | (Some(("http", h)), true) if hote_et_port(h) => {
+                return Some(a);
+            }
+            (Some(("http", h)), false) if hote_et_port(h) => {
+                "`adresse` : `http://` ne protège rien en route, sauf sur votre réseau"
+            }
+            // Jamais répétée : une clé a pu y être collée.
+            _ => "`adresse` attendue : `https://hôte` ou `https://hôte:port`, sans rien après",
+        };
+        let span = Cx::item_span(root, "adresse");
+        cx.err("R1705", msg, span).help = Some(
+            "le seau va dans `seau` ; `http://` demande `reseau_local = true`, vers une machine de votre réseau"
+                .into(),
+        );
+        None
+    });
+    let mut simple = |champ: &str, exemple: &str| {
+        let v = cx.req_str(root, champ, exemple)?;
+        if mot(&v) {
+            return Some(v);
+        }
+        let span = Cx::item_span(root, champ);
+        cx.err("R1705", format!("`{champ}` : valeur impossible"), span)
+            .help = Some("lettres, chiffres, `-`, `_` et `.` seulement".into());
+        None
+    };
+    let region = simple("region", "region = \"eu-west-3\"");
+    let seau = simple("seau", "seau = \"copies\"");
+    let prefixe = cx.opt_str(root, "prefixe").unwrap_or_default();
+    if !prefixe.is_empty() && !prefixe.split('/').all(mot) {
+        let span = Cx::item_span(root, "prefixe");
+        cx.err("R1705", "`prefixe` : dossier impossible", span).help = Some(
+            "par exemple `\"ruche/copies\"` : lettres, chiffres, `-`, `_` et `.`, sans `/` au début"
+                .into(),
+        );
+    }
+    let secret = cx.parsed(root, "secret", "secret = \"cle-s3\"", true);
+    Some(Lieu::S3 {
+        adresse: adresse?,
+        region: region?,
+        seau: seau?,
+        prefixe,
+        secret: secret?,
+        reseau_local,
+    })
+}
+
+fn lieu_nfs(cx: &mut Cx<'_>, root: &Sec<'_>) -> Option<Lieu> {
+    let serveur = cx.req_str(root, "serveur", "serveur = \"nas.maison\"");
+    let serveur = serveur.and_then(|s| {
+        if mot(&s) || s.parse::<std::net::Ipv6Addr>().is_ok() {
+            if s.parse().is_ok_and(publique) {
+                cx.warnings.push(
+                    Diagnostic::warning("W0250", "`serveur` est une adresse publique")
+                        .at(cx.map, Cx::item_span(root, "serveur"))
+                        .label("NFS ne chiffre rien en route, et ne vérifie pas qui répond")
+                        .help("prenez l'adresse du serveur sur votre réseau ou dans un VPN, ou un disque `type = \"s3\"` en `https://`"),
+                );
+            }
+            return Some(s);
+        }
+        let span = Cx::item_span(root, "serveur");
+        cx.err("R1705", "`serveur` : nom ou adresse attendu", span)
+            .help = Some("le chemin va dans `export`".into());
+        None
+    });
+    let export = cx.req_str(root, "export", "export = \"/volume1/copies\"");
+    let export = export.and_then(|e| {
+        if let Some(d) = chemin_absolu(&e).filter(|d| d.len() < 1000) {
+            return Some(d.to_owned());
+        }
+        let msg = format!("`export` : `{}` impossible", e.escape_debug());
+        let span = Cx::item_span(root, "export");
+        cx.err("R1705", msg, span).help = Some(
+            "le chemin absolu que le serveur exporte, sans `..` ni `//`, par exemple `/volume1/copies`"
+                .into(),
+        );
+        None
+    });
+    Some(Lieu::Nfs {
+        serveur: serveur?,
+        export: export?,
+    })
+}
+
+/// Ce chemin sans `/` final, s'il est absolu et sans détour.
+fn chemin_absolu(ecrit: &str) -> Option<&str> {
+    let d = ecrit.strip_suffix('/').unwrap_or(ecrit);
+    let droit = |r: &str| r.split('/').all(vrai_nom) && !r.contains(char::is_control);
+    match ecrit {
+        "/" => Some(ecrit),
+        _ => d.strip_prefix('/').is_some_and(droit).then_some(d),
+    }
+}
+
+/// Vrai si cet `hôte[:port]` est une adresse du seul câble. Chez un hébergeur, l'une
+/// d'elles donne les droits de la machine à qui la joint.
+fn lien_local(h: &str) -> bool {
+    let ip = match h.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        Some((ip, _)) => ip,
+        None => h.split(':').next().unwrap_or(h),
+    };
+    ip.parse::<IpAddr>()
+        .is_ok_and(|ip| match ip.to_canonical() {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        })
+}
+
+/// Vrai si cette adresse est sur Internet, et pas sur un réseau à soi.
+fn publique(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            // 100.64.0.0/10 : celles d'un VPN comme Tailscale.
+            let partagee = a == 100 && b & 0xc0 == 64;
+            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || partagee)
+        }
+        IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()),
+    }
+}
+
+/// `hôte` ou `hôte:port` ; une adresse IPv6 est entre crochets.
+fn hote_et_port(h: &str) -> bool {
+    let (nom, reste) = match h.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        Some((ip, reste)) => (ip.parse::<std::net::Ipv6Addr>().is_ok(), reste),
+        None => match h.split_once(':') {
+            Some((n, _)) => (mot(n), &h[n.len()..]),
+            None => (mot(h), ""),
+        },
+    };
+    let port = |p: &str| p.parse::<u16>().is_ok_and(|p| p > 0);
+    nom && (reste.is_empty() || reste.strip_prefix(':').is_some_and(port))
 }
 
 /// Chemin absolu, sans `/` final, hors des données de Ruche.

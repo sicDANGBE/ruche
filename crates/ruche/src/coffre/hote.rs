@@ -34,6 +34,15 @@ pub struct Volumes {
     pub base_uid: u32,
 }
 
+/// Un volume, et le dossier d'à côté d'où la suite d'une restauration le remplit.
+#[derive(Debug, Clone)]
+pub struct Atelier {
+    /// Volume, qui existe.
+    pub volume: PathBuf,
+    /// Dossier d'à côté.
+    pub atelier: PathBuf,
+}
+
 /// Fin d'un export : son code, et la fin de sa sortie d'erreur. L'abandonner
 /// tue la commande.
 pub type Export = BoxFuture<'static, Result<(i32, String), String>>;
@@ -75,6 +84,14 @@ pub trait Hote: Send + Sync {
         noms: Vec<String>,
         vers: &'a Path,
     ) -> BoxFuture<'a, Result<Volumes, Echec>>;
+    /// Ouvre, à côté de chacun de ces volumes, le dossier d'où la suite d'une
+    /// restauration y met ses fichiers : même clé, et compté dans la même taille. Créés
+    /// s'ils n'y sont pas. Rend le début de la plage d'uid du projet.
+    fn ateliers<'a>(
+        &'a self,
+        s: &'a ServiceSpec,
+        volumes: Vec<Atelier>,
+    ) -> BoxFuture<'a, Result<u32, Echec>>;
     /// Place libre pour les volumes, en octets.
     fn libre(&self) -> Result<u64, Echec>;
     /// Place que ces volumes du service occupent.
@@ -284,6 +301,44 @@ impl Hote for Machine {
                 dossiers: dossiers.map_err(rate)?,
                 base_uid: plage.start,
             })
+        })
+    }
+
+    fn ateliers<'a>(
+        &'a self,
+        s: &'a ServiceSpec,
+        volumes: Vec<Atelier>,
+    ) -> BoxFuture<'a, Result<u32, Echec>> {
+        Box::pin(async move {
+            let rate = |e: String| Echec::new("R1728", format!("suite d'une restauration : {e}"));
+            let cle = self.keyring.volume_key(&s.namespace, VOLUME_LABEL).await;
+            let cle = cle.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
+            let plage = self.plage(&s.namespace).await.map_err(rate)?;
+            let racine = self.volumes.clone();
+            let ouvrir = tokio::task::spawn_blocking(move || {
+                let id = volume::add_key(&racine, &cle).map_err(|e| e.to_string())?;
+                let quotas = quota::enable(&racine).is_ok();
+                for a in volumes {
+                    let (parent, nom) = (a.atelier.parent(), a.atelier.file_name());
+                    let grand = parent.and_then(Path::parent);
+                    let dossier = parent.and_then(Path::file_name).and_then(|d| d.to_str());
+                    let nom = nom.and_then(|n| n.to_str());
+                    let (Some(grand), Some(dossier), Some(nom)) = (grand, dossier, nom) else {
+                        return Err("dossier impossible".to_owned());
+                    };
+                    volume::ensure_volume(grand, dossier, nom, &id, plage)
+                        .map_err(|e| e.to_string())?;
+                    if quotas {
+                        quota::joindre(&a.volume, &a.atelier).map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(())
+            });
+            ouvrir
+                .await
+                .map_err(|e| rate(e.to_string()))?
+                .map_err(rate)?;
+            Ok(plage.start)
         })
     }
 

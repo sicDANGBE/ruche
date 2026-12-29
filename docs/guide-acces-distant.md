@@ -114,6 +114,7 @@ ruche --sur dsm01 apply -f site.toml
 | personnes, droits, second facteur, machines, `rekey`, `update` | un code de moins de 5 minutes |
 | `unlock` | votre clé et 2 parts, sans code : verrouillé, Ruche ne peut pas le vérifier |
 | `ruche sauvegarde cle`, `ruche restaurer --machine` | être sur la machine : ils ouvrent ou remplacent tout, et sont refusés à distance |
+| `ruche disque accepter` | être sur la machine : elle ouvre un de ses dossiers aux copies des autres |
 
 Tant que Ruche est verrouillé, seuls `status` et `unlock` répondent à distance :
 
@@ -143,6 +144,7 @@ ruche --sur dsm01 update                # l'installe, et attend la fin
   pas de parts à redonner. Sur un noyau qui ne sait pas garder la clé, la commande refuse et rien ne change.
 - Si le nouveau Ruche n'est pas aussi sain que l'ancien au bout de 5 minutes, la machine remet
   l'ancien toute seule. La commande dit pourquoi.
+- Si une copie ou une restauration est en cours, la machine attend sa fin, une heure au plus. La commande le dit.
 - Dans un cluster, visez le maître : les autres machines suivent 10 minutes après
   ([détails](guide-cluster.md#mettre-à-jour)).
 - Mettez aussi à jour le programme de votre poste : `sudo ruche update` s'il y est installé.

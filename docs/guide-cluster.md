@@ -122,7 +122,7 @@ sudo ruche node auto pc non     # Ruche n'y place plus rien ; ce qui y tourne y 
 `ruche status` montre la machine de chaque service. `logs`, `restart`, `stop` et `start` marchent
 depuis n'importe quelle machine de confiance. `debug`, `load` et `restaurer` se lancent sur celle du
 service ; sinon Ruche dit laquelle (`R1529`). Les copies aussi se font sur chaque machine, vers ses
-propres disques : [sauvegarder un cluster](reference-sauvegarde.md#dans-un-cluster). Un témoin ne commande que ses propres services.
+propres disques ou ceux d'une autre : [sauvegarder un cluster](reference-sauvegarde.md#dans-un-cluster). Un témoin ne commande que ses propres services.
 
 ### Un service en appelle un autre
 
@@ -351,6 +351,8 @@ Dix minutes plus tard, le maître fait suivre les autres : le témoin d'abord.
   une machine éteinte peut donc faire attendre les autres.
 - **Chacune vérifie elle-même la signature** et refuse une version plus ancienne. L'ordre du maître
   dit seulement quand. Un témoin ne peut rien ordonner.
+- **Une copie ou une restauration en cours** retarde la machine, et `ruche node` le dit : 6 heures au
+  plus. Les autres passent avant elle. Une copie commencée pendant le téléchargement a 5 minutes pour finir.
 - **Sans accès à GitHub**, une machine reçoit le programme du maître, par le lien du cluster.
 - **Si l'une échoue, tout s'arrête.** Elle remet seule sa version précédente si la nouvelle n'est
   pas saine en 5 minutes. `ruche node` dit laquelle et pourquoi. Une fois corrigé :

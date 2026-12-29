@@ -221,6 +221,17 @@ impl<'d> Copie<'d> {
         })
     }
 
+    /// Dit que des fichiers manquaient déjà avant cette copie : les premiers, et
+    /// leur vrai nombre. Elle sera incomplète.
+    pub fn manquaient(&mut self, connus: &[NonCopie], total: u64) {
+        for n in connus {
+            let taille = n.chemin.len() + n.raison.len();
+            self.non_copies.ajouter(n.clone(), taille);
+        }
+        let reste = total.saturating_sub(connus.len() as u64);
+        self.non_copies.total = self.non_copies.total.saturating_add(reste);
+    }
+
     /// Copie un volume, ouvert à `racine`, sous le nom `nom`. Ce qui ne se lit
     /// pas dedans est noté dans `non_copies`. Après une erreur, la copie
     /// entière est perdue.

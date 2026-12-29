@@ -250,6 +250,8 @@ pub struct StateNode {
     incompris: AtomicBool,
     /// Copie neuve qui n'a pas encore tout reçu.
     partielle: AtomicBool,
+    /// Voir [`StateNode::placement_change`].
+    placements: watch::Sender<()>,
     /// Clé qui signe les ordres de cette machine.
     identite: RwLock<Option<Arc<Identite>>>,
     /// Dernier numéro d'ordre donné. Tenu jusqu'à la réponse : un ordre arrivé
@@ -474,6 +476,7 @@ impl StateNode {
             perimee: watch::Sender::new(false),
             incompris: AtomicBool::new(false),
             partielle: AtomicBool::new(false),
+            placements: watch::Sender::new(()),
             gele: AtomicBool::new(false),
             identite: RwLock::default(),
             suite: tokio::sync::Mutex::default(),
@@ -526,6 +529,7 @@ impl StateNode {
             place,
         };
         *self.moteur.write().unwrap_or_else(PoisonError::into_inner) = Some(m);
+        self.placements.send_replace(());
         let chef = |delai| async move {
             let r = raft.wait(Some(delai));
             r.state(ServerState::Leader, "devenir chef").await
@@ -669,6 +673,7 @@ impl StateNode {
         }
         m.sm.disk.put_meta(PARTIELLE, &false).map_err(raft_err)?;
         self.partielle.store(false, Ordering::SeqCst);
+        self.placements.send_replace(());
         Ok(())
     }
 
@@ -1136,6 +1141,12 @@ impl StateNode {
             },
             _ => Placement::Inconnu,
         }
+    }
+
+    /// Annonce que le placement a pu devenir connu, ou changer avec la forme de cette
+    /// machine. Un registre qui change n'est pas annoncé.
+    pub fn placement_change(&self) -> watch::Receiver<()> {
+        self.placements.subscribe()
     }
 
     /// Vrai si l'état est copié entre plusieurs machines.

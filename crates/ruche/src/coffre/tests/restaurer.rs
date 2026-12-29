@@ -67,6 +67,8 @@ pub(super) fn demande(service: &str) -> Restauration {
         copie: None,
         depuis: None,
         annuler: false,
+        renoncer: false,
+        avant: None,
     }
 }
 
@@ -219,6 +221,7 @@ async fn restored_files_replace_the_volume_and_undo_brings_it_back() {
     e.ecrire("apres", "la restauration");
     let annuler = || Restauration {
         annuler: true,
+        renoncer: false,
         ..demande("site")
     };
     let mut l = e.restaurer(annuler());
@@ -260,6 +263,7 @@ async fn refusal_changes_nothing() {
                 assert_eq!(v["code"], "R1731", "une seule à la fois : {v}");
                 let r = Restauration {
                     annuler: true,
+                    renoncer: false,
                     ..demande("site")
                 };
                 let (v, code) = suite(&mut e.restaurer(r)).await;
@@ -299,6 +303,7 @@ async fn failing_probe_rolls_back() {
     assert!(garde.join("v/page").exists() && !garde.join("v/schema").exists());
     let r = Restauration {
         annuler: true,
+        renoncer: false,
         ..demande("site")
     };
     let (v, _) = suite(&mut e.restaurer(r)).await;
@@ -570,6 +575,7 @@ async fn table_shows_each_disk_and_who_has_no_copy() {
 fn annuler() -> Restauration {
     Restauration {
         annuler: true,
+        renoncer: false,
         ..demande("site")
     }
 }

@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::{mpsc, watch};
 
 use super::super::reprise::pannes::{self, Mode, Mode::*};
-use super::super::reprise::{Garde as Volume, Gardee, Lieux, Notes, Reprise, reprendre};
-use super::super::restaurer::{Coupure, Poste, Remise};
+use super::super::reprise::{ATELIERS, Garde as Volume, Gardee, Lieux, Notes, Reprise, reprendre};
+use super::super::restaurer::{Coupure, Depuis, Poste, Remise};
+use super::super::reste::Reste;
 use super::*;
 
 const MODES: [Mode; 5] = [Ratee, FaiteRatee, Durable, CoupeeAvant, CoupeeApres];
@@ -104,7 +105,8 @@ impl Monde {
     }
 
     /// Ruche vient de démarrer.
-    fn coffre(&self) -> Arc<Coffre> {
+    /// Sans suite : ces essais tuent Ruche, et la tâche de fond d'un mort vivrait encore ici.
+    async fn coffre(&self) -> Arc<Coffre> {
         let e = &self.e;
         let c = Coffre::new(
             e.env.state.clone(),
@@ -119,6 +121,7 @@ impl Monde {
             },
         );
         *c.notes.essai.lock().unwrap() = self.racine();
+        std::mem::forget(c.suspendre_reste(SERVICE).await.unwrap());
         c
     }
 
@@ -214,6 +217,53 @@ impl Monde {
         self.derniers = ici;
     }
 
+    /// Ce qui doit encore arriver dans les volumes restaurés.
+    fn restes(&self) -> Vec<Reste> {
+        let restes = self.cas.neufs.iter().map(|v| Reste {
+            numero: 0,
+            volume: (*v).into(),
+            inode: 0,
+            ne: None,
+            depuis: Depuis::d_essai(),
+            copie: "ab".into(),
+            date: 1,
+            tot: vec![],
+            fichiers: 1,
+            octets: 1,
+        });
+        restes.collect()
+    }
+
+    /// La suite d'une restauration ne va que dans ses volumes, et y trouve son atelier.
+    fn verifier_reste(&self, note: &Reprise, quand: &str) {
+        let lieux = self.lieux();
+        let ici = contenus(&self.place());
+        let restaure = |v: &&&str| ici.get(**v).is_some_and(|q| *q == format!("neuf-{v}"));
+        let actifs = note.actifs(&lieux);
+        if self.cas.annuler {
+            assert!(actifs.is_empty(), "{quand}");
+            return;
+        }
+        // Et rien n'attend un volume jeté : son inode servira à un autre.
+        for r in &note.restes {
+            let gardes = note.gardes.iter().filter(|g| !g.ecartee);
+            let dedans = gardes.map(|g| contenus(&lieux.garde(g.numero)));
+            let mut tous = dedans.chain([ici.clone()]);
+            let neuf = format!("neuf-{}", r.volume);
+            assert!(
+                tous.any(|c| c.get(&r.volume) == Some(&neuf)),
+                "{quand} : {r:?} attend un volume jeté, {note:?}"
+            );
+        }
+        let voulus = self.cas.neufs.iter().filter(restaure).count();
+        assert_eq!(actifs.len(), voulus, "{quand} : {ici:?}, {note:?}");
+        if let Some(r) = actifs.first() {
+            lieux.ranger_atelier(r.numero).unwrap();
+            let la = lieux.atelier(r.numero).join("quoi");
+            assert!(la.exists(), "{quand} : sans atelier");
+        }
+    }
+
     /// Fait l'échange. Rend le résultat, et tout ce qui a été dit.
     async fn echanger(&self, coffre: &Coffre) -> (bool, String) {
         let (tx, mut avis) = mpsc::channel(64);
@@ -229,13 +279,15 @@ impl Monde {
         let volumes: Vec<String> = self.cas.neufs.iter().map(|v| (*v).into()).collect();
         let neufs = self.lieux().neufs();
         let garde = coffre.notes.lire(SERVICE).unwrap().a_remettre().cloned();
+        let restes = self.restes();
         let remise = match garde {
             Some(g) if self.cas.annuler => Remise::Garde(g),
             _ => {
                 for v in &volumes {
                     poser(&neufs.dossier.join(v), &format!("neuf-{v}"));
                 }
-                Remise::Neufs(&volumes, &neufs)
+                poser(&neufs.dossier.join(ATELIERS), "atelier");
+                Remise::Neufs(&volumes, &neufs, &restes)
             }
         };
         let r = coffre.echanger(&self.s, remise, &poste, &mut coupure).await;
@@ -284,10 +336,11 @@ impl Monde {
     async fn verifier(&mut self, quand: &str) {
         assert!(!self.bloque(), "{quand} : bloqué sans raison");
         assert!(!self.racine().join("_neufs").exists(), "{quand}");
-        let coffre = self.coffre();
+        let coffre = self.coffre().await;
         let ici = contenus(&self.place());
         let note = coffre.notes.lire(SERVICE).unwrap();
         assert_eq!(note.echange, None, "{quand}");
+        self.verifier_reste(&note, quand);
         let mut la: BTreeSet<String> = ici.values().cloned().collect();
         for g in note.gardes.iter().filter(|g| !g.ecartee) {
             assert!(self.lieux().disparus(g).is_empty(), "{quand} : {g:?}");
@@ -335,7 +388,7 @@ impl Monde {
             self.cas
         );
         *self.e.hote.exige.lock().unwrap() = (!pret).then_some("jamais");
-        let coffre = self.coffre();
+        let coffre = self.coffre().await;
         let anciens = self.derniers.clone();
         pannes::poser(&self.racine(), n, mode);
         let (reussi, dit) = self.echanger(&coffre).await;
