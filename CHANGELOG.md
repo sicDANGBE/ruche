@@ -74,6 +74,11 @@ publiée ne change plus : une erreur se corrige dans la suivante.
   même si ses données sont abîmées. Une horloge qui saute ne vide pas la corbeille. `ruche status` dit
   quand le ménage n'y arrive plus. Au premier ménage, les copies déjà accumulées suivent la même règle.
   [Référence](docs/reference-sauvegarde.md#le-ménage-des-vieilles-copies).
+- **Vos copies se vérifient et se réparent seules** : chaque nuit, un trentième de chaque dépôt est relu ;
+  chaque semaine, des fichiers sont récupérés et comparés à ce que la copie annonce. Ce qu'un disque a
+  abîmé est repris d'un autre disque du service, et rien n'est effacé avant. Sinon, `W1690` nomme les
+  services et les copies touchés. Dans un S3, seule une petite part est relue, 2 Go par mois environ.
+  Rien à régler. [Référence](docs/reference-sauvegarde.md#la-vérification-des-copies).
 - **Un quota par équipe** : `[quota]` dans un `namespace` limite la mémoire et le nombre de projets
   d'une équipe. Son responsable y fait ce qu'il veut ; ce qui prendrait la part des voisins est
   refusé à l'envoi, avec le compte exact. `ruche quota` montre où chacun en est.

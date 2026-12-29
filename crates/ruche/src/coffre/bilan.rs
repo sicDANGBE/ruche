@@ -123,6 +123,7 @@ impl Coffre {
         // Lus avant d'ouvrir l'état : ils le lisent eux-mêmes.
         let (voulus, noms) = (self.horaires_voulus(), self.noms_ici());
         let suivis = self.suivis.lire();
+        let abimes = self.abimes(&noms, maintenant);
         let machine = self.ici_id().ok();
         let seule = !self.state.en_cluster();
         let state = self.state.read();
@@ -293,6 +294,13 @@ impl Coffre {
                 dit: false,
             });
         }
+        tous.extend(abimes.into_iter().map(|s| Probleme {
+            code: s.code,
+            titre: s.titre,
+            detail: s.detail,
+            remede: s.remede.into(),
+            dit: false,
+        }));
         tous
     }
 }

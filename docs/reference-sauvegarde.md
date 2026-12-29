@@ -295,6 +295,11 @@ point 4.
   une quinzaine par heure et par machine. Pour cela, Ruche garde ce que chaque copie relit, chiffré, dans
   `/var/lib/ruche/cache-copies` : 1 Gio environ par stockage. Il l'efface s'il reste moins de 2 Gio, et
   dans l'heure quand le disque n'est plus déclaré. Effacer ce dossier est sans danger.
+- **Coût de la vérification** : tout relire serait facturé. Chaque nuit, Ruche contrôle donc par la liste
+  que chaque fichier est là, avec sa taille, et n'en relit que 64 Mio tirés au sort : 2 Go par mois et par
+  machine au plus, et 64 Mio de plus par service et par semaine. Une vingtaine de requêtes par nuit pour un
+  petit dépôt, plus une par copie gardée. Un fichier abîmé à taille égale peut donc rester longtemps
+  inconnu : gardez une copie ailleurs. Voir [La vérification des copies](#la-vérification-des-copies).
 - **Ce cache ne cache pas une panne** : la taille de chaque fichier est comparée à chaque copie, et trois fichiers,
   les plus anciennement relus, sont redemandés au stockage. Vérifier, restaurer et ranger ne s'en servent
   jamais.
@@ -560,6 +565,48 @@ Il ne retire rien s'il n'est pas sûr de lui. `ruche sauvegarde` et `ruche statu
   autre jour, même des mois plus tard. Un disque branché moins d'une fois par mois est donc nettoyé une
   fois sur deux.
 - **la plupart des copies sont datées du futur** (`R1741`) : remettez la machine à l'heure.
+
+## La vérification des copies
+
+Un disque peut abîmer ce qu'il garde sans rien dire. Ruche le cherche seul, chaque jour à partir de 2 h UTC,
+ou plus tard si la machine était éteinte. Rien à régler, et rien ne tourne sans disque de sauvegarde.
+
+| Où est le disque | Chaque nuit |
+|---|---|
+| sur cette machine, ou un NFS | un trentième de chaque dépôt est relu en entier : tout l'est en 30 jours, même s'il grandit |
+| sur une autre machine | c'est elle qui relit, sans la clé, et qui laisse à la vôtre le nom des fichiers abîmés |
+| dans un S3 | présence et taille de tout, et 64 Mio relus au hasard ([coût](#dans-un-stockage-s3)) |
+
+- **Chaque semaine**, pour chaque service et chaque disque, des fichiers tirés au sort sont récupérés de la
+  dernière copie et comparés à ce qu'elle annonce : 3 % de la copie au plus, et jamais plus de 1 Gio
+  (256 Mio depuis une autre machine, 64 Mio depuis un S3). Vos fichiers d'aujourd'hui ne servent pas : ils ont
+  le droit d'avoir changé. Un export de base n'est pas concerné.
+- **Vos services d'abord** : 32 Mio par seconde au plus, et jamais plus de la moitié du temps du disque. Une
+  copie, un ménage ou une restauration l'arrêtent en une seconde environ ; elle reprend où elle en était, même après un
+  redémarrage. À ce débit, 80 To tiennent en 30 jours.
+- **Les anciens dépôts**, d'avant `cle --renouveler`, sont relus aussi, mais jamais réparés.
+- Verrouillé, Ruche relit quand même. Comparer des fichiers et réparer attendent `ruche unlock`.
+
+### Un disque qui abîme ses copies
+
+Ruche répare seul, la même nuit, si le service est copié sur deux disques. Il reprend de l'autre ce qui
+manque, et ne l'accepte que si c'est exactement le même contenu. Il écrit le bon bloc, le relit, et
+seulement ensuite le ménage passe l'ancien à la [corbeille](#la-corbeille). Rien n'est effacé avant, et une
+coupure ne fait rien perdre.
+
+Ce qui ne se répare pas est dit (`W1690`), avec les services et les copies touchés :
+
+1. `sudo ruche sauvegarde lancer <service> -n <namespace>` : la copie renvoie ce que le service a encore, au lieu de
+   le croire présent. L'alerte part la nuit suivante.
+2. Si elle reste, le service n'a plus ces données : voir [Quand le ménage refuse](#quand-le-ménage-refuse).
+3. Regardez le disque : `sudo smartctl -a /dev/sdX`. Un disque qui a abîmé un fichier en abîmera d'autres.
+
+- Un **dossier** abîmé, c'est-à-dire la liste de ses fichiers, ne se reprend de l'autre disque que si sa
+  liste y est identique. Avec un fichier de plus de 512 Kio dedans, elle ne l'est pas : c'est la prochaine copie
+  qui la récrit. L'autre disque, lui, restaure toujours tout.
+- **Un index ou une clé** : `restic repair index` refait un index. Une clé perdue ne se refait pas.
+- La machine qui prête son disque dit seulement combien de fichiers sont abîmés, et de quelle machine.
+- `W1691` : un dépôt n'est plus relu depuis 30 jours. Laissez le disque branché quelques heures de suite.
 
 ## Restaurer
 

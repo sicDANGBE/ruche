@@ -2,7 +2,7 @@
 //! `restic` pour relire ce qui y est arrivé. Le vrai processus enfermé : `coffre_vm.rs`.
 
 #[path = "../../../../ruche-coffre/tests/faux_s3/mod.rs"]
-mod faux_s3;
+pub(super) mod faux_s3;
 
 use faux_s3::{CLE, SECRET};
 use ruche_config::{Object, SecretSource};
@@ -18,12 +18,12 @@ use super::serveur::Neuf;
 use super::*;
 use crate::keyring::Keyring;
 
-const PREFIXE: &str = "ruche/copies";
+pub(super) const PREFIXE: &str = "ruche/copies";
 
 /// La machine de test, et son seul disque `loin`, dans un faux stockage.
-struct Loin {
-    e: Essais,
-    faux: faux_s3::Faux,
+pub(super) struct Loin {
+    pub(super) e: Essais,
+    pub(super) faux: faux_s3::Faux,
 }
 
 fn disque(adresse: &str, plus: &str) -> String {
@@ -49,7 +49,7 @@ async fn secret_de(state: &StateNode, ring: &Keyring, valeur: &str) {
 }
 
 impl Loin {
-    async fn new() -> Loin {
+    pub(super) async fn new() -> Loin {
         let l = Loin {
             e: Essais::new().await,
             faux: faux_s3::Faux::avec(false),
@@ -74,7 +74,7 @@ impl Loin {
     }
 
     /// Relit le dépôt avec restic, et rend ses instantanés.
-    async fn relire(&self) -> Vec<Value> {
+    pub(super) async fn relire(&self) -> Vec<Value> {
         let d = tempfile::tempdir().unwrap();
         self.faux
             .verser_de(&format!("{PREFIXE}/machine-1-1"), d.path());

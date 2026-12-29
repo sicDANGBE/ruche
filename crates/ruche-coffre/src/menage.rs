@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::carte::{Carte, Suivi, Touches, suivre};
 use crate::corbeille::{
     CORBEILLE, Calendrier, Jete, Mauvais, contenu, ecrire_mauvais, jour, lire_mauvais, vider,
 };
@@ -159,8 +160,6 @@ pub struct Bilan {
 /// Le compte des jours, et de quoi le garder pour la fois suivante. Il est noté avant le
 /// premier geste.
 type Jours<'a> = (&'a mut Calendrier, &'a mut dyn FnMut(&Calendrier));
-/// Appelé souvent. `Break` arrête le ménage, sans rien perdre.
-type Suivi<'a> = &'a mut dyn FnMut() -> ControlFlow<()>;
 
 impl Depot {
     /// Applique la règle aux copies du dépôt, sans rien changer.
@@ -220,7 +219,7 @@ impl Depot {
     }
 }
 
-fn impossible(e: CoffreError) -> CoffreError {
+pub(crate) fn impossible(e: CoffreError) -> CoffreError {
     CoffreError::MenageImpossible(Box::new(e))
 }
 
@@ -238,7 +237,7 @@ fn sauf_plein<T>(r: Result<T, CoffreError>) -> Result<Option<T>, CoffreError> {
 }
 
 /// Vrai si ce morceau est abîmé : il ne se lira pas mieux demain.
-fn est_abime(e: &CoffreError) -> bool {
+pub(crate) fn est_abime(e: &CoffreError) -> bool {
     match e {
         CoffreError::Altere(_) => true,
         // Secteur mort.
@@ -565,6 +564,7 @@ impl<'a> Menage<'a> {
     /// Relit les morceaux trouvés abîmés les autres fois, et note ceux qui le sont
     /// encore.
     fn reprendre_mauvais(&mut self, connus: &BTreeSet<Mauvais>) -> Result<(), CoffreError> {
+        self.depot.index.reprendre_casses(connus);
         for (id, sorte, place) in self.depot.index.retrouver(connus) {
             if (self.suivi)().is_break() {
                 return Err(CoffreError::Annule);
@@ -672,65 +672,24 @@ impl<'a> Menage<'a> {
             return Ok(());
         }
         let restent: Vec<&Vue> = restent.collect();
-        // Qui cite un dossier, ou un bloc illisible : chaque dossier n'est lu qu'une fois.
-        let mut liens: Vec<(usize, usize)> = Vec::new();
-        let mut vus = Vus::default();
-        let pile = restent.iter().map(|v| v.arbre).collect();
-        self.suivre(pile, |index, parent, id, sorte| {
-            let arbre = sorte == Sorte::Arbre;
-            if !arbre && !sorts.malades.contains_key(&(*id, sorte)) {
-                return false;
-            }
-            let Some((rang, _)) = index.rang(id, sorte) else {
-                return false;
-            };
-            let parent = parent.and_then(|p| index.rang(p, Sorte::Arbre));
-            liens.extend(parent.map(|(p, _)| (rang, p)));
-            let neuf = arbre && !vus.deja(rang);
-            vus.noter(rang);
-            neuf
-        })?;
-        liens.sort_unstable();
-        liens.dedup();
-        let index = &self.depot.index;
-        let mut racines: BTreeMap<usize, Vec<&Vue>> = BTreeMap::new();
-        for v in &restent {
-            let rang = index.rang(&v.arbre, Sorte::Arbre);
-            racines.entry(rang.map_or(0, |r| r.0)).or_default().push(v);
-        }
-        let mut touches: BTreeMap<&str, (BTreeSet<Empreinte>, BTreeSet<_>)> = BTreeMap::new();
+        let malade = |id: &_, sorte| sorts.malades.contains_key(&(*id, sorte));
+        let carte = Carte::dresser(self.depot, self.suivi, &restent, false, malade)?;
+        let mut touches = Touches::default();
         for (id, sorte) in sorts.malades.keys() {
-            // Du bloc vers les copies.
-            let mut pile: Vec<usize> = index.rang(id, *sorte).map(|r| r.0).into_iter().collect();
-            let mut montes: HashSet<usize> = HashSet::new();
-            while let Some(rang) = pile.pop() {
-                if !montes.insert(rang) {
-                    continue;
-                }
-                let debut = liens.partition_point(|(enfant, _)| *enfant < rang);
-                let parents = liens[debut..].iter().take_while(|(e, _)| *e == rang);
-                pile.extend(parents.map(|(_, p)| *p));
-                for v in racines.get(&rang).into_iter().flatten() {
-                    // Une copie d'ailleurs n'a pas de vieilles copies à garder.
-                    let sienne = v.a_nous && v.machine == regle.machine;
-                    let service = if sienne { &v.service[..] } else { "" };
-                    if !regle.renonces.contains(&(service.to_owned(), *id)) {
-                        let (blocs, copies) = touches.entry(service).or_default();
-                        blocs.insert(*id);
-                        copies.insert(Reverse((v.date, v.id)));
-                    }
+            for v in carte.copies(&self.depot.index, id, *sorte) {
+                // Une copie d'ailleurs n'a pas de vieilles copies à garder.
+                let sienne = v.a_nous && v.machine == regle.machine;
+                let service = if sienne { &v.service[..] } else { "" };
+                if !regle.renonces.contains(&(service.to_owned(), *id)) {
+                    touches.noter(service, *id, v);
                 }
             }
         }
-        for (service, (blocs, copies)) in touches {
-            // Vide, il n'est celui d'aucune copie retirée.
-            self.bilan.retires.retain(|r| r.service != service);
-            self.bilan.abimes.push(Abime {
-                service: service.to_owned(),
-                blocs: blocs.into_iter().collect(),
-                copies: copies.into_iter().map(|Reverse((d, id))| (id, d)).collect(),
-            });
-        }
+        self.bilan.abimes = touches.finir();
+        // Vide, il n'est celui d'aucune copie retirée.
+        let abimes = &self.bilan.abimes;
+        let garde = |r: &Retire| abimes.iter().all(|a| a.service != r.service);
+        self.bilan.retires.retain(garde);
         Ok(())
     }
 
@@ -759,52 +718,28 @@ impl<'a> Menage<'a> {
     fn marquer(&mut self, pile: Vec<Empreinte>) -> Result<Vus, CoffreError> {
         let mut utiles = Vus::default();
         let mut absent = None;
-        self.suivre(pile, |index, _, id, sorte| match index.rang(id, sorte) {
-            None => {
-                absent = Some(*id);
-                false
-            }
-            Some((rang, _)) if utiles.deja(rang) => false,
-            Some((rang, _)) => {
-                utiles.noter(rang);
-                true
-            }
-        })?;
+        let fait = suivre(
+            self.depot,
+            self.suivi,
+            pile,
+            false,
+            |index, _, id, sorte| match index.rang(id, sorte) {
+                None => {
+                    absent = Some(*id);
+                    false
+                }
+                Some((rang, _)) if utiles.deja(rang) => false,
+                Some((rang, _)) => {
+                    utiles.noter(rang);
+                    true
+                }
+            },
+        );
+        fait?;
         match absent {
             Some(id) => Err(impossible(CoffreError::Inconnu(id))),
             None => Ok(utiles),
         }
-    }
-
-    /// Passe à `noter` chaque morceau de ces arbres, après celui qui le cite, et suit les arbres pour lesquels il
-    /// répond vrai.
-    fn suivre(
-        &mut self,
-        mut pile: Vec<Empreinte>,
-        mut noter: impl FnMut(&index::Index, Option<&Empreinte>, &Empreinte, Sorte) -> bool,
-    ) -> Result<(), CoffreError> {
-        let depot = &*self.depot;
-        let mut lecteur = Lecteur::new(depot)?;
-        let mut noter = |de: Option<&_>, id: &_, sorte| noter(&depot.index, de, id, sorte);
-        pile.retain(|arbre| noter(None, arbre, Sorte::Arbre));
-        while let Some(id) = pile.pop() {
-            if (self.suivi)().is_break() {
-                return Err(CoffreError::Annule);
-            }
-            let illisible = || impossible(CoffreError::Altere(format!("arbre {id}")));
-            let mut arbre = lecteur.arbre(Some(id)).map_err(impossible)?;
-            while let Some(noeud) = arbre.suivant().map_err(|_| illisible())? {
-                for morceau in noeud.content.iter().flatten() {
-                    noter(Some(&id), morceau, Sorte::Donnees);
-                }
-                if let Some(sous) = noeud.subtree
-                    && noter(Some(&id), &sous, Sorte::Arbre)
-                {
-                    pile.push(sous);
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Choisit une place pour chaque morceau utile, et trie les paquets.
@@ -867,7 +802,8 @@ impl<'a> Menage<'a> {
             sains.sort_by_key(|r| {
                 let p = index.entree(*r).2;
                 let n = p.paquet as usize;
-                (tailles[n].saturating_sub(possible[n]), p.paquet, p.debut)
+                let gachis = tailles[n].saturating_sub(possible[n]);
+                (index.est_casse(p.paquet), gachis, p.paquet, p.debut)
             });
             let taille = index.entree(sains[0]).2.taille;
             if relus > RELUS || self.debut.elapsed() > self.bornes.temps / 2 {
@@ -901,7 +837,8 @@ impl<'a> Menage<'a> {
             .retrouver(&connus)
             .into_iter()
             .map(|(_, _, p)| p.paquet);
-        let abimes: HashSet<u32> = connus.chain(mauvais.iter().map(|m| m.2)).collect();
+        let abimes = connus.chain(mauvais.iter().map(|m| m.2));
+        let abimes: HashSet<u32> = abimes.chain(index.casses()).collect();
         let (mut inutiles, mut a_recrire) = (Vec::new(), Vec::new());
         for (n, (taille, utile)) in paquets {
             if *utile == 0 {

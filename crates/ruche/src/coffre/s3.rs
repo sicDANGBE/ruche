@@ -385,7 +385,7 @@ impl Attente {
             };
             match usage {
                 Usage::Copier => r.accueillir()?,
-                Usage::Menage => {
+                Usage::Menage | Usage::Soigner => {
                     r.a_nous()?;
                     r.relire()?;
                 }
@@ -402,8 +402,9 @@ impl Attente {
                 Usage::Marquer(m) => {
                     return r.marquer(m).map(|n| Ouvert::Reponse(Nouvelle::Marques(n)));
                 }
-                Usage::Recevoir(_) => {
-                    let quoi = "un stockage S3 ne se tient pas pour une autre machine";
+                // Tout relire coûterait cher : `Soigner` en prend une petite part.
+                Usage::Relire | Usage::Recevoir(_) => {
+                    let quoi = "un stockage S3 ne se relit pas en entier, et ne se tient pas pour une autre machine";
                     return Err(super::processus::interne(quoi));
                 }
             }

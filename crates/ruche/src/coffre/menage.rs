@@ -37,7 +37,7 @@ use super::veille::Battement;
 const CLE: &str = "coffre/menage";
 /// Temps laissé à un ménage qu'on arrête pour rendre le verrou du dépôt : tué, il
 /// laisserait les copies à la porte pendant 30 minutes.
-const SORTIE: Duration = Duration::from_secs(60);
+pub(super) const SORTIE: Duration = Duration::from_secs(60);
 /// Un ménage remis attend plus longtemps que le premier, et pas sans fin.
 const PLUS_TARD: u32 = 10;
 const ESSAIS: u32 = 30;
@@ -348,11 +348,11 @@ pub(super) struct Menages {
 
 /// Qui se sert d'un disque, à part les copies en cours.
 #[derive(Debug, Clone)]
-struct Acces {
+pub(super) struct Acces {
     /// Copies et lectures qui veulent la place.
-    veulent: watch::Sender<usize>,
+    pub(super) veulent: watch::Sender<usize>,
     /// Un ménage tourne.
-    menage: watch::Sender<bool>,
+    pub(super) menage: watch::Sender<bool>,
 }
 
 /// Quelqu'un veut le disque : aucun ménage n'y commence, tant qu'on la garde.
@@ -366,7 +366,7 @@ impl Drop for Appel {
 }
 
 /// Un ménage tourne, tant qu'on la garde.
-struct EnCours(watch::Sender<bool>);
+pub(super) struct EnCours(pub(super) watch::Sender<bool>);
 
 impl Drop for EnCours {
     fn drop(&mut self) {
@@ -396,7 +396,7 @@ impl Menages {
         }
     }
 
-    fn acces(&self, disque: &str) -> Acces {
+    pub(super) fn acces(&self, disque: &str) -> Acces {
         let mut a = tenir(&self.acces);
         let neuf = || Acces {
             veulent: watch::Sender::new(0),
@@ -419,6 +419,12 @@ impl Menages {
         let mut menage = self.acces(disque).menage.subscribe();
         let _ = tokio::time::timeout(SORTIE, menage.wait_for(|m| !m)).await;
         appel
+    }
+
+    /// Des blocs abîmés y sont connus, et les services qui ont renoncé aux leurs.
+    pub(super) fn abimes(&self, disque: &str) -> (bool, BTreeSet<(String, Empreinte)>) {
+        let n = self.note(disque);
+        (!n.abimes.is_empty(), n.renonces)
     }
 
     fn note(&self, disque: &str) -> Note {
@@ -658,21 +664,21 @@ impl Coffre {
         }
     }
 
-    /// Ouvre le dépôt en service de cette machine, et rend aussi son identité. Rien s'il
-    /// n'y en a pas encore.
-    async fn ouvrir_menage(
+    /// Ouvre le dépôt en service de cette machine pour y écrire autre chose qu'une copie, et
+    /// rend aussi son identité. Rien s'il n'y en a pas encore.
+    pub(super) async fn ouvrir_le_sien(
         &self,
         d: &DisqueSpec,
+        usage: Usage,
         tour: super::service::Tour,
     ) -> Result<Option<(Enfant, String)>, Echec> {
         super::serveur::copies_permises(&self.ici.local)?;
         let ici = self.ici_id()?;
         let acces = cle::acces(&self.keyring, ici).await;
         let acces = acces.map_err(|_| Echec::new("R1400", "Ruche est verrouillé"))?;
-        let (fiche, generation, machine) = {
+        let (fiche, generation) = {
             let state = self.state.read();
-            let fiche = Fiche::de(&state, d, ici);
-            (fiche, generation(&state), nom_machine(&state, ici))
+            (Fiche::de(&state, d, ici), generation(&state))
         };
         if fiche.id.is_none() || (fiche.machine, fiche.numero) != (ici, acces.numero) {
             return Ok(None);
@@ -682,7 +688,7 @@ impl Coffre {
         let (dossier, distant) = lieu(d);
         let depot = nom_depot(ici, acces.numero);
         let mission = Mission {
-            usage: Usage::Menage,
+            usage,
             cgroup: None,
             disque: Disque {
                 nom: d.name.to_string(),
@@ -720,8 +726,21 @@ impl Coffre {
             Ok(Nouvelle::Pret(_)) => {}
             r => return Err(refus(r)),
         }
+        Ok(Some((e, fiche.id.unwrap_or_default())))
+    }
+
+    /// Ouvre ce dépôt, et y lance le ménage.
+    async fn ouvrir_menage(
+        &self,
+        d: &DisqueSpec,
+        tour: super::service::Tour,
+    ) -> Result<Option<(Enfant, String)>, Echec> {
         // Un autre dépôt a une autre corbeille.
-        let depot = fiche.id.unwrap_or_default();
+        let Some((mut e, depot)) = self.ouvrir_le_sien(d, Usage::Menage, tour).await? else {
+            return Ok(None);
+        };
+        let ici = self.ici_id()?;
+        let machine = nom_machine(&self.state.read(), ici);
         let mut note = self.menages.note(d.name.as_str());
         let ordre = Ordre::Menage(Menager {
             machine,

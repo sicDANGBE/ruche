@@ -162,9 +162,9 @@ impl Route for Lien {
 }
 
 /// `a` copie chez `b`, sur son disque « loin ».
-struct Deux {
-    a: Essais,
-    b: Essais,
+pub(super) struct Deux {
+    pub(super) a: Essais,
+    pub(super) b: Essais,
     lien: Arc<Lien>,
 }
 
@@ -206,12 +206,12 @@ impl Deux {
         assert!(fait.unwrap().is_some());
     }
 
-    async fn new() -> Deux {
+    pub(super) async fn new() -> Deux {
         Deux::avec(delais(), delais()).await
     }
 
     /// Avec ces délais chez la source, et chez celui qui reçoit.
-    async fn avec(source: Delais, recoit: Delais) -> Deux {
+    pub(super) async fn avec(source: Delais, recoit: Delais) -> Deux {
         let (mut a, mut b) = (Essais::new().await, Essais::new().await);
         for (e, delais) in [(&mut a, source), (&mut b, recoit)] {
             e.coffre = Coffre::new(
@@ -250,11 +250,11 @@ impl Deux {
         d
     }
 
-    fn page(&self) -> PathBuf {
+    pub(super) fn page(&self) -> PathBuf {
         self.a.hote.volumes.join("m_site/v/page")
     }
 
-    fn depot(&self) -> PathBuf {
+    pub(super) fn depot(&self) -> PathBuf {
         self.b.disque.path().join("machine-2-1")
     }
 

@@ -76,8 +76,32 @@ pub(super) fn servir(
         arret: &arret,
         dite: Instant::now(),
     };
+    let mut chercheur = None;
     for ordre in ordres {
         let fait = match ordre {
+            Ordre::Trouver(m) => {
+                let c = match &mut chercheur {
+                    Some(c) => c,
+                    None => chercheur.insert(depot.chercheur().map_err(|e| echec(&e))?),
+                };
+                match c.trouver(&m).map_err(|e| echec(&e))? {
+                    Some(clair) => {
+                        super::relecture::en_tranches(&clair, |t, fin| {
+                            voix.dire(&Nouvelle::Morceau(t.to_vec(), fin))
+                        })?;
+                        continue;
+                    }
+                    None => Nouvelle::Introuvable,
+                }
+            }
+            Ordre::Prelever(a) => {
+                let mut pas = super::relecture::Pas::new(a.debit);
+                let r = depot.prelever(&a.copie, a.graine, a.max, &mut |fait, total| {
+                    pas.attendre(fait);
+                    avance.passe(fait, total)
+                });
+                Nouvelle::Preleve(Box::new(r.map_err(|e| echec(&e))?))
+            }
             Ordre::Lister(service) => lister(&depot, &service, voix)?,
             Ordre::Verifier(id) => {
                 let r = depot.verifier(&id, &mut |f, t| avance.passe(f, t));

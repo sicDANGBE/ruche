@@ -259,6 +259,11 @@ Dès qu'un disque de sauvegarde est déclaré. `ruche sauvegarde`, `ruche status
   que ce n'est pas à plus de 21 jours.
 - `W1685` : [le ménage ne peut plus se faire](reference-sauvegarde.md#quand-le-ménage-refuse). Les copies
   continuent, mais les vieilles restent.
+- `W1690` : un disque a [abîmé des copies](reference-sauvegarde.md#un-disque-qui-abîme-ses-copies), et aucun
+  autre disque n'a pu les réparer. Le détail nomme les services et les copies touchés. Sur la machine qui
+  prête son disque, il dit seulement combien de fichiers, et de quelle machine.
+- `W1691` : un dépôt n'est plus relu depuis 30 jours, souvent parce que son disque n'est jamais branché assez
+  longtemps. Une copie abîmée ne se verrait pas.
 
 ## Réseau
 
